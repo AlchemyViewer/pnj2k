@@ -7,5 +7,20 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Links OpenJPEG from the installed tree that PNJ2K_OPENJPEG_DIR names.
+openjpeg = []
+hayro = ["dep:hayro-jpeg2000"]
+j2k = ["dep:j2k"]
+all = ["openjpeg", "hayro", "j2k"]
+
+[dependencies]
+hayro-jpeg2000 = { version = "0.4.1", default-features = false, features = ["std", "simd"], optional = true }
+j2k = { version = "0.13.1", optional = true }
+
+[[bin]]
+name = "baseline"
+required-features = ["openjpeg"]
+
 [lints]
 workspace = true

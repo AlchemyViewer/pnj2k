@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 cbindgen.workspace = true
+pnj2k-oracle.workspace = true
 
 [lints]
 workspace = true

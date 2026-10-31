@@ -3,7 +3,9 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+
+mod conformance;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -11,6 +13,12 @@ usage: cargo xtask <task>
 tasks:
   header            write crates/pnj2k-capi/include/pnj2k.h from the C API
   header --check    fail if the committed header differs from the C API
+  conformance [--dir <dir>]
+                    fetch the ISO/IEC 15444-4 conformance codestreams and
+                    reference images (default: target/test-data/openjpeg-data)
+  baseline <sample dir> [options]
+                    time the reference decoders on a sample, in release;
+                    needs PNJ2K_OPENJPEG_DIR (see pnj2k-oracle)
   help              show this message
 ";
 
@@ -20,6 +28,8 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["header"] => header(false),
         ["header", "--check"] => header(true),
+        ["conformance", rest @ ..] => conformance::run(rest, &workspace_root()),
+        ["baseline", rest @ ..] => baseline(rest),
         [] | ["help" | "--help" | "-h"] => {
             print!("{USAGE}");
             Ok(())
@@ -32,6 +42,23 @@ fn main() -> ExitCode {
             eprintln!("error: {message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Runs the oracle's timing harness in release with every reference built.
+fn baseline(args: &[&str]) -> Result<(), String> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(cargo)
+        .current_dir(workspace_root())
+        .args(["run", "--quiet", "--release", "--package", "pnj2k-oracle"])
+        .args(["--features", "all", "--bin", "baseline", "--"])
+        .args(args)
+        .status()
+        .map_err(|e| format!("cargo: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("baseline: {status}"))
     }
 }
 

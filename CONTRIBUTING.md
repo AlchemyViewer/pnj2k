@@ -68,6 +68,22 @@ them. `pnj2k-oracle` and `xtask` never ship and are left out of that check.
   them to be used for conformance testing only. Collections of real-world
   images stay on the machine of whoever holds them.
 
+## Test data and reference decoders
+
+| Variable | Holds | Made by |
+|---|---|---|
+| `PNJ2K_CONFORMANCE` | OpenJPEG's test data, its conformance directories alone | `cargo xtask conformance` |
+| `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5 tree with `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature | your OpenJPEG build |
+| `PNJ2K_REF_DECODE` | Another decoder's command line, as a template (`pnj2k_oracle::command`) | you |
+
+`cargo xtask corpus --cache <dir> --out <dir>` samples a Second Life
+viewer's texture cache: the textures it holds whole, grouped by structure,
+a few from each group, and every one with something unusual about it, with
+a `manifest.tsv` describing each. `cargo xtask baseline <dir> --pin <core>`
+times OpenJPEG, hayro-jpeg2000 and j2k on such a sample on one pinned core,
+in release, and compares every decode, the command-line reference's too,
+with OpenJPEG's.
+
 ## C API
 
 `crates/pnj2k-capi/include/pnj2k.h` is generated. After changing the C API,
