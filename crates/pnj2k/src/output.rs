@@ -321,20 +321,35 @@ impl Planes {
     }
 }
 
+/// Discard levels a [`Reach`] can describe: none to 32.
+pub(crate) const REACH_LEVELS: usize = 33;
+
 /// How much of the codestream the data held: for each number of discarded
 /// resolution levels, the quality layers whose packets were all wholly
 /// present for the resolutions such a decode needs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reach {
-    pub(crate) layers: Vec<u16>,
+    pub(crate) layers: [u16; REACH_LEVELS],
+    /// How many entries of `layers` mean anything.
+    pub(crate) count: u8,
     pub(crate) complete: bool,
+}
+
+impl Default for Reach {
+    fn default() -> Self {
+        Self {
+            layers: [0; REACH_LEVELS],
+            count: 0,
+            complete: false,
+        }
+    }
 }
 
 impl Reach {
     /// Complete layers for a decode that discards `reduce` levels, or `None`
     /// where some tile-component has fewer levels than that.
     pub fn layers(&self, reduce: u8) -> Option<u16> {
-        self.layers.get(usize::from(reduce)).copied()
+        (reduce < self.count).then(|| self.layers[usize::from(reduce)])
     }
 
     /// Whether every packet of every tile was wholly present.

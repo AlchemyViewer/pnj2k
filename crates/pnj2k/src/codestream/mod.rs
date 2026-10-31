@@ -39,6 +39,9 @@ pub(crate) use segments::{Cod, CodingStyle, Poc, Quant, Rect, Siz, block_style};
 pub use segments::{Component, Progression};
 
 use crate::error::Warnings;
+use crate::output::Reach;
+use crate::tier2::Packets;
+use crate::tile::TileParams;
 use crate::{Error, Limits, Mode, Warning};
 use markers::*;
 use reader::{u16_at, u32_at};
@@ -83,6 +86,20 @@ pub(crate) struct Tile {
     pub(crate) parts: Vec<u32>,
     /// PPT marker segments' packet headers, ordered by their index.
     pub(crate) ppt: Vec<(u8, Range<usize>)>,
+    /// Its coding parameters, where its tile-part headers change any.
+    pub(crate) own: Option<TileParams>,
+}
+
+impl CodingParams {
+    /// Whether these parameters change anything.
+    fn any(&self) -> bool {
+        self.cod.is_some()
+            || self.qcd.is_some()
+            || !self.coc.is_empty()
+            || !self.qcc.is_empty()
+            || !self.rgn.is_empty()
+            || !self.poc.is_empty()
+    }
 }
 
 /// A comment (COM) marker segment.
@@ -125,6 +142,8 @@ impl Comment {
 pub struct Codestream {
     pub(crate) siz: Siz,
     pub(crate) main: CodingParams,
+    /// The coding parameters of a tile whose tile-part headers change none.
+    pub(crate) main_params: TileParams,
     pub(crate) tiles: Vec<Option<Box<Tile>>>,
     pub(crate) tile_parts: Vec<TilePart>,
     pub(crate) mode: Mode,
@@ -135,6 +154,10 @@ pub struct Codestream {
     header_start: usize,
     header_end: usize,
     header_digest: u64,
+    /// The length of the data parsed.
+    data_len: usize,
+    /// Every tile's packets as read by [`extend`](Self::extend).
+    pub(crate) packets: Option<Box<Packets>>,
 }
 
 impl Codestream {
@@ -236,6 +259,67 @@ impl Codestream {
             take(&t.params);
         }
         if levels == u8::MAX { 0 } else { levels }
+    }
+
+    /// Takes a longer prefix of the same data: the headers it adds are
+    /// parsed, and every tile's packets are read, carrying on from where the
+    /// last call stopped, so that a prefix that grows is read once.
+    /// Decodes and [`reach`](Self::reach) given exactly `data` then use the
+    /// packets read here rather than reading them again.
+    ///
+    /// ```
+    /// # let bytes = pnj2k::doc_sample();
+    /// let mut cs = pnj2k::Codestream::parse(&bytes[..bytes.len() - 6], pnj2k::Mode::Lenient)?;
+    /// assert!(!cs.reach(&bytes[..bytes.len() - 6])?.is_complete());
+    /// cs.extend(&bytes)?;
+    /// assert!(cs.reach(&bytes)?.is_complete());
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DataMismatch`] where `data` is shorter than the data
+    /// already parsed or its main header differs; as [`parse`](Self::parse);
+    /// and in strict mode [`Error::Strict`] for damaged packets.
+    pub fn extend(&mut self, data: &[u8]) -> Result<(), Error> {
+        if data.len() < self.data_len {
+            return Err(Error::DataMismatch);
+        }
+        self.check_data(data)?;
+        let mut next = Self::parse_with_limits(data, self.mode, self.limits)?;
+        let mut packets = self.packets.take().map(|p| *p).unwrap_or_default();
+        crate::decoder::read_packets(&next, data, self, &mut packets)?;
+        next.packets = Some(Box::new(packets));
+        *self = next;
+        Ok(())
+    }
+
+    /// How much of the codestream `data` holds, for each number of
+    /// discarded levels, without decoding: the quality layers whose packets
+    /// are wholly present. A decode of the same data reports the same.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DataMismatch`] where `data` is not what the codestream was
+    /// parsed from; [`Error::LimitExceeded`]; and in strict mode
+    /// [`Error::Strict`] for damaged packets.
+    pub fn reach(&self, data: &[u8]) -> Result<Reach, Error> {
+        crate::decoder::reach(self, data)
+    }
+
+    /// The packets [`extend`](Self::extend) read, where they were read from
+    /// exactly `data`.
+    pub(crate) fn packets_for(&self, data: &[u8]) -> Option<&Packets> {
+        self.packets.as_deref().filter(|p| p.len == data.len())
+    }
+
+    /// Tile `t`'s coding parameters.
+    pub(crate) fn tile_params(&self, t: u32) -> &TileParams {
+        self.tiles
+            .get(t as usize)
+            .and_then(|t| t.as_deref())
+            .and_then(|t| t.own.as_ref())
+            .unwrap_or(&self.main_params)
     }
 
     /// Checks that `data` is what the codestream was parsed from: its main
@@ -473,9 +557,13 @@ impl<'a> Parser<'a> {
         }
         for t in tiles.iter_mut().flatten() {
             t.ppt.sort_by_key(|p| p.0);
+            if t.params.any() {
+                t.own = Some(TileParams::resolve(n, &main, Some(&t.params)));
+            }
         }
 
         Ok(Codestream {
+            main_params: TileParams::resolve(n, &main, None),
             siz,
             main,
             tiles,
@@ -487,6 +575,8 @@ impl<'a> Parser<'a> {
             header_start: self.start,
             header_end,
             header_digest: fnv1a(&data[self.start..header_end]),
+            data_len: data.len(),
+            packets: None,
             warnings: self.w.into_vec(),
         })
     }

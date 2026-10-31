@@ -1,0 +1,180 @@
+//! The line-based synthesis's floating-point kernels in vector form, for
+//! the instruction set the decoder found: SSE4.2, AVX2, AVX-512 or NEON,
+//! through [`fearless_simd`], or scalar code where there is none. Each gives
+//! exactly what its scalar form in [`kernels`] gives, the same operations
+//! in the same order, so that a decode is the same on every machine.
+//!
+//! The kernels work on 16 samples at a time, a whole register under
+//! AVX-512 and two or four under the others, and finish a line's last few
+//! samples with the scalar form.
+
+use fearless_simd::prelude::*;
+use fearless_simd::{Level, Simd, SimdCvtFloat, SimdCvtTruncate, dispatch, f32x16, i32x16, u32x16};
+
+use super::kernels::{self, ALPHA, BETA, DELTA, GAMMA};
+use crate::tier1::fast::NEG;
+
+const N: usize = 16;
+
+/// `x -= c * (a + b)`, sample by sample.
+#[inline(always)]
+fn step<S: Simd>(simd: S, c: f32, x: &mut [f32], a: &[f32], b: &[f32]) {
+    let len = x.len().min(a.len()).min(b.len());
+    let (x, a, b) = (&mut x[..len], &a[..len], &b[..len]);
+    let cv = f32x16::splat(simd, c);
+    let (xs, xr) = x.as_chunks_mut::<N>();
+    let (av, ar) = a.as_chunks::<N>();
+    let (bv, br) = b.as_chunks::<N>();
+    for ((x, a), b) in xs.iter_mut().zip(av).zip(bv) {
+        let s = f32x16::from_slice(simd, a) + f32x16::from_slice(simd, b);
+        (f32x16::from_slice(simd, x) - cv * s).store_slice(x);
+    }
+    kernels::irr_step_f32(xr, ar, br, c);
+}
+
+pub(crate) fn delta_f32(level: Level, x: &mut [f32], a: &[f32], b: &[f32]) {
+    dispatch!(level, simd => step(simd, DELTA, x, a, b));
+}
+
+pub(crate) fn gamma_f32(level: Level, x: &mut [f32], a: &[f32], b: &[f32]) {
+    dispatch!(level, simd => step(simd, GAMMA, x, a, b));
+}
+
+pub(crate) fn beta_f32(level: Level, x: &mut [f32], a: &[f32], b: &[f32]) {
+    dispatch!(level, simd => step(simd, BETA, x, a, b));
+}
+
+pub(crate) fn alpha_f32(level: Level, x: &mut [f32], a: &[f32], b: &[f32]) {
+    dispatch!(level, simd => step(simd, ALPHA, x, a, b));
+}
+
+#[inline(always)]
+fn scale<S: Simd>(simd: S, x: &mut [f32], f: f32) {
+    let fv = f32x16::splat(simd, f);
+    let (xs, xr) = x.as_chunks_mut::<N>();
+    for x in xs {
+        (f32x16::from_slice(simd, x) * fv).store_slice(x);
+    }
+    kernels::scale_f32(xr, f);
+}
+
+pub(crate) fn scale_f32(level: Level, x: &mut [f32], f: f32) {
+    dispatch!(level, simd => scale(simd, x, f));
+}
+
+/// Tier-1's magnitudes, the sign in the top bit, times `f`.
+#[inline(always)]
+fn transfer<S: Simd>(simd: S, out: &mut [f32], mags: &[u32], f: f32) {
+    let len = out.len().min(mags.len());
+    let (out, mags) = (&mut out[..len], &mags[..len]);
+    let fv = f32x16::splat(simd, f);
+    let magnitude = u32x16::splat(simd, !NEG);
+    let sign = u32x16::splat(simd, NEG);
+    let (os, or) = out.as_chunks_mut::<N>();
+    let (ms, mr) = mags.as_chunks::<N>();
+    for (o, m) in os.iter_mut().zip(ms) {
+        let m = u32x16::from_slice(simd, m);
+        let whole: i32x16<S> = (m & magnitude).bitcast();
+        let v = f32x16::float_from(whole) * fv;
+        let bits: u32x16<S> = v.bitcast();
+        let signed: f32x16<S> = (bits | (m & sign)).bitcast();
+        signed.store_slice(o);
+    }
+    kernels::transfer_irr_f32(or, mr, f);
+}
+
+pub(crate) fn transfer_f32(level: Level, out: &mut [f32], mags: &[u32], f: f32) {
+    dispatch!(level, simd => transfer(simd, out, mags, f));
+}
+
+/// `out` from `lo` and `hi` alternately, `lo` first when `lo_first`.
+#[inline(always)]
+fn interleave<S: Simd>(simd: S, out: &mut [f32], lo: &[f32], hi: &[f32], lo_first: bool) {
+    let (first, second) = if lo_first { (lo, hi) } else { (hi, lo) };
+    let pairs = (out.len() / 2).min(first.len()).min(second.len());
+    let whole = pairs / N * N;
+    let (os, _) = out[..2 * whole].as_chunks_mut::<{ 2 * N }>();
+    let (fs, _) = first[..whole].as_chunks::<N>();
+    let (ss, _) = second[..whole].as_chunks::<N>();
+    for ((o, f), s) in os.iter_mut().zip(fs).zip(ss) {
+        let (low, high) = f32x16::from_slice(simd, f).interleave(f32x16::from_slice(simd, s));
+        low.store_slice(&mut o[..N]);
+        high.store_slice(&mut o[N..]);
+    }
+    // Each pair took one sample of each half.
+    let (lo, hi) = (&lo[whole.min(lo.len())..], &hi[whole.min(hi.len())..]);
+    kernels::interleave(&mut out[2 * whole..], lo, hi, lo_first);
+}
+
+pub(crate) fn interleave_f32(
+    level: Level,
+    out: &mut [f32],
+    lo: &[f32],
+    hi: &[f32],
+    lo_first: bool,
+) {
+    dispatch!(level, simd => interleave(simd, out, lo, hi, lo_first));
+}
+
+/// The irreversible colour transform in place.
+#[inline(always)]
+fn ict<S: Simd>(simd: S, y: &mut [f32], cb: &mut [f32], cr: &mut [f32]) {
+    let len = y.len().min(cb.len()).min(cr.len());
+    let (y, cb, cr) = (&mut y[..len], &mut cb[..len], &mut cr[..len]);
+    let k = |v: f32| f32x16::splat(simd, v);
+    let (cr_r, cb_g, cr_g, cb_b) = (k(1.402), k(0.344_136), k(0.714_136), k(1.772));
+    let (ys, yr) = y.as_chunks_mut::<N>();
+    let (us, ur) = cb.as_chunks_mut::<N>();
+    let (vs, vr) = cr.as_chunks_mut::<N>();
+    for ((y, u), v) in ys.iter_mut().zip(us.iter_mut()).zip(vs.iter_mut()) {
+        let (l, cu, cv) = (
+            f32x16::from_slice(simd, y),
+            f32x16::from_slice(simd, u),
+            f32x16::from_slice(simd, v),
+        );
+        (l + cr_r * cv).store_slice(y);
+        (l - cb_g * cu - cr_g * cv).store_slice(u);
+        (l + cb_b * cu).store_slice(v);
+    }
+    kernels::ict_f32(yr, ur, vr);
+}
+
+pub(crate) fn ict_f32(level: Level, y: &mut [f32], cb: &mut [f32], cr: &mut [f32]) {
+    dispatch!(level, simd => ict(simd, y, cb, cr));
+}
+
+/// Rows of floating-point samples of 8-bit components to interleaved
+/// bytes, as [`kernels::pack_f32`] does.
+#[inline(always)]
+fn pack<S: Simd>(simd: S, out: &mut [u8], rows: &[&[f32]], width: usize) {
+    let n = rows.len();
+    let whole = width / N * N;
+    let (low, high, level) = (
+        f32x16::splat(simd, 0.0),
+        f32x16::splat(simd, 255.0),
+        f32x16::splat(simd, 128.0),
+    );
+    let mut bytes = [[0i32; N]; 4];
+    for x0 in (0..whole).step_by(N) {
+        for (c, row) in rows.iter().enumerate() {
+            let v = f32x16::from_slice(simd, &row[x0..x0 + N]);
+            let v = (v.round_ties_even() + level).max(low).min(high);
+            i32x16::truncate_from(v).store_slice(&mut bytes[c]);
+        }
+        let px = &mut out[x0 * n..(x0 + N) * n];
+        for (x, p) in px.chunks_exact_mut(n).enumerate() {
+            for (c, v) in p.iter_mut().enumerate() {
+                *v = bytes[c][x] as u8;
+            }
+        }
+    }
+    let tail: [&[f32]; 4] = std::array::from_fn(|c| rows.get(c).map_or(&[][..], |r| &r[whole..]));
+    kernels::pack_f32(&mut out[whole * n..], &tail[..n], width - whole);
+}
+
+pub(crate) fn pack_f32(level: Level, out: &mut [u8], rows: &[&[f32]], width: usize) {
+    dispatch!(level, simd => pack(simd, out, rows, width));
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,405 @@
+use super::*;
+use crate::transform::tests::analyse_97;
+use crate::transform::{BandBuf, Coef, synthesize_level};
+use crate::{Codestream, Mode};
+use proptest::prelude::*;
+
+/// A main header for one 8-bit component over `x0..x1` by `y0..y1`, one
+/// tile, `levels` levels of the 5/3 or the 9/7.
+fn header(x0: u32, y0: u32, x1: u32, y1: u32, levels: u8, reversible: bool) -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    let mut segment = |code: u16, body: &[u8]| {
+        b.extend_from_slice(&code.to_be_bytes());
+        b.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        b.extend_from_slice(body);
+    };
+    let mut siz = vec![0, 0];
+    for v in [x1, y1, x0, y0, x1, y1, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+    segment(0xFF51, &siz);
+    segment(
+        0xFF52,
+        &[0, 0, 0, 1, 0, levels, 4, 4, 0, u8::from(reversible)],
+    );
+    let bands = 3 * usize::from(levels) + 1;
+    let qcd: Vec<u8> = if reversible {
+        std::iter::once(2 << 5)
+            .chain(std::iter::repeat_n(10 << 3, bands))
+            .collect()
+    } else {
+        let v: u16 = 8 << 11;
+        std::iter::once(2 << 5 | 2)
+            .chain((0..bands).flat_map(|_| v.to_be_bytes()))
+            .collect()
+    };
+    segment(0xFF5C, &qcd);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+#[derive(Clone, Debug)]
+struct Case {
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    levels: u8,
+    reduce: u8,
+    seed: u64,
+}
+
+fn cases() -> impl Strategy<Value = Case> {
+    (0u32..20, 0u32..20, 1u32..48, 1u32..48, 0u8..5, any::<u64>()).prop_flat_map(
+        |(x0, y0, w, h, levels, seed)| {
+            (0..=levels).prop_map(move |reduce| Case {
+                x0,
+                y0,
+                w,
+                h,
+                levels,
+                reduce,
+                seed,
+            })
+        },
+    )
+}
+
+/// A little generator for band values.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, range: i32) -> i32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % (2 * range as u64 + 1)) as i32 - range
+    }
+}
+
+/// The subbands' values in the whole-plane transform's units, band by band
+/// in the chain's order, and that transform's output.
+fn reference<T: Coef + Default>(
+    tile: &Tile,
+    top: usize,
+    seed: u64,
+    range: i32,
+    from: impl Fn(i32) -> T,
+) -> (Vec<Vec<T>>, Vec<T>) {
+    let mut rng = Rng(seed | 1);
+    let res = tile.comp_resolutions(0);
+    let mut bands = Vec::new();
+    for r in &res[..=top] {
+        for b in tile.res_bands(r) {
+            bands.push(
+                (0..b.rect.area())
+                    .map(|_| from(rng.next(range)))
+                    .collect::<Vec<T>>(),
+            );
+        }
+    }
+    let mut cur = bands[0].clone();
+    let mut cur_rect = res[0].rect;
+    let (mut out, mut line, mut ext) = (Vec::new(), Vec::new(), Vec::new());
+    for (r, level) in res[1..=top].iter().enumerate() {
+        let rb = tile.res_bands(level);
+        let view = |i: usize| BandBuf {
+            x0: rb[i].rect.x0,
+            y0: rb[i].rect.y0,
+            width: rb[i].rect.width(),
+            height: rb[i].rect.height(),
+            data: &bands[1 + 3 * r + i][..],
+        };
+        let ll = BandBuf {
+            x0: cur_rect.x0,
+            y0: cur_rect.y0,
+            width: cur_rect.width(),
+            height: cur_rect.height(),
+            data: &cur,
+        };
+        let rr = level.rect;
+        synthesize_level(
+            &ll,
+            &view(0),
+            &view(1),
+            &view(2),
+            (rr.x0, rr.y0, rr.x1, rr.y1),
+            &mut out,
+            &mut line,
+            &mut ext,
+        );
+        std::mem::swap(&mut cur, &mut out);
+        cur_rect = rr;
+    }
+    (bands, cur)
+}
+
+/// Lays a case's tile out.
+fn layout(case: &Case, reversible: bool) -> Tile {
+    let bytes = header(
+        case.x0,
+        case.y0,
+        case.x0 + case.w,
+        case.y0 + case.h,
+        case.levels,
+        reversible,
+    );
+    let cs = Codestream::parse(&bytes, Mode::Lenient).unwrap();
+    let mut tile = Tile::default();
+    tile.layout(&cs, cs.siz.tile_rect(0), cs.tile_params(0))
+        .unwrap();
+    tile
+}
+
+fn run<T: Lane>(tile: &Tile, c: &mut Chain<T>, ops: &Ops<T>, mut each: impl FnMut(u32, &[T])) {
+    let mut t1 = tier1::Decoder::default();
+    let mut gather = Vec::new();
+    let mut w = Warnings::new(Mode::Lenient);
+    let mut ctx = Ctx {
+        data: &[],
+        tile,
+        tile_index: 0,
+        t1: &mut t1,
+        gather: &mut gather,
+        w: &mut w,
+        layers: u16::MAX,
+        cancel: None,
+        level: fearless_simd::Level::new(),
+    };
+    let rect = c.rect();
+    for y in rect.y0..rect.y1 {
+        let line = c.line(y, ops, &mut ctx).unwrap();
+        assert_eq!(line.len(), rect.width() as usize);
+        each(y, line);
+    }
+}
+
+/// Fills a chain's strips with whole subbands: `value(band, i, fold)` gives
+/// sample `i` of band `band`, `fold` the factor the chain folded in.
+fn fill<T: Lane>(c: &mut Chain<T>, unit: f64, value: impl Fn(usize, usize, f64) -> T) {
+    let count = 1 + 3 * c.level_count;
+    for (k, s) in c.strips[..count].iter_mut().enumerate() {
+        let fold = if s.band.step == 0.0 {
+            1.0
+        } else {
+            s.factor / (s.band.step * unit)
+        };
+        s.samples.clear();
+        let w = s.width;
+        for y in 0..s.band.rect.height() as usize {
+            for x in 0..s.stride {
+                s.samples.push(if x < w {
+                    value(k, y * w + x, fold)
+                } else {
+                    T::default()
+                });
+            }
+        }
+        s.y0 = s.band.rect.y0;
+        s.y1 = s.band.rect.y1;
+        s.next = s.band.bh;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(400))]
+
+    /// The 5/3 line by line, in either width, is the whole-plane 5/3 exactly.
+    #[test]
+    fn reversible_lines_match_the_whole_plane_transform(case in cases()) {
+        for wide in [false, true] {
+            let tile = layout(&case, true);
+            let top = usize::from(case.levels - case.reduce);
+            let (bands, want) = reference::<i32>(&tile, top, case.seed, 300, |v| v);
+            let rect = tile.comp_resolutions(0)[top].rect;
+            let width = rect.width() as usize;
+            let check = |y: u32, line: &[i64]| {
+                let row = &want[(y - rect.y0) as usize * width..][..width];
+                let row: Vec<i64> = row.iter().map(|&v| i64::from(v)).collect();
+                assert_eq!(line, &row[..], "row {y} of {case:?}");
+            };
+            if wide {
+                let mut c = Chain::default();
+                c.setup(&Setup { tile: &tile, comp: 0, top: top as u8, precision: 8, roi: 0, style: 0 }, &REV_I32, false);
+                fill(&mut c, 0.5, |k, i, _| bands[k][i]);
+                run(&tile, &mut c, &REV_I32, |y, line| {
+                    check(y, &line.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
+                });
+            } else {
+                let mut c = Chain::default();
+                c.setup(&Setup { tile: &tile, comp: 0, top: top as u8, precision: 8, roi: 0, style: 0 }, &REV_I16, false);
+                fill(&mut c, 0.5, |k, i, _| bands[k][i] as i16);
+                run(&tile, &mut c, &REV_I16, |y, line| {
+                    check(y, &line.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
+                });
+            }
+        }
+    }
+
+    /// The 9/7 line by line in `f32`, K folded in, follows the whole-plane
+    /// 9/7 on any subbands.
+    #[test]
+    fn irreversible_lines_follow_the_whole_plane_transform(case in cases()) {
+        let tile = layout(&case, false);
+        let top = usize::from(case.levels - case.reduce);
+        let (bands, want) = reference::<f32>(&tile, top, case.seed, 60, |v| v as f32);
+        let rect = tile.comp_resolutions(0)[top].rect;
+        let width = rect.width() as usize;
+        let setup = Setup { tile: &tile, comp: 0, top: top as u8, precision: 8, roi: 0, style: 0 };
+        let mut c = Chain::default();
+        c.setup(&setup, &IRR_F32, false);
+        fill(&mut c, 0.5, |k, i, fold| (f64::from(bands[k][i]) * fold) as f32);
+        run(&tile, &mut c, &IRR_F32, |y, line| {
+            let row = &want[(y - rect.y0) as usize * width..][..width];
+            for (g, w) in line.iter().zip(row) {
+                assert!((g - w).abs() <= 1e-3 * w.abs().max(1.0), "row {y}: {g} vs {w} in {case:?}");
+            }
+        });
+    }
+
+    /// In 16-bit fixed point the 9/7 gives back any 8-bit image, noise
+    /// included, within a code value, at every resolution.
+    #[test]
+    fn fixed_point_lines_give_back_an_image(case in cases(), noise in any::<bool>()) {
+        let tile = layout(&case, false);
+        let image = picture(&case, noise);
+        fixed_point_matches(&case, &tile, &image);
+    }
+}
+
+/// An 8-bit image, centred on zero, over a case's area: noise, or a smooth
+/// picture with a full-contrast checkerboard in one corner.
+fn picture(case: &Case, noise: bool) -> Vec<f64> {
+    let mut rng = Rng(case.seed | 1);
+    let (w, h) = (case.w, case.h);
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            if noise {
+                f64::from(rng.next(128).clamp(-128, 127))
+            } else if x < w / 2 && y < h / 2 {
+                if (x + y) % 2 == 0 { 127.0 } else { -128.0 }
+            } else {
+                f64::from((x * 7 + y * 5) % 256) - 128.0
+            }
+        })
+        .collect()
+}
+
+/// The forward 9/7 of an image over a tile's component, as subbands in the
+/// chain's order, and each resolution's low band, coarsest first.
+fn analyse(tile: &Tile, image: &[f64]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let res = tile.comp_resolutions(0);
+    let levels = res.len() - 1;
+    let mut cur = image.to_vec();
+    let mut highs: Vec<Vec<Vec<f64>>> = Vec::new();
+    let mut lows = vec![cur.clone()];
+    for r in (1..=levels).rev() {
+        let rect = res[r].rect;
+        let (w, h) = (rect.width() as usize, rect.height() as usize);
+        let h = if w == 0 { 0 } else { h };
+        let w = if h == 0 { 0 } else { w };
+        // Vertically, then horizontally (F.4.2): the reverse of synthesis.
+        for x in 0..w {
+            let col: Vec<f64> = (0..h).map(|y| cur[y * w + x]).collect();
+            for (y, v) in analyse_97(&col, rect.y0).into_iter().enumerate() {
+                cur[y * w + x] = v;
+            }
+        }
+        for y in 0..h {
+            let row = analyse_97(&cur[y * w..(y + 1) * w], rect.x0);
+            cur[y * w..(y + 1) * w].copy_from_slice(&row);
+        }
+        let take = |b: &Band| -> Vec<f64> {
+            let (xob, yob) = b.orient.offsets();
+            let mut out = Vec::new();
+            for v in b.rect.y0..b.rect.y1 {
+                for u in b.rect.x0..b.rect.x1 {
+                    let (x, y) = (2 * u + xob - rect.x0, 2 * v + yob - rect.y0);
+                    out.push(cur[y as usize * w + x as usize]);
+                }
+            }
+            out
+        };
+        highs.push(tile.res_bands(&res[r]).iter().map(take).collect());
+        let low = &res[r - 1].rect;
+        let mut ll = Vec::new();
+        for v in low.y0..low.y1 {
+            for u in low.x0..low.x1 {
+                ll.push(cur[(2 * v - rect.y0) as usize * w + (2 * u - rect.x0) as usize]);
+            }
+        }
+        cur = ll;
+        lows.push(cur.clone());
+    }
+    let mut bands = vec![cur];
+    for level in highs.into_iter().rev() {
+        bands.extend(level);
+    }
+    lows.reverse();
+    (bands, lows)
+}
+
+fn fixed_point_matches(case: &Case, tile: &Tile, image: &[f64]) {
+    let (bands, lows) = analyse(tile, image);
+    let top = usize::from(case.levels - case.reduce);
+    let rect = tile.comp_resolutions(0)[top].rect;
+    let width = rect.width() as usize;
+    let unit = f64::from(1u32 << (FIX - 8));
+    let setup = Setup {
+        tile,
+        comp: 0,
+        top: top as u8,
+        precision: 8,
+        roi: 0,
+        style: 0,
+    };
+    let mut c = Chain::default();
+    c.setup(&setup, &IRR_I16, true);
+    fill(&mut c, unit / 2.0, |k, i, fold| {
+        (bands[k][i] * fold * unit).round() as i16
+    });
+    let want = &lows[top];
+    run(tile, &mut c, &IRR_I16, |y, line| {
+        let row = &want[(y - rect.y0) as usize * width..][..width];
+        for (g, w) in line.iter().zip(row) {
+            let g = f64::from(*g) / unit;
+            assert!((g - w).abs() <= 1.0, "row {y}: {g} vs {w} in {case:?}");
+        }
+    });
+}
+
+#[test]
+fn full_contrast_patterns_stay_within_sixteen_bits() {
+    for (w, h) in [(64, 64), (33, 17), (2, 40)] {
+        let case = Case {
+            x0: 0,
+            y0: 0,
+            w,
+            h,
+            levels: 5,
+            reduce: 0,
+            seed: 1,
+        };
+        let tile = layout(&case, false);
+        // Every 2x2 phase of the checkerboard, and stripes either way.
+        for pattern in 0..6u32 {
+            let image: Vec<f64> = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let on = match pattern {
+                        0 => (x + y) % 2 == 0,
+                        1 => (x + y) % 2 == 1,
+                        2 => x % 2 == 0,
+                        3 => y % 2 == 0,
+                        4 => (x / 2 + y / 2) % 2 == 0,
+                        _ => (x % 3 == 0) ^ (y % 2 == 0),
+                    };
+                    if on { 127.0 } else { -128.0 }
+                })
+                .collect();
+            fixed_point_matches(&case, &tile, &image);
+        }
+    }
+}

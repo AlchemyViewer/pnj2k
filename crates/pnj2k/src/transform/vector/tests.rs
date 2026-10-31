@@ -1,0 +1,130 @@
+use super::*;
+use proptest::prelude::*;
+
+/// Every instruction set level the host can run, best first.
+fn levels() -> Vec<Level> {
+    let best = Level::new();
+    #[allow(unused_mut)]
+    let mut all = vec![best];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        all.extend(best.as_avx512().map(Level::Avx512));
+        all.extend(best.as_avx2().map(Level::Avx2));
+        all.extend(best.as_sse4_2().map(Level::Sse4_2));
+        all.extend(best.as_sse2().map(Level::Sse2));
+    }
+    all.push(Level::baseline());
+    all
+}
+
+fn floats(n: usize) -> impl Strategy<Value = Vec<f32>> {
+    proptest::collection::vec(-5000.0f32..5000.0, n)
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|f| f.to_bits()).collect()
+}
+
+proptest! {
+    #[test]
+    fn steps_match_their_scalar_form(
+        (x, a, b) in (0usize..70).prop_flat_map(|n| (floats(n), floats(n + 3), floats(n + 1)))
+    ) {
+        type Step = fn(Level, &mut [f32], &[f32], &[f32]);
+        let steps: [(Step, f32); 4] = [
+            (delta_f32, DELTA),
+            (gamma_f32, GAMMA),
+            (beta_f32, BETA),
+            (alpha_f32, ALPHA),
+        ];
+        for (kernel, c) in steps {
+            let mut want = x.clone();
+            kernels::irr_step_f32(&mut want, &a, &b, c);
+            for level in levels() {
+                let mut got = x.clone();
+                kernel(level, &mut got, &a, &b);
+                prop_assert_eq!(bits(&got), bits(&want), "{:?}", level);
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_matches_its_scalar_form(x in (0usize..70).prop_flat_map(floats), f in 1.0f32..2.0) {
+        let mut want = x.clone();
+        kernels::scale_f32(&mut want, f);
+        for level in levels() {
+            let mut got = x.clone();
+            scale_f32(level, &mut got, f);
+            prop_assert_eq!(bits(&got), bits(&want), "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn transfers_match_their_scalar_form(
+        mags in proptest::collection::vec(any::<u32>(), 0..70),
+        f in 0.0001f32..10.0,
+    ) {
+        // Tier-1 never gives a zero magnitude a sign.
+        let mags: Vec<u32> = mags.into_iter().map(|m| if m & !NEG == 0 { 0 } else { m }).collect();
+        let mut want = vec![0.0; mags.len()];
+        kernels::transfer_irr_f32(&mut want, &mags, f);
+        for level in levels() {
+            let mut got = vec![0.0; mags.len()];
+            transfer_f32(level, &mut got, &mags, f);
+            prop_assert_eq!(bits(&got), bits(&want), "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn interleaving_matches_its_scalar_form(n in 1usize..80, lo_first in any::<bool>()) {
+        let first = n - n / 2;
+        let (lo_len, hi_len) = if lo_first { (first, n / 2) } else { (n / 2, first) };
+        let lo: Vec<f32> = (0..lo_len).map(|i| i as f32).collect();
+        let hi: Vec<f32> = (0..hi_len).map(|i| -(i as f32) - 0.5).collect();
+        let mut want = vec![0.0; n];
+        kernels::interleave(&mut want, &lo, &hi, lo_first);
+        for level in levels() {
+            let mut got = vec![0.0; n];
+            interleave_f32(level, &mut got, &lo, &hi, lo_first);
+            prop_assert_eq!(bits(&got), bits(&want), "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn the_colour_transform_matches_its_scalar_form(
+        (y, cb, cr) in (0usize..70).prop_flat_map(|n| (floats(n), floats(n), floats(n)))
+    ) {
+        let (mut wy, mut wu, mut wv) = (y.clone(), cb.clone(), cr.clone());
+        kernels::ict_f32(&mut wy, &mut wu, &mut wv);
+        for level in levels() {
+            let (mut gy, mut gu, mut gv) = (y.clone(), cb.clone(), cr.clone());
+            ict_f32(level, &mut gy, &mut gu, &mut gv);
+            prop_assert_eq!(bits(&gy), bits(&wy), "{:?}", level);
+            prop_assert_eq!(bits(&gu), bits(&wu), "{:?}", level);
+            prop_assert_eq!(bits(&gv), bits(&wv), "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn packing_matches_its_scalar_form(
+        channels in 1usize..=4,
+        width in 0usize..70,
+        seed in proptest::collection::vec(-300.0f32..300.0, 280),
+    ) {
+        let rows: Vec<Vec<f32>> = (0..channels)
+            .map(|c| {
+                (0..width)
+                    .map(|x| seed[(c * 70 + x) % seed.len()] + 0.5 * (x % 3) as f32)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = rows.iter().map(|r| &r[..]).collect();
+        let mut want = vec![0u8; width * channels];
+        kernels::pack_f32(&mut want, &refs, width);
+        for level in levels() {
+            let mut got = vec![0u8; width * channels];
+            pack_f32(level, &mut got, &refs, width);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+}

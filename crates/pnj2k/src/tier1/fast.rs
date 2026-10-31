@@ -197,13 +197,14 @@ const INITIAL: [u8; 19] = {
 ///
 /// The code register `C` sits in the top 16 bits of a 64-bit word, with up
 /// to 48 bits of the codeword read ahead below it; the interval `A` is held
-/// at the same scale. `d` is the smaller of `C` and `A - 0x8000`, and the
+/// at the same scale. `D` is the smaller of `C` and `A - 0x8000`, and the
 /// two offsets give `A` and `C` back from it, so that while a decision
-/// leaves both above their bounds only `d` moves.
+/// leaves both above their bounds only `D` moves. `D` is the caller's, a
+/// local of each pass that stays in a register; the rest is touched only
+/// when a decision falls below a bound.
 struct Mq<'a> {
     data: &'a [u8],
     pos: usize,
-    d: i64,
     a_off: u64,
     c_off: u64,
     /// Bits read ahead below the code register.
@@ -213,24 +214,24 @@ struct Mq<'a> {
 }
 
 impl<'a> Mq<'a> {
-    /// Starts decoding `data`, which ends with 0xFF 0xFF (INITDEC).
-    fn new(data: &'a [u8]) -> Self {
+    /// Starts decoding `data`, which ends with 0xFF 0xFF (INITDEC), giving
+    /// the decoder and `D`.
+    fn new(data: &'a [u8]) -> (Self, i64) {
         debug_assert!(data.ends_with(&[0xFF, 0xFF]));
         let mut mq = Self {
             data,
             pos: 1,
-            d: 0,
             a_off: 0,
-            c_off: u64::from(data[0]) << 48,
+            c_off: 0,
             bits: 0,
             marker: false,
         };
-        let mut c = mq.c_off;
+        let mut c = u64::from(data[0]) << 48;
         mq.refill(&mut c);
         c <<= 7;
         mq.bits -= 7;
-        mq.settle(1 << 63, c);
-        mq
+        let d = mq.settle(1 << 63, c);
+        (mq, d)
     }
 
     /// Reads bytes into `c` until at least 41 bits lie ahead (BYTEIN). After
@@ -260,52 +261,49 @@ impl<'a> Mq<'a> {
         }
     }
 
-    /// Sets the register's state from `a` and `c`, `a` at least `1 << 63`.
+    /// Sets the offsets from `a` and `c`, `a` at least `1 << 63`, giving
+    /// `D`.
     #[inline]
-    fn settle(&mut self, a: u64, c: u64) {
+    fn settle(&mut self, a: u64, c: u64) -> i64 {
         let d = c.min(a - (1 << 63));
-        self.d = d as i64;
         self.a_off = a - d;
         self.c_off = c - d;
+        d as i64
     }
 
     /// Decodes one decision in the context whose state is `cx` (DECODE).
     #[inline(always)]
-    fn decode(&mut self, cx: &mut u8) -> u32 {
+    fn decode(&mut self, d: &mut i64, cx: &mut u8) -> u32 {
         let e = TABLE[usize::from(*cx)];
-        self.d -= e.qe;
-        if self.d >= 0 {
+        let next = *d - e.qe;
+        if next >= 0 {
+            *d = next;
             return u32::from(*cx & 1);
         }
-        self.exchange(cx)
+        let (next, bit) = self.exchange(next, cx);
+        *d = next;
+        bit
     }
 
-    /// A decision that falls below a bound: the full procedure, with the
-    /// exchanges and renormalisation.
+    /// A decision that falls below a bound, `d` already less Qe: the full
+    /// procedure, with the exchanges and renormalisation, without a branch
+    /// on the symbol.
     #[inline(never)]
-    fn exchange(&mut self, cx: &mut u8) -> u32 {
+    fn exchange(&mut self, d: i64, cx: &mut u8) -> (i64, u32) {
         let e = TABLE[usize::from(*cx)];
         let qe = e.qe as u64;
-        let before = self.d.wrapping_add(e.qe) as u64;
-        let mut a = self.a_off.wrapping_add(before) - qe;
-        let mut c = self.c_off.wrapping_add(before);
-        let mps = u32::from(*cx & 1);
-        let lps = if c < qe {
-            // The lower sub-interval: C stays.
-            let lps = a >= qe;
-            a = qe;
-            lps
-        } else {
-            c -= qe;
-            a < qe
-        };
-        let d = if lps {
-            *cx = e.nlps;
-            mps ^ 1
-        } else {
-            *cx = e.nmps;
-            mps
-        };
+        let before = d.wrapping_add(e.qe) as u64;
+        let a0 = self.a_off.wrapping_add(before) - qe;
+        let c0 = self.c_off.wrapping_add(before);
+        // The lower sub-interval leaves C and takes Qe as the interval; the
+        // upper takes Qe from C. Where the sub-interval taken is the smaller,
+        // the symbols are exchanged.
+        let lower = c0 < qe;
+        let mut c = if lower { c0 } else { c0 - qe };
+        let mut a = if lower { qe } else { a0 };
+        let lps = lower == (a0 >= qe);
+        let bit = u32::from(*cx & 1) ^ u32::from(lps);
+        *cx = if lps { e.nlps } else { e.nmps };
         let n = a.leading_zeros();
         a <<= n;
         c <<= n;
@@ -313,8 +311,7 @@ impl<'a> Mq<'a> {
         if self.bits < 16 {
             self.refill(&mut c);
         }
-        self.settle(a, c);
-        d
+        (self.settle(a, c), bit)
     }
 }
 
@@ -390,22 +387,22 @@ impl Fast {
             zc,
             mag: 0,
         };
-        let mut mq = Mq::new(data);
+        let (mut mq, mut d) = Mq::new(data);
         let mut cx = INITIAL;
         let mut plane = planes - 1;
-        b.cleanup(&mut mq, &mut cx, plane);
+        b.cleanup(&mut mq, &mut d, &mut cx, plane);
         let mut k = 1;
         while k < passes {
             plane -= 1;
-            b.significance(&mut mq, &mut cx, plane);
+            b.significance(&mut mq, &mut d, &mut cx, plane);
             if k + 1 >= passes {
                 break;
             }
-            b.refinement(&mut mq, &mut cx, plane);
+            b.refinement(&mut mq, &mut d, &mut cx, plane);
             if k + 2 >= passes {
                 break;
             }
-            b.cleanup(&mut mq, &mut cx, plane);
+            b.cleanup(&mut mq, &mut d, &mut cx, plane);
             k += 3;
         }
         faults
@@ -457,7 +454,15 @@ impl Block<'_> {
     /// Decodes row `r`'s sign, from the neighbours in `f` and the columns
     /// on either side.
     #[inline(always)]
-    fn sign(&self, mq: &mut Mq<'_>, cx: &mut [u8; 19], f: u32, i: usize, r: u32) -> u32 {
+    fn sign(
+        &self,
+        mq: &mut Mq<'_>,
+        d: &mut i64,
+        cx: &mut [u8; 19],
+        f: u32,
+        i: usize,
+        r: u32,
+    ) -> u32 {
         let west = self.words[i - 1];
         let east = self.words[i + 1];
         let index = (f >> (3 * r + 1) & 1)
@@ -469,14 +474,16 @@ impl Block<'_> {
             | (f >> (3 * r + 5) & 1) << 6
             | (east >> (19 + r) & 1) << 7;
         let t = u32::from(SC[index as usize]);
-        mq.decode(&mut cx[CTX_SIGN + (t & 7) as usize]) ^ (t >> 3)
+        mq.decode(d, &mut cx[CTX_SIGN + (t & 7) as usize]) ^ (t >> 3)
     }
 
     /// Zero coding of row `r` and, where it becomes significant, its sign.
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn zero_code(
         &mut self,
         mq: &mut Mq<'_>,
+        d: &mut i64,
         cx: &mut [u8; 19],
         f: &mut u32,
         i: usize,
@@ -484,14 +491,15 @@ impl Block<'_> {
         m: usize,
     ) {
         let ctx = self.zc[(*f >> (3 * r) & 0x1FF) as usize];
-        if mq.decode(&mut cx[usize::from(ctx)]) != 0 {
-            let neg = self.sign(mq, cx, *f, i, r);
+        if mq.decode(d, &mut cx[usize::from(ctx)]) != 0 {
+            let neg = self.sign(mq, d, cx, *f, i, r);
             self.mags[m] = self.mag | neg << 31;
             self.set_significant(f, i, r, neg);
         }
     }
 
-    fn significance(&mut self, mq: &mut Mq<'_>, cx: &mut [u8; 19], plane: u32) {
+    fn significance(&mut self, mq: &mut Mq<'_>, reg: &mut i64, cx: &mut [u8; 19], plane: u32) {
+        let mut d = *reg;
         self.mag = 3 << plane;
         let w = self.w;
         for s in 0..self.stripes {
@@ -505,16 +513,18 @@ impl Block<'_> {
                 for r in 0..4 {
                     if f & (sig(r) | visited(r)) == 0 && f >> (3 * r) & NEIGHBOURS != 0 {
                         let m = (4 * s + r as usize) * w + x;
-                        self.zero_code(mq, cx, &mut f, i, r, m);
+                        self.zero_code(mq, &mut d, cx, &mut f, i, r, m);
                         f |= visited(r);
                     }
                 }
                 self.words[i] = f;
             }
         }
+        *reg = d;
     }
 
-    fn refinement(&mut self, mq: &mut Mq<'_>, cx: &mut [u8; 19], plane: u32) {
+    fn refinement(&mut self, mq: &mut Mq<'_>, reg: &mut i64, cx: &mut [u8; 19], plane: u32) {
+        let mut d = *reg;
         let half = 1u32 << plane;
         let w = self.w;
         for s in 0..self.stripes {
@@ -534,7 +544,7 @@ impl Block<'_> {
                         } else {
                             14
                         };
-                        let bit = mq.decode(&mut cx[ctx]);
+                        let bit = mq.decode(&mut d, &mut cx[ctx]);
                         let m = (4 * s + r as usize) * w + x;
                         self.mags[m] = self.mags[m].wrapping_add(bit << (plane + 1)) - half;
                         f |= refined(r);
@@ -543,9 +553,11 @@ impl Block<'_> {
                 self.words[i] = f;
             }
         }
+        *reg = d;
     }
 
-    fn cleanup(&mut self, mq: &mut Mq<'_>, cx: &mut [u8; 19], plane: u32) {
+    fn cleanup(&mut self, mq: &mut Mq<'_>, reg: &mut i64, cx: &mut [u8; 19], plane: u32) {
+        let mut d = *reg;
         self.mag = 3 << plane;
         let w = self.w;
         for s in 0..self.stripes {
@@ -562,15 +574,15 @@ impl Block<'_> {
                 if f == 0 {
                     // Run-length mode: four rows with nothing significant
                     // around them.
-                    if mq.decode(&mut cx[CTX_RUN]) == 0 {
+                    if mq.decode(&mut d, &mut cx[CTX_RUN]) == 0 {
                         continue;
                     }
                     let u = &mut cx[CTX_UNIFORM];
-                    let r = mq.decode(u) << 1;
-                    let r = r | mq.decode(u);
+                    let r = mq.decode(&mut d, u) << 1;
+                    let r = r | mq.decode(&mut d, u);
                     // Every neighbour is insignificant: the first sign
                     // context, no flip.
-                    let neg = mq.decode(&mut cx[CTX_SIGN]);
+                    let neg = mq.decode(&mut d, &mut cx[CTX_SIGN]);
                     self.mags[(4 * s + r as usize) * w + x] = self.mag | neg << 31;
                     self.set_significant(&mut f, i, r, neg);
                     first = r + 1;
@@ -578,12 +590,13 @@ impl Block<'_> {
                 for r in first..4 {
                     if f & (sig(r) | visited(r)) == 0 {
                         let m = (4 * s + r as usize) * w + x;
-                        self.zero_code(mq, cx, &mut f, i, r, m);
+                        self.zero_code(mq, &mut d, cx, &mut f, i, r, m);
                     }
                 }
                 self.words[i] = f & keep;
             }
         }
+        *reg = d;
     }
 }
 

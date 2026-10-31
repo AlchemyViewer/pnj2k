@@ -7,6 +7,7 @@ mod decoder;
 mod error;
 mod limits;
 mod output;
+mod pipeline;
 mod tier1;
 mod tier2;
 mod tile;

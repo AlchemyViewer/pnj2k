@@ -2,7 +2,7 @@ use super::*;
 use proptest::prelude::*;
 
 /// The forward 5/3 (1D_SD, F.4.8.1), for round trips.
-fn analyse_53(x: &[i32], i0: u32) -> Vec<i32> {
+pub(crate) fn analyse_53(x: &[i32], i0: u32) -> Vec<i32> {
     let n = x.len();
     if n == 1 {
         return vec![if i0 % 2 == 1 { 2 * x[0] } else { x[0] }];
@@ -24,7 +24,7 @@ fn analyse_53(x: &[i32], i0: u32) -> Vec<i32> {
 }
 
 /// The forward 9/7 (F.4.8.2).
-fn analyse_97(x: &[f64], i0: u32) -> Vec<f64> {
+pub(crate) fn analyse_97(x: &[f64], i0: u32) -> Vec<f64> {
     let n = x.len();
     if n == 1 {
         return vec![if i0 % 2 == 1 { 2.0 * x[0] } else { x[0] }];

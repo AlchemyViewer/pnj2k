@@ -16,6 +16,11 @@
 //! - A code-block takes the contributions whose bytes are wholly present;
 //!   a contribution cut short is dropped, and so is every later one to that
 //!   block.
+//!
+//! Reading can be made resumable: every change a packet makes is logged
+//! until the packet has been read whole, so that where the data ends inside
+//! a packet, that packet's changes can be put back and the packet read
+//! again from a longer prefix of the same data.
 
 mod bits;
 mod progression;
@@ -24,13 +29,14 @@ mod tagtree;
 use std::ops::ControlFlow;
 
 pub(crate) use bits::{Bits, Cut};
-pub(crate) use tagtree::TagTree;
+pub(crate) use tagtree::TagTrees;
 
-use crate::codestream::{Codestream, block_style};
+use crate::codestream::{Codestream, Rect, block_style};
 use crate::error::Warnings;
-use crate::tile::{CodeBlock, Res, Segment, Tile, TileParams};
+use crate::tile::{CodeBlock, Contribution, NONE, Precinct, Tile, TileParams};
 use crate::{Error, Warning};
 use progression::{Order, Packet};
+use tagtree::Node;
 
 /// The coding pass that ends the codeword segment holding pass `p`
 /// (T.800 Table D.9), exclusive.
@@ -52,19 +58,22 @@ pub(crate) fn segment_end(style: u8, p: u32) -> u32 {
 
 /// Which code-blocks' data a decode keeps: components and the resolutions
 /// up to a limit for each, and layers up to a count.
-pub(crate) struct Keep {
+pub(crate) struct Keep<'k> {
     /// The highest resolution kept for each component, or `None` for a
     /// component whose data is not needed.
-    pub(crate) resolutions: Vec<Option<u8>>,
+    pub(crate) resolutions: &'k [Option<u8>],
     pub(crate) layers: u16,
 }
 
 /// One code-block's entry in a packet header.
+#[derive(Clone, Copy, Debug)]
 struct Entry {
-    band: u8,
+    /// The code-block's index in [`Tile::blocks`].
     block: u32,
-    /// Passes and byte length for each codeword segment it adds to.
-    lens: Vec<(u32, u32)>,
+    /// Its passes and byte lengths, one pair for each codeword segment it
+    /// adds to, in [`Scratch::lens`].
+    lens: u32,
+    count: u32,
 }
 
 enum Bad {
@@ -78,23 +87,100 @@ impl From<Cut> for Bad {
     }
 }
 
+/// A change a packet made, as the state before it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Change {
+    Node(u32, Node),
+    Block(u32, CodeBlock),
+    Precinct(u32, Precinct),
+}
+
 /// Where packet headers come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Headers {
     /// From the packet data, before each body.
     Inline,
-    /// From PPM (one run a tile-part) or PPT (one run a tile).
-    Packed {
-        bytes: Vec<u8>,
-        pos: usize,
-        per_part: bool,
-    },
+    /// From PPM, one run a tile-part.
+    PerPart,
+    /// From PPT, one run a tile.
+    PerTile,
 }
 
+#[derive(Clone, Copy, Debug)]
 struct Part {
     start: usize,
     end: usize,
     /// Whether all the data its length claims is present.
     whole: bool,
+}
+
+/// Working memory a decoder keeps for reading packets.
+#[derive(Debug, Default)]
+pub(crate) struct Scratch {
+    parts: Vec<Part>,
+    packed: Vec<u8>,
+    entries: Vec<Entry>,
+    lens: Vec<(u32, u32)>,
+    steps: Vec<(u64, u64)>,
+    log: Vec<Change>,
+    /// Packets the reader has been asked to read.
+    #[cfg(test)]
+    packets: usize,
+}
+
+/// Where a resumable read stopped: the packet to read next, the tile-part
+/// and byte it starts at, and the changes the data's end cut short, to put
+/// back before the packet is read again.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Resume {
+    part: usize,
+    pos: usize,
+    packed_pos: usize,
+    undo: Vec<Change>,
+    /// The contributions there were before the cut packet.
+    contributions: usize,
+    /// Whether every packet of the tile has been read.
+    pub(crate) done: bool,
+}
+
+impl Resume {
+    /// Puts back what the cut packet changed.
+    fn undo(&mut self, tile: &mut Tile) {
+        for change in self.undo.drain(..).rev() {
+            match change {
+                Change::Node(i, n) => tile.tags.restore(i, n),
+                Change::Block(i, b) => {
+                    tile.blocks[i as usize] = b;
+                    if b.last != NONE {
+                        tile.contributions[b.last as usize].next = NONE;
+                    }
+                }
+                Change::Precinct(i, p) => tile.precincts[i as usize] = p,
+            }
+        }
+        tile.contributions.truncate(self.contributions);
+    }
+}
+
+/// Every tile's packets, read whole and resumably, as a codestream that has
+/// been extended keeps them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Packets {
+    /// The length of the data read.
+    pub(crate) len: usize,
+    pub(crate) tiles: Vec<Option<Box<TilePackets>>>,
+}
+
+/// One tile's packets: its code-blocks' contributions from every layer and
+/// resolution, where reading stopped, and what it warned of.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TilePackets {
+    pub(crate) tile: Tile,
+    pub(crate) resume: Resume,
+    pub(crate) warnings: Vec<Warning>,
+    /// The start and claimed end of each tile-part read, to tell whether a
+    /// longer prefix still holds the same tile-parts.
+    pub(crate) parts: Vec<(usize, usize)>,
 }
 
 struct Reader<'a, 'w> {
@@ -103,95 +189,158 @@ struct Reader<'a, 'w> {
     tile: u32,
     sop: bool,
     eph: bool,
-    parts: Vec<Part>,
     /// The tile-part being read, as an index into `parts`.
     part: usize,
     pos: usize,
     headers: Headers,
-    entries: Vec<Entry>,
+    packed_pos: usize,
+    styles: &'a [u8],
+    keep: &'a Keep<'a>,
+    s: &'a mut Scratch,
     w: &'w mut Warnings,
     error: Option<Error>,
+    /// Whether changes are logged.
+    logging: bool,
+    /// Where the walk stopped at the end of the data: the packet's start.
+    stopped: Option<(usize, usize, usize)>,
+    /// The contributions there were before the packet being read.
+    cut_contributions: usize,
 }
 
-/// Reads tile `p.index`'s packets from `data` into `tile`'s code-blocks.
+/// Reads tile `t`'s packets from `data` into `tile`'s code-blocks.
+///
+/// With `resume`, reading is resumable and every packet is kept: `resume`
+/// says where a last read of a shorter prefix stopped, and on return where
+/// this one did.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read(
     cs: &Codestream,
     data: &[u8],
+    t: u32,
+    rect: Rect,
     p: &TileParams,
     tile: &mut Tile,
-    keep: &Keep,
+    keep: &Keep<'_>,
+    styles: &[u8],
     w: &mut Warnings,
+    s: &mut Scratch,
+    mut resume: Option<&mut Resume>,
 ) -> Result<(), Error> {
-    let Some(t) = cs.tiles[p.index as usize].as_deref() else {
+    let Some(ct) = cs.tiles[t as usize].as_deref() else {
         return Ok(());
     };
-    let parts: Vec<Part> = t
-        .parts
-        .iter()
-        .map(|&i| {
-            let tp = &cs.tile_parts[i as usize];
-            let end = tp.claimed_end.min(data.len());
-            Part {
-                start: tp.data_start.min(end),
-                end,
-                whole: end == tp.claimed_end,
-            }
-        })
-        .collect();
-    if parts.is_empty() {
-        return Ok(());
+    s.parts.clear();
+    for &i in &ct.parts {
+        let tp = &cs.tile_parts[i as usize];
+        let end = tp.claimed_end.min(data.len());
+        s.parts.push(Part {
+            start: tp.data_start.min(end),
+            end,
+            whole: end == tp.claimed_end,
+        });
     }
-    let ppm = t
+    let ppm = ct
         .parts
         .first()
         .is_some_and(|&i| !cs.tile_parts[i as usize].ppm.is_empty());
     let headers = if ppm {
-        Headers::Packed {
-            bytes: gather(data, &cs.tile_parts[t.parts[0] as usize].ppm),
-            pos: 0,
-            per_part: true,
-        }
-    } else if !t.ppt.is_empty() {
-        let ranges: Vec<_> = t.ppt.iter().map(|(_, r)| r.clone()).collect();
-        Headers::Packed {
-            bytes: gather(data, &ranges),
-            pos: 0,
-            per_part: false,
-        }
+        Headers::PerPart
+    } else if !ct.ppt.is_empty() {
+        Headers::PerTile
     } else {
         Headers::Inline
     };
+    let (mut part, mut pos, mut packed_pos) = (0, s.parts.first().map_or(0, |p| p.start), 0);
+    if let Some(r) = resume.as_deref_mut() {
+        if r.done {
+            return Ok(());
+        }
+        r.undo(tile);
+        if r.part < s.parts.len() {
+            part = r.part;
+            pos = r.pos.max(s.parts[part].start);
+            packed_pos = r.packed_pos;
+        } else if r.part > 0 {
+            // A tile-part that had not yet begun: start there.
+            part = r.part;
+            pos = s.parts.get(part).map_or(0, |p| p.start);
+        }
+    }
+    if part >= s.parts.len() {
+        if let Some(r) = resume {
+            r.part = part;
+        }
+        return Ok(());
+    }
+    s.packed.clear();
+    match headers {
+        Headers::PerPart => {
+            let i = ct.parts[part];
+            gather(data, &cs.tile_parts[i as usize].ppm, &mut s.packed);
+        }
+        Headers::PerTile => {
+            for (_, r) in &ct.ppt {
+                gather(data, std::slice::from_ref(r), &mut s.packed);
+            }
+        }
+        Headers::Inline => {}
+    }
     let mut r = Reader {
         cs,
         data,
-        tile: p.index,
+        tile: t,
         sop: p.sop,
         eph: p.eph,
-        pos: parts[0].start,
-        parts,
-        part: 0,
+        part,
+        pos,
         headers,
-        entries: Vec::new(),
+        packed_pos,
+        styles,
+        keep,
+        s,
         w,
         error: None,
+        logging: resume.is_some(),
+        stopped: None,
+        cut_contributions: 0,
     };
-    let mut order = Order::new(p.rect, tile, p.layers, p.progression, &p.pocs);
-    let styles: Vec<u8> = p.comps.iter().map(|c| c.style.block_style).collect();
-    let _ = order.visit(|pkt| r.packet(pkt, tile, &styles, keep));
+    let mut steps = std::mem::take(&mut r.s.steps);
+    let mut order = Order::new(rect, p.layers, p.progression, &p.pocs, &mut steps);
+    let walked = order.visit(tile, |tile, pkt| r.packet(pkt, tile));
+    r.s.steps = steps;
+    if let Some(res) = resume {
+        res.undo.clear();
+        res.contributions = tile.contributions.len();
+        match r.stopped {
+            Some((part, pos, packed_pos)) => {
+                // The changes of the packet the data cut short.
+                res.undo.extend_from_slice(&r.s.log);
+                res.contributions = r.cut_contributions;
+                res.part = part;
+                res.pos = pos;
+                res.packed_pos = packed_pos;
+                res.done = false;
+            }
+            None => {
+                res.done = walked.is_continue();
+                res.part = r.part + 1;
+                res.pos = 0;
+                res.packed_pos = 0;
+            }
+        }
+    }
     match r.error {
         Some(e) => Err(e),
         None => Ok(()),
     }
 }
 
-fn gather(data: &[u8], ranges: &[std::ops::Range<usize>]) -> Vec<u8> {
-    let mut out = Vec::new();
+fn gather(data: &[u8], ranges: &[std::ops::Range<usize>], out: &mut Vec<u8>) {
     for r in ranges {
         if let Some(b) = data.get(r.start..r.end.min(data.len())) {
             out.extend_from_slice(b);
         }
     }
-    out
 }
 
 impl Reader<'_, '_> {
@@ -205,77 +354,87 @@ impl Reader<'_, '_> {
         }
     }
 
+    fn note(&mut self, change: Change) {
+        if self.logging {
+            self.s.log.push(change);
+        }
+    }
+
     /// Moves to the next tile-part, or gives `false` where there is none.
     fn next_part(&mut self) -> bool {
-        if self.part + 1 >= self.parts.len() {
+        if self.part + 1 >= self.s.parts.len() {
             return false;
         }
         self.part += 1;
-        self.pos = self.parts[self.part].start;
-        if let Headers::Packed {
-            bytes,
-            pos,
-            per_part: true,
-        } = &mut self.headers
-        {
+        self.pos = self.s.parts[self.part].start;
+        if self.headers == Headers::PerPart {
             let t = self.cs.tiles[self.tile as usize].as_deref();
             let ranges = t
                 .map(|t| &self.cs.tile_parts[t.parts[self.part] as usize].ppm)
                 .map_or(&[][..], |v| &v[..]);
-            *bytes = gather(self.data, ranges);
-            *pos = 0;
+            self.s.packed.clear();
+            gather(self.data, ranges, &mut self.s.packed);
+            self.packed_pos = 0;
         }
         true
     }
 
-    /// Ends the current tile-part: nothing more is read from it.
+    /// Ends the current tile-part: nothing more is read from it. Packed
+    /// headers end with it, those of the tile-part (PPM) or of the whole
+    /// tile (PPT), so that no later packet reads the same header again.
     fn end_part(&mut self) {
-        self.pos = self.parts[self.part].end;
-        if let Headers::Packed {
-            bytes,
-            pos,
-            per_part: true,
-        } = &mut self.headers
-        {
-            *pos = bytes.len();
+        self.pos = self.s.parts[self.part].end;
+        if self.headers != Headers::Inline {
+            self.packed_pos = self.s.packed.len();
         }
     }
 
-    fn packet(
-        &mut self,
-        pkt: Packet,
-        tile: &mut Tile,
-        styles: &[u8],
-        keep: &Keep,
-    ) -> ControlFlow<()> {
+    /// Stops the walk where the data ends inside the packet that began at
+    /// `at`, keeping its changes logged for a later read to put back.
+    fn stop(&mut self, at: (usize, usize, usize)) -> ControlFlow<()> {
+        self.stopped = Some(at);
+        ControlFlow::Break(())
+    }
+
+    fn packet(&mut self, pkt: Packet, tile: &mut Tile) -> ControlFlow<()> {
+        #[cfg(test)]
+        {
+            self.s.packets += 1;
+        }
+        self.s.log.clear();
+        let mut before = tile.precincts[pkt.index as usize];
+        before.visited -= 1;
+        self.note(Change::Precinct(pkt.index, before));
+        self.cut_contributions = tile.contributions.len();
         // Find a tile-part with something left to read.
         loop {
-            let end = self.parts[self.part].end;
-            let exhausted = match &self.headers {
+            let end = self.s.parts[self.part].end;
+            let exhausted = match self.headers {
                 Headers::Inline => self.pos >= end,
-                Headers::Packed {
-                    bytes,
-                    pos,
-                    per_part: true,
-                } => *pos >= bytes.len(),
-                Headers::Packed {
-                    per_part: false, ..
-                } => self.pos >= end && self.part + 1 < self.parts.len(),
+                Headers::PerPart => self.packed_pos >= self.s.packed.len(),
+                Headers::PerTile => self.pos >= end && self.part + 1 < self.s.parts.len(),
             };
             if !exhausted {
                 break;
             }
             if !self.next_part() {
+                // Nothing left: a longer prefix may bring a tile-part.
+                if self.logging && !self.s.parts[self.part].whole {
+                    return self.stop((self.part, self.pos, self.packed_pos));
+                }
+                self.s.log.clear();
+                tile.precincts[pkt.index as usize].visited -= 1;
                 return ControlFlow::Break(());
             }
         }
-        if let Headers::Packed { bytes, pos, .. } = &self.headers
-            && *pos >= bytes.len()
-        {
+        if self.headers != Headers::Inline && self.packed_pos >= self.s.packed.len() {
+            tile.precincts[pkt.index as usize].visited -= 1;
+            self.s.log.clear();
             return ControlFlow::Break(());
         }
-        let part_end = self.parts[self.part].end;
-        let whole = self.parts[self.part].whole;
+        let start = (self.part, self.pos, self.packed_pos);
+        let part_end = self.s.parts[self.part].end;
+        let whole = self.s.parts[self.part].whole;
         let data = self.data;
         if self.sop
             && data.get(self.pos..self.pos + 2) == Some(&[0xFF, 0x91])
@@ -285,74 +444,88 @@ impl Reader<'_, '_> {
         }
 
         let c = usize::from(pkt.comp);
-        let comp = &mut tile.comps[c];
-        let r = usize::from(pkt.res);
-        let res = &mut comp.resolutions[r];
-        let style = styles[c];
-        self.entries.clear();
-        let (slice, base) = match &self.headers {
-            Headers::Inline => (&data[self.pos..part_end], self.pos),
-            Headers::Packed { bytes, pos, .. } => (&bytes[*pos..], *pos),
+        let style = self.styles[c];
+        self.s.entries.clear();
+        self.s.lens.clear();
+        let base = match self.headers {
+            Headers::Inline => self.pos,
+            _ => self.packed_pos,
+        };
+        let packed = std::mem::take(&mut self.s.packed);
+        let slice = match self.headers {
+            Headers::Inline => &data[self.pos..part_end],
+            _ => &packed[self.packed_pos..],
         };
         let mut bits = Bits::new(slice);
-        let outcome = read_header(&mut bits, pkt, res, style, &mut self.entries)
+        let outcome = self
+            .read_header(&mut bits, pkt, tile, style)
             .and_then(|nonempty| bits.align().map(|()| nonempty).map_err(Bad::from));
+        let consumed = bits.consumed();
+        let mut eph_missing = false;
+        if outcome.is_ok() {
+            match self.headers {
+                Headers::Inline => {
+                    self.pos = base + consumed;
+                    if self.eph {
+                        if data.get(self.pos..self.pos + 2) == Some(&[0xFF, 0x92])
+                            && self.pos + 2 <= part_end
+                        {
+                            self.pos += 2;
+                        } else {
+                            eph_missing = true;
+                        }
+                    }
+                }
+                _ => {
+                    self.packed_pos = base + consumed;
+                    if self.eph {
+                        if packed.get(self.packed_pos..self.packed_pos + 2) == Some(&[0xFF, 0x92]) {
+                            self.packed_pos += 2;
+                        } else {
+                            eph_missing = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.s.packed = packed;
         let nonempty = match outcome {
             Ok(n) => n,
             Err(bad) => {
                 // In a tile-part cut short by the end of the data, a cut
                 // header is the truncation the parse reported.
-                let damaged = matches!(bad, Bad::Invalid)
-                    || whole
-                    || matches!(self.headers, Headers::Packed { .. });
+                let damaged =
+                    matches!(bad, Bad::Invalid) || whole || self.headers != Headers::Inline;
                 self.end_part();
                 if damaged {
                     return self.warn(Warning::BadPacketHeader { tile: self.tile });
                 }
+                if self.logging {
+                    return self.stop(start);
+                }
                 return ControlFlow::Continue(());
             }
         };
-        let consumed = bits.consumed();
-        let mut eph_missing = false;
-        match &mut self.headers {
-            Headers::Inline => {
-                self.pos = base + consumed;
-                if self.eph {
-                    if data.get(self.pos..self.pos + 2) == Some(&[0xFF, 0x92])
-                        && self.pos + 2 <= part_end
-                    {
-                        self.pos += 2;
-                    } else {
-                        eph_missing = true;
-                    }
-                }
-            }
-            Headers::Packed { bytes, pos, .. } => {
-                *pos = base + consumed;
-                if self.eph {
-                    if bytes.get(*pos..*pos + 2) == Some(&[0xFF, 0x92]) {
-                        *pos += 2;
-                    } else {
-                        eph_missing = true;
-                    }
-                }
-            }
-        }
         if eph_missing {
             self.warn(Warning::MissingEph { tile: self.tile })?;
         }
 
         // The bodies: each code-block's contributions, in header order.
-        let kept = keep.resolutions[c].is_some_and(|max| pkt.res <= max);
+        let kept = self.keep.resolutions[c].is_some_and(|max| pkt.res <= max);
         let mut cut = false;
         if nonempty {
-            for e in &self.entries {
-                let cb = &mut res.bands[usize::from(e.band)].blocks[e.block as usize];
-                for &(passes, len) in &e.lens {
+            for e in 0..self.s.entries.len() {
+                let entry = self.s.entries[e];
+                let bi = entry.block as usize;
+                for k in 0..entry.count {
+                    let (passes, len) = self.s.lens[(entry.lens + k) as usize];
                     let len = len as usize;
                     if cut || self.pos + len > part_end {
                         cut = true;
-                        cb.closed = true;
+                        if !tile.blocks[bi].closed {
+                            self.note(Change::Block(entry.block, tile.blocks[bi]));
+                            tile.blocks[bi].closed = true;
+                        }
                         continue;
                     }
                     let range = self.pos..self.pos + len;
@@ -360,11 +533,13 @@ impl Reader<'_, '_> {
                     if !kept {
                         continue;
                     }
-                    if pkt.layer >= keep.layers {
-                        cb.closed = true;
+                    if pkt.layer >= self.keep.layers && !tile.blocks[bi].closed {
+                        self.note(Change::Block(entry.block, tile.blocks[bi]));
+                        tile.blocks[bi].closed = true;
                     }
-                    if !cb.closed {
-                        add(cb, style, passes, range);
+                    if !tile.blocks[bi].closed {
+                        self.note(Change::Block(entry.block, tile.blocks[bi]));
+                        add(tile, entry.block, style, passes, range, pkt.layer);
                     }
                 }
             }
@@ -374,115 +549,164 @@ impl Reader<'_, '_> {
             if whole {
                 return self.warn(Warning::BadPacketHeader { tile: self.tile });
             }
+            if self.logging {
+                return self.stop(start);
+            }
             return ControlFlow::Continue(());
         }
-        let precinct = &mut res.precincts[pkt.precinct as usize];
+        let precinct = &mut tile.precincts[pkt.index as usize];
         if precinct.complete == pkt.layer {
             precinct.complete += 1;
         }
+        self.s.log.clear();
         ControlFlow::Continue(())
     }
-}
 
-/// Adds `passes` coding passes held in `range` to a code-block.
-fn add(cb: &mut CodeBlock, style: u8, passes: u32, range: std::ops::Range<usize>) {
-    let start = cb.passes;
-    let new_segment = match cb.segments.last() {
-        None => true,
-        Some(_) => {
-            let first = start - cb.segments.last().map_or(0, |s| s.passes);
-            segment_end(style, first) <= start
+    /// Reads one packet header's code-block entries (T.800 B.10), giving
+    /// whether the packet is non-empty. Each code-block's header state
+    /// changes only once its whole entry has been read.
+    fn read_header(
+        &mut self,
+        bits: &mut Bits<'_>,
+        pkt: Packet,
+        tile: &mut Tile,
+        style: u8,
+    ) -> Result<bool, Bad> {
+        if bits.bit()? == 0 {
+            return Ok(false);
         }
-    };
-    if new_segment {
-        cb.segments.push(Segment::default());
-    }
-    let seg = cb.segments.last_mut().expect("a segment was just ensured");
-    seg.passes += passes;
-    seg.ranges.push(range);
-    cb.passes += passes;
-}
-
-/// Reads one packet header's code-block entries (T.800 B.10), giving
-/// whether the packet is non-empty. Each code-block's header state changes
-/// only once its whole entry has been read.
-fn read_header(
-    bits: &mut Bits<'_>,
-    pkt: Packet,
-    res: &mut Res,
-    style: u8,
-    entries: &mut Vec<Entry>,
-) -> Result<bool, Bad> {
-    if bits.bit()? == 0 {
-        return Ok(false);
-    }
-    let precinct = &mut res.precincts[pkt.precinct as usize];
-    for (b, pb) in precinct.bands.iter_mut().enumerate() {
-        let band = &mut res.bands[b];
-        for by in pb.by0..pb.by1 {
-            for bx in pb.bx0..pb.bx1 {
-                let (lx, ly) = (bx - pb.bx0, by - pb.by0);
-                let index = (by - band.by0) * band.bw + (bx - band.bx0);
-                let cb = &mut band.blocks[index as usize];
-                let included = if cb.included {
-                    bits.bit()? == 1
-                } else {
-                    pb.inclusion
-                        .decode(bits, lx, ly, u32::from(pkt.layer) + 1)?
-                };
-                if !included {
-                    continue;
-                }
-                let zero_planes = if cb.included {
-                    None
-                } else {
-                    let mut t = 1;
-                    while !pb.zero_planes.decode(bits, lx, ly, t)? {
-                        t += 1;
-                        if t > 255 {
+        let logging = self.logging;
+        let precinct = tile.precincts[pkt.index as usize];
+        let res = &tile.resolutions
+            [tile.comps[usize::from(pkt.comp)].res as usize + usize::from(pkt.res)];
+        for b in 0..u32::from(res.band_count) {
+            let pb = tile.precinct_bands[(precinct.bands + b) as usize];
+            let band = tile.bands[(res.bands + b) as usize];
+            for by in pb.by0..pb.by1 {
+                for bx in pb.bx0..pb.bx1 {
+                    let (lx, ly) = (bx - pb.bx0, by - pb.by0);
+                    let index = band.blocks + (by - band.by0) * band.bw + (bx - band.bx0);
+                    let cb = tile.blocks[index as usize];
+                    let included = if cb.included {
+                        bits.bit()? == 1
+                    } else {
+                        let log = &mut self.s.log;
+                        tile.tags.decode(
+                            pb.inclusion,
+                            bits,
+                            lx,
+                            ly,
+                            u32::from(pkt.layer) + 1,
+                            &mut |i, n| {
+                                if logging {
+                                    log.push(Change::Node(i, n));
+                                }
+                            },
+                        )?
+                    };
+                    if !included {
+                        continue;
+                    }
+                    let zero_planes = if cb.included {
+                        None
+                    } else {
+                        let log = &mut self.s.log;
+                        let mut note = |i, n| {
+                            if logging {
+                                log.push(Change::Node(i, n));
+                            }
+                        };
+                        let mut t = 1;
+                        while !tile
+                            .tags
+                            .decode(pb.zero_planes, bits, lx, ly, t, &mut note)?
+                        {
+                            t += 1;
+                            if t > 255 {
+                                return Err(Bad::Invalid);
+                            }
+                        }
+                        Some(t - 1)
+                    };
+                    let passes = bits.passes()?;
+                    let mut lblock = u32::from(cb.lblock);
+                    while bits.bit()? == 1 {
+                        lblock += 1;
+                        if lblock > 32 {
                             return Err(Bad::Invalid);
                         }
                     }
-                    Some(t - 1)
-                };
-                let passes = bits.passes()?;
-                let mut lblock = u32::from(cb.lblock);
-                while bits.bit()? == 1 {
-                    lblock += 1;
-                    if lblock > 32 {
-                        return Err(Bad::Invalid);
+                    let lens = self.s.lens.len() as u32;
+                    let mut done = cb.signalled;
+                    let mut left = passes;
+                    while left > 0 {
+                        let take = left
+                            .min(segment_end(style, done).saturating_sub(done))
+                            .max(1);
+                        let n = lblock + (31 - take.leading_zeros());
+                        if n > 32 {
+                            return Err(Bad::Invalid);
+                        }
+                        self.s.lens.push((take, bits.bits(n)?));
+                        done = done.saturating_add(take);
+                        left -= take;
                     }
-                }
-                let mut lens = Vec::with_capacity(1);
-                let mut done = cb.signalled;
-                let mut left = passes;
-                while left > 0 {
-                    let take = left
-                        .min(segment_end(style, done).saturating_sub(done))
-                        .max(1);
-                    let n = lblock + (31 - take.leading_zeros());
-                    if n > 32 {
-                        return Err(Bad::Invalid);
+                    if logging {
+                        self.s.log.push(Change::Block(index, cb));
                     }
-                    lens.push((take, bits.bits(n)?));
-                    done = done.saturating_add(take);
-                    left -= take;
+                    let cb = &mut tile.blocks[index as usize];
+                    cb.included = true;
+                    cb.lblock = lblock as u8;
+                    if let Some(z) = zero_planes {
+                        cb.zero_planes = z as u8;
+                    }
+                    cb.signalled = done;
+                    self.s.entries.push(Entry {
+                        block: index,
+                        lens,
+                        count: self.s.lens.len() as u32 - lens,
+                    });
                 }
-                cb.included = true;
-                cb.lblock = lblock as u8;
-                if let Some(z) = zero_planes {
-                    cb.zero_planes = z as u8;
-                }
-                cb.signalled = done;
-                entries.push(Entry {
-                    band: b as u8,
-                    block: index,
-                    lens,
-                });
             }
         }
+        Ok(true)
     }
-    Ok(true)
+}
+
+/// Adds `passes` coding passes held in `range` to code-block `block`.
+fn add(
+    tile: &mut Tile,
+    block: u32,
+    style: u8,
+    passes: u32,
+    range: std::ops::Range<usize>,
+    layer: u16,
+) {
+    let cb = &mut tile.blocks[block as usize];
+    let start = cb.passes;
+    let new_segment = cb.first == NONE || segment_end(style, start - cb.segment_passes) <= start;
+    if new_segment {
+        cb.segment_passes = 0;
+    }
+    cb.segment_passes += passes;
+    cb.passes += passes;
+    let index = tile.contributions.len() as u32;
+    let last = cb.last;
+    if last == NONE {
+        cb.first = index;
+    }
+    cb.last = index;
+    tile.contributions.push(Contribution {
+        start: range.start,
+        len: range.len() as u32,
+        passes: passes.min(u32::from(u16::MAX)) as u16,
+        layer,
+        new_segment,
+        next: NONE,
+    });
+    if last != NONE {
+        tile.contributions[last as usize].next = index;
+    }
 }
 
 #[cfg(test)]
@@ -503,17 +727,86 @@ mod tests {
         assert_eq!(segment_end(b | block_style::TERMALL, 13), 14);
     }
 
+    /// A tile of 65,535 layers whose packet headers PPT holds, the first of
+    /// them unreadable: reading stops there rather than reading the same
+    /// header again for every later packet.
+    #[test]
+    fn an_unreadable_ppt_header_ends_the_tile() {
+        use crate::{Codestream, Mode};
+        let mut b = vec![0xFF, 0x4F];
+        let segment = |b: &mut Vec<u8>, code: u16, body: &[u8]| {
+            b.extend_from_slice(&code.to_be_bytes());
+            b.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+            b.extend_from_slice(body);
+        };
+        let mut siz = vec![0, 0];
+        for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+            siz.extend_from_slice(&v.to_be_bytes());
+        }
+        siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+        segment(&mut b, 0xFF51, &siz);
+        segment(&mut b, 0xFF52, &[0, 0, 0xFF, 0xFF, 0, 0, 4, 4, 0, 1]);
+        segment(&mut b, 0xFF5C, &[0x40, 8 << 3]);
+        // The header: non-empty, the block included, then zero bit-planes
+        // that never end.
+        let mut ppt = vec![0, 0b1100_0000];
+        ppt.extend_from_slice(&[0; 40]);
+        let mut part = Vec::new();
+        segment(&mut part, 0xFF61, &ppt);
+        part.extend_from_slice(&[0xFF, 0x93, 0, 0, 0, 0]);
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+        b.extend_from_slice(&((12 + part.len()) as u32).to_be_bytes());
+        b.extend_from_slice(&[0, 1]);
+        b.extend_from_slice(&part);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+
+        let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+        let p = cs.tile_params(0);
+        assert_eq!(p.layers, 0xFFFF);
+        let rect = cs.siz.tile_rect(0);
+        let mut tile = Tile::default();
+        tile.layout(&cs, rect, p).unwrap();
+        let mut s = Scratch::default();
+        let mut w = Warnings::new(Mode::Lenient);
+        let keep = Keep {
+            resolutions: &[Some(0)],
+            layers: u16::MAX,
+        };
+        read(
+            &cs,
+            &b,
+            0,
+            rect,
+            p,
+            &mut tile,
+            &keep,
+            &[0],
+            &mut w,
+            &mut s,
+            None,
+        )
+        .unwrap();
+        assert!(s.packets <= 2, "{} packets read", s.packets);
+        assert!(w.into_vec().contains(&Warning::BadPacketHeader { tile: 0 }));
+    }
+
     #[test]
     fn contributions_join_their_segments() {
-        let mut cb = CodeBlock::default();
+        let mut tile = Tile::default();
+        tile.blocks.push(CodeBlock::default());
         let b = block_style::BYPASS;
-        add(&mut cb, b, 4, 0..3);
-        add(&mut cb, b, 6, 3..9);
-        add(&mut cb, b, 2, 9..10);
-        add(&mut cb, b, 1, 10..12);
-        let shape: Vec<u32> = cb.segments.iter().map(|s| s.passes).collect();
-        assert_eq!(shape, [10, 2, 1]);
-        assert_eq!(cb.segments[0].ranges, [0..3, 3..9]);
+        add(&mut tile, 0, b, 4, 0..3, 0);
+        add(&mut tile, 0, b, 6, 3..9, 1);
+        add(&mut tile, 0, b, 2, 9..10, 2);
+        add(&mut tile, 0, b, 1, 10..12, 3);
+        let cb = tile.blocks[0];
+        let shape: Vec<(u16, bool)> = tile
+            .block_contributions(&cb)
+            .map(|c| (c.passes, c.new_segment))
+            .collect();
+        assert_eq!(shape, [(4, true), (6, false), (2, true), (1, true)]);
+        let ranges: Vec<_> = tile.block_contributions(&cb).map(|c| c.range()).collect();
+        assert_eq!(ranges, [0..3, 3..9, 9..10, 10..12]);
         assert_eq!(cb.passes, 13);
     }
 }

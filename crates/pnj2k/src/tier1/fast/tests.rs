@@ -2,7 +2,7 @@ use super::*;
 use crate::tier1::mq::encoder::MqEncoder;
 use crate::tier1::mq::{self, Context};
 use crate::tier1::{Block as GenericBlock, Decoder, holds_marker};
-use crate::tile::Segment;
+use crate::tile::Contribution;
 use proptest::prelude::*;
 
 fn with_sentinel(mut v: Vec<u8>) -> Vec<u8> {
@@ -25,12 +25,12 @@ proptest! {
     ) {
         let data = with_sentinel(bytes);
         let mut reference = mq::Mq::new(&data);
-        let mut fast = Mq::new(&data);
+        let (mut fast, mut d) = Mq::new(&data);
         let mut rc = super::super::INITIAL;
         let mut fc = INITIAL;
         for &k in &contexts {
             let want = reference.decode(&mut rc[k]);
-            let got = fast.decode(&mut fc[k]);
+            let got = fast.decode(&mut d, &mut fc[k]);
             prop_assert_eq!(got, want);
             prop_assert_eq!(fc[k], packed(rc[k]));
         }
@@ -49,10 +49,10 @@ proptest! {
             enc.encode(&mut cx[k], u32::from(d));
         }
         let data = with_sentinel(enc.finish());
-        let mut dec = Mq::new(&data);
+        let (mut dec, mut reg) = Mq::new(&data);
         let mut cx = init.map(packed);
         for &(k, d) in &symbols {
-            prop_assert_eq!(dec.decode(&mut cx[k]), u32::from(d));
+            prop_assert_eq!(dec.decode(&mut reg, &mut cx[k]), u32::from(d));
         }
     }
 
@@ -102,9 +102,11 @@ fn check_block(
     bytes: &[u8],
 ) -> Result<(), TestCaseError> {
     let orient = [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh][orient];
-    let segments = [Segment {
-        passes,
-        ranges: std::iter::once(0..bytes.len()).collect(),
+    let contributions = [Contribution {
+        len: bytes.len() as u32,
+        passes: passes as u16,
+        new_segment: true,
+        ..Contribution::default()
     }];
     let blk = GenericBlock {
         width,
@@ -112,7 +114,7 @@ fn check_block(
         orient,
         style: 0,
         planes,
-        segments: &segments,
+        contributions: &contributions,
     };
     let mut generic = Decoder::default();
     let want = generic.decode_generic(bytes, &blk);
@@ -133,20 +135,22 @@ fn check_block(
 fn a_decoder_reused_on_a_smaller_block_starts_clean() {
     let bytes: Vec<u8> = (0..400u32).map(|i| (i * 37 % 251) as u8).collect();
     let mut fast = Decoder::default();
-    let big = [Segment {
+    let big = [Contribution {
+        len: bytes.len() as u32,
         passes: 40,
-        ranges: std::iter::once(0..bytes.len()).collect(),
+        new_segment: true,
+        ..Contribution::default()
     }];
-    let blk = |width, height, segments| GenericBlock {
+    let blk = |width, height, contributions| GenericBlock {
         width,
         height,
         orient: Orient::Hh,
         style: 0,
         planes: 14,
-        segments,
+        contributions,
     };
     fast.decode(&bytes, &blk(64, 64, &big));
-    let none: [Segment; 0] = [];
+    let none: [Contribution; 0] = [];
     fast.decode(&bytes, &blk(13, 7, &none));
     for y in 0..7 {
         for x in 0..13 {

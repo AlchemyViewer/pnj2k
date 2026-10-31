@@ -1,11 +1,13 @@
 //! A tile's coding parameters, resolved per component, and its geometry:
 //! tile-components, resolutions, subbands, precincts and code-blocks
 //! (T.800 Annex B).
+//!
+//! The geometry lives in flat arrays, each item naming where its children
+//! start in the next, so that a decoder keeps one [`Tile`] and lays each
+//! tile out in it again without allocating once the arrays have grown.
 
-use std::ops::Range;
-
-use crate::codestream::{Codestream, CodingStyle, Poc, Progression, Quant, Rect};
-use crate::tier2::TagTree;
+use crate::codestream::{Codestream, CodingParams, CodingStyle, Poc, Progression, Quant, Rect};
+use crate::tier2::TagTrees;
 use crate::{Error, limits};
 
 /// A tile's coding parameters, with the precedence of T.800 A.6.1: a
@@ -13,8 +15,6 @@ use crate::{Error, limits};
 /// COD, and the same for QCC, QCD and RGN.
 #[derive(Clone, Debug)]
 pub(crate) struct TileParams {
-    pub(crate) index: u32,
-    pub(crate) rect: Rect,
     pub(crate) progression: Progression,
     pub(crate) layers: u16,
     pub(crate) mct: bool,
@@ -38,14 +38,18 @@ fn pick<T>(list: &[Option<T>], c: usize) -> Option<&T> {
 }
 
 impl TileParams {
-    pub(crate) fn resolve(cs: &Codestream, index: u32) -> Self {
-        let main = &cs.main;
-        let tile = cs.tiles[index as usize].as_deref().map(|t| &t.params);
+    /// The parameters of a tile whose tile-part headers give `tile`, or of
+    /// one that gives none.
+    pub(crate) fn resolve(
+        components: usize,
+        main: &CodingParams,
+        tile: Option<&CodingParams>,
+    ) -> Self {
         let main_cod = main.cod.as_ref().expect("the parse requires COD");
         let tile_cod = tile.and_then(|t| t.cod.as_ref());
         let cod = tile_cod.unwrap_or(main_cod);
         let main_qcd = main.qcd.as_ref().expect("the parse requires QCD");
-        let comps = (0..cs.siz.components.len())
+        let comps = (0..components)
             .map(|c| {
                 let style = tile
                     .and_then(|t| pick(&t.coc, c))
@@ -73,8 +77,6 @@ impl TileParams {
             _ => main.poc.clone(),
         };
         Self {
-            index,
-            rect: cs.siz.tile_rect(index),
             progression: cod.progression,
             layers: cod.layers,
             mct: cod.mct,
@@ -87,8 +89,9 @@ impl TileParams {
 }
 
 /// Subband orientation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Orient {
+    #[default]
     Ll,
     Hl,
     Lh,
@@ -97,7 +100,7 @@ pub(crate) enum Orient {
 
 impl Orient {
     /// Horizontal and vertical high-pass flags (xob, yob).
-    fn offsets(self) -> (u32, u32) {
+    pub(crate) fn offsets(self) -> (u32, u32) {
         match self {
             Orient::Ll => (0, 0),
             Orient::Hl => (1, 0),
@@ -117,20 +120,28 @@ impl Orient {
 }
 
 /// A tile's geometry and Tier-2 state.
-#[derive(Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Tile {
     pub(crate) comps: Vec<TileComp>,
+    pub(crate) resolutions: Vec<Res>,
+    pub(crate) bands: Vec<Band>,
+    pub(crate) precincts: Vec<Precinct>,
+    pub(crate) precinct_bands: Vec<PrecinctBand>,
+    pub(crate) blocks: Vec<CodeBlock>,
+    pub(crate) contributions: Vec<Contribution>,
+    pub(crate) tags: TagTrees,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TileComp {
     pub(crate) levels: u8,
     pub(crate) dx: u32,
     pub(crate) dy: u32,
-    pub(crate) resolutions: Vec<Res>,
+    /// Its first resolution in [`Tile::resolutions`]; it has `levels + 1`.
+    pub(crate) res: u32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Res {
     pub(crate) rect: Rect,
     pub(crate) ppx: u8,
@@ -138,11 +149,15 @@ pub(crate) struct Res {
     /// Precincts across and down.
     pub(crate) pw: u32,
     pub(crate) ph: u32,
-    pub(crate) bands: Vec<Band>,
-    pub(crate) precincts: Vec<Precinct>,
+    /// Its first subband in [`Tile::bands`], and how many it has: one for
+    /// the lowest resolution, three for the others.
+    pub(crate) bands: u32,
+    pub(crate) band_count: u8,
+    /// Its first precinct in [`Tile::precincts`]; it has `pw * ph`.
+    pub(crate) precincts: u32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Band {
     pub(crate) orient: Orient,
     pub(crate) rect: Rect,
@@ -158,51 +173,92 @@ pub(crate) struct Band {
     pub(crate) by0: u32,
     pub(crate) bw: u32,
     pub(crate) bh: u32,
-    pub(crate) blocks: Vec<CodeBlock>,
+    /// Its first code-block in [`Tile::blocks`], row after row.
+    pub(crate) blocks: u32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Precinct {
-    pub(crate) bands: Vec<PrecinctBand>,
+    /// Its first entry in [`Tile::precinct_bands`], one for each of its
+    /// resolution's subbands.
+    pub(crate) bands: u32,
     /// Layers whose packets have been read whole.
     pub(crate) complete: u16,
+    /// Layers whose packets the progression has reached.
+    pub(crate) visited: u16,
 }
 
 /// The code-blocks of one subband that a precinct holds, by absolute
 /// column and row in the subband's code-block grid.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PrecinctBand {
     pub(crate) bx0: u32,
     pub(crate) by0: u32,
     pub(crate) bx1: u32,
     pub(crate) by1: u32,
-    pub(crate) inclusion: TagTree,
-    pub(crate) zero_planes: TagTree,
+    pub(crate) inclusion: u32,
+    pub(crate) zero_planes: u32,
 }
+
+/// No contribution: the end of a code-block's list.
+pub(crate) const NONE: u32 = u32::MAX;
 
 /// A code-block: its area in its subband, its Tier-2 state and the
 /// contributions packets have given it.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct CodeBlock {
     pub(crate) rect: Rect,
     pub(crate) included: bool,
     pub(crate) lblock: u8,
     pub(crate) zero_planes: u8,
-    /// Coding passes its packet headers have given it.
-    pub(crate) signalled: u32,
     /// Whether a contribution was missing, so that no later one counts.
     pub(crate) closed: bool,
+    /// Coding passes its packet headers have given it.
+    pub(crate) signalled: u32,
     /// Coding passes whose data is present.
     pub(crate) passes: u32,
-    pub(crate) segments: Vec<Segment>,
+    /// Passes in its last codeword segment.
+    pub(crate) segment_passes: u32,
+    /// Its first and last contributions in [`Tile::contributions`].
+    pub(crate) first: u32,
+    pub(crate) last: u32,
 }
 
-/// A codeword segment: coding passes and the byte ranges of the data
-/// holding them, in order.
-#[derive(Debug, Default)]
-pub(crate) struct Segment {
-    pub(crate) passes: u32,
-    pub(crate) ranges: Vec<Range<usize>>,
+impl Default for CodeBlock {
+    fn default() -> Self {
+        Self {
+            rect: Rect::default(),
+            included: false,
+            lblock: 3,
+            zero_planes: 0,
+            closed: false,
+            signalled: 0,
+            passes: 0,
+            segment_passes: 0,
+            first: NONE,
+            last: NONE,
+        }
+    }
+}
+
+/// Coding passes a packet gives a code-block and the bytes that hold them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Contribution {
+    pub(crate) start: usize,
+    pub(crate) len: u32,
+    pub(crate) passes: u16,
+    /// The quality layer whose packet gave it.
+    pub(crate) layer: u16,
+    /// Whether it begins a codeword segment.
+    pub(crate) new_segment: bool,
+    /// The code-block's next contribution, or [`NONE`].
+    pub(crate) next: u32,
+}
+
+impl Contribution {
+    pub(crate) fn range(&self) -> std::ops::Range<usize> {
+        self.start..self.start + self.len as usize
+    }
 }
 
 fn ceil_div_pow2(v: u64, e: u32) -> u64 {
@@ -213,7 +269,7 @@ fn ceil_div_pow2(v: u64, e: u32) -> u64 {
     }
 }
 
-fn rect_at_level(r: Rect, e: u32) -> Rect {
+pub(crate) fn rect_at_level(r: Rect, e: u32) -> Rect {
     Rect {
         x0: ceil_div_pow2(r.x0.into(), e) as u32,
         y0: ceil_div_pow2(r.y0.into(), e) as u32,
@@ -241,27 +297,49 @@ fn band_rect(tc: Rect, nb: u32, orient: Orient) -> Rect {
     }
 }
 
+/// A tile-component's area on its own grid.
+pub(crate) fn component_rect(tile: Rect, dx: u32, dy: u32) -> Rect {
+    Rect {
+        x0: tile.x0.div_ceil(dx),
+        y0: tile.y0.div_ceil(dy),
+        x1: tile.x1.div_ceil(dx),
+        y1: tile.y1.div_ceil(dy),
+    }
+}
+
 impl Tile {
-    /// Lays out the tile's code-blocks and precincts, refusing more of
-    /// either than the limits allow.
-    pub(crate) fn new(cs: &Codestream, p: &TileParams) -> Result<Self, Error> {
+    /// Lays out tile `rect`'s code-blocks and precincts, refusing more of
+    /// either than the limits allow before any is made.
+    pub(crate) fn layout(
+        &mut self,
+        cs: &Codestream,
+        rect: Rect,
+        p: &TileParams,
+    ) -> Result<(), Error> {
+        self.comps.clear();
+        self.resolutions.clear();
+        self.bands.clear();
+        self.precincts.clear();
+        self.precinct_bands.clear();
+        self.blocks.clear();
+        self.contributions.clear();
+        self.tags.clear();
         let mut blocks = 0u64;
         let mut precincts = 0u64;
-        let mut comps = Vec::with_capacity(p.comps.len());
         for (c, cp) in p.comps.iter().enumerate() {
             let comp = cs.siz.components[c];
             let (dx, dy) = (u32::from(comp.dx), u32::from(comp.dy));
-            let rect = Rect {
-                x0: p.rect.x0.div_ceil(dx),
-                y0: p.rect.y0.div_ceil(dy),
-                x1: p.rect.x1.div_ceil(dx),
-                y1: p.rect.y1.div_ceil(dy),
-            };
+            let crect = component_rect(rect, dx, dy);
             let levels = cp.style.levels;
             let precision = i32::from(comp.precision);
-            let mut resolutions = Vec::with_capacity(usize::from(levels) + 1);
+            self.comps.push(TileComp {
+                levels,
+                dx,
+                dy,
+                res: self.resolutions.len() as u32,
+            });
             for r in 0..=levels {
-                let rr = rect_at_level(rect, u32::from(levels - r));
+                let rr = rect_at_level(crect, u32::from(levels - r));
                 let (ppx, ppy) = cp.style.precinct(r.into());
                 let (pw, ph) = if rr.is_empty() {
                     (0, 0)
@@ -285,10 +363,19 @@ impl Tile {
                 };
                 let xcb = cp.style.xcb.min(pbx);
                 let ycb = cp.style.ycb.min(pby);
-                let mut bands = Vec::with_capacity(orients.len());
+                self.resolutions.push(Res {
+                    rect: rr,
+                    ppx,
+                    ppy,
+                    pw,
+                    ph,
+                    bands: self.bands.len() as u32,
+                    band_count: orients.len() as u8,
+                    precincts: 0,
+                });
                 for (b, &orient) in orients.iter().enumerate() {
                     let nb = if r == 0 { levels } else { levels - r + 1 };
-                    let band = band_rect(rect, nb.into(), orient);
+                    let band = band_rect(crect, nb.into(), orient);
                     let index = if r == 0 {
                         0
                     } else {
@@ -312,7 +399,7 @@ impl Tile {
                     };
                     blocks += u64::from(bw) * u64::from(bh);
                     limits::check("code-blocks in a tile", blocks, cs.limits.max_code_blocks)?;
-                    bands.push(Band {
+                    self.bands.push(Band {
                         orient,
                         rect: band,
                         xcb,
@@ -323,72 +410,62 @@ impl Tile {
                         by0,
                         bw,
                         bh,
-                        blocks: Vec::new(),
+                        blocks: 0,
                     });
                 }
-                resolutions.push(Res {
-                    rect: rr,
-                    ppx,
-                    ppy,
-                    pw,
-                    ph,
-                    bands,
-                    precincts: Vec::new(),
-                });
             }
-            comps.push(TileComp {
-                levels,
-                dx,
-                dy,
-                resolutions,
-            });
         }
-        // Allocate only once every count has passed its limit.
-        for comp in &mut comps {
-            for (r, res) in comp.resolutions.iter_mut().enumerate() {
-                for band in &mut res.bands {
-                    band.blocks.reserve_exact((band.bw * band.bh) as usize);
-                    for j in 0..band.bh {
-                        for i in 0..band.bw {
-                            let (bx, by) = (band.bx0 + i, band.by0 + j);
-                            let cell = Rect {
-                                x0: (bx << band.xcb).max(band.rect.x0),
-                                y0: (by << band.ycb).max(band.rect.y0),
-                                x1: ((u64::from(bx) + 1) << band.xcb).min(band.rect.x1.into())
-                                    as u32,
-                                y1: ((u64::from(by) + 1) << band.ycb).min(band.rect.y1.into())
-                                    as u32,
-                            };
-                            band.blocks.push(CodeBlock {
-                                rect: cell,
-                                lblock: 3,
-                                ..CodeBlock::default()
-                            });
-                        }
+        // Make the code-blocks and precincts only once every count has
+        // passed its limit.
+        for band in &mut self.bands {
+            band.blocks = self.blocks.len() as u32;
+            for j in 0..band.bh {
+                for i in 0..band.bw {
+                    let (bx, by) = (band.bx0 + i, band.by0 + j);
+                    let cell = Rect {
+                        x0: (bx << band.xcb).max(band.rect.x0),
+                        y0: (by << band.ycb).max(band.rect.y0),
+                        x1: ((u64::from(bx) + 1) << band.xcb).min(band.rect.x1.into()) as u32,
+                        y1: ((u64::from(by) + 1) << band.ycb).min(band.rect.y1.into()) as u32,
+                    };
+                    self.blocks.push(CodeBlock {
+                        rect: cell,
+                        ..CodeBlock::default()
+                    });
+                }
+            }
+        }
+        for c in 0..self.comps.len() {
+            let tc = self.comps[c];
+            for r in 0..=usize::from(tc.levels) {
+                let ri = tc.res as usize + r;
+                self.resolutions[ri].precincts = self.precincts.len() as u32;
+                let res = self.resolutions[ri];
+                for j in 0..res.ph {
+                    for i in 0..res.pw {
+                        self.precinct(&res, r, i, j);
                     }
                 }
-                res.precincts = (0..res.ph)
-                    .flat_map(|j| (0..res.pw).map(move |i| (i, j)))
-                    .map(|(i, j)| precinct(res, r, i, j))
-                    .collect();
             }
         }
-        Ok(Self { comps })
+        Ok(())
     }
-}
 
-fn precinct(res: &Res, r: usize, i: u32, j: u32) -> Precinct {
-    let cell_x0 = (u64::from(res.rect.x0 >> res.ppx) + u64::from(i)) << res.ppx;
-    let cell_y0 = (u64::from(res.rect.y0 >> res.ppy) + u64::from(j)) << res.ppy;
-    let (shift, cw, ch) = if r == 0 {
-        (0, 1u64 << res.ppx, 1u64 << res.ppy)
-    } else {
-        (1, 1u64 << (res.ppx - 1), 1u64 << (res.ppy - 1))
-    };
-    let bands = res
-        .bands
-        .iter()
-        .map(|band| {
+    fn precinct(&mut self, res: &Res, r: usize, i: u32, j: u32) {
+        let cell_x0 = (u64::from(res.rect.x0 >> res.ppx) + u64::from(i)) << res.ppx;
+        let cell_y0 = (u64::from(res.rect.y0 >> res.ppy) + u64::from(j)) << res.ppy;
+        let (shift, cw, ch) = if r == 0 {
+            (0, 1u64 << res.ppx, 1u64 << res.ppy)
+        } else {
+            (1, 1u64 << (res.ppx - 1), 1u64 << (res.ppy - 1))
+        };
+        self.precincts.push(Precinct {
+            bands: self.precinct_bands.len() as u32,
+            complete: 0,
+            visited: 0,
+        });
+        for b in 0..usize::from(res.band_count) {
+            let band = self.bands[res.bands as usize + b];
             let x0 = (cell_x0 >> shift).max(band.rect.x0.into());
             let y0 = (cell_y0 >> shift).max(band.rect.y0.into());
             let x1 = ((cell_x0 >> shift) + cw).min(band.rect.x1.into());
@@ -403,17 +480,56 @@ fn precinct(res: &Res, r: usize, i: u32, j: u32) -> Precinct {
                     ceil_div_pow2(y1, band.ycb.into()) as u32,
                 )
             };
-            PrecinctBand {
+            let inclusion = self.tags.add(bx1 - bx0, by1 - by0);
+            let zero_planes = self.tags.add(bx1 - bx0, by1 - by0);
+            self.precinct_bands.push(PrecinctBand {
                 bx0,
                 by0,
                 bx1,
                 by1,
-                inclusion: TagTree::new(bx1 - bx0, by1 - by0),
-                zero_planes: TagTree::new(bx1 - bx0, by1 - by0),
-            }
+                inclusion,
+                zero_planes,
+            });
+        }
+    }
+
+    /// Component `c`'s resolutions.
+    pub(crate) fn comp_resolutions(&self, c: usize) -> &[Res] {
+        let tc = &self.comps[c];
+        let start = tc.res as usize;
+        &self.resolutions[start..start + usize::from(tc.levels) + 1]
+    }
+
+    /// A resolution's subbands.
+    pub(crate) fn res_bands(&self, res: &Res) -> &[Band] {
+        let start = res.bands as usize;
+        &self.bands[start..start + usize::from(res.band_count)]
+    }
+
+    /// A resolution's precincts.
+    pub(crate) fn res_precincts(&self, res: &Res) -> &[Precinct] {
+        let start = res.precincts as usize;
+        &self.precincts[start..start + (res.pw * res.ph) as usize]
+    }
+
+    /// A subband's code-blocks, row after row.
+    pub(crate) fn band_blocks(&self, band: &Band) -> &[CodeBlock] {
+        let start = band.blocks as usize;
+        &self.blocks[start..start + (band.bw * band.bh) as usize]
+    }
+
+    /// A code-block's contributions, in order.
+    pub(crate) fn block_contributions<'t>(
+        &'t self,
+        cb: &CodeBlock,
+    ) -> impl Iterator<Item = &'t Contribution> + 't {
+        let mut next = cb.first;
+        std::iter::from_fn(move || {
+            let c = self.contributions.get(next as usize)?;
+            next = c.next;
+            Some(c)
         })
-        .collect();
-    Precinct { bands, complete: 0 }
+    }
 }
 
 #[cfg(test)]

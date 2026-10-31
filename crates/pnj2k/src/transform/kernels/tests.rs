@@ -1,0 +1,133 @@
+use super::*;
+use proptest::prelude::*;
+
+#[test]
+fn rounding_high_multiplies_round_to_nearest() {
+    assert_eq!(mulhrs(16384, 16384), 8192);
+    assert_eq!(mulhrs(3, 16384), 2);
+    assert_eq!(mulhrs(-3, 16384), -1);
+    assert_eq!(mulhrs(-32768, -32768), -32768);
+    assert_eq!(q15(0.5), 16384);
+    assert_eq!(q15(1.5), 32767);
+}
+
+#[test]
+fn the_q15_factors_are_the_lifting_parameters() {
+    let close = |q: i16, scale: f64, f: f64| (f64::from(q) / 32768.0 / scale - f).abs() < 2e-5;
+    assert!(close(Q_DELTA, 1.0, 2.0 * f64::from(DELTA)));
+    assert!(close(Q_GAMMA, 1.0, f64::from(GAMMA) / 2.0));
+    assert!(close(Q_BETA, 8.0, -2.0 * f64::from(BETA)));
+    assert!(close(Q_ALPHA, 1.0, -f64::from(ALPHA) / 2.0));
+    assert!(close(Q_CR_R, 1.0, 0.402));
+    assert!(close(Q_CB_B, 1.0, 0.772));
+    assert!(close(Q_CB_G, 1.0, 0.344_136));
+    assert!(close(Q_CR_G, 1.0, 0.714_136));
+}
+
+fn sums(n: usize) -> impl Strategy<Value = (Vec<i16>, Vec<i16>, Vec<i16>)> {
+    // Lines within a component's range of 8-bit samples and the transform's
+    // gain, so that nothing wraps.
+    let v = || proptest::collection::vec(-5000i16..5000, n);
+    (v(), v(), v())
+}
+
+proptest! {
+    /// Each 16-bit step is its floating-point step within its rounding,
+    /// the odd samples at half their value.
+    #[test]
+    fn fixed_point_steps_follow_the_floating_point_ones((x, a, b) in sums(64)) {
+        type Step = fn(&mut [i16], &[i16], &[i16]);
+        let steps: [(Step, f32); 4] = [
+            (irr_delta_i16, 2.0 * DELTA),
+            (irr_gamma_i16, GAMMA / 2.0),
+            (irr_beta_i16, 2.0 * BETA),
+            (irr_alpha_i16, ALPHA / 2.0),
+        ];
+        for (step, c) in steps {
+            let mut got = x.clone();
+            step(&mut got, &a, &b);
+            for i in 0..x.len() {
+                let want = f32::from(x[i]) - c * (f32::from(a[i]) + f32::from(b[i]));
+                prop_assert!((f32::from(got[i]) - want).abs() <= 1.5, "{} vs {}", got[i], want);
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_by_k_squared_follows_the_product(x in proptest::collection::vec(-15000i16..15000, 64)) {
+        let f = (K * K) as f32;
+        let mut got = x.clone();
+        scale_i16(&mut got, f);
+        for (g, v) in got.iter().zip(&x) {
+            prop_assert!((f32::from(*g) - f32::from(*v) * f).abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn the_fixed_point_colour_transform_follows_the_floating_point_one(
+        (y, cb, cr) in sums(32).prop_map(|(a, b, c)| {
+            let clip = |v: Vec<i16>| v.into_iter().map(|s| s / 3).collect::<Vec<_>>();
+            (clip(a), clip(b), clip(c))
+        })
+    ) {
+        let (mut r, mut g, mut b) = (y.clone(), cb.clone(), cr.clone());
+        ict_i16(&mut r, &mut g, &mut b);
+        let (mut fr, mut fg, mut fb): (Vec<f32>, Vec<f32>, Vec<f32>) = (
+            y.iter().map(|&v| f32::from(v)).collect(),
+            cb.iter().map(|&v| f32::from(v)).collect(),
+            cr.iter().map(|&v| f32::from(v)).collect(),
+        );
+        ict_f32(&mut fr, &mut fg, &mut fb);
+        for i in 0..y.len() {
+            prop_assert!((f32::from(r[i]) - fr[i]).abs() <= 1.0);
+            prop_assert!((f32::from(g[i]) - fg[i]).abs() <= 1.5);
+            prop_assert!((f32::from(b[i]) - fb[i]).abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn interleaving_alternates_the_halves(
+        n in 1usize..40,
+        lo_first in any::<bool>(),
+        seed in any::<i16>(),
+    ) {
+        let first = n - n / 2;
+        let (lo_len, hi_len) = if lo_first { (first, n / 2) } else { (n / 2, first) };
+        let lo: Vec<i16> = (0..lo_len as i16).map(|i| seed.wrapping_add(2 * i)).collect();
+        let hi: Vec<i16> = (0..hi_len as i16).map(|i| seed.wrapping_add(2 * i + 1)).collect();
+        let mut out = vec![0; n];
+        interleave(&mut out, &lo, &hi, lo_first);
+        for (i, &v) in out.iter().enumerate() {
+            let from_lo = (i % 2 == 0) == lo_first;
+            let want = if from_lo { lo[i / 2] } else { hi[i / 2] };
+            prop_assert_eq!(v, want);
+        }
+    }
+}
+
+#[test]
+fn transfers_drop_the_half_bit_or_scale_with_rounding() {
+    let mags = [0, 7, NEG | 9, 3 << 20];
+    let mut rev = [0i16; 4];
+    transfer_rev_i16(&mut rev, &mags, 0.0);
+    assert_eq!(rev, [0, 3, -4, i16::MAX]);
+    let mut irr = [0i16; 4];
+    transfer_irr_i16(&mut irr, &mags, 0.5);
+    assert_eq!(irr, [0, 4, -4, i16::MAX]);
+    let mut f = [0f32; 4];
+    transfer_irr_f32(&mut f, &mags, 0.25);
+    assert_eq!(f[2], -2.25);
+}
+
+#[test]
+fn packing_rounds_level_shifts_and_clamps() {
+    // Half a code value rounds to even.
+    let a = [0i16, -4096, 4095 * 2, 16, 48, 47];
+    let mut out = [0u8; 6];
+    pack_fix(&mut out, &[&a], 6);
+    assert_eq!(out, [128, 0, 255, 128, 130, 129]);
+    let mut out = [0u8; 4];
+    let b = [0i16, -200, 200, 5];
+    pack_int(&mut out, &[&b], 4);
+    assert_eq!(out, [128, 0, 255, 133]);
+}

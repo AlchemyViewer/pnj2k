@@ -40,7 +40,7 @@ fn a_block_without_passes_is_zero() {
             orient: Orient::Ll,
             style: 0,
             planes: 8,
-            segments: &[],
+            contributions: &[],
         },
     );
     assert_eq!(faults, Faults::default());
@@ -63,16 +63,21 @@ proptest::proptest! {
         ),
     ) {
         let mut data = Vec::new();
-        let mut segments = Vec::new();
+        let mut contributions = Vec::new();
         for (passes, bytes) in chunks {
             let start = data.len();
             data.extend_from_slice(&bytes);
-            let ranges = std::iter::once(start..data.len()).collect();
-            segments.push(Segment { passes, ranges });
+            contributions.push(Contribution {
+                start,
+                len: bytes.len() as u32,
+                passes: passes as u16,
+                new_segment: true,
+                ..Contribution::default()
+            });
         }
         let orient = [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh][orient];
         let mut d = Decoder::default();
-        d.decode(&data, &Block { width, height, orient, style, planes, segments: &segments });
+        d.decode(&data, &Block { width, height, orient, style, planes, contributions: &contributions });
         for y in 0..height as usize {
             for x in 0..width as usize {
                 let (m, _) = d.coefficient(x, y);

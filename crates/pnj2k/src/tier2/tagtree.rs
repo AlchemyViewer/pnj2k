@@ -1,82 +1,111 @@
 //! Tag trees (T.800 B.10.2): the code-block inclusion and zero bit-plane
 //! values of a precinct's subband, coded as a quadtree of minima.
+//!
+//! A tile's trees share one arena of nodes, so that laying a tile out again
+//! reuses it.
 
 use super::bits::{Bits, Cut};
 
-/// A tag tree over a grid of leaves, decoded a threshold at a time.
+/// A tag tree node: its value (`u32::MAX` while unknown) and the lower
+/// bound decoding has proved for it.
+pub(crate) type Node = (u32, u32);
+
+/// Every tag tree of a tile.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct TagTree {
-    /// Width and height of each level, leaves first.
-    dims: Vec<(u32, u32)>,
-    /// Where each level's nodes start in `nodes`.
-    starts: Vec<usize>,
-    /// Each node's value (`u32::MAX` while unknown) and the lower bound
-    /// decoding has proved for it.
-    nodes: Vec<(u32, u32)>,
+pub(crate) struct TagTrees {
+    /// Each tree's first level in `levels`, and its level count.
+    trees: Vec<(u32, u32)>,
+    /// Each level's width and where its nodes start in `nodes`, leaves
+    /// first.
+    levels: Vec<(u32, u32)>,
+    nodes: Vec<Node>,
 }
 
-impl TagTree {
-    pub(crate) fn new(width: u32, height: u32) -> Self {
-        let mut dims = Vec::new();
-        let mut starts = Vec::new();
-        let mut count = 0usize;
+impl TagTrees {
+    pub(crate) fn clear(&mut self) {
+        self.trees.clear();
+        self.levels.clear();
+        self.nodes.clear();
+    }
+
+    /// Adds a tree over `width` by `height` leaves, giving its index.
+    pub(crate) fn add(&mut self, width: u32, height: u32) -> u32 {
+        let first = self.levels.len() as u32;
         let (mut w, mut h) = (width.max(1), height.max(1));
         loop {
-            dims.push((w, h));
-            starts.push(count);
-            count += w as usize * h as usize;
+            self.levels.push((w, self.nodes.len() as u32));
+            let count = w as usize * h as usize;
+            self.nodes.resize(self.nodes.len() + count, (u32::MAX, 0));
             if w == 1 && h == 1 {
                 break;
             }
             w = w.div_ceil(2);
             h = h.div_ceil(2);
         }
-        Self {
-            dims,
-            starts,
-            nodes: vec![(u32::MAX, 0); count],
-        }
+        let count = self.levels.len() as u32 - first;
+        self.trees.push((first, count));
+        self.trees.len() as u32 - 1
     }
 
-    /// Decodes whether leaf `(x, y)`'s value is below `threshold`, reading
-    /// as many bits as that takes, and gives the answer.
+    /// Decodes whether leaf `(x, y)` of tree `tree` is below `threshold`,
+    /// reading as many bits as that takes, and gives the answer. `log` is
+    /// told each node's state before it changes.
     pub(crate) fn decode(
         &mut self,
+        tree: u32,
         bits: &mut Bits<'_>,
         x: u32,
         y: u32,
         threshold: u32,
+        log: &mut impl FnMut(u32, Node),
     ) -> Result<bool, Cut> {
+        let (first, count) = self.trees[tree as usize];
         let mut low = 0;
         let mut leaf = 0;
-        for level in (0..self.dims.len()).rev() {
-            let (w, _) = self.dims[level];
+        for level in (0..count).rev() {
+            let (w, start) = self.levels[(first + level) as usize];
             let (nx, ny) = (x >> level, y >> level);
-            let index = self.starts[level] + (ny * w + nx) as usize;
-            let node = &mut self.nodes[index];
+            let index = start + ny * w + nx;
+            let node = &mut self.nodes[index as usize];
+            let before = *node;
             if low > node.1 {
                 node.1 = low;
             } else {
                 low = node.1;
             }
+            let mut result = Ok(());
             while low < threshold && low < node.0 {
-                if bits.bit()? == 1 {
-                    node.0 = low;
-                } else {
-                    low += 1;
+                match bits.bit() {
+                    Ok(1) => node.0 = low,
+                    Ok(_) => low += 1,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
                 }
             }
             node.1 = low;
+            if *node != before {
+                log(index, before);
+            }
+            result?;
             leaf = index;
         }
-        Ok(self.nodes[leaf].0 < threshold)
+        Ok(self.nodes[leaf as usize].0 < threshold)
     }
 
-    /// The decoded value of leaf `(x, y)`, where decoding has found it.
+    /// Puts a node back as it was.
+    pub(crate) fn restore(&mut self, index: u32, node: Node) {
+        self.nodes[index as usize] = node;
+    }
+
+    /// The decoded value of leaf `(x, y)` of tree `tree`, where decoding
+    /// has found it.
     #[cfg(test)]
-    pub(crate) fn value(&self, x: u32, y: u32) -> Option<u32> {
-        let (w, _) = self.dims[0];
-        let v = self.nodes[(y * w + x) as usize].0;
+    pub(crate) fn value(&self, tree: u32, x: u32, y: u32) -> Option<u32> {
+        let (first, _) = self.trees[tree as usize];
+        let (w, start) = self.levels[first as usize];
+        let v = self.nodes[(start + y * w + x) as usize].0;
         (v != u32::MAX).then_some(v)
     }
 }
@@ -154,38 +183,76 @@ mod tests {
         bytes
     }
 
+    fn grid() -> impl Strategy<Value = (u32, u32, Vec<u32>)> {
+        (1u32..6, 1u32..6).prop_flat_map(|(w, h)| {
+            (
+                proptest::strategy::Just(w),
+                proptest::strategy::Just(h),
+                proptest::collection::vec(0u32..5, (w * h) as usize),
+            )
+        })
+    }
+
     proptest::proptest! {
         #[test]
-        fn decodes_what_encoding_wrote(
-            (w, h, values) in (1u32..6, 1u32..6).prop_flat_map(|(w, h)| {
-                (proptest::strategy::Just(w), proptest::strategy::Just(h),
-                 proptest::collection::vec(0u32..5, (w * h) as usize))
-            })
-        ) {
+        fn decodes_what_encoding_wrote((w, h, values) in grid()) {
             let max = 6;
             let bytes = pack(&encode(&values, w, h, max));
             let mut bits = Bits::new(&bytes);
-            let mut tree = TagTree::new(w, h);
+            let mut trees = TagTrees::default();
+            // A tree before it, so that this one does not start at zero.
+            trees.add(3, 2);
+            let tree = trees.add(w, h);
             for t in 1..=max {
                 for y in 0..h {
                     for x in 0..w {
-                        let below = tree.decode(&mut bits, x, y, t).unwrap();
+                        let below = trees.decode(tree, &mut bits, x, y, t, &mut |_, _| {}).unwrap();
                         proptest::prop_assert_eq!(below, values[(y * w + x) as usize] < t);
                     }
                 }
             }
             for y in 0..h {
                 for x in 0..w {
-                    proptest::prop_assert_eq!(tree.value(x, y), Some(values[(y * w + x) as usize]));
+                    proptest::prop_assert_eq!(trees.value(tree, x, y), Some(values[(y * w + x) as usize]));
                 }
             }
+        }
+
+        /// Putting back what a cut decode logged leaves the tree as it was.
+        #[test]
+        fn a_logged_decode_can_be_undone((w, h, values) in grid(), cut in 0usize..64) {
+            let bytes = pack(&encode(&values, w, h, 6));
+            let mut trees = TagTrees::default();
+            let tree = trees.add(w, h);
+            let before = trees.nodes.clone();
+            let mut log = Vec::new();
+            let mut bits = Bits::new(&bytes[..cut.min(bytes.len())]);
+            'all: for t in 1..=6 {
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut note = |i, n| log.push((i, n));
+                        if trees.decode(tree, &mut bits, x, y, t, &mut note).is_err() {
+                            break 'all;
+                        }
+                    }
+                }
+            }
+            for &(i, n) in log.iter().rev() {
+                trees.restore(i, n);
+            }
+            proptest::prop_assert_eq!(trees.nodes, before);
         }
     }
 
     #[test]
     fn a_cut_stream_fails() {
-        let mut tree = TagTree::new(2, 2);
+        let mut trees = TagTrees::default();
+        let tree = trees.add(2, 2);
         let mut bits = Bits::new(&[]);
-        assert!(tree.decode(&mut bits, 0, 0, 1).is_err());
+        assert!(
+            trees
+                .decode(tree, &mut bits, 0, 0, 1, &mut |_, _| {})
+                .is_err()
+        );
     }
 }

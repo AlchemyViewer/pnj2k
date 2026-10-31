@@ -1,11 +1,18 @@
 //! The inverse discrete wavelet transform (T.800 Annex F): the reversible
 //! 5/3 in integers and the irreversible 9/7 in floating point.
 //!
+//! This whole-plane form is the path for samples too deep for the
+//! line-based synthesis ([`crate::pipeline`]), and that synthesis's
+//! reference in tests; [`kernels`] holds the line-based form's kernels.
+//!
 //! Each level interleaves its four subbands into the next resolution's
 //! samples (2D_INTERLEAVE), then synthesises every row and then every
 //! column (HOR_SR, VER_SR), extending each line symmetrically at its ends
 //! (F.3.7). A decode at reduced resolution stops that many levels early;
 //! the LL band of the last level kept is the image at that size.
+
+pub(crate) mod kernels;
+pub(crate) mod vector;
 
 /// A sample type the wavelet synthesis runs in: `i32` and `i64` for the
 /// 5/3, `f32` and `f64` for the 9/7.
@@ -201,4 +208,4 @@ pub(crate) fn synthesize_level<T: Coef>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

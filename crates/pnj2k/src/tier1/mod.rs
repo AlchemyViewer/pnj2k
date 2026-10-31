@@ -23,7 +23,7 @@ pub(crate) mod fast;
 pub(crate) mod mq;
 
 use crate::codestream::block_style;
-use crate::tile::{Orient, Segment};
+use crate::tile::{Contribution, Orient};
 use mq::{Context, Mq, Raw};
 
 const SIG_N: u32 = 1 << 0;
@@ -151,7 +151,27 @@ pub(crate) struct Block<'a> {
     /// Coded bit-planes: Mb plus the region-of-interest shift, less the zero
     /// bit-planes the packet header gave.
     pub(crate) planes: u32,
-    pub(crate) segments: &'a [Segment],
+    /// Its contributions, in order: each that begins a codeword segment
+    /// says so.
+    pub(crate) contributions: &'a [Contribution],
+}
+
+/// A block's codeword segments: runs of contributions, each beginning
+/// where one says it begins a segment.
+fn segments(contributions: &[Contribution]) -> impl Iterator<Item = &[Contribution]> {
+    let mut rest = contributions;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let n = rest[1..]
+            .iter()
+            .position(|c| c.new_segment)
+            .map_or(rest.len(), |i| i + 1);
+        let (seg, tail) = rest.split_at(n);
+        rest = tail;
+        Some(seg)
+    })
 }
 
 /// The most bit-planes a code-block may have: a coefficient's magnitude,
@@ -229,24 +249,33 @@ impl Decoder {
         self.decode_generic(data, blk)
     }
 
+    /// Whether the last block went to the specialised decoder, whose rows
+    /// [`fast_row`](Self::fast_row) gives.
+    pub(crate) fn fast_used(&self) -> bool {
+        self.fast_used
+    }
+
+    /// Row `y` of the last block, where it went to the specialised decoder.
+    pub(crate) fn fast_row(&self, y: usize) -> &[u32] {
+        self.fast.row(y)
+    }
+
     /// Whether a block goes to the specialised decoder.
     pub(crate) fn fits_fast(blk: &Block<'_>) -> bool {
         blk.style == 0
             && blk.width <= fast::MAX_SIDE
             && blk.height <= fast::MAX_SIDE
             && blk.planes <= fast::MAX_PLANES
-            && blk.segments.len() <= 1
+            && blk.contributions.iter().skip(1).all(|c| !c.new_segment)
     }
 
     fn decode_fast(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
-        let mut passes = 0;
-        if let Some(seg) = blk.segments.first() {
-            for r in &seg.ranges {
-                buf.extend_from_slice(&data[r.clone()]);
-            }
-            passes = seg.passes;
+        let mut passes = 0u32;
+        for c in blk.contributions {
+            buf.extend_from_slice(&data[c.range()]);
+            passes = passes.saturating_add(u32::from(c.passes));
         }
         // As the generic decoder, look for a marker only in data it decodes.
         let marker = passes > 0 && blk.planes > 0 && holds_marker(&buf);
@@ -271,7 +300,7 @@ impl Decoder {
         self.mags.clear();
         self.mags.resize(w * h, 0);
         let mut faults = Faults::default();
-        let total: u32 = blk.segments.iter().map(|s| s.passes).sum();
+        let total: u32 = blk.contributions.iter().map(|c| u32::from(c.passes)).sum();
         if blk.planes == 0 || total == 0 || w == 0 || h == 0 {
             return faults;
         }
@@ -288,10 +317,12 @@ impl Decoder {
         let mut cx = INITIAL;
         let mut k = 0u32;
         let mut buf = std::mem::take(&mut self.buf);
-        'segments: for seg in blk.segments {
+        'segments: for seg in segments(blk.contributions) {
             buf.clear();
-            for r in &seg.ranges {
-                buf.extend_from_slice(&data[r.clone()]);
+            let mut passes = 0u32;
+            for c in seg {
+                buf.extend_from_slice(&data[c.range()]);
+                passes = passes.saturating_add(u32::from(c.passes));
             }
             if holds_marker(&buf) {
                 faults.marker = true;
@@ -304,7 +335,7 @@ impl Decoder {
             } else {
                 Coder::Mq(Mq::new(&buf))
             };
-            let end = k.saturating_add(seg.passes);
+            let end = k.saturating_add(passes);
             while k < end {
                 if k >= max_passes {
                     break 'segments;

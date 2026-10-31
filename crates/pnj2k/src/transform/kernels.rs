@@ -1,0 +1,286 @@
+//! The kernels the line-based synthesis runs, in scalar form: each is the
+//! reference its vector forms are tested against, and the form every
+//! target without one runs.
+//!
+//! A lifting step updates a line from the sum of two others, sample by
+//! sample: horizontally, one half of a line from the other half read at two
+//! offsets; vertically, a row from the rows above and below it. Integer
+//! kernels wrap rather than overflow: what lies past a line's samples is
+//! padding they may compute on.
+//!
+//! The irreversible wavelet in 16 bits works on samples with 13 fraction
+//! bits, a component's whole range spanning `1 << 13`, and multiplies with
+//! rounding high multiplies (`(a * b + (1 << 14)) >> 15`, x86's `pmulhrsw`
+//! and NEON's `vqrdmulh`). In each direction the odd samples are held at
+//! half their value through the steps and doubled after the last, which
+//! keeps every factor below 1 and every intermediate of an image's
+//! transform, noise and the highest-contrast patterns included, within the
+//! 16-bit range. A factor too small to keep its precision in Q15 is taken
+//! at 8 times its value and the product shifted back.
+
+use crate::tier1::fast::NEG;
+
+/// Fraction bits of the 16-bit irreversible path.
+pub(crate) const FIX: u32 = 13;
+
+// The 9/7 lifting parameters (T.800 Table F.4).
+pub(crate) const ALPHA: f32 = -1.586_134_3;
+pub(crate) const BETA: f32 = -0.052_980_12;
+pub(crate) const GAMMA: f32 = 0.882_911_1;
+pub(crate) const DELTA: f32 = 0.443_506_87;
+pub(crate) const K: f64 = 1.230_174_104_914_001;
+
+/// The lifting factors in Q15, for odd samples held at half their value:
+/// 2 delta, gamma / 2, -2 beta at 8 times its value, and -alpha / 2.
+pub(crate) const Q_DELTA: i16 = 29066;
+pub(crate) const Q_GAMMA: i16 = 14466;
+pub(crate) const Q_BETA: i16 = 27777;
+pub(crate) const Q_ALPHA: i16 = 25987;
+
+/// The irreversible colour transform's factors in Q15, each the fraction
+/// of one at most 1 or the part above 1 of one above it.
+pub(crate) const Q_CR_R: i16 = 13173; // 1.402 - 1
+pub(crate) const Q_CB_B: i16 = 25297; // 1.772 - 1
+pub(crate) const Q_CB_G: i16 = 11277; // 0.344136
+pub(crate) const Q_CR_G: i16 = 23401; // 0.714136
+
+/// A rounding high multiply.
+#[inline(always)]
+pub(crate) fn mulhrs(a: i16, b: i16) -> i16 {
+    ((i32::from(a) * i32::from(b) + (1 << 14)) >> 15) as i16
+}
+
+/// A factor as Q15, for factors below 1.
+pub(crate) fn q15(f: f64) -> i16 {
+    (f * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+// 5/3 in integers (T.800 F.3.8.1).
+
+pub(crate) fn rev_update_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_sub(a.wrapping_add(b).wrapping_add(2) >> 2);
+    }
+}
+
+pub(crate) fn rev_predict_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_add(a.wrapping_add(b) >> 1);
+    }
+}
+
+pub(crate) fn rev_update_i32(x: &mut [i32], a: &[i32], b: &[i32]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_sub(a.wrapping_add(b).wrapping_add(2) >> 2);
+    }
+}
+
+pub(crate) fn rev_predict_i32(x: &mut [i32], a: &[i32], b: &[i32]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_add(a.wrapping_add(b) >> 1);
+    }
+}
+
+// 9/7 in 16-bit fixed point.
+
+pub(crate) fn irr_delta_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_sub(mulhrs(a.wrapping_add(b), Q_DELTA));
+    }
+}
+
+pub(crate) fn irr_gamma_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_sub(mulhrs(a.wrapping_add(b), Q_GAMMA));
+    }
+}
+
+pub(crate) fn irr_beta_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        let p = mulhrs(a.wrapping_add(b), Q_BETA);
+        *x = x.wrapping_add(p.wrapping_add(4) >> 3);
+    }
+}
+
+pub(crate) fn irr_alpha_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_add(mulhrs(a.wrapping_add(b), Q_ALPHA));
+    }
+}
+
+/// Doubles odd samples held at half their value.
+pub(crate) fn double_i16(x: &mut [i16]) {
+    for x in x {
+        *x = x.wrapping_add(*x);
+    }
+}
+
+pub(crate) fn keep<T>(_: &mut [T]) {}
+
+/// Multiplies by a factor between 1 and 2.
+pub(crate) fn scale_i16(x: &mut [i16], f: f32) {
+    let q = q15(f64::from(f) - 1.0);
+    for x in x {
+        *x = x.wrapping_add(mulhrs(*x, q));
+    }
+}
+
+// 9/7 in floating point.
+
+pub(crate) fn irr_step_f32(x: &mut [f32], a: &[f32], b: &[f32], c: f32) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x -= c * (a + b);
+    }
+}
+
+pub(crate) fn scale_f32(x: &mut [f32], f: f32) {
+    for x in x {
+        *x *= f;
+    }
+}
+
+/// Interleaves `lo` and `hi` into `out`, `lo`'s first sample first when
+/// `lo_first`, `out.len()` samples in all.
+pub(crate) fn interleave<T: Copy>(out: &mut [T], lo: &[T], hi: &[T], lo_first: bool) {
+    let (first, second) = if lo_first { (lo, hi) } else { (hi, lo) };
+    let half = out.len() / 2;
+    let (pairs, rest) = out.as_chunks_mut::<2>();
+    for ((pair, &f), &s) in pairs.iter_mut().zip(first).zip(second) {
+        *pair = [f, s];
+    }
+    if let ([last], Some(&f)) = (rest, first.get(half)) {
+        *last = f;
+    }
+}
+
+// The transfer from Tier-1: magnitudes at twice their value, with the half
+// bit, and the sign in the top bit.
+
+/// 5/3: the half bit dropped.
+pub(crate) fn transfer_rev_i16(out: &mut [i16], mags: &[u32], _: f32) {
+    for (o, &m) in out.iter_mut().zip(mags) {
+        let v = ((m & !NEG) >> 1).min(i16::MAX as u32) as i16;
+        *o = if m & NEG != 0 { -v } else { v };
+    }
+}
+
+pub(crate) fn transfer_rev_i32(out: &mut [i32], mags: &[u32], _: f32) {
+    for (o, &m) in out.iter_mut().zip(mags) {
+        let v = ((m & !NEG) >> 1) as i32;
+        *o = if m & NEG != 0 { -v } else { v };
+    }
+}
+
+/// 9/7: the magnitude times `f`, rounded and saturated.
+pub(crate) fn transfer_irr_i16(out: &mut [i16], mags: &[u32], f: f32) {
+    for (o, &m) in out.iter_mut().zip(mags) {
+        let v = ((m & !NEG) as f32 * f).round_ties_even();
+        let v = v.min(32767.0) as i16;
+        *o = if m & NEG != 0 { -v } else { v };
+    }
+}
+
+pub(crate) fn transfer_irr_f32(out: &mut [f32], mags: &[u32], f: f32) {
+    for (o, &m) in out.iter_mut().zip(mags) {
+        let v = (m & !NEG) as f32 * f;
+        *o = if m & NEG != 0 { -v } else { v };
+    }
+}
+
+// The output stage: one row of each component to interleaved 8-bit
+// samples, level shifted, rounded and clamped. `rows` holds one row a
+// channel, in the order they are interleaved.
+
+/// A 16-bit fixed-point sample of an 8-bit component as a byte: level
+/// shifted, rounded half to even and clamped.
+#[inline(always)]
+pub(crate) fn fix_to_u8(v: i16) -> u8 {
+    let v = i32::from(v) + (128 << (FIX - 8));
+    let s = (v + (1 << (FIX - 9)) - 1 + ((v >> (FIX - 8)) & 1)) >> (FIX - 8);
+    s.clamp(0, 255) as u8
+}
+
+/// 16-bit fixed-point samples of 8-bit components, no colour transform.
+pub(crate) fn pack_fix(out: &mut [u8], rows: &[&[i16]], width: usize) {
+    let n = rows.len();
+    for (c, row) in rows.iter().enumerate() {
+        for (x, &v) in row[..width].iter().enumerate() {
+            out[x * n + c] = fix_to_u8(v);
+        }
+    }
+}
+
+/// A floating-point sample of an 8-bit component as a byte: rounded half
+/// to even, level shifted and clamped.
+#[inline(always)]
+pub(crate) fn f32_to_u8(v: f32) -> u8 {
+    // A NaN becomes 0 and then the level.
+    (v.round_ties_even() + 128.0).clamp(0.0, 255.0) as u8
+}
+
+/// Floating-point samples of 8-bit components, no colour transform.
+pub(crate) fn pack_f32(out: &mut [u8], rows: &[&[f32]], width: usize) {
+    let n = rows.len();
+    for (c, row) in rows.iter().enumerate() {
+        for (x, &v) in row[..width].iter().enumerate() {
+            out[x * n + c] = f32_to_u8(v);
+        }
+    }
+}
+
+/// 16-bit integer samples of 8-bit components, no colour transform.
+pub(crate) fn pack_int(out: &mut [u8], rows: &[&[i16]], width: usize) {
+    let n = rows.len();
+    for (c, row) in rows.iter().enumerate() {
+        for (x, &v) in row[..width].iter().enumerate() {
+            out[x * n + c] = (i32::from(v) + 128).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// The irreversible colour transform (T.800 G.3) on 16-bit fixed-point
+/// rows in place.
+pub(crate) fn ict_i16(y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
+    for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
+        let (l, u, v) = (*y, *cb, *cr);
+        let r = l.wrapping_add(v).wrapping_add(mulhrs(v, Q_CR_R));
+        let g = l
+            .wrapping_sub(mulhrs(u, Q_CB_G))
+            .wrapping_sub(mulhrs(v, Q_CR_G));
+        let b = l.wrapping_add(u).wrapping_add(mulhrs(u, Q_CB_B));
+        (*y, *cb, *cr) = (r, g, b);
+    }
+}
+
+/// The reversible colour transform (T.800 G.2) on 16-bit rows in place.
+pub(crate) fn rct_i16(y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
+    for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
+        let g = y.wrapping_sub(cb.wrapping_add(*cr) >> 2);
+        let r = cr.wrapping_add(g);
+        let b = cb.wrapping_add(g);
+        (*y, *cb, *cr) = (r, g, b);
+    }
+}
+
+pub(crate) fn rct_i32(y: &mut [i32], cb: &mut [i32], cr: &mut [i32]) {
+    for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
+        let g = y.wrapping_sub(cb.wrapping_add(*cr) >> 2);
+        let r = cr.wrapping_add(g);
+        let b = cb.wrapping_add(g);
+        (*y, *cb, *cr) = (r, g, b);
+    }
+}
+
+pub(crate) fn ict_f32(y: &mut [f32], cb: &mut [f32], cr: &mut [f32]) {
+    for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
+        let (l, u, v) = (*y, *cb, *cr);
+        (*y, *cb, *cr) = (
+            l + 1.402 * v,
+            l - 0.344_136 * u - 0.714_136 * v,
+            l + 1.772 * u,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;

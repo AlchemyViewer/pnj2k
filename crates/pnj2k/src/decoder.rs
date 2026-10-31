@@ -1,15 +1,19 @@
-//! The decode pipeline, a tile at a time: Tier-2 reads the packets, Tier-1
-//! decodes each wanted code-block, and the coefficients are dequantised
-//! (T.800 E.1) and, under a region of interest, shifted back down (Annex H)
-//! as they are written into their subbands. The inverse wavelet transform
-//! then synthesises each tile-component to the resolution asked for, the
-//! inverse colour transform joins the first three components (Annex G),
-//! and the samples are level shifted, rounded and clamped into their
-//! planes (G.1.2).
+//! The decode pipeline, a tile at a time: Tier-2 reads the packets, and
+//! each wanted tile-component is synthesised line by line ([`pipeline`]),
+//! Tier-1 decoding each row of code-blocks as the transform first needs
+//! it. The coefficients are dequantised (T.800 E.1) and, under a region of
+//! interest, shifted back down (Annex H) as they leave Tier-1. The inverse
+//! colour transform joins the first three components a line at a time
+//! (Annex G), and each line is level shifted, rounded and clamped (G.1.2)
+//! straight into the caller's pixels or into the component's plane.
 //!
-//! Reversible components are decoded in `i32`, or in `i64` where their
-//! precision or bit-planes need more, and irreversible ones in `f32`, or in
-//! `f64` past 16 bits.
+//! A component of up to 8 bits is synthesised in 16-bit samples for the
+//! 5/3, and for the 9/7 where a request asks for fixed point (13 fraction
+//! bits). Deeper ones, and the 9/7 otherwise, run in `i32` and `f32`.
+//! A tile with a component whose precision or bit-planes overflow those is
+//! decoded whole, in `i64` or `f64`.
+//!
+//! [`pipeline`]: crate::pipeline
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,13 +21,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::codestream::{Codestream, Rect};
 use crate::error::Warnings;
 use crate::output::{
-    self, Decoded, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach, Samples,
+    self, Decoded, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach, Samples, SamplesMut,
 };
+use crate::pipeline::{self, Chain, Ctx, Lane, Ops, Setup};
 use crate::tier1::{self, Block, MAX_PLANES};
-use crate::tier2::{self, Keep};
-use crate::tile::{Tile, TileParams};
+use crate::tier2::{self, Keep, Packets, TilePackets};
+use crate::tile::{Contribution, Tile, TileParams, component_rect, rect_at_level};
+use crate::transform::kernels::{self, FIX};
+use crate::transform::vector;
 use crate::transform::{BandBuf, Coef, synthesize_level};
 use crate::{Error, Warning, limits};
+use fearless_simd::Level;
 
 /// What to decode, and into what.
 ///
@@ -44,6 +52,7 @@ pub struct DecodeRequest<'a> {
     flip_rows: bool,
     layers: Option<u16>,
     float_planes: bool,
+    fixed_point: bool,
     cancel: Option<&'a AtomicBool>,
 }
 
@@ -94,10 +103,24 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// Gives [`Decoder::decode_planes`] floating-point samples, unrounded
-    /// and unclamped, rather than integers.
+    /// and unclamped, rather than integers. The irreversible wavelet then
+    /// runs in 32-bit floating point whatever
+    /// [`fixed_point`](Self::fixed_point) says.
     #[must_use]
     pub fn float_planes(mut self, float: bool) -> Self {
         self.float_planes = float;
+        self
+    }
+
+    /// Runs the irreversible (9/7) wavelet in 16-bit fixed point, rather
+    /// than 32-bit floating point, for components of up to 8 bits: twice the
+    /// samples a vector instruction. Its samples lie within about a code
+    /// value of the floating point's, an error of about 0.12 code values
+    /// RMS, which is outside the tightest limits ITU-T T.803 sets for
+    /// conformance. Deeper components always use floating point.
+    #[must_use]
+    pub fn fixed_point(mut self, fixed: bool) -> Self {
+        self.fixed_point = fixed;
         self
     }
 
@@ -119,7 +142,9 @@ impl<'a> DecodeRequest<'a> {
 }
 
 /// Decodes codestreams. One serves any number of decodes, one at a time,
-/// and keeps its working memory between them.
+/// and keeps its working memory between them: once it has decoded an image
+/// of a size, decoding another no larger into a caller's buffer allocates
+/// nothing.
 ///
 /// ```
 /// # let bytes = pnj2k::doc_sample();
@@ -130,12 +155,89 @@ impl<'a> DecodeRequest<'a> {
 /// assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Decoder {
+    /// The instruction set the kernels use, found once.
+    level: Level,
     t1: tier1::Decoder,
+    tile: Tile,
+    t2: tier2::Scratch,
+    keep: Vec<Option<u8>>,
+    styles: Vec<u8>,
+    needed: Vec<bool>,
+    paths: Vec<Path>,
+    gather: Vec<Contribution>,
+    chains16: Vec<Chain<i16>>,
+    chains32: Vec<Chain<i32>>,
+    chains_f: Vec<Chain<f32>>,
+    lines16: Vec<Vec<i16>>,
+    lines32: Vec<Vec<i32>>,
+    lines_f: Vec<Vec<f32>>,
+    bytes: Vec<Vec<u8>>,
 }
 
-/// A tile-component's samples while it is decoded.
+impl Default for Decoder {
+    fn default() -> Self {
+        Self {
+            level: Level::new(),
+            t1: tier1::Decoder::default(),
+            tile: Tile::default(),
+            t2: tier2::Scratch::default(),
+            keep: Vec::new(),
+            styles: Vec::new(),
+            needed: Vec::new(),
+            paths: Vec::new(),
+            gather: Vec::new(),
+            chains16: Vec::new(),
+            chains32: Vec::new(),
+            chains_f: Vec::new(),
+            lines16: Vec::new(),
+            lines32: Vec::new(),
+            lines_f: Vec::new(),
+            bytes: Vec::new(),
+        }
+    }
+}
+
+/// How a tile-component is synthesised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Path {
+    /// The 5/3 in 16-bit integers.
+    Rev16,
+    /// The 9/7 in 16-bit fixed point.
+    Irr16,
+    /// The 5/3 in `i32`.
+    Rev32,
+    /// The 9/7 in `f32`.
+    Irr32,
+    /// The whole tile-component at once, in `i64` or `f64`.
+    Deep,
+}
+
+impl Path {
+    fn reversible(self) -> bool {
+        matches!(self, Path::Rev16 | Path::Rev32)
+    }
+}
+
+/// Where a decode's lines go.
+enum Target<'t> {
+    /// Into one plane a component asked for.
+    Planes(&'t mut [Plane]),
+    /// Into interleaved 8-bit pixels, one channel a component asked for:
+    /// every one unsigned, of 8 bits and the image's size.
+    Pixels {
+        out: &'t mut [u8],
+        stride: usize,
+        height: u32,
+        /// The image's origin at the resolution decoded.
+        x0: u32,
+        y0: u32,
+        flip: bool,
+    },
+}
+
+/// A tile-component's samples while it is decoded whole.
 enum Work {
     I32(Vec<i32>),
     I64(Vec<i64>),
@@ -184,6 +286,15 @@ fn ceil_div(v: u32, d: u64) -> u32 {
 /// Integer planes hold components up to this many bits as `i32`.
 const I32_PRECISION: u8 = 31;
 
+/// The most components a decode interleaves.
+const MAX_CHANNELS: usize = 4;
+
+/// What a decode's tiles reached and warned of.
+struct Run {
+    reach: Reach,
+    warnings: Vec<Warning>,
+}
+
 impl Decoder {
     /// A decoder with no working memory yet.
     pub fn new() -> Self {
@@ -211,7 +322,21 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
     ) -> Result<Image, Error> {
-        let mut out = self.run(cs, data, req)?;
+        if let Some((format, w, h)) = self.fused_shape(cs, req)? {
+            let len = w as usize * h as usize * format.channels();
+            let mut pixels = vec![0; len];
+            let stride = w as usize * format.channels();
+            let run = self.run_pixels(cs, data, req, &mut pixels, stride, w, h)?;
+            return Ok(Image {
+                width: w,
+                height: h,
+                format,
+                pixels: Pixels::U8(pixels),
+                reach: run.reach,
+                warnings: run.warnings,
+            });
+        }
+        let mut out = self.run_planes(cs, data, req)?;
         out.planes = image_channels(cs, req, std::mem::take(&mut out.planes))?;
         let format = choose_format(&out.planes, req)?;
         let (w, h) = same_size(&out.planes)?;
@@ -238,6 +363,8 @@ impl Decoder {
     }
 
     /// Decodes into a caller's buffer, which must be the image's size.
+    /// Once the decoder has decoded an image no smaller, this allocates
+    /// nothing for 8-bit images whose pixels are their components.
     ///
     /// # Errors
     ///
@@ -250,7 +377,37 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         mut out: ImageMut<'_>,
     ) -> Result<Decoded, Error> {
-        let mut run = self.run(cs, data, req)?;
+        if let Some((format, w, h)) = self.fused_shape(cs, req)? {
+            if (w, h) != (out.width, out.height) {
+                return Err(Error::InvalidRequest(
+                    "the buffer's size differs from the image's",
+                ));
+            }
+            let row_len = w as usize * format.channels();
+            if out.stride < row_len {
+                return Err(Error::InvalidRequest("the stride is shorter than a row"));
+            }
+            let needed = if h == 0 {
+                0
+            } else {
+                (h as usize - 1) * out.stride + row_len
+            };
+            let SamplesMut::U8(buf) = &mut out.samples else {
+                return Err(Error::InvalidRequest(
+                    "the buffer's sample width differs from the format's",
+                ));
+            };
+            if buf.len() < needed {
+                return Err(Error::InvalidRequest("the buffer is too small"));
+            }
+            let run = self.run_pixels(cs, data, req, buf, out.stride, w, h)?;
+            return Ok(Decoded {
+                format,
+                reach: run.reach,
+                warnings: run.warnings,
+            });
+        }
+        let mut run = self.run_planes(cs, data, req)?;
         run.planes = image_channels(cs, req, std::mem::take(&mut run.planes))?;
         let format = choose_format(&run.planes, req)?;
         let (w, h) = same_size(&run.planes)?;
@@ -279,20 +436,77 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
     ) -> Result<Planes, Error> {
-        self.run(cs, data, req)
+        self.run_planes(cs, data, req)
     }
 
-    fn run(
-        &mut self,
+    /// The format and size of a decode whose lines can go straight into
+    /// 8-bit pixels, or `None` where it needs planes first.
+    fn fused_shape(
+        &self,
+        cs: &Codestream,
+        req: &DecodeRequest<'_>,
+    ) -> Result<Option<(PixelFormat, u32, u32)>, Error> {
+        if let Some(h) = cs.jp2_header()
+            && req.components.is_none()
+            && (h.palette.is_some() || !h.channels.is_empty())
+        {
+            return Ok(None);
+        }
+        let siz = &cs.siz;
+        let n = siz.components.len();
+        let comps = req.components.clone().unwrap_or(0..n as u16);
+        let count = comps.len();
+        if comps.is_empty() || usize::from(comps.end) > n || count > MAX_CHANNELS {
+            return Ok(None);
+        }
+        let format = match req.format {
+            Some(f) if f.bits() == 8 && f.channels() == count => f,
+            Some(_) => return Ok(None),
+            None => match PixelFormat::from_channels(count, 8) {
+                Some(f) => f,
+                None => return Ok(None),
+            },
+        };
+        // The colour transform's components are decoded too.
+        let mct = cs.main_params.mct
+            || cs
+                .tiles
+                .iter()
+                .flatten()
+                .any(|t| t.own.as_ref().is_some_and(|p| p.mct));
+        let (first, last) = if mct && n >= 3 && comps.start < 3 {
+            (0, usize::from(comps.end).max(3))
+        } else {
+            (usize::from(comps.start), usize::from(comps.end))
+        };
+        let plain = |c: usize| {
+            let k = siz.components[c];
+            k.precision == 8 && !k.signed && k.dx == 1 && k.dy == 1
+        };
+        if !(first..last).all(plain) {
+            return Ok(None);
+        }
+        if req.reduce > 32 {
+            return Err(Error::InvalidRequest(
+                "more levels discarded than a codestream can have",
+            ));
+        }
+        let e = 1u64 << req.reduce;
+        let w = ceil_div(siz.x1, e) - ceil_div(siz.x0, e);
+        let h = ceil_div(siz.y1, e) - ceil_div(siz.y0, e);
+        Ok(Some((format, w, h)))
+    }
+
+    fn start(
+        &self,
         cs: &Codestream,
         data: &[u8],
         req: &DecodeRequest<'_>,
-    ) -> Result<Planes, Error> {
+    ) -> Result<(Range<u16>, Warnings), Error> {
         cs.check_data(data)?;
         let mut w = Warnings::new(cs.mode);
         w.extend_from(cs.warnings());
-        let siz = &cs.siz;
-        let n = siz.components.len();
+        let n = cs.siz.components.len();
         let comps = req.components.clone().unwrap_or(0..n as u16);
         if comps.is_empty() || usize::from(comps.end) > n {
             return Err(Error::InvalidRequest(
@@ -304,6 +518,56 @@ impl Decoder {
                 "more levels discarded than a codestream can have",
             ));
         }
+        Ok((comps, w))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pixels(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        req: &DecodeRequest<'_>,
+        out: &mut [u8],
+        stride: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<Run, Error> {
+        let (comps, mut w) = self.start(cs, data, req)?;
+        let siz = &cs.siz;
+        let tile_area =
+            u64::from(siz.tw.min(siz.x1 - siz.x0)) * u64::from(siz.th.min(siz.y1 - siz.y0));
+        let bytes = 2 * 2 * tile_area * siz.components.len().min(4) as u64;
+        limits::check("decoded bytes", bytes, cs.limits.max_decoded_bytes)?;
+        let e = 1u64 << req.reduce;
+        let _ = width;
+        let mut target = Target::Pixels {
+            out,
+            stride,
+            height,
+            x0: ceil_div(siz.x0, e),
+            y0: ceil_div(siz.y0, e),
+            flip: req.flip_rows,
+        };
+        let mut reach = ReachAcc::new(cs.min_levels());
+        for t in 0..siz.tiles() {
+            req.cancelled()?;
+            self.tile(cs, data, t, req, &comps, &mut target, &mut reach, &mut w)?;
+        }
+        Ok(Run {
+            reach: reach.finish(),
+            warnings: w.into_vec(),
+        })
+    }
+
+    fn run_planes(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        req: &DecodeRequest<'_>,
+    ) -> Result<Planes, Error> {
+        let (comps, mut w) = self.start(cs, data, req)?;
+        let siz = &cs.siz;
+        let n = siz.components.len();
         let mut planes = Vec::with_capacity(comps.len());
         let mut bytes = 0u64;
         for c in comps.clone() {
@@ -346,9 +610,12 @@ impl Decoder {
             })
             .collect();
         let mut reach = ReachAcc::new(cs.min_levels());
-        for t in 0..siz.tiles() {
-            req.cancelled()?;
-            self.tile(cs, data, t, req, &comps, &mut planes, &mut reach, &mut w)?;
+        {
+            let mut target = Target::Planes(&mut planes);
+            for t in 0..siz.tiles() {
+                req.cancelled()?;
+                self.tile(cs, data, t, req, &comps, &mut target, &mut reach, &mut w)?;
+            }
         }
         Ok(Planes {
             planes,
@@ -365,15 +632,18 @@ impl Decoder {
         t: u32,
         req: &DecodeRequest<'_>,
         comps: &Range<u16>,
-        planes: &mut [Plane],
+        target: &mut Target<'_>,
         reach: &mut ReachAcc,
         w: &mut Warnings,
     ) -> Result<(), Error> {
-        let p = TileParams::resolve(cs, t);
+        let p = cs.tile_params(t);
+        let rect = cs.siz.tile_rect(t);
         let n = p.comps.len();
         let wanted = |c: usize| (usize::from(comps.start)..usize::from(comps.end)).contains(&c);
         let joins = p.mct && n >= 3 && (0..3).any(wanted);
-        let needed: Vec<bool> = (0..n).map(|c| wanted(c) || (joins && c < 3)).collect();
+        self.needed.clear();
+        self.needed
+            .extend((0..n).map(|c| wanted(c) || (joins && c < 3)));
         let has_parts = cs.tiles[t as usize]
             .as_deref()
             .is_some_and(|t| !t.parts.is_empty());
@@ -382,68 +652,326 @@ impl Decoder {
             for c in comps.clone() {
                 let c = usize::from(c);
                 let comp = cs.siz.components[c];
-                let (dx, dy) = (u32::from(comp.dx), u32::from(comp.dy));
-                let tc = Rect {
-                    x0: p.rect.x0.div_ceil(dx),
-                    y0: p.rect.y0.div_ceil(dy),
-                    x1: p.rect.x1.div_ceil(dx),
-                    y1: p.rect.y1.div_ceil(dy),
-                };
-                let e = u64::from(1u32) << req.reduce;
-                let region = Rect {
-                    x0: ceil_div(tc.x0, e),
-                    y0: ceil_div(tc.y0, e),
-                    x1: ceil_div(tc.x1, e),
-                    y1: ceil_div(tc.y1, e),
-                };
-                let plane = &mut planes[c - usize::from(comps.start)];
-                fill(plane, region);
+                let tc = component_rect(rect, comp.dx.into(), comp.dy.into());
+                fill(
+                    target,
+                    c - usize::from(comps.start),
+                    rect_at_level(tc, req.reduce.into()),
+                    comps.len(),
+                );
             }
             return Ok(());
         }
         for (c, cp) in p.comps.iter().enumerate() {
-            if needed[c] && cp.style.levels < req.reduce {
+            if self.needed[c] && cp.style.levels < req.reduce {
                 return Err(Error::InvalidRequest(
                     "more levels discarded than a tile-component has",
                 ));
             }
         }
-        let mut tile = Tile::new(cs, &p)?;
+        // The packets an extended codestream kept, or this decode's own.
+        let kept = cs
+            .packets_for(data)
+            .and_then(|p| p.tiles.get(t as usize))
+            .and_then(|t| t.as_deref());
+        let own = match kept {
+            Some(k) => {
+                w.extend_from(&k.warnings);
+                None
+            }
+            None => {
+                let mut tile = std::mem::take(&mut self.tile);
+                let read = self.read_tile(cs, data, t, rect, p, req, &mut tile, w);
+                if let Err(e) = read {
+                    self.tile = tile;
+                    return Err(e);
+                }
+                Some(tile)
+            }
+        };
+        let tile = match (&own, kept) {
+            (Some(own), _) => own,
+            (None, Some(k)) => &k.tile,
+            (None, None) => unreachable!("a tile is kept or read"),
+        };
+        reach.add(tile, p.layers);
+        let result = self.tile_body(cs, data, t, p, req, comps, joins, tile, target, w);
+        if let Some(own) = own {
+            self.tile = own;
+        }
+        result
+    }
+
+    /// Lays a tile out and reads the packets a decode keeps into it.
+    #[allow(clippy::too_many_arguments)]
+    fn read_tile(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        t: u32,
+        rect: Rect,
+        p: &TileParams,
+        req: &DecodeRequest<'_>,
+        tile: &mut Tile,
+        w: &mut Warnings,
+    ) -> Result<(), Error> {
+        let n = p.comps.len();
+        tile.layout(cs, rect, p)?;
+        self.keep.clear();
+        self.keep
+            .extend((0..n).map(|c| self.needed[c].then(|| p.comps[c].style.levels - req.reduce)));
+        self.styles.clear();
+        self.styles
+            .extend(p.comps.iter().map(|c| c.style.block_style));
         let keep = Keep {
-            resolutions: (0..n)
-                .map(|c| needed[c].then(|| p.comps[c].style.levels - req.reduce))
-                .collect(),
+            resolutions: &self.keep,
             layers: req.layers.unwrap_or(u16::MAX),
         };
-        tier2::read(cs, data, &p, &mut tile, &keep, w)?;
-        reach.add(&tile, p.layers);
+        tier2::read(
+            cs,
+            data,
+            t,
+            rect,
+            p,
+            tile,
+            &keep,
+            &self.styles,
+            w,
+            &mut self.t2,
+            None,
+        )
+    }
 
-        let mut work: Vec<Option<(Work, Rect)>> = (0..n).map(|_| None).collect();
+    /// Decodes a tile whose packets have been read.
+    #[allow(clippy::too_many_arguments)]
+    fn tile_body(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        t: u32,
+        p: &TileParams,
+        req: &DecodeRequest<'_>,
+        comps: &Range<u16>,
+        joins: bool,
+        tile: &Tile,
+        target: &mut Target<'_>,
+        w: &mut Warnings,
+    ) -> Result<(), Error> {
+        let n = p.comps.len();
+
+        // How each component is synthesised.
+        self.paths.clear();
         for c in 0..n {
-            if needed[c] {
-                work[c] = Some(self.component(data, &p, &tile, c, req, w, cs)?);
-            }
+            let path = if self.needed[c] {
+                choose_path(cs, p, tile, c, req)
+            } else {
+                Path::Deep
+            };
+            self.paths.push(path);
         }
-        if joins && needed[..3].iter().all(|&b| b) {
-            let reversible: Vec<bool> = p.comps[..3].iter().map(|c| c.style.reversible).collect();
-            let same_size = work[..3].iter().all(|wk| {
-                wk.as_ref().map(|(_, r)| (r.width(), r.height()))
-                    == work[0].as_ref().map(|(_, r)| (r.width(), r.height()))
+        let mct = joins && self.needed[..3].iter().all(|&b| b);
+        let mut mct_ok = false;
+        if mct {
+            let same_wavelet = self.paths[..3]
+                .iter()
+                .all(|p| p.reversible() == self.paths[0].reversible());
+            let top = |c: usize| {
+                let tc = &tile.comps[c];
+                tile.comp_resolutions(c)[usize::from(tc.levels - req.reduce)].rect
+            };
+            let same_size = (1..3).all(|c| {
+                let (a, b) = (top(0), top(c));
+                (a.width(), a.height()) == (b.width(), b.height())
             });
-            let same_wavelet = reversible.iter().all(|&r| r == reversible[0]);
-            if same_size && same_wavelet {
-                colour_transform(&mut work[..3]);
+            if same_wavelet && same_size {
+                mct_ok = true;
+                let widest = self.paths[..3].iter().copied().max().unwrap_or(Path::Deep);
+                self.paths[..3].fill(widest);
             } else {
                 w.push(Warning::ColourTransformSkipped { tile: t })?;
             }
+        }
+        let deep = (0..n).any(|c| self.needed[c] && self.paths[c] == Path::Deep);
+        if deep {
+            return self.deep_tile(cs, data, t, p, req, comps, mct_ok, tile, target, w);
+        }
+        self.lines_tile(cs, data, t, p, req, comps, mct_ok, tile, target, w)
+    }
+
+    /// Decodes a tile line by line.
+    #[allow(clippy::too_many_arguments)]
+    fn lines_tile(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        t: u32,
+        p: &TileParams,
+        req: &DecodeRequest<'_>,
+        comps: &Range<u16>,
+        mct: bool,
+        tile: &Tile,
+        target: &mut Target<'_>,
+        w: &mut Warnings,
+    ) -> Result<(), Error> {
+        let n = p.comps.len();
+        let grow = |v: &mut Vec<Vec<u8>>, k: usize| {
+            if v.len() < k {
+                v.resize_with(k, Vec::new);
+            }
+        };
+        if self.chains16.len() < n {
+            self.chains16.resize_with(n, Chain::default);
+            self.chains32.resize_with(n, Chain::default);
+            self.chains_f.resize_with(n, Chain::default);
+            self.lines16.resize_with(n, Vec::new);
+            self.lines32.resize_with(n, Vec::new);
+            self.lines_f.resize_with(n, Vec::new);
+        }
+        grow(&mut self.bytes, MAX_CHANNELS);
+        for c in 0..n {
+            if !self.needed[c] {
+                continue;
+            }
+            let tc = tile.comps[c];
+            let cp = &p.comps[c];
+            let s = Setup {
+                tile,
+                comp: c,
+                top: tc.levels - req.reduce,
+                precision: cs.siz.components[c].precision,
+                roi: cp.roi_shift,
+                style: cp.style.block_style,
+            };
+            match self.paths[c] {
+                Path::Rev16 => self.chains16[c].setup(&s, &pipeline::REV_I16, false),
+                Path::Irr16 => self.chains16[c].setup(&s, &pipeline::IRR_I16, true),
+                Path::Rev32 => self.chains32[c].setup(&s, &pipeline::REV_I32, false),
+                Path::Irr32 => self.chains_f[c].setup(&s, &pipeline::IRR_F32, false),
+                Path::Deep => unreachable!("deep tiles are decoded whole"),
+            }
+        }
+        let mut ctx = Ctx {
+            data,
+            tile,
+            tile_index: t,
+            t1: &mut self.t1,
+            gather: &mut self.gather,
+            w,
+            layers: req.layers.unwrap_or(u16::MAX),
+            cancel: req.cancel,
+            level: self.level,
+        };
+        let mut parts = Parts {
+            level: self.level,
+            chains16: &mut self.chains16,
+            chains32: &mut self.chains32,
+            chains_f: &mut self.chains_f,
+            lines16: &mut self.lines16,
+            lines32: &mut self.lines32,
+            lines_f: &mut self.lines_f,
+            bytes: &mut self.bytes,
+            paths: &self.paths,
+        };
+        let rect_of = |parts: &Parts<'_>, c: usize| parts.rect(c);
+        match target {
+            Target::Pixels { .. } => {
+                // Every channel and the colour transform's components, a
+                // line of each at a time.
+                let first = if mct { 0 } else { usize::from(comps.start) };
+                let last = if mct {
+                    usize::from(comps.end).max(3)
+                } else {
+                    usize::from(comps.end)
+                };
+                let rect = rect_of(&parts, usize::from(comps.start));
+                for y in rect.y0..rect.y1 {
+                    for c in first..last {
+                        parts.pull(c, y, &mut ctx)?;
+                    }
+                    if mct {
+                        parts.colour();
+                    }
+                    parts.pixels(target, comps, rect, y);
+                }
+            }
+            Target::Planes(_) => {
+                let groups = if mct { 3 } else { 0 };
+                if mct {
+                    let rect = rect_of(&parts, 0);
+                    for y in rect.y0..rect.y1 {
+                        for c in 0..3 {
+                            parts.pull(c, y, &mut ctx)?;
+                        }
+                        parts.colour();
+                        for c in 0..3 {
+                            if comps.contains(&(c as u16)) {
+                                parts.plane_line(target, c - usize::from(comps.start), c, rect, y);
+                            }
+                        }
+                    }
+                }
+                for c in usize::from(comps.start).max(groups)..usize::from(comps.end) {
+                    let rect = rect_of(&parts, c);
+                    for y in rect.y0..rect.y1 {
+                        parts.pull(c, y, &mut ctx)?;
+                        parts.plane_line(target, c - usize::from(comps.start), c, rect, y);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes a tile whole, for components the line-based paths cannot
+    /// hold.
+    #[allow(clippy::too_many_arguments)]
+    fn deep_tile(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        t: u32,
+        p: &TileParams,
+        req: &DecodeRequest<'_>,
+        comps: &Range<u16>,
+        mct: bool,
+        tile: &Tile,
+        target: &mut Target<'_>,
+        w: &mut Warnings,
+    ) -> Result<(), Error> {
+        let n = p.comps.len();
+        let mut work: Vec<Option<(Work, Rect)>> = (0..n).map(|_| None).collect();
+        for (c, slot) in work.iter_mut().enumerate() {
+            if self.needed[c] {
+                *slot = Some(self.component(data, p, t, c, req, tile, w, cs)?);
+            }
+        }
+        if mct {
+            colour_transform(&mut work[..3]);
         }
         for c in comps.clone() {
             let c = usize::from(c);
             let Some((wk, region)) = work[c].take() else {
                 continue;
             };
-            let plane = &mut planes[c - usize::from(comps.start)];
-            store(plane, region, &wk);
+            let index = c - usize::from(comps.start);
+            match target {
+                Target::Planes(planes) => store(&mut planes[index], region, &wk),
+                Target::Pixels { .. } => {
+                    // A plane of the region, then its samples as pixels.
+                    let comp = cs.siz.components[c];
+                    let mut plane = Plane {
+                        width: region.width(),
+                        height: region.height(),
+                        x0: region.x0,
+                        y0: region.y0,
+                        precision: comp.precision,
+                        signed: comp.signed,
+                        samples: Samples::I32(vec![0; region.area() as usize]),
+                    };
+                    store(&mut plane, region, &wk);
+                    put_plane(target, index, comps.len(), &plane);
+                }
+            }
         }
         Ok(())
     }
@@ -453,34 +981,30 @@ impl Decoder {
         &mut self,
         data: &[u8],
         p: &TileParams,
-        tile: &Tile,
+        t: u32,
         c: usize,
         req: &DecodeRequest<'_>,
+        tile: &Tile,
         w: &mut Warnings,
         cs: &Codestream,
     ) -> Result<(Work, Rect), Error> {
-        let tc = &tile.comps[c];
+        let tc = tile.comps[c];
         let cp = &p.comps[c];
         let top = tc.levels - req.reduce;
         let roi = i32::from(cp.roi_shift);
-        let max_planes = tc.resolutions[..=usize::from(top)]
-            .iter()
-            .flat_map(|r| r.bands.iter())
-            .map(|b| b.mb + roi)
-            .max()
-            .unwrap_or(0);
+        let max_planes = max_planes(tile, c, top, roi);
         let precision = cs.siz.components[c].precision;
-        let region = tc.resolutions[usize::from(top)].rect;
+        let region = tile.comp_resolutions(c)[usize::from(top)].rect;
         let work = if cp.style.reversible {
             if precision > 26 || max_planes > 30 {
-                Work::I64(self.decode_component::<i64>(data, p, tile, c, top, req, w)?)
+                Work::I64(self.decode_component::<i64>(data, p, t, c, top, req, tile, w)?)
             } else {
-                Work::I32(self.decode_component::<i32>(data, p, tile, c, top, req, w)?)
+                Work::I32(self.decode_component::<i32>(data, p, t, c, top, req, tile, w)?)
             }
         } else if precision > 16 {
-            Work::F64(self.decode_component::<f64>(data, p, tile, c, top, req, w)?)
+            Work::F64(self.decode_component::<f64>(data, p, t, c, top, req, tile, w)?)
         } else {
-            Work::F32(self.decode_component::<f32>(data, p, tile, c, top, req, w)?)
+            Work::F32(self.decode_component::<f32>(data, p, t, c, top, req, tile, w)?)
         };
         Ok((work, region))
     }
@@ -490,23 +1014,25 @@ impl Decoder {
         &mut self,
         data: &[u8],
         p: &TileParams,
-        tile: &Tile,
+        t: u32,
         c: usize,
         top: u8,
         req: &DecodeRequest<'_>,
+        tile: &Tile,
         w: &mut Warnings,
     ) -> Result<Vec<T>, Error> {
-        let tc = &tile.comps[c];
         let cp = &p.comps[c];
         let roi = u32::from(cp.roi_shift);
+        let layers = req.layers.unwrap_or(u16::MAX);
+        let resolutions = tile.comp_resolutions(c);
         let mut bands: Vec<Vec<Vec<T>>> = Vec::with_capacity(usize::from(top) + 1);
-        for res in &tc.resolutions[..=usize::from(top)] {
-            let mut list = Vec::with_capacity(res.bands.len());
-            for band in &res.bands {
+        for res in &resolutions[..=usize::from(top)] {
+            let mut list = Vec::with_capacity(usize::from(res.band_count));
+            for band in tile.res_bands(res) {
                 let bw = band.rect.width() as usize;
                 let mut buf = vec![T::default(); band.rect.area() as usize];
                 let half_step = band.step / 2.0;
-                for blk in &band.blocks {
+                for blk in tile.band_blocks(band) {
                     if blk.passes == 0 {
                         continue;
                     }
@@ -518,6 +1044,13 @@ impl Decoder {
                     if planes as u32 > MAX_PLANES {
                         return Err(Error::Unsupported("code-blocks of more than 62 bit-planes"));
                     }
+                    self.gather.clear();
+                    for k in tile.block_contributions(blk) {
+                        if k.layer >= layers {
+                            break;
+                        }
+                        self.gather.push(*k);
+                    }
                     let faults = self.t1.decode(
                         data,
                         &Block {
@@ -526,17 +1059,17 @@ impl Decoder {
                             orient: band.orient,
                             style: cp.style.block_style,
                             planes: planes as u32,
-                            segments: &blk.segments,
+                            contributions: &self.gather,
                         },
                     );
                     if faults.marker {
-                        w.push(Warning::MarkerInCodeBlock { tile: p.index })?;
+                        w.push(Warning::MarkerInCodeBlock { tile: t })?;
                     }
                     if faults.too_many_passes {
-                        w.push(Warning::TooManyPasses { tile: p.index })?;
+                        w.push(Warning::TooManyPasses { tile: t })?;
                     }
                     if faults.segmentation {
-                        w.push(Warning::BadSegmentationSymbol { tile: p.index })?;
+                        w.push(Warning::BadSegmentationSymbol { tile: t })?;
                     }
                     let ox = (blk.rect.x0 - band.rect.x0) as usize;
                     let oy = (blk.rect.y0 - band.rect.y0) as usize;
@@ -557,13 +1090,14 @@ impl Decoder {
         }
 
         let mut cur = std::mem::take(&mut bands[0][0]);
-        let mut cur_rect = tc.resolutions[0].rect;
+        let mut cur_rect = resolutions[0].rect;
         let (mut out, mut line, mut ext) = (Vec::new(), Vec::new(), Vec::new());
-        let levels = tc.resolutions[1..=usize::from(top)].iter().zip(&bands[1..]);
+        let levels = resolutions[1..=usize::from(top)].iter().zip(&bands[1..]);
         for (res, coefficients) in levels {
             req.cancelled()?;
+            let rb = tile.res_bands(res);
             let view = |i: usize| {
-                let b = &res.bands[i];
+                let b = &rb[i];
                 BandBuf {
                     x0: b.rect.x0,
                     y0: b.rect.y0,
@@ -595,6 +1129,414 @@ impl Decoder {
         }
         Ok(cur)
     }
+}
+
+/// Reads every tile's packets from `data` into `packets`, every layer and
+/// resolution of every component, carrying on where the read of `old`'s
+/// shorter prefix stopped wherever `old` held the same tile-parts.
+pub(crate) fn read_packets(
+    cs: &Codestream,
+    data: &[u8],
+    old: &Codestream,
+    packets: &mut Packets,
+) -> Result<(), Error> {
+    let tiles = cs.siz.tiles() as usize;
+    packets.tiles.resize_with(tiles, || None);
+    packets.len = data.len();
+    let mut scratch = tier2::Scratch::default();
+    for t in 0..tiles {
+        let Some(ct) = cs.tiles[t].as_deref().filter(|ct| !ct.parts.is_empty()) else {
+            packets.tiles[t] = None;
+            continue;
+        };
+        let parts: Vec<(usize, usize)> = ct
+            .parts
+            .iter()
+            .map(|&i| {
+                let tp = &cs.tile_parts[i as usize];
+                (tp.data_start, tp.claimed_end)
+            })
+            .collect();
+        let same = |k: &TilePackets| {
+            old.tiles.get(t).is_some_and(|o| o.is_some())
+                && k.parts.len() <= parts.len()
+                && k.parts[..] == parts[..k.parts.len()]
+                && !k.parts.is_empty()
+        };
+        let p = cs.tile_params(t as u32);
+        let rect = cs.siz.tile_rect(t as u32);
+        let slot = &mut packets.tiles[t];
+        if !slot.as_deref().is_some_and(same) {
+            let mut fresh = Box::<TilePackets>::default();
+            fresh.tile.layout(cs, rect, p)?;
+            *slot = Some(fresh);
+        }
+        let state = slot
+            .as_deref_mut()
+            .expect("a tile's packets were just ensured");
+        state.parts = parts;
+        let all: Vec<Option<u8>> = p.comps.iter().map(|c| Some(c.style.levels)).collect();
+        let styles: Vec<u8> = p.comps.iter().map(|c| c.style.block_style).collect();
+        let keep = Keep {
+            resolutions: &all,
+            layers: u16::MAX,
+        };
+        let mut w = Warnings::new(cs.mode);
+        w.extend_from(&state.warnings);
+        tier2::read(
+            cs,
+            data,
+            t as u32,
+            rect,
+            p,
+            &mut state.tile,
+            &keep,
+            &styles,
+            &mut w,
+            &mut scratch,
+            Some(&mut state.resume),
+        )?;
+        state.warnings = w.into_vec();
+    }
+    Ok(())
+}
+
+/// What `data` holds of every tile's packets, without decoding.
+pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
+    cs.check_data(data)?;
+    let mut acc = ReachAcc::new(cs.min_levels());
+    let kept = cs.packets_for(data);
+    let mut tile = Tile::default();
+    let mut scratch = tier2::Scratch::default();
+    let mut w = Warnings::new(cs.mode);
+    for t in 0..cs.siz.tiles() {
+        let has_parts = cs.tiles[t as usize]
+            .as_deref()
+            .is_some_and(|ct| !ct.parts.is_empty());
+        if !has_parts {
+            acc.missing();
+            continue;
+        }
+        let p = cs.tile_params(t);
+        if let Some(k) = kept
+            .and_then(|k| k.tiles.get(t as usize))
+            .and_then(|k| k.as_deref())
+        {
+            acc.add(&k.tile, p.layers);
+            continue;
+        }
+        let rect = cs.siz.tile_rect(t);
+        tile.layout(cs, rect, p)?;
+        let none: Vec<Option<u8>> = vec![None; p.comps.len()];
+        let styles: Vec<u8> = p.comps.iter().map(|c| c.style.block_style).collect();
+        let keep = Keep {
+            resolutions: &none,
+            layers: u16::MAX,
+        };
+        tier2::read(
+            cs,
+            data,
+            t,
+            rect,
+            p,
+            &mut tile,
+            &keep,
+            &styles,
+            &mut w,
+            &mut scratch,
+            None,
+        )?;
+        acc.add(&tile, p.layers);
+    }
+    Ok(acc.finish())
+}
+
+/// The most bit-planes a code-block of component `c` up to resolution
+/// `top` can have.
+fn max_planes(tile: &Tile, c: usize, top: u8, roi: i32) -> i32 {
+    tile.comp_resolutions(c)[..=usize::from(top)]
+        .iter()
+        .flat_map(|r| tile.res_bands(r))
+        .map(|b| b.mb + roi)
+        .max()
+        .unwrap_or(0)
+}
+
+/// How component `c` of a tile is synthesised.
+fn choose_path(
+    cs: &Codestream,
+    p: &TileParams,
+    tile: &Tile,
+    c: usize,
+    req: &DecodeRequest<'_>,
+) -> Path {
+    let cp = &p.comps[c];
+    let precision = cs.siz.components[c].precision;
+    let top = tile.comps[c].levels - req.reduce;
+    let planes = max_planes(tile, c, top, i32::from(cp.roi_shift));
+    if cp.style.reversible {
+        if precision <= 8 && planes <= 14 {
+            Path::Rev16
+        } else if precision <= 26 && planes <= 30 {
+            Path::Rev32
+        } else {
+            Path::Deep
+        }
+    } else if precision <= 8 && req.fixed_point && !req.float_planes {
+        Path::Irr16
+    } else if precision <= 16 {
+        Path::Irr32
+    } else {
+        Path::Deep
+    }
+}
+
+/// The chains and line buffers of a tile being decoded line by line.
+struct Parts<'d> {
+    level: Level,
+    chains16: &'d mut [Chain<i16>],
+    chains32: &'d mut [Chain<i32>],
+    chains_f: &'d mut [Chain<f32>],
+    lines16: &'d mut [Vec<i16>],
+    lines32: &'d mut [Vec<i32>],
+    lines_f: &'d mut [Vec<f32>],
+    bytes: &'d mut [Vec<u8>],
+    paths: &'d [Path],
+}
+
+fn copy_line<T: Lane>(dst: &mut Vec<T>, src: &[T]) {
+    dst.clear();
+    dst.extend_from_slice(src);
+    dst.resize(src.len() + pipeline::SLACK, T::default());
+}
+
+impl Parts<'_> {
+    fn rect(&self, c: usize) -> Rect {
+        match self.paths[c] {
+            Path::Rev16 | Path::Irr16 => self.chains16[c].rect(),
+            Path::Rev32 => self.chains32[c].rect(),
+            _ => self.chains_f[c].rect(),
+        }
+    }
+
+    fn ops16(&self, c: usize) -> &'static Ops<i16> {
+        if self.paths[c] == Path::Rev16 {
+            &pipeline::REV_I16
+        } else {
+            &pipeline::IRR_I16
+        }
+    }
+
+    /// Pulls line `y` of component `c` into its line buffer.
+    fn pull(&mut self, c: usize, y: u32, ctx: &mut Ctx<'_>) -> Result<(), Error> {
+        match self.paths[c] {
+            Path::Rev16 | Path::Irr16 => {
+                let ops = self.ops16(c);
+                let line = self.chains16[c].line(y, ops, ctx)?;
+                copy_line(&mut self.lines16[c], line);
+            }
+            Path::Rev32 => {
+                let line = self.chains32[c].line(y, &pipeline::REV_I32, ctx)?;
+                copy_line(&mut self.lines32[c], line);
+            }
+            Path::Irr32 => {
+                let line = self.chains_f[c].line(y, &pipeline::IRR_F32, ctx)?;
+                copy_line(&mut self.lines_f[c], line);
+            }
+            Path::Deep => {}
+        }
+        Ok(())
+    }
+
+    /// The inverse colour transform on the first three components' lines.
+    fn colour(&mut self) {
+        match self.paths[0] {
+            Path::Rev16 | Path::Irr16 => {
+                let [a, b, c, ..] = &mut self.lines16[..] else {
+                    return;
+                };
+                if self.paths[0] == Path::Rev16 {
+                    kernels::rct_i16(a, b, c);
+                } else {
+                    kernels::ict_i16(a, b, c);
+                }
+            }
+            Path::Rev32 => {
+                if let [a, b, c, ..] = &mut self.lines32[..] {
+                    kernels::rct_i32(a, b, c);
+                }
+            }
+            Path::Irr32 => {
+                if let [a, b, c, ..] = &mut self.lines_f[..] {
+                    vector::ict_f32(self.level, a, b, c);
+                }
+            }
+            Path::Deep => {}
+        }
+    }
+
+    /// Writes line `y` of the channels into the pixels.
+    fn pixels(&mut self, target: &mut Target<'_>, comps: &Range<u16>, rect: Rect, y: u32) {
+        let Target::Pixels {
+            out,
+            stride,
+            height,
+            x0,
+            y0,
+            flip,
+            ..
+        } = target
+        else {
+            return;
+        };
+        let channels = comps.len();
+        let width = rect.width() as usize;
+        let row = (y - *y0) as usize;
+        let row = if *flip {
+            *height as usize - 1 - row
+        } else {
+            row
+        };
+        let start = row * *stride + (rect.x0 - *x0) as usize * channels;
+        let dst = &mut out[start..start + width * channels];
+        let first = usize::from(comps.start);
+        let all = |p: Path| (first..first + channels).all(|c| self.paths[c] == p);
+        if all(Path::Irr32) {
+            let mut rows: [&[f32]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
+            for (k, r) in rows.iter_mut().take(channels).enumerate() {
+                *r = &self.lines_f[first + k];
+            }
+            vector::pack_f32(self.level, dst, &rows[..channels], width);
+            return;
+        }
+        let mut rows: [&[i16]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
+        if all(Path::Irr16) || all(Path::Rev16) {
+            for (k, r) in rows.iter_mut().take(channels).enumerate() {
+                *r = &self.lines16[first + k];
+            }
+            if all(Path::Irr16) {
+                kernels::pack_fix(dst, &rows[..channels], width);
+            } else {
+                kernels::pack_int(dst, &rows[..channels], width);
+            }
+            return;
+        }
+        // Mixed paths: each channel to bytes, then interleaved.
+        for k in 0..channels {
+            let c = first + k;
+            let bytes = &mut self.bytes[k];
+            bytes.clear();
+            match self.paths[c] {
+                Path::Irr16 => bytes.extend(
+                    self.lines16[c][..width]
+                        .iter()
+                        .map(|&v| kernels::fix_to_u8(v)),
+                ),
+                Path::Rev16 => bytes.extend(
+                    self.lines16[c][..width]
+                        .iter()
+                        .map(|&v| (i32::from(v) + 128).clamp(0, 255) as u8),
+                ),
+                Path::Rev32 => bytes.extend(
+                    self.lines32[c][..width]
+                        .iter()
+                        .map(|&v| v.saturating_add(128).clamp(0, 255) as u8),
+                ),
+                _ => bytes.extend(
+                    self.lines_f[c][..width]
+                        .iter()
+                        .map(|&v| kernels::f32_to_u8(v)),
+                ),
+            }
+        }
+        for (x, px) in dst.chunks_exact_mut(channels).enumerate() {
+            for (k, v) in px.iter_mut().enumerate() {
+                *v = self.bytes[k][x];
+            }
+        }
+    }
+
+    /// Writes line `y` of component `c` into plane `index`.
+    fn plane_line(&self, target: &mut Target<'_>, index: usize, c: usize, rect: Rect, y: u32) {
+        let Target::Planes(planes) = target else {
+            return;
+        };
+        let plane = &mut planes[index];
+        let (dc, lo, hi) = level(plane);
+        let pw = plane.width as usize;
+        let width = rect.width() as usize;
+        let base = (y - plane.y0) as usize * pw + (rect.x0 - plane.x0) as usize;
+        let precision = u32::from(plane.precision);
+        let put_int = |plane: &mut Plane, x: usize, v: i64| {
+            let v = v.saturating_add(dc).clamp(lo, hi);
+            match &mut plane.samples {
+                Samples::I32(s) => s[base + x] = v as i32,
+                Samples::I64(s) => s[base + x] = v,
+                Samples::F32(s) => s[base + x] = v as f32,
+                Samples::F64(s) => s[base + x] = v as f64,
+            }
+        };
+        let put_float = |plane: &mut Plane, x: usize, v: f64| {
+            let v = v + dc as f64;
+            match &mut plane.samples {
+                Samples::F32(s) => s[base + x] = v as f32,
+                Samples::F64(s) => s[base + x] = v,
+                Samples::I32(s) => s[base + x] = v as i32,
+                Samples::I64(s) => s[base + x] = v as i64,
+            }
+        };
+        let float = matches!(plane.samples, Samples::F32(_) | Samples::F64(_));
+        match self.paths[c] {
+            Path::Rev16 => {
+                for (x, &v) in self.lines16[c][..width].iter().enumerate() {
+                    if float {
+                        put_float(plane, x, f64::from(v));
+                    } else {
+                        put_int(plane, x, i64::from(v));
+                    }
+                }
+            }
+            Path::Irr16 => {
+                let shift = FIX - precision.min(FIX);
+                for (x, &v) in self.lines16[c][..width].iter().enumerate() {
+                    if float {
+                        put_float(plane, x, f64::from(v) / f64::from(1u32 << shift));
+                    } else {
+                        put_int(plane, x, i64::from(round_shift(i32::from(v), shift)));
+                    }
+                }
+            }
+            Path::Rev32 => {
+                for (x, &v) in self.lines32[c][..width].iter().enumerate() {
+                    if float {
+                        put_float(plane, x, f64::from(v));
+                    } else {
+                        put_int(plane, x, i64::from(v));
+                    }
+                }
+            }
+            Path::Irr32 => {
+                for (x, &v) in self.lines_f[c][..width].iter().enumerate() {
+                    if float {
+                        put_float(plane, x, f64::from(v));
+                    } else {
+                        let r = v.round_ties_even();
+                        put_int(plane, x, if r.is_finite() { r as i64 } else { 0 });
+                    }
+                }
+            }
+            Path::Deep => {}
+        }
+    }
+}
+
+/// `v` shifted down by `shift`, rounding half to even.
+fn round_shift(v: i32, shift: u32) -> i32 {
+    if shift == 0 {
+        return v;
+    }
+    let half = 1 << (shift - 1);
+    (v + half - 1 + ((v >> shift) & 1)) >> shift
 }
 
 /// The image's channels: the planes as decoded, or for a JP2 file with a
@@ -649,21 +1591,75 @@ fn level(plane: &Plane) -> (i64, i64, i64) {
     }
 }
 
-/// Writes a tile-component's region of a plane with the DC level: what
-/// coefficients that are all zero give.
-fn fill(plane: &mut Plane, region: Rect) {
-    let (dc, _, _) = level(plane);
-    let pw = plane.width as usize;
-    for y in region.y0..region.y1 {
-        let row = (y - plane.y0) as usize * pw;
-        for x in region.x0..region.x1 {
-            let i = row + (x - plane.x0) as usize;
-            match &mut plane.samples {
-                Samples::I32(v) => v[i] = dc as i32,
-                Samples::I64(v) => v[i] = dc,
-                Samples::F32(v) => v[i] = dc as f32,
-                Samples::F64(v) => v[i] = dc as f64,
+/// Writes a tile-component's region with the DC level: what coefficients
+/// that are all zero give.
+fn fill(target: &mut Target<'_>, index: usize, region: Rect, channels: usize) {
+    match target {
+        Target::Planes(planes) => {
+            let plane = &mut planes[index];
+            let (dc, _, _) = level(plane);
+            let pw = plane.width as usize;
+            for y in region.y0..region.y1 {
+                let row = (y - plane.y0) as usize * pw;
+                for x in region.x0..region.x1 {
+                    let i = row + (x - plane.x0) as usize;
+                    match &mut plane.samples {
+                        Samples::I32(v) => v[i] = dc as i32,
+                        Samples::I64(v) => v[i] = dc,
+                        Samples::F32(v) => v[i] = dc as f32,
+                        Samples::F64(v) => v[i] = dc as f64,
+                    }
+                }
             }
+        }
+        Target::Pixels {
+            out,
+            stride,
+            height,
+            x0,
+            y0,
+            flip,
+            ..
+        } => {
+            for y in region.y0..region.y1 {
+                let row = (y - *y0) as usize;
+                let row = if *flip {
+                    *height as usize - 1 - row
+                } else {
+                    row
+                };
+                let start = row * *stride + (region.x0 - *x0) as usize * channels + index;
+                for x in 0..region.width() as usize {
+                    out[start + x * channels] = 128;
+                }
+            }
+        }
+    }
+}
+
+/// Writes an 8-bit plane's samples into channel `index` of the pixels.
+fn put_plane(target: &mut Target<'_>, index: usize, channels: usize, plane: &Plane) {
+    let Target::Pixels {
+        out,
+        stride,
+        height,
+        x0,
+        y0,
+        flip,
+    } = target
+    else {
+        return;
+    };
+    for y in 0..plane.height {
+        let row = (plane.y0 + y - *y0) as usize;
+        let row = if *flip {
+            *height as usize - 1 - row
+        } else {
+            row
+        };
+        let start = row * *stride + (plane.x0 - *x0) as usize * channels + index;
+        for x in 0..plane.width {
+            out[start + x as usize * channels] = plane.get(x, y).clamp(0, 255) as u8;
         }
     }
 }
@@ -777,55 +1773,56 @@ fn ict(y: f64, cb: f64, cr: f64) -> (f64, f64, f64) {
 }
 
 /// Reach over a decode's tiles.
-struct ReachAcc {
-    layers: Vec<u16>,
+pub(crate) struct ReachAcc {
+    layers: [u16; output::REACH_LEVELS],
+    count: usize,
     complete: bool,
 }
 
 impl ReachAcc {
-    fn new(levels: u8) -> Self {
+    pub(crate) fn new(levels: u8) -> Self {
         Self {
-            layers: vec![u16::MAX; usize::from(levels) + 1],
+            layers: [u16::MAX; output::REACH_LEVELS],
+            count: (usize::from(levels) + 1).min(output::REACH_LEVELS),
             complete: true,
         }
     }
 
-    fn missing(&mut self) {
+    pub(crate) fn missing(&mut self) {
         self.layers.fill(0);
         self.complete = false;
     }
 
-    fn add(&mut self, tile: &Tile, layers: u16) {
-        for (d, slot) in self.layers.iter_mut().enumerate() {
+    pub(crate) fn add(&mut self, tile: &Tile, layers: u16) {
+        for (d, slot) in self.layers[..self.count].iter_mut().enumerate() {
             let mut least = layers;
-            for tc in &tile.comps {
-                let Some(top) = usize::from(tc.levels).checked_sub(d) else {
+            for c in 0..tile.comps.len() {
+                let levels = usize::from(tile.comps[c].levels);
+                let Some(top) = levels.checked_sub(d) else {
                     continue;
                 };
-                for res in &tc.resolutions[..=top] {
-                    for p in &res.precincts {
+                for res in &tile.comp_resolutions(c)[..=top] {
+                    for p in tile.res_precincts(res) {
                         least = least.min(p.complete);
                     }
                 }
             }
             *slot = (*slot).min(least);
         }
-        let whole = tile
-            .comps
-            .iter()
-            .flat_map(|c| &c.resolutions)
-            .flat_map(|r| &r.precincts)
-            .all(|p| p.complete >= layers);
+        let whole = tile.precincts.iter().all(|p| p.complete >= layers);
         self.complete &= whole;
     }
 
-    fn finish(self) -> Reach {
+    pub(crate) fn finish(self) -> Reach {
+        let mut layers = self.layers;
+        for l in &mut layers {
+            if *l == u16::MAX {
+                *l = 0;
+            }
+        }
         Reach {
-            layers: self
-                .layers
-                .into_iter()
-                .map(|l| if l == u16::MAX { 0 } else { l })
-                .collect(),
+            layers,
+            count: self.count as u8,
             complete: self.complete,
         }
     }
