@@ -22,6 +22,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{Decoder, Error, JP2_SIGNATURE, Pixels, facts, pgm};
 
@@ -58,7 +59,11 @@ impl Command {
                 "{name}: a template needs {{in}} and {{out}}"
             )));
         }
-        let dir = env::temp_dir().join(format!("pnj2k-oracle-{}", process::id()));
+        // Each instance has a directory of its own, so that instances on
+        // several threads do not share files.
+        static INSTANCES: AtomicU32 = AtomicU32::new(0);
+        let n = INSTANCES.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("pnj2k-oracle-{}-{n}", process::id()));
         Ok(Self {
             name: name.to_owned(),
             template,

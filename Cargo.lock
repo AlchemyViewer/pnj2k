@@ -423,6 +423,7 @@ version = "0.1.0"
 dependencies = [
  "hayro-jpeg2000",
  "j2k",
+ "pnj2k",
 ]
 
 [[package]]

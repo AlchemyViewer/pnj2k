@@ -73,16 +73,25 @@ them. `pnj2k-oracle` and `xtask` never ship and are left out of that check.
 | Variable | Holds | Made by |
 |---|---|---|
 | `PNJ2K_CONFORMANCE` | OpenJPEG's test data, its conformance directories alone | `cargo xtask conformance` |
+| `PNJ2K_CORPUS` | A sample of real-world codestreams with a `manifest.tsv` | `cargo xtask corpus` |
 | `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5 tree with `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature | your OpenJPEG build |
 | `PNJ2K_REF_DECODE` | Another decoder's command line, as a template (`pnj2k_oracle::command`) | you |
 
-`cargo xtask corpus --cache <dir> --out <dir>` samples a Second Life
-viewer's texture cache: the textures it holds whole, grouped by structure,
-a few from each group, and every one with something unusual about it, with
-a `manifest.tsv` describing each. `cargo xtask baseline <dir> --pin <core>`
-times OpenJPEG, hayro-jpeg2000 and j2k on such a sample on one pinned core,
-in release, and compares every decode, the command-line reference's too,
-with OpenJPEG's.
+The tests that read them:
+
+| Test | Needs | Checks |
+|---|---|---|
+| `pnj2k` `tests/conformance.rs` | `PNJ2K_CONFORMANCE` | The 15444-4 Profile 0 and 1 codestreams against their reference images, within ITU-T T.803's peak and mean squared error limits, in lenient and strict mode |
+| `pnj2k-oracle` `tests/conformance.rs` | `PNJ2K_CONFORMANCE`, the `openjpeg` feature | What OpenJPEG decodes of the same codestreams |
+| `pnj2k-oracle` `tests/corpus.rs` | `PNJ2K_CORPUS`, and the `openjpeg` feature or `PNJ2K_REF_DECODE` | pnj2k against OpenJPEG and against the command-line reference at every discard: reversible codestreams bit for bit, irreversible ones within 2 |
+| `pnj2k-oracle` `tests/truncation.rs` | `PNJ2K_CORPUS`, and `PNJ2K_REF_DECODE` for one test | Every prefix decodes, reach never falls, damaged copies decode, and every prefix decodes as the command-line reference decodes it |
+
+The decoder is slow unoptimised, so run the data tests in release:
+
+```
+cargo nextest run -p pnj2k --release --run-ignored only
+cargo nextest run -p pnj2k-oracle --features openjpeg --release --run-ignored only
+```
 
 ## C API
 
