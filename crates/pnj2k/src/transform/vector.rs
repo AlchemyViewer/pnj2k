@@ -1,15 +1,18 @@
-//! The line-based synthesis's floating-point kernels in vector form, for
-//! the instruction set the decoder found: SSE4.2, AVX2, AVX-512 or NEON,
-//! through [`fearless_simd`], or scalar code where there is none. Each gives
-//! exactly what its scalar form in [`kernels`] gives, the same operations
-//! in the same order, so that a decode is the same on every machine.
+//! The line-based synthesis's kernels in vector form, for the instruction
+//! set the decoder found: SSE4.2, AVX2, AVX-512 or NEON, through
+//! [`fearless_simd`], or scalar code where there is none. Each gives exactly
+//! what its scalar form in [`kernels`] gives, the same operations in the
+//! same order, so that a decode is the same on every machine: the
+//! floating-point 9/7, and the 5/3 in 16-bit integers.
 //!
-//! The kernels work on 16 samples at a time, a whole register under
-//! AVX-512 and two or four under the others, and finish a line's last few
-//! samples with the scalar form.
+//! The kernels work on 16 samples at a time, a whole register of `f32`
+//! under AVX-512 and two or four under the others, and finish a line's last
+//! few samples with the scalar form.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, Simd, SimdCvtFloat, SimdCvtTruncate, dispatch, f32x16, i32x16, u32x16};
+use fearless_simd::{
+    Level, Simd, SimdCvtFloat, SimdCvtTruncate, dispatch, f32x16, i16x16, i32x16, u32x16,
+};
 
 use super::kernels::{self, ALPHA, BETA, DELTA, GAMMA};
 use crate::tier1::fast::NEG;
@@ -174,6 +177,129 @@ fn pack<S: Simd>(simd: S, out: &mut [u8], rows: &[&[f32]], width: usize) {
 
 pub(crate) fn pack_f32(level: Level, out: &mut [u8], rows: &[&[f32]], width: usize) {
     dispatch!(level, simd => pack(simd, out, rows, width));
+}
+
+/// The 5/3's steps in 16 bits: the update `x -= (a + b + 2) >> 2` of even
+/// samples, or the prediction `x += (a + b) >> 1` of odd ones, wrapping.
+#[inline(always)]
+fn rev_step<S: Simd>(simd: S, update: bool, x: &mut [i16], a: &[i16], b: &[i16]) {
+    let len = x.len().min(a.len()).min(b.len());
+    let (x, a, b) = (&mut x[..len], &a[..len], &b[..len]);
+    let two = i16x16::splat(simd, 2);
+    let (xs, xr) = x.as_chunks_mut::<N>();
+    let (av, ar) = a.as_chunks::<N>();
+    let (bv, br) = b.as_chunks::<N>();
+    for ((x, a), b) in xs.iter_mut().zip(av).zip(bv) {
+        let s = i16x16::from_slice(simd, a) + i16x16::from_slice(simd, b);
+        let v = i16x16::from_slice(simd, x);
+        let v = if update {
+            v - ((s + two) >> 2)
+        } else {
+            v + (s >> 1)
+        };
+        v.store_slice(x);
+    }
+    if update {
+        kernels::rev_update_i16(xr, ar, br);
+    } else {
+        kernels::rev_predict_i16(xr, ar, br);
+    }
+}
+
+pub(crate) fn rev_update_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
+    dispatch!(level, simd => rev_step(simd, true, x, a, b));
+}
+
+pub(crate) fn rev_predict_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
+    dispatch!(level, simd => rev_step(simd, false, x, a, b));
+}
+
+#[inline(always)]
+fn interleave16<S: Simd>(simd: S, out: &mut [i16], lo: &[i16], hi: &[i16], lo_first: bool) {
+    let (first, second) = if lo_first { (lo, hi) } else { (hi, lo) };
+    let pairs = (out.len() / 2).min(first.len()).min(second.len());
+    let whole = pairs / N * N;
+    let (os, _) = out[..2 * whole].as_chunks_mut::<{ 2 * N }>();
+    let (fs, _) = first[..whole].as_chunks::<N>();
+    let (ss, _) = second[..whole].as_chunks::<N>();
+    for ((o, f), s) in os.iter_mut().zip(fs).zip(ss) {
+        let (low, high) = i16x16::from_slice(simd, f).interleave(i16x16::from_slice(simd, s));
+        low.store_slice(&mut o[..N]);
+        high.store_slice(&mut o[N..]);
+    }
+    let (lo, hi) = (&lo[whole.min(lo.len())..], &hi[whole.min(hi.len())..]);
+    kernels::interleave(&mut out[2 * whole..], lo, hi, lo_first);
+}
+
+pub(crate) fn interleave_i16(
+    level: Level,
+    out: &mut [i16],
+    lo: &[i16],
+    hi: &[i16],
+    lo_first: bool,
+) {
+    dispatch!(level, simd => interleave16(simd, out, lo, hi, lo_first));
+}
+
+/// The reversible colour transform in place.
+#[inline(always)]
+fn rct<S: Simd>(simd: S, y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
+    let len = y.len().min(cb.len()).min(cr.len());
+    let (y, cb, cr) = (&mut y[..len], &mut cb[..len], &mut cr[..len]);
+    let (ys, yr) = y.as_chunks_mut::<N>();
+    let (us, ur) = cb.as_chunks_mut::<N>();
+    let (vs, vr) = cr.as_chunks_mut::<N>();
+    for ((y, u), v) in ys.iter_mut().zip(us.iter_mut()).zip(vs.iter_mut()) {
+        let (l, cu, cv) = (
+            i16x16::from_slice(simd, y),
+            i16x16::from_slice(simd, u),
+            i16x16::from_slice(simd, v),
+        );
+        let g = l - ((cu + cv) >> 2);
+        (cv + g).store_slice(y);
+        g.store_slice(u);
+        (cu + g).store_slice(v);
+    }
+    kernels::rct_i16(yr, ur, vr);
+}
+
+pub(crate) fn rct_i16(level: Level, y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
+    dispatch!(level, simd => rct(simd, y, cb, cr));
+}
+
+/// Rows of 16-bit integer samples of 8-bit components to interleaved
+/// bytes, as [`kernels::pack_int`] does.
+#[inline(always)]
+fn pack16<S: Simd>(simd: S, out: &mut [u8], rows: &[&[i16]], width: usize) {
+    let n = rows.len();
+    let whole = width / N * N;
+    let (low, high, level) = (
+        i16x16::splat(simd, 0),
+        i16x16::splat(simd, 255),
+        i16x16::splat(simd, 128),
+    );
+    let mut bytes = [[0i16; N]; 4];
+    for x0 in (0..whole).step_by(N) {
+        for (c, row) in rows.iter().enumerate() {
+            let v = i16x16::from_slice(simd, &row[x0..x0 + N]);
+            v.saturating_add(level)
+                .max(low)
+                .min(high)
+                .store_slice(&mut bytes[c]);
+        }
+        let px = &mut out[x0 * n..(x0 + N) * n];
+        for (x, p) in px.chunks_exact_mut(n).enumerate() {
+            for (c, v) in p.iter_mut().enumerate() {
+                *v = bytes[c][x] as u8;
+            }
+        }
+    }
+    let tail: [&[i16]; 4] = std::array::from_fn(|c| rows.get(c).map_or(&[][..], |r| &r[whole..]));
+    kernels::pack_int(&mut out[whole * n..], &tail[..n], width - whole);
+}
+
+pub(crate) fn pack_i16(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {
+    dispatch!(level, simd => pack16(simd, out, rows, width));
 }
 
 #[cfg(test)]

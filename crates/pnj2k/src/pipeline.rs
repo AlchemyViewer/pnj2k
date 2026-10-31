@@ -103,13 +103,10 @@ fn same<T>(v: T) -> T {
 }
 
 pub(crate) static REV_I16: Ops<i16> = Ops {
-    steps: &[
-        |_, x, a, b| kernels::rev_update_i16(x, a, b),
-        |_, x, a, b| kernels::rev_predict_i16(x, a, b),
-    ],
+    steps: &[vector::rev_update_i16, vector::rev_predict_i16],
     scale: |_, _, _| {},
     transfer: |_, out, mags, f| kernels::transfer_rev_i16(out, mags, f),
-    interleave: |_, out, lo, hi, first| kernels::interleave(out, lo, hi, first),
+    interleave: vector::interleave_i16,
     sample: sample_rev_i16,
     lone: halve_i16,
     restore: kernels::keep,

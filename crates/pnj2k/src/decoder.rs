@@ -178,9 +178,10 @@ pub struct Decoder {
 
 impl Default for Decoder {
     fn default() -> Self {
+        let level = Level::new();
         Self {
-            level: Level::new(),
-            t1: tier1::Decoder::default(),
+            level,
+            t1: tier1::Decoder::new(level),
             tile: Tile::default(),
             t2: tier2::Scratch::default(),
             keep: Vec::new(),
@@ -1356,7 +1357,7 @@ impl Parts<'_> {
                     return;
                 };
                 if self.paths[0] == Path::Rev16 {
-                    kernels::rct_i16(a, b, c);
+                    vector::rct_i16(self.level, a, b, c);
                 } else {
                     kernels::ict_i16(a, b, c);
                 }
@@ -1417,7 +1418,7 @@ impl Parts<'_> {
             if all(Path::Irr16) {
                 kernels::pack_fix(dst, &rows[..channels], width);
             } else {
-                kernels::pack_int(dst, &rows[..channels], width);
+                vector::pack_i16(self.level, dst, &rows[..channels], width);
             }
             return;
         }

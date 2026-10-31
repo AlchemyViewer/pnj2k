@@ -179,7 +179,7 @@ fn segments(contributions: &[Contribution]) -> impl Iterator<Item = &[Contributi
 pub(crate) const MAX_PLANES: u32 = 62;
 
 /// A code-block decoder, holding its buffers between blocks.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Decoder {
     flags: Vec<u32>,
     mags: Vec<u64>,
@@ -190,6 +190,14 @@ pub(crate) struct Decoder {
     fast: fast::Fast,
     /// Whether the last block went to the specialised decoder.
     fast_used: bool,
+    /// The instruction set level the specialised decoder runs at.
+    level: fearless_simd::Level,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new(fearless_simd::Level::new())
+    }
 }
 
 /// Whether `bytes` hold a marker: 0xFF followed by a byte above 0x8F.
@@ -238,6 +246,21 @@ enum Coder<'a> {
 }
 
 impl Decoder {
+    /// A decoder whose specialised path runs at `level`.
+    pub(crate) fn new(level: fearless_simd::Level) -> Self {
+        Self {
+            flags: Vec::new(),
+            mags: Vec::new(),
+            buf: Vec::new(),
+            stride: 0,
+            width: 0,
+            height: 0,
+            fast: fast::Fast::default(),
+            fast_used: false,
+            level,
+        }
+    }
+
     /// Decodes a code-block's passes. Its coefficients are then read with
     /// [`coefficient`](Self::coefficient).
     pub(crate) fn decode(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
@@ -280,9 +303,9 @@ impl Decoder {
         // As the generic decoder, look for a marker only in data it decodes.
         let marker = passes > 0 && blk.planes > 0 && holds_marker(&buf);
         buf.extend_from_slice(&[0xFF, 0xFF]);
-        let mut faults = self
-            .fast
-            .decode(&buf, blk.width, blk.height, blk.orient, blk.planes, passes);
+        let mut faults = self.fast.decode(
+            self.level, &buf, blk.width, blk.height, blk.orient, blk.planes, passes,
+        );
         faults.marker = marker;
         self.buf = buf;
         faults

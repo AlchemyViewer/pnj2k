@@ -128,3 +128,77 @@ proptest! {
         }
     }
 }
+
+fn shorts(n: usize) -> impl Strategy<Value = Vec<i16>> {
+    proptest::collection::vec(any::<i16>(), n)
+}
+
+proptest! {
+    #[test]
+    fn reversible_steps_match_their_scalar_form(
+        (x, a, b) in (0usize..70).prop_flat_map(|n| (shorts(n), shorts(n + 2), shorts(n + 1)))
+    ) {
+        type Step = fn(Level, &mut [i16], &[i16], &[i16]);
+        type Scalar = fn(&mut [i16], &[i16], &[i16]);
+        let steps: [(Step, Scalar); 2] = [
+            (rev_update_i16, kernels::rev_update_i16),
+            (rev_predict_i16, kernels::rev_predict_i16),
+        ];
+        for (kernel, scalar) in steps {
+            let mut want = x.clone();
+            scalar(&mut want, &a, &b);
+            for level in levels() {
+                let mut got = x.clone();
+                kernel(level, &mut got, &a, &b);
+                prop_assert_eq!(&got, &want, "{:?}", level);
+            }
+        }
+    }
+
+    #[test]
+    fn short_interleaving_matches_its_scalar_form(n in 1usize..80, lo_first in any::<bool>()) {
+        let first = n - n / 2;
+        let (lo_len, hi_len) = if lo_first { (first, n / 2) } else { (n / 2, first) };
+        let lo: Vec<i16> = (0..lo_len as i16).collect();
+        let hi: Vec<i16> = (0..hi_len as i16).map(|i| -i - 1000).collect();
+        let mut want = vec![0; n];
+        kernels::interleave(&mut want, &lo, &hi, lo_first);
+        for level in levels() {
+            let mut got = vec![0; n];
+            interleave_i16(level, &mut got, &lo, &hi, lo_first);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn the_reversible_colour_transform_matches_its_scalar_form(
+        (y, cb, cr) in (0usize..70).prop_flat_map(|n| (shorts(n), shorts(n), shorts(n)))
+    ) {
+        let (mut wy, mut wu, mut wv) = (y.clone(), cb.clone(), cr.clone());
+        kernels::rct_i16(&mut wy, &mut wu, &mut wv);
+        for level in levels() {
+            let (mut gy, mut gu, mut gv) = (y.clone(), cb.clone(), cr.clone());
+            rct_i16(level, &mut gy, &mut gu, &mut gv);
+            prop_assert_eq!((&gy, &gu, &gv), (&wy, &wu, &wv), "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn short_packing_matches_its_scalar_form(
+        channels in 1usize..=4,
+        width in 0usize..70,
+        seed in proptest::collection::vec(any::<i16>(), 280),
+    ) {
+        let rows: Vec<Vec<i16>> = (0..channels)
+            .map(|c| (0..width).map(|x| seed[(c * 70 + x) % seed.len()]).collect())
+            .collect();
+        let refs: Vec<&[i16]> = rows.iter().map(|r| &r[..]).collect();
+        let mut want = vec![0u8; width * channels];
+        kernels::pack_int(&mut want, &refs, width);
+        for level in levels() {
+            let mut got = vec![0u8; width * channels];
+            pack_i16(level, &mut got, &refs, width);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+}

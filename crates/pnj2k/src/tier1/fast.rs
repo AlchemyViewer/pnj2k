@@ -19,15 +19,23 @@
 //!   costs significance propagation one test, and one with nothing
 //!   significant costs refinement one; in cleanup such a column is the
 //!   run-length mode.
-//! - **The MQ decoder's common path** (Taubman and Marcellin, section
-//!   17.1.1): a register holds the smaller of the code register and the
-//!   interval's distance above its minimum, so a most probable symbol that
-//!   needs no renormalisation costs a subtraction and a sign test. The
-//!   code register reads ahead up to six bytes.
+//! - **An MQ decoder without branches.** Its registers are locals of each
+//!   pass, the code register reading up to six bytes ahead, and a decision
+//!   selects its sub-interval, exchange and renormalisation shift with no
+//!   branch, only the refill of read-ahead bytes branching. In the
+//!   high-rate blocks where Tier-1's time goes, half or more of the
+//!   decisions renormalise and their symbols are close to a coin's toss,
+//!   which leaves the common-path shortcut (Taubman and Marcellin, section
+//!   17.1.1) mostly mispredicting.
+//! - **The instruction set's bit instructions.** The passes are compiled for
+//!   each instruction set level and run at the decoder's, which gives them
+//!   `lzcnt` and BMI2's shifts.
 //!
 //! Magnitudes are held at twice their value with the half bit of the last
 //! plane decoded, as the generic decoder holds them, the sign in the top
 //! bit. Only the block's own area is cleared before it is decoded.
+
+use fearless_simd::{Level, dispatch};
 
 use super::{CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING};
 use crate::tile::Orient;
@@ -193,56 +201,53 @@ const INITIAL: [u8; 19] = {
     c
 };
 
-/// The MQ decoder (T.800 C.3) in its common-path form.
-///
-/// The code register `C` sits in the top 16 bits of a 64-bit word, with up
-/// to 48 bits of the codeword read ahead below it; the interval `A` is held
-/// at the same scale. `D` is the smaller of `C` and `A - 0x8000`, and the
-/// two offsets give `A` and `C` back from it, so that while a decision
-/// leaves both above their bounds only `D` moves. `D` is the caller's, a
-/// local of each pass that stays in a register; the rest is touched only
-/// when a decision falls below a bound.
+/// The MQ decoder's registers (T.800 C.3): the code register `C` in the top
+/// 16 bits of a 64-bit word, with up to 48 bits of the codeword read ahead
+/// below it, the interval `A` at the same scale, and the count of bits read
+/// ahead. They are a local of each pass, kept in registers.
+#[derive(Clone, Copy)]
+struct Reg {
+    a: u64,
+    c: u64,
+    bits: u32,
+}
+
+/// The MQ decoder's input: the codeword and how far it has been read.
 struct Mq<'a> {
     data: &'a [u8],
     pos: usize,
-    a_off: u64,
-    c_off: u64,
-    /// Bits read ahead below the code register.
-    bits: u32,
     /// Whether a marker has been reached, after which 1 bits are fed.
     marker: bool,
 }
 
 impl<'a> Mq<'a> {
     /// Starts decoding `data`, which ends with 0xFF 0xFF (INITDEC), giving
-    /// the decoder and `D`.
-    fn new(data: &'a [u8]) -> (Self, i64) {
+    /// the input and the registers.
+    fn new(data: &'a [u8]) -> (Self, Reg) {
         debug_assert!(data.ends_with(&[0xFF, 0xFF]));
         let mut mq = Self {
             data,
             pos: 1,
-            a_off: 0,
-            c_off: 0,
-            bits: 0,
             marker: false,
         };
-        let mut c = u64::from(data[0]) << 48;
-        mq.refill(&mut c);
-        c <<= 7;
-        mq.bits -= 7;
-        let d = mq.settle(1 << 63, c);
-        (mq, d)
+        let (c, bits) = mq.refill(u64::from(data[0]) << 48, 0);
+        let reg = Reg {
+            a: 1 << 63,
+            c: c << 7,
+            bits: bits - 7,
+        };
+        (mq, reg)
     }
 
     /// Reads bytes into `c` until at least 41 bits lie ahead (BYTEIN). After
     /// 0xFF a byte above 0x8F is a marker, never consumed; from it on 1 bits
     /// are fed, so that the sentinel is never read past.
-    #[inline]
-    fn refill(&mut self, c: &mut u64) {
-        while self.bits <= 40 {
+    #[inline(never)]
+    fn refill(&mut self, mut c: u64, mut bits: u32) -> (u64, u32) {
+        while bits <= 40 {
             if self.marker {
-                *c += 0xFF << (40 - self.bits);
-                self.bits += 8;
+                c += 0xFF << (40 - bits);
+                bits += 8;
                 continue;
             }
             let next = self.data[self.pos];
@@ -251,67 +256,49 @@ impl<'a> Mq<'a> {
                     self.marker = true;
                     continue;
                 }
-                *c += u64::from(next) << (41 - self.bits);
-                self.bits += 7;
+                c += u64::from(next) << (41 - bits);
+                bits += 7;
             } else {
-                *c += u64::from(next) << (40 - self.bits);
-                self.bits += 8;
+                c += u64::from(next) << (40 - bits);
+                bits += 8;
             }
             self.pos += 1;
         }
+        (c, bits)
     }
 
-    /// Sets the offsets from `a` and `c`, `a` at least `1 << 63`, giving
-    /// `D`.
-    #[inline]
-    fn settle(&mut self, a: u64, c: u64) -> i64 {
-        let d = c.min(a - (1 << 63));
-        self.a_off = a - d;
-        self.c_off = c - d;
-        d as i64
-    }
-
-    /// Decodes one decision in the context whose state is `cx` (DECODE).
+    /// Decodes one decision in the context whose state is `cx` (DECODE),
+    /// without a branch on the symbol or on renormalisation: half or more
+    /// of a high-rate block's decisions renormalise, and their outcome is
+    /// close to a coin's toss.
     #[inline(always)]
-    fn decode(&mut self, d: &mut i64, cx: &mut u8) -> u32 {
-        let e = TABLE[usize::from(*cx)];
-        let next = *d - e.qe;
-        if next >= 0 {
-            *d = next;
-            return u32::from(*cx & 1);
-        }
-        let (next, bit) = self.exchange(next, cx);
-        *d = next;
-        bit
-    }
-
-    /// A decision that falls below a bound, `d` already less Qe: the full
-    /// procedure, with the exchanges and renormalisation, without a branch
-    /// on the symbol.
-    #[inline(never)]
-    fn exchange(&mut self, d: i64, cx: &mut u8) -> (i64, u32) {
-        let e = TABLE[usize::from(*cx)];
+    fn decode(&mut self, r: &mut Reg, cx: &mut u8) -> u32 {
+        let state = *cx;
+        let e = TABLE[usize::from(state)];
         let qe = e.qe as u64;
-        let before = d.wrapping_add(e.qe) as u64;
-        let a0 = self.a_off.wrapping_add(before) - qe;
-        let c0 = self.c_off.wrapping_add(before);
+        let a = r.a - qe;
         // The lower sub-interval leaves C and takes Qe as the interval; the
         // upper takes Qe from C. Where the sub-interval taken is the smaller,
         // the symbols are exchanged.
-        let lower = c0 < qe;
-        let mut c = if lower { c0 } else { c0 - qe };
-        let mut a = if lower { qe } else { a0 };
-        let lps = lower == (a0 >= qe);
-        let bit = u32::from(*cx & 1) ^ u32::from(lps);
-        *cx = if lps { e.nlps } else { e.nmps };
+        let lower = r.c < qe;
+        let c = if lower { r.c } else { r.c - qe };
+        let a = if lower { qe } else { a };
+        let lps = lower == (r.a - qe >= qe);
         let n = a.leading_zeros();
-        a <<= n;
-        c <<= n;
-        self.bits -= n;
-        if self.bits < 16 {
-            self.refill(&mut c);
+        *cx = if lps {
+            e.nlps
+        } else if n != 0 {
+            e.nmps
+        } else {
+            state
+        };
+        r.a = a << n;
+        r.c = c << n;
+        r.bits -= n;
+        if r.bits < 16 {
+            (r.c, r.bits) = self.refill(r.c, r.bits);
         }
-        (self.settle(a, c), bit)
+        u32::from(state & 1) ^ u32::from(lps)
     }
 }
 
@@ -331,8 +318,15 @@ impl Fast {
     /// samples and `planes` bit-planes from `data`, one codeword segment
     /// ending with 0xFF 0xFF. Its samples are then read with
     /// [`row`](Self::row).
+    ///
+    /// The passes are compiled once for each instruction set level and run
+    /// at `level`: scalar code as they are, they gain the bit instructions
+    /// that come with the vector ones (`lzcnt`, and BMI2's shifts that take
+    /// any register).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode(
         &mut self,
+        level: Level,
         data: &[u8],
         width: u32,
         height: u32,
@@ -387,24 +381,7 @@ impl Fast {
             zc,
             mag: 0,
         };
-        let (mut mq, mut d) = Mq::new(data);
-        let mut cx = INITIAL;
-        let mut plane = planes - 1;
-        b.cleanup(&mut mq, &mut d, &mut cx, plane);
-        let mut k = 1;
-        while k < passes {
-            plane -= 1;
-            b.significance(&mut mq, &mut d, &mut cx, plane);
-            if k + 1 >= passes {
-                break;
-            }
-            b.refinement(&mut mq, &mut d, &mut cx, plane);
-            if k + 2 >= passes {
-                break;
-            }
-            b.cleanup(&mut mq, &mut d, &mut cx, plane);
-            k += 3;
-        }
+        dispatch!(level, _simd => b.passes(data, planes, passes));
         faults
     }
 
@@ -431,6 +408,29 @@ struct Block<'b> {
 }
 
 impl Block<'_> {
+    /// Decodes `passes` passes from `data`, the first at plane `planes - 1`.
+    #[inline(always)]
+    fn passes(&mut self, data: &[u8], planes: u32, passes: u32) {
+        let (mut mq, mut d) = Mq::new(data);
+        let mut cx = INITIAL;
+        let mut plane = planes - 1;
+        self.cleanup(&mut mq, &mut d, &mut cx, plane);
+        let mut k = 1;
+        while k < passes {
+            plane -= 1;
+            self.significance(&mut mq, &mut d, &mut cx, plane);
+            if k + 1 >= passes {
+                break;
+            }
+            self.refinement(&mut mq, &mut d, &mut cx, plane);
+            if k + 2 >= passes {
+                break;
+            }
+            self.cleanup(&mut mq, &mut d, &mut cx, plane);
+            k += 3;
+        }
+    }
+
     /// Marks row `r` of the column at word `i` significant with sign `neg`,
     /// telling the neighbouring columns and stripes; the column's own word
     /// is `f`, held by the caller.
@@ -457,7 +457,7 @@ impl Block<'_> {
     fn sign(
         &self,
         mq: &mut Mq<'_>,
-        d: &mut i64,
+        d: &mut Reg,
         cx: &mut [u8; 19],
         f: u32,
         i: usize,
@@ -483,7 +483,7 @@ impl Block<'_> {
     fn zero_code(
         &mut self,
         mq: &mut Mq<'_>,
-        d: &mut i64,
+        d: &mut Reg,
         cx: &mut [u8; 19],
         f: &mut u32,
         i: usize,
@@ -498,7 +498,8 @@ impl Block<'_> {
         }
     }
 
-    fn significance(&mut self, mq: &mut Mq<'_>, reg: &mut i64, cx: &mut [u8; 19], plane: u32) {
+    #[inline(always)]
+    fn significance(&mut self, mq: &mut Mq<'_>, reg: &mut Reg, cx: &mut [u8; 19], plane: u32) {
         let mut d = *reg;
         self.mag = 3 << plane;
         let w = self.w;
@@ -523,7 +524,8 @@ impl Block<'_> {
         *reg = d;
     }
 
-    fn refinement(&mut self, mq: &mut Mq<'_>, reg: &mut i64, cx: &mut [u8; 19], plane: u32) {
+    #[inline(always)]
+    fn refinement(&mut self, mq: &mut Mq<'_>, reg: &mut Reg, cx: &mut [u8; 19], plane: u32) {
         let mut d = *reg;
         let half = 1u32 << plane;
         let w = self.w;
@@ -556,7 +558,8 @@ impl Block<'_> {
         *reg = d;
     }
 
-    fn cleanup(&mut self, mq: &mut Mq<'_>, reg: &mut i64, cx: &mut [u8; 19], plane: u32) {
+    #[inline(always)]
+    fn cleanup(&mut self, mq: &mut Mq<'_>, reg: &mut Reg, cx: &mut [u8; 19], plane: u32) {
         let mut d = *reg;
         self.mag = 3 << plane;
         let w = self.w;
