@@ -114,7 +114,7 @@ naming what it needs.
 
 ## Safety
 
-No panic on any input. The crate has no `unsafe` code.
+No panic on any input, held by fuzzing. The crate has no `unsafe` code.
 
 ## Minimum supported Rust version
 

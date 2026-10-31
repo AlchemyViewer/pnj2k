@@ -71,3 +71,20 @@ jobs:
       - run: cargo doc --package pnj2k --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
+
+  fuzz:
+    name: Fuzz targets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - run: cargo fmt --check
+        working-directory: fuzz
+      - run: cargo fuzz build
+        working-directory: fuzz

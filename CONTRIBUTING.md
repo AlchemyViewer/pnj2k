@@ -93,7 +93,35 @@ cargo nextest run -p pnj2k --release --run-ignored only
 cargo nextest run -p pnj2k-oracle --features openjpeg --release --run-ignored only
 ```
 
+## Fuzzing
+
+`fuzz/` holds [cargo-fuzz] targets in a workspace of its own: `parse`
+(parsing and probing any bytes) and `decode` (decoding any bytes, cut at any
+length and at any discard, within tight limits). Fuzzing needs a nightly
+toolchain:
+
+```
+cd fuzz
+cargo +nightly fuzz run -O decode -- -timeout=20 -rss_limit_mb=4096
+```
+
+Seed the corpus directories (`fuzz/corpus/<target>`, never committed) with
+codestreams of your own; `decode` reads its first two bytes as the decode's
+parameters and the rest as the codestream. On Windows the sanitizer's
+runtime, `clang_rt.asan_dynamic-x86_64.dll`, ships with Visual Studio's
+compilers; put its directory on `PATH`.
+
+`cargo xtask corpus --cache <dir> --out <dir>` samples a Second Life
+viewer's texture cache: the textures it holds whole, grouped by structure,
+a few from each group, and every one with something unusual about it, with
+a `manifest.tsv` describing each. `cargo xtask baseline <dir> --pin <core>`
+times OpenJPEG, hayro-jpeg2000 and j2k on such a sample on one pinned core,
+in release, and compares every decode, the command-line reference's too,
+with OpenJPEG's.
+
 ## C API
 
 `crates/pnj2k-capi/include/pnj2k.h` is generated. After changing the C API,
 run `cargo xtask header` and commit the header with the change.
+
+[cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz
