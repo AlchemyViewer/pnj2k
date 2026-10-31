@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.j2c binary
+*.j2k binary
+*.jp2 binary

@@ -1,0 +1,22 @@
+[package]
+name = "pnj2k-cli"
+description = "Command-line tool for the pnj2k JPEG 2000 codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+keywords = ["jpeg2000", "j2k", "jp2", "cli", "codec"]
+categories = ["multimedia::images", "command-line-utilities"]
+
+[[bin]]
+name = "pnj2k"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+pnj2k.workspace = true
+
+[lints]
+workspace = true

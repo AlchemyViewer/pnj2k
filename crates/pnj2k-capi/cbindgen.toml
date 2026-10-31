@@ -1,0 +1,13 @@
+language = "C"
+header = "/* SPDX-License-Identifier: MIT OR Apache-2.0 */"
+autogen_warning = "/* Generated from crates/pnj2k-capi by `cargo xtask header`; do not edit. */"
+include_guard = "PNJ2K_H"
+cpp_compat = true
+usize_is_size_t = true
+
+[enum]
+prefix_with_name = true
+rename_variants = "ScreamingSnakeCase"
+
+[parse]
+parse_deps = false

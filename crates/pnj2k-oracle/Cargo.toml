@@ -1,0 +1,11 @@
+[package]
+name = "pnj2k-oracle"
+description = "Reference JPEG 2000 implementations for pnj2k's differential tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

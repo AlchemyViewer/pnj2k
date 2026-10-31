@@ -1,0 +1,26 @@
+[package]
+name = "pnj2k-capi"
+description = "C API of the pnj2k JPEG 2000 codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+keywords = ["jpeg2000", "j2k", "jp2", "ffi", "codec"]
+categories = ["multimedia::images"]
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+pnj2k.workspace = true
+
+[package.metadata.capi.library]
+name = "pnj2k"
+
+[package.metadata.capi.header]
+name = "pnj2k"
+
+[lints]
+workspace = true

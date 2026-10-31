@@ -1,0 +1,46 @@
+# pnj2k-capi
+
+The C API of [pnj2k], the JPEG 2000 codec.
+
+**Status:** early development. `pnj2k_abi_version` is its only function.
+
+## Building
+
+    cargo build --package pnj2k-capi --release
+
+writes the static and shared libraries to `target/release`. To install the
+library as `pnj2k`, with its header and a pkg-config file, use [cargo-c]:
+
+    cargo cinstall --package pnj2k-capi --release --prefix /usr/local
+
+## Header
+
+[`include/pnj2k.h`](include/pnj2k.h) is generated from this crate by
+cbindgen: `cargo xtask header` writes it, and `cargo xtask header --check`
+fails if the committed copy is stale.
+
+## ABI
+
+A program checks once, before anything else, that the library it loaded
+implements the ABI its header describes:
+
+```c
+#include <pnj2k.h>
+
+if (pnj2k_abi_version() != PNJ2K_ABI_VERSION) {
+    /* built against another pnj2k: do not call it */
+}
+```
+
+`PNJ2K_ABI_VERSION` increases with every change that would break a program
+built against an earlier header.
+
+## Licence
+
+Licensed under either of [Apache License, Version 2.0] or [MIT license] at
+your option.
+
+[pnj2k]: ../pnj2k
+[cargo-c]: https://github.com/lu-zero/cargo-c
+[Apache License, Version 2.0]: https://www.apache.org/licenses/LICENSE-2.0
+[MIT license]: https://opensource.org/licenses/MIT
