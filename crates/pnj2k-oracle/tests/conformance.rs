@@ -48,3 +48,23 @@ fn openjpeg_decodes_profile_0_and_1_but_the_known_refusals() {
     }
     assert_eq!(refused, REFUSED);
 }
+
+/// OpenJPEG's heap calls reach the counters: a decode asks for at least the
+/// image's samples, as 32-bit integers, and zeroes some of what it asks for.
+#[test]
+#[cfg(target_env = "msvc")]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
+fn openjpeg_heap_calls_are_counted() {
+    let (name, data) = codestreams().swap_remove(0);
+    let f = facts::read(&data).unwrap();
+    let before = openjpeg::heap_use().unwrap();
+    openjpeg::decode_planes(&data, 0, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let used = openjpeg::heap_use().unwrap() - before;
+    let samples = u64::from(f.width) * u64::from(f.height) * u64::from(f.components);
+    assert!(used.calls > 0, "{name}: no heap calls counted");
+    assert!(
+        used.bytes >= samples * 4,
+        "{name}: {used:?} for {samples} samples"
+    );
+    assert!(used.zeroed > 0, "{name}: {used:?}");
+}

@@ -8,7 +8,7 @@ use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
 
-use crate::{Decoder, Error, JP2_SIGNATURE, Pixels};
+use crate::{Decoder, Error, HeapUse, JP2_SIGNATURE, Pixels};
 
 const PATH_LEN: usize = 4096;
 const CODEC_J2K: c_int = 0;
@@ -99,6 +99,16 @@ unsafe extern "system" {
     fn opj_decode(codec: *mut c_void, stream: *mut c_void, image: *mut Image) -> c_int;
     fn opj_end_decompress(codec: *mut c_void, stream: *mut c_void) -> c_int;
     fn opj_image_destroy(image: *mut Image);
+}
+
+/// The C heap calls OpenJPEG has made since the process began, where they
+/// can be counted: on Windows with the MSVC runtime, where OpenJPEG's calls
+/// resolve to this crate's counting forwarders.
+pub fn heap_use() -> Option<HeapUse> {
+    #[cfg(target_env = "msvc")]
+    return Some(crate::crt_heap::usage());
+    #[cfg(not(target_env = "msvc"))]
+    return None;
 }
 
 /// The linked library's version string.

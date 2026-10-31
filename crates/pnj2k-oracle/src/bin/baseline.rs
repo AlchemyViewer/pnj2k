@@ -15,22 +15,80 @@
 //! from `PNJ2K_REF_TIME`, a template with `{in}` and `{reduce}`, and
 //! `PNJ2K_REF_TIME_PATTERN`, the text its report puts before the seconds.
 //! `--only <name,...>` keeps the references named.
+//!
+//! Each timed decoder's heap use is taken from its second decode: Rust's
+//! through a counting global allocator, and OpenJPEG's C heap calls where
+//! `pnj2k_oracle::openjpeg::heap_use` counts them.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use pnj2k_oracle::command::{Command, Timer};
 use pnj2k_oracle::openjpeg::{self, OpenJpeg};
-use pnj2k_oracle::{Decoder, Difference, Error, Pixels, facts};
+use pnj2k_oracle::{Decoder, Difference, Error, HeapUse, Pixels, facts};
 
 const COMMAND: &str = "PNJ2K_REF_DECODE";
 const TIMER: &str = "PNJ2K_REF_TIME";
 const TIMER_PATTERN: &str = "PNJ2K_REF_TIME_PATTERN";
+
+/// The system allocator, counting what Rust code asks of it.
+struct Counting;
+
+static RUST_CALLS: AtomicU64 = AtomicU64::new(0);
+static RUST_BYTES: AtomicU64 = AtomicU64::new(0);
+static RUST_ZEROED: AtomicU64 = AtomicU64::new(0);
+
+fn count(bytes: usize, zeroed: usize) {
+    RUST_CALLS.fetch_add(1, Ordering::Relaxed);
+    RUST_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    RUST_ZEROED.fetch_add(zeroed as u64, Ordering::Relaxed);
+}
+
+// SAFETY: every call is passed to the system allocator unchanged.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size(), 0);
+        // SAFETY: the caller's contract is the system allocator's.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count(layout.size(), layout.size());
+        // SAFETY: as for alloc.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count(new_size, 0);
+        // SAFETY: as for alloc.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: as for alloc.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Rust's and OpenJPEG's heap use since the process began.
+fn heap_now() -> HeapUse {
+    let rust = HeapUse {
+        calls: RUST_CALLS.load(Ordering::Relaxed),
+        bytes: RUST_BYTES.load(Ordering::Relaxed),
+        zeroed: RUST_ZEROED.load(Ordering::Relaxed),
+    };
+    rust + openjpeg::heap_use().unwrap_or_default()
+}
 
 struct Options {
     dir: PathBuf,
@@ -52,10 +110,19 @@ struct Run {
     discard: u8,
     decoder: usize,
     seconds: Option<f64>,
+    /// The heap use of one decode after the first.
+    heap: Option<HeapUse>,
     pixels: u64,
     against_openjpeg: Option<Difference>,
     shape_differs: bool,
     error: Option<String>,
+}
+
+/// What timing one decoder on one file gives.
+struct Measured {
+    pixels: Pixels,
+    seconds: Option<f64>,
+    heap: Option<HeapUse>,
 }
 
 fn main() -> ExitCode {
@@ -170,7 +237,11 @@ fn run(options: Options) -> Result<(), String> {
             let mut reference: Option<Pixels> = None;
             for (d, decoder) in decoders.iter_mut().enumerate() {
                 let measured = if names[d] == COMMAND {
-                    decoder.decode(&data, discard).map(|p| (p, None))
+                    decoder.decode(&data, discard).map(|pixels| Measured {
+                        pixels,
+                        seconds: None,
+                        heap: None,
+                    })
                 } else {
                     time(decoder.as_mut(), &data, discard, &options)
                 };
@@ -181,14 +252,20 @@ fn run(options: Options) -> Result<(), String> {
                     discard,
                     decoder: d,
                     seconds: None,
+                    heap: None,
                     pixels: 0,
                     against_openjpeg: None,
                     shape_differs: false,
                     error: None,
                 };
                 match measured {
-                    Ok((pixels, seconds)) => {
+                    Ok(Measured {
+                        pixels,
+                        seconds,
+                        heap,
+                    }) => {
                         run.seconds = seconds;
+                        run.heap = heap;
                         run.pixels = u64::from(pixels.width) * u64::from(pixels.height);
                         if let Some(r) = &reference {
                             run.against_openjpeg = pixels.difference(r);
@@ -213,6 +290,7 @@ fn run(options: Options) -> Result<(), String> {
                     discard,
                     decoder: names.len() - 1,
                     seconds: None,
+                    heap: None,
                     pixels,
                     against_openjpeg: None,
                     shape_differs: false,
@@ -247,23 +325,33 @@ fn run(options: Options) -> Result<(), String> {
 }
 
 /// Decodes once to warm up and keep the output, then until both the run
-/// count and the minimum time are reached, and gives the median time.
+/// count and the minimum time are reached, and gives the median time and the
+/// heap use of the second decode.
 fn time(
     decoder: &mut dyn Decoder,
     data: &[u8],
     discard: u8,
     options: &Options,
-) -> Result<(Pixels, Option<f64>), Error> {
+) -> Result<Measured, Error> {
     let pixels = decoder.decode(data, discard)?;
     let mut times = Vec::new();
+    let mut heap = None;
     let started = Instant::now();
     while times.len() < options.runs || (started.elapsed() < options.min && times.len() < 1000) {
+        let before = heap_now();
         let t = Instant::now();
         black_box(decoder.decode(black_box(data), discard)?);
-        times.push(t.elapsed().as_secs_f64());
+        let elapsed = t.elapsed().as_secs_f64();
+        let after = heap_now();
+        times.push(elapsed);
+        heap.get_or_insert(after - before);
     }
     times.sort_by(f64::total_cmp);
-    Ok((pixels, Some(times[times.len() / 2])))
+    Ok(Measured {
+        pixels,
+        seconds: Some(times[times.len() / 2]),
+        heap,
+    })
 }
 
 /// Megapixels a second over the runs, and their median and 99th-percentile
@@ -289,6 +377,32 @@ fn speed(runs: &[&Run]) -> [String; 3] {
         pct(0.5),
         pct(0.99),
     ]
+}
+
+/// The medians of allocation calls, megabytes asked for and megabytes asked
+/// for zeroed.
+fn heap_medians(heaps: &[HeapUse]) -> [String; 3] {
+    if heaps.is_empty() {
+        return ["-".into(), "-".into(), "-".into()];
+    }
+    let median = |f: fn(&HeapUse) -> u64| {
+        let mut values: Vec<u64> = heaps.iter().map(f).collect();
+        values.sort_unstable();
+        values[values.len() / 2]
+    };
+    [
+        median(|h| h.calls).to_string(),
+        format!("{:.2}", median(|h| h.bytes) as f64 / 1e6),
+        format!("{:.2}", median(|h| h.zeroed) as f64 / 1e6),
+    ]
+}
+
+fn size_label(class: u32) -> String {
+    if class == 128 {
+        "≤128".to_owned()
+    } else {
+        class.to_string()
+    }
 }
 
 fn report(options: &Options, names: &[String], runs: &[Run]) -> String {
@@ -322,17 +436,47 @@ fn report(options: &Options, names: &[String], runs: &[Run]) -> String {
             }
             let _ = writeln!(out, "{head}\n{rule}");
         }
-        let size = if *class == 128 {
-            "≤128".to_owned()
-        } else {
-            class.to_string()
-        };
         let images: BTreeSet<&str> = group.iter().map(|r| r.file.as_str()).collect();
+        let size = size_label(*class);
         let _ = write!(out, "| {size} | {components} | {} |", images.len());
         for &t in &timed {
             let of: Vec<&Run> = group.iter().copied().filter(|r| r.decoder == t).collect();
             let [mps, p50, p99] = speed(&of);
             let _ = write!(out, " {mps} | {p50} | {p99} |");
+        }
+        out.push('\n');
+    }
+
+    let counted: Vec<usize> = (0..names.len())
+        .filter(|&d| runs.iter().any(|r| r.decoder == d && r.heap.is_some()))
+        .collect();
+    let mut discard = None;
+    for ((d, class, components), group) in by_class.iter().filter(|_| !counted.is_empty()) {
+        if discard != Some(*d) {
+            discard = Some(*d);
+            let _ = writeln!(
+                out,
+                "\n### Discard {d}: heap a decode, medians: allocations, MB, MB zeroed\n"
+            );
+            let mut head = String::from("| Size | C | Images |");
+            let mut rule = String::from("|---|---|---|");
+            for &t in &counted {
+                let _ = write!(head, " {} allocs | MB | zeroed |", names[t]);
+                rule.push_str("---|---|---|");
+            }
+            let _ = writeln!(out, "{head}\n{rule}");
+        }
+        let images: BTreeSet<&str> = group.iter().map(|r| r.file.as_str()).collect();
+        let size = size_label(*class);
+        let _ = write!(out, "| {size} | {components} | {} |", images.len());
+        for &t in &counted {
+            let heaps: Vec<HeapUse> = group
+                .iter()
+                .filter(|r| r.decoder == t)
+                .filter_map(|r| r.heap)
+                .collect();
+            let [calls, bytes, zeroed] = heap_medians(&heaps);
+            let _ = write!(out, " {calls} | {bytes} | {zeroed} |");
         }
         out.push('\n');
     }
@@ -399,12 +543,15 @@ fn report(options: &Options, names: &[String], runs: &[Run]) -> String {
 
 fn raw_rows(names: &[String], runs: &[Run]) -> String {
     let mut out = String::from(
-        "file\tclass\tcomponents\tdiscard\tdecoder\tms\tpixels\tmax_diff\tpsnr\terror\n",
+        "file\tclass\tcomponents\tdiscard\tdecoder\tms\tallocs\tbytes\tzeroed\t\
+         pixels\tmax_diff\tpsnr\terror\n",
     );
     for r in runs {
+        let heap =
+            |f: fn(&HeapUse) -> u64| r.heap.as_ref().map_or(String::new(), |h| f(h).to_string());
         let _ = writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.file,
             r.class,
             r.components,
@@ -412,6 +559,9 @@ fn raw_rows(names: &[String], runs: &[Run]) -> String {
             names[r.decoder],
             r.seconds
                 .map_or(String::new(), |s| format!("{:.4}", s * 1e3)),
+            heap(|h| h.calls),
+            heap(|h| h.bytes),
+            heap(|h| h.zeroed),
             r.pixels,
             r.against_openjpeg
                 .map_or(String::new(), |d| d.max.to_string()),

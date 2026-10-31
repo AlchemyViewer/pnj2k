@@ -18,11 +18,14 @@
 //! it.
 
 use std::fmt;
+use std::ops::{Add, Sub};
 
 pub mod command;
 pub mod facts;
 mod pgm;
 
+#[cfg(all(feature = "openjpeg", target_env = "msvc"))]
+mod crt_heap;
 #[cfg(feature = "hayro")]
 pub mod hayro;
 #[cfg(feature = "j2k")]
@@ -32,6 +35,44 @@ pub mod openjpeg;
 
 /// The first twelve bytes of a JP2 file: its signature box.
 pub const JP2_SIGNATURE: &[u8] = b"\x00\x00\x00\x0cjP  \r\n\x87\n";
+
+/// Heap use over a stretch of time: allocation calls (a reallocation counts
+/// as one), the bytes they asked for, and the bytes among those asked for
+/// zeroed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeapUse {
+    /// Allocation and reallocation calls.
+    pub calls: u64,
+    /// Bytes asked for.
+    pub bytes: u64,
+    /// Bytes asked for zeroed.
+    pub zeroed: u64,
+}
+
+impl Add for HeapUse {
+    type Output = HeapUse;
+
+    fn add(self, other: HeapUse) -> HeapUse {
+        HeapUse {
+            calls: self.calls + other.calls,
+            bytes: self.bytes + other.bytes,
+            zeroed: self.zeroed + other.zeroed,
+        }
+    }
+}
+
+impl Sub for HeapUse {
+    type Output = HeapUse;
+
+    /// The use between an earlier reading and this one.
+    fn sub(self, earlier: HeapUse) -> HeapUse {
+        HeapUse {
+            calls: self.calls.saturating_sub(earlier.calls),
+            bytes: self.bytes.saturating_sub(earlier.bytes),
+            zeroed: self.zeroed.saturating_sub(earlier.zeroed),
+        }
+    }
+}
 
 /// A decoded image: interleaved 8-bit samples, one per component, row after
 /// row with no padding.
