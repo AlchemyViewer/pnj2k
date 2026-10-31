@@ -1,15 +1,16 @@
 //! pnj2k on truncated and damaged copies of a sample of real-world
 //! textures (`PNJ2K_CORPUS`): every prefix past the main header decodes,
 //! what the data reaches never falls as bytes are added, every prefix
-//! recovers at least what the resilience reference does, and damage the
-//! lenient mode takes never fails a decode.
+//! recovers at least what the resilience reference does, a codestream
+//! extended prefix by prefix decodes as each prefix parsed afresh does, and
+//! damage the lenient mode takes never fails a decode.
 
 mod common;
 
 use std::fs;
 
 use common::{Sample, corpus, decode, decode_with_reach, mse, parallel};
-use pnj2k::Decoder;
+use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
 use pnj2k_oracle::Pixels;
 
 /// Prefix lengths a texture is cut at, from the end of its main header to
@@ -170,6 +171,63 @@ fn every_prefix_decodes_as_the_reference_decodes_it() {
         totals[0], totals[1], totals[2], totals[3]
     );
     let failures: Vec<String> = results.into_iter().flat_map(|r| r.0).collect();
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// One codestream, extended by each prefix in turn, decodes each prefix as
+/// a codestream parsed from it afresh does, every plane bit for bit, with
+/// the same reach and warnings, and its reach without a decode is the
+/// decodes' reach.
+#[test]
+#[ignore = "needs a corpus sample: set PNJ2K_CORPUS (cargo xtask corpus)"]
+fn extended_prefixes_decode_as_fresh_ones() {
+    let samples = corpus();
+    let results = parallel(&samples, |s| {
+        let data = fs::read(&s.path).unwrap();
+        let mut decoder = Decoder::new();
+        let mut failures = Vec::new();
+        let lengths = prefix_lengths(&data);
+        let mut extended = match Codestream::parse(&data[..lengths[0]], Mode::Lenient) {
+            Ok(cs) => cs,
+            Err(e) => return vec![format!("{}: {e}", s.name)],
+        };
+        for len in lengths {
+            let prefix = &data[..len];
+            if let Err(e) = extended.extend(prefix) {
+                failures.push(format!("{} extended to {len}: {e}", s.name));
+                break;
+            }
+            let fresh = Codestream::parse(prefix, Mode::Lenient).unwrap();
+            for reduce in 0..=s.levels.min(5) {
+                let req = DecodeRequest::new().reduce(reduce);
+                let a = decoder.decode_planes(&extended, prefix, &req).unwrap();
+                let b = decoder.decode_planes(&fresh, prefix, &req).unwrap();
+                if a != b {
+                    failures.push(format!(
+                        "{} at {len} bytes, discard {reduce}: extended and fresh decodes differ",
+                        s.name
+                    ));
+                }
+            }
+            let without = extended.reach(prefix).unwrap();
+            let with = decoder
+                .decode_planes(&fresh, prefix, &DecodeRequest::new())
+                .unwrap();
+            if &without != with.reach() || fresh.reach(prefix).unwrap() != without {
+                failures.push(format!(
+                    "{} at {len} bytes: reach without a decode differs",
+                    s.name
+                ));
+            }
+        }
+        failures
+    });
+    let failures: Vec<String> = results.into_iter().flatten().collect();
     assert!(
         failures.is_empty(),
         "{} failures:\n{}",

@@ -10,6 +10,7 @@
 //! | `hayro` | hayro-jpeg2000 |
 //! | `j2k` | j2k |
 //!
+//! [`pnj2k_codec::Pnj2k`] puts pnj2k itself beside them.
 //! [`command::Command`] runs any other decoder's command-line tool from a
 //! template in an environment variable, and [`facts`] reads what a
 //! codestream's headers say without decoding it.
@@ -23,6 +24,7 @@ use std::ops::{Add, Sub};
 pub mod command;
 pub mod facts;
 mod pgm;
+pub mod pnj2k_codec;
 
 #[cfg(all(feature = "openjpeg", target_env = "msvc"))]
 mod crt_heap;
@@ -135,6 +137,16 @@ pub trait Decoder {
     ///
     /// Whatever the reference refuses or fails on.
     fn decode(&mut self, data: &[u8], reduce: u8) -> Result<Pixels, Error>;
+
+    /// Decodes as [`decode`](Self::decode) does, for timing: a decoder that
+    /// keeps its output between decodes need not hand it out.
+    ///
+    /// # Errors
+    ///
+    /// As [`decode`](Self::decode).
+    fn decode_quietly(&mut self, data: &[u8], reduce: u8) -> Result<(), Error> {
+        self.decode(data, reduce).map(drop)
+    }
 }
 
 /// Why a reference did not decode.

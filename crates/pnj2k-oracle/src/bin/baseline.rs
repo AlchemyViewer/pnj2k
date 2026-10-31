@@ -1,8 +1,8 @@
-//! Times the reference decoders on a sample of codestreams, on one thread,
-//! and reports for each size class, component count and discard level:
-//! megapixels decoded a second and the median and 99th-percentile time an
-//! image; then how far each decode lies from OpenJPEG's, and what each
-//! reference refused.
+//! Times pnj2k and the reference decoders on a sample of codestreams, on
+//! one thread, and reports for each size class, component count and discard
+//! level: megapixels decoded a second and the median and 99th-percentile
+//! time an image; then how far each decode lies from OpenJPEG's, and what
+//! each refused.
 //!
 //! ```text
 //! baseline <sample dir> [--discards 0,1,2] [--min-ms 30] [--runs 3]
@@ -174,7 +174,10 @@ fn options() -> Result<Options, String> {
 }
 
 fn decoders() -> Result<Vec<Box<dyn Decoder>>, String> {
-    let mut list: Vec<Box<dyn Decoder>> = vec![Box::new(OpenJpeg)];
+    let mut list: Vec<Box<dyn Decoder>> = vec![
+        Box::new(OpenJpeg),
+        Box::<pnj2k_oracle::pnj2k_codec::Pnj2k>::default(),
+    ];
     #[cfg(feature = "hayro")]
     list.push(Box::new(pnj2k_oracle::hayro::Hayro));
     #[cfg(feature = "j2k")]
@@ -340,7 +343,7 @@ fn time(
     while times.len() < options.runs || (started.elapsed() < options.min && times.len() < 1000) {
         let before = heap_now();
         let t = Instant::now();
-        black_box(decoder.decode(black_box(data), discard)?);
+        decoder.decode_quietly(black_box(data), discard)?;
         let elapsed = t.elapsed().as_secs_f64();
         let after = heap_now();
         times.push(elapsed);

@@ -15,11 +15,9 @@ j2k = ["dep:j2k"]
 all = ["openjpeg", "hayro", "j2k"]
 
 [dependencies]
+pnj2k.workspace = true
 hayro-jpeg2000 = { version = "0.4.1", default-features = false, features = ["std", "simd"], optional = true }
 j2k = { version = "0.13.1", optional = true }
-
-[dev-dependencies]
-pnj2k.workspace = true
 
 [[bin]]
 name = "baseline"
