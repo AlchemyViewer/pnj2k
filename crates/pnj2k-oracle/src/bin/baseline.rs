@@ -1,8 +1,9 @@
 //! Times pnj2k and the reference decoders on a sample of codestreams, on
 //! one thread, and reports for each size class, component count and discard
 //! level: megapixels decoded a second and the median and 99th-percentile
-//! time an image; then how far each decode lies from OpenJPEG's, and what
-//! each refused.
+//! time an image; then how far each decode lies from the command-line
+//! reference's, or from OpenJPEG's where none is named, and what each
+//! refused.
 //!
 //! ```text
 //! baseline <sample dir> [--discards 0,1,2] [--min-ms 30] [--runs 3]
@@ -10,8 +11,9 @@
 //! ```
 //!
 //! A command-line reference in `PNJ2K_REF_DECODE` (see
-//! `pnj2k_oracle::command`) is compared with OpenJPEG but not timed: its time
-//! would be the process's and the files'. One that times itself is timed
+//! `pnj2k_oracle::command`) is the decode the others are compared with, but
+//! is not timed: its time would be the process's and the files'. One that
+//! times itself is timed
 //! from `PNJ2K_REF_TIME`, a template with `{in}` and `{reduce}`, and
 //! `PNJ2K_REF_TIME_PATTERN`, the text its report puts before the seconds.
 //! `--only <name,...>` keeps the references named.
@@ -113,7 +115,8 @@ struct Run {
     /// The heap use of one decode after the first.
     heap: Option<HeapUse>,
     pixels: u64,
-    against_openjpeg: Option<Difference>,
+    /// How far its decode lies from the decode compared with.
+    against: Option<Difference>,
     shape_differs: bool,
     error: Option<String>,
 }
@@ -215,7 +218,12 @@ fn run(options: Options) -> Result<(), String> {
     };
     let mut names: Vec<String> = decoders.iter().map(|d| d.name().to_owned()).collect();
     names.extend(timer.as_ref().map(|t| t.name().to_owned()));
-    let compare = names.first().is_some_and(|n| n == "OpenJPEG");
+    // The decode the others are compared with: the command-line reference's,
+    // else OpenJPEG's.
+    let base = names
+        .iter()
+        .position(|n| n == COMMAND)
+        .or_else(|| names.iter().position(|n| n == "OpenJPEG"));
 
     let mut runs = Vec::new();
     for (n, path) in files.iter().enumerate() {
@@ -237,7 +245,8 @@ fn run(options: Options) -> Result<(), String> {
             if discard > facts.min_levels {
                 continue;
             }
-            let mut reference: Option<Pixels> = None;
+            let first = runs.len();
+            let mut decoded: Vec<Option<Pixels>> = Vec::with_capacity(decoders.len());
             for (d, decoder) in decoders.iter_mut().enumerate() {
                 let measured = if names[d] == COMMAND {
                     decoder.decode(&data, discard).map(|pixels| Measured {
@@ -257,7 +266,7 @@ fn run(options: Options) -> Result<(), String> {
                     seconds: None,
                     heap: None,
                     pixels: 0,
-                    against_openjpeg: None,
+                    against: None,
                     shape_differs: false,
                     error: None,
                 };
@@ -270,17 +279,25 @@ fn run(options: Options) -> Result<(), String> {
                         run.seconds = seconds;
                         run.heap = heap;
                         run.pixels = u64::from(pixels.width) * u64::from(pixels.height);
-                        if let Some(r) = &reference {
-                            run.against_openjpeg = pixels.difference(r);
-                            run.shape_differs = run.against_openjpeg.is_none();
-                        }
-                        if d == 0 && compare {
-                            reference = Some(pixels);
-                        }
+                        decoded.push(Some(pixels));
                     }
-                    Err(e) => run.error = Some(e.to_string()),
+                    Err(e) => {
+                        run.error = Some(e.to_string());
+                        decoded.push(None);
+                    }
                 }
                 runs.push(run);
+            }
+            if let Some(Some(compared)) = base.and_then(|b| decoded.get(b)) {
+                for (d, run) in runs[first..].iter_mut().enumerate() {
+                    if Some(d) == base {
+                        continue;
+                    }
+                    if let Some(pixels) = &decoded[d] {
+                        run.against = pixels.difference(compared);
+                        run.shape_differs = run.against.is_none();
+                    }
+                }
             }
             if let (Some(t), Some(input)) = (&timer, &timer_input) {
                 let den = 1u32 << discard;
@@ -295,7 +312,7 @@ fn run(options: Options) -> Result<(), String> {
                     seconds: None,
                     heap: None,
                     pixels,
-                    against_openjpeg: None,
+                    against: None,
                     shape_differs: false,
                     error: None,
                 };
@@ -320,7 +337,7 @@ fn run(options: Options) -> Result<(), String> {
     }
     eprintln!();
 
-    print!("{}", report(&options, &names, &runs));
+    print!("{}", report(&options, &names, base, &runs));
     if let Some(raw) = &options.raw {
         fs::write(raw, raw_rows(&names, &runs)).map_err(|e| format!("{}: {e}", raw.display()))?;
     }
@@ -408,7 +425,7 @@ fn size_label(class: u32) -> String {
     }
 }
 
-fn report(options: &Options, names: &[String], runs: &[Run]) -> String {
+fn report(options: &Options, names: &[String], base: Option<usize>, runs: &[Run]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "OpenJPEG {}", openjpeg::version());
     if let Ok(cpu) = std::env::var("PROCESSOR_IDENTIFIER") {
@@ -484,7 +501,12 @@ fn report(options: &Options, names: &[String], runs: &[Run]) -> String {
         out.push('\n');
     }
 
-    let _ = writeln!(out, "\n### Against OpenJPEG\n");
+    let against = match base {
+        Some(b) if names[b] == COMMAND => format!("the command-line reference (`{COMMAND}`)"),
+        Some(b) => names[b].clone(),
+        None => "nothing".to_owned(),
+    };
+    let _ = writeln!(out, "\n### Against {against}\n");
     let _ = writeln!(
         out,
         "| Decoder | Discard | Decoded | Failed | Max diff | Min PSNR dB | Shape differs |"
@@ -499,7 +521,7 @@ fn report(options: &Options, names: &[String], runs: &[Run]) -> String {
     }
     for ((decoder, d), group) in &by_decoder {
         let decoded = group.iter().filter(|r| r.error.is_none()).count();
-        let diffs: Vec<Difference> = group.iter().filter_map(|r| r.against_openjpeg).collect();
+        let diffs: Vec<Difference> = group.iter().filter_map(|r| r.against).collect();
         let max = diffs
             .iter()
             .map(|d| d.max)
@@ -566,9 +588,8 @@ fn raw_rows(names: &[String], runs: &[Run]) -> String {
             heap(|h| h.bytes),
             heap(|h| h.zeroed),
             r.pixels,
-            r.against_openjpeg
-                .map_or(String::new(), |d| d.max.to_string()),
-            r.against_openjpeg
+            r.against.map_or(String::new(), |d| d.max.to_string()),
+            r.against
                 .map_or(String::new(), |d| format!("{:.2}", d.psnr)),
             r.error.as_deref().unwrap_or(""),
         );
