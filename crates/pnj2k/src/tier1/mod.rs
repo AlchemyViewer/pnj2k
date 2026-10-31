@@ -8,6 +8,10 @@
 //! pass, vertically causal contexts, predictable termination (which needs
 //! nothing of a decoder) and segmentation symbols.
 //!
+//! Blocks with no style flags, of at most 64x64 samples, go to a decoder
+//! specialised for them ([`fast`]); the rest to the generic one here, which
+//! is also the specialised one's reference in tests.
+//!
 //! A coefficient's magnitude is held at twice its value, with the half bit
 //! of the last plane decoded set: one that becomes significant at plane `p`
 //! is written as 1.5 x 2^p, and each refinement moves it by a quarter of
@@ -15,6 +19,7 @@
 //! non-zero coefficient lies at the middle of the interval its decoded bits
 //! leave, with no pass to fix it up afterwards.
 
+pub(crate) mod fast;
 pub(crate) mod mq;
 
 use crate::codestream::block_style;
@@ -162,6 +167,29 @@ pub(crate) struct Decoder {
     stride: usize,
     width: usize,
     height: usize,
+    fast: fast::Fast,
+    /// Whether the last block went to the specialised decoder.
+    fast_used: bool,
+}
+
+/// Whether `bytes` hold a marker: 0xFF followed by a byte above 0x8F.
+pub(crate) fn holds_marker(bytes: &[u8]) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let is_marker = |p: &[u8]| p[0] == 0xFF && p[1] > 0x8F;
+    let (chunks, _) = bytes.as_chunks::<8>();
+    let mut base = 0;
+    // Eight bytes at a time, looking closer only where one is 0xFF.
+    for chunk in chunks {
+        let v = !u64::from_le_bytes(*chunk);
+        if v.wrapping_sub(ONES) & !v & (ONES << 7) != 0 {
+            let end = (base + 9).min(bytes.len());
+            if bytes[base..end].windows(2).any(is_marker) {
+                return true;
+            }
+        }
+        base += 8;
+    }
+    bytes[base..].windows(2).any(is_marker)
 }
 
 /// One pass's place in the plane order.
@@ -193,6 +221,47 @@ impl Decoder {
     /// Decodes a code-block's passes. Its coefficients are then read with
     /// [`coefficient`](Self::coefficient).
     pub(crate) fn decode(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
+        if Self::fits_fast(blk) {
+            self.fast_used = true;
+            return self.decode_fast(data, blk);
+        }
+        self.fast_used = false;
+        self.decode_generic(data, blk)
+    }
+
+    /// Whether a block goes to the specialised decoder.
+    pub(crate) fn fits_fast(blk: &Block<'_>) -> bool {
+        blk.style == 0
+            && blk.width <= fast::MAX_SIDE
+            && blk.height <= fast::MAX_SIDE
+            && blk.planes <= fast::MAX_PLANES
+            && blk.segments.len() <= 1
+    }
+
+    fn decode_fast(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        let mut passes = 0;
+        if let Some(seg) = blk.segments.first() {
+            for r in &seg.ranges {
+                buf.extend_from_slice(&data[r.clone()]);
+            }
+            passes = seg.passes;
+        }
+        // As the generic decoder, look for a marker only in data it decodes.
+        let marker = passes > 0 && blk.planes > 0 && holds_marker(&buf);
+        buf.extend_from_slice(&[0xFF, 0xFF]);
+        let mut faults = self
+            .fast
+            .decode(&buf, blk.width, blk.height, blk.orient, blk.planes, passes);
+        faults.marker = marker;
+        self.buf = buf;
+        faults
+    }
+
+    /// The generic decoder: every style, size and depth.
+    pub(crate) fn decode_generic(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
+        self.fast_used = false;
         let (w, h) = (blk.width as usize, blk.height as usize);
         self.width = w;
         self.height = h;
@@ -224,7 +293,7 @@ impl Decoder {
             for r in &seg.ranges {
                 buf.extend_from_slice(&data[r.clone()]);
             }
-            if buf.windows(2).any(|p| p[0] == 0xFF && p[1] > 0x8F) {
+            if holds_marker(&buf) {
                 faults.marker = true;
             }
             buf.extend_from_slice(&[0xFF, 0xFF]);
@@ -281,6 +350,10 @@ impl Decoder {
     /// twice its value, and whether it is negative.
     #[inline]
     pub(crate) fn coefficient(&self, x: usize, y: usize) -> (u64, bool) {
+        if self.fast_used {
+            let m = self.fast.row(y)[x];
+            return (u64::from(m & !fast::NEG), m & fast::NEG != 0);
+        }
         let m = self.mags[y * self.width + x];
         let f = self.flags[(y + 1) * self.stride + x + 1];
         (m, f & NEG != 0)
