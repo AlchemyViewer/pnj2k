@@ -16,7 +16,9 @@ discard level:
 - heap use a decode, counted from the second decode of each file: Rust
   allocations through a counting global allocator, and OpenJPEG's C heap
   calls where the oracle can count them;
-- how far each decode lies from OpenJPEG's.
+- how far each decode lies from that of the command-line reference
+  `PNJ2K_REF_DECODE` names (see [CONTRIBUTING.md](../CONTRIBUTING.md)),
+  or from OpenJPEG's where it names none.
 
 pnj2k is timed as an application decoding texture after texture uses it:
 one `Decoder` and one output buffer kept between decodes, each decode
@@ -63,26 +65,31 @@ Megapixels a second, and p99 milliseconds, at discard levels 0 to 2:
 
 | Size | C | Images | d0 OpenJPEG | d0 pnj2k | p99 OpenJPEG | p99 pnj2k | d1 OpenJPEG | d1 pnj2k | d2 OpenJPEG | d2 pnj2k |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 512 | 3 | 46 | 18.2 | 20.6 | 44.4 | 38.9 | 11.2 | 12.2 | 7.2 | 8.1 |
-| 512 | 4 | 35 | 21.9 | 25.6 | 18.2 | 15.8 | 12.8 | 13.7 | 8.0 | 8.9 |
-| 1024 | 3 | 37 | 13.4 | 15.9 | 262 | 217 | 11.1 | 12.5 | 9.0 | 10.2 |
-| 1024 | 4 | 31 | 22.1 | 27.7 | 72.5 | 58.3 | 14.2 | 15.0 | 9.7 | 9.9 |
-| 2048 | 3 | 37 | 10.9 | 13.5 | 956 | 895 | 9.4 | 10.9 | 8.1 | 9.2 |
-| 2048 | 4 | 21 | 24.7 | 35.1 | 287 | 222 | 15.4 | 19.0 | 10.6 | 12.4 |
+| 512 | 3 | 46 | 18.1 | 26.4 | 44.3 | 29.3 | 11.1 | 15.8 | 7.2 | 10.6 |
+| 512 | 4 | 35 | 21.9 | 31.9 | 18.2 | 12.2 | 12.7 | 17.4 | 8.0 | 11.4 |
+| 1024 | 3 | 37 | 13.4 | 20.6 | 261 | 169 | 11.1 | 16.3 | 9.0 | 13.4 |
+| 1024 | 4 | 31 | 21.9 | 34.6 | 72.9 | 45.5 | 14.2 | 19.1 | 9.7 | 12.8 |
+| 2048 | 3 | 37 | 10.9 | 17.6 | 956 | 687 | 9.4 | 14.3 | 8.1 | 11.9 |
+| 2048 | 4 | 21 | 24.6 | 43.7 | 286 | 174 | 15.3 | 24.1 | 10.5 | 15.8 |
 
-At discard 0, pnj2k decodes 1.13 to 1.42 times OpenJPEG's megapixels a
-second, and its p99 times are 1.07 to 1.30 times shorter; at discards 1 and
-2, 1.0 to 1.2 times. The sample's few five-component textures (four at
-each size), decoded as RGBA and a fifth channel, run 1.35 to 2.0 times
-OpenJPEG's speed at discard 0. Its irreversible decodes lie within one code
-value of OpenJPEG's, and its reversible ones match bit for bit.
+At discard 0, pnj2k decodes 1.46 to 1.78 times OpenJPEG's megapixels a
+second, and its p99 times are 1.39 to 1.65 times shorter; at discard 1,
+1.35 to 1.58 times, p99 1.44 to 1.63; at discard 2, 1.32 to 1.50 times,
+p99 1.45 to 1.57. The sample's few five-component textures (four at each
+size), decoded as RGBA and a fifth channel, run 1.71 to 2.14 times
+OpenJPEG's speed at discard 0. Its decodes lie within two code values of
+the command-line reference's at every discard, as OpenJPEG's do, and its
+reversible ones match OpenJPEG's bit for bit; it decodes the 13 textures
+whose tile-part lengths run past their data, which OpenJPEG refuses.
 
 **Where the time goes.** Tier-1 takes nearly all of it: 90 to 98% of a
 decode at discard 0, and about 70% at discard 2, where Tier-2's packet
 headers and the transform take most of the rest. On high-rate textures a
 code-block's arithmetic decoder makes 8 to 11 decisions a byte, most of
-them renormalising, at 6 to 12 ns each depending on the pass, so a decode
-runs at 10 to 14 megabytes of codestream a second.
+them renormalising, at about 36 cycles each on average, so a decode runs at
+13 to 18 megabytes of codestream a second. Significance propagation takes
+half of Tier-1's time: its outcomes are close to a coin's toss, and the
+branches they decide mispredict, about one a decision in two.
 
 **Memory.** A warm `Decoder` decodes into a caller's buffer with no
 allocation (`tests/allocations.rs` holds that over a corpus). Each decode
