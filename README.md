@@ -2,8 +2,9 @@
 
 Paranoid J2K: a JPEG 2000 codec in Rust, with a C API.
 
-> **Status:** early development. The workspace and its tooling are in place;
-> nothing decodes yet, and no API is stable.
+> **Status:** early development. The decoder handles all of Part 1 in scalar
+> code; the fast paths, the C API and the encoder are to come, and no API is
+> stable.
 
 pnj2k decodes and encodes JPEG 2000 Part 1 (ISO/IEC 15444-1, [ITU-T T.800])
 codestreams and JP2 files. It is built for images like Second Life's

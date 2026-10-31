@@ -1,0 +1,269 @@
+//! End-to-end decodes of codestreams written here: one sample, at depths
+//! that the 32-bit paths cannot hold.
+
+use crate::tier1::mq::Context;
+use crate::tier1::mq::encoder::MqEncoder;
+use crate::{Codestream, DecodeRequest, Decoder, Mode, Samples};
+
+/// Packet header bits, with a zero stuffed after every 0xFF byte.
+struct BitWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    n: u8,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            cur: 0,
+            n: 0,
+        }
+    }
+
+    fn capacity(&self) -> u8 {
+        if self.bytes.last() == Some(&0xFF) {
+            7
+        } else {
+            8
+        }
+    }
+
+    fn bit(&mut self, b: u32) {
+        self.cur = self.cur << 1 | b as u8;
+        self.n += 1;
+        if self.n == self.capacity() {
+            self.bytes.push(self.cur);
+            self.cur = 0;
+            self.n = 0;
+        }
+    }
+
+    fn bits(&mut self, v: u32, n: u32) {
+        for i in (0..n).rev() {
+            self.bit(v >> i & 1);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.n > 0 {
+            let cap = self.capacity();
+            self.bytes.push(self.cur << (cap - self.n));
+        }
+        if self.bytes.last() == Some(&0xFF) {
+            self.bytes.push(0);
+        }
+        self.bytes
+    }
+}
+
+fn segment(out: &mut Vec<u8>, code: u16, body: &[u8]) {
+    out.extend_from_slice(&code.to_be_bytes());
+    out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+/// A 1x1 image of one component of `precision` bits holding `sample`,
+/// with no decomposition levels, coded losslessly: reversible with no
+/// quantisation, or irreversible with a step of 1.
+fn one_sample(precision: u8, signed: bool, sample: i64, reversible: bool) -> Vec<u8> {
+    let p = u32::from(precision);
+    let coefficient = if signed {
+        sample
+    } else {
+        sample - (1i64 << (p - 1))
+    };
+    let magnitude = coefficient.unsigned_abs();
+    // Mb = guard bits + exponent - 1, with the exponent's 5 bits.
+    let (guard, exponent) = if reversible {
+        let mb = p.max(2);
+        let guard = mb.saturating_sub(30).max(1);
+        (guard, mb + 1 - guard)
+    } else {
+        (2, p)
+    };
+    let mb = guard + exponent - 1;
+    let planes = 64 - magnitude.leading_zeros();
+    let zero_planes = mb - planes;
+
+    // Tier-1: the first cleanup pass makes the sample significant at its
+    // top bit; each refinement pass gives one bit more.
+    let mut enc = MqEncoder::new();
+    let (mut zc, mut sign, mut first, mut later) = (
+        Context::new(4),
+        Context::new(0),
+        Context::new(0),
+        Context::new(0),
+    );
+    let passes = if magnitude == 0 {
+        0
+    } else {
+        enc.encode(&mut zc, 1);
+        enc.encode(&mut sign, u32::from(coefficient < 0));
+        for plane in (0..planes - 1).rev() {
+            let cx = if plane == planes - 2 {
+                &mut first
+            } else {
+                &mut later
+            };
+            enc.encode(cx, (magnitude >> plane & 1) as u32);
+        }
+        3 * planes - 2
+    };
+    let body = if passes == 0 {
+        Vec::new()
+    } else {
+        enc.finish()
+    };
+
+    // Tier-2: one packet, its one code-block included in layer 0.
+    let mut w = BitWriter::new();
+    if passes == 0 {
+        w.bit(0);
+    } else {
+        w.bit(1);
+        w.bit(1);
+        for _ in 0..zero_planes {
+            w.bit(0);
+        }
+        w.bit(1);
+        match passes {
+            1 => w.bit(0),
+            2 => w.bits(0b10, 2),
+            3..=5 => w.bits(0b1100 | (passes - 3), 4),
+            6..=36 => w.bits(0b1_1110_0000 | (passes - 6), 9),
+            _ => w.bits(0b1111_1111_1000_0000 | (passes - 37), 16),
+        }
+        let len = body.len() as u32;
+        let base = 3 + (31 - passes.leading_zeros());
+        let need = 32 - len.leading_zeros();
+        let extra = need.saturating_sub(base);
+        for _ in 0..extra {
+            w.bit(1);
+        }
+        w.bit(0);
+        w.bits(len, base + extra);
+    }
+    let header = w.finish();
+
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [1u32, 1, 0, 0, 1, 1, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 1, (precision - 1) | if signed { 0x80 } else { 0 }, 1, 1]);
+    segment(&mut b, 0xFF51, &siz);
+    segment(
+        &mut b,
+        0xFF52,
+        &[0, 0, 0, 1, 0, 0, 4, 4, 0, u8::from(reversible)],
+    );
+    let qcd = if reversible {
+        vec![(guard as u8) << 5, (exponent as u8) << 3]
+    } else {
+        let v = (exponent as u16) << 11;
+        vec![(guard as u8) << 5 | 2, (v >> 8) as u8, v as u8]
+    };
+    segment(&mut b, 0xFF5C, &qcd);
+    let data_len = header.len() + body.len();
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    b.extend_from_slice(&((12 + 2 + data_len) as u32).to_be_bytes());
+    b.extend_from_slice(&[0, 1, 0xFF, 0x93]);
+    b.extend_from_slice(&header);
+    b.extend_from_slice(&body);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+fn decode_one(data: &[u8]) -> (Samples, u8) {
+    let cs = Codestream::parse(data, Mode::Strict).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, data, &DecodeRequest::new())
+        .unwrap();
+    let p = &planes.planes()[0];
+    (p.samples().clone(), p.precision())
+}
+
+#[test]
+fn deep_reversible_samples_decode_exactly() {
+    for (precision, signed, sample) in [
+        (8, false, 200),
+        (20, false, 0xA_BCDE),
+        (31, false, 0x7FFF_FFFE),
+        (32, false, 0xFFFF_FFFF),
+        (32, true, -0x7FFF_FFFF),
+        (36, false, 0x8_1234_5678),
+        (36, true, -0x7_6543_2101),
+        (36, false, 1 << 35),
+    ] {
+        let data = one_sample(precision, signed, sample, true);
+        let (samples, p) = decode_one(&data);
+        assert_eq!(p, precision);
+        let got = match samples {
+            Samples::I32(v) => i64::from(v[0]),
+            Samples::I64(v) => v[0],
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(got, sample, "{precision} bits, signed {signed}");
+        assert_eq!(
+            precision > 31,
+            matches!(decode_one(&data).0, Samples::I64(_))
+        );
+    }
+}
+
+/// An irreversible quantisation index is reconstructed at the middle of
+/// its interval, half a step from zero further than the index.
+fn midpoint(precision: u8, signed: bool, sample: i64) -> f64 {
+    let dc = if signed { 0 } else { 1i64 << (precision - 1) };
+    let q = sample - dc;
+    let half = if q > 0 {
+        0.5
+    } else if q < 0 {
+        -0.5
+    } else {
+        0.0
+    };
+    q as f64 + half + dc as f64
+}
+
+#[test]
+fn deep_irreversible_samples_reconstruct_at_the_midpoint() {
+    for (precision, signed, sample) in [
+        (8, false, 77),
+        (16, true, -12345),
+        (20, false, 0xA_BCDE),
+        (24, false, 0xAB_CDEF),
+        (28, true, -0x7AB_CDEF),
+        (30, false, 0x3FFF_FFF0),
+    ] {
+        let data = one_sample(precision, signed, sample, false);
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        let mut decoder = Decoder::new();
+        let req = DecodeRequest::new().float_planes(true);
+        let planes = decoder.decode_planes(&cs, &data, &req).unwrap();
+        let got = match planes.planes()[0].samples() {
+            Samples::F32(v) => f64::from(v[0]),
+            Samples::F64(v) => v[0],
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            got,
+            midpoint(precision, signed, sample),
+            "{precision} bits, signed {signed}"
+        );
+        assert_eq!(
+            precision > 16,
+            matches!(planes.planes()[0].samples(), Samples::F64(_))
+        );
+        // Integer planes round half to even.
+        let (ints, _) = decode_one(&data);
+        let want = midpoint(precision, signed, sample).round_ties_even() as i64;
+        let got = match ints {
+            Samples::I32(v) => i64::from(v[0]),
+            Samples::I64(v) => v[0],
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(got, want, "{precision} bits, signed {signed}");
+    }
+}

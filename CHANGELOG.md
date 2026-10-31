@@ -8,4 +8,9 @@ Notable changes to the pnj2k crates. The format follows
 
 ### Added
 
+- A JPEG 2000 Part 1 decoder for codestreams and JP2 files: `probe`,
+  `Codestream`, `Decoder` and `DecodeRequest`, giving interleaved 8- and
+  16-bit pixels or one plane a component, at any reduced resolution, from
+  whole files or prefixes of them, in lenient and strict modes, within
+  `Limits`.
 - `pnj2k_abi_version` and `PNJ2K_ABI_VERSION` in the C API.

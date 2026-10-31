@@ -3,14 +3,17 @@
 A JPEG 2000 codec: decoding and encoding for Part 1 (ISO/IEC 15444-1,
 [ITU-T T.800]) codestreams and JP2 files.
 
-**Status:** early development. The crate parses codestreams and JP2 files;
-decoding is still to come, and the API may change before a first release.
+**Status:** the decoder handles all of Part 1, in scalar code throughout.
+The fast paths and the encoder are still to come, and the API may change
+before a first release.
 
-## Parsing
+## Decoding
 
 [`probe`] reads a codestream's size and structure from its main header
 without allocating. [`Codestream::parse`] reads the headers and records
-where the packet data lies, keeping offsets rather than the bytes:
+where the packet data lies; a [`Decoder`] then decodes it, as many times
+as wanted, at any reduced resolution, into interleaved pixels or into one
+plane a component:
 
 ```rust
 # let bytes = pnj2k::doc_sample();
@@ -18,28 +21,72 @@ let info = pnj2k::probe(&bytes)?;
 println!("{}x{}, {} components", info.width, info.height, info.components);
 
 let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
-assert_eq!(cs.info(), info);
+let mut decoder = pnj2k::Decoder::new();
+let req = pnj2k::DecodeRequest::new()
+    .reduce(1)
+    .format(pnj2k::PixelFormat::Gray8);
+let image = decoder.decode(&cs, &bytes, &req)?;
+assert_eq!((image.width(), image.height()), (4, 4));
+let pixels: &[u8] = image.as_u8().unwrap();
+# assert!(pixels.iter().all(|&v| v == 128));
 # Ok::<(), pnj2k::Error>(())
 ```
 
-A file cut short parses once its main header is whole. The default mode,
-[`Mode::Lenient`], parses every conforming codestream and works around
-damage where it can: a tile-part length that runs past the data or misses
-the next marker, unknown marker segments, bytes after the end of the
-codestream. Each is reported as a [`Warning`]. [`Mode::Strict`] fails at
-the first instead:
+A decode can write into the caller's buffer, with a stride and with its
+rows flipped, as images stored bottom-up want:
+
+```rust
+# let bytes = pnj2k::doc_sample();
+# let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+# let mut decoder = pnj2k::Decoder::new();
+let mut buf = vec![0u8; 16 * 8];
+let req = pnj2k::DecodeRequest::new().flip_rows(true);
+decoder.decode_into(&cs, &bytes, &req, pnj2k::ImageMut::new(&mut buf, 8, 8, 16))?;
+# Ok::<(), pnj2k::Error>(())
+```
+
+[`Decoder::decode_planes`] gives every component exactly, each at its own
+size, precision and signedness, which interleaved pixels cannot hold for
+subsampled, signed or deep components:
+
+```rust
+# let bytes = pnj2k::doc_sample();
+# let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+# let mut decoder = pnj2k::Decoder::new();
+let planes = decoder.decode_planes(&cs, &bytes, &pnj2k::DecodeRequest::new())?;
+for plane in planes.planes() {
+    println!("{}x{}, {} bits", plane.width(), plane.height(), plane.precision());
+}
+# Ok::<(), pnj2k::Error>(())
+```
+
+## Prefixes and damage
+
+A file cut short decodes to the best image its whole packets give, and is
+never an error once its main header is whole. The result reports what the
+data held, so that a caller fetching byte ranges knows what its bytes
+decode to:
 
 ```rust
 # let bytes = pnj2k::doc_sample();
 let prefix = &bytes[..bytes.len() - 3];
 let cs = pnj2k::Codestream::parse(prefix, pnj2k::Mode::Lenient)?;
-assert!(cs.warnings().contains(&pnj2k::Warning::Truncated));
-assert!(pnj2k::Codestream::parse(prefix, pnj2k::Mode::Strict).is_err());
+let image = pnj2k::Decoder::new().decode(&cs, prefix, &pnj2k::DecodeRequest::new())?;
+assert!(image.warnings().contains(&pnj2k::Warning::Truncated));
+assert!(!image.reach().is_complete());
 # Ok::<(), pnj2k::Error>(())
 ```
 
-[`Limits`] bound the image size and the component and tile counts,
-checked before anything is allocated:
+The default mode, [`Mode::Lenient`], decodes every conforming codestream
+and works around damage where it can: a tile-part length that runs past
+the data or misses the next marker, unknown marker segments, bytes after
+the end of the codestream, damaged packet headers. Each is reported as a
+[`Warning`]. [`Mode::Strict`] fails at the first instead. The repository's
+`docs/behaviour.md` gives the whole contract.
+
+[`Limits`] bound the image size, the component and tile counts, the
+code-blocks and the memory a decode takes, checked before anything is
+allocated:
 
 ```rust
 # let bytes = pnj2k::doc_sample();
@@ -50,6 +97,16 @@ let limits = pnj2k::Limits::default()
 let cs = pnj2k::Codestream::parse_with_limits(&bytes, pnj2k::Mode::Lenient, limits)?;
 # Ok::<(), pnj2k::Error>(())
 ```
+
+## What it decodes
+
+Every Part 1 feature: all five progression orders and progression order
+changes, tiles and tile-parts, precincts, packed packet headers (PPM, PPT),
+SOP and EPH markers, every code-block style, both wavelets, both colour
+transforms, regions of interest (maxshift), and components of 1 to 38 bits,
+signed or unsigned, subsampled or not. JP2 files decode from their first
+codestream box; their header box is read and given by
+[`Codestream::jp2_header`].
 
 Not covered: Part 2 extensions, Motion JPEG 2000, JPIP, JPX and HTJ2K (Part
 15). A codestream that needs them is refused with [`Error::Unsupported`],

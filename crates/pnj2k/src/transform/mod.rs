@@ -1,0 +1,204 @@
+//! The inverse discrete wavelet transform (T.800 Annex F): the reversible
+//! 5/3 in integers and the irreversible 9/7 in floating point.
+//!
+//! Each level interleaves its four subbands into the next resolution's
+//! samples (2D_INTERLEAVE), then synthesises every row and then every
+//! column (HOR_SR, VER_SR), extending each line symmetrically at its ends
+//! (F.3.7). A decode at reduced resolution stops that many levels early;
+//! the LL band of the last level kept is the image at that size.
+
+/// A sample type the wavelet synthesis runs in: `i32` and `i64` for the
+/// 5/3, `f32` and `f64` for the 9/7.
+pub(crate) trait Coef: Copy + Default + std::fmt::Debug + Send + 'static {
+    /// Synthesises one line in place (1D_SR). `line` holds the interleaved
+    /// subband samples of positions `i0..i0 + line.len()`.
+    fn synthesize(line: &mut [Self], i0: u32, ext: &mut Vec<Self>);
+}
+
+/// Samples beyond each end that symmetric extension provides: enough for
+/// the 9/7's four lifting steps.
+const MARGIN: usize = 4;
+
+/// Index `i` (relative to the line's start) reflected into `0..n`
+/// (PSE_O, F.3.7).
+fn reflect(i: isize, n: usize) -> usize {
+    let period = 2 * (n as isize - 1);
+    let m = i.rem_euclid(period);
+    if m >= n as isize {
+        (period - m) as usize
+    } else {
+        m as usize
+    }
+}
+
+/// Copies `line` into `ext` with `MARGIN` reflected samples at each end.
+fn extend<T: Copy + Default>(line: &[T], ext: &mut Vec<T>) {
+    let n = line.len();
+    ext.clear();
+    ext.resize(n + 2 * MARGIN, T::default());
+    for (j, e) in ext.iter_mut().enumerate() {
+        *e = line[reflect(j as isize - MARGIN as isize, n)];
+    }
+}
+
+/// Whether position `j` of an extended line starting at `i0` holds a
+/// low-pass (even) sample.
+fn is_even(i0: u32, j: usize) -> bool {
+    (i0 as usize + j).is_multiple_of(2)
+}
+
+macro_rules! reversible {
+    ($t:ty) => {
+        impl Coef for $t {
+            fn synthesize(line: &mut [Self], i0: u32, ext: &mut Vec<Self>) {
+                let n = line.len();
+                if n == 0 {
+                    return;
+                }
+                if n == 1 {
+                    if i0 % 2 == 1 {
+                        line[0] /= 2;
+                    }
+                    return;
+                }
+                extend(line, ext);
+                let len = ext.len();
+                // X(2n) = Y(2n) - floor((Y(2n-1) + Y(2n+1) + 2) / 4)
+                for j in 1..len - 1 {
+                    if is_even(i0, j) {
+                        ext[j] -= (ext[j - 1] + ext[j + 1] + 2) >> 2;
+                    }
+                }
+                // X(2n+1) = Y(2n+1) + floor((X(2n) + X(2n+2)) / 2)
+                for j in 2..len - 2 {
+                    if !is_even(i0, j) {
+                        ext[j] += (ext[j - 1] + ext[j + 1]) >> 1;
+                    }
+                }
+                line.copy_from_slice(&ext[MARGIN..MARGIN + n]);
+            }
+        }
+    };
+}
+
+reversible!(i32);
+reversible!(i64);
+
+// The 9/7 lifting parameters (T.800 Table F.4).
+const ALPHA: f64 = -1.586_134_342_059_924;
+const BETA: f64 = -0.052_980_118_572_961;
+const GAMMA: f64 = 0.882_911_075_530_934;
+const DELTA: f64 = 0.443_506_852_043_971;
+const K: f64 = 1.230_174_104_914_001;
+
+macro_rules! irreversible {
+    ($t:ty) => {
+        impl Coef for $t {
+            fn synthesize(line: &mut [Self], i0: u32, ext: &mut Vec<Self>) {
+                let n = line.len();
+                if n == 0 {
+                    return;
+                }
+                if n == 1 {
+                    if i0 % 2 == 1 {
+                        line[0] *= 0.5;
+                    }
+                    return;
+                }
+                extend(line, ext);
+                let len = ext.len();
+                let (k, inv_k) = (K as $t, (1.0 / K) as $t);
+                for (j, e) in ext.iter_mut().enumerate() {
+                    *e *= if is_even(i0, j) { k } else { inv_k };
+                }
+                let step = |ext: &mut Vec<$t>, even: bool, from: usize, c: f64| {
+                    let c = c as $t;
+                    for j in from..len - from {
+                        if is_even(i0, j) == even {
+                            ext[j] -= c * (ext[j - 1] + ext[j + 1]);
+                        }
+                    }
+                };
+                step(ext, true, 1, DELTA);
+                step(ext, false, 2, GAMMA);
+                step(ext, true, 3, BETA);
+                step(ext, false, 4, ALPHA);
+                line.copy_from_slice(&ext[MARGIN..MARGIN + n]);
+            }
+        }
+    };
+}
+
+irreversible!(f32);
+irreversible!(f64);
+
+/// A subband's samples, row by row.
+pub(crate) struct BandBuf<'a, T> {
+    pub(crate) x0: u32,
+    pub(crate) y0: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) data: &'a [T],
+}
+
+impl<T: Copy + Default> BandBuf<'_, T> {
+    fn at(&self, u: u32, v: u32) -> T {
+        if u < self.x0 || v < self.y0 {
+            return T::default();
+        }
+        let (u, v) = (u - self.x0, v - self.y0);
+        if u >= self.width || v >= self.height {
+            return T::default();
+        }
+        self.data[(v * self.width + u) as usize]
+    }
+}
+
+/// One level of synthesis: the next resolution, `x0..x1` by `y0..y1`, from
+/// the LL band below it and the level's HL, LH and HH bands.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn synthesize_level<T: Coef>(
+    ll: &BandBuf<'_, T>,
+    hl: &BandBuf<'_, T>,
+    lh: &BandBuf<'_, T>,
+    hh: &BandBuf<'_, T>,
+    (x0, y0, x1, y1): (u32, u32, u32, u32),
+    out: &mut Vec<T>,
+    line: &mut Vec<T>,
+    ext: &mut Vec<T>,
+) {
+    let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    out.clear();
+    out.resize(w * h, T::default());
+    for (j, row) in out.chunks_exact_mut(w.max(1)).take(h).enumerate() {
+        let y = y0 + j as u32;
+        for (i, s) in row.iter_mut().enumerate() {
+            let x = x0 + i as u32;
+            *s = match (x % 2, y % 2) {
+                (0, 0) => ll.at(x / 2, y / 2),
+                (1, 0) => hl.at(x / 2, y / 2),
+                (0, _) => lh.at(x / 2, y / 2),
+                _ => hh.at(x / 2, y / 2),
+            };
+        }
+    }
+    if w == 0 || h == 0 {
+        return;
+    }
+    for row in out.chunks_exact_mut(w) {
+        T::synthesize(row, x0, ext);
+    }
+    line.resize(h, T::default());
+    for i in 0..w {
+        for (j, s) in line.iter_mut().enumerate() {
+            *s = out[j * w + i];
+        }
+        T::synthesize(line, y0, ext);
+        for (j, s) in line.iter().enumerate() {
+            out[j * w + i] = *s;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

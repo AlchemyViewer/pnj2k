@@ -2,27 +2,24 @@
 #![deny(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-#[expect(dead_code, reason = "the decoder reads what the parse records")]
 mod codestream;
-#[expect(dead_code, reason = "the decoder takes a parse's warnings")]
+mod decoder;
 mod error;
 mod limits;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the decoder decodes each code-block")
-)]
+mod output;
 mod tier1;
-#[expect(dead_code, reason = "the decoder reads the packets")]
 mod tier2;
-#[expect(dead_code, reason = "the decoder lays out each tile")]
 mod tile;
+mod transform;
 
 pub use codestream::{
     ChannelDefinition, Codestream, Colour, Comment, Component, ComponentMapping, Info, Jp2Header,
     Palette, Progression, probe,
 };
+pub use decoder::{DecodeRequest, Decoder};
 pub use error::{Error, Mode, Warning};
 pub use limits::Limits;
+pub use output::{Decoded, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach, Samples};
 
 /// A tiny codestream for the documentation's examples: an 8x8 greyscale
 /// image whose packets are all empty, so that it decodes to mid-grey.

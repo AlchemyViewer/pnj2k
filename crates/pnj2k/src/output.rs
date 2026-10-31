@@ -1,0 +1,609 @@
+//! What a decode gives: interleaved pixels, or one plane a component.
+
+use crate::{Error, Jp2Header, Warning};
+
+/// An interleaved pixel format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PixelFormat {
+    /// One 8-bit channel.
+    Gray8,
+    /// Two 8-bit channels.
+    GrayAlpha8,
+    /// Three 8-bit channels.
+    Rgb8,
+    /// Four 8-bit channels.
+    Rgba8,
+    /// One 16-bit channel.
+    Gray16,
+    /// Two 16-bit channels.
+    GrayAlpha16,
+    /// Three 16-bit channels.
+    Rgb16,
+    /// Four 16-bit channels.
+    Rgba16,
+}
+
+impl PixelFormat {
+    /// Channels a pixel.
+    pub fn channels(self) -> usize {
+        match self {
+            Self::Gray8 | Self::Gray16 => 1,
+            Self::GrayAlpha8 | Self::GrayAlpha16 => 2,
+            Self::Rgb8 | Self::Rgb16 => 3,
+            Self::Rgba8 | Self::Rgba16 => 4,
+        }
+    }
+
+    /// Bits a channel: 8 or 16.
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Gray8 | Self::GrayAlpha8 | Self::Rgb8 | Self::Rgba8 => 8,
+            _ => 16,
+        }
+    }
+
+    /// The format with `channels` channels of `bits` bits, if there is one.
+    pub fn from_channels(channels: usize, bits: u32) -> Option<Self> {
+        Some(match (channels, bits) {
+            (1, 8) => Self::Gray8,
+            (2, 8) => Self::GrayAlpha8,
+            (3, 8) => Self::Rgb8,
+            (4, 8) => Self::Rgba8,
+            (1, 16) => Self::Gray16,
+            (2, 16) => Self::GrayAlpha16,
+            (3, 16) => Self::Rgb16,
+            (4, 16) => Self::Rgba16,
+            _ => return None,
+        })
+    }
+}
+
+/// Interleaved samples: bytes for the 8-bit formats, `u16` for the 16-bit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Pixels {
+    /// 8-bit samples.
+    U8(Vec<u8>),
+    /// 16-bit samples.
+    U16(Vec<u16>),
+}
+
+/// A decoded image of interleaved pixels, row after row with no padding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: PixelFormat,
+    pub(crate) pixels: Pixels,
+    pub(crate) reach: Reach,
+    pub(crate) warnings: Vec<Warning>,
+}
+
+impl Image {
+    /// Width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The pixel format.
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// The samples, of either width.
+    pub fn pixels(&self) -> &Pixels {
+        &self.pixels
+    }
+
+    /// The samples of an 8-bit format, or `None` for a 16-bit one.
+    pub fn as_u8(&self) -> Option<&[u8]> {
+        match &self.pixels {
+            Pixels::U8(v) => Some(v),
+            Pixels::U16(_) => None,
+        }
+    }
+
+    /// The samples of a 16-bit format, or `None` for an 8-bit one.
+    pub fn as_u16(&self) -> Option<&[u16]> {
+        match &self.pixels {
+            Pixels::U16(v) => Some(v),
+            Pixels::U8(_) => None,
+        }
+    }
+
+    /// Takes the samples.
+    pub fn into_pixels(self) -> Pixels {
+        self.pixels
+    }
+
+    /// What the data held for each resolution.
+    pub fn reach(&self) -> &Reach {
+        &self.reach
+    }
+
+    /// What the parse and the decode worked around.
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+}
+
+/// A caller's buffer to decode into: rows of interleaved samples `stride`
+/// samples apart.
+#[derive(Debug)]
+pub struct ImageMut<'a> {
+    pub(crate) samples: SamplesMut<'a>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) stride: usize,
+}
+
+#[derive(Debug)]
+pub(crate) enum SamplesMut<'a> {
+    U8(&'a mut [u8]),
+    U16(&'a mut [u16]),
+}
+
+impl<'a> ImageMut<'a> {
+    /// A buffer for an 8-bit format, `stride` bytes from one row to the
+    /// next.
+    pub fn new(buf: &'a mut [u8], width: u32, height: u32, stride: usize) -> Self {
+        Self {
+            samples: SamplesMut::U8(buf),
+            width,
+            height,
+            stride,
+        }
+    }
+
+    /// A buffer for a 16-bit format, `stride` samples from one row to the
+    /// next.
+    pub fn new_u16(buf: &'a mut [u16], width: u32, height: u32, stride: usize) -> Self {
+        Self {
+            samples: SamplesMut::U16(buf),
+            width,
+            height,
+            stride,
+        }
+    }
+}
+
+/// What a decode into a caller's buffer did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decoded {
+    pub(crate) format: PixelFormat,
+    pub(crate) reach: Reach,
+    pub(crate) warnings: Vec<Warning>,
+}
+
+impl Decoded {
+    /// The pixel format written.
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// What the data held for each resolution.
+    pub fn reach(&self) -> &Reach {
+        &self.reach
+    }
+
+    /// What the parse and the decode worked around.
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+}
+
+/// One component's samples, at its own size, precision and signedness.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plane {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) x0: u32,
+    pub(crate) y0: u32,
+    pub(crate) precision: u8,
+    pub(crate) signed: bool,
+    pub(crate) samples: Samples,
+}
+
+/// A plane's samples, row after row with no padding.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Samples {
+    /// Integer samples of components up to 31 bits.
+    I32(Vec<i32>),
+    /// Integer samples of deeper components.
+    I64(Vec<i64>),
+    /// Unrounded, unclamped samples of components up to 16 bits, where the
+    /// request asked for floating point.
+    F32(Vec<f32>),
+    /// Unrounded, unclamped samples of deeper components.
+    F64(Vec<f64>),
+}
+
+impl Samples {
+    /// Sample `i` as an integer, rounding floating-point samples.
+    pub(crate) fn int(&self, i: usize) -> i64 {
+        match self {
+            Samples::I32(v) => i64::from(v[i]),
+            Samples::I64(v) => v[i],
+            Samples::F32(v) => v[i].round_ties_even() as i64,
+            Samples::F64(v) => v[i].round_ties_even() as i64,
+        }
+    }
+}
+
+impl Plane {
+    /// Width in samples.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in samples.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Where the plane starts on the component's own grid, at the
+    /// resolution decoded.
+    pub fn origin(&self) -> (u32, u32) {
+        (self.x0, self.y0)
+    }
+
+    /// Bits a sample.
+    pub fn precision(&self) -> u8 {
+        self.precision
+    }
+
+    /// Whether samples are signed.
+    pub fn signed(&self) -> bool {
+        self.signed
+    }
+
+    /// The samples.
+    pub fn samples(&self) -> &Samples {
+        &self.samples
+    }
+
+    /// The samples, where they are `i32`.
+    pub fn as_i32(&self) -> Option<&[i32]> {
+        match &self.samples {
+            Samples::I32(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Sample `(x, y)` as an integer, floating-point samples rounded.
+    ///
+    /// # Panics
+    ///
+    /// Where `(x, y)` lies outside the plane.
+    pub fn get(&self, x: u32, y: u32) -> i64 {
+        assert!(
+            x < self.width && y < self.height,
+            "({x}, {y}) is outside the plane"
+        );
+        self.samples.int((y * self.width + x) as usize)
+    }
+}
+
+/// Every component's plane, from [`Decoder::decode_planes`](crate::Decoder::decode_planes).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Planes {
+    pub(crate) planes: Vec<Plane>,
+    pub(crate) reach: Reach,
+    pub(crate) warnings: Vec<Warning>,
+}
+
+impl Planes {
+    /// The planes of the components the request asked for, in order.
+    pub fn planes(&self) -> &[Plane] {
+        &self.planes
+    }
+
+    /// Takes the planes.
+    pub fn into_planes(self) -> Vec<Plane> {
+        self.planes
+    }
+
+    /// What the data held for each resolution.
+    pub fn reach(&self) -> &Reach {
+        &self.reach
+    }
+
+    /// What the parse and the decode worked around.
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+}
+
+/// How much of the codestream the data held: for each number of discarded
+/// resolution levels, the quality layers whose packets were all wholly
+/// present for the resolutions such a decode needs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reach {
+    pub(crate) layers: Vec<u16>,
+    pub(crate) complete: bool,
+}
+
+impl Reach {
+    /// Complete layers for a decode that discards `reduce` levels, or `None`
+    /// where some tile-component has fewer levels than that.
+    pub fn layers(&self, reduce: u8) -> Option<u16> {
+        self.layers.get(usize::from(reduce)).copied()
+    }
+
+    /// Whether every packet of every tile was wholly present.
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+}
+
+/// A JP2 file's channels from its codestream's planes (T.800 I.5.3): the
+/// component mapping, looking palette columns up where it says to, then
+/// the channel definitions' order, colour channels by their association
+/// and the rest after them.
+pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plane>, Error> {
+    let bad = |what| Error::Invalid { what, offset: 0 };
+    let mapped = match &h.palette {
+        Some(palette) if !h.mapping.is_empty() => {
+            let columns = palette.columns.len();
+            let mut out = Vec::with_capacity(h.mapping.len());
+            for m in &h.mapping {
+                let src = planes
+                    .get(usize::from(m.component))
+                    .ok_or(bad("JP2 component mapping"))?;
+                let Some(column) = m.palette_column else {
+                    out.push(src.clone());
+                    continue;
+                };
+                let column = usize::from(column);
+                let &(precision, signed) = palette
+                    .columns
+                    .get(column)
+                    .ok_or(bad("JP2 palette column"))?;
+                let last = i64::from(palette.entries) - 1;
+                let n = (src.width * src.height) as usize;
+                let look = |i: usize| {
+                    palette.values[src.samples.int(i).clamp(0, last) as usize * columns + column]
+                };
+                let samples = if precision > 31 {
+                    Samples::I64((0..n).map(look).collect())
+                } else {
+                    Samples::I32((0..n).map(|i| look(i) as i32).collect())
+                };
+                out.push(Plane {
+                    precision,
+                    signed,
+                    samples,
+                    ..src.clone()
+                });
+            }
+            out
+        }
+        _ => planes,
+    };
+    if h.channels.is_empty() {
+        return Ok(mapped);
+    }
+    let mut keyed: Vec<((u8, u16, usize), Plane)> = mapped
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let def = h.channels.iter().find(|d| usize::from(d.channel) == i);
+            let key = match def {
+                Some(d) if d.kind == 0 && d.association != 0 && d.association != 65535 => {
+                    (0, d.association, i)
+                }
+                _ => (1, 0, i),
+            };
+            (key, p)
+        })
+        .collect();
+    keyed.sort_by_key(|(k, _)| *k);
+    Ok(keyed.into_iter().map(|(_, p)| p).collect())
+}
+
+/// Converts integer sample `v` of a component of `precision` bits to an
+/// unsigned output of `bits` bits, scaling with rounding.
+pub(crate) fn scale(v: i64, precision: u8, signed: bool, bits: u32) -> u32 {
+    let p = u32::from(precision);
+    let u = if signed { v + (1i64 << (p - 1)) } else { v };
+    let max_in = (1u64 << p) - 1;
+    let u = (u.max(0) as u64).min(max_in);
+    if p == bits {
+        return u as u32;
+    }
+    let max_out = (1u64 << bits) - 1;
+    let wide = u128::from(u) * u128::from(max_out) + u128::from(max_in / 2);
+    (wide / u128::from(max_in)) as u32
+}
+
+/// Interleaves `planes` into `out`, scaled to `format`'s depth.
+pub(crate) fn interleave(
+    planes: &[Plane],
+    format: PixelFormat,
+    flip: bool,
+    out: &mut ImageMut<'_>,
+) -> Result<(), Error> {
+    let channels = format.channels();
+    let (w, h) = (out.width as usize, out.height as usize);
+    if planes.len() != channels {
+        return Err(Error::InvalidRequest(
+            "the format's channels differ from the components asked for",
+        ));
+    }
+    let row_len = w * channels;
+    if out.stride < row_len {
+        return Err(Error::InvalidRequest("the stride is shorter than a row"));
+    }
+    let needed = if h == 0 {
+        0
+    } else {
+        (h - 1) * out.stride + row_len
+    };
+    let bits = format.bits();
+    let small = Error::InvalidRequest("the buffer is too small");
+    match (&mut out.samples, bits) {
+        (SamplesMut::U8(buf), 8) => {
+            if buf.len() < needed {
+                return Err(small);
+            }
+            write_rows(
+                planes,
+                flip,
+                w,
+                h,
+                out.stride,
+                |i, v| buf[i] = v as u8,
+                bits,
+            );
+        }
+        (SamplesMut::U16(buf), 16) => {
+            if buf.len() < needed {
+                return Err(small);
+            }
+            write_rows(
+                planes,
+                flip,
+                w,
+                h,
+                out.stride,
+                |i, v| buf[i] = v as u16,
+                bits,
+            );
+        }
+        _ => {
+            return Err(Error::InvalidRequest(
+                "the buffer's sample width differs from the format's",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_rows(
+    planes: &[Plane],
+    flip: bool,
+    w: usize,
+    h: usize,
+    stride: usize,
+    mut put: impl FnMut(usize, u32),
+    bits: u32,
+) {
+    let channels = planes.len();
+    for y in 0..h {
+        let row = if flip { h - 1 - y } else { y } * stride;
+        for (c, p) in planes.iter().enumerate() {
+            for x in 0..w {
+                let v = p.samples.int(y * p.width as usize + x);
+                put(
+                    row + x * channels + c,
+                    scale(v, p.precision, p.signed, bits),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_rounds_to_the_nearest_output_value() {
+        assert_eq!(scale(255, 8, false, 8), 255);
+        assert_eq!(scale(4095, 12, false, 8), 255);
+        assert_eq!(scale(2048, 12, false, 8), 128);
+        assert_eq!(scale(1, 1, false, 8), 255);
+        assert_eq!(scale(-128, 8, true, 8), 0);
+        assert_eq!(scale(127, 8, true, 8), 255);
+        assert_eq!(scale(255, 8, false, 16), 65535);
+        assert_eq!(scale(300, 8, false, 8), 255);
+        assert_eq!(scale(-3, 8, false, 8), 0);
+        assert_eq!(scale((1 << 38) - 1, 38, false, 16), 65535);
+        assert_eq!(scale(1 << 37, 38, false, 16), 32768);
+    }
+
+    fn plane(values: &[i32]) -> Plane {
+        Plane {
+            width: values.len() as u32,
+            height: 1,
+            x0: 0,
+            y0: 0,
+            precision: 8,
+            signed: false,
+            samples: Samples::I32(values.to_vec()),
+        }
+    }
+
+    #[test]
+    fn jp2_palettes_are_looked_up_and_channels_reordered() {
+        use crate::codestream::{ChannelDefinition, ComponentMapping, Palette};
+        // The palette's columns are blue, green and red.
+        let h = Jp2Header {
+            palette: Some(Palette {
+                entries: 2,
+                columns: vec![(8, false), (8, false), (4, false)],
+                values: vec![10, 20, 3, 30, 40, 4],
+            }),
+            mapping: (0..3)
+                .map(|column| ComponentMapping {
+                    component: 0,
+                    palette_column: Some(column),
+                })
+                .collect(),
+            channels: [3, 2, 1]
+                .iter()
+                .enumerate()
+                .map(|(channel, &association)| ChannelDefinition {
+                    channel: channel as u16,
+                    kind: 0,
+                    association,
+                })
+                .collect(),
+            ..Jp2Header::default()
+        };
+        let out = jp2_channels(&h, vec![plane(&[1, 0, 7])]).unwrap();
+        let rows: Vec<Vec<i64>> = out
+            .iter()
+            .map(|p| (0..3).map(|x| p.get(x, 0)).collect())
+            .collect();
+        assert_eq!(rows, [vec![4, 3, 4], vec![40, 20, 40], vec![30, 10, 30]]);
+        assert_eq!(out[0].precision, 4);
+    }
+
+    #[test]
+    fn jp2_opacity_goes_after_the_colours() {
+        use crate::codestream::ChannelDefinition;
+        let h = Jp2Header {
+            channels: vec![
+                ChannelDefinition {
+                    channel: 0,
+                    kind: 1,
+                    association: 0,
+                },
+                ChannelDefinition {
+                    channel: 1,
+                    kind: 0,
+                    association: 1,
+                },
+            ],
+            ..Jp2Header::default()
+        };
+        let out = jp2_channels(&h, vec![plane(&[255]), plane(&[9])]).unwrap();
+        assert_eq!((out[0].get(0, 0), out[1].get(0, 0)), (9, 255));
+    }
+
+    #[test]
+    fn formats_know_their_shape() {
+        assert_eq!(PixelFormat::from_channels(4, 8), Some(PixelFormat::Rgba8));
+        assert_eq!(PixelFormat::Rgb16.channels(), 3);
+        assert_eq!(PixelFormat::GrayAlpha16.bits(), 16);
+        assert_eq!(PixelFormat::from_channels(5, 8), None);
+    }
+}
