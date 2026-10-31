@@ -7,6 +7,11 @@ mod codestream;
 #[expect(dead_code, reason = "the decoder takes a parse's warnings")]
 mod error;
 mod limits;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the decoder decodes each code-block")
+)]
+mod tier1;
 #[expect(dead_code, reason = "the decoder reads the packets")]
 mod tier2;
 #[expect(dead_code, reason = "the decoder lays out each tile")]

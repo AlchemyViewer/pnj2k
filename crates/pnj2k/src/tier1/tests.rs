@@ -1,0 +1,83 @@
+use super::*;
+
+#[test]
+fn zero_coding_follows_table_d1() {
+    // One significant horizontal neighbour, nothing else.
+    assert_eq!(ZERO_CODING[0][SIG_W as usize], 5);
+    assert_eq!(ZERO_CODING[1][SIG_W as usize], 3);
+    assert_eq!(ZERO_CODING[2][SIG_W as usize], 1);
+    // Two vertical neighbours.
+    assert_eq!(ZERO_CODING[0][(SIG_N | SIG_S) as usize], 4);
+    assert_eq!(ZERO_CODING[1][(SIG_N | SIG_S) as usize], 8);
+    // Three diagonals.
+    let d3 = (SIG_NW | SIG_NE | SIG_SW) as usize;
+    assert_eq!(ZERO_CODING[0][d3], 2);
+    assert_eq!(ZERO_CODING[2][d3], 8);
+    assert_eq!(ZERO_CODING[2][(SIG_NW | SIG_SE | SIG_N) as usize], 7);
+}
+
+#[test]
+fn sign_contexts_follow_table_d3() {
+    assert_eq!(Decoder::sign_context(0), (9, 0));
+    assert_eq!(Decoder::sign_context(SIG_W | SIG_N), (13, 0));
+    assert_eq!(
+        Decoder::sign_context(SIG_W | NEG_W | SIG_N | NEG_N),
+        (13, 1)
+    );
+    assert_eq!(Decoder::sign_context(SIG_S | NEG_S), (10, 1));
+    assert_eq!(Decoder::sign_context(SIG_E | SIG_W | NEG_W), (9, 0));
+    assert_eq!(Decoder::sign_context(SIG_E | NEG_E | SIG_N), (11, 1));
+}
+
+#[test]
+fn a_block_without_passes_is_zero() {
+    let mut d = Decoder::default();
+    let faults = d.decode(
+        &[],
+        &Block {
+            width: 5,
+            height: 3,
+            orient: Orient::Ll,
+            style: 0,
+            planes: 8,
+            segments: &[],
+        },
+    );
+    assert_eq!(faults, Faults::default());
+    assert_eq!(d.coefficient(4, 2), (0, false));
+}
+
+proptest::proptest! {
+    /// Any bytes, under any code-block style, at any size and depth, decode
+    /// without panicking or reading outside the data.
+    #[test]
+    fn any_data_decodes_under_every_style(
+        style in 0u8..0x40,
+        width in 1u32..70,
+        height in 1u32..70,
+        planes in 1u32..=MAX_PLANES,
+        orient in 0usize..4,
+        chunks in proptest::collection::vec(
+            (1u32..12, proptest::collection::vec(proptest::num::u8::ANY, 0..40)),
+            0..6,
+        ),
+    ) {
+        let mut data = Vec::new();
+        let mut segments = Vec::new();
+        for (passes, bytes) in chunks {
+            let start = data.len();
+            data.extend_from_slice(&bytes);
+            let ranges = std::iter::once(start..data.len()).collect();
+            segments.push(Segment { passes, ranges });
+        }
+        let orient = [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh][orient];
+        let mut d = Decoder::default();
+        d.decode(&data, &Block { width, height, orient, style, planes, segments: &segments });
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let (m, _) = d.coefficient(x, y);
+                proptest::prop_assert!(m < 1u64 << (planes + 1));
+            }
+        }
+    }
+}

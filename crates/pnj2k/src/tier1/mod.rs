@@ -1,0 +1,512 @@
+//! Tier-1 (T.800 Annex D): a code-block's coding passes, decoded into
+//! sign-magnitude coefficients.
+//!
+//! Each bit-plane is decoded by up to three passes in stripes of four
+//! rows: significance propagation, magnitude refinement and cleanup, the
+//! first plane by cleanup alone. Every code-block style is handled:
+//! selective arithmetic coding bypass, context reset, termination on every
+//! pass, vertically causal contexts, predictable termination (which needs
+//! nothing of a decoder) and segmentation symbols.
+//!
+//! A coefficient's magnitude is held at twice its value, with the half bit
+//! of the last plane decoded set: one that becomes significant at plane `p`
+//! is written as 1.5 x 2^p, and each refinement moves it by a quarter of
+//! the interval it narrows. Whichever pass decoding stops at, every
+//! non-zero coefficient lies at the middle of the interval its decoded bits
+//! leave, with no pass to fix it up afterwards.
+
+pub(crate) mod mq;
+
+use crate::codestream::block_style;
+use crate::tile::{Orient, Segment};
+use mq::{Context, Mq, Raw};
+
+const SIG_N: u32 = 1 << 0;
+const SIG_S: u32 = 1 << 1;
+const SIG_W: u32 = 1 << 2;
+const SIG_E: u32 = 1 << 3;
+const SIG_NW: u32 = 1 << 4;
+const SIG_NE: u32 = 1 << 5;
+const SIG_SW: u32 = 1 << 6;
+const SIG_SE: u32 = 1 << 7;
+const NEIGHBOURS: u32 = 0xFF;
+/// The neighbours in the stripe below, which vertically causal contexts
+/// leave out for a stripe's last row.
+const BELOW: u32 = SIG_S | SIG_SW | SIG_SE;
+const NEG_N: u32 = 1 << 8;
+const NEG_S: u32 = 1 << 9;
+const NEG_W: u32 = 1 << 10;
+const NEG_E: u32 = 1 << 11;
+const SIG: u32 = 1 << 12;
+const VISITED: u32 = 1 << 13;
+const REFINED: u32 = 1 << 14;
+const NEG: u32 = 1 << 15;
+
+const CTX_SIGN: usize = 9;
+const CTX_MAG: usize = 14;
+const CTX_RUN: usize = 17;
+const CTX_UNIFORM: usize = 18;
+
+/// The zero coding contexts (T.800 Table D.1), indexed by the eight
+/// neighbours' significance, for LL and LH, HL, and HH subbands.
+static ZERO_CODING: [[u8; 256]; 3] = zero_coding_tables();
+
+const fn zero_coding_tables() -> [[u8; 256]; 3] {
+    let mut t = [[0u8; 256]; 3];
+    let mut i = 0;
+    while i < 256 {
+        let n = i as u32;
+        let h = ((n & SIG_W != 0) as u32) + ((n & SIG_E != 0) as u32);
+        let v = ((n & SIG_N != 0) as u32) + ((n & SIG_S != 0) as u32);
+        let d = ((n & SIG_NW != 0) as u32)
+            + ((n & SIG_NE != 0) as u32)
+            + ((n & SIG_SW != 0) as u32)
+            + ((n & SIG_SE != 0) as u32);
+        t[0][i] = zc_low(h, v, d);
+        t[1][i] = zc_low(v, h, d);
+        let hv = h + v;
+        t[2][i] = match d {
+            0 => match hv {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            },
+            1 => match hv {
+                0 => 3,
+                1 => 4,
+                _ => 5,
+            },
+            2 => {
+                if hv == 0 {
+                    6
+                } else {
+                    7
+                }
+            }
+            _ => 8,
+        };
+        i += 1;
+    }
+    t
+}
+
+/// Table D.1's column for LL and LH subbands, where `h` is the count of
+/// significant neighbours along the subband's low-pass direction.
+const fn zc_low(h: u32, v: u32, d: u32) -> u8 {
+    match h {
+        0 => match v {
+            0 => match d {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            },
+            1 => 3,
+            _ => 4,
+        },
+        1 => {
+            if v > 0 {
+                7
+            } else if d > 0 {
+                6
+            } else {
+                5
+            }
+        }
+        _ => 8,
+    }
+}
+
+/// The initial contexts (T.800 Table D.7): all at state 0 but the uniform
+/// context, the run-length context and zero coding's first.
+const INITIAL: [Context; 19] = {
+    let mut c = [Context::new(0); 19];
+    c[0] = Context::new(4);
+    c[CTX_RUN] = Context::new(3);
+    c[CTX_UNIFORM] = Context::new(46);
+    c
+};
+
+/// What went wrong in a code-block, short of a failure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Faults {
+    /// The data held a marker.
+    pub(crate) marker: bool,
+    /// The headers gave more passes than the bit-planes allow.
+    pub(crate) too_many_passes: bool,
+    /// A segmentation symbol was wrong.
+    pub(crate) segmentation: bool,
+}
+
+/// A code-block to decode.
+pub(crate) struct Block<'a> {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) orient: Orient,
+    pub(crate) style: u8,
+    /// Coded bit-planes: Mb plus the region-of-interest shift, less the zero
+    /// bit-planes the packet header gave.
+    pub(crate) planes: u32,
+    pub(crate) segments: &'a [Segment],
+}
+
+/// The most bit-planes a code-block may have: a coefficient's magnitude,
+/// held at twice its value with a half bit below it, must fit 64 bits.
+pub(crate) const MAX_PLANES: u32 = 62;
+
+/// A code-block decoder, holding its buffers between blocks.
+#[derive(Debug, Default)]
+pub(crate) struct Decoder {
+    flags: Vec<u32>,
+    mags: Vec<u64>,
+    buf: Vec<u8>,
+    stride: usize,
+    width: usize,
+    height: usize,
+}
+
+/// One pass's place in the plane order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    Significance,
+    Refinement,
+    Cleanup,
+}
+
+fn pass_kind(k: u32) -> Pass {
+    if k == 0 {
+        Pass::Cleanup
+    } else {
+        match (k - 1) % 3 {
+            0 => Pass::Significance,
+            1 => Pass::Refinement,
+            _ => Pass::Cleanup,
+        }
+    }
+}
+
+enum Coder<'a> {
+    Mq(Mq<'a>),
+    Raw(Raw<'a>),
+}
+
+impl Decoder {
+    /// Decodes a code-block's passes. Its coefficients are then read with
+    /// [`coefficient`](Self::coefficient).
+    pub(crate) fn decode(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
+        let (w, h) = (blk.width as usize, blk.height as usize);
+        self.width = w;
+        self.height = h;
+        self.stride = w + 2;
+        self.flags.clear();
+        self.flags.resize(self.stride * (h + 2), 0);
+        self.mags.clear();
+        self.mags.resize(w * h, 0);
+        let mut faults = Faults::default();
+        let total: u32 = blk.segments.iter().map(|s| s.passes).sum();
+        if blk.planes == 0 || total == 0 || w == 0 || h == 0 {
+            return faults;
+        }
+        let max_passes = 3 * blk.planes - 2;
+        if total > max_passes {
+            faults.too_many_passes = true;
+        }
+        let orient = match blk.orient {
+            Orient::Ll | Orient::Lh => 0,
+            Orient::Hl => 1,
+            Orient::Hh => 2,
+        };
+        let vcausal = blk.style & block_style::VCAUSAL != 0;
+        let mut cx = INITIAL;
+        let mut k = 0u32;
+        let mut buf = std::mem::take(&mut self.buf);
+        'segments: for seg in blk.segments {
+            buf.clear();
+            for r in &seg.ranges {
+                buf.extend_from_slice(&data[r.clone()]);
+            }
+            if buf.windows(2).any(|p| p[0] == 0xFF && p[1] > 0x8F) {
+                faults.marker = true;
+            }
+            buf.extend_from_slice(&[0xFF, 0xFF]);
+            let bypass = blk.style & block_style::BYPASS != 0;
+            let raw = |k: u32| bypass && k >= 10 && pass_kind(k) != Pass::Cleanup;
+            let mut coder = if raw(k) {
+                Coder::Raw(Raw::new(&buf))
+            } else {
+                Coder::Mq(Mq::new(&buf))
+            };
+            let end = k.saturating_add(seg.passes);
+            while k < end {
+                if k >= max_passes {
+                    break 'segments;
+                }
+                let plane = blk.planes - 1 - k.div_ceil(3);
+                match (pass_kind(k), &mut coder, raw(k)) {
+                    (Pass::Significance, Coder::Mq(mq), false) => {
+                        self.significance(plane, orient, vcausal, mq, &mut cx)
+                    }
+                    (Pass::Significance, Coder::Raw(raw), true) => {
+                        self.significance_raw(plane, orient, vcausal, raw)
+                    }
+                    (Pass::Refinement, Coder::Mq(mq), false) => {
+                        self.refinement(plane, vcausal, mq, &mut cx)
+                    }
+                    (Pass::Refinement, Coder::Raw(raw), true) => self.refinement_raw(plane, raw),
+                    (Pass::Cleanup, Coder::Mq(mq), false) => {
+                        self.cleanup(plane, orient, vcausal, mq, &mut cx);
+                        if blk.style & block_style::SEGMARK != 0 {
+                            let u = &mut cx[CTX_UNIFORM];
+                            let symbol = (0..4).fold(0, |v, _| v << 1 | mq.decode(u));
+                            if symbol != 0xA {
+                                faults.segmentation = true;
+                                break 'segments;
+                            }
+                        }
+                    }
+                    // A segment whose passes would need both coders cannot
+                    // be decoded past the first that needs the other.
+                    _ => break 'segments,
+                }
+                if blk.style & block_style::RESET != 0 {
+                    cx = INITIAL;
+                }
+                k += 1;
+            }
+        }
+        self.buf = buf;
+        faults
+    }
+
+    /// Coefficient `(x, y)` of the last block decoded: its magnitude at
+    /// twice its value, and whether it is negative.
+    #[inline]
+    pub(crate) fn coefficient(&self, x: usize, y: usize) -> (u64, bool) {
+        let m = self.mags[y * self.width + x];
+        let f = self.flags[(y + 1) * self.stride + x + 1];
+        (m, f & NEG != 0)
+    }
+
+    #[inline]
+    fn index(&self, x: usize, y: usize) -> usize {
+        (y + 1) * self.stride + x + 1
+    }
+
+    /// The neighbourhood flags that count for row `y`.
+    #[inline]
+    fn neighbourhood(&self, i: usize, y: usize, vcausal: bool) -> u32 {
+        let f = self.flags[i];
+        if vcausal && y % 4 == 3 {
+            f & !(BELOW | NEG_S)
+        } else {
+            f
+        }
+    }
+
+    /// Marks `(x, y)` significant with the sign `neg`, telling its
+    /// neighbours.
+    fn set_significant(&mut self, x: usize, y: usize, neg: bool) {
+        let s = self.stride;
+        let i = self.index(x, y);
+        self.flags[i] |= SIG | if neg { NEG } else { 0 };
+        self.flags[i - s] |= SIG_S | if neg { NEG_S } else { 0 };
+        self.flags[i + s] |= SIG_N | if neg { NEG_N } else { 0 };
+        self.flags[i - 1] |= SIG_E | if neg { NEG_E } else { 0 };
+        self.flags[i + 1] |= SIG_W | if neg { NEG_W } else { 0 };
+        self.flags[i - s - 1] |= SIG_SE;
+        self.flags[i - s + 1] |= SIG_SW;
+        self.flags[i + s - 1] |= SIG_NE;
+        self.flags[i + s + 1] |= SIG_NW;
+    }
+
+    /// The sign context and the bit that predicts the sign (Table D.3).
+    #[inline]
+    fn sign_context(f: u32) -> (usize, u32) {
+        let contribution = |sig: u32, neg: u32| -> i32 {
+            if f & sig == 0 {
+                0
+            } else if f & neg != 0 {
+                -1
+            } else {
+                1
+            }
+        };
+        let h = (contribution(SIG_W, NEG_W) + contribution(SIG_E, NEG_E)).clamp(-1, 1);
+        let v = (contribution(SIG_N, NEG_N) + contribution(SIG_S, NEG_S)).clamp(-1, 1);
+        let (h, v, flip) = if h < 0 || (h == 0 && v < 0) {
+            (-h, -v, 1)
+        } else {
+            (h, v, 0)
+        };
+        let ctx = match (h, v) {
+            (1, 1) => 4,
+            (1, 0) => 3,
+            (1, -1) => 2,
+            (0, 1) => 1,
+            _ => 0,
+        };
+        (CTX_SIGN + ctx, flip)
+    }
+
+    fn rows(&self, y0: usize) -> std::ops::Range<usize> {
+        y0..(y0 + 4).min(self.height)
+    }
+
+    fn significance(
+        &mut self,
+        plane: u32,
+        orient: usize,
+        vcausal: bool,
+        mq: &mut Mq<'_>,
+        cx: &mut [Context; 19],
+    ) {
+        let mag = 3u64 << plane;
+        for y0 in (0..self.height).step_by(4) {
+            for x in 0..self.width {
+                for y in self.rows(y0) {
+                    let i = self.index(x, y);
+                    let f = self.neighbourhood(i, y, vcausal);
+                    if f & SIG != 0 || f & NEIGHBOURS == 0 {
+                        continue;
+                    }
+                    let ctx = usize::from(ZERO_CODING[orient][(f & NEIGHBOURS) as usize]);
+                    if mq.decode(&mut cx[ctx]) == 1 {
+                        let (sc, flip) = Self::sign_context(f);
+                        let neg = mq.decode(&mut cx[sc]) ^ flip == 1;
+                        self.mags[y * self.width + x] = mag;
+                        self.set_significant(x, y, neg);
+                    }
+                    self.flags[i] |= VISITED;
+                }
+            }
+        }
+    }
+
+    fn significance_raw(&mut self, plane: u32, _orient: usize, vcausal: bool, raw: &mut Raw<'_>) {
+        let mag = 3u64 << plane;
+        for y0 in (0..self.height).step_by(4) {
+            for x in 0..self.width {
+                for y in self.rows(y0) {
+                    let i = self.index(x, y);
+                    let f = self.neighbourhood(i, y, vcausal);
+                    if f & SIG != 0 || f & NEIGHBOURS == 0 {
+                        continue;
+                    }
+                    if raw.bit() == 1 {
+                        let neg = raw.bit() == 1;
+                        self.mags[y * self.width + x] = mag;
+                        self.set_significant(x, y, neg);
+                    }
+                    self.flags[i] |= VISITED;
+                }
+            }
+        }
+    }
+
+    fn refinement(&mut self, plane: u32, vcausal: bool, mq: &mut Mq<'_>, cx: &mut [Context; 19]) {
+        let step = 1u64 << plane;
+        for y0 in (0..self.height).step_by(4) {
+            for x in 0..self.width {
+                for y in self.rows(y0) {
+                    let i = self.index(x, y);
+                    let f = self.neighbourhood(i, y, vcausal);
+                    if f & (SIG | VISITED) != SIG {
+                        continue;
+                    }
+                    let ctx = if f & REFINED != 0 {
+                        CTX_MAG + 2
+                    } else if f & NEIGHBOURS != 0 {
+                        CTX_MAG + 1
+                    } else {
+                        CTX_MAG
+                    };
+                    let m = &mut self.mags[y * self.width + x];
+                    if mq.decode(&mut cx[ctx]) == 1 {
+                        *m += step;
+                    } else {
+                        *m -= step;
+                    }
+                    self.flags[i] |= REFINED;
+                }
+            }
+        }
+    }
+
+    fn refinement_raw(&mut self, plane: u32, raw: &mut Raw<'_>) {
+        let step = 1u64 << plane;
+        for y0 in (0..self.height).step_by(4) {
+            for x in 0..self.width {
+                for y in self.rows(y0) {
+                    let i = self.index(x, y);
+                    let f = self.flags[i];
+                    if f & (SIG | VISITED) != SIG {
+                        continue;
+                    }
+                    let m = &mut self.mags[y * self.width + x];
+                    if raw.bit() == 1 {
+                        *m += step;
+                    } else {
+                        *m -= step;
+                    }
+                    self.flags[i] |= REFINED;
+                }
+            }
+        }
+    }
+
+    fn cleanup(
+        &mut self,
+        plane: u32,
+        orient: usize,
+        vcausal: bool,
+        mq: &mut Mq<'_>,
+        cx: &mut [Context; 19],
+    ) {
+        let mag = 3u64 << plane;
+        for y0 in (0..self.height).step_by(4) {
+            for x in 0..self.width {
+                let mut y = y0;
+                if y0 + 4 <= self.height {
+                    let run = (y0..y0 + 4).all(|yy| {
+                        let i = self.index(x, yy);
+                        self.neighbourhood(i, yy, vcausal) & (SIG | VISITED | NEIGHBOURS) == 0
+                    });
+                    if run {
+                        if mq.decode(&mut cx[CTX_RUN]) == 0 {
+                            continue;
+                        }
+                        let u = &mut cx[CTX_UNIFORM];
+                        let r = mq.decode(u) << 1 | mq.decode(u);
+                        y = y0 + r as usize;
+                        let i = self.index(x, y);
+                        let f = self.neighbourhood(i, y, vcausal);
+                        let (sc, flip) = Self::sign_context(f);
+                        let neg = mq.decode(&mut cx[sc]) ^ flip == 1;
+                        self.mags[y * self.width + x] = mag;
+                        self.set_significant(x, y, neg);
+                        y += 1;
+                    }
+                }
+                for yy in y..(y0 + 4).min(self.height) {
+                    let i = self.index(x, yy);
+                    let f = self.neighbourhood(i, yy, vcausal);
+                    if f & (SIG | VISITED) != 0 {
+                        continue;
+                    }
+                    let ctx = usize::from(ZERO_CODING[orient][(f & NEIGHBOURS) as usize]);
+                    if mq.decode(&mut cx[ctx]) == 1 {
+                        let (sc, flip) = Self::sign_context(f);
+                        let neg = mq.decode(&mut cx[sc]) ^ flip == 1;
+                        self.mags[yy * self.width + x] = mag;
+                        self.set_significant(x, yy, neg);
+                    }
+                }
+            }
+        }
+        for f in &mut self.flags {
+            *f &= !VISITED;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
