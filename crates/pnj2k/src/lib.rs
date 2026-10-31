@@ -2,15 +2,15 @@
 #![deny(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-#[expect(
-    dead_code,
-    unused_imports,
-    reason = "the decoder reads what the parse records"
-)]
+#[expect(dead_code, reason = "the decoder reads what the parse records")]
 mod codestream;
 #[expect(dead_code, reason = "the decoder takes a parse's warnings")]
 mod error;
 mod limits;
+#[expect(dead_code, reason = "the decoder reads the packets")]
+mod tier2;
+#[expect(dead_code, reason = "the decoder lays out each tile")]
+mod tile;
 
 pub use codestream::{
     ChannelDefinition, Codestream, Colour, Comment, Component, ComponentMapping, Info, Jp2Header,
