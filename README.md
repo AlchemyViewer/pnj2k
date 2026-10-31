@@ -2,9 +2,9 @@
 
 Paranoid J2K: a JPEG 2000 codec in Rust, with a C API.
 
-> **Status:** early development. The decoder handles all of Part 1 in scalar
-> code; the fast paths, the C API and the encoder are to come, and no API is
-> stable.
+> **Status:** early development. The decoder handles all of Part 1, with
+> fast paths for single-tile 8-bit images; the C API and the encoder are to
+> come, and no API is stable.
 
 pnj2k decodes and encodes JPEG 2000 Part 1 (ISO/IEC 15444-1, [ITU-T T.800])
 codestreams and JP2 files. It is built for images like Second Life's
@@ -21,11 +21,12 @@ every other Part 1 image decodes by the general ones.
   around.
 - **A prefix decodes.** A file cut short decodes to the best image its whole
   packets give, and the result says how much of each resolution that was.
-- **Fast.** SSE4.1, AVX2, AVX-512 and NEON kernels chosen at run time, no
-  work for samples a request does not need, and no allocation once a decoder
-  has warmed up.
-- **Safe on hostile input.** No panic on any input, held by fuzzing. `unsafe`
-  lives only in the SIMD kernels and the C API.
+- **Fast.** SSE4.2, AVX2, AVX-512 and NEON kernels chosen at run time,
+  through [`fearless_simd`], no work for samples a request does not need, and
+  no allocation once a decoder has warmed up. [docs/performance.md] has the
+  numbers.
+- **Safe on hostile input.** No panic on any input, held by fuzzing. The
+  codec has no `unsafe` code; the C API's lives in its own crate.
 
 Not covered: Part 2 extensions, Motion JPEG 2000, JPIP, JPX and HTJ2K (Part
 15). A codestream that needs them is refused with an error naming what it
@@ -74,3 +75,5 @@ conditions.
 
 [ITU-T T.800]: https://www.itu.int/rec/T-REC-T.800
 [cargo-c]: https://github.com/lu-zero/cargo-c
+[`fearless_simd`]: https://crates.io/crates/fearless_simd
+[docs/performance.md]: docs/performance.md

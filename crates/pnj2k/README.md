@@ -3,9 +3,9 @@
 A JPEG 2000 codec: decoding and encoding for Part 1 (ISO/IEC 15444-1,
 [ITU-T T.800]) codestreams and JP2 files.
 
-**Status:** the decoder handles all of Part 1, in scalar code throughout.
-The fast paths and the encoder are still to come, and the API may change
-before a first release.
+**Status:** the decoder handles all of Part 1, with fast paths for
+single-tile 8-bit images such as Second Life's textures. The encoder is
+still to come, and the API may change before a first release.
 
 ## Decoding
 
@@ -97,6 +97,33 @@ let limits = pnj2k::Limits::default()
 let cs = pnj2k::Codestream::parse_with_limits(&bytes, pnj2k::Mode::Lenient, limits)?;
 # Ok::<(), pnj2k::Error>(())
 ```
+
+A codestream parsed from a prefix can take a longer prefix of the same data
+with [`Codestream::extend`], which reads only the packets the new bytes
+hold; [`Codestream::reach`] says what a prefix holds without decoding it:
+
+```rust
+# let bytes = pnj2k::doc_sample();
+let short = &bytes[..bytes.len() - 6];
+let mut cs = pnj2k::Codestream::parse(short, pnj2k::Mode::Lenient)?;
+assert!(!cs.reach(short)?.is_complete());
+cs.extend(&bytes)?;
+assert!(cs.reach(&bytes)?.is_complete());
+# Ok::<(), pnj2k::Error>(())
+```
+
+## Speed
+
+A [`Decoder`] keeps its working memory, so that decoding into a caller's
+buffer allocates nothing once it has decoded an image as large. It decodes
+each tile-component line by line, with nothing made of the resolutions a
+request discards, and writes each line straight into the caller's pixels.
+The wavelet and pixel kernels run on the best vector instructions the CPU
+has (SSE4.2, AVX2, AVX-512 or NEON), found once a decoder, and give the same
+result on every machine. The irreversible wavelet runs in 32-bit floating
+point; [`DecodeRequest::fixed_point`] runs it in 16-bit fixed point for
+8-bit components, within about a code value. The repository's
+`docs/performance.md` has measurements.
 
 ## What it decodes
 

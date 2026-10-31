@@ -31,3 +31,10 @@ path = "fuzz_targets/decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "extend"
+path = "fuzz_targets/extend.rs"
+test = false
+doc = false
+bench = false

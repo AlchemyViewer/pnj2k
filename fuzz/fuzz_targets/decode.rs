@@ -2,7 +2,8 @@
 //! and never allocates past the limits.
 //!
 //! The input's first two bytes choose the decode: the discard, the mode,
-//! the output and where the data is cut. The rest is the codestream.
+//! the output and its wavelet arithmetic, and where the data is cut. The
+//! rest is the codestream.
 
 #![no_main]
 
@@ -45,7 +46,10 @@ fuzz_target!(|input: &[u8]| {
     if planes {
         let _ = decoder.decode_planes(&cs, data, &req.float_planes(b & 1 == 1));
     } else {
+        // The irreversible wavelet in 16-bit fixed point, or in floating
+        // point.
         let n = cs.info().components.min(4);
-        let _ = decoder.decode(&cs, data, &req.components(0..n));
+        let req = req.components(0..n).fixed_point(b & 1 == 1);
+        let _ = decoder.decode(&cs, data, &req);
     }
 });

@@ -5,12 +5,16 @@ use pnj2k::{Codestream, DecodeRequest, ImageMut, Mode, PixelFormat};
 
 use crate::{Decoder, Error, Pixels};
 
-/// pnj2k as a [`Decoder`]: one decoder and one output buffer kept between
+/// pnj2k as a [`Decoder`]: one decoder and its output buffers kept between
 /// decodes, as an application decoding texture after texture keeps them.
+/// Five components are decoded as Second Life's viewer decodes its bakes,
+/// the first four as RGBA and the fifth on its own, both into buffers.
 #[derive(Debug, Default)]
 pub struct Pnj2k {
     decoder: pnj2k::Decoder,
     pixels: Vec<u8>,
+    rgba: Vec<u8>,
+    fifth: Vec<u8>,
 }
 
 fn error(e: pnj2k::Error) -> Error {
@@ -22,14 +26,15 @@ impl Pnj2k {
     fn decode_kept(&mut self, data: &[u8], reduce: u8) -> Result<(u32, u32, u32), Error> {
         let cs = Codestream::parse(data, Mode::Lenient).map_err(error)?;
         let req = DecodeRequest::new().reduce(reduce);
-        let n = usize::from(cs.info().components);
+        let info = cs.info();
+        let n = usize::from(info.components);
+        let e = 1u32 << reduce.min(31);
+        let (x0, y0) = (info.x_offset, info.y_offset);
+        let w = (x0 + info.width).div_ceil(e) - x0.div_ceil(e);
+        let h = (y0 + info.height).div_ceil(e) - y0.div_ceil(e);
+        let area = w as usize * h as usize;
         if let Some(format) = PixelFormat::from_channels(n, 8) {
-            let e = 1u32 << reduce.min(31);
-            let info = cs.info();
-            let (x0, y0) = (info.x_offset, info.y_offset);
-            let w = (x0 + info.width).div_ceil(e) - x0.div_ceil(e);
-            let h = (y0 + info.height).div_ceil(e) - y0.div_ceil(e);
-            let len = w as usize * h as usize * n;
+            let len = area * n;
             if self.pixels.len() < len {
                 self.pixels.resize(len, 0);
             }
@@ -39,7 +44,35 @@ impl Pnj2k {
                 .map_err(error)?;
             return Ok((w, h, n as u32));
         }
-        // Five components and more: every plane, interleaved here.
+        if n == 5 && !info.subsampled {
+            for (buf, len) in [
+                (&mut self.rgba, area * 4),
+                (&mut self.fifth, area),
+                (&mut self.pixels, area * 5),
+            ] {
+                if buf.len() < len {
+                    buf.resize(len, 0);
+                }
+            }
+            let out = ImageMut::new(&mut self.rgba[..area * 4], w, h, w as usize * 4);
+            let rgba = req.clone().components(0..4).format(PixelFormat::Rgba8);
+            self.decoder
+                .decode_into(&cs, data, &rgba, out)
+                .map_err(error)?;
+            let out = ImageMut::new(&mut self.fifth[..area], w, h, w as usize);
+            let fifth = req.components(4..5).format(PixelFormat::Gray8);
+            self.decoder
+                .decode_into(&cs, data, &fifth, out)
+                .map_err(error)?;
+            let (pixels, _) = self.pixels[..area * 5].as_chunks_mut::<5>();
+            let (rgba, _) = self.rgba[..area * 4].as_chunks::<4>();
+            for ((px, rgba), &v) in pixels.iter_mut().zip(rgba).zip(&self.fifth[..area]) {
+                px[..4].copy_from_slice(rgba);
+                px[4] = v;
+            }
+            return Ok((w, h, 5));
+        }
+        // Other shapes: every plane, interleaved here.
         let planes = self.decoder.decode_planes(&cs, data, &req).map_err(error)?;
         let planes = planes.planes();
         let (w, h) = (planes[0].width(), planes[0].height());

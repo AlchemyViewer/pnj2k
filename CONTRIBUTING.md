@@ -46,14 +46,31 @@ them. `pnj2k-oracle` and `xtask` never ship and are left out of that check.
 
 ## Unsafe code
 
-`unsafe` appears only in the codec's SIMD kernels and in the C API.
+The codec has no `unsafe` code (`#![deny(unsafe_code)]`); `unsafe` appears
+only in the C API.
 
 - Every `unsafe` block has a `// SAFETY:` comment saying why its invariant
   holds (`clippy::undocumented_unsafe_blocks`).
-- Every SIMD kernel has a scalar reference, and a property test checks the
-  kernel against it on each instruction set the host has.
 - No panic crosses the C API: each entry point catches it and returns an
   error status.
+
+## SIMD kernels
+
+The vector kernels (`crates/pnj2k/src/transform/vector.rs`) are written once
+over [fearless_simd]'s vector types and compiled for each instruction set
+level it has (SSE2, SSE4.2, AVX2 and AVX-512 on x86, NEON on AArch64). A
+`Decoder` finds the best level when it is made and passes it to every
+kernel, which runs at that level through `fearless_simd::dispatch!`.
+
+- Every kernel has a scalar form in `transform/kernels.rs`, which is its
+  reference, and finishes a line's last samples with it.
+- A kernel gives exactly what its scalar form gives: the same operations in
+  the same order, so that a decode is the same on every machine. Its
+  property test in `transform/vector/tests.rs` checks it against the scalar
+  form, bit for bit, at every level the host can run.
+- Code that is scalar but gains from the instruction set's bit instructions,
+  as Tier-1's passes do (`lzcnt`, BMI2's shifts), runs inside `dispatch!` the
+  same way, with every function on its path `#[inline(always)]`.
 
 ## Tests
 
@@ -84,7 +101,8 @@ The tests that read them:
 | `pnj2k` `tests/conformance.rs` | `PNJ2K_CONFORMANCE` | The 15444-4 Profile 0 and 1 codestreams against their reference images, within ITU-T T.803's peak and mean squared error limits, in lenient and strict mode |
 | `pnj2k-oracle` `tests/conformance.rs` | `PNJ2K_CONFORMANCE`, the `openjpeg` feature | What OpenJPEG decodes of the same codestreams |
 | `pnj2k-oracle` `tests/corpus.rs` | `PNJ2K_CORPUS`, and the `openjpeg` feature or `PNJ2K_REF_DECODE` | pnj2k against OpenJPEG and against the command-line reference at every discard: reversible codestreams bit for bit, irreversible ones within 2 |
-| `pnj2k-oracle` `tests/truncation.rs` | `PNJ2K_CORPUS`, and `PNJ2K_REF_DECODE` for one test | Every prefix decodes, reach never falls, damaged copies decode, and every prefix decodes as the command-line reference decodes it |
+| `pnj2k` `tests/allocations.rs` | `PNJ2K_CORPUS` for one test | A warm decoder decodes into a caller's buffer with no allocation |
+| `pnj2k-oracle` `tests/truncation.rs` | `PNJ2K_CORPUS`, and `PNJ2K_REF_DECODE` for one test | Every prefix decodes, reach never falls, damaged copies decode, every prefix decodes as the command-line reference decodes it, and a codestream extended prefix by prefix decodes each as one parsed afresh does |
 
 The decoder is slow unoptimised, so run the data tests in release:
 
@@ -96,9 +114,10 @@ cargo nextest run -p pnj2k-oracle --features openjpeg --release --run-ignored on
 ## Fuzzing
 
 `fuzz/` holds [cargo-fuzz] targets in a workspace of its own: `parse`
-(parsing and probing any bytes) and `decode` (decoding any bytes, cut at any
-length and at any discard, within tight limits). Fuzzing needs a nightly
-toolchain:
+(parsing and probing any bytes), `decode` (decoding any bytes, cut at any
+length and at any discard, within tight limits) and `extend` (a codestream
+extended over growing prefixes of any bytes, which must decode each as one
+parsed afresh does). Fuzzing needs a nightly toolchain:
 
 ```
 cd fuzz
@@ -115,9 +134,11 @@ compilers; put its directory on `PATH`.
 viewer's texture cache: the textures it holds whole, grouped by structure,
 a few from each group, and every one with something unusual about it, with
 a `manifest.tsv` describing each. `cargo xtask baseline <dir> --pin <core>`
-times OpenJPEG, hayro-jpeg2000 and j2k on such a sample on one pinned core,
-in release, and compares every decode, the command-line reference's too,
-with OpenJPEG's.
+times pnj2k, OpenJPEG, hayro-jpeg2000 and j2k on such a sample on one
+pinned core, in release, counts their allocations, and compares every
+decode, the command-line reference's too, with OpenJPEG's; `--only
+OpenJPEG,pnj2k` times just those two. [docs/performance.md] describes the
+method and the numbers.
 
 ## C API
 
@@ -125,3 +146,5 @@ with OpenJPEG's.
 run `cargo xtask header` and commit the header with the change.
 
 [cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz
+[fearless_simd]: https://crates.io/crates/fearless_simd
+[docs/performance.md]: docs/performance.md
