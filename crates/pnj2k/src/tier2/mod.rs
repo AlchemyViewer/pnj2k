@@ -205,6 +205,8 @@ struct Reader<'a, 'w> {
     stopped: Option<(usize, usize, usize)>,
     /// The contributions there were before the packet being read.
     cut_contributions: usize,
+    /// The warnings there were before the packet being read.
+    cut_warnings: usize,
 }
 
 /// Reads tile `t`'s packets from `data` into `tile`'s code-blocks.
@@ -303,6 +305,7 @@ pub(crate) fn read(
         logging: resume.is_some(),
         stopped: None,
         cut_contributions: 0,
+        cut_warnings: 0,
     };
     let mut steps = std::mem::take(&mut r.s.steps);
     let mut order = Order::new(rect, p.layers, p.progression, &p.pocs, &mut steps);
@@ -392,6 +395,8 @@ impl Reader<'_, '_> {
     /// Stops the walk where the data ends inside the packet that began at
     /// `at`, keeping its changes logged for a later read to put back.
     fn stop(&mut self, at: (usize, usize, usize)) -> ControlFlow<()> {
+        // What the packet warned of goes with its other changes.
+        self.w.truncate(self.cut_warnings);
         self.stopped = Some(at);
         ControlFlow::Break(())
     }
@@ -406,6 +411,7 @@ impl Reader<'_, '_> {
         before.visited -= 1;
         self.note(Change::Precinct(pkt.index, before));
         self.cut_contributions = tile.contributions.len();
+        self.cut_warnings = self.w.len();
         // Find a tile-part with something left to read.
         loop {
             let end = self.s.parts[self.part].end;

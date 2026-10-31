@@ -268,6 +268,16 @@ impl Warnings {
         self.mode
     }
 
+    /// Warnings recorded so far.
+    pub(crate) fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// Drops the warnings recorded after the first `len`.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.list.truncate(len);
+    }
+
     pub(crate) fn into_vec(self) -> Vec<Warning> {
         self.list
     }
