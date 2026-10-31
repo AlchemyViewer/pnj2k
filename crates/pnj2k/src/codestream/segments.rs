@@ -1,0 +1,598 @@
+//! The marker segments that carry coding parameters (T.800 A.5 and A.6),
+//! parsed from their bodies: the bytes after the length field.
+
+use super::reader::Reader;
+use crate::{Error, Limits, limits};
+
+/// The order packets follow through a tile (T.800 Table A.16).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Progression {
+    /// Layer, resolution, component, position.
+    #[default]
+    Lrcp,
+    /// Resolution, layer, component, position.
+    Rlcp,
+    /// Resolution, position, component, layer.
+    Rpcl,
+    /// Position, component, resolution, layer.
+    Pcrl,
+    /// Component, position, resolution, layer.
+    Cprl,
+}
+
+impl Progression {
+    fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Lrcp,
+            1 => Self::Rlcp,
+            2 => Self::Rpcl,
+            3 => Self::Pcrl,
+            4 => Self::Cprl,
+            _ => return None,
+        })
+    }
+}
+
+/// One component as the SIZ marker segment describes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Component {
+    /// Bits a sample, 1 to 38.
+    pub precision: u8,
+    /// Whether samples are signed.
+    pub signed: bool,
+    /// Horizontal subsampling: one sample every `dx` reference grid points.
+    pub dx: u8,
+    /// Vertical subsampling.
+    pub dy: u8,
+}
+
+/// The SIZ marker segment: the image, its tiles and its components.
+#[derive(Clone, Debug)]
+pub(crate) struct Siz {
+    pub(crate) rsiz: u16,
+    pub(crate) x1: u32,
+    pub(crate) y1: u32,
+    pub(crate) x0: u32,
+    pub(crate) y0: u32,
+    pub(crate) tw: u32,
+    pub(crate) th: u32,
+    pub(crate) tx0: u32,
+    pub(crate) ty0: u32,
+    pub(crate) tiles_x: u32,
+    pub(crate) tiles_y: u32,
+    pub(crate) components: Vec<Component>,
+}
+
+impl Siz {
+    pub(crate) fn tiles(&self) -> u32 {
+        self.tiles_x * self.tiles_y
+    }
+
+    /// Tile `index`'s area on the reference grid (T.800 B.3).
+    pub(crate) fn tile_rect(&self, index: u32) -> Rect {
+        let p = index % self.tiles_x;
+        let q = index / self.tiles_x;
+        let x0 = u64::from(self.tx0) + u64::from(p) * u64::from(self.tw);
+        let y0 = u64::from(self.ty0) + u64::from(q) * u64::from(self.th);
+        let clamp = |v: u64, lo: u32, hi: u32| v.clamp(u64::from(lo), u64::from(hi)) as u32;
+        Rect {
+            x0: clamp(x0, self.x0, self.x1),
+            y0: clamp(y0, self.y0, self.y1),
+            x1: clamp(x0 + u64::from(self.tw), self.x0, self.x1),
+            y1: clamp(y0 + u64::from(self.th), self.y0, self.y1),
+        }
+    }
+}
+
+/// A rectangle on some grid, `x0..x1` by `y0..y1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Rect {
+    pub(crate) x0: u32,
+    pub(crate) y0: u32,
+    pub(crate) x1: u32,
+    pub(crate) y1: u32,
+}
+
+impl Rect {
+    pub(crate) fn width(&self) -> u32 {
+        self.x1.saturating_sub(self.x0)
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        self.y1.saturating_sub(self.y0)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    pub(crate) fn area(&self) -> u64 {
+        u64::from(self.width()) * u64::from(self.height())
+    }
+}
+
+pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<Siz, Error> {
+    let invalid = |what| Error::Invalid { what, offset };
+    let mut r = Reader::new(body);
+    let rsiz = r.u16().ok_or(invalid("SIZ length"))?;
+    let mut next = || r.u32().ok_or(invalid("SIZ length"));
+    let (x1, y1, x0, y0) = (next()?, next()?, next()?, next()?);
+    let (tw, th, tx0, ty0) = (next()?, next()?, next()?, next()?);
+    let count = r.u16().ok_or(invalid("SIZ length"))?;
+    if x1 <= x0 || y1 <= y0 {
+        return Err(invalid("SIZ image size"));
+    }
+    if tw == 0 || th == 0 || tx0 > x0 || ty0 > y0 {
+        return Err(invalid("SIZ tile grid"));
+    }
+    if u64::from(tx0) + u64::from(tw) <= u64::from(x0)
+        || u64::from(ty0) + u64::from(th) <= u64::from(y0)
+    {
+        return Err(invalid("SIZ tile grid"));
+    }
+    if count == 0 || count > 16384 {
+        return Err(invalid("SIZ component count"));
+    }
+    let (width, height) = (x1 - x0, y1 - y0);
+    limits::check("image width", width.into(), lim.max_width.into())?;
+    limits::check("image height", height.into(), lim.max_height.into())?;
+    limits::check(
+        "image area",
+        u64::from(width) * u64::from(height),
+        lim.max_area,
+    )?;
+    limits::check("component count", count.into(), lim.max_components.into())?;
+    let tiles_x = (u64::from(x1 - tx0)).div_ceil(u64::from(tw));
+    let tiles_y = (u64::from(y1 - ty0)).div_ceil(u64::from(th));
+    let tiles = tiles_x * tiles_y;
+    if tiles > 65535 {
+        return Err(invalid("SIZ tile count"));
+    }
+    limits::check("tile count", tiles, lim.max_tiles.into())?;
+    if r.remaining() < 3 * usize::from(count) {
+        return Err(invalid("SIZ length"));
+    }
+    let mut components = Vec::with_capacity(count.into());
+    for _ in 0..count {
+        let (s, dx, dy) = (
+            r.u8().unwrap_or(0),
+            r.u8().unwrap_or(0),
+            r.u8().unwrap_or(0),
+        );
+        let precision = (s & 0x7F) + 1;
+        if precision > 38 {
+            return Err(invalid("SIZ component precision"));
+        }
+        if dx == 0 || dy == 0 {
+            return Err(invalid("SIZ component subsampling"));
+        }
+        components.push(Component {
+            precision,
+            signed: s & 0x80 != 0,
+            dx,
+            dy,
+        });
+    }
+    Ok(Siz {
+        rsiz,
+        x1,
+        y1,
+        x0,
+        y0,
+        tw,
+        th,
+        tx0,
+        ty0,
+        tiles_x: tiles_x as u32,
+        tiles_y: tiles_y as u32,
+        components,
+    })
+}
+
+/// The per-component half of COD and COC (SPcod, SPcoc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodingStyle {
+    pub(crate) levels: u8,
+    /// Code-block width exponent.
+    pub(crate) xcb: u8,
+    /// Code-block height exponent.
+    pub(crate) ycb: u8,
+    pub(crate) block_style: u8,
+    pub(crate) reversible: bool,
+    /// Precinct size exponents a resolution, width in the low nibble.
+    pub(crate) precincts: [u8; 33],
+}
+
+/// Code-block style flags (T.800 Table A.19).
+pub(crate) mod block_style {
+    pub(crate) const BYPASS: u8 = 0x01;
+    pub(crate) const RESET: u8 = 0x02;
+    pub(crate) const TERMALL: u8 = 0x04;
+    pub(crate) const VCAUSAL: u8 = 0x08;
+    pub(crate) const SEGMARK: u8 = 0x20;
+}
+
+impl CodingStyle {
+    /// Precinct width and height exponents at resolution `r`.
+    pub(crate) fn precinct(&self, r: usize) -> (u8, u8) {
+        let p = self.precincts[r.min(32)];
+        (p & 15, p >> 4)
+    }
+}
+
+/// The COD marker segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cod {
+    pub(crate) sop: bool,
+    pub(crate) eph: bool,
+    pub(crate) progression: Progression,
+    pub(crate) layers: u16,
+    pub(crate) mct: bool,
+    pub(crate) style: CodingStyle,
+}
+
+fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<CodingStyle, Error> {
+    let invalid = |what| Error::Invalid { what, offset };
+    let short = invalid("coding style length");
+    let levels = r.u8().ok_or(short)?;
+    let xcb = r.u8().ok_or(short)?;
+    let ycb = r.u8().ok_or(short)?;
+    let block_style = r.u8().ok_or(short)?;
+    let transform = r.u8().ok_or(short)?;
+    if levels > 32 {
+        return Err(invalid("decomposition level count"));
+    }
+    if xcb > 8 || ycb > 8 || xcb + ycb > 8 {
+        return Err(invalid("code-block size"));
+    }
+    if block_style & 0x40 != 0 {
+        return Err(Error::Unsupported("HTJ2K (Part 15) code-blocks"));
+    }
+    if block_style & 0x80 != 0 {
+        return Err(Error::Unsupported("code-block style bit 7 (Part 15)"));
+    }
+    let reversible = match transform {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(Error::Unsupported(
+                "wavelet kernels other than 9/7 and 5/3 (Part 2)",
+            ));
+        }
+    };
+    let mut sizes = [0xFF; 33];
+    if precincts {
+        for (res, size) in sizes.iter_mut().enumerate().take(usize::from(levels) + 1) {
+            let p = r.u8().ok_or(short)?;
+            if res > 0 && (p & 15 == 0 || p >> 4 == 0) {
+                return Err(invalid("precinct size"));
+            }
+            *size = p;
+        }
+    }
+    Ok(CodingStyle {
+        levels,
+        xcb: xcb + 2,
+        ycb: ycb + 2,
+        block_style,
+        reversible,
+        precincts: sizes,
+    })
+}
+
+pub(crate) fn parse_cod(body: &[u8], offset: usize) -> Result<Cod, Error> {
+    let invalid = |what| Error::Invalid { what, offset };
+    let mut r = Reader::new(body);
+    let scod = r.u8().ok_or(invalid("COD length"))?;
+    let order = r.u8().ok_or(invalid("COD length"))?;
+    let layers = r.u16().ok_or(invalid("COD length"))?;
+    let mct = r.u8().ok_or(invalid("COD length"))?;
+    if scod & !0x07 != 0 {
+        return Err(Error::Unsupported("coding style options outside Part 1"));
+    }
+    let progression = Progression::from_u8(order).ok_or(invalid("progression order"))?;
+    if layers == 0 {
+        return Err(invalid("layer count"));
+    }
+    let mct = match mct {
+        0 => false,
+        1 => true,
+        2 => {
+            return Err(Error::Unsupported(
+                "array-based component transforms (Part 2)",
+            ));
+        }
+        _ => return Err(invalid("component transform")),
+    };
+    let style = parse_spcod(&mut r, scod & 1 != 0, offset)?;
+    Ok(Cod {
+        sop: scod & 2 != 0,
+        eph: scod & 4 != 0,
+        progression,
+        layers,
+        mct,
+        style,
+    })
+}
+
+pub(crate) fn parse_coc(
+    body: &[u8],
+    offset: usize,
+    components: usize,
+) -> Result<(u16, CodingStyle), Error> {
+    let invalid = |what| Error::Invalid { what, offset };
+    let mut r = Reader::new(body);
+    let c = r.component(components).ok_or(invalid("COC length"))?;
+    if usize::from(c) >= components {
+        return Err(invalid("COC component index"));
+    }
+    let scoc = r.u8().ok_or(invalid("COC length"))?;
+    if scoc & !1 != 0 {
+        return Err(Error::Unsupported("coding style options outside Part 1"));
+    }
+    Ok((c, parse_spcod(&mut r, scoc & 1 != 0, offset)?))
+}
+
+/// Quantisation as QCD or QCC gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Quant {
+    /// 0 none, 1 scalar derived, 2 scalar expounded.
+    pub(crate) style: u8,
+    pub(crate) guard_bits: u8,
+    /// Exponent and mantissa a subband, in the order of T.800 Table A.30.
+    pub(crate) steps: Vec<(u8, u16)>,
+}
+
+impl Quant {
+    /// The exponent and mantissa of subband `band`, counted as Table A.30
+    /// counts them (0 the lowest LL), where the tile-component has `levels`
+    /// decomposition levels and the subband lies at level `level`.
+    pub(crate) fn step(&self, band: usize, level: u8, levels: u8) -> Option<(i32, u16)> {
+        if self.style == 1 {
+            let (e, m) = self.steps[0];
+            let e = i32::from(e) - i32::from(levels) + i32::from(level);
+            Some((e, m))
+        } else {
+            self.steps.get(band).map(|&(e, m)| (i32::from(e), m))
+        }
+    }
+}
+
+fn parse_sqcd(r: &mut Reader<'_>, offset: usize) -> Result<Quant, Error> {
+    let invalid = |what| Error::Invalid { what, offset };
+    let s = r.u8().ok_or(invalid("quantisation length"))?;
+    let style = s & 0x1F;
+    let guard_bits = s >> 5;
+    let mut steps = Vec::new();
+    match style {
+        0 => {
+            for &b in r.rest().iter().take(97) {
+                steps.push((b >> 3, 0));
+            }
+        }
+        1 | 2 => {
+            let count = if style == 1 {
+                1
+            } else {
+                (r.remaining() / 2).min(97)
+            };
+            for _ in 0..count {
+                let v = r.u16().ok_or(invalid("quantisation length"))?;
+                steps.push(((v >> 11) as u8, v & 0x7FF));
+            }
+        }
+        _ => return Err(Error::Unsupported("quantisation styles outside Part 1")),
+    }
+    if steps.is_empty() {
+        return Err(invalid("quantisation length"));
+    }
+    Ok(Quant {
+        style,
+        guard_bits,
+        steps,
+    })
+}
+
+pub(crate) fn parse_qcd(body: &[u8], offset: usize) -> Result<Quant, Error> {
+    parse_sqcd(&mut Reader::new(body), offset)
+}
+
+pub(crate) fn parse_qcc(
+    body: &[u8],
+    offset: usize,
+    components: usize,
+) -> Result<(u16, Quant), Error> {
+    let invalid = |what| Error::Invalid { what, offset };
+    let mut r = Reader::new(body);
+    let c = r.component(components).ok_or(invalid("QCC length"))?;
+    if usize::from(c) >= components {
+        return Err(invalid("QCC component index"));
+    }
+    Ok((c, parse_sqcd(&mut r, offset)?))
+}
+
+/// The RGN marker segment: a component and its region-of-interest shift.
+pub(crate) fn parse_rgn(body: &[u8], offset: usize, components: usize) -> Result<(u16, u8), Error> {
+    let invalid = |what| Error::Invalid { what, offset };
+    let mut r = Reader::new(body);
+    let c = r.component(components).ok_or(invalid("RGN length"))?;
+    if usize::from(c) >= components {
+        return Err(invalid("RGN component index"));
+    }
+    let style = r.u8().ok_or(invalid("RGN length"))?;
+    if style != 0 {
+        return Err(Error::Unsupported(
+            "region-of-interest styles other than maxshift (Part 2)",
+        ));
+    }
+    let shift = r.u8().ok_or(invalid("RGN length"))?;
+    Ok((c, shift))
+}
+
+/// One progression of a POC marker segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Poc {
+    pub(crate) res_start: u8,
+    pub(crate) comp_start: u16,
+    pub(crate) layer_end: u16,
+    pub(crate) res_end: u8,
+    pub(crate) comp_end: u16,
+    pub(crate) progression: Progression,
+}
+
+pub(crate) fn parse_poc(body: &[u8], offset: usize, components: usize) -> Result<Vec<Poc>, Error> {
+    let invalid = |what| Error::Invalid { what, offset };
+    let wide = components >= 257;
+    let size = if wide { 9 } else { 7 };
+    if body.len() < size {
+        return Err(invalid("POC length"));
+    }
+    let mut r = Reader::new(body);
+    let mut pocs = Vec::with_capacity(body.len() / size);
+    while r.remaining() >= size {
+        let res_start = r.u8().unwrap_or(0);
+        let comp_start = r.component(components).unwrap_or(0);
+        let layer_end = r.u16().unwrap_or(0);
+        let res_end = r.u8().unwrap_or(0);
+        let mut comp_end = r.component(components).unwrap_or(0);
+        if comp_end == 0 && !wide {
+            comp_end = 256;
+        }
+        let order = r.u8().unwrap_or(0);
+        let progression = Progression::from_u8(order).ok_or(invalid("POC progression order"))?;
+        pocs.push(Poc {
+            res_start,
+            comp_start,
+            layer_end,
+            res_end,
+            comp_end,
+            progression,
+        });
+    }
+    Ok(pocs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn siz_body(width: u32, height: u32, components: &[(u8, u8, u8)]) -> Vec<u8> {
+        let mut b = vec![0, 0];
+        for v in [width, height, 0, 0, width, height, 0, 0] {
+            b.extend_from_slice(&v.to_be_bytes());
+        }
+        b.extend_from_slice(&(components.len() as u16).to_be_bytes());
+        for &(s, dx, dy) in components {
+            b.extend_from_slice(&[s, dx, dy]);
+        }
+        b
+    }
+
+    #[test]
+    fn siz_reads_the_image_and_its_components() {
+        let body = siz_body(640, 480, &[(7, 1, 1), (0x8B, 2, 2)]);
+        let siz = parse_siz(&body, 0, &Limits::default()).unwrap();
+        assert_eq!((siz.x1, siz.y1, siz.tiles()), (640, 480, 1));
+        assert_eq!(
+            siz.components[1],
+            Component {
+                precision: 12,
+                signed: true,
+                dx: 2,
+                dy: 2
+            }
+        );
+    }
+
+    #[test]
+    fn siz_checks_limits_before_allocating() {
+        let body = siz_body(5000, 10, &[(7, 1, 1)]);
+        let lim = Limits::default().max_width(4096);
+        assert!(matches!(
+            parse_siz(&body, 0, &lim),
+            Err(Error::LimitExceeded {
+                what: "image width",
+                ..
+            })
+        ));
+        let mut short = siz_body(16, 16, &[(7, 1, 1), (7, 1, 1)]);
+        short.truncate(short.len() - 1);
+        assert!(parse_siz(&short, 0, &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn siz_refuses_impossible_values() {
+        assert!(parse_siz(&siz_body(16, 16, &[(38, 1, 1)]), 0, &Limits::default()).is_err());
+        assert!(parse_siz(&siz_body(16, 16, &[(7, 0, 1)]), 0, &Limits::default()).is_err());
+        assert!(parse_siz(&siz_body(0, 16, &[(7, 1, 1)]), 0, &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn tile_rects_clip_to_the_image() {
+        let mut siz = parse_siz(&siz_body(100, 50, &[(7, 1, 1)]), 0, &Limits::default()).unwrap();
+        siz.tw = 64;
+        siz.th = 32;
+        siz.tiles_x = 2;
+        siz.tiles_y = 2;
+        let r = siz.tile_rect(3);
+        assert_eq!((r.x0, r.y0, r.x1, r.y1), (64, 32, 100, 50));
+    }
+
+    #[test]
+    fn cod_reads_coding_parameters() {
+        // SOP, EPH and precincts; RPCL; 3 layers; MCT; 2 levels, 32x16 blocks.
+        let body = [7, 2, 0, 3, 1, 2, 3, 2, 0x09, 1, 0x55, 0x66, 0x77];
+        let cod = parse_cod(&body, 0).unwrap();
+        assert!(cod.sop && cod.eph && cod.mct);
+        assert_eq!(cod.progression, Progression::Rpcl);
+        assert_eq!(cod.layers, 3);
+        assert_eq!((cod.style.xcb, cod.style.ycb), (5, 4));
+        assert!(cod.style.reversible);
+        assert_eq!(cod.style.precinct(2), (7, 7));
+        assert_eq!(cod.style.block_style, 9);
+    }
+
+    #[test]
+    fn cod_refuses_ht_blocks_and_part2_kernels() {
+        let ht = [0, 0, 0, 1, 0, 5, 4, 4, 0x40, 0];
+        assert_eq!(
+            parse_cod(&ht, 0),
+            Err(Error::Unsupported("HTJ2K (Part 15) code-blocks"))
+        );
+        let atk = [0, 0, 0, 1, 0, 5, 4, 4, 0, 2];
+        assert!(matches!(parse_cod(&atk, 0), Err(Error::Unsupported(_))));
+        let big = [0, 0, 0, 1, 0, 5, 5, 4, 0, 0];
+        assert!(matches!(parse_cod(&big, 0), Err(Error::Invalid { .. })));
+    }
+
+    #[test]
+    fn precinct_exponents_above_resolution_zero_are_nonzero() {
+        let body = [1, 0, 0, 1, 0, 1, 4, 4, 0, 0, 0x00, 0x10];
+        assert!(parse_cod(&body, 0).is_err());
+        let body = [1, 0, 0, 1, 0, 1, 4, 4, 0, 0, 0x00, 0x11];
+        assert_eq!(parse_cod(&body, 0).unwrap().style.precinct(0), (0, 0));
+    }
+
+    #[test]
+    fn derived_quantisation_steps_follow_the_level() {
+        let q = parse_qcd(&[0x41, 0x48, 0x10], 0).unwrap();
+        assert_eq!((q.style, q.guard_bits), (1, 2));
+        assert_eq!(q.step(0, 5, 5), Some((9, 0x010)));
+        assert_eq!(q.step(13, 1, 5), Some((5, 0x010)));
+        let none = parse_qcd(&[0x20, 9 << 3, 10 << 3], 0).unwrap();
+        assert_eq!(none.step(1, 1, 1), Some((10, 0)));
+        assert_eq!(none.step(2, 1, 1), None);
+    }
+
+    #[test]
+    fn poc_widens_its_component_fields_past_256_components() {
+        let body = [0, 1, 0, 2, 3, 0, 4];
+        let pocs = parse_poc(&body, 0, 3).unwrap();
+        assert_eq!(pocs[0].comp_end, 256);
+        assert_eq!(pocs[0].progression, Progression::Cprl);
+        let wide = [0, 0, 1, 0, 2, 3, 1, 0, 1];
+        let pocs = parse_poc(&wide, 0, 300).unwrap();
+        assert_eq!((pocs[0].comp_start, pocs[0].comp_end), (1, 256));
+    }
+}

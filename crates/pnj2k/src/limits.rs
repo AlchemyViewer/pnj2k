@@ -1,0 +1,111 @@
+//! The largest image a parse or decode accepts.
+
+use crate::Error;
+
+/// The largest image a parse or decode accepts, checked before anything is
+/// allocated for it.
+///
+/// The defaults take any image up to 65535 samples a side and a decode of
+/// up to 1 GiB; a caller that knows its images are small sets smaller
+/// limits, so that a hostile header cannot make it allocate much.
+///
+/// ```
+/// let limits = pnj2k::Limits::default()
+///     .max_width(4096)
+///     .max_height(4096)
+///     .max_components(5);
+/// # let _ = limits;
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Limits {
+    /// The widest image, in samples on the reference grid.
+    pub max_width: u32,
+    /// The tallest image, in samples on the reference grid.
+    pub max_height: u32,
+    /// The most samples on the reference grid, width times height.
+    pub max_area: u64,
+    /// The most components.
+    pub max_components: u16,
+    /// The most tiles.
+    pub max_tiles: u32,
+    /// The most code-blocks, and the most precincts, in one tile.
+    pub max_code_blocks: u64,
+    /// The most memory a decode may take for samples: the output and the
+    /// working planes together, in bytes.
+    pub max_decoded_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_width: 65535,
+            max_height: 65535,
+            max_area: 65535 * 65535,
+            max_components: 16384,
+            max_tiles: 65535,
+            max_code_blocks: 1 << 24,
+            max_decoded_bytes: 1 << 30,
+        }
+    }
+}
+
+impl Limits {
+    /// Sets [`max_width`](Self::max_width).
+    #[must_use]
+    pub fn max_width(mut self, value: u32) -> Self {
+        self.max_width = value;
+        self
+    }
+
+    /// Sets [`max_height`](Self::max_height).
+    #[must_use]
+    pub fn max_height(mut self, value: u32) -> Self {
+        self.max_height = value;
+        self
+    }
+
+    /// Sets [`max_area`](Self::max_area).
+    #[must_use]
+    pub fn max_area(mut self, value: u64) -> Self {
+        self.max_area = value;
+        self
+    }
+
+    /// Sets [`max_components`](Self::max_components).
+    #[must_use]
+    pub fn max_components(mut self, value: u16) -> Self {
+        self.max_components = value;
+        self
+    }
+
+    /// Sets [`max_tiles`](Self::max_tiles).
+    #[must_use]
+    pub fn max_tiles(mut self, value: u32) -> Self {
+        self.max_tiles = value;
+        self
+    }
+
+    /// Sets [`max_code_blocks`](Self::max_code_blocks).
+    #[must_use]
+    pub fn max_code_blocks(mut self, value: u64) -> Self {
+        self.max_code_blocks = value;
+        self
+    }
+
+    /// Sets [`max_decoded_bytes`](Self::max_decoded_bytes).
+    #[must_use]
+    pub fn max_decoded_bytes(mut self, value: u64) -> Self {
+        self.max_decoded_bytes = value;
+        self
+    }
+}
+
+/// Fails with [`Error::LimitExceeded`] when `value` is over `limit`.
+pub(crate) fn check(what: &'static str, value: u64, limit: u64) -> Result<(), Error> {
+    if value > limit {
+        Err(Error::LimitExceeded { what, value, limit })
+    } else {
+        Ok(())
+    }
+}

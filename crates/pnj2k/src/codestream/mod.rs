@@ -1,0 +1,873 @@
+//! The codestream syntax (T.800 Annex A) and JP2 files (Annex I).
+//!
+//! [`Codestream::parse`] reads the main header, any JP2 boxes around it,
+//! and every tile-part header it reaches, and records where each
+//! tile-part's packet data lies. It keeps offsets, never the bytes: each
+//! decode is handed the data again.
+//!
+//! Marker segments are read as Annex A defines them. Where the data departs
+//! from it, lenient mode works around what it can and records a
+//! [`Warning`]; strict mode fails instead:
+//!
+//! - Codes 0xFF30 to 0xFF3F carry no segment and are skipped, as A.1.3
+//!   requires, with no warning.
+//! - Any other code Part 1 does not assign is skipped by its length where
+//!   that lands exactly on a marker valid at that point, or on the end of
+//!   the data. Otherwise the decoder searches forward from it for the next
+//!   valid marker.
+//! - A tile-part whose length (Psot) runs past the data is read to the end,
+//!   as a truncated tile-part. One whose length lands neither on an SOT nor
+//!   on an EOC marker, or is zero before the last tile-part, ends at the
+//!   next SOT or EOC marker found by searching forward; packet data cannot
+//!   hold either.
+//! - A marker segment that runs past the end of its tile-part ends that
+//!   tile-part's header, and the tile-part has no packet data.
+//! - The data may end anywhere after the main header; bytes after EOC are
+//!   ignored.
+
+mod jp2;
+mod markers;
+mod probe;
+mod reader;
+mod segments;
+
+use std::ops::Range;
+
+pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette};
+pub use probe::{Info, probe};
+pub(crate) use segments::{Cod, CodingStyle, Poc, Quant, Rect, Siz, block_style};
+pub use segments::{Component, Progression};
+
+use crate::error::Warnings;
+use crate::{Error, Limits, Mode, Warning};
+use markers::*;
+use reader::{u16_at, u32_at};
+
+/// Coding parameters as a main header, or a tile's first tile-part header,
+/// gives them. Per-component entries are `None` where no COC, QCC or RGN
+/// names the component.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CodingParams {
+    pub(crate) cod: Option<Cod>,
+    pub(crate) coc: Vec<Option<CodingStyle>>,
+    pub(crate) qcd: Option<Quant>,
+    pub(crate) qcc: Vec<Option<Quant>>,
+    pub(crate) rgn: Vec<Option<u8>>,
+    pub(crate) poc: Vec<Poc>,
+}
+
+fn set_component<T>(list: &mut Vec<Option<T>>, components: usize, c: u16, value: T) {
+    if list.is_empty() {
+        list.resize_with(components, || None);
+    }
+    list[usize::from(c)] = Some(value);
+}
+
+/// A tile-part: where its packet data lies.
+#[derive(Clone, Debug)]
+pub(crate) struct TilePart {
+    pub(crate) data_start: usize,
+    /// Where the tile-part's length says it ends, which may lie past the
+    /// data parsed: a longer prefix of the same data holds more of it.
+    pub(crate) claimed_end: usize,
+    /// The packet headers PPM gives this tile-part, as ranges of the data.
+    pub(crate) ppm: Vec<Range<usize>>,
+}
+
+/// What a tile's tile-part headers say.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Tile {
+    pub(crate) params: CodingParams,
+    /// Its tile-parts, as indices into [`Codestream::tile_parts`], in the
+    /// order the codestream holds them.
+    pub(crate) parts: Vec<u32>,
+    /// PPT marker segments' packet headers, ordered by their index.
+    pub(crate) ppt: Vec<(u8, Range<usize>)>,
+}
+
+/// A comment (COM) marker segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Comment {
+    /// 0 for binary data, 1 for ISO/IEC 8859-15 text.
+    pub registration: u16,
+    /// The comment's bytes.
+    pub data: Vec<u8>,
+}
+
+impl Comment {
+    /// The comment as text, where it is registered as text and its bytes
+    /// are ASCII or UTF-8.
+    pub fn text(&self) -> Option<&str> {
+        if self.registration == 1 {
+            std::str::from_utf8(&self.data).ok()
+        } else {
+            None
+        }
+    }
+}
+
+/// A parsed codestream: its headers, and where its packet data lies.
+///
+/// It holds no reference to the data it was parsed from: every decode is
+/// handed the data again, the same bytes or a longer prefix of them, so
+/// that a buffer that grows as bytes arrive can be reallocated between
+/// decodes. One parse serves any number of decodes, on any thread.
+///
+/// ```
+/// # let bytes = pnj2k::doc_sample();
+/// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+/// assert_eq!(cs.info().width, 8);
+/// assert!(cs.warnings().is_empty());
+/// # Ok::<(), pnj2k::Error>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct Codestream {
+    pub(crate) siz: Siz,
+    pub(crate) main: CodingParams,
+    pub(crate) tiles: Vec<Option<Box<Tile>>>,
+    pub(crate) tile_parts: Vec<TilePart>,
+    pub(crate) mode: Mode,
+    pub(crate) limits: Limits,
+    warnings: Vec<Warning>,
+    comments: Vec<Comment>,
+    jp2: Option<Jp2Header>,
+    header_start: usize,
+    header_end: usize,
+    header_digest: u64,
+}
+
+impl Codestream {
+    /// Parses a raw codestream or a JP2 file, with the default [`Limits`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotJpeg2000`], [`Error::Truncated`] where the data ends
+    /// inside the main header, [`Error::Invalid`] and
+    /// [`Error::Unsupported`] for headers that cannot be decoded,
+    /// [`Error::LimitExceeded`], and in strict mode [`Error::Strict`].
+    pub fn parse(data: &[u8], mode: Mode) -> Result<Self, Error> {
+        Self::parse_with_limits(data, mode, Limits::default())
+    }
+
+    /// Parses a raw codestream or a JP2 file, refusing images larger than
+    /// `limits` allow before allocating anything for them.
+    ///
+    /// # Errors
+    ///
+    /// As [`parse`](Self::parse).
+    pub fn parse_with_limits(data: &[u8], mode: Mode, limits: Limits) -> Result<Self, Error> {
+        Parser::new(data, mode, limits)?.run()
+    }
+
+    /// A summary of the main header.
+    pub fn info(&self) -> Info {
+        let s = &self.siz;
+        let cod = self.main.cod.as_ref().map_or_else(default_cod, |c| *c);
+        let precision = s.components.iter().map(|c| c.precision).max().unwrap_or(0);
+        Info {
+            width: s.x1 - s.x0,
+            height: s.y1 - s.y0,
+            x_offset: s.x0,
+            y_offset: s.y0,
+            components: s.components.len() as u16,
+            precision,
+            signed: s.components.iter().any(|c| c.signed),
+            subsampled: s.components.iter().any(|c| c.dx != 1 || c.dy != 1),
+            tile_width: s.tw,
+            tile_height: s.th,
+            tiles: s.tiles(),
+            levels: cod.style.levels,
+            layers: cod.layers,
+            progression: cod.progression,
+            reversible: cod.style.reversible,
+            colour_transform: cod.mct,
+            code_block_width: 1 << cod.style.xcb,
+            code_block_height: 1 << cod.style.ycb,
+            profile: s.rsiz,
+            jp2: self.jp2.is_some(),
+        }
+    }
+
+    /// The components, as the SIZ marker segment describes them.
+    pub fn components(&self) -> &[Component] {
+        &self.siz.components
+    }
+
+    /// What the parse worked around.
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+
+    /// The comment marker segments, main header first.
+    pub fn comments(&self) -> &[Comment] {
+        &self.comments
+    }
+
+    /// The JP2 header, where the data is a JP2 file.
+    pub fn jp2_header(&self) -> Option<&Jp2Header> {
+        self.jp2.as_ref()
+    }
+
+    /// The mode the codestream was parsed in, which its decodes keep.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The limits the codestream was parsed with, which its decodes keep.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// The fewest decomposition levels any tile-component has: the most a
+    /// decode can discard.
+    pub fn min_levels(&self) -> u8 {
+        let mut levels = u8::MAX;
+        let mut take = |p: &CodingParams| {
+            if let Some(cod) = &p.cod {
+                levels = levels.min(cod.style.levels);
+            }
+            for s in p.coc.iter().flatten() {
+                levels = levels.min(s.levels);
+            }
+        };
+        take(&self.main);
+        for t in self.tiles.iter().flatten() {
+            take(&t.params);
+        }
+        if levels == u8::MAX { 0 } else { levels }
+    }
+
+    /// Checks that `data` is what the codestream was parsed from: its main
+    /// header is the same.
+    pub(crate) fn check_data(&self, data: &[u8]) -> Result<(), Error> {
+        let header = data
+            .get(self.header_start..self.header_end)
+            .ok_or(Error::DataMismatch)?;
+        if fnv1a(header) != self.header_digest {
+            return Err(Error::DataMismatch);
+        }
+        Ok(())
+    }
+}
+
+fn default_cod() -> Cod {
+    Cod {
+        sop: false,
+        eph: false,
+        progression: Progression::Lrcp,
+        layers: 1,
+        mct: false,
+        style: CodingStyle {
+            levels: 0,
+            xcb: 6,
+            ycb: 6,
+            block_style: 0,
+            reversible: true,
+            precincts: [0xFF; 33],
+        },
+    }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// The first position at or after `from`, before `end`, where a marker
+/// `accept` takes begins.
+fn search(data: &[u8], from: usize, end: usize, accept: impl Fn(u16) -> bool) -> Option<usize> {
+    let end = end.min(data.len());
+    let mut i = from;
+    while i + 1 < end {
+        if data[i] == 0xFF && accept(u16::from_be_bytes([0xFF, data[i + 1]])) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Skips the marker segment of an unexpected code at `pos`: by its length
+/// where that lands on a marker `valid` takes or on `end`, otherwise by
+/// searching forward for one.
+fn skip_unexpected(
+    data: &[u8],
+    pos: usize,
+    end: usize,
+    code: u16,
+    valid: fn(u16) -> bool,
+) -> usize {
+    if code >= 0xFF00
+        && let Some(len) = u16_at(data, pos + 2).filter(|_| pos + 4 <= end)
+    {
+        let next = pos + 2 + usize::from(len);
+        if len >= 2
+            && (next == end || u16_at(data, next).is_some_and(|c| next + 2 <= end && valid(c)))
+        {
+            return next;
+        }
+    }
+    search(data, pos + 1, end, valid).unwrap_or(end)
+}
+
+struct Parser<'a> {
+    data: &'a [u8],
+    start: usize,
+    end: usize,
+    limits: Limits,
+    w: Warnings,
+    jp2: Option<Jp2Header>,
+    comments: Vec<Comment>,
+    ppm: Vec<(u8, Range<usize>)>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(data: &'a [u8], mode: Mode, limits: Limits) -> Result<Self, Error> {
+        let (range, jp2) = if data.starts_with(jp2::SIGNATURE) {
+            let (range, header) = jp2::read(data)?;
+            (range, Some(header))
+        } else {
+            probe::start_of_codestream(data)?;
+            (0..data.len(), None)
+        };
+        Ok(Self {
+            data,
+            start: range.start,
+            end: range.end,
+            limits,
+            w: Warnings::new(mode),
+            jp2,
+            comments: Vec::new(),
+            ppm: Vec::new(),
+        })
+    }
+
+    fn code(&self, pos: usize) -> Option<u16> {
+        u16_at(self.data, pos).filter(|_| pos + 2 <= self.end)
+    }
+
+    fn run(mut self) -> Result<Codestream, Error> {
+        let data = self.data;
+        let end = self.end;
+        match self.code(self.start) {
+            Some(SOC) => {}
+            None => return Err(Error::Truncated),
+            Some(_) => return Err(Error::NotJpeg2000),
+        }
+        let mut pos = self.start + 2;
+        match self.code(pos) {
+            Some(SIZ) => {}
+            None => return Err(Error::Truncated),
+            Some(_) => {
+                return Err(Error::Invalid {
+                    what: "SIZ must follow SOC",
+                    offset: pos,
+                });
+            }
+        }
+        let (body, next) = self.main_segment(pos)?;
+        let siz = segments::parse_siz(body, pos, &self.limits)?;
+        pos = next;
+        let n = siz.components.len();
+        let mut main = CodingParams::default();
+
+        // The main header, up to the first SOT.
+        let header_end = loop {
+            let Some(code) = self.code(pos) else {
+                // The data ends between marker segments: the main header
+                // may be whole, with nothing after it.
+                if pos + 2 > end && pos <= end && main.cod.is_some() && main.qcd.is_some() {
+                    break pos;
+                }
+                return Err(Error::Truncated);
+            };
+            if code == SOT || code == EOC {
+                break pos;
+            }
+            if is_lengthless(code) {
+                pos += 2;
+                continue;
+            }
+            if is_main_header_segment(code) {
+                let (body, next) = self.main_segment(pos)?;
+                self.main_header_segment(code, body, pos, n, &mut main)?;
+                pos = next;
+                continue;
+            }
+            if is_part1(code) {
+                self.w
+                    .push(Warning::MisplacedMarker { code, offset: pos })?;
+            } else {
+                self.w.push(Warning::UnknownMarker {
+                    code,
+                    offset: pos,
+                    defined_by: defined_by(code),
+                })?;
+            }
+            pos = skip_unexpected(data, pos, end, code, valid_in_main_header);
+        };
+        if main.cod.is_none() {
+            return Err(Error::Invalid {
+                what: "main header without COD",
+                offset: self.start,
+            });
+        }
+        if main.qcd.is_none() {
+            return Err(Error::Invalid {
+                what: "main header without QCD",
+                offset: self.start,
+            });
+        }
+
+        let mut tiles: Vec<Option<Box<Tile>>> = Vec::new();
+        tiles.resize_with(siz.tiles() as usize, || None);
+        let mut tile_parts = Vec::new();
+        let mut eoc = false;
+        while pos + 2 <= end {
+            match self.code(pos) {
+                Some(EOC) => {
+                    eoc = true;
+                    if pos + 2 < end {
+                        self.w.push(Warning::TrailingData { offset: pos + 2 })?;
+                    }
+                    break;
+                }
+                Some(SOT) => {
+                    pos = self.tile_part(pos, &siz, &mut tiles, &mut tile_parts)?;
+                }
+                _ => {
+                    let code = u16_at(data, pos).unwrap_or(0);
+                    self.w.push(Warning::UnknownMarker {
+                        code,
+                        offset: pos,
+                        defined_by: defined_by(code),
+                    })?;
+                    pos = search(data, pos + 1, end, |c| c == SOT || c == EOC).unwrap_or(end);
+                }
+            }
+        }
+        if !eoc {
+            self.w.push(Warning::Truncated)?;
+        }
+
+        if !self.ppm.is_empty() {
+            if tiles.iter().flatten().any(|t| !t.ppt.is_empty()) {
+                return Err(Error::Invalid {
+                    what: "PPM and PPT together",
+                    offset: self.start,
+                });
+            }
+            self.ppm.sort_by_key(|p| p.0);
+            let mut cursor = Chunks::new(data, &self.ppm);
+            for tp in &mut tile_parts {
+                match cursor.u32() {
+                    Some(n) => tp.ppm = cursor.take(n as usize),
+                    None => break,
+                }
+            }
+        }
+        for t in tiles.iter_mut().flatten() {
+            t.ppt.sort_by_key(|p| p.0);
+        }
+
+        Ok(Codestream {
+            siz,
+            main,
+            tiles,
+            tile_parts,
+            mode: self.w.mode(),
+            limits: self.limits,
+            comments: self.comments,
+            jp2: self.jp2,
+            header_start: self.start,
+            header_end,
+            header_digest: fnv1a(&data[self.start..header_end]),
+            warnings: self.w.into_vec(),
+        })
+    }
+
+    /// The body of the main header's marker segment at `pos`, and where
+    /// the next marker starts. The main header must be whole.
+    ///
+    /// A length that ends neither on a marker nor at the end of the data
+    /// is wrong: the segment is taken to run to the next marker valid in a
+    /// main header, found by searching forward.
+    fn main_segment(&mut self, pos: usize) -> Result<(&'a [u8], usize), Error> {
+        let len = u16_at(self.data, pos + 2)
+            .filter(|_| pos + 4 <= self.end)
+            .ok_or(Error::Truncated)?;
+        if len < 2 {
+            return Err(Error::Invalid {
+                what: "marker segment length",
+                offset: pos,
+            });
+        }
+        let mut next = pos + 2 + usize::from(len);
+        if next > self.end || !self.lands_in_main_header(next) {
+            let found = search(self.data, pos + 4, self.end, valid_in_main_header);
+            match found {
+                // The length was right, and the damage lies after it.
+                Some(f) if f == next => {}
+                Some(f) => {
+                    let code = u16_at(self.data, pos).unwrap_or(0);
+                    self.w
+                        .push(Warning::BadSegmentLength { code, offset: pos })?;
+                    next = f;
+                }
+                None if next > self.end => return Err(Error::Truncated),
+                None => {}
+            }
+        }
+        Ok((&self.data[pos + 4..next], next))
+    }
+
+    /// Whether a main header segment ending at `at` plausibly ends there:
+    /// at the end of the data, or on a marker that may follow it, whose own
+    /// length (for a marker segment Part 1 defines) ends on a marker in
+    /// turn. Packet data can hold byte pairs that look like main header
+    /// markers, but rarely two in a row a segment apart.
+    fn lands_in_main_header(&self, at: usize) -> bool {
+        let (data, end) = (self.data, self.end);
+        let Some(code) = u16_at(data, at).filter(|_| at + 2 <= end) else {
+            return true;
+        };
+        if code < 0xFF30 {
+            return false;
+        }
+        if code == SOT {
+            return u16_at(data, at + 2)
+                .filter(|_| at + 4 <= end)
+                .is_none_or(|l| l == 10);
+        }
+        if code == EOC || is_lengthless(code) {
+            return true;
+        }
+        if is_part1(code) && !is_main_header_segment(code) {
+            return false;
+        }
+        let Some(len) = u16_at(data, at + 2).filter(|_| at + 4 <= end) else {
+            return true;
+        };
+        let after = at + 2 + usize::from(len);
+        len >= 2
+            && after <= end
+            && (after + 2 > end || u16_at(data, after).is_some_and(|c| c >= 0xFF30))
+    }
+
+    fn main_header_segment(
+        &mut self,
+        code: u16,
+        body: &[u8],
+        pos: usize,
+        n: usize,
+        main: &mut CodingParams,
+    ) -> Result<(), Error> {
+        match code {
+            COD => main.cod = Some(segments::parse_cod(body, pos)?),
+            COC => {
+                let (c, s) = segments::parse_coc(body, pos, n)?;
+                set_component(&mut main.coc, n, c, s);
+            }
+            QCD => main.qcd = Some(segments::parse_qcd(body, pos)?),
+            QCC => {
+                let (c, q) = segments::parse_qcc(body, pos, n)?;
+                set_component(&mut main.qcc, n, c, q);
+            }
+            RGN => {
+                let (c, s) = segments::parse_rgn(body, pos, n)?;
+                set_component(&mut main.rgn, n, c, s);
+            }
+            POC => main.poc.extend(segments::parse_poc(body, pos, n)?),
+            PPM => {
+                let (&z, _) = body.split_first().ok_or(Error::Invalid {
+                    what: "PPM length",
+                    offset: pos,
+                })?;
+                self.ppm.push((z, pos + 5..pos + 4 + body.len()));
+            }
+            COM => self.comment(body),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn comment(&mut self, body: &[u8]) {
+        if body.len() >= 2 {
+            self.comments.push(Comment {
+                registration: u16::from_be_bytes([body[0], body[1]]),
+                data: body[2..].to_vec(),
+            });
+        }
+    }
+
+    /// Reads the tile-part whose SOT marker is at `sot`, and gives where the
+    /// next marker after it starts.
+    fn tile_part(
+        &mut self,
+        sot: usize,
+        siz: &Siz,
+        tiles: &mut [Option<Box<Tile>>],
+        tile_parts: &mut Vec<TilePart>,
+    ) -> Result<usize, Error> {
+        let data = self.data;
+        let end = self.end;
+        if sot + 12 > end {
+            self.w.push(Warning::Truncated)?;
+            return Ok(end);
+        }
+        if u16_at(data, sot + 2) != Some(10) {
+            self.w.push(Warning::SegmentOverrun {
+                code: SOT,
+                offset: sot,
+            })?;
+            return Ok(search(data, sot + 2, end, |c| c == SOT || c == EOC).unwrap_or(end));
+        }
+        let isot = u32::from(u16_at(data, sot + 4).unwrap_or(0));
+        let psot = u32_at(data, sot + 6).unwrap_or(0) as usize;
+        let claimed = (psot != 0).then(|| sot.saturating_add(psot));
+        let known = isot < siz.tiles();
+        if !known {
+            self.w.push(Warning::BadTileIndex { offset: sot })?;
+        }
+        let first = known && tiles[isot as usize].is_none();
+        let n = siz.components.len();
+        let limit = claimed
+            .filter(|&e| e >= sot + 14)
+            .map_or(end, |e| e.min(end));
+
+        // The tile-part header, up to SOD.
+        let mut pos = sot + 12;
+        let mut taken = if known {
+            tiles[isot as usize].take()
+        } else {
+            None
+        };
+        let tile = taken.get_or_insert_with(Box::default);
+        let mut sod = None;
+        loop {
+            if pos + 2 > limit {
+                if limit == end {
+                    self.w.push(Warning::Truncated)?;
+                } else {
+                    self.w.push(Warning::LengthMismatch { offset: sot })?;
+                }
+                break;
+            }
+            let code = u16_at(data, pos).unwrap_or(0);
+            if code == SOD {
+                sod = Some(pos + 2);
+                break;
+            }
+            if is_lengthless(code) {
+                pos += 2;
+                continue;
+            }
+            if code == SOT || code == EOC {
+                self.w
+                    .push(Warning::MisplacedMarker { code, offset: pos })?;
+                break;
+            }
+            if is_tile_part_segment(code) {
+                let len = u16_at(data, pos + 2)
+                    .filter(|_| pos + 4 <= limit)
+                    .map(usize::from);
+                let next = len.map(|l| pos + 2 + l);
+                match (len, next) {
+                    (Some(l), _) if l < 2 => {
+                        return Err(Error::Invalid {
+                            what: "marker segment length",
+                            offset: pos,
+                        });
+                    }
+                    (Some(_), Some(next)) if next <= limit => {
+                        if known {
+                            let body = &data[pos + 4..next];
+                            self.tile_part_segment(code, body, pos, n, tile, first)?;
+                        }
+                        pos = next;
+                        continue;
+                    }
+                    _ => {
+                        if next.is_none_or(|e| e > end) && limit == end {
+                            self.w.push(Warning::Truncated)?;
+                        } else {
+                            self.w.push(Warning::SegmentOverrun { code, offset: pos })?;
+                        }
+                        break;
+                    }
+                }
+            }
+            if is_part1(code) {
+                self.w
+                    .push(Warning::MisplacedMarker { code, offset: pos })?;
+            } else {
+                self.w.push(Warning::UnknownMarker {
+                    code,
+                    offset: pos,
+                    defined_by: defined_by(code),
+                })?;
+            }
+            pos = skip_unexpected(data, pos, limit, code, valid_in_tile_part_header);
+        }
+
+        let from = sod.unwrap_or(pos);
+        let (data_end, claimed_end, next) = self.tile_part_end(sot, from, claimed)?;
+        if known {
+            if let Some(start) = sod {
+                tile.parts.push(tile_parts.len() as u32);
+                tile_parts.push(TilePart {
+                    data_start: start.min(data_end),
+                    claimed_end,
+                    ppm: Vec::new(),
+                });
+            }
+            tiles[isot as usize] = taken;
+        }
+        Ok(next)
+    }
+
+    /// Where a tile-part's packet data ends within the data, where its
+    /// length says it ends, and where the next marker starts.
+    fn tile_part_end(
+        &mut self,
+        sot: usize,
+        from: usize,
+        claimed: Option<usize>,
+    ) -> Result<(usize, usize, usize), Error> {
+        let data = self.data;
+        let end = self.end;
+        let lands = |e: usize| e + 2 > end || matches!(self.code(e), Some(SOT | EOC));
+        match claimed {
+            Some(e) if e >= from && e <= end && lands(e) => return Ok((e, e, e)),
+            _ => {}
+        }
+        let found = search(data, from, end, |c| c == SOT || c == EOC);
+        match (claimed, found) {
+            (Some(e), None) if e > end => {
+                self.w.push(Warning::LengthPastEnd { offset: sot })?;
+                Ok((end, e, end))
+            }
+            (None, Some(f)) if self.code(f) == Some(EOC) => Ok((f, f, f)),
+            (None, None) => Ok((end, end, end)),
+            (_, found) => {
+                self.w.push(Warning::LengthMismatch { offset: sot })?;
+                let f = found.unwrap_or(end);
+                Ok((f, f, f))
+            }
+        }
+    }
+
+    fn tile_part_segment(
+        &mut self,
+        code: u16,
+        body: &[u8],
+        pos: usize,
+        n: usize,
+        tile: &mut Tile,
+        first: bool,
+    ) -> Result<(), Error> {
+        let p = &mut tile.params;
+        match code {
+            COD | COC | QCD | QCC | RGN if !first => {
+                self.w
+                    .push(Warning::MisplacedMarker { code, offset: pos })?;
+            }
+            COD => p.cod = Some(segments::parse_cod(body, pos)?),
+            COC => {
+                let (c, s) = segments::parse_coc(body, pos, n)?;
+                set_component(&mut p.coc, n, c, s);
+            }
+            QCD => p.qcd = Some(segments::parse_qcd(body, pos)?),
+            QCC => {
+                let (c, q) = segments::parse_qcc(body, pos, n)?;
+                set_component(&mut p.qcc, n, c, q);
+            }
+            RGN => {
+                let (c, s) = segments::parse_rgn(body, pos, n)?;
+                set_component(&mut p.rgn, n, c, s);
+            }
+            POC => p.poc.extend(segments::parse_poc(body, pos, n)?),
+            PPT => {
+                let (&z, _) = body.split_first().ok_or(Error::Invalid {
+                    what: "PPT length",
+                    offset: pos,
+                })?;
+                tile.ppt.push((z, pos + 5..pos + 4 + body.len()));
+            }
+            COM => self.comment(body),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Reads across a list of ranges of the data as one run of bytes.
+struct Chunks<'a> {
+    data: &'a [u8],
+    ranges: Vec<Range<usize>>,
+    index: usize,
+    pos: usize,
+}
+
+impl<'a> Chunks<'a> {
+    fn new(data: &'a [u8], ranges: &[(u8, Range<usize>)]) -> Self {
+        let ranges: Vec<_> = ranges.iter().map(|r| r.1.clone()).collect();
+        let pos = ranges.first().map_or(0, |r| r.start);
+        Self {
+            data,
+            ranges,
+            index: 0,
+            pos,
+        }
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        loop {
+            let r = self.ranges.get(self.index)?;
+            if self.pos < r.end {
+                let b = self.data[self.pos];
+                self.pos += 1;
+                return Some(b);
+            }
+            self.index += 1;
+            self.pos = self.ranges.get(self.index).map_or(0, |r| r.start);
+        }
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..4 {
+            v = v << 8 | u32::from(self.byte()?);
+        }
+        Some(v)
+    }
+
+    /// The next `n` bytes, or as many as remain, as ranges of the data.
+    fn take(&mut self, mut n: usize) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        while n > 0 {
+            let Some(r) = self.ranges.get(self.index) else {
+                break;
+            };
+            let avail = r.end - self.pos;
+            if avail == 0 {
+                self.index += 1;
+                self.pos = self.ranges.get(self.index).map_or(0, |r| r.start);
+                continue;
+            }
+            let k = avail.min(n);
+            out.push(self.pos..self.pos + k);
+            self.pos += k;
+            n -= k;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests;

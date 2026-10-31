@@ -14,5 +14,11 @@ categories = ["multimedia::images", "multimedia::encoding"]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

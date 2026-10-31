@@ -1,0 +1,403 @@
+use super::*;
+use crate::doc_sample;
+
+/// Appends a marker segment with its length.
+fn seg(out: &mut Vec<u8>, code: u16, body: &[u8]) {
+    out.extend_from_slice(&code.to_be_bytes());
+    out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+fn siz(width: u32, height: u32, tile: u32, components: u16) -> Vec<u8> {
+    let mut b = vec![0, 0];
+    for v in [width, height, 0, 0, tile, tile, 0, 0] {
+        b.extend_from_slice(&v.to_be_bytes());
+    }
+    b.extend_from_slice(&components.to_be_bytes());
+    for _ in 0..components {
+        b.extend_from_slice(&[7, 1, 1]);
+    }
+    b
+}
+
+const COD: [u8; 10] = [0, 0, 0, 1, 0, 1, 4, 4, 0, 1];
+const QCD: [u8; 5] = [0x20, 8 << 3, 9 << 3, 9 << 3, 10 << 3];
+
+/// A main header for an image of `tiles` x 1 tiles of 8x8.
+fn main_header(tiles: u32) -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8 * tiles, 8, 8, 1));
+    seg(&mut b, markers::COD, &COD);
+    seg(&mut b, markers::QCD, &QCD);
+    b
+}
+
+/// A tile-part of `tile` holding `header` segments and `payload`, with
+/// its length set to `psot` or, where that is `None`, to its true length.
+fn tile_part(tile: u16, header: &[u8], payload: &[u8], psot: Option<u32>) -> Vec<u8> {
+    let len = 12 + header.len() + 2 + payload.len();
+    let psot = psot.unwrap_or(len as u32);
+    let mut b = vec![0xFF, 0x90, 0, 10];
+    b.extend_from_slice(&tile.to_be_bytes());
+    b.extend_from_slice(&psot.to_be_bytes());
+    b.extend_from_slice(&[0, 1]);
+    b.extend_from_slice(header);
+    b.extend_from_slice(&[0xFF, 0x93]);
+    b.extend_from_slice(payload);
+    b
+}
+
+fn eoc(mut b: Vec<u8>) -> Vec<u8> {
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+fn lenient(data: &[u8]) -> Codestream {
+    Codestream::parse(data, Mode::Lenient).unwrap()
+}
+
+#[test]
+fn the_doc_sample_parses_cleanly() {
+    let cs = lenient(&doc_sample());
+    assert!(cs.warnings().is_empty());
+    assert_eq!(cs.tile_parts.len(), 1);
+    let tp = &cs.tile_parts[0];
+    assert_eq!(tp.claimed_end - tp.data_start, 2);
+    let info = cs.info();
+    assert_eq!(
+        (info.width, info.height, info.levels, info.layers),
+        (8, 8, 1, 1)
+    );
+    assert_eq!(probe(&doc_sample()).unwrap(), info);
+    assert!(Codestream::parse(&doc_sample(), Mode::Strict).is_ok());
+}
+
+#[test]
+fn not_a_codestream_and_short_data_differ() {
+    assert_eq!(probe(b"GIF89a").unwrap_err(), Error::NotJpeg2000);
+    assert_eq!(probe(b"").unwrap_err(), Error::Truncated);
+    assert_eq!(probe(&[0xFF]).unwrap_err(), Error::Truncated);
+    assert_eq!(probe(&jp2::SIGNATURE[..5]).unwrap_err(), Error::Truncated);
+    let s = doc_sample();
+    for cut in 0..60 {
+        assert_eq!(
+            Codestream::parse(&s[..cut], Mode::Lenient).unwrap_err(),
+            Error::Truncated,
+            "cut at {cut}"
+        );
+    }
+}
+
+#[test]
+fn every_prefix_past_the_main_header_parses() {
+    let s = doc_sample();
+    let header = s.len() - 18;
+    for cut in header..s.len() {
+        let cs = lenient(&s[..cut]);
+        let w = cs.warnings();
+        assert!(w.contains(&Warning::Truncated), "cut at {cut}: {w:?}");
+        assert!(
+            w.iter()
+                .all(|w| matches!(w, Warning::Truncated | Warning::LengthPastEnd { .. })),
+            "cut at {cut}: {w:?}"
+        );
+        assert!(Codestream::parse(&s[..cut], Mode::Strict).is_err());
+    }
+}
+
+#[test]
+fn ff3x_markers_are_skipped_silently() {
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+    b.extend_from_slice(&[0xFF, 0x30]);
+    seg(&mut b, markers::COD, &COD);
+    b.extend_from_slice(&[0xFF, 0x3F]);
+    seg(&mut b, markers::QCD, &QCD);
+    let mut header = vec![0xFF, 0x35];
+    seg(&mut header, COM, &[0, 1, b'h', b'i']);
+    b.extend(tile_part(0, &header, &[0, 0], None));
+    let b = eoc(b);
+    let cs = Codestream::parse(&b, Mode::Strict).unwrap();
+    assert_eq!(cs.comments()[0].text(), Some("hi"));
+    assert_eq!(probe(&b).unwrap().width, 8);
+}
+
+#[test]
+fn unknown_segments_are_skipped_by_length_where_it_lands() {
+    let mut b = main_header(1);
+    seg(&mut b, 0xFF74, &[1, 2, 3, 4, 5]);
+    let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+    let cs = lenient(&b);
+    let Warning::UnknownMarker {
+        code, defined_by, ..
+    } = cs.warnings()[0]
+    else {
+        panic!("{:?}", cs.warnings());
+    };
+    assert_eq!((code, defined_by), (0xFF74, Some("Part 2")));
+    assert_eq!(cs.tile_parts.len(), 1);
+    assert!(matches!(
+        Codestream::parse(&b, Mode::Strict),
+        Err(Error::Strict(Warning::UnknownMarker { code: 0xFF74, .. }))
+    ));
+}
+
+#[test]
+fn an_unknown_segment_with_a_wrong_length_is_searched_past() {
+    let mut b = main_header(1);
+    // Claims 0x40 bytes but holds 3; the next marker is QCD again.
+    b.extend_from_slice(&[0xFF, 0x80, 0x00, 0x40, 9, 9, 9]);
+    seg(&mut b, markers::QCD, &QCD);
+    let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+    let cs = lenient(&b);
+    assert_eq!(cs.warnings().len(), 1);
+    assert_eq!(cs.tile_parts.len(), 1);
+}
+
+#[test]
+fn a_length_past_the_data_reads_to_the_end() {
+    let b = [main_header(1), tile_part(0, &[], &[1, 2, 3, 4], Some(1000))].concat();
+    let cs = lenient(&b);
+    assert!(cs.warnings().contains(&Warning::LengthPastEnd {
+        offset: main_header(1).len()
+    }));
+    assert!(cs.warnings().contains(&Warning::Truncated));
+    let tp = &cs.tile_parts[0];
+    assert_eq!(
+        (tp.data_start, tp.claimed_end),
+        (b.len() - 4, main_header(1).len() + 1000)
+    );
+}
+
+#[test]
+fn a_length_that_misses_the_next_marker_is_searched_past() {
+    let first = tile_part(0, &[], &[1, 2, 3, 4, 5, 6], Some(17));
+    let second = tile_part(1, &[], &[7, 8], None);
+    let b = eoc([main_header(2), first, second].concat());
+    let cs = lenient(&b);
+    assert_eq!(cs.tile_parts.len(), 2);
+    assert_eq!(
+        cs.tile_parts[0].claimed_end - cs.tile_parts[0].data_start,
+        6
+    );
+    assert_eq!(cs.tiles[1].as_ref().unwrap().parts, [1]);
+    assert!(matches!(cs.warnings(), [Warning::LengthMismatch { .. }]));
+}
+
+#[test]
+fn zero_lengths_run_to_the_next_tile_part_or_eoc() {
+    let first = tile_part(0, &[], &[1, 2, 3], Some(0));
+    let last = tile_part(1, &[], &[4], Some(0));
+    let b = eoc([main_header(2), first, last].concat());
+    let cs = lenient(&b);
+    assert_eq!(cs.tile_parts.len(), 2);
+    assert_eq!(
+        cs.tile_parts[1].claimed_end - cs.tile_parts[1].data_start,
+        1
+    );
+    // Only the first, which is not the last tile-part, is reported.
+    assert!(matches!(cs.warnings(), [Warning::LengthMismatch { .. }]));
+}
+
+#[test]
+fn bytes_after_eoc_are_ignored() {
+    let mut b = doc_sample();
+    b.extend_from_slice(b"heap");
+    let cs = lenient(&b);
+    assert_eq!(
+        cs.warnings(),
+        [Warning::TrailingData {
+            offset: b.len() - 4
+        }]
+    );
+}
+
+#[test]
+fn tile_part_headers_override_and_misplaced_ones_are_ignored() {
+    let mut cod = COD;
+    cod[5] = 0; // no levels
+    let mut header = Vec::new();
+    seg(&mut header, markers::COD, &cod);
+    seg(&mut header, markers::QCD, &[0x20, 8 << 3]);
+    let mut late = Vec::new();
+    seg(&mut late, markers::COD, &COD);
+    let b = eoc([
+        main_header(1),
+        tile_part(0, &header, &[0], None),
+        tile_part(0, &late, &[0], None),
+    ]
+    .concat());
+    let cs = lenient(&b);
+    let t = cs.tiles[0].as_ref().unwrap();
+    assert_eq!(t.params.cod.unwrap().style.levels, 0);
+    assert_eq!(t.parts, [0, 1]);
+    assert!(matches!(
+        cs.warnings(),
+        [Warning::MisplacedMarker { code: 0xFF52, .. }]
+    ));
+    assert_eq!(cs.min_levels(), 0);
+}
+
+#[test]
+fn a_tile_index_past_the_grid_is_skipped() {
+    let b = eoc([
+        main_header(1),
+        tile_part(5, &[], &[0], None),
+        tile_part(0, &[], &[0], None),
+    ]
+    .concat());
+    let cs = lenient(&b);
+    assert_eq!(cs.tile_parts.len(), 1);
+    assert!(matches!(cs.warnings(), [Warning::BadTileIndex { .. }]));
+}
+
+#[test]
+fn a_segment_overrunning_its_tile_part_ends_the_header() {
+    let mut header = Vec::new();
+    header.extend_from_slice(&[0xFF, 0x64, 0x01, 0x00, 0, 1]);
+    let tp = tile_part(0, &header, &[], Some(20));
+    let b = eoc([main_header(1), tp].concat());
+    let cs = lenient(&b);
+    assert!(cs.tile_parts.is_empty());
+    assert!(!cs.warnings().is_empty());
+}
+
+#[test]
+fn ppm_headers_are_split_among_tile_parts() {
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(16, 8, 8, 1));
+    seg(&mut b, markers::COD, &COD);
+    seg(&mut b, markers::QCD, &QCD);
+    // Two PPM segments, out of order, the second chunk spanning both.
+    seg(&mut b, PPM, &[1, 0xCC]);
+    seg(&mut b, PPM, &[0, 0, 0, 0, 2, 0xAA, 0xBB, 0, 0, 0, 2, 0xBB]);
+    let b = eoc([
+        b,
+        tile_part(0, &[], &[1], None),
+        tile_part(1, &[], &[2], None),
+    ]
+    .concat());
+    let cs = lenient(&b);
+    let bytes =
+        |tp: &TilePart| -> Vec<u8> { tp.ppm.iter().flat_map(|r| b[r.clone()].to_vec()).collect() };
+    assert_eq!(bytes(&cs.tile_parts[0]), [0xAA, 0xBB]);
+    assert_eq!(bytes(&cs.tile_parts[1]), [0xBB, 0xCC]);
+    assert_eq!(cs.tile_parts[1].ppm.len(), 2);
+}
+
+#[test]
+fn ppt_segments_are_ordered_by_index() {
+    let mut header = Vec::new();
+    seg(&mut header, PPT, &[1, 0x22]);
+    seg(&mut header, PPT, &[0, 0x11]);
+    let b = eoc([main_header(1), tile_part(0, &header, &[0], None)].concat());
+    let cs = lenient(&b);
+    let t = cs.tiles[0].as_ref().unwrap();
+    let order: Vec<u8> = t.ppt.iter().map(|(_, r)| b[r.start]).collect();
+    assert_eq!(order, [0x11, 0x22]);
+}
+
+#[test]
+fn a_jp2_file_parses_its_codestream() {
+    let cs = doc_sample();
+    let mut f = jp2::SIGNATURE.to_vec();
+    let mut ihdr = vec![0, 0, 0, 0x16];
+    ihdr.extend_from_slice(b"ihdr");
+    ihdr.extend_from_slice(&[0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0]);
+    let mut jp2h = (((ihdr.len() + 8) as u32).to_be_bytes()).to_vec();
+    jp2h.extend_from_slice(b"jp2h");
+    jp2h.extend(ihdr);
+    f.extend(jp2h);
+    f.extend_from_slice(&((cs.len() + 8) as u32).to_be_bytes());
+    f.extend_from_slice(b"jp2c");
+    f.extend_from_slice(&cs);
+    let parsed = lenient(&f);
+    assert!(parsed.warnings().is_empty());
+    assert_eq!(parsed.jp2_header().unwrap().components, 1);
+    assert!(probe(&f).unwrap().jp2);
+    parsed.check_data(&f).unwrap();
+    assert_eq!(parsed.check_data(&cs), Err(Error::DataMismatch));
+}
+
+#[test]
+fn limits_refuse_large_images() {
+    let lim = Limits::default().max_area(63);
+    assert!(matches!(
+        Codestream::parse_with_limits(&doc_sample(), Mode::Lenient, lim),
+        Err(Error::LimitExceeded {
+            what: "image area",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_missing_cod_is_refused() {
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+    seg(&mut b, markers::QCD, &QCD);
+    let b = eoc([b, tile_part(0, &[], &[0], None)].concat());
+    assert!(matches!(
+        lenient_err(&b),
+        Error::Invalid {
+            what: "main header without COD",
+            ..
+        }
+    ));
+    assert!(matches!(probe(&b), Err(Error::Invalid { .. })));
+}
+
+fn lenient_err(data: &[u8]) -> Error {
+    Codestream::parse(data, Mode::Lenient).unwrap_err()
+}
+
+proptest::proptest! {
+    #[test]
+    fn parse_never_panics(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..300)) {
+        let _ = Codestream::parse(&bytes, Mode::Lenient);
+        let _ = probe(&bytes);
+    }
+
+    #[test]
+    fn parse_never_panics_on_mutated_samples(
+        flips in proptest::collection::vec((0usize..90, proptest::num::u8::ANY), 1..6),
+        cut in 0usize..100,
+    ) {
+        let mut s = doc_sample();
+        for (i, v) in flips {
+            if let Some(b) = s.get_mut(i) {
+                *b = v;
+            }
+        }
+        s.truncate(cut.max(1));
+        let _ = Codestream::parse(&s, Mode::Lenient);
+        let _ = Codestream::parse(&s, Mode::Strict);
+        let _ = probe(&s);
+    }
+}
+
+#[test]
+fn a_main_header_segment_with_a_wrong_length_ends_at_the_next_marker() {
+    for len in [0x0106u16, 0x0004] {
+        let mut b = vec![0xFF, 0x4F];
+        seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+        seg(&mut b, markers::COD, &COD);
+        // A comment holding six bytes, whose length is wrong.
+        b.extend_from_slice(&[0xFF, 0x64]);
+        b.extend_from_slice(&len.to_be_bytes());
+        b.extend_from_slice(&[0, 1, b'h', b'i']);
+        seg(&mut b, markers::QCD, &QCD);
+        let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+        let cs = lenient(&b);
+        assert!(
+            matches!(
+                cs.warnings(),
+                [Warning::BadSegmentLength { code: 0xFF64, .. }]
+            ),
+            "{len}: {:?}",
+            cs.warnings()
+        );
+        assert_eq!(cs.tile_parts.len(), 1);
+        assert!(Codestream::parse(&b, Mode::Strict).is_err());
+    }
+}

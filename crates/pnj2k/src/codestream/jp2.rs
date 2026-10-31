@@ -1,0 +1,345 @@
+//! JP2 files (T.800 Annex I): the boxes around a codestream.
+//!
+//! A JP2 file is a sequence of boxes. The decoder reads the header box for
+//! the colour and channel descriptions it holds and decodes the first
+//! contiguous codestream box; every other box is skipped.
+
+use std::ops::Range;
+
+use super::reader::Reader;
+use crate::Error;
+
+/// The first twelve bytes of every JP2 file: its signature box.
+pub(crate) const SIGNATURE: &[u8; 12] = b"\x00\x00\x00\x0cjP  \r\n\x87\n";
+
+const JP2H: [u8; 4] = *b"jp2h";
+const JP2C: [u8; 4] = *b"jp2c";
+const IHDR: [u8; 4] = *b"ihdr";
+const COLR: [u8; 4] = *b"colr";
+const PCLR: [u8; 4] = *b"pclr";
+const CMAP: [u8; 4] = *b"cmap";
+const CDEF: [u8; 4] = *b"cdef";
+
+/// What a JP2 file's header box says about the image.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Jp2Header {
+    /// The image size and component count the image header box gives.
+    pub width: u32,
+    /// The image height the image header box gives.
+    pub height: u32,
+    /// The component count the image header box gives.
+    pub components: u16,
+    /// The colour specification boxes, in file order.
+    pub colour: Vec<Colour>,
+    /// The palette, where the file has one.
+    pub palette: Option<Palette>,
+    /// How the output channels map to components and palette columns,
+    /// where the file has a component mapping box.
+    pub mapping: Vec<ComponentMapping>,
+    /// What each channel is, where the file has a channel definition box.
+    pub channels: Vec<ChannelDefinition>,
+}
+
+/// A colour specification box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Colour {
+    /// An enumerated colour space: 16 is sRGB, 17 greyscale, 18 sYCC.
+    Enumerated(u32),
+    /// A restricted ICC profile, its bytes as the file holds them.
+    Icc(Vec<u8>),
+}
+
+/// A palette box: columns of entries, each column with its own depth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Palette {
+    /// Number of entries.
+    pub entries: u16,
+    /// Each column's precision and signedness.
+    pub columns: Vec<(u8, bool)>,
+    /// The values, entry by entry, `entries * columns.len()` of them.
+    pub values: Vec<i64>,
+}
+
+/// One entry of a component mapping box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ComponentMapping {
+    /// The codestream component.
+    pub component: u16,
+    /// The palette column it indexes, or `None` where the component is
+    /// used as it is.
+    pub palette_column: Option<u8>,
+}
+
+/// One entry of a channel definition box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChannelDefinition {
+    /// The channel.
+    pub channel: u16,
+    /// 0 colour, 1 opacity, 2 premultiplied opacity, 65535 unspecified.
+    pub kind: u16,
+    /// The colour it is associated with, 1-based; 0 the whole image,
+    /// 65535 none.
+    pub association: u16,
+}
+
+/// A box: its type, and where its contents lie, clipped to the data.
+struct JBox {
+    kind: [u8; 4],
+    contents: Range<usize>,
+    /// Whether the box claims more bytes than the data holds.
+    cut: bool,
+}
+
+/// Reads the box at `pos` within `end`.
+fn read_box(data: &[u8], pos: usize, end: usize) -> Result<Option<JBox>, Error> {
+    if pos >= end {
+        return Ok(None);
+    }
+    let header = data.get(pos..end).unwrap_or_default();
+    let mut r = Reader::new(header);
+    let (Some(len), Some(kind)) = (r.u32(), r.bytes(4)) else {
+        return Err(Error::Truncated);
+    };
+    let kind = [kind[0], kind[1], kind[2], kind[3]];
+    let (start, box_end) = match len {
+        0 => (pos + 8, None),
+        1 => {
+            let xl = r.u64().ok_or(Error::Truncated)?;
+            if xl < 16 {
+                return Err(Error::Invalid {
+                    what: "JP2 box length",
+                    offset: pos,
+                });
+            }
+            (
+                pos + 16,
+                usize::try_from(xl).ok().and_then(|l| pos.checked_add(l)),
+            )
+        }
+        2..=7 => {
+            return Err(Error::Invalid {
+                what: "JP2 box length",
+                offset: pos,
+            });
+        }
+        l => (pos + 8, pos.checked_add(l as usize)),
+    };
+    let (stop, cut) = match box_end {
+        None if len == 0 => (end, false),
+        Some(e) if e <= end => (e, false),
+        _ => (end, true),
+    };
+    Ok(Some(JBox {
+        kind,
+        contents: start.min(stop)..stop,
+        cut,
+    }))
+}
+
+/// Where the first contiguous codestream box's contents lie, without
+/// allocating: for a probe.
+pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
+    let mut pos = SIGNATURE.len();
+    while let Some(b) = read_box(data, pos, data.len())? {
+        if b.kind == JP2C {
+            return Ok(b.contents);
+        }
+        if b.cut {
+            break;
+        }
+        pos = b.contents.end;
+    }
+    Err(Error::Truncated)
+}
+
+/// Reads a JP2 file's header box and finds its codestream.
+pub(crate) fn read(data: &[u8]) -> Result<(Range<usize>, Jp2Header), Error> {
+    let mut header = Jp2Header::default();
+    let mut pos = SIGNATURE.len();
+    while let Some(b) = read_box(data, pos, data.len())? {
+        if b.kind == JP2C {
+            return Ok((b.contents, header));
+        }
+        if b.kind == JP2H && !b.cut {
+            read_header(data, b.contents.clone(), &mut header)?;
+        }
+        if b.cut {
+            break;
+        }
+        pos = b.contents.end;
+    }
+    Err(Error::Truncated)
+}
+
+fn read_header(data: &[u8], range: Range<usize>, h: &mut Jp2Header) -> Result<(), Error> {
+    let mut pos = range.start;
+    while let Some(b) = read_box(data, pos, range.end)? {
+        let invalid = |what| Error::Invalid { what, offset: pos };
+        let mut r = Reader::new(&data[b.contents.clone()]);
+        match b.kind {
+            IHDR => {
+                h.height = r.u32().ok_or(invalid("JP2 image header"))?;
+                h.width = r.u32().ok_or(invalid("JP2 image header"))?;
+                h.components = r.u16().ok_or(invalid("JP2 image header"))?;
+            }
+            COLR => {
+                let method = r.u8().ok_or(invalid("JP2 colour specification"))?;
+                let _precedence = r.u8();
+                let _approximation = r.u8();
+                match method {
+                    1 => h.colour.push(Colour::Enumerated(
+                        r.u32().ok_or(invalid("JP2 colour specification"))?,
+                    )),
+                    2 => h.colour.push(Colour::Icc(r.rest().to_vec())),
+                    _ => {}
+                }
+            }
+            PCLR => h.palette = Some(read_palette(&mut r).ok_or(invalid("JP2 palette"))?),
+            CMAP => {
+                while r.remaining() >= 4 {
+                    let component = r.u16().unwrap_or(0);
+                    let kind = r.u8().unwrap_or(0);
+                    let column = r.u8().unwrap_or(0);
+                    h.mapping.push(ComponentMapping {
+                        component,
+                        palette_column: (kind == 1).then_some(column),
+                    });
+                }
+            }
+            CDEF => {
+                let n = r.u16().ok_or(invalid("JP2 channel definition"))?;
+                for _ in 0..n {
+                    let (Some(channel), Some(kind), Some(association)) =
+                        (r.u16(), r.u16(), r.u16())
+                    else {
+                        return Err(invalid("JP2 channel definition"));
+                    };
+                    h.channels.push(ChannelDefinition {
+                        channel,
+                        kind,
+                        association,
+                    });
+                }
+            }
+            _ => {}
+        }
+        if b.cut {
+            break;
+        }
+        pos = b.contents.end;
+    }
+    Ok(())
+}
+
+fn read_palette(r: &mut Reader<'_>) -> Option<Palette> {
+    let entries = r.u16()?;
+    let count = r.u8()?;
+    if entries == 0 || entries > 1024 || count == 0 {
+        return None;
+    }
+    let mut columns = Vec::with_capacity(count.into());
+    for _ in 0..count {
+        let b = r.u8()?;
+        let precision = (b & 0x7F) + 1;
+        if precision > 38 {
+            return None;
+        }
+        columns.push((precision, b & 0x80 != 0));
+    }
+    let mut values = Vec::with_capacity(usize::from(entries) * usize::from(count));
+    for _ in 0..entries {
+        for &(precision, signed) in &columns {
+            let bytes = usize::from(precision).div_ceil(8);
+            let raw = r.bytes(bytes)?;
+            let mut v: u64 = 0;
+            for &byte in raw {
+                v = v << 8 | u64::from(byte);
+            }
+            let v = if signed && precision < 64 && v >> (precision - 1) & 1 == 1 {
+                v as i64 - (1i64 << precision)
+            } else {
+                v as i64
+            };
+            values.push(v);
+        }
+    }
+    Some(Palette {
+        entries,
+        columns,
+        values,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boxed(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+        let mut b = ((contents.len() + 8) as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(contents);
+        b
+    }
+
+    fn file(codestream: &[u8]) -> Vec<u8> {
+        let mut f = SIGNATURE.to_vec();
+        f.extend(boxed(b"ftyp", b"jp2 \0\0\0\0jp2 "));
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&8u32.to_be_bytes());
+        ihdr.extend_from_slice(&[0, 3, 7, 7, 0, 0]);
+        let mut jp2h = boxed(b"ihdr", &ihdr);
+        jp2h.extend(boxed(b"colr", &[1, 0, 0, 0, 0, 0, 16]));
+        jp2h.extend(boxed(b"cdef", &[0, 1, 0, 2, 0, 1, 0, 0]));
+        f.extend(boxed(b"jp2h", &jp2h));
+        f.extend(boxed(b"jp2c", codestream));
+        f
+    }
+
+    #[test]
+    fn finds_the_codestream_and_reads_the_header() {
+        let f = file(b"\xff\x4f\xff\x51");
+        let (range, h) = read(&f).unwrap();
+        assert_eq!(&f[range.clone()], b"\xff\x4f\xff\x51");
+        assert_eq!(find_codestream(&f).unwrap(), range);
+        assert_eq!((h.width, h.height, h.components), (8, 4, 3));
+        assert_eq!(h.colour, vec![Colour::Enumerated(16)]);
+        assert_eq!(
+            h.channels,
+            vec![ChannelDefinition {
+                channel: 2,
+                kind: 1,
+                association: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn a_cut_codestream_box_runs_to_the_end() {
+        let mut f = file(b"\xff\x4f\xff\x51\x00\x29");
+        f.truncate(f.len() - 3);
+        let range = find_codestream(&f).unwrap();
+        assert_eq!(range.end, f.len());
+    }
+
+    #[test]
+    fn a_file_without_a_codestream_box_is_truncated() {
+        let f = file(b"");
+        let cut = &f[..f.len() - 8];
+        assert_eq!(find_codestream(cut), Err(Error::Truncated));
+        assert_eq!(read(&f[..20]).map(|r| r.0), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn palettes_sign_extend_their_columns() {
+        let bytes = [0, 2, 2, 0x87, 0x03, 0x05, 0x00, 0xFF, 0x0F];
+        let p = read_palette(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!(p.columns, vec![(8, true), (4, false)]);
+        assert_eq!(p.values, vec![5, 0, -1, 15]);
+    }
+}

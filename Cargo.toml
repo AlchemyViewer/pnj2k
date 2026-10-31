@@ -14,6 +14,8 @@ cbindgen = { version = "0.29.4", default-features = false }
 clap = { version = "4.6.7", features = ["derive"] }
 pnj2k = { path = "crates/pnj2k", version = "0.1.0" }
 pnj2k-oracle = { path = "crates/pnj2k-oracle" }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+thiserror = { version = "2.0.21", default-features = false }
 
 [workspace.lints.rust]
 missing_docs = "warn"
