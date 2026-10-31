@@ -180,6 +180,7 @@ fn decoders() -> Result<Vec<Box<dyn Decoder>>, String> {
     let mut list: Vec<Box<dyn Decoder>> = vec![
         Box::new(OpenJpeg),
         Box::<pnj2k_oracle::pnj2k_codec::Pnj2k>::default(),
+        Box::new(pnj2k_oracle::pnj2k_codec::Pnj2k::fixed_point()),
     ];
     #[cfg(feature = "hayro")]
     list.push(Box::new(pnj2k_oracle::hayro::Hayro));

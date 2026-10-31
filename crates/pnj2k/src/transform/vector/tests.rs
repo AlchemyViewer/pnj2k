@@ -202,3 +202,92 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #[test]
+    fn fixed_point_steps_match_their_scalar_form(
+        (x, a, b) in (0usize..70).prop_flat_map(|n| (shorts(n), shorts(n + 2), shorts(n + 1)))
+    ) {
+        type Step = fn(Level, &mut [i16], &[i16], &[i16]);
+        type Scalar = fn(&mut [i16], &[i16], &[i16]);
+        let steps: [(Step, Scalar); 4] = [
+            (delta_i16, kernels::irr_delta_i16),
+            (gamma_i16, kernels::irr_gamma_i16),
+            (beta_i16, kernels::irr_beta_i16),
+            (alpha_i16, kernels::irr_alpha_i16),
+        ];
+        for (kernel, scalar) in steps {
+            let mut want = x.clone();
+            scalar(&mut want, &a, &b);
+            for level in levels() {
+                let mut got = x.clone();
+                kernel(level, &mut got, &a, &b);
+                prop_assert_eq!(&got, &want, "{:?}", level);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_point_scaling_and_doubling_match_their_scalar_form(
+        x in (0usize..70).prop_flat_map(shorts),
+        f in 1.0f32..2.0,
+    ) {
+        let (mut scaled, mut doubled) = (x.clone(), x.clone());
+        kernels::scale_i16(&mut scaled, f);
+        kernels::double_i16(&mut doubled);
+        for level in levels() {
+            let mut got = x.clone();
+            scale_i16(level, &mut got, f);
+            prop_assert_eq!(&got, &scaled, "{:?}", level);
+            let mut got = x.clone();
+            double_i16(level, &mut got);
+            prop_assert_eq!(&got, &doubled, "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn fixed_point_transfers_match_their_scalar_form(
+        mags in proptest::collection::vec(any::<u32>(), 0..70),
+        f in prop_oneof![0.0f32..0.01, 0.01f32..4.0],
+    ) {
+        let mut want = vec![0i16; mags.len()];
+        kernels::transfer_irr_i16(&mut want, &mags, f);
+        for level in levels() {
+            let mut got = vec![0i16; mags.len()];
+            transfer_i16(level, &mut got, &mags, f);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn the_fixed_point_colour_transform_matches_its_scalar_form(
+        (y, cb, cr) in (0usize..70).prop_flat_map(|n| (shorts(n), shorts(n), shorts(n)))
+    ) {
+        let (mut wy, mut wu, mut wv) = (y.clone(), cb.clone(), cr.clone());
+        kernels::ict_i16(&mut wy, &mut wu, &mut wv);
+        for level in levels() {
+            let (mut gy, mut gu, mut gv) = (y.clone(), cb.clone(), cr.clone());
+            ict_i16(level, &mut gy, &mut gu, &mut gv);
+            prop_assert_eq!((&gy, &gu, &gv), (&wy, &wu, &wv), "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn fixed_point_packing_matches_its_scalar_form(
+        channels in 1usize..=4,
+        width in 0usize..70,
+        seed in proptest::collection::vec(any::<i16>(), 280),
+    ) {
+        let rows: Vec<Vec<i16>> = (0..channels)
+            .map(|c| (0..width).map(|x| seed[(c * 70 + x) % seed.len()]).collect())
+            .collect();
+        let refs: Vec<&[i16]> = rows.iter().map(|r| &r[..]).collect();
+        let mut want = vec![0u8; width * channels];
+        kernels::pack_fix(&mut want, &refs, width);
+        for level in levels() {
+            let mut got = vec![0u8; width * channels];
+            pack_fix(level, &mut got, &refs, width);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+}

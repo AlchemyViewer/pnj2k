@@ -15,6 +15,7 @@ pub struct Pnj2k {
     pixels: Vec<u8>,
     rgba: Vec<u8>,
     fifth: Vec<u8>,
+    fixed_point: bool,
 }
 
 fn error(e: pnj2k::Error) -> Error {
@@ -22,10 +23,21 @@ fn error(e: pnj2k::Error) -> Error {
 }
 
 impl Pnj2k {
+    /// pnj2k asked for the irreversible wavelet in 16-bit fixed point
+    /// ([`DecodeRequest::fixed_point`]), named `pnj2k-16`.
+    pub fn fixed_point() -> Self {
+        Self {
+            fixed_point: true,
+            ..Self::default()
+        }
+    }
+
     /// Decodes into the kept buffer, giving the image's shape.
     fn decode_kept(&mut self, data: &[u8], reduce: u8) -> Result<(u32, u32, u32), Error> {
         let cs = Codestream::parse(data, Mode::Lenient).map_err(error)?;
-        let req = DecodeRequest::new().reduce(reduce);
+        let req = DecodeRequest::new()
+            .reduce(reduce)
+            .fixed_point(self.fixed_point);
         let info = cs.info();
         let n = usize::from(info.components);
         let e = 1u32 << reduce.min(31);
@@ -96,7 +108,11 @@ impl Pnj2k {
 
 impl Decoder for Pnj2k {
     fn name(&self) -> &str {
-        "pnj2k"
+        if self.fixed_point {
+            "pnj2k-16"
+        } else {
+            "pnj2k"
+        }
     }
 
     fn decode(&mut self, data: &[u8], reduce: u8) -> Result<Pixels, Error> {

@@ -139,9 +139,11 @@ definitions go through planes first and are interleaved after
 ## Kernels and instruction sets
 
 The transform's and the output's kernels are in `transform/kernels.rs`
-(scalar, and every kernel's reference) and `transform/vector.rs` (the
-floating-point ones in vector form, through `fearless_simd`, at SSE4.2,
-AVX2, AVX-512 or NEON). A `Decoder` finds the best level the CPU has when
+(scalar, and every kernel's reference) and `transform/vector.rs` (those
+of the 16-bit paths, the 5/3 and the fixed-point 9/7, and of the `f32`
+9/7 in vector form, through `fearless_simd`, at SSE4.2, AVX2, AVX-512 or
+NEON; the 32-bit 5/3 and the deep path stay scalar). A `Decoder` finds the
+best level the CPU has when
 it is made and passes it to every kernel; each kernel gives exactly what
 its scalar form gives, so a decode is the same on every machine. The crate
 has no `unsafe` code.

@@ -60,7 +60,7 @@ pub(crate) struct Ops<T: 'static> {
     pub(crate) lone: fn(T) -> T,
     /// Brings odd samples held at half their value back after a
     /// direction's last step.
-    pub(crate) restore: fn(&mut [T]),
+    pub(crate) restore: fn(Isa, &mut [T]),
     /// Whether odd samples are held at half their value through the steps.
     pub(crate) odd_half: bool,
     /// Whether this is the reversible wavelet.
@@ -109,7 +109,7 @@ pub(crate) static REV_I16: Ops<i16> = Ops {
     interleave: vector::interleave_i16,
     sample: sample_rev_i16,
     lone: halve_i16,
-    restore: kernels::keep,
+    restore: |_, _| {},
     odd_half: false,
     reversible: true,
 };
@@ -124,24 +124,24 @@ pub(crate) static REV_I32: Ops<i32> = Ops {
     interleave: |_, out, lo, hi, first| kernels::interleave(out, lo, hi, first),
     sample: sample_rev_i32,
     lone: halve_i32,
-    restore: kernels::keep,
+    restore: |_, _| {},
     odd_half: false,
     reversible: true,
 };
 
 pub(crate) static IRR_I16: Ops<i16> = Ops {
     steps: &[
-        |_, x, a, b| kernels::irr_delta_i16(x, a, b),
-        |_, x, a, b| kernels::irr_gamma_i16(x, a, b),
-        |_, x, a, b| kernels::irr_beta_i16(x, a, b),
-        |_, x, a, b| kernels::irr_alpha_i16(x, a, b),
+        vector::delta_i16,
+        vector::gamma_i16,
+        vector::beta_i16,
+        vector::alpha_i16,
     ],
-    scale: |_, x, f| kernels::scale_i16(x, f),
-    transfer: |_, out, mags, f| kernels::transfer_irr_i16(out, mags, f),
-    interleave: |_, out, lo, hi, first| kernels::interleave(out, lo, hi, first),
+    scale: vector::scale_i16,
+    transfer: vector::transfer_i16,
+    interleave: vector::interleave_i16,
     sample: sample_irr_i16,
     lone: same,
-    restore: kernels::double_i16,
+    restore: vector::double_i16,
     odd_half: true,
     reversible: false,
 };
@@ -158,7 +158,7 @@ pub(crate) static IRR_F32: Ops<f32> = Ops {
     interleave: vector::interleave_f32,
     sample: sample_irr_f32,
     lone: same,
-    restore: kernels::keep,
+    restore: |_, _| {},
     odd_half: false,
     reversible: false,
 };
@@ -449,7 +449,7 @@ impl<T: Lane> Level<T> {
                 &other[os + 1..os + 1 + len],
             );
         }
-        (ops.restore)(&mut self.hi[PAD..PAD + nh as usize]);
+        (ops.restore)(level, &mut self.hi[PAD..PAD + nh as usize]);
         (ops.interleave)(
             level,
             &mut self.ring[out..out + n],
@@ -606,7 +606,7 @@ fn ensure<T: Lane>(
         let (x, a, b) = three(&mut lv.ring, s, slot, a, b);
         ops.steps[usize::from(next) - 1](ctx.level, x, a, b);
         if usize::from(next) == ops.steps.len() {
-            (ops.restore)(x);
+            (ops.restore)(ctx.level, x);
         }
         lv.stage[slot] = next;
     }

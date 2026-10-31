@@ -11,7 +11,7 @@
 
 use fearless_simd::prelude::*;
 use fearless_simd::{
-    Level, Simd, SimdCvtFloat, SimdCvtTruncate, dispatch, f32x16, i16x16, i32x16, u32x16,
+    Level, Simd, SimdCvtFloat, SimdCvtTruncate, dispatch, f32x16, i16x16, i32x8, i32x16, u32x16,
 };
 
 use super::kernels::{self, ALPHA, BETA, DELTA, GAMMA};
@@ -300,6 +300,201 @@ fn pack16<S: Simd>(simd: S, out: &mut [u8], rows: &[&[i16]], width: usize) {
 
 pub(crate) fn pack_i16(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {
     dispatch!(level, simd => pack16(simd, out, rows, width));
+}
+
+// The irreversible wavelet and colour transform in 16-bit fixed point.
+
+/// A rounding high multiply of each lane by `q`, as [`kernels::mulhrs`]:
+/// the products widened to 32 bits, rounded, shifted and narrowed back.
+#[inline(always)]
+fn mulhrs<S: Simd>(simd: S, v: i16x16<S>, q: i16) -> i16x16<S> {
+    let (low, high) = v.widening_mul(i16x16::splat(simd, q));
+    let round = i32x8::splat(simd, 1 << 14);
+    ((low + round) >> 15).narrow((high + round) >> 15)
+}
+
+/// The 9/7's lifting steps in 16 bits, as [`kernels::irr_delta_i16`] and
+/// its siblings do them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lift {
+    Delta,
+    Gamma,
+    Beta,
+    Alpha,
+}
+
+#[inline(always)]
+fn fix_step<S: Simd>(simd: S, lift: Lift, x: &mut [i16], a: &[i16], b: &[i16]) {
+    let len = x.len().min(a.len()).min(b.len());
+    let (x, a, b) = (&mut x[..len], &a[..len], &b[..len]);
+    let four = i16x16::splat(simd, 4);
+    let (xs, xr) = x.as_chunks_mut::<N>();
+    let (av, ar) = a.as_chunks::<N>();
+    let (bv, br) = b.as_chunks::<N>();
+    for ((x, a), b) in xs.iter_mut().zip(av).zip(bv) {
+        let s = i16x16::from_slice(simd, a) + i16x16::from_slice(simd, b);
+        let v = i16x16::from_slice(simd, x);
+        let v = match lift {
+            Lift::Delta => v - mulhrs(simd, s, kernels::Q_DELTA),
+            Lift::Gamma => v - mulhrs(simd, s, kernels::Q_GAMMA),
+            Lift::Beta => v + ((mulhrs(simd, s, kernels::Q_BETA) + four) >> 3),
+            Lift::Alpha => v + mulhrs(simd, s, kernels::Q_ALPHA),
+        };
+        v.store_slice(x);
+    }
+    match lift {
+        Lift::Delta => kernels::irr_delta_i16(xr, ar, br),
+        Lift::Gamma => kernels::irr_gamma_i16(xr, ar, br),
+        Lift::Beta => kernels::irr_beta_i16(xr, ar, br),
+        Lift::Alpha => kernels::irr_alpha_i16(xr, ar, br),
+    }
+}
+
+pub(crate) fn delta_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
+    dispatch!(level, simd => fix_step(simd, Lift::Delta, x, a, b));
+}
+
+pub(crate) fn gamma_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
+    dispatch!(level, simd => fix_step(simd, Lift::Gamma, x, a, b));
+}
+
+pub(crate) fn beta_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
+    dispatch!(level, simd => fix_step(simd, Lift::Beta, x, a, b));
+}
+
+pub(crate) fn alpha_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
+    dispatch!(level, simd => fix_step(simd, Lift::Alpha, x, a, b));
+}
+
+/// Multiplies by a factor between 1 and 2, as [`kernels::scale_i16`].
+#[inline(always)]
+fn scale16<S: Simd>(simd: S, x: &mut [i16], f: f32) {
+    let q = kernels::q15(f64::from(f) - 1.0);
+    let (xs, xr) = x.as_chunks_mut::<N>();
+    for x in xs {
+        let v = i16x16::from_slice(simd, x);
+        (v + mulhrs(simd, v, q)).store_slice(x);
+    }
+    kernels::scale_i16(xr, f);
+}
+
+pub(crate) fn scale_i16(level: Level, x: &mut [i16], f: f32) {
+    dispatch!(level, simd => scale16(simd, x, f));
+}
+
+/// Doubles odd samples held at half their value, as
+/// [`kernels::double_i16`].
+#[inline(always)]
+fn double16<S: Simd>(simd: S, x: &mut [i16]) {
+    let (xs, xr) = x.as_chunks_mut::<N>();
+    for x in xs {
+        let v = i16x16::from_slice(simd, x);
+        (v + v).store_slice(x);
+    }
+    kernels::double_i16(xr);
+}
+
+pub(crate) fn double_i16(level: Level, x: &mut [i16]) {
+    dispatch!(level, simd => double16(simd, x));
+}
+
+/// Tier-1's magnitudes, the sign in the top bit, times `f`, rounded and
+/// saturated, as [`kernels::transfer_irr_i16`].
+#[inline(always)]
+fn transfer16<S: Simd>(simd: S, out: &mut [i16], mags: &[u32], f: f32) {
+    let len = out.len().min(mags.len());
+    let (out, mags) = (&mut out[..len], &mags[..len]);
+    let fv = f32x16::splat(simd, f);
+    let top = f32x16::splat(simd, 32767.0);
+    let magnitude = u32x16::splat(simd, !NEG);
+    let sign = u32x16::splat(simd, NEG);
+    let zero = i32x16::splat(simd, 0);
+    let (os, or) = out.as_chunks_mut::<N>();
+    let (ms, mr) = mags.as_chunks::<N>();
+    for (o, m) in os.iter_mut().zip(ms) {
+        let m = u32x16::from_slice(simd, m);
+        let whole: i32x16<S> = (m & magnitude).bitcast();
+        let v = (f32x16::float_from(whole) * fv).round_ties_even().min(top);
+        let v = i32x16::truncate_from(v);
+        let negative = (m & sign).simd_ne(u32x16::splat(simd, 0));
+        let v = negative.select(zero - v, v);
+        let (low, high) = v.split();
+        low.narrow(high).store_slice(o);
+    }
+    kernels::transfer_irr_i16(or, mr, f);
+}
+
+pub(crate) fn transfer_i16(level: Level, out: &mut [i16], mags: &[u32], f: f32) {
+    dispatch!(level, simd => transfer16(simd, out, mags, f));
+}
+
+/// The irreversible colour transform in 16-bit fixed point in place, as
+/// [`kernels::ict_i16`].
+#[inline(always)]
+fn ict16<S: Simd>(simd: S, y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
+    let len = y.len().min(cb.len()).min(cr.len());
+    let (y, cb, cr) = (&mut y[..len], &mut cb[..len], &mut cr[..len]);
+    let (ys, yr) = y.as_chunks_mut::<N>();
+    let (us, ur) = cb.as_chunks_mut::<N>();
+    let (vs, vr) = cr.as_chunks_mut::<N>();
+    for ((y, u), v) in ys.iter_mut().zip(us.iter_mut()).zip(vs.iter_mut()) {
+        let (l, cu, cv) = (
+            i16x16::from_slice(simd, y),
+            i16x16::from_slice(simd, u),
+            i16x16::from_slice(simd, v),
+        );
+        let r = l + cv + mulhrs(simd, cv, kernels::Q_CR_R);
+        let g = l - mulhrs(simd, cu, kernels::Q_CB_G) - mulhrs(simd, cv, kernels::Q_CR_G);
+        let b = l + cu + mulhrs(simd, cu, kernels::Q_CB_B);
+        r.store_slice(y);
+        g.store_slice(u);
+        b.store_slice(v);
+    }
+    kernels::ict_i16(yr, ur, vr);
+}
+
+pub(crate) fn ict_i16(level: Level, y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
+    dispatch!(level, simd => ict16(simd, y, cb, cr));
+}
+
+/// Rows of 16-bit fixed-point samples of 8-bit components to interleaved
+/// bytes, as [`kernels::pack_fix`] does: level shifted, rounded half to
+/// even and clamped. The additions saturate, which changes only samples
+/// far above the clamp.
+#[inline(always)]
+fn pack_fix16<S: Simd>(simd: S, out: &mut [u8], rows: &[&[i16]], width: usize) {
+    const SHIFT: u32 = kernels::FIX - 8;
+    let n = rows.len();
+    let whole = width / N * N;
+    let k = |v: i16| i16x16::splat(simd, v);
+    let (low, high, level, half, one) = (
+        k(0),
+        k(255),
+        k(128 << SHIFT),
+        k((1 << (SHIFT - 1)) - 1),
+        k(1),
+    );
+    let mut bytes = [[0i16; N]; 4];
+    for x0 in (0..whole).step_by(N) {
+        for (c, row) in rows.iter().enumerate() {
+            let v = i16x16::from_slice(simd, &row[x0..x0 + N]).saturating_add(level);
+            let odd = (v >> SHIFT) & one;
+            let v = v.saturating_add(half).saturating_add(odd) >> SHIFT;
+            v.max(low).min(high).store_slice(&mut bytes[c]);
+        }
+        let px = &mut out[x0 * n..(x0 + N) * n];
+        for (x, p) in px.chunks_exact_mut(n).enumerate() {
+            for (c, v) in p.iter_mut().enumerate() {
+                *v = bytes[c][x] as u8;
+            }
+        }
+    }
+    let tail: [&[i16]; 4] = std::array::from_fn(|c| rows.get(c).map_or(&[][..], |r| &r[whole..]));
+    kernels::pack_fix(&mut out[whole * n..], &tail[..n], width - whole);
+}
+
+pub(crate) fn pack_fix(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {
+    dispatch!(level, simd => pack_fix16(simd, out, rows, width));
 }
 
 #[cfg(test)]

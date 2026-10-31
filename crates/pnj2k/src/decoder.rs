@@ -1359,7 +1359,7 @@ impl Parts<'_> {
                 if self.paths[0] == Path::Rev16 {
                     vector::rct_i16(self.level, a, b, c);
                 } else {
-                    kernels::ict_i16(a, b, c);
+                    vector::ict_i16(self.level, a, b, c);
                 }
             }
             Path::Rev32 => {
@@ -1416,7 +1416,7 @@ impl Parts<'_> {
                 *r = &self.lines16[first + k];
             }
             if all(Path::Irr16) {
-                kernels::pack_fix(dst, &rows[..channels], width);
+                vector::pack_fix(self.level, dst, &rows[..channels], width);
             } else {
                 vector::pack_i16(self.level, dst, &rows[..channels], width);
             }

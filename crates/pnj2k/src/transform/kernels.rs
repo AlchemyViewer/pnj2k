@@ -115,8 +115,6 @@ pub(crate) fn double_i16(x: &mut [i16]) {
     }
 }
 
-pub(crate) fn keep<T>(_: &mut [T]) {}
-
 /// Multiplies by a factor between 1 and 2.
 pub(crate) fn scale_i16(x: &mut [i16], f: f32) {
     let q = q15(f64::from(f) - 1.0);
