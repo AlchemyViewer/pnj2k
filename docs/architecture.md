@@ -81,11 +81,14 @@ middle of its interval (E.1, r = 1/2) with no pass to fix it up.
   holding the significance of the column's 3x6 neighbourhood, its signs,
   and each row's refinement and visit bits, so zero coding is one table
   lookup with nine of those bits. Padding columns and stripes, and rows
-  outside the block marked visited, mean no pass tests a coordinate. The MQ
-  decoder holds its registers as locals of each pass, reads up to six
-  bytes ahead, and decides each symbol without a branch on it or on
-  renormalisation. The passes are compiled once for each instruction set
-  level and run at the decoder's (below), which gives them `lzcnt` and
+  outside the block marked visited, mean no pass tests a coordinate. A pass
+  finds a stripe's columns with work for it from their words, 16 at a
+  time, and visits only those, each column's four rows straight code. The
+  MQ decoder holds its registers as locals of each pass, reads up to six
+  bytes ahead, and decides each symbol, and its context's next state,
+  without a branch on it or on renormalisation. The passes are compiled
+  once for each instruction set level and run at the decoder's (below),
+  which gives them the vectors that find columns with work, `lzcnt` and
   BMI2's shifts.
 
 ## Inverse transform

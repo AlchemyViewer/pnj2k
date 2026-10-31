@@ -303,9 +303,15 @@ impl Decoder {
         // As the generic decoder, look for a marker only in data it decodes.
         let marker = passes > 0 && blk.planes > 0 && holds_marker(&buf);
         buf.extend_from_slice(&[0xFF, 0xFF]);
-        let mut faults = self.fast.decode(
-            self.level, &buf, blk.width, blk.height, blk.orient, blk.planes, passes,
-        );
+        let job = fast::Job {
+            data: &buf,
+            width: blk.width,
+            height: blk.height,
+            orient: blk.orient,
+            planes: blk.planes,
+            passes,
+        };
+        let mut faults = self.fast.decode(self.level, &job);
         faults.marker = marker;
         self.buf = buf;
         faults
