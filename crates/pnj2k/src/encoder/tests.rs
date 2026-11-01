@@ -331,6 +331,21 @@ fn a_lossless_first_layer_holds_the_image_however_many_blocks_end_in_nothing() {
     }
 }
 
+#[test]
+fn the_bound_on_the_last_threshold_is_never_above_it() {
+    // One segment of 100 bytes against a budget of 50: any threshold below
+    // its slope takes it and overfills the layer, so the threshold is at
+    // least its slope, and the bound must not be above it.
+    for slope in [1u16, 1000, 1007, 1008, 1015, 32768, 65520, 65534, 65535] {
+        let mut forecast = vec![0u64; FORECAST_BUCKETS];
+        forecast[(usize::from(slope) * FORECAST_BUCKETS) >> 16] += 100;
+        let bound = lower_bound(&forecast, 50);
+        assert!(bound <= slope, "{slope}: bound {bound}");
+        assert!(slope - bound < 16, "{slope}: bound {bound}");
+        assert_eq!(lower_bound(&forecast, 100), 0, "{slope}");
+    }
+}
+
 fn refused(params: EncodeParams, image: &ImageRef<'_>) -> bool {
     matches!(
         Encoder::new(params).encode(image),

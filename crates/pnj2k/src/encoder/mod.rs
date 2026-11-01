@@ -856,19 +856,21 @@ const FORECAST_BUCKETS: usize = 1 << 12;
 /// The smallest last layer whose budget bounds which passes are coded.
 const MIN_SKIP_BUDGET: u32 = 1 << 16;
 
-/// The lowest threshold below which no layer of `budget` bytes can take a
-/// pass, from the bytes of the hull segments coded so far by slope: the
-/// threshold whose segments above it already overfill the budget. Headers
-/// only add to a layer's size and more blocks only add segments, so the
-/// last layer's threshold is never below it.
+/// A lower bound on the last layer's threshold, from the bytes of the hull
+/// segments coded so far by slope: the lowest slope of the highest bucket
+/// whose bytes, with those of the buckets above it, exceed `budget`. Any
+/// threshold below it takes every one of those segments and overfills the
+/// layer; headers only add to a layer's size and more blocks only add
+/// segments, so the last layer's threshold is never below it. 0 while the
+/// segments coded so far fit.
 fn lower_bound(forecast: &[u64], budget: u32) -> u16 {
     let mut total = 0u64;
     for (bucket, &bytes) in forecast.iter().enumerate().rev() {
         total += bytes;
         if total > u64::from(budget) {
-            // The bucket above's lowest slope: every segment of this one
-            // may lie below the threshold.
-            return ((bucket + 1) << 16 >> FORECAST_BUCKETS.trailing_zeros()).min(65535) as u16;
+            // The bucket's own lowest slope: its segments lie at or above
+            // it, the threshold may lie anywhere within it.
+            return (bucket << 16 >> FORECAST_BUCKETS.trailing_zeros()) as u16;
         }
     }
     0
