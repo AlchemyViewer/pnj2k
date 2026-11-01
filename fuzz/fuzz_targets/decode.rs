@@ -7,10 +7,13 @@
 
 #![no_main]
 
+mod held;
+
 use libfuzzer_sys::fuzz_target;
 use pnj2k::{Codestream, DecodeRequest, Decoder, Limits, Mode};
 
 fuzz_target!(|input: &[u8]| {
+    held::hold(input);
     let [a, b, data @ ..] = input else {
         return;
     };

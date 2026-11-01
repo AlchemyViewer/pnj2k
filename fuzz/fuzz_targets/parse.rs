@@ -2,10 +2,13 @@
 
 #![no_main]
 
+mod held;
+
 use libfuzzer_sys::fuzz_target;
 use pnj2k::{Codestream, Mode};
 
 fuzz_target!(|data: &[u8]| {
+    held::hold(data);
     let probed = pnj2k::probe(data);
     for mode in [Mode::Lenient, Mode::Strict] {
         if let Ok(cs) = Codestream::parse(data, mode) {
