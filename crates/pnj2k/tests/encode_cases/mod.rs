@@ -5,9 +5,9 @@
 #![allow(dead_code)]
 
 use pnj2k::{
-    ComponentParams, ComponentRef, ComponentSamples, Components, Content, EncodeParams, Encoder,
-    ImageRef, Layer, Markers, Progression, ProgressionChange, Quantisation, QuantisationStyle,
-    TileAllocation, TileParts, Tiles,
+    BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, EncodeParams,
+    Encoder, ImageRef, Layer, Markers, Progression, ProgressionChange, Quantisation,
+    QuantisationStyle, TileAllocation, TileParts, Tiles,
 };
 use proptest::prelude::*;
 
@@ -278,10 +278,12 @@ const PARTS: [TileParts; 4] = [
     TileParts::Components,
 ];
 
-/// Code-block width and height exponents: 4 to 64 samples, as the
-/// encoder takes them so far.
+/// Code-block width and height: powers of two from 4 to 1024, at most
+/// 4096 samples.
 fn blocks() -> impl Strategy<Value = (u32, u32)> {
-    (2u32..=6, 2u32..=6).prop_map(|(x, y)| (1 << x, 1 << y))
+    (2u32..=10)
+        .prop_flat_map(|x| (Just(x), 2u32..=(12 - x).min(10)))
+        .prop_map(|(x, y)| (1 << x, 1 << y))
 }
 
 /// Precinct exponents from the lowest resolution: 0 allowed there alone.
@@ -400,6 +402,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
             any::<bool>(),
             any::<bool>(),
         ),
+        0u8..64,
     )
         .prop_map(
             |(
@@ -410,6 +413,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                 ((step, derived), comp),
                 (plt, comment),
                 (tiles, parts, tlm, crg, per_tile),
+                style,
             )| {
                 let channels = match &input {
                     Input::Interleaved { channels, .. } => *channels,
@@ -446,6 +450,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                             .guard_bits(guard),
                     )
                     .markers(markers)
+                    .block_style(BlockStyle::from_bits(style).expect("six flags"))
                     .tile_parts(PARTS[parts])
                     .tile_allocation(if per_tile {
                         TileAllocation::PerTile

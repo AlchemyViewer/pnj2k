@@ -98,8 +98,9 @@ pub(crate) trait Figures: Sized {
     fn gain(acc: &Acc<Self>, plane: u32, frac: u32, reversible: bool) -> f64;
 }
 
-/// The largest code-block side the coder takes.
-pub(crate) const MAX_BLOCK_SIDE: usize = 64;
+/// The largest code-block side the coder takes, and the most samples.
+pub(crate) const MAX_BLOCK_SIDE: usize = 1024;
+pub(crate) const MAX_BLOCK_AREA: usize = 4096;
 
 /// One coded pass: the bytes from the block's start that a decoder needs
 /// to decode every pass up to it, and the squared error it removes, in
@@ -134,8 +135,8 @@ pub(crate) struct Job<'a, M = u32> {
     pub(crate) stop: f64,
     /// The weight of a unit squared error in the band, for `stop`.
     pub(crate) weight: f64,
-    /// Whether to code with selective arithmetic coding bypass.
-    pub(crate) bypass: bool,
+    /// The code-block style (T.800 Table A.19).
+    pub(crate) style: u8,
 }
 
 /// A code-block coder, holding its buffers between blocks.
@@ -159,7 +160,7 @@ impl Coder {
         passes: &mut Vec<PassOut>,
     ) {
         let (w, h) = (job.width, job.height);
-        debug_assert!(w <= MAX_BLOCK_SIDE && h <= MAX_BLOCK_SIDE);
+        debug_assert!(w <= MAX_BLOCK_SIDE && h <= MAX_BLOCK_SIDE && w * h <= MAX_BLOCK_AREA);
         if job.planes == 0 || job.passes == 0 || w == 0 || h == 0 {
             return;
         }
@@ -197,6 +198,7 @@ impl Coder {
             shift: 0,
             frac: job.frac,
             half: u32::from(!job.reversible),
+            vcausal: job.style & block_style::VCAUSAL != 0,
             acc: Acc::default(),
         };
         dispatch!(level, simd => b.passes(simd, out, passes, job));
@@ -270,6 +272,29 @@ impl Acc<u64> {
     }
 }
 
+/// Visits the columns of the stripe at `$row` in which `$work` finds work,
+/// left to right and 64 at a time, giving each column `$x` to `$body`,
+/// which gives whether it made a sample significant: the next column may
+/// then have work it did not have when its 64 were scanned.
+macro_rules! each_column {
+    ($blk:ident, $simd:ident, $row:expr, $work:expr, |$x:ident| $body:expr) => {{
+        let mut c0 = 0;
+        while c0 < $blk.w {
+            let n = ($blk.w - c0).min(64);
+            let all = u64::MAX >> (64 - n);
+            let mut rest = $blk.columns($simd, $row + c0, n, $work) & all;
+            while rest != 0 {
+                let at = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                let $x = c0 + at;
+                let changed: bool = $body;
+                rest |= u64::from(changed) << at << 1 & all;
+            }
+            c0 += 64;
+        }
+    }};
+}
+
 /// One pass's place in the plane order.
 #[derive(Clone, Copy)]
 enum Kind {
@@ -306,6 +331,8 @@ struct Block<'b, M: Magnitude> {
     frac: u32,
     /// 1 for the middle of what a coefficient's fraction bits leave.
     half: u32,
+    /// Whether contexts are vertically causal.
+    vcausal: bool,
     acc: Acc<M::Wide>,
 }
 
@@ -324,8 +351,11 @@ impl<M: Magnitude> Block<'_, M> {
         // end.
         let (mut plane_gain, mut plane_bytes) = (0.0, 0usize);
         let mut gain = 0.0;
-        let raw = |k: u32| job.bypass && k >= 10 && !k.is_multiple_of(3);
-        let style = if job.bypass { block_style::BYPASS } else { 0 };
+        let style = job.style;
+        let raw = |k: u32| style & block_style::BYPASS != 0 && k >= 10 && !k.is_multiple_of(3);
+        let reset = style & block_style::RESET != 0;
+        let segmark = style & block_style::SEGMARK != 0;
+        let predictable = style & block_style::ERTERM != 0;
         let mut k = 0;
         let mut stopped = false;
         while k < job.passes && !stopped {
@@ -337,6 +367,11 @@ impl<M: Magnitude> Block<'_, M> {
                 let mut bits = RawEncoder::new(out);
                 self.marks.clear();
                 while k < end {
+                    // Contexts reset at every pass boundary, raw passes'
+                    // included.
+                    if reset {
+                        cx = INITIAL;
+                    }
                     self.acc = Acc::default();
                     let (kind, plane) = pass(k, job.planes);
                     self.plane = plane;
@@ -348,17 +383,31 @@ impl<M: Magnitude> Block<'_, M> {
                     self.marks.push(bits.mark(out));
                     k += 1;
                 }
-                bits.flush(out);
+                if predictable {
+                    bits.flush_predictable(out);
+                } else {
+                    bits.flush(out);
+                }
                 mq::raw_lengths(&out[seg..], self.marks, self.lens);
             } else {
                 let mut mq = MqEncoder::new(out);
                 self.snaps.clear();
                 while k < end {
+                    if reset && k > 0 {
+                        cx = INITIAL;
+                    }
                     self.acc = Acc::default();
                     let (kind, plane) = pass(k, job.planes);
                     self.plane = plane;
                     self.shift = plane + self.frac;
                     self.pass(simd, kind, &mut mq, out, &mut cx);
+                    if segmark && matches!(kind, Kind::Cleanup) {
+                        // The segmentation symbol, 1010, in the uniform
+                        // context (D.5).
+                        for d in [1, 0, 1, 0] {
+                            mq.encode(out, &mut cx[CTX_UNIFORM], d);
+                        }
+                    }
                     let g = self.acc.gain(plane, self.frac, job.reversible);
                     gain += g;
                     passes.push(PassOut { len: 0, gain: g });
@@ -377,10 +426,19 @@ impl<M: Magnitude> Block<'_, M> {
                         (plane_gain, plane_bytes) = (gain, bytes);
                     }
                 }
-                mq.flush(out);
+                if predictable {
+                    mq.flush_predictable(out);
+                } else {
+                    mq.flush(out);
+                }
                 mq::pass_lengths(&out[seg..], self.snaps, self.lens);
             }
-            // The segment keeps only the bytes its last pass needs.
+            // The segment keeps only the bytes its last pass needs; under
+            // predictable termination, all it was flushed to (D.4.2), which
+            // a decoder checking it reads whole.
+            if predictable && let Some(last) = self.lens.last_mut() {
+                *last = (out.len() - seg) as u32;
+            }
             out.truncate(seg + self.lens.last().map_or(0, |&l| l as usize));
             let at = (seg - start) as u32;
             for (p, &len) in passes[first..].iter_mut().zip(self.lens.iter()) {
@@ -392,29 +450,22 @@ impl<M: Magnitude> Block<'_, M> {
     /// Codes a significance propagation or refinement pass in raw bits.
     #[inline(always)]
     fn raw_pass<S: Simd>(&mut self, simd: S, kind: Kind, bits: &mut RawEncoder, out: &mut Vec<u8>) {
-        let all = u64::MAX >> (64 - self.w);
         match kind {
             Kind::Significance => {
                 for s in 0..self.stripes {
                     let row = (s + 1) * self.stride + 1;
-                    let mut rest = self.columns(simd, row, propagates) & all;
-                    while rest != 0 {
-                        let x = rest.trailing_zeros() as usize;
-                        rest &= rest - 1;
-                        let changed = self.significance_raw(bits, out, s, row + x, x);
-                        rest |= u64::from(changed) << x << 1 & all;
-                    }
+                    each_column!(self, simd, row, propagates, |x| {
+                        self.significance_raw(bits, out, s, row + x, x)
+                    });
                 }
             }
             Kind::Refinement => {
                 for s in 0..self.stripes {
                     let row = (s + 1) * self.stride + 1;
-                    let mut rest = self.columns(simd, row, refines) & all;
-                    while rest != 0 {
-                        let x = rest.trailing_zeros() as usize;
-                        rest &= rest - 1;
+                    each_column!(self, simd, row, refines, |x| {
                         self.refinement_raw(bits, out, s, row + x, x);
-                    }
+                        false
+                    });
                 }
             }
             // A cleanup pass is always arithmetic coded.
@@ -431,40 +482,31 @@ impl<M: Magnitude> Block<'_, M> {
         out: &mut Vec<u8>,
         cx: &mut [u8; 19],
     ) {
-        let all = u64::MAX >> (64 - self.w);
         match kind {
             Kind::Significance => {
                 for s in 0..self.stripes {
                     let row = (s + 1) * self.stride + 1;
-                    let mut rest = self.columns(simd, row, propagates) & all;
-                    while rest != 0 {
-                        let x = rest.trailing_zeros() as usize;
-                        rest &= rest - 1;
-                        let changed = self.significance(mq, out, cx, s, row + x, x);
-                        rest |= u64::from(changed) << x << 1 & all;
-                    }
+                    each_column!(self, simd, row, propagates, |x| {
+                        self.significance(mq, out, cx, s, row + x, x)
+                    });
                 }
             }
             Kind::Refinement => {
                 for s in 0..self.stripes {
                     let row = (s + 1) * self.stride + 1;
-                    let mut rest = self.columns(simd, row, refines) & all;
-                    while rest != 0 {
-                        let x = rest.trailing_zeros() as usize;
-                        rest &= rest - 1;
+                    each_column!(self, simd, row, refines, |x| {
                         self.refinement(mq, out, cx, s, row + x, x);
-                    }
+                        false
+                    });
                 }
             }
             Kind::Cleanup => {
                 for s in 0..self.stripes {
                     let row = (s + 1) * self.stride + 1;
-                    let mut rest = self.columns(simd, row, cleans) & all;
-                    while rest != 0 {
-                        let x = rest.trailing_zeros() as usize;
-                        rest &= rest - 1;
+                    each_column!(self, simd, row, cleans, |x| {
                         self.cleanup(mq, out, cx, s, row + x, x);
-                    }
+                        false
+                    });
                     let keep = if s + 1 == self.stripes {
                         !VISITED_ALL | self.outside
                     } else {
@@ -478,16 +520,19 @@ impl<M: Magnitude> Block<'_, M> {
         }
     }
 
+    /// Which of the `n` columns, at most 64, from `row` have work by
+    /// `work`, a bit each.
     #[inline(always)]
     fn columns<S: Simd>(
         &self,
         simd: S,
         row: usize,
+        n: usize,
         work: impl Fn(S, u32x16<S>) -> mask32x16<S>,
     ) -> u64 {
         let mut found = 0;
         let mut x = 0;
-        while x < self.w {
+        while x < n {
             let v = u32x16::from_slice(simd, &self.words[row + x..row + x + 16]);
             found |= work(simd, v).to_bitmask() << x;
             x += 16;
@@ -515,9 +560,13 @@ impl<M: Magnitude> Block<'_, M> {
         self.words[i - 1] |= 1 << (3 * R + 5);
         self.words[i + 1] |= 1 << (3 * R + 3);
         if R == 0 {
-            self.words[i - s - 1] |= 1 << 17;
-            self.words[i - s] |= 1 << 16 | neg << 23;
-            self.words[i - s + 1] |= 1 << 15;
+            // Under vertically causal contexts the stripe above takes the
+            // stripe below as insignificant (D.7), in every context.
+            if !self.vcausal {
+                self.words[i - s - 1] |= 1 << 17;
+                self.words[i - s] |= 1 << 16 | neg << 23;
+                self.words[i - s + 1] |= 1 << 15;
+            }
         } else if R == 3 {
             self.words[i + s - 1] |= 1 << 2;
             self.words[i + s] |= 1 << 1 | neg << 18;

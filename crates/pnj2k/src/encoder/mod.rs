@@ -912,7 +912,9 @@ impl Encoder {
                 }
                 let data = self.coded.data.len();
                 self.passes.clear();
-                let bypass = band.style & block_style::BYPASS != 0;
+                // Each pass's length is kept where passes end codeword
+                // segments of their own.
+                let segments = band.style & (block_style::BYPASS | block_style::TERMALL) != 0;
                 let stop = if band.orient == Orient::Ll || skip.bound == 0 {
                     0.0
                 } else {
@@ -932,7 +934,7 @@ impl Encoder {
                             frac,
                             stop,
                             weight: band.weight,
-                            bypass,
+                            style: band.style,
                         }
                     };
                 }
@@ -947,7 +949,7 @@ impl Encoder {
                 self.lens.clear();
                 self.lens.extend(self.passes.iter().map(|p| p.len));
                 let lens = self.coded.lens.len() as u32;
-                if bypass {
+                if segments {
                     self.coded.lens.extend_from_slice(&self.lens);
                 }
                 let hull = self.coded.hull.len() as u32;
@@ -1164,20 +1166,6 @@ fn tile_parts(packets: &[Packet], mode: TileParts, t: u32) -> Result<Vec<u32>, E
 /// Refuses what the encoder does not write yet.
 fn refuse_unbuilt(p: &EncodeParams) -> Result<(), Error> {
     let not_yet = |what: &str| Err(Error::InvalidParameter(format!("{what}: not written yet")));
-    let styles = std::iter::once(p.block_style)
-        .chain(p.components.iter().filter_map(|(_, c)| c.block_style));
-    for s in styles {
-        if s.bits() & !BlockStyle::BYPASS.bits() != 0 {
-            return not_yet("code-block styles other than bypass");
-        }
-    }
-    let blocks = std::iter::once(p.code_blocks)
-        .chain(p.components.iter().filter_map(|(_, c)| c.code_blocks));
-    for (w, _) in blocks {
-        if w > 64 {
-            return not_yet("code-blocks wider than 64");
-        }
-    }
     if let Layers::Targets(t) = &p.layers
         && t.iter()
             .any(|l| matches!(l, Layer::Slope(_) | Layer::Psnr(_)))

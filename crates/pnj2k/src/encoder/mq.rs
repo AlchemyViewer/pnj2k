@@ -166,6 +166,22 @@ impl MqEncoder {
             self.push(out);
         }
     }
+
+    /// Flushes the codeword by predictable termination (D.4.2): the bits of
+    /// `c` that a decoder needs, pushed out byte by byte, and the byte in
+    /// hand unless it is 0xFF.
+    pub(crate) fn flush_predictable(mut self, out: &mut Vec<u8>) {
+        let mut k = 11 - self.ct as i32 + 1;
+        while k > 0 {
+            self.c <<= self.ct;
+            self.ct = 0;
+            self.byte_out(out);
+            k -= self.ct as i32;
+        }
+        if self.b != 0xFF {
+            self.push(out);
+        }
+    }
 }
 
 /// Raw bits (selective arithmetic coding bypass, D.6), written into a
@@ -214,6 +230,18 @@ impl RawEncoder {
     pub(crate) fn flush(self, out: &mut Vec<u8>) {
         if self.ct < self.cap {
             out.push((self.c << self.ct) as u8);
+        }
+    }
+
+    /// Ends the segment by predictable termination (D.6): the byte in hand
+    /// filled with alternating bits from a 0, and after an 0xFF, the byte
+    /// its stuffed bit begins filled the same way, so that the segment
+    /// never ends with 0xFF.
+    pub(crate) fn flush_predictable(mut self, out: &mut Vec<u8>) {
+        if self.ct < self.cap || self.cap == 7 {
+            for i in 0..self.ct {
+                self.put(out, i & 1);
+            }
         }
     }
 }
@@ -424,6 +452,54 @@ mod tests {
                 for (i, &b) in bits[..end].iter().enumerate() {
                     prop_assert_eq!(raw.bit(), u32::from(b), "run {} bit {}", k, i);
                 }
+            }
+        }
+
+        /// A codeword flushed by predictable termination decodes every
+        /// symbol, whole, and never ends with 0xFF.
+        #[test]
+        fn a_predictably_terminated_codeword_decodes(
+            symbols in proptest::collection::vec((0usize..4, proptest::bool::weighted(0.3)), 0..2000),
+        ) {
+            let mut out = Vec::new();
+            let mut enc = MqEncoder::new(&out);
+            let mut cx = [0u8, 3 << 1, 46 << 1, 4 << 1];
+            for &(k, d) in &symbols {
+                enc.encode(&mut out, &mut cx[k], u32::from(d));
+            }
+            enc.flush_predictable(&mut out);
+            prop_assert!(out.last() != Some(&0xFF));
+            prop_assert!(decodes(&out, &symbols));
+        }
+
+        /// Raw bits ended by predictable termination: the last byte filled
+        /// with alternating bits from a 0, a byte after a final 0xFF its
+        /// stuffed bit and seven such, and every bit reading back.
+        #[test]
+        fn raw_bits_end_predictably(
+            bits in proptest::collection::vec(proptest::bool::weighted(0.9), 0..400),
+        ) {
+            use crate::tier1::mq::Raw;
+            let mut out = Vec::new();
+            let mut enc = RawEncoder::new(&out);
+            for &b in &bits {
+                enc.put(&mut out, u32::from(b));
+            }
+            // The bits the last byte has room for, after those it holds.
+            let (held, room) = (enc.cap - enc.ct, enc.ct);
+            let after_ff = enc.cap == 7;
+            enc.flush_predictable(&mut out);
+            prop_assert!(out.last() != Some(&0xFF));
+            if held > 0 || after_ff {
+                let last = *out.last().unwrap();
+                let fill: u8 = (0..room).fold(0, |v, i| v << 1 | (i & 1) as u8);
+                prop_assert_eq!(last & ((1u16 << room) - 1) as u8, fill);
+            }
+            let mut data = out.clone();
+            data.extend_from_slice(&[0xFF, 0xFF]);
+            let mut raw = Raw::new(&data);
+            for (i, &b) in bits.iter().enumerate() {
+                prop_assert_eq!(raw.bit(), u32::from(b), "bit {}", i);
             }
         }
 

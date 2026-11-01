@@ -544,7 +544,9 @@ impl Allocator {
                     // end segments of their own (B.10.7.2), each it reaches
                     // into has a length of its own, else it has one.
                     pieces.clear();
-                    if band.style & crate::codestream::block_style::BYPASS != 0 {
+                    let terminated = crate::codestream::block_style::BYPASS
+                        | crate::codestream::block_style::TERMALL;
+                    if band.style & terminated != 0 {
                         let lens = &coded.lens[coded.blocks[g].lens as usize..];
                         let (mut done, mut at) = (u32::from(sent.passes), sent.len);
                         while done < u32::from(passes) {

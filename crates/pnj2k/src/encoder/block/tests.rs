@@ -8,7 +8,13 @@ use proptest::prelude::*;
 /// A block of quantised coefficients: sizes, orientation, and magnitudes
 /// with signs, mostly small, a few large, many zero.
 fn block() -> impl Strategy<Value = (usize, usize, Orient, Vec<u32>)> {
-    (1usize..=64, 1usize..=64, 0usize..4).prop_flat_map(|(w, h, o)| {
+    let sides = prop_oneof![
+        3 => (1usize..=64, 1usize..=64),
+        1 => (65usize..=1024, 1usize..=4),
+        1 => (1usize..=4, 65usize..=1024),
+        1 => (65usize..=128, 1usize..=32),
+    ];
+    (sides, 0usize..4).prop_flat_map(|((w, h), o)| {
         let orient = [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh][o];
         let sample = prop_oneof![
             6 => Just(0u32),
@@ -33,10 +39,9 @@ fn planes(data: &[u32], frac: u32) -> u32 {
 
 /// The contributions of the first `passes` passes of a block whose passes
 /// need `lens` bytes from its start, a codeword segment each under
-/// `bypass`: the bytes the last pass needs, or where `whole` every byte of
-/// the last segment.
-fn contributions(lens: &[u32], passes: usize, bypass: bool, whole: bool) -> Vec<Contribution> {
-    let style = if bypass { block_style::BYPASS } else { 0 };
+/// `style` (bypass, or termination on each pass): the bytes the last pass
+/// needs, or where `whole` every byte of the last segment.
+fn contributions(lens: &[u32], passes: usize, style: u8, whole: bool) -> Vec<Contribution> {
     let mut out = Vec::new();
     let mut k = 0;
     while k < passes {
@@ -67,14 +72,14 @@ fn decode(
     h: usize,
     orient: Orient,
     planes: u32,
-    bypass: bool,
+    style: u8,
     reversible: bool,
 ) -> Vec<f64> {
     let blk = DecBlock {
         width: w as u32,
         height: h as u32,
         orient,
-        style: if bypass { block_style::BYPASS } else { 0 },
+        style,
         planes,
         contributions,
     };
@@ -118,13 +123,13 @@ proptest! {
 
     /// Every pass decodes from the length found for it, to what its whole
     /// codeword segments decode to over the same passes, and removes the
-    /// squared error the coder says it does, with and without bypass.
+    /// squared error the coder says it does, under every code-block style.
     #[test]
     fn passes_decode_from_their_lengths(
         (w, h, orient, data) in block(),
         reversible: bool,
         fraction: bool,
-        bypass: bool,
+        style in 0u8..64,
     ) {
         // Irreversible magnitudes may carry fraction bits below plane 0;
         // those below one step code nothing, and count as zero.
@@ -135,7 +140,7 @@ proptest! {
         let total = 3 * p - 2;
         let mut out = Vec::new();
         let mut passes = Vec::new();
-        let job = Job { data: &data, width: w, height: h, orient, planes: p, passes: total, reversible, frac, stop: 0.0, weight: 1.0, bypass };
+        let job = Job { data: &data, width: w, height: h, orient, planes: p, passes: total, reversible, frac, stop: 0.0, weight: 1.0, style };
         Coder::default().code(Level::new(), &job, &mut out, &mut passes);
         prop_assert_eq!(passes.len() as u32, total);
         let lens: Vec<u32> = passes.iter().map(|p| p.len).collect();
@@ -147,11 +152,11 @@ proptest! {
             prop_assert!(l == 0 || out[l as usize - 1] != 0xFF, "a pass ends with 0xFF at {}", l);
         }
         let mut before = error(&data, &vec![0.0; w * h], reversible, frac);
-        let n = (w, h, orient, p, bypass, reversible);
+        let n = (w, h, orient, p, style, reversible);
         let run = |c: &[Contribution]| decode(&out, c, n.0, n.1, n.2, n.3, n.4, n.5);
         for k in 0..total as usize {
-            let whole = run(&contributions(&lens, k + 1, bypass, true));
-            let cut = run(&contributions(&lens, k + 1, bypass, false));
+            let whole = run(&contributions(&lens, k + 1, style, true));
+            let cut = run(&contributions(&lens, k + 1, style, false));
             prop_assert_eq!(&whole, &cut, "pass {} at {} bytes", k, lens[k]);
             let after = error(&data, &whole, reversible, frac);
             let gain = passes[k].gain;
@@ -161,7 +166,7 @@ proptest! {
         }
         // Every pass decoded: the coefficients exactly, or to the middle of
         // their last step.
-        let last = run(&contributions(&lens, total as usize, bypass, true));
+        let last = run(&contributions(&lens, total as usize, style, true));
         for (&v, &r) in data.iter().zip(&last) {
             let m = f64::from((v & !NEG) >> frac);
             let want = if reversible || m == 0.0 { m } else { m + 0.5 };
@@ -204,7 +209,7 @@ proptest! {
     fn deep_passes_decode_from_their_lengths(
         (w, h, orient, depth, data) in deep_block(),
         reversible: bool,
-        bypass: bool,
+        style in 0u8..64,
     ) {
         let frac = if reversible { 0 } else { 6 };
         let mag = |v: u64| v & !(1 << 63);
@@ -216,11 +221,11 @@ proptest! {
         let total = 3 * p - 2;
         let mut out = Vec::new();
         let mut passes = Vec::new();
-        let job = Job { data: &data, width: w, height: h, orient, planes: p, passes: total, reversible, frac, stop: 0.0, weight: 1.0, bypass };
+        let job = Job { data: &data, width: w, height: h, orient, planes: p, passes: total, reversible, frac, stop: 0.0, weight: 1.0, style };
         Coder::default().code(Level::new(), &job, &mut out, &mut passes);
         prop_assert_eq!(passes.len() as u32, total);
         let lens: Vec<u32> = passes.iter().map(|p| p.len).collect();
-        let n = (w, h, orient, p, bypass, reversible);
+        let n = (w, h, orient, p, style, reversible);
         let run = |c: &[Contribution]| decode(&out, c, n.0, n.1, n.2, n.3, n.4, n.5);
         let half = if reversible { 0.0 } else { 0.5 };
         let err = |recon: &[f64]| -> f64 {
@@ -235,8 +240,8 @@ proptest! {
         };
         let mut before = err(&vec![0.0; w * h]);
         for k in 0..total as usize {
-            let whole = run(&contributions(&lens, k + 1, bypass, true));
-            let cut = run(&contributions(&lens, k + 1, bypass, false));
+            let whole = run(&contributions(&lens, k + 1, style, true));
+            let cut = run(&contributions(&lens, k + 1, style, false));
             prop_assert_eq!(&whole, &cut, "pass {} at {} bytes", k, lens[k]);
             let after = err(&whole);
             // The figures are summed in f64 past 32 bit-planes.
@@ -244,7 +249,7 @@ proptest! {
                 "pass {}: removed {} but coded {}", k, before - after, passes[k].gain);
             before = after;
         }
-        let last = run(&contributions(&lens, total as usize, bypass, true));
+        let last = run(&contributions(&lens, total as usize, style, true));
         for (&v, &r) in data.iter().zip(&last) {
             let m = (mag(v) >> frac) as f64;
             let want = if reversible || m == 0.0 { m } else { m + 0.5 };
@@ -279,14 +284,15 @@ fn the_specialised_decoder_agrees() {
         frac: 0,
         stop: 0.0,
         weight: 1.0,
-        bypass: false,
+        style: 0,
     };
     for bypass in [false, true] {
+        let style = if bypass { block_style::BYPASS } else { 0 };
         let mut out = Vec::new();
         let mut passes = Vec::new();
-        Coder::default().code(Level::new(), &Job { bypass, ..job }, &mut out, &mut passes);
+        Coder::default().code(Level::new(), &Job { style, ..job }, &mut out, &mut passes);
         let lens: Vec<u32> = passes.iter().map(|p| p.len).collect();
-        let contributions = contributions(&lens, lens.len(), bypass, true);
+        let contributions = contributions(&lens, lens.len(), style, true);
         let blk = DecBlock {
             width: w as u32,
             height: h as u32,

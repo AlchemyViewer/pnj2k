@@ -50,7 +50,13 @@ fn decode_everywhere(bytes: &[u8], layers: u16) -> Result<Vec<Vec<i64>>, TestCas
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+    // Cases the layout or the coefficients rule out, or a decoder cannot
+    // take, are rejected rather than drawn around.
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        max_global_rejects: 1 << 16,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn any_valid_parameters_decode_strictly(c in case()) {

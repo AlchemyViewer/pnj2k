@@ -2,7 +2,7 @@
 //! OpenJPEG standing in for the reference decoder): what pnj2k encodes
 //! with any valid combination of parameters, OpenJPEG decodes, to pnj2k's
 //! own decode: reversible components bit for bit, irreversible ones within
-//! 2, at full resolution and one reduction.
+//! 2 of an 8-bit range, at full resolution and one reduction.
 
 #![cfg(feature = "openjpeg")]
 
@@ -15,7 +15,13 @@ use pnj2k_oracle::openjpeg;
 use proptest::prelude::*;
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+    // Cases the layout or the coefficients rule out, or a decoder cannot
+    // take, are rejected rather than drawn around.
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        max_global_rejects: 1 << 16,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn openjpeg_decodes_what_pnj2k_encodes(c in case()) {
@@ -54,7 +60,9 @@ proptest! {
             for (k, (a, b)) in ours.planes().iter().zip(&theirs).enumerate() {
                 prop_assert_eq!((a.width(), a.height()), (b.width, b.height), "component {}", k);
                 let exact = is_reversible(&bytes, k);
-                let tolerance = if exact { 0 } else { 2 };
+                // Within 2 of an 8-bit range, as wide again for each bit
+                // past 8.
+                let tolerance = if exact { 0 } else { 2u64 << a.precision().saturating_sub(8) };
                 for y in 0..a.height() {
                     for x in 0..a.width() {
                         let (u, v) = (a.get(x, y), i64::from(b.samples[(y * b.width + x) as usize]));
