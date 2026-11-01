@@ -79,13 +79,28 @@ pub(crate) fn tile_header_len(plt: Option<&[u32]>) -> usize {
     12 + plt.map_or(0, plt_len) + 2
 }
 
-/// The bytes the PLT segments for packets of `lens` take.
+/// The most bytes of packet lengths one PLT segment holds, below the
+/// 65,532 its length field allows.
+const PLT_SEGMENT: usize = 65_000;
+
+/// The bytes the PLT segments for packets of `lens` take, split as
+/// [`tile_header`] splits them: a length never spans two segments, so a
+/// segment closes before the length that would take it past
+/// [`PLT_SEGMENT`]. Each segment adds its marker, length and index.
 pub(crate) fn plt_len(lens: &[u32]) -> usize {
-    let body: usize = lens.iter().map(|&l| plt_bytes(l)).sum();
-    // A segment holds at most 65535 - 3 bytes of lengths; a length never
-    // spans two.
-    let segments = body.div_ceil(65_000).max(1);
-    body + 5 * segments
+    let mut total = 0;
+    let mut segments = 1;
+    let mut seg = 0;
+    for &l in lens {
+        let n = plt_bytes(l);
+        if seg + n > PLT_SEGMENT {
+            segments += 1;
+            seg = 0;
+        }
+        seg += n;
+        total += n;
+    }
+    total + 5 * segments
 }
 
 fn plt_bytes(len: u32) -> usize {
@@ -121,7 +136,7 @@ pub(crate) fn tile_header(
         };
         for &l in lens {
             let n = plt_bytes(l);
-            if seg.len() + n > 65_000 {
+            if seg.len() + n > PLT_SEGMENT {
                 flush(&mut seg, out, &mut index);
             }
             for i in (0..n).rev() {
@@ -157,5 +172,17 @@ mod tests {
         let most = (1usize << 32) - 1 - tile_header_len(Some(&lens));
         assert!(tile_header(&mut Vec::new(), Some(&lens), most).is_ok());
         assert!(tile_header(&mut Vec::new(), Some(&lens), most + 1).is_err());
+    }
+
+    #[test]
+    fn packet_lengths_take_the_bytes_counted_for_them() {
+        // Three-byte lengths fill a segment to 64,998 bytes, so 43,333 of
+        // them take three segments, not the two their bytes would fill.
+        for (n, len) in [(1, 1), (43_333, 20_000), (13_001, u32::MAX), (100_000, 127)] {
+            let lens = vec![len; n];
+            let mut out = Vec::new();
+            tile_header(&mut out, Some(&lens), 0).unwrap();
+            assert_eq!(out.len(), tile_header_len(Some(&lens)), "{n} of {len}");
+        }
     }
 }
