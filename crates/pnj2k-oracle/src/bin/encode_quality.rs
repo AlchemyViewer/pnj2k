@@ -18,8 +18,9 @@
 //! Encoders: `pnj2k` (the defaults), `pnj2k-off`, `pnj2k-chroma`,
 //! `pnj2k-d<pixels a degree>`, `pnj2k-plt` (packet lengths), `pnj2k-nocap`
 //! (no quality cap), `pnj2k-cw<w1>/<w2>/...` (chroma weights by level, the
-//! last repeated), and any of those joined with `+plt`, `+nocap` or
-//! `+noskip` (every pass coded);
+//! last repeated), and any of those joined with `+plt`, `+nocap`,
+//! `+noskip` (every pass coded), `+lossless`, `+data` or `+normal` (the
+//! content);
 //! `openjpeg` (no weights), `openjpeg-w` (the viewer's component weights);
 //! `ref`. `--sizes` writes each pnj2k encode's header and packet length
 //! bytes and each layer's end.
@@ -33,7 +34,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use pnj2k::{Codestream, DecodeRequest, EncodeParams, ImageRef, Mode, PixelFormat, Weighting};
+use pnj2k::{
+    Codestream, Content, DecodeRequest, EncodeParams, ImageRef, Mode, PixelFormat, Weighting,
+};
 use pnj2k_oracle::command::{Command, EncodeCommand};
 use pnj2k_oracle::quality::{self, Image};
 use pnj2k_oracle::{Decoder, openjpeg};
@@ -155,6 +158,9 @@ fn pnj2k_params(name: &str) -> Option<EncodeParams> {
             "nocap" => p = p.quality_cap(None),
             "noskip" => p = p.pass_skipping(false),
             "off" => p = p.weighting(Weighting::Off),
+            "lossless" => p = p.reversible(true),
+            "data" => p = p.content(Content::Data),
+            "normal" => p = p.content(Content::Normal),
             _ => return None,
         }
     }
