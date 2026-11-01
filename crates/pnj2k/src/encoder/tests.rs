@@ -289,7 +289,7 @@ proptest! {
         prop_assert_eq!(info.levels, 5);
         prop_assert_eq!(info.tiles, 1);
         prop_assert_eq!((info.code_block_width, info.code_block_height), (64, 64));
-        prop_assert_eq!(cs.comments()[0].text(), Some("pnj2k test"));
+        prop_assert_eq!(cs.comments()[0].text(), Some("pnj2k test".into()));
         for reduce in 0..=5 {
             decode_all(&bytes, reduce);
         }

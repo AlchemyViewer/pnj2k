@@ -124,7 +124,7 @@ fn ff3x_markers_are_skipped_silently() {
     b.extend(tile_part(0, &header, &[0, 0], None));
     let b = eoc(b);
     let cs = Codestream::parse(&b, Mode::Strict).unwrap();
-    assert_eq!(cs.comments()[0].text(), Some("hi"));
+    assert_eq!(cs.comments()[0].text().as_deref(), Some("hi"));
     assert_eq!(probe(&b).unwrap().width, 8);
 }
 
@@ -805,4 +805,23 @@ fn part_2_capabilities_in_rsiz_are_refused() {
     for rsiz in [0x8000, 0x0001, 0x0307] {
         assert!(lenient(&with_rsiz(rsiz)).warnings().is_empty());
     }
+}
+
+#[test]
+fn comment_text_is_latin_9() {
+    let comment = |registration, data: &[u8]| Comment {
+        registration,
+        data: data.to_vec(),
+    };
+    let latin = comment(1, b"caf\xE9 \xA4 \xA6\xA8\xB4\xB8\xBC\xBD\xBE \xA3");
+    assert_eq!(
+        latin.text().as_deref(),
+        Some("caf\u{E9} \u{20AC} \u{160}\u{161}\u{17D}\u{17E}\u{152}\u{153}\u{178} \u{A3}")
+    );
+    let ascii = comment(1, b"pnj2k");
+    assert!(matches!(
+        ascii.text(),
+        Some(std::borrow::Cow::Borrowed("pnj2k"))
+    ));
+    assert_eq!(comment(0, b"pnj2k").text(), None);
 }

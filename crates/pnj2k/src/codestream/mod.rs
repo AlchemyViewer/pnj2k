@@ -34,6 +34,7 @@ mod probe;
 mod reader;
 mod segments;
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette};
@@ -111,21 +112,41 @@ impl CodingParams {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Comment {
-    /// 0 for binary data, 1 for ISO/IEC 8859-15 text.
+    /// The registration value (Rcom, T.800 Table A.44): 0 for binary data,
+    /// 1 for ISO/IEC 8859-15 (Latin-9) text; other values are reserved.
     pub registration: u16,
     /// The comment's bytes.
     pub data: Vec<u8>,
 }
 
 impl Comment {
-    /// The comment as text, where it is registered as text and its bytes
-    /// are ASCII or UTF-8.
-    pub fn text(&self) -> Option<&str> {
-        if self.registration == 1 {
-            std::str::from_utf8(&self.data).ok()
-        } else {
+    /// The comment as text, where it is registered as text (Rcom 1): its
+    /// bytes read as ISO/IEC 8859-15, one character per byte. It borrows
+    /// the bytes where every one is ASCII.
+    pub fn text(&self) -> Option<Cow<'_, str>> {
+        if self.registration != 1 {
             None
+        } else if self.data.is_ascii() {
+            std::str::from_utf8(&self.data).ok().map(Cow::Borrowed)
+        } else {
+            Some(Cow::Owned(self.data.iter().map(|&b| latin_9(b)).collect()))
         }
+    }
+}
+
+/// The character a byte is in ISO/IEC 8859-15: the byte's own code point,
+/// as in ISO/IEC 8859-1, but for the eight that Latin-9 reassigns.
+fn latin_9(b: u8) -> char {
+    match b {
+        0xA4 => '\u{20AC}',
+        0xA6 => '\u{160}',
+        0xA8 => '\u{161}',
+        0xB4 => '\u{17D}',
+        0xB8 => '\u{17E}',
+        0xBC => '\u{152}',
+        0xBD => '\u{153}',
+        0xBE => '\u{178}',
+        _ => char::from(b),
     }
 }
 
