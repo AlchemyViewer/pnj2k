@@ -31,7 +31,9 @@ use crate::output::{
 use crate::pipeline::{self, Chain, Ctx, Lane, Ops, Setup};
 use crate::tier1;
 use crate::tier2::{self, Keep, Packets, TilePackets};
-use crate::tile::{Contribution, Tile, TileParams, component_rect, rect_at_level};
+use crate::tile::{
+    CompParams, Contribution, Orient, Tile, TileParams, band_rect, component_rect, rect_at_level,
+};
 use crate::transform::kernels::{self, FIX};
 use crate::transform::vector;
 use crate::transform::{BandBuf, Coef, synthesize_level};
@@ -650,7 +652,6 @@ impl Decoder {
     ) -> Result<Planes, Error> {
         let (comps, area, mut w) = self.start(cs, data, req)?;
         let siz = &cs.siz;
-        let n = siz.components.len();
         let mut planes = Vec::with_capacity(comps.len());
         let mut bytes = extra;
         for c in comps.clone() {
@@ -660,9 +661,8 @@ impl Decoder {
             bytes = bytes.saturating_add(rect.area() * if wide { 8 } else { 4 });
             planes.push((rect, comp, wide));
         }
-        let lines = 2 * 8 * tile_area(cs) + 4 * level_lines(cs, req);
         bytes = bytes
-            .saturating_add(lines * n.min(4) as u64)
+            .saturating_add(chain_bytes(cs, req))
             .saturating_add(tier1_bytes(cs, req));
         limits::check("decoded bytes", bytes, cs.limits.max_decoded_bytes)?;
         self.counted = bytes;
@@ -860,7 +860,10 @@ impl Decoder {
                 let tc = &tile.comps[c];
                 let top = tile.comp_resolutions(c)[usize::from(tc.levels - req.reduce)].rect;
                 let window = top.intersect(comp_area(&cs.siz, c, req.reduce, area));
-                (choose_path(cs, p, tile, c, req), window)
+                (
+                    path_of(&p.comps[c], cs.siz.components[c].precision, req),
+                    window,
+                )
             } else {
                 (Path::Deep, Rect::default())
             };
@@ -1381,18 +1384,24 @@ fn area_len(rect: Rect) -> Result<usize, Error> {
     usize::try_from(rect.area()).map_err(|_| Error::OutOfMemory)
 }
 
-/// How component `c` of a tile is synthesised.
-fn choose_path(
-    cs: &Codestream,
-    p: &TileParams,
-    tile: &Tile,
-    c: usize,
-    req: &DecodeRequest<'_>,
-) -> Path {
-    let cp = &p.comps[c];
-    let precision = cs.siz.components[c].precision;
-    let top = tile.comps[c].levels - req.reduce;
-    let planes = max_planes(tile, c, top, i32::from(cp.roi_shift));
+/// How a tile-component of parameters `cp` and `precision` bits is
+/// synthesised, from the headers alone: its bit-planes are the most any
+/// subband it decodes has, the guard bits and its step's exponent less one
+/// (E.1), and the region-of-interest shift.
+fn path_of(cp: &CompParams, precision: u8, req: &DecodeRequest<'_>) -> Path {
+    let levels = cp.style.levels;
+    let top = levels.saturating_sub(req.reduce);
+    // Each subband of resolutions 0 to `top`: its index in the order of
+    // T.800 F.3.1 and its level.
+    let bands = std::iter::once((0, levels)).chain(
+        (1..=top)
+            .flat_map(|r| (0..3).map(move |b| (1 + 3 * (usize::from(r) - 1) + b, levels - r + 1))),
+    );
+    let planes = bands
+        .filter_map(|(index, nb)| cp.quant.step(index, nb, levels))
+        .map(|(eps, _)| i32::from(cp.quant.guard_bits) + eps - 1 + i32::from(cp.roi_shift))
+        .max()
+        .unwrap_or(0);
     if cp.style.reversible {
         if precision <= 8 && planes <= 14 {
             Path::Rev16
@@ -1425,6 +1434,9 @@ struct Parts<'d> {
 
 fn copy_line<T: Lane>(dst: &mut Vec<T>, src: &[T]) {
     dst.clear();
+    if dst.capacity() < src.len() {
+        *dst = Vec::with_capacity(src.len());
+    }
     dst.extend_from_slice(src);
 }
 
@@ -1544,6 +1556,9 @@ impl Parts<'_> {
             let c = first + k;
             let bytes = &mut self.bytes[k];
             bytes.clear();
+            if bytes.capacity() < width {
+                *bytes = Vec::with_capacity(width);
+            }
             match self.paths[c] {
                 Path::Irr16 => bytes.extend(
                     self.lines16[c][..width]
@@ -1729,29 +1744,100 @@ impl Shape {
     }
 }
 
-/// The samples of a tile's largest area, which the working memory of a
-/// tile's strips is counted by.
-fn tile_area(cs: &Codestream) -> u64 {
-    let siz = &cs.siz;
-    u64::from(siz.tw.min(siz.x1 - siz.x0)) * u64::from(siz.th.min(siz.y1 - siz.y0))
-}
-
-/// The most samples a tile-component's lines hold, at a tile's largest
-/// size: its levels' ([`pipeline::line_samples`]), and two lines more,
-/// for the line it hands out and the pixels made of it.
-fn level_lines(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
-    let siz = &cs.siz;
-    let (w, h) = (siz.tw.min(siz.x1 - siz.x0), siz.th.min(siz.y1 - siz.y0));
-    pipeline::line_samples(w, h, req.reduce, req.region.is_some()) + 2 * u64::from(w)
-}
-
-/// The working memory a decode into 8-bit pixels counts for the strips
-/// and lines of a tile, up to four components of four bytes per sample of
-/// the tile's area and of the levels' lines, and for its code-block
-/// decoder ([`tier1_bytes`]).
+/// The working memory a decode into 8-bit pixels counts beside the pixels:
+/// its chains ([`chain_bytes`]) and its code-block decoder
+/// ([`tier1_bytes`]).
 fn line_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
-    let comps = cs.siz.components.len().min(MAX_CHANNELS) as u64;
-    (4 * (tile_area(cs) + level_lines(cs, req)) * comps).saturating_add(tier1_bytes(cs, req))
+    chain_bytes(cs, req).saturating_add(tier1_bytes(cs, req))
+}
+
+/// The bytes the line-based chains of a decode hold, from the headers. A
+/// decoder keeps one chain per component and sample type, and each strip
+/// and level of a chain at the most any tile has needed of it, so each
+/// counts at the largest it takes in any tile of its component that uses
+/// that sample type, at the tile's own size and levels: a strip a row of
+/// its subband's code-blocks, a level its ring and the two halves it lifts
+/// a line in. Beside them, each component's line handed out, for each
+/// sample type, and the pixels made of it. Tiles decoded whole count their
+/// own as they come.
+fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
+    let Ok((comps, _)) = requested(cs, req) else {
+        return 0;
+    };
+    let siz = &cs.siz;
+    let n = siz.components.len();
+    let deep = req.region.is_some();
+    let wanted = |c: usize| (usize::from(comps.start)..usize::from(comps.end)).contains(&c);
+    // The components asked for, and those the colour transform joins.
+    let partners = (0..3.min(n)).filter(|&c| !wanted(c));
+    let mut total = 0u64;
+    for c in (usize::from(comps.start)..usize::from(comps.end)).chain(partners) {
+        let comp = siz.components[c];
+        // Per sample type: each strip's samples, each level's ring and
+        // half-line, and the widest line handed out.
+        let mut strips = [[0u64; 1 + 3 * 32]; 3];
+        let mut rings = [[0u64; 32]; 3];
+        let mut halves = [[0u64; 32]; 3];
+        let mut lines = [0u64; 3];
+        let mut tops = [None::<u8>; 3];
+        for t in 0..siz.tiles() {
+            let p = cs.tile_params(t);
+            let Some(cp) = (c < p.comps.len()).then(|| &p.comps[c]) else {
+                continue;
+            };
+            let joins = p.mct && n >= 3 && (0..3).any(wanted);
+            if !wanted(c) && !joins {
+                continue;
+            }
+            let lane = match path_of(cp, comp.precision, req) {
+                Path::Rev16 | Path::Irr16 => 0,
+                Path::Rev32 => 1,
+                Path::Irr32 => 2,
+                Path::Deep => continue,
+            };
+            let levels = cp.style.levels;
+            let Some(top) = levels.checked_sub(req.reduce) else {
+                continue;
+            };
+            let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
+            let rows = 1u64 << cp.style.ycb;
+            let mut strip = |k: usize, nb: u8, orient: Orient| {
+                let band = band_rect(tc, nb.into(), orient);
+                let s = rows.min(band.height().into()) * u64::from(band.width());
+                strips[lane][k] = strips[lane][k].max(s);
+            };
+            strip(0, levels, Orient::Ll);
+            for r in 1..=top {
+                let (ring, half) =
+                    pipeline::level_samples(rect_at_level(tc, (levels - r).into()), deep);
+                let j = usize::from(r) - 1;
+                rings[lane][j] = rings[lane][j].max(ring);
+                halves[lane][j] = halves[lane][j].max(half);
+                for (b, orient) in [Orient::Hl, Orient::Lh, Orient::Hh].into_iter().enumerate() {
+                    strip(1 + 3 * j + b, levels - r + 1, orient);
+                }
+            }
+            let width = rect_at_level(tc, (levels - top).into()).width();
+            lines[lane] = lines[lane].max(width.into());
+            tops[lane] = tops[lane].max(Some(top));
+        }
+        let mut widest = 0;
+        for lane in 0..3 {
+            let samples = strips[lane].iter().sum::<u64>()
+                + rings[lane].iter().sum::<u64>()
+                + 2 * halves[lane].iter().sum::<u64>()
+                + lines[lane];
+            let size = if lane == 0 { 2 } else { 4 };
+            total = total.saturating_add(samples.saturating_mul(size));
+            if let Some(top) = tops[lane] {
+                total = total.saturating_add(pipeline::chain_struct_bytes(top));
+            }
+            widest = widest.max(lines[lane]);
+        }
+        // The pixels a line of the component makes.
+        total = total.saturating_add(widest);
+    }
+    total
 }
 
 /// The bytes a decode's code-block decoder holds: its buffers

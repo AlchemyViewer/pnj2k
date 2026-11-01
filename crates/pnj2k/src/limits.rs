@@ -42,13 +42,15 @@ pub struct Limits {
     /// The most code-blocks, and the most precincts, in one tile, checked as
     /// a decode lays the tile out.
     pub max_code_blocks: u64,
-    /// The most memory a decode may take for samples: the output and the
-    /// working planes together, in bytes.
+    /// The most memory a decode may take for samples, in bytes: the output,
+    /// the working planes, the strips and lines of the inverse transform
+    /// and the code-block decoder's buffers together.
     pub max_decoded_bytes: u64,
     /// The most memory the layout of code-blocks, precincts and their tag
-    /// trees may take, in bytes: one tile's, for a decode or
-    /// [`reach`](crate::Codestream::reach), and every tile's together for a
-    /// codestream that [`extend`](crate::Codestream::extend) has read.
+    /// trees, with the contributions its packets add, may take, in bytes:
+    /// one tile's, for a decode or [`reach`](crate::Codestream::reach), and
+    /// every tile's together for a codestream that
+    /// [`extend`](crate::Codestream::extend) has read.
     pub max_layout_bytes: u64,
 }
 
@@ -136,9 +138,14 @@ pub(crate) fn check(what: &'static str, value: u64, limit: u64) -> Result<(), Er
 
 /// Lengthens `v` to `len` with `value` where it is shorter, reserving only
 /// the room that takes, so that a buffer kept between blocks or tiles holds
-/// what the largest of them needs and no more.
+/// what the largest of them needs and no more. Where it needs more room it
+/// lets its buffer go before taking the larger one, so that it never holds
+/// both, and keeps its contents only where it had room.
 pub(crate) fn grow_exact<T: Clone>(v: &mut Vec<T>, len: usize, value: T) {
     if v.len() < len {
+        if v.capacity() < len {
+            *v = Vec::new();
+        }
         v.reserve_exact(len - v.len());
         v.resize(len, value);
     }

@@ -280,9 +280,10 @@ pub struct pnj2k_parse_params {
     /// Must be zero; reserved for a later field.
     pub reserved: u32,
     /// The most memory the layout of code-blocks, precincts and their tag
-    /// trees may take, in bytes: one tile's, for a decode or a reach, and
-    /// every tile's together for a codestream that `pnj2k_codestream_extend`
-    /// has read; 0 for the default, 256 MiB.
+    /// trees, with the contributions its packets add, may take, in bytes:
+    /// one tile's, for a decode or a reach, and every tile's together for a
+    /// codestream that `pnj2k_codestream_extend` has read; 0 for the
+    /// default, 256 MiB.
     pub max_layout_bytes: u64,
 }
 

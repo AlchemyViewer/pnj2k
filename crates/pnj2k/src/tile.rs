@@ -272,7 +272,7 @@ pub(crate) fn rect_at_level(r: Rect, e: u32) -> Rect {
 }
 
 /// A subband's area (T.800 B.5): `ceil((tc - 2^(nb-1) * ob) / 2^nb)`.
-fn band_rect(tc: Rect, nb: u32, orient: Orient) -> Rect {
+pub(crate) fn band_rect(tc: Rect, nb: u32, orient: Orient) -> Rect {
     let (xob, yob) = orient.offsets();
     let edge = |v: u32, ob: u32| -> u32 {
         if nb == 0 {
@@ -303,7 +303,7 @@ pub(crate) fn precinct_counts(rr: Rect, ppx: u8, ppy: u8) -> (u32, u32) {
 }
 
 /// The bytes `n` items of `T` take.
-fn items<T>(n: u64) -> u64 {
+pub(crate) fn items<T>(n: u64) -> u64 {
     n.saturating_mul(size_of::<T>() as u64)
 }
 
@@ -559,6 +559,7 @@ impl Tile {
             + held(&self.precincts)
             + held(&self.precinct_bands)
             + held(&self.blocks)
+            + held(&self.contributions)
             + held(&self.broken)
             + self.tags.bytes()
     }

@@ -253,6 +253,8 @@ fn a_decode_holds_no_more_than_its_limit() {
         ("tall strip", texture(8, 2048, 3, false, 7)),
         ("lossy grey", texture(128, 128, 1, false, 8)),
         ("lossy RGB of 64x64 blocks", texture(192, 128, 3, false, 9)),
+        ("tiles of both wavelets", mixed_tiles()),
+        ("a narrow tile, then a wide one", offset_tiles()),
     ];
     for (name, data) in &streams {
         // Each stream is one tile, whose layout every decode of it lays.
@@ -278,6 +280,81 @@ fn a_decode_holds_no_more_than_its_limit() {
             );
         }
     }
+}
+
+/// One 8-bit component of 1024 by 32 in two tiles of 512 by 32, with empty
+/// packets: the first one level of the 5/3, the second five of the 9/7, so
+/// that a decoder keeps a chain of 16-bit samples and one of floats, each
+/// of its own levels.
+fn mixed_tiles() -> Vec<u8> {
+    let segment = |b: &mut Vec<u8>, code: u16, body: &[u8]| {
+        b.extend_from_slice(&code.to_be_bytes());
+        b.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        b.extend_from_slice(body);
+    };
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [1024u32, 32, 0, 0, 512, 32, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+    segment(&mut b, 0xFF51, &siz);
+    // Five levels of the 9/7, steps derived from one.
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 5, 4, 4, 0, 0]);
+    segment(&mut b, 0xFF5C, &[2 << 5 | 1, 8 << 3, 0]);
+    // Each tile-part: its header segments, then one empty packet per
+    // resolution.
+    let tile = |b: &mut Vec<u8>, index: u16, header: &[u8], packets: usize| {
+        let psot = (12 + header.len() + 2 + packets) as u32;
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10]);
+        b.extend_from_slice(&index.to_be_bytes());
+        b.extend_from_slice(&psot.to_be_bytes());
+        b.extend_from_slice(&[0, 1]);
+        b.extend_from_slice(header);
+        b.extend_from_slice(&[0xFF, 0x93]);
+        b.extend(std::iter::repeat_n(0, packets));
+    };
+    // The first tile: one level of the 5/3, no quantisation.
+    let mut first = Vec::new();
+    segment(&mut first, 0xFF52, &[0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    segment(
+        &mut first,
+        0xFF5C,
+        &[2 << 5, 9 << 3, 10 << 3, 10 << 3, 11 << 3],
+    );
+    tile(&mut b, 0, &first, 2);
+    tile(&mut b, 1, &[], 6);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+/// One 8-bit component in two tiles of the 8192 by 32 grid from x 3300,
+/// one level of the 5/3, empty packets: the first tile 4892 wide, the
+/// second 8192, so that each of the decoder's buffers grows by less than
+/// it holds.
+fn offset_tiles() -> Vec<u8> {
+    let segment = |b: &mut Vec<u8>, code: u16, body: &[u8]| {
+        b.extend_from_slice(&code.to_be_bytes());
+        b.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        b.extend_from_slice(body);
+    };
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [16384u32, 32, 3300, 0, 8192, 32, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+    segment(&mut b, 0xFF51, &siz);
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    segment(&mut b, 0xFF5C, &[2 << 5, 9 << 3, 10 << 3, 10 << 3, 11 << 3]);
+    for index in 0u16..2 {
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10]);
+        b.extend_from_slice(&index.to_be_bytes());
+        b.extend_from_slice(&16u32.to_be_bytes());
+        b.extend_from_slice(&[0, 1, 0xFF, 0x93, 0, 0]);
+    }
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
 }
 
 /// One 8-bit component of `side` by `side` in one tile, one level of the

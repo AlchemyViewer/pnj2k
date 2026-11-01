@@ -47,7 +47,7 @@ pub(crate) use tagtree::TagTrees;
 
 use crate::codestream::{Codestream, Rect, block_style};
 use crate::error::Warnings;
-use crate::tile::{CodeBlock, Contribution, NONE, Precinct, Tile, TileParams};
+use crate::tile::{CodeBlock, Contribution, NONE, Precinct, Tile, TileParams, items};
 use crate::{Error, Warning, limits};
 use bits::Bad;
 use progression::{Order, Packet};
@@ -873,6 +873,21 @@ impl Reader<'_, '_> {
                     if pkt.layer >= self.keep.layers || cb.passes >= entry.max_passes {
                         tile.blocks[bi].closed = true;
                     } else {
+                        // The list doubles as it grows, counted with the
+                        // layout before it does.
+                        let list = &tile.contributions;
+                        if list.len() == list.capacity() {
+                            let more = list.capacity().max(4);
+                            let bytes = tile
+                                .layout_bytes()
+                                .saturating_add(items::<Contribution>(more as u64));
+                            let limit = self.cs.limits.max_layout_bytes;
+                            if let Err(e) = limits::check("layout bytes in a tile", bytes, limit) {
+                                self.error = Some(e);
+                                return ControlFlow::Break(());
+                            }
+                            tile.contributions.reserve_exact(more);
+                        }
                         add(tile, entry.block, style, passes, range, pkt.layer);
                     }
                 }

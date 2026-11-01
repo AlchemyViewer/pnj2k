@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::codestream::Rect;
 use crate::error::Warnings;
+use crate::limits::grow_exact;
 use crate::tier1::{self, Block, MAX_PLANES};
 use crate::tile::{Band, CodeBlock, Contribution, Orient, Tile};
 use crate::transform::kernels::{self, FIX, K};
@@ -197,21 +198,20 @@ fn ring_slots(height: u32, deep: bool) -> usize {
         .map_or(slots, |lines| slots.min(lines as usize))
 }
 
-/// The most samples the levels of a tile-component hold in their rings and
-/// in the halves they lift a line in, for a tile `width` by `height`
-/// decoded with `reduce` levels discarded, `deep` where the decode asks
-/// for a window. The level synthesising the resolution of `d` discarded
-/// levels is at most `width` by `height` halved `d` times, rounding up,
-/// and a tile-component has at most 32 levels.
-pub(crate) fn line_samples(width: u32, height: u32, reduce: u8, deep: bool) -> u64 {
-    let half_margins = (PAD + MARGIN as usize) as u64;
-    (u32::from(reduce)..MAX_RESOLUTIONS as u32 - 1)
-        .map(|d| {
-            let w = u64::from(width).div_ceil(1 << d);
-            let h = u64::from(height).div_ceil(1 << d) as u32;
-            ring_slots(h, deep) as u64 * w + 2 * (w.div_ceil(2) + half_margins)
-        })
-        .sum()
+/// The bytes a chain of `levels` levels takes in its levels and strips
+/// themselves, beside their samples.
+pub(crate) fn chain_struct_bytes(levels: u8) -> u64 {
+    let levels = u64::from(levels);
+    levels * size_of::<Level<f32>>() as u64 + (1 + 3 * levels) * size_of::<Strip<f32>>() as u64
+}
+
+/// The samples a level synthesising the resolution `rect` holds in its
+/// ring, `deep` where the decode asks for a window, and in each of the two
+/// halves it lifts a line in.
+pub(crate) fn level_samples(rect: Rect, deep: bool) -> (u64, u64) {
+    let w = u64::from(rect.width());
+    let ring = ring_slots(rect.height(), deep) as u64 * w;
+    (ring, PAD as u64 + w.div_ceil(2) + MARGIN as u64)
 }
 
 /// What decoding a tile-component's code-blocks needs, a strip at a time
@@ -380,9 +380,7 @@ impl<T: Lane> Strip<T> {
         self.y0 = y0;
         self.y1 = y1;
         let rows = (y1 - y0) as usize;
-        if self.samples.len() < rows * self.stride {
-            self.samples.resize(rows * self.stride, T::default());
-        }
+        grow_exact(&mut self.samples, rows * self.stride, T::default());
         if self.cols.0 >= self.cols.1 {
             return Ok(());
         }
@@ -458,14 +456,10 @@ impl<T: Lane> Level<T> {
         self.slots = slots;
         self.width = rect.width() as usize;
         self.stride = self.width;
-        if self.ring.len() < slots * self.stride {
-            self.ring.resize(slots * self.stride, T::default());
-        }
+        grow_exact(&mut self.ring, slots * self.stride, T::default());
         let half = PAD + self.width.div_ceil(2) + MARGIN as usize;
-        if self.lo.len() < half {
-            self.lo.resize(half, T::default());
-            self.hi.resize(half, T::default());
-        }
+        grow_exact(&mut self.lo, half, T::default());
+        grow_exact(&mut self.hi, half, T::default());
         self.held = [u32::MAX; DEEP_RING];
         self.stage = [0; DEEP_RING];
         self.below_factor = below_factor;
@@ -644,10 +638,12 @@ impl<T: Lane> Chain<T> {
         let top = usize::from(s.top);
         self.level_count = top;
         if self.levels.len() < top {
+            self.levels.reserve_exact(top - self.levels.len());
             self.levels.resize_with(top, Level::default);
         }
         let strips = 1 + 3 * top;
         if self.strips.len() < strips {
+            self.strips.reserve_exact(strips - self.strips.len());
             self.strips.resize_with(strips, Strip::default);
         }
         let rect = res[top].rect;
