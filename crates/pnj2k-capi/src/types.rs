@@ -319,6 +319,17 @@ pub struct pnj2k_decode_params {
     pub flags: u32,
     /// The most quality layers to decode; 0 for all.
     pub layers: u32,
+    /// The left column of the rectangle to decode, of the image as
+    /// decoded after `reduce`, in the first component's samples: the
+    /// pixels wherever the components are of one size. Tiles it misses are
+    /// not read, and the output is the rectangle, clipped to the image.
+    pub region_x: u32,
+    /// The rectangle's top row.
+    pub region_y: u32,
+    /// The rectangle's width; with `region_height`, 0 for the whole image.
+    pub region_width: u32,
+    /// The rectangle's height; with `region_width`, 0 for the whole image.
+    pub region_height: u32,
 }
 
 /// What a codestream's main header says.

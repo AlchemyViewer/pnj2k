@@ -18,6 +18,9 @@ The first release.
   with the 9/7 wavelet in 16-bit fixed point on request, and cancellable.
 - `Codestream::decoded_shape`, giving a `DecodedShape`: the pixel format
   and size a decode gives, from the headers alone.
+- `DecodeRequest::region`: a rectangle of the image decoded alone, its
+  samples those of a whole decode, reading only the tiles it touches and
+  decoding only the code-blocks and transform samples it needs.
 - Prefixes: a file cut short decodes to what its whole packets give.
   `Reach` says how many quality layers the data held for each number of
   discarded levels; `Codestream::reach` says it without decoding, and
@@ -66,9 +69,10 @@ The first release.
   (`pnj2k_decoder_new`, `pnj2k_decoder_free`); `pnj2k_decode` and
   `pnj2k_decode_planes`, into a caller's buffer and stride or into
   allocated pixels (`pnj2k_image_free`, `pnj2k_planes_count`,
-  `pnj2k_planes_get`, `pnj2k_planes_free`); codestreams parsed once with
-  limits (`pnj2k_codestream_parse`, `pnj2k_parse_params`), decoded many
-  times, extended over appended bytes, and asked their information,
+  `pnj2k_planes_get`, `pnj2k_planes_free`), of the whole image or a
+  region of it; codestreams parsed once with limits
+  (`pnj2k_codestream_parse`, `pnj2k_parse_params`), decoded many times,
+  extended over appended bytes, and asked their information,
   components, comments, image layout and reach; warnings and a message
   per decoder; cancellation tokens (`pnj2k_cancel_new` and the rest).
 - The encoder: `pnj2k_encoder_new`, `pnj2k_encode`, `pnj2k_resize`,

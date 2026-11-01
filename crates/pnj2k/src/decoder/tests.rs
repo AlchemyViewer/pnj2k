@@ -796,3 +796,212 @@ fn a_block_with_no_pass_in_the_layers_taken_is_not_decoded() {
         &Samples::I32(vec![128; 64 * 64])
     );
 }
+
+/// Noise over a gradient, `channels` per pixel: every subband busy.
+fn busy_image(width: u32, height: u32, channels: u8, seed: u32) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    let mut out = Vec::with_capacity((width * height) as usize * usize::from(channels));
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..u32::from(channels) {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let ramp = (x * 3 + y * 5 + c * 40) % 256;
+                out.push(((ramp + (state >> 26)) % 256) as u8);
+            }
+        }
+    }
+    out
+}
+
+/// Rows `y..y + h` and columns `x..x + w` of interleaved pixels `width`
+/// wide.
+fn crop(px: &[u8], width: u32, channels: usize, (x, y, w, h): (u32, u32, u32, u32)) -> Vec<u8> {
+    let mut out = Vec::new();
+    for row in y..y + h {
+        let start = (row * width + x) as usize * channels;
+        out.extend_from_slice(&px[start..start + w as usize * channels]);
+    }
+    out
+}
+
+/// A region decodes to the pixels and samples a whole decode gives there,
+/// exactly, for both wavelets and every sample type the transform runs
+/// in, at every reduction, for regions at the corners, astride code-block
+/// edges, of one pixel and reaching past the image.
+#[test]
+fn regions_decode_as_the_whole_image_cropped() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let mut decoder = Decoder::new();
+    let mut compared = 0;
+    for (width, height, channels) in [(200, 137, 3), (64, 64, 4), (130, 70, 1), (5, 3, 3)] {
+        let px = busy_image(width, height, channels, width ^ height);
+        let image = ImageRef::new(
+            &px,
+            width,
+            height,
+            width as usize * usize::from(channels),
+            channels,
+        );
+        for (reversible, fixed) in [(false, false), (false, true), (true, false)] {
+            let params = EncodeParams::second_life().reversible(reversible);
+            let bytes = Encoder::new(params).encode(&image).unwrap();
+            let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+            for reduce in 0..=cs.min_levels() {
+                let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
+                let full = decoder.decode(&cs, &bytes, &whole).unwrap();
+                let full_planes = decoder.decode_planes(&cs, &bytes, &whole).unwrap();
+                let (w, h) = (full.width(), full.height());
+                let n = usize::from(channels);
+                let regions = [
+                    (0, 0, w, h),
+                    (0, 0, 1, 1),
+                    (w - 1, h - 1, 1, 1),
+                    (w / 3, h / 4, w / 3 + 1, h / 2 + 1),
+                    (w / 2, h / 2, w, h),
+                    (61.min(w - 1), 0, 7, h),
+                    (0, 62.min(h - 1), w, 5),
+                ];
+                for (x, y, rw, rh) in regions {
+                    let req = whole.clone().region(x, y, rw, rh);
+                    let (rw, rh) = (rw.min(w - x), rh.min(h - y));
+                    let part = decoder.decode(&cs, &bytes, &req).unwrap();
+                    let at = format!(
+                        "{width}x{height}x{channels} rev {reversible} fixed {fixed} reduce {reduce} region {x},{y} {rw}x{rh}"
+                    );
+                    assert_eq!((part.width(), part.height()), (rw, rh), "{at}");
+                    let want = crop(full.as_u8().unwrap(), w, n, (x, y, rw, rh));
+                    assert!(part.as_u8().unwrap() == want, "{at}: pixels differ");
+                    let planes = decoder.decode_planes(&cs, &bytes, &req).unwrap();
+                    for (p, f) in planes.planes().iter().zip(full_planes.planes()) {
+                        let (Some(got), Some(all)) = (p.as_i32(), f.as_i32()) else {
+                            panic!("{at}: integer planes");
+                        };
+                        let bytes: Vec<u8> = all.iter().map(|&v| v as u8).collect();
+                        let want = crop(&bytes, w, 1, (x, y, rw, rh));
+                        let got: Vec<u8> = got.iter().map(|&v| v as u8).collect();
+                        assert!(got == want, "{at}: planes differ");
+                        assert_eq!(p.origin(), (f.origin().0 + x, f.origin().1 + y), "{at}");
+                    }
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert!(compared > 300, "{compared} regions compared");
+}
+
+/// A region's decode runs Tier-1 only on the code-blocks its pixels need:
+/// a corner of a 512x512 image takes few of them, and the whole image as
+/// many as a decode with no region.
+#[test]
+fn a_region_decodes_only_the_code_blocks_it_needs() {
+    use crate::pipeline::BLOCKS_DECODED;
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let px = busy_image(512, 512, 3, 7);
+    let image = ImageRef::new(&px, 512, 512, 512 * 3, 3);
+    let params = EncodeParams::second_life().reversible(true);
+    let bytes = Encoder::new(params).encode(&image).unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let mut decoder = Decoder::new();
+    let mut blocks = |req: &DecodeRequest<'_>| {
+        BLOCKS_DECODED.with(|n| n.set(0));
+        decoder.decode(&cs, &bytes, req).unwrap();
+        BLOCKS_DECODED.with(std::cell::Cell::get)
+    };
+    let whole = blocks(&DecodeRequest::new());
+    assert_eq!(blocks(&DecodeRequest::new().region(0, 0, 512, 512)), whole);
+    // Each subband's first block, or two at the finest where the window's
+    // margin crosses into the next: 16 or 19 per component.
+    assert_eq!(whole, 3 * 70);
+    let corner = blocks(&DecodeRequest::new().region(0, 0, 32, 32));
+    assert!(corner <= 3 * 19, "{corner} of {whole}");
+    let middle = blocks(&DecodeRequest::new().region(300, 300, 12, 12));
+    assert!(middle <= 3 * 19, "{middle} of {whole}");
+    // One row of code-blocks at each level: 28 per component.
+    let row = blocks(&DecodeRequest::new().region(0, 300, 512, 1));
+    assert!(row <= 3 * 28, "{row} of {whole}");
+}
+
+/// Tiles a region misses are not read: here a 2x1 image of 1x1 tiles whose
+/// second tile has no tile-part, so that a decode of the whole image
+/// reaches no layer, and one of the first tile's pixel reaches them all.
+#[test]
+fn tiles_a_region_misses_are_not_read() {
+    let mut b = one_sample(8, false, 200, true);
+    // SIZ's width, after SOC, the marker, its length and Rsiz.
+    b[8..12].copy_from_slice(&2u32.to_be_bytes());
+    let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    let whole = decoder
+        .decode_planes(&cs, &b, &DecodeRequest::new())
+        .unwrap();
+    assert_eq!(whole.planes()[0].samples(), &Samples::I32(vec![200, 128]));
+    assert!(!whole.reach().is_complete());
+    let first = decoder
+        .decode_planes(&cs, &b, &DecodeRequest::new().region(0, 0, 1, 1))
+        .unwrap();
+    assert_eq!(first.planes()[0].samples(), &Samples::I32(vec![200]));
+    assert!(first.reach().is_complete());
+    let second = decoder
+        .decode_planes(&cs, &b, &DecodeRequest::new().region(1, 0, 1, 1))
+        .unwrap();
+    assert_eq!(second.planes()[0].samples(), &Samples::I32(vec![128]));
+    assert!(!second.reach().is_complete());
+}
+
+/// An empty region, one outside the image, and one holding no sample of a
+/// subsampled component are refused, by the decode and by
+/// `decoded_shape` alike.
+#[test]
+fn regions_with_no_samples_are_refused() {
+    let bytes = header_only(0, 0, 8, 8, 8, 8, 1);
+    let cs = Codestream::parse(&bytes, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    for req in [
+        DecodeRequest::new().region(0, 0, 0, 4),
+        DecodeRequest::new().region(8, 0, 1, 1),
+        DecodeRequest::new().region(0, 4, 1, 1).reduce(1),
+    ] {
+        assert!(matches!(
+            decoder.decode(&cs, &bytes, &req),
+            Err(Error::InvalidRequest(_))
+        ));
+        assert!(cs.decoded_shape(&req).is_err());
+    }
+    // A region reaching past the image is clipped to it.
+    let req = DecodeRequest::new().region(3, 3, 100, 100).reduce(1);
+    let image = decoder.decode(&cs, &bytes, &req).unwrap();
+    assert_eq!((image.width(), image.height()), (1, 1));
+    assert_eq!(cs.decoded_shape(&req).unwrap().height, 1);
+
+    // Two components, the second subsampled two by two: the first's
+    // sample (1, 1) lies between the second's, and (0, 0) on one.
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 2, 7, 1, 1, 7, 2, 2]);
+    segment(&mut b, 0xFF51, &siz);
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    segment(&mut b, 0xFF5C, &[2 << 5, 9 << 3, 9 << 3, 9 << 3, 9 << 3]);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+    let between = DecodeRequest::new().region(1, 1, 1, 1);
+    assert!(matches!(
+        decoder.decode_planes(&cs, &b, &between),
+        Err(Error::InvalidRequest(_))
+    ));
+    let on = DecodeRequest::new().region(0, 0, 2, 2);
+    let planes = decoder.decode_planes(&cs, &b, &on).unwrap();
+    let sizes: Vec<_> = planes
+        .planes()
+        .iter()
+        .map(|p| (p.width(), p.height()))
+        .collect();
+    assert_eq!(sizes, [(2, 2), (1, 1)]);
+}

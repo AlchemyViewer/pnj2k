@@ -742,6 +742,25 @@ typedef struct pnj2k_decode_params {
    * The most quality layers to decode; 0 for all.
    */
   uint32_t layers;
+  /**
+   * The left column of the rectangle to decode, of the image as
+   * decoded after `reduce`, in the first component's samples: the
+   * pixels wherever the components are of one size. Tiles it misses are
+   * not read, and the output is the rectangle, clipped to the image.
+   */
+  uint32_t region_x;
+  /**
+   * The rectangle's top row.
+   */
+  uint32_t region_y;
+  /**
+   * The rectangle's width; with `region_height`, 0 for the whole image.
+   */
+  uint32_t region_width;
+  /**
+   * The rectangle's height; with `region_width`, 0 for the whole image.
+   */
+  uint32_t region_height;
 } pnj2k_decode_params;
 
 /**

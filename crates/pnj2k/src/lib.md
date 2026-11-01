@@ -12,8 +12,9 @@ versioning.
 [`probe`] reads a codestream's size and structure from its main header
 without allocating. [`Codestream::parse`] reads every header and records
 where the packet data lies. A [`Decoder`] then decodes the parsed
-codestream, as often as wanted, at any reduced resolution, into
-interleaved pixels or into one plane per component:
+codestream, as often as wanted, at any reduced resolution, whole or a
+rectangle of it ([`DecodeRequest::region`]), into interleaved pixels or into
+one plane per component:
 
 ```rust
 // An 8x8 mid-grey texture, encoded as Second Life uploads it, gives the

@@ -206,12 +206,17 @@ type Decode = fn(&mut Decoder, &Codestream, &[u8]) -> Result<(), Error>;
 
 /// Under the smallest limit it is allowed, a fresh decoder holds no more
 /// than that limit at once, whether it decodes into pixels it allocates,
-/// pixels interleaved from planes, or planes; here for textures decoded
-/// line by line, and for one whose region-of-interest shift has it decoded
-/// whole.
+/// pixels interleaved from planes, or planes, of the whole image or a
+/// region starting below its first line; here for textures decoded line by
+/// line, and for one whose region-of-interest shift has it decoded whole.
 #[test]
 fn a_decode_holds_no_more_than_its_limit() {
-    let decodes: [(&str, Decode); 3] = [
+    fn region(cs: &Codestream) -> DecodeRequest<'static> {
+        let info = cs.info();
+        let (w, h) = (info.width, info.height);
+        DecodeRequest::new().region(w / 7, h / 3, w / 2, h / 2)
+    }
+    let decodes: [(&str, Decode); 5] = [
         ("pixels", |d, cs, data| {
             d.decode(cs, data, &DecodeRequest::new()).map(drop)
         }),
@@ -222,6 +227,12 @@ fn a_decode_holds_no_more_than_its_limit() {
         }),
         ("planes", |d, cs, data| {
             d.decode_planes(cs, data, &DecodeRequest::new()).map(drop)
+        }),
+        ("a region's pixels", |d, cs, data| {
+            d.decode(cs, data, &region(cs)).map(drop)
+        }),
+        ("a region's planes", |d, cs, data| {
+            d.decode_planes(cs, data, &region(cs)).map(drop)
         }),
     ];
     let streams = [

@@ -118,7 +118,7 @@ macro_rules! versioned {
 versioned!(
     pnj2k_allocator => 32,
     pnj2k_parse_params => 64,
-    pnj2k_decode_params => 48,
+    pnj2k_decode_params => 64,
     pnj2k_info => 80,
     pnj2k_image => 72,
     pnj2k_reach => 80,

@@ -652,8 +652,12 @@ fn decoded_shape_is_the_shape_decodes_give() {
             );
         }
         for reduce in 0..=cs.min_levels() + 1 {
-            for req in &requests {
-                let req = req.clone().reduce(reduce);
+            let (w, h) = reduced_size(&cs, reduce);
+            let regions = requests
+                .iter()
+                .map(|r| r.clone().region(w / 3, h / 4, w / 2 + 1, h));
+            for req in requests.clone().into_iter().chain(regions) {
+                let req = req.reduce(reduce);
                 let shape = cs.decoded_shape(&req);
                 let decoded = decoder.decode(&cs, &data, &req);
                 match (shape, decoded) {
@@ -672,7 +676,130 @@ fn decoded_shape_is_the_shape_decodes_give() {
             }
         }
     }
-    assert!(compared > 500, "{compared} decodes compared");
+    assert!(compared > 1000, "{compared} decodes compared");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The size of component 0 decoded at `reduce`: the image's in the
+/// coordinates a region takes, from the reference grid.
+fn reduced_size(cs: &Codestream, reduce: u8) -> (u32, u32) {
+    let info = cs.info();
+    let comp = cs.components()[0];
+    let side = |offset: u32, len: u32, sub: u8| {
+        let e = u64::from(sub) << reduce;
+        let end = u64::from(offset) + u64::from(len);
+        (end.div_ceil(e) - u64::from(offset).div_ceil(e)) as u32
+    };
+    (
+        side(info.x_offset, info.width, comp.dx),
+        side(info.y_offset, info.height, comp.dy),
+    )
+}
+
+/// Samples `x..x + w` by `y..y + h` of a plane, its origin at (0, 0).
+fn crop_plane(plane: &Plane, (x, y, w, h): (u32, u32, u32, u32)) -> Vec<i64> {
+    let mut out = Vec::new();
+    for row in y..y + h {
+        for col in x..x + w {
+            out.push(plane.get(col, row));
+        }
+    }
+    out
+}
+
+/// Every codestream and JP2 file in the conformance directory (tiles,
+/// image offsets, subsampled and 12-bit components, both wavelets, both
+/// colour transforms), at every discard: each region's planes hold the
+/// samples a decode of the whole image has there, and its pixels, where a
+/// decode gives pixels, are the whole image's cropped.
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
+fn regions_decode_as_whole_images_cropped() {
+    let dir = data_dir().join("input").join("conformance");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| [".j2k", ".j2c", ".jp2"].iter().any(|ext| n.ends_with(ext)))
+        .collect();
+    names.sort();
+    let mut decoder = Decoder::new();
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for name in &names {
+        let data = fs::read(dir.join(name)).unwrap();
+        let Ok(cs) = Codestream::parse(&data, Mode::Lenient) else {
+            continue;
+        };
+        for reduce in 0..=cs.min_levels() {
+            let whole = DecodeRequest::new().reduce(reduce);
+            let Ok(full) = decoder.decode_planes(&cs, &data, &whole) else {
+                continue;
+            };
+            let pixels = decoder.decode(&cs, &data, &whole).ok();
+            let (w, h) = reduced_size(&cs, reduce);
+            let regions = [
+                (0, 0, 1, 1),
+                (w - 1, h - 1, 1, 1),
+                (w / 3, h / 5, w / 3 + 2, h / 2 + 3),
+                (w / 2, 0, w, h / 3 + 1),
+                (0, h / 2, w / 4 + 1, h),
+            ];
+            for region in regions {
+                let (x, y, rw, rh) = region;
+                let req = whole.clone().region(x, y, rw, rh);
+                let at = format!("{name} reduce {reduce} region {region:?}");
+                let part = match decoder.decode_planes(&cs, &data, &req) {
+                    Ok(p) => p,
+                    // A subsampled component may hold no sample of it.
+                    Err(pnj2k::Error::InvalidRequest(_)) => continue,
+                    Err(e) => {
+                        failures.push(format!("{at}: {e}"));
+                        continue;
+                    }
+                };
+                for (c, (p, f)) in part.planes().iter().zip(full.planes()).enumerate() {
+                    let (ox, oy) = (p.origin().0 - f.origin().0, p.origin().1 - f.origin().1);
+                    let want = crop_plane(f, (ox, oy, p.width(), p.height()));
+                    let got = crop_plane(p, (0, 0, p.width(), p.height()));
+                    if got != want {
+                        failures.push(format!("{at}: component {c} differs"));
+                    }
+                }
+                if let Some(full_px) = &pixels {
+                    if (full_px.width(), full_px.height()) != (w, h) {
+                        failures.push(format!(
+                            "{at}: whole image {}x{}, grid {w}x{h}",
+                            full_px.width(),
+                            full_px.height()
+                        ));
+                        continue;
+                    }
+                    let image = decoder.decode(&cs, &data, &req).unwrap();
+                    let (rw, rh) = (rw.min(w - x), rh.min(h - y));
+                    let channels = full_px.format().channels();
+                    let row = |px: &pnj2k::Image, i: u32, x: u32, len: u32| -> Vec<u16> {
+                        let start = ((i * px.width() + x) as usize) * channels;
+                        let len = len as usize * channels;
+                        match (px.as_u8(), px.as_u16()) {
+                            (Some(v), _) => v[start..start + len]
+                                .iter()
+                                .map(|&s| u16::from(s))
+                                .collect(),
+                            (_, Some(v)) => v[start..start + len].to_vec(),
+                            _ => unreachable!("8- or 16-bit pixels"),
+                        }
+                    };
+                    let same = (image.width(), image.height()) == (rw, rh)
+                        && (0..rh).all(|i| row(&image, i, 0, rw) == row(full_px, y + i, x, rw));
+                    if !same {
+                        failures.push(format!("{at}: pixels differ"));
+                    }
+                }
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 500, "{compared} regions compared");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

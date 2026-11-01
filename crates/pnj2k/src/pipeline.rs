@@ -22,8 +22,18 @@
 //! wherever the subband is decoded, and applied to the level below's lines
 //! as they enter a level, so that every level's output has unit gain and a
 //! decode at reduced resolution needs no rescaling.
+//!
+//! A decode of part of the resolution, a window, asks only for the window's
+//! lines, and each level synthesises only the columns the level above it
+//! needs: the window's at the top, and below each level the samples of the
+//! positions four either side of its columns, as far as the lifting steps
+//! reach. Every kernel works sample by sample, so a window's samples are
+//! those of the whole decode. Strips decode only the code-blocks under
+//! their columns, and only the rows of code-blocks that lines are asked
+//! of.
 
 use std::fmt::Debug;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::codestream::Rect;
@@ -153,12 +163,36 @@ pub(crate) static IRR_F32: Ops<f32> = Ops {
     reversible: false,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Code-blocks Tier-1 has decoded on this thread, for tests of what a
+    /// decode skips.
+    pub(crate) static BLOCKS_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Samples reserved before each half-line, at least [`MARGIN`].
 const PAD: usize = 8;
 /// The extension's margin on either side of a half-line, in samples.
 const MARGIN: isize = 4;
 /// The lines each level keeps in its ring.
 const RING: usize = 8;
+/// Lines a level keeps for a window that starts below the resolution's
+/// first line. Its first line asks each level below for the lines it
+/// needs from the last down, about 18 at most, where the image's first
+/// line reflects into a few. Each line's steps wait on its neighbours'
+/// earlier ones, so a ring that holds them all lifts each line once, in
+/// whatever order lines are asked for; a line lifted again would take
+/// neighbours already past the step it needs.
+const DEEP_RING: usize = 32;
+
+/// The bytes a window's rings hold beyond a whole decode's, for a
+/// tile-component `width` samples wide at the resolution handed out: at
+/// most four bytes per sample, the levels' widths, each rounded up from
+/// half the one above, summing to at most twice the top's and one per
+/// level.
+pub(crate) fn window_ring_bytes(width: u64) -> u64 {
+    (DEEP_RING - RING) as u64 * 4 * (2 * width + MAX_RESOLUTIONS as u64)
+}
 
 /// What decoding a tile-component's code-blocks needs, a strip at a time
 /// or a tile decoded whole.
@@ -226,6 +260,8 @@ impl Ctx<'_> {
             contributions: self.gather,
         };
         let faults = self.t1.decode(self.data, &blk);
+        #[cfg(test)]
+        BLOCKS_DECODED.with(|n| n.set(n.get() + 1));
         let tile = self.tile_index;
         if faults.marker {
             self.w.push(Warning::MarkerInCodeBlock { tile })?;
@@ -274,12 +310,15 @@ struct Strip<T> {
     /// The subband rows the strip holds.
     y0: u32,
     y1: u32,
-    /// The next row of code-blocks to decode.
-    next: u32,
+    /// The row of code-blocks the strip holds, or `u32::MAX`.
+    held: u32,
+    /// The subband columns a decode needs; only the code-blocks over them
+    /// are decoded.
+    cols: (u32, u32),
 }
 
 impl<T: Lane> Strip<T> {
-    fn setup(&mut self, band: Band, roi: u32, style: u8, factor: f64) {
+    fn setup(&mut self, band: Band, roi: u32, style: u8, factor: f64, cols: (u32, u32)) {
         self.band = band;
         self.roi = roi;
         self.style = style;
@@ -288,27 +327,33 @@ impl<T: Lane> Strip<T> {
         self.stride = self.width;
         self.y0 = band.rect.y0;
         self.y1 = band.rect.y0;
-        self.next = 0;
+        self.held = u32::MAX;
+        self.cols = (cols.0.max(band.rect.x0), cols.1.min(band.rect.x1));
     }
 
-    /// Subband row `v`.
+    /// Subband row `v`, its row of code-blocks decoded where the strip
+    /// holds another. A decode asks for rows in order but for a few before
+    /// the first it needs, so rows of code-blocks it never needs are never
+    /// decoded, and one is decoded twice at most.
     fn row(&mut self, v: u32, ops: &Ops<T>, ctx: &mut Ctx<'_>) -> Result<&[T], Error> {
         if self.width == 0 {
             return Ok(&[]);
         }
-        while v >= self.y1 && self.next < self.band.bh {
-            self.decode_row(ops, ctx)?;
+        let band = self.band;
+        let k = (v >> band.ycb)
+            .saturating_sub(band.by0)
+            .min(band.bh.saturating_sub(1));
+        if (v < self.y0 || v >= self.y1) && self.held != k {
+            self.decode_row(k, ops, ctx)?;
         }
-        debug_assert!(v >= self.y0 && v < self.y1, "row {v} outside the strip");
         let i = (v.saturating_sub(self.y0) as usize).min((self.y1 - self.y0) as usize - 1);
         Ok(&self.samples[i * self.stride..i * self.stride + self.width])
     }
 
-    /// Decodes the next row of code-blocks into the strip.
-    fn decode_row(&mut self, ops: &Ops<T>, ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    /// Decodes row `k` of code-blocks into the strip.
+    fn decode_row(&mut self, k: u32, ops: &Ops<T>, ctx: &mut Ctx<'_>) -> Result<(), Error> {
         let band = self.band;
-        let k = self.next;
-        self.next += 1;
+        self.held = k;
         let ycb = u32::from(band.ycb);
         let y0 = ((band.by0 + k) << ycb).max(band.rect.y0);
         let y1 = ((u64::from(band.by0 + k) + 1) << ycb).min(u64::from(band.rect.y1)) as u32;
@@ -318,9 +363,16 @@ impl<T: Lane> Strip<T> {
         if self.samples.len() < rows * self.stride {
             self.samples.resize(rows * self.stride, T::default());
         }
+        if self.cols.0 >= self.cols.1 {
+            return Ok(());
+        }
+        // The code-blocks over the columns the decode needs.
+        let xcb = u32::from(band.xcb);
+        let c0 = (self.cols.0 >> xcb).saturating_sub(band.bx0);
+        let c1 = (((self.cols.1 - 1) >> xcb).saturating_sub(band.bx0) + 1).min(band.bw);
         let first = (band.blocks + k * band.bw) as usize;
         let tile = ctx.tile;
-        for cb in &tile.blocks[first..first + band.bw as usize] {
+        for cb in &tile.blocks[first + c0 as usize..first + c1 as usize] {
             let ox = (cb.rect.x0 - band.rect.x0) as usize;
             let oy = (cb.rect.y0 - y0) as usize;
             let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
@@ -364,36 +416,65 @@ struct Level<T> {
     width: usize,
     stride: usize,
     ring: Vec<T>,
+    /// The lines the ring holds: [`RING`] or [`DEEP_RING`].
+    slots: usize,
     /// The line each ring slot holds, or `u32::MAX`.
-    held: [u32; RING],
+    held: [u32; DEEP_RING],
     /// The lifting steps each slot's line has had.
-    stage: [u8; RING],
+    stage: [u8; DEEP_RING],
     lo: Vec<T>,
     hi: Vec<T>,
     /// The factor lines from the level below take as they enter.
     below_factor: f32,
+    /// The columns a decode needs of this level's lines; only they are
+    /// synthesised.
+    cols: (u32, u32),
 }
 
 impl<T: Lane> Level<T> {
-    fn setup(&mut self, rect: Rect, below_factor: f32) {
+    fn setup(&mut self, rect: Rect, below_factor: f32, cols: (u32, u32), slots: usize) {
         self.rect = rect;
+        self.cols = cols;
+        self.slots = slots;
         self.width = rect.width() as usize;
         self.stride = self.width;
-        if self.ring.len() < RING * self.stride {
-            self.ring.resize(RING * self.stride, T::default());
+        if self.ring.len() < slots * self.stride {
+            self.ring.resize(slots * self.stride, T::default());
         }
         let half = PAD + self.width.div_ceil(2) + MARGIN as usize;
         if self.lo.len() < half {
             self.lo.resize(half, T::default());
             self.hi.resize(half, T::default());
         }
-        self.held = [u32::MAX; RING];
-        self.stage = [0; RING];
+        self.held = [u32::MAX; DEEP_RING];
+        self.stage = [0; DEEP_RING];
         self.below_factor = below_factor;
     }
 
     fn line(&self, slot: usize) -> &[T] {
         &self.ring[slot * self.stride..slot * self.stride + self.width]
+    }
+
+    /// The ring slot line `y` takes; the ring's lines are a power of two.
+    fn slot(&self, y: u32) -> usize {
+        y as usize & (self.slots - 1)
+    }
+
+    /// The samples of the halves the columns need, as ranges of the
+    /// low-pass and high-pass halves.
+    fn halves(&self) -> (Range<usize>, Range<usize>) {
+        let n = needed(self.rect, self.cols);
+        let (l, h) = (low(n), high(n));
+        let (l0, h0) = (self.rect.x0.div_ceil(2), self.rect.x0 / 2);
+        (
+            (l.0 - l0) as usize..(l.1 - l0) as usize,
+            (h.0 - h0) as usize..(h.1 - h0) as usize,
+        )
+    }
+
+    /// The columns as a range of a line.
+    fn span(&self) -> Range<usize> {
+        (self.cols.0 - self.rect.x0) as usize..(self.cols.1 - self.rect.x0) as usize
     }
 
     /// The stage at which line `y` is final.
@@ -435,11 +516,16 @@ impl<T: Lane> Level<T> {
                 half[(PAD as isize + i) as usize] = half[PAD + ((p - first) / 2) as usize];
             }
         }
+        // The columns synthesised: each step's results reach one position
+        // further in, so the columns' own are exact from the halves'
+        // samples four positions either side of them, which may be the
+        // extension's.
+        let (c0, c1) = (i64::from(self.cols.0), i64::from(self.cols.1));
         for (s, step) in ops.steps.iter().enumerate() {
             let s = s as i64 + 1;
             // Positions this step updates: of its parity, within
-            // x0 - 4 + s..x1 + 4 - s.
-            let (lo, hi) = (x0 - 4 + s, x1 + 4 - s);
+            // c0 - 4 + s..c1 + 4 - s.
+            let (lo, hi) = (c0 - 4 + s, c1 + 4 - s);
             let updates_even = s % 2 == 1;
             let first = if updates_even { xl } else { xh };
             let i0 = (lo - first).div_euclid(2) + i64::from((lo - first).rem_euclid(2) != 0);
@@ -465,13 +551,18 @@ impl<T: Lane> Level<T> {
                 &other[os + 1..os + 1 + len],
             );
         }
-        (ops.restore)(level, &mut self.hi[PAD..PAD + nh as usize]);
+        // The columns' samples of each half, restored and interleaved.
+        let lo_at = PAD + ((c0 + 1) / 2 - (x0 + 1) / 2) as usize;
+        let hi_at = PAD + (c0 / 2 - x0 / 2) as usize;
+        let lo_len = ((c1 + 1) / 2 - (c0 + 1) / 2) as usize;
+        let hi_len = (c1 - c0) as usize - lo_len;
+        (ops.restore)(level, &mut self.hi[hi_at..hi_at + hi_len]);
         (ops.interleave)(
             level,
-            &mut self.ring[out..out + n],
-            &self.lo[PAD..PAD + nl as usize],
-            &self.hi[PAD..PAD + nh as usize],
-            even_first,
+            &mut self.ring[out + (c0 - x0) as usize..out + (c1 - x0) as usize],
+            &self.lo[lo_at..lo_at + lo_len],
+            &self.hi[hi_at..hi_at + hi_len],
+            c0 % 2 == 0,
         );
     }
 }
@@ -487,6 +578,8 @@ pub(crate) struct Chain<T: 'static> {
     strips: Vec<Strip<T>>,
     /// The resolution handed out.
     rect: Rect,
+    /// The part of it a decode asks for.
+    window: Rect,
 }
 
 /// How a tile-component is decoded.
@@ -495,9 +588,33 @@ pub(crate) struct Setup<'a> {
     pub(crate) comp: usize,
     /// The resolution to hand out.
     pub(crate) top: u8,
+    /// The part of that resolution to hand out.
+    pub(crate) window: Rect,
     pub(crate) precision: u8,
     pub(crate) roi: u8,
     pub(crate) style: u8,
+}
+
+/// The most resolutions a tile-component has: 32 levels and the lowest.
+const MAX_RESOLUTIONS: usize = 33;
+
+/// The positions of a level's halves that its columns `cols` need: their
+/// own and four on either side, which the four lifting steps reach,
+/// within the level's area `rect`.
+fn needed(rect: Rect, cols: (u32, u32)) -> (u32, u32) {
+    let n0 = cols.0.saturating_sub(4).max(rect.x0);
+    let n1 = cols.1.saturating_add(4).min(rect.x1).max(n0);
+    (n0, n1)
+}
+
+/// The low-pass samples of positions `n0..n1`: those of even positions.
+fn low((n0, n1): (u32, u32)) -> (u32, u32) {
+    (n0.div_ceil(2), n1.div_ceil(2))
+}
+
+/// The high-pass samples of positions `n0..n1`: those of odd positions.
+fn high((n0, n1): (u32, u32)) -> (u32, u32) {
+    (n0 / 2, n1 / 2)
 }
 
 impl<T: Lane> Chain<T> {
@@ -513,7 +630,27 @@ impl<T: Lane> Chain<T> {
         if self.strips.len() < strips {
             self.strips.resize_with(strips, Strip::default);
         }
-        self.rect = res[top].rect;
+        let rect = res[top].rect;
+        self.rect = rect;
+        self.window = Rect {
+            x0: s.window.x0.clamp(rect.x0, rect.x1),
+            y0: s.window.y0.clamp(rect.y0, rect.y1),
+            x1: s.window.x1.clamp(rect.x0, rect.x1),
+            y1: s.window.y1.clamp(rect.y0, rect.y1),
+        };
+        // Each resolution's columns the decode needs, from the top down:
+        // the window's, then below each level the low-pass samples of the
+        // positions its columns need.
+        let mut cols = [(0u32, 0u32); MAX_RESOLUTIONS];
+        cols[top] = (self.window.x0, self.window.x1.max(self.window.x0));
+        for r in (1..=top).rev() {
+            cols[r - 1] = low(needed(res[r].rect, cols[r]));
+        }
+        let slots = if self.window.y0 > rect.y0 {
+            DEEP_RING
+        } else {
+            RING
+        };
         // Each level's factors for its even and odd lines in each
         // direction: the 9/7's K and 1 / K, or for a line of one sample,
         // 1 and the halving 1D_SR (F.3.6) gives it.
@@ -542,38 +679,44 @@ impl<T: Lane> Chain<T> {
         } else {
             1.0
         };
-        self.strips[0].setup(bands[0], roi, s.style, bands[0].step * unit * ll_factor);
+        let ll = bands[0].step * unit * ll_factor;
+        self.strips[0].setup(bands[0], roi, s.style, ll, cols[0]);
         for (r, level) in res.iter().enumerate().take(top + 1).skip(1) {
             let (he, ho, ve, vo) = factors(&level.rect);
             let bands = s.tile.res_bands(level);
+            let n = needed(level.rect, cols[r]);
             for (b, band) in bands.iter().enumerate() {
-                let f = match band.orient {
-                    Orient::Hl => ho * ve,
-                    Orient::Lh => he * vo,
-                    Orient::Hh => ho * vo,
-                    Orient::Ll => 1.0,
+                let (f, band_cols) = match band.orient {
+                    Orient::Hl => (ho * ve, high(n)),
+                    Orient::Lh => (he * vo, low(n)),
+                    Orient::Hh => (ho * vo, high(n)),
+                    Orient::Ll => (1.0, low(n)),
                 };
-                self.strips[1 + 3 * (r - 1) + b].setup(*band, roi, s.style, band.step * unit * f);
+                let factor = band.step * unit * f;
+                self.strips[1 + 3 * (r - 1) + b].setup(*band, roi, s.style, factor, band_cols);
             }
             let below = if r == 1 { 1.0 } else { he * ve };
-            self.levels[r - 1].setup(level.rect, below as f32);
+            self.levels[r - 1].setup(level.rect, below as f32, cols[r], slots);
         }
     }
 
-    /// The resolution's area.
-    pub(crate) fn rect(&self) -> Rect {
-        self.rect
+    /// The part of the resolution handed out that a decode asks for.
+    pub(crate) fn window(&self) -> Rect {
+        self.window
     }
 
-    /// Line `y` of the resolution handed out. Lines must be asked for in
-    /// order.
+    /// Line `y` of the part of the resolution handed out. Lines must be
+    /// asked for in order.
     pub(crate) fn line(&mut self, y: u32, ops: &Ops<T>, ctx: &mut Ctx<'_>) -> Result<&[T], Error> {
         let n = self.level_count;
+        let at = (self.window.x0 - self.rect.x0) as usize;
+        let len = self.window.width() as usize;
         if n == 0 {
-            return self.strips[0].row(y, ops, ctx);
+            let row = self.strips[0].row(y, ops, ctx)?;
+            return Ok(&row[at.min(row.len())..(at + len).min(row.len())]);
         }
         let slot = pull(&mut self.levels[..n], &mut self.strips, n - 1, y, ops, ctx)?;
-        Ok(self.levels[n - 1].line(slot))
+        Ok(&self.levels[n - 1].line(slot)[at..at + len])
     }
 }
 
@@ -604,7 +747,7 @@ fn ensure<T: Lane>(
     let rect = levels[j].rect;
     let (y0, y1) = (i64::from(rect.y0), i64::from(rect.y1));
     let y = if y1 - y0 >= 2 { reflect(y, y0, y1) } else { y0 } as u32;
-    let slot = y as usize % RING;
+    let slot = levels[j].slot(y);
     if levels[j].held[slot] != y {
         load(levels, strips, j, y, ops, ctx)?;
     }
@@ -618,9 +761,9 @@ fn ensure<T: Lane>(
         let a = ensure(levels, strips, j, i64::from(y) - 1, next - 1, ops, ctx)?;
         let b = ensure(levels, strips, j, i64::from(y) + 1, next - 1, ops, ctx)?;
         let lv = &mut levels[j];
-        let (s, width) = (lv.stride, lv.width);
+        let (s, span) = (lv.stride, lv.span());
         let (x, a, b) = three(&mut lv.ring, s, slot, a, b);
-        let (x, a, b) = (&mut x[..width], &a[..width], &b[..width]);
+        let (x, a, b) = (&mut x[span.clone()], &a[span.clone()], &b[span]);
         ops.steps[usize::from(next) - 1](ctx.level, x, a, b);
         if usize::from(next) == ops.steps.len() {
             (ops.restore)(ctx.level, x);
@@ -669,39 +812,41 @@ fn load<T: Lane>(
 ) -> Result<(), Error> {
     let (below, rest) = levels.split_at_mut(j);
     let lv = &mut rest[0];
-    let slot = y as usize % RING;
+    let slot = lv.slot(y);
     lv.held[slot] = y;
     lv.stage[slot] = 0;
     let v = y / 2;
-    let x0 = lv.rect.x0;
-    let nl = (lv.rect.x1.div_ceil(2) - x0.div_ceil(2)) as usize;
-    let nh = lv.width - nl;
+    // The samples of each half the level's columns need.
+    let (lw, hw) = lv.halves();
+    let lo = PAD + lw.start..PAD + lw.end;
+    let hi = PAD + hw.start..PAD + hw.end;
     // This level's subbands, HL, LH and HH, follow those below it.
     let (strips_low, own) = strips.split_at_mut(1 + 3 * j);
     if y.is_multiple_of(2) {
         if j == 0 {
             let row = strips_low[0].row(v, ops, ctx)?;
-            lv.lo[PAD..PAD + nl].copy_from_slice(&row[..nl]);
+            lv.lo[lo.clone()].copy_from_slice(&row[lw]);
         } else {
             let s = pull(below, strips_low, j - 1, v, ops, ctx)?;
-            lv.lo[PAD..PAD + nl].copy_from_slice(&below[j - 1].line(s)[..nl]);
+            lv.lo[lo.clone()].copy_from_slice(&below[j - 1].line(s)[lw]);
             if lv.below_factor != 1.0 {
-                (ops.scale)(ctx.level, &mut lv.lo[PAD..PAD + nl], lv.below_factor);
+                (ops.scale)(ctx.level, &mut lv.lo[lo], lv.below_factor);
             }
         }
         let row = own[0].row(v, ops, ctx)?;
-        lv.hi[PAD..PAD + nh].copy_from_slice(&row[..nh]);
+        lv.hi[hi].copy_from_slice(&row[hw]);
     } else {
         let row = own[1].row(v, ops, ctx)?;
-        lv.lo[PAD..PAD + nl].copy_from_slice(&row[..nl]);
+        lv.lo[lo].copy_from_slice(&row[lw]);
         let row = own[2].row(v, ops, ctx)?;
-        lv.hi[PAD..PAD + nh].copy_from_slice(&row[..nh]);
+        lv.hi[hi].copy_from_slice(&row[hw]);
     }
     lv.horizontal(slot, ops, ctx.level);
     // A column of one line: an odd line is halved (1D_SR, F.3.6).
     if lv.rect.height() == 1 && y % 2 == 1 {
         let s = slot * lv.stride;
-        for v in &mut lv.ring[s..s + lv.width] {
+        let (c0, c1) = (lv.cols.0 - lv.rect.x0, lv.cols.1 - lv.rect.x0);
+        for v in &mut lv.ring[s + c0 as usize..s + c1 as usize] {
             *v = (ops.lone)(*v);
         }
     }

@@ -193,6 +193,7 @@ allocated.
 | `format` | a `pnj2k_pixel_format` | the format the components suggest |
 | `flags` | `PNJ2K_FLIP_ROWS` (last row first), `PNJ2K_FIXED_POINT` (16-bit 9/7), `PNJ2K_FLOAT_PLANES` | none |
 | `layers` | the most quality layers | all of them |
+| `region_x`, `region_y`, `region_width`, `region_height` | a rectangle of the image as decoded, in the first component's samples, clipped to the image; tiles it misses are not read | the whole image (width and height both 0) |
 
 The formats are grey, grey and alpha, RGB and RGBA, each in 8 or 16 bits per
 channel. A format takes as many components as it has channels; with none

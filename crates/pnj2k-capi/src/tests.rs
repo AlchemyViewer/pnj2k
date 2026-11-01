@@ -76,6 +76,10 @@ fn params() -> pnj2k_decode_params {
         format: 0,
         flags: 0,
         layers: 0,
+        region_x: 0,
+        region_y: 0,
+        region_width: 0,
+        region_height: 0,
     }
 }
 
@@ -493,9 +497,10 @@ fn struct_layouts_are_the_abi() {
         max_width: 36, max_height: 40, max_components: 44, max_tiles: 48, reserved: 52,
         max_layout_bytes: 56,
     });
-    layout!(pnj2k_decode_params, size 48, min 48, {
+    layout!(pnj2k_decode_params, size 64, min 64, {
         struct_size: 0, parse: 8, cancel: 16, reduce: 24, first_component: 28,
-        component_count: 32, format: 36, flags: 40, layers: 44,
+        component_count: 32, format: 36, flags: 40, layers: 44, region_x: 48, region_y: 52,
+        region_width: 56, region_height: 60,
     });
     layout!(pnj2k_info, size 80, min 80, {
         struct_size: 0, width: 8, height: 12, x_offset: 16, y_offset: 20, components: 24,
@@ -709,6 +714,42 @@ fn short_buffers_and_strides_are_refused() {
         let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
         assert!(s == PNJ2K_INVALID_ARGUMENT || s == PNJ2K_BUFFER_TOO_SMALL);
     }
+}
+
+#[test]
+fn regions_decode_part_of_the_image() {
+    let data = sample(3);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let mut p = params();
+    (p.region_x, p.region_y, p.region_width, p.region_height) = (2, 1, 3, 4);
+    let mut info = owned_image();
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf);
+    // SAFETY: valid decoder, codestream, data, params and images.
+    unsafe {
+        let s = pnj2k_codestream_image_info(dec.0, cs.0, &p, &mut info);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!((info.width, info.height, info.size), (3, 4, 36));
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    }
+    assert_eq!((img.width, img.height, img.stride), (3, 4, 9));
+    assert!(buf[..36].iter().all(|&v| v == 128));
+    let call = |p: &pnj2k_decode_params| {
+        let mut buf = [0u8; 256];
+        let mut img = image(&mut buf);
+        // SAFETY: valid decoder, data, params and image.
+        unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), p, &mut img) }
+    };
+    // Past the image's edge it is clipped; outside it, or with no height,
+    // it is refused.
+    (p.region_x, p.region_y, p.region_width, p.region_height) = (6, 6, 100, 100);
+    assert_eq!(call(&p), PNJ2K_OK);
+    p.region_x = 8;
+    assert_eq!(call(&p), PNJ2K_INVALID_REQUEST);
+    (p.region_x, p.region_height) = (0, 0);
+    assert_eq!(call(&p), PNJ2K_INVALID_REQUEST);
 }
 
 #[test]

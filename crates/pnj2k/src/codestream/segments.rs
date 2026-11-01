@@ -111,6 +111,18 @@ impl Rect {
     pub(crate) fn area(&self) -> u64 {
         u64::from(self.width()) * u64::from(self.height())
     }
+
+    /// The part `other` shares, empty where they meet nowhere.
+    pub(crate) fn intersect(&self, other: Rect) -> Rect {
+        let x0 = self.x0.max(other.x0);
+        let y0 = self.y0.max(other.y0);
+        Rect {
+            x0,
+            y0,
+            x1: self.x1.min(other.x1).max(x0),
+            y1: self.y1.min(other.y1).max(y0),
+        }
+    }
 }
 
 /// SIZ's fields, checked as [`parse_siz`] checks them, its components left

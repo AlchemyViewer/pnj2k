@@ -130,8 +130,9 @@ are dequantised by one definition, whichever decoder ran.
 line-based form of Chrysafis and Ortega).
 
 - A **`Strip`** is a subband, one row of code-blocks at a time: when the
-  transform first needs a line of it, Tier-1 decodes the next row of
-  code-blocks and their coefficients are dequantised into it (E.1).
+  transform first needs a line of it, Tier-1 decodes the row of
+  code-blocks that holds it and their coefficients are dequantised into
+  it (E.1).
 - A **`Level`** synthesises one resolution from the level below and three
   subbands. Horizontally a line is lifted as two halves, its low-pass and
   high-pass samples, each step updating one half from the other read at
@@ -144,6 +145,17 @@ line-based form of Chrysafis and Ortega).
   resolution a decode asks for, and hands out that resolution's lines in
   order, pulling lines down the levels to the strips. Nothing of the
   resolutions above the one asked for is decoded or made.
+- A **region** (`DecodeRequest::region`) is a window of that resolution.
+  The chain hands out only the window's lines, and each level synthesises
+  only the columns the level above needs: the window's at the top, then
+  below each level the samples of the positions four either side of its
+  columns, as far as the lifting steps reach. Strips decode only the
+  code-blocks under their columns. Every kernel works sample by sample,
+  so a window's samples are the whole decode's. A window that starts
+  below the resolution's first line asks each level below for its lines
+  from the last down, so its levels keep 32 lines rather than eight: a
+  line lifted twice would take neighbours already past the step it
+  needs. Tiles a region misses are not read.
 
 The 9/7's K is folded into each subband's dequantisation and applied to
 the level below's lines as they enter a level, so every level has unit

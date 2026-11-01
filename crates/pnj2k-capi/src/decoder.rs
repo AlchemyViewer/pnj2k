@@ -362,6 +362,10 @@ impl<'a> Params<'a> {
                 format: 0,
                 flags: 0,
                 layers: 0,
+                region_x: 0,
+                region_y: 0,
+                region_width: 0,
+                region_height: 0,
             }
         } else {
             // SAFETY: as this function's contract.
@@ -419,6 +423,9 @@ impl<'a> Params<'a> {
         }
         if p.layers != 0 {
             req = req.layers(u16::try_from(p.layers).unwrap_or(u16::MAX));
+        }
+        if p.region_width != 0 || p.region_height != 0 {
+            req = req.region(p.region_x, p.region_y, p.region_width, p.region_height);
         }
         if let Some(c) = self.cancel {
             req = req.cancel(c);

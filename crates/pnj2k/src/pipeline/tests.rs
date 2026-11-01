@@ -168,7 +168,7 @@ fn run<T: Lane>(tile: &Tile, c: &mut Chain<T>, ops: &Ops<T>, mut each: impl FnMu
         cancel: None,
         level: fearless_simd::Level::new(),
     };
-    let rect = c.rect();
+    let rect = c.window();
     for y in rect.y0..rect.y1 {
         let line = c.line(y, ops, &mut ctx).unwrap();
         assert_eq!(line.len(), rect.width() as usize);
@@ -199,7 +199,6 @@ fn fill<T: Lane>(c: &mut Chain<T>, unit: f64, value: impl Fn(usize, usize, f64) 
         }
         s.y0 = s.band.rect.y0;
         s.y1 = s.band.rect.y1;
-        s.next = s.band.bh;
     }
 }
 
@@ -222,14 +221,14 @@ proptest! {
             };
             if wide {
                 let mut c = Chain::default();
-                c.setup(&Setup { tile: &tile, comp: 0, top: top as u8, precision: 8, roi: 0, style: 0 }, &REV_I32, false);
+                c.setup(&Setup { tile: &tile, comp: 0, top: top as u8, window: tile.comp_resolutions(0)[top].rect, precision: 8, roi: 0, style: 0 }, &REV_I32, false);
                 fill(&mut c, 0.5, |k, i, _| bands[k][i]);
                 run(&tile, &mut c, &REV_I32, |y, line| {
                     check(y, &line.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
                 });
             } else {
                 let mut c = Chain::default();
-                c.setup(&Setup { tile: &tile, comp: 0, top: top as u8, precision: 8, roi: 0, style: 0 }, &REV_I16, false);
+                c.setup(&Setup { tile: &tile, comp: 0, top: top as u8, window: tile.comp_resolutions(0)[top].rect, precision: 8, roi: 0, style: 0 }, &REV_I16, false);
                 fill(&mut c, 0.5, |k, i, _| bands[k][i] as i16);
                 run(&tile, &mut c, &REV_I16, |y, line| {
                     check(y, &line.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
@@ -247,7 +246,7 @@ proptest! {
         let (bands, want) = reference::<f32>(&tile, top, case.seed, 60, |v| v as f32);
         let rect = tile.comp_resolutions(0)[top].rect;
         let width = rect.width() as usize;
-        let setup = Setup { tile: &tile, comp: 0, top: top as u8, precision: 8, roi: 0, style: 0 };
+        let setup = Setup { tile: &tile, comp: 0, top: top as u8, window: tile.comp_resolutions(0)[top].rect, precision: 8, roi: 0, style: 0 };
         let mut c = Chain::default();
         c.setup(&setup, &IRR_F32, false);
         fill(&mut c, 0.5, |k, i, fold| (f64::from(bands[k][i]) * fold) as f32);
@@ -352,6 +351,7 @@ fn fixed_point_matches(case: &Case, tile: &Tile, image: &[f64]) {
         tile,
         comp: 0,
         top: top as u8,
+        window: tile.comp_resolutions(0)[top].rect,
         precision: 8,
         roi: 0,
         style: 0,
