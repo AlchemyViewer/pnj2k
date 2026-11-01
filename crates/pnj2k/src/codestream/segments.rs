@@ -112,9 +112,43 @@ impl Rect {
     }
 }
 
-/// Parses SIZ, and says whether its body holds bytes past its last
-/// component's fields.
-pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<(Siz, bool), Error> {
+/// SIZ's fields, checked as [`parse_siz`] checks them, its components left
+/// in the body: what a probe reads without allocating.
+pub(crate) struct SizFields<'a> {
+    pub(crate) rsiz: u16,
+    pub(crate) x1: u32,
+    pub(crate) y1: u32,
+    pub(crate) x0: u32,
+    pub(crate) y0: u32,
+    pub(crate) tw: u32,
+    pub(crate) th: u32,
+    pub(crate) tx0: u32,
+    pub(crate) ty0: u32,
+    pub(crate) tiles_x: u32,
+    pub(crate) tiles_y: u32,
+    /// Ssiz, XRsiz and YRsiz per component.
+    components: &'a [[u8; 3]],
+    /// Whether the body holds bytes past the last component's fields.
+    pub(crate) extra: bool,
+}
+
+impl SizFields<'_> {
+    pub(crate) fn components(&self) -> impl Iterator<Item = Component> + '_ {
+        self.components.iter().map(|&[s, dx, dy]| Component {
+            precision: (s & 0x7F) + 1,
+            signed: s & 0x80 != 0,
+            dx,
+            dy,
+        })
+    }
+}
+
+/// Checks SIZ's fields against T.800 and `lim`, without allocating.
+pub(crate) fn check_siz<'a>(
+    body: &'a [u8],
+    offset: usize,
+    lim: &Limits,
+) -> Result<SizFields<'a>, Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let mut r = Reader::new(body);
     let rsiz = r.u16().ok_or(invalid("SIZ length"))?;
@@ -152,32 +186,20 @@ pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<(Siz
         return Err(invalid("SIZ tile count"));
     }
     limits::check("tile count", tiles, lim.max_tiles.into())?;
-    if r.remaining() < 3 * usize::from(count) {
-        return Err(invalid("SIZ length"));
-    }
     let extra = r.remaining() > 3 * usize::from(count);
-    let mut components = Vec::with_capacity(count.into());
-    for _ in 0..count {
-        let (s, dx, dy) = (
-            r.u8().unwrap_or(0),
-            r.u8().unwrap_or(0),
-            r.u8().unwrap_or(0),
-        );
-        let precision = (s & 0x7F) + 1;
-        if precision > 38 {
+    let (components, _) = r
+        .bytes(3 * usize::from(count))
+        .ok_or(invalid("SIZ length"))?
+        .as_chunks::<3>();
+    for &[s, dx, dy] in components {
+        if (s & 0x7F) + 1 > 38 {
             return Err(invalid("SIZ component precision"));
         }
         if dx == 0 || dy == 0 {
             return Err(invalid("SIZ component subsampling"));
         }
-        components.push(Component {
-            precision,
-            signed: s & 0x80 != 0,
-            dx,
-            dy,
-        });
     }
-    let siz = Siz {
+    Ok(SizFields {
         rsiz,
         x1,
         y1,
@@ -190,8 +212,29 @@ pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<(Siz
         tiles_x: tiles_x as u32,
         tiles_y: tiles_y as u32,
         components,
+        extra,
+    })
+}
+
+/// Parses SIZ, and says whether its body holds bytes past its last
+/// component's fields.
+pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<(Siz, bool), Error> {
+    let f = check_siz(body, offset, lim)?;
+    let siz = Siz {
+        rsiz: f.rsiz,
+        x1: f.x1,
+        y1: f.y1,
+        x0: f.x0,
+        y0: f.y0,
+        tw: f.tw,
+        th: f.th,
+        tx0: f.tx0,
+        ty0: f.ty0,
+        tiles_x: f.tiles_x,
+        tiles_y: f.tiles_y,
+        components: f.components().collect(),
     };
-    Ok((siz, extra))
+    Ok((siz, f.extra))
 }
 
 /// The per-component half of COD and COC (SPcod, SPcoc).

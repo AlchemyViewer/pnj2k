@@ -2,9 +2,9 @@
 
 use super::jp2;
 use super::markers::{self, COD, SIZ, SOC, SOT};
-use super::reader::{Reader, u16_at};
-use super::segments::Progression;
-use crate::Error;
+use super::reader::u16_at;
+use super::segments::{Progression, check_siz};
+use crate::{Error, Limits};
 
 /// A summary of what a codestream's main header says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,8 +49,11 @@ pub struct Info {
     pub code_block_width: u32,
     /// Nominal code-block height.
     pub code_block_height: u32,
-    /// The capabilities field (Rsiz): 0 for unrestricted Part 1, 1 and 2
-    /// for Profiles 0 and 1, other values for later profiles.
+    /// The capabilities field (Rsiz, T.800 Table A.10): 0 for unrestricted
+    /// Part 1, 1 and 2 for Profiles 0 and 1, 3 to 7 for the digital cinema
+    /// and long-term storage profiles, 0x01xx to 0x09xx for the broadcast
+    /// and IMF profiles. Bit 15 flags Part 2 capabilities and bit 14 a
+    /// capabilities (CAP) marker segment.
     pub profile: u16,
     /// Whether the data is a JP2 file rather than a raw codestream.
     pub jp2: bool,
@@ -65,8 +68,12 @@ pub struct Info {
 /// # Errors
 ///
 /// [`Error::NotJpeg2000`] for data that is neither, [`Error::Truncated`]
-/// where the data ends before the coding style, and [`Error::Invalid`] or
-/// [`Error::Unsupported`] for headers that cannot be decoded.
+/// where the data ends before the coding style, [`Error::Invalid`] or
+/// [`Error::Unsupported`] for headers that cannot be decoded, and
+/// [`Error::LimitExceeded`] for an image over the default [`Limits`]. The
+/// image and coding style headers are checked as
+/// [`Codestream::parse`](crate::Codestream::parse) checks them, so a probe
+/// refuses whatever a parse refuses in them.
 ///
 /// ```
 /// # let bytes = pnj2k::doc_sample();
@@ -90,37 +97,14 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
     }
     let mut pos = start + 2;
     let body = segment(data, pos, SIZ)?;
-    let mut r = Reader::new(body);
-    let short = Error::Invalid {
-        what: "SIZ length",
-        offset: pos,
-    };
-    let profile = r.u16().ok_or(short)?;
-    let mut f = [0u32; 8];
-    for v in &mut f {
-        *v = r.u32().ok_or(short)?;
+    let siz = check_siz(body, pos, &Limits::default())?;
+    let (mut components, mut precision, mut signed, mut subsampled) = (0, 0, false, false);
+    for c in siz.components() {
+        components += 1;
+        precision = precision.max(c.precision);
+        signed |= c.signed;
+        subsampled |= c.dx != 1 || c.dy != 1;
     }
-    let [x1, y1, x0, y0, tw, th, tx0, ty0] = f;
-    let components = r.u16().ok_or(short)?;
-    if x1 <= x0 || y1 <= y0 || tw == 0 || th == 0 || tx0 > x0 || ty0 > y0 || components == 0 {
-        return Err(Error::Invalid {
-            what: "SIZ",
-            offset: pos,
-        });
-    }
-    let (mut precision, mut signed, mut subsampled) = (0, false, false);
-    for _ in 0..components {
-        let (s, dx, dy) = (
-            r.u8().ok_or(short)?,
-            r.u8().ok_or(short)?,
-            r.u8().ok_or(short)?,
-        );
-        precision = precision.max((s & 0x7F) + 1);
-        signed |= s & 0x80 != 0;
-        subsampled |= dx != 1 || dy != 1;
-    }
-    let tiles_x = u64::from(x1 - tx0).div_ceil(u64::from(tw));
-    let tiles_y = u64::from(y1 - ty0).div_ceil(u64::from(th));
     pos += 2 + body.len() + 2;
 
     loop {
@@ -139,17 +123,17 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
         if code == COD {
             let (cod, _) = super::segments::parse_cod(body, pos)?;
             return Ok(Info {
-                width: x1 - x0,
-                height: y1 - y0,
-                x_offset: x0,
-                y_offset: y0,
+                width: siz.x1 - siz.x0,
+                height: siz.y1 - siz.y0,
+                x_offset: siz.x0,
+                y_offset: siz.y0,
                 components,
                 precision,
                 signed,
                 subsampled,
-                tile_width: tw,
-                tile_height: th,
-                tiles: (tiles_x * tiles_y).min(u64::from(u32::MAX)) as u32,
+                tile_width: siz.tw,
+                tile_height: siz.th,
+                tiles: siz.tiles_x * siz.tiles_y,
                 levels: cod.style.levels,
                 layers: cod.layers,
                 progression: cod.progression,
@@ -157,7 +141,7 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
                 colour_transform: cod.mct,
                 code_block_width: 1 << cod.style.xcb,
                 code_block_height: 1 << cod.style.ycb,
-                profile,
+                profile: siz.rsiz,
                 jp2,
             });
         }

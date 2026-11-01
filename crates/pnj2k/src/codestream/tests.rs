@@ -706,3 +706,35 @@ fn bytes_past_a_segments_fields_are_reported() {
         );
     }
 }
+
+#[test]
+fn probe_refuses_every_siz_parse_refuses() {
+    let stream = |body: &[u8]| {
+        let mut b = vec![0xFF, 0x4F];
+        seg(&mut b, SIZ, body);
+        seg(&mut b, markers::COD, &COD);
+        seg(&mut b, markers::QCD, &QCD);
+        eoc([b, tile_part(0, &[], &[0, 0], None)].concat())
+    };
+    let component = |b: &mut Vec<u8>, ssiz: u8, dx: u8| {
+        let at = b.len() - 3;
+        b[at..].copy_from_slice(&[ssiz, dx, 1]);
+    };
+    let mut cases = Vec::new();
+    for (ssiz, dx) in [(7, 0), (0x7F, 1), (0x26, 1), (0x25, 1)] {
+        let mut body = siz(8, 8, 8, 1);
+        component(&mut body, ssiz, dx);
+        cases.push(body);
+    }
+    // No components; a tile origin past the image's; 65536 tiles.
+    cases.push(siz(8, 8, 8, 0));
+    let mut grid = siz(8, 8, 8, 1);
+    grid[30..34].copy_from_slice(&1u32.to_be_bytes());
+    cases.push(grid);
+    cases.push(siz(65535, 2, 1, 1));
+    for (i, body) in cases.iter().enumerate() {
+        let b = stream(body);
+        let parsed = Codestream::parse(&b, Mode::Lenient).map(|cs| cs.info());
+        assert_eq!(probe(&b), parsed, "case {i}");
+    }
+}
