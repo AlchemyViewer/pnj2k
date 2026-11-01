@@ -404,12 +404,6 @@ enum Path {
     Deep,
 }
 
-impl Path {
-    fn reversible(self) -> bool {
-        matches!(self, Path::Rev16 | Path::Rev32)
-    }
-}
-
 /// Where a decode's lines go.
 enum Target<'t> {
     /// Into one plane per component asked for.
@@ -1075,9 +1069,10 @@ impl Decoder {
         let mct = joins && self.needed[..3].iter().all(|&b| b);
         let mut mct_ok = false;
         if mct {
-            let same_wavelet = self.paths[..3]
-                .iter()
-                .all(|p| p.reversible() == self.paths[0].reversible());
+            // The components' wavelets, not their paths: the deep path
+            // runs both.
+            let same_wavelet =
+                (1..3).all(|c| p.comps[c].style.reversible == p.comps[0].style.reversible);
             let top = |c: usize| {
                 let tc = &tile.comps[c];
                 tile.comp_resolutions(c)[usize::from(tc.levels - req.reduce)].rect

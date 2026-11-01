@@ -686,6 +686,47 @@ fn a_colour_transform_over_components_in_different_places_is_skipped() {
     }
 }
 
+/// Reversible components the colour transform joins stay joined where one
+/// takes the deep path and the others a 32-bit one: here a region of
+/// interest shifts the first component's coefficients past 30 bit-planes.
+#[test]
+fn a_colour_transform_joins_reversible_components_on_any_path() {
+    use crate::{ComponentRef, Components, EncodeParams, Encoder, Roi};
+
+    let (w, h) = (24u32, 20u32);
+    let samples: Vec<Vec<i32>> = (0..3i32)
+        .map(|c| {
+            (0..w * h)
+                .map(|i| (i as i32 * 7_919 + c * 104_729) % (1 << 20))
+                .collect()
+        })
+        .collect();
+    let comps: Vec<ComponentRef<'_>> = samples
+        .iter()
+        .map(|s| ComponentRef::new(&s[..], w, h, w as usize).precision(20, false))
+        .collect();
+    let params = EncodeParams::new()
+        .reversible(true)
+        .levels(2)
+        .roi(Roi::new().rect(4, 4, 8, 8).components(&[0]));
+    let bytes = Encoder::new(params)
+        .encode_components(&Components::new(w, h, &comps))
+        .unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, &bytes, &DecodeRequest::new())
+        .unwrap();
+    assert_eq!(planes.warnings(), []);
+    for (p, want) in planes.planes().iter().zip(&samples) {
+        let got: Vec<i64> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| p.get(x, y))
+            .collect();
+        let want: Vec<i64> = want.iter().map(|&v| i64::from(v)).collect();
+        assert_eq!(got, want);
+    }
+}
+
 /// Packets read under some coding parameters are read again where a longer
 /// prefix finds others for the tile, as it can where it resolves a damaged
 /// segment's length otherwise: here the same tile-part under one
