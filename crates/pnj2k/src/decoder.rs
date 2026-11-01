@@ -661,7 +661,9 @@ impl Decoder {
             planes.push((rect, comp, wide));
         }
         let lines = 2 * 8 * tile_area(cs) + 4 * level_lines(cs, req);
-        bytes = bytes.saturating_add(lines * n.min(4) as u64);
+        bytes = bytes
+            .saturating_add(lines * n.min(4) as u64)
+            .saturating_add(tier1_bytes(cs, req));
         limits::check("decoded bytes", bytes, cs.limits.max_decoded_bytes)?;
         self.counted = bytes;
         let mut planes: Vec<Plane> = planes
@@ -1744,11 +1746,41 @@ fn level_lines(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
 }
 
 /// The working memory a decode into 8-bit pixels counts for the strips
-/// and lines of a tile: up to four components of four bytes per sample of
-/// the tile's area and of the levels' lines.
+/// and lines of a tile, up to four components of four bytes per sample of
+/// the tile's area and of the levels' lines, and for its code-block
+/// decoder ([`tier1_bytes`]).
 fn line_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     let comps = cs.siz.components.len().min(MAX_CHANNELS) as u64;
-    4 * (tile_area(cs) + level_lines(cs, req)) * comps
+    (4 * (tile_area(cs) + level_lines(cs, req)) * comps).saturating_add(tier1_bytes(cs, req))
+}
+
+/// The bytes a decode's code-block decoder holds: its buffers
+/// ([`tier1::buffer_bytes`]) at the largest code-block the coding styles of
+/// the components it may decode allow in any tile, clipped to the
+/// tile-component.
+fn tier1_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
+    let Ok((comps, _)) = requested(cs, req) else {
+        return 0;
+    };
+    let siz = &cs.siz;
+    let n = siz.components.len();
+    let mut most = 0;
+    for t in 0..siz.tiles() {
+        let p = cs.tile_params(t);
+        let rect = siz.tile_rect(t);
+        // The components asked for, and the first three, which the colour
+        // transform may join to them.
+        let range = usize::from(comps.start)..usize::from(comps.end);
+        for c in range.chain(0..3.min(n)).filter(|&c| c < p.comps.len()) {
+            let comp = siz.components[c];
+            let tc = component_rect(rect, comp.dx.into(), comp.dy.into());
+            let style = &p.comps[c].style;
+            let w = (1u32 << style.xcb).min(tc.width());
+            let h = (1u32 << style.ycb).min(tc.height());
+            most = most.max(tier1::buffer_bytes(w, h));
+        }
+    }
+    most
 }
 
 /// The format and size of a decode whose lines can go straight into

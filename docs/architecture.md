@@ -213,10 +213,12 @@ straight into 8-bit pixels, no tile is decoded whole and nothing is warned
 of; the `allocations` test holds that with a counting allocator, and holds
 each decode's peak memory to its `max_decoded_bytes` and `max_layout_bytes`
 together. A decode counts its output and working planes against the first
-before allocating them, the strips by the tile's area and the levels' rings
-and half-lines line by line, and reserves them with `try_reserve`, so
-that memory the system refuses is `Error::OutOfMemory`. Parsing a
-codestream makes a few allocations for its headers' tables.
+before allocating them, the strips by the tile's area, the levels' rings
+and half-lines line by line, and the Tier-1 decoder's buffers at the
+largest code-block the coding styles allow, and reserves them with
+`try_reserve`, so that memory the system refuses is
+`Error::OutOfMemory`. Parsing a codestream makes a few allocations for
+its headers' tables.
 
 ## Encoding
 

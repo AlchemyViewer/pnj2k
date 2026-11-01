@@ -87,6 +87,36 @@ proptest::proptest! {
     }
 }
 
+/// A decoder's buffers, grown block by block, hold no more than
+/// [`buffer_bytes`] counts for the largest block, whichever decoder each
+/// block went to.
+#[test]
+fn buffers_hold_what_the_largest_block_needs() {
+    let contributions = [Contribution {
+        start: 0,
+        len: 3,
+        passes: 4,
+        new_segment: true,
+        ..Contribution::default()
+    }];
+    let mut d = Decoder::default();
+    for side in [50, 64] {
+        for style in [0, block_style::SEGMARK] {
+            let block = Block {
+                width: side,
+                height: side,
+                orient: Orient::Hl,
+                style,
+                planes: 6,
+                contributions: &contributions,
+            };
+            d.decode(&[0x12, 0x34, 0x56], &block);
+        }
+    }
+    let (held, counted) = (d.buffers_held(), buffer_bytes(64, 64));
+    assert!(held <= counted, "held {held}, counted {counted}");
+}
+
 /// Predictable termination needs nothing of a decoder, so a block with
 /// that style flag alone goes to the specialised decoder as a block with
 /// none does; any other flag sends it to the generic one.

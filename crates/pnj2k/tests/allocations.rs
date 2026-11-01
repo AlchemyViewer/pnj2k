@@ -251,6 +251,8 @@ fn a_decode_holds_no_more_than_its_limit() {
         ("wide strip", texture(2048, 8, 3, false, 5)),
         ("wide lossless strip", texture(1024, 4, 1, true, 6)),
         ("tall strip", texture(8, 2048, 3, false, 7)),
+        ("lossy grey", texture(128, 128, 1, false, 8)),
+        ("lossy RGB of 64x64 blocks", texture(192, 128, 3, false, 9)),
     ];
     for (name, data) in &streams {
         // Each stream is one tile, whose layout every decode of it lays.

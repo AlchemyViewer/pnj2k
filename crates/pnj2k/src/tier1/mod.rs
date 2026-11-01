@@ -25,6 +25,7 @@ pub(crate) mod fast;
 pub(crate) mod mq;
 
 use crate::codestream::block_style;
+use crate::limits::grow_exact;
 use crate::tile::{Contribution, Orient};
 use mq::{Context, Mq, Raw};
 
@@ -176,6 +177,18 @@ fn segments(contributions: &[Contribution]) -> impl Iterator<Item = &[Contributi
     })
 }
 
+/// The bytes a decoder's buffers take for a block of `width` by `height`
+/// samples: the generic decoder's flags and magnitudes and, for a block the
+/// specialised decoder takes, its magnitudes and context words.
+pub(crate) fn buffer_bytes(width: u32, height: u32) -> u64 {
+    let (w, h) = (u64::from(width), u64::from(height));
+    let mut bytes = (w + 2) * (h + 2) * 4 + w * h * 8;
+    if width <= fast::MAX_SIDE && height <= fast::MAX_SIDE {
+        bytes += w * h * 4 + fast::words(width as usize, height as usize) as u64 * 4;
+    }
+    bytes
+}
+
 /// The most bit-planes a code-block may have: a coefficient's magnitude,
 /// held at twice its value with its half bit, stays below 2^63.
 pub(crate) const MAX_PLANES: u32 = 62;
@@ -266,6 +279,12 @@ impl Decoder {
         }
     }
 
+    /// The bytes [`buffer_bytes`] counts, as the decoder holds them.
+    #[cfg(test)]
+    pub(crate) fn buffers_held(&self) -> u64 {
+        (self.flags.capacity() * 4 + self.mags.capacity() * 8) as u64 + self.fast.buffers_held()
+    }
+
     /// Decodes a code-block's passes. Its coefficients are then read with
     /// [`coefficient`](Self::coefficient).
     pub(crate) fn decode(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
@@ -343,9 +362,9 @@ impl Decoder {
         self.height = h;
         self.stride = w + 2;
         self.flags.clear();
-        self.flags.resize(self.stride * (h + 2), 0);
+        grow_exact(&mut self.flags, self.stride * (h + 2), 0);
         self.mags.clear();
-        self.mags.resize(w * h, 0);
+        grow_exact(&mut self.mags, w * h, 0);
         let mut faults = Faults::default();
         let total: u32 = blk.contributions.iter().map(|c| u32::from(c.passes)).sum();
         if blk.planes == 0 || total == 0 || w == 0 || h == 0 {

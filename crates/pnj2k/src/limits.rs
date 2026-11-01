@@ -133,3 +133,13 @@ pub(crate) fn check(what: &'static str, value: u64, limit: u64) -> Result<(), Er
         Ok(())
     }
 }
+
+/// Lengthens `v` to `len` with `value` where it is shorter, reserving only
+/// the room that takes, so that a buffer kept between blocks or tiles holds
+/// what the largest of them needs and no more.
+pub(crate) fn grow_exact<T: Clone>(v: &mut Vec<T>, len: usize, value: T) {
+    if v.len() < len {
+        v.reserve_exact(len - v.len());
+        v.resize(len, value);
+    }
+}

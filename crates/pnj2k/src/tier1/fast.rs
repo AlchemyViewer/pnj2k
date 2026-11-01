@@ -53,6 +53,7 @@ use fearless_simd::{Level, Simd, dispatch, mask32x16, u32x16};
 
 use super::mq::Raw;
 use super::{CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING, holds_marker};
+use crate::limits::grow_exact;
 use crate::tile::Orient;
 
 /// The most bit-planes this decoder takes: a magnitude at twice its value,
@@ -366,7 +367,20 @@ pub(crate) struct Fast {
     height: usize,
 }
 
+/// The context words a block of `w` by `h` samples takes: its stripes and
+/// one of padding above and below, each a padding column either side, and
+/// room past the last to read a stripe's words 16 at a time.
+pub(crate) fn words(w: usize, h: usize) -> usize {
+    (h.div_ceil(4) + 2) * (w + 2) + 64
+}
+
 impl Fast {
+    /// The bytes its magnitudes and context words hold.
+    #[cfg(test)]
+    pub(super) fn buffers_held(&self) -> u64 {
+        ((self.mags.capacity() + self.words.capacity()) * 4) as u64
+    }
+
     /// Decodes `job`, whose samples are then read with [`row`](Self::row).
     ///
     /// The passes are compiled once for each instruction set level and run
@@ -388,9 +402,7 @@ impl Fast {
             .fold(0u32, |n, seg| n.saturating_add(seg.passes));
         debug_assert!(width <= MAX_SIDE && height <= MAX_SIDE && planes <= MAX_PLANES);
         let (w, h) = (width as usize, height as usize);
-        if self.mags.len() < w * h {
-            self.mags.resize(w * h, 0);
-        }
+        grow_exact(&mut self.mags, w * h, 0);
         self.mags[..w * h].fill(0);
         self.width = w;
         self.height = h;
@@ -406,7 +418,7 @@ impl Fast {
         let stride = w + 2;
         self.words.clear();
         // Past the last stripe, room to read a stripe's words 16 at a time.
-        self.words.resize((stripes + 2) * stride + 64, 0);
+        grow_exact(&mut self.words, words(w, h), 0);
         // The rows of a last stripe that lie outside the block.
         let short = h % 4;
         let outside = if short == 0 {
