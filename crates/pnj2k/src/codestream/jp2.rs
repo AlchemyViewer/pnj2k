@@ -1,8 +1,10 @@
 //! JP2 files (T.800 Annex I): the boxes around a codestream.
 //!
-//! A JP2 file is a sequence of boxes. The decoder reads the header box for
-//! the colour and channel descriptions it holds and decodes the first
-//! contiguous codestream box; every other box is skipped.
+//! A JP2 file is a sequence of boxes. The decoder checks that the file type
+//! box, where one follows the signature, names JP2 as the file's brand or
+//! as a brand it is compatible with, reads the header box for the colour
+//! and channel descriptions it holds, and decodes the first contiguous
+//! codestream box; every other box is skipped.
 
 use std::ops::Range;
 
@@ -12,6 +14,7 @@ use crate::Error;
 /// The first twelve bytes of every JP2 file: its signature box.
 pub(crate) const SIGNATURE: &[u8; 12] = b"\x00\x00\x00\x0cjP  \r\n\x87\n";
 
+const FTYP: [u8; 4] = *b"ftyp";
 const JP2H: [u8; 4] = *b"jp2h";
 const JP2C: [u8; 4] = *b"jp2c";
 const IHDR: [u8; 4] = *b"ihdr";
@@ -141,11 +144,40 @@ fn read_box(data: &[u8], pos: usize, end: usize) -> Result<Option<JBox>, Error> 
     }))
 }
 
+/// Checks a file type box: a JP2 reader reads a file that names JP2 as its
+/// brand or among the brands it is compatible with (T.800 I.5.2).
+fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<(), Error> {
+    const JP2: &[u8; 4] = b"jp2 ";
+    let contents = &data[b.contents.clone()];
+    let brand = contents.first_chunk::<4>();
+    let (compatible, _) = contents.get(8..).unwrap_or_default().as_chunks::<4>();
+    if brand == Some(JP2) || compatible.contains(JP2) {
+        return Ok(());
+    }
+    if b.cut {
+        return Err(Error::Truncated);
+    }
+    match brand {
+        _ if contents.len() < 8 => Err(Error::Invalid {
+            what: "JP2 file type",
+            offset: pos,
+        }),
+        Some(b"mjp2" | b"mj2s") => Err(Error::Unsupported("Motion JPEG 2000 files (Part 3)")),
+        Some(b"jpx ") => Err(Error::Unsupported(
+            "JPX files that are not JP2 compatible (Part 2)",
+        )),
+        _ => Err(Error::Unsupported("JPEG 2000 file formats other than JP2")),
+    }
+}
+
 /// Where the first contiguous codestream box's contents lie, without
 /// allocating: for a probe.
 pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
     let mut pos = SIGNATURE.len();
     while let Some(b) = read_box(data, pos, data.len())? {
+        if pos == SIGNATURE.len() && b.kind == FTYP {
+            check_file_type(data, pos, &b)?;
+        }
         if b.kind == JP2C {
             return Ok(b.contents);
         }
@@ -162,6 +194,9 @@ pub(crate) fn read(data: &[u8]) -> Result<(Range<usize>, Jp2Header), Error> {
     let mut header = Jp2Header::default();
     let mut pos = SIGNATURE.len();
     while let Some(b) = read_box(data, pos, data.len())? {
+        if pos == SIGNATURE.len() && b.kind == FTYP {
+            check_file_type(data, pos, &b)?;
+        }
         if b.kind == JP2C {
             return Ok((b.contents, header));
         }
@@ -333,6 +368,38 @@ mod tests {
         let cut = &f[..f.len() - 8];
         assert_eq!(find_codestream(cut), Err(Error::Truncated));
         assert_eq!(read(&f[..20]).map(|r| r.0), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn a_file_must_be_jp2_compatible() {
+        let codestream = b"\xff\x4f\xff\x51";
+        let with_type = |ftyp: &[u8]| {
+            let mut f = file(codestream);
+            let at = SIGNATURE.len();
+            let old = usize::from(f[at + 3]);
+            f.splice(at..at + old, boxed(b"ftyp", ftyp));
+            f
+        };
+        let jpx = with_type(b"jpx \0\0\0\0jpx jp2 ");
+        assert!(read(&jpx).is_ok());
+        assert!(find_codestream(&jpx).is_ok());
+        let jpx_only = with_type(b"jpx \0\0\0\0jpx jpxb");
+        let refused = Err(Error::Unsupported(
+            "JPX files that are not JP2 compatible (Part 2)",
+        ));
+        assert_eq!(read(&jpx_only).map(|r| r.0), refused);
+        assert_eq!(find_codestream(&jpx_only), refused);
+        let mj2 = with_type(b"mjp2\0\0\0\0mjp2");
+        let refused = Err(Error::Unsupported("Motion JPEG 2000 files (Part 3)"));
+        assert_eq!(read(&mj2).map(|r| r.0), refused);
+        assert_eq!(find_codestream(&mj2), refused);
+        let other = with_type(b"jpm \0\0\0\0jpm ");
+        assert!(matches!(read(&other), Err(Error::Unsupported(_))));
+        // A prefix that ends before the compatibility list names JP2 is
+        // truncated.
+        let cut = &jpx[..SIGNATURE.len() + 8 + 10];
+        assert_eq!(read(cut).map(|r| r.0), Err(Error::Truncated));
+        assert_eq!(find_codestream(cut), Err(Error::Truncated));
     }
 
     #[test]

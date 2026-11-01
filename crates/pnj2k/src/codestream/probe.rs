@@ -52,8 +52,9 @@ pub struct Info {
     /// The capabilities field (Rsiz, T.800 Table A.10): 0 for unrestricted
     /// Part 1, 1 and 2 for Profiles 0 and 1, 3 to 7 for the digital cinema
     /// and long-term storage profiles, 0x01xx to 0x09xx for the broadcast
-    /// and IMF profiles. Bit 15 flags Part 2 capabilities and bit 14 a
-    /// capabilities (CAP) marker segment.
+    /// and IMF profiles. Bit 15 flags Part 2 capabilities, listed in bits 0
+    /// to 11, and bit 14 a capabilities (CAP) marker segment. A codestream
+    /// that flags a Part 2 capability is refused.
     pub profile: u16,
     /// Whether the data is a JP2 file rather than a raw codestream.
     pub jp2: bool,
@@ -118,6 +119,9 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
                 what: "main header without COD",
                 offset: start,
             });
+        }
+        if let Some(capability) = markers::part2_capability(code) {
+            return Err(Error::Unsupported(capability));
         }
         let body = segment(data, pos, code)?;
         if code == COD {

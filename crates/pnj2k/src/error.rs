@@ -22,8 +22,10 @@ pub enum Error {
         /// Where in the data the offending marker segment or box starts.
         offset: usize,
     },
-    /// The codestream needs something outside Part 1, or outside what this
-    /// crate decodes.
+    /// The data needs something outside Part 1 and its JP2 file format, or
+    /// outside what this crate decodes: a Part 2 capability or marker
+    /// segment that changes decoding, HTJ2K code-blocks, a Motion JPEG 2000
+    /// or JPX file that a JP2 reader cannot read.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
     /// The image is larger than the [`Limits`](crate::Limits) allow.

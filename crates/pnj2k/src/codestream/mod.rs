@@ -11,6 +11,9 @@
 //!
 //! - Codes 0xFF30 to 0xFF3F carry no segment and are skipped, as A.1.3
 //!   requires, with no warning.
+//! - Part 2's marker segments (T.801 Table A.19) fail the parse with
+//!   [`Error::Unsupported`] in either mode, all but RLT, which changes
+//!   nothing decoded; so do Part 2 capabilities flagged in SIZ.
 //! - Any other code Part 1 does not assign is skipped by its length where
 //!   that lands exactly on a marker valid at that point, or on the end of
 //!   the data. Otherwise the decoder searches forward from it for the next
@@ -521,6 +524,9 @@ impl<'a> Parser<'a> {
                 pos = next;
                 continue;
             }
+            if let Some(capability) = part2_capability(code) {
+                return Err(Error::Unsupported(capability));
+            }
             if is_part1(code) {
                 self.w
                     .push(Warning::MisplacedMarker { code, offset: pos })?;
@@ -905,6 +911,9 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
+            }
+            if let Some(capability) = part2_capability(code) {
+                return Err(Error::Unsupported(capability));
             }
             if let (Some((last, offset)), true) = (last.take(), code < 0xFF00) {
                 // The last segment's length ends on bytes that are not a

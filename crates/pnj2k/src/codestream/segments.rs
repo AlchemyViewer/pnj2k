@@ -143,7 +143,26 @@ impl SizFields<'_> {
     }
 }
 
-/// Checks SIZ's fields against T.800 and `lim`, without allocating.
+/// The Part 2 capabilities Rsiz flags in bits 0 to 11 where its bit 15 is
+/// set (T.801 Table A.2), from bit 0 up.
+const PART2_CAPABILITIES: [&str; 12] = [
+    "variable DC offsets (Part 2)",
+    "variable scalar quantisation (Part 2)",
+    "trellis coded quantisation (Part 2)",
+    "visual masking (Part 2)",
+    "single sample overlap transforms (Part 2)",
+    "arbitrary decomposition styles (Part 2)",
+    "arbitrary transformation kernels (Part 2)",
+    "whole sample symmetric transformation kernels (Part 2)",
+    "multiple component transformations (Part 2)",
+    "non-linear point transformations (Part 2)",
+    "arbitrary shaped regions of interest (Part 2)",
+    "precinct-dependent quantisation (Part 2)",
+];
+
+/// Checks SIZ's fields against T.800 and `lim`, without allocating. A
+/// codestream whose Rsiz flags a Part 2 capability is refused: each changes
+/// what the marker segments mean, or how samples are reconstructed.
 pub(crate) fn check_siz<'a>(
     body: &'a [u8],
     offset: usize,
@@ -156,6 +175,11 @@ pub(crate) fn check_siz<'a>(
     let (x1, y1, x0, y0) = (next()?, next()?, next()?, next()?);
     let (tw, th, tx0, ty0) = (next()?, next()?, next()?, next()?);
     let count = r.u16().ok_or(invalid("SIZ length"))?;
+    if rsiz & 0x8000 != 0
+        && let Some(bit) = (0..12).find(|b| rsiz & 1 << b != 0)
+    {
+        return Err(Error::Unsupported(PART2_CAPABILITIES[bit]));
+    }
     if x1 <= x0 || y1 <= y0 {
         return Err(invalid("SIZ image size"));
     }

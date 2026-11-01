@@ -131,7 +131,7 @@ fn ff3x_markers_are_skipped_silently() {
 #[test]
 fn unknown_segments_are_skipped_by_length_where_it_lands() {
     let mut b = main_header(1);
-    seg(&mut b, 0xFF74, &[1, 2, 3, 4, 5]);
+    seg(&mut b, 0xFF67, &[1, 2, 3, 4, 5]);
     let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
     let cs = lenient(&b);
     let Warning::UnknownMarker {
@@ -140,11 +140,11 @@ fn unknown_segments_are_skipped_by_length_where_it_lands() {
     else {
         panic!("{:?}", cs.warnings());
     };
-    assert_eq!((code, defined_by), (0xFF74, Some("Part 2")));
+    assert_eq!((code, defined_by), (0xFF67, Some("Part 11")));
     assert_eq!(cs.tile_parts.len(), 1);
     assert!(matches!(
         Codestream::parse(&b, Mode::Strict),
-        Err(Error::Strict(Warning::UnknownMarker { code: 0xFF74, .. }))
+        Err(Error::Strict(Warning::UnknownMarker { code: 0xFF67, .. }))
     ));
 }
 
@@ -736,5 +736,73 @@ fn probe_refuses_every_siz_parse_refuses() {
         let b = stream(body);
         let parsed = Codestream::parse(&b, Mode::Lenient).map(|cs| cs.info());
         assert_eq!(probe(&b), parsed, "case {i}");
+    }
+}
+
+#[test]
+fn part_2_segments_that_change_decoding_are_refused() {
+    let cases = [
+        (0xFF70, "variable DC offsets (Part 2)"),
+        (0xFF71, "visual masking (Part 2)"),
+        (0xFF72, "arbitrary decomposition styles (Part 2)"),
+        (0xFF73, "arbitrary decomposition styles (Part 2)"),
+        (0xFF74, "multiple component transformations (Part 2)"),
+        (0xFF75, "multiple component transformations (Part 2)"),
+        (0xFF76, "non-linear point transformations (Part 2)"),
+        (0xFF77, "multiple component transformations (Part 2)"),
+        (0xFF78, "multiple component transformations (Part 2)"),
+        (0xFF79, "arbitrary transformation kernels (Part 2)"),
+        (0xFF5A, "precinct-dependent quantisation (Part 2)"),
+        (0xFF5B, "precinct-dependent quantisation (Part 2)"),
+    ];
+    for (code, what) in cases {
+        let refused = Error::Unsupported(what);
+        // Before the main header's COD, so that a probe meets it too.
+        let mut b = vec![0xFF, 0x4F];
+        seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+        seg(&mut b, code, &[0, 0, 0]);
+        seg(&mut b, markers::COD, &COD);
+        seg(&mut b, markers::QCD, &QCD);
+        let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+        assert_eq!(lenient_err(&b), refused, "{code:04X}");
+        assert_eq!(probe(&b), Err(refused), "{code:04X}");
+        let mut header = Vec::new();
+        seg(&mut header, code, &[0, 0, 0]);
+        let b = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
+        assert_eq!(lenient_err(&b), refused, "{code:04X} in a tile-part header");
+    }
+    // RLT, an index of precinct lengths, changes nothing decoded.
+    let mut header = Vec::new();
+    seg(&mut header, 0xFF94, &[0, 0, 0]);
+    let b = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
+    assert_eq!(
+        lenient(&b).warnings(),
+        [Warning::UnknownMarker {
+            code: 0xFF94,
+            offset: main_header(1).len() + 12,
+            defined_by: Some("Part 2")
+        }]
+    );
+}
+
+#[test]
+fn part_2_capabilities_in_rsiz_are_refused() {
+    let with_rsiz = |rsiz: u16| {
+        let mut b = doc_sample();
+        b[6..8].copy_from_slice(&rsiz.to_be_bytes());
+        b
+    };
+    let b = with_rsiz(0x8001);
+    let refused = Error::Unsupported("variable DC offsets (Part 2)");
+    assert_eq!(lenient_err(&b), refused);
+    assert_eq!(probe(&b), Err(refused));
+    assert_eq!(
+        lenient_err(&with_rsiz(0x8100)),
+        Error::Unsupported("multiple component transformations (Part 2)")
+    );
+    // Bit 15 alone names no capability that changes decoding, and Rsiz
+    // values below it are Part 1's profiles.
+    for rsiz in [0x8000, 0x0001, 0x0307] {
+        assert!(lenient(&with_rsiz(rsiz)).warnings().is_empty());
     }
 }
