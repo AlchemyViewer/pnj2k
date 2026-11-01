@@ -8,9 +8,9 @@
 //! three subbands, and keeps the few lines its vertical lifting steps still
 //! need in a ring. A [`Chain`] of levels, rooted at the resolution asked
 //! for, hands out that resolution's lines in order, so the working set is a
-//! row of code-blocks a subband and a few lines a level, never a plane, and
-//! nothing of the levels and subbands above the resolution asked for is
-//! made.
+//! row of code-blocks per subband and a few lines per level, never a plane,
+//! and nothing of the levels and subbands above the resolution asked for
+//! is made.
 //!
 //! Horizontally a line is synthesised as two halves, the low-pass samples
 //! and the high-pass, each step updating one half from the other read at
@@ -56,7 +56,7 @@ pub(crate) struct Ops<T: 'static> {
     /// Dequantises a sample of the generic decoder: its magnitude at twice
     /// its value, its sign, and the factor, as `transfer` does.
     pub(crate) sample: fn(u64, bool, f32) -> T,
-    /// Synthesis of a line of one odd-indexed sample (F.3.7).
+    /// Synthesis of a line of one odd-indexed sample (1D_SR, F.3.6).
     pub(crate) lone: fn(T) -> T,
     /// Brings odd samples held at half their value back after a
     /// direction's last step.
@@ -157,7 +157,7 @@ pub(crate) static IRR_F32: Ops<f32> = Ops {
 const PAD: usize = 8;
 /// The extension's margin on either side of a half-line, in samples.
 const MARGIN: isize = 4;
-/// Lines a level keeps.
+/// The lines each level keeps in its ring.
 const RING: usize = 8;
 
 /// What decoding a tile-component's code-blocks needs, a strip at a time
@@ -516,7 +516,7 @@ impl<T: Lane> Chain<T> {
         self.rect = res[top].rect;
         // Each level's factors for its even and odd lines in each
         // direction: the 9/7's K and 1 / K, or for a line of one sample,
-        // 1 and the halving F.3.7 gives it.
+        // 1 and the halving 1D_SR (F.3.6) gives it.
         let half = if ops.odd_half { 0.5 } else { 1.0 };
         let factors = |r: &Rect| -> (f64, f64, f64, f64) {
             if ops.reversible {
@@ -698,7 +698,7 @@ fn load<T: Lane>(
         lv.hi[PAD..PAD + nh].copy_from_slice(&row[..nh]);
     }
     lv.horizontal(slot, ops, ctx.level);
-    // A column of one line: an odd line is halved (F.3.7).
+    // A column of one line: an odd line is halved (1D_SR, F.3.6).
     if lv.rect.height() == 1 && y % 2 == 1 {
         let s = slot * lv.stride;
         for v in &mut lv.ring[s..s + lv.width] {
