@@ -48,8 +48,9 @@ const DISAGREE: &[(&str, &[&str])] = &[
          order or naming no tile, wrong segment and tile-part lengths, \
          unknown markers, damaged packet headers, more passes than \
          bit-planes, a colour transform over components of different \
-         sizes, more POC progressions than OpenJPEG takes, a JP2 image \
-         header box whose size is not SIZ's",
+         sizes, more POC progressions than OpenJPEG takes, a JP2 header \
+         box with no image header box, a JP2 image header box whose size \
+         is not SIZ's",
         &[
             "1336.pdf.asan.47.376.jp2",
             "147af3f1083de4393666b7d99b01b58b_signal_sigsegv_130c531_6155_5136.jp2",
@@ -67,6 +68,7 @@ const DISAGREE: &[(&str, &[&str])] = &[
             "issue362-2863.jp2",
             "issue363-4740.jp2",
             "issue363-4792.jp2",
+            "issue364-903.jp2",
             "issue390.jp2",
             "issue391.jp2",
             "issue393.jp2",
@@ -75,11 +77,6 @@ const DISAGREE: &[(&str, &[&str])] = &[
             "issue733.jp2",
             "issue774.jp2",
         ],
-    ),
-    (
-        "a JP2 header box whose first box is not an image header box, \
-         which pnj2k reads past and OpenJPEG refuses",
-        &["issue364-903.jp2"],
     ),
     (
         "damaged tile-parts, which the two recover differently",

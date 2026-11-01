@@ -15,7 +15,9 @@
 //! that stops decoding, or starts to, is caught.
 //!
 //! A second test reads every file's headers against the dumps OpenJPEG's
-//! own tests keep of them.
+//! own tests keep of them; others pin what strict mode refuses of two
+//! JP2 files, and take one file's packet header with a 1 where a 0
+//! bit is stuffed for damage.
 //!
 //! The files and the dumps are fetched by `cargo xtask testdata`;
 //! `PNJ2K_CONFORMANCE` names the directory. Run the tests in release: the
@@ -30,7 +32,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, Error, Limits, Mode};
+use pnj2k::{Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning};
 
 struct Counting;
 
@@ -517,6 +519,74 @@ fn every_file_decodes_or_fails_cleanly() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `kodak_2layers_lrcp.j2c` (also `issue135.j2k`) has a packet header in
+/// its second layer with 0xFF followed by 0x83, a 1 where T.800 B.10.1
+/// stuffs a 0 bit, after a code-block given more passes than its
+/// bit-planes; read past, as seven bits or eight, the headers after it
+/// give more such code-blocks. Lenient mode takes the header for damage
+/// and decodes the first layer at full resolution, with what the second
+/// gave before it; strict mode refuses the file, at the first of its
+/// code-blocks given more passes than their bit-planes.
+#[test]
+#[ignore = "needs the test data: set PNJ2K_CONFORMANCE (cargo xtask testdata)"]
+fn a_stuffed_1_bit_is_damage_in_kodak_2layers_lrcp() {
+    let path = data_dir()
+        .join("input")
+        .join("nonregression")
+        .join("kodak_2layers_lrcp.j2c");
+    let data = fs::read(path).unwrap();
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, &data, &DecodeRequest::new())
+        .unwrap();
+    assert_eq!(planes.reach().layers(0), Some(1));
+    let warnings = planes.warnings();
+    assert!(
+        warnings.contains(&Warning::BadPacketHeader { tile: 0 }),
+        "{warnings:?}"
+    );
+    let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+    let strict = Decoder::new().decode_planes(&cs, &data, &DecodeRequest::new());
+    assert_eq!(
+        strict.err(),
+        Some(Error::Strict(Warning::TooManyPasses { tile: 0 }))
+    );
+}
+
+/// JP2 files whose boxes depart from T.800 Annex I parse in lenient
+/// mode, warning, and fail in strict mode: `issue364-903.jp2`'s header
+/// box holds an `ihdi` box where its image header box should be, and
+/// `issue733.jp2`'s image header box says 32 columns over SIZ's 12.
+#[test]
+#[ignore = "needs the test data: set PNJ2K_CONFORMANCE (cargo xtask testdata)"]
+fn jp2_box_departures_fail_strict_mode() {
+    let dir = data_dir().join("input").join("nonregression");
+    let cases = [
+        ("issue364-903.jp2", Warning::MissingBox { kind: *b"ihdr" }),
+        (
+            "issue733.jp2",
+            Warning::InvalidBox {
+                kind: *b"ihdr",
+                offset: 40,
+            },
+        ),
+    ];
+    for (name, warning) in cases {
+        let data = fs::read(dir.join(name)).unwrap();
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        assert!(
+            cs.warnings().contains(&warning),
+            "{name}: {:?}",
+            cs.warnings()
+        );
+        assert_eq!(
+            Codestream::parse(&data, Mode::Strict).err(),
+            Some(Error::Strict(warning)),
+            "{name}"
+        );
+    }
 }
 
 /// The `key=value` fields of an `opj_dump` header dump, in order.
