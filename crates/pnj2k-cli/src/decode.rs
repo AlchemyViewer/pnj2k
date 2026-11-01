@@ -1,0 +1,322 @@
+//! `pnj2k decode`: a JPEG 2000 file to PNG, PGM, PPM or PAM.
+
+use std::ffi::OsString;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use pnj2k::{Codestream, DecodeRequest, Decoder, Mode, PixelFormat, Pixels, Plane, Reach, Samples};
+
+use crate::failure::{Failure, print_warnings, read_file};
+use crate::raster::{self, OutputFormat, Raster};
+
+/// Arguments of `pnj2k decode`.
+#[derive(clap::Args)]
+pub(crate) struct DecodeArgs {
+    /// The JPEG 2000 codestream or JP2 file.
+    #[arg(value_name = "INPUT")]
+    input: PathBuf,
+    /// The image to write: .png, .pgm, .ppm, .pnm or .pam.
+    #[arg(short, long, value_name = "OUTPUT")]
+    output: PathBuf,
+    /// Discard N resolution levels: each side is halved N times, rounding
+    /// up.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    reduce: u8,
+    /// Decode at most N quality layers.
+    #[arg(long, value_name = "N")]
+    layers: Option<u16>,
+    /// Decode only components A to B, B excluded (0..3 is components 0, 1
+    /// and 2), or component A alone.
+    #[arg(long, value_name = "A..B", value_parser = parse_components)]
+    components: Option<Range<u16>>,
+    /// Bits per sample of the output, 8 or 16. By default, 16 where a
+    /// component has more than 8 bits, and 8 otherwise.
+    #[arg(long, value_name = "BITS", value_parser = parse_bits)]
+    format: Option<u32>,
+    /// Fail at the first departure from the standard, rather than working
+    /// around it and reporting a warning.
+    #[arg(long)]
+    strict: bool,
+    /// Run the irreversible (9/7) wavelet in 16-bit fixed point for
+    /// components of up to 8 bits: faster, and within about a code value
+    /// of floating point.
+    #[arg(long)]
+    fixed_point: bool,
+}
+
+/// Parses `A..B` or `A`.
+fn parse_components(s: &str) -> Result<Range<u16>, String> {
+    let number = |t: &str| {
+        t.trim()
+            .parse::<u16>()
+            .map_err(|_| format!("{t:?} is not a component number"))
+    };
+    let range = match s.split_once("..") {
+        Some((a, b)) => number(a)?..number(b)?,
+        None => {
+            let a = number(s)?;
+            a..a.checked_add(1).ok_or("a component number too large")?
+        }
+    };
+    if range.is_empty() {
+        return Err(format!("{s:?} names no components"));
+    }
+    Ok(range)
+}
+
+/// Parses 8 or 16.
+fn parse_bits(s: &str) -> Result<u32, String> {
+    match s {
+        "8" => Ok(8),
+        "16" => Ok(16),
+        _ => Err("bits per sample are 8 or 16".to_owned()),
+    }
+}
+
+/// Runs `pnj2k decode`.
+pub(crate) fn run(args: &DecodeArgs) -> Result<(), Failure> {
+    let format = OutputFormat::from_path(&args.output)?;
+    let data = read_file(&args.input)?;
+    let mode = if args.strict {
+        Mode::Strict
+    } else {
+        Mode::Lenient
+    };
+    let cs = Codestream::parse(&data, mode)
+        .map_err(|e| Failure::codec(&args.input, "cannot parse", e))?;
+    let mut req = DecodeRequest::new()
+        .reduce(args.reduce)
+        .fixed_point(args.fixed_point);
+    if let Some(layers) = args.layers {
+        req = req.layers(layers);
+    }
+    if let Some(range) = &args.components {
+        req = req.components(range.clone());
+    }
+    if one_image_per_component(&cs, args.components.clone(), args.reduce) {
+        decode_planes(args, format, &cs, &data, &req)
+    } else {
+        decode_pixels(args, format, &cs, &data, req)
+    }
+}
+
+/// Whether the components asked for go one to an image: where they are
+/// more than four, or differ in size, which interleaved pixels cannot hold.
+/// Components a request does not fit go to the decode, which says why.
+fn one_image_per_component(cs: &Codestream, range: Option<Range<u16>>, reduce: u8) -> bool {
+    let all = cs.components();
+    let range = range.unwrap_or(0..u16::try_from(all.len()).unwrap_or(u16::MAX));
+    let Some(chosen) = all.get(usize::from(range.start)..usize::from(range.end)) else {
+        return false;
+    };
+    if chosen.len() > 4 {
+        return true;
+    }
+    if reduce > 32 {
+        return false;
+    }
+    let info = cs.info();
+    let size = |dx: u8, dy: u8| {
+        let side = |offset: u32, len: u32, d: u8| {
+            let d = u64::from(d.max(1)) << reduce;
+            let (start, end) = (u64::from(offset), u64::from(offset) + u64::from(len));
+            end.div_ceil(d) - start.div_ceil(d)
+        };
+        (
+            side(info.x_offset, info.width, dx),
+            side(info.y_offset, info.height, dy),
+        )
+    };
+    chosen
+        .iter()
+        .any(|c| size(c.dx, c.dy) != size(chosen[0].dx, chosen[0].dy))
+}
+
+/// The pixel format, width and height a decode of `req` gives, worked out
+/// from the headers.
+fn pixel_shape(
+    cs: &Codestream,
+    req: &DecodeRequest<'_>,
+) -> Result<(PixelFormat, u32, u32), pnj2k::Error> {
+    cs.decoded_shape(req)
+}
+
+/// Decodes into one image of interleaved pixels.
+fn decode_pixels(
+    args: &DecodeArgs,
+    format: OutputFormat,
+    cs: &Codestream,
+    data: &[u8],
+    req: DecodeRequest<'_>,
+) -> Result<(), Failure> {
+    let (pixels, _, _) =
+        pixel_shape(cs, &req).map_err(|e| Failure::codec(&args.input, "cannot decode", e))?;
+    let channels = pixels.channels();
+    format.check(&args.output, channels)?;
+    let req = match args
+        .format
+        .and_then(|bits| PixelFormat::from_channels(channels, bits))
+    {
+        Some(forced) => req.format(forced),
+        None => req,
+    };
+    let image = Decoder::new()
+        .decode(cs, data, &req)
+        .map_err(|e| Failure::codec(&args.input, "cannot decode", e))?;
+    print_warnings(&args.input, image.warnings());
+    let samples = match image.pixels() {
+        Pixels::U8(v) => raster::Samples::U8(v),
+        Pixels::U16(v) => raster::Samples::U16(v),
+        _ => {
+            return Err(Failure::failed(
+                &args.input,
+                "cannot decode",
+                "a sample width this tool does not write",
+            ));
+        }
+    };
+    let out = Raster {
+        width: image.width(),
+        height: image.height(),
+        channels,
+        samples,
+    };
+    raster::write(&args.output, format, &out)?;
+    println!(
+        "wrote {}: {}x{}, {}, {} bits per sample{}",
+        args.output.display(),
+        out.width,
+        out.height,
+        channel_names(channels),
+        out.bits(),
+        partial(cs, image.reach(), args.reduce)
+    );
+    Ok(())
+}
+
+/// Decodes into one grey image a component, `out-0.png` and on, numbered
+/// by component.
+fn decode_planes(
+    args: &DecodeArgs,
+    format: OutputFormat,
+    cs: &Codestream,
+    data: &[u8],
+    req: &DecodeRequest<'_>,
+) -> Result<(), Failure> {
+    format.check(&args.output, 1)?;
+    let planes = Decoder::new()
+        .decode_planes(cs, data, req)
+        .map_err(|e| Failure::codec(&args.input, "cannot decode", e))?;
+    print_warnings(&args.input, planes.warnings());
+    let first = args.components.as_ref().map_or(0, |r| r.start);
+    for (plane, index) in planes.planes().iter().zip(u32::from(first)..) {
+        let bits = args
+            .format
+            .unwrap_or(if plane.precision() > 8 { 16 } else { 8 });
+        let path = numbered(&args.output, index);
+        let samples =
+            grey(plane, bits).map_err(|why| Failure::failed(&args.input, "cannot decode", why))?;
+        let out = Raster {
+            width: plane.width(),
+            height: plane.height(),
+            channels: 1,
+            samples: match &samples {
+                Grey::U8(v) => raster::Samples::U8(v),
+                Grey::U16(v) => raster::Samples::U16(v),
+            },
+        };
+        raster::write(&path, format, &out)?;
+        println!(
+            "wrote {}: component {index}, {}x{}, grey, {bits} bits per sample",
+            path.display(),
+            out.width,
+            out.height
+        );
+    }
+    let note = partial(cs, planes.reach(), args.reduce);
+    if !note.is_empty() {
+        println!("{}{note}", args.input.display());
+    }
+    Ok(())
+}
+
+/// A component's samples scaled to 8 or 16 bits.
+enum Grey {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+}
+
+/// Scales `plane`'s samples to unsigned `bits`-bit samples, signed ones
+/// offset by half their range, with rounding.
+fn grey(plane: &Plane, bits: u32) -> Result<Grey, &'static str> {
+    let (precision, signed) = (plane.precision(), plane.signed());
+    let scaled: Vec<u32> = match plane.samples() {
+        Samples::I32(v) => v
+            .iter()
+            .map(|&s| scale(i64::from(s), precision, signed, bits))
+            .collect(),
+        Samples::I64(v) => v
+            .iter()
+            .map(|&s| scale(s, precision, signed, bits))
+            .collect(),
+        _ => return Err("samples of a kind this tool does not write"),
+    };
+    Ok(if bits == 8 {
+        Grey::U8(scaled.into_iter().map(|s| s as u8).collect())
+    } else {
+        Grey::U16(scaled.into_iter().map(|s| s as u16).collect())
+    })
+}
+
+/// Sample `v` of a component of `precision` bits as an unsigned `bits`-bit
+/// sample, scaled with rounding.
+fn scale(v: i64, precision: u8, signed: bool, bits: u32) -> u32 {
+    let p = u32::from(precision).clamp(1, 62);
+    let u = if signed {
+        v.saturating_add(1 << (p - 1))
+    } else {
+        v
+    };
+    let max_in = (1u64 << p) - 1;
+    let u = (u.max(0) as u64).min(max_in);
+    if p == bits {
+        return u as u32;
+    }
+    let max_out = (1u64 << bits) - 1;
+    ((u128::from(u) * u128::from(max_out) + u128::from(max_in / 2)) / u128::from(max_in)) as u32
+}
+
+/// `path` with `-index` before its extension.
+fn numbered(path: &Path, index: u32) -> PathBuf {
+    let mut name = path.file_stem().map(OsString::from).unwrap_or_default();
+    name.push(format!("-{index}"));
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    path.with_file_name(name)
+}
+
+fn channel_names(channels: usize) -> &'static str {
+    match channels {
+        1 => "grey",
+        2 => "grey and alpha",
+        3 => "RGB",
+        _ => "RGBA",
+    }
+}
+
+/// A note of how many layers the data held at the size decoded, where it
+/// did not hold them all.
+fn partial(cs: &Codestream, reach: &Reach, reduce: u8) -> String {
+    if reach.is_complete() {
+        return String::new();
+    }
+    match reach.layers(reduce) {
+        Some(held) => format!(
+            "; the data held {held} of {} layers at this size",
+            cs.info().layers
+        ),
+        None => "; the data is incomplete".to_owned(),
+    }
+}

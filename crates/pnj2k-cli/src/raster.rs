@@ -1,0 +1,127 @@
+//! Images in and out: the pixels `decode` writes and `encode` reads, and
+//! the file format an output path names.
+
+use std::path::Path;
+
+use crate::failure::{Failure, write_file};
+use crate::{pngfile, pnm};
+
+/// Samples to write, 8 or 16 bits each.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Samples<'a> {
+    /// 8-bit samples.
+    U8(&'a [u8]),
+    /// 16-bit samples.
+    U16(&'a [u16]),
+}
+
+/// Interleaved pixels to write, row after row with no padding.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Raster<'a> {
+    /// Width in pixels.
+    pub(crate) width: u32,
+    /// Height in pixels.
+    pub(crate) height: u32,
+    /// Channels per pixel.
+    pub(crate) channels: usize,
+    /// The samples, `width * height * channels` of them.
+    pub(crate) samples: Samples<'a>,
+}
+
+impl Raster<'_> {
+    /// Bits per sample: 8 or 16.
+    pub(crate) fn bits(&self) -> u32 {
+        match self.samples {
+            Samples::U8(_) => 8,
+            Samples::U16(_) => 16,
+        }
+    }
+}
+
+/// The image formats `decode` writes, named by the output's extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputFormat {
+    /// PNG: grey, grey and alpha, RGB or RGBA.
+    Png,
+    /// Binary PGM (P5): grey.
+    Pgm,
+    /// Binary PPM (P6): RGB.
+    Ppm,
+    /// PGM or PPM, whichever the channels need.
+    Pnm,
+    /// PAM (P7): any number of channels.
+    Pam,
+}
+
+impl OutputFormat {
+    /// The format `path`'s extension names.
+    pub(crate) fn from_path(path: &Path) -> Result<Self, Failure> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        Ok(match ext.as_deref() {
+            Some("png") => Self::Png,
+            Some("pgm") => Self::Pgm,
+            Some("ppm") => Self::Ppm,
+            Some("pnm") => Self::Pnm,
+            Some("pam") => Self::Pam,
+            _ => {
+                return Err(Failure::usage(format!(
+                    "{}: the extension names no format pnj2k writes; use .png, .pgm, .ppm, .pnm or .pam",
+                    path.display()
+                )));
+            }
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Pgm => "PGM",
+            Self::Ppm => "PPM",
+            Self::Pnm => "PNM",
+            Self::Pam => "PAM",
+        }
+    }
+
+    /// Whether the format holds pixels of `channels` channels.
+    fn holds(self, channels: usize) -> bool {
+        match self {
+            Self::Png => (1..=4).contains(&channels),
+            Self::Pgm => channels == 1,
+            Self::Ppm => channels == 3,
+            Self::Pnm => channels == 1 || channels == 3,
+            Self::Pam => channels >= 1,
+        }
+    }
+
+    /// Fails where the format cannot hold pixels of `channels` channels.
+    pub(crate) fn check(self, path: &Path, channels: usize) -> Result<(), Failure> {
+        if self.holds(channels) {
+            return Ok(());
+        }
+        Err(Failure::usage(format!(
+            "{}: a {} file cannot hold {channels} channels per pixel; use {}",
+            path.display(),
+            self.name(),
+            match channels {
+                1 => ".png, .pgm or .pam",
+                2 | 4 => ".png or .pam",
+                3 => ".png, .ppm or .pam",
+                _ => ".pam",
+            }
+        )))
+    }
+}
+
+/// Writes `raster` to `path` as `format`.
+pub(crate) fn write(path: &Path, format: OutputFormat, raster: &Raster<'_>) -> Result<(), Failure> {
+    let bytes = match format {
+        OutputFormat::Png => {
+            pngfile::encode(raster).map_err(|e| Failure::failed(path, "cannot write PNG", e))?
+        }
+        _ => pnm::encode(raster, format == OutputFormat::Pam),
+    };
+    write_file(path, &bytes)
+}

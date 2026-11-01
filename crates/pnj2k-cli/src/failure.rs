@@ -1,22 +1,78 @@
 //! Why a command failed, and the exit code that says so.
 
+use std::fmt::Display;
+use std::path::Path;
 use std::process::ExitCode;
 
 /// Exit code for a failure to read, parse, decode, encode or write.
 const FAILED: u8 = 1;
+/// Exit code for arguments that cannot be met, as clap uses for its own.
+const USAGE: u8 = 2;
 
 /// Why a command failed.
 #[derive(Debug)]
 pub(crate) enum Failure {
+    /// The arguments, or what they ask of the input, cannot be met.
+    Usage(String),
+    /// Reading, parsing, decoding, encoding or writing failed.
+    Failed(String),
     /// Something failed, and every message has been printed already.
     Reported,
 }
 
 impl Failure {
+    /// A usage failure.
+    pub(crate) fn usage(message: impl Into<String>) -> Self {
+        Self::Usage(message.into())
+    }
+
+    /// A failure of `what` on the file at `path`, because of `why`.
+    pub(crate) fn failed(path: &Path, what: &str, why: impl Display) -> Self {
+        Self::Failed(format!("{}: {what}: {why}", path.display()))
+    }
+
+    /// A failure of the codec on the file at `path`: a usage failure where
+    /// the request does not fit the image, as a reduction past its levels
+    /// or components it lacks, and otherwise a failure.
+    pub(crate) fn codec(path: &Path, what: &str, error: pnj2k::Error) -> Self {
+        let usage = matches!(error, pnj2k::Error::InvalidRequest(_));
+        let message = format!("{}: {what}: {error}", path.display());
+        if usage {
+            Self::Usage(message)
+        } else {
+            Self::Failed(message)
+        }
+    }
+
     /// Prints the failure and gives its exit code.
     pub(crate) fn exit(self) -> ExitCode {
         match self {
+            Self::Usage(message) => {
+                eprintln!("error: {message}");
+                ExitCode::from(USAGE)
+            }
+            Self::Failed(message) => {
+                eprintln!("error: {message}");
+                ExitCode::from(FAILED)
+            }
             Self::Reported => ExitCode::from(FAILED),
         }
+    }
+}
+
+/// Reads the file at `path`.
+pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, Failure> {
+    std::fs::read(path).map_err(|e| Failure::failed(path, "cannot read", e))
+}
+
+/// Writes `bytes` to the file at `path`.
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    std::fs::write(path, bytes).map_err(|e| Failure::failed(path, "cannot write", e))
+}
+
+/// Prints what a parse or decode of the file at `path` worked around.
+pub(crate) fn print_warnings(path: &Path, warnings: &[pnj2k::Warning]) {
+    for w in warnings {
+        eprintln!("warning: {}: {w}", path.display());
     }
 }
