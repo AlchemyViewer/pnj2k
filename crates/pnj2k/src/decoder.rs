@@ -1304,7 +1304,6 @@ struct Parts<'d> {
 fn copy_line<T: Lane>(dst: &mut Vec<T>, src: &[T]) {
     dst.clear();
     dst.extend_from_slice(src);
-    dst.resize(src.len() + pipeline::SLACK, T::default());
 }
 
 impl Parts<'_> {

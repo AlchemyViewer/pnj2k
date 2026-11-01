@@ -153,13 +153,10 @@ pub(crate) static IRR_F32: Ops<f32> = Ops {
     reversible: false,
 };
 
-/// Samples of padding before a half-line: the extension's margin.
+/// Samples reserved before each half-line, at least [`MARGIN`].
 const PAD: usize = 8;
-/// The extension's margin, in samples of a half-line.
+/// The extension's margin on either side of a half-line, in samples.
 const MARGIN: isize = 4;
-/// Samples of slack after every line, so that vector kernels may run past
-/// a line's end.
-pub(crate) const SLACK: usize = 128;
 /// Lines a level keeps.
 const RING: usize = 8;
 
@@ -215,7 +212,7 @@ impl<T: Lane> Strip<T> {
         self.style = style;
         self.factor = factor as f32;
         self.width = band.rect.width() as usize;
-        self.stride = self.width + SLACK;
+        self.stride = self.width;
         self.y0 = band.rect.y0;
         self.y1 = band.rect.y0;
         self.next = 0;
@@ -353,11 +350,11 @@ impl<T: Lane> Level<T> {
     fn setup(&mut self, rect: Rect, below_factor: f32) {
         self.rect = rect;
         self.width = rect.width() as usize;
-        self.stride = self.width + SLACK;
+        self.stride = self.width;
         if self.ring.len() < RING * self.stride {
             self.ring.resize(RING * self.stride, T::default());
         }
-        let half = PAD + self.width.div_ceil(2) + SLACK;
+        let half = PAD + self.width.div_ceil(2) + MARGIN as usize;
         if self.lo.len() < half {
             self.lo.resize(half, T::default());
             self.hi.resize(half, T::default());
@@ -593,8 +590,9 @@ fn ensure<T: Lane>(
         let a = ensure(levels, strips, j, i64::from(y) - 1, next - 1, ops, ctx)?;
         let b = ensure(levels, strips, j, i64::from(y) + 1, next - 1, ops, ctx)?;
         let lv = &mut levels[j];
-        let s = lv.stride;
+        let (s, width) = (lv.stride, lv.width);
         let (x, a, b) = three(&mut lv.ring, s, slot, a, b);
+        let (x, a, b) = (&mut x[..width], &a[..width], &b[..width]);
         ops.steps[usize::from(next) - 1](ctx.level, x, a, b);
         if usize::from(next) == ops.steps.len() {
             (ops.restore)(ctx.level, x);
