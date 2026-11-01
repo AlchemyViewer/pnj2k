@@ -1,0 +1,388 @@
+//! The boundary: the caller's structs read and written by their
+//! `struct_size`, slices of its memory, its allocator, failures as statuses
+//! and messages, and panics caught.
+
+use std::alloc::Layout;
+use std::any::Any;
+use std::ffi::{CStr, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{ptr, slice};
+
+use crate::types::*;
+
+/// Why a call failed.
+#[derive(Debug)]
+pub(crate) enum Fail {
+    /// The codec refused.
+    Codec(pnj2k::Error),
+    /// An argument is wrong.
+    Argument(String),
+    /// The caller's buffer is too small.
+    TooSmall(String),
+    /// The caller's allocator returned NULL for this many bytes.
+    OutOfMemory(usize),
+    /// A panic, with its message.
+    Panic(String),
+}
+
+impl Fail {
+    pub(crate) fn status(&self) -> pnj2k_status {
+        use pnj2k::Error as E;
+        use pnj2k_status::*;
+        match self {
+            Fail::Codec(e) => match e {
+                E::NotJpeg2000 => PNJ2K_NOT_JPEG2000,
+                E::Truncated => PNJ2K_TRUNCATED,
+                E::Invalid { .. } => PNJ2K_INVALID_DATA,
+                E::Unsupported(_) => PNJ2K_UNSUPPORTED,
+                E::LimitExceeded { .. } => PNJ2K_LIMIT_EXCEEDED,
+                E::InvalidRequest(_) => PNJ2K_INVALID_REQUEST,
+                E::DataMismatch => PNJ2K_DATA_MISMATCH,
+                E::Strict(_) => PNJ2K_STRICT,
+                E::Cancelled => PNJ2K_CANCELLED,
+                // An error this version of the API does not name.
+                _ => PNJ2K_INTERNAL,
+            },
+            Fail::Argument(_) => PNJ2K_INVALID_ARGUMENT,
+            Fail::TooSmall(_) => PNJ2K_BUFFER_TOO_SMALL,
+            Fail::OutOfMemory(_) => PNJ2K_OUT_OF_MEMORY,
+            Fail::Panic(_) => PNJ2K_INTERNAL,
+        }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Fail::Codec(e) => e.to_string(),
+            Fail::Argument(m) | Fail::TooSmall(m) => m.clone(),
+            Fail::OutOfMemory(n) => format!("the allocator returned NULL for {n} bytes"),
+            Fail::Panic(m) => format!("internal error (please report it): {m}"),
+        }
+    }
+}
+
+impl From<pnj2k::Error> for Fail {
+    fn from(e: pnj2k::Error) -> Self {
+        Fail::Codec(e)
+    }
+}
+
+/// An `Fail::Argument`.
+pub(crate) fn arg(message: impl Into<String>) -> Fail {
+    Fail::Argument(message.into())
+}
+
+/// The largest `struct_size` taken: far past any struct a later header
+/// could declare, and a bound on what a wrong one makes this library read.
+const MAX_STRUCT_SIZE: usize = 4096;
+
+/// A struct that opens with `struct_size`.
+pub(crate) trait Versioned: Copy {
+    /// The C name, for messages.
+    const NAME: &'static str;
+    /// The smallest `struct_size` taken: the struct's size in the first ABI
+    /// that had it.
+    const MIN_SIZE: usize = size_of::<Self>();
+}
+
+/// A versioned struct the caller fills in, read by `read_in`.
+///
+/// # Safety
+///
+/// Every bit pattern of the struct's bytes, all zeros included, is a valid
+/// value of it: it holds only integers, raw pointers and nullable function
+/// pointers.
+pub(crate) unsafe trait Plain: Versioned {}
+
+macro_rules! versioned {
+    ($($t:ident),* $(,)?) => {
+        $(impl Versioned for $t {
+            const NAME: &'static str = stringify!($t);
+        })*
+    };
+}
+
+versioned!(
+    pnj2k_allocator,
+    pnj2k_parse_params,
+    pnj2k_decode_params,
+    pnj2k_info,
+    pnj2k_image,
+    pnj2k_reach,
+    pnj2k_warning,
+    pnj2k_plane,
+    pnj2k_comment,
+    pnj2k_component,
+);
+
+// SAFETY: two nullable function pointers, a raw pointer and an integer.
+unsafe impl Plain for pnj2k_allocator {}
+// SAFETY: integers.
+unsafe impl Plain for pnj2k_parse_params {}
+// SAFETY: raw pointers and integers.
+unsafe impl Plain for pnj2k_decode_params {}
+// SAFETY: raw pointers, integers and a nullable function pointer.
+unsafe impl Plain for pnj2k_image {}
+
+/// The caller's `struct_size` for the struct at `ptr`, checked.
+///
+/// # Safety
+///
+/// `ptr` is NULL or points to a readable `size_t`.
+unsafe fn caller_size<T: Versioned>(ptr: *const T) -> Result<usize, Fail> {
+    if ptr.is_null() {
+        return Err(arg(format!("the {} pointer is NULL", T::NAME)));
+    }
+    // SAFETY: as this function's contract; nothing promises the caller's
+    // struct is aligned, so the read is unaligned.
+    let size = unsafe { ptr.cast::<usize>().read_unaligned() };
+    if !(T::MIN_SIZE..=MAX_STRUCT_SIZE).contains(&size) {
+        return Err(arg(format!(
+            "{}.struct_size is {size}, not the sizeof(pnj2k_...) this library takes ({})",
+            T::NAME,
+            T::MIN_SIZE
+        )));
+    }
+    Ok(size)
+}
+
+/// Reads the struct the caller filled in at `ptr`: its first `struct_size`
+/// bytes, any fields past them zero. Fields a later header added are taken
+/// only where the caller left them zero, which is what they default to.
+///
+/// # Safety
+///
+/// `ptr` is NULL or points to `struct_size` readable bytes that open with
+/// `struct_size`.
+pub(crate) unsafe fn read_in<T: Plain>(ptr: *const T) -> Result<T, Fail> {
+    // SAFETY: as this function's contract.
+    let size = unsafe { caller_size(ptr) }?;
+    let known = size_of::<T>();
+    // SAFETY: `T: Plain`, so all zeros are a value of it.
+    let mut value: T = unsafe { std::mem::zeroed() };
+    // SAFETY: the caller's struct holds `size` readable bytes and `value`
+    // holds `known`; the copy takes the fewer, and the two do not overlap.
+    // Any bytes are a value of a `Plain` struct.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            ptr.cast::<u8>(),
+            (&raw mut value).cast::<u8>(),
+            size.min(known),
+        );
+    }
+    if size > known {
+        // SAFETY: bytes `known..size` lie inside the caller's struct.
+        let tail = unsafe { slice::from_raw_parts(ptr.cast::<u8>().add(known), size - known) };
+        if tail.iter().any(|&b| b != 0) {
+            return Err(arg(format!(
+                "{} sets fields this version of the library does not have",
+                T::NAME
+            )));
+        }
+    }
+    Ok(value)
+}
+
+/// Writes `value` into the caller's struct at `ptr` but for its
+/// `struct_size`, which keeps the caller's value: as many bytes as the
+/// caller's struct holds, any it holds past `value` zeroed.
+///
+/// # Safety
+///
+/// `ptr` is NULL or points to `struct_size` writable bytes that open with
+/// `struct_size`.
+pub(crate) unsafe fn write_out<T: Versioned>(ptr: *mut T, value: &T) -> Result<(), Fail> {
+    // SAFETY: as this function's contract.
+    let size = unsafe { caller_size(ptr) }?;
+    let known = size_of::<T>();
+    let head = size_of::<usize>();
+    // SAFETY: the caller's struct holds `size` writable bytes and `value`
+    // holds `known`; the copy takes the fewer but the leading `size_t`, an
+    // untyped copy that may include padding, and the two do not overlap.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            (value as *const T).cast::<u8>().add(head),
+            ptr.cast::<u8>().add(head),
+            size.min(known) - head,
+        );
+    }
+    if size > known {
+        // SAFETY: bytes `known..size` lie inside the caller's struct.
+        unsafe { ptr::write_bytes(ptr.cast::<u8>().add(known), 0, size - known) };
+    }
+    Ok(())
+}
+
+/// The `len` bytes at `data`, which may be NULL where `len` is 0.
+///
+/// # Safety
+///
+/// Where `len` is not 0 and `data` is not NULL, `data` points to `len`
+/// readable bytes that nothing writes while the slice lives.
+pub(crate) unsafe fn bytes<'a>(data: *const u8, len: usize) -> Result<&'a [u8], Fail> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if data.is_null() {
+        return Err(arg(format!("data is NULL but len is {len}")));
+    }
+    if len > isize::MAX as usize {
+        return Err(arg(format!("len is {len}, larger than any buffer")));
+    }
+    // SAFETY: as this function's contract.
+    Ok(unsafe { slice::from_raw_parts(data, len) })
+}
+
+/// Where a decoder takes the memory it hands to the caller.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Allocator {
+    alloc: unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void,
+    free: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize),
+    user: *mut c_void,
+    /// Whether the caller gave it, rather than the system's.
+    pub(crate) custom: bool,
+}
+
+impl Allocator {
+    /// The global allocator.
+    pub(crate) const SYSTEM: Self = Self {
+        alloc: system_alloc,
+        free: system_free,
+        user: ptr::null_mut(),
+        custom: false,
+    };
+
+    /// The caller's allocator, or the system's where `alloc` is NULL.
+    ///
+    /// # Safety
+    ///
+    /// As `read_in`; the functions it names follow
+    /// `pnj2k_allocator`'s contract.
+    pub(crate) unsafe fn from_caller(alloc: *const pnj2k_allocator) -> Result<Self, Fail> {
+        if alloc.is_null() {
+            return Ok(Self::SYSTEM);
+        }
+        // SAFETY: as this function's contract.
+        let a = unsafe { read_in(alloc) }?;
+        match (a.allocate, a.deallocate) {
+            (Some(alloc), Some(free)) => Ok(Self {
+                alloc,
+                free,
+                user: a.user,
+                custom: true,
+            }),
+            _ => Err(arg("pnj2k_allocator needs both allocate and deallocate")),
+        }
+    }
+
+    /// `size` bytes, not 0, aligned to `PNJ2K_ALIGNMENT`.
+    pub(crate) fn alloc(&self, size: usize) -> Result<*mut u8, Fail> {
+        debug_assert!(size > 0);
+        // SAFETY: the allocator's contract: `alloc` takes any size and a
+        // power-of-two alignment, and returns NULL or that much memory.
+        let p = unsafe { (self.alloc)(self.user, size, PNJ2K_ALIGNMENT) };
+        if p.is_null() {
+            Err(Fail::OutOfMemory(size))
+        } else {
+            Ok(p.cast())
+        }
+    }
+
+    /// Frees what `alloc` returned for `size` bytes.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` came from this allocator's `alloc(size)` and is not used again.
+    pub(crate) unsafe fn free(&self, ptr: *mut u8, size: usize) {
+        // SAFETY: as this function's contract.
+        unsafe { (self.free)(self.user, ptr.cast(), size, PNJ2K_ALIGNMENT) }
+    }
+
+    /// The function and value that free this allocator's memory.
+    pub(crate) fn release(&self) -> (pnj2k_free_fn, *mut c_void) {
+        (Some(self.free), self.user)
+    }
+}
+
+unsafe extern "C" fn system_alloc(_: *mut c_void, size: usize, align: usize) -> *mut c_void {
+    match Layout::from_size_align(size, align) {
+        // SAFETY: the layout has a size, as `alloc` needs.
+        Ok(layout) if layout.size() > 0 => unsafe { std::alloc::alloc(layout) }.cast(),
+        _ => ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn system_free(_: *mut c_void, ptr: *mut c_void, size: usize, align: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    if let Ok(layout) = Layout::from_size_align(size, align) {
+        // SAFETY: `system_alloc` returned `ptr` for this layout, as its
+        // callers promise.
+        unsafe { std::alloc::dealloc(ptr.cast(), layout) }
+    }
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "a panic".to_owned()
+    }
+}
+
+/// Runs `f`, catching a panic as its message.
+pub(crate) fn catch<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(test)]
+        crate::tests::hook::fire();
+        f()
+    }))
+    .map_err(|p| panic_message(&*p))
+}
+
+/// Runs an entry point that takes no decoder, and so keeps no message.
+pub(crate) fn guard(f: impl FnOnce() -> Result<(), Fail>) -> pnj2k_status {
+    match catch(f) {
+        Ok(Ok(())) => pnj2k_status::PNJ2K_OK,
+        Ok(Err(e)) => e.status(),
+        Err(_) => pnj2k_status::PNJ2K_INTERNAL,
+    }
+}
+
+/// A static description of `status`.
+pub(crate) fn status_text(status: u32) -> &'static CStr {
+    use pnj2k_status::*;
+    const ALL: [(pnj2k_status, &CStr); 14] = [
+        (PNJ2K_OK, c"success"),
+        (
+            PNJ2K_NOT_JPEG2000,
+            c"not a JPEG 2000 codestream or JP2 file",
+        ),
+        (PNJ2K_TRUNCATED, c"the data ends inside the main header"),
+        (PNJ2K_INVALID_DATA, c"a header holds an invalid value"),
+        (PNJ2K_UNSUPPORTED, c"unsupported codestream"),
+        (PNJ2K_LIMIT_EXCEEDED, c"the image exceeds the limits"),
+        (
+            PNJ2K_INVALID_REQUEST,
+            c"invalid request for this codestream",
+        ),
+        (
+            PNJ2K_DATA_MISMATCH,
+            c"the data is not the data the codestream was parsed from",
+        ),
+        (
+            PNJ2K_STRICT,
+            c"strict mode refused a departure from the standard",
+        ),
+        (PNJ2K_CANCELLED, c"cancelled"),
+        (PNJ2K_INVALID_ARGUMENT, c"invalid argument"),
+        (PNJ2K_BUFFER_TOO_SMALL, c"the buffer is too small"),
+        (PNJ2K_OUT_OF_MEMORY, c"out of memory"),
+        (PNJ2K_INTERNAL, c"internal error"),
+    ];
+    ALL.iter()
+        .find(|(s, _)| *s as u32 == status)
+        .map_or(c"unknown status", |(_, text)| text)
+}

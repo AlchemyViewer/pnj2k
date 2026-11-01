@@ -19,6 +19,7 @@ cargo nextest run --workspace
 cargo test --workspace --doc
 cargo doc --workspace --no-deps
 cargo xtask header --check
+cargo xtask c-test
 cargo deny check
 ```
 
@@ -144,6 +145,21 @@ method and the numbers.
 
 `crates/pnj2k-capi/include/pnj2k.h` is generated. After changing the C API,
 run `cargo xtask header` and commit the header with the change.
+
+- Every entry point catches panics (`ffi::catch`), checks every pointer and
+  size, and reads and writes the caller's structs by their `struct_size`
+  (`ffi::read_in`, `ffi::write_out`). A struct the caller fills holds only
+  integers, raw pointers and nullable function pointers, so that any bytes
+  are a value of it; enumerations travel as `uint32_t`.
+- A new struct's first `struct_size` is its whole size; a later field goes at
+  its end, zero meaning its default. Anything that would break a program
+  built against an earlier header raises `PNJ2K_ABI_VERSION`.
+- The unit tests in `src/tests.rs` call each entry point as C does, with
+  NULL pointers, wrong sizes, short buffers and a panic raised inside its
+  guard (`tests::hook`). `cargo xtask c-test` compiles
+  `ctest/pnj2k_test.c` with the platform's C compiler, warnings as errors,
+  links it to the static library and runs it on the documentation's sample;
+  it fails if the program does not call every function the header declares.
 
 [cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz
 [fearless_simd]: https://crates.io/crates/fearless_simd

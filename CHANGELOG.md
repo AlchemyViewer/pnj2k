@@ -15,4 +15,10 @@ Notable changes to the pnj2k crates. The format follows
   `Limits`.
 - `Codestream::decoded_shape`: the pixel format and size a decode gives,
   from the headers alone.
-- `pnj2k_abi_version` and `PNJ2K_ABI_VERSION` in the C API.
+- The C API's decoder (`pnj2k.h`, ABI 1): `pnj2k_probe`; decoders with an
+  optional allocator; codestreams parsed once, decoded many times, extended
+  over appended bytes and asked their reach; decodes into a caller's buffer
+  and stride or into allocated pixels, with discard, components, pixel
+  format and row flip; planes; warnings, cancellation tokens and a message
+  per decoder. Every struct opens with `struct_size`, statuses are an
+  enumeration, and no panic crosses the boundary.

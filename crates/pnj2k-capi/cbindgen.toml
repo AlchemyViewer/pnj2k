@@ -5,9 +5,19 @@ include_guard = "PNJ2K_H"
 cpp_compat = true
 usize_is_size_t = true
 
+[export]
+# Enumerations whose values the structs' uint32_t fields hold.
+include = [
+    "pnj2k_pixel_format",
+    "pnj2k_mode",
+    "pnj2k_progression",
+    "pnj2k_sample_type",
+    "pnj2k_warning_kind",
+]
+
 [enum]
-prefix_with_name = true
-rename_variants = "ScreamingSnakeCase"
+# The variants carry their prefix in the source.
+prefix_with_name = false
 
 [parse]
 parse_deps = false

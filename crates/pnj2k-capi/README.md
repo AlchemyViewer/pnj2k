@@ -2,7 +2,10 @@
 
 The C API of [pnj2k], the JPEG 2000 codec.
 
-**Status:** early development. `pnj2k_abi_version` is its only function.
+**Status:** early development. It has the decoder: probing, codestreams
+parsed once and decoded many times, decodes into a caller's buffer or into
+planes, warnings, reach and cancellation. The encoder's functions come with
+the encoder. [docs/c-api.md] describes how to use it.
 
 ## Building
 
@@ -17,7 +20,9 @@ library as `pnj2k`, with its header and a pkg-config file, use [cargo-c]:
 
 [`include/pnj2k.h`](include/pnj2k.h) is generated from this crate by
 cbindgen: `cargo xtask header` writes it, and `cargo xtask header --check`
-fails if the committed copy is stale.
+fails if the committed copy is stale. `cargo xtask c-test` builds
+[`ctest/pnj2k_test.c`](ctest/pnj2k_test.c), which calls every function the
+header declares, against the static library and runs it.
 
 ## ABI
 
@@ -41,6 +46,7 @@ Licensed under either of [Apache License, Version 2.0] or [MIT license] at
 your option.
 
 [pnj2k]: ../pnj2k
+[docs/c-api.md]: ../../docs/c-api.md
 [cargo-c]: https://github.com/lu-zero/cargo-c
 [Apache License, Version 2.0]: https://www.apache.org/licenses/LICENSE-2.0
 [MIT license]: https://opensource.org/licenses/MIT

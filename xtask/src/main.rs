@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod conformance;
+mod ctest;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -13,6 +14,8 @@ usage: cargo xtask <task>
 tasks:
   header            write crates/pnj2k-capi/include/pnj2k.h from the C API
   header --check    fail if the committed header differs from the C API
+  c-test            build the C API's static library and run the C program
+                    that calls every function in its header
   conformance [--dir <dir>]
                     fetch the ISO/IEC 15444-4 conformance codestreams and
                     reference images (default: target/test-data/openjpeg-data)
@@ -28,6 +31,7 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["header"] => header(false),
         ["header", "--check"] => header(true),
+        ["c-test"] => ctest::run(&workspace_root()),
         ["conformance", rest @ ..] => conformance::run(rest, &workspace_root()),
         ["baseline", rest @ ..] => baseline(rest),
         [] | ["help" | "--help" | "-h"] => {

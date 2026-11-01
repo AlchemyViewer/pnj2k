@@ -3,8 +3,8 @@
 Paranoid J2K: a JPEG 2000 codec in Rust, with a C API.
 
 > **Status:** early development. The decoder handles all of Part 1, with
-> fast paths for single-tile 8-bit images; the C API and the encoder are to
-> come, and no API is stable.
+> fast paths for single-tile 8-bit images, from Rust and from C; the
+> encoder is to come, and no API is stable.
 
 pnj2k decodes and encodes JPEG 2000 Part 1 (ISO/IEC 15444-1, [ITU-T T.800])
 codestreams and JP2 files. It is built for images like Second Life's
@@ -52,6 +52,8 @@ For other applications, [cargo-c] builds and installs the C library as
 `pnj2k`, with its header and a pkg-config file:
 
     cargo cinstall --package pnj2k-capi --release --prefix /usr/local
+
+[docs/c-api.md](docs/c-api.md) describes the C API.
 
 How to test and what a change needs before it is sent are in
 [CONTRIBUTING.md](CONTRIBUTING.md); how to report a security problem is in

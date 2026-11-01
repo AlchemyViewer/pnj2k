@@ -1,0 +1,1144 @@
+//! Every entry point, called as C calls it: good arguments, NULL pointers,
+//! wrong struct sizes, short buffers, and panics caught at the boundary.
+
+use std::ffi::{CStr, c_void};
+use std::ptr::{self, null, null_mut};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::pnj2k_status::*;
+use crate::*;
+
+/// A switch that makes the next entry point on this thread panic inside
+/// its guard.
+pub(crate) mod hook {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn arm() {
+        ARMED.set(true);
+    }
+
+    pub(crate) fn fire() {
+        if ARMED.replace(false) {
+            panic!("the test hook's panic");
+        }
+    }
+}
+
+/// The documentation's sample, an 8x8 mid-grey image with `components`
+/// components: empty packets, one layer, one level.
+fn sample(components: u16) -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    let siz_len = 38 + 3 * components;
+    b.extend_from_slice(&[0xFF, 0x51]);
+    b.extend_from_slice(&siz_len.to_be_bytes());
+    b.extend_from_slice(&[0, 0]);
+    for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+        b.extend_from_slice(&v.to_be_bytes());
+    }
+    b.extend_from_slice(&components.to_be_bytes());
+    for _ in 0..components {
+        b.extend_from_slice(&[7, 1, 1]);
+    }
+    b.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    b.extend_from_slice(&[0xFF, 0x5C, 0, 7, 0x20, 8 << 3, 9 << 3, 9 << 3, 10 << 3]);
+    // A comment: "pnj2k", registered as text.
+    b.extend_from_slice(&[0xFF, 0x64, 0, 9, 0, 1]);
+    b.extend_from_slice(b"pnj2k");
+    let packets = 2 * usize::from(components);
+    let psot = (14 + packets) as u32;
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    b.extend_from_slice(&psot.to_be_bytes());
+    b.extend_from_slice(&[0, 1, 0xFF, 0x93]);
+    b.extend(std::iter::repeat_n(0, packets));
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+fn info() -> pnj2k_info {
+    pnj2k_info {
+        struct_size: size_of::<pnj2k_info>(),
+        ..Default::default()
+    }
+}
+
+fn params() -> pnj2k_decode_params {
+    pnj2k_decode_params {
+        struct_size: size_of::<pnj2k_decode_params>(),
+        parse: null(),
+        cancel: null(),
+        reduce: 0,
+        first_component: 0,
+        component_count: 0,
+        format: 0,
+        flags: 0,
+        layers: 0,
+    }
+}
+
+fn parse_params() -> pnj2k_parse_params {
+    pnj2k_parse_params {
+        struct_size: size_of::<pnj2k_parse_params>(),
+        max_area: 0,
+        max_code_blocks: 0,
+        max_decoded_bytes: 0,
+        mode: 0,
+        max_width: 0,
+        max_height: 0,
+        max_components: 0,
+        max_tiles: 0,
+    }
+}
+
+fn image(buf: &mut [u8]) -> pnj2k_image {
+    pnj2k_image {
+        struct_size: size_of::<pnj2k_image>(),
+        pixels: buf.as_mut_ptr(),
+        size: buf.len(),
+        stride: 0,
+        width: 0,
+        height: 0,
+        format: 0,
+        release: None,
+        release_user: null_mut(),
+    }
+}
+
+fn owned_image() -> pnj2k_image {
+    pnj2k_image {
+        pixels: null_mut(),
+        size: 0,
+        ..image(&mut [])
+    }
+}
+
+fn reach() -> pnj2k_reach {
+    pnj2k_reach {
+        struct_size: size_of::<pnj2k_reach>(),
+        levels: 0,
+        complete: false,
+        layers: [0; PNJ2K_REACH_LEVELS],
+    }
+}
+
+fn warning() -> pnj2k_warning {
+    pnj2k_warning {
+        struct_size: size_of::<pnj2k_warning>(),
+        message: null(),
+        offset: 0,
+        kind: 0,
+        code: 0,
+        tile: 0,
+    }
+}
+
+fn plane() -> pnj2k_plane {
+    pnj2k_plane {
+        struct_size: size_of::<pnj2k_plane>(),
+        samples: null(),
+        stride: 0,
+        width: 0,
+        height: 0,
+        x0: 0,
+        y0: 0,
+        precision: 0,
+        sample_type: 0,
+        is_signed: false,
+    }
+}
+
+/// A decoder freed when the test ends.
+struct Dec(*mut pnj2k_decoder);
+
+impl Dec {
+    fn new() -> Self {
+        // SAFETY: NULL asks for the system allocator.
+        Self(unsafe { pnj2k_decoder_new(null()) })
+    }
+
+    fn error(&self) -> String {
+        // SAFETY: a live decoder; the string is read before the next call.
+        unsafe { CStr::from_ptr(pnj2k_decoder_last_error(self.0)) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+impl Drop for Dec {
+    fn drop(&mut self) {
+        // SAFETY: made by `pnj2k_decoder_new`, freed once.
+        unsafe { pnj2k_decoder_free(self.0) };
+    }
+}
+
+/// A codestream freed when the test ends.
+struct Cs(*mut pnj2k_codestream);
+
+impl Cs {
+    fn parse(dec: &Dec, data: &[u8]) -> Self {
+        let mut cs = null_mut();
+        // SAFETY: valid decoder, data and out pointer.
+        let s =
+            unsafe { pnj2k_codestream_parse(dec.0, data.as_ptr(), data.len(), null(), &mut cs) };
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        Self(cs)
+    }
+}
+
+impl Drop for Cs {
+    fn drop(&mut self) {
+        // SAFETY: made by `pnj2k_codestream_parse`, freed once.
+        unsafe { pnj2k_codestream_free(self.0) };
+    }
+}
+
+/// An allocator that counts what it gives and takes back.
+#[derive(Default)]
+struct Counting {
+    allocs: AtomicUsize,
+    frees: AtomicUsize,
+    live: AtomicUsize,
+    /// Fail every allocation.
+    refuse: bool,
+}
+
+unsafe extern "C" fn counting_alloc(user: *mut c_void, size: usize, align: usize) -> *mut c_void {
+    // SAFETY: the tests pass a `Counting` that outlives the decoder.
+    let c = unsafe { &*user.cast::<Counting>() };
+    if c.refuse {
+        return null_mut();
+    }
+    assert_eq!(align, PNJ2K_ALIGNMENT);
+    c.allocs.fetch_add(1, Ordering::Relaxed);
+    c.live.fetch_add(size, Ordering::Relaxed);
+    let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+    // SAFETY: the decoder never asks for 0 bytes.
+    unsafe { std::alloc::alloc(layout) }.cast()
+}
+
+unsafe extern "C" fn counting_free(user: *mut c_void, ptr: *mut c_void, size: usize, align: usize) {
+    // SAFETY: as in `counting_alloc`.
+    let c = unsafe { &*user.cast::<Counting>() };
+    c.frees.fetch_add(1, Ordering::Relaxed);
+    c.live.fetch_sub(size, Ordering::Relaxed);
+    let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+    // SAFETY: `counting_alloc` gave `ptr` for this layout.
+    unsafe { std::alloc::dealloc(ptr.cast(), layout) };
+}
+
+fn allocator(c: &Counting) -> pnj2k_allocator {
+    pnj2k_allocator {
+        struct_size: size_of::<pnj2k_allocator>(),
+        allocate: Some(counting_alloc),
+        deallocate: Some(counting_free),
+        user: ptr::from_ref(c).cast_mut().cast(),
+    }
+}
+
+#[test]
+fn abi_version_is_the_constant() {
+    assert_eq!(pnj2k_abi_version(), PNJ2K_ABI_VERSION);
+}
+
+#[test]
+fn header_defines_the_abi_version() {
+    let header = include_str!("../include/pnj2k.h");
+    let define = format!("#define PNJ2K_ABI_VERSION {PNJ2K_ABI_VERSION}\n");
+    assert!(header.contains(&define), "run `cargo xtask header`");
+}
+
+#[test]
+fn version_is_the_crate_version() {
+    // SAFETY: a static string.
+    let v = unsafe { CStr::from_ptr(pnj2k_version()) };
+    assert_eq!(v.to_str().unwrap(), env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn every_status_has_a_message() {
+    for s in 0..=PNJ2K_INTERNAL as u32 {
+        // SAFETY: a static string.
+        let m = unsafe { CStr::from_ptr(pnj2k_status_message(s)) };
+        assert_ne!(m.to_str().unwrap(), "unknown status", "{s}");
+    }
+    // SAFETY: a static string.
+    let m = unsafe { CStr::from_ptr(pnj2k_status_message(99)) };
+    assert_eq!(m.to_str().unwrap(), "unknown status");
+}
+
+#[test]
+fn probe_reads_the_main_header() {
+    let data = sample(3);
+    let mut i = info();
+    // SAFETY: valid data and info.
+    let s = unsafe { pnj2k_probe(data.as_ptr(), data.len(), &mut i) };
+    assert_eq!(s, PNJ2K_OK);
+    assert_eq!((i.width, i.height, i.components, i.precision), (8, 8, 3, 8));
+    assert_eq!((i.levels, i.max_reduce, i.layers), (1, 1, 1));
+    assert_eq!(
+        i.progression,
+        pnj2k_progression::PNJ2K_PROGRESSION_LRCP as u32
+    );
+    assert!(i.reversible && !i.is_signed && !i.jp2);
+    assert_eq!(i.struct_size, size_of::<pnj2k_info>());
+}
+
+#[test]
+fn probe_refuses_bad_arguments_and_data() {
+    let data = sample(1);
+    let mut i = info();
+    // SAFETY: each call passes a NULL or a valid pointer.
+    unsafe {
+        assert_eq!(pnj2k_probe(null(), 4, &mut i), PNJ2K_INVALID_ARGUMENT);
+        assert_eq!(
+            pnj2k_probe(data.as_ptr(), data.len(), null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(pnj2k_probe(null(), 0, &mut i), PNJ2K_TRUNCATED);
+        assert_eq!(
+            pnj2k_probe(b"GIF89a".as_ptr(), 6, &mut i),
+            PNJ2K_NOT_JPEG2000
+        );
+        assert_eq!(pnj2k_probe(data.as_ptr(), 20, &mut i), PNJ2K_TRUNCATED);
+        let mut empty = data.clone();
+        empty[8..12].fill(0);
+        assert_eq!(
+            pnj2k_probe(empty.as_ptr(), empty.len(), &mut i),
+            PNJ2K_INVALID_DATA
+        );
+        assert_eq!(pnj2k_probe(data.as_ptr(), 2, &mut i), PNJ2K_TRUNCATED);
+    }
+}
+
+#[test]
+fn struct_sizes_are_checked() {
+    let data = sample(1);
+    let mut i = info();
+    i.struct_size = 8;
+    // SAFETY: the struct holds more than the size it claims.
+    let s = unsafe { pnj2k_probe(data.as_ptr(), data.len(), &mut i) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    i.struct_size = 1 << 20;
+    // SAFETY: as above; the size is refused before anything past it is read.
+    let s = unsafe { pnj2k_probe(data.as_ptr(), data.len(), &mut i) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+
+    // A newer header's larger struct: what this library knows is written,
+    // the rest zeroed, the caller's size kept.
+    #[repr(C)]
+    struct Newer {
+        info: pnj2k_info,
+        later: [u64; 2],
+    }
+    let mut n = Newer {
+        info: info(),
+        later: [!0, !0],
+    };
+    n.info.struct_size = size_of::<Newer>();
+    // SAFETY: the struct holds the size it claims.
+    let s = unsafe { pnj2k_probe(data.as_ptr(), data.len(), &raw mut n.info) };
+    assert_eq!(s, PNJ2K_OK);
+    assert_eq!((n.info.width, n.later), (8, [0, 0]));
+    assert_eq!(n.info.struct_size, size_of::<Newer>());
+
+    // An input struct from a newer header: taken where the fields this
+    // library does not know are zero, refused otherwise.
+    #[repr(C)]
+    struct NewerParams {
+        params: pnj2k_decode_params,
+        later: u64,
+    }
+    let dec = Dec::new();
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf);
+    let mut p = NewerParams {
+        params: params(),
+        later: 0,
+    };
+    p.params.struct_size = size_of::<NewerParams>();
+    // SAFETY: valid decoder, data, params and image.
+    let s = unsafe {
+        pnj2k_decode(
+            dec.0,
+            data.as_ptr(),
+            data.len(),
+            &raw const p.params,
+            &mut img,
+        )
+    };
+    assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    p.later = 1;
+    // SAFETY: as above.
+    let s = unsafe {
+        pnj2k_decode(
+            dec.0,
+            data.as_ptr(),
+            data.len(),
+            &raw const p.params,
+            &mut img,
+        )
+    };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    assert!(dec.error().contains("does not have"), "{}", dec.error());
+}
+
+#[test]
+fn decoders_take_a_valid_allocator_or_none() {
+    let c = Counting::default();
+    let mut a = allocator(&c);
+    // SAFETY: each allocator is valid or malformed in a way that is checked.
+    unsafe {
+        let d = pnj2k_decoder_new(&a);
+        assert!(!d.is_null());
+        pnj2k_decoder_free(d);
+        a.deallocate = None;
+        assert!(pnj2k_decoder_new(&a).is_null());
+        a = allocator(&c);
+        a.struct_size = 4;
+        assert!(pnj2k_decoder_new(&a).is_null());
+        pnj2k_decoder_free(null_mut());
+    }
+}
+
+#[test]
+fn decodes_into_the_callers_buffer() {
+    let data = sample(1);
+    let dec = Dec::new();
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf);
+    // SAFETY: valid decoder, data and image; NULL params.
+    let s = unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img) };
+    assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    assert!(buf.iter().all(|&v| v == 128));
+    assert_eq!((img.width, img.height, img.stride), (8, 8, 8));
+    assert_eq!(img.format, pnj2k_pixel_format::PNJ2K_FORMAT_GRAY8 as u32);
+    assert!(img.release.is_none());
+    assert_eq!(dec.error(), "");
+}
+
+#[test]
+fn decodes_with_discard_components_format_flip_and_stride() {
+    let data = sample(3);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    // Discard 1, components 1 and 2 as grey and alpha, rows 5 bytes apart
+    // with the last first.
+    let mut p = params();
+    p.reduce = 1;
+    p.first_component = 1;
+    p.format = pnj2k_pixel_format::PNJ2K_FORMAT_GRAY_ALPHA8 as u32;
+    p.flags = PNJ2K_FLIP_ROWS;
+    let mut buf = [7u8; 3 * 10 + 4 * 2];
+    let mut img = image(&mut buf);
+    img.stride = 10;
+    // SAFETY: valid decoder, codestream, data, params and image.
+    let s =
+        unsafe { pnj2k_codestream_decode(dec.0, cs.0, data.as_ptr(), data.len(), &p, &mut img) };
+    assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    assert_eq!((img.width, img.height, img.stride), (4, 4, 10));
+    for (i, v) in buf.iter().enumerate() {
+        let in_row = i % 10 < 8;
+        assert_eq!(*v, if in_row { 128 } else { 7 }, "byte {i}");
+    }
+
+    // 16 bits a channel.
+    p = params();
+    p.component_count = 1;
+    p.format = pnj2k_pixel_format::PNJ2K_FORMAT_GRAY16 as u32;
+    let mut wide = [0u16; 64];
+    let mut img = image(bytemuck(&mut wide));
+    // SAFETY: as above; the buffer is aligned to 2.
+    let s =
+        unsafe { pnj2k_codestream_decode(dec.0, cs.0, data.as_ptr(), data.len(), &p, &mut img) };
+    assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    assert!(wide.iter().all(|&v| v == 128 * 257));
+}
+
+fn bytemuck(v: &mut [u16]) -> &mut [u8] {
+    // SAFETY: the bytes of the same memory; u8 has no alignment.
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), size_of_val(v)) }
+}
+
+#[test]
+fn short_buffers_and_strides_are_refused() {
+    let data = sample(1);
+    let dec = Dec::new();
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf[..63]);
+    // SAFETY: valid pointers throughout.
+    unsafe {
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_BUFFER_TOO_SMALL);
+        assert!(dec.error().contains("63"), "{}", dec.error());
+        let mut img = image(&mut buf);
+        img.stride = 7;
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_BUFFER_TOO_SMALL);
+        let mut p = params();
+        p.format = pnj2k_pixel_format::PNJ2K_FORMAT_GRAY16 as u32;
+        let mut img = image(&mut buf);
+        img.stride = 17;
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+        let mut img = image(&mut buf[1..]);
+        img.stride = 16;
+        img.size = 63;
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
+        assert!(s == PNJ2K_INVALID_ARGUMENT || s == PNJ2K_BUFFER_TOO_SMALL);
+    }
+}
+
+#[test]
+fn bad_requests_are_refused() {
+    let data = sample(3);
+    let dec = Dec::new();
+    let mut buf = [0u8; 256];
+    let call = |p: &pnj2k_decode_params, buf: &mut [u8]| {
+        let mut img = image(buf);
+        // SAFETY: valid decoder, data, params and image.
+        unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), p, &mut img) }
+    };
+    let mut p = params();
+    p.flags = 8;
+    assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_ARGUMENT);
+    p = params();
+    p.format = 9;
+    assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_ARGUMENT);
+    p = params();
+    p.format = pnj2k_pixel_format::PNJ2K_FORMAT_RGBA8 as u32;
+    assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_REQUEST);
+    p = params();
+    p.first_component = 3;
+    assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_REQUEST);
+    p.first_component = 70_000;
+    assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_REQUEST);
+    p = params();
+    p.reduce = 2;
+    assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_REQUEST);
+    p.reduce = 300;
+    assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_REQUEST);
+    p = params();
+    p.layers = 70_000;
+    assert_eq!(call(&p, &mut buf), PNJ2K_OK);
+
+    // Pixels that overlap the data.
+    let mut copy = data.clone();
+    copy.extend_from_slice(&[0; 256]);
+    let mut img = image(&mut copy[..]);
+    // SAFETY: the decode refuses before it writes.
+    let s = unsafe { pnj2k_decode(dec.0, copy.as_ptr(), data.len(), null(), &mut img) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+}
+
+#[test]
+fn null_pointers_are_refused() {
+    let data = sample(1);
+    let dec = Dec::new();
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf);
+    let mut cs = null_mut();
+    let mut planes = null_mut();
+    let mut r = reach();
+    // SAFETY: every call passes NULL where it is checked.
+    unsafe {
+        assert_eq!(
+            pnj2k_decode(null_mut(), data.as_ptr(), data.len(), null(), &mut img),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_decode(dec.0, null(), 10, null(), &mut img),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert!(dec.error().contains("NULL"), "{}", dec.error());
+        assert_eq!(
+            pnj2k_codestream_parse(dec.0, data.as_ptr(), data.len(), null(), null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_parse(null_mut(), data.as_ptr(), data.len(), null(), &mut cs),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_decode(dec.0, null(), data.as_ptr(), data.len(), null(), &mut img),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_decode_planes(
+                dec.0,
+                null(),
+                data.as_ptr(),
+                data.len(),
+                null(),
+                &mut planes
+            ),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert!(planes.is_null());
+        assert_eq!(
+            pnj2k_decode_planes(dec.0, data.as_ptr(), data.len(), null(), null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_info(null(), &mut info()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_reach(dec.0, null(), data.as_ptr(), data.len(), &mut r),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_extend(dec.0, null_mut(), data.as_ptr(), data.len()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_image_info(dec.0, null(), null(), &mut img),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(pnj2k_codestream_comment_count(null()), 0);
+        assert_eq!(pnj2k_planes_count(null()), 0);
+        assert_eq!(
+            pnj2k_planes_get(null(), 0, &mut plane()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(pnj2k_decoder_warning_count(null()), 0);
+        assert_eq!(
+            pnj2k_decoder_warning(null(), 0, &mut warning()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(pnj2k_decoder_reach(null(), &mut r), PNJ2K_INVALID_ARGUMENT);
+        assert!(!pnj2k_decoder_last_error(null()).is_null());
+        pnj2k_image_free(null_mut());
+        pnj2k_planes_free(null_mut());
+        pnj2k_codestream_free(null_mut());
+        pnj2k_cancel_free(null_mut());
+        pnj2k_cancel_raise(null());
+        pnj2k_cancel_reset(null());
+        assert!(!pnj2k_cancel_is_raised(null()));
+    }
+}
+
+#[test]
+fn owned_images_come_from_the_allocator_and_go_back() {
+    let data = sample(3);
+    let c = Counting::default();
+    let a = allocator(&c);
+    // SAFETY: valid allocator, data and image throughout.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&a));
+        let mut img = owned_image();
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert!(!img.pixels.is_null() && img.release.is_some());
+        assert_eq!((img.size, img.stride), (8 * 8 * 3, 24));
+        assert_eq!(img.format, pnj2k_pixel_format::PNJ2K_FORMAT_RGB8 as u32);
+        let pixels = std::slice::from_raw_parts(img.pixels, img.size);
+        assert!(pixels.iter().all(|&v| v == 128));
+        assert_eq!(c.allocs.load(Ordering::Relaxed), 1);
+        drop(dec);
+        // The image outlives its decoder.
+        pnj2k_image_free(&mut img);
+        assert!(img.pixels.is_null() && img.release.is_none());
+        assert_eq!(c.frees.load(Ordering::Relaxed), 1);
+        assert_eq!(c.live.load(Ordering::Relaxed), 0);
+        pnj2k_image_free(&mut img);
+        assert_eq!(c.frees.load(Ordering::Relaxed), 1);
+    }
+
+    // The system allocator's images free the same way; the caller's own
+    // buffer is left alone.
+    let dec = Dec::new();
+    let mut img = owned_image();
+    let mut buf = [0u8; 64];
+    let mut mine = image(&mut buf);
+    // SAFETY: as above.
+    unsafe {
+        assert_eq!(
+            pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img),
+            PNJ2K_OK
+        );
+        pnj2k_image_free(&mut img);
+        assert!(img.pixels.is_null());
+        let one = sample(1);
+        assert_eq!(
+            pnj2k_decode(dec.0, one.as_ptr(), one.len(), null(), &mut mine),
+            PNJ2K_OK
+        );
+        pnj2k_image_free(&mut mine);
+        assert_eq!(mine.pixels, buf.as_mut_ptr());
+    }
+}
+
+#[test]
+fn an_allocator_that_refuses_is_out_of_memory() {
+    let data = sample(1);
+    let c = Counting {
+        refuse: true,
+        ..Counting::default()
+    };
+    let a = allocator(&c);
+    // SAFETY: valid allocator, data and image.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&a));
+        let mut img = owned_image();
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OUT_OF_MEMORY);
+        assert!(img.pixels.is_null());
+        let mut planes = null_mut();
+        let s = pnj2k_decode_planes(dec.0, data.as_ptr(), data.len(), null(), &mut planes);
+        assert_eq!(s, PNJ2K_OUT_OF_MEMORY);
+        assert!(planes.is_null());
+    }
+}
+
+#[test]
+fn a_failed_owned_decode_gives_its_memory_back() {
+    let data = sample(1);
+    let c = Counting::default();
+    let a = allocator(&c);
+    let token = pnj2k_cancel_new();
+    let mut p = params();
+    p.cancel = token;
+    // SAFETY: valid allocator, token, data and image.
+    unsafe {
+        pnj2k_cancel_raise(token);
+        let dec = Dec(pnj2k_decoder_new(&a));
+        let mut img = owned_image();
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_CANCELLED);
+        assert!(img.pixels.is_null());
+        assert_eq!(c.allocs.load(Ordering::Relaxed), 1);
+        assert_eq!(c.live.load(Ordering::Relaxed), 0);
+        pnj2k_cancel_free(token);
+    }
+}
+
+#[test]
+fn cancellation_tokens_cancel_until_reset() {
+    let data = sample(1);
+    let dec = Dec::new();
+    let token = pnj2k_cancel_new();
+    let mut p = params();
+    p.cancel = token;
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf);
+    // SAFETY: valid decoder, token, data and image.
+    unsafe {
+        assert!(!pnj2k_cancel_is_raised(token));
+        pnj2k_cancel_raise(token);
+        assert!(pnj2k_cancel_is_raised(token));
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_CANCELLED);
+        assert_eq!(dec.error(), "cancelled");
+        pnj2k_cancel_reset(token);
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_OK);
+        pnj2k_cancel_free(token);
+    }
+}
+
+#[test]
+fn codestreams_describe_their_headers() {
+    let data = sample(3);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let mut i = info();
+    let mut comp = pnj2k_component {
+        struct_size: size_of::<pnj2k_component>(),
+        precision: 0,
+        dx: 0,
+        dy: 0,
+        is_signed: true,
+    };
+    let mut com = pnj2k_comment {
+        struct_size: size_of::<pnj2k_comment>(),
+        data: null(),
+        len: 0,
+        registration: 9,
+    };
+    // SAFETY: valid codestream and structs.
+    unsafe {
+        assert_eq!(pnj2k_codestream_info(cs.0, &mut i), PNJ2K_OK);
+        assert_eq!((i.width, i.components, i.max_reduce), (8, 3, 1));
+        assert_eq!(pnj2k_codestream_component(cs.0, 2, &mut comp), PNJ2K_OK);
+        assert_eq!(
+            (comp.precision, comp.dx, comp.dy, comp.is_signed),
+            (8, 1, 1, false)
+        );
+        assert_eq!(
+            pnj2k_codestream_component(cs.0, 3, &mut comp),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(pnj2k_codestream_comment_count(cs.0), 1);
+        assert_eq!(pnj2k_codestream_comment(cs.0, 0, &mut com), PNJ2K_OK);
+        assert_eq!(std::slice::from_raw_parts(com.data, com.len), b"pnj2k");
+        assert_eq!(com.registration, 1);
+        assert_eq!(
+            pnj2k_codestream_comment(cs.0, 1, &mut com),
+            PNJ2K_INVALID_ARGUMENT
+        );
+    }
+}
+
+#[test]
+fn parse_params_set_the_mode_and_limits() {
+    let data = sample(1);
+    let cut = &data[..data.len() - 2];
+    let dec = Dec::new();
+    let mut cs = null_mut();
+    let mut pp = parse_params();
+    // SAFETY: valid decoder, data, params and out pointer.
+    unsafe {
+        pp.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+        let s = pnj2k_codestream_parse(dec.0, cut.as_ptr(), cut.len(), &pp, &mut cs);
+        assert_eq!(s, PNJ2K_STRICT, "{}", dec.error());
+        assert!(cs.is_null());
+        pp.mode = 7;
+        let s = pnj2k_codestream_parse(dec.0, data.as_ptr(), data.len(), &pp, &mut cs);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+        pp = parse_params();
+        pp.max_width = 4;
+        let s = pnj2k_codestream_parse(dec.0, data.as_ptr(), data.len(), &pp, &mut cs);
+        assert_eq!(s, PNJ2K_LIMIT_EXCEEDED);
+        pp = parse_params();
+        pp.max_decoded_bytes = 1;
+        let mut p = params();
+        p.parse = &pp;
+        let mut buf = [0u8; 64];
+        let mut img = image(&mut buf);
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_LIMIT_EXCEEDED);
+    }
+}
+
+#[test]
+fn warnings_describe_what_was_worked_around() {
+    let data = sample(1);
+    let cut = &data[..data.len() - 2];
+    let dec = Dec::new();
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf);
+    let mut w = warning();
+    // SAFETY: valid decoder, data, image and warning.
+    unsafe {
+        let s = pnj2k_decode(dec.0, cut.as_ptr(), cut.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK);
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 1);
+        assert_eq!(pnj2k_decoder_warning(dec.0, 0, &mut w), PNJ2K_OK);
+        assert_eq!(w.kind, pnj2k_warning_kind::PNJ2K_WARNING_TRUNCATED as u32);
+        let message = CStr::from_ptr(w.message).to_str().unwrap();
+        assert!(message.contains("ends"), "{message}");
+        assert_eq!(
+            pnj2k_decoder_warning(dec.0, 1, &mut w),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        // Bytes after EOC, at the offset where EOC ends.
+        let mut longer = data.clone();
+        longer.push(0);
+        let s = pnj2k_decode(dec.0, longer.as_ptr(), longer.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK);
+        assert_eq!(pnj2k_decoder_warning(dec.0, 0, &mut w), PNJ2K_OK);
+        assert_eq!(
+            w.kind,
+            pnj2k_warning_kind::PNJ2K_WARNING_TRAILING_DATA as u32
+        );
+        assert_eq!(w.offset, data.len() as u64);
+        // A clean decode clears them.
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK);
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 0);
+    }
+}
+
+#[test]
+fn reach_without_and_after_a_decode() {
+    let data = sample(1);
+    let cut = &data[..data.len() - 3];
+    let dec = Dec::new();
+    let mut r = reach();
+    // SAFETY: valid decoder, codestream, data and structs.
+    unsafe {
+        assert_eq!(pnj2k_decoder_reach(dec.0, &mut r), PNJ2K_INVALID_ARGUMENT);
+        let cs = Cs::parse(&dec, cut);
+        let s = pnj2k_codestream_reach(dec.0, cs.0, cut.as_ptr(), cut.len(), &mut r);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(
+            (r.levels, r.complete, r.layers[0], r.layers[1]),
+            (2, false, 0, 1)
+        );
+        let mut buf = [0u8; 64];
+        let mut img = image(&mut buf);
+        let s = pnj2k_codestream_decode(dec.0, cs.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK);
+        let mut after = reach();
+        assert_eq!(pnj2k_decoder_reach(dec.0, &mut after), PNJ2K_OK);
+        assert_eq!(
+            (after.levels, after.complete, after.layers[0]),
+            (2, true, 1)
+        );
+        // A failure forgets it.
+        let s = pnj2k_codestream_decode(dec.0, cs.0, data.as_ptr(), 4, null(), &mut img);
+        assert_eq!(s, PNJ2K_DATA_MISMATCH);
+        assert_eq!(
+            pnj2k_decoder_reach(dec.0, &mut after),
+            PNJ2K_INVALID_ARGUMENT
+        );
+    }
+}
+
+#[test]
+fn codestreams_extend_over_appended_bytes() {
+    let data = sample(1);
+    let short = &data[..data.len() - 6];
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, short);
+    let mut r = reach();
+    // SAFETY: valid decoder, codestream, data and reach.
+    unsafe {
+        assert_eq!(
+            pnj2k_codestream_extend(dec.0, cs.0, data.as_ptr(), data.len()),
+            PNJ2K_OK
+        );
+        let s = pnj2k_codestream_reach(dec.0, cs.0, data.as_ptr(), data.len(), &mut r);
+        assert_eq!(s, PNJ2K_OK);
+        assert!(r.complete);
+        let s = pnj2k_codestream_extend(dec.0, cs.0, short.as_ptr(), short.len());
+        assert_eq!(s, PNJ2K_DATA_MISMATCH);
+        // Still the codestream it was.
+        let s = pnj2k_codestream_reach(dec.0, cs.0, data.as_ptr(), data.len(), &mut r);
+        assert_eq!(s, PNJ2K_OK);
+        assert!(r.complete);
+    }
+}
+
+#[test]
+fn image_info_gives_the_buffer_a_decode_needs() {
+    let data = sample(3);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let mut p = params();
+    p.reduce = 1;
+    p.format = pnj2k_pixel_format::PNJ2K_FORMAT_RGB16 as u32;
+    let mut img = owned_image();
+    // SAFETY: valid decoder, codestream, params and image.
+    unsafe {
+        let s = pnj2k_codestream_image_info(dec.0, cs.0, &p, &mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(
+            (img.width, img.height, img.stride, img.size),
+            (4, 4, 24, 96)
+        );
+        assert_eq!(img.format, pnj2k_pixel_format::PNJ2K_FORMAT_RGB16 as u32);
+        assert!(img.pixels.is_null());
+        img.stride = 32;
+        let s = pnj2k_codestream_image_info(dec.0, cs.0, &p, &mut img);
+        assert_eq!(s, PNJ2K_OK);
+        assert_eq!((img.stride, img.size), (32, 3 * 32 + 24));
+        p.format = pnj2k_pixel_format::PNJ2K_FORMAT_GRAY8 as u32;
+        let s = pnj2k_codestream_image_info(dec.0, cs.0, &p, &mut img);
+        assert_eq!(s, PNJ2K_INVALID_REQUEST);
+    }
+}
+
+#[test]
+fn planes_hold_each_component() {
+    let data = sample(3);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let mut planes = null_mut();
+    let mut pl = plane();
+    let mut p = params();
+    p.first_component = 1;
+    // SAFETY: valid decoder, codestream, data, params and planes.
+    unsafe {
+        let s =
+            pnj2k_codestream_decode_planes(dec.0, cs.0, data.as_ptr(), data.len(), &p, &mut planes);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(pnj2k_planes_count(planes), 2);
+        assert_eq!(pnj2k_planes_get(planes, 1, &mut pl), PNJ2K_OK);
+        assert_eq!(
+            (pl.width, pl.height, pl.stride, pl.precision),
+            (8, 8, 32, 8)
+        );
+        assert_eq!(pl.sample_type, pnj2k_sample_type::PNJ2K_SAMPLES_I32 as u32);
+        let s = std::slice::from_raw_parts(pl.samples.cast::<i32>(), 64);
+        assert!(s.iter().all(|&v| v == 128));
+        assert_eq!(pnj2k_planes_get(planes, 2, &mut pl), PNJ2K_INVALID_ARGUMENT);
+        pnj2k_planes_free(planes);
+
+        p.flags = PNJ2K_FLOAT_PLANES;
+        let s = pnj2k_decode_planes(dec.0, data.as_ptr(), data.len(), &p, &mut planes);
+        assert_eq!(s, PNJ2K_OK);
+        assert_eq!(pnj2k_planes_get(planes, 0, &mut pl), PNJ2K_OK);
+        assert_eq!(pl.sample_type, pnj2k_sample_type::PNJ2K_SAMPLES_F32 as u32);
+        assert_eq!(*pl.samples.cast::<f32>(), 128.0);
+        pnj2k_planes_free(planes);
+    }
+}
+
+#[test]
+fn planes_from_a_callers_allocator_are_copied_and_given_back() {
+    let data = sample(3);
+    let c = Counting::default();
+    let a = allocator(&c);
+    let mut planes = null_mut();
+    let mut pl = plane();
+    // SAFETY: valid allocator, data and planes.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&a));
+        let s = pnj2k_decode_planes(dec.0, data.as_ptr(), data.len(), null(), &mut planes);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(c.allocs.load(Ordering::Relaxed), 3);
+        assert_eq!(c.live.load(Ordering::Relaxed), 3 * 64 * 4);
+        drop(dec);
+        assert_eq!(pnj2k_planes_get(planes, 2, &mut pl), PNJ2K_OK);
+        assert_eq!(*pl.samples.cast::<i32>(), 128);
+        pnj2k_planes_free(planes);
+        assert_eq!(c.frees.load(Ordering::Relaxed), 3);
+        assert_eq!(c.live.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn decodes_need_the_data_parsed() {
+    let data = sample(1);
+    let other = sample(3);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let mut buf = [0u8; 256];
+    let mut img = image(&mut buf);
+    // SAFETY: valid decoder, codestream, data and image.
+    let s = unsafe {
+        pnj2k_codestream_decode(dec.0, cs.0, other.as_ptr(), other.len(), null(), &mut img)
+    };
+    assert_eq!(s, PNJ2K_DATA_MISMATCH);
+    assert!(dec.error().contains("not the data"), "{}", dec.error());
+}
+
+/// Arms the hook, makes the call, and checks it returned `PNJ2K_INTERNAL`.
+macro_rules! panics {
+    ($name:literal, $call:expr) => {{
+        hook::arm();
+        // SAFETY: the tests pass valid pointers; the hook panics before any
+        // is used.
+        let status = unsafe { $call };
+        assert_eq!(status, PNJ2K_INTERNAL, $name);
+    }};
+}
+
+/// Each entry point that can fail, with a panic raised inside its guard:
+/// it returns `PNJ2K_INTERNAL`, keeps the message where it takes a decoder,
+/// and the decoder works afterwards.
+#[test]
+fn panics_are_caught_at_the_boundary() {
+    let data = sample(3);
+    let (p, n) = (data.as_ptr(), data.len());
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let (d, c) = (dec.0, cs.0);
+    let mut buf = [0u8; 256];
+    let mut planes = null_mut();
+    let mut out_cs = null_mut();
+    let mut comp = pnj2k_component {
+        struct_size: size_of::<pnj2k_component>(),
+        precision: 0,
+        dx: 0,
+        dy: 0,
+        is_signed: false,
+    };
+    let mut com = pnj2k_comment {
+        struct_size: size_of::<pnj2k_comment>(),
+        data: null(),
+        len: 0,
+        registration: 0,
+    };
+    panics!("probe", pnj2k_probe(p, n, &mut info()));
+    panics!(
+        "decode",
+        pnj2k_decode(d, p, n, null(), &mut image(&mut buf))
+    );
+    panics!(
+        "decode_planes",
+        pnj2k_decode_planes(d, p, n, null(), &mut planes)
+    );
+    panics!(
+        "parse",
+        pnj2k_codestream_parse(d, p, n, null(), &mut out_cs)
+    );
+    panics!("extend", pnj2k_codestream_extend(d, c, p, n));
+    panics!("info", pnj2k_codestream_info(c, &mut info()));
+    panics!("component", pnj2k_codestream_component(c, 0, &mut comp));
+    panics!("comment", pnj2k_codestream_comment(c, 0, &mut com));
+    panics!("reach", pnj2k_codestream_reach(d, c, p, n, &mut reach()));
+    panics!(
+        "image_info",
+        pnj2k_codestream_image_info(d, c, null(), &mut owned_image())
+    );
+    panics!(
+        "cs_decode",
+        pnj2k_codestream_decode(d, c, p, n, null(), &mut image(&mut buf))
+    );
+    panics!(
+        "cs_planes",
+        pnj2k_codestream_decode_planes(d, c, p, n, null(), &mut planes)
+    );
+    panics!("warning", pnj2k_decoder_warning(d, 0, &mut warning()));
+    panics!("decoder_reach", pnj2k_decoder_reach(d, &mut reach()));
+    panics!("planes_get", pnj2k_planes_get(null(), 0, &mut plane()));
+    assert!(planes.is_null() && out_cs.is_null());
+    let message = dec.error();
+    assert!(message.starts_with("internal error"), "{message}");
+    assert!(message.contains("the test hook's panic"), "{message}");
+
+    // The decoder decodes again after a panic.
+    let mut img = image(&mut buf);
+    // SAFETY: valid decoder, data and image.
+    let s = unsafe { pnj2k_decode(d, p, n, null(), &mut img) };
+    assert_eq!(s, PNJ2K_OK);
+    assert!(buf[..192].iter().all(|&v| v == 128));
+
+    // Entry points with no status return their failure value, or nothing.
+    hook::arm();
+    // SAFETY: NULL asks for the system allocator.
+    assert!(unsafe { pnj2k_decoder_new(null()) }.is_null());
+    hook::arm();
+    assert!(pnj2k_cancel_new().is_null());
+    hook::arm();
+    // SAFETY: NULL is ignored; the hook panics first anyway.
+    unsafe { pnj2k_image_free(&mut owned_image()) };
+}
+
+/// A planes copy into the caller's allocator that fails part way gives
+/// back what it took.
+#[test]
+fn a_planes_copy_that_fails_part_way_gives_back_what_it_took() {
+    /// Refuses the second allocation.
+    unsafe extern "C" fn second_fails(user: *mut c_void, size: usize, align: usize) -> *mut c_void {
+        // SAFETY: the test passes a `Counting`.
+        let c = unsafe { &*user.cast::<Counting>() };
+        if c.allocs.load(Ordering::Relaxed) == 1 {
+            return null_mut();
+        }
+        // SAFETY: as `counting_alloc`'s contract.
+        unsafe { counting_alloc(user, size, align) }
+    }
+    let data = sample(3);
+    let c = Counting::default();
+    let mut a = allocator(&c);
+    a.allocate = Some(second_fails);
+    let mut planes = null_mut();
+    // SAFETY: valid allocator, data and planes.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&a));
+        let s = pnj2k_decode_planes(dec.0, data.as_ptr(), data.len(), null(), &mut planes);
+        assert_eq!(s, PNJ2K_OUT_OF_MEMORY);
+        assert!(planes.is_null());
+    }
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
+}

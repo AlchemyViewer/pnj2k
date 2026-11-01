@@ -1,0 +1,949 @@
+//! Decoders, cancellation tokens, decodes into images and planes, and what
+//! the last call on a decoder reported.
+
+use std::ffi::{CString, c_char};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{ptr, slice};
+
+use pnj2k::{
+    Codestream, DecodeRequest, Decoder, Error, ImageMut, Limits, Mode, PixelFormat, Planes, Reach,
+    Samples, Warning,
+};
+
+use crate::ffi::{Allocator, Fail, arg, bytes, catch, guard, read_in, status_text, write_out};
+use crate::types::*;
+
+/// A decoder: the working memory decodes reuse, the allocator for what it
+/// hands out, and what its last call reported.
+///
+/// A program makes one for each thread that decodes. It is used by one
+/// thread at a time.
+#[derive(Debug)]
+pub struct pnj2k_decoder {
+    decoder: Decoder,
+    alloc: Allocator,
+    /// The last call's failure, or empty.
+    error: CString,
+    /// What the last call worked around, each with its message.
+    warnings: Vec<(Warning, CString)>,
+    /// The last decode's or reach's reach.
+    reach: Option<Reach>,
+}
+
+impl pnj2k_decoder {
+    /// Keeps what a successful call reported.
+    pub(crate) fn record(&mut self, warnings: &[Warning], reach: Option<Reach>) {
+        self.warnings = warnings.iter().map(|w| (*w, text(w.to_string()))).collect();
+        self.reach = reach;
+    }
+}
+
+fn text(s: String) -> CString {
+    CString::new(s).unwrap_or_default()
+}
+
+/// Runs an entry point on a decoder: clears what the last call reported,
+/// and keeps the failure's message, or the panic's, resetting the decoder
+/// after one.
+///
+/// # Safety
+///
+/// `dec` is NULL or a decoder from `pnj2k_decoder_new` that no other
+/// thread is using.
+pub(crate) unsafe fn with_decoder(
+    dec: *mut pnj2k_decoder,
+    f: impl FnOnce(&mut pnj2k_decoder) -> Result<(), Fail>,
+) -> pnj2k_status {
+    // SAFETY: as this function's contract.
+    let Some(d) = (unsafe { dec.as_mut() }) else {
+        return pnj2k_status::PNJ2K_INVALID_ARGUMENT;
+    };
+    d.error = CString::default();
+    d.warnings.clear();
+    d.reach = None;
+    let fail = match catch(|| f(d)) {
+        Ok(Ok(())) => return pnj2k_status::PNJ2K_OK,
+        Ok(Err(fail)) => fail,
+        Err(message) => {
+            d.decoder = Decoder::new();
+            Fail::Panic(message)
+        }
+    };
+    d.warnings.clear();
+    d.reach = None;
+    d.error = text(fail.message());
+    fail.status()
+}
+
+/// Makes a decoder. `alloc`, which may be NULL for the system allocator,
+/// provides the memory the decoder hands to the caller: the pixels of
+/// images it allocates and the samples of planes. The decoder keeps a copy
+/// of it.
+///
+/// Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
+/// function NULL).
+///
+/// # Safety
+///
+/// `alloc` is NULL or points to a `pnj2k_allocator` whose functions follow
+/// its contract for as long as the decoder and what it allocated live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_decoder_new(alloc: *const pnj2k_allocator) -> *mut pnj2k_decoder {
+    // SAFETY: as this function's contract.
+    let made = catch(|| unsafe { Allocator::from_caller(alloc) }.ok());
+    match made {
+        Ok(Some(alloc)) => Box::into_raw(Box::new(pnj2k_decoder {
+            decoder: Decoder::new(),
+            alloc,
+            error: CString::default(),
+            warnings: Vec::new(),
+            reach: None,
+        })),
+        _ => ptr::null_mut(),
+    }
+}
+
+/// Frees a decoder. Images and planes it decoded stay valid. NULL is
+/// ignored.
+///
+/// # Safety
+///
+/// `dec` is NULL or a decoder from `pnj2k_decoder_new`, not used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_decoder_free(dec: *mut pnj2k_decoder) {
+    if !dec.is_null() {
+        // SAFETY: as this function's contract, `dec` came from
+        // `Box::into_raw` and is freed once.
+        let _ = catch(|| drop(unsafe { Box::from_raw(dec) }));
+    }
+}
+
+/// The message of the last call on `dec` that failed, or an empty string
+/// after one that succeeded. It is valid until the next call that takes the
+/// decoder.
+///
+/// # Safety
+///
+/// `dec` is NULL or a decoder from `pnj2k_decoder_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_decoder_last_error(dec: *const pnj2k_decoder) -> *const c_char {
+    // SAFETY: as this function's contract.
+    match unsafe { dec.as_ref() } {
+        Some(d) => d.error.as_ptr(),
+        None => c"the decoder is NULL".as_ptr(),
+    }
+}
+
+/// A static description of a `pnj2k_status`; `pnj2k_decoder_last_error`
+/// gives the details of a failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn pnj2k_status_message(status: u32) -> *const c_char {
+    status_text(status).as_ptr()
+}
+
+/// How many warnings the last successful parse, extension or decode on
+/// `dec` reported: what lenient mode worked around. 0 for NULL.
+///
+/// # Safety
+///
+/// `dec` is NULL or a decoder from `pnj2k_decoder_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_decoder_warning_count(dec: *const pnj2k_decoder) -> usize {
+    // SAFETY: as this function's contract.
+    unsafe { dec.as_ref() }.map_or(0, |d| d.warnings.len())
+}
+
+/// Fills `out` with warning `index` of the last successful call on `dec`.
+///
+/// # Safety
+///
+/// `dec` is NULL or a decoder from `pnj2k_decoder_new`; `out` is NULL or
+/// points to a `pnj2k_warning` whose `struct_size` is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_decoder_warning(
+    dec: *const pnj2k_decoder,
+    index: usize,
+    out: *mut pnj2k_warning,
+) -> pnj2k_status {
+    guard(|| {
+        // SAFETY: as this function's contract.
+        let d = unsafe { dec.as_ref() }.ok_or_else(|| arg("the decoder is NULL"))?;
+        let (w, message) = d.warnings.get(index).ok_or_else(|| {
+            arg(format!(
+                "warning {index} of {} does not exist",
+                d.warnings.len()
+            ))
+        })?;
+        let (kind, code, offset, tile) = warning_fields(w);
+        let value = pnj2k_warning {
+            struct_size: size_of::<pnj2k_warning>(),
+            message: message.as_ptr(),
+            offset,
+            kind: kind as u32,
+            code,
+            tile,
+        };
+        // SAFETY: as this function's contract.
+        unsafe { write_out(out, &value) }
+    })
+}
+
+/// A warning's kind, marker code, offset and tile.
+fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
+    use pnj2k_warning_kind::*;
+    let at = |offset: &usize| *offset as u64;
+    match w {
+        Warning::Truncated => (PNJ2K_WARNING_TRUNCATED, 0, 0, 0),
+        Warning::TrailingData { offset } => (PNJ2K_WARNING_TRAILING_DATA, 0, at(offset), 0),
+        Warning::LengthPastEnd { offset } => (PNJ2K_WARNING_LENGTH_PAST_END, 0, at(offset), 0),
+        Warning::LengthMismatch { offset } => (PNJ2K_WARNING_LENGTH_MISMATCH, 0, at(offset), 0),
+        Warning::UnknownMarker { code, offset, .. } => {
+            (PNJ2K_WARNING_UNKNOWN_MARKER, (*code).into(), at(offset), 0)
+        }
+        Warning::SegmentOverrun { code, offset } => {
+            (PNJ2K_WARNING_SEGMENT_OVERRUN, (*code).into(), at(offset), 0)
+        }
+        Warning::BadSegmentLength { code, offset } => (
+            PNJ2K_WARNING_BAD_SEGMENT_LENGTH,
+            (*code).into(),
+            at(offset),
+            0,
+        ),
+        Warning::MisplacedMarker { code, offset } => (
+            PNJ2K_WARNING_MISPLACED_MARKER,
+            (*code).into(),
+            at(offset),
+            0,
+        ),
+        Warning::BadTileIndex { offset } => (PNJ2K_WARNING_BAD_TILE_INDEX, 0, at(offset), 0),
+        Warning::BadPacketHeader { tile } => (PNJ2K_WARNING_BAD_PACKET_HEADER, 0, 0, *tile),
+        Warning::MissingEph { tile } => (PNJ2K_WARNING_MISSING_EPH, 0, 0, *tile),
+        Warning::MarkerInCodeBlock { tile } => (PNJ2K_WARNING_MARKER_IN_CODE_BLOCK, 0, 0, *tile),
+        Warning::TooManyPasses { tile } => (PNJ2K_WARNING_TOO_MANY_PASSES, 0, 0, *tile),
+        Warning::BadSegmentationSymbol { tile } => {
+            (PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL, 0, 0, *tile)
+        }
+        Warning::ColourTransformSkipped { tile } => {
+            (PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED, 0, 0, *tile)
+        }
+        _ => (PNJ2K_WARNING_OTHER, 0, 0, 0),
+    }
+}
+
+/// Fills `out` with the reach of the last successful decode, or reach, on
+/// `dec`. Fails with `PNJ2K_INVALID_ARGUMENT` where its last
+/// call was neither.
+///
+/// # Safety
+///
+/// `dec` is NULL or a decoder from `pnj2k_decoder_new`; `out` is NULL or
+/// points to a `pnj2k_reach` whose `struct_size` is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_decoder_reach(
+    dec: *const pnj2k_decoder,
+    out: *mut pnj2k_reach,
+) -> pnj2k_status {
+    guard(|| {
+        // SAFETY: as this function's contract.
+        let d = unsafe { dec.as_ref() }.ok_or_else(|| arg("the decoder is NULL"))?;
+        let reach = d
+            .reach
+            .as_ref()
+            .ok_or_else(|| arg("the decoder's last call gave no reach"))?;
+        // SAFETY: as this function's contract.
+        unsafe { write_out(out, &reach_out(reach)) }
+    })
+}
+
+/// A reach as C sees it.
+pub(crate) fn reach_out(r: &Reach) -> pnj2k_reach {
+    let mut layers = [0; PNJ2K_REACH_LEVELS];
+    let mut levels = 0;
+    for (i, slot) in layers.iter_mut().enumerate() {
+        let Some(l) = r.layers(i as u8) else { break };
+        *slot = l;
+        levels = i + 1;
+    }
+    pnj2k_reach {
+        struct_size: size_of::<pnj2k_reach>(),
+        levels: levels as u32,
+        complete: r.is_complete(),
+        layers,
+    }
+}
+
+/// A token that cancels the decodes given it, from any thread.
+#[derive(Debug, Default)]
+pub struct pnj2k_cancel {
+    flag: AtomicBool,
+}
+
+/// Makes a cancellation token, lowered. Returns NULL only where memory runs
+/// out.
+#[unsafe(no_mangle)]
+pub extern "C" fn pnj2k_cancel_new() -> *mut pnj2k_cancel {
+    catch(|| Box::into_raw(Box::<pnj2k_cancel>::default())).unwrap_or(ptr::null_mut())
+}
+
+/// Raises `token`: decodes given it end with
+/// `PNJ2K_CANCELLED` at their next check. Any thread may
+/// call it while they run. NULL is ignored.
+///
+/// # Safety
+///
+/// `token` is NULL or a token from `pnj2k_cancel_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_cancel_raise(token: *const pnj2k_cancel) {
+    // SAFETY: as this function's contract.
+    if let Some(t) = unsafe { token.as_ref() } {
+        t.flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Lowers `token`, for decodes that follow. NULL is ignored.
+///
+/// # Safety
+///
+/// `token` is NULL or a token from `pnj2k_cancel_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_cancel_reset(token: *const pnj2k_cancel) {
+    // SAFETY: as this function's contract.
+    if let Some(t) = unsafe { token.as_ref() } {
+        t.flag.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Whether `token` is raised; false for NULL.
+///
+/// # Safety
+///
+/// `token` is NULL or a token from `pnj2k_cancel_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_cancel_is_raised(token: *const pnj2k_cancel) -> bool {
+    // SAFETY: as this function's contract.
+    unsafe { token.as_ref() }.is_some_and(|t| t.flag.load(Ordering::Relaxed))
+}
+
+/// Frees a token. NULL is ignored.
+///
+/// # Safety
+///
+/// `token` is NULL or a token from `pnj2k_cancel_new` that no decode is
+/// using, not used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_cancel_free(token: *mut pnj2k_cancel) {
+    if !token.is_null() {
+        // SAFETY: as this function's contract, `token` came from
+        // `Box::into_raw` and is freed once.
+        let _ = catch(|| drop(unsafe { Box::from_raw(token) }));
+    }
+}
+
+/// The flags `pnj2k_decode_params.flags` takes.
+const KNOWN_FLAGS: u32 = PNJ2K_FLIP_ROWS | PNJ2K_FIXED_POINT | PNJ2K_FLOAT_PLANES;
+
+/// A caller's decode parameters, read and checked.
+pub(crate) struct Params<'a> {
+    raw: pnj2k_decode_params,
+    cancel: Option<&'a AtomicBool>,
+    format: Option<PixelFormat>,
+}
+
+impl<'a> Params<'a> {
+    /// Reads `params`, which may be NULL for the defaults.
+    ///
+    /// # Safety
+    ///
+    /// `params` is NULL or points to a `pnj2k_decode_params` whose
+    /// `struct_size` is set, and whose `cancel` is NULL or a token that
+    /// lives for `'a`.
+    pub(crate) unsafe fn read(params: *const pnj2k_decode_params) -> Result<Self, Fail> {
+        let raw = if params.is_null() {
+            pnj2k_decode_params {
+                struct_size: size_of::<pnj2k_decode_params>(),
+                parse: ptr::null(),
+                cancel: ptr::null(),
+                reduce: 0,
+                first_component: 0,
+                component_count: 0,
+                format: 0,
+                flags: 0,
+                layers: 0,
+            }
+        } else {
+            // SAFETY: as this function's contract.
+            unsafe { read_in(params) }?
+        };
+        if raw.flags & !KNOWN_FLAGS != 0 {
+            return Err(arg(format!(
+                "pnj2k_decode_params.flags has unknown bits 0x{:X}",
+                raw.flags & !KNOWN_FLAGS
+            )));
+        }
+        let format = match raw.format {
+            0 => None,
+            f => Some(pixel_format(f)?),
+        };
+        // SAFETY: as this function's contract.
+        let cancel = unsafe { raw.cancel.as_ref() }.map(|t| &t.flag);
+        Ok(Self {
+            raw,
+            cancel,
+            format,
+        })
+    }
+
+    /// The mode and limits a one-shot decode parses with.
+    pub(crate) fn parse_options(&self) -> Result<(Mode, Limits), Fail> {
+        // SAFETY: `read` checked `self.raw` came from a caller who promises
+        // its `parse` is NULL or a `pnj2k_parse_params` with its size set.
+        unsafe { parse_options(self.raw.parse) }
+    }
+
+    /// The request, for a codestream of `components` components.
+    pub(crate) fn request(&self, components: usize) -> Result<DecodeRequest<'a>, Fail> {
+        let p = &self.raw;
+        let mut req = DecodeRequest::new()
+            .reduce(u8::try_from(p.reduce).unwrap_or(u8::MAX))
+            .flip_rows(p.flags & PNJ2K_FLIP_ROWS != 0)
+            .fixed_point(p.flags & PNJ2K_FIXED_POINT != 0)
+            .float_planes(p.flags & PNJ2K_FLOAT_PLANES != 0);
+        if p.first_component != 0 || p.component_count != 0 {
+            let first = u64::from(p.first_component);
+            let end = match p.component_count {
+                0 => components as u64,
+                n => first + u64::from(n),
+            };
+            let (Ok(first), Ok(end)) = (u16::try_from(first), u16::try_from(end)) else {
+                return Err(
+                    Error::InvalidRequest("the components asked for are not in the image").into(),
+                );
+            };
+            req = req.components(first..end);
+        }
+        if let Some(f) = self.format {
+            req = req.format(f);
+        }
+        if p.layers != 0 {
+            req = req.layers(u16::try_from(p.layers).unwrap_or(u16::MAX));
+        }
+        if let Some(c) = self.cancel {
+            req = req.cancel(c);
+        }
+        Ok(req)
+    }
+}
+
+/// The mode and limits `params` asks for, NULL for the defaults.
+///
+/// # Safety
+///
+/// `params` is NULL or points to a `pnj2k_parse_params` whose
+/// `struct_size` is set.
+pub(crate) unsafe fn parse_options(
+    params: *const pnj2k_parse_params,
+) -> Result<(Mode, Limits), Fail> {
+    if params.is_null() {
+        return Ok((Mode::Lenient, Limits::default()));
+    }
+    // SAFETY: as this function's contract.
+    let p = unsafe { read_in(params) }?;
+    let mode = match p.mode {
+        0 => Mode::Lenient,
+        1 => Mode::Strict,
+        m => return Err(arg(format!("mode {m} is not a pnj2k_mode"))),
+    };
+    let mut l = Limits::default();
+    if p.max_width != 0 {
+        l = l.max_width(p.max_width);
+    }
+    if p.max_height != 0 {
+        l = l.max_height(p.max_height);
+    }
+    if p.max_area != 0 {
+        l = l.max_area(p.max_area);
+    }
+    if p.max_components != 0 {
+        l = l.max_components(u16::try_from(p.max_components).unwrap_or(u16::MAX));
+    }
+    if p.max_tiles != 0 {
+        l = l.max_tiles(p.max_tiles);
+    }
+    if p.max_code_blocks != 0 {
+        l = l.max_code_blocks(p.max_code_blocks);
+    }
+    if p.max_decoded_bytes != 0 {
+        l = l.max_decoded_bytes(p.max_decoded_bytes);
+    }
+    Ok((mode, l))
+}
+
+fn pixel_format(v: u32) -> Result<PixelFormat, Fail> {
+    Ok(match v {
+        1 => PixelFormat::Gray8,
+        2 => PixelFormat::GrayAlpha8,
+        3 => PixelFormat::Rgb8,
+        4 => PixelFormat::Rgba8,
+        5 => PixelFormat::Gray16,
+        6 => PixelFormat::GrayAlpha16,
+        7 => PixelFormat::Rgb16,
+        8 => PixelFormat::Rgba16,
+        _ => return Err(arg(format!("format {v} is not a pnj2k_pixel_format"))),
+    })
+}
+
+fn format_value(f: PixelFormat) -> u32 {
+    use pnj2k_pixel_format::*;
+    (match f {
+        PixelFormat::Gray8 => PNJ2K_FORMAT_GRAY8,
+        PixelFormat::GrayAlpha8 => PNJ2K_FORMAT_GRAY_ALPHA8,
+        PixelFormat::Rgb8 => PNJ2K_FORMAT_RGB8,
+        PixelFormat::Rgba8 => PNJ2K_FORMAT_RGBA8,
+        PixelFormat::Gray16 => PNJ2K_FORMAT_GRAY16,
+        PixelFormat::GrayAlpha16 => PNJ2K_FORMAT_GRAY_ALPHA16,
+        PixelFormat::Rgb16 => PNJ2K_FORMAT_RGB16,
+        PixelFormat::Rgba16 => PNJ2K_FORMAT_RGBA16,
+        _ => PNJ2K_FORMAT_AUTO,
+    }) as u32
+}
+
+/// An image's layout: format, size, and the bytes a row and the buffer take
+/// at `stride`.
+struct Layout {
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    stride: usize,
+    needed: usize,
+}
+
+/// The layout of a decode of `req` into a buffer of `stride` bytes a row,
+/// 0 for packed rows.
+fn layout(cs: &Codestream, req: &DecodeRequest<'_>, stride: usize) -> Result<Layout, Fail> {
+    let (format, width, height) = cs.decoded_shape(req)?;
+    let sample = (format.bits() / 8) as usize;
+    let too_big = || Fail::Codec(Error::InvalidRequest("the image is larger than memory"));
+    let row = (width as usize)
+        .checked_mul(format.channels() * sample)
+        .ok_or_else(too_big)?;
+    let stride = if stride == 0 { row } else { stride };
+    if stride < row {
+        return Err(Fail::TooSmall(format!(
+            "the stride is {stride} bytes, shorter than a row of {row}"
+        )));
+    }
+    if sample == 2 && !stride.is_multiple_of(2) {
+        return Err(arg(format!(
+            "the stride is {stride} bytes, odd for a 16-bit format"
+        )));
+    }
+    let needed = match height {
+        0 => 0,
+        h => (h as usize - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(row))
+            .ok_or_else(too_big)?,
+    };
+    Ok(Layout {
+        format,
+        width,
+        height,
+        stride,
+        needed,
+    })
+}
+
+/// Fills `out`'s width, height, format, stride and size as a decode of
+/// `req` would, leaving its pixels.
+///
+/// # Safety
+///
+/// `out` is NULL or points to a `pnj2k_image` whose `struct_size` is set.
+pub(crate) unsafe fn image_info(
+    cs: &Codestream,
+    req: &DecodeRequest<'_>,
+    out: *mut pnj2k_image,
+) -> Result<(), Fail> {
+    // SAFETY: as this function's contract.
+    let mut image = unsafe { read_in(out) }?;
+    let l = layout(cs, req, image.stride)?;
+    image.width = l.width;
+    image.height = l.height;
+    image.format = format_value(l.format);
+    image.stride = l.stride;
+    image.size = l.needed;
+    // SAFETY: as this function's contract.
+    unsafe { write_out(out, &image) }
+}
+
+/// Decodes `req` into the image at `out`: the caller's buffer, or one the
+/// decoder's allocator gives.
+///
+/// # Safety
+///
+/// `out` is NULL or points to a `pnj2k_image` whose `struct_size` is set,
+/// and whose `pixels` are NULL or `size` writable bytes that nothing else
+/// reads or writes during the call.
+pub(crate) unsafe fn decode_image(
+    d: &mut pnj2k_decoder,
+    cs: &Codestream,
+    data: &[u8],
+    req: DecodeRequest<'_>,
+    out: *mut pnj2k_image,
+) -> Result<(), Fail> {
+    // SAFETY: as this function's contract.
+    let mut image = unsafe { read_in(out) }?;
+    let l = layout(cs, &req, image.stride)?;
+    let req = req.format(l.format);
+    let owned = image.pixels.is_null();
+    let (pixels, size) = if owned {
+        let size = l.needed.max(1);
+        (d.alloc.alloc(size)?, size)
+    } else {
+        if image.size < l.needed {
+            return Err(Fail::TooSmall(format!(
+                "the buffer is {} bytes; the image needs {}",
+                image.size, l.needed
+            )));
+        }
+        let (start, end) = (image.pixels as usize, image.pixels as usize + l.needed);
+        let data_range = data.as_ptr() as usize..data.as_ptr() as usize + data.len();
+        if start < data_range.end && data_range.start < end {
+            return Err(arg("the pixels overlap the data"));
+        }
+        if l.format.bits() == 16 && !image.pixels.cast::<u16>().is_aligned() {
+            return Err(arg("the pixels are not aligned to 2 for a 16-bit format"));
+        }
+        (image.pixels, image.size)
+    };
+    let decoded = if l.format.bits() == 8 {
+        // SAFETY: `pixels` holds at least `needed` writable bytes, from the
+        // allocator or as the caller promises, that overlap nothing else
+        // this call reads.
+        let buf = unsafe { slice::from_raw_parts_mut(pixels, l.needed) };
+        d.decoder.decode_into(
+            cs,
+            data,
+            &req,
+            ImageMut::new(buf, l.width, l.height, l.stride),
+        )
+    } else {
+        // SAFETY: as above; `pixels` is aligned to 2 (checked, or from the
+        // allocator's alignment) and `needed` is even, the stride and a
+        // row both being.
+        let buf = unsafe { slice::from_raw_parts_mut(pixels.cast::<u16>(), l.needed / 2) };
+        d.decoder.decode_into(
+            cs,
+            data,
+            &req,
+            ImageMut::new_u16(buf, l.width, l.height, l.stride / 2),
+        )
+    };
+    let decoded = match decoded {
+        Ok(decoded) => decoded,
+        Err(e) => {
+            if owned {
+                // SAFETY: the allocator gave `pixels` for `size` bytes just
+                // now, and nothing kept it.
+                unsafe { d.alloc.free(pixels, size) };
+            }
+            return Err(e.into());
+        }
+    };
+    d.record(decoded.warnings(), Some(decoded.reach().clone()));
+    image.pixels = pixels;
+    image.size = size;
+    image.stride = l.stride;
+    image.width = l.width;
+    image.height = l.height;
+    image.format = format_value(decoded.format());
+    (image.release, image.release_user) = if owned {
+        d.alloc.release()
+    } else {
+        (None, ptr::null_mut())
+    };
+    // SAFETY: as this function's contract; `read_in` read the same struct.
+    unsafe { write_out(out, &image) }
+}
+
+/// Parses `data` and decodes it into `out` in one call: as
+/// `pnj2k_codestream_parse` with
+/// `params->parse`, then
+/// `pnj2k_codestream_decode`.
+///
+/// `params` may be NULL for the defaults: the whole image, every component,
+/// at full resolution, in the format its components suggest.
+///
+/// To decode into a buffer of its own, the caller sets `out->pixels`,
+/// `out->size` and, unless rows are packed, `out->stride`. With
+/// `out->pixels` NULL, the decoder allocates the pixels from its allocator,
+/// and `pnj2k_image_free` frees them. The decode sets `out`'s width,
+/// height, format and stride.
+///
+/// # Safety
+///
+/// `dec` is NULL or a decoder from `pnj2k_decoder_new` that no other
+/// thread is using; `data` points to `len` readable bytes, or is NULL with
+/// `len` 0; `params` is NULL or points to a `pnj2k_decode_params` whose
+/// `struct_size` is set and whose pointers are NULL or valid; `out` is NULL
+/// or points to a `pnj2k_image` whose `struct_size` is set, and whose
+/// `pixels` are NULL or `size` writable bytes nothing else uses during the
+/// call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_decode(
+    dec: *mut pnj2k_decoder,
+    data: *const u8,
+    len: usize,
+    params: *const pnj2k_decode_params,
+    out: *mut pnj2k_image,
+) -> pnj2k_status {
+    // SAFETY: as this function's contract.
+    unsafe {
+        with_decoder(dec, |d| {
+            let data = bytes(data, len)?;
+            let params = Params::read(params)?;
+            let (mode, limits) = params.parse_options()?;
+            let cs = Codestream::parse_with_limits(data, mode, limits)?;
+            let req = params.request(cs.components().len())?;
+            decode_image(d, &cs, data, req, out)
+        })
+    }
+}
+
+/// Frees the pixels a decode allocated, through the function in
+/// `image->release`, and clears `image->pixels`, `size` and `release`.
+/// Pixels in the caller's own buffer are left alone. NULL is ignored.
+///
+/// # Safety
+///
+/// `image` is NULL or points to a `pnj2k_image` a decode filled in, its
+/// pixels not used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_image_free(image: *mut pnj2k_image) {
+    let _ = catch(|| {
+        // SAFETY: as this function's contract.
+        let Ok(mut img) = (unsafe { read_in(image) }) else {
+            return;
+        };
+        if let Some(release) = img.release
+            && !img.pixels.is_null()
+        {
+            // SAFETY: a decode set `release` to the allocator that gave
+            // `pixels` for `size` bytes at `PNJ2K_ALIGNMENT`.
+            unsafe {
+                release(
+                    img.release_user,
+                    img.pixels.cast(),
+                    img.size,
+                    PNJ2K_ALIGNMENT,
+                )
+            };
+            img.pixels = ptr::null_mut();
+            img.size = 0;
+        }
+        img.release = None;
+        img.release_user = ptr::null_mut();
+        // SAFETY: as this function's contract; `read_in` read the same
+        // struct.
+        let _ = unsafe { write_out(image, &img) };
+    });
+}
+
+/// The planes of a decode: one a component, at its own size, precision and
+/// signedness.
+#[derive(Debug)]
+pub struct pnj2k_planes {
+    planes: Vec<pnj2k_plane>,
+    /// The bytes each plane's samples took from `alloc`, 0 where they lie
+    /// in `kept` or the plane is empty.
+    sizes: Vec<usize>,
+    alloc: Allocator,
+    /// The decode's own planes, where the samples handed out lie in them.
+    _kept: Option<Planes>,
+}
+
+impl Drop for pnj2k_planes {
+    fn drop(&mut self) {
+        for (plane, &size) in self.planes.iter().zip(&self.sizes) {
+            if size != 0 {
+                // SAFETY: the allocator gave these samples for `size` bytes
+                // in `planes_out`, and only this frees them.
+                unsafe { self.alloc.free(plane.samples.cast_mut().cast(), size) };
+            }
+        }
+    }
+}
+
+/// The samples of a plane: their type, where they start, and their bytes.
+fn samples_of(s: &Samples) -> (pnj2k_sample_type, *const u8, usize) {
+    use pnj2k_sample_type::*;
+    match s {
+        Samples::I32(v) => (PNJ2K_SAMPLES_I32, v.as_ptr().cast(), size_of_val(&v[..])),
+        Samples::I64(v) => (PNJ2K_SAMPLES_I64, v.as_ptr().cast(), size_of_val(&v[..])),
+        Samples::F32(v) => (PNJ2K_SAMPLES_F32, v.as_ptr().cast(), size_of_val(&v[..])),
+        Samples::F64(v) => (PNJ2K_SAMPLES_F64, v.as_ptr().cast(), size_of_val(&v[..])),
+        _ => unreachable!("a sample type this API does not name"),
+    }
+}
+
+/// Hands a decode's planes out: in place with the system allocator,
+/// copied into the caller's allocator's memory otherwise.
+fn planes_out(planes: Planes, alloc: Allocator) -> Result<pnj2k_planes, Fail> {
+    let mut out = pnj2k_planes {
+        planes: Vec::with_capacity(planes.planes().len()),
+        sizes: Vec::with_capacity(planes.planes().len()),
+        alloc,
+        _kept: None,
+    };
+    for p in planes.planes() {
+        let (kind, src, size) = samples_of(p.samples());
+        let samples = if size == 0 {
+            ptr::null()
+        } else if alloc.custom {
+            let dst = alloc.alloc(size)?;
+            // SAFETY: `src` holds the plane's `size` bytes; the allocator
+            // gave `dst` that many; they do not overlap.
+            unsafe { ptr::copy_nonoverlapping(src, dst, size) };
+            out.planes.push(plane_out(p, kind, dst));
+            out.sizes.push(size);
+            continue;
+        } else {
+            src
+        };
+        out.planes.push(plane_out(p, kind, samples));
+        out.sizes.push(0);
+    }
+    if !alloc.custom {
+        out._kept = Some(planes);
+    }
+    Ok(out)
+}
+
+fn plane_out(p: &pnj2k::Plane, kind: pnj2k_sample_type, samples: *const u8) -> pnj2k_plane {
+    let sample = match kind {
+        pnj2k_sample_type::PNJ2K_SAMPLES_I32 | pnj2k_sample_type::PNJ2K_SAMPLES_F32 => 4,
+        _ => 8,
+    };
+    let (x0, y0) = p.origin();
+    pnj2k_plane {
+        struct_size: size_of::<pnj2k_plane>(),
+        samples: samples.cast(),
+        stride: p.width() as usize * sample,
+        width: p.width(),
+        height: p.height(),
+        x0,
+        y0,
+        precision: p.precision().into(),
+        sample_type: kind as u32,
+        is_signed: p.signed(),
+    }
+}
+
+/// Decodes `req` into planes and writes them to `out`.
+///
+/// # Safety
+///
+/// `out` is NULL or points to a writable `pnj2k_planes*`.
+pub(crate) unsafe fn decode_planes(
+    d: &mut pnj2k_decoder,
+    cs: &Codestream,
+    data: &[u8],
+    req: DecodeRequest<'_>,
+    out: *mut *mut pnj2k_planes,
+) -> Result<(), Fail> {
+    if out.is_null() {
+        return Err(arg("the pnj2k_planes* pointer is NULL"));
+    }
+    // SAFETY: as this function's contract.
+    unsafe { out.write(ptr::null_mut()) };
+    let planes = d.decoder.decode_planes(cs, data, &req)?;
+    d.record(planes.warnings(), Some(planes.reach().clone()));
+    let handed = planes_out(planes, d.alloc)?;
+    // SAFETY: as this function's contract.
+    unsafe { out.write(Box::into_raw(Box::new(handed))) };
+    Ok(())
+}
+
+/// Parses `data` and decodes it into planes in one call, one a component
+/// at its own size, precision and signedness: exact output for any Part 1
+/// image. `*out` is set to the planes, or NULL on failure; free them with
+/// `pnj2k_planes_free`.
+///
+/// # Safety
+///
+/// As `pnj2k_decode`, `out` NULL or pointing to a writable
+/// `pnj2k_planes*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_decode_planes(
+    dec: *mut pnj2k_decoder,
+    data: *const u8,
+    len: usize,
+    params: *const pnj2k_decode_params,
+    out: *mut *mut pnj2k_planes,
+) -> pnj2k_status {
+    // SAFETY: as this function's contract.
+    unsafe {
+        with_decoder(dec, |d| {
+            if !out.is_null() {
+                out.write(ptr::null_mut());
+            }
+            let data = bytes(data, len)?;
+            let params = Params::read(params)?;
+            let (mode, limits) = params.parse_options()?;
+            let cs = Codestream::parse_with_limits(data, mode, limits)?;
+            let req = params.request(cs.components().len())?;
+            decode_planes(d, &cs, data, req, out)
+        })
+    }
+}
+
+/// The number of planes; 0 for NULL.
+///
+/// # Safety
+///
+/// `planes` is NULL or planes from a decode, not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_planes_count(planes: *const pnj2k_planes) -> usize {
+    // SAFETY: as this function's contract.
+    unsafe { planes.as_ref() }.map_or(0, |p| p.planes.len())
+}
+
+/// Fills `out` with plane `index`.
+///
+/// # Safety
+///
+/// `planes` is NULL or planes from a decode, not yet freed; `out` is NULL
+/// or points to a `pnj2k_plane` whose `struct_size` is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_planes_get(
+    planes: *const pnj2k_planes,
+    index: usize,
+    out: *mut pnj2k_plane,
+) -> pnj2k_status {
+    guard(|| {
+        // SAFETY: as this function's contract.
+        let p = unsafe { planes.as_ref() }.ok_or_else(|| arg("the planes are NULL"))?;
+        let plane = p.planes.get(index).ok_or_else(|| {
+            arg(format!(
+                "plane {index} of {} does not exist",
+                p.planes.len()
+            ))
+        })?;
+        // SAFETY: as this function's contract.
+        unsafe { write_out(out, plane) }
+    })
+}
+
+/// Frees planes and their samples. NULL is ignored.
+///
+/// # Safety
+///
+/// `planes` is NULL or planes from a decode, not used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_planes_free(planes: *mut pnj2k_planes) {
+    if !planes.is_null() {
+        // SAFETY: as this function's contract, `planes` came from
+        // `Box::into_raw` and is freed once.
+        let _ = catch(|| drop(unsafe { Box::from_raw(planes) }));
+    }
+}
