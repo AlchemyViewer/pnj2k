@@ -2,10 +2,11 @@
 
 The C API of [pnj2k], the JPEG 2000 codec.
 
-**Status:** early development. It has the decoder: probing, codestreams
-parsed once and decoded many times, decodes into a caller's buffer or into
-planes, warnings, reach and cancellation. The encoder's functions come with
-the encoder. [docs/c-api.md] describes how to use it.
+**Status:** beta. The decoder (probing, codestreams parsed once and decoded
+many times, decodes into a caller's buffer or into planes, warnings, reach
+and cancellation) and the encoder for Second Life's upload profile
+(`pnj2k_encoder_new`, `pnj2k_encode`, `pnj2k_resize`). [docs/c-api.md]
+describes how to use it.
 
 ## Building
 
@@ -22,7 +23,8 @@ library as `pnj2k`, with its header and a pkg-config file, use [cargo-c]:
 cbindgen: `cargo xtask header` writes it, and `cargo xtask header --check`
 fails if the committed copy is stale. `cargo xtask c-test` builds
 [`ctest/pnj2k_test.c`](ctest/pnj2k_test.c), which calls every function the
-header declares, against the static library and runs it.
+header declares and checks every struct's layout, against the static
+library, as C and as C++, and runs both.
 
 ## ABI
 
@@ -38,7 +40,8 @@ if (pnj2k_abi_version() != PNJ2K_ABI_VERSION) {
 ```
 
 `PNJ2K_ABI_VERSION` increases with every change that would break a program
-built against an earlier header.
+built against an earlier header. The structs' layouts are those of 64-bit
+targets.
 
 ## Licence
 
