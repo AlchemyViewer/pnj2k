@@ -4,14 +4,18 @@
 //! it. The coefficients are dequantised (T.800 E.1) and, under a region of
 //! interest, shifted back down (Annex H) as they leave Tier-1. The inverse
 //! colour transform joins the first three components a line at a time
-//! (Annex G), and each line is level shifted, rounded and clamped (G.1.2)
-//! straight into the caller's pixels or into the component's plane.
+//! (Annex G), and each line is level shifted (G.1.2), and for integer
+//! output rounded and clamped, straight into the caller's pixels or into
+//! the component's plane; floating-point planes are only level shifted.
 //!
 //! A component of up to 8 bits is synthesised in 16-bit samples for the
-//! 5/3, and for the 9/7 where a request asks for fixed point (13 fraction
-//! bits). Deeper ones, and the 9/7 otherwise, run in `i32` and `f32`.
-//! A tile with a component whose precision or bit-planes overflow those is
-//! decoded whole, in `i64` or `f64`.
+//! 5/3 where it has at most 14 bit-planes, and for the 9/7 where a request
+//! asks for fixed point (the component's range spanning 13 bits). Deeper
+//! ones, and the 9/7 otherwise, run in `i32` and `f32`. A tile with a
+//! component whose precision or bit-planes overflow those, a
+//! region-of-interest shift counting toward the bit-planes, is decoded
+//! whole, each component in `i32` or `f32` where those hold it and in
+//! `i64` or `f64` where not.
 //!
 //! [`pipeline`]: crate::pipeline
 
@@ -63,8 +67,11 @@ impl<'a> DecodeRequest<'a> {
         Self::default()
     }
 
-    /// Discards `levels` resolution levels: each side is halved that many
-    /// times, rounding up.
+    /// Discards `levels` resolution levels: the image's corners are divided
+    /// by 2^`levels`, rounding up. A decode fails with
+    /// [`Error::InvalidRequest`] where `levels` passes 32 or the levels of a
+    /// tile-component it decodes ([`Codestream::min_levels`] gives the
+    /// fewest any has).
     #[must_use]
     pub fn reduce(mut self, levels: u8) -> Self {
         self.reduce = levels;
@@ -72,7 +79,10 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// Decodes only the components in `range`. Components a colour
-    /// transform joins to them are decoded as well, but not output.
+    /// transform joins to them are decoded as well, but not output. An
+    /// empty range, or one past the image's components, fails with
+    /// [`Error::InvalidRequest`]. Naming components, even every one, turns
+    /// off a JP2 file's palette and channel mapping.
     #[must_use]
     pub fn components(mut self, range: Range<u16>) -> Self {
         self.components = Some(range);
@@ -80,8 +90,11 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// The pixel format for [`Decoder::decode`] and [`Decoder::decode_into`].
-    /// Without one, one to four components give grey, grey and alpha, RGB
-    /// or RGBA, 16 bits a channel where any is deeper than 8.
+    /// Its channels must be as many as the components decoded, or a JP2
+    /// file's channels; samples of other depths are scaled to its depth
+    /// with rounding, signed ones offset to unsigned first. Without one,
+    /// one to four channels give grey, grey and alpha, RGB or RGBA, 16 bits
+    /// per channel where any is deeper than 8.
     #[must_use]
     pub fn format(mut self, format: PixelFormat) -> Self {
         self.format = Some(format);
@@ -89,6 +102,7 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// Writes the last row first, as images bottom-up in memory want.
+    /// Ignored by [`Decoder::decode_planes`].
     #[must_use]
     pub fn flip_rows(mut self, flip: bool) -> Self {
         self.flip_rows = flip;
@@ -105,7 +119,8 @@ impl<'a> DecodeRequest<'a> {
     /// Gives [`Decoder::decode_planes`] floating-point samples, unrounded
     /// and unclamped, rather than integers. The irreversible wavelet then
     /// runs in 32-bit floating point whatever
-    /// [`fixed_point`](Self::fixed_point) says.
+    /// [`fixed_point`](Self::fixed_point) says; components of more than 16
+    /// bits give `f64` samples, their irreversible wavelet in `f64`.
     #[must_use]
     pub fn float_planes(mut self, float: bool) -> Self {
         self.float_planes = float;
@@ -114,7 +129,7 @@ impl<'a> DecodeRequest<'a> {
 
     /// Runs the irreversible (9/7) wavelet in 16-bit fixed point, rather
     /// than 32-bit floating point, for components of up to 8 bits: twice the
-    /// samples a vector instruction. Its samples lie within about a code
+    /// samples per vector instruction. Its samples lie within about a code
     /// value of the floating point's, an error of about 0.12 code values
     /// RMS, which is outside the tightest limits ITU-T T.803 sets for
     /// conformance. Deeper components always use floating point.
@@ -125,7 +140,8 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// A flag that, once raised, ends the decode with [`Error::Cancelled`].
-    /// It is checked between code-blocks and between transform levels.
+    /// It is checked before each tile and each code-block; a decode it ends
+    /// leaves the caller's buffer partly written.
     #[must_use]
     pub fn cancel(mut self, flag: &'a AtomicBool) -> Self {
         self.cancel = Some(flag);
@@ -142,9 +158,13 @@ impl<'a> DecodeRequest<'a> {
 }
 
 /// Decodes codestreams. One serves any number of decodes, one at a time,
-/// and keeps its working memory between them: once it has decoded an image
-/// of a size, decoding another no larger into a caller's buffer allocates
-/// nothing.
+/// and keeps the working memory each needed, never releasing it, so that a
+/// decode needs memory only beyond what an earlier one left. Decoding a
+/// codestream into a caller's buffer again with the same request allocates
+/// nothing where the lines go straight into its pixels (see
+/// [`decode_into`](Self::decode_into)), no tile is decoded whole and
+/// nothing is warned of; a decode that warns allocates its list of
+/// warnings.
 ///
 /// ```
 /// # let bytes = pnj2k::doc_sample();
@@ -223,7 +243,7 @@ enum Path {
     Rev32,
     /// The 9/7 in `f32`.
     Irr32,
-    /// The whole tile-component at once, in `i64` or `f64`.
+    /// The whole tile-component at once, in `i32`, `i64`, `f32` or `f64`.
     Deep,
 }
 
@@ -235,9 +255,9 @@ impl Path {
 
 /// Where a decode's lines go.
 enum Target<'t> {
-    /// Into one plane a component asked for.
+    /// Into one plane per component asked for.
     Planes(&'t mut [Plane]),
-    /// Into interleaved 8-bit pixels, one channel a component asked for:
+    /// Into interleaved 8-bit pixels, one channel per component asked for:
     /// every one unsigned, of 8 bits and the image's size.
     Pixels {
         out: &'t mut [u8],
@@ -323,11 +343,18 @@ impl Decoder {
     /// # Errors
     ///
     /// [`Error::InvalidRequest`] where the request does not fit the
-    /// codestream (components of different sizes, more than four
-    /// components with no format, more levels discarded than a
-    /// tile-component has); [`Error::DataMismatch`] where `data` is not what
-    /// `cs` was parsed from; [`Error::LimitExceeded`]; [`Error::Cancelled`];
-    /// and in strict mode [`Error::Strict`].
+    /// codestream: components not in the image, more levels discarded than
+    /// 32 or than a tile-component decoded has, a format whose channels are
+    /// not as many as the image's, more than four channels with no format,
+    /// or channels of different sizes; and where the system refuses memory
+    /// for the samples. [`Error::DataMismatch`] where `data` is not the data
+    /// parsed or a longer prefix of it; [`Error::LimitExceeded`] where the
+    /// output and the working memory together pass
+    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes);
+    /// [`Error::Unsupported`] for a code-block of more than 62 bit-planes;
+    /// [`Error::Invalid`] for a JP2 component mapping that names a component
+    /// or palette column the file does not have; [`Error::Cancelled`]; and
+    /// in strict mode [`Error::Strict`].
     pub fn decode(
         &mut self,
         cs: &Codestream,
@@ -382,14 +409,24 @@ impl Decoder {
         })
     }
 
-    /// Decodes into a caller's buffer, which must be the image's size.
-    /// Once the decoder has decoded an image no smaller, this allocates
-    /// nothing for 8-bit images whose pixels are their components.
+    /// Decodes into a caller's buffer, whose width and height are the
+    /// image's ([`Codestream::decoded_shape`]). The buffer counts toward
+    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes) as
+    /// the output [`decode`](Self::decode) would allocate.
+    ///
+    /// Where the format is 8-bit and the pixels are the components, each of
+    /// 8 bits, unsigned and not subsampled, with no JP2 palette or channel
+    /// definitions to apply, the lines go straight into the buffer; decoding
+    /// again with the same request then allocates nothing unless a tile is
+    /// decoded whole or the decode warns. Other decodes make planes first,
+    /// and allocate them on every decode.
     ///
     /// # Errors
     ///
     /// As [`decode`](Self::decode), and [`Error::InvalidRequest`] where the
-    /// buffer's size, stride or sample width does not fit.
+    /// buffer's size, stride, length or sample width does not fit, checked
+    /// before anything is decoded. On error the buffer may be partly
+    /// written.
     pub fn decode_into(
         &mut self,
         cs: &Codestream,
@@ -436,8 +473,9 @@ impl Decoder {
         })
     }
 
-    /// Decodes into one plane a component, each at its own size, precision
-    /// and signedness: exact output for any Part 1 image.
+    /// Decodes into one plane per component, each at its own size,
+    /// precision and signedness: exact output for any Part 1 image, unless
+    /// the request asks for [fixed point](DecodeRequest::fixed_point).
     ///
     /// # Errors
     ///
@@ -1073,9 +1111,9 @@ fn decode_component<T: FromCoefficient>(
 /// Reads every tile's packets from `data` into `packets`, every layer and
 /// resolution of every component, carrying on where the read of `old`'s
 /// shorter prefix stopped wherever `old` held the same tile-parts, image
-/// and coding parameters. A longer prefix can resolve a damaged marker
-/// segment's length otherwise, and change those of a main header whose
-/// bytes it shares.
+/// and coding parameters. Checked because a longer prefix can resolve a
+/// damaged segment's length otherwise, changing the coding parameters even
+/// where the main header's bytes are the same.
 pub(crate) fn read_packets(
     cs: &Codestream,
     data: &[u8],

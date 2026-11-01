@@ -1,5 +1,7 @@
-//! End-to-end decodes of codestreams written here: one sample, at depths
-//! that the 32-bit paths cannot hold.
+//! End-to-end decodes of codestreams built here byte by byte: requests
+//! and buffers checked before decoding, memory counted against the
+//! limits, depths and region-of-interest shifts the 32-bit paths cannot
+//! hold, and code-blocks of chosen bytes.
 
 use std::sync::atomic::AtomicBool;
 
@@ -71,8 +73,9 @@ fn segment(out: &mut Vec<u8>, code: u16, body: &[u8]) {
 }
 
 /// A 1x1 image of one component of `precision` bits holding `sample`,
-/// with no decomposition levels, coded losslessly: reversible with no
-/// quantisation, or irreversible with a step of 1.
+/// with no decomposition levels: reversible with no quantisation, which
+/// codes it losslessly, or irreversible with a step of 1, whose index is
+/// reconstructed at the middle of its interval.
 fn one_sample(precision: u8, signed: bool, sample: i64, reversible: bool) -> Vec<u8> {
     let p = u32::from(precision);
     let coefficient = if signed {
@@ -475,7 +478,7 @@ fn a_colour_transform_over_components_in_different_places_is_skipped() {
     // One layer, the colour transform, no levels, reversible.
     segment(&mut b, 0xFF52, &[0, 0, 0, 1, 1, 0, 4, 4, 0, 1]);
     segment(&mut b, 0xFF5C, &[0x40, 9 << 3]);
-    // One empty packet a component.
+    // One empty packet per component.
     b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
     b.extend_from_slice(&(12u32 + 2 + 3).to_be_bytes());
     b.extend_from_slice(&[0, 1, 0xFF, 0x93, 0, 0, 0, 0xFF, 0xD9]);
