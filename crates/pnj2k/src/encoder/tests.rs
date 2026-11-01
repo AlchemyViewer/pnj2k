@@ -154,6 +154,52 @@ fn quality_rises_with_rate_to_the_steps_limit() {
     assert!(last > 49.0, "{last} dB");
 }
 
+#[test]
+fn skipping_passes_leaves_every_layer_as_it_was() {
+    // Small images, which the quality cap ends but skipping must not
+    // touch, and one large enough for the last layer's budget to bound
+    // what is skipped.
+    for (w, h, n, seed) in [
+        (64u32, 64u32, 3u8, 1u32),
+        (64, 64, 4, 2),
+        (128, 128, 3, 3),
+        (96, 48, 1, 4),
+        (512, 512, 3, 5),
+    ] {
+        let mut px = texture(w, h, n, seed);
+        if n == 4 {
+            px[3] = 0;
+        }
+        let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
+        let layers = |skip: bool| {
+            let params = EncodeParams::second_life().pass_skipping(skip);
+            let mut enc = Encoder::new(params);
+            let bytes = enc.encode(&image).unwrap();
+            enc.report()
+                .ends
+                .iter()
+                .map(|&e| {
+                    let prefix = &bytes[..e as usize];
+                    let cs = Codestream::parse(prefix, Mode::Lenient).unwrap();
+                    let req = DecodeRequest::new()
+                        .components(0..u16::from(n.min(4)))
+                        .format(PixelFormat::from_channels(usize::from(n.min(4)), 8).unwrap());
+                    let img = Decoder::new().decode(&cs, prefix, &req).unwrap();
+                    psnr(img.as_u8().unwrap(), &px)
+                })
+                .collect::<Vec<_>>()
+        };
+        let (skipped, every) = (layers(true), layers(false));
+        assert_eq!(skipped.len(), every.len());
+        for (l, (a, b)) in skipped.iter().zip(&every).enumerate() {
+            assert!(
+                (a - b).abs() < 0.1,
+                "{w}x{h}x{n} layer {l}: {a} dB skipping, {b} dB coding every pass"
+            );
+        }
+    }
+}
+
 /// Each layer ends within its size, or, where even its empty packets
 /// overshoot it, takes nothing past them: one byte a packet (one precinct
 /// a resolution), and the end of codestream marker after the last.

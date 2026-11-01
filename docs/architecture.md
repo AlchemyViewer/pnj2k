@@ -202,8 +202,11 @@ eighth of the raw image (and one more with no limit when lossless).
 - **Passes no layer can take** are not coded. The coarse resolutions of
   every component are coded first; a histogram of hull bytes by slope then
   bounds the last layer's threshold from below, and a block stops after a
-  bit-plane whose slope falls an octave below the bound, or below the quality
-  cap's floor.
+  bit-plane whose slope falls an octave below the bound. A plane that
+  removes no error stops nothing, since refinement can add error that the
+  planes below take away again, and the quality cap stops nothing either: a
+  plane's slope over its passes is no guide to the slopes of the passes at
+  the cap.
 - **Allocation** searches each layer's threshold on the hulls' slopes,
   thresholds never rising from layer to layer, so that the codestream up to
   the end of the layer's packets lands on its size with every header

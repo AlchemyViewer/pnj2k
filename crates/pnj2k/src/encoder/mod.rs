@@ -294,21 +294,19 @@ impl Encoder {
         }
         self.layout(img, params, mct);
         let targets = targets(img, params);
-        // The last lossy layer's budget and the quality cap's floor bound
-        // what any layer can take; a lossless encode takes everything. Below
-        // 64 KB the budget is left alone: skipping saves little there, and
-        // the fill after each layer's search may want points far below its
-        // threshold.
+        // The last lossy layer's budget bounds what any layer can take; a
+        // lossless encode takes everything. Below 64 KB the budget is left
+        // alone: skipping saves little there, and the fill after each
+        // layer's search may want points far below its threshold. The
+        // quality cap's floor bounds nothing here: a plane's slope, taken
+        // over its passes, is no guide to the slopes of the passes at the
+        // floor.
         let budget = targets
             .iter()
             .rev()
             .find_map(|t| *t)
-            .filter(|&b| irreversible && b >= MIN_SKIP_BUDGET);
-        let floor = params
-            .quality_cap
-            .filter(|_| irreversible)
-            .map(alloc::visually_lossless);
-        self.code_blocks(w, h, irreversible, budget, floor);
+            .filter(|&b| irreversible && params.skip_passes && b >= MIN_SKIP_BUDGET);
+        self.code_blocks(w, h, irreversible, budget);
         self.set_guard_bits(irreversible);
         let header = write::Header {
             width: img.width,
@@ -460,22 +458,15 @@ impl Encoder {
     /// which hold most of the samples and most of the passes, the hulls of
     /// the rest bound the last layer's threshold from below: the threshold
     /// at which the blocks coded so far would already fill the layer's
-    /// `budget`, which more blocks only raise. With the quality cap's
-    /// `floor`, the higher of the two. A block stops after a bit-plane whose
-    /// slope falls an octave below the bound; an LL block codes every pass.
-    fn code_blocks(
-        &mut self,
-        w: usize,
-        h: usize,
-        irreversible: bool,
-        budget: Option<u32>,
-        floor: Option<u16>,
-    ) {
+    /// `budget`, which more blocks only raise. A block stops after a
+    /// bit-plane whose slope falls an octave below the bound; an LL block
+    /// codes every pass.
+    fn code_blocks(&mut self, w: usize, h: usize, irreversible: bool, budget: Option<u32>) {
         let regions = regions(w, h, self.coded.levels);
         let frac = if irreversible { kernels::FRAC } else { 0 };
         self.forecast.clear();
         self.forecast.resize(FORECAST_BUCKETS, 0);
-        let mut bound = floor.unwrap_or(0);
+        let mut bound = 0;
         let mut since = 0;
         let comps = usize::from(self.coded.comps);
         let order: Vec<usize> = (0..=usize::from(self.coded.levels))

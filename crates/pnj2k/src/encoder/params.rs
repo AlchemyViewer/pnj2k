@@ -70,6 +70,7 @@ pub struct EncodeParams {
     pub(crate) quality_cap: Option<f64>,
     pub(crate) levels: u8,
     pub(crate) chroma_weights: Option<[f64; 5]>,
+    pub(crate) skip_passes: bool,
 }
 
 impl Default for EncodeParams {
@@ -96,6 +97,7 @@ impl EncodeParams {
             quality_cap: Some(DEFAULT_QUALITY_CAP),
             levels: 5,
             chroma_weights: None,
+            skip_passes: true,
         }
     }
 
@@ -187,6 +189,14 @@ impl EncodeParams {
     #[doc(hidden)]
     pub fn chroma_weights(mut self, weights: Option<[f64; 5]>) -> Self {
         self.chroma_weights = weights;
+        self
+    }
+
+    /// Whether passes no layer can take go uncoded, as they do by default,
+    /// for measuring what leaving them out changes.
+    #[doc(hidden)]
+    pub fn pass_skipping(mut self, on: bool) -> Self {
+        self.skip_passes = on;
         self
     }
 }

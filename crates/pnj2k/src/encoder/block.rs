@@ -61,7 +61,10 @@ pub(crate) struct Job<'a> {
     pub(crate) frac: u32,
     /// Where coding may stop: after a bit-plane whose passes remove less
     /// weighted squared error a byte than this, the planes below it, which
-    /// remove less still, are not coded. 0 codes every pass.
+    /// remove less still, are not coded. A plane that removes none says
+    /// nothing of those below it: refinement can add error to coefficients
+    /// that sat at the middle of their interval, and the planes after it
+    /// still remove plenty. 0 codes every pass.
     pub(crate) stop: f64,
     /// The weight of a unit squared error in the band, for `stop`.
     pub(crate) weight: f64,
@@ -230,7 +233,7 @@ impl Block<'_> {
                 // far says, and what it removed.
                 let bytes = out.len() - start;
                 let slope = (gain - plane_gain) * job.weight / (bytes - plane_bytes).max(1) as f64;
-                if k > 0 && slope < job.stop {
+                if k > 0 && slope > 0.0 && slope < job.stop {
                     break;
                 }
                 (plane_gain, plane_bytes) = (gain, bytes);

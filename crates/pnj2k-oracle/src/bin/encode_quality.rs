@@ -18,7 +18,8 @@
 //! Encoders: `pnj2k` (the defaults), `pnj2k-off`, `pnj2k-chroma`,
 //! `pnj2k-d<pixels a degree>`, `pnj2k-plt` (packet lengths), `pnj2k-nocap`
 //! (no quality cap), `pnj2k-cw<w1>/<w2>/...` (chroma weights by level, the
-//! last repeated), and any of those joined with `+plt` or `+nocap`;
+//! last repeated), and any of those joined with `+plt`, `+nocap` or
+//! `+noskip` (every pass coded);
 //! `openjpeg` (no weights), `openjpeg-w` (the viewer's component weights);
 //! `ref`. `--sizes` writes each pnj2k encode's header and packet length
 //! bytes and each layer's end.
@@ -152,6 +153,7 @@ fn pnj2k_params(name: &str) -> Option<EncodeParams> {
         match extra {
             "plt" => p = p.packet_lengths(true),
             "nocap" => p = p.quality_cap(None),
+            "noskip" => p = p.pass_skipping(false),
             "off" => p = p.weighting(Weighting::Off),
             _ => return None,
         }
