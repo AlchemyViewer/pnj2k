@@ -320,3 +320,76 @@ fn partial(cs: &Codestream, reach: &Reach, reduce: u8) -> String {
         None => "; the data is incomplete".to_owned(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn components_parse() {
+        assert_eq!(parse_components("0..3"), Ok(0..3));
+        assert_eq!(parse_components("2"), Ok(2..3));
+        assert!(parse_components("3..3").is_err());
+        assert!(parse_components("a..b").is_err());
+        assert!(parse_components("65535").is_err());
+    }
+
+    #[test]
+    fn samples_scale_with_rounding() {
+        assert_eq!(scale(255, 8, false, 8), 255);
+        assert_eq!(scale(255, 8, false, 16), 65535);
+        assert_eq!(scale(1, 1, false, 8), 255);
+        assert_eq!(scale(-128, 8, true, 8), 0);
+        assert_eq!(scale(127, 8, true, 8), 255);
+        assert_eq!(scale(4095, 12, false, 8), 255);
+        assert_eq!(scale(2048, 12, false, 8), 128);
+        assert_eq!(scale(i64::MAX, 38, false, 16), 65535);
+        assert_eq!(scale(-5, 8, false, 8), 0);
+    }
+
+    #[test]
+    fn numbered_paths_keep_their_extension() {
+        assert_eq!(
+            numbered(Path::new("dir/out.png"), 3),
+            Path::new("dir/out-3.png")
+        );
+        assert_eq!(numbered(Path::new("out"), 0), Path::new("out-0"));
+    }
+
+    /// No damage to a codestream makes the choice of output, or the
+    /// scaling of planes, panic.
+    #[test]
+    fn damaged_codestreams_decode_or_fail() {
+        for channels in [3u8, 5] {
+            let pixels: Vec<u8> = (0..16 * 12 * usize::from(channels))
+                .map(|i| (i * 5 % 253) as u8)
+                .collect();
+            let image = pnj2k::ImageRef::new(&pixels, 16, 12, 16 * usize::from(channels), channels);
+            let params = pnj2k::EncodeParams::second_life().content(pnj2k::Content::Data);
+            let base = pnj2k::Encoder::new(params).encode(&image).unwrap();
+            for i in 0..base.len() {
+                for v in [0x00, 0x01, 0xFF] {
+                    let mut d = base.clone();
+                    d[i] = v;
+                    let Ok(cs) = Codestream::parse(&d, Mode::Lenient) else {
+                        continue;
+                    };
+                    for reduce in [0, 1, 6, 40] {
+                        let req = DecodeRequest::new().reduce(reduce);
+                        if one_image_per_component(&cs, None, reduce) {
+                            if let Ok(planes) = Decoder::new().decode_planes(&cs, &d, &req) {
+                                for plane in planes.planes() {
+                                    let _ = grey(plane, 8);
+                                    let _ = grey(plane, 16);
+                                }
+                            }
+                        } else {
+                            let _ = pixel_shape(&cs, &req);
+                        }
+                        let _ = one_image_per_component(&cs, Some(1..9), reduce);
+                    }
+                }
+            }
+        }
+    }
+}

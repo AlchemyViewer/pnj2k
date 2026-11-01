@@ -91,3 +91,52 @@ pub(crate) fn decode(data: &[u8]) -> Result<Image8, String> {
         format: "PNG",
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eight_bit_images_round_trip() {
+        let pixels: Vec<u8> = (0..48).collect();
+        for channels in 1..=4 {
+            let raster = Raster {
+                width: 4,
+                height: 3,
+                channels,
+                samples: Samples::U8(&pixels[..12 * channels]),
+            };
+            let image = decode(&encode(&raster).unwrap()).unwrap();
+            assert_eq!((image.width, image.height), (4, 3));
+            assert_eq!(usize::from(image.channels), channels);
+            assert_eq!(image.samples, &pixels[..12 * channels]);
+        }
+    }
+
+    #[test]
+    fn sixteen_bit_images_are_refused() {
+        let raster = Raster {
+            width: 1,
+            height: 1,
+            channels: 1,
+            samples: Samples::U16(&[1000]),
+        };
+        let err = decode(&encode(&raster).unwrap()).unwrap_err();
+        assert!(err.contains("16-bit"), "{err}");
+    }
+
+    #[test]
+    fn damaged_files_are_refused() {
+        let raster = Raster {
+            width: 8,
+            height: 8,
+            channels: 3,
+            samples: Samples::U8(&[7; 192]),
+        };
+        let good = encode(&raster).unwrap();
+        for n in 0..good.len() {
+            let _ = decode(&good[..n]);
+        }
+        assert!(decode(b"\x89PNG\r\n\x1a\nnot a png").is_err());
+    }
+}

@@ -1,0 +1,903 @@
+//! Runs the built `pnj2k` binary on images made here, and checks what it
+//! writes, prints and exits with.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// Runs `pnj2k` with `args`.
+fn pnj2k<I, S>(args: I) -> Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    Command::new(env!("CARGO_BIN_EXE_pnj2k"))
+        .args(args)
+        .output()
+        .expect("pnj2k runs")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Asserts that `out` exited with `code`, showing its output where not.
+fn assert_exit(out: &Output, code: i32) {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(out),
+        stderr(out)
+    );
+}
+
+/// A fresh, empty directory for one test.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("the scratch directory is made");
+    dir
+}
+
+/// A smooth image of `channels` interleaved 8-bit channels, with an alpha
+/// (the fourth channel) that varies so that the encoder keeps it.
+fn gradient(width: u32, height: u32, channels: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..channels {
+                let s = match c {
+                    0 => x * 255 / (width - 1),
+                    1 => y * 255 / (height - 1),
+                    2 => (x + y) * 255 / (width + height - 2),
+                    3 => 255 - (x * 128 / width),
+                    _ => (x * 7 + y * 13 + c as u32 * 31) % 256,
+                };
+                v.push(s as u8);
+            }
+        }
+    }
+    v
+}
+
+fn write_png(path: &Path, width: u32, height: u32, channels: usize, samples: &[u8]) {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    encoder.set_color(match channels {
+        1 => png::ColorType::Grayscale,
+        2 => png::ColorType::GrayscaleAlpha,
+        3 => png::ColorType::Rgb,
+        _ => png::ColorType::Rgba,
+    });
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(samples).unwrap();
+    writer.finish().unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A PNG's width, height, channels, bit depth and samples, 16-bit ones
+/// big-endian pairs of bytes.
+fn read_png(path: &Path) -> (u32, u32, usize, u8, Vec<u8>) {
+    let file = std::io::Cursor::new(std::fs::read(path).unwrap());
+    let mut reader = png::Decoder::new(file).read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    buf.truncate(info.buffer_size());
+    let channels = info.color_type.samples();
+    (info.width, info.height, channels, info.bit_depth as u8, buf)
+}
+
+/// Writes a binary PGM or PPM.
+fn write_pnm(path: &Path, width: u32, height: u32, channels: usize, samples: &[u8]) {
+    let magic = if channels == 1 { "P5" } else { "P6" };
+    let mut bytes = format!("{magic}\n{width} {height}\n255\n").into_bytes();
+    bytes.extend_from_slice(samples);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Writes a PAM of any depth.
+fn write_pam(path: &Path, width: u32, height: u32, depth: usize, samples: &[u8]) {
+    let mut bytes =
+        format!("P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH {depth}\nMAXVAL 255\nENDHDR\n")
+            .into_bytes();
+    bytes.extend_from_slice(samples);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Reads a binary PGM, PPM or PAM file of 8-bit samples: width, height,
+/// channels and samples.
+fn read_netpbm(path: &Path) -> (u32, u32, usize, Vec<u8>) {
+    let data = std::fs::read(path).unwrap();
+    let text_end = |lines: usize| {
+        let mut seen = 0;
+        data.iter()
+            .position(|&c| {
+                seen += usize::from(c == b'\n');
+                seen == lines
+            })
+            .unwrap()
+            + 1
+    };
+    let header = String::from_utf8_lossy(&data[..data.len().min(200)]).into_owned();
+    let words: Vec<&str> = header.split_whitespace().collect();
+    match words[0] {
+        "P5" | "P6" => {
+            let start = text_end(3);
+            let channels = if words[0] == "P5" { 1 } else { 3 };
+            assert_eq!(words[3], "255");
+            (
+                words[1].parse().unwrap(),
+                words[2].parse().unwrap(),
+                channels,
+                data[start..].to_vec(),
+            )
+        }
+        "P7" => {
+            let lines: Vec<&str> = header.lines().collect();
+            let end = lines.iter().position(|l| *l == "ENDHDR").unwrap();
+            let value = |key: &str| -> u32 {
+                lines
+                    .iter()
+                    .find_map(|l| l.strip_prefix(key))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap()
+            };
+            assert_eq!(value("MAXVAL"), 255);
+            (
+                value("WIDTH"),
+                value("HEIGHT"),
+                value("DEPTH") as usize,
+                data[text_end(end + 1)..].to_vec(),
+            )
+        }
+        other => panic!("not a Netpbm file: {other}"),
+    }
+}
+
+/// The peak signal-to-noise ratio of `b` against `a`, in decibels.
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mse = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+        .sum::<f64>()
+        / a.len() as f64;
+    10.0 * (255.0f64 * 255.0 / mse.max(1e-12)).log10()
+}
+
+fn path_str(p: &Path) -> &str {
+    p.to_str().expect("a UTF-8 path")
+}
+
+#[test]
+fn a_png_encoded_losslessly_decodes_exactly() {
+    let dir = scratch("png_lossless");
+    let (input, j2c, output) = (dir.join("in.png"), dir.join("a.j2c"), dir.join("out.png"));
+    let pixels = gradient(48, 40, 4);
+    write_png(&input, 48, 40, 4, &pixels);
+
+    let out = pnj2k([
+        "encode",
+        path_str(&input),
+        "-o",
+        path_str(&j2c),
+        "--lossless",
+    ]);
+    assert_exit(&out, 0);
+    let out = pnj2k(["decode", path_str(&j2c), "-o", path_str(&output)]);
+    assert_exit(&out, 0);
+    assert!(stdout(&out).contains("48x40, RGBA, 8 bits per sample"));
+
+    let (w, h, channels, depth, samples) = read_png(&output);
+    assert_eq!((w, h, channels, depth), (48, 40, 4, 8));
+    assert_eq!(samples, pixels);
+}
+
+#[test]
+fn pgm_and_ppm_encoded_losslessly_decode_exactly() {
+    let dir = scratch("pnm_lossless");
+    for (channels, ext) in [(1, "pgm"), (3, "ppm")] {
+        let input = dir.join(format!("in.{ext}"));
+        let j2c = dir.join(format!("{ext}.j2c"));
+        let output = dir.join(format!("out.{ext}"));
+        // Odd sizes, so that every level's halving rounds.
+        let pixels = gradient(37, 29, channels);
+        write_pnm(&input, 37, 29, channels, &pixels);
+
+        let out = pnj2k([
+            "encode",
+            path_str(&input),
+            "-o",
+            path_str(&j2c),
+            "--lossless",
+        ]);
+        assert_exit(&out, 0);
+        let out = pnj2k(["decode", path_str(&j2c), "-o", path_str(&output)]);
+        assert_exit(&out, 0);
+
+        assert_eq!(read_netpbm(&output), (37, 29, channels, pixels));
+    }
+}
+
+#[test]
+fn a_lossy_encode_decodes_within_tolerance() {
+    let dir = scratch("lossy");
+    let (input, j2c, output) = (dir.join("in.ppm"), dir.join("a.j2c"), dir.join("out.pam"));
+    let pixels = gradient(64, 64, 3);
+    write_pnm(&input, 64, 64, 3, &pixels);
+
+    let out = pnj2k(["encode", path_str(&input), "-o", path_str(&j2c)]);
+    assert_exit(&out, 0);
+    let out = pnj2k(["decode", path_str(&j2c), "-o", path_str(&output)]);
+    assert_exit(&out, 0);
+
+    let (w, h, channels, samples) = read_netpbm(&output);
+    assert_eq!((w, h, channels), (64, 64, 3));
+    assert_ne!(samples, pixels, "a lossy encode of this image is not exact");
+    let db = psnr(&pixels, &samples);
+    assert!(db > 40.0, "PSNR {db:.1} dB");
+}
+
+#[test]
+fn info_describes_a_codestream_as_text() {
+    let dir = scratch("info_text");
+    let (input, j2c) = (dir.join("in.ppm"), dir.join("a.j2c"));
+    write_pnm(&input, 64, 48, 3, &gradient(64, 48, 3));
+    let out = pnj2k([
+        "encode",
+        path_str(&input),
+        "-o",
+        path_str(&j2c),
+        "--comment",
+        "made by a test",
+    ]);
+    assert_exit(&out, 0);
+
+    let out = pnj2k(["info", path_str(&j2c)]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    for line in [
+        "  container         raw codestream,",
+        "  image             64x48 at (0, 0)",
+        "  components        3",
+        "    0               8 bits, unsigned, 1x1 sub-sampling, 5 levels",
+        "  tiles             1 of 64x48, in 1 tile-part",
+        "  progression       LRCP",
+        "  code-blocks       64x64, no style flags",
+        "  wavelet           9/7 irreversible",
+        "  colour transform  yes",
+        "  markers           SOC SIZ COD QCD COM SOT SOD EOC",
+        "  comment           \"made by a test\"",
+        "  reach             complete",
+        "    reduce 1        ",
+        "  warnings          none",
+    ] {
+        assert!(text.contains(line), "{line:?} missing from:\n{text}");
+    }
+}
+
+#[test]
+fn info_describes_codestreams_as_json() {
+    let dir = scratch("info_json");
+    let (input, j2c, garbage) = (dir.join("in.pgm"), dir.join("a.j2c"), dir.join("g.bin"));
+    write_pnm(&input, 40, 30, 1, &gradient(40, 30, 1));
+    let out = pnj2k([
+        "encode",
+        path_str(&input),
+        "-o",
+        path_str(&j2c),
+        "--comment",
+        "quote \" and slash \\",
+    ]);
+    assert_exit(&out, 0);
+    std::fs::write(&garbage, b"no JPEG 2000 here").unwrap();
+
+    let out = pnj2k(["info", "--json", "--layer-ends", path_str(&j2c)]);
+    assert_exit(&out, 0);
+    let json = json::parse(&stdout(&out));
+    let files = json.array();
+    assert_eq!(files.len(), 1);
+    let f = &files[0];
+    assert_eq!(f.get("file").str(), path_str(&j2c));
+    assert_eq!(f.get("container").str(), "codestream");
+    assert_eq!(f.get("width").num(), 40.0);
+    assert_eq!(f.get("height").num(), 30.0);
+    assert_eq!(f.get("components").array().len(), 1);
+    assert_eq!(f.get("components").array()[0].get("precision").num(), 8.0);
+    assert_eq!(f.get("progression").str(), "LRCP");
+    assert_eq!(f.get("reversible"), &json::Value::Bool(false));
+    assert_eq!(
+        f.get("comments").array()[0].get("text").str(),
+        "quote \" and slash \\"
+    );
+    assert_eq!(f.get("reach").get("complete"), &json::Value::Bool(true));
+    let layers = f.get("layers").num() as usize;
+    assert_eq!(f.get("layer_ends").array().len(), layers);
+    assert_eq!(f.get("warnings").array().len(), 0);
+
+    // Every file is reported, and a file that fails fails the run.
+    let out = pnj2k(["info", "--json", path_str(&garbage), path_str(&j2c)]);
+    assert_exit(&out, 1);
+    let json = json::parse(&stdout(&out));
+    let files = json.array();
+    assert_eq!(files.len(), 2);
+    assert!(files[0].get("error").str().contains("not a JPEG 2000"));
+    assert_eq!(files[1].get("width").num(), 40.0);
+    assert_eq!(files[1].get("layer_ends"), &json::Value::Null);
+    assert!(stderr(&out).contains("g.bin"));
+}
+
+#[test]
+fn decode_reduce_halves_each_side() {
+    let dir = scratch("reduce");
+    let (input, j2c) = (dir.join("in.ppm"), dir.join("a.j2c"));
+    write_pnm(&input, 37, 29, 3, &gradient(37, 29, 3));
+    assert_exit(
+        &pnj2k(["encode", path_str(&input), "-o", path_str(&j2c)]),
+        0,
+    );
+
+    for (reduce, size) in [("1", (19, 15)), ("2", (10, 8)), ("5", (2, 1))] {
+        let output = dir.join(format!("r{reduce}.ppm"));
+        let out = pnj2k([
+            "decode",
+            path_str(&j2c),
+            "-o",
+            path_str(&output),
+            "--reduce",
+            reduce,
+        ]);
+        assert_exit(&out, 0);
+        let (w, h, channels, _) = read_netpbm(&output);
+        assert_eq!(((w, h), channels), (size, 3));
+    }
+}
+
+#[test]
+fn a_truncated_file_decodes_with_a_warning() {
+    let dir = scratch("truncated");
+    let (input, j2c, cut) = (dir.join("in.ppm"), dir.join("a.j2c"), dir.join("cut.j2c"));
+    write_pnm(&input, 128, 128, 3, &gradient(128, 128, 3));
+    assert_exit(
+        &pnj2k(["encode", path_str(&input), "-o", path_str(&j2c)]),
+        0,
+    );
+    let bytes = std::fs::read(&j2c).unwrap();
+    std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+
+    let output = dir.join("out.png");
+    let out = pnj2k(["decode", path_str(&cut), "-o", path_str(&output)]);
+    assert_exit(&out, 0);
+    assert!(stderr(&out).contains("warning: "), "{}", stderr(&out));
+    assert!(stdout(&out).contains("the data held"), "{}", stdout(&out));
+    let (w, h, channels, _, _) = read_png(&output);
+    assert_eq!((w, h, channels), (128, 128, 3));
+
+    let out = pnj2k(["info", path_str(&cut)]);
+    assert_exit(&out, 0);
+    assert!(stdout(&out).contains("  reach             partial"));
+
+    // Strict mode refuses what lenient mode works around.
+    let out = pnj2k([
+        "decode",
+        "--strict",
+        path_str(&cut),
+        "-o",
+        path_str(&output),
+    ]);
+    assert_exit(&out, 1);
+    assert!(stderr(&out).contains("strict mode"), "{}", stderr(&out));
+}
+
+#[test]
+fn garbage_fails_with_exit_code_1() {
+    let dir = scratch("garbage");
+    let garbage = dir.join("g.j2c");
+    // Bytes from a fixed linear congruential sequence.
+    let mut x = 12345u32;
+    let bytes: Vec<u8> = (0..4096)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (x >> 16) as u8
+        })
+        .collect();
+    std::fs::write(&garbage, &bytes).unwrap();
+
+    let out = pnj2k([
+        "decode",
+        path_str(&garbage),
+        "-o",
+        path_str(&dir.join("o.png")),
+    ]);
+    assert_exit(&out, 1);
+    assert!(stderr(&out).contains("g.j2c: cannot parse: not a JPEG 2000"));
+    assert_exit(&pnj2k(["info", path_str(&garbage)]), 1);
+    let out = pnj2k([
+        "encode",
+        path_str(&garbage),
+        "-o",
+        path_str(&dir.join("o.j2c")),
+    ]);
+    assert_exit(&out, 1);
+    assert!(stderr(&out).contains("cannot read the image"));
+
+    // A codestream whose main header is damaged fails cleanly too.
+    let mut bytes = pnj2k_sample(&dir);
+    // An image of no width.
+    bytes[8..12].fill(0);
+    let damaged = dir.join("damaged.j2c");
+    std::fs::write(&damaged, &bytes).unwrap();
+    let out = pnj2k([
+        "decode",
+        path_str(&damaged),
+        "-o",
+        path_str(&dir.join("d.png")),
+    ]);
+    assert_exit(&out, 1);
+    assert!(stderr(&out).starts_with("error: "), "{}", stderr(&out));
+
+    let missing = dir.join("missing.j2c");
+    let out = pnj2k([
+        "decode",
+        path_str(&missing),
+        "-o",
+        path_str(&dir.join("m.png")),
+    ]);
+    assert_exit(&out, 1);
+    assert!(stderr(&out).contains("cannot read"));
+}
+
+/// A small codestream made by the tool.
+fn pnj2k_sample(dir: &Path) -> Vec<u8> {
+    let (input, j2c) = (dir.join("sample.pgm"), dir.join("sample.j2c"));
+    write_pnm(&input, 16, 16, 1, &gradient(16, 16, 1));
+    assert_exit(
+        &pnj2k(["encode", path_str(&input), "-o", path_str(&j2c)]),
+        0,
+    );
+    std::fs::read(&j2c).unwrap()
+}
+
+#[test]
+fn bad_arguments_fail_with_exit_code_2() {
+    let dir = scratch("usage");
+    let j2c = dir.join("sample.j2c");
+    pnj2k_sample(&dir);
+    let input = dir.join("sample.pgm");
+    let (j, i) = (path_str(&j2c), path_str(&input));
+    let png = path_str(&dir.join("o.png")).to_owned();
+    let png = png.as_str();
+    for args in [
+        &[][..],
+        &["frobnicate"],
+        &["info"],
+        &["decode", j],
+        &["decode", j, "-o", png, "--reduce", "x"],
+        &["decode", j, "-o", png, "--format", "12"],
+        &["decode", j, "-o", png, "--components", "2..1"],
+        &["decode", j, "-o", "o.bmp"],
+        &["decode", j, "-o", "o.ppm"],
+        &["decode", j, "-o", png, "--reduce", "9"],
+        &["decode", j, "-o", png, "--components", "3"],
+        &["encode", i, "-o", "o.j2c", "--rate", "0"],
+        &["encode", i, "-o", "o.j2c", "--weighting", "far"],
+        &["encode", i, "-o", "o.j2c", "--content", "paint"],
+        &[
+            "encode",
+            i,
+            "-o",
+            "o.j2c",
+            "--no-quality-cap",
+            "--quality-cap",
+            "1",
+        ],
+        &["encode", i, "-o", "o.j2c", "--resize", "0x10"],
+        &["encode", i, "-o", "o.jp2"],
+        &["info", j, "--frobnicate"],
+    ] {
+        let out = pnj2k(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        assert!(!stderr(&out).is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn more_than_four_components_decode_one_image_each() {
+    let dir = scratch("five");
+    let (input, j2c) = (dir.join("in.pam"), dir.join("a.j2c"));
+    let pixels = gradient(20, 12, 5);
+    write_pam(&input, 20, 12, 5, &pixels);
+    let out = pnj2k([
+        "encode",
+        path_str(&input),
+        "-o",
+        path_str(&j2c),
+        "--lossless",
+        "--content",
+        "data",
+    ]);
+    assert_exit(&out, 0);
+
+    let out = pnj2k([
+        "decode",
+        path_str(&j2c),
+        "-o",
+        path_str(&dir.join("out.png")),
+    ]);
+    assert_exit(&out, 0);
+    for c in 0..5 {
+        let (w, h, channels, depth, samples) = read_png(&dir.join(format!("out-{c}.png")));
+        assert_eq!((w, h, channels, depth), (20, 12, 1, 8));
+        let want: Vec<u8> = pixels.iter().skip(c).step_by(5).copied().collect();
+        assert_eq!(samples, want, "component {c}");
+    }
+
+    // Four or fewer of them go to one image.
+    let out = pnj2k([
+        "decode",
+        path_str(&j2c),
+        "-o",
+        path_str(&dir.join("two.pam")),
+        "--components",
+        "3..5",
+    ]);
+    assert_exit(&out, 0);
+    let (_, _, channels, samples) = read_netpbm(&dir.join("two.pam"));
+    assert_eq!(channels, 2);
+    let want: Vec<u8> = pixels.chunks(5).flat_map(|p| [p[3], p[4]]).collect();
+    assert_eq!(samples, want);
+}
+
+#[test]
+fn encode_prints_where_each_layer_ends() {
+    let dir = scratch("layers");
+    let (input, j2c) = (dir.join("in.png"), dir.join("a.j2c"));
+    write_png(&input, 128, 96, 3, &gradient(128, 96, 3));
+    let out = pnj2k([
+        "encode",
+        path_str(&input),
+        "-o",
+        path_str(&j2c),
+        "--no-quality-cap",
+    ]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    let bytes = std::fs::read(&j2c).unwrap();
+    assert!(text.contains(&format!("{} bytes, 128x96, 3 components", bytes.len())));
+
+    let ends: Vec<usize> = text
+        .lines()
+        .skip_while(|l| !l.trim_start().starts_with("layer"))
+        .skip(1)
+        .map(|l| l.split_whitespace().nth(1).unwrap().parse().unwrap())
+        .collect();
+    assert!(ends.len() >= 3, "{text}");
+    assert!(ends[0] <= 600, "{text}");
+    assert!(ends.windows(2).all(|w| w[0] < w[1]), "{text}");
+    // The last layer's packets end where the EOC marker begins.
+    assert_eq!(*ends.last().unwrap(), bytes.len() - 2);
+
+    // A prefix ending at a layer's end holds that layer whole, and one a
+    // byte shorter does not.
+    for (k, &end) in ends.iter().enumerate() {
+        for (len, layers) in [(end, k + 1), (end - 1, k)] {
+            let prefix = dir.join(format!("p{len}.j2c"));
+            std::fs::write(&prefix, &bytes[..len]).unwrap();
+            let out = pnj2k(["info", "--json", path_str(&prefix)]);
+            assert_exit(&out, 0);
+            let json = json::parse(&stdout(&out));
+            let held = json.array()[0].get("reach").get("layers").array()[0].num();
+            assert_eq!(held as usize, layers, "a prefix of {len} bytes");
+        }
+    }
+
+    // info finds the same ends.
+    let out = pnj2k(["info", "--json", "--layer-ends", path_str(&j2c)]);
+    let json = json::parse(&stdout(&out));
+    let found: Vec<usize> = json.array()[0]
+        .get("layer_ends")
+        .array()
+        .iter()
+        .map(|v| v.num() as usize)
+        .collect();
+    assert_eq!(found, ends);
+}
+
+#[test]
+fn decode_writes_sixteen_bits_when_asked() {
+    let dir = scratch("sixteen");
+    let (input, j2c, output) = (dir.join("in.pgm"), dir.join("a.j2c"), dir.join("out.png"));
+    let pixels = gradient(24, 16, 1);
+    write_pnm(&input, 24, 16, 1, &pixels);
+    assert_exit(
+        &pnj2k([
+            "encode",
+            path_str(&input),
+            "-o",
+            path_str(&j2c),
+            "--lossless",
+        ]),
+        0,
+    );
+    let out = pnj2k([
+        "decode",
+        path_str(&j2c),
+        "-o",
+        path_str(&output),
+        "--format",
+        "16",
+    ]);
+    assert_exit(&out, 0);
+    let (w, h, channels, depth, samples) = read_png(&output);
+    assert_eq!((w, h, channels, depth), (24, 16, 1, 16));
+    let wide: Vec<u16> = samples
+        .chunks(2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+        .collect();
+    let want: Vec<u16> = pixels.iter().map(|&v| u16::from(v) * 257).collect();
+    assert_eq!(wide, want);
+
+    // 16-bit images are not encoded: the encoder takes 8-bit samples.
+    let out = pnj2k([
+        "encode",
+        path_str(&output),
+        "-o",
+        path_str(&dir.join("b.j2c")),
+    ]);
+    assert_exit(&out, 1);
+    assert!(stderr(&out).contains("16-bit"), "{}", stderr(&out));
+}
+
+#[test]
+fn info_and_decode_read_jp2_files() {
+    let dir = scratch("jp2");
+    let codestream = pnj2k_sample(&dir);
+    let boxed = |kind: &[u8; 4], contents: &[u8]| {
+        let mut b = (contents.len() as u32 + 8).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(contents);
+        b
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&1u16.to_be_bytes());
+    ihdr.extend_from_slice(&[7, 7, 0, 0]);
+    let colr = [1, 0, 0, 0, 0, 0, 17];
+    let mut header = boxed(b"ihdr", &ihdr);
+    header.extend(boxed(b"colr", &colr));
+    let mut file = b"\x00\x00\x00\x0cjP  \r\n\x87\n".to_vec();
+    file.extend(boxed(b"ftyp", b"jp2 \0\0\0\0jp2 "));
+    file.extend(boxed(b"jp2h", &header));
+    file.extend(boxed(b"jp2c", &codestream));
+    let jp2 = dir.join("a.jp2");
+    std::fs::write(&jp2, &file).unwrap();
+
+    let out = pnj2k(["info", path_str(&jp2)]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(text.contains("  container         JP2,"), "{text}");
+    assert!(
+        text.contains("  jp2 header        16x16, 1 component"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    colour          enumerated 17 (greyscale)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  markers           SOC SIZ COD QCD SOT SOD EOC"),
+        "{text}"
+    );
+
+    let out = pnj2k(["info", "--json", path_str(&jp2)]);
+    let json = json::parse(&stdout(&out));
+    let f = &json.array()[0];
+    assert_eq!(f.get("container").str(), "jp2");
+    assert_eq!(
+        f.get("jp2").get("colour").array()[0].get("space").num(),
+        17.0
+    );
+
+    let output = dir.join("out.pgm");
+    assert_exit(
+        &pnj2k(["decode", path_str(&jp2), "-o", path_str(&output)]),
+        0,
+    );
+    let (w, h, channels, _) = read_netpbm(&output);
+    assert_eq!((w, h, channels), (16, 16, 1));
+}
+
+/// Just enough JSON to check `info --json`: it refuses anything malformed.
+mod json {
+    #[derive(Debug, PartialEq)]
+    pub(crate) enum Value {
+        Null,
+        Bool(bool),
+        Number(f64),
+        String(String),
+        Array(Vec<Value>),
+        Object(Vec<(String, Value)>),
+    }
+
+    impl Value {
+        pub(crate) fn get(&self, key: &str) -> &Value {
+            match self {
+                Value::Object(fields) => fields
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v)
+                    .unwrap_or_else(|| panic!("no key {key:?}")),
+                _ => panic!("not an object: {self:?}"),
+            }
+        }
+
+        pub(crate) fn array(&self) -> &[Value] {
+            match self {
+                Value::Array(items) => items,
+                _ => panic!("not an array: {self:?}"),
+            }
+        }
+
+        pub(crate) fn str(&self) -> &str {
+            match self {
+                Value::String(s) => s,
+                _ => panic!("not a string: {self:?}"),
+            }
+        }
+
+        pub(crate) fn num(&self) -> f64 {
+            match self {
+                Value::Number(n) => *n,
+                _ => panic!("not a number: {self:?}"),
+            }
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Value {
+        let mut p = Parser {
+            s: text.as_bytes(),
+            i: 0,
+        };
+        let v = p.value();
+        p.space();
+        assert_eq!(p.i, p.s.len(), "text after the JSON value");
+        v
+    }
+
+    struct Parser<'a> {
+        s: &'a [u8],
+        i: usize,
+    }
+
+    impl Parser<'_> {
+        fn space(&mut self) {
+            while self.s.get(self.i).is_some_and(|c| c.is_ascii_whitespace()) {
+                self.i += 1;
+            }
+        }
+
+        fn eat(&mut self, c: u8) {
+            self.space();
+            assert_eq!(
+                self.s.get(self.i),
+                Some(&c),
+                "expected {:?} at {}",
+                c as char,
+                self.i
+            );
+            self.i += 1;
+        }
+
+        fn peek(&mut self) -> u8 {
+            self.space();
+            *self.s.get(self.i).expect("more JSON")
+        }
+
+        fn value(&mut self) -> Value {
+            match self.peek() {
+                b'{' => {
+                    self.eat(b'{');
+                    let mut fields = Vec::new();
+                    if self.peek() == b'}' {
+                        self.eat(b'}');
+                        return Value::Object(fields);
+                    }
+                    loop {
+                        let key = self.string();
+                        self.eat(b':');
+                        fields.push((key, self.value()));
+                        if self.peek() == b',' {
+                            self.eat(b',');
+                        } else {
+                            self.eat(b'}');
+                            return Value::Object(fields);
+                        }
+                    }
+                }
+                b'[' => {
+                    self.eat(b'[');
+                    let mut items = Vec::new();
+                    if self.peek() == b']' {
+                        self.eat(b']');
+                        return Value::Array(items);
+                    }
+                    loop {
+                        items.push(self.value());
+                        if self.peek() == b',' {
+                            self.eat(b',');
+                        } else {
+                            self.eat(b']');
+                            return Value::Array(items);
+                        }
+                    }
+                }
+                b'"' => Value::String(self.string()),
+                b't' => self.word("true", Value::Bool(true)),
+                b'f' => self.word("false", Value::Bool(false)),
+                b'n' => self.word("null", Value::Null),
+                _ => {
+                    let start = self.i;
+                    while self
+                        .s
+                        .get(self.i)
+                        .is_some_and(|c| c.is_ascii_digit() || b"-+.eE".contains(c))
+                    {
+                        self.i += 1;
+                    }
+                    let text = std::str::from_utf8(&self.s[start..self.i]).unwrap();
+                    Value::Number(text.parse().expect("a number"))
+                }
+            }
+        }
+
+        fn word(&mut self, w: &str, v: Value) -> Value {
+            assert!(self.s[self.i..].starts_with(w.as_bytes()), "expected {w}");
+            self.i += w.len();
+            v
+        }
+
+        fn string(&mut self) -> String {
+            self.eat(b'"');
+            let mut out = Vec::new();
+            loop {
+                let c = *self.s.get(self.i).expect("an unterminated string");
+                self.i += 1;
+                match c {
+                    b'"' => return String::from_utf8(out).expect("UTF-8"),
+                    b'\\' => {
+                        let e = self.s[self.i];
+                        self.i += 1;
+                        match e {
+                            b'"' | b'\\' | b'/' => out.push(e),
+                            b'n' => out.push(b'\n'),
+                            b'r' => out.push(b'\r'),
+                            b't' => out.push(b'\t'),
+                            b'b' => out.push(8),
+                            b'f' => out.push(12),
+                            b'u' => {
+                                let hex = std::str::from_utf8(&self.s[self.i..self.i + 4]).unwrap();
+                                let c = char::from_u32(u32::from_str_radix(hex, 16).unwrap())
+                                    .expect("a scalar value");
+                                self.i += 4;
+                                out.extend_from_slice(c.to_string().as_bytes());
+                            }
+                            _ => panic!("a bad escape"),
+                        }
+                    }
+                    c if c < 0x20 => panic!("a control character in a string"),
+                    c => out.push(c),
+                }
+            }
+        }
+    }
+}

@@ -1,12 +1,252 @@
 # pnj2k-cli
 
-`pnj2k`, the command-line tool for the [pnj2k] JPEG 2000 codec.
-
-**Status:** early development. The tool has no commands yet.
+`pnj2k`, the command-line tool for the [pnj2k] JPEG 2000 codec. It
+describes JPEG 2000 codestreams and JP2 files, decodes them to PNG or
+Netpbm images, and encodes PNG or Netpbm images as codestreams in Second
+Life's upload profile.
 
 ## Installing
 
+From the repository:
+
     cargo install --path crates/pnj2k-cli
+
+## Commands
+
+### `pnj2k info <file>...`
+
+Describes each file in turn: the container, the image size and offset, the
+profile, each component's precision, signedness, sub-sampling and
+decomposition levels, the tiles and tile-parts, the layers, the
+progression order, the code-block size and style, the precincts, the
+wavelet, the colour transform, the quantisation, whether packets carry SOP
+and EPH markers, the markers the main and tile-part headers hold, the
+comments, a JP2 file's header (colour specifications, palette, component
+mapping, channel definitions), and what the data holds: for each number of
+discarded resolution levels, the quality layers whose packets are wholly
+present. A file cut short is described as far as its data goes.
+
+    $ pnj2k info texture.j2c
+    texture.j2c
+      container         raw codestream, 24573 bytes, parsed in lenient mode
+      image             256x256 at (0, 0)
+      profile           0 (Part 1, no restrictions)
+      components        3
+        0               8 bits, unsigned, 1x1 sub-sampling, 5 levels
+        1               8 bits, unsigned, 1x1 sub-sampling, 5 levels
+        2               8 bits, unsigned, 1x1 sub-sampling, 5 levels
+      tiles             1 of 256x256, in 1 tile-part
+      levels            5, and at least 5 in every tile-component
+      layers            4
+      progression       LRCP
+      code-blocks       64x64, no style flags
+      precincts         maximal
+      wavelet           9/7 irreversible
+      colour transform  yes
+      quantisation      scalar expounded, 1 guard bit
+      packet markers    SOP no, EPH no
+      markers           SOC SIZ COD QCD COM SOT SOD EOC
+      comment           "uploaded"
+      reach             complete
+        reduce 0        4 layers, 256x256
+        reduce 1        4 layers, 128x128
+        reduce 2        4 layers, 64x64
+        reduce 3        4 layers, 32x32
+        reduce 4        4 layers, 16x16
+        reduce 5        4 layers, 8x8
+      warnings          none
+
+Options:
+
+- `--strict` parses in strict mode: a departure from the standard that
+  lenient mode works around and reports as a warning fails the file
+  instead.
+- `--json` prints JSON instead of text (below).
+- `--layer-ends` also finds where each quality layer ends: the length of
+  the shortest prefix that holds the layer whole at full size. Each layer
+  takes a binary search over the file's length, parsing the prefix and
+  reading its packet headers at each step, so this is slow on large files.
+
+Warnings are those the parse reports, about the headers and the
+tile-parts. Damage inside packets shows only when the file is decoded,
+except that `--strict` fails a file whose packet headers are damaged.
+
+The code-block style flags are named `bypass` (selective arithmetic coding
+bypass), `reset` (context reset on each pass), `termall` (termination on
+each pass), `vcausal` (vertically causal context), `pterm` (predictable
+termination), `segmark` (segmentation symbols) and `ht` (HTJ2K). The
+code-block style, the precincts, the quantisation and each component's
+levels are the main header's; tile-part headers may change them, and the
+`levels` line gives the fewest levels any tile-component has.
+
+### `pnj2k decode <input> -o <output>`
+
+Decodes a codestream or JP2 file to the image format the output's
+extension names. Warnings go to standard error, and a line saying what was
+written goes to standard output.
+
+    $ pnj2k decode texture.j2c -o small.png --reduce 2
+    wrote small.png: 64x64, RGB, 8 bits per sample
+
+Options:
+
+- `--reduce N` discards N resolution levels: each side is halved N times,
+  rounding up.
+- `--layers N` decodes at most N quality layers.
+- `--components A..B` decodes components A to B, B excluded, so `0..3` is
+  components 0, 1 and 2; `--components A` decodes component A alone.
+- `--format 8` or `--format 16` sets the bits per sample of the output. By
+  default it is 16 where a component has more than 8 bits, and 8
+  otherwise. Samples are scaled to it with rounding, and signed samples
+  offset by half their range.
+- `--strict` decodes in strict mode.
+- `--fixed-point` runs the irreversible (9/7) wavelet in 16-bit fixed point
+  for components of up to 8 bits: faster, and within about a code value of
+  floating point.
+
+A file cut short decodes to what its whole packets give, with a warning,
+and the line on standard output says how many layers the data held at the
+size decoded.
+
+For a JP2 file with a palette or channel definitions, and no
+`--components`, the image is the file's channels: palette indices looked
+up, colour channels in the order the channel definitions give, opacity
+after them.
+
+Where the components decoded are more than four, or differ in size (as
+sub-sampled chroma does), they cannot be one image of interleaved pixels,
+so each is written as a grey image of its own, numbered by component:
+`-o out.png` writes `out-0.png`, `out-1.png` and on. These are the
+codestream's components as they are, with no JP2 palette or channel
+definitions applied.
+
+### `pnj2k encode <input> -o <output>`
+
+Encodes a PNG, PGM, PPM or PAM image as a raw codestream in Second Life's
+upload profile: one tile, LRCP, 64x64 code-blocks, five decomposition
+levels, the irreversible colour transform, and quality layers of 600 and
+2000 bytes, then four times larger up to an eighth of the raw image. It
+prints what it read, what it wrote, and where each layer ends, found by
+parsing the codestream written: `end` is the length of the shortest prefix
+that holds the layer whole, and `bytes` the layer's share of it. The EOC
+marker's two bytes follow the last layer.
+
+    $ pnj2k encode texture.png -o texture.j2c --comment "uploaded"
+    read texture.png: 256x256, PNG, 3 channels
+    wrote texture.j2c: 24573 bytes, 256x256, 3 components, 9/7 wavelet, colour transform
+      layer    end  bytes
+      1        600    600
+      2       1999   1399
+      3       7999   6000
+      4      24571  16572
+
+Options:
+
+- `--lossless` codes losslessly: the 5/3 wavelet, the reversible colour
+  transform, and a last layer that holds every pass.
+- `--rate F` sets the last lossy layer's size as a fraction of the raw
+  image's bytes, above 0 and at most 1. Second Life's is 0.125.
+- `--content colour|data|normal` says what the image holds. `data` (masks,
+  packed channels) is coded with no colour transform and every component
+  weighted the same; `normal` (a normal map) is coded as data, resized
+  with its vectors renormalised, and with `--lossless` coded with whichever
+  of the reversible colour transform on or off gives the smaller file.
+  `color` is taken for `colour`.
+- `--weighting near|chroma|off|distance=N` sets how the error of each
+  subband is weighted when the encoder decides what each layer holds:
+  `near`, the default, weights by contrast sensitivity for texels seen
+  close up; `chroma` weights chroma down; `off` weights nothing;
+  `distance=N` weights by contrast sensitivity at N texels per degree of
+  view.
+- `--quality-cap MSE` stops adding passes once the mean squared error per
+  sample, in 8-bit code values, falls to MSE; `--no-quality-cap` fills
+  every layer to its size. By default the encoder stops where differences
+  stop being visible. Lossless encodes take every pass whatever the cap.
+- `--resize WxH` resizes the image before coding: colour averaged in linear
+  light, normal maps renormalised, data averaged as it is.
+- `--comment TEXT` carries TEXT in a comment marker segment.
+- `--fill-transparent` fills the colour of fully transparent pixels
+  smoothly from their neighbours before coding, which saves bytes and stops
+  halos where the texture is filtered, but changes pixels an opaque use of
+  the texture would show.
+- `--packet-lengths` writes every packet's length in the tile-part header
+  (PLT).
+
+The alpha channel of a grey-and-alpha or RGBA image is dropped where it is
+opaque everywhere, leaving one or three components.
+
+## Image formats
+
+`decode` writes, by the output's extension:
+
+| Extension | Format         | Channels per pixel                |
+|-----------|----------------|-----------------------------------|
+| `.png`    | PNG            | 1 to 4: grey, grey and alpha, RGB, RGBA |
+| `.pgm`    | binary PGM (P5) | 1                                |
+| `.ppm`    | binary PPM (P6) | 3                                |
+| `.pnm`    | PGM or PPM     | 1 or 3                            |
+| `.pam`    | PAM (P7)       | any                               |
+
+each at 8 or 16 bits per sample; Netpbm files hold 16-bit samples
+big-endian, with a maximum of 65535. Any other extension, or a format that
+cannot hold the image's channels, is a usage error.
+
+`encode` reads PNG, binary PGM (P5), binary PPM (P6) and PAM (P7) files of
+up to 8 bits per sample, telling them apart by their first bytes. PNG
+palettes are looked up and transparency chunks become alpha; Netpbm
+samples whose maximum is below 255 are scaled to 255. A PAM file may have 1
+to 16 channels. The encoder takes 8-bit samples only, so 16-bit images are
+refused. `encode` writes raw codestreams, and refuses an output named
+`.jp2`, `.jpx`, `.jpf` or `.jph`.
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0    | Success. |
+| 1    | A file could not be read, parsed, decoded, encoded or written. `info` exits 1 if any file failed, after describing the rest. |
+| 2    | A usage error: arguments that are missing or malformed, an output extension the tool does not write, or a request the image cannot meet, such as components it does not have, more levels discarded than it has, or an output format that cannot hold its channels. |
+
+Errors go to standard error as `error: <file>: <what failed>: <why>`, and
+warnings as `warning: <file>: <warning>`.
+
+## JSON output
+
+`pnj2k info --json` prints one JSON array holding an object per file, in
+the order given. A file that failed is `{"file": ..., "error": ...}`, the
+error the message printed to standard error. Otherwise the object has
+these members, in this order:
+
+| Member | Type | Meaning |
+|--------|------|---------|
+| `file` | string | The path as given. |
+| `container` | string | `"codestream"` or `"jp2"`. |
+| `bytes` | number | The file's length. |
+| `mode` | string | `"lenient"` or `"strict"`. |
+| `width`, `height` | number | The image size. |
+| `x_offset`, `y_offset` | number | The image's offset on the reference grid. |
+| `profile` | number | The capabilities field (Rsiz). |
+| `components` | array | Per component: `precision` (bits), `signed`, `dx` and `dy` (sub-sampling), and `levels` (the main header's decomposition levels, or `null` where its coding style could not be read). |
+| `tiles` | object | `count`, nominal `width` and `height`, and `parts`, the tile-parts found. |
+| `levels` | number | The main header's decomposition levels. |
+| `min_levels` | number | The fewest levels any tile-component has: the most a decode can discard. |
+| `layers` | number | Quality layers. |
+| `progression` | string | `"LRCP"`, `"RLCP"`, `"RPCL"`, `"PCRL"` or `"CPRL"`. |
+| `code_block` | object | Nominal `width` and `height`, and `style`, an array of the flag names above. |
+| `precincts` | array or null | Per resolution, lowest first, the precinct `[width, height]`; `null` where precincts are maximal. |
+| `reversible` | boolean | Whether the wavelet is the reversible 5/3. |
+| `colour_transform` | boolean | Whether the first three components go through a colour transform. |
+| `quantisation` | object or null | `style` (`"none"`, `"derived"` or `"expounded"`) and `guard_bits`. |
+| `sop`, `eph` | boolean | Whether packets carry SOP markers before them and EPH markers after their headers. |
+| `markers` | array | Per marker the headers hold, in the order each first appears: `name` (such as `"SIZ"`, or `"0xFF59"` for one without a name here) and `count`. |
+| `comments` | array | Per comment: `registration` (0 binary, 1 text), `length` in bytes, and `text`, or `null` where it is not text. |
+| `jp2` | object or null | A JP2 file's header: `width`, `height` and `components` from the image header; `colour`, per colour specification `{"kind": "enumerated", "space": N}` (16 sRGB, 17 greyscale, 18 sYCC) or `{"kind": "icc", "length": N}`; `palette`, `null` or `entries` and `columns` (per column `precision` and `signed`); `mapping`, per channel `component` and `palette_column` (or `null`); `channels`, per channel definition `channel`, `kind` (0 colour, 1 opacity, 2 premultiplied opacity, 65535 unspecified) and `association`. |
+| `reach` | object | `complete`, whether every packet was wholly present, and `layers`, per number of discarded levels from 0, the layers wholly present. |
+| `layer_ends` | array or null | With `--layer-ends`, per layer the data holds whole, the shortest prefix that holds it; otherwise `null`. |
+| `warnings` | array | The parse's warnings, as text. |
+
+Later versions may add members; the members here keep their names and
+meanings.
 
 ## Licence
 

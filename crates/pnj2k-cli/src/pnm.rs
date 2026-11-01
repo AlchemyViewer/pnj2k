@@ -206,3 +206,49 @@ fn number(data: &[u8], pos: usize) -> Result<(u32, usize), String> {
         .map_err(|_| format!("a header number too large: {text}"))?;
     Ok((value, pos + digits))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pgm_and_pam_round_trip() {
+        let pixels: Vec<u8> = (0..24).collect();
+        for channels in [1, 2, 3, 4] {
+            let raster = Raster {
+                width: 3,
+                height: 2,
+                channels,
+                samples: Samples::U8(&pixels[..6 * channels]),
+            };
+            for pam in [false, true] {
+                let image = decode(&encode(&raster, pam)).unwrap();
+                assert_eq!((image.width, image.height), (3, 2));
+                assert_eq!(usize::from(image.channels), channels);
+                assert_eq!(image.samples, &pixels[..6 * channels]);
+            }
+        }
+    }
+
+    #[test]
+    fn comments_and_small_maxima_are_read() {
+        let mut data = b"P5 # a comment\n2 # width\n1\n15\n".to_vec();
+        data.extend_from_slice(&[0, 15]);
+        let image = decode(&data).unwrap();
+        assert_eq!(image.samples, [0, 255]);
+    }
+
+    #[test]
+    fn bad_headers_are_refused() {
+        for data in [
+            &b"P5\n"[..],
+            b"P6\n2 2\n255\n\0\0",
+            b"P5\n99999999999 1\n255\n",
+            b"P5\n1 1\n65535\n\0\0",
+            b"P7\nWIDTH 1\nENDHDR\n",
+            b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 17\nMAXVAL 255\nENDHDR\n",
+        ] {
+            assert!(decode(data).is_err(), "{data:?}");
+        }
+    }
+}

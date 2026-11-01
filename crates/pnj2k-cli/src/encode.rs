@@ -254,3 +254,29 @@ fn summary(args: &EncodeArgs, image: &Image8, bytes: &[u8]) -> Result<String, Fa
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_parse() {
+        assert_eq!(parse_size("512x256"), Ok((512, 256)));
+        assert!(parse_size("0x1").is_err());
+        assert!(parse_size("40000x1").is_err());
+        assert!(parse_size("512").is_err());
+        assert_eq!(parse_rate("0.5"), Ok(0.5));
+        for bad in ["0", "-1", "1.5", "NaN", "inf"] {
+            assert!(parse_rate(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_weighting("near"), Ok(Weighting::NEAR));
+        assert_eq!(
+            parse_weighting("distance=30"),
+            Ok(Weighting::Distance(30.0))
+        );
+        assert!(parse_weighting("distance=-1").is_err());
+        assert!(parse_weighting("far").is_err());
+        assert!(parse_quality_cap("NaN").is_err());
+        assert!(parse_comment(&"x".repeat(MAX_COMMENT + 1)).is_err());
+    }
+}

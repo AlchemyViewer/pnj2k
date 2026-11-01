@@ -675,3 +675,60 @@ fn json_jp2(h: &Jp2Header) -> Value {
         ("channels", Value::Array(channels)),
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small codestream with a comment and packet lengths.
+    fn sample() -> Vec<u8> {
+        let pixels: Vec<u8> = (0..24 * 20 * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let image = pnj2k::ImageRef::new(&pixels, 24, 20, 24 * 4, 4);
+        let params = pnj2k::EncodeParams::second_life()
+            .comment("sample")
+            .packet_lengths(true);
+        pnj2k::Encoder::new(params).encode(&image).unwrap()
+    }
+
+    /// Describes `data` both ways, in both modes, where it parses.
+    fn describe(data: &[u8], want_ends: bool) {
+        for mode in [Mode::Lenient, Mode::Strict] {
+            let facts = facts(data, mode, want_ends);
+            if let Ok(f) = &facts {
+                let _ = text(Path::new("x"), f);
+            }
+            let _ = json(Path::new("x"), &facts).to_pretty();
+        }
+    }
+
+    /// No damage to a codestream makes `info` panic.
+    #[test]
+    fn damaged_codestreams_are_described_or_refused() {
+        let base = sample();
+        for n in 0..=base.len() {
+            describe(&base[..n], true);
+        }
+        for i in 0..base.len() {
+            for v in [0x00, 0x01, 0x90, 0xFF] {
+                let mut d = base.clone();
+                d[i] = v;
+                describe(&d, false);
+            }
+        }
+    }
+
+    #[test]
+    fn the_sample_is_described() {
+        let f = facts(&sample(), Mode::Strict, true).unwrap();
+        let t = text(Path::new("s.j2c"), &f);
+        assert!(
+            t.contains("  markers           SOC SIZ COD QCD COM SOT PLT SOD EOC\n"),
+            "{t}"
+        );
+        assert!(t.contains("  comment           \"sample\"\n"), "{t}");
+        assert_eq!(
+            f.layer_ends.map(|e| e.len()),
+            Some(usize::from(f.info.layers))
+        );
+    }
+}

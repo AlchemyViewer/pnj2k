@@ -162,3 +162,28 @@ impl<T: Into<Value>> From<Vec<T>> for Value {
         Value::Array(v.into_iter().map(Into::into).collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Value;
+
+    #[test]
+    fn strings_are_escaped() {
+        let v = Value::from("a\"b\\c\nd\u{1}");
+        assert_eq!(v.to_pretty(), "\"a\\\"b\\\\c\\nd\\u0001\"\n");
+    }
+
+    #[test]
+    fn objects_and_arrays_are_indented() {
+        let v = Value::Object(vec![
+            ("a", Value::from(vec![1u32, 2])),
+            (
+                "b",
+                Value::Array(vec![Value::Object(vec![("c", Value::Null)])]),
+            ),
+            ("d", Value::Array(Vec::new())),
+        ]);
+        let want = "{\n  \"a\": [1, 2],\n  \"b\": [\n    {\n      \"c\": null\n    }\n  ],\n  \"d\": []\n}\n";
+        assert_eq!(v.to_pretty(), want);
+    }
+}

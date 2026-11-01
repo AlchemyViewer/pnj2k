@@ -344,3 +344,36 @@ fn u64_at(d: &[u8], pos: usize) -> Option<u64> {
     a.copy_from_slice(b);
     Some(u64::from_be_bytes(a))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No input makes the walk panic: every prefix of a codestream with a
+    /// tile-part, and every byte of it changed.
+    #[test]
+    fn the_walk_survives_any_damage() {
+        let base = pnj2k::doc_sample();
+        for n in 0..=base.len() {
+            let _ = scan(&base[..n], 1);
+        }
+        for i in 0..base.len() {
+            for v in [0x00, 0x01, 0x7F, 0xFF] {
+                let mut d = base.clone();
+                d[i] = v;
+                let _ = scan(&d, 1);
+                let _ = scan(&d, 300);
+            }
+        }
+    }
+
+    #[test]
+    fn the_sample_holds_its_markers() {
+        let s = scan(&pnj2k::doc_sample(), 1);
+        let names: Vec<String> = s.markers.iter().map(|&(m, _)| marker_name(m)).collect();
+        assert_eq!(names, ["SOC", "SIZ", "COD", "QCD", "SOT", "SOD", "EOC"]);
+        assert_eq!(s.tile_parts, 1);
+        assert_eq!(s.cod.map(|c| c.levels), Some(1));
+        assert_eq!(s.component_styles[0].as_ref().map(|c| c.levels), Some(1));
+    }
+}
