@@ -282,6 +282,9 @@ impl<'s> Order<'s> {
             for r in res.clone().filter(|&r| r <= tc.levels) {
                 let ri = tc.res + u32::from(r);
                 let rr = t.resolutions[ri as usize];
+                // An empty resolution has no precincts to start, and one
+                // whose precincts have all reached the volume's layers has
+                // no packet to give.
                 if rr.pw == 0 || rr.ph == 0 || low[ri as usize] >= v.layers {
                     continue;
                 }

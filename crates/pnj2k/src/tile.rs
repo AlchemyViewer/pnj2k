@@ -1,6 +1,6 @@
-//! A tile's coding parameters, resolved per component, and its geometry:
-//! tile-components, resolutions, subbands, precincts and code-blocks
-//! (T.800 Annex B).
+//! A tile's coding parameters (T.800 A.6), resolved per component, and its
+//! geometry (T.800 Annex B): tile-components, resolutions, subbands,
+//! precincts and code-blocks.
 //!
 //! The geometry lives in flat arrays, each item naming where its children
 //! start in the next, so that a decoder keeps one [`Tile`] and lays each
@@ -12,18 +12,28 @@ use crate::codestream::{Codestream, CodingStyle, CompList, Poc, Progression, Qua
 use crate::tier2::TagTrees;
 use crate::{Error, limits};
 
-/// A tile's coding parameters, with the precedence of T.800 A.6.1: a
-/// tile-part header's COC over its COD over the main header's COC over its
-/// COD, and the same for QCC, QCD and RGN. The parse works them out
-/// (`codestream::params`).
+/// A tile's coding parameters, each from the marker segment that takes
+/// precedence: a tile-part header's COC over its COD over the main
+/// header's COC over its COD (A.6.1, A.6.2), the same for QCC and QCD
+/// (A.6.4, A.6.5), a tile-part header's RGN over the main header's
+/// (A.6.3), and its POC over the main header's (A.6.6). The parse works
+/// them out (`codestream::params`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TileParams {
+    /// The progression order where no POC gives one.
     pub(crate) progression: Progression,
+    /// Quality layers.
     pub(crate) layers: u16,
+    /// Whether the colour transform joins the first three components.
     pub(crate) mct: bool,
+    /// Whether SOP marker segments may begin packets.
     pub(crate) sop: bool,
+    /// Whether an EPH marker ends every packet header.
     pub(crate) eph: bool,
+    /// The progression volumes, in order; none where the progression order
+    /// holds throughout.
     pub(crate) pocs: Arc<[Poc]>,
+    /// Each component's parameters.
     pub(crate) comps: CompList,
 }
 
@@ -32,6 +42,7 @@ pub(crate) struct TileParams {
 pub(crate) struct CompParams {
     pub(crate) style: CodingStyle,
     pub(crate) quant: Arc<Quant>,
+    /// The ROI maxshift (T.800 Annex H), 0 for none.
     pub(crate) roi_shift: u8,
 }
 
@@ -84,18 +95,25 @@ pub(crate) struct Tile {
     pub(crate) broken: Vec<u64>,
 }
 
+/// A tile-component: one component's part of the tile.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TileComp {
+    /// Its decomposition levels, NL.
     pub(crate) levels: u8,
+    /// Its component's sample separation on the reference grid, XRsiz and
+    /// YRsiz.
     pub(crate) dx: u32,
     pub(crate) dy: u32,
     /// Its first resolution in [`Tile::resolutions`]; it has `levels + 1`.
     pub(crate) res: u32,
 }
 
+/// A resolution of a tile-component (T.800 B.5, B.6).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Res {
+    /// Its area on its own grid, NL - r levels below the tile-component.
     pub(crate) rect: Rect,
+    /// Its precincts' size exponents, PPx and PPy.
     pub(crate) ppx: u8,
     pub(crate) ppy: u8,
     /// Precincts across and down.
@@ -109,9 +127,11 @@ pub(crate) struct Res {
     pub(crate) precincts: u32,
 }
 
+/// A subband of a resolution (T.800 B.5), and its code-block grid (B.7).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Band {
     pub(crate) orient: Orient,
+    /// Its area on its own grid.
     pub(crate) rect: Rect,
     /// Code-block size exponents, after the precinct's limit.
     pub(crate) xcb: u8,
@@ -129,14 +149,17 @@ pub(crate) struct Band {
     pub(crate) blocks: u32,
 }
 
+/// A precinct (T.800 B.6): its subbands' code-blocks, and how far its
+/// packets have been read.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Precinct {
     /// Its first entry in [`Tile::precinct_bands`], one for each of its
     /// resolution's subbands.
     pub(crate) bands: u32,
-    /// Layers whose packets have been read whole.
+    /// Layers, from the first, whose packet was read whole.
     pub(crate) complete: u16,
-    /// Layers whose packets the progression has reached.
+    /// Layers, from the first, whose packet the walk has reached and will
+    /// not give again.
     pub(crate) visited: u16,
 }
 
@@ -148,6 +171,8 @@ pub(crate) struct PrecinctBand {
     pub(crate) by0: u32,
     pub(crate) bx1: u32,
     pub(crate) by1: u32,
+    /// Its tag trees (T.800 B.10.2) in [`Tile::tags`]: each code-block's
+    /// first layer, and its zero bit-planes.
     pub(crate) inclusion: u32,
     pub(crate) zero_planes: u32,
 }
@@ -157,17 +182,28 @@ pub(crate) const NONE: u32 = u32::MAX;
 
 /// A code-block: its area in its subband, its Tier-2 state and the
 /// contributions packets have given it.
+///
+/// While it is open and its resolution kept, `passes` equals `signalled`
+/// between packets: every pass a header gives it, its contributions hold,
+/// so that the codeword segments its headers count from `signalled` begin
+/// where its contributions do.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CodeBlock {
     pub(crate) rect: Rect,
+    /// Whether a packet has included it.
     pub(crate) included: bool,
+    /// Its length bits, Lblock (T.800 B.10.7.1).
     pub(crate) lblock: u8,
+    /// Its missing most significant bit-planes (T.800 B.10.5), from the
+    /// packet that first included it.
     pub(crate) zero_planes: u8,
-    /// Whether a contribution was missing, so that no later one counts.
+    /// Whether it takes no further contribution: one was missing, or came
+    /// from a layer not kept, or it holds every pass its bit-planes allow.
     pub(crate) closed: bool,
     /// Coding passes its packet headers have given it.
     pub(crate) signalled: u32,
-    /// Coding passes whose data is present.
+    /// Coding passes its contributions hold (0 where its resolution is not
+    /// kept).
     pub(crate) passes: u32,
     /// Passes in its last codeword segment.
     pub(crate) segment_passes: u32,
@@ -196,8 +232,10 @@ impl Default for CodeBlock {
 /// Coding passes a packet gives a code-block and the bytes that hold them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Contribution {
+    /// Where its bytes start in the data, and how many there are.
     pub(crate) start: usize,
     pub(crate) len: u32,
+    /// The coding passes they hold.
     pub(crate) passes: u16,
     /// The quality layer whose packet gave it.
     pub(crate) layer: u16,
@@ -223,6 +261,7 @@ fn ceil_div_pow2(v: u64, e: u32) -> u64 {
     }
 }
 
+/// `r` `e` levels down (T.800 B.5): each edge `ceil(v / 2^e)`.
 pub(crate) fn rect_at_level(r: Rect, e: u32) -> Rect {
     Rect {
         x0: ceil_div_pow2(r.x0.into(), e) as u32,

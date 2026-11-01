@@ -187,14 +187,24 @@ pub enum Warning {
         /// Where the tile-part's SOT marker starts.
         offset: usize,
     },
-    /// A packet header holds values that cannot be right. The rest of its
-    /// tile-part is not read.
+    /// A packet is damaged: its header holds values that cannot be right or
+    /// runs into a marker, ends where its tile-part is whole, or gives
+    /// bodies that run past a whole tile-part. A header PPM holds is
+    /// damaged where the PPM headers end inside it, and one PPT holds
+    /// where the PPT headers end inside it once the codestream is whole.
+    /// The tile's later packets are not read, from its tile-part or any
+    /// later one, unless SOP marker segments may mark them and PPT does not
+    /// hold their headers: reading then takes up again at the first SOP
+    /// marker segment of a later tile-part, for the packets of precincts
+    /// that lost none before.
     BadPacketHeader {
         /// The tile.
         tile: u32,
     },
     /// An EPH marker the coding style promises is missing after a packet
-    /// header.
+    /// header, and the packet is read on without it. Where the data, or
+    /// the PPT headers of a codestream the data cuts short, end where the
+    /// marker would be, that is truncation, not this.
     MissingEph {
         /// The tile.
         tile: u32,

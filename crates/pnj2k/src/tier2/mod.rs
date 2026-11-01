@@ -10,18 +10,31 @@
 //!
 //! Truncation and damage are handled as `docs/behaviour.md` describes:
 //!
-//! - A code-block's header entry counts only once every bit of it has been
-//!   read, so a header cut mid-entry leaves the block as it was, and nothing
-//!   after a cut header in that tile-part is read.
+//! - A code-block's state changes only once every bit of its header entry
+//!   has been read, so a header cut mid-entry leaves the block as it was.
+//!   The tag-tree nodes the entry has decoded keep what they learned; a
+//!   resumable read logs them, and puts them back to read the header again
+//!   from a longer prefix.
+//! - A packet the data cuts short, in its header, an SOP or EPH marker, or
+//!   its bodies, ends the reading of its tile-part, and a longer prefix
+//!   reads it again. Under PPT, whose headers can run on into a later
+//!   tile-part's segment and whose bodies can lie in a later tile-part,
+//!   packed headers or bodies that end while the codestream is truncated
+//!   are cut the same way.
 //! - A code-block takes the contributions whose bytes are wholly present;
 //!   a contribution cut short is dropped, and so is every later one to that
-//!   block.
+//!   block. Nor does it take contributions past the passes its bit-planes
+//!   allow.
+//! - Damage, a header holding values that cannot be right or bodies past a
+//!   whole tile-part, ends the tile's reading. Where SOP marker segments may
+//!   mark packets and the headers are not PPT's, reading takes up again at
+//!   a later tile-part's first SOP, for the packets whose precincts lost
+//!   none before.
 //!
-//! Reading can be made resumable: every change a packet makes is logged
-//! until the packet has been read whole, and once the data has ended inside
-//! a packet, every change after it too, so that reading goes on as a fresh
-//! read of the prefix does while those changes can still be put back and
-//! the packet read again from a longer prefix of the same data.
+//! Reading can be resumable. Each packet's changes are logged until it is
+//! read whole; once the data ends inside a packet, later changes stay
+//! logged too, so the read continues as a fresh read of the prefix would,
+//! and a longer prefix can put them back and read again from that packet.
 
 mod bits;
 mod progression;
@@ -59,8 +72,8 @@ fn fits(pos: usize, len: usize, end: usize) -> bool {
     end.checked_sub(pos).is_some_and(|room| len <= room)
 }
 
-/// The coding pass that ends the codeword segment holding pass `p`
-/// (T.800 Table D.9), exclusive.
+/// One past the last pass of the codeword segment holding pass `p` (T.800
+/// Table D.9); `u32::MAX` when passes are not terminated.
 pub(crate) fn segment_end(style: u8, p: u32) -> u32 {
     if style & block_style::TERMALL != 0 {
         p + 1
@@ -83,6 +96,8 @@ pub(crate) struct Keep<'k> {
     /// The highest resolution kept for each component, or `None` for a
     /// component whose data is not needed.
     pub(crate) resolutions: &'k [Option<u8>],
+    /// Layers kept; a contribution from a later layer closes its
+    /// code-block.
     pub(crate) layers: u16,
 }
 
@@ -149,9 +164,9 @@ pub(crate) enum Change {
 enum Headers {
     /// From the packet data, before each body.
     Inline,
-    /// From PPM, one run a tile-part.
+    /// From PPM, one run per tile-part.
     PerPart,
-    /// From PPT, one run a tile.
+    /// From PPT, one run per tile.
     PerTile,
 }
 
@@ -164,9 +179,11 @@ struct At {
     packed_pos: usize,
 }
 
+/// A tile-part's packet data in the data read.
 #[derive(Clone, Copy, Debug)]
 struct Part {
     start: usize,
+    /// Where its data ends: where its length says, or the data's end.
     end: usize,
     /// Whether all the data its length claims is present.
     whole: bool,
@@ -218,7 +235,7 @@ pub(crate) struct Resume {
 }
 
 impl Resume {
-    /// Puts back what the cut packet and those after it changed.
+    /// Puts back what the packet `at` names, and those after it, changed.
     fn undo(&mut self, tile: &mut Tile) {
         for change in self.undo.drain(..).rev() {
             match change {
@@ -237,12 +254,13 @@ impl Resume {
     }
 }
 
-/// Every tile's packets, read whole and resumably, as a codestream that has
-/// been extended keeps them.
+/// Every tile's packets, of every layer and resolution, read resumably by
+/// `Codestream::extend`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Packets {
     /// The length of the data read.
     pub(crate) len: usize,
+    /// Each tile's, by index, where the tile has a tile-part.
     pub(crate) tiles: Vec<Option<Box<TilePackets>>>,
 }
 
@@ -250,24 +268,34 @@ pub(crate) struct Packets {
 /// resolution, where reading stopped, and what it warned of.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TilePackets {
+    /// The tile, laid out, with its code-blocks' Tier-2 state and
+    /// contributions.
     pub(crate) tile: Tile,
+    /// Where the reads so far stopped.
     pub(crate) resume: Resume,
+    /// What the reads so far warned of.
     pub(crate) warnings: Vec<Warning>,
     /// The start and claimed end of each tile-part read, to tell whether a
     /// longer prefix still holds the same tile-parts.
     pub(crate) parts: Vec<(usize, usize)>,
 }
 
+/// Reads one tile's packets as its walk gives them.
 struct Reader<'a, 'w> {
     cs: &'a Codestream,
     data: &'a [u8],
+    /// The tile's index.
     tile: u32,
+    /// Whether the coding style allows SOP marker segments, and promises
+    /// EPH markers.
     sop: bool,
     eph: bool,
-    /// The tile-part being read, as an index into `parts`.
+    /// The tile-part being read, as an index into the scratch's parts.
     part: usize,
+    /// The next byte of packet data to read.
     pos: usize,
     headers: Headers,
+    /// The next byte of the packed headers to read, under PPM or PPT.
     packed_pos: usize,
     params: &'a TileParams,
     styles: &'a [u8],
@@ -315,11 +343,22 @@ struct Reader<'a, 'w> {
     wait: usize,
 }
 
-/// Reads tile `t`'s packets from `data` into `tile`'s code-blocks.
+/// Reads tile `t`'s packets from `data` into `tile`'s code-blocks, keeping
+/// the contributions `keep` names.
 ///
-/// With `resume`, reading is resumable and every packet is kept: `resume`
-/// says where a last read of a shorter prefix stopped, and on return where
-/// this one did, and `w` holds what the reads so far warned of.
+/// `cs` is a parse of `data`, `rect` and `p` are tile `t`'s area and
+/// coding parameters, and `styles` holds each component's code-block
+/// style. Without `resume`, `tile` is laid out for them and holds no
+/// packets yet. With `resume`, reading is resumable: `tile` and `w` are
+/// those the reads with the same `resume` left, or a fresh layout with
+/// `Resume::default()`; `resume` says where the last read, of a shorter
+/// prefix of the same data, stopped, and on return where this one did;
+/// and `w` holds what the reads so far warned of. A parse of the longer
+/// prefix that puts the tile's packet headers elsewhere lays the tile out
+/// again and reads it from its start.
+///
+/// With `resume`, the layouts of every tile read with `s` are held to the
+/// limits together.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read(
     cs: &Codestream,
@@ -482,6 +521,8 @@ pub(crate) fn read(
     }
 }
 
+/// Appends the bytes of `ranges` that `data` holds to `out`, as one run of
+/// packed headers.
 fn gather(data: &[u8], ranges: &[std::ops::Range<usize>], out: &mut Vec<u8>) {
     for r in ranges {
         if let Some(b) = data.get(r.start..r.end.min(data.len())) {
@@ -857,8 +898,9 @@ impl Reader<'_, '_> {
     }
 
     /// Reads one packet header's code-block entries (T.800 B.10), giving
-    /// whether the packet is non-empty. Each code-block's header state
-    /// changes only once its whole entry has been read.
+    /// whether the packet is non-empty. A code-block's state changes only
+    /// once its whole entry has been read; tag-tree nodes change as their
+    /// bits are read, and are logged.
     fn read_header(
         &mut self,
         bits: &mut Bits<'_>,
