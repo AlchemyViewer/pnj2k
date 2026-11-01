@@ -258,6 +258,15 @@ fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
         }
         Warning::TooManyVolumes { tile } => (PNJ2K_WARNING_TOO_MANY_VOLUMES, 0, 0, *tile),
         Warning::ProfileRestriction { .. } => (PNJ2K_WARNING_PROFILE_RESTRICTION, 0, 0, 0),
+        Warning::MissingBox { kind } => {
+            (PNJ2K_WARNING_MISSING_BOX, u32::from_be_bytes(*kind), 0, 0)
+        }
+        Warning::MisplacedBox { kind, offset } => (
+            PNJ2K_WARNING_MISPLACED_BOX,
+            u32::from_be_bytes(*kind),
+            at(offset),
+            0,
+        ),
         _ => (PNJ2K_WARNING_OTHER, 0, 0, 0),
     }
 }

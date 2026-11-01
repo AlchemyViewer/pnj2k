@@ -197,6 +197,13 @@ pub enum pnj2k_warning_kind {
     /// The codestream declares Profile 0 or Profile 1 but breaks one of the
     /// profile's restrictions (T.800 Table A.45), which the message names.
     PNJ2K_WARNING_PROFILE_RESTRICTION = 17,
+    /// A box a JP2 file must hold is missing; `code` is its type, its four
+    /// bytes as a big-endian number (0x66747970 for 'ftyp'). The file is
+    /// read without it.
+    PNJ2K_WARNING_MISSING_BOX = 18,
+    /// The JP2 box of type `code` at `offset` is not allowed there. It is
+    /// read where it lies, or ignored where it repeats one.
+    PNJ2K_WARNING_MISPLACED_BOX = 19,
 }
 
 /// `pnj2k_decode_params.flags`: writes the last row first, as images
@@ -490,7 +497,8 @@ pub struct pnj2k_warning {
     pub offset: u64,
     /// A `pnj2k_warning_kind`.
     pub kind: u32,
-    /// The marker code the kind describes, 0xFF00 to 0xFFFF; 0 where it has
+    /// The marker code the kind describes, 0xFF00 to 0xFFFF, or the JP2
+    /// box type, its four bytes as a big-endian number; 0 where it has
     /// none.
     pub code: u32,
     /// The tile the kind describes; 0 where it has none.

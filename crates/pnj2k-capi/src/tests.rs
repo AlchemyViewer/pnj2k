@@ -1285,6 +1285,56 @@ fn a_broken_profile_restriction_warns() {
     }
 }
 
+/// `codestream` in a JP2 file of `boxes` before its codestream box.
+fn jp2_file(boxes: &[(&[u8; 4], &[u8])], codestream: &[u8]) -> Vec<u8> {
+    let mut f = b"\x00\x00\x00\x0cjP  \r\n\x87\n".to_vec();
+    for (kind, contents) in boxes.iter().copied().chain([(b"jp2c", codestream)]) {
+        f.extend_from_slice(&((contents.len() + 8) as u32).to_be_bytes());
+        f.extend_from_slice(kind);
+        f.extend_from_slice(contents);
+    }
+    f
+}
+
+#[test]
+fn jp2_box_warnings_name_the_box() {
+    let ihdr = [0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0];
+    let mut jp2h = vec![0, 0, 0, 22];
+    jp2h.extend_from_slice(b"ihdr");
+    jp2h.extend_from_slice(&ihdr);
+    jp2h.extend_from_slice(&[0, 0, 0, 15]);
+    jp2h.extend_from_slice(b"colr\x01\x00\x00\x00\x00\x00\x11");
+    let data = jp2_file(&[(b"jp2h", &jp2h)], &sample(1));
+    let dec = Dec::new();
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf);
+    let mut w = warning();
+    // SAFETY: valid decoder, data, image and warning.
+    unsafe {
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK);
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 1);
+        assert_eq!(pnj2k_decoder_warning(dec.0, 0, &mut w), PNJ2K_OK);
+        assert_eq!(w.kind, pnj2k_warning_kind::PNJ2K_WARNING_MISSING_BOX as u32);
+        assert_eq!(w.code, u32::from_be_bytes(*b"ftyp"));
+        // A second header box, ignored where it lies.
+        let ftyp = b"jp2 \0\0\0\0jp2 ";
+        let data = jp2_file(
+            &[(b"ftyp", ftyp), (b"jp2h", &jp2h), (b"jp2h", &jp2h)],
+            &sample(1),
+        );
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK);
+        assert_eq!(pnj2k_decoder_warning(dec.0, 0, &mut w), PNJ2K_OK);
+        assert_eq!(
+            w.kind,
+            pnj2k_warning_kind::PNJ2K_WARNING_MISPLACED_BOX as u32
+        );
+        assert_eq!(w.code, u32::from_be_bytes(*b"jp2h"));
+        assert_eq!(w.offset, (12 + 20 + 8 + jp2h.len()) as u64);
+    }
+}
+
 #[test]
 fn reach_without_and_after_a_decode() {
     let data = sample(1);

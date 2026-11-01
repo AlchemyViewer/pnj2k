@@ -9,7 +9,8 @@
 use std::ops::Range;
 
 use super::reader::Reader;
-use crate::Error;
+use crate::error::Warnings;
+use crate::{Error, Warning};
 
 /// The first twelve bytes of every JP2 file: its signature box.
 pub(crate) const SIGNATURE: &[u8; 12] = b"\x00\x00\x00\x0cjP  \r\n\x87\n";
@@ -300,9 +301,11 @@ fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<(), Error> {
 pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
     let mut pos = SIGNATURE.len();
     let mut whole = false;
+    let mut file_type = false;
     while let Some(b) = read_box(data, pos, data.len(), false)? {
-        if pos == SIGNATURE.len() && b.kind == FTYP {
+        if b.kind == FTYP && !file_type {
             check_file_type(data, pos, &b)?;
+            file_type = true;
         }
         if b.kind == JP2C {
             return Ok(b.contents);
@@ -316,20 +319,45 @@ pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
     Err(no_codestream(whole))
 }
 
-/// Reads a JP2 file's header box and finds its codestream.
-pub(crate) fn read(data: &[u8]) -> Result<(Range<usize>, Jp2Header), Error> {
-    let mut header = Jp2Header::default();
+/// Reads a JP2 file's header box and finds its codestream, recording in
+/// `w` each box that is missing or out of place (T.800 I.2.2 and I.5).
+pub(crate) fn read(data: &[u8], w: &mut Warnings) -> Result<(Range<usize>, Jp2Header), Error> {
+    let mut header = None;
+    let mut file_type = false;
     let mut pos = SIGNATURE.len();
     let mut whole = false;
     while let Some(b) = read_box(data, pos, data.len(), false)? {
-        if pos == SIGNATURE.len() && b.kind == FTYP {
-            check_file_type(data, pos, &b)?;
+        if b.kind == FTYP {
+            if !file_type {
+                check_file_type(data, pos, &b)?;
+            }
+            if pos != SIGNATURE.len() {
+                w.push(Warning::MisplacedBox {
+                    kind: FTYP,
+                    offset: pos,
+                })?;
+            }
+            file_type = true;
         }
         if b.kind == JP2C {
+            if !file_type {
+                w.push(Warning::MissingBox { kind: FTYP })?;
+            }
+            let header = match header {
+                Some(h) => h,
+                None => header_after(data, &b, w)?,
+            };
             return Ok((b.contents, header));
         }
         if b.kind == JP2H && !b.cut {
-            read_header(data, b.contents.clone(), &mut header)?;
+            if header.is_some() {
+                w.push(Warning::MisplacedBox {
+                    kind: JP2H,
+                    offset: pos,
+                })?;
+            } else {
+                header = Some(read_header(data, b.contents.clone(), w)?);
+            }
         }
         if b.cut {
             break;
@@ -340,10 +368,57 @@ pub(crate) fn read(data: &[u8]) -> Result<(Range<usize>, Jp2Header), Error> {
     Err(no_codestream(whole))
 }
 
-fn read_header(data: &[u8], range: Range<usize>, h: &mut Jp2Header) -> Result<(), Error> {
+/// The header of a file whose codestream box `cs` comes before any header
+/// box: the first header box after it, read all the same, or where the
+/// data holds none, an empty header.
+fn header_after(data: &[u8], cs: &JBox, w: &mut Warnings) -> Result<Jp2Header, Error> {
+    let mut pos = cs.contents.end;
+    // Boxes past the codestream box are not needed to decode it, so
+    // damage there ends the search rather than the parse.
+    let mut more = !cs.cut && !cs.to_end;
+    while more && let Ok(Some(b)) = read_box(data, pos, data.len(), false) {
+        if b.kind == JP2H && !b.cut {
+            w.push(Warning::MisplacedBox {
+                kind: JP2H,
+                offset: pos,
+            })?;
+            return read_header(data, b.contents, w);
+        }
+        more = !b.cut && !b.to_end;
+        pos = b.contents.end;
+    }
+    w.push(Warning::MissingBox { kind: JP2H })?;
+    Ok(Jp2Header::default())
+}
+
+/// Reads a header box, recording in `w` the boxes it must hold and lacks,
+/// and those out of place.
+fn read_header(data: &[u8], range: Range<usize>, w: &mut Warnings) -> Result<Jp2Header, Error> {
+    // The boxes a header box holds once at most.
+    const ONCE: [[u8; 4]; 6] = [IHDR, BPCC, PCLR, CMAP, CDEF, RES];
+    let mut h = Jp2Header::default();
+    let mut seen = [false; ONCE.len()];
+    let mut colour_box = false;
     let mut pos = range.start;
     while let Some(b) = read_box(data, pos, range.end, true)? {
         let invalid = |what| Error::Invalid { what, offset: pos };
+        let misplaced = Warning::MisplacedBox {
+            kind: b.kind,
+            offset: pos,
+        };
+        if let Some(i) = ONCE.iter().position(|&k| k == b.kind) {
+            if seen[i] {
+                w.push(misplaced)?;
+                pos = b.contents.end;
+                continue;
+            }
+            seen[i] = true;
+        }
+        // The image header box comes first (I.5.3.1).
+        if b.kind == IHDR && pos != range.start {
+            w.push(misplaced)?;
+        }
+        colour_box |= b.kind == COLR;
         let mut r = Reader::new(&data[b.contents.clone()]);
         match b.kind {
             IHDR => {
@@ -357,7 +432,7 @@ fn read_header(data: &[u8], range: Range<usize>, h: &mut Jp2Header) -> Result<()
                 h.intellectual_property = r.u8().is_some_and(|v| v != 0);
             }
             BPCC => h.component_bits = r.rest().to_vec(),
-            RES => read_resolutions(data, b.contents.clone(), h),
+            RES => read_resolutions(data, b.contents.clone(), &mut h),
             COLR => {
                 // PREC and APPROX are ignored, as T.800 I.5.3.3 says readers
                 // do. A reader uses only the first box of method 1 or 2
@@ -413,7 +488,13 @@ fn read_header(data: &[u8], range: Range<usize>, h: &mut Jp2Header) -> Result<()
         }
         pos = b.contents.end;
     }
-    Ok(())
+    if !seen[0] {
+        w.push(Warning::MissingBox { kind: IHDR })?;
+    }
+    if !colour_box {
+        w.push(Warning::MissingBox { kind: COLR })?;
+    }
+    Ok(h)
 }
 
 /// Reads a resolution box's capture and display resolution boxes. They
@@ -489,6 +570,11 @@ fn read_palette(r: &mut Reader<'_>) -> Option<Palette> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Mode;
+
+    fn lenient() -> Warnings {
+        Warnings::new(Mode::Lenient)
+    }
 
     fn boxed(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
         let mut b = ((contents.len() + 8) as u32).to_be_bytes().to_vec();
@@ -515,7 +601,7 @@ mod tests {
     #[test]
     fn finds_the_codestream_and_reads_the_header() {
         let f = file(b"\xff\x4f\xff\x51");
-        let (range, h) = read(&f).unwrap();
+        let (range, h) = read(&f, &mut lenient()).unwrap();
         assert_eq!(&f[range.clone()], b"\xff\x4f\xff\x51");
         assert_eq!(find_codestream(&f).unwrap(), range);
         assert_eq!((h.width, h.height, h.components), (8, 4, 3));
@@ -543,7 +629,10 @@ mod tests {
         let f = file(b"");
         let cut = &f[..f.len() - 8];
         assert_eq!(find_codestream(cut), Err(Error::Truncated));
-        assert_eq!(read(&f[..20]).map(|r| r.0), Err(Error::Truncated));
+        assert_eq!(
+            read(&f[..20], &mut lenient()).map(|r| r.0),
+            Err(Error::Truncated)
+        );
     }
 
     #[test]
@@ -557,24 +646,30 @@ mod tests {
             f
         };
         let jpx = with_type(b"jpx \0\0\0\0jpx jp2 ");
-        assert!(read(&jpx).is_ok());
+        assert!(read(&jpx, &mut lenient()).is_ok());
         assert!(find_codestream(&jpx).is_ok());
         let jpx_only = with_type(b"jpx \0\0\0\0jpx jpxb");
         let refused = Err(Error::Unsupported(
             "JPX files that are not JP2 compatible (Part 2)",
         ));
-        assert_eq!(read(&jpx_only).map(|r| r.0), refused);
+        assert_eq!(read(&jpx_only, &mut lenient()).map(|r| r.0), refused);
         assert_eq!(find_codestream(&jpx_only), refused);
         let mj2 = with_type(b"mjp2\0\0\0\0mjp2");
         let refused = Err(Error::Unsupported("Motion JPEG 2000 files (Part 3)"));
-        assert_eq!(read(&mj2).map(|r| r.0), refused);
+        assert_eq!(read(&mj2, &mut lenient()).map(|r| r.0), refused);
         assert_eq!(find_codestream(&mj2), refused);
         let other = with_type(b"jpm \0\0\0\0jpm ");
-        assert!(matches!(read(&other), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            read(&other, &mut lenient()),
+            Err(Error::Unsupported(_))
+        ));
         // A prefix that ends before the compatibility list names JP2 is
         // truncated.
         let cut = &jpx[..SIGNATURE.len() + 8 + 10];
-        assert_eq!(read(cut).map(|r| r.0), Err(Error::Truncated));
+        assert_eq!(
+            read(cut, &mut lenient()).map(|r| r.0),
+            Err(Error::Truncated)
+        );
         assert_eq!(find_codestream(cut), Err(Error::Truncated));
     }
 
@@ -593,14 +688,18 @@ mod tests {
         });
         for pad in 1..8 {
             let f = with_header(&[&ihdr[..], &vec![0; pad]].concat());
-            assert_eq!(read(&f).map(|r| r.0), invalid, "{pad} bytes of padding");
+            assert_eq!(
+                read(&f, &mut lenient()).map(|r| r.0),
+                invalid,
+                "{pad} bytes of padding"
+            );
         }
         // A box that claims more than the header box holds.
         let mut long = ihdr.clone();
         long[3] += 4;
         let f = with_header(&long);
         assert_eq!(
-            read(&f).map(|r| r.0),
+            read(&f, &mut lenient()).map(|r| r.0),
             Err(Error::Invalid {
                 what: "JP2 box length",
                 offset: SIGNATURE.len() + 8
@@ -620,11 +719,11 @@ mod tests {
             what: "JP2 file without a codestream box",
             offset: 0,
         });
-        assert_eq!(read(&whole).map(|r| r.0), invalid);
+        assert_eq!(read(&whole, &mut lenient()).map(|r| r.0), invalid);
         assert_eq!(find_codestream(&whole), invalid);
         // A file that ends between boxes may be a prefix of a longer one.
         f.extend(boxed(b"free", &[0; 4]));
-        assert_eq!(read(&f).map(|r| r.0), Err(Error::Truncated));
+        assert_eq!(read(&f, &mut lenient()).map(|r| r.0), Err(Error::Truncated));
         assert_eq!(find_codestream(&f), Err(Error::Truncated));
     }
 
@@ -650,7 +749,7 @@ mod tests {
             boxed(b"colr", &[1, 0, 0, 0, 16]),
             boxed(b"colr", &[2, 0, 0]),
         ]);
-        let (_, h) = read(&f).unwrap();
+        let (_, h) = read(&f, &mut lenient()).unwrap();
         assert_eq!(h.colour[0], Colour::Enumerated(18));
         assert_eq!(h.colour.len(), 2);
         // A box of another method is ignored whole, wherever it lies.
@@ -658,11 +757,14 @@ mod tests {
             boxed(b"colr", &[3, 0, 0]),
             boxed(b"colr", &[1, 1, 1, 0, 0, 0, 17]),
         ]);
-        assert_eq!(read(&f).unwrap().1.colour, vec![Colour::Enumerated(17)]);
+        assert_eq!(
+            read(&f, &mut lenient()).unwrap().1.colour,
+            vec![Colour::Enumerated(17)]
+        );
         // The first is still read whole.
         let f = with_header_boxes(&[boxed(b"colr", &[1, 0, 0, 0, 16])]);
         assert!(matches!(
-            read(&f),
+            read(&f, &mut lenient()),
             Err(Error::Invalid {
                 what: "JP2 colour specification",
                 ..
@@ -685,7 +787,7 @@ mod tests {
         jp2h.extend(boxed(b"res ", &res));
         f.extend(boxed(b"jp2h", &jp2h));
         f.extend(boxed(b"jp2c", b"\xff\x4f\xff\x51"));
-        let (_, h) = read(&f).unwrap();
+        let (_, h) = read(&f, &mut lenient()).unwrap();
         assert_eq!((h.bits_per_component, h.compression), (0xFF, 7));
         assert!(h.colourspace_unknown && h.intellectual_property);
         assert_eq!(h.component_bits, vec![0x07, 0x8B]);

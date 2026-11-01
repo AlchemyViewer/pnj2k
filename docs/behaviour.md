@@ -294,6 +294,22 @@ In lenient mode:
   grid, or in wavelet, the transform is not applied to that tile
   (`Warning::ColourTransformSkipped`).
 
+### JP2 boxes
+
+- **Missing boxes.** A file with no file type box, no header box, or a
+  header box without an image header box or a colour specification box
+  is read without it (`Warning::MissingBox`, naming the box's type).
+- **Boxes out of place.** A file type box that does not follow the
+  signature, a header box after the codestream box where none comes
+  before it, and an image header box that is not its header box's first
+  are read where they lie. A second header box, and a second image
+  header, bits per component, palette, component mapping, channel
+  definition or resolution box in one header box, are ignored. Each is
+  `Warning::MisplacedBox`, naming the box's type and where it starts.
+  Boxes after the codestream box are read only to find a header box the
+  file holds nowhere else, and damage there ends the search, not the
+  parse.
+
 ## Refused in either mode
 
 - **Not JPEG 2000.** Data that is neither a codestream nor a JP2 file
@@ -314,7 +330,8 @@ In lenient mode:
 - **Other file formats.** A JP2 file's file type box must name JP2 as its
   brand or in its compatibility list (I.5.2). Motion JPEG 2000 files, JPX
   files that are not JP2 compatible and other formats are
-  `Error::Unsupported`. A file with no file type box is read as JP2.
+  `Error::Unsupported`. The first file type box is checked wherever it
+  lies; a file with none is read as JP2 (below).
 - **Broken JP2 boxes.** A box inside a whole header box that does not fit,
   or a whole file with no codestream box, is `Error::Invalid`. Of the
   colour specification boxes, a reader uses only the first of method 1 or

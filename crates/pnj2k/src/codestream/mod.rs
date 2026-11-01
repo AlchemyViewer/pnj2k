@@ -488,8 +488,9 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(data: &'a [u8], mode: Mode, limits: Limits) -> Result<Self, Error> {
+        let mut w = Warnings::new(mode);
         let (range, jp2) = if data.starts_with(jp2::SIGNATURE) {
-            let (range, header) = jp2::read(data)?;
+            let (range, header) = jp2::read(data, &mut w)?;
             (range, Some(header))
         } else {
             probe::start_of_codestream(data)?;
@@ -500,7 +501,7 @@ impl<'a> Parser<'a> {
             start: range.start,
             end: range.end,
             limits,
-            w: Warnings::new(mode),
+            w,
             jp2,
             comments: Vec::new(),
             ppm: Vec::new(),

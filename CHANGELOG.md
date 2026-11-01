@@ -57,7 +57,11 @@ The first release.
   bits per component box, the capture and default display resolutions
   (`Resolution`), the colour specification boxes, the palette, the
   component mapping and the channel definitions. A decode applies a JP2
-  file's palette and channel definitions.
+  file's palette and channel definitions. Boxes a JP2 file lacks or holds
+  out of place are warned of (`Warning::MissingBox`,
+  `Warning::MisplacedBox`; `PNJ2K_WARNING_MISSING_BOX` and
+  `PNJ2K_WARNING_MISPLACED_BOX` in C), and a header box after the
+  codestream box is read.
 - Vector kernels for SSE2 to AVX-512, NEON and WebAssembly simd128 through
   `fearless_simd`, chosen at run time, each giving what its scalar form
   gives bit for bit.

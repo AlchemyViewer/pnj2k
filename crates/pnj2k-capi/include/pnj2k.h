@@ -347,6 +347,17 @@ typedef enum pnj2k_warning_kind {
    * profile's restrictions (T.800 Table A.45), which the message names.
    */
   PNJ2K_WARNING_PROFILE_RESTRICTION = 17,
+  /**
+   * A box a JP2 file must hold is missing; `code` is its type, its four
+   * bytes as a big-endian number (0x66747970 for 'ftyp'). The file is
+   * read without it.
+   */
+  PNJ2K_WARNING_MISSING_BOX = 18,
+  /**
+   * The JP2 box of type `code` at `offset` is not allowed there. It is
+   * read where it lies, or ignored where it repeats one.
+   */
+  PNJ2K_WARNING_MISPLACED_BOX = 19,
 } pnj2k_warning_kind;
 
 /**
@@ -926,7 +937,8 @@ typedef struct pnj2k_warning {
    */
   uint32_t kind;
   /**
-   * The marker code the kind describes, 0xFF00 to 0xFFFF; 0 where it has
+   * The marker code the kind describes, 0xFF00 to 0xFFFF, or the JP2
+   * box type, its four bytes as a big-endian number; 0 where it has
    * none.
    */
   uint32_t code;

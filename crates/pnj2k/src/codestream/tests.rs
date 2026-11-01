@@ -322,26 +322,170 @@ fn ppt_segments_are_ordered_by_index() {
     assert_eq!(order, [0x11, 0x22]);
 }
 
+/// A box of `kind` holding `contents`.
+fn jp2_box(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+    let mut b = ((contents.len() + 8) as u32).to_be_bytes().to_vec();
+    b.extend_from_slice(kind);
+    b.extend_from_slice(contents);
+    b
+}
+
+const IHDR: [u8; 14] = [0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0];
+const GREY: [u8; 7] = [1, 0, 0, 0, 0, 0, 17];
+
+/// A JP2 file of `boxes` after its signature.
+fn jp2_file(boxes: &[Vec<u8>]) -> Vec<u8> {
+    let mut f = jp2::SIGNATURE.to_vec();
+    for b in boxes {
+        f.extend_from_slice(b);
+    }
+    f
+}
+
+fn file_type() -> Vec<u8> {
+    jp2_box(b"ftyp", b"jp2 \0\0\0\0jp2 ")
+}
+
+fn header(boxes: &[Vec<u8>]) -> Vec<u8> {
+    jp2_box(b"jp2h", &boxes.concat())
+}
+
 #[test]
 fn a_jp2_file_parses_its_codestream() {
     let cs = tiny_codestream();
-    let mut f = jp2::SIGNATURE.to_vec();
-    let mut ihdr = vec![0, 0, 0, 0x16];
-    ihdr.extend_from_slice(b"ihdr");
-    ihdr.extend_from_slice(&[0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0]);
-    let mut jp2h = (((ihdr.len() + 8) as u32).to_be_bytes()).to_vec();
-    jp2h.extend_from_slice(b"jp2h");
-    jp2h.extend(ihdr);
-    f.extend(jp2h);
-    f.extend_from_slice(&((cs.len() + 8) as u32).to_be_bytes());
-    f.extend_from_slice(b"jp2c");
-    f.extend_from_slice(&cs);
-    let parsed = lenient(&f);
+    let f = jp2_file(&[
+        file_type(),
+        header(&[jp2_box(b"ihdr", &IHDR), jp2_box(b"colr", &GREY)]),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    let parsed = Codestream::parse(&f, Mode::Strict).unwrap();
     assert!(parsed.warnings().is_empty());
     assert_eq!(parsed.jp2_header().unwrap().components, 1);
     assert!(probe(&f).unwrap().jp2);
     parsed.check_data(&f).unwrap();
     assert_eq!(parsed.check_data(&cs), Err(Error::DataMismatch));
+}
+
+/// The warning a lenient parse of `f` gives alone, which a strict parse
+/// fails with.
+fn jp2_warning(f: &[u8]) -> Warning {
+    let w = lenient(f).warnings().to_vec();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(
+        Codestream::parse(f, Mode::Strict).map(|_| ()),
+        Err(Error::Strict(w[0].clone()))
+    );
+    w[0].clone()
+}
+
+#[test]
+fn jp2_boxes_missing_are_warned_of() {
+    let cs = tiny_codestream();
+    let ihdr = jp2_box(b"ihdr", &IHDR);
+    let colr = jp2_box(b"colr", &GREY);
+    let f = jp2_file(&[header(&[ihdr.clone(), colr.clone()]), jp2_box(b"jp2c", &cs)]);
+    assert_eq!(jp2_warning(&f), Warning::MissingBox { kind: *b"ftyp" });
+    let f = jp2_file(&[file_type(), jp2_box(b"jp2c", &cs)]);
+    assert_eq!(jp2_warning(&f), Warning::MissingBox { kind: *b"jp2h" });
+    let f = jp2_file(&[
+        file_type(),
+        header(std::slice::from_ref(&ihdr)),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    assert_eq!(jp2_warning(&f), Warning::MissingBox { kind: *b"colr" });
+    let f = jp2_file(&[
+        file_type(),
+        header(std::slice::from_ref(&colr)),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    assert_eq!(jp2_warning(&f), Warning::MissingBox { kind: *b"ihdr" });
+}
+
+#[test]
+fn jp2_boxes_out_of_order_are_warned_of() {
+    let cs = tiny_codestream();
+    let ihdr = jp2_box(b"ihdr", &IHDR);
+    let colr = jp2_box(b"colr", &GREY);
+    let sig = jp2::SIGNATURE.len();
+    // A header box after the codestream box is read all the same.
+    let f = jp2_file(&[
+        file_type(),
+        jp2_box(b"jp2c", &cs),
+        header(&[ihdr.clone(), colr.clone()]),
+    ]);
+    let offset = sig + 20 + 8 + cs.len();
+    assert_eq!(
+        jp2_warning(&f),
+        Warning::MisplacedBox {
+            kind: *b"jp2h",
+            offset
+        }
+    );
+    let parsed = lenient(&f);
+    let h = parsed.jp2_header().unwrap();
+    assert_eq!((h.width, h.colour.len()), (8, 1));
+    // A second header box is ignored.
+    let other = jp2_box(b"ihdr", &[0, 0, 0, 9, 0, 0, 0, 9, 0, 1, 7, 7, 0, 0]);
+    let f = jp2_file(&[
+        file_type(),
+        header(&[ihdr.clone(), colr.clone()]),
+        header(&[other.clone(), colr.clone()]),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    let offset = sig + 20 + 8 + ihdr.len() + colr.len();
+    assert_eq!(
+        jp2_warning(&f),
+        Warning::MisplacedBox {
+            kind: *b"jp2h",
+            offset
+        }
+    );
+    let h = lenient(&f).jp2_header().unwrap().clone();
+    assert_eq!((h.width, h.colour.len()), (8, 1));
+    // A file type box that does not follow the signature.
+    let f = jp2_file(&[
+        jp2_box(b"free", &[]),
+        file_type(),
+        header(&[ihdr.clone(), colr.clone()]),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    assert_eq!(
+        jp2_warning(&f),
+        Warning::MisplacedBox {
+            kind: *b"ftyp",
+            offset: sig + 8
+        }
+    );
+    // An image header box that is not the header box's first is read; a
+    // second is ignored.
+    let f = jp2_file(&[
+        file_type(),
+        header(&[colr.clone(), ihdr.clone()]),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    let offset = sig + 20 + 8 + colr.len();
+    assert_eq!(
+        jp2_warning(&f),
+        Warning::MisplacedBox {
+            kind: *b"ihdr",
+            offset
+        }
+    );
+    assert_eq!(lenient(&f).jp2_header().unwrap().width, 8);
+    let f = jp2_file(&[
+        file_type(),
+        header(&[ihdr.clone(), colr.clone(), other]),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    let offset = sig + 20 + 8 + ihdr.len() + colr.len();
+    assert_eq!(
+        jp2_warning(&f),
+        Warning::MisplacedBox {
+            kind: *b"ihdr",
+            offset
+        }
+    );
+    assert_eq!(lenient(&f).jp2_header().unwrap().width, 8);
 }
 
 #[test]

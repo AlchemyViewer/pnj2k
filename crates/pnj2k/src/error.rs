@@ -265,6 +265,26 @@ pub enum Warning {
         /// "tile-parts" or "precinct size".
         restriction: &'static str,
     },
+    /// A box a JP2 file must hold is missing (T.800 I.2.2 and I.5): the
+    /// file type box, the header box, or the header box's image header or
+    /// colour specification box. The file is read without it.
+    MissingBox {
+        /// The box's type, such as `*b"ftyp"`.
+        kind: [u8; 4],
+    },
+    /// A JP2 box lies where T.800 I.2.2 and I.5 do not allow it. A file
+    /// type box that does not follow the signature is read; so is a header
+    /// box after the codestream box, where none comes before it, and an
+    /// image header box that is not the first in its header box. A second
+    /// header box, or a second image header, bits per component, palette,
+    /// component mapping, channel definition or resolution box in one
+    /// header box, is ignored.
+    MisplacedBox {
+        /// The box's type.
+        kind: [u8; 4],
+        /// Where the box starts.
+        offset: usize,
+    },
 }
 
 impl fmt::Display for Warning {
@@ -351,8 +371,24 @@ impl fmt::Display for Warning {
                 f,
                 "the codestream breaks Profile {profile}'s restriction on {restriction} (T.800 Table A.45)"
             ),
+            Warning::MissingBox { kind } => {
+                write!(f, "the JP2 file has no '{}' box", box_name(kind))
+            }
+            Warning::MisplacedBox { kind, offset } => write!(
+                f,
+                "the JP2 box '{}' at byte {offset} is not allowed there",
+                box_name(kind)
+            ),
         }
     }
+}
+
+/// A box type as text, bytes outside printable ASCII escaped.
+fn box_name(kind: &[u8; 4]) -> String {
+    kind.iter()
+        .flat_map(|&b| std::ascii::escape_default(b))
+        .map(char::from)
+        .collect()
 }
 
 /// How a parse or decode treats input that departs from the standard.
