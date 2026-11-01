@@ -15,8 +15,9 @@ pub enum Content {
     /// transform, and every component weighs the same.
     Data,
     /// A normal map: vectors, not colours. Resized with the vectors
-    /// renormalised; coded as data, and losslessly with whichever of the
-    /// reversible colour transform on or off gives the smaller file.
+    /// renormalised; coded as data; when reversible, with whichever of the
+    /// RCT on or off gives the smaller file, told apart by an estimate of
+    /// each one's bits, and coded both ways where the estimates are close.
     Normal,
 }
 

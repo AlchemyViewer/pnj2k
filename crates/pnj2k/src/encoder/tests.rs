@@ -412,6 +412,42 @@ fn encoding_into_a_buffer_reuses_it() {
     }
 }
 
+#[test]
+fn a_lossless_normal_map_keeps_the_smaller_transform() {
+    let (w, h) = (96u32, 80u32);
+    let grey: Vec<u8> = texture(w, h, 1, 3).iter().flat_map(|&v| [v; 3]).collect();
+    // Unrelated channels, which the RCT's differences only widen.
+    let apart: Vec<u8> = texture(w, h, 3, 4)
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| [p[0], p[1].wrapping_mul(7), (i as u8).wrapping_mul(29)])
+        .collect();
+    let mixed = texture(w, h, 3, 5);
+    for (px, rct) in [(&grey, Some(true)), (&apart, Some(false)), (&mixed, None)] {
+        let image = ImageRef::new(px, w, h, (w * 3) as usize, 3);
+        let lossless = EncodeParams::second_life().reversible(true);
+        let len = |content| {
+            let mut enc = Encoder::new(lossless.clone().content(content));
+            (
+                enc.encode(&image).unwrap().len(),
+                enc.report().colour_transform,
+            )
+        };
+        let (on, _) = len(Content::Colour);
+        let (off, _) = len(Content::Data);
+        let (normal, used) = len(Content::Normal);
+        assert!(
+            normal * 100 <= on.min(off) * 101,
+            "{normal} bytes against {on} with the RCT and {off} without"
+        );
+        if let Some(rct) = rct {
+            assert_eq!(used, rct, "{on} with the RCT, {off} without");
+        }
+    }
+}
+
 fn refused(params: EncodeParams, image: &ImageRef<'_>) -> bool {
     matches!(
         Encoder::new(params).encode(image),

@@ -269,30 +269,78 @@ impl Encoder {
     ) -> Result<(), Error> {
         let colour = img.channels >= 3;
         let mct = match (params.content, params.reversible, colour) {
-            // A lossless normal map keeps whichever transform gives less.
-            (Content::Normal, true, true) => {
-                self.encode_once(img, params, true, out)?;
-                let first = std::mem::take(&mut self.report);
-                let mut spare = std::mem::take(&mut self.spare);
-                // Where it has too much coded data for a tile-part, the
-                // transform stays on.
-                let off = self.encode_once(img, params, false, &mut spare);
-                if off.is_ok() && spare.len() < out.len() {
-                    out.clear();
-                    out.extend_from_slice(&spare);
-                } else {
-                    self.report = first;
-                }
-                self.spare = spare;
-                return Ok(());
-            }
+            (Content::Normal, true, true) => return self.encode_normal_map(img, params, out),
             (Content::Colour, _, true) => true,
             _ => false,
         };
-        self.encode_once(img, params, mct, out)
+        self.transform(img, mct, !params.reversible);
+        self.code(img, params, mct, out)
     }
 
-    fn encode_once(
+    /// Encodes a lossless normal map with whichever of the RCT on or off
+    /// gives the smaller file. Above [`RCT_BOTH_SAMPLES`], the two are told
+    /// apart by an estimate of the bits each leaves the first three
+    /// components as the wavelet transforms them, before either is coded;
+    /// where the estimates lie within [`RCT_MARGIN`] of each other, and for
+    /// a smaller image, both are coded and the smaller kept.
+    fn encode_normal_map(
+        &mut self,
+        img: &prepare::Prepared,
+        params: &EncodeParams,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        if u64::from(img.width) * u64::from(img.height) > RCT_BOTH_SAMPLES {
+            self.transform(img, false, false);
+            let off = rct_estimate(&self.planes_i[..3]);
+            self.transform(img, true, false);
+            let on = rct_estimate(&self.planes_i[..3]);
+            if on.abs_diff(off) as f64 > RCT_MARGIN * on.min(off) as f64 {
+                if on > off {
+                    self.transform(img, false, false);
+                }
+                return self.code(img, params, on < off, out);
+            }
+        } else {
+            self.transform(img, true, false);
+        }
+        self.code(img, params, true, out)?;
+        let first = std::mem::take(&mut self.report);
+        let mut spare = std::mem::take(&mut self.spare);
+        self.transform(img, false, false);
+        // Where it has too much coded data for a tile-part, the transform
+        // stays on.
+        let off = self.code(img, params, false, &mut spare);
+        if off.is_ok() && spare.len() < out.len() {
+            out.clear();
+            out.extend_from_slice(&spare);
+        } else {
+            self.report = first;
+        }
+        self.spare = spare;
+        Ok(())
+    }
+
+    /// Level shifts the image into one plane per component, the first three
+    /// through the colour transform where `mct`, and transforms each with
+    /// the wavelet.
+    fn transform(&mut self, img: &prepare::Prepared, mct: bool, irreversible: bool) {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let comps = usize::from(img.channels);
+        self.fill_planes(img, mct, irreversible);
+        if irreversible {
+            for p in &mut self.planes_f[..comps] {
+                self.forward.irreversible(self.level, p, w, h, LEVELS);
+            }
+        } else {
+            for p in &mut self.planes_i[..comps] {
+                self.forward.reversible(self.level, p, w, h, LEVELS);
+            }
+        }
+    }
+
+    /// Codes the planes [`transform`](Self::transform) left, lays out the
+    /// layers and writes the codestream into `out`.
+    fn code(
         &mut self,
         img: &prepare::Prepared,
         params: &EncodeParams,
@@ -300,19 +348,7 @@ impl Encoder {
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         let (w, h) = (img.width as usize, img.height as usize);
-        let comps = usize::from(img.channels);
         let irreversible = !params.reversible;
-        let levels = LEVELS;
-        self.fill_planes(img, mct, irreversible);
-        if irreversible {
-            for p in &mut self.planes_f[..comps] {
-                self.forward.irreversible(self.level, p, w, h, levels);
-            }
-        } else {
-            for p in &mut self.planes_i[..comps] {
-                self.forward.reversible(self.level, p, w, h, levels);
-            }
-        }
         self.layout(img, params, mct);
         let targets = targets(img, params);
         // The last lossy layer's budget bounds what any layer can take; a
@@ -865,6 +901,33 @@ fn targets(img: &prepare::Prepared, params: &EncodeParams) -> Vec<Option<u32>> {
 /// first.
 const FIRST_LAYER: u64 = 600;
 const SECOND_LAYER: u64 = 2000;
+
+/// The most samples of a lossless normal map that is coded with the RCT
+/// both on and off whatever the estimates say: 64x64, one code-block per
+/// band, where coding twice costs little and the headers outweigh what the
+/// estimate counts.
+const RCT_BOTH_SAMPLES: u64 = 64 * 64;
+
+/// How far apart, as a fraction of the smaller, the estimates of a
+/// lossless normal map's bits with the RCT on and off must be for the
+/// smaller to be coded alone. On a sample of Second Life textures, the
+/// estimates chose the larger file only where they lay within 2.3% of each
+/// other.
+const RCT_MARGIN: f64 = 0.05;
+
+/// An estimate of the bits Tier-1 codes for the planes the 5/3 left, in
+/// tenths of a bit: the bits of each nonzero coefficient's magnitude and
+/// its sign, and a tenth of a bit for each zero.
+fn rct_estimate(planes: &[Vec<i16>]) -> u64 {
+    planes
+        .iter()
+        .flat_map(|p| p.iter())
+        .map(|&c| match c.unsigned_abs() {
+            0 => 1,
+            m => 10 * u64::from(17 - m.leading_zeros()),
+        })
+        .sum()
+}
 
 /// Buckets of the histogram of hull bytes by slope.
 const FORECAST_BUCKETS: usize = 1 << 12;
