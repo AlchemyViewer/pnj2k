@@ -462,6 +462,39 @@ pub(crate) fn buffer_len(
         .ok_or(Error::InvalidRequest("the buffer is longer than memory"))
 }
 
+/// What a decode fails with where the system refuses memory for samples.
+pub(crate) const NO_MEMORY: Error =
+    Error::InvalidRequest("the system refused memory for the samples");
+
+/// `len` copies of `v`, or [`NO_MEMORY`] where the system refuses them.
+pub(crate) fn filled<T: Clone>(len: usize, v: T) -> Result<Vec<T>, Error> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| NO_MEMORY)?;
+    out.resize(len, v);
+    Ok(out)
+}
+
+impl ImageMut<'_> {
+    /// Fails unless the buffer holds rows of its width and height in
+    /// `format`, at its stride and in samples of the format's width.
+    pub(crate) fn check(&self, format: PixelFormat) -> Result<(), Error> {
+        let needed = buffer_len(self.width, self.height, format.channels(), self.stride)?;
+        let len = match (&self.samples, format.bits()) {
+            (SamplesMut::U8(buf), 8) => buf.len(),
+            (SamplesMut::U16(buf), 16) => buf.len(),
+            _ => {
+                return Err(Error::InvalidRequest(
+                    "the buffer's sample width differs from the format's",
+                ));
+            }
+        };
+        if len < needed {
+            return Err(Error::InvalidRequest("the buffer is too small"));
+        }
+        Ok(())
+    }
+}
+
 /// Interleaves `planes` into `out`, scaled to `format`'s depth.
 pub(crate) fn interleave(
     planes: &[Plane],
@@ -476,14 +509,10 @@ pub(crate) fn interleave(
             "the format's channels differ from the components asked for",
         ));
     }
-    let needed = buffer_len(out.width, out.height, channels, out.stride)?;
+    out.check(format)?;
     let bits = format.bits();
-    let small = Error::InvalidRequest("the buffer is too small");
-    match (&mut out.samples, bits) {
-        (SamplesMut::U8(buf), 8) => {
-            if buf.len() < needed {
-                return Err(small);
-            }
+    match &mut out.samples {
+        SamplesMut::U8(buf) => {
             write_rows(
                 planes,
                 flip,
@@ -494,10 +523,7 @@ pub(crate) fn interleave(
                 bits,
             );
         }
-        (SamplesMut::U16(buf), 16) => {
-            if buf.len() < needed {
-                return Err(small);
-            }
+        SamplesMut::U16(buf) => {
             write_rows(
                 planes,
                 flip,
@@ -507,11 +533,6 @@ pub(crate) fn interleave(
                 |i, v| buf[i] = v as u16,
                 bits,
             );
-        }
-        _ => {
-            return Err(Error::InvalidRequest(
-                "the buffer's sample width differs from the format's",
-            ));
         }
     }
     Ok(())

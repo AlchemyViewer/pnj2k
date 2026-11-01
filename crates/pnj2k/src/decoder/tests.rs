@@ -1,12 +1,15 @@
 //! End-to-end decodes of codestreams written here: one sample, at depths
 //! that the 32-bit paths cannot hold.
 
+use std::sync::atomic::AtomicBool;
+
 use super::read_packets;
 use crate::tier1::mq::Context;
 use crate::tier1::mq::encoder::MqEncoder;
 use crate::tier2::Packets;
 use crate::{
-    Codestream, DecodeRequest, Decoder, Error, ImageMut, Mode, PixelFormat, Samples, Warning,
+    Codestream, DecodeRequest, Decoder, Error, ImageMut, Limits, Mode, PixelFormat, Samples,
+    Warning,
 };
 
 /// Packet header bits, with a zero stuffed after every 0xFF byte.
@@ -211,11 +214,11 @@ fn a_stride_past_the_address_space_is_refused() {
     let req = DecodeRequest::new().format(PixelFormat::Gray8);
     let mut buf = vec![0u8; 8];
     let r = Decoder::new().decode_into(&cs, &data, &req, ImageMut::new(&mut buf, 8, 5, stride));
-    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{r:?}");
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{:?}", r.err());
     let req = DecodeRequest::new().format(PixelFormat::Gray16);
     let mut buf = vec![0u16; 8];
     let r = Decoder::new().decode_into(&cs, &data, &req, ImageMut::new_u16(&mut buf, 8, 5, stride));
-    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{r:?}");
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{:?}", r.err());
 }
 
 /// Discarding more levels than the image has fails whether or not its
@@ -227,10 +230,140 @@ fn discarding_past_the_levels_fails_without_tile_data() {
     let req = DecodeRequest::new().reduce(2);
     let mut decoder = Decoder::new();
     let r = decoder.decode(&cs, &data, &req);
-    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{r:?}");
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{:?}", r.err());
     let r = decoder.decode_planes(&cs, &data, &req);
-    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{r:?}");
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{:?}", r.err());
     assert!(decoder.decode(&cs, &data, &req.reduce(1)).is_ok());
+}
+
+/// The output of a decode into pixels counts toward `max_decoded_bytes`
+/// before it is allocated, whether the decoder allocates it or the caller.
+#[test]
+fn the_output_counts_toward_the_decoded_bytes() {
+    let data = header_only(0, 0, 4096, 4096, 64, 64, 0);
+    let limits = Limits::default().max_decoded_bytes(1 << 20);
+    let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
+    let mut decoder = Decoder::new();
+    for req in [
+        DecodeRequest::new(),
+        DecodeRequest::new().format(PixelFormat::Gray16),
+    ] {
+        let r = decoder.decode(&cs, &data, &req);
+        assert!(
+            matches!(r, Err(Error::LimitExceeded { .. })),
+            "{:?}",
+            r.err()
+        );
+    }
+    let mut buf = vec![0u8; 4096 * 4096];
+    let r = decoder.decode_into(
+        &cs,
+        &data,
+        &DecodeRequest::new(),
+        ImageMut::new(&mut buf, 4096, 4096, 4096),
+    );
+    assert!(
+        matches!(r, Err(Error::LimitExceeded { .. })),
+        "{:?}",
+        r.err()
+    );
+    // Room for the output and the lines.
+    let limits = Limits::default().max_decoded_bytes(64 << 20);
+    let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
+    assert!(decoder.decode(&cs, &data, &DecodeRequest::new()).is_ok());
+    // The largest image the default limits parse: its 4 GiB of pixels pass
+    // no limit.
+    let data = header_only(0, 0, 65535, 65535, 512, 512, 0);
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let r = decoder.decode(&cs, &data, &DecodeRequest::new());
+    assert!(
+        matches!(r, Err(Error::LimitExceeded { .. })),
+        "{:?}",
+        r.err()
+    );
+}
+
+/// One 8-bit component of `side` by `side` in one tile, one level of the
+/// 5/3, empty packets, and a region-of-interest shift of `roi`.
+fn empty_tile(side: u32, roi: Option<u8>) -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [side, side, 0, 0, side, side, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+    segment(&mut b, 0xFF51, &siz);
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    segment(&mut b, 0xFF5C, &[2 << 5, 9 << 3, 10 << 3, 10 << 3, 11 << 3]);
+    if let Some(shift) = roi {
+        segment(&mut b, 0xFF5E, &[0, 0, shift]);
+    }
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    b.extend_from_slice(&(12u32 + 2 + 2).to_be_bytes());
+    b.extend_from_slice(&[0, 1, 0xFF, 0x93, 0, 0, 0xFF, 0xD9]);
+    b
+}
+
+/// A tile decoded whole counts its subbands and synthesis toward
+/// `max_decoded_bytes`: a region-of-interest shift of 25 takes this 8-bit
+/// tile past the bit-planes the line-based paths hold.
+#[test]
+fn a_tile_decoded_whole_counts_toward_the_decoded_bytes() {
+    let side = 512u32;
+    let limits = Limits::default().max_decoded_bytes(21 * u64::from(side * side));
+    let mut decoder = Decoder::new();
+    let line = empty_tile(side, None);
+    let cs = Codestream::parse_with_limits(&line, Mode::Lenient, limits).unwrap();
+    assert!(decoder.decode(&cs, &line, &DecodeRequest::new()).is_ok());
+    assert!(
+        decoder
+            .decode_planes(&cs, &line, &DecodeRequest::new())
+            .is_ok()
+    );
+    let deep = empty_tile(side, Some(25));
+    let cs = Codestream::parse_with_limits(&deep, Mode::Lenient, limits).unwrap();
+    let r = decoder.decode(&cs, &deep, &DecodeRequest::new());
+    assert!(
+        matches!(r, Err(Error::LimitExceeded { .. })),
+        "{:?}",
+        r.err()
+    );
+    let r = decoder.decode_planes(&cs, &deep, &DecodeRequest::new());
+    assert!(
+        matches!(r, Err(Error::LimitExceeded { .. })),
+        "{:?}",
+        r.err()
+    );
+    let cs = Codestream::parse(&deep, Mode::Lenient).unwrap();
+    let image = decoder.decode(&cs, &deep, &DecodeRequest::new()).unwrap();
+    assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
+}
+
+/// A request that cannot give pixels fails before anything is decoded: here
+/// before a raised cancellation flag is seen.
+#[test]
+fn a_request_is_checked_before_decoding() {
+    let data = header_only(0, 0, 8, 8, 8, 8, 0);
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let flag = AtomicBool::new(true);
+    let mut decoder = Decoder::new();
+    let req = DecodeRequest::new().format(PixelFormat::Rgb8).cancel(&flag);
+    let r = decoder.decode(&cs, &data, &req);
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{:?}", r.err());
+    let req = DecodeRequest::new()
+        .format(PixelFormat::Gray16)
+        .cancel(&flag);
+    let mut buf = vec![0u16; 63];
+    let r = decoder.decode_into(&cs, &data, &req, ImageMut::new_u16(&mut buf, 8, 8, 8));
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{:?}", r.err());
+    let mut buf = vec![0u8; 64];
+    let r = decoder.decode_into(&cs, &data, &req, ImageMut::new(&mut buf, 8, 8, 8));
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{:?}", r.err());
+    let mut buf = vec![0u16; 64];
+    let r = decoder.decode_into(&cs, &data, &req, ImageMut::new_u16(&mut buf, 8, 7, 8));
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{:?}", r.err());
+    let r = decoder.decode_into(&cs, &data, &req, ImageMut::new_u16(&mut buf, 8, 8, 8));
+    assert_eq!(r.err(), Some(Error::Cancelled));
 }
 
 fn decode_one(data: &[u8]) -> (Samples, u8) {

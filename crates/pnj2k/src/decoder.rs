@@ -174,6 +174,9 @@ pub struct Decoder {
     lines32: Vec<Vec<i32>>,
     lines_f: Vec<Vec<f32>>,
     bytes: Vec<Vec<u8>>,
+    /// The bytes the decode under way has counted against the limit
+    /// before any tile is decoded whole.
+    counted: u64,
 }
 
 impl Default for Decoder {
@@ -196,6 +199,7 @@ impl Default for Decoder {
             lines32: Vec::new(),
             lines_f: Vec::new(),
             bytes: Vec::new(),
+            counted: 0,
         }
     }
 }
@@ -323,29 +327,37 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
     ) -> Result<Image, Error> {
-        if let Some((format, w, h)) = fused_shape(cs, req)? {
-            let len = w as usize * h as usize * format.channels();
-            let mut pixels = vec![0; len];
-            let stride = w as usize * format.channels();
-            let run = self.run_pixels(cs, data, req, &mut pixels, stride, w, h)?;
+        let shape = shape(cs, req)?;
+        let len = shape.samples()?;
+        if shape.fused {
+            let counted = shape.bytes().saturating_add(line_bytes(cs));
+            limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
+            let mut pixels = output::filled(len, 0)?;
+            let stride = shape.width as usize * shape.format.channels();
+            let run = self.run_pixels(cs, data, req, &mut pixels, stride, shape.height, counted)?;
             return Ok(Image {
-                width: w,
-                height: h,
-                format,
+                width: shape.width,
+                height: shape.height,
+                format: shape.format,
                 pixels: Pixels::U8(pixels),
                 reach: run.reach,
                 warnings: run.warnings,
             });
         }
-        let mut out = self.run_planes(cs, data, req)?;
+        let extra = shape.bytes().saturating_add(shape.mapped);
+        let mut out = self.run_planes(cs, data, req, extra)?;
         out.planes = image_channels(cs, req, std::mem::take(&mut out.planes))?;
         let format = choose_format(&out.planes, req)?;
         let (w, h) = same_size(out.planes.iter().map(|p| (p.width, p.height)))?;
-        let len = w as usize * h as usize * format.channels();
+        if (format, w, h) != (shape.format, shape.width, shape.height) {
+            return Err(Error::InvalidRequest(
+                "the planes differ from the shape the headers give",
+            ));
+        }
         let mut pixels = if format.bits() == 8 {
-            Pixels::U8(vec![0; len])
+            Pixels::U8(output::filled(len, 0)?)
         } else {
-            Pixels::U16(vec![0; len])
+            Pixels::U16(output::filled(len, 0)?)
         };
         let stride = w as usize * format.channels();
         let mut target = match &mut pixels {
@@ -378,35 +390,35 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         mut out: ImageMut<'_>,
     ) -> Result<Decoded, Error> {
-        if let Some((format, w, h)) = fused_shape(cs, req)? {
-            if (w, h) != (out.width, out.height) {
-                return Err(Error::InvalidRequest(
-                    "the buffer's size differs from the image's",
-                ));
-            }
-            let needed = output::buffer_len(w, h, format.channels(), out.stride)?;
+        let shape = shape(cs, req)?;
+        if (shape.width, shape.height) != (out.width, out.height) {
+            return Err(Error::InvalidRequest(
+                "the buffer's size differs from the image's",
+            ));
+        }
+        out.check(shape.format)?;
+        // The caller's buffer counts as the output decode would allocate.
+        if shape.fused {
+            let counted = shape.bytes().saturating_add(line_bytes(cs));
+            limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
             let SamplesMut::U8(buf) = &mut out.samples else {
-                return Err(Error::InvalidRequest(
-                    "the buffer's sample width differs from the format's",
-                ));
+                unreachable!("an 8-bit format's buffer was checked to hold bytes");
             };
-            if buf.len() < needed {
-                return Err(Error::InvalidRequest("the buffer is too small"));
-            }
-            let run = self.run_pixels(cs, data, req, buf, out.stride, w, h)?;
+            let run = self.run_pixels(cs, data, req, buf, out.stride, shape.height, counted)?;
             return Ok(Decoded {
-                format,
+                format: shape.format,
                 reach: run.reach,
                 warnings: run.warnings,
             });
         }
-        let mut run = self.run_planes(cs, data, req)?;
+        let extra = shape.bytes().saturating_add(shape.mapped);
+        let mut run = self.run_planes(cs, data, req, extra)?;
         run.planes = image_channels(cs, req, std::mem::take(&mut run.planes))?;
         let format = choose_format(&run.planes, req)?;
         let (w, h) = same_size(run.planes.iter().map(|p| (p.width, p.height)))?;
-        if (w, h) != (out.width, out.height) {
+        if (format, w, h) != (shape.format, shape.width, shape.height) {
             return Err(Error::InvalidRequest(
-                "the buffer's size differs from the image's",
+                "the planes differ from the shape the headers give",
             ));
         }
         output::interleave(&run.planes, format, req.flip_rows, &mut out)?;
@@ -429,7 +441,7 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
     ) -> Result<Planes, Error> {
-        self.run_planes(cs, data, req)
+        self.run_planes(cs, data, req, 0)
     }
 
     fn start(
@@ -439,23 +451,14 @@ impl Decoder {
         req: &DecodeRequest<'_>,
     ) -> Result<(Range<u16>, Warnings), Error> {
         cs.check_data(data)?;
+        let comps = requested(cs, req)?;
         let mut w = Warnings::new(cs.mode);
         w.extend_from(cs.warnings());
-        let n = cs.siz.components.len();
-        let comps = req.components.clone().unwrap_or(0..n as u16);
-        if comps.is_empty() || usize::from(comps.end) > n {
-            return Err(Error::InvalidRequest(
-                "the components asked for are not in the image",
-            ));
-        }
-        if req.reduce > 32 {
-            return Err(Error::InvalidRequest(
-                "more levels discarded than a codestream can have",
-            ));
-        }
         Ok((comps, w))
     }
 
+    /// Decodes into 8-bit pixels, `counted` bytes having been counted
+    /// against the limit for the output and the lines.
     #[allow(clippy::too_many_arguments)]
     fn run_pixels(
         &mut self,
@@ -464,17 +467,13 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         out: &mut [u8],
         stride: usize,
-        width: u32,
         height: u32,
+        counted: u64,
     ) -> Result<Run, Error> {
         let (comps, mut w) = self.start(cs, data, req)?;
         let siz = &cs.siz;
-        let tile_area =
-            u64::from(siz.tw.min(siz.x1 - siz.x0)) * u64::from(siz.th.min(siz.y1 - siz.y0));
-        let bytes = 2 * 2 * tile_area * siz.components.len().min(4) as u64;
-        limits::check("decoded bytes", bytes, cs.limits.max_decoded_bytes)?;
+        self.counted = counted;
         let e = 1u64 << req.reduce;
-        let _ = width;
         let mut target = Target::Pixels {
             out,
             stride,
@@ -494,17 +493,20 @@ impl Decoder {
         })
     }
 
+    /// Decodes into planes, counting `extra` bytes beside the planes and the
+    /// lines against the limit: what the caller makes of the planes.
     fn run_planes(
         &mut self,
         cs: &Codestream,
         data: &[u8],
         req: &DecodeRequest<'_>,
+        extra: u64,
     ) -> Result<Planes, Error> {
         let (comps, mut w) = self.start(cs, data, req)?;
         let siz = &cs.siz;
         let n = siz.components.len();
         let mut planes = Vec::with_capacity(comps.len());
-        let mut bytes = 0u64;
+        let mut bytes = extra;
         for c in comps.clone() {
             let comp = siz.components[usize::from(c)];
             let dx = u64::from(comp.dx) << req.reduce;
@@ -516,24 +518,23 @@ impl Decoder {
                 y1: ceil_div(siz.y1, dy),
             };
             let wide = comp.precision > if req.float_planes { 16 } else { I32_PRECISION };
-            bytes += rect.area() * if wide { 8 } else { 4 };
+            bytes = bytes.saturating_add(rect.area() * if wide { 8 } else { 4 });
             planes.push((rect, comp, wide));
         }
-        let tile_area =
-            u64::from(siz.tw.min(siz.x1 - siz.x0)) * u64::from(siz.th.min(siz.y1 - siz.y0));
-        bytes += 2 * 8 * tile_area * n.min(4) as u64;
+        bytes = bytes.saturating_add(2 * 8 * tile_area(cs) * n.min(4) as u64);
         limits::check("decoded bytes", bytes, cs.limits.max_decoded_bytes)?;
+        self.counted = bytes;
         let mut planes: Vec<Plane> = planes
             .into_iter()
             .map(|(rect, comp, wide)| {
-                let len = rect.area() as usize;
+                let len = usize::try_from(rect.area()).map_err(|_| output::NO_MEMORY)?;
                 let samples = match (req.float_planes, wide) {
-                    (false, false) => Samples::I32(vec![0; len]),
-                    (false, true) => Samples::I64(vec![0; len]),
-                    (true, false) => Samples::F32(vec![0.0; len]),
-                    (true, true) => Samples::F64(vec![0.0; len]),
+                    (false, false) => Samples::I32(output::filled(len, 0)?),
+                    (false, true) => Samples::I64(output::filled(len, 0)?),
+                    (true, false) => Samples::F32(output::filled(len, 0.0)?),
+                    (true, true) => Samples::F64(output::filled(len, 0.0)?),
                 };
-                Plane {
+                Ok(Plane {
                     width: rect.width(),
                     height: rect.height(),
                     x0: rect.x0,
@@ -541,9 +542,9 @@ impl Decoder {
                     precision: comp.precision,
                     signed: comp.signed,
                     samples,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let mut reach = ReachAcc::new(cs.min_levels());
         {
             let mut target = Target::Planes(&mut planes);
@@ -873,6 +874,10 @@ impl Decoder {
         w: &mut Warnings,
     ) -> Result<(), Error> {
         let n = p.comps.len();
+        let pixels = matches!(target, Target::Pixels { .. });
+        let bytes = self.deep_bytes(cs, p, tile, req.reduce, mct, pixels);
+        let counted = self.counted.saturating_add(bytes);
+        limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
         let mut work: Vec<Option<(Work, Rect)>> = (0..n).map(|_| None).collect();
         for (c, slot) in work.iter_mut().enumerate() {
             if self.needed[c] {
@@ -880,7 +885,7 @@ impl Decoder {
             }
         }
         if mct {
-            colour_transform(&mut work[..3]);
+            colour_transform(&mut work[..3])?;
         }
         for c in comps.clone() {
             let c = usize::from(c);
@@ -900,7 +905,7 @@ impl Decoder {
                         y0: region.y0,
                         precision: comp.precision,
                         signed: comp.signed,
-                        samples: Samples::I32(vec![0; region.area() as usize]),
+                        samples: Samples::I32(output::filled(area_len(region)?, 0)?),
                     };
                     store(&mut plane, region, &wk);
                     put_plane(target, index, comps.len(), &plane);
@@ -908,6 +913,39 @@ impl Decoder {
             }
         }
         Ok(())
+    }
+
+    /// The most memory decoding a tile whole takes beside what the decode
+    /// has counted: every needed component's samples, at the width the
+    /// colour transform widens them to, and the most that decoding one,
+    /// widening one or making one a plane of pixels holds beside them.
+    /// Decoding a component holds its subbands, which together are as many
+    /// samples as it has, the resolution below and the one being made.
+    fn deep_bytes(
+        &self,
+        cs: &Codestream,
+        p: &TileParams,
+        tile: &Tile,
+        reduce: u8,
+        mct: bool,
+        pixels: bool,
+    ) -> u64 {
+        let needed = |c: usize| self.needed[c];
+        let wide = |c: usize| wide_work(cs, p, tile, c, tile.comps[c].levels - reduce);
+        let widened = mct && (0..3).any(wide);
+        let mut works = 0u64;
+        let mut beside = 0u64;
+        for c in (0..p.comps.len()).filter(|&c| needed(c)) {
+            let top = usize::from(tile.comps[c].levels - reduce);
+            let area = tile.comp_resolutions(c)[top].rect.area();
+            let size = if wide(c) || (widened && c < 3) { 8 } else { 4 };
+            works = works.saturating_add(area * size);
+            beside = beside.max(area * size * 3 / 2);
+            if pixels || widened {
+                beside = beside.max(area * 4);
+            }
+        }
+        works.saturating_add(beside)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -925,20 +963,21 @@ impl Decoder {
         let tc = tile.comps[c];
         let cp = &p.comps[c];
         let top = tc.levels - req.reduce;
-        let roi = i32::from(cp.roi_shift);
-        let max_planes = max_planes(tile, c, top, roi);
-        let precision = cs.siz.components[c].precision;
         let region = tile.comp_resolutions(c)[usize::from(top)].rect;
-        let work = if cp.style.reversible {
-            if precision > 26 || max_planes > 30 {
+        let wide = wide_work(cs, p, tile, c, top);
+        let work = match (cp.style.reversible, wide) {
+            (true, true) => {
                 Work::I64(self.decode_component::<i64>(data, p, t, c, top, req, tile, w)?)
-            } else {
+            }
+            (true, false) => {
                 Work::I32(self.decode_component::<i32>(data, p, t, c, top, req, tile, w)?)
             }
-        } else if precision > 16 {
-            Work::F64(self.decode_component::<f64>(data, p, t, c, top, req, tile, w)?)
-        } else {
-            Work::F32(self.decode_component::<f32>(data, p, t, c, top, req, tile, w)?)
+            (false, true) => {
+                Work::F64(self.decode_component::<f64>(data, p, t, c, top, req, tile, w)?)
+            }
+            (false, false) => {
+                Work::F32(self.decode_component::<f32>(data, p, t, c, top, req, tile, w)?)
+            }
         };
         Ok((work, region))
     }
@@ -964,7 +1003,7 @@ impl Decoder {
             let mut list = Vec::with_capacity(usize::from(res.band_count));
             for band in tile.res_bands(res) {
                 let bw = band.rect.width() as usize;
-                let mut buf = vec![T::default(); band.rect.area() as usize];
+                let mut buf = output::filled(area_len(band.rect)?, T::default())?;
                 let half_step = band.step / 2.0;
                 for blk in tile.band_blocks(band) {
                     if blk.passes == 0 {
@@ -1048,6 +1087,9 @@ impl Decoder {
                 data: &cur,
             };
             let rr = res.rect;
+            out.clear();
+            out.try_reserve_exact(area_len(rr)?)
+                .map_err(|_| output::NO_MEMORY)?;
             synthesize_level(
                 &ll,
                 &view(0),
@@ -1199,6 +1241,23 @@ fn max_planes(tile: &Tile, c: usize, top: u8, roi: i32) -> i32 {
         .map(|b| b.mb + roi)
         .max()
         .unwrap_or(0)
+}
+
+/// Whether component `c` of a tile decoded whole up to resolution `top`
+/// takes 64-bit samples.
+fn wide_work(cs: &Codestream, p: &TileParams, tile: &Tile, c: usize, top: u8) -> bool {
+    let cp = &p.comps[c];
+    let precision = cs.siz.components[c].precision;
+    if cp.style.reversible {
+        precision > 26 || max_planes(tile, c, top, i32::from(cp.roi_shift)) > 30
+    } else {
+        precision > 16
+    }
+}
+
+/// The samples of `rect`, where they can be held in memory.
+fn area_len(rect: Rect) -> Result<usize, Error> {
+    usize::try_from(rect.area()).map_err(|_| output::NO_MEMORY)
 }
 
 /// How component `c` of a tile is synthesised.
@@ -1491,32 +1550,92 @@ fn image_channels(
     }
 }
 
+/// The components a request decodes, where they and the levels it discards
+/// can be in the image.
+fn requested(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Range<u16>, Error> {
+    let n = cs.siz.components.len();
+    let comps = req.components.clone().unwrap_or(0..n as u16);
+    if comps.is_empty() || usize::from(comps.end) > n {
+        return Err(Error::InvalidRequest(
+            "the components asked for are not in the image",
+        ));
+    }
+    if req.reduce > 32 {
+        return Err(Error::InvalidRequest(
+            "more levels discarded than a codestream can have",
+        ));
+    }
+    Ok(comps)
+}
+
+/// What a decode into pixels gives, worked out from the headers before
+/// anything is decoded.
+struct Shape {
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    /// Whether the lines go straight into 8-bit pixels, with no planes.
+    fused: bool,
+    /// The bytes of the planes a JP2 palette makes of the components'
+    /// planes, held beside them.
+    mapped: u64,
+}
+
+impl Shape {
+    /// The samples of the pixels, where they can be held in memory.
+    fn samples(&self) -> Result<usize, Error> {
+        (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|v| v.checked_mul(self.format.channels()))
+            .ok_or(output::NO_MEMORY)
+    }
+
+    /// The bytes of the pixels.
+    fn bytes(&self) -> u64 {
+        let per_pixel = self.format.channels() as u64 * u64::from(self.format.bits() / 8);
+        u64::from(self.width)
+            .saturating_mul(u64::from(self.height))
+            .saturating_mul(per_pixel)
+    }
+}
+
+/// The samples of a tile's largest area, which the working memory of a
+/// tile's lines is counted by.
+fn tile_area(cs: &Codestream) -> u64 {
+    let siz = &cs.siz;
+    u64::from(siz.tw.min(siz.x1 - siz.x0)) * u64::from(siz.th.min(siz.y1 - siz.y0))
+}
+
+/// The working memory a decode into 8-bit pixels counts for the lines and
+/// strips of a tile: up to four components of four bytes per sample.
+fn line_bytes(cs: &Codestream) -> u64 {
+    2 * 2 * tile_area(cs) * cs.siz.components.len().min(MAX_CHANNELS) as u64
+}
+
 /// The format and size of a decode whose lines can go straight into
-/// 8-bit pixels, or `None` where it needs planes first.
+/// 8-bit pixels, or `None` where it needs planes first; `comps` are the
+/// components the request decodes.
 fn fused_shape(
     cs: &Codestream,
     req: &DecodeRequest<'_>,
-) -> Result<Option<(PixelFormat, u32, u32)>, Error> {
+    comps: &Range<u16>,
+) -> Option<(PixelFormat, u32, u32)> {
     if let Some(h) = cs.jp2_header()
         && req.components.is_none()
         && (h.palette.is_some() || !h.channels.is_empty())
     {
-        return Ok(None);
+        return None;
     }
     let siz = &cs.siz;
     let n = siz.components.len();
-    let comps = req.components.clone().unwrap_or(0..n as u16);
     let count = comps.len();
-    if comps.is_empty() || usize::from(comps.end) > n || count > MAX_CHANNELS {
-        return Ok(None);
+    if count > MAX_CHANNELS {
+        return None;
     }
     let format = match req.format {
         Some(f) if f.bits() == 8 && f.channels() == count => f,
-        Some(_) => return Ok(None),
-        None => match PixelFormat::from_channels(count, 8) {
-            Some(f) => f,
-            None => return Ok(None),
-        },
+        Some(_) => return None,
+        None => PixelFormat::from_channels(count, 8)?,
     };
     // The colour transform's components are decoded too.
     let mct = cs.main_params.mct
@@ -1535,17 +1654,12 @@ fn fused_shape(
         k.precision == 8 && !k.signed && k.dx == 1 && k.dy == 1
     };
     if !(first..last).all(plain) {
-        return Ok(None);
-    }
-    if req.reduce > 32 {
-        return Err(Error::InvalidRequest(
-            "more levels discarded than a codestream can have",
-        ));
+        return None;
     }
     let e = 1u64 << req.reduce;
     let w = ceil_div(siz.x1, e) - ceil_div(siz.x0, e);
     let h = ceil_div(siz.y1, e) - ceil_div(siz.y0, e);
-    Ok(Some((format, w, h)))
+    Some((format, w, h))
 }
 
 /// The pixel format, width and height of a decode of `req` into pixels,
@@ -1555,24 +1669,26 @@ pub(crate) fn decoded_shape(
     cs: &Codestream,
     req: &DecodeRequest<'_>,
 ) -> Result<(PixelFormat, u32, u32), Error> {
+    shape(cs, req).map(|s| (s.format, s.width, s.height))
+}
+
+/// What a decode of `req` into pixels gives, failing where the request
+/// cannot give pixels.
+fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
+    let comps = requested(cs, req)?;
+    if let Some((format, width, height)) = fused_shape(cs, req, &comps) {
+        return Ok(Shape {
+            format,
+            width,
+            height,
+            fused: true,
+            mapped: 0,
+        });
+    }
     let siz = &cs.siz;
-    let n = siz.components.len();
-    let comps = req.components.clone().unwrap_or(0..n as u16);
-    if comps.is_empty() || usize::from(comps.end) > n {
-        return Err(Error::InvalidRequest(
-            "the components asked for are not in the image",
-        ));
-    }
-    if req.reduce > 32 {
-        return Err(Error::InvalidRequest(
-            "more levels discarded than a codestream can have",
-        ));
-    }
-    if let Some(shape) = fused_shape(cs, req)? {
-        return Ok(shape);
-    }
     // The planes a decode makes, as width, height and precision, then the
     // channels a JP2 file's component mapping makes of them.
+    let mut mapped = 0u64;
     let mut planes: Vec<(u32, u32, u8)> = comps
         .map(|c| {
             let comp = siz.components[usize::from(c)];
@@ -1608,10 +1724,20 @@ pub(crate) fn decoded_shape(
                 }
             })
             .collect::<Result<_, _>>()?;
+        // Each mapped plane is counted at the widest samples.
+        mapped = planes.iter().fold(0u64, |sum, &(w, h, _)| {
+            sum.saturating_add(8 * u64::from(w) * u64::from(h))
+        });
     }
     let format = format_for(planes.len(), planes.iter().any(|p| p.2 > 8), req)?;
-    let (w, h) = same_size(planes.iter().map(|p| (p.0, p.1)))?;
-    Ok((format, w, h))
+    let (width, height) = same_size(planes.iter().map(|p| (p.0, p.1)))?;
+    Ok(Shape {
+        format,
+        width,
+        height,
+        fused: false,
+        mapped,
+    })
 }
 
 fn choose_format(planes: &[Plane], req: &DecodeRequest<'_>) -> Result<PixelFormat, Error> {
@@ -1775,18 +1901,18 @@ fn store(plane: &mut Plane, region: Rect, work: &Work) {
 
 /// The inverse colour transform (T.800 G.2 and G.3) on the first three
 /// components: the RCT for reversible components, the ICT otherwise.
-fn colour_transform(work: &mut [Option<(Work, Rect)>]) {
+fn colour_transform(work: &mut [Option<(Work, Rect)>]) -> Result<(), Error> {
     let [a, b, c] = work else {
-        return;
+        return Ok(());
     };
     let (Some((a, _)), Some((b, _)), Some((c, _))) = (a, b, c) else {
-        return;
+        return Ok(());
     };
     // Bring the three to one sample type.
     let wide_int = [&*a, &*b, &*c].iter().any(|w| matches!(w, Work::I64(_)));
     let wide_float = [&*a, &*b, &*c].iter().any(|w| matches!(w, Work::F64(_)));
     for w in [&mut *a, &mut *b, &mut *c] {
-        widen(w, wide_int, wide_float);
+        widen(w, wide_int, wide_float)?;
     }
     match (a, b, c) {
         (Work::I32(y), Work::I32(u), Work::I32(v)) => rct(y, u, v),
@@ -1804,14 +1930,25 @@ fn colour_transform(work: &mut [Option<(Work, Rect)>]) {
         }
         _ => {}
     }
+    Ok(())
 }
 
-fn widen(w: &mut Work, int: bool, float: bool) {
+/// Widens 32-bit samples to 64 bits: integers where `int`, floating point
+/// where `float`.
+fn widen(w: &mut Work, int: bool, float: bool) -> Result<(), Error> {
+    fn wider<A: Copy, B: From<A>>(v: &[A]) -> Result<Vec<B>, Error> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(v.len())
+            .map_err(|_| output::NO_MEMORY)?;
+        out.extend(v.iter().map(|&s| B::from(s)));
+        Ok(out)
+    }
     match w {
-        Work::I32(v) if int => *w = Work::I64(v.iter().map(|&s| i64::from(s)).collect()),
-        Work::F32(v) if float => *w = Work::F64(v.iter().map(|&s| f64::from(s)).collect()),
+        Work::I32(v) if int => *w = Work::I64(wider(v)?),
+        Work::F32(v) if float => *w = Work::F64(wider(v)?),
         _ => {}
     }
+    Ok(())
 }
 
 fn rct<T>(y: &mut [T], u: &mut [T], v: &mut [T])
