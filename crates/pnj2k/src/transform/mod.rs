@@ -26,16 +26,12 @@ pub(crate) trait Coef: Copy + Default + std::fmt::Debug + Send + 'static {
 /// the 9/7's four lifting steps.
 const MARGIN: usize = 4;
 
-/// Index `i` (relative to the line's start) reflected into `0..n`
-/// (PSE_O, F.3.7).
-fn reflect(i: isize, n: usize) -> usize {
-    let period = 2 * (n as isize - 1);
-    let m = i.rem_euclid(period);
-    if m >= n as isize {
-        (period - m) as usize
-    } else {
-        m as usize
-    }
+/// Index `i` reflected into `lo..hi` (PSE_O, F.3.7); `hi - lo` at least 2.
+pub(crate) fn reflect(i: i64, lo: i64, hi: i64) -> i64 {
+    let n = hi - lo;
+    let period = 2 * (n - 1);
+    let m = (i - lo).rem_euclid(period);
+    lo + if m >= n { period - m } else { m }
 }
 
 /// Copies `line` into `ext` with `MARGIN` reflected samples at each end.
@@ -44,7 +40,7 @@ fn extend<T: Copy + Default>(line: &[T], ext: &mut Vec<T>) {
     ext.clear();
     ext.resize(n + 2 * MARGIN, T::default());
     for (j, e) in ext.iter_mut().enumerate() {
-        *e = line[reflect(j as isize - MARGIN as isize, n)];
+        *e = line[reflect(j as i64 - MARGIN as i64, 0, n as i64) as usize];
     }
 }
 
@@ -95,12 +91,14 @@ macro_rules! reversible {
 reversible!(i32);
 reversible!(i64);
 
-// The 9/7 lifting parameters (T.800 Table F.4).
+// The 9/7 lifting parameters (T.800 Table F.4); [`kernels`] holds them in
+// `f32`.
 const ALPHA: f64 = -1.586_134_342_059_924;
 const BETA: f64 = -0.052_980_118_572_961;
 const GAMMA: f64 = 0.882_911_075_530_934;
 const DELTA: f64 = 0.443_506_852_043_971;
-const K: f64 = 1.230_174_104_914_001;
+/// The 9/7's scaling factor (Table F.4).
+pub(crate) const K: f64 = 1.230_174_104_914_001;
 
 macro_rules! irreversible {
     ($t:ty) => {

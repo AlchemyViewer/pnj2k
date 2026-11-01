@@ -31,7 +31,7 @@ use crate::error::Warnings;
 use crate::tier1::{self, Block, MAX_PLANES};
 use crate::tile::{Band, CodeBlock, Contribution, Orient, Tile};
 use crate::transform::kernels::{self, FIX, K};
-use crate::transform::vector;
+use crate::transform::{reflect, vector};
 use crate::{Error, Warning};
 use fearless_simd::Level as Isa;
 
@@ -354,14 +354,6 @@ impl<T: Lane> Strip<T> {
         }
         Ok(())
     }
-}
-
-/// Index `i` reflected into `lo..hi` (PSE_O, F.3.7); `hi - lo` at least 2.
-fn reflect(i: i64, lo: i64, hi: i64) -> i64 {
-    let n = hi - lo;
-    let period = 2 * (n - 1);
-    let m = (i - lo).rem_euclid(period);
-    lo + if m >= n { period - m } else { m }
 }
 
 /// One level of synthesis: the resolution `rect`, from the level below and

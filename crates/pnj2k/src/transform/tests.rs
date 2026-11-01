@@ -132,9 +132,11 @@ fn the_97_keeps_a_constant_signal() {
 
 #[test]
 fn reflection_is_whole_sample_symmetric() {
-    let r: Vec<usize> = (-4..8).map(|i| reflect(i, 4)).collect();
+    let r: Vec<i64> = (-4..8).map(|i| reflect(i, 0, 4)).collect();
     assert_eq!(r, [2, 3, 2, 1, 0, 1, 2, 3, 2, 1, 0, 1]);
-    assert_eq!(reflect(-3, 2), 1);
+    assert_eq!(reflect(-3, 0, 2), 1);
+    let r: Vec<i64> = (1..9).map(|i| reflect(i, 3, 6)).collect();
+    assert_eq!(r, [5, 4, 3, 4, 5, 4, 3, 4]);
 }
 
 #[test]

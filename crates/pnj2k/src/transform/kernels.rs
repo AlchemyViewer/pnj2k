@@ -23,12 +23,14 @@ use crate::tier1::fast::NEG;
 /// Fraction bits of the 16-bit irreversible path.
 pub(crate) const FIX: u32 = 13;
 
-// The 9/7 lifting parameters (T.800 Table F.4).
+pub(crate) use super::K;
+
+// The 9/7 lifting parameters in `f32`: the nearest `f32` to each of the
+// parent module's, but beta, one ulp larger in magnitude.
 pub(crate) const ALPHA: f32 = -1.586_134_3;
 pub(crate) const BETA: f32 = -0.052_980_12;
 pub(crate) const GAMMA: f32 = 0.882_911_1;
 pub(crate) const DELTA: f32 = 0.443_506_87;
-pub(crate) const K: f64 = 1.230_174_104_914_001;
 
 /// The lifting factors in Q15, for odd samples held at half their value:
 /// 2 delta, gamma / 2, -2 beta at 8 times its value, and -alpha / 2.

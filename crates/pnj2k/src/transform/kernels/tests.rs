@@ -24,6 +24,15 @@ fn the_q15_factors_are_the_lifting_parameters() {
     assert!(close(Q_CR_G, 1.0, 0.714_136));
 }
 
+#[test]
+fn the_f32_lifting_parameters_are_table_f4s() {
+    use crate::transform::{ALPHA as A, BETA as B, DELTA as D, GAMMA as G};
+    for (single, double) in [(ALPHA, A), (GAMMA, G), (DELTA, D)] {
+        assert_eq!(single.to_bits(), (double as f32).to_bits());
+    }
+    assert_eq!(BETA.to_bits(), (B as f32).to_bits() + 1);
+}
+
 fn sums(n: usize) -> impl Strategy<Value = (Vec<i16>, Vec<i16>, Vec<i16>)> {
     // Lines within a component's range of 8-bit samples and the transform's
     // gain, so that nothing wraps.
