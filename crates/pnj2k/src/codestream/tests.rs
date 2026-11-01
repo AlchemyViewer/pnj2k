@@ -953,3 +953,90 @@ fn min_levels_counts_only_the_levels_components_take() {
     .concat());
     assert_eq!(lenient(&b).min_levels(), 0);
 }
+
+/// A 64x64 RGBA texture as the encoder writes it for Second Life, its
+/// pixels drawn from `seed`.
+fn texture(seed: u8) -> Vec<u8> {
+    let rgba: Vec<u8> = (0..64 * 64u32)
+        .flat_map(|i| [(i % 64 * 4) as u8 ^ seed, seed, (i / 64) as u8, 255])
+        .collect();
+    let image = crate::ImageRef::new(&rgba, 64, 64, 64 * 4, 4);
+    crate::Encoder::new(crate::EncodeParams::second_life())
+        .encode(&image)
+        .unwrap()
+}
+
+#[test]
+fn data_must_begin_with_every_byte_parsed() {
+    let (a, b) = (texture(0), texture(200));
+    let sot = |d: &[u8]| d.windows(2).position(|w| w == [0xFF, 0x90]).unwrap();
+    assert_eq!(a[..sot(&a)], b[..sot(&b)], "the main headers differ");
+    let n = 600.min(a.len()).min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let req = crate::DecodeRequest::new();
+    let mut cs = lenient(a);
+    let decode = |cs: &Codestream, data: &[u8]| crate::Decoder::new().decode(cs, data, &req).err();
+    assert_eq!(decode(&cs, a), None);
+    // Another texture with the same main header, cut to the same length.
+    assert_eq!(decode(&cs, b), Some(Error::DataMismatch));
+    assert_eq!(cs.reach(b).err(), Some(Error::DataMismatch));
+    // A shorter prefix than was parsed.
+    assert_eq!(decode(&cs, &a[..n - 1]), Some(Error::DataMismatch));
+    // A longer one of the same data.
+    let longer = texture(0);
+    assert_eq!(decode(&cs, &longer), None);
+    // Packets read by extend are not taken for another texture's.
+    cs.extend(a).unwrap();
+    assert_eq!(decode(&cs, b), Some(Error::DataMismatch));
+    assert_eq!(cs.extend(b), Err(Error::DataMismatch));
+}
+
+#[test]
+#[ignore = "times the data check against decodes: run with --release --ignored"]
+fn the_data_check_costs_little_beside_a_decode() {
+    let mut state = 1u32;
+    let rgba: Vec<u8> = (0..1024 * 1024 * 4)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let image = crate::ImageRef::new(&rgba, 1024, 1024, 1024 * 4, 4);
+    let params = crate::EncodeParams::second_life().reversible(true);
+    let data = crate::Encoder::new(params).encode(&image).unwrap();
+    assert!(data.len() > 1 << 20, "{} bytes", data.len());
+    let mut decoder = crate::Decoder::new();
+    for len in [600, 32 << 10, 1 << 20] {
+        let prefix = &data[..len];
+        let cs = lenient(prefix);
+        let time = |f: &mut dyn FnMut()| {
+            (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let checks = 100u32;
+        let check = time(&mut || {
+            for _ in 0..checks {
+                cs.check_data(std::hint::black_box(prefix)).unwrap();
+            }
+        }) / checks;
+        let decode = time(&mut || {
+            decoder
+                .decode(&cs, prefix, &crate::DecodeRequest::new())
+                .unwrap();
+        });
+        let share = check.as_secs_f64() / decode.as_secs_f64();
+        println!(
+            "{len} bytes: check {check:?}, decode {decode:?}, {:.3}%",
+            share * 100.0
+        );
+        assert!(share < 0.01, "{len} bytes: {:.3}%", share * 100.0);
+    }
+}

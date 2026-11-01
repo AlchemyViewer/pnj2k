@@ -53,8 +53,11 @@ pub enum Error {
     /// The request cannot be met for this codestream.
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
-    /// The data passed to a decode is not the data the codestream was
-    /// parsed from, or a shorter prefix of it.
+    /// The data passed to a decode, a reach or an extend does not begin with
+    /// the data the codestream was parsed from: it is shorter, or its first
+    /// bytes, as many as were parsed, differ from them. They are compared
+    /// by a 64-bit digest of them all, so data that differs is taken for
+    /// the same only by a chance of about one in 2^64.
     #[error("the data is not the data the codestream was parsed from")]
     DataMismatch,
     /// Strict mode met something lenient mode would have worked around.

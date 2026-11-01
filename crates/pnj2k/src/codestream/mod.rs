@@ -127,7 +127,10 @@ fn latin_9(b: u8) -> char {
 /// It holds no reference to the data it was parsed from: every decode is
 /// handed the data again, the same bytes or a longer prefix of them, so
 /// that a buffer that grows as bytes arrive can be reallocated between
-/// decodes. One parse serves any number of decodes, on any thread.
+/// decodes. Each call that takes the data checks that it begins with every
+/// byte parsed, by a 64-bit digest of them all, and fails with
+/// [`Error::DataMismatch`] otherwise. One parse serves any number of
+/// decodes, on any thread.
 ///
 /// ```
 /// # let bytes = pnj2k::doc_sample();
@@ -149,11 +152,9 @@ pub struct Codestream {
     warnings: Vec<Warning>,
     comments: Vec<Comment>,
     jp2: Option<Jp2Header>,
-    header_start: usize,
-    header_end: usize,
-    header_digest: u64,
-    /// The length of the data parsed.
+    /// The length of the data parsed, and its [`digest`].
     data_len: usize,
+    data_digest: u64,
     /// Every tile's packets as read by [`extend`](Self::extend).
     pub(crate) packets: Option<Box<Packets>>,
 }
@@ -261,9 +262,9 @@ impl Codestream {
         levels
     }
 
-    /// Takes a longer prefix of the same data: the headers it adds are
-    /// parsed, and every tile's packets are read, carrying on from where the
-    /// last call stopped, so that a prefix that grows is read once.
+    /// Takes a longer prefix of the same data: every header is parsed again,
+    /// and every tile's packets are read, carrying on from where the last
+    /// call stopped, so that a prefix that grows has its packets read once.
     /// Decodes and [`reach`](Self::reach) given exactly `data` then use the
     /// packets read here rather than reading them again.
     ///
@@ -278,13 +279,10 @@ impl Codestream {
     ///
     /// # Errors
     ///
-    /// [`Error::DataMismatch`] where `data` is shorter than the data
-    /// already parsed or its main header differs; as [`parse`](Self::parse);
-    /// and in strict mode [`Error::Strict`] for damaged packets.
+    /// [`Error::DataMismatch`] where `data` does not begin with the data
+    /// already parsed; as [`parse`](Self::parse); and in strict mode
+    /// [`Error::Strict`] for damaged packets.
     pub fn extend(&mut self, data: &[u8]) -> Result<(), Error> {
-        if data.len() < self.data_len {
-            return Err(Error::DataMismatch);
-        }
         self.check_data(data)?;
         let mut next = Self::parse_with_limits(data, self.mode, self.limits)?;
         let mut packets = self.packets.take().map(|p| *p).unwrap_or_default();
@@ -300,9 +298,9 @@ impl Codestream {
     ///
     /// # Errors
     ///
-    /// [`Error::DataMismatch`] where `data` is not what the codestream was
-    /// parsed from; [`Error::LimitExceeded`]; and in strict mode
-    /// [`Error::Strict`] for damaged packets.
+    /// [`Error::DataMismatch`] where `data` does not begin with the data the
+    /// codestream was parsed from; [`Error::LimitExceeded`]; and in strict
+    /// mode [`Error::Strict`] for damaged packets.
     pub fn reach(&self, data: &[u8]) -> Result<Reach, Error> {
         crate::decoder::reach(self, data)
     }
@@ -352,16 +350,14 @@ impl Codestream {
             .unwrap_or(&self.main_params)
     }
 
-    /// Checks that `data` is what the codestream was parsed from: its main
-    /// header is the same.
+    /// Checks that `data` begins with the data the codestream was parsed
+    /// from: it is as long or longer, and the digest of its first bytes, as
+    /// many as were parsed, is the parsed data's.
     pub(crate) fn check_data(&self, data: &[u8]) -> Result<(), Error> {
-        let header = data
-            .get(self.header_start..self.header_end)
-            .ok_or(Error::DataMismatch)?;
-        if fnv1a(header) != self.header_digest {
-            return Err(Error::DataMismatch);
+        match data.get(..self.data_len) {
+            Some(parsed) if digest(parsed) == self.data_digest => Ok(()),
+            _ => Err(Error::DataMismatch),
         }
-        Ok(())
     }
 }
 
@@ -383,13 +379,49 @@ fn default_cod() -> Cod {
     }
 }
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
+/// A 64-bit digest of `bytes`, which data that differs in any byte or in
+/// length matches by chance about once in 2^64; no defence against data
+/// made to match. It reads eight bytes at a time into four lanes, each
+/// step a bijection of its lane (an xor, an odd multiply and an xor-shift),
+/// fast enough to take over the whole of a codestream at every decode.
+fn digest(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let step = |h: u64, w: u64| {
+        let h = (h ^ w).wrapping_mul(K);
+        h ^ h >> 29
+    };
+    let word = |w: &[u8; 8]| u64::from_le_bytes(*w);
+    let mut lanes = [
+        0x243F_6A88_85A3_08D3,
+        0x1319_8A2E_0370_7344,
+        0xA409_3822_299F_31D0,
+        0x082E_FA98_EC4E_6C89,
+    ];
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    for block in blocks {
+        let (words, _) = block.as_chunks::<8>();
+        for (lane, w) in lanes.iter_mut().zip(words) {
+            *lane = step(*lane, word(w));
+        }
     }
-    h
+    let mut h = bytes.len() as u64;
+    for lane in lanes {
+        h = step(h, lane);
+    }
+    let (words, rest) = tail.as_chunks::<8>();
+    for w in words {
+        h = step(h, word(w));
+    }
+    let mut last = [0; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    h = step(h, word(&last));
+    // MurmurHash3's finaliser, so that every input bit reaches every output
+    // bit.
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    h ^ h >> 33
 }
 
 /// The first position at or after `from`, before `end`, where a marker
@@ -497,17 +529,17 @@ impl<'a> Parser<'a> {
         let mut main = CodingParams::default();
 
         // The main header, up to the first SOT.
-        let header_end = loop {
+        loop {
             let Some(code) = self.code(pos) else {
                 // The data ends between marker segments: the main header
                 // may be whole, with nothing after it.
                 if pos + 2 > end && pos <= end && main.cod.is_some() && main.qcd.is_some() {
-                    break pos;
+                    break;
                 }
                 return Err(Error::Truncated);
             };
             if code == SOT || code == EOC {
-                break pos;
+                break;
             }
             if is_lengthless(code) {
                 pos += 2;
@@ -533,7 +565,7 @@ impl<'a> Parser<'a> {
                 })?;
             }
             pos = skip_unexpected(data, pos, end, code, valid_in_main_header);
-        };
+        }
         let Some(cod) = main.cod else {
             return Err(Error::Invalid {
                 what: "main header without COD",
@@ -633,10 +665,8 @@ impl<'a> Parser<'a> {
             limits: self.limits,
             comments: self.comments,
             jp2: self.jp2,
-            header_start: self.start,
-            header_end,
-            header_digest: fnv1a(&data[self.start..header_end]),
             data_len: data.len(),
+            data_digest: digest(data),
             packets: None,
             warnings: self.w.into_vec(),
         })
