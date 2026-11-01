@@ -551,9 +551,15 @@ impl Reader<'_, '_> {
                     matches!(bad, Bad::Invalid) || whole || self.headers != Headers::Inline;
                 self.end_part();
                 if damaged {
-                    // Damage ends the tile-part for every longer prefix too.
-                    self.ended = true;
-                    self.headers_ended |= self.headers == Headers::PerTile;
+                    if self.headers == Headers::PerTile && matches!(bad, Bad::Cut) {
+                        // A PPT header the packed headers cut short: a later
+                        // tile-part's segment may hold the rest of it.
+                        self.cut(start);
+                    } else {
+                        // Damage ends the tile-part for every longer prefix.
+                        self.ended = true;
+                        self.headers_ended |= self.headers == Headers::PerTile;
+                    }
                     return self.warn(Warning::BadPacketHeader { tile: self.tile });
                 }
                 self.cut(start);
@@ -1042,6 +1048,29 @@ mod tests {
         tile_part(&mut b, 1, 2, &ppt, &[0x55, 0x66, 0x77, 0x08], 0);
         b.extend_from_slice(&[0xFF, 0xD9]);
         let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
+        assert_eq!(resumed, fresh);
+    }
+
+    /// A packet header PPT holds can run on into a later tile-part's PPT
+    /// segment: one the packed headers cut short is read again once that
+    /// tile-part arrives.
+    #[test]
+    fn a_ppt_header_cut_short_is_read_again() {
+        let mut b = main_header(1, 0);
+        // The first layer's header, split between the two segments: one
+        // pass of four bytes, its length a bit longer than the default;
+        // then the second layer's, empty.
+        let mut ppt = Vec::new();
+        segment(&mut ppt, 0xFF61, &[0, 0xE9]);
+        tile_part(&mut b, 0, 2, &ppt, &[0x11, 0x22, 0x33, 0x44], 0);
+        let cut = b.len();
+        let mut ppt = Vec::new();
+        segment(&mut ppt, 0xFF61, &[1, 0, 0]);
+        tile_part(&mut b, 1, 2, &ppt, &[], 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
+        assert_eq!(fresh.0.len(), 1);
+        assert_eq!(fresh.1, []);
         assert_eq!(resumed, fresh);
     }
 
