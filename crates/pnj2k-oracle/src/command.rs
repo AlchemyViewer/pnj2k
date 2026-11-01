@@ -1,4 +1,4 @@
-//! A reference decoder run as a command-line tool.
+//! A reference decoder or encoder run as a command-line tool.
 //!
 //! The command line is a template held in an environment variable, split on
 //! whitespace, with double quotes around any argument holding spaces. Three
@@ -338,5 +338,127 @@ mod tests {
         assert_eq!((p.width, p.height, p.channels), (2, 1, 2));
         assert_eq!(p.data, [1, 3, 2, 4]);
         assert!(interleave(&[(2, 1, vec![1, 2]), (1, 1, vec![3])]).is_err());
+    }
+}
+
+/// An encoder run as a command-line tool, from a template held in an
+/// environment variable, as [`Command`] runs a decoder. Four placeholders
+/// are replaced in each argument:
+///
+/// | Placeholder | Replaced by |
+/// |---|---|
+/// | `{in}` | a comma-separated list of binary PGM files, one per component, for the tool to read |
+/// | `{out}` | the codestream file for the tool to write |
+/// | `{rates}` | each quality layer's size, cumulative, as bits a pixel, comma-separated |
+/// | `{layers}` | the number of quality layers |
+///
+/// ```text
+/// PNJ2K_REF_ENCODE="C:\tools\encode.exe -i {in} -o {out} -rate {rates} Clayers={layers}"
+/// ```
+#[derive(Debug)]
+pub struct EncodeCommand {
+    name: String,
+    template: Vec<String>,
+    dir: PathBuf,
+}
+
+impl EncodeCommand {
+    /// The encoder whose template the environment variable `var` holds, or
+    /// `None` where it is unset.
+    ///
+    /// # Errors
+    ///
+    /// The template is empty or has no `{in}` or `{out}`.
+    pub fn from_env(var: &str) -> Option<Result<Self, Error>> {
+        let template = env::var(var).ok()?;
+        Some(Self::new(var, &template))
+    }
+
+    /// An encoder named `name` that runs `template`.
+    ///
+    /// # Errors
+    ///
+    /// The template is empty or has no `{in}` or `{out}`.
+    pub fn new(name: &str, template: &str) -> Result<Self, Error> {
+        let template = split(template)?;
+        let has = |p: &str| template.iter().any(|a| a.contains(p));
+        if template.is_empty() || !has("{in}") || !has("{out}") {
+            return Err(Error::new(format!(
+                "{name}: a template needs {{in}} and {{out}}"
+            )));
+        }
+        static INSTANCES: AtomicU32 = AtomicU32::new(0);
+        let n = INSTANCES.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("pnj2k-oracle-enc-{}-{n}", process::id()));
+        Ok(Self {
+            name: name.to_owned(),
+            template,
+            dir,
+        })
+    }
+
+    /// The tool's name, its variable's.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Encodes `comps` interleaved 8-bit channels of a `width` by `height`
+    /// image, rows top to bottom, with quality layers ending at
+    /// `layer_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// The files cannot be written or read, or the tool fails.
+    pub fn encode(
+        &mut self,
+        px: &[u8],
+        width: u32,
+        height: u32,
+        comps: u8,
+        layer_bytes: &[u32],
+    ) -> Result<Vec<u8>, Error> {
+        fs::create_dir_all(&self.dir).map_err(|e| Error::new(e.to_string()))?;
+        let n = usize::from(comps);
+        let mut inputs = Vec::with_capacity(n);
+        for c in 0..n {
+            let path = self.dir.join(format!("in{c}.pgm"));
+            let mut file = format!("P5\n{width} {height}\n255\n").into_bytes();
+            file.extend(px.iter().skip(c).step_by(n));
+            fs::write(&path, file).map_err(|e| Error::new(e.to_string()))?;
+            inputs.push(path.display().to_string());
+        }
+        let out = self.dir.join("out.j2c");
+        let _ = fs::remove_file(&out);
+        let pixels = f64::from(width) * f64::from(height);
+        let rates = layer_bytes
+            .iter()
+            .map(|&b| format!("{:.6}", f64::from(b) * 8.0 / pixels))
+            .collect::<Vec<_>>()
+            .join(",");
+        let args: Vec<String> = self
+            .template
+            .iter()
+            .map(|a| {
+                a.replace("{in}", &inputs.join(","))
+                    .replace("{out}", &out.display().to_string())
+                    .replace("{rates}", &rates)
+                    .replace("{layers}", &layer_bytes.len().to_string())
+            })
+            .collect();
+        let output = process::Command::new(&args[0])
+            .args(&args[1..])
+            .output()
+            .map_err(|e| Error::new(format!("{}: {e}", args[0])))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::new(format!("{}: {}", output.status, stderr.trim())));
+        }
+        fs::read(&out).map_err(|e| Error::new(format!("{}: {e}", out.display())))
+    }
+}
+
+impl Drop for EncodeCommand {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }

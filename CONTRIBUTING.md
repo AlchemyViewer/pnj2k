@@ -94,6 +94,7 @@ kernel, which runs at that level through `fearless_simd::dispatch!`.
 | `PNJ2K_CORPUS` | A sample of real-world codestreams with a `manifest.tsv` | `cargo xtask corpus` |
 | `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5 tree with `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature | your OpenJPEG build |
 | `PNJ2K_REF_DECODE` | Another decoder's command line, as a template (`pnj2k_oracle::command`) | you |
+| `PNJ2K_REF_ENCODE` | Another encoder's command line, as a template (`pnj2k_oracle::command::EncodeCommand`) | you |
 
 The tests that read them:
 
@@ -116,9 +117,11 @@ cargo nextest run -p pnj2k-oracle --features openjpeg --release --run-ignored on
 
 `fuzz/` holds [cargo-fuzz] targets in a workspace of its own: `parse`
 (parsing and probing any bytes), `decode` (decoding any bytes, cut at any
-length and at any discard, within tight limits) and `extend` (a codestream
+length and at any discard, within tight limits), `extend` (a codestream
 extended over growing prefixes of any bytes, which must decode each as one
-parsed afresh does). Fuzzing needs a nightly toolchain:
+parsed afresh does) and `encode` (encoding any image, which must decode in
+strict mode at every discard, with every layer where the encoder says, and
+exactly where lossless). Fuzzing needs a nightly toolchain:
 
 ```
 cd fuzz
@@ -140,6 +143,21 @@ pinned core, in release, counts their allocations, and compares every
 decode, the command-line reference's too, with OpenJPEG's; `--only
 OpenJPEG,pnj2k` times just those two. [docs/performance.md] describes the
 method and the numbers.
+
+`pnj2k-oracle`'s `encode_quality` (features `openjpeg` and `quality`)
+compares encoders on such a sample: each texture, decoded at full quality,
+encoded by pnj2k in the configurations named, by OpenJPEG as an
+OpenJPEG-based Second Life viewer uploads, and by the command-line encoder
+in `PNJ2K_REF_ENCODE`; each codestream cut at every layer's size and
+decoded at full size and with levels discarded; each decode scored by PSNR,
+SSIM and SSIMULACRA 2. `--check` decodes every pnj2k codestream in strict
+mode, in OpenJPEG and with `PNJ2K_REF_DECODE`; `--time` times the encoders
+on one thread:
+
+```
+cargo run -p pnj2k-oracle --features openjpeg,quality --release --bin encode_quality -- \
+  target/test-data/corpus --encoders pnj2k,openjpeg-w,ref --check
+```
 
 ## C API
 

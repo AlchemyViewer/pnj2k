@@ -38,3 +38,10 @@ path = "fuzz_targets/extend.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "encode"
+path = "fuzz_targets/encode.rs"
+test = false
+doc = false
+bench = false

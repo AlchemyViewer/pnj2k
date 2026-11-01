@@ -98,3 +98,20 @@ headers' tables; OpenJPEG makes 600 to 9,600 a decode and asks for 1 to 87
 MB.
 
 [fearless_simd]: https://crates.io/crates/fearless_simd
+
+## Encoding
+
+`pnj2k-oracle`'s `encode_quality --time` times encoders on one thread over
+a sample, the time of each encode alone. On the same machine, pinned to one
+core, over every fifth texture of the sample above (106 textures, 37.8
+megapixels):
+
+| Encoder | MP/s |
+|---|---|
+| pnj2k, defaults | 17.0 to 17.4 |
+| pnj2k, no quality cap | 16.5 to 16.8 |
+| OpenJPEG 2.5.4 as a Second Life viewer uploads | 10.8 to 10.9 |
+
+Tier-1 coding is about nine tenths of an encode; the passes no layer can
+take, about three fifths of what coding every pass would write, are not
+coded.

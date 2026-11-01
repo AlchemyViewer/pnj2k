@@ -85,6 +85,7 @@ unsafe extern "system" {
     fn opj_destroy_codec(codec: *mut c_void);
     fn opj_setup_decoder(codec: *mut c_void, parameters: *mut DParameters) -> c_int;
     fn opj_codec_set_threads(codec: *mut c_void, threads: c_int) -> c_int;
+    fn opj_decoder_set_strict_mode(codec: *mut c_void, strict: c_int) -> c_int;
     fn opj_set_error_handler(codec: *mut c_void, f: Option<MsgFn>, user: *mut c_void) -> c_int;
     fn opj_set_warning_handler(codec: *mut c_void, f: Option<MsgFn>, user: *mut c_void) -> c_int;
     fn opj_set_info_handler(codec: *mut c_void, f: Option<MsgFn>, user: *mut c_void) -> c_int;
@@ -119,6 +120,75 @@ pub fn version() -> String {
         .into_owned()
 }
 
+unsafe extern "C" {
+    fn pnj2k_oracle_opj_encode(
+        px: *const u8,
+        w: c_int,
+        h: c_int,
+        comps: c_int,
+        reversible: c_int,
+        layer_bytes: *const c_uint,
+        layers: c_int,
+        weighted: c_int,
+        out: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> c_int;
+    fn pnj2k_oracle_opj_free(data: *mut u8);
+}
+
+/// Encodes `comps` interleaved 8-bit channels of a `width` by `height`
+/// image, rows top to bottom, as an OpenJPEG-based Second Life viewer
+/// uploads it: one tile, LRCP, the colour transform on three or more
+/// components, quality layers ending at `layer_bytes` (0 for an unbounded
+/// last layer), and fewer levels where a side is too short for OpenJPEG to
+/// take five. `weighted` sets the viewer's component weights 1, 0.3, 0.3
+/// and 1 through its patched OpenJPEG.
+///
+/// # Errors
+///
+/// OpenJPEG refused the image or the parameters.
+pub fn encode(
+    px: &[u8],
+    width: u32,
+    height: u32,
+    comps: u8,
+    reversible: bool,
+    layer_bytes: &[u32],
+    weighted: bool,
+) -> Result<Vec<u8>, Error> {
+    let need = width as usize * height as usize * usize::from(comps);
+    if px.len() < need || layer_bytes.is_empty() {
+        return Err(Error::new("encode: short buffer or no layers"));
+    }
+    let mut out = ptr::null_mut();
+    let mut len = 0usize;
+    // SAFETY: px holds width x height x comps samples, layer_bytes holds
+    // `layers` entries, and out and len are written by the shim on success.
+    let status = unsafe {
+        pnj2k_oracle_opj_encode(
+            px.as_ptr(),
+            width as c_int,
+            height as c_int,
+            c_int::from(comps),
+            c_int::from(reversible),
+            layer_bytes.as_ptr(),
+            layer_bytes.len() as c_int,
+            c_int::from(weighted),
+            &mut out,
+            &mut len,
+        )
+    };
+    if status != 0 || out.is_null() {
+        return Err(Error::new("OpenJPEG could not encode the image"));
+    }
+    // SAFETY: on success the shim gives `len` bytes at `out`, which it
+    // allocated and which pnj2k_oracle_opj_free releases.
+    let bytes = unsafe { slice::from_raw_parts(out, len) }.to_vec();
+    // SAFETY: as above; released once.
+    unsafe { pnj2k_oracle_opj_free(out) };
+    Ok(bytes)
+}
+
 /// A component as OpenJPEG decodes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plane {
@@ -145,7 +215,7 @@ pub struct Plane {
 ///
 /// Whatever OpenJPEG reports.
 pub fn decode_planes(data: &[u8], reduce: u32, layers: u32) -> Result<Vec<Plane>, Error> {
-    decode_with(data, reduce, layers, |comps| {
+    decode_with(data, reduce, layers, true, |comps| {
         Ok(comps
             .iter()
             .map(|c| Plane {
@@ -171,8 +241,19 @@ impl Decoder for OpenJpeg {
     }
 
     fn decode(&mut self, data: &[u8], reduce: u8) -> Result<Pixels, Error> {
-        decode_with(data, u32::from(reduce), 0, interleave)
+        decode_with(data, u32::from(reduce), 0, true, interleave)
     }
+}
+
+/// Decodes `data` as a viewer built on OpenJPEG decodes a texture's prefix:
+/// with strict mode off, so that a truncated tile-part decodes to what its
+/// whole packets hold.
+///
+/// # Errors
+///
+/// Whatever OpenJPEG reports.
+pub fn decode_lenient(data: &[u8], reduce: u8) -> Result<Pixels, Error> {
+    decode_with(data, u32::from(reduce), 0, false, interleave)
 }
 
 /// Interleaves equally sized components into 8-bit samples, level shifting
@@ -321,6 +402,7 @@ fn decode_with<T>(
     data: &[u8],
     reduce: u32,
     layers: u32,
+    strict: bool,
     take: impl FnOnce(&[ImageComp]) -> Result<T, Error>,
 ) -> Result<T, Error> {
     // Declared first so that they are dropped last, after the codec and the
@@ -360,6 +442,10 @@ fn decode_with<T>(
     }
     // SAFETY: the codec is live and set up, and no header is read yet.
     unsafe { opj_codec_set_threads(codec.0, 0) };
+    if !strict {
+        // SAFETY: as above.
+        unsafe { opj_decoder_set_strict_mode(codec.0, 0) };
+    }
 
     // SAFETY: opj_stream_create returns a stream the guard owns, or null.
     let stream = Stream(unsafe { opj_stream_create(STREAM_CHUNK, 1) });

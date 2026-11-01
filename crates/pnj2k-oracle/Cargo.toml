@@ -12,16 +12,26 @@ publish = false
 openjpeg = []
 hayro = ["dep:hayro-jpeg2000"]
 j2k = ["dep:j2k"]
-all = ["openjpeg", "hayro", "j2k"]
+all = ["openjpeg", "hayro", "j2k", "quality"]
+# SSIMULACRA 2, for the encoder's quality comparisons.
+quality = ["dep:ssimulacra2"]
 
 [dependencies]
 pnj2k.workspace = true
 hayro-jpeg2000 = { version = "0.4.1", default-features = false, features = ["std", "simd"], optional = true }
 j2k = { version = "0.13.1", optional = true }
+ssimulacra2 = { version = "0.5.1", default-features = false, optional = true }
+
+[build-dependencies]
+cc = "1.2.62"
 
 [[bin]]
 name = "baseline"
 required-features = ["openjpeg"]
+
+[[bin]]
+name = "encode_quality"
+required-features = ["openjpeg", "quality"]
 
 [lints]
 workspace = true

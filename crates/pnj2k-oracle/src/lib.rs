@@ -25,6 +25,7 @@ pub mod command;
 pub mod facts;
 mod pgm;
 pub mod pnj2k_codec;
+pub mod quality;
 
 #[cfg(all(feature = "openjpeg", target_env = "msvc"))]
 mod crt_heap;
