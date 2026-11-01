@@ -251,6 +251,18 @@ fn band_rect(tc: Rect, nb: u32, orient: Orient) -> Rect {
     }
 }
 
+/// The precincts across and down a resolution of area `rr` whose
+/// precincts are 2^`ppx` by 2^`ppy` (T.800 B.6): none where it is empty.
+pub(crate) fn precinct_counts(rr: Rect, ppx: u8, ppy: u8) -> (u32, u32) {
+    if rr.is_empty() {
+        return (0, 0);
+    }
+    let count = |lo: u32, hi: u32, e: u8| {
+        (ceil_div_pow2(hi.into(), e.into()) - (u64::from(lo) >> e)) as u32
+    };
+    (count(rr.x0, rr.x1, ppx), count(rr.y0, rr.y1, ppy))
+}
+
 /// A tile-component's area on its own grid.
 pub(crate) fn component_rect(tile: Rect, dx: u32, dy: u32) -> Rect {
     Rect {
@@ -296,14 +308,7 @@ impl Tile {
             for r in 0..=levels {
                 let rr = rect_at_level(crect, u32::from(levels - r));
                 let (ppx, ppy) = cp.style.precinct(r.into());
-                let (pw, ph) = if rr.is_empty() {
-                    (0, 0)
-                } else {
-                    let count = |lo: u32, hi: u32, e: u8| {
-                        (ceil_div_pow2(hi.into(), e.into()) - (u64::from(lo) >> e)) as u32
-                    };
-                    (count(rr.x0, rr.x1, ppx), count(rr.y0, rr.y1, ppy))
-                };
+                let (pw, ph) = precinct_counts(rr, ppx, ppy);
                 precincts += u64::from(pw) * u64::from(ph);
                 limits::check("precincts in a tile", precincts, cs.limits.max_code_blocks)?;
                 let orients: &[Orient] = if r == 0 {

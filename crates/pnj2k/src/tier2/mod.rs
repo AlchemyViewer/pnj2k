@@ -179,7 +179,7 @@ pub(crate) struct Scratch {
     packed: Vec<u8>,
     entries: Vec<Entry>,
     lens: Vec<(u32, u32)>,
-    steps: Vec<(u64, u64)>,
+    walk: progression::Walk,
     log: Vec<Change>,
     /// Packets the reader has been asked to read.
     #[cfg(test)]
@@ -429,10 +429,10 @@ pub(crate) fn read(
         passed,
         wait: 0,
     };
-    let mut steps = std::mem::take(&mut r.s.steps);
-    let mut order = Order::new(rect, p.layers, p.progression, &p.pocs, &mut steps);
+    let mut walk = std::mem::take(&mut r.s.walk);
+    let mut order = Order::new(rect, p.layers, p.progression, &p.pocs, &mut walk);
     let walked = order.visit(tile, |tile, pkt| r.packet(pkt, tile));
-    r.s.steps = steps;
+    r.s.walk = walk;
     if let Some(res) = resume {
         res.undo.clear();
         res.headers = Some(headers);

@@ -1,7 +1,18 @@
 //! The order of a tile's packets (T.800 B.12): the five progression
 //! orders, and the volumes progression order changes (POC) mark out.
+//!
+//! B.12.1.3 to B.12.1.5 write the position-driven orders as loops over
+//! every position of the reference grid where some precinct may start,
+//! and their NOTE says the loops are only one way to express the order.
+//! Those positions number width times height where two components'
+//! precincts are thin in opposite directions, however few precincts there
+//! are. The walk here instead merges each component and resolution's
+//! precincts, which start in raster order, by the position each starts
+//! at, so that its steps follow the precincts.
 
-use std::ops::ControlFlow;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::ops::{ControlFlow, Range};
 
 use crate::codestream::{Poc, Progression, Rect};
 use crate::tile::Tile;
@@ -26,6 +37,75 @@ struct Volume {
     order: Progression,
 }
 
+/// Where the precincts of one resolution start along one axis of the
+/// reference grid (T.800 B.12.1.3): precinct `k` on `(k + base) * step`,
+/// but precinct 0 on the tile's edge where the resolution does not begin
+/// on a precinct boundary.
+#[derive(Clone, Copy, Debug)]
+struct Axis {
+    edge: u64,
+    base: u64,
+    step: u64,
+    unaligned: bool,
+}
+
+impl Axis {
+    /// The axis of a resolution that begins at `tr0` on its own grid, `level`
+    /// levels below its component's full resolution, its component's
+    /// samples `d` apart and its precincts 2^`pp` wide, in a tile whose
+    /// edge is at `edge`.
+    fn new(edge: u64, d: u64, level: u32, tr0: u32, pp: u8) -> Self {
+        Self {
+            edge,
+            base: u64::from(tr0 >> pp),
+            step: shl(d, u32::from(pp) + level),
+            unaligned: tr0 & ((1 << pp) - 1) != 0,
+        }
+    }
+
+    /// Where precinct `k` starts.
+    fn start(&self, k: u32) -> u64 {
+        if k == 0 && self.unaligned {
+            self.edge
+        } else {
+            (u64::from(k) + self.base).saturating_mul(self.step)
+        }
+    }
+}
+
+/// One resolution's precincts in a position-driven walk: where they start,
+/// and the next to merge.
+#[derive(Clone, Copy, Debug)]
+struct Cursor {
+    comp: u16,
+    res: u8,
+    /// The resolution's index in [`Tile::resolutions`].
+    ri: u32,
+    /// Its first precinct in [`Tile::precincts`], and its precincts across
+    /// and down.
+    first: u32,
+    pw: u32,
+    ph: u32,
+    /// The next precinct to merge, by column and row.
+    px: u32,
+    py: u32,
+    x: Axis,
+    y: Axis,
+}
+
+/// Working memory for the walk, kept between reads.
+#[derive(Debug, Default)]
+pub(crate) struct Walk {
+    /// For each resolution in [`Tile::resolutions`], a layer count every
+    /// one of its precincts' walks has reached: `u16::MAX` for one with no
+    /// precincts.
+    low: Vec<u16>,
+    cursors: Vec<Cursor>,
+    /// The cursors by where their next precinct starts: row, column, the
+    /// order's tie between components and resolutions, and the cursor.
+    heap: BinaryHeap<Reverse<(u64, u64, u32, u32)>>,
+}
+
 /// Walks a tile's packets in order, each once: a packet the tile's
 /// precincts record as visited is passed over, so that a walk begun again
 /// carries on where the last stopped.
@@ -34,8 +114,7 @@ pub(crate) struct Order<'s> {
     layers: u16,
     order: Progression,
     pocs: &'s [Poc],
-    /// Scratch for the position-driven orders.
-    steps: &'s mut Vec<(u64, u64)>,
+    walk: &'s mut Walk,
 }
 
 impl<'s> Order<'s> {
@@ -44,17 +123,18 @@ impl<'s> Order<'s> {
         layers: u16,
         order: Progression,
         pocs: &'s [Poc],
-        steps: &'s mut Vec<(u64, u64)>,
+        walk: &'s mut Walk,
     ) -> Self {
         Self {
             tile,
             layers,
             order,
             pocs,
-            steps,
+            walk,
         }
     }
 
+    /// Progression volume `i`: the tile's one where it has no POC.
     fn volume(&self, t: &Tile, i: usize) -> Option<Volume> {
         let max_res = t.comps.iter().map(|c| c.levels + 1).max().unwrap_or(0);
         let n = t.comps.len() as u16;
@@ -80,63 +160,37 @@ impl<'s> Order<'s> {
         t: &mut Tile,
         mut f: impl FnMut(&mut Tile, Packet) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        let rect = self.tile;
+        self.walk.low.clear();
+        for r in &t.resolutions {
+            let least = t.res_precincts(r).iter().map(|p| p.visited).min();
+            self.walk.low.push(least.unwrap_or(u16::MAX));
+        }
         let mut i = 0;
         while let Some(v) = self.volume(t, i) {
             i += 1;
             if v.res.0 >= v.res.1 || v.comps.0 >= v.comps.1 || v.layers == 0 {
                 continue;
             }
+            let (comps, res) = (v.comps.0..v.comps.1, v.res.0..v.res.1);
             match v.order {
-                Progression::Lrcp => {
-                    for l in 0..v.layers {
-                        for r in v.res.0..v.res.1 {
-                            for c in v.comps.0..v.comps.1 {
-                                precincts(t, l, r, c, &mut f)?;
-                            }
-                        }
-                    }
-                }
+                Progression::Lrcp => self.layered(t, v, res, &mut f)?,
                 Progression::Rlcp => {
-                    for r in v.res.0..v.res.1 {
-                        for l in 0..v.layers {
-                            for c in v.comps.0..v.comps.1 {
-                                precincts(t, l, r, c, &mut f)?;
-                            }
-                        }
+                    for r in res {
+                        self.layered(t, v, r..r + 1, &mut f)?;
                     }
                 }
                 Progression::Rpcl => {
-                    for r in v.res.0..v.res.1 {
-                        self.steps_for(t, v.comps.0..v.comps.1, r..r + 1);
-                        self.positions(t, |t, x, y| {
-                            for c in v.comps.0..v.comps.1 {
-                                at(t, rect, x, y, c, r, v.layers, &mut f)?;
-                            }
-                            ControlFlow::Continue(())
-                        })?;
+                    for r in res {
+                        self.merge(t, v, comps.clone(), r..r + 1, |c, _| c.into(), &mut f)?;
                     }
                 }
                 Progression::Pcrl => {
-                    self.steps_for(t, v.comps.0..v.comps.1, v.res.0..v.res.1);
-                    self.positions(t, |t, x, y| {
-                        for c in v.comps.0..v.comps.1 {
-                            for r in v.res.0..v.res.1 {
-                                at(t, rect, x, y, c, r, v.layers, &mut f)?;
-                            }
-                        }
-                        ControlFlow::Continue(())
-                    })?;
+                    let tie = |c: u16, r: u8| u32::from(c) << 8 | u32::from(r);
+                    self.merge(t, v, comps, res, tie, &mut f)?;
                 }
                 Progression::Cprl => {
-                    for c in v.comps.0..v.comps.1 {
-                        self.steps_for(t, c..c + 1, v.res.0..v.res.1);
-                        self.positions(t, |t, x, y| {
-                            for r in v.res.0..v.res.1 {
-                                at(t, rect, x, y, c, r, v.layers, &mut f)?;
-                            }
-                            ControlFlow::Continue(())
-                        })?;
+                    for c in comps {
+                        self.merge(t, v, c..c + 1, res.clone(), |_, r| r.into(), &mut f)?;
                     }
                 }
             }
@@ -144,69 +198,134 @@ impl<'s> Order<'s> {
         ControlFlow::Continue(())
     }
 
-    /// The reference grid strides at which precincts of these components
-    /// and resolutions start: a position can begin a precinct only on a
-    /// multiple of one of them, or on the tile's edge.
-    fn steps_for(&mut self, t: &Tile, comps: std::ops::Range<u16>, res: std::ops::Range<u8>) {
-        self.steps.clear();
-        for c in comps {
-            let Some(comp) = t.comps.get(usize::from(c)) else {
-                continue;
-            };
+    /// The layer-driven walk of B.12.1.1 and B.12.1.2: layers, then the
+    /// resolutions in `res`, then components, then each resolution's
+    /// precincts in raster order. A layer that every precinct has passed
+    /// is passed over whole.
+    fn layered(
+        &mut self,
+        t: &mut Tile,
+        v: Volume,
+        res: Range<u8>,
+        f: &mut impl FnMut(&mut Tile, Packet) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let res_index = |t: &Tile, c: u16, r: u8| {
+            let tc = t.comps.get(usize::from(c))?;
+            (r <= tc.levels).then(|| tc.res as usize + usize::from(r))
+        };
+        let mut l = 0;
+        while l < v.layers {
+            let mut next = u16::MAX;
             for r in res.clone() {
-                // An empty resolution has no precincts to start, and its
-                // strides would only make the walk visit positions in vain.
-                if r > comp.levels {
-                    continue;
+                for c in v.comps.0..v.comps.1 {
+                    let Some(ri) = res_index(t, c, r) else {
+                        continue;
+                    };
+                    #[cfg(test)]
+                    STEPS.with(|s| s.set(s.get() + 1));
+                    let low = &mut self.walk.low[ri];
+                    if *low <= l {
+                        let rr = t.resolutions[ri];
+                        let mut least = u16::MAX;
+                        for index in rr.precincts..rr.precincts + rr.pw * rr.ph {
+                            let p = Packet {
+                                layer: l,
+                                res: r,
+                                comp: c,
+                                index,
+                            };
+                            emit(t, p, f)?;
+                            least = least.min(t.precincts[index as usize].visited);
+                        }
+                        *low = least;
+                    }
+                    next = next.min(*low);
                 }
-                let rr = &t.resolutions[comp.res as usize + usize::from(r)];
-                if rr.pw == 0 || rr.ph == 0 {
-                    continue;
-                }
-                let level = u32::from(comp.levels - r);
-                let sx = shl(comp.dx.into(), u32::from(rr.ppx) + level);
-                let sy = shl(comp.dy.into(), u32::from(rr.ppy) + level);
-                self.steps.push((sx, sy));
             }
+            l = (l + 1).max(next);
         }
+        ControlFlow::Continue(())
     }
 
-    /// Calls `f` at each position of the tile where a precinct may start,
-    /// rows outermost, as B.12.1.3 to B.12.1.5 walk the reference grid.
-    fn positions(
-        &self,
+    /// The position-driven walk of B.12.1.3 to B.12.1.5 over the
+    /// components in `comps` and resolutions in `res`: precincts by the
+    /// row, then the column, they start at on the reference grid, `tie`
+    /// ordering the components and resolutions of precincts that start
+    /// together, and each precinct's layers in turn.
+    fn merge(
+        &mut self,
         t: &mut Tile,
-        mut f: impl FnMut(&mut Tile, u64, u64) -> ControlFlow<()>,
+        v: Volume,
+        comps: Range<u16>,
+        res: Range<u8>,
+        tie: impl Fn(u16, u8) -> u32,
+        f: &mut impl FnMut(&mut Tile, Packet) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        let steps = &self.steps[..];
-        if steps.is_empty() {
-            return ControlFlow::Continue(());
-        }
-        let (x0, y0) = (u64::from(self.tile.x0), u64::from(self.tile.y0));
-        let (x1, y1) = (u64::from(self.tile.x1), u64::from(self.tile.y1));
-        let next = |v: u64, pick: fn(&(u64, u64)) -> u64| {
-            steps
-                .iter()
-                .map(|s| {
-                    let s = pick(s);
-                    (v / s + 1).saturating_mul(s)
-                })
-                .min()
-                .unwrap_or(u64::MAX)
-        };
-        let mut y = y0;
-        while y < y1 {
-            let mut x = x0;
-            while x < x1 {
-                f(t, x, y)?;
-                x = next(x, |s| s.0);
+        let Walk { low, cursors, heap } = &mut *self.walk;
+        cursors.clear();
+        heap.clear();
+        let (tx0, ty0) = (u64::from(self.tile.x0), u64::from(self.tile.y0));
+        for c in comps {
+            let Some(&tc) = t.comps.get(usize::from(c)) else {
+                continue;
+            };
+            for r in res.clone().filter(|&r| r <= tc.levels) {
+                let ri = tc.res + u32::from(r);
+                let rr = t.resolutions[ri as usize];
+                if rr.pw == 0 || rr.ph == 0 || low[ri as usize] >= v.layers {
+                    continue;
+                }
+                let level = u32::from(tc.levels - r);
+                let cursor = Cursor {
+                    comp: c,
+                    res: r,
+                    ri,
+                    first: rr.precincts,
+                    pw: rr.pw,
+                    ph: rr.ph,
+                    px: 0,
+                    py: 0,
+                    x: Axis::new(tx0, tc.dx.into(), level, rr.rect.x0, rr.ppx),
+                    y: Axis::new(ty0, tc.dy.into(), level, rr.rect.y0, rr.ppy),
+                };
+                let key = (cursor.y.start(0), cursor.x.start(0), tie(c, r));
+                heap.push(Reverse((key.0, key.1, key.2, cursors.len() as u32)));
+                cursors.push(cursor);
             }
-            y = next(y, |s| s.1);
+        }
+        while let Some(Reverse((_, _, tie, k))) = heap.pop() {
+            #[cfg(test)]
+            STEPS.with(|s| s.set(s.get() + 1));
+            let cur = &mut cursors[k as usize];
+            let index = cur.first + cur.py * cur.pw + cur.px;
+            for layer in t.precincts[index as usize].visited..v.layers {
+                let p = Packet {
+                    layer,
+                    res: cur.res,
+                    comp: cur.comp,
+                    index,
+                };
+                emit(t, p, f)?;
+            }
+            cur.px += 1;
+            if cur.px == cur.pw {
+                cur.px = 0;
+                cur.py += 1;
+            }
+            if cur.py < cur.ph {
+                heap.push(Reverse((cur.y.start(cur.py), cur.x.start(cur.px), tie, k)));
+            }
+        }
+        for cur in cursors.iter() {
+            let low = &mut low[cur.ri as usize];
+            *low = (*low).max(v.layers);
         }
         ControlFlow::Continue(())
     }
 }
 
+/// Passes packet `p` to `f` if it is its precinct's next layer, marking it
+/// visited; passes over it otherwise.
 fn emit(
     t: &mut Tile,
     p: Packet,
@@ -220,91 +339,6 @@ fn emit(
     f(t, p)
 }
 
-/// Every precinct of a resolution, in raster order, at one layer.
-fn precincts(
-    t: &mut Tile,
-    layer: u16,
-    res: u8,
-    comp: u16,
-    f: &mut impl FnMut(&mut Tile, Packet) -> ControlFlow<()>,
-) -> ControlFlow<()> {
-    let Some(tc) = t.comps.get(usize::from(comp)) else {
-        return ControlFlow::Continue(());
-    };
-    if res > tc.levels {
-        return ControlFlow::Continue(());
-    }
-    let r = t.resolutions[tc.res as usize + usize::from(res)];
-    for precinct in 0..r.pw * r.ph {
-        emit(
-            t,
-            Packet {
-                layer,
-                res,
-                comp,
-                index: r.precincts + precinct,
-            },
-            f,
-        )?;
-    }
-    ControlFlow::Continue(())
-}
-
-/// The packets of the precinct of component `c` and resolution `r` that
-/// starts at `(x, y)` on the reference grid, if one does.
-#[allow(clippy::too_many_arguments)]
-fn at(
-    t: &mut Tile,
-    tile: Rect,
-    x: u64,
-    y: u64,
-    c: u16,
-    r: u8,
-    layers: u16,
-    f: &mut impl FnMut(&mut Tile, Packet) -> ControlFlow<()>,
-) -> ControlFlow<()> {
-    let Some(comp) = t.comps.get(usize::from(c)).copied() else {
-        return ControlFlow::Continue(());
-    };
-    if r > comp.levels {
-        return ControlFlow::Continue(());
-    }
-    let rr = t.resolutions[comp.res as usize + usize::from(r)];
-    if rr.pw == 0 || rr.ph == 0 || rr.rect.is_empty() {
-        return ControlFlow::Continue(());
-    }
-    let level = u32::from(comp.levels - r);
-    let (tx0, ty0) = (u64::from(tile.x0), u64::from(tile.y0));
-    let (trx0, try0) = (u64::from(rr.rect.x0), u64::from(rr.rect.y0));
-    let (dx, dy) = (u64::from(comp.dx), u64::from(comp.dy));
-    let starts = |v: u64, t0: u64, tr0: u64, d: u64, pp: u8| {
-        let rp = u32::from(pp) + level;
-        v.is_multiple_of(shl(d, rp)) || (v == t0 && !shl(tr0, level).is_multiple_of(shl(1, rp)))
-    };
-    if !starts(y, ty0, try0, dy, rr.ppy) || !starts(x, tx0, trx0, dx, rr.ppx) {
-        return ControlFlow::Continue(());
-    }
-    let px = (x.div_ceil(shl(dx, level)) >> rr.ppx) - (trx0 >> rr.ppx);
-    let py = (y.div_ceil(shl(dy, level)) >> rr.ppy) - (try0 >> rr.ppy);
-    if px >= u64::from(rr.pw) || py >= u64::from(rr.ph) {
-        return ControlFlow::Continue(());
-    }
-    let precinct = (py * u64::from(rr.pw) + px) as u32;
-    for layer in 0..layers {
-        emit(
-            t,
-            Packet {
-                layer,
-                res: r,
-                comp: c,
-                index: rr.precincts + precinct,
-            },
-            f,
-        )?;
-    }
-    ControlFlow::Continue(())
-}
-
 /// `v << s`, saturating rather than wrapping.
 fn shl(v: u64, s: u32) -> u64 {
     if v == 0 {
@@ -313,5 +347,472 @@ fn shl(v: u64, s: u32) -> u64 {
         u64::MAX
     } else {
         v << s
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Steps the position-driven walk has taken on this thread.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tile::{Precinct, Res, TileComp, component_rect, precinct_counts, rect_at_level};
+    use crate::{Codestream, Mode};
+    use proptest::prelude::*;
+
+    fn segment(b: &mut Vec<u8>, code: u16, body: &[u8]) {
+        b.extend_from_slice(&code.to_be_bytes());
+        b.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        b.extend_from_slice(body);
+    }
+
+    /// A `side` x `side` image in `order`: component 0 subsampled 128 x 1
+    /// with precincts 2^15 wide and one row high, component 1 subsampled
+    /// 1 x 128 with precincts one column wide and 2^15 high.
+    fn thin_precincts(side: u32, order: u8) -> Vec<u8> {
+        let mut b = vec![0xFF, 0x4F];
+        let mut siz = vec![0, 0];
+        for v in [side, side, 0, 0, side, side, 0, 0] {
+            siz.extend_from_slice(&v.to_be_bytes());
+        }
+        siz.extend_from_slice(&[0, 2, 7, 128, 1, 7, 1, 128]);
+        segment(&mut b, 0xFF51, &siz);
+        segment(&mut b, 0xFF52, &[1, order, 0, 1, 0, 0, 4, 4, 0, 1, 0xFF]);
+        segment(&mut b, 0xFF53, &[0, 1, 0, 4, 4, 0, 1, 0x0F]);
+        segment(&mut b, 0xFF53, &[1, 1, 0, 4, 4, 0, 1, 0xF0]);
+        segment(&mut b, 0xFF5C, &[0x40, 8 << 3]);
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 14, 0, 1, 0xFF, 0x93]);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        b
+    }
+
+    /// The position-driven orders take steps in proportion to the
+    /// precincts, not to the reference grid's positions where some
+    /// component's precincts could start: two components whose precincts
+    /// are thin in opposite directions start them on every position.
+    #[test]
+    fn position_walks_take_steps_per_precinct() {
+        for order in 2..=4 {
+            let data = thin_precincts(256, order);
+            let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+            let (p, rect) = (cs.tile_params(0), cs.siz.tile_rect(0));
+            let mut tile = Tile::default();
+            tile.layout(&cs, rect, p).unwrap();
+            assert_eq!(tile.precincts.len(), 512);
+            let mut walk = Walk::default();
+            let mut order = Order::new(rect, p.layers, p.progression, &p.pocs, &mut walk);
+            STEPS.with(|s| s.set(0));
+            let mut packets = 0;
+            let walked = order.visit(&mut tile, |_, _| {
+                packets += 1;
+                ControlFlow::Continue(())
+            });
+            assert!(walked.is_continue());
+            assert_eq!(packets, 512);
+            let steps = STEPS.with(std::cell::Cell::get);
+            assert!(steps <= 2 * 512, "{steps} steps");
+        }
+    }
+
+    /// The layer-driven orders take no step per layer where no resolution
+    /// has a precinct, as for components that sample none of the tile.
+    #[test]
+    fn layer_walks_pass_over_resolutions_with_no_precincts() {
+        let empty = (3, 3, 2, vec![(0, 0), (1, 1), (1, 1)]);
+        for order in [Progression::Lrcp, Progression::Rlcp] {
+            let g = Geometry {
+                rect: Rect {
+                    x0: 1,
+                    y0: 1,
+                    x1: 2,
+                    y1: 2,
+                },
+                comps: vec![empty.clone(); 16],
+                layers: u16::MAX,
+                order,
+                pocs: vec![],
+            };
+            let mut t = tile_of(&g);
+            assert!(t.precincts.is_empty());
+            let mut walk = Walk::default();
+            STEPS.with(|s| s.set(0));
+            let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, &mut walk);
+            assert!(
+                order
+                    .visit(&mut t, |_, _| ControlFlow::Break(()))
+                    .is_continue()
+            );
+            let steps = STEPS.with(std::cell::Cell::get);
+            assert!(steps <= 3 * 16, "{steps} steps");
+        }
+    }
+
+    /// A component's subsampling, levels, and precinct exponents per
+    /// resolution.
+    type Comp = (u32, u32, u8, Vec<(u8, u8)>);
+
+    /// A tile's geometry, as far as the walk reads it.
+    #[derive(Clone, Debug)]
+    struct Geometry {
+        rect: Rect,
+        comps: Vec<Comp>,
+        layers: u16,
+        order: Progression,
+        pocs: Vec<Poc>,
+    }
+
+    fn tile_of(g: &Geometry) -> Tile {
+        let mut t = Tile::default();
+        for (dx, dy, levels, pp) in &g.comps {
+            let crect = component_rect(g.rect, *dx, *dy);
+            t.comps.push(TileComp {
+                levels: *levels,
+                dx: *dx,
+                dy: *dy,
+                res: t.resolutions.len() as u32,
+            });
+            for r in 0..=*levels {
+                let rect = rect_at_level(crect, u32::from(levels - r));
+                let (ppx, ppy) = pp[usize::from(r)];
+                let (pw, ph) = precinct_counts(rect, ppx, ppy);
+                t.resolutions.push(Res {
+                    rect,
+                    ppx,
+                    ppy,
+                    pw,
+                    ph,
+                    precincts: t.precincts.len() as u32,
+                    ..Res::default()
+                });
+                let n = t.precincts.len() + (pw * ph) as usize;
+                t.precincts.resize(n, Precinct::default());
+            }
+        }
+        t
+    }
+
+    fn progression() -> impl Strategy<Value = Progression> {
+        proptest::sample::select(vec![
+            Progression::Lrcp,
+            Progression::Rlcp,
+            Progression::Rpcl,
+            Progression::Pcrl,
+            Progression::Cprl,
+        ])
+    }
+
+    fn geometry() -> impl Strategy<Value = Geometry> {
+        let comp = (1u32..4, 1u32..4, 0u8..3).prop_flat_map(|(dx, dy, levels)| {
+            let pp = (0..=levels)
+                .map(|r| {
+                    let least = u8::from(r > 0);
+                    (least..4, least..4)
+                })
+                .collect::<Vec<_>>();
+            (Just(dx), Just(dy), Just(levels), pp)
+        });
+        let poc = (0u8..4, 0u16..3, 0u16..5, 0u8..5, 0u16..4, progression()).prop_map(
+            |(res_start, comp_start, layer_end, res_end, comp_end, progression)| Poc {
+                res_start,
+                comp_start,
+                layer_end,
+                res_end,
+                comp_end,
+                progression,
+            },
+        );
+        (
+            (0u32..20, 0u32..20, 1u32..24, 1u32..24),
+            proptest::collection::vec(comp, 1..4),
+            1u16..4,
+            progression(),
+            proptest::collection::vec(poc, 0..4),
+        )
+            .prop_map(|((x0, y0, w, h), comps, layers, order, pocs)| Geometry {
+                rect: Rect {
+                    x0,
+                    y0,
+                    x1: x0 + w,
+                    y1: y0 + h,
+                },
+                comps,
+                layers,
+                order,
+                pocs,
+            })
+    }
+
+    /// The order as B.12.1 writes it: the position-driven orders loop over
+    /// every position of the reference grid where some precinct may start.
+    fn literal(g: &Geometry, t: &mut Tile, mut f: impl FnMut(Packet)) {
+        let order = Order {
+            tile: g.rect,
+            layers: g.layers,
+            order: g.order,
+            pocs: &g.pocs,
+            walk: &mut Walk::default(),
+        };
+        let rect = g.rect;
+        let mut i = 0;
+        while let Some(v) = order.volume(t, i) {
+            i += 1;
+            if v.res.0 >= v.res.1 || v.comps.0 >= v.comps.1 || v.layers == 0 {
+                continue;
+            }
+            let (comps, res) = (v.comps.0..v.comps.1, v.res.0..v.res.1);
+            let mut at =
+                |t: &mut Tile, x, y, c, r| literal_at(t, rect, x, y, c, r, v.layers, &mut f);
+            match v.order {
+                Progression::Lrcp => {
+                    for l in 0..v.layers {
+                        for r in res.clone() {
+                            for c in comps.clone() {
+                                literal_precincts(t, l, r, c, &mut f);
+                            }
+                        }
+                    }
+                }
+                Progression::Rlcp => {
+                    for r in res {
+                        for l in 0..v.layers {
+                            for c in comps.clone() {
+                                literal_precincts(t, l, r, c, &mut f);
+                            }
+                        }
+                    }
+                }
+                Progression::Rpcl => {
+                    for r in res {
+                        let steps = steps_for(t, comps.clone(), r..r + 1);
+                        for (x, y) in positions(rect, &steps) {
+                            for c in comps.clone() {
+                                at(t, x, y, c, r);
+                            }
+                        }
+                    }
+                }
+                Progression::Pcrl => {
+                    let steps = steps_for(t, comps.clone(), res.clone());
+                    for (x, y) in positions(rect, &steps) {
+                        for c in comps.clone() {
+                            for r in res.clone() {
+                                at(t, x, y, c, r);
+                            }
+                        }
+                    }
+                }
+                Progression::Cprl => {
+                    for c in comps {
+                        let steps = steps_for(t, c..c + 1, res.clone());
+                        for (x, y) in positions(rect, &steps) {
+                            for r in res.clone() {
+                                at(t, x, y, c, r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn literal_emit(t: &mut Tile, p: Packet, f: &mut impl FnMut(Packet)) {
+        let seen = &mut t.precincts[p.index as usize].visited;
+        if *seen == p.layer {
+            *seen += 1;
+            f(p);
+        }
+    }
+
+    fn literal_precincts(t: &mut Tile, layer: u16, res: u8, comp: u16, f: &mut impl FnMut(Packet)) {
+        let Some(tc) = t.comps.get(usize::from(comp)).copied() else {
+            return;
+        };
+        if res > tc.levels {
+            return;
+        }
+        let r = t.resolutions[tc.res as usize + usize::from(res)];
+        for k in 0..r.pw * r.ph {
+            let index = r.precincts + k;
+            literal_emit(
+                t,
+                Packet {
+                    layer,
+                    res,
+                    comp,
+                    index,
+                },
+                f,
+            );
+        }
+    }
+
+    /// The strides at which precincts of these components and resolutions
+    /// start.
+    fn steps_for(t: &Tile, comps: Range<u16>, res: Range<u8>) -> Vec<(u64, u64)> {
+        let mut steps = Vec::new();
+        for c in comps {
+            let Some(comp) = t.comps.get(usize::from(c)) else {
+                continue;
+            };
+            for r in res.clone().filter(|&r| r <= comp.levels) {
+                let rr = &t.resolutions[comp.res as usize + usize::from(r)];
+                if rr.pw == 0 || rr.ph == 0 {
+                    continue;
+                }
+                let level = u32::from(comp.levels - r);
+                let sx = shl(comp.dx.into(), u32::from(rr.ppx) + level);
+                let sy = shl(comp.dy.into(), u32::from(rr.ppy) + level);
+                steps.push((sx, sy));
+            }
+        }
+        steps
+    }
+
+    /// Every position of the tile on a multiple of a stride, or on its
+    /// edge, rows outermost.
+    fn positions(rect: Rect, steps: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        if steps.is_empty() {
+            return out;
+        }
+        let next = |v: u64, pick: fn(&(u64, u64)) -> u64| {
+            let after = steps
+                .iter()
+                .map(|s| (v / pick(s) + 1).saturating_mul(pick(s)));
+            after.min().unwrap_or(u64::MAX)
+        };
+        let mut y = u64::from(rect.y0);
+        while y < u64::from(rect.y1) {
+            let mut x = u64::from(rect.x0);
+            while x < u64::from(rect.x1) {
+                out.push((x, y));
+                x = next(x, |s| s.0);
+            }
+            y = next(y, |s| s.1);
+        }
+        out
+    }
+
+    /// The packets of the precinct of component `c` and resolution `r`
+    /// that starts at `(x, y)`, if one does.
+    #[allow(clippy::too_many_arguments)]
+    fn literal_at(
+        t: &mut Tile,
+        tile: Rect,
+        x: u64,
+        y: u64,
+        c: u16,
+        r: u8,
+        layers: u16,
+        f: &mut impl FnMut(Packet),
+    ) {
+        let Some(comp) = t.comps.get(usize::from(c)).copied() else {
+            return;
+        };
+        if r > comp.levels {
+            return;
+        }
+        let rr = t.resolutions[comp.res as usize + usize::from(r)];
+        if rr.pw == 0 || rr.ph == 0 || rr.rect.is_empty() {
+            return;
+        }
+        let level = u32::from(comp.levels - r);
+        let (trx0, try0) = (u64::from(rr.rect.x0), u64::from(rr.rect.y0));
+        let (dx, dy) = (u64::from(comp.dx), u64::from(comp.dy));
+        let starts = |v: u64, t0: u64, tr0: u64, d: u64, pp: u8| {
+            let rp = u32::from(pp) + level;
+            v.is_multiple_of(shl(d, rp)) || (v == t0 && !shl(tr0, level).is_multiple_of(shl(1, rp)))
+        };
+        let (tx0, ty0) = (u64::from(tile.x0), u64::from(tile.y0));
+        if !starts(y, ty0, try0, dy, rr.ppy) || !starts(x, tx0, trx0, dx, rr.ppx) {
+            return;
+        }
+        let px = (x.div_ceil(shl(dx, level)) >> rr.ppx) - (trx0 >> rr.ppx);
+        let py = (y.div_ceil(shl(dy, level)) >> rr.ppy) - (try0 >> rr.ppy);
+        if px >= u64::from(rr.pw) || py >= u64::from(rr.ph) {
+            return;
+        }
+        let index = rr.precincts + (py * u64::from(rr.pw) + px) as u32;
+        for layer in 0..layers {
+            literal_emit(
+                t,
+                Packet {
+                    layer,
+                    res: r,
+                    comp: c,
+                    index,
+                },
+                f,
+            );
+        }
+    }
+
+    proptest! {
+        /// Each precinct starts where B.12.1.3's test first holds for it,
+        /// scanning the reference grid from the tile's edge.
+        #[test]
+        fn precincts_start_where_b12_finds_them(
+            edge in 0u64..200,
+            span in 1u64..200,
+            d in 1u64..5,
+            level in 0u32..4,
+            pp in 0u8..4,
+        ) {
+            let c0 = edge.div_ceil(d);
+            let tr0 = c0.div_ceil(1 << level);
+            let tr1 = (edge + span).div_ceil(d).div_ceil(1 << level);
+            prop_assume!(tr1 > tr0);
+            let axis = Axis::new(edge, d, level, tr0 as u32, pp);
+            let rp = u32::from(pp) + level;
+            let mut found = Vec::new();
+            for v in edge..edge + span {
+                let starts = v.is_multiple_of(d << rp)
+                    || (v == edge && !(tr0 << level).is_multiple_of(1 << rp));
+                if starts {
+                    let k = (v.div_ceil(d << level) >> pp) - (tr0 >> pp);
+                    if found.len() as u64 == k {
+                        found.push(v);
+                    }
+                }
+            }
+            for (k, &v) in found.iter().enumerate() {
+                prop_assert_eq!(axis.start(k as u32), v, "precinct {}", k);
+            }
+        }
+
+        /// The walk gives the packets in the order B.12's loops do, also
+        /// where it stops at packets it gives back and is begun again.
+        #[test]
+        fn the_walk_keeps_the_order_b12_writes(
+            g in geometry(),
+            stops in proptest::collection::btree_set(0usize..60, 0..4),
+        ) {
+            let mut want = Vec::new();
+            literal(&g, &mut tile_of(&g), |p| want.push(p));
+            let mut t = tile_of(&g);
+            let mut walk = Walk::default();
+            let mut got = Vec::new();
+            let mut stops: Vec<usize> = stops.into_iter().collect();
+            loop {
+                let stop = stops.first().copied();
+                let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, &mut walk);
+                let walked = order.visit(&mut t, |t, p| {
+                    if Some(got.len()) == stop {
+                        t.precincts[p.index as usize].visited -= 1;
+                        return ControlFlow::Break(());
+                    }
+                    got.push(p);
+                    ControlFlow::Continue(())
+                });
+                if walked.is_continue() {
+                    break;
+                }
+                stops.remove(0);
+            }
+            prop_assert_eq!(got, want);
+        }
     }
 }
