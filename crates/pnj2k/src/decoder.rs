@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::codestream::{Codestream, Rect, Siz};
 use crate::error::Warnings;
+use crate::limits::clear_for;
 use crate::output::{
     self, Decoded, DecodedShape, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach,
     Samples, SamplesMut,
@@ -653,7 +654,8 @@ impl Decoder {
         let (comps, area, mut w) = self.start(cs, data, req)?;
         let siz = &cs.siz;
         let mut planes = Vec::with_capacity(comps.len());
-        let mut bytes = extra;
+        // The planes, and the list of them.
+        let mut bytes = extra.saturating_add((comps.len() * size_of::<Plane>()) as u64);
         for c in comps.clone() {
             let comp = siz.components[usize::from(c)];
             let rect = comp_area(siz, usize::from(c), req.reduce, area);
@@ -663,7 +665,8 @@ impl Decoder {
         }
         bytes = bytes
             .saturating_add(chain_bytes(cs, req))
-            .saturating_add(tier1_bytes(cs, req));
+            .saturating_add(tier1_bytes(cs, req))
+            .saturating_add(state_bytes(cs));
         limits::check("decoded bytes", bytes, cs.limits.max_decoded_bytes)?;
         self.counted = bytes;
         let mut planes: Vec<Plane> = planes
@@ -739,7 +742,7 @@ impl Decoder {
         }
         let wanted = |c: usize| (usize::from(comps.start)..usize::from(comps.end)).contains(&c);
         let joins = p.mct && n >= 3 && (0..3).any(wanted);
-        self.needed.clear();
+        clear_for(&mut self.needed, n);
         self.needed
             .extend((0..n).map(|c| wanted(c) || (joins && c < 3)));
         for (c, cp) in p.comps.iter().enumerate() {
@@ -808,10 +811,10 @@ impl Decoder {
     ) -> Result<(), Error> {
         let n = p.comps.len();
         tile.layout(cs, rect, p)?;
-        self.keep.clear();
+        clear_for(&mut self.keep, n);
         self.keep
             .extend((0..n).map(|c| self.needed[c].then(|| p.comps[c].style.levels - req.reduce)));
-        self.styles.clear();
+        clear_for(&mut self.styles, n);
         self.styles
             .extend(p.comps.iter().map(|c| c.style.block_style));
         let keep = Keep {
@@ -853,8 +856,8 @@ impl Decoder {
 
         // How each component is synthesised, and its samples the decode
         // gives.
-        self.paths.clear();
-        self.windows.clear();
+        clear_for(&mut self.paths, n);
+        clear_for(&mut self.windows, n);
         for c in 0..n {
             let (path, window) = if self.needed[c] {
                 let tc = &tile.comps[c];
@@ -915,20 +918,19 @@ impl Decoder {
         w: &mut Warnings,
     ) -> Result<(), Error> {
         let n = p.comps.len();
-        let grow = |v: &mut Vec<Vec<u8>>, k: usize| {
+        fn grow<T>(v: &mut Vec<T>, k: usize, f: impl FnMut() -> T) {
             if v.len() < k {
-                v.resize_with(k, Vec::new);
+                v.reserve_exact(k - v.len());
+                v.resize_with(k, f);
             }
-        };
-        if self.chains16.len() < n {
-            self.chains16.resize_with(n, Chain::default);
-            self.chains32.resize_with(n, Chain::default);
-            self.chains_f.resize_with(n, Chain::default);
-            self.lines16.resize_with(n, Vec::new);
-            self.lines32.resize_with(n, Vec::new);
-            self.lines_f.resize_with(n, Vec::new);
         }
-        grow(&mut self.bytes, MAX_CHANNELS);
+        grow(&mut self.chains16, n, Chain::default);
+        grow(&mut self.chains32, n, Chain::default);
+        grow(&mut self.chains_f, n, Chain::default);
+        grow(&mut self.lines16, n, Vec::new);
+        grow(&mut self.lines32, n, Vec::new);
+        grow(&mut self.lines_f, n, Vec::new);
+        grow(&mut self.bytes, MAX_CHANNELS, Vec::new);
         for c in 0..n {
             if !self.needed[c] {
                 continue;
@@ -1745,10 +1747,29 @@ impl Shape {
 }
 
 /// The working memory a decode into 8-bit pixels counts beside the pixels:
-/// its chains ([`chain_bytes`]) and its code-block decoder
-/// ([`tier1_bytes`]).
+/// its chains ([`chain_bytes`]), its code-block decoder ([`tier1_bytes`])
+/// and what it keeps for each component ([`state_bytes`]).
 fn line_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
-    chain_bytes(cs, req).saturating_add(tier1_bytes(cs, req))
+    chain_bytes(cs, req)
+        .saturating_add(tier1_bytes(cs, req))
+        .saturating_add(state_bytes(cs))
+}
+
+/// The bytes a decoder keeps for each component of a tile, whichever it
+/// decodes: a chain and a line for each sample type, its path and the
+/// samples it gives, whether it is needed, and what its packets keep and
+/// its code-blocks' style; and the bytes of each channel of a line of
+/// pixels.
+fn state_bytes(cs: &Codestream) -> u64 {
+    let chains = size_of::<Chain<i16>>() + size_of::<Chain<i32>>() + size_of::<Chain<f32>>();
+    let lines = size_of::<Vec<i16>>() + size_of::<Vec<i32>>() + size_of::<Vec<f32>>();
+    let rest = size_of::<Path>()
+        + size_of::<Rect>()
+        + size_of::<bool>()
+        + size_of::<Option<u8>>()
+        + size_of::<u8>();
+    let n = cs.siz.components.len();
+    (n * (chains + lines + rest) + MAX_CHANNELS * size_of::<Vec<u8>>()) as u64
 }
 
 /// The bytes the line-based chains of a decode hold, from the headers. A

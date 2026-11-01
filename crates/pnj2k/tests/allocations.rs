@@ -257,29 +257,86 @@ fn a_decode_holds_no_more_than_its_limit() {
         ("a narrow tile, then a wide one", offset_tiles()),
     ];
     for (name, data) in &streams {
-        // Each stream is one tile, whose layout every decode of it lays.
-        let layout = least_limit(data, Limits::max_layout_bytes, &|cs| {
-            Decoder::new()
-                .decode_planes(cs, data, &DecodeRequest::new())
-                .map(drop)
-        });
-        for (kind, decode) in decodes {
-            let fresh = |cs: &Codestream| decode(&mut Decoder::new(), cs, data);
-            let decoded = least_limit(data, Limits::max_decoded_bytes, &fresh);
-            let limits = Limits::default()
-                .max_decoded_bytes(decoded)
-                .max_layout_bytes(layout);
-            let cs = Codestream::parse_with_limits(data, Mode::Lenient, limits).unwrap();
-            let (r, held) = peak(|| fresh(&cs));
-            r.unwrap();
-            let limit = decoded + layout;
-            eprintln!("{name}, {kind}: held {held} under limits of {decoded} and {layout}");
-            assert!(
-                held as u64 <= limit,
-                "{name}, {kind}: held {held} under {decoded} and {layout}"
-            );
-        }
+        holds_within_limits(name, data, &decodes);
     }
+}
+
+/// A decoder keeps state for every component of a tile, whichever it
+/// decodes: 64 components, of which a decode into pixels takes three.
+#[test]
+fn a_decode_of_many_components_holds_no_more_than_its_limit() {
+    let decodes: [(&str, Decode); 3] = [
+        ("planes", |d, cs, data| {
+            d.decode_planes(cs, data, &DecodeRequest::new()).map(drop)
+        }),
+        ("a region's planes", |d, cs, data| {
+            let req = DecodeRequest::new().region(2, 3, 4, 4);
+            d.decode_planes(cs, data, &req).map(drop)
+        }),
+        ("three components' pixels", |d, cs, data| {
+            let req = DecodeRequest::new().components(0..3);
+            d.decode(cs, data, &req).map(drop)
+        }),
+    ];
+    holds_within_limits("64 components", &many_components(64), &decodes);
+}
+
+/// Checks that each of `decodes` of the stream `data`, named `name`, by a
+/// fresh decoder under the smallest limits it is allowed, holds no more
+/// than those limits together at once. The stream is one tile, whose
+/// layout every decode of it lays.
+fn holds_within_limits(name: &str, data: &[u8], decodes: &[(&str, Decode)]) {
+    let layout = least_limit(data, Limits::max_layout_bytes, &|cs| {
+        Decoder::new()
+            .decode_planes(cs, data, &DecodeRequest::new())
+            .map(drop)
+    });
+    for &(kind, decode) in decodes {
+        let fresh = |cs: &Codestream| decode(&mut Decoder::new(), cs, data);
+        let decoded = least_limit(data, Limits::max_decoded_bytes, &fresh);
+        let limits = Limits::default()
+            .max_decoded_bytes(decoded)
+            .max_layout_bytes(layout);
+        let cs = Codestream::parse_with_limits(data, Mode::Lenient, limits).unwrap();
+        let (r, held) = peak(|| fresh(&cs));
+        r.unwrap();
+        let limit = decoded + layout;
+        eprintln!("{name}, {kind}: held {held} under limits of {decoded} and {layout}");
+        assert!(
+            held as u64 <= limit,
+            "{name}, {kind}: held {held} under {decoded} and {layout}"
+        );
+    }
+}
+
+/// `n` 8-bit components of 8 by 8 in one tile, one level of the 5/3, no
+/// colour transform, empty packets.
+fn many_components(n: u16) -> Vec<u8> {
+    let segment = |b: &mut Vec<u8>, code: u16, body: &[u8]| {
+        b.extend_from_slice(&code.to_be_bytes());
+        b.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        b.extend_from_slice(body);
+    };
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&n.to_be_bytes());
+    for _ in 0..n {
+        siz.extend_from_slice(&[7, 1, 1]);
+    }
+    segment(&mut b, 0xFF51, &siz);
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    segment(&mut b, 0xFF5C, &[2 << 5, 9 << 3, 10 << 3, 10 << 3, 11 << 3]);
+    // One empty packet for each resolution of each component.
+    let packets = 2 * usize::from(n);
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    b.extend_from_slice(&((14 + packets) as u32).to_be_bytes());
+    b.extend_from_slice(&[0, 1, 0xFF, 0x93]);
+    b.extend(std::iter::repeat_n(0, packets));
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
 }
 
 /// One 8-bit component of 1024 by 32 in two tiles of 512 by 32, with empty

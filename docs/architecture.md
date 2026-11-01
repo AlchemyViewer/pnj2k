@@ -213,18 +213,19 @@ straight into 8-bit pixels, no tile is decoded whole and nothing is warned
 of; the `allocations` test holds that with a counting allocator, and holds
 each decode's peak memory to its `max_decoded_bytes` and `max_layout_bytes`
 together. A decode counts against the first, before allocating anything,
-its output and working planes; its chains as the decoder keeps them, one
-per component and sample type, each strip (a row of its subband's
-code-blocks) and each level (its ring and half-lines) at the most any tile
-needs of it, at that tile's own size and levels, with the paths taken from
-the headers alone; and the Tier-1 decoder's buffers at the largest
-code-block the coding styles allow. Each buffer a decoder keeps between
-blocks or tiles grows to what the largest of them needs and no more,
-letting the smaller go before it takes the larger. It reserves them with `try_reserve`,
-so that memory the system refuses is `Error::OutOfMemory`. A tile's
-layout counts the list of contributions its packets add as the list
-grows. Parsing a codestream makes a few allocations for its headers'
-tables.
+its output and working planes and the list of them; its chains as the
+decoder keeps them, one per component and sample type, each strip (a row
+of its subband's code-blocks) and each level (its ring and half-lines) at
+the most any tile needs of it, at that tile's own size and levels, with
+the paths taken from the headers alone; the Tier-1 decoder's buffers at
+the largest code-block the coding styles allow; and what the decoder
+keeps for every component of a tile, whichever it decodes. Each buffer a
+decoder keeps between blocks or tiles grows to what the largest of them
+needs and no more, letting the smaller go before it takes the larger. It
+reserves them with `try_reserve`, so that memory the system refuses is
+`Error::OutOfMemory`. A tile's layout counts the list of contributions
+its packets add as the list grows. Parsing a codestream makes a few
+allocations for its headers' tables.
 
 ## Encoding
 

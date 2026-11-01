@@ -43,8 +43,9 @@ pub struct Limits {
     /// a decode lays the tile out.
     pub max_code_blocks: u64,
     /// The most memory a decode may take for samples, in bytes: the output,
-    /// the working planes, the strips and lines of the inverse transform
-    /// and the code-block decoder's buffers together.
+    /// the working planes, the strips and lines of the inverse transform,
+    /// the code-block decoder's buffers and what the decoder keeps for each
+    /// component together.
     pub max_decoded_bytes: u64,
     /// The most memory the layout of code-blocks, precincts and their tag
     /// trees, with the contributions its packets add, may take, in bytes:
@@ -133,6 +134,15 @@ pub(crate) fn check(what: &'static str, value: u64, limit: u64) -> Result<(), Er
         Err(Error::LimitExceeded { what, value, limit })
     } else {
         Ok(())
+    }
+}
+
+/// Empties `v` with room for `n`, taking exactly that room where it has
+/// less and letting its storage go first.
+pub(crate) fn clear_for<T>(v: &mut Vec<T>, n: usize) {
+    v.clear();
+    if v.capacity() < n {
+        *v = Vec::with_capacity(n);
     }
 }
 
