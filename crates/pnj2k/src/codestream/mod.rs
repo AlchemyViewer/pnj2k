@@ -242,23 +242,23 @@ impl Codestream {
         &self.limits
     }
 
-    /// The fewest decomposition levels any tile-component has: the most a
-    /// decode can discard.
+    /// The fewest decomposition levels any tile-component has, under the
+    /// precedence of T.800 A.6.1: the most a decode can discard. A tile
+    /// whose tile-part headers set none of its own, or that the data does
+    /// not reach, counts with the main header's.
     pub fn min_levels(&self) -> u8 {
         let mut levels = u8::MAX;
-        let mut take = |p: &CodingParams| {
-            if let Some(cod) = &p.cod {
-                levels = levels.min(cod.style.levels);
+        let mut main = false;
+        for t in &self.tiles {
+            match t.as_deref().and_then(|t| t.own.as_ref()) {
+                Some(p) => levels = levels.min(p.comps.min_levels()),
+                None => main = true,
             }
-            for (_, s) in &p.coc {
-                levels = levels.min(s.levels);
-            }
-        };
-        take(&self.main);
-        for t in self.tiles.iter().flatten() {
-            take(&t.params);
         }
-        if levels == u8::MAX { 0 } else { levels }
+        if main {
+            levels = levels.min(self.main_params.comps.min_levels());
+        }
+        levels
     }
 
     /// Takes a longer prefix of the same data: the headers it adds are
@@ -328,8 +328,8 @@ impl Codestream {
     /// in the image, a format whose channels differ from them, channels of
     /// different sizes, more than four with no format, more levels
     /// discarded than a codestream can have. A decode can still fail where
-    /// a tile-component has fewer levels than `req` discards, which no more
-    /// than [`min_levels`](Self::min_levels) does.
+    /// a tile-component has fewer levels than `req` discards; a `reduce` no
+    /// larger than [`min_levels`](Self::min_levels) never fails this way.
     pub fn decoded_shape(
         &self,
         req: &crate::DecodeRequest<'_>,

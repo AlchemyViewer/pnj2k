@@ -86,6 +86,7 @@ pub(crate) struct CompList {
     /// The components whose parameters differ from `others`', by component.
     named: Vec<(u16, CompParams)>,
     others: Others,
+    min_levels: u8,
 }
 
 /// What the components a [`CompList`] does not name take.
@@ -107,6 +108,11 @@ impl CompList {
     /// Each component's parameters, in order.
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &CompParams> + '_ {
         (0..self.len).map(|c| &self[c])
+    }
+
+    /// The fewest decomposition levels any component has.
+    pub(crate) fn min_levels(&self) -> u8 {
+        self.min_levels
     }
 }
 
@@ -136,6 +142,9 @@ pub(crate) struct Resolver<'a> {
     qcd: &'a Arc<Quant>,
     main_comps: Arc<CompList>,
     main_pocs: Arc<[Poc]>,
+    /// How many of the main header's components have each number of
+    /// decomposition levels.
+    main_levels: [u32; 33],
     /// The components the main header's QCC or RGN segments name, which a
     /// tile that sets COD but not QCD names again.
     main_qcc_rgn: Vec<u16>,
@@ -162,6 +171,8 @@ impl<'a> Resolver<'a> {
             quant: Arc::clone(qcd),
             roi_shift: 0,
         };
+        let mut levels = [0; 33];
+        levels[usize::from(rest.style.levels)] = components as u32;
         // As though the main header named no component, until its list is
         // made.
         let mut r = Self {
@@ -173,14 +184,21 @@ impl<'a> Resolver<'a> {
                 len: components,
                 named: Vec::new(),
                 others: Others::Same(rest.clone()),
+                min_levels: rest.style.levels,
             }),
             main_pocs: Arc::from(main.poc.as_slice()),
+            main_levels: levels,
             main_qcc_rgn: union(&[&keys(&main.qcc), &rgn]),
             main_coc_rgn: union(&[&keys(&main.coc), &rgn]),
             main_rgn: rgn,
         };
         let named = union(&[&keys(&main.coc), &keys(&main.qcc), &keys(&main.rgn)]);
-        r.main_comps = Arc::new(r.list(&named, None, Others::Same(rest)));
+        let comps = r.list(&named, None, Others::Same(rest));
+        for (_, p) in &comps.named {
+            r.main_levels[usize::from(cod.style.levels)] -= 1;
+            r.main_levels[usize::from(p.style.levels)] += 1;
+        }
+        r.main_comps = Arc::new(comps);
         r
     }
 
@@ -190,6 +208,7 @@ impl<'a> Resolver<'a> {
             len: self.components,
             named: Vec::new(),
             others: Others::Main(Arc::clone(&self.main_comps)),
+            min_levels: self.main_comps.min_levels,
         };
         self.params(None, comps, Arc::clone(&self.main_pocs))
     }
@@ -296,10 +315,30 @@ impl<'a> Resolver<'a> {
             })
             .collect();
         named.shrink_to_fit();
-        CompList {
+        let mut list = CompList {
             len: self.components,
             named,
             others,
-        }
+            min_levels: 0,
+        };
+        list.min_levels = self.min_levels(&list);
+        list
+    }
+
+    fn min_levels(&self, list: &CompList) -> u8 {
+        let named = list.named.iter().map(|(_, p)| p.style.levels).min();
+        let others = match &list.others {
+            Others::Same(p) => (list.named.len() < list.len).then_some(p.style.levels),
+            // The main header's count of each level, less the components
+            // the list names.
+            Others::Main(main) => {
+                let mut levels = self.main_levels;
+                for &(c, _) in &list.named {
+                    levels[usize::from(main[usize::from(c)].style.levels)] -= 1;
+                }
+                levels.iter().position(|&n| n > 0).map(|l| l as u8)
+            }
+        };
+        named.into_iter().chain(others).min().unwrap_or(0)
     }
 }

@@ -877,6 +877,7 @@ proptest::proptest! {
         proptest::prop_assert!(cs.warnings().is_empty(), "{:?}", cs.warnings());
         let p = cs.tile_params(0);
         proptest::prop_assert_eq!(p.comps.len(), 4);
+        let (mut fewest, mut fewest_main) = (u8::MAX, u8::MAX);
         for c in 0..4 {
             let ([main_coc, main_qcc, main_rgn], [coc, qcc, rgn]) = (main_named[c], tile_named[c]);
             let levels = if coc { 3 } else if tile_cod { 2 } else if main_coc { 1 } else { 0 };
@@ -895,6 +896,60 @@ proptest::proptest! {
                 (u8::from(main_coc), if main_qcc { 2 } else { 1 }, if main_rgn { 5 } else { 0 }),
                 "the main header's component {}", c
             );
+            fewest = fewest.min(levels);
+            fewest_main = fewest_main.min(main.style.levels);
         }
+        proptest::prop_assert_eq!(p.comps.min_levels(), fewest);
+        proptest::prop_assert_eq!(cs.main_params.comps.min_levels(), fewest_main);
+        proptest::prop_assert_eq!(cs.min_levels(), fewest);
     }
+}
+
+#[test]
+fn min_levels_counts_only_the_levels_components_take() {
+    let cod = |levels: u8| [0, 0, 0, 1, 0, levels, 4, 4, 0, 1];
+    let qcd = |levels: u8| {
+        let mut q = vec![0x20, 8 << 3];
+        q.extend(std::iter::repeat_n(9 << 3, 3 * usize::from(levels)));
+        q
+    };
+    let header = |tiles: u32, main: &[u8]| {
+        let mut b = vec![0xFF, 0x4F];
+        seg(&mut b, SIZ, &siz(8 * tiles, 8, 8, 1));
+        seg(&mut b, markers::COD, &cod(0));
+        seg(&mut b, markers::QCD, &qcd(2));
+        b.extend_from_slice(main);
+        b
+    };
+    // The main header's COC gives the only component one level; its COD's
+    // none are no component's.
+    let mut coc = Vec::new();
+    seg(&mut coc, markers::COC, &[0, 0, 1, 4, 4, 0, 1]);
+    let b = eoc([header(1, &coc), tile_part(0, &[], &[0, 0], None)].concat());
+    assert_eq!(lenient(&b).min_levels(), 1);
+    // The same COC in the tile's own header.
+    let b = eoc([header(1, &[]), tile_part(0, &coc, &[0, 0], None)].concat());
+    assert_eq!(lenient(&b).min_levels(), 1);
+    // Every tile sets two levels of its own: the main header's are no
+    // tile's.
+    let mut two = Vec::new();
+    seg(&mut two, markers::COD, &cod(2));
+    let b = eoc([
+        header(2, &[]),
+        tile_part(0, &two, &[0, 0], None),
+        tile_part(1, &two, &[0, 0], None),
+    ]
+    .concat());
+    let cs = lenient(&b);
+    assert_eq!(cs.min_levels(), 2);
+    let req = crate::DecodeRequest::new().reduce(2);
+    assert!(crate::Decoder::new().decode(&cs, &b, &req).is_ok());
+    // A tile that sets none keeps the main header's.
+    let b = eoc([
+        header(2, &[]),
+        tile_part(0, &two, &[0, 0], None),
+        tile_part(1, &[], &[0, 0], None),
+    ]
+    .concat());
+    assert_eq!(lenient(&b).min_levels(), 0);
 }
