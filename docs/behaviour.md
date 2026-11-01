@@ -131,8 +131,9 @@ In lenient mode:
   segmentation symbol ends the code-block's decoding at that bit-plane
   (`Warning::BadSegmentationSymbol`).
 - **Colour transforms.** Where the three components a colour transform
-  joins differ in size or in wavelet, the transform is not applied to that
-  tile (`Warning::ColourTransformSkipped`).
+  joins differ in their samples, in number or in place on the reference
+  grid, or in wavelet, the transform is not applied to that tile
+  (`Warning::ColourTransformSkipped`).
 
 Refused in either mode, with an error:
 

@@ -3,7 +3,7 @@
 
 use crate::tier1::mq::Context;
 use crate::tier1::mq::encoder::MqEncoder;
-use crate::{Codestream, DecodeRequest, Decoder, Mode, Samples};
+use crate::{Codestream, DecodeRequest, Decoder, Mode, Samples, Warning};
 
 /// Packet header bits, with a zero stuffed after every 0xFF byte.
 struct BitWriter {
@@ -265,5 +265,39 @@ fn deep_irreversible_samples_reconstruct_at_the_midpoint() {
             other => panic!("{other:?}"),
         };
         assert_eq!(got, want, "{precision} bits, signed {signed}");
+    }
+}
+
+/// Components that hold as many samples as one another but at different
+/// places on the reference grid are not joined by a colour transform: here
+/// one sample each, the first component's at x = 2 on its grid and the
+/// others' at x = 1 on grids of half its resolution.
+#[test]
+fn a_colour_transform_over_components_in_different_places_is_skipped() {
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [3u32, 1, 2, 0, 3, 1, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 3, 7, 1, 1, 7, 2, 1, 7, 2, 1]);
+    segment(&mut b, 0xFF51, &siz);
+    // One layer, the colour transform, no levels, reversible.
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 1, 0, 4, 4, 0, 1]);
+    segment(&mut b, 0xFF5C, &[0x40, 9 << 3]);
+    // One empty packet a component.
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    b.extend_from_slice(&(12u32 + 2 + 3).to_be_bytes());
+    b.extend_from_slice(&[0, 1, 0xFF, 0x93, 0, 0, 0, 0xFF, 0xD9]);
+
+    let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, &b, &DecodeRequest::new())
+        .unwrap();
+    assert_eq!(
+        planes.warnings(),
+        [Warning::ColourTransformSkipped { tile: 0 }]
+    );
+    for p in planes.planes() {
+        assert_eq!(p.samples(), &Samples::I32(vec![128]));
     }
 }

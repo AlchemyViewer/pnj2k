@@ -722,11 +722,10 @@ impl Decoder {
                 let tc = &tile.comps[c];
                 tile.comp_resolutions(c)[usize::from(tc.levels - req.reduce)].rect
             };
-            let same_size = (1..3).all(|c| {
-                let (a, b) = (top(0), top(c));
-                (a.width(), a.height()) == (b.width(), b.height())
-            });
-            if same_wavelet && same_size {
+            // The same samples: as many, at the same places on each
+            // component's grid, so that one rectangle lays out all three.
+            let same_samples = (1..3).all(|c| top(c) == top(0));
+            if same_wavelet && same_samples {
                 mct_ok = true;
                 let widest = self.paths[..3].iter().copied().max().unwrap_or(Path::Deep);
                 self.paths[..3].fill(widest);

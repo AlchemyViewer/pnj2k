@@ -150,8 +150,9 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
-    /// The three components a colour transform joins differ in size or
-    /// wavelet, so the transform was not applied to a tile.
+    /// The three components a colour transform joins differ in their
+    /// samples' number or place, or in wavelet, so the transform was not
+    /// applied to a tile.
     ColourTransformSkipped {
         /// The tile.
         tile: u32,
