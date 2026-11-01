@@ -208,7 +208,8 @@ impl Encoder {
     ///
     /// [`Error::InvalidRequest`] for an image of no samples, of more than
     /// 32,768 a side or of no or more than 16 channels, or a buffer too
-    /// short for its rows; for a size to resize to of no samples or more
+    /// short for its rows or a stride whose rows no buffer can hold; for a
+    /// size to resize to of no samples or more
     /// than 32,768 a side; for a rate that is not finite and positive, or a
     /// quality cap that is negative or not finite; or for a comment longer
     /// than 65,531 bytes.
@@ -636,7 +637,11 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
     if image.stride < row {
         return Err(Error::InvalidRequest("a stride shorter than a row"));
     }
-    let need = image.stride * (image.height as usize - 1) + row;
+    let need = image
+        .stride
+        .checked_mul(image.height as usize - 1)
+        .and_then(|n| n.checked_add(row))
+        .ok_or(Error::InvalidRequest("a stride past any buffer"))?;
     if image.samples.len() < need {
         return Err(Error::InvalidRequest("a buffer too short for the image"));
     }

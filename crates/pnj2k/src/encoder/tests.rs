@@ -386,6 +386,22 @@ fn a_quality_cap_that_is_negative_or_not_finite_is_refused() {
     }
 }
 
+#[test]
+fn a_stride_past_any_buffer_is_refused() {
+    let px = [1u8, 2, 3];
+    for stride in [usize::MAX / 2 + 1, usize::MAX] {
+        let image = ImageRef::new(&px, 1, 3, stride, 1);
+        assert!(refused(EncodeParams::second_life(), &image), "{stride}");
+        assert!(
+            matches!(
+                resize(&image, 1, 1, Content::Colour),
+                Err(Error::InvalidRequest(_))
+            ),
+            "{stride}"
+        );
+    }
+}
+
 /// Each layer ends within its size, or, where even its empty packets
 /// overshoot it, takes nothing past them: one byte a packet (one precinct
 /// a resolution), and the end of codestream marker after the last.
