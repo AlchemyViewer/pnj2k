@@ -13,6 +13,8 @@ pub(crate) struct Header<'a> {
     /// Each comment's registration and bytes.
     pub(crate) comments: Vec<(u16, &'a [u8])>,
     pub(crate) layers: u16,
+    /// Whether the main header lists every tile-part's length (TLM).
+    pub(crate) tlm: bool,
 }
 
 fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
@@ -36,12 +38,20 @@ fn spcod(out: &mut Vec<u8>, style: &CodingStyle, precincts: bool) {
     }
 }
 
-/// SOC, SIZ, COD, COC, QCD, QCC, POC and COM, in that order: the image, its
-/// tiles and components; the coding style of the first component in COD
-/// and of each component that differs from it in a COC; the quantisation
-/// of the first component in QCD and of each that differs in a QCC; the
-/// progression order changes; the comments.
-pub(crate) fn main_header(out: &mut Vec<u8>, h: &Header<'_>, coded: &Coded) {
+/// SOC, SIZ, COD, COC, QCD, QCC, POC, CRG, TLM and COM, in that order: the
+/// image, its tiles and components; the coding style of the first
+/// component in COD and of each component that differs from it in a COC;
+/// the quantisation of the first component in QCD and of each that differs
+/// in a QCC; the progression order changes; the component registration;
+/// the tile-parts' lengths, written as zeros for [`patch_tlm`] to fill;
+/// the comments. Gives where each tile-part's length lies in `out`, in the
+/// order the tile-parts are written, tile by tile where `by_tile`.
+pub(crate) fn main_header(
+    out: &mut Vec<u8>,
+    h: &Header<'_>,
+    coded: &Coded,
+    by_tile: bool,
+) -> Vec<usize> {
     let plan = h.plan;
     let siz = &plan.siz;
     out.extend_from_slice(&[0xFF, 0x4F]);
@@ -112,11 +122,76 @@ pub(crate) fn main_header(out: &mut Vec<u8>, h: &Header<'_>, coded: &Coded) {
         }
         marker(out, 0xFF5F, &body);
     }
+    if !plan.registration.is_empty() {
+        body.clear();
+        for &(x, y) in &plan.registration {
+            body.extend_from_slice(&x.to_be_bytes());
+            body.extend_from_slice(&y.to_be_bytes());
+        }
+        marker(out, 0xFF63, &body);
+    }
+    let mut lengths = Vec::new();
+    if h.tlm {
+        // Ttlm in one byte for up to 256 tiles, else two; Ptlm in four.
+        let st = if coded.tiles.len() > 256 { 2 } else { 1 };
+        let tiles = tile_part_order(coded, by_tile);
+        for (z, chunk) in tiles.chunks((65_535 - 4) / (st + 4)).enumerate() {
+            body.clear();
+            body.push(z as u8);
+            body.push((st as u8) << 4 | 1 << 6);
+            for &(t, _) in chunk {
+                if st == 2 {
+                    body.extend_from_slice(&(t as u16).to_be_bytes());
+                } else {
+                    body.push(t as u8);
+                }
+                lengths.push(out.len() + 4 + body.len());
+                body.extend_from_slice(&[0; 4]);
+            }
+            marker(out, 0xFF55, &body);
+        }
+    }
     for &(registration, text) in &h.comments {
         let mut com = Vec::with_capacity(2 + text.len());
         com.extend_from_slice(&registration.to_be_bytes());
         com.extend_from_slice(text);
         marker(out, 0xFF64, &com);
+    }
+    lengths
+}
+
+/// The tile-parts in the order they are written, as tile and tile-part
+/// index: every tile's first tile-part, then every second, and so on, so
+/// that each tile-part index of every tile comes before the next index of
+/// any (as Profile 0 has them); or, where `by_tile`, each tile's tile-parts
+/// in turn.
+pub(crate) fn tile_part_order(coded: &Coded, by_tile: bool) -> Vec<(usize, usize)> {
+    if by_tile {
+        return coded
+            .tiles
+            .iter()
+            .enumerate()
+            .flat_map(|(i, t)| (0..t.parts.len()).map(move |k| (i, k)))
+            .collect();
+    }
+    let most = coded.tiles.iter().map(|t| t.parts.len()).max().unwrap_or(0);
+    (0..most)
+        .flat_map(|k| {
+            coded
+                .tiles
+                .iter()
+                .enumerate()
+                .filter(move |(_, t)| k < t.parts.len())
+                .map(move |(i, _)| (i, k))
+        })
+        .collect()
+}
+
+/// Writes tile-part lengths `lens` at `at`, where [`main_header`] left
+/// room for them.
+pub(crate) fn patch_tlm(out: &mut [u8], at: &[usize], lens: &[u32]) {
+    for (&a, &l) in at.iter().zip(lens) {
+        out[a..a + 4].copy_from_slice(&l.to_be_bytes());
     }
 }
 

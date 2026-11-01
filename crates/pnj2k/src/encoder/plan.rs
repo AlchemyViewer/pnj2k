@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use super::params::{Content, EncodeParams, Quantisation};
+use super::samples::Kind;
 use crate::codestream::{CodingStyle, CompList, Poc, Quant, Rect, Siz};
 use crate::tile::{CompParams, TileParams};
 use crate::{Component, Error, Progression};
@@ -29,6 +30,8 @@ pub(crate) struct CompPlan {
     /// Whether its COD or COC gives precinct sizes.
     pub(crate) precincts: bool,
     pub(crate) quant: Quantisation,
+    /// The type its samples are transformed in.
+    pub(crate) kind: Kind,
 }
 
 /// What every tile is coded with.
@@ -41,6 +44,8 @@ pub(crate) struct Plan {
     pub(crate) pocs: Vec<Poc>,
     pub(crate) sop: bool,
     pub(crate) eph: bool,
+    /// Each component's registration offset (CRG), or none.
+    pub(crate) registration: Vec<(u16, u16)>,
 }
 
 fn invalid(s: String) -> Error {
@@ -143,6 +148,17 @@ impl Plan {
             Some(on) => on,
             None => joinable && params.content == Content::Colour,
         };
+        let mut comps = comps;
+        for (c, comp) in comps.iter_mut().enumerate() {
+            let precision = shape.comps[c].precision;
+            comp.kind =
+                Kind::of(precision, comp.style.reversible, mct && c < 3).ok_or_else(|| {
+                    invalid(format!(
+                        "component {c} of {precision} bits with the {} wavelet: not written yet",
+                        if comp.style.reversible { "5/3" } else { "9/7" }
+                    ))
+                })?;
+        }
         if !params.registration.is_empty() && params.registration.len() != n {
             return Err(invalid(format!(
                 "{} component registration offsets for {n} components",
@@ -183,6 +199,7 @@ impl Plan {
             pocs,
             sop: params.markers.contains(super::Markers::SOP),
             eph: params.markers.contains(super::Markers::EPH),
+            registration: params.registration.clone(),
         })
     }
 
@@ -269,5 +286,6 @@ fn comp_plan(params: &EncodeParams, c: u16) -> CompPlan {
         quant: own
             .and_then(|o| o.quantisation)
             .unwrap_or(params.quantisation),
+        kind: Kind::F32,
     }
 }

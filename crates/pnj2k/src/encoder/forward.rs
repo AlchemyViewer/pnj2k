@@ -1,56 +1,76 @@
 //! The forward wavelet transform (T.800 Annex F.4) on a whole
 //! tile-component, in place: each level transforms the columns and then
 //! the rows of the last level's low-pass band (2D_SD), leaving its four
-//! subbands in its four corners.
+//! subbands in its four corners, the low-pass samples first on each axis.
 //!
-//! Lines are lifted as two halves, their even and odd samples, as the
-//! decoder lifts them, with symmetric extension (F.4.7, 1D_EXTD) as one
-//! reflected sample at the ends of a half, or a reflected row index. The
-//! 9/7 runs in `f32` without its factors K and 1/K, which [`band_scale`]
-//! folds into each band's quantisation instead; the 5/3 in 16-bit integers.
-//! A line of one sample is left as it is, as F.4.6 (1D_SD) has it for an
-//! even position, the only kind an image at the origin has.
+//! Lines are lifted as two halves, their low-pass and high-pass samples,
+//! as the decoder lifts them, with symmetric extension (F.4.7, 1D_EXTD) as
+//! one reflected sample at the ends of a half, or a reflected row index.
+//! Which samples are low-pass is decided by their place on the
+//! tile-component's own grid at each level: the even ones, so that a line
+//! that starts on an odd place starts with a high-pass sample. The 9/7
+//! runs in `f32` without its factors K and 1/K, which [`band_scale`] folds
+//! into each band's quantisation instead; the 5/3 in 16- or 32-bit
+//! integers. A line of one sample is left as it is on an even place and
+//! doubled on an odd one, as F.4.6 (1D_SD) has it.
 
 use super::{kernels, vector};
+use crate::codestream::Rect;
+use crate::tile::rect_at_level;
 use fearless_simd::Level;
 
 /// What a band's samples, as the transform leaves them, must be multiplied
 /// by to be the standard's 9/7 coefficients: for a band high-pass across
 /// (`x_high`) or down (`y_high`) at decomposition level `level` (from 1) of
-/// an image whose levels split the regions `regions` (the image first). A
-/// high-pass half lacks K, a low-pass one 1/K unless its line had one
-/// sample, and each level's input carries the low-pass factors of the
-/// levels before it.
-pub(crate) fn band_scale(regions: &[(usize, usize)], level: u8, x_high: bool, y_high: bool) -> f64 {
+/// a tile-component whose level `j` region is `regions[j]`, the
+/// tile-component first. A high-pass half lacks K, a low-pass one 1/K
+/// unless its line had one sample, and each level's input carries the
+/// low-pass factors of the levels before it. A high-pass sample alone on
+/// its line was doubled to the standard's value outright.
+pub(crate) fn band_scale(regions: &[Rect], level: u8, x_high: bool, y_high: bool) -> f64 {
     if level == 0 {
         return 1.0;
     }
     let k = kernels::K;
-    let low = |n: usize| if n > 1 { 1.0 / k } else { 1.0 };
+    let low = |n: u32| if n > 1 { 1.0 / k } else { 1.0 };
+    let high = |n: u32| if n > 1 { k } else { 1.0 };
     let mut scale = 1.0;
-    for &(rw, rh) in &regions[..usize::from(level) - 1] {
-        scale *= low(rw) * low(rh);
+    for r in &regions[..usize::from(level) - 1] {
+        scale *= low(r.width()) * low(r.height());
     }
-    let (rw, rh) = regions[usize::from(level) - 1];
-    let x = if x_high { k } else { low(rw) };
-    let y = if y_high { k } else { low(rh) };
+    let r = regions[usize::from(level) - 1];
+    let x = if x_high {
+        high(r.width())
+    } else {
+        low(r.width())
+    };
+    let y = if y_high {
+        high(r.height())
+    } else {
+        low(r.height())
+    };
     scale * x * y
 }
 
 /// A sample type the transform runs in, with its kernels.
-trait Lifting: Copy + Default {
-    /// The steps, in order: whether each updates the odd samples.
+pub(crate) trait Lifting: Copy + Default {
+    /// The steps, in order: whether each updates the high-pass samples.
     const STEPS: &'static [bool];
-    /// Splits a line into its even and odd samples.
-    fn split(level: Level, line: &[Self], lo: &mut [Self], hi: &mut [Self]);
+    /// Splits a line into its first, third, ... samples and its second,
+    /// fourth, ... ones.
+    fn split(level: Level, line: &[Self], first: &mut [Self], second: &mut [Self]);
     /// Step `which` on `x` from neighbours `a` and `b`.
     fn step(level: Level, which: usize, x: &mut [Self], a: &[Self], b: &[Self]);
+    /// A high-pass sample alone on its line: twice the sample.
+    fn double(self) -> Self;
+    /// This type's working memory in `f`.
+    fn scratch(f: &mut Forward) -> &mut Scratch<Self>;
 }
 
 impl Lifting for f32 {
     const STEPS: &'static [bool] = &[true, false, true, false];
-    fn split(level: Level, line: &[f32], lo: &mut [f32], hi: &mut [f32]) {
-        vector::split_f32(level, line, lo, hi);
+    fn split(level: Level, line: &[f32], first: &mut [f32], second: &mut [f32]) {
+        vector::split_f32(level, line, first, second);
     }
     fn step(level: Level, which: usize, x: &mut [f32], a: &[f32], b: &[f32]) {
         let c = [
@@ -61,12 +81,18 @@ impl Lifting for f32 {
         ][which];
         vector::lift_f32(level, x, a, b, c);
     }
+    fn double(self) -> Self {
+        2.0 * self
+    }
+    fn scratch(f: &mut Forward) -> &mut Scratch<Self> {
+        &mut f.f
+    }
 }
 
 impl Lifting for i16 {
     const STEPS: &'static [bool] = &[true, false];
-    fn split(level: Level, line: &[i16], lo: &mut [i16], hi: &mut [i16]) {
-        vector::split_i16(level, line, lo, hi);
+    fn split(level: Level, line: &[i16], first: &mut [i16], second: &mut [i16]) {
+        vector::split_i16(level, line, first, second);
     }
     fn step(level: Level, which: usize, x: &mut [i16], a: &[i16], b: &[i16]) {
         if which == 0 {
@@ -75,11 +101,39 @@ impl Lifting for i16 {
             vector::update_i16(level, x, a, b);
         }
     }
+    fn double(self) -> Self {
+        self.wrapping_mul(2)
+    }
+    fn scratch(f: &mut Forward) -> &mut Scratch<Self> {
+        &mut f.i
+    }
 }
 
-/// The working memory of the forward transform in one sample type.
+impl Lifting for i32 {
+    const STEPS: &'static [bool] = &[true, false];
+    fn split(_: Level, line: &[i32], first: &mut [i32], second: &mut [i32]) {
+        kernels::split(line, first, second);
+    }
+    fn step(_: Level, which: usize, x: &mut [i32], a: &[i32], b: &[i32]) {
+        if which == 0 {
+            kernels::predict_i32(x, a, b);
+        } else {
+            kernels::update_i32(x, a, b);
+        }
+    }
+    fn double(self) -> Self {
+        self.wrapping_mul(2)
+    }
+    fn scratch(f: &mut Forward) -> &mut Scratch<Self> {
+        &mut f.w
+    }
+}
+
+/// The working memory of the forward transform in one sample type: each
+/// half of a row with a reflected sample before and after, and the halves'
+/// rows of a column pass.
 #[derive(Debug, Default)]
-struct Scratch<T> {
+pub(crate) struct Scratch<T> {
     lo: Vec<T>,
     hi: Vec<T>,
     rows_lo: Vec<T>,
@@ -91,88 +145,101 @@ struct Scratch<T> {
 pub(crate) struct Forward {
     f: Scratch<f32>,
     i: Scratch<i16>,
+    w: Scratch<i32>,
 }
 
 impl Forward {
-    /// Transforms `plane`, `width` by `height` samples row after row, by
-    /// `levels` levels of the 9/7.
-    pub(crate) fn irreversible(
+    /// Transforms `plane`, the samples of the tile-component `rect` row
+    /// after row, `rect`'s width apart, by `levels` levels of the 9/7 for
+    /// `f32` and of the 5/3 for integers.
+    pub(crate) fn run<T: Lifting>(
         &mut self,
         level: Level,
-        plane: &mut [f32],
-        width: usize,
-        height: usize,
+        plane: &mut [T],
+        rect: Rect,
         levels: u8,
     ) {
-        run(&mut self.f, level, plane, width, height, levels);
-    }
-
-    /// Transforms `plane` by `levels` levels of the 5/3.
-    pub(crate) fn reversible(
-        &mut self,
-        level: Level,
-        plane: &mut [i16],
-        width: usize,
-        height: usize,
-        levels: u8,
-    ) {
-        run(&mut self.i, level, plane, width, height, levels);
+        let width = rect.width() as usize;
+        let s = T::scratch(self);
+        for j in 0..levels {
+            let r = rect_at_level(rect, u32::from(j));
+            let (rw, rh) = (r.width() as usize, r.height() as usize);
+            if rw == 0 || rh == 0 {
+                break;
+            }
+            columns(s, level, plane, width, rw, rh, r.y0 % 2 == 1);
+            let odd = r.x0 % 2 == 1;
+            for y in 0..rh {
+                row(s, level, &mut plane[y * width..y * width + rw], odd);
+            }
+        }
     }
 }
 
-fn run<T: Lifting>(
-    s: &mut Scratch<T>,
-    level: Level,
-    plane: &mut [T],
-    width: usize,
-    height: usize,
-    levels: u8,
-) {
-    let (mut rw, mut rh) = (width, height);
-    for _ in 0..levels {
-        if rw == 0 || rh == 0 {
-            break;
-        }
-        columns(s, level, plane, width, rw, rh);
-        for y in 0..rh {
-            row(s, level, &mut plane[y * width..y * width + rw]);
-        }
-        (rw, rh) = (rw.div_ceil(2), rh.div_ceil(2));
+/// The low-pass and high-pass sample counts of a line of `n` samples whose
+/// first lies on an odd place where `odd`.
+fn halves(n: usize, odd: bool) -> (usize, usize) {
+    if odd {
+        (n / 2, n.div_ceil(2))
+    } else {
+        (n.div_ceil(2), n / 2)
     }
 }
 
 /// Transforms one row in place into its low-pass half followed by its
-/// high-pass half.
-fn row<T: Lifting>(s: &mut Scratch<T>, level: Level, row: &mut [T]) {
+/// high-pass half; its first sample lies on an odd place where `odd`.
+fn row<T: Lifting>(s: &mut Scratch<T>, level: Level, row: &mut [T], odd: bool) {
     let n = row.len();
     if n < 2 {
+        if odd && n == 1 {
+            row[0] = row[0].double();
+        }
         return;
     }
-    let (nl, nh) = (n.div_ceil(2), n / 2);
-    // The halves, with one reflected sample: after the low half's end, and
-    // before and after the high half.
-    s.lo.resize(nl + 1, T::default());
-    s.hi.resize(nh + 2, T::default());
-    T::split(level, row, &mut s.lo[..nl], &mut s.hi[1..=nh]);
-    for (which, &odd) in T::STEPS.iter().enumerate() {
-        if odd {
-            // h[i] from l[i] and l[i + 1].
-            s.lo[nl] = s.lo[nl - 1];
-            T::step(level, which, &mut s.hi[1..=nh], &s.lo[..nh], &s.lo[1..=nh]);
+    let (nl, nh) = halves(n, odd);
+    let o = usize::from(odd);
+    let Scratch { lo, hi, .. } = s;
+    lo.resize(nl + 2, T::default());
+    hi.resize(nh + 2, T::default());
+    if odd {
+        T::split(level, row, &mut hi[1..=nh], &mut lo[1..=nl]);
+    } else {
+        T::split(level, row, &mut lo[1..=nl], &mut hi[1..=nh]);
+    }
+    for (which, &high) in T::STEPS.iter().enumerate() {
+        // Each half's reflected samples: past either end, the line's
+        // sample one place in from it.
+        lo[0] = lo[1];
+        lo[nl + 1] = lo[nl];
+        hi[0] = hi[1];
+        hi[nh + 1] = hi[nh];
+        if high {
+            // h[i] from l[i - o] and l[i + 1 - o].
+            T::step(
+                level,
+                which,
+                &mut hi[1..=nh],
+                &lo[1 - o..1 - o + nh],
+                &lo[2 - o..2 - o + nh],
+            );
         } else {
-            // l[i] from h[i - 1] and h[i].
-            s.hi[0] = s.hi[1];
-            s.hi[nh + 1] = s.hi[nh];
-            T::step(level, which, &mut s.lo[..nl], &s.hi[..nl], &s.hi[1..=nl]);
+            // l[i] from h[i - 1 + o] and h[i + o].
+            T::step(
+                level,
+                which,
+                &mut lo[1..=nl],
+                &hi[o..o + nl],
+                &hi[1 + o..1 + o + nl],
+            );
         }
     }
-    row[..nl].copy_from_slice(&s.lo[..nl]);
-    row[nl..].copy_from_slice(&s.hi[1..=nh]);
+    row[..nl].copy_from_slice(&lo[1..=nl]);
+    row[nl..].copy_from_slice(&hi[1..=nh]);
 }
 
 /// Transforms the columns of the `rw` by `rh` region at the top left of a
 /// plane `width` samples wide, leaving its low-pass rows above its
-/// high-pass ones.
+/// high-pass ones; its first row lies on an odd place where `odd`.
 fn columns<T: Lifting>(
     s: &mut Scratch<T>,
     level: Level,
@@ -180,16 +247,23 @@ fn columns<T: Lifting>(
     width: usize,
     rw: usize,
     rh: usize,
+    odd: bool,
 ) {
     if rh < 2 {
+        if odd && rh == 1 {
+            for v in &mut plane[..rw] {
+                *v = v.double();
+            }
+        }
         return;
     }
-    let (nl, nh) = (rh.div_ceil(2), rh / 2);
+    let (nl, nh) = halves(rh, odd);
+    let o = usize::from(odd);
     s.rows_lo.resize(nl * rw, T::default());
     s.rows_hi.resize(nh * rw, T::default());
     for y in 0..rh {
         let src = &plane[y * width..y * width + rw];
-        let dst = if y % 2 == 0 {
+        let dst = if (y + o) % 2 == 0 {
             &mut s.rows_lo[y / 2 * rw..(y / 2 + 1) * rw]
         } else {
             &mut s.rows_hi[y / 2 * rw..(y / 2 + 1) * rw]
@@ -198,17 +272,19 @@ fn columns<T: Lifting>(
     }
     let (lo, hi) = (&mut s.rows_lo, &mut s.rows_hi);
     let r = |i: usize| i * rw..(i + 1) * rw;
-    for (which, &odd) in T::STEPS.iter().enumerate() {
-        if odd {
-            // h[i] from l[i] and l[i + 1], reflected at the end.
+    for (which, &high) in T::STEPS.iter().enumerate() {
+        if high {
+            // h[i] from l[i - o] and l[i + 1 - o], reflected at the ends.
             for i in 0..nh {
-                let j = (i + 1).min(nl - 1);
-                T::step(level, which, &mut hi[r(i)], &lo[r(i)], &lo[r(j)]);
+                let a = i.saturating_sub(o).min(nl - 1);
+                let b = (i + 1 - o).min(nl - 1);
+                T::step(level, which, &mut hi[r(i)], &lo[r(a)], &lo[r(b)]);
             }
         } else {
-            // l[i] from h[i - 1] and h[i], reflected at both ends.
+            // l[i] from h[i - 1 + o] and h[i + o], reflected at the ends.
             for i in 0..nl {
-                let (a, b) = (i.saturating_sub(1), i.min(nh - 1));
+                let a = (i + o).saturating_sub(1).min(nh - 1);
+                let b = (i + o).min(nh - 1);
                 T::step(level, which, &mut lo[r(i)], &hi[r(a)], &hi[r(b)]);
             }
         }

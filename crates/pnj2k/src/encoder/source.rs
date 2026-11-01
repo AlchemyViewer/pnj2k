@@ -1,0 +1,243 @@
+//! Planar images to encode: components of any precision, signedness and
+//! sample separation, placed on the reference grid.
+
+use crate::Error;
+
+/// A component's samples, row after row.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum ComponentSamples<'a> {
+    /// Up to 8 bits, unsigned.
+    U8(&'a [u8]),
+    /// Up to 16 bits, unsigned.
+    U16(&'a [u16]),
+    /// Up to 32 bits, signed or unsigned below 32.
+    I32(&'a [i32]),
+    /// Up to 38 bits, signed or not.
+    I64(&'a [i64]),
+}
+
+impl ComponentSamples<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::U8(s) => s.len(),
+            Self::U16(s) => s.len(),
+            Self::I32(s) => s.len(),
+            Self::I64(s) => s.len(),
+        }
+    }
+
+    /// Sample `i`.
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> i64 {
+        match self {
+            Self::U8(s) => i64::from(s[i]),
+            Self::U16(s) => i64::from(s[i]),
+            Self::I32(s) => i64::from(s[i]),
+            Self::I64(s) => s[i],
+        }
+    }
+
+    /// The most bits a component of these samples may have, signed or
+    /// not: none where the type holds no signed samples.
+    fn most_bits(&self, signed: bool) -> Option<u8> {
+        match (self, signed) {
+            (Self::U8(_), false) => Some(8),
+            (Self::U16(_), false) => Some(16),
+            (Self::I32(_), true) => Some(32),
+            (Self::I32(_), false) => Some(31),
+            (Self::I64(_), _) => Some(38),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> From<&'a [u8]> for ComponentSamples<'a> {
+    fn from(s: &'a [u8]) -> Self {
+        Self::U8(s)
+    }
+}
+
+impl<'a> From<&'a [u16]> for ComponentSamples<'a> {
+    fn from(s: &'a [u16]) -> Self {
+        Self::U16(s)
+    }
+}
+
+impl<'a> From<&'a [i32]> for ComponentSamples<'a> {
+    fn from(s: &'a [i32]) -> Self {
+        Self::I32(s)
+    }
+}
+
+impl<'a> From<&'a [i64]> for ComponentSamples<'a> {
+    fn from(s: &'a [i64]) -> Self {
+        Self::I64(s)
+    }
+}
+
+/// One component of an image to encode: `width` by `height` samples on
+/// its own grid, `stride` samples from one row to the next.
+#[derive(Clone, Copy, Debug)]
+pub struct ComponentRef<'a> {
+    pub(crate) samples: ComponentSamples<'a>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) stride: usize,
+    pub(crate) precision: u8,
+    pub(crate) signed: bool,
+    pub(crate) dx: u8,
+    pub(crate) dy: u8,
+}
+
+impl<'a> ComponentRef<'a> {
+    /// A component of `samples`, unsigned, of 8 bits for `u8` samples and
+    /// 16 for the others until [`precision`](Self::precision) says
+    /// otherwise, one sample per reference grid point.
+    pub fn new(
+        samples: impl Into<ComponentSamples<'a>>,
+        width: u32,
+        height: u32,
+        stride: usize,
+    ) -> Self {
+        let samples = samples.into();
+        let precision = if matches!(samples, ComponentSamples::U8(_)) {
+            8
+        } else {
+            16
+        };
+        Self {
+            samples,
+            width,
+            height,
+            stride,
+            precision,
+            signed: false,
+            dx: 1,
+            dy: 1,
+        }
+    }
+
+    /// Bits per sample, 1 to 38 (no more than the sample type holds), and
+    /// whether samples are signed: a sample lies in `0..2^bits`, or in
+    /// `-2^(bits-1)..2^(bits-1)` where signed.
+    #[must_use]
+    pub fn precision(mut self, bits: u8, signed: bool) -> Self {
+        self.precision = bits;
+        self.signed = signed;
+        self
+    }
+
+    /// The separation of the component's samples on the reference grid,
+    /// XRsiz and YRsiz: 1 to 255.
+    #[must_use]
+    pub fn subsampling(mut self, dx: u8, dy: u8) -> Self {
+        self.dx = dx;
+        self.dy = dy;
+        self
+    }
+}
+
+/// A planar image to encode: its area on the reference grid, `width` by
+/// `height` points from `(x0, y0)`, and its components. Each component's
+/// size is the number of its samples the area holds (T.800 B.2): for a
+/// separation of `dx`, `ceil((x0 + width) / dx) - ceil(x0 / dx)` across.
+#[derive(Clone, Copy, Debug)]
+pub struct Components<'a> {
+    pub(crate) comps: &'a [ComponentRef<'a>],
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) x0: u32,
+    pub(crate) y0: u32,
+}
+
+impl<'a> Components<'a> {
+    /// An image `width` by `height` reference grid points from the
+    /// origin, of `components`.
+    pub fn new(width: u32, height: u32, components: &'a [ComponentRef<'a>]) -> Self {
+        Self {
+            comps: components,
+            width,
+            height,
+            x0: 0,
+            y0: 0,
+        }
+    }
+
+    /// The image area's origin on the reference grid: XOsiz and YOsiz.
+    #[must_use]
+    pub fn offset(mut self, x0: u32, y0: u32) -> Self {
+        self.x0 = x0;
+        self.y0 = y0;
+        self
+    }
+
+    /// The area's far corner, refusing one past the reference grid.
+    pub(crate) fn far(&self) -> Result<(u32, u32), Error> {
+        let x1 = self.x0.checked_add(self.width);
+        let y1 = self.y0.checked_add(self.height);
+        match (x1, y1) {
+            (Some(x1), Some(y1)) if x1 < u32::MAX && y1 < u32::MAX => Ok((x1, y1)),
+            _ => Err(Error::InvalidParameter(format!(
+                "an image of {}x{} from ({}, {}): past the reference grid's 2^32 - 1 points",
+                self.width, self.height, self.x0, self.y0
+            ))),
+        }
+    }
+
+    /// Refuses components that do not fit the image or their buffers.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if self.width == 0 || self.height == 0 {
+            return Err(Error::InvalidRequest("an image of no samples"));
+        }
+        let (x1, y1) = self.far()?;
+        if self.comps.is_empty() || self.comps.len() > 16_384 {
+            return Err(Error::InvalidParameter(format!(
+                "{} components: 1 to 16384",
+                self.comps.len()
+            )));
+        }
+        for (c, comp) in self.comps.iter().enumerate() {
+            let most = comp.samples.most_bits(comp.signed).unwrap_or(0);
+            if comp.precision == 0 || comp.precision > most {
+                return Err(Error::InvalidParameter(format!(
+                    "component {c} of {} bits{}: 1 to 38, as many as its samples hold",
+                    comp.precision,
+                    if comp.signed { ", signed" } else { "" }
+                )));
+            }
+            if comp.dx == 0 || comp.dy == 0 {
+                return Err(Error::InvalidParameter(format!(
+                    "component {c} sampled every {}x{}: 1 to 255",
+                    comp.dx, comp.dy
+                )));
+            }
+            let (dx, dy) = (u32::from(comp.dx), u32::from(comp.dy));
+            let w = x1.div_ceil(dx) - self.x0.div_ceil(dx);
+            let h = y1.div_ceil(dy) - self.y0.div_ceil(dy);
+            if (comp.width, comp.height) != (w, h) {
+                return Err(Error::InvalidParameter(format!(
+                    "component {c} of {}x{} samples: the image's area holds {w}x{h} of them",
+                    comp.width, comp.height
+                )));
+            }
+            if w == 0 || h == 0 {
+                return Err(Error::InvalidParameter(format!(
+                    "component {c} has no samples in the image's area"
+                )));
+            }
+            if comp.stride < w as usize {
+                return Err(Error::InvalidRequest("a stride shorter than a row"));
+            }
+            let need = comp
+                .stride
+                .checked_mul(h as usize - 1)
+                .and_then(|n| n.checked_add(w as usize))
+                .ok_or(Error::InvalidRequest("a stride past any buffer"))?;
+            if comp.samples.len() < need {
+                return Err(Error::InvalidRequest("a buffer too short for the image"));
+            }
+        }
+        Ok(())
+    }
+}

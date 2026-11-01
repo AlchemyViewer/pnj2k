@@ -57,6 +57,20 @@ pub(crate) fn update_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     }
 }
 
+/// `x -= floor((a + b) / 2)` on odd samples, in 32 bits.
+pub(crate) fn predict_i32(x: &mut [i32], a: &[i32], b: &[i32]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_sub(a.wrapping_add(b) >> 1);
+    }
+}
+
+/// `x += floor((a + b + 2) / 4)` on even samples, in 32 bits.
+pub(crate) fn update_i32(x: &mut [i32], a: &[i32], b: &[i32]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_add(a.wrapping_add(b).wrapping_add(2) >> 2);
+    }
+}
+
 /// Splits `line` into its even samples, `lo`, and its odd ones, `hi`.
 pub(crate) fn split<T: Copy>(line: &[T], lo: &mut [T], hi: &mut [T]) {
     let (pairs, rest) = line.as_chunks::<2>();
@@ -150,6 +164,18 @@ pub(crate) fn quantise_i16(out: &mut [u32], row: &[i16]) -> u32 {
     let mut or = 0;
     for (o, &v) in out.iter_mut().zip(row) {
         let q = u32::from(v.unsigned_abs());
+        or |= q;
+        *o = if v < 0 { q | 1 << 31 } else { q };
+    }
+    or
+}
+
+/// 32-bit integer samples to magnitudes with the sign in bit 31, giving
+/// their OR. The transform keeps them below 2^31.
+pub(crate) fn quantise_i32(out: &mut [u32], row: &[i32]) -> u32 {
+    let mut or = 0;
+    for (o, &v) in out.iter_mut().zip(row) {
+        let q = v.unsigned_abs();
         or |= q;
         *o = if v < 0 { q | 1 << 31 } else { q };
     }

@@ -227,14 +227,17 @@ definitions.
   scope.
 - A code-block of more than 62 bit-planes, which only a large
   region-of-interest shift can give, is refused with `Error::Unsupported`.
-- The encoder writes one tile at the origin, as a raw codestream (no JP2
-  file), from 8-bit samples of 1 to 16 channels and up to 32,768 samples
-  per side: any decomposition levels, code-blocks up to 64 wide, precincts,
-  progression and progression changes, per component. Tile grids,
-  tile-parts, code-block styles past bypass, derived quantisation, slope
-  and PSNR targets, markers past PLT, declared profiles, regions of
-  interest and component registration are refused with
-  `Error::InvalidParameter` until they are written.
+- The encoder writes a raw codestream (no JP2 file) from interleaved
+  8-bit pixels of 1 to 16 channels and up to 32,768 samples per side, or
+  from planar components (`Encoder::encode_components`) of up to 16 bits,
+  signed or not, subsampled, anywhere on the reference grid: tile grids,
+  tile-parts, any decomposition levels, code-blocks up to 64 wide,
+  precincts, progression and progression changes, per component, with TLM,
+  PLT and component registration. Components past 16 bits, wider
+  code-blocks, code-block styles past bypass, derived quantisation, slope
+  and PSNR targets, SOP, EPH, PLM, PPM and PPT, declared profiles and
+  regions of interest are refused with `Error::InvalidParameter` until
+  they are written.
 - A comment can hold only what Latin-9 can encode; other text is refused
   with `Error::InvalidRequest`.
 - A parse or decode keeps the first 256 distinct warnings and drops the

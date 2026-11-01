@@ -22,6 +22,7 @@ use super::write::{self, Header};
 use super::{Coded, Target, log_slope};
 use crate::Error;
 use crate::tier2::segment_end;
+use std::ops::Range;
 
 /// What the packets have told the decoder so far about one code-block.
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +90,11 @@ pub(crate) struct Allocator {
     /// fill after each layer's search added.
     forced: Vec<u8>,
     candidates: Vec<(u16, u32)>,
+    /// The tiles being allocated, and their first block and precinct band:
+    /// block states and trees are kept for them alone.
+    span: Range<usize>,
+    block_base: usize,
+    tree_base: usize,
 }
 
 /// The fraction of a layer's bytes above its headers that a search may
@@ -96,8 +102,8 @@ pub(crate) struct Allocator {
 const TOLERANCE: f64 = 0.002;
 
 impl Allocator {
-    /// Allocates `coded`'s passes to layers of `targets` and writes the
-    /// codestream into `out`.
+    /// Allocates `coded`'s passes to layers of `targets` over every tile at
+    /// once and writes the codestream into `out`.
     pub(crate) fn run(
         &mut self,
         coded: &Coded,
@@ -106,52 +112,101 @@ impl Allocator {
         header: &Header<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Done, Error> {
-        let plt_on = params.markers.contains(super::Markers::PLT);
         out.clear();
-        write::main_header(out, header, coded);
+        let tlm_at = write::main_header(out, header, coded, false);
         let main = out.len();
-        // With packet lengths, the tile-part headers grow with the packets
-        // they describe: allocate, measure them, and allocate again until
-        // they fit what was allowed for them.
-        let plt_of = |s: &Self, lens: &mut Vec<u32>, t: usize, ones: bool| {
-            s.tile_lens(coded, t, lens, ones);
-            write::plt_len(lens)
-        };
-        let mut lens = std::mem::take(&mut self.lens);
-        let mut plt_guess = 0;
-        if plt_on {
-            for t in 0..coded.tiles.len() {
-                plt_guess += plt_of(self, &mut lens, t, true);
-            }
+        let order = write::tile_part_order(coded, false);
+        let span = 0..coded.tiles.len();
+        let (mut done, psots) =
+            self.run_span(coded, span, &order, targets, main, 2, params, out)?;
+        write::patch_tlm(out, &tlm_at, &psots);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        if let Some(last) = done.ends.last_mut() {
+            *last += 2;
         }
-        let tile_headers = coded.tiles.len() * write::tile_header_len(None);
+        Ok(done)
+    }
+
+    /// Allocates tile `t`'s passes to layers of `targets`, as though it
+    /// were alone after `before` bytes, and writes its tile-parts onto
+    /// `out`, giving each tile-part's length.
+    pub(crate) fn run_tile(
+        &mut self,
+        coded: &Coded,
+        t: usize,
+        targets: &[Target],
+        before: usize,
+        params: &EncodeParams,
+        out: &mut Vec<u8>,
+    ) -> Result<(Done, Vec<u32>), Error> {
+        let order: Vec<(usize, usize)> = (0..coded.tiles[t].parts.len()).map(|k| (t, k)).collect();
+        self.run_span(coded, t..t + 1, &order, targets, before, 0, params, out)
+    }
+
+    /// Allocates the passes of the tiles in `span`, `before` bytes into the
+    /// output and `eoc` bytes before its end, and writes their tile-parts,
+    /// `order`, onto `out`, giving each one's length. With packet lengths,
+    /// the tile-part headers grow with the packets they describe: allocate,
+    /// measure them, and allocate again until they fit what was allowed
+    /// for them.
+    #[allow(clippy::too_many_arguments)]
+    fn run_span(
+        &mut self,
+        coded: &Coded,
+        span: Range<usize>,
+        order: &[(usize, usize)],
+        targets: &[Target],
+        before: usize,
+        eoc: usize,
+        params: &EncodeParams,
+        out: &mut Vec<u8>,
+    ) -> Result<(Done, Vec<u32>), Error> {
+        let plt_on = params.markers.contains(super::Markers::PLT);
+        let mut lens = std::mem::take(&mut self.lens);
+        let plt_total = |s: &Self, lens: &mut Vec<u32>, ones: bool| -> usize {
+            order
+                .iter()
+                .map(|&(t, k)| {
+                    s.part_lens(coded, t, k, lens, ones);
+                    write::plt_len(lens)
+                })
+                .sum()
+        };
+        let mut plt_guess = if plt_on {
+            plt_total(self, &mut lens, true)
+        } else {
+            0
+        };
+        let tile_headers = order.len() * write::tile_header_len(None);
         let mut done;
         loop {
-            let fixed = main + tile_headers + plt_guess;
-            done = self.allocate(coded, targets, fixed);
+            let fixed = before + tile_headers + plt_guess;
+            done = self.allocate(coded, targets, fixed, eoc, span.clone());
             if !plt_on {
                 break;
             }
-            let actual = (0..coded.tiles.len())
-                .map(|t| plt_of(self, &mut lens, t, false))
-                .sum();
+            let actual = plt_total(self, &mut lens, false);
             if actual <= plt_guess {
                 break;
             }
             plt_guess = actual;
         }
-        let mut plt_bytes = 0;
-        let mut header_bytes = 0;
-        for (t, tile) in coded.tiles.iter().enumerate() {
-            self.tile_lens(coded, t, &mut lens, false);
+        let mut headers = 0;
+        let mut psots = Vec::with_capacity(order.len());
+        for (i, &(t, k)) in order.iter().enumerate() {
+            let tile = &coded.tiles[t];
+            self.part_lens(coded, t, k, &mut lens, false);
             let body: usize = lens.iter().map(|&l| l as usize).sum();
             let plt = plt_on.then_some(&lens[..]);
-            plt_bytes += plt.map_or(0, |l| write::plt_len(l) as u64);
-            write::tile_header(out, (t as u16, 0, 1), plt, body)?;
-            if t == 0 {
-                header_bytes = out.len() as u64;
+            done.plt_bytes += plt.map_or(0, |l| write::plt_len(l) as u64);
+            let at = out.len();
+            write::tile_header(out, (t as u16, k as u8, tile.parts.len() as u8), plt, body)?;
+            headers += out.len() - at;
+            psots.push((out.len() - at + body) as u32);
+            if i == 0 {
+                done.header_bytes = out.len() as u64;
             }
-            for p in &tile.packets {
+            for p in &tile.packets[part_range(tile, k)] {
                 let slot = tile.slots
                     + usize::from(p.layer) * tile.layout.precincts.len()
                     + p.index as usize;
@@ -162,27 +217,19 @@ impl Allocator {
         self.lens = lens;
         // The allocation counted the PLT it guessed; the bytes it saved
         // were left unused.
-        let shift = header_bytes as i64 - (main + write::tile_header_len(None) + plt_guess) as i64;
-        if coded.tiles.len() == 1 {
-            for e in &mut done.ends {
-                *e = (*e as i64 + shift) as u64;
-            }
+        let shift = headers as i64 - (tile_headers + plt_guess) as i64;
+        for e in &mut done.ends {
+            *e = (*e as i64 + shift) as u64;
         }
-        out.extend_from_slice(&[0xFF, 0xD9]);
-        if let Some(last) = done.ends.last_mut() {
-            *last += 2;
-        }
-        done.plt_bytes = plt_bytes;
-        done.header_bytes = header_bytes;
-        Ok(done)
+        Ok((done, psots))
     }
 
-    /// Tile `t`'s packet lengths in the order they are written, each 1
-    /// where `ones`, into `lens`.
-    fn tile_lens(&self, coded: &Coded, t: usize, lens: &mut Vec<u32>, ones: bool) {
+    /// Tile `t`'s tile-part `k`'s packet lengths in the order they are
+    /// written, each 1 where `ones`, into `lens`.
+    fn part_lens(&self, coded: &Coded, t: usize, k: usize, lens: &mut Vec<u32>, ones: bool) {
         let tile = &coded.tiles[t];
         lens.clear();
-        lens.extend(tile.packets.iter().map(|p| {
+        lens.extend(tile.packets[part_range(tile, k)].iter().map(|p| {
             if ones {
                 1
             } else {
@@ -194,9 +241,18 @@ impl Allocator {
         }));
     }
 
-    /// Chooses every layer's threshold, leaving the packets in
-    /// `self.packets`. `fixed` bytes precede the first packet.
-    fn allocate(&mut self, coded: &Coded, targets: &[Target], fixed: usize) -> Done {
+    /// Chooses every layer's threshold for the tiles in `span`, leaving the
+    /// packets in `self.packets`. `fixed` bytes precede the first packet,
+    /// and `eoc_bytes` follow the last.
+    fn allocate(
+        &mut self,
+        coded: &Coded,
+        targets: &[Target],
+        fixed: usize,
+        eoc_bytes: usize,
+        span: Range<usize>,
+    ) -> Done {
+        self.span = span;
         self.reset(coded);
         self.packets.clear();
         let mut done = Done::default();
@@ -206,7 +262,7 @@ impl Allocator {
         for (l, target) in targets.iter().enumerate() {
             // The codestream's last two bytes, EOC, count against the last
             // layer.
-            let eoc = if l == last { 2 } else { 0 };
+            let eoc = if l == last { eoc_bytes } else { 0 };
             let t = match target {
                 Target::All => 0,
                 Target::Bytes(target) => {
@@ -292,7 +348,8 @@ impl Allocator {
         }
         let mut cands = std::mem::take(&mut self.candidates);
         cands.clear();
-        for (i, b) in coded.blocks.iter().enumerate() {
+        let blocks = self.block_base..self.block_base + self.forced.len();
+        for (i, b) in coded.blocks[blocks].iter().enumerate() {
             let points = coded.points(b);
             let k = taken(points, self.forced[i], t);
             if let Some(p) = points.get(k) {
@@ -303,7 +360,7 @@ impl Allocator {
         let mut tries = 0;
         for &(_, i) in &cands {
             let i = i as usize;
-            let points = coded.points(&coded.blocks[i]);
+            let points = coded.points(&coded.blocks[self.block_base + i]);
             let k = taken(points, self.forced[i], t);
             let now = if k == 0 { 0 } else { points[k - 1].len };
             if used + i64::from(points[k].len - now) > room {
@@ -325,21 +382,29 @@ impl Allocator {
         self.candidates = cands;
     }
 
-    /// Lays out the trees and block states for the first layer.
+    /// Lays out the trees and block states of the tiles in the span for the
+    /// first layer.
     fn reset(&mut self, coded: &Coded) {
+        let tiles = &coded.tiles[self.span.clone()];
+        let first = &tiles[0];
+        let end = coded
+            .tiles
+            .get(self.span.end)
+            .map_or(coded.blocks.len(), |t| t.blocks);
+        self.block_base = first.blocks;
+        self.tree_base = first.precinct_bands;
         self.forced.clear();
-        self.forced.resize(coded.blocks.len(), 0);
+        self.forced.resize(end - first.blocks, 0);
         let slots = coded.tiles.last().map_or(0, |t| {
             t.slots + usize::from(coded.layers) * t.layout.precincts.len()
         });
-        self.slots.clear();
         self.slots.resize(slots, (0, 0));
         let st = &mut self.committed;
         st.sent.clear();
-        st.sent.resize(coded.blocks.len(), Sent::default());
+        st.sent.resize(end - first.blocks, Sent::default());
         st.inclusion.clear();
         st.zero_planes.clear();
-        for tile in &coded.tiles {
+        for tile in tiles {
             let lay = &tile.layout;
             for res in &lay.resolutions {
                 for p in &lay.precincts
@@ -378,7 +443,7 @@ impl Allocator {
             st.copy_from(&self.committed);
         }
         let mut bytes = 0;
-        for tile in &coded.tiles {
+        for tile in &coded.tiles[self.span.clone()] {
             for res in &tile.layout.resolutions {
                 for p in res.precincts..res.precincts + res.pw * res.ph {
                     bytes += self.packet(coded, tile, &mut st, res, p, l, t, commit);
@@ -416,7 +481,7 @@ impl Allocator {
         // The precinct band's trees, and its band.
         let band_of = |b: usize| {
             let pb = lay.precinct_bands[precinct.bands as usize + b];
-            let tree = tile.precinct_bands + precinct.bands as usize + b;
+            let tree = tile.precinct_bands + precinct.bands as usize + b - self.tree_base;
             (pb, tree, &coded.bands[tile.bands + res.bands as usize + b])
         };
         // What each block takes, and whether any takes anything.
@@ -425,8 +490,9 @@ impl Allocator {
             let (pb, tree, band) = band_of(b);
             for y in pb.by0..pb.by1 {
                 for x in pb.bx0..pb.bx1 {
-                    let i = block_index(band, x, y);
-                    let (passes, _) = take(coded, &self.forced, i, t);
+                    let g = block_index(band, x, y);
+                    let i = g - self.block_base;
+                    let (passes, _) = take(coded, &self.forced, g, i, t);
                     if passes > st.sent[i].passes {
                         any = true;
                         if st.sent[i].passes == 0 {
@@ -453,9 +519,10 @@ impl Allocator {
             let (pb, tree, band) = band_of(b);
             for y in pb.by0..pb.by1 {
                 for x in pb.bx0..pb.bx1 {
-                    let i = block_index(band, x, y);
+                    let g = block_index(band, x, y);
+                    let i = g - self.block_base;
                     let (lx, ly) = (x - pb.bx0, y - pb.by0);
-                    let (passes, len) = take(coded, &self.forced, i, t);
+                    let (passes, len) = take(coded, &self.forced, g, i, t);
                     let sent = st.sent[i];
                     let new = passes.saturating_sub(sent.passes);
                     if sent.passes == 0 {
@@ -478,7 +545,7 @@ impl Allocator {
                     // into has a length of its own, else it has one.
                     pieces.clear();
                     if band.style & crate::codestream::block_style::BYPASS != 0 {
-                        let lens = &coded.lens[coded.blocks[i].lens as usize..];
+                        let lens = &coded.lens[coded.blocks[g].lens as usize..];
                         let (mut done, mut at) = (u32::from(sent.passes), sent.len);
                         while done < u32::from(passes) {
                             let end = segment_end(band.style, done);
@@ -510,7 +577,7 @@ impl Allocator {
                         len,
                         lblock: lblock as u8,
                     };
-                    let data = coded.blocks[i].data;
+                    let data = coded.blocks[g].data;
                     spans.push((data + sent.len as usize, data + len as usize));
                     body += bytes as usize;
                 }
@@ -529,6 +596,16 @@ impl Allocator {
     }
 }
 
+/// The packets of `tile`'s tile-part `k`, as indices into its packets.
+fn part_range(tile: &super::TileCoded, k: usize) -> std::ops::Range<usize> {
+    let a = tile.parts[k] as usize;
+    let b = tile
+        .parts
+        .get(k + 1)
+        .map_or(tile.packets.len(), |&b| b as usize);
+    a..b
+}
+
 /// The index in [`Coded::blocks`] of the code-block at column `x` and row
 /// `y` of `band`'s code-block grid.
 fn block_index(band: &super::Band, x: u32, y: u32) -> usize {
@@ -545,9 +622,10 @@ fn taken(points: &[super::Point], forced: u8, t: u16) -> usize {
         .max(usize::from(forced))
 }
 
-/// The passes and bytes block `i` takes at threshold `t`.
-fn take(coded: &Coded, forced: &[u8], i: usize, t: u16) -> (u8, u32) {
-    let points = coded.points(&coded.blocks[i]);
+/// The passes and bytes block `g` takes at threshold `t`, its forced
+/// points `forced[i]`.
+fn take(coded: &Coded, forced: &[u8], g: usize, i: usize, t: u16) -> (u8, u32) {
+    let points = coded.points(&coded.blocks[g]);
     match taken(points, forced[i], t) {
         0 => (0, 0),
         k => (points[k - 1].passes, points[k - 1].len),

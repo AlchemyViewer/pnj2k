@@ -5,21 +5,210 @@
 #![allow(dead_code)]
 
 use pnj2k::{
-    ComponentParams, Content, EncodeParams, Layer, Progression, ProgressionChange, Quantisation,
+    ComponentParams, ComponentRef, ComponentSamples, Components, Content, EncodeParams, Encoder,
+    ImageRef, Layer, Markers, Progression, ProgressionChange, Quantisation, TileAllocation,
+    TileParts, Tiles,
 };
 use proptest::prelude::*;
 
 /// An image to encode and the parameters to encode it with.
 #[derive(Clone, Debug)]
 pub(crate) struct Case {
-    pub(crate) w: u32,
-    pub(crate) h: u32,
-    pub(crate) channels: u8,
-    pub(crate) seed: u32,
+    pub(crate) input: Input,
     pub(crate) params: EncodeParams,
     /// Whether every component is reversible and the last layer takes
     /// every pass, so the decode is exact.
     pub(crate) lossless: bool,
+    /// The tile grid's size and origin, where one is set.
+    pub(crate) grid: Option<(u32, u32, u32, u32)>,
+    /// Whether a position-driven progression (RPCL or PCRL) orders some
+    /// of the packets.
+    pub(crate) by_position: bool,
+}
+
+/// The image a case encodes.
+#[derive(Clone, Debug)]
+pub(crate) enum Input {
+    /// Interleaved 8-bit pixels, generated from a seed.
+    Interleaved {
+        w: u32,
+        h: u32,
+        channels: u8,
+        seed: u32,
+    },
+    /// Planar components on the reference grid.
+    Planar(Planar),
+}
+
+/// A planar image: its area and components.
+#[derive(Clone, Debug)]
+pub(crate) struct Planar {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) x0: u32,
+    pub(crate) y0: u32,
+    pub(crate) comps: Vec<Plane>,
+}
+
+/// One planar component and its samples, row after row.
+#[derive(Clone, Debug)]
+pub(crate) struct Plane {
+    pub(crate) dx: u8,
+    pub(crate) dy: u8,
+    pub(crate) precision: u8,
+    pub(crate) signed: bool,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) samples: Vec<i64>,
+}
+
+impl Case {
+    /// The number of components.
+    pub(crate) fn components(&self) -> usize {
+        match &self.input {
+            Input::Interleaved { channels, .. } => usize::from(*channels),
+            Input::Planar(p) => p.comps.len(),
+        }
+    }
+
+    /// Encodes the case.
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, pnj2k::Error> {
+        let mut enc = Encoder::new(self.params.clone());
+        match &self.input {
+            Input::Interleaved {
+                w,
+                h,
+                channels,
+                seed,
+            } => {
+                let px = image(*w, *h, *channels, *seed);
+                enc.encode(&ImageRef::new(
+                    &px,
+                    *w,
+                    *h,
+                    (*w * u32::from(*channels)) as usize,
+                    *channels,
+                ))
+            }
+            Input::Planar(p) => {
+                // Each component in the narrowest type its samples fit.
+                let narrow: Vec<Narrow> = p.comps.iter().map(Narrow::of).collect();
+                let refs: Vec<ComponentRef<'_>> = p
+                    .comps
+                    .iter()
+                    .zip(&narrow)
+                    .map(|(c, n)| {
+                        ComponentRef::new(n.samples(), c.width, c.height, c.width as usize)
+                            .precision(c.precision, c.signed)
+                            .subsampling(c.dx, c.dy)
+                    })
+                    .collect();
+                enc.encode_components(&Components::new(p.width, p.height, &refs).offset(p.x0, p.y0))
+            }
+        }
+    }
+
+    /// Encodes the case, failing on any error but too many tile-parts for a
+    /// tile, which only the layout tells, and which rejects the case.
+    pub(crate) fn encode_valid(&self) -> Result<Vec<u8>, TestCaseError> {
+        match self.encode() {
+            Ok(bytes) => Ok(bytes),
+            Err(pnj2k::Error::InvalidParameter(m)) if m.contains("tile-parts in tile") => {
+                Err(TestCaseError::reject(m))
+            }
+            Err(e) => Err(TestCaseError::fail(format!("encode: {e}"))),
+        }
+    }
+
+    /// Whether some tile holds no sample of some component: valid in
+    /// Part 1, but more than some decoders take.
+    pub(crate) fn has_empty_tile_component(&self) -> bool {
+        let (Input::Planar(p), Some((tw, th, tx0, ty0))) = (&self.input, self.grid) else {
+            return false;
+        };
+        let (x1, y1) = (p.x0 + p.width, p.y0 + p.height);
+        let span = |lo: u32, hi: u32, d: u32| hi.div_ceil(d) > lo.div_ceil(d);
+        let mut ty = ty0;
+        while ty < y1 {
+            let mut tx = tx0;
+            while tx < x1 {
+                let (ax, bx) = (tx.max(p.x0), (tx + tw).min(x1));
+                let (ay, by) = (ty.max(p.y0), (ty + th).min(y1));
+                if p.comps
+                    .iter()
+                    .any(|c| !span(ax, bx, u32::from(c.dx)) || !span(ay, by, u32::from(c.dy)))
+                {
+                    return true;
+                }
+                tx += tw;
+            }
+            ty += th;
+        }
+        false
+    }
+
+    /// Whether the components' sample separations differ.
+    pub(crate) fn mixed_separations(&self) -> bool {
+        match &self.input {
+            Input::Planar(p) => p
+                .comps
+                .iter()
+                .any(|c| (c.dx, c.dy) != (p.comps[0].dx, p.comps[0].dy)),
+            Input::Interleaved { .. } => false,
+        }
+    }
+
+    /// Each component's samples, row after row, as a lossless decode gives
+    /// them back.
+    pub(crate) fn samples(&self) -> Vec<Vec<i64>> {
+        match &self.input {
+            Input::Interleaved {
+                w,
+                h,
+                channels,
+                seed,
+            } => {
+                let px = image(*w, *h, *channels, *seed);
+                (0..usize::from(*channels))
+                    .map(|c| {
+                        px.iter()
+                            .skip(c)
+                            .step_by(usize::from(*channels))
+                            .map(|&v| i64::from(v))
+                            .collect()
+                    })
+                    .collect()
+            }
+            Input::Planar(p) => p.comps.iter().map(|c| c.samples.clone()).collect(),
+        }
+    }
+}
+
+/// A component's samples in the narrowest type that holds them.
+enum Narrow {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    I32(Vec<i32>),
+}
+
+impl Narrow {
+    fn of(c: &Plane) -> Self {
+        if c.signed {
+            Narrow::I32(c.samples.iter().map(|&v| v as i32).collect())
+        } else if c.precision <= 8 {
+            Narrow::U8(c.samples.iter().map(|&v| v as u8).collect())
+        } else {
+            Narrow::U16(c.samples.iter().map(|&v| v as u16).collect())
+        }
+    }
+
+    fn samples(&self) -> ComponentSamples<'_> {
+        match self {
+            Narrow::U8(v) => ComponentSamples::U8(v),
+            Narrow::U16(v) => ComponentSamples::U16(v),
+            Narrow::I32(v) => ComponentSamples::I32(v),
+        }
+    }
 }
 
 /// A generated image: gradients, edges and noise, each channel different.
@@ -42,12 +231,34 @@ pub(crate) fn image(w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
     out
 }
 
+/// Generated samples of a component of `precision` bits: the 8-bit image's
+/// pattern stretched over the component's range.
+fn plane_samples(w: u32, h: u32, precision: u8, signed: bool, seed: u32) -> Vec<i64> {
+    let lo = if signed {
+        -(1i64 << (precision - 1))
+    } else {
+        0
+    };
+    let span = (1i64 << precision) - 1;
+    image(w, h, 1, seed)
+        .into_iter()
+        .map(|v| lo + i64::from(v) * span / 255)
+        .collect()
+}
+
 const ORDERS: [Progression; 5] = [
     Progression::Lrcp,
     Progression::Rlcp,
     Progression::Rpcl,
     Progression::Pcrl,
     Progression::Cprl,
+];
+
+const PARTS: [TileParts; 4] = [
+    TileParts::One,
+    TileParts::Resolutions,
+    TileParts::Layers,
+    TileParts::Components,
 ];
 
 /// Code-block width and height exponents: 4 to 64 samples, as the
@@ -76,9 +287,71 @@ fn precincts() -> impl Strategy<Value = Vec<(u8, u8)>> {
     ]
 }
 
+/// The image: interleaved 8-bit, or planar with an offset, subsampling and
+/// any precision to 16 bits. Planar components share the first's
+/// separation and precision where `alike`, so the colour transform may
+/// join them.
+fn input() -> impl Strategy<Value = Input> {
+    prop_oneof![
+        (1u32..=72, 1u32..=72, 1u8..=5, any::<u32>()).prop_map(|(w, h, channels, seed)| {
+            Input::Interleaved {
+                w,
+                h,
+                channels,
+                seed,
+            }
+        }),
+        (
+            (1u32..=60, 1u32..=60, 0u32..=20, 0u32..=20),
+            proptest::collection::vec((1u8..=3, 1u8..=3, 1u8..=16, any::<bool>()), 1..=4),
+            (any::<bool>(), any::<u32>()),
+        )
+            .prop_map(|((width, height, x0, y0), specs, (alike, seed))| {
+                let first = specs[0];
+                let comps = specs
+                    .iter()
+                    .enumerate()
+                    .map(|(c, &spec)| {
+                        let (dx, dy, precision, signed) = if alike { first } else { spec };
+                        let (x1, y1) = (x0 + width, y0 + height);
+                        let w = x1.div_ceil(u32::from(dx)) - x0.div_ceil(u32::from(dx));
+                        let h = y1.div_ceil(u32::from(dy)) - y0.div_ceil(u32::from(dy));
+                        Plane {
+                            dx,
+                            dy,
+                            precision,
+                            signed,
+                            width: w,
+                            height: h,
+                            samples: plane_samples(
+                                w,
+                                h,
+                                precision,
+                                signed,
+                                seed.wrapping_add(c as u32),
+                            ),
+                        }
+                    })
+                    .collect();
+                Input::Planar(Planar {
+                    width,
+                    height,
+                    x0,
+                    y0,
+                    comps,
+                })
+            })
+            // A component the area holds no sample of is invalid.
+            .prop_filter("every component has samples", |i| match i {
+                Input::Planar(p) => p.comps.iter().all(|c| c.width > 0 && c.height > 0),
+                Input::Interleaved { .. } => true,
+            }),
+    ]
+}
+
 pub(crate) fn case() -> impl Strategy<Value = Case> {
     (
-        (1u32..=72, 1u32..=72, 1u8..=5, any::<u32>()),
+        input(),
         (0u8..=7, blocks(), precincts(), 0usize..5),
         (
             any::<bool>(),
@@ -95,20 +368,39 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
             proptest::option::of((0u8..=7, blocks(), precincts(), any::<bool>())),
         ),
         (any::<bool>(), any::<bool>()),
+        (
+            proptest::option::of((4u32..=64, 4u32..=64, 0u32..64, 0u32..64)),
+            0usize..4,
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+        ),
     )
         .prop_map(
             |(
-                (w, h, channels, seed),
+                input,
                 (levels, (bw, bh), pr, order),
                 (reversible, data, poc),
                 (mut bytes, all, guard),
                 (step, comp),
                 (plt, comment),
+                (tiles, parts, tlm, crg, per_tile),
             )| {
+                let channels = match &input {
+                    Input::Interleaved { channels, .. } => *channels,
+                    Input::Planar(p) => p.comps.len() as u8,
+                };
                 bytes.sort_unstable();
                 let mut layers: Vec<Layer> = bytes.into_iter().map(Layer::Bytes).collect();
                 if all || reversible || layers.is_empty() {
                     layers.push(Layer::All);
+                }
+                let mut markers = Markers::NONE;
+                if plt {
+                    markers |= Markers::PLT;
+                }
+                if tlm {
+                    markers |= Markers::TLM;
                 }
                 let mut p = EncodeParams::new()
                     .levels(levels)
@@ -123,10 +415,38 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                             .step([1.0 / 256.0, 1.0 / 64.0, 1.0 / 1024.0][step])
                             .guard_bits(guard),
                     )
-                    .packet_lengths(plt);
+                    .markers(markers)
+                    .tile_parts(PARTS[parts])
+                    .tile_allocation(if per_tile {
+                        TileAllocation::PerTile
+                    } else {
+                        TileAllocation::Global
+                    });
                 if comment {
                     p = p.comment("pnj2k").binary_comment(&[0, 1, 2]);
                 }
+                // A grid whose origin lies at or before the image's, its
+                // first tile reaching into it.
+                let mut grid = None;
+                if let Some((tw, th, ox, oy)) = tiles {
+                    let (x0, y0) = match &input {
+                        Input::Planar(pl) => (pl.x0, pl.y0),
+                        Input::Interleaved { .. } => (0, 0),
+                    };
+                    let (ox, oy) = (ox % tw.min(x0 + 1), oy % th.min(y0 + 1));
+                    p = p.tiles(Tiles::new(tw, th).offset(x0 - ox, y0 - oy));
+                    grid = Some((tw, th, x0 - ox, y0 - oy));
+                }
+                if crg {
+                    let offsets: Vec<(u16, u16)> = (0..u16::from(channels))
+                        .map(|c| (c.wrapping_mul(9_973), c.wrapping_mul(30_011)))
+                        .collect();
+                    p = p.registration(&offsets);
+                }
+                let position =
+                    |o: usize| matches!(ORDERS[o], Progression::Rpcl | Progression::Pcrl);
+                let by_position =
+                    poc.map_or(position(order), |(_, a, b)| position(a) || position(b));
                 // Two volumes, split at a resolution, cover every packet.
                 if let Some((split, a, b)) = poc {
                     let n = u16::from(channels);
@@ -161,12 +481,11 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                     }
                 }
                 Case {
-                    w,
-                    h,
-                    channels,
-                    seed,
+                    input,
                     params: p,
                     lossless,
+                    grid,
+                    by_position,
                 }
             },
         )

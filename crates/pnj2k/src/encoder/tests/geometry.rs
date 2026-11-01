@@ -1,0 +1,290 @@
+//! Tiles, tile-parts, offsets, subsampling and planar images.
+
+use super::*;
+use crate::Progression;
+
+/// The tile-parts of a codestream, in order: SOT's tile index, tile-part
+/// index, tile-part count and length.
+fn tile_parts(bytes: &[u8]) -> Vec<(u16, u8, u8, u32)> {
+    let mut at = main_header_end(bytes);
+    let mut parts = Vec::new();
+    while bytes[at..at + 2] == [0xFF, 0x90] {
+        let sot = &bytes[at + 4..at + 12];
+        let psot = u32::from_be_bytes([sot[2], sot[3], sot[4], sot[5]]);
+        parts.push((u16::from_be_bytes([sot[0], sot[1]]), sot[6], sot[7], psot));
+        at += psot as usize;
+    }
+    assert_eq!(bytes[at..], [0xFF, 0xD9], "EOC after the last tile-part");
+    parts
+}
+
+/// Where the first SOT starts.
+fn main_header_end(bytes: &[u8]) -> usize {
+    let mut at = 2;
+    while bytes[at..at + 2] != [0xFF, 0x90] {
+        at += 2 + usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+    }
+    at
+}
+
+/// Every TLM entry of the main header: tile index and tile-part length.
+fn tlm(bytes: &[u8]) -> Vec<(u16, u32)> {
+    let mut at = 2;
+    let mut out = Vec::new();
+    while bytes[at..at + 2] != [0xFF, 0x90] {
+        let len = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+        if bytes[at..at + 2] == [0xFF, 0x55] {
+            let body = &bytes[at + 4..at + 2 + len];
+            let st = usize::from(body[1] >> 4 & 3);
+            assert_eq!(body[1] >> 6 & 1, 1, "32-bit lengths");
+            for e in body[2..].chunks_exact(st + 4) {
+                let t = if st == 2 {
+                    u16::from_be_bytes([e[0], e[1]])
+                } else {
+                    u16::from(e[0])
+                };
+                out.push((
+                    t,
+                    u32::from_be_bytes([e[st], e[st + 1], e[st + 2], e[st + 3]]),
+                ));
+            }
+        }
+        at += 2 + len;
+    }
+    out
+}
+
+#[test]
+fn tile_parts_follow_their_index_across_tiles_and_tlm_lists_them() {
+    let (w, h) = (64u32, 48u32);
+    let px = texture(w, h, 3, 1);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let params = EncodeParams::new()
+        .tiles(Tiles::new(16, 16))
+        .tile_parts(TileParts::Layers)
+        .layers(&[Layer::Bytes(2000), Layer::Bytes(6000), Layer::All])
+        .markers(Markers::TLM);
+    let bytes = Encoder::new(params.clone()).encode(&image).unwrap();
+    let parts = tile_parts(&bytes);
+    // Every tile's first tile-part, then every second, then every third.
+    let want: Vec<(u16, u8, u8)> = (0..3u8)
+        .flat_map(|k| (0..12u16).map(move |t| (t, k, 3)))
+        .collect();
+    let got: Vec<(u16, u8, u8)> = parts.iter().map(|&(t, k, n, _)| (t, k, n)).collect();
+    assert_eq!(got, want);
+    let listed = tlm(&bytes);
+    let actual: Vec<(u16, u32)> = parts.iter().map(|&(t, _, _, l)| (t, l)).collect();
+    assert_eq!(listed, actual);
+    let (out, ..) = decode_all(&bytes, 0);
+    assert!(psnr(&out, &px) > 40.0);
+    // Tile by tile, each tile's tile-parts in turn.
+    let bytes = Encoder::new(params.tile_allocation(TileAllocation::PerTile))
+        .encode(&image)
+        .unwrap();
+    let parts = tile_parts(&bytes);
+    let want: Vec<(u16, u8, u8)> = (0..12u16)
+        .flat_map(|t| (0..3u8).map(move |k| (t, k, 3)))
+        .collect();
+    let got: Vec<(u16, u8, u8)> = parts.iter().map(|&(t, k, n, _)| (t, k, n)).collect();
+    assert_eq!(got, want);
+    assert_eq!(
+        tlm(&bytes),
+        parts.iter().map(|&(t, _, _, l)| (t, l)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn layers_land_on_their_targets_across_tiles() {
+    let (w, h) = (256u32, 192u32);
+    let px = texture(w, h, 3, 2);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let targets = [2_000u64, 8_000, 30_000];
+    let layers: Vec<Layer> = targets.iter().map(|&b| Layer::Bytes(b)).collect();
+    let mut enc = Encoder::new(
+        EncodeParams::new()
+            .tiles(Tiles::new(64, 64).offset(0, 0))
+            .layers(&layers)
+            .markers(Markers::PLT),
+    );
+    let bytes = enc.encode(&image).unwrap();
+    let report = enc.report.clone();
+    assert_eq!(*report.ends.last().unwrap() as usize, bytes.len());
+    for (&t, &e) in targets.iter().zip(&report.ends) {
+        assert!(e <= t, "{e} over {t}");
+        assert!(e as f64 >= t as f64 * 0.98, "{e} well under {t}");
+    }
+    // Decoding fewer layers gives less of the image, every tile alike.
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let mut last = 0.0;
+    for l in 1..=3 {
+        let req = DecodeRequest::new()
+            .layers(l)
+            .format(PixelFormat::from_channels(3, 8).unwrap());
+        let img = Decoder::new().decode(&cs, &bytes, &req).unwrap();
+        let q = psnr(img.as_u8().unwrap(), &px);
+        assert!(q > last, "layer {l}: {q} dB after {last}");
+        last = q;
+    }
+}
+
+#[test]
+fn a_tile_by_tile_encode_gives_each_tile_its_share() {
+    let (w, h) = (192u32, 128u32);
+    let px = texture(w, h, 3, 3);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    // Tiles of 128x128 and 64x128: two shares of two thirds and a third.
+    let target = 24_000u64;
+    let mut enc = Encoder::new(
+        EncodeParams::new()
+            .tiles(Tiles::new(128, 128))
+            .tile_allocation(TileAllocation::PerTile)
+            .layers(&[Layer::Bytes(target)]),
+    );
+    let bytes = enc.encode(&image).unwrap();
+    assert!(
+        bytes.len() as u64 <= target,
+        "{} over {target}",
+        bytes.len()
+    );
+    assert!(
+        bytes.len() as f64 >= target as f64 * 0.97,
+        "{} well under {target}",
+        bytes.len()
+    );
+    let parts = tile_parts(&bytes);
+    let main = main_header_end(&bytes) as f64;
+    let available = target as f64 - main - 2.0;
+    for (t, share) in [(0u16, 2.0 / 3.0), (1, 1.0 / 3.0)] {
+        let got: u32 = parts.iter().filter(|p| p.0 == t).map(|p| p.3).sum();
+        let want = available * share;
+        assert!(
+            (f64::from(got) - want).abs() < want * 0.03,
+            "tile {t}: {got} bytes for a share of {want}"
+        );
+    }
+    let (out, ..) = decode_all(&bytes, 0);
+    assert!(psnr(&out, &px) > 30.0);
+}
+
+/// A planar image's components, and their samples as decoded back.
+fn planar_round_trip(
+    params: EncodeParams,
+    comps: &[ComponentRef<'_>],
+    image: Components<'_>,
+) -> Vec<Vec<i64>> {
+    let bytes = Encoder::new(params).encode_components(&image).unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    assert_eq!(cs.components().len(), comps.len());
+    let planes = Decoder::new()
+        .decode_planes(&cs, &bytes, &DecodeRequest::new())
+        .unwrap();
+    planes
+        .planes()
+        .iter()
+        .map(|p| {
+            (0..p.height())
+                .flat_map(|y| (0..p.width()).map(move |x| (x, y)))
+                .map(|(x, y)| p.get(x, y))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_planar_image_off_the_origin_round_trips_losslessly() {
+    // 12-bit unsigned and 10-bit signed components on a grid from (3, 5),
+    // the second sampled every 2 across and 3 down.
+    let (x0, y0, width, height) = (3u32, 5u32, 37u32, 29u32);
+    let (x1, y1) = (x0 + width, y0 + height);
+    let w1 = x1.div_ceil(2) - x0.div_ceil(2);
+    let h1 = y1.div_ceil(3) - y0.div_ceil(3);
+    let a: Vec<u16> = (0..width * height)
+        .map(|i| (i * 97 % 4096) as u16)
+        .collect();
+    let b: Vec<i32> = (0..w1 * h1).map(|i| (i as i32 * 37) % 1024 - 512).collect();
+    let comps = [
+        ComponentRef::new(&a[..], width, height, width as usize).precision(12, false),
+        ComponentRef::new(&b[..], w1, h1, w1 as usize)
+            .precision(10, true)
+            .subsampling(2, 3),
+    ];
+    let image = Components::new(width, height, &comps).offset(x0, y0);
+    for params in [
+        EncodeParams::new().reversible(true),
+        EncodeParams::new()
+            .reversible(true)
+            .tiles(Tiles::new(16, 8).offset(1, 2))
+            .levels(3)
+            .precincts(&[(3, 3), (4, 4)])
+            .progression(Progression::Cprl),
+    ] {
+        let got = planar_round_trip(params, &comps, image);
+        assert_eq!(got[0], a.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
+        assert_eq!(got[1], b.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn planar_images_that_do_not_fit_are_refused() {
+    let px = [0u8; 64];
+    let wide = [0u16; 64];
+    let refused = |comps: &[ComponentRef<'_>], params: EncodeParams| {
+        Encoder::new(params)
+            .encode_components(&Components::new(8, 8, comps))
+            .unwrap_err()
+    };
+    let p = EncodeParams::new;
+    // A component the size of another grid.
+    let bad = [ComponentRef::new(&px[..], 8, 8, 8).subsampling(2, 1)];
+    assert!(matches!(refused(&bad, p()), Error::InvalidParameter(_)));
+    // More bits than the samples hold, signed bytes.
+    let deep = [ComponentRef::new(&px[..], 8, 8, 8).precision(9, false)];
+    assert!(matches!(refused(&deep, p()), Error::InvalidParameter(_)));
+    let signed = [ComponentRef::new(&wide[..], 8, 8, 8).precision(12, true)];
+    assert!(matches!(refused(&signed, p()), Error::InvalidParameter(_)));
+    // A sample past its precision.
+    let mut over = wide;
+    over[9] = 4096;
+    let past = [ComponentRef::new(&over[..], 8, 8, 8).precision(12, false)];
+    assert!(matches!(refused(&past, p()), Error::InvalidRequest(_)));
+    // A resize or a fill, which take interleaved 8-bit images.
+    let fine = [ComponentRef::new(&px[..], 8, 8, 8)];
+    assert!(matches!(
+        refused(&fine, p().resize(4, 4)),
+        Error::InvalidParameter(_)
+    ));
+    assert!(matches!(
+        refused(&fine, p().fill_transparent(true)),
+        Error::InvalidParameter(_)
+    ));
+    // A short buffer.
+    let short = [ComponentRef::new(&px[..60], 8, 8, 8)];
+    assert!(matches!(refused(&short, p()), Error::InvalidRequest(_)));
+}
+
+#[test]
+fn tile_grids_that_miss_the_image_are_refused() {
+    let px = texture(32, 32, 1, 4);
+    let comps = [ComponentRef::new(&px[..], 32, 32, 32)];
+    let image = Components::new(32, 32, &comps).offset(10, 10);
+    for tiles in [
+        // Past the image's origin, or not reaching it.
+        Tiles::new(16, 16).offset(11, 0),
+        Tiles::new(4, 4).offset(0, 0),
+    ] {
+        let err = Encoder::new(EncodeParams::new().tiles(tiles))
+            .encode_components(&image)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidParameter(_)),
+            "{tiles:?}: {err}"
+        );
+    }
+    // 65,536 tiles of one sample.
+    let big = vec![0u8; 256 * 256];
+    let comps = [ComponentRef::new(&big[..], 256, 256, 256)];
+    let err = Encoder::new(EncodeParams::new().tiles(Tiles::new(1, 1)))
+        .encode_components(&Components::new(256, 256, &comps))
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidParameter(_)), "{err}");
+}

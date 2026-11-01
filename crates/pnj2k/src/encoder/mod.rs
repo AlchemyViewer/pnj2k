@@ -20,6 +20,8 @@ mod packets;
 mod params;
 mod plan;
 mod prepare;
+mod samples;
+mod source;
 mod vector;
 mod weights;
 mod write;
@@ -29,6 +31,7 @@ pub use params::{
     ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts, Tiles,
     Weighting,
 };
+pub use source::{ComponentRef, ComponentSamples, Components};
 
 use std::ops::ControlFlow;
 
@@ -41,6 +44,7 @@ use crate::{Component, Error, Limits};
 use block::{Coder, Job, PassOut};
 use forward::{Forward, band_scale};
 use plan::{Plan, Shape};
+use samples::{Planes, Source};
 use weights::{Gains, ICT_ENERGY, RCT_ENERGY};
 
 /// The most samples per side the encoder takes from an interleaved image.
@@ -116,6 +120,8 @@ pub(crate) struct TileCoded {
     pub(crate) slots: usize,
     /// Its packets in the order the progression gives them.
     pub(crate) packets: Vec<Packet>,
+    /// Where each of its tile-parts' packets start in `packets`.
+    pub(crate) parts: Vec<u32>,
 }
 
 /// Every code-block of an image, coded.
@@ -215,9 +221,8 @@ pub struct Encoder {
     forward: Forward,
     coder: Coder,
     prepared: prepare::Prepared,
-    /// One plane per tile-component: `f32` for the 9/7, 16-bit for the 5/3.
-    planes_f: Vec<Vec<f32>>,
-    planes_i: Vec<Vec<i16>>,
+    /// The planes of the tile being coded.
+    planes: Planes,
     coded: Coded,
     walk: Walk,
     passes: Vec<PassOut>,
@@ -244,8 +249,7 @@ impl Encoder {
             forward: Forward::default(),
             coder: Coder::default(),
             prepared: prepare::Prepared::default(),
-            planes_f: Vec::new(),
-            planes_i: Vec::new(),
+            planes: Planes::default(),
             coded: Coded::default(),
             walk: Walk::default(),
             passes: Vec::new(),
@@ -306,11 +310,122 @@ impl Encoder {
             .and_then(|()| {
                 let params = self.params.clone();
                 let mut prepared = std::mem::take(&mut self.prepared);
-                let result = prepared
-                    .run(image, &params)
-                    .and_then(|()| self.encode_prepared(&prepared, &params, out));
+                let result = prepared.run(image, &params).and_then(|()| {
+                    let shape = Shape {
+                        x0: 0,
+                        y0: 0,
+                        x1: prepared.width,
+                        y1: prepared.height,
+                        comps: vec![
+                            Component {
+                                precision: 8,
+                                signed: false,
+                                dx: 1,
+                                dy: 1,
+                            };
+                            usize::from(prepared.channels)
+                        ],
+                    };
+                    let raw = u64::from(prepared.raw_width)
+                        * u64::from(prepared.raw_height)
+                        * u64::from(prepared.raw_channels);
+                    self.encode_source(Source::Interleaved(&prepared), &shape, raw, &params, out)
+                });
                 self.prepared = prepared;
                 result
+            });
+        if result.is_err() {
+            out.clear();
+        }
+        result
+    }
+
+    /// Encodes the planar image `image` as a codestream.
+    ///
+    /// ```
+    /// use pnj2k::{ComponentRef, Components, EncodeParams, Encoder};
+    ///
+    /// // A 12-bit image with a chroma-like second component at half the
+    /// // first's resolution across and down.
+    /// let full: Vec<u16> = (0..16 * 16).map(|i| (i * 13 % 4096) as u16).collect();
+    /// let half: Vec<u16> = (0..8 * 8).map(|i| (i * 51 % 4096) as u16).collect();
+    /// let comps = [
+    ///     ComponentRef::new(&full[..], 16, 16, 16).precision(12, false),
+    ///     ComponentRef::new(&half[..], 8, 8, 8)
+    ///         .precision(12, false)
+    ///         .subsampling(2, 2),
+    /// ];
+    /// let image = Components::new(16, 16, &comps);
+    /// let bytes = Encoder::new(EncodeParams::new().reversible(true)).encode_components(&image)?;
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
+    /// assert_eq!(cs.components()[1].dx, 2);
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`] for a buffer too short for its component,
+    /// a stride whose rows no buffer can hold, or a sample outside its
+    /// component's precision; otherwise as [`encode`](Self::encode). An
+    /// encode of a planar image cannot resize it, fill under its alpha or
+    /// drop an opaque alpha: [`EncodeParams::resize`] and
+    /// [`EncodeParams::fill_transparent`] are refused with
+    /// [`Error::InvalidParameter`], and
+    /// [`EncodeParams::drop_opaque_alpha`] does nothing.
+    pub fn encode_components(&mut self, image: &Components<'_>) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.encode_components_into(image, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes the planar image `image` into `out`, replacing what it holds
+    /// and reusing its allocation.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_components`](Self::encode_components), leaving `out`
+    /// empty.
+    pub fn encode_components_into(
+        &mut self,
+        image: &Components<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let result = image
+            .check()
+            .and_then(|()| self.params.check())
+            .and_then(|()| refuse_unbuilt(&self.params))
+            .and_then(|()| {
+                if self.params.size.is_some() || self.params.fill_transparent {
+                    return Err(Error::InvalidParameter(
+                        "a resize or a fill under alpha of a planar image: interleaved 8-bit images \
+                         only"
+                            .to_owned(),
+                    ));
+                }
+                let params = self.params.clone();
+                let (x1, y1) = image.far()?;
+                let shape = Shape {
+                    x0: image.x0,
+                    y0: image.y0,
+                    x1,
+                    y1,
+                    comps: image
+                        .comps
+                        .iter()
+                        .map(|c| Component {
+                            precision: c.precision,
+                            signed: c.signed,
+                            dx: c.dx,
+                            dy: c.dy,
+                        })
+                        .collect(),
+                };
+                let raw = image
+                    .comps
+                    .iter()
+                    .map(|c| u64::from(c.width) * u64::from(c.height) * u64::from(c.precision.div_ceil(8)))
+                    .sum();
+                self.encode_source(Source::Planar(image, params.flip_rows), &shape, raw, &params, out)
             });
         if result.is_err() {
             out.clear();
@@ -326,37 +441,24 @@ impl Encoder {
         &self.report
     }
 
-    fn encode_prepared(
+    /// Encodes `src`, of `shape` and `raw` bytes as handed in.
+    fn encode_source(
         &mut self,
-        img: &prepare::Prepared,
+        src: Source<'_>,
+        shape: &Shape,
+        raw: u64,
         params: &EncodeParams,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let shape = Shape {
-            x0: 0,
-            y0: 0,
-            x1: img.width,
-            y1: img.height,
-            comps: vec![
-                Component {
-                    precision: 8,
-                    signed: false,
-                    dx: 1,
-                    dy: 1,
-                };
-                usize::from(img.channels)
-            ],
-        };
-        let plan = Plan::new(params, &shape, None)?;
+        let plan = Plan::new(params, shape, None)?;
         if params.content == Content::Normal
             && params.colour_transform.is_none()
             && plan.comps[0].style.reversible
-            && Plan::new(params, &shape, Some(true)).is_ok()
+            && Plan::new(params, shape, Some(true)).is_ok()
         {
-            return self.encode_normal_map(img, params, &shape, out);
+            return self.encode_normal_map(src, shape, raw, params, out);
         }
-        self.transform(img, &plan);
-        self.code(img, params, &plan, out)
+        self.code(src, raw, params, &plan, false, out)
     }
 
     /// Encodes a lossless normal map with whichever of the RCT on or off
@@ -367,35 +469,35 @@ impl Encoder {
     /// a smaller image, both are coded and the smaller kept.
     fn encode_normal_map(
         &mut self,
-        img: &prepare::Prepared,
-        params: &EncodeParams,
+        src: Source<'_>,
         shape: &Shape,
+        raw: u64,
+        params: &EncodeParams,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         let on = Plan::new(params, shape, Some(true))?;
         let off = Plan::new(params, shape, Some(false))?;
-        if u64::from(img.width) * u64::from(img.height) > RCT_BOTH_SAMPLES {
-            self.transform(img, &off);
-            let bits_off = rct_estimate(&self.planes_i[..3]);
-            self.transform(img, &on);
-            let bits_on = rct_estimate(&self.planes_i[..3]);
+        let one_tile = on.siz.tiles() == 1;
+        let area = u64::from(shape.x1 - shape.x0) * u64::from(shape.y1 - shape.y0);
+        if area > RCT_BOTH_SAMPLES {
+            let bits_off = self.estimate(src, &off)?;
+            let bits_on = self.estimate(src, &on)?;
             if bits_on.abs_diff(bits_off) as f64 > RCT_MARGIN * bits_on.min(bits_off) as f64 {
+                // One tile's planes still hold the last estimate's.
                 if bits_on > bits_off {
-                    self.transform(img, &off);
-                    return self.code(img, params, &off, out);
+                    return self.code(src, raw, params, &off, false, out);
                 }
-                return self.code(img, params, &on, out);
+                return self.code(src, raw, params, &on, one_tile, out);
             }
+            self.code(src, raw, params, &on, one_tile, out)?;
         } else {
-            self.transform(img, &on);
+            self.code(src, raw, params, &on, false, out)?;
         }
-        self.code(img, params, &on, out)?;
         let first = std::mem::take(&mut self.report);
         let mut spare = std::mem::take(&mut self.spare);
-        self.transform(img, &off);
         // Where it has too much coded data for a tile-part, the transform
         // stays on.
-        let coded_off = self.code(img, params, &off, &mut spare);
+        let coded_off = self.code(src, raw, params, &off, false, &mut spare);
         if coded_off.is_ok() && spare.len() < out.len() {
             out.clear();
             out.extend_from_slice(&spare);
@@ -406,34 +508,37 @@ impl Encoder {
         Ok(())
     }
 
-    /// Level shifts the image into one plane per component, the first three
-    /// through the colour transform where the plan has it, and transforms
-    /// each with its wavelet.
-    fn transform(&mut self, img: &prepare::Prepared, plan: &Plan) {
-        let (w, h) = (img.width as usize, img.height as usize);
-        self.fill_planes(img, plan);
-        for (c, comp) in plan.comps.iter().enumerate() {
-            let levels = comp.style.levels;
-            if comp.style.reversible {
-                self.forward
-                    .reversible(self.level, &mut self.planes_i[c], w, h, levels);
-            } else {
-                self.forward
-                    .irreversible(self.level, &mut self.planes_f[c], w, h, levels);
-            }
+    /// Transforms every tile of `src` under `plan` and estimates the bits
+    /// of its first three components, leaving the last tile's planes.
+    fn estimate(&mut self, src: Source<'_>, plan: &Plan) -> Result<u64, Error> {
+        let tp = plan.tile_params(1);
+        let limits = layout_limits();
+        let mut bits = 0;
+        let mut layout = Tile::default();
+        for t in 0..plan.siz.tiles() {
+            layout.layout_with(&plan.siz, &limits, plan.tile_rect(t), &tp)?;
+            let rects = comp_rects(&layout);
+            self.planes.fill(self.level, src, plan, &rects)?;
+            self.planes
+                .transform(self.level, &mut self.forward, plan, &rects);
+            bits += self.planes.rct_estimate(plan.comps[0].kind);
         }
+        Ok(bits)
     }
 
-    /// Codes the planes [`transform`](Self::transform) left, lays out the
-    /// layers and writes the codestream into `out`.
+    /// Transforms and codes every tile of `src` under `plan`, lays out the
+    /// layers and writes the codestream into `out`. Where `transformed`,
+    /// the image is one tile and the planes already hold it transformed.
     fn code(
         &mut self,
-        img: &prepare::Prepared,
+        src: Source<'_>,
+        raw: u64,
         params: &EncodeParams,
         plan: &Plan,
+        transformed: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let targets = targets(img, params, plan);
+        let targets = targets(raw, params, plan);
         let layers = targets.len() as u16;
         self.layout(params, plan, layers)?;
         // The last layer's budget bounds what any layer can take; a last
@@ -443,16 +548,31 @@ impl Encoder {
         // quality cap ends each block's hull but skips nothing: a plane's
         // slope, taken over its passes, is no guide to the slopes of the
         // passes at the cap.
+        if params.allocation == TileAllocation::PerTile && self.coded.tiles.len() > 1 {
+            return self.code_per_tile(src, params, plan, &targets, out);
+        }
         let budget = targets
             .last()
             .and_then(|t| t.bytes())
             .filter(|&b| params.skip_passes && b >= MIN_SKIP_BUDGET);
-        self.code_blocks(plan, budget, params.quality_cap);
+        self.forecast.clear();
+        self.forecast.resize(FORECAST_BUCKETS, 0);
+        let mut skip = Skip::default();
+        for t in 0..self.coded.tiles.len() {
+            let rects = comp_rects(&self.coded.tiles[t].layout);
+            if !transformed {
+                self.planes.fill(self.level, src, plan, &rects)?;
+                self.planes
+                    .transform(self.level, &mut self.forward, plan, &rects);
+            }
+            self.code_tile(plan, t, &rects, budget, params.quality_cap, &mut skip, true);
+        }
         self.set_guard_bits(plan);
         let header = write::Header {
             plan,
             comments: params.comment_list().collect(),
             layers,
+            tlm: params.markers.contains(Markers::TLM),
         };
         let done = self
             .alloc
@@ -461,7 +581,7 @@ impl Encoder {
             targets: targets.iter().map(|t| t.bytes()).collect(),
             ends: done.ends,
             thresholds: done.thresholds,
-            components: img.channels.into(),
+            components: plan.comps.len() as u16,
             colour_transform: plan.mct,
             plt_bytes: done.plt_bytes,
             header_bytes: done.header_bytes,
@@ -469,65 +589,109 @@ impl Encoder {
         Ok(())
     }
 
-    /// Level shifts the prepared samples into one plane per component, the
-    /// first three through the colour transform where the plan has it.
-    fn fill_planes(&mut self, img: &prepare::Prepared, plan: &Plan) {
-        let (w, h) = (img.width as usize, img.height as usize);
-        let n = usize::from(img.channels);
-        fn plane<T: Copy + Default>(planes: &mut Vec<Vec<T>>, n: usize, c: usize, len: usize) {
-            if planes.len() < n {
-                planes.resize_with(n, Vec::new);
-            }
-            planes[c].clear();
-            planes[c].resize(len, T::default());
+    /// Codes and writes one tile at a time, each tile meeting its area's
+    /// share of each byte target alone, so that only one tile's samples and
+    /// codewords are held. The main header's quantisation needs every
+    /// tile's bit-planes before any tile is written, so each tile is
+    /// transformed twice: once to count its code-blocks' bit-planes, and
+    /// once to code it.
+    fn code_per_tile(
+        &mut self,
+        src: Source<'_>,
+        params: &EncodeParams,
+        plan: &Plan,
+        targets: &[Target],
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let tiles = self.coded.tiles.len();
+        let mut skip = Skip::default();
+        for t in 0..tiles {
+            let rects = comp_rects(&self.coded.tiles[t].layout);
+            self.planes.fill(self.level, src, plan, &rects)?;
+            self.planes
+                .transform(self.level, &mut self.forward, plan, &rects);
+            self.code_tile(plan, t, &rects, None, None, &mut skip, false);
         }
-        for (c, comp) in plan.comps.iter().enumerate() {
-            if comp.style.reversible {
-                plane(&mut self.planes_i, n, c, w * h);
-            } else {
-                plane(&mut self.planes_f, n, c, w * h);
+        self.set_guard_bits(plan);
+        let layers = targets.len() as u16;
+        let header = write::Header {
+            plan,
+            comments: params.comment_list().collect(),
+            layers,
+            tlm: params.markers.contains(Markers::TLM),
+        };
+        out.clear();
+        let tlm_at = write::main_header(out, &header, &self.coded, true);
+        let main = out.len() as u64;
+        let area = |t: usize| plan.tile_rect(t as u32).area();
+        let total: u64 = (0..tiles).map(area).sum();
+        let mut ends = vec![main; targets.len()];
+        let mut thresholds = vec![0; targets.len()];
+        let (mut plt_bytes, mut header_bytes) = (0, 0);
+        let mut psots = Vec::new();
+        for t in 0..tiles {
+            // The tile's share of what each byte target leaves past the
+            // main header and EOC.
+            let share = area(t) as f64 / total as f64;
+            let tile_targets: Vec<Target> = targets
+                .iter()
+                .map(|target| match *target {
+                    Target::Bytes(b) => {
+                        Target::Bytes((b.saturating_sub(main + 2) as f64 * share) as u64)
+                    }
+                    other => other,
+                })
+                .collect();
+            let budget = tile_targets
+                .last()
+                .and_then(|t| t.bytes())
+                .filter(|&b| params.skip_passes && b >= MIN_SKIP_BUDGET);
+            self.forecast.clear();
+            self.forecast.resize(FORECAST_BUCKETS, 0);
+            let mut skip = Skip::default();
+            let rects = comp_rects(&self.coded.tiles[t].layout);
+            self.planes.fill(self.level, src, plan, &rects)?;
+            self.planes
+                .transform(self.level, &mut self.forward, plan, &rects);
+            self.code_tile(plan, t, &rects, budget, params.quality_cap, &mut skip, true);
+            let at = out.len() as u64;
+            let (done, parts) =
+                self.alloc
+                    .run_tile(&self.coded, t, &tile_targets, 0, params, out)?;
+            if t == 0 {
+                header_bytes = at + done.header_bytes;
             }
+            for (l, e) in done.ends.iter().enumerate() {
+                ends[l] += e;
+                thresholds[l] = thresholds[l].max(done.thresholds[l]);
+            }
+            plt_bytes += done.plt_bytes;
+            psots.extend(parts);
+            // The tile is written: its codewords and hulls go.
+            self.coded.data.clear();
+            self.coded.hull.clear();
+            self.coded.lens.clear();
         }
-        let mct = plan.mct;
-        let mct_irreversible = mct && !plan.comps[0].style.reversible;
-        for y in 0..h {
-            let px = &img.samples[y * w * n..(y + 1) * w * n];
-            let row = y * w..(y + 1) * w;
-            if mct_irreversible {
-                let p = &mut self.planes_f;
-                let (a, rest) = p.split_at_mut(1);
-                let (b, c) = rest.split_at_mut(1);
-                let (l, cb, cr) = (
-                    &mut a[0][row.clone()],
-                    &mut b[0][row.clone()],
-                    &mut c[0][row.clone()],
-                );
-                vector::ict_from_u8(self.level, l, cb, cr, px, n);
-            } else if mct {
-                let p = &mut self.planes_i;
-                let (a, rest) = p.split_at_mut(1);
-                let (b, c) = rest.split_at_mut(1);
-                let (l, cb, cr) = (
-                    &mut a[0][row.clone()],
-                    &mut b[0][row.clone()],
-                    &mut c[0][row.clone()],
-                );
-                kernels::rct_from_u8(l, cb, cr, px, n);
-            }
-            let first = if mct { 3 } else { 0 };
-            for (c, comp) in plan.comps.iter().enumerate().skip(first) {
-                if comp.style.reversible {
-                    kernels::int_from_u8(&mut self.planes_i[c][row.clone()], px, n, c);
-                } else {
-                    kernels::f32_from_u8(&mut self.planes_f[c][row.clone()], px, n, c);
-                }
-            }
+        write::patch_tlm(out, &tlm_at, &psots);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        if let Some(last) = ends.last_mut() {
+            *last += 2;
         }
+        self.report = Report {
+            targets: targets.iter().map(|t| t.bytes()).collect(),
+            ends,
+            thresholds,
+            components: plan.comps.len() as u16,
+            colour_transform: plan.mct,
+            plt_bytes,
+            header_bytes,
+        };
+        Ok(())
     }
 
     /// Lays out every tile as the decoder will, and every band and
     /// code-block in it with their steps and weights, and orders each
-    /// tile's packets.
+    /// tile's packets and splits them into tile-parts.
     fn layout(&mut self, params: &EncodeParams, plan: &Plan, layers: u16) -> Result<(), Error> {
         let tp = plan.tile_params(layers);
         let coded = &mut self.coded;
@@ -543,20 +707,20 @@ impl Encoder {
             .iter()
             .map(|c| Gains::new(c.style.levels, !c.style.reversible))
             .collect();
-        let limits = Limits::default()
-            .max_code_blocks(u64::MAX)
-            .max_layout_bytes(u64::MAX);
+        let limits = layout_limits();
         let (mut blocks, mut precinct_bands, mut slots) = (0usize, 0usize, 0usize);
         for t in 0..plan.siz.tiles() {
             let rect = plan.tile_rect(t);
             let mut layout = Tile::default();
             layout.layout_with(&plan.siz, &limits, rect, &tp)?;
             let packets = walk(&mut self.walk, &mut layout, rect, &tp)?;
+            let parts = tile_parts(&packets, params.tile_parts, t)?;
             let first_band = coded.bands.len();
             for (c, comp) in plan.comps.iter().enumerate() {
                 let tc = layout.comps[c];
                 let crect = layout.resolutions[tc.res as usize + usize::from(tc.levels)].rect;
                 let levels = comp.style.levels;
+                let precision = plan.siz.components[c].precision;
                 let colour = colour_weight(plan.mct, !comp.style.reversible, c);
                 for r in 0..=levels {
                     let res = layout.resolutions[tc.res as usize + usize::from(r)];
@@ -574,9 +738,8 @@ impl Encoder {
                         let (eps, mant, delta) = if comp.style.reversible {
                             (0, 0, 1.0)
                         } else {
-                            let base = comp.quant.step
-                                * f64::from(plan.siz.components[c].precision).exp2();
-                            step(base / gain.sqrt(), orient, plan.siz.components[c].precision)
+                            let base = comp.quant.step * f64::from(precision).exp2();
+                            step(base / gain.sqrt(), orient, precision)
                         };
                         let visual = visual_weight(
                             params,
@@ -618,6 +781,7 @@ impl Encoder {
                 precinct_bands,
                 slots,
                 packets,
+                parts,
             });
             blocks += tile_blocks;
             precinct_bands += tile_precinct_bands;
@@ -627,8 +791,9 @@ impl Encoder {
         Ok(())
     }
 
-    /// Quantises and codes every code-block, keeping each one's codeword
-    /// and the points of its hull.
+    /// Quantises and codes every code-block of tile `t`, whose
+    /// tile-components are `rects` and whose planes hold it transformed,
+    /// keeping each one's codeword and the points of its hull.
     ///
     /// Passes no layer is expected to take are not coded. The coarse
     /// resolutions of every component go first, so that by the finest,
@@ -640,35 +805,39 @@ impl Encoder {
     /// codes every pass. With the quality `cap`, a mean squared error per
     /// sample, each irreversible block's hull ends at its band's floor: the
     /// slope below which passes would take the image's plain error under
-    /// the cap, weighted as the band's slopes are.
-    fn code_blocks(&mut self, plan: &Plan, budget: Option<u64>, cap: Option<f64>) {
-        self.forecast.clear();
-        self.forecast.resize(FORECAST_BUCKETS, 0);
-        let mut bound = 0;
-        let mut since = 0;
+    /// the cap, weighted as the band's slopes are. Unless `code`, the blocks
+    /// are quantised and their bit-planes counted, and nothing is coded.
+    #[allow(clippy::too_many_arguments)]
+    fn code_tile(
+        &mut self,
+        plan: &Plan,
+        t: usize,
+        rects: &[Rect],
+        budget: Option<u64>,
+        cap: Option<f64>,
+        skip: &mut Skip,
+        code: bool,
+    ) {
+        let tile = &self.coded.tiles[t];
         let mut order = Vec::new();
         for r in 0..plan.resolutions() {
-            for t in 0..self.coded.tiles.len() {
-                let tile = &self.coded.tiles[t];
-                for tc in &tile.layout.comps {
-                    if r > tc.levels {
-                        continue;
-                    }
-                    let res = tile.layout.resolutions[tc.res as usize + usize::from(r)];
-                    let first = tile.bands + res.bands as usize;
-                    order.extend((first..first + usize::from(res.band_count)).map(|b| (t, b)));
+            for tc in &tile.layout.comps {
+                if r > tc.levels {
+                    continue;
                 }
+                let res = tile.layout.resolutions[tc.res as usize + usize::from(r)];
+                let first = tile.bands + res.bands as usize;
+                order.extend(first..first + usize::from(res.band_count));
             }
         }
-        for (t, bi) in order {
+        let tile_blocks = tile.blocks;
+        for bi in order {
             let band = self.coded.bands[bi];
             let c = usize::from(band.comp);
             let comp = &plan.comps[c];
             let irreversible = !comp.style.reversible;
             let frac = if irreversible { kernels::FRAC } else { 0 };
-            let tile = &self.coded.tiles[t];
-            let tc = tile.layout.comps[c];
-            let crect = tile.layout.resolutions[tc.res as usize + usize::from(tc.levels)].rect;
+            let crect = rects[c];
             let w = crect.width() as usize;
             // The cap holds the image's plain error, so a band weighted
             // down has its floor lowered with its slopes.
@@ -679,11 +848,8 @@ impl Encoder {
             // transform left them, to quantised magnitudes with their
             // fraction bits.
             let m = if irreversible {
-                let regions: Vec<(usize, usize)> = (0..=tc.levels)
-                    .map(|j| {
-                        let r = rect_at_level(crect, u32::from(j));
-                        (r.width() as usize, r.height() as usize)
-                    })
+                let regions: Vec<Rect> = (0..=comp.style.levels)
+                    .map(|j| rect_at_level(crect, u32::from(j)))
                     .collect();
                 let (xh, yh) = band.orient.offsets();
                 let scale = band_scale(&regions, band.level, xh == 1, yh == 1);
@@ -695,8 +861,7 @@ impl Encoder {
             };
             for k in 0..(band.bw * band.bh) as usize {
                 let index = band.blocks as usize + k;
-                let local = index - self.coded.tiles[t].blocks;
-                let rect = self.coded.tiles[t].layout.blocks[local].rect;
+                let rect = self.coded.tiles[t].layout.blocks[index - tile_blocks].rect;
                 let x0 = band.px + (rect.x0 - band.rect.x0) as usize;
                 let y0 = band.py + (rect.y0 - band.rect.y0) as usize;
                 let (cw, ch) = (rect.width() as usize, rect.height() as usize);
@@ -705,14 +870,13 @@ impl Encoder {
                 for y in 0..ch {
                     let src = (y0 + y) * w + x0;
                     let out = &mut self.quantised[y * cw..(y + 1) * cw];
-                    or |= if irreversible {
-                        let row = &self.planes_f[c][src..src + cw];
-                        vector::quantise_f32(self.level, out, row, m)
-                    } else {
-                        kernels::quantise_i16(out, &self.planes_i[c][src..src + cw])
-                    };
+                    or |= self.planes.quantise(self.level, comp.kind, c, src, out, m);
                 }
                 let planes = (32 - or.leading_zeros()).saturating_sub(frac);
+                if !code {
+                    self.coded.blocks[index].planes = planes as u8;
+                    continue;
+                }
                 let data = self.coded.data.len();
                 self.passes.clear();
                 let bypass = band.style & block_style::BYPASS != 0;
@@ -725,10 +889,10 @@ impl Encoder {
                     passes: if planes == 0 { 0 } else { 3 * planes - 2 },
                     reversible: !irreversible,
                     frac,
-                    stop: if band.orient == Orient::Ll || bound == 0 {
+                    stop: if band.orient == Orient::Ll || skip.bound == 0 {
                         0.0
                     } else {
-                        slope_of(bound) / 2.0
+                        slope_of(skip.bound) / 2.0
                     },
                     weight: band.weight,
                     bypass,
@@ -764,10 +928,10 @@ impl Encoder {
                         self.forecast[bucket] += u64::from(p.len - last);
                         last = p.len;
                     }
-                    since += 1;
-                    if since >= 16 {
-                        since = 0;
-                        bound = bound.max(lower_bound(&self.forecast, budget));
+                    skip.since += 1;
+                    if skip.since >= 16 {
+                        skip.since = 0;
+                        skip.bound = skip.bound.max(lower_bound(&self.forecast, budget));
                     }
                 }
             }
@@ -884,18 +1048,59 @@ fn walk(
     Ok(packets)
 }
 
+/// Where the pass skipping stands: the bound on the last layer's
+/// threshold, and the blocks coded since it was last raised.
+#[derive(Debug, Default)]
+struct Skip {
+    bound: u16,
+    since: u32,
+}
+
+/// Limits under which the encoder lays its own tiles out: none but the
+/// image's.
+fn layout_limits() -> Limits {
+    Limits::default()
+        .max_code_blocks(u64::MAX)
+        .max_layout_bytes(u64::MAX)
+}
+
+/// Each tile-component's area, on its own grid, of a laid out tile.
+fn comp_rects(layout: &Tile) -> Vec<Rect> {
+    layout
+        .comps
+        .iter()
+        .map(|tc| layout.resolutions[tc.res as usize + usize::from(tc.levels)].rect)
+        .collect()
+}
+
+/// Where tile `t`'s tile-parts start among its `packets`: a new one
+/// wherever the packet order moves to another resolution, layer or
+/// component, as `mode` asks; refusing more than 255.
+fn tile_parts(packets: &[Packet], mode: TileParts, t: u32) -> Result<Vec<u32>, Error> {
+    let mut parts = vec![0];
+    for (i, w) in packets.windows(2).enumerate() {
+        let new = match mode {
+            TileParts::One => false,
+            TileParts::Resolutions => w[0].res != w[1].res,
+            TileParts::Layers => w[0].layer != w[1].layer,
+            TileParts::Components => w[0].comp != w[1].comp,
+        };
+        if new {
+            parts.push(i as u32 + 1);
+        }
+    }
+    if parts.len() > 255 {
+        return Err(Error::InvalidParameter(format!(
+            "{} tile-parts in tile {t}: at most 255 (T.800 A.4.2)",
+            parts.len()
+        )));
+    }
+    Ok(parts)
+}
+
 /// Refuses what the encoder does not write yet.
 fn refuse_unbuilt(p: &EncodeParams) -> Result<(), Error> {
     let not_yet = |what: &str| Err(Error::InvalidParameter(format!("{what}: not written yet")));
-    if p.tiles.is_some() {
-        return not_yet("a tile grid");
-    }
-    if p.tile_parts != TileParts::One {
-        return not_yet("more than one tile-part a tile");
-    }
-    if p.allocation != TileAllocation::Global {
-        return not_yet("allocation tile by tile");
-    }
     let styles = std::iter::once(p.block_style)
         .chain(p.components.iter().filter_map(|(_, c)| c.block_style));
     for s in styles {
@@ -925,21 +1130,17 @@ fn refuse_unbuilt(p: &EncodeParams) -> Result<(), Error> {
     }
     if p.markers.contains(Markers::SOP)
         || p.markers.contains(Markers::EPH)
-        || p.markers.contains(Markers::TLM)
         || p.markers.contains(Markers::PLM)
         || p.markers.contains(Markers::PPM)
         || p.markers.contains(Markers::PPT)
     {
-        return not_yet("markers other than PLT");
+        return not_yet("markers other than PLT and TLM");
     }
     if p.profile != Profile::Unrestricted {
         return not_yet("a declared profile");
     }
     if p.roi.is_some() {
         return not_yet("a region of interest");
-    }
-    if !p.registration.is_empty() {
-        return not_yet("component registration");
     }
     Ok(())
 }
@@ -1129,7 +1330,7 @@ const CHROMA_WEIGHTS: [f64; 5] = [0.15, 0.3, 0.3, 0.3, 0.3];
 /// the share. No byte target is above `u32::MAX`. The raw image is the one
 /// handed in, at the size coded: an opaque alpha dropped leaves its share
 /// to the colour.
-fn targets(img: &prepare::Prepared, params: &EncodeParams, plan: &Plan) -> Vec<Target> {
+fn targets(raw: u64, params: &EncodeParams, plan: &Plan) -> Vec<Target> {
     let rate = match &params.layers {
         Layers::Targets(t) => {
             return t
@@ -1142,7 +1343,6 @@ fn targets(img: &prepare::Prepared, params: &EncodeParams, plan: &Plan) -> Vec<T
         }
         Layers::SecondLife { rate } => *rate,
     };
-    let raw = u64::from(img.raw_width) * u64::from(img.raw_height) * u64::from(img.raw_channels);
     // A target holds at most u32::MAX bytes.
     let max = (raw as f64 * rate).min(f64::from(u32::MAX)) as u64;
     let mut t = vec![FIRST_LAYER];
@@ -1185,20 +1385,6 @@ const RCT_BOTH_SAMPLES: u64 = 64 * 64;
 /// estimates chose the larger file only where they lay within 2.3% of each
 /// other.
 const RCT_MARGIN: f64 = 0.05;
-
-/// An estimate of the bits Tier-1 codes for the planes the 5/3 left, in
-/// tenths of a bit: the bits of each nonzero coefficient's magnitude and
-/// its sign, and a tenth of a bit for each zero.
-fn rct_estimate(planes: &[Vec<i16>]) -> u64 {
-    planes
-        .iter()
-        .flat_map(|p| p.iter())
-        .map(|&c| match c.unsigned_abs() {
-            0 => 1,
-            m => 10 * u64::from(17 - m.leading_zeros()),
-        })
-        .sum()
-}
 
 /// Buckets of the histogram of hull bytes by slope.
 const FORECAST_BUCKETS: usize = 1 << 12;
