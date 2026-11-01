@@ -387,6 +387,17 @@ fn a_comment_latin_9_cannot_hold_is_refused() {
 }
 
 #[test]
+fn a_comment_reads_back_as_it_was_written() {
+    let px = texture(8, 8, 1, 1);
+    let image = ImageRef::new(&px, 8, 8, 8, 1);
+    let text = "Caf\u{e9} \u{152}uvre, 5 \u{20ac}, \u{160}ibenik, \u{17d}ut, \u{178}";
+    let params = EncodeParams::second_life().comment(text);
+    let bytes = Encoder::new(params).encode(&image).unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    assert_eq!(cs.comments()[0].text().as_deref(), Some(text));
+}
+
+#[test]
 fn encoding_into_a_buffer_reuses_it() {
     let (w, h) = (40u32, 30u32);
     let px = texture(w, h, 3, 9);

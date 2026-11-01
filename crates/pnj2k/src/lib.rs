@@ -6,6 +6,7 @@ mod codestream;
 mod decoder;
 mod encoder;
 mod error;
+mod latin9;
 mod limits;
 mod output;
 mod pipeline;

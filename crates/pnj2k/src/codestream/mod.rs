@@ -110,24 +110,13 @@ impl Comment {
         } else if self.data.is_ascii() {
             std::str::from_utf8(&self.data).ok().map(Cow::Borrowed)
         } else {
-            Some(Cow::Owned(self.data.iter().map(|&b| latin_9(b)).collect()))
+            Some(Cow::Owned(
+                self.data
+                    .iter()
+                    .map(|&b| crate::latin9::decode(b))
+                    .collect(),
+            ))
         }
-    }
-}
-
-/// The character a byte is in ISO/IEC 8859-15: the byte's own code point,
-/// as in ISO/IEC 8859-1, but for the eight that Latin-9 reassigns.
-fn latin_9(b: u8) -> char {
-    match b {
-        0xA4 => '\u{20AC}',
-        0xA6 => '\u{160}',
-        0xA8 => '\u{161}',
-        0xB4 => '\u{17D}',
-        0xB8 => '\u{17E}',
-        0xBC => '\u{152}',
-        0xBD => '\u{153}',
-        0xBE => '\u{178}',
-        _ => char::from(b),
     }
 }
 

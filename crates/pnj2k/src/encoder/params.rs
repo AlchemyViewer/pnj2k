@@ -142,7 +142,11 @@ impl EncodeParams {
     /// written in ISO/IEC 8859-15 (Latin-9). An encode refuses text with a
     /// character Latin-9 does not have, or of more than 65,531 bytes in it.
     pub fn comment(mut self, text: &str) -> Self {
-        self.comment = Some(text.chars().map(|c| latin_9(c).ok_or(c)).collect());
+        self.comment = Some(
+            text.chars()
+                .map(|c| crate::latin9::encode(c).ok_or(c))
+                .collect(),
+        );
         self
     }
 
@@ -246,26 +250,6 @@ impl EncodeParams {
 
 /// The longest comment a COM marker segment holds.
 const MAX_COMMENT: usize = 65535 - 4;
-
-/// The ISO/IEC 8859-15 byte for `c`: Latin-1's, but for the eight bytes it
-/// gave to the euro sign, S and Z with caron, the OE ligature and Y with
-/// diaeresis.
-fn latin_9(c: char) -> Option<u8> {
-    match c {
-        '\u{20ac}' => Some(0xA4),
-        '\u{160}' => Some(0xA6),
-        '\u{161}' => Some(0xA8),
-        '\u{17d}' => Some(0xB4),
-        '\u{17e}' => Some(0xB8),
-        '\u{152}' => Some(0xBC),
-        '\u{153}' => Some(0xBD),
-        '\u{178}' => Some(0xBE),
-        '\u{a4}' | '\u{a6}' | '\u{a8}' | '\u{b4}' | '\u{b8}' | '\u{bc}' | '\u{bd}' | '\u{be}' => {
-            None
-        }
-        _ => u8::try_from(c).ok(),
-    }
-}
 
 impl EncodeParams {
     /// Squared error weights for the chroma components' high-pass bands of
