@@ -15,7 +15,7 @@ For what a decode does with truncated, damaged or hostile input, see
 | Tier-2 | `tier2/` | packet headers | each code-block's contributions |
 | Tier-1 | `tier1/` | a code-block's contributions | its coefficients |
 | Inverse transform | `pipeline.rs`, `transform/` | coefficients | a tile-component's lines |
-| Output | `decoder.rs`, `output.rs`, `transform/` | lines | pixels or planes |
+| Output | `decoder.rs`, `output.rs`, `colour.rs`, `transform/` | lines | pixels or planes |
 
 `Decoder` (`decoder.rs`) drives them one tile at a time and owns the
 working memory of every stage, kept between decodes.
@@ -28,7 +28,8 @@ records where each tile-part's packet data lies, as offsets. It keeps no
 reference to the bytes: each decode is handed the data again, the same
 bytes or a longer prefix of them, and checks it against a 64-bit digest of
 every byte the parse read. A JP2 file's file type box is checked for JP2
-before anything else (`jp2.rs`).
+before anything else, and boxes missing or out of place are warned of
+(`jp2.rs`).
 
 Headers keep the components their COC, QCC and RGN segments name as sparse
 lists, and quantisation is shared rather than copied
@@ -205,7 +206,11 @@ and clamped, either straight into the caller's interleaved 8-bit pixels,
 with its stride and row flip, or into the component's plane. Pixel formats
 wider than 8 bits, components of other depths or sizes, and JP2 palettes
 and channel definitions go through planes first and are interleaved after
-(`output.rs`).
+(`output.rs`). A request for sRGB, or for upsampling, upsamples those
+planes to the image's size by replication; for sRGB the channels the
+palette and channel definitions make are then converted, from sYCC or
+through a restricted ICC profile, which `colour/icc.rs` reads, to sRGB
+in `f64` (`colour.rs`).
 
 ## Kernels and instruction sets
 
@@ -346,7 +351,9 @@ to an eighth of the raw image (and one more with no limit when lossless).
   every level the host runs; tag trees and resumable Tier-2 reading;
   every component's coding parameters against A.6's precedence.
 - `crates/pnj2k/tests/` holds `conformance.rs`, which decodes the ISO/IEC
-  15444-4 streams within ITU-T T.803's limits; `allocations.rs`, which
+  15444-4 streams within ITU-T T.803's limits; `jp2_reader.rs`, which
+  converts T.803 Annex G's JP2 files to sRGB within its Table G.1;
+  `allocations.rs`, which
   counts a warm decoder's allocations and holds each decode's peak memory
   to its limit; `parse_memory.rs` and `layout_memory.rs`, which hold the
   memory a parse and a tile's layout take to what the data and the limits
