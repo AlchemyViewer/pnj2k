@@ -307,12 +307,12 @@ pub(crate) struct Cod {
 
 fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<CodingStyle, Error> {
     let invalid = |what| Error::Invalid { what, offset };
-    let short = invalid("coding style length");
-    let levels = r.u8().ok_or(short)?;
-    let xcb = r.u8().ok_or(short)?;
-    let ycb = r.u8().ok_or(short)?;
-    let block_style = r.u8().ok_or(short)?;
-    let transform = r.u8().ok_or(short)?;
+    let short = || invalid("coding style length");
+    let levels = r.u8().ok_or_else(short)?;
+    let xcb = r.u8().ok_or_else(short)?;
+    let ycb = r.u8().ok_or_else(short)?;
+    let block_style = r.u8().ok_or_else(short)?;
+    let transform = r.u8().ok_or_else(short)?;
     if levels > 32 {
         return Err(invalid("decomposition level count"));
     }
@@ -337,7 +337,7 @@ fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<Cod
     let mut sizes = [0xFF; 33];
     if precincts {
         for (res, size) in sizes.iter_mut().enumerate().take(usize::from(levels) + 1) {
-            let p = r.u8().ok_or(short)?;
+            let p = r.u8().ok_or_else(short)?;
             if res > 0 && (p & 15 == 0 || p >> 4 == 0) {
                 return Err(invalid("precinct size"));
             }

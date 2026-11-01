@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 /// Why a call failed: a parse, decode, encode or resize.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     /// The data is neither a JPEG 2000 codestream nor a JP2 file.

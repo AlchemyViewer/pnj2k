@@ -115,7 +115,11 @@ fn read_box(data: &[u8], pos: usize, end: usize, whole: bool) -> Result<Option<J
         what: "JP2 box length",
         offset: pos,
     };
-    let short = if whole { invalid } else { Error::Truncated };
+    let short = if whole {
+        invalid.clone()
+    } else {
+        Error::Truncated
+    };
     let header = data.get(pos..end).unwrap_or_default();
     let mut r = Reader::new(header);
     let (Some(len), Some(kind)) = (r.u32(), r.bytes(4)) else {

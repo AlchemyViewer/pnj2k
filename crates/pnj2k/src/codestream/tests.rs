@@ -765,7 +765,7 @@ fn part_2_segments_that_change_decoding_are_refused() {
         seg(&mut b, markers::QCD, &QCD);
         let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
         assert_eq!(lenient_err(&b), refused, "{code:04X}");
-        assert_eq!(probe(&b), Err(refused), "{code:04X}");
+        assert_eq!(probe(&b), Err(refused.clone()), "{code:04X}");
         let mut header = Vec::new();
         seg(&mut header, code, &[0, 0, 0]);
         let b = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
