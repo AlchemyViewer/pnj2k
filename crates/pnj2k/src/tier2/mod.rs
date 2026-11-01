@@ -101,6 +101,19 @@ struct Entry {
     max_passes: u32,
 }
 
+/// Where reading lost after damage stands for a packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Resync {
+    /// Reading takes up again at this packet.
+    Read,
+    /// The packet lies before where reading takes up again.
+    Skip,
+    /// A longer prefix may show where reading takes up again.
+    Wait,
+    /// Reading does not take up again.
+    End,
+}
+
 /// What follows a packet header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Eph {
@@ -117,9 +130,18 @@ enum Eph {
 /// A change a packet made, as the state before it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Change {
+    /// A tag-tree node, by its index in the tile's [`TagTrees`], and its
+    /// state before.
     Node(u32, Node),
+    /// A code-block, by its index in [`Tile::blocks`], and its state
+    /// before.
     Block(u32, CodeBlock),
+    /// A precinct, by its index in [`Tile::precincts`], and its state
+    /// before.
     Precinct(u32, Precinct),
+    /// A precinct, by its index in [`Tile::precincts`], marked as one whose
+    /// later headers cannot be read.
+    Broken(u32),
 }
 
 /// Where packet headers come from.
@@ -178,6 +200,11 @@ pub(crate) struct Resume {
     /// Whether every packet of the tile has been read, or damage ended the
     /// tile's reading.
     pub(crate) done: bool,
+    /// Whether damage left reading to take up again at the SOP marker
+    /// segment that begins the tile-part `at` names, or a later one.
+    lost: bool,
+    /// While `lost`, the bytes passed over since the damage.
+    passed: usize,
     /// Where the reads so far found packet headers, and the tile's PPT
     /// segments: a longer prefix that finds them elsewhere, or other PPT
     /// segments before those, reads the tile again from its start.
@@ -198,6 +225,7 @@ impl Resume {
                     }
                 }
                 Change::Precinct(i, p) => tile.precincts[i as usize] = p,
+                Change::Broken(i) => tile.set_broken(i, false),
             }
         }
         tile.contributions.truncate(self.contributions);
@@ -260,10 +288,26 @@ struct Reader<'a, 'w> {
     /// The warnings there were before the packet being read, or before the
     /// one `reread` names.
     warnings_before: usize,
-    /// Whether damage ended the tile-part being read.
+    /// The sequence number of the next packet the walk gives: how many it
+    /// has given before, which an SOP marker segment's Nsop counts modulo
+    /// 65536 (T.800 A.8.1).
+    seq: u64,
+    /// Whether damage ended the tile's reading, for every longer prefix too.
     ended: bool,
-    /// Whether damage ended the tile's PPT headers, and with them the tile.
-    headers_ended: bool,
+    /// Whether damage left reading to take up again at a later tile-part's
+    /// SOP marker segment.
+    lost: bool,
+    /// While `lost`, the Nsop of the SOP marker segment found to take up
+    /// again at.
+    target: Option<u16>,
+    /// While `lost`, the bytes of packet data and packed headers passed
+    /// over since the damage, from the damaged packet's start. Every
+    /// packet passed over takes at least one of them, which bounds how
+    /// far an SOP marker segment may move the walk on.
+    passed: usize,
+    /// While `lost`, the tile-part a longer prefix is to bring before
+    /// reading can take up again.
+    wait: usize,
 }
 
 /// Reads tile `t`'s packets from `data` into `tile`'s code-blocks.
@@ -310,6 +354,7 @@ pub(crate) fn read(
         pos: s.parts.first().map_or(0, |p| p.start),
         packed_pos: 0,
     };
+    let (mut lost, mut passed) = (false, 0);
     if let Some(r) = resume.as_deref_mut() {
         let ppt = ct.ppt.iter().map(|(_, range)| range);
         if r.headers.is_some_and(|h| h != headers) || !r.ppt.iter().eq(ppt.take(r.ppt.len())) {
@@ -322,6 +367,7 @@ pub(crate) fn read(
         }
         r.undo(tile);
         w.truncate(r.warnings);
+        (lost, passed) = (r.lost, r.passed);
         if r.at.part < s.parts.len() {
             at = At {
                 pos: r.at.pos.max(s.parts[r.at.part].start),
@@ -376,8 +422,12 @@ pub(crate) fn read(
         reread: None,
         contributions_before: 0,
         warnings_before: 0,
+        seq: tile.precincts.iter().map(|p| u64::from(p.visited)).sum(),
         ended: false,
-        headers_ended: false,
+        lost,
+        target: None,
+        passed,
+        wait: 0,
     };
     let mut steps = std::mem::take(&mut r.s.steps);
     let mut order = Order::new(rect, p.layers, p.progression, &p.pocs, &mut steps);
@@ -397,13 +447,16 @@ pub(crate) fn read(
                 res.warnings = r.warnings_before;
                 res.at = at;
                 res.done = false;
+                res.lost = false;
             }
             None => {
                 res.contributions = tile.contributions.len();
                 res.warnings = r.w.len();
-                res.done = walked.is_continue() || r.headers_ended;
+                res.done = walked.is_continue() || r.ended;
+                res.lost = r.lost;
+                res.passed = r.passed;
                 res.at = At {
-                    part: r.part + 1,
+                    part: if r.lost { r.wait } else { r.part + 1 },
                     ..At::default()
                 };
             }
@@ -447,7 +500,6 @@ impl Reader<'_, '_> {
         }
         self.part += 1;
         self.pos = self.s.parts[self.part].start;
-        self.ended = false;
         if self.headers == Headers::PerPart {
             let t = self.cs.tiles[self.tile as usize].as_deref();
             let ranges = t
@@ -505,6 +557,7 @@ impl Reader<'_, '_> {
         }
         self.forget();
         tile.precincts[pkt.index as usize].visited -= 1;
+        self.seq -= 1;
         ControlFlow::Break(())
     }
 
@@ -525,14 +578,83 @@ impl Reader<'_, '_> {
         ControlFlow::Continue(())
     }
 
-    /// A packet holds values that cannot be right: the rest of its
-    /// tile-part is not read, nor, where PPT holds the headers, the rest of
-    /// the tile, for every longer prefix too.
-    fn damage(&mut self) -> ControlFlow<()> {
+    /// Marks precinct `p` as one whose later headers cannot be read.
+    fn break_precinct(&mut self, tile: &mut Tile, p: u32) {
+        if !tile.is_broken(p) {
+            tile.set_broken(p, true);
+            self.note(Change::Broken(p));
+        }
+    }
+
+    /// A packet that began at `from` holds values that cannot be right, so
+    /// where it and the packets after it in its tile-part begin is not
+    /// known: none of them is read, nor any later packet of its precinct.
+    /// Where SOP marker segments may mark packets and the headers are not
+    /// PPT's, reading takes up again at a later tile-part's first;
+    /// otherwise the tile's reading ends, for every longer prefix too.
+    fn damage(&mut self, tile: &mut Tile, pkt: Packet, from: At) -> ControlFlow<()> {
+        self.break_precinct(tile, pkt.index);
+        let end = self.s.parts[self.part].end;
+        self.passed = end.saturating_sub(from.pos);
+        if self.headers != Headers::Inline {
+            self.passed += self.s.packed.len().saturating_sub(from.packed_pos);
+        }
         self.end_part();
-        self.ended = true;
-        self.headers_ended |= self.headers == Headers::PerTile;
-        self.warn(Warning::BadPacketHeader { tile: self.tile })
+        if self.sop && self.headers != Headers::PerTile {
+            self.lost = true;
+            self.target = None;
+        } else {
+            self.ended = true;
+        }
+        self.warn(Warning::BadPacketHeader { tile: self.tile })?;
+        if self.ended {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// While damage leaves reading lost, finds where it takes up again for
+    /// the packet numbered `seq`: the SOP marker segment that begins a
+    /// later tile-part numbers the packet there, and the walk passes over
+    /// those before it. A number further on than the bytes passed over
+    /// could hold packets is not taken.
+    fn resync(&mut self, seq: u64) -> Resync {
+        loop {
+            if let Some(target) = self.target {
+                if seq % 65536 != u64::from(target) {
+                    return Resync::Skip;
+                }
+                self.lost = false;
+                self.target = None;
+                return Resync::Read;
+            }
+            let part = self.s.parts[self.part];
+            if self.pos == part.start {
+                let rest = &self.data[part.start..part.end];
+                if rest.len() >= 6 && rest[..4] == [SOP[0], SOP[1], 0, 4] {
+                    let target = u16::from_be_bytes([rest[4], rest[5]]);
+                    let ahead = target.wrapping_sub(seq as u16);
+                    if usize::from(ahead) <= self.passed {
+                        self.target = Some(target);
+                        continue;
+                    }
+                } else if !part.whole && rest.len() < 6 && marker_prefix(rest, SOP) {
+                    self.wait = self.part;
+                    return Resync::Wait;
+                }
+                // Reading does not take up here: its bytes are passed over.
+                self.passed += rest.len() + self.s.packed.len() - self.packed_pos;
+            }
+            if !self.next_part() {
+                if !self.truncated {
+                    self.ended = true;
+                    return Resync::End;
+                }
+                self.wait = self.part + 1;
+                return Resync::Wait;
+            }
+        }
     }
 
     fn packet(&mut self, pkt: Packet, tile: &mut Tile) -> ControlFlow<()> {
@@ -548,6 +670,23 @@ impl Reader<'_, '_> {
             self.contributions_before = tile.contributions.len();
             self.warnings_before = self.w.len();
         }
+        let seq = self.seq;
+        self.seq += 1;
+        if self.lost {
+            match self.resync(seq) {
+                Resync::Read => {}
+                Resync::Skip => {
+                    // Passed over, so its precinct's state is not known.
+                    self.break_precinct(tile, pkt.index);
+                    self.forget();
+                    return ControlFlow::Continue(());
+                }
+                Resync::Wait | Resync::End => return self.give_back(tile, pkt, None),
+            }
+        }
+        if tile.is_broken(pkt.index) {
+            return self.damage(tile, pkt, self.at());
+        }
         // Find a tile-part with something left to read.
         loop {
             let end = self.s.parts[self.part].end;
@@ -561,8 +700,8 @@ impl Reader<'_, '_> {
             }
             if !self.next_part() {
                 // Nothing left: a longer prefix may bring more of this
-                // tile-part, unless damage ended it, or a tile-part after.
-                let more = !self.s.parts[self.part].whole && !self.ended;
+                // tile-part, or a tile-part after.
+                let more = !self.s.parts[self.part].whole;
                 let at = more.then(|| self.at());
                 return self.give_back(tile, pkt, at);
             }
@@ -570,7 +709,7 @@ impl Reader<'_, '_> {
         if self.headers != Headers::Inline && self.packed_pos >= self.s.packed.len() {
             // A later tile-part may bring more PPT headers, to carry on
             // from this one.
-            let more = self.headers == Headers::PerTile && !self.headers_ended;
+            let more = self.headers == Headers::PerTile && self.truncated;
             let at = more.then(|| self.at());
             return self.give_back(tile, pkt, at);
         }
@@ -629,8 +768,8 @@ impl Reader<'_, '_> {
         };
         let nonempty = match outcome {
             Ok(n) => n,
-            Err(Bad::Short) => return cut(self).unwrap_or_else(|| self.damage()),
-            Err(Bad::Invalid) => return self.damage(),
+            Err(Bad::Short) => return cut(self).unwrap_or_else(|| self.damage(tile, pkt, start)),
+            Err(Bad::Invalid) => return self.damage(tile, pkt, start),
         };
         let taken = consumed + if eph == Eph::Found { 2 } else { 0 };
         match self.headers {
@@ -693,8 +832,7 @@ impl Reader<'_, '_> {
             if !part.whole || later && self.truncated {
                 return self.cut_data(start);
             }
-            self.pos = part.end;
-            return self.warn(Warning::BadPacketHeader { tile: self.tile });
+            return self.damage(tile, pkt, start);
         }
         let precinct = &mut tile.precincts[pkt.index as usize];
         if precinct.complete == pkt.layer {
@@ -1464,6 +1602,108 @@ mod tests {
         tile_part(&mut b, 0, 2, &ppt, &[0x11, 0x22, 0x33, 0x44], 0);
         let (contributions, warnings) = fresh(&b);
         assert_eq!((contributions.len(), warnings), (1, vec![]));
+    }
+
+    /// Reads tile 0's packets from `data` afresh, giving the tile.
+    fn fresh_tile(data: &[u8]) -> (Tile, Vec<Warning>) {
+        let mut tile = Tile::default();
+        let mut w = Warnings::new(crate::Mode::Lenient);
+        read_tile(data, &mut tile, &mut w, &mut Scratch::default(), None).unwrap();
+        (tile, w.into_vec())
+    }
+
+    /// The passes each code-block's contributions hold.
+    fn passes(tile: &Tile) -> Vec<u32> {
+        tile.blocks.iter().map(|b| b.passes).collect()
+    }
+
+    /// An SOP marker segment for packet `n`.
+    fn sop(n: u16) -> Vec<u8> {
+        let n = n.to_be_bytes();
+        vec![0xFF, 0x91, 0, 4, n[0], n[1]]
+    }
+
+    /// A header holding a length-bits increment past any length.
+    const DAMAGED: [u8; 5] = [0xEF, 0xFF, 0x7F, 0xFF, 0x7F];
+
+    /// A packet of one pass of four bytes, `fill` each.
+    fn packet(fill: u8) -> Vec<u8> {
+        vec![0xE4, fill, fill, fill, fill]
+    }
+
+    /// Three components, one packet each, in two tile-parts: the first
+    /// holds component 0's packet, then component 1's, the second component
+    /// 2's. With `sop`, an SOP marker segment begins each packet.
+    fn three_components(sop_used: bool, first: &[u8]) -> Vec<u8> {
+        let mark = |n| if sop_used { sop(n) } else { vec![] };
+        let mut b = header(3, if sop_used { 0x02 } else { 0 }, 1, 0);
+        let tp0 = [mark(0), first.to_vec(), mark(1), packet(0x13)].concat();
+        tile_part(&mut b, 0, 2, &[], &tp0, 0);
+        tile_part(&mut b, 1, 2, &[], &[mark(2), packet(0x2A)].concat(), 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        b
+    }
+
+    /// Damage ends the tile where packets carry no SOP marker segments:
+    /// the packets after it, in its tile-part or a later one, are not read
+    /// as other packets' bytes.
+    #[test]
+    fn damage_ends_the_tile() {
+        let (tile, warnings) = fresh_tile(&three_components(false, &packet(0x11)));
+        assert_eq!((passes(&tile), warnings), (vec![1, 1, 1], vec![]));
+        let (tile, warnings) = fresh_tile(&three_components(false, &DAMAGED));
+        assert_eq!(passes(&tile), [0, 0, 0]);
+        assert_eq!(warnings, [Warning::BadPacketHeader { tile: 0 }]);
+    }
+
+    /// With SOP marker segments, reading takes up again at a later
+    /// tile-part from the packet its first SOP numbers.
+    #[test]
+    fn damage_resumes_at_a_later_tile_parts_sop() {
+        let (tile, warnings) = fresh_tile(&three_components(true, &packet(0x11)));
+        assert_eq!((passes(&tile), warnings), (vec![1, 1, 1], vec![]));
+        let b = three_components(true, &DAMAGED);
+        let (tile, warnings) = fresh_tile(&b);
+        assert_eq!(passes(&tile), [0, 0, 1]);
+        assert_eq!(warnings, [Warning::BadPacketHeader { tile: 0 }]);
+        // Read resumably up to the second tile-part, then past it.
+        let second = b.len() - 2 - 14 - 6 - 5;
+        let (resumed, fresh) = resumed_and_fresh(&b, &[second, second + 15, second + 17]);
+        assert_eq!(resumed, fresh);
+    }
+
+    /// An SOP marker segment numbering a packet further on than the bytes
+    /// passed over since the damage could hold is not taken up at: the walk
+    /// does not pass over tens of thousands of packets for it.
+    #[test]
+    fn a_far_sop_is_not_taken_up_at() {
+        let mut b = header(1, 0x02, 0xFFFF, 0);
+        tile_part(&mut b, 0, 2, &[], &[sop(0), DAMAGED.to_vec()].concat(), 0);
+        tile_part(&mut b, 1, 2, &[], &[sop(60000), packet(0x2A)].concat(), 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let mut tile = Tile::default();
+        let mut w = Warnings::new(crate::Mode::Lenient);
+        let mut s = Scratch::default();
+        read_tile(&b, &mut tile, &mut w, &mut s, None).unwrap();
+        assert!(s.packets <= 3, "{} packets", s.packets);
+        assert_eq!(w.into_vec(), [Warning::BadPacketHeader { tile: 0 }]);
+    }
+
+    /// A precinct whose packet was damaged or passed over has its later
+    /// packets' headers coded against a state that is not known: they are
+    /// not read, even at a tile-part an SOP marker segment resumes at.
+    #[test]
+    fn a_precinct_past_damage_is_not_read_again() {
+        let mut b = header(1, 0x02, 2, 0);
+        tile_part(&mut b, 0, 2, &[], &[sop(0), DAMAGED.to_vec()].concat(), 0);
+        // The second layer: one more pass of four bytes, though read as the
+        // block had never been included, two passes of eight.
+        let next = [sop(1), vec![0xC8, 1, 2, 3, 4, 5, 6, 7, 8]].concat();
+        tile_part(&mut b, 1, 2, &[], &next, 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (tile, warnings) = fresh_tile(&b);
+        assert_eq!(passes(&tile), [0]);
+        assert_eq!(warnings, [Warning::BadPacketHeader { tile: 0 }]);
     }
 
     #[test]

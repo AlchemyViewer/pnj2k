@@ -77,6 +77,11 @@ pub(crate) struct Tile {
     pub(crate) blocks: Vec<CodeBlock>,
     pub(crate) contributions: Vec<Contribution>,
     pub(crate) tags: TagTrees,
+    /// The precincts whose later packet headers cannot be read, one bit
+    /// per precinct: a packet of each was damaged or passed over, so the
+    /// state those headers are coded against is not known. Empty until
+    /// one is marked.
+    pub(crate) broken: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -273,6 +278,7 @@ impl Tile {
         self.blocks.clear();
         self.contributions.clear();
         self.tags.clear();
+        self.broken.clear();
         let mut blocks = 0u64;
         let mut precincts = 0u64;
         for (c, cp) in p.comps.iter().enumerate() {
@@ -439,6 +445,29 @@ impl Tile {
                 inclusion,
                 zero_planes,
             });
+        }
+    }
+
+    /// Whether precinct `p`'s later packet headers cannot be read.
+    pub(crate) fn is_broken(&self, p: u32) -> bool {
+        let (word, bit) = (p as usize / 64, p % 64);
+        self.broken.get(word).is_some_and(|w| w >> bit & 1 != 0)
+    }
+
+    /// Marks precinct `p` as one whose later packet headers cannot be
+    /// read, or clears the mark.
+    pub(crate) fn set_broken(&mut self, p: u32, broken: bool) {
+        let (word, bit) = (p as usize / 64, p % 64);
+        if self.broken.len() <= word {
+            if !broken {
+                return;
+            }
+            self.broken.resize(self.precincts.len().div_ceil(64), 0);
+        }
+        if broken {
+            self.broken[word] |= 1 << bit;
+        } else {
+            self.broken[word] &= !(1 << bit);
         }
     }
 
