@@ -62,7 +62,10 @@ pub struct Palette {
     pub entries: u16,
     /// Each column's precision and signedness.
     pub columns: Vec<(u8, bool)>,
-    /// The values, entry by entry, `entries * columns.len()` of them.
+    /// The values, entry by entry, `entries * columns.len()` of them. Each
+    /// is read from the low bits of its bytes, as many as its column's
+    /// precision (the bits above are ignored), and sign-extended where the
+    /// column is signed, so it lies in its column's range.
     pub values: Vec<i64>,
 }
 
@@ -304,24 +307,27 @@ fn read_palette(r: &mut Reader<'_>) -> Option<Palette> {
         return None;
     }
     let mut columns = Vec::with_capacity(count.into());
+    let mut entry_bytes = 0;
     for _ in 0..count {
         let b = r.u8()?;
         let precision = (b & 0x7F) + 1;
         if precision > 38 {
             return None;
         }
+        entry_bytes += usize::from(precision).div_ceil(8);
         columns.push((precision, b & 0x80 != 0));
+    }
+    // The box must hold every value before room is made for them.
+    if r.remaining() < usize::from(entries) * entry_bytes {
+        return None;
     }
     let mut values = Vec::with_capacity(usize::from(entries) * usize::from(count));
     for _ in 0..entries {
         for &(precision, signed) in &columns {
-            let bytes = usize::from(precision).div_ceil(8);
-            let raw = r.bytes(bytes)?;
-            let mut v: u64 = 0;
-            for &byte in raw {
-                v = v << 8 | u64::from(byte);
-            }
-            let v = if signed && precision < 64 && v >> (precision - 1) & 1 == 1 {
+            let raw = r.bytes(usize::from(precision).div_ceil(8))?;
+            // A value lies in the low bits of its bytes (T.800 I.5.3.4).
+            let v = raw.iter().fold(0u64, |v, &b| v << 8 | u64::from(b)) & ((1 << precision) - 1);
+            let v = if signed && v >> (precision - 1) == 1 {
                 v as i64 - (1i64 << precision)
             } else {
                 v as i64
@@ -484,5 +490,15 @@ mod tests {
         let p = read_palette(&mut Reader::new(&bytes)).unwrap();
         assert_eq!(p.columns, vec![(8, true), (4, false)]);
         assert_eq!(p.values, vec![5, 0, -1, 15]);
+    }
+
+    #[test]
+    fn palette_values_keep_only_their_columns_bits() {
+        // Columns of 5 bits unsigned, 4 bits signed and 31 bits unsigned,
+        // each value with every bit of its bytes set above its own.
+        let mut bytes = vec![0, 1, 3, 0x04, 0x83, 0x1E];
+        bytes.extend_from_slice(&[0xFF, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let p = read_palette(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!(p.values, vec![31, -8, 0x7FFF_FFFF]);
     }
 }
