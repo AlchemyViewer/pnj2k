@@ -246,7 +246,7 @@ fn hull(gains: &[f64], lens: &[u32], reversible: bool) -> Vec<(u8, u32, u16)> {
         })
         .collect();
     let mut out = Vec::new();
-    hull_points(&passes, lens, 1.0, reversible, 0, &mut out);
+    hull_points(&passes, lens, (1.0, 1.0), reversible, 0, &mut out);
     out.iter().map(|p| (p.passes, p.len, p.slope)).collect()
 }
 
@@ -657,3 +657,4 @@ proptest! {
 mod geometry;
 mod precision;
 mod styles;
+mod targets;

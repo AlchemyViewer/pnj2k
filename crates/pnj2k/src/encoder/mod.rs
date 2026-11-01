@@ -83,6 +83,10 @@ pub(crate) struct Band {
     pub(crate) weight: f64,
     /// The visual weight within `weight`, which the quality cap leaves out.
     pub(crate) visual: f64,
+    /// The image's squared error, against the component's peak and
+    /// unweighted, a unit squared error in one of the band's quantised
+    /// coefficients makes: what PSNR targets are met in.
+    pub(crate) plain: f64,
 }
 
 /// A coded code-block: where its codeword lies, and its hull.
@@ -93,6 +97,9 @@ pub(crate) struct Block {
     /// Its first point in [`Coded::hull`], and how many it has.
     pub(crate) hull: u32,
     pub(crate) points: u8,
+    /// The image's squared error it holds before any pass, as
+    /// [`Point::removed`] measures it, where a layer has a PSNR target.
+    pub(crate) initial: f32,
     /// Where its passes' lengths start in [`Coded::lens`], for code-blocks
     /// whose passes end codeword segments of their own.
     pub(crate) lens: u32,
@@ -105,6 +112,9 @@ pub(crate) struct Point {
     pub(crate) passes: u8,
     pub(crate) len: u32,
     pub(crate) slope: u16,
+    /// The image's squared error the passes up to it remove, each
+    /// component's against its peak, unweighted.
+    pub(crate) removed: f32,
 }
 
 /// One tile, laid out and coded.
@@ -139,6 +149,8 @@ pub(crate) struct Coded {
     pub(crate) layers: u16,
     /// The guard bits of each component.
     pub(crate) guard_bits: Vec<u8>,
+    /// Each tile's samples, every component's together.
+    pub(crate) samples: Vec<u64>,
 }
 
 impl Coded {
@@ -163,6 +175,10 @@ impl Coded {
 pub(crate) enum Target {
     /// Bytes from the start of the output to the end of the layer.
     Bytes(u64),
+    /// Every pass above a slope, as a 16-bit log.
+    Slope(u16),
+    /// Peak signal to noise ratio, in decibels.
+    Psnr(f64),
     /// Every pass.
     All,
 }
@@ -171,7 +187,7 @@ impl Target {
     fn bytes(self) -> Option<u64> {
         match self {
             Target::Bytes(b) => Some(b),
-            Target::All => None,
+            _ => None,
         }
     }
 }
@@ -558,9 +574,13 @@ impl Encoder {
             .last()
             .and_then(|t| t.bytes())
             .filter(|&b| params.skip_passes && b >= MIN_SKIP_BUDGET);
+        let psnr = targets.iter().any(|t| matches!(t, Target::Psnr(_)));
         self.forecast.clear();
         self.forecast.resize(FORECAST_BUCKETS, 0);
-        let mut skip = Skip::default();
+        let mut skip = Skip {
+            bound: slope_bound(&targets, params),
+            since: 0,
+        };
         for t in 0..self.coded.tiles.len() {
             let rects = comp_rects(&self.coded.tiles[t].layout);
             if !transformed {
@@ -568,7 +588,16 @@ impl Encoder {
                 self.planes
                     .transform(self.level, &mut self.forward, plan, &rects);
             }
-            self.code_tile(plan, t, &rects, budget, params.quality_cap, &mut skip, true)?;
+            self.code_tile(
+                plan,
+                t,
+                &rects,
+                budget,
+                params.quality_cap,
+                &mut skip,
+                true,
+                psnr,
+            )?;
         }
         self.set_guard_bits(plan)?;
         let header = write::Header {
@@ -607,13 +636,14 @@ impl Encoder {
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         let tiles = self.coded.tiles.len();
+        let psnr = targets.iter().any(|t| matches!(t, Target::Psnr(_)));
         let mut skip = Skip::default();
         for t in 0..tiles {
             let rects = comp_rects(&self.coded.tiles[t].layout);
             self.planes.fill(self.level, src, plan, &rects)?;
             self.planes
                 .transform(self.level, &mut self.forward, plan, &rects);
-            self.code_tile(plan, t, &rects, None, None, &mut skip, false)?;
+            self.code_tile(plan, t, &rects, None, None, &mut skip, false, false)?;
         }
         self.set_guard_bits(plan)?;
         let layers = targets.len() as u16;
@@ -651,12 +681,24 @@ impl Encoder {
                 .filter(|&b| params.skip_passes && b >= MIN_SKIP_BUDGET);
             self.forecast.clear();
             self.forecast.resize(FORECAST_BUCKETS, 0);
-            let mut skip = Skip::default();
+            let mut skip = Skip {
+                bound: slope_bound(&tile_targets, params),
+                since: 0,
+            };
             let rects = comp_rects(&self.coded.tiles[t].layout);
             self.planes.fill(self.level, src, plan, &rects)?;
             self.planes
                 .transform(self.level, &mut self.forward, plan, &rects);
-            self.code_tile(plan, t, &rects, budget, params.quality_cap, &mut skip, true)?;
+            self.code_tile(
+                plan,
+                t,
+                &rects,
+                budget,
+                params.quality_cap,
+                &mut skip,
+                true,
+                psnr,
+            )?;
             let at = out.len() as u64;
             let (done, parts) =
                 self.alloc
@@ -705,6 +747,7 @@ impl Encoder {
         coded.data.clear();
         coded.lens.clear();
         coded.layers = layers;
+        coded.samples.clear();
         let gains: Vec<Gains> = plan
             .comps
             .iter()
@@ -725,6 +768,11 @@ impl Encoder {
                 let levels = comp.style.levels;
                 let precision = plan.siz.components[c].precision;
                 let colour = colour_weight(plan.mct, !comp.style.reversible, c);
+                // Errors in an 8-bit range's code values, whatever the
+                // precision, so that every component is weighed alike;
+                // and against the component's peak, for PSNR targets.
+                let norm = (8.0 - f64::from(precision)).exp2().powi(2);
+                let peak2 = (f64::from(precision).exp2() - 1.0).powi(2);
                 for r in 0..=levels {
                     let res = layout.resolutions[tc.res as usize + usize::from(r)];
                     for b in 0..usize::from(res.band_count) {
@@ -774,12 +822,16 @@ impl Encoder {
                             eps,
                             mant,
                             mb: 0,
-                            weight: delta * delta * gain * colour * visual,
+                            weight: delta * delta * gain * colour * visual * norm,
                             visual,
+                            plain: delta * delta * gain * colour / peak2,
                         });
                     }
                 }
             }
+            coded
+                .samples
+                .push(comp_rects(&layout).iter().map(|r| r.area()).sum());
             let tile_blocks = layout.blocks.len();
             let tile_precinct_bands = layout.precinct_bands.len();
             let tile_slots = usize::from(layers) * layout.precincts.len();
@@ -826,6 +878,7 @@ impl Encoder {
         cap: Option<f64>,
         skip: &mut Skip,
         code: bool,
+        psnr: bool,
     ) -> Result<(), Error> {
         let tile = &self.coded.tiles[t];
         let mut order = Vec::new();
@@ -956,16 +1009,44 @@ impl Encoder {
                 hull_points(
                     &self.passes,
                     &self.lens,
-                    band.weight,
+                    (band.weight, band.plain),
                     !irreversible,
                     floor,
                     &mut self.coded.hull,
                 );
+                let initial = if psnr {
+                    // Each coefficient at the middle of what its fraction
+                    // bits leave, in steps.
+                    let half = if irreversible { 0.5 } else { 0.0 };
+                    let unit = f64::from(frac).exp2();
+                    let sq = |m: f64| {
+                        if m == 0.0 {
+                            0.0
+                        } else {
+                            ((m + half) / unit).powi(2)
+                        }
+                    };
+                    let sum: f64 = if wide {
+                        self.wide
+                            .iter()
+                            .map(|&v| sq((v & !kernels::NEG_64) as f64))
+                            .sum()
+                    } else {
+                        self.quantised
+                            .iter()
+                            .map(|&v| sq(f64::from(v & !block::NEG)))
+                            .sum()
+                    };
+                    (sum * band.plain) as f32
+                } else {
+                    0.0
+                };
                 self.coded.blocks[index] = Block {
                     planes: planes as u8,
                     data,
                     hull,
                     points: (self.coded.hull.len() as u32 - hull) as u8,
+                    initial,
                     lens,
                 };
                 if let Some(budget) = budget {
@@ -1122,6 +1203,15 @@ struct Skip {
     since: u32,
 }
 
+/// The bound on the last layer's threshold a slope target gives it from
+/// the start: no pass below it is taken; 0 for none.
+fn slope_bound(targets: &[Target], params: &EncodeParams) -> u16 {
+    match targets.last() {
+        Some(&Target::Slope(t)) if params.skip_passes => t,
+        _ => 0,
+    }
+}
+
 /// Limits under which the encoder lays its own tiles out: none but the
 /// image's.
 fn layout_limits() -> Limits {
@@ -1167,12 +1257,6 @@ fn tile_parts(packets: &[Packet], mode: TileParts, t: u32) -> Result<Vec<u32>, E
 /// Refuses what the encoder does not write yet.
 fn refuse_unbuilt(p: &EncodeParams) -> Result<(), Error> {
     let not_yet = |what: &str| Err(Error::InvalidParameter(format!("{what}: not written yet")));
-    if let Layers::Targets(t) = &p.layers
-        && t.iter()
-            .any(|l| matches!(l, Layer::Slope(_) | Layer::Psnr(_)))
-    {
-        return not_yet("slope and PSNR targets");
-    }
     if p.markers.contains(Markers::SOP)
         || p.markers.contains(Markers::EPH)
         || p.markers.contains(Markers::PLM)
@@ -1400,6 +1484,8 @@ fn targets(raw: u64, params: &EncodeParams, plan: &Plan) -> Vec<Target> {
                 .iter()
                 .map(|l| match *l {
                     Layer::Bytes(b) => Target::Bytes(b),
+                    Layer::Slope(slope) => Target::Slope(log_slope(slope)),
+                    Layer::Psnr(db) => Target::Psnr(db),
                     _ => Target::All,
                 })
                 .collect();
@@ -1494,9 +1580,10 @@ pub(crate) fn log_slope(slope: f64) -> u16 {
 }
 
 /// A code-block's hull (Taubman and Marcellin, section 8.2), from the
-/// passes coded, their lengths and the distortion each removes, weighted:
-/// the points whose slopes fall strictly and stay above `floor`, appended
-/// to `out`. A reversible block's last pass always ends a point, so that a
+/// passes coded, their lengths and the distortion each removes, weighted
+/// by the first of the weights: the points whose slopes fall strictly and
+/// stay above `floor`, appended to `out`, each with the distortion its
+/// passes remove by the second. A reversible block's last pass always ends a point, so that a
 /// threshold of zero takes every pass: where the passes after the last
 /// point remove no error and add no bytes, the last point takes them;
 /// where they add bytes, they are a point of their own at the lowest
@@ -1504,7 +1591,7 @@ pub(crate) fn log_slope(slope: f64) -> u16 {
 fn hull_points(
     passes: &[PassOut],
     lens: &[u32],
-    weight: f64,
+    (weight, plain): (f64, f64),
     reversible: bool,
     floor: u16,
     out: &mut Vec<Point>,
@@ -1565,6 +1652,7 @@ fn hull_points(
             passes: pts[i].0,
             len: pts[i].1,
             slope: s,
+            removed: (pts[i].2 / weight * plain) as f32,
         });
     }
 }

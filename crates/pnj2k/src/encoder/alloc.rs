@@ -263,10 +263,12 @@ impl Allocator {
             // The codestream's last two bytes, EOC, count against the last
             // layer.
             let eoc = if l == last { eoc_bytes } else { 0 };
-            let t = match target {
+            let t = match *target {
                 Target::All => 0,
+                Target::Slope(t) => t.min(prev),
+                Target::Psnr(db) => self.psnr_threshold(coded, db, prev),
                 Target::Bytes(target) => {
-                    let room = (*target).min(i64::MAX as u64) as i64 - (end + eoc) as i64;
+                    let room = target.min(i64::MAX as u64) as i64 - (end + eoc) as i64;
                     let t = self.search(coded, l as u16, prev, room);
                     self.fill(coded, l as u16, t, room);
                     t
@@ -279,6 +281,49 @@ impl Allocator {
             prev = t;
         }
         done
+    }
+
+    /// The highest threshold, no higher than `prev`, at which the image's
+    /// estimated error reaches a peak signal to noise ratio of `db`: each
+    /// block's error before any pass, less what the passes it takes at the
+    /// threshold remove, over every sample of the tiles allocated. Where
+    /// even every pass falls short, 0.
+    fn psnr_threshold(&self, coded: &Coded, db: f64, prev: u16) -> u16 {
+        let samples: u64 = coded.samples[self.span.clone()].iter().sum();
+        let goal = 10f64.powf(-db / 10.0) * samples as f64;
+        let blocks = &coded.blocks[self.block_base..self.block_base + self.forced.len()];
+        let initial: f64 = blocks.iter().map(|b| f64::from(b.initial)).sum();
+        let error = |t: u16| {
+            let removed: f64 = blocks
+                .iter()
+                .zip(&self.forced)
+                .map(|(b, &forced)| {
+                    let points = coded.points(b);
+                    match taken(points, forced, t) {
+                        0 => 0.0,
+                        k => f64::from(points[k - 1].removed),
+                    }
+                })
+                .sum();
+            initial - removed
+        };
+        if error(prev) <= goal {
+            return prev;
+        }
+        // lo meets the goal, hi does not.
+        let (mut lo, mut hi) = (0u16, prev);
+        if error(lo) > goal {
+            return 0;
+        }
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if error(mid) <= goal {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     /// The threshold for layer `l` whose packets take the most bytes no

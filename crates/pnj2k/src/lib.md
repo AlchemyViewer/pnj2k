@@ -228,13 +228,12 @@ assert_eq!(image.width(), 256);
   not, subsampled, anywhere on the reference grid: tile grids,
   tile-parts, any decomposition levels, any code-block size and coding
   style, precincts, progression and progression changes, expounded or
-  derived quantisation, per component, with TLM, PLT and component
-  registration. A lossless encode whose coefficients need more magnitude
+  derived quantisation, per component, layers by bytes, slope, PSNR or
+  every pass, with TLM, PLT and component registration. A lossless encode whose coefficients need more magnitude
   bit-planes than Part 1 describes (37), which only components of more
-  than 33 bits can, is refused with [`Error::InvalidParameter`]. Slope and
-  PSNR targets, SOP, EPH, PLM, PPM and PPT, declared profiles and regions
-  of interest are refused with [`Error::InvalidParameter`] until they are
-  written.
+  than 33 bits can, is refused with [`Error::InvalidParameter`]. SOP, EPH,
+  PLM, PPM and PPT, declared profiles and regions of interest are refused
+  with [`Error::InvalidParameter`] until they are written.
 - A comment can hold only what ISO/IEC 8859-15 (Latin-9) can encode;
   other text is refused with [`Error::InvalidRequest`].
 - A parse or decode keeps the first 256 distinct warnings and drops the

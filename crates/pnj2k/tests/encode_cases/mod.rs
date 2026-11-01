@@ -389,6 +389,10 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
             proptest::collection::vec(100u64..30_000, 0..4),
             any::<bool>(),
             0u8..=3,
+            (
+                proptest::option::of(20.0f64..55.0),
+                proptest::option::of(0.05f64..50.0),
+            ),
         ),
         (
             (0usize..4, any::<bool>()),
@@ -409,7 +413,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                 input,
                 (levels, (bw, bh), pr, order),
                 (reversible, data, poc),
-                (mut bytes, all, guard),
+                (mut bytes, all, guard, (psnr, slope)),
                 ((step, derived), comp),
                 (plt, comment),
                 (tiles, parts, tlm, crg, per_tile),
@@ -421,6 +425,8 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                 };
                 bytes.sort_unstable();
                 let mut layers: Vec<Layer> = bytes.into_iter().map(Layer::Bytes).collect();
+                layers.extend(psnr.map(Layer::Psnr));
+                layers.extend(slope.map(Layer::Slope));
                 if all || reversible || layers.is_empty() {
                     layers.push(Layer::All);
                 }
