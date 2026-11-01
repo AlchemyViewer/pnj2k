@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{ptr, slice};
 
 use pnj2k::{
-    Codestream, DecodeRequest, Decoder, Error, ImageMut, Limits, Mode, PixelFormat, Planes, Reach,
-    Samples, Warning,
+    Codestream, DecodeRequest, Decoder, Error, Executor, ImageMut, Limits, Mode, PixelFormat,
+    Planes, Reach, Samples, ScopedThreads, Warning,
 };
 
 use crate::ffi::{
@@ -24,6 +24,7 @@ use crate::types::*;
 #[derive(Debug)]
 pub struct pnj2k_decoder {
     decoder: Decoder,
+    threads: Threads,
     alloc: Allocator,
     /// The last call's failure, or empty.
     error: CString,
@@ -41,6 +42,42 @@ impl pnj2k_decoder {
             .map(|w| (w.clone(), text(w.to_string())))
             .collect();
         self.reach = reach;
+    }
+}
+
+/// The threads a decoder spreads its decodes over.
+#[derive(Debug, Default)]
+pub(crate) struct Threads {
+    /// A pool of the threads the last decode spread over asked for.
+    #[cfg(feature = "parallel")]
+    pool: Option<rayon::ThreadPool>,
+    scoped: Option<ScopedThreads>,
+}
+
+impl Threads {
+    /// An executor of `n` threads, or `None` where `n` is 0 or 1. Without
+    /// the `parallel` feature, or where a pool cannot be built, it starts
+    /// its threads for each decode.
+    pub(crate) fn executor(&mut self, n: u32) -> Option<&dyn Executor> {
+        if n <= 1 {
+            return None;
+        }
+        let n = n as usize;
+        #[cfg(feature = "parallel")]
+        {
+            if self
+                .pool
+                .as_ref()
+                .map(rayon::ThreadPool::current_num_threads)
+                != Some(n)
+            {
+                self.pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().ok();
+            }
+            if let Some(pool) = &self.pool {
+                return Some(pool);
+            }
+        }
+        Some(self.scoped.insert(ScopedThreads::new(n)))
     }
 }
 
@@ -79,6 +116,7 @@ pub unsafe extern "C" fn pnj2k_decoder_new(alloc: *const pnj2k_allocator) -> *mu
     match made {
         Ok(Some(alloc)) => Box::into_raw(Box::new(pnj2k_decoder {
             decoder: Decoder::new(),
+            threads: Threads::default(),
             alloc,
             error: CString::default(),
             warnings: Vec::new(),
@@ -366,6 +404,8 @@ impl<'a> Params<'a> {
                 region_y: 0,
                 region_width: 0,
                 region_height: 0,
+                threads: 0,
+                reserved: 0,
             }
         } else {
             // SAFETY: as this function's contract.
@@ -388,6 +428,11 @@ impl<'a> Params<'a> {
             cancel,
             format,
         })
+    }
+
+    /// The threads the decode spreads over.
+    pub(crate) fn threads(&self) -> u32 {
+        self.raw.threads
     }
 
     /// The mode and limits a one-shot decode parses with.
@@ -584,13 +629,17 @@ pub(crate) unsafe fn decode_image(
     cs: &Codestream,
     data: &[u8],
     req: DecodeRequest<'_>,
+    threads: u32,
     out: *mut pnj2k_image,
 ) -> Result<(), Fail> {
     // SAFETY: as this function's contract.
     let mut image = unsafe { read_in(out) }?;
     refuse_allocated(&image)?;
     let l = layout(cs, &req, image.stride)?;
-    let req = req.format(l.format);
+    let mut req = req.format(l.format);
+    if let Some(executor) = d.threads.executor(threads) {
+        req = req.executor(executor);
+    }
     let owned = image.pixels.is_null();
     let (pixels, capacity) = if owned {
         let capacity = l.needed.max(1);
@@ -718,7 +767,7 @@ pub unsafe extern "C" fn pnj2k_decode(
             let (mode, limits) = params.parse_options()?;
             let cs = Codestream::parse_with_limits(data, mode, limits)?;
             let req = params.request(cs.components().len())?;
-            decode_image(d, &cs, data, req, out)
+            decode_image(d, &cs, data, req, params.threads(), out)
         })
     }
 }
@@ -874,10 +923,15 @@ pub(crate) unsafe fn decode_planes(
     cs: &Codestream,
     data: &[u8],
     req: DecodeRequest<'_>,
+    threads: u32,
     out: *mut *mut pnj2k_planes,
 ) -> Result<(), Fail> {
     if out.is_null() {
         return Err(arg("the pnj2k_planes* pointer is NULL"));
+    }
+    let mut req = req;
+    if let Some(executor) = d.threads.executor(threads) {
+        req = req.executor(executor);
     }
     let planes = d.decoder.decode_planes(cs, data, &req)?;
     d.record(planes.warnings(), Some(planes.reach().clone()));
@@ -913,7 +967,7 @@ pub unsafe extern "C" fn pnj2k_decode_planes(
             let (mode, limits) = params.parse_options()?;
             let cs = Codestream::parse_with_limits(data, mode, limits)?;
             let req = params.request(cs.components().len())?;
-            decode_planes(d, &cs, data, req, out)
+            decode_planes(d, &cs, data, req, params.threads(), out)
         })
     }
 }

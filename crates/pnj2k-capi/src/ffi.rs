@@ -118,7 +118,7 @@ macro_rules! versioned {
 versioned!(
     pnj2k_allocator => 32,
     pnj2k_parse_params => 64,
-    pnj2k_decode_params => 64,
+    pnj2k_decode_params => 72,
     pnj2k_info => 80,
     pnj2k_image => 72,
     pnj2k_reach => 80,
@@ -140,7 +140,11 @@ unsafe impl Plain for pnj2k_parse_params {
     }
 }
 // SAFETY: raw pointers and integers.
-unsafe impl Plain for pnj2k_decode_params {}
+unsafe impl Plain for pnj2k_decode_params {
+    fn reserved_zero(&self) -> bool {
+        self.reserved == 0
+    }
+}
 // SAFETY: raw pointers, integers and a nullable function pointer.
 unsafe impl Plain for pnj2k_image {
     fn reserved_zero(&self) -> bool {

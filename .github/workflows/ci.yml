@@ -47,7 +47,9 @@ jobs:
         with:
           tool: cargo-nextest
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --features pnj2k-capi/parallel -- -D warnings
       - run: cargo nextest run --workspace --locked
+      - run: cargo nextest run -p pnj2k -p pnj2k-capi --locked --features pnj2k-capi/parallel
       - run: cargo test --workspace --doc --locked
       - run: cargo --locked xtask c-test
 

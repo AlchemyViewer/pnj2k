@@ -170,7 +170,9 @@ static void test_layout(void) {
     LAYOUT_FIELD(pnj2k_decode_params, region_y, 52);
     LAYOUT_FIELD(pnj2k_decode_params, region_width, 56);
     LAYOUT_FIELD(pnj2k_decode_params, region_height, 60);
-    LAYOUT_END(pnj2k_decode_params, 64);
+    LAYOUT_FIELD(pnj2k_decode_params, threads, 64);
+    LAYOUT_FIELD(pnj2k_decode_params, reserved, 68);
+    LAYOUT_END(pnj2k_decode_params, 72);
 
     LAYOUT_FIELD(pnj2k_info, struct_size, 0);
     LAYOUT_FIELD(pnj2k_info, width, 8);
@@ -347,6 +349,14 @@ static void test_decode(const unsigned char *data, size_t len) {
     CHECK(all_equal(pixels, 4, 128));
     params.region_width = 0;
     params.region_height = 0;
+
+    /* The same, spread over threads. */
+    params.threads = 4;
+    image.stride = 0;
+    CHECK_STATUS(dec, pnj2k_decode(dec, data, len, &params, &image), PNJ2K_OK);
+    CHECK(image.width == 4 && image.height == 4 && image.stride == 4);
+    CHECK(all_equal(pixels, 16, 128));
+    params.threads = 0;
 
     /* A format whose channels differ from the components. */
     params.format = PNJ2K_FORMAT_RGBA8;

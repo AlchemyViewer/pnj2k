@@ -762,6 +762,19 @@ typedef struct pnj2k_decode_params {
    * The rectangle's height; with `region_width`, 0 for the whole image.
    */
   uint32_t region_height;
+  /**
+   * The threads to spread the decode over, the caller's among them: code-
+   * blocks are decoded ahead of the transform on the others, and the
+   * output, warnings and errors are those of a decode on the caller's
+   * alone. 0 or 1 for the caller's alone. The decoder starts the threads
+   * for each decode, or with the `parallel` feature keeps a pool of as
+   * many as the last decode asked for.
+   */
+  uint32_t threads;
+  /**
+   * Zero.
+   */
+  uint32_t reserved;
 } pnj2k_decode_params;
 
 /**

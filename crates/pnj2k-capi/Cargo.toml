@@ -18,10 +18,14 @@ crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
 pnj2k.workspace = true
+rayon = { version = "1.12.0", optional = true }
 
 [features]
 # Turned on by cargo-c's builds; the API is the same without it.
 capi = []
+# Decoders keep a rayon pool for decodes spread over threads, rather than
+# starting threads for each.
+parallel = ["pnj2k/parallel", "dep:rayon"]
 
 # cargo-c (`cargo cbuild`, `cargo cinstall`) builds and installs the library
 # as `pnj2k`, with a pkg-config file and the checked-in header rather than

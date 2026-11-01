@@ -583,6 +583,7 @@ name = "pnj2k-capi"
 version = "0.1.0"
 dependencies = [
  "pnj2k",
+ "rayon",
 ]
 
 [[package]]

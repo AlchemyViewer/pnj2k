@@ -79,7 +79,9 @@ The first release.
   (`pnj2k_codestream_parse`, `pnj2k_parse_params`), decoded many times,
   extended over appended bytes, and asked their information,
   components, comments, image layout and reach; warnings and a message
-  per decoder; cancellation tokens (`pnj2k_cancel_new` and the rest).
+  per decoder; cancellation tokens (`pnj2k_cancel_new` and the rest); a
+  decode spread over `pnj2k_decode_params.threads` threads, which the
+  `parallel` feature keeps in a pool per decoder.
 - The encoder: `pnj2k_encoder_new`, `pnj2k_encode`, `pnj2k_resize`,
   `pnj2k_buffer_free`, `pnj2k_encoder_free` and
   `pnj2k_encoder_last_error`. A comment is taken as UTF-8 and written in

@@ -80,6 +80,8 @@ fn params() -> pnj2k_decode_params {
         region_y: 0,
         region_width: 0,
         region_height: 0,
+        threads: 0,
+        reserved: 0,
     }
 }
 
@@ -497,10 +499,10 @@ fn struct_layouts_are_the_abi() {
         max_width: 36, max_height: 40, max_components: 44, max_tiles: 48, reserved: 52,
         max_layout_bytes: 56,
     });
-    layout!(pnj2k_decode_params, size 64, min 64, {
+    layout!(pnj2k_decode_params, size 72, min 72, {
         struct_size: 0, parse: 8, cancel: 16, reduce: 24, first_component: 28,
         component_count: 32, format: 36, flags: 40, layers: 44, region_x: 48, region_y: 52,
-        region_width: 56, region_height: 60,
+        region_width: 56, region_height: 60, threads: 64, reserved: 68,
     });
     layout!(pnj2k_info, size 80, min 80, {
         struct_size: 0, width: 8, height: 12, x_offset: 16, y_offset: 20, components: 24,
@@ -584,6 +586,15 @@ fn reserved_fields_are_refused_set_and_written_zero() {
     // SAFETY: valid decoder, data and image.
     let s = unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img) };
     assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    // The decode parameters' last four bytes.
+    let mut dp = params();
+    dp.reserved = 1;
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf);
+    // SAFETY: valid decoder, data, params and image.
+    let s = unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), &dp, &mut img) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    assert!(dec.error().contains("reserved"), "{}", dec.error());
     // The source's last four bytes.
     let px = [0u8; 64];
     let mut src = source(&px, 8, 8, 1);
@@ -1672,6 +1683,54 @@ fn buffer() -> pnj2k_buffer {
 fn contents(buf: &pnj2k_buffer) -> Vec<u8> {
     // SAFETY: an encode filled `buf` with `len` bytes at `data`.
     unsafe { std::slice::from_raw_parts(buf.data, buf.len) }.to_vec()
+}
+
+/// A decode spread over threads gives the pixels and planes of one on the
+/// caller's thread, whether the decoder starts its threads or keeps a pool,
+/// and as the thread count changes from one decode to the next.
+#[test]
+fn threads_decode_as_the_callers_thread_does() {
+    let (w, h) = (300u32, 200u32);
+    let px = gradient(w, h, false);
+    let enc = Enc::new();
+    let mut buf = buffer();
+    // SAFETY: valid encoder, source and buffer.
+    let s = unsafe { pnj2k_encode(enc.0, &source(&px, w, h, 3), null(), &mut buf) };
+    assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+    let bytes = contents(&buf);
+    let dec = Dec::new();
+    let decode = |threads: u32, reduce: u32| {
+        let mut p = params();
+        (p.threads, p.reduce) = (threads, reduce);
+        let mut out = vec![0u8; (w * h * 3) as usize];
+        let mut img = image(&mut out);
+        // SAFETY: valid decoder, data, params and image.
+        let s = unsafe { pnj2k_decode(dec.0, bytes.as_ptr(), bytes.len(), &p, &mut img) };
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        let mut planes = null_mut();
+        // SAFETY: valid decoder, data, params and out pointer.
+        let s = unsafe { pnj2k_decode_planes(dec.0, bytes.as_ptr(), bytes.len(), &p, &mut planes) };
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        // SAFETY: planes from the decode, freed once.
+        let first = unsafe {
+            let mut plane = plane();
+            pnj2k_planes_get(planes, 0, &mut plane);
+            let n = plane.width as usize * plane.height as usize;
+            let samples = std::slice::from_raw_parts(plane.samples.cast::<i32>(), n).to_vec();
+            pnj2k_planes_free(planes);
+            samples
+        };
+        (out, first)
+    };
+    for reduce in [0, 1, 3] {
+        let alone = decode(0, reduce);
+        for threads in [4, 2, 4, 1, 3] {
+            assert!(
+                decode(threads, reduce) == alone,
+                "{threads} threads, reduce {reduce}"
+            );
+        }
+    }
 }
 
 #[test]
