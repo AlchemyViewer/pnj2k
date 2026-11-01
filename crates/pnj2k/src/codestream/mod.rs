@@ -307,6 +307,36 @@ impl Codestream {
         crate::decoder::reach(self, data)
     }
 
+    /// The pixel format, width and height that
+    /// [`Decoder::decode`](crate::Decoder::decode) gives for `req`, worked
+    /// out from the headers without decoding: the size of buffer
+    /// [`Decoder::decode_into`](crate::Decoder::decode_into) needs.
+    ///
+    /// ```
+    /// # let bytes = pnj2k::doc_sample();
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+    /// let req = pnj2k::DecodeRequest::new().reduce(1);
+    /// let (format, width, height) = cs.decoded_shape(&req)?;
+    /// assert_eq!((format, width, height), (pnj2k::PixelFormat::Gray8, 4, 4));
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The [`Error::InvalidRequest`] and [`Error::Invalid`] a decode of
+    /// `req` fails with before it decodes anything: components that are not
+    /// in the image, a format whose channels differ from them, channels of
+    /// different sizes, more than four with no format, more levels
+    /// discarded than a codestream can have. A decode can still fail where
+    /// a tile-component has fewer levels than `req` discards, which no more
+    /// than [`min_levels`](Self::min_levels) does.
+    pub fn decoded_shape(
+        &self,
+        req: &crate::DecodeRequest<'_>,
+    ) -> Result<(crate::PixelFormat, u32, u32), Error> {
+        crate::decoder::decoded_shape(self, req)
+    }
+
     /// The packets [`extend`](Self::extend) read, where they were read from
     /// exactly `data`.
     pub(crate) fn packets_for(&self, data: &[u8]) -> Option<&Packets> {

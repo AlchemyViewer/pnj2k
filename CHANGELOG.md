@@ -13,4 +13,6 @@ Notable changes to the pnj2k crates. The format follows
   16-bit pixels or one plane a component, at any reduced resolution, from
   whole files or prefixes of them, in lenient and strict modes, within
   `Limits`.
+- `Codestream::decoded_shape`: the pixel format and size a decode gives,
+  from the headers alone.
 - `pnj2k_abi_version` and `PNJ2K_ABI_VERSION` in the C API.

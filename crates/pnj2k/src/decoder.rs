@@ -323,7 +323,7 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
     ) -> Result<Image, Error> {
-        if let Some((format, w, h)) = self.fused_shape(cs, req)? {
+        if let Some((format, w, h)) = fused_shape(cs, req)? {
             let len = w as usize * h as usize * format.channels();
             let mut pixels = vec![0; len];
             let stride = w as usize * format.channels();
@@ -340,7 +340,7 @@ impl Decoder {
         let mut out = self.run_planes(cs, data, req)?;
         out.planes = image_channels(cs, req, std::mem::take(&mut out.planes))?;
         let format = choose_format(&out.planes, req)?;
-        let (w, h) = same_size(&out.planes)?;
+        let (w, h) = same_size(out.planes.iter().map(|p| (p.width, p.height)))?;
         let len = w as usize * h as usize * format.channels();
         let mut pixels = if format.bits() == 8 {
             Pixels::U8(vec![0; len])
@@ -378,7 +378,7 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         mut out: ImageMut<'_>,
     ) -> Result<Decoded, Error> {
-        if let Some((format, w, h)) = self.fused_shape(cs, req)? {
+        if let Some((format, w, h)) = fused_shape(cs, req)? {
             if (w, h) != (out.width, out.height) {
                 return Err(Error::InvalidRequest(
                     "the buffer's size differs from the image's",
@@ -411,7 +411,7 @@ impl Decoder {
         let mut run = self.run_planes(cs, data, req)?;
         run.planes = image_channels(cs, req, std::mem::take(&mut run.planes))?;
         let format = choose_format(&run.planes, req)?;
-        let (w, h) = same_size(&run.planes)?;
+        let (w, h) = same_size(run.planes.iter().map(|p| (p.width, p.height)))?;
         if (w, h) != (out.width, out.height) {
             return Err(Error::InvalidRequest(
                 "the buffer's size differs from the image's",
@@ -438,64 +438,6 @@ impl Decoder {
         req: &DecodeRequest<'_>,
     ) -> Result<Planes, Error> {
         self.run_planes(cs, data, req)
-    }
-
-    /// The format and size of a decode whose lines can go straight into
-    /// 8-bit pixels, or `None` where it needs planes first.
-    fn fused_shape(
-        &self,
-        cs: &Codestream,
-        req: &DecodeRequest<'_>,
-    ) -> Result<Option<(PixelFormat, u32, u32)>, Error> {
-        if let Some(h) = cs.jp2_header()
-            && req.components.is_none()
-            && (h.palette.is_some() || !h.channels.is_empty())
-        {
-            return Ok(None);
-        }
-        let siz = &cs.siz;
-        let n = siz.components.len();
-        let comps = req.components.clone().unwrap_or(0..n as u16);
-        let count = comps.len();
-        if comps.is_empty() || usize::from(comps.end) > n || count > MAX_CHANNELS {
-            return Ok(None);
-        }
-        let format = match req.format {
-            Some(f) if f.bits() == 8 && f.channels() == count => f,
-            Some(_) => return Ok(None),
-            None => match PixelFormat::from_channels(count, 8) {
-                Some(f) => f,
-                None => return Ok(None),
-            },
-        };
-        // The colour transform's components are decoded too.
-        let mct = cs.main_params.mct
-            || cs
-                .tiles
-                .iter()
-                .flatten()
-                .any(|t| t.own.as_ref().is_some_and(|p| p.mct));
-        let (first, last) = if mct && n >= 3 && comps.start < 3 {
-            (0, usize::from(comps.end).max(3))
-        } else {
-            (usize::from(comps.start), usize::from(comps.end))
-        };
-        let plain = |c: usize| {
-            let k = siz.components[c];
-            k.precision == 8 && !k.signed && k.dx == 1 && k.dy == 1
-        };
-        if !(first..last).all(plain) {
-            return Ok(None);
-        }
-        if req.reduce > 32 {
-            return Err(Error::InvalidRequest(
-                "more levels discarded than a codestream can have",
-            ));
-        }
-        let e = 1u64 << req.reduce;
-        let w = ceil_div(siz.x1, e) - ceil_div(siz.x0, e);
-        let h = ceil_div(siz.y1, e) - ceil_div(siz.y0, e);
-        Ok(Some((format, w, h)))
     }
 
     fn start(
@@ -1553,28 +1495,154 @@ fn image_channels(
     }
 }
 
+/// The format and size of a decode whose lines can go straight into
+/// 8-bit pixels, or `None` where it needs planes first.
+fn fused_shape(
+    cs: &Codestream,
+    req: &DecodeRequest<'_>,
+) -> Result<Option<(PixelFormat, u32, u32)>, Error> {
+    if let Some(h) = cs.jp2_header()
+        && req.components.is_none()
+        && (h.palette.is_some() || !h.channels.is_empty())
+    {
+        return Ok(None);
+    }
+    let siz = &cs.siz;
+    let n = siz.components.len();
+    let comps = req.components.clone().unwrap_or(0..n as u16);
+    let count = comps.len();
+    if comps.is_empty() || usize::from(comps.end) > n || count > MAX_CHANNELS {
+        return Ok(None);
+    }
+    let format = match req.format {
+        Some(f) if f.bits() == 8 && f.channels() == count => f,
+        Some(_) => return Ok(None),
+        None => match PixelFormat::from_channels(count, 8) {
+            Some(f) => f,
+            None => return Ok(None),
+        },
+    };
+    // The colour transform's components are decoded too.
+    let mct = cs.main_params.mct
+        || cs
+            .tiles
+            .iter()
+            .flatten()
+            .any(|t| t.own.as_ref().is_some_and(|p| p.mct));
+    let (first, last) = if mct && n >= 3 && comps.start < 3 {
+        (0, usize::from(comps.end).max(3))
+    } else {
+        (usize::from(comps.start), usize::from(comps.end))
+    };
+    let plain = |c: usize| {
+        let k = siz.components[c];
+        k.precision == 8 && !k.signed && k.dx == 1 && k.dy == 1
+    };
+    if !(first..last).all(plain) {
+        return Ok(None);
+    }
+    if req.reduce > 32 {
+        return Err(Error::InvalidRequest(
+            "more levels discarded than a codestream can have",
+        ));
+    }
+    let e = 1u64 << req.reduce;
+    let w = ceil_div(siz.x1, e) - ceil_div(siz.x0, e);
+    let h = ceil_div(siz.y1, e) - ceil_div(siz.y0, e);
+    Ok(Some((format, w, h)))
+}
+
+/// The pixel format, width and height of a decode of `req` into pixels,
+/// worked out from the headers: what [`Decoder::decode`] gives and what
+/// [`Decoder::decode_into`] needs, where the decode succeeds.
+pub(crate) fn decoded_shape(
+    cs: &Codestream,
+    req: &DecodeRequest<'_>,
+) -> Result<(PixelFormat, u32, u32), Error> {
+    let siz = &cs.siz;
+    let n = siz.components.len();
+    let comps = req.components.clone().unwrap_or(0..n as u16);
+    if comps.is_empty() || usize::from(comps.end) > n {
+        return Err(Error::InvalidRequest(
+            "the components asked for are not in the image",
+        ));
+    }
+    if req.reduce > 32 {
+        return Err(Error::InvalidRequest(
+            "more levels discarded than a codestream can have",
+        ));
+    }
+    if let Some(shape) = fused_shape(cs, req)? {
+        return Ok(shape);
+    }
+    // The planes a decode makes, as width, height and precision, then the
+    // channels a JP2 file's component mapping makes of them.
+    let mut planes: Vec<(u32, u32, u8)> = comps
+        .map(|c| {
+            let comp = siz.components[usize::from(c)];
+            let dx = u64::from(comp.dx) << req.reduce;
+            let dy = u64::from(comp.dy) << req.reduce;
+            (
+                ceil_div(siz.x1, dx) - ceil_div(siz.x0, dx),
+                ceil_div(siz.y1, dy) - ceil_div(siz.y0, dy),
+                comp.precision,
+            )
+        })
+        .collect();
+    if let Some(h) = cs.jp2_header()
+        && req.components.is_none()
+        && let Some(palette) = &h.palette
+        && !h.mapping.is_empty()
+    {
+        let bad = |what| Error::Invalid { what, offset: 0 };
+        planes = h
+            .mapping
+            .iter()
+            .map(|m| {
+                let &(w, h, precision) = planes
+                    .get(usize::from(m.component))
+                    .ok_or(bad("JP2 component mapping"))?;
+                match m.palette_column {
+                    None => Ok((w, h, precision)),
+                    Some(column) => palette
+                        .columns
+                        .get(usize::from(column))
+                        .map(|&(p, _)| (w, h, p))
+                        .ok_or(bad("JP2 palette column")),
+                }
+            })
+            .collect::<Result<_, _>>()?;
+    }
+    let format = format_for(planes.len(), planes.iter().any(|p| p.2 > 8), req)?;
+    let (w, h) = same_size(planes.iter().map(|p| (p.0, p.1)))?;
+    Ok((format, w, h))
+}
+
 fn choose_format(planes: &[Plane], req: &DecodeRequest<'_>) -> Result<PixelFormat, Error> {
+    format_for(planes.len(), planes.iter().any(|p| p.precision > 8), req)
+}
+
+/// The pixel format for `count` channels, 16 bits deep where `deep`, unless
+/// the request names one.
+fn format_for(count: usize, deep: bool, req: &DecodeRequest<'_>) -> Result<PixelFormat, Error> {
     if let Some(f) = req.format {
-        if f.channels() != planes.len() {
+        if f.channels() != count {
             return Err(Error::InvalidRequest(
                 "the format's channels differ from the components asked for",
             ));
         }
         return Ok(f);
     }
-    let bits = if planes.iter().any(|p| p.precision > 8) {
-        16
-    } else {
-        8
-    };
-    PixelFormat::from_channels(planes.len(), bits).ok_or(Error::InvalidRequest(
+    let bits = if deep { 16 } else { 8 };
+    PixelFormat::from_channels(count, bits).ok_or(Error::InvalidRequest(
         "more than four components need a format or decode_planes",
     ))
 }
 
-fn same_size(planes: &[Plane]) -> Result<(u32, u32), Error> {
-    let first = (planes[0].width, planes[0].height);
-    if planes.iter().any(|p| (p.width, p.height) != first) {
+/// The size every channel shares, given each one's.
+fn same_size(mut sizes: impl Iterator<Item = (u32, u32)>) -> Result<(u32, u32), Error> {
+    let first = sizes.next().unwrap_or_default();
+    if sizes.any(|s| s != first) {
         return Err(Error::InvalidRequest(
             "components of different sizes need decode_planes",
         ));

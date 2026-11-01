@@ -307,6 +307,67 @@ fn profile_0_and_1_streams_decode_in_strict_mode() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Every codestream and JP2 file in the conformance directory, at every
+/// discard and for several component ranges and formats: where a decode
+/// gives pixels, `decoded_shape` gives their format and size, and where
+/// `decoded_shape` refuses the request, so does the decode.
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
+fn decoded_shape_is_the_shape_decodes_give() {
+    use pnj2k::PixelFormat;
+
+    let dir = data_dir().join("input").join("conformance");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| [".j2k", ".j2c", ".jp2"].iter().any(|ext| n.ends_with(ext)))
+        .collect();
+    names.sort();
+    assert!(names.len() > 50, "{} files", names.len());
+    let mut decoder = Decoder::new();
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for name in &names {
+        let data = fs::read(dir.join(name)).unwrap();
+        let Ok(cs) = Codestream::parse(&data, Mode::Lenient) else {
+            continue;
+        };
+        let n = cs.components().len() as u16;
+        let mut requests = vec![DecodeRequest::new(), DecodeRequest::new().components(0..1)];
+        if n > 1 {
+            requests.push(DecodeRequest::new().components(1..n));
+            requests.push(DecodeRequest::new().format(PixelFormat::Rgba8));
+            requests.push(
+                DecodeRequest::new()
+                    .components(0..1)
+                    .format(PixelFormat::Gray16),
+            );
+        }
+        for reduce in 0..=cs.min_levels() + 1 {
+            for req in &requests {
+                let req = req.clone().reduce(reduce);
+                let shape = cs.decoded_shape(&req);
+                let decoded = decoder.decode(&cs, &data, &req);
+                match (shape, decoded) {
+                    (Ok(shape), Ok(image)) => {
+                        compared += 1;
+                        let got = (image.format(), image.width(), image.height());
+                        if shape != got {
+                            failures.push(format!("{name} {req:?}: {shape:?}, decode {got:?}"));
+                        }
+                    }
+                    (Err(e), Ok(_)) => failures.push(format!("{name} {req:?}: refused: {e}")),
+                    // A decode may also fail where a tile-component has
+                    // fewer levels than the request discards.
+                    (Ok(_) | Err(_), Err(_)) => {}
+                }
+            }
+        }
+    }
+    assert!(compared > 500, "{compared} decodes compared");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn pgx_headers_take_either_byte_order_and_sign() {
     let dir = std::env::temp_dir().join(format!("pnj2k-pgx-{}", std::process::id()));
