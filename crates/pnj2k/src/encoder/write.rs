@@ -2,6 +2,7 @@
 //! tile-part header, and the packet length segments.
 
 use super::Coded;
+use crate::Error;
 
 /// What the main header says beyond the coded blocks.
 #[derive(Clone, Copy, Debug)]
@@ -92,11 +93,21 @@ fn plt_bytes(len: u32) -> usize {
 }
 
 /// SOT for one tile-part of `body` bytes of packets, PLT where given, and
-/// SOD.
-pub(crate) fn tile_header(out: &mut Vec<u8>, plt: Option<&[u32]>, body: usize) {
-    let psot = tile_header_len(plt) + body;
+/// SOD; or, writing nothing, an error where the tile-part is longer than
+/// SOT's length (Psot) can say.
+pub(crate) fn tile_header(
+    out: &mut Vec<u8>,
+    plt: Option<&[u32]>,
+    body: usize,
+) -> Result<(), Error> {
+    let psot = tile_header_len(plt)
+        .checked_add(body)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(Error::InvalidRequest(
+            "coded data longer than a tile-part holds",
+        ))?;
     out.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
-    out.extend_from_slice(&(psot as u32).to_be_bytes());
+    out.extend_from_slice(&psot.to_be_bytes());
     out.extend_from_slice(&[0, 1]);
     if let Some(lens) = plt {
         let mut seg = Vec::new();
@@ -121,4 +132,30 @@ pub(crate) fn tile_header(out: &mut Vec<u8>, plt: Option<&[u32]>, body: usize) {
         flush(&mut seg, out, &mut index);
     }
     out.extend_from_slice(&[0xFF, 0x93]);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psot_is_the_tile_parts_length_or_the_write_is_refused() {
+        let psot = |out: &[u8]| u32::from_be_bytes([out[6], out[7], out[8], out[9]]);
+        for body in [0usize, (1 << 32) - 16, (1 << 32) - 15] {
+            let mut out = Vec::new();
+            tile_header(&mut out, None, body).unwrap();
+            assert_eq!(u64::from(psot(&out)), 14 + body as u64, "{body}");
+        }
+        for body in [(1usize << 32) - 14, 1 << 33, usize::MAX] {
+            let mut out = Vec::new();
+            assert!(tile_header(&mut out, None, body).is_err(), "{body}");
+            assert!(out.is_empty());
+        }
+        // Packet lengths count against it too.
+        let lens = [1u32; 100];
+        let most = (1usize << 32) - 1 - tile_header_len(Some(&lens));
+        assert!(tile_header(&mut Vec::new(), Some(&lens), most).is_ok());
+        assert!(tile_header(&mut Vec::new(), Some(&lens), most + 1).is_err());
+    }
 }

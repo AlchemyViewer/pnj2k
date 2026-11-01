@@ -73,7 +73,7 @@ pub(crate) struct Band {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Block {
     pub(crate) planes: u8,
-    pub(crate) data: u32,
+    pub(crate) data: usize,
     /// Its first point in [`Coded::hull`], and how many it has.
     pub(crate) hull: u32,
     pub(crate) points: u8,
@@ -211,8 +211,9 @@ impl Encoder {
     /// short for its rows or a stride whose rows no buffer can hold; for a
     /// size to resize to of no samples or more
     /// than 32,768 a side; for a rate that is not finite and positive, or a
-    /// quality cap that is negative or not finite; or for a comment longer
-    /// than 65,531 bytes.
+    /// quality cap that is negative or not finite; for a comment longer
+    /// than 65,531 bytes; or for coded data longer than one tile-part can
+    /// hold, 4 GiB.
     pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_into(image, &mut out)?;
@@ -258,7 +259,7 @@ impl Encoder {
         let mut best: Option<(Vec<u8>, Report)> = None;
         for &mct in tries {
             let mut bytes = Vec::new();
-            self.encode_once(img, params, mct, &mut bytes);
+            self.encode_once(img, params, mct, &mut bytes)?;
             if best.as_ref().is_none_or(|(b, _)| bytes.len() < b.len()) {
                 best = Some((bytes, self.report.clone()));
             }
@@ -275,7 +276,7 @@ impl Encoder {
         params: &EncodeParams,
         mct: bool,
         out: &mut Vec<u8>,
-    ) {
+    ) -> Result<(), Error> {
         let (w, h) = (img.width as usize, img.height as usize);
         let comps = usize::from(img.channels);
         let irreversible = !params.reversible;
@@ -314,7 +315,9 @@ impl Encoder {
             mct,
             comment: params.comment.as_deref(),
         };
-        let done = self.alloc.run(&self.coded, &targets, params, &header, out);
+        let done = self
+            .alloc
+            .run(&self.coded, &targets, params, &header, out)?;
         self.report = Report {
             targets: targets.iter().map(|t| t.map(u64::from)).collect(),
             ends: done.ends,
@@ -324,6 +327,7 @@ impl Encoder {
             plt_bytes: done.plt_bytes,
             header_bytes: done.header_bytes,
         };
+        Ok(())
     }
 
     /// Level shifts the prepared samples into one plane a component, the
@@ -565,7 +569,7 @@ impl Encoder {
                     );
                     self.coded.blocks[index] = Block {
                         planes: planes as u8,
-                        data: data as u32,
+                        data,
                         hull,
                         points: (self.coded.hull.len() as u32 - hull) as u8,
                     };

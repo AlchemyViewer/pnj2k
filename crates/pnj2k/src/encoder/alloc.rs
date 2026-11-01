@@ -15,6 +15,7 @@ use super::packets::{BitWriter, TagTree, UNKNOWN, bit_len};
 use super::params::EncodeParams;
 use super::write::{self, Header};
 use super::{Coded, log_slope};
+use crate::Error;
 
 /// What the packets have told the decoder so far about one code-block.
 #[derive(Clone, Copy, Debug)]
@@ -91,7 +92,7 @@ impl Allocator {
         params: &EncodeParams,
         header: &Header<'_>,
         out: &mut Vec<u8>,
-    ) -> Done {
+    ) -> Result<Done, Error> {
         let layers = targets.len() as u16;
         out.clear();
         write::main_header(out, header, coded, layers);
@@ -118,7 +119,7 @@ impl Allocator {
             plt_guess = actual;
         }
         let plt = params.plt.then_some(&self.lens[..]);
-        write::tile_header(out, plt, self.packets.len());
+        write::tile_header(out, plt, self.packets.len())?;
         let header_bytes = out.len() as u64;
         // The allocation counted the PLT it guessed; the bytes it saved
         // were left unused.
@@ -133,7 +134,7 @@ impl Allocator {
         }
         done.plt_bytes = plt.map_or(0, |l| write::plt_len(l) as u64);
         done.header_bytes = header_bytes;
-        done
+        Ok(done)
     }
 
     /// Chooses every layer's threshold, leaving the packets in
@@ -397,7 +398,7 @@ impl Allocator {
                         len,
                         lblock: lblock as u8,
                     };
-                    let data = coded.blocks[i].data as usize;
+                    let data = coded.blocks[i].data;
                     spans.push((data + sent.len as usize, data + len as usize));
                     body += bytes as usize;
                 }
