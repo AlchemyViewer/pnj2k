@@ -91,6 +91,7 @@ pub struct EncodeParams {
     pub(crate) quality_cap: Option<f64>,
     pub(crate) chroma_weights: Option<[f64; 5]>,
     pub(crate) skip_passes: bool,
+    pub(crate) bypass: bool,
 }
 
 impl Default for EncodeParams {
@@ -115,6 +116,7 @@ impl EncodeParams {
             quality_cap: Some(DEFAULT_QUALITY_CAP),
             chroma_weights: None,
             skip_passes: true,
+            bypass: false,
         }
     }
 
@@ -283,6 +285,19 @@ impl EncodeParams {
     #[must_use]
     pub fn pass_skipping(mut self, on: bool) -> Self {
         self.skip_passes = on;
+        self
+    }
+
+    /// Whether code-blocks are coded with selective arithmetic coding
+    /// bypass, their significance propagation and refinement passes from
+    /// the tenth on raw bits, for measuring what it costs and saves; off by
+    /// default. Outside semantic versioning, behind the `unstable-measure`
+    /// feature.
+    #[cfg(feature = "unstable-measure")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
+    #[must_use]
+    pub fn bypass(mut self, on: bool) -> Self {
+        self.bypass = on;
         self
     }
 }

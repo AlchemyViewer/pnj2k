@@ -1,11 +1,13 @@
-//! The MQ arithmetic encoder (T.800 Annex C.2), and the least number of
-//! bytes a decoder needs to decode each coding pass (Taubman and
-//! Marcellin, section 12.3.2).
+//! The MQ arithmetic encoder (T.800 Annex C.2), the raw bits of selective
+//! arithmetic coding bypass (D.6), and the least number of bytes a decoder
+//! needs to decode each coding pass (Taubman and Marcellin, section
+//! 12.3.2).
 //!
-//! A code-block's passes are one codeword. The encoder keeps its registers
-//! at the end of every pass; once the codeword is flushed, each pass gets
-//! the shortest prefix that a decoder, which reads 1 bits past the end of
-//! what it is given, decodes that pass from correctly.
+//! A code-block's passes are one codeword, or under bypass one per
+//! codeword segment. The encoder keeps its registers at the end of every
+//! pass; once the codeword is flushed, each pass gets the shortest prefix
+//! that a decoder, which reads 1 bits past the end of what it is given,
+//! decodes that pass from correctly.
 
 use crate::tier1::fast::{QE, TABLE};
 
@@ -166,6 +168,73 @@ impl MqEncoder {
     }
 }
 
+/// Raw bits (selective arithmetic coding bypass, D.6), written into a
+/// caller's buffer most significant first: a byte after 0xFF holds 7 bits
+/// under a stuffed 0, so that no two bytes make a marker.
+#[derive(Debug)]
+pub(crate) struct RawEncoder {
+    c: u32,
+    /// Bits the byte in hand still takes, and the bits it takes in all.
+    ct: u32,
+    cap: u32,
+    /// Where this segment starts in `out`.
+    base: usize,
+}
+
+impl RawEncoder {
+    /// Starts a segment at the end of `out`.
+    pub(crate) fn new(out: &[u8]) -> Self {
+        Self {
+            c: 0,
+            ct: 8,
+            cap: 8,
+            base: out.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn put(&mut self, out: &mut Vec<u8>, bit: u32) {
+        self.c = self.c << 1 | bit;
+        self.ct -= 1;
+        if self.ct == 0 {
+            out.push(self.c as u8);
+            self.cap = if self.c == 0xFF { 7 } else { 8 };
+            self.ct = self.cap;
+            self.c = 0;
+        }
+    }
+
+    /// The bytes of the segment that hold every bit so far: those output,
+    /// and the byte in hand where it holds a bit.
+    pub(crate) fn mark(&self, out: &[u8]) -> u32 {
+        (out.len() - self.base) as u32 + u32::from(self.ct < self.cap)
+    }
+
+    /// Ends the segment, the byte in hand padded with zero bits.
+    pub(crate) fn flush(self, out: &mut Vec<u8>) {
+        if self.ct < self.cap {
+            out.push((self.c << self.ct) as u8);
+        }
+    }
+}
+
+/// The bytes of a flushed raw segment that a decoder needs to decode each
+/// pass, for passes that ended at `marks`, written into `lens`: each mark,
+/// less the 0xFF bytes it ends with, whose 1 bits are what a decoder reads
+/// past the end of what it is given anyway.
+pub(crate) fn raw_lengths(segment: &[u8], marks: &[u32], lens: &mut Vec<u32>) {
+    lens.clear();
+    let mut prev = 0;
+    for &mark in marks {
+        let mut len = mark;
+        while len > prev && segment[len as usize - 1] == 0xFF {
+            len -= 1;
+        }
+        lens.push(len);
+        prev = len;
+    }
+}
+
 /// The bytes of a flushed codeword that a decoder needs to decode each
 /// pass, for passes whose registers were `snaps`, written into `lens`.
 ///
@@ -321,6 +390,40 @@ mod tests {
             if let Some(&last) = lens.last() {
                 let last = last as usize;
                 prop_assert!(last == 0 || cw[last - 1] != 0xFF);
+            }
+        }
+
+        /// Raw bits, mostly 1 so that bytes of 0xFF and the stuffed bit
+        /// after them are common, read back from the bytes found for each
+        /// run of them, none of which ends with 0xFF.
+        #[test]
+        fn raw_bits_decode_from_their_lengths(
+            bits in proptest::collection::vec(proptest::bool::weighted(0.9), 0..2000),
+            run in 1usize..100,
+        ) {
+            use crate::tier1::mq::Raw;
+            let mut out = Vec::new();
+            let mut enc = RawEncoder::new(&out);
+            let (mut marks, mut ends) = (Vec::new(), Vec::new());
+            for (i, &b) in bits.iter().enumerate() {
+                enc.put(&mut out, u32::from(b));
+                if (i + 1) % run == 0 || i + 1 == bits.len() {
+                    marks.push(enc.mark(&out));
+                    ends.push(i + 1);
+                }
+            }
+            enc.flush(&mut out);
+            let mut lens = Vec::new();
+            raw_lengths(&out, &marks, &mut lens);
+            for (k, (&len, &end)) in lens.iter().zip(&ends).enumerate() {
+                let len = len as usize;
+                prop_assert!(len == 0 || out[len - 1] != 0xFF, "run {} ends with 0xFF", k);
+                let mut data = out[..len].to_vec();
+                data.extend_from_slice(&[0xFF, 0xFF]);
+                let mut raw = Raw::new(&data);
+                for (i, &b) in bits[..end].iter().enumerate() {
+                    prop_assert_eq!(raw.bit(), u32::from(b), "run {} bit {}", k, i);
+                }
             }
         }
 

@@ -3,6 +3,7 @@
 
 use super::Coded;
 use crate::Error;
+use crate::codestream::block_style;
 
 /// What the main header says beyond the coded blocks.
 #[derive(Clone, Copy, Debug)]
@@ -21,8 +22,8 @@ fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
 }
 
 /// SOC, SIZ, COD, QCD and COM: one tile the image's size, 8-bit unsigned
-/// components, LRCP, 64x64 code-blocks with no style flags, default
-/// precincts.
+/// components, LRCP, 64x64 code-blocks with no style flags but bypass where
+/// the blocks were coded with it, default precincts.
 pub(crate) fn main_header(out: &mut Vec<u8>, h: &Header<'_>, coded: &Coded, layers: u16) {
     out.extend_from_slice(&[0xFF, 0x4F]);
     let mut siz = Vec::with_capacity(38 + 3 * usize::from(coded.comps));
@@ -45,7 +46,7 @@ pub(crate) fn main_header(out: &mut Vec<u8>, h: &Header<'_>, coded: &Coded, laye
         coded.levels,
         xcb,
         xcb,
-        0,
+        if coded.bypass { block_style::BYPASS } else { 0 },
         u8::from(h.reversible),
     ];
     marker(out, 0xFF52, &cod);

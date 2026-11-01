@@ -260,10 +260,16 @@ to an eighth of the raw image (and one more with no limit when lossless).
   same context words and tables. The MQ encoder keeps its registers at the
   end of every pass; once the codeword is flushed, each pass gets the least
   number of bytes that, with the 1 bits a decoder reads past them, decode
-  it correctly. Each pass also gives the squared error it removes, exactly
-  for the midpoint reconstruction decoders use: linear in each
-  coefficient's fraction below the coded plane, so a pass sums fractions
-  and counts decisions. A block's hull keeps the points whose slopes fall
+  it correctly. Under selective arithmetic coding bypass, which
+  `unstable-measure` turns on for measuring and the upload profile leaves
+  off, the passes are codeword segments instead (D.6): the first ten one
+  MQ codeword, then each plane's significance propagation and refinement
+  passes raw bits and its cleanup an MQ codeword of its own, each segment
+  terminated and cut to the bytes its last pass needs, so that a packet
+  gives a length for each segment a contribution reaches into. Each pass
+  also gives the squared error it removes, exactly for the midpoint
+  reconstruction decoders use: linear in each coefficient's fraction below
+  the coded plane, so a pass sums fractions and counts decisions. A block's hull keeps the points whose slopes fall
   strictly, as 16-bit logs; a lossless block's last pass is always a point,
   extended over the passes after it that add no bytes.
 - **Passes no layer can take** are not coded. The coarse resolutions of

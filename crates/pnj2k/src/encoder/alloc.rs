@@ -16,6 +16,8 @@ use super::params::EncodeParams;
 use super::write::{self, Header};
 use super::{Coded, log_slope};
 use crate::Error;
+use crate::codestream::block_style;
+use crate::tier2::segment_end;
 
 /// What the packets have told the decoder so far about one code-block.
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +74,9 @@ pub(crate) struct Allocator {
     lens: Vec<u32>,
     /// The codeword bytes a packet's body takes from each block it holds.
     spans: Vec<(usize, usize)>,
+    /// Under bypass, the passes and bytes of each codeword segment a
+    /// block's contribution reaches into.
+    pieces: Vec<(u32, u32)>,
     /// The hull points each block takes whatever the threshold: those the
     /// fill after each layer's search added.
     forced: Vec<u8>,
@@ -332,6 +337,7 @@ impl Allocator {
         let (first, bands) = coded.res(c, r);
         let bits = &mut self.bits;
         let spans = &mut self.spans;
+        let pieces = &mut self.pieces;
         bits.clear();
         spans.clear();
         // What each block takes, and whether any takes anything.
@@ -384,15 +390,38 @@ impl Allocator {
                     let new = u32::from(new);
                     bits.passes(new);
                     let bytes = len - sent.len;
-                    let log = 31 - new.leading_zeros();
+                    // The contribution's codeword segments: under bypass
+                    // each it reaches into has a length of its own
+                    // (B.10.7.2), else it has one.
+                    pieces.clear();
+                    if coded.bypass {
+                        let lens = &coded.lens[coded.blocks[i].lens as usize..];
+                        let (mut done, mut at) = (u32::from(sent.passes), sent.len);
+                        while done < u32::from(passes) {
+                            let end = segment_end(block_style::BYPASS, done);
+                            let take = (u32::from(passes) - done).min(end - done);
+                            done += take;
+                            let to = lens[done as usize - 1];
+                            pieces.push((take, to - at));
+                            at = to;
+                        }
+                        debug_assert_eq!(at, len);
+                    } else {
+                        pieces.push((new, bytes));
+                    }
+                    let log = |take: u32| 31 - take.leading_zeros();
                     let mut lblock = u32::from(sent.lblock);
-                    let need = bit_len(bytes);
-                    while lblock + log < need {
+                    while pieces
+                        .iter()
+                        .any(|&(take, b)| lblock + log(take) < bit_len(b))
+                    {
                         bits.put(1);
                         lblock += 1;
                     }
                     bits.put(0);
-                    bits.bits(bytes, lblock + log);
+                    for &(take, b) in pieces.iter() {
+                        bits.bits(b, lblock + log(take));
+                    }
                     st.sent[i] = Sent {
                         passes,
                         len,

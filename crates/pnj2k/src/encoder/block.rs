@@ -2,6 +2,13 @@
 //! coded as passes of one MQ codeword, with each pass's length and the
 //! distortion it removes.
 //!
+//! Under selective arithmetic coding bypass (D.6) the passes are codeword
+//! segments instead: the first ten one MQ codeword, then each plane's
+//! significance propagation and refinement passes raw bits and its cleanup
+//! an MQ codeword of its own, the contexts carrying on from one to the
+//! next. Each segment is terminated, and keeps only the bytes its last
+//! pass needs.
+//!
 //! The coder is the decoder's specialised one run forwards
 //! ([`crate::tier1::fast`]): one context word per column of a stripe, the
 //! same tables, padding instead of edge tests, and each stripe's columns
@@ -23,12 +30,14 @@
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, dispatch, mask32x16, u32x16};
 
-use super::mq::{MqEncoder, Snapshot};
+use super::mq::{self, MqEncoder, RawEncoder, Snapshot};
+use crate::codestream::block_style;
 use crate::tier1::fast::refined;
 use crate::tier1::fast::{
     INITIAL, NEIGHBOURS, SC, SIG_ANY, VISITED_ALL, ZC, cleans, propagates, refines, sig, visited,
 };
 use crate::tier1::{CTX_RUN, CTX_SIGN, CTX_UNIFORM};
+use crate::tier2::segment_end;
 use crate::tile::Orient;
 
 /// The sign bit of a quantised coefficient.
@@ -37,11 +46,12 @@ pub(crate) const NEG: u32 = 1 << 31;
 /// The largest code-block side the coder takes.
 pub(crate) const MAX_BLOCK_SIDE: usize = 64;
 
-/// One coded pass: the encoder's registers at its end, and the squared
-/// error it removes, in units of the step's square.
+/// One coded pass: the bytes from the block's start that a decoder needs
+/// to decode every pass up to it, and the squared error it removes, in
+/// units of the step's square.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PassOut {
-    pub(crate) snap: Snapshot,
+    pub(crate) len: u32,
     pub(crate) gain: f64,
 }
 
@@ -69,17 +79,23 @@ pub(crate) struct Job<'a> {
     pub(crate) stop: f64,
     /// The weight of a unit squared error in the band, for `stop`.
     pub(crate) weight: f64,
+    /// Whether to code with selective arithmetic coding bypass.
+    pub(crate) bypass: bool,
 }
 
 /// A code-block coder, holding its buffers between blocks.
 #[derive(Debug, Default)]
 pub(crate) struct Coder {
     words: Vec<u32>,
+    snaps: Vec<Snapshot>,
+    marks: Vec<u32>,
+    lens: Vec<u32>,
 }
 
 impl Coder {
     /// Codes `job` onto the end of `out`, one [`PassOut`] per pass onto
-    /// `passes`, at instruction set level `level`.
+    /// `passes`, at instruction set level `level`, leaving only the bytes
+    /// its last pass needs.
     pub(crate) fn code(
         &mut self,
         level: Level,
@@ -113,6 +129,9 @@ impl Coder {
         };
         let mut b = Block {
             words: &mut self.words,
+            snaps: &mut self.snaps,
+            marks: &mut self.marks,
+            lens: &mut self.lens,
             data: &job.data[..w * h],
             w,
             stride,
@@ -185,6 +204,9 @@ fn pass(k: u32, planes: u32) -> (Kind, u32) {
 
 struct Block<'b> {
     words: &'b mut [u32],
+    snaps: &'b mut Vec<Snapshot>,
+    marks: &'b mut Vec<u32>,
+    lens: &'b mut Vec<u32>,
     data: &'b [u32],
     w: usize,
     stride: usize,
@@ -210,37 +232,108 @@ impl Block<'_> {
         passes: &mut Vec<PassOut>,
         job: &Job<'_>,
     ) {
-        let mut mq = MqEncoder::new(out);
         let mut cx = INITIAL;
         let start = out.len();
         // The distortion removed and the bytes output at the last plane's
         // end.
         let (mut plane_gain, mut plane_bytes) = (0.0, 0usize);
         let mut gain = 0.0;
-        for k in 0..job.passes {
-            self.acc = Acc::default();
-            let (kind, plane) = pass(k, job.planes);
-            self.plane = plane;
-            self.shift = plane + self.frac;
-            self.pass(simd, kind, &mut mq, out, &mut cx);
-            let g = self.acc.gain(plane, self.frac, job.reversible);
-            gain += g;
-            passes.push(PassOut {
-                snap: mq.snapshot(out),
-                gain: g,
-            });
-            if matches!(kind, Kind::Cleanup) && job.stop > 0.0 {
-                // A plane done: the bytes it took, as near as the output so
-                // far says, and what it removed.
-                let bytes = out.len() - start;
-                let slope = (gain - plane_gain) * job.weight / (bytes - plane_bytes).max(1) as f64;
-                if k > 0 && slope > 0.0 && slope < job.stop {
-                    break;
+        let raw = |k: u32| job.bypass && k >= 10 && !k.is_multiple_of(3);
+        let style = if job.bypass { block_style::BYPASS } else { 0 };
+        let mut k = 0;
+        let mut stopped = false;
+        while k < job.passes && !stopped {
+            // One codeword segment.
+            let end = segment_end(style, k).min(job.passes);
+            let seg = out.len();
+            let first = passes.len();
+            if raw(k) {
+                let mut bits = RawEncoder::new(out);
+                self.marks.clear();
+                while k < end {
+                    self.acc = Acc::default();
+                    let (kind, plane) = pass(k, job.planes);
+                    self.plane = plane;
+                    self.shift = plane + self.frac;
+                    self.raw_pass(simd, kind, &mut bits, out);
+                    let g = self.acc.gain(plane, self.frac, job.reversible);
+                    gain += g;
+                    passes.push(PassOut { len: 0, gain: g });
+                    self.marks.push(bits.mark(out));
+                    k += 1;
                 }
-                (plane_gain, plane_bytes) = (gain, bytes);
+                bits.flush(out);
+                mq::raw_lengths(&out[seg..], self.marks, self.lens);
+            } else {
+                let mut mq = MqEncoder::new(out);
+                self.snaps.clear();
+                while k < end {
+                    self.acc = Acc::default();
+                    let (kind, plane) = pass(k, job.planes);
+                    self.plane = plane;
+                    self.shift = plane + self.frac;
+                    self.pass(simd, kind, &mut mq, out, &mut cx);
+                    let g = self.acc.gain(plane, self.frac, job.reversible);
+                    gain += g;
+                    passes.push(PassOut { len: 0, gain: g });
+                    self.snaps.push(mq.snapshot(out));
+                    k += 1;
+                    if matches!(kind, Kind::Cleanup) && job.stop > 0.0 {
+                        // A plane done: the bytes it took, as near as the
+                        // output so far says, and what it removed.
+                        let bytes = out.len() - start;
+                        let slope =
+                            (gain - plane_gain) * job.weight / (bytes - plane_bytes).max(1) as f64;
+                        if k > 1 && slope > 0.0 && slope < job.stop {
+                            stopped = true;
+                            break;
+                        }
+                        (plane_gain, plane_bytes) = (gain, bytes);
+                    }
+                }
+                mq.flush(out);
+                mq::pass_lengths(&out[seg..], self.snaps, self.lens);
+            }
+            // The segment keeps only the bytes its last pass needs.
+            out.truncate(seg + self.lens.last().map_or(0, |&l| l as usize));
+            let at = (seg - start) as u32;
+            for (p, &len) in passes[first..].iter_mut().zip(self.lens.iter()) {
+                p.len = at + len;
             }
         }
-        mq.flush(out);
+    }
+
+    /// Codes a significance propagation or refinement pass in raw bits.
+    #[inline(always)]
+    fn raw_pass<S: Simd>(&mut self, simd: S, kind: Kind, bits: &mut RawEncoder, out: &mut Vec<u8>) {
+        let all = u64::MAX >> (64 - self.w);
+        match kind {
+            Kind::Significance => {
+                for s in 0..self.stripes {
+                    let row = (s + 1) * self.stride + 1;
+                    let mut rest = self.columns(simd, row, propagates) & all;
+                    while rest != 0 {
+                        let x = rest.trailing_zeros() as usize;
+                        rest &= rest - 1;
+                        let changed = self.significance_raw(bits, out, s, row + x, x);
+                        rest |= u64::from(changed) << x << 1 & all;
+                    }
+                }
+            }
+            Kind::Refinement => {
+                for s in 0..self.stripes {
+                    let row = (s + 1) * self.stride + 1;
+                    let mut rest = self.columns(simd, row, refines) & all;
+                    while rest != 0 {
+                        let x = rest.trailing_zeros() as usize;
+                        rest &= rest - 1;
+                        self.refinement_raw(bits, out, s, row + x, x);
+                    }
+                }
+            }
+            // A cleanup pass is always arithmetic coded.
+            Kind::Cleanup => debug_assert!(false, "a cleanup pass is never raw"),
+        }
     }
 
     #[inline(always)]
@@ -432,6 +525,94 @@ impl Block<'_> {
         if *f & (sig(R) | visited(R)) == 0 && *f >> (3 * R) & NEIGHBOURS != 0 {
             self.zero_code::<R>(mq, out, cx, f, i, m);
             *f |= visited(R);
+        }
+    }
+
+    #[inline(always)]
+    fn significance_raw(
+        &mut self,
+        bits: &mut RawEncoder,
+        out: &mut Vec<u8>,
+        s: usize,
+        i: usize,
+        x: usize,
+    ) -> bool {
+        let was = self.words[i];
+        let mut f = was;
+        let m = 4 * s * self.w + x;
+        self.significance_raw_row::<0>(bits, out, &mut f, i, m);
+        self.significance_raw_row::<1>(bits, out, &mut f, i, m);
+        self.significance_raw_row::<2>(bits, out, &mut f, i, m);
+        self.significance_raw_row::<3>(bits, out, &mut f, i, m);
+        self.words[i] = f;
+        (f ^ was) & SIG_ANY != 0
+    }
+
+    /// Significance propagation of row `R` in raw bits: its bit, and its
+    /// sign where the bit is set.
+    #[inline(always)]
+    fn significance_raw_row<const R: u32>(
+        &mut self,
+        bits: &mut RawEncoder,
+        out: &mut Vec<u8>,
+        f: &mut u32,
+        i: usize,
+        m: usize,
+    ) {
+        if *f & (sig(R) | visited(R)) == 0 && *f >> (3 * R) & NEIGHBOURS != 0 {
+            let v = self.sample::<R>(m);
+            let bit = v >> self.shift & 1;
+            bits.put(out, bit);
+            if bit != 0 {
+                let neg = v >> 31;
+                bits.put(out, neg);
+                self.acc.sig_n += 1;
+                self.acc.sig_t += self.t(v);
+                self.set_significant::<R>(f, i, neg);
+            }
+            *f |= visited(R);
+        }
+    }
+
+    #[inline(always)]
+    fn refinement_raw(
+        &mut self,
+        bits: &mut RawEncoder,
+        out: &mut Vec<u8>,
+        s: usize,
+        i: usize,
+        x: usize,
+    ) {
+        let mut f = self.words[i];
+        let m = 4 * s * self.w + x;
+        self.refinement_raw_row::<0>(bits, out, &mut f, m);
+        self.refinement_raw_row::<1>(bits, out, &mut f, m);
+        self.refinement_raw_row::<2>(bits, out, &mut f, m);
+        self.refinement_raw_row::<3>(bits, out, &mut f, m);
+        self.words[i] = f;
+    }
+
+    #[inline(always)]
+    fn refinement_raw_row<const R: u32>(
+        &mut self,
+        bits: &mut RawEncoder,
+        out: &mut Vec<u8>,
+        f: &mut u32,
+        m: usize,
+    ) {
+        if *f & (sig(R) | visited(R)) == sig(R) {
+            let v = self.sample::<R>(m);
+            let bit = v >> self.shift & 1;
+            bits.put(out, bit);
+            let t = self.t(v);
+            if bit != 0 {
+                self.acc.one_n += 1;
+                self.acc.one_t += t;
+            } else {
+                self.acc.zero_n += 1;
+                self.acc.zero_t += t;
+            }
+            *f |= refined(R);
         }
     }
 

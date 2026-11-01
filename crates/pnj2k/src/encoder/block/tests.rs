@@ -1,6 +1,7 @@
 use super::*;
-use crate::encoder::mq::pass_lengths;
+use crate::codestream::block_style;
 use crate::tier1::{Block as DecBlock, Decoder};
+use crate::tier2::segment_end;
 use crate::tile::Contribution;
 use proptest::prelude::*;
 
@@ -30,32 +31,52 @@ fn planes(data: &[u32], frac: u32) -> u32 {
     (32 - or.leading_zeros()).saturating_sub(frac)
 }
 
-/// Decodes the first `passes` passes from `bytes`, giving each
-/// coefficient's reconstruction in units of the step.
+/// The contributions of the first `passes` passes of a block whose passes
+/// need `lens` bytes from its start, a codeword segment each under
+/// `bypass`: the bytes the last pass needs, or where `whole` every byte of
+/// the last segment.
+fn contributions(lens: &[u32], passes: usize, bypass: bool, whole: bool) -> Vec<Contribution> {
+    let style = if bypass { block_style::BYPASS } else { 0 };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < passes {
+        let end = (segment_end(style, k as u32) as usize).min(passes);
+        let full = (segment_end(style, k as u32) as usize).min(lens.len());
+        let start = if k == 0 { 0 } else { lens[k - 1] };
+        let stop = if whole { lens[full - 1] } else { lens[end - 1] };
+        out.push(Contribution {
+            start: start as usize,
+            len: stop - start,
+            passes: (end - k) as u16,
+            layer: 0,
+            new_segment: true,
+            next: crate::tile::NONE,
+        });
+        k = end;
+    }
+    out
+}
+
+/// Decodes `contributions` from `bytes`, giving each coefficient's
+/// reconstruction in units of the step.
+#[allow(clippy::too_many_arguments)]
 fn decode(
     bytes: &[u8],
+    contributions: &[Contribution],
     w: usize,
     h: usize,
     orient: Orient,
     planes: u32,
-    passes: u32,
+    bypass: bool,
     reversible: bool,
 ) -> Vec<f64> {
-    let contributions = [Contribution {
-        start: 0,
-        len: bytes.len() as u32,
-        passes: passes as u16,
-        layer: 0,
-        new_segment: true,
-        next: crate::tile::NONE,
-    }];
     let blk = DecBlock {
         width: w as u32,
         height: h as u32,
         orient,
-        style: 0,
+        style: if bypass { block_style::BYPASS } else { 0 },
         planes,
-        contributions: &contributions,
+        contributions,
     };
     let mut dec = Decoder::default();
     dec.decode_generic(bytes, &blk);
@@ -95,11 +116,16 @@ fn error(data: &[u32], recon: &[f64], reversible: bool, frac: u32) -> f64 {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
 
-    /// Every pass decodes from the length found for it, to what the whole
-    /// codeword decodes to over the same passes, and removes the squared
-    /// error the coder says it does.
+    /// Every pass decodes from the length found for it, to what its whole
+    /// codeword segments decode to over the same passes, and removes the
+    /// squared error the coder says it does, with and without bypass.
     #[test]
-    fn passes_decode_from_their_lengths((w, h, orient, data) in block(), reversible: bool, fraction: bool) {
+    fn passes_decode_from_their_lengths(
+        (w, h, orient, data) in block(),
+        reversible: bool,
+        fraction: bool,
+        bypass: bool,
+    ) {
         // Irreversible magnitudes may carry fraction bits below plane 0;
         // those below one step code nothing, and count as zero.
         let frac = if fraction && !reversible { 3 } else { 0 };
@@ -109,16 +135,23 @@ proptest! {
         let total = 3 * p - 2;
         let mut out = Vec::new();
         let mut passes = Vec::new();
-        let job = Job { data: &data, width: w, height: h, orient, planes: p, passes: total, reversible, frac, stop: 0.0, weight: 1.0 };
+        let job = Job { data: &data, width: w, height: h, orient, planes: p, passes: total, reversible, frac, stop: 0.0, weight: 1.0, bypass };
         Coder::default().code(Level::new(), &job, &mut out, &mut passes);
         prop_assert_eq!(passes.len() as u32, total);
-        let snaps: Vec<_> = passes.iter().map(|p| p.snap).collect();
-        let mut lens = Vec::new();
-        pass_lengths(&out, &snaps, &mut lens);
+        let lens: Vec<u32> = passes.iter().map(|p| p.len).collect();
+        prop_assert_eq!(lens.last().copied(), Some(out.len() as u32));
+        prop_assert!(lens.windows(2).all(|l| l[0] <= l[1]));
+        // No codeword or segment, nor the bytes a pass needs, ends with
+        // 0xFF, which with the next byte could make a marker.
+        for &l in &lens {
+            prop_assert!(l == 0 || out[l as usize - 1] != 0xFF, "a pass ends with 0xFF at {}", l);
+        }
         let mut before = error(&data, &vec![0.0; w * h], reversible, frac);
+        let n = (w, h, orient, p, bypass, reversible);
+        let run = |c: &[Contribution]| decode(&out, c, n.0, n.1, n.2, n.3, n.4, n.5);
         for k in 0..total as usize {
-            let whole = decode(&out, w, h, orient, p, k as u32 + 1, reversible);
-            let cut = decode(&out[..lens[k] as usize], w, h, orient, p, k as u32 + 1, reversible);
+            let whole = run(&contributions(&lens, k + 1, bypass, true));
+            let cut = run(&contributions(&lens, k + 1, bypass, false));
             prop_assert_eq!(&whole, &cut, "pass {} at {} bytes", k, lens[k]);
             let after = error(&data, &whole, reversible, frac);
             let gain = passes[k].gain;
@@ -128,7 +161,7 @@ proptest! {
         }
         // Every pass decoded: the coefficients exactly, or to the middle of
         // their last step.
-        let last = decode(&out, w, h, orient, p, total, reversible);
+        let last = run(&contributions(&lens, total as usize, bypass, true));
         for (&v, &r) in data.iter().zip(&last) {
             let m = f64::from((v & !NEG) >> frac);
             let want = if reversible || m == 0.0 { m } else { m + 0.5 };
@@ -152,8 +185,6 @@ fn the_specialised_decoder_agrees() {
         }
     }
     let p = planes(&data, 0);
-    let mut out = Vec::new();
-    let mut passes = Vec::new();
     let job = Job {
         data: &data,
         width: w,
@@ -165,34 +196,33 @@ fn the_specialised_decoder_agrees() {
         frac: 0,
         stop: 0.0,
         weight: 1.0,
+        bypass: false,
     };
-    Coder::default().code(Level::new(), &job, &mut out, &mut passes);
-    let contributions = [Contribution {
-        start: 0,
-        len: out.len() as u32,
-        passes: (3 * p - 2) as u16,
-        layer: 0,
-        new_segment: true,
-        next: crate::tile::NONE,
-    }];
-    let blk = DecBlock {
-        width: w as u32,
-        height: h as u32,
-        orient: Orient::Hh,
-        style: 0,
-        planes: p,
-        contributions: &contributions,
-    };
-    let mut dec = Decoder::default();
-    dec.decode(&out, &blk);
-    assert!(dec.fast_used());
-    for y in 0..h {
-        for x in 0..w {
-            let (m, neg) = dec.coefficient(x, y);
-            let v = data[y * w + x];
-            assert_eq!(m >> 1, u64::from(v & !NEG), "({x}, {y})");
-            if v & !NEG != 0 {
-                assert_eq!(neg, v & NEG != 0);
+    for bypass in [false, true] {
+        let mut out = Vec::new();
+        let mut passes = Vec::new();
+        Coder::default().code(Level::new(), &Job { bypass, ..job }, &mut out, &mut passes);
+        let lens: Vec<u32> = passes.iter().map(|p| p.len).collect();
+        let contributions = contributions(&lens, lens.len(), bypass, true);
+        let blk = DecBlock {
+            width: w as u32,
+            height: h as u32,
+            orient: Orient::Hh,
+            style: if bypass { block_style::BYPASS } else { 0 },
+            planes: p,
+            contributions: &contributions,
+        };
+        let mut dec = Decoder::default();
+        dec.decode(&out, &blk);
+        assert!(dec.fast_used());
+        for y in 0..h {
+            for x in 0..w {
+                let (m, neg) = dec.coefficient(x, y);
+                let v = data[y * w + x];
+                assert_eq!(m >> 1, u64::from(v & !NEG), "bypass {bypass} ({x}, {y})");
+                if v & !NEG != 0 {
+                    assert_eq!(neg, v & NEG != 0);
+                }
             }
         }
     }

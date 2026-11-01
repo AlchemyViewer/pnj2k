@@ -28,7 +28,6 @@ use crate::Error;
 use crate::tile::Orient;
 use block::{Coder, Job, PassOut};
 use forward::{Forward, band_scale};
-use mq::Snapshot;
 use weights::{Gains, ICT_ENERGY, RCT_ENERGY};
 
 /// Code-block size exponent: 64x64.
@@ -81,6 +80,8 @@ pub(crate) struct Block {
     /// Its first point in [`Coded::hull`], and how many it has.
     pub(crate) hull: u32,
     pub(crate) points: u8,
+    /// Under bypass, where its passes' lengths start in [`Coded::lens`].
+    pub(crate) lens: u32,
 }
 
 /// A point of a code-block's distortion-rate hull: the passes up to it,
@@ -99,6 +100,12 @@ pub(crate) struct Coded {
     pub(crate) blocks: Vec<Block>,
     pub(crate) hull: Vec<Point>,
     pub(crate) data: Vec<u8>,
+    /// Whether the blocks are coded with selective arithmetic coding
+    /// bypass.
+    pub(crate) bypass: bool,
+    /// Under bypass, the bytes each block's passes need, pass by pass from
+    /// its first: its packets give the length of each codeword segment.
+    pub(crate) lens: Vec<u32>,
     /// Per component and resolution, its bands' first index and count.
     pub(crate) res_bands: Vec<(u32, u8)>,
     pub(crate) comps: u16,
@@ -169,7 +176,6 @@ pub struct Encoder {
     planes_i: Vec<Vec<i16>>,
     coded: Coded,
     passes: Vec<PassOut>,
-    snaps: Vec<Snapshot>,
     lens: Vec<u32>,
     quantised: Vec<u32>,
     alloc: alloc::Allocator,
@@ -197,7 +203,6 @@ impl Encoder {
             planes_i: Vec::new(),
             coded: Coded::default(),
             passes: Vec::new(),
-            snaps: Vec::new(),
             lens: Vec::new(),
             quantised: Vec::new(),
             alloc: alloc::Allocator::default(),
@@ -468,6 +473,8 @@ impl Encoder {
         coded.blocks.clear();
         coded.hull.clear();
         coded.data.clear();
+        coded.bypass = params.bypass;
+        coded.lens.clear();
         coded.res_bands.clear();
         coded.comps = comps as u16;
         coded.levels = levels;
@@ -612,15 +619,16 @@ impl Encoder {
                             slope_of(bound) / 2.0
                         },
                         weight: band.weight,
+                        bypass: self.coded.bypass,
                     };
                     self.coder
                         .code(self.level, &job, &mut self.coded.data, &mut self.passes);
-                    self.snaps.clear();
-                    self.snaps.extend(self.passes.iter().map(|p| p.snap));
-                    mq::pass_lengths(&self.coded.data[data..], &self.snaps, &mut self.lens);
-                    // Keep only the bytes the last pass needs.
-                    let end = data + self.lens.last().map_or(0, |&l| l as usize);
-                    self.coded.data.truncate(end);
+                    self.lens.clear();
+                    self.lens.extend(self.passes.iter().map(|p| p.len));
+                    let lens = self.coded.lens.len() as u32;
+                    if self.coded.bypass {
+                        self.coded.lens.extend_from_slice(&self.lens);
+                    }
                     let hull = self.coded.hull.len() as u32;
                     hull_points(
                         &self.passes,
@@ -635,6 +643,7 @@ impl Encoder {
                         data,
                         hull,
                         points: (self.coded.hull.len() as u32 - hull) as u8,
+                        lens,
                     };
                     if let Some(budget) = budget {
                         let mut last = 0;

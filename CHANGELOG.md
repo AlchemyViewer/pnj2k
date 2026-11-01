@@ -58,8 +58,9 @@ The first release.
 - `resize`, and `EncodeParams::resize`: resampling in linear light for
   colour, with normal maps renormalised.
 - The feature `unstable-measure`, outside semantic versioning: `Report`,
-  `Encoder::report`, `EncodeParams::chroma_weights` and
-  `EncodeParams::pass_skipping`, for the repository's measurement tools.
+  `Encoder::report`, `EncodeParams::chroma_weights`,
+  `EncodeParams::pass_skipping` and `EncodeParams::bypass`, for the
+  repository's measurement tools.
 
 ### C API
 

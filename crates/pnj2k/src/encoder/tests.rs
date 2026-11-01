@@ -554,6 +554,52 @@ fn check_layer_ends(report: &Report) -> Result<(), String> {
     Ok(())
 }
 
+/// Under selective arithmetic coding bypass, the codestream says so in its
+/// coding style and decodes in strict mode, every layer lands on its size,
+/// and every layer's prefix decodes through each pass's codeword segments
+/// as the packets give their lengths; a lossless encode round trips, and a
+/// lossy one comes within a decibel of the same encode without bypass.
+#[test]
+fn bypass_encodes_decode_at_every_layer() {
+    for (w, h, n, reversible, seed) in [
+        (64u32, 64u32, 3u8, false, 1u32),
+        (96, 48, 1, false, 2),
+        (512, 512, 3, false, 3),
+        (128, 128, 4, true, 4),
+        (100, 70, 3, true, 5),
+    ] {
+        let px = texture(w, h, n, seed);
+        let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
+        let encode = |bypass: bool| {
+            let mut params = EncodeParams::second_life().reversible(reversible);
+            params.bypass = bypass;
+            let mut enc = Encoder::new(params);
+            let bytes = enc.encode(&image).unwrap();
+            (bytes, enc.report.clone())
+        };
+        let ((bytes, report), (plain, plain_report)) = (encode(true), encode(false));
+        let at = format!("{w}x{h}x{n} reversible {reversible}");
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let style = cs.tile_params(0).comps[0].style.block_style;
+        assert_eq!(style, crate::codestream::block_style::BYPASS, "{at}");
+        decode_all(&bytes, 0);
+        check_layer_ends(&report).unwrap();
+        for (l, (&e, &pe)) in report.ends.iter().zip(&plain_report.ends).enumerate() {
+            let (got, _, _) = decode_in(&bytes[..e as usize], 0, Mode::Lenient);
+            let (want, _, _) = decode_in(&plain[..pe as usize], 0, Mode::Lenient);
+            let (a, b) = (psnr(&got, &px), psnr(&want, &px));
+            if reversible && l + 1 == report.ends.len() {
+                assert_eq!(got, px, "{at}: lossless");
+            } else {
+                assert!(
+                    a > b - 1.0,
+                    "{at} layer {l}: {a} dB with bypass, {b} without"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_layer_its_empty_packets_overshoot_takes_nothing() {
     // An eighth of the raw image 11 bytes past the 2000-byte layer: thirty
