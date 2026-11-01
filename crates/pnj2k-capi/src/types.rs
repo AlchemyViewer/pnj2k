@@ -6,46 +6,62 @@
 
 use std::ffi::{c_char, c_void};
 
-/// What a call did.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum pnj2k_status {
-    /// It succeeded.
-    PNJ2K_OK = 0,
-    /// The data is neither a JPEG 2000 codestream nor a JP2 file.
-    PNJ2K_NOT_JPEG2000 = 1,
-    /// The data ends inside the main header, so there is nothing to decode.
-    PNJ2K_TRUNCATED = 2,
-    /// A header holds a value the standard does not allow.
-    PNJ2K_INVALID_DATA = 3,
-    /// The codestream needs something outside Part 1, or outside what
-    /// pnj2k decodes.
-    PNJ2K_UNSUPPORTED = 4,
-    /// The image is larger than the limits allow.
-    PNJ2K_LIMIT_EXCEEDED = 5,
-    /// The request cannot be met for this codestream: components it does
-    /// not have, more levels discarded than it has, a pixel format that does
-    /// not fit them.
-    PNJ2K_INVALID_REQUEST = 6,
-    /// The data is not the data the codestream was parsed from, or a longer
-    /// prefix of it.
-    PNJ2K_DATA_MISMATCH = 7,
-    /// Strict mode met something lenient mode works around.
-    PNJ2K_STRICT = 8,
-    /// The cancellation token was raised.
-    PNJ2K_CANCELLED = 9,
-    /// An argument is wrong: a NULL pointer, a `struct_size` this library
-    /// does not take, a value outside its enumeration, unknown flags.
-    PNJ2K_INVALID_ARGUMENT = 10,
-    /// The caller's buffer is smaller than the image, or its stride shorter
-    /// than a row.
-    PNJ2K_BUFFER_TOO_SMALL = 11,
-    /// The caller's allocator returned NULL.
-    PNJ2K_OUT_OF_MEMORY = 12,
-    /// A bug in pnj2k: a panic, caught at the boundary. The decoder it
-    /// happened in has been reset and can be used again.
-    PNJ2K_INTERNAL = 13,
-}
+/// What a call did: `PNJ2K_OK`, or why it failed.
+///
+/// A `uint32_t` rather than an enumeration, so that a program never holds
+/// a value outside an enumeration's range: the `PNJ2K_*` status constants
+/// name the values, and a later version may add more, which
+/// `pnj2k_status_message` describes as an unknown status.
+pub type pnj2k_status = u32;
+
+/// It succeeded.
+pub const PNJ2K_OK: pnj2k_status = 0;
+
+/// The data is neither a JPEG 2000 codestream nor a JP2 file.
+pub const PNJ2K_NOT_JPEG2000: pnj2k_status = 1;
+
+/// The data ends inside the main header, so there is nothing to decode.
+pub const PNJ2K_TRUNCATED: pnj2k_status = 2;
+
+/// A header holds a value the standard does not allow.
+pub const PNJ2K_INVALID_DATA: pnj2k_status = 3;
+
+/// The codestream needs something outside Part 1, or outside what pnj2k
+/// decodes.
+pub const PNJ2K_UNSUPPORTED: pnj2k_status = 4;
+
+/// The image is larger than the limits allow.
+pub const PNJ2K_LIMIT_EXCEEDED: pnj2k_status = 5;
+
+/// The request cannot be met for this codestream: components it does not
+/// have, more levels discarded than it has, a pixel format that does not
+/// fit them.
+pub const PNJ2K_INVALID_REQUEST: pnj2k_status = 6;
+
+/// The data is not the data the codestream was parsed from, or a longer
+/// prefix of it.
+pub const PNJ2K_DATA_MISMATCH: pnj2k_status = 7;
+
+/// Strict mode met something lenient mode works around.
+pub const PNJ2K_STRICT: pnj2k_status = 8;
+
+/// The cancellation token was raised.
+pub const PNJ2K_CANCELLED: pnj2k_status = 9;
+
+/// An argument is wrong: a NULL pointer, a `struct_size` this library does
+/// not take, a value outside its enumeration, unknown flags.
+pub const PNJ2K_INVALID_ARGUMENT: pnj2k_status = 10;
+
+/// The caller's buffer is smaller than the image, or its stride shorter
+/// than a row.
+pub const PNJ2K_BUFFER_TOO_SMALL: pnj2k_status = 11;
+
+/// The caller's allocator returned NULL.
+pub const PNJ2K_OUT_OF_MEMORY: pnj2k_status = 12;
+
+/// A bug in pnj2k: a panic, caught at the boundary. The decoder it
+/// happened in has been reset and can be used again.
+pub const PNJ2K_INTERNAL: pnj2k_status = 13;
 
 /// An interleaved pixel format, for `pnj2k_decode_params.format` and
 /// `pnj2k_image.format`.

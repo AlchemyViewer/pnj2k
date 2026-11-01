@@ -6,7 +6,6 @@ use std::ptr::{self, null, null_mut};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::pnj2k_status::*;
 use crate::*;
 
 /// A switch that makes the next entry point on this thread panic inside
@@ -298,6 +297,18 @@ fn header_defines_the_abi_version() {
     assert!(header.contains(&define), "run `cargo xtask header`");
 }
 
+/// Statuses are `uint32_t` with named constants, never an enumeration, so
+/// that a C++ program holds no value outside an enumeration's range.
+#[test]
+fn statuses_are_uint32_t() {
+    let header = include_str!("../include/pnj2k.h");
+    assert!(header.contains("typedef uint32_t pnj2k_status;"));
+    assert!(!header.contains("enum pnj2k_status"));
+    assert!(header.contains("#define PNJ2K_OK 0\n"));
+    assert!(header.contains("#define PNJ2K_INTERNAL 13\n"));
+    assert!(header.contains("pnj2k_status pnj2k_decode("));
+}
+
 #[test]
 fn version_is_the_crate_version() {
     // SAFETY: a static string.
@@ -307,7 +318,7 @@ fn version_is_the_crate_version() {
 
 #[test]
 fn every_status_has_a_message() {
-    for s in 0..=PNJ2K_INTERNAL as u32 {
+    for s in 0..=PNJ2K_INTERNAL {
         // SAFETY: a static string.
         let m = unsafe { CStr::from_ptr(pnj2k_status_message(s)) };
         assert_ne!(m.to_str().unwrap(), "unknown status", "{s}");

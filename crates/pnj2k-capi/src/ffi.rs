@@ -31,7 +31,6 @@ pub(crate) enum Fail {
 impl Fail {
     pub(crate) fn status(&self) -> pnj2k_status {
         use pnj2k::Error as E;
-        use pnj2k_status::*;
         match self {
             Fail::Codec(e) => match e {
                 E::NotJpeg2000 => PNJ2K_NOT_JPEG2000,
@@ -501,15 +500,14 @@ pub(crate) fn catch<R>(f: impl FnOnce() -> R) -> Result<R, String> {
 /// Runs an entry point that takes no decoder, and so keeps no message.
 pub(crate) fn guard(f: impl FnOnce() -> Result<(), Fail>) -> pnj2k_status {
     match catch(f) {
-        Ok(Ok(())) => pnj2k_status::PNJ2K_OK,
+        Ok(Ok(())) => PNJ2K_OK,
         Ok(Err(e)) => e.status(),
-        Err(_) => pnj2k_status::PNJ2K_INTERNAL,
+        Err(_) => PNJ2K_INTERNAL,
     }
 }
 
 /// A static description of `status`.
 pub(crate) fn status_text(status: u32) -> &'static CStr {
-    use pnj2k_status::*;
     const ALL: [(pnj2k_status, &CStr); 14] = [
         (PNJ2K_OK, c"success"),
         (
@@ -539,6 +537,6 @@ pub(crate) fn status_text(status: u32) -> &'static CStr {
         (PNJ2K_INTERNAL, c"internal error"),
     ];
     ALL.iter()
-        .find(|(s, _)| *s as u32 == status)
+        .find(|(s, _)| *s == status)
         .map_or(c"unknown status", |(_, text)| text)
 }

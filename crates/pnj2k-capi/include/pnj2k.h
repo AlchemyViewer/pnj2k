@@ -80,75 +80,6 @@
 #define PNJ2K_ENCODE_NO_QUALITY_CAP 16
 
 /**
- * What a call did.
- */
-typedef enum pnj2k_status {
-  /**
-   * It succeeded.
-   */
-  PNJ2K_OK = 0,
-  /**
-   * The data is neither a JPEG 2000 codestream nor a JP2 file.
-   */
-  PNJ2K_NOT_JPEG2000 = 1,
-  /**
-   * The data ends inside the main header, so there is nothing to decode.
-   */
-  PNJ2K_TRUNCATED = 2,
-  /**
-   * A header holds a value the standard does not allow.
-   */
-  PNJ2K_INVALID_DATA = 3,
-  /**
-   * The codestream needs something outside Part 1, or outside what
-   * pnj2k decodes.
-   */
-  PNJ2K_UNSUPPORTED = 4,
-  /**
-   * The image is larger than the limits allow.
-   */
-  PNJ2K_LIMIT_EXCEEDED = 5,
-  /**
-   * The request cannot be met for this codestream: components it does
-   * not have, more levels discarded than it has, a pixel format that does
-   * not fit them.
-   */
-  PNJ2K_INVALID_REQUEST = 6,
-  /**
-   * The data is not the data the codestream was parsed from, or a longer
-   * prefix of it.
-   */
-  PNJ2K_DATA_MISMATCH = 7,
-  /**
-   * Strict mode met something lenient mode works around.
-   */
-  PNJ2K_STRICT = 8,
-  /**
-   * The cancellation token was raised.
-   */
-  PNJ2K_CANCELLED = 9,
-  /**
-   * An argument is wrong: a NULL pointer, a `struct_size` this library
-   * does not take, a value outside its enumeration, unknown flags.
-   */
-  PNJ2K_INVALID_ARGUMENT = 10,
-  /**
-   * The caller's buffer is smaller than the image, or its stride shorter
-   * than a row.
-   */
-  PNJ2K_BUFFER_TOO_SMALL = 11,
-  /**
-   * The caller's allocator returned NULL.
-   */
-  PNJ2K_OUT_OF_MEMORY = 12,
-  /**
-   * A bug in pnj2k: a panic, caught at the boundary. The decoder it
-   * happened in has been reset and can be used again.
-   */
-  PNJ2K_INTERNAL = 13,
-} pnj2k_status;
-
-/**
  * An interleaved pixel format, for `pnj2k_decode_params.format` and
  * `pnj2k_image.format`.
  */
@@ -424,6 +355,16 @@ typedef struct pnj2k_encoder pnj2k_encoder;
  * signedness.
  */
 typedef struct pnj2k_planes pnj2k_planes;
+
+/**
+ * What a call did: `PNJ2K_OK`, or why it failed.
+ *
+ * A `uint32_t` rather than an enumeration, so that a program never holds
+ * a value outside an enumeration's range: the `PNJ2K_*` status constants
+ * name the values, and a later version may add more, which
+ * `pnj2k_status_message` describes as an unknown status.
+ */
+typedef uint32_t pnj2k_status;
 
 /**
  * What a codestream's main header says.
@@ -1035,6 +976,83 @@ typedef struct pnj2k_buffer {
   void *release_user;
 } pnj2k_buffer;
 
+/**
+ * It succeeded.
+ */
+#define PNJ2K_OK 0
+
+/**
+ * The data is neither a JPEG 2000 codestream nor a JP2 file.
+ */
+#define PNJ2K_NOT_JPEG2000 1
+
+/**
+ * The data ends inside the main header, so there is nothing to decode.
+ */
+#define PNJ2K_TRUNCATED 2
+
+/**
+ * A header holds a value the standard does not allow.
+ */
+#define PNJ2K_INVALID_DATA 3
+
+/**
+ * The codestream needs something outside Part 1, or outside what pnj2k
+ * decodes.
+ */
+#define PNJ2K_UNSUPPORTED 4
+
+/**
+ * The image is larger than the limits allow.
+ */
+#define PNJ2K_LIMIT_EXCEEDED 5
+
+/**
+ * The request cannot be met for this codestream: components it does not
+ * have, more levels discarded than it has, a pixel format that does not
+ * fit them.
+ */
+#define PNJ2K_INVALID_REQUEST 6
+
+/**
+ * The data is not the data the codestream was parsed from, or a longer
+ * prefix of it.
+ */
+#define PNJ2K_DATA_MISMATCH 7
+
+/**
+ * Strict mode met something lenient mode works around.
+ */
+#define PNJ2K_STRICT 8
+
+/**
+ * The cancellation token was raised.
+ */
+#define PNJ2K_CANCELLED 9
+
+/**
+ * An argument is wrong: a NULL pointer, a `struct_size` this library does
+ * not take, a value outside its enumeration, unknown flags.
+ */
+#define PNJ2K_INVALID_ARGUMENT 10
+
+/**
+ * The caller's buffer is smaller than the image, or its stride shorter
+ * than a row.
+ */
+#define PNJ2K_BUFFER_TOO_SMALL 11
+
+/**
+ * The caller's allocator returned NULL.
+ */
+#define PNJ2K_OUT_OF_MEMORY 12
+
+/**
+ * A bug in pnj2k: a panic, caught at the boundary. The decoder it
+ * happened in has been reset and can be used again.
+ */
+#define PNJ2K_INTERNAL 13
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -1063,7 +1081,7 @@ const char *pnj2k_version(void);
  * `data` points to `len` readable bytes, or is NULL with `len` 0; `info`
  * is NULL or points to a `pnj2k_info` whose `struct_size` is set.
  */
-enum pnj2k_status pnj2k_probe(const uint8_t *data, size_t len, struct pnj2k_info *info);
+pnj2k_status pnj2k_probe(const uint8_t *data, size_t len, struct pnj2k_info *info);
 
 /**
  * Parses a raw codestream or a JP2 file: the main header, and where each
@@ -1081,11 +1099,11 @@ enum pnj2k_status pnj2k_probe(const uint8_t *data, size_t len, struct pnj2k_info
  * `pnj2k_parse_params` whose `struct_size` is set; `out` is NULL or
  * points to a writable `pnj2k_codestream*`.
  */
-enum pnj2k_status pnj2k_codestream_parse(struct pnj2k_decoder *dec,
-                                         const uint8_t *data,
-                                         size_t len,
-                                         const struct pnj2k_parse_params *params,
-                                         struct pnj2k_codestream **out);
+pnj2k_status pnj2k_codestream_parse(struct pnj2k_decoder *dec,
+                                    const uint8_t *data,
+                                    size_t len,
+                                    const struct pnj2k_parse_params *params,
+                                    struct pnj2k_codestream **out);
 
 /**
  * Frees a codestream. NULL is ignored.
@@ -1114,10 +1132,10 @@ void pnj2k_codestream_free(struct pnj2k_codestream *cs);
  * As `pnj2k_codestream_parse`, `cs` a codestream from it that no other
  * thread is using.
  */
-enum pnj2k_status pnj2k_codestream_extend(struct pnj2k_decoder *dec,
-                                          struct pnj2k_codestream *cs,
-                                          const uint8_t *data,
-                                          size_t len);
+pnj2k_status pnj2k_codestream_extend(struct pnj2k_decoder *dec,
+                                     struct pnj2k_codestream *cs,
+                                     const uint8_t *data,
+                                     size_t len);
 
 /**
  * Fills `out` with what the codestream's main header says, and in
@@ -1129,7 +1147,7 @@ enum pnj2k_status pnj2k_codestream_extend(struct pnj2k_decoder *dec,
  * freed, that no thread is extending; `out` is NULL or points to a
  * `pnj2k_info` whose `struct_size` is set.
  */
-enum pnj2k_status pnj2k_codestream_info(const struct pnj2k_codestream *cs, struct pnj2k_info *out);
+pnj2k_status pnj2k_codestream_info(const struct pnj2k_codestream *cs, struct pnj2k_info *out);
 
 /**
  * Fills `out` with component `index` as the SIZ marker segment describes
@@ -1140,9 +1158,9 @@ enum pnj2k_status pnj2k_codestream_info(const struct pnj2k_codestream *cs, struc
  * As `pnj2k_codestream_info`, `out` NULL or pointing to a
  * `pnj2k_component` whose `struct_size` is set.
  */
-enum pnj2k_status pnj2k_codestream_component(const struct pnj2k_codestream *cs,
-                                             size_t index,
-                                             struct pnj2k_component *out);
+pnj2k_status pnj2k_codestream_component(const struct pnj2k_codestream *cs,
+                                        size_t index,
+                                        struct pnj2k_component *out);
 
 /**
  * The number of comment (COM) marker segments; 0 for NULL.
@@ -1162,9 +1180,9 @@ size_t pnj2k_codestream_comment_count(const struct pnj2k_codestream *cs);
  * As `pnj2k_codestream_info`, `out` NULL or pointing to a
  * `pnj2k_comment` whose `struct_size` is set.
  */
-enum pnj2k_status pnj2k_codestream_comment(const struct pnj2k_codestream *cs,
-                                           size_t index,
-                                           struct pnj2k_comment *out);
+pnj2k_status pnj2k_codestream_comment(const struct pnj2k_codestream *cs,
+                                      size_t index,
+                                      struct pnj2k_comment *out);
 
 /**
  * Fills `out` with how much of the codestream `data` holds, without
@@ -1177,11 +1195,11 @@ enum pnj2k_status pnj2k_codestream_comment(const struct pnj2k_codestream *cs,
  * that no thread is extending, and `out` NULL or pointing to a
  * `pnj2k_reach` whose `struct_size` is set.
  */
-enum pnj2k_status pnj2k_codestream_reach(struct pnj2k_decoder *dec,
-                                         const struct pnj2k_codestream *cs,
-                                         const uint8_t *data,
-                                         size_t len,
-                                         struct pnj2k_reach *out);
+pnj2k_status pnj2k_codestream_reach(struct pnj2k_decoder *dec,
+                                    const struct pnj2k_codestream *cs,
+                                    const uint8_t *data,
+                                    size_t len,
+                                    struct pnj2k_reach *out);
 
 /**
  * Fills `out`'s width, height, format, stride and size as a decode of
@@ -1196,10 +1214,10 @@ enum pnj2k_status pnj2k_codestream_reach(struct pnj2k_decoder *dec,
  * NULL or valid, and `out` NULL or pointing to a `pnj2k_image` whose
  * `struct_size` is set.
  */
-enum pnj2k_status pnj2k_codestream_image_info(struct pnj2k_decoder *dec,
-                                              const struct pnj2k_codestream *cs,
-                                              const struct pnj2k_decode_params *params,
-                                              struct pnj2k_image *out);
+pnj2k_status pnj2k_codestream_image_info(struct pnj2k_decoder *dec,
+                                         const struct pnj2k_codestream *cs,
+                                         const struct pnj2k_decode_params *params,
+                                         struct pnj2k_image *out);
 
 /**
  * Decodes the codestream from `data`, the data it was parsed from or a
@@ -1211,12 +1229,12 @@ enum pnj2k_status pnj2k_codestream_image_info(struct pnj2k_decoder *dec,
  * As `pnj2k_decode`, `cs` a codestream from
  * `pnj2k_codestream_parse`, not yet freed, that no thread is extending.
  */
-enum pnj2k_status pnj2k_codestream_decode(struct pnj2k_decoder *dec,
-                                          const struct pnj2k_codestream *cs,
-                                          const uint8_t *data,
-                                          size_t len,
-                                          const struct pnj2k_decode_params *params,
-                                          struct pnj2k_image *out);
+pnj2k_status pnj2k_codestream_decode(struct pnj2k_decoder *dec,
+                                     const struct pnj2k_codestream *cs,
+                                     const uint8_t *data,
+                                     size_t len,
+                                     const struct pnj2k_decode_params *params,
+                                     struct pnj2k_image *out);
 
 /**
  * Decodes the codestream from `data` into planes, as
@@ -1229,12 +1247,12 @@ enum pnj2k_status pnj2k_codestream_decode(struct pnj2k_decoder *dec,
  * codestream from `pnj2k_codestream_parse`, not yet freed, that no
  * thread is extending.
  */
-enum pnj2k_status pnj2k_codestream_decode_planes(struct pnj2k_decoder *dec,
-                                                 const struct pnj2k_codestream *cs,
-                                                 const uint8_t *data,
-                                                 size_t len,
-                                                 const struct pnj2k_decode_params *params,
-                                                 struct pnj2k_planes **out);
+pnj2k_status pnj2k_codestream_decode_planes(struct pnj2k_decoder *dec,
+                                            const struct pnj2k_codestream *cs,
+                                            const uint8_t *data,
+                                            size_t len,
+                                            const struct pnj2k_decode_params *params,
+                                            struct pnj2k_planes **out);
 
 /**
  * Makes a decoder. `alloc`, which may be NULL for the system allocator,
@@ -1299,9 +1317,9 @@ size_t pnj2k_decoder_warning_count(const struct pnj2k_decoder *dec);
  * `dec` is NULL or a decoder from `pnj2k_decoder_new`; `out` is NULL or
  * points to a `pnj2k_warning` whose `struct_size` is set.
  */
-enum pnj2k_status pnj2k_decoder_warning(const struct pnj2k_decoder *dec,
-                                        size_t index,
-                                        struct pnj2k_warning *out);
+pnj2k_status pnj2k_decoder_warning(const struct pnj2k_decoder *dec,
+                                   size_t index,
+                                   struct pnj2k_warning *out);
 
 /**
  * Fills `out` with the reach of the last successful decode, or reach, on
@@ -1313,7 +1331,7 @@ enum pnj2k_status pnj2k_decoder_warning(const struct pnj2k_decoder *dec,
  * `dec` is NULL or a decoder from `pnj2k_decoder_new`; `out` is NULL or
  * points to a `pnj2k_reach` whose `struct_size` is set.
  */
-enum pnj2k_status pnj2k_decoder_reach(const struct pnj2k_decoder *dec, struct pnj2k_reach *out);
+pnj2k_status pnj2k_decoder_reach(const struct pnj2k_decoder *dec, struct pnj2k_reach *out);
 
 /**
  * Makes a cancellation token, lowered. Returns NULL only where memory runs
@@ -1385,11 +1403,11 @@ void pnj2k_cancel_free(struct pnj2k_cancel *token);
  * `pixels` are NULL or `size` writable bytes nothing else uses during the
  * call.
  */
-enum pnj2k_status pnj2k_decode(struct pnj2k_decoder *dec,
-                               const uint8_t *data,
-                               size_t len,
-                               const struct pnj2k_decode_params *params,
-                               struct pnj2k_image *out);
+pnj2k_status pnj2k_decode(struct pnj2k_decoder *dec,
+                          const uint8_t *data,
+                          size_t len,
+                          const struct pnj2k_decode_params *params,
+                          struct pnj2k_image *out);
 
 /**
  * Frees the pixels a decode allocated, `capacity` bytes, through the
@@ -1416,11 +1434,11 @@ void pnj2k_image_free(struct pnj2k_image *image);
  * As `pnj2k_decode`, `out` NULL or pointing to a writable
  * `pnj2k_planes*`.
  */
-enum pnj2k_status pnj2k_decode_planes(struct pnj2k_decoder *dec,
-                                      const uint8_t *data,
-                                      size_t len,
-                                      const struct pnj2k_decode_params *params,
-                                      struct pnj2k_planes **out);
+pnj2k_status pnj2k_decode_planes(struct pnj2k_decoder *dec,
+                                 const uint8_t *data,
+                                 size_t len,
+                                 const struct pnj2k_decode_params *params,
+                                 struct pnj2k_planes **out);
 
 /**
  * The number of planes; 0 for NULL.
@@ -1439,9 +1457,9 @@ size_t pnj2k_planes_count(const struct pnj2k_planes *planes);
  * `planes` is NULL or planes from a decode, not yet freed; `out` is NULL
  * or points to a `pnj2k_plane` whose `struct_size` is set.
  */
-enum pnj2k_status pnj2k_planes_get(const struct pnj2k_planes *planes,
-                                   size_t index,
-                                   struct pnj2k_plane *out);
+pnj2k_status pnj2k_planes_get(const struct pnj2k_planes *planes,
+                              size_t index,
+                              struct pnj2k_plane *out);
 
 /**
  * Frees planes and their samples. NULL is ignored.
@@ -1507,10 +1525,10 @@ const char *pnj2k_encoder_last_error(const struct pnj2k_encoder *enc);
  * `struct_size` is set and whose `comment` is NULL or NUL-terminated; `out`
  * is NULL or points to a `pnj2k_buffer` whose `struct_size` is set.
  */
-enum pnj2k_status pnj2k_encode(struct pnj2k_encoder *enc,
-                               const struct pnj2k_source *image,
-                               const struct pnj2k_encode_params *params,
-                               struct pnj2k_buffer *out);
+pnj2k_status pnj2k_encode(struct pnj2k_encoder *enc,
+                          const struct pnj2k_source *image,
+                          const struct pnj2k_encode_params *params,
+                          struct pnj2k_buffer *out);
 
 /**
  * Resizes the image `image` describes to `width` by `height` into the
@@ -1529,12 +1547,12 @@ enum pnj2k_status pnj2k_encode(struct pnj2k_encoder *enc,
  * is NULL or points to a `pnj2k_image` whose `struct_size` is set and whose
  * `pixels` are `size` writable bytes that nothing else uses during the call.
  */
-enum pnj2k_status pnj2k_resize(struct pnj2k_encoder *enc,
-                               const struct pnj2k_source *image,
-                               uint32_t width,
-                               uint32_t height,
-                               uint32_t content,
-                               struct pnj2k_image *out);
+pnj2k_status pnj2k_resize(struct pnj2k_encoder *enc,
+                          const struct pnj2k_source *image,
+                          uint32_t width,
+                          uint32_t height,
+                          uint32_t content,
+                          struct pnj2k_image *out);
 
 /**
  * Frees the bytes an encode gave, through the function in

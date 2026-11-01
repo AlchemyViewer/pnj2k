@@ -256,11 +256,11 @@ unsafe fn with_encoder(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     let Some(e) = (unsafe { enc.as_mut() }) else {
-        return pnj2k_status::PNJ2K_INVALID_ARGUMENT;
+        return PNJ2K_INVALID_ARGUMENT;
     };
     e.error = CString::default();
     let fail = match catch(|| f(e)) {
-        Ok(Ok(())) => return pnj2k_status::PNJ2K_OK,
+        Ok(Ok(())) => return PNJ2K_OK,
         Ok(Err(fail)) => fail,
         Err(message) => {
             e.encoder = Encoder::new(EncodeParams::second_life());

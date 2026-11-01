@@ -59,13 +59,13 @@ pub(crate) unsafe fn with_decoder(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     let Some(d) = (unsafe { dec.as_mut() }) else {
-        return pnj2k_status::PNJ2K_INVALID_ARGUMENT;
+        return PNJ2K_INVALID_ARGUMENT;
     };
     d.error = CString::default();
     d.warnings.clear();
     d.reach = None;
     let fail = match catch(|| f(d)) {
-        Ok(Ok(())) => return pnj2k_status::PNJ2K_OK,
+        Ok(Ok(())) => return PNJ2K_OK,
         Ok(Err(fail)) => fail,
         Err(message) => {
             d.decoder = Decoder::new();
