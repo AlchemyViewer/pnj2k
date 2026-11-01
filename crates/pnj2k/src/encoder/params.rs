@@ -83,10 +83,7 @@ pub struct EncodeParams {
     pub(crate) fill_transparent: bool,
     pub(crate) size: Option<(u32, u32)>,
     pub(crate) rate: f64,
-    pub(crate) first_layer: u32,
-    pub(crate) second_layer: u32,
     pub(crate) quality_cap: Option<f64>,
-    pub(crate) levels: u8,
     pub(crate) chroma_weights: Option<[f64; 5]>,
     pub(crate) skip_passes: bool,
 }
@@ -110,10 +107,7 @@ impl EncodeParams {
             fill_transparent: false,
             size: None,
             rate: 1.0 / 8.0,
-            first_layer: 600,
-            second_layer: 2000,
             quality_cap: Some(DEFAULT_QUALITY_CAP),
-            levels: 5,
             chroma_weights: None,
             skip_passes: true,
         }

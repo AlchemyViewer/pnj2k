@@ -34,8 +34,12 @@ use weights::{Gains, ICT_ENERGY, RCT_ENERGY};
 /// Code-block size exponent: 64x64.
 pub(crate) const BLOCK_SHIFT: u32 = 6;
 
-/// The most samples a side the encoder takes.
+/// The most samples per side the encoder takes.
 const MAX_SIDE: u32 = 1 << 15;
+
+/// Decomposition levels: 5 at every size, as Second Life's viewers
+/// expect.
+const LEVELS: u8 = 5;
 
 /// The quantisation step of a band of unit energy gain, in 8-bit code
 /// values: fine enough that every layer's rate is decided by truncation.
@@ -298,7 +302,7 @@ impl Encoder {
         let (w, h) = (img.width as usize, img.height as usize);
         let comps = usize::from(img.channels);
         let irreversible = !params.reversible;
-        let levels = params.levels;
+        let levels = LEVELS;
         self.fill_planes(img, mct, irreversible);
         if irreversible {
             for p in &mut self.planes_f[..comps] {
@@ -409,7 +413,7 @@ impl Encoder {
     /// and weights.
     fn layout(&mut self, img: &prepare::Prepared, params: &EncodeParams, mct: bool) {
         let comps = usize::from(img.channels);
-        let levels = params.levels;
+        let levels = LEVELS;
         let irreversible = !params.reversible;
         let gains = Gains::new(levels, irreversible);
         let regions = regions(img.width as usize, img.height as usize, levels);
@@ -518,13 +522,8 @@ impl Encoder {
             // transform left them, to quantised magnitudes with their
             // fraction bits.
             let m = if irreversible {
-                let (xh, yh) = match band.orient {
-                    Orient::Ll => (false, false),
-                    Orient::Hl => (true, false),
-                    Orient::Lh => (false, true),
-                    Orient::Hh => (true, true),
-                };
-                let scale = band_scale(&regions, band.level, xh, yh);
+                let (xh, yh) = band.orient.offsets();
+                let scale = band_scale(&regions, band.level, xh == 1, yh == 1);
                 let delta = step_size(band.eps, band.mant, band.orient);
                 (scale / delta * f64::from(1u32 << frac)) as f32
             } else {
@@ -737,14 +736,9 @@ fn band_area(
 ) -> (usize, usize, usize, usize) {
     let (rw, rh) = regions[usize::from(level.max(1)) - 1];
     let (lw, lh) = regions[usize::from(level)];
-    let (xh, yh) = match orient {
-        Orient::Ll => (false, false),
-        Orient::Hl => (true, false),
-        Orient::Lh => (false, true),
-        Orient::Hh => (true, true),
-    };
-    let (x0, width) = if xh { (lw, rw - lw) } else { (0, lw) };
-    let (y0, height) = if yh { (lh, rh - lh) } else { (0, lh) };
+    let (xh, yh) = orient.offsets();
+    let (x0, width) = if xh == 1 { (lw, rw - lw) } else { (0, lw) };
+    let (y0, height) = if yh == 1 { (lh, rh - lh) } else { (0, lh) };
     (x0, y0, width, height)
 }
 
@@ -769,12 +763,11 @@ fn step_size(eps: u8, mant: u16, orient: Orient) -> f64 {
     f64::from(rb - i32::from(eps)).exp2() * (1.0 + f64::from(mant) / 2048.0)
 }
 
+/// log2 of a band's nominal gain (E.1.1.1): one for each direction it is
+/// high-pass in.
 fn gain_bits(orient: Orient) -> i32 {
-    match orient {
-        Orient::Ll => 0,
-        Orient::Hl | Orient::Lh => 1,
-        Orient::Hh => 2,
-    }
+    let (x, y) = orient.offsets();
+    (x + y) as i32
 }
 
 /// The squared error weight of component `c` from the inverse colour
@@ -845,8 +838,8 @@ fn targets(img: &prepare::Prepared, params: &EncodeParams) -> Vec<Option<u32>> {
     let raw = u64::from(img.raw_width) * u64::from(img.raw_height) * u64::from(img.raw_channels);
     // A target holds at most u32::MAX bytes.
     let max = (raw as f64 * params.rate).min(f64::from(u32::MAX)) as u64;
-    let mut t = vec![u64::from(params.first_layer)];
-    let mut b = u64::from(params.second_layer);
+    let mut t = vec![FIRST_LAYER];
+    let mut b = SECOND_LAYER;
     while b < max {
         t.push(b);
         let next = b.saturating_mul(4);
@@ -867,6 +860,11 @@ fn targets(img: &prepare::Prepared, params: &EncodeParams) -> Vec<Option<u32>> {
     }
     out
 }
+
+/// The first two layers' sizes, the previews Second Life's viewers fetch
+/// first.
+const FIRST_LAYER: u64 = 600;
+const SECOND_LAYER: u64 = 2000;
 
 /// Buckets of the histogram of hull bytes by slope.
 const FORECAST_BUCKETS: usize = 1 << 12;

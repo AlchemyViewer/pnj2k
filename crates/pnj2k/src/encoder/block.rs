@@ -35,7 +35,7 @@ use crate::tile::Orient;
 pub(crate) const NEG: u32 = 1 << 31;
 
 /// The largest code-block side the coder takes.
-pub(crate) const MAX_SIDE: usize = 64;
+pub(crate) const MAX_BLOCK_SIDE: usize = 64;
 
 /// One coded pass: the encoder's registers at its end, and the squared
 /// error it removes, in units of the step's square.
@@ -87,7 +87,7 @@ impl Coder {
         passes: &mut Vec<PassOut>,
     ) {
         let (w, h) = (job.width, job.height);
-        debug_assert!(w <= MAX_SIDE && h <= MAX_SIDE);
+        debug_assert!(w <= MAX_BLOCK_SIDE && h <= MAX_BLOCK_SIDE);
         if job.planes == 0 || job.passes == 0 || w == 0 || h == 0 {
             return;
         }
