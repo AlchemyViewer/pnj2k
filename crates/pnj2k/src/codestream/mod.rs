@@ -469,7 +469,8 @@ struct Parser<'a> {
     end: usize,
     limits: Limits,
     w: Warnings,
-    jp2: Option<Jp2Header>,
+    /// A JP2 file's header, and where the boxes checked against SIZ start.
+    jp2: Option<(Jp2Header, jp2::Places)>,
     comments: Vec<Comment>,
     ppm: Vec<(u8, Range<usize>)>,
     /// Every SOT marker met, in order: the tile-part it made, as an index
@@ -490,8 +491,8 @@ impl<'a> Parser<'a> {
     fn new(data: &'a [u8], mode: Mode, limits: Limits) -> Result<Self, Error> {
         let mut w = Warnings::new(mode);
         let (range, jp2) = if data.starts_with(jp2::SIGNATURE) {
-            let (range, header) = jp2::read(data, &mut w)?;
-            (range, Some(header))
+            let (range, header, places) = jp2::read(data, &mut w)?;
+            (range, Some((header, places)))
         } else {
             probe::start_of_codestream(data)?;
             (0..data.len(), None)
@@ -543,6 +544,9 @@ impl<'a> Parser<'a> {
                 code: SIZ,
                 offset: pos,
             })?;
+        }
+        if let Some((header, places)) = &self.jp2 {
+            jp2::check_against(header, *places, &siz, &mut self.w)?;
         }
         pos = next;
         let n = siz.components.len();
@@ -696,7 +700,7 @@ impl<'a> Parser<'a> {
             mode: self.w.mode(),
             limits: self.limits,
             comments: self.comments,
-            jp2: self.jp2,
+            jp2: self.jp2.map(|(header, _)| header),
             data_len: data.len(),
             data_digest: digest(data),
             packets: None,

@@ -285,6 +285,17 @@ pub enum Warning {
         /// Where the box starts.
         offset: usize,
     },
+    /// A JP2 box disagrees with the codestream: an image header box whose
+    /// height or width is not that of SIZ's image (T.800 I.5.3.1), or a
+    /// channel definition box that names a channel the image does not have
+    /// (I.5.3.6). The codestream's size is used, and a definition of a
+    /// channel the image lacks is ignored.
+    InvalidBox {
+        /// The box's type.
+        kind: [u8; 4],
+        /// Where the box starts.
+        offset: usize,
+    },
 }
 
 impl fmt::Display for Warning {
@@ -377,6 +388,11 @@ impl fmt::Display for Warning {
             Warning::MisplacedBox { kind, offset } => write!(
                 f,
                 "the JP2 box '{}' at byte {offset} is not allowed there",
+                box_name(kind)
+            ),
+            Warning::InvalidBox { kind, offset } => write!(
+                f,
+                "the JP2 box '{}' at byte {offset} disagrees with the codestream",
                 box_name(kind)
             ),
         }

@@ -488,6 +488,63 @@ fn jp2_boxes_out_of_order_are_warned_of() {
     assert_eq!(lenient(&f).jp2_header().unwrap().width, 8);
 }
 
+/// An image header box gives SIZ's image size (T.800 I.5.3.1), and a
+/// channel definition box names only the image's channels (I.5.3.6). A
+/// box that departs from either is warned of where it starts, which
+/// strict mode fails on, and lenient mode decodes the image as the
+/// codestream gives it.
+#[test]
+fn jp2_boxes_that_disagree_with_the_codestream_are_warned_of() {
+    let cs = tiny_codestream();
+    let ihdr = jp2_box(b"ihdr", &IHDR);
+    let colr = jp2_box(b"colr", &GREY);
+    let at = jp2::SIGNATURE.len() + 20 + 8;
+    let wide = jp2_box(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 9, 0, 1, 7, 7, 0, 0]);
+    let tall = jp2_box(b"ihdr", &[0, 0, 0, 9, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0]);
+    for other in [wide, tall] {
+        let f = jp2_file(&[
+            file_type(),
+            header(&[other, colr.clone()]),
+            jp2_box(b"jp2c", &cs),
+        ]);
+        let w = jp2_warning(&f);
+        assert_eq!(
+            w,
+            Warning::InvalidBox {
+                kind: *b"ihdr",
+                offset: at
+            }
+        );
+    }
+    // A channel definition of channel 1 in an image of one component.
+    let beyond = jp2_box(b"cdef", &[0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1]);
+    let f = jp2_file(&[
+        file_type(),
+        header(&[ihdr.clone(), colr.clone(), beyond]),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    let w = jp2_warning(&f);
+    assert_eq!(
+        w,
+        Warning::InvalidBox {
+            kind: *b"cdef",
+            offset: at + ihdr.len() + colr.len()
+        }
+    );
+    let parsed = lenient(&f);
+    let image = crate::Decoder::new()
+        .decode(&parsed, &f, &crate::DecodeRequest::new())
+        .unwrap();
+    assert_eq!((image.width(), image.height()), (8, 8));
+    let within = jp2_box(b"cdef", &[0, 1, 0, 0, 0, 0, 0, 1]);
+    let f = jp2_file(&[
+        file_type(),
+        header(&[ihdr, colr, within]),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    assert!(Codestream::parse(&f, Mode::Strict).is_ok());
+}
+
 #[test]
 fn limits_refuse_large_images() {
     let lim = Limits::default().max_area(63);
