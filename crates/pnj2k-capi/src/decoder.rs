@@ -382,7 +382,8 @@ pub unsafe extern "C" fn pnj2k_cancel_free(token: *mut pnj2k_cancel) {
 }
 
 /// The flags `pnj2k_decode_params.flags` takes.
-const KNOWN_FLAGS: u32 = PNJ2K_FLIP_ROWS | PNJ2K_FIXED_POINT | PNJ2K_FLOAT_PLANES;
+const KNOWN_FLAGS: u32 =
+    PNJ2K_FLIP_ROWS | PNJ2K_FIXED_POINT | PNJ2K_FLOAT_PLANES | PNJ2K_SRGB | PNJ2K_UPSAMPLE;
 
 /// A caller's decode parameters, read and checked.
 pub(crate) struct Params<'a> {
@@ -460,7 +461,9 @@ impl<'a> Params<'a> {
             .reduce(u8::try_from(p.reduce).unwrap_or(u8::MAX))
             .flip_rows(p.flags & PNJ2K_FLIP_ROWS != 0)
             .fixed_point(p.flags & PNJ2K_FIXED_POINT != 0)
-            .float_planes(p.flags & PNJ2K_FLOAT_PLANES != 0);
+            .float_planes(p.flags & PNJ2K_FLOAT_PLANES != 0)
+            .srgb(p.flags & PNJ2K_SRGB != 0)
+            .upsample(p.flags & PNJ2K_UPSAMPLE != 0);
         if p.first_component != 0 || p.component_count != 0 {
             let first = u64::from(p.first_component);
             let end = match p.component_count {

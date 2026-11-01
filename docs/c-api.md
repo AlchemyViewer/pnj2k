@@ -191,9 +191,9 @@ allocated.
 | `reduce` | resolution levels to discard: each side halved that many times, rounding up | full resolution |
 | `first_component`, `component_count` | the components to decode, in order | every one |
 | `format` | a `pnj2k_pixel_format` | the format the components suggest |
-| `flags` | `PNJ2K_FLIP_ROWS` (last row first), `PNJ2K_FIXED_POINT` (16-bit 9/7), `PNJ2K_FLOAT_PLANES` | none |
+| `flags` | `PNJ2K_FLIP_ROWS` (last row first), `PNJ2K_FIXED_POINT` (16-bit 9/7), `PNJ2K_FLOAT_PLANES`, `PNJ2K_SRGB` (a JP2 file's colours to sRGB), `PNJ2K_UPSAMPLE` (subsampled components to the image's size) | none |
 | `layers` | the most quality layers | all of them |
-| `region_x`, `region_y`, `region_width`, `region_height` | a rectangle of the image as decoded, in the first component's samples, clipped to the image; tiles it misses are not read | the whole image (width and height both 0) |
+| `region_x`, `region_y`, `region_width`, `region_height` | a rectangle of the image as decoded, in the first component's samples (the image's pixels where the decode upsamples), clipped to the image; tiles it misses are not read | the whole image (width and height both 0) |
 | `threads` | the threads to spread the decode over, the caller's among them, giving what a decode on the caller's alone gives; the decoder starts them for each decode, or with the crate's `parallel` feature keeps a pool | the caller's thread alone (0 or 1) |
 
 The formats are grey, grey and alpha, RGB and RGBA, each in 8 or 16 bits per
@@ -206,7 +206,20 @@ decoded as well, but not output. A JP2 file decoded with no components named
 gives its channels: palette indices looked up, channels in the order its
 channel definitions give.
 
-The decode flags are bits 0 to 2; any other bit, an encode flag's included,
+`PNJ2K_SRGB` converts those channels to sRGB, and grey to sRGB's
+greyscale, as the file's first colour specification says: from sYCC, and
+from restricted ICC profiles (monochrome and three-component matrix-based
+input and display profiles), opacity left as it is, each sample rounded
+once to the format's depth. sRGB, greyscale and raw codestreams are left
+as they are. It upsamples as `PNJ2K_UPSAMPLE` does, which on its own
+brings subsampled components to the image's size, each pixel taking the
+sample at or before it, so that they decode to one image. A colour space
+outside those is `PNJ2K_UNSUPPORTED`, a profile that cannot be read
+`PNJ2K_INVALID_DATA`, and `PNJ2K_SRGB` with components named, or given to
+`pnj2k_decode_planes`, `PNJ2K_INVALID_REQUEST`; this is the conversion
+ITU-T T.803 Annex G tests a JP2 reader on.
+
+The decode flags are bits 0 to 4; any other bit, an encode flag's included,
 gives `PNJ2K_INVALID_ARGUMENT`.
 
 ### How to parse
@@ -302,8 +315,9 @@ is the same.
 `pnj2k_decode_planes` and `pnj2k_codestream_decode_planes` decode each
 component into a plane of its own, at its own size, precision and
 signedness: exact output for any Part 1 image, including those whose
-components differ in size or are deeper than 16 bits. `*out` is NULL after
-every failure.
+components differ in size or are deeper than 16 bits; with
+`PNJ2K_UPSAMPLE`, each at the image's size. `*out` is NULL after every
+failure.
 
 ```c
 pnj2k_planes *planes = NULL;

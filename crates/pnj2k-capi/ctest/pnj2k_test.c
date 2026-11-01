@@ -358,6 +358,18 @@ static void test_decode(const unsigned char *data, size_t len) {
     CHECK(all_equal(pixels, 16, 128));
     params.threads = 0;
 
+    /* sRGB leaves a raw codestream's grey as it is, and is refused with a
+       component named. */
+    params.flags = PNJ2K_FLIP_ROWS | PNJ2K_SRGB | PNJ2K_UPSAMPLE;
+    image.stride = 0;
+    CHECK_STATUS(dec, pnj2k_decode(dec, data, len, &params, &image), PNJ2K_OK);
+    CHECK(image.width == 4 && image.height == 4 && all_equal(pixels, 16, 128));
+    params.component_count = 1;
+    CHECK_STATUS(dec, pnj2k_decode(dec, data, len, &params, &image),
+                 PNJ2K_INVALID_REQUEST);
+    params.component_count = 0;
+    params.flags = PNJ2K_FLIP_ROWS;
+
     /* A format whose channels differ from the components. */
     params.format = PNJ2K_FORMAT_RGBA8;
     image.pixels = rgba;
@@ -488,6 +500,17 @@ static void test_planes(const unsigned char *data, size_t len) {
     alloc.user = &counts;
     dec = pnj2k_decoder_new(&alloc);
     CHECK(dec != NULL);
+
+    /* Planes are components, which sRGB does not convert. */
+    {
+        pnj2k_decode_params params;
+        memset(&params, 0, sizeof params);
+        params.struct_size = sizeof params;
+        params.flags = PNJ2K_SRGB;
+        CHECK_STATUS(dec, pnj2k_decode_planes(dec, data, len, &params, &planes),
+                     PNJ2K_INVALID_REQUEST);
+        CHECK(planes == NULL);
+    }
 
     CHECK_STATUS(dec, pnj2k_decode_planes(dec, data, len, NULL, &planes), PNJ2K_OK);
     CHECK(pnj2k_planes_count(planes) == 1);

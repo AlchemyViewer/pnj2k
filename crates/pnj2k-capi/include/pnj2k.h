@@ -101,6 +101,25 @@
 #define PNJ2K_FLOAT_PLANES 4
 
 /**
+ * `pnj2k_decode_params.flags`: converts a JP2 file's colours to sRGB,
+ * and its grey to sRGB's greyscale, as its first colour specification
+ * says (sYCC, or a restricted ICC profile), upsampling as
+ * `PNJ2K_UPSAMPLE` does; sRGB, greyscale and raw codestreams are left as
+ * they are. `pnj2k_decode` alone takes it: with components named, or for
+ * `pnj2k_decode_planes`, it is `PNJ2K_INVALID_REQUEST`.
+ */
+#define PNJ2K_SRGB 8
+
+/**
+ * `pnj2k_decode_params.flags`: upsamples components subsampled on the
+ * reference grid to the image's size, each pixel taking the sample at or
+ * before it, so that they decode to one image; the region is then in the
+ * image's pixels, and `pnj2k_decode_planes` gives every plane at the
+ * image's size.
+ */
+#define PNJ2K_UPSAMPLE 16
+
+/**
  * The alignment of the memory a decoder or encoder allocates for the
  * caller (an image's pixels, a plane's samples, an encoder's codestream
  * bytes), and that it asks a caller's allocator for.
@@ -760,9 +779,9 @@ typedef struct pnj2k_decode_params {
    */
   uint32_t format;
   /**
-   * `PNJ2K_FLIP_ROWS`, `PNJ2K_FIXED_POINT` and `PNJ2K_FLOAT_PLANES`,
-   * or'd. Any other bit, an encode flag's included, is
-   * `PNJ2K_INVALID_ARGUMENT`.
+   * `PNJ2K_FLIP_ROWS`, `PNJ2K_FIXED_POINT`, `PNJ2K_FLOAT_PLANES`,
+   * `PNJ2K_SRGB` and `PNJ2K_UPSAMPLE`, or'd. Any other bit, an encode
+   * flag's included, is `PNJ2K_INVALID_ARGUMENT`.
    */
   uint32_t flags;
   /**
@@ -772,8 +791,9 @@ typedef struct pnj2k_decode_params {
   /**
    * The left column of the rectangle to decode, of the image as
    * decoded after `reduce`, in the first component's samples: the
-   * pixels wherever the components are of one size. Tiles it misses are
-   * not read, and the output is the rectangle, clipped to the image.
+   * pixels wherever the components are of one size, or where the
+   * decode upsamples. Tiles it misses are not read, and the output is
+   * the rectangle, clipped to the image.
    */
   uint32_t region_x;
   /**

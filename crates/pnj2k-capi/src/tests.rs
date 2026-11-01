@@ -764,7 +764,7 @@ fn bad_requests_are_refused() {
         unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), p, &mut img) }
     };
     let mut p = params();
-    p.flags = 8;
+    p.flags = 32;
     assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_ARGUMENT);
     p = params();
     p.format = 9;
@@ -1332,6 +1332,58 @@ fn jp2_box_warnings_name_the_box() {
         );
         assert_eq!(w.code, u32::from_be_bytes(*b"jp2h"));
         assert_eq!(w.offset, (12 + 20 + 8 + jp2h.len()) as u64);
+    }
+}
+
+/// `PNJ2K_SRGB` takes a JP2 file's grey through its monochrome profile,
+/// and is refused with components named and by `pnj2k_decode_planes`.
+#[test]
+fn srgb_converts_a_jp2_files_grey() {
+    let ihdr = [0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0];
+    // A monochrome input profile whose grey curve is a gamma of 1.8.
+    let mut profile = vec![0u8; 128];
+    profile[12..16].copy_from_slice(b"scnr");
+    profile[16..20].copy_from_slice(b"GRAY");
+    profile[20..24].copy_from_slice(b"XYZ ");
+    profile.extend_from_slice(&1u32.to_be_bytes());
+    profile.extend_from_slice(b"kTRC");
+    profile.extend_from_slice(&144u32.to_be_bytes());
+    profile.extend_from_slice(&14u32.to_be_bytes());
+    profile.extend_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\xCD");
+    let size = profile.len() as u32;
+    profile[..4].copy_from_slice(&size.to_be_bytes());
+    let mut jp2h = vec![0, 0, 0, 22];
+    jp2h.extend_from_slice(b"ihdr");
+    jp2h.extend_from_slice(&ihdr);
+    jp2h.extend_from_slice(&(profile.len() as u32 + 11).to_be_bytes());
+    jp2h.extend_from_slice(b"colr\x02\x00\x00");
+    jp2h.extend_from_slice(&profile);
+    let ftyp = b"jp2 \0\0\0\0jp2 ";
+    let data = jp2_file(&[(b"ftyp", ftyp), (b"jp2h", &jp2h)], &sample(1));
+    let dec = Dec::new();
+    let mut buf = [0u8; 64];
+    let mut p = params();
+    p.flags = PNJ2K_SRGB;
+    // SAFETY: valid decoder, data, params, images and planes.
+    unsafe {
+        let mut img = image(&mut buf);
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_OK);
+        // Mid-grey through the curve: (128 / 255)^1.8, sRGB-encoded.
+        assert!(buf.iter().all(|&v| v == 146), "{buf:?}");
+        let mut img = image(&mut buf);
+        let plain = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(plain, PNJ2K_OK);
+        assert!(buf.iter().all(|&v| v == 128));
+        p.component_count = 1;
+        let mut img = image(&mut buf);
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_INVALID_REQUEST);
+        p.component_count = 0;
+        let mut planes = null_mut();
+        let s = pnj2k_decode_planes(dec.0, data.as_ptr(), data.len(), &p, &mut planes);
+        assert_eq!(s, PNJ2K_INVALID_REQUEST);
+        assert!(planes.is_null());
     }
 }
 
@@ -2007,7 +2059,8 @@ fn bad_encode_arguments_are_refused() {
 /// flag of the same value.
 #[test]
 fn encode_and_decode_flags_are_apart() {
-    let decode = PNJ2K_FLIP_ROWS | PNJ2K_FIXED_POINT | PNJ2K_FLOAT_PLANES;
+    let decode =
+        PNJ2K_FLIP_ROWS | PNJ2K_FIXED_POINT | PNJ2K_FLOAT_PLANES | PNJ2K_SRGB | PNJ2K_UPSAMPLE;
     let encode = PNJ2K_ENCODE_REVERSIBLE
         | PNJ2K_ENCODE_FLIP_ROWS
         | PNJ2K_ENCODE_PACKET_LENGTHS
@@ -2016,7 +2069,13 @@ fn encode_and_decode_flags_are_apart() {
     assert_eq!(decode & encode, 0);
     let px = gradient(8, 8, false);
     let enc = Enc::new();
-    for flag in [PNJ2K_FLIP_ROWS, PNJ2K_FIXED_POINT, PNJ2K_FLOAT_PLANES] {
+    for flag in [
+        PNJ2K_FLIP_ROWS,
+        PNJ2K_FIXED_POINT,
+        PNJ2K_FLOAT_PLANES,
+        PNJ2K_SRGB,
+        PNJ2K_UPSAMPLE,
+    ] {
         let p = pnj2k_encode_params {
             flags: flag,
             ..encode_params()

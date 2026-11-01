@@ -104,7 +104,8 @@ The first release.
   `pnj2k_decode_planes`, into a caller's buffer and stride or into
   allocated pixels (`pnj2k_image_free`, `pnj2k_planes_count`,
   `pnj2k_planes_get`, `pnj2k_planes_free`), of the whole image or a
-  region of it; codestreams parsed once with limits
+  region of it, converted to sRGB (`PNJ2K_SRGB`) or upsampled
+  (`PNJ2K_UPSAMPLE`) on request; codestreams parsed once with limits
   (`pnj2k_codestream_parse`, `pnj2k_parse_params`), decoded many times,
   extended over appended bytes, and asked their information,
   components, comments, image layout and reach; warnings and a message
@@ -117,7 +118,7 @@ The first release.
   Latin-9, and the rate is above 0 and at most 1.
 - Conventions: every struct opens with `struct_size` and names its padding
   as reserved fields; statuses are `uint32_t` values with named constants
-  (`pnj2k_status_message` describes each); decode flags use bits 0 to 2
+  (`pnj2k_status_message` describes each); decode flags use bits 0 to 4
   and encode flags bits 16 and up; an image or buffer still holding the
   library's memory is refused until freed; every stride and size is
   checked; no panic crosses the boundary. `pnj2k_version` gives the
