@@ -342,6 +342,11 @@ typedef enum pnj2k_warning_kind {
    * volumes give are not read.
    */
   PNJ2K_WARNING_TOO_MANY_VOLUMES = 16,
+  /**
+   * The codestream declares Profile 0 or Profile 1 but breaks one of the
+   * profile's restrictions (T.800 Table A.45), which the message names.
+   */
+  PNJ2K_WARNING_PROFILE_RESTRICTION = 17,
 } pnj2k_warning_kind;
 
 /**

@@ -1251,6 +1251,40 @@ fn warnings_describe_what_was_worked_around() {
     }
 }
 
+/// A codestream that declares Profile 0 but breaks one of its restrictions
+/// decodes with a warning of that kind, and fails in strict mode: here
+/// code-blocks coded with selective arithmetic coding bypass.
+#[test]
+fn a_broken_profile_restriction_warns() {
+    let mut data = sample(1);
+    data[6..8].copy_from_slice(&[0, 1]);
+    let cod = data.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+    data[cod + 12] = 1;
+    let dec = Dec::new();
+    let mut w = warning();
+    let mut pp = parse_params();
+    // SAFETY: valid decoder, data, params, image and warning.
+    unsafe {
+        let mut buf = [0u8; 64];
+        let mut img = image(&mut buf);
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 1);
+        assert_eq!(pnj2k_decoder_warning(dec.0, 0, &mut w), PNJ2K_OK);
+        let kind = pnj2k_warning_kind::PNJ2K_WARNING_PROFILE_RESTRICTION;
+        assert_eq!(w.kind, kind as u32);
+        let message = CStr::from_ptr(w.message).to_str().unwrap();
+        assert!(message.contains("code-block style"), "{message}");
+        pp.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+        let mut p = params();
+        p.parse = &pp;
+        let mut buf = [0u8; 64];
+        let mut img = image(&mut buf);
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_STRICT);
+    }
+}
+
 #[test]
 fn reach_without_and_after_a_decode() {
     let data = sample(1);

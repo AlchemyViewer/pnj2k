@@ -1,0 +1,359 @@
+use crate::{Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning};
+
+/// A codestream of one 8-bit component per sub-sampling, one layer of the
+/// 5/3 with no quantisation, every packet empty: by default 256 by 256 in
+/// tiles of 128 by 128, one level, 64 by 64 code-blocks with no style
+/// flags and maximal precincts, which keeps every restriction of
+/// Profile 0 and of Profile 1.
+#[derive(Clone)]
+struct Stream {
+    rsiz: u16,
+    size: (u32, u32),
+    origin: (u32, u32),
+    tile: (u32, u32),
+    tile_origin: (u32, u32),
+    sub: Vec<(u8, u8)>,
+    levels: u8,
+    /// The code-block size exponents as COD holds them, less 2.
+    block: (u8, u8),
+    style: u8,
+    /// Each resolution's precinct size, where they are not maximal.
+    precincts: Option<Vec<u8>>,
+    /// Marker segments the main header holds besides SIZ, COD and QCD.
+    main: Vec<(u16, Vec<u8>)>,
+    /// Marker segments tile 0's tile-part header holds.
+    tile_header: Vec<(u16, Vec<u8>)>,
+    /// Whether tile 0's packet headers are packed in a PPT segment.
+    ppt: bool,
+    /// The tiles whose tile-parts follow the main header, in order; every
+    /// tile in turn where `None`.
+    order: Option<Vec<u16>>,
+}
+
+impl Stream {
+    fn new(rsiz: u16) -> Self {
+        Self {
+            rsiz,
+            size: (256, 256),
+            origin: (0, 0),
+            tile: (128, 128),
+            tile_origin: (0, 0),
+            sub: vec![(1, 1)],
+            levels: 1,
+            block: (4, 4),
+            style: 0,
+            precincts: None,
+            main: Vec::new(),
+            tile_header: Vec::new(),
+            ppt: false,
+            order: None,
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut b = vec![0xFF, 0x4F];
+        let mut siz = self.rsiz.to_be_bytes().to_vec();
+        let (x1, y1) = self.size;
+        let (x0, y0) = self.origin;
+        let (tw, th) = self.tile;
+        let (tx0, ty0) = self.tile_origin;
+        for v in [x1, y1, x0, y0, tw, th, tx0, ty0] {
+            siz.extend_from_slice(&v.to_be_bytes());
+        }
+        siz.extend_from_slice(&(self.sub.len() as u16).to_be_bytes());
+        for &(dx, dy) in &self.sub {
+            siz.extend_from_slice(&[7, dx, dy]);
+        }
+        segment(&mut b, 0xFF51, &siz);
+        let mut cod = vec![
+            u8::from(self.precincts.is_some()),
+            0,
+            0,
+            1,
+            0,
+            self.levels,
+            self.block.0,
+            self.block.1,
+            self.style,
+            1,
+        ];
+        cod.extend(self.precincts.iter().flatten());
+        segment(&mut b, 0xFF52, &cod);
+        let bands = 3 * usize::from(self.levels) + 1;
+        let qcd: Vec<u8> = std::iter::once(0x20)
+            .chain(std::iter::repeat_n(9 << 3, bands))
+            .collect();
+        segment(&mut b, 0xFF5C, &qcd);
+        for (code, body) in &self.main {
+            segment(&mut b, *code, body);
+        }
+        let tiles_x = (u64::from(x1 - tx0)).div_ceil(u64::from(tw)) as u16;
+        let tiles_y = (u64::from(y1 - ty0)).div_ceil(u64::from(th)) as u16;
+        let all: Vec<u16> = (0..tiles_x * tiles_y).collect();
+        // One empty packet per resolution and component.
+        let packets = vec![0u8; (usize::from(self.levels) + 1) * self.sub.len()];
+        for &t in self.order.as_ref().unwrap_or(&all) {
+            let mut header = Vec::new();
+            let mut body = packets.clone();
+            if t == 0 {
+                for (code, segment_body) in &self.tile_header {
+                    segment(&mut header, *code, segment_body);
+                }
+                if self.ppt {
+                    let mut ppt = vec![0];
+                    ppt.append(&mut body);
+                    segment(&mut header, 0xFF61, &ppt);
+                }
+            }
+            let psot = (12 + header.len() + 2 + body.len()) as u32;
+            b.extend_from_slice(&[0xFF, 0x90, 0, 10]);
+            b.extend_from_slice(&t.to_be_bytes());
+            b.extend_from_slice(&psot.to_be_bytes());
+            b.extend_from_slice(&[0, 1]);
+            b.extend_from_slice(&header);
+            b.extend_from_slice(&[0xFF, 0x93]);
+            b.extend_from_slice(&body);
+        }
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        b
+    }
+}
+
+fn segment(out: &mut Vec<u8>, code: u16, body: &[u8]) {
+    out.extend_from_slice(&code.to_be_bytes());
+    out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+/// Limits that take an image of 2^31 samples or more a side.
+fn wide() -> Limits {
+    Limits::default()
+        .max_width(u32::MAX)
+        .max_height(u32::MAX)
+        .max_area(u64::MAX)
+}
+
+/// The restrictions a stream breaks, as the warnings of a lenient parse.
+fn broken(s: &Stream) -> Vec<Warning> {
+    Codestream::parse_with_limits(&s.bytes(), Mode::Lenient, wide())
+        .unwrap()
+        .warnings()
+        .to_vec()
+}
+
+#[test]
+fn streams_that_keep_their_profile_parse_cleanly() {
+    for rsiz in [0, 1, 2] {
+        let s = Stream::new(rsiz);
+        let data = s.bytes();
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        let image = Decoder::new()
+            .decode(&cs, &data, &DecodeRequest::new())
+            .unwrap();
+        assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
+    }
+}
+
+/// A codestream that declares Profile 0 or Profile 1 is held to each of
+/// the profile's restrictions: each case here breaks one, and warns of it
+/// in lenient mode and fails in strict mode. The same codestream declaring
+/// no profile parses cleanly in strict mode.
+#[test]
+fn each_restriction_of_profiles_0_and_1_is_checked() {
+    let p0 = Stream::new(1);
+    let p1 = Stream::new(2);
+    let cases: Vec<(&str, Stream)> = vec![
+        // Profile 0: Xsiz < 2^31, the LL band of the one tile 128 wide.
+        (
+            "image size",
+            Stream {
+                size: (1 << 31, 128),
+                tile: (1 << 31, 128),
+                levels: 24,
+                ..p0.clone()
+            },
+        ),
+        (
+            "tiles",
+            Stream {
+                tile: (64, 64),
+                ..p0.clone()
+            },
+        ),
+        (
+            "image and tile origin",
+            Stream {
+                origin: (1, 0),
+                ..p0.clone()
+            },
+        ),
+        (
+            "RGN marker segment",
+            Stream {
+                main: vec![(0xFF5E, vec![0, 0, 38])],
+                ..p0.clone()
+            },
+        ),
+        (
+            "sub-sampling",
+            Stream {
+                sub: vec![(3, 1)],
+                ..p0.clone()
+            },
+        ),
+        // 16 by 16.
+        (
+            "code-block size",
+            Stream {
+                block: (2, 2),
+                ..p0.clone()
+            },
+        ),
+        // Selective arithmetic coding bypass.
+        (
+            "code-block style",
+            Stream {
+                style: 0x01,
+                ..p0.clone()
+            },
+        ),
+        (
+            "packed headers",
+            Stream {
+                ppt: true,
+                ..p0.clone()
+            },
+        ),
+        (
+            "COD, COC, QCD, QCC",
+            Stream {
+                tile_header: vec![(0xFF52, vec![0, 0, 0, 1, 0, 1, 4, 4, 0, 1])],
+                ..p0.clone()
+            },
+        ),
+        // One tile of 256 by 256 with no levels.
+        (
+            "LL resolution",
+            Stream {
+                tile: (256, 256),
+                levels: 0,
+                ..p0.clone()
+            },
+        ),
+        // The first progression starts at resolution 1.
+        (
+            "parsability",
+            Stream {
+                main: vec![(0xFF5F, vec![1, 0, 0, 1, 2, 1, 0, 0, 0, 0, 1, 1, 1, 0])],
+                ..p0.clone()
+            },
+        ),
+        (
+            "tile-parts",
+            Stream {
+                order: Some(vec![1, 0, 2, 3]),
+                ..p0.clone()
+            },
+        ),
+        // Precincts of 16 by 16 on resolutions of 64 and 128 a side.
+        (
+            "precinct size",
+            Stream {
+                precincts: Some(vec![0x44, 0x44]),
+                ..p0.clone()
+            },
+        ),
+        // Profile 1.
+        (
+            "image size",
+            Stream {
+                size: (1 << 31, 128),
+                tile: (1 << 31, 128),
+                levels: 24,
+                ..p1.clone()
+            },
+        ),
+        // Not square.
+        (
+            "tiles",
+            Stream {
+                tile: (64, 128),
+                ..p1.clone()
+            },
+        ),
+        // An origin past 2^31 takes the image past it too.
+        (
+            "image and tile origin",
+            Stream {
+                size: ((1 << 31) + 256, 256),
+                origin: (1 << 31, 0),
+                tile_origin: (1 << 31, 0),
+                ..p1.clone()
+            },
+        ),
+        (
+            "RGN marker segment",
+            Stream {
+                main: vec![(0xFF5E, vec![0, 0, 38])],
+                ..p1.clone()
+            },
+        ),
+        // 128 by 8.
+        (
+            "code-block size",
+            Stream {
+                block: (5, 1),
+                ..p1.clone()
+            },
+        ),
+        (
+            "LL resolution",
+            Stream {
+                tile: (256, 256),
+                levels: 0,
+                ..p1.clone()
+            },
+        ),
+    ];
+    for (restriction, s) in cases {
+        let profile = (s.rsiz - 1) as u8;
+        let want = Warning::ProfileRestriction {
+            profile,
+            restriction,
+        };
+        let at = format!("Profile {profile}, {restriction}");
+        let warnings = broken(&s);
+        assert!(warnings.contains(&want), "{at}: {warnings:?}");
+        if restriction != "image and tile origin" {
+            assert_eq!(warnings, std::slice::from_ref(&want), "{at}");
+        }
+        let strict = Codestream::parse_with_limits(&s.bytes(), Mode::Strict, wide());
+        assert!(matches!(strict, Err(Error::Strict(_))), "{at}");
+        let none = Stream { rsiz: 0, ..s };
+        assert!(
+            Codestream::parse_with_limits(&none.bytes(), Mode::Strict, wide()).is_ok(),
+            "{at}, no profile"
+        );
+    }
+}
+
+/// A codestream that breaks its profile decodes in lenient mode, with the
+/// warning on the decode's result.
+#[test]
+fn a_codestream_that_breaks_its_profile_decodes_leniently() {
+    let s = Stream {
+        style: 0x01,
+        ..Stream::new(1)
+    };
+    let data = s.bytes();
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let image = Decoder::new()
+        .decode(&cs, &data, &DecodeRequest::new())
+        .unwrap();
+    assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
+    let want = Warning::ProfileRestriction {
+        profile: 0,
+        restriction: "code-block style",
+    };
+    assert_eq!(image.warnings(), [want]);
+}

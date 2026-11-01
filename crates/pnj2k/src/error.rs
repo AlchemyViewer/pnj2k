@@ -251,6 +251,20 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
+    /// The codestream declares Profile 0 or Profile 1 in SIZ's Rsiz but
+    /// breaks one of the profile's restrictions (T.800 A.10, Table A.45).
+    /// It is decoded all the same.
+    ProfileRestriction {
+        /// The profile Rsiz declares, 0 or 1.
+        profile: u8,
+        /// The restriction broken, as Table A.45 names its row: "image
+        /// size", "tiles", "image and tile origin", "RGN marker segment",
+        /// "sub-sampling", "code-block size", "code-block style", "packed
+        /// headers", "COD, COC, QCD, QCC" (the marker segments the main
+        /// header alone may hold), "LL resolution", "parsability",
+        /// "tile-parts" or "precinct size".
+        restriction: &'static str,
+    },
 }
 
 impl fmt::Display for Warning {
@@ -330,6 +344,13 @@ impl fmt::Display for Warning {
             Warning::TooManyVolumes { tile } => {
                 write!(f, "more progression volumes than the limit in tile {tile}")
             }
+            Warning::ProfileRestriction {
+                profile,
+                restriction,
+            } => write!(
+                f,
+                "the codestream breaks Profile {profile}'s restriction on {restriction} (T.800 Table A.45)"
+            ),
         }
     }
 }

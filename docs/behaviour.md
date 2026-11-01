@@ -222,6 +222,21 @@ In lenient mode:
   The tile-part then has no packet data; the tiles and tile-parts before
   and after it are read as usual.
 
+### Profiles
+
+- **Profile restrictions.** A codestream whose Rsiz declares Profile 0 or
+  Profile 1 (Table A.10) but breaks one of the restrictions Table A.45 sets
+  for the profile is decoded as any other, with a warning for each
+  restriction broken (`Warning::ProfileRestriction`, which names the
+  table's row), so strict mode refuses it. Every row is checked as the
+  table states it: image size, tiles, image and tile origin, the RGN
+  shift, sub-sampling, code-block size and style, packed headers, coding
+  segments in tile-part headers, the LL resolution, the first progression
+  of a POC, the order of tile-parts and precinct size. Profile 0's
+  precincts are counted in tile 0, which has as many as any tile has
+  where the tiles, their origin and the sub-sampling keep the profile's
+  restrictions.
+
 ### Packets
 
 - **Packet headers.** A packet is damaged where its header holds values

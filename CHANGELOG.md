@@ -33,6 +33,9 @@ The first release.
 - Code-blocks of any depth: one of more than 62 bit-planes, which only a
   large region-of-interest shift gives, decodes its 62 most significant
   planes and drops the passes of the rest, as T.803 A.1.6 allows.
+- A codestream that declares Profile 0 or Profile 1 is held to the
+  profile's restrictions (T.800 Table A.45): each one it breaks is a
+  `Warning::ProfileRestriction`, which strict mode fails on.
 - `Mode::Lenient`, which works around truncation and damage and reports
   each workaround as a `Warning` (at most 256 distinct ones per parse or
   decode), and `Mode::Strict`, which fails at the first.

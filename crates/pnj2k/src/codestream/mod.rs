@@ -34,11 +34,16 @@
 //!   ends that header, and the tile-part has no packet data.
 //! - The data may end anywhere after the main header; bytes after EOC are
 //!   ignored.
+//! - A codestream that declares Profile 0 or Profile 1 in Rsiz but breaks
+//!   one of the profile's restrictions (Table A.45) is warned of
+//!   ([`Warning::ProfileRestriction`]), once for each it breaks, and
+//!   decoded all the same.
 
 mod jp2;
 mod markers;
 mod params;
 mod probe;
+mod profile;
 mod reader;
 mod segments;
 
@@ -472,6 +477,13 @@ struct Parser<'a> {
     sots: Vec<Option<u32>>,
     /// Whether the header being read has held a POC marker segment.
     poc_seen: bool,
+    /// The tile whose tile-part with TPsot 0 should come next where the
+    /// tile-parts keep Profile 0's order, and whether one with a later
+    /// TPsot has come.
+    next_first: u32,
+    later_seen: bool,
+    /// Whether the tile-parts have kept that order.
+    parts_in_order: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -494,6 +506,9 @@ impl<'a> Parser<'a> {
             ppm: Vec::new(),
             sots: Vec::new(),
             poc_seen: false,
+            next_first: 0,
+            later_seen: false,
+            parts_in_order: true,
         })
     }
 
@@ -658,6 +673,17 @@ impl<'a> Parser<'a> {
             }
         }
         let main_params = resolver.main_params();
+        profile::check(
+            &profile::Parsed {
+                siz: &siz,
+                main: &main,
+                main_params: &main_params,
+                tiles: &tiles,
+                ppm: !self.ppm.is_empty(),
+                parts_in_order: self.parts_in_order,
+            },
+            &mut self.w,
+        )?;
 
         Ok(Codestream {
             main_params,
@@ -876,6 +902,14 @@ impl<'a> Parser<'a> {
         }
         let isot = u32::from(u16_at(data, sot + 4).unwrap_or(0));
         let psot = u32_at(data, sot + 6).unwrap_or(0) as usize;
+        // Profile 0 puts every tile's tile-part with TPsot 0 first, in the
+        // tiles' order.
+        if data[sot + 10] == 0 {
+            self.parts_in_order &= !self.later_seen && isot == self.next_first;
+            self.next_first = isot.saturating_add(1);
+        } else {
+            self.later_seen = true;
+        }
         let claimed = (psot != 0).then(|| sot.saturating_add(psot));
         let known = isot < siz.tiles();
         if !known {
