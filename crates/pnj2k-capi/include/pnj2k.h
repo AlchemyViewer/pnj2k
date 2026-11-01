@@ -1,15 +1,73 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 
+/*
+ * pnj2k: a JPEG 2000 Part 1 decoder, and an encoder for Second Life's
+ * upload profile.
+ *
+ * ABI
+ *   Check pnj2k_abi_version() == PNJ2K_ABI_VERSION once, before any other
+ *   call. The structs' layouts are those of 64-bit targets.
+ *
+ * Structs
+ *   Every struct opens with struct_size, which the caller sets to sizeof
+ *   the struct before passing it, whether the library reads it or fills
+ *   it: zero the struct, then set struct_size, and every field has its
+ *   default. Fields named reserved must be zero, and the library writes
+ *   them zero. Fields that hold an enumeration's value are uint32_t, and
+ *   so is pnj2k_status, so that a program never holds a value outside an
+ *   enumeration's range.
+ *
+ * Statuses and messages
+ *   Every function that can fail returns a pnj2k_status, PNJ2K_OK being 0.
+ *   A call on a decoder keeps the message of its failure, which
+ *   pnj2k_decoder_last_error returns, and the warnings of its success; they
+ *   last until the next parse, extend, reach, image info or decode on that
+ *   decoder, or its free. A call on an encoder keeps the message of its
+ *   failure, which pnj2k_encoder_last_error returns, until the next encode
+ *   or resize on that encoder, or its free. Calls that take neither keep no
+ *   message: pnj2k_status_message describes their status.
+ *
+ * Ownership
+ *   The library keeps no pointer it is handed past the call, but the
+ *   allocator's functions and user pointer, which a decoder or encoder and
+ *   what it hands out keep. Each object it makes is freed with its own
+ *   _free function, which ignores NULL: decoders, encoders, codestreams,
+ *   planes and cancellation tokens. Memory it hands out comes from the
+ *   allocator of the decoder or encoder that made it, outlives that decoder
+ *   or encoder, and is freed with its own function: an image's pixels with
+ *   pnj2k_image_free, planes with pnj2k_planes_free, an encode's bytes with
+ *   pnj2k_buffer_free. A struct holding such memory must be freed before a
+ *   call fills it again, which the call refuses otherwise. A comment's bytes
+ *   last until its codestream is extended or freed; a plane's samples until
+ *   the planes are freed.
+ *
+ * Threads
+ *   A decoder or an encoder is used by one thread at a time: a program
+ *   makes one for each thread. Any number of threads may decode from, ask
+ *   the reach of, or query one codestream at once; extending it needs it
+ *   alone. Planes are read by any number of threads at once and freed
+ *   once. A cancellation token is raised or reset from any thread. Every
+ *   object may be freed on any thread; an allocator's allocate runs on the
+ *   thread of the call that allocates, and its deallocate on whichever
+ *   thread frees.
+ *
+ * Failures
+ *   Every pointer is checked for NULL, every struct_size and reserved
+ *   field, and every size and stride against what it describes; a pointer
+ *   that is not NULL must be valid. No panic crosses the boundary: a bug
+ *   inside the library returns PNJ2K_INTERNAL and resets the decoder or
+ *   encoder it happened in. The library aborts only where the system
+ *   allocator fails to provide its working memory.
+ */
+
 #ifndef PNJ2K_H
 #define PNJ2K_H
 
 /* Generated from crates/pnj2k-capi by `cargo xtask header`; do not edit. */
 
-#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 
 /**
  * The version of the ABI this library implements.
