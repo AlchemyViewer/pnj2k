@@ -41,8 +41,12 @@ The first release.
   `OutOfMemory` where the system refuses a decode's memory, `DataMismatch`
   and `Cancelled`.
 - `Limits` on the image's size, components and tiles, the code-blocks and
-  precincts per tile, the bytes of a tile's layout (`max_layout_bytes`) and
-  the bytes of samples a decode holds.
+  precincts per tile, the bytes of a tile's layout (`max_layout_bytes`),
+  the bytes of samples a decode holds, and the progression volumes a
+  tile's walk takes from its POC segments (`max_progression_volumes`), past
+  which a decode warns (`Warning::TooManyVolumes`) rather than fails; in
+  the C API, `pnj2k_parse_params.max_progression_volumes`, where its
+  reserved field was.
 - `Codestream::comments`, read as ISO/IEC 8859-15 (Latin-9) by
   `Comment::text`, and `Codestream::jp2_header`; a decode applies a JP2
   file's palette and channel definitions.

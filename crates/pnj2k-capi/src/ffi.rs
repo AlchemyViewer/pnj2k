@@ -134,11 +134,7 @@ versioned!(
 // SAFETY: two nullable function pointers, a raw pointer and an integer.
 unsafe impl Plain for pnj2k_allocator {}
 // SAFETY: integers.
-unsafe impl Plain for pnj2k_parse_params {
-    fn reserved_zero(&self) -> bool {
-        self.reserved == 0
-    }
-}
+unsafe impl Plain for pnj2k_parse_params {}
 // SAFETY: raw pointers and integers.
 unsafe impl Plain for pnj2k_decode_params {
     fn reserved_zero(&self) -> bool {

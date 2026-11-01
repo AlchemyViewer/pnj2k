@@ -76,7 +76,9 @@ positions of the reference grid. For the position-driven orders it merges
 each component and resolution's precincts by where each starts, through a
 heap of one cursor per resolution; for every order it passes over a layer,
 resolution or volume whose packets have all been reached in one step. A
-tile's walk takes at most 256 progression volumes.
+tile's walk takes at most `Limits::max_progression_volumes` progression
+volumes, 1024 by default, and a tile whose POC segments give more warns
+(`Warning::TooManyVolumes`) as it is read.
 
 Reading can be resumable: every change a packet makes (tag-tree nodes,
 code-block state, the precinct's counts) is logged as the state before it,

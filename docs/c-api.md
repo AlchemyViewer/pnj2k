@@ -223,9 +223,13 @@ gives `PNJ2K_INVALID_ARGUMENT`.
 | `max_code_blocks` | the most code-blocks, and the most precincts, in one tile | 2^24 |
 | `max_decoded_bytes` | the most memory a decode may take for samples: the output, the working planes, the inverse transform's strips and lines, the code-block decoder's buffers, and what the decoder keeps for each component | 1 GiB |
 | `max_layout_bytes` | the most memory the layout of code-blocks, precincts and their tag trees, with the contributions its packets add, may take: one tile's for a decode or a reach, every tile's together for an extended codestream | 256 MiB |
+| `max_progression_volumes` | the most progression volumes a tile's walk through its packets takes from its POC marker segments | 1024 |
 
 The limits refuse images too large for the caller with
-`PNJ2K_LIMIT_EXCEEDED` before anything is allocated for them.
+`PNJ2K_LIMIT_EXCEEDED` before anything is allocated for them. The volume
+limit refuses nothing: a tile whose POC segments give more volumes is
+walked through that many, and the decode warns
+`PNJ2K_WARNING_TOO_MANY_VOLUMES`, which strict mode fails on.
 
 ## Codestreams: parse once, decode many
 

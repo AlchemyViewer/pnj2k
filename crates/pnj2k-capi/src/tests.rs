@@ -96,7 +96,7 @@ fn parse_params() -> pnj2k_parse_params {
         max_height: 0,
         max_components: 0,
         max_tiles: 0,
-        reserved: 0,
+        max_progression_volumes: 0,
         max_layout_bytes: 0,
     }
 }
@@ -496,8 +496,8 @@ fn struct_layouts_are_the_abi() {
     });
     layout!(pnj2k_parse_params, size 64, min 64, {
         struct_size: 0, max_area: 8, max_code_blocks: 16, max_decoded_bytes: 24, mode: 32,
-        max_width: 36, max_height: 40, max_components: 44, max_tiles: 48, reserved: 52,
-        max_layout_bytes: 56,
+        max_width: 36, max_height: 40, max_components: 44, max_tiles: 48,
+        max_progression_volumes: 52, max_layout_bytes: 56,
     });
     layout!(pnj2k_decode_params, size 72, min 72, {
         struct_size: 0, parse: 8, cancel: 16, reduce: 24, first_component: 28,
@@ -568,16 +568,6 @@ unsafe fn poke<T>(target: &mut T, offset: usize, value: u32) {
 fn reserved_fields_are_refused_set_and_written_zero() {
     let data = sample(1);
     let dec = Dec::new();
-    // The parse parameters' last four bytes.
-    let mut pp = parse_params();
-    // SAFETY: bytes 52 to 56 of a 56-byte struct.
-    unsafe { poke(&mut pp, 52, 1) };
-    let mut cs = null_mut();
-    // SAFETY: valid decoder, data, params and out pointer.
-    let s = unsafe { pnj2k_codestream_parse(dec.0, data.as_ptr(), data.len(), &pp, &mut cs) };
-    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
-    assert!(dec.error().contains("reserved"), "{}", dec.error());
-    assert!(cs.is_null());
     // The image's four bytes after `format`.
     let mut buf = [0u8; 64];
     let mut img = image(&mut buf);
@@ -1187,6 +1177,38 @@ fn parse_params_set_the_mode_and_limits() {
         let s = pnj2k_codestream_decode(dec.0, cs, data.as_ptr(), data.len(), null(), &mut img);
         assert_eq!(s, PNJ2K_LIMIT_EXCEEDED);
         pnj2k_codestream_free(cs);
+        // The volume limit holds a tile's walk, and a decode warns past it:
+        // here a POC of two volumes, each of every packet.
+        let mut poc = data.clone();
+        let at = poc.windows(2).position(|w| w == [0xFF, 0x64]).unwrap();
+        let volume = [0, 0, 0, 1, 33, 1, 0];
+        let segment = [0xFF, 0x5F, 0, 16].into_iter().chain(volume).chain(volume);
+        poc.splice(at..at, segment);
+        pp = parse_params();
+        pp.max_progression_volumes = 1;
+        p.parse = &pp;
+        let mut buf = [0u8; 64];
+        let mut img = image(&mut buf);
+        let s = pnj2k_decode(dec.0, poc.as_ptr(), poc.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 1);
+        let mut w = warning();
+        assert_eq!(pnj2k_decoder_warning(dec.0, 0, &mut w), PNJ2K_OK);
+        let kind = pnj2k_warning_kind::PNJ2K_WARNING_TOO_MANY_VOLUMES;
+        assert_eq!((w.kind, w.tile), (kind as u32, 0));
+        pp.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+        p.parse = &pp;
+        let mut buf = [0u8; 64];
+        let mut img = image(&mut buf);
+        let s = pnj2k_decode(dec.0, poc.as_ptr(), poc.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_STRICT);
+        pp.max_progression_volumes = 0;
+        p.parse = &pp;
+        let mut buf = [0u8; 64];
+        let mut img = image(&mut buf);
+        let s = pnj2k_decode(dec.0, poc.as_ptr(), poc.len(), &p, &mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 0);
     }
 }
 

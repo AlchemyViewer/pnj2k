@@ -243,6 +243,14 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
+    /// A tile's POC marker segments give more progression volumes than
+    /// [`Limits::max_progression_volumes`](crate::Limits::max_progression_volumes).
+    /// The tile's packets are read through the volumes up to the limit;
+    /// those only later volumes give are not.
+    TooManyVolumes {
+        /// The tile.
+        tile: u32,
+    },
 }
 
 impl fmt::Display for Warning {
@@ -319,6 +327,9 @@ impl fmt::Display for Warning {
                 f,
                 "the colour transform could not be applied to tile {tile}"
             ),
+            Warning::TooManyVolumes { tile } => {
+                write!(f, "more progression volumes than the limit in tile {tile}")
+            }
         }
     }
 }

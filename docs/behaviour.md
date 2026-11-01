@@ -39,7 +39,8 @@ rest.
 ## Limits
 
 `Limits`, given to `Codestream::parse_with_limits` and kept by every
-decode of the codestream, bound what headers can make the crate allocate:
+decode of the codestream, bound what headers can make the crate allocate
+and how many progression volumes a tile's walk takes:
 
 | Limit | Bounds | Default |
 |---|---|---|
@@ -49,13 +50,19 @@ decode of the codestream, bound what headers can make the crate allocate:
 | `max_code_blocks` | the code-blocks, and the precincts, in one tile, checked as it is laid out | 2^24 |
 | `max_layout_bytes` | the memory a tile's layout of code-blocks, precincts and tag trees takes, with the contributions its packets add, counted as their list grows: one tile's for a decode or a reach, every tile's together for a codestream `extend` has read | 256 MiB |
 | `max_decoded_bytes` | the memory a decode takes for samples: its output, or the caller's buffer standing for it, its working planes, those of tiles decoded whole included, the strips and lines of its inverse transform, each at the most any tile needs of it, its code-block decoder's flags and magnitudes at the largest code-block the coding styles allow, and what it keeps for each component of a tile, whichever it decodes; spread over threads, a code-block decoder per thread, the rows of code-blocks decoded ahead, and each thread's copy of the codewords of the tile's largest code-block, counted as each tile is laid out | 1 GiB |
+| `max_progression_volumes` | the progression volumes a tile's walk through its packets takes from its POC segments, each of which costs a step for every component and resolution it covers | 1,024 |
 
-Each is refused with `Error::LimitExceeded`. Whatever else a parse holds
-grows with the length of the data, not with what its headers claim: a
-parse whose tile-part headers would have it hold coding parameters for
-more tile-components than the data has bytes (at least 65,536) fails with
-`Error::LimitExceeded` before holding them, which no conforming codestream
-does.
+Each but `max_progression_volumes` is refused with `Error::LimitExceeded`.
+A tile whose POC segments give more volumes than `max_progression_volumes`
+is walked through that many: its packets that only later volumes give are
+not read, and the decode warns (`Warning::TooManyVolumes`), which strict
+mode fails on.
+
+Whatever else a parse holds grows with the length of the data, not with
+what its headers claim: a parse whose tile-part headers would have it hold
+coding parameters for more tile-components than the data has bytes (at
+least 65,536) fails with `Error::LimitExceeded` before holding them, which
+no conforming codestream does.
 
 A decode reserves its output and working planes before it fills them.
 Where the system refuses that memory, the decode fails with
@@ -137,8 +144,10 @@ decoder that uses every whole packet:
 ## Compliance classes
 
 ISO/IEC 15444-4 (ITU-T T.803) Annex A bounds what a decoder of each
-compliance class must decode. Where a codestream asks for more than the
-decoder holds, it decodes what those bounds allow, as conforming:
+compliance class must decode, and lets a decoder stop parsing at its
+resource limits and decode what came before (A.1.3 to A.1.5). Where a
+codestream asks for more than the decoder holds, it decodes what those
+bounds allow:
 
 - **Deep code-blocks** (A.1.6). A code-block of more than 62 bit-planes,
   which only a large region-of-interest shift can give (Mb is at most 37,
@@ -149,6 +158,12 @@ decoder holds, it decodes what those bounds allow, as conforming:
   the passes of a code-block's most significant M bit-planes, M being 30
   in the highest class. A coefficient of the region keeps every bit it
   has, since its bits lie in the code-block's top Mb planes.
+- **Progression volumes** (A.1.11). The classes above 0 put no explicit
+  limit on the progression order changes a codestream holds, so a tile's
+  walk takes as many volumes from its POC segments as
+  `Limits::max_progression_volumes` allows, 1,024 by default, and warns
+  where they give more (`Warning::TooManyVolumes`). Raising the limit walks
+  them all.
 
 ## Damage
 
@@ -187,8 +202,7 @@ In lenient mode:
   QCC or RGN in a tile-part other than its tile's first, a main header
   segment in a tile-part header, or a second POC in one header (A.6.6
   allows one). An SOT or EOC marker in a tile-part header ends that header,
-  and the tile-part has no packet data. A tile's walk takes at most 256
-  progression volumes from its POC segments; it ignores the rest.
+  and the tile-part has no packet data.
 - **Repeated segments.** A second COD or QCD in one header is used in place
   of the first (`Warning::DuplicateSegment`).
 - **Marker segment lengths.** In a main header, a segment whose length ends

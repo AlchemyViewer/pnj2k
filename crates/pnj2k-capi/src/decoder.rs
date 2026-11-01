@@ -256,6 +256,7 @@ fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
         Warning::ColourTransformSkipped { tile } => {
             (PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED, 0, 0, *tile)
         }
+        Warning::TooManyVolumes { tile } => (PNJ2K_WARNING_TOO_MANY_VOLUMES, 0, 0, *tile),
         _ => (PNJ2K_WARNING_OTHER, 0, 0, 0),
     }
 }
@@ -522,6 +523,9 @@ pub(crate) unsafe fn parse_options(
     }
     if p.max_layout_bytes != 0 {
         l = l.max_layout_bytes(p.max_layout_bytes);
+    }
+    if p.max_progression_volumes != 0 {
+        l = l.max_progression_volumes(p.max_progression_volumes);
     }
     Ok((mode, l))
 }

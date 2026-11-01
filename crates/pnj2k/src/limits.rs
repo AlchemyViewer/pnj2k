@@ -53,6 +53,21 @@ pub struct Limits {
     /// every tile's together for a codestream that
     /// [`extend`](crate::Codestream::extend) has read.
     pub max_layout_bytes: u64,
+    /// The most progression volumes a tile's walk through its packets
+    /// takes from its POC marker segments.
+    ///
+    /// T.800 bounds the progressions of one POC segment, not of a tile,
+    /// whose tile-part headers may each add a segment, and each volume
+    /// costs the walk a step for every component and resolution it covers,
+    /// even once its packets have all been read. Unlike the other limits,
+    /// this one refuses nothing: a tile whose POC segments give more
+    /// volumes is walked through the first this many, its packets that
+    /// only later volumes give are not read, and the decode warns of it
+    /// with [`Warning::TooManyVolumes`](crate::Warning::TooManyVolumes),
+    /// which strict mode fails on. T.803 A.1.3 to A.1.5 likewise let a
+    /// decoder stop parsing at its resource limits and decode what came
+    /// before.
+    pub max_progression_volumes: u32,
 }
 
 impl Default for Limits {
@@ -66,6 +81,7 @@ impl Default for Limits {
             max_code_blocks: 1 << 24,
             max_decoded_bytes: 1 << 30,
             max_layout_bytes: 1 << 28,
+            max_progression_volumes: 1024,
         }
     }
 }
@@ -124,6 +140,13 @@ impl Limits {
     #[must_use]
     pub fn max_layout_bytes(mut self, value: u64) -> Self {
         self.max_layout_bytes = value;
+        self
+    }
+
+    /// Sets [`max_progression_volumes`](Self::max_progression_volumes).
+    #[must_use]
+    pub fn max_progression_volumes(mut self, value: u32) -> Self {
+        self.max_progression_volumes = value;
         self
     }
 }

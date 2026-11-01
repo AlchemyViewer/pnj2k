@@ -117,8 +117,11 @@ contract.
 allocate: the image's width, height and area, its components and tiles,
 the code-blocks and precincts per tile, the memory a tile's layout takes,
 and the bytes of samples a decode holds, each checked before what it
-bounds is allocated. Where the system refuses memory for a decode's
-samples or working planes, the decode fails with [`Error::OutOfMemory`].
+bounds is allocated. [`Limits::max_progression_volumes`] bounds instead
+the progression volumes a tile's walk takes from its POC segments, and
+past it a decode warns rather than fails. Where the system refuses memory
+for a decode's samples or working planes, the decode fails with
+[`Error::OutOfMemory`].
 
 ```rust
 let grey = vec![128u8; 8 * 8];

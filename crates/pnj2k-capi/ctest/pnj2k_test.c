@@ -153,7 +153,7 @@ static void test_layout(void) {
     LAYOUT_FIELD(pnj2k_parse_params, max_height, 40);
     LAYOUT_FIELD(pnj2k_parse_params, max_components, 44);
     LAYOUT_FIELD(pnj2k_parse_params, max_tiles, 48);
-    LAYOUT_FIELD(pnj2k_parse_params, reserved, 52);
+    LAYOUT_FIELD(pnj2k_parse_params, max_progression_volumes, 52);
     LAYOUT_FIELD(pnj2k_parse_params, max_layout_bytes, 56);
     LAYOUT_END(pnj2k_parse_params, 64);
 

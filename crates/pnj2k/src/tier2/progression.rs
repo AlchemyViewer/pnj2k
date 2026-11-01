@@ -17,12 +17,6 @@ use std::ops::{ControlFlow, Range};
 use crate::codestream::{Poc, Progression, Rect};
 use crate::tile::Tile;
 
-/// The most progression volumes a tile's walk takes. T.800 bounds the
-/// volumes of one POC marker segment, not of a tile, whose tile-part headers
-/// may each add a segment; every volume costs a step for each component and
-/// resolution it covers even when its packets have all been read.
-const MAX_VOLUMES: usize = 256;
-
 /// A packet: one layer of one precinct of one resolution of one component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Packet {
@@ -119,33 +113,37 @@ pub(crate) struct Order<'s> {
     tile: Rect,
     layers: u16,
     order: Progression,
+    /// The progression volumes the POC segments give, as many as the walk
+    /// takes.
     pocs: &'s [Poc],
     walk: &'s mut Walk,
 }
 
 impl<'s> Order<'s> {
+    /// The walk of a tile of area `tile`, `layers` layers and progression
+    /// order `order`, through the first `max_volumes` of the volumes `pocs`
+    /// gives. Every volume costs a step for each component and resolution
+    /// it covers even when its packets have all been read, so the walk
+    /// takes no more than that many.
     pub(crate) fn new(
         tile: Rect,
         layers: u16,
         order: Progression,
         pocs: &'s [Poc],
+        max_volumes: usize,
         walk: &'s mut Walk,
     ) -> Self {
         Self {
             tile,
             layers,
             order,
-            pocs,
+            pocs: &pocs[..pocs.len().min(max_volumes)],
             walk,
         }
     }
 
-    /// Progression volume `i`: the tile's one where it has no POC, and
-    /// none past [`MAX_VOLUMES`].
+    /// Progression volume `i`: the tile's one where it has no POC.
     fn volume(&self, t: &Tile, i: usize) -> Option<Volume> {
-        if i >= MAX_VOLUMES {
-            return None;
-        }
         let max_res = t.comps.iter().map(|c| c.levels + 1).max().unwrap_or(0);
         let n = t.comps.len() as u16;
         if self.pocs.is_empty() {
@@ -416,7 +414,14 @@ mod tests {
             tile.layout(&cs, rect, p).unwrap();
             assert_eq!(tile.precincts.len(), 512);
             let mut walk = Walk::default();
-            let mut order = Order::new(rect, p.layers, p.progression, &p.pocs, &mut walk);
+            let mut order = Order::new(
+                rect,
+                p.layers,
+                p.progression,
+                &p.pocs,
+                usize::MAX,
+                &mut walk,
+            );
             STEPS.with(|s| s.set(0));
             let mut packets = 0;
             let walked = order.visit(&mut tile, |_, _| {
@@ -452,7 +457,7 @@ mod tests {
             assert!(t.precincts.is_empty());
             let mut walk = Walk::default();
             STEPS.with(|s| s.set(0));
-            let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, &mut walk);
+            let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, usize::MAX, &mut walk);
             assert!(
                 order
                     .visit(&mut t, |_, _| ControlFlow::Break(()))
@@ -494,7 +499,7 @@ mod tests {
         let mut t = tile_of(&g);
         let mut walk = Walk::default();
         STEPS.with(|s| s.set(0));
-        let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, &mut walk);
+        let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, usize::MAX, &mut walk);
         let mut packets = 0;
         let walked = order.visit(&mut t, |_, _| {
             packets += 1;
@@ -850,7 +855,7 @@ mod tests {
             let mut stops: Vec<usize> = stops.into_iter().collect();
             loop {
                 let stop = stops.first().copied();
-                let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, &mut walk);
+                let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, usize::MAX, &mut walk);
                 let walked = order.visit(&mut t, |t, p| {
                     if Some(got.len()) == stop {
                         t.precincts[p.index as usize].visited -= 1;

@@ -336,6 +336,12 @@ typedef enum pnj2k_warning_kind {
    * The colour transform could not be applied to `tile`.
    */
   PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED = 15,
+  /**
+   * `tile`'s POC marker segments give more progression volumes than
+   * `pnj2k_parse_params.max_progression_volumes`; packets only later
+   * volumes give are not read.
+   */
+  PNJ2K_WARNING_TOO_MANY_VOLUMES = 16,
 } pnj2k_warning_kind;
 
 /**
@@ -546,8 +552,9 @@ typedef struct pnj2k_info {
  * How to parse a codestream: its mode and the largest image it may
  * describe. All zeros are the defaults: lenient mode, at most 65535
  * samples per side, an area of 65535 times 65535, 16384 components,
- * 65535 tiles, 2^24 code-blocks per tile, decodes of up to 1 GiB and tile
- * layouts of up to 256 MiB.
+ * 65535 tiles, 2^24 code-blocks per tile, decodes of up to 1 GiB, tile
+ * layouts of up to 256 MiB and walks of up to 1024 progression volumes
+ * per tile.
  */
 typedef struct pnj2k_parse_params {
   /**
@@ -592,9 +599,12 @@ typedef struct pnj2k_parse_params {
    */
   uint32_t max_tiles;
   /**
-   * Must be zero; reserved for a later field.
+   * The most progression volumes a tile's walk through its packets takes
+   * from its POC marker segments; 0 for the default, 1024. A tile whose
+   * POC segments give more is walked through that many, and the decode
+   * warns `PNJ2K_WARNING_TOO_MANY_VOLUMES`, which strict mode fails on.
    */
-  uint32_t reserved;
+  uint32_t max_progression_volumes;
   /**
    * The most memory the layout of code-blocks, precincts and their tag
    * trees, with the contributions its packets add, may take, in bytes:

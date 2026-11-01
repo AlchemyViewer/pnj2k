@@ -1091,7 +1091,8 @@ fn walk(
     tp: &TileParams,
 ) -> Result<Vec<Packet>, Error> {
     let mut packets = Vec::new();
-    let mut order = crate::tier2::Order::new(rect, tp.layers, tp.progression, &tp.pocs, walk);
+    let mut order =
+        crate::tier2::Order::new(rect, tp.layers, tp.progression, &tp.pocs, usize::MAX, walk);
     let _ = order.visit(layout, |_, p| {
         packets.push(p);
         ControlFlow::Continue(())

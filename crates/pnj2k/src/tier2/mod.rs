@@ -453,6 +453,11 @@ pub(crate) fn read(
         }
         Headers::Inline => {}
     }
+    // The walk takes no more volumes than the limit allows.
+    let max_volumes = usize::try_from(cs.limits.max_progression_volumes).unwrap_or(usize::MAX);
+    if p.pocs.len() > max_volumes {
+        w.push(Warning::TooManyVolumes { tile: t })?;
+    }
     let mut r = Reader {
         cs,
         data,
@@ -483,7 +488,14 @@ pub(crate) fn read(
         wait: 0,
     };
     let mut walk = std::mem::take(&mut r.s.walk);
-    let mut order = Order::new(rect, p.layers, p.progression, &p.pocs, &mut walk);
+    let mut order = Order::new(
+        rect,
+        p.layers,
+        p.progression,
+        &p.pocs,
+        max_volumes,
+        &mut walk,
+    );
     let walked = order.visit(tile, |tile, pkt| r.packet(pkt, tile));
     r.s.walk = walk;
     if let Some(res) = resume {
@@ -1250,9 +1262,22 @@ mod tests {
     ) -> Result<(), Error> {
         use crate::{Codestream, Mode};
         let cs = Codestream::parse(data, Mode::Lenient).unwrap();
+        read_parsed(&cs, data, tile, w, s, resume)
+    }
+
+    /// Reads tile 0's packets from `data`, parsed as `cs`, as
+    /// [`read_tile`] does.
+    fn read_parsed(
+        cs: &crate::Codestream,
+        data: &[u8],
+        tile: &mut Tile,
+        w: &mut Warnings,
+        s: &mut Scratch,
+        resume: Option<&mut Resume>,
+    ) -> Result<(), Error> {
         let (p, rect) = (cs.tile_params(0), cs.siz.tile_rect(0));
         if tile.comps.is_empty() {
-            tile.layout(&cs, rect, p)?;
+            tile.layout(cs, rect, p)?;
         }
         let resolutions: Vec<_> = p.comps.iter().map(|c| Some(c.style.levels)).collect();
         let styles: Vec<_> = p.comps.iter().map(|c| c.style.block_style).collect();
@@ -1260,7 +1285,7 @@ mod tests {
             resolutions: &resolutions,
             layers: u16::MAX,
         };
-        read(&cs, data, 0, rect, p, tile, &keep, &styles, w, s, resume)
+        read(cs, data, 0, rect, p, tile, &keep, &styles, w, s, resume)
     }
 
     /// Reads tile 0's packets from `data` afresh.
@@ -1824,10 +1849,13 @@ mod tests {
         assert_eq!(cs.tile_params(0).pocs.len(), 1);
     }
 
-    /// A tile's walk takes at most 256 progression volumes: here the 257th
-    /// would hold the tile's one packet.
+    /// A tile's walk takes at most `max_progression_volumes` progression
+    /// volumes, 1024 by default, and warns where its POC segments give
+    /// more, which fails strict mode: here the volume past the limit would
+    /// hold the tile's one packet.
     #[test]
-    fn volumes_past_the_cap_are_not_walked() {
+    fn volumes_past_the_limit_are_warned_of_and_not_walked() {
+        use crate::{Codestream, Limits, Mode};
         let build = |empty: usize| {
             let mut b = header(1, 0, 1, 0);
             let mut body = [0, 0, 0, 0, 33, 1, 0].repeat(empty);
@@ -1837,8 +1865,25 @@ mod tests {
             b.extend_from_slice(&[0xFF, 0xD9]);
             b
         };
-        assert_eq!(fresh(&build(255)).0.len(), 1);
-        assert_eq!(fresh(&build(256)), (vec![], vec![]));
+        let read_with = |data: &[u8], mode: Mode, max: u32| {
+            let limits = Limits::default().max_progression_volumes(max);
+            let cs = Codestream::parse_with_limits(data, mode, limits).unwrap();
+            let mut tile = Tile::default();
+            let mut w = Warnings::new(mode);
+            read_parsed(&cs, data, &mut tile, &mut w, &mut Scratch::default(), None)
+                .map(|()| (contributions(&tile), w.into_vec()))
+        };
+        let past = Warning::TooManyVolumes { tile: 0 };
+        let walked = fresh(&build(1023));
+        assert_eq!((walked.0.len(), walked.1), (1, vec![]));
+        assert_eq!(fresh(&build(1024)), (vec![], vec![past.clone()]));
+        let raised = read_with(&build(1024), Mode::Lenient, 1025).unwrap();
+        assert_eq!((raised.0.len(), raised.1), (1, vec![]));
+        let lowered = read_with(&build(3), Mode::Lenient, 3).unwrap();
+        assert_eq!(lowered, (vec![], vec![past.clone()]));
+        let strict = read_with(&build(3), Mode::Strict, 3);
+        assert_eq!(strict, Err(Error::Strict(past)));
+        assert!(read_with(&build(3), Mode::Strict, 4).is_ok());
     }
 
     #[test]
