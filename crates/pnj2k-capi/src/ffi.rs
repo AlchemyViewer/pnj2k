@@ -4,7 +4,7 @@
 
 use std::alloc::Layout;
 use std::any::Any;
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, CString, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::{ptr, slice};
 
@@ -495,6 +495,51 @@ pub(crate) fn catch<R>(f: impl FnOnce() -> R) -> Result<R, String> {
         f()
     }))
     .map_err(|p| panic_message(&*p))
+}
+
+/// A message for C: `s`, or an empty string where it holds a NUL.
+pub(crate) fn text(s: String) -> CString {
+    CString::new(s).unwrap_or_default()
+}
+
+/// What an entry point runs on: a decoder or an encoder, which keeps what
+/// its last call reported.
+pub(crate) trait Handle {
+    /// Forgets what the last call reported.
+    fn forget(&mut self);
+    /// Makes the codec inside new, after a panic left it in any state.
+    fn reset(&mut self);
+    /// Keeps the message of the call's failure.
+    fn keep(&mut self, message: CString);
+}
+
+/// Runs an entry point on `h`: forgets what the last call reported, and
+/// keeps the failure's message, or the panic's, resetting `h` after one. A
+/// NULL `h` is `PNJ2K_INVALID_ARGUMENT`, with nowhere to keep a message.
+///
+/// # Safety
+///
+/// `h` is NULL or a live decoder or encoder that no other thread is using.
+pub(crate) unsafe fn with<H: Handle>(
+    h: *mut H,
+    f: impl FnOnce(&mut H) -> Result<(), Fail>,
+) -> pnj2k_status {
+    // SAFETY: as this function's contract.
+    let Some(h) = (unsafe { h.as_mut() }) else {
+        return PNJ2K_INVALID_ARGUMENT;
+    };
+    h.forget();
+    let fail = match catch(|| f(h)) {
+        Ok(Ok(())) => return PNJ2K_OK,
+        Ok(Err(fail)) => fail,
+        Err(message) => {
+            h.reset();
+            Fail::Panic(message)
+        }
+    };
+    h.forget();
+    h.keep(text(fail.message()));
+    fail.status()
 }
 
 /// Runs an entry point that takes no decoder, and so keeps no message.

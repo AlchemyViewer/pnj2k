@@ -7,7 +7,8 @@ use pnj2k::{Content, EncodeParams, Encoder, ImageRef, Weighting};
 
 use crate::decoder::refuse_allocated;
 use crate::ffi::{
-    Allocator, Fail, Rows, Side, arg, bytes, catch, overlap, read_in, read_struct, write_out,
+    Allocator, Fail, Handle, Rows, Side, arg, bytes, catch, overlap, read_in, read_struct, with,
+    write_out,
 };
 use crate::types::*;
 
@@ -24,6 +25,31 @@ pub struct pnj2k_encoder {
     bytes: Vec<u8>,
     alloc: Allocator,
     error: CString,
+}
+
+impl Handle for pnj2k_encoder {
+    fn forget(&mut self) {
+        self.error = CString::default();
+    }
+
+    fn reset(&mut self) {
+        self.encoder = Encoder::new(EncodeParams::second_life());
+        self.bytes = Vec::new();
+    }
+
+    fn keep(&mut self, message: CString) {
+        self.error = message;
+    }
+}
+
+/// The `pnj2k_content` `v` names.
+fn content(v: u32) -> Result<Content, Fail> {
+    match v {
+        0 => Ok(Content::Colour),
+        1 => Ok(Content::Data),
+        2 => Ok(Content::Normal),
+        c => Err(arg(format!("content {c} is not a pnj2k_content"))),
+    }
 }
 
 /// Makes an encoder. `alloc`, which may be NULL for the system allocator,
@@ -105,20 +131,18 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
         | PNJ2K_ENCODE_FILL_TRANSPARENT
         | PNJ2K_ENCODE_NO_QUALITY_CAP;
     if p.flags & !known != 0 {
-        return Err(arg(format!("unknown flags {:#x}", p.flags & !known)));
+        return Err(arg(format!(
+            "pnj2k_encode_params.flags has unknown bits {:#x}",
+            p.flags & !known
+        )));
     }
     let has = |f: u32| p.flags & f != 0;
     e = e
         .reversible(has(PNJ2K_ENCODE_REVERSIBLE))
         .flip_rows(has(PNJ2K_ENCODE_FLIP_ROWS))
         .packet_lengths(has(PNJ2K_ENCODE_PACKET_LENGTHS))
-        .fill_transparent(has(PNJ2K_ENCODE_FILL_TRANSPARENT));
-    e = e.content(match p.content {
-        0 => Content::Colour,
-        1 => Content::Data,
-        2 => Content::Normal,
-        c => return Err(arg(format!("content {c} is not a pnj2k_content"))),
-    });
+        .fill_transparent(has(PNJ2K_ENCODE_FILL_TRANSPARENT))
+        .content(content(p.content)?);
     e = match p.weighting {
         0 => e,
         1 => e.weighting(Weighting::Off),
@@ -189,7 +213,7 @@ pub unsafe extern "C" fn pnj2k_encode(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     unsafe {
-        with_encoder(enc, |e| {
+        with(enc, |e| {
             // `out` first, so that an encode whose bytes have nowhere to go
             // does no work.
             let held = read_in(out)?;
@@ -241,35 +265,6 @@ fn image_ref<'a>(src: &pnj2k_source, pixels: &'a [u8]) -> Result<ImageRef<'a>, F
         rows.stride,
         channels,
     ))
-}
-
-/// Runs an entry point on an encoder: clears the last failure, and keeps
-/// the failure's message, or the panic's, resetting the encoder after one.
-///
-/// # Safety
-///
-/// `enc` is NULL or an encoder from `pnj2k_encoder_new` that no other
-/// thread is using.
-unsafe fn with_encoder(
-    enc: *mut pnj2k_encoder,
-    f: impl FnOnce(&mut pnj2k_encoder) -> Result<(), Fail>,
-) -> pnj2k_status {
-    // SAFETY: as this function's contract.
-    let Some(e) = (unsafe { enc.as_mut() }) else {
-        return PNJ2K_INVALID_ARGUMENT;
-    };
-    e.error = CString::default();
-    let fail = match catch(|| f(e)) {
-        Ok(Ok(())) => return PNJ2K_OK,
-        Ok(Err(fail)) => fail,
-        Err(message) => {
-            e.encoder = Encoder::new(EncodeParams::second_life());
-            e.bytes = Vec::new();
-            Fail::Panic(message)
-        }
-    };
-    e.error = CString::new(fail.message()).unwrap_or_default();
-    fail.status()
 }
 
 /// Encodes `img` with `params` into the encoder's own buffer, then into
@@ -350,16 +345,11 @@ pub unsafe extern "C" fn pnj2k_resize(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     unsafe {
-        with_encoder(enc, |_| {
+        with(enc, |_| {
             let src = read_in(image)?;
             let pixels = bytes(src.pixels, src.size)?;
             let img = image_ref(&src, pixels)?;
-            let content = match content {
-                0 => Content::Colour,
-                1 => Content::Data,
-                2 => Content::Normal,
-                c => return Err(arg(format!("content {c} is not a pnj2k_content"))),
-            };
+            let content = self::content(content)?;
             let mut dst = read_in(out)?;
             refuse_allocated(&dst)?;
             if dst.pixels.is_null() {

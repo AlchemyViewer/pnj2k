@@ -5,9 +5,9 @@ use pnj2k::{Codestream, Info, Progression};
 
 use crate::decoder::{
     Params, decode_image, decode_planes, image_info, parse_options, pnj2k_decoder, pnj2k_planes,
-    reach_out, with_decoder,
+    reach_out,
 };
-use crate::ffi::{Fail, arg, bytes, catch, clear_out, guard, write_out};
+use crate::ffi::{Fail, arg, bytes, catch, clear_out, guard, with, write_out};
 use crate::types::*;
 
 /// A parsed codestream: its headers, and where its packet data lies.
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn pnj2k_codestream_parse(
     // SAFETY: as this function's contract.
     unsafe {
         clear_out(out);
-        with_decoder(dec, |d| {
+        with(dec, |d| {
             if out.is_null() {
                 return Err(arg("the pnj2k_codestream* pointer is NULL"));
             }
@@ -174,7 +174,7 @@ pub unsafe extern "C" fn pnj2k_codestream_extend(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     unsafe {
-        with_decoder(dec, |d| {
+        with(dec, |d| {
             let c = cs.as_mut().ok_or_else(|| arg("the codestream is NULL"))?;
             let data = bytes(data, len)?;
             c.cs.extend(data)?;
@@ -306,7 +306,7 @@ pub unsafe extern "C" fn pnj2k_codestream_reach(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     unsafe {
-        with_decoder(dec, |d| {
+        with(dec, |d| {
             let cs = codestream(cs)?;
             let data = bytes(data, len)?;
             let reach = cs.reach(data)?;
@@ -337,7 +337,7 @@ pub unsafe extern "C" fn pnj2k_codestream_image_info(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     unsafe {
-        with_decoder(dec, |_| {
+        with(dec, |_| {
             let cs = codestream(cs)?;
             let params = Params::read(params)?;
             let req = params.request(cs.components().len())?;
@@ -365,7 +365,7 @@ pub unsafe extern "C" fn pnj2k_codestream_decode(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     unsafe {
-        with_decoder(dec, |d| {
+        with(dec, |d| {
             let cs = codestream(cs)?;
             let data = bytes(data, len)?;
             let params = Params::read(params)?;
@@ -396,7 +396,7 @@ pub unsafe extern "C" fn pnj2k_codestream_decode_planes(
     // SAFETY: as this function's contract.
     unsafe {
         clear_out(out);
-        with_decoder(dec, |d| {
+        with(dec, |d| {
             let cs = codestream(cs)?;
             let data = bytes(data, len)?;
             let params = Params::read(params)?;

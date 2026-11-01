@@ -11,8 +11,8 @@ use pnj2k::{
 };
 
 use crate::ffi::{
-    Allocator, Fail, Rows, Side, arg, bytes, catch, clear_out, guard, overlap, read_in,
-    read_struct, status_text, write_out,
+    Allocator, Fail, Handle, Rows, Side, arg, bytes, catch, clear_out, guard, overlap, read_in,
+    read_struct, status_text, text, with, write_out,
 };
 use crate::types::*;
 
@@ -41,41 +41,20 @@ impl pnj2k_decoder {
     }
 }
 
-fn text(s: String) -> CString {
-    CString::new(s).unwrap_or_default()
-}
+impl Handle for pnj2k_decoder {
+    fn forget(&mut self) {
+        self.error = CString::default();
+        self.warnings.clear();
+        self.reach = None;
+    }
 
-/// Runs an entry point on a decoder: clears what the last call reported,
-/// and keeps the failure's message, or the panic's, resetting the decoder
-/// after one.
-///
-/// # Safety
-///
-/// `dec` is NULL or a decoder from `pnj2k_decoder_new` that no other
-/// thread is using.
-pub(crate) unsafe fn with_decoder(
-    dec: *mut pnj2k_decoder,
-    f: impl FnOnce(&mut pnj2k_decoder) -> Result<(), Fail>,
-) -> pnj2k_status {
-    // SAFETY: as this function's contract.
-    let Some(d) = (unsafe { dec.as_mut() }) else {
-        return PNJ2K_INVALID_ARGUMENT;
-    };
-    d.error = CString::default();
-    d.warnings.clear();
-    d.reach = None;
-    let fail = match catch(|| f(d)) {
-        Ok(Ok(())) => return PNJ2K_OK,
-        Ok(Err(fail)) => fail,
-        Err(message) => {
-            d.decoder = Decoder::new();
-            Fail::Panic(message)
-        }
-    };
-    d.warnings.clear();
-    d.reach = None;
-    d.error = text(fail.message());
-    fail.status()
+    fn reset(&mut self) {
+        self.decoder = Decoder::new();
+    }
+
+    fn keep(&mut self, message: CString) {
+        self.error = message;
+    }
 }
 
 /// Makes a decoder. `alloc`, which may be NULL for the system allocator,
@@ -710,7 +689,7 @@ pub unsafe extern "C" fn pnj2k_decode(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     unsafe {
-        with_decoder(dec, |d| {
+        with(dec, |d| {
             let data = bytes(data, len)?;
             let params = Params::read(params)?;
             let (mode, limits) = params.parse_options()?;
@@ -900,7 +879,7 @@ pub unsafe extern "C" fn pnj2k_decode_planes(
     // SAFETY: as this function's contract.
     unsafe {
         clear_out(out);
-        with_decoder(dec, |d| {
+        with(dec, |d| {
             let data = bytes(data, len)?;
             let params = Params::read(params)?;
             let (mode, limits) = params.parse_options()?;
