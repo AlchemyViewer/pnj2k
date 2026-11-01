@@ -96,10 +96,6 @@ impl Allocator {
         out.clear();
         write::main_header(out, header, coded, layers);
         let main = out.len();
-        let floor = params
-            .quality_cap
-            .filter(|_| !params.reversible)
-            .map_or(0, visually_lossless);
         // With packet lengths, the tile-part header grows with the packets
         // it describes: allocate, measure it, and allocate again until it
         // fits what was allowed for it.
@@ -111,7 +107,7 @@ impl Allocator {
         let mut done;
         loop {
             let fixed = main + write::tile_header_len(None) + plt_guess;
-            done = self.allocate(coded, targets, fixed, floor);
+            done = self.allocate(coded, targets, fixed);
             if !params.plt {
                 break;
             }
@@ -141,15 +137,8 @@ impl Allocator {
     }
 
     /// Chooses every layer's threshold, leaving the packets in
-    /// `self.packets`. `fixed` bytes precede the first packet; `floor` is
-    /// the lowest threshold any layer takes.
-    fn allocate(
-        &mut self,
-        coded: &Coded,
-        targets: &[Option<u32>],
-        fixed: usize,
-        floor: u16,
-    ) -> Done {
+    /// `self.packets`. `fixed` bytes precede the first packet.
+    fn allocate(&mut self, coded: &Coded, targets: &[Option<u32>], fixed: usize) -> Done {
         self.reset(coded);
         self.packets.clear();
         self.lens.clear();
@@ -165,8 +154,8 @@ impl Allocator {
                 None => 0,
                 Some(target) => {
                     let room = *target as i64 - (end + eoc) as i64;
-                    let t = self.search(coded, l as u16, prev, floor, room);
-                    self.fill(coded, l as u16, t, floor, room);
+                    let t = self.search(coded, l as u16, prev, room);
+                    self.fill(coded, l as u16, t, room);
                     t
                 }
             };
@@ -180,8 +169,8 @@ impl Allocator {
     }
 
     /// The threshold for layer `l` whose packets take the most bytes no
-    /// more than `room`, no higher than `prev` and no lower than `floor`.
-    fn search(&mut self, coded: &Coded, l: u16, prev: u16, floor: u16, room: i64) -> u16 {
+    /// more than `room`, no higher than `prev`.
+    fn search(&mut self, coded: &Coded, l: u16, prev: u16, room: i64) -> u16 {
         let size = |s: &mut Self, t: u16| s.layer(coded, l, t, false) as i64;
         // With no new passes the layer is its empty packets: where even they
         // do not fit, it takes nothing.
@@ -189,13 +178,12 @@ impl Allocator {
         if empty > room {
             return prev;
         }
-        let floor = floor.min(prev);
-        let all = size(self, floor);
+        let all = size(self, 0);
         if all <= room {
-            return floor;
+            return 0;
         }
         // hi fits, lo does not: find the lowest threshold that fits.
-        let (mut lo, mut hi) = (floor, prev);
+        let (mut lo, mut hi) = (0, prev);
         let (mut s_lo, mut s_hi) = (all, empty);
         let slack = ((room - empty).max(0) as f64 * TOLERANCE) as i64;
         let mut stalls = 0;
@@ -239,7 +227,7 @@ impl Allocator {
     /// hull point, steepest first, kept where the layer still fits. A
     /// layer's sizes jump where a large pass crosses the threshold, and
     /// smaller passes of other blocks just below it can take the bytes.
-    fn fill(&mut self, coded: &Coded, l: u16, t: u16, floor: u16, room: i64) {
+    fn fill(&mut self, coded: &Coded, l: u16, t: u16, room: i64) {
         const TRIES: usize = 64;
         let mut used = self.layer(coded, l, t, false) as i64;
         if used >= room {
@@ -250,9 +238,7 @@ impl Allocator {
         for (i, b) in coded.blocks.iter().enumerate() {
             let points = coded.points(b);
             let k = taken(points, self.forced[i], t);
-            if let Some(p) = points.get(k)
-                && p.slope > floor
-            {
+            if let Some(p) = points.get(k) {
                 cands.push((p.slope, i as u32));
             }
         }

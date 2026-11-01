@@ -65,6 +65,8 @@ pub(crate) struct Band {
     /// The image's weighted squared error a unit squared error in one of
     /// the band's quantised coefficients makes.
     pub(crate) weight: f64,
+    /// The visual weight within `weight`, which the quality cap leaves out.
+    pub(crate) visual: f64,
 }
 
 /// A coded code-block: where its codeword lies, and its hull.
@@ -298,15 +300,16 @@ impl Encoder {
         // lossless encode takes everything. Below 64 KB the budget is left
         // alone: skipping saves little there, and the fill after each
         // layer's search may want points far below its threshold. The
-        // quality cap's floor bounds nothing here: a plane's slope, taken
-        // over its passes, is no guide to the slopes of the passes at the
-        // floor.
+        // quality cap ends each block's hull but skips nothing: a plane's
+        // slope, taken over its passes, is no guide to the slopes of the
+        // passes at the cap.
         let budget = targets
             .iter()
             .rev()
             .find_map(|t| *t)
             .filter(|&b| irreversible && params.skip_passes && b >= MIN_SKIP_BUDGET);
-        self.code_blocks(w, h, irreversible, budget);
+        let cap = params.quality_cap.filter(|_| irreversible);
+        self.code_blocks(w, h, irreversible, budget, cap);
         self.set_guard_bits(irreversible);
         let header = write::Header {
             width: img.width,
@@ -439,6 +442,7 @@ impl Encoder {
                         mant,
                         mb: 0,
                         weight: delta * delta * gain * colour * visual,
+                        visual,
                     });
                     blocks += bw * bh;
                 }
@@ -460,8 +464,18 @@ impl Encoder {
     /// at which the blocks coded so far would already fill the layer's
     /// `budget`, which more blocks only raise. A block stops after a
     /// bit-plane whose slope falls an octave below the bound; an LL block
-    /// codes every pass.
-    fn code_blocks(&mut self, w: usize, h: usize, irreversible: bool, budget: Option<u32>) {
+    /// codes every pass. With the quality `cap`, a mean squared error per
+    /// sample, each block's hull ends at its band's floor: the slope below
+    /// which passes would take the image's plain error under the cap,
+    /// weighted as the band's slopes are.
+    fn code_blocks(
+        &mut self,
+        w: usize,
+        h: usize,
+        irreversible: bool,
+        budget: Option<u32>,
+        cap: Option<f64>,
+    ) {
         let regions = regions(w, h, self.coded.levels);
         let frac = if irreversible { kernels::FRAC } else { 0 };
         self.forecast.clear();
@@ -479,6 +493,9 @@ impl Encoder {
         for bi in order {
             let band = self.coded.bands[bi];
             let c = usize::from(band.comp);
+            // The cap holds the image's plain error, so a band weighted
+            // down has its floor lowered with its slopes.
+            let floor = cap.map_or(0, |mse| alloc::visually_lossless(mse * band.visual));
             // The multiplier that takes the band's samples, as the
             // transform left them, to quantised magnitudes with their
             // fraction bits.
@@ -547,6 +564,7 @@ impl Encoder {
                         &self.lens,
                         band.weight,
                         !irreversible,
+                        floor,
                         &mut self.coded.hull,
                     );
                     self.coded.blocks[index] = Block {
@@ -866,14 +884,15 @@ pub(crate) fn log_slope(slope: f64) -> u16 {
 
 /// A code-block's hull (Taubman and Marcellin, section 8.2), from the
 /// passes coded, their lengths and the distortion each removes, weighted:
-/// the points whose slopes fall strictly, appended to `out`. A reversible
-/// block's last pass is always a point, so that a threshold of zero takes
-/// every pass.
+/// the points whose slopes fall strictly and stay above `floor`, appended
+/// to `out`. A reversible block's last pass is always a point, so that a
+/// threshold of zero takes every pass.
 fn hull_points(
     passes: &[PassOut],
     lens: &[u32],
     weight: f64,
     reversible: bool,
+    floor: u16,
     out: &mut Vec<Point>,
 ) {
     let start = out.len();
@@ -912,6 +931,9 @@ fn hull_points(
     // last kept one's replaces it.
     for i in 1..pts.len() {
         let s = log_slope(slope(pts[i - 1], pts[i]));
+        if s <= floor {
+            break;
+        }
         while out.len() > start && out.last().is_some_and(|q: &Point| q.slope <= s) {
             out.pop();
         }

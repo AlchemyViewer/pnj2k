@@ -200,6 +200,36 @@ fn skipping_passes_leaves_every_layer_as_it_was() {
     }
 }
 
+#[test]
+fn the_quality_cap_holds_the_image_error_whatever_the_weighting() {
+    // A last layer twice the raw image: the cap, not the size, ends it.
+    let (w, h, n) = (128u32, 128u32, 3u8);
+    let px = texture(w, h, n, 5);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, n);
+    let capped = |weighting| {
+        let params = EncodeParams::second_life().weighting(weighting).rate(2.0);
+        let bytes = Encoder::new(params).encode(&image).unwrap();
+        let (out, ..) = decode_all(&bytes, 0);
+        (psnr(&out, &px), bytes.len())
+    };
+    let (plain, plain_len) = capped(Weighting::Off);
+    for weighting in [
+        Weighting::Chroma,
+        Weighting::Distance(17.5),
+        Weighting::Distance(52.0),
+    ] {
+        let (q, len) = capped(weighting);
+        assert!(
+            (q - plain).abs() < 0.05,
+            "{weighting:?}: {q} dB against {plain}"
+        );
+        assert!(
+            len.abs_diff(plain_len) * 100 < plain_len,
+            "{weighting:?}: {len} bytes against {plain_len}"
+        );
+    }
+}
+
 /// Each layer ends within its size, or, where even its empty packets
 /// overshoot it, takes nothing past them: one byte a packet (one precinct
 /// a resolution), and the end of codestream marker after the last.

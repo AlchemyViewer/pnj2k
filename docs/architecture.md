@@ -213,7 +213,8 @@ eighth of the raw image (and one more with no limit when lossless).
   counted: the main and tile-part headers and every packet header, the tag
   trees and length codes run as they will be written, empty packets
   included. A fill then adds blocks' next points, steepest first, where the
-  layer still fits. The quality cap is a floor no threshold goes below.
+  layer still fits. The quality cap ends each block's hull where its passes
+  would take the image's own error under the cap, whatever the weighting.
 - **Weights** take a unit squared error in a band's quantised coefficient to
   the image: the step squared, the band's synthesis energy gain, the inverse
   colour transform's column energy and the visual weight (`Weighting`):

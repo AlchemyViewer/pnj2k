@@ -174,8 +174,9 @@ impl EncodeParams {
 
     /// The mean squared error per sample, in 8-bit code values, past which
     /// the encoder adds no more passes however large the last layer may
-    /// be, or `None` to fill every layer to its size. The default sits
-    /// where differences stop being visible.
+    /// be, or `None` to fill every layer to its size. The error is the
+    /// image's own, whatever the [`Weighting`]. The default sits where
+    /// differences stop being visible.
     pub fn quality_cap(mut self, mse: Option<f64>) -> Self {
         self.quality_cap = mse;
         self
