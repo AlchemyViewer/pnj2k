@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 
 /*
- * pnj2k: a JPEG 2000 Part 1 decoder, and an encoder for Second Life's
- * upload profile.
+ * pnj2k: a JPEG 2000 Part 1 decoder and encoder, with Second Life's
+ * upload profile as an encoder preset.
  *
  * ABI
  *   Check pnj2k_abi_version() == PNJ2K_ABI_VERSION once, before any other
@@ -78,7 +78,7 @@
  * a status, or a field in a struct's `reserved` bytes or at its end, which
  * `struct_size` tells apart, does not.
  */
-#define PNJ2K_ABI_VERSION 2
+#define PNJ2K_ABI_VERSION 3
 
 /**
  * `pnj2k_decode_params.flags`: writes the last row first, as images
@@ -165,6 +165,221 @@
  * size.
  */
 #define PNJ2K_ENCODE_NO_QUALITY_CAP (1 << 20)
+
+/**
+ * `pnj2k_codestream_params.fields`: `tile_width`, `tile_height`,
+ * `tile_x0` and `tile_y0` set.
+ */
+#define PNJ2K_CS_TILES (1 << 0)
+
+/**
+ * `pnj2k_codestream_params.fields`: `tile_parts` set.
+ */
+#define PNJ2K_CS_TILE_PARTS (1 << 1)
+
+/**
+ * `pnj2k_codestream_params.fields`: `tile_allocation` set.
+ */
+#define PNJ2K_CS_TILE_ALLOCATION (1 << 2)
+
+/**
+ * `pnj2k_codestream_params.fields`: `levels` set.
+ */
+#define PNJ2K_CS_LEVELS (1 << 3)
+
+/**
+ * `pnj2k_codestream_params.fields`: `colour_transform` set.
+ */
+#define PNJ2K_CS_COLOUR_TRANSFORM (1 << 4)
+
+/**
+ * `pnj2k_codestream_params.fields`: `block_width` and `block_height` set.
+ */
+#define PNJ2K_CS_CODE_BLOCKS (1 << 5)
+
+/**
+ * `pnj2k_codestream_params.fields`: `block_style` set.
+ */
+#define PNJ2K_CS_BLOCK_STYLE (1 << 6)
+
+/**
+ * `pnj2k_codestream_params.fields`: `precincts` and `precinct_count` set.
+ */
+#define PNJ2K_CS_PRECINCTS (1 << 7)
+
+/**
+ * `pnj2k_codestream_params.fields`: `progression` set.
+ */
+#define PNJ2K_CS_PROGRESSION (1 << 8)
+
+/**
+ * `pnj2k_codestream_params.fields`: `progression_changes` and
+ * `progression_change_count` set.
+ */
+#define PNJ2K_CS_PROGRESSION_CHANGES (1 << 9)
+
+/**
+ * `pnj2k_codestream_params.fields`: `layers` and `layer_count` set.
+ */
+#define PNJ2K_CS_LAYERS (1 << 10)
+
+/**
+ * `pnj2k_codestream_params.fields`: `quantisation_style` set.
+ */
+#define PNJ2K_CS_QUANTISATION_STYLE (1 << 11)
+
+/**
+ * `pnj2k_codestream_params.fields`: `step` set.
+ */
+#define PNJ2K_CS_STEP (1 << 12)
+
+/**
+ * `pnj2k_codestream_params.fields`: `guard_bits` set.
+ */
+#define PNJ2K_CS_GUARD_BITS (1 << 13)
+
+/**
+ * `pnj2k_codestream_params.fields`: `markers` set.
+ */
+#define PNJ2K_CS_MARKERS (1 << 14)
+
+/**
+ * `pnj2k_codestream_params.fields`: `profile` set.
+ */
+#define PNJ2K_CS_PROFILE (1 << 15)
+
+/**
+ * `pnj2k_codestream_params.fields`: `components` and `component_count`
+ * set.
+ */
+#define PNJ2K_CS_COMPONENTS (1 << 16)
+
+/**
+ * `pnj2k_codestream_params.fields`: `roi` set.
+ */
+#define PNJ2K_CS_ROI (1 << 17)
+
+/**
+ * `pnj2k_codestream_params.fields`: `comments` and `comment_count` set.
+ */
+#define PNJ2K_CS_COMMENTS (1 << 18)
+
+/**
+ * `pnj2k_codestream_params.fields`: `registration` and
+ * `registration_count` set.
+ */
+#define PNJ2K_CS_REGISTRATION (1 << 19)
+
+/**
+ * `pnj2k_codestream_params.block_style`: the arithmetic coder bypassed
+ * for the lower bit-planes' significance and refinement passes.
+ */
+#define PNJ2K_BLOCK_BYPASS 1
+
+/**
+ * `pnj2k_codestream_params.block_style`: the coder's contexts reset after
+ * each pass.
+ */
+#define PNJ2K_BLOCK_RESET 2
+
+/**
+ * `pnj2k_codestream_params.block_style`: the coder terminated after each
+ * pass.
+ */
+#define PNJ2K_BLOCK_TERMINATE_ALL 4
+
+/**
+ * `pnj2k_codestream_params.block_style`: contexts formed from the current
+ * stripe alone.
+ */
+#define PNJ2K_BLOCK_VERTICALLY_CAUSAL 8
+
+/**
+ * `pnj2k_codestream_params.block_style`: predictable termination.
+ */
+#define PNJ2K_BLOCK_PREDICTABLE 16
+
+/**
+ * `pnj2k_codestream_params.block_style`: a segmentation symbol after
+ * each cleanup pass.
+ */
+#define PNJ2K_BLOCK_SEGMENTATION 32
+
+/**
+ * `pnj2k_codestream_params.markers`: a start of packet marker segment
+ * before each packet.
+ */
+#define PNJ2K_MARKER_SOP 1
+
+/**
+ * `pnj2k_codestream_params.markers`: an end of packet header marker after
+ * each packet header.
+ */
+#define PNJ2K_MARKER_EPH 2
+
+/**
+ * `pnj2k_codestream_params.markers`: tile-part lengths in the main header.
+ */
+#define PNJ2K_MARKER_TLM 4
+
+/**
+ * `pnj2k_codestream_params.markers`: packet lengths in each tile-part
+ * header.
+ */
+#define PNJ2K_MARKER_PLT 8
+
+/**
+ * `pnj2k_codestream_params.markers`: packet lengths in the main header.
+ */
+#define PNJ2K_MARKER_PLM 16
+
+/**
+ * `pnj2k_codestream_params.markers`: packet headers in the main header.
+ */
+#define PNJ2K_MARKER_PPM 32
+
+/**
+ * `pnj2k_codestream_params.markers`: packet headers in each tile-part
+ * header.
+ */
+#define PNJ2K_MARKER_PPT 64
+
+/**
+ * `pnj2k_component_params.fields`: `levels` set.
+ */
+#define PNJ2K_COMP_LEVELS (1 << 0)
+
+/**
+ * `pnj2k_component_params.fields`: `reversible` set.
+ */
+#define PNJ2K_COMP_REVERSIBLE (1 << 1)
+
+/**
+ * `pnj2k_component_params.fields`: `block_width` and `block_height` set.
+ */
+#define PNJ2K_COMP_CODE_BLOCKS (1 << 2)
+
+/**
+ * `pnj2k_component_params.fields`: `block_style` set.
+ */
+#define PNJ2K_COMP_BLOCK_STYLE (1 << 3)
+
+/**
+ * `pnj2k_component_params.fields`: `precincts` and `precinct_count` set.
+ */
+#define PNJ2K_COMP_PRECINCTS (1 << 4)
+
+/**
+ * `pnj2k_component_params.fields`: `quantisation_style`, `step` and
+ * `guard_bits` set, together.
+ */
+#define PNJ2K_COMP_QUANTISATION (1 << 5)
+
+/**
+ * `pnj2k_jp2_params.flags`: the image header box says the colour space
+ * is not known to be right (UnkC).
+ */
+#define PNJ2K_JP2_COLOURSPACE_UNKNOWN 1
 
 /**
  * An interleaved pixel format, for `pnj2k_decode_params.format` and
@@ -432,6 +647,142 @@ typedef enum pnj2k_weighting {
    */
   PNJ2K_WEIGHTING_DISTANCE = 3,
 } pnj2k_weighting;
+
+/**
+ * The parameters an encode starts from, for `pnj2k_encode_params.preset`.
+ */
+typedef enum pnj2k_preset {
+  /**
+   * Part 1's defaults, so that a zeroed struct takes them.
+   */
+  PNJ2K_PRESET_PART1 = 0,
+  /**
+   * Second Life's upload profile, which Second Life and OpenSim viewers
+   * stream.
+   */
+  PNJ2K_PRESET_SECOND_LIFE = 1,
+} pnj2k_preset;
+
+/**
+ * How a tile's packets are split into tile-parts, for
+ * `pnj2k_codestream_params.tile_parts`.
+ */
+typedef enum pnj2k_tile_parts {
+  /**
+   * One tile-part a tile.
+   */
+  PNJ2K_TILE_PARTS_ONE = 0,
+  /**
+   * A tile-part where the resolution changes.
+   */
+  PNJ2K_TILE_PARTS_RESOLUTIONS = 1,
+  /**
+   * A tile-part where the layer changes.
+   */
+  PNJ2K_TILE_PARTS_LAYERS = 2,
+  /**
+   * A tile-part where the component changes.
+   */
+  PNJ2K_TILE_PARTS_COMPONENTS = 3,
+} pnj2k_tile_parts;
+
+/**
+ * How layer targets are met over the tiles, for
+ * `pnj2k_codestream_params.tile_allocation`.
+ */
+typedef enum pnj2k_tile_allocation {
+  /**
+   * One allocation over every tile, its tile-parts in Profile 0's order.
+   */
+  PNJ2K_TILE_ALLOCATION_GLOBAL = 0,
+  /**
+   * Each tile's layers allocated alone, at its share of each target,
+   * and its tile-parts written together.
+   */
+  PNJ2K_TILE_ALLOCATION_PER_TILE = 1,
+} pnj2k_tile_allocation;
+
+/**
+ * The restrictions a codestream declares and keeps to, for
+ * `pnj2k_codestream_params.profile`.
+ */
+typedef enum pnj2k_profile {
+  /**
+   * Part 1's limits alone (Rsiz 0).
+   */
+  PNJ2K_PROFILE_UNRESTRICTED = 0,
+  /**
+   * Profile 0 (T.800 Table A.45).
+   */
+  PNJ2K_PROFILE_0 = 1,
+  /**
+   * Profile 1.
+   */
+  PNJ2K_PROFILE_1 = 2,
+} pnj2k_profile;
+
+/**
+ * How the 9/7 wavelet's steps are signalled, for
+ * `pnj2k_codestream_params.quantisation_style`.
+ */
+typedef enum pnj2k_quantisation_style {
+  /**
+   * Each subband's step written.
+   */
+  PNJ2K_QUANTISATION_EXPOUNDED = 0,
+  /**
+   * The lowest subband's step written, the others derived from it.
+   */
+  PNJ2K_QUANTISATION_DERIVED = 1,
+} pnj2k_quantisation_style;
+
+/**
+ * What a quality layer holds, for `pnj2k_layer.kind`.
+ */
+typedef enum pnj2k_layer_kind {
+  /**
+   * Every pass: lossless where the wavelet is reversible. `value` is
+   * ignored.
+   */
+  PNJ2K_LAYER_ALL = 0,
+  /**
+   * The output's bytes from its start to the layer's end, `value` a
+   * whole number.
+   */
+  PNJ2K_LAYER_BYTES = 1,
+  /**
+   * The passes that remove at least `value` weighted squared error per
+   * byte, in 8-bit code values.
+   */
+  PNJ2K_LAYER_SLOPE = 2,
+  /**
+   * The passes that bring the image's PSNR to `value` decibels.
+   */
+  PNJ2K_LAYER_PSNR = 3,
+} pnj2k_layer_kind;
+
+/**
+ * The type of a planar component's samples, for
+ * `pnj2k_component_source.sample_type`.
+ */
+typedef enum pnj2k_source_samples {
+  /**
+   * `uint8_t`, for unsigned components of up to 8 bits.
+   */
+  PNJ2K_SOURCE_U8 = 0,
+  /**
+   * `uint16_t`, for unsigned components of up to 16 bits.
+   */
+  PNJ2K_SOURCE_U16 = 1,
+  /**
+   * `int32_t`, for components of up to 32 bits, signed or not.
+   */
+  PNJ2K_SOURCE_I32 = 2,
+  /**
+   * `int64_t`, for any component.
+   */
+  PNJ2K_SOURCE_I64 = 3,
+} pnj2k_source_samples;
 
 /**
  * A token that cancels the decodes given it, from any thread.
@@ -1033,7 +1384,8 @@ typedef struct pnj2k_plane {
 } pnj2k_plane;
 
 /**
- * An image to encode: rows of interleaved 8-bit samples.
+ * An image to encode: rows of interleaved samples of 8 bits, or of 9 to
+ * 16 bits in `uint16_t`.
  */
 typedef struct pnj2k_source {
   /**
@@ -1067,15 +1419,479 @@ typedef struct pnj2k_source {
    */
   uint32_t channels;
   /**
-   * Must be zero; reserved for a later field.
+   * The samples' bits: 0 or 8 for rows of bytes; 9 to 16 for rows of
+   * `uint16_t` in the machine's byte order, each sample below `1 <<
+   * bits`, which an encode takes as one component of that precision a
+   * channel. Resizing and filling under alpha take 8-bit rows only, and
+   * an opaque alpha channel of deeper rows is kept.
    */
-  uint32_t reserved;
+  uint32_t bits;
 } pnj2k_source;
 
 /**
- * How to encode. All zeros but `struct_size` are Second Life's upload
- * profile with the defaults: lossy colour, layers of 600 and 2000 bytes
- * and four times more up to an eighth of the raw image, no comment.
+ * A progression order change (POC): the packets of the layers below
+ * `layer_end`, the resolutions from `resolution_start` up to
+ * `resolution_end` and the components from `component_start` up to
+ * `component_end`, in `progression`'s order.
+ */
+typedef struct pnj2k_progression_change {
+  /**
+   * `sizeof(pnj2k_progression_change)`.
+   */
+  size_t struct_size;
+  /**
+   * A `pnj2k_progression`.
+   */
+  uint32_t progression;
+  /**
+   * The first resolution, 0 to 32.
+   */
+  uint32_t resolution_start;
+  /**
+   * The resolution past the last, up to 33.
+   */
+  uint32_t resolution_end;
+  /**
+   * The first component.
+   */
+  uint32_t component_start;
+  /**
+   * The component past the last, up to 16,384.
+   */
+  uint32_t component_end;
+  /**
+   * The layer past the last, up to 65,535.
+   */
+  uint32_t layer_end;
+} pnj2k_progression_change;
+
+/**
+ * One quality layer's target.
+ */
+typedef struct pnj2k_layer {
+  /**
+   * `sizeof(pnj2k_layer)`.
+   */
+  size_t struct_size;
+  /**
+   * A `pnj2k_layer_kind`.
+   */
+  uint32_t kind;
+  /**
+   * Must be zero; reserved for a later field.
+   */
+  uint32_t reserved;
+  /**
+   * The target, as `kind` says.
+   */
+  double value;
+} pnj2k_layer;
+
+/**
+ * One component's own coding parameters (COC, QCC), in place of the
+ * image's where `fields` names them.
+ */
+typedef struct pnj2k_component_params {
+  /**
+   * `sizeof(pnj2k_component_params)`.
+   */
+  size_t struct_size;
+  /**
+   * The `PNJ2K_COMP_*` members set; the rest are the image's.
+   */
+  uint64_t fields;
+  /**
+   * The component.
+   */
+  uint32_t component;
+  /**
+   * Decomposition levels, 0 to 32.
+   */
+  uint32_t levels;
+  /**
+   * Non-zero for the reversible 5/3 wavelet, zero for the 9/7.
+   */
+  uint32_t reversible;
+  /**
+   * Code-block width, a power of two from 4 to 1024.
+   */
+  uint32_t block_width;
+  /**
+   * Code-block height, likewise, at most 4096 samples a block.
+   */
+  uint32_t block_height;
+  /**
+   * `PNJ2K_BLOCK_*` flags, or'd.
+   */
+  uint32_t block_style;
+  /**
+   * A `pnj2k_quantisation_style`.
+   */
+  uint32_t quantisation_style;
+  /**
+   * The fewest guard bits, 1 to 7.
+   */
+  uint32_t guard_bits;
+  /**
+   * The base quantisation step, as a fraction of the component's range.
+   */
+  double step;
+  /**
+   * Precinct exponents, width then height, one pair a resolution from
+   * the lowest, the last repeated; `2 * precinct_count` bytes.
+   */
+  const uint8_t *precincts;
+  /**
+   * The pairs `precincts` holds.
+   */
+  size_t precinct_count;
+} pnj2k_component_params;
+
+/**
+ * A region of interest, coded first (T.800 Annex H): rectangles on the
+ * reference grid, a mask over the image, or both.
+ */
+typedef struct pnj2k_roi {
+  /**
+   * `sizeof(pnj2k_roi)`.
+   */
+  size_t struct_size;
+  /**
+   * Rectangles, each `x0`, `y0`, width and height on the reference
+   * grid; `4 * rect_count` values.
+   */
+  const uint32_t *rects;
+  /**
+   * The rectangles `rects` holds.
+   */
+  size_t rect_count;
+  /**
+   * A mask over the image's area, row after row, non-zero inside; NULL
+   * for none.
+   */
+  const uint8_t *mask;
+  /**
+   * The mask's width, the image's.
+   */
+  uint32_t mask_width;
+  /**
+   * The mask's height, the image's.
+   */
+  uint32_t mask_height;
+  /**
+   * The components the region applies to; NULL for every one.
+   */
+  const uint16_t *components;
+  /**
+   * The components `components` holds.
+   */
+  size_t component_count;
+} pnj2k_roi;
+
+/**
+ * The codestream's parameters, past the preset's. Each member counts
+ * only where `fields` names it, so that 0 never has to mean the default
+ * where 0 is a value.
+ */
+typedef struct pnj2k_codestream_params {
+  /**
+   * `sizeof(pnj2k_codestream_params)`.
+   */
+  size_t struct_size;
+  /**
+   * The `PNJ2K_CS_*` members set; the rest are the preset's.
+   */
+  uint64_t fields;
+  /**
+   * Tile width on the reference grid; 0, with `tile_height` 0, for one
+   * tile.
+   */
+  uint32_t tile_width;
+  /**
+   * Tile height.
+   */
+  uint32_t tile_height;
+  /**
+   * The tile grid's origin, at or before the image's.
+   */
+  uint32_t tile_x0;
+  /**
+   * See `tile_x0`.
+   */
+  uint32_t tile_y0;
+  /**
+   * A `pnj2k_tile_parts`.
+   */
+  uint32_t tile_parts;
+  /**
+   * A `pnj2k_tile_allocation`.
+   */
+  uint32_t tile_allocation;
+  /**
+   * Decomposition levels, 0 to 32.
+   */
+  uint32_t levels;
+  /**
+   * Non-zero for the colour transform over the first three components,
+   * zero for none.
+   */
+  uint32_t colour_transform;
+  /**
+   * Code-block width, a power of two from 4 to 1024.
+   */
+  uint32_t block_width;
+  /**
+   * Code-block height, likewise, at most 4096 samples a block.
+   */
+  uint32_t block_height;
+  /**
+   * `PNJ2K_BLOCK_*` flags, or'd.
+   */
+  uint32_t block_style;
+  /**
+   * A `pnj2k_progression`.
+   */
+  uint32_t progression;
+  /**
+   * A `pnj2k_quantisation_style`.
+   */
+  uint32_t quantisation_style;
+  /**
+   * The fewest guard bits, 1 to 7.
+   */
+  uint32_t guard_bits;
+  /**
+   * `PNJ2K_MARKER_*` flags, or'd.
+   */
+  uint32_t markers;
+  /**
+   * A `pnj2k_profile`.
+   */
+  uint32_t profile;
+  /**
+   * The base quantisation step, as a fraction of each component's range.
+   */
+  double step;
+  /**
+   * Precinct exponents, width then height, one pair a resolution from
+   * the lowest, the last repeated; `2 * precinct_count` bytes.
+   */
+  const uint8_t *precincts;
+  /**
+   * The pairs `precincts` holds.
+   */
+  size_t precinct_count;
+  /**
+   * Progression order changes, in place of `progression`.
+   */
+  const struct pnj2k_progression_change *progression_changes;
+  /**
+   * The changes `progression_changes` holds.
+   */
+  size_t progression_change_count;
+  /**
+   * The quality layers, one target each, 1 to 65,535.
+   */
+  const struct pnj2k_layer *layers;
+  /**
+   * The layers `layers` holds.
+   */
+  size_t layer_count;
+  /**
+   * Components' own parameters, each component once.
+   */
+  const struct pnj2k_component_params *components;
+  /**
+   * The components `components` holds.
+   */
+  size_t component_count;
+  /**
+   * A region of interest; NULL for none.
+   */
+  const struct pnj2k_roi *roi;
+  /**
+   * Comments, written after `pnj2k_encode_params.comment`: each
+   * `pnj2k_comment`'s `data` and `len` its bytes and `registration` 0
+   * for binary data or 1 for UTF-8 text, written in ISO/IEC 8859-15.
+   */
+  const struct pnj2k_comment *comments;
+  /**
+   * The comments `comments` holds.
+   */
+  size_t comment_count;
+  /**
+   * Component registration offsets (CRG), x then y in 65,536ths of a
+   * sample, one pair a component; `2 * registration_count` values.
+   */
+  const uint16_t *registration;
+  /**
+   * The pairs `registration` holds.
+   */
+  size_t registration_count;
+} pnj2k_codestream_params;
+
+/**
+ * One channel of a JP2 file's component mapping.
+ */
+typedef struct pnj2k_channel_mapping {
+  /**
+   * `sizeof(pnj2k_channel_mapping)`.
+   */
+  size_t struct_size;
+  /**
+   * The codestream component.
+   */
+  uint32_t component;
+  /**
+   * The palette column the component indexes, or -1 for the component
+   * as it is.
+   */
+  int32_t palette_column;
+} pnj2k_channel_mapping;
+
+/**
+ * One entry of a JP2 file's channel definitions.
+ */
+typedef struct pnj2k_channel_definition {
+  /**
+   * `sizeof(pnj2k_channel_definition)`.
+   */
+  size_t struct_size;
+  /**
+   * The channel.
+   */
+  uint32_t channel;
+  /**
+   * 0 colour, 1 opacity, 2 premultiplied opacity, 65535 unspecified.
+   */
+  uint32_t kind;
+  /**
+   * The colour it is associated with, 1-based; 0 the whole image,
+   * 65535 none.
+   */
+  uint32_t association;
+  /**
+   * Must be zero; reserved for a later field.
+   */
+  uint32_t reserved;
+} pnj2k_channel_definition;
+
+/**
+ * A grid resolution: each axis's numerator, denominator and power of
+ * ten, (N / D) * 10^E reference grid points per metre.
+ */
+typedef struct pnj2k_resolution {
+  /**
+   * `sizeof(pnj2k_resolution)`.
+   */
+  size_t struct_size;
+  /**
+   * The vertical numerator, up to 65,535.
+   */
+  uint32_t vertical_numerator;
+  /**
+   * The vertical denominator, 1 to 65,535.
+   */
+  uint32_t vertical_denominator;
+  /**
+   * The vertical exponent, -128 to 127.
+   */
+  int32_t vertical_exponent;
+  /**
+   * The horizontal numerator.
+   */
+  uint32_t horizontal_numerator;
+  /**
+   * The horizontal denominator.
+   */
+  uint32_t horizontal_denominator;
+  /**
+   * The horizontal exponent.
+   */
+  int32_t horizontal_exponent;
+} pnj2k_resolution;
+
+/**
+ * The header of a JP2 file to write around the codestream. A zeroed
+ * struct takes the default colour specification, sRGB for three colour
+ * channels or more and greyscale for fewer, and writes nothing more.
+ */
+typedef struct pnj2k_jp2_params {
+  /**
+   * `sizeof(pnj2k_jp2_params)`.
+   */
+  size_t struct_size;
+  /**
+   * `PNJ2K_JP2_COLOURSPACE_UNKNOWN`, or 0.
+   */
+  uint32_t flags;
+  /**
+   * An enumerated colour space, 16 sRGB, 17 greyscale or 18 sYCC; 0 for
+   * the default, or for `icc`.
+   */
+  uint32_t enumerated;
+  /**
+   * A restricted ICC profile's bytes, in place of `enumerated`; NULL for
+   * none.
+   */
+  const uint8_t *icc;
+  /**
+   * The bytes `icc` holds.
+   */
+  size_t icc_len;
+  /**
+   * The palette's columns, each a precision less 1 in the low seven bits
+   * with the high bit set where signed, as the palette box writes them;
+   * NULL for no palette.
+   */
+  const uint8_t *palette_columns;
+  /**
+   * The columns `palette_columns` holds, 1 to 255.
+   */
+  size_t palette_column_count;
+  /**
+   * The palette's values, entry by entry, as many entries as there are
+   * whole rows of columns.
+   */
+  const int64_t *palette_values;
+  /**
+   * The values `palette_values` holds.
+   */
+  size_t palette_value_count;
+  /**
+   * How the channels come from the components, with a palette.
+   */
+  const struct pnj2k_channel_mapping *mapping;
+  /**
+   * The channels `mapping` holds.
+   */
+  size_t mapping_count;
+  /**
+   * What each channel is; NULL for no channel definitions.
+   */
+  const struct pnj2k_channel_definition *channels;
+  /**
+   * The definitions `channels` holds.
+   */
+  size_t channel_count;
+  /**
+   * The resolution the image was captured at; NULL for none.
+   */
+  const struct pnj2k_resolution *capture_resolution;
+  /**
+   * The resolution it is meant to be displayed at; NULL for none.
+   */
+  const struct pnj2k_resolution *display_resolution;
+} pnj2k_jp2_params;
+
+/**
+ * How to encode. All zeros but `struct_size` are Part 1's defaults
+ * (`PNJ2K_PRESET_PART1`): one tile, five levels of the 9/7 wavelet, the
+ * colour transform where three colour components allow it, one layer of
+ * every pass, a raw codestream. `preset` set to `PNJ2K_PRESET_SECOND_LIFE`
+ * takes Second Life's upload profile instead: layers of 600 and 2000
+ * bytes and four times more up to an eighth of the raw image. The other
+ * fields, `codestream` and `jp2` change the preset's parameters.
  */
 typedef struct pnj2k_encode_params {
   /**
@@ -1133,6 +1949,24 @@ typedef struct pnj2k_encode_params {
    * and when lossless.
    */
   float quality_cap;
+  /**
+   * A `pnj2k_preset`: the parameters the rest change.
+   */
+  uint32_t preset;
+  /**
+   * Must be zero; reserved for a later field.
+   */
+  uint32_t reserved;
+  /**
+   * The codestream's parameters, past the preset's; NULL for the
+   * preset's.
+   */
+  const struct pnj2k_codestream_params *codestream;
+  /**
+   * The header of a JP2 file to write around the codestream; NULL for a
+   * raw codestream.
+   */
+  const struct pnj2k_jp2_params *jp2;
 } pnj2k_encode_params;
 
 /**
@@ -1168,6 +2002,97 @@ typedef struct pnj2k_buffer {
    */
   void *release_user;
 } pnj2k_buffer;
+
+/**
+ * One component of a planar image to encode, at its own size.
+ */
+typedef struct pnj2k_component_source {
+  /**
+   * `sizeof(pnj2k_component_source)`.
+   */
+  size_t struct_size;
+  /**
+   * The first row's first sample.
+   */
+  const void *samples;
+  /**
+   * The buffer's size in bytes.
+   */
+  size_t size;
+  /**
+   * Bytes from one row to the next, a whole number of samples and at
+   * least a row's; 0 for rows packed together.
+   */
+  size_t stride;
+  /**
+   * A `pnj2k_source_samples`.
+   */
+  uint32_t sample_type;
+  /**
+   * Width in samples.
+   */
+  uint32_t width;
+  /**
+   * Height in samples.
+   */
+  uint32_t height;
+  /**
+   * Bits per sample, 1 to 38.
+   */
+  uint32_t precision;
+  /**
+   * Non-zero where the samples are signed.
+   */
+  uint32_t is_signed;
+  /**
+   * Horizontal subsampling: one sample every `dx` reference grid points,
+   * 1 to 255; 0 for 1.
+   */
+  uint32_t dx;
+  /**
+   * Vertical subsampling, likewise.
+   */
+  uint32_t dy;
+  /**
+   * Must be zero; reserved for a later field.
+   */
+  uint32_t reserved;
+} pnj2k_component_source;
+
+/**
+ * A planar image to encode: its area on the reference grid and its
+ * components, each sized from the area as T.800 B.2 has it.
+ */
+typedef struct pnj2k_components {
+  /**
+   * `sizeof(pnj2k_components)`.
+   */
+  size_t struct_size;
+  /**
+   * The image's width on the reference grid.
+   */
+  uint32_t width;
+  /**
+   * The image's height on the reference grid.
+   */
+  uint32_t height;
+  /**
+   * The image's origin on the reference grid.
+   */
+  uint32_t x0;
+  /**
+   * See `x0`.
+   */
+  uint32_t y0;
+  /**
+   * The components, 1 to 16,384.
+   */
+  const struct pnj2k_component_source *components;
+  /**
+   * The components `components` holds.
+   */
+  size_t count;
+} pnj2k_components;
 
 /**
  * It succeeded.
@@ -1757,6 +2682,27 @@ pnj2k_status pnj2k_encode(struct pnj2k_encoder *enc,
                           const struct pnj2k_source *image,
                           const struct pnj2k_encode_params *params,
                           struct pnj2k_buffer *out);
+
+/**
+ * Encodes the planar image `image` describes with `params` (NULL for the
+ * defaults) and gives the codestream in `out`, as `pnj2k_encode` does.
+ * Each component's samples are of its `sample_type`, at its own size,
+ * precision and subsampling. An encode of a planar image cannot resize
+ * it or fill under its alpha (`PNJ2K_INVALID_REQUEST`), and keeps an
+ * opaque alpha channel.
+ *
+ * # Safety
+ *
+ * `enc` is NULL or an encoder from `pnj2k_encoder_new` that no other
+ * thread is using; `image` is NULL or points to a `pnj2k_components` whose
+ * `struct_size` is set, its `components` `count` structs of the first's
+ * `struct_size` each pointing to `size` readable bytes aligned for its
+ * samples; `params` and `out` as `pnj2k_encode` has them.
+ */
+pnj2k_status pnj2k_encode_components(struct pnj2k_encoder *enc,
+                                     const struct pnj2k_components *image,
+                                     const struct pnj2k_encode_params *params,
+                                     struct pnj2k_buffer *out);
 
 /**
  * Resizes the image `image` describes to `width` by `height` into the

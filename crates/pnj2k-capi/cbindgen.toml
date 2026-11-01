@@ -3,8 +3,8 @@ header = '''
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 
 /*
- * pnj2k: a JPEG 2000 Part 1 decoder, and an encoder for Second Life's
- * upload profile.
+ * pnj2k: a JPEG 2000 Part 1 decoder and encoder, with Second Life's
+ * upload profile as an encoder preset.
  *
  * ABI
  *   Check pnj2k_abi_version() == PNJ2K_ABI_VERSION once, before any other
@@ -79,6 +79,13 @@ include = [
     "pnj2k_warning_kind",
     "pnj2k_content",
     "pnj2k_weighting",
+    "pnj2k_preset",
+    "pnj2k_tile_parts",
+    "pnj2k_tile_allocation",
+    "pnj2k_profile",
+    "pnj2k_quantisation_style",
+    "pnj2k_layer_kind",
+    "pnj2k_source_samples",
 ]
 
 [enum]

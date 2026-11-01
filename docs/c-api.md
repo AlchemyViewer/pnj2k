@@ -2,7 +2,8 @@
 
 `pnj2k-capi` gives C and C++ programs the decoder (probing, parsing,
 decoding into a buffer of the caller's or into planes, warnings, reach and
-cancellation) and the encoder, which writes Second Life's upload profile.
+cancellation) and the encoder, from Part 1's defaults or Second Life's
+upload profile, to codestreams and JP2 files.
 `crates/pnj2k-capi/include/pnj2k.h` holds every declaration and documents
 each; this page says how they fit together.
 
@@ -46,6 +47,10 @@ would break a program built against an earlier header. Adding a function,
 a constant, an enumeration value or a status does not, and neither does a
 field added at the end of a struct or in its `reserved` bytes, which
 `struct_size` tells apart (below).
+
+ABI 3 changed what a zeroed `pnj2k_encode_params` means, from Second
+Life's upload profile to Part 1's defaults: a program built for ABI 2 sets
+`preset` to `PNJ2K_PRESET_SECOND_LIFE` to keep the profile.
 
 The layouts are those of 64-bit targets, and the library builds for no
 other. Each struct's size is a multiple of 8 with no padding: what would be
@@ -405,12 +410,16 @@ must outlive the decodes given it.
 
 ## Encoding
 
-`pnj2k_encode` writes an image of interleaved 8-bit channels (1 to 16) as a
-codestream in Second Life's upload profile: one tile, LRCP, 64x64
-code-blocks, 5 decomposition levels at every size, and quality layers of
-600 and 2000 bytes, then four times larger up to an eighth of the raw
-image. The bytes come from the encoder's allocator and carry their release
-function, so freeing them needs no encoder:
+`pnj2k_encode` writes an image of interleaved channels (1 to 16) as a
+codestream or a JP2 file. All zeros but `struct_size` in
+`pnj2k_encode_params`, or NULL, are Part 1's defaults
+(`PNJ2K_PRESET_PART1`): one tile, 5 decomposition levels of the 9/7
+wavelet (the 5/3 with `PNJ2K_ENCODE_REVERSIBLE`), 64x64 code-blocks, the
+colour transform where the first three components allow it, LRCP, one
+quality layer of every pass, and a raw codestream. `pnj2k_codestream_params`
+and `pnj2k_jp2_params` change what the preset does not fix. The bytes come
+from the encoder's allocator and carry their release function, so freeing
+them needs no encoder:
 
 ```c
 pnj2k_encoder *enc = pnj2k_encoder_new(NULL);
@@ -418,18 +427,33 @@ pnj2k_encoder *enc = pnj2k_encoder_new(NULL);
 pnj2k_source src;
 memset(&src, 0, sizeof src);
 src.struct_size = sizeof src;
-src.pixels = rgba;
-src.size = (size_t)width * height * 4;
+src.pixels = rgb;
+src.size = (size_t)width * height * 3;
 src.width = width;
 src.height = height;
-src.channels = 4;
+src.channels = 3;
+
+/* Two layers: 4000 bytes, then every pass; 32x32 code-blocks. */
+pnj2k_layer layers[2];
+memset(layers, 0, sizeof layers);
+layers[0].struct_size = layers[1].struct_size = sizeof layers[0];
+layers[0].kind = PNJ2K_LAYER_BYTES;
+layers[0].value = 4000;
+layers[1].kind = PNJ2K_LAYER_ALL;
+
+pnj2k_codestream_params cs;
+memset(&cs, 0, sizeof cs);
+cs.struct_size = sizeof cs;
+cs.fields = PNJ2K_CS_LAYERS | PNJ2K_CS_CODE_BLOCKS;
+cs.layers = layers;
+cs.layer_count = 2;
+cs.block_width = cs.block_height = 32;
 
 pnj2k_encode_params params;
 memset(&params, 0, sizeof params);
 params.struct_size = sizeof params;
-params.comment = "uploaded";
-params.flags = PNJ2K_ENCODE_FLIP_ROWS;         /* rows bottom to top */
-params.content = PNJ2K_CONTENT_COLOUR;
+params.flags = PNJ2K_ENCODE_REVERSIBLE;
+params.codestream = &cs;
 
 pnj2k_buffer out;
 memset(&out, 0, sizeof out);
@@ -443,24 +467,98 @@ if (pnj2k_encode(enc, &src, &params, &out) == PNJ2K_OK) {
 pnj2k_encoder_free(enc);
 ```
 
-All zeros but `struct_size` in `pnj2k_encode_params`, or NULL, are the
-defaults: lossy colour, the library's error weighting, no comment.
+`preset` set to `PNJ2K_PRESET_SECOND_LIFE` takes Second Life's upload
+profile instead, which Second Life and OpenSim viewers stream: one tile,
+LRCP, 64x64 code-blocks, 5 levels at every size, quality layers of 600 and
+2000 bytes and then four times larger up to an eighth of the raw image,
+the library's error weighting and quality cap, and an RGBA image whose
+alpha is 255 everywhere coded as three components (the layers' sizes stay
+those of the image handed in). A program built for ABI 2, whose zeroed
+struct was that profile, sets it:
+
+```c
+params.preset = PNJ2K_PRESET_SECOND_LIFE;
+params.flags = PNJ2K_ENCODE_FLIP_ROWS;         /* rows bottom to top */
+params.content = PNJ2K_CONTENT_COLOUR;
+params.comment = "uploaded";
+```
+
+The fields of `pnj2k_encode_params` apply over either preset, zero taking
+the preset's:
 
 | Field | Does |
 |---|---|
 | `comment` | a comment marker segment's text, NUL-terminated UTF-8, written in ISO/IEC 8859-15 (Latin-9) as its registration says; NULL for none |
-| `flags` | `PNJ2K_ENCODE_REVERSIBLE` (lossless: the 5/3 wavelet, the reversible colour transform and an unbounded last layer), `PNJ2K_ENCODE_FLIP_ROWS`, `PNJ2K_ENCODE_PACKET_LENGTHS` (PLT), `PNJ2K_ENCODE_FILL_TRANSPARENT` (fill the colour under alpha 0 from its neighbours), `PNJ2K_ENCODE_NO_QUALITY_CAP` |
+| `flags` | `PNJ2K_ENCODE_REVERSIBLE` (lossless: the 5/3 wavelet, the reversible colour transform, every pass), `PNJ2K_ENCODE_FLIP_ROWS`, `PNJ2K_ENCODE_PACKET_LENGTHS` (PLT, added to the codestream's markers), `PNJ2K_ENCODE_FILL_TRANSPARENT` (fill the colour under alpha 0 from its neighbours), `PNJ2K_ENCODE_NO_QUALITY_CAP` |
 | `content` | `PNJ2K_CONTENT_COLOUR`; `PNJ2K_CONTENT_DATA` for packed maps (no colour transform, equal weights); `PNJ2K_CONTENT_NORMAL` for normal maps (renormalised when resized; lossless with whichever colour transform gives less) |
-| `weighting` | `PNJ2K_WEIGHTING_DEFAULT`, `_OFF`, `_CHROMA`, or `_DISTANCE` with `pixels_per_degree` above 0 |
+| `weighting` | `PNJ2K_WEIGHTING_DEFAULT` (the preset's), `_OFF`, `_CHROMA`, or `_DISTANCE` with `pixels_per_degree` above 0 |
 | `resize_width`, `resize_height` | resize first: colour in linear light, normals renormalised |
-| `rate` | the last lossy layer as a fraction of the raw image, above 0 and at most 1, and at least 600 bytes; 0 for an eighth |
-| `quality_cap` | the mean squared error per sample past which no passes are added, above 0; 0 for the default (a cap of 0 would add every pass, which `PNJ2K_ENCODE_NO_QUALITY_CAP` asks for) |
+| `rate` | Second Life's layer schedule, its last lossy layer this fraction of the raw image, above 0 and at most 1, and at least 600 bytes; 0 for the preset's layers |
+| `quality_cap` | the mean squared error per sample past which no passes are added, above 0; 0 for the preset's (none for Part 1's) |
+| `preset` | `PNJ2K_PRESET_PART1` or `PNJ2K_PRESET_SECOND_LIFE` |
+| `codestream` | a `pnj2k_codestream_params`, or NULL for the preset's |
+| `jp2` | a `pnj2k_jp2_params` to write a JP2 file, or NULL for a raw codestream |
 
 The encode flags are bits 16 to 20, apart from the decode flags: an encode
 refuses `PNJ2K_FLIP_ROWS`, and a decode `PNJ2K_ENCODE_FLIP_ROWS`, with
-`PNJ2K_INVALID_ARGUMENT`. An RGBA image whose alpha is 255 everywhere is
-coded as three components; the layers' sizes stay those of the image handed
-in.
+`PNJ2K_INVALID_ARGUMENT`.
+
+### Codestream parameters
+
+Each member of `pnj2k_codestream_params` counts only where `fields` names
+it, so that 0 is a value where it is one (no levels, an origin of 0):
+
+| Field bit | Members | Sets |
+|---|---|---|
+| `PNJ2K_CS_TILES` | `tile_width`, `tile_height`, `tile_x0`, `tile_y0` | the tile grid; 0 by 0 for one tile |
+| `PNJ2K_CS_TILE_PARTS` | `tile_parts` | a `pnj2k_tile_parts` |
+| `PNJ2K_CS_TILE_ALLOCATION` | `tile_allocation` | global, or tile by tile |
+| `PNJ2K_CS_LEVELS` | `levels` | decomposition levels, 0 to 32 |
+| `PNJ2K_CS_COLOUR_TRANSFORM` | `colour_transform` | on or off |
+| `PNJ2K_CS_CODE_BLOCKS` | `block_width`, `block_height` | powers of two from 4 to 1024, at most 4096 samples |
+| `PNJ2K_CS_BLOCK_STYLE` | `block_style` | `PNJ2K_BLOCK_*` flags |
+| `PNJ2K_CS_PRECINCTS` | `precincts`, `precinct_count` | exponent pairs from the lowest resolution |
+| `PNJ2K_CS_PROGRESSION` | `progression` | a `pnj2k_progression` |
+| `PNJ2K_CS_PROGRESSION_CHANGES` | `progression_changes`, `progression_change_count` | POC volumes |
+| `PNJ2K_CS_LAYERS` | `layers`, `layer_count` | one `pnj2k_layer` a layer: bytes, slope, PSNR or every pass |
+| `PNJ2K_CS_QUANTISATION_STYLE`, `PNJ2K_CS_STEP`, `PNJ2K_CS_GUARD_BITS` | `quantisation_style`, `step`, `guard_bits` | expounded or derived, the base step, the fewest guard bits |
+| `PNJ2K_CS_MARKERS` | `markers` | `PNJ2K_MARKER_*` flags: SOP, EPH, TLM, PLT, PLM, PPM, PPT |
+| `PNJ2K_CS_PROFILE` | `profile` | Profile 0 or 1, refusing what breaks it |
+| `PNJ2K_CS_COMPONENTS` | `components`, `component_count` | `pnj2k_component_params`, each with its own `fields` |
+| `PNJ2K_CS_ROI` | `roi` | a `pnj2k_roi`: rectangles, a mask, components |
+| `PNJ2K_CS_COMMENTS` | `comments`, `comment_count` | `pnj2k_comment`s, binary or text |
+| `PNJ2K_CS_REGISTRATION` | `registration`, `registration_count` | CRG offsets |
+
+An array of structs (`layers`, `components`, ...) is read with the first
+struct's `struct_size` as its stride, which every struct must give. A
+field bit, enumeration value or flag the library does not know, and a
+value its type cannot hold, are `PNJ2K_INVALID_ARGUMENT`; a value the
+encoder refuses (levels past 32, a layer count of 0, a profile's
+restriction) is `PNJ2K_INVALID_REQUEST`, its message naming it.
+
+### JP2 files
+
+`pnj2k_jp2_params` describes the header of the JP2 file to write. Zeroed,
+it takes sRGB for three colour channels or more and greyscale for fewer,
+and writes nothing more; `enumerated` (16, 17 or 18) or `icc` and
+`icc_len` (a restricted ICC profile) set the colour specification;
+`palette_columns`, `palette_values` and `mapping` a palette and its
+component mapping; `channels` the channel definitions; the resolutions and
+`PNJ2K_JP2_COLOURSPACE_UNKNOWN` the rest. Layer byte targets count the
+codestream; the boxes come on top.
+
+### Deeper samples and planar images
+
+`pnj2k_source.bits` of 9 to 16 takes rows of `uint16_t`, one component of
+that precision a channel; 0 or 8 takes bytes. `pnj2k_encode_components`
+takes a planar image: a `pnj2k_components` giving the image's area on the
+reference grid and an array of `pnj2k_component_source`, each component's
+samples of `uint8_t`, `uint16_t`, `int32_t` or `int64_t`, at its own size,
+precision (1 to 38 bits), signedness and subsampling. Resizing and filling
+under alpha take 8-bit interleaved images only, and an opaque alpha
+channel of other images is kept.
+
+### Checks
 
 The encode checks `out` before anything else. `out` must not hold the bytes
 of an earlier encode: until `pnj2k_buffer_free` frees them, an encode into
@@ -474,16 +572,17 @@ gives `PNJ2K_INVALID_ARGUMENT`.
 
 `pnj2k_resize` resizes as an encode would, into a buffer of the caller's,
 for programs that keep the resized image: colour in linear light, normal
-maps renormalised, data as it is. It sets the image's `width`, `height` and
-`stride`, and its `format` for one to four channels (0 for more). The
-output's rows are `width` pixels of the source's channels, `stride` bytes
-apart (0 for packed), and are checked before the resize:
+maps renormalised, data as it is. It takes 8-bit rows. It sets the image's
+`width`, `height` and `stride`, and its `format` for one to four channels
+(0 for more). The output's rows are `width` pixels of the source's
+channels, `stride` bytes apart (0 for packed), and are checked before the
+resize:
 
 | Status | Why |
 |---|---|
 | `PNJ2K_BUFFER_TOO_SMALL` | the stride is shorter than a row, or `size` smaller than the rows |
 | `PNJ2K_INVALID_ARGUMENT` | NULL pixels, pixels a decode allocated, a stride whose rows would run past any buffer, a buffer overlapping the source, an unknown `content` |
-| `PNJ2K_INVALID_REQUEST` | a source the encoder cannot take, or a size of no samples or more than 32768 per side |
+| `PNJ2K_INVALID_REQUEST` | a source the encoder cannot take, rows deeper than 8 bits, or a size of no samples or more than 32768 per side |
 
 ## Statuses
 
@@ -495,7 +594,7 @@ apart (0 for packed), and are checked before the resize:
 | `PNJ2K_INVALID_DATA` | a header holds a value the standard does not allow |
 | `PNJ2K_UNSUPPORTED` | outside Part 1, or outside what pnj2k decodes |
 | `PNJ2K_LIMIT_EXCEEDED` | the image is larger than the limits allow |
-| `PNJ2K_INVALID_REQUEST` | components, levels or a format the codestream cannot give; an image the encoder or a resize cannot take: no samples, a side over 32768, other than 1 to 16 channels, a source buffer or stride too short, a comment with a character Latin-9 does not have or of over 65531 characters, a size to resize to out of range |
+| `PNJ2K_INVALID_REQUEST` | components, levels or a format the codestream cannot give; an image the encoder or a resize cannot take: no samples, a side over 32768, other than 1 to 16 channels, a source buffer or stride too short, a comment with a character Latin-9 does not have or of over 65531 characters, a size to resize to out of range; encode parameters outside Part 1's limits or that do not fit the image, the message naming which |
 | `PNJ2K_DATA_MISMATCH` | not the data the codestream was parsed from, or a longer prefix of it |
 | `PNJ2K_STRICT` | strict mode met something lenient mode works around |
 | `PNJ2K_CANCELLED` | the token was raised |

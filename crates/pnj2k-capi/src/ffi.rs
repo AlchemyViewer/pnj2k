@@ -114,7 +114,8 @@ macro_rules! versioned {
     };
 }
 
-// Each struct's size in ABI 2, the smallest `struct_size` it takes.
+// Each struct's size in the first ABI that had it (2 or 3), the smallest
+// `struct_size` it takes.
 versioned!(
     pnj2k_allocator => 32,
     pnj2k_parse_params => 64,
@@ -129,6 +130,17 @@ versioned!(
     pnj2k_encode_params => 48,
     pnj2k_source => 48,
     pnj2k_buffer => 48,
+    pnj2k_layer => 24,
+    pnj2k_progression_change => 32,
+    pnj2k_component_params => 72,
+    pnj2k_roi => 56,
+    pnj2k_codestream_params => 192,
+    pnj2k_channel_mapping => 16,
+    pnj2k_channel_definition => 24,
+    pnj2k_resolution => 32,
+    pnj2k_jp2_params => 112,
+    pnj2k_component_source => 64,
+    pnj2k_components => 40,
 );
 
 // SAFETY: two nullable function pointers, a raw pointer and an integer.
@@ -147,14 +159,54 @@ unsafe impl Plain for pnj2k_image {
         self.reserved == 0
     }
 }
-// SAFETY: a raw pointer, integers and floats.
-unsafe impl Plain for pnj2k_encode_params {}
-// SAFETY: a raw pointer and integers.
-unsafe impl Plain for pnj2k_source {
+// SAFETY: raw pointers, integers and floats.
+unsafe impl Plain for pnj2k_encode_params {
     fn reserved_zero(&self) -> bool {
         self.reserved == 0
     }
 }
+// SAFETY: a raw pointer and integers.
+unsafe impl Plain for pnj2k_source {}
+// SAFETY: a raw pointer and integers.
+unsafe impl Plain for pnj2k_comment {
+    fn reserved_zero(&self) -> bool {
+        self.reserved == 0
+    }
+}
+// SAFETY: integers and a float.
+unsafe impl Plain for pnj2k_layer {
+    fn reserved_zero(&self) -> bool {
+        self.reserved == 0
+    }
+}
+// SAFETY: integers.
+unsafe impl Plain for pnj2k_progression_change {}
+// SAFETY: integers, a float and a raw pointer.
+unsafe impl Plain for pnj2k_component_params {}
+// SAFETY: raw pointers and integers.
+unsafe impl Plain for pnj2k_roi {}
+// SAFETY: raw pointers, integers and a float.
+unsafe impl Plain for pnj2k_codestream_params {}
+// SAFETY: integers.
+unsafe impl Plain for pnj2k_channel_mapping {}
+// SAFETY: integers.
+unsafe impl Plain for pnj2k_channel_definition {
+    fn reserved_zero(&self) -> bool {
+        self.reserved == 0
+    }
+}
+// SAFETY: integers.
+unsafe impl Plain for pnj2k_resolution {}
+// SAFETY: raw pointers and integers.
+unsafe impl Plain for pnj2k_jp2_params {}
+// SAFETY: a raw pointer and integers.
+unsafe impl Plain for pnj2k_component_source {
+    fn reserved_zero(&self) -> bool {
+        self.reserved == 0
+    }
+}
+// SAFETY: a raw pointer and integers.
+unsafe impl Plain for pnj2k_components {}
 // SAFETY: raw pointers, integers and a nullable function pointer.
 unsafe impl Plain for pnj2k_buffer {}
 
@@ -193,6 +245,78 @@ pub(crate) unsafe fn read_in<T: Plain>(ptr: *const T) -> Result<T, Fail> {
         return Err(arg(format!("{}.reserved is not zero", T::NAME)));
     }
     Ok(value)
+}
+
+/// Reads the `count` structs the caller filled in from `ptr`, as `read_in`
+/// reads one, each `struct_size` bytes on from the one before: the first
+/// one's, which every one must give.
+///
+/// # Safety
+///
+/// `ptr` is NULL where `count` is 0, and otherwise points to `count` structs
+/// of the first one's `struct_size`, each opening with it.
+pub(crate) unsafe fn read_array<T: Plain>(ptr: *const T, count: usize) -> Result<Vec<T>, Fail> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: as this function's contract.
+    let size = unsafe { caller_size(ptr) }?;
+    if count
+        .checked_mul(size)
+        .is_none_or(|n| n > isize::MAX as usize)
+    {
+        return Err(arg(format!(
+            "{count} {} structs are larger than any buffer",
+            T::NAME
+        )));
+    }
+    let mut out = Vec::with_capacity(count.min(1024));
+    for i in 0..count {
+        // SAFETY: `i * size` lies inside the caller's array, which fits in
+        // `isize::MAX` bytes, checked above.
+        let at = unsafe { ptr.cast::<u8>().add(i * size) }.cast::<T>();
+        // SAFETY: as this function's contract, `at` opens a struct.
+        if unsafe { caller_size(at) }? != size {
+            return Err(arg(format!(
+                "{}[{i}].struct_size is not the first one's",
+                T::NAME
+            )));
+        }
+        // SAFETY: as this function's contract.
+        out.push(unsafe { read_in(at) }?);
+    }
+    Ok(out)
+}
+
+/// The caller's array of `count` values at `ptr`, which `name` names in
+/// messages; empty where `count` is 0, whatever `ptr` is.
+///
+/// # Safety
+///
+/// `ptr` is NULL or points to `count` readable values that nothing writes
+/// during the call.
+pub(crate) unsafe fn elements<'a, T: Copy>(
+    ptr: *const T,
+    count: usize,
+    name: &str,
+) -> Result<&'a [T], Fail> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(arg(format!("{name} is NULL but holds {count} values")));
+    }
+    if !ptr.is_aligned() {
+        return Err(arg(format!("{name} is not aligned for its values")));
+    }
+    if count
+        .checked_mul(size_of::<T>())
+        .is_none_or(|n| n > isize::MAX as usize)
+    {
+        return Err(arg(format!("{name} holds more values than any buffer")));
+    }
+    // SAFETY: as this function's contract; `ptr` is aligned, checked above.
+    Ok(unsafe { slice::from_raw_parts(ptr, count) })
 }
 
 /// Reads the struct the caller filled in at `ptr`: its first `struct_size`

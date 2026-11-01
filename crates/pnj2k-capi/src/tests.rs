@@ -531,16 +531,65 @@ fn struct_layouts_are_the_abi() {
     layout!(pnj2k_component, size 24, min 24, {
         struct_size: 0, precision: 8, dx: 12, dy: 16, is_signed: 20, reserved: 21,
     });
-    layout!(pnj2k_encode_params, size 48, min 48, {
+    layout!(pnj2k_encode_params, size 72, min 48, {
         struct_size: 0, comment: 8, flags: 16, content: 20, weighting: 24,
         pixels_per_degree: 28, resize_width: 32, resize_height: 36, rate: 40, quality_cap: 44,
+        preset: 48, reserved: 52, codestream: 56, jp2: 64,
     });
     layout!(pnj2k_source, size 48, min 48, {
         struct_size: 0, pixels: 8, size: 16, stride: 24, width: 32, height: 36, channels: 40,
-        reserved: 44,
+        bits: 44,
     });
     layout!(pnj2k_buffer, size 48, min 48, {
         struct_size: 0, data: 8, len: 16, capacity: 24, release: 32, release_user: 40,
+    });
+    layout!(pnj2k_layer, size 24, min 24, {
+        struct_size: 0, kind: 8, reserved: 12, value: 16,
+    });
+    layout!(pnj2k_progression_change, size 32, min 32, {
+        struct_size: 0, progression: 8, resolution_start: 12, resolution_end: 16,
+        component_start: 20, component_end: 24, layer_end: 28,
+    });
+    layout!(pnj2k_component_params, size 72, min 72, {
+        struct_size: 0, fields: 8, component: 16, levels: 20, reversible: 24, block_width: 28,
+        block_height: 32, block_style: 36, quantisation_style: 40, guard_bits: 44, step: 48,
+        precincts: 56, precinct_count: 64,
+    });
+    layout!(pnj2k_roi, size 56, min 56, {
+        struct_size: 0, rects: 8, rect_count: 16, mask: 24, mask_width: 32, mask_height: 36,
+        components: 40, component_count: 48,
+    });
+    layout!(pnj2k_codestream_params, size 192, min 192, {
+        struct_size: 0, fields: 8, tile_width: 16, tile_height: 20, tile_x0: 24, tile_y0: 28,
+        tile_parts: 32, tile_allocation: 36, levels: 40, colour_transform: 44, block_width: 48,
+        block_height: 52, block_style: 56, progression: 60, quantisation_style: 64,
+        guard_bits: 68, markers: 72, profile: 76, step: 80, precincts: 88, precinct_count: 96,
+        progression_changes: 104, progression_change_count: 112, layers: 120, layer_count: 128,
+        components: 136, component_count: 144, roi: 152, comments: 160, comment_count: 168,
+        registration: 176, registration_count: 184,
+    });
+    layout!(pnj2k_channel_mapping, size 16, min 16, {
+        struct_size: 0, component: 8, palette_column: 12,
+    });
+    layout!(pnj2k_channel_definition, size 24, min 24, {
+        struct_size: 0, channel: 8, kind: 12, association: 16, reserved: 20,
+    });
+    layout!(pnj2k_resolution, size 32, min 32, {
+        struct_size: 0, vertical_numerator: 8, vertical_denominator: 12, vertical_exponent: 16,
+        horizontal_numerator: 20, horizontal_denominator: 24, horizontal_exponent: 28,
+    });
+    layout!(pnj2k_jp2_params, size 112, min 112, {
+        struct_size: 0, flags: 8, enumerated: 12, icc: 16, icc_len: 24, palette_columns: 32,
+        palette_column_count: 40, palette_values: 48, palette_value_count: 56, mapping: 64,
+        mapping_count: 72, channels: 80, channel_count: 88, capture_resolution: 96,
+        display_resolution: 104,
+    });
+    layout!(pnj2k_component_source, size 64, min 64, {
+        struct_size: 0, samples: 8, size: 16, stride: 24, sample_type: 32, width: 36,
+        height: 40, precision: 44, is_signed: 48, dx: 52, dy: 56, reserved: 60,
+    });
+    layout!(pnj2k_components, size 40, min 40, {
+        struct_size: 0, width: 8, height: 12, x0: 16, y0: 20, components: 24, count: 32,
     });
 }
 
@@ -585,15 +634,15 @@ fn reserved_fields_are_refused_set_and_written_zero() {
     let s = unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), &dp, &mut img) };
     assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
     assert!(dec.error().contains("reserved"), "{}", dec.error());
-    // The source's last four bytes.
+    // The encode parameters' four bytes after `preset`.
     let px = [0u8; 64];
-    let mut src = source(&px, 8, 8, 1);
-    // SAFETY: bytes 44 to 48 of a 48-byte struct.
-    unsafe { poke(&mut src, 44, 1) };
+    let src = source(&px, 8, 8, 1);
+    let mut ep = encode_params();
+    ep.reserved = 1;
     let enc = Enc::new();
     let mut out = buffer();
-    // SAFETY: valid encoder, source and buffer.
-    let s = unsafe { pnj2k_encode(enc.0, &src, null(), &mut out) };
+    // SAFETY: valid encoder, source, params and buffer.
+    let s = unsafe { pnj2k_encode(enc.0, &src, &ep, &mut out) };
     assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
     assert!(enc.error().contains("reserved"), "{}", enc.error());
 
@@ -1834,10 +1883,12 @@ fn source(px: &[u8], w: u32, h: u32, channels: u32) -> pnj2k_source {
         width: w,
         height: h,
         channels,
-        reserved: 0,
+        bits: 0,
     }
 }
 
+/// Encode parameters of the Second Life preset, as the encode tests
+/// written before Part 1's defaults were the zeroed struct's take them.
 fn encode_params() -> pnj2k_encode_params {
     pnj2k_encode_params {
         struct_size: size_of::<pnj2k_encode_params>(),
@@ -1850,6 +1901,10 @@ fn encode_params() -> pnj2k_encode_params {
         resize_height: 0,
         rate: 0.0,
         quality_cap: 0.0,
+        preset: pnj2k_preset::PNJ2K_PRESET_SECOND_LIFE as u32,
+        reserved: 0,
+        codestream: null(),
+        jp2: null(),
     }
 }
 
@@ -2470,4 +2525,478 @@ fn resizes_into_the_callers_buffer() {
             PNJ2K_INTERNAL
         );
     }
+}
+
+/// Codestream parameters with nothing set.
+fn codestream_params() -> pnj2k_codestream_params {
+    // SAFETY: integers, a float and raw pointers, for which zeros are
+    // values.
+    let mut c: pnj2k_codestream_params = unsafe { std::mem::zeroed() };
+    c.struct_size = size_of::<pnj2k_codestream_params>();
+    c
+}
+
+/// JP2 parameters with nothing set.
+fn jp2_params() -> pnj2k_jp2_params {
+    // SAFETY: integers and raw pointers, for which zeros are values.
+    let mut j: pnj2k_jp2_params = unsafe { std::mem::zeroed() };
+    j.struct_size = size_of::<pnj2k_jp2_params>();
+    j
+}
+
+/// Encodes `src` with `p` through `encode`, failing the test where it
+/// fails, and gives the bytes.
+fn encoded(src: &pnj2k_source, p: &pnj2k_encode_params) -> Result<Vec<u8>, (pnj2k_status, String)> {
+    let enc = Enc::new();
+    let mut buf = buffer();
+    // SAFETY: valid encoder, source, params and buffer.
+    let s = unsafe { pnj2k_encode(enc.0, src, p, &mut buf) };
+    if s != PNJ2K_OK {
+        return Err((s, enc.error()));
+    }
+    let bytes = contents(&buf);
+    // SAFETY: the buffer the encode filled, freed once.
+    unsafe { pnj2k_buffer_free(&mut buf) };
+    Ok(bytes)
+}
+
+/// A zeroed struct, and NULL, take Part 1's defaults; the Second Life
+/// preset takes its schedule.
+#[test]
+fn a_zeroed_struct_takes_part_1s_defaults() {
+    let (w, h) = (96u32, 80u32);
+    let px = gradient(w, h, true);
+    let src = source(&px, w, h, 4);
+    let mut p = encode_params();
+    p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    for params in [&p as *const _, null()] {
+        let enc = Enc::new();
+        let mut buf = buffer();
+        // SAFETY: valid encoder, source, params or NULL, and buffer.
+        let s = unsafe { pnj2k_encode(enc.0, &src, params, &mut buf) };
+        assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+        let bytes = contents(&buf);
+        // SAFETY: the buffer the encode filled, freed once.
+        unsafe { pnj2k_buffer_free(&mut buf) };
+        let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict).unwrap();
+        let info = cs.info();
+        // One layer, five levels, the 9/7, and the alpha channel kept,
+        // though it is opaque in half the image only.
+        assert_eq!((info.layers, cs.min_levels()), (1, 5));
+        assert_eq!(cs.components().len(), 4);
+    }
+    p.preset = pnj2k_preset::PNJ2K_PRESET_SECOND_LIFE as u32;
+    let bytes = encoded(&src, &p).unwrap();
+    let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict).unwrap();
+    assert!(cs.info().layers > 1);
+    p.preset = 2;
+    assert_eq!(encoded(&src, &p).unwrap_err().0, PNJ2K_INVALID_ARGUMENT);
+}
+
+/// Each member of the codestream parameters that `fields` names reaches
+/// the encode, and the rest stay the preset's.
+#[test]
+fn codestream_params_reach_the_encoder() {
+    let (w, h) = (100u32, 70u32);
+    let px = gradient(w, h, false);
+    let src = source(&px, w, h, 3);
+    let layers = [
+        pnj2k_layer {
+            struct_size: size_of::<pnj2k_layer>(),
+            kind: pnj2k_layer_kind::PNJ2K_LAYER_BYTES as u32,
+            reserved: 0,
+            value: 2500.0,
+        },
+        pnj2k_layer {
+            struct_size: size_of::<pnj2k_layer>(),
+            kind: pnj2k_layer_kind::PNJ2K_LAYER_ALL as u32,
+            reserved: 0,
+            value: 0.0,
+        },
+    ];
+    let precincts = [7u8, 7, 6, 6];
+    let comp_precincts = [5u8, 5];
+    let components = [pnj2k_component_params {
+        struct_size: size_of::<pnj2k_component_params>(),
+        fields: PNJ2K_COMP_LEVELS | PNJ2K_COMP_CODE_BLOCKS | PNJ2K_COMP_PRECINCTS,
+        component: 2,
+        levels: 2,
+        reversible: 0,
+        block_width: 16,
+        block_height: 16,
+        block_style: 0,
+        quantisation_style: 0,
+        guard_bits: 0,
+        step: 0.0,
+        precincts: comp_precincts.as_ptr(),
+        precinct_count: 1,
+    }];
+    let rects = [10u32, 10, 20, 20];
+    let roi = pnj2k_roi {
+        struct_size: size_of::<pnj2k_roi>(),
+        rects: rects.as_ptr(),
+        rect_count: 1,
+        mask: null(),
+        mask_width: 0,
+        mask_height: 0,
+        components: null(),
+        component_count: 0,
+    };
+    let text = b"text";
+    let comments = [pnj2k_comment {
+        struct_size: size_of::<pnj2k_comment>(),
+        data: text.as_ptr(),
+        len: text.len(),
+        registration: 1,
+        reserved: 0,
+    }];
+    let registration = [0u16, 0, 100, 200, 300, 400];
+    let mut c = codestream_params();
+    c.fields = PNJ2K_CS_TILES
+        | PNJ2K_CS_TILE_PARTS
+        | PNJ2K_CS_LEVELS
+        | PNJ2K_CS_COLOUR_TRANSFORM
+        | PNJ2K_CS_CODE_BLOCKS
+        | PNJ2K_CS_BLOCK_STYLE
+        | PNJ2K_CS_PRECINCTS
+        | PNJ2K_CS_PROGRESSION
+        | PNJ2K_CS_LAYERS
+        | PNJ2K_CS_MARKERS
+        | PNJ2K_CS_COMPONENTS
+        | PNJ2K_CS_ROI
+        | PNJ2K_CS_COMMENTS
+        | PNJ2K_CS_REGISTRATION;
+    (c.tile_width, c.tile_height, c.tile_x0, c.tile_y0) = (64, 48, 0, 0);
+    c.tile_parts = pnj2k_tile_parts::PNJ2K_TILE_PARTS_LAYERS as u32;
+    c.levels = 3;
+    c.colour_transform = 0;
+    (c.block_width, c.block_height) = (32, 32);
+    c.block_style = PNJ2K_BLOCK_TERMINATE_ALL | PNJ2K_BLOCK_SEGMENTATION;
+    (c.precincts, c.precinct_count) = (precincts.as_ptr(), 2);
+    c.progression = pnj2k_progression::PNJ2K_PROGRESSION_RPCL as u32;
+    (c.layers, c.layer_count) = (layers.as_ptr(), 2);
+    c.markers = PNJ2K_MARKER_SOP | PNJ2K_MARKER_EPH | PNJ2K_MARKER_TLM;
+    (c.components, c.component_count) = (components.as_ptr(), 1);
+    c.roi = &roi;
+    (c.comments, c.comment_count) = (comments.as_ptr(), 1);
+    (c.registration, c.registration_count) = (registration.as_ptr(), 3);
+    let mut p = encode_params();
+    p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    p.flags = PNJ2K_ENCODE_REVERSIBLE | PNJ2K_ENCODE_PACKET_LENGTHS;
+    p.codestream = &c;
+    let bytes = encoded(&src, &p).unwrap();
+    let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict).unwrap();
+    let info = cs.info();
+    assert_eq!((info.tile_width, info.tile_height, info.tiles), (64, 48, 4));
+    assert_eq!(info.layers, 2);
+    assert_eq!(info.progression, pnj2k::Progression::Rpcl);
+    assert_eq!((info.code_block_width, info.code_block_height), (32, 32));
+    assert!(!info.colour_transform);
+    assert_eq!(cs.min_levels(), 2);
+    assert_eq!(cs.comments()[0].data, text);
+    // SOP before each packet, and TLM, RGN, CRG and PLT among the
+    // headers.
+    let has = |code: [u8; 2]| bytes.windows(2).any(|w| w == code);
+    for code in [
+        [0xFF, 0x91],
+        [0xFF, 0x55],
+        [0xFF, 0x5E],
+        [0xFF, 0x63],
+        [0xFF, 0x58],
+    ] {
+        assert!(has(code), "{code:02X?}");
+    }
+    // Every pass back.
+    let planes = pnj2k::Decoder::new()
+        .decode_planes(&cs, &bytes, &pnj2k::DecodeRequest::new())
+        .unwrap();
+    for (k, p) in planes.planes().iter().enumerate() {
+        for i in 0..(w * h) as usize {
+            let v = p.get(i as u32 % w, i as u32 / w);
+            assert_eq!(v, i64::from(px[3 * i + k]), "component {k} sample {i}");
+        }
+    }
+}
+
+/// Fields, enumerations and values past their ranges are refused, each
+/// with a message naming it.
+#[test]
+fn codestream_and_jp2_params_out_of_range_are_refused() {
+    let px = gradient(16, 16, false);
+    let src = source(&px, 16, 16, 3);
+    let refused = |c: &pnj2k_codestream_params, want: &str| {
+        let mut p = encode_params();
+        p.codestream = c;
+        let (s, m) = encoded(&src, &p).unwrap_err();
+        assert!(
+            matches!(s, PNJ2K_INVALID_ARGUMENT | PNJ2K_INVALID_REQUEST),
+            "{want}: {s} {m}"
+        );
+        assert!(m.contains(want), "{want}: {m}");
+    };
+    let mut c = codestream_params();
+    c.fields = 1 << 40;
+    refused(&c, "unknown bits");
+    c.fields = PNJ2K_CS_PROGRESSION;
+    c.progression = 5;
+    refused(&c, "pnj2k_progression");
+    c.fields = PNJ2K_CS_LEVELS;
+    c.levels = 300;
+    refused(&c, "levels");
+    c.fields = PNJ2K_CS_BLOCK_STYLE;
+    c.block_style = 0x40;
+    refused(&c, "block_style");
+    c.fields = PNJ2K_CS_MARKERS;
+    c.markers = 0x80;
+    refused(&c, "markers");
+    let half = [pnj2k_layer {
+        struct_size: size_of::<pnj2k_layer>(),
+        kind: pnj2k_layer_kind::PNJ2K_LAYER_BYTES as u32,
+        reserved: 0,
+        value: 100.5,
+    }];
+    c.fields = PNJ2K_CS_LAYERS;
+    (c.layers, c.layer_count) = (half.as_ptr(), 1);
+    refused(&c, "whole number");
+    c.layer_count = 0;
+    refused(&c, "layer");
+    c.fields = PNJ2K_CS_PRECINCTS;
+    (c.precincts, c.precinct_count) = (null(), 2);
+    refused(&c, "precincts is NULL");
+    // A JP2 header with both kinds of colour, and a mapping without a
+    // palette.
+    let icc = [0u8; 4];
+    let mut j = jp2_params();
+    (j.enumerated, j.icc, j.icc_len) = (16, icc.as_ptr(), 4);
+    let mut p = encode_params();
+    p.jp2 = &j;
+    assert!(encoded(&src, &p).unwrap_err().1.contains("both"));
+    let mapping = [pnj2k_channel_mapping {
+        struct_size: size_of::<pnj2k_channel_mapping>(),
+        component: 0,
+        palette_column: 0,
+    }];
+    let mut j = jp2_params();
+    (j.mapping, j.mapping_count) = (mapping.as_ptr(), 1);
+    p.jp2 = &j;
+    assert!(
+        encoded(&src, &p)
+            .unwrap_err()
+            .1
+            .contains("without a palette")
+    );
+    // What the encoder checks itself: an enumerated space JP2 lacks.
+    let mut j = jp2_params();
+    j.enumerated = 12;
+    p.jp2 = &j;
+    let (s, m) = encoded(&src, &p).unwrap_err();
+    assert_eq!(s, PNJ2K_INVALID_REQUEST, "{m}");
+}
+
+/// A JP2 header's palette, mapping, channel definitions and resolutions
+/// read back as given.
+#[test]
+fn jp2_params_write_a_jp2_file() {
+    let (w, h) = (12u32, 10u32);
+    let idx: Vec<u8> = (0..w * h).map(|i| (i % 4) as u8).collect();
+    let src = source(&idx, w, h, 1);
+    let columns = [7u8, 7, 7];
+    let values = [0i64, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+    let mapping: Vec<pnj2k_channel_mapping> = (0..3)
+        .map(|c| pnj2k_channel_mapping {
+            struct_size: size_of::<pnj2k_channel_mapping>(),
+            component: 0,
+            palette_column: c,
+        })
+        .collect();
+    let channels: Vec<pnj2k_channel_definition> = (0..3)
+        .map(|c| pnj2k_channel_definition {
+            struct_size: size_of::<pnj2k_channel_definition>(),
+            channel: c,
+            kind: 0,
+            association: c + 1,
+            reserved: 0,
+        })
+        .collect();
+    let display = pnj2k_resolution {
+        struct_size: size_of::<pnj2k_resolution>(),
+        vertical_numerator: 72,
+        vertical_denominator: 1,
+        vertical_exponent: -2,
+        horizontal_numerator: 96,
+        horizontal_denominator: 2,
+        horizontal_exponent: 1,
+    };
+    let mut j = jp2_params();
+    j.flags = PNJ2K_JP2_COLOURSPACE_UNKNOWN;
+    (j.palette_columns, j.palette_column_count) = (columns.as_ptr(), 3);
+    (j.palette_values, j.palette_value_count) = (values.as_ptr(), values.len());
+    (j.mapping, j.mapping_count) = (mapping.as_ptr(), 3);
+    (j.channels, j.channel_count) = (channels.as_ptr(), 3);
+    j.display_resolution = &display;
+    let mut p = encode_params();
+    p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    p.flags = PNJ2K_ENCODE_REVERSIBLE;
+    p.jp2 = &j;
+    let bytes = encoded(&src, &p).unwrap();
+    let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict).unwrap();
+    let hdr = cs.jp2_header().unwrap();
+    assert!(hdr.colourspace_unknown);
+    assert_eq!(hdr.colour, [pnj2k::Colour::SRGB]);
+    let palette = hdr.palette.as_ref().unwrap();
+    assert_eq!(
+        (palette.entries, palette.values.as_slice()),
+        (4, &values[..])
+    );
+    assert_eq!(hdr.mapping.len(), 3);
+    assert_eq!(hdr.channels.len(), 3);
+    assert_eq!(
+        hdr.display_resolution,
+        Some(pnj2k::Resolution::new((72, 1, -2), (96, 2, 1)))
+    );
+    assert_eq!(hdr.capture_resolution, None);
+}
+
+/// Rows of 9 to 16 bits in `uint16_t` encode as components of that
+/// precision, and decode back.
+#[test]
+fn deep_rows_encode_as_components_of_their_bits() {
+    let (w, h) = (20u32, 14u32);
+    let samples: Vec<u16> = (0..w * h * 2).map(|i| (i * 37 % 4096) as u16).collect();
+    let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let mut src = source(&bytes, w, h, 2);
+    src.bits = 12;
+    let mut p = encode_params();
+    p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    p.flags = PNJ2K_ENCODE_REVERSIBLE;
+    let out = encoded(&src, &p).unwrap();
+    let cs = pnj2k::Codestream::parse(&out, pnj2k::Mode::Strict).unwrap();
+    assert!(cs.components().iter().all(|c| c.precision == 12));
+    let planes = pnj2k::Decoder::new()
+        .decode_planes(&cs, &out, &pnj2k::DecodeRequest::new())
+        .unwrap();
+    for (i, &v) in samples.iter().enumerate() {
+        let (k, at) = (i % 2, (i / 2) as u32);
+        assert_eq!(
+            planes.planes()[k].get(at % w, at / w),
+            i64::from(v),
+            "sample {i}"
+        );
+    }
+    // A sample past its bits, bits past 16, and a resize of deep rows.
+    let mut over = samples.clone();
+    over[5] = 4096;
+    let over: Vec<u8> = over.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let mut src = source(&over, w, h, 2);
+    src.bits = 12;
+    assert_eq!(encoded(&src, &p).unwrap_err().0, PNJ2K_INVALID_REQUEST);
+    src.bits = 17;
+    assert_eq!(encoded(&src, &p).unwrap_err().0, PNJ2K_INVALID_ARGUMENT);
+    src.bits = 12;
+    let enc = Enc::new();
+    let mut px = vec![0u8; 400];
+    let mut img = image(&mut px);
+    // SAFETY: valid encoder, source and image.
+    let s = unsafe { pnj2k_resize(enc.0, &src, 4, 4, 0, &mut img) };
+    assert_eq!(s, PNJ2K_INVALID_REQUEST);
+}
+
+/// Planar components of any sample type, precision and subsampling, off
+/// the origin, encode and decode back.
+#[test]
+fn planar_components_encode() {
+    let (x0, y0, w, h) = (3u32, 1u32, 17u32, 11u32);
+    let size = |d: u32, lo: u32, n: u32| (lo + n).div_ceil(d) - lo.div_ceil(d);
+    let a: Vec<u8> = (0..w * h).map(|i| (i * 7 % 256) as u8).collect();
+    let (bw, bh) = (size(2, x0, w), size(2, y0, h));
+    let b: Vec<i32> = (0..bw * bh)
+        .map(|i| (i as i32 * 911 % 60_000) - 30_000)
+        .collect();
+    let c: Vec<i64> = (0..w * h)
+        .map(|i| i64::from(i) * 1_000_003 % (1 << 37))
+        .collect();
+    let comp = |samples: *const c_void, size: usize, t: pnj2k_source_samples| {
+        move |width: u32, height: u32, precision: u32, signed: bool, d: u32| {
+            pnj2k_component_source {
+                struct_size: size_of::<pnj2k_component_source>(),
+                samples,
+                size,
+                stride: 0,
+                sample_type: t as u32,
+                width,
+                height,
+                precision,
+                is_signed: u32::from(signed),
+                dx: d,
+                dy: d,
+                reserved: 0,
+            }
+        }
+    };
+    let sources = [
+        comp(
+            a.as_ptr().cast(),
+            a.len(),
+            pnj2k_source_samples::PNJ2K_SOURCE_U8,
+        )(w, h, 8, false, 0),
+        comp(
+            b.as_ptr().cast(),
+            b.len() * 4,
+            pnj2k_source_samples::PNJ2K_SOURCE_I32,
+        )(bw, bh, 16, true, 2),
+        comp(
+            c.as_ptr().cast(),
+            c.len() * 8,
+            pnj2k_source_samples::PNJ2K_SOURCE_I64,
+        )(w, h, 37, false, 1),
+    ];
+    let image = pnj2k_components {
+        struct_size: size_of::<pnj2k_components>(),
+        width: w,
+        height: h,
+        x0,
+        y0,
+        components: sources.as_ptr(),
+        count: 3,
+    };
+    let mut p = encode_params();
+    p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    p.flags = PNJ2K_ENCODE_REVERSIBLE;
+    let enc = Enc::new();
+    let mut buf = buffer();
+    // SAFETY: valid encoder, image, params and buffer.
+    let s = unsafe { pnj2k_encode_components(enc.0, &image, &p, &mut buf) };
+    assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+    let bytes = contents(&buf);
+    // SAFETY: the buffer the encode filled, freed once.
+    unsafe { pnj2k_buffer_free(&mut buf) };
+    let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict).unwrap();
+    let planes = pnj2k::Decoder::new()
+        .decode_planes(&cs, &bytes, &pnj2k::DecodeRequest::new())
+        .unwrap();
+    let ps = planes.planes();
+    assert_eq!(ps[1].get(3, 2), i64::from(b[(2 * bw + 3) as usize]));
+    assert_eq!(ps[2].get(5, 7), c[(7 * w + 5) as usize]);
+    assert_eq!(ps[0].get(16, 10), i64::from(a[(10 * w + 16) as usize]));
+    // An unknown sample type, a stride of part of a sample, and no
+    // components.
+    let mut bad = sources;
+    bad[0].sample_type = 4;
+    let image_of = |s: &[pnj2k_component_source]| pnj2k_components {
+        components: s.as_ptr(),
+        count: s.len(),
+        ..image
+    };
+    let mut buf = buffer();
+    // SAFETY: valid encoder, image, params and buffer.
+    let s = unsafe { pnj2k_encode_components(enc.0, &image_of(&bad), &p, &mut buf) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    let mut bad = sources;
+    bad[1].stride = 6;
+    // SAFETY: valid encoder, image, params and buffer.
+    let s = unsafe { pnj2k_encode_components(enc.0, &image_of(&bad), &p, &mut buf) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    // SAFETY: valid encoder, image, params and buffer.
+    let s = unsafe { pnj2k_encode_components(enc.0, &image_of(&[]), &p, &mut buf) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
 }

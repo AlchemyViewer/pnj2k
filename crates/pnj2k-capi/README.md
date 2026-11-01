@@ -4,9 +4,10 @@ The C API of [pnj2k], the JPEG 2000 codec.
 
 **Status:** beta. The decoder (probing, codestreams parsed once and decoded
 many times, decodes into a caller's buffer or into planes, warnings, reach
-and cancellation) and the encoder for Second Life's upload profile
-(`pnj2k_encoder_new`, `pnj2k_encode`, `pnj2k_resize`). [docs/c-api.md]
-describes how to use it.
+and cancellation) and the encoder, from Part 1's defaults or Second
+Life's upload profile, to codestreams and JP2 files (`pnj2k_encoder_new`,
+`pnj2k_encode`, `pnj2k_encode_components`, `pnj2k_resize`).
+[docs/c-api.md] describes how to use it.
 
 ## Building
 

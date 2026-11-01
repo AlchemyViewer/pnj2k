@@ -31,6 +31,7 @@ mod codestream;
 mod decoder;
 mod encoder;
 mod ffi;
+mod params;
 mod types;
 
 pub use codestream::*;
@@ -48,7 +49,7 @@ mod tests;
 /// an earlier header. Adding a function, a constant, an enumeration value,
 /// a status, or a field in a struct's `reserved` bytes or at its end, which
 /// `struct_size` tells apart, does not.
-pub const PNJ2K_ABI_VERSION: u32 = 2;
+pub const PNJ2K_ABI_VERSION: u32 = 3;
 
 /// Returns the ABI version this library was built with.
 ///

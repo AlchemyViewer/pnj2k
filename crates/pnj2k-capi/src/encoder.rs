@@ -1,15 +1,19 @@
-//! Encoders: images to codestreams in Second Life's upload profile.
+//! Encoders: images to codestreams and JP2 files, from Part 1's defaults
+//! or Second Life's upload profile.
 
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
-use pnj2k::{Content, EncodeParams, Encoder, ImageRef, Weighting};
+use pnj2k::{
+    ComponentRef, ComponentSamples, Components, Content, EncodeParams, Encoder, ImageRef, Weighting,
+};
 
 use crate::decoder::refuse_allocated;
 use crate::ffi::{
-    Allocator, Fail, Handle, Rows, Side, arg, bytes, catch, overlap, read_in, read_struct, with,
-    write_out,
+    Allocator, Fail, Handle, Rows, Side, arg, bytes, catch, elements, overlap, read_array, read_in,
+    read_struct, with, write_out,
 };
+use crate::params;
 use crate::types::*;
 
 /// An encoder: the working memory encodes reuse, the allocator for the
@@ -115,18 +119,25 @@ pub unsafe extern "C" fn pnj2k_encoder_last_error(enc: *const pnj2k_encoder) -> 
 /// the raw image.
 const MAX_RATE: f32 = 1.0;
 
-/// The parameters `params` describes, or the defaults where it is NULL.
+/// The parameters `params` describes, or Part 1's defaults where it is
+/// NULL.
 ///
 /// # Safety
 ///
-/// As `read_in`; `params->comment` is NULL or a NUL-terminated string.
+/// As `read_in`; `params->comment` is NULL or a NUL-terminated string, and
+/// `params->codestream` and `params->jp2` are NULL or point to structs as
+/// their documentation says.
 unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodeParams, Fail> {
-    let mut e = EncodeParams::second_life();
     if params.is_null() {
-        return Ok(e);
+        return Ok(EncodeParams::new());
     }
     // SAFETY: as this function's contract.
     let p = unsafe { read_in(params) }?;
+    let mut e = match p.preset {
+        0 => EncodeParams::new(),
+        1 => EncodeParams::second_life(),
+        v => return Err(arg(format!("preset {v} is not a pnj2k_preset"))),
+    };
     let known = PNJ2K_ENCODE_REVERSIBLE
         | PNJ2K_ENCODE_FLIP_ROWS
         | PNJ2K_ENCODE_PACKET_LENGTHS
@@ -142,7 +153,6 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
     e = e
         .reversible(has(PNJ2K_ENCODE_REVERSIBLE))
         .flip_rows(has(PNJ2K_ENCODE_FLIP_ROWS))
-        .packet_lengths(has(PNJ2K_ENCODE_PACKET_LENGTHS))
         .fill_transparent(has(PNJ2K_ENCODE_FILL_TRANSPARENT))
         .content(content(p.content)?);
     e = match p.weighting {
@@ -188,6 +198,22 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
             .map_err(|_| arg("pnj2k_encode_params.comment is not UTF-8"))?;
         e = e.comment(text);
     }
+    if !p.codestream.is_null() {
+        // SAFETY: as this function's contract.
+        let c = unsafe { read_in(p.codestream) }?;
+        // SAFETY: as this function's contract.
+        e = unsafe { params::codestream(e, &c) }?;
+    }
+    // After the codestream's markers, which it adds to.
+    if has(PNJ2K_ENCODE_PACKET_LENGTHS) {
+        e = e.packet_lengths(true);
+    }
+    if !p.jp2.is_null() {
+        // SAFETY: as this function's contract.
+        let j = unsafe { read_in(p.jp2) }?;
+        // SAFETY: as this function's contract.
+        e = e.jp2(unsafe { params::jp2(&j) }?);
+    }
     Ok(e)
 }
 
@@ -232,10 +258,170 @@ pub unsafe extern "C" fn pnj2k_encode(
             let src = read_in(image)?;
             let params = encode_params(params)?;
             let pixels = bytes(src.pixels, src.size)?;
-            let img = image_ref(&src, pixels)?;
-            encode_into(e, &img, params, out)
+            if matches!(src.bits, 0 | 8) {
+                let img = image_ref(&src, pixels)?;
+                return encode_into(e, &img, params, out);
+            }
+            // Rows of `uint16_t`, one component of `bits` a channel.
+            let channels = deep_channels(&src, pixels)?;
+            let refs: Vec<ComponentRef<'_>> = channels
+                .iter()
+                .map(|c| {
+                    ComponentRef::new(&c[..], src.width, src.height, src.width as usize)
+                        .precision(src.bits as u8, false)
+                })
+                .collect();
+            let image = Components::new(src.width, src.height, &refs);
+            encode_components_into(e, &image, params, out)
         })
     }
+}
+
+/// The channels of `src`'s rows of `uint16_t`, `pixels` its bytes, each
+/// apart, row after row.
+fn deep_channels(src: &pnj2k_source, pixels: &[u8]) -> Result<Vec<Vec<u16>>, Fail> {
+    if !(9..=16).contains(&src.bits) {
+        return Err(arg(format!(
+            "pnj2k_source.bits is {}: 0 or 8 for bytes, 9 to 16 for uint16_t",
+            src.bits
+        )));
+    }
+    let channels = match src.channels {
+        c @ 1..=16 => c as usize,
+        c => {
+            return Err(Fail::Request(format!(
+                "an image of {c} channels; 1 to 16 are taken"
+            )));
+        }
+    };
+    let rows = Rows::new(
+        src.width,
+        2 * channels,
+        src.height,
+        src.stride,
+        Side::Source,
+    )?;
+    if pixels.len() < rows.needed {
+        return Err(Fail::Request(format!(
+            "a source buffer of {} bytes for an image of {}",
+            pixels.len(),
+            rows.needed
+        )));
+    }
+    let (w, h) = (src.width as usize, src.height as usize);
+    let mut out = Vec::new();
+    out.try_reserve_exact(channels)
+        .map_err(|_| Fail::Codec(pnj2k::Error::OutOfMemory))?;
+    for _ in 0..channels {
+        let mut c = Vec::new();
+        c.try_reserve_exact(w * h)
+            .map_err(|_| Fail::Codec(pnj2k::Error::OutOfMemory))?;
+        out.push(c);
+    }
+    for y in 0..h {
+        let row = &pixels[y * rows.stride..y * rows.stride + rows.row];
+        for (i, v) in row.as_chunks::<2>().0.iter().enumerate() {
+            out[i % channels].push(u16::from_ne_bytes([v[0], v[1]]));
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes the planar image `image` describes with `params` (NULL for the
+/// defaults) and gives the codestream in `out`, as `pnj2k_encode` does.
+/// Each component's samples are of its `sample_type`, at its own size,
+/// precision and subsampling. An encode of a planar image cannot resize
+/// it or fill under its alpha (`PNJ2K_INVALID_REQUEST`), and keeps an
+/// opaque alpha channel.
+///
+/// # Safety
+///
+/// `enc` is NULL or an encoder from `pnj2k_encoder_new` that no other
+/// thread is using; `image` is NULL or points to a `pnj2k_components` whose
+/// `struct_size` is set, its `components` `count` structs of the first's
+/// `struct_size` each pointing to `size` readable bytes aligned for its
+/// samples; `params` and `out` as `pnj2k_encode` has them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_encode_components(
+    enc: *mut pnj2k_encoder,
+    image: *const pnj2k_components,
+    params: *const pnj2k_encode_params,
+    out: *mut pnj2k_buffer,
+) -> pnj2k_status {
+    // SAFETY: as this function's contract.
+    unsafe {
+        with(enc, |e| {
+            let held = read_in(out)?;
+            if held.release.is_some() && !held.data.is_null() {
+                return Err(arg(
+                    "out holds the bytes of an earlier encode: free them with pnj2k_buffer_free \
+                     first",
+                ));
+            }
+            let img = read_in(image)?;
+            let params = encode_params(params)?;
+            let sources = read_array(img.components, img.count)?;
+            if sources.is_empty() {
+                return Err(arg("pnj2k_components holds no component"));
+            }
+            let refs = sources
+                .iter()
+                .map(|c| component_ref(c))
+                .collect::<Result<Vec<_>, Fail>>()?;
+            let image = Components::new(img.width, img.height, &refs).offset(img.x0, img.y0);
+            encode_components_into(e, &image, params, out)
+        })
+    }
+}
+
+/// The component `c` describes.
+///
+/// # Safety
+///
+/// `c.samples` points to `c.size` readable bytes aligned for its samples.
+unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'a>, Fail> {
+    let unit = match c.sample_type {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        t => {
+            return Err(arg(format!(
+                "sample_type {t} is not a pnj2k_source_samples"
+            )));
+        }
+    };
+    if !c.stride.is_multiple_of(unit) {
+        return Err(arg(format!(
+            "a stride of {} bytes, not a whole number of {unit}-byte samples",
+            c.stride
+        )));
+    }
+    let n = c.size / unit;
+    // SAFETY: as this function's contract.
+    let samples = unsafe {
+        match c.sample_type {
+            0 => ComponentSamples::U8(elements(c.samples.cast::<u8>(), n, "samples")?),
+            1 => ComponentSamples::U16(elements(c.samples.cast::<u16>(), n, "samples")?),
+            2 => ComponentSamples::I32(elements(c.samples.cast::<i32>(), n, "samples")?),
+            _ => ComponentSamples::I64(elements(c.samples.cast::<i64>(), n, "samples")?),
+        }
+    };
+    let stride = if c.stride == 0 {
+        c.width as usize
+    } else {
+        c.stride / unit
+    };
+    let separation = |v: u32, name: &str| match v {
+        0 => Ok(1),
+        1..=255 => Ok(v as u8),
+        _ => Err(arg(format!("{name} is {v}: 1 to 255, or 0 for 1"))),
+    };
+    let precision = u8::try_from(c.precision)
+        .map_err(|_| arg(format!("precision is {}: 1 to 38", c.precision)))?;
+    Ok(ComponentRef::new(samples, c.width, c.height, stride)
+        .precision(precision, c.is_signed != 0)
+        .subsampling(separation(c.dx, "dx")?, separation(c.dy, "dy")?))
 }
 
 /// The image a `pnj2k_source` describes, its pixels `pixels`: 1 to 16
@@ -287,6 +473,27 @@ unsafe fn encode_into(
 ) -> Result<(), Fail> {
     e.encoder.set_params(params);
     let encoded = e.encoder.encode_into(img, &mut e.bytes);
+    // SAFETY: as this function's contract.
+    let handed = encoded
+        .map_err(Fail::from)
+        .and_then(|()| unsafe { hand_out(&e.alloc, &e.bytes, out) });
+    e.bytes.clear();
+    handed
+}
+
+/// Encodes the planar image `image` with `params` as `encode_into` does.
+///
+/// # Safety
+///
+/// As `encode_into`.
+unsafe fn encode_components_into(
+    e: &mut pnj2k_encoder,
+    image: &Components<'_>,
+    params: EncodeParams,
+    out: *mut pnj2k_buffer,
+) -> Result<(), Fail> {
+    e.encoder.set_params(params);
+    let encoded = e.encoder.encode_components_into(image, &mut e.bytes);
     // SAFETY: as this function's contract.
     let handed = encoded
         .map_err(Fail::from)
@@ -362,6 +569,12 @@ pub unsafe extern "C" fn pnj2k_resize(
     unsafe {
         with(enc, |_| {
             let src = read_in(image)?;
+            if !matches!(src.bits, 0 | 8) {
+                return Err(Fail::Request(format!(
+                    "a resize of {}-bit samples: 8-bit rows only",
+                    src.bits
+                )));
+            }
             let pixels = bytes(src.pixels, src.size)?;
             let img = image_ref(&src, pixels)?;
             let content = self::content(content)?;
