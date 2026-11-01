@@ -142,7 +142,8 @@ fn latin_9(b: u8) -> char {
 #[derive(Clone, Debug)]
 pub struct Codestream {
     pub(crate) siz: Siz,
-    pub(crate) main: CodingParams,
+    /// The main header's COD marker segment, which every main header holds.
+    cod: Cod,
     /// The coding parameters of a tile whose tile-part headers change none.
     pub(crate) main_params: TileParams,
     pub(crate) tiles: Vec<Option<Box<Tile>>>,
@@ -187,7 +188,7 @@ impl Codestream {
     /// A summary of the main header.
     pub fn info(&self) -> Info {
         let s = &self.siz;
-        let cod = self.main.cod.as_ref().map_or_else(default_cod, |c| *c);
+        let cod = self.cod;
         let precision = s.components.iter().map(|c| c.precision).max().unwrap_or(0);
         Info {
             width: s.x1 - s.x0,
@@ -358,24 +359,6 @@ impl Codestream {
             Some(parsed) if digest(parsed) == self.data_digest => Ok(()),
             _ => Err(Error::DataMismatch),
         }
-    }
-}
-
-fn default_cod() -> Cod {
-    Cod {
-        sop: false,
-        eph: false,
-        progression: Progression::Lrcp,
-        layers: 1,
-        mct: false,
-        style: CodingStyle {
-            levels: 0,
-            xcb: 6,
-            ycb: 6,
-            block_style: 0,
-            reversible: true,
-            precincts: [0xFF; 33],
-        },
     }
 }
 
@@ -585,29 +568,20 @@ impl<'a> Parser<'a> {
         let mut tile_parts = Vec::new();
         let mut eoc = false;
         let mut any_sot = false;
-        while pos + 2 <= end {
-            match self.code(pos) {
-                Some(EOC) => {
-                    eoc = true;
-                    if pos + 2 < end {
-                        self.w.push(Warning::TrailingData { offset: pos + 2 })?;
-                    }
-                    break;
+        // The main header ends on an SOT or EOC marker or with the data, and
+        // so does every tile-part (tile_part, tile_part_end), so no other
+        // code is met here.
+        while let Some(code) = self.code(pos) {
+            if code == EOC {
+                eoc = true;
+                if pos + 2 < end {
+                    self.w.push(Warning::TrailingData { offset: pos + 2 })?;
                 }
-                Some(SOT) => {
-                    any_sot = true;
-                    pos = self.tile_part(pos, &siz, &mut tiles, &mut tile_parts)?;
-                }
-                _ => {
-                    let code = u16_at(data, pos).unwrap_or(0);
-                    self.w.push(Warning::UnknownMarker {
-                        code,
-                        offset: pos,
-                        defined_by: defined_by(code),
-                    })?;
-                    pos = search(data, pos + 1, end, |c| c == SOT || c == EOC).unwrap_or(end);
-                }
+                break;
             }
+            debug_assert_eq!(code, SOT);
+            any_sot = true;
+            pos = self.tile_part(pos, &siz, &mut tiles, &mut tile_parts)?;
         }
         if !eoc {
             self.w.push(Warning::Truncated)?;
@@ -658,7 +632,7 @@ impl<'a> Parser<'a> {
         Ok(Codestream {
             main_params,
             siz,
-            main,
+            cod,
             tiles,
             tile_parts,
             mode: self.w.mode(),
