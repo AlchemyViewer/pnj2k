@@ -70,16 +70,20 @@ macro_rules! reversible {
                 }
                 extend(line, ext);
                 let len = ext.len();
-                // X(2n) = Y(2n) - floor((Y(2n-1) + Y(2n+1) + 2) / 4)
+                // X(2n) = Y(2n) - floor((Y(2n-1) + Y(2n+1) + 2) / 4), and
+                // X(2n+1) = Y(2n+1) + floor((X(2n) + X(2n+2)) / 2), wrapping
+                // as the line-based kernels do: hostile code-blocks can
+                // give any samples.
                 for j in 1..len - 1 {
                     if is_even(i0, j) {
-                        ext[j] -= (ext[j - 1] + ext[j + 1] + 2) >> 2;
+                        let s = ext[j - 1].wrapping_add(ext[j + 1]).wrapping_add(2) >> 2;
+                        ext[j] = ext[j].wrapping_sub(s);
                     }
                 }
-                // X(2n+1) = Y(2n+1) + floor((X(2n) + X(2n+2)) / 2)
                 for j in 2..len - 2 {
                     if !is_even(i0, j) {
-                        ext[j] += (ext[j - 1] + ext[j + 1]) >> 1;
+                        let s = ext[j - 1].wrapping_add(ext[j + 1]) >> 1;
+                        ext[j] = ext[j].wrapping_add(s);
                     }
                 }
                 line.copy_from_slice(&ext[MARGIN..MARGIN + n]);

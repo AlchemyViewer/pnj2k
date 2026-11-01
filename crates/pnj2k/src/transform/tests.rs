@@ -76,6 +76,48 @@ proptest! {
     }
 }
 
+/// The whole-plane 5/3 wraps as the line-based kernels do, rather than
+/// overflowing, on samples at the ends of its type's range, as hostile
+/// code-blocks give it.
+#[test]
+fn the_53_wraps_at_the_ends_of_its_range() {
+    macro_rules! check {
+        ($t:ty) => {
+            let line = [
+                <$t>::MAX,
+                <$t>::MIN,
+                <$t>::MAX - 1,
+                <$t>::MAX,
+                <$t>::MIN + 1,
+                -1,
+                <$t>::MAX,
+            ];
+            for i0 in 0..2 {
+                // The lifting steps as the line-based kernels take them.
+                let mut e = Vec::new();
+                extend(&line, &mut e);
+                let len = e.len();
+                for j in 1..len - 1 {
+                    if is_even(i0, j) {
+                        let s = e[j - 1].wrapping_add(e[j + 1]).wrapping_add(2) >> 2;
+                        e[j] = e[j].wrapping_sub(s);
+                    }
+                }
+                for j in 2..len - 2 {
+                    if !is_even(i0, j) {
+                        e[j] = e[j].wrapping_add(e[j - 1].wrapping_add(e[j + 1]) >> 1);
+                    }
+                }
+                let mut got = line.to_vec();
+                <$t>::synthesize(&mut got, i0, &mut Vec::new());
+                assert_eq!(got, e[MARGIN..MARGIN + line.len()]);
+            }
+        };
+    }
+    check!(i32);
+    check!(i64);
+}
+
 #[test]
 fn the_97_keeps_a_constant_signal() {
     // A constant signal's low band is the constant and its high band zero.

@@ -1915,8 +1915,8 @@ fn colour_transform(work: &mut [Option<(Work, Rect)>]) -> Result<(), Error> {
         widen(w, wide_int, wide_float)?;
     }
     match (a, b, c) {
-        (Work::I32(y), Work::I32(u), Work::I32(v)) => rct(y, u, v),
-        (Work::I64(y), Work::I64(u), Work::I64(v)) => rct(y, u, v),
+        (Work::I32(y), Work::I32(u), Work::I32(v)) => kernels::rct_i32(y, u, v),
+        (Work::I64(y), Work::I64(u), Work::I64(v)) => kernels::rct_i64(y, u, v),
         (Work::F32(y), Work::F32(u), Work::F32(v)) => {
             for ((y, u), v) in y.iter_mut().zip(u.iter_mut()).zip(v.iter_mut()) {
                 let (r, g, b) = ict(f64::from(*y), f64::from(*u), f64::from(*v));
@@ -1949,21 +1949,6 @@ fn widen(w: &mut Work, int: bool, float: bool) -> Result<(), Error> {
         _ => {}
     }
     Ok(())
-}
-
-fn rct<T>(y: &mut [T], u: &mut [T], v: &mut [T])
-where
-    T: Copy
-        + std::ops::Add<Output = T>
-        + std::ops::Sub<Output = T>
-        + std::ops::Shr<u32, Output = T>,
-{
-    for ((y, u), v) in y.iter_mut().zip(u.iter_mut()).zip(v.iter_mut()) {
-        let g = *y - ((*u + *v) >> 2);
-        let r = *v + g;
-        let b = *u + g;
-        (*y, *u, *v) = (r, g, b);
-    }
 }
 
 fn ict(y: f64, cb: f64, cr: f64) -> (f64, f64, f64) {

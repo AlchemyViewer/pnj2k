@@ -526,3 +526,178 @@ fn packets_kept_under_other_parameters_are_read_again() {
     assert_eq!(kept.tile.comps[0].levels, 1);
     assert_eq!(kept.tile.resolutions.len(), 2);
 }
+
+/// A pseudo-random generator for code-block bytes.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 as u8
+            })
+            .collect()
+    }
+}
+
+/// The coding parameters of a [`coded`] codestream.
+struct Spec<'a> {
+    precisions: &'a [u8],
+    /// Whether the first three components are colour transformed.
+    mct: bool,
+    levels: u8,
+    reversible: bool,
+    /// The code-block style.
+    style: u8,
+    guard: u8,
+    /// Every subband's exponent, and for the 9/7 its mantissa.
+    exponent: u8,
+    mantissa: u16,
+    /// Region-of-interest shifts, as component and shift.
+    roi: &'a [(u8, u8)],
+}
+
+/// A code-block's first inclusion in a packet header, in one codeword
+/// segment: its zero bit-planes, passes and length.
+fn block_header(w: &mut BitWriter, zero_planes: u32, passes: u32, len: u32) {
+    w.bit(1);
+    for _ in 0..zero_planes {
+        w.bit(0);
+    }
+    w.bit(1);
+    match passes {
+        1 => w.bit(0),
+        2 => w.bits(0b10, 2),
+        3..=5 => w.bits(0b1100 | (passes - 3), 4),
+        6..=36 => w.bits(0b1_1110_0000 | (passes - 6), 9),
+        _ => w.bits(0xFF80 | (passes - 37), 16),
+    }
+    let base = 3 + (31 - passes.leading_zeros());
+    let need = 32 - len.max(1).leading_zeros();
+    for _ in base..need {
+        w.bit(1);
+    }
+    w.bit(0);
+    w.bits(len, base.max(need));
+}
+
+/// A codestream of one 64x64 tile, one layer, LRCP, 64x64 code-blocks, so
+/// that every subband is one code-block: `blocks(c, r, b)` gives component
+/// `c`'s code-block in subband `b` of resolution `r` as its zero bit-planes,
+/// passes and bytes.
+fn coded(
+    s: &Spec<'_>,
+    mut blocks: impl FnMut(usize, usize, usize) -> (u32, u32, Vec<u8>),
+) -> Vec<u8> {
+    let n = s.precisions.len();
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [64u32, 64, 0, 0, 64, 64, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&(n as u16).to_be_bytes());
+    for &p in s.precisions {
+        siz.extend_from_slice(&[p - 1, 1, 1]);
+    }
+    segment(&mut b, 0xFF51, &siz);
+    let (mct, reversible) = (u8::from(s.mct), u8::from(s.reversible));
+    let cod = [0, 0, 0, 1, mct, s.levels, 4, 4, s.style, reversible];
+    segment(&mut b, 0xFF52, &cod);
+    let bands = 3 * usize::from(s.levels) + 1;
+    let mut qcd = Vec::new();
+    if s.reversible {
+        qcd.push(s.guard << 5);
+        qcd.extend(std::iter::repeat_n(s.exponent << 3, bands));
+    } else {
+        qcd.push(s.guard << 5 | 2);
+        let step = u16::from(s.exponent) << 11 | s.mantissa;
+        for _ in 0..bands {
+            qcd.extend_from_slice(&step.to_be_bytes());
+        }
+    }
+    segment(&mut b, 0xFF5C, &qcd);
+    for &(c, shift) in s.roi {
+        segment(&mut b, 0xFF5E, &[c, 0, shift]);
+    }
+    let mut packets = Vec::new();
+    for r in 0..=usize::from(s.levels) {
+        for c in 0..n {
+            let mut w = BitWriter::new();
+            w.bit(1);
+            let mut bodies = Vec::new();
+            for band in 0..if r == 0 { 1 } else { 3 } {
+                let (zero_planes, passes, bytes) = blocks(c, r, band);
+                block_header(&mut w, zero_planes, passes, bytes.len() as u32);
+                bodies.extend_from_slice(&bytes);
+            }
+            packets.extend_from_slice(&w.finish());
+            packets.extend_from_slice(&bodies);
+        }
+    }
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    b.extend_from_slice(&((12 + 2 + packets.len()) as u32).to_be_bytes());
+    b.extend_from_slice(&[0, 1, 0xFF, 0x93]);
+    b.extend_from_slice(&packets);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+/// The 5/3 of a tile decoded whole wraps on hostile code-blocks rather than
+/// overflowing: in `i64` where a region-of-interest shift takes the
+/// component past 30 bit-planes, in `i32` for a shallow component beside
+/// such a one, and in the colour transform over such components.
+#[test]
+fn hostile_code_blocks_in_a_tile_decoded_whole_wrap() {
+    for seed in 1..=3 {
+        let spec = Spec {
+            precisions: &[8],
+            mct: false,
+            levels: 3,
+            reversible: true,
+            style: 0,
+            guard: 7,
+            exponent: 31,
+            mantissa: 0,
+            roi: &[(0, 100)],
+        };
+        let mut rng = Rng::new(seed);
+        let data = coded(&spec, |_, _, _| (75, 164, rng.bytes(1500)));
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let planes = Decoder::new().decode_planes(&cs, &data, &DecodeRequest::new());
+        assert!(planes.is_ok(), "{:?}", planes.err());
+        let spec = Spec {
+            precisions: &[8, 8],
+            exponent: 24,
+            roi: &[(1, 100)],
+            ..spec
+        };
+        let data = coded(&spec, |c, _, _| {
+            if c == 0 {
+                (0, 88, rng.bytes(1500))
+            } else {
+                (100, 1, rng.bytes(4))
+            }
+        });
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let planes = Decoder::new().decode_planes(&cs, &data, &DecodeRequest::new());
+        assert!(planes.is_ok(), "{:?}", planes.err());
+        let spec = Spec {
+            precisions: &[8, 8, 8],
+            mct: true,
+            exponent: 31,
+            roi: &[(0, 100), (1, 100), (2, 100)],
+            ..spec
+        };
+        let data = coded(&spec, |_, _, _| (75, 164, rng.bytes(1500)));
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let image = Decoder::new().decode(&cs, &data, &DecodeRequest::new());
+        assert!(image.is_ok(), "{:?}", image.err());
+    }
+}

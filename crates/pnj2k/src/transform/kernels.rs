@@ -269,6 +269,16 @@ pub(crate) fn rct_i32(y: &mut [i32], cb: &mut [i32], cr: &mut [i32]) {
     }
 }
 
+/// The reversible colour transform on 64-bit rows, for tiles decoded whole.
+pub(crate) fn rct_i64(y: &mut [i64], cb: &mut [i64], cr: &mut [i64]) {
+    for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
+        let g = y.wrapping_sub(cb.wrapping_add(*cr) >> 2);
+        let r = cr.wrapping_add(g);
+        let b = cb.wrapping_add(g);
+        (*y, *cb, *cr) = (r, g, b);
+    }
+}
+
 pub(crate) fn ict_f32(y: &mut [f32], cb: &mut [f32], cr: &mut [f32]) {
     for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
         let (l, u, v) = (*y, *cb, *cr);
