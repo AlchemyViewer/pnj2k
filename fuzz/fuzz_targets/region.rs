@@ -1,22 +1,27 @@
 //! A region of any bytes, cut at any length and at any discard, decodes to
-//! the pixels and samples a decode of the whole image has there.
+//! the pixels and samples a decode of the whole image has there, spread
+//! over threads or not.
 //!
-//! The input's first two bytes choose the decode as `decode`'s do, and the
+//! The input's first two bytes choose the decode as `decode`'s do, the
 //! next four the region: its left edge, top edge, width and height, each in
-//! 255ths of the image's as decoded. The rest is the codestream.
+//! 255ths of the image's as decoded, and the seventh the threads the
+//! region's decode spreads over. The rest is the codestream.
 
 #![no_main]
 
 mod held;
 
 use libfuzzer_sys::fuzz_target;
-use pnj2k::{Codestream, DecodeRequest, Decoder, Limits, Mode, Pixels, Plane, Samples};
+use pnj2k::{
+    Codestream, DecodeRequest, Decoder, Limits, Mode, Pixels, Plane, Samples, ScopedThreads,
+};
 
 fuzz_target!(|input: &[u8]| {
     held::hold(input);
-    let [a, b, rx, ry, rw, rh, data @ ..] = input else {
+    let [a, b, rx, ry, rw, rh, t, data @ ..] = input else {
         return;
     };
+    let threads = ScopedThreads::new(usize::from(t & 3) + 1);
     let reduce = a & 7;
     let mode = if a & 8 == 0 {
         Mode::Lenient
@@ -61,7 +66,8 @@ fuzz_target!(|input: &[u8]| {
         let first = whole.as_ref().ok().and_then(|w| w.planes().first());
         let frame = first.map_or(rough, |p| (p.width(), p.height()));
         let (x, y, w, h) = region(frame);
-        let part = decoder.decode_planes(&cs, data, &req.region(x, y, w, h));
+        let req = req.executor(&threads).region(x, y, w, h);
+        let part = decoder.decode_planes(&cs, data, &req);
         let (Ok(whole), Ok(part)) = (whole, part) else {
             return;
         };
@@ -75,7 +81,8 @@ fuzz_target!(|input: &[u8]| {
         let whole = decoder.decode(&cs, data, &req);
         let frame = whole.as_ref().map_or(rough, |w| (w.width(), w.height()));
         let (x, y, w, h) = region(frame);
-        let part = decoder.decode(&cs, data, &req.region(x, y, w, h));
+        let req = req.executor(&threads).region(x, y, w, h);
+        let part = decoder.decode(&cs, data, &req);
         let (Ok(whole), Ok(part)) = (whole, part) else {
             return;
         };

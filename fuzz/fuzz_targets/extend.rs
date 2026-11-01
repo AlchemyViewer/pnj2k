@@ -3,15 +3,15 @@
 //! without a decode is the decode's.
 //!
 //! The input's first two bytes are where the data is cut, as fractions of
-//! its length, and the third the decode's discard and output. The rest is
-//! the codestream.
+//! its length, and the third the decode's discard, output and threads. The
+//! rest is the codestream.
 
 #![no_main]
 
 mod held;
 
 use libfuzzer_sys::fuzz_target;
-use pnj2k::{Codestream, DecodeRequest, Decoder, Limits, Mode};
+use pnj2k::{Codestream, DecodeRequest, Decoder, Limits, Mode, ScopedThreads};
 
 fuzz_target!(|input: &[u8]| {
     held::hold(input);
@@ -30,7 +30,11 @@ fuzz_target!(|input: &[u8]| {
         data.len(),
     ];
     cuts.sort_unstable();
-    let req = DecodeRequest::new().reduce(c & 3).fixed_point(c & 4 != 0);
+    let threads = ScopedThreads::new(usize::from((c >> 4) & 3) + 1);
+    let req = DecodeRequest::new()
+        .reduce(c & 3)
+        .fixed_point(c & 4 != 0)
+        .executor(&threads);
     let planes = c & 8 != 0;
     let Ok(mut extended) = Codestream::parse_with_limits(&data[..cuts[0]], Mode::Lenient, limits)
     else {
