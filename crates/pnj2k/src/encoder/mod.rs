@@ -166,6 +166,8 @@ pub struct Encoder {
     /// Bytes of hull segments coded so far by their slope, for the bound on
     /// the last layer's threshold.
     forecast: Vec<u64>,
+    /// The codestream of a second try, where an encode makes two.
+    spare: Vec<u8>,
     report: Report,
 }
 
@@ -188,6 +190,7 @@ impl Encoder {
             quantised: Vec::new(),
             alloc: alloc::Allocator::default(),
             forecast: Vec::new(),
+            spare: Vec::new(),
             report: Report::default(),
         }
     }
@@ -224,20 +227,27 @@ impl Encoder {
         Ok(out)
     }
 
-    /// Encodes `image`, replacing what `out` holds.
+    /// Encodes `image` into `out`, replacing what it holds and reusing its
+    /// allocation.
     ///
     /// # Errors
     ///
-    /// As [`encode`](Self::encode).
+    /// As [`encode`](Self::encode), leaving `out` empty.
     pub fn encode_into(&mut self, image: &ImageRef<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
-        check(image)?;
-        self.params.check()?;
-        let params = self.params.clone();
-        let mut prepared = std::mem::take(&mut self.prepared);
-        let result = prepared
-            .run(image, &params)
-            .and_then(|()| self.encode_prepared(&prepared, &params, out));
-        self.prepared = prepared;
+        let result = check(image)
+            .and_then(|()| self.params.check())
+            .and_then(|()| {
+                let params = self.params.clone();
+                let mut prepared = std::mem::take(&mut self.prepared);
+                let result = prepared
+                    .run(image, &params)
+                    .and_then(|()| self.encode_prepared(&prepared, &params, out));
+                self.prepared = prepared;
+                result
+            });
+        if result.is_err() {
+            out.clear();
+        }
         result
     }
 
@@ -254,24 +264,28 @@ impl Encoder {
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         let colour = img.channels >= 3;
-        let tries: &[bool] = match (params.content, params.reversible, colour) {
+        let mct = match (params.content, params.reversible, colour) {
             // A lossless normal map keeps whichever transform gives less.
-            (Content::Normal, true, true) => &[true, false],
-            (Content::Colour, _, true) => &[true],
-            _ => &[false],
-        };
-        let mut best: Option<(Vec<u8>, Report)> = None;
-        for &mct in tries {
-            let mut bytes = Vec::new();
-            self.encode_once(img, params, mct, &mut bytes)?;
-            if best.as_ref().is_none_or(|(b, _)| bytes.len() < b.len()) {
-                best = Some((bytes, self.report.clone()));
+            (Content::Normal, true, true) => {
+                self.encode_once(img, params, true, out)?;
+                let first = std::mem::take(&mut self.report);
+                let mut spare = std::mem::take(&mut self.spare);
+                // Where it has too much coded data for a tile-part, the
+                // transform stays on.
+                let off = self.encode_once(img, params, false, &mut spare);
+                if off.is_ok() && spare.len() < out.len() {
+                    out.clear();
+                    out.extend_from_slice(&spare);
+                } else {
+                    self.report = first;
+                }
+                self.spare = spare;
+                return Ok(());
             }
-        }
-        let (bytes, report) = best.ok_or(Error::InvalidRequest("nothing to encode"))?;
-        *out = bytes;
-        self.report = report;
-        Ok(())
+            (Content::Colour, _, true) => true,
+            _ => false,
+        };
+        self.encode_once(img, params, mct, out)
     }
 
     fn encode_once(

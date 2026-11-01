@@ -385,6 +385,33 @@ fn a_comment_latin_9_cannot_hold_is_refused() {
     assert_eq!(comment_of(&bytes), (1, &[0xA4u8][..]));
 }
 
+#[test]
+fn encoding_into_a_buffer_reuses_it() {
+    let (w, h) = (40u32, 30u32);
+    let px = texture(w, h, 3, 9);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    for params in [
+        EncodeParams::second_life(),
+        EncodeParams::second_life()
+            .reversible(true)
+            .content(Content::Normal),
+    ] {
+        let mut enc = Encoder::new(params);
+        let want = enc.encode(&image).unwrap();
+        let mut out = Vec::with_capacity(1 << 16);
+        out.extend_from_slice(b"held before");
+        let at = out.as_ptr();
+        enc.encode_into(&image, &mut out).unwrap();
+        assert_eq!(out, want);
+        assert_eq!(out.as_ptr(), at);
+        // An error leaves it empty.
+        let bad = ImageRef::new(&px, w, h, 1, 3);
+        assert!(enc.encode_into(&bad, &mut out).is_err());
+        assert!(out.is_empty());
+        assert_eq!(out.as_ptr(), at);
+    }
+}
+
 fn refused(params: EncodeParams, image: &ImageRef<'_>) -> bool {
     matches!(
         Encoder::new(params).encode(image),
