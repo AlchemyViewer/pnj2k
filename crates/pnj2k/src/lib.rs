@@ -26,7 +26,7 @@ pub use decoder::{DecodeRequest, Decoder};
 pub use encoder::Report;
 pub use encoder::{
     BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, EncodeParams,
-    Encoder, ImageRef, Layer, Layers, Markers, Profile, ProgressionChange, Quantisation,
+    Encoder, ImageRef, Jp2, Layer, Layers, Markers, Profile, ProgressionChange, Quantisation,
     QuantisationStyle, Roi, TileAllocation, TileParts, Tiles, Weighting, resize,
 };
 pub use error::{Error, Mode, Warning};

@@ -2,6 +2,7 @@
 
 use std::ops::{BitOr, BitOrAssign, Range};
 
+use super::jp2::Jp2;
 use crate::{Error, Progression};
 
 /// What a texture holds, which decides how its components are coded.
@@ -538,6 +539,7 @@ pub struct EncodeParams {
     pub(crate) quality_cap: Option<f64>,
     pub(crate) chroma_weights: Option<[f64; 5]>,
     pub(crate) skip_passes: bool,
+    pub(crate) jp2: Option<Jp2>,
 }
 
 impl Default for EncodeParams {
@@ -552,7 +554,7 @@ impl EncodeParams {
     /// layer of every pass; the irreversible 9/7 wavelet, and the colour
     /// transform where the first three components allow it; expounded
     /// quantisation at [`Quantisation::new`]'s step; no weighting and no
-    /// quality cap; Rsiz 0.
+    /// quality cap; Rsiz 0; a raw codestream.
     pub fn new() -> Self {
         Self {
             tiles: None,
@@ -583,6 +585,7 @@ impl EncodeParams {
             quality_cap: None,
             chroma_weights: None,
             skip_passes: true,
+            jp2: None,
         }
     }
 
@@ -760,6 +763,15 @@ impl EncodeParams {
     #[must_use]
     pub fn roi(mut self, roi: Roi) -> Self {
         self.roi = Some(roi);
+        self
+    }
+
+    /// A JP2 file of `jp2`'s header around the codestream, rather than the
+    /// raw codestream. Layer byte targets count the codestream's bytes; the
+    /// boxes come on top of them.
+    #[must_use]
+    pub fn jp2(mut self, jp2: Jp2) -> Self {
+        self.jp2 = Some(jp2);
         self
     }
 

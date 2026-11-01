@@ -150,6 +150,13 @@ stand in for it:
   parameters and decodes each in strict mode at every reduction and layer
   count, lossless ones exactly; `pnj2k-oracle`'s twin decodes the same
   encodes in OpenJPEG, the 5/3 bit for bit and the 9/7 within 2.
+- JP2 files the encoder writes parse in strict mode, which holds every
+  box to its place and to the codestream, their headers reading back
+  through pnj2k's JP2 reader as written: colour specifications
+  enumerated and ICC, palettes, component mappings, channel definitions,
+  resolutions and bits per component. `pnj2k-oracle`'s `jp2_files` has
+  OpenJPEG read a palette image and channel definitions that reorder the
+  colours, to the channels pnj2k's reader gives.
 - `pnj2k-oracle`'s `encode_quality --check` decodes each encode of a
   sample of Second Life textures in pnj2k's strict mode, in OpenJPEG and
   in the resilience reference (CONTRIBUTING.md); it runs where such a

@@ -1,0 +1,384 @@
+//! JP2 files around the codestreams an encode writes (T.800 Annex I): the
+//! signature, file type and header boxes, then the codestream box. The
+//! header is described in the decoder's own types, so a written file's
+//! header reads back as the one asked for.
+
+use crate::codestream::Siz;
+use crate::codestream::jp2::SIGNATURE;
+use crate::colour::Conversion;
+use crate::{ChannelDefinition, Colour, ComponentMapping, Error, Jp2Header, Palette, Resolution};
+
+/// The header of a JP2 file to write around a codestream (T.800 Annex I),
+/// for [`EncodeParams::jp2`](super::EncodeParams::jp2). The image header
+/// box, and the bits per component box where the components' depths
+/// differ, are made from the codestream; the colour specification is the
+/// one given or, by default, sRGB for three colour channels or more and
+/// greyscale for fewer, the channels counted less those the channel
+/// definitions make opacity. A palette, channel definitions and
+/// resolutions are written where given.
+///
+/// ```
+/// use pnj2k::{ChannelDefinition, Colour, EncodeParams, Encoder, ImageRef, Jp2};
+///
+/// // RGBA pixels, the fourth channel opacity.
+/// let px = vec![128u8; 16 * 16 * 4];
+/// let jp2 = Jp2::new().colour(Colour::SRGB).channels(&[
+///     ChannelDefinition::new(0, ChannelDefinition::COLOUR, 1),
+///     ChannelDefinition::new(1, ChannelDefinition::COLOUR, 2),
+///     ChannelDefinition::new(2, ChannelDefinition::COLOUR, 3),
+///     ChannelDefinition::new(3, ChannelDefinition::OPACITY, ChannelDefinition::WHOLE_IMAGE),
+/// ]);
+/// let image = ImageRef::new(&px, 16, 16, 16 * 4, 4);
+/// let bytes = Encoder::new(EncodeParams::new().jp2(jp2)).encode(&image)?;
+/// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
+/// assert_eq!(cs.jp2_header().unwrap().channels.len(), 4);
+/// # Ok::<(), pnj2k::Error>(())
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Jp2 {
+    colour: Option<Colour>,
+    palette: Option<(Palette, Vec<ComponentMapping>)>,
+    channels: Vec<ChannelDefinition>,
+    capture: Option<Resolution>,
+    display: Option<Resolution>,
+    colourspace_unknown: bool,
+}
+
+impl Jp2 {
+    /// A header of the default colour specification and nothing more.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The colour specification: an enumerated colour space of the three
+    /// JP2 allows ([`Colour::SRGB`], [`Colour::GREYSCALE`],
+    /// [`Colour::SYCC`]) or a restricted ICC profile (T.800 I.3.2), a
+    /// monochrome or three-component matrix-based input or display
+    /// profile.
+    #[must_use]
+    pub fn colour(mut self, colour: Colour) -> Self {
+        self.colour = Some(colour);
+        self
+    }
+
+    /// A palette, and how the image's channels come from the codestream's
+    /// components: each mapping entry one channel, a component used as it
+    /// is or indexing a column of the palette.
+    #[must_use]
+    pub fn palette(mut self, palette: Palette, mapping: &[ComponentMapping]) -> Self {
+        self.palette = Some((palette, mapping.to_vec()));
+        self
+    }
+
+    /// What each channel is. Where the encode drops an opaque alpha
+    /// channel ([`EncodeParams::drop_opaque_alpha`](super::EncodeParams::drop_opaque_alpha)),
+    /// a definition of that channel is left out.
+    #[must_use]
+    pub fn channels(mut self, channels: &[ChannelDefinition]) -> Self {
+        self.channels = channels.to_vec();
+        self
+    }
+
+    /// The grid resolution at which the image was captured.
+    #[must_use]
+    pub fn capture_resolution(mut self, resolution: Resolution) -> Self {
+        self.capture = Some(resolution);
+        self
+    }
+
+    /// The grid resolution at which the image is meant to be displayed.
+    #[must_use]
+    pub fn display_resolution(mut self, resolution: Resolution) -> Self {
+        self.display = Some(resolution);
+        self
+    }
+
+    /// Whether the image header box says the colour space is not known to
+    /// be right (UnkC): the colour specification is still applied.
+    #[must_use]
+    pub fn colourspace_unknown(mut self, unknown: bool) -> Self {
+        self.colourspace_unknown = unknown;
+        self
+    }
+
+    /// The boxes before the codestream box, for a codestream of `siz`
+    /// whose encode dropped an opaque alpha channel where `dropped`.
+    pub(crate) fn boxes(&self, siz: &Siz, dropped: bool) -> Result<Vec<u8>, Error> {
+        let h = self.header(siz, dropped)?;
+        let mut out = SIGNATURE.to_vec();
+        write_box(&mut out, b"ftyp", |b| {
+            b.extend_from_slice(b"jp2 ");
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(b"jp2 ");
+        });
+        write_box(&mut out, b"jp2h", |b| {
+            write_box(b, b"ihdr", |b| {
+                b.extend_from_slice(&h.height.to_be_bytes());
+                b.extend_from_slice(&h.width.to_be_bytes());
+                b.extend_from_slice(&h.components.to_be_bytes());
+                b.extend_from_slice(&[
+                    h.bits_per_component,
+                    h.compression,
+                    u8::from(h.colourspace_unknown),
+                    0,
+                ]);
+            });
+            if !h.component_bits.is_empty() {
+                write_box(b, b"bpcc", |b| b.extend_from_slice(&h.component_bits));
+            }
+            write_box(b, b"colr", |b| match &h.colour[0] {
+                Colour::Enumerated(space) => {
+                    b.extend_from_slice(&[1, 0, 0]);
+                    b.extend_from_slice(&space.to_be_bytes());
+                }
+                Colour::Icc(profile) => {
+                    b.extend_from_slice(&[2, 0, 0]);
+                    b.extend_from_slice(profile);
+                }
+            });
+            if let Some(p) = &h.palette {
+                write_box(b, b"pclr", |b| {
+                    b.extend_from_slice(&p.entries.to_be_bytes());
+                    b.push(p.columns.len() as u8);
+                    for &(precision, signed) in &p.columns {
+                        b.push((precision - 1) | u8::from(signed) << 7);
+                    }
+                    for entry in p.values.chunks(p.columns.len()) {
+                        for (&v, &(precision, _)) in entry.iter().zip(&p.columns) {
+                            let n = usize::from(precision).div_ceil(8);
+                            b.extend_from_slice(&v.to_be_bytes()[8 - n..]);
+                        }
+                    }
+                });
+                write_box(b, b"cmap", |b| {
+                    for m in &h.mapping {
+                        b.extend_from_slice(&m.component.to_be_bytes());
+                        let (kind, column) = m.palette_column.map_or((0, 0), |c| (1, c));
+                        b.extend_from_slice(&[kind, column]);
+                    }
+                });
+            }
+            if !h.channels.is_empty() {
+                write_box(b, b"cdef", |b| {
+                    b.extend_from_slice(&(h.channels.len() as u16).to_be_bytes());
+                    for c in &h.channels {
+                        for v in [c.channel, c.kind, c.association] {
+                            b.extend_from_slice(&v.to_be_bytes());
+                        }
+                    }
+                });
+            }
+            if h.capture_resolution.is_some() || h.display_resolution.is_some() {
+                write_box(b, b"res ", |b| {
+                    for (kind, r) in [
+                        (b"resc", h.capture_resolution),
+                        (b"resd", h.display_resolution),
+                    ] {
+                        if let Some(r) = r {
+                            write_box(b, kind, |b| {
+                                for v in [
+                                    r.vertical_numerator,
+                                    r.vertical_denominator,
+                                    r.horizontal_numerator,
+                                    r.horizontal_denominator,
+                                ] {
+                                    b.extend_from_slice(&v.to_be_bytes());
+                                }
+                                b.extend_from_slice(&[
+                                    r.vertical_exponent as u8,
+                                    r.horizontal_exponent as u8,
+                                ]);
+                            });
+                        }
+                    }
+                });
+            }
+        });
+        Ok(out)
+    }
+
+    /// The header a reader reads from the boxes [`boxes`](Self::boxes)
+    /// writes, checked against what T.800 I.5.3 asks of each.
+    fn header(&self, siz: &Siz, dropped: bool) -> Result<Jp2Header, Error> {
+        let comps = &siz.components;
+        let n = comps.len();
+        let bits = |c: &crate::Component| (c.precision - 1) | u8::from(c.signed) << 7;
+        let same = comps.iter().all(|c| bits(c) == bits(&comps[0]));
+        let mut h = Jp2Header {
+            width: siz.x1 - siz.x0,
+            height: siz.y1 - siz.y0,
+            components: n as u16,
+            bits_per_component: if same { bits(&comps[0]) } else { 255 },
+            compression: 7,
+            colourspace_unknown: self.colourspace_unknown,
+            component_bits: if same {
+                Vec::new()
+            } else {
+                comps.iter().map(bits).collect()
+            },
+            capture_resolution: self.capture,
+            display_resolution: self.display,
+            ..Jp2Header::default()
+        };
+        // The image's channels: the mapping's where a palette makes them,
+        // else the components.
+        let channels = match &self.palette {
+            Some((palette, mapping)) => {
+                check_palette(palette, mapping, n)?;
+                h.palette = Some(palette.clone());
+                h.mapping.clone_from(mapping);
+                mapping.len()
+            }
+            None => n,
+        };
+        h.channels = self
+            .channels
+            .iter()
+            .filter(|c| !(dropped && usize::from(c.channel) == channels))
+            .copied()
+            .collect();
+        let mut seen = vec![false; channels];
+        for c in &h.channels {
+            let channel = usize::from(c.channel);
+            if channel >= channels || std::mem::replace(&mut seen[channel], true) {
+                return Err(invalid(format!(
+                    "a definition of channel {channel} of {channels}, or a second (T.800 I.5.3.6)"
+                )));
+            }
+            if !matches!(c.kind, 0..=2 | 65535) {
+                return Err(invalid(format!(
+                    "channel {channel} of kind {}: 0, 1, 2 or 65535 (T.800 I.5.3.6)",
+                    c.kind
+                )));
+            }
+        }
+        let opacity = h
+            .channels
+            .iter()
+            .filter(|c| matches!(c.kind, 1 | 2))
+            .count();
+        let colour = self.colour.clone().unwrap_or(if channels - opacity >= 3 {
+            Colour::SRGB
+        } else {
+            Colour::GREYSCALE
+        });
+        h.colour = vec![colour];
+        let conversion = Conversion::of(Some(&h)).map_err(|e| match e {
+            Error::Unsupported(what) => invalid(format!("a JP2 colour specification of {what}")),
+            _ => invalid("a JP2 ICC profile that cannot be read (T.800 I.3.2)".to_owned()),
+        })?;
+        let colours = conversion.colours();
+        if channels < colours {
+            return Err(invalid(format!(
+                "a colour space of {colours} colours over {channels} channels (T.800 I.5.3.3)"
+            )));
+        }
+        for c in &h.channels {
+            if !matches!(c.association, 0 | 65535) && usize::from(c.association) > colours {
+                return Err(invalid(format!(
+                    "channel {} associated with colour {} of {colours} (T.800 I.5.3.6)",
+                    c.channel, c.association
+                )));
+            }
+        }
+        for (what, r) in [
+            ("capture", h.capture_resolution),
+            ("display", h.display_resolution),
+        ] {
+            if r.is_some_and(|r| r.vertical_denominator == 0 || r.horizontal_denominator == 0) {
+                return Err(invalid(format!(
+                    "a {what} resolution with a denominator of 0 (T.800 I.5.3.7)"
+                )));
+            }
+        }
+        Ok(h)
+    }
+}
+
+/// Refuses a palette or mapping T.800 I.5.3.4 and I.5.3.5 do not allow, for
+/// a codestream of `n` components.
+fn check_palette(p: &Palette, mapping: &[ComponentMapping], n: usize) -> Result<(), Error> {
+    let columns = p.columns.len();
+    if !(1..=1024).contains(&p.entries)
+        || !(1..=255).contains(&columns)
+        || p.values.len() != usize::from(p.entries) * columns
+    {
+        return Err(invalid(format!(
+            "a palette of {} values in {columns} columns: 1 to 1024 entries of 1 to 255 columns \
+             (T.800 I.5.3.4)",
+            p.values.len()
+        )));
+    }
+    for (k, &(precision, signed)) in p.columns.iter().enumerate() {
+        if !(1..=38).contains(&precision) {
+            return Err(invalid(format!(
+                "palette column {k} of {precision} bits: 1 to 38 (T.800 I.5.3.4)"
+            )));
+        }
+        let (lo, hi) = if signed {
+            (-(1i64 << (precision - 1)), (1i64 << (precision - 1)) - 1)
+        } else {
+            (0, (1i64 << precision) - 1)
+        };
+        if let Some(v) = p
+            .values
+            .iter()
+            .skip(k)
+            .step_by(columns)
+            .find(|v| !(lo..=hi).contains(*v))
+        {
+            return Err(invalid(format!(
+                "palette column {k} holding {v}, outside its {precision} bits"
+            )));
+        }
+    }
+    if mapping.is_empty() || mapping.len() > usize::from(u16::MAX) {
+        return Err(invalid(
+            "a palette without a component mapping (T.800 I.5.3.5)".to_owned(),
+        ));
+    }
+    for m in mapping {
+        if usize::from(m.component) >= n
+            || m.palette_column.is_some_and(|c| usize::from(c) >= columns)
+        {
+            return Err(invalid(format!(
+                "a mapping of component {} of {n}{} (T.800 I.5.3.5)",
+                m.component,
+                m.palette_column.map_or(String::new(), |c| format!(
+                    " through palette column {c} of {columns}"
+                ))
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn invalid(what: String) -> Error {
+    Error::InvalidParameter(format!("JP2: {what}"))
+}
+
+/// Appends a box of `kind` whose contents `fill` writes.
+fn write_box(out: &mut Vec<u8>, kind: &[u8; 4], fill: impl FnOnce(&mut Vec<u8>)) {
+    let start = out.len();
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(kind);
+    fill(out);
+    let len = (out.len() - start) as u32;
+    out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+}
+
+/// Appends the header of a codestream box of `len` bytes of contents: an
+/// extended length where the box passes what 32 bits count.
+pub(crate) fn codestream_box(out: &mut Vec<u8>, len: u64) {
+    match u32::try_from(len + 8) {
+        Ok(n) => {
+            out.extend_from_slice(&n.to_be_bytes());
+            out.extend_from_slice(b"jp2c");
+        }
+        Err(_) => {
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(b"jp2c");
+            out.extend_from_slice(&(len + 16).to_be_bytes());
+        }
+    }
+}

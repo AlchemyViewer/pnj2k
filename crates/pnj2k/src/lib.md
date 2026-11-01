@@ -222,10 +222,12 @@ assert_eq!(image.width(), 256);
   enumerated spaces, such as JPX's, and other ICC profiles are refused
   with [`Error::Unsupported`]. Upsampling replicates samples and ignores
   component registration (CRG) offsets.
-- The encoder writes a raw codestream from interleaved 8-bit pixels of
-  1 to 16 channels and up to 32,768 samples per side, or from planar
-  components ([`Encoder::encode_components`]) of 1 to 38 bits, signed or
-  not, subsampled, anywhere on the reference grid: tile grids,
+- The encoder writes a raw codestream, or a JP2 file of every header box
+  T.800 Annex I defines ([`Jp2`]) but no XML, UUID or intellectual
+  property box, from interleaved 8-bit pixels of 1 to 16 channels and up
+  to 32,768 samples per side, or from planar components
+  ([`Encoder::encode_components`]) of 1 to 38 bits, signed or not,
+  subsampled, anywhere on the reference grid: tile grids,
   tile-parts, any decomposition levels, any code-block size and coding
   style, precincts, progression and progression changes, expounded or
   derived quantisation, per component, layers by bytes, slope, PSNR or

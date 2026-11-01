@@ -175,7 +175,8 @@ Life textures drawn from one viewer's cache:
   region-of-interest shift can give, decodes its 62 most significant
   planes and drops the passes of the rest, as T.803 A.1.6 allows: its
   highest compliance class asks a decoder for 30.
-- The encoder writes raw codestreams, not JP2 files. A lossless encode
+- The encoder's JP2 files hold the header boxes and the codestream, and
+  no XML, UUID or intellectual property box. A lossless encode
   needing more than Part 1's 37 magnitude bit-planes, a region of interest
   shifting a code-block past the 62 bit-planes pnj2k decodes, and a layer
   of every pass that would leave a code-block passes short, a packet

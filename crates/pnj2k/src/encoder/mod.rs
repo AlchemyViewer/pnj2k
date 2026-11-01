@@ -14,6 +14,7 @@
 mod alloc;
 mod block;
 mod forward;
+mod jp2;
 mod kernels;
 mod mq;
 mod packets;
@@ -27,6 +28,7 @@ mod vector;
 mod weights;
 mod write;
 
+pub use jp2::Jp2;
 pub use params::{
     BlockStyle, ComponentParams, Content, EncodeParams, ImageRef, Layer, Layers, Markers, Profile,
     ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts, Tiles,
@@ -359,7 +361,9 @@ impl Encoder {
                     let raw = u64::from(prepared.raw_width)
                         * u64::from(prepared.raw_height)
                         * u64::from(prepared.raw_channels);
-                    self.encode_source(Source::Interleaved(&prepared), &shape, raw, &params, out)
+                    let dropped = prepared.channels < prepared.raw_channels;
+                    let src = Source::Interleaved(&prepared);
+                    self.encode_source(src, &shape, raw, dropped, &params, out)
                 });
                 self.prepared = prepared;
                 result
@@ -454,7 +458,8 @@ impl Encoder {
                     .iter()
                     .map(|c| u64::from(c.width) * u64::from(c.height) * u64::from(c.precision.div_ceil(8)))
                     .sum();
-                self.encode_source(Source::Planar(image, params.flip_rows), &shape, raw, &params, out)
+                let src = Source::Planar(image, params.flip_rows);
+                self.encode_source(src, &shape, raw, false, &params, out)
             });
         if result.is_err() {
             out.clear();
@@ -470,24 +475,38 @@ impl Encoder {
         &self.report
     }
 
-    /// Encodes `src`, of `shape` and `raw` bytes as handed in.
+    /// Encodes `src`, of `shape` and `raw` bytes as handed in, an opaque
+    /// alpha channel of it dropped where `dropped`.
     fn encode_source(
         &mut self,
         src: Source<'_>,
         shape: &Shape,
         raw: u64,
+        dropped: bool,
         params: &EncodeParams,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         let plan = Plan::new(params, shape, None)?;
+        // A JP2 file's boxes, checked before anything is coded.
+        let boxes = params
+            .jp2
+            .as_ref()
+            .map(|jp2| jp2.boxes(&plan.siz, dropped))
+            .transpose()?;
         if params.content == Content::Normal
             && params.colour_transform.is_none()
             && plan.comps[0].style.reversible
             && Plan::new(params, shape, Some(true)).is_ok()
         {
-            return self.encode_normal_map(src, shape, raw, params, out);
+            self.encode_normal_map(src, shape, raw, params, out)?;
+        } else {
+            self.code(src, raw, params, &plan, false, out)?;
         }
-        self.code(src, raw, params, &plan, false, out)
+        if let Some(mut boxes) = boxes {
+            jp2::codestream_box(&mut boxes, out.len() as u64);
+            out.splice(0..0, boxes);
+        }
+        Ok(())
     }
 
     /// Encodes a lossless normal map with whichever of the RCT on or off

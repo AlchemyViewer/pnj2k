@@ -1,0 +1,358 @@
+//! JP2 files (T.800 Annex I) around the codestream, read back by the
+//! decoder's JP2 reader.
+
+use super::*;
+use crate::{
+    ChannelDefinition, Colour, ComponentMapping, Error, Jp2, Jp2Header, Palette, Resolution,
+};
+
+/// Parses `bytes` strictly, which fails on any box missing, misplaced or
+/// at odds with the codestream, and gives its JP2 header.
+fn header_of(bytes: &[u8]) -> Jp2Header {
+    let cs = Codestream::parse(bytes, Mode::Strict).expect("parses");
+    cs.jp2_header().expect("a JP2 file").clone()
+}
+
+/// A restricted ICC profile of `class`: monochrome of gamma 1.8 where
+/// `grey`, else three-component matrix-based.
+fn icc(class: &[u8; 4], grey: bool) -> Vec<u8> {
+    let curve = b"curv\0\0\0\0\0\0\0\x01\x01\xCD".to_vec();
+    let xyz = |x: f64, y: f64, z: f64| {
+        let mut t = b"XYZ \0\0\0\0".to_vec();
+        for v in [x, y, z] {
+            t.extend_from_slice(&((v * 65536.0).round() as i32).to_be_bytes());
+        }
+        t
+    };
+    let tags: Vec<(&[u8; 4], Vec<u8>)> = if grey {
+        vec![(b"kTRC", curve)]
+    } else {
+        vec![
+            (b"rXYZ", xyz(0.4361, 0.2225, 0.0139)),
+            (b"gXYZ", xyz(0.3851, 0.7169, 0.0971)),
+            (b"bXYZ", xyz(0.1431, 0.0606, 0.7141)),
+            (b"rTRC", curve.clone()),
+            (b"gTRC", curve.clone()),
+            (b"bTRC", curve),
+        ]
+    };
+    let mut p = vec![0u8; 128];
+    p[12..16].copy_from_slice(class);
+    p[16..20].copy_from_slice(if grey { b"GRAY" } else { b"RGB " });
+    p[20..24].copy_from_slice(b"XYZ ");
+    p[36..40].copy_from_slice(b"acsp");
+    p.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+    let mut offset = 132 + 12 * tags.len();
+    let mut data = Vec::new();
+    for (sig, t) in &tags {
+        p.extend_from_slice(*sig);
+        p.extend_from_slice(&(offset as u32).to_be_bytes());
+        p.extend_from_slice(&(t.len() as u32).to_be_bytes());
+        data.extend_from_slice(t);
+        offset += t.len();
+    }
+    p.extend(data);
+    let size = p.len() as u32;
+    p[..4].copy_from_slice(&size.to_be_bytes());
+    p
+}
+
+#[test]
+fn the_colour_specification_follows_the_channels() {
+    let (w, h) = (24u32, 20u32);
+    let opacity = |c: u16| ChannelDefinition::new(c, ChannelDefinition::OPACITY, 0);
+    for (channels, defs, want) in [
+        (1u8, vec![], Colour::GREYSCALE),
+        (2, vec![opacity(1)], Colour::GREYSCALE),
+        (3, vec![], Colour::SRGB),
+        (4, vec![opacity(3)], Colour::SRGB),
+    ] {
+        let px = texture(w, h, channels, u32::from(channels));
+        let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
+        let params = EncodeParams::new()
+            .reversible(true)
+            .jp2(Jp2::new().channels(&defs));
+        let bytes = Encoder::new(params).encode(&image).unwrap();
+        let h = header_of(&bytes);
+        assert_eq!(h.colour, [want], "{channels} channels");
+        assert_eq!(h.channels, defs);
+        assert_eq!(
+            (h.width, h.height, h.components),
+            (w, 20, u16::from(channels))
+        );
+        assert_eq!((h.bits_per_component, h.compression), (7, 7));
+        assert!(h.component_bits.is_empty());
+        let (out, ..) = decode_all(&bytes, 0);
+        assert_eq!(out, px, "{channels} channels");
+    }
+}
+
+#[test]
+fn every_header_box_reads_back_as_written() {
+    // Components of 12 and 8 bits, the second signed, on a grid off the
+    // origin: BPC 255 and a bits per component box.
+    let (w, h) = (30u32, 18u32);
+    let a: Vec<u16> = (0..w * h).map(|i| (i * 37 % 4096) as u16).collect();
+    let b: Vec<i32> = (0..w * h).map(|i| (i * 11 % 256) as i32 - 128).collect();
+    let c: Vec<u16> = (0..w * h).map(|i| (i * 53 % 4096) as u16).collect();
+    let comps = [
+        ComponentRef::new(&a[..], w, h, w as usize).precision(12, false),
+        ComponentRef::new(&b[..], w, h, w as usize).precision(8, true),
+        ComponentRef::new(&c[..], w, h, w as usize).precision(12, false),
+    ];
+    let image = Components::new(w, h, &comps).offset(3, 5);
+    let capture = Resolution::new((3, 2, 4), (11, 2, -2));
+    let display = Resolution::new((72, 1, 0), (96, 1, 0));
+    // The colours in another order than the components'.
+    let defs = [
+        ChannelDefinition::new(0, ChannelDefinition::COLOUR, 3),
+        ChannelDefinition::new(1, ChannelDefinition::COLOUR, 1),
+        ChannelDefinition::new(2, ChannelDefinition::COLOUR, 2),
+    ];
+    let profile = icc(b"mntr", false);
+    let jp2 = Jp2::new()
+        .colour(Colour::Icc(profile.clone()))
+        .channels(&defs)
+        .capture_resolution(capture)
+        .display_resolution(display)
+        .colourspace_unknown(true);
+    let params = EncodeParams::new().reversible(true).jp2(jp2);
+    let bytes = Encoder::new(params).encode_components(&image).unwrap();
+    let got = header_of(&bytes);
+    assert_eq!(
+        (
+            got.width,
+            got.height,
+            got.components,
+            got.bits_per_component
+        ),
+        (w, h, 3, 255)
+    );
+    assert_eq!(got.component_bits, [11, 0x87, 11]);
+    assert!(got.colourspace_unknown);
+    assert!(!got.intellectual_property);
+    assert_eq!(got.colour, [Colour::Icc(profile)]);
+    assert_eq!(got.channels, defs);
+    assert_eq!(got.capture_resolution, Some(capture));
+    assert_eq!(got.display_resolution, Some(display));
+    assert_eq!(got.palette, None);
+    // The codestream inside decodes exactly.
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, &bytes, &DecodeRequest::new())
+        .unwrap();
+    assert_eq!(
+        planes.planes()[1].get(4, 2),
+        i64::from(b[(2 * w + 4) as usize])
+    );
+    // The file is the signature, the file type box, the header box and
+    // the codestream box, which runs to the end.
+    assert_eq!(&bytes[..12], b"\x00\x00\x00\x0cjP  \r\n\x87\n");
+    assert_eq!(
+        &bytes[12..32],
+        b"\x00\x00\x00\x14ftypjp2 \x00\x00\x00\x00jp2 "
+    );
+    let jp2h = u32::from_be_bytes(bytes[32..36].try_into().unwrap()) as usize;
+    let at = 32 + jp2h;
+    assert_eq!(&bytes[at + 4..at + 8], b"jp2c");
+    let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    assert_eq!(at + len, bytes.len());
+    assert_eq!(&bytes[at + 8..at + 10], [0xFF, 0x4F]);
+}
+
+#[test]
+fn a_palette_image_decodes_through_its_palette() {
+    // Indices of 3 bits into eight entries of an 8-bit, a 12-bit signed
+    // and a 1-bit column.
+    let (w, h) = (16u32, 12u32);
+    let idx: Vec<u8> = (0..w * h).map(|i| (i * 5 % 8) as u8).collect();
+    let comps = [ComponentRef::new(&idx[..], w, h, w as usize).precision(3, false)];
+    let columns = [(8u8, false), (12, true), (1, false)];
+    let values: Vec<i64> = (0..8)
+        .flat_map(|e| [e * 30, e * 500 - 2048, e % 2])
+        .collect();
+    let palette = Palette::new(&columns, values.clone());
+    let mapping = [
+        ComponentMapping::palette(0, 0),
+        ComponentMapping::palette(0, 1),
+        ComponentMapping::palette(0, 2),
+    ];
+    let params = EncodeParams::new()
+        .reversible(true)
+        .jp2(Jp2::new().palette(palette.clone(), &mapping));
+    let bytes = Encoder::new(params)
+        .encode_components(&Components::new(w, h, &comps))
+        .unwrap();
+    let got = header_of(&bytes);
+    assert_eq!(got.palette, Some(palette));
+    assert_eq!(got.mapping, mapping);
+    assert_eq!(got.colour, [Colour::SRGB]);
+    assert_eq!(got.bits_per_component, 2);
+    // The channels are the palette's columns, looked up.
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let img = Decoder::new()
+        .decode(
+            &cs,
+            &bytes,
+            &DecodeRequest::new().format(PixelFormat::Rgb16),
+        )
+        .unwrap();
+    let px = img.as_u16().unwrap();
+    for (i, &e) in idx.iter().enumerate() {
+        let e = usize::from(e);
+        // An 8-bit column is scaled to 16 bits; the signed one is offset
+        // to unsigned and scaled.
+        let want0 = (values[3 * e] * 65535 + 127) / 255;
+        assert_eq!(i64::from(px[3 * i]), want0, "pixel {i}");
+    }
+}
+
+#[test]
+fn an_alpha_channel_dropped_takes_its_definition_with_it() {
+    let (w, h) = (16u32, 16u32);
+    let mut px = texture(w, h, 4, 9);
+    for a in px.iter_mut().skip(3).step_by(4) {
+        *a = 255;
+    }
+    let image = ImageRef::new(&px, w, h, (w * 4) as usize, 4);
+    let defs = [
+        ChannelDefinition::new(0, 0, 1),
+        ChannelDefinition::new(1, 0, 2),
+        ChannelDefinition::new(2, 0, 3),
+        ChannelDefinition::new(3, ChannelDefinition::OPACITY, 0),
+    ];
+    let jp2 = Jp2::new().channels(&defs);
+    for params in [
+        EncodeParams::second_life(),
+        EncodeParams::new().drop_opaque_alpha(true),
+    ] {
+        let bytes = Encoder::new(params.jp2(jp2.clone()))
+            .encode(&image)
+            .unwrap();
+        let got = header_of(&bytes);
+        assert_eq!(got.components, 3);
+        assert_eq!(got.channels, defs[..3]);
+        assert_eq!(got.colour, [Colour::SRGB]);
+    }
+    // Kept, the channel keeps it.
+    let bytes = Encoder::new(EncodeParams::new().jp2(jp2))
+        .encode(&image)
+        .unwrap();
+    assert_eq!(header_of(&bytes).channels, defs);
+}
+
+#[test]
+fn headers_t800_does_not_allow_are_refused() {
+    let (w, h) = (8u32, 8u32);
+    let grey = texture(w, h, 1, 3);
+    let rgb = texture(w, h, 3, 4);
+    let refused = |px: &[u8], n: u8, jp2: Jp2| {
+        let image = ImageRef::new(px, w, h, (w * u32::from(n)) as usize, n);
+        match Encoder::new(EncodeParams::new().jp2(jp2)).encode(&image) {
+            Err(Error::InvalidParameter(m)) => assert!(m.starts_with("JP2: "), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    };
+    let palette = || Palette::new(&[(8, false)], vec![0, 255]);
+    // Enumerated spaces JP2 does not allow, and profiles outside the
+    // restricted set.
+    refused(&rgb, 3, Jp2::new().colour(Colour::Enumerated(12)));
+    refused(&rgb, 3, Jp2::new().colour(Colour::Icc(icc(b"prtr", false))));
+    refused(&rgb, 3, Jp2::new().colour(Colour::Icc(vec![0; 20])));
+    // More colours than channels.
+    refused(&grey, 1, Jp2::new().colour(Colour::SRGB));
+    refused(
+        &grey,
+        1,
+        Jp2::new().colour(Colour::Icc(icc(b"scnr", false))),
+    );
+    // Channel definitions of a channel the image lacks, twice, of an
+    // unknown kind, or associated with a colour the space lacks.
+    refused(
+        &grey,
+        1,
+        Jp2::new().channels(&[ChannelDefinition::new(1, 0, 1)]),
+    );
+    refused(
+        &rgb,
+        3,
+        Jp2::new().channels(&[
+            ChannelDefinition::new(0, 0, 1),
+            ChannelDefinition::new(0, 0, 1),
+        ]),
+    );
+    refused(
+        &rgb,
+        3,
+        Jp2::new().channels(&[ChannelDefinition::new(0, 3, 1)]),
+    );
+    refused(
+        &rgb,
+        3,
+        Jp2::new().channels(&[ChannelDefinition::new(0, 0, 4)]),
+    );
+    // Palettes without a mapping, of no entries or too many, of values
+    // outside their columns, and mappings past the components or columns.
+    refused(&grey, 1, Jp2::new().palette(palette(), &[]));
+    refused(
+        &grey,
+        1,
+        Jp2::new().palette(
+            Palette::new(&[(8, false)], vec![]),
+            &[ComponentMapping::palette(0, 0)],
+        ),
+    );
+    refused(
+        &grey,
+        1,
+        Jp2::new().palette(
+            Palette::new(&[(8, false)], vec![0; 1025]),
+            &[ComponentMapping::palette(0, 0)],
+        ),
+    );
+    refused(
+        &grey,
+        1,
+        Jp2::new().palette(
+            Palette::new(&[(8, false)], vec![0, 256]),
+            &[ComponentMapping::palette(0, 0)],
+        ),
+    );
+    refused(
+        &grey,
+        1,
+        Jp2::new().palette(
+            Palette::new(&[(39, false)], vec![0]),
+            &[ComponentMapping::palette(0, 0)],
+        ),
+    );
+    refused(
+        &grey,
+        1,
+        Jp2::new().palette(palette(), &[ComponentMapping::palette(1, 0)]),
+    );
+    refused(
+        &grey,
+        1,
+        Jp2::new().palette(palette(), &[ComponentMapping::palette(0, 1)]),
+    );
+    // A resolution of no denominator.
+    refused(
+        &grey,
+        1,
+        Jp2::new().display_resolution(Resolution::new((1, 0, 0), (1, 1, 0))),
+    );
+}
+
+#[test]
+fn a_codestream_box_past_32_bits_takes_an_extended_length() {
+    let mut b = Vec::new();
+    crate::encoder::jp2::codestream_box(&mut b, 100);
+    assert_eq!(b, b"\x00\x00\x00\x6cjp2c");
+    b.clear();
+    let len = u64::from(u32::MAX);
+    crate::encoder::jp2::codestream_box(&mut b, len);
+    let mut want = b"\x00\x00\x00\x01jp2c".to_vec();
+    want.extend_from_slice(&(len + 16).to_be_bytes());
+    assert_eq!(b, want);
+}

@@ -39,7 +39,7 @@
 //!   ([`Warning::ProfileRestriction`]), once for each it breaks, and
 //!   decoded all the same.
 
-mod jp2;
+pub(crate) mod jp2;
 mod markers;
 mod params;
 mod probe;

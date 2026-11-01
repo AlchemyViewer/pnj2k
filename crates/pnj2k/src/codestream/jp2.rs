@@ -92,6 +92,15 @@ pub enum Colour {
     Icc(Vec<u8>),
 }
 
+impl Colour {
+    /// sRGB (IEC 61966-2-1), enumerated colour space 16.
+    pub const SRGB: Self = Self::Enumerated(16);
+    /// Greyscale with sRGB's tone curve, enumerated colour space 17.
+    pub const GREYSCALE: Self = Self::Enumerated(17);
+    /// sYCC (IEC 61966-2-1 Amd. 1), enumerated colour space 18.
+    pub const SYCC: Self = Self::Enumerated(18);
+}
+
 /// A capture or default display resolution box (T.800 I.5.3.7): each
 /// axis's grid resolution as a numerator, a denominator and a power of
 /// ten, (N / D) * 10^E reference grid points per metre.
@@ -113,6 +122,19 @@ pub struct Resolution {
 }
 
 impl Resolution {
+    /// A resolution of `vertical` and `horizontal`, each a numerator, a
+    /// denominator and a power of ten.
+    pub fn new(vertical: (u16, u16, i8), horizontal: (u16, u16, i8)) -> Self {
+        Self {
+            vertical_numerator: vertical.0,
+            vertical_denominator: vertical.1,
+            vertical_exponent: vertical.2,
+            horizontal_numerator: horizontal.0,
+            horizontal_denominator: horizontal.1,
+            horizontal_exponent: horizontal.2,
+        }
+    }
+
     /// The vertical resolution in reference grid points per metre, or
     /// `None` where its denominator is 0.
     pub fn vertical(&self) -> Option<f64> {
@@ -164,6 +186,20 @@ pub struct Palette {
     pub values: Vec<i64>,
 }
 
+impl Palette {
+    /// A palette of `columns`, each a precision of 1 to 38 bits and
+    /// whether it is signed, holding `values` entry by entry: as many
+    /// entries as `values` has whole rows of columns.
+    pub fn new(columns: &[(u8, bool)], values: Vec<i64>) -> Self {
+        let entries = values.len().checked_div(columns.len()).unwrap_or(0);
+        Self {
+            entries: u16::try_from(entries).unwrap_or(u16::MAX),
+            columns: columns.to_vec(),
+            values,
+        }
+    }
+}
+
 /// One entry of a component mapping box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -173,6 +209,25 @@ pub struct ComponentMapping {
     /// The palette column it indexes, or `None` where the component is
     /// used as it is.
     pub palette_column: Option<u8>,
+}
+
+impl ComponentMapping {
+    /// A channel that is codestream component `component` as it is.
+    pub fn direct(component: u16) -> Self {
+        Self {
+            component,
+            palette_column: None,
+        }
+    }
+
+    /// A channel that is column `column` of the palette, indexed by
+    /// codestream component `component`.
+    pub fn palette(component: u16, column: u8) -> Self {
+        Self {
+            component,
+            palette_column: Some(column),
+        }
+    }
 }
 
 /// One entry of a channel definition box.
@@ -186,6 +241,31 @@ pub struct ChannelDefinition {
     /// The colour it is associated with, 1-based; 0 the whole image,
     /// 65535 none.
     pub association: u16,
+}
+
+impl ChannelDefinition {
+    /// The kind of a colour channel.
+    pub const COLOUR: u16 = 0;
+    /// The kind of an opacity channel.
+    pub const OPACITY: u16 = 1;
+    /// The kind of a premultiplied opacity channel.
+    pub const PREMULTIPLIED_OPACITY: u16 = 2;
+    /// The kind of a channel whose kind is not specified.
+    pub const UNSPECIFIED: u16 = 65535;
+    /// The association of a channel with the whole image.
+    pub const WHOLE_IMAGE: u16 = 0;
+    /// The association of a channel with no colour.
+    pub const NO_ASSOCIATION: u16 = 65535;
+
+    /// Channel `channel`, of `kind`, associated with colour `association`
+    /// (1-based), the whole image or none.
+    pub fn new(channel: u16, kind: u16, association: u16) -> Self {
+        Self {
+            channel,
+            kind,
+            association,
+        }
+    }
 }
 
 /// A box: its type, and where its contents lie, clipped to the data.

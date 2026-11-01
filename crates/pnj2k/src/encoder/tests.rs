@@ -655,6 +655,7 @@ proptest! {
 }
 
 mod geometry;
+mod jp2;
 mod precision;
 mod profiles;
 mod roi;
