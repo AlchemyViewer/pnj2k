@@ -579,6 +579,13 @@ impl Decoder {
         self.needed.clear();
         self.needed
             .extend((0..n).map(|c| wanted(c) || (joins && c < 3)));
+        for (c, cp) in p.comps.iter().enumerate() {
+            if self.needed[c] && cp.style.levels < req.reduce {
+                return Err(Error::InvalidRequest(
+                    "more levels discarded than a tile-component has",
+                ));
+            }
+        }
         let has_parts = cs.tiles[t as usize]
             .as_deref()
             .is_some_and(|t| !t.parts.is_empty());
@@ -596,13 +603,6 @@ impl Decoder {
                 );
             }
             return Ok(());
-        }
-        for (c, cp) in p.comps.iter().enumerate() {
-            if self.needed[c] && cp.style.levels < req.reduce {
-                return Err(Error::InvalidRequest(
-                    "more levels discarded than a tile-component has",
-                ));
-            }
         }
         // The packets an extended codestream kept, or this decode's own.
         let kept = cs

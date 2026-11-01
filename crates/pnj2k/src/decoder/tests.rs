@@ -218,6 +218,21 @@ fn a_stride_past_the_address_space_is_refused() {
     assert!(matches!(r, Err(Error::InvalidRequest(_))), "{r:?}");
 }
 
+/// Discarding more levels than the image has fails whether or not its
+/// tiles' data has arrived.
+#[test]
+fn discarding_past_the_levels_fails_without_tile_data() {
+    let data = header_only(0, 0, 8, 8, 8, 8, 1);
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let req = DecodeRequest::new().reduce(2);
+    let mut decoder = Decoder::new();
+    let r = decoder.decode(&cs, &data, &req);
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{r:?}");
+    let r = decoder.decode_planes(&cs, &data, &req);
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{r:?}");
+    assert!(decoder.decode(&cs, &data, &req.reduce(1)).is_ok());
+}
+
 fn decode_one(data: &[u8]) -> (Samples, u8) {
     let cs = Codestream::parse(data, Mode::Strict).unwrap();
     let planes = Decoder::new()
