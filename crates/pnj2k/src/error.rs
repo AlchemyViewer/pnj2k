@@ -11,15 +11,23 @@ pub enum Error {
     #[error("not a JPEG 2000 codestream or JP2 file")]
     NotJpeg2000,
     /// The data ends before the main header does, so there is nothing to
-    /// decode.
+    /// decode. A JP2 file that ends before its codestream box, or between
+    /// boxes with none of them a codestream box, is truncated too: a prefix
+    /// of a longer file can end there.
     #[error("the data ends inside the main header")]
     Truncated,
-    /// A header holds a value the standard does not allow.
+    /// A header holds a value the standard does not allow, or a JP2 file's
+    /// boxes do not fit together.
     #[error("invalid {what} at byte {offset}")]
     Invalid {
         /// What is wrong.
         what: &'static str,
         /// Where in the data the offending marker segment or box starts.
+        /// Where no single one is to blame, it is the codestream's start for
+        /// what its main header lacks or holds together (no COD or QCD, PPM
+        /// with PPT), and 0 otherwise: a JP2 file with no codestream box,
+        /// its component mapping and palette columns, a missing
+        /// quantisation step.
         offset: usize,
     },
     /// The data needs something outside Part 1 and its JP2 file format, or

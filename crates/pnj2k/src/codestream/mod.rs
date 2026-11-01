@@ -170,10 +170,11 @@ impl Codestream {
     ///
     /// # Errors
     ///
-    /// [`Error::NotJpeg2000`], [`Error::Truncated`] where the data ends
-    /// inside the main header, [`Error::Invalid`] and
-    /// [`Error::Unsupported`] for headers that cannot be decoded,
-    /// [`Error::LimitExceeded`], and in strict mode [`Error::Strict`].
+    /// [`Error::NotJpeg2000`]; [`Error::Truncated`] where the data ends
+    /// inside the main header or, in a JP2 file, before the codestream box
+    /// begins; [`Error::Invalid`] and [`Error::Unsupported`] for headers or
+    /// JP2 boxes that cannot be decoded; [`Error::LimitExceeded`]; and in
+    /// strict mode [`Error::Strict`].
     pub fn parse(data: &[u8], mode: Mode) -> Result<Self, Error> {
         Self::parse_with_limits(data, mode, Limits::default())
     }

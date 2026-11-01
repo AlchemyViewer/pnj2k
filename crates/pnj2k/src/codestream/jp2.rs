@@ -96,23 +96,32 @@ struct JBox {
     contents: Range<usize>,
     /// Whether the box claims more bytes than the data holds.
     cut: bool,
+    /// Whether its length is 0: it runs to the end of the file.
+    to_end: bool,
 }
 
-/// Reads the box at `pos` within `end`.
-fn read_box(data: &[u8], pos: usize, end: usize) -> Result<Option<JBox>, Error> {
+/// Reads the box at `pos` within `end`. Where `whole`, the bytes up to
+/// `end` are all there are (the contents of a box the data holds whole),
+/// so a box that does not fit in them is invalid rather than cut short.
+fn read_box(data: &[u8], pos: usize, end: usize, whole: bool) -> Result<Option<JBox>, Error> {
     if pos >= end {
         return Ok(None);
     }
+    let invalid = Error::Invalid {
+        what: "JP2 box length",
+        offset: pos,
+    };
+    let short = if whole { invalid } else { Error::Truncated };
     let header = data.get(pos..end).unwrap_or_default();
     let mut r = Reader::new(header);
     let (Some(len), Some(kind)) = (r.u32(), r.bytes(4)) else {
-        return Err(Error::Truncated);
+        return Err(short);
     };
     let kind = [kind[0], kind[1], kind[2], kind[3]];
     let (start, box_end) = match len {
         0 => (pos + 8, None),
         1 => {
-            let xl = r.u64().ok_or(Error::Truncated)?;
+            let xl = r.u64().ok_or(short)?;
             if xl < 16 {
                 return Err(Error::Invalid {
                     what: "JP2 box length",
@@ -135,13 +144,29 @@ fn read_box(data: &[u8], pos: usize, end: usize) -> Result<Option<JBox>, Error> 
     let (stop, cut) = match box_end {
         None if len == 0 => (end, false),
         Some(e) if e <= end => (e, false),
+        _ if whole => return Err(invalid),
         _ => (end, true),
     };
     Ok(Some(JBox {
         kind,
         contents: start.min(stop)..stop,
         cut,
+        to_end: len == 0,
     }))
+}
+
+/// What a file whose boxes hold no codestream box fails with. One whose
+/// last box runs to the end of the file is whole, and invalid; one that
+/// ends between boxes may be a prefix of a longer file, and is truncated.
+fn no_codestream(whole: bool) -> Error {
+    if whole {
+        Error::Invalid {
+            what: "JP2 file without a codestream box",
+            offset: 0,
+        }
+    } else {
+        Error::Truncated
+    }
 }
 
 /// Checks a file type box: a JP2 reader reads a file that names JP2 as its
@@ -174,7 +199,8 @@ fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<(), Error> {
 /// allocating: for a probe.
 pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
     let mut pos = SIGNATURE.len();
-    while let Some(b) = read_box(data, pos, data.len())? {
+    let mut whole = false;
+    while let Some(b) = read_box(data, pos, data.len(), false)? {
         if pos == SIGNATURE.len() && b.kind == FTYP {
             check_file_type(data, pos, &b)?;
         }
@@ -184,16 +210,18 @@ pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
         if b.cut {
             break;
         }
+        whole = b.to_end;
         pos = b.contents.end;
     }
-    Err(Error::Truncated)
+    Err(no_codestream(whole))
 }
 
 /// Reads a JP2 file's header box and finds its codestream.
 pub(crate) fn read(data: &[u8]) -> Result<(Range<usize>, Jp2Header), Error> {
     let mut header = Jp2Header::default();
     let mut pos = SIGNATURE.len();
-    while let Some(b) = read_box(data, pos, data.len())? {
+    let mut whole = false;
+    while let Some(b) = read_box(data, pos, data.len(), false)? {
         if pos == SIGNATURE.len() && b.kind == FTYP {
             check_file_type(data, pos, &b)?;
         }
@@ -206,14 +234,15 @@ pub(crate) fn read(data: &[u8]) -> Result<(Range<usize>, Jp2Header), Error> {
         if b.cut {
             break;
         }
+        whole = b.to_end;
         pos = b.contents.end;
     }
-    Err(Error::Truncated)
+    Err(no_codestream(whole))
 }
 
 fn read_header(data: &[u8], range: Range<usize>, h: &mut Jp2Header) -> Result<(), Error> {
     let mut pos = range.start;
-    while let Some(b) = read_box(data, pos, range.end)? {
+    while let Some(b) = read_box(data, pos, range.end, true)? {
         let invalid = |what| Error::Invalid { what, offset: pos };
         let mut r = Reader::new(&data[b.contents.clone()]);
         match b.kind {
@@ -262,9 +291,6 @@ fn read_header(data: &[u8], range: Range<usize>, h: &mut Jp2Header) -> Result<()
                 }
             }
             _ => {}
-        }
-        if b.cut {
-            break;
         }
         pos = b.contents.end;
     }
@@ -400,6 +426,56 @@ mod tests {
         let cut = &jpx[..SIGNATURE.len() + 8 + 10];
         assert_eq!(read(cut).map(|r| r.0), Err(Error::Truncated));
         assert_eq!(find_codestream(cut), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn damage_inside_a_whole_header_box_is_invalid() {
+        let ihdr = boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0]);
+        let with_header = |jp2h: &[u8]| {
+            let mut f = SIGNATURE.to_vec();
+            f.extend(boxed(b"jp2h", jp2h));
+            f.extend(boxed(b"jp2c", b"\xff\x4f\xff\x51"));
+            f
+        };
+        let invalid = Err(Error::Invalid {
+            what: "JP2 box length",
+            offset: SIGNATURE.len() + 8 + ihdr.len(),
+        });
+        for pad in 1..8 {
+            let f = with_header(&[&ihdr[..], &vec![0; pad]].concat());
+            assert_eq!(read(&f).map(|r| r.0), invalid, "{pad} bytes of padding");
+        }
+        // A box that claims more than the header box holds.
+        let mut long = ihdr.clone();
+        long[3] += 4;
+        let f = with_header(&long);
+        assert_eq!(
+            read(&f).map(|r| r.0),
+            Err(Error::Invalid {
+                what: "JP2 box length",
+                offset: SIGNATURE.len() + 8
+            })
+        );
+    }
+
+    #[test]
+    fn a_whole_file_without_a_codestream_box_is_invalid() {
+        let ihdr = boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0]);
+        let mut f = SIGNATURE.to_vec();
+        f.extend(boxed(b"jp2h", &ihdr));
+        // The last box runs to the end of the file, so the file is whole.
+        let mut whole = f.clone();
+        whole.extend_from_slice(b"\0\0\0\0free\0\0\0\0");
+        let invalid = Err(Error::Invalid {
+            what: "JP2 file without a codestream box",
+            offset: 0,
+        });
+        assert_eq!(read(&whole).map(|r| r.0), invalid);
+        assert_eq!(find_codestream(&whole), invalid);
+        // A file that ends between boxes may be a prefix of a longer one.
+        f.extend(boxed(b"free", &[0; 4]));
+        assert_eq!(read(&f).map(|r| r.0), Err(Error::Truncated));
+        assert_eq!(find_codestream(&f), Err(Error::Truncated));
     }
 
     #[test]
