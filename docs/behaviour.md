@@ -1,8 +1,9 @@
-# Truncated and damaged input
+# Truncated, damaged and hostile input
 
-What `pnj2k` does with a codestream that is cut short or that departs from
-ISO/IEC 15444-1 (ITU-T T.800): the contract a caller can rely on. Clause
-numbers are T.800's.
+What `pnj2k` does with a codestream or JP2 file that is cut short, that
+departs from ISO/IEC 15444-1 (ITU-T T.800), or that asks for more than a
+caller allows: the contract a caller can rely on. Clause numbers are
+T.800's.
 
 ## Modes
 
@@ -13,20 +14,52 @@ Every parse and decode runs in one of two modes, chosen at
   works around the truncation and damage this document lists. Each
   workaround is recorded as a `Warning`, given by `Codestream::warnings`
   and on every decode's result (`Image::warnings`, `Planes::warnings`,
-  `Decoded::warnings`). A warning is recorded once, however often its
-  cause recurs.
+  `Decoded::warnings`).
 - **Strict** fails with `Error::Strict` where lenient mode would record a
   warning, so a codestream that strict mode decodes conforms in every
-  respect checked here. Strict mode suits validators and checking an
-  encoder's output; it refuses truncated data.
+  respect this document lists. Strict mode suits validators and checking
+  an encoder's output; it refuses truncated data.
+
+A warning equal to one already recorded, of the same kind at the same
+offset or in the same tile, is not recorded again. A parse or decode
+records at most 256 distinct warnings, the first it meets, and drops the
+rest.
 
 ## In either mode
 
 - **No panic**, on any input.
-- **No read past the data** and no allocation beyond the `Limits`, which are
-  checked before anything is allocated for what they bound: image width,
-  height and area, components, tiles, code-blocks and precincts in a tile,
-  and the bytes of samples a decode holds.
+- **No read past the data.**
+- **No allocation past the `Limits`**, each checked before what it bounds
+  is allocated (below).
+- **The same data, or a longer prefix of it.** A decode, a reach or an
+  extend is handed the data again, and fails with `Error::DataMismatch`
+  where it is shorter than the data parsed or its first bytes differ from
+  them, compared by a 64-bit digest of every byte parsed.
+
+## Limits
+
+`Limits`, given to `Codestream::parse_with_limits` and kept by every
+decode of the codestream, bound what headers can make the crate allocate:
+
+| Limit | Bounds | Default |
+|---|---|---|
+| `max_width`, `max_height`, `max_area` | the image on the reference grid, checked as SIZ is read | 65,535, 65,535 and their product |
+| `max_components` | the components (Csiz) | 16,384 |
+| `max_tiles` | the tiles in the image's grid | 65,535 |
+| `max_code_blocks` | the code-blocks, and the precincts, in one tile, checked as it is laid out | 2^24 |
+| `max_layout_bytes` | the memory a tile's layout of code-blocks, precincts and tag trees takes: one tile's for a decode or a reach, every tile's together for a codestream `extend` has read | 256 MiB |
+| `max_decoded_bytes` | the memory a decode takes for samples: its output, or the caller's buffer standing for it, and its working planes, those of tiles decoded whole included | 1 GiB |
+
+Each is refused with `Error::LimitExceeded`. Whatever else a parse holds
+grows with the length of the data, not with what its headers claim: a
+parse whose tile-part headers would have it hold coding parameters for
+more tile-components than the data has bytes (at least 65,536) fails with
+`Error::LimitExceeded` before holding them, which no conforming codestream
+does.
+
+A decode reserves its output and working planes before it fills them.
+Where the system refuses that memory, the decode fails with
+`Error::OutOfMemory` rather than aborting.
 
 ## Truncation
 
@@ -34,16 +67,25 @@ A codestream cut anywhere after its main header decodes, in lenient mode,
 to the best image its whole packets give. The main header must be whole:
 data that ends inside it is `Error::Truncated`. It may end anywhere after
 that, even before the first tile-part, which decodes to an image of every
-component's mid-level (zero coefficients).
+component's mid-level (zero coefficients). A JP2 file that ends before its
+codestream box, or between boxes with none of them a codestream box, is
+`Error::Truncated` too, since a longer file could go on.
 
 A prefix decodes to exactly this:
 
 - **Packet headers.** Every packet header is read in its progression
   order. A code-block's entry in a header (whether it is included, its zero
   bit-planes when first included, the coding passes it gains and their
-  lengths) counts only once every bit of the entry has been read. A header
-  cut mid-entry leaves that code-block as it was, and nothing after a cut
-  header in that tile-part is read.
+  lengths) counts only once every bit of the entry has been read, so a
+  header cut mid-entry leaves that code-block as it was.
+- **Cut packets.** A packet the data cuts short, in its header, an SOP or
+  EPH marker, or its bodies, ends the reading of its tile-part, with no
+  warning but `Warning::Truncated`. A longer prefix reads it again from
+  its start. Under PPT, packed headers or bodies that end while the
+  codestream is cut short are treated the same way, since a later
+  tile-part may hold the rest. A last tile-part of length 0, which runs to
+  EOC (A.4.2), stays open until a longer prefix shows its EOC or the next
+  SOT.
 - **Packet bodies.** Each code-block takes the contributions whose bytes are
   wholly present and decodes the passes their headers counted. A
   contribution cut short is dropped whole, with every later contribution to
@@ -52,20 +94,28 @@ A prefix decodes to exactly this:
   that a decoder could find, so no part of a cut contribution is decoded.
 - **The codeword runs on.** Where a code-block's passes span several
   contributions as one codeword, the last pass a prefix holds is decoded as
-  the arithmetic decoder reads past the end of its data, as 1 bits (T.800
-  Annex C), where the whole file would hold the next contribution's bytes.
+  the arithmetic decoder reads past the end of its data, as 1 bits (Annex
+  C), where the whole file would hold the next contribution's bytes.
 - **Reconstruction at the midpoint.** A coefficient whose bit-planes are not
   all decoded is reconstructed at the middle of the interval its decoded
-  bits leave (T.800 E.1, with r = 1/2); a reversible coefficient whose
-  bit-planes are all decoded is exact.
+  bits leave (E.1, with r = 1/2). The exception is a coefficient of a
+  region of interest decoded only below the region's shift, which is
+  reconstructed at the bottom of its interval. A reversible coefficient
+  whose bit-planes are all decoded is exact.
 - **What the data held.** Every decode's result carries a `Reach`: for each
   number of discarded levels, the quality layers whose packets were all
   wholly present for the resolutions such a decode needs, and whether every
-  packet of the codestream was. A longer prefix of the same data never
-  reaches less.
+  packet of the codestream was. `Codestream::reach` gives the same without
+  decoding. A longer prefix of the same data never reaches less.
 
 A `Warning::Truncated` is recorded wherever the data ends before the
 codestream's EOC marker.
+
+`Codestream::extend` takes a longer prefix of the same data. It parses
+every header again and reads every tile's packets on from where the last
+call stopped, and a decode or reach given exactly that data uses the
+packets it read. Each prefix decodes as a codestream parsed afresh from it
+would.
 
 ### Quality as bytes arrive
 
@@ -88,6 +138,8 @@ decoder that uses every whole packet:
 
 In lenient mode:
 
+### The codestream's structure
+
 - **Tile-part lengths.** A length (Psot) that runs past the data is read to
   the end, as a truncated tile-part (`Warning::LengthPastEnd`), unless an
   SOT or EOC marker lies in the data it claims, which then ends it. A length
@@ -95,54 +147,114 @@ In lenient mode:
   tile-part other than the last, ends the tile-part at the next SOT or EOC
   marker found by searching forward from its packet data
   (`Warning::LengthMismatch`); packet data can hold neither marker. A zero
-  length on the last tile-part runs to EOC, as T.800 A.4.2 allows.
+  length on the last tile-part runs to EOC, as A.4.2 allows.
+- **Tile-parts.** A tile-part naming a tile the image does not have is
+  skipped (`Warning::BadTileIndex`). A tile-part whose index (TPsot) is not
+  the number of its tile's tile-parts before it is read where the
+  codestream holds it (`Warning::TilePartOrder`). A codestream whose EOC
+  follows its main header, with no tile-part at all, decodes every tile as
+  missing (`Warning::NoTileParts`).
 - **The end of the codestream.** A missing EOC marker is truncation. Bytes
   after EOC are ignored (`Warning::TrailingData`).
+
+### Marker segments
+
 - **Unknown markers.** Codes 0xFF30 to 0xFF3F carry no segment and are
-  skipped, as T.800 A.1.3 requires, with no warning. Any other code Part 1
-  does not assign, met in a main or tile-part header, is skipped by its
-  length where that lands exactly on a marker valid at that point or on the
-  end of the data; otherwise the decoder searches forward from it for the
-  next valid marker (`Warning::UnknownMarker`). Codes that Part 2, Part 8
-  and Part 11 define are named in the warning.
-- **Marker segment lengths.** A main header segment whose length ends
-  neither on a marker (one whose own length, where it has one, ends on a
-  marker in turn) nor at the end of the data is taken to run to the next
-  valid marker found by searching forward (`Warning::BadSegmentLength`). A
-  tile-part header segment that runs past its tile-part ends the header
-  there, and the tile-part has no packet data
-  (`Warning::SegmentOverrun`).
-- **Misplaced markers.** A marker segment where T.800 does not allow it is
-  skipped: a COD, COC, QCD, QCC or RGN in a tile-part other than its
-  tile's first, or a main header segment in a tile-part header
-  (`Warning::MisplacedMarker`). A tile-part naming a tile the image does not
-  have is skipped (`Warning::BadTileIndex`).
-- **Packet headers.** A header holding values that cannot be right (a
-  code-block with more zero bit-planes than the code allows, a length of
-  more than 32 bits), or one that references bytes its tile-part does not
-  hold where the tile-part itself is whole, ends the reading of that
-  tile-part (`Warning::BadPacketHeader`). A missing EPH marker that the
-  coding style promises is skipped over (`Warning::MissingEph`); SOP
-  markers are optional, and read where present.
+  skipped, as A.1.3 requires, with no warning. Any other code Part 1 does
+  not assign, met in a main or tile-part header, is skipped by its length
+  where that lands exactly on a marker valid at that point or on the end of
+  the data or its tile-part; otherwise the decoder searches forward from it
+  for the next valid marker (`Warning::UnknownMarker`). The warning names
+  the part of ISO/IEC 15444 that defines the code, where one does.
+- **Misplaced markers.** A marker segment Part 1 assigns, where T.800 does
+  not allow it, is skipped (`Warning::MisplacedMarker`): a COD, COC, QCD,
+  QCC or RGN in a tile-part other than its tile's first, a main header
+  segment in a tile-part header, or a second POC in one header (A.6.6
+  allows one). An SOT or EOC marker in a tile-part header ends that header,
+  and the tile-part has no packet data. A tile's walk takes at most 256
+  progression volumes from its POC segments; it ignores the rest.
+- **Repeated segments.** A second COD or QCD in one header is used in place
+  of the first (`Warning::DuplicateSegment`).
+- **Marker segment lengths.** In a main header, a segment whose length ends
+  neither on a marker nor at the end of the data is taken to run to the
+  next valid marker found by searching forward; where there is none, the
+  main header ends with the data. In a tile-part header, a length that ends
+  on bytes that are not a marker is searched past the same way. An SOT
+  segment whose length is not 10 is skipped to the next SOT or EOC marker.
+  A segment whose length counts bytes past its last field (SIZ longer than
+  38 + 3 Csiz, or bytes after a COD, COC, QCD, QCC, RGN or POC segment's
+  fields) has them ignored. Each is `Warning::BadSegmentLength`.
+- **Damaged tile-part headers.** A tile-part header segment that runs past
+  its tile-part or the data, or has a length below 2
+  (`Warning::SegmentOverrun`), or holds a value T.800 does not allow, such
+  as a COC for a component the image lacks or a POC with a reserved
+  progression (`Warning::InvalidSegment`), ends that tile-part's header.
+  The tile-part then has no packet data; the tiles and tile-parts before
+  and after it are read as usual.
+
+### Packets
+
+- **Packet headers.** A packet is damaged where its header holds values
+  that cannot be right (a code-block with more zero bit-planes than the
+  code allows, a length of more than 32 bits) or runs into a marker (0xFF
+  followed by a byte of 0x80 or more), where it references bytes past a
+  tile-part that is whole, or, under PPM, where the PPM headers end inside
+  it (`Warning::BadPacketHeader`). Damage ends the reading of the tile: its
+  later packets, in that tile-part and later ones, are not read, since
+  they are coded against what the damaged one set. Where the coding style
+  allows SOP marker segments and the headers are not PPT's, reading takes
+  up again at the first SOP marker segment of a later tile-part, by the
+  packet number its Nsop gives (modulo 65,536, A.8.1), for the packets of
+  precincts that lost none before; a number further on than the bytes
+  passed over could hold packets is not taken.
+- **EPH markers.** A missing EPH marker that the coding style promises is
+  read past (`Warning::MissingEph`). Where the data ends where the marker
+  would be, that is truncation instead. SOP marker segments are optional,
+  and read where present.
+- **Packed headers.** PPM holds one Nppm for each SOT marker the
+  codestream holds, in order (A.7.4), whether or not the parse kept that
+  tile-part, and a tile-part with Nppm 0 holds no packets. A tile's PPT
+  segments are read in the order of the tile-parts whose headers hold
+  them, then by Zppt within each header (A.7.5). Packed headers that end
+  inside a packet's header, or PPT bodies past the last tile-part's data,
+  are damage once the codestream is whole, and truncation while it is cut
+  short.
 - **Code-block data.** A marker (0xFF followed by a byte above 0x8F) inside
   a code-block's data ends that code-block's data there
-  (`Warning::MarkerInCodeBlock`). Passes beyond what a code-block's
-  bit-planes allow are not decoded (`Warning::TooManyPasses`). A wrong
-  segmentation symbol ends the code-block's decoding at that bit-plane
+  (`Warning::MarkerInCodeBlock`). A code-block's headers that give it more
+  passes than its bit-planes allow are warned of once read whole, and the
+  passes past the last are neither kept nor decoded
+  (`Warning::TooManyPasses`). A wrong segmentation symbol ends the
+  code-block's decoding at that bit-plane
   (`Warning::BadSegmentationSymbol`).
 - **Colour transforms.** Where the three components a colour transform
   joins differ in their samples, in number or in place on the reference
   grid, or in wavelet, the transform is not applied to that tile
   (`Warning::ColourTransformSkipped`).
 
-Refused in either mode, with an error:
+## Refused in either mode
 
-- A main header without SIZ first, or without COD or QCD
+- **Not JPEG 2000.** Data that is neither a codestream nor a JP2 file
+  (`Error::NotJpeg2000`).
+- **A broken main header.** A main header without SIZ first, or without COD
+  or QCD, or one of whose segments holds a value T.800 does not allow:
+  image and tile geometry, precision, subsampling, code-block and precinct
+  sizes, decomposition levels, progression orders, component indices
+  (`Error::Invalid`). PPM and PPT marker segments in the same codestream
   (`Error::Invalid`).
-- Header values T.800 does not allow: image and tile geometry, precision,
-  subsampling, code-block and precinct sizes, decomposition levels,
-  progression orders, component indices (`Error::Invalid`).
-- Features outside Part 1: HTJ2K code-blocks, Part 2 wavelet kernels,
-  colour transforms, quantisation and region-of-interest styles
-  (`Error::Unsupported`).
-- PPM and PPT marker segments in the same codestream (`Error::Invalid`).
+- **Part 2 and later.** Part 2 marker segments (T.801 Table A.19), in a
+  main or tile-part header, all but RLT, an index of precinct lengths that
+  changes nothing decoded and is skipped as an unknown marker; a SIZ whose
+  Rsiz sets bit 15 with any of the capability bits 0 to 11; Part 2 values
+  in Part 1's own segments (wavelet kernels, array-based component
+  transforms, quantisation and region-of-interest styles); HTJ2K (Part 15)
+  code-blocks (`Error::Unsupported`, naming what the data needs).
+- **Other file formats.** A JP2 file's file type box must name JP2 as its
+  brand or in its compatibility list (I.5.2). Motion JPEG 2000 files, JPX
+  files that are not JP2 compatible and other formats are
+  `Error::Unsupported`. A file with no file type box is read as JP2.
+- **Broken JP2 boxes.** A box inside a whole header box that does not fit,
+  or a whole file with no codestream box, is `Error::Invalid`.
+- **Deep code-blocks.** A code-block of more than 62 bit-planes, which only
+  a large region-of-interest shift can give, fails the decode with
+  `Error::Unsupported`.
