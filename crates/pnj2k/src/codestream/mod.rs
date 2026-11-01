@@ -811,15 +811,23 @@ impl<'a> Parser<'a> {
                 let next = len.map(|l| pos + 2 + l);
                 match (len, next) {
                     (Some(l), _) if l < 2 => {
-                        return Err(Error::Invalid {
-                            what: "marker segment length",
-                            offset: pos,
-                        });
+                        self.w.push(Warning::SegmentOverrun { code, offset: pos })?;
+                        break;
                     }
                     (Some(_), Some(next)) if next <= limit => {
                         if known {
                             let body = &data[pos + 4..next];
-                            self.tile_part_segment(code, body, pos, n, tile, first)?;
+                            match self.tile_part_segment(code, body, pos, n, tile, first) {
+                                Ok(()) => {}
+                                // A value the standard does not allow ends
+                                // this header alone, sparing the tiles
+                                // already read.
+                                Err(Error::Invalid { .. }) => {
+                                    self.w.push(Warning::InvalidSegment { code, offset: pos })?;
+                                    break;
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                         last = Some((code, pos));
                         pos = next;

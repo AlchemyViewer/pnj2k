@@ -515,3 +515,61 @@ fn a_tile_part_header_length_landing_on_bytes_that_are_no_marker_is_bad() {
     );
     assert_eq!(cs.tile_parts.len(), 1);
 }
+
+#[test]
+fn a_tile_part_segment_length_below_two_ends_only_its_header() {
+    for len in [0u8, 1] {
+        let first = tile_part(0, &[], &[0, 0], None);
+        let damaged = tile_part(1, &[0xFF, 0x64, 0, len], &[0, 0], None);
+        let at = main_header(2).len() + first.len() + 12;
+        let b = eoc([main_header(2), first, damaged].concat());
+        let cs = lenient(&b);
+        assert_eq!(
+            cs.warnings(),
+            [Warning::SegmentOverrun {
+                code: COM,
+                offset: at
+            }],
+            "{len}"
+        );
+        assert_eq!(cs.tile_parts.len(), 1);
+        assert_eq!(cs.tiles[0].as_ref().unwrap().parts, [0]);
+        assert!(matches!(
+            Codestream::parse(&b, Mode::Strict),
+            Err(Error::Strict(Warning::SegmentOverrun { .. }))
+        ));
+    }
+}
+
+#[test]
+fn an_invalid_tile_part_segment_ends_only_its_header() {
+    let first = tile_part(0, &[], &[0, 0], None);
+    let mut header = Vec::new();
+    // A COC for component 5 of an image of one.
+    seg(&mut header, markers::COC, &[5, 0, 1, 4, 4, 0, 1]);
+    let damaged = tile_part(1, &header, &[0, 0], None);
+    let at = main_header(2).len() + first.len() + 12;
+    let b = eoc([main_header(2), first, damaged].concat());
+    let cs = lenient(&b);
+    assert_eq!(
+        cs.warnings(),
+        [Warning::InvalidSegment {
+            code: markers::COC,
+            offset: at
+        }]
+    );
+    assert_eq!(cs.tile_parts.len(), 1);
+    assert!(matches!(
+        Codestream::parse(&b, Mode::Strict),
+        Err(Error::Strict(Warning::InvalidSegment { .. }))
+    ));
+    // What the crate does not decode still fails the parse.
+    let mut header = Vec::new();
+    seg(
+        &mut header,
+        markers::COD,
+        &[0, 0, 0, 1, 0, 1, 4, 4, 0x40, 1],
+    );
+    let b = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
+    assert!(matches!(lenient_err(&b), Error::Unsupported(_)));
+}

@@ -98,8 +98,9 @@ pub enum Warning {
         /// The part of ISO/IEC 15444 that defines the code, where one does.
         defined_by: Option<&'static str>,
     },
-    /// A marker segment runs past the end of its header or of the data. The
-    /// header, and with it the tile-part, ends there.
+    /// A tile-part header's marker segment runs past the end of its
+    /// tile-part or of the data, or has a length below 2. The header, and
+    /// with it the tile-part, ends there: the tile-part has no packet data.
     SegmentOverrun {
         /// The marker code.
         code: u16,
@@ -117,6 +118,15 @@ pub enum Warning {
     /// - An SOT marker segment's length is not 10. Its tile-part is skipped
     ///   to the next SOT or EOC marker found by searching forward.
     BadSegmentLength {
+        /// The marker code.
+        code: u16,
+        /// Where the marker starts.
+        offset: usize,
+    },
+    /// A tile-part header's marker segment holds a value the standard does
+    /// not allow. The header, and with it the tile-part, ends there: the
+    /// tile-part has no packet data.
+    InvalidSegment {
         /// The marker code.
         code: u16,
         /// Where the marker starts.
@@ -205,6 +215,10 @@ impl fmt::Display for Warning {
             Warning::BadSegmentLength { code, offset } => write!(
                 f,
                 "the marker segment 0x{code:04X} at byte {offset} has a length that does not end on a marker"
+            ),
+            Warning::InvalidSegment { code, offset } => write!(
+                f,
+                "the marker segment 0x{code:04X} at byte {offset} holds a value the standard does not allow"
             ),
             Warning::MisplacedMarker { code, offset } => write!(
                 f,
