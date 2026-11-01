@@ -272,8 +272,7 @@ impl FromCoefficient for i64 {
 
 impl FromCoefficient for f32 {
     fn from_coefficient(mag: u64, neg: bool, half_step: f64) -> Self {
-        let v = (mag as f64 * half_step) as f32;
-        if neg { -v } else { v }
+        kernels::dequantise_f32(mag, neg, half_step as f32)
     }
 }
 

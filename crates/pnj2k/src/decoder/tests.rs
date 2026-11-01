@@ -701,3 +701,48 @@ fn hostile_code_blocks_in_a_tile_decoded_whole_wrap() {
         assert!(image.is_ok(), "{:?}", image.err());
     }
 }
+
+/// Predictable termination changes nothing for a decoder, so identical
+/// code-block bytes decode the same with that style flag as without it,
+/// as floating-point planes and as pixels, though the flag once sent each
+/// block to the other Tier-1 decoder.
+#[test]
+fn predictable_termination_decodes_as_no_style() {
+    let coded_as = |style: u8, seed: u64| {
+        let spec = Spec {
+            precisions: &[8],
+            mct: false,
+            levels: 2,
+            reversible: false,
+            style,
+            guard: 2,
+            exponent: 13,
+            mantissa: 0x5A5,
+            roi: &[],
+        };
+        let mut rng = Rng::new(seed);
+        coded(&spec, |_, _, _| (1, 25, rng.bytes(700)))
+    };
+    let mut decoder = Decoder::new();
+    for seed in 1..=40 {
+        let (plain, erterm) = (coded_as(0, seed), coded_as(0x10, seed));
+        let a = Codestream::parse(&plain, Mode::Lenient).unwrap();
+        let b = Codestream::parse(&erterm, Mode::Lenient).unwrap();
+        for req in [
+            DecodeRequest::new(),
+            DecodeRequest::new().float_planes(true),
+        ] {
+            let x = decoder.decode_planes(&a, &plain, &req).unwrap();
+            let y = decoder.decode_planes(&b, &erterm, &req).unwrap();
+            let bits = |p: &crate::Planes| match p.planes()[0].samples() {
+                Samples::F32(v) => v.iter().map(|s| s.to_bits() as i64).collect(),
+                Samples::I32(v) => v.iter().map(|&s| i64::from(s)).collect::<Vec<_>>(),
+                other => panic!("{other:?}"),
+            };
+            assert!(bits(&x) == bits(&y), "seed {seed}, {req:?}");
+        }
+        let x = decoder.decode(&a, &plain, &DecodeRequest::new()).unwrap();
+        let y = decoder.decode(&b, &erterm, &DecodeRequest::new()).unwrap();
+        assert!(x.as_u8() == y.as_u8(), "seed {seed}");
+    }
+}

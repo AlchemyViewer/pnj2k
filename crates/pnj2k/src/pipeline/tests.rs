@@ -1,4 +1,5 @@
 use super::*;
+use crate::tier1::fast::NEG;
 use crate::transform::tests::analyse_97;
 use crate::transform::{BandBuf, Coef, synthesize_level};
 use crate::{Codestream, Mode};
@@ -183,7 +184,7 @@ fn fill<T: Lane>(c: &mut Chain<T>, unit: f64, value: impl Fn(usize, usize, f64) 
         let fold = if s.band.step == 0.0 {
             1.0
         } else {
-            s.factor / (s.band.step * unit)
+            f64::from(s.factor) / (s.band.step * unit)
         };
         s.samples.clear();
         let w = s.width;
@@ -400,6 +401,29 @@ fn full_contrast_patterns_stay_within_sixteen_bits() {
                 })
                 .collect();
             fixed_point_matches(&case, &tile, &image);
+        }
+    }
+}
+
+proptest! {
+    /// The generic Tier-1 decoder's samples are dequantised exactly as the
+    /// specialised decoder's rows are, vector forms included, so that a
+    /// block's samples do not depend on which decoder took it.
+    #[test]
+    fn both_decoders_samples_dequantise_alike(
+        mags in proptest::collection::vec(any::<u32>(), 1..80),
+        factor in 1e-6f64..1e3,
+    ) {
+        let level = fearless_simd::Level::new();
+        let f = factor as f32;
+        let mut wide = vec![0f32; mags.len()];
+        (IRR_F32.transfer)(level, &mut wide, &mags, f);
+        let mut narrow = vec![0i16; mags.len()];
+        (IRR_I16.transfer)(level, &mut narrow, &mags, f);
+        for (i, &m) in mags.iter().enumerate() {
+            let (mag, neg) = (u64::from(m & !NEG), m & NEG != 0);
+            prop_assert_eq!((IRR_F32.sample)(mag, neg, f).to_bits(), wide[i].to_bits());
+            prop_assert_eq!((IRR_I16.sample)(mag, neg, f), narrow[i]);
         }
     }
 }

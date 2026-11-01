@@ -54,8 +54,8 @@ pub(crate) struct Ops<T: 'static> {
     /// Interleaves a line's halves.
     pub(crate) interleave: fn(Isa, &mut [T], &[T], &[T], bool),
     /// Dequantises a sample of the generic decoder: its magnitude at twice
-    /// its value, its sign, and the factor.
-    pub(crate) sample: fn(u64, bool, f64) -> T,
+    /// its value, its sign, and the factor, as `transfer` does.
+    pub(crate) sample: fn(u64, bool, f32) -> T,
     /// Synthesis of a line of one odd-indexed sample (F.3.7).
     pub(crate) lone: fn(T) -> T,
     /// Brings odd samples held at half their value back after a
@@ -70,23 +70,13 @@ pub(crate) struct Ops<T: 'static> {
 /// A lifting step: a line updated from the sum of two others.
 pub(crate) type Step<T> = fn(Isa, &mut [T], &[T], &[T]);
 
-fn sample_rev_i16(m: u64, neg: bool, _: f64) -> i16 {
+fn sample_rev_i16(m: u64, neg: bool, _: f32) -> i16 {
     let v = (m >> 1).min(i16::MAX as u64) as i16;
     if neg { -v } else { v }
 }
 
-fn sample_rev_i32(m: u64, neg: bool, _: f64) -> i32 {
+fn sample_rev_i32(m: u64, neg: bool, _: f32) -> i32 {
     let v = (m >> 1).min(i32::MAX as u64) as i32;
-    if neg { -v } else { v }
-}
-
-fn sample_irr_i16(m: u64, neg: bool, f: f64) -> i16 {
-    let v = (m as f64 * f).round_ties_even().min(32767.0) as i16;
-    if neg { -v } else { v }
-}
-
-fn sample_irr_f32(m: u64, neg: bool, f: f64) -> f32 {
-    let v = (m as f64 * f) as f32;
     if neg { -v } else { v }
 }
 
@@ -139,7 +129,7 @@ pub(crate) static IRR_I16: Ops<i16> = Ops {
     scale: vector::scale_i16,
     transfer: vector::transfer_i16,
     interleave: vector::interleave_i16,
-    sample: sample_irr_i16,
+    sample: kernels::dequantise_i16,
     lone: same,
     restore: vector::double_i16,
     odd_half: true,
@@ -156,7 +146,7 @@ pub(crate) static IRR_F32: Ops<f32> = Ops {
     scale: vector::scale_f32,
     transfer: vector::transfer_f32,
     interleave: vector::interleave_f32,
-    sample: sample_irr_f32,
+    sample: kernels::dequantise_f32,
     lone: same,
     restore: |_, _| {},
     odd_half: false,
@@ -205,8 +195,9 @@ struct Strip<T> {
     /// Bit-planes added by the region of interest shift.
     roi: u32,
     style: u8,
-    /// The dequantisation factor a magnitude at twice its value takes.
-    factor: f64,
+    /// The dequantisation factor a magnitude at twice its value takes,
+    /// in the `f32` both Tier-1 decoders' samples are dequantised in.
+    factor: f32,
     width: usize,
     stride: usize,
     samples: Vec<T>,
@@ -222,7 +213,7 @@ impl<T: Lane> Strip<T> {
         self.band = band;
         self.roi = roi;
         self.style = style;
-        self.factor = factor;
+        self.factor = factor as f32;
         self.width = band.rect.width() as usize;
         self.stride = self.width + SLACK;
         self.y0 = band.rect.y0;
@@ -312,7 +303,7 @@ impl<T: Lane> Strip<T> {
                         ctx.level,
                         &mut self.samples[row..row + bw],
                         ctx.t1.fast_row(y),
-                        self.factor as f32,
+                        self.factor,
                     );
                 }
             } else {

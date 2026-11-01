@@ -169,19 +169,36 @@ pub(crate) fn transfer_rev_i32(out: &mut [i32], mags: &[u32], _: f32) {
     }
 }
 
-/// 9/7: the magnitude times `f`, rounded and saturated.
+/// 9/7 in 16-bit fixed point: a magnitude at twice its value, `m`, times the
+/// factor `f` in `f32`, rounded half to even and saturated at `i16::MAX`.
+/// Every 9/7 sample in 16 bits is dequantised by this, whichever Tier-1
+/// decoder gave it, its vector form included.
+#[inline(always)]
+pub(crate) fn dequantise_i16(m: u64, neg: bool, f: f32) -> i16 {
+    let v = (m as f32 * f).round_ties_even().min(32767.0) as i16;
+    if neg { -v } else { v }
+}
+
+/// 9/7 in `f32`: a magnitude at twice its value, `m`, times the factor `f`
+/// in `f32`. Every 9/7 sample in `f32` is dequantised by this, whichever
+/// Tier-1 decoder gave it, its vector form included.
+#[inline(always)]
+pub(crate) fn dequantise_f32(m: u64, neg: bool, f: f32) -> f32 {
+    let v = m as f32 * f;
+    if neg { -v } else { v }
+}
+
+/// 9/7: [`dequantise_i16`] of each magnitude.
 pub(crate) fn transfer_irr_i16(out: &mut [i16], mags: &[u32], f: f32) {
     for (o, &m) in out.iter_mut().zip(mags) {
-        let v = ((m & !NEG) as f32 * f).round_ties_even();
-        let v = v.min(32767.0) as i16;
-        *o = if m & NEG != 0 { -v } else { v };
+        *o = dequantise_i16(u64::from(m & !NEG), m & NEG != 0, f);
     }
 }
 
+/// 9/7: [`dequantise_f32`] of each magnitude.
 pub(crate) fn transfer_irr_f32(out: &mut [f32], mags: &[u32], f: f32) {
     for (o, &m) in out.iter_mut().zip(mags) {
-        let v = (m & !NEG) as f32 * f;
-        *o = if m & NEG != 0 { -v } else { v };
+        *o = dequantise_f32(u64::from(m & !NEG), m & NEG != 0, f);
     }
 }
 
