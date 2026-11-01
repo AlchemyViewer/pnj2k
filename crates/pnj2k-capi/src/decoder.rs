@@ -465,6 +465,9 @@ pub(crate) unsafe fn parse_options(
     if p.max_decoded_bytes != 0 {
         l = l.max_decoded_bytes(p.max_decoded_bytes);
     }
+    if p.max_layout_bytes != 0 {
+        l = l.max_layout_bytes(p.max_layout_bytes);
+    }
     Ok((mode, l))
 }
 

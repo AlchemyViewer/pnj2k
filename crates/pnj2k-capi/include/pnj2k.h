@@ -546,7 +546,8 @@ typedef struct pnj2k_info {
  * How to parse a codestream: its mode and the largest image it may
  * describe. All zeros are the defaults: lenient mode, at most 65535
  * samples per side, an area of 65535 times 65535, 16384 components,
- * 65535 tiles, 2^24 code-blocks per tile and decodes of up to 1 GiB.
+ * 65535 tiles, 2^24 code-blocks per tile, decodes of up to 1 GiB and tile
+ * layouts of up to 256 MiB.
  */
 typedef struct pnj2k_parse_params {
   /**
@@ -594,6 +595,13 @@ typedef struct pnj2k_parse_params {
    * Must be zero; reserved for a later field.
    */
   uint32_t reserved;
+  /**
+   * The most memory the layout of code-blocks, precincts and their tag
+   * trees may take, in bytes: one tile's, for a decode or a reach, and
+   * every tile's together for a codestream that `pnj2k_codestream_extend`
+   * has read; 0 for the default, 256 MiB.
+   */
+  uint64_t max_layout_bytes;
 } pnj2k_parse_params;
 
 /**

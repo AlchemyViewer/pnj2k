@@ -154,7 +154,8 @@ static void test_layout(void) {
     LAYOUT_FIELD(pnj2k_parse_params, max_components, 44);
     LAYOUT_FIELD(pnj2k_parse_params, max_tiles, 48);
     LAYOUT_FIELD(pnj2k_parse_params, reserved, 52);
-    LAYOUT_END(pnj2k_parse_params, 56);
+    LAYOUT_FIELD(pnj2k_parse_params, max_layout_bytes, 56);
+    LAYOUT_END(pnj2k_parse_params, 64);
 
     LAYOUT_FIELD(pnj2k_decode_params, struct_size, 0);
     LAYOUT_FIELD(pnj2k_decode_params, parse, 8);
@@ -430,6 +431,15 @@ static void test_codestream(const unsigned char *data, size_t len) {
     /* Data that is not what the codestream was parsed from. */
     CHECK_STATUS(dec, pnj2k_codestream_decode(dec, cs, data, 8, NULL, &image),
                  PNJ2K_DATA_MISMATCH);
+
+    /* The layout limit holds a codestream's reach and decodes. */
+    pnj2k_codestream_free(cs);
+    cs = NULL;
+    parse.max_layout_bytes = 1;
+    CHECK_STATUS(dec, pnj2k_codestream_parse(dec, data, len, &parse, &cs), PNJ2K_OK);
+    CHECK_STATUS(dec, pnj2k_codestream_reach(dec, cs, data, len, &reach), PNJ2K_LIMIT_EXCEEDED);
+    CHECK_STATUS(dec, pnj2k_codestream_decode(dec, cs, data, len, NULL, &image),
+                 PNJ2K_LIMIT_EXCEEDED);
 
     pnj2k_codestream_free(cs);
     pnj2k_decoder_free(dec);

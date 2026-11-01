@@ -218,6 +218,7 @@ gives `PNJ2K_INVALID_ARGUMENT`.
 | `max_tiles` | the most tiles | 65535 |
 | `max_code_blocks` | the most code-blocks, and the most precincts, in one tile | 2^24 |
 | `max_decoded_bytes` | the most memory a decode may take for samples | 1 GiB |
+| `max_layout_bytes` | the most memory the layout of code-blocks, precincts and their tag trees may take: one tile's for a decode or a reach, every tile's together for an extended codestream | 256 MiB |
 
 The limits refuse images too large for the caller with
 `PNJ2K_LIMIT_EXCEEDED` before anything is allocated for them.

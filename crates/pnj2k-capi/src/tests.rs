@@ -91,6 +91,7 @@ fn parse_params() -> pnj2k_parse_params {
         max_components: 0,
         max_tiles: 0,
         reserved: 0,
+        max_layout_bytes: 0,
     }
 }
 
@@ -478,9 +479,10 @@ fn struct_layouts_are_the_abi() {
     layout!(pnj2k_allocator, size 32, min 32, {
         struct_size: 0, allocate: 8, deallocate: 16, user: 24,
     });
-    layout!(pnj2k_parse_params, size 56, min 56, {
+    layout!(pnj2k_parse_params, size 64, min 64, {
         struct_size: 0, max_area: 8, max_code_blocks: 16, max_decoded_bytes: 24, mode: 32,
         max_width: 36, max_height: 40, max_components: 44, max_tiles: 48, reserved: 52,
+        max_layout_bytes: 56,
     });
     layout!(pnj2k_decode_params, size 48, min 48, {
         struct_size: 0, parse: 8, cancel: 16, reduce: 24, first_component: 28,
@@ -1113,6 +1115,17 @@ fn parse_params_set_the_mode_and_limits() {
         let mut img = image(&mut buf);
         let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img);
         assert_eq!(s, PNJ2K_LIMIT_EXCEEDED);
+        // The layout limit holds a codestream's reach and decodes.
+        pp = parse_params();
+        pp.max_layout_bytes = 1;
+        let s = pnj2k_codestream_parse(dec.0, data.as_ptr(), data.len(), &pp, &mut cs);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        let mut r = reach();
+        let s = pnj2k_codestream_reach(dec.0, cs, data.as_ptr(), data.len(), &mut r);
+        assert_eq!(s, PNJ2K_LIMIT_EXCEEDED);
+        let s = pnj2k_codestream_decode(dec.0, cs, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_LIMIT_EXCEEDED);
+        pnj2k_codestream_free(cs);
     }
 }
 
