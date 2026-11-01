@@ -158,3 +158,71 @@ fn a_decoder_reused_on_a_smaller_block_starts_clean() {
         }
     }
 }
+
+/// A codeword ending 0xFF 0x80, a byte after 0xFF that is no marker, and
+/// two cleanup-led passes that read past it: found by the proptest above.
+#[test]
+fn a_codeword_ending_ff_80_decodes_as_the_generic_decoder_does() {
+    let bytes = [
+        60, 151, 171, 19, 185, 42, 235, 103, 156, 127, 66, 209, 10, 178, 126, 167, 56, 99, 239,
+        174, 60, 138, 226, 104, 216, 117, 76, 108, 117, 237, 14, 218, 183, 128, 17, 219, 103, 45,
+        142, 169, 146, 4, 98, 214, 12, 9, 187, 25, 135, 234, 239, 185, 176, 137, 85, 196, 26, 223,
+        82, 90, 149, 49, 189, 24, 36, 158, 122, 65, 32, 38, 51, 219, 174, 208, 232, 47, 174, 255,
+        128,
+    ];
+    check_block(47, 28, 2, 1, 2, &bytes).unwrap();
+}
+
+/// Bytes after 0xFF with the stuff bit set, which carries into the 0xFF:
+/// the carry joins the code register when BYTEIN reads the byte, once the
+/// bits before it have been shifted in, so the decisions before then are
+/// decided without it.
+#[test]
+fn a_carry_into_ff_waits_for_bytein() {
+    let data = with_sentinel(vec![
+        125, 255, 131, 255, 139, 217, 237, 142, 137, 129, 255, 128,
+    ]);
+    let contexts = [
+        12, 7, 17, 4, 14, 16, 10, 6, 10, 6, 17, 9, 17, 11, 1, 1, 8, 14, 4, 0, 4, 18, 11, 3, 3, 13,
+        7, 3, 6, 8, 9, 18, 3, 13, 1, 8, 5, 8, 7, 7, 5, 6, 0, 5, 4, 0, 0, 17, 17, 7, 0, 0, 0, 11, 3,
+        1, 6, 12, 3, 3, 6, 3, 0, 3, 3, 14, 14, 14, 1, 3, 12, 2, 3, 3, 6, 11, 3, 3, 3, 12, 3, 3, 4,
+        3, 7, 7, 11, 7, 14, 3, 4, 7, 7, 16, 15, 11,
+    ];
+    let mut reference = mq::Mq::new(&data);
+    let (mut fast, mut d) = Mq::new(&data);
+    let mut rc = super::super::INITIAL;
+    let mut fc = INITIAL;
+    for (i, &k) in contexts.iter().enumerate() {
+        let want = reference.decode(&mut rc[k]);
+        assert_eq!(fast.decode(&mut d, &mut fc[k]), want, "decision {i}");
+        assert_eq!(fc[k], packed(rc[k]), "decision {i}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4000))]
+
+    /// And on bytes thick with 0xFF and the bytes after it that carry into
+    /// it (0x80 to 0x8F), whose carry joins the code register only when
+    /// the bits before it have all been shifted in (C.3.4).
+    #[test]
+    fn mq_matches_the_reference_on_carries_into_ff(
+        bytes in proptest::collection::vec(
+            prop_oneof![2 => Just(0xFFu8), 2 => 0x80u8..=0x8F, 1 => any::<u8>()],
+            0..80,
+        ),
+        contexts in proptest::collection::vec(0usize..19, 1..2000),
+    ) {
+        let data = with_sentinel(bytes);
+        let mut reference = mq::Mq::new(&data);
+        let (mut fast, mut d) = Mq::new(&data);
+        let mut rc = super::super::INITIAL;
+        let mut fc = INITIAL;
+        for &k in &contexts {
+            let want = reference.decode(&mut rc[k]);
+            let got = fast.decode(&mut d, &mut fc[k]);
+            prop_assert_eq!(got, want);
+            prop_assert_eq!(fc[k], packed(rc[k]));
+        }
+    }
+}

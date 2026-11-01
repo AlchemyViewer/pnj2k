@@ -245,21 +245,30 @@ impl<'a> Mq<'a> {
             pos: 1,
             marker: false,
         };
-        let c = mq.refill(u64::from(data[0]) << 48 | 1 << 47);
-        let reg = Reg {
-            a: 1 << 63,
-            c: c << 7,
-        };
-        (mq, reg)
+        // The first byte is shifted in by 7 before the second is read, so
+        // that the second, as BYTEIN reads it during INITDEC, carries into
+        // the first.
+        let c = mq.refill((u64::from(data[0]) << 48 | 1 << 47) << 7);
+        (mq, Reg { a: 1 << 63, c })
     }
 
     /// Reads bytes into `c` until at least 40 bits lie ahead (BYTEIN), moving
     /// its sentinel below them. After 0xFF a byte above 0x8F is a marker,
     /// never consumed; from it on 1 bits are fed, so that the codeword's
     /// closing 0xFF 0xFF is never read past.
+    ///
+    /// Any other byte after 0xFF holds 7 bits under a stuff bit, which
+    /// carries into the 0xFF. C.3.4 adds such a byte to the code register
+    /// only once every bit before it has been shifted into `C` and another
+    /// shift needs it, and a carry that `C` saw sooner could decide a
+    /// decision otherwise. So a byte whose stuff bit is set waits: the
+    /// read-ahead stops before it, leaving the sentinel to rise into `C` as
+    /// the bits run out, and the byte is added once it has, at the place it
+    /// would have reached, with no decision between.
     #[inline(never)]
     fn refill(&mut self, c: u64) -> u64 {
-        let mut bits = 47 - c.trailing_zeros();
+        // Negative where the shifts have run past the bits read ahead.
+        let mut bits = 47 - c.trailing_zeros() as i32;
         let mut c = c & (c - 1);
         while bits < 40 {
             if self.marker {
@@ -272,6 +281,9 @@ impl<'a> Mq<'a> {
                 if next > 0x8F {
                     self.marker = true;
                     continue;
+                }
+                if next & 0x80 != 0 && bits >= 0 {
+                    break;
                 }
                 c += u64::from(next) << (41 - bits);
                 bits += 7;
