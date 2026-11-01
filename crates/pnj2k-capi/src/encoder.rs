@@ -182,8 +182,15 @@ pub unsafe extern "C" fn pnj2k_encode(
 
 /// The image a `pnj2k_source` describes, its pixels `pixels`.
 fn image_ref<'a>(src: &pnj2k_source, pixels: &'a [u8]) -> Result<ImageRef<'a>, Fail> {
-    let channels = u8::try_from(src.channels)
-        .map_err(|_| arg(format!("{} channels is more than 16", src.channels)))?;
+    let channels = match u8::try_from(src.channels) {
+        Ok(c @ 1..=16) => c,
+        _ => {
+            return Err(Fail::Request(format!(
+                "an image of {} channels; 1 to 16 are taken",
+                src.channels
+            )));
+        }
+    };
     let row = src.width as usize * usize::from(channels);
     let stride = if src.stride == 0 { row } else { src.stride };
     Ok(ImageRef::new(

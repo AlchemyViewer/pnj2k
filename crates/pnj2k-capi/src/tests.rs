@@ -1386,13 +1386,6 @@ fn bad_encode_arguments_are_refused() {
     // A buffer too short for the image, no channels, too many, no pixels.
     let short = pnj2k_source { size: 10, ..src };
     assert_eq!(call(&short, null(), &mut buf), PNJ2K_INVALID_REQUEST);
-    let none = pnj2k_source { channels: 0, ..src };
-    assert_eq!(call(&none, null(), &mut buf), PNJ2K_INVALID_REQUEST);
-    let many = pnj2k_source {
-        channels: 300,
-        ..src
-    };
-    assert_eq!(call(&many, null(), &mut buf), PNJ2K_INVALID_ARGUMENT);
     let null_pixels = pnj2k_source {
         pixels: null(),
         ..src
@@ -1401,6 +1394,35 @@ fn bad_encode_arguments_are_refused() {
     let narrow = pnj2k_source { stride: 5, ..src };
     assert_eq!(call(&narrow, null(), &mut buf), PNJ2K_INVALID_REQUEST);
     assert!(buf.data.is_null());
+}
+
+/// An encode and a resize take 1 to 16 channels, and refuse any other
+/// count alike.
+#[test]
+fn channel_counts_outside_1_to_16_are_invalid_requests() {
+    let px = vec![0u8; 8 * 8 * 300];
+    let enc = Enc::new();
+    let mut out = vec![0u8; 4 * 4 * 300];
+    for channels in [0, 17, 255, 256, 300] {
+        let src = source(&px, 8, 8, channels);
+        let mut buf = buffer();
+        // SAFETY: valid encoder, source and buffer.
+        let s = unsafe { pnj2k_encode(enc.0, &src, null(), &mut buf) };
+        assert_eq!(s, PNJ2K_INVALID_REQUEST, "encode, {channels} channels");
+        assert!(enc.error().contains("1 to 16"), "{}", enc.error());
+        let mut img = image(&mut out);
+        // SAFETY: valid encoder, source and image.
+        let s = unsafe { pnj2k_resize(enc.0, &src, 4, 4, 0, &mut img) };
+        assert_eq!(s, PNJ2K_INVALID_REQUEST, "resize, {channels} channels");
+        assert!(enc.error().contains("1 to 16"), "{}", enc.error());
+    }
+    let src = source(&px, 8, 8, 16);
+    let mut buf = buffer();
+    // SAFETY: valid encoder, source and buffer; the buffer is freed once.
+    unsafe {
+        assert_eq!(pnj2k_encode(enc.0, &src, null(), &mut buf), PNJ2K_OK);
+        pnj2k_buffer_free(&mut buf);
+    }
 }
 
 /// The last error of a NULL decoder or encoder is a static message saying

@@ -17,6 +17,9 @@ pub(crate) enum Fail {
     Codec(pnj2k::Error),
     /// An argument is wrong.
     Argument(String),
+    /// The request cannot be met: an image the encoder or a resize cannot
+    /// take.
+    Request(String),
     /// The caller's buffer is too small.
     TooSmall(String),
     /// The caller's allocator returned NULL for this many bytes.
@@ -44,6 +47,7 @@ impl Fail {
                 _ => PNJ2K_INTERNAL,
             },
             Fail::Argument(_) => PNJ2K_INVALID_ARGUMENT,
+            Fail::Request(_) => PNJ2K_INVALID_REQUEST,
             Fail::TooSmall(_) => PNJ2K_BUFFER_TOO_SMALL,
             Fail::OutOfMemory(_) => PNJ2K_OUT_OF_MEMORY,
             Fail::Panic(_) => PNJ2K_INTERNAL,
@@ -54,6 +58,7 @@ impl Fail {
         match self {
             Fail::Codec(e) => e.to_string(),
             Fail::Argument(m) | Fail::TooSmall(m) => m.clone(),
+            Fail::Request(m) => format!("invalid request: {m}"),
             Fail::OutOfMemory(n) => format!("the allocator returned NULL for {n} bytes"),
             Fail::Panic(m) => format!("internal error (please report it): {m}"),
         }
