@@ -10,7 +10,9 @@ use pnj2k::{
     Samples, Warning,
 };
 
-use crate::ffi::{Allocator, Fail, arg, bytes, catch, guard, read_in, status_text, write_out};
+use crate::ffi::{
+    Allocator, Fail, arg, bytes, catch, clear_out, guard, read_in, status_text, write_out,
+};
 use crate::types::*;
 
 /// A decoder: the working memory decodes reuse, the allocator for what it
@@ -839,7 +841,8 @@ fn plane_out(p: &pnj2k::Plane, kind: pnj2k_sample_type, samples: *const u8) -> p
     }
 }
 
-/// Decodes `req` into planes and writes them to `out`.
+/// Decodes `req` into planes and writes them to `out`, which the caller
+/// has set to NULL.
 ///
 /// # Safety
 ///
@@ -854,8 +857,6 @@ pub(crate) unsafe fn decode_planes(
     if out.is_null() {
         return Err(arg("the pnj2k_planes* pointer is NULL"));
     }
-    // SAFETY: as this function's contract.
-    unsafe { out.write(ptr::null_mut()) };
     let planes = d.decoder.decode_planes(cs, data, &req)?;
     d.record(planes.warnings(), Some(planes.reach().clone()));
     let handed = planes_out(planes, d.alloc)?;
@@ -883,10 +884,8 @@ pub unsafe extern "C" fn pnj2k_decode_planes(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     unsafe {
+        clear_out(out);
         with_decoder(dec, |d| {
-            if !out.is_null() {
-                out.write(ptr::null_mut());
-            }
             let data = bytes(data, len)?;
             let params = Params::read(params)?;
             let (mode, limits) = params.parse_options()?;

@@ -221,6 +221,20 @@ pub(crate) unsafe fn write_out<T: Versioned>(ptr: *mut T, value: &T) -> Result<(
     Ok(())
 }
 
+/// Sets `*out` to NULL, where `out` is not NULL, so that a call that hands
+/// back an object leaves NULL there on every failure, a NULL decoder's
+/// included.
+///
+/// # Safety
+///
+/// `out` is NULL or points to a writable pointer.
+pub(crate) unsafe fn clear_out<T>(out: *mut *mut T) {
+    if !out.is_null() {
+        // SAFETY: as this function's contract.
+        unsafe { out.write(ptr::null_mut()) };
+    }
+}
+
 /// The `len` bytes at `data`, which may be NULL where `len` is 0.
 ///
 /// # Safety

@@ -1,15 +1,13 @@
 //! Probing, and the codestream object: parsed once, decoded many times,
 //! extended as bytes arrive.
 
-use std::ptr;
-
 use pnj2k::{Codestream, Info, Progression};
 
 use crate::decoder::{
     Params, decode_image, decode_planes, image_info, parse_options, pnj2k_decoder, pnj2k_planes,
     reach_out, with_decoder,
 };
-use crate::ffi::{Fail, arg, bytes, catch, guard, write_out};
+use crate::ffi::{Fail, arg, bytes, catch, clear_out, guard, write_out};
 use crate::types::*;
 
 /// A parsed codestream: its headers, and where its packet data lies.
@@ -121,11 +119,11 @@ pub unsafe extern "C" fn pnj2k_codestream_parse(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     unsafe {
+        clear_out(out);
         with_decoder(dec, |d| {
             if out.is_null() {
                 return Err(arg("the pnj2k_codestream* pointer is NULL"));
             }
-            out.write(ptr::null_mut());
             let data = bytes(data, len)?;
             let (mode, limits) = parse_options(params)?;
             let cs = Codestream::parse_with_limits(data, mode, limits)?;
@@ -394,10 +392,8 @@ pub unsafe extern "C" fn pnj2k_codestream_decode_planes(
 ) -> pnj2k_status {
     // SAFETY: as this function's contract.
     unsafe {
+        clear_out(out);
         with_decoder(dec, |d| {
-            if !out.is_null() {
-                out.write(ptr::null_mut());
-            }
             let cs = codestream(cs)?;
             let data = bytes(data, len)?;
             let params = Params::read(params)?;

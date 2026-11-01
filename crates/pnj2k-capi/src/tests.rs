@@ -624,6 +624,39 @@ fn null_pointers_are_refused() {
     }
 }
 
+/// A call that hands back an object sets `*out` to NULL on every failure,
+/// a NULL decoder's included.
+#[test]
+fn out_is_null_after_every_failure() {
+    let data = sample(1);
+    let dangling = ptr::NonNull::<u8>::dangling().as_ptr();
+    let mut cs: *mut pnj2k_codestream = dangling.cast();
+    let mut planes: *mut pnj2k_planes = dangling.cast();
+    let parsed = Dec::new();
+    let parsed_cs = Cs::parse(&parsed, &data);
+    // SAFETY: the decoders are NULL, which is checked; the out pointers
+    // are valid.
+    unsafe {
+        let s = pnj2k_codestream_parse(null_mut(), data.as_ptr(), data.len(), null(), &mut cs);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+        assert!(cs.is_null());
+        let s = pnj2k_decode_planes(null_mut(), data.as_ptr(), data.len(), null(), &mut planes);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+        assert!(planes.is_null());
+        planes = dangling.cast();
+        let s = pnj2k_codestream_decode_planes(
+            null_mut(),
+            parsed_cs.0,
+            data.as_ptr(),
+            data.len(),
+            null(),
+            &mut planes,
+        );
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+        assert!(planes.is_null());
+    }
+}
+
 #[test]
 fn owned_images_come_from_the_allocator_and_go_back() {
     let data = sample(3);
