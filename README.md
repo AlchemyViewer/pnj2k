@@ -177,9 +177,9 @@ Life textures drawn from one viewer's cache:
 The codec crate forbids `unsafe` code. Among the crates that ship, only
 the C API has any, each block with the reason it holds. No input should
 make any of them panic or read outside a buffer; fuzzing of parsing,
-decoding, extending and encoding holds the codec to that. `Limits` bound
-what hostile headers can make a parse or decode allocate, and how many
-progression volumes a tile's walk takes.
+decoding, extending, converting colour and encoding holds the codec to
+that. `Limits` bound what hostile headers can make a parse or decode
+allocate, and how many progression volumes a tile's walk takes.
 [SECURITY.md](SECURITY.md) says what counts as a security bug and how to
 report one.
 

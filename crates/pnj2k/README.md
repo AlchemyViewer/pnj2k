@@ -275,7 +275,8 @@ and encodes files with more options.
 ## Safety
 
 The crate forbids `unsafe` code (`#![forbid(unsafe_code)]`). No input makes
-it panic; fuzzing of parsing, decoding, extending and encoding holds that.
+it panic; fuzzing of parsing, decoding, extending, converting colour and
+encoding holds that.
 [SECURITY.md](../../SECURITY.md) says what counts as a security bug and how
 to report one.
 

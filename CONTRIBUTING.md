@@ -177,11 +177,13 @@ Each target reads its input as follows:
 | `decode` | Byte 0: bits 0-2 the levels discarded, bit 3 strict mode, bit 4 planes rather than pixels, bits 5-7 one more than the layers to decode (0 for all). Byte 1: where to cut the data, in 255ths of its length (255 keeps it whole); its bit 0 asks for fixed point, or floating-point planes. The rest: the codestream | Decoding, within tight limits, never panics or allocates past them |
 | `extend` | Bytes 0 and 1: two places to cut the data, in 255ths of its length. Byte 2: bits 0-1 the levels discarded, bit 2 fixed point, bit 3 planes, bits 4-5 one less than the threads the decodes spread over. The rest: the codestream | A codestream extended over the three prefixes decodes each as one parsed afresh does, and its reach is the decode's |
 | `region` | Bytes 0 and 1: as `decode`'s. Bytes 2 to 5: the region's left edge, top edge, width and height, in 255ths of the image's as decoded. Byte 6: bits 0-1 one less than the threads the region's decode spreads over. The rest: the codestream | A region decodes, over any threads, to the pixels, or the samples of each plane, that a decode of the whole image on one thread has there |
+| `icc` | Byte 0: bits 0-1 the image's channels less 1 (grey, grey and alpha, RGB, RGBA), bit 2 16-bit output, bit 3 strict mode, bit 4 an enumerated colour space (the next four bytes) rather than an ICC profile. The rest: the profile, in the colour specification box of a JP2 file around a small lossless codestream of that many channels | A conversion to sRGB never panics, gives the shape `decoded_shape` gives or fails as it does, and gives the same pixels again |
 | `encode` | Bytes 0 and 1: width and height less 1, modulo 128. Byte 2: channels less 1, modulo 5. Bytes 3 and 4: flags for the wavelet, content, weighting, packet lengths, fill, row flip, quality cap and resize. The rest: samples, repeated to fill the image | The codestream parses and decodes in strict mode at every discard, each layer ends where the encoder reports, and a lossless encode decodes to the image |
 
 Corpus directories (`fuzz/corpus/<target>`) are never committed. Seed
 `parse` with codestreams as they are; `decode`, `extend` and `region` with
-the same codestreams behind their parameter bytes; `encode` needs no seeds.
+the same codestreams behind their parameter bytes; `icc` with ICC profiles
+behind its byte (`\000` for grey, `\002` for RGB); `encode` needs no seeds.
 From the conformance data, for example:
 
 ```sh
@@ -194,6 +196,10 @@ for f in "$PNJ2K_CONFORMANCE"/input/conformance/*.j2[ck]; do
   { printf '\000\377\125\100\125\200\001'; cat "$f"; } > "fuzz/corpus/region/$n"
 done
 ```
+
+The conformance data's JP2 files hold three profiles: file5's and
+file7's are three-component, file8's monochrome. The profile is the
+colour specification box's contents past its first three bytes.
 
 On Windows the sanitizer's runtime, `clang_rt.asan_dynamic-x86_64.dll`,
 ships with Visual Studio's compilers; put its directory on `PATH`. A panic
