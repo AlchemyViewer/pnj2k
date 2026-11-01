@@ -1,19 +1,65 @@
 # Security
 
-pnj2k reads untrusted input. On any input, through the Rust API, the C API or
-the command-line tool, each of these is a security bug:
+pnj2k reads untrusted input: JPEG 2000 files from anywhere, and images to
+encode. This file says what counts as a security bug and how to report
+one.
+
+## Reporting
+
+Report a security bug by email to <rye@alchemyviewer.org>, not in a public
+issue. Include, if you can:
+
+- the input that triggers it, or how to make one;
+- the version or commit, the platform and the CPU;
+- what happens: the crash, the panic message, the memory used, the time
+  taken.
+
+## Supported versions
+
+| Version | Fixes |
+|---|---|
+| 0.1.x | Yes |
+
+Fixes go into the latest 0.1 release.
+
+## Scope
+
+In scope, on any input, however malformed or hostile:
+
+- the `pnj2k` crate: probing, parsing, decoding, extending a codestream
+  and asking its reach, and encoding and resizing images;
+- the C API in `pnj2k-capi`, called as its header documents;
+- the `pnj2k` command-line tool in `pnj2k-cli`.
+
+Each of these is a security bug there:
 
 - a crash, a panic or an abort;
 - a read or write outside a buffer;
 - a hang, or work out of proportion to the input's size;
-- memory use past the limits a decode was given.
+- memory use past what the `Limits` given to a parse or decode allow
+  (below).
 
-## Reporting
+Out of scope: `pnj2k-oracle`, `xtask` and the fuzz targets, which are
+development tools that never ship, and misuse of the C API that its header
+rules out, such as freeing an object twice.
 
-Report it privately to the maintainers, not in a public issue. Include the
-input that triggers it if you can share it, the version or commit, and the
-platform and CPU.
+## What `Limits` bound
 
-## Supported versions
+`pnj2k::Limits` (and the C API's `pnj2k_parse_params`) bound what a parse
+or decode may allocate, each checked before what it bounds is allocated:
 
-Fixes go into the latest release.
+- the image's width, height and area on the reference grid, its component
+  count and its tile count, checked as the main header is read;
+- the code-blocks and the precincts in one tile;
+- the bytes of a tile's layout of code-blocks, precincts and tag trees,
+  for one tile, and for every tile a codestream extended over growing
+  prefixes keeps (256 MiB by default);
+- the bytes of samples a decode holds, its output and working planes
+  together (1 GiB by default).
+
+Whatever else a parse holds grows with the length of the data rather than
+with what its headers claim. Memory for a decode's samples and working
+planes that the system refuses fails the decode with `Error::OutOfMemory`
+(`PNJ2K_OUT_OF_MEMORY` in C) rather than aborting. The encoder takes its
+memory from the image it is given, up to 32,768 samples per side and 16
+channels.
