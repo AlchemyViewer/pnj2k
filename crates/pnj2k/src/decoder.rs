@@ -155,7 +155,6 @@ impl<'a> DecodeRequest<'a> {
 /// assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
-#[derive(Debug)]
 pub struct Decoder {
     /// The instruction set the kernels use, found once.
     level: Level,
@@ -201,6 +200,15 @@ impl Default for Decoder {
             bytes: Vec::new(),
             counted: 0,
         }
+    }
+}
+
+/// The instruction set alone: the working memory is megabytes of samples.
+impl std::fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Decoder")
+            .field("level", &self.level)
+            .finish_non_exhaustive()
     }
 }
 

@@ -746,3 +746,16 @@ fn predictable_termination_decodes_as_no_style() {
         assert!(x.as_u8() == y.as_u8(), "seed {seed}");
     }
 }
+
+/// A decoder's debug form names it and its instruction set, not the
+/// working memory it keeps.
+#[test]
+fn a_warm_decoder_debugs_briefly() {
+    let data = empty_tile(256, None);
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
+    let text = format!("{decoder:?}");
+    assert!(text.starts_with("Decoder"), "{text}");
+    assert!(text.len() < 100, "{} bytes", text.len());
+}
