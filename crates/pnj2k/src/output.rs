@@ -287,7 +287,17 @@ impl Plane {
             x < self.width && y < self.height,
             "({x}, {y}) is outside the plane"
         );
-        self.samples.int((y * self.width + x) as usize)
+        self.samples.int(self.index(x, y))
+    }
+
+    /// The index of sample `(x, y)` in the samples.
+    fn index(&self, x: u32, y: u32) -> usize {
+        y as usize * self.width as usize + x as usize
+    }
+
+    /// How many samples the plane has.
+    fn len(&self) -> usize {
+        self.width as usize * self.height as usize
     }
 }
 
@@ -382,7 +392,7 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
                     .get(column)
                     .ok_or(bad("JP2 palette column"))?;
                 let last = i64::from(palette.entries) - 1;
-                let n = (src.width * src.height) as usize;
+                let n = src.len();
                 let look = |i: usize| {
                     palette.values[src.samples.int(i).clamp(0, last) as usize * columns + column]
                 };
@@ -649,6 +659,21 @@ mod tests {
         };
         let out = jp2_channels(&h, vec![plane(&[255]), plane(&[9])]).unwrap();
         assert_eq!((out[0].get(0, 0), out[1].get(0, 0)), (9, 255));
+    }
+
+    /// A plane's indices and size are worked out in `usize`, so that limits
+    /// raised past 2^32 samples do not overflow them.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn plane_indices_reach_past_u32() {
+        let p = Plane {
+            width: 1 << 17,
+            height: 1 << 17,
+            samples: Samples::I32(Vec::new()),
+            ..plane(&[])
+        };
+        assert_eq!(p.index(5, 1 << 16), (1 << 33) + 5);
+        assert_eq!(p.len(), 1 << 34);
     }
 
     #[test]
