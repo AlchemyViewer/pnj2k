@@ -154,6 +154,46 @@ fn quality_rises_with_rate_to_the_steps_limit() {
     assert!(last > 49.0, "{last} dB");
 }
 
+/// Each layer ends within its size, or, where even its empty packets
+/// overshoot it, takes nothing past them: one byte a packet (one precinct
+/// a resolution), and the end of codestream marker after the last.
+fn check_layer_ends(report: &Report) -> Result<(), String> {
+    let packets = u64::from(report.components) * 6;
+    let mut prev = report.header_bytes;
+    for (l, (t, &e)) in report.targets.iter().zip(&report.ends).enumerate() {
+        let last = l + 1 == report.ends.len();
+        let empty = prev + packets + if last { 2 } else { 0 };
+        if let Some(t) = *t
+            && e > t
+            && e != empty
+        {
+            return Err(format!(
+                "layer {l}: {e} over {t}, empty would end at {empty}"
+            ));
+        }
+        prev = e;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_layer_its_empty_packets_overshoot_takes_nothing() {
+    // An eighth of the raw image 11 bytes past the 2000-byte layer: thirty
+    // empty packets and the end marker cannot fit in the last layer.
+    let (w, h, n) = (29u32, 111u32, 5u8);
+    let px = texture(w, h, n, 0);
+    let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
+    let mut enc = Encoder::new(EncodeParams::second_life());
+    let bytes = enc.encode(&image).unwrap();
+    let report = enc.report();
+    assert_eq!(report.targets, [Some(600), Some(2000), Some(2011)]);
+    assert!(report.ends[2] > 2011);
+    check_layer_ends(report).unwrap();
+    for reduce in 0..=5 {
+        decode_all(&bytes, reduce);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
@@ -177,13 +217,9 @@ proptest! {
         for reduce in 0..=5 {
             decode_all(&bytes, reduce);
         }
-        // Every layer within its size: a layer misses it only where even
-        // empty packets do, which these images' smallest layer never needs.
-        let report = enc.report();
-        for (t, &e) in report.targets.iter().zip(&report.ends) {
-            if let Some(t) = t {
-                prop_assert!(e <= *t, "{} over {}", e, t);
-            }
-        }
+        // Every layer within its size, or empty where its packets alone
+        // overshoot it, as a last layer just past the one before can.
+        let checked = check_layer_ends(enc.report());
+        prop_assert!(checked.is_ok(), "{}", checked.unwrap_err());
     }
 }
