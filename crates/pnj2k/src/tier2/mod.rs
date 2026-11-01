@@ -97,6 +97,15 @@ enum Headers {
     PerTile,
 }
 
+/// A place in a tile's packet data: a tile-part, a byte in the data, and a
+/// byte in the packed headers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct At {
+    part: usize,
+    pos: usize,
+    packed_pos: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Part {
     start: usize,
@@ -119,19 +128,19 @@ pub(crate) struct Scratch {
     packets: usize,
 }
 
-/// Where a resumable read stopped: the packet to read next, the tile-part
-/// and byte it starts at, and the changes made from the packet the data's
-/// end first cut short on, to put back before reading again from it.
+/// Where a resumable read stopped: the tile-part, byte and packed-header
+/// position to read on from, and the changes made from the packet there
+/// on, to put back before reading again from it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Resume {
-    part: usize,
-    pos: usize,
-    packed_pos: usize,
+    at: At,
     undo: Vec<Change>,
-    /// The contributions and warnings there were before the cut packet.
+    /// The contributions and warnings there were before the packet `at`
+    /// names, or at the end of the read where none was cut.
     contributions: usize,
     warnings: usize,
-    /// Whether every packet of the tile has been read.
+    /// Whether every packet of the tile has been read, or damage ended the
+    /// tile's reading.
     pub(crate) done: bool,
     /// Where the reads so far found packet headers, and the tile's PPT
     /// segments: a longer prefix that finds them elsewhere, or other PPT
@@ -198,16 +207,16 @@ struct Reader<'a, 'w> {
     error: Option<Error>,
     /// Whether changes are logged.
     logging: bool,
-    /// Where the data's end first cut a packet short, or the walk stopped
-    /// for more of it: the packet's start. From there every change stays
-    /// logged.
-    stopped: Option<(usize, usize, usize)>,
-    /// The contributions there were before the packet being read, or the
-    /// cut one.
-    cut_contributions: usize,
-    /// The warnings there were before the packet being read, or the cut
-    /// one.
-    cut_warnings: usize,
+    /// Where a longer prefix reads again from: the start of the first
+    /// packet the data's end cut short, or of the packet the walk stopped
+    /// at for more data. From there every change stays logged.
+    reread: Option<At>,
+    /// The contributions there were before the packet being read, or
+    /// before the one `reread` names.
+    contributions_before: usize,
+    /// The warnings there were before the packet being read, or before the
+    /// one `reread` names.
+    warnings_before: usize,
     /// Whether damage ended the tile-part being read.
     ended: bool,
     /// Whether damage ended the tile's PPT headers, and with them the tile.
@@ -257,7 +266,11 @@ pub(crate) fn read(
     } else {
         Headers::Inline
     };
-    let (mut part, mut pos, mut packed_pos) = (0, s.parts.first().map_or(0, |p| p.start), 0);
+    let mut at = At {
+        part: 0,
+        pos: s.parts.first().map_or(0, |p| p.start),
+        packed_pos: 0,
+    };
     if let Some(r) = resume.as_deref_mut() {
         let ppt = ct.ppt.iter().map(|(_, range)| range);
         if r.headers.is_some_and(|h| h != headers) || !r.ppt.iter().eq(ppt.take(r.ppt.len())) {
@@ -270,26 +283,29 @@ pub(crate) fn read(
         }
         r.undo(tile);
         w.truncate(r.warnings);
-        if r.part < s.parts.len() {
-            part = r.part;
-            pos = r.pos.max(s.parts[part].start);
-            packed_pos = r.packed_pos;
-        } else if r.part > 0 {
+        if r.at.part < s.parts.len() {
+            at = At {
+                pos: r.at.pos.max(s.parts[r.at.part].start),
+                ..r.at
+            };
+        } else if r.at.part > 0 {
             // A tile-part that had not yet begun: start there.
-            part = r.part;
-            pos = s.parts.get(part).map_or(0, |p| p.start);
+            at = At {
+                part: r.at.part,
+                ..At::default()
+            };
         }
     }
-    if part >= s.parts.len() {
+    if at.part >= s.parts.len() {
         if let Some(r) = resume {
-            r.part = part;
+            r.at.part = at.part;
         }
         return Ok(());
     }
     s.packed.clear();
     match headers {
         Headers::PerPart => {
-            let i = ct.parts[part];
+            let i = ct.parts[at.part];
             gather(data, &cs.tile_parts[i as usize].ppm, &mut s.packed);
         }
         Headers::PerTile => {
@@ -305,19 +321,19 @@ pub(crate) fn read(
         tile: t,
         sop: p.sop,
         eph: p.eph,
-        part,
-        pos,
+        part: at.part,
+        pos: at.pos,
         headers,
-        packed_pos,
+        packed_pos: at.packed_pos,
         styles,
         keep,
         s,
         w,
         error: None,
         logging: resume.is_some(),
-        stopped: None,
-        cut_contributions: 0,
-        cut_warnings: 0,
+        reread: None,
+        contributions_before: 0,
+        warnings_before: 0,
         ended: false,
         headers_ended: false,
     };
@@ -327,28 +343,27 @@ pub(crate) fn read(
     r.s.steps = steps;
     if let Some(res) = resume {
         res.undo.clear();
-        res.contributions = tile.contributions.len();
         res.headers = Some(headers);
         res.ppt.clear();
         res.ppt
             .extend(ct.ppt.iter().map(|(_, range)| range.clone()));
-        match r.stopped {
-            Some((part, pos, packed_pos)) => {
-                // The changes made from the packet the data cut short on.
+        match r.reread {
+            Some(at) => {
+                // The changes made from the packet to read again on.
                 res.undo.extend_from_slice(&r.s.log);
-                res.contributions = r.cut_contributions;
-                res.warnings = r.cut_warnings;
-                res.part = part;
-                res.pos = pos;
-                res.packed_pos = packed_pos;
+                res.contributions = r.contributions_before;
+                res.warnings = r.warnings_before;
+                res.at = at;
                 res.done = false;
             }
             None => {
+                res.contributions = tile.contributions.len();
                 res.warnings = r.w.len();
                 res.done = walked.is_continue() || r.headers_ended;
-                res.part = r.part + 1;
-                res.pos = 0;
-                res.packed_pos = 0;
+                res.at = At {
+                    part: r.part + 1,
+                    ..At::default()
+                };
             }
         }
     }
@@ -413,21 +428,42 @@ impl Reader<'_, '_> {
         }
     }
 
-    /// Marks where the data ends inside the packet that began at `at`, or
-    /// before it, unless it ended inside an earlier one: a later read puts
-    /// back every change from there on and reads again from that packet.
-    fn cut(&mut self, at: (usize, usize, usize)) {
-        if self.logging && self.stopped.is_none() {
-            self.stopped = Some(at);
+    /// Records `at`, the start of the packet being read, as where a longer
+    /// prefix reads again from, unless an earlier packet was recorded.
+    fn reread_from(&mut self, at: At) {
+        if self.logging && self.reread.is_none() {
+            self.reread = Some(at);
         }
     }
 
-    /// Drops the changes logged for a packet, unless the data has ended
-    /// inside an earlier one: from there on every change stays logged.
+    /// Drops the changes logged for a packet, unless a longer prefix is to
+    /// read again from an earlier one: from there on every change stays
+    /// logged.
     fn forget(&mut self) {
-        if self.stopped.is_none() {
+        if self.reread.is_none() {
             self.s.log.clear();
         }
+    }
+
+    /// Where the reader is.
+    fn at(&self) -> At {
+        At {
+            part: self.part,
+            pos: self.pos,
+            packed_pos: self.packed_pos,
+        }
+    }
+
+    /// Gives back a packet the walk reached but that cannot be read yet,
+    /// stopping the walk: a later walk reaches it again. With `reread`, a
+    /// longer prefix reads again from there.
+    fn give_back(&mut self, tile: &mut Tile, pkt: Packet, reread: Option<At>) -> ControlFlow<()> {
+        if let Some(at) = reread {
+            self.reread_from(at);
+        }
+        self.forget();
+        tile.precincts[pkt.index as usize].visited -= 1;
+        ControlFlow::Break(())
     }
 
     fn packet(&mut self, pkt: Packet, tile: &mut Tile) -> ControlFlow<()> {
@@ -439,9 +475,9 @@ impl Reader<'_, '_> {
         let mut before = tile.precincts[pkt.index as usize];
         before.visited -= 1;
         self.note(Change::Precinct(pkt.index, before));
-        if self.stopped.is_none() {
-            self.cut_contributions = tile.contributions.len();
-            self.cut_warnings = self.w.len();
+        if self.reread.is_none() {
+            self.contributions_before = tile.contributions.len();
+            self.warnings_before = self.w.len();
         }
         // Find a tile-part with something left to read.
         loop {
@@ -457,31 +493,25 @@ impl Reader<'_, '_> {
             if !self.next_part() {
                 // Nothing left: a longer prefix may bring more of this
                 // tile-part, unless damage ended it, or a tile-part after.
-                if !self.s.parts[self.part].whole && !self.ended {
-                    self.cut((self.part, self.pos, self.packed_pos));
-                }
-                self.forget();
-                tile.precincts[pkt.index as usize].visited -= 1;
-                return ControlFlow::Break(());
+                let more = !self.s.parts[self.part].whole && !self.ended;
+                let at = more.then(|| self.at());
+                return self.give_back(tile, pkt, at);
             }
         }
         if self.headers != Headers::Inline && self.packed_pos >= self.s.packed.len() {
             // A later tile-part may bring more PPT headers, to carry on
             // from this one.
-            if self.headers == Headers::PerTile && !self.headers_ended {
-                self.cut((self.part, self.pos, self.packed_pos));
-            }
-            tile.precincts[pkt.index as usize].visited -= 1;
-            self.forget();
-            return ControlFlow::Break(());
+            let more = self.headers == Headers::PerTile && !self.headers_ended;
+            let at = more.then(|| self.at());
+            return self.give_back(tile, pkt, at);
         }
-        let start = (self.part, self.pos, self.packed_pos);
+        let start = self.at();
         let part_end = self.s.parts[self.part].end;
         let whole = self.s.parts[self.part].whole;
         if self.headers == Headers::PerTile && self.pos >= part_end {
             // A PPT header past the last tile-part's data: a later
             // tile-part may hold its packet's bodies.
-            self.cut(start);
+            self.reread_from(start);
         }
         let data = self.data;
         if self.sop
@@ -549,7 +579,7 @@ impl Reader<'_, '_> {
                     if self.headers == Headers::PerTile && matches!(bad, Bad::Short) {
                         // A PPT header the packed headers cut short: a later
                         // tile-part's segment may hold the rest of it.
-                        self.cut(start);
+                        self.reread_from(start);
                     } else {
                         // Damage ends the tile-part for every longer prefix.
                         self.ended = true;
@@ -557,7 +587,7 @@ impl Reader<'_, '_> {
                     }
                     return self.warn(Warning::BadPacketHeader { tile: self.tile });
                 }
-                self.cut(start);
+                self.reread_from(start);
                 return ControlFlow::Continue(());
             }
         };
@@ -567,7 +597,7 @@ impl Reader<'_, '_> {
 
         // The bodies: each code-block's contributions, in header order.
         let kept = self.keep.resolutions[c].is_some_and(|max| pkt.res <= max);
-        let mut cut = false;
+        let mut overrun = false;
         if nonempty {
             for e in 0..self.s.entries.len() {
                 let entry = self.s.entries[e];
@@ -575,8 +605,8 @@ impl Reader<'_, '_> {
                 for k in 0..entry.count {
                     let (passes, len) = self.s.lens[(entry.lens + k) as usize];
                     let len = len as usize;
-                    if cut || self.pos + len > part_end {
-                        cut = true;
+                    if overrun || self.pos + len > part_end {
+                        overrun = true;
                         if !tile.blocks[bi].closed {
                             self.note(Change::Block(entry.block, tile.blocks[bi]));
                             tile.blocks[bi].closed = true;
@@ -599,12 +629,12 @@ impl Reader<'_, '_> {
                 }
             }
         }
-        if cut {
+        if overrun {
             self.pos = part_end;
             if whole {
                 return self.warn(Warning::BadPacketHeader { tile: self.tile });
             }
-            self.cut(start);
+            self.reread_from(start);
             return ControlFlow::Continue(());
         }
         let precinct = &mut tile.precincts[pkt.index as usize];
@@ -614,7 +644,6 @@ impl Reader<'_, '_> {
         self.forget();
         ControlFlow::Continue(())
     }
-
     /// Reads one packet header's code-block entries (T.800 B.10), giving
     /// whether the packet is non-empty. Each code-block's header state
     /// changes only once its whole entry has been read.
@@ -669,17 +698,13 @@ impl Reader<'_, '_> {
                                 log.push(Change::Node(i, n));
                             }
                         };
-                        let mut t = 1;
-                        while !tile
-                            .tags
-                            .decode(pb.zero_planes, bits, lx, ly, t, &mut note)?
-                        {
-                            t += 1;
-                            if t > 255 {
-                                return Err(Bad::Invalid);
-                            }
+                        // The whole value at once (T.800 B.10.5): the same
+                        // bits as raising the threshold one at a time.
+                        let tags = &mut tile.tags;
+                        if !tags.decode(pb.zero_planes, bits, lx, ly, 255, &mut note)? {
+                            return Err(Bad::Invalid);
                         }
-                        Some(t - 1)
+                        tags.value(pb.zero_planes, lx, ly)
                     };
                     let passes = bits.passes()?;
                     let mut lblock = u32::from(cb.lblock);

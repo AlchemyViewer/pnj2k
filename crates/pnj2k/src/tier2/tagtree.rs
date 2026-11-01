@@ -101,7 +101,6 @@ impl TagTrees {
 
     /// The decoded value of leaf `(x, y)` of tree `tree`, where decoding
     /// has found it.
-    #[cfg(test)]
     pub(crate) fn value(&self, tree: u32, x: u32, y: u32) -> Option<u32> {
         let (first, _) = self.trees[tree as usize];
         let (w, start) = self.levels[first as usize];

@@ -12,8 +12,6 @@ pub(crate) struct Packet {
     pub(crate) layer: u16,
     pub(crate) res: u8,
     pub(crate) comp: u16,
-    /// The precinct's index within its resolution.
-    pub(crate) precinct: u32,
     /// The precinct's index in [`Tile::precincts`].
     pub(crate) index: u32,
 }
@@ -244,7 +242,6 @@ fn precincts(
                 layer,
                 res,
                 comp,
-                precinct,
                 index: r.precincts + precinct,
             },
             f,
@@ -300,7 +297,6 @@ fn at(
                 layer,
                 res: r,
                 comp: c,
-                precinct,
                 index: rr.precincts + precinct,
             },
             f,
