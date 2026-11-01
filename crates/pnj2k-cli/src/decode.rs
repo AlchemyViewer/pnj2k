@@ -100,7 +100,7 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<(), Failure> {
     }
 }
 
-/// Whether the components asked for go one to an image: where they are
+/// Whether the components asked for go one per image: where they are
 /// more than four, or differ in size, which interleaved pixels cannot hold.
 /// Components a request does not fit go to the decode, which says why.
 fn one_image_per_component(cs: &Codestream, range: Option<Range<u16>>, reduce: u8) -> bool {
@@ -186,7 +186,7 @@ fn decode_pixels(
     Ok(())
 }
 
-/// Decodes into one grey image a component, `out-0.png` and on, numbered
+/// Decodes into one grey image per component, `out-0.png` and on, numbered
 /// by component.
 fn decode_planes(
     args: &DecodeArgs,

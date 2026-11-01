@@ -349,7 +349,7 @@ mod tests {
 /// |---|---|
 /// | `{in}` | a comma-separated list of binary PGM files, one per component, for the tool to read |
 /// | `{out}` | the codestream file for the tool to write |
-/// | `{rates}` | each quality layer's size, cumulative, as bits a pixel, comma-separated |
+/// | `{rates}` | each quality layer's size, cumulative, as bits per pixel, comma-separated |
 /// | `{layers}` | the number of quality layers |
 ///
 /// ```text

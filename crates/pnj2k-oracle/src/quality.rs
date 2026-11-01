@@ -9,7 +9,7 @@ pub struct Image {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
-    /// Channels a pixel.
+    /// Channels per pixel.
     pub channels: u8,
     /// The samples, row after row.
     pub samples: Vec<u8>,

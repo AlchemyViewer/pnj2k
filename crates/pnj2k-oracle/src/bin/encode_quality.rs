@@ -1,13 +1,13 @@
 //! Compares encoders on a corpus of textures decoded at full quality: each
 //! image encoded in Second Life's upload profile by pnj2k (in several
 //! configurations), OpenJPEG as an OpenJPEG-based viewer uploads, and the
-//! command-line reference in `PNJ2K_REF_ENCODE`; each codestream cut at
-//! every quality layer's byte target and decoded at full size and with
-//! levels discarded; each decode scored with PSNR, SSIM and SSIMULACRA 2
-//! against the original (reduced exactly for a discard,
+//! resilience reference's encoder in `PNJ2K_REF_ENCODE`; each codestream
+//! cut at every quality layer's byte target and decoded at full size and
+//! with levels discarded; each decode scored with PSNR, SSIM and
+//! SSIMULACRA 2 against the original (reduced exactly for a discard,
 //! `pnj2k_oracle::quality::reduced`). `--check` also decodes every pnj2k
-//! codestream in pnj2k's strict mode, in OpenJPEG and with the command-line
-//! reference decoder in `PNJ2K_REF_DECODE`, and compares the decodes.
+//! codestream in pnj2k's strict mode, in OpenJPEG and with the resilience
+//! reference's decoder in `PNJ2K_REF_DECODE`, and compares the decodes.
 //!
 //! ```text
 //! encode_quality <corpus dir> [--encoders pnj2k,openjpeg-w,...] [--threads 24]
@@ -16,7 +16,7 @@
 //! ```
 //!
 //! Encoders: `pnj2k` (the defaults), `pnj2k-off`, `pnj2k-chroma`,
-//! `pnj2k-d<pixels a degree>`, `pnj2k-plt` (packet lengths), `pnj2k-nocap`
+//! `pnj2k-d<pixels per degree>`, `pnj2k-plt` (packet lengths), `pnj2k-nocap`
 //! (no quality cap), `pnj2k-cw<w1>/<w2>/...` (chroma weights by level, the
 //! last repeated), and any of those joined with `+plt`, `+nocap`,
 //! `+noskip` (every pass coded), `+lossless`, `+data` or `+normal` (the
@@ -359,7 +359,7 @@ fn texture(
 }
 
 /// Decodes a pnj2k codestream everywhere: pnj2k strict, OpenJPEG, the
-/// command-line reference; every layer's prefix in OpenJPEG too.
+/// resilience reference; every layer's prefix in OpenJPEG too.
 fn check(
     a: &Args,
     w: &mut Worker,

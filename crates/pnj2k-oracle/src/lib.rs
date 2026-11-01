@@ -10,10 +10,14 @@
 //! | `hayro` | hayro-jpeg2000 |
 //! | `j2k` | j2k |
 //!
+//! The `quality` feature adds SSIMULACRA 2 to [`quality`]'s scores, and
+//! `all` turns on every feature.
+//!
 //! [`pnj2k_codec::Pnj2k`] puts pnj2k itself beside them.
-//! [`command::Command`] runs any other decoder's command-line tool from a
-//! template in an environment variable, and [`facts`] reads what a
-//! codestream's headers say without decoding it.
+//! [`command::Command`] runs another decoder's command-line tool from a
+//! template in an environment variable, the resilience reference's in
+//! `PNJ2K_REF_DECODE` among them, and [`facts`] reads what a codestream's
+//! headers say without decoding it.
 //!
 //! Development only: nothing here ships, and no published crate depends on
 //! it.
@@ -85,7 +89,7 @@ pub struct Pixels {
     pub width: u32,
     /// Height in rows.
     pub height: u32,
-    /// Samples a pixel: the number of components.
+    /// Samples per pixel: the number of components.
     pub channels: u32,
     /// `width * height * channels` samples.
     pub data: Vec<u8>,

@@ -1,5 +1,5 @@
 //! A JSON value and its writer: enough for `info --json`, with keys in the
-//! order they are given and two spaces of indentation a level.
+//! order they are given and two spaces of indentation per level.
 
 use std::fmt::Write;
 

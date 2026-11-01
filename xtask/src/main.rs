@@ -20,8 +20,8 @@ tasks:
                     fetch the ISO/IEC 15444-4 conformance codestreams and
                     reference images (default: target/test-data/openjpeg-data)
   baseline <sample dir> [options]
-                    time the reference decoders on a sample, in release;
-                    needs PNJ2K_OPENJPEG_DIR (see pnj2k-oracle)
+                    time pnj2k and the reference decoders on a sample, in
+                    release; needs PNJ2K_OPENJPEG_DIR (see CONTRIBUTING.md)
   help              show this message
 ";
 

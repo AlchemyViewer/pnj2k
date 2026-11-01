@@ -1,22 +1,21 @@
 //! Times pnj2k and the reference decoders on a sample of codestreams, on
 //! one thread, and reports for each size class, component count and discard
-//! level: megapixels decoded a second and the median and 99th-percentile
-//! time an image; then how far each decode lies from the command-line
+//! level: megapixels decoded per second and the median and 99th-percentile
+//! time per image; then how far each decode lies from the resilience
 //! reference's, or from OpenJPEG's where none is named, and what each
 //! refused.
 //!
 //! ```text
 //! baseline <sample dir> [--discards 0,1,2] [--min-ms 30] [--runs 3]
-//!                       [--pin <core>] [--raw <file.tsv>]
+//!                       [--pin <core>] [--raw <file.tsv>] [--only <name,...>]
 //! ```
 //!
-//! A command-line reference in `PNJ2K_REF_DECODE` (see
+//! The resilience reference's decoder in `PNJ2K_REF_DECODE` (see
 //! `pnj2k_oracle::command`) is the decode the others are compared with, but
-//! is not timed: its time would be the process's and the files'. One that
-//! times itself is timed
-//! from `PNJ2K_REF_TIME`, a template with `{in}` and `{reduce}`, and
-//! `PNJ2K_REF_TIME_PATTERN`, the text its report puts before the seconds.
-//! `--only <name,...>` keeps the references named.
+//! is not timed: its time would be the process's and the files'. A decoder
+//! that times itself is timed from `PNJ2K_REF_TIME`, a template with `{in}`
+//! and `{reduce}`, and `PNJ2K_REF_TIME_PATTERN`, the text its report puts
+//! before the seconds. `--only <name,...>` keeps the references named.
 //!
 //! Each timed decoder's heap use is taken from its second decode: Rust's
 //! through a counting global allocator, and OpenJPEG's C heap calls where
@@ -219,7 +218,7 @@ fn run(options: Options) -> Result<(), String> {
     };
     let mut names: Vec<String> = decoders.iter().map(|d| d.name().to_owned()).collect();
     names.extend(timer.as_ref().map(|t| t.name().to_owned()));
-    // The decode the others are compared with: the command-line reference's,
+    // The decode the others are compared with: the resilience reference's,
     // else OpenJPEG's.
     let base = names
         .iter()
@@ -375,7 +374,7 @@ fn time(
     })
 }
 
-/// Megapixels a second over the runs, and their median and 99th-percentile
+/// Megapixels per second over the runs, and their median and 99th-percentile
 /// times in milliseconds.
 fn speed(runs: &[&Run]) -> [String; 3] {
     let mut times: Vec<f64> = runs.iter().filter_map(|r| r.seconds).collect();
@@ -477,7 +476,7 @@ fn report(options: &Options, names: &[String], base: Option<usize>, runs: &[Run]
             discard = Some(*d);
             let _ = writeln!(
                 out,
-                "\n### Discard {d}: heap a decode, medians: allocations, MB, MB zeroed\n"
+                "\n### Discard {d}: heap per decode, medians: allocations, MB, MB zeroed\n"
             );
             let mut head = String::from("| Size | C | Images |");
             let mut rule = String::from("|---|---|---|");
@@ -503,7 +502,7 @@ fn report(options: &Options, names: &[String], base: Option<usize>, runs: &[Run]
     }
 
     let against = match base {
-        Some(b) if names[b] == COMMAND => format!("the command-line reference (`{COMMAND}`)"),
+        Some(b) if names[b] == COMMAND => format!("the resilience reference (`{COMMAND}`)"),
         Some(b) => names[b].clone(),
         None => "nothing".to_owned(),
     };
