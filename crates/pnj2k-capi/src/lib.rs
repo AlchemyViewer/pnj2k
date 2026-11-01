@@ -22,6 +22,11 @@
 
 #![allow(non_camel_case_types)]
 
+// The structs' sizes and offsets are fixed for 64-bit targets, which every
+// field's place and every `struct_size` the library takes assume.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("the C API's struct layouts are defined for 64-bit targets only");
+
 mod codestream;
 mod decoder;
 mod encoder;

@@ -4,7 +4,8 @@
  * Calls every function in pnj2k.h, as a C program linked to the library
  * does: decodes the documentation's sample, an 8x8 greyscale codestream
  * whose packets are empty, so that it decodes to mid-grey, and encodes an
- * image and decodes it back.
+ * image and decodes it back. It also checks every struct's layout as the
+ * compiler sees it.
  *
  * `cargo xtask c-test` builds it against the static library and runs it
  * with the sample's path. It exits 0 when every check passes.
@@ -12,6 +13,7 @@
 
 #include <pnj2k.h>
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +39,23 @@ static int failures;
                     pnj2k_decoder_last_error(dec), (int)(want));          \
             failures++;                                                   \
         }                                                                 \
+    } while (0)
+
+/* Checks that field `f` of `t` lies `off` bytes in, straight after the
+ * field before it, which ended `end` bytes in. */
+#define LAYOUT_FIELD(t, f, off)                                           \
+    do {                                                                  \
+        CHECK(offsetof(t, f) == (size_t)(off));                           \
+        CHECK(end == (size_t)(off));                                      \
+        end = (size_t)(off) + sizeof(((t *)0)->f);                        \
+    } while (0)
+
+/* Checks that `t` is `n` bytes, ending where its last field does. */
+#define LAYOUT_END(t, n)                                                  \
+    do {                                                                  \
+        CHECK(end == (size_t)(n));                                        \
+        CHECK(sizeof(t) == (size_t)(n));                                  \
+        end = 0;                                                          \
     } while (0)
 
 /* An allocator that counts what it gives and takes back. */
@@ -103,6 +122,155 @@ static void test_version(void) {
     CHECK(strlen(pnj2k_version()) >= 5);
     CHECK(strcmp(pnj2k_status_message(PNJ2K_OK), "success") == 0);
     CHECK(strcmp(pnj2k_status_message(1000), "unknown status") == 0);
+}
+
+/* Every struct's size and every field's offset on a 64-bit target: the
+ * ABI, the same as the library's own test holds it to. */
+static void test_layout(void) {
+    size_t end = 0;
+
+    CHECK(sizeof(void *) == 8);
+
+    LAYOUT_FIELD(pnj2k_allocator, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_allocator, allocate, 8);
+    LAYOUT_FIELD(pnj2k_allocator, deallocate, 16);
+    LAYOUT_FIELD(pnj2k_allocator, user, 24);
+    LAYOUT_END(pnj2k_allocator, 32);
+
+    LAYOUT_FIELD(pnj2k_parse_params, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_parse_params, max_area, 8);
+    LAYOUT_FIELD(pnj2k_parse_params, max_code_blocks, 16);
+    LAYOUT_FIELD(pnj2k_parse_params, max_decoded_bytes, 24);
+    LAYOUT_FIELD(pnj2k_parse_params, mode, 32);
+    LAYOUT_FIELD(pnj2k_parse_params, max_width, 36);
+    LAYOUT_FIELD(pnj2k_parse_params, max_height, 40);
+    LAYOUT_FIELD(pnj2k_parse_params, max_components, 44);
+    LAYOUT_FIELD(pnj2k_parse_params, max_tiles, 48);
+    LAYOUT_FIELD(pnj2k_parse_params, reserved, 52);
+    LAYOUT_END(pnj2k_parse_params, 56);
+
+    LAYOUT_FIELD(pnj2k_decode_params, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_decode_params, parse, 8);
+    LAYOUT_FIELD(pnj2k_decode_params, cancel, 16);
+    LAYOUT_FIELD(pnj2k_decode_params, reduce, 24);
+    LAYOUT_FIELD(pnj2k_decode_params, first_component, 28);
+    LAYOUT_FIELD(pnj2k_decode_params, component_count, 32);
+    LAYOUT_FIELD(pnj2k_decode_params, format, 36);
+    LAYOUT_FIELD(pnj2k_decode_params, flags, 40);
+    LAYOUT_FIELD(pnj2k_decode_params, layers, 44);
+    LAYOUT_END(pnj2k_decode_params, 48);
+
+    LAYOUT_FIELD(pnj2k_info, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_info, width, 8);
+    LAYOUT_FIELD(pnj2k_info, height, 12);
+    LAYOUT_FIELD(pnj2k_info, x_offset, 16);
+    LAYOUT_FIELD(pnj2k_info, y_offset, 20);
+    LAYOUT_FIELD(pnj2k_info, components, 24);
+    LAYOUT_FIELD(pnj2k_info, precision, 28);
+    LAYOUT_FIELD(pnj2k_info, tile_width, 32);
+    LAYOUT_FIELD(pnj2k_info, tile_height, 36);
+    LAYOUT_FIELD(pnj2k_info, tiles, 40);
+    LAYOUT_FIELD(pnj2k_info, levels, 44);
+    LAYOUT_FIELD(pnj2k_info, max_reduce, 48);
+    LAYOUT_FIELD(pnj2k_info, layers, 52);
+    LAYOUT_FIELD(pnj2k_info, progression, 56);
+    LAYOUT_FIELD(pnj2k_info, code_block_width, 60);
+    LAYOUT_FIELD(pnj2k_info, code_block_height, 64);
+    LAYOUT_FIELD(pnj2k_info, profile, 68);
+    LAYOUT_FIELD(pnj2k_info, is_signed, 72);
+    LAYOUT_FIELD(pnj2k_info, subsampled, 73);
+    LAYOUT_FIELD(pnj2k_info, reversible, 74);
+    LAYOUT_FIELD(pnj2k_info, colour_transform, 75);
+    LAYOUT_FIELD(pnj2k_info, jp2, 76);
+    LAYOUT_FIELD(pnj2k_info, reserved, 77);
+    LAYOUT_END(pnj2k_info, 80);
+
+    LAYOUT_FIELD(pnj2k_image, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_image, pixels, 8);
+    LAYOUT_FIELD(pnj2k_image, size, 16);
+    LAYOUT_FIELD(pnj2k_image, stride, 24);
+    LAYOUT_FIELD(pnj2k_image, width, 32);
+    LAYOUT_FIELD(pnj2k_image, height, 36);
+    LAYOUT_FIELD(pnj2k_image, format, 40);
+    LAYOUT_FIELD(pnj2k_image, reserved, 44);
+    LAYOUT_FIELD(pnj2k_image, release, 48);
+    LAYOUT_FIELD(pnj2k_image, release_user, 56);
+    LAYOUT_FIELD(pnj2k_image, capacity, 64);
+    LAYOUT_END(pnj2k_image, 72);
+
+    LAYOUT_FIELD(pnj2k_reach, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_reach, levels, 8);
+    LAYOUT_FIELD(pnj2k_reach, complete, 12);
+    LAYOUT_FIELD(pnj2k_reach, reserved, 13);
+    LAYOUT_FIELD(pnj2k_reach, layers, 14);
+    LAYOUT_END(pnj2k_reach, 80);
+
+    LAYOUT_FIELD(pnj2k_warning, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_warning, message, 8);
+    LAYOUT_FIELD(pnj2k_warning, offset, 16);
+    LAYOUT_FIELD(pnj2k_warning, kind, 24);
+    LAYOUT_FIELD(pnj2k_warning, code, 28);
+    LAYOUT_FIELD(pnj2k_warning, tile, 32);
+    LAYOUT_FIELD(pnj2k_warning, reserved, 36);
+    LAYOUT_END(pnj2k_warning, 40);
+
+    LAYOUT_FIELD(pnj2k_plane, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_plane, samples, 8);
+    LAYOUT_FIELD(pnj2k_plane, stride, 16);
+    LAYOUT_FIELD(pnj2k_plane, width, 24);
+    LAYOUT_FIELD(pnj2k_plane, height, 28);
+    LAYOUT_FIELD(pnj2k_plane, x0, 32);
+    LAYOUT_FIELD(pnj2k_plane, y0, 36);
+    LAYOUT_FIELD(pnj2k_plane, precision, 40);
+    LAYOUT_FIELD(pnj2k_plane, sample_type, 44);
+    LAYOUT_FIELD(pnj2k_plane, is_signed, 48);
+    LAYOUT_FIELD(pnj2k_plane, reserved, 49);
+    LAYOUT_END(pnj2k_plane, 56);
+
+    LAYOUT_FIELD(pnj2k_comment, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_comment, data, 8);
+    LAYOUT_FIELD(pnj2k_comment, len, 16);
+    LAYOUT_FIELD(pnj2k_comment, registration, 24);
+    LAYOUT_FIELD(pnj2k_comment, reserved, 28);
+    LAYOUT_END(pnj2k_comment, 32);
+
+    LAYOUT_FIELD(pnj2k_component, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_component, precision, 8);
+    LAYOUT_FIELD(pnj2k_component, dx, 12);
+    LAYOUT_FIELD(pnj2k_component, dy, 16);
+    LAYOUT_FIELD(pnj2k_component, is_signed, 20);
+    LAYOUT_FIELD(pnj2k_component, reserved, 21);
+    LAYOUT_END(pnj2k_component, 24);
+
+    LAYOUT_FIELD(pnj2k_encode_params, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_encode_params, comment, 8);
+    LAYOUT_FIELD(pnj2k_encode_params, flags, 16);
+    LAYOUT_FIELD(pnj2k_encode_params, content, 20);
+    LAYOUT_FIELD(pnj2k_encode_params, weighting, 24);
+    LAYOUT_FIELD(pnj2k_encode_params, pixels_per_degree, 28);
+    LAYOUT_FIELD(pnj2k_encode_params, resize_width, 32);
+    LAYOUT_FIELD(pnj2k_encode_params, resize_height, 36);
+    LAYOUT_FIELD(pnj2k_encode_params, rate, 40);
+    LAYOUT_FIELD(pnj2k_encode_params, quality_cap, 44);
+    LAYOUT_END(pnj2k_encode_params, 48);
+
+    LAYOUT_FIELD(pnj2k_source, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_source, pixels, 8);
+    LAYOUT_FIELD(pnj2k_source, size, 16);
+    LAYOUT_FIELD(pnj2k_source, stride, 24);
+    LAYOUT_FIELD(pnj2k_source, width, 32);
+    LAYOUT_FIELD(pnj2k_source, height, 36);
+    LAYOUT_FIELD(pnj2k_source, channels, 40);
+    LAYOUT_FIELD(pnj2k_source, reserved, 44);
+    LAYOUT_END(pnj2k_source, 48);
+
+    LAYOUT_FIELD(pnj2k_buffer, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_buffer, data, 8);
+    LAYOUT_FIELD(pnj2k_buffer, len, 16);
+    LAYOUT_FIELD(pnj2k_buffer, capacity, 24);
+    LAYOUT_FIELD(pnj2k_buffer, release, 32);
+    LAYOUT_FIELD(pnj2k_buffer, release_user, 40);
+    LAYOUT_END(pnj2k_buffer, 48);
 }
 
 static void test_probe(const unsigned char *data, size_t len) {
@@ -436,6 +604,7 @@ int main(int argc, char **argv) {
     }
 
     test_version();
+    test_layout();
     test_probe(data, len);
     test_decode(data, len);
     test_codestream(data, len);

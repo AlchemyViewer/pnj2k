@@ -433,6 +433,88 @@ fn struct_sizes_are_checked() {
     assert!(dec.error().contains("does not have"), "{}", dec.error());
 }
 
+/// The size of what `_` points to.
+fn pointee_size<T>(_: *const T) -> usize {
+    size_of::<T>()
+}
+
+/// Checks a struct's layout: its size, the smallest `struct_size` the
+/// library takes, and each field's offset, the fields following one another
+/// with no byte between them or after the last.
+macro_rules! layout {
+    ($t:ident, size $size:literal, min $min:literal, { $($f:ident: $off:literal),* $(,)? }) => {{
+        let value = std::mem::MaybeUninit::<$t>::uninit();
+        let base = value.as_ptr();
+        let mut end = 0;
+        $(
+            assert_eq!(std::mem::offset_of!($t, $f), $off, concat!(stringify!($t), ".", stringify!($f)));
+            assert_eq!(end, $off, concat!("a gap before ", stringify!($t), ".", stringify!($f)));
+            // SAFETY: the field's address, computed from the struct's
+            // without reading it.
+            end = $off + pointee_size(unsafe { &raw const (*base).$f });
+        )*
+        assert_eq!(end, $size, concat!("a gap at the end of ", stringify!($t)));
+        assert_eq!(size_of::<$t>(), $size, stringify!($t));
+        assert_eq!(<$t as crate::ffi::Versioned>::MIN_SIZE, $min, stringify!($t));
+    }};
+}
+
+/// Every struct's size and every field's offset, as the header's C has
+/// them: the ABI, which a change to any of them breaks. A struct that grows
+/// keeps its `min`, the size programs built against this ABI pass.
+#[test]
+fn struct_layouts_are_the_abi() {
+    layout!(pnj2k_allocator, size 32, min 32, {
+        struct_size: 0, allocate: 8, deallocate: 16, user: 24,
+    });
+    layout!(pnj2k_parse_params, size 56, min 56, {
+        struct_size: 0, max_area: 8, max_code_blocks: 16, max_decoded_bytes: 24, mode: 32,
+        max_width: 36, max_height: 40, max_components: 44, max_tiles: 48, reserved: 52,
+    });
+    layout!(pnj2k_decode_params, size 48, min 48, {
+        struct_size: 0, parse: 8, cancel: 16, reduce: 24, first_component: 28,
+        component_count: 32, format: 36, flags: 40, layers: 44,
+    });
+    layout!(pnj2k_info, size 80, min 80, {
+        struct_size: 0, width: 8, height: 12, x_offset: 16, y_offset: 20, components: 24,
+        precision: 28, tile_width: 32, tile_height: 36, tiles: 40, levels: 44, max_reduce: 48,
+        layers: 52, progression: 56, code_block_width: 60, code_block_height: 64, profile: 68,
+        is_signed: 72, subsampled: 73, reversible: 74, colour_transform: 75, jp2: 76,
+        reserved: 77,
+    });
+    layout!(pnj2k_image, size 72, min 72, {
+        struct_size: 0, pixels: 8, size: 16, stride: 24, width: 32, height: 36, format: 40,
+        reserved: 44, release: 48, release_user: 56, capacity: 64,
+    });
+    layout!(pnj2k_reach, size 80, min 80, {
+        struct_size: 0, levels: 8, complete: 12, reserved: 13, layers: 14,
+    });
+    layout!(pnj2k_warning, size 40, min 40, {
+        struct_size: 0, message: 8, offset: 16, kind: 24, code: 28, tile: 32, reserved: 36,
+    });
+    layout!(pnj2k_plane, size 56, min 56, {
+        struct_size: 0, samples: 8, stride: 16, width: 24, height: 28, x0: 32, y0: 36,
+        precision: 40, sample_type: 44, is_signed: 48, reserved: 49,
+    });
+    layout!(pnj2k_comment, size 32, min 32, {
+        struct_size: 0, data: 8, len: 16, registration: 24, reserved: 28,
+    });
+    layout!(pnj2k_component, size 24, min 24, {
+        struct_size: 0, precision: 8, dx: 12, dy: 16, is_signed: 20, reserved: 21,
+    });
+    layout!(pnj2k_encode_params, size 48, min 48, {
+        struct_size: 0, comment: 8, flags: 16, content: 20, weighting: 24,
+        pixels_per_degree: 28, resize_width: 32, resize_height: 36, rate: 40, quality_cap: 44,
+    });
+    layout!(pnj2k_source, size 48, min 48, {
+        struct_size: 0, pixels: 8, size: 16, stride: 24, width: 32, height: 36, channels: 40,
+        reserved: 44,
+    });
+    layout!(pnj2k_buffer, size 48, min 48, {
+        struct_size: 0, data: 8, len: 16, capacity: 24, release: 32, release_user: 40,
+    });
+}
+
 /// Writes `value` into the four bytes `offset` bytes into `*target`.
 ///
 /// # Safety

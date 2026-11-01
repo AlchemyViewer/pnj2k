@@ -85,8 +85,9 @@ pub(crate) trait Versioned: Copy {
     /// The C name, for messages.
     const NAME: &'static str;
     /// The smallest `struct_size` taken: the struct's size in the first ABI
-    /// that had it.
-    const MIN_SIZE: usize = size_of::<Self>();
+    /// that had it, written out, so that a field added later does not raise
+    /// it and refuse the structs of programs built before.
+    const MIN_SIZE: usize;
 }
 
 /// A versioned struct the caller fills in, read by `read_in`.
@@ -104,27 +105,30 @@ pub(crate) unsafe trait Plain: Versioned {
 }
 
 macro_rules! versioned {
-    ($($t:ident),* $(,)?) => {
+    ($($t:ident => $min:literal),* $(,)?) => {
         $(impl Versioned for $t {
             const NAME: &'static str = stringify!($t);
-        })*
+            const MIN_SIZE: usize = $min;
+        }
+        const _: () = assert!(size_of::<$t>() >= $t::MIN_SIZE);)*
     };
 }
 
+// The sizes of ABI 2, the first released.
 versioned!(
-    pnj2k_allocator,
-    pnj2k_parse_params,
-    pnj2k_decode_params,
-    pnj2k_info,
-    pnj2k_image,
-    pnj2k_reach,
-    pnj2k_warning,
-    pnj2k_plane,
-    pnj2k_comment,
-    pnj2k_component,
-    pnj2k_encode_params,
-    pnj2k_source,
-    pnj2k_buffer,
+    pnj2k_allocator => 32,
+    pnj2k_parse_params => 56,
+    pnj2k_decode_params => 48,
+    pnj2k_info => 80,
+    pnj2k_image => 72,
+    pnj2k_reach => 80,
+    pnj2k_warning => 40,
+    pnj2k_plane => 56,
+    pnj2k_comment => 32,
+    pnj2k_component => 24,
+    pnj2k_encode_params => 48,
+    pnj2k_source => 48,
+    pnj2k_buffer => 48,
 );
 
 // SAFETY: two nullable function pointers, a raw pointer and an integer.
