@@ -103,9 +103,10 @@ are dequantised by one definition, whichever decoder ran.
 - **The generic decoder** (`tier1/mod.rs`, with the MQ decoder of Annex C
   and the raw bit reader in `mq.rs`) takes every code-block style (bypass,
   reset, termination on every pass, vertically causal contexts,
-  predictable termination, segmentation symbols), any size and up to 62
-  bit-planes. It is the reference the specialised decoder is tested
-  against.
+  predictable termination, segmentation symbols), any size and any
+  depth, decoding a block's 62 most significant bit-planes and dropping
+  the passes of any below them. It is the reference the specialised
+  decoder is tested against.
 - **The specialised decoder** (`tier1/fast.rs`) takes blocks with no style
   flags but predictable termination and selective arithmetic coding
   bypass, of at most 64x64 samples and 29 bit-planes, those without bypass

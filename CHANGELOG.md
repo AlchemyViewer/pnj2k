@@ -30,6 +30,9 @@ The first release.
   discarded levels; `Codestream::reach` says it without decoding, and
   `Codestream::extend` takes a longer prefix of the same data, reading only
   the packets it adds.
+- Code-blocks of any depth: one of more than 62 bit-planes, which only a
+  large region-of-interest shift gives, decodes its 62 most significant
+  planes and drops the passes of the rest, as T.803 A.1.6 allows.
 - `Mode::Lenient`, which works around truncation and damage and reports
   each workaround as a `Warning` (at most 256 distinct ones per parse or
   decode), and `Mode::Strict`, which fails at the first.

@@ -185,6 +185,156 @@ fn one_sample(precision: u8, signed: bool, sample: i64, reversible: bool) -> Vec
     b
 }
 
+/// The codeword for `passes` coding passes in a packet header (T.800
+/// Table B.4), 1 to 164.
+fn pass_count(w: &mut BitWriter, passes: u32) {
+    match passes {
+        1 => w.bit(0),
+        2 => w.bits(0b10, 2),
+        3..=5 => w.bits(0b1100 | (passes - 3), 4),
+        6..=36 => w.bits(0b1_1110_0000 | (passes - 6), 9),
+        _ => w.bits(0xFF80 | (passes - 37), 16),
+    }
+}
+
+/// A code-block contribution's length in a packet header: the increments
+/// to Lblock, `lblock` before them, that `len` bytes in `passes` passes
+/// need, then the length. Gives Lblock after them.
+fn block_length(w: &mut BitWriter, lblock: u32, passes: u32, len: u32) -> u32 {
+    let base = lblock + (31 - passes.leading_zeros());
+    let extra = (32 - len.max(1).leading_zeros()).saturating_sub(base);
+    for _ in 0..extra {
+        w.bit(1);
+    }
+    w.bit(0);
+    w.bits(len, base + extra);
+    lblock + extra
+}
+
+/// A 1x1 image of one 8-bit unsigned component holding `sample` under a
+/// region-of-interest shift of `shift`, with no decomposition levels: its
+/// coefficient, `sample` less 128, coded shifted up by `shift` as a
+/// coefficient of the region where `region` says so, and as it is, in the
+/// background, otherwise. Reversible with no quantisation (Mb 8), or
+/// irreversible with a step of 1 (Mb 9). The code-block has Mb plus the
+/// shift bit-planes, none of them zero, and all their passes in one
+/// codeword segment over as many quality layers as hold them at 164
+/// passes, the most a packet header gives one, its bytes shared evenly.
+fn roi_sample(sample: u8, shift: u8, region: bool, reversible: bool) -> Vec<u8> {
+    let coefficient = i64::from(sample) - 128;
+    let magnitude = coefficient.unsigned_abs();
+    let (guard, exponent) = if reversible { (1u8, 8u8) } else { (2, 8) };
+    let mb = u32::from(guard + exponent) - 1;
+    let planes = mb + u32::from(shift);
+    let bit = |plane: u32| -> u32 {
+        let at = if region {
+            plane.checked_sub(shift.into())
+        } else {
+            Some(plane)
+        };
+        at.and_then(|p| magnitude.checked_shr(p))
+            .map_or(0, |m| (m & 1) as u32)
+    };
+
+    // Tier-1: each plane's cleanup pass decides a sample not yet
+    // significant, and its refinement pass refines one that is; with no
+    // neighbours, its significance propagation pass decides nothing.
+    let mut enc = MqEncoder::new();
+    let (mut zc, mut sign, mut first, mut later) = (
+        Context::new(4),
+        Context::new(0),
+        Context::new(0),
+        Context::new(0),
+    );
+    let (mut significant, mut refined) = (false, false);
+    for plane in (0..planes).rev() {
+        let b = bit(plane);
+        if significant {
+            enc.encode(if refined { &mut later } else { &mut first }, b);
+            refined = true;
+        } else {
+            enc.encode(&mut zc, b);
+            if b == 1 {
+                enc.encode(&mut sign, u32::from(coefficient < 0));
+                significant = true;
+            }
+        }
+    }
+    let body = enc.finish();
+    let passes = 3 * planes - 2;
+    let layers = passes.div_ceil(164);
+    let share = body.len() as u32 / layers;
+
+    // Tier-2: the code-block included in layer 0 with no zero bit-planes,
+    // and in every layer after it.
+    let mut packets = Vec::new();
+    let (mut lblock, mut taken) = (3, 0);
+    for layer in 0..layers {
+        let n = (passes - 164 * layer).min(164);
+        let len = if layer + 1 == layers {
+            body.len() as u32 - taken
+        } else {
+            share
+        };
+        let mut w = BitWriter::new();
+        w.bits(0b11, 2);
+        if layer == 0 {
+            w.bit(1);
+        }
+        pass_count(&mut w, n);
+        lblock = block_length(&mut w, lblock, n, len);
+        packets.extend_from_slice(&w.finish());
+        packets.extend_from_slice(&body[taken as usize..(taken + len) as usize]);
+        taken += len;
+    }
+
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [1u32, 1, 0, 0, 1, 1, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+    segment(&mut b, 0xFF51, &siz);
+    let l = (layers as u16).to_be_bytes();
+    segment(
+        &mut b,
+        0xFF52,
+        &[0, 0, l[0], l[1], 0, 0, 4, 4, 0, u8::from(reversible)],
+    );
+    let qcd = if reversible {
+        vec![guard << 5, exponent << 3]
+    } else {
+        vec![guard << 5 | 2, exponent << 3, 0]
+    };
+    segment(&mut b, 0xFF5C, &qcd);
+    segment(&mut b, 0xFF5E, &[0, 0, shift]);
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    b.extend_from_slice(&((12 + 2 + packets.len()) as u32).to_be_bytes());
+    b.extend_from_slice(&[0, 1, 0xFF, 0x93]);
+    b.extend_from_slice(&packets);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+/// The sample [`roi_sample`] decodes to where the planes below `dropped`
+/// are not decoded: a coefficient of the region, whose bits all lie above
+/// them, shifted back down whole, and one of the background truncated to
+/// the planes decoded and, where any are dropped, reconstructed at the
+/// middle of the interval they leave.
+fn truncated(sample: u8, region: bool, dropped: u32) -> i64 {
+    let coefficient = i64::from(sample) - 128;
+    let magnitude = coefficient.unsigned_abs();
+    let kept = if region {
+        magnitude
+    } else {
+        match magnitude.checked_shr(dropped).unwrap_or(0) {
+            0 => 0,
+            m => m << dropped | (1 << dropped) >> 1,
+        }
+    };
+    128 + coefficient.signum() * kept as i64
+}
+
 /// A main header and EOC with no tile-parts, so that every tile is missing:
 /// one 8-bit unsigned component over `x0..x1` by `y0..y1`, tiles of `tw`
 /// by `th`, `levels` levels of the 5/3.
@@ -403,6 +553,46 @@ fn deep_reversible_samples_decode_exactly() {
             precision > 31,
             matches!(decode_one(&data).0, Samples::I64(_))
         );
+    }
+}
+
+/// A code-block of more bit-planes than Tier-1 holds, which only a large
+/// region-of-interest shift gives, decodes its 62 most significant planes
+/// and drops the passes of the rest (T.803 A.1.6), with no warning: a
+/// coefficient of the region comes out whole, and one of the background as
+/// truncating its bits to the planes decoded leaves it. Reversible blocks
+/// go to a tile decoded whole, irreversible ones to the line-based path.
+#[test]
+fn deep_code_blocks_decode_their_most_significant_planes() {
+    for reversible in [true, false] {
+        let mb = if reversible { 8 } else { 9 };
+        for shift in [54u8, 60, 100, 255] {
+            let dropped = (mb + u32::from(shift)).saturating_sub(62);
+            for (sample, region) in [
+                (200, true),
+                (20, true),
+                (128, true),
+                (255, true),
+                (200, false),
+                (20, false),
+                (255, false),
+            ] {
+                let data = roi_sample(sample, shift, region, reversible);
+                let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+                let planes = Decoder::new()
+                    .decode_planes(&cs, &data, &DecodeRequest::new())
+                    .unwrap();
+                let got = match planes.planes()[0].samples() {
+                    Samples::I32(v) => i64::from(v[0]),
+                    Samples::I64(v) => v[0],
+                    other => panic!("{other:?}"),
+                };
+                let at =
+                    format!("reversible {reversible}, shift {shift}, {sample} region {region}");
+                assert_eq!(got, truncated(sample, region, dropped), "{at}");
+                assert!(planes.warnings().is_empty(), "{at}");
+            }
+        }
     }
 }
 
@@ -765,7 +955,7 @@ fn a_warm_decoder_debugs_briefly() {
 
 /// A code-block none of whose passes lie in the layers a decode takes is
 /// not decoded, in a tile decoded whole as in one decoded line by line:
-/// here one of more bit-planes than Tier-1 holds, in packets an extended
+/// here one of more bit-planes than Tier-1 decodes, in packets an extended
 /// codestream kept for every layer.
 #[test]
 fn a_block_with_no_pass_in_the_layers_taken_is_not_decoded() {
@@ -786,7 +976,7 @@ fn a_block_with_no_pass_in_the_layers_taken_is_not_decoded() {
     let mut cs = Codestream::parse(&data, Mode::Lenient).unwrap();
     let mut decoder = Decoder::new();
     let r = decoder.decode_planes(&cs, &data, &DecodeRequest::new());
-    assert!(matches!(r, Err(Error::Unsupported(_))), "{:?}", r.err());
+    assert!(r.is_ok(), "{:?}", r.err());
     cs.extend(&data).unwrap();
     let planes = decoder
         .decode_planes(&cs, &data, &DecodeRequest::new().layers(0))

@@ -134,6 +134,22 @@ decoder that uses every whole packet:
   image, and even an exact coefficient can raise the error while its
   neighbours are missing.
 
+## Compliance classes
+
+ISO/IEC 15444-4 (ITU-T T.803) Annex A bounds what a decoder of each
+compliance class must decode. Where a codestream asks for more than the
+decoder holds, it decodes what those bounds allow, as conforming:
+
+- **Deep code-blocks** (A.1.6). A code-block of more than 62 bit-planes,
+  which only a large region-of-interest shift can give (Mb is at most 37,
+  and the shift at most 255), decodes its 62 most significant planes, in
+  either mode and with no warning: the passes of the planes below them
+  are dropped, and its coefficients are reconstructed at the middle of
+  the interval the planes decoded leave. A.1.6 asks a decoder only for
+  the passes of a code-block's most significant M bit-planes, M being 30
+  in the highest class. A coefficient of the region keeps every bit it
+  has, since its bits lie in the code-block's top Mb planes.
+
 ## Damage
 
 In lenient mode:
@@ -255,6 +271,3 @@ In lenient mode:
   `Error::Unsupported`. A file with no file type box is read as JP2.
 - **Broken JP2 boxes.** A box inside a whole header box that does not fit,
   or a whole file with no codestream box, is `Error::Invalid`.
-- **Deep code-blocks.** A code-block of more than 62 bit-planes, which only
-  a large region-of-interest shift can give, fails the decode with
-  `Error::Unsupported`.

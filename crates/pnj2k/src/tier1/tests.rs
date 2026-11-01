@@ -49,13 +49,14 @@ fn a_block_without_passes_is_zero() {
 
 proptest::proptest! {
     /// Any bytes, under any code-block style, at any size and depth, decode
-    /// without panicking or reading outside the data.
+    /// without panicking or reading outside the data, a block of more
+    /// bit-planes than [`MAX_PLANES`] to the planes it decodes.
     #[test]
     fn any_data_decodes_under_every_style(
         style in 0u8..0x40,
         width in 1u32..70,
         height in 1u32..70,
-        planes in 1u32..=MAX_PLANES,
+        planes in 1u32..=300,
         orient in 0usize..4,
         chunks in proptest::collection::vec(
             (1u32..12, proptest::collection::vec(proptest::num::u8::ANY, 0..40)),
@@ -78,10 +79,12 @@ proptest::proptest! {
         let orient = [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh][orient];
         let mut d = Decoder::default();
         d.decode(&data, &Block { width, height, orient, style, planes, contributions: &contributions });
+        let decoded = planes.min(MAX_PLANES);
+        proptest::prop_assert_eq!(d.dropped_planes(), planes - decoded);
         for y in 0..height as usize {
             for x in 0..width as usize {
                 let (m, _) = d.coefficient(x, y);
-                proptest::prop_assert!(m < 1u64 << (planes + 1));
+                proptest::prop_assert!(m < 1u64 << (decoded + 1));
             }
         }
     }

@@ -226,7 +226,9 @@ definitions.
   `Error::Unsupported`, which names what the data needs. JPIP is out of
   scope.
 - A code-block of more than 62 bit-planes, which only a large
-  region-of-interest shift can give, is refused with `Error::Unsupported`.
+  region-of-interest shift can give, decodes its 62 most significant
+  planes and drops the passes of the rest, as T.803 A.1.6 allows: its
+  highest compliance class asks a decoder for 30.
 - The encoder writes a raw codestream (no JP2 file) from interleaved
   8-bit pixels of 1 to 16 channels and up to 32,768 samples per side, or
   from planar components (`Encoder::encode_components`) of 1 to 38 bits,

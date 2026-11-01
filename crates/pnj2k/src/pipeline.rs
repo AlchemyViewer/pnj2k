@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::codestream::Rect;
 use crate::error::Warnings;
 use crate::limits::grow_exact;
-use crate::tier1::{self, Block, Faults, MAX_PLANES};
+use crate::tier1::{self, Block, Faults};
 use crate::tile::{Band, CodeBlock, Contribution, Orient, Tile};
 use crate::transform::kernels::{self, FIX, K};
 use crate::transform::{reflect, vector};
@@ -300,7 +300,7 @@ impl Ctx<'_> {
             tile: self.tile,
             layers: self.layers,
         };
-        match decode_block(self.t1, self.gather, &input, band, cb, roi, style)? {
+        match decode_block(self.t1, self.gather, &input, band, cb, roi, style) {
             Some(faults) => {
                 self.report(faults)?;
                 Ok(true)
@@ -345,7 +345,9 @@ pub(crate) struct Input<'a> {
 /// region-of-interest shift of `roi` and code-block style `style`, giving
 /// what went wrong in it, or `None` where it is left undecoded: a block
 /// with no pass in the layers the decode takes, or no bit-plane, its
-/// coefficients all zero.
+/// coefficients all zero. A block of more than
+/// [`MAX_PLANES`](tier1::MAX_PLANES) bit-planes decodes that many of its
+/// most significant ones.
 pub(crate) fn decode_block(
     t1: &mut tier1::Decoder,
     gather: &mut Vec<Contribution>,
@@ -354,7 +356,7 @@ pub(crate) fn decode_block(
     cb: &CodeBlock,
     roi: u32,
     style: u8,
-) -> Result<Option<Faults>, Error> {
+) -> Option<Faults> {
     gather.clear();
     let mut passes = 0u32;
     if cb.passes > 0 {
@@ -368,10 +370,7 @@ pub(crate) fn decode_block(
     }
     let planes = band.mb + roi as i32 - i32::from(cb.zero_planes);
     if passes == 0 || planes <= 0 {
-        return Ok(None);
-    }
-    if planes as u32 > MAX_PLANES {
-        return Err(Error::Unsupported("code-blocks of more than 62 bit-planes"));
+        return None;
     }
     let blk = Block {
         width: cb.rect.width(),
@@ -384,7 +383,7 @@ pub(crate) fn decode_block(
     let faults = t1.decode(input.data, &blk);
     #[cfg(test)]
     BLOCKS_DECODED.with(|n| n.set(n.get() + 1));
-    Ok(Some(faults))
+    Some(faults)
 }
 
 /// Coefficient `(x, y)` of the block `t1` last decoded under a
@@ -393,6 +392,10 @@ pub(crate) fn decode_block(
 #[inline]
 pub(crate) fn coefficient(t1: &tier1::Decoder, x: usize, y: usize, roi: u32) -> (u64, bool) {
     let (mut m, neg) = t1.coefficient(x, y);
+    let dropped = t1.dropped_planes();
+    if dropped > 0 {
+        return (undrop(m, dropped, roi), neg);
+    }
     // A coefficient of the region, at least 2^roi, comes back down by the
     // shift (H.1). Its half bit marks the last plane decoded, and where
     // decoding went below plane `roi` it falls below the shift and is
@@ -403,6 +406,35 @@ pub(crate) fn coefficient(t1: &tier1::Decoder, x: usize, y: usize, roi: u32) -> 
         m >>= roi;
     }
     (m, neg)
+}
+
+/// The magnitude `m` of a coefficient of a block that held it `dropped`
+/// bits smaller than it is, its planes below `dropped` not decoded, under
+/// a region-of-interest shift of `roi`, as [`coefficient`] gives it. Its
+/// half bit is that of plane `dropped`, so that brought up it lies at the
+/// middle of the interval the planes decoded leave. A coefficient of the
+/// region comes back down by the shift. One of the background is brought
+/// up by the planes dropped, saturating where a `u64` cannot hold it.
+#[cold]
+fn undrop(m: u64, dropped: u32, roi: u32) -> u64 {
+    // Whether `m << dropped` is at least 2^(roi + 1).
+    let region = roi > 0
+        && match (roi + 1).checked_sub(dropped) {
+            Some(s) => m.checked_shr(s).unwrap_or(0) != 0,
+            None => m != 0,
+        };
+    let (m, up) = match (region, roi.checked_sub(dropped)) {
+        (true, Some(down)) => return m.checked_shr(down).unwrap_or(0),
+        (true, None) => (m, dropped - roi),
+        (false, _) => (m, dropped),
+    };
+    if m == 0 {
+        0
+    } else if up >= 64 || m.leading_zeros() < up {
+        u64::MAX
+    } else {
+        m << up
+    }
 }
 
 /// A code-block's samples, `bw` by `bh` at column `ox` and row `oy` of

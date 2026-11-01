@@ -485,7 +485,6 @@ impl Decoder {
     /// longer prefix of it; [`Error::LimitExceeded`] where the output and
     /// the working memory together pass
     /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes);
-    /// [`Error::Unsupported`] for a code-block of more than 62 bit-planes;
     /// [`Error::Invalid`] for a JP2 component mapping that names a component
     /// or palette column the file does not have; [`Error::Cancelled`]; and
     /// in strict mode [`Error::Strict`].

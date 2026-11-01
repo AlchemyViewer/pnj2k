@@ -163,7 +163,9 @@ Life textures drawn from one viewer's cache:
   2000, JPX files that are not JP2 compatible) are refused with an error
   that names what the data needs. JPIP is out of scope.
 - A code-block of more than 62 bit-planes, which only a large
-  region-of-interest shift can give, is refused.
+  region-of-interest shift can give, decodes its 62 most significant
+  planes and drops the passes of the rest, as T.803 A.1.6 allows: its
+  highest compliance class asks a decoder for 30.
 - The encoder writes only Second Life's upload profile, as a raw
   codestream, from 8-bit samples of 1 to 16 channels and up to 32,768
   samples per side.

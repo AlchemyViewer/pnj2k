@@ -78,7 +78,6 @@ enum Outcome {
     /// Left undecoded: no pass in the layers taken, or no bit-plane.
     Zero,
     Decoded(Faults),
-    Failed(Error),
 }
 
 /// A row of code-blocks a feed holds.
@@ -602,7 +601,6 @@ impl Ahead {
             ctx.cancelled()?;
             match outcome {
                 Outcome::Decoded(faults) => ctx.report(*faults)?,
-                Outcome::Failed(e) => return Err(e.clone()),
                 Outcome::Zero | Outcome::Pending => {}
             }
         }
@@ -707,9 +705,8 @@ impl<T: Lane> Feed<T> {
         let cb = &shared.input.tile.blocks[(band.blocks + job.row * band.bw + job.col) as usize];
         let outcome = match decode_block(t1, gather, &shared.input, &band, cb, self.roi, self.style)
         {
-            Ok(Some(faults)) => Outcome::Decoded(faults),
-            Ok(None) => Outcome::Zero,
-            Err(e) => Outcome::Failed(e),
+            Some(faults) => Outcome::Decoded(faults),
+            None => Outcome::Zero,
         };
         let ycb = u32::from(band.ycb);
         let y0 = ((band.by0 + job.row) << ycb).max(band.rect.y0);
@@ -721,9 +718,7 @@ impl<T: Lane> Feed<T> {
         );
         let mut slot = lock(&self.slots[job.row as usize % SLOTS]);
         debug_assert_eq!(slot.row, job.row);
-        if let Some(ops) = self.ops
-            && !matches!(outcome, Outcome::Failed(_))
-        {
+        if let Some(ops) = self.ops {
             store_block(
                 &mut slot.samples,
                 band.rect.width() as usize,

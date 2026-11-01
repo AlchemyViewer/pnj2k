@@ -19,7 +19,9 @@
 //! takes the value 1.5 x 2^p, held as 3 << p, and each refinement moves it
 //! by a quarter of the interval it narrows. Whichever pass decoding stops
 //! at, every non-zero coefficient lies at the middle of the interval its
-//! decoded bits leave, with no pass to fix it up afterwards.
+//! decoded bits leave, with no pass to fix it up afterwards. A block of
+//! more bit-planes than such a magnitude holds ([`MAX_PLANES`]) decodes the
+//! most significant planes it holds and drops the passes of the rest.
 
 pub(crate) mod fast;
 pub(crate) mod mq;
@@ -261,8 +263,11 @@ fn room<T>(v: &mut Vec<T>, n: usize) {
     }
 }
 
-/// The most bit-planes a code-block may have: a coefficient's magnitude,
-/// held at twice its value with its half bit, stays below 2^63.
+/// The most bit-planes a code-block decodes: a coefficient's magnitude,
+/// held at twice its value with its half bit, stays below 2^63. A block of
+/// more, which only a large region-of-interest shift gives, decodes its 62
+/// most significant planes and drops the passes of the rest, as T.803
+/// A.1.6 allows: it asks a decoder for at most 30.
 pub(crate) const MAX_PLANES: u32 = 62;
 
 /// A code-block decoder, holding its buffers between blocks.
@@ -279,6 +284,8 @@ pub(crate) struct Decoder {
     fast: fast::Fast,
     /// Whether the last block went to the specialised decoder.
     fast_used: bool,
+    /// The bit-planes of the last block below those it decoded.
+    dropped: u32,
     /// The instruction set level the specialised decoder runs at.
     level: fearless_simd::Level,
 }
@@ -347,6 +354,7 @@ impl Decoder {
             height: 0,
             fast: fast::Fast::default(),
             fast_used: false,
+            dropped: 0,
             level,
         }
     }
@@ -372,6 +380,7 @@ impl Decoder {
     pub(crate) fn decode(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
         if Self::fits_fast(blk) {
             self.fast_used = true;
+            self.dropped = 0;
             return self.decode_fast(data, blk);
         }
         self.decode_generic(data, blk)
@@ -381,6 +390,13 @@ impl Decoder {
     /// [`fast_row`](Self::fast_row) gives.
     pub(crate) fn fast_used(&self) -> bool {
         self.fast_used
+    }
+
+    /// The bit-planes of the last block below the [`MAX_PLANES`] it
+    /// decoded, whose passes were dropped: its coefficients' magnitudes
+    /// are held that many bits smaller than they are.
+    pub(crate) fn dropped_planes(&self) -> u32 {
+        self.dropped
     }
 
     /// Row `y` of the last block, where it went to the specialised decoder.
@@ -429,9 +445,12 @@ impl Decoder {
         faults
     }
 
-    /// The generic decoder: every style, size and depth.
+    /// The generic decoder: every style and size, and any depth, of which
+    /// it decodes the [`MAX_PLANES`] most significant planes.
     pub(crate) fn decode_generic(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
         self.fast_used = false;
+        let planes = blk.planes.min(MAX_PLANES);
+        self.dropped = blk.planes - planes;
         let (w, h) = (blk.width as usize, blk.height as usize);
         self.width = w;
         self.height = h;
@@ -445,10 +464,12 @@ impl Decoder {
         if blk.planes == 0 || total == 0 || w == 0 || h == 0 {
             return faults;
         }
-        let max_passes = 3 * blk.planes - 2;
-        if total > max_passes {
+        if total > 3 * blk.planes - 2 {
             faults.too_many_passes = true;
         }
+        // The passes of the planes decoded; those of the planes past them
+        // are dropped.
+        let max_passes = 3 * planes - 2;
         let orient = match blk.orient {
             Orient::Ll | Orient::Lh => 0,
             Orient::Hl => 1,
@@ -481,7 +502,7 @@ impl Decoder {
                 if k >= max_passes {
                     break 'segments;
                 }
-                let plane = blk.planes - 1 - k.div_ceil(3);
+                let plane = planes - 1 - k.div_ceil(3);
                 match (pass_kind(k), &mut coder, raw(k)) {
                     (Pass::Significance, Coder::Mq(mq), false) => {
                         self.significance(plane, orient, vcausal, mq, &mut cx)
