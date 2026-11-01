@@ -1,7 +1,9 @@
 use super::*;
+use crate::codestream::block_style;
 use crate::tier1::mq::encoder::MqEncoder;
 use crate::tier1::mq::{self, Context};
 use crate::tier1::{Block as GenericBlock, Decoder, holds_marker};
+use crate::tier2::segment_end;
 use crate::tile::Contribution;
 use proptest::prelude::*;
 
@@ -224,5 +226,118 @@ proptest! {
             prop_assert_eq!(got, want);
             prop_assert_eq!(fc[k], packed(rc[k]));
         }
+    }
+}
+
+/// The contributions of `passes` passes of a block coded with selective
+/// arithmetic coding bypass, a codeword segment at a time as Tier-2 splits
+/// them ([`segment_end`]), each segment's bytes taken from `segments` in
+/// turn, and those `split` names given in two contributions, as two layers
+/// give a segment; with the data they lie in.
+fn bypass_block(passes: u32, segments: &[Vec<u8>], split: &[bool]) -> (Vec<Contribution>, Vec<u8>) {
+    let mut data = Vec::new();
+    let mut contributions = Vec::new();
+    let mut k = 0;
+    for (i, bytes) in segments.iter().enumerate() {
+        if k >= passes {
+            break;
+        }
+        let n = (segment_end(block_style::BYPASS, k) - k).min(passes - k);
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        let len = bytes.len();
+        let mut piece = |start: usize, len: usize, passes: u32, new_segment: bool| {
+            contributions.push(Contribution {
+                start,
+                len: len as u32,
+                passes: passes as u16,
+                new_segment,
+                ..Contribution::default()
+            })
+        };
+        if split.get(i) == Some(&true) && n >= 2 {
+            piece(start, len / 2, n / 2, true);
+            piece(start + len / 2, len - len / 2, n - n / 2, false);
+        } else {
+            piece(start, len, n, true);
+        }
+        k += n;
+    }
+    (contributions, data)
+}
+
+/// A bypass block decodes in the specialised decoder to what the generic
+/// decoder gives: coefficients and faults.
+fn check_bypass(
+    width: u32,
+    height: u32,
+    planes: u32,
+    orient: usize,
+    style: u8,
+    contributions: &[Contribution],
+    data: &[u8],
+) -> Result<(), TestCaseError> {
+    let orient = [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh][orient];
+    let blk = GenericBlock {
+        width,
+        height,
+        orient,
+        style,
+        planes,
+        contributions,
+    };
+    let mut generic = Decoder::default();
+    let want = generic.decode_generic(data, &blk);
+    let mut fast = Decoder::default();
+    prop_assert!(Decoder::fits_fast(&blk));
+    let got = fast.decode(data, &blk);
+    prop_assert!(fast.fast_used());
+    prop_assert_eq!(got, want);
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let (m, neg) = generic.coefficient(x, y);
+            prop_assert_eq!(fast.coefficient(x, y), (m, neg && m != 0), "({}, {})", x, y);
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    /// Blocks coded with selective arithmetic coding bypass, alone or with
+    /// predictable termination, decode to what the generic decoder gives,
+    /// whatever the bytes of each segment, the size, depth, orientation and
+    /// pass count, and however layers split the segments.
+    #[test]
+    fn bypass_blocks_match_the_generic_decoder(
+        width in 1u32..=64,
+        height in 1u32..=64,
+        planes in 1u32..=MAX_PLANES,
+        orient in 0usize..4,
+        erterm in any::<bool>(),
+        passes in 0u32..90,
+        segments in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..120), 1..30),
+        split in proptest::collection::vec(any::<bool>(), 30),
+    ) {
+        let (contributions, data) = bypass_block(passes, &segments, &split);
+        let style = block_style::BYPASS | if erterm { block_style::ERTERM } else { 0 };
+        check_bypass(width, height, planes, orient, style, &contributions, &data)?;
+    }
+
+    /// And on segments thick with 0xFF, where raw segments stuff a bit after
+    /// each and a marker ends one early.
+    #[test]
+    fn bypass_blocks_thick_with_ff_match_the_generic_decoder(
+        width in 1u32..=64,
+        height in 1u32..=64,
+        planes in 10u32..=MAX_PLANES,
+        orient in 0usize..4,
+        passes in 10u32..90,
+        segments in proptest::collection::vec(
+            proptest::collection::vec(prop_oneof![2 => Just(0xFFu8), 1 => 0x80u8..=0x90, 2 => any::<u8>()], 0..60),
+            1..30,
+        ),
+    ) {
+        let (contributions, data) = bypass_block(passes, &segments, &[]);
+        check_bypass(width, height, planes, orient, block_style::BYPASS, &contributions, &data)?;
     }
 }

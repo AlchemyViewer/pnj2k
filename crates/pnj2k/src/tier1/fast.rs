@@ -1,7 +1,7 @@
 //! The code-block decoder for the common case: no code-block style flags
-//! but predictable termination, at most 64x64 samples and at most
-//! [`MAX_PLANES`] bit-planes, in one codeword segment. It decodes exactly
-//! what the generic decoder does, faster.
+//! but predictable termination and selective arithmetic coding bypass, at
+//! most 64x64 samples and at most [`MAX_PLANES`] bit-planes. It decodes
+//! exactly what the generic decoder does, faster.
 //!
 //! - **One context word per column of a stripe.** Each word holds the
 //!   significance of the column's 3x6 neighbourhood (the row above the
@@ -37,6 +37,12 @@
 //!   compiled for each instruction set level and run at the decoder's,
 //!   which gives them the vectors that find columns with work and, at AVX2
 //!   and above, `lzcnt` and BMI2's shifts.
+//! - **Bypass in passes of its own.** Under selective arithmetic coding
+//!   bypass (D.6) the significance propagation and refinement passes from
+//!   the tenth on are raw bits, each such pair a codeword segment of its
+//!   own and each cleanup another, on which the MQ decoder starts again.
+//!   Their raw twins find columns with work as the others do and read a bit
+//!   where those decide one, the sign with no context.
 //!
 //! Magnitudes are held at twice their value with the half bit of the last
 //! plane decoded, as the generic decoder holds them, the sign in the top
@@ -45,7 +51,8 @@
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, dispatch, mask32x16, u32x16};
 
-use super::{CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING};
+use super::mq::Raw;
+use super::{CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING, holds_marker};
 use crate::tile::Orient;
 
 /// The most bit-planes this decoder takes: a magnitude at twice its value,
@@ -325,17 +332,27 @@ impl<'a> Mq<'a> {
     }
 }
 
-/// One code-block for [`Fast::decode`]: `passes` coding passes of a block of
-/// `width` by `height` samples and `planes` bit-planes, from `data`, one
-/// codeword segment ending with 0xFF 0xFF.
+/// A codeword segment of a [`Job`]: its bytes, which `data[start..end]`
+/// holds with 0xFF 0xFF after them, and the coding passes they hold.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Segment {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) passes: u32,
+}
+
+/// One code-block for [`Fast::decode`]: a block of `width` by `height`
+/// samples and `planes` bit-planes, its codeword segments in `data`.
 #[derive(Clone, Copy)]
 pub(crate) struct Job<'d> {
     pub(crate) data: &'d [u8],
+    pub(crate) segments: &'d [Segment],
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) orient: Orient,
     pub(crate) planes: u32,
-    pub(crate) passes: u32,
+    /// Whether the block takes selective arithmetic coding bypass.
+    pub(crate) bypass: bool,
 }
 
 /// A code-block decoder for the common case, holding its buffers between
@@ -359,12 +376,16 @@ impl Fast {
     pub(crate) fn decode(&mut self, level: Level, job: &Job<'_>) -> Faults {
         let &Job {
             data,
+            segments,
             width,
             height,
             orient,
             planes,
-            passes,
+            bypass,
         } = job;
+        let passes = segments
+            .iter()
+            .fold(0u32, |n, seg| n.saturating_add(seg.passes));
         debug_assert!(width <= MAX_SIDE && height <= MAX_SIDE && planes <= MAX_PLANES);
         let (w, h) = (width as usize, height as usize);
         if self.mags.len() < w * h {
@@ -381,7 +402,6 @@ impl Fast {
         if passes > max_passes {
             faults.too_many_passes = true;
         }
-        let passes = passes.min(max_passes);
         let stripes = h.div_ceil(4);
         let stride = w + 2;
         self.words.clear();
@@ -413,7 +433,13 @@ impl Fast {
             zc,
             mag: 0,
         };
-        dispatch!(level, simd => b.passes(simd, data, planes, passes));
+        let begun =
+            dispatch!(level, simd => b.passes(simd, data, segments, planes, max_passes, bypass));
+        // As the generic decoder does, each segment begun is searched for a
+        // marker.
+        faults.marker = segments[..begun]
+            .iter()
+            .any(|seg| holds_marker(&data[seg.start..seg.end - 2]));
         faults
     }
 
@@ -491,13 +517,82 @@ struct Block<'b> {
 }
 
 impl Block<'_> {
-    /// Decodes `passes` passes from `data`, the first at plane `planes - 1`.
+    /// Decodes the passes of `segments` in `data`, the first at plane
+    /// `planes - 1`, giving how many segments it began. As the generic
+    /// decoder does, it stops at pass `limit`, and at a pass its segment's
+    /// coder does not code, a segment's first pass saying whether it is raw.
     #[inline(always)]
-    fn passes<S: Simd>(&mut self, simd: S, data: &[u8], planes: u32, passes: u32) {
-        let (mut mq, mut d) = Mq::new(data);
+    fn passes<S: Simd>(
+        &mut self,
+        simd: S,
+        data: &[u8],
+        segments: &[Segment],
+        planes: u32,
+        limit: u32,
+        bypass: bool,
+    ) -> usize {
+        let raw = |k: u32| bypass && k >= 10 && !k.is_multiple_of(3);
         let mut cx = INITIAL;
-        for k in 0..passes {
-            self.pass(simd, k, planes, &mut mq, &mut d, &mut cx);
+        let mut k = 0u32;
+        for (n, seg) in segments.iter().enumerate() {
+            let bytes = &data[seg.start..seg.end];
+            let end = k.saturating_add(seg.passes);
+            if raw(k) {
+                let mut bits = Raw::new(bytes);
+                while k < end {
+                    if k >= limit || !raw(k) {
+                        return n + 1;
+                    }
+                    self.raw_pass(simd, k, planes, &mut bits);
+                    k += 1;
+                }
+            } else {
+                let (mut mq, mut d) = Mq::new(bytes);
+                while k < end {
+                    if k >= limit || raw(k) {
+                        return n + 1;
+                    }
+                    self.pass(simd, k, planes, &mut mq, &mut d, &mut cx);
+                    k += 1;
+                }
+            }
+        }
+        segments.len()
+    }
+
+    /// Decodes pass `k` of a block of `planes` bit-planes, a significance
+    /// propagation or refinement pass of raw bits.
+    #[inline(always)]
+    fn raw_pass<S: Simd>(&mut self, simd: S, k: u32, planes: u32, bits: &mut Raw<'_>) {
+        let (kind, plane) = pass(k, planes);
+        let all = u64::MAX >> (64 - self.w);
+        match kind {
+            Kind::Significance => {
+                self.mag = 3 << plane;
+                for s in 0..self.stripes {
+                    let row = (s + 1) * self.stride + 1;
+                    let mut rest = self.columns(simd, row, propagates) & all;
+                    while rest != 0 {
+                        let x = rest.trailing_zeros() as usize;
+                        rest &= rest - 1;
+                        let changed = self.significance_raw(bits, s, row + x, x);
+                        rest |= u64::from(changed) << x << 1 & all;
+                    }
+                }
+            }
+            Kind::Refinement => {
+                for s in 0..self.stripes {
+                    let row = (s + 1) * self.stride + 1;
+                    let mut rest = self.columns(simd, row, refines) & all;
+                    while rest != 0 {
+                        let x = rest.trailing_zeros() as usize;
+                        rest &= rest - 1;
+                        self.refinement_raw(bits, plane, s, row + x, x);
+                    }
+                }
+            }
+            // A cleanup pass is always arithmetic coded.
+            Kind::Cleanup => debug_assert!(false, "pass {k} is a cleanup"),
         }
     }
 
@@ -710,6 +805,73 @@ impl Block<'_> {
             let m = m + R as usize * self.w;
             self.zero_code::<R>(mq, d, cx, f, i, m);
             *f |= visited(R);
+        }
+    }
+
+    /// Significance propagation of raw bits in the column at word `i`, column
+    /// `x` of stripe `s`, giving whether a sample became significant.
+    #[inline(always)]
+    fn significance_raw(&mut self, bits: &mut Raw<'_>, s: usize, i: usize, x: usize) -> bool {
+        let was = self.words[i];
+        let mut f = was;
+        let m = 4 * s * self.w + x;
+        self.significance_raw_row::<0>(bits, &mut f, i, m);
+        self.significance_raw_row::<1>(bits, &mut f, i, m);
+        self.significance_raw_row::<2>(bits, &mut f, i, m);
+        self.significance_raw_row::<3>(bits, &mut f, i, m);
+        self.words[i] = f;
+        (f ^ was) & SIG_ANY != 0
+    }
+
+    /// Significance propagation of raw bits in row `R`, the column's top
+    /// sample being `m`: a bit for whether it becomes significant, and one
+    /// for its sign where it does.
+    #[inline(always)]
+    fn significance_raw_row<const R: u32>(
+        &mut self,
+        bits: &mut Raw<'_>,
+        f: &mut u32,
+        i: usize,
+        m: usize,
+    ) {
+        if *f & (sig(R) | visited(R)) == 0 && *f >> (3 * R) & NEIGHBOURS != 0 {
+            if bits.bit() != 0 {
+                let neg = bits.bit();
+                self.mags[m + R as usize * self.w] = self.mag | neg << 31;
+                self.set_significant::<R>(f, i, neg);
+            }
+            *f |= visited(R);
+        }
+    }
+
+    /// Magnitude refinement of raw bits in the column at word `i`, column `x`
+    /// of stripe `s`, in plane `plane`.
+    #[inline(always)]
+    fn refinement_raw(&mut self, bits: &mut Raw<'_>, plane: u32, s: usize, i: usize, x: usize) {
+        let mut f = self.words[i];
+        let m = 4 * s * self.w + x;
+        self.refinement_raw_row::<0>(bits, plane, &mut f, m);
+        self.refinement_raw_row::<1>(bits, plane, &mut f, m);
+        self.refinement_raw_row::<2>(bits, plane, &mut f, m);
+        self.refinement_raw_row::<3>(bits, plane, &mut f, m);
+        self.words[i] = f;
+    }
+
+    /// Magnitude refinement of a raw bit in row `R`, the column's top sample
+    /// being `m`.
+    #[inline(always)]
+    fn refinement_raw_row<const R: u32>(
+        &mut self,
+        bits: &mut Raw<'_>,
+        plane: u32,
+        f: &mut u32,
+        m: usize,
+    ) {
+        if *f & (sig(R) | visited(R)) == sig(R) {
+            let bit = bits.bit();
+            let m = m + R as usize * self.w;
+            self.mags[m] = self.mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
+            *f |= refined(R);
         }
     }
 

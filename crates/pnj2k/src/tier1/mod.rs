@@ -8,10 +8,11 @@
 //! pass, vertically causal contexts, predictable termination (which needs
 //! nothing of a decoder) and segmentation symbols.
 //!
-//! Blocks with no style flags (or only predictable termination), at most
-//! 64x64 samples and 29 bit-planes, in one codeword segment, go to a
-//! decoder specialised for them ([`fast`]); the rest to the generic one
-//! here, which is also the specialised one's reference in tests.
+//! Blocks with no style flags but predictable termination and selective
+//! arithmetic coding bypass, at most 64x64 samples and 29 bit-planes, go to
+//! a decoder specialised for them ([`fast`]), those without bypass in one
+//! codeword segment; the rest go to the generic one here, which is also
+//! the specialised one's reference in tests.
 //!
 //! A coefficient's magnitude is held at twice its value, with the half bit
 //! of the last plane decoded set: one that becomes significant at plane `p`
@@ -185,6 +186,8 @@ pub(crate) struct Decoder {
     flags: Vec<u32>,
     mags: Vec<u64>,
     buf: Vec<u8>,
+    /// The codeword segments of a block for the specialised decoder.
+    segments: Vec<fast::Segment>,
     stride: usize,
     width: usize,
     height: usize,
@@ -253,6 +256,7 @@ impl Decoder {
             flags: Vec::new(),
             mags: Vec::new(),
             buf: Vec::new(),
+            segments: Vec::new(),
             stride: 0,
             width: 0,
             height: 0,
@@ -284,38 +288,50 @@ impl Decoder {
     }
 
     /// Whether a block goes to the specialised decoder: one with no style
-    /// flags but predictable termination, which needs nothing of a decoder.
+    /// flags but predictable termination, which needs nothing of a decoder,
+    /// and selective arithmetic coding bypass, and without bypass in one
+    /// codeword segment.
     pub(crate) fn fits_fast(blk: &Block<'_>) -> bool {
-        blk.style & !block_style::ERTERM == 0
+        let style = blk.style & !block_style::ERTERM;
+        (style == block_style::BYPASS
+            || style == 0 && blk.contributions.iter().skip(1).all(|c| !c.new_segment))
             && blk.width <= fast::MAX_SIDE
             && blk.height <= fast::MAX_SIDE
             && blk.planes <= fast::MAX_PLANES
-            && blk.contributions.iter().skip(1).all(|c| !c.new_segment)
     }
 
     fn decode_fast(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
         let mut buf = std::mem::take(&mut self.buf);
+        let mut segments = std::mem::take(&mut self.segments);
         buf.clear();
-        let mut passes = 0u32;
-        for c in blk.contributions {
-            buf.extend_from_slice(&data[c.range()]);
-            passes = passes.saturating_add(u32::from(c.passes));
+        segments.clear();
+        // Each segment's bytes, then 0xFF 0xFF, which ends its codeword.
+        for seg in self::segments(blk.contributions) {
+            let start = buf.len();
+            let mut passes = 0u32;
+            for c in seg {
+                buf.extend_from_slice(&data[c.range()]);
+                passes = passes.saturating_add(u32::from(c.passes));
+            }
+            buf.extend_from_slice(&[0xFF, 0xFF]);
+            segments.push(fast::Segment {
+                start,
+                end: buf.len(),
+                passes,
+            });
         }
-        // Like the generic decoder, skip the marker search for a block with
-        // no passes or planes.
-        let marker = passes > 0 && blk.planes > 0 && holds_marker(&buf);
-        buf.extend_from_slice(&[0xFF, 0xFF]);
         let job = fast::Job {
             data: &buf,
+            segments: &segments,
             width: blk.width,
             height: blk.height,
             orient: blk.orient,
             planes: blk.planes,
-            passes,
+            bypass: blk.style & block_style::BYPASS != 0,
         };
-        let mut faults = self.fast.decode(self.level, &job);
-        faults.marker = marker;
+        let faults = self.fast.decode(self.level, &job);
         self.buf = buf;
+        self.segments = segments;
         faults
     }
 

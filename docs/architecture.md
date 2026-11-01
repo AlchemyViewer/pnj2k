@@ -107,9 +107,9 @@ are dequantised by one definition, whichever decoder ran.
   bit-planes. It is the reference the specialised decoder is tested
   against.
 - **The specialised decoder** (`tier1/fast.rs`) takes blocks with no style
-  flags but predictable termination, of at most 64x64 samples and 29
-  bit-planes, in one codeword segment: every block in the Second Life
-  corpus. It keeps one context word per column of a stripe, holding the
+  flags but predictable termination and selective arithmetic coding
+  bypass, of at most 64x64 samples and 29 bit-planes, those without bypass
+  in one codeword segment: every block in the Second Life corpus. It keeps one context word per column of a stripe, holding the
   significance of the column's 3x6 neighbourhood, its signs, and each
   row's refinement and visit bits, so zero coding is one table lookup with
   nine of those bits. Padding columns and stripes, and rows outside the
@@ -122,7 +122,10 @@ are dequantised by one definition, whichever decoder ran.
   without a branch on it or on renormalisation. The passes are compiled
   once for each instruction set level and run at the decoder's (below),
   which gives them the vectors that find columns with work and, at AVX2
-  and above, `lzcnt` and BMI2's shifts.
+  and above, `lzcnt` and BMI2's shifts. Under bypass it takes the block's
+  codeword segments, the MQ decoder starting again on each arithmetic one,
+  and raw twins of the significance propagation and refinement passes
+  read a bit where those decide one.
 
 ## Inverse transform
 
