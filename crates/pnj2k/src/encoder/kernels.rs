@@ -19,8 +19,9 @@ pub(crate) const DELTA: f32 = 0.443_506_87;
 pub(crate) const K: f64 = 1.230_174_104_914_001;
 
 /// The forward irreversible colour transform's factors (T.800 G.3), at
-/// the precision of the BT.601 matrix its four-digit values round, so that
-/// grey has no chroma and the decoder's inverse undoes it exactly.
+/// the precision of the BT.601 matrix the five-decimal values of T.800
+/// G.3.1 round, so that grey has no chroma and the decoder's inverse undoes
+/// it to `f32` precision.
 pub(crate) const ICT: [[f32; 3]; 3] = [
     [0.299, 0.587, 0.114],
     [-0.168_736, -0.331_264, 0.5],
@@ -69,7 +70,7 @@ pub(crate) fn split<T: Copy>(line: &[T], lo: &mut [T], hi: &mut [T]) {
 }
 
 // The input stage: interleaved 8-bit pixels to one row of each component,
-// level shifted (T.800 G.1.2).
+// level shifted (T.800 G.1.1).
 
 /// 8-bit samples of `channels` interleaved channels, channel `c`, to `f32`.
 pub(crate) fn f32_from_u8(out: &mut [f32], px: &[u8], channels: usize, c: usize) {

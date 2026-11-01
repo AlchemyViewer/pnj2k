@@ -3,9 +3,9 @@
 //! code each code-block's first layer and zero bit-planes.
 //!
 //! The rate allocation writes a layer's packets many times over while it
-//! searches for the layer's threshold, so the state packets change (the
-//! trees, each code-block's length indicator) is a value the search copies
-//! and throws away.
+//! searches for the layer's threshold, so the state that packets change
+//! (the trees, each code-block's length indicator) is a value the search
+//! copies and throws away.
 
 /// A tag tree value no layer reaches: a code-block not yet included.
 pub(crate) const UNKNOWN: u32 = u32::MAX / 2;

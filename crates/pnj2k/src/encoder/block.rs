@@ -52,7 +52,8 @@ pub(crate) struct Job<'a> {
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) orient: Orient,
-    /// Bit-planes to code: the highest set bit of any magnitude, plus one.
+    /// Bit-planes to code: the highest set bit of any magnitude above its
+    /// fraction bits, plus one.
     pub(crate) planes: u32,
     /// Coding passes to code, at most `3 * planes - 2`.
     pub(crate) passes: u32,
@@ -60,7 +61,7 @@ pub(crate) struct Job<'a> {
     /// Fraction bits below plane 0 in each magnitude.
     pub(crate) frac: u32,
     /// Where coding may stop: after a bit-plane whose passes remove less
-    /// weighted squared error a byte than this, the planes below it, which
+    /// weighted squared error per byte than this, the planes below it, which
     /// remove less still, are not coded. A plane that removes none says
     /// nothing of those below it: refinement can add error to coefficients
     /// that sat at the middle of their interval, and the planes after it
@@ -77,7 +78,7 @@ pub(crate) struct Coder {
 }
 
 impl Coder {
-    /// Codes `job` onto the end of `out`, one [`PassOut`] a pass onto
+    /// Codes `job` onto the end of `out`, one [`PassOut`] per pass onto
     /// `passes`, at instruction set level `level`.
     pub(crate) fn code(
         &mut self,

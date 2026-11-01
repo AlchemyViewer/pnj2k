@@ -1,7 +1,7 @@
 //! The encoder: an image to a codestream in Second Life's upload profile
 //! (T.800 Annexes A to G run forwards).
 //!
-//! An encode level shifts the samples and applies the colour transform,
+//! An encode applies the DC level shift and the colour transform,
 //! transforms each component with the wavelet, quantises each code-block's
 //! coefficients and codes them, and then decides which coding passes each
 //! quality layer takes: a threshold on the slope of each code-block's
@@ -126,7 +126,8 @@ pub struct Report {
     /// Each layer's size target, cumulative from the codestream's start;
     /// `None` for an unbounded last layer.
     pub targets: Vec<Option<u64>>,
-    /// The bytes up to the end of each layer's packets.
+    /// The bytes up to the end of each layer's packets; the last also counts
+    /// EOC, so it is the codestream's length.
     pub ends: Vec<u64>,
     /// Each layer's slope threshold.
     pub thresholds: Vec<u16>,
@@ -158,7 +159,7 @@ pub struct Encoder {
     forward: Forward,
     coder: Coder,
     prepared: prepare::Prepared,
-    /// One plane a component: `f32` for the 9/7, 16-bit for the 5/3.
+    /// One plane per component: `f32` for the 9/7, 16-bit for the 5/3.
     planes_f: Vec<Vec<f32>>,
     planes_i: Vec<Vec<i16>>,
     coded: Coded,
@@ -388,7 +389,7 @@ impl Encoder {
         Ok(())
     }
 
-    /// Level shifts the prepared samples into one plane a component, the
+    /// Level shifts the prepared samples into one plane per component, the
     /// first three through the colour transform where `mct`.
     fn fill_planes(&mut self, img: &prepare::Prepared, mct: bool, irreversible: bool) {
         let (w, h) = (img.width as usize, img.height as usize);
@@ -515,7 +516,7 @@ impl Encoder {
     /// Quantises and codes every code-block of an image `w` by `h`, keeping
     /// each one's codeword and the points of its hull.
     ///
-    /// Passes that no layer could take are not coded. The coarse
+    /// Passes no layer is expected to take are not coded. The coarse
     /// resolutions of every component go first, so that by the finest,
     /// which hold most of the samples and most of the passes, the hulls of
     /// the rest bound the last layer's threshold from below: the threshold
@@ -682,7 +683,7 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
     }
     if image.width > MAX_SIDE || image.height > MAX_SIDE {
         return Err(Error::InvalidRequest(
-            "an image more than 32768 samples a side",
+            "an image more than 32768 samples per side",
         ));
     }
     if image.channels == 0 || image.channels > 16 {
@@ -708,7 +709,9 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
 /// Resizes `image` to `width` by `height`, as an encode asked to resize it
 /// does: colour averaged in linear light, normal maps' vectors
 /// renormalised, data averaged as it is. Shrinking averages the pixels each
-/// new pixel covers; growing interpolates linearly. Gives packed rows of the
+/// new pixel covers; growing interpolates linearly. Colour is averaged
+/// without weighting by alpha, so the colour under transparent pixels
+/// bleeds into the visible pixels beside them. Gives packed rows of the
 /// image's channels.
 ///
 /// ```
@@ -723,7 +726,7 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
 /// # Errors
 ///
 /// [`Error::InvalidRequest`] for an image `Encoder::encode` refuses, or a
-/// size of no samples or more than 32,768 a side.
+/// size of no samples or more than 32,768 per side.
 pub fn resize(
     image: &ImageRef<'_>,
     width: u32,
@@ -821,8 +824,12 @@ fn colour_weight(mct: bool, irreversible: bool, c: usize) -> f64 {
 /// The visual weight of a band of component `c`, an error weight: for
 /// [`Weighting::Distance`], Annex J's contrast sensitivity weight squared,
 /// from Table J.25 for the colour transform's components and from Table
-/// J.24 for a grey image's. Alpha is never weighted: a cut-out's edge is
-/// seen at every distance.
+/// J.24 for a grey image's; for [`Weighting::Chroma`], [`CHROMA_WEIGHTS`]
+/// for the chroma components and 1 for luminance; and, in place of either,
+/// the chroma weights `EncodeParams::chroma_weights` gives, where it gives
+/// them. Data, normal maps, lossless encodes and LL bands are weighted 1,
+/// and so is alpha, which is never weighted: a cut-out's edge is seen at
+/// every distance.
 fn visual_weight(params: &EncodeParams, mct: bool, c: usize, level: u8, orient: Orient) -> f64 {
     // Alpha follows the colour transform's three components, or grey.
     let alpha = if mct { c >= 3 } else { c >= 1 };

@@ -14,8 +14,8 @@ pub(crate) struct Prepared {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) channels: u8,
-    /// The channels and size of the image as handed in, which the layers'
-    /// sizes are a share of.
+    /// The channels of the image as handed in, and its size as coded,
+    /// which the layers' sizes are a share of.
     pub(crate) raw_channels: u8,
     pub(crate) raw_width: u32,
     pub(crate) raw_height: u32,

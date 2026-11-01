@@ -216,7 +216,7 @@ pub(crate) const COLOUR: [Table; 3] = [
 
 impl Table {
     /// The weight of the band `orient` at decomposition level `level` (1
-    /// the finest) for texels seen at `ppd` to a degree, a viewing distance
+    /// the finest) for texels seen at `ppd` per degree, a viewing distance
     /// of `ppd` × 180 / π samples: interpolated between the table's
     /// distances in log distance, and held at its nearest and farthest. LL,
     /// and a level past the table's five, weigh 1.
@@ -269,7 +269,7 @@ mod tests {
         }
     }
 
-    /// Texels a degree at a viewing distance of `samples`.
+    /// Texels per degree at a viewing distance of `samples`.
     fn ppd(samples: f64) -> f64 {
         samples * std::f64::consts::PI / 180.0
     }

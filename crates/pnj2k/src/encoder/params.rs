@@ -23,7 +23,8 @@ pub enum Content {
 
 /// How the squared error of each subband and component is weighted when
 /// the encoder decides which passes each layer takes. The default is
-/// [`NEAR`](Self::NEAR).
+/// [`NEAR`](Self::NEAR). Lossy colour content only: data, normal maps and
+/// lossless encodes are unweighted; alpha is never weighted.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Weighting {
@@ -35,9 +36,9 @@ pub enum Weighting {
     Chroma,
     /// Luminance and chroma both weighted by the contrast sensitivity
     /// weights T.800 recommends (Annex J.11.4) for texels seen at this many
-    /// to a degree of view. Its tables are for viewing distances of 1000,
-    /// 1700 and 3000 samples in colour, about 17, 30 and 52 texels a degree
-    /// (1000, 2000 and 4000 in grey); between them the weights are
+    /// per degree of view. Its tables are for viewing distances of 1000,
+    /// 1700 and 3000 samples in colour, about 17, 30 and 52 texels per
+    /// degree (1000, 2000 and 4000 in grey); between them the weights are
     /// interpolated, and nearer or farther they are the nearest or farthest
     /// table's.
     Distance(f32),
@@ -59,10 +60,13 @@ impl Default for Weighting {
 
 /// An encode's parameters. [`second_life`](Self::second_life) gives the
 /// profile every Second Life viewer streams: one tile, LRCP, 64x64
-/// code-blocks, 5 decomposition levels at every size, the irreversible
-/// colour transform (the reversible one when lossless), and quality layers
-/// of 600 and 2000 bytes, then four times larger up to an eighth of the raw
-/// image, with an unbounded last layer when lossless.
+/// code-blocks, 5 decomposition levels at every size, the colour transform
+/// for colour content (the irreversible one, or the reversible one when
+/// lossless), and quality layers of 600 and 2000 bytes, then four times
+/// larger up to an eighth of the raw image, with an unbounded last layer
+/// when lossless. Where the eighth is under 2000 bytes the lossy layers are
+/// 600 bytes and the eighth, and where it is under 600 the only lossy layer
+/// is 600 bytes.
 ///
 /// ```
 /// let params = pnj2k::EncodeParams::second_life()
@@ -114,8 +118,9 @@ impl EncodeParams {
         }
     }
 
-    /// Lossless: the 5/3 wavelet and the reversible colour transform, with
-    /// an unbounded last layer that holds every pass.
+    /// Lossless: the 5/3 wavelet and, for colour, the RCT (normal maps: the
+    /// smaller of the RCT on and off), with an unbounded last layer that
+    /// holds every pass; the quality cap does not apply.
     pub fn reversible(mut self, reversible: bool) -> Self {
         self.reversible = reversible;
         self
@@ -192,11 +197,14 @@ impl EncodeParams {
         self
     }
 
-    /// The mean squared error per sample, in 8-bit code values, past which
-    /// the encoder adds no more passes however large the last layer may
-    /// be, or `None` to fill every layer to its size. The error is the
-    /// image's own, whatever the [`Weighting`]. The default sits where
-    /// differences stop being visible.
+    /// The mean squared error per sample, in 8-bit code values, at which
+    /// the encoder stops adding passes however large the last layer may
+    /// be, estimated from each pass's rate-distortion slope (measured
+    /// errors land within about a factor of two of it); or `None` to fill
+    /// every layer to its size. The error is the image's own, whatever the
+    /// [`Weighting`]. The default sits where differences stop being
+    /// visible. It must be finite and not negative, and is ignored when
+    /// lossless.
     pub fn quality_cap(mut self, mse: Option<f64>) -> Self {
         self.quality_cap = mse;
         self
@@ -279,7 +287,7 @@ impl EncodeParams {
 }
 
 /// The default quality cap: a mean squared error of half a code value
-/// squared, about 51 dB.
+/// squared, aiming at about 51 dB (49 to 52 dB measured).
 pub(crate) const DEFAULT_QUALITY_CAP: f64 = 0.5;
 
 /// An image to encode: rows of interleaved 8-bit samples, `stride` bytes

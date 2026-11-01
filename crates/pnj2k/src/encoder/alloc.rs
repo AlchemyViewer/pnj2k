@@ -170,7 +170,7 @@ impl Allocator {
     }
 
     /// The threshold for layer `l` whose packets take the most bytes no
-    /// more than `room`, no higher than `prev`.
+    /// more than `room`, to within [`TOLERANCE`], no higher than `prev`.
     fn search(&mut self, coded: &Coded, l: u16, prev: u16, room: i64) -> u16 {
         let size = |s: &mut Self, t: u16| s.layer(coded, l, t, false) as i64;
         // With no new passes the layer is its empty packets: where even they
@@ -442,9 +442,9 @@ fn packet_count(coded: &Coded, layers: u16) -> usize {
 }
 
 /// The threshold below which passes add nothing visible: the slope, in
-/// squared error a byte, at which a coder spends its bytes when its mean
+/// squared error per byte, at which a coder spends its bytes when its mean
 /// squared error per sample is `mse` (16 ln 2 times the error, from the
-/// high-rate slope of 6 dB a bit).
+/// high-rate slope of 6 dB per bit).
 pub(crate) fn visually_lossless(mse: f64) -> u16 {
     log_slope(16.0 * std::f64::consts::LN_2 * mse)
 }

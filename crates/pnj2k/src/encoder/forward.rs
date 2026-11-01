@@ -4,12 +4,12 @@
 //! subbands in its four corners.
 //!
 //! Lines are lifted as two halves, their even and odd samples, as the
-//! decoder lifts them, with symmetric extension (F.3.7) as one reflected
-//! sample at the ends of a half, or a reflected row index. The 9/7 runs in
-//! `f32` without its factors K and 1/K, which [`band_scale`] folds into each
-//! band's quantisation instead; the 5/3 in 16-bit integers. A line of one
-//! sample is left as it is, as F.4.8.1 has it for an even position, the
-//! only kind an image at the origin has.
+//! decoder lifts them, with symmetric extension (F.4.7, 1D_EXTD) as one
+//! reflected sample at the ends of a half, or a reflected row index. The
+//! 9/7 runs in `f32` without its factors K and 1/K, which [`band_scale`]
+//! folds into each band's quantisation instead; the 5/3 in 16-bit integers.
+//! A line of one sample is left as it is, as F.4.6 (1D_SD) has it for an
+//! even position, the only kind an image at the origin has.
 
 use super::{kernels, vector};
 use fearless_simd::Level;

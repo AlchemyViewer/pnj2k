@@ -520,8 +520,9 @@ fn a_stride_past_any_buffer_is_refused() {
 }
 
 /// Each layer ends within its size, or, where even its empty packets
-/// overshoot it, takes nothing past them: one byte a packet (one precinct
-/// a resolution), and the end of codestream marker after the last.
+/// overshoot it, takes nothing past them: one byte per packet (one
+/// precinct per resolution), and the end of codestream marker after the
+/// last.
 fn check_layer_ends(report: &Report) -> Result<(), String> {
     let packets = u64::from(report.components) * 6;
     let mut prev = report.header_bytes;
