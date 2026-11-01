@@ -825,3 +825,76 @@ fn comment_text_is_latin_9() {
     ));
     assert_eq!(comment(0, b"pnj2k").text(), None);
 }
+
+proptest::proptest! {
+    /// Every component of a tile takes its parameters as T.800 A.6.1 orders
+    /// them: the tile's COC, COD, the main header's COC, COD; the same for
+    /// QCC and QCD; the tile's RGN, the main header's.
+    #[test]
+    fn tile_parameters_follow_t800_precedence(
+        main_named in proptest::array::uniform4(proptest::array::uniform3(proptest::bool::ANY)),
+        tile_named in proptest::array::uniform4(proptest::array::uniform3(proptest::bool::ANY)),
+        tile_cod: bool,
+        tile_qcd: bool,
+    ) {
+        // Each source is told apart by levels, guard bits or shift.
+        let coding = |levels: u8| [0, 0, 0, 1, 0, levels, 4, 4, 0, 1];
+        let style = |c: u8, levels: u8| vec![c, 0, levels, 4, 4, 0, 1];
+        let quant = |guard: u8| {
+            let mut q = vec![guard << 5];
+            q.extend([9 << 3; 10]);
+            q
+        };
+        let named = |out: &mut Vec<u8>, named: &[[bool; 3]; 4], levels, guard, shift| {
+            for (c, &[coc, qcc, rgn]) in named.iter().enumerate() {
+                let c = c as u8;
+                if coc {
+                    seg(out, markers::COC, &style(c, levels));
+                }
+                if qcc {
+                    seg(out, markers::QCC, &[&[c][..], &quant(guard)].concat());
+                }
+                if rgn {
+                    seg(out, markers::RGN, &[c, 0, shift]);
+                }
+            }
+        };
+        let mut b = vec![0xFF, 0x4F];
+        seg(&mut b, SIZ, &siz(8, 8, 8, 4));
+        seg(&mut b, markers::COD, &coding(0));
+        seg(&mut b, markers::QCD, &quant(1));
+        named(&mut b, &main_named, 1, 2, 5);
+        let mut header = Vec::new();
+        if tile_cod {
+            seg(&mut header, markers::COD, &coding(2));
+        }
+        if tile_qcd {
+            seg(&mut header, markers::QCD, &quant(3));
+        }
+        named(&mut header, &tile_named, 3, 4, 6);
+        let b = eoc([b, tile_part(0, &header, &[0], None)].concat());
+        let cs = lenient(&b);
+        proptest::prop_assert!(cs.warnings().is_empty(), "{:?}", cs.warnings());
+        let p = cs.tile_params(0);
+        proptest::prop_assert_eq!(p.comps.len(), 4);
+        for c in 0..4 {
+            let ([main_coc, main_qcc, main_rgn], [coc, qcc, rgn]) = (main_named[c], tile_named[c]);
+            let levels = if coc { 3 } else if tile_cod { 2 } else if main_coc { 1 } else { 0 };
+            let guard = if qcc { 4 } else if tile_qcd { 3 } else if main_qcc { 2 } else { 1 };
+            let shift = if rgn { 6 } else if main_rgn { 5 } else { 0 };
+            let cp = &p.comps[c];
+            proptest::prop_assert_eq!(
+                (cp.style.levels, cp.quant.guard_bits, cp.roi_shift),
+                (levels, guard, shift),
+                "component {}", c
+            );
+            proptest::prop_assert_eq!(p.comps.iter().nth(c), Some(cp));
+            let main = &cs.main_params.comps[c];
+            proptest::prop_assert_eq!(
+                (main.style.levels, main.quant.guard_bits, main.roi_shift),
+                (u8::from(main_coc), if main_qcc { 2 } else { 1 }, if main_rgn { 5 } else { 0 }),
+                "the main header's component {}", c
+            );
+        }
+    }
+}

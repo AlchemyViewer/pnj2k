@@ -6,13 +6,16 @@
 //! start in the next, so that a decoder keeps one [`Tile`] and lays each
 //! tile out in it again without allocating once the arrays have grown.
 
-use crate::codestream::{Codestream, CodingParams, CodingStyle, Poc, Progression, Quant, Rect};
+use std::sync::Arc;
+
+use crate::codestream::{Codestream, CodingStyle, CompList, Poc, Progression, Quant, Rect};
 use crate::tier2::TagTrees;
 use crate::{Error, limits};
 
 /// A tile's coding parameters, with the precedence of T.800 A.6.1: a
 /// tile-part header's COC over its COD over the main header's COC over its
-/// COD, and the same for QCC, QCD and RGN.
+/// COD, and the same for QCC, QCD and RGN. The parse works them out
+/// (`codestream::params`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TileParams {
     pub(crate) progression: Progression,
@@ -20,72 +23,16 @@ pub(crate) struct TileParams {
     pub(crate) mct: bool,
     pub(crate) sop: bool,
     pub(crate) eph: bool,
-    pub(crate) pocs: Vec<Poc>,
-    pub(crate) comps: Vec<CompParams>,
+    pub(crate) pocs: Arc<[Poc]>,
+    pub(crate) comps: CompList,
 }
 
 /// One tile-component's coding parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompParams {
     pub(crate) style: CodingStyle,
-    pub(crate) quant: Quant,
+    pub(crate) quant: Arc<Quant>,
     pub(crate) roi_shift: u8,
-}
-
-/// Component `c`'s entry of a per-component list, where it has one.
-fn pick<T>(list: &[Option<T>], c: usize) -> Option<&T> {
-    list.get(c).and_then(Option::as_ref)
-}
-
-impl TileParams {
-    /// The parameters of a tile whose tile-part headers give `tile`, or of
-    /// one that gives none.
-    pub(crate) fn resolve(
-        components: usize,
-        main: &CodingParams,
-        tile: Option<&CodingParams>,
-    ) -> Self {
-        let main_cod = main.cod.as_ref().expect("the parse requires COD");
-        let tile_cod = tile.and_then(|t| t.cod.as_ref());
-        let cod = tile_cod.unwrap_or(main_cod);
-        let main_qcd = main.qcd.as_ref().expect("the parse requires QCD");
-        let comps = (0..components)
-            .map(|c| {
-                let style = tile
-                    .and_then(|t| pick(&t.coc, c))
-                    .or(tile_cod.map(|d| &d.style))
-                    .or(pick(&main.coc, c))
-                    .unwrap_or(&main_cod.style);
-                let quant = tile
-                    .and_then(|t| pick(&t.qcc, c).or(t.qcd.as_ref()))
-                    .or(pick(&main.qcc, c))
-                    .unwrap_or(main_qcd);
-                let roi = tile
-                    .and_then(|t| pick(&t.rgn, c))
-                    .or(pick(&main.rgn, c))
-                    .copied()
-                    .unwrap_or(0);
-                CompParams {
-                    style: *style,
-                    quant: quant.clone(),
-                    roi_shift: roi,
-                }
-            })
-            .collect();
-        let pocs = match tile {
-            Some(t) if !t.poc.is_empty() => t.poc.clone(),
-            _ => main.poc.clone(),
-        };
-        Self {
-            progression: cod.progression,
-            layers: cod.layers,
-            mct: cod.mct,
-            sop: cod.sop,
-            eph: cod.eph,
-            pocs,
-            comps,
-        }
-    }
 }
 
 /// Subband orientation.

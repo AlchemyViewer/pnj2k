@@ -2,8 +2,16 @@
 
 use crate::Error;
 
-/// The largest image a parse or decode accepts, checked before anything is
-/// allocated for it.
+/// The largest image a parse or decode accepts.
+///
+/// A parse checks the image's width, height, area, components and tiles
+/// against these when it reads SIZ, before it allocates anything they
+/// size; a decode checks each tile's code-blocks and precincts when it lays
+/// the tile out, and the bytes of samples it holds. Whatever else a parse
+/// holds grows with the length of the data, not with what its headers
+/// claim: a parse whose tile-part headers would have it hold coding
+/// parameters for more tile-components than the data has bytes fails with
+/// [`Error::LimitExceeded`] before holding them.
 ///
 /// The defaults take any image up to 65535 samples a side and a decode of
 /// up to 1 GiB; a caller that knows its images are small sets smaller
@@ -19,17 +27,20 @@ use crate::Error;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Limits {
-    /// The widest image, in samples on the reference grid.
+    /// The widest image, in samples on the reference grid: SIZ's Xsiz less
+    /// XOsiz.
     pub max_width: u32,
-    /// The tallest image, in samples on the reference grid.
+    /// The tallest image, in samples on the reference grid: Ysiz less
+    /// YOsiz.
     pub max_height: u32,
     /// The most samples on the reference grid, width times height.
     pub max_area: u64,
-    /// The most components.
+    /// The most components (Csiz).
     pub max_components: u16,
-    /// The most tiles.
+    /// The most tiles in the image's tile grid.
     pub max_tiles: u32,
-    /// The most code-blocks, and the most precincts, in one tile.
+    /// The most code-blocks, and the most precincts, in one tile, checked as
+    /// a decode lays the tile out.
     pub max_code_blocks: u64,
     /// The most memory a decode may take for samples: the output and the
     /// working planes together, in bytes.

@@ -36,7 +36,11 @@ pub enum Error {
     /// or JPX file that a JP2 reader cannot read.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
-    /// The image is larger than the [`Limits`](crate::Limits) allow.
+    /// The image is larger than the [`Limits`](crate::Limits) allow; or its
+    /// tile-part headers would have a parse hold coding parameters for more
+    /// tile-components than the data has bytes (at least 65536 allowed),
+    /// which no conforming codestream needs, since every tile-component it
+    /// holds has a packet of at least a byte.
     #[error("{what} is {value}, over the limit of {limit}")]
     LimitExceeded {
         /// Which limit.

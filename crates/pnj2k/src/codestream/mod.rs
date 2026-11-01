@@ -30,14 +30,17 @@
 
 mod jp2;
 mod markers;
+mod params;
 mod probe;
 mod reader;
 mod segments;
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Arc;
 
 pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette};
+pub(crate) use params::{CodingParams, CompList};
 pub use probe::{Info, probe};
 pub(crate) use segments::{Cod, CodingStyle, Poc, Quant, Rect, Siz, block_style};
 pub use segments::{Component, Progression};
@@ -46,29 +49,10 @@ use crate::error::Warnings;
 use crate::output::Reach;
 use crate::tier2::Packets;
 use crate::tile::TileParams;
-use crate::{Error, Limits, Mode, Warning};
+use crate::{Error, Limits, Mode, Warning, limits};
 use markers::*;
+use params::Resolver;
 use reader::{u16_at, u32_at};
-
-/// Coding parameters as a main header, or a tile's first tile-part header,
-/// gives them. Per-component entries are `None` where no COC, QCC or RGN
-/// names the component.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct CodingParams {
-    pub(crate) cod: Option<Cod>,
-    pub(crate) coc: Vec<Option<CodingStyle>>,
-    pub(crate) qcd: Option<Quant>,
-    pub(crate) qcc: Vec<Option<Quant>>,
-    pub(crate) rgn: Vec<Option<u8>>,
-    pub(crate) poc: Vec<Poc>,
-}
-
-fn set_component<T>(list: &mut Vec<Option<T>>, components: usize, c: u16, value: T) {
-    if list.is_empty() {
-        list.resize_with(components, || None);
-    }
-    list[usize::from(c)] = Some(value);
-}
 
 /// A tile-part: where its packet data lies.
 #[derive(Clone, Debug)]
@@ -94,18 +78,6 @@ pub(crate) struct Tile {
     pub(crate) parts_met: u32,
     /// Its coding parameters, where its tile-part headers change any.
     pub(crate) own: Option<TileParams>,
-}
-
-impl CodingParams {
-    /// Whether these parameters change anything.
-    fn any(&self) -> bool {
-        self.cod.is_some()
-            || self.qcd.is_some()
-            || !self.coc.is_empty()
-            || !self.qcc.is_empty()
-            || !self.rgn.is_empty()
-            || !self.poc.is_empty()
-    }
 }
 
 /// A comment (COM) marker segment.
@@ -201,7 +173,8 @@ impl Codestream {
     }
 
     /// Parses a raw codestream or a JP2 file, refusing images larger than
-    /// `limits` allow before allocating anything for them.
+    /// `limits` allow before allocating anything they size. What else the
+    /// parse holds grows with the length of `data`.
     ///
     /// # Errors
     ///
@@ -277,7 +250,7 @@ impl Codestream {
             if let Some(cod) = &p.cod {
                 levels = levels.min(cod.style.levels);
             }
-            for s in p.coc.iter().flatten() {
+            for (_, s) in &p.coc {
                 levels = levels.min(s.levels);
             }
         };
@@ -561,18 +534,19 @@ impl<'a> Parser<'a> {
             }
             pos = skip_unexpected(data, pos, end, code, valid_in_main_header);
         };
-        if main.cod.is_none() {
+        let Some(cod) = main.cod else {
             return Err(Error::Invalid {
                 what: "main header without COD",
                 offset: self.start,
             });
-        }
-        if main.qcd.is_none() {
+        };
+        let Some(qcd) = main.qcd.clone() else {
             return Err(Error::Invalid {
                 what: "main header without QCD",
                 offset: self.start,
             });
-        }
+        };
+        main.finish();
 
         let mut tiles: Vec<Option<Box<Tile>>> = Vec::new();
         tiles.resize_with(siz.tiles() as usize, || None);
@@ -625,15 +599,32 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        // A tile's parameters take memory for the components its headers
+        // name, and for those the main header names where the tile's COD
+        // or QCD leaves them part of what the main header gives. Data that
+        // would have a parse hold more of them than it has bytes is refused
+        // before any is made: a conforming codestream has a packet, of at
+        // least a byte, for every component of every tile it holds.
+        let resolver = Resolver::new(n, &main, &cod, &qcd);
+        let mut cost = 0u64;
+        for t in tiles.iter_mut().flatten() {
+            t.params.finish();
+            if t.params.any() {
+                cost += resolver.cost(&t.params) as u64;
+            }
+        }
+        let budget = data.len().max(1 << 16) as u64;
+        limits::check("tile-component coding parameters", cost, budget)?;
         for t in tiles.iter_mut().flatten() {
             t.ppt.sort_by_key(|p| p.0);
             if t.params.any() {
-                t.own = Some(TileParams::resolve(n, &main, Some(&t.params)));
+                t.own = Some(resolver.tile_params(&t.params));
             }
         }
+        let main_params = resolver.main_params();
 
         Ok(Codestream {
-            main_params: TileParams::resolve(n, &main, None),
+            main_params,
             siz,
             main,
             tiles,
@@ -773,22 +764,22 @@ impl<'a> Parser<'a> {
             }
             COC => {
                 let (c, s, extra) = segments::parse_coc(body, pos, n)?;
-                set_component(&mut p.coc, n, c, s);
+                p.coc.push((c, s));
                 extra
             }
             QCD => {
                 let (q, extra) = segments::parse_qcd(body, pos)?;
-                p.qcd = Some(q);
+                p.qcd = Some(Arc::new(q));
                 extra
             }
             QCC => {
                 let (c, q, extra) = segments::parse_qcc(body, pos, n)?;
-                set_component(&mut p.qcc, n, c, q);
+                p.qcc.push((c, Arc::new(q)));
                 extra
             }
             RGN => {
                 let (c, s, extra) = segments::parse_rgn(body, pos, n)?;
-                set_component(&mut p.rgn, n, c, s);
+                p.rgn.push((c, s));
                 extra
             }
             _ => {

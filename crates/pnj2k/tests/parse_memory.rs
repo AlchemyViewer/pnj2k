@@ -93,3 +93,121 @@ fn a_palette_is_not_given_room_its_box_cannot_fill() {
     );
     assert!(peak < 16 << 10, "{peak} bytes at the peak");
 }
+
+fn seg(out: &mut Vec<u8>, code: u16, body: &[u8]) {
+    out.extend_from_slice(&code.to_be_bytes());
+    out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+/// A `tiles` x 1 image of 1x1 tiles and 16384 components, whose main
+/// header holds `main` after its COD and QCD, and whose tile-part
+/// headers hold what `header` gives for each tile.
+fn many_components(tiles: u32, main: &[u8], header: impl Fn(u16) -> Vec<u8>) -> Vec<u8> {
+    let components = 16384u16;
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [tiles, 1, 0, 0, 1, 1, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&components.to_be_bytes());
+    for _ in 0..components {
+        siz.extend_from_slice(&[7, 1, 1]);
+    }
+    seg(&mut b, 0xFF51, &siz);
+    seg(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 0, 4, 4, 0, 1]);
+    seg(&mut b, 0xFF5C, &[0x20, 8 << 3]);
+    b.extend_from_slice(main);
+    for t in 0..tiles as u16 {
+        let header = header(t);
+        let len = 12 + header.len() + 2;
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10]);
+        b.extend_from_slice(&t.to_be_bytes());
+        b.extend_from_slice(&(len as u32).to_be_bytes());
+        b.extend_from_slice(&[0, 1]);
+        b.extend(header);
+        b.extend_from_slice(&[0xFF, 0x93]);
+    }
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+/// A COC giving component `c` of 16384 one level.
+fn coc(c: u16) -> Vec<u8> {
+    let mut b = Vec::new();
+    let [hi, lo] = c.to_be_bytes();
+    seg(&mut b, 0xFF53, &[hi, lo, 0, 1, 4, 4, 0, 1]);
+    b
+}
+
+#[test]
+fn tile_part_headers_cost_memory_by_their_bytes_not_by_components() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (small, large) = (many_components(8, &[], coc), many_components(40, &[], coc));
+    let (p8, parsed8) = peak_of_parse(&small);
+    let (p40, parsed40) = peak_of_parse(&large);
+    assert_eq!((parsed8, parsed40), (Ok(()), Ok(())));
+    // Each tile-part is 28 bytes: its SOT, its COC and its SOD. A list of
+    // parameters per component would take over a megabyte.
+    let per_tile = p40.saturating_sub(p8) / 32;
+    assert!(per_tile < 1024, "{per_tile} bytes per tile");
+}
+
+#[test]
+fn main_header_components_are_not_held_again_for_each_tile() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // The main header gives every component a QCC of its own, which a
+    // parse holds twice, as the header gives it and as the component takes
+    // it: some 140 bytes for each of 8.
+    let mut main = Vec::new();
+    for c in 0..16384u16 {
+        let [hi, lo] = c.to_be_bytes();
+        seg(&mut main, 0xFF5D, &[hi, lo, 0x20, 9 << 3]);
+    }
+    let cod = |b: &mut Vec<u8>| seg(b, 0xFF52, &[0, 0, 0, 1, 0, 0, 4, 4, 0, 1]);
+    let qcd = |b: &mut Vec<u8>| seg(b, 0xFF5C, &[0x20, 8 << 3]);
+    // A tile-part header's COC leaves every other component the main
+    // header's parameters; a COD and a QCD with it give every component
+    // the tile's own quantisation, and so one set of parameters but for
+    // the COC's component.
+    let headers: [&dyn Fn(u16) -> Vec<u8>; 2] = [&coc, &|t| {
+        let mut b = coc(t);
+        cod(&mut b);
+        qcd(&mut b);
+        b
+    }];
+    for header in headers {
+        let data = many_components(64, &main, header);
+        let (peak, parsed) = peak_of_parse(&data);
+        assert_eq!(parsed, Ok(()));
+        assert!(
+            peak < 16 * data.len(),
+            "{peak} bytes for {} of data",
+            data.len()
+        );
+    }
+    // A COD alone keeps each component's own QCC under the tile's coding
+    // style: 64 tiles of 16384 parameters each, far more than the data's
+    // bytes, which a parse refuses before holding them.
+    let data = many_components(64, &main, |t| {
+        let mut b = coc(t);
+        cod(&mut b);
+        b
+    });
+    let (peak, parsed) = peak_of_parse(&data);
+    assert!(
+        matches!(
+            parsed,
+            Err(Error::LimitExceeded {
+                what: "tile-component coding parameters",
+                ..
+            })
+        ),
+        "{parsed:?}"
+    );
+    assert!(
+        peak < 16 * data.len(),
+        "{peak} bytes for {} of data",
+        data.len()
+    );
+}
