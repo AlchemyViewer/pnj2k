@@ -1,9 +1,10 @@
-//! What a parse or decode can fail with, and what it can work around.
+//! What the crate's calls can fail with, and what a parse or decode can
+//! work around.
 
 use std::collections::HashSet;
 use std::fmt;
 
-/// Why a parse or decode failed.
+/// Why a call failed: a parse, decode, encode or resize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -152,8 +153,9 @@ pub enum Warning {
         /// Where the marker starts.
         offset: usize,
     },
-    /// A marker segment appears where the standard does not allow it, and
-    /// is ignored.
+    /// A marker or marker segment appears where the standard does not allow
+    /// it. A segment is skipped; an SOT or EOC marker in a tile-part header
+    /// ends the header, and the tile-part has no packet data.
     MisplacedMarker {
         /// The marker code.
         code: u16,

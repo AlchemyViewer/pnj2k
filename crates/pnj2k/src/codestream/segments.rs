@@ -37,7 +37,7 @@ impl Progression {
 /// One component as the SIZ marker segment describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Component {
-    /// Bits a sample, 1 to 38.
+    /// Bits per sample, 1 to 38.
     pub precision: u8,
     /// Whether samples are signed.
     pub signed: bool,
@@ -271,7 +271,8 @@ pub(crate) struct CodingStyle {
     pub(crate) ycb: u8,
     pub(crate) block_style: u8,
     pub(crate) reversible: bool,
-    /// Precinct size exponents a resolution, width in the low nibble.
+    /// Precinct exponents per resolution: PPx in the low nibble, PPy in the
+    /// high; 0xFF where none is signalled.
     pub(crate) precincts: [u8; 33],
 }
 
@@ -416,13 +417,14 @@ pub(crate) struct Quant {
     /// 0 none, 1 scalar derived, 2 scalar expounded.
     pub(crate) style: u8,
     pub(crate) guard_bits: u8,
-    /// Exponent and mantissa a subband, in the order of T.800 Table A.30.
+    /// Exponent and mantissa per subband, in the subband order of T.800
+    /// F.3.1, their bits as Tables A.29 and A.30 lay them out.
     pub(crate) steps: Vec<(u8, u16)>,
 }
 
 impl Quant {
-    /// The exponent and mantissa of subband `band`, counted as Table A.30
-    /// counts them (0 the lowest LL), where the tile-component has `levels`
+    /// The exponent and mantissa of subband `band`, counted in the order of
+    /// T.800 F.3.1 (0 the lowest LL), where the tile-component has `levels`
     /// decomposition levels and the subband lies at level `level`.
     pub(crate) fn step(&self, band: usize, level: u8, levels: u8) -> Option<(i32, u16)> {
         if self.style == 1 {
@@ -518,14 +520,22 @@ pub(crate) fn parse_rgn(
     Ok((c, shift, r.remaining() > 0))
 }
 
-/// One progression of a POC marker segment.
+/// One progression of a POC marker segment (T.800 A.6.6): the packets of
+/// the layers, resolution levels and components it bounds, in its order.
+/// Every end is exclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Poc {
+    /// The first resolution level (RSpoc).
     pub(crate) res_start: u8,
+    /// The first component (CSpoc).
     pub(crate) comp_start: u16,
+    /// The layer it ends before (LYEpoc), counting from 0.
     pub(crate) layer_end: u16,
+    /// The resolution level it ends before (REpoc).
     pub(crate) res_end: u8,
+    /// The component it ends before (CEpoc); an 8-bit CEpoc of 0 means 256.
     pub(crate) comp_end: u16,
+    /// The order it follows (Ppoc).
     pub(crate) progression: Progression,
 }
 

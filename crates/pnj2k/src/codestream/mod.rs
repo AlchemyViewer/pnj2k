@@ -1,9 +1,9 @@
 //! The codestream syntax (T.800 Annex A) and JP2 files (Annex I).
 //!
 //! [`Codestream::parse`] reads the main header, any JP2 boxes around it,
-//! and every tile-part header it reaches, and records where each
-//! tile-part's packet data lies. It keeps offsets, never the bytes: each
-//! decode is handed the data again.
+//! and every tile-part header it reaches. It keeps where each tile-part's
+//! packet data lies, never those bytes: each decode is handed the data
+//! again.
 //!
 //! Marker segments are read as Annex A defines them. Where the data departs
 //! from it, lenient mode works around what it can and records a
@@ -14,17 +14,24 @@
 //! - Part 2's marker segments (T.801 Table A.19) fail the parse with
 //!   [`Error::Unsupported`] in either mode, all but RLT, which changes
 //!   nothing decoded; so do Part 2 capabilities flagged in SIZ.
-//! - Any other code Part 1 does not assign is skipped by its length where
-//!   that lands exactly on a marker valid at that point, or on the end of
-//!   the data. Otherwise the decoder searches forward from it for the next
-//!   valid marker.
+//! - In a main or tile-part header, another code Part 1 does not assign
+//!   ([`Warning::UnknownMarker`]) or a marker segment Part 1 assigns that
+//!   the header may not hold ([`Warning::MisplacedMarker`]) is skipped: by
+//!   its length where that lands exactly on a marker valid at that point,
+//!   or on the end of the data or of its tile-part, and otherwise by
+//!   searching forward from it for the next valid marker. An SOT or EOC
+//!   marker in a tile-part header ends that header instead.
+//! - A main header segment whose length ends neither on a marker nor at the
+//!   end of the data runs to the next marker valid there, found by
+//!   searching forward ([`Warning::BadSegmentLength`]).
 //! - A tile-part whose length (Psot) runs past the data is read to the end,
 //!   as a truncated tile-part. One whose length lands neither on an SOT nor
 //!   on an EOC marker, or is zero before the last tile-part, ends at the
 //!   next SOT or EOC marker found by searching forward; packet data cannot
 //!   hold either.
-//! - A marker segment that runs past the end of its tile-part ends that
-//!   tile-part's header, and the tile-part has no packet data.
+//! - A tile-part header segment that runs past the end of its tile-part,
+//!   has a length below 2, or holds a value the standard does not allow
+//!   ends that header, and the tile-part has no packet data.
 //! - The data may end anywhere after the main header; bytes after EOC are
 //!   ignored.
 
@@ -72,7 +79,8 @@ pub(crate) struct Tile {
     /// Its tile-parts, as indices into [`Codestream::tile_parts`], in the
     /// order the codestream holds them.
     pub(crate) parts: Vec<u32>,
-    /// PPT marker segments' packet headers, ordered by their index.
+    /// PPT marker segments' packet headers, in the order of their
+    /// tile-parts and, within a tile-part, of their index (Zppt).
     pub(crate) ppt: Vec<(u8, Range<usize>)>,
     /// How many of its tile-parts the codestream has held so far.
     pub(crate) parts_met: u32,

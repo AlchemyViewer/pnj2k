@@ -27,13 +27,14 @@ const CDEF: [u8; 4] = *b"cdef";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Jp2Header {
-    /// The image size and component count the image header box gives.
+    /// The image width the image header box gives.
     pub width: u32,
     /// The image height the image header box gives.
     pub height: u32,
     /// The component count the image header box gives.
     pub components: u16,
-    /// The colour specification boxes, in file order.
+    /// The colour specification boxes of methods 1 and 2, in file order;
+    /// those of other methods are skipped.
     pub colour: Vec<Colour>,
     /// The palette, where the file has one.
     pub palette: Option<Palette>,
