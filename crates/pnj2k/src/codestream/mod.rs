@@ -156,6 +156,9 @@ pub struct Codestream {
     pub(crate) main_params: TileParams,
     pub(crate) tiles: Vec<Option<Box<Tile>>>,
     pub(crate) tile_parts: Vec<TilePart>,
+    /// Whether the main header holds PPM marker segments, which then hold
+    /// every packet header.
+    pub(crate) ppm: bool,
     pub(crate) mode: Mode,
     pub(crate) limits: Limits,
     warnings: Vec<Warning>,
@@ -461,6 +464,9 @@ struct Parser<'a> {
     jp2: Option<Jp2Header>,
     comments: Vec<Comment>,
     ppm: Vec<(u8, Range<usize>)>,
+    /// Every SOT marker met, in order: the tile-part it made, as an index
+    /// into the tile-parts, or `None` where none was made.
+    sots: Vec<Option<u32>>,
 }
 
 impl<'a> Parser<'a> {
@@ -481,6 +487,7 @@ impl<'a> Parser<'a> {
             jp2,
             comments: Vec::new(),
             ppm: Vec::new(),
+            sots: Vec::new(),
         })
     }
 
@@ -606,10 +613,13 @@ impl<'a> Parser<'a> {
             }
             self.ppm.sort_by_key(|p| p.0);
             let mut cursor = Chunks::new(data, &self.ppm);
-            for tp in &mut tile_parts {
-                match cursor.u32() {
-                    Some(n) => tp.ppm = cursor.take(n as usize),
-                    None => break,
+            // One Nppm for every tile-part, in the order found (T.800
+            // A.7.4), whether or not its packet data is read.
+            for &made in &self.sots {
+                let Some(n) = cursor.u32() else { break };
+                let chunk = cursor.take(n as usize);
+                if let Some(i) = made {
+                    tile_parts[i as usize].ppm = chunk;
                 }
             }
         }
@@ -649,6 +659,7 @@ impl<'a> Parser<'a> {
             cod,
             tiles,
             tile_parts,
+            ppm: !self.ppm.is_empty(),
             mode: self.w.mode(),
             limits: self.limits,
             comments: self.comments,
@@ -837,6 +848,7 @@ impl<'a> Parser<'a> {
     ) -> Result<usize, Error> {
         let data = self.data;
         let end = self.end;
+        self.sots.push(None);
         if sot + 12 > end {
             self.w.push(Warning::Truncated)?;
             return Ok(end);
@@ -969,6 +981,9 @@ impl<'a> Parser<'a> {
         if known {
             if let Some(start) = sod {
                 tile.parts.push(tile_parts.len() as u32);
+                if let Some(made) = self.sots.last_mut() {
+                    *made = Some(tile_parts.len() as u32);
+                }
                 tile_parts.push(TilePart {
                     data_start: start.min(data_end),
                     claimed_end,

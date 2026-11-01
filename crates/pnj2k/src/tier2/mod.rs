@@ -270,11 +270,7 @@ pub(crate) fn read(
             whole: end == tp.claimed_end,
         });
     }
-    let ppm = ct
-        .parts
-        .first()
-        .is_some_and(|&i| !cs.tile_parts[i as usize].ppm.is_empty());
-    let headers = if ppm {
+    let headers = if cs.ppm {
         Headers::PerPart
     } else if !ct.ppt.is_empty() {
         Headers::PerTile
@@ -1165,6 +1161,50 @@ mod tests {
         let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
         assert_eq!(fresh.0.len(), 2);
         assert_eq!(resumed, fresh);
+    }
+
+    /// A one-layer header with PPM marker segments holding `chunks`, each
+    /// a tile-part's packet headers (T.800 A.7.4).
+    fn ppm_header(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut b = header(1, 0, 1, 0);
+        let mut ppm = vec![0];
+        for chunk in chunks {
+            ppm.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+            ppm.extend_from_slice(chunk);
+        }
+        segment(&mut b, 0xFF60, &ppm);
+        b
+    }
+
+    /// Under PPM, a tile whose first tile-part holds no packets, so has no
+    /// packet headers (Nppm is 0), still reads its headers from PPM.
+    #[test]
+    fn ppm_headers_follow_an_empty_first_tile_part() {
+        // One pass of four bytes.
+        let body = [0x11, 0x22, 0x33, 0x44];
+        let mut one = ppm_header(&[&[0xE4]]);
+        tile_part(&mut one, 0, 1, &[], &body, 0);
+        one.extend_from_slice(&[0xFF, 0xD9]);
+        let mut two = ppm_header(&[&[], &[0xE4]]);
+        tile_part(&mut two, 0, 2, &[], &[], 0);
+        tile_part(&mut two, 1, 2, &[], &body, 0);
+        two.extend_from_slice(&[0xFF, 0xD9]);
+        let shape = |(c, w): Read| (c.iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), w);
+        assert_eq!(shape(fresh(&one)), (vec![(4, 1)], vec![]));
+        assert_eq!(shape(fresh(&two)), shape(fresh(&one)));
+    }
+
+    /// PPM gives every tile-part in the codestream its entry, in order: one
+    /// skipped for naming no tile takes its own, not the next one's.
+    #[test]
+    fn a_skipped_tile_part_takes_its_ppm_entry() {
+        let mut b = ppm_header(&[&[0x00], &[0xE4]]);
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 7, 0, 0, 0, 14, 0, 1, 0xFF, 0x93]);
+        tile_part(&mut b, 0, 1, &[], &[0x11, 0x22, 0x33, 0x44], 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (contributions, warnings) = fresh(&b);
+        assert_eq!(contributions.len(), 1);
+        assert_eq!(warnings, []);
     }
 
     /// PPT's indices count within one tile-part header (T.800 A.7.5): a
