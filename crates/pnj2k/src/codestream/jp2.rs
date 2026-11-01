@@ -22,6 +22,10 @@ const COLR: [u8; 4] = *b"colr";
 const PCLR: [u8; 4] = *b"pclr";
 const CMAP: [u8; 4] = *b"cmap";
 const CDEF: [u8; 4] = *b"cdef";
+const BPCC: [u8; 4] = *b"bpcc";
+const RES: [u8; 4] = *b"res ";
+const RESC: [u8; 4] = *b"resc";
+const RESD: [u8; 4] = *b"resd";
 
 /// What a JP2 file's header box says about the image.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,6 +37,33 @@ pub struct Jp2Header {
     pub height: u32,
     /// The component count the image header box gives.
     pub components: u16,
+    /// The bits per component the image header box gives (BPC): the
+    /// components' precision less 1 in the low seven bits, with the high
+    /// bit set where they are signed, or 255 where the components differ
+    /// and [`component_bits`](Self::component_bits) gives each one's.
+    pub bits_per_component: u8,
+    /// The compression type the image header box gives (C): 7, the only
+    /// value T.800 defines.
+    pub compression: u8,
+    /// Whether the image header box says the colour space is unknown
+    /// (UnkC), as in an image transcoded from a format that did not say.
+    /// The colour specification is still to be applied as if it were
+    /// right (T.800 I.5.3.1).
+    pub colourspace_unknown: bool,
+    /// Whether the image header box says the file holds intellectual
+    /// property rights information (IPR).
+    pub intellectual_property: bool,
+    /// Each component's bits as the bits per component box gives them, in
+    /// codestream order and in the form of
+    /// [`bits_per_component`](Self::bits_per_component); empty where the
+    /// file has no such box.
+    pub component_bits: Vec<u8>,
+    /// The grid resolution at which the image was captured, where the
+    /// file has a capture resolution box.
+    pub capture_resolution: Option<Resolution>,
+    /// The grid resolution at which the image is meant to be displayed,
+    /// where the file has a default display resolution box.
+    pub display_resolution: Option<Resolution>,
     /// The colour specification boxes of methods 1 and 2, in file order.
     /// A JP2 reader uses the first and ignores the rest (T.800 I.3.3): a
     /// later box that is cut short is left out rather than failing the
@@ -57,6 +88,63 @@ pub enum Colour {
     Enumerated(u32),
     /// A restricted ICC profile, its bytes as the file holds them.
     Icc(Vec<u8>),
+}
+
+/// A capture or default display resolution box (T.800 I.5.3.7): each
+/// axis's grid resolution as a numerator, a denominator and a power of
+/// ten, (N / D) * 10^E reference grid points per metre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Resolution {
+    /// The vertical resolution's numerator.
+    pub vertical_numerator: u16,
+    /// The vertical resolution's denominator.
+    pub vertical_denominator: u16,
+    /// The vertical resolution's exponent.
+    pub vertical_exponent: i8,
+    /// The horizontal resolution's numerator.
+    pub horizontal_numerator: u16,
+    /// The horizontal resolution's denominator.
+    pub horizontal_denominator: u16,
+    /// The horizontal resolution's exponent.
+    pub horizontal_exponent: i8,
+}
+
+impl Resolution {
+    /// The vertical resolution in reference grid points per metre, or
+    /// `None` where its denominator is 0.
+    pub fn vertical(&self) -> Option<f64> {
+        per_metre(
+            self.vertical_numerator,
+            self.vertical_denominator,
+            self.vertical_exponent,
+        )
+    }
+
+    /// The horizontal resolution in reference grid points per metre, or
+    /// `None` where its denominator is 0.
+    pub fn horizontal(&self) -> Option<f64> {
+        per_metre(
+            self.horizontal_numerator,
+            self.horizontal_denominator,
+            self.horizontal_exponent,
+        )
+    }
+}
+
+fn per_metre(n: u16, d: u16, e: i8) -> Option<f64> {
+    if d == 0 {
+        return None;
+    }
+    let v = f64::from(n) / f64::from(d);
+    let e = i32::from(e);
+    // A negative power divides, so that a resolution such as 11/2 * 10^-2
+    // gives the double nearest 0.055.
+    Some(if e >= 0 {
+        v * 10f64.powi(e)
+    } else {
+        v / 10f64.powi(-e)
+    })
 }
 
 /// A palette box: columns of entries, each column with its own depth.
@@ -262,7 +350,14 @@ fn read_header(data: &[u8], range: Range<usize>, h: &mut Jp2Header) -> Result<()
                 h.height = r.u32().ok_or(invalid("JP2 image header"))?;
                 h.width = r.u32().ok_or(invalid("JP2 image header"))?;
                 h.components = r.u16().ok_or(invalid("JP2 image header"))?;
+                // The fields after NC are read where the box holds them.
+                h.bits_per_component = r.u8().unwrap_or(0);
+                h.compression = r.u8().unwrap_or(0);
+                h.colourspace_unknown = r.u8().is_some_and(|v| v != 0);
+                h.intellectual_property = r.u8().is_some_and(|v| v != 0);
             }
+            BPCC => h.component_bits = r.rest().to_vec(),
+            RES => read_resolutions(data, b.contents.clone(), h),
             COLR => {
                 // PREC and APPROX are ignored, as T.800 I.5.3.3 says readers
                 // do. A reader uses only the first box of method 1 or 2
@@ -319,6 +414,34 @@ fn read_header(data: &[u8], range: Range<usize>, h: &mut Jp2Header) -> Result<()
         pos = b.contents.end;
     }
     Ok(())
+}
+
+/// Reads a resolution box's capture and display resolution boxes. They
+/// describe the image without changing what is decoded, so a box that
+/// does not fit, and what follows it, is ignored.
+fn read_resolutions(data: &[u8], range: Range<usize>, h: &mut Jp2Header) {
+    let mut pos = range.start;
+    while let Ok(Some(b)) = read_box(data, pos, range.end, true) {
+        let mut r = Reader::new(&data[b.contents.clone()]);
+        let read = |r: &mut Reader<'_>| {
+            let (vn, vd, hn, hd) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
+            let (ve, he) = (r.u8()? as i8, r.u8()? as i8);
+            Some(Resolution {
+                vertical_numerator: vn,
+                vertical_denominator: vd,
+                vertical_exponent: ve,
+                horizontal_numerator: hn,
+                horizontal_denominator: hd,
+                horizontal_exponent: he,
+            })
+        };
+        match b.kind {
+            RESC => h.capture_resolution = read(&mut r),
+            RESD => h.display_resolution = read(&mut r),
+            _ => {}
+        }
+        pos = b.contents.end;
+    }
 }
 
 fn read_palette(r: &mut Reader<'_>) -> Option<Palette> {
@@ -545,6 +668,42 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_image_header_bits_and_resolutions_are_read() {
+        let mut f = SIGNATURE.to_vec();
+        f.extend(boxed(b"ftyp", b"jp2 \0\0\0\0jp2 "));
+        let ihdr = [0, 0, 0, 8, 0, 0, 0, 8, 0, 2, 0xFF, 7, 1, 1];
+        let mut jp2h = boxed(b"ihdr", &ihdr);
+        jp2h.extend(boxed(b"bpcc", &[0x07, 0x8B]));
+        jp2h.extend(boxed(b"colr", &[1, 0, 0, 0, 0, 0, 17]));
+        let resc = [0, 3, 0, 1, 0, 0x0B, 0, 2, 0x02, 0xFE];
+        let resd = [0x0E, 0xC4, 0, 1, 0x0E, 0xC4, 0, 0, 0, 0];
+        let mut res = boxed(b"resc", &resc);
+        res.extend(boxed(b"resd", &resd));
+        jp2h.extend(boxed(b"res ", &res));
+        f.extend(boxed(b"jp2h", &jp2h));
+        f.extend(boxed(b"jp2c", b"\xff\x4f\xff\x51"));
+        let (_, h) = read(&f).unwrap();
+        assert_eq!((h.bits_per_component, h.compression), (0xFF, 7));
+        assert!(h.colourspace_unknown && h.intellectual_property);
+        assert_eq!(h.component_bits, vec![0x07, 0x8B]);
+        let capture = h.capture_resolution.unwrap();
+        assert_eq!(
+            (
+                capture.vertical_numerator,
+                capture.vertical_denominator,
+                capture.vertical_exponent
+            ),
+            (3, 1, 2)
+        );
+        assert_eq!(capture.vertical(), Some(300.0));
+        assert_eq!(capture.horizontal(), Some(0.055));
+        let display = h.display_resolution.unwrap();
+        assert_eq!(display.vertical(), Some(3780.0));
+        // A denominator of zero gives no resolution.
+        assert_eq!(display.horizontal(), None);
     }
 
     #[test]

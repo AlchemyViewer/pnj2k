@@ -18,7 +18,7 @@ mod transform;
 
 pub use codestream::{
     ChannelDefinition, Codestream, Colour, Comment, Component, ComponentMapping, Info, Jp2Header,
-    Palette, Progression, probe,
+    Palette, Progression, Resolution, probe,
 };
 pub use decoder::{DecodeRequest, Decoder};
 #[cfg(feature = "unstable-measure")]

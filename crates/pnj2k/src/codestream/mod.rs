@@ -51,7 +51,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette};
+pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution};
 pub(crate) use params::{CodingParams, CompList};
 pub use probe::{Info, probe};
 pub(crate) use segments::{Cod, CodingStyle, Poc, Quant, Rect, Siz, block_style};

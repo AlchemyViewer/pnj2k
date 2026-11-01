@@ -51,7 +51,12 @@ The first release.
   the C API, `pnj2k_parse_params.max_progression_volumes`, where its
   reserved field was.
 - `Codestream::comments`, read as ISO/IEC 8859-15 (Latin-9) by
-  `Comment::text`, and `Codestream::jp2_header`; a decode applies a JP2
+  `Comment::text`.
+- `Codestream::jp2_header`, giving a `Jp2Header`: the image header box's
+  fields (BPC, C, UnkC and IPR among them), each component's bits from the
+  bits per component box, the capture and default display resolutions
+  (`Resolution`), the colour specification boxes, the palette, the
+  component mapping and the channel definitions. A decode applies a JP2
   file's palette and channel definitions.
 - Vector kernels for SSE2 to AVX-512, NEON and WebAssembly simd128 through
   `fearless_simd`, chosen at run time, each giving what its scalar form
