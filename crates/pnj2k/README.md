@@ -148,8 +148,8 @@ assert!(cs.reach(&bytes)?.is_complete());
 
 ## Speed
 
-A [`Decoder`] keeps its working memory, so that decoding into a caller's
-buffer allocates nothing once it has decoded an image as large. It decodes
+A [`Decoder`] keeps its working memory, so that decoding a texture into a
+caller's buffer again allocates nothing where nothing is warned of. It decodes
 each tile-component line by line, with nothing made of the resolutions a
 request discards, and writes each line straight into the caller's pixels.
 The wavelet and pixel kernels run on the best vector instructions the CPU

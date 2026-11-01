@@ -159,9 +159,11 @@ has no `unsafe` code.
 
 A `Decoder` keeps the tile layout, Tier-2's scratch, Tier-1's buffers,
 every chain's strips, rings and half-lines, and the line buffers, and
-grows them, never shrinking them. Once it has decoded an image, decoding
-it or any no larger into a caller's buffer allocates nothing; the
-`allocations` test holds that with a counting allocator. Parsing a
+grows them, never shrinking them. Decoding a codestream into a caller's
+buffer again with the same request allocates nothing where its lines go
+straight into 8-bit pixels, no tile is decoded whole and nothing is
+warned of; the `allocations` test holds that with a counting allocator,
+and holds each decode's peak memory to its `max_decoded_bytes`. Parsing a
 codestream allocates its headers' tables, a few allocations a parse.
 
 ## Encoding

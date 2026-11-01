@@ -23,8 +23,8 @@ every other Part 1 image decodes by the general ones.
   packets give, and the result says how much of each resolution that was.
 - **Fast.** SSE4.2, AVX2, AVX-512 and NEON kernels chosen at run time,
   through [`fearless_simd`], no work for samples a request does not need, and
-  no allocation once a decoder has warmed up. [docs/performance.md] has the
-  numbers.
+  no allocation when a decoder decodes a texture into a caller's buffer
+  again. [docs/performance.md] has the numbers.
 - **An encoder for Second Life's uploads** that every viewer streams, with
   better quality for its bytes than OpenJPEG's at every layer.
 - **Safe on hostile input.** No panic on any input, held by fuzzing. The
