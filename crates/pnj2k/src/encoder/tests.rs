@@ -25,7 +25,11 @@ fn texture(w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
 }
 
 fn decode_all(bytes: &[u8], reduce: u8) -> (Vec<u8>, u32, u32) {
-    let cs = Codestream::parse(bytes, Mode::Strict).expect("parses strictly");
+    decode_in(bytes, reduce, Mode::Strict)
+}
+
+fn decode_in(bytes: &[u8], reduce: u8, mode: Mode) -> (Vec<u8>, u32, u32) {
+    let cs = Codestream::parse(bytes, mode).expect("parses");
     let channels = cs.components().len().min(4) as u16;
     let format = PixelFormat::from_channels(usize::from(channels), 8).unwrap();
     let req = DecodeRequest::new()
@@ -226,6 +230,103 @@ fn the_quality_cap_holds_the_image_error_whatever_the_weighting() {
         assert!(
             len.abs_diff(plain_len) * 100 < plain_len,
             "{weighting:?}: {len} bytes against {plain_len}"
+        );
+    }
+}
+
+/// The hull of passes removing `gains` at cumulative lengths `lens`, with
+/// unit weight and no floor, as (passes, bytes, slope).
+fn hull(gains: &[f64], lens: &[u32], reversible: bool) -> Vec<(u8, u32, u16)> {
+    let passes: Vec<PassOut> = gains
+        .iter()
+        .map(|&gain| PassOut {
+            gain,
+            ..PassOut::default()
+        })
+        .collect();
+    let mut out = Vec::new();
+    hull_points(&passes, lens, 1.0, reversible, 0, &mut out);
+    out.iter().map(|p| (p.passes, p.len, p.slope)).collect()
+}
+
+#[test]
+fn a_lossless_tail_that_removes_nothing_and_costs_nothing_joins_the_last_point() {
+    let points = [(1, 10, log_slope(0.4)), (4, 20, log_slope(0.1))];
+    // Trailing passes that remove nothing, or add error, in no new bytes.
+    for gains in [[4.0, 1.0, 0.0, 0.0], [4.0, 1.0, 0.0, -0.5]] {
+        assert_eq!(hull(&gains, &[10, 20, 20, 20], true), points, "{gains:?}");
+    }
+    // A lossy block keeps only the points that remove error.
+    assert_eq!(
+        hull(&[4.0, 1.0, 0.0, 0.0], &[10, 20, 20, 20], false),
+        [(1, 10, log_slope(0.4)), (2, 20, log_slope(0.1))]
+    );
+}
+
+#[test]
+fn a_lossless_tail_that_removes_nothing_at_a_cost_is_taken_last() {
+    assert_eq!(
+        hull(&[4.0, 1.0, 0.0, 0.0], &[10, 20, 25, 30], true),
+        [(1, 10, log_slope(0.4)), (2, 20, log_slope(0.1)), (4, 30, 1),]
+    );
+}
+
+#[test]
+fn only_a_pass_that_removes_error_in_no_bytes_has_the_highest_slope() {
+    // A first pass of no bytes is taken by any threshold; the rest of the
+    // hull stays below it.
+    assert_eq!(
+        hull(&[1.0, 4.0], &[0, 10], true),
+        [(1, 0, u16::MAX), (2, 10, log_slope(0.4))]
+    );
+    for (gains, lens) in [
+        ([4.0, 1.0, 0.0], [10, 20, 20]),
+        ([4.0, 0.0, 0.0], [10, 10, 10]),
+        ([4.0, -1.0, 0.0], [10, 10, 12]),
+    ] {
+        let h = hull(&gains, &lens, true);
+        assert!(
+            h.iter().all(|p| p.2 < u16::MAX),
+            "{gains:?} at {lens:?}: {h:?}"
+        );
+        assert_eq!(h.last().map(|p| p.0), Some(3), "{gains:?} at {lens:?}");
+    }
+}
+
+/// A flat 100, raised by `d` at one sample per code-block of the finest HH
+/// band, which the 5/3 leaves as that band's only coefficient.
+fn dots(side: u32, d: u8) -> Vec<u8> {
+    let mut px = vec![100u8; (side * side) as usize];
+    let blocks = side / 2 / 64;
+    for by in 0..blocks {
+        for bx in 0..blocks {
+            let (x, y) = (2 * (bx * 64 + 32) + 1, 2 * (by * 64 + 32) + 1);
+            px[(y * side + x) as usize] = 100 + d;
+        }
+    }
+    px
+}
+
+#[test]
+fn a_lossless_first_layer_holds_the_image_however_many_blocks_end_in_nothing() {
+    // Each HH1 block codes 6 or 7 (binary 110 or 111) as a pass whose
+    // refinements remove nothing at the end of its codeword.
+    for d in [6u8, 7] {
+        let side = 1024;
+        let px = dots(side, d);
+        let image = ImageRef::new(&px, side, side, side as usize, 1);
+        let params = EncodeParams::second_life()
+            .reversible(true)
+            .content(Content::Data);
+        let mut enc = Encoder::new(params);
+        let bytes = enc.encode(&image).unwrap();
+        let first = enc.report().ends[0] as usize;
+        let (out, ..) = decode_in(&bytes[..first], 0, Mode::Lenient);
+        let q = psnr(&out, &px);
+        assert!(
+            q > 40.0,
+            "d = {d}: layer 1 of {first} bytes at {q} dB, threshold {}",
+            enc.report().thresholds[0]
         );
     }
 }

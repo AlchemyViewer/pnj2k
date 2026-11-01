@@ -870,8 +870,9 @@ fn slope_of(log: u16) -> f64 {
     ((f64::from(log) - 32768.0) / 256.0).exp2()
 }
 
-/// A slope in squared error a byte as a 16-bit log: 256 steps an octave,
-/// 32768 at one, 65535 for a pass that costs no bytes.
+/// A slope in squared error per byte as a 16-bit log: 256 steps per
+/// octave, 32768 at one, 65535 for passes that remove error in no bytes,
+/// and 1 for a slope of zero or less.
 pub(crate) fn log_slope(slope: f64) -> u16 {
     if slope.is_infinite() {
         u16::MAX
@@ -885,8 +886,11 @@ pub(crate) fn log_slope(slope: f64) -> u16 {
 /// A code-block's hull (Taubman and Marcellin, section 8.2), from the
 /// passes coded, their lengths and the distortion each removes, weighted:
 /// the points whose slopes fall strictly and stay above `floor`, appended
-/// to `out`. A reversible block's last pass is always a point, so that a
-/// threshold of zero takes every pass.
+/// to `out`. A reversible block's last pass always ends a point, so that a
+/// threshold of zero takes every pass: where the passes after the last
+/// point remove no error and add no bytes, the last point takes them;
+/// where they add bytes, they are a point of their own at the lowest
+/// slope.
 fn hull_points(
     passes: &[PassOut],
     lens: &[u32],
@@ -899,11 +903,16 @@ fn hull_points(
     // (passes, bytes, distortion removed) of the points so far, the origin
     // first.
     let mut pts: Vec<(u8, u32, f64)> = vec![(0, 0, 0.0)];
+    // Only error removed in no bytes is infinitely steep; no error removed
+    // in no bytes is flat.
     let slope = |a: (u8, u32, f64), b: (u8, u32, f64)| {
-        if b.1 == a.1 {
+        let gain = b.2 - a.2;
+        if b.1 != a.1 {
+            gain / f64::from(b.1 - a.1)
+        } else if gain > 0.0 {
             f64::INFINITY
         } else {
-            (b.2 - a.2) / f64::from(b.1 - a.1)
+            0.0
         }
     };
     let mut d = 0.0;
@@ -925,7 +934,12 @@ fn hull_points(
     }
     let total = passes.len() as u8;
     if reversible && total > 0 && pts.last().is_some_and(|p| p.0 != total) {
-        pts.push((total, lens.last().copied().unwrap_or(0), d));
+        let len = lens.last().copied().unwrap_or(0);
+        let kept = pts.len();
+        match pts.last_mut() {
+            Some(last) if kept > 1 && last.1 == len => last.0 = total,
+            _ => pts.push((total, len, d)),
+        }
     }
     // Slopes as 16-bit logs; a point whose log does not fall below the
     // last kept one's replaces it.
