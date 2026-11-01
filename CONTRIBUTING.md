@@ -138,6 +138,13 @@ The tests that read them:
 | `pnj2k-oracle` `tests/corpus.rs` | `PNJ2K_CORPUS`, and the `openjpeg` feature or `PNJ2K_REF_DECODE` | pnj2k against OpenJPEG and against the resilience reference at every discard: reversible codestreams bit for bit, irreversible ones within 2 |
 | `pnj2k` `tests/allocations.rs` | `PNJ2K_CORPUS` for one test | A warm decoder decodes into a caller's buffer with no allocation |
 | `pnj2k-oracle` `tests/truncation.rs` | `PNJ2K_CORPUS`, and `PNJ2K_REF_DECODE` for one test | Every prefix decodes, reach never falls, damaged copies decode, every prefix decodes as the resilience reference decodes it, and a codestream extended prefix by prefix decodes each as one parsed afresh does |
+| `pnj2k-oracle` `tests/second_life.rs` | `PNJ2K_CORPUS` | Every fifth texture, decoded and encoded again with the Second Life preset and some of its levers, gives the codestreams whose digests `second-life-digests.tsv` beside the sample holds; `PNJ2K_SECOND_LIFE_RECORD` writes that file, only ever from the preset as verified in world |
+
+`pnj2k`'s `tests/second_life.rs` holds the preset's codestreams for
+generated images to digests in the test itself, with no data needed.
+Every Second Life viewer reads those bytes, so a change to the encoder
+leaves both tests passing; a change that must alter the preset's output
+is a decision of its own, which records the digests again.
 
 The decoder is slow unoptimised, so run the data tests in release:
 
