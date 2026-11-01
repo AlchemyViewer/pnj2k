@@ -108,10 +108,12 @@ megapixels):
 
 | Encoder | MP/s |
 |---|---|
-| pnj2k, defaults | 17.0 to 17.4 |
-| pnj2k, no quality cap | 16.5 to 16.8 |
-| OpenJPEG 2.5.4 as a Second Life viewer uploads | 10.8 to 10.9 |
+| pnj2k, defaults | 17.2 to 17.4 |
+| pnj2k, no quality cap | 17.2 to 17.4 |
+| pnj2k, every pass coded | 13.2 to 13.3 |
+| OpenJPEG 2.5.4 as a Second Life viewer uploads | 11.1 |
 
 Tier-1 coding is about nine tenths of an encode; the passes no layer can
 take, about three fifths of what coding every pass would write, are not
-coded.
+coded. Only the last layer's budget, from 64 KB up, rules passes out; the
+quality cap ends what layers take but skips nothing.
