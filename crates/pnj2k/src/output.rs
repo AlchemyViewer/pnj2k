@@ -438,6 +438,30 @@ pub(crate) fn scale(v: i64, precision: u8, signed: bool, bits: u32) -> u32 {
     (wide / u128::from(max_in)) as u32
 }
 
+/// The samples a buffer of `height` rows `stride` apart, each of `width`
+/// pixels of `channels` channels, must hold: every row but the last at its
+/// stride, and the last only as long as its pixels.
+pub(crate) fn buffer_len(
+    width: u32,
+    height: u32,
+    channels: usize,
+    stride: usize,
+) -> Result<usize, Error> {
+    let row_len = (width as usize)
+        .checked_mul(channels)
+        .ok_or(Error::InvalidRequest("a row is longer than memory"))?;
+    if stride < row_len {
+        return Err(Error::InvalidRequest("the stride is shorter than a row"));
+    }
+    if height == 0 {
+        return Ok(0);
+    }
+    (height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(row_len))
+        .ok_or(Error::InvalidRequest("the buffer is longer than memory"))
+}
+
 /// Interleaves `planes` into `out`, scaled to `format`'s depth.
 pub(crate) fn interleave(
     planes: &[Plane],
@@ -452,15 +476,7 @@ pub(crate) fn interleave(
             "the format's channels differ from the components asked for",
         ));
     }
-    let row_len = w * channels;
-    if out.stride < row_len {
-        return Err(Error::InvalidRequest("the stride is shorter than a row"));
-    }
-    let needed = if h == 0 {
-        0
-    } else {
-        (h - 1) * out.stride + row_len
-    };
+    let needed = buffer_len(out.width, out.height, channels, out.stride)?;
     let bits = format.bits();
     let small = Error::InvalidRequest("the buffer is too small");
     match (&mut out.samples, bits) {

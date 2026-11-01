@@ -5,7 +5,9 @@ use super::read_packets;
 use crate::tier1::mq::Context;
 use crate::tier1::mq::encoder::MqEncoder;
 use crate::tier2::Packets;
-use crate::{Codestream, DecodeRequest, Decoder, Mode, Samples, Warning};
+use crate::{
+    Codestream, DecodeRequest, Decoder, Error, ImageMut, Mode, PixelFormat, Samples, Warning,
+};
 
 /// Packet header bits, with a zero stuffed after every 0xFF byte.
 struct BitWriter {
@@ -175,6 +177,45 @@ fn one_sample(precision: u8, signed: bool, sample: i64, reversible: bool) -> Vec
     b.extend_from_slice(&body);
     b.extend_from_slice(&[0xFF, 0xD9]);
     b
+}
+
+/// A main header and EOC with no tile-parts, so that every tile is missing:
+/// one 8-bit unsigned component over `x0..x1` by `y0..y1`, tiles of `tw`
+/// by `th`, `levels` levels of the 5/3.
+fn header_only(x0: u32, y0: u32, x1: u32, y1: u32, tw: u32, th: u32, levels: u8) -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [x1, y1, x0, y0, tw, th, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+    segment(&mut b, 0xFF51, &siz);
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, levels, 4, 4, 0, 1]);
+    let bands = 3 * usize::from(levels) + 1;
+    let qcd: Vec<u8> = std::iter::once(2 << 5)
+        .chain(std::iter::repeat_n(9 << 3, bands))
+        .collect();
+    segment(&mut b, 0xFF5C, &qcd);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+/// A stride so large that the rows before the last overflow the address
+/// space is refused, for 8-bit pixels written straight from the lines and
+/// for 16-bit ones interleaved from planes.
+#[test]
+fn a_stride_past_the_address_space_is_refused() {
+    let data = header_only(0, 0, 8, 5, 8, 5, 0);
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let stride = 1usize << (usize::BITS - 2);
+    let req = DecodeRequest::new().format(PixelFormat::Gray8);
+    let mut buf = vec![0u8; 8];
+    let r = Decoder::new().decode_into(&cs, &data, &req, ImageMut::new(&mut buf, 8, 5, stride));
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{r:?}");
+    let req = DecodeRequest::new().format(PixelFormat::Gray16);
+    let mut buf = vec![0u16; 8];
+    let r = Decoder::new().decode_into(&cs, &data, &req, ImageMut::new_u16(&mut buf, 8, 5, stride));
+    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{r:?}");
 }
 
 fn decode_one(data: &[u8]) -> (Samples, u8) {

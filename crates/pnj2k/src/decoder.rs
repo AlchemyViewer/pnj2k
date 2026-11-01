@@ -384,15 +384,7 @@ impl Decoder {
                     "the buffer's size differs from the image's",
                 ));
             }
-            let row_len = w as usize * format.channels();
-            if out.stride < row_len {
-                return Err(Error::InvalidRequest("the stride is shorter than a row"));
-            }
-            let needed = if h == 0 {
-                0
-            } else {
-                (h as usize - 1) * out.stride + row_len
-            };
+            let needed = output::buffer_len(w, h, format.channels(), out.stride)?;
             let SamplesMut::U8(buf) = &mut out.samples else {
                 return Err(Error::InvalidRequest(
                     "the buffer's sample width differs from the format's",
