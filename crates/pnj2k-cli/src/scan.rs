@@ -4,8 +4,9 @@
 //! component's decomposition levels in the main header.
 //!
 //! It runs only on data the library has parsed, reads every byte through a
-//! bounds check, and stops where a length leads nowhere: the library's
-//! warnings say what is wrong there.
+//! bounds check, steps over the codes 0xFF30 to 0xFF3F, which carry no
+//! segment (T.800 A.1.3), and stops where a length leads nowhere: the
+//! library's warnings say what is wrong there.
 
 use std::ops::Range;
 
@@ -191,6 +192,11 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
                 s.count(EOC);
                 return;
             }
+            _ if lengthless(marker) => {
+                s.count(marker);
+                pos += 2;
+                continue;
+            }
             _ => {}
         }
         let Some((body, next)) = segment(d, pos) else {
@@ -228,6 +234,11 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
                 s.count(SOD);
                 break;
             }
+            if lengthless(marker) {
+                s.count(marker);
+                pos += 2;
+                continue;
+            }
             let Some((body, next)) = segment(d, pos) else {
                 return;
             };
@@ -251,12 +262,18 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
     }
 }
 
+/// Whether `marker` is one of the codes 0xFF30 to 0xFF3F, which carry no
+/// segment and are skipped (T.800 A.1.3).
+fn lengthless(marker: u16) -> bool {
+    (0xFF30..=0xFF3F).contains(&marker)
+}
+
 /// The marker segment at `pos`: its body and where the next marker starts,
 /// or `None` where the marker takes no length or its length leads past
 /// the data.
 fn segment(d: &[u8], pos: usize) -> Option<(&[u8], usize)> {
     let marker = u16_at(d, pos)?;
-    if marker < 0xFF01 || (0xFF30..=0xFF3F).contains(&marker) {
+    if marker < 0xFF01 || lengthless(marker) {
         return None;
     }
     let len = usize::from(u16_at(d, pos + 2)?);
@@ -385,6 +402,31 @@ mod tests {
                 let _ = scan(&d, 300);
             }
         }
+    }
+
+    /// Codes 0xFF30 to 0xFF3F carry no segment (T.800 A.1.3), so the walk
+    /// steps over each, in a main header and in a tile-part header, to the
+    /// markers after it.
+    #[test]
+    fn markers_without_segments_are_stepped_over() {
+        let base = tiny_codestream();
+        let (sot, sod) = (base.len() - 18, base.len() - 6);
+        let mut d = base.clone();
+        // Before the tile-part's SOD, its length counting the marker.
+        d.splice(sod..sod, [0xFF, 0x3F]);
+        d[sot + 6..sot + 10].copy_from_slice(&18u32.to_be_bytes());
+        // Before the main header's COD.
+        d.splice(45..45, [0xFF, 0x30]);
+        let s = scan(&d, 1);
+        let names: Vec<String> = s.markers.iter().map(|&(m, _)| marker_name(m)).collect();
+        assert_eq!(
+            names,
+            [
+                "SOC", "SIZ", "0xFF30", "COD", "QCD", "SOT", "0xFF3F", "SOD", "EOC"
+            ]
+        );
+        assert_eq!(s.tile_parts, 1);
+        assert_eq!(s.cod.map(|c| c.levels), Some(1));
     }
 
     #[test]
