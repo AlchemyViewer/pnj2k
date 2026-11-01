@@ -28,7 +28,47 @@ impl TagTrees {
         self.nodes.clear();
     }
 
-    /// Adds a tree over `width` by `height` leaves, giving its index.
+    /// The levels and nodes of a tree over `width` by `height` leaves, as
+    /// [`add`](Self::add) makes it.
+    pub(crate) fn size(width: u32, height: u32) -> (u64, u64) {
+        let (mut w, mut h) = (u64::from(width.max(1)), u64::from(height.max(1)));
+        let (mut levels, mut nodes) = (1, w * h);
+        while w > 1 || h > 1 {
+            w = w.div_ceil(2);
+            h = h.div_ceil(2);
+            levels += 1;
+            nodes += w * h;
+        }
+        (levels, nodes)
+    }
+
+    /// The bytes `trees` trees of `levels` levels and `nodes` nodes in all
+    /// take.
+    pub(crate) fn bytes_for(trees: u64, levels: u64, nodes: u64) -> u64 {
+        let size = |n: u64, s: usize| n.saturating_mul(s as u64);
+        size(trees, size_of::<(u32, u32)>())
+            .saturating_add(size(levels, size_of::<(u32, u32)>()))
+            .saturating_add(size(nodes, size_of::<Node>()))
+    }
+
+    /// The bytes the trees hold.
+    pub(crate) fn bytes(&self) -> u64 {
+        let size = |n: usize, s: usize| (n * s) as u64;
+        size(self.trees.capacity(), size_of::<(u32, u32)>())
+            + size(self.levels.capacity(), size_of::<(u32, u32)>())
+            + size(self.nodes.capacity(), size_of::<Node>())
+    }
+
+    /// Makes room for `trees` more trees of `levels` levels and `nodes`
+    /// nodes in all.
+    pub(crate) fn reserve(&mut self, trees: usize, levels: usize, nodes: usize) {
+        self.trees.reserve_exact(trees);
+        self.levels.reserve_exact(levels);
+        self.nodes.reserve_exact(nodes);
+    }
+
+    /// Adds a tree over `width` by `height` leaves, giving its index; a
+    /// zero width or height counts as one.
     pub(crate) fn add(&mut self, width: u32, height: u32) -> u32 {
         let first = self.levels.len() as u32;
         let (mut w, mut h) = (width.max(1), height.max(1));

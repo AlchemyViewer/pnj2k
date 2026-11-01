@@ -35,7 +35,7 @@ pub(crate) use tagtree::TagTrees;
 use crate::codestream::{Codestream, Rect, block_style};
 use crate::error::Warnings;
 use crate::tile::{CodeBlock, Contribution, NONE, Precinct, Tile, TileParams};
-use crate::{Error, Warning};
+use crate::{Error, Warning, limits};
 use bits::Bad;
 use progression::{Order, Packet};
 use tagtree::Node;
@@ -181,6 +181,11 @@ pub(crate) struct Scratch {
     lens: Vec<(u32, u32)>,
     walk: progression::Walk,
     log: Vec<Change>,
+    /// The layout bytes of the tiles read resumably with this scratch, by
+    /// tile, as their last read found them, and their sum: one codestream
+    /// keeps every such tile, so the limit bounds them together.
+    held: Vec<u64>,
+    held_total: u64,
     /// Packets the reader has been asked to read.
     #[cfg(test)]
     packets: usize,
@@ -362,6 +367,15 @@ pub(crate) fn read(
             w.truncate(0);
             *r = Resume::default();
         }
+        let held = tile.layout_bytes();
+        let t = t as usize;
+        if s.held.len() <= t {
+            s.held.resize(t + 1, 0);
+        }
+        s.held_total = s.held_total - s.held[t] + held;
+        s.held[t] = held;
+        let limit = cs.limits.max_layout_bytes;
+        limits::check("layout bytes across tiles", s.held_total, limit)?;
         if r.done {
             return Ok(());
         }

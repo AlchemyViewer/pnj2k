@@ -263,6 +263,40 @@ pub(crate) fn precinct_counts(rr: Rect, ppx: u8, ppy: u8) -> (u32, u32) {
     (count(rr.x0, rr.x1, ppx), count(rr.y0, rr.y1, ppy))
 }
 
+/// The bytes `n` items of `T` take.
+fn items<T>(n: u64) -> u64 {
+    n.saturating_mul(size_of::<T>() as u64)
+}
+
+/// The code-blocks of subband `band` that precinct `(i, j)` of resolution
+/// `res` holds, as columns and rows `(x0, y0, x1, y1)` of the subband's
+/// code-block grid, ends exclusive: none where the precinct does not reach
+/// the subband. `r` is the resolution's index within its component, of
+/// which only whether it is 0 matters (T.800 B.6: the lowest resolution's
+/// precincts are its LL band's; the others' are halved in their bands).
+fn precinct_band(res: &Res, band: &Band, r: usize, i: u32, j: u32) -> (u32, u32, u32, u32) {
+    let cell_x0 = (u64::from(res.rect.x0 >> res.ppx) + u64::from(i)) << res.ppx;
+    let cell_y0 = (u64::from(res.rect.y0 >> res.ppy) + u64::from(j)) << res.ppy;
+    let (shift, cw, ch) = if r == 0 {
+        (0, 1u64 << res.ppx, 1u64 << res.ppy)
+    } else {
+        (1, 1u64 << (res.ppx - 1), 1u64 << (res.ppy - 1))
+    };
+    let x0 = (cell_x0 >> shift).max(band.rect.x0.into());
+    let y0 = (cell_y0 >> shift).max(band.rect.y0.into());
+    let x1 = ((cell_x0 >> shift) + cw).min(band.rect.x1.into());
+    let y1 = ((cell_y0 >> shift) + ch).min(band.rect.y1.into());
+    if x0 >= x1 || y0 >= y1 {
+        return (0, 0, 0, 0);
+    }
+    (
+        (x0 >> band.xcb) as u32,
+        (y0 >> band.ycb) as u32,
+        ceil_div_pow2(x1, band.xcb.into()) as u32,
+        ceil_div_pow2(y1, band.ycb.into()) as u32,
+    )
+}
+
 /// A tile-component's area on its own grid.
 pub(crate) fn component_rect(tile: Rect, dx: u32, dy: u32) -> Rect {
     Rect {
@@ -275,7 +309,9 @@ pub(crate) fn component_rect(tile: Rect, dx: u32, dy: u32) -> Rect {
 
 impl Tile {
     /// Lays out tile `rect`'s code-blocks and precincts, refusing more of
-    /// either than the limits allow before any is made.
+    /// either than the limits allow, or a layout of more bytes than they
+    /// allow, before any is made. Resolutions and subbands are made first,
+    /// within the byte limit but unbounded by the counts.
     pub(crate) fn layout(
         &mut self,
         cs: &Codestream,
@@ -291,8 +327,21 @@ impl Tile {
         self.contributions.clear();
         self.tags.clear();
         self.broken.clear();
+        let limit = cs.limits.max_layout_bytes;
+        let check = |bytes: u64| limits::check("layout bytes in a tile", bytes, limit);
+        let levels = || p.comps.iter().map(|c| u64::from(c.style.levels));
+        let resolutions: u64 = levels().map(|l| l + 1).sum();
+        let bands: u64 = levels().map(|l| 3 * l + 1).sum();
+        let mut bytes = items::<TileComp>(p.comps.len() as u64)
+            .saturating_add(items::<Res>(resolutions))
+            .saturating_add(items::<Band>(bands));
+        check(bytes)?;
+        self.comps.reserve_exact(p.comps.len());
+        self.resolutions.reserve_exact(resolutions as usize);
+        self.bands.reserve_exact(bands as usize);
         let mut blocks = 0u64;
         let mut precincts = 0u64;
+        let mut precinct_bands = 0u64;
         for (c, cp) in p.comps.iter().enumerate() {
             let comp = cs.siz.components[c];
             let (dx, dy) = (u32::from(comp.dx), u32::from(comp.dy));
@@ -316,6 +365,7 @@ impl Tile {
                 } else {
                     &[Orient::Hl, Orient::Lh, Orient::Hh]
                 };
+                precinct_bands += u64::from(pw) * u64::from(ph) * orients.len() as u64;
                 let (pbx, pby) = if r == 0 {
                     (ppx, ppy)
                 } else {
@@ -375,8 +425,34 @@ impl Tile {
                 }
             }
         }
+        bytes = bytes
+            .saturating_add(items::<CodeBlock>(blocks))
+            .saturating_add(items::<Precinct>(precincts))
+            .saturating_add(items::<PrecinctBand>(precinct_bands));
+        check(bytes)?;
+        // Each precinct-band's two tag trees, sized as they will be made.
+        let (mut levels, mut nodes) = (0u64, 0u64);
+        for res in &self.resolutions {
+            let r = usize::from(res.band_count > 1);
+            for j in 0..res.ph {
+                for i in 0..res.pw {
+                    for band in self.res_bands(res) {
+                        let (bx0, by0, bx1, by1) = precinct_band(res, band, r, i, j);
+                        let (l, n) = TagTrees::size(bx1 - bx0, by1 - by0);
+                        levels += 2 * l;
+                        nodes += 2 * n;
+                    }
+                }
+            }
+            check(bytes.saturating_add(TagTrees::bytes_for(2 * precinct_bands, levels, nodes)))?;
+        }
         // Make the code-blocks and precincts only once every count has
         // passed its limit.
+        self.blocks.reserve_exact(blocks as usize);
+        self.precincts.reserve_exact(precincts as usize);
+        self.precinct_bands.reserve_exact(precinct_bands as usize);
+        self.tags
+            .reserve(2 * precinct_bands as usize, levels as usize, nodes as usize);
         for band in &mut self.bands {
             band.blocks = self.blocks.len() as u32;
             for j in 0..band.bh {
@@ -412,13 +488,6 @@ impl Tile {
     }
 
     fn precinct(&mut self, res: &Res, r: usize, i: u32, j: u32) {
-        let cell_x0 = (u64::from(res.rect.x0 >> res.ppx) + u64::from(i)) << res.ppx;
-        let cell_y0 = (u64::from(res.rect.y0 >> res.ppy) + u64::from(j)) << res.ppy;
-        let (shift, cw, ch) = if r == 0 {
-            (0, 1u64 << res.ppx, 1u64 << res.ppy)
-        } else {
-            (1, 1u64 << (res.ppx - 1), 1u64 << (res.ppy - 1))
-        };
         self.precincts.push(Precinct {
             bands: self.precinct_bands.len() as u32,
             complete: 0,
@@ -426,20 +495,7 @@ impl Tile {
         });
         for b in 0..usize::from(res.band_count) {
             let band = self.bands[res.bands as usize + b];
-            let x0 = (cell_x0 >> shift).max(band.rect.x0.into());
-            let y0 = (cell_y0 >> shift).max(band.rect.y0.into());
-            let x1 = ((cell_x0 >> shift) + cw).min(band.rect.x1.into());
-            let y1 = ((cell_y0 >> shift) + ch).min(band.rect.y1.into());
-            let (bx0, by0, bx1, by1) = if x0 >= x1 || y0 >= y1 {
-                (0, 0, 0, 0)
-            } else {
-                (
-                    (x0 >> band.xcb) as u32,
-                    (y0 >> band.ycb) as u32,
-                    ceil_div_pow2(x1, band.xcb.into()) as u32,
-                    ceil_div_pow2(y1, band.ycb.into()) as u32,
-                )
-            };
+            let (bx0, by0, bx1, by1) = precinct_band(res, &band, r, i, j);
             let inclusion = self.tags.add(bx1 - bx0, by1 - by0);
             let zero_planes = self.tags.add(bx1 - bx0, by1 - by0);
             self.precinct_bands.push(PrecinctBand {
@@ -451,6 +507,21 @@ impl Tile {
                 zero_planes,
             });
         }
+    }
+
+    /// The bytes the layout holds: everything but the contributions.
+    pub(crate) fn layout_bytes(&self) -> u64 {
+        fn held<T>(v: &Vec<T>) -> u64 {
+            items::<T>(v.capacity() as u64)
+        }
+        held(&self.comps)
+            + held(&self.resolutions)
+            + held(&self.bands)
+            + held(&self.precincts)
+            + held(&self.precinct_bands)
+            + held(&self.blocks)
+            + held(&self.broken)
+            + self.tags.bytes()
     }
 
     /// Whether precinct `p`'s later packet headers cannot be read.

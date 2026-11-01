@@ -45,6 +45,11 @@ pub struct Limits {
     /// The most memory a decode may take for samples: the output and the
     /// working planes together, in bytes.
     pub max_decoded_bytes: u64,
+    /// The most memory the layout of code-blocks, precincts and their tag
+    /// trees may take, in bytes: one tile's, for a decode or
+    /// [`reach`](crate::Codestream::reach), and every tile's together for a
+    /// codestream that [`extend`](crate::Codestream::extend) has read.
+    pub max_layout_bytes: u64,
 }
 
 impl Default for Limits {
@@ -57,6 +62,7 @@ impl Default for Limits {
             max_tiles: 65535,
             max_code_blocks: 1 << 24,
             max_decoded_bytes: 1 << 30,
+            max_layout_bytes: 1 << 28,
         }
     }
 }
@@ -108,6 +114,13 @@ impl Limits {
     #[must_use]
     pub fn max_decoded_bytes(mut self, value: u64) -> Self {
         self.max_decoded_bytes = value;
+        self
+    }
+
+    /// Sets [`max_layout_bytes`](Self::max_layout_bytes).
+    #[must_use]
+    pub fn max_layout_bytes(mut self, value: u64) -> Self {
+        self.max_layout_bytes = value;
         self
     }
 }
