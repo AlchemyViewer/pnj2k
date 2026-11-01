@@ -1,4 +1,4 @@
-//! What a decode gives: interleaved pixels, or one plane a component.
+//! What a decode gives: interleaved pixels, or one plane per component.
 
 use crate::{Error, Jp2Header, Warning};
 
@@ -25,7 +25,7 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
-    /// Channels a pixel.
+    /// The number of channels per pixel.
     pub fn channels(self) -> usize {
         match self {
             Self::Gray8 | Self::Gray16 => 1,
@@ -35,7 +35,7 @@ impl PixelFormat {
         }
     }
 
-    /// Bits a channel: 8 or 16.
+    /// The number of bits per channel: 8 or 16.
     pub fn bits(self) -> u32 {
         match self {
             Self::Gray8 | Self::GrayAlpha8 | Self::Rgb8 | Self::Rgba8 => 8,
@@ -135,6 +135,12 @@ impl Image {
 
 /// A caller's buffer to decode into: rows of interleaved samples `stride`
 /// samples apart.
+///
+/// Its width and height must be the decode's
+/// ([`Codestream::decoded_shape`](crate::Codestream::decoded_shape)), its
+/// stride at least `width * channels`, and its length at least
+/// `(height - 1) * stride + width * channels`: every row but the last at
+/// its stride, the last only as long as its pixels.
 #[derive(Debug)]
 pub struct ImageMut<'a> {
     pub(crate) samples: SamplesMut<'a>,
@@ -221,7 +227,8 @@ pub enum Samples {
     /// Unrounded, unclamped samples of components up to 16 bits, where the
     /// request asked for floating point.
     F32(Vec<f32>),
-    /// Unrounded, unclamped samples of deeper components.
+    /// Unrounded, unclamped samples of deeper components, where the request
+    /// asked for floating point.
     F64(Vec<f64>),
 }
 
@@ -254,7 +261,7 @@ impl Plane {
         (self.x0, self.y0)
     }
 
-    /// Bits a sample.
+    /// The number of bits per sample.
     pub fn precision(&self) -> u8 {
         self.precision
     }
@@ -277,7 +284,8 @@ impl Plane {
         }
     }
 
-    /// Sample `(x, y)` as an integer, floating-point samples rounded.
+    /// Sample `(x, y)` as an integer, floating-point samples rounded half
+    /// to even.
     ///
     /// # Panics
     ///
@@ -301,7 +309,8 @@ impl Plane {
     }
 }
 
-/// Every component's plane, from [`Decoder::decode_planes`](crate::Decoder::decode_planes).
+/// The requested components' planes, from
+/// [`Decoder::decode_planes`](crate::Decoder::decode_planes).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Planes {
     pub(crate) planes: Vec<Plane>,
