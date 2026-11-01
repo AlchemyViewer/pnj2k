@@ -747,6 +747,93 @@ fn info_and_decode_read_jp2_files() {
     assert_eq!((w, h, channels), (16, 16, 1));
 }
 
+/// `info` shows the image header's flags, the bits and the resolutions,
+/// and marks colour specifications after the first ignored; `decode
+/// --srgb` takes grey through a monochrome ICC profile.
+#[test]
+fn info_and_decode_read_jp2_colour() {
+    let dir = scratch("jp2-colour");
+    let codestream = pnj2k_sample(&dir);
+    let boxed = |kind: &[u8; 4], contents: &[u8]| {
+        let mut b = (contents.len() as u32 + 8).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(contents);
+        b
+    };
+    // A monochrome input profile whose grey curve is the identity.
+    let mut profile = vec![0u8; 128];
+    profile[12..16].copy_from_slice(b"scnr");
+    profile[16..20].copy_from_slice(b"GRAY");
+    profile[20..24].copy_from_slice(b"XYZ ");
+    profile.extend_from_slice(&1u32.to_be_bytes());
+    profile.extend_from_slice(b"kTRC");
+    profile.extend_from_slice(&144u32.to_be_bytes());
+    profile.extend_from_slice(&12u32.to_be_bytes());
+    profile.extend_from_slice(b"curv\0\0\0\0\0\0\0\0");
+    let size = profile.len() as u32;
+    profile[..4].copy_from_slice(&size.to_be_bytes());
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&1u16.to_be_bytes());
+    ihdr.extend_from_slice(&[7, 7, 1, 1]);
+    let mut header = boxed(b"ihdr", &ihdr);
+    header.extend(boxed(b"colr", &[&[2, 0, 0][..], &profile].concat()));
+    header.extend(boxed(b"colr", &[1, 0, 0, 0, 0, 0, 17]));
+    let resd = [0x0E, 0xC4, 0, 1, 0x0E, 0xC4, 0, 1, 0, 0];
+    header.extend(boxed(b"res ", &boxed(b"resd", &resd)));
+    let mut file = b"\x00\x00\x00\x0cjP  \r\n\x87\n".to_vec();
+    file.extend(boxed(b"ftyp", b"jp2 \0\0\0\0jp2 "));
+    file.extend(boxed(b"jp2h", &header));
+    file.extend(boxed(b"jp2c", &codestream));
+    let jp2 = dir.join("icc.jp2");
+    std::fs::write(&jp2, &file).unwrap();
+
+    let out = pnj2k(["info", path_str(&jp2)]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    for want in [
+        "    bits            8 unsigned",
+        "    colour space    unknown (UnkC)",
+        "    rights          intellectual property box (IPR)",
+        "    colour          ICC profile, 156 bytes",
+        "    colour          enumerated 17 (greyscale), ignored",
+        "    display         3780 by 3780 grid points per metre",
+    ] {
+        assert!(text.contains(want), "{want:?} in {text}");
+    }
+    let out = pnj2k(["info", "--json", path_str(&jp2)]);
+    let json = json::parse(&stdout(&out));
+    let h = json.array()[0].get("jp2");
+    assert_eq!(h.get("bits_per_component").num(), 7.0);
+    assert_eq!(h.get("colourspace_unknown"), &json::Value::Bool(true));
+    assert_eq!(h.get("capture_resolution"), &json::Value::Null);
+    assert_eq!(h.get("display_resolution").get("vertical").num(), 3780.0);
+
+    let (plain, srgb) = (dir.join("plain.pgm"), dir.join("srgb.pgm"));
+    assert_exit(
+        &pnj2k(["decode", path_str(&jp2), "-o", path_str(&plain)]),
+        0,
+    );
+    let args = ["decode", path_str(&jp2), "--srgb", "-o", path_str(&srgb)];
+    assert_exit(&pnj2k(args), 0);
+    let (_, _, _, grey) = read_netpbm(&plain);
+    let (w, h, channels, converted) = read_netpbm(&srgb);
+    assert_eq!((w, h, channels), (16, 16, 1));
+    for (&v, &got) in grey.iter().zip(&converted) {
+        let linear = f64::from(v) / 255.0;
+        let encoded = if linear <= 0.003_130_8 {
+            12.92 * linear
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        assert_eq!(f64::from(got), (encoded * 255.0).round(), "{v}");
+    }
+    // sRGB converts the channels, which --components turns off.
+    let args = ["decode", path_str(&jp2), "--srgb", "--components", "0"];
+    assert_exit(&pnj2k(args.iter().chain(&["-o", path_str(&srgb)])), 2);
+}
+
 /// Just enough JSON to check `info --json`: it refuses anything malformed.
 mod json {
     #[derive(Debug, PartialEq)]

@@ -126,11 +126,12 @@ The first release.
 ### Command-line tool
 
 - `pnj2k info`, describing JPEG 2000 files: the container, image,
-  components, tiles, coding style, markers, comments, JP2 header and
-  reach, as text or JSON, with optional layer ends.
+  components, tiles, coding style, markers, comments, JP2 header (its
+  bits, flags, colour specifications and resolutions among it) and reach,
+  as text or JSON, with optional layer ends.
 - `pnj2k decode`, to PNG, PGM, PPM, PNM or PAM at 8 or 16 bits per sample,
-  with a reduction, a layer count, a component range, strict mode and
-  fixed point.
+  with a reduction, a layer count, a component range, strict mode, fixed
+  point, conversion to sRGB (`--srgb`) and upsampling (`--upsample`).
 - `pnj2k encode`, from PNG, PGM, PPM or PAM images of up to 8 bits per
   sample to codestreams in Second Life's upload profile, with the
   encoder's options.

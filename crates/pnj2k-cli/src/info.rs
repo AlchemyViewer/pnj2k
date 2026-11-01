@@ -3,7 +3,9 @@
 use std::fmt::{Display, Write};
 use std::path::{Path, PathBuf};
 
-use pnj2k::{Codestream, Colour, Comment, Component, Info, Jp2Header, Mode, Progression, Reach};
+use pnj2k::{
+    Codestream, Colour, Comment, Component, Info, Jp2Header, Mode, Progression, Reach, Resolution,
+};
 
 use crate::failure::Failure;
 use crate::json::Value;
@@ -423,7 +425,18 @@ fn text_jp2(o: &mut String, h: &Jp2Header) {
             count(h.components, "component")
         ),
     );
-    for c in &h.colour {
+    line(o, 4, "bits", jp2_bits(h));
+    if h.compression != 7 {
+        line(o, 4, "compression", format_args!("type {}", h.compression));
+    }
+    if h.colourspace_unknown {
+        line(o, 4, "colour space", "unknown (UnkC)");
+    }
+    if h.intellectual_property {
+        line(o, 4, "rights", "intellectual property box (IPR)");
+    }
+    // A reader uses the first colour specification and ignores the rest.
+    for (i, c) in h.colour.iter().enumerate() {
         let value = match c {
             Colour::Enumerated(space) => match colour_space_name(*space) {
                 Some(name) => format!("enumerated {space} ({name})"),
@@ -432,7 +445,16 @@ fn text_jp2(o: &mut String, h: &Jp2Header) {
             Colour::Icc(profile) => format!("ICC profile, {} bytes", profile.len()),
             _ => "unknown".to_owned(),
         };
-        line(o, 4, "colour", value);
+        let ignored = if i > 0 { ", ignored" } else { "" };
+        line(o, 4, "colour", format_args!("{value}{ignored}"));
+    }
+    for (label, r) in [
+        ("capture", &h.capture_resolution),
+        ("display", &h.display_resolution),
+    ] {
+        if let Some(r) = r {
+            line(o, 4, label, resolution(r));
+        }
     }
     if let Some(p) = &h.palette {
         let columns: Vec<String> = p
@@ -478,6 +500,41 @@ fn text_jp2(o: &mut String, h: &Jp2Header) {
             format_args!("{kind}{of}"),
         );
     }
+}
+
+/// The image header's bits per component, or the bits per component
+/// box's where they differ: precision and `u` or `s` for each.
+fn jp2_bits(h: &Jp2Header) -> String {
+    if h.bits_per_component != 0xFF {
+        let b = h.bits_per_component;
+        let sign = if b & 0x80 == 0 { "unsigned" } else { "signed" };
+        return format!("{} {sign}", (b & 0x7F) + 1);
+    }
+    if h.component_bits.is_empty() {
+        return "differ, with no bits per component box".to_owned();
+    }
+    let each: Vec<String> = h
+        .component_bits
+        .iter()
+        .map(|&b| {
+            format!(
+                "{}{}",
+                (b & 0x7F) + 1,
+                if b & 0x80 == 0 { "u" } else { "s" }
+            )
+        })
+        .collect();
+    format!("per component {}", each.join(" "))
+}
+
+/// A resolution in grid points per metre, vertical by horizontal.
+fn resolution(r: &Resolution) -> String {
+    let axis = |v: Option<f64>| v.map_or_else(|| "?".to_owned(), |v| v.to_string());
+    format!(
+        "{} by {} grid points per metre",
+        axis(r.vertical()),
+        axis(r.horizontal())
+    )
 }
 
 // JSON.
@@ -665,14 +722,29 @@ fn json_jp2(h: &Jp2Header) -> Value {
             ])
         })
         .collect();
+    let resolution = |r: &Option<Resolution>| {
+        r.as_ref().map_or(Value::Null, |r| {
+            Value::Object(vec![
+                ("vertical", r.vertical().into()),
+                ("horizontal", r.horizontal().into()),
+            ])
+        })
+    };
     Value::Object(vec![
         ("width", h.width.into()),
         ("height", h.height.into()),
         ("components", h.components.into()),
+        ("bits_per_component", h.bits_per_component.into()),
+        ("compression", h.compression.into()),
+        ("colourspace_unknown", h.colourspace_unknown.into()),
+        ("intellectual_property", h.intellectual_property.into()),
+        ("component_bits", h.component_bits.clone().into()),
         ("colour", Value::Array(colour)),
         ("palette", palette),
         ("mapping", Value::Array(mapping)),
         ("channels", Value::Array(channels)),
+        ("capture_resolution", resolution(&h.capture_resolution)),
+        ("display_resolution", resolution(&h.display_resolution)),
     ])
 }
 

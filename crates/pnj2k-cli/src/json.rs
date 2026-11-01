@@ -12,6 +12,8 @@ pub(crate) enum Value {
     Bool(bool),
     /// A non-negative integer.
     Number(u64),
+    /// A real number, finite; written as `null` otherwise.
+    Real(f64),
     /// A string.
     String(String),
     /// An array.
@@ -38,6 +40,15 @@ impl Value {
             Value::Null => out.push_str("null"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Value::Number(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Real(n) if !n.is_finite() => out.push_str("null"),
+            // Rust writes the shortest digits that read back as the value,
+            // with no exponent; past these, an exponent keeps it short.
+            Value::Real(n) if *n != 0.0 && !(1e-6..1e15).contains(&n.abs()) => {
+                let _ = write!(out, "{n:e}");
+            }
+            Value::Real(n) => {
                 let _ = write!(out, "{n}");
             }
             Value::String(s) => write_string(out, s),
@@ -139,6 +150,12 @@ impl From<usize> for Value {
     }
 }
 
+impl From<f64> for Value {
+    fn from(n: f64) -> Self {
+        Value::Real(n)
+    }
+}
+
 impl From<&str> for Value {
     fn from(s: &str) -> Self {
         Value::String(s.to_owned())
@@ -185,5 +202,11 @@ mod tests {
         ]);
         let want = "{\n  \"a\": [1, 2],\n  \"b\": [\n    {\n      \"c\": null\n    }\n  ],\n  \"d\": []\n}\n";
         assert_eq!(v.to_pretty(), want);
+    }
+
+    #[test]
+    fn reals_are_written_short() {
+        let v = Value::from(vec![3780.0, 0.055, 1e128, -2.5e-9, 0.0, f64::INFINITY]);
+        assert_eq!(v.to_pretty(), "[3780, 0.055, 1e128, -2.5e-9, 0, null]\n");
     }
 }

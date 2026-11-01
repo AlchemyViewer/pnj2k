@@ -21,8 +21,11 @@ decomposition levels, the tiles and tile-parts, the layers, the
 progression order, the code-block size and style, the precincts, the
 wavelet, the colour transform, the quantisation, whether packets carry SOP
 and EPH markers, the markers the main and tile-part headers hold, the
-comments, a JP2 file's header (colour specifications, palette, component
-mapping, channel definitions), and what the data holds: for each number of
+comments, a JP2 file's header (the bits per component, the image header's
+flags, the colour specifications, the first of which a reader uses and the
+rest marked ignored, the palette, component mapping and channel
+definitions, and the capture and display resolutions), and what the data
+holds: for each number of
 discarded resolution levels, the quality layers whose packets are wholly
 present. A file cut short is described as far as its data goes.
 
@@ -103,6 +106,14 @@ Options:
 - `--fixed-point` runs the irreversible (9/7) wavelet in 16-bit fixed point
   for components of up to 8 bits: faster, and within about a code value of
   floating point.
+- `--srgb` converts a JP2 file's colours to sRGB, and its grey to sRGB's
+  greyscale, as its first colour specification says: from sYCC and from
+  restricted ICC profiles (monochrome and three-component matrix-based
+  input and display profiles), with sub-sampled components upsampled
+  first. sRGB and greyscale files, and raw codestreams, are written as
+  they are. It cannot be given with `--components`.
+- `--upsample` upsamples sub-sampled components to the image's size, each
+  pixel taking the sample at or before it, so that they go to one image.
 
 A file cut short decodes to what its whole packets give, with a warning,
 and the line on standard output says how many layers the data held at the
@@ -114,7 +125,8 @@ up, colour channels in the order the channel definitions give, opacity
 after them.
 
 Where the components decoded are more than four, or differ in size (as
-sub-sampled chroma does), they cannot be one image of interleaved pixels,
+sub-sampled chroma does) and neither `--srgb` nor `--upsample` is given,
+they cannot be one image of interleaved pixels,
 so each is written as a grey image of its own, numbered by component:
 `-o out.png` writes `out-0.png`, `out-1.png` and on. These are the
 codestream's components as they are, with no JP2 palette or channel
@@ -242,7 +254,7 @@ these members, in this order:
 | `sop`, `eph` | boolean | Whether packets carry SOP markers before them and EPH markers after their headers. |
 | `markers` | array | Per marker the headers hold, in the order each first appears: `name` (such as `"SIZ"`, or `"0xFF59"` for one without a name here) and `count`. |
 | `comments` | array | Per comment: `registration` (0 binary, 1 text), `length` in bytes, and `text`, or `null` where it is not text. |
-| `jp2` | object or null | A JP2 file's header: `width`, `height` and `components` from the image header; `colour`, per colour specification `{"kind": "enumerated", "space": N}` (16 sRGB, 17 greyscale, 18 sYCC) or `{"kind": "icc", "length": N}`; `palette`, `null` or `entries` and `columns` (per column `precision` and `signed`); `mapping`, per channel `component` and `palette_column` (or `null`); `channels`, per channel definition `channel`, `kind` (0 colour, 1 opacity, 2 premultiplied opacity, 65535 unspecified) and `association`. |
+| `jp2` | object or null | A JP2 file's header: `width`, `height` and `components` from the image header, and its `bits_per_component` (BPC: the precision less 1, the high bit set for signed, 255 where components differ), `compression` (C), `colourspace_unknown` (UnkC) and `intellectual_property` (IPR); `component_bits`, the bits per component box's values in BPC's form, empty without one; `colour`, per colour specification, the first the one a reader uses, `{"kind": "enumerated", "space": N}` (16 sRGB, 17 greyscale, 18 sYCC) or `{"kind": "icc", "length": N}`; `palette`, `null` or `entries` and `columns` (per column `precision` and `signed`); `mapping`, per channel `component` and `palette_column` (or `null`); `channels`, per channel definition `channel`, `kind` (0 colour, 1 opacity, 2 premultiplied opacity, 65535 unspecified) and `association`; `capture_resolution` and `display_resolution`, `null` or `vertical` and `horizontal` in grid points per metre (`null` for a zero denominator). |
 | `reach` | object | `complete`, whether every packet was wholly present, and `layers`, per number of discarded levels from 0, the layers wholly present. |
 | `layer_ends` | array or null | With `--layer-ends`, per layer the data holds whole, the shortest prefix that holds it; otherwise `null`. |
 | `warnings` | array | The parse's warnings, as text. |

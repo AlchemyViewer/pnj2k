@@ -42,6 +42,15 @@ pub(crate) struct DecodeArgs {
     /// of floating point.
     #[arg(long)]
     fixed_point: bool,
+    /// Convert a JP2 file's colours to sRGB, and its grey to sRGB's
+    /// greyscale, as its colour specification says: sYCC, and restricted
+    /// ICC profiles. Upsamples as --upsample does.
+    #[arg(long, conflicts_with = "components")]
+    srgb: bool,
+    /// Upsample subsampled components to the image's size, so that they
+    /// go to one image.
+    #[arg(long)]
+    upsample: bool,
 }
 
 /// Parses `A..B` or `A`.
@@ -86,14 +95,17 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<(), Failure> {
         .map_err(|e| Failure::codec(&args.input, "cannot parse", e))?;
     let mut req = DecodeRequest::new()
         .reduce(args.reduce)
-        .fixed_point(args.fixed_point);
+        .fixed_point(args.fixed_point)
+        .srgb(args.srgb)
+        .upsample(args.upsample);
     if let Some(layers) = args.layers {
         req = req.layers(layers);
     }
     if let Some(range) = &args.components {
         req = req.components(range.clone());
     }
-    if one_image_per_component(&cs, args.components.clone(), args.reduce) {
+    let upsampled = args.srgb || args.upsample;
+    if !args.srgb && one_image_per_component(&cs, args.components.clone(), args.reduce, upsampled) {
         decode_planes(args, format, &cs, &data, &req)
     } else {
         decode_pixels(args, format, &cs, &data, req)
@@ -101,9 +113,15 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<(), Failure> {
 }
 
 /// Whether the components asked for go one per image: where they are
-/// more than four, or differ in size, which interleaved pixels cannot hold.
-/// Components a request does not fit go to the decode, which says why.
-fn one_image_per_component(cs: &Codestream, range: Option<Range<u16>>, reduce: u8) -> bool {
+/// more than four, or, unless they are `upsampled`, differ in size, which
+/// interleaved pixels cannot hold. Components a request does not fit go
+/// to the decode, which says why.
+fn one_image_per_component(
+    cs: &Codestream,
+    range: Option<Range<u16>>,
+    reduce: u8,
+    upsampled: bool,
+) -> bool {
     let all = cs.components();
     let range = range.unwrap_or(0..u16::try_from(all.len()).unwrap_or(u16::MAX));
     let Some(chosen) = all.get(usize::from(range.start)..usize::from(range.end)) else {
@@ -112,7 +130,7 @@ fn one_image_per_component(cs: &Codestream, range: Option<Range<u16>>, reduce: u
     if chosen.len() > 4 {
         return true;
     }
-    if reduce > 32 {
+    if reduce > 32 || upsampled {
         return false;
     }
     let info = cs.info();
@@ -368,7 +386,7 @@ mod tests {
                     };
                     for reduce in [0, 1, 6, 40] {
                         let req = DecodeRequest::new().reduce(reduce);
-                        if one_image_per_component(&cs, None, reduce) {
+                        if one_image_per_component(&cs, None, reduce, false) {
                             if let Ok(planes) = Decoder::new().decode_planes(&cs, &d, &req) {
                                 for plane in planes.planes() {
                                     let _ = grey(plane, 8);
@@ -378,7 +396,7 @@ mod tests {
                         } else {
                             let _ = cs.decoded_shape(&req);
                         }
-                        let _ = one_image_per_component(&cs, Some(1..9), reduce);
+                        let _ = one_image_per_component(&cs, Some(1..9), reduce, false);
                     }
                 }
             }
