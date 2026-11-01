@@ -25,19 +25,21 @@ cargo deny check
 
 Build the docs with `RUSTDOCFLAGS="-D warnings"` set. nextest runs no
 doctests, hence the separate `--doc` run; without nextest, `cargo test
---workspace` runs both.
+--workspace` runs both. The doctests include the examples in
+`crates/pnj2k/README.md`, which `ReadmeDoctests` in `lib.rs` brings in;
+the crate's rustdoc front page is `src/lib.md`.
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the same
-checks with `--locked`, the tests and clippy on Windows, Linux (x86-64 and
-AArch64) and macOS, and also checks the workspace at the minimum supported
-Rust version and builds the docs as docs.rs does, on nightly with `--cfg
-docsrs`.
+checks with `--locked`: the tests and clippy on Windows, Linux (x86-64 and
+AArch64) and macOS, a check of the workspace at the minimum supported Rust
+version, the docs of `pnj2k` and `pnj2k-capi` built as docs.rs builds them
+(nightly, `--cfg docsrs`, every feature), and a build of the fuzz targets.
 
 ## Minimum supported Rust version
 
 Rust 1.89, the `rust-version` in `Cargo.toml`. Check it with
-`cargo +1.89 check --workspace --all-targets`. It is raised only for a feature
-the code needs, in a commit of its own.
+`cargo +1.89 check --workspace --all-targets`. It is raised only for a
+feature the code needs, in a commit of its own and a minor release.
 
 ## Dependencies
 
@@ -45,10 +47,22 @@ Dependencies of the shipped crates (`pnj2k`, `pnj2k-capi`, `pnj2k-cli`) carry
 permissive licences only: `deny.toml` lists them and `cargo deny check` holds
 them. `pnj2k-oracle` and `xtask` never ship and are left out of that check.
 
+## Features
+
+`pnj2k` has one feature, `unstable-measure`, outside semantic versioning:
+it makes public what an encode made (`Report`, `Encoder::report`) and the
+switches the measurement tools turn (`EncodeParams::chroma_weights`,
+`EncodeParams::pass_skipping`). `pnj2k-oracle` and the fuzz targets turn
+it on. Nothing a user needs goes behind it, and nothing behind it is
+promised to stay.
+
 ## Unsafe code
 
-The codec has no `unsafe` code (`#![deny(unsafe_code)]`); `unsafe` appears
-only in the C API.
+The codec crate forbids `unsafe` code (`#![forbid(unsafe_code)]`). Among
+the shipped crates, `unsafe` appears only in the C API. Outside them it
+appears in development code: the counting allocators of `pnj2k`'s
+integration tests, and the OpenJPEG bindings, heap counting and core
+pinning of `pnj2k-oracle`.
 
 - Every `unsafe` block has a `// SAFETY:` comment saying why its invariant
   holds (`clippy::undocumented_unsafe_blocks`).
@@ -57,21 +71,27 @@ only in the C API.
 
 ## SIMD kernels
 
-The vector kernels (`crates/pnj2k/src/transform/vector.rs`) are written once
-over [fearless_simd]'s vector types and compiled for each instruction set
-level it has (SSE2, SSE4.2, AVX2 and AVX-512 on x86, NEON on AArch64). A
-`Decoder` finds the best level when it is made and passes it to every
-kernel, which runs at that level through `fearless_simd::dispatch!`.
+The vector kernels are written once over [fearless_simd]'s vector types
+and compiled for each instruction set level it has: SSE2, SSE4.2, AVX2 and
+AVX-512 on x86-64, NEON on AArch64 and simd128 on WebAssembly, with its
+scalar fallback elsewhere. The decoder's are in
+`crates/pnj2k/src/transform/vector.rs` and the encoder's forward transform
+in `crates/pnj2k/src/encoder/vector.rs`. A `Decoder` or an `Encoder` finds
+the best level when it is made and passes it to every kernel, which runs
+at that level through `fearless_simd::dispatch!`.
 
-- Every kernel has a scalar form in `transform/kernels.rs`, which is its
-  reference, and finishes a line's last samples with it.
+- Every kernel has a scalar form, in `transform/kernels.rs` or
+  `encoder/kernels.rs`, which is its reference, and finishes a line's last
+  samples with it.
 - A kernel gives exactly what its scalar form gives: the same operations in
-  the same order, so that a decode is the same on every machine. Its
-  property test in `transform/vector/tests.rs` checks it against the scalar
-  form, bit for bit, at every level the host can run.
-- Code that is scalar but gains from the instruction set's bit instructions,
-  as Tier-1's passes do (`lzcnt`, BMI2's shifts), runs inside `dispatch!` the
-  same way, with every function on its path `#[inline(always)]`.
+  the same order, so that a decode or an encode is the same on every
+  machine. Its property test, in `transform/vector/tests.rs` or
+  `encoder/vector/tests.rs`, checks it against the scalar form, bit for
+  bit, at every level the host can run.
+- Code that is scalar but gains from the instruction set's bit
+  instructions, as Tier-1's passes do (`lzcnt` and BMI2's shifts, at AVX2
+  and above), runs inside `dispatch!` the same way, with every function on
+  its path `#[inline(always)]`.
 
 ## Tests
 
@@ -86,15 +106,28 @@ kernel, which runs at that level through `fearless_simd::dispatch!`.
   them to be used for conformance testing only. Collections of real-world
   images stay on the machine of whoever holds them.
 
-## Test data and reference decoders
+## The resilience reference
+
+Some tests and tools compare pnj2k with a proprietary command-line JPEG
+2000 codec, called **the resilience reference** throughout this
+repository. It serves only as a black box: its decoder as a second opinion
+on every decode, and on how much of a cut or damaged file can be
+recovered, and its encoder as a third encoder in the quality comparisons.
+The repository never names it, holds nothing of it, and links nothing
+from it: each use runs a command line taken from a `PNJ2K_REF_*` variable,
+so any codec whose command line fits the template can stand in.
+
+## Test data and reference tools
 
 | Variable | Holds | Made by |
 |---|---|---|
 | `PNJ2K_CONFORMANCE` | OpenJPEG's test data, its conformance directories alone | `cargo xtask conformance` |
 | `PNJ2K_CORPUS` | A sample of real-world codestreams with a `manifest.tsv` | `cargo xtask corpus` |
 | `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5 tree with `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature | your OpenJPEG build |
-| `PNJ2K_REF_DECODE` | Another decoder's command line, as a template (`pnj2k_oracle::command`) | you |
-| `PNJ2K_REF_ENCODE` | Another encoder's command line, as a template (`pnj2k_oracle::command::EncodeCommand`) | you |
+| `PNJ2K_REF_DECODE` | The resilience reference's decoder command line, as a template (`pnj2k_oracle::command`) | you |
+| `PNJ2K_REF_ENCODE` | The resilience reference's encoder command line, as a template (`pnj2k_oracle::command::EncodeCommand`) | you |
+| `PNJ2K_REF_TIME` | For `baseline`: a command line that decodes and reports its own time, as a template with `{in}` and `{reduce}` | you |
+| `PNJ2K_REF_TIME_PATTERN` | For `baseline`: the text that report puts before the seconds | you |
 
 The tests that read them:
 
@@ -102,9 +135,9 @@ The tests that read them:
 |---|---|---|
 | `pnj2k` `tests/conformance.rs` | `PNJ2K_CONFORMANCE` | The 15444-4 Profile 0 and 1 codestreams against their reference images, within ITU-T T.803's peak and mean squared error limits, in lenient and strict mode |
 | `pnj2k-oracle` `tests/conformance.rs` | `PNJ2K_CONFORMANCE`, the `openjpeg` feature | What OpenJPEG decodes of the same codestreams |
-| `pnj2k-oracle` `tests/corpus.rs` | `PNJ2K_CORPUS`, and the `openjpeg` feature or `PNJ2K_REF_DECODE` | pnj2k against OpenJPEG and against the command-line reference at every discard: reversible codestreams bit for bit, irreversible ones within 2 |
+| `pnj2k-oracle` `tests/corpus.rs` | `PNJ2K_CORPUS`, and the `openjpeg` feature or `PNJ2K_REF_DECODE` | pnj2k against OpenJPEG and against the resilience reference at every discard: reversible codestreams bit for bit, irreversible ones within 2 |
 | `pnj2k` `tests/allocations.rs` | `PNJ2K_CORPUS` for one test | A warm decoder decodes into a caller's buffer with no allocation |
-| `pnj2k-oracle` `tests/truncation.rs` | `PNJ2K_CORPUS`, and `PNJ2K_REF_DECODE` for one test | Every prefix decodes, reach never falls, damaged copies decode, every prefix decodes as the command-line reference decodes it, and a codestream extended prefix by prefix decodes each as one parsed afresh does |
+| `pnj2k-oracle` `tests/truncation.rs` | `PNJ2K_CORPUS`, and `PNJ2K_REF_DECODE` for one test | Every prefix decodes, reach never falls, damaged copies decode, every prefix decodes as the resilience reference decodes it, and a codestream extended prefix by prefix decodes each as one parsed afresh does |
 
 The decoder is slow unoptimised, so run the data tests in release:
 
@@ -115,24 +148,45 @@ cargo nextest run -p pnj2k-oracle --features openjpeg --release --run-ignored on
 
 ## Fuzzing
 
-`fuzz/` holds [cargo-fuzz] targets in a workspace of its own: `parse`
-(parsing and probing any bytes), `decode` (decoding any bytes, cut at any
-length and at any discard, within tight limits), `extend` (a codestream
-extended over growing prefixes of any bytes, which must decode each as one
-parsed afresh does) and `encode` (encoding any image, which must decode in
-strict mode at every discard, with every layer where the encoder says, and
-exactly where lossless). Fuzzing needs a nightly toolchain:
+`fuzz/` holds [cargo-fuzz] targets in a workspace of its own. Fuzzing
+needs a nightly toolchain:
 
 ```
 cd fuzz
 cargo +nightly fuzz run -O decode -- -timeout=20 -rss_limit_mb=4096
 ```
 
-Seed the corpus directories (`fuzz/corpus/<target>`, never committed) with
-codestreams of your own; `decode` reads its first two bytes as the decode's
-parameters and the rest as the codestream. On Windows the sanitizer's
-runtime, `clang_rt.asan_dynamic-x86_64.dll`, ships with Visual Studio's
-compilers; put its directory on `PATH`.
+Each target reads its input as follows:
+
+| Target | Input | Checks |
+|---|---|---|
+| `parse` | Any bytes | Probing and parsing in both modes never panic |
+| `decode` | Byte 0: bits 0-2 the levels discarded, bit 3 strict mode, bit 4 planes rather than pixels, bits 5-7 one more than the layers to decode (0 for all). Byte 1: where to cut the data, in 255ths of its length (255 keeps it whole); its bit 0 asks for fixed point, or floating-point planes. The rest: the codestream | Decoding, within tight limits, never panics or allocates past them |
+| `extend` | Bytes 0 and 1: two places to cut the data, in 255ths of its length. Byte 2: bits 0-1 the levels discarded, bit 2 fixed point, bit 3 planes. The rest: the codestream | A codestream extended over the three prefixes decodes each as one parsed afresh does, and its reach is the decode's |
+| `encode` | Bytes 0 and 1: width and height less 1, modulo 128. Byte 2: channels less 1, modulo 5. Bytes 3 and 4: flags for the wavelet, content, weighting, packet lengths, fill, row flip, quality cap and resize. The rest: samples, repeated to fill the image | The codestream parses and decodes in strict mode at every discard, each layer ends where the encoder reports, and a lossless encode decodes to the image |
+
+Corpus directories (`fuzz/corpus/<target>`) are never committed. Seed
+`parse` with codestreams as they are; `decode` and `extend` with the same
+codestreams behind their parameter bytes; `encode` needs no seeds. From the
+conformance data, for example:
+
+```sh
+mkdir -p fuzz/corpus/parse fuzz/corpus/decode fuzz/corpus/extend
+for f in "$PNJ2K_CONFORMANCE"/input/conformance/*.j2[ck]; do
+  n=$(basename "$f")
+  cp "$f" "fuzz/corpus/parse/$n"
+  { printf '\000\377'; cat "$f"; } > "fuzz/corpus/decode/$n"
+  { printf '\125\252\000'; cat "$f"; } > "fuzz/corpus/extend/$n"
+done
+```
+
+On Windows the sanitizer's runtime, `clang_rt.asan_dynamic-x86_64.dll`,
+ships with Visual Studio's compilers; put its directory on `PATH`. A panic
+there aborts past libFuzzer's handlers, so each target saves the input it
+was running itself, as `panic-<hash>` beside libFuzzer's artifacts
+(`fuzz_targets/held.rs`).
+
+## Measuring
 
 `cargo xtask corpus --cache <dir> --out <dir>` samples a Second Life
 viewer's texture cache: the textures it holds whole, grouped by structure,
@@ -140,19 +194,20 @@ a few from each group, and every one with something unusual about it, with
 a `manifest.tsv` describing each. `cargo xtask baseline <dir> --pin <core>`
 times pnj2k, OpenJPEG, hayro-jpeg2000 and j2k on such a sample on one
 pinned core, in release, counts their allocations, and compares every
-decode, the command-line reference's too, with OpenJPEG's; `--only
+decode, the resilience reference's too, with OpenJPEG's; `--only
 OpenJPEG,pnj2k` times just those two. [docs/performance.md] describes the
 method and the numbers.
 
 `pnj2k-oracle`'s `encode_quality` (features `openjpeg` and `quality`)
 compares encoders on such a sample: each texture, decoded at full quality,
 encoded by pnj2k in the configurations named, by OpenJPEG as an
-OpenJPEG-based Second Life viewer uploads, and by the command-line encoder
-in `PNJ2K_REF_ENCODE`; each codestream cut at every layer's size and
-decoded at full size and with levels discarded; each decode scored by PSNR,
-SSIM and SSIMULACRA 2. `--check` decodes every pnj2k codestream in strict
-mode, in OpenJPEG and with `PNJ2K_REF_DECODE`; `--time` times the encoders
-on one thread:
+OpenJPEG-based Second Life viewer uploads, and by the resilience
+reference's encoder in `PNJ2K_REF_ENCODE`; each codestream cut at every
+layer's size and decoded at full size and with levels discarded; each
+decode scored by PSNR, SSIM and SSIMULACRA 2. `--every 5` takes every
+fifth texture. `--check` decodes every pnj2k codestream in strict mode, in
+OpenJPEG and with `PNJ2K_REF_DECODE`; `--time` times the encoders on one
+thread:
 
 ```
 cargo run -p pnj2k-oracle --features openjpeg,quality --release --bin encode_quality -- \
@@ -164,20 +219,27 @@ cargo run -p pnj2k-oracle --features openjpeg,quality --release --bin encode_qua
 `crates/pnj2k-capi/include/pnj2k.h` is generated. After changing the C API,
 run `cargo xtask header` and commit the header with the change.
 
-- Every entry point catches panics (`ffi::catch`), checks every pointer and
-  size, and reads and writes the caller's structs by their `struct_size`
-  (`ffi::read_in`, `ffi::write_out`). A struct the caller fills holds only
-  integers, raw pointers and nullable function pointers, so that any bytes
-  are a value of it; enumerations travel as `uint32_t`.
-- A new struct's first `struct_size` is its whole size; a later field goes at
-  its end, zero meaning its default. Anything that would break a program
-  built against an earlier header raises `PNJ2K_ABI_VERSION`.
+- Every entry point runs inside a guard (`ffi::with` for one that takes a
+  decoder or an encoder, `ffi::guard` otherwise) that catches panics,
+  checks every pointer and size with checked arithmetic, and reads and
+  writes the caller's structs by their `struct_size` (`ffi::read_in`,
+  `ffi::write_out`). A struct the caller fills holds only integers, raw
+  pointers and nullable function pointers, so that any bytes are a value
+  of it; enumerations and statuses travel as `uint32_t`.
+- Every struct's padding is a field named `reserved`, which callers zero
+  and the library refuses otherwise. A struct's smallest `struct_size`
+  (`Versioned::MIN_SIZE`) is its size in the first ABI that had it,
+  written out; a later field goes at its end, zero meaning its default.
+  Anything that would break a program built against an earlier header
+  raises `PNJ2K_ABI_VERSION`.
 - The unit tests in `src/tests.rs` call each entry point as C does, with
   NULL pointers, wrong sizes, short buffers and a panic raised inside its
-  guard (`tests::hook`). `cargo xtask c-test` compiles
-  `ctest/pnj2k_test.c` with the platform's C compiler, warnings as errors,
-  links it to the static library and runs it on a tiny codestream it writes;
-  it fails if the program does not call every function the header declares.
+  guard (`tests::hook`), and check every struct's layout. `cargo xtask
+  c-test` compiles `ctest/pnj2k_test.c` as C99 and as C++11 with the
+  platform's compiler, warnings as errors, links each to the static
+  library and runs both on a tiny codestream it writes; the program checks
+  every struct's layout too, and the task fails if it does not call every
+  function the header declares.
 
 [cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz
 [fearless_simd]: https://crates.io/crates/fearless_simd
