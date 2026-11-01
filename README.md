@@ -139,6 +139,14 @@ command, its options, exit codes and JSON output.
   WebAssembly, with a scalar form elsewhere, every one giving the same
   result bit for bit.
 
+## Compliance
+
+[docs/compliance.md](docs/compliance.md) states which compliance points
+of ITU-T T.803 (ISO/IEC 15444-4) pnj2k meets, in the shape of its
+implementation compliance statement: Profile-0 and Profile-1 codestreams
+at Cclass 0 and Cclass 1, tested against T.803's conformance codestreams
+in lenient and strict mode, and the tests behind each entry.
+
 ## Performance
 
 [docs/performance.md](docs/performance.md) gives the measurements, each

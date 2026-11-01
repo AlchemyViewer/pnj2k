@@ -1,0 +1,130 @@
+# Compliance
+
+pnj2k's decoder implementation compliance statement, in the shape ITU-T
+T.803 (06/2021) | ISO/IEC 15444-4:2021 gives one in its Annex E, with the
+tests behind each entry. Clause and table numbers are T.803's unless they
+name T.800. A claim here holds for what the tests show and no further.
+
+## Settings
+
+T.803 B.2.2 asks a statement to note the settings its claims were tested
+with. Every claim below holds with the default settings:
+
+- `DecodeRequest::new()`, with `reduce` and `components` set to the
+  resolution and components each reference image holds, as B.2.2 allows.
+  The 9/7 wavelet then runs in 32-bit floating point, or 64-bit for
+  components deeper than 16 bits, and coefficients whose bit-planes are
+  not all decoded are reconstructed at the middle of their interval
+  (T.800 E.1, r = 1/2), as A.1.7 suggests.
+- `Mode::Lenient` and `Mode::Strict` alike: each test runs in both.
+- The default `Limits`.
+
+They do not hold with `DecodeRequest::fixed_point`, which runs the 9/7 in
+16-bit fixed point for components of up to 8 bits and misses the tightest
+limits T.803 sets.
+
+For Cclass 0 the test converts the decoder's output as B.2.3 describes:
+it decodes the first three components where a colour transform joins
+them, as floating-point planes, applies the forward transform (T.800
+Formula G-3 or G-9, B.2.3.1.2), rounds, clips and shifts to at most 8 bits
+(B.2.3.1.3 to B.2.3.1.5), and crops to the reference (B.2.3.1.7).
+
+## Table E.1
+
+| Cclass | J2K Profile-0 | J2K Profile-1 | HTJ2K DS0-HT | HTJ2K DS0-HM | HTJ2K DS1-HT | HTJ2K DS1-HM |
+|---|---|---|---|---|---|---|
+| Cclass 0 / Cclass 0h | Supported | Supported | Not supported | Not supported | Not supported | Not supported |
+| Cclass 1 / Cclass 1h | Supported | Supported | Not supported | Not supported | Not supported | Not supported |
+| Cclass 2 / Cclass 2h | No test suite (below) | No test suite (below) | Not supported | Not supported | Not supported | Not supported |
+
+| File format | |
+|---|---|
+| JP2 file | See [JP2 files](#jp2-files) |
+| JPH file | Not supported |
+
+## J2K Profile-0 and Profile-1, Cclass 0 and Cclass 1
+
+Tested against the executable test suite of C.2, in lenient and in strict
+mode, by `crates/pnj2k/tests/conformance.rs`:
+
+| Compliance point | Table | Test | What it compares |
+|---|---|---|---|
+| Profile-0 Cclass 0 | C.1 | `class_0_references_match_at_reduced_resolution`, `class_0_references_match_in_strict_mode` | The 18 reference images of `p0_01` to `p0_16` |
+| Profile-1 Cclass 0 | C.4 | the same | The 8 reference images of `p1_01` to `p1_07` |
+| Profile-0 Cclass 1 | C.6 | `profile_0_and_1_streams_decode_within_t803_limits`, `profile_0_and_1_streams_decode_in_strict_mode` | Every component the table lists of `p0_01` to `p0_16`: 35 reference images |
+| Profile-1 Cclass 1 | C.7 | the same | Every component the table lists of `p1_01` to `p1_07`: 17 reference images |
+
+Each decoded component lies within its reference's peak error and mean
+squared error (B.2.4, B.2.5). Cclass 0 compares component 0 at the
+resolution its table gives; Cclass 1 every listed component. The
+codestreams and references are the ISO/IEC 15444-4 set, version 1.5, as
+OpenJPEG's test data repository holds it: `cargo xtask testdata` fetches
+it, and CONTRIBUTING.md says how to run the tests, which CI runs on Linux.
+
+Annex A's parameters for these classes (W, H, C, Ncb, Ncomp, Lbody, M, P,
+B, TL, L, every progression, tile-part and precinct) all lie within the
+default `Limits` and what the decoder implements, as the Cclass 2 table
+below sets out. The suite exercises them only as far as its codestreams
+reach, and so do these tests.
+
+## Cclass 2
+
+T.803 defines no test suite for Cclass 2 (E.2), so pnj2k makes no Cclass 2
+claim. Against Table A.1's Cclass 2 parameters, and Cclass 1's for
+comparison, it supports this:
+
+| Parameter | Cclass 1 | Cclass 2 | pnj2k |
+|---|---|---|---|
+| W × H | 2048 × 2048 | 16384 × 16384 | 65535 × 65535 by default (`max_width`, `max_height`, `max_area`). Decoded into a plane, one 16384 × 16384 component takes 1 GiB of 32-bit samples, the whole of the default `max_decoded_bytes`, which a caller decoding such images raises |
+| C | 4 | 256 | 16384 by default (`max_components`) |
+| Ncb | 66 048 | 268 468 224 | 2^24 code-blocks in each tile by default (`max_code_blocks`), so a tile of more needs the limit raised; the layout of one tile within 256 MiB by default (`max_layout_bytes`) |
+| Ncomp | 256 | 16 384 | 16384, as C |
+| Lbody | 2^23 bytes | 2^30 bytes | No limit of its own: the data is read as handed, and what its packets add to a tile's layout counts towards `max_layout_bytes` |
+| M | 15 | 30 | 62 bit-planes; a code-block of more decodes its 62 most significant and drops the passes of the rest, as A.1.6 allows |
+| P | 16-bit fixed point | 32-bit floating point | 32-bit floating point, 64-bit for components deeper than 16 bits |
+| B | 12 | 16 | The 5/3 and the reversible colour transform in integers, for components of 1 to 38 bits |
+| TL | 7 | 12 | 32 decomposition levels, any of them discarded |
+| L | 255 | 65 535 | 65535 layers |
+| Progressions, tile-parts, precincts | All, up to Ncb and Lbody | All, up to Ncb and Lbody | Every progression order and progression order change, every tile-part, every precinct |
+
+The tests above exercise these only as far as the Cclass 0 and 1 suites
+do. Beyond them, OpenJPEG's nonregression files
+(`crates/pnj2k/tests/nonregression.rs`) hold the decoder to its limits,
+with no panic, on damaged and hostile input.
+
+## JP2 files
+
+> **Placeholder.** JP2 reading, tested by Annex G's procedure against
+> `file1.jp2` to `file9.jp2` and their references, is stated here once
+> that test lands.
+
+## HTJ2K and JPH
+
+Not supported. HTJ2K (ITU-T T.814 | ISO/IEC 15444-15) codestreams, and
+codestreams whose code-block style asks for HT code-blocks, fail with
+`Error::Unsupported`, as do JPH files; the nonregression test holds
+OpenJPEG's HTJ2K codestreams and JPH file to that.
+
+## Encoder
+
+Annex D, which is informative, has an encoder compliant when the
+reference decoder of ITU-T T.804 | ISO/IEC 15444-5 fully decodes its
+codestreams, over the images and parameters it is designed for. pnj2k's
+encoder writes the parameters the README's "Known limits" list, Second
+Life's upload profile a preset of them, and has not been run against
+T.804's reference decoder, so it makes no Annex D claim. Other decoders
+stand in for it:
+
+- The `encode` fuzz target checks that every codestream it makes parses
+  and decodes in pnj2k's strict mode at every discard, that each quality
+  layer ends where the encoder reports, and that a lossless encode decodes
+  to its image. The encoder's unit tests decode their codestreams in
+  strict mode too.
+- `tests/encode_params.rs` encodes valid combinations of the encoder's
+  parameters and decodes each in strict mode at every reduction and layer
+  count, lossless ones exactly; `pnj2k-oracle`'s twin decodes the same
+  encodes in OpenJPEG, the 5/3 bit for bit and the 9/7 within 2.
+- `pnj2k-oracle`'s `encode_quality --check` decodes each encode of a
+  sample of Second Life textures in pnj2k's strict mode, in OpenJPEG and
+  in the resilience reference (CONTRIBUTING.md); it runs where such a
+  sample is at hand, not in CI.
