@@ -316,4 +316,7 @@ In lenient mode:
   files that are not JP2 compatible and other formats are
   `Error::Unsupported`. A file with no file type box is read as JP2.
 - **Broken JP2 boxes.** A box inside a whole header box that does not fit,
-  or a whole file with no codestream box, is `Error::Invalid`.
+  or a whole file with no codestream box, is `Error::Invalid`. Of the
+  colour specification boxes, a reader uses only the first of method 1 or
+  2 and ignores the rest (I.3.3), so only that one must be whole: a later
+  one cut short is ignored, and so is any box of another method.

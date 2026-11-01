@@ -33,8 +33,12 @@ pub struct Jp2Header {
     pub height: u32,
     /// The component count the image header box gives.
     pub components: u16,
-    /// The colour specification boxes of methods 1 and 2, in file order;
-    /// those of other methods are skipped.
+    /// The colour specification boxes of methods 1 and 2, in file order.
+    /// A JP2 reader uses the first and ignores the rest (T.800 I.3.3): a
+    /// later box that is cut short is left out rather than failing the
+    /// parse.
+    /// Boxes of other methods are ignored whole, as I.5.3.3 says, and the
+    /// precedence and approximation fields of every box are ignored.
     pub colour: Vec<Colour>,
     /// The palette, where the file has one.
     pub palette: Option<Palette>,
@@ -260,15 +264,27 @@ fn read_header(data: &[u8], range: Range<usize>, h: &mut Jp2Header) -> Result<()
                 h.components = r.u16().ok_or(invalid("JP2 image header"))?;
             }
             COLR => {
-                let method = r.u8().ok_or(invalid("JP2 colour specification"))?;
+                // PREC and APPROX are ignored, as T.800 I.5.3.3 says readers
+                // do. A reader uses only the first box of method 1 or 2
+                // (I.3.3), so damage in a later one is ignored with it.
+                let method = r.u8();
                 let _precedence = r.u8();
                 let _approximation = r.u8();
-                match method {
-                    1 => h.colour.push(Colour::Enumerated(
-                        r.u32().ok_or(invalid("JP2 colour specification"))?,
-                    )),
-                    2 => h.colour.push(Colour::Icc(r.rest().to_vec())),
-                    _ => {}
+                let colour = match method {
+                    Some(1) => r.u32().map(Colour::Enumerated),
+                    Some(2) => Some(Colour::Icc(r.rest().to_vec())),
+                    Some(_) => {
+                        pos = b.contents.end;
+                        continue;
+                    }
+                    None => None,
+                };
+                match colour {
+                    Some(c) => h.colour.push(c),
+                    None if h.colour.is_empty() => {
+                        return Err(invalid("JP2 colour specification"));
+                    }
+                    None => {}
                 }
             }
             PCLR => h.palette = Some(read_palette(&mut r).ok_or(invalid("JP2 palette"))?),
@@ -487,6 +503,48 @@ mod tests {
         f.extend(boxed(b"free", &[0; 4]));
         assert_eq!(read(&f).map(|r| r.0), Err(Error::Truncated));
         assert_eq!(find_codestream(&f), Err(Error::Truncated));
+    }
+
+    /// A file with `boxes` in its header box after its image header box.
+    fn with_header_boxes(boxes: &[Vec<u8>]) -> Vec<u8> {
+        let mut f = SIGNATURE.to_vec();
+        f.extend(boxed(b"ftyp", b"jp2 \0\0\0\0jp2 "));
+        let mut jp2h = boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, 3, 7, 7, 0, 0]);
+        for b in boxes {
+            jp2h.extend_from_slice(b);
+        }
+        f.extend(boxed(b"jp2h", &jp2h));
+        f.extend(boxed(b"jp2c", b"\xff\x4f\xff\x51"));
+        f
+    }
+
+    #[test]
+    fn only_the_first_colour_specification_must_be_whole() {
+        // A reader uses the first colour specification box and ignores the
+        // rest (T.800 I.3.3), so damage in a later one is no error.
+        let f = with_header_boxes(&[
+            boxed(b"colr", &[1, 0, 0, 0, 0, 0, 18]),
+            boxed(b"colr", &[1, 0, 0, 0, 16]),
+            boxed(b"colr", &[2, 0, 0]),
+        ]);
+        let (_, h) = read(&f).unwrap();
+        assert_eq!(h.colour[0], Colour::Enumerated(18));
+        assert_eq!(h.colour.len(), 2);
+        // A box of another method is ignored whole, wherever it lies.
+        let f = with_header_boxes(&[
+            boxed(b"colr", &[3, 0, 0]),
+            boxed(b"colr", &[1, 1, 1, 0, 0, 0, 17]),
+        ]);
+        assert_eq!(read(&f).unwrap().1.colour, vec![Colour::Enumerated(17)]);
+        // The first is still read whole.
+        let f = with_header_boxes(&[boxed(b"colr", &[1, 0, 0, 0, 16])]);
+        assert!(matches!(
+            read(&f),
+            Err(Error::Invalid {
+                what: "JP2 colour specification",
+                ..
+            })
+        ));
     }
 
     #[test]
