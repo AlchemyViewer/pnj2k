@@ -1152,8 +1152,8 @@ typedef struct pnj2k_buffer {
 #define PNJ2K_BUFFER_TOO_SMALL 11
 
 /**
- * The allocator for memory handed to the caller, the caller's or the
- * system's, returned NULL.
+ * An allocator returned NULL: the caller's, or the system's for memory
+ * handed to the caller or for a decode's samples and working planes.
  */
 #define PNJ2K_OUT_OF_MEMORY 12
 

@@ -310,6 +310,15 @@ fn statuses_are_uint32_t() {
     assert!(header.contains("pnj2k_status pnj2k_decode("));
 }
 
+/// Memory the system refuses the library gives the status memory the
+/// caller's allocator refuses does.
+#[test]
+fn refused_memory_is_out_of_memory() {
+    let fail = crate::ffi::Fail::from(pnj2k::Error::OutOfMemory);
+    assert_eq!(fail.status(), PNJ2K_OUT_OF_MEMORY);
+    assert_eq!(fail.message(), "the system refused memory");
+}
+
 #[test]
 fn version_is_the_crate_version() {
     // SAFETY: a static string.

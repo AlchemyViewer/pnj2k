@@ -63,8 +63,8 @@ pub const PNJ2K_INVALID_ARGUMENT: pnj2k_status = 10;
 /// a row. A source buffer that is too short is `PNJ2K_INVALID_REQUEST`.
 pub const PNJ2K_BUFFER_TOO_SMALL: pnj2k_status = 11;
 
-/// The allocator for memory handed to the caller, the caller's or the
-/// system's, returned NULL.
+/// An allocator returned NULL: the caller's, or the system's for memory
+/// handed to the caller or for a decode's samples and working planes.
 pub const PNJ2K_OUT_OF_MEMORY: pnj2k_status = 12;
 
 /// A bug in pnj2k: a panic, caught at the boundary. The decoder or encoder

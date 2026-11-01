@@ -54,6 +54,10 @@ pub enum Error {
     /// The request cannot be met for this codestream.
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
+    /// The system refused memory: for a decode's samples or working
+    /// planes, which may be more than the address space can hold.
+    #[error("the system refused memory")]
+    OutOfMemory,
     /// The data passed to a decode, a reach or an extend does not begin with
     /// the data the codestream was parsed from: it is shorter, or its first
     /// bytes, as many as were parsed, differ from them. They are compared

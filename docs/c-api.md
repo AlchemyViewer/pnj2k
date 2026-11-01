@@ -99,7 +99,9 @@ and the library's tests and the C test program check them.
   happened in, which can be used again. Memory handed to the program comes
   from an allocator that may return NULL, which gives `PNJ2K_OUT_OF_MEMORY`;
   the library's working memory comes from the system allocator, and the
-  library aborts where that fails, as Rust does.
+  library aborts where that fails, as Rust does, but for a decode's samples
+  and working planes, which it reserves first and gives
+  `PNJ2K_OUT_OF_MEMORY` for where the system refuses them.
 - **Data is borrowed, never kept.** Each call is handed the bytes it reads;
   nothing holds on to them after it returns.
 
@@ -475,7 +477,7 @@ apart (0 for packed), and are checked before the resize:
 | `PNJ2K_CANCELLED` | the token was raised |
 | `PNJ2K_INVALID_ARGUMENT` | a NULL pointer, a wrong `struct_size`, a `reserved` field set, an unknown value or flag, a stride whose rows run past any buffer, a struct still holding memory the library allocated |
 | `PNJ2K_BUFFER_TOO_SMALL` | an output buffer or its stride is too small |
-| `PNJ2K_OUT_OF_MEMORY` | the allocator for memory handed to the program, the program's or the system's, returned NULL |
+| `PNJ2K_OUT_OF_MEMORY` | an allocator returned NULL: the program's, or the system's for memory handed to the program or for a decode's samples and working planes |
 | `PNJ2K_INTERNAL` | a bug in pnj2k, caught; the decoder or encoder is reset |
 
 [cargo-c]: https://github.com/lu-zero/cargo-c

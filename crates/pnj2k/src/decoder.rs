@@ -346,10 +346,11 @@ impl Decoder {
     /// codestream: components not in the image, more levels discarded than
     /// 32 or than a tile-component decoded has, a format whose channels are
     /// not as many as the image's, more than four channels with no format,
-    /// or channels of different sizes; and where the system refuses memory
-    /// for the samples. [`Error::DataMismatch`] where `data` is not the data
-    /// parsed or a longer prefix of it; [`Error::LimitExceeded`] where the
-    /// output and the working memory together pass
+    /// or channels of different sizes. [`Error::OutOfMemory`] where the
+    /// system refuses memory for the samples or the working planes.
+    /// [`Error::DataMismatch`] where `data` is not the data parsed or a
+    /// longer prefix of it; [`Error::LimitExceeded`] where the output and
+    /// the working memory together pass
     /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes);
     /// [`Error::Unsupported`] for a code-block of more than 62 bit-planes;
     /// [`Error::Invalid`] for a JP2 component mapping that names a component
@@ -572,7 +573,7 @@ impl Decoder {
         let mut planes: Vec<Plane> = planes
             .into_iter()
             .map(|(rect, comp, wide)| {
-                let len = usize::try_from(rect.area()).map_err(|_| output::NO_MEMORY)?;
+                let len = usize::try_from(rect.area()).map_err(|_| Error::OutOfMemory)?;
                 let samples = match (req.float_planes, wide) {
                     (false, false) => Samples::I32(output::filled(len, 0)?),
                     (false, true) => Samples::I64(output::filled(len, 0)?),
@@ -1091,7 +1092,7 @@ fn decode_component<T: FromCoefficient>(
         let rr = res.rect;
         out.clear();
         out.try_reserve_exact(area_len(rr)?)
-            .map_err(|_| output::NO_MEMORY)?;
+            .map_err(|_| Error::OutOfMemory)?;
         synthesize_level(
             &ll,
             &view(0),
@@ -1258,7 +1259,7 @@ fn wide_work(cs: &Codestream, p: &TileParams, tile: &Tile, c: usize, top: u8) ->
 
 /// The samples of `rect`, where they can be held in memory.
 fn area_len(rect: Rect) -> Result<usize, Error> {
-    usize::try_from(rect.area()).map_err(|_| output::NO_MEMORY)
+    usize::try_from(rect.area()).map_err(|_| Error::OutOfMemory)
 }
 
 /// How component `c` of a tile is synthesised.
@@ -1587,7 +1588,7 @@ impl Shape {
         (self.width as usize)
             .checked_mul(self.height as usize)
             .and_then(|v| v.checked_mul(self.format.channels()))
-            .ok_or(output::NO_MEMORY)
+            .ok_or(Error::OutOfMemory)
     }
 
     /// The bytes of the pixels.
@@ -1940,7 +1941,7 @@ fn widen(w: &mut Work, int: bool, float: bool) -> Result<(), Error> {
     fn wider<A: Copy, B: From<A>>(v: &[A]) -> Result<Vec<B>, Error> {
         let mut out = Vec::new();
         out.try_reserve_exact(v.len())
-            .map_err(|_| output::NO_MEMORY)?;
+            .map_err(|_| Error::OutOfMemory)?;
         out.extend(v.iter().map(|&s| B::from(s)));
         Ok(out)
     }

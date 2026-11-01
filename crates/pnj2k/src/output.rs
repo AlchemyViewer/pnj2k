@@ -482,14 +482,11 @@ pub(crate) fn buffer_len(
         .ok_or(Error::InvalidRequest("the buffer is longer than memory"))
 }
 
-/// What a decode fails with where the system refuses memory for samples.
-pub(crate) const NO_MEMORY: Error =
-    Error::InvalidRequest("the system refused memory for the samples");
-
-/// `len` copies of `v`, or [`NO_MEMORY`] where the system refuses them.
+/// `len` copies of `v`, or [`Error::OutOfMemory`] where the system refuses
+/// them.
 pub(crate) fn filled<T: Clone>(len: usize, v: T) -> Result<Vec<T>, Error> {
     let mut out = Vec::new();
-    out.try_reserve_exact(len).map_err(|_| NO_MEMORY)?;
+    out.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
     out.resize(len, v);
     Ok(out)
 }
@@ -585,6 +582,11 @@ fn write_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_the_system_refuses_is_out_of_memory() {
+        assert_eq!(filled(usize::MAX, 0u8), Err(Error::OutOfMemory));
+    }
 
     #[test]
     fn scaling_rounds_to_the_nearest_output_value() {
