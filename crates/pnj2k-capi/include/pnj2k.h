@@ -1020,8 +1020,9 @@ typedef struct pnj2k_encode_params {
   uint32_t resize_height;
   /**
    * The last lossy layer's size as a fraction of the raw image's bytes,
-   * above 0 and at most 1; 0 for an eighth. Any other value is
-   * `PNJ2K_INVALID_ARGUMENT`.
+   * above 0 and at most 1, a layer as large as the raw image; 0 for an
+   * eighth. A fraction worth fewer than 600 bytes gives one lossy layer
+   * of 600 bytes. Any other value is `PNJ2K_INVALID_ARGUMENT`.
    */
   float rate;
   /**

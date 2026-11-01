@@ -426,7 +426,7 @@ defaults: lossy colour, the library's error weighting, no comment.
 | `content` | `PNJ2K_CONTENT_COLOUR`; `PNJ2K_CONTENT_DATA` for packed maps (no colour transform, equal weights); `PNJ2K_CONTENT_NORMAL` for normal maps (renormalised when resized; lossless with whichever colour transform gives less) |
 | `weighting` | `PNJ2K_WEIGHTING_DEFAULT`, `_OFF`, `_CHROMA`, or `_DISTANCE` with `pixels_per_degree` above 0 |
 | `resize_width`, `resize_height` | resize first: colour in linear light, normals renormalised |
-| `rate` | the last lossy layer as a fraction of the raw image, above 0 and at most 1; 0 for an eighth |
+| `rate` | the last lossy layer as a fraction of the raw image, above 0 and at most 1, and at least 600 bytes; 0 for an eighth |
 | `quality_cap` | the mean squared error per sample past which no passes are added, above 0; 0 for the default (a cap of 0 would add every pass, which `PNJ2K_ENCODE_NO_QUALITY_CAP` asks for) |
 
 The encode flags are bits 16 to 20, apart from the decode flags: an encode
