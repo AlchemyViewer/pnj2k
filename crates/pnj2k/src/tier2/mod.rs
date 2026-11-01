@@ -40,6 +40,18 @@ use bits::Bad;
 use progression::{Order, Packet};
 use tagtree::Node;
 
+/// The SOP marker (T.800 A.8.1), which begins a six-byte segment.
+const SOP: [u8; 2] = [0xFF, 0x91];
+/// The EPH marker (T.800 A.8.2).
+const EPH: [u8; 2] = [0xFF, 0x92];
+
+/// Whether `rest`, fewer bytes than a marker segment takes, is where the
+/// data ends inside `marker`'s segment: it is empty or begins as `marker`
+/// does.
+fn marker_prefix(rest: &[u8], marker: [u8; 2]) -> bool {
+    marker.starts_with(&rest[..rest.len().min(2)])
+}
+
 /// Whether `len` bytes from `pos` lie within `end`, measured as the room
 /// left rather than as `pos + len`, which can wrap where `usize` is 32
 /// bits.
@@ -87,6 +99,19 @@ struct Entry {
     /// The most coding passes the code-block's bit-planes allow (T.800
     /// D.1): its data past them is never decoded.
     max_passes: u32,
+}
+
+/// What follows a packet header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Eph {
+    /// The coding style promises no EPH marker.
+    Unpromised,
+    /// The EPH marker the coding style promises.
+    Found,
+    /// The data or packed headers end where the marker would be.
+    Cut,
+    /// Something other than the marker.
+    Missing,
 }
 
 /// A change a packet made, as the state before it.
@@ -217,6 +242,9 @@ struct Reader<'a, 'w> {
     s: &'a mut Scratch,
     w: &'w mut Warnings,
     error: Option<Error>,
+    /// Whether the data ends before the codestream does, so that a longer
+    /// prefix may bring more tile-parts of the tile.
+    truncated: bool,
     /// Whether changes are logged.
     logging: bool,
     /// Whether the header being read gives a code-block more coding passes
@@ -342,6 +370,7 @@ pub(crate) fn read(
         s,
         w,
         error: None,
+        truncated: cs.warnings().contains(&Warning::Truncated),
         logging: resume.is_some(),
         too_many_passes: false,
         reread: None,
@@ -479,6 +508,33 @@ impl Reader<'_, '_> {
         ControlFlow::Break(())
     }
 
+    /// The data ends inside the packet that began at `start`: a longer
+    /// prefix reads it again, and nothing more of the tile-part is read.
+    fn cut_data(&mut self, start: At) -> ControlFlow<()> {
+        self.pos = self.s.parts[self.part].end;
+        self.reread_from(start);
+        ControlFlow::Continue(())
+    }
+
+    /// The packed headers end inside the header of the packet that began
+    /// at `start`, where a later tile-part's PPT segment may hold the rest
+    /// of it: a longer prefix reads it again.
+    fn cut_headers(&mut self, start: At) -> ControlFlow<()> {
+        self.packed_pos = self.s.packed.len();
+        self.reread_from(start);
+        ControlFlow::Continue(())
+    }
+
+    /// A packet holds values that cannot be right: the rest of its
+    /// tile-part is not read, nor, where PPT holds the headers, the rest of
+    /// the tile, for every longer prefix too.
+    fn damage(&mut self) -> ControlFlow<()> {
+        self.end_part();
+        self.ended = true;
+        self.headers_ended |= self.headers == Headers::PerTile;
+        self.warn(Warning::BadPacketHeader { tile: self.tile })
+    }
+
     fn packet(&mut self, pkt: Packet, tile: &mut Tile) -> ControlFlow<()> {
         #[cfg(test)]
         {
@@ -519,19 +575,22 @@ impl Reader<'_, '_> {
             return self.give_back(tile, pkt, at);
         }
         let start = self.at();
-        let part_end = self.s.parts[self.part].end;
-        let whole = self.s.parts[self.part].whole;
-        if self.headers == Headers::PerTile && self.pos >= part_end {
+        let part = self.s.parts[self.part];
+        if self.headers == Headers::PerTile && self.pos >= part.end {
             // A PPT header past the last tile-part's data: a later
             // tile-part may hold its packet's bodies.
             self.reread_from(start);
         }
         let data = self.data;
-        if self.sop
-            && data.get(self.pos..self.pos + 2) == Some(&[0xFF, 0x91])
-            && fits(self.pos, 6, part_end)
-        {
-            self.pos += 6;
+        if self.sop {
+            let rest = &data[self.pos..part.end];
+            if rest.starts_with(&SOP) && fits(self.pos, 6, part.end) {
+                self.pos += 6;
+            } else if !part.whole && !rest.is_empty() && rest.len() < 6 && marker_prefix(rest, SOP)
+            {
+                // The data ends inside what may be an SOP marker segment.
+                return self.cut_data(start);
+            }
         }
 
         let c = usize::from(pkt.comp);
@@ -539,73 +598,51 @@ impl Reader<'_, '_> {
         self.s.entries.clear();
         self.s.lens.clear();
         self.too_many_passes = false;
-        let base = match self.headers {
-            Headers::Inline => self.pos,
-            _ => self.packed_pos,
-        };
         let packed = std::mem::take(&mut self.s.packed);
-        let slice = match self.headers {
-            Headers::Inline => &data[self.pos..part_end],
+        let header = match self.headers {
+            Headers::Inline => &data[self.pos..part.end],
             _ => &packed[self.packed_pos..],
         };
-        let mut bits = Bits::new(slice);
+        let mut bits = Bits::new(header);
         let outcome = self
             .read_header(&mut bits, pkt, tile, style)
             .and_then(|nonempty| bits.align().map(|()| nonempty));
         let consumed = bits.consumed();
-        let mut eph_missing = false;
-        if outcome.is_ok() {
-            match self.headers {
-                Headers::Inline => {
-                    self.pos = base + consumed;
-                    if self.eph {
-                        if data.get(self.pos..self.pos + 2) == Some(&[0xFF, 0x92])
-                            && fits(self.pos, 2, part_end)
-                        {
-                            self.pos += 2;
-                        } else {
-                            eph_missing = true;
-                        }
-                    }
-                }
-                _ => {
-                    self.packed_pos = base + consumed;
-                    if self.eph {
-                        if packed.get(self.packed_pos..self.packed_pos + 2) == Some(&[0xFF, 0x92]) {
-                            self.packed_pos += 2;
-                        } else {
-                            eph_missing = true;
-                        }
-                    }
-                }
-            }
-        }
+        let rest = &header[consumed..];
+        let eph = if !self.eph {
+            Eph::Unpromised
+        } else if rest.starts_with(&EPH) {
+            Eph::Found
+        } else if rest.len() < 2 && marker_prefix(rest, EPH) {
+            Eph::Cut
+        } else {
+            Eph::Missing
+        };
         self.s.packed = packed;
+        // Where the data, or the packed headers, end inside a packet that a
+        // longer prefix may hold whole, that is truncation; otherwise the
+        // packet is damaged.
+        let cut = |r: &mut Self| match r.headers {
+            Headers::Inline if !part.whole => Some(r.cut_data(start)),
+            Headers::PerTile if r.truncated => Some(r.cut_headers(start)),
+            _ => None,
+        };
         let nonempty = match outcome {
             Ok(n) => n,
-            Err(bad) => {
-                // In a tile-part cut short by the end of the data, a cut
-                // header is the truncation the parse reported.
-                let damaged =
-                    matches!(bad, Bad::Invalid) || whole || self.headers != Headers::Inline;
-                self.end_part();
-                if damaged {
-                    if self.headers == Headers::PerTile && matches!(bad, Bad::Short) {
-                        // A PPT header the packed headers cut short: a later
-                        // tile-part's segment may hold the rest of it.
-                        self.reread_from(start);
-                    } else {
-                        // Damage ends the tile-part for every longer prefix.
-                        self.ended = true;
-                        self.headers_ended |= self.headers == Headers::PerTile;
-                    }
-                    return self.warn(Warning::BadPacketHeader { tile: self.tile });
-                }
-                self.reread_from(start);
-                return ControlFlow::Continue(());
-            }
+            Err(Bad::Short) => return cut(self).unwrap_or_else(|| self.damage()),
+            Err(Bad::Invalid) => return self.damage(),
         };
-        if eph_missing {
+        let taken = consumed + if eph == Eph::Found { 2 } else { 0 };
+        match self.headers {
+            Headers::Inline => self.pos += taken,
+            _ => self.packed_pos += taken,
+        }
+        if eph == Eph::Cut
+            && let Some(flow) = cut(self)
+        {
+            return flow;
+        }
+        if matches!(eph, Eph::Cut | Eph::Missing) {
             self.warn(Warning::MissingEph { tile: self.tile })?;
         }
         if self.too_many_passes {
@@ -622,7 +659,7 @@ impl Reader<'_, '_> {
                 for k in 0..entry.count {
                     let (passes, len) = self.s.lens[(entry.lens + k) as usize];
                     let len = len as usize;
-                    if overrun || !fits(self.pos, len, part_end) {
+                    if overrun || !fits(self.pos, len, part.end) {
                         overrun = true;
                         if !tile.blocks[bi].closed {
                             self.note(Change::Block(entry.block, tile.blocks[bi]));
@@ -648,12 +685,16 @@ impl Reader<'_, '_> {
             }
         }
         if overrun {
-            self.pos = part_end;
-            if whole {
-                return self.warn(Warning::BadPacketHeader { tile: self.tile });
+            // The bodies run past the data the tile-part holds: where the
+            // data's end cut it short, or where, under PPT, they lie in a
+            // later tile-part a longer prefix may bring, that is
+            // truncation.
+            let later = self.headers == Headers::PerTile && start.pos >= part.end;
+            if !part.whole || later && self.truncated {
+                return self.cut_data(start);
             }
-            self.reread_from(start);
-            return ControlFlow::Continue(());
+            self.pos = part.end;
+            return self.warn(Warning::BadPacketHeader { tile: self.tile });
         }
         let precinct = &mut tile.precincts[pkt.index as usize];
         if precinct.complete == pkt.layer {
@@ -1308,6 +1349,121 @@ mod tests {
         assert_eq!(fresh.0.len(), 2);
         assert_eq!(fresh.1, []);
         assert_eq!(resumed, fresh);
+    }
+
+    /// Two layers with an EPH marker after each header: the first layer's
+    /// packet empty, the second's one pass of four bytes. Gives the data
+    /// and where the first header ends.
+    fn eph_after_an_empty_packet() -> (Vec<u8>, usize) {
+        let mut b = main_header(1, 0x04);
+        // The second header: the block included at the second layer, no
+        // zero bit-planes, one pass of four bytes.
+        let body = [
+            0x00, 0xFF, 0x92, 0xB2, 0x00, 0xFF, 0x92, 0x81, 0x42, 0x24, 0x18,
+        ];
+        tile_part(&mut b, 0, 1, &[], &body, 0);
+        let first = b.len() - body.len() + 1;
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        (b, first)
+    }
+
+    /// Reading resumed past an EPH marker the shorter prefix had not
+    /// reached reads as a fresh read of the whole: the packet before it is
+    /// read again, not taken as whole with the marker missing.
+    #[test]
+    fn an_eph_a_prefix_cuts_is_read_again() {
+        let (b, first) = eph_after_an_empty_packet();
+        let (resumed, fresh) = resumed_and_fresh(&b, &[first, first + 1]);
+        assert_eq!(fresh.0.len(), 1);
+        assert_eq!(fresh.1, []);
+        assert_eq!(resumed, fresh);
+    }
+
+    /// Data that ends before an EPH marker is truncation, not a missing
+    /// marker.
+    #[test]
+    fn an_eph_the_data_has_not_reached_is_not_missing() {
+        let (b, first) = eph_after_an_empty_packet();
+        for len in [first, first + 1] {
+            assert_eq!(fresh(&b[..len]), (vec![], vec![]), "{len} bytes");
+        }
+    }
+
+    /// The PPT form: the first layer's header ends the first tile-part's
+    /// segment and its EPH marker begins the second's.
+    #[test]
+    fn an_eph_in_the_next_ppt_segment_is_read_again() {
+        let mut b = main_header(1, 0x04);
+        let mut ppt = Vec::new();
+        segment(&mut ppt, 0xFF61, &[0, 0xE4]);
+        tile_part(&mut b, 0, 2, &ppt, &[0x81, 0x42, 0x24, 0x18], 0);
+        let cut = b.len();
+        let mut ppt = Vec::new();
+        segment(&mut ppt, 0xFF61, &[0, 0xFF, 0x92, 0xC8, 0xFF, 0x92]);
+        tile_part(&mut b, 1, 2, &ppt, &[0x13, 0x57, 0x9B, 0x2E], 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(fresh(&b[..cut]), (vec![], vec![]));
+        let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
+        assert_eq!(fresh.0.len(), 2);
+        assert_eq!(fresh.1, []);
+        assert_eq!(resumed, fresh);
+    }
+
+    /// An SOP marker segment the data cuts short is truncation: the packet
+    /// after it is read once the rest arrives.
+    #[test]
+    fn an_sop_a_prefix_cuts_is_read_again() {
+        let mut b = header(1, 0x02, 1, 0);
+        let body = [
+            0xFF, 0x91, 0x00, 0x04, 0x00, 0x00, 0xE4, 0x11, 0x22, 0x33, 0x44,
+        ];
+        tile_part(&mut b, 0, 1, &[], &body, 0);
+        let start = b.len() - body.len();
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        for len in start + 1..start + 6 {
+            assert_eq!(fresh(&b[..len]), (vec![], vec![]), "{len} bytes");
+        }
+        let prefixes: Vec<usize> = (start + 1..start + 6).collect();
+        let (resumed, fresh) = resumed_and_fresh(&b, &prefixes);
+        assert_eq!(fresh.0.len(), 1);
+        assert_eq!(resumed, fresh);
+    }
+
+    /// A tile-part whose length is 0 runs to EOC (T.800 A.4.2): a prefix
+    /// that ends inside its packet data before EOC is truncation, and
+    /// the tile-part's end stays open as the prefix grows.
+    #[test]
+    fn a_tile_part_of_no_length_cut_short_is_truncation() {
+        use crate::{Codestream, Mode};
+        let mut b = header(1, 0, 1, 0);
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0x93]);
+        b.extend_from_slice(&[0xE4, 0x11, 0x22, 0x33, 0x44]);
+        let cut = b.len() - 2;
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(fresh(&b[..cut]), (vec![], vec![]));
+        let ends: Vec<usize> = [cut, cut + 1]
+            .iter()
+            .map(|&len| {
+                let cs = Codestream::parse(&b[..len], Mode::Lenient).unwrap();
+                cs.tile_parts[0].claimed_end
+            })
+            .collect();
+        assert_eq!(ends[0], ends[1]);
+        let (resumed, fresh) = resumed_and_fresh(&b, &[cut, cut + 1]);
+        assert_eq!(fresh.0.len(), 1);
+        assert_eq!(resumed, fresh);
+    }
+
+    /// PPT headers whose packets' bodies lie in a tile-part the data has
+    /// not reached are truncation, not damage.
+    #[test]
+    fn ppt_bodies_not_yet_arrived_are_truncation() {
+        let mut b = main_header(1, 0);
+        let mut ppt = Vec::new();
+        segment(&mut ppt, 0xFF61, &[0, 0xE4, 0xC8]);
+        tile_part(&mut b, 0, 2, &ppt, &[0x11, 0x22, 0x33, 0x44], 0);
+        let (contributions, warnings) = fresh(&b);
+        assert_eq!((contributions.len(), warnings), (1, vec![]));
     }
 
     #[test]

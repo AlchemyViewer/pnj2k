@@ -67,6 +67,7 @@ pub(crate) struct TilePart {
     pub(crate) data_start: usize,
     /// Where the tile-part's length says it ends, which may lie past the
     /// data parsed: a longer prefix of the same data holds more of it.
+    /// `usize::MAX` for a length of 0 whose EOC the data has not reached.
     pub(crate) claimed_end: usize,
     /// The packet headers PPM gives this tile-part, as ranges of the data.
     pub(crate) ppm: Vec<Range<usize>>,
@@ -1017,6 +1018,8 @@ impl<'a> Parser<'a> {
                 Ok((end, e, end))
             }
             (None, Some(f)) if self.code(f) == Some(EOC) => Ok((f, f, f)),
+            // A length of 0 runs to EOC, which a longer prefix may bring.
+            (None, None) if end == data.len() => Ok((end, usize::MAX, end)),
             (None, None) => Ok((end, end, end)),
             (_, found) => {
                 self.w.push(Warning::LengthMismatch { offset: sot })?;
