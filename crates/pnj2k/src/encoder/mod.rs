@@ -206,14 +206,18 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidRequest`] for an image of no samples, of more than
-    /// 32,768 a side or of no or more than 16 channels, or a buffer too
-    /// short for its rows or a stride whose rows no buffer can hold; for a
-    /// size to resize to of no samples or more
-    /// than 32,768 a side; for a rate that is not finite and positive, or a
-    /// quality cap that is negative or not finite; for a comment longer
-    /// than 65,531 bytes; or for coded data longer than one tile-part can
-    /// hold, 4 GiB.
+    /// [`Error::InvalidRequest`] for:
+    ///
+    /// - an image of no samples, of more than 32,768 per side, or of no or
+    ///   more than 16 channels;
+    /// - a buffer too short for the image's rows, or a stride whose rows no
+    ///   buffer can hold;
+    /// - a size to resize to of no samples or more than 32,768 per side;
+    /// - a rate that is not finite and positive, or a quality cap that is
+    ///   negative or not finite;
+    /// - a comment with a character ISO/IEC 8859-15 does not have, or longer
+    ///   than 65,531 bytes;
+    /// - coded data longer than one tile-part can hold, 4 GiB.
     pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_into(image, &mut out)?;
@@ -313,7 +317,7 @@ impl Encoder {
             height: img.height,
             reversible: params.reversible,
             mct,
-            comment: params.comment.as_deref(),
+            comment: params.comment_text(),
         };
         let done = self
             .alloc

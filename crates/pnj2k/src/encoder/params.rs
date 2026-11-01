@@ -75,7 +75,9 @@ pub struct EncodeParams {
     pub(crate) reversible: bool,
     pub(crate) content: Content,
     pub(crate) weighting: Weighting,
-    pub(crate) comment: Option<Vec<u8>>,
+    /// The comment's bytes, or the first character of its text that
+    /// ISO/IEC 8859-15 does not have.
+    pub(crate) comment: Option<Result<Vec<u8>, char>>,
     pub(crate) flip_rows: bool,
     pub(crate) plt: bool,
     pub(crate) fill_transparent: bool,
@@ -136,16 +138,19 @@ impl EncodeParams {
         self
     }
 
-    /// A comment (COM) marker segment holding `text`, registered as text.
+    /// A comment (COM) marker segment holding `text`, registered as and
+    /// written in ISO/IEC 8859-15 (Latin-9). An encode refuses text with a
+    /// character Latin-9 does not have, or of more than 65,531 bytes in it.
     pub fn comment(mut self, text: &str) -> Self {
-        self.comment = Some(text.as_bytes().to_vec());
+        self.comment = Some(text.chars().map(|c| latin_9(c).ok_or(c)).collect());
         self
     }
 
     /// A comment (COM) marker segment holding `text`, registered as text
-    /// (ISO/IEC 8859-15), in whatever bytes the caller has it.
+    /// (ISO/IEC 8859-15), in whatever bytes the caller has it. An encode
+    /// refuses more than 65,531 bytes.
     pub fn comment_bytes(mut self, text: &[u8]) -> Self {
-        self.comment = Some(text.to_vec());
+        self.comment = Some(Ok(text.to_vec()));
         self
     }
 
@@ -216,15 +221,45 @@ impl EncodeParams {
                 "a quality cap that is negative or not finite",
             ));
         }
-        if self.comment.as_ref().is_some_and(|c| c.len() > MAX_COMMENT) {
-            return Err(Error::InvalidRequest("a comment longer than 65531 bytes"));
+        match &self.comment {
+            Some(Err(_)) => Err(Error::InvalidRequest(
+                "a comment with a character ISO/IEC 8859-15 does not have",
+            )),
+            Some(Ok(c)) if c.len() > MAX_COMMENT => {
+                Err(Error::InvalidRequest("a comment longer than 65531 bytes"))
+            }
+            _ => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The comment's bytes, once [`check`](Self::check) has passed.
+    pub(crate) fn comment_text(&self) -> Option<&[u8]> {
+        self.comment.as_ref().and_then(|c| c.as_deref().ok())
     }
 }
 
 /// The longest comment a COM marker segment holds.
 const MAX_COMMENT: usize = 65535 - 4;
+
+/// The ISO/IEC 8859-15 byte for `c`: Latin-1's, but for the eight bytes it
+/// gave to the euro sign, S and Z with caron, the OE ligature and Y with
+/// diaeresis.
+fn latin_9(c: char) -> Option<u8> {
+    match c {
+        '\u{20ac}' => Some(0xA4),
+        '\u{160}' => Some(0xA6),
+        '\u{161}' => Some(0xA8),
+        '\u{17d}' => Some(0xB4),
+        '\u{17e}' => Some(0xB8),
+        '\u{152}' => Some(0xBC),
+        '\u{153}' => Some(0xBD),
+        '\u{178}' => Some(0xBE),
+        '\u{a4}' | '\u{a6}' | '\u{a8}' | '\u{b4}' | '\u{b8}' | '\u{bc}' | '\u{bd}' | '\u{be}' => {
+            None
+        }
+        _ => u8::try_from(c).ok(),
+    }
+}
 
 impl EncodeParams {
     /// Squared error weights for the chroma components' high-pass bands of

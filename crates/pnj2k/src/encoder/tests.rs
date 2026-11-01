@@ -346,6 +346,45 @@ fn the_bound_on_the_last_threshold_is_never_above_it() {
     }
 }
 
+/// The registration and body of a codestream's first COM segment.
+fn comment_of(bytes: &[u8]) -> (u16, &[u8]) {
+    let at = bytes.windows(2).position(|w| w == [0xFF, 0x64]).unwrap();
+    let len = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+    let rcom = u16::from_be_bytes([bytes[at + 4], bytes[at + 5]]);
+    (rcom, &bytes[at + 6..at + 2 + len])
+}
+
+#[test]
+fn a_comment_is_written_in_latin_9() {
+    let px = texture(8, 8, 1, 1);
+    let image = ImageRef::new(&px, 8, 8, 8, 1);
+    let encode =
+        |text: &str| Encoder::new(EncodeParams::second_life().comment(text)).encode(&image);
+    let bytes = encode("caf\u{e9} \u{20ac}5 \u{152}uvre \u{fe}").unwrap();
+    assert_eq!(comment_of(&bytes), (1, &b"caf\xE9 \xA45 \xBCuvre \xFE"[..]));
+    // Its length is counted in Latin-9.
+    assert!(encode(&"\u{e9}".repeat(65_531)).is_ok());
+    assert!(encode(&"\u{e9}".repeat(65_532)).is_err());
+}
+
+#[test]
+fn a_comment_latin_9_cannot_hold_is_refused() {
+    let px = texture(8, 8, 1, 1);
+    let image = ImageRef::new(&px, 8, 8, 8, 1);
+    // Latin-9 put the euro sign, among others, where Latin-1 had the
+    // currency sign.
+    for text in ["\u{a4}", "price \u{bd}", "\u{65e5}\u{672c}", "\u{1f600}"] {
+        assert!(
+            refused(EncodeParams::second_life().comment(text), &image),
+            "{text}"
+        );
+    }
+    // Bytes are taken as they are.
+    let params = EncodeParams::second_life().comment_bytes(&[0xA4]);
+    let bytes = Encoder::new(params).encode(&image).unwrap();
+    assert_eq!(comment_of(&bytes), (1, &[0xA4u8][..]));
+}
+
 fn refused(params: EncodeParams, image: &ImageRef<'_>) -> bool {
     matches!(
         Encoder::new(params).encode(image),
