@@ -2,6 +2,8 @@
 //! channel that is opaque everywhere dropped, the colour under fully
 //! transparent pixels filled where asked, and the image resized where asked.
 
+use std::sync::OnceLock;
+
 use super::params::{Content, EncodeParams, ImageRef};
 use crate::Error;
 
@@ -113,12 +115,13 @@ pub(crate) fn resample(
         let (w, h) = (from.0 as usize, from.1 as usize);
         let (tw_, th_) = (to.0 as usize, to.1 as usize);
         let kinds: Vec<Kind> = (0..n).map(|c| kind(content, channels, c)).collect();
+        let srgb = Srgb::get();
         // Samples to linear values.
         let mut lin: Vec<f32> = Vec::with_capacity(w * h * n);
         for px in samples[..w * h * n].chunks_exact(n) {
             for (c, &v) in px.iter().enumerate() {
                 lin.push(match kinds[c] {
-                    Kind::Colour => srgb_to_linear(v),
+                    Kind::Colour => srgb.linear[usize::from(v)],
                     Kind::Vector => f32::from(v) / 127.5 - 1.0,
                     Kind::Plain => f32::from(v),
                 });
@@ -168,7 +171,7 @@ pub(crate) fn resample(
         for px in out.chunks_exact(n) {
             for (c, &v) in px.iter().enumerate() {
                 out_px.push(match kinds[c] {
-                    Kind::Colour => linear_to_srgb(v),
+                    Kind::Colour => srgb.code(v),
                     Kind::Vector => ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8,
                     Kind::Plain => v.round().clamp(0.0, 255.0) as u8,
                 });
@@ -244,6 +247,8 @@ fn filter(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
         .collect()
 }
 
+/// sRGB's transfer function on 8-bit code values: the formula, which the
+/// tables are made from.
 fn srgb_to_linear(v: u8) -> f32 {
     let c = f32::from(v) / 255.0;
     if c <= 0.040_45 {
@@ -253,6 +258,7 @@ fn srgb_to_linear(v: u8) -> f32 {
     }
 }
 
+/// The code value nearest linear light `v`, by the formula.
 fn linear_to_srgb(v: f32) -> u8 {
     let v = v.clamp(0.0, 1.0);
     let c = if v <= 0.003_130_8 {
@@ -261,6 +267,68 @@ fn linear_to_srgb(v: f32) -> u8 {
         1.055 * v.powf(1.0 / 2.4) - 0.055
     };
     (c * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Cells of [0, 1] in which [`Srgb::code`] starts its search.
+const CELLS: usize = 4096;
+
+/// sRGB's transfer function as tables, giving what [`srgb_to_linear`] and
+/// [`linear_to_srgb`] give, bit for bit, without a power per sample.
+struct Srgb {
+    /// Each code value's linear light.
+    linear: [f32; 256],
+    /// `starts[k - 1]`: the least `f32` that [`linear_to_srgb`] takes to
+    /// code `k` or above.
+    starts: [f32; 255],
+    /// For each cell of [0, 1], the code of the cell before's start: no
+    /// more than the code of any value whose cell index rounds to it.
+    cells: [u8; CELLS + 1],
+}
+
+impl Srgb {
+    fn get() -> &'static Self {
+        static TABLES: OnceLock<Srgb> = OnceLock::new();
+        TABLES.get_or_init(|| {
+            let linear = std::array::from_fn(|v| srgb_to_linear(v as u8));
+            // Positive floats order as their bits: search them for the
+            // first that reaches each code.
+            let starts = std::array::from_fn(|k| {
+                let code = k as u8 + 1;
+                let (mut below, mut at) = (0u32, 1f32.to_bits());
+                while at - below > 1 {
+                    let mid = below + (at - below) / 2;
+                    if linear_to_srgb(f32::from_bits(mid)) >= code {
+                        at = mid;
+                    } else {
+                        below = mid;
+                    }
+                }
+                f32::from_bits(at)
+            });
+            let cells =
+                std::array::from_fn(|i| linear_to_srgb(i.saturating_sub(1) as f32 / CELLS as f32));
+            Srgb {
+                linear,
+                starts,
+                cells,
+            }
+        })
+    }
+
+    /// The code value [`linear_to_srgb`] gives for `v`: the number of codes
+    /// whose start is at or below it, counted on from its cell's.
+    fn code(&self, v: f32) -> u8 {
+        // Zero, negatives and NaN are code 0, as the formula has them.
+        if v.is_nan() || v <= 0.0 {
+            return 0;
+        }
+        let v = v.min(1.0);
+        let mut k = self.cells[(v * CELLS as f32) as usize];
+        while k < 255 && v >= self.starts[usize::from(k)] {
+            k += 1;
+        }
+        k
+    }
 }
 
 /// Fills the colour of pixels whose alpha is 0 from the pixels around them
@@ -382,6 +450,38 @@ mod tests {
             &p.samples[(3 * 8 + 3) * 4..(3 * 8 + 3) * 4 + 4],
             &[200, 10, 10, 255]
         );
+    }
+
+    #[test]
+    fn the_srgb_tables_give_what_the_formula_gives() {
+        let srgb = Srgb::get();
+        for v in 0..=255u8 {
+            assert_eq!(
+                srgb.linear[usize::from(v)].to_bits(),
+                srgb_to_linear(v).to_bits()
+            );
+        }
+        // Every code's start and the float below it, the edges of [0, 1]
+        // and past them, and a sweep of the floats between.
+        let mut values = vec![
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE,
+            1.0,
+            1.0 + f32::EPSILON,
+            2.0,
+            -1.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for &s in &srgb.starts {
+            values.extend([s, f32::from_bits(s.to_bits() - 1)]);
+        }
+        values.extend((0..=1f32.to_bits()).step_by(9973).map(f32::from_bits));
+        for v in values {
+            assert_eq!(srgb.code(v), linear_to_srgb(v), "{v:e}");
+        }
     }
 
     #[test]
