@@ -331,6 +331,61 @@ fn a_lossless_first_layer_holds_the_image_however_many_blocks_end_in_nothing() {
     }
 }
 
+fn refused(params: EncodeParams, image: &ImageRef<'_>) -> bool {
+    matches!(
+        Encoder::new(params).encode(image),
+        Err(Error::InvalidRequest(_))
+    )
+}
+
+#[test]
+fn a_rate_that_is_not_finite_and_positive_is_refused() {
+    let px = texture(16, 16, 3, 1);
+    let image = ImageRef::new(&px, 16, 16, 48, 3);
+    for rate in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -0.0, -1.0] {
+        assert!(
+            refused(EncodeParams::second_life().rate(rate), &image),
+            "{rate}"
+        );
+    }
+}
+
+#[test]
+fn a_huge_rate_ends_the_layers_at_the_largest_size_a_target_holds() {
+    let px = texture(16, 16, 3, 1);
+    let image = ImageRef::new(&px, 16, 16, 48, 3);
+    for rate in [1e30, f64::MAX] {
+        let mut enc = Encoder::new(EncodeParams::second_life().rate(rate));
+        enc.encode(&image).unwrap();
+        let targets = &enc.report().targets;
+        assert_eq!(targets.len(), 13, "{rate}: {targets:?}");
+        assert_eq!(targets[11], Some(2000 << 20), "{rate}");
+        assert_eq!(targets[12], Some(u64::from(u32::MAX)), "{rate}");
+    }
+    // A share below the first layer still gives it.
+    let mut enc = Encoder::new(EncodeParams::second_life().rate(1e-9));
+    enc.encode(&image).unwrap();
+    assert_eq!(enc.report().targets, [Some(600)]);
+}
+
+#[test]
+fn a_quality_cap_that_is_negative_or_not_finite_is_refused() {
+    let px = texture(16, 16, 3, 1);
+    let image = ImageRef::new(&px, 16, 16, 48, 3);
+    for cap in [f64::INFINITY, f64::NAN, -1.0, -f64::MIN_POSITIVE] {
+        for reversible in [false, true] {
+            let params = EncodeParams::second_life()
+                .quality_cap(Some(cap))
+                .reversible(reversible);
+            assert!(refused(params, &image), "{cap}");
+        }
+    }
+    for cap in [0.0, 1e300] {
+        let params = EncodeParams::second_life().quality_cap(Some(cap));
+        assert!(Encoder::new(params).encode(&image).is_ok(), "{cap}");
+    }
+}
+
 /// Each layer ends within its size, or, where even its empty packets
 /// overshoot it, takes nothing past them: one byte a packet (one precinct
 /// a resolution), and the end of codestream marker after the last.

@@ -209,7 +209,9 @@ impl Encoder {
     /// [`Error::InvalidRequest`] for an image of no samples, of more than
     /// 32,768 a side or of no or more than 16 channels, or a buffer too
     /// short for its rows; for a size to resize to of no samples or more
-    /// than 32,768 a side; or for a comment longer than 65,531 bytes.
+    /// than 32,768 a side; for a rate that is not finite and positive, or a
+    /// quality cap that is negative or not finite; or for a comment longer
+    /// than 65,531 bytes.
     pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_into(image, &mut out)?;
@@ -223,14 +225,7 @@ impl Encoder {
     /// As [`encode`](Self::encode).
     pub fn encode_into(&mut self, image: &ImageRef<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
         check(image)?;
-        if self
-            .params
-            .comment
-            .as_ref()
-            .is_some_and(|c| c.len() > MAX_COMMENT)
-        {
-            return Err(Error::InvalidRequest("a comment longer than 65531 bytes"));
-        }
+        self.params.check()?;
         let params = self.params.clone();
         let mut prepared = std::mem::take(&mut self.prepared);
         let result = prepared
@@ -695,9 +690,6 @@ pub fn resize(
     Ok(out)
 }
 
-/// The longest comment a COM marker segment holds.
-const MAX_COMMENT: usize = 65535 - 4;
-
 /// Each level's region, from the image itself: level `j` splits region
 /// `j - 1`, leaving its low-pass band as region `j`.
 fn regions(w: usize, h: usize, levels: u8) -> Vec<(usize, usize)> {
@@ -817,23 +809,31 @@ const CHROMA_WEIGHTS: [f64; 5] = [0.15, 0.3, 0.3, 0.3, 0.3];
 /// Each layer's size target, cumulative from the codestream's start: 600
 /// and 2000 bytes, then four times more up to the rate's share of the raw
 /// image, which is the last lossy layer; then, when lossless, one more
-/// with no limit (`None`). The raw image is the one handed in, at the size
-/// coded: an opaque alpha dropped leaves its share to the colour.
+/// with no limit (`None`). When the share is under 2000 bytes the lossy
+/// layers are 600 bytes and the share, and when it is under 600 the only
+/// lossy layer is 600 bytes, above the share. No target is above
+/// `u32::MAX`. The raw image is the one handed in, at the size coded: an
+/// opaque alpha dropped leaves its share to the colour.
 fn targets(img: &prepare::Prepared, params: &EncodeParams) -> Vec<Option<u32>> {
     let raw = u64::from(img.raw_width) * u64::from(img.raw_height) * u64::from(img.raw_channels);
-    let max = (raw as f64 * params.rate) as u64;
+    // A target holds at most u32::MAX bytes.
+    let max = (raw as f64 * params.rate).min(f64::from(u32::MAX)) as u64;
     let mut t = vec![u64::from(params.first_layer)];
     let mut b = u64::from(params.second_layer);
     while b < max {
         t.push(b);
-        b *= 4;
+        let next = b.saturating_mul(4);
+        if next == b {
+            break;
+        }
+        b = next;
     }
     if t.last().is_some_and(|&l| l < max) {
         t.push(max);
     }
     let mut out: Vec<Option<u32>> = t
         .into_iter()
-        .map(|v| Some(v.min(u64::from(u32::MAX)) as u32))
+        .map(|v| Some(u32::try_from(v).unwrap_or(u32::MAX)))
         .collect();
     if params.reversible {
         out.push(None);

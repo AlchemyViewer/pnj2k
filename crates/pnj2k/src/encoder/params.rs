@@ -1,5 +1,7 @@
 //! What an encode is asked for: the image, and the parameters.
 
+use crate::Error;
+
 /// What a texture holds, which decides how its components are coded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -179,8 +181,9 @@ impl EncodeParams {
         self
     }
 
-    /// The last lossy layer's size as a fraction of the raw image's bytes:
-    /// an eighth for Second Life.
+    /// The last lossy layer's size as a fraction of the raw image's bytes,
+    /// at least 600 bytes: an eighth for Second Life. It must be finite and
+    /// positive.
     pub fn rate(mut self, rate: f64) -> Self {
         self.rate = rate;
         self
@@ -196,6 +199,32 @@ impl EncodeParams {
         self
     }
 }
+
+impl EncodeParams {
+    /// Refuses parameters no encode can meet.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if !(self.rate.is_finite() && self.rate > 0.0) {
+            return Err(Error::InvalidRequest(
+                "a rate that is not finite and positive",
+            ));
+        }
+        if self
+            .quality_cap
+            .is_some_and(|mse| !(mse.is_finite() && mse >= 0.0))
+        {
+            return Err(Error::InvalidRequest(
+                "a quality cap that is negative or not finite",
+            ));
+        }
+        if self.comment.as_ref().is_some_and(|c| c.len() > MAX_COMMENT) {
+            return Err(Error::InvalidRequest("a comment longer than 65531 bytes"));
+        }
+        Ok(())
+    }
+}
+
+/// The longest comment a COM marker segment holds.
+const MAX_COMMENT: usize = 65535 - 4;
 
 impl EncodeParams {
     /// Squared error weights for the chroma components' high-pass bands of
