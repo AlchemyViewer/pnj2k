@@ -185,13 +185,33 @@ const RING: usize = 8;
 /// neighbours already past the step it needs.
 const DEEP_RING: usize = 32;
 
-/// The bytes a window's rings hold beyond a whole decode's, for a
-/// tile-component `width` samples wide at the resolution handed out: at
-/// most four bytes per sample, the levels' widths, each rounded up from
-/// half the one above, summing to at most twice the top's and one per
-/// level.
-pub(crate) fn window_ring_bytes(width: u64) -> u64 {
-    (DEEP_RING - RING) as u64 * 4 * (2 * width + MAX_RESOLUTIONS as u64)
+/// The lines a level `height` lines high keeps in its ring: [`RING`], or
+/// [`DEEP_RING`] for a window that starts below the resolution's first
+/// line, but no more than the level's lines rounded up to a power of two,
+/// which hold every one of them, so that a short level's ring is no larger
+/// than the level.
+fn ring_slots(height: u32, deep: bool) -> usize {
+    let slots = if deep { DEEP_RING } else { RING };
+    height
+        .checked_next_power_of_two()
+        .map_or(slots, |lines| slots.min(lines as usize))
+}
+
+/// The most samples the levels of a tile-component hold in their rings and
+/// in the halves they lift a line in, for a tile `width` by `height`
+/// decoded with `reduce` levels discarded, `deep` where the decode asks
+/// for a window. The level synthesising the resolution of `d` discarded
+/// levels is at most `width` by `height` halved `d` times, rounding up,
+/// and a tile-component has at most 32 levels.
+pub(crate) fn line_samples(width: u32, height: u32, reduce: u8, deep: bool) -> u64 {
+    let half_margins = (PAD + MARGIN as usize) as u64;
+    (u32::from(reduce)..MAX_RESOLUTIONS as u32 - 1)
+        .map(|d| {
+            let w = u64::from(width).div_ceil(1 << d);
+            let h = u64::from(height).div_ceil(1 << d) as u32;
+            ring_slots(h, deep) as u64 * w + 2 * (w.div_ceil(2) + half_margins)
+        })
+        .sum()
 }
 
 /// What decoding a tile-component's code-blocks needs, a strip at a time
@@ -416,7 +436,7 @@ struct Level<T> {
     width: usize,
     stride: usize,
     ring: Vec<T>,
-    /// The lines the ring holds: [`RING`] or [`DEEP_RING`].
+    /// The lines the ring holds ([`ring_slots`]).
     slots: usize,
     /// The line each ring slot holds, or `u32::MAX`.
     held: [u32; DEEP_RING],
@@ -646,11 +666,7 @@ impl<T: Lane> Chain<T> {
         for r in (1..=top).rev() {
             cols[r - 1] = low(needed(res[r].rect, cols[r]));
         }
-        let slots = if self.window.y0 > rect.y0 {
-            DEEP_RING
-        } else {
-            RING
-        };
+        let deep = self.window.y0 > rect.y0;
         // Each level's factors for its even and odd lines in each
         // direction: the 9/7's K and 1 / K, or for a line of one sample,
         // 1 and the halving 1D_SR (F.3.6) gives it.
@@ -696,6 +712,7 @@ impl<T: Lane> Chain<T> {
                 self.strips[1 + 3 * (r - 1) + b].setup(*band, roi, s.style, factor, band_cols);
             }
             let below = if r == 1 { 1.0 } else { he * ve };
+            let slots = ring_slots(level.rect.height(), deep);
             self.levels[r - 1].setup(level.rect, below as f32, cols[r], slots);
         }
     }

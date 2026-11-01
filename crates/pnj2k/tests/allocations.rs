@@ -176,13 +176,19 @@ fn a_warm_decoder_allocates_nothing() {
     }
 }
 
-/// The smallest `max_decoded_bytes` under which `decode` succeeds: a limit
-/// below it fails with `LimitExceeded`.
-fn least_limit(data: &[u8], decode: &dyn Fn(&Codestream) -> Result<(), Error>) -> u64 {
+/// The smallest value of the limit `set` sets under which `decode`
+/// succeeds, the others at their defaults: a value below it fails with
+/// `LimitExceeded`, in the parse or the decode.
+fn least_limit(
+    data: &[u8],
+    set: fn(Limits, u64) -> Limits,
+    decode: &dyn Fn(&Codestream) -> Result<(), Error>,
+) -> u64 {
     let accepts = |limit: u64| {
-        let limits = Limits::default().max_decoded_bytes(limit);
-        let cs = Codestream::parse_with_limits(data, Mode::Lenient, limits).unwrap();
-        match decode(&cs) {
+        let limits = set(Limits::default(), limit);
+        let result =
+            Codestream::parse_with_limits(data, Mode::Lenient, limits).and_then(|cs| decode(&cs));
+        match result {
             Ok(()) => true,
             Err(Error::LimitExceeded { .. }) => false,
             Err(e) => panic!("{e}"),
@@ -204,11 +210,14 @@ fn least_limit(data: &[u8], decode: &dyn Fn(&Codestream) -> Result<(), Error>) -
 /// A decode of a codestream by a fresh decoder.
 type Decode = fn(&mut Decoder, &Codestream, &[u8]) -> Result<(), Error>;
 
-/// Under the smallest limit it is allowed, a fresh decoder holds no more
-/// than that limit at once, whether it decodes into pixels it allocates,
-/// pixels interleaved from planes, or planes, of the whole image or a
-/// region starting below its first line; here for textures decoded line by
-/// line, and for one whose region-of-interest shift has it decoded whole.
+/// Under the smallest limits it is allowed, a fresh decoder holds no more
+/// than those limits together at once, `max_decoded_bytes` for its samples
+/// and `max_layout_bytes` for its tile's layout, whether it decodes into
+/// pixels it allocates, pixels interleaved from planes, or planes, of the
+/// whole image or a region starting below its first line; here for
+/// textures decoded line by line, square, short and wide, and tall and
+/// narrow, and for one whose region-of-interest shift has it decoded
+/// whole.
 #[test]
 fn a_decode_holds_no_more_than_its_limit() {
     fn region(cs: &Codestream) -> DecodeRequest<'static> {
@@ -239,18 +248,31 @@ fn a_decode_holds_no_more_than_its_limit() {
         ("lossy RGB", texture(256, 256, 3, false, 3)),
         ("lossless RGBA", texture(128, 96, 4, true, 4)),
         ("region of interest", region_of_interest(256)),
+        ("wide strip", texture(2048, 8, 3, false, 5)),
+        ("wide lossless strip", texture(1024, 4, 1, true, 6)),
+        ("tall strip", texture(8, 2048, 3, false, 7)),
     ];
     for (name, data) in &streams {
+        // Each stream is one tile, whose layout every decode of it lays.
+        let layout = least_limit(data, Limits::max_layout_bytes, &|cs| {
+            Decoder::new()
+                .decode_planes(cs, data, &DecodeRequest::new())
+                .map(drop)
+        });
         for (kind, decode) in decodes {
-            let limit = least_limit(data, &|cs| decode(&mut Decoder::new(), cs, data));
-            let limits = Limits::default().max_decoded_bytes(limit);
+            let fresh = |cs: &Codestream| decode(&mut Decoder::new(), cs, data);
+            let decoded = least_limit(data, Limits::max_decoded_bytes, &fresh);
+            let limits = Limits::default()
+                .max_decoded_bytes(decoded)
+                .max_layout_bytes(layout);
             let cs = Codestream::parse_with_limits(data, Mode::Lenient, limits).unwrap();
-            let (r, held) = peak(|| decode(&mut Decoder::new(), &cs, data));
+            let (r, held) = peak(|| fresh(&cs));
             r.unwrap();
-            eprintln!("{name}, {kind}: held {held} under a limit of {limit}");
+            let limit = decoded + layout;
+            eprintln!("{name}, {kind}: held {held} under limits of {decoded} and {layout}");
             assert!(
                 held as u64 <= limit,
-                "{name}, {kind}: held {held} under {limit}"
+                "{name}, {kind}: held {held} under {decoded} and {layout}"
             );
         }
     }

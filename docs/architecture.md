@@ -139,7 +139,8 @@ line-based form of Chrysafis and Ortega).
   two offsets; symmetric extension (F.3.7) fills a margin on either side of
   each half first, and the halves are interleaved at the end. Vertically
   the level keeps the eight lines its steps still need in a ring, each with
-  the steps it has had; bringing a line to a step brings its neighbours to
+  the steps it has had, or, where the level is shorter, its lines rounded
+  up to a power of two; bringing a line to a step brings its neighbours to
   the step before, and extension is a reflected line index.
 - A **`Chain`** holds a tile-component's strips and levels, rooted at the
   resolution a decode asks for, and hands out that resolution's lines in
@@ -153,9 +154,10 @@ line-based form of Chrysafis and Ortega).
   code-blocks under their columns. Every kernel works sample by sample,
   so a window's samples are the whole decode's. A window that starts
   below the resolution's first line asks each level below for its lines
-  from the last down, so its levels keep 32 lines rather than eight: a
-  line lifted twice would take neighbours already past the step it
-  needs. Tiles a region misses are not read.
+  from the last down, so its levels keep 32 lines rather than eight
+  (fewer where a level is shorter): a line lifted twice would take
+  neighbours already past the step it needs. Tiles a region misses are
+  not read.
 
 The 9/7's K is folded into each subband's dequantisation and applied to
 the level below's lines as they enter a level, so every level has unit
@@ -206,11 +208,12 @@ grows them, never shrinking them. Decoding a codestream into a caller's
 buffer again with the same request allocates nothing where its lines go
 straight into 8-bit pixels, no tile is decoded whole and nothing is warned
 of; the `allocations` test holds that with a counting allocator, and holds
-each decode's peak memory to its `max_decoded_bytes`. A decode counts its
-output and working planes against that limit before allocating them, and
-reserves them with `try_reserve`, so that memory the system refuses is
-`Error::OutOfMemory`. Parsing a codestream makes a few allocations for its
-headers' tables.
+each decode's peak memory to its `max_decoded_bytes` and `max_layout_bytes`
+together. A decode counts its output and working planes against the first
+before allocating them, the strips by the tile's area and the levels' rings
+and half-lines line by line, and reserves them with `try_reserve`, so
+that memory the system refuses is `Error::OutOfMemory`. Parsing a
+codestream makes a few allocations for its headers' tables.
 
 ## Encoding
 

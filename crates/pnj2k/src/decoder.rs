@@ -660,7 +660,8 @@ impl Decoder {
             bytes = bytes.saturating_add(rect.area() * if wide { 8 } else { 4 });
             planes.push((rect, comp, wide));
         }
-        bytes = bytes.saturating_add(2 * 8 * tile_area(cs) * n.min(4) as u64);
+        let lines = 2 * 8 * tile_area(cs) + 4 * level_lines(cs, req);
+        bytes = bytes.saturating_add(lines * n.min(4) as u64);
         limits::check("decoded bytes", bytes, cs.limits.max_decoded_bytes)?;
         self.counted = bytes;
         let mut planes: Vec<Plane> = planes
@@ -1727,23 +1728,27 @@ impl Shape {
 }
 
 /// The samples of a tile's largest area, which the working memory of a
-/// tile's lines is counted by.
+/// tile's strips is counted by.
 fn tile_area(cs: &Codestream) -> u64 {
     let siz = &cs.siz;
     u64::from(siz.tw.min(siz.x1 - siz.x0)) * u64::from(siz.th.min(siz.y1 - siz.y0))
 }
 
-/// The working memory a decode into 8-bit pixels counts for the lines and
-/// strips of a tile: up to four components of four bytes per sample, and
-/// for a region the deeper rings a window's levels keep.
-fn line_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
+/// The most samples a tile-component's lines hold, at a tile's largest
+/// size: its levels' ([`pipeline::line_samples`]), and two lines more,
+/// for the line it hands out and the pixels made of it.
+fn level_lines(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     let siz = &cs.siz;
-    let rings = if req.region.is_some() {
-        pipeline::window_ring_bytes(u64::from(siz.tw.min(siz.x1 - siz.x0)))
-    } else {
-        0
-    };
-    (2 * 2 * tile_area(cs) + rings) * siz.components.len().min(MAX_CHANNELS) as u64
+    let (w, h) = (siz.tw.min(siz.x1 - siz.x0), siz.th.min(siz.y1 - siz.y0));
+    pipeline::line_samples(w, h, req.reduce, req.region.is_some()) + 2 * u64::from(w)
+}
+
+/// The working memory a decode into 8-bit pixels counts for the strips
+/// and lines of a tile: up to four components of four bytes per sample of
+/// the tile's area and of the levels' lines.
+fn line_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
+    let comps = cs.siz.components.len().min(MAX_CHANNELS) as u64;
+    4 * (tile_area(cs) + level_lines(cs, req)) * comps
 }
 
 /// The format and size of a decode whose lines can go straight into
