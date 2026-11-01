@@ -8,9 +8,10 @@
 //! pass, vertically causal contexts, predictable termination (which needs
 //! nothing of a decoder) and segmentation symbols.
 //!
-//! Blocks with no style flags, of at most 64x64 samples, go to a decoder
-//! specialised for them ([`fast`]); the rest to the generic one here, which
-//! is also the specialised one's reference in tests.
+//! Blocks with no style flags (or only predictable termination), at most
+//! 64x64 samples and 29 bit-planes, in one codeword segment, go to a
+//! decoder specialised for them ([`fast`]); the rest to the generic one
+//! here, which is also the specialised one's reference in tests.
 //!
 //! A coefficient's magnitude is held at twice its value, with the half bit
 //! of the last plane decoded set: one that becomes significant at plane `p`
@@ -283,9 +284,10 @@ impl Decoder {
         self.fast.row(y)
     }
 
-    /// Whether a block goes to the specialised decoder.
+    /// Whether a block goes to the specialised decoder: one with no style
+    /// flags but predictable termination, which needs nothing of a decoder.
     pub(crate) fn fits_fast(blk: &Block<'_>) -> bool {
-        blk.style == 0
+        blk.style & !block_style::ERTERM == 0
             && blk.width <= fast::MAX_SIDE
             && blk.height <= fast::MAX_SIDE
             && blk.planes <= fast::MAX_PLANES

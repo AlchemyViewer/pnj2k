@@ -86,3 +86,35 @@ proptest::proptest! {
         }
     }
 }
+
+/// Predictable termination needs nothing of a decoder, so a block with
+/// that style flag alone goes to the specialised decoder as a block with
+/// none does; any other flag sends it to the generic one.
+#[test]
+fn predictable_termination_takes_the_specialised_decoder() {
+    let contributions = [Contribution {
+        start: 0,
+        len: 3,
+        passes: 4,
+        new_segment: true,
+        ..Contribution::default()
+    }];
+    let block = |style| Block {
+        width: 8,
+        height: 8,
+        orient: Orient::Hl,
+        style,
+        planes: 6,
+        contributions: &contributions,
+    };
+    let mut d = Decoder::default();
+    for (style, fast) in [
+        (0, true),
+        (block_style::ERTERM, true),
+        (block_style::ERTERM | block_style::RESET, false),
+        (block_style::SEGMARK, false),
+    ] {
+        d.decode(&[0x12, 0x34, 0x56], &block(style));
+        assert_eq!(d.fast_used(), fast, "style {style:#x}");
+    }
+}

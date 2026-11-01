@@ -1,6 +1,7 @@
-//! The code-block decoder for the common case: no code-block style flags,
-//! at most 64x64 samples and at most [`MAX_PLANES`] bit-planes. It decodes
-//! exactly what the generic decoder does, faster.
+//! The code-block decoder for the common case: no code-block style flags
+//! but predictable termination, at most 64x64 samples and at most
+//! [`MAX_PLANES`] bit-planes, in one codeword segment. It decodes exactly
+//! what the generic decoder does, faster.
 //!
 //! - **One context word per column of a stripe.** Each word holds the
 //!   significance of the column's 3x6 neighbourhood (the row above the

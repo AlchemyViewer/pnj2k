@@ -282,6 +282,7 @@ pub(crate) mod block_style {
     pub(crate) const RESET: u8 = 0x02;
     pub(crate) const TERMALL: u8 = 0x04;
     pub(crate) const VCAUSAL: u8 = 0x08;
+    pub(crate) const ERTERM: u8 = 0x10;
     pub(crate) const SEGMARK: u8 = 0x20;
 }
 
