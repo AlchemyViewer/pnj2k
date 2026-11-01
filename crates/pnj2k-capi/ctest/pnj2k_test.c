@@ -7,8 +7,9 @@
  * image and decodes it back. It also checks every struct's layout as the
  * compiler sees it.
  *
- * `cargo xtask c-test` builds it against the static library and runs it
- * with the sample's path. It exits 0 when every check passes.
+ * `cargo xtask c-test` builds it as C and as C++ against the static
+ * library and runs each with the sample's path. It exits 0 when every
+ * check passes.
  */
 
 #include <pnj2k.h>
@@ -19,6 +20,12 @@
 #include <string.h>
 
 static int failures;
+
+#ifdef __cplusplus
+#define LANGUAGE "C++"
+#else
+#define LANGUAGE "C"
+#endif
 
 #define CHECK(cond)                                                       \
     do {                                                                  \
@@ -630,6 +637,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%d checks failed\n", failures);
         return 1;
     }
-    printf("pnj2k %s: every C API check passed\n", pnj2k_version());
+    printf("pnj2k %s: every C API check passed, compiled as %s\n", pnj2k_version(), LANGUAGE);
     return 0;
 }
