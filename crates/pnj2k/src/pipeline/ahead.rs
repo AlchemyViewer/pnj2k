@@ -444,13 +444,7 @@ impl Ahead {
             let job = self.jobs[j];
             let passed = sched.passed[usize::from(job.lane)][job.feed as usize];
             if job.row < passed {
-                // Never needed: counted off its row, were it in a slot.
-                sched.claimed[j] = true;
-                match job.lane {
-                    0 => self.feeds16[job.feed as usize].forget(job.row),
-                    1 => self.feeds32[job.feed as usize].forget(job.row),
-                    _ => self.feeds_f[job.feed as usize].forget(job.row),
-                }
+                self.pass_over(sched, j);
                 continue;
             }
             let held = match job.lane {
@@ -464,6 +458,19 @@ impl Ahead {
             }
         }
         None
+    }
+
+    /// Claims job `j`, of a row the transform decodes itself or has passed,
+    /// never to be decoded ahead: counted off its row, were it in a slot,
+    /// so that the slot frees once the row's claimed blocks are decoded.
+    fn pass_over(&self, sched: &mut Sched, j: usize) {
+        sched.claimed[j] = true;
+        let job = self.jobs[j];
+        match job.lane {
+            0 => self.feeds16[job.feed as usize].forget(job.row),
+            1 => self.feeds32[job.feed as usize].forget(job.row),
+            _ => self.feeds_f[job.feed as usize].forget(job.row),
+        }
     }
 
     /// Decodes `job` with `t1` into its row's slot.
@@ -523,12 +530,15 @@ impl Ahead {
             let mut slot = lock(&fd.slots[k as usize % SLOTS]);
             // Asked for again once passed, its slot then holding the strip's
             // last rows, or with its slot holding a later row: decoded by
-            // the strip, as on one thread.
+            // the strip, as on one thread; its blocks no worker has claimed
+            // are passed over.
             if k < passed || slot.row != NONE && slot.row > k {
                 drop(slot);
                 sched.passed[lane][f] = passed.max(k + 1);
-                for c in &mut sched.claimed[first..first + blocks] {
-                    *c = true;
+                for j in first..first + blocks {
+                    if !sched.claimed[j] {
+                        self.pass_over(&mut sched, j);
+                    }
                 }
                 drop(sched);
                 self.wake.notify_all();
@@ -730,3 +740,6 @@ impl<T: Lane> Feed<T> {
         slot.left -= 1;
     }
 }
+
+#[cfg(test)]
+mod tests;
