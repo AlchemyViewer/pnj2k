@@ -14,6 +14,8 @@ const PATH_LEN: usize = 4096;
 const CODEC_J2K: c_int = 0;
 const CODEC_JP2: c_int = 2;
 const STREAM_CHUNK: usize = 1 << 20;
+/// `OPJ_DPARAMETERS_IGNORE_PCLR_CMAP_CDEF_FLAG`.
+const IGNORE_PCLR_CMAP_CDEF: c_uint = 0x0001;
 
 /// `opj_dparameters_t`.
 #[repr(C)]
@@ -215,20 +217,35 @@ pub struct Plane {
 ///
 /// Whatever OpenJPEG reports.
 pub fn decode_planes(data: &[u8], reduce: u32, layers: u32) -> Result<Vec<Plane>, Error> {
-    decode_with(data, reduce, layers, true, |comps| {
-        Ok(comps
-            .iter()
-            .map(|c| Plane {
-                width: c.w,
-                height: c.h,
-                dx: c.dx,
-                dy: c.dy,
-                precision: c.prec,
-                signed: c.sgnd != 0,
-                samples: samples(c).to_vec(),
-            })
-            .collect())
-    })
+    decode_with(data, reduce, layers, true, 0, planes)
+}
+
+/// Decodes `data` with `reduce` resolution levels discarded into the
+/// codestream's components, as [`decode_planes`] does but leaving a JP2
+/// file's palette, component mapping and channel definitions unapplied;
+/// with OpenJPEG's strict mode off where `strict` is false, so that a
+/// truncated codestream decodes to what its whole packets hold.
+///
+/// # Errors
+///
+/// Whatever OpenJPEG reports.
+pub fn decode_components(data: &[u8], reduce: u32, strict: bool) -> Result<Vec<Plane>, Error> {
+    decode_with(data, reduce, 0, strict, IGNORE_PCLR_CMAP_CDEF, planes)
+}
+
+fn planes(comps: &[ImageComp]) -> Result<Vec<Plane>, Error> {
+    Ok(comps
+        .iter()
+        .map(|c| Plane {
+            width: c.w,
+            height: c.h,
+            dx: c.dx,
+            dy: c.dy,
+            precision: c.prec,
+            signed: c.sgnd != 0,
+            samples: samples(c).to_vec(),
+        })
+        .collect())
 }
 
 /// OpenJPEG as a [`Decoder`], decoding every layer.
@@ -241,7 +258,7 @@ impl Decoder for OpenJpeg {
     }
 
     fn decode(&mut self, data: &[u8], reduce: u8) -> Result<Pixels, Error> {
-        decode_with(data, u32::from(reduce), 0, true, interleave)
+        decode_with(data, u32::from(reduce), 0, true, 0, interleave)
     }
 }
 
@@ -253,7 +270,7 @@ impl Decoder for OpenJpeg {
 ///
 /// Whatever OpenJPEG reports.
 pub fn decode_lenient(data: &[u8], reduce: u8) -> Result<Pixels, Error> {
-    decode_with(data, u32::from(reduce), 0, false, interleave)
+    decode_with(data, u32::from(reduce), 0, false, 0, interleave)
 }
 
 /// Interleaves equally sized components into 8-bit samples, level shifting
@@ -396,13 +413,15 @@ fn failure(step: &str, messages: &[String]) -> Error {
     }
 }
 
-/// Decodes `data` and hands the decoded components to `take`, all within the
-/// lifetime of OpenJPEG's image.
+/// Decodes `data` with the decoder parameters' `flags` and hands the
+/// decoded components to `take`, all within the lifetime of OpenJPEG's
+/// image.
 fn decode_with<T>(
     data: &[u8],
     reduce: u32,
     layers: u32,
     strict: bool,
+    flags: c_uint,
     take: impl FnOnce(&[ImageComp]) -> Result<T, Error>,
 ) -> Result<T, Error> {
     // Declared first so that they are dropped last, after the codec and the
@@ -436,6 +455,7 @@ fn decode_with<T>(
     };
     parameters.cp_reduce = reduce;
     parameters.cp_layer = layers;
+    parameters.flags |= flags;
     // SAFETY: the codec is live and the parameters are valid for the call.
     if unsafe { opj_setup_decoder(codec.0, &mut parameters) } == 0 {
         return Err(failure("setup", &messages));
