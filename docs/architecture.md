@@ -58,10 +58,16 @@ give a decode's `Reach`.
 Reading can be resumable: every change a packet makes (tag-tree nodes,
 code-block state, the precinct's counts) is logged as the state before it,
 until the packet has been read whole. Where the data ends inside a packet,
-the log is kept with the position the packet began at (`Resume`), so that
-a longer prefix puts the packet's changes back and reads it again; the
-walk passes over the packets already read. `Codestream::extend` reads this
-way, keeping every layer and resolution (`Packets`).
+reading goes on as a fresh read of the prefix does, every change from that
+packet on logged, and the log is kept with the position the packet began
+at (`Resume`), so that a longer prefix puts those changes back, with what
+they warned of, and reads again from that packet; the walk passes over the
+packets already read. A tile-part that damage ended
+stays ended, so a longer prefix carries on at the tile-part after it, and
+PPT headers carry on from the last one read; a longer prefix that finds a
+tile's packet headers elsewhere, or PPT segments before those read, reads
+the tile again from its start. `Codestream::extend` reads this way,
+keeping every layer and resolution (`Packets`).
 
 ## Tier-1
 
