@@ -21,7 +21,8 @@ with. Every claim below holds with the default settings:
 
 They do not hold with `DecodeRequest::fixed_point`, which runs the 9/7 in
 16-bit fixed point for components of up to 8 bits and misses the tightest
-limits T.803 sets.
+limits T.803 sets. The JP2 claim holds with `DecodeRequest::srgb` on too
+([JP2 files](#jp2-files)).
 
 For Cclass 0 the test converts the decoder's output as B.2.3 describes:
 it decodes the first three components where a colour transform joins
@@ -39,7 +40,7 @@ Formula G-3 or G-9, B.2.3.1.2), rounds, clips and shifts to at most 8 bits
 
 | File format | |
 |---|---|
-| JP2 file | See [JP2 files](#jp2-files) |
+| JP2 file | Supported, with `DecodeRequest::srgb` on ([JP2 files](#jp2-files)) |
 | JPH file | Not supported |
 
 ## J2K Profile-0 and Profile-1, Cclass 0 and Cclass 1
@@ -94,9 +95,34 @@ with no panic, on damaged and hostile input.
 
 ## JP2 files
 
-> **Placeholder.** JP2 reading, tested by Annex G's procedure against
-> `file1.jp2` to `file9.jp2` and their references, is stated here once
-> that test lands.
+Tested by Annex G's procedure, in lenient and in strict mode, by
+`crates/pnj2k/tests/jp2_reader.rs` (`jp2_files_convert_to_srgb_within_t803_limits`,
+`jp2_files_convert_in_strict_mode`). Each of `file1.jp2` to `file9.jp2`,
+from the same ISO/IEC 15444-4 set, is decoded at full resolution with
+`DecodeRequest::srgb(true)` into 8-bit pixels, RGB or grey as its
+reference holds them, and compared with its reference image. All nine lie
+within the peak error of 4 G.4.3 allows, in either mode:
+
+| File | Peak error |
+|---|---|
+| `file1.jp2` | 0 |
+| `file2.jp2` | 1 |
+| `file3.jp2` | 1 |
+| `file4.jp2` | 0 |
+| `file5.jp2` | 1 |
+| `file6.jp2` | 1 |
+| `file7.jp2` | 1 |
+| `file8.jp2` | 1 |
+| `file9.jp2` | 0 |
+
+The claim holds with `srgb` on, which upsamples subsampled components to
+the image's size and converts sYCC and the restricted ICC profiles to
+sRGB, and grey to sRGB's greyscale. A decode without it gives the
+channels as the file holds them, its palette and channel definitions
+applied but neither upsampled nor converted, which Annex G does not test.
+Upsampling ignores component registration (CRG): each pixel takes the
+sample of its component at or before it on the reference grid, whatever
+offsets a CRG marker segment gives.
 
 ## HTJ2K and JPH
 

@@ -144,8 +144,9 @@ command, its options, exit codes and JSON output.
 [docs/compliance.md](docs/compliance.md) states which compliance points
 of ITU-T T.803 (ISO/IEC 15444-4) pnj2k meets, in the shape of its
 implementation compliance statement: Profile-0 and Profile-1 codestreams
-at Cclass 0 and Cclass 1, tested against T.803's conformance codestreams
-in lenient and strict mode, and the tests behind each entry.
+at Cclass 0 and Cclass 1, tested against T.803's conformance codestreams,
+and JP2 files read to sRGB, tested by its Annex G, in lenient and strict
+mode, and the tests behind each entry.
 
 ## Performance
 
