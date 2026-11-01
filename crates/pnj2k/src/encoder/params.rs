@@ -19,8 +19,9 @@ pub enum Content {
 }
 
 /// How the squared error of each subband and component is weighted when
-/// the encoder decides which passes each layer takes.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// the encoder decides which passes each layer takes. The default is
+/// [`NEAR`](Self::NEAR).
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Weighting {
     /// Every subband and component by its plain squared error in the image.
@@ -28,7 +29,6 @@ pub enum Weighting {
     /// Colour textures' chroma weighted down at every level, the finest
     /// most, so that luminance takes more of each layer; luminance as
     /// [`Off`](Self::Off).
-    #[default]
     Chroma,
     /// Luminance and chroma both weighted by the contrast sensitivity
     /// weights T.800 recommends (Annex J.11.4) for texels seen at this many
@@ -38,6 +38,20 @@ pub enum Weighting {
     /// interpolated, and nearer or farther they are the nearest or farthest
     /// table's.
     Distance(f32),
+}
+
+impl Weighting {
+    /// [`Distance`](Self::Distance) at T.800's nearest table, 1000 samples:
+    /// texels seen close up. It costs a texture next to nothing at full
+    /// size and helps its smaller mips, which is how a texture is mostly
+    /// seen; the farther tables give up more of the full size.
+    pub const NEAR: Self = Self::Distance(17.453_293);
+}
+
+impl Default for Weighting {
+    fn default() -> Self {
+        Self::NEAR
+    }
 }
 
 /// An encode's parameters. [`second_life`](Self::second_life) gives the

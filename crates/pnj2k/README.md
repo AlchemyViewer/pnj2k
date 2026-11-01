@@ -85,13 +85,14 @@ Each layer, every header counted, lands on its size. Each code-block's
 passes are cut at the least bytes a decoder needs to decode them, and the
 encoder decides what each layer holds by the squared error each pass removes
 for its bytes, weighted by what the layer's decodes show: the subband's
-contribution to the image, the colour transform, and chroma weighted down by
-default ([`Weighting`]). [`EncodeParams::reversible`] codes losslessly, with
-an unbounded last layer. [`Content`] says what a texture holds: data maps are
-coded without the colour transform, normal maps losslessly with whichever
-colour transform gives the smaller file. A quality cap stops adding passes
-once differences stop showing, so smooth textures come out smaller than
-their last layer allows.
+contribution to the image, the colour transform, and by default T.800's
+contrast sensitivity weights for texels seen close up ([`Weighting`]).
+[`EncodeParams::reversible`] codes losslessly, with an unbounded last layer.
+[`Content`] says what a texture holds: data maps are coded without the
+colour transform, normal maps losslessly with whichever colour transform
+gives the smaller file. A quality cap stops adding passes once differences
+stop showing, so smooth textures come out smaller than their last layer
+allows.
 
 ## Prefixes and damage
 
