@@ -4,7 +4,7 @@
 //! A tile's trees share one arena of nodes, so that laying a tile out again
 //! reuses it.
 
-use super::bits::{Bits, Cut};
+use super::bits::{Bad, Bits};
 
 /// A tag tree node: its value (`u32::MAX` while unknown) and the lower
 /// bound decoding has proved for it.
@@ -58,7 +58,7 @@ impl TagTrees {
         y: u32,
         threshold: u32,
         log: &mut impl FnMut(u32, Node),
-    ) -> Result<bool, Cut> {
+    ) -> Result<bool, Bad> {
         let (first, count) = self.trees[tree as usize];
         let mut low = 0;
         let mut leaf = 0;

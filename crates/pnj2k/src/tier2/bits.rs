@@ -1,9 +1,14 @@
 //! Packet header bits (T.800 B.10.1): most significant bit first, with a
 //! zero bit stuffed after every 0xFF byte.
 
-/// The packet header ended before the bits it needed.
+/// Why a packet header could not be read on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Cut;
+pub(crate) enum Bad {
+    /// The header's bytes end before the bits it needs.
+    Short,
+    /// The header holds values that cannot be right, or runs into a marker.
+    Invalid,
+}
 
 /// Reads a packet header's bits from a byte slice.
 #[derive(Clone, Debug)]
@@ -29,10 +34,16 @@ impl<'a> Bits<'a> {
         self.pos
     }
 
-    pub(crate) fn bit(&mut self) -> Result<u32, Cut> {
+    /// Reads one bit. The byte after 0xFF gives seven bits, its first being
+    /// the stuffed zero: a byte of 0x80 or more there is a marker, which no
+    /// header holds, so the header is invalid.
+    pub(crate) fn bit(&mut self) -> Result<u32, Bad> {
         if self.left == 0 {
-            let next = *self.data.get(self.pos).ok_or(Cut)?;
+            let next = *self.data.get(self.pos).ok_or(Bad::Short)?;
             self.left = if self.pos > 0 && self.data[self.pos - 1] == 0xFF {
+                if next >= 0x80 {
+                    return Err(Bad::Invalid);
+                }
                 7
             } else {
                 8
@@ -45,7 +56,7 @@ impl<'a> Bits<'a> {
     }
 
     /// Reads `n` bits, at most 32, as an unsigned value.
-    pub(crate) fn bits(&mut self, n: u32) -> Result<u32, Cut> {
+    pub(crate) fn bits(&mut self, n: u32) -> Result<u32, Bad> {
         let mut v = 0u64;
         for _ in 0..n {
             v = v << 1 | u64::from(self.bit()?);
@@ -55,20 +66,21 @@ impl<'a> Bits<'a> {
 
     /// Ends the header on a byte boundary: after a final 0xFF, the stuffed
     /// byte that follows it belongs to the header too.
-    pub(crate) fn align(&mut self) -> Result<(), Cut> {
+    pub(crate) fn align(&mut self) -> Result<(), Bad> {
         self.left = 0;
         if self.pos > 0 && self.data[self.pos - 1] == 0xFF {
-            if self.pos >= self.data.len() {
-                return Err(Cut);
+            match self.data.get(self.pos) {
+                None => return Err(Bad::Short),
+                Some(&b) if b >= 0x80 => return Err(Bad::Invalid),
+                Some(_) => self.pos += 1,
             }
-            self.pos += 1;
         }
         Ok(())
     }
 
     /// The number of coding passes a code-block contributes (T.800 Table
     /// B.4).
-    pub(crate) fn passes(&mut self) -> Result<u32, Cut> {
+    pub(crate) fn passes(&mut self) -> Result<u32, Bad> {
         if self.bit()? == 0 {
             return Ok(1);
         }
@@ -101,6 +113,15 @@ mod tests {
         assert_eq!(b.consumed(), 3);
     }
 
+    /// A byte of 0x80 or more after 0xFF is a marker, not header bits.
+    #[test]
+    fn a_marker_after_ff_ends_the_header_as_invalid() {
+        let mut b = Bits::new(&[0xFF, 0x91, 0x00]);
+        assert_eq!(b.bits(8), Ok(0xFF));
+        assert!(b.bit().is_err());
+        assert_ne!(Bits::new(&[0xFF, 0x80]).bits(9), Bits::new(&[0xFF]).bits(9));
+    }
+
     #[test]
     fn alignment_takes_the_byte_after_a_final_ff() {
         let mut b = Bits::new(&[0x7F, 0x00, 0x12]);
@@ -118,7 +139,10 @@ mod tests {
         assert_eq!(Bits::new(&[0xFF]).align(), Ok(()));
         let mut b = Bits::new(&[0xFF]);
         b.bit().unwrap();
-        assert_eq!(b.align(), Err(Cut));
+        assert_eq!(b.align(), Err(Bad::Short));
+        let mut b = Bits::new(&[0xFF, 0x90]);
+        b.bit().unwrap();
+        assert_eq!(b.align(), Err(Bad::Invalid));
     }
 
     #[test]
@@ -135,6 +159,6 @@ mod tests {
             assert_eq!(Bits::new(bytes).passes(), Ok(n), "{bytes:?}");
         }
         assert_eq!(Bits::new(&[0xFF, 0x00]).passes(), Ok(36));
-        assert_eq!(Bits::new(&[0xFF]).passes(), Err(Cut));
+        assert_eq!(Bits::new(&[0xFF]).passes(), Err(Bad::Short));
     }
 }

@@ -29,13 +29,14 @@ mod tagtree;
 
 use std::ops::ControlFlow;
 
-pub(crate) use bits::{Bits, Cut};
+pub(crate) use bits::Bits;
 pub(crate) use tagtree::TagTrees;
 
 use crate::codestream::{Codestream, Rect, block_style};
 use crate::error::Warnings;
 use crate::tile::{CodeBlock, Contribution, NONE, Precinct, Tile, TileParams};
 use crate::{Error, Warning};
+use bits::Bad;
 use progression::{Order, Packet};
 use tagtree::Node;
 
@@ -75,17 +76,6 @@ struct Entry {
     /// adds to, in [`Scratch::lens`].
     lens: u32,
     count: u32,
-}
-
-enum Bad {
-    Cut,
-    Invalid,
-}
-
-impl From<Cut> for Bad {
-    fn from(_: Cut) -> Self {
-        Bad::Cut
-    }
 }
 
 /// A change a packet made, as the state before it.
@@ -517,7 +507,7 @@ impl Reader<'_, '_> {
         let mut bits = Bits::new(slice);
         let outcome = self
             .read_header(&mut bits, pkt, tile, style)
-            .and_then(|nonempty| bits.align().map(|()| nonempty).map_err(Bad::from));
+            .and_then(|nonempty| bits.align().map(|()| nonempty));
         let consumed = bits.consumed();
         let mut eph_missing = false;
         if outcome.is_ok() {
@@ -556,7 +546,7 @@ impl Reader<'_, '_> {
                     matches!(bad, Bad::Invalid) || whole || self.headers != Headers::Inline;
                 self.end_part();
                 if damaged {
-                    if self.headers == Headers::PerTile && matches!(bad, Bad::Cut) {
+                    if self.headers == Headers::PerTile && matches!(bad, Bad::Short) {
                         // A PPT header the packed headers cut short: a later
                         // tile-part's segment may hold the rest of it.
                         self.cut(start);
