@@ -5,6 +5,7 @@ use std::ptr;
 
 use pnj2k::{Content, EncodeParams, Encoder, ImageRef, Weighting};
 
+use crate::decoder::refuse_allocated;
 use crate::ffi::{Allocator, Fail, Rows, Side, arg, bytes, catch, overlap, read_in, write_out};
 use crate::types::*;
 
@@ -358,6 +359,7 @@ pub unsafe extern "C" fn pnj2k_resize(
                 c => return Err(arg(format!("content {c} is not a pnj2k_content"))),
             };
             let mut dst = read_in(out)?;
+            refuse_allocated(&dst)?;
             if dst.pixels.is_null() {
                 return Err(arg("the output pixels are NULL"));
             }

@@ -348,8 +348,12 @@ pub struct pnj2k_image {
     /// The first row's first sample, aligned to 2 for a 16-bit format; NULL
     /// on input for the decoder to allocate the pixels.
     pub pixels: *mut u8,
-    /// The buffer's size in bytes. After a decode it allocated, the size it
-    /// allocated; after `pnj2k_codestream_image_info`, the size a decode needs.
+    /// The size in bytes of the buffer at `pixels`: on input, the caller's
+    /// buffer's, which a decode into it leaves; after a decode that
+    /// allocated the pixels, the bytes the image takes; after
+    /// `pnj2k_codestream_image_info`, the bytes a decode of the same
+    /// parameters needs, for the caller to allocate. `pnj2k_image_free`
+    /// never reads it: it frees `capacity` bytes.
     pub size: usize,
     /// Bytes from one row to the next, even for a 16-bit format; 0 on input
     /// for rows packed together.
@@ -361,11 +365,18 @@ pub struct pnj2k_image {
     /// The `pnj2k_pixel_format` written.
     pub format: u32,
     /// Where the decoder allocated `pixels`, the function that frees them,
-    /// which `pnj2k_image_free` calls; NULL
-    /// otherwise.
+    /// which `pnj2k_image_free` calls; NULL where the pixels are the
+    /// caller's. A decode or resize refuses an image whose `pixels` and
+    /// `release` are both set, with `PNJ2K_INVALID_ARGUMENT`, until
+    /// `pnj2k_image_free` frees them.
     pub release: pnj2k_free_fn,
     /// The value `release` takes first.
     pub release_user: *mut c_void,
+    /// The library's: where the decoder allocated `pixels`, the size of the
+    /// allocation, which `pnj2k_image_free` gives `release`; 0 otherwise.
+    /// No call but a decode and `pnj2k_image_free` changes it, and the
+    /// caller leaves it as they wrote it.
+    pub capacity: usize,
 }
 
 /// How much of a codestream some data holds: for each number of discarded

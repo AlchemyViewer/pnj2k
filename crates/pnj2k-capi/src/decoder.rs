@@ -589,12 +589,13 @@ pub(crate) unsafe fn decode_image(
 ) -> Result<(), Fail> {
     // SAFETY: as this function's contract.
     let mut image = unsafe { read_in(out) }?;
+    refuse_allocated(&image)?;
     let l = layout(cs, &req, image.stride)?;
     let req = req.format(l.format);
     let owned = image.pixels.is_null();
-    let (pixels, size) = if owned {
-        let size = l.needed.max(1);
-        (d.alloc.alloc(size)?, size)
+    let (pixels, capacity) = if owned {
+        let capacity = l.needed.max(1);
+        (d.alloc.alloc(capacity)?, capacity)
     } else {
         if image.size < l.needed {
             return Err(Fail::TooSmall(format!(
@@ -608,7 +609,7 @@ pub(crate) unsafe fn decode_image(
         if l.format.bits() == 16 && !image.pixels.cast::<u16>().is_aligned() {
             return Err(arg("the pixels are not aligned to 2 for a 16-bit format"));
         }
-        (image.pixels, image.size)
+        (image.pixels, 0)
     };
     let decoded = if l.format.bits() == 8 {
         // SAFETY: `pixels` holds at least `needed` writable bytes, from the
@@ -637,16 +638,19 @@ pub(crate) unsafe fn decode_image(
         Ok(decoded) => decoded,
         Err(e) => {
             if owned {
-                // SAFETY: the allocator gave `pixels` for `size` bytes just
-                // now, and nothing kept it.
-                unsafe { d.alloc.free(pixels, size) };
+                // SAFETY: the allocator gave `pixels` for `capacity` bytes
+                // just now, and nothing kept it.
+                unsafe { d.alloc.free(pixels, capacity) };
             }
             return Err(e.into());
         }
     };
     d.record(decoded.warnings(), Some(decoded.reach().clone()));
     image.pixels = pixels;
-    image.size = size;
+    if owned {
+        image.size = l.needed;
+    }
+    image.capacity = capacity;
     image.stride = l.stride;
     image.width = l.width;
     image.height = l.height;
@@ -658,6 +662,17 @@ pub(crate) unsafe fn decode_image(
     };
     // SAFETY: as this function's contract; `read_in` read the same struct.
     unsafe { write_out(out, &image) }
+}
+
+/// Refuses an image whose pixels the decoder allocated, which a call that
+/// fills the caller's buffer would otherwise lose.
+pub(crate) fn refuse_allocated(image: &pnj2k_image) -> Result<(), Fail> {
+    if image.release.is_some() && !image.pixels.is_null() {
+        return Err(arg(
+            "the image holds pixels a decode allocated: free them with pnj2k_image_free first",
+        ));
+    }
+    Ok(())
 }
 
 /// Parses `data` and decodes it into `out` in one call: as
@@ -704,9 +719,11 @@ pub unsafe extern "C" fn pnj2k_decode(
     }
 }
 
-/// Frees the pixels a decode allocated, through the function in
-/// `image->release`, and clears `image->pixels`, `size` and `release`.
-/// Pixels in the caller's own buffer are left alone. NULL is ignored.
+/// Frees the pixels a decode allocated, `capacity` bytes, through the
+/// function in `image->release`, and clears `pixels`, `size`, `capacity`,
+/// `release` and `release_user`. Pixels in the caller's own buffer are
+/// left alone, and only `release` and `release_user` cleared. NULL is
+/// ignored.
 ///
 /// # Safety
 ///
@@ -721,19 +738,22 @@ pub unsafe extern "C" fn pnj2k_image_free(image: *mut pnj2k_image) {
         };
         if let Some(release) = img.release
             && !img.pixels.is_null()
+            && img.capacity != 0
         {
             // SAFETY: a decode set `release` to the allocator that gave
-            // `pixels` for `size` bytes at `PNJ2K_ALIGNMENT`.
+            // `pixels` for `capacity` bytes at `PNJ2K_ALIGNMENT`, and no call
+            // since changed either.
             unsafe {
                 release(
                     img.release_user,
                     img.pixels.cast(),
-                    img.size,
+                    img.capacity,
                     PNJ2K_ALIGNMENT,
                 )
             };
             img.pixels = ptr::null_mut();
             img.size = 0;
+            img.capacity = 0;
         }
         img.release = None;
         img.release_user = ptr::null_mut();

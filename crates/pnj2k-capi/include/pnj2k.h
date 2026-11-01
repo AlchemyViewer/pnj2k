@@ -17,7 +17,7 @@
  * It increases with every change that would break a program built against
  * an earlier header.
  */
-#define PNJ2K_ABI_VERSION 1
+#define PNJ2K_ABI_VERSION 2
 
 /**
  * `pnj2k_decode_params.flags`: writes the last row first, as images
@@ -724,8 +724,12 @@ typedef struct pnj2k_image {
    */
   uint8_t *pixels;
   /**
-   * The buffer's size in bytes. After a decode it allocated, the size it
-   * allocated; after `pnj2k_codestream_image_info`, the size a decode needs.
+   * The size in bytes of the buffer at `pixels`: on input, the caller's
+   * buffer's, which a decode into it leaves; after a decode that
+   * allocated the pixels, the bytes the image takes; after
+   * `pnj2k_codestream_image_info`, the bytes a decode of the same
+   * parameters needs, for the caller to allocate. `pnj2k_image_free`
+   * never reads it: it frees `capacity` bytes.
    */
   size_t size;
   /**
@@ -747,14 +751,23 @@ typedef struct pnj2k_image {
   uint32_t format;
   /**
    * Where the decoder allocated `pixels`, the function that frees them,
-   * which `pnj2k_image_free` calls; NULL
-   * otherwise.
+   * which `pnj2k_image_free` calls; NULL where the pixels are the
+   * caller's. A decode or resize refuses an image whose `pixels` and
+   * `release` are both set, with `PNJ2K_INVALID_ARGUMENT`, until
+   * `pnj2k_image_free` frees them.
    */
   pnj2k_free_fn release;
   /**
    * The value `release` takes first.
    */
   void *release_user;
+  /**
+   * The library's: where the decoder allocated `pixels`, the size of the
+   * allocation, which `pnj2k_image_free` gives `release`; 0 otherwise.
+   * No call but a decode and `pnj2k_image_free` changes it, and the
+   * caller leaves it as they wrote it.
+   */
+  size_t capacity;
 } pnj2k_image;
 
 /**
@@ -1343,9 +1356,11 @@ enum pnj2k_status pnj2k_decode(struct pnj2k_decoder *dec,
                                struct pnj2k_image *out);
 
 /**
- * Frees the pixels a decode allocated, through the function in
- * `image->release`, and clears `image->pixels`, `size` and `release`.
- * Pixels in the caller's own buffer are left alone. NULL is ignored.
+ * Frees the pixels a decode allocated, `capacity` bytes, through the
+ * function in `image->release`, and clears `pixels`, `size`, `capacity`,
+ * `release` and `release_user`. Pixels in the caller's own buffer are
+ * left alone, and only `release` and `release_user` cleared. NULL is
+ * ignored.
  *
  * # Safety
  *

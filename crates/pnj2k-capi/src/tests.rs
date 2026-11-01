@@ -3,6 +3,7 @@
 
 use std::ffi::{CStr, c_void};
 use std::ptr::{self, null, null_mut};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::pnj2k_status::*;
@@ -104,6 +105,7 @@ fn image(buf: &mut [u8]) -> pnj2k_image {
         format: 0,
         release: None,
         release_user: null_mut(),
+        capacity: 0,
     }
 }
 
@@ -195,12 +197,20 @@ impl Drop for Cs {
     }
 }
 
-/// An allocator that counts what it gives and takes back.
+/// An allocator that counts what it gives and takes back, and keeps each
+/// allocation's size, so that a free given another size is recorded, not
+/// passed on.
 #[derive(Default)]
 struct Counting {
     allocs: AtomicUsize,
     frees: AtomicUsize,
+    /// The bytes allocated less the sizes frees were given.
     live: AtomicUsize,
+    /// Each live allocation's address and size.
+    sizes: Mutex<Vec<(usize, usize)>>,
+    /// The allocated and given sizes of each free given a size other than
+    /// its allocation's.
+    mismatches: Mutex<Vec<(usize, usize)>>,
     /// Fail every allocation.
     refuse: bool,
 }
@@ -216,7 +226,9 @@ unsafe extern "C" fn counting_alloc(user: *mut c_void, size: usize, align: usize
     c.live.fetch_add(size, Ordering::Relaxed);
     let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
     // SAFETY: the decoder never asks for 0 bytes.
-    unsafe { std::alloc::alloc(layout) }.cast()
+    let p = unsafe { std::alloc::alloc(layout) };
+    c.sizes.lock().unwrap().push((p as usize, size));
+    p.cast()
 }
 
 unsafe extern "C" fn counting_free(user: *mut c_void, ptr: *mut c_void, size: usize, align: usize) {
@@ -224,7 +236,17 @@ unsafe extern "C" fn counting_free(user: *mut c_void, ptr: *mut c_void, size: us
     let c = unsafe { &*user.cast::<Counting>() };
     c.frees.fetch_add(1, Ordering::Relaxed);
     c.live.fetch_sub(size, Ordering::Relaxed);
-    let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+    let real = {
+        let mut sizes = c.sizes.lock().unwrap();
+        let at = sizes.iter().position(|&(p, _)| p == ptr as usize);
+        sizes
+            .swap_remove(at.expect("a pointer this allocator gave"))
+            .1
+    };
+    if real != size {
+        c.mismatches.lock().unwrap().push((real, size));
+    }
+    let layout = std::alloc::Layout::from_size_align(real, align).unwrap();
     // SAFETY: `counting_alloc` gave `ptr` for this layout.
     unsafe { std::alloc::dealloc(ptr.cast(), layout) };
 }
@@ -706,6 +728,68 @@ fn owned_images_come_from_the_allocator_and_go_back() {
         pnj2k_image_free(&mut mine);
         assert_eq!(mine.pixels, buf.as_mut_ptr());
     }
+}
+
+/// An image info on an image whose pixels the decoder allocated rewrites
+/// its size, but not the size its free gives back.
+#[test]
+fn image_info_on_an_allocated_image_keeps_what_its_free_needs() {
+    let data = sample(1);
+    let c = Counting::default();
+    let a = allocator(&c);
+    // SAFETY: valid allocator, decoder, codestream, params and image.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&a));
+        let cs = Cs::parse(&dec, &data);
+        let mut img = owned_image();
+        let s = pnj2k_codestream_decode(dec.0, cs.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        let (pixels, release) = (img.pixels, img.release);
+        let mut p = params();
+        p.reduce = 1;
+        let s = pnj2k_codestream_image_info(dec.0, cs.0, &p, &mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!((img.width, img.height, img.size), (4, 4, 3 * 8 + 4));
+        assert_eq!((img.pixels, img.release), (pixels, release));
+        pnj2k_image_free(&mut img);
+        assert!(img.pixels.is_null() && img.release.is_none());
+    }
+    assert_eq!(*c.mismatches.lock().unwrap(), []);
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
+}
+
+/// A decode or a resize into an image whose pixels the decoder allocated
+/// is refused until they are freed, rather than losing them.
+#[test]
+fn an_allocated_image_is_freed_before_it_is_filled_again() {
+    let data = sample(1);
+    let c = Counting::default();
+    let a = allocator(&c);
+    let enc = Enc::new();
+    let px = [9u8; 64];
+    // SAFETY: valid allocator, decoder, encoder, data and images.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&a));
+        let mut img = owned_image();
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        let before = img;
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+        assert!(dec.error().contains("pnj2k_image_free"), "{}", dec.error());
+        assert_eq!((img.pixels, img.release), (before.pixels, before.release));
+        let s = pnj2k_resize(enc.0, &source(&px, 8, 8, 1), 4, 4, 0, &mut img);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+        assert!(enc.error().contains("pnj2k_image_free"), "{}", enc.error());
+        pnj2k_image_free(&mut img);
+        assert_eq!(c.live.load(Ordering::Relaxed), 0);
+        // Freed, it is filled again.
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        pnj2k_image_free(&mut img);
+    }
+    assert_eq!(*c.mismatches.lock().unwrap(), []);
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
 }
 
 #[test]

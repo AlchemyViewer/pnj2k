@@ -40,7 +40,7 @@ mod tests;
 ///
 /// It increases with every change that would break a program built against
 /// an earlier header.
-pub const PNJ2K_ABI_VERSION: u32 = 1;
+pub const PNJ2K_ABI_VERSION: u32 = 2;
 
 /// Returns the ABI version this library was built with.
 ///
