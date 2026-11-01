@@ -1,0 +1,124 @@
+//! The codestream's marker segments (T.800 Annex A): the main header, the
+//! tile-part header, and the packet length segments.
+
+use super::Coded;
+
+/// What the main header says beyond the coded blocks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Header<'a> {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) reversible: bool,
+    pub(crate) mct: bool,
+    pub(crate) comment: Option<&'a [u8]>,
+}
+
+fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
+    out.extend_from_slice(&code.to_be_bytes());
+    out.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+/// SOC, SIZ, COD, QCD and COM: one tile the image's size, 8-bit unsigned
+/// components, LRCP, 64x64 code-blocks with no style flags, default
+/// precincts.
+pub(crate) fn main_header(out: &mut Vec<u8>, h: &Header<'_>, coded: &Coded, layers: u16) {
+    out.extend_from_slice(&[0xFF, 0x4F]);
+    let mut siz = Vec::with_capacity(38 + 3 * usize::from(coded.comps));
+    siz.extend_from_slice(&0u16.to_be_bytes());
+    for v in [h.width, h.height, 0, 0, h.width, h.height, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&coded.comps.to_be_bytes());
+    for _ in 0..coded.comps {
+        siz.extend_from_slice(&[7, 1, 1]);
+    }
+    marker(out, 0xFF51, &siz);
+    let xcb = super::BLOCK_SHIFT as u8 - 2;
+    let cod = [
+        0,
+        0,
+        (layers >> 8) as u8,
+        layers as u8,
+        u8::from(h.mct),
+        coded.levels,
+        xcb,
+        xcb,
+        0,
+        u8::from(h.reversible),
+    ];
+    marker(out, 0xFF52, &cod);
+    let mut qcd = Vec::new();
+    // The bands of any component in order; every component has the same.
+    let bands: Vec<_> = (0..=usize::from(coded.levels))
+        .flat_map(|r| coded.res(0, r).1.iter().copied())
+        .collect();
+    if h.reversible {
+        qcd.push(coded.guard_bits << 5);
+        for b in &bands {
+            qcd.push(b.eps << 3);
+        }
+    } else {
+        qcd.push(coded.guard_bits << 5 | 2);
+        for b in &bands {
+            qcd.extend_from_slice(&(u16::from(b.eps) << 11 | b.mant).to_be_bytes());
+        }
+    }
+    marker(out, 0xFF5C, &qcd);
+    if let Some(text) = h.comment {
+        let mut com = Vec::with_capacity(2 + text.len());
+        com.extend_from_slice(&1u16.to_be_bytes());
+        com.extend_from_slice(text);
+        marker(out, 0xFF64, &com);
+    }
+}
+
+/// The bytes SOT, PLT and SOD take, with PLT for `lens` where given.
+pub(crate) fn tile_header_len(plt: Option<&[u32]>) -> usize {
+    12 + plt.map_or(0, plt_len) + 2
+}
+
+/// The bytes the PLT segments for packets of `lens` take.
+pub(crate) fn plt_len(lens: &[u32]) -> usize {
+    let body: usize = lens.iter().map(|&l| plt_bytes(l)).sum();
+    // A segment holds at most 65535 - 3 bytes of lengths; a length never
+    // spans two.
+    let segments = body.div_ceil(65_000).max(1);
+    body + 5 * segments
+}
+
+fn plt_bytes(len: u32) -> usize {
+    (super::packets::bit_len(len).max(1)).div_ceil(7) as usize
+}
+
+/// SOT for one tile-part of `body` bytes of packets, PLT where given, and
+/// SOD.
+pub(crate) fn tile_header(out: &mut Vec<u8>, plt: Option<&[u32]>, body: usize) {
+    let psot = tile_header_len(plt) + body;
+    out.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    out.extend_from_slice(&(psot as u32).to_be_bytes());
+    out.extend_from_slice(&[0, 1]);
+    if let Some(lens) = plt {
+        let mut seg = Vec::new();
+        let mut index = 0u8;
+        let flush = |seg: &mut Vec<u8>, out: &mut Vec<u8>, index: &mut u8| {
+            let mut body = vec![*index];
+            body.extend_from_slice(seg);
+            marker(out, 0xFF58, &body);
+            seg.clear();
+            *index = index.wrapping_add(1);
+        };
+        for &l in lens {
+            let n = plt_bytes(l);
+            if seg.len() + n > 65_000 {
+                flush(&mut seg, out, &mut index);
+            }
+            for i in (0..n).rev() {
+                let group = (l >> (7 * i)) as u8 & 0x7F;
+                seg.push(if i > 0 { group | 0x80 } else { group });
+            }
+        }
+        flush(&mut seg, out, &mut index);
+    }
+    out.extend_from_slice(&[0xFF, 0x93]);
+}

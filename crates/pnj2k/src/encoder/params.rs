@@ -1,0 +1,216 @@
+//! What an encode is asked for: the image, and the parameters.
+
+/// What a texture holds, which decides how its components are coded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Content {
+    /// Colour: base colour, emissive, any ordinary image. The first three
+    /// components are coded through the colour transform and weighted as
+    /// colour.
+    #[default]
+    Colour,
+    /// Data packed into channels: metallic and roughness, masks. No colour
+    /// transform, and every component weighs the same.
+    Data,
+    /// A normal map: vectors, not colours. Resized with the vectors
+    /// renormalised; coded as data, and losslessly with whichever of the
+    /// reversible colour transform on or off gives the smaller file.
+    Normal,
+}
+
+/// How the squared error of each subband and component is weighted when
+/// the encoder decides which passes each layer takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub enum Weighting {
+    /// Every subband and component by its plain squared error in the image.
+    Off,
+    /// Colour textures' chroma weighted down at every level, the finest
+    /// most, so that luminance takes more of each layer; luminance as
+    /// [`Off`](Self::Off).
+    #[default]
+    Chroma,
+    /// Luminance and chroma both weighted by their contrast sensitivity, for
+    /// texels seen at this many to a degree of view.
+    Distance(f32),
+}
+
+/// An encode's parameters. [`second_life`](Self::second_life) gives the
+/// profile every Second Life viewer streams: one tile, LRCP, 64x64
+/// code-blocks, 5 decomposition levels at every size, the irreversible
+/// colour transform (the reversible one when lossless), and quality layers
+/// of 600 and 2000 bytes, then four times larger up to an eighth of the raw
+/// image, with an unbounded last layer when lossless.
+///
+/// ```
+/// let params = pnj2k::EncodeParams::second_life()
+///     .content(pnj2k::Content::Data)
+///     .comment("uploaded by pnj2k");
+/// # let _ = params;
+/// ```
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct EncodeParams {
+    pub(crate) reversible: bool,
+    pub(crate) content: Content,
+    pub(crate) weighting: Weighting,
+    pub(crate) comment: Option<Vec<u8>>,
+    pub(crate) flip_rows: bool,
+    pub(crate) plt: bool,
+    pub(crate) fill_transparent: bool,
+    pub(crate) size: Option<(u32, u32)>,
+    pub(crate) rate: f64,
+    pub(crate) first_layer: u32,
+    pub(crate) second_layer: u32,
+    pub(crate) quality_cap: Option<f64>,
+    pub(crate) levels: u8,
+    pub(crate) chroma_weights: Option<[f64; 5]>,
+}
+
+impl Default for EncodeParams {
+    fn default() -> Self {
+        Self::second_life()
+    }
+}
+
+impl EncodeParams {
+    /// Second Life's upload profile.
+    pub fn second_life() -> Self {
+        Self {
+            reversible: false,
+            content: Content::Colour,
+            weighting: Weighting::default(),
+            comment: None,
+            flip_rows: false,
+            plt: false,
+            fill_transparent: false,
+            size: None,
+            rate: 1.0 / 8.0,
+            first_layer: 600,
+            second_layer: 2000,
+            quality_cap: Some(DEFAULT_QUALITY_CAP),
+            levels: 5,
+            chroma_weights: None,
+        }
+    }
+
+    /// Lossless: the 5/3 wavelet and the reversible colour transform, with
+    /// an unbounded last layer that holds every pass.
+    pub fn reversible(mut self, reversible: bool) -> Self {
+        self.reversible = reversible;
+        self
+    }
+
+    /// What the texture holds.
+    pub fn content(mut self, content: Content) -> Self {
+        self.content = content;
+        self
+    }
+
+    /// How errors are weighted.
+    pub fn weighting(mut self, weighting: Weighting) -> Self {
+        self.weighting = weighting;
+        self
+    }
+
+    /// A comment (COM) marker segment holding `text`, registered as text.
+    pub fn comment(mut self, text: &str) -> Self {
+        self.comment = Some(text.as_bytes().to_vec());
+        self
+    }
+
+    /// A comment (COM) marker segment holding `text`, registered as text
+    /// (ISO/IEC 8859-15), in whatever bytes the caller has it.
+    pub fn comment_bytes(mut self, text: &[u8]) -> Self {
+        self.comment = Some(text.to_vec());
+        self
+    }
+
+    /// Whether the image's rows run bottom to top, as OpenGL's do.
+    pub fn flip_rows(mut self, flip: bool) -> Self {
+        self.flip_rows = flip;
+        self
+    }
+
+    /// Whether the tile-part header carries every packet's length (PLT),
+    /// which decoders that read it use to find any layer's bytes exactly
+    /// and others skip.
+    pub fn packet_lengths(mut self, plt: bool) -> Self {
+        self.plt = plt;
+        self
+    }
+
+    /// Fill the colour of fully transparent pixels smoothly from their
+    /// neighbours before coding, which saves bytes and stops halos where
+    /// the texture is filtered. Off by default: it changes pixels an
+    /// opaque or masked use of the texture shows, which only the uploader
+    /// knows to be unused.
+    pub fn fill_transparent(mut self, fill: bool) -> Self {
+        self.fill_transparent = fill;
+        self
+    }
+
+    /// Resize the image to `width` by `height` before coding: colour
+    /// averaged in linear light, normal maps renormalised, data averaged as
+    /// it is.
+    pub fn resize(mut self, width: u32, height: u32) -> Self {
+        self.size = Some((width, height));
+        self
+    }
+
+    /// The last lossy layer's size as a fraction of the raw image's bytes:
+    /// an eighth for Second Life.
+    pub fn rate(mut self, rate: f64) -> Self {
+        self.rate = rate;
+        self
+    }
+
+    /// The mean squared error per sample, in 8-bit code values, past which
+    /// the encoder adds no more passes however large the last layer may
+    /// be, or `None` to fill every layer to its size. The default sits
+    /// where differences stop being visible.
+    pub fn quality_cap(mut self, mse: Option<f64>) -> Self {
+        self.quality_cap = mse;
+        self
+    }
+}
+
+impl EncodeParams {
+    /// Squared error weights for the chroma components' high-pass bands of
+    /// decomposition levels 1 to 5, in place of [`Weighting`]'s, for
+    /// measuring weightings.
+    #[doc(hidden)]
+    pub fn chroma_weights(mut self, weights: Option<[f64; 5]>) -> Self {
+        self.chroma_weights = weights;
+        self
+    }
+}
+
+/// The default quality cap: a mean squared error of half a code value
+/// squared, about 51 dB.
+pub(crate) const DEFAULT_QUALITY_CAP: f64 = 0.5;
+
+/// An image to encode: rows of interleaved 8-bit samples, `stride` bytes
+/// from one row to the next.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageRef<'a> {
+    pub(crate) samples: &'a [u8],
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) stride: usize,
+    pub(crate) channels: u8,
+}
+
+impl<'a> ImageRef<'a> {
+    /// An image of `channels` interleaved 8-bit channels, 1 to 16: grey,
+    /// grey and alpha, RGB, RGBA, or more.
+    pub fn new(samples: &'a [u8], width: u32, height: u32, stride: usize, channels: u8) -> Self {
+        Self {
+            samples,
+            width,
+            height,
+            stride,
+            channels,
+        }
+    }
+}

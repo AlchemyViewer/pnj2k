@@ -9,7 +9,7 @@
 /// Probability estimation (T.800 Table C.2): Qe, the next state after a
 /// most probable symbol, the next state after a least probable symbol, and
 /// whether the latter switches the most probable symbol.
-pub(super) const STATES: [(u32, u8, u8, bool); 47] = [
+pub(crate) const STATES: [(u32, u8, u8, bool); 47] = [
     (0x5601, 1, 1, true),
     (0x3401, 2, 6, false),
     (0x1801, 3, 9, false),

@@ -1,0 +1,184 @@
+//! The forward transform's kernels in scalar form: each is the reference
+//! its vector form is tested against, and finishes a line's last samples.
+//!
+//! The 9/7 runs in `f32`, as the decoder's default path does, each step
+//! the sum of two neighbours times the step's factor added to the sample,
+//! with no fused multiply-add, so that the vector forms give the same bits.
+//! An encoder needs the precision: the coarsest bands' quantisation steps
+//! are a few hundredths of a code value, finer than 16-bit fixed point can
+//! hold them, and what a texture shows at a distance is made of them. The
+//! 5/3 runs in 16-bit integers, wrapping as the decoder's do; an 8-bit
+//! image's coefficients, the reversible colour transform's included, stay
+//! inside 16 bits.
+
+// The 9/7 lifting parameters (T.800 Table F.4) and K.
+pub(crate) const ALPHA: f32 = -1.586_134_3;
+pub(crate) const BETA: f32 = -0.052_980_12;
+pub(crate) const GAMMA: f32 = 0.882_911_1;
+pub(crate) const DELTA: f32 = 0.443_506_87;
+pub(crate) const K: f64 = 1.230_174_104_914_001;
+
+/// The forward irreversible colour transform's factors (T.800 G.3), at
+/// the precision of the BT.601 matrix its four-digit values round, so that
+/// grey has no chroma and the decoder's inverse undoes it exactly.
+pub(crate) const ICT: [[f32; 3]; 3] = [
+    [0.299, 0.587, 0.114],
+    [-0.168_736, -0.331_264, 0.5],
+    [0.5, -0.418_688, -0.081_312],
+];
+
+/// Fraction bits a quantised irreversible coefficient keeps below its
+/// last coded plane, for the distortion each pass removes.
+pub(crate) const FRAC: u32 = 6;
+
+// 9/7 in f32.
+
+/// `x += c * (a + b)`, sample by sample.
+pub(crate) fn lift_f32(x: &mut [f32], a: &[f32], b: &[f32], c: f32) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x += c * (a + b);
+    }
+}
+
+// 5/3 in integers (T.800 F.4.8.1).
+
+/// `x -= floor((a + b) / 2)` on odd samples.
+pub(crate) fn predict_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_sub(a.wrapping_add(b) >> 1);
+    }
+}
+
+/// `x += floor((a + b + 2) / 4)` on even samples.
+pub(crate) fn update_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_add(a.wrapping_add(b).wrapping_add(2) >> 2);
+    }
+}
+
+/// Splits `line` into its even samples, `lo`, and its odd ones, `hi`.
+pub(crate) fn split<T: Copy>(line: &[T], lo: &mut [T], hi: &mut [T]) {
+    let (pairs, rest) = line.as_chunks::<2>();
+    for ((pair, l), h) in pairs.iter().zip(lo.iter_mut()).zip(hi.iter_mut()) {
+        *l = pair[0];
+        *h = pair[1];
+    }
+    if let [last] = rest {
+        lo[pairs.len()] = *last;
+    }
+}
+
+// The input stage: interleaved 8-bit pixels to one row of each component,
+// level shifted (T.800 G.1.2).
+
+/// 8-bit samples of `channels` interleaved channels, channel `c`, to `f32`.
+pub(crate) fn f32_from_u8(out: &mut [f32], px: &[u8], channels: usize, c: usize) {
+    for (o, p) in out.iter_mut().zip(px.chunks_exact(channels)) {
+        *o = f32::from(p[c]) - 128.0;
+    }
+}
+
+/// 8-bit samples to integers, level shifted.
+pub(crate) fn int_from_u8(out: &mut [i16], px: &[u8], channels: usize, c: usize) {
+    for (o, p) in out.iter_mut().zip(px.chunks_exact(channels)) {
+        *o = i16::from(p[c]) - 128;
+    }
+}
+
+/// The forward irreversible colour transform from the first three of
+/// `channels` interleaved 8-bit channels.
+pub(crate) fn ict_from_u8(
+    y: &mut [f32],
+    cb: &mut [f32],
+    cr: &mut [f32],
+    px: &[u8],
+    channels: usize,
+) {
+    let rows = y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut());
+    for (((y, cb), cr), p) in rows.zip(px.chunks_exact(channels)) {
+        let (r, g, b) = (
+            f32::from(p[0]) - 128.0,
+            f32::from(p[1]) - 128.0,
+            f32::from(p[2]) - 128.0,
+        );
+        let t = |k: &[f32; 3]| k[0] * r + k[1] * g + k[2] * b;
+        *y = t(&ICT[0]);
+        *cb = t(&ICT[1]);
+        *cr = t(&ICT[2]);
+    }
+}
+
+/// The forward reversible colour transform (T.800 G.2) from the first
+/// three of `channels` interleaved 8-bit channels.
+pub(crate) fn rct_from_u8(
+    y: &mut [i16],
+    cb: &mut [i16],
+    cr: &mut [i16],
+    px: &[u8],
+    channels: usize,
+) {
+    let rows = y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut());
+    for (((y, cb), cr), p) in rows.zip(px.chunks_exact(channels)) {
+        let (r, g, b) = (
+            i16::from(p[0]) - 128,
+            i16::from(p[1]) - 128,
+            i16::from(p[2]) - 128,
+        );
+        *y = (r + 2 * g + b) >> 2;
+        *cb = b - g;
+        *cr = r - g;
+    }
+}
+
+/// Quantises a band's row into a code-block's row: magnitudes times `m`,
+/// rounded down, the sign in the top bit; giving the OR of the magnitudes.
+/// `m` carries the [`FRAC`] fraction bits.
+pub(crate) fn quantise_f32(out: &mut [u32], row: &[f32], m: f32) -> u32 {
+    let mut or = 0;
+    for (o, &v) in out.iter_mut().zip(row) {
+        let q = (v.abs() * m) as u32;
+        or |= q;
+        *o = if v < 0.0 && q != 0 { q | 1 << 31 } else { q };
+    }
+    or
+}
+
+/// The reversible path's quantisation: none; the magnitudes with the sign
+/// in the top bit.
+pub(crate) fn quantise_i16(out: &mut [u32], row: &[i16]) -> u32 {
+    let mut or = 0;
+    for (o, &v) in out.iter_mut().zip(row) {
+        let q = u32::from(v.unsigned_abs());
+        or |= q;
+        *o = if v < 0 { q | 1 << 31 } else { q };
+    }
+    or
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grey_stays_grey() {
+        let px = [77u8, 77, 77];
+        let (mut y, mut cb, mut cr) = ([0f32], [0f32], [0f32]);
+        ict_from_u8(&mut y, &mut cb, &mut cr, &px, 3);
+        assert!((y[0] + 51.0).abs() < 1e-4);
+        assert!(cb[0].abs() < 1e-4 && cr[0].abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_53_steps_undo_the_decoders() {
+        use crate::transform::kernels as inv;
+        let x0: Vec<i16> = (0..64).map(|i| (i * 977 % 511 - 255) as i16).collect();
+        let a: Vec<i16> = (0..64).map(|i| (i * 1231 % 511 - 255) as i16).collect();
+        let b: Vec<i16> = (0..64).map(|i| (i * 433 % 511 - 255) as i16).collect();
+        let mut x = x0.clone();
+        predict_i16(&mut x, &a, &b);
+        inv::rev_predict_i16(&mut x, &a, &b);
+        update_i16(&mut x, &a, &b);
+        inv::rev_update_i16(&mut x, &a, &b);
+        assert_eq!(x, x0);
+    }
+}

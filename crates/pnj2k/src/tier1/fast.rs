@@ -56,26 +56,26 @@ pub(crate) const MAX_SIDE: u32 = 64;
 /// The sign bit of a decoded magnitude.
 pub(crate) const NEG: u32 = 1 << 31;
 
-const fn sig(r: u32) -> u32 {
+pub(crate) const fn sig(r: u32) -> u32 {
     1 << (3 * r + 4)
 }
 
-const fn refined(r: u32) -> u32 {
+pub(crate) const fn refined(r: u32) -> u32 {
     1 << (24 + r)
 }
 
-const fn visited(r: u32) -> u32 {
+pub(crate) const fn visited(r: u32) -> u32 {
     1 << (28 + r)
 }
 
-const SIG_ANY: u32 = sig(0) | sig(1) | sig(2) | sig(3);
-const VISITED_ALL: u32 = 0xF << 28;
+pub(crate) const SIG_ANY: u32 = sig(0) | sig(1) | sig(2) | sig(3);
+pub(crate) const VISITED_ALL: u32 = 0xF << 28;
 /// The nine-bit window less the sample itself.
-const NEIGHBOURS: u32 = 0x1EF;
+pub(crate) const NEIGHBOURS: u32 = 0x1EF;
 
 /// Zero coding contexts indexed by a row's nine-bit window, for LL and LH,
 /// HL, and HH subbands.
-static ZC: [[u8; 512]; 3] = window_tables();
+pub(crate) static ZC: [[u8; 512]; 3] = window_tables();
 
 const fn window_tables() -> [[u8; 512]; 3] {
     use super::{SIG_E, SIG_N, SIG_NE, SIG_NW, SIG_S, SIG_SE, SIG_SW, SIG_W};
@@ -108,7 +108,7 @@ const fn window_tables() -> [[u8; 512]; 3] {
 /// east neighbours' significance and sign, two bits each in that order
 /// from the bottom: the context's offset from the first sign context, and
 /// the predicted sign's flip in bit 3.
-static SC: [u8; 256] = sign_table();
+pub(crate) static SC: [u8; 256] = sign_table();
 
 /// One neighbour's contribution to a sign context: 0 where insignificant,
 /// else 1 or -1 by its sign.
@@ -168,10 +168,10 @@ const fn sign_table() -> [u8; 256] {
 /// to 7, the switch of the most probable symbol built in. Indexed by any
 /// byte, so that no lookup needs a bounds check; states past the 94 that
 /// exist are never reached.
-static TABLE: [u64; 256] = state_table();
+pub(crate) static TABLE: [u64; 256] = state_table();
 
 /// Qe's bits in an entry of [`TABLE`].
-const QE: u64 = 0xFFFF << 48;
+pub(crate) const QE: u64 = 0xFFFF << 48;
 
 const fn state_table() -> [u64; 256] {
     use super::mq::STATES;
@@ -189,7 +189,7 @@ const fn state_table() -> [u64; 256] {
 }
 
 /// The initial context states (T.800 Table D.7), most probable symbol 0.
-const INITIAL: [u8; 19] = {
+pub(crate) const INITIAL: [u8; 19] = {
     let mut c = [0u8; 19];
     c[0] = 4 << 1;
     c[CTX_RUN] = 3 << 1;
@@ -418,7 +418,7 @@ fn pass(k: u32, planes: u32) -> (Kind, u32) {
 /// Which of 16 columns' words show work for significance propagation: a
 /// row neither significant nor visited, with a significant neighbour.
 #[inline(always)]
-fn propagates<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
+pub(crate) fn propagates<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
     let zero = u32x16::splat(simd, 0);
     let row = |r: u32| {
         let free = (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(zero);
@@ -430,7 +430,7 @@ fn propagates<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
 /// Which of 16 columns' words show work for refinement: a row significant
 /// before this plane.
 #[inline(always)]
-fn refines<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
+pub(crate) fn refines<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
     let row = |r: u32| {
         (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(u32x16::splat(simd, sig(r)))
     };
@@ -440,7 +440,7 @@ fn refines<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
 /// Which of 16 columns' words show work for cleanup: a row neither
 /// significant nor visited.
 #[inline(always)]
-fn cleans<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
+pub(crate) fn cleans<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
     let zero = u32x16::splat(simd, 0);
     let row = |r: u32| (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(zero);
     row(0) | row(1) | row(2) | row(3)

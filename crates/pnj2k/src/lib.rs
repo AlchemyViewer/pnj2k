@@ -4,6 +4,7 @@
 
 mod codestream;
 mod decoder;
+mod encoder;
 mod error;
 mod limits;
 mod output;
@@ -18,6 +19,7 @@ pub use codestream::{
     Palette, Progression, probe,
 };
 pub use decoder::{DecodeRequest, Decoder};
+pub use encoder::{Content, EncodeParams, Encoder, ImageRef, Report, Weighting, resize};
 pub use error::{Error, Mode, Warning};
 pub use limits::Limits;
 pub use output::{Decoded, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach, Samples};

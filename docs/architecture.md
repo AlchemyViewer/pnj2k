@@ -1,7 +1,7 @@
 # Architecture
 
-How `pnj2k` decodes, stage by stage, and where each stage lives in
-`crates/pnj2k/src`. Clause numbers are ITU-T T.800's (ISO/IEC 15444-1).
+How `pnj2k` decodes and encodes, stage by stage, and where each stage
+lives in `crates/pnj2k/src`. Clause numbers are ITU-T T.800's (ISO/IEC 15444-1).
 For what a decode does with truncated or damaged input, see
 [behaviour.md](behaviour.md); for speed, [performance.md](performance.md).
 
@@ -164,6 +164,57 @@ it or any no larger into a caller's buffer allocates nothing; the
 `allocations` test holds that with a counting allocator. Parsing a
 codestream allocates its headers' tables, a few allocations a parse.
 
+## Encoding
+
+`encoder/` writes Second Life's upload profile: one tile the image's size,
+8-bit components, LRCP, 64x64 code-blocks with no style flags, default
+precincts, five decomposition levels at every size, and quality layers whose
+cumulative sizes are 600 and 2000 bytes, then four times larger up to an
+eighth of the raw image (and one more with no limit when lossless).
+
+| Stage | Module | Does |
+|---|---|---|
+| Prepare | `prepare.rs` | packs the rows top to bottom, drops an alpha that is opaque everywhere, fills under transparent pixels where asked, resizes |
+| Colour and wavelet | `mod.rs`, `forward.rs`, `kernels.rs`, `vector.rs` | level shifts, the forward colour transform and the forward wavelet (F.4), in `f32` for the 9/7 and 16-bit integers for the 5/3 |
+| Tier-1 | `block.rs`, `mq.rs` | quantises each code-block and codes its passes, with each pass's length and distortion |
+| Allocation and Tier-2 | `alloc.rs`, `packets.rs` | decides what each layer holds, and writes the packets |
+| Markers | `write.rs` | the main header, the tile-part header and packet lengths |
+
+- **The wavelet** transforms each component's plane in place, each level the
+  columns and then the rows of the last low-pass band, lifting each line as
+  two halves as the decoder does. The 9/7 runs in `f32`: the coarsest bands'
+  steps are a few hundredths of a code value, finer than 16-bit fixed point
+  holds them, and what a texture shows at a distance is made of them. Its
+  factors K and 1/K are folded into each band's quantisation.
+- **Quantisation** divides by one step a band, the base step over the square
+  root of the band's energy gain, fine enough that every layer's rate is
+  decided by truncation; it keeps six fraction bits for the distortion
+  model, and ORs the magnitudes to count the block's bit-planes.
+- **Tier-1** is the decoder's specialised block decoder run forwards: the
+  same context words and tables. The MQ encoder keeps its registers at the
+  end of every pass; once the codeword is flushed, each pass gets the least
+  number of bytes that, with the 1 bits a decoder reads past them, decode it
+  correctly. Each pass also gives the squared error it removes, exactly for
+  the midpoint reconstruction decoders use: linear in each coefficient's
+  fraction below the coded plane, so a pass sums fractions and counts
+  decisions. A block's hull keeps the points whose slopes fall strictly, as
+  16-bit logs.
+- **Passes no layer can take** are not coded. The coarse resolutions of
+  every component are coded first; a histogram of hull bytes by slope then
+  bounds the last layer's threshold from below, and a block stops after a
+  bit-plane whose slope falls an octave below the bound, or below the quality
+  cap's floor.
+- **Allocation** searches each layer's threshold on the hulls' slopes,
+  thresholds never rising from layer to layer, so that the codestream up to
+  the end of the layer's packets lands on its size with every header
+  counted: the main and tile-part headers and every packet header, the tag
+  trees and length codes run as they will be written, empty packets
+  included. A fill then adds blocks' next points, steepest first, where the
+  layer still fits. The quality cap is a floor no threshold goes below.
+- **Weights** take a unit squared error in a band's quantised coefficient to
+  the image: the step squared, the band's synthesis energy gain, the inverse
+  colour transform's column energy and the visual weight (`Weighting`).
+
 ## Tests
 
 - Unit tests sit beside their modules, property tests among them:
@@ -180,3 +231,8 @@ codestream allocates its headers' tables, a few allocations a parse.
   OpenJPEG's and a command-line reference's, at every discard and at every
   prefix, decodes damaged copies, and checks that an extended codestream
   decodes each prefix as one parsed afresh does.
+- The encoder's tests hold each pass's length to the least that decodes it,
+  each pass's distortion to what the decoder's reconstruction removes, the
+  forward wavelet to the decoder's reference analysis, every vector kernel
+  to its scalar form, and every encode of random images to a strict decode
+  at every discard with its layers where they belong.

@@ -1,0 +1,934 @@
+//! The encoder: an image to a codestream in Second Life's upload profile
+//! (T.800 Annexes A to G run forwards).
+//!
+//! An encode level shifts the samples and applies the colour transform,
+//! transforms each component with the wavelet, quantises each code-block's
+//! coefficients and codes them, and then decides which coding passes each
+//! quality layer takes: a threshold on the slope of each code-block's
+//! distortion-rate hull, searched for a layer at a time so that the layer,
+//! with every header byte counted, lands on its size.
+
+mod alloc;
+mod block;
+mod forward;
+mod kernels;
+mod mq;
+mod packets;
+mod params;
+mod prepare;
+mod vector;
+mod weights;
+mod write;
+
+pub use params::{Content, EncodeParams, ImageRef, Weighting};
+
+use fearless_simd::Level;
+
+use crate::Error;
+use crate::tile::Orient;
+use block::{Coder, Job, PassOut};
+use forward::{Forward, band_scale};
+use mq::Snapshot;
+use weights::{Gains, ICT_ENERGY, RCT_ENERGY};
+
+/// Code-block size exponent: 64x64.
+pub(crate) const BLOCK_SHIFT: u32 = 6;
+
+/// The most samples a side the encoder takes.
+const MAX_SIDE: u32 = 1 << 15;
+
+/// The quantisation step of a band of unit energy gain, in 8-bit code
+/// values: fine enough that every layer's rate is decided by truncation.
+const BASE_STEP: f64 = 1.0;
+
+/// A subband's place and coding parameters.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Band {
+    pub(crate) comp: u16,
+    pub(crate) orient: Orient,
+    /// Its decomposition level, from 1; LL's is the last level.
+    pub(crate) level: u8,
+    /// Its area in the component's plane, as the transform left it.
+    pub(crate) x0: usize,
+    pub(crate) y0: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    /// Code-blocks across and down, and the first's index.
+    pub(crate) bw: u32,
+    pub(crate) bh: u32,
+    pub(crate) blocks: u32,
+    /// The quantisation step's exponent and mantissa (QCD), and the
+    /// magnitude bit-planes they give with the guard bits (Mb).
+    pub(crate) eps: u8,
+    pub(crate) mant: u16,
+    pub(crate) mb: u8,
+    /// The image's weighted squared error a unit squared error in one of
+    /// the band's quantised coefficients makes.
+    pub(crate) weight: f64,
+}
+
+/// A coded code-block: where its codeword lies, and its hull.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Block {
+    pub(crate) planes: u8,
+    pub(crate) data: u32,
+    /// Its first point in [`Coded::hull`], and how many it has.
+    pub(crate) hull: u32,
+    pub(crate) points: u8,
+}
+
+/// A point of a code-block's distortion-rate hull: the passes up to it,
+/// the bytes they take, and its slope as a 16-bit log.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Point {
+    pub(crate) passes: u8,
+    pub(crate) len: u32,
+    pub(crate) slope: u16,
+}
+
+/// Every code-block of an image, coded.
+#[derive(Debug, Default)]
+pub(crate) struct Coded {
+    pub(crate) bands: Vec<Band>,
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) hull: Vec<Point>,
+    pub(crate) data: Vec<u8>,
+    /// Per component and resolution, its bands' first index and count.
+    pub(crate) res_bands: Vec<(u32, u8)>,
+    pub(crate) comps: u16,
+    pub(crate) levels: u8,
+    pub(crate) guard_bits: u8,
+}
+
+impl Coded {
+    /// Component `comp`'s bands at resolution `r`, and the first's index.
+    pub(crate) fn res(&self, comp: usize, r: usize) -> (usize, &[Band]) {
+        let (start, n) = self.res_bands[comp * (usize::from(self.levels) + 1) + r];
+        let start = start as usize;
+        (start, &self.bands[start..start + usize::from(n)])
+    }
+
+    pub(crate) fn points(&self, b: &Block) -> &[Point] {
+        &self.hull[b.hull as usize..b.hull as usize + usize::from(b.points)]
+    }
+}
+
+/// What an encode made: each layer's target and size, for measurement.
+#[derive(Clone, Debug, Default)]
+#[doc(hidden)]
+pub struct Report {
+    /// Each layer's size target, cumulative from the codestream's start;
+    /// `None` for an unbounded last layer.
+    pub targets: Vec<Option<u64>>,
+    /// The bytes up to the end of each layer's packets.
+    pub ends: Vec<u64>,
+    /// Each layer's slope threshold.
+    pub thresholds: Vec<u16>,
+    /// The components coded, after an opaque alpha was dropped.
+    pub components: u16,
+    /// Whether the colour transform was used.
+    pub colour_transform: bool,
+    /// The bytes of the packet length marker segments.
+    pub plt_bytes: u64,
+    /// The bytes before the first packet.
+    pub header_bytes: u64,
+}
+
+/// An encoder: one per thread, keeping its working memory between images.
+///
+/// ```
+/// let pixels = vec![128u8; 16 * 16 * 3];
+/// let image = pnj2k::ImageRef::new(&pixels, 16, 16, 16 * 3, 3);
+/// let mut encoder = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life());
+/// let bytes = encoder.encode(&image)?;
+/// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
+/// assert_eq!(cs.info().levels, 5);
+/// # Ok::<(), pnj2k::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct Encoder {
+    params: EncodeParams,
+    level: Level,
+    forward: Forward,
+    coder: Coder,
+    prepared: prepare::Prepared,
+    /// One plane a component: `f32` for the 9/7, 16-bit for the 5/3.
+    planes_f: Vec<Vec<f32>>,
+    planes_i: Vec<Vec<i16>>,
+    coded: Coded,
+    passes: Vec<PassOut>,
+    snaps: Vec<Snapshot>,
+    lens: Vec<u32>,
+    quantised: Vec<u32>,
+    alloc: alloc::Allocator,
+    /// Bytes of hull segments coded so far by their slope, for the bound on
+    /// the last layer's threshold.
+    forecast: Vec<u64>,
+    report: Report,
+}
+
+impl Encoder {
+    /// An encoder for `params`, at the best instruction set level the CPU
+    /// has.
+    pub fn new(params: EncodeParams) -> Self {
+        Self {
+            params,
+            level: Level::new(),
+            forward: Forward::default(),
+            coder: Coder::default(),
+            prepared: prepare::Prepared::default(),
+            planes_f: Vec::new(),
+            planes_i: Vec::new(),
+            coded: Coded::default(),
+            passes: Vec::new(),
+            snaps: Vec::new(),
+            lens: Vec::new(),
+            quantised: Vec::new(),
+            alloc: alloc::Allocator::default(),
+            forecast: Vec::new(),
+            report: Report::default(),
+        }
+    }
+
+    /// The parameters.
+    pub fn params(&self) -> &EncodeParams {
+        &self.params
+    }
+
+    /// Replaces the parameters, keeping the working memory.
+    pub fn set_params(&mut self, params: EncodeParams) {
+        self.params = params;
+    }
+
+    /// Encodes `image` as a codestream.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`] for an image of no samples, of more than
+    /// 32,768 a side or of no or more than 16 channels, or a buffer too
+    /// short for its rows; for a size to resize to of no samples or more
+    /// than 32,768 a side; or for a comment longer than 65,531 bytes.
+    pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.encode_into(image, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes `image`, replacing what `out` holds.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode`](Self::encode).
+    pub fn encode_into(&mut self, image: &ImageRef<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
+        check(image)?;
+        if self
+            .params
+            .comment
+            .as_ref()
+            .is_some_and(|c| c.len() > MAX_COMMENT)
+        {
+            return Err(Error::InvalidRequest("a comment longer than 65531 bytes"));
+        }
+        let params = self.params.clone();
+        let mut prepared = std::mem::take(&mut self.prepared);
+        let result = prepared
+            .run(image, &params)
+            .and_then(|()| self.encode_prepared(&prepared, &params, out));
+        self.prepared = prepared;
+        result
+    }
+
+    /// What the last encode made.
+    #[doc(hidden)]
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+
+    fn encode_prepared(
+        &mut self,
+        img: &prepare::Prepared,
+        params: &EncodeParams,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let colour = img.channels >= 3;
+        let tries: &[bool] = match (params.content, params.reversible, colour) {
+            // A lossless normal map keeps whichever transform gives less.
+            (Content::Normal, true, true) => &[true, false],
+            (Content::Colour, _, true) => &[true],
+            _ => &[false],
+        };
+        let mut best: Option<(Vec<u8>, Report)> = None;
+        for &mct in tries {
+            let mut bytes = Vec::new();
+            self.encode_once(img, params, mct, &mut bytes);
+            if best.as_ref().is_none_or(|(b, _)| bytes.len() < b.len()) {
+                best = Some((bytes, self.report.clone()));
+            }
+        }
+        let (bytes, report) = best.ok_or(Error::InvalidRequest("nothing to encode"))?;
+        *out = bytes;
+        self.report = report;
+        Ok(())
+    }
+
+    fn encode_once(
+        &mut self,
+        img: &prepare::Prepared,
+        params: &EncodeParams,
+        mct: bool,
+        out: &mut Vec<u8>,
+    ) {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let comps = usize::from(img.channels);
+        let irreversible = !params.reversible;
+        let levels = params.levels;
+        self.fill_planes(img, mct, irreversible);
+        if irreversible {
+            for p in &mut self.planes_f[..comps] {
+                self.forward.irreversible(self.level, p, w, h, levels);
+            }
+        } else {
+            for p in &mut self.planes_i[..comps] {
+                self.forward.reversible(self.level, p, w, h, levels);
+            }
+        }
+        self.layout(img, params, mct);
+        let targets = targets(img, params);
+        // The last lossy layer's budget and the quality cap's floor bound
+        // what any layer can take; a lossless encode takes everything. Below
+        // 64 KB the budget is left alone: skipping saves little there, and
+        // the fill after each layer's search may want points far below its
+        // threshold.
+        let budget = targets
+            .iter()
+            .rev()
+            .find_map(|t| *t)
+            .filter(|&b| irreversible && b >= MIN_SKIP_BUDGET);
+        let floor = params
+            .quality_cap
+            .filter(|_| irreversible)
+            .map(alloc::visually_lossless);
+        self.code_blocks(w, h, irreversible, budget, floor);
+        self.set_guard_bits(irreversible);
+        let header = write::Header {
+            width: img.width,
+            height: img.height,
+            reversible: params.reversible,
+            mct,
+            comment: params.comment.as_deref(),
+        };
+        let done = self.alloc.run(&self.coded, &targets, params, &header, out);
+        self.report = Report {
+            targets: targets.iter().map(|t| t.map(u64::from)).collect(),
+            ends: done.ends,
+            thresholds: done.thresholds,
+            components: img.channels.into(),
+            colour_transform: mct,
+            plt_bytes: done.plt_bytes,
+            header_bytes: done.header_bytes,
+        };
+    }
+
+    /// Level shifts the prepared samples into one plane a component, the
+    /// first three through the colour transform where `mct`.
+    fn fill_planes(&mut self, img: &prepare::Prepared, mct: bool, irreversible: bool) {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let n = usize::from(img.channels);
+        fn planes<T: Copy + Default>(planes: &mut Vec<Vec<T>>, n: usize, len: usize) {
+            if planes.len() < n {
+                planes.resize_with(n, Vec::new);
+            }
+            for p in &mut planes[..n] {
+                p.clear();
+                p.resize(len, T::default());
+            }
+        }
+        if irreversible {
+            planes(&mut self.planes_f, n, w * h);
+        } else {
+            planes(&mut self.planes_i, n, w * h);
+        }
+        for y in 0..h {
+            let px = &img.samples[y * w * n..(y + 1) * w * n];
+            let row = y * w..(y + 1) * w;
+            let first = if mct { 3 } else { 0 };
+            if irreversible {
+                let p = &mut self.planes_f;
+                if mct {
+                    let (a, rest) = p.split_at_mut(1);
+                    let (b, c) = rest.split_at_mut(1);
+                    let (l, cb, cr) = (
+                        &mut a[0][row.clone()],
+                        &mut b[0][row.clone()],
+                        &mut c[0][row.clone()],
+                    );
+                    vector::ict_from_u8(self.level, l, cb, cr, px, n);
+                }
+                for (c, plane) in p.iter_mut().enumerate().take(n).skip(first) {
+                    kernels::f32_from_u8(&mut plane[row.clone()], px, n, c);
+                }
+            } else {
+                let p = &mut self.planes_i;
+                if mct {
+                    let (a, rest) = p.split_at_mut(1);
+                    let (b, c) = rest.split_at_mut(1);
+                    let (l, cb, cr) = (
+                        &mut a[0][row.clone()],
+                        &mut b[0][row.clone()],
+                        &mut c[0][row.clone()],
+                    );
+                    kernels::rct_from_u8(l, cb, cr, px, n);
+                }
+                for (c, plane) in p.iter_mut().enumerate().take(n).skip(first) {
+                    kernels::int_from_u8(&mut plane[row.clone()], px, n, c);
+                }
+            }
+        }
+    }
+
+    /// Lays out every component's bands and code-blocks, with their steps
+    /// and weights.
+    fn layout(&mut self, img: &prepare::Prepared, params: &EncodeParams, mct: bool) {
+        let comps = usize::from(img.channels);
+        let levels = params.levels;
+        let irreversible = !params.reversible;
+        let gains = Gains::new(levels, irreversible);
+        let regions = regions(img.width as usize, img.height as usize, levels);
+        let coded = &mut self.coded;
+        coded.bands.clear();
+        coded.blocks.clear();
+        coded.hull.clear();
+        coded.data.clear();
+        coded.res_bands.clear();
+        coded.comps = comps as u16;
+        coded.levels = levels;
+        let mut blocks = 0u32;
+        for c in 0..comps {
+            for r in 0..=usize::from(levels) {
+                let start = coded.bands.len() as u32;
+                // Resolution r holds level L's LL band at r = 0, else level
+                // L - r + 1's three high-pass bands.
+                let orients: &[Orient] = if r == 0 {
+                    &[Orient::Ll]
+                } else {
+                    &[Orient::Hl, Orient::Lh, Orient::Hh]
+                };
+                let level = if r == 0 { levels } else { levels - r as u8 + 1 };
+                for &orient in orients {
+                    let (x0, y0, width, height) = band_area(&regions, level, orient);
+                    let gain = gains.band(level, orient);
+                    let (eps, mant, delta) = if irreversible {
+                        step(BASE_STEP / gain.sqrt(), orient)
+                    } else {
+                        (0, 0, 1.0)
+                    };
+                    let colour = colour_weight(mct, irreversible, c);
+                    let visual = visual_weight(params, mct, c, level, orient);
+                    let bw = width.div_ceil(1 << BLOCK_SHIFT) as u32;
+                    let bh = height.div_ceil(1 << BLOCK_SHIFT) as u32;
+                    coded.bands.push(Band {
+                        comp: c as u16,
+                        orient,
+                        level,
+                        x0,
+                        y0,
+                        width,
+                        height,
+                        bw,
+                        bh,
+                        blocks,
+                        eps,
+                        mant,
+                        mb: 0,
+                        weight: delta * delta * gain * colour * visual,
+                    });
+                    blocks += bw * bh;
+                }
+                coded
+                    .res_bands
+                    .push((start, (coded.bands.len() as u32 - start) as u8));
+            }
+        }
+        coded.blocks.resize(blocks as usize, Block::default());
+    }
+
+    /// Quantises and codes every code-block of an image `w` by `h`, keeping
+    /// each one's codeword and the points of its hull.
+    ///
+    /// Passes that no layer could take are not coded. The coarse
+    /// resolutions of every component go first, so that by the finest,
+    /// which hold most of the samples and most of the passes, the hulls of
+    /// the rest bound the last layer's threshold from below: the threshold
+    /// at which the blocks coded so far would already fill the layer's
+    /// `budget`, which more blocks only raise. With the quality cap's
+    /// `floor`, the higher of the two. A block stops after a bit-plane whose
+    /// slope falls an octave below the bound; an LL block codes every pass.
+    fn code_blocks(
+        &mut self,
+        w: usize,
+        h: usize,
+        irreversible: bool,
+        budget: Option<u32>,
+        floor: Option<u16>,
+    ) {
+        let regions = regions(w, h, self.coded.levels);
+        let frac = if irreversible { kernels::FRAC } else { 0 };
+        self.forecast.clear();
+        self.forecast.resize(FORECAST_BUCKETS, 0);
+        let mut bound = floor.unwrap_or(0);
+        let mut since = 0;
+        let comps = usize::from(self.coded.comps);
+        let order: Vec<usize> = (0..=usize::from(self.coded.levels))
+            .flat_map(|r| (0..comps).map(move |c| (r, c)))
+            .flat_map(|(r, c)| {
+                let (first, bands) = self.coded.res(c, r);
+                first..first + bands.len()
+            })
+            .collect();
+        for bi in order {
+            let band = self.coded.bands[bi];
+            let c = usize::from(band.comp);
+            // The multiplier that takes the band's samples, as the
+            // transform left them, to quantised magnitudes with their
+            // fraction bits.
+            let m = if irreversible {
+                let (xh, yh) = match band.orient {
+                    Orient::Ll => (false, false),
+                    Orient::Hl => (true, false),
+                    Orient::Lh => (false, true),
+                    Orient::Hh => (true, true),
+                };
+                let scale = band_scale(&regions, band.level, xh, yh);
+                let delta = step_size(band.eps, band.mant, band.orient);
+                (scale / delta * f64::from(1u32 << frac)) as f32
+            } else {
+                1.0
+            };
+            for by in 0..band.bh as usize {
+                for bx in 0..band.bw as usize {
+                    let x0 = bx << BLOCK_SHIFT;
+                    let y0 = by << BLOCK_SHIFT;
+                    let cw = (band.width - x0).min(1 << BLOCK_SHIFT);
+                    let ch = (band.height - y0).min(1 << BLOCK_SHIFT);
+                    self.quantised.resize(cw * ch, 0);
+                    let mut or = 0;
+                    for y in 0..ch {
+                        let src = (band.y0 + y0 + y) * w + band.x0 + x0;
+                        let out = &mut self.quantised[y * cw..(y + 1) * cw];
+                        or |= if irreversible {
+                            let row = &self.planes_f[c][src..src + cw];
+                            vector::quantise_f32(self.level, out, row, m)
+                        } else {
+                            kernels::quantise_i16(out, &self.planes_i[c][src..src + cw])
+                        };
+                    }
+                    let planes = (32 - or.leading_zeros()).saturating_sub(frac);
+                    let index = band.blocks as usize + by * band.bw as usize + bx;
+                    let data = self.coded.data.len();
+                    self.passes.clear();
+                    let job = Job {
+                        data: &self.quantised,
+                        width: cw,
+                        height: ch,
+                        orient: band.orient,
+                        planes,
+                        passes: if planes == 0 { 0 } else { 3 * planes - 2 },
+                        reversible: !irreversible,
+                        frac,
+                        stop: if band.orient == Orient::Ll || bound == 0 {
+                            0.0
+                        } else {
+                            slope_of(bound) / 2.0
+                        },
+                        weight: band.weight,
+                    };
+                    self.coder
+                        .code(self.level, &job, &mut self.coded.data, &mut self.passes);
+                    self.snaps.clear();
+                    self.snaps.extend(self.passes.iter().map(|p| p.snap));
+                    mq::pass_lengths(&self.coded.data[data..], &self.snaps, &mut self.lens);
+                    // Keep only the bytes the last pass needs.
+                    let end = data + self.lens.last().map_or(0, |&l| l as usize);
+                    self.coded.data.truncate(end);
+                    let hull = self.coded.hull.len() as u32;
+                    hull_points(
+                        &self.passes,
+                        &self.lens,
+                        band.weight,
+                        !irreversible,
+                        &mut self.coded.hull,
+                    );
+                    self.coded.blocks[index] = Block {
+                        planes: planes as u8,
+                        data: data as u32,
+                        hull,
+                        points: (self.coded.hull.len() as u32 - hull) as u8,
+                    };
+                    if let Some(budget) = budget {
+                        let mut last = 0;
+                        for p in &self.coded.hull[hull as usize..] {
+                            let bucket = (usize::from(p.slope) * FORECAST_BUCKETS) >> 16;
+                            self.forecast[bucket] += u64::from(p.len - last);
+                            last = p.len;
+                        }
+                        since += 1;
+                        if since >= 16 {
+                            since = 0;
+                            bound = bound.max(lower_bound(&self.forecast, budget));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fewest guard bits that give every band enough magnitude
+    /// bit-planes for its code-blocks, and each band's Mb. One QCD serves
+    /// every component, so a reversible band's exponent is the most
+    /// bit-planes its code-blocks have in any component, with one guard
+    /// bit.
+    fn set_guard_bits(&mut self, irreversible: bool) {
+        let coded = &mut self.coded;
+        let per_comp = coded.bands.len() / usize::from(coded.comps.max(1));
+        let mut most = vec![0u8; per_comp];
+        for (i, band) in coded.bands.iter().enumerate() {
+            let first = band.blocks as usize;
+            let blocks = &coded.blocks[first..first + (band.bw * band.bh) as usize];
+            let planes = blocks.iter().map(|b| b.planes).max().unwrap_or(0);
+            let m = &mut most[i % per_comp];
+            *m = (*m).max(planes);
+        }
+        let mut guard = 1u8;
+        for (i, band) in coded.bands.iter_mut().enumerate() {
+            let planes = most[i % per_comp];
+            if irreversible {
+                guard = guard.max((planes + 1).saturating_sub(band.eps));
+            } else {
+                band.eps = planes;
+            }
+        }
+        for band in &mut coded.bands {
+            band.mb = guard + band.eps - 1;
+        }
+        coded.guard_bits = guard;
+    }
+}
+
+fn check(image: &ImageRef<'_>) -> Result<(), Error> {
+    if image.width == 0 || image.height == 0 {
+        return Err(Error::InvalidRequest("an image of no samples"));
+    }
+    if image.width > MAX_SIDE || image.height > MAX_SIDE {
+        return Err(Error::InvalidRequest(
+            "an image more than 32768 samples a side",
+        ));
+    }
+    if image.channels == 0 || image.channels > 16 {
+        return Err(Error::InvalidRequest(
+            "an image of no or more than 16 channels",
+        ));
+    }
+    let row = image.width as usize * usize::from(image.channels);
+    if image.stride < row {
+        return Err(Error::InvalidRequest("a stride shorter than a row"));
+    }
+    let need = image.stride * (image.height as usize - 1) + row;
+    if image.samples.len() < need {
+        return Err(Error::InvalidRequest("a buffer too short for the image"));
+    }
+    Ok(())
+}
+
+/// Resizes `image` to `width` by `height`, as an encode asked to resize it
+/// does: colour averaged in linear light, normal maps' vectors
+/// renormalised, data averaged as it is. Shrinking averages the pixels each
+/// new pixel covers; growing interpolates linearly. Gives packed rows of the
+/// image's channels.
+///
+/// ```
+/// let pixels = [0u8, 0, 0, 255, 255, 255];
+/// let image = pnj2k::ImageRef::new(&pixels, 2, 1, 6, 3);
+/// let half = pnj2k::resize(&image, 1, 1, pnj2k::Content::Colour)?;
+/// // Half the light, in sRGB.
+/// assert_eq!(half, [188, 188, 188]);
+/// # Ok::<(), pnj2k::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// [`Error::InvalidRequest`] for an image `Encoder::encode` refuses, or a
+/// size of no samples or more than 32,768 a side.
+pub fn resize(
+    image: &ImageRef<'_>,
+    width: u32,
+    height: u32,
+    content: Content,
+) -> Result<Vec<u8>, Error> {
+    check(image)?;
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return Err(Error::InvalidRequest("a size to resize to out of range"));
+    }
+    let (w, h) = (image.width as usize, image.height as usize);
+    let n = usize::from(image.channels);
+    let mut packed = Vec::with_capacity(w * h * n);
+    for y in 0..h {
+        packed.extend_from_slice(&image.samples[y * image.stride..y * image.stride + w * n]);
+    }
+    let mut out = Vec::new();
+    prepare::resample(
+        &packed,
+        (image.width, image.height),
+        image.channels,
+        (width, height),
+        content,
+        &mut out,
+    );
+    Ok(out)
+}
+
+/// The longest comment a COM marker segment holds.
+const MAX_COMMENT: usize = 65535 - 4;
+
+/// Each level's region, from the image itself: level `j` splits region
+/// `j - 1`, leaving its low-pass band as region `j`.
+fn regions(w: usize, h: usize, levels: u8) -> Vec<(usize, usize)> {
+    let mut regions = vec![(w, h)];
+    for _ in 0..levels {
+        let &(rw, rh) = regions.last().expect("the image");
+        regions.push((rw.div_ceil(2), rh.div_ceil(2)));
+    }
+    regions
+}
+
+/// A band's place in its component's plane after the transform: the
+/// corner of the region its level split.
+fn band_area(
+    regions: &[(usize, usize)],
+    level: u8,
+    orient: Orient,
+) -> (usize, usize, usize, usize) {
+    let (rw, rh) = regions[usize::from(level.max(1)) - 1];
+    let (lw, lh) = regions[usize::from(level)];
+    let (xh, yh) = match orient {
+        Orient::Ll => (false, false),
+        Orient::Hl => (true, false),
+        Orient::Lh => (false, true),
+        Orient::Hh => (true, true),
+    };
+    let (x0, width) = if xh { (lw, rw - lw) } else { (0, lw) };
+    let (y0, height) = if yh { (lh, rh - lh) } else { (0, lh) };
+    (x0, y0, width, height)
+}
+
+/// The quantisation step nearest `delta` that QCD can carry for a band of
+/// orientation `orient` of an 8-bit component: its exponent, mantissa and
+/// value (E.1.1.1).
+fn step(delta: f64, orient: Orient) -> (u8, u16, f64) {
+    let rb = 8 + gain_bits(orient);
+    let mut e = delta.log2().floor() as i32;
+    let mut mant = ((delta / f64::from(e).exp2() - 1.0) * 2048.0).round() as i32;
+    if mant >= 2048 {
+        mant = 0;
+        e += 1;
+    }
+    let eps = (rb - e).clamp(0, 31) as u8;
+    (eps, mant as u16, step_size(eps, mant as u16, orient))
+}
+
+/// The step a decoder takes from QCD's exponent and mantissa.
+fn step_size(eps: u8, mant: u16, orient: Orient) -> f64 {
+    let rb = 8 + gain_bits(orient);
+    f64::from(rb - i32::from(eps)).exp2() * (1.0 + f64::from(mant) / 2048.0)
+}
+
+fn gain_bits(orient: Orient) -> i32 {
+    match orient {
+        Orient::Ll => 0,
+        Orient::Hl | Orient::Lh => 1,
+        Orient::Hh => 2,
+    }
+}
+
+/// The squared error weight of component `c` from the inverse colour
+/// transform: 1 for a component outside it.
+fn colour_weight(mct: bool, irreversible: bool, c: usize) -> f64 {
+    if !mct || c >= 3 {
+        1.0
+    } else if irreversible {
+        ICT_ENERGY[c]
+    } else {
+        RCT_ENERGY[c]
+    }
+}
+
+/// The visual weight of a band of component `c`: a contrast sensitivity,
+/// squared, for an error weight.
+fn visual_weight(params: &EncodeParams, mct: bool, c: usize, level: u8, orient: Orient) -> f64 {
+    if params.reversible || params.content != Content::Colour || orient == Orient::Ll {
+        return 1.0;
+    }
+    let chroma = mct && (c == 1 || c == 2);
+    if let Some(w) = params.chroma_weights {
+        return if chroma {
+            w[usize::from(level.clamp(1, 5)) - 1]
+        } else {
+            1.0
+        };
+    }
+    let csf = |ppd: f64| {
+        let f = weights::band_frequency(level, orient, ppd);
+        if chroma {
+            weights::chroma_csf(f)
+        } else {
+            weights::luma_csf(f)
+        }
+    };
+    match params.weighting {
+        Weighting::Off => 1.0,
+        Weighting::Chroma if chroma => CHROMA_WEIGHTS[usize::from(level.clamp(1, 5)) - 1],
+        Weighting::Chroma => 1.0,
+        Weighting::Distance(ppd) => {
+            let a = csf(f64::from(ppd));
+            a * a
+        }
+    }
+}
+
+/// [`Weighting::Chroma`]'s squared error weights for the chroma components'
+/// bands, decomposition levels 1 to 5. Measured on a sample of Second Life
+/// textures: of the profiles tried, the one whose decodes did best against
+/// an OpenJPEG-based viewer's uploads by PSNR, SSIM and SSIMULACRA 2
+/// together, at every layer and at full size and three discards. Weighting
+/// the finest level alone, by a contrast sensitivity, did worse: the
+/// metrics reward luminance's share of every level.
+const CHROMA_WEIGHTS: [f64; 5] = [0.15, 0.3, 0.3, 0.3, 0.3];
+
+/// Each layer's size target, cumulative from the codestream's start: 600
+/// and 2000 bytes, then four times more up to the rate's share of the raw
+/// image, which is the last lossy layer; then, when lossless, one more
+/// with no limit (`None`). The raw image is the one handed in, at the size
+/// coded: an opaque alpha dropped leaves its share to the colour.
+fn targets(img: &prepare::Prepared, params: &EncodeParams) -> Vec<Option<u32>> {
+    let raw = u64::from(img.raw_width) * u64::from(img.raw_height) * u64::from(img.raw_channels);
+    let max = (raw as f64 * params.rate) as u64;
+    let mut t = vec![u64::from(params.first_layer)];
+    let mut b = u64::from(params.second_layer);
+    while b < max {
+        t.push(b);
+        b *= 4;
+    }
+    if t.last().is_some_and(|&l| l < max) {
+        t.push(max);
+    }
+    let mut out: Vec<Option<u32>> = t
+        .into_iter()
+        .map(|v| Some(v.min(u64::from(u32::MAX)) as u32))
+        .collect();
+    if params.reversible {
+        out.push(None);
+    }
+    out
+}
+
+/// Buckets of the histogram of hull bytes by slope.
+const FORECAST_BUCKETS: usize = 1 << 12;
+
+/// The smallest last layer whose budget bounds which passes are coded.
+const MIN_SKIP_BUDGET: u32 = 1 << 16;
+
+/// The lowest threshold below which no layer of `budget` bytes can take a
+/// pass, from the bytes of the hull segments coded so far by slope: the
+/// threshold whose segments above it already overfill the budget. Headers
+/// only add to a layer's size and more blocks only add segments, so the
+/// last layer's threshold is never below it.
+fn lower_bound(forecast: &[u64], budget: u32) -> u16 {
+    let mut total = 0u64;
+    for (bucket, &bytes) in forecast.iter().enumerate().rev() {
+        total += bytes;
+        if total > u64::from(budget) {
+            // The bucket above's lowest slope: every segment of this one
+            // may lie below the threshold.
+            return ((bucket + 1) << 16 >> FORECAST_BUCKETS.trailing_zeros()).min(65535) as u16;
+        }
+    }
+    0
+}
+
+/// The slope a 16-bit log stands for.
+fn slope_of(log: u16) -> f64 {
+    ((f64::from(log) - 32768.0) / 256.0).exp2()
+}
+
+/// A slope in squared error a byte as a 16-bit log: 256 steps an octave,
+/// 32768 at one, 65535 for a pass that costs no bytes.
+pub(crate) fn log_slope(slope: f64) -> u16 {
+    if slope.is_infinite() {
+        u16::MAX
+    } else if slope <= 0.0 {
+        1
+    } else {
+        (slope.log2() * 256.0 + 32768.0).round().clamp(1.0, 65534.0) as u16
+    }
+}
+
+/// A code-block's hull (Taubman and Marcellin, section 8.2), from the
+/// passes coded, their lengths and the distortion each removes, weighted:
+/// the points whose slopes fall strictly, appended to `out`. A reversible
+/// block's last pass is always a point, so that a threshold of zero takes
+/// every pass.
+fn hull_points(
+    passes: &[PassOut],
+    lens: &[u32],
+    weight: f64,
+    reversible: bool,
+    out: &mut Vec<Point>,
+) {
+    let start = out.len();
+    // (passes, bytes, distortion removed) of the points so far, the origin
+    // first.
+    let mut pts: Vec<(u8, u32, f64)> = vec![(0, 0, 0.0)];
+    let slope = |a: (u8, u32, f64), b: (u8, u32, f64)| {
+        if b.1 == a.1 {
+            f64::INFINITY
+        } else {
+            (b.2 - a.2) / f64::from(b.1 - a.1)
+        }
+    };
+    let mut d = 0.0;
+    for (k, (p, &len)) in passes.iter().zip(lens).enumerate() {
+        d += p.gain * weight;
+        let new = (k as u8 + 1, len, d);
+        if d <= pts.last().expect("the origin").2 {
+            continue;
+        }
+        while pts.len() >= 2 {
+            let (a, b) = (pts[pts.len() - 2], pts[pts.len() - 1]);
+            if slope(b, new) >= slope(a, b) {
+                pts.pop();
+            } else {
+                break;
+            }
+        }
+        pts.push(new);
+    }
+    let total = passes.len() as u8;
+    if reversible && total > 0 && pts.last().is_some_and(|p| p.0 != total) {
+        pts.push((total, lens.last().copied().unwrap_or(0), d));
+    }
+    // Slopes as 16-bit logs; a point whose log does not fall below the
+    // last kept one's replaces it.
+    for i in 1..pts.len() {
+        let s = log_slope(slope(pts[i - 1], pts[i]));
+        while out.len() > start && out.last().is_some_and(|q: &Point| q.slope <= s) {
+            out.pop();
+        }
+        out.push(Point {
+            passes: pts[i].0,
+            len: pts[i].1,
+            slope: s,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

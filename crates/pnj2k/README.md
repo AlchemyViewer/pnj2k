@@ -4,8 +4,8 @@ A JPEG 2000 codec: decoding and encoding for Part 1 (ISO/IEC 15444-1,
 [ITU-T T.800]) codestreams and JP2 files.
 
 **Status:** the decoder handles all of Part 1, with fast paths for
-single-tile 8-bit images such as Second Life's textures. The encoder is
-still to come, and the API may change before a first release.
+single-tile 8-bit images such as Second Life's textures; the encoder writes
+Second Life's upload profile. The API may change before a first release.
 
 ## Decoding
 
@@ -59,6 +59,39 @@ for plane in planes.planes() {
 }
 # Ok::<(), pnj2k::Error>(())
 ```
+
+## Encoding
+
+An [`Encoder`] writes Second Life's upload profile
+([`EncodeParams::second_life`]), which every viewer that streams textures
+reads: one tile, LRCP, 64x64 code-blocks, five decomposition levels at
+every size, the irreversible colour transform, and quality layers of 600
+and 2000 bytes, then four times larger up to an eighth of the raw image:
+
+```rust
+let rgba: Vec<u8> = (0..64 * 64).flat_map(|i| [(i % 64 * 4) as u8, 90, 40, 255]).collect();
+let image = pnj2k::ImageRef::new(&rgba, 64, 64, 64 * 4, 4);
+let params = pnj2k::EncodeParams::second_life()
+    .content(pnj2k::Content::Colour)
+    .comment("uploaded");
+let bytes = pnj2k::Encoder::new(params).encode(&image)?;
+// An alpha of 255 everywhere is coded as three components.
+let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
+assert_eq!(cs.info().components, 3);
+# Ok::<(), pnj2k::Error>(())
+```
+
+Each layer, every header counted, lands on its size. Each code-block's
+passes are cut at the least bytes a decoder needs to decode them, and the
+encoder decides what each layer holds by the squared error each pass removes
+for its bytes, weighted by what the layer's decodes show: the subband's
+contribution to the image, the colour transform, and chroma weighted down by
+default ([`Weighting`]). [`EncodeParams::reversible`] codes losslessly, with
+an unbounded last layer. [`Content`] says what a texture holds: data maps are
+coded without the colour transform, normal maps losslessly with whichever
+colour transform gives the smaller file. A quality cap stops adding passes
+once differences stop showing, so smooth textures come out smaller than
+their last layer allows.
 
 ## Prefixes and damage
 

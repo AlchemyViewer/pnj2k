@@ -15,6 +15,12 @@ Notable changes to the pnj2k crates. The format follows
   `Limits`.
 - `Codestream::decoded_shape`: the pixel format and size a decode gives,
   from the headers alone.
+- An encoder for Second Life's upload profile: `Encoder`, `EncodeParams`,
+  `ImageRef`, `Content` and `Weighting`; quality layers sized with every
+  header counted, exact pass lengths, distortion-weighted allocation, a
+  quality cap, an opaque alpha dropped, data maps without the colour
+  transform, lossless normal maps by the smaller transform, an opt-in fill
+  under transparent pixels, and `resize` in linear light.
 - The C API's decoder (`pnj2k.h`, ABI 1): `pnj2k_probe`; decoders with an
   optional allocator; codestreams parsed once, decoded many times, extended
   over appended bytes and asked their reach; decodes into a caller's buffer

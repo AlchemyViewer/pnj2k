@@ -1,0 +1,560 @@
+//! Tier-1 encoding (T.800 Annex D): a code-block's quantised coefficients
+//! coded as passes of one MQ codeword, with each pass's length and the
+//! distortion it removes.
+//!
+//! The coder is the decoder's specialised one run forwards
+//! ([`crate::tier1::fast`]): one context word per column of a stripe, the
+//! same tables, padding instead of edge tests, and each stripe's columns
+//! with work in a pass found 16 at a time from their words. Where the
+//! decoder decodes a decision, the coder codes the one the sample's bit
+//! gives.
+//!
+//! **Distortion.** Decoders reconstruct a coefficient at the middle of the
+//! interval its decoded bits leave (E.1 with r = 1/2). The squared error a
+//! pass removes from one coefficient, in units of the square of the step,
+//! is then linear in the fraction of the coefficient below the coded
+//! plane, the square terms cancelling, so each pass sums those fractions
+//! and counts its decisions rather than looking each coefficient up in a
+//! table. An irreversible coefficient carries fraction bits below plane 0
+//! from its quantisation, taken at the middle of what they leave; a
+//! reversible one has none, and its last plane is decoded exactly rather
+//! than to a midpoint.
+
+use fearless_simd::prelude::*;
+use fearless_simd::{Level, Simd, dispatch, mask32x16, u32x16};
+
+use super::mq::{MqEncoder, Snapshot};
+use crate::tier1::fast::refined;
+use crate::tier1::fast::{
+    INITIAL, NEIGHBOURS, SC, SIG_ANY, VISITED_ALL, ZC, cleans, propagates, refines, sig, visited,
+};
+use crate::tier1::{CTX_RUN, CTX_SIGN, CTX_UNIFORM};
+use crate::tile::Orient;
+
+/// The sign bit of a quantised coefficient.
+pub(crate) const NEG: u32 = 1 << 31;
+
+/// The largest code-block side the coder takes.
+pub(crate) const MAX_SIDE: usize = 64;
+
+/// One coded pass: the encoder's registers at its end, and the squared
+/// error it removes, in units of the step's square.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PassOut {
+    pub(crate) snap: Snapshot,
+    pub(crate) gain: f64,
+}
+
+/// A code-block to code.
+pub(crate) struct Job<'a> {
+    /// Magnitudes, the sign in [`NEG`], row after row.
+    pub(crate) data: &'a [u32],
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) orient: Orient,
+    /// Bit-planes to code: the highest set bit of any magnitude, plus one.
+    pub(crate) planes: u32,
+    /// Coding passes to code, at most `3 * planes - 2`.
+    pub(crate) passes: u32,
+    pub(crate) reversible: bool,
+    /// Fraction bits below plane 0 in each magnitude.
+    pub(crate) frac: u32,
+    /// Where coding may stop: after a bit-plane whose passes remove less
+    /// weighted squared error a byte than this, the planes below it, which
+    /// remove less still, are not coded. 0 codes every pass.
+    pub(crate) stop: f64,
+    /// The weight of a unit squared error in the band, for `stop`.
+    pub(crate) weight: f64,
+}
+
+/// A code-block coder, holding its buffers between blocks.
+#[derive(Debug, Default)]
+pub(crate) struct Coder {
+    words: Vec<u32>,
+}
+
+impl Coder {
+    /// Codes `job` onto the end of `out`, one [`PassOut`] a pass onto
+    /// `passes`, at instruction set level `level`.
+    pub(crate) fn code(
+        &mut self,
+        level: Level,
+        job: &Job<'_>,
+        out: &mut Vec<u8>,
+        passes: &mut Vec<PassOut>,
+    ) {
+        let (w, h) = (job.width, job.height);
+        debug_assert!(w <= MAX_SIDE && h <= MAX_SIDE);
+        if job.planes == 0 || job.passes == 0 || w == 0 || h == 0 {
+            return;
+        }
+        let stripes = h.div_ceil(4);
+        let stride = w + 2;
+        self.words.clear();
+        self.words.resize((stripes + 2) * stride + 64, 0);
+        let short = h % 4;
+        let outside = if short == 0 {
+            0
+        } else {
+            VISITED_ALL & !((1 << (28 + short)) - 1)
+        };
+        if outside != 0 {
+            let row = stripes * stride + 1;
+            self.words[row..row + w].fill(outside);
+        }
+        let zc = match job.orient {
+            Orient::Ll | Orient::Lh => &ZC[0],
+            Orient::Hl => &ZC[1],
+            Orient::Hh => &ZC[2],
+        };
+        let mut b = Block {
+            words: &mut self.words,
+            data: &job.data[..w * h],
+            w,
+            stride,
+            stripes,
+            outside,
+            zc,
+            plane: 0,
+            shift: 0,
+            frac: job.frac,
+            half: u32::from(!job.reversible),
+            acc: Acc::default(),
+        };
+        dispatch!(level, simd => b.passes(simd, out, passes, job));
+    }
+}
+
+/// What a pass coded, for its distortion: for each kind of decision that
+/// changes a reconstruction, how many and the sum of `t`, twice the
+/// coefficient's value below the plane above with its fraction bits, plus
+/// one for the middle of what those leave (irreversible only).
+#[derive(Clone, Copy, Debug, Default)]
+struct Acc {
+    sig_n: u64,
+    sig_t: u64,
+    one_n: u64,
+    one_t: u64,
+    zero_n: u64,
+    zero_t: u64,
+}
+
+impl Acc {
+    /// The squared error the pass removed at `plane`, in units of the
+    /// step's square, for magnitudes with `frac` fraction bits.
+    fn gain(&self, plane: u32, frac: u32, reversible: bool) -> f64 {
+        if reversible && plane == 0 {
+            // The last plane is decoded exactly: a coefficient becoming
+            // significant was 1 off, and a refinement to 0 corrects the
+            // provisional 1 below the plane above.
+            return (self.sig_n + self.zero_n) as f64;
+        }
+        let p2 = 1i128 << (plane + 1);
+        let q = 1i128 << (2 * plane + frac);
+        let (sn, st) = (i128::from(self.sig_n), i128::from(self.sig_t));
+        let (on, ot) = (i128::from(self.one_n), i128::from(self.one_t));
+        let (zn, zt) = (i128::from(self.zero_n), i128::from(self.zero_t));
+        // 4 x 2^frac times: significance, 4^p (3u - 9/4); refinement to 1,
+        // 4^p (u - 5/4); to 0, 4^p (3/4 - u); with u = t / 2^(p+1+frac).
+        let d = 3 * p2 * st - 9 * q * sn + p2 * ot - 5 * q * on + 3 * q * zn - p2 * zt;
+        d as f64 / f64::from(4u32 << frac)
+    }
+}
+
+/// One pass's place in the plane order.
+#[derive(Clone, Copy)]
+enum Kind {
+    Significance,
+    Refinement,
+    Cleanup,
+}
+
+#[inline(always)]
+fn pass(k: u32, planes: u32) -> (Kind, u32) {
+    let kind = match k % 3 {
+        1 => Kind::Significance,
+        2 => Kind::Refinement,
+        _ => Kind::Cleanup,
+    };
+    (kind, planes - 1 - k.div_ceil(3))
+}
+
+struct Block<'b> {
+    words: &'b mut [u32],
+    data: &'b [u32],
+    w: usize,
+    stride: usize,
+    stripes: usize,
+    outside: u32,
+    zc: &'static [u8; 512],
+    plane: u32,
+    /// The bit of a magnitude the plane is: the plane, past the fraction
+    /// bits.
+    shift: u32,
+    frac: u32,
+    /// 1 for the middle of what a coefficient's fraction bits leave.
+    half: u32,
+    acc: Acc,
+}
+
+impl Block<'_> {
+    #[inline(always)]
+    fn passes<S: Simd>(
+        &mut self,
+        simd: S,
+        out: &mut Vec<u8>,
+        passes: &mut Vec<PassOut>,
+        job: &Job<'_>,
+    ) {
+        let mut mq = MqEncoder::new(out);
+        let mut cx = INITIAL;
+        let start = out.len();
+        // The distortion removed and the bytes output at the last plane's
+        // end.
+        let (mut plane_gain, mut plane_bytes) = (0.0, 0usize);
+        let mut gain = 0.0;
+        for k in 0..job.passes {
+            self.acc = Acc::default();
+            let (kind, plane) = pass(k, job.planes);
+            self.plane = plane;
+            self.shift = plane + self.frac;
+            self.pass(simd, kind, &mut mq, out, &mut cx);
+            let g = self.acc.gain(plane, self.frac, job.reversible);
+            gain += g;
+            passes.push(PassOut {
+                snap: mq.snapshot(out),
+                gain: g,
+            });
+            if matches!(kind, Kind::Cleanup) && job.stop > 0.0 {
+                // A plane done: the bytes it took, as near as the output so
+                // far says, and what it removed.
+                let bytes = out.len() - start;
+                let slope = (gain - plane_gain) * job.weight / (bytes - plane_bytes).max(1) as f64;
+                if k > 0 && slope < job.stop {
+                    break;
+                }
+                (plane_gain, plane_bytes) = (gain, bytes);
+            }
+        }
+        mq.flush(out);
+    }
+
+    #[inline(always)]
+    fn pass<S: Simd>(
+        &mut self,
+        simd: S,
+        kind: Kind,
+        mq: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [u8; 19],
+    ) {
+        let all = u64::MAX >> (64 - self.w);
+        match kind {
+            Kind::Significance => {
+                for s in 0..self.stripes {
+                    let row = (s + 1) * self.stride + 1;
+                    let mut rest = self.columns(simd, row, propagates) & all;
+                    while rest != 0 {
+                        let x = rest.trailing_zeros() as usize;
+                        rest &= rest - 1;
+                        let changed = self.significance(mq, out, cx, s, row + x, x);
+                        rest |= u64::from(changed) << x << 1 & all;
+                    }
+                }
+            }
+            Kind::Refinement => {
+                for s in 0..self.stripes {
+                    let row = (s + 1) * self.stride + 1;
+                    let mut rest = self.columns(simd, row, refines) & all;
+                    while rest != 0 {
+                        let x = rest.trailing_zeros() as usize;
+                        rest &= rest - 1;
+                        self.refinement(mq, out, cx, s, row + x, x);
+                    }
+                }
+            }
+            Kind::Cleanup => {
+                for s in 0..self.stripes {
+                    let row = (s + 1) * self.stride + 1;
+                    let mut rest = self.columns(simd, row, cleans) & all;
+                    while rest != 0 {
+                        let x = rest.trailing_zeros() as usize;
+                        rest &= rest - 1;
+                        self.cleanup(mq, out, cx, s, row + x, x);
+                    }
+                    let keep = if s + 1 == self.stripes {
+                        !VISITED_ALL | self.outside
+                    } else {
+                        !VISITED_ALL
+                    };
+                    for f in &mut self.words[row..row + self.w] {
+                        *f &= keep;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn columns<S: Simd>(
+        &self,
+        simd: S,
+        row: usize,
+        work: impl Fn(S, u32x16<S>) -> mask32x16<S>,
+    ) -> u64 {
+        let mut found = 0;
+        let mut x = 0;
+        while x < self.w {
+            let v = u32x16::from_slice(simd, &self.words[row + x..row + x + 16]);
+            found |= work(simd, v).to_bitmask() << x;
+            x += 16;
+        }
+        found
+    }
+
+    /// The sample of row `R` of the column whose top sample is `m`.
+    #[inline(always)]
+    fn sample<const R: u32>(&self, m: usize) -> u32 {
+        self.data[m + R as usize * self.w]
+    }
+
+    /// Twice the magnitude below the plane above, with its fraction bits
+    /// and the half bit.
+    #[inline(always)]
+    fn t(&self, v: u32) -> u64 {
+        let below = v & !NEG & ((2u32 << self.shift) - 1);
+        u64::from(2 * below + self.half)
+    }
+
+    #[inline(always)]
+    fn set_significant<const R: u32>(&mut self, f: &mut u32, i: usize, neg: u32) {
+        let s = self.stride;
+        *f |= sig(R) | neg << (19 + R);
+        self.words[i - 1] |= 1 << (3 * R + 5);
+        self.words[i + 1] |= 1 << (3 * R + 3);
+        if R == 0 {
+            self.words[i - s - 1] |= 1 << 17;
+            self.words[i - s] |= 1 << 16 | neg << 23;
+            self.words[i - s + 1] |= 1 << 15;
+        } else if R == 3 {
+            self.words[i + s - 1] |= 1 << 2;
+            self.words[i + s] |= 1 << 1 | neg << 18;
+            self.words[i + s + 1] |= 1;
+        }
+    }
+
+    /// Codes row `R`'s sign, `neg`, in the context its neighbours give.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn sign<const R: u32>(
+        &self,
+        mq: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [u8; 19],
+        f: u32,
+        i: usize,
+        neg: u32,
+    ) {
+        let west = self.words[i - 1];
+        let east = self.words[i + 1];
+        let index = (f >> (3 * R + 1) & 1)
+            | (f >> (18 + R) & 1) << 1
+            | (f >> (3 * R + 7) & 1) << 2
+            | (f >> (20 + R) & 1) << 3
+            | (f >> (3 * R + 3) & 1) << 4
+            | (west >> (19 + R) & 1) << 5
+            | (f >> (3 * R + 5) & 1) << 6
+            | (east >> (19 + R) & 1) << 7;
+        let t = u32::from(SC[index as usize]);
+        mq.encode(out, &mut cx[CTX_SIGN + (t & 7) as usize], neg ^ (t >> 3));
+    }
+
+    /// Zero coding of row `R` and, where its bit is set, its sign.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn zero_code<const R: u32>(
+        &mut self,
+        mq: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [u8; 19],
+        f: &mut u32,
+        i: usize,
+        m: usize,
+    ) {
+        let ctx = self.zc[(*f >> (3 * R) & 0x1FF) as usize];
+        let v = self.sample::<R>(m);
+        let bit = v >> self.shift & 1;
+        mq.encode(out, &mut cx[usize::from(ctx)], bit);
+        if bit != 0 {
+            let neg = v >> 31;
+            self.sign::<R>(mq, out, cx, *f, i, neg);
+            self.acc.sig_n += 1;
+            self.acc.sig_t += self.t(v);
+            self.set_significant::<R>(f, i, neg);
+        }
+    }
+
+    #[inline(always)]
+    fn significance(
+        &mut self,
+        mq: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [u8; 19],
+        s: usize,
+        i: usize,
+        x: usize,
+    ) -> bool {
+        let was = self.words[i];
+        let mut f = was;
+        let m = 4 * s * self.w + x;
+        self.significance_row::<0>(mq, out, cx, &mut f, i, m);
+        self.significance_row::<1>(mq, out, cx, &mut f, i, m);
+        self.significance_row::<2>(mq, out, cx, &mut f, i, m);
+        self.significance_row::<3>(mq, out, cx, &mut f, i, m);
+        self.words[i] = f;
+        (f ^ was) & SIG_ANY != 0
+    }
+
+    #[inline(always)]
+    fn significance_row<const R: u32>(
+        &mut self,
+        mq: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [u8; 19],
+        f: &mut u32,
+        i: usize,
+        m: usize,
+    ) {
+        if *f & (sig(R) | visited(R)) == 0 && *f >> (3 * R) & NEIGHBOURS != 0 {
+            self.zero_code::<R>(mq, out, cx, f, i, m);
+            *f |= visited(R);
+        }
+    }
+
+    #[inline(always)]
+    fn refinement(
+        &mut self,
+        mq: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [u8; 19],
+        s: usize,
+        i: usize,
+        x: usize,
+    ) {
+        let mut f = self.words[i];
+        let m = 4 * s * self.w + x;
+        self.refinement_row::<0>(mq, out, cx, &mut f, m);
+        self.refinement_row::<1>(mq, out, cx, &mut f, m);
+        self.refinement_row::<2>(mq, out, cx, &mut f, m);
+        self.refinement_row::<3>(mq, out, cx, &mut f, m);
+        self.words[i] = f;
+    }
+
+    #[inline(always)]
+    fn refinement_row<const R: u32>(
+        &mut self,
+        mq: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [u8; 19],
+        f: &mut u32,
+        m: usize,
+    ) {
+        if *f & (sig(R) | visited(R)) == sig(R) {
+            let ctx = if *f & refined(R) != 0 {
+                16
+            } else if *f >> (3 * R) & NEIGHBOURS != 0 {
+                15
+            } else {
+                14
+            };
+            let v = self.sample::<R>(m);
+            let bit = v >> self.shift & 1;
+            mq.encode(out, &mut cx[ctx], bit);
+            let t = self.t(v);
+            if bit != 0 {
+                self.acc.one_n += 1;
+                self.acc.one_t += t;
+            } else {
+                self.acc.zero_n += 1;
+                self.acc.zero_t += t;
+            }
+            *f |= refined(R);
+        }
+    }
+
+    #[inline(always)]
+    fn cleanup(
+        &mut self,
+        mq: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [u8; 19],
+        s: usize,
+        i: usize,
+        x: usize,
+    ) {
+        let mut f = self.words[i];
+        let m = 4 * s * self.w + x;
+        if f == 0 {
+            // Run-length mode: four rows with nothing significant around
+            // them.
+            let p = self.shift;
+            let bits = (self.sample::<0>(m) >> p & 1)
+                | (self.sample::<1>(m) >> p & 1) << 1
+                | (self.sample::<2>(m) >> p & 1) << 2
+                | (self.sample::<3>(m) >> p & 1) << 3;
+            if bits == 0 {
+                mq.encode(out, &mut cx[CTX_RUN], 0);
+                return;
+            }
+            mq.encode(out, &mut cx[CTX_RUN], 1);
+            let r = bits.trailing_zeros();
+            mq.encode(out, &mut cx[CTX_UNIFORM], r >> 1);
+            mq.encode(out, &mut cx[CTX_UNIFORM], r & 1);
+            let v = self.data[m + r as usize * self.w];
+            let neg = v >> 31;
+            // No neighbour is significant: the first sign context, no flip.
+            mq.encode(out, &mut cx[CTX_SIGN], neg);
+            self.acc.sig_n += 1;
+            self.acc.sig_t += self.t(v);
+            match r {
+                0 => self.set_significant::<0>(&mut f, i, neg),
+                1 => self.set_significant::<1>(&mut f, i, neg),
+                2 => self.set_significant::<2>(&mut f, i, neg),
+                _ => self.set_significant::<3>(&mut f, i, neg),
+            }
+            if r < 1 {
+                self.cleanup_row::<1>(mq, out, cx, &mut f, i, m);
+            }
+            if r < 2 {
+                self.cleanup_row::<2>(mq, out, cx, &mut f, i, m);
+            }
+            if r < 3 {
+                self.cleanup_row::<3>(mq, out, cx, &mut f, i, m);
+            }
+        } else {
+            self.cleanup_row::<0>(mq, out, cx, &mut f, i, m);
+            self.cleanup_row::<1>(mq, out, cx, &mut f, i, m);
+            self.cleanup_row::<2>(mq, out, cx, &mut f, i, m);
+            self.cleanup_row::<3>(mq, out, cx, &mut f, i, m);
+        }
+        self.words[i] = f;
+    }
+
+    #[inline(always)]
+    fn cleanup_row<const R: u32>(
+        &mut self,
+        mq: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [u8; 19],
+        f: &mut u32,
+        i: usize,
+        m: usize,
+    ) {
+        if *f & (sig(R) | visited(R)) == 0 {
+            self.zero_code::<R>(mq, out, cx, f, i, m);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

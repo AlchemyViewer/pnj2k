@@ -1,0 +1,424 @@
+//! An image made ready to code: its rows packed top to bottom, an alpha
+//! channel that is opaque everywhere dropped, the colour under fully
+//! transparent pixels filled where asked, and the image resized where asked.
+
+use super::params::{Content, EncodeParams, ImageRef};
+use crate::Error;
+
+/// Packed rows of interleaved 8-bit samples, top to bottom.
+#[derive(Debug, Default)]
+pub(crate) struct Prepared {
+    pub(crate) samples: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) channels: u8,
+    /// The channels and size of the image as handed in, which the layers'
+    /// sizes are a share of.
+    pub(crate) raw_channels: u8,
+    pub(crate) raw_width: u32,
+    pub(crate) raw_height: u32,
+    scratch: Vec<u8>,
+}
+
+impl Prepared {
+    pub(crate) fn run(&mut self, image: &ImageRef<'_>, params: &EncodeParams) -> Result<(), Error> {
+        let (w, h) = (image.width as usize, image.height as usize);
+        let n = usize::from(image.channels);
+        self.samples.clear();
+        self.samples.reserve(w * h * n);
+        for y in 0..h {
+            let src = if params.flip_rows { h - 1 - y } else { y };
+            let row = &image.samples[src * image.stride..src * image.stride + w * n];
+            self.samples.extend_from_slice(row);
+        }
+        self.width = image.width;
+        self.height = image.height;
+        self.channels = image.channels;
+        self.raw_channels = image.channels;
+        if let Some(alpha) = alpha_channel(self.channels) {
+            if self.opaque(alpha) {
+                self.drop_channel(alpha);
+            } else if params.fill_transparent {
+                fill_transparent(&mut self.samples, w, h, n, alpha);
+            }
+        }
+        if let Some((tw, th)) = params.size {
+            if tw == 0 || th == 0 || tw > super::MAX_SIDE || th > super::MAX_SIDE {
+                return Err(Error::InvalidRequest("a size to resize to out of range"));
+            }
+            if (tw, th) != (self.width, self.height) {
+                self.resize(tw, th, params.content);
+            }
+        }
+        self.raw_width = self.width;
+        self.raw_height = self.height;
+        Ok(())
+    }
+
+    fn opaque(&self, alpha: usize) -> bool {
+        let n = usize::from(self.channels);
+        self.samples
+            .iter()
+            .skip(alpha)
+            .step_by(n)
+            .all(|&a| a == 255)
+    }
+
+    fn drop_channel(&mut self, c: usize) {
+        let n = usize::from(self.channels);
+        let mut out = std::mem::take(&mut self.scratch);
+        out.clear();
+        out.reserve(self.samples.len() / n * (n - 1));
+        for px in self.samples.chunks_exact(n) {
+            out.extend(
+                px.iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != c)
+                    .map(|(_, &v)| v),
+            );
+        }
+        self.scratch = std::mem::replace(&mut self.samples, out);
+        self.channels -= 1;
+    }
+
+    fn resize(&mut self, tw: u32, th: u32, content: Content) {
+        let mut out = std::mem::take(&mut self.scratch);
+        resample(
+            &self.samples,
+            (self.width, self.height),
+            self.channels,
+            (tw, th),
+            content,
+            &mut out,
+        );
+        self.scratch = std::mem::replace(&mut self.samples, out);
+        self.width = tw;
+        self.height = th;
+    }
+}
+
+/// Resamples packed rows of `channels` interleaved channels from `from` to
+/// `to` pixels into `out`: colour averaged in linear light, normal vectors
+/// renormalised, anything else averaged as it is.
+pub(crate) fn resample(
+    samples: &[u8],
+    from: (u32, u32),
+    channels: u8,
+    to: (u32, u32),
+    content: Content,
+    out_px: &mut Vec<u8>,
+) {
+    {
+        let n = usize::from(channels);
+        let (w, h) = (from.0 as usize, from.1 as usize);
+        let (tw_, th_) = (to.0 as usize, to.1 as usize);
+        let kinds: Vec<Kind> = (0..n).map(|c| kind(content, channels, c)).collect();
+        // Samples to linear values.
+        let mut lin: Vec<f32> = Vec::with_capacity(w * h * n);
+        for px in samples[..w * h * n].chunks_exact(n) {
+            for (c, &v) in px.iter().enumerate() {
+                lin.push(match kinds[c] {
+                    Kind::Colour => srgb_to_linear(v),
+                    Kind::Vector => f32::from(v) / 127.5 - 1.0,
+                    Kind::Plain => f32::from(v),
+                });
+            }
+        }
+        let across = filter(w, tw_);
+        let down = filter(h, th_);
+        // Rows first, then columns.
+        let mut mid = vec![0f32; tw_ * h * n];
+        for y in 0..h {
+            for (x, taps) in across.iter().enumerate() {
+                for c in 0..n {
+                    let mut s = 0.0;
+                    for &(i, wgt) in taps {
+                        s += lin[(y * w + i) * n + c] * wgt;
+                    }
+                    mid[(y * tw_ + x) * n + c] = s;
+                }
+            }
+        }
+        let mut out = vec![0f32; tw_ * th_ * n];
+        for (y, taps) in down.iter().enumerate() {
+            for x in 0..tw_ {
+                for c in 0..n {
+                    let mut s = 0.0;
+                    for &(i, wgt) in taps {
+                        s += mid[(i * tw_ + x) * n + c] * wgt;
+                    }
+                    out[(y * tw_ + x) * n + c] = s;
+                }
+            }
+        }
+        // Normal vectors back to unit length.
+        let vector: Vec<usize> = (0..n).filter(|&c| kinds[c] == Kind::Vector).collect();
+        if !vector.is_empty() {
+            for px in out.chunks_exact_mut(n) {
+                let len = vector.iter().map(|&c| px[c] * px[c]).sum::<f32>().sqrt();
+                if len > 1e-6 {
+                    for &c in &vector {
+                        px[c] /= len;
+                    }
+                }
+            }
+        }
+        out_px.clear();
+        out_px.reserve(out.len());
+        for px in out.chunks_exact(n) {
+            for (c, &v) in px.iter().enumerate() {
+                out_px.push(match kinds[c] {
+                    Kind::Colour => linear_to_srgb(v),
+                    Kind::Vector => ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8,
+                    Kind::Plain => v.round().clamp(0.0, 255.0) as u8,
+                });
+            }
+        }
+    }
+}
+
+/// How a channel is averaged when resizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// sRGB colour, averaged in linear light.
+    Colour,
+    /// A normal vector's component, renormalised afterwards.
+    Vector,
+    /// Anything else, as it is.
+    Plain,
+}
+
+fn kind(content: Content, channels: u8, c: usize) -> Kind {
+    let colour = match channels {
+        1 | 2 => c == 0,
+        _ => c < 3,
+    };
+    match content {
+        Content::Colour if colour => Kind::Colour,
+        Content::Normal if channels >= 3 && c < 3 => Kind::Vector,
+        _ => Kind::Plain,
+    }
+}
+
+/// The alpha channel of an image of `channels` channels, where it has one
+/// the encoder knows: grey and alpha, or RGBA.
+fn alpha_channel(channels: u8) -> Option<usize> {
+    match channels {
+        2 => Some(1),
+        4 => Some(3),
+        _ => None,
+    }
+}
+
+/// The taps that resample `from` samples to `to`: shrinking averages the
+/// source samples each destination sample covers, weighted by how much of
+/// each it covers, as the viewer's own scaling and mipmapping do; growing
+/// interpolates linearly between the two nearest, edges held.
+fn filter(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+    let scale = from as f64 / to as f64;
+    (0..to)
+        .map(|x| {
+            if to <= from {
+                let (a, b) = (x as f64 * scale, (x + 1) as f64 * scale);
+                let mut taps = Vec::new();
+                let mut i = a.floor() as usize;
+                while (i as f64) < b && i < from {
+                    let cover = (b.min(i as f64 + 1.0) - a.max(i as f64)) / scale;
+                    if cover > 0.0 {
+                        taps.push((i, cover as f32));
+                    }
+                    i += 1;
+                }
+                taps
+            } else {
+                let centre = ((x as f64 + 0.5) * scale - 0.5).clamp(0.0, (from - 1) as f64);
+                let i = centre.floor() as usize;
+                let f = centre - i as f64;
+                if f > 0.0 && i + 1 < from {
+                    vec![(i, (1.0 - f) as f32), (i + 1, f as f32)]
+                } else {
+                    vec![(i, 1.0)]
+                }
+            }
+        })
+        .collect()
+}
+
+fn srgb_to_linear(v: u8) -> f32 {
+    let c = f32::from(v) / 255.0;
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let c = if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (c * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Fills the colour of pixels whose alpha is 0 from the pixels around them
+/// (pull-push): each level of a pyramid averages the level above, weighting
+/// each pixel by its alpha; then, from the coarsest level up, a pixel of no
+/// weight takes the level below's average. Pixels with any alpha keep their
+/// colour, and alpha is left as it is.
+fn fill_transparent(samples: &mut [u8], w: usize, h: usize, n: usize, alpha: usize) {
+    // (colour sums times weight, weight), per level.
+    let mut levels: Vec<(usize, usize, Vec<f32>, Vec<f32>)> = Vec::new();
+    let mut colour = vec![0f32; w * h * n];
+    let mut weight = vec![0f32; w * h];
+    for (i, px) in samples.chunks_exact(n).enumerate() {
+        let a = f32::from(px[alpha]) / 255.0;
+        weight[i] = a;
+        for c in 0..n {
+            colour[i * n + c] = f32::from(px[c]) * a;
+        }
+    }
+    levels.push((w, h, colour, weight));
+    while levels.last().is_some_and(|l| l.0 > 1 || l.1 > 1) {
+        let (lw, lh, ref col, ref wgt) = *levels.last().expect("a level");
+        let (nw, nh) = (lw.div_ceil(2), lh.div_ceil(2));
+        let mut c2 = vec![0f32; nw * nh * n];
+        let mut w2 = vec![0f32; nw * nh];
+        for y in 0..lh {
+            for x in 0..lw {
+                let (i, j) = (y * lw + x, (y / 2) * nw + x / 2);
+                w2[j] += wgt[i];
+                for c in 0..n {
+                    c2[j * n + c] += col[i * n + c];
+                }
+            }
+        }
+        levels.push((nw, nh, c2, w2));
+    }
+    // Push: every level's average where it has weight, else the coarser
+    // level's.
+    let top = levels.len() - 1;
+    let mut avg = vec![0f32; n];
+    {
+        let (_, _, ref c, ref wgt) = levels[top];
+        if wgt[0] > 0.0 {
+            for k in 0..n {
+                avg[k] = c[k] / wgt[0];
+            }
+        }
+    }
+    let mut coarse = avg;
+    let mut coarse_w = 1usize;
+    for l in (0..top).rev() {
+        let (lw, lh, ref c, ref wgt) = levels[l];
+        let mut here = vec![0f32; lw * lh * n];
+        for y in 0..lh {
+            for x in 0..lw {
+                let i = y * lw + x;
+                let j = (y / 2) * coarse_w + x / 2;
+                for k in 0..n {
+                    here[i * n + k] = if wgt[i] > 0.0 {
+                        c[i * n + k] / wgt[i]
+                    } else {
+                        coarse[j * n + k]
+                    };
+                }
+            }
+        }
+        coarse = here;
+        coarse_w = lw;
+    }
+    for (i, px) in samples.chunks_exact_mut(n).enumerate() {
+        if px[alpha] == 0 {
+            for c in (0..n).filter(|&c| c != alpha) {
+                px[c] = coarse[i * n + c].round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_opaque_alpha_is_dropped() {
+        let px: Vec<u8> = (0..4 * 4).flat_map(|i| [i as u8, 2, 3, 255]).collect();
+        let image = ImageRef::new(&px, 4, 4, 16, 4);
+        let mut p = Prepared::default();
+        p.run(&image, &EncodeParams::second_life()).unwrap();
+        assert_eq!(p.channels, 3);
+        assert_eq!(&p.samples[..6], &[0, 2, 3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn rows_flip() {
+        let px = [1u8, 2, 3, 4];
+        let image = ImageRef::new(&px, 1, 4, 1, 1);
+        let mut p = Prepared::default();
+        p.run(&image, &EncodeParams::second_life().flip_rows(true))
+            .unwrap();
+        assert_eq!(p.samples, [4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn transparent_pixels_take_their_neighbours_colour() {
+        // A red square, opaque, in a transparent black field.
+        let (w, h) = (8usize, 8usize);
+        let mut px = vec![0u8; w * h * 4];
+        for y in 2..6 {
+            for x in 2..6 {
+                px[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[200, 10, 10, 255]);
+            }
+        }
+        let image = ImageRef::new(&px, 8, 8, 32, 4);
+        let mut p = Prepared::default();
+        p.run(&image, &EncodeParams::second_life().fill_transparent(true))
+            .unwrap();
+        assert_eq!(&p.samples[..4], &[200, 10, 10, 0]);
+        assert_eq!(
+            &p.samples[(3 * 8 + 3) * 4..(3 * 8 + 3) * 4 + 4],
+            &[200, 10, 10, 255]
+        );
+    }
+
+    #[test]
+    fn shrinking_averages_in_linear_light() {
+        // Black and white columns shrink to the grey of half the light.
+        let px: Vec<u8> = (0..4 * 2)
+            .flat_map(|i| if i % 2 == 0 { [0u8; 3] } else { [255u8; 3] })
+            .collect();
+        let image = ImageRef::new(&px, 4, 2, 12, 3);
+        let mut p = Prepared::default();
+        p.run(&image, &EncodeParams::second_life().resize(2, 1))
+            .unwrap();
+        assert_eq!((p.width, p.height), (2, 1));
+        // Half of linear light is sRGB 188, not 128.
+        assert!(
+            p.samples.iter().all(|&v| (186..=190).contains(&v)),
+            "{:?}",
+            p.samples
+        );
+    }
+
+    #[test]
+    fn shrunk_normals_stay_unit_length() {
+        // Two normals 90 degrees apart average to one at 45, of unit length.
+        let px = [255u8, 128, 128, 128, 255, 128];
+        let image = ImageRef::new(&px, 2, 1, 6, 3);
+        let mut p = Prepared::default();
+        let params = EncodeParams::second_life()
+            .content(Content::Normal)
+            .resize(1, 1);
+        p.run(&image, &params).unwrap();
+        let v: Vec<f32> = p
+            .samples
+            .iter()
+            .map(|&s| f32::from(s) / 127.5 - 1.0)
+            .collect();
+        let len = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((len - 1.0).abs() < 0.02, "{v:?}");
+    }
+}

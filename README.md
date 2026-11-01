@@ -3,8 +3,8 @@
 Paranoid J2K: a JPEG 2000 codec in Rust, with a C API.
 
 > **Status:** early development. The decoder handles all of Part 1, with
-> fast paths for single-tile 8-bit images, from Rust and from C; the
-> encoder is to come, and no API is stable.
+> fast paths for single-tile 8-bit images, from Rust and from C; the encoder
+> writes Second Life's upload profile; no API is stable.
 
 pnj2k decodes and encodes JPEG 2000 Part 1 (ISO/IEC 15444-1, [ITU-T T.800])
 codestreams and JP2 files. It is built for images like Second Life's
@@ -25,6 +25,8 @@ every other Part 1 image decodes by the general ones.
   through [`fearless_simd`], no work for samples a request does not need, and
   no allocation once a decoder has warmed up. [docs/performance.md] has the
   numbers.
+- **An encoder for Second Life's uploads** that every viewer streams, with
+  better quality for its bytes than OpenJPEG's at every layer.
 - **Safe on hostile input.** No panic on any input, held by fuzzing. The
   codec has no `unsafe` code; the C API's lives in its own crate.
 

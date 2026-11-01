@@ -47,10 +47,10 @@ const VISITED: u32 = 1 << 13;
 const REFINED: u32 = 1 << 14;
 const NEG: u32 = 1 << 15;
 
-const CTX_SIGN: usize = 9;
+pub(crate) const CTX_SIGN: usize = 9;
 const CTX_MAG: usize = 14;
-const CTX_RUN: usize = 17;
-const CTX_UNIFORM: usize = 18;
+pub(crate) const CTX_RUN: usize = 17;
+pub(crate) const CTX_UNIFORM: usize = 18;
 
 /// The zero coding contexts (T.800 Table D.1), indexed by the eight
 /// neighbours' significance, for LL and LH, HL, and HH subbands.
