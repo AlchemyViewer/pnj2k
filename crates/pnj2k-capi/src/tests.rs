@@ -1281,6 +1281,98 @@ fn planes_hold_each_component() {
     }
 }
 
+/// What the header's thread rules rest on: decoders, encoders, planes and
+/// tokens move between threads, and codestreams and planes are shared.
+#[test]
+fn handles_are_send_and_shared_ones_sync() {
+    fn send<T: Send>() {}
+    fn sync<T: Sync>() {}
+    send::<pnj2k::Decoder>();
+    send::<pnj2k::Encoder>();
+    send::<pnj2k::Planes>();
+    sync::<pnj2k::Planes>();
+    send::<pnj2k::Codestream>();
+    sync::<pnj2k::Codestream>();
+    send::<pnj2k_cancel>();
+    sync::<pnj2k_cancel>();
+}
+
+/// Any number of threads decode from one codestream at once, each with a
+/// decoder of its own.
+#[test]
+fn threads_decode_from_one_codestream_at_once() {
+    let data = sample(1);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let shared = cs.0 as usize;
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let data = &data;
+            scope.spawn(move || {
+                let own = Dec::new();
+                for _ in 0..20 {
+                    let mut px = [0u8; 64];
+                    let mut img = image(&mut px);
+                    // SAFETY: a live codestream no thread extends, this
+                    // thread's decoder, valid data and image.
+                    let s = unsafe {
+                        pnj2k_codestream_decode(
+                            own.0,
+                            shared as *const pnj2k_codestream,
+                            data.as_ptr(),
+                            data.len(),
+                            null(),
+                            &mut img,
+                        )
+                    };
+                    assert_eq!(s, PNJ2K_OK, "{}", own.error());
+                    assert!(px.iter().all(|&v| v == 128));
+                }
+            });
+        }
+    });
+}
+
+/// `deallocate` runs on whichever thread frees, not the one that decoded.
+#[test]
+fn deallocate_runs_on_the_freeing_thread() {
+    static FREED_ON: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn noting_free(
+        user: *mut c_void,
+        ptr: *mut c_void,
+        size: usize,
+        align: usize,
+    ) {
+        FREED_ON.lock().unwrap().push(std::thread::current().id());
+        // SAFETY: as `counting_free`'s contract.
+        unsafe { counting_free(user, ptr, size, align) };
+    }
+    let data = sample(1);
+    let c = Counting::default();
+    let a = pnj2k_allocator {
+        deallocate: Some(noting_free),
+        ..allocator(&c)
+    };
+    let mut planes = null_mut();
+    // SAFETY: valid allocator, decoder, data and out pointer.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&a));
+        let s = pnj2k_decode_planes(dec.0, data.as_ptr(), data.len(), null(), &mut planes);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    }
+    let handed = planes as usize;
+    let freer = std::thread::spawn(move || {
+        // SAFETY: planes from a decode, freed once, on this thread.
+        unsafe { pnj2k_planes_free(handed as *mut pnj2k_planes) };
+        std::thread::current().id()
+    })
+    .join()
+    .unwrap();
+    assert_ne!(freer, std::thread::current().id());
+    assert_eq!(*FREED_ON.lock().unwrap(), [freer]);
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
+}
+
 #[test]
 fn planes_from_a_callers_allocator_are_copied_and_given_back() {
     let data = sample(3);
