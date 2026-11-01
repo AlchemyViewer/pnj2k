@@ -59,6 +59,19 @@ impl PixelFormat {
     }
 }
 
+/// The pixel format and size a decode into pixels gives, worked out from
+/// the headers by [`Codestream::decoded_shape`](crate::Codestream::decoded_shape).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct DecodedShape {
+    /// The pixel format.
+    pub format: PixelFormat,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
 /// Interleaved samples: bytes for the 8-bit formats, `u16` for the 16-bit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

@@ -132,15 +132,6 @@ fn one_image_per_component(cs: &Codestream, range: Option<Range<u16>>, reduce: u
         .any(|c| size(c.dx, c.dy) != size(chosen[0].dx, chosen[0].dy))
 }
 
-/// The pixel format, width and height a decode of `req` gives, worked out
-/// from the headers.
-fn pixel_shape(
-    cs: &Codestream,
-    req: &DecodeRequest<'_>,
-) -> Result<(PixelFormat, u32, u32), pnj2k::Error> {
-    cs.decoded_shape(req)
-}
-
 /// Decodes into one image of interleaved pixels.
 fn decode_pixels(
     args: &DecodeArgs,
@@ -149,9 +140,10 @@ fn decode_pixels(
     data: &[u8],
     req: DecodeRequest<'_>,
 ) -> Result<(), Failure> {
-    let (pixels, _, _) =
-        pixel_shape(cs, &req).map_err(|e| Failure::codec(&args.input, "cannot decode", e))?;
-    let channels = pixels.channels();
+    let shape = cs
+        .decoded_shape(&req)
+        .map_err(|e| Failure::codec(&args.input, "cannot decode", e))?;
+    let channels = shape.format.channels();
     format.check(&args.output, channels)?;
     let req = match args
         .format
@@ -384,7 +376,7 @@ mod tests {
                                 }
                             }
                         } else {
-                            let _ = pixel_shape(&cs, &req);
+                            let _ = cs.decoded_shape(&req);
                         }
                         let _ = one_image_per_component(&cs, Some(1..9), reduce);
                     }

@@ -660,7 +660,7 @@ fn decoded_shape_is_the_shape_decodes_give() {
                     (Ok(shape), Ok(image)) => {
                         compared += 1;
                         let got = (image.format(), image.width(), image.height());
-                        if shape != got {
+                        if (shape.format, shape.width, shape.height) != got {
                             failures.push(format!("{name} {req:?}: {shape:?}, decode {got:?}"));
                         }
                     }

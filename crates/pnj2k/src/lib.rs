@@ -22,7 +22,9 @@ pub use decoder::{DecodeRequest, Decoder};
 pub use encoder::{Content, EncodeParams, Encoder, ImageRef, Report, Weighting, resize};
 pub use error::{Error, Mode, Warning};
 pub use limits::Limits;
-pub use output::{Decoded, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach, Samples};
+pub use output::{
+    Decoded, DecodedShape, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach, Samples,
+};
 
 /// A tiny codestream for the documentation's examples: an 8x8 greyscale
 /// image whose packets are all empty, so that it decodes to mid-grey.

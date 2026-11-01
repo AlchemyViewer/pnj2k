@@ -25,7 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::codestream::{Codestream, Rect};
 use crate::error::Warnings;
 use crate::output::{
-    self, Decoded, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach, Samples, SamplesMut,
+    self, Decoded, DecodedShape, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach,
+    Samples, SamplesMut,
 };
 use crate::pipeline::{self, Chain, Ctx, Lane, Ops, Setup};
 use crate::tier1;
@@ -1669,8 +1670,12 @@ fn fused_shape(
 pub(crate) fn decoded_shape(
     cs: &Codestream,
     req: &DecodeRequest<'_>,
-) -> Result<(PixelFormat, u32, u32), Error> {
-    shape(cs, req).map(|s| (s.format, s.width, s.height))
+) -> Result<DecodedShape, Error> {
+    shape(cs, req).map(|s| DecodedShape {
+        format: s.format,
+        width: s.width,
+        height: s.height,
+    })
 }
 
 /// What a decode of `req` into pixels gives, failing where the request

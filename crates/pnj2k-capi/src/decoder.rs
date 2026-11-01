@@ -516,7 +516,8 @@ struct Layout {
 /// The layout of a decode of `req` into a buffer of `stride` bytes per
 /// row, 0 for packed rows.
 fn layout(cs: &Codestream, req: &DecodeRequest<'_>, stride: usize) -> Result<Layout, Fail> {
-    let (format, width, height) = cs.decoded_shape(req)?;
+    let shape = cs.decoded_shape(req)?;
+    let (format, width, height) = (shape.format, shape.width, shape.height);
     let sample = (format.bits() / 8) as usize;
     let rows = Rows::new(
         width,
