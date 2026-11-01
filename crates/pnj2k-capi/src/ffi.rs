@@ -96,7 +96,12 @@ pub(crate) trait Versioned: Copy {
 /// Every bit pattern of the struct's bytes, all zeros included, is a valid
 /// value of it: it holds only integers, raw pointers and nullable function
 /// pointers.
-pub(crate) unsafe trait Plain: Versioned {}
+pub(crate) unsafe trait Plain: Versioned {
+    /// Whether the struct's reserved fields, if it has any, are zero.
+    fn reserved_zero(&self) -> bool {
+        true
+    }
+}
 
 macro_rules! versioned {
     ($($t:ident),* $(,)?) => {
@@ -125,15 +130,27 @@ versioned!(
 // SAFETY: two nullable function pointers, a raw pointer and an integer.
 unsafe impl Plain for pnj2k_allocator {}
 // SAFETY: integers.
-unsafe impl Plain for pnj2k_parse_params {}
+unsafe impl Plain for pnj2k_parse_params {
+    fn reserved_zero(&self) -> bool {
+        self.reserved == 0
+    }
+}
 // SAFETY: raw pointers and integers.
 unsafe impl Plain for pnj2k_decode_params {}
 // SAFETY: raw pointers, integers and a nullable function pointer.
-unsafe impl Plain for pnj2k_image {}
+unsafe impl Plain for pnj2k_image {
+    fn reserved_zero(&self) -> bool {
+        self.reserved == 0
+    }
+}
 // SAFETY: a raw pointer, integers and floats.
 unsafe impl Plain for pnj2k_encode_params {}
 // SAFETY: a raw pointer and integers.
-unsafe impl Plain for pnj2k_source {}
+unsafe impl Plain for pnj2k_source {
+    fn reserved_zero(&self) -> bool {
+        self.reserved == 0
+    }
+}
 // SAFETY: raw pointers, integers and a nullable function pointer.
 unsafe impl Plain for pnj2k_buffer {}
 
@@ -159,15 +176,31 @@ unsafe fn caller_size<T: Versioned>(ptr: *const T) -> Result<usize, Fail> {
     Ok(size)
 }
 
+/// Reads the struct the caller filled in at `ptr`, as `read_struct` does,
+/// and refuses it where it sets a reserved field.
+///
+/// # Safety
+///
+/// As `read_struct`.
+pub(crate) unsafe fn read_in<T: Plain>(ptr: *const T) -> Result<T, Fail> {
+    // SAFETY: as this function's contract.
+    let value = unsafe { read_struct(ptr) }?;
+    if !value.reserved_zero() {
+        return Err(arg(format!("{}.reserved is not zero", T::NAME)));
+    }
+    Ok(value)
+}
+
 /// Reads the struct the caller filled in at `ptr`: its first `struct_size`
 /// bytes, any fields past them zero. Fields a later header added are taken
 /// only where the caller left them zero, which is what they default to.
+/// Reserved fields are not checked.
 ///
 /// # Safety
 ///
 /// `ptr` is NULL or points to `struct_size` readable bytes that open with
 /// `struct_size`.
-pub(crate) unsafe fn read_in<T: Plain>(ptr: *const T) -> Result<T, Fail> {
+pub(crate) unsafe fn read_struct<T: Plain>(ptr: *const T) -> Result<T, Fail> {
     // SAFETY: as this function's contract.
     let size = unsafe { caller_size(ptr) }?;
     let known = size_of::<T>();

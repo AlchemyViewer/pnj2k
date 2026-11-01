@@ -91,6 +91,7 @@ fn parse_params() -> pnj2k_parse_params {
         max_height: 0,
         max_components: 0,
         max_tiles: 0,
+        reserved: 0,
     }
 }
 
@@ -103,6 +104,7 @@ fn image(buf: &mut [u8]) -> pnj2k_image {
         width: 0,
         height: 0,
         format: 0,
+        reserved: 0,
         release: None,
         release_user: null_mut(),
         capacity: 0,
@@ -122,6 +124,7 @@ fn reach() -> pnj2k_reach {
         struct_size: size_of::<pnj2k_reach>(),
         levels: 0,
         complete: false,
+        reserved: 0,
         layers: [0; PNJ2K_REACH_LEVELS],
     }
 }
@@ -134,6 +137,7 @@ fn warning() -> pnj2k_warning {
         kind: 0,
         code: 0,
         tile: 0,
+        reserved: 0,
     }
 }
 
@@ -149,6 +153,28 @@ fn plane() -> pnj2k_plane {
         precision: 0,
         sample_type: 0,
         is_signed: false,
+        reserved: [0; 7],
+    }
+}
+
+fn component() -> pnj2k_component {
+    pnj2k_component {
+        struct_size: size_of::<pnj2k_component>(),
+        precision: 0,
+        dx: 0,
+        dy: 0,
+        is_signed: false,
+        reserved: [0; 3],
+    }
+}
+
+fn comment() -> pnj2k_comment {
+    pnj2k_comment {
+        struct_size: size_of::<pnj2k_comment>(),
+        data: null(),
+        len: 0,
+        registration: 0,
+        reserved: 0,
     }
 }
 
@@ -405,6 +431,74 @@ fn struct_sizes_are_checked() {
     };
     assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
     assert!(dec.error().contains("does not have"), "{}", dec.error());
+}
+
+/// Writes `value` into the four bytes `offset` bytes into `*target`.
+///
+/// # Safety
+///
+/// The four bytes lie inside `*target`.
+unsafe fn poke<T>(target: &mut T, offset: usize, value: u32) {
+    // SAFETY: as this function's contract.
+    unsafe {
+        ptr::from_mut(target)
+            .cast::<u8>()
+            .add(offset)
+            .cast::<u32>()
+            .write_unaligned(value);
+    }
+}
+
+/// Every struct's bytes are fields: what padding would hold is a reserved
+/// field, which a call refuses where the caller set it and writes zero
+/// where it fills it, so that a later field there is seen by the
+/// `struct_size` of a newer header.
+#[test]
+fn reserved_fields_are_refused_set_and_written_zero() {
+    let data = sample(1);
+    let dec = Dec::new();
+    // The parse parameters' last four bytes.
+    let mut pp = parse_params();
+    // SAFETY: bytes 52 to 56 of a 56-byte struct.
+    unsafe { poke(&mut pp, 52, 1) };
+    let mut cs = null_mut();
+    // SAFETY: valid decoder, data, params and out pointer.
+    let s = unsafe { pnj2k_codestream_parse(dec.0, data.as_ptr(), data.len(), &pp, &mut cs) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    assert!(dec.error().contains("reserved"), "{}", dec.error());
+    assert!(cs.is_null());
+    // The image's four bytes after `format`.
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf);
+    // SAFETY: bytes 44 to 48 of the struct.
+    unsafe { poke(&mut img, 44, 1) };
+    // SAFETY: valid decoder, data and image.
+    let s = unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    // The source's last four bytes.
+    let px = [0u8; 64];
+    let mut src = source(&px, 8, 8, 1);
+    // SAFETY: bytes 44 to 48 of a 48-byte struct.
+    unsafe { poke(&mut src, 44, 1) };
+    let enc = Enc::new();
+    let mut out = buffer();
+    // SAFETY: valid encoder, source and buffer.
+    let s = unsafe { pnj2k_encode(enc.0, &src, null(), &mut out) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    assert!(enc.error().contains("reserved"), "{}", enc.error());
+
+    // Filled structs have their reserved bytes written zero.
+    let mut i = info();
+    // SAFETY: bytes 76 to 80 of an 80-byte struct; byte 76 is `jp2`,
+    // which the probe writes.
+    unsafe { poke(&mut i, 76, 0xAAAA_AA00) };
+    // SAFETY: valid data and info.
+    let s = unsafe { pnj2k_probe(data.as_ptr(), data.len(), &mut i) };
+    assert_eq!(s, PNJ2K_OK);
+    // SAFETY: the info's bytes, as plain memory.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(ptr::from_ref(&i).cast::<u8>(), size_of_val(&i)) };
+    assert_eq!(bytes[77..], [0, 0, 0]);
 }
 
 #[test]
@@ -867,17 +961,12 @@ fn codestreams_describe_their_headers() {
     let cs = Cs::parse(&dec, &data);
     let mut i = info();
     let mut comp = pnj2k_component {
-        struct_size: size_of::<pnj2k_component>(),
-        precision: 0,
-        dx: 0,
-        dy: 0,
         is_signed: true,
+        ..component()
     };
     let mut com = pnj2k_comment {
-        struct_size: size_of::<pnj2k_comment>(),
-        data: null(),
-        len: 0,
         registration: 9,
+        ..comment()
     };
     // SAFETY: valid codestream and structs.
     unsafe {
@@ -1162,19 +1251,8 @@ fn panics_are_caught_at_the_boundary() {
     let mut buf = [0u8; 256];
     let mut planes = null_mut();
     let mut out_cs = null_mut();
-    let mut comp = pnj2k_component {
-        struct_size: size_of::<pnj2k_component>(),
-        precision: 0,
-        dx: 0,
-        dy: 0,
-        is_signed: false,
-    };
-    let mut com = pnj2k_comment {
-        struct_size: size_of::<pnj2k_comment>(),
-        data: null(),
-        len: 0,
-        registration: 0,
-    };
+    let mut comp = component();
+    let mut com = comment();
     panics!("probe", pnj2k_probe(p, n, &mut info()));
     panics!(
         "decode",
@@ -1312,6 +1390,7 @@ fn source(px: &[u8], w: u32, h: u32, channels: u32) -> pnj2k_source {
         width: w,
         height: h,
         channels,
+        reserved: 0,
     }
 }
 
@@ -1370,12 +1449,7 @@ fn encodes_decode_back() {
     assert_eq!((img.width, img.height), (w, h));
     assert_eq!(out, px, "lossless");
     let cs = Cs::parse(&dec, &bytes);
-    let mut com = pnj2k_comment {
-        struct_size: size_of::<pnj2k_comment>(),
-        data: null(),
-        len: 0,
-        registration: 0,
-    };
+    let mut com = comment();
     // SAFETY: valid codestream and comment.
     let s = unsafe { pnj2k_codestream_comment(cs.0, 0, &mut com) };
     assert_eq!(s, PNJ2K_OK);

@@ -55,6 +55,7 @@ fn info_out(i: &Info, max_reduce: u8) -> pnj2k_info {
         reversible: i.reversible,
         colour_transform: i.colour_transform,
         jp2: i.jp2,
+        reserved: [0; 3],
     }
 }
 
@@ -233,6 +234,7 @@ pub unsafe extern "C" fn pnj2k_codestream_component(
             dx: c.dx.into(),
             dy: c.dy.into(),
             is_signed: c.signed,
+            reserved: [0; 3],
         };
         // SAFETY: as this function's contract.
         unsafe { write_out(out, &value) }
@@ -278,6 +280,7 @@ pub unsafe extern "C" fn pnj2k_codestream_comment(
             data: c.data.as_ptr(),
             len: c.data.len(),
             registration: c.registration.into(),
+            reserved: 0,
         };
         // SAFETY: as this function's contract.
         unsafe { write_out(out, &value) }

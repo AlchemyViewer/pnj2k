@@ -522,6 +522,10 @@ typedef struct pnj2k_info {
    * Whether the data is a JP2 file rather than a raw codestream.
    */
   bool jp2;
+  /**
+   * Written zero; reserved for later fields.
+   */
+  uint8_t reserved[3];
 } pnj2k_info;
 
 /**
@@ -570,6 +574,10 @@ typedef struct pnj2k_parse_params {
    * The most tiles; 0 for the default.
    */
   uint32_t max_tiles;
+  /**
+   * Must be zero; reserved for a later field.
+   */
+  uint32_t reserved;
 } pnj2k_parse_params;
 
 /**
@@ -596,6 +604,10 @@ typedef struct pnj2k_component {
    * Whether samples are signed.
    */
   bool is_signed;
+  /**
+   * Written zero; reserved for later fields.
+   */
+  uint8_t reserved[3];
 } pnj2k_component;
 
 /**
@@ -619,6 +631,10 @@ typedef struct pnj2k_comment {
    * 0 for binary data, 1 for ISO/IEC 8859-15 text.
    */
   uint32_t registration;
+  /**
+   * Written zero; reserved for a later field.
+   */
+  uint32_t reserved;
 } pnj2k_comment;
 
 /**
@@ -640,6 +656,10 @@ typedef struct pnj2k_reach {
    * Whether every packet of every tile was wholly present.
    */
   bool complete;
+  /**
+   * Written zero; reserved for a later field.
+   */
+  uint8_t reserved;
   /**
    * Complete layers for a decode that discards each number of levels.
    */
@@ -750,6 +770,10 @@ typedef struct pnj2k_image {
    */
   uint32_t format;
   /**
+   * Must be zero, and is written zero; reserved for a later field.
+   */
+  uint32_t reserved;
+  /**
    * Where the decoder allocated `pixels`, the function that frees them,
    * which `pnj2k_image_free` calls; NULL where the pixels are the
    * caller's. A decode or resize refuses an image whose `pixels` and
@@ -830,6 +854,10 @@ typedef struct pnj2k_warning {
    * The tile the kind describes; 0 where it has none.
    */
   uint32_t tile;
+  /**
+   * Written zero; reserved for a later field.
+   */
+  uint32_t reserved;
 } pnj2k_warning;
 
 /**
@@ -878,6 +906,10 @@ typedef struct pnj2k_plane {
    * Whether samples are signed.
    */
   bool is_signed;
+  /**
+   * Written zero; reserved for later fields.
+   */
+  uint8_t reserved[7];
 } pnj2k_plane;
 
 /**
@@ -912,6 +944,10 @@ typedef struct pnj2k_source {
    * Interleaved channels, 1 to 16.
    */
   uint32_t channels;
+  /**
+   * Must be zero; reserved for a later field.
+   */
+  uint32_t reserved;
 } pnj2k_source;
 
 /**

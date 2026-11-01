@@ -242,6 +242,8 @@ pub struct pnj2k_parse_params {
     pub max_components: u32,
     /// The most tiles; 0 for the default.
     pub max_tiles: u32,
+    /// Must be zero; reserved for a later field.
+    pub reserved: u32,
 }
 
 /// What to decode, and into what. All zeros are the defaults: the whole
@@ -332,6 +334,8 @@ pub struct pnj2k_info {
     pub colour_transform: bool,
     /// Whether the data is a JP2 file rather than a raw codestream.
     pub jp2: bool,
+    /// Written zero; reserved for later fields.
+    pub reserved: [u8; 3],
 }
 
 /// An image's pixels: rows of interleaved samples `stride` bytes apart.
@@ -364,6 +368,8 @@ pub struct pnj2k_image {
     pub height: u32,
     /// The `pnj2k_pixel_format` written.
     pub format: u32,
+    /// Must be zero, and is written zero; reserved for a later field.
+    pub reserved: u32,
     /// Where the decoder allocated `pixels`, the function that frees them,
     /// which `pnj2k_image_free` calls; NULL where the pixels are the
     /// caller's. A decode or resize refuses an image whose `pixels` and
@@ -392,6 +398,8 @@ pub struct pnj2k_reach {
     pub levels: u32,
     /// Whether every packet of every tile was wholly present.
     pub complete: bool,
+    /// Written zero; reserved for a later field.
+    pub reserved: u8,
     /// Complete layers for a decode that discards each number of levels.
     pub layers: [u16; PNJ2K_REACH_LEVELS],
 }
@@ -413,6 +421,8 @@ pub struct pnj2k_warning {
     pub code: u32,
     /// The tile the kind describes; 0 where it has none.
     pub tile: u32,
+    /// Written zero; reserved for a later field.
+    pub reserved: u32,
 }
 
 /// One component's samples, at its own size, precision and signedness.
@@ -441,6 +451,8 @@ pub struct pnj2k_plane {
     pub sample_type: u32,
     /// Whether samples are signed.
     pub is_signed: bool,
+    /// Written zero; reserved for later fields.
+    pub reserved: [u8; 7],
 }
 
 /// A comment (COM) marker segment.
@@ -456,6 +468,8 @@ pub struct pnj2k_comment {
     pub len: usize,
     /// 0 for binary data, 1 for ISO/IEC 8859-15 text.
     pub registration: u32,
+    /// Written zero; reserved for a later field.
+    pub reserved: u32,
 }
 
 /// One component as the SIZ marker segment describes it.
@@ -472,6 +486,8 @@ pub struct pnj2k_component {
     pub dy: u32,
     /// Whether samples are signed.
     pub is_signed: bool,
+    /// Written zero; reserved for later fields.
+    pub reserved: [u8; 3],
 }
 
 /// What a texture holds, for `pnj2k_encode_params.content`.
@@ -578,6 +594,8 @@ pub struct pnj2k_source {
     pub height: u32,
     /// Interleaved channels, 1 to 16.
     pub channels: u32,
+    /// Must be zero; reserved for a later field.
+    pub reserved: u32,
 }
 
 /// Bytes an encode made, in memory from the encoder's allocator, freed with

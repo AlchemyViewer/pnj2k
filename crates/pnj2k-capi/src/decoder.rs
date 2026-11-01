@@ -12,7 +12,7 @@ use pnj2k::{
 
 use crate::ffi::{
     Allocator, Fail, Rows, Side, arg, bytes, catch, clear_out, guard, overlap, read_in,
-    status_text, write_out,
+    read_struct, status_text, write_out,
 };
 use crate::types::*;
 
@@ -187,6 +187,7 @@ pub unsafe extern "C" fn pnj2k_decoder_warning(
             kind: kind as u32,
             code,
             tile,
+            reserved: 0,
         };
         // SAFETY: as this function's contract.
         unsafe { write_out(out, &value) }
@@ -273,6 +274,7 @@ pub(crate) fn reach_out(r: &Reach) -> pnj2k_reach {
         struct_size: size_of::<pnj2k_reach>(),
         levels: levels as u32,
         complete: r.is_complete(),
+        reserved: 0,
         layers,
     }
 }
@@ -733,7 +735,7 @@ pub unsafe extern "C" fn pnj2k_decode(
 pub unsafe extern "C" fn pnj2k_image_free(image: *mut pnj2k_image) {
     let _ = catch(|| {
         // SAFETY: as this function's contract.
-        let Ok(mut img) = (unsafe { read_in(image) }) else {
+        let Ok(mut img) = (unsafe { read_struct(image) }) else {
             return;
         };
         if let Some(release) = img.release
@@ -850,6 +852,7 @@ fn plane_out(p: &pnj2k::Plane, kind: pnj2k_sample_type, samples: *const u8) -> p
         precision: p.precision().into(),
         sample_type: kind as u32,
         is_signed: p.signed(),
+        reserved: [0; 7],
     }
 }
 

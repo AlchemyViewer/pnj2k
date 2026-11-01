@@ -6,7 +6,9 @@ use std::ptr;
 use pnj2k::{Content, EncodeParams, Encoder, ImageRef, Weighting};
 
 use crate::decoder::refuse_allocated;
-use crate::ffi::{Allocator, Fail, Rows, Side, arg, bytes, catch, overlap, read_in, write_out};
+use crate::ffi::{
+    Allocator, Fail, Rows, Side, arg, bytes, catch, overlap, read_in, read_struct, write_out,
+};
 use crate::types::*;
 
 /// An encoder: the working memory encodes reuse, the allocator for the
@@ -420,7 +422,7 @@ pub unsafe extern "C" fn pnj2k_resize(
 pub unsafe extern "C" fn pnj2k_buffer_free(buffer: *mut pnj2k_buffer) {
     let _ = catch(|| {
         // SAFETY: as this function's contract.
-        let Ok(mut buf) = (unsafe { read_in(buffer) }) else {
+        let Ok(mut buf) = (unsafe { read_struct(buffer) }) else {
             return;
         };
         if let Some(release) = buf.release
