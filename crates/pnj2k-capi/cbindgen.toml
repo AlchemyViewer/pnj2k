@@ -13,6 +13,8 @@ include = [
     "pnj2k_progression",
     "pnj2k_sample_type",
     "pnj2k_warning_kind",
+    "pnj2k_content",
+    "pnj2k_weighting",
 ]
 
 [enum]

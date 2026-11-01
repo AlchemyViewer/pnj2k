@@ -21,6 +21,8 @@ Notable changes to the pnj2k crates. The format follows
   quality cap, an opaque alpha dropped, data maps without the colour
   transform, lossless normal maps by the smaller transform, an opt-in fill
   under transparent pixels, and `resize` in linear light.
+- The C API's encoder: `pnj2k_encoder_new`, `pnj2k_encode`,
+  `pnj2k_resize`, `pnj2k_buffer_free` and `pnj2k_encoder_last_error`.
 - The C API's decoder (`pnj2k.h`, ABI 1): `pnj2k_probe`; decoders with an
   optional allocator; codestreams parsed once, decoded many times, extended
   over appended bytes and asked their reach; decodes into a caller's buffer

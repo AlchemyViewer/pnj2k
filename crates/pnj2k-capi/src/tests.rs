@@ -1142,3 +1142,362 @@ fn a_planes_copy_that_fails_part_way_gives_back_what_it_took() {
     }
     assert_eq!(c.live.load(Ordering::Relaxed), 0);
 }
+
+/// An encoder freed when the test ends.
+struct Enc(*mut pnj2k_encoder);
+
+impl Enc {
+    fn new() -> Self {
+        // SAFETY: NULL asks for the system allocator.
+        Self(unsafe { pnj2k_encoder_new(null()) })
+    }
+
+    fn error(&self) -> String {
+        // SAFETY: a live encoder; the string is read before the next call.
+        unsafe { CStr::from_ptr(pnj2k_encoder_last_error(self.0)) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+impl Drop for Enc {
+    fn drop(&mut self) {
+        // SAFETY: made by `pnj2k_encoder_new`, freed once.
+        unsafe { pnj2k_encoder_free(self.0) };
+    }
+}
+
+/// A gradient of `w` by `h` RGB pixels, with an alpha channel where `alpha`.
+fn gradient(w: u32, h: u32, alpha: bool) -> Vec<u8> {
+    let n = if alpha { 4 } else { 3 };
+    let mut px = Vec::with_capacity((w * h * n) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            px.extend_from_slice(&[
+                (x * 255 / w) as u8,
+                (y * 255 / h) as u8,
+                ((x + y) % 256) as u8,
+            ]);
+            if alpha {
+                px.push(if x < w / 2 { 255 } else { 0 });
+            }
+        }
+    }
+    px
+}
+
+fn source(px: &[u8], w: u32, h: u32, channels: u32) -> pnj2k_source {
+    pnj2k_source {
+        struct_size: size_of::<pnj2k_source>(),
+        pixels: px.as_ptr(),
+        size: px.len(),
+        stride: 0,
+        width: w,
+        height: h,
+        channels,
+    }
+}
+
+fn encode_params() -> pnj2k_encode_params {
+    pnj2k_encode_params {
+        struct_size: size_of::<pnj2k_encode_params>(),
+        comment: null(),
+        flags: 0,
+        content: 0,
+        weighting: 0,
+        pixels_per_degree: 0.0,
+        resize_width: 0,
+        resize_height: 0,
+        rate: 0.0,
+        quality_cap: 0.0,
+    }
+}
+
+fn buffer() -> pnj2k_buffer {
+    pnj2k_buffer {
+        struct_size: size_of::<pnj2k_buffer>(),
+        data: null_mut(),
+        len: 0,
+        capacity: 0,
+        release: None,
+        release_user: null_mut(),
+    }
+}
+
+/// The bytes of an encode's buffer.
+fn contents(buf: &pnj2k_buffer) -> Vec<u8> {
+    // SAFETY: an encode filled `buf` with `len` bytes at `data`.
+    unsafe { std::slice::from_raw_parts(buf.data, buf.len) }.to_vec()
+}
+
+#[test]
+fn encodes_decode_back() {
+    let (w, h) = (40u32, 24u32);
+    let px = gradient(w, h, false);
+    let enc = Enc::new();
+    let dec = Dec::new();
+    let mut p = encode_params();
+    p.flags = PNJ2K_ENCODE_REVERSIBLE;
+    p.comment = c"made by the C API".as_ptr();
+    let mut buf = buffer();
+    // SAFETY: valid encoder, source, params and buffer.
+    let s = unsafe { pnj2k_encode(enc.0, &source(&px, w, h, 3), &p, &mut buf) };
+    assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+    assert!(enc.error().is_empty());
+    let bytes = contents(&buf);
+    let mut out = vec![0u8; (w * h * 3) as usize];
+    let mut img = image(&mut out);
+    // SAFETY: valid decoder, data and image.
+    let s = unsafe { pnj2k_decode(dec.0, bytes.as_ptr(), bytes.len(), null(), &mut img) };
+    assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    assert_eq!((img.width, img.height), (w, h));
+    assert_eq!(out, px, "lossless");
+    let cs = Cs::parse(&dec, &bytes);
+    let mut com = pnj2k_comment {
+        struct_size: size_of::<pnj2k_comment>(),
+        data: null(),
+        len: 0,
+        registration: 0,
+    };
+    // SAFETY: valid codestream and comment.
+    let s = unsafe { pnj2k_codestream_comment(cs.0, 0, &mut com) };
+    assert_eq!(s, PNJ2K_OK);
+    // SAFETY: the comment's bytes live as long as the codestream.
+    let text = unsafe { std::slice::from_raw_parts(com.data, com.len) };
+    assert_eq!(text, b"made by the C API");
+    // SAFETY: the buffer an encode filled, freed once; freeing again does
+    // nothing.
+    unsafe {
+        pnj2k_buffer_free(&mut buf);
+        assert!(buf.data.is_null() && buf.release.is_none());
+        pnj2k_buffer_free(&mut buf);
+        pnj2k_buffer_free(null_mut());
+    }
+}
+
+#[test]
+fn encode_params_reach_the_encoder() {
+    let (w, h) = (32u32, 32u32);
+    let px = gradient(w, h, true);
+    let enc = Enc::new();
+    let dec = Dec::new();
+    // Bottom-up rows, data content, resized to 16x8, with packet lengths.
+    let mut p = encode_params();
+    p.flags = PNJ2K_ENCODE_FLIP_ROWS | PNJ2K_ENCODE_PACKET_LENGTHS | PNJ2K_ENCODE_FILL_TRANSPARENT;
+    p.content = pnj2k_content::PNJ2K_CONTENT_DATA as u32;
+    p.weighting = pnj2k_weighting::PNJ2K_WEIGHTING_DISTANCE as u32;
+    p.pixels_per_degree = 30.0;
+    p.resize_width = 16;
+    p.resize_height = 8;
+    p.rate = 0.5;
+    p.quality_cap = 2.0;
+    let mut buf = buffer();
+    // SAFETY: valid arguments.
+    let s = unsafe { pnj2k_encode(enc.0, &source(&px, w, h, 4), &p, &mut buf) };
+    assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+    let bytes = contents(&buf);
+    // SAFETY: freed once.
+    unsafe { pnj2k_buffer_free(&mut buf) };
+    let cs = Cs::parse(&dec, &bytes);
+    let mut i = info();
+    // SAFETY: valid codestream and info.
+    assert_eq!(unsafe { pnj2k_codestream_info(cs.0, &mut i) }, PNJ2K_OK);
+    assert_eq!((i.width, i.height, i.components), (16, 8, 4));
+    assert!(!i.colour_transform);
+    assert!(bytes.windows(2).any(|m| m == [0xFF, 0x58]), "PLT");
+}
+
+#[test]
+fn bad_encode_arguments_are_refused() {
+    let px = gradient(8, 8, false);
+    let enc = Enc::new();
+    let src = source(&px, 8, 8, 3);
+    let mut buf = buffer();
+    let call = |src: &pnj2k_source, p: *const pnj2k_encode_params, buf: &mut pnj2k_buffer| {
+        // SAFETY: valid pointers or NULL.
+        unsafe { pnj2k_encode(enc.0, src, p, buf) }
+    };
+    // SAFETY: NULL pointers are what is checked.
+    unsafe {
+        assert_eq!(
+            pnj2k_encode(null_mut(), &src, null(), &mut buf),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_encode(enc.0, null(), null(), &mut buf),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_encode(enc.0, &src, null(), null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+    }
+    assert!(!enc.error().is_empty());
+    let bad = |f: &dyn Fn(&mut pnj2k_encode_params)| {
+        let mut p = encode_params();
+        f(&mut p);
+        p
+    };
+    for (what, p) in [
+        ("struct_size", bad(&|p| p.struct_size = 3)),
+        ("flags", bad(&|p| p.flags = 1 << 20)),
+        ("content", bad(&|p| p.content = 9)),
+        ("weighting", bad(&|p| p.weighting = 9)),
+        ("distance", bad(&|p| p.weighting = 3)),
+        ("resize", bad(&|p| p.resize_width = 4)),
+        ("rate", bad(&|p| p.rate = -1.0)),
+        ("cap", bad(&|p| p.quality_cap = f32::NAN)),
+    ] {
+        assert_eq!(call(&src, &p, &mut buf), PNJ2K_INVALID_ARGUMENT, "{what}");
+    }
+    // A buffer too short for the image, no channels, too many, no pixels.
+    let short = pnj2k_source { size: 10, ..src };
+    assert_eq!(call(&short, null(), &mut buf), PNJ2K_INVALID_REQUEST);
+    let none = pnj2k_source { channels: 0, ..src };
+    assert_eq!(call(&none, null(), &mut buf), PNJ2K_INVALID_REQUEST);
+    let many = pnj2k_source {
+        channels: 300,
+        ..src
+    };
+    assert_eq!(call(&many, null(), &mut buf), PNJ2K_INVALID_ARGUMENT);
+    let null_pixels = pnj2k_source {
+        pixels: null(),
+        ..src
+    };
+    assert_eq!(call(&null_pixels, null(), &mut buf), PNJ2K_INVALID_ARGUMENT);
+    let narrow = pnj2k_source { stride: 5, ..src };
+    assert_eq!(call(&narrow, null(), &mut buf), PNJ2K_INVALID_REQUEST);
+    assert!(buf.data.is_null());
+    // SAFETY: NULL gives an empty, static message.
+    let empty = unsafe { CStr::from_ptr(pnj2k_encoder_last_error(null())) };
+    assert_eq!(empty.to_bytes(), b"");
+}
+
+#[test]
+fn encodes_take_memory_from_the_allocator_and_give_it_back() {
+    let px = gradient(16, 16, false);
+    let c = Counting::default();
+    let a = allocator(&c);
+    // SAFETY: a valid allocator that outlives the encoder.
+    let enc = Enc(unsafe { pnj2k_encoder_new(&a) });
+    let mut buf = buffer();
+    // SAFETY: valid arguments.
+    let s = unsafe { pnj2k_encode(enc.0, &source(&px, 16, 16, 3), null(), &mut buf) };
+    assert_eq!(s, PNJ2K_OK);
+    assert_eq!(c.allocs.load(Ordering::Relaxed), 1);
+    // SAFETY: freed once.
+    unsafe { pnj2k_buffer_free(&mut buf) };
+    assert_eq!(c.frees.load(Ordering::Relaxed), 1);
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
+    let refusing = Counting {
+        refuse: true,
+        ..Counting::default()
+    };
+    let a = allocator(&refusing);
+    // SAFETY: as above.
+    let enc = Enc(unsafe { pnj2k_encoder_new(&a) });
+    // SAFETY: valid arguments.
+    let s = unsafe { pnj2k_encode(enc.0, &source(&px, 16, 16, 3), null(), &mut buf) };
+    assert_eq!(s, PNJ2K_OUT_OF_MEMORY);
+    assert!(enc.error().contains("NULL"));
+    // A malformed allocator makes no encoder.
+    let half = pnj2k_allocator {
+        deallocate: None,
+        ..allocator(&c)
+    };
+    // SAFETY: the allocator is checked and refused.
+    assert!(unsafe { pnj2k_encoder_new(&half) }.is_null());
+}
+
+#[test]
+fn encoder_panics_are_caught_at_the_boundary() {
+    let px = gradient(8, 8, false);
+    let enc = Enc::new();
+    let mut buf = buffer();
+    hook::arm();
+    // SAFETY: valid arguments; the hook panics inside the guard.
+    let s = unsafe { pnj2k_encode(enc.0, &source(&px, 8, 8, 3), null(), &mut buf) };
+    assert_eq!(s, PNJ2K_INTERNAL);
+    assert!(enc.error().contains("the test hook"));
+    // The encoder works again.
+    // SAFETY: valid arguments.
+    let s = unsafe { pnj2k_encode(enc.0, &source(&px, 8, 8, 3), null(), &mut buf) };
+    assert_eq!(s, PNJ2K_OK);
+    let kept = buf;
+    hook::arm();
+    // SAFETY: the hook's panic is caught; the buffer is left alone.
+    unsafe { pnj2k_buffer_free(&mut buf) };
+    assert_eq!(buf.data, kept.data);
+    // SAFETY: freed once.
+    unsafe { pnj2k_buffer_free(&mut buf) };
+    hook::arm();
+    // SAFETY: the hook panics inside the guard; no encoder is made.
+    assert!(unsafe { pnj2k_encoder_new(null()) }.is_null());
+}
+
+#[test]
+fn resizes_into_the_callers_buffer() {
+    // Black and white columns shrink to the grey of half the light.
+    let px: Vec<u8> = (0..4 * 2)
+        .flat_map(|i| if i % 2 == 0 { [0u8; 3] } else { [255u8; 3] })
+        .collect();
+    let enc = Enc::new();
+    let mut out = [0u8; 2 * 3 + 2];
+    let mut img = image(&mut out);
+    img.stride = 8;
+    // SAFETY: valid encoder, source and image.
+    let s = unsafe { pnj2k_resize(enc.0, &source(&px, 4, 2, 3), 2, 1, 0, &mut img) };
+    assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+    assert_eq!((img.width, img.height, img.stride), (2, 1, 8));
+    assert_eq!(img.format, pnj2k_pixel_format::PNJ2K_FORMAT_RGB8 as u32);
+    assert!(
+        out[..6].iter().all(|&v| (186..=190).contains(&v)),
+        "{out:?}"
+    );
+    // Data averages as it is.
+    let mut img = image(&mut out);
+    // SAFETY: as above.
+    let s = unsafe { pnj2k_resize(enc.0, &source(&px, 4, 2, 3), 2, 1, 1, &mut img) };
+    assert_eq!(s, PNJ2K_OK);
+    assert!(out[..6].iter().all(|&v| v == 128 || v == 127), "{out:?}");
+    // A buffer too small, a stride too short, NULL pixels, an unknown
+    // content, a size of nothing.
+    let mut small = [0u8; 4];
+    let mut img = image(&mut small);
+    // SAFETY: the sizes are checked and refused.
+    unsafe {
+        assert_eq!(
+            pnj2k_resize(enc.0, &source(&px, 4, 2, 3), 2, 1, 0, &mut img),
+            PNJ2K_BUFFER_TOO_SMALL
+        );
+        let mut img = image(&mut out);
+        img.stride = 3;
+        assert_eq!(
+            pnj2k_resize(enc.0, &source(&px, 4, 2, 3), 2, 1, 0, &mut img),
+            PNJ2K_BUFFER_TOO_SMALL
+        );
+        let mut img = owned_image();
+        assert_eq!(
+            pnj2k_resize(enc.0, &source(&px, 4, 2, 3), 2, 1, 0, &mut img),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_resize(enc.0, &source(&px, 4, 2, 3), 2, 1, 7, &mut img),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_resize(enc.0, &source(&px, 4, 2, 3), 0, 1, 0, &mut img),
+            PNJ2K_INVALID_REQUEST
+        );
+        assert_eq!(
+            pnj2k_resize(null_mut(), &source(&px, 4, 2, 3), 2, 1, 0, &mut img),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        hook::arm();
+        assert_eq!(
+            pnj2k_resize(enc.0, &source(&px, 4, 2, 3), 2, 1, 0, &mut img),
+            PNJ2K_INTERNAL
+        );
+    }
+}

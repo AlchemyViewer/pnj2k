@@ -1,10 +1,10 @@
 # The C API
 
-`pnj2k-capi` gives C and C++ programs the decoder: probing, parsing,
+`pnj2k-capi` gives C and C++ programs the decoder (probing, parsing,
 decoding into a buffer of the caller's or into planes, warnings, reach and
-cancellation. The encoder's functions will follow it. `include/pnj2k.h`
-holds every declaration and documents each; this page says how they fit
-together.
+cancellation) and the encoder, which writes Second Life's upload profile.
+`include/pnj2k.h` holds every declaration and documents each; this page
+says how they fit together.
 
 ## Building and linking
 
@@ -80,9 +80,10 @@ a field at the end of a struct does not.
 | Object | Rule |
 |---|---|
 | `pnj2k_decoder` | One thread at a time. A program makes one for each thread that decodes; it keeps its working memory between decodes. |
+| `pnj2k_encoder` | One thread at a time, as a decoder. |
 | `pnj2k_codestream` | Any number of threads may decode from, probe, or ask the reach of one codestream at once. `pnj2k_codestream_extend` needs it alone. |
 | `pnj2k_cancel` | Any thread may raise or reset a token while decodes that were given it run. |
-| `pnj2k_planes`, `pnj2k_image` | Plain memory: the program's to share. |
+| `pnj2k_planes`, `pnj2k_image`, `pnj2k_buffer` | Plain memory: the program's to share. |
 
 ## Decoding into a buffer
 
@@ -296,6 +297,59 @@ pnj2k_cancel_free(token);
 A decode checks between code-blocks and between transform levels. A token
 outlives the decodes given it.
 
+## Encoding
+
+`pnj2k_encode` writes an image of interleaved 8-bit channels (1 to 16) as a
+codestream in Second Life's upload profile: one tile, LRCP, 64x64
+code-blocks, 5 decomposition levels at every size, and quality layers of
+600 and 2000 bytes, then four times larger up to an eighth of the raw
+image. The bytes come from the encoder's allocator and carry their release
+function, so freeing them needs no encoder:
+
+```c
+pnj2k_encoder *enc = pnj2k_encoder_new(NULL);
+pnj2k_source src = { sizeof src };
+src.pixels = rgba;
+src.size = width * height * 4;
+src.width = width;
+src.height = height;
+src.channels = 4;
+
+pnj2k_encode_params params = { sizeof params };
+params.comment = "uploaded";
+params.flags = PNJ2K_ENCODE_FLIP_ROWS;         /* rows bottom to top */
+params.content = PNJ2K_CONTENT_COLOUR;
+
+pnj2k_buffer out = { sizeof out };
+if (pnj2k_encode(enc, &src, &params, &out) == PNJ2K_OK) {
+    /* out.data, out.len */
+    pnj2k_buffer_free(&out);
+} else {
+    fprintf(stderr, "%s
+", pnj2k_encoder_last_error(enc));
+}
+pnj2k_encoder_free(enc);
+```
+
+All zeros but `struct_size` in `pnj2k_encode_params`, or NULL, are the
+defaults: lossy colour, the library's error weighting, no comment.
+
+| Field | Does |
+|---|---|
+| `flags` | `PNJ2K_ENCODE_REVERSIBLE` (lossless: the 5/3 wavelet, the reversible colour transform and an unbounded last layer), `PNJ2K_ENCODE_FLIP_ROWS`, `PNJ2K_ENCODE_PACKET_LENGTHS` (PLT), `PNJ2K_ENCODE_FILL_TRANSPARENT` (fill the colour under alpha 0 from its neighbours), `PNJ2K_ENCODE_NO_QUALITY_CAP` |
+| `content` | `PNJ2K_CONTENT_COLOUR`; `PNJ2K_CONTENT_DATA` for packed maps (no colour transform, equal weights); `PNJ2K_CONTENT_NORMAL` for normal maps (renormalised when resized; lossless with whichever colour transform gives less) |
+| `weighting` | `PNJ2K_WEIGHTING_DEFAULT`, `_OFF`, `_CHROMA`, or `_DISTANCE` with `pixels_per_degree` |
+| `resize_width`, `resize_height` | resize first: colour in linear light, normals renormalised |
+| `rate` | the last lossy layer as a fraction of the raw image; 0 for an eighth |
+| `quality_cap` | the mean squared error per sample past which no passes are added; 0 for the default |
+
+An RGBA image whose alpha is 255 everywhere is coded as three components;
+the layers' sizes stay those of the image handed in.
+
+`pnj2k_resize` resizes as an encode would, into a buffer of the caller's,
+for programs that keep the resized image: colour in linear light, normal
+maps renormalised, data as it is.
+
 ## Statuses
 
 | Status | Meaning |
@@ -306,7 +360,7 @@ outlives the decodes given it.
 | `PNJ2K_INVALID_DATA` | a header holds a value the standard does not allow |
 | `PNJ2K_UNSUPPORTED` | outside Part 1, or outside what pnj2k decodes |
 | `PNJ2K_LIMIT_EXCEEDED` | the image is larger than the limits allow |
-| `PNJ2K_INVALID_REQUEST` | components, levels or a format the codestream cannot give |
+| `PNJ2K_INVALID_REQUEST` | components, levels or a format the codestream cannot give; an image the encoder cannot take |
 | `PNJ2K_DATA_MISMATCH` | not the data the codestream was parsed from |
 | `PNJ2K_STRICT` | strict mode met something lenient mode works around |
 | `PNJ2K_CANCELLED` | the token was raised |

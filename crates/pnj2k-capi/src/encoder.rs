@@ -1,0 +1,381 @@
+//! Encoders: images to codestreams in Second Life's upload profile.
+
+use std::ffi::{CStr, CString, c_char};
+use std::ptr;
+
+use pnj2k::{Content, EncodeParams, Encoder, ImageRef, Weighting};
+
+use crate::ffi::{Allocator, Fail, arg, bytes, catch, read_in, write_out};
+use crate::types::*;
+
+/// An encoder: the working memory encodes reuse, the allocator for the
+/// bytes it hands out, and the last call's failure.
+///
+/// A program makes one for each thread that encodes. It is used by one
+/// thread at a time.
+#[derive(Debug)]
+pub struct pnj2k_encoder {
+    encoder: Encoder,
+    alloc: Allocator,
+    error: CString,
+}
+
+/// Makes an encoder. `alloc`, which may be NULL for the system allocator,
+/// provides the memory of the codestreams it hands to the caller. The
+/// encoder keeps a copy of it.
+///
+/// Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
+/// function NULL).
+///
+/// # Safety
+///
+/// `alloc` is NULL or points to a `pnj2k_allocator` whose functions follow
+/// its contract for as long as the encoder and what it allocated live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_encoder_new(alloc: *const pnj2k_allocator) -> *mut pnj2k_encoder {
+    // SAFETY: as this function's contract.
+    let made = catch(|| unsafe { Allocator::from_caller(alloc) }.ok());
+    match made {
+        Ok(Some(alloc)) => Box::into_raw(Box::new(pnj2k_encoder {
+            encoder: Encoder::new(EncodeParams::second_life()),
+            alloc,
+            error: CString::default(),
+        })),
+        _ => ptr::null_mut(),
+    }
+}
+
+/// Frees an encoder. Codestreams it made stay valid. NULL is ignored.
+///
+/// # Safety
+///
+/// `enc` is NULL or an encoder from `pnj2k_encoder_new`, not used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_encoder_free(enc: *mut pnj2k_encoder) {
+    if !enc.is_null() {
+        // SAFETY: as this function's contract, `enc` came from
+        // `Box::into_raw` and is freed once.
+        let _ = catch(|| drop(unsafe { Box::from_raw(enc) }));
+    }
+}
+
+/// The message of the last call on `enc` that failed, or an empty string
+/// where it succeeded; valid until the next call that takes the encoder.
+/// An empty string for NULL.
+///
+/// # Safety
+///
+/// `enc` is NULL or an encoder from `pnj2k_encoder_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_encoder_last_error(enc: *const pnj2k_encoder) -> *const c_char {
+    // SAFETY: as this function's contract.
+    match unsafe { enc.as_ref() } {
+        Some(e) => e.error.as_ptr(),
+        None => c"".as_ptr(),
+    }
+}
+
+/// The parameters `params` describes, or the defaults where it is NULL.
+///
+/// # Safety
+///
+/// As `read_in`; `params->comment` is NULL or a NUL-terminated string.
+unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodeParams, Fail> {
+    let mut e = EncodeParams::second_life();
+    if params.is_null() {
+        return Ok(e);
+    }
+    // SAFETY: as this function's contract.
+    let p = unsafe { read_in(params) }?;
+    let known = PNJ2K_ENCODE_REVERSIBLE
+        | PNJ2K_ENCODE_FLIP_ROWS
+        | PNJ2K_ENCODE_PACKET_LENGTHS
+        | PNJ2K_ENCODE_FILL_TRANSPARENT
+        | PNJ2K_ENCODE_NO_QUALITY_CAP;
+    if p.flags & !known != 0 {
+        return Err(arg(format!("unknown flags {:#x}", p.flags & !known)));
+    }
+    let has = |f: u32| p.flags & f != 0;
+    e = e
+        .reversible(has(PNJ2K_ENCODE_REVERSIBLE))
+        .flip_rows(has(PNJ2K_ENCODE_FLIP_ROWS))
+        .packet_lengths(has(PNJ2K_ENCODE_PACKET_LENGTHS))
+        .fill_transparent(has(PNJ2K_ENCODE_FILL_TRANSPARENT));
+    e = e.content(match p.content {
+        0 => Content::Colour,
+        1 => Content::Data,
+        2 => Content::Normal,
+        c => return Err(arg(format!("content {c} is not a pnj2k_content"))),
+    });
+    e = match p.weighting {
+        0 => e,
+        1 => e.weighting(Weighting::Off),
+        2 => e.weighting(Weighting::Chroma),
+        3 if p.pixels_per_degree.is_finite() && p.pixels_per_degree > 0.0 => {
+            e.weighting(Weighting::Distance(p.pixels_per_degree))
+        }
+        3 => {
+            return Err(arg(
+                "PNJ2K_WEIGHTING_DISTANCE needs pixels_per_degree above 0",
+            ));
+        }
+        w => return Err(arg(format!("weighting {w} is not a pnj2k_weighting"))),
+    };
+    match (p.resize_width, p.resize_height) {
+        (0, 0) => {}
+        (0, _) | (_, 0) => return Err(arg("resize_width and resize_height are both 0 or neither")),
+        (w, h) => e = e.resize(w, h),
+    }
+    if p.rate != 0.0 {
+        if !(p.rate.is_finite() && p.rate > 0.0) {
+            return Err(arg("rate is not a positive fraction"));
+        }
+        e = e.rate(f64::from(p.rate));
+    }
+    if has(PNJ2K_ENCODE_NO_QUALITY_CAP) {
+        e = e.quality_cap(None);
+    } else if p.quality_cap != 0.0 {
+        if !(p.quality_cap.is_finite() && p.quality_cap > 0.0) {
+            return Err(arg("quality_cap is not a positive mean squared error"));
+        }
+        e = e.quality_cap(Some(f64::from(p.quality_cap)));
+    }
+    if !p.comment.is_null() {
+        // SAFETY: as this function's contract.
+        let text = unsafe { CStr::from_ptr(p.comment) };
+        e = e.comment_bytes(text.to_bytes());
+    }
+    Ok(e)
+}
+
+/// Encodes the image `image` describes with `params` (NULL for the
+/// defaults) and gives the codestream in `out`, in memory from the
+/// encoder's allocator that `pnj2k_buffer_free` frees.
+///
+/// # Safety
+///
+/// `enc` is NULL or an encoder from `pnj2k_encoder_new` that no other
+/// thread is using; `image` is NULL or points to a `pnj2k_source` whose
+/// `struct_size` is set and whose `pixels` are `size` readable bytes;
+/// `params` is NULL or points to a `pnj2k_encode_params` whose
+/// `struct_size` is set and whose `comment` is NULL or NUL-terminated; `out`
+/// is NULL or points to a `pnj2k_buffer` whose `struct_size` is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_encode(
+    enc: *mut pnj2k_encoder,
+    image: *const pnj2k_source,
+    params: *const pnj2k_encode_params,
+    out: *mut pnj2k_buffer,
+) -> pnj2k_status {
+    // SAFETY: as this function's contract.
+    unsafe {
+        with_encoder(enc, |e| {
+            let src = read_in(image)?;
+            let params = encode_params(params)?;
+            let pixels = bytes(src.pixels, src.size)?;
+            let img = image_ref(&src, pixels)?;
+            encode_into(e, &img, params, out)
+        })
+    }
+}
+
+/// The image a `pnj2k_source` describes, its pixels `pixels`.
+fn image_ref<'a>(src: &pnj2k_source, pixels: &'a [u8]) -> Result<ImageRef<'a>, Fail> {
+    let channels = u8::try_from(src.channels)
+        .map_err(|_| arg(format!("{} channels is more than 16", src.channels)))?;
+    let row = src.width as usize * usize::from(channels);
+    let stride = if src.stride == 0 { row } else { src.stride };
+    Ok(ImageRef::new(
+        pixels, src.width, src.height, stride, channels,
+    ))
+}
+
+/// Runs an entry point on an encoder: clears the last failure, and keeps
+/// the failure's message, or the panic's, resetting the encoder after one.
+///
+/// # Safety
+///
+/// `enc` is NULL or an encoder from `pnj2k_encoder_new` that no other
+/// thread is using.
+unsafe fn with_encoder(
+    enc: *mut pnj2k_encoder,
+    f: impl FnOnce(&mut pnj2k_encoder) -> Result<(), Fail>,
+) -> pnj2k_status {
+    // SAFETY: as this function's contract.
+    let Some(e) = (unsafe { enc.as_mut() }) else {
+        return pnj2k_status::PNJ2K_INVALID_ARGUMENT;
+    };
+    e.error = CString::default();
+    let fail = match catch(|| f(e)) {
+        Ok(Ok(())) => return pnj2k_status::PNJ2K_OK,
+        Ok(Err(fail)) => fail,
+        Err(message) => {
+            e.encoder = Encoder::new(EncodeParams::second_life());
+            Fail::Panic(message)
+        }
+    };
+    e.error = CString::new(fail.message()).unwrap_or_default();
+    fail.status()
+}
+
+/// Encodes `img` with `params` into memory from the encoder's allocator,
+/// described in `out`.
+///
+/// # Safety
+///
+/// `out` is NULL or points to a `pnj2k_buffer` whose `struct_size` is set.
+unsafe fn encode_into(
+    e: &mut pnj2k_encoder,
+    img: &ImageRef<'_>,
+    params: EncodeParams,
+    out: *mut pnj2k_buffer,
+) -> Result<(), Fail> {
+    {
+        e.encoder.set_params(params);
+        let bytes = e.encoder.encode(img)?;
+        let data = e.alloc.alloc(bytes.len().max(1))?;
+        // SAFETY: `data` holds at least `bytes.len()` writable bytes, from
+        // the allocator, and does not overlap `bytes`.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+        let (release, release_user) = e.alloc.release();
+        let buf = pnj2k_buffer {
+            struct_size: size_of::<pnj2k_buffer>(),
+            data,
+            len: bytes.len(),
+            capacity: bytes.len().max(1),
+            release,
+            release_user,
+        };
+        // SAFETY: as this function's contract.
+        if let Err(fail) = unsafe { write_out(out, &buf) } {
+            // SAFETY: `data` came from this allocator for that many bytes
+            // and nothing else holds it.
+            unsafe { e.alloc.free(data, buf.capacity) };
+            return Err(fail);
+        }
+        Ok(())
+    }
+}
+
+/// Resizes the image `image` describes to `width` by `height` into the
+/// caller's buffer in `out` (`pixels`, `size` and, unless rows are packed,
+/// `stride`), as an encode asked to resize does: colour averaged in linear
+/// light, normal maps' vectors renormalised, data averaged as it is, by
+/// `content`, a `pnj2k_content`. Sets `out`'s width, height and stride, and
+/// its format for one to four channels (0 for more). `enc` keeps the
+/// failure's message.
+///
+/// # Safety
+///
+/// `enc` is NULL or an encoder from `pnj2k_encoder_new` that no other
+/// thread is using; `image` is NULL or points to a `pnj2k_source` whose
+/// `struct_size` is set and whose `pixels` are `size` readable bytes; `out`
+/// is NULL or points to a `pnj2k_image` whose `struct_size` is set and whose
+/// `pixels` are `size` writable bytes that nothing else uses during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_resize(
+    enc: *mut pnj2k_encoder,
+    image: *const pnj2k_source,
+    width: u32,
+    height: u32,
+    content: u32,
+    out: *mut pnj2k_image,
+) -> pnj2k_status {
+    // SAFETY: as this function's contract.
+    unsafe {
+        with_encoder(enc, |_| {
+            let src = read_in(image)?;
+            let pixels = bytes(src.pixels, src.size)?;
+            let img = image_ref(&src, pixels)?;
+            let content = match content {
+                0 => Content::Colour,
+                1 => Content::Data,
+                2 => Content::Normal,
+                c => return Err(arg(format!("content {c} is not a pnj2k_content"))),
+            };
+            let mut dst = read_in(out)?;
+            if dst.pixels.is_null() {
+                return Err(arg("the output pixels are NULL"));
+            }
+            let resized = pnj2k::resize(&img, width, height, content)?;
+            let row = width as usize * src.channels as usize;
+            let stride = if dst.stride == 0 { row } else { dst.stride };
+            if stride < row {
+                return Err(Fail::TooSmall(format!(
+                    "a stride of {stride} for rows of {row} bytes"
+                )));
+            }
+            let need = stride * (height as usize - 1) + row;
+            if dst.size < need {
+                return Err(Fail::TooSmall(format!(
+                    "{} bytes for an image of {need}",
+                    dst.size
+                )));
+            }
+            let (s0, d0) = (src.pixels as usize, dst.pixels as usize);
+            if s0 < d0 + need && d0 < s0 + src.size {
+                return Err(arg("the output overlaps the source"));
+            }
+            for y in 0..height as usize {
+                // SAFETY: `dst.pixels` holds `need` writable bytes, checked
+                // above, which row `y` lies inside; `resized` holds packed
+                // rows of `row` bytes; the two do not overlap.
+                ptr::copy_nonoverlapping(
+                    resized.as_ptr().add(y * row),
+                    dst.pixels.add(y * stride),
+                    row,
+                );
+            }
+            dst.width = width;
+            dst.height = height;
+            dst.stride = stride;
+            dst.format = match src.channels {
+                1 => pnj2k_pixel_format::PNJ2K_FORMAT_GRAY8 as u32,
+                2 => pnj2k_pixel_format::PNJ2K_FORMAT_GRAY_ALPHA8 as u32,
+                3 => pnj2k_pixel_format::PNJ2K_FORMAT_RGB8 as u32,
+                4 => pnj2k_pixel_format::PNJ2K_FORMAT_RGBA8 as u32,
+                _ => 0,
+            };
+            write_out(out, &dst)
+        })
+    }
+}
+
+/// Frees the bytes an encode gave, through the function in
+/// `buffer->release`, and clears `data`, `len`, `capacity` and `release`.
+/// NULL is ignored.
+///
+/// # Safety
+///
+/// `buffer` is NULL or points to a `pnj2k_buffer` an encode filled in, its
+/// bytes not used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_buffer_free(buffer: *mut pnj2k_buffer) {
+    let _ = catch(|| {
+        // SAFETY: as this function's contract.
+        let Ok(mut buf) = (unsafe { read_in(buffer) }) else {
+            return;
+        };
+        if let Some(release) = buf.release
+            && !buf.data.is_null()
+        {
+            // SAFETY: an encode set `release` to the allocator that gave
+            // `data` for `capacity` bytes at `PNJ2K_ALIGNMENT`.
+            unsafe {
+                release(
+                    buf.release_user,
+                    buf.data.cast(),
+                    buf.capacity,
+                    PNJ2K_ALIGNMENT,
+                )
+            };
+        }
+        buf.data = ptr::null_mut();
+        buf.len = 0;
+        buf.capacity = 0;
+        buf.release = None;
+        buf.release_user = ptr::null_mut();
+        // SAFETY: as this function's contract.
+        let _ = unsafe { write_out(buffer, &buf) };
+    });
+}

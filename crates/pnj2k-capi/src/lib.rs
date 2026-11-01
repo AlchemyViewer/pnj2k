@@ -11,8 +11,8 @@
 //!   the caller sets to `sizeof` the struct, so that later fields extend it
 //!   without breaking programs built against an earlier header.
 //! - Every function that can fail returns a `pnj2k_status`; those that
-//!   take a decoder also keep a message there,
-//!   `pnj2k_decoder_last_error`.
+//!   take a decoder or an encoder also keep a message there,
+//!   `pnj2k_decoder_last_error` and `pnj2k_encoder_last_error`.
 //! - No panic crosses the boundary: each entry point catches one and
 //!   returns `PNJ2K_INTERNAL`.
 //! - Every pointer is checked for NULL and every size against what it
@@ -24,11 +24,13 @@
 
 mod codestream;
 mod decoder;
+mod encoder;
 mod ffi;
 mod types;
 
 pub use codestream::*;
 pub use decoder::*;
+pub use encoder::*;
 pub use types::*;
 
 #[cfg(test)]

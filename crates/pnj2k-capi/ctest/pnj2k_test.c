@@ -2,8 +2,9 @@
 
 /*
  * Calls every function in pnj2k.h, as a C program linked to the library
- * does, and decodes the documentation's sample: an 8x8 greyscale
- * codestream whose packets are empty, so that it decodes to mid-grey.
+ * does: decodes the documentation's sample, an 8x8 greyscale codestream
+ * whose packets are empty, so that it decodes to mid-grey, and encodes an
+ * image and decodes it back.
  *
  * `cargo xtask c-test` builds it against the static library and runs it
  * with the sample's path. It exits 0 when every check passes.
@@ -329,6 +330,96 @@ static void test_cancel(const unsigned char *data, size_t len) {
     pnj2k_decoder_free(dec);
 }
 
+/* Encodes a gradient losslessly through a counting allocator, decodes it
+ * back exactly, and refuses bad arguments. */
+static void test_encode(void) {
+    enum { W = 24, H = 16 };
+    unsigned char rgb[W * H * 3];
+    unsigned char back[W * H * 3];
+    struct counts counts = { 0, 0, 0 };
+    pnj2k_allocator alloc;
+    pnj2k_encoder *enc;
+    pnj2k_decoder *dec;
+    pnj2k_source src;
+    pnj2k_encode_params params;
+    pnj2k_buffer out;
+    pnj2k_image image;
+    int x, y;
+
+    for (y = 0; y < H; ++y) {
+        for (x = 0; x < W; ++x) {
+            unsigned char *p = rgb + (y * W + x) * 3;
+            p[0] = (unsigned char)(x * 10);
+            p[1] = (unsigned char)(y * 15);
+            p[2] = (unsigned char)(x + y);
+        }
+    }
+    memset(&alloc, 0, sizeof alloc);
+    alloc.struct_size = sizeof alloc;
+    alloc.allocate = count_alloc;
+    alloc.deallocate = count_free;
+    alloc.user = &counts;
+    enc = pnj2k_encoder_new(&alloc);
+    dec = pnj2k_decoder_new(NULL);
+    CHECK(enc != NULL && dec != NULL);
+
+    memset(&src, 0, sizeof src);
+    src.struct_size = sizeof src;
+    src.pixels = rgb;
+    src.size = sizeof rgb;
+    src.width = W;
+    src.height = H;
+    src.channels = 3;
+    memset(&params, 0, sizeof params);
+    params.struct_size = sizeof params;
+    params.flags = PNJ2K_ENCODE_REVERSIBLE;
+    params.content = PNJ2K_CONTENT_COLOUR;
+    params.weighting = PNJ2K_WEIGHTING_DEFAULT;
+    params.comment = "from C";
+    memset(&out, 0, sizeof out);
+    out.struct_size = sizeof out;
+
+    if (pnj2k_encode(enc, &src, &params, &out) != PNJ2K_OK) {
+        fprintf(stderr, "pnj2k_encode: %s\n", pnj2k_encoder_last_error(enc));
+        failures++;
+    } else {
+        CHECK(out.data != NULL && out.len > 0 && counts.allocs == 1);
+        CHECK(pnj2k_encoder_last_error(enc)[0] == '\0');
+        memset(&image, 0, sizeof image);
+        image.struct_size = sizeof image;
+        image.pixels = back;
+        image.size = sizeof back;
+        CHECK_STATUS(dec, pnj2k_decode(dec, out.data, out.len, NULL, &image), PNJ2K_OK);
+        CHECK(image.width == W && image.height == H);
+        CHECK(memcmp(back, rgb, sizeof rgb) == 0);
+    }
+    pnj2k_buffer_free(&out);
+    CHECK(out.data == NULL && counts.frees == 1 && counts.live == 0);
+    pnj2k_buffer_free(NULL);
+
+    /* No pixels, an unknown flag, no encoder. */
+    src.pixels = NULL;
+    CHECK(pnj2k_encode(enc, &src, NULL, &out) == PNJ2K_INVALID_ARGUMENT);
+    CHECK(pnj2k_encoder_last_error(enc)[0] != '\0');
+    src.pixels = rgb;
+    params.flags = 1u << 30;
+    CHECK(pnj2k_encode(enc, &src, &params, &out) == PNJ2K_INVALID_ARGUMENT);
+    CHECK(pnj2k_encode(NULL, &src, NULL, &out) == PNJ2K_INVALID_ARGUMENT);
+    CHECK(pnj2k_encoder_last_error(NULL)[0] == '\0');
+
+    /* Half the size, in linear light. */
+    memset(&image, 0, sizeof image);
+    image.struct_size = sizeof image;
+    image.pixels = back;
+    image.size = sizeof back;
+    CHECK(pnj2k_resize(enc, &src, W / 2, H / 2, PNJ2K_CONTENT_COLOUR, &image) == PNJ2K_OK);
+    CHECK(image.width == W / 2 && image.height == H / 2 && image.format == PNJ2K_FORMAT_RGB8);
+
+    pnj2k_encoder_free(enc);
+    pnj2k_encoder_free(NULL);
+    pnj2k_decoder_free(dec);
+}
+
 int main(int argc, char **argv) {
     size_t len = 0;
     unsigned char *data;
@@ -349,6 +440,7 @@ int main(int argc, char **argv) {
     test_codestream(data, len);
     test_planes(data, len);
     test_cancel(data, len);
+    test_encode();
 
     free(data);
     if (failures) {

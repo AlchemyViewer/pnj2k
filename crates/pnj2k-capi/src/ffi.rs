@@ -112,6 +112,9 @@ versioned!(
     pnj2k_plane,
     pnj2k_comment,
     pnj2k_component,
+    pnj2k_encode_params,
+    pnj2k_source,
+    pnj2k_buffer,
 );
 
 // SAFETY: two nullable function pointers, a raw pointer and an integer.
@@ -122,6 +125,12 @@ unsafe impl Plain for pnj2k_parse_params {}
 unsafe impl Plain for pnj2k_decode_params {}
 // SAFETY: raw pointers, integers and a nullable function pointer.
 unsafe impl Plain for pnj2k_image {}
+// SAFETY: a raw pointer, integers and floats.
+unsafe impl Plain for pnj2k_encode_params {}
+// SAFETY: a raw pointer and integers.
+unsafe impl Plain for pnj2k_source {}
+// SAFETY: raw pointers, integers and a nullable function pointer.
+unsafe impl Plain for pnj2k_buffer {}
 
 /// The caller's `struct_size` for the struct at `ptr`, checked.
 ///

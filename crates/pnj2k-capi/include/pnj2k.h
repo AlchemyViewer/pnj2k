@@ -50,6 +50,36 @@
 #define PNJ2K_REACH_LEVELS 33
 
 /**
+ * `pnj2k_encode_params.flags`: lossless, with the 5/3 wavelet and the
+ * reversible colour transform, and an unbounded last layer.
+ */
+#define PNJ2K_ENCODE_REVERSIBLE 1
+
+/**
+ * `pnj2k_encode_params.flags`: the image's rows run bottom to top, as
+ * OpenGL's do. The same value as `PNJ2K_FLIP_ROWS`.
+ */
+#define PNJ2K_ENCODE_FLIP_ROWS 2
+
+/**
+ * `pnj2k_encode_params.flags`: every packet's length in the tile-part
+ * header (PLT).
+ */
+#define PNJ2K_ENCODE_PACKET_LENGTHS 4
+
+/**
+ * `pnj2k_encode_params.flags`: the colour of fully transparent pixels
+ * filled smoothly from their neighbours before coding.
+ */
+#define PNJ2K_ENCODE_FILL_TRANSPARENT 8
+
+/**
+ * `pnj2k_encode_params.flags`: no quality cap; every layer filled to its
+ * size.
+ */
+#define PNJ2K_ENCODE_NO_QUALITY_CAP 16
+
+/**
  * What a call did.
  */
 typedef enum pnj2k_status {
@@ -311,6 +341,51 @@ typedef enum pnj2k_warning_kind {
 } pnj2k_warning_kind;
 
 /**
+ * What a texture holds, for `pnj2k_encode_params.content`.
+ */
+typedef enum pnj2k_content {
+  /**
+   * Colour: base colour, emissive, any ordinary image. The first three
+   * components are coded through the colour transform.
+   */
+  PNJ2K_CONTENT_COLOUR = 0,
+  /**
+   * Data packed into channels: metallic and roughness, masks. No colour
+   * transform, and every component weighs the same.
+   */
+  PNJ2K_CONTENT_DATA = 1,
+  /**
+   * A normal map: resized with its vectors renormalised, coded as data,
+   * and losslessly with whichever colour transform gives less.
+   */
+  PNJ2K_CONTENT_NORMAL = 2,
+} pnj2k_content;
+
+/**
+ * How errors are weighted when deciding what each layer holds, for
+ * `pnj2k_encode_params.weighting`.
+ */
+typedef enum pnj2k_weighting {
+  /**
+   * The library's default.
+   */
+  PNJ2K_WEIGHTING_DEFAULT = 0,
+  /**
+   * Plain squared error in the image.
+   */
+  PNJ2K_WEIGHTING_OFF = 1,
+  /**
+   * Colour textures' chroma weighted down.
+   */
+  PNJ2K_WEIGHTING_CHROMA = 2,
+  /**
+   * Luminance and chroma weighted by their contrast sensitivity for
+   * texels seen at `pnj2k_encode_params.pixels_per_degree` to a degree.
+   */
+  PNJ2K_WEIGHTING_DISTANCE = 3,
+} pnj2k_weighting;
+
+/**
  * A token that cancels the decodes given it, from any thread.
  */
 typedef struct pnj2k_cancel pnj2k_cancel;
@@ -333,6 +408,15 @@ typedef struct pnj2k_codestream pnj2k_codestream;
  * thread at a time.
  */
 typedef struct pnj2k_decoder pnj2k_decoder;
+
+/**
+ * An encoder: the working memory encodes reuse, the allocator for the
+ * bytes it hands out, and the last call's failure.
+ *
+ * A program makes one for each thread that encodes. It is used by one
+ * thread at a time.
+ */
+typedef struct pnj2k_encoder pnj2k_encoder;
 
 /**
  * The planes of a decode: one a component, at its own size, precision and
@@ -782,6 +866,124 @@ typedef struct pnj2k_plane {
   bool is_signed;
 } pnj2k_plane;
 
+/**
+ * An image to encode: rows of interleaved 8-bit samples.
+ */
+typedef struct pnj2k_source {
+  /**
+   * `sizeof(pnj2k_source)`.
+   */
+  size_t struct_size;
+  /**
+   * The first row's first sample.
+   */
+  const uint8_t *pixels;
+  /**
+   * The buffer's size in bytes.
+   */
+  size_t size;
+  /**
+   * Bytes from one row to the next; 0 for rows packed together.
+   */
+  size_t stride;
+  /**
+   * Width in pixels.
+   */
+  uint32_t width;
+  /**
+   * Height in pixels.
+   */
+  uint32_t height;
+  /**
+   * Interleaved channels, 1 to 16.
+   */
+  uint32_t channels;
+} pnj2k_source;
+
+/**
+ * How to encode. All zeros but `struct_size` are Second Life's upload
+ * profile with the defaults: lossy colour, layers of 600 and 2000 bytes
+ * and four times more up to an eighth of the raw image, no comment.
+ */
+typedef struct pnj2k_encode_params {
+  /**
+   * `sizeof(pnj2k_encode_params)`.
+   */
+  size_t struct_size;
+  /**
+   * The text of a comment (COM) marker segment, NUL-terminated; NULL for
+   * none.
+   */
+  const char *comment;
+  /**
+   * `PNJ2K_ENCODE_REVERSIBLE`, `PNJ2K_ENCODE_FLIP_ROWS`,
+   * `PNJ2K_ENCODE_PACKET_LENGTHS`, `PNJ2K_ENCODE_FILL_TRANSPARENT` and
+   * `PNJ2K_ENCODE_NO_QUALITY_CAP`, or'd.
+   */
+  uint32_t flags;
+  /**
+   * A `pnj2k_content`.
+   */
+  uint32_t content;
+  /**
+   * A `pnj2k_weighting`.
+   */
+  uint32_t weighting;
+  /**
+   * Texels a degree of view, for `PNJ2K_WEIGHTING_DISTANCE`.
+   */
+  float pixels_per_degree;
+  /**
+   * The size to resize the image to before coding; 0 and 0 to keep it.
+   */
+  uint32_t resize_width;
+  /**
+   * See `resize_width`.
+   */
+  uint32_t resize_height;
+  /**
+   * The last lossy layer's size as a fraction of the raw image's bytes;
+   * 0 for an eighth.
+   */
+  float rate;
+  /**
+   * The mean squared error per sample past which no more passes are
+   * added, in 8-bit code values; 0 for the default.
+   */
+  float quality_cap;
+} pnj2k_encode_params;
+
+/**
+ * Bytes an encode made, in memory from the encoder's allocator, freed with
+ * `pnj2k_buffer_free`.
+ */
+typedef struct pnj2k_buffer {
+  /**
+   * `sizeof(pnj2k_buffer)`.
+   */
+  size_t struct_size;
+  /**
+   * The bytes; NULL where there are none.
+   */
+  uint8_t *data;
+  /**
+   * The number of bytes.
+   */
+  size_t len;
+  /**
+   * The size allocated.
+   */
+  size_t capacity;
+  /**
+   * The function that frees `data`, which `pnj2k_buffer_free` calls.
+   */
+  pnj2k_free_fn release;
+  /**
+   * The value `release` takes first.
+   */
+  void *release_user;
+} pnj2k_buffer;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -1194,6 +1396,96 @@ enum pnj2k_status pnj2k_planes_get(const struct pnj2k_planes *planes,
  * `planes` is NULL or planes from a decode, not used again.
  */
 void pnj2k_planes_free(struct pnj2k_planes *planes);
+
+/**
+ * Makes an encoder. `alloc`, which may be NULL for the system allocator,
+ * provides the memory of the codestreams it hands to the caller. The
+ * encoder keeps a copy of it.
+ *
+ * Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
+ * function NULL).
+ *
+ * # Safety
+ *
+ * `alloc` is NULL or points to a `pnj2k_allocator` whose functions follow
+ * its contract for as long as the encoder and what it allocated live.
+ */
+struct pnj2k_encoder *pnj2k_encoder_new(const struct pnj2k_allocator *alloc);
+
+/**
+ * Frees an encoder. Codestreams it made stay valid. NULL is ignored.
+ *
+ * # Safety
+ *
+ * `enc` is NULL or an encoder from `pnj2k_encoder_new`, not used again.
+ */
+void pnj2k_encoder_free(struct pnj2k_encoder *enc);
+
+/**
+ * The message of the last call on `enc` that failed, or an empty string
+ * where it succeeded; valid until the next call that takes the encoder.
+ * An empty string for NULL.
+ *
+ * # Safety
+ *
+ * `enc` is NULL or an encoder from `pnj2k_encoder_new`.
+ */
+const char *pnj2k_encoder_last_error(const struct pnj2k_encoder *enc);
+
+/**
+ * Encodes the image `image` describes with `params` (NULL for the
+ * defaults) and gives the codestream in `out`, in memory from the
+ * encoder's allocator that `pnj2k_buffer_free` frees.
+ *
+ * # Safety
+ *
+ * `enc` is NULL or an encoder from `pnj2k_encoder_new` that no other
+ * thread is using; `image` is NULL or points to a `pnj2k_source` whose
+ * `struct_size` is set and whose `pixels` are `size` readable bytes;
+ * `params` is NULL or points to a `pnj2k_encode_params` whose
+ * `struct_size` is set and whose `comment` is NULL or NUL-terminated; `out`
+ * is NULL or points to a `pnj2k_buffer` whose `struct_size` is set.
+ */
+enum pnj2k_status pnj2k_encode(struct pnj2k_encoder *enc,
+                               const struct pnj2k_source *image,
+                               const struct pnj2k_encode_params *params,
+                               struct pnj2k_buffer *out);
+
+/**
+ * Resizes the image `image` describes to `width` by `height` into the
+ * caller's buffer in `out` (`pixels`, `size` and, unless rows are packed,
+ * `stride`), as an encode asked to resize does: colour averaged in linear
+ * light, normal maps' vectors renormalised, data averaged as it is, by
+ * `content`, a `pnj2k_content`. Sets `out`'s width, height and stride, and
+ * its format for one to four channels (0 for more). `enc` keeps the
+ * failure's message.
+ *
+ * # Safety
+ *
+ * `enc` is NULL or an encoder from `pnj2k_encoder_new` that no other
+ * thread is using; `image` is NULL or points to a `pnj2k_source` whose
+ * `struct_size` is set and whose `pixels` are `size` readable bytes; `out`
+ * is NULL or points to a `pnj2k_image` whose `struct_size` is set and whose
+ * `pixels` are `size` writable bytes that nothing else uses during the call.
+ */
+enum pnj2k_status pnj2k_resize(struct pnj2k_encoder *enc,
+                               const struct pnj2k_source *image,
+                               uint32_t width,
+                               uint32_t height,
+                               uint32_t content,
+                               struct pnj2k_image *out);
+
+/**
+ * Frees the bytes an encode gave, through the function in
+ * `buffer->release`, and clears `data`, `len`, `capacity` and `release`.
+ * NULL is ignored.
+ *
+ * # Safety
+ *
+ * `buffer` is NULL or points to a `pnj2k_buffer` an encode filled in, its
+ * bytes not used again.
+ */
+void pnj2k_buffer_free(struct pnj2k_buffer *buffer);
 
 #ifdef __cplusplus
 }  // extern "C"

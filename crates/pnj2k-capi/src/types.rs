@@ -462,3 +462,126 @@ pub struct pnj2k_component {
     /// Whether samples are signed.
     pub is_signed: bool,
 }
+
+/// What a texture holds, for `pnj2k_encode_params.content`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum pnj2k_content {
+    /// Colour: base colour, emissive, any ordinary image. The first three
+    /// components are coded through the colour transform.
+    PNJ2K_CONTENT_COLOUR = 0,
+    /// Data packed into channels: metallic and roughness, masks. No colour
+    /// transform, and every component weighs the same.
+    PNJ2K_CONTENT_DATA = 1,
+    /// A normal map: resized with its vectors renormalised, coded as data,
+    /// and losslessly with whichever colour transform gives less.
+    PNJ2K_CONTENT_NORMAL = 2,
+}
+
+/// How errors are weighted when deciding what each layer holds, for
+/// `pnj2k_encode_params.weighting`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum pnj2k_weighting {
+    /// The library's default.
+    PNJ2K_WEIGHTING_DEFAULT = 0,
+    /// Plain squared error in the image.
+    PNJ2K_WEIGHTING_OFF = 1,
+    /// Colour textures' chroma weighted down.
+    PNJ2K_WEIGHTING_CHROMA = 2,
+    /// Luminance and chroma weighted by their contrast sensitivity for
+    /// texels seen at `pnj2k_encode_params.pixels_per_degree` to a degree.
+    PNJ2K_WEIGHTING_DISTANCE = 3,
+}
+
+/// `pnj2k_encode_params.flags`: lossless, with the 5/3 wavelet and the
+/// reversible colour transform, and an unbounded last layer.
+pub const PNJ2K_ENCODE_REVERSIBLE: u32 = 1;
+
+/// `pnj2k_encode_params.flags`: the image's rows run bottom to top, as
+/// OpenGL's do. The same value as `PNJ2K_FLIP_ROWS`.
+pub const PNJ2K_ENCODE_FLIP_ROWS: u32 = 2;
+
+/// `pnj2k_encode_params.flags`: every packet's length in the tile-part
+/// header (PLT).
+pub const PNJ2K_ENCODE_PACKET_LENGTHS: u32 = 4;
+
+/// `pnj2k_encode_params.flags`: the colour of fully transparent pixels
+/// filled smoothly from their neighbours before coding.
+pub const PNJ2K_ENCODE_FILL_TRANSPARENT: u32 = 8;
+
+/// `pnj2k_encode_params.flags`: no quality cap; every layer filled to its
+/// size.
+pub const PNJ2K_ENCODE_NO_QUALITY_CAP: u32 = 16;
+
+/// How to encode. All zeros but `struct_size` are Second Life's upload
+/// profile with the defaults: lossy colour, layers of 600 and 2000 bytes
+/// and four times more up to an eighth of the raw image, no comment.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct pnj2k_encode_params {
+    /// `sizeof(pnj2k_encode_params)`.
+    pub struct_size: usize,
+    /// The text of a comment (COM) marker segment, NUL-terminated; NULL for
+    /// none.
+    pub comment: *const c_char,
+    /// `PNJ2K_ENCODE_REVERSIBLE`, `PNJ2K_ENCODE_FLIP_ROWS`,
+    /// `PNJ2K_ENCODE_PACKET_LENGTHS`, `PNJ2K_ENCODE_FILL_TRANSPARENT` and
+    /// `PNJ2K_ENCODE_NO_QUALITY_CAP`, or'd.
+    pub flags: u32,
+    /// A `pnj2k_content`.
+    pub content: u32,
+    /// A `pnj2k_weighting`.
+    pub weighting: u32,
+    /// Texels a degree of view, for `PNJ2K_WEIGHTING_DISTANCE`.
+    pub pixels_per_degree: f32,
+    /// The size to resize the image to before coding; 0 and 0 to keep it.
+    pub resize_width: u32,
+    /// See `resize_width`.
+    pub resize_height: u32,
+    /// The last lossy layer's size as a fraction of the raw image's bytes;
+    /// 0 for an eighth.
+    pub rate: f32,
+    /// The mean squared error per sample past which no more passes are
+    /// added, in 8-bit code values; 0 for the default.
+    pub quality_cap: f32,
+}
+
+/// An image to encode: rows of interleaved 8-bit samples.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct pnj2k_source {
+    /// `sizeof(pnj2k_source)`.
+    pub struct_size: usize,
+    /// The first row's first sample.
+    pub pixels: *const u8,
+    /// The buffer's size in bytes.
+    pub size: usize,
+    /// Bytes from one row to the next; 0 for rows packed together.
+    pub stride: usize,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Interleaved channels, 1 to 16.
+    pub channels: u32,
+}
+
+/// Bytes an encode made, in memory from the encoder's allocator, freed with
+/// `pnj2k_buffer_free`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct pnj2k_buffer {
+    /// `sizeof(pnj2k_buffer)`.
+    pub struct_size: usize,
+    /// The bytes; NULL where there are none.
+    pub data: *mut u8,
+    /// The number of bytes.
+    pub len: usize,
+    /// The size allocated.
+    pub capacity: usize,
+    /// The function that frees `data`, which `pnj2k_buffer_free` calls.
+    pub release: pnj2k_free_fn,
+    /// The value `release` takes first.
+    pub release_user: *mut c_void,
+}
