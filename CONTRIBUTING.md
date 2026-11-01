@@ -134,6 +134,7 @@ The tests that read them:
 | Test | Needs | Checks |
 |---|---|---|
 | `pnj2k` `tests/conformance.rs` | `PNJ2K_CONFORMANCE` | The 15444-4 Profile 0 and 1 codestreams against their reference images, within ITU-T T.803's peak and mean squared error limits, in lenient and strict mode |
+| `pnj2k` `tests/jp2_reader.rs` | `PNJ2K_CONFORMANCE` | ITU-T T.803 Annex G: the nine JP2 files decoded to sRGB against their reference images within Table G.1's peak error, in lenient and strict mode, and regions of an upsampled decode against the whole |
 | `pnj2k-oracle` `tests/conformance.rs` | `PNJ2K_CONFORMANCE`, the `openjpeg` feature | What OpenJPEG decodes of the same codestreams |
 | `pnj2k-oracle` `tests/corpus.rs` | `PNJ2K_CORPUS`, and the `openjpeg` feature or `PNJ2K_REF_DECODE` | pnj2k against OpenJPEG and against the resilience reference at every discard: reversible codestreams bit for bit, irreversible ones within 2 |
 | `pnj2k` `tests/allocations.rs` | `PNJ2K_CORPUS` for one test | A warm decoder decodes into a caller's buffer with no allocation |
