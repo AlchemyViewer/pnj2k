@@ -79,10 +79,14 @@ pub(crate) struct Keep<'k> {
 struct Entry {
     /// The code-block's index in [`Tile::blocks`].
     block: u32,
-    /// Its passes and byte lengths, one pair for each codeword segment it
-    /// adds to, in [`Scratch::lens`].
+    /// Where its (passes, byte length) pairs start in [`Scratch::lens`],
+    /// one pair per codeword segment it adds to.
     lens: u32,
+    /// How many pairs it has.
     count: u32,
+    /// The most coding passes the code-block's bit-planes allow (T.800
+    /// D.1): its data past them is never decoded.
+    max_passes: u32,
 }
 
 /// A change a packet made, as the state before it.
@@ -207,6 +211,7 @@ struct Reader<'a, 'w> {
     pos: usize,
     headers: Headers,
     packed_pos: usize,
+    params: &'a TileParams,
     styles: &'a [u8],
     keep: &'a Keep<'a>,
     s: &'a mut Scratch,
@@ -214,6 +219,9 @@ struct Reader<'a, 'w> {
     error: Option<Error>,
     /// Whether changes are logged.
     logging: bool,
+    /// Whether the header being read gives a code-block more coding passes
+    /// than its bit-planes allow.
+    too_many_passes: bool,
     /// Where a longer prefix reads again from: the start of the first
     /// packet the data's end cut short, or of the packet the walk stopped
     /// at for more data. From there every change stays logged.
@@ -332,12 +340,14 @@ pub(crate) fn read(
         pos: at.pos,
         headers,
         packed_pos: at.packed_pos,
+        params: p,
         styles,
         keep,
         s,
         w,
         error: None,
         logging: resume.is_some(),
+        too_many_passes: false,
         reread: None,
         contributions_before: 0,
         warnings_before: 0,
@@ -532,6 +542,7 @@ impl Reader<'_, '_> {
         let style = self.styles[c];
         self.s.entries.clear();
         self.s.lens.clear();
+        self.too_many_passes = false;
         let base = match self.headers {
             Headers::Inline => self.pos,
             _ => self.packed_pos,
@@ -601,6 +612,9 @@ impl Reader<'_, '_> {
         if eph_missing {
             self.warn(Warning::MissingEph { tile: self.tile })?;
         }
+        if self.too_many_passes {
+            self.warn(Warning::TooManyPasses { tile: self.tile })?;
+        }
 
         // The bodies: each code-block's contributions, in header order.
         let kept = self.keep.resolutions[c].is_some_and(|max| pkt.res <= max);
@@ -622,15 +636,16 @@ impl Reader<'_, '_> {
                     }
                     let range = self.pos..self.pos + len;
                     self.pos += len;
-                    if !kept {
+                    let cb = tile.blocks[bi];
+                    if !kept || cb.closed {
                         continue;
                     }
-                    if pkt.layer >= self.keep.layers && !tile.blocks[bi].closed {
-                        self.note(Change::Block(entry.block, tile.blocks[bi]));
+                    self.note(Change::Block(entry.block, cb));
+                    // A layer past those kept, or passes past the bit-planes,
+                    // which are never decoded, close the block.
+                    if pkt.layer >= self.keep.layers || cb.passes >= entry.max_passes {
                         tile.blocks[bi].closed = true;
-                    }
-                    if !tile.blocks[bi].closed {
-                        self.note(Change::Block(entry.block, tile.blocks[bi]));
+                    } else {
                         add(tile, entry.block, style, passes, range, pkt.layer);
                     }
                 }
@@ -651,6 +666,7 @@ impl Reader<'_, '_> {
         self.forget();
         ControlFlow::Continue(())
     }
+
     /// Reads one packet header's code-block entries (T.800 B.10), giving
     /// whether the packet is non-empty. Each code-block's header state
     /// changes only once its whole entry has been read.
@@ -665,6 +681,7 @@ impl Reader<'_, '_> {
             return Ok(false);
         }
         let logging = self.logging;
+        let roi = i32::from(self.params.comps[usize::from(pkt.comp)].roi_shift);
         let precinct = tile.precincts[pkt.index as usize];
         let res = &tile.resolutions
             [tile.comps[usize::from(pkt.comp)].res as usize + usize::from(pkt.res)];
@@ -736,20 +753,25 @@ impl Reader<'_, '_> {
                         done = done.saturating_add(take);
                         left -= take;
                     }
+                    // Mb plus the ROI shift, less the zero bit-planes, are
+                    // coded; each takes three passes but the first, one.
+                    let zero = zero_planes.unwrap_or(u32::from(cb.zero_planes));
+                    let planes = band.mb + roi - zero as i32;
+                    let max_passes = if planes > 0 { 3 * planes as u32 - 2 } else { 0 };
+                    self.too_many_passes |= planes > 0 && done > max_passes;
                     if logging {
                         self.s.log.push(Change::Block(index, cb));
                     }
                     let cb = &mut tile.blocks[index as usize];
                     cb.included = true;
                     cb.lblock = lblock as u8;
-                    if let Some(z) = zero_planes {
-                        cb.zero_planes = z as u8;
-                    }
+                    cb.zero_planes = zero as u8;
                     cb.signalled = done;
                     self.s.entries.push(Entry {
                         block: index,
                         lens,
                         count: self.s.lens.len() as u32 - lens,
+                        max_passes,
                     });
                 }
             }
@@ -888,9 +910,14 @@ mod tests {
     }
 
     /// The main header of an 8x8 image of `components` components, one tile
-    /// and one code-block a component, in two layers with no levels, its
+    /// and one code-block per component, in two layers with no levels, its
     /// coding style `scod`.
     fn main_header(components: u8, scod: u8) -> Vec<u8> {
+        header(components, scod, 2, 0)
+    }
+
+    /// The same, in `layers` layers, its code-blocks of style `style`.
+    fn header(components: u8, scod: u8, layers: u16, style: u8) -> Vec<u8> {
         let mut b = vec![0xFF, 0x4F];
         let mut siz = vec![0, 0];
         for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
@@ -901,7 +928,8 @@ mod tests {
             siz.extend_from_slice(&[7, 1, 1]);
         }
         segment(&mut b, 0xFF51, &siz);
-        segment(&mut b, 0xFF52, &[scod, 0, 0, 2, 0, 0, 4, 4, 0, 1]);
+        let l = layers.to_be_bytes();
+        segment(&mut b, 0xFF52, &[scod, 0, l[0], l[1], 0, 0, 4, 4, style, 1]);
         segment(&mut b, 0xFF5C, &[0x40, 8 << 3]);
         b
     }
@@ -918,72 +946,126 @@ mod tests {
         b.extend_from_slice(body);
     }
 
+    /// Packet header bits, with a zero bit stuffed after every 0xFF byte
+    /// (T.800 B.10.1).
+    #[derive(Default)]
+    struct HeaderBits {
+        out: Vec<u8>,
+        byte: u8,
+        n: u8,
+    }
+
+    impl HeaderBits {
+        fn room(&self) -> u8 {
+            if self.out.last() == Some(&0xFF) { 7 } else { 8 }
+        }
+
+        fn bits(&mut self, v: u32, n: u32) -> &mut Self {
+            for i in (0..n).rev() {
+                self.byte = self.byte << 1 | (v >> i & 1) as u8;
+                self.n += 1;
+                if self.n == self.room() {
+                    self.out.push(self.byte);
+                    self.byte = 0;
+                    self.n = 0;
+                }
+            }
+            self
+        }
+
+        fn finish(&mut self) -> Vec<u8> {
+            if self.n > 0 {
+                self.out.push(self.byte << (self.room() - self.n));
+            } else if self.out.last() == Some(&0xFF) {
+                self.out.push(0);
+            }
+            std::mem::take(self).out
+        }
+    }
+
     /// What a read of tile 0's packets gave: each contribution's bytes,
     /// passes and layer, and the warnings.
     type Read = (Vec<(usize, u32, u16, u16)>, Vec<Warning>);
 
+    fn contributions(tile: &Tile) -> Vec<(usize, u32, u16, u16)> {
+        let c = tile.contributions.iter();
+        c.map(|c| (c.start, c.len, c.passes, c.layer)).collect()
+    }
+
+    /// Reads tile 0's packets from `data` into `tile`, every component,
+    /// resolution and layer kept, resumably with `resume`. The tile is laid
+    /// out first where it has not been.
+    fn read_tile(
+        data: &[u8],
+        tile: &mut Tile,
+        w: &mut Warnings,
+        s: &mut Scratch,
+        resume: Option<&mut Resume>,
+    ) -> Result<(), Error> {
+        use crate::{Codestream, Mode};
+        let cs = Codestream::parse(data, Mode::Lenient).unwrap();
+        let (p, rect) = (cs.tile_params(0), cs.siz.tile_rect(0));
+        if tile.comps.is_empty() {
+            tile.layout(&cs, rect, p)?;
+        }
+        let resolutions: Vec<_> = p.comps.iter().map(|c| Some(c.style.levels)).collect();
+        let styles: Vec<_> = p.comps.iter().map(|c| c.style.block_style).collect();
+        let keep = Keep {
+            resolutions: &resolutions,
+            layers: u16::MAX,
+        };
+        read(&cs, data, 0, rect, p, tile, &keep, &styles, w, s, resume)
+    }
+
+    /// Reads tile 0's packets from `data` afresh.
+    fn fresh(data: &[u8]) -> Read {
+        let mut tile = Tile::default();
+        let mut w = Warnings::new(crate::Mode::Lenient);
+        read_tile(data, &mut tile, &mut w, &mut Scratch::default(), None).unwrap();
+        (contributions(&tile), w.into_vec())
+    }
+
     /// Reads tile 0's packets from each of `prefixes` of `data` in turn,
     /// resumably, and from the whole of `data` afresh.
     fn resumed_and_fresh(data: &[u8], prefixes: &[usize]) -> (Read, Read) {
-        use crate::{Codestream, Mode};
-        let keep = Keep {
-            resolutions: &[Some(0), Some(0)],
-            layers: u16::MAX,
-        };
         let mut s = Scratch::default();
-        let contributions = |tile: &Tile| {
-            let c = tile.contributions.iter();
-            c.map(|c| (c.start, c.len, c.passes, c.layer)).collect()
-        };
         let mut tile = Tile::default();
         let mut resume = Resume::default();
-        let mut w = Warnings::new(Mode::Lenient);
+        let mut w = Warnings::new(crate::Mode::Lenient);
         for &len in prefixes.iter().chain([&data.len()]) {
-            let prefix = &data[..len];
-            let cs = Codestream::parse(prefix, Mode::Lenient).unwrap();
-            let (p, rect) = (cs.tile_params(0), cs.siz.tile_rect(0));
-            if tile.blocks.is_empty() {
-                tile.layout(&cs, rect, p).unwrap();
-            }
             let r = Some(&mut resume);
-            read(
-                &cs,
-                prefix,
-                0,
-                rect,
-                p,
-                &mut tile,
-                &keep,
-                &[0, 0],
-                &mut w,
-                &mut s,
-                r,
-            )
-            .unwrap();
+            read_tile(&data[..len], &mut tile, &mut w, &mut s, r).unwrap();
         }
-        let cs = Codestream::parse(data, Mode::Lenient).unwrap();
-        let (p, rect) = (cs.tile_params(0), cs.siz.tile_rect(0));
-        let mut fresh = Tile::default();
-        fresh.layout(&cs, rect, p).unwrap();
-        let mut fw = Warnings::new(Mode::Lenient);
-        read(
-            &cs,
-            data,
-            0,
-            rect,
-            p,
-            &mut fresh,
-            &keep,
-            &[0, 0],
-            &mut fw,
-            &mut s,
-            None,
-        )
-        .unwrap();
-        (
-            (contributions(&tile), w.into_vec()),
-            (contributions(&fresh), fw.into_vec()),
-        )
+        ((contributions(&tile), w.into_vec()), fresh(data))
+    }
+
+    /// A code-block takes no contribution past the passes its bit-planes
+    /// allow, 25 here (Mb is 9), though each layer's header gives it 164
+    /// passes of no bytes, each a codeword segment of its own; its headers
+    /// are warned of.
+    #[test]
+    fn passes_past_the_bit_planes_close_the_block() {
+        let mut b = header(1, 0, 4, block_style::TERMALL);
+        let mut body = Vec::new();
+        for layer in 0..4 {
+            let mut h = HeaderBits::default();
+            // Non-empty, the block included, no zero bit-planes when first.
+            h.bits(1, 1).bits(1, 1);
+            if layer == 0 {
+                h.bits(1, 1);
+            }
+            // 164 passes, no length-bits increment, each of no bytes.
+            h.bits(0xFFFF, 16).bits(0, 1);
+            for _ in 0..164 {
+                h.bits(0, 3);
+            }
+            body.extend(h.finish());
+        }
+        tile_part(&mut b, 0, 1, &[], &body, 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (contributions, warnings) = fresh(&b);
+        assert_eq!(contributions.len(), 25);
+        assert_eq!(warnings, [Warning::TooManyPasses { tile: 0 }]);
     }
 
     /// A header damaged in a tile-part the data cuts short ends the
