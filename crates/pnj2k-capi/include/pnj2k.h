@@ -21,7 +21,8 @@
 
 /**
  * `pnj2k_decode_params.flags`: writes the last row first, as images
- * bottom-up in memory want.
+ * bottom-up in memory want. Not `PNJ2K_ENCODE_FLIP_ROWS`, the encode
+ * flag, which a decode refuses.
  */
 #define PNJ2K_FLIP_ROWS 1
 
@@ -52,32 +53,37 @@
 /**
  * `pnj2k_encode_params.flags`: lossless, with the 5/3 wavelet and the
  * reversible colour transform, and an unbounded last layer.
+ *
+ * The encode flags start at bit 16 and the decode flags at bit 0, so that
+ * they share no bit; each call refuses the other's flags with
+ * `PNJ2K_INVALID_ARGUMENT`.
  */
-#define PNJ2K_ENCODE_REVERSIBLE 1
+#define PNJ2K_ENCODE_REVERSIBLE (1 << 16)
 
 /**
  * `pnj2k_encode_params.flags`: the image's rows run bottom to top, as
- * OpenGL's do. The same value as `PNJ2K_FLIP_ROWS`.
+ * OpenGL's do. Not `PNJ2K_FLIP_ROWS`, the decode flag, which an encode
+ * refuses.
  */
-#define PNJ2K_ENCODE_FLIP_ROWS 2
+#define PNJ2K_ENCODE_FLIP_ROWS (1 << 17)
 
 /**
  * `pnj2k_encode_params.flags`: every packet's length in the tile-part
  * header (PLT).
  */
-#define PNJ2K_ENCODE_PACKET_LENGTHS 4
+#define PNJ2K_ENCODE_PACKET_LENGTHS (1 << 18)
 
 /**
  * `pnj2k_encode_params.flags`: the colour of fully transparent pixels
  * filled smoothly from their neighbours before coding.
  */
-#define PNJ2K_ENCODE_FILL_TRANSPARENT 8
+#define PNJ2K_ENCODE_FILL_TRANSPARENT (1 << 19)
 
 /**
  * `pnj2k_encode_params.flags`: no quality cap; every layer filled to its
  * size.
  */
-#define PNJ2K_ENCODE_NO_QUALITY_CAP 16
+#define PNJ2K_ENCODE_NO_QUALITY_CAP (1 << 20)
 
 /**
  * An interleaved pixel format, for `pnj2k_decode_params.format` and

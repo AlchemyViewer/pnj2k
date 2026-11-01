@@ -572,6 +572,19 @@ static void test_encode(void) {
     src.pixels = rgb;
     params.flags = 1u << 30;
     CHECK(pnj2k_encode(enc, &src, &params, &out) == PNJ2K_INVALID_ARGUMENT);
+    /* A decode flag is not an encode flag, nor the other way round. */
+    params.flags = PNJ2K_FLIP_ROWS;
+    CHECK(pnj2k_encode(enc, &src, &params, &out) == PNJ2K_INVALID_ARGUMENT);
+    {
+        pnj2k_decode_params flipped;
+        memset(&flipped, 0, sizeof flipped);
+        flipped.struct_size = sizeof flipped;
+        flipped.flags = PNJ2K_ENCODE_FLIP_ROWS;
+        memset(&image, 0, sizeof image);
+        image.struct_size = sizeof image;
+        CHECK_STATUS(dec, pnj2k_decode(dec, out.data, out.len, &flipped, &image),
+                     PNJ2K_INVALID_ARGUMENT);
+    }
     CHECK(pnj2k_encode(NULL, &src, NULL, &out) == PNJ2K_INVALID_ARGUMENT);
     CHECK(strcmp(pnj2k_encoder_last_error(NULL), "the encoder is NULL") == 0);
     CHECK(strcmp(pnj2k_decoder_last_error(NULL), "the decoder is NULL") == 0);

@@ -1624,7 +1624,7 @@ fn bad_encode_arguments_are_refused() {
     };
     for (what, p) in [
         ("struct_size", bad(&|p| p.struct_size = 3)),
-        ("flags", bad(&|p| p.flags = 1 << 20)),
+        ("flags", bad(&|p| p.flags = 1 << 21)),
         ("content", bad(&|p| p.content = 9)),
         ("weighting", bad(&|p| p.weighting = 9)),
         ("distance", bad(&|p| p.weighting = 3)),
@@ -1645,6 +1645,49 @@ fn bad_encode_arguments_are_refused() {
     let narrow = pnj2k_source { stride: 5, ..src };
     assert_eq!(call(&narrow, null(), &mut buf), PNJ2K_INVALID_REQUEST);
     assert!(buf.data.is_null());
+}
+
+/// Encode flags and decode flags share no bit, and each call refuses the
+/// other's: a decode flag handed to an encode is not taken for an encode
+/// flag of the same value.
+#[test]
+fn encode_and_decode_flags_are_apart() {
+    let decode = PNJ2K_FLIP_ROWS | PNJ2K_FIXED_POINT | PNJ2K_FLOAT_PLANES;
+    let encode = PNJ2K_ENCODE_REVERSIBLE
+        | PNJ2K_ENCODE_FLIP_ROWS
+        | PNJ2K_ENCODE_PACKET_LENGTHS
+        | PNJ2K_ENCODE_FILL_TRANSPARENT
+        | PNJ2K_ENCODE_NO_QUALITY_CAP;
+    assert_eq!(decode & encode, 0);
+    let px = gradient(8, 8, false);
+    let enc = Enc::new();
+    for flag in [PNJ2K_FLIP_ROWS, PNJ2K_FIXED_POINT, PNJ2K_FLOAT_PLANES] {
+        let p = pnj2k_encode_params {
+            flags: flag,
+            ..encode_params()
+        };
+        let mut buf = buffer();
+        // SAFETY: valid encoder, source, params and buffer.
+        let s = unsafe { pnj2k_encode(enc.0, &source(&px, 8, 8, 3), &p, &mut buf) };
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{flag:#x}");
+    }
+    let data = sample(1);
+    let dec = Dec::new();
+    let mut out = [0u8; 64];
+    for flag in [
+        PNJ2K_ENCODE_REVERSIBLE,
+        PNJ2K_ENCODE_FLIP_ROWS,
+        PNJ2K_ENCODE_PACKET_LENGTHS,
+        PNJ2K_ENCODE_FILL_TRANSPARENT,
+        PNJ2K_ENCODE_NO_QUALITY_CAP,
+    ] {
+        let mut p = params();
+        p.flags = flag;
+        let mut img = image(&mut out);
+        // SAFETY: valid decoder, data, params and image.
+        let s = unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), &p, &mut img) };
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{flag:#x}");
+    }
 }
 
 /// An encode checks `out` before it encodes: a NULL or malformed `out`,
