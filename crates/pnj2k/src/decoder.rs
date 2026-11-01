@@ -1706,6 +1706,7 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         && let Some(palette) = &h.palette
         && !h.mapping.is_empty()
     {
+        // The header keeps no box's offset, so no segment is named.
         let bad = |what| Error::Invalid { what, offset: 0 };
         planes = h
             .mapping

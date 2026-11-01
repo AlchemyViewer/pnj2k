@@ -382,6 +382,7 @@ impl Reach {
 /// the channel definitions' order, colour channels by their association
 /// and the rest after them.
 pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plane>, Error> {
+    // The header keeps no box's offset, so no segment is named.
     let bad = |what| Error::Invalid { what, offset: 0 };
     let mapped = match &h.palette {
         Some(palette) if !h.mapping.is_empty() => {
