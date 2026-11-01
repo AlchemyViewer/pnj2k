@@ -630,7 +630,13 @@ impl<'a> Parser<'a> {
         let budget = data.len().max(1 << 16) as u64;
         limits::check("tile-component coding parameters", cost, budget)?;
         for t in tiles.iter_mut().flatten() {
-            t.ppt.sort_by_key(|p| p.0);
+            // Zppt orders the PPT segments of one header (T.800 A.7.5), and
+            // headers follow one another. A segment lies in the header of
+            // the first tile-part whose packet data starts after it.
+            let Tile { ppt, parts, .. } = &mut **t;
+            let header =
+                |at: usize| parts.partition_point(|&i| tile_parts[i as usize].data_start <= at);
+            ppt.sort_by_key(|(z, r)| (header(r.start), *z));
             if t.params.any() {
                 t.own = Some(resolver.tile_params(&t.params));
             }

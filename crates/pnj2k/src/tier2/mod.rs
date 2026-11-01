@@ -1147,13 +1147,69 @@ mod tests {
         assert_eq!(resumed, fresh);
     }
 
-    /// A later tile-part's PPT segment indexed before those already read
-    /// goes before them: reading resumed then reads the tile again.
+    /// PPT segments of one tile-part header go in the order of their
+    /// index, which can differ from the order a growing prefix brings them
+    /// in: reading resumed then reads the tile again.
     #[test]
     fn an_earlier_ppt_segment_reads_the_tile_again() {
-        let (b, cut) = ppt_in_two_parts(1, 0);
+        let mut b = main_header(1, 0);
+        let mut ppt = Vec::new();
+        segment(&mut ppt, 0xFF61, &[0, 0xE4]);
+        tile_part(&mut b, 0, 2, &ppt, &[0x11, 0x22, 0x33, 0x44], 0);
+        let mut ppt = Vec::new();
+        segment(&mut ppt, 0xFF61, &[1, 0x00]);
+        let cut = b.len() + 12 + ppt.len();
+        segment(&mut ppt, 0xFF61, &[0, 0xC8]);
+        tile_part(&mut b, 1, 2, &ppt, &[0x55, 0x66, 0x77, 0x08], 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
         let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
+        assert_eq!(fresh.0.len(), 2);
         assert_eq!(resumed, fresh);
+    }
+
+    /// PPT's indices count within one tile-part header (T.800 A.7.5): a
+    /// later tile-part's segment indexed 0 follows the earlier tile-part's,
+    /// as it would were all in the first.
+    #[test]
+    fn ppt_indices_count_within_each_header() {
+        // One component, two levels: the first resolution's header empty,
+        // the second's one pass of two bytes to its HL block, the third's
+        // one pass of one byte to its HL block.
+        let headers: [&[u8]; 3] = [&[0x00], &[0xE2, 0x00], &[0xE1, 0x00]];
+        let ppt = |z: u8, h: &[u8]| {
+            let mut b = Vec::new();
+            segment(&mut b, 0xFF61, &[&[z], h].concat());
+            b
+        };
+        let build = |second: &[u8]| {
+            let mut b = vec![0xFF, 0x4F];
+            let mut siz = vec![0, 0];
+            for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+                siz.extend_from_slice(&v.to_be_bytes());
+            }
+            siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+            segment(&mut b, 0xFF51, &siz);
+            segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 2, 4, 4, 0, 1]);
+            let mut qcd = vec![0x20, 8 << 3];
+            qcd.extend_from_slice(&[9 << 3, 9 << 3, 10 << 3].repeat(2));
+            segment(&mut b, 0xFF5C, &qcd);
+            let first = [ppt(0, headers[0]), ppt(1, headers[1])].concat();
+            let first = if second.is_empty() {
+                [first, ppt(2, headers[2])].concat()
+            } else {
+                first
+            };
+            tile_part(&mut b, 0, 2, &first, &[0, 0], 0);
+            tile_part(&mut b, 1, 2, second, &[0], 0);
+            b.extend_from_slice(&[0xFF, 0xD9]);
+            b
+        };
+        let shape = |(c, w): Read| -> (Vec<(u32, u16, u16)>, Vec<Warning>) {
+            (c.iter().map(|&(_, l, p, y)| (l, p, y)).collect(), w)
+        };
+        let all_in_first = shape(fresh(&build(&[])));
+        assert_eq!(all_in_first, (vec![(2, 1, 0), (1, 1, 0)], vec![]));
+        assert_eq!(shape(fresh(&build(&ppt(0, headers[2])))), all_in_first);
     }
 
     /// A later tile-part bringing the tile's first PPT segment moves its
