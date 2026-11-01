@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod ctest;
+mod seed;
 mod testdata;
 
 const USAGE: &str = "\
@@ -22,6 +23,12 @@ tasks:
                     nonregression files and header dumps (default:
                     target/test-data/openjpeg-data); `conformance` is the
                     same task under its older name
+  seed [--data <dir>] [--out <dir>] [--max-bytes <n>]
+                    seed every fuzz target's corpus with the JPEG 2000
+                    files of the test data at <dir> (default:
+                    PNJ2K_CONFORMANCE, else target/test-data/openjpeg-data)
+                    in <dir> (default: fuzz/corpus), skipping files over
+                    <n> bytes (default: 1048576)
   baseline <sample dir> [options]
                     time pnj2k and the reference decoders on a sample, in
                     release; needs PNJ2K_OPENJPEG_DIR (see CONTRIBUTING.md)
@@ -36,6 +43,7 @@ fn main() -> ExitCode {
         ["header", "--check"] => header(true),
         ["c-test"] => ctest::run(&workspace_root()),
         ["testdata" | "conformance", rest @ ..] => testdata::run(rest, &workspace_root()),
+        ["seed", rest @ ..] => seed::run(rest, &workspace_root()),
         ["baseline", rest @ ..] => baseline(rest),
         [] | ["help" | "--help" | "-h"] => {
             print!("{USAGE}");

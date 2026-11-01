@@ -196,18 +196,16 @@ Corpus directories (`fuzz/corpus/<target>`) are never committed. Seed
 `parse` with codestreams as they are; `decode`, `extend` and `region` with
 the same codestreams behind their parameter bytes; `icc` with ICC profiles
 behind its byte (`\000` for grey, `\002` for RGB); `encode` needs no seeds.
-From the conformance data, for example:
-
-```sh
-mkdir -p fuzz/corpus/parse fuzz/corpus/decode fuzz/corpus/extend fuzz/corpus/region
-for f in "$PNJ2K_CONFORMANCE"/input/conformance/*.j2[ck]; do
-  n=$(basename "$f")
-  cp "$f" "fuzz/corpus/parse/$n"
-  { printf '\000\377'; cat "$f"; } > "fuzz/corpus/decode/$n"
-  { printf '\125\252\000'; cat "$f"; } > "fuzz/corpus/extend/$n"
-  { printf '\000\377\125\100\125\200\001'; cat "$f"; } > "fuzz/corpus/region/$n"
-done
-```
+`cargo xtask seed` seeds `parse`, `decode`, `extend` and `region` from
+every JPEG 2000 file of the test data (`cargo xtask testdata`), the
+conformance files and the nonregression files, each behind parameter
+bytes that decode it at full resolution in lenient mode: `decode` and
+`region` on the whole data, with the 9/7 in fixed point (`region` a third
+of the image wide and half of it high, on two threads), and `extend` cut
+at a third and two thirds. It skips files over 1 MiB; `--data`, `--out`
+and `--max-bytes` change where it reads, where it writes and that size. A
+seed is named after its directory and file, so seeding again keeps the
+rest of a corpus.
 
 The conformance data's JP2 files hold three profiles: file5's and
 file7's are three-component, file8's monochrome. The profile is the
