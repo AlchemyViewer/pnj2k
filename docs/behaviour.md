@@ -49,7 +49,7 @@ and how many progression volumes a tile's walk takes:
 | `max_tiles` | the tiles in the image's grid | 65,535 |
 | `max_code_blocks` | the code-blocks, and the precincts, in one tile, checked as it is laid out | 2^24 |
 | `max_layout_bytes` | the memory a tile's layout of code-blocks, precincts and tag trees takes, with the contributions its packets add, counted as their list grows: one tile's for a decode or a reach, every tile's together for a codestream `extend` has read | 256 MiB |
-| `max_decoded_bytes` | the memory a decode takes for samples: its output, or the caller's buffer standing for it, its working planes, those of tiles decoded whole included, the strips and lines of its inverse transform, each at the most any tile needs of it, its code-block decoder's flags and magnitudes at the largest code-block the coding styles allow, and what it keeps for each component of a tile, whichever it decodes; spread over threads, a code-block decoder per thread, the rows of code-blocks decoded ahead, and each thread's copy of the codewords of the tile's largest code-block, counted as each tile is laid out | 1 GiB |
+| `max_decoded_bytes` | the memory a decode takes for samples: its output, or the caller's buffer standing for it, its working planes, those of tiles decoded whole included, the strips and lines of its inverse transform, each at the most any tile needs of it, its code-block decoder's flags and magnitudes at the largest code-block the coding styles allow, what it keeps for each component of a tile, whichever it decodes, and the planes upsampling and a colour conversion make, with a conversion's tables; spread over threads, a code-block decoder per thread, the rows of code-blocks decoded ahead, and each thread's copy of the codewords of the tile's largest code-block, counted as each tile is laid out | 1 GiB |
 | `max_progression_volumes` | the progression volumes a tile's walk through its packets takes from its POC segments, each of which costs a step for every component and resolution it covers | 1,024 |
 
 Each but `max_progression_volumes` is refused with `Error::LimitExceeded`.
@@ -337,3 +337,12 @@ In lenient mode:
   colour specification boxes, a reader uses only the first of method 1 or
   2 and ignores the rest (I.3.3), so only that one must be whole: a later
   one cut short is ignored, and so is any box of another method.
+- **Colour spaces.** A decode asked for sRGB reads the first colour
+  specification box. An enumerated space other than sRGB, greyscale and
+  sYCC (16 to 18), or an ICC profile other than a monochrome or
+  three-component matrix-based input or display profile with an XYZ
+  connection space, is `Error::Unsupported`; so is a curve of more than
+  65,536 entries. A profile whose size, tag table or tags do not fit its
+  bytes, or whose tags do not hold what their types need, is
+  `Error::Invalid`, as are fewer channels than the colour space has
+  colours. A decode that does not ask for sRGB reads no profile.

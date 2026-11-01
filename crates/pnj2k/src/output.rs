@@ -1,5 +1,6 @@
 //! What a decode gives: interleaved pixels, or one plane per component.
 
+use crate::codestream::Rect;
 use crate::{Error, Jp2Header, Warning};
 
 /// An interleaved pixel format.
@@ -317,8 +318,70 @@ impl Plane {
     }
 
     /// How many samples the plane has.
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.width as usize * self.height as usize
+    }
+
+    /// A plane of the same size and place holding `samples`, unsigned
+    /// samples of `bits` bits.
+    pub(crate) fn with_samples(&self, samples: Vec<i32>, bits: u32) -> Plane {
+        Plane {
+            width: self.width,
+            height: self.height,
+            x0: self.x0,
+            y0: self.y0,
+            precision: bits as u8,
+            signed: false,
+            samples: Samples::I32(samples),
+        }
+    }
+
+    /// The plane of a component subsampled by `dx` and `dy`, at the
+    /// resolution decoded, upsampled to the pixels of `out` on the image's
+    /// grid at that resolution: each pixel takes the sample at or before
+    /// it, that whose place on the grid is the greatest at or before the
+    /// pixel's, clamped to the plane (T.803 G.3 b leaves the method open).
+    pub(crate) fn upsample(self, dx: u32, dy: u32, out: Rect) -> Result<Plane, Error> {
+        if (self.x0, self.y0, self.width, self.height)
+            == (out.x0, out.y0, out.width(), out.height())
+        {
+            return Ok(self);
+        }
+        let samples = match &self.samples {
+            Samples::I32(v) => Samples::I32(self.replicate(v, dx, dy, out)?),
+            Samples::I64(v) => Samples::I64(self.replicate(v, dx, dy, out)?),
+            Samples::F32(v) => Samples::F32(self.replicate(v, dx, dy, out)?),
+            Samples::F64(v) => Samples::F64(self.replicate(v, dx, dy, out)?),
+        };
+        Ok(Plane {
+            width: out.width(),
+            height: out.height(),
+            x0: out.x0,
+            y0: out.y0,
+            samples,
+            ..self
+        })
+    }
+
+    fn replicate<T: Copy>(&self, src: &[T], dx: u32, dy: u32, out: Rect) -> Result<Vec<T>, Error> {
+        let len = (out.width() as usize)
+            .checked_mul(out.height() as usize)
+            .ok_or(Error::OutOfMemory)?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+        if self.width == 0 || self.height == 0 {
+            return Ok(v);
+        }
+        let w = self.width as usize;
+        for y in out.y0..out.y1 {
+            let sy = (y / dy).saturating_sub(self.y0).min(self.height - 1) as usize;
+            let row = &src[sy * w..][..w];
+            for x in out.x0..out.x1 {
+                let sx = (x / dx).saturating_sub(self.x0).min(self.width - 1) as usize;
+                v.push(row[sx]);
+            }
+        }
+        Ok(v)
     }
 }
 
@@ -699,6 +762,46 @@ mod tests {
         };
         assert_eq!(p.index(5, 1 << 16), (1 << 33) + 5);
         assert_eq!(p.len(), 1 << 34);
+    }
+
+    #[test]
+    fn upsampling_takes_the_sample_at_or_before_each_pixel() {
+        // A component subsampled by 2 over 1..8 by 1..3 of the grid: its
+        // samples 1, 2 and 3 across lie at 2, 4 and 6, and its one row at
+        // 2 down.
+        let p = Plane {
+            width: 3,
+            height: 1,
+            x0: 1,
+            y0: 1,
+            precision: 8,
+            signed: false,
+            samples: Samples::F32(vec![10.0, 20.0, 30.0]),
+        };
+        let out = Rect {
+            x0: 1,
+            y0: 1,
+            x1: 8,
+            y1: 3,
+        };
+        let up = p.upsample(2, 2, out).unwrap();
+        assert_eq!((up.width, up.height, up.origin()), (7, 2, (1, 1)));
+        let row = [10.0, 10.0, 10.0, 20.0, 20.0, 30.0, 30.0];
+        assert_eq!(up.samples, Samples::F32([row, row].concat()));
+        // A plane already of the pixels' size is kept.
+        let same = plane(&[1, 2])
+            .upsample(
+                1,
+                1,
+                Rect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 2,
+                    y1: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(same, plane(&[1, 2]));
     }
 
     #[test]

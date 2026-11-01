@@ -3,6 +3,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod codestream;
+mod colour;
 mod decoder;
 mod encoder;
 mod error;

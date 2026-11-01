@@ -21,6 +21,16 @@ The first release.
 - `DecodeRequest::region`: a rectangle of the image decoded alone, its
   samples those of a whole decode, reading only the tiles it touches and
   decoding only the code-blocks and transform samples it needs.
+- `DecodeRequest::srgb`: a JP2 file's colours converted to sRGB, and its
+  grey to sRGB's greyscale, as ITU-T T.803 Annex G tests a JP2 reader:
+  from sYCC, and from restricted ICC profiles (monochrome and
+  three-component matrix-based input and display profiles, read by the
+  crate itself) through XYZ under D50 and the Bradford adaptation, in
+  `f64` and rounded once to the output's depth, opacity left as it is.
+  The first colour specification box is the one used.
+- `DecodeRequest::upsample`: subsampled components upsampled to the
+  image's size, so that `decode` and `decode_into` take them; implied by
+  `srgb`.
 - `DecodeRequest::executor`, `Executor` and `ScopedThreads`: a decode
   spread over threads, its code-blocks decoded ahead of the transform, its
   pixels, warnings and errors those of a decode on one thread. The

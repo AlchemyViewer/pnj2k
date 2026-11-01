@@ -218,7 +218,12 @@ colour transforms, regions of interest (maxshift), and components of 1 to
 38 bits, signed or unsigned, subsampled or not. JP2 files decode from
 their first codestream box; `Codestream::jp2_header` gives their header,
 and a decode that names no components applies its palette and channel
-definitions.
+definitions. `DecodeRequest::srgb` converts a JP2 file's colours to sRGB,
+and grey to sRGB's greyscale, from sYCC and from the restricted ICC
+profiles (monochrome and three-component matrix-based input and display
+profiles), with subsampled components upsampled first, as ITU-T T.803
+Annex G tests a JP2 reader; `DecodeRequest::upsample` upsamples alone.
+Without them, a decode gives the channels as the file holds them.
 
 ## Known limits
 
@@ -231,6 +236,10 @@ definitions.
   region-of-interest shift can give, decodes its 62 most significant
   planes and drops the passes of the rest, as T.803 A.1.6 allows: its
   highest compliance class asks a decoder for 30.
+- A conversion to sRGB reads the colour spaces T.800 Annex I defines;
+  other enumerated spaces, such as JPX's, and other ICC profiles are
+  refused with `Error::Unsupported`. Upsampling replicates samples and
+  ignores component registration (CRG) offsets.
 - The encoder writes a raw codestream (no JP2 file) from interleaved
   8-bit pixels of 1 to 16 channels and up to 32,768 samples per side, or
   from planar components (`Encoder::encode_components`) of 1 to 38 bits,

@@ -74,6 +74,14 @@ for plane in planes.planes() {
 # Ok::<(), pnj2k::Error>(())
 ```
 
+A JP2 file says what its colours are. A decode gives its channels as the
+file holds them, with its palette applied and its channels in their
+order, unless the request asks for sRGB ([`DecodeRequest::srgb`]): then
+sYCC and restricted ICC profiles are converted to sRGB, and grey to sRGB's
+greyscale, with subsampled components upsampled first, as ITU-T T.803
+Annex G tests a JP2 reader. [`DecodeRequest::upsample`] upsamples alone.
+[`Jp2Header`] gives what the file's header box says.
+
 A decoder keeps the working memory each decode needed. Decoding the same
 codestream into a caller's buffer again with the same request allocates
 nothing where the lines go straight into its pixels, no tile is decoded
@@ -209,6 +217,11 @@ assert_eq!(image.width(), 256);
   region-of-interest shift can give, decodes its 62 most significant
   planes and drops the passes of the rest, as T.803 A.1.6 allows: its
   highest compliance class asks a decoder for 30.
+- A conversion to sRGB reads the colour spaces T.800 Annex I defines:
+  sRGB, greyscale, sYCC and the restricted ICC profiles. Other
+  enumerated spaces, such as JPX's, and other ICC profiles are refused
+  with [`Error::Unsupported`]. Upsampling replicates samples and ignores
+  component registration (CRG) offsets.
 - The encoder writes a raw codestream from interleaved 8-bit pixels of
   1 to 16 channels and up to 32,768 samples per side, or from planar
   components ([`Encoder::encode_components`]) of 1 to 38 bits, signed or

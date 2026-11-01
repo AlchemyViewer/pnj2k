@@ -1344,3 +1344,229 @@ fn threaded_decodes_warn_and_fail_as_one_thread() {
         ));
     }
 }
+
+/// `codestream` in a JP2 file whose header box holds an image header for
+/// `components` and then `boxes`, each a type and its contents.
+fn jp2_file(codestream: &[u8], components: u16, boxes: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let boxed = |kind: &[u8; 4], contents: &[u8]| {
+        let mut b = ((contents.len() + 8) as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(contents);
+        b
+    };
+    let mut ihdr = [0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 7, 7, 0, 0];
+    ihdr[8..10].copy_from_slice(&components.to_be_bytes());
+    let mut jp2h = boxed(b"ihdr", &ihdr);
+    for (kind, contents) in boxes {
+        jp2h.extend(boxed(kind, contents));
+    }
+    let mut f = b"\x00\x00\x00\x0cjP  \r\n\x87\n".to_vec();
+    f.extend(boxed(b"ftyp", b"jp2 \0\0\0\0jp2 "));
+    f.extend(boxed(b"jp2h", &jp2h));
+    f.extend(boxed(b"jp2c", codestream));
+    f
+}
+
+/// An 8x8 image of `channels` channels, coded losslessly.
+fn lossless(px: &[u8], channels: u8) -> Vec<u8> {
+    use crate::{Content, EncodeParams, Encoder, ImageRef};
+    let params = EncodeParams::second_life()
+        .reversible(true)
+        .content(Content::Data);
+    let image = ImageRef::new(px, 8, 8, 8 * usize::from(channels), channels);
+    Encoder::new(params).encode(&image).unwrap()
+}
+
+/// sYCC channels, put in the colour order the channel definitions give and
+/// with opacity after them, convert to sRGB; the opacity is left as it is.
+#[test]
+fn srgb_converts_a_jp2_files_channels() {
+    let px = busy_image(8, 8, 4, 3);
+    let cs = lossless(&px, 4);
+    // The codestream holds opacity, Cr, Cb and Y.
+    let mut cdef = vec![0, 4];
+    for (channel, kind, association) in [(0u16, 1u16, 0u16), (1, 0, 3), (2, 0, 2), (3, 0, 1)] {
+        for v in [channel, kind, association] {
+            cdef.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    let f = jp2_file(
+        &cs,
+        4,
+        &[(b"colr", vec![1, 0, 0, 0, 0, 0, 18]), (b"cdef", cdef)],
+    );
+    let parsed = Codestream::parse(&f, Mode::Strict).unwrap();
+    let mut decoder = Decoder::new();
+    let plain = decoder.decode(&parsed, &f, &DecodeRequest::new()).unwrap();
+    let req = DecodeRequest::new().srgb(true);
+    let image = decoder.decode(&parsed, &f, &req).unwrap();
+    assert_eq!(image.format(), PixelFormat::Rgba8);
+    assert_eq!(
+        parsed.decoded_shape(&req).unwrap().format,
+        PixelFormat::Rgba8
+    );
+    let ycc = plain.as_u8().unwrap();
+    let rgb = image.as_u8().unwrap();
+    for (a, b) in ycc.chunks(4).zip(rgb.chunks(4)) {
+        let (y, cb, cr) = (
+            f64::from(a[0]),
+            f64::from(a[1]) - 128.0,
+            f64::from(a[2]) - 128.0,
+        );
+        let want = [
+            y + 1.402 * cr,
+            y - 0.344_136 * cb - 0.714_136 * cr,
+            y + 1.772 * cb,
+        ];
+        for (w, &got) in want.iter().zip(&b[..3]) {
+            assert!((w.clamp(0.0, 255.0) - f64::from(got)).abs() <= 0.5 + 1e-3);
+        }
+        assert_eq!(a[3], b[3]);
+    }
+    // The same into a caller's buffer, at 16 bits.
+    let req = req.format(PixelFormat::Rgba16);
+    let mut buf = vec![0u16; 8 * 8 * 4];
+    let out = ImageMut::new_u16(&mut buf, 8, 8, 32);
+    decoder.decode_into(&parsed, &f, &req, out).unwrap();
+    for (&wide, &narrow) in buf.iter().zip(rgb) {
+        assert!((i32::from(wide) - i32::from(narrow) * 257).abs() <= 128);
+    }
+}
+
+/// A monochrome ICC profile converts grey through its curve; a profile
+/// outside the restricted set, or one damaged, fails the decode before
+/// anything is decoded, and only where sRGB is asked for.
+#[test]
+fn srgb_applies_a_monochrome_profile() {
+    let px = busy_image(8, 8, 1, 5);
+    let cs = lossless(&px, 1);
+    let mut profile = vec![0u8; 128];
+    profile[12..16].copy_from_slice(b"scnr");
+    profile[16..20].copy_from_slice(b"GRAY");
+    profile[20..24].copy_from_slice(b"XYZ ");
+    profile.extend_from_slice(&1u32.to_be_bytes());
+    profile.extend_from_slice(b"kTRC");
+    profile.extend_from_slice(&144u32.to_be_bytes());
+    profile.extend_from_slice(&14u32.to_be_bytes());
+    // A gamma of 1.8 (461 / 256).
+    profile.extend_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\xCD");
+    let size = profile.len() as u32;
+    profile[..4].copy_from_slice(&size.to_be_bytes());
+    let mut colr = vec![2, 0, 0];
+    colr.extend_from_slice(&profile);
+    let f = jp2_file(&cs, 1, &[(b"colr", colr.clone())]);
+    let parsed = Codestream::parse(&f, Mode::Strict).unwrap();
+    let mut decoder = Decoder::new();
+    let image = decoder
+        .decode(&parsed, &f, &DecodeRequest::new().srgb(true))
+        .unwrap();
+    assert_eq!(image.format(), PixelFormat::Gray8);
+    for (&v, &got) in px.iter().zip(image.as_u8().unwrap()) {
+        let linear = (f64::from(v) / 255.0).powf(461.0 / 256.0);
+        let want = crate::colour::encode_srgb(linear) * 255.0;
+        assert_eq!(f64::from(got), want.round(), "{v}");
+    }
+    // A printer profile.
+    let mut printer = colr.clone();
+    printer[3 + 12..3 + 16].copy_from_slice(b"prtr");
+    let f = jp2_file(&cs, 1, &[(b"colr", printer)]);
+    let parsed = Codestream::parse(&f, Mode::Strict).unwrap();
+    let req = DecodeRequest::new().srgb(true);
+    assert!(matches!(
+        parsed.decoded_shape(&req),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(decoder.decode(&parsed, &f, &DecodeRequest::new()).is_ok());
+    // A profile cut short.
+    let f = jp2_file(&cs, 1, &[(b"colr", colr[..100].to_vec())]);
+    let parsed = Codestream::parse(&f, Mode::Strict).unwrap();
+    assert!(matches!(
+        decoder.decode(&parsed, &f, &req),
+        Err(Error::Invalid {
+            what: "ICC profile",
+            ..
+        })
+    ));
+}
+
+/// sRGB is refused with components named, which turn the channels off,
+/// and by decode_planes, whose planes are components.
+#[test]
+fn srgb_needs_the_channels() {
+    let cs = lossless(&busy_image(8, 8, 3, 1), 3);
+    let parsed = Codestream::parse(&cs, Mode::Strict).unwrap();
+    let mut decoder = Decoder::new();
+    let named = DecodeRequest::new().srgb(true).components(0..3);
+    assert!(matches!(
+        decoder.decode(&parsed, &cs, &named),
+        Err(Error::InvalidRequest(_))
+    ));
+    assert!(parsed.decoded_shape(&named).is_err());
+    assert!(matches!(
+        decoder.decode_planes(&parsed, &cs, &DecodeRequest::new().srgb(true)),
+        Err(Error::InvalidRequest(_))
+    ));
+    // sYCC needs three channels, which a file of one does not have: the
+    // shape says so before anything is decoded.
+    let grey = lossless(&busy_image(8, 8, 1, 1), 1);
+    let f = jp2_file(&grey, 1, &[(b"colr", vec![1, 0, 0, 0, 0, 0, 18])]);
+    let short = Codestream::parse(&f, Mode::Strict).unwrap();
+    let req = DecodeRequest::new().srgb(true);
+    let missing = Err(Error::Invalid {
+        what: "JP2 colour channels",
+        offset: 0,
+    });
+    assert_eq!(short.decoded_shape(&req).map(|_| ()), missing);
+    assert_eq!(decoder.decode(&short, &f, &req).map(|_| ()), missing);
+    // A raw codestream says nothing of its colours, which are left as
+    // they are.
+    let plain = decoder.decode(&parsed, &cs, &DecodeRequest::new()).unwrap();
+    let srgb = decoder
+        .decode(&parsed, &cs, &DecodeRequest::new().srgb(true))
+        .unwrap();
+    assert_eq!(plain.as_u8(), srgb.as_u8());
+}
+
+/// Components subsampled on the grid upsample to the image's size, each
+/// pixel taking the sample at or before it, for pixels, planes and regions
+/// alike; without upsampling, interleaving them is refused.
+#[test]
+fn subsampled_components_upsample_to_the_image() {
+    // Two components over 1..8 by 1..8, the second subsampled 2 by 2: its
+    // samples lie at even places, the first at 2 on the grid.
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [8u32, 8, 1, 1, 8, 8, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 2, 7, 1, 1, 7, 2, 2]);
+    segment(&mut b, 0xFF51, &siz);
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    segment(&mut b, 0xFF5C, &[2 << 5, 9 << 3, 9 << 3, 9 << 3, 9 << 3]);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    assert!(matches!(
+        decoder.decode(&cs, &b, &DecodeRequest::new()),
+        Err(Error::InvalidRequest(_))
+    ));
+    let req = DecodeRequest::new().upsample(true);
+    let image = decoder.decode(&cs, &b, &req).unwrap();
+    assert_eq!((image.width(), image.height()), (7, 7));
+    assert_eq!(image.format(), PixelFormat::GrayAlpha8);
+    let planes = decoder.decode_planes(&cs, &b, &req).unwrap();
+    for p in planes.planes() {
+        assert_eq!((p.width(), p.height(), p.origin()), (7, 7, (1, 1)));
+    }
+    // A pixel between the second component's samples, which the region
+    // alone does not hold, takes the one before it.
+    let one = DecodeRequest::new().upsample(true).region(2, 2, 1, 1);
+    let planes = decoder.decode_planes(&cs, &b, &one).unwrap();
+    assert!(
+        planes
+            .planes()
+            .iter()
+            .all(|p| (p.width(), p.height()) == (1, 1))
+    );
+    assert_eq!(cs.decoded_shape(&one).unwrap().width, 1);
+}

@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::codestream::{Codestream, Rect, Siz};
+use crate::colour::Conversion;
 use crate::error::Warnings;
 use crate::executor::Executor;
 use crate::limits::clear_for;
@@ -67,6 +68,8 @@ pub struct DecodeRequest<'a> {
     cancel: Option<&'a AtomicBool>,
     region: Option<(u32, u32, u32, u32)>,
     executor: Option<Exec<'a>>,
+    srgb: bool,
+    upsample: bool,
 }
 
 /// An executor a request holds.
@@ -179,9 +182,10 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// The rectangle is in the samples of the first component asked for,
     /// which are the pixels wherever the components asked for are of one
-    /// size. With [`Decoder::decode_planes`] and components subsampled
-    /// otherwise, each plane holds its component's samples that lie where
-    /// the rectangle does on the image.
+    /// size, or in the image's pixels where the request
+    /// [upsamples](Self::upsample). With [`Decoder::decode_planes`] and
+    /// components subsampled otherwise, each plane holds its component's
+    /// samples that lie where the rectangle does on the image.
     ///
     /// ```
     /// # let grey = vec![128u8; 8 * 8];
@@ -212,6 +216,77 @@ impl<'a> DecodeRequest<'a> {
     pub fn executor(mut self, executor: &'a dyn Executor) -> Self {
         self.executor = Some(Exec(executor));
         self
+    }
+
+    /// Converts the image's colours to sRGB, and a greyscale image's grey
+    /// to the sRGB greyscale of T.800 Table I.10, as T.800 Annex I has a
+    /// JP2 reader interpret them and ITU-T T.803 Annex G tests: for
+    /// [`Decoder::decode`] and [`Decoder::decode_into`], whose
+    /// [`decode_planes`](Decoder::decode_planes) refuses it, since its
+    /// planes are the components. It upsamples as
+    /// [`upsample`](Self::upsample) does.
+    ///
+    /// The colour space is the first colour specification box's (T.800
+    /// I.3.3), applied to the channels the palette and the channel
+    /// definitions make, the colours in their order and opacity left as it
+    /// is:
+    ///
+    /// - sYCC (enumerated space 18) is converted by the inverse of IEC
+    ///   61966-2-1 Amd 1's matrix.
+    /// - A restricted ICC profile, a monochrome or three-component
+    ///   matrix-based input or display profile (I.3.2), takes the channels
+    ///   through its curves, and matrix, to XYZ under D50, whence the
+    ///   linear Bradford adaptation to D65 and IEC 61966-2-1's matrix and
+    ///   curve give sRGB (J.8.3).
+    /// - sRGB (16) and greyscale (17) are left as they are, as are the
+    ///   channels of a raw codestream or of a JP2 file with no colour
+    ///   specification.
+    ///
+    /// Samples are mapped to the colour space as T.800 I.5.3.3 maps them:
+    /// unsigned ones over their range, signed ones (which T.800 discourages)
+    /// from the space's zero over their positive half, the rest clipped.
+    /// The arithmetic is in `f64` and each pixel is rounded once, to the
+    /// depth of the request's format or, without one, to 16 bits where a
+    /// channel is deeper than 8 and to 8 otherwise. The decode fails with
+    /// [`Error::Unsupported`] for another enumerated space or an ICC
+    /// profile outside the restricted set, [`Error::Invalid`] for a profile
+    /// that cannot be read or fewer channels than the space has colours,
+    /// and [`Error::InvalidRequest`] where the request names
+    /// [`components`](Self::components), which turns the channels off.
+    ///
+    /// ```
+    /// # let grey = vec![128u8; 8 * 8];
+    /// # let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    /// #     .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+    /// let req = pnj2k::DecodeRequest::new().srgb(true);
+    /// let image = pnj2k::Decoder::new().decode(&cs, &bytes, &req)?;
+    /// assert_eq!(image.format(), pnj2k::PixelFormat::Gray8);
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    #[must_use]
+    pub fn srgb(mut self, srgb: bool) -> Self {
+        self.srgb = srgb;
+        self
+    }
+
+    /// Upsamples components subsampled on the reference grid to the
+    /// image's size there, at the resolution decoded, so that every
+    /// component, and every channel, gives one sample per pixel: each pixel
+    /// takes the sample of its component at or before it on the grid,
+    /// clamped to the component's samples. Component registration (CRG)
+    /// offsets are ignored. [`region`](Self::region) is then in the
+    /// image's pixels, and [`Decoder::decode_planes`] gives every plane at
+    /// the image's size.
+    #[must_use]
+    pub fn upsample(mut self, upsample: bool) -> Self {
+        self.upsample = upsample;
+        self
+    }
+
+    /// Whether the decode upsamples its components to the image's size.
+    fn upsamples(&self) -> bool {
+        self.upsample || self.srgb
     }
 
     /// The threads the decode spreads over.
@@ -426,12 +501,53 @@ fn decode_area(siz: &Siz, req: &DecodeRequest<'_>, first: usize) -> Result<Rect,
         Some(((first * e) as u32, (last * e).min(u64::from(hi)) as u32))
     };
     let comp = siz.components[first];
+    // Upsampled, the region is in the image's pixels.
+    let (dx, dy) = if req.upsamples() {
+        (1, 1)
+    } else {
+        (comp.dx, comp.dy)
+    };
     match (
-        axis(image.x0, image.x1, x, width, comp.dx),
-        axis(image.y0, image.y1, y, height, comp.dy),
+        axis(image.x0, image.x1, x, width, dx),
+        axis(image.y0, image.y1, y, height, dy),
     ) {
         (Some((x0, x1)), Some((y0, y1))) => Ok(Rect { x0, y0, x1, y1 }),
         _ => Err(Error::InvalidRequest("the region lies outside the image")),
+    }
+}
+
+/// The pixels a decode upsampled to the image's size gives, on the image's
+/// grid at the resolution decoded: those of `area`, the area of the
+/// image or of its region on the reference grid.
+fn pixel_rect(reduce: u8, area: Rect) -> Rect {
+    let e = 1u64 << reduce;
+    Rect {
+        x0: ceil_div(area.x0, e),
+        y0: ceil_div(area.y0, e),
+        x1: ceil_div(area.x1, e),
+        y1: ceil_div(area.y1, e),
+    }
+}
+
+/// `area`, a region's on the reference grid, widened left and up so that
+/// each of `comps` holds, within it, the sample at or before each of the
+/// region's pixels: a pixel at `u` on the grid at the resolution decoded
+/// takes a sample from as far back as `u - d + 1`, `d` the largest
+/// subsampling. It stops at the image's edge.
+fn widen_for_upsampling(siz: &Siz, comps: &Range<u16>, reduce: u8, area: Rect) -> Rect {
+    let (dx, dy) = comps.clone().fold((1u8, 1u8), |(x, y), c| {
+        let k = siz.components[usize::from(c)];
+        (x.max(k.dx), y.max(k.dy))
+    });
+    let back = |edge: u32, at: u32, d: u8| -> u32 {
+        let pixel = ceil_div(at, 1u64 << reduce);
+        let from = u64::from(pixel.saturating_sub(u32::from(d) - 1)) << reduce;
+        from.max(u64::from(edge)).min(u64::from(at)) as u32
+    };
+    Rect {
+        x0: back(siz.x0, area.x0, dx),
+        y0: back(siz.y0, area.y0, dy),
+        ..area
     }
 }
 
@@ -471,7 +587,8 @@ impl Decoder {
     /// For a JP2 file whose header has a palette or channel definitions,
     /// and a request that names no components, the pixels are the file's
     /// channels: palette indices are looked up and colour channels put in
-    /// the order the channel definitions give, opacity after them.
+    /// the order the channel definitions give, opacity after them. A
+    /// request for [sRGB](DecodeRequest::srgb) then converts the colours.
     ///
     /// # Errors
     ///
@@ -486,8 +603,10 @@ impl Decoder {
     /// the working memory together pass
     /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes);
     /// [`Error::Invalid`] for a JP2 component mapping that names a component
-    /// or palette column the file does not have; [`Error::Cancelled`]; and
-    /// in strict mode [`Error::Strict`].
+    /// or palette column the file does not have; [`Error::Cancelled`]; in
+    /// strict mode [`Error::Strict`]; and for a request that asks for
+    /// [sRGB](DecodeRequest::srgb), the errors it lists, checked before
+    /// anything is decoded.
     pub fn decode(
         &mut self,
         cs: &Codestream,
@@ -516,6 +635,9 @@ impl Decoder {
         out.planes = image_channels(cs, req, std::mem::take(&mut out.planes))?;
         let format = choose_format(&out.planes, req)?;
         let (w, h) = same_size(out.planes.iter().map(|p| (p.width, p.height)))?;
+        if let Some(c) = &shape.conversion {
+            c.convert(&mut out.planes, format.bits())?;
+        }
         if (format, w, h) != (shape.format, shape.width, shape.height) {
             return Err(Error::InvalidRequest(
                 "the planes differ from the shape the headers give",
@@ -593,6 +715,9 @@ impl Decoder {
         run.planes = image_channels(cs, req, std::mem::take(&mut run.planes))?;
         let format = choose_format(&run.planes, req)?;
         let (w, h) = same_size(run.planes.iter().map(|p| (p.width, p.height)))?;
+        if let Some(c) = &shape.conversion {
+            c.convert(&mut run.planes, format.bits())?;
+        }
         if (format, w, h) != (shape.format, shape.width, shape.height) {
             return Err(Error::InvalidRequest(
                 "the planes differ from the shape the headers give",
@@ -610,15 +735,26 @@ impl Decoder {
     /// precision and signedness: exact output for any Part 1 image, unless
     /// the request asks for [fixed point](DecodeRequest::fixed_point).
     ///
+    /// Where the request [upsamples](DecodeRequest::upsample), every plane
+    /// is at the image's size.
+    ///
     /// # Errors
     ///
-    /// As [`decode`](Self::decode), less the errors about pixel formats.
+    /// As [`decode`](Self::decode), less the errors about pixel formats,
+    /// and [`Error::InvalidRequest`] where the request asks for
+    /// [sRGB](DecodeRequest::srgb), which converts channels, not
+    /// components.
     pub fn decode_planes(
         &mut self,
         cs: &Codestream,
         data: &[u8],
         req: &DecodeRequest<'_>,
     ) -> Result<Planes, Error> {
+        if req.srgb {
+            return Err(Error::InvalidRequest(
+                "decode_planes gives components, which no colour conversion applies to",
+            ));
+        }
         self.run_planes(cs, data, req, 0)
     }
 
@@ -695,11 +831,21 @@ impl Decoder {
         let mut planes = Vec::with_capacity(comps.len());
         // The planes, and the list of them.
         let mut bytes = extra.saturating_add((comps.len() * size_of::<Plane>()) as u64);
+        let pixels = if req.upsamples() {
+            Some(upsampled_rect(cs, req, comps.start)?)
+        } else {
+            None
+        };
         for c in comps.clone() {
             let comp = siz.components[usize::from(c)];
             let rect = comp_area(siz, usize::from(c), req.reduce, area);
             let wide = comp.precision > if req.float_planes { 16 } else { I32_PRECISION };
-            bytes = bytes.saturating_add(rect.area() * if wide { 8 } else { 4 });
+            let size = if wide { 8 } else { 4 };
+            bytes = bytes.saturating_add(rect.area() * size);
+            // An upsampled plane is made beside the component's.
+            if let Some(p) = pixels {
+                bytes = bytes.saturating_add(p.area() * size);
+            }
             planes.push((rect, comp, wide));
         }
         bytes = bytes
@@ -746,6 +892,16 @@ impl Decoder {
                     &mut w,
                 )?;
             }
+        }
+        if let Some(out) = pixels {
+            planes = planes
+                .into_iter()
+                .zip(comps)
+                .map(|(p, c)| {
+                    let k = siz.components[usize::from(c)];
+                    p.upsample(k.dx.into(), k.dy.into(), out)
+                })
+                .collect::<Result<_, _>>()?;
         }
         Ok(Planes {
             planes,
@@ -1830,7 +1986,10 @@ fn requested(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<(Range<u16>, Re
             "more levels discarded than a codestream can have",
         ));
     }
-    let area = decode_area(&cs.siz, req, usize::from(comps.start))?;
+    let mut area = decode_area(&cs.siz, req, usize::from(comps.start))?;
+    if req.upsamples() && req.region.is_some() {
+        area = widen_for_upsampling(&cs.siz, &comps, req.reduce, area);
+    }
     if comps
         .clone()
         .any(|c| comp_area(&cs.siz, usize::from(c), req.reduce, area).is_empty())
@@ -1842,6 +2001,12 @@ fn requested(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<(Range<u16>, Re
     Ok((comps, area))
 }
 
+/// The pixels a decode that upsamples gives, on the image's grid at the
+/// resolution decoded.
+fn upsampled_rect(cs: &Codestream, req: &DecodeRequest<'_>, first: u16) -> Result<Rect, Error> {
+    decode_area(&cs.siz, req, usize::from(first)).map(|area| pixel_rect(req.reduce, area))
+}
+
 /// What a decode into pixels gives, worked out from the headers before
 /// anything is decoded.
 struct Shape {
@@ -1851,8 +2016,10 @@ struct Shape {
     /// Whether the lines go straight into 8-bit pixels, with no planes.
     fused: bool,
     /// The bytes of the planes a JP2 palette makes of the components'
-    /// planes, held beside them.
+    /// planes, held beside them, and of those a colour conversion makes.
     mapped: u64,
+    /// The colour conversion the request asks for.
+    conversion: Option<Conversion>,
 }
 
 impl Shape {
@@ -2098,17 +2265,22 @@ fn tier1_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
 
 /// The format and size of a decode whose lines can go straight into
 /// 8-bit pixels, or `None` where it needs planes first; `comps` are the
-/// components the request decodes and `area` the area it decodes.
+/// components the request decodes, `area` the area it decodes and
+/// `conversion` the colour conversion it asks for.
 fn fused_shape(
     cs: &Codestream,
     req: &DecodeRequest<'_>,
     comps: &Range<u16>,
     area: Rect,
+    conversion: Option<&Conversion>,
 ) -> Option<(PixelFormat, u32, u32)> {
     if let Some(h) = cs.jp2_header()
         && req.components.is_none()
         && (h.palette.is_some() || !h.channels.is_empty())
     {
+        return None;
+    }
+    if conversion.is_some_and(|c| !c.keeps_unsigned()) {
         return None;
     }
     let siz = &cs.siz;
@@ -2163,22 +2335,38 @@ pub(crate) fn decoded_shape(
 /// cannot give pixels.
 fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
     let (comps, area) = requested(cs, req)?;
-    if let Some((format, width, height)) = fused_shape(cs, req, &comps, area) {
+    let conversion = if req.srgb {
+        if req.components.is_some() {
+            return Err(Error::InvalidRequest(
+                "sRGB converts the image's channels, which naming components turns off",
+            ));
+        }
+        Some(Conversion::of(cs.jp2_header())?)
+    } else {
+        None
+    };
+    if let Some((format, width, height)) = fused_shape(cs, req, &comps, area, conversion.as_ref()) {
         return Ok(Shape {
             format,
             width,
             height,
             fused: true,
             mapped: 0,
+            conversion: None,
         });
     }
     let siz = &cs.siz;
+    let pixels = if req.upsamples() {
+        Some(upsampled_rect(cs, req, comps.start)?)
+    } else {
+        None
+    };
     // The planes a decode makes, as width, height and precision, then the
     // channels a JP2 file's component mapping makes of them.
     let mut mapped = 0u64;
     let mut planes: Vec<(u32, u32, u8)> = comps
         .map(|c| {
-            let rect = comp_area(siz, usize::from(c), req.reduce, area);
+            let rect = pixels.unwrap_or_else(|| comp_area(siz, usize::from(c), req.reduce, area));
             (
                 rect.width(),
                 rect.height(),
@@ -2217,12 +2405,18 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
     }
     let format = format_for(planes.len(), planes.iter().any(|p| p.2 > 8), req)?;
     let (width, height) = same_size(planes.iter().map(|p| (p.0, p.1)))?;
+    if let Some(c) = &conversion {
+        c.check_channels(planes.len())?;
+        let samples = u64::from(width) * u64::from(height);
+        mapped = mapped.saturating_add(c.bytes(samples));
+    }
     Ok(Shape {
         format,
         width,
         height,
         fused: false,
         mapped,
+        conversion,
     })
 }
 

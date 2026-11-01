@@ -66,9 +66,9 @@ pub struct Jp2Header {
     /// where the file has a default display resolution box.
     pub display_resolution: Option<Resolution>,
     /// The colour specification boxes of methods 1 and 2, in file order.
-    /// A JP2 reader uses the first and ignores the rest (T.800 I.3.3): a
-    /// later box that is cut short is left out rather than failing the
-    /// parse.
+    /// A JP2 reader uses the first and ignores the rest (T.800 I.3.3), as
+    /// [`DecodeRequest::srgb`](crate::DecodeRequest::srgb) does: a later
+    /// box that is cut short is left out rather than failing the parse.
     /// Boxes of other methods are ignored whole, as I.5.3.3 says, and the
     /// precedence and approximation fields of every box are ignored.
     pub colour: Vec<Colour>,
