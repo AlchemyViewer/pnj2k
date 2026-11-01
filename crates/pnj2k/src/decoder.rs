@@ -24,7 +24,7 @@ use crate::output::{
     self, Decoded, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach, Samples, SamplesMut,
 };
 use crate::pipeline::{self, Chain, Ctx, Lane, Ops, Setup};
-use crate::tier1::{self, Block, MAX_PLANES};
+use crate::tier1;
 use crate::tier2::{self, Keep, Packets, TilePackets};
 use crate::tile::{Contribution, Tile, TileParams, component_rect, rect_at_level};
 use crate::transform::kernels::{self, FIX};
@@ -886,9 +886,20 @@ impl Decoder {
         let counted = self.counted.saturating_add(bytes);
         limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
         let mut work: Vec<Option<(Work, Rect)>> = (0..n).map(|_| None).collect();
+        let mut ctx = Ctx {
+            data,
+            tile,
+            tile_index: t,
+            t1: &mut self.t1,
+            gather: &mut self.gather,
+            w,
+            layers: req.layers.unwrap_or(u16::MAX),
+            cancel: req.cancel,
+            level: self.level,
+        };
         for (c, slot) in work.iter_mut().enumerate() {
             if self.needed[c] {
-                *slot = Some(self.component(data, p, t, c, req, tile, w, cs)?);
+                *slot = Some(component(&mut ctx, cs, p, c, req.reduce)?);
             }
         }
         if mct {
@@ -954,164 +965,109 @@ impl Decoder {
         }
         works.saturating_add(beside)
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn component(
-        &mut self,
-        data: &[u8],
-        p: &TileParams,
-        t: u32,
-        c: usize,
-        req: &DecodeRequest<'_>,
-        tile: &Tile,
-        w: &mut Warnings,
-        cs: &Codestream,
-    ) -> Result<(Work, Rect), Error> {
-        let tc = tile.comps[c];
-        let cp = &p.comps[c];
-        let top = tc.levels - req.reduce;
-        let region = tile.comp_resolutions(c)[usize::from(top)].rect;
-        let wide = wide_work(cs, p, tile, c, top);
-        let work = match (cp.style.reversible, wide) {
-            (true, true) => {
-                Work::I64(self.decode_component::<i64>(data, p, t, c, top, req, tile, w)?)
+/// Decodes component `c` of the tile `ctx` holds whole, discarding `reduce`
+/// levels, giving its samples and the region they cover.
+fn component(
+    ctx: &mut Ctx<'_>,
+    cs: &Codestream,
+    p: &TileParams,
+    c: usize,
+    reduce: u8,
+) -> Result<(Work, Rect), Error> {
+    let tile = ctx.tile;
+    let top = tile.comps[c].levels - reduce;
+    let region = tile.comp_resolutions(c)[usize::from(top)].rect;
+    let work = match (p.comps[c].style.reversible, wide_work(cs, p, tile, c, top)) {
+        (true, true) => Work::I64(decode_component(ctx, p, c, top)?),
+        (true, false) => Work::I32(decode_component(ctx, p, c, top)?),
+        (false, true) => Work::F64(decode_component(ctx, p, c, top)?),
+        (false, false) => Work::F32(decode_component(ctx, p, c, top)?),
+    };
+    Ok((work, region))
+}
+
+/// Decodes component `c` of the tile `ctx` holds whole up to resolution
+/// `top`: every subband's code-blocks, then the levels of synthesis.
+fn decode_component<T: FromCoefficient>(
+    ctx: &mut Ctx<'_>,
+    p: &TileParams,
+    c: usize,
+    top: u8,
+) -> Result<Vec<T>, Error> {
+    let tile = ctx.tile;
+    let cp = &p.comps[c];
+    let roi = u32::from(cp.roi_shift);
+    let resolutions = tile.comp_resolutions(c);
+    let mut bands: Vec<Vec<Vec<T>>> = Vec::with_capacity(usize::from(top) + 1);
+    for res in &resolutions[..=usize::from(top)] {
+        let mut list = Vec::with_capacity(usize::from(res.band_count));
+        for band in tile.res_bands(res) {
+            let bw = band.rect.width() as usize;
+            let mut buf = output::filled(area_len(band.rect)?, T::default())?;
+            let half_step = band.step / 2.0;
+            for blk in tile.band_blocks(band) {
+                if !ctx.decode_block(band, blk, roi, cp.style.block_style)? {
+                    continue;
+                }
+                let ox = (blk.rect.x0 - band.rect.x0) as usize;
+                let oy = (blk.rect.y0 - band.rect.y0) as usize;
+                for y in 0..blk.rect.height() as usize {
+                    let row = (oy + y) * bw + ox;
+                    for x in 0..blk.rect.width() as usize {
+                        let (m, neg) = ctx.coefficient(x, y, roi);
+                        buf[row + x] = T::from_coefficient(m, neg, half_step);
+                    }
+                }
             }
-            (true, false) => {
-                Work::I32(self.decode_component::<i32>(data, p, t, c, top, req, tile, w)?)
-            }
-            (false, true) => {
-                Work::F64(self.decode_component::<f64>(data, p, t, c, top, req, tile, w)?)
-            }
-            (false, false) => {
-                Work::F32(self.decode_component::<f32>(data, p, t, c, top, req, tile, w)?)
+            list.push(buf);
+        }
+        bands.push(list);
+    }
+
+    let mut cur = std::mem::take(&mut bands[0][0]);
+    let mut cur_rect = resolutions[0].rect;
+    let (mut out, mut line, mut ext) = (Vec::new(), Vec::new(), Vec::new());
+    let levels = resolutions[1..=usize::from(top)].iter().zip(&bands[1..]);
+    for (res, coefficients) in levels {
+        ctx.cancelled()?;
+        let rb = tile.res_bands(res);
+        let view = |i: usize| {
+            let b = &rb[i];
+            BandBuf {
+                x0: b.rect.x0,
+                y0: b.rect.y0,
+                width: b.rect.width(),
+                height: b.rect.height(),
+                data: &coefficients[i][..],
             }
         };
-        Ok((work, region))
+        let ll = BandBuf {
+            x0: cur_rect.x0,
+            y0: cur_rect.y0,
+            width: cur_rect.width(),
+            height: cur_rect.height(),
+            data: &cur,
+        };
+        let rr = res.rect;
+        out.clear();
+        out.try_reserve_exact(area_len(rr)?)
+            .map_err(|_| output::NO_MEMORY)?;
+        synthesize_level(
+            &ll,
+            &view(0),
+            &view(1),
+            &view(2),
+            (rr.x0, rr.y0, rr.x1, rr.y1),
+            &mut out,
+            &mut line,
+            &mut ext,
+        );
+        std::mem::swap(&mut cur, &mut out);
+        cur_rect = rr;
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn decode_component<T: FromCoefficient>(
-        &mut self,
-        data: &[u8],
-        p: &TileParams,
-        t: u32,
-        c: usize,
-        top: u8,
-        req: &DecodeRequest<'_>,
-        tile: &Tile,
-        w: &mut Warnings,
-    ) -> Result<Vec<T>, Error> {
-        let cp = &p.comps[c];
-        let roi = u32::from(cp.roi_shift);
-        let layers = req.layers.unwrap_or(u16::MAX);
-        let resolutions = tile.comp_resolutions(c);
-        let mut bands: Vec<Vec<Vec<T>>> = Vec::with_capacity(usize::from(top) + 1);
-        for res in &resolutions[..=usize::from(top)] {
-            let mut list = Vec::with_capacity(usize::from(res.band_count));
-            for band in tile.res_bands(res) {
-                let bw = band.rect.width() as usize;
-                let mut buf = output::filled(area_len(band.rect)?, T::default())?;
-                let half_step = band.step / 2.0;
-                for blk in tile.band_blocks(band) {
-                    if blk.passes == 0 {
-                        continue;
-                    }
-                    req.cancelled()?;
-                    let planes = band.mb + roi as i32 - i32::from(blk.zero_planes);
-                    if planes <= 0 {
-                        continue;
-                    }
-                    if planes as u32 > MAX_PLANES {
-                        return Err(Error::Unsupported("code-blocks of more than 62 bit-planes"));
-                    }
-                    self.gather.clear();
-                    for k in tile.block_contributions(blk) {
-                        if k.layer >= layers {
-                            break;
-                        }
-                        self.gather.push(*k);
-                    }
-                    let faults = self.t1.decode(
-                        data,
-                        &Block {
-                            width: blk.rect.width(),
-                            height: blk.rect.height(),
-                            orient: band.orient,
-                            style: cp.style.block_style,
-                            planes: planes as u32,
-                            contributions: &self.gather,
-                        },
-                    );
-                    if faults.marker {
-                        w.push(Warning::MarkerInCodeBlock { tile: t })?;
-                    }
-                    if faults.too_many_passes {
-                        w.push(Warning::TooManyPasses { tile: t })?;
-                    }
-                    if faults.segmentation {
-                        w.push(Warning::BadSegmentationSymbol { tile: t })?;
-                    }
-                    let ox = (blk.rect.x0 - band.rect.x0) as usize;
-                    let oy = (blk.rect.y0 - band.rect.y0) as usize;
-                    for y in 0..blk.rect.height() as usize {
-                        let row = (oy + y) * bw + ox;
-                        for x in 0..blk.rect.width() as usize {
-                            let (mut m, neg) = self.t1.coefficient(x, y);
-                            if roi > 0 && roi < 63 && m >> (roi + 1) != 0 {
-                                m >>= roi;
-                            }
-                            buf[row + x] = T::from_coefficient(m, neg, half_step);
-                        }
-                    }
-                }
-                list.push(buf);
-            }
-            bands.push(list);
-        }
-
-        let mut cur = std::mem::take(&mut bands[0][0]);
-        let mut cur_rect = resolutions[0].rect;
-        let (mut out, mut line, mut ext) = (Vec::new(), Vec::new(), Vec::new());
-        let levels = resolutions[1..=usize::from(top)].iter().zip(&bands[1..]);
-        for (res, coefficients) in levels {
-            req.cancelled()?;
-            let rb = tile.res_bands(res);
-            let view = |i: usize| {
-                let b = &rb[i];
-                BandBuf {
-                    x0: b.rect.x0,
-                    y0: b.rect.y0,
-                    width: b.rect.width(),
-                    height: b.rect.height(),
-                    data: &coefficients[i][..],
-                }
-            };
-            let ll = BandBuf {
-                x0: cur_rect.x0,
-                y0: cur_rect.y0,
-                width: cur_rect.width(),
-                height: cur_rect.height(),
-                data: &cur,
-            };
-            let rr = res.rect;
-            out.clear();
-            out.try_reserve_exact(area_len(rr)?)
-                .map_err(|_| output::NO_MEMORY)?;
-            synthesize_level(
-                &ll,
-                &view(0),
-                &view(1),
-                &view(2),
-                (rr.x0, rr.y0, rr.x1, rr.y1),
-                &mut out,
-                &mut line,
-                &mut ext,
-            );
-            std::mem::swap(&mut cur, &mut out);
-            cur_rect = rr;
-        }
-        Ok(cur)
-    }
+    Ok(cur)
 }
 
 /// Reads every tile's packets from `data` into `packets`, every layer and

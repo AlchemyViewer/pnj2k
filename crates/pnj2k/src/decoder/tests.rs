@@ -759,3 +759,37 @@ fn a_warm_decoder_debugs_briefly() {
     assert!(text.starts_with("Decoder"), "{text}");
     assert!(text.len() < 100, "{} bytes", text.len());
 }
+
+/// A code-block none of whose passes lie in the layers a decode takes is
+/// not decoded, in a tile decoded whole as in one decoded line by line:
+/// here one of more bit-planes than Tier-1 holds, in packets an extended
+/// codestream kept for every layer.
+#[test]
+fn a_block_with_no_pass_in_the_layers_taken_is_not_decoded() {
+    let spec = Spec {
+        precisions: &[8],
+        mct: false,
+        levels: 1,
+        reversible: true,
+        style: 0,
+        guard: 7,
+        exponent: 31,
+        mantissa: 0,
+        roi: &[(0, 100)],
+    };
+    // 37 bit-planes, 100 more for the shift, 74 of them zero: 63.
+    let mut rng = Rng::new(5);
+    let data = coded(&spec, |_, _, _| (74, 4, rng.bytes(20)));
+    let mut cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    let r = decoder.decode_planes(&cs, &data, &DecodeRequest::new());
+    assert!(matches!(r, Err(Error::Unsupported(_))), "{:?}", r.err());
+    cs.extend(&data).unwrap();
+    let planes = decoder
+        .decode_planes(&cs, &data, &DecodeRequest::new().layers(0))
+        .unwrap();
+    assert_eq!(
+        planes.planes()[0].samples(),
+        &Samples::I32(vec![128; 64 * 64])
+    );
+}

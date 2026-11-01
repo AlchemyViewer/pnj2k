@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::codestream::Rect;
 use crate::error::Warnings;
 use crate::tier1::{self, Block, MAX_PLANES};
-use crate::tile::{Band, Contribution, Orient, Tile};
+use crate::tile::{Band, CodeBlock, Contribution, Orient, Tile};
 use crate::transform::kernels::{self, FIX, K};
 use crate::transform::vector;
 use crate::{Error, Warning};
@@ -160,7 +160,8 @@ const MARGIN: isize = 4;
 /// Lines a level keeps.
 const RING: usize = 8;
 
-/// What decoding a strip of code-blocks needs.
+/// What decoding a tile-component's code-blocks needs, a strip at a time
+/// or a tile decoded whole.
 pub(crate) struct Ctx<'a> {
     pub(crate) data: &'a [u8],
     pub(crate) tile: &'a Tile,
@@ -176,12 +177,84 @@ pub(crate) struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn cancelled(&self) -> Result<(), Error> {
+    pub(crate) fn cancelled(&self) -> Result<(), Error> {
         if self.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             Err(Error::Cancelled)
         } else {
             Ok(())
         }
+    }
+
+    /// Decodes code-block `cb` of `band` with Tier-1, under a
+    /// region-of-interest shift of `roi` and code-block style `style`,
+    /// giving whether it did: a block with no pass in the layers the
+    /// decode takes, or no bit-plane, is left undecoded, its coefficients
+    /// all zero. Its coefficients are then read with
+    /// [`coefficient`](Self::coefficient).
+    pub(crate) fn decode_block(
+        &mut self,
+        band: &Band,
+        cb: &CodeBlock,
+        roi: u32,
+        style: u8,
+    ) -> Result<bool, Error> {
+        self.cancelled()?;
+        self.gather.clear();
+        let mut passes = 0u32;
+        if cb.passes > 0 {
+            for c in self.tile.block_contributions(cb) {
+                if c.layer >= self.layers {
+                    break;
+                }
+                passes += u32::from(c.passes);
+                self.gather.push(*c);
+            }
+        }
+        let planes = band.mb + roi as i32 - i32::from(cb.zero_planes);
+        if passes == 0 || planes <= 0 {
+            return Ok(false);
+        }
+        if planes as u32 > MAX_PLANES {
+            return Err(Error::Unsupported("code-blocks of more than 62 bit-planes"));
+        }
+        let blk = Block {
+            width: cb.rect.width(),
+            height: cb.rect.height(),
+            orient: band.orient,
+            style,
+            planes: planes as u32,
+            contributions: self.gather,
+        };
+        let faults = self.t1.decode(self.data, &blk);
+        let tile = self.tile_index;
+        if faults.marker {
+            self.w.push(Warning::MarkerInCodeBlock { tile })?;
+        }
+        if faults.too_many_passes {
+            self.w.push(Warning::TooManyPasses { tile })?;
+        }
+        if faults.segmentation {
+            self.w.push(Warning::BadSegmentationSymbol { tile })?;
+        }
+        Ok(true)
+    }
+
+    /// Coefficient `(x, y)` of the block last decoded under a
+    /// region-of-interest shift of `roi`: its magnitude at twice its value,
+    /// and whether it is negative.
+    #[inline]
+    pub(crate) fn coefficient(&self, x: usize, y: usize, roi: u32) -> (u64, bool) {
+        let (mut m, neg) = self.t1.coefficient(x, y);
+        // A coefficient of the region, at least 2^roi, comes back down by
+        // the shift (H.1). Its half bit marks the last plane decoded, and
+        // where decoding went below plane `roi` it falls below the shift
+        // and is dropped: such a coefficient is reconstructed at the bottom
+        // of its interval rather than the middle, the decoder's choice of r
+        // that E.1.1.2 leaves it.
+        if roi > 0 && roi < 63 && m >> (roi + 1) != 0 {
+            m >>= roi;
+        }
+        (m, neg)
     }
 }
 
@@ -246,51 +319,17 @@ impl<T: Lane> Strip<T> {
             self.samples.resize(rows * self.stride, T::default());
         }
         let first = (band.blocks + k * band.bw) as usize;
-        for cb in &ctx.tile.blocks[first..first + band.bw as usize] {
-            ctx.cancelled()?;
+        let tile = ctx.tile;
+        for cb in &tile.blocks[first..first + band.bw as usize] {
             let ox = (cb.rect.x0 - band.rect.x0) as usize;
             let oy = (cb.rect.y0 - y0) as usize;
             let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
-            ctx.gather.clear();
-            let mut passes = 0u32;
-            if cb.passes > 0 {
-                for c in ctx.tile.block_contributions(cb) {
-                    if c.layer >= ctx.layers {
-                        break;
-                    }
-                    passes += u32::from(c.passes);
-                    ctx.gather.push(*c);
-                }
-            }
-            let planes = band.mb + self.roi as i32 - i32::from(cb.zero_planes);
-            if passes == 0 || planes <= 0 {
+            if !ctx.decode_block(&band, cb, self.roi, self.style)? {
                 for y in oy..oy + bh {
                     let row = y * self.stride + ox;
                     self.samples[row..row + bw].fill(T::default());
                 }
                 continue;
-            }
-            if planes as u32 > MAX_PLANES {
-                return Err(Error::Unsupported("code-blocks of more than 62 bit-planes"));
-            }
-            let blk = Block {
-                width: bw as u32,
-                height: bh as u32,
-                orient: band.orient,
-                style: self.style,
-                planes: planes as u32,
-                contributions: ctx.gather,
-            };
-            let faults = ctx.t1.decode(ctx.data, &blk);
-            let t = ctx.tile_index;
-            if faults.marker {
-                ctx.w.push(Warning::MarkerInCodeBlock { tile: t })?;
-            }
-            if faults.too_many_passes {
-                ctx.w.push(Warning::TooManyPasses { tile: t })?;
-            }
-            if faults.segmentation {
-                ctx.w.push(Warning::BadSegmentationSymbol { tile: t })?;
             }
             let roi = self.roi;
             if roi == 0 && ctx.t1.fast_used() {
@@ -307,10 +346,7 @@ impl<T: Lane> Strip<T> {
                 for y in 0..bh {
                     let row = (oy + y) * self.stride + ox;
                     for x in 0..bw {
-                        let (mut m, neg) = ctx.t1.coefficient(x, y);
-                        if roi > 0 && roi < 63 && m >> (roi + 1) != 0 {
-                            m >>= roi;
-                        }
+                        let (m, neg) = ctx.coefficient(x, y, roi);
                         self.samples[row + x] = (ops.sample)(m, neg, self.factor);
                     }
                 }
