@@ -510,6 +510,36 @@ fn bad_arguments_fail_with_exit_code_2() {
     }
 }
 
+/// A comment is written in Latin-9, its registered character set, and
+/// held to what a comment marker segment holds in it; text Latin-9 does
+/// not have is a usage error.
+#[test]
+fn a_comment_is_held_to_its_latin_9_length() {
+    let dir = scratch("comment");
+    let (input, j2c) = (dir.join("in.pgm"), dir.join("a.j2c"));
+    write_pnm(&input, 16, 16, 1, &gradient(16, 16, 1));
+    let encode = |comment: &str| {
+        pnj2k([
+            "encode",
+            path_str(&input),
+            "-o",
+            path_str(&j2c),
+            "--comment",
+            comment,
+        ])
+    };
+    // 22,000 euro signs: 66,000 bytes of UTF-8, 22,000 of Latin-9.
+    assert_exit(&encode(&"\u{20ac}".repeat(22_000)), 0);
+    let out = pnj2k(["info", "--json", path_str(&j2c)]);
+    assert_exit(&out, 0);
+    let json = json::parse(&stdout(&out));
+    let comment = &json.array()[0].get("comments").array()[0];
+    assert_eq!(comment.get("length").num(), 22_000.0);
+    let out = encode("\u{65e5}\u{672c}");
+    assert_exit(&out, 2);
+    assert!(stderr(&out).contains("8859-15"), "{}", stderr(&out));
+}
+
 #[test]
 fn more_than_four_components_decode_one_image_each() {
     let dir = scratch("five");

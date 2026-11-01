@@ -164,7 +164,9 @@ Options:
   stop being visible. Lossless encodes take every pass whatever the cap.
 - `--resize WxH` resizes the image before coding: colour averaged in linear
   light, normal maps renormalised, data averaged as it is.
-- `--comment TEXT` carries TEXT in a comment marker segment.
+- `--comment TEXT` carries TEXT in a comment marker segment, written in
+  ISO/IEC 8859-15 (Latin-9) as its registration says: at most 65,531
+  characters, each one Latin-9 has, or the encode fails as a usage error.
 - `--fill-transparent` fills the colour of fully transparent pixels
   smoothly from their neighbours before coding, which saves bytes and stops
   halos where the texture is filtered, but changes pixels an opaque use of

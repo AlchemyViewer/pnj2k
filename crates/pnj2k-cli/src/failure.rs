@@ -32,8 +32,9 @@ impl Failure {
     }
 
     /// A failure of the codec on the file at `path`: a usage failure where
-    /// the request does not fit the image, as a reduction past its levels
-    /// or components it lacks, and otherwise a failure.
+    /// the request does not fit the image, as a reduction past its levels,
+    /// components it lacks or a comment Latin-9 cannot hold, and otherwise
+    /// a failure.
     pub(crate) fn codec(path: &Path, what: &str, error: pnj2k::Error) -> Self {
         let usage = matches!(error, pnj2k::Error::InvalidRequest(_));
         let message = format!("{}: {what}: {error}", path.display());

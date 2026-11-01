@@ -11,9 +11,6 @@ use crate::raster::{self, Image8};
 /// The most samples per side the encoder takes.
 const MAX_SIDE: u32 = 32768;
 
-/// The longest comment a COM marker segment holds, in bytes.
-const MAX_COMMENT: usize = 65531;
-
 /// Arguments of `pnj2k encode`.
 #[derive(clap::Args)]
 pub(crate) struct EncodeArgs {
@@ -55,8 +52,10 @@ pub(crate) struct EncodeArgs {
     /// Resize the image to W by H before coding.
     #[arg(long, value_name = "WxH", value_parser = parse_size)]
     resize: Option<(u32, u32)>,
-    /// Carry TEXT in a comment marker segment.
-    #[arg(long, value_name = "TEXT", value_parser = parse_comment)]
+    /// Carry TEXT in a comment marker segment, written in ISO/IEC 8859-15
+    /// (Latin-9) as its registration says: at most 65,531 characters, each
+    /// one Latin-9 has.
+    #[arg(long, value_name = "TEXT")]
     comment: Option<String>,
     /// Fill the colour of fully transparent pixels smoothly from their
     /// neighbours before coding: smaller, and no halos where the texture
@@ -123,14 +122,6 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
     Ok((side(w)?, side(h)?))
 }
 
-/// Takes a comment no longer than a COM marker segment holds.
-fn parse_comment(s: &str) -> Result<String, String> {
-    if s.len() > MAX_COMMENT {
-        return Err(format!("a comment holds at most {MAX_COMMENT} bytes"));
-    }
-    Ok(s.to_owned())
-}
-
 /// The encode's parameters: Second Life's upload profile, with what the
 /// arguments change.
 fn params(args: &EncodeArgs) -> EncodeParams {
@@ -193,7 +184,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
     );
     let bytes = Encoder::new(params(args))
         .encode(&input)
-        .map_err(|e| Failure::failed(&args.input, "cannot encode", e))?;
+        .map_err(|e| Failure::codec(&args.input, "cannot encode", e))?;
     write_file(&args.output, &bytes)?;
     print!("{}", summary(args, &image, &bytes)?);
     Ok(())
@@ -277,6 +268,5 @@ mod tests {
         assert!(parse_weighting("distance=-1").is_err());
         assert!(parse_weighting("far").is_err());
         assert!(parse_quality_cap("NaN").is_err());
-        assert!(parse_comment(&"x".repeat(MAX_COMMENT + 1)).is_err());
     }
 }
