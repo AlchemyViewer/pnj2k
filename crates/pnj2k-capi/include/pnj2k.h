@@ -1112,7 +1112,10 @@ typedef struct pnj2k_buffer {
 
 /**
  * The data handed to a call on a codestream is not the data the
- * codestream was parsed from, or a longer prefix of it.
+ * codestream was parsed from, or a longer prefix of it: it is shorter, or
+ * its first bytes, as many as were parsed, differ from them. They are
+ * compared by a 64-bit digest of them all, so data that differs is taken
+ * for the same only by a chance of about one in 2^64.
  */
 #define PNJ2K_DATA_MISMATCH 7
 
