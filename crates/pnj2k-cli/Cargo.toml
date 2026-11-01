@@ -13,6 +13,9 @@ categories = ["multimedia::images", "command-line-utilities"]
 [[bin]]
 name = "pnj2k"
 path = "src/main.rs"
+# The binary shares its name with the library, and cargo doc would write
+# both to doc/pnj2k (cargo#6313); the README documents the tool.
+doc = false
 
 [dependencies]
 clap.workspace = true
