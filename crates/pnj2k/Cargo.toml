@@ -1,6 +1,6 @@
 [package]
 name = "pnj2k"
-description = "JPEG 2000 Part 1 decoder and encoder"
+description = "JPEG 2000 Part 1 decoder, and an encoder for Second Life's texture upload profile"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
