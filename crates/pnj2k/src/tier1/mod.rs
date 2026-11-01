@@ -269,7 +269,6 @@ impl Decoder {
             self.fast_used = true;
             return self.decode_fast(data, blk);
         }
-        self.fast_used = false;
         self.decode_generic(data, blk)
     }
 
@@ -377,7 +376,7 @@ impl Decoder {
                         self.significance(plane, orient, vcausal, mq, &mut cx)
                     }
                     (Pass::Significance, Coder::Raw(raw), true) => {
-                        self.significance_raw(plane, orient, vcausal, raw)
+                        self.significance_raw(plane, vcausal, raw)
                     }
                     (Pass::Refinement, Coder::Mq(mq), false) => {
                         self.refinement(plane, vcausal, mq, &mut cx)
@@ -516,7 +515,7 @@ impl Decoder {
         }
     }
 
-    fn significance_raw(&mut self, plane: u32, _orient: usize, vcausal: bool, raw: &mut Raw<'_>) {
+    fn significance_raw(&mut self, plane: u32, vcausal: bool, raw: &mut Raw<'_>) {
         let mag = 3u64 << plane;
         for y0 in (0..self.height).step_by(4) {
             for x in 0..self.width {

@@ -57,8 +57,23 @@ pub(crate) const MAX_SIDE: u32 = 64;
 /// The sign bit of a decoded magnitude.
 pub(crate) const NEG: u32 = 1 << 31;
 
+/// The bit of a column's word holding the significance of the sample in
+/// row `row` of the stripe (-1, the row above it, to 4, the row below it)
+/// and column offset `dx` (-1, 0 or 1).
+#[inline(always)]
+const fn window_shift(row: i32, dx: i32) -> u32 {
+    (3 * (row + 1) + dx + 1) as u32
+}
+
+/// The bit of a column's word holding the sign of its own sample in row
+/// `row` of the stripe (-1 to 4).
+#[inline(always)]
+const fn sign_shift(row: i32) -> u32 {
+    (19 + row) as u32
+}
+
 pub(crate) const fn sig(r: u32) -> u32 {
-    1 << (3 * r + 4)
+    1 << window_shift(r as i32, 0)
 }
 
 pub(crate) const fn refined(r: u32) -> u32 {
@@ -363,7 +378,7 @@ impl Fast {
         let outside = if short == 0 {
             0
         } else {
-            VISITED_ALL & !((1 << (28 + short)) - 1)
+            VISITED_ALL & !(visited(short as u32) - 1)
         };
         if outside != 0 {
             let row = stripes * stride + 1;
@@ -574,18 +589,22 @@ impl Block<'_> {
     /// is `f`, held by the caller.
     #[inline(always)]
     fn set_significant<const R: u32>(&mut self, f: &mut u32, i: usize, neg: u32) {
-        let s = self.stride;
-        *f |= sig(R) | neg << (19 + R);
-        self.words[i - 1] |= 1 << (3 * R + 5);
-        self.words[i + 1] |= 1 << (3 * R + 3);
+        let (s, r) = (self.stride, R as i32);
+        *f |= sig(R) | neg << sign_shift(r);
+        // The sample is the east neighbour of the column before and the
+        // west neighbour of the column after.
+        self.words[i - 1] |= 1 << window_shift(r, 1);
+        self.words[i + 1] |= 1 << window_shift(r, -1);
+        // A first row is the row below the stripe above; a last row, the
+        // row above the stripe below.
         if R == 0 {
-            self.words[i - s - 1] |= 1 << 17;
-            self.words[i - s] |= 1 << 16 | neg << 23;
-            self.words[i - s + 1] |= 1 << 15;
+            self.words[i - s - 1] |= 1 << window_shift(4, 1);
+            self.words[i - s] |= 1 << window_shift(4, 0) | neg << sign_shift(4);
+            self.words[i - s + 1] |= 1 << window_shift(4, -1);
         } else if R == 3 {
-            self.words[i + s - 1] |= 1 << 2;
-            self.words[i + s] |= 1 << 1 | neg << 18;
-            self.words[i + s + 1] |= 1;
+            self.words[i + s - 1] |= 1 << window_shift(-1, 1);
+            self.words[i + s] |= 1 << window_shift(-1, 0) | neg << sign_shift(-1);
+            self.words[i + s + 1] |= 1 << window_shift(-1, -1);
         }
     }
 
@@ -602,14 +621,18 @@ impl Block<'_> {
     ) -> u32 {
         let west = self.words[i - 1];
         let east = self.words[i + 1];
-        let index = (f >> (3 * R + 1) & 1)
-            | (f >> (18 + R) & 1) << 1
-            | (f >> (3 * R + 7) & 1) << 2
-            | (f >> (20 + R) & 1) << 3
-            | (f >> (3 * R + 3) & 1) << 4
-            | (west >> (19 + R) & 1) << 5
-            | (f >> (3 * R + 5) & 1) << 6
-            | (east >> (19 + R) & 1) << 7;
+        let r = R as i32;
+        let bit = |word: u32, shift: u32| word >> shift & 1;
+        // The north, south, west and east neighbours' significance and
+        // sign, as [`SC`] is indexed.
+        let index = bit(f, window_shift(r - 1, 0))
+            | bit(f, sign_shift(r - 1)) << 1
+            | bit(f, window_shift(r + 1, 0)) << 2
+            | bit(f, sign_shift(r + 1)) << 3
+            | bit(f, window_shift(r, -1)) << 4
+            | bit(west, sign_shift(r)) << 5
+            | bit(f, window_shift(r, 1)) << 6
+            | bit(east, sign_shift(r)) << 7;
         let t = u32::from(SC[index as usize]);
         mq.decode(d, &mut cx[CTX_SIGN + (t & 7) as usize]) ^ (t >> 3)
     }
