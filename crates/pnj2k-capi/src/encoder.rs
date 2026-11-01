@@ -16,7 +16,7 @@ use crate::types::*;
 /// bytes it hands out, and the last call's failure.
 ///
 /// A program makes one for each thread that encodes. It is used by one
-/// thread at a time.
+/// thread at a time, and may be freed on any thread.
 #[derive(Debug)]
 pub struct pnj2k_encoder {
     encoder: Encoder,
@@ -54,10 +54,11 @@ fn content(v: u32) -> Result<Content, Fail> {
 
 /// Makes an encoder. `alloc`, which may be NULL for the system allocator,
 /// provides the memory of the codestreams it hands to the caller. The
-/// encoder keeps a copy of it.
+/// encoder keeps a copy of it, so `*alloc` itself need not outlive the
+/// call.
 ///
 /// Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
-/// function NULL).
+/// function NULL). Free the encoder with `pnj2k_encoder_free`.
 ///
 /// # Safety
 ///
@@ -78,7 +79,8 @@ pub unsafe extern "C" fn pnj2k_encoder_new(alloc: *const pnj2k_allocator) -> *mu
     }
 }
 
-/// Frees an encoder. Codestreams it made stay valid. NULL is ignored.
+/// Frees an encoder, and with it its message. Codestreams it made stay
+/// valid. NULL is ignored.
 ///
 /// # Safety
 ///
@@ -189,7 +191,9 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
 
 /// Encodes the image `image` describes with `params` (NULL for the
 /// defaults) and gives the codestream in `out`, in memory from the
-/// encoder's allocator that `pnj2k_buffer_free` frees.
+/// encoder's allocator that `pnj2k_buffer_free` frees: it sets `data`,
+/// `len`, `capacity`, `release` and `release_user`. `enc` keeps the
+/// failure's message.
 ///
 /// `out` is checked before anything else. It must not hold the bytes of an
 /// earlier encode (`data` and `release` set): that is
@@ -327,6 +331,15 @@ unsafe fn hand_out(alloc: &Allocator, bytes: &[u8], out: *mut pnj2k_buffer) -> R
 /// its format for one to four channels (0 for more). `enc` keeps the
 /// failure's message.
 ///
+/// `out`'s rows are checked before the resize: `out->stride` must hold a
+/// row of `width` pixels of the source's channels (`PNJ2K_BUFFER_TOO_SMALL`
+/// otherwise), its rows must not run past any buffer
+/// (`PNJ2K_INVALID_ARGUMENT`), and `out->size` must hold them
+/// (`PNJ2K_BUFFER_TOO_SMALL`). An image holding pixels a decode allocated,
+/// or none, and a buffer overlapping the source are
+/// `PNJ2K_INVALID_ARGUMENT`. A source or size the encoder cannot take is
+/// `PNJ2K_INVALID_REQUEST`. On failure `out` is unchanged.
+///
 /// # Safety
 ///
 /// `enc` is NULL or an encoder from `pnj2k_encoder_new` that no other
@@ -400,9 +413,10 @@ pub unsafe extern "C" fn pnj2k_resize(
     }
 }
 
-/// Frees the bytes an encode gave, through the function in
-/// `buffer->release`, and clears `data`, `len`, `capacity` and `release`.
-/// NULL is ignored.
+/// Frees the bytes an encode gave, `capacity` bytes, through the function
+/// in `buffer->release`, and clears `data`, `len`, `capacity`, `release`
+/// and `release_user`. It needs no encoder, runs on any thread, and ignores
+/// NULL and a buffer whose `struct_size` it does not take.
 ///
 /// # Safety
 ///

@@ -14,8 +14,10 @@ use crate::types::*;
 ///
 /// It holds no reference to the data: each call is handed the data again,
 /// the same bytes or a longer prefix of them, so that a buffer that grows
-/// as bytes arrive can move between calls. Any number of threads may decode
-/// from one codestream at once; extending it needs it alone.
+/// as bytes arrive can move between calls. Any number of threads may
+/// decode from, ask the reach of, or query one codestream at once;
+/// extending or freeing it needs it alone. It outlives the decoder that
+/// parsed it, and may be freed on any thread.
 #[derive(Debug)]
 pub struct pnj2k_codestream {
     cs: Codestream,
@@ -62,7 +64,8 @@ fn info_out(i: &Info, max_reduce: u8) -> pnj2k_info {
 /// Reads the size, components, levels and layers of a codestream or JP2
 /// file from its main header, without allocating and without decoding.
 /// Only the main header is read, up to its coding style (COD) marker
-/// segment, so a prefix holding that much is enough.
+/// segment, so a prefix holding that much is enough. Takes no decoder, and
+/// so keeps no message: `pnj2k_status_message` describes the status.
 ///
 /// # Safety
 ///
@@ -99,17 +102,17 @@ unsafe fn codestream<'a>(cs: *const pnj2k_codestream) -> Result<&'a Codestream, 
 /// Parses a raw codestream or a JP2 file: the main header, and where each
 /// tile-part's packets lie. `params` may be NULL for lenient mode and the
 /// default limits, which its decodes keep. `*out` is set to the codestream,
-/// or NULL on failure; free it with `pnj2k_codestream_free`.
+/// or to NULL on every failure; free it with `pnj2k_codestream_free`.
 ///
 /// `dec` keeps the failure's message and the parse's warnings.
 ///
 /// # Safety
 ///
-/// `dec` is NULL or a decoder from `pnj2k_decoder_new`
-/// that no other thread is using; `data` points to `len` readable bytes, or
-/// is NULL with `len` 0; `params` is NULL or points to a
-/// `pnj2k_parse_params` whose `struct_size` is set; `out` is NULL or
-/// points to a writable `pnj2k_codestream*`.
+/// `dec` is NULL or a decoder from `pnj2k_decoder_new` that no other thread
+/// is using; `data` points to `len` readable bytes, or is NULL with `len`
+/// 0; `params` is NULL or points to a `pnj2k_parse_params` whose
+/// `struct_size` is set; `out` is NULL or points to a writable
+/// `pnj2k_codestream*`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_codestream_parse(
     dec: *mut pnj2k_decoder,
@@ -135,7 +138,8 @@ pub unsafe extern "C" fn pnj2k_codestream_parse(
     }
 }
 
-/// Frees a codestream. NULL is ignored.
+/// Frees a codestream, on any thread, once no other thread uses it. NULL
+/// is ignored.
 ///
 /// # Safety
 ///
@@ -150,16 +154,16 @@ pub unsafe extern "C" fn pnj2k_codestream_free(cs: *mut pnj2k_codestream) {
     }
 }
 
-/// Takes a longer prefix of the same data: the headers it adds are parsed,
+/// Takes a longer prefix of the same data: every header is parsed again,
 /// and every tile's packets are read, carrying on from where the last call
 /// stopped. Decodes and reaches given exactly this data then use the
-/// packets read here. On failure the codestream is still the one parsed
-/// before, though its decodes may read its packets again.
+/// packets read here. Comments read from the codestream before the call
+/// are no longer valid after it. On failure, a panic's included, the
+/// codestream keeps the headers it had before, though its decodes may read
+/// its packets again.
 ///
-/// Fails with `PNJ2K_DATA_MISMATCH` where `data` is shorter
-/// than the data already parsed or its main header differs. The data must
-/// be the same file: a different one with the same main header is not
-/// detected.
+/// `data` must be the data the codestream was parsed from, or a longer
+/// prefix of it; data found to be otherwise gives `PNJ2K_DATA_MISMATCH`.
 ///
 /// # Safety
 ///
@@ -185,7 +189,8 @@ pub unsafe extern "C" fn pnj2k_codestream_extend(
 }
 
 /// Fills `out` with what the codestream's main header says, and in
-/// `max_reduce` the most levels a decode of it can discard.
+/// `max_reduce` the most levels a decode of it can discard. Keeps no
+/// message.
 ///
 /// # Safety
 ///
@@ -206,7 +211,7 @@ pub unsafe extern "C" fn pnj2k_codestream_info(
 }
 
 /// Fills `out` with component `index` as the SIZ marker segment describes
-/// it.
+/// it. Keeps no message.
 ///
 /// # Safety
 ///
@@ -253,7 +258,10 @@ pub unsafe extern "C" fn pnj2k_codestream_comment_count(cs: *const pnj2k_codestr
     unsafe { codestream(cs) }.map_or(0, |cs| cs.comments().len())
 }
 
-/// Fills `out` with comment `index`, the main header's first.
+/// Fills `out` with comment `index`. Comments are numbered in the order
+/// they appear, the main header's before the tile-parts'. The comment's
+/// bytes are valid until the codestream is extended or freed. Keeps no
+/// message.
 ///
 /// # Safety
 ///
@@ -290,6 +298,7 @@ pub unsafe extern "C" fn pnj2k_codestream_comment(
 /// Fills `out` with how much of the codestream `data` holds, without
 /// decoding: for each number of discarded levels, the quality layers whose
 /// packets are wholly present. A decode of the same data reports the same.
+/// `dec` keeps the failure's message.
 ///
 /// # Safety
 ///
@@ -319,8 +328,10 @@ pub unsafe extern "C" fn pnj2k_codestream_reach(
 
 /// Fills `out`'s width, height, format, stride and size as a decode of
 /// `params` would, without decoding: `size` is the bytes a buffer of
-/// `stride` bytes a row needs, `stride` packed where it was 0. `out`'s
-/// pixels are left alone.
+/// `stride` bytes per row needs, `stride` packed where it was 0. `out`'s
+/// pixels, capacity, release and release_user are left alone, so an image
+/// holding pixels the decoder allocated still frees them. `dec` keeps the
+/// failure's message.
 ///
 /// # Safety
 ///
@@ -347,13 +358,13 @@ pub unsafe extern "C" fn pnj2k_codestream_image_info(
 }
 
 /// Decodes the codestream from `data`, the data it was parsed from or a
-/// longer prefix of it, into `out`, as `pnj2k_decode`
-/// does. `params->parse` is ignored: the codestream's mode and limits hold.
+/// longer prefix of it, into `out`, as `pnj2k_decode` does.
+/// `params->parse` is ignored: the codestream's mode and limits hold.
 ///
 /// # Safety
 ///
-/// As `pnj2k_decode`, `cs` a codestream from
-/// `pnj2k_codestream_parse`, not yet freed, that no thread is extending.
+/// As `pnj2k_decode`, `cs` a codestream from `pnj2k_codestream_parse`, not
+/// yet freed, that no thread is extending.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_codestream_decode(
     dec: *mut pnj2k_decoder,
@@ -375,15 +386,14 @@ pub unsafe extern "C" fn pnj2k_codestream_decode(
     }
 }
 
-/// Decodes the codestream from `data` into planes, as
-/// `pnj2k_decode_planes` does.
+/// Decodes the codestream from `data` into planes, as `pnj2k_decode_planes`
+/// does: `*out` is set to the planes, or to NULL on every failure.
 /// `params->parse` is ignored.
 ///
 /// # Safety
 ///
-/// As `pnj2k_decode_planes`, `cs` a
-/// codestream from `pnj2k_codestream_parse`, not yet freed, that no
-/// thread is extending.
+/// As `pnj2k_decode_planes`, `cs` a codestream from
+/// `pnj2k_codestream_parse`, not yet freed, that no thread is extending.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_codestream_decode_planes(
     dec: *mut pnj2k_decoder,

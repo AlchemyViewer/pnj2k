@@ -113,7 +113,7 @@ macro_rules! versioned {
     };
 }
 
-// The sizes of ABI 2, the first released.
+// Each struct's size in ABI 2, the smallest `struct_size` it takes.
 versioned!(
     pnj2k_allocator => 32,
     pnj2k_parse_params => 56,

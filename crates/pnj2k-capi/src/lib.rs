@@ -9,16 +9,16 @@
 //!
 //! - Every struct the caller fills or reads opens with `struct_size`, which
 //!   the caller sets to `sizeof` the struct, so that later fields extend it
-//!   without breaking programs built against an earlier header.
-//! - Every function that can fail returns a `pnj2k_status`; those that
-//!   take a decoder or an encoder also keep a message there,
-//!   `pnj2k_decoder_last_error` and `pnj2k_encoder_last_error`.
+//!   without breaking programs built against an earlier header. A struct
+//!   has no padding: what would be padding is a `reserved` field, zero.
+//! - Every function that can fail returns a `pnj2k_status`, a `uint32_t`;
+//!   those that take a decoder or an encoder also keep a message on it,
+//!   which `pnj2k_decoder_last_error` and `pnj2k_encoder_last_error`
+//!   return.
 //! - No panic crosses the boundary: each entry point catches one and
 //!   returns `PNJ2K_INTERNAL`.
-//! - Every pointer is checked for NULL and every size against what it
-//!   describes.
-//!
-//! [pnj2k]: https://docs.rs/pnj2k
+//! - Every pointer is checked for NULL, and every size and stride against
+//!   what it describes, with checked arithmetic.
 
 #![allow(non_camel_case_types)]
 
@@ -41,10 +41,13 @@ pub use types::*;
 #[cfg(test)]
 mod tests;
 
-/// The version of the ABI this library implements.
+/// The version of the ABI this library implements: every struct's layout,
+/// and every function's, constant's and status's meaning.
 ///
 /// It increases with every change that would break a program built against
-/// an earlier header.
+/// an earlier header. Adding a function, a constant, an enumeration value,
+/// a status, or a field in a struct's `reserved` bytes or at its end, which
+/// `struct_size` tells apart, does not.
 pub const PNJ2K_ABI_VERSION: u32 = 2;
 
 /// Returns the ABI version this library was built with.

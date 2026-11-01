@@ -653,7 +653,7 @@ fn decodes_with_discard_components_format_flip_and_stride() {
         assert_eq!(*v, if in_row { 128 } else { 7 }, "byte {i}");
     }
 
-    // 16 bits a channel.
+    // 16 bits per channel.
     p = params();
     p.component_count = 1;
     p.format = pnj2k_pixel_format::PNJ2K_FORMAT_GRAY16 as u32;

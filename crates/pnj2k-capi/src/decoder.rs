@@ -20,7 +20,7 @@ use crate::types::*;
 /// hands out, and what its last call reported.
 ///
 /// A program makes one for each thread that decodes. It is used by one
-/// thread at a time.
+/// thread at a time, and may be freed on any thread.
 #[derive(Debug)]
 pub struct pnj2k_decoder {
     decoder: Decoder,
@@ -60,10 +60,10 @@ impl Handle for pnj2k_decoder {
 /// Makes a decoder. `alloc`, which may be NULL for the system allocator,
 /// provides the memory the decoder hands to the caller: the pixels of
 /// images it allocates and the samples of planes. The decoder keeps a copy
-/// of it.
+/// of it, so `*alloc` itself need not outlive the call.
 ///
 /// Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
-/// function NULL).
+/// function NULL). Free the decoder with `pnj2k_decoder_free`.
 ///
 /// # Safety
 ///
@@ -85,8 +85,8 @@ pub unsafe extern "C" fn pnj2k_decoder_new(alloc: *const pnj2k_allocator) -> *mu
     }
 }
 
-/// Frees a decoder. Images and planes it decoded stay valid. NULL is
-/// ignored.
+/// Frees a decoder, and with it its message and warnings. Images and planes
+/// it decoded, and codestreams it parsed, stay valid. NULL is ignored.
 ///
 /// # Safety
 ///
@@ -102,7 +102,7 @@ pub unsafe extern "C" fn pnj2k_decoder_free(dec: *mut pnj2k_decoder) {
 
 /// The message of the last call on `dec` that failed, or an empty string
 /// after one that succeeded. It is valid until the next parse, extend,
-/// reach, image-info or decode on `dec`, or its free. For NULL, the static
+/// reach, image info or decode on `dec`, or its free. For NULL, the static
 /// string "the decoder is NULL": the failure of a call given a NULL
 /// decoder.
 ///
@@ -118,15 +118,17 @@ pub unsafe extern "C" fn pnj2k_decoder_last_error(dec: *const pnj2k_decoder) -> 
     }
 }
 
-/// A static description of a `pnj2k_status`; `pnj2k_decoder_last_error`
-/// gives the details of a failure.
+/// A static description of a `pnj2k_status`, "unknown status" for a value
+/// this library does not name. `pnj2k_decoder_last_error` and
+/// `pnj2k_encoder_last_error` give the details of a failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn pnj2k_status_message(status: u32) -> *const c_char {
     status_text(status).as_ptr()
 }
 
-/// How many warnings the last successful parse, extension or decode on
-/// `dec` reported: what lenient mode worked around. 0 for NULL.
+/// How many warnings the last successful parse, extend or decode on `dec`
+/// reported: what lenient mode worked around. 0 after any other call on
+/// `dec`, and for NULL.
 ///
 /// # Safety
 ///
@@ -138,6 +140,8 @@ pub unsafe extern "C" fn pnj2k_decoder_warning_count(dec: *const pnj2k_decoder) 
 }
 
 /// Fills `out` with warning `index` of the last successful call on `dec`.
+/// Its message is valid until the next parse, extend, reach, image info or
+/// decode on `dec`, or its free. Keeps no message of its own failure.
 ///
 /// # Safety
 ///
@@ -216,8 +220,8 @@ fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
 }
 
 /// Fills `out` with the reach of the last successful decode, or reach, on
-/// `dec`. Fails with `PNJ2K_INVALID_ARGUMENT` where its last
-/// call was neither.
+/// `dec`. Fails with `PNJ2K_INVALID_ARGUMENT` where its last call was
+/// neither. Keeps no message of its own failure.
 ///
 /// # Safety
 ///
@@ -264,16 +268,15 @@ pub struct pnj2k_cancel {
     flag: AtomicBool,
 }
 
-/// Makes a cancellation token, lowered. Returns NULL only where memory runs
-/// out.
+/// Makes a cancellation token, lowered. Never NULL; running out of memory
+/// aborts. Free it with `pnj2k_cancel_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pnj2k_cancel_new() -> *mut pnj2k_cancel {
     catch(|| Box::into_raw(Box::<pnj2k_cancel>::default())).unwrap_or(ptr::null_mut())
 }
 
-/// Raises `token`: decodes given it end with
-/// `PNJ2K_CANCELLED` at their next check. Any thread may
-/// call it while they run. NULL is ignored.
+/// Raises `token`: decodes given it end with `PNJ2K_CANCELLED` at their
+/// next check. Any thread may call it while they run. NULL is ignored.
 ///
 /// # Safety
 ///
@@ -310,7 +313,8 @@ pub unsafe extern "C" fn pnj2k_cancel_is_raised(token: *const pnj2k_cancel) -> b
     unsafe { token.as_ref() }.is_some_and(|t| t.flag.load(Ordering::Relaxed))
 }
 
-/// Frees a token. NULL is ignored.
+/// Frees a token, on any thread, once no decode given it runs. NULL is
+/// ignored.
 ///
 /// # Safety
 ///
@@ -657,8 +661,7 @@ pub(crate) fn refuse_allocated(image: &pnj2k_image) -> Result<(), Fail> {
 }
 
 /// Parses `data` and decodes it into `out` in one call: as
-/// `pnj2k_codestream_parse` with
-/// `params->parse`, then
+/// `pnj2k_codestream_parse` with `params->parse`, then
 /// `pnj2k_codestream_decode`.
 ///
 /// `params` may be NULL for the defaults: the whole image, every component,
@@ -667,8 +670,14 @@ pub(crate) fn refuse_allocated(image: &pnj2k_image) -> Result<(), Fail> {
 /// To decode into a buffer of its own, the caller sets `out->pixels`,
 /// `out->size` and, unless rows are packed, `out->stride`. With
 /// `out->pixels` NULL, the decoder allocates the pixels from its allocator,
-/// and `pnj2k_image_free` frees them. The decode sets `out`'s width,
-/// height, format and stride.
+/// and `pnj2k_image_free` frees them. An image holding pixels the decoder
+/// allocated (`pixels` and `release` set) is refused with
+/// `PNJ2K_INVALID_ARGUMENT` until they are freed.
+///
+/// The decode sets `out`'s width, height, format, stride, capacity,
+/// release and release_user (NULL for the caller's buffer), and its pixels
+/// and size where it allocated them. On failure `out` is unchanged, but the
+/// caller's pixels may be partly written.
 ///
 /// # Safety
 ///
@@ -703,8 +712,9 @@ pub unsafe extern "C" fn pnj2k_decode(
 /// Frees the pixels a decode allocated, `capacity` bytes, through the
 /// function in `image->release`, and clears `pixels`, `size`, `capacity`,
 /// `release` and `release_user`. Pixels in the caller's own buffer are
-/// left alone, and only `release` and `release_user` cleared. NULL is
-/// ignored.
+/// left alone, and only `release` and `release_user` cleared. It needs no
+/// decoder, runs on any thread, and ignores NULL and an image whose
+/// `struct_size` it does not take.
 ///
 /// # Safety
 ///
@@ -744,8 +754,12 @@ pub unsafe extern "C" fn pnj2k_image_free(image: *mut pnj2k_image) {
     });
 }
 
-/// The planes of a decode: one a component, at its own size, precision and
-/// signedness.
+/// The planes of a decode: one per component, at its own size, precision
+/// and signedness.
+///
+/// An opaque handle: any number of threads may read it at once, and it is
+/// freed once, on any thread, with `pnj2k_planes_free`, which gives the
+/// samples back to the decoder's allocator. It outlives its decoder.
 #[derive(Debug)]
 pub struct pnj2k_planes {
     planes: Vec<pnj2k_plane>,
@@ -859,10 +873,10 @@ pub(crate) unsafe fn decode_planes(
     Ok(())
 }
 
-/// Parses `data` and decodes it into planes in one call, one a component
+/// Parses `data` and decodes it into planes in one call, one per component
 /// at its own size, precision and signedness: exact output for any Part 1
-/// image. `*out` is set to the planes, or NULL on failure; free them with
-/// `pnj2k_planes_free`.
+/// image. `*out` is set to the planes, or to NULL on every failure; free
+/// them with `pnj2k_planes_free`.
 ///
 /// # Safety
 ///
@@ -901,7 +915,8 @@ pub unsafe extern "C" fn pnj2k_planes_count(planes: *const pnj2k_planes) -> usiz
     unsafe { planes.as_ref() }.map_or(0, |p| p.planes.len())
 }
 
-/// Fills `out` with plane `index`.
+/// Fills `out` with plane `index`, whose samples are valid until the
+/// planes are freed. Any number of threads may call it at once.
 ///
 /// # Safety
 ///
@@ -927,7 +942,9 @@ pub unsafe extern "C" fn pnj2k_planes_get(
     })
 }
 
-/// Frees planes and their samples. NULL is ignored.
+/// Frees planes and their samples, through the decoder's allocator. It
+/// needs no decoder and runs on any thread, once no other thread reads the
+/// planes. NULL is ignored.
 ///
 /// # Safety
 ///

@@ -35,11 +35,13 @@ pub const PNJ2K_LIMIT_EXCEEDED: pnj2k_status = 5;
 
 /// The request cannot be met for this codestream: components it does not
 /// have, more levels discarded than it has, a pixel format that does not
-/// fit them.
+/// fit them. Or an image the encoder or a resize cannot take: no samples, a
+/// side over 32768, other than 1 to 16 channels, a source buffer or stride
+/// too short, a comment over 65531 bytes, a size to resize to out of range.
 pub const PNJ2K_INVALID_REQUEST: pnj2k_status = 6;
 
-/// The data is not the data the codestream was parsed from, or a longer
-/// prefix of it.
+/// The data handed to a call on a codestream is not the data the
+/// codestream was parsed from, or a longer prefix of it.
 pub const PNJ2K_DATA_MISMATCH: pnj2k_status = 7;
 
 /// Strict mode met something lenient mode works around.
@@ -49,18 +51,23 @@ pub const PNJ2K_STRICT: pnj2k_status = 8;
 pub const PNJ2K_CANCELLED: pnj2k_status = 9;
 
 /// An argument is wrong: a NULL pointer, a `struct_size` this library does
-/// not take, a value outside its enumeration, unknown flags.
+/// not take, a reserved field that is not zero, a value outside its
+/// enumeration, unknown flags, a stride whose rows run past any buffer, a
+/// struct still holding memory the library allocated.
 pub const PNJ2K_INVALID_ARGUMENT: pnj2k_status = 10;
 
-/// The caller's buffer is smaller than the image, or its stride shorter
-/// than a row.
+/// An output buffer is smaller than the image, or its stride shorter than
+/// a row. A source buffer that is too short is `PNJ2K_INVALID_REQUEST`.
 pub const PNJ2K_BUFFER_TOO_SMALL: pnj2k_status = 11;
 
-/// The caller's allocator returned NULL.
+/// The allocator for memory handed to the caller, the caller's or the
+/// system's, returned NULL.
 pub const PNJ2K_OUT_OF_MEMORY: pnj2k_status = 12;
 
-/// A bug in pnj2k: a panic, caught at the boundary. The decoder it
-/// happened in has been reset and can be used again.
+/// A bug in pnj2k: a panic, caught at the boundary. The decoder or encoder
+/// it happened in has been reset and can be used again. After one inside
+/// `pnj2k_codestream_extend`, the codestream keeps the headers it had
+/// before, and its decodes read its packets again.
 pub const PNJ2K_INTERNAL: pnj2k_status = 13;
 
 /// An interleaved pixel format, for `pnj2k_decode_params.format` and
@@ -69,7 +76,7 @@ pub const PNJ2K_INTERNAL: pnj2k_status = 13;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum pnj2k_pixel_format {
     /// In a request: the format the components suggest. One to four give
-    /// grey, grey and alpha, RGB or RGBA, 16 bits a channel where any is
+    /// grey, grey and alpha, RGB or RGBA, 16 bits per channel where any is
     /// deeper than 8.
     PNJ2K_FORMAT_AUTO = 0,
     /// One 8-bit channel.
@@ -98,8 +105,7 @@ pub enum pnj2k_mode {
     /// Decode every conforming codestream, and also work around damage and
     /// truncation where the data allows, reporting each as a warning.
     PNJ2K_MODE_LENIENT = 0,
-    /// Fail with `PNJ2K_STRICT` where lenient mode would
-    /// report a warning.
+    /// Fail with `PNJ2K_STRICT` where lenient mode would report a warning.
     PNJ2K_MODE_STRICT = 1,
 }
 
@@ -197,27 +203,33 @@ pub const PNJ2K_FIXED_POINT: u32 = 2;
 /// unrounded and unclamped, rather than integers.
 pub const PNJ2K_FLOAT_PLANES: u32 = 4;
 
-/// The alignment of the memory a decoder allocates for the caller, and that
-/// it asks a caller's allocator for.
+/// The alignment of the memory a decoder or encoder allocates for the
+/// caller (an image's pixels, a plane's samples, an encoder's codestream
+/// bytes), and that it asks a caller's allocator for.
 pub const PNJ2K_ALIGNMENT: usize = 16;
 
 /// The entries of `pnj2k_reach.layers`: discarding none to 32 levels.
 pub const PNJ2K_REACH_LEVELS: usize = 33;
 
 /// Allocates `size` bytes aligned to `align`, a power of two, or returns
-/// NULL.
+/// NULL. `size` is never 0. It runs on the thread of the call that
+/// allocates, and must not unwind.
 pub type pnj2k_alloc_fn =
     Option<unsafe extern "C" fn(user: *mut c_void, size: usize, align: usize) -> *mut c_void>;
 
 /// Frees memory the matching allocation function returned, given the size
-/// and alignment it was asked for.
+/// and alignment it was asked for. `size` is never 0. It runs on whichever
+/// thread frees the image, planes or buffer, and must not unwind.
 pub type pnj2k_free_fn =
     Option<unsafe extern "C" fn(user: *mut c_void, ptr: *mut c_void, size: usize, align: usize)>;
 
-/// Where a decoder takes the memory it hands to the caller: the pixels of
-/// an image it allocates and the samples of planes.
+/// Where a decoder or encoder takes the memory it hands to the caller: the
+/// pixels of an image a decoder allocates, the samples of planes, and an
+/// encoder's codestream bytes.
 ///
-/// Its working memory comes from the system allocator.
+/// Its working memory comes from the system allocator. The decoder or
+/// encoder keeps a copy of the struct; its functions and `user` must work
+/// for as long as the decoder or encoder, or anything it allocated, lives.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_allocator {
@@ -232,32 +244,34 @@ pub struct pnj2k_allocator {
 }
 
 /// How to parse a codestream: its mode and the largest image it may
-/// describe. All zeros are the defaults: lenient, and any image up to 65535
-/// samples a side with decodes of up to 1 GiB.
+/// describe. All zeros are the defaults: lenient mode, at most 65535
+/// samples per side, an area of 65535 times 65535, 16384 components,
+/// 65535 tiles, 2^24 code-blocks per tile and decodes of up to 1 GiB.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_parse_params {
     /// `sizeof(pnj2k_parse_params)`.
     pub struct_size: usize,
     /// The most samples on the reference grid, width times height; 0 for
-    /// the default.
+    /// the default, 65535 times 65535.
     pub max_area: u64,
     /// The most code-blocks, and the most precincts, in one tile; 0 for the
-    /// default.
+    /// default, 2^24.
     pub max_code_blocks: u64,
     /// The most memory a decode may take for samples, in bytes; 0 for the
-    /// default.
+    /// default, 1 GiB.
     pub max_decoded_bytes: u64,
     /// A `pnj2k_mode`.
     pub mode: u32,
     /// The widest image, in samples on the reference grid; 0 for the
-    /// default.
+    /// default, 65535.
     pub max_width: u32,
-    /// The tallest image; 0 for the default.
+    /// The tallest image; 0 for the default, 65535.
     pub max_height: u32,
-    /// The most components; 0 for the default.
+    /// The most components; 0 for the default, 16384. Values over 65535
+    /// count as 65535.
     pub max_components: u32,
-    /// The most tiles; 0 for the default.
+    /// The most tiles; 0 for the default, 65535.
     pub max_tiles: u32,
     /// Must be zero; reserved for a later field.
     pub reserved: u32,
@@ -271,13 +285,12 @@ pub struct pnj2k_parse_params {
 pub struct pnj2k_decode_params {
     /// `sizeof(pnj2k_decode_params)`.
     pub struct_size: usize,
-    /// How `pnj2k_decode` and
-    /// `pnj2k_decode_planes` parse the data;
-    /// NULL for the defaults. A codestream's decodes keep its own.
+    /// How `pnj2k_decode` and `pnj2k_decode_planes` parse the data; NULL
+    /// for the defaults. A codestream's decodes keep its own.
     pub parse: *const pnj2k_parse_params,
-    /// A token that, once raised, ends the decode with
-    /// `PNJ2K_CANCELLED`; NULL for none. It is checked
-    /// between code-blocks and between transform levels.
+    /// A token that, once raised, ends the decode with `PNJ2K_CANCELLED`;
+    /// NULL for none. It is checked between code-blocks and between
+    /// transform levels, and must stay valid until the decode returns.
     pub cancel: *const crate::pnj2k_cancel,
     /// Resolution levels to discard: each side is halved that many times,
     /// rounding up.
@@ -288,11 +301,12 @@ pub struct pnj2k_decode_params {
     /// `first_component`. Components a colour transform joins to them are
     /// decoded as well, but not output.
     pub component_count: u32,
-    /// A `pnj2k_pixel_format`; `PNJ2K_FORMAT_AUTO`
-    /// for the one the components suggest.
+    /// A `pnj2k_pixel_format`; `PNJ2K_FORMAT_AUTO` for the one the
+    /// components suggest.
     pub format: u32,
-    /// `PNJ2K_FLIP_ROWS`, `PNJ2K_FIXED_POINT` and
-    /// `PNJ2K_FLOAT_PLANES`, or'd.
+    /// `PNJ2K_FLIP_ROWS`, `PNJ2K_FIXED_POINT` and `PNJ2K_FLOAT_PLANES`,
+    /// or'd. Any other bit, an encode flag's included, is
+    /// `PNJ2K_INVALID_ARGUMENT`.
     pub flags: u32,
     /// The most quality layers to decode; 0 for all.
     pub layers: u32,
@@ -359,8 +373,9 @@ pub struct pnj2k_info {
 ///
 /// To decode into a buffer of its own, the caller sets `pixels`, `size` and,
 /// unless rows are packed, `stride`. To have the decoder allocate the
-/// pixels, it leaves `pixels` NULL, and frees them with
-/// `pnj2k_image_free`.
+/// pixels, it leaves `pixels` NULL, and frees them with `pnj2k_image_free`,
+/// which needs no decoder. An image holding pixels the decoder allocated
+/// is freed before a decode or resize fills it again.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_image {
@@ -397,8 +412,8 @@ pub struct pnj2k_image {
     pub release_user: *mut c_void,
     /// The library's: where the decoder allocated `pixels`, the size of the
     /// allocation, which `pnj2k_image_free` gives `release`; 0 otherwise.
-    /// No call but a decode and `pnj2k_image_free` changes it, and the
-    /// caller leaves it as they wrote it.
+    /// Only a decode and `pnj2k_image_free` write it, and the caller never
+    /// does.
     pub capacity: usize,
 }
 
@@ -427,7 +442,8 @@ pub struct pnj2k_reach {
 pub struct pnj2k_warning {
     /// `sizeof(pnj2k_warning)`.
     pub struct_size: usize,
-    /// A description, valid until the next call that takes the decoder.
+    /// A description, valid until the next parse, extend, reach, image info
+    /// or decode on the decoder, or its free.
     pub message: *const c_char,
     /// The byte offset the kind describes; 0 where it has none.
     pub offset: u64,
@@ -448,8 +464,8 @@ pub struct pnj2k_warning {
 pub struct pnj2k_plane {
     /// `sizeof(pnj2k_plane)`.
     pub struct_size: usize,
-    /// The first row's first sample, of `sample_type`;
-    /// NULL where the plane is empty. Valid until the planes are freed.
+    /// The first row's first sample, of `sample_type`; NULL where the plane
+    /// is empty. Valid until the planes are freed.
     pub samples: *const c_void,
     /// Bytes from one row to the next.
     pub stride: usize,
@@ -462,7 +478,7 @@ pub struct pnj2k_plane {
     pub x0: u32,
     /// Where the plane starts vertically.
     pub y0: u32,
-    /// Bits a sample.
+    /// Bits per sample.
     pub precision: u32,
     /// A `pnj2k_sample_type`.
     pub sample_type: u32,
@@ -483,7 +499,8 @@ pub struct pnj2k_comment {
     pub data: *const u8,
     /// The number of bytes.
     pub len: usize,
-    /// 0 for binary data, 1 for ISO/IEC 8859-15 text.
+    /// 0 for binary data, 1 for ISO/IEC 8859-15 text; other values are
+    /// reserved, and passed through as read.
     pub registration: u32,
     /// Written zero; reserved for a later field.
     pub reserved: u32,
@@ -495,7 +512,7 @@ pub struct pnj2k_comment {
 pub struct pnj2k_component {
     /// `sizeof(pnj2k_component)`.
     pub struct_size: usize,
-    /// Bits a sample, 1 to 38.
+    /// Bits per sample, 1 to 38.
     pub precision: u32,
     /// Horizontal subsampling: one sample every `dx` reference grid points.
     pub dx: u32,
@@ -534,8 +551,8 @@ pub enum pnj2k_weighting {
     /// Colour textures' chroma weighted down.
     PNJ2K_WEIGHTING_CHROMA = 2,
     /// Luminance and chroma weighted by T.800 Annex J's contrast sensitivity
-    /// weights for texels seen at `pnj2k_encode_params.pixels_per_degree` to
-    /// a degree.
+    /// weights for texels seen at `pnj2k_encode_params.pixels_per_degree`
+    /// per degree.
     PNJ2K_WEIGHTING_DISTANCE = 3,
 }
 
@@ -577,13 +594,14 @@ pub struct pnj2k_encode_params {
     pub comment: *const c_char,
     /// `PNJ2K_ENCODE_REVERSIBLE`, `PNJ2K_ENCODE_FLIP_ROWS`,
     /// `PNJ2K_ENCODE_PACKET_LENGTHS`, `PNJ2K_ENCODE_FILL_TRANSPARENT` and
-    /// `PNJ2K_ENCODE_NO_QUALITY_CAP`, or'd.
+    /// `PNJ2K_ENCODE_NO_QUALITY_CAP`, or'd. Any other bit, a decode flag's
+    /// included, is `PNJ2K_INVALID_ARGUMENT`.
     pub flags: u32,
     /// A `pnj2k_content`.
     pub content: u32,
     /// A `pnj2k_weighting`.
     pub weighting: u32,
-    /// Texels a degree of view, for `PNJ2K_WEIGHTING_DISTANCE`.
+    /// Texels per degree of view, above 0, for `PNJ2K_WEIGHTING_DISTANCE`.
     pub pixels_per_degree: f32,
     /// The size to resize the image to before coding; 0 and 0 to keep it.
     pub resize_width: u32,
@@ -594,7 +612,7 @@ pub struct pnj2k_encode_params {
     /// `PNJ2K_INVALID_ARGUMENT`.
     pub rate: f32,
     /// The mean squared error per sample past which no more passes are
-    /// added, in 8-bit code values; 0 for the default.
+    /// added, in 8-bit code values, above 0; 0 for the default.
     pub quality_cap: f32,
 }
 
@@ -606,9 +624,11 @@ pub struct pnj2k_source {
     pub struct_size: usize,
     /// The first row's first sample.
     pub pixels: *const u8,
-    /// The buffer's size in bytes.
+    /// The buffer's size in bytes: at least `stride * (height - 1)` plus a
+    /// row's bytes.
     pub size: usize,
-    /// Bytes from one row to the next; 0 for rows packed together.
+    /// Bytes from one row to the next, at least a row's; 0 for rows packed
+    /// together.
     pub stride: usize,
     /// Width in pixels.
     pub width: u32,
@@ -621,7 +641,9 @@ pub struct pnj2k_source {
 }
 
 /// Bytes an encode made, in memory from the encoder's allocator, freed with
-/// `pnj2k_buffer_free`.
+/// `pnj2k_buffer_free`, which needs no encoder. The caller zeroes it but
+/// for `struct_size` before an encode fills it, and frees it before
+/// another encode fills it again.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_buffer {
@@ -631,7 +653,8 @@ pub struct pnj2k_buffer {
     pub data: *mut u8,
     /// The number of bytes.
     pub len: usize,
-    /// The size allocated.
+    /// The library's: the size allocated, which `pnj2k_buffer_free` gives
+    /// `release`.
     pub capacity: usize,
     /// The function that frees `data`, which `pnj2k_buffer_free` calls.
     pub release: pnj2k_free_fn,
