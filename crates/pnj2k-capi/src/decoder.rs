@@ -36,7 +36,10 @@ pub struct pnj2k_decoder {
 impl pnj2k_decoder {
     /// Keeps what a successful call reported.
     pub(crate) fn record(&mut self, warnings: &[Warning], reach: Option<Reach>) {
-        self.warnings = warnings.iter().map(|w| (*w, text(w.to_string()))).collect();
+        self.warnings = warnings
+            .iter()
+            .map(|w| (w.clone(), text(w.to_string())))
+            .collect();
         self.reach = reach;
     }
 }

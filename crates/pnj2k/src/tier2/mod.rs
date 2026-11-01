@@ -1786,7 +1786,7 @@ mod tests {
             code: 0xFF5F,
             offset: second,
         };
-        assert_eq!(cs.warnings(), [misplaced]);
+        assert_eq!(cs.warnings(), std::slice::from_ref(&misplaced));
         assert_eq!(cs.tile_params(0).pocs.len(), 1);
         assert_eq!(
             Codestream::parse(&b, Mode::Strict).unwrap_err(),

@@ -82,7 +82,7 @@ pub enum Error {
 /// already recorded, of the same kind with the same offset or tile, adds
 /// nothing. It records at most 256 distinct warnings, the first it meets,
 /// and drops the rest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Warning {
     /// The data ends before the codestream does: some tile-part, or the
@@ -364,7 +364,7 @@ impl Warnings {
     }
 
     fn record(&mut self, warning: Warning) {
-        if self.list.len() < MAX_WARNINGS && self.seen.insert(warning) {
+        if self.list.len() < MAX_WARNINGS && self.seen.insert(warning.clone()) {
             self.list.push(warning);
         }
     }
@@ -393,8 +393,8 @@ impl Warnings {
 
     /// Records each of `warnings` in turn, failing in neither mode.
     pub(crate) fn extend_from(&mut self, warnings: &[Warning]) {
-        for &w in warnings {
-            self.record(w);
+        for w in warnings {
+            self.record(w.clone());
         }
     }
 }
@@ -408,12 +408,12 @@ mod tests {
         let mut w = Warnings::new(Mode::Lenient);
         let a = Warning::BadTileIndex { offset: 1 };
         let b = Warning::BadTileIndex { offset: 2 };
-        w.push(a).unwrap();
-        w.push(a).unwrap();
-        w.push(b).unwrap();
+        w.push(a.clone()).unwrap();
+        w.push(a.clone()).unwrap();
+        w.push(b.clone()).unwrap();
         assert_eq!(w.len(), 2);
         w.truncate(1);
-        w.extend_from(&[b, a, b]);
+        w.extend_from(&[b.clone(), a.clone(), b.clone()]);
         assert_eq!(w.into_vec(), [a, b]);
     }
 
@@ -424,13 +424,13 @@ mod tests {
             .map(|offset| Warning::BadTileIndex { offset })
             .collect();
         w.extend_from(&many[..10]);
-        for &x in &many {
-            w.push(x).unwrap();
+        for x in &many {
+            w.push(x.clone()).unwrap();
         }
         assert_eq!(w.len(), MAX_WARNINGS);
         // Dropping some makes room for others again.
         w.truncate(MAX_WARNINGS - 1);
-        w.push(many[MAX_WARNINGS + 5]).unwrap();
+        w.push(many[MAX_WARNINGS + 5].clone()).unwrap();
         let list = w.into_vec();
         assert_eq!(list[..MAX_WARNINGS - 1], many[..MAX_WARNINGS - 1]);
         assert_eq!(list[MAX_WARNINGS - 1], many[MAX_WARNINGS + 5]);
@@ -440,7 +440,7 @@ mod tests {
     fn strict_mode_fails_at_the_first_warning() {
         let mut w = Warnings::new(Mode::Strict);
         let a = Warning::Truncated;
-        assert_eq!(w.push(a), Err(Error::Strict(a)));
+        assert_eq!(w.push(a.clone()), Err(Error::Strict(a)));
         assert_eq!(w.len(), 0);
     }
 }
