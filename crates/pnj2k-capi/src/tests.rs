@@ -1396,6 +1396,46 @@ fn bad_encode_arguments_are_refused() {
     assert!(buf.data.is_null());
 }
 
+/// An encode checks `out` before it encodes: a NULL or malformed `out`,
+/// or one still holding an earlier codestream, is refused before the
+/// image is read and before the allocator is asked for anything.
+#[test]
+fn encode_checks_out_before_encoding() {
+    let px = gradient(16, 16, false);
+    let c = Counting::default();
+    let a = allocator(&c);
+    // SAFETY: a valid allocator that outlives the encoder.
+    let enc = Enc(unsafe { pnj2k_encoder_new(&a) });
+    let src = source(&px, 16, 16, 3);
+    // An image the encoder refuses, so that only a check of `out` first
+    // gives PNJ2K_INVALID_ARGUMENT.
+    let empty = pnj2k_source { width: 0, ..src };
+    let mut bad = buffer();
+    bad.struct_size = 1;
+    // SAFETY: NULL and a malformed buffer are checked and refused.
+    unsafe {
+        let s = pnj2k_encode(enc.0, &empty, null(), null_mut());
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{}", enc.error());
+        let s = pnj2k_encode(enc.0, &src, null(), &mut bad);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{}", enc.error());
+    }
+    assert_eq!(c.allocs.load(Ordering::Relaxed), 0);
+    // A buffer an encode filled and nobody freed.
+    let mut buf = buffer();
+    // SAFETY: valid arguments; the buffer is freed once.
+    unsafe {
+        assert_eq!(pnj2k_encode(enc.0, &src, null(), &mut buf), PNJ2K_OK);
+        let s = pnj2k_encode(enc.0, &src, null(), &mut buf);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+        assert!(enc.error().contains("pnj2k_buffer_free"), "{}", enc.error());
+        assert_eq!(c.allocs.load(Ordering::Relaxed), 1);
+        pnj2k_buffer_free(&mut buf);
+        assert_eq!(pnj2k_encode(enc.0, &src, null(), &mut buf), PNJ2K_OK);
+        pnj2k_buffer_free(&mut buf);
+    }
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
+}
+
 /// `rate` is a fraction of the raw image above 0 and at most 1; anything
 /// else is refused at the boundary before the encoder works out its layers.
 #[test]

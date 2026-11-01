@@ -16,6 +16,9 @@ use crate::types::*;
 #[derive(Debug)]
 pub struct pnj2k_encoder {
     encoder: Encoder,
+    /// The codestream an encode writes before it is copied into memory
+    /// from `alloc`, kept empty between calls for its capacity.
+    bytes: Vec<u8>,
     alloc: Allocator,
     error: CString,
 }
@@ -38,6 +41,7 @@ pub unsafe extern "C" fn pnj2k_encoder_new(alloc: *const pnj2k_allocator) -> *mu
     match made {
         Ok(Some(alloc)) => Box::into_raw(Box::new(pnj2k_encoder {
             encoder: Encoder::new(EncodeParams::second_life()),
+            bytes: Vec::new(),
             alloc,
             error: CString::default(),
         })),
@@ -160,6 +164,11 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
 /// defaults) and gives the codestream in `out`, in memory from the
 /// encoder's allocator that `pnj2k_buffer_free` frees.
 ///
+/// `out` is checked before anything else. It must not hold the bytes of an
+/// earlier encode (`data` and `release` set): that is
+/// `PNJ2K_INVALID_ARGUMENT` until `pnj2k_buffer_free` frees them. On
+/// failure `out` is unchanged.
+///
 /// # Safety
 ///
 /// `enc` is NULL or an encoder from `pnj2k_encoder_new` that no other
@@ -178,6 +187,15 @@ pub unsafe extern "C" fn pnj2k_encode(
     // SAFETY: as this function's contract.
     unsafe {
         with_encoder(enc, |e| {
+            // `out` first, so that an encode whose bytes have nowhere to go
+            // does no work.
+            let held = read_in(out)?;
+            if held.release.is_some() && !held.data.is_null() {
+                return Err(arg(
+                    "out holds the bytes of an earlier encode: free them with pnj2k_buffer_free \
+                     first",
+                ));
+            }
             let src = read_in(image)?;
             let params = encode_params(params)?;
             let pixels = bytes(src.pixels, src.size)?;
@@ -243,6 +261,7 @@ unsafe fn with_encoder(
         Ok(Err(fail)) => fail,
         Err(message) => {
             e.encoder = Encoder::new(EncodeParams::second_life());
+            e.bytes = Vec::new();
             Fail::Panic(message)
         }
     };
@@ -250,8 +269,8 @@ unsafe fn with_encoder(
     fail.status()
 }
 
-/// Encodes `img` with `params` into memory from the encoder's allocator,
-/// described in `out`.
+/// Encodes `img` with `params` into the encoder's own buffer, then into
+/// memory from its allocator, described in `out`.
 ///
 /// # Safety
 ///
@@ -262,31 +281,44 @@ unsafe fn encode_into(
     params: EncodeParams,
     out: *mut pnj2k_buffer,
 ) -> Result<(), Fail> {
-    {
-        e.encoder.set_params(params);
-        let bytes = e.encoder.encode(img)?;
-        let data = e.alloc.alloc(bytes.len().max(1))?;
-        // SAFETY: `data` holds at least `bytes.len()` writable bytes, from
-        // the allocator, and does not overlap `bytes`.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
-        let (release, release_user) = e.alloc.release();
-        let buf = pnj2k_buffer {
-            struct_size: size_of::<pnj2k_buffer>(),
-            data,
-            len: bytes.len(),
-            capacity: bytes.len().max(1),
-            release,
-            release_user,
-        };
-        // SAFETY: as this function's contract.
-        if let Err(fail) = unsafe { write_out(out, &buf) } {
-            // SAFETY: `data` came from this allocator for that many bytes
-            // and nothing else holds it.
-            unsafe { e.alloc.free(data, buf.capacity) };
-            return Err(fail);
-        }
-        Ok(())
+    e.encoder.set_params(params);
+    let encoded = e.encoder.encode_into(img, &mut e.bytes);
+    // SAFETY: as this function's contract.
+    let handed = encoded
+        .map_err(Fail::from)
+        .and_then(|()| unsafe { hand_out(&e.alloc, &e.bytes, out) });
+    e.bytes.clear();
+    handed
+}
+
+/// Copies `bytes` into memory from `alloc` and describes it in `out`.
+///
+/// # Safety
+///
+/// `out` is NULL or points to a `pnj2k_buffer` whose `struct_size` is set.
+unsafe fn hand_out(alloc: &Allocator, bytes: &[u8], out: *mut pnj2k_buffer) -> Result<(), Fail> {
+    let capacity = bytes.len().max(1);
+    let data = alloc.alloc(capacity)?;
+    // SAFETY: `data` holds at least `bytes.len()` writable bytes, from the
+    // allocator, and does not overlap `bytes`.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+    let (release, release_user) = alloc.release();
+    let buf = pnj2k_buffer {
+        struct_size: size_of::<pnj2k_buffer>(),
+        data,
+        len: bytes.len(),
+        capacity,
+        release,
+        release_user,
+    };
+    // SAFETY: as this function's contract.
+    if let Err(fail) = unsafe { write_out(out, &buf) } {
+        // SAFETY: `data` came from this allocator for `capacity` bytes and
+        // nothing else holds it.
+        unsafe { alloc.free(data, capacity) };
+        return Err(fail);
     }
+    Ok(())
 }
 
 /// Resizes the image `image` describes to `width` by `height` into the

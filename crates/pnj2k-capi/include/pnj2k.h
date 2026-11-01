@@ -1442,6 +1442,11 @@ const char *pnj2k_encoder_last_error(const struct pnj2k_encoder *enc);
  * defaults) and gives the codestream in `out`, in memory from the
  * encoder's allocator that `pnj2k_buffer_free` frees.
  *
+ * `out` is checked before anything else. It must not hold the bytes of an
+ * earlier encode (`data` and `release` set): that is
+ * `PNJ2K_INVALID_ARGUMENT` until `pnj2k_buffer_free` frees them. On
+ * failure `out` is unchanged.
+ *
  * # Safety
  *
  * `enc` is NULL or an encoder from `pnj2k_encoder_new` that no other
