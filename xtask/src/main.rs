@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-mod conformance;
 mod ctest;
+mod testdata;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -16,9 +16,12 @@ tasks:
   header --check    fail if the committed header differs from the C API
   c-test            build the C API's static library and run the C program
                     that calls every function in its header
-  conformance [--dir <dir>]
-                    fetch the ISO/IEC 15444-4 conformance codestreams and
-                    reference images (default: target/test-data/openjpeg-data)
+  testdata [--dir <dir>]
+                    fetch OpenJPEG's test data: the ISO/IEC 15444-4
+                    conformance files and reference images, and its
+                    nonregression files and header dumps (default:
+                    target/test-data/openjpeg-data); `conformance` is the
+                    same task under its older name
   baseline <sample dir> [options]
                     time pnj2k and the reference decoders on a sample, in
                     release; needs PNJ2K_OPENJPEG_DIR (see CONTRIBUTING.md)
@@ -32,7 +35,7 @@ fn main() -> ExitCode {
         ["header"] => header(false),
         ["header", "--check"] => header(true),
         ["c-test"] => ctest::run(&workspace_root()),
-        ["conformance", rest @ ..] => conformance::run(rest, &workspace_root()),
+        ["testdata" | "conformance", rest @ ..] => testdata::run(rest, &workspace_root()),
         ["baseline", rest @ ..] => baseline(rest),
         [] | ["help" | "--help" | "-h"] => {
             print!("{USAGE}");

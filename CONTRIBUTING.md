@@ -103,8 +103,9 @@ at that level through `fearless_simd::dispatch!`.
   --run-ignored all` runs them.
 - The repository holds no image it may not redistribute. The ISO/IEC 15444-4
   conformance codestreams are fetched, never committed: their notice allows
-  them to be used for conformance testing only. Collections of real-world
-  images stay on the machine of whoever holds them.
+  them to be used for conformance testing only. So are OpenJPEG's
+  nonregression files, which come with no licence. Collections of
+  real-world images stay on the machine of whoever holds them.
 
 ## The resilience reference
 
@@ -121,7 +122,7 @@ so any codec whose command line fits the template can stand in.
 
 | Variable | Holds | Made by |
 |---|---|---|
-| `PNJ2K_CONFORMANCE` | OpenJPEG's test data, its conformance directories alone | `cargo xtask conformance` |
+| `PNJ2K_CONFORMANCE` | OpenJPEG's test data at a pinned commit: its conformance directories, the JPEG 2000 files of `input/nonregression`, and the header dumps of `baseline/nonregression` | `cargo xtask testdata` |
 | `PNJ2K_CORPUS` | A sample of real-world codestreams with a `manifest.tsv` | `cargo xtask corpus` |
 | `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5 tree with `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature | your OpenJPEG build |
 | `PNJ2K_REF_DECODE` | The resilience reference's decoder command line, as a template (`pnj2k_oracle::command`) | you |
