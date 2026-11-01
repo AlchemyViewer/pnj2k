@@ -183,8 +183,10 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
     }
     if !p.comment.is_null() {
         // SAFETY: as this function's contract.
-        let text = unsafe { CStr::from_ptr(p.comment) };
-        e = e.comment_bytes(text.to_bytes());
+        let text = unsafe { CStr::from_ptr(p.comment) }
+            .to_str()
+            .map_err(|_| arg("pnj2k_encode_params.comment is not UTF-8"))?;
+        e = e.comment(text);
     }
     Ok(e)
 }

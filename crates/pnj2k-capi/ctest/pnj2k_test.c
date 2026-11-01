@@ -606,6 +606,30 @@ static void test_encode(void) {
     CHECK(strcmp(pnj2k_encoder_last_error(NULL), "the encoder is NULL") == 0);
     CHECK(strcmp(pnj2k_decoder_last_error(NULL), "the decoder is NULL") == 0);
 
+    /* A comment is UTF-8 text, written in Latin-9: e acute is one byte. */
+    params.flags = 0;
+    params.comment = "caf\xC3\xA9";
+    if (pnj2k_encode(enc, &src, &params, &out) != PNJ2K_OK) {
+        fprintf(stderr, "pnj2k_encode: %s\n", pnj2k_encoder_last_error(enc));
+        failures++;
+    } else {
+        pnj2k_codestream *cs = NULL;
+        pnj2k_comment com;
+        CHECK_STATUS(dec, pnj2k_codestream_parse(dec, out.data, out.len, NULL, &cs), PNJ2K_OK);
+        memset(&com, 0, sizeof com);
+        com.struct_size = sizeof com;
+        CHECK_STATUS(dec, pnj2k_codestream_comment(cs, 0, &com), PNJ2K_OK);
+        CHECK(com.registration == 1 && com.len == 4 && memcmp(com.data, "caf\xE9", 4) == 0);
+        pnj2k_codestream_free(cs);
+    }
+    pnj2k_buffer_free(&out);
+    /* Text Latin-9 does not have, and bytes that are not UTF-8. */
+    params.comment = "\xE6\x97\xA5";
+    CHECK(pnj2k_encode(enc, &src, &params, &out) == PNJ2K_INVALID_REQUEST);
+    params.comment = "caf\xE9";
+    CHECK(pnj2k_encode(enc, &src, &params, &out) == PNJ2K_INVALID_ARGUMENT);
+    CHECK(out.data == NULL);
+
     /* Half the size, in linear light. */
     memset(&image, 0, sizeof image);
     image.struct_size = sizeof image;

@@ -425,6 +425,7 @@ defaults: lossy colour, the library's error weighting, no comment.
 
 | Field | Does |
 |---|---|
+| `comment` | a comment marker segment's text, NUL-terminated UTF-8, written in ISO/IEC 8859-15 (Latin-9) as its registration says; NULL for none |
 | `flags` | `PNJ2K_ENCODE_REVERSIBLE` (lossless: the 5/3 wavelet, the reversible colour transform and an unbounded last layer), `PNJ2K_ENCODE_FLIP_ROWS`, `PNJ2K_ENCODE_PACKET_LENGTHS` (PLT), `PNJ2K_ENCODE_FILL_TRANSPARENT` (fill the colour under alpha 0 from its neighbours), `PNJ2K_ENCODE_NO_QUALITY_CAP` |
 | `content` | `PNJ2K_CONTENT_COLOUR`; `PNJ2K_CONTENT_DATA` for packed maps (no colour transform, equal weights); `PNJ2K_CONTENT_NORMAL` for normal maps (renormalised when resized; lossless with whichever colour transform gives less) |
 | `weighting` | `PNJ2K_WEIGHTING_DEFAULT`, `_OFF`, `_CHROMA`, or `_DISTANCE` with `pixels_per_degree` above 0 |
@@ -471,11 +472,11 @@ apart (0 for packed), and are checked before the resize:
 | `PNJ2K_INVALID_DATA` | a header holds a value the standard does not allow |
 | `PNJ2K_UNSUPPORTED` | outside Part 1, or outside what pnj2k decodes |
 | `PNJ2K_LIMIT_EXCEEDED` | the image is larger than the limits allow |
-| `PNJ2K_INVALID_REQUEST` | components, levels or a format the codestream cannot give; an image the encoder or a resize cannot take: no samples, a side over 32768, other than 1 to 16 channels, a source buffer or stride too short, a comment over 65531 bytes, a size to resize to out of range |
+| `PNJ2K_INVALID_REQUEST` | components, levels or a format the codestream cannot give; an image the encoder or a resize cannot take: no samples, a side over 32768, other than 1 to 16 channels, a source buffer or stride too short, a comment with a character Latin-9 does not have or of over 65531 characters, a size to resize to out of range |
 | `PNJ2K_DATA_MISMATCH` | not the data the codestream was parsed from, or a longer prefix of it |
 | `PNJ2K_STRICT` | strict mode met something lenient mode works around |
 | `PNJ2K_CANCELLED` | the token was raised |
-| `PNJ2K_INVALID_ARGUMENT` | a NULL pointer, a wrong `struct_size`, a `reserved` field set, an unknown value or flag, a stride whose rows run past any buffer, a struct still holding memory the library allocated |
+| `PNJ2K_INVALID_ARGUMENT` | a NULL pointer, a wrong `struct_size`, a `reserved` field set, an unknown value or flag, a stride whose rows run past any buffer, a struct still holding memory the library allocated, a comment that is not UTF-8 |
 | `PNJ2K_BUFFER_TOO_SMALL` | an output buffer or its stride is too small |
 | `PNJ2K_OUT_OF_MEMORY` | an allocator returned NULL: the program's, or the system's for memory handed to the program or for a decode's samples and working planes |
 | `PNJ2K_INTERNAL` | a bug in pnj2k, caught; the decoder or encoder is reset |

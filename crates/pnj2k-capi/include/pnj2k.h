@@ -995,8 +995,11 @@ typedef struct pnj2k_encode_params {
    */
   size_t struct_size;
   /**
-   * The text of a comment (COM) marker segment, NUL-terminated; NULL for
-   * none.
+   * The text of a comment (COM) marker segment, NUL-terminated UTF-8;
+   * NULL for none. It is written in ISO/IEC 8859-15 (Latin-9), as its
+   * registration says: text with a character Latin-9 does not have, or
+   * of more than 65,531 characters, is `PNJ2K_INVALID_REQUEST`, and
+   * bytes that are not UTF-8 are `PNJ2K_INVALID_ARGUMENT`.
    */
   const char *comment;
   /**

@@ -1673,6 +1673,41 @@ fn encodes_decode_back() {
     }
 }
 
+/// A comment is UTF-8 text, written in Latin-9 as its registration says:
+/// text Latin-9 cannot hold is an invalid request, and bytes that are not
+/// UTF-8 an invalid argument.
+#[test]
+fn a_comment_is_utf8_written_in_latin_9() {
+    let (w, h) = (8u32, 8u32);
+    let px = gradient(w, h, false);
+    let enc = Enc::new();
+    let dec = Dec::new();
+    let encode = |text: &CStr, buf: &mut pnj2k_buffer| {
+        let mut p = encode_params();
+        p.comment = text.as_ptr();
+        // SAFETY: valid encoder, source, params and buffer.
+        unsafe { pnj2k_encode(enc.0, &source(&px, w, h, 3), &p, buf) }
+    };
+    let mut buf = buffer();
+    let s = encode(c"caf\xC3\xA9 5 \xE2\x82\xAC", &mut buf);
+    assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+    let cs = Cs::parse(&dec, &contents(&buf));
+    let mut com = comment();
+    // SAFETY: valid codestream and comment.
+    let s = unsafe { pnj2k_codestream_comment(cs.0, 0, &mut com) };
+    assert_eq!(s, PNJ2K_OK);
+    // SAFETY: the comment's bytes live as long as the codestream.
+    let text = unsafe { std::slice::from_raw_parts(com.data, com.len) };
+    assert_eq!((com.registration, text), (1, &b"caf\xE9 5 \xA4"[..]));
+    // SAFETY: the buffer an encode filled.
+    unsafe { pnj2k_buffer_free(&mut buf) };
+    assert_eq!(encode(c"\xE6\x97\xA5", &mut buf), PNJ2K_INVALID_REQUEST);
+    assert!(enc.error().contains("8859-15"), "{}", enc.error());
+    assert_eq!(encode(c"caf\xE9", &mut buf), PNJ2K_INVALID_ARGUMENT);
+    assert!(enc.error().contains("UTF-8"), "{}", enc.error());
+    assert!(buf.data.is_null());
+}
+
 #[test]
 fn encode_params_reach_the_encoder() {
     let (w, h) = (32u32, 32u32);

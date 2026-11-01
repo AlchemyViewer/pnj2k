@@ -598,8 +598,11 @@ pub const PNJ2K_ENCODE_NO_QUALITY_CAP: u32 = 1 << 20;
 pub struct pnj2k_encode_params {
     /// `sizeof(pnj2k_encode_params)`.
     pub struct_size: usize,
-    /// The text of a comment (COM) marker segment, NUL-terminated; NULL for
-    /// none.
+    /// The text of a comment (COM) marker segment, NUL-terminated UTF-8;
+    /// NULL for none. It is written in ISO/IEC 8859-15 (Latin-9), as its
+    /// registration says: text with a character Latin-9 does not have, or
+    /// of more than 65,531 characters, is `PNJ2K_INVALID_REQUEST`, and
+    /// bytes that are not UTF-8 are `PNJ2K_INVALID_ARGUMENT`.
     pub comment: *const c_char,
     /// `PNJ2K_ENCODE_REVERSIBLE`, `PNJ2K_ENCODE_FLIP_ROWS`,
     /// `PNJ2K_ENCODE_PACKET_LENGTHS`, `PNJ2K_ENCODE_FILL_TRANSPARENT` and
