@@ -1706,6 +1706,70 @@ mod tests {
         assert_eq!(warnings, [Warning::BadPacketHeader { tile: 0 }]);
     }
 
+    /// A POC marker segment of `volumes`, each every resolution and
+    /// component to `layers` layers in LRCP.
+    fn poc(b: &mut Vec<u8>, volumes: usize, layers: u16) {
+        let l = layers.to_be_bytes();
+        let entry = [0, 0, l[0], l[1], 33, 1, 0];
+        segment(b, 0xFF5F, &entry.repeat(volumes));
+    }
+
+    /// T.800 A.6.6 allows one POC marker segment in a header: a second, in
+    /// the main header or a tile-part's, is misplaced and ignored.
+    #[test]
+    fn a_second_poc_segment_in_a_header_is_misplaced() {
+        use crate::{Codestream, Error, Mode};
+        let mut b = header(1, 0, 1, 0);
+        poc(&mut b, 1, 1);
+        let second = b.len();
+        poc(&mut b, 1, 1);
+        tile_part(&mut b, 0, 1, &[], &[0x00], 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+        let misplaced = Warning::MisplacedMarker {
+            code: 0xFF5F,
+            offset: second,
+        };
+        assert_eq!(cs.warnings(), [misplaced]);
+        assert_eq!(cs.tile_params(0).pocs.len(), 1);
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(misplaced)
+        );
+
+        let mut b = header(1, 0, 1, 0);
+        let mut pocs = Vec::new();
+        poc(&mut pocs, 1, 1);
+        let second = b.len() + 12 + pocs.len();
+        poc(&mut pocs, 1, 1);
+        tile_part(&mut b, 0, 1, &pocs, &[0x00], 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+        let misplaced = Warning::MisplacedMarker {
+            code: 0xFF5F,
+            offset: second,
+        };
+        assert_eq!(cs.warnings(), [misplaced]);
+        assert_eq!(cs.tile_params(0).pocs.len(), 1);
+    }
+
+    /// A tile's walk takes at most 256 progression volumes: here the 257th
+    /// would hold the tile's one packet.
+    #[test]
+    fn volumes_past_the_cap_are_not_walked() {
+        let build = |empty: usize| {
+            let mut b = header(1, 0, 1, 0);
+            let mut body = [0, 0, 0, 0, 33, 1, 0].repeat(empty);
+            body.extend_from_slice(&[0, 0, 0, 1, 33, 1, 0]);
+            segment(&mut b, 0xFF5F, &body);
+            tile_part(&mut b, 0, 1, &[], &packet(0x11), 0);
+            b.extend_from_slice(&[0xFF, 0xD9]);
+            b
+        };
+        assert_eq!(fresh(&build(255)).0.len(), 1);
+        assert_eq!(fresh(&build(256)), (vec![], vec![]));
+    }
+
     #[test]
     fn contributions_join_their_segments() {
         let mut tile = Tile::default();

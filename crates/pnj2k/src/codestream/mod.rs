@@ -468,6 +468,8 @@ struct Parser<'a> {
     /// Every SOT marker met, in order: the tile-part it made, as an index
     /// into the tile-parts, or `None` where none was made.
     sots: Vec<Option<u32>>,
+    /// Whether the header being read has held a POC marker segment.
+    poc_seen: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -489,6 +491,7 @@ impl<'a> Parser<'a> {
             comments: Vec::new(),
             ppm: Vec::new(),
             sots: Vec::new(),
+            poc_seen: false,
         })
     }
 
@@ -781,6 +784,13 @@ impl<'a> Parser<'a> {
         n: usize,
         p: &mut CodingParams,
     ) -> Result<(), Error> {
+        // One POC marker segment per header (T.800 A.6.6).
+        if code == POC {
+            if self.poc_seen {
+                return self.w.push(Warning::MisplacedMarker { code, offset: pos });
+            }
+            self.poc_seen = true;
+        }
         let twice = match code {
             COD => p.cod.is_some(),
             QCD => p.qcd.is_some(),
@@ -850,6 +860,7 @@ impl<'a> Parser<'a> {
         let data = self.data;
         let end = self.end;
         self.sots.push(None);
+        self.poc_seen = false;
         if sot + 12 > end {
             self.w.push(Warning::Truncated)?;
             return Ok(end);

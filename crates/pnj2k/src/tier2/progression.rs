@@ -17,6 +17,12 @@ use std::ops::{ControlFlow, Range};
 use crate::codestream::{Poc, Progression, Rect};
 use crate::tile::Tile;
 
+/// The most progression volumes a tile's walk takes. T.800 bounds the
+/// volumes of one POC marker segment, not of a tile, whose tile-part headers
+/// may each add a segment; every volume costs a step for each component and
+/// resolution it covers even when its packets have all been read.
+const MAX_VOLUMES: usize = 256;
+
 /// A packet: one layer of one precinct of one resolution of one component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Packet {
@@ -134,8 +140,12 @@ impl<'s> Order<'s> {
         }
     }
 
-    /// Progression volume `i`: the tile's one where it has no POC.
+    /// Progression volume `i`: the tile's one where it has no POC, and
+    /// none past [`MAX_VOLUMES`].
     fn volume(&self, t: &Tile, i: usize) -> Option<Volume> {
+        if i >= MAX_VOLUMES {
+            return None;
+        }
         let max_res = t.comps.iter().map(|c| c.levels + 1).max().unwrap_or(0);
         let n = t.comps.len() as u16;
         if self.pocs.is_empty() {
@@ -453,6 +463,45 @@ mod tests {
     /// A component's subsampling, levels, and precinct exponents per
     /// resolution.
     type Comp = (u32, u32, u8, Vec<(u8, u8)>);
+
+    /// A progression volume whose packets earlier volumes have all reached
+    /// takes no step per layer or precinct.
+    #[test]
+    fn repeated_volumes_take_a_step_each() {
+        let all = Poc {
+            res_start: 0,
+            comp_start: 0,
+            layer_end: 1000,
+            res_end: 33,
+            comp_end: 1,
+            progression: Progression::Lrcp,
+        };
+        let g = Geometry {
+            rect: Rect {
+                x0: 0,
+                y0: 0,
+                x1: 8,
+                y1: 8,
+            },
+            comps: vec![(1, 1, 0, vec![(15, 15)])],
+            layers: 1000,
+            order: Progression::Lrcp,
+            pocs: vec![all; 200],
+        };
+        let mut t = tile_of(&g);
+        let mut walk = Walk::default();
+        STEPS.with(|s| s.set(0));
+        let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, &mut walk);
+        let mut packets = 0;
+        let walked = order.visit(&mut t, |_, _| {
+            packets += 1;
+            ControlFlow::Continue(())
+        });
+        assert!(walked.is_continue());
+        assert_eq!(packets, 1000);
+        let steps = STEPS.with(std::cell::Cell::get);
+        assert!(steps <= 1000 + 200, "{steps} steps");
+    }
 
     /// A tile's geometry, as far as the walk reads it.
     #[derive(Clone, Debug)]
