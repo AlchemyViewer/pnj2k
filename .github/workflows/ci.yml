@@ -64,6 +64,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
 
+  test-data:
+    name: Test data
+    runs-on: ubuntu-latest
+    env:
+      PNJ2K_CONFORMANCE: ${{ github.workspace }}/openjpeg-data
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # OpenJPEG's test data, at the commit and paths xtask/src/testdata.rs
+      # pins, so that the file's hash names what the cache holds.
+      - uses: actions/cache@v4
+        id: test-data
+        with:
+          path: openjpeg-data
+          key: openjpeg-data-${{ hashFiles('xtask/src/testdata.rs') }}
+      - if: steps.test-data.outputs.cache-hit != 'true'
+        run: cargo --locked xtask testdata --dir "$PNJ2K_CONFORMANCE"
+      # Every test that needs the test data and nothing else, by its file.
+      - run: cargo test -p pnj2k --release --locked --test conformance --test nonregression -- --include-ignored
+
   docs-rs:
     name: docs.rs
     runs-on: ubuntu-latest

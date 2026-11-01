@@ -34,6 +34,10 @@ checks with `--locked`: the tests and clippy on Windows, Linux (x86-64 and
 AArch64) and macOS, a check of the workspace at the minimum supported Rust
 version, the docs of `pnj2k` and `pnj2k-capi` built as docs.rs builds them
 (nightly, `--cfg docsrs`, every feature), and a build of the fuzz targets.
+On Linux it also runs the tests that need the test data alone (below),
+fetched by `cargo xtask testdata` and cached under the hash of the task's
+source, which pins the commit and the paths. The OpenJPEG differentials
+stay local: they expect OpenJPEG 2.5.4, and Ubuntu 24.04 packages 2.5.0.
 
 ## Minimum supported Rust version
 
