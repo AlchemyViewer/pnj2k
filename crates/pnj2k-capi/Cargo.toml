@@ -9,6 +9,9 @@ publish.workspace = true
 readme = "README.md"
 keywords = ["jpeg2000", "j2k", "jp2", "ffi", "codec"]
 categories = ["multimedia::images"]
+# The C test program is built and run from the repository, by
+# `cargo xtask c-test`.
+exclude = ["ctest/"]
 
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]
