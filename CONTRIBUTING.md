@@ -124,7 +124,7 @@ so any codec whose command line fits the template can stand in.
 |---|---|---|
 | `PNJ2K_CONFORMANCE` | OpenJPEG's test data at a pinned commit: its conformance directories, the JPEG 2000 files of `input/nonregression`, and the header dumps of `baseline/nonregression` | `cargo xtask testdata` |
 | `PNJ2K_CORPUS` | A sample of real-world codestreams with a `manifest.tsv` | `cargo xtask corpus` |
-| `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5 tree with `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature | your OpenJPEG build |
+| `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5 tree with `include/openjpeg-2.5` and `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature; outside MSVC, a `lib/` without the static library links the shared one | your OpenJPEG build, or a distribution's |
 | `PNJ2K_REF_DECODE` | The resilience reference's decoder command line, as a template (`pnj2k_oracle::command`) | you |
 | `PNJ2K_REF_ENCODE` | The resilience reference's encoder command line, as a template (`pnj2k_oracle::command::EncodeCommand`) | you |
 | `PNJ2K_REF_TIME` | For `baseline`: a command line that decodes and reports its own time, as a template with `{in}` and `{reduce}` | you |
