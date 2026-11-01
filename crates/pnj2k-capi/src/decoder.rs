@@ -267,6 +267,12 @@ fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
             at(offset),
             0,
         ),
+        Warning::InvalidBox { kind, offset } => (
+            PNJ2K_WARNING_INVALID_BOX,
+            u32::from_be_bytes(*kind),
+            at(offset),
+            0,
+        ),
         _ => (PNJ2K_WARNING_OTHER, 0, 0, 0),
     }
 }

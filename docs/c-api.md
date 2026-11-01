@@ -382,9 +382,12 @@ for (size_t i = 0; i < pnj2k_decoder_warning_count(dec); i++) {
 ```
 
 `kind` is a `pnj2k_warning_kind`, with `offset`, `code` and `tile` set where
-the kind has them. A file cut short warns `PNJ2K_WARNING_TRUNCATED` and
-decodes to what its whole packets give. Messages last until the next parse,
-extend, reach, image info or decode on the decoder, or its free.
+the kind has them. The kinds for JP2 boxes (`PNJ2K_WARNING_MISSING_BOX`,
+`PNJ2K_WARNING_MISPLACED_BOX`, `PNJ2K_WARNING_INVALID_BOX`) give the box's
+type in `code`, its four bytes as a big-endian number. A file cut short warns
+`PNJ2K_WARNING_TRUNCATED` and decodes to what its whole packets give.
+Messages last until the next parse, extend, reach, image info or decode on
+the decoder, or its free.
 
 ## Cancellation
 

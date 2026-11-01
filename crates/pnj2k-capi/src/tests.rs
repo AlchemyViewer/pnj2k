@@ -1388,6 +1388,33 @@ fn srgb_converts_a_jp2_files_grey() {
 }
 
 #[test]
+fn invalid_box_warnings_have_a_kind() {
+    // An image header box a column wider than SIZ's image.
+    let mut jp2h = vec![0, 0, 0, 22];
+    jp2h.extend_from_slice(b"ihdr");
+    jp2h.extend_from_slice(&[0, 0, 0, 8, 0, 0, 0, 9, 0, 1, 7, 7, 0, 0]);
+    jp2h.extend_from_slice(&[0, 0, 0, 15]);
+    jp2h.extend_from_slice(b"colr\x01\x00\x00\x00\x00\x00\x11");
+    let ftyp = b"jp2 \0\0\0\0jp2 ";
+    let data = jp2_file(&[(b"ftyp", ftyp), (b"jp2h", &jp2h)], &sample(1));
+    let dec = Dec::new();
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf);
+    let mut w = warning();
+    // SAFETY: valid decoder, data, image and warning.
+    unsafe {
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 1);
+        assert_eq!(pnj2k_decoder_warning(dec.0, 0, &mut w), PNJ2K_OK);
+        let kind = pnj2k_warning_kind::PNJ2K_WARNING_INVALID_BOX;
+        assert_eq!(w.kind, kind as u32);
+        assert_eq!(w.code, u32::from_be_bytes(*b"ihdr"));
+        assert_eq!(w.offset, 12 + 20 + 8);
+    }
+}
+
+#[test]
 fn reach_without_and_after_a_decode() {
     let data = sample(1);
     let cut = &data[..data.len() - 3];
