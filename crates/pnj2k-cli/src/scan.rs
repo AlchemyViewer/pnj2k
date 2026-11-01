@@ -1,0 +1,346 @@
+//! A walk over a codestream's marker segments, for what `info` reports
+//! beyond the library's summary: which markers the headers hold, the
+//! code-block style, precincts, quantisation, packet markers and each
+//! component's decomposition levels in the main header.
+//!
+//! It runs only on data the library has parsed, reads every byte through a
+//! bounds check, and stops where a length leads nowhere: the library's
+//! warnings say what is wrong there.
+
+use std::ops::Range;
+
+const SOC: u16 = 0xFF4F;
+const COD: u16 = 0xFF52;
+const COC: u16 = 0xFF53;
+const QCD: u16 = 0xFF5C;
+const SOT: u16 = 0xFF90;
+const SOD: u16 = 0xFF93;
+const EOC: u16 = 0xFFD9;
+
+/// The first twelve bytes of a JP2 file: its signature box.
+const JP2_SIGNATURE: &[u8; 12] = b"\x00\x00\x00\x0cjP  \r\n\x87\n";
+
+/// The code-block style flags (T.800 Table A.19), by bit, with the names
+/// `info` gives them.
+pub(crate) const BLOCK_STYLES: [(u8, &str); 7] = [
+    (0x01, "bypass"),
+    (0x02, "reset"),
+    (0x04, "termall"),
+    (0x08, "vcausal"),
+    (0x10, "pterm"),
+    (0x20, "segmark"),
+    (0x40, "ht"),
+];
+
+/// A coding style (COD or COC) as far as `info` reports it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Style {
+    /// Decomposition levels.
+    pub(crate) levels: u8,
+    /// The code-block style flags.
+    pub(crate) block_style: u8,
+    /// Each resolution's precinct size as exponents (width, height),
+    /// lowest resolution first; empty where precincts are maximal.
+    pub(crate) precincts: Vec<(u8, u8)>,
+}
+
+/// The main header's quantisation (QCD).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Quantisation {
+    /// 0 none, 1 scalar derived, 2 scalar expounded.
+    pub(crate) style: u8,
+    /// Guard bits.
+    pub(crate) guard_bits: u8,
+}
+
+/// What the walk found.
+#[derive(Debug, Default)]
+pub(crate) struct Scan {
+    /// Every marker the main and tile-part headers hold, in the order each
+    /// first appears, with how many times it appears.
+    pub(crate) markers: Vec<(u16, u32)>,
+    /// Tile-parts found.
+    pub(crate) tile_parts: u32,
+    /// The main header's coding style.
+    pub(crate) cod: Option<Style>,
+    /// The main header's coding style for each component, COC over COD.
+    pub(crate) component_styles: Vec<Option<Style>>,
+    /// The main header's quantisation.
+    pub(crate) quantisation: Option<Quantisation>,
+    /// Whether any coding style, main or tile, puts SOP markers before
+    /// packets.
+    pub(crate) sop: bool,
+    /// Whether any coding style puts EPH markers after packet headers.
+    pub(crate) eph: bool,
+}
+
+impl Scan {
+    fn count(&mut self, marker: u16) {
+        match self.markers.iter_mut().find(|(m, _)| *m == marker) {
+            Some((_, n)) => *n = n.saturating_add(1),
+            None => self.markers.push((marker, 1)),
+        }
+    }
+
+    /// Reads a main header marker segment's body.
+    fn main_segment(&mut self, marker: u16, body: &[u8], components: usize) {
+        match marker {
+            COD => {
+                if let Some(style) = self.cod_segment(body) {
+                    for s in &mut self.component_styles {
+                        // A COC holds whether or not it comes first.
+                        if s.is_none() {
+                            *s = Some(style.clone());
+                        }
+                    }
+                    self.cod = Some(style);
+                }
+            }
+            COC => {
+                // The component index takes two bytes past 256 components.
+                let wide = components > 256;
+                let (index, rest) = if wide {
+                    (u16_at(body, 0).map(usize::from), body.get(2..))
+                } else {
+                    (body.first().map(|&c| usize::from(c)), body.get(1..))
+                };
+                let (Some(index), Some(rest)) = (index, rest) else {
+                    return;
+                };
+                let Some((&scoc, spcoc)) = rest.split_first() else {
+                    return;
+                };
+                if let (Some(style), Some(slot)) = (
+                    parse_style(scoc & 1 != 0, spcoc),
+                    self.component_styles.get_mut(index),
+                ) {
+                    *slot = Some(style);
+                }
+            }
+            QCD => {
+                if let Some(&sqcd) = body.first() {
+                    self.quantisation = Some(Quantisation {
+                        style: sqcd & 0x1F,
+                        guard_bits: sqcd >> 5,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads a COD body, noting its packet markers.
+    fn cod_segment(&mut self, body: &[u8]) -> Option<Style> {
+        let scod = *body.first()?;
+        self.sop |= scod & 0x02 != 0;
+        self.eph |= scod & 0x04 != 0;
+        parse_style(scod & 1 != 0, body.get(5..)?)
+    }
+}
+
+/// Reads SPcod or SPcoc: levels, code-block size, style, wavelet, then the
+/// precincts where `custom` says they follow.
+fn parse_style(custom: bool, sp: &[u8]) -> Option<Style> {
+    let levels = *sp.first()?;
+    let block_style = *sp.get(3)?;
+    let precincts = if custom {
+        let count = usize::from(levels) + 1;
+        sp.get(5..5 + count)?
+            .iter()
+            .map(|&p| (p & 0x0F, p >> 4))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some(Style {
+        levels,
+        block_style,
+        precincts,
+    })
+}
+
+/// Walks the codestream in `data`, a raw codestream or a JP2 file, whose
+/// image has `components` components.
+pub(crate) fn scan(data: &[u8], components: usize) -> Scan {
+    let mut s = Scan {
+        component_styles: vec![None; components],
+        ..Scan::default()
+    };
+    if let Some(range) = codestream_range(data)
+        && let Some(d) = data.get(range)
+    {
+        walk(d, components, &mut s);
+    }
+    s
+}
+
+fn walk(d: &[u8], components: usize, s: &mut Scan) {
+    if u16_at(d, 0) != Some(SOC) {
+        return;
+    }
+    s.count(SOC);
+    let mut pos = 2;
+    // The main header, up to the first tile-part.
+    loop {
+        let Some(marker) = u16_at(d, pos) else {
+            return;
+        };
+        match marker {
+            SOT => break,
+            EOC => {
+                s.count(EOC);
+                return;
+            }
+            _ => {}
+        }
+        let Some((body, next)) = segment(d, pos) else {
+            return;
+        };
+        s.count(marker);
+        s.main_segment(marker, body, components);
+        pos = next;
+    }
+    // Tile-parts, each followed to the next by its length.
+    loop {
+        let sot = pos;
+        match u16_at(d, pos) {
+            Some(SOT) => {}
+            Some(EOC) => {
+                s.count(EOC);
+                return;
+            }
+            _ => return,
+        }
+        let Some((body, next)) = segment(d, pos) else {
+            return;
+        };
+        let Some(psot) = u32_at(body, 2) else {
+            return;
+        };
+        s.count(SOT);
+        s.tile_parts += 1;
+        pos = next;
+        loop {
+            let Some(marker) = u16_at(d, pos) else {
+                return;
+            };
+            if marker == SOD {
+                s.count(SOD);
+                break;
+            }
+            let Some((body, next)) = segment(d, pos) else {
+                return;
+            };
+            s.count(marker);
+            if marker == COD {
+                let _ = s.cod_segment(body);
+            }
+            pos = next;
+        }
+        if psot == 0 {
+            // The last tile-part, running to the EOC marker at the end.
+            if d.ends_with(&EOC.to_be_bytes()) {
+                s.count(EOC);
+            }
+            return;
+        }
+        match usize::try_from(psot).ok().and_then(|p| sot.checked_add(p)) {
+            Some(p) => pos = p,
+            None => return,
+        }
+    }
+}
+
+/// The marker segment at `pos`: its body and where the next marker starts,
+/// or `None` where the marker takes no length or its length leads past
+/// the data.
+fn segment(d: &[u8], pos: usize) -> Option<(&[u8], usize)> {
+    let marker = u16_at(d, pos)?;
+    if marker < 0xFF01 || (0xFF30..=0xFF3F).contains(&marker) {
+        return None;
+    }
+    let len = usize::from(u16_at(d, pos + 2)?);
+    if len < 2 {
+        return None;
+    }
+    let end = pos + 2 + len;
+    Some((d.get(pos + 4..end)?, end))
+}
+
+/// Where the codestream lies in `data`: all of it for a raw codestream,
+/// the first codestream box's contents for a JP2 file.
+fn codestream_range(data: &[u8]) -> Option<Range<usize>> {
+    if !data.starts_with(JP2_SIGNATURE) {
+        return Some(0..data.len());
+    }
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let len = u32_at(data, pos)?;
+        let kind = data.get(pos + 4..pos + 8)?;
+        let (start, end) = match len {
+            0 => (pos + 8, data.len()),
+            1 => {
+                let xl = usize::try_from(u64_at(data, pos + 8)?).ok()?;
+                if xl < 16 {
+                    return None;
+                }
+                (pos + 16, pos.checked_add(xl)?.min(data.len()))
+            }
+            2..=7 => return None,
+            l => (pos + 8, pos.checked_add(l as usize)?.min(data.len())),
+        };
+        if start > end {
+            return None;
+        }
+        if kind == b"jp2c" {
+            return Some(start..end);
+        }
+        pos = end;
+    }
+    None
+}
+
+/// The marker's name, or its code where it has none here.
+pub(crate) fn marker_name(code: u16) -> String {
+    let name = match code {
+        0xFF4F => "SOC",
+        0xFF51 => "SIZ",
+        0xFF52 => "COD",
+        0xFF53 => "COC",
+        0xFF55 => "TLM",
+        0xFF57 => "PLM",
+        0xFF58 => "PLT",
+        0xFF5C => "QCD",
+        0xFF5D => "QCC",
+        0xFF5E => "RGN",
+        0xFF5F => "POC",
+        0xFF60 => "PPM",
+        0xFF61 => "PPT",
+        0xFF63 => "CRG",
+        0xFF64 => "COM",
+        0xFF90 => "SOT",
+        0xFF91 => "SOP",
+        0xFF92 => "EPH",
+        0xFF93 => "SOD",
+        0xFFD9 => "EOC",
+        _ => return format!("0x{code:04X}"),
+    };
+    name.to_owned()
+}
+
+fn u16_at(d: &[u8], pos: usize) -> Option<u16> {
+    let b = d.get(pos..pos.checked_add(2)?)?;
+    Some(u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn u32_at(d: &[u8], pos: usize) -> Option<u32> {
+    let b = d.get(pos..pos.checked_add(4)?)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn u64_at(d: &[u8], pos: usize) -> Option<u64> {
+    let b = d.get(pos..pos.checked_add(8)?)?;
+    let mut a = [0; 8];
+    a.copy_from_slice(b);
+    Some(u64::from_be_bytes(a))
+}

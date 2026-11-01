@@ -1,0 +1,677 @@
+//! `pnj2k info`: what a JPEG 2000 file holds, as text or JSON.
+
+use std::fmt::{Display, Write};
+use std::path::{Path, PathBuf};
+
+use pnj2k::{Codestream, Colour, Comment, Component, Info, Jp2Header, Mode, Progression, Reach};
+
+use crate::failure::Failure;
+use crate::json::Value;
+use crate::layers::layer_ends;
+use crate::scan::{self, BLOCK_STYLES, Scan, Style};
+
+/// Arguments of `pnj2k info`.
+#[derive(clap::Args)]
+pub(crate) struct InfoArgs {
+    /// The JPEG 2000 codestreams or JP2 files to describe.
+    #[arg(required = true, value_name = "FILE")]
+    files: Vec<PathBuf>,
+    /// Fail at the first departure from the standard, rather than working
+    /// around it and reporting a warning.
+    #[arg(long)]
+    strict: bool,
+    /// Print JSON rather than text.
+    #[arg(long)]
+    json: bool,
+    /// Also find where each quality layer ends: the shortest prefix that
+    /// holds it whole at full size. Each layer takes a binary search over
+    /// the file's length, reading packet headers at every step.
+    #[arg(long)]
+    layer_ends: bool,
+}
+
+/// What `info` reports of one file.
+struct Facts {
+    bytes: usize,
+    mode: Mode,
+    info: Info,
+    components: Vec<Component>,
+    min_levels: u8,
+    scan: Scan,
+    comments: Vec<Comment>,
+    jp2: Option<Jp2Header>,
+    reach: Reach,
+    warnings: Vec<String>,
+    layer_ends: Option<Vec<u64>>,
+}
+
+/// Runs `pnj2k info`: describes each file in turn, and fails once all are
+/// described if any could not be.
+pub(crate) fn run(args: &InfoArgs) -> Result<(), Failure> {
+    let mode = if args.strict {
+        Mode::Strict
+    } else {
+        Mode::Lenient
+    };
+    let mut failed = false;
+    let mut printed = false;
+    let mut entries = Vec::new();
+    for path in &args.files {
+        let facts = gather(path, mode, args.layer_ends);
+        if let Err(message) = &facts {
+            eprintln!("error: {}: {message}", path.display());
+            failed = true;
+        }
+        if args.json {
+            entries.push(json(path, &facts));
+        } else if let Ok(facts) = &facts {
+            if printed {
+                println!();
+            }
+            print!("{}", text(path, facts));
+            printed = true;
+        }
+    }
+    if args.json {
+        print!("{}", Value::Array(entries).to_pretty());
+    }
+    if failed {
+        Err(Failure::Reported)
+    } else {
+        Ok(())
+    }
+}
+
+/// Reads and parses the file at `path`.
+fn gather(path: &Path, mode: Mode, want_ends: bool) -> Result<Facts, String> {
+    let data = std::fs::read(path).map_err(|e| format!("cannot read: {e}"))?;
+    facts(&data, mode, want_ends)
+}
+
+/// Parses `data`.
+fn facts(data: &[u8], mode: Mode, want_ends: bool) -> Result<Facts, String> {
+    let cs = Codestream::parse(data, mode).map_err(|e| format!("cannot parse: {e}"))?;
+    let reach = cs
+        .reach(data)
+        .map_err(|e| format!("cannot read the packet headers: {e}"))?;
+    let components = cs.components().to_vec();
+    Ok(Facts {
+        bytes: data.len(),
+        mode: cs.mode(),
+        info: cs.info(),
+        min_levels: cs.min_levels(),
+        scan: scan::scan(data, components.len()),
+        components,
+        comments: cs.comments().to_vec(),
+        jp2: cs.jp2_header().cloned(),
+        reach,
+        warnings: cs.warnings().iter().map(ToString::to_string).collect(),
+        layer_ends: want_ends.then(|| layer_ends(data)),
+    })
+}
+
+/// The progression order's name.
+fn progression(p: Progression) -> &'static str {
+    match p {
+        Progression::Lrcp => "LRCP",
+        Progression::Rlcp => "RLCP",
+        Progression::Rpcl => "RPCL",
+        Progression::Pcrl => "PCRL",
+        Progression::Cprl => "CPRL",
+        _ => "unknown",
+    }
+}
+
+/// What the capabilities field (Rsiz) says.
+fn profile_name(rsiz: u16) -> &'static str {
+    match rsiz {
+        0 => "Part 1, no restrictions",
+        1 => "Profile 0",
+        2 => "Profile 1",
+        r if r & 0x8000 != 0 => "Part 2 extensions",
+        r if r & 0x4000 != 0 => "HTJ2K",
+        _ => "another profile",
+    }
+}
+
+/// The names of the code-block style flags set in `style`.
+fn block_style_names(style: u8) -> Vec<&'static str> {
+    BLOCK_STYLES
+        .iter()
+        .filter(|(bit, _)| style & bit != 0)
+        .map(|&(_, name)| name)
+        .collect()
+}
+
+/// The quantisation style's name.
+fn quantisation_name(style: u8) -> &'static str {
+    match style {
+        0 => "none",
+        1 => "derived",
+        2 => "expounded",
+        _ => "unknown",
+    }
+}
+
+/// An enumerated colour space's name.
+fn colour_space_name(space: u32) -> Option<&'static str> {
+    match space {
+        16 => Some("sRGB"),
+        17 => Some("greyscale"),
+        18 => Some("sYCC"),
+        _ => None,
+    }
+}
+
+/// A side of the image after discarding `reduce` levels: the reference
+/// grid's span from `offset` to `offset + len`, halved `reduce` times.
+fn reduced(offset: u32, len: u32, reduce: u8) -> u64 {
+    let d = 1u64 << reduce.min(32);
+    let (start, end) = (u64::from(offset), u64::from(offset) + u64::from(len));
+    end.div_ceil(d) - start.div_ceil(d)
+}
+
+/// The reach's complete layers for each number of discarded levels.
+fn reach_layers(reach: &Reach) -> Vec<u16> {
+    (0..=32).map_while(|r| reach.layers(r)).collect()
+}
+
+/// The main header's levels for component `c`, where the walk found them.
+fn component_style(scan: &Scan, c: usize) -> Option<&Style> {
+    scan.component_styles.get(c).and_then(Option::as_ref)
+}
+
+// Text.
+
+/// Where values start, past the indent and the label.
+const LABEL: usize = 20;
+
+/// Writes a line of a label and a value.
+fn line(out: &mut String, indent: usize, label: &str, value: impl Display) {
+    let width = LABEL.saturating_sub(indent);
+    let start = out.len();
+    let _ = write!(out, "{:indent$}{label:<width$}{value}", "");
+    let end = start + out[start..].trim_end().len();
+    out.truncate(end);
+    out.push('\n');
+}
+
+/// `n` and `word`, plural unless `n` is 1.
+fn count(n: impl Into<u64>, word: &str) -> String {
+    match n.into() {
+        1 => format!("1 {word}"),
+        n => format!("{n} {word}s"),
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+/// The text `info` prints for one file.
+fn text(path: &Path, f: &Facts) -> String {
+    let i = &f.info;
+    let mut out = format!("{}\n", path.display());
+    let o = &mut out;
+    line(
+        o,
+        2,
+        "container",
+        format_args!(
+            "{}, {} bytes, parsed in {} mode",
+            if i.jp2 { "JP2" } else { "raw codestream" },
+            f.bytes,
+            if f.mode == Mode::Strict {
+                "strict"
+            } else {
+                "lenient"
+            }
+        ),
+    );
+    line(
+        o,
+        2,
+        "image",
+        format_args!(
+            "{}x{} at ({}, {})",
+            i.width, i.height, i.x_offset, i.y_offset
+        ),
+    );
+    line(
+        o,
+        2,
+        "profile",
+        format_args!("{} ({})", i.profile, profile_name(i.profile)),
+    );
+    line(o, 2, "components", i.components);
+    for (c, comp) in f.components.iter().enumerate() {
+        let levels = component_style(&f.scan, c)
+            .map(|s| format!(", {}", count(s.levels, "level")))
+            .unwrap_or_default();
+        line(
+            o,
+            4,
+            &c.to_string(),
+            format_args!(
+                "{} bits, {}, {}x{} sub-sampling{levels}",
+                comp.precision,
+                if comp.signed { "signed" } else { "unsigned" },
+                comp.dx,
+                comp.dy
+            ),
+        );
+    }
+    line(
+        o,
+        2,
+        "tiles",
+        format_args!(
+            "{} of {}x{}, in {}",
+            i.tiles,
+            i.tile_width,
+            i.tile_height,
+            count(f.scan.tile_parts, "tile-part")
+        ),
+    );
+    line(
+        o,
+        2,
+        "levels",
+        format_args!(
+            "{}, and at least {} in every tile-component",
+            i.levels, f.min_levels
+        ),
+    );
+    line(o, 2, "layers", i.layers);
+    line(o, 2, "progression", progression(i.progression));
+    let style = f
+        .scan
+        .cod
+        .as_ref()
+        .map(|s| block_style_names(s.block_style))
+        .unwrap_or_default();
+    line(
+        o,
+        2,
+        "code-blocks",
+        format_args!(
+            "{}x{}, {}",
+            i.code_block_width,
+            i.code_block_height,
+            if style.is_empty() {
+                "no style flags".to_owned()
+            } else {
+                style.join(", ")
+            }
+        ),
+    );
+    let precincts = match f.scan.cod.as_ref().map(|s| s.precincts.as_slice()) {
+        None | Some([]) => "maximal".to_owned(),
+        Some(p) => p
+            .iter()
+            .map(|&(w, h)| format!("{}x{}", 1u32 << w, 1u32 << h))
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    line(o, 2, "precincts", precincts);
+    line(
+        o,
+        2,
+        "wavelet",
+        if i.reversible {
+            "5/3 reversible"
+        } else {
+            "9/7 irreversible"
+        },
+    );
+    line(o, 2, "colour transform", yes_no(i.colour_transform));
+    if let Some(q) = f.scan.quantisation {
+        let style = match q.style {
+            0 => "none".to_owned(),
+            s => format!("scalar {}", quantisation_name(s)),
+        };
+        line(
+            o,
+            2,
+            "quantisation",
+            format_args!("{style}, {}", count(q.guard_bits, "guard bit")),
+        );
+    }
+    line(
+        o,
+        2,
+        "packet markers",
+        format_args!("SOP {}, EPH {}", yes_no(f.scan.sop), yes_no(f.scan.eph)),
+    );
+    let markers: Vec<String> = f
+        .scan
+        .markers
+        .iter()
+        .map(|&(m, n)| match n {
+            1 => scan::marker_name(m),
+            n => format!("{}({n})", scan::marker_name(m)),
+        })
+        .collect();
+    line(o, 2, "markers", markers.join(" "));
+    for c in &f.comments {
+        let value = match c.text() {
+            Some(t) => format!("{t:?}"),
+            None => format!("{} bytes, registration {}", c.data.len(), c.registration),
+        };
+        line(o, 2, "comment", value);
+    }
+    if let Some(h) = &f.jp2 {
+        text_jp2(o, h);
+    }
+    line(
+        o,
+        2,
+        "reach",
+        if f.reach.is_complete() {
+            "complete"
+        } else {
+            "partial"
+        },
+    );
+    for (r, layers) in reach_layers(&f.reach).into_iter().enumerate() {
+        let r8 = r as u8;
+        line(
+            o,
+            4,
+            &format!("reduce {r}"),
+            format_args!(
+                "{}, {}x{}",
+                count(layers, "layer"),
+                reduced(i.x_offset, i.width, r8),
+                reduced(i.y_offset, i.height, r8)
+            ),
+        );
+    }
+    if let Some(ends) = &f.layer_ends {
+        line(
+            o,
+            2,
+            "layer ends",
+            if ends.is_empty() { "none" } else { "" },
+        );
+        for (k, end) in ends.iter().enumerate() {
+            line(o, 4, &(k + 1).to_string(), end);
+        }
+    }
+    match f.warnings.split_first() {
+        None => line(o, 2, "warnings", "none"),
+        Some((first, rest)) => {
+            line(o, 2, "warnings", first);
+            for w in rest {
+                line(o, 2, "", w);
+            }
+        }
+    }
+    out
+}
+
+/// The JP2 header's lines.
+fn text_jp2(o: &mut String, h: &Jp2Header) {
+    line(
+        o,
+        2,
+        "jp2 header",
+        format_args!(
+            "{}x{}, {}",
+            h.width,
+            h.height,
+            count(h.components, "component")
+        ),
+    );
+    for c in &h.colour {
+        let value = match c {
+            Colour::Enumerated(space) => match colour_space_name(*space) {
+                Some(name) => format!("enumerated {space} ({name})"),
+                None => format!("enumerated {space}"),
+            },
+            Colour::Icc(profile) => format!("ICC profile, {} bytes", profile.len()),
+            _ => "unknown".to_owned(),
+        };
+        line(o, 4, "colour", value);
+    }
+    if let Some(p) = &h.palette {
+        let columns: Vec<String> = p
+            .columns
+            .iter()
+            .map(|&(bits, signed)| format!("{bits}{}", if signed { "s" } else { "u" }))
+            .collect();
+        line(
+            o,
+            4,
+            "palette",
+            format_args!("{} entries, columns {}", p.entries, columns.join(" ")),
+        );
+    }
+    if !h.mapping.is_empty() {
+        let mapping: Vec<String> = h
+            .mapping
+            .iter()
+            .map(|m| match m.palette_column {
+                Some(col) => format!("{}:{col}", m.component),
+                None => m.component.to_string(),
+            })
+            .collect();
+        line(o, 4, "mapping", mapping.join(" "));
+    }
+    for d in &h.channels {
+        let kind = match d.kind {
+            0 => "colour".to_owned(),
+            1 => "opacity".to_owned(),
+            2 => "premultiplied opacity".to_owned(),
+            65535 => "unspecified".to_owned(),
+            k => format!("kind {k}"),
+        };
+        let of = match d.association {
+            0 => " of the whole image".to_owned(),
+            65535 => String::new(),
+            a => format!(" of colour {a}"),
+        };
+        line(
+            o,
+            4,
+            &format!("channel {}", d.channel),
+            format_args!("{kind}{of}"),
+        );
+    }
+}
+
+// JSON.
+
+/// The JSON `info` gives for one file.
+fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
+    let file = ("file", Value::from(path.display().to_string()));
+    let f = match facts {
+        Ok(f) => f,
+        Err(message) => return Value::Object(vec![file, ("error", message.as_str().into())]),
+    };
+    let i = &f.info;
+    let components = f
+        .components
+        .iter()
+        .enumerate()
+        .map(|(c, comp)| {
+            Value::Object(vec![
+                ("precision", comp.precision.into()),
+                ("signed", comp.signed.into()),
+                ("dx", comp.dx.into()),
+                ("dy", comp.dy.into()),
+                (
+                    "levels",
+                    component_style(&f.scan, c).map(|s| s.levels).into(),
+                ),
+            ])
+        })
+        .collect();
+    let cod = f.scan.cod.as_ref();
+    let precincts = match cod.map(|s| s.precincts.as_slice()) {
+        None | Some([]) => Value::Null,
+        Some(p) => Value::Array(
+            p.iter()
+                .map(|&(w, h)| Value::from(vec![1u32 << w, 1u32 << h]))
+                .collect(),
+        ),
+    };
+    let quantisation = f.scan.quantisation.map_or(Value::Null, |q| {
+        Value::Object(vec![
+            ("style", quantisation_name(q.style).into()),
+            ("guard_bits", q.guard_bits.into()),
+        ])
+    });
+    let markers = f
+        .scan
+        .markers
+        .iter()
+        .map(|&(m, n)| {
+            Value::Object(vec![
+                ("name", scan::marker_name(m).into()),
+                ("count", n.into()),
+            ])
+        })
+        .collect();
+    let comments = f
+        .comments
+        .iter()
+        .map(|c| {
+            Value::Object(vec![
+                ("registration", c.registration.into()),
+                ("length", c.data.len().into()),
+                ("text", c.text().map(String::from).into()),
+            ])
+        })
+        .collect();
+    Value::Object(vec![
+        file,
+        ("container", if i.jp2 { "jp2" } else { "codestream" }.into()),
+        ("bytes", f.bytes.into()),
+        (
+            "mode",
+            if f.mode == Mode::Strict {
+                "strict"
+            } else {
+                "lenient"
+            }
+            .into(),
+        ),
+        ("width", i.width.into()),
+        ("height", i.height.into()),
+        ("x_offset", i.x_offset.into()),
+        ("y_offset", i.y_offset.into()),
+        ("profile", i.profile.into()),
+        ("components", Value::Array(components)),
+        (
+            "tiles",
+            Value::Object(vec![
+                ("count", i.tiles.into()),
+                ("width", i.tile_width.into()),
+                ("height", i.tile_height.into()),
+                ("parts", f.scan.tile_parts.into()),
+            ]),
+        ),
+        ("levels", i.levels.into()),
+        ("min_levels", f.min_levels.into()),
+        ("layers", i.layers.into()),
+        ("progression", progression(i.progression).into()),
+        (
+            "code_block",
+            Value::Object(vec![
+                ("width", i.code_block_width.into()),
+                ("height", i.code_block_height.into()),
+                (
+                    "style",
+                    block_style_names(cod.map_or(0, |s| s.block_style)).into(),
+                ),
+            ]),
+        ),
+        ("precincts", precincts),
+        ("reversible", i.reversible.into()),
+        ("colour_transform", i.colour_transform.into()),
+        ("quantisation", quantisation),
+        ("sop", f.scan.sop.into()),
+        ("eph", f.scan.eph.into()),
+        ("markers", Value::Array(markers)),
+        ("comments", Value::Array(comments)),
+        ("jp2", f.jp2.as_ref().map_or(Value::Null, json_jp2)),
+        (
+            "reach",
+            Value::Object(vec![
+                ("complete", f.reach.is_complete().into()),
+                ("layers", reach_layers(&f.reach).into()),
+            ]),
+        ),
+        ("layer_ends", f.layer_ends.clone().into()),
+        ("warnings", f.warnings.clone().into()),
+    ])
+}
+
+/// The JP2 header as JSON.
+fn json_jp2(h: &Jp2Header) -> Value {
+    let colour = h
+        .colour
+        .iter()
+        .map(|c| match c {
+            Colour::Enumerated(space) => Value::Object(vec![
+                ("kind", "enumerated".into()),
+                ("space", (*space).into()),
+            ]),
+            Colour::Icc(profile) => Value::Object(vec![
+                ("kind", "icc".into()),
+                ("length", profile.len().into()),
+            ]),
+            _ => Value::Object(vec![("kind", "unknown".into())]),
+        })
+        .collect();
+    let palette = h.palette.as_ref().map_or(Value::Null, |p| {
+        Value::Object(vec![
+            ("entries", p.entries.into()),
+            (
+                "columns",
+                Value::Array(
+                    p.columns
+                        .iter()
+                        .map(|&(precision, signed)| {
+                            Value::Object(vec![
+                                ("precision", precision.into()),
+                                ("signed", signed.into()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    });
+    let mapping = h
+        .mapping
+        .iter()
+        .map(|m| {
+            Value::Object(vec![
+                ("component", m.component.into()),
+                ("palette_column", m.palette_column.into()),
+            ])
+        })
+        .collect();
+    let channels = h
+        .channels
+        .iter()
+        .map(|d| {
+            Value::Object(vec![
+                ("channel", d.channel.into()),
+                ("kind", d.kind.into()),
+                ("association", d.association.into()),
+            ])
+        })
+        .collect();
+    Value::Object(vec![
+        ("width", h.width.into()),
+        ("height", h.height.into()),
+        ("components", h.components.into()),
+        ("colour", Value::Array(colour)),
+        ("palette", palette),
+        ("mapping", Value::Array(mapping)),
+        ("channels", Value::Array(channels)),
+    ])
+}
