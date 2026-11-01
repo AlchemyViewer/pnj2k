@@ -761,10 +761,15 @@ fn colour_weight(mct: bool, irreversible: bool, c: usize) -> f64 {
     }
 }
 
-/// The visual weight of a band of component `c`: a contrast sensitivity,
-/// squared, for an error weight.
+/// The visual weight of a band of component `c`, an error weight: for
+/// [`Weighting::Distance`], Annex J's contrast sensitivity weight squared,
+/// from Table J.25 for the colour transform's components and from Table
+/// J.24 for a grey image's. Alpha is never weighted: a cut-out's edge is
+/// seen at every distance.
 fn visual_weight(params: &EncodeParams, mct: bool, c: usize, level: u8, orient: Orient) -> f64 {
-    if params.reversible || params.content != Content::Colour || orient == Orient::Ll {
+    // Alpha follows the colour transform's three components, or grey.
+    let alpha = if mct { c >= 3 } else { c >= 1 };
+    if params.reversible || params.content != Content::Colour || orient == Orient::Ll || alpha {
         return 1.0;
     }
     let chroma = mct && (c == 1 || c == 2);
@@ -775,20 +780,17 @@ fn visual_weight(params: &EncodeParams, mct: bool, c: usize, level: u8, orient: 
             1.0
         };
     }
-    let csf = |ppd: f64| {
-        let f = weights::band_frequency(level, orient, ppd);
-        if chroma {
-            weights::chroma_csf(f)
-        } else {
-            weights::luma_csf(f)
-        }
-    };
     match params.weighting {
         Weighting::Off => 1.0,
         Weighting::Chroma if chroma => CHROMA_WEIGHTS[usize::from(level.clamp(1, 5)) - 1],
         Weighting::Chroma => 1.0,
         Weighting::Distance(ppd) => {
-            let a = csf(f64::from(ppd));
+            let table = if mct {
+                &weights::COLOUR[c]
+            } else {
+                &weights::ONE_COMPONENT
+            };
+            let a = table.weight(level, orient, f64::from(ppd));
             a * a
         }
     }

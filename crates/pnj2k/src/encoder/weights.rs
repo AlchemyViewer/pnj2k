@@ -99,33 +99,144 @@ pub(crate) const ICT_ENERGY: [f64; 3] = [
 /// left out: G = Y - (Cb + Cr) / 4, R = Cr + G, B = Cb + G.
 pub(crate) const RCT_ENERGY: [f64; 3] = [3.0, 11.0 / 16.0, 11.0 / 16.0];
 
-/// The contrast sensitivity of luminance at `f` cycles a degree, after
-/// Mannos and Sakrison (IEEE Trans. Inf. Theory, 1974), relative to its
-/// peak near 8 cycles a degree and held at 1 below it, so that a weight
-/// never favours a band over the image's coarse structure.
-pub(crate) fn luma_csf(f: f64) -> f64 {
-    let a = |f: f64| 2.6 * (0.0192 + 0.114 * f) * (-(0.114 * f).powf(1.1)).exp();
-    const PEAK: f64 = 8.0;
-    if f <= PEAK { 1.0 } else { a(f) / a(PEAK) }
+/// One of T.800 Annex J's recommended frequency weighting tables (J.11.4),
+/// for five decomposition levels: contrast sensitivity weights, amplitudes,
+/// at three viewing distances.
+pub(crate) struct Table {
+    /// The viewing distances, in samples.
+    distances: [f64; 3],
+    /// By level from the coarsest to the finest (as the tables number them,
+    /// 1 to 5), at each distance, the HL and LH bands' weight (the tables
+    /// give them one) and the HH band's.
+    levels: [[[f64; 2]; 3]; 5],
 }
 
-/// The contrast sensitivity of the colour-difference signals: about a third
-/// of luminance's resolution, taken as luminance's at three times the
-/// frequency.
-pub(crate) fn chroma_csf(f: f64) -> f64 {
-    luma_csf(3.0 * f)
-}
+/// T.800 Table J.24: one component's weights.
+pub(crate) const ONE_COMPONENT: Table = Table {
+    distances: [1000.0, 2000.0, 4000.0],
+    levels: [
+        [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]],
+        [[1.0, 1.0], [1.0, 1.0], [1.0, 0.731_668]],
+        [[1.0, 1.0], [1.0, 0.727_203], [0.564_344, 0.285_968]],
+        [
+            [1.0, 0.727_172],
+            [0.560_841, 0.284_193],
+            [0.179_609, 0.043_903],
+        ],
+        [
+            [0.560_805, 0.284_173],
+            [0.178_494, 0.043_631],
+            [0.014_774, 0.000_573],
+        ],
+    ],
+};
 
-/// The middle of the frequencies a band of level `level` holds, in cycles a
-/// degree at `ppd` samples a degree: a level-1 high-pass band spans a
-/// quarter to a half of the sampling rate, each level down half that, and
-/// the diagonal band reaches √2 farther.
-pub(crate) fn band_frequency(level: u8, orient: Orient, ppd: f64) -> f64 {
-    let f = 0.375 * ppd / f64::from(1u32 << (level.max(1) - 1));
-    match orient {
-        Orient::Hh => f * std::f64::consts::SQRT_2,
-        Orient::Ll => 0.0,
-        _ => f,
+/// T.800 Table J.25: a colour image's weights, for its luminance (Y),
+/// blue difference (Cb) and red difference (Cr).
+pub(crate) const COLOUR: [Table; 3] = [
+    Table {
+        distances: [1000.0, 1700.0, 3000.0],
+        levels: [
+            [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]],
+            [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]],
+            [[1.0, 1.0], [1.0, 1.0], [0.921_045, 0.848_324]],
+            [
+                [0.998_276, 0.996_555],
+                [0.861_593, 0.742_342],
+                [0.410_628, 0.182_760],
+            ],
+            [
+                [0.756_353, 0.573_057],
+                [0.307_191, 0.108_920],
+                [0.038_487, 0.003_075],
+            ],
+        ],
+    },
+    Table {
+        distances: [1000.0, 1700.0, 3000.0],
+        levels: [
+            [
+                [0.883_196, 0.833_582],
+                [0.818_766, 0.745_875],
+                [0.717_086, 0.613_777],
+            ],
+            [
+                [0.793_487, 0.712_295],
+                [0.689_404, 0.579_220],
+                [0.539_437, 0.403_353],
+            ],
+            [
+                [0.650_482, 0.531_700],
+                [0.501_652, 0.362_279],
+                [0.319_773, 0.185_609],
+            ],
+            [
+                [0.450_739, 0.309_177],
+                [0.280_068, 0.152_290],
+                [0.124_021, 0.044_711],
+            ],
+            [
+                [0.230_503, 0.113_786],
+                [0.097_816, 0.031_179],
+                [0.023_308, 0.003_413],
+            ],
+        ],
+    },
+    Table {
+        distances: [1000.0, 1700.0, 3000.0],
+        levels: [
+            [
+                [0.910_877, 0.872_378],
+                [0.860_885, 0.803_172],
+                [0.780_091, 0.695_128],
+            ],
+            [
+                [0.841_032, 0.776_180],
+                [0.757_626, 0.665_951],
+                [0.631_632, 0.509_729],
+            ],
+            [
+                [0.725_657, 0.625_103],
+                [0.598_537, 0.470_893],
+                [0.428_659, 0.287_593],
+            ],
+            [
+                [0.552_901, 0.418_938],
+                [0.388_492, 0.248_566],
+                [0.211_871, 0.100_658],
+            ],
+            [
+                [0.336_166, 0.200_507],
+                [0.177_435, 0.077_130],
+                [0.060_277, 0.014_977],
+            ],
+        ],
+    },
+];
+
+impl Table {
+    /// The weight of the band `orient` at decomposition level `level` (1
+    /// the finest) for texels seen at `ppd` to a degree, a viewing distance
+    /// of `ppd` × 180 / π samples: interpolated between the table's
+    /// distances in log distance, and held at its nearest and farthest. LL,
+    /// and a level past the table's five, weigh 1.
+    pub(crate) fn weight(&self, level: u8, orient: Orient, ppd: f64) -> f64 {
+        if orient == Orient::Ll || !(1..=5).contains(&level) {
+            return 1.0;
+        }
+        let row = &self.levels[usize::from(5 - level)];
+        let at = |i: usize| row[i][usize::from(orient == Orient::Hh)];
+        let d = (ppd * 180.0 / std::f64::consts::PI).ln();
+        let ln = self.distances.map(f64::ln);
+        if d.is_nan() || d <= ln[0] {
+            return at(0);
+        }
+        if d >= ln[2] {
+            return at(2);
+        }
+        let i = usize::from(d >= ln[1]);
+        let t = (d - ln[i]) / (ln[i + 1] - ln[i]);
+        at(i) + (at(i + 1) - at(i)) * t
     }
 }
 
@@ -158,10 +269,55 @@ mod tests {
         }
     }
 
+    /// Texels a degree at a viewing distance of `samples`.
+    fn ppd(samples: f64) -> f64 {
+        samples * std::f64::consts::PI / 180.0
+    }
+
     #[test]
-    fn sensitivity_falls_past_its_peak() {
-        assert_eq!(luma_csf(2.0), 1.0);
-        assert!(luma_csf(20.0) < 0.9 && luma_csf(20.0) > 0.2);
-        assert!(chroma_csf(10.0) < luma_csf(10.0));
+    fn annex_j_weights_meet_their_tables_at_their_distances() {
+        let y = &COLOUR[0];
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(close(y.weight(1, Orient::Hl, ppd(1000.0)), 0.756_353));
+        assert!(close(y.weight(1, Orient::Hh, ppd(1700.0)), 0.108_920));
+        assert!(close(
+            COLOUR[1].weight(5, Orient::Lh, ppd(3000.0)),
+            0.717_086
+        ));
+        assert!(close(
+            ONE_COMPONENT.weight(2, Orient::Hh, ppd(4000.0)),
+            0.043_903
+        ));
+        // Held at the nearest and farthest; LL and levels past five weigh 1.
+        assert_eq!(
+            y.weight(1, Orient::Hl, 1.0),
+            y.weight(1, Orient::Hl, ppd(1000.0))
+        );
+        assert_eq!(
+            y.weight(1, Orient::Hl, 1e6),
+            y.weight(1, Orient::Hl, ppd(3000.0))
+        );
+        assert_eq!(y.weight(3, Orient::Ll, ppd(3000.0)), 1.0);
+        assert_eq!(COLOUR[2].weight(6, Orient::Hh, ppd(3000.0)), 1.0);
+    }
+
+    #[test]
+    fn annex_j_weights_fall_with_frequency_and_distance() {
+        let distances = [
+            800.0, 1000.0, 1400.0, 1700.0, 2400.0, 3000.0, 4000.0, 5000.0,
+        ];
+        for table in COLOUR.iter().chain([&ONE_COMPONENT]) {
+            for orient in [Orient::Hl, Orient::Hh] {
+                for level in 1..=5u8 {
+                    let mut last = 1.0f64;
+                    for samples in distances {
+                        let w = table.weight(level, orient, ppd(samples));
+                        assert!(w > 0.0 && w <= last + 1e-12);
+                        assert!(w <= table.weight(level + 1, orient, ppd(samples)) + 1e-12);
+                        last = w;
+                    }
+                }
+            }
+        }
     }
 }

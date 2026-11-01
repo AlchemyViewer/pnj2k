@@ -213,7 +213,10 @@ eighth of the raw image (and one more with no limit when lossless).
   layer still fits. The quality cap is a floor no threshold goes below.
 - **Weights** take a unit squared error in a band's quantised coefficient to
   the image: the step squared, the band's synthesis energy gain, the inverse
-  colour transform's column energy and the visual weight (`Weighting`).
+  colour transform's column energy and the visual weight (`Weighting`):
+  chroma's measured profile by default, or T.800's recommended frequency
+  weighting tables (J.11.4, Tables J.24 and J.25) for a viewing distance,
+  applied to the distortion rather than the steps (J.11.2).
 
 ## Tests
 

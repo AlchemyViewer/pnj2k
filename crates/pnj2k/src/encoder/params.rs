@@ -30,8 +30,13 @@ pub enum Weighting {
     /// [`Off`](Self::Off).
     #[default]
     Chroma,
-    /// Luminance and chroma both weighted by their contrast sensitivity, for
-    /// texels seen at this many to a degree of view.
+    /// Luminance and chroma both weighted by the contrast sensitivity
+    /// weights T.800 recommends (Annex J.11.4) for texels seen at this many
+    /// to a degree of view. Its tables are for viewing distances of 1000,
+    /// 1700 and 3000 samples in colour, about 17, 30 and 52 texels a degree
+    /// (1000, 2000 and 4000 in grey); between them the weights are
+    /// interpolated, and nearer or farther they are the nearest or farthest
+    /// table's.
     Distance(f32),
 }
 

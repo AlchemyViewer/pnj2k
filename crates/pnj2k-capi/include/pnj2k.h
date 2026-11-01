@@ -379,8 +379,9 @@ typedef enum pnj2k_weighting {
    */
   PNJ2K_WEIGHTING_CHROMA = 2,
   /**
-   * Luminance and chroma weighted by their contrast sensitivity for
-   * texels seen at `pnj2k_encode_params.pixels_per_degree` to a degree.
+   * Luminance and chroma weighted by T.800 Annex J's contrast sensitivity
+   * weights for texels seen at `pnj2k_encode_params.pixels_per_degree` to
+   * a degree.
    */
   PNJ2K_WEIGHTING_DISTANCE = 3,
 } pnj2k_weighting;
