@@ -1,6 +1,11 @@
 //! Binary PGM (P5), PPM (P6) and PAM (P7) images, as Netpbm defines them.
 
-use crate::raster::{Raster, Samples};
+use crate::raster::{Image8, Raster, Samples};
+
+/// Whether `data` starts like a binary PGM, PPM or PAM file.
+pub(crate) fn is_pnm(data: &[u8]) -> bool {
+    matches!(data.get(..2), Some(b"P5" | b"P6" | b"P7"))
+}
 
 /// Encodes `raster`: as PAM where `pam` says to or the channels are
 /// neither one nor three, and otherwise as PGM or PPM; with a maximum of
@@ -28,4 +33,176 @@ pub(crate) fn encode(raster: &Raster<'_>, pam: bool) -> Vec<u8> {
         Samples::U16(v) => out.extend(v.iter().flat_map(|s| s.to_be_bytes())),
     }
     out
+}
+
+/// Decodes the first image of a binary PGM, PPM or PAM file, of 8-bit
+/// samples: a maximum below 255 is scaled up to it, and one above is
+/// refused, the encoder taking 8-bit samples only.
+pub(crate) fn decode(data: &[u8]) -> Result<Image8, String> {
+    let (header, format) = match data.get(..2) {
+        Some(b"P5") => (pnm_header(data, 1)?, "PGM"),
+        Some(b"P6") => (pnm_header(data, 3)?, "PPM"),
+        Some(b"P7") => (pam_header(data)?, "PAM"),
+        _ => return Err("not a binary PGM, PPM or PAM file".to_owned()),
+    };
+    let Header {
+        width,
+        height,
+        depth,
+        max,
+        start,
+    } = header;
+    if width == 0 || height == 0 {
+        return Err("an image of no pixels".to_owned());
+    }
+    if depth == 0 || depth > 16 {
+        return Err(format!(
+            "{depth} channels per pixel; the encoder takes 1 to 16"
+        ));
+    }
+    if max == 0 || max > 65535 {
+        return Err(format!("a maximum sample value of {max}"));
+    }
+    if max > 255 {
+        return Err(format!(
+            "16-bit samples (maximum {max}); the encoder takes 8-bit samples, so convert the image to 8 bits per sample first"
+        ));
+    }
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(depth as usize))
+        .ok_or("an image too large to hold")?;
+    let raster = data
+        .get(start..)
+        .and_then(|r| r.get(..len))
+        .ok_or("the data ends before the pixels the header gives")?;
+    let samples = if max == 255 {
+        raster.to_vec()
+    } else {
+        raster
+            .iter()
+            .map(|&v| ((u32::from(v).min(max) * 255 + max / 2) / max) as u8)
+            .collect()
+    };
+    Ok(Image8 {
+        width,
+        height,
+        channels: depth as u8,
+        samples,
+        format,
+    })
+}
+
+/// What a header says, and where the samples start.
+struct Header {
+    width: u32,
+    height: u32,
+    depth: u32,
+    max: u32,
+    start: usize,
+}
+
+/// Reads a P5 or P6 header: width, height and maximum, separated by
+/// whitespace and comments, then one whitespace byte.
+fn pnm_header(data: &[u8], depth: u32) -> Result<Header, String> {
+    let mut pos = 2;
+    let mut fields = [0u32; 3];
+    for field in &mut fields {
+        pos = skip_space(data, pos);
+        let (value, next) = number(data, pos)?;
+        *field = value;
+        pos = next;
+    }
+    match data.get(pos) {
+        Some(c) if c.is_ascii_whitespace() => {}
+        _ => return Err("a header that does not end in whitespace".to_owned()),
+    }
+    Ok(Header {
+        width: fields[0],
+        height: fields[1],
+        depth,
+        max: fields[2],
+        start: pos + 1,
+    })
+}
+
+/// Reads a P7 header: lines of a keyword and a value, up to ENDHDR.
+fn pam_header(data: &[u8]) -> Result<Header, String> {
+    let mut pos = 2;
+    let (mut width, mut height, mut depth, mut max) = (None, None, None, None);
+    loop {
+        let rest = data.get(pos..).unwrap_or_default();
+        let Some(eol) = rest.iter().position(|&c| c == b'\n') else {
+            return Err("a PAM header without ENDHDR".to_owned());
+        };
+        let line = std::str::from_utf8(&rest[..eol])
+            .map_err(|_| "a PAM header that is not text")?
+            .trim();
+        pos += eol + 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let value = value.trim();
+        let parse = |v: &str| {
+            v.parse::<u32>()
+                .map_err(|_| format!("a PAM {key} of {v:?}"))
+        };
+        match key {
+            "ENDHDR" => break,
+            "WIDTH" => width = Some(parse(value)?),
+            "HEIGHT" => height = Some(parse(value)?),
+            "DEPTH" => depth = Some(parse(value)?),
+            "MAXVAL" => max = Some(parse(value)?),
+            // The tuple type names what the channels are; the encoder
+            // takes them as they come.
+            "TUPLTYPE" => {}
+            _ => return Err(format!("an unknown PAM header line {line:?}")),
+        }
+    }
+    let (Some(width), Some(height), Some(depth), Some(max)) = (width, height, depth, max) else {
+        return Err("a PAM header without WIDTH, HEIGHT, DEPTH and MAXVAL".to_owned());
+    };
+    Ok(Header {
+        width,
+        height,
+        depth,
+        max,
+        start: pos,
+    })
+}
+
+/// Skips whitespace and comments, which run from `#` to the end of the
+/// line.
+fn skip_space(data: &[u8], mut pos: usize) -> usize {
+    while let Some(&c) = data.get(pos) {
+        if c == b'#' {
+            while data.get(pos).is_some_and(|&c| c != b'\n') {
+                pos += 1;
+            }
+        } else if c.is_ascii_whitespace() {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Reads a decimal number at `pos`, giving it and where it ends.
+fn number(data: &[u8], pos: usize) -> Result<(u32, usize), String> {
+    let digits = data
+        .get(pos..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return Err("a header with a missing or malformed number".to_owned());
+    }
+    let text = std::str::from_utf8(&data[pos..pos + digits]).unwrap_or_default();
+    let value = text
+        .parse::<u32>()
+        .map_err(|_| format!("a header number too large: {text}"))?;
+    Ok((value, pos + digits))
 }

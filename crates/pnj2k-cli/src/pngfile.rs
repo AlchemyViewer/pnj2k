@@ -1,8 +1,23 @@
 //! PNG images, through the `png` crate.
 
-use png::{BitDepth, ColorType};
+use std::io::Cursor;
 
-use crate::raster::{Raster, Samples};
+use png::{BitDepth, ColorType, Transformations};
+
+use crate::raster::{Image8, Raster, Samples};
+
+/// The eight bytes every PNG file starts with.
+const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// How many times its compressed size a PNG's pixels may be. Deflate
+/// expands by at most 1032 times; a file claiming more pixels than that
+/// cannot hold them, and is refused before its buffer is allocated.
+const MAX_EXPANSION: usize = 1100;
+
+/// Whether `data` starts like a PNG file.
+pub(crate) fn is_png(data: &[u8]) -> bool {
+    data.starts_with(SIGNATURE)
+}
 
 /// Encodes `raster` as a PNG of one to four channels: grey, grey and
 /// alpha, RGB or RGBA.
@@ -31,4 +46,48 @@ pub(crate) fn encode(raster: &Raster<'_>) -> Result<Vec<u8>, png::EncodingError>
     }
     writer.finish()?;
     Ok(out)
+}
+
+/// Decodes a PNG of 8-bit samples, or fewer: palettes are looked up,
+/// transparency chunks become alpha and grey of fewer bits is scaled to
+/// 8. 16-bit samples are refused, the encoder taking 8-bit samples only.
+/// An animated PNG gives its first frame.
+pub(crate) fn decode(data: &[u8]) -> Result<Image8, String> {
+    let mut decoder = png::Decoder::new(Cursor::new(data));
+    decoder.set_transformations(Transformations::EXPAND);
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let (_, depth) = reader.output_color_type();
+    if depth == BitDepth::Sixteen {
+        return Err(
+            "16-bit samples; the encoder takes 8-bit samples, so convert the image to 8 bits per sample first"
+                .to_owned(),
+        );
+    }
+    let size = reader
+        .output_buffer_size()
+        .ok_or("an image too large to hold")?;
+    if size / MAX_EXPANSION > data.len() {
+        return Err("the file claims more pixels than its data can hold".to_owned());
+    }
+    let mut buf = vec![0; size];
+    let frame = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let channels = match frame.color_type {
+        ColorType::Grayscale => 1,
+        ColorType::GrayscaleAlpha => 2,
+        ColorType::Rgb => 3,
+        ColorType::Rgba => 4,
+        ColorType::Indexed => return Err("a palette that was not expanded".to_owned()),
+    };
+    let row = frame.width as usize * channels;
+    if frame.line_size != row {
+        return Err("rows of an unexpected size".to_owned());
+    }
+    buf.truncate(frame.buffer_size());
+    Ok(Image8 {
+        width: frame.width,
+        height: frame.height,
+        channels: channels as u8,
+        samples: buf,
+        format: "PNG",
+    })
 }

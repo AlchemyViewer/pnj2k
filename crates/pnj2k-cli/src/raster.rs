@@ -38,6 +38,22 @@ impl Raster<'_> {
     }
 }
 
+/// An image read for encoding: 8-bit samples, interleaved, row after row
+/// with no padding.
+#[derive(Debug)]
+pub(crate) struct Image8 {
+    /// Width in pixels.
+    pub(crate) width: u32,
+    /// Height in pixels.
+    pub(crate) height: u32,
+    /// Channels per pixel.
+    pub(crate) channels: u8,
+    /// The samples.
+    pub(crate) samples: Vec<u8>,
+    /// The file format it was read from.
+    pub(crate) format: &'static str,
+}
+
 /// The image formats `decode` writes, named by the output's extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutputFormat {
@@ -124,4 +140,16 @@ pub(crate) fn write(path: &Path, format: OutputFormat, raster: &Raster<'_>) -> R
         _ => pnm::encode(raster, format == OutputFormat::Pam),
     };
     write_file(path, &bytes)
+}
+
+/// Reads the PNG, PGM, PPM or PAM image in `data`, read from `path`.
+pub(crate) fn read(path: &Path, data: &[u8]) -> Result<Image8, Failure> {
+    let image = if pngfile::is_png(data) {
+        pngfile::decode(data)
+    } else if pnm::is_pnm(data) {
+        pnm::decode(data)
+    } else {
+        Err("not a PNG, binary PGM, binary PPM or PAM file".to_owned())
+    };
+    image.map_err(|e| Failure::failed(path, "cannot read the image", e))
 }
