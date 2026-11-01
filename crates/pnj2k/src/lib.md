@@ -1,0 +1,197 @@
+A JPEG 2000 codec: a decoder for Part 1 (ISO/IEC 15444-1, ITU-T T.800)
+codestreams and JP2 files, and an encoder for Second Life's texture upload
+profile.
+
+0.1.0 is a beta, and the API may still change in 0.2. The crate has no
+cargo features for ordinary use; `unstable-measure` exposes the encoder's
+measurement hooks for the repository's own tools, outside semantic
+versioning.
+
+# Decoding
+
+[`probe`] reads a codestream's size and structure from its main header
+without allocating. [`Codestream::parse`] reads every header and records
+where the packet data lies. A [`Decoder`] then decodes the parsed
+codestream, as often as wanted, at any reduced resolution, into
+interleaved pixels or into one plane per component:
+
+```rust
+// An 8x8 mid-grey texture, encoded as Second Life uploads it, gives the
+// example a codestream to decode.
+let grey = vec![128u8; 8 * 8];
+let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+
+let info = pnj2k::probe(&bytes)?;
+println!("{}x{}, {} components", info.width, info.height, info.components);
+
+let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+let mut decoder = pnj2k::Decoder::new();
+let req = pnj2k::DecodeRequest::new()
+    .reduce(1)
+    .format(pnj2k::PixelFormat::Gray8);
+let image = decoder.decode(&cs, &bytes, &req)?;
+assert_eq!((image.width(), image.height()), (4, 4));
+assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
+# Ok::<(), pnj2k::Error>(())
+```
+
+[`Decoder::decode_into`] writes into the caller's buffer, with a stride,
+and with its rows flipped where the request asks, as images stored
+bottom-up want. [`Codestream::decoded_shape`] gives the buffer's format
+and size from the headers:
+
+```rust
+let grey = vec![128u8; 8 * 8];
+let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+
+let req = pnj2k::DecodeRequest::new().flip_rows(true);
+let shape = cs.decoded_shape(&req)?;
+let stride = 16;
+let mut buf = vec![0u8; stride * shape.height as usize];
+let out = pnj2k::ImageMut::new(&mut buf, shape.width, shape.height, stride);
+pnj2k::Decoder::new().decode_into(&cs, &bytes, &req, out)?;
+# Ok::<(), pnj2k::Error>(())
+```
+
+[`Decoder::decode_planes`] gives every requested component exactly, each
+at its own size, precision and signedness, which interleaved pixels cannot
+hold for subsampled, signed or deep components:
+
+```rust
+let grey = vec![128u8; 8 * 8];
+let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+
+let planes = pnj2k::Decoder::new().decode_planes(&cs, &bytes, &pnj2k::DecodeRequest::new())?;
+for plane in planes.planes() {
+    println!("{}x{}, {} bits", plane.width(), plane.height(), plane.precision());
+}
+# Ok::<(), pnj2k::Error>(())
+```
+
+A decoder keeps the working memory each decode needed. Decoding the same
+codestream into a caller's buffer again with the same request allocates
+nothing where the lines go straight into its pixels, no tile is decoded
+whole and nothing is warned of.
+
+# Prefixes and reach
+
+A file cut short decodes, in lenient mode, to the best image its whole
+packets give, once its main header is whole. The result's [`Reach`] says
+how many quality layers the data held for each number of discarded
+resolution levels. [`Codestream::extend`] takes a longer prefix of the
+same data and reads only the packets the new bytes hold, and
+[`Codestream::reach`] says what a prefix holds without decoding it:
+
+```rust
+let grey = vec![128u8; 8 * 8];
+let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+
+let short = &bytes[..bytes.len() - 6];
+let mut cs = pnj2k::Codestream::parse(short, pnj2k::Mode::Lenient)?;
+let image = pnj2k::Decoder::new().decode(&cs, short, &pnj2k::DecodeRequest::new())?;
+assert!(image.warnings().contains(&pnj2k::Warning::Truncated));
+assert!(!image.reach().is_complete());
+
+cs.extend(&bytes)?;
+assert!(cs.reach(&bytes)?.is_complete());
+# Ok::<(), pnj2k::Error>(())
+```
+
+# Modes, warnings and limits
+
+In the default mode, [`Mode::Lenient`], a parse or decode works around
+truncation and damage where it can and reports each workaround as a
+[`Warning`], at most 256 distinct ones per parse or decode.
+[`Mode::Strict`] fails with [`Error::Strict`] at the first instead,
+truncation included. The repository's `docs/behaviour.md` gives the whole
+contract.
+
+[`Limits`] bound what hostile headers can make a parse or decode
+allocate: the image's width, height and area, its components and tiles,
+the code-blocks and precincts per tile, the memory a tile's layout takes,
+and the bytes of samples a decode holds, each checked before what it
+bounds is allocated. Where the system refuses memory for a decode's
+samples or working planes, the decode fails with [`Error::OutOfMemory`].
+
+```rust
+let grey = vec![128u8; 8 * 8];
+let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+
+let limits = pnj2k::Limits::default()
+    .max_width(4096)
+    .max_height(4096)
+    .max_components(5);
+let cs = pnj2k::Codestream::parse_with_limits(&bytes, pnj2k::Mode::Lenient, limits)?;
+assert_eq!(cs.info().width, 8);
+# Ok::<(), pnj2k::Error>(())
+```
+
+# Encoding
+
+An [`Encoder`] writes Second Life's upload profile
+([`EncodeParams::second_life`]): one tile, LRCP progression, 64x64
+code-blocks, five decomposition levels at every size, and quality layers
+whose cumulative sizes are 600 and 2000 bytes, then four times larger up to
+an eighth of the raw image:
+
+```rust
+let rgba: Vec<u8> = (0..64 * 64)
+    .flat_map(|i| [(i % 64 * 4) as u8, 90, 40, 255])
+    .collect();
+let image = pnj2k::ImageRef::new(&rgba, 64, 64, 64 * 4, 4);
+let params = pnj2k::EncodeParams::second_life()
+    .content(pnj2k::Content::Colour)
+    .comment("uploaded");
+let bytes = pnj2k::Encoder::new(params).encode(&image)?;
+
+// An alpha of 255 everywhere is dropped, leaving three components.
+let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
+assert_eq!(cs.info().components, 3);
+# Ok::<(), pnj2k::Error>(())
+```
+
+Each quality layer ends at its byte target with every header counted, and
+takes the passes that remove the most weighted squared error for their
+bytes, each pass cut at the fewest bytes that decode it. For lossy colour
+the default [`Weighting`] uses T.800's contrast sensitivity weights for
+texels seen close up. A quality cap ([`EncodeParams::quality_cap`]) stops
+adding passes once the estimated error is too small to see, so that smooth
+textures come out smaller than their last layer allows.
+[`EncodeParams::reversible`] codes losslessly. [`Content`] says what a
+texture holds: colour, data maps coded without the colour transform, or
+normal maps. [`resize`] resamples as an encode asked to resize does.
+
+# Threads
+
+A parsed [`Codestream`] is `Send` and `Sync`: one parse serves decodes on
+any number of threads at once. A [`Decoder`] or an [`Encoder`] is `Send`
+and is used by one thread at a time, so make one per thread. Requests,
+parameters, results, errors and warnings are all `Send` and `Sync`.
+
+# Known limits
+
+- Part 2 marker segments and capabilities, HTJ2K (Part 15) code-blocks,
+  and JPEG 2000 files whose file type box does not list JP2 (Motion JPEG
+  2000, JPX files that are not JP2 compatible) are refused with
+  [`Error::Unsupported`], which names what the data needs.
+- A code-block of more than 62 bit-planes, which only a large
+  region-of-interest shift can give, is refused with
+  [`Error::Unsupported`].
+- The encoder writes only Second Life's upload profile, as a raw
+  codestream, from 8-bit samples of 1 to 16 channels and up to 32,768
+  samples per side.
+- A comment can hold only what ISO/IEC 8859-15 (Latin-9) can encode;
+  other text is refused with [`Error::InvalidRequest`].
+- A parse or decode keeps the first 256 distinct warnings and drops the
+  rest.
+
+The crate forbids `unsafe` code. Its minimum supported Rust version is
+1.89, raised only for a feature the code needs and only in a minor
+release.
