@@ -170,6 +170,89 @@ proptest! {
     }
 }
 
+/// A block of 64-bit magnitudes with signs past 32 bit-planes: mostly
+/// zero, some small, a few at the block's depth.
+fn deep_block() -> impl Strategy<Value = (usize, usize, Orient, u32, Vec<u64>)> {
+    (1usize..=24, 1usize..=24, 0usize..4, 26u32..=50).prop_flat_map(|(w, h, o, depth)| {
+        let orient = [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh][o];
+        let top = 1u64 << depth;
+        let sample = prop_oneof![
+            6 => Just(0u64),
+            3 => 0u64..8,
+            1 => (top / 2)..top,
+        ]
+        .prop_flat_map(|m| (Just(m), any::<bool>()))
+        .prop_map(|(m, neg)| if neg && m != 0 { m | 1 << 63 } else { m });
+        (
+            Just(w),
+            Just(h),
+            Just(orient),
+            Just(depth),
+            proptest::collection::vec(sample, w * h),
+        )
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Code-blocks of 64-bit magnitudes, past what 32 bits hold, decode as
+    /// those of 32-bit ones do: every pass from the length found for it,
+    /// removing about the squared error the coder says it does, and every
+    /// pass to the coefficients.
+    #[test]
+    fn deep_passes_decode_from_their_lengths(
+        (w, h, orient, depth, data) in deep_block(),
+        reversible: bool,
+        bypass: bool,
+    ) {
+        let frac = if reversible { 0 } else { 6 };
+        let mag = |v: u64| v & !(1 << 63);
+        let data: Vec<u64> = data.iter().map(|&v| if mag(v) >> frac == 0 { 0 } else { v }).collect();
+        let or = data.iter().fold(0, |a, &v| a | mag(v));
+        let p = (64 - or.leading_zeros()).saturating_sub(frac);
+        prop_assume!(p > 0);
+        prop_assert!(p + frac <= depth + 1);
+        let total = 3 * p - 2;
+        let mut out = Vec::new();
+        let mut passes = Vec::new();
+        let job = Job { data: &data, width: w, height: h, orient, planes: p, passes: total, reversible, frac, stop: 0.0, weight: 1.0, bypass };
+        Coder::default().code(Level::new(), &job, &mut out, &mut passes);
+        prop_assert_eq!(passes.len() as u32, total);
+        let lens: Vec<u32> = passes.iter().map(|p| p.len).collect();
+        let n = (w, h, orient, p, bypass, reversible);
+        let run = |c: &[Contribution]| decode(&out, c, n.0, n.1, n.2, n.3, n.4, n.5);
+        let half = if reversible { 0.0 } else { 0.5 };
+        let err = |recon: &[f64]| -> f64 {
+            data.iter()
+                .zip(recon)
+                .map(|(&v, &r)| {
+                    let m = mag(v);
+                    let x = if m == 0 { 0.0 } else { (m as f64 + half) / f64::from(frac).exp2() };
+                    (x - r) * (x - r)
+                })
+                .sum()
+        };
+        let mut before = err(&vec![0.0; w * h]);
+        for k in 0..total as usize {
+            let whole = run(&contributions(&lens, k + 1, bypass, true));
+            let cut = run(&contributions(&lens, k + 1, bypass, false));
+            prop_assert_eq!(&whole, &cut, "pass {} at {} bytes", k, lens[k]);
+            let after = err(&whole);
+            // The figures are summed in f64 past 32 bit-planes.
+            prop_assert!((before - after - passes[k].gain).abs() <= 1e-6 * before.max(1.0),
+                "pass {}: removed {} but coded {}", k, before - after, passes[k].gain);
+            before = after;
+        }
+        let last = run(&contributions(&lens, total as usize, bypass, true));
+        for (&v, &r) in data.iter().zip(&last) {
+            let m = (mag(v) >> frac) as f64;
+            let want = if reversible || m == 0.0 { m } else { m + 0.5 };
+            prop_assert_eq!(r, want);
+        }
+    }
+}
+
 #[test]
 fn the_specialised_decoder_agrees() {
     // A 64x64 block of a gradient with noise, through the decoder's

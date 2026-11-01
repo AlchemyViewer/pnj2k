@@ -9,9 +9,9 @@
 //! Which samples are low-pass is decided by their place on the
 //! tile-component's own grid at each level: the even ones, so that a line
 //! that starts on an odd place starts with a high-pass sample. The 9/7
-//! runs in `f32` without its factors K and 1/K, which [`band_scale`] folds
-//! into each band's quantisation instead; the 5/3 in 16- or 32-bit
-//! integers. A line of one sample is left as it is on an even place and
+//! runs in `f32` (`f64` past 16 bits) without its factors K and 1/K, which
+//! [`band_scale`] folds into each band's quantisation instead; the 5/3 in
+//! 16-, 32- or 64-bit integers. A line of one sample is left as it is on an even place and
 //! doubled on an odd one, as F.4.6 (1D_SD) has it.
 
 use super::{kernels, vector};
@@ -129,6 +129,48 @@ impl Lifting for i32 {
     }
 }
 
+impl Lifting for f64 {
+    const STEPS: &'static [bool] = &[true, false, true, false];
+    fn split(_: Level, line: &[f64], first: &mut [f64], second: &mut [f64]) {
+        kernels::split(line, first, second);
+    }
+    fn step(_: Level, which: usize, x: &mut [f64], a: &[f64], b: &[f64]) {
+        let c = [
+            kernels::ALPHA_64,
+            kernels::BETA_64,
+            kernels::GAMMA_64,
+            kernels::DELTA_64,
+        ][which];
+        kernels::lift_f64(x, a, b, c);
+    }
+    fn double(self) -> Self {
+        2.0 * self
+    }
+    fn scratch(f: &mut Forward) -> &mut Scratch<Self> {
+        &mut f.d
+    }
+}
+
+impl Lifting for i64 {
+    const STEPS: &'static [bool] = &[true, false];
+    fn split(_: Level, line: &[i64], first: &mut [i64], second: &mut [i64]) {
+        kernels::split(line, first, second);
+    }
+    fn step(_: Level, which: usize, x: &mut [i64], a: &[i64], b: &[i64]) {
+        if which == 0 {
+            kernels::predict_i64(x, a, b);
+        } else {
+            kernels::update_i64(x, a, b);
+        }
+    }
+    fn double(self) -> Self {
+        self.wrapping_mul(2)
+    }
+    fn scratch(f: &mut Forward) -> &mut Scratch<Self> {
+        &mut f.l
+    }
+}
+
 /// The working memory of the forward transform in one sample type: each
 /// half of a row with a reflected sample before and after, and the halves'
 /// rows of a column pass.
@@ -146,6 +188,8 @@ pub(crate) struct Forward {
     f: Scratch<f32>,
     i: Scratch<i16>,
     w: Scratch<i32>,
+    d: Scratch<f64>,
+    l: Scratch<i64>,
 }
 
 impl Forward {

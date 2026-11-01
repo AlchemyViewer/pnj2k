@@ -150,14 +150,11 @@ impl Plan {
         };
         let mut comps = comps;
         for (c, comp) in comps.iter_mut().enumerate() {
-            let precision = shape.comps[c].precision;
-            comp.kind =
-                Kind::of(precision, comp.style.reversible, mct && c < 3).ok_or_else(|| {
-                    invalid(format!(
-                        "component {c} of {precision} bits with the {} wavelet: not written yet",
-                        if comp.style.reversible { "5/3" } else { "9/7" }
-                    ))
-                })?;
+            comp.kind = Kind::of(
+                shape.comps[c].precision,
+                comp.style.reversible,
+                mct && c < 3,
+            );
         }
         if !params.registration.is_empty() && params.registration.len() != n {
             return Err(invalid(format!(

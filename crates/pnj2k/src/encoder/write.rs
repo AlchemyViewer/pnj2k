@@ -2,6 +2,7 @@
 //! tile-part header, and the packet length segments.
 
 use super::Coded;
+use super::params::QuantisationStyle;
 use super::plan::Plan;
 use crate::Error;
 use crate::codestream::CodingStyle;
@@ -206,9 +207,10 @@ fn progression_byte(p: crate::Progression) -> u8 {
 }
 
 /// Component `c`'s Sqcd or Sqcc and its steps, in the order of T.800
-/// F.3.1: none for a reversible component, an exponent and mantissa a
-/// subband for an irreversible one (expounded). The steps are the first
-/// tile's: every tile's bands share them.
+/// F.3.1: none for a reversible component; for an irreversible one an
+/// exponent and mantissa a subband (expounded), or its LL band's alone
+/// (derived). The steps are the first tile's: every tile's bands share
+/// them.
 fn quantisation(coded: &Coded, plan: &Plan, c: usize) -> Vec<u8> {
     let guard = coded.guard_bits[c];
     let (_, bands) = coded.comp_bands(0, c);
@@ -218,6 +220,10 @@ fn quantisation(coded: &Coded, plan: &Plan, c: usize) -> Vec<u8> {
         for b in bands {
             q.push(b.eps << 3);
         }
+    } else if plan.comps[c].quant.style == QuantisationStyle::Derived {
+        // The LL band's step alone, the others derived from it.
+        q.push(guard << 5 | 1);
+        q.extend_from_slice(&(u16::from(bands[0].eps) << 11 | bands[0].mant).to_be_bytes());
     } else {
         q.push(guard << 5 | 2);
         for b in bands {

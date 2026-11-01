@@ -655,3 +655,4 @@ proptest! {
 }
 
 mod geometry;
+mod precision;

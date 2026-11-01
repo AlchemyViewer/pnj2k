@@ -26,6 +26,8 @@ proptest! {
         // others' (T.800 B.12.1.3 visits every position), so it reads such
         // packets in another order.
         prop_assume!(!c.has_empty_tile_component());
+        // OpenJPEG holds samples in 32 bits, and its 9/7 is in `f32`.
+        prop_assume!(c.deepest() <= 16);
         prop_assume!(!(c.by_position && c.mixed_separations()));
         let bytes = c.encode_valid()?;
         let cs = Codestream::parse(&bytes, Mode::Strict)

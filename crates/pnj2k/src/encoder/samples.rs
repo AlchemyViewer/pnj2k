@@ -13,6 +13,14 @@ use super::{kernels, vector};
 use crate::Error;
 use crate::codestream::Rect;
 
+/// The forward irreversible colour transform's factors in `f64`, as
+/// [`kernels::ICT`] has them.
+const ICT_64: [[f64; 3]; 3] = [
+    [0.299, 0.587, 0.114],
+    [-0.168_736, -0.331_264, 0.5],
+    [0.5, -0.418_688, -0.081_312],
+];
+
 /// The image an encode reads its samples from.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Source<'a> {
@@ -31,6 +39,10 @@ pub(crate) enum Kind {
     I16,
     /// The 5/3 in 32-bit integers.
     I32,
+    /// The 9/7 in `f64`, past 16 bits.
+    F64,
+    /// The 5/3 in 64-bit integers.
+    I64,
 }
 
 impl Kind {
@@ -40,19 +52,29 @@ impl Kind {
     /// cascade's filters' absolute sums tend to 1.72 and 2.87 a dimension),
     /// and the sums its steps take within twice that; the reversible colour
     /// transform's differences double the sample range.
-    pub(crate) fn of(precision: u8, reversible: bool, mct: bool) -> Option<Self> {
+    pub(crate) fn of(precision: u8, reversible: bool, mct: bool) -> Self {
         if !reversible {
-            return (precision <= 16).then_some(Kind::F32);
+            return if precision <= 16 {
+                Kind::F32
+            } else {
+                Kind::F64
+            };
         }
         let largest = 1i64 << (precision - u8::from(!mct));
         let reach = 18 * largest + 1024;
         if reach <= i64::from(i16::MAX) {
-            Some(Kind::I16)
+            Kind::I16
         } else if reach <= i64::from(i32::MAX) {
-            Some(Kind::I32)
+            Kind::I32
         } else {
-            None
+            Kind::I64
         }
+    }
+
+    /// Whether its magnitudes may pass the 32 bits [`Planes::quantise`]
+    /// gives, so that its code-blocks are quantised wide.
+    pub(crate) fn wide(self) -> bool {
+        matches!(self, Kind::F64 | Kind::I64)
     }
 }
 
@@ -62,6 +84,8 @@ pub(crate) struct Planes {
     pub(crate) f: Vec<Vec<f32>>,
     pub(crate) i: Vec<Vec<i16>>,
     pub(crate) w: Vec<Vec<i32>>,
+    pub(crate) d: Vec<Vec<f64>>,
+    pub(crate) l: Vec<Vec<i64>>,
 }
 
 /// Clears `planes[c]` to `len` zeros, making room for it.
@@ -91,6 +115,8 @@ impl Planes {
                 Kind::F32 => plane(&mut self.f, n, c, len),
                 Kind::I16 => plane(&mut self.i, n, c, len),
                 Kind::I32 => plane(&mut self.w, n, c, len),
+                Kind::F64 => plane(&mut self.d, n, c, len),
+                Kind::I64 => plane(&mut self.l, n, c, len),
             }
         }
         match src {
@@ -144,6 +170,9 @@ impl Planes {
                         for (o, p) in self.w[c][row.clone()].iter_mut().zip(px.chunks_exact(n)) {
                             *o = i32::from(p[c]) - 128;
                         }
+                    }
+                    Kind::F64 | Kind::I64 => {
+                        unreachable!("8-bit components take 32 bits at most")
                     }
                 }
             }
@@ -213,6 +242,12 @@ impl Planes {
                         *o = v as i32;
                     }
                 }
+                Kind::F64 => {
+                    for (o, &v) in self.d[c].iter_mut().zip(&shifted) {
+                        *o = v as f64;
+                    }
+                }
+                Kind::I64 => self.l[c].copy_from_slice(&shifted),
             }
         }
         if plan.mct {
@@ -258,6 +293,26 @@ impl Planes {
                         );
                     }
                 }
+                Kind::F64 => {
+                    let [a, b, c, ..] = &mut self.d[..] else {
+                        unreachable!("the colour transform joins three components")
+                    };
+                    for ((y, u), v) in a.iter_mut().zip(b.iter_mut()).zip(c.iter_mut()) {
+                        let rgb = [*y, *u, *v];
+                        let ict =
+                            |row: &[f64; 3]| row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2];
+                        (*y, *u, *v) = (ict(&ICT_64[0]), ict(&ICT_64[1]), ict(&ICT_64[2]));
+                    }
+                }
+                Kind::I64 => {
+                    let [a, b, c, ..] = &mut self.l[..] else {
+                        unreachable!("the colour transform joins three components")
+                    };
+                    for ((y, u), v) in a.iter_mut().zip(b.iter_mut()).zip(c.iter_mut()) {
+                        let (r, g, b) = (*y, *u, *v);
+                        (*y, *u, *v) = ((r + 2 * g + b) >> 2, b - g, r - g);
+                    }
+                }
             }
         }
         Ok(())
@@ -278,6 +333,8 @@ impl Planes {
                 Kind::F32 => forward.run(level, &mut self.f[c], rects[c], levels),
                 Kind::I16 => forward.run(level, &mut self.i[c], rects[c], levels),
                 Kind::I32 => forward.run(level, &mut self.w[c], rects[c], levels),
+                Kind::F64 => forward.run(level, &mut self.d[c], rects[c], levels),
+                Kind::I64 => forward.run(level, &mut self.l[c], rects[c], levels),
             }
         }
     }
@@ -298,6 +355,39 @@ impl Planes {
             Kind::F32 => vector::quantise_f32(level, out, &self.f[c][src..src + n], m),
             Kind::I16 => kernels::quantise_i16(out, &self.i[c][src..src + n]),
             Kind::I32 => kernels::quantise_i32(out, &self.w[c][src..src + n]),
+            Kind::F64 | Kind::I64 => unreachable!("deep components are quantised wide"),
+        }
+    }
+
+    /// As [`quantise`](Self::quantise), into 64-bit magnitudes with the sign
+    /// in bit 63.
+    pub(crate) fn quantise_wide(
+        &self,
+        kind: Kind,
+        c: usize,
+        src: usize,
+        out: &mut [u64],
+        m: f64,
+    ) -> u64 {
+        let n = out.len();
+        let ints =
+            |v: &mut dyn Iterator<Item = i64>, out: &mut [u64]| kernels::quantise_int_wide(out, v);
+        match kind {
+            Kind::F32 => kernels::quantise_wide(
+                out,
+                self.f[c][src..src + n].iter().map(|&v| f64::from(v)),
+                m,
+            ),
+            Kind::F64 => kernels::quantise_wide(out, self.d[c][src..src + n].iter().copied(), m),
+            Kind::I16 => ints(
+                &mut self.i[c][src..src + n].iter().map(|&v| i64::from(v)),
+                out,
+            ),
+            Kind::I32 => ints(
+                &mut self.w[c][src..src + n].iter().map(|&v| i64::from(v)),
+                out,
+            ),
+            Kind::I64 => ints(&mut self.l[c][src..src + n].iter().copied(), out),
         }
     }
 
@@ -323,7 +413,15 @@ impl Planes {
                 .flat_map(|p| p.iter())
                 .map(|&c| bits(c.unsigned_abs()))
                 .sum(),
-            Kind::F32 => 0,
+            Kind::I64 => self.l[..3]
+                .iter()
+                .flat_map(|p| p.iter())
+                .map(|&c| match c.unsigned_abs() {
+                    0 => 1,
+                    m => 10 * u64::from(65 - m.leading_zeros()),
+                })
+                .sum(),
+            Kind::F32 | Kind::F64 => 0,
         }
     }
 }

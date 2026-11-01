@@ -6,8 +6,8 @@
 
 use pnj2k::{
     ComponentParams, ComponentRef, ComponentSamples, Components, Content, EncodeParams, Encoder,
-    ImageRef, Layer, Markers, Progression, ProgressionChange, Quantisation, TileAllocation,
-    TileParts, Tiles,
+    ImageRef, Layer, Markers, Progression, ProgressionChange, Quantisation, QuantisationStyle,
+    TileAllocation, TileParts, Tiles,
 };
 use proptest::prelude::*;
 
@@ -108,12 +108,17 @@ impl Case {
         }
     }
 
-    /// Encodes the case, failing on any error but too many tile-parts for a
-    /// tile, which only the layout tells, and which rejects the case.
+    /// Encodes the case, failing on any error but those only the layout or
+    /// the coefficients tell, which reject the case: too many tile-parts
+    /// for a tile, or coefficients needing more magnitude bit-planes than
+    /// Part 1 describes, as a lossless encode of the deepest components
+    /// can.
     pub(crate) fn encode_valid(&self) -> Result<Vec<u8>, TestCaseError> {
         match self.encode() {
             Ok(bytes) => Ok(bytes),
-            Err(pnj2k::Error::InvalidParameter(m)) if m.contains("tile-parts in tile") => {
+            Err(pnj2k::Error::InvalidParameter(m))
+                if m.contains("tile-parts in tile") || m.contains("guard bits, past the 7") =>
+            {
                 Err(TestCaseError::reject(m))
             }
             Err(e) => Err(TestCaseError::fail(format!("encode: {e}"))),
@@ -145,6 +150,14 @@ impl Case {
             ty += th;
         }
         false
+    }
+
+    /// The most bits any component has.
+    pub(crate) fn deepest(&self) -> u8 {
+        match &self.input {
+            Input::Planar(p) => p.comps.iter().map(|c| c.precision).max().unwrap_or(8),
+            Input::Interleaved { .. } => 8,
+        }
     }
 
     /// Whether the components' sample separations differ.
@@ -189,16 +202,19 @@ enum Narrow {
     U8(Vec<u8>),
     U16(Vec<u16>),
     I32(Vec<i32>),
+    I64(Vec<i64>),
 }
 
 impl Narrow {
     fn of(c: &Plane) -> Self {
-        if c.signed {
-            Narrow::I32(c.samples.iter().map(|&v| v as i32).collect())
-        } else if c.precision <= 8 {
+        if !c.signed && c.precision <= 8 {
             Narrow::U8(c.samples.iter().map(|&v| v as u8).collect())
-        } else {
+        } else if !c.signed && c.precision <= 16 {
             Narrow::U16(c.samples.iter().map(|&v| v as u16).collect())
+        } else if c.precision < 32 || (c.signed && c.precision == 32) {
+            Narrow::I32(c.samples.iter().map(|&v| v as i32).collect())
+        } else {
+            Narrow::I64(c.samples.clone())
         }
     }
 
@@ -207,6 +223,7 @@ impl Narrow {
             Narrow::U8(v) => ComponentSamples::U8(v),
             Narrow::U16(v) => ComponentSamples::U16(v),
             Narrow::I32(v) => ComponentSamples::I32(v),
+            Narrow::I64(v) => ComponentSamples::I64(v),
         }
     }
 }
@@ -288,7 +305,7 @@ fn precincts() -> impl Strategy<Value = Vec<(u8, u8)>> {
 }
 
 /// The image: interleaved 8-bit, or planar with an offset, subsampling and
-/// any precision to 16 bits. Planar components share the first's
+/// any precision to 38 bits. Planar components share the first's
 /// separation and precision where `alike`, so the colour transform may
 /// join them.
 fn input() -> impl Strategy<Value = Input> {
@@ -303,7 +320,15 @@ fn input() -> impl Strategy<Value = Input> {
         }),
         (
             (1u32..=60, 1u32..=60, 0u32..=20, 0u32..=20),
-            proptest::collection::vec((1u8..=3, 1u8..=3, 1u8..=16, any::<bool>()), 1..=4),
+            proptest::collection::vec(
+                (
+                    1u8..=3,
+                    1u8..=3,
+                    prop_oneof![3 => 1u8..=16, 1 => 17u8..=38],
+                    any::<bool>(),
+                ),
+                1..=4,
+            ),
             (any::<bool>(), any::<u32>()),
         )
             .prop_map(|((width, height, x0, y0), specs, (alike, seed))| {
@@ -364,7 +389,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
             0u8..=3,
         ),
         (
-            0usize..3,
+            (0usize..4, any::<bool>()),
             proptest::option::of((0u8..=7, blocks(), precincts(), any::<bool>())),
         ),
         (any::<bool>(), any::<bool>()),
@@ -382,7 +407,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                 (levels, (bw, bh), pr, order),
                 (reversible, data, poc),
                 (mut bytes, all, guard),
-                (step, comp),
+                ((step, derived), comp),
                 (plt, comment),
                 (tiles, parts, tlm, crg, per_tile),
             )| {
@@ -412,7 +437,12 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                     .layers(&layers)
                     .quantisation(
                         Quantisation::new()
-                            .step([1.0 / 256.0, 1.0 / 64.0, 1.0 / 1024.0][step])
+                            .step([1.0 / 256.0, 1.0 / 64.0, 1.0 / 1024.0, 1.0 / 262_144.0][step])
+                            .style(if derived {
+                                QuantisationStyle::Derived
+                            } else {
+                                QuantisationStyle::Expounded
+                            })
                             .guard_bits(guard),
                     )
                     .markers(markers)

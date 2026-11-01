@@ -228,6 +228,8 @@ pub struct Encoder {
     passes: Vec<PassOut>,
     lens: Vec<u32>,
     quantised: Vec<u32>,
+    /// A deep code-block's magnitudes, the sign in bit 63.
+    wide: Vec<u64>,
     alloc: alloc::Allocator,
     /// Bytes of hull segments coded so far by their slope, for the bound on
     /// the last layer's threshold.
@@ -255,6 +257,7 @@ impl Encoder {
             passes: Vec::new(),
             lens: Vec::new(),
             quantised: Vec::new(),
+            wide: Vec::new(),
             alloc: alloc::Allocator::default(),
             forecast: Vec::new(),
             spare: Vec::new(),
@@ -565,9 +568,9 @@ impl Encoder {
                 self.planes
                     .transform(self.level, &mut self.forward, plan, &rects);
             }
-            self.code_tile(plan, t, &rects, budget, params.quality_cap, &mut skip, true);
+            self.code_tile(plan, t, &rects, budget, params.quality_cap, &mut skip, true)?;
         }
-        self.set_guard_bits(plan);
+        self.set_guard_bits(plan)?;
         let header = write::Header {
             plan,
             comments: params.comment_list().collect(),
@@ -610,9 +613,9 @@ impl Encoder {
             self.planes.fill(self.level, src, plan, &rects)?;
             self.planes
                 .transform(self.level, &mut self.forward, plan, &rects);
-            self.code_tile(plan, t, &rects, None, None, &mut skip, false);
+            self.code_tile(plan, t, &rects, None, None, &mut skip, false)?;
         }
-        self.set_guard_bits(plan);
+        self.set_guard_bits(plan)?;
         let layers = targets.len() as u16;
         let header = write::Header {
             plan,
@@ -653,7 +656,7 @@ impl Encoder {
             self.planes.fill(self.level, src, plan, &rects)?;
             self.planes
                 .transform(self.level, &mut self.forward, plan, &rects);
-            self.code_tile(plan, t, &rects, budget, params.quality_cap, &mut skip, true);
+            self.code_tile(plan, t, &rects, budget, params.quality_cap, &mut skip, true)?;
             let at = out.len() as u64;
             let (done, parts) =
                 self.alloc
@@ -735,10 +738,16 @@ impl Encoder {
                         let px = if xh == 1 { low.width() as usize } else { 0 };
                         let py = if yh == 1 { low.height() as usize } else { 0 };
                         let gain = gains[c].band(level, orient);
+                        let base = comp.quant.step * f64::from(precision).exp2();
                         let (eps, mant, delta) = if comp.style.reversible {
                             (0, 0, 1.0)
+                        } else if comp.quant.style == QuantisationStyle::Derived {
+                            // The LL band's step, signalled; the others
+                            // derived from it by their level (E.1.1.2).
+                            let (eps0, mant0) = derived_step(base, &gains[c], levels, precision);
+                            let eps = eps0 + level - levels;
+                            (eps, mant0, step_size(eps, mant0, orient, precision))
                         } else {
-                            let base = comp.quant.step * f64::from(precision).exp2();
                             step(base / gain.sqrt(), orient, precision)
                         };
                         let visual = visual_weight(
@@ -817,7 +826,7 @@ impl Encoder {
         cap: Option<f64>,
         skip: &mut Skip,
         code: bool,
-    ) {
+    ) -> Result<(), Error> {
         let tile = &self.coded.tiles[t];
         let mut order = Vec::new();
         for r in 0..plan.resolutions() {
@@ -847,7 +856,7 @@ impl Encoder {
             // The multiplier that takes the band's samples, as the
             // transform left them, to quantised magnitudes with their
             // fraction bits.
-            let m = if irreversible {
+            let m64 = if irreversible {
                 let regions: Vec<Rect> = (0..=comp.style.levels)
                     .map(|j| rect_at_level(crect, u32::from(j)))
                     .collect();
@@ -855,24 +864,48 @@ impl Encoder {
                 let scale = band_scale(&regions, band.level, xh == 1, yh == 1);
                 let precision = plan.siz.components[c].precision;
                 let delta = step_size(band.eps, band.mant, band.orient, precision);
-                (scale / delta * f64::from(1u32 << frac)) as f32
+                scale / delta * f64::from(1u32 << frac)
             } else {
                 1.0
             };
+            let m = m64 as f32;
             for k in 0..(band.bw * band.bh) as usize {
                 let index = band.blocks as usize + k;
                 let rect = self.coded.tiles[t].layout.blocks[index - tile_blocks].rect;
                 let x0 = band.px + (rect.x0 - band.rect.x0) as usize;
                 let y0 = band.py + (rect.y0 - band.rect.y0) as usize;
                 let (cw, ch) = (rect.width() as usize, rect.height() as usize);
-                self.quantised.resize(cw * ch, 0);
-                let mut or = 0;
-                for y in 0..ch {
-                    let src = (y0 + y) * w + x0;
-                    let out = &mut self.quantised[y * cw..(y + 1) * cw];
-                    or |= self.planes.quantise(self.level, comp.kind, c, src, out, m);
+                // Magnitudes in 32 bits where they fit, the sign in bit 31;
+                // where a deep component's may not, or one reached the sign
+                // bit, in 64.
+                let mut wide = comp.kind.wide();
+                let mut planes = 0;
+                if !wide {
+                    self.quantised.resize(cw * ch, 0);
+                    let mut or = 0;
+                    for y in 0..ch {
+                        let src = (y0 + y) * w + x0;
+                        let out = &mut self.quantised[y * cw..(y + 1) * cw];
+                        or |= self.planes.quantise(self.level, comp.kind, c, src, out, m);
+                    }
+                    wide = or & block::NEG != 0;
+                    planes = (32 - or.leading_zeros()).saturating_sub(frac);
                 }
-                let planes = (32 - or.leading_zeros()).saturating_sub(frac);
+                if wide {
+                    self.wide.resize(cw * ch, 0);
+                    let mut or = 0;
+                    for y in 0..ch {
+                        let src = (y0 + y) * w + x0;
+                        let out = &mut self.wide[y * cw..(y + 1) * cw];
+                        or |= self.planes.quantise_wide(comp.kind, c, src, out, m64);
+                    }
+                    if or & kernels::NEG_64 != 0 {
+                        return Err(Error::InvalidParameter(format!(
+                            "component {c}'s coefficients past 63 bits at its quantisation step"
+                        )));
+                    }
+                    planes = (64 - or.leading_zeros()).saturating_sub(frac);
+                }
                 if !code {
                     self.coded.blocks[index].planes = planes as u8;
                     continue;
@@ -880,25 +913,37 @@ impl Encoder {
                 let data = self.coded.data.len();
                 self.passes.clear();
                 let bypass = band.style & block_style::BYPASS != 0;
-                let job = Job {
-                    data: &self.quantised,
-                    width: cw,
-                    height: ch,
-                    orient: band.orient,
-                    planes,
-                    passes: if planes == 0 { 0 } else { 3 * planes - 2 },
-                    reversible: !irreversible,
-                    frac,
-                    stop: if band.orient == Orient::Ll || skip.bound == 0 {
-                        0.0
-                    } else {
-                        slope_of(skip.bound) / 2.0
-                    },
-                    weight: band.weight,
-                    bypass,
+                let stop = if band.orient == Orient::Ll || skip.bound == 0 {
+                    0.0
+                } else {
+                    slope_of(skip.bound) / 2.0
                 };
-                self.coder
-                    .code(self.level, &job, &mut self.coded.data, &mut self.passes);
+                // The job over 32-bit or 64-bit magnitudes alike.
+                macro_rules! job {
+                    ($data:expr) => {
+                        Job {
+                            data: $data,
+                            width: cw,
+                            height: ch,
+                            orient: band.orient,
+                            planes,
+                            passes: if planes == 0 { 0 } else { 3 * planes - 2 },
+                            reversible: !irreversible,
+                            frac,
+                            stop,
+                            weight: band.weight,
+                            bypass,
+                        }
+                    };
+                }
+                let (data_out, passes) = (&mut self.coded.data, &mut self.passes);
+                if wide {
+                    self.coder
+                        .code(self.level, &job!(&self.wide[..]), data_out, passes);
+                } else {
+                    self.coder
+                        .code(self.level, &job!(&self.quantised[..]), data_out, passes);
+                }
                 self.lens.clear();
                 self.lens.extend(self.passes.iter().map(|p| p.len));
                 let lens = self.coded.lens.len() as u32;
@@ -936,6 +981,7 @@ impl Encoder {
                 }
             }
         }
+        Ok(())
     }
 
     /// The fewest guard bits that give every band enough magnitude
@@ -944,7 +990,7 @@ impl Encoder {
     /// band's exponent is the most bit-planes its code-blocks have in any
     /// of them, and their guard bits the most any of their bands needs,
     /// with at least the minimum their parameters ask for.
-    fn set_guard_bits(&mut self, plan: &Plan) {
+    fn set_guard_bits(&mut self, plan: &Plan) -> Result<(), Error> {
         let coded = &mut self.coded;
         let n = plan.comps.len();
         // Each component's group: the first component it would share a
@@ -972,6 +1018,14 @@ impl Encoder {
             }
         }
         let mut guard: Vec<u8> = (0..n).map(|c| plan.comps[c].quant.guard_bits).collect();
+        // A reversible band's exponent holds at most 31: past it, the guard
+        // bits take the rest.
+        for (c, &g) in group.iter().enumerate() {
+            if g == c && plan.comps[c].style.reversible {
+                let most = most[g].iter().copied().max().unwrap_or(0);
+                guard[g] = guard[g].max((most + 1).saturating_sub(31));
+            }
+        }
         for t in 0..coded.tiles.len() {
             for (c, &g) in group.iter().enumerate() {
                 let (start, len) = {
@@ -1002,6 +1056,15 @@ impl Encoder {
             }
         }
         coded.guard_bits = group.iter().map(|&g| guard[g]).collect();
+        if let Some(c) = (0..n).find(|&c| coded.guard_bits[c] > 7) {
+            return Err(Error::InvalidParameter(format!(
+                "component {c}'s code-blocks need {} guard bits, past the 7 QCD carries: more \
+                 magnitude bit-planes than Part 1 describes (its coefficients, or its \
+                 quantisation step, too fine)",
+                coded.guard_bits[c]
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -1113,13 +1176,6 @@ fn refuse_unbuilt(p: &EncodeParams) -> Result<(), Error> {
     for (w, _) in blocks {
         if w > 64 {
             return not_yet("code-blocks wider than 64");
-        }
-    }
-    let quants = std::iter::once(p.quantisation)
-        .chain(p.components.iter().filter_map(|(_, c)| c.quantisation));
-    for q in quants {
-        if q.style != QuantisationStyle::Expounded {
-            return not_yet("derived quantisation");
         }
     }
     if let Layers::Targets(t) = &p.layers
@@ -1240,6 +1296,24 @@ fn step(delta: f64, orient: Orient, precision: u8) -> (u8, u16, f64) {
         mant as u16,
         step_size(eps, mant as u16, orient, precision),
     )
+}
+
+/// The exponent and mantissa a component of `precision` bits whose `levels`
+/// levels have `gains` signals for derived quantisation: its LL band's,
+/// at `base` over the square root of its gain, as fine as needed for the
+/// finest band's derived exponent, `levels - 1` less, not to fall below 0.
+fn derived_step(base: f64, gains: &Gains, levels: u8, precision: u8) -> (u8, u16) {
+    let (eps, mant, _) = step(
+        base / gains.band(levels, Orient::Ll).sqrt(),
+        Orient::Ll,
+        precision,
+    );
+    let least = levels.saturating_sub(1);
+    if eps >= least {
+        (eps, mant)
+    } else {
+        (least, 0)
+    }
 }
 
 /// The step a decoder takes from QCD's exponent and mantissa.

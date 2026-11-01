@@ -40,8 +40,63 @@ use crate::tier1::{CTX_RUN, CTX_SIGN, CTX_UNIFORM};
 use crate::tier2::segment_end;
 use crate::tile::Orient;
 
-/// The sign bit of a quantised coefficient.
+/// The sign bit of a quantised coefficient of 32 bits.
 pub(crate) const NEG: u32 = 1 << 31;
+
+/// A quantised coefficient: its magnitude, with its sign in the top bit,
+/// in 32 bits or, for deeper code-blocks, 64.
+pub(crate) trait Magnitude: Copy + Default + 'static {
+    /// The sums of the figures of a pass's decisions.
+    type Wide: Copy + Default + std::ops::AddAssign + Figures;
+    /// Bit `shift` of the magnitude.
+    fn bit(self, shift: u32) -> u32;
+    /// 1 where the coefficient is negative.
+    fn sign(self) -> u32;
+    /// Twice the magnitude below the plane above bit `shift`, plus `half`.
+    fn t(self, shift: u32, half: u32) -> Self::Wide;
+}
+
+impl Magnitude for u32 {
+    type Wide = u64;
+    #[inline(always)]
+    fn bit(self, shift: u32) -> u32 {
+        self >> shift & 1
+    }
+    #[inline(always)]
+    fn sign(self) -> u32 {
+        self >> 31
+    }
+    #[inline(always)]
+    fn t(self, shift: u32, half: u32) -> u64 {
+        let below = self & !NEG & ((2u32 << shift) - 1);
+        u64::from(2 * below + half)
+    }
+}
+
+impl Magnitude for u64 {
+    type Wide = u128;
+    #[inline(always)]
+    fn bit(self, shift: u32) -> u32 {
+        (self >> shift & 1) as u32
+    }
+    #[inline(always)]
+    fn sign(self) -> u32 {
+        (self >> 63) as u32
+    }
+    #[inline(always)]
+    fn t(self, shift: u32, half: u32) -> u128 {
+        let below = self & !(1 << 63) & ((2u64 << shift) - 1);
+        u128::from(below) * 2 + u128::from(half)
+    }
+}
+
+/// What the sums of a pass's figures give: the squared error it removed.
+pub(crate) trait Figures: Sized {
+    /// The squared error a pass whose decisions sum to `acc` removed at
+    /// `plane`, in units of the step's square, for magnitudes with `frac`
+    /// fraction bits.
+    fn gain(acc: &Acc<Self>, plane: u32, frac: u32, reversible: bool) -> f64;
+}
 
 /// The largest code-block side the coder takes.
 pub(crate) const MAX_BLOCK_SIDE: usize = 64;
@@ -56,9 +111,9 @@ pub(crate) struct PassOut {
 }
 
 /// A code-block to code.
-pub(crate) struct Job<'a> {
-    /// Magnitudes, the sign in [`NEG`], row after row.
-    pub(crate) data: &'a [u32],
+pub(crate) struct Job<'a, M = u32> {
+    /// Magnitudes, the sign in their top bit, row after row.
+    pub(crate) data: &'a [M],
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) orient: Orient,
@@ -96,10 +151,10 @@ impl Coder {
     /// Codes `job` onto the end of `out`, one [`PassOut`] per pass onto
     /// `passes`, at instruction set level `level`, leaving only the bytes
     /// its last pass needs.
-    pub(crate) fn code(
+    pub(crate) fn code<M: Magnitude>(
         &mut self,
         level: Level,
-        job: &Job<'_>,
+        job: &Job<'_, M>,
         out: &mut Vec<u8>,
         passes: &mut Vec<PassOut>,
     ) {
@@ -153,19 +208,50 @@ impl Coder {
 /// coefficient's value below the plane above with its fraction bits, plus
 /// one for the middle of what those leave (irreversible only).
 #[derive(Clone, Copy, Debug, Default)]
-struct Acc {
+pub(crate) struct Acc<W> {
     sig_n: u64,
-    sig_t: u64,
+    sig_t: W,
     one_n: u64,
-    one_t: u64,
+    one_t: W,
     zero_n: u64,
-    zero_t: u64,
+    zero_t: W,
 }
 
-impl Acc {
+impl<W: Figures> Acc<W> {
     /// The squared error the pass removed at `plane`, in units of the
     /// step's square, for magnitudes with `frac` fraction bits.
     fn gain(&self, plane: u32, frac: u32, reversible: bool) -> f64 {
+        W::gain(self, plane, frac, reversible)
+    }
+}
+
+impl Figures for u64 {
+    /// Exactly, in 128-bit integers, for code-blocks of up to 25 planes
+    /// and their fraction bits.
+    fn gain(acc: &Acc<u64>, plane: u32, frac: u32, reversible: bool) -> f64 {
+        acc.exact_gain(plane, frac, reversible)
+    }
+}
+
+impl Figures for u128 {
+    /// In `f64`, for deeper code-blocks, whose sums pass 128 bits once
+    /// multiplied out.
+    fn gain(acc: &Acc<u128>, plane: u32, frac: u32, reversible: bool) -> f64 {
+        if reversible && plane == 0 {
+            return (acc.sig_n + acc.zero_n) as f64;
+        }
+        let p2 = f64::from(plane + 1).exp2();
+        let q = f64::from(2 * plane + frac).exp2();
+        let (sn, st) = (acc.sig_n as f64, acc.sig_t as f64);
+        let (on, ot) = (acc.one_n as f64, acc.one_t as f64);
+        let (zn, zt) = (acc.zero_n as f64, acc.zero_t as f64);
+        let d = 3.0 * p2 * st - 9.0 * q * sn + p2 * ot - 5.0 * q * on + 3.0 * q * zn - p2 * zt;
+        d / (4.0 * f64::from(frac).exp2())
+    }
+}
+
+impl Acc<u64> {
+    fn exact_gain(&self, plane: u32, frac: u32, reversible: bool) -> f64 {
         if reversible && plane == 0 {
             // The last plane is decoded exactly: a coefficient becoming
             // significant was 1 off, and a refinement to 0 corrects the
@@ -202,12 +288,12 @@ fn pass(k: u32, planes: u32) -> (Kind, u32) {
     (kind, planes - 1 - k.div_ceil(3))
 }
 
-struct Block<'b> {
+struct Block<'b, M: Magnitude> {
     words: &'b mut [u32],
     snaps: &'b mut Vec<Snapshot>,
     marks: &'b mut Vec<u32>,
     lens: &'b mut Vec<u32>,
-    data: &'b [u32],
+    data: &'b [M],
     w: usize,
     stride: usize,
     stripes: usize,
@@ -220,17 +306,17 @@ struct Block<'b> {
     frac: u32,
     /// 1 for the middle of what a coefficient's fraction bits leave.
     half: u32,
-    acc: Acc,
+    acc: Acc<M::Wide>,
 }
 
-impl Block<'_> {
+impl<M: Magnitude> Block<'_, M> {
     #[inline(always)]
     fn passes<S: Simd>(
         &mut self,
         simd: S,
         out: &mut Vec<u8>,
         passes: &mut Vec<PassOut>,
-        job: &Job<'_>,
+        job: &Job<'_, M>,
     ) {
         let mut cx = INITIAL;
         let start = out.len();
@@ -411,16 +497,15 @@ impl Block<'_> {
 
     /// The sample of row `R` of the column whose top sample is `m`.
     #[inline(always)]
-    fn sample<const R: u32>(&self, m: usize) -> u32 {
+    fn sample<const R: u32>(&self, m: usize) -> M {
         self.data[m + R as usize * self.w]
     }
 
     /// Twice the magnitude below the plane above, with its fraction bits
     /// and the half bit.
     #[inline(always)]
-    fn t(&self, v: u32) -> u64 {
-        let below = v & !NEG & ((2u32 << self.shift) - 1);
-        u64::from(2 * below + self.half)
+    fn t(&self, v: M) -> M::Wide {
+        v.t(self.shift, self.half)
     }
 
     #[inline(always)]
@@ -480,10 +565,10 @@ impl Block<'_> {
     ) {
         let ctx = self.zc[(*f >> (3 * R) & 0x1FF) as usize];
         let v = self.sample::<R>(m);
-        let bit = v >> self.shift & 1;
+        let bit = v.bit(self.shift);
         mq.encode(out, &mut cx[usize::from(ctx)], bit);
         if bit != 0 {
-            let neg = v >> 31;
+            let neg = v.sign();
             self.sign::<R>(mq, out, cx, *f, i, neg);
             self.acc.sig_n += 1;
             self.acc.sig_t += self.t(v);
@@ -561,10 +646,10 @@ impl Block<'_> {
     ) {
         if *f & (sig(R) | visited(R)) == 0 && *f >> (3 * R) & NEIGHBOURS != 0 {
             let v = self.sample::<R>(m);
-            let bit = v >> self.shift & 1;
+            let bit = v.bit(self.shift);
             bits.put(out, bit);
             if bit != 0 {
-                let neg = v >> 31;
+                let neg = v.sign();
                 bits.put(out, neg);
                 self.acc.sig_n += 1;
                 self.acc.sig_t += self.t(v);
@@ -602,7 +687,7 @@ impl Block<'_> {
     ) {
         if *f & (sig(R) | visited(R)) == sig(R) {
             let v = self.sample::<R>(m);
-            let bit = v >> self.shift & 1;
+            let bit = v.bit(self.shift);
             bits.put(out, bit);
             let t = self.t(v);
             if bit != 0 {
@@ -653,7 +738,7 @@ impl Block<'_> {
                 14
             };
             let v = self.sample::<R>(m);
-            let bit = v >> self.shift & 1;
+            let bit = v.bit(self.shift);
             mq.encode(out, &mut cx[ctx], bit);
             let t = self.t(v);
             if bit != 0 {
@@ -683,10 +768,10 @@ impl Block<'_> {
             // Run-length mode: four rows with nothing significant around
             // them.
             let p = self.shift;
-            let bits = (self.sample::<0>(m) >> p & 1)
-                | (self.sample::<1>(m) >> p & 1) << 1
-                | (self.sample::<2>(m) >> p & 1) << 2
-                | (self.sample::<3>(m) >> p & 1) << 3;
+            let bits = self.sample::<0>(m).bit(p)
+                | self.sample::<1>(m).bit(p) << 1
+                | self.sample::<2>(m).bit(p) << 2
+                | self.sample::<3>(m).bit(p) << 3;
             if bits == 0 {
                 mq.encode(out, &mut cx[CTX_RUN], 0);
                 return;
@@ -696,7 +781,7 @@ impl Block<'_> {
             mq.encode(out, &mut cx[CTX_UNIFORM], r >> 1);
             mq.encode(out, &mut cx[CTX_UNIFORM], r & 1);
             let v = self.data[m + r as usize * self.w];
-            let neg = v >> 31;
+            let neg = v.sign();
             // No neighbour is significant: the first sign context, no flip.
             mq.encode(out, &mut cx[CTX_SIGN], neg);
             self.acc.sig_n += 1;

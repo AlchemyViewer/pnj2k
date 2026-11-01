@@ -170,6 +170,63 @@ pub(crate) fn quantise_i16(out: &mut [u32], row: &[i16]) -> u32 {
     or
 }
 
+// 9/7 in f64 and 5/3 in 64-bit integers, for components past 16 bits and
+// 5/3 coefficients past 32 bits (T.800 F.4.8).
+
+/// The 9/7's lifting steps in `f64`.
+pub(crate) const ALPHA_64: f64 = -1.586_134_342_059_924;
+pub(crate) const BETA_64: f64 = -0.052_980_118_572_961;
+pub(crate) const GAMMA_64: f64 = 0.882_911_075_530_934;
+pub(crate) const DELTA_64: f64 = 0.443_506_852_043_971;
+
+/// `x += c * (a + b)`, sample by sample, in `f64`.
+pub(crate) fn lift_f64(x: &mut [f64], a: &[f64], b: &[f64], c: f64) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x += c * (a + b);
+    }
+}
+
+/// `x -= floor((a + b) / 2)` on odd samples, in 64 bits.
+pub(crate) fn predict_i64(x: &mut [i64], a: &[i64], b: &[i64]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_sub(a.wrapping_add(b) >> 1);
+    }
+}
+
+/// `x += floor((a + b + 2) / 4)` on even samples, in 64 bits.
+pub(crate) fn update_i64(x: &mut [i64], a: &[i64], b: &[i64]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.wrapping_add(a.wrapping_add(b).wrapping_add(2) >> 2);
+    }
+}
+
+/// The sign bit of a quantised coefficient of 64 bits.
+pub(crate) const NEG_64: u64 = 1 << 63;
+
+/// Samples, multiplied by `m`, to 64-bit magnitudes with the sign in bit
+/// 63, giving their OR: bit 63 set where one reached it.
+pub(crate) fn quantise_wide(out: &mut [u64], row: impl Iterator<Item = f64>, m: f64) -> u64 {
+    let mut or = 0;
+    for (o, v) in out.iter_mut().zip(row) {
+        let q = (v.abs() * m) as u64;
+        or |= q;
+        *o = if v < 0.0 && q != 0 { q | NEG_64 } else { q };
+    }
+    or
+}
+
+/// Integer samples to 64-bit magnitudes with the sign in bit 63, giving
+/// their OR.
+pub(crate) fn quantise_int_wide(out: &mut [u64], row: impl Iterator<Item = i64>) -> u64 {
+    let mut or = 0;
+    for (o, v) in out.iter_mut().zip(row) {
+        let q = v.unsigned_abs();
+        or |= q;
+        *o = if v < 0 { q | NEG_64 } else { q };
+    }
+    or
+}
+
 /// 32-bit integer samples to magnitudes with the sign in bit 31, giving
 /// their OR. The transform keeps them below 2^31.
 pub(crate) fn quantise_i32(out: &mut [u32], row: &[i32]) -> u32 {
