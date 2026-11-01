@@ -203,6 +203,8 @@ pub(crate) struct Contribution {
 }
 
 impl Contribution {
+    /// Its bytes in the data. Tier-2 makes a contribution only of bytes
+    /// the data holds, so the end does not wrap.
     pub(crate) fn range(&self) -> std::ops::Range<usize> {
         self.start..self.start + self.len as usize
     }

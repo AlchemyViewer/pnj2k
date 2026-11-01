@@ -40,6 +40,13 @@ use bits::Bad;
 use progression::{Order, Packet};
 use tagtree::Node;
 
+/// Whether `len` bytes from `pos` lie within `end`, measured as the room
+/// left rather than as `pos + len`, which can wrap where `usize` is 32
+/// bits.
+fn fits(pos: usize, len: usize, end: usize) -> bool {
+    end.checked_sub(pos).is_some_and(|room| len <= room)
+}
+
 /// The coding pass that ends the codeword segment holding pass `p`
 /// (T.800 Table D.9), exclusive.
 pub(crate) fn segment_end(style: u8, p: u32) -> u32 {
@@ -516,7 +523,7 @@ impl Reader<'_, '_> {
         let data = self.data;
         if self.sop
             && data.get(self.pos..self.pos + 2) == Some(&[0xFF, 0x91])
-            && self.pos + 6 <= part_end
+            && fits(self.pos, 6, part_end)
         {
             self.pos += 6;
         }
@@ -546,7 +553,7 @@ impl Reader<'_, '_> {
                     self.pos = base + consumed;
                     if self.eph {
                         if data.get(self.pos..self.pos + 2) == Some(&[0xFF, 0x92])
-                            && self.pos + 2 <= part_end
+                            && fits(self.pos, 2, part_end)
                         {
                             self.pos += 2;
                         } else {
@@ -605,7 +612,7 @@ impl Reader<'_, '_> {
                 for k in 0..entry.count {
                     let (passes, len) = self.s.lens[(entry.lens + k) as usize];
                     let len = len as usize;
-                    if overrun || self.pos + len > part_end {
+                    if overrun || !fits(self.pos, len, part_end) {
                         overrun = true;
                         if !tile.blocks[bi].closed {
                             self.note(Change::Block(entry.block, tile.blocks[bi]));
@@ -790,6 +797,17 @@ fn add(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A range near the top of `usize` is measured without wrapping, as on
+    /// a target whose `usize` is 32 bits.
+    #[test]
+    fn ranges_near_the_end_of_usize_do_not_wrap() {
+        let top = usize::MAX;
+        assert!(!fits(top - 2, 5, top - 1));
+        assert!(fits(top - 2, 1, top - 1));
+        assert!(!fits(top - 1, 0, top - 2));
+        assert!(fits(3, 0, 3));
+    }
 
     #[test]
     fn segments_follow_table_d9() {
