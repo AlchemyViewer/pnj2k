@@ -83,7 +83,7 @@ jobs:
       - if: steps.test-data.outputs.cache-hit != 'true'
         run: cargo --locked xtask testdata --dir "$PNJ2K_CONFORMANCE"
       # Every test that needs the test data and nothing else, by its file.
-      - run: cargo test -p pnj2k --release --locked --test conformance --test nonregression -- --include-ignored
+      - run: cargo test -p pnj2k --release --locked --test conformance --test jp2_reader --test nonregression -- --include-ignored
 
   docs-rs:
     name: docs.rs
