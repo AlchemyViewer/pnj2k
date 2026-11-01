@@ -226,6 +226,97 @@ pub(crate) unsafe fn write_out<T: Versioned>(ptr: *mut T, value: &T) -> Result<(
     Ok(())
 }
 
+/// Which side of a call a buffer of pixels is on, which decides the status
+/// of rows that do not fit it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    /// The caller's pixels the call reads: rows that do not fit are an
+    /// image the call cannot take, `PNJ2K_INVALID_REQUEST`.
+    Source,
+    /// The caller's buffer the call writes: rows that do not fit it are
+    /// `PNJ2K_BUFFER_TOO_SMALL`.
+    Output,
+}
+
+/// The rows of an image in a buffer: how long each is, how far apart, and
+/// how many bytes they take together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rows {
+    /// The bytes of one row's pixels.
+    pub(crate) row: usize,
+    /// Bytes from one row to the next.
+    pub(crate) stride: usize,
+    /// The bytes the rows take, `stride * (height - 1) + row`; 0 for no
+    /// rows.
+    pub(crate) needed: usize,
+}
+
+impl Rows {
+    /// The rows of an image `width` pixels of `pixel` bytes wide and
+    /// `height` high, `stride` bytes apart, or packed where `stride` is 0.
+    /// Every product and sum is checked, and no buffer is larger than
+    /// `isize::MAX`.
+    ///
+    /// Fails with `PNJ2K_INVALID_ARGUMENT` for a stride whose rows run
+    /// past any buffer, with `side`'s status for a stride shorter than a
+    /// row, and with `PNJ2K_INVALID_REQUEST` for rows too long for memory.
+    pub(crate) fn new(
+        width: u32,
+        pixel: usize,
+        height: u32,
+        stride: usize,
+        side: Side,
+    ) -> Result<Self, Fail> {
+        let fits = |n: &usize| *n <= isize::MAX as usize;
+        let row = (width as usize)
+            .checked_mul(pixel)
+            .filter(fits)
+            .ok_or_else(|| {
+                Fail::Request(format!(
+                    "rows of {width} pixels of {pixel} bytes are larger than memory"
+                ))
+            })?;
+        let packed = stride == 0;
+        let stride = if packed { row } else { stride };
+        if stride < row {
+            let message = format!("the stride is {stride} bytes, shorter than a row of {row}");
+            return Err(match side {
+                Side::Source => Fail::Request(message),
+                Side::Output => Fail::TooSmall(message),
+            });
+        }
+        let needed = match height {
+            0 => 0,
+            h => (h as usize - 1)
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(row))
+                .filter(fits)
+                .ok_or_else(|| {
+                    if packed {
+                        Fail::Request(format!("{h} rows of {row} bytes are larger than memory"))
+                    } else {
+                        arg(format!(
+                            "the stride is {stride} bytes: {h} rows that far apart are larger \
+                             than memory"
+                        ))
+                    }
+                })?,
+        };
+        Ok(Self {
+            row,
+            stride,
+            needed,
+        })
+    }
+}
+
+/// Whether the `a_len` bytes at `a` and the `b_len` bytes at `b` share any;
+/// ranges that would pass the end of memory end there.
+pub(crate) fn overlap(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+    let (a, b) = (a as usize, b as usize);
+    a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
+}
+
 /// Sets `*out` to NULL, where `out` is not NULL, so that a call that hands
 /// back an object leaves NULL there on every failure, a NULL decoder's
 /// included.

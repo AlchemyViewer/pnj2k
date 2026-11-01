@@ -5,7 +5,7 @@ use std::ptr;
 
 use pnj2k::{Content, EncodeParams, Encoder, ImageRef, Weighting};
 
-use crate::ffi::{Allocator, Fail, arg, bytes, catch, read_in, write_out};
+use crate::ffi::{Allocator, Fail, Rows, Side, arg, bytes, catch, overlap, read_in, write_out};
 use crate::types::*;
 
 /// An encoder: the working memory encodes reuse, the allocator for the
@@ -180,7 +180,8 @@ pub unsafe extern "C" fn pnj2k_encode(
     }
 }
 
-/// The image a `pnj2k_source` describes, its pixels `pixels`.
+/// The image a `pnj2k_source` describes, its pixels `pixels`: 1 to 16
+/// channels, in rows the buffer holds.
 fn image_ref<'a>(src: &pnj2k_source, pixels: &'a [u8]) -> Result<ImageRef<'a>, Fail> {
     let channels = match u8::try_from(src.channels) {
         Ok(c @ 1..=16) => c,
@@ -191,10 +192,26 @@ fn image_ref<'a>(src: &pnj2k_source, pixels: &'a [u8]) -> Result<ImageRef<'a>, F
             )));
         }
     };
-    let row = src.width as usize * usize::from(channels);
-    let stride = if src.stride == 0 { row } else { src.stride };
+    let rows = Rows::new(
+        src.width,
+        channels.into(),
+        src.height,
+        src.stride,
+        Side::Source,
+    )?;
+    if pixels.len() < rows.needed {
+        return Err(Fail::Request(format!(
+            "a source buffer of {} bytes for an image of {}",
+            pixels.len(),
+            rows.needed
+        )));
+    }
     Ok(ImageRef::new(
-        pixels, src.width, src.height, stride, channels,
+        pixels,
+        src.width,
+        src.height,
+        rows.stride,
+        channels,
     ))
 }
 
@@ -305,38 +322,39 @@ pub unsafe extern "C" fn pnj2k_resize(
             if dst.pixels.is_null() {
                 return Err(arg("the output pixels are NULL"));
             }
-            let resized = pnj2k::resize(&img, width, height, content)?;
-            let row = width as usize * src.channels as usize;
-            let stride = if dst.stride == 0 { row } else { dst.stride };
-            if stride < row {
+            let rows = Rows::new(
+                width,
+                src.channels as usize,
+                height,
+                dst.stride,
+                Side::Output,
+            )?;
+            if dst.size < rows.needed {
                 return Err(Fail::TooSmall(format!(
-                    "a stride of {stride} for rows of {row} bytes"
+                    "the buffer is {} bytes; the image needs {}",
+                    dst.size, rows.needed
                 )));
             }
-            let need = stride * (height as usize - 1) + row;
-            if dst.size < need {
-                return Err(Fail::TooSmall(format!(
-                    "{} bytes for an image of {need}",
-                    dst.size
-                )));
-            }
-            let (s0, d0) = (src.pixels as usize, dst.pixels as usize);
-            if s0 < d0 + need && d0 < s0 + src.size {
+            if overlap(dst.pixels, rows.needed, src.pixels, src.size) {
                 return Err(arg("the output overlaps the source"));
             }
+            let resized = pnj2k::resize(&img, width, height, content)?;
+            // Packed rows of the size asked for, which `rows.needed` bounds.
+            assert_eq!(resized.len(), rows.row * height as usize);
             for y in 0..height as usize {
-                // SAFETY: `dst.pixels` holds `need` writable bytes, checked
-                // above, which row `y` lies inside; `resized` holds packed
-                // rows of `row` bytes; the two do not overlap.
+                // SAFETY: `dst.pixels` holds `rows.needed` writable bytes,
+                // checked above, which row `y` lies inside, `y * stride`
+                // being at most `rows.needed - rows.row`; `resized` holds
+                // packed rows of `rows.row` bytes; the two do not overlap.
                 ptr::copy_nonoverlapping(
-                    resized.as_ptr().add(y * row),
-                    dst.pixels.add(y * stride),
-                    row,
+                    resized.as_ptr().add(y * rows.row),
+                    dst.pixels.add(y * rows.stride),
+                    rows.row,
                 );
             }
             dst.width = width;
             dst.height = height;
-            dst.stride = stride;
+            dst.stride = rows.stride;
             dst.format = match src.channels {
                 1 => pnj2k_pixel_format::PNJ2K_FORMAT_GRAY8 as u32,
                 2 => pnj2k_pixel_format::PNJ2K_FORMAT_GRAY_ALPHA8 as u32,

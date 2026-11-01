@@ -11,7 +11,8 @@ use pnj2k::{
 };
 
 use crate::ffi::{
-    Allocator, Fail, arg, bytes, catch, clear_out, guard, read_in, status_text, write_out,
+    Allocator, Fail, Rows, Side, arg, bytes, catch, clear_out, guard, overlap, read_in,
+    status_text, write_out,
 };
 use crate::types::*;
 
@@ -511,8 +512,8 @@ fn format_value(f: PixelFormat) -> u32 {
     }) as u32
 }
 
-/// An image's layout: format, size, and the bytes a row and the buffer take
-/// at `stride`.
+/// An image's layout: format, size, and the bytes its rows take at their
+/// stride.
 struct Layout {
     format: PixelFormat,
     width: u32,
@@ -521,39 +522,30 @@ struct Layout {
     needed: usize,
 }
 
-/// The layout of a decode of `req` into a buffer of `stride` bytes a row,
-/// 0 for packed rows.
+/// The layout of a decode of `req` into a buffer of `stride` bytes per
+/// row, 0 for packed rows.
 fn layout(cs: &Codestream, req: &DecodeRequest<'_>, stride: usize) -> Result<Layout, Fail> {
     let (format, width, height) = cs.decoded_shape(req)?;
     let sample = (format.bits() / 8) as usize;
-    let too_big = || Fail::Codec(Error::InvalidRequest("the image is larger than memory"));
-    let row = (width as usize)
-        .checked_mul(format.channels() * sample)
-        .ok_or_else(too_big)?;
-    let stride = if stride == 0 { row } else { stride };
-    if stride < row {
-        return Err(Fail::TooSmall(format!(
-            "the stride is {stride} bytes, shorter than a row of {row}"
-        )));
-    }
-    if sample == 2 && !stride.is_multiple_of(2) {
+    let rows = Rows::new(
+        width,
+        format.channels() * sample,
+        height,
+        stride,
+        Side::Output,
+    )?;
+    if sample == 2 && !rows.stride.is_multiple_of(2) {
         return Err(arg(format!(
-            "the stride is {stride} bytes, odd for a 16-bit format"
+            "the stride is {} bytes, odd for a 16-bit format",
+            rows.stride
         )));
     }
-    let needed = match height {
-        0 => 0,
-        h => (h as usize - 1)
-            .checked_mul(stride)
-            .and_then(|n| n.checked_add(row))
-            .ok_or_else(too_big)?,
-    };
     Ok(Layout {
         format,
         width,
         height,
-        stride,
-        needed,
+        stride: rows.stride,
+        needed: rows.needed,
     })
 }
 
@@ -610,9 +602,7 @@ pub(crate) unsafe fn decode_image(
                 image.size, l.needed
             )));
         }
-        let (start, end) = (image.pixels as usize, image.pixels as usize + l.needed);
-        let data_range = data.as_ptr() as usize..data.as_ptr() as usize + data.len();
-        if start < data_range.end && data_range.start < end {
+        if overlap(image.pixels, l.needed, data.as_ptr(), data.len()) {
             return Err(arg("the pixels overlap the data"));
         }
         if l.format.bits() == 16 && !image.pixels.cast::<u16>().is_aligned() {

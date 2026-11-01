@@ -1396,6 +1396,93 @@ fn bad_encode_arguments_are_refused() {
     assert!(buf.data.is_null());
 }
 
+/// Strides whose rows run past the end of memory: `stride * (height - 1)`
+/// overflows, or passes `isize::MAX`.
+const HUGE_STRIDES: [usize; 3] = [1 << 63, 1 << 62, usize::MAX];
+
+/// A resize's output stride is checked with checked arithmetic: a stride
+/// whose rows overflow is refused before anything is written.
+#[test]
+fn resize_refuses_an_output_stride_that_overflows() {
+    let px = [10u8, 20, 30];
+    let enc = Enc::new();
+    for stride in HUGE_STRIDES {
+        let mut dst = [7u8; 1];
+        let mut img = image(&mut dst);
+        img.stride = stride;
+        // SAFETY: the stride is checked and refused before any write.
+        let s = unsafe { pnj2k_resize(enc.0, &source(&px, 1, 3, 1), 1, 3, 0, &mut img) };
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{stride}: {}", enc.error());
+        assert!(enc.error().contains("stride"), "{}", enc.error());
+        assert_eq!(dst, [7]);
+    }
+}
+
+/// A source stride whose rows overflow is refused at the boundary, by an
+/// encode and a resize alike, rather than reaching the core.
+#[test]
+fn a_source_stride_that_overflows_is_refused() {
+    let px = [0u8; 16];
+    let enc = Enc::new();
+    let mut out = [0u8; 4];
+    for stride in HUGE_STRIDES {
+        let src = pnj2k_source {
+            stride,
+            ..source(&px, 1, 3, 1)
+        };
+        let mut buf = buffer();
+        // SAFETY: valid encoder, source and buffer.
+        let s = unsafe { pnj2k_encode(enc.0, &src, null(), &mut buf) };
+        assert_eq!(
+            s,
+            PNJ2K_INVALID_ARGUMENT,
+            "encode {stride}: {}",
+            enc.error()
+        );
+        assert!(buf.data.is_null());
+        let mut img = image(&mut out);
+        // SAFETY: valid encoder, source and image.
+        let s = unsafe { pnj2k_resize(enc.0, &src, 1, 1, 0, &mut img) };
+        assert_eq!(
+            s,
+            PNJ2K_INVALID_ARGUMENT,
+            "resize {stride}: {}",
+            enc.error()
+        );
+    }
+    // A source buffer shorter than its rows is an invalid request.
+    let src = pnj2k_source {
+        stride: 8,
+        ..source(&px, 1, 3, 1)
+    };
+    let mut buf = buffer();
+    // SAFETY: valid encoder, source and buffer.
+    let s = unsafe { pnj2k_encode(enc.0, &src, null(), &mut buf) };
+    assert_eq!(s, PNJ2K_INVALID_REQUEST, "{}", enc.error());
+}
+
+/// A decode's output stride whose rows overflow is refused as an argument
+/// no buffer can meet, by a decode and an image info alike.
+#[test]
+fn a_decode_stride_that_overflows_is_refused() {
+    let data = sample(1);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    for stride in HUGE_STRIDES {
+        let mut buf = [0u8; 64];
+        let mut img = image(&mut buf);
+        img.stride = stride;
+        // SAFETY: the stride is checked and refused before any write.
+        let s = unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &mut img) };
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{stride}: {}", dec.error());
+        let mut img = owned_image();
+        img.stride = stride;
+        // SAFETY: valid decoder, codestream and image.
+        let s = unsafe { pnj2k_codestream_image_info(dec.0, cs.0, null(), &mut img) };
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{stride}: {}", dec.error());
+    }
+}
+
 /// An encode and a resize take 1 to 16 channels, and refuse any other
 /// count alike.
 #[test]
