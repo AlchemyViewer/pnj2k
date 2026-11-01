@@ -1,13 +1,16 @@
 //! The line-based synthesis's kernels in vector form, for the instruction
-//! set the decoder found: SSE4.2, AVX2, AVX-512 or NEON, through
-//! [`fearless_simd`], or scalar code where there is none. Each gives exactly
-//! what its scalar form in [`kernels`] gives, the same operations in the
-//! same order, so that a decode is the same on every machine: the
-//! floating-point 9/7, and the 5/3 in 16-bit integers.
+//! set the decoder found: SSE2, SSE4.2, AVX2, AVX-512, NEON or WASM
+//! simd128, through [`fearless_simd`], whose scalar fallback runs these
+//! same functions on arrays where there is none. Each gives exactly what
+//! its scalar form in [`kernels`] gives, the same operations in the same
+//! order, so that a decode is the same on every machine: the
+//! floating-point 9/7, the 9/7 in 16-bit fixed point, the 5/3 in 16-bit
+//! integers, the colour transforms, the transfers from Tier-1 and the
+//! packers into pixels.
 //!
-//! The kernels work on 16 samples at a time, a whole register of `f32`
-//! under AVX-512 and two or four under the others, and finish a line's last
-//! few samples with the scalar form.
+//! The kernels work on 16 samples at a time, for `f32x16` a whole register
+//! under AVX-512 and two or four under the others, and finish a line's
+//! last few samples with the scalar form.
 
 use fearless_simd::prelude::*;
 use fearless_simd::{

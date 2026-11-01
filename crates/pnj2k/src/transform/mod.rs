@@ -1,9 +1,10 @@
 //! The inverse discrete wavelet transform (T.800 Annex F): the reversible
 //! 5/3 in integers and the irreversible 9/7 in floating point.
 //!
-//! This whole-plane form is the path for samples too deep for the
-//! line-based synthesis ([`crate::pipeline`]), and that synthesis's
-//! reference in tests; [`kernels`] holds the line-based form's kernels.
+//! This whole-plane form is the path for tiles holding a component too
+//! deep for the line-based synthesis ([`crate::pipeline`]), and that
+//! synthesis's reference in tests; [`kernels`] holds the line-based form's
+//! kernels.
 //!
 //! Each level interleaves its four subbands into the next resolution's
 //! samples (2D_INTERLEAVE), then synthesises every row and then every

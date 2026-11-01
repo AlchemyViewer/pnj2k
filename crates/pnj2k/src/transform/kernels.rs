@@ -1,17 +1,20 @@
 //! The kernels the line-based synthesis runs, in scalar form: each is the
-//! reference its vector forms are tested against, and the form every
-//! target without one runs.
+//! reference its vector forms are tested against. Targets without vectors
+//! run the vector forms through `fearless_simd`'s scalar fallback; these
+//! kernels run the line tails the vector forms leave, and the paths with no
+//! vector form: the 5/3 in `i32`, its transfers, and the reversible colour
+//! transform in `i32`.
 //!
 //! A lifting step updates a line from the sum of two others, sample by
 //! sample: horizontally, one half of a line from the other half read at two
 //! offsets; vertically, a row from the rows above and below it. Integer
-//! kernels wrap rather than overflow: what lies past a line's samples is
-//! padding they may compute on.
+//! kernels wrap rather than overflow, since hostile data, and the padding
+//! they may run over, can hold any value.
 //!
 //! The irreversible wavelet in 16 bits works on samples with 13 fraction
 //! bits, a component's whole range spanning `1 << 13`, and multiplies with
-//! rounding high multiplies (`(a * b + (1 << 14)) >> 15`, x86's `pmulhrsw`
-//! and NEON's `vqrdmulh`). In each direction the odd samples are held at
+//! rounding high multiplies (`(a * b + (1 << 14)) >> 15`, the arithmetic of
+//! x86's `pmulhrsw`). In each direction the odd samples are held at
 //! half their value through the steps and doubled after the last, which
 //! keeps every factor below 1 and every intermediate of an image's
 //! transform, noise and the highest-contrast patterns included, within the
@@ -39,8 +42,8 @@ pub(crate) const Q_GAMMA: i16 = 14466;
 pub(crate) const Q_BETA: i16 = 27777;
 pub(crate) const Q_ALPHA: i16 = 25987;
 
-/// The irreversible colour transform's factors in Q15, each the fraction
-/// of one at most 1 or the part above 1 of one above it.
+/// The irreversible colour transform's factors in Q15: each factor below 1
+/// as is, and each above 1 less 1.
 pub(crate) const Q_CR_R: i16 = 13173; // 1.402 - 1
 pub(crate) const Q_CB_B: i16 = 25297; // 1.772 - 1
 pub(crate) const Q_CB_G: i16 = 11277; // 0.344136
@@ -156,7 +159,7 @@ pub(crate) fn interleave<T: Copy>(out: &mut [T], lo: &[T], hi: &[T], lo_first: b
 // The transfer from Tier-1: magnitudes at twice their value, with the half
 // bit, and the sign in the top bit.
 
-/// 5/3: the half bit dropped.
+/// 5/3: the half bit dropped, saturated at `i16::MAX`.
 pub(crate) fn transfer_rev_i16(out: &mut [i16], mags: &[u32], _: f32) {
     for (o, &m) in out.iter_mut().zip(mags) {
         let v = ((m & !NEG) >> 1).min(i16::MAX as u32) as i16;
@@ -205,7 +208,7 @@ pub(crate) fn transfer_irr_f32(out: &mut [f32], mags: &[u32], f: f32) {
 }
 
 // The output stage: one row of each component to interleaved 8-bit
-// samples, level shifted, rounded and clamped. `rows` holds one row a
+// samples, level shifted, rounded and clamped. `rows` holds one row per
 // channel, in the order they are interleaved.
 
 /// A 16-bit fixed-point sample of an 8-bit component as a byte: level
@@ -231,7 +234,7 @@ pub(crate) fn pack_fix(out: &mut [u8], rows: &[&[i16]], width: usize) {
 /// to even, level shifted and clamped.
 #[inline(always)]
 pub(crate) fn f32_to_u8(v: f32) -> u8 {
-    // A NaN becomes 0 and then the level.
+    // A NaN survives the clamp and becomes 0.
     (v.round_ties_even() + 128.0).clamp(0.0, 255.0) as u8
 }
 
