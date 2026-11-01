@@ -17,9 +17,10 @@ its repository:
 pnj2k = { path = "path/to/pnj2k/crates/pnj2k" }
 ```
 
-It needs Rust 1.89 or later. It has no cargo features for ordinary use.
-The one feature, `unstable-measure`, exposes the encoder's measurement
-hooks for the repository's own tools, outside semantic versioning.
+It needs Rust 1.89 or later. Its one cargo feature for ordinary use,
+`parallel`, implements `Executor` for rayon's thread pools;
+`unstable-measure` exposes the encoder's measurement hooks for the
+repository's own tools, outside semantic versioning.
 
 ## Decoding
 
@@ -183,6 +184,15 @@ number of threads at once. A `Decoder` or an `Encoder` is `Send` and is
 used by one thread at a time, so make one per thread. Requests,
 parameters, results, errors and warnings are all `Send` and `Sync`.
 `tests/threads.rs` checks this as it compiles.
+
+One decode can spread over threads too (`DecodeRequest::executor`): its
+code-blocks are decoded ahead of the inverse transform on the threads past
+the first, and its pixels, warnings and errors are those of a decode on one
+thread. An `Executor` supplies the threads: `ScopedThreads` starts them for
+each decode, and with the `parallel` feature a rayon pool keeps them, so
+that a decoder that has decoded an image allocates nothing to decode it
+again on the pool. It suits one large image decoded alone; a program
+decoding many images at once gains more from a decoder per thread.
 
 ## Speed
 

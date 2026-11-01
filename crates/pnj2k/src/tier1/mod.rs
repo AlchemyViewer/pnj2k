@@ -189,6 +189,78 @@ pub(crate) fn buffer_bytes(width: u32, height: u32) -> u64 {
     bytes
 }
 
+/// Whether a block of `width` by `height` samples, of style `style` and
+/// `planes` bit-planes, goes to the specialised decoder: one with no style
+/// flags but predictable termination, which needs nothing of a decoder,
+/// and selective arithmetic coding bypass, and without bypass in one
+/// codeword segment, as `one_segment` says.
+pub(crate) fn goes_fast(
+    width: u32,
+    height: u32,
+    style: u8,
+    planes: u32,
+    one_segment: bool,
+) -> bool {
+    let style = style & !block_style::ERTERM;
+    (style == block_style::BYPASS || style == 0 && one_segment)
+        && width <= fast::MAX_SIDE
+        && height <= fast::MAX_SIDE
+        && planes <= fast::MAX_PLANES
+}
+
+/// The most a decoder's buffers need for any of a set of code-blocks: the
+/// largest of each over the blocks [`add`](Self::add) is given.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Room {
+    flags: usize,
+    mags: usize,
+    fast_mags: usize,
+    fast_words: usize,
+    bytes: usize,
+    segments: usize,
+}
+
+impl Room {
+    /// Takes in a block of `width` by `height` samples whose contributions
+    /// hold `bytes` bytes in `segments` codeword segments, which goes to the
+    /// specialised decoder where `fast` says so and to the generic one
+    /// otherwise.
+    pub(crate) fn add(
+        &mut self,
+        width: u32,
+        height: u32,
+        bytes: usize,
+        segments: usize,
+        fast: bool,
+    ) {
+        let (w, h) = (width as usize, height as usize);
+        if fast {
+            self.fast_mags = self.fast_mags.max(w * h);
+            self.fast_words = self.fast_words.max(fast::words(w, h));
+        } else {
+            self.flags = self.flags.max((w + 2) * (h + 2));
+            self.mags = self.mags.max(w * h);
+        }
+        // Each segment's bytes and the 0xFF 0xFF after them.
+        self.bytes = self.bytes.max(bytes + 2 * segments);
+        self.segments = self.segments.max(segments);
+    }
+
+    /// The bytes a decoder's copy of a block's codewords takes, for any of
+    /// the blocks: the bytes and their segments.
+    pub(crate) fn copy_bytes(&self) -> u64 {
+        (self.bytes + self.segments * size_of::<fast::Segment>()) as u64
+    }
+}
+
+/// Grows `v`'s capacity to `n` where it is less, letting its storage go
+/// before taking the larger, its contents with it.
+fn room<T>(v: &mut Vec<T>, n: usize) {
+    if v.capacity() < n {
+        *v = Vec::with_capacity(n);
+    }
+}
+
 /// The most bit-planes a code-block may have: a coefficient's magnitude,
 /// held at twice its value with its half bit, stays below 2^63.
 pub(crate) const MAX_PLANES: u32 = 62;
@@ -285,6 +357,16 @@ impl Decoder {
         (self.flags.capacity() * 4 + self.mags.capacity() * 8) as u64 + self.fast.buffers_held()
     }
 
+    /// Makes room for every block `room` was given, so that decoding one
+    /// allocates nothing.
+    pub(crate) fn reserve(&mut self, room: &Room) {
+        self::room(&mut self.flags, room.flags);
+        self::room(&mut self.mags, room.mags);
+        self::room(&mut self.buf, room.bytes);
+        self::room(&mut self.segments, room.segments);
+        self.fast.reserve(room.fast_mags, room.fast_words);
+    }
+
     /// Decodes a code-block's passes. Its coefficients are then read with
     /// [`coefficient`](Self::coefficient).
     pub(crate) fn decode(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
@@ -306,17 +388,10 @@ impl Decoder {
         self.fast.row(y)
     }
 
-    /// Whether a block goes to the specialised decoder: one with no style
-    /// flags but predictable termination, which needs nothing of a decoder,
-    /// and selective arithmetic coding bypass, and without bypass in one
-    /// codeword segment.
+    /// Whether a block goes to the specialised decoder ([`goes_fast`]).
     pub(crate) fn fits_fast(blk: &Block<'_>) -> bool {
-        let style = blk.style & !block_style::ERTERM;
-        (style == block_style::BYPASS
-            || style == 0 && blk.contributions.iter().skip(1).all(|c| !c.new_segment))
-            && blk.width <= fast::MAX_SIDE
-            && blk.height <= fast::MAX_SIDE
-            && blk.planes <= fast::MAX_PLANES
+        let one_segment = blk.contributions.iter().skip(1).all(|c| !c.new_segment);
+        goes_fast(blk.width, blk.height, blk.style, blk.planes, one_segment)
     }
 
     fn decode_fast(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {

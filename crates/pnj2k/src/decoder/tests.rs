@@ -1005,3 +1005,152 @@ fn regions_with_no_samples_are_refused() {
         .collect();
     assert_eq!(sizes, [(2, 2), (1, 1)]);
 }
+
+/// Runs every job on the caller's thread in turn, in the order given or
+/// backwards: the transform's job before the workers' or after them.
+struct InTurn {
+    reverse: bool,
+}
+
+impl crate::Executor for InTurn {
+    fn threads(&self) -> usize {
+        3
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        if self.reverse {
+            (0..count).rev().for_each(job);
+        } else {
+            (0..count).for_each(job);
+        }
+    }
+}
+
+/// The executors decodes spread over threads are tried on.
+fn executors() -> Vec<Box<dyn crate::Executor>> {
+    #[allow(unused_mut)]
+    let mut all: Vec<Box<dyn crate::Executor>> = vec![
+        Box::new(crate::ScopedThreads::new(2)),
+        Box::new(crate::ScopedThreads::new(3)),
+        Box::new(crate::ScopedThreads::new(8)),
+        Box::new(InTurn { reverse: false }),
+        Box::new(InTurn { reverse: true }),
+    ];
+    #[cfg(feature = "parallel")]
+    all.push(Box::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap(),
+    ));
+    all
+}
+
+/// A decode spread over threads gives what one on a single thread gives:
+/// pixels, planes, warnings and reach, for both wavelets and every sample
+/// type the transform runs in, at every reduction, whole and in regions,
+/// on each executor however its jobs run.
+#[test]
+fn threaded_decodes_match_one_thread() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let executors = executors();
+    let mut decoder = Decoder::new();
+    let mut compared = 0;
+    for (width, height, channels) in [
+        (200, 137, 3),
+        (64, 64, 4),
+        (130, 70, 1),
+        (600, 300, 3),
+        (512, 512, 3),
+    ] {
+        let px = busy_image(width, height, channels, width ^ height);
+        let stride = width as usize * usize::from(channels);
+        let image = ImageRef::new(&px, width, height, stride, channels);
+        for (reversible, fixed) in [(false, false), (false, true), (true, false)] {
+            let params = EncodeParams::second_life().reversible(reversible);
+            let bytes = Encoder::new(params).encode(&image).unwrap();
+            let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+            for reduce in 0..=cs.min_levels() {
+                let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
+                let shape = cs.decoded_shape(&whole).unwrap();
+                let (w, h) = (shape.width, shape.height);
+                let requests = [
+                    whole.clone(),
+                    whole.clone().region(w / 3, h / 4, w / 2 + 1, h / 3 + 1),
+                    whole.clone().region(0, h / 2, w, 1),
+                ];
+                for req in requests {
+                    let pixels = decoder.decode(&cs, &bytes, &req);
+                    let planes = decoder.decode_planes(&cs, &bytes, &req);
+                    for ex in &executors {
+                        let threaded = req.clone().executor(ex.as_ref());
+                        let at = format!(
+                            "{width}x{height}x{channels} rev {reversible} fixed {fixed} reduce {reduce} {req:?}"
+                        );
+                        assert!(
+                            decoder.decode(&cs, &bytes, &threaded) == pixels,
+                            "{at}: pixels"
+                        );
+                        assert!(
+                            decoder.decode_planes(&cs, &bytes, &threaded) == planes,
+                            "{at}: planes"
+                        );
+                        compared += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 500, "{compared} decodes compared");
+}
+
+/// A codestream whose code-blocks hold markers warns of each as a decode on
+/// one thread does, in the same order, and in strict mode fails at the same
+/// one; a cancelled decode is cancelled however it is spread.
+#[test]
+fn threaded_decodes_warn_and_fail_as_one_thread() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let (width, height) = (256u32, 256u32);
+    let px = busy_image(width, height, 3, 9);
+    let image = ImageRef::new(&px, width, height, width as usize * 3, 3);
+    let mut bytes = Encoder::new(EncodeParams::second_life())
+        .encode(&image)
+        .unwrap();
+    // Markers through the packet data, every 97 bytes past SOD.
+    let sod = bytes.windows(2).position(|p| p == [0xFF, 0x93]).unwrap() + 2;
+    let end = bytes.len() - 2;
+    for at in (sod + 40..end - 2).step_by(97) {
+        bytes[at] = 0xFF;
+        bytes[at + 1] = 0x95;
+    }
+    let executors = executors();
+    let mut decoder = Decoder::new();
+    for mode in [Mode::Lenient, Mode::Strict] {
+        let Ok(cs) = Codestream::parse(&bytes, mode) else {
+            continue;
+        };
+        for reduce in [0, 1, 3] {
+            let req = DecodeRequest::new().reduce(reduce);
+            let want = decoder.decode(&cs, &bytes, &req);
+            if mode == Mode::Lenient {
+                let warned = want.as_ref().map_or(0, |i| i.warnings().len());
+                assert!(warned > 0, "reduce {reduce}: no warning to compare");
+            }
+            for ex in &executors {
+                let got = decoder.decode(&cs, &bytes, &req.clone().executor(ex.as_ref()));
+                assert!(got == want, "{mode:?} reduce {reduce}");
+            }
+        }
+    }
+    let cancel = AtomicBool::new(true);
+    let cs = Codestream::parse(&bytes, Mode::Lenient).unwrap();
+    for ex in &executors {
+        let req = DecodeRequest::new().cancel(&cancel).executor(ex.as_ref());
+        assert!(matches!(
+            decoder.decode(&cs, &bytes, &req),
+            Err(Error::Cancelled)
+        ));
+    }
+}

@@ -21,6 +21,10 @@ The first release.
 - `DecodeRequest::region`: a rectangle of the image decoded alone, its
   samples those of a whole decode, reading only the tiles it touches and
   decoding only the code-blocks and transform samples it needs.
+- `DecodeRequest::executor`, `Executor` and `ScopedThreads`: a decode
+  spread over threads, its code-blocks decoded ahead of the transform, its
+  pixels, warnings and errors those of a decode on one thread. The
+  `parallel` feature implements `Executor` for rayon's `ThreadPool`.
 - Prefixes: a file cut short decodes to what its whole packets give.
   `Reach` says how many quality layers the data held for each number of
   discarded levels; `Codestream::reach` says it without decoding, and

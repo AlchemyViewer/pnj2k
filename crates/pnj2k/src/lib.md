@@ -2,10 +2,10 @@ A JPEG 2000 codec: a decoder for Part 1 (ISO/IEC 15444-1, ITU-T T.800)
 codestreams and JP2 files, and an encoder for Second Life's texture upload
 profile.
 
-0.1.0 is a beta, and the API may still change in 0.2. The crate has no
-cargo features for ordinary use; `unstable-measure` exposes the encoder's
-measurement hooks for the repository's own tools, outside semantic
-versioning.
+0.1.0 is a beta, and the API may still change in 0.2. Its one cargo feature
+for ordinary use, `parallel`, implements [`Executor`] for rayon's thread
+pools; `unstable-measure` exposes the encoder's measurement hooks for the
+repository's own tools, outside semantic versioning.
 
 # Decoding
 
@@ -175,6 +175,26 @@ A parsed [`Codestream`] is `Send` and `Sync`: one parse serves decodes on
 any number of threads at once. A [`Decoder`] or an [`Encoder`] is `Send`
 and is used by one thread at a time, so make one per thread. Requests,
 parameters, results, errors and warnings are all `Send` and `Sync`.
+
+One decode can spread over threads too ([`DecodeRequest::executor`]): its
+code-blocks are decoded ahead of the inverse transform on the threads past
+the first, and its pixels, warnings and errors are those of a decode on one
+thread. An [`Executor`] supplies the threads: [`ScopedThreads`] starts them
+for each decode, and with the `parallel` feature a rayon pool keeps them,
+so that a decoder that has decoded an image allocates nothing to decode it
+again on the pool.
+
+```rust
+# let grey = vec![128u8; 256 * 256];
+# let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+#     .encode(&pnj2k::ImageRef::new(&grey, 256, 256, 256, 1))?;
+let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+let threads = pnj2k::ScopedThreads::new(4);
+let req = pnj2k::DecodeRequest::new().executor(&threads);
+let image = pnj2k::Decoder::new().decode(&cs, &bytes, &req)?;
+assert_eq!(image.width(), 256);
+# Ok::<(), pnj2k::Error>(())
+```
 
 # Known limits
 

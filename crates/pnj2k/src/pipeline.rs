@@ -31,6 +31,11 @@
 //! those of the whole decode. Strips decode only the code-blocks under
 //! their columns, and only the rows of code-blocks that lines are asked
 //! of.
+//!
+//! A decode spread over threads decodes code-blocks ahead of the transform
+//! on them ([`ahead`]); the transform takes each row of code-blocks from
+//! there where it would decode it, so its samples are those of a decode on
+//! one thread.
 
 use std::fmt::Debug;
 use std::ops::Range;
@@ -39,19 +44,54 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::codestream::Rect;
 use crate::error::Warnings;
 use crate::limits::grow_exact;
-use crate::tier1::{self, Block, MAX_PLANES};
+use crate::tier1::{self, Block, Faults, MAX_PLANES};
 use crate::tile::{Band, CodeBlock, Contribution, Orient, Tile};
 use crate::transform::kernels::{self, FIX, K};
 use crate::transform::{reflect, vector};
 use crate::{Error, Warning};
+use ahead::{Ahead, Feed};
 use fearless_simd::Level as Isa;
 
-/// A sample type the synthesis runs in.
-pub(crate) trait Lane: Copy + Default + Debug + Send + Sync + 'static {}
+pub(crate) mod ahead;
 
-impl Lane for i16 {}
-impl Lane for i32 {}
-impl Lane for f32 {}
+/// A sample type the synthesis runs in.
+pub(crate) trait Lane: Copy + Default + Debug + Send + Sync + 'static {
+    /// The sample type's index among a decode ahead's feeds.
+    const LANE: u8;
+    /// The feeds of this sample type's strips in a decode ahead.
+    fn feeds(ahead: &Ahead) -> &[Feed<Self>];
+    fn feeds_mut(ahead: &mut Ahead) -> &mut Vec<Feed<Self>>;
+}
+
+impl Lane for i16 {
+    const LANE: u8 = 0;
+    fn feeds(ahead: &Ahead) -> &[Feed<Self>] {
+        &ahead.feeds16
+    }
+    fn feeds_mut(ahead: &mut Ahead) -> &mut Vec<Feed<Self>> {
+        &mut ahead.feeds16
+    }
+}
+
+impl Lane for i32 {
+    const LANE: u8 = 1;
+    fn feeds(ahead: &Ahead) -> &[Feed<Self>] {
+        &ahead.feeds32
+    }
+    fn feeds_mut(ahead: &mut Ahead) -> &mut Vec<Feed<Self>> {
+        &mut ahead.feeds32
+    }
+}
+
+impl Lane for f32 {
+    const LANE: u8 = 2;
+    fn feeds(ahead: &Ahead) -> &[Feed<Self>] {
+        &ahead.feeds_f
+    }
+    fn feeds_mut(ahead: &mut Ahead) -> &mut Vec<Feed<Self>> {
+        &mut ahead.feeds_f
+    }
+}
 
 /// A sample type and wavelet's kernels.
 pub(crate) struct Ops<T: 'static> {
@@ -228,6 +268,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) cancel: Option<&'a AtomicBool>,
     /// The instruction set the kernels use.
     pub(crate) level: Isa,
+    /// Where other threads decode code-blocks ahead of the transform.
+    pub(crate) ahead: Option<&'a Ahead>,
 }
 
 impl Ctx<'_> {
@@ -253,35 +295,22 @@ impl Ctx<'_> {
         style: u8,
     ) -> Result<bool, Error> {
         self.cancelled()?;
-        self.gather.clear();
-        let mut passes = 0u32;
-        if cb.passes > 0 {
-            for c in self.tile.block_contributions(cb) {
-                if c.layer >= self.layers {
-                    break;
-                }
-                passes += u32::from(c.passes);
-                self.gather.push(*c);
-            }
-        }
-        let planes = band.mb + roi as i32 - i32::from(cb.zero_planes);
-        if passes == 0 || planes <= 0 {
-            return Ok(false);
-        }
-        if planes as u32 > MAX_PLANES {
-            return Err(Error::Unsupported("code-blocks of more than 62 bit-planes"));
-        }
-        let blk = Block {
-            width: cb.rect.width(),
-            height: cb.rect.height(),
-            orient: band.orient,
-            style,
-            planes: planes as u32,
-            contributions: self.gather,
+        let input = Input {
+            data: self.data,
+            tile: self.tile,
+            layers: self.layers,
         };
-        let faults = self.t1.decode(self.data, &blk);
-        #[cfg(test)]
-        BLOCKS_DECODED.with(|n| n.set(n.get() + 1));
+        match decode_block(self.t1, self.gather, &input, band, cb, roi, style)? {
+            Some(faults) => {
+                self.report(faults)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Warns of what went wrong in a code-block decoded.
+    pub(crate) fn report(&mut self, faults: Faults) -> Result<(), Error> {
         let tile = self.tile_index;
         if faults.marker {
             self.w.push(Warning::MarkerInCodeBlock { tile })?;
@@ -292,25 +321,124 @@ impl Ctx<'_> {
         if faults.segmentation {
             self.w.push(Warning::BadSegmentationSymbol { tile })?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Coefficient `(x, y)` of the block last decoded under a
-    /// region-of-interest shift of `roi`: its magnitude at twice its value,
-    /// and whether it is negative.
+    /// region-of-interest shift of `roi` ([`coefficient`]).
     #[inline]
     pub(crate) fn coefficient(&self, x: usize, y: usize, roi: u32) -> (u64, bool) {
-        let (mut m, neg) = self.t1.coefficient(x, y);
-        // A coefficient of the region, at least 2^roi, comes back down by
-        // the shift (H.1). Its half bit marks the last plane decoded, and
-        // where decoding went below plane `roi` it falls below the shift
-        // and is dropped: such a coefficient is reconstructed at the bottom
-        // of its interval rather than the middle, the decoder's choice of r
-        // that E.1.1.2 leaves it.
-        if roi > 0 && roi < 63 && m >> (roi + 1) != 0 {
-            m >>= roi;
+        coefficient(self.t1, x, y, roi)
+    }
+}
+
+/// The data a tile's code-blocks are decoded from.
+#[derive(Clone, Copy)]
+pub(crate) struct Input<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) tile: &'a Tile,
+    /// Layers a decode takes.
+    pub(crate) layers: u16,
+}
+
+/// Decodes code-block `cb` of `band` with Tier-1 `t1`, under a
+/// region-of-interest shift of `roi` and code-block style `style`, giving
+/// what went wrong in it, or `None` where it is left undecoded: a block
+/// with no pass in the layers the decode takes, or no bit-plane, its
+/// coefficients all zero.
+pub(crate) fn decode_block(
+    t1: &mut tier1::Decoder,
+    gather: &mut Vec<Contribution>,
+    input: &Input<'_>,
+    band: &Band,
+    cb: &CodeBlock,
+    roi: u32,
+    style: u8,
+) -> Result<Option<Faults>, Error> {
+    gather.clear();
+    let mut passes = 0u32;
+    if cb.passes > 0 {
+        for c in input.tile.block_contributions(cb) {
+            if c.layer >= input.layers {
+                break;
+            }
+            passes += u32::from(c.passes);
+            gather.push(*c);
         }
-        (m, neg)
+    }
+    let planes = band.mb + roi as i32 - i32::from(cb.zero_planes);
+    if passes == 0 || planes <= 0 {
+        return Ok(None);
+    }
+    if planes as u32 > MAX_PLANES {
+        return Err(Error::Unsupported("code-blocks of more than 62 bit-planes"));
+    }
+    let blk = Block {
+        width: cb.rect.width(),
+        height: cb.rect.height(),
+        orient: band.orient,
+        style,
+        planes: planes as u32,
+        contributions: gather,
+    };
+    let faults = t1.decode(input.data, &blk);
+    #[cfg(test)]
+    BLOCKS_DECODED.with(|n| n.set(n.get() + 1));
+    Ok(Some(faults))
+}
+
+/// Coefficient `(x, y)` of the block `t1` last decoded under a
+/// region-of-interest shift of `roi`: its magnitude at twice its value, and
+/// whether it is negative.
+#[inline]
+pub(crate) fn coefficient(t1: &tier1::Decoder, x: usize, y: usize, roi: u32) -> (u64, bool) {
+    let (mut m, neg) = t1.coefficient(x, y);
+    // A coefficient of the region, at least 2^roi, comes back down by the
+    // shift (H.1). Its half bit marks the last plane decoded, and where
+    // decoding went below plane `roi` it falls below the shift and is
+    // dropped: such a coefficient is reconstructed at the bottom of its
+    // interval rather than the middle, the decoder's choice of r that
+    // E.1.1.2 leaves it.
+    if roi > 0 && roi < 63 && m >> (roi + 1) != 0 {
+        m >>= roi;
+    }
+    (m, neg)
+}
+
+/// A code-block's samples, `bw` by `bh` at column `ox` and row `oy` of
+/// `samples`, rows `stride` apart: the coefficients `t1` decoded,
+/// dequantised by `factor` and shifted back down by `roi`, or zeros where
+/// it was left undecoded.
+#[allow(clippy::too_many_arguments)]
+fn store_block<T: Lane>(
+    samples: &mut [T],
+    stride: usize,
+    (ox, oy, bw, bh): (usize, usize, usize, usize),
+    decoded: bool,
+    t1: &tier1::Decoder,
+    roi: u32,
+    factor: f32,
+    ops: &Ops<T>,
+    level: Isa,
+) {
+    if !decoded {
+        for y in oy..oy + bh {
+            let row = y * stride + ox;
+            samples[row..row + bw].fill(T::default());
+        }
+    } else if roi == 0 && t1.fast_used() {
+        for y in 0..bh {
+            let row = (oy + y) * stride + ox;
+            (ops.transfer)(level, &mut samples[row..row + bw], t1.fast_row(y), factor);
+        }
+    } else {
+        for y in 0..bh {
+            let row = (oy + y) * stride + ox;
+            for x in 0..bw {
+                let (m, neg) = coefficient(t1, x, y, roi);
+                samples[row + x] = (ops.sample)(m, neg, factor);
+            }
+        }
     }
 }
 
@@ -335,10 +463,15 @@ struct Strip<T> {
     /// The subband columns a decode needs; only the code-blocks over them
     /// are decoded.
     cols: (u32, u32),
+    /// The subband rows a decode needs, which a decode ahead decodes.
+    rows: (u32, u32),
+    /// Its feed in a decode ahead, or `u32::MAX`.
+    feed: u32,
 }
 
 impl<T: Lane> Strip<T> {
-    fn setup(&mut self, band: Band, roi: u32, style: u8, factor: f64, cols: (u32, u32)) {
+    fn setup(&mut self, band: Band, roi: u32, style: u8, factor: f64, span: [(u32, u32); 2]) {
+        let [cols, rows] = span;
         self.band = band;
         self.roi = roi;
         self.style = style;
@@ -349,6 +482,20 @@ impl<T: Lane> Strip<T> {
         self.y1 = band.rect.y0;
         self.held = u32::MAX;
         self.cols = (cols.0.max(band.rect.x0), cols.1.min(band.rect.x1));
+        self.rows = (rows.0.max(band.rect.y0), rows.1.min(band.rect.y1));
+        self.feed = u32::MAX;
+    }
+
+    /// The code-block columns over the columns the decode needs.
+    fn block_cols(&self) -> (u32, u32) {
+        let band = self.band;
+        if self.cols.0 >= self.cols.1 {
+            return (0, 0);
+        }
+        let xcb = u32::from(band.xcb);
+        let c0 = (self.cols.0 >> xcb).saturating_sub(band.bx0);
+        let c1 = (((self.cols.1 - 1) >> xcb).saturating_sub(band.bx0) + 1).min(band.bw);
+        (c0, c1)
     }
 
     /// Subband row `v`, its row of code-blocks decoded where the strip
@@ -370,7 +517,8 @@ impl<T: Lane> Strip<T> {
         Ok(&self.samples[i * self.stride..i * self.stride + self.width])
     }
 
-    /// Decodes row `k` of code-blocks into the strip.
+    /// Decodes row `k` of code-blocks into the strip, or where code-blocks
+    /// are decoded ahead takes it from there.
     fn decode_row(&mut self, k: u32, ops: &Ops<T>, ctx: &mut Ctx<'_>) -> Result<(), Error> {
         let band = self.band;
         self.held = k;
@@ -379,48 +527,41 @@ impl<T: Lane> Strip<T> {
         let y1 = ((u64::from(band.by0 + k) + 1) << ycb).min(u64::from(band.rect.y1)) as u32;
         self.y0 = y0;
         self.y1 = y1;
-        let rows = (y1 - y0) as usize;
-        grow_exact(&mut self.samples, rows * self.stride, T::default());
-        if self.cols.0 >= self.cols.1 {
+        // Decoded ahead, a full row's room, as the rows swapped with the
+        // feed's have.
+        let len = if ctx.ahead.is_some() {
+            ahead::full_row(&band)
+        } else {
+            (y1 - y0) as usize * self.stride
+        };
+        grow_exact(&mut self.samples, len, T::default());
+        let (c0, c1) = self.block_cols();
+        if c0 >= c1 {
             return Ok(());
         }
-        // The code-blocks over the columns the decode needs.
-        let xcb = u32::from(band.xcb);
-        let c0 = (self.cols.0 >> xcb).saturating_sub(band.bx0);
-        let c1 = (((self.cols.1 - 1) >> xcb).saturating_sub(band.bx0) + 1).min(band.bw);
+        if let Some(ahead) = ctx.ahead
+            && ahead.take::<T>(self.feed, k, &mut self.samples, ctx)?
+        {
+            return Ok(());
+        }
         let first = (band.blocks + k * band.bw) as usize;
         let tile = ctx.tile;
         for cb in &tile.blocks[first + c0 as usize..first + c1 as usize] {
             let ox = (cb.rect.x0 - band.rect.x0) as usize;
             let oy = (cb.rect.y0 - y0) as usize;
             let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
-            if !ctx.decode_block(&band, cb, self.roi, self.style)? {
-                for y in oy..oy + bh {
-                    let row = y * self.stride + ox;
-                    self.samples[row..row + bw].fill(T::default());
-                }
-                continue;
-            }
-            let roi = self.roi;
-            if roi == 0 && ctx.t1.fast_used() {
-                for y in 0..bh {
-                    let row = (oy + y) * self.stride + ox;
-                    (ops.transfer)(
-                        ctx.level,
-                        &mut self.samples[row..row + bw],
-                        ctx.t1.fast_row(y),
-                        self.factor,
-                    );
-                }
-            } else {
-                for y in 0..bh {
-                    let row = (oy + y) * self.stride + ox;
-                    for x in 0..bw {
-                        let (m, neg) = ctx.coefficient(x, y, roi);
-                        self.samples[row + x] = (ops.sample)(m, neg, self.factor);
-                    }
-                }
-            }
+            let decoded = ctx.decode_block(&band, cb, self.roi, self.style)?;
+            store_block(
+                &mut self.samples,
+                self.stride,
+                (ox, oy, bw, bh),
+                decoded,
+                ctx.t1,
+                self.roi,
+                self.factor,
+                ops,
+                ctx.level,
+            );
         }
         Ok(())
     }
@@ -477,7 +618,7 @@ impl<T: Lane> Level<T> {
     /// The samples of the halves the columns need, as ranges of the
     /// low-pass and high-pass halves.
     fn halves(&self) -> (Range<usize>, Range<usize>) {
-        let n = needed(self.rect, self.cols);
+        let n = needed((self.rect.x0, self.rect.x1), self.cols);
         let (l, h) = (low(n), high(n));
         let (l0, h0) = (self.rect.x0.div_ceil(2), self.rect.x0 / 2);
         (
@@ -612,12 +753,12 @@ pub(crate) struct Setup<'a> {
 /// The most resolutions a tile-component has: 32 levels and the lowest.
 const MAX_RESOLUTIONS: usize = 33;
 
-/// The positions of a level's halves that its columns `cols` need: their
-/// own and four on either side, which the four lifting steps reach,
-/// within the level's area `rect`.
-fn needed(rect: Rect, cols: (u32, u32)) -> (u32, u32) {
-    let n0 = cols.0.saturating_sub(4).max(rect.x0);
-    let n1 = cols.1.saturating_add(4).min(rect.x1).max(n0);
+/// The positions of a level's halves along one direction that its
+/// positions `span` need: their own and four on either side, which the four
+/// lifting steps reach, within the level's extent `extent`.
+fn needed(extent: (u32, u32), span: (u32, u32)) -> (u32, u32) {
+    let n0 = span.0.saturating_sub(4).max(extent.0);
+    let n1 = span.1.saturating_add(4).min(extent.1).max(n0);
     (n0, n1)
 }
 
@@ -654,13 +795,17 @@ impl<T: Lane> Chain<T> {
             x1: s.window.x1.clamp(rect.x0, rect.x1),
             y1: s.window.y1.clamp(rect.y0, rect.y1),
         };
-        // Each resolution's columns the decode needs, from the top down:
-        // the window's, then below each level the low-pass samples of the
-        // positions its columns need.
+        // Each resolution's columns and rows the decode needs, from the top
+        // down: the window's, then below each level the low-pass samples of
+        // the positions its own need.
         let mut cols = [(0u32, 0u32); MAX_RESOLUTIONS];
+        let mut rows = [(0u32, 0u32); MAX_RESOLUTIONS];
         cols[top] = (self.window.x0, self.window.x1.max(self.window.x0));
+        rows[top] = (self.window.y0, self.window.y1.max(self.window.y0));
         for r in (1..=top).rev() {
-            cols[r - 1] = low(needed(res[r].rect, cols[r]));
+            let rect = res[r].rect;
+            cols[r - 1] = low(needed((rect.x0, rect.x1), cols[r]));
+            rows[r - 1] = low(needed((rect.y0, rect.y1), rows[r]));
         }
         let deep = self.window.y0 > rect.y0;
         // Each level's factors for its even and odd lines in each
@@ -692,20 +837,22 @@ impl<T: Lane> Chain<T> {
             1.0
         };
         let ll = bands[0].step * unit * ll_factor;
-        self.strips[0].setup(bands[0], roi, s.style, ll, cols[0]);
+        self.strips[0].setup(bands[0], roi, s.style, ll, [cols[0], rows[0]]);
         for (r, level) in res.iter().enumerate().take(top + 1).skip(1) {
             let (he, ho, ve, vo) = factors(&level.rect);
             let bands = s.tile.res_bands(level);
-            let n = needed(level.rect, cols[r]);
+            let rect = level.rect;
+            let n = needed((rect.x0, rect.x1), cols[r]);
+            let v = needed((rect.y0, rect.y1), rows[r]);
             for (b, band) in bands.iter().enumerate() {
-                let (f, band_cols) = match band.orient {
-                    Orient::Hl => (ho * ve, high(n)),
-                    Orient::Lh => (he * vo, low(n)),
-                    Orient::Hh => (ho * vo, high(n)),
-                    Orient::Ll => (1.0, low(n)),
+                let (f, span) = match band.orient {
+                    Orient::Hl => (ho * ve, [high(n), low(v)]),
+                    Orient::Lh => (he * vo, [low(n), high(v)]),
+                    Orient::Hh => (ho * vo, [high(n), high(v)]),
+                    Orient::Ll => (1.0, [low(n), low(v)]),
                 };
                 let factor = band.step * unit * f;
-                self.strips[1 + 3 * (r - 1) + b].setup(*band, roi, s.style, factor, band_cols);
+                self.strips[1 + 3 * (r - 1) + b].setup(*band, roi, s.style, factor, span);
             }
             let below = if r == 1 { 1.0 } else { he * ve };
             let slots = ring_slots(level.rect.height(), deep);
@@ -716,6 +863,28 @@ impl<T: Lane> Chain<T> {
     /// The part of the resolution handed out that a decode asks for.
     pub(crate) fn window(&self) -> Rect {
         self.window
+    }
+
+    /// Gives each strip in use a feed in `ahead`, strip `k` feed
+    /// `first + k`, its code-blocks to be decoded ahead of the transform
+    /// with `ops`.
+    pub(crate) fn feed(&mut self, ahead: &mut Ahead, ops: &'static Ops<T>, first: u32) {
+        for (k, strip) in self.strips[..1 + 3 * self.level_count]
+            .iter_mut()
+            .enumerate()
+        {
+            let (c0, c1) = strip.block_cols();
+            strip.feed = ahead.add_feed(
+                first + k as u32,
+                strip.band,
+                strip.roi,
+                strip.style,
+                strip.factor,
+                ops,
+                (c0, c1),
+                strip.rows,
+            );
+        }
     }
 
     /// Line `y` of the part of the resolution handed out. Lines must be

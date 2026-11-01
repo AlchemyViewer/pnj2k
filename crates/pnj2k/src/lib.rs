@@ -6,6 +6,7 @@ mod codestream;
 mod decoder;
 mod encoder;
 mod error;
+mod executor;
 mod latin9;
 mod limits;
 mod output;
@@ -24,6 +25,7 @@ pub use decoder::{DecodeRequest, Decoder};
 pub use encoder::Report;
 pub use encoder::{Content, EncodeParams, Encoder, ImageRef, Weighting, resize};
 pub use error::{Error, Mode, Warning};
+pub use executor::{Executor, ScopedThreads};
 pub use limits::Limits;
 pub use output::{
     Decoded, DecodedShape, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach, Samples,

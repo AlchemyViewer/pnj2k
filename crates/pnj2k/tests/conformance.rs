@@ -803,6 +803,60 @@ fn regions_decode_as_whole_images_cropped() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Every conformance stream decodes spread over threads as it decodes on
+/// one, at every discard, in lenient and strict mode, whole and in a
+/// region, into pixels and into planes: the same samples, warnings and
+/// reach, or the same error.
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
+fn threaded_decodes_match_one_thread() {
+    let dir = data_dir().join("input").join("conformance");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| [".j2k", ".j2c", ".jp2"].iter().any(|ext| n.ends_with(ext)))
+        .collect();
+    names.sort();
+    let threads = [pnj2k::ScopedThreads::new(3), pnj2k::ScopedThreads::new(8)];
+    let mut decoder = Decoder::new();
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for name in &names {
+        let data = fs::read(dir.join(name)).unwrap();
+        for mode in [Mode::Lenient, Mode::Strict] {
+            let Ok(cs) = Codestream::parse(&data, mode) else {
+                continue;
+            };
+            for reduce in 0..=cs.min_levels() {
+                let whole = DecodeRequest::new().reduce(reduce);
+                let (w, h) = reduced_size(&cs, reduce);
+                let requests = [
+                    whole.clone(),
+                    whole.clone().region(w / 3, h / 4, w / 2 + 1, h / 2 + 1),
+                ];
+                for req in requests {
+                    let pixels = decoder.decode(&cs, &data, &req);
+                    let planes = decoder.decode_planes(&cs, &data, &req);
+                    for ex in &threads {
+                        let threaded = req.clone().executor(ex);
+                        let at = format!("{name} {mode:?} reduce {reduce} {req:?}");
+                        if decoder.decode(&cs, &data, &threaded) != pixels {
+                            failures.push(format!("{at}: pixels"));
+                        }
+                        if decoder.decode_planes(&cs, &data, &threaded) != planes {
+                            failures.push(format!("{at}: planes"));
+                        }
+                        compared += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{compared} decodes compared");
+    assert!(compared > 500, "{compared} decodes compared");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn pgx_headers_take_either_byte_order_and_sign() {
     let dir = std::env::temp_dir().join(format!("pnj2k-pgx-{}", std::process::id()));

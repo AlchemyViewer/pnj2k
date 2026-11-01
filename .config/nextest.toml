@@ -1,0 +1,4 @@
+# Ends a decode spread over threads that hangs.
+[[profile.default.overrides]]
+filter = "test(/threaded/) | test(/thread_pool/) | test(/threads_decode/)"
+slow-timeout = { period = "120s", terminate-after = 3 }

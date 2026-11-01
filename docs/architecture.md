@@ -161,6 +161,21 @@ line-based form of Chrysafis and Ortega).
   (fewer where a level is shorter): a line lifted twice would take
   neighbours already past the step it needs. Tiles a region misses are
   not read.
+- **Decoding ahead** (`pipeline/ahead.rs`), where a decode spreads over an
+  `Executor`'s threads: each strip has a feed of two slots for rows of its
+  code-blocks, and one list holds every code-block the decode needs, by
+  where its row starts among its subband's rows needed. Workers claim
+  blocks from the list, decode each with a Tier-1 decoder of their own
+  into its row's slot, and keep what decoding it gave; a row takes a slot
+  once the transform has taken or passed the row the slot held. The
+  transform, where its strip would decode a row, takes it from the slot,
+  decoding itself the blocks no worker has claimed, and reports each
+  block's warnings and errors in order where the strip would have, so the
+  output, warnings and errors are a decode's on one thread. A row asked
+  for again once passed, or whose slot a later row holds, the strip
+  decodes. Workers wait only while the transform runs, so an executor that
+  runs the jobs in turn cannot deadlock. Tiles decoded whole run on the
+  caller's thread.
 
 The 9/7's K is folded into each subband's dequantisation and applied to
 the level below's lines as they enter a level, so every level has unit
@@ -224,7 +239,16 @@ decoder keeps between blocks or tiles grows to what the largest of them
 needs and no more, letting the smaller go before it takes the larger. It
 reserves them with `try_reserve`, so that memory the system refuses is
 `Error::OutOfMemory`. A tile's layout counts the list of contributions
-its packets add as the list grows. Parsing a codestream makes a few
+its packets add as the list grows. Spread over threads, a decode counts
+each strip's slots as more of its strips, the list of code-blocks and the
+outcomes it keeps, and a Tier-1 decoder per thread, and as it lays each
+tile out each thread's copy of the codewords of the tile's largest
+code-block, which on one thread grows only with the input; it sizes
+every slot and every thread's Tier-1 decoder for the largest of the
+tile's rows and code-blocks as it lays them out, and gives each strip the
+same feed at every reduction, so that on a pool which keeps its threads
+a warm decoder allocates nothing whichever thread decodes which block.
+Parsing a codestream makes a few
 allocations for its headers' tables.
 
 ## Encoding

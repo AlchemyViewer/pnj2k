@@ -1,14 +1,18 @@
 //! A decoder that has decoded a codestream into a caller's buffer, its
 //! lines straight into 8-bit pixels, allocates nothing to decode it again
-//! with the same request where nothing is warned of; and no decode takes
-//! more memory than its limits let it.
+//! with the same request where nothing is warned of, on one thread or on a
+//! thread pool; and no decode takes more memory than its limits let it.
 //!
 //! The global allocator here counts the allocations each thread makes and
-//! the bytes it holds.
+//! the bytes it holds, and those of every thread together, for decodes
+//! spread over threads. The tests take turns, so that every thread's are
+//! one test's.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pnj2k::{
     Codestream, Content, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageMut, ImageRef,
@@ -23,36 +27,56 @@ thread_local! {
     static PEAK: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Every thread's allocations, bytes held and most bytes held.
+static ALL_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+static ALL_HELD: AtomicUsize = AtomicUsize::new(0);
+static ALL_PEAK: AtomicUsize = AtomicUsize::new(0);
+
 fn hold(bytes: usize) {
     HELD.with(|h| {
         let now = h.get() + bytes;
         h.set(now);
         PEAK.with(|p| p.set(p.get().max(now)));
     });
+    let now = ALL_HELD.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    ALL_PEAK.fetch_max(now, Ordering::Relaxed);
 }
 
 fn release(bytes: usize) {
     HELD.with(|h| h.set(h.get().saturating_sub(bytes)));
+    ALL_HELD.fetch_sub(bytes, Ordering::Relaxed);
+}
+
+fn count() {
+    ALLOCATIONS.with(|c| c.set(c.get() + 1));
+    ALL_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The tests' turns: each holds this while it runs.
+static TURN: Mutex<()> = Mutex::new(());
+
+fn turn() -> MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 // SAFETY: every call is passed to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.with(|c| c.set(c.get() + 1));
+        count();
         hold(layout.size());
         // SAFETY: the caller's contract is the system allocator's.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.with(|c| c.set(c.get() + 1));
+        count();
         hold(layout.size());
         // SAFETY: as for alloc.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.with(|c| c.set(c.get() + 1));
+        count();
         hold(new_size);
         release(layout.size());
         // SAFETY: as for alloc.
@@ -73,13 +97,18 @@ fn allocations() -> u64 {
     ALLOCATIONS.with(Cell::get)
 }
 
-/// Runs `f`, giving its result and the most bytes held during it beyond
-/// those held before.
+/// Every thread's allocations so far.
+fn all_allocations() -> u64 {
+    ALL_ALLOCATIONS.load(Ordering::Relaxed)
+}
+
+/// Runs `f`, giving its result and the most bytes every thread together
+/// held during it beyond those held before.
 fn peak<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let base = HELD.with(Cell::get);
-    PEAK.with(|p| p.set(base));
+    let base = ALL_HELD.load(Ordering::Relaxed);
+    ALL_PEAK.store(base, Ordering::Relaxed);
     let r = f();
-    (r, PEAK.with(Cell::get) - base)
+    (r, ALL_PEAK.load(Ordering::Relaxed).saturating_sub(base))
 }
 
 /// Pixels of `channels` channels: a smooth picture under noise.
@@ -120,6 +149,21 @@ fn texture(width: u32, height: u32, channels: u8, reversible: bool, seed: u64) -
 /// decoder, then again, giving the allocations of the second round and
 /// whether the decodes warned.
 fn second_round(decoder: &mut Decoder, data: &[u8], out: &mut Vec<u8>) -> Option<(u64, bool)> {
+    second_round_on(decoder, data, out, None)
+}
+
+/// As [`second_round`], spread over `executor`'s threads where one is given,
+/// counting every thread's allocations.
+fn second_round_on(
+    decoder: &mut Decoder,
+    data: &[u8],
+    out: &mut Vec<u8>,
+    executor: Option<&dyn pnj2k::Executor>,
+) -> Option<(u64, bool)> {
+    let allocations = || match executor {
+        Some(_) => all_allocations(),
+        None => allocations(),
+    };
     let cs = Codestream::parse(data, Mode::Lenient).ok()?;
     let info = cs.info();
     let n = usize::from(info.components);
@@ -142,7 +186,10 @@ fn second_round(decoder: &mut Decoder, data: &[u8], out: &mut Vec<u8>) -> Option
                 out.resize(len, 0);
             }
             let image = ImageMut::new(&mut out[..len], w, h, w as usize * n);
-            let req = DecodeRequest::new().reduce(reduce).format(format);
+            let mut req = DecodeRequest::new().reduce(reduce).format(format);
+            if let Some(executor) = executor {
+                req = req.executor(executor);
+            }
             let decoded = decoder.decode_into(&cs, data, &req, image).ok()?;
             warned |= !decoded.warnings().is_empty();
         }
@@ -157,6 +204,7 @@ fn second_round(decoder: &mut Decoder, data: &[u8], out: &mut Vec<u8>) -> Option
 /// decoded at every discard by one decoder, each a second time.
 #[test]
 fn a_warm_decoder_allocates_nothing() {
+    let _turn = turn();
     let mut decoder = Decoder::new();
     let mut out = Vec::new();
     for (width, height, channels, reversible) in [
@@ -168,6 +216,36 @@ fn a_warm_decoder_allocates_nothing() {
     ] {
         let data = texture(width, height, channels, reversible, 7);
         let (count, warned) = second_round(&mut decoder, &data, &mut out).expect("it decodes");
+        assert!(!warned, "{width}x{height}x{channels}");
+        assert_eq!(
+            count, 0,
+            "{width}x{height}x{channels}, reversible {reversible}"
+        );
+    }
+}
+
+/// And spread over a rayon pool's threads, which it keeps: no thread
+/// allocates once the decoder and the pool are warm.
+#[cfg(feature = "parallel")]
+#[test]
+fn a_warm_decoder_on_a_thread_pool_allocates_nothing() {
+    let _turn = turn();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let mut decoder = Decoder::new();
+    let mut out = Vec::new();
+    for (width, height, channels, reversible) in [
+        (512, 512, 3, false),
+        (96, 80, 3, false),
+        (64, 64, 4, false),
+        (50, 70, 1, true),
+        (256, 128, 3, true),
+    ] {
+        let data = texture(width, height, channels, reversible, 7);
+        let (count, warned) =
+            second_round_on(&mut decoder, &data, &mut out, Some(&pool)).expect("it decodes");
         assert!(!warned, "{width}x{height}x{channels}");
         assert_eq!(
             count, 0,
@@ -210,8 +288,9 @@ fn least_limit(
 /// A decode of a codestream by a fresh decoder.
 type Decode = fn(&mut Decoder, &Codestream, &[u8]) -> Result<(), Error>;
 
-/// Under the smallest limits it is allowed, a fresh decoder holds no more
-/// than those limits together at once, `max_decoded_bytes` for its samples
+/// Under the smallest limits it is allowed, a fresh decoder, every thread
+/// of a decode spread over four counted, holds no more than those limits
+/// together at once, `max_decoded_bytes` for its samples
 /// and `max_layout_bytes` for its tile's layout, whether it decodes into
 /// pixels it allocates, pixels interleaved from planes, or planes, of the
 /// whole image or a region starting below its first line; here for
@@ -225,7 +304,9 @@ fn a_decode_holds_no_more_than_its_limit() {
         let (w, h) = (info.width, info.height);
         DecodeRequest::new().region(w / 7, h / 3, w / 2, h / 2)
     }
-    let decodes: [(&str, Decode); 5] = [
+    let _turn = turn();
+    let running = four_threads_running();
+    let decodes: [(&str, Decode); 8] = [
         ("pixels", |d, cs, data| {
             d.decode(cs, data, &DecodeRequest::new()).map(drop)
         }),
@@ -243,6 +324,20 @@ fn a_decode_holds_no_more_than_its_limit() {
         ("a region's planes", |d, cs, data| {
             d.decode_planes(cs, data, &region(cs)).map(drop)
         }),
+        ("pixels on four threads", |d, cs, data| {
+            let threads = pnj2k::ScopedThreads::new(4);
+            let req = DecodeRequest::new().executor(&threads);
+            d.decode(cs, data, &req).map(drop)
+        }),
+        ("planes on four threads", |d, cs, data| {
+            let threads = pnj2k::ScopedThreads::new(4);
+            let req = DecodeRequest::new().executor(&threads);
+            d.decode_planes(cs, data, &req).map(drop)
+        }),
+        ("a region's pixels on four threads", |d, cs, data| {
+            let threads = pnj2k::ScopedThreads::new(4);
+            d.decode(cs, data, &region(cs).executor(&threads)).map(drop)
+        }),
     ];
     let streams = [
         ("lossy RGB", texture(256, 256, 3, false, 3)),
@@ -257,7 +352,7 @@ fn a_decode_holds_no_more_than_its_limit() {
         ("a narrow tile, then a wide one", offset_tiles()),
     ];
     for (name, data) in &streams {
-        holds_within_limits(name, data, &decodes);
+        holds_within_limits(name, data, &decodes, running);
     }
 }
 
@@ -265,7 +360,8 @@ fn a_decode_holds_no_more_than_its_limit() {
 /// decodes: 64 components, of which a decode into pixels takes three.
 #[test]
 fn a_decode_of_many_components_holds_no_more_than_its_limit() {
-    let decodes: [(&str, Decode); 3] = [
+    let _turn = turn();
+    let decodes: [(&str, Decode); 4] = [
         ("planes", |d, cs, data| {
             d.decode_planes(cs, data, &DecodeRequest::new()).map(drop)
         }),
@@ -277,15 +373,34 @@ fn a_decode_of_many_components_holds_no_more_than_its_limit() {
             let req = DecodeRequest::new().components(0..3);
             d.decode(cs, data, &req).map(drop)
         }),
+        ("planes on four threads", |d, cs, data| {
+            let threads = pnj2k::ScopedThreads::new(4);
+            let req = DecodeRequest::new().executor(&threads);
+            d.decode_planes(cs, data, &req).map(drop)
+        }),
     ];
-    holds_within_limits("64 components", &many_components(64), &decodes);
+    let data = many_components(64);
+    holds_within_limits("64 components", &data, &decodes, four_threads_running());
+}
+
+/// What four threads take to run beside a decode's own memory: four jobs
+/// that wait for each other, so that every thread is alive at once.
+fn four_threads_running() -> u64 {
+    use pnj2k::Executor;
+    let threads = pnj2k::ScopedThreads::new(4);
+    let all = std::sync::Barrier::new(4);
+    let wait = |_| {
+        all.wait();
+    };
+    peak(|| threads.run(4, &wait)).1 as u64
 }
 
 /// Checks that each of `decodes` of the stream `data`, named `name`, by a
 /// fresh decoder under the smallest limits it is allowed, holds no more
-/// than those limits together at once. The stream is one tile, whose
-/// layout every decode of it lays.
-fn holds_within_limits(name: &str, data: &[u8], decodes: &[(&str, Decode)]) {
+/// than those limits together at once, and a decode on four threads no
+/// more beside them than `running`, what the threads take to run. The
+/// stream is one tile, whose layout every decode of it lays.
+fn holds_within_limits(name: &str, data: &[u8], decodes: &[(&str, Decode)], running: u64) {
     let layout = least_limit(data, Limits::max_layout_bytes, &|cs| {
         Decoder::new()
             .decode_planes(cs, data, &DecodeRequest::new())
@@ -300,11 +415,18 @@ fn holds_within_limits(name: &str, data: &[u8], decodes: &[(&str, Decode)]) {
         let cs = Codestream::parse_with_limits(data, Mode::Lenient, limits).unwrap();
         let (r, held) = peak(|| fresh(&cs));
         r.unwrap();
-        let limit = decoded + layout;
-        eprintln!("{name}, {kind}: held {held} under limits of {decoded} and {layout}");
+        let threads = if kind.ends_with("on four threads") {
+            running
+        } else {
+            0
+        };
+        let limit = decoded + layout + threads;
+        eprintln!(
+            "{name}, {kind}: held {held} under limits of {decoded} and {layout}, threads {threads}"
+        );
         assert!(
             held as u64 <= limit,
-            "{name}, {kind}: held {held} under {decoded} and {layout}"
+            "{name}, {kind}: held {held} under {decoded} and {layout}, threads {threads}"
         );
     }
 }
@@ -444,6 +566,7 @@ fn region_of_interest(side: u32) -> Vec<u8> {
 #[test]
 #[ignore = "needs a corpus sample: set PNJ2K_CORPUS (cargo xtask corpus)"]
 fn corpus_decodes_allocate_nothing_in_steady_state() {
+    let _turn = turn();
     let dir = std::env::var_os("PNJ2K_CORPUS")
         .map(PathBuf::from)
         .expect("set PNJ2K_CORPUS to a sample made by `cargo xtask corpus`");

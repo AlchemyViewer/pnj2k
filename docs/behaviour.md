@@ -48,7 +48,7 @@ decode of the codestream, bound what headers can make the crate allocate:
 | `max_tiles` | the tiles in the image's grid | 65,535 |
 | `max_code_blocks` | the code-blocks, and the precincts, in one tile, checked as it is laid out | 2^24 |
 | `max_layout_bytes` | the memory a tile's layout of code-blocks, precincts and tag trees takes, with the contributions its packets add, counted as their list grows: one tile's for a decode or a reach, every tile's together for a codestream `extend` has read | 256 MiB |
-| `max_decoded_bytes` | the memory a decode takes for samples: its output, or the caller's buffer standing for it, its working planes, those of tiles decoded whole included, the strips and lines of its inverse transform, each at the most any tile needs of it, its code-block decoder's flags and magnitudes at the largest code-block the coding styles allow, and what it keeps for each component of a tile, whichever it decodes | 1 GiB |
+| `max_decoded_bytes` | the memory a decode takes for samples: its output, or the caller's buffer standing for it, its working planes, those of tiles decoded whole included, the strips and lines of its inverse transform, each at the most any tile needs of it, its code-block decoder's flags and magnitudes at the largest code-block the coding styles allow, and what it keeps for each component of a tile, whichever it decodes; spread over threads, a code-block decoder per thread, the rows of code-blocks decoded ahead, and each thread's copy of the codewords of the tile's largest code-block, counted as each tile is laid out | 1 GiB |
 
 Each is refused with `Error::LimitExceeded`. Whatever else a parse holds
 grows with the length of the data, not with what its headers claim: a

@@ -381,6 +381,17 @@ impl Fast {
         ((self.mags.capacity() + self.words.capacity()) * 4) as u64
     }
 
+    /// Makes room for `mags` magnitudes and `words` context words, letting
+    /// a buffer with less go before taking the larger.
+    pub(crate) fn reserve(&mut self, mags: usize, words: usize) {
+        if self.mags.capacity() < mags {
+            self.mags = Vec::with_capacity(mags);
+        }
+        if self.words.capacity() < words {
+            self.words = Vec::with_capacity(words);
+        }
+    }
+
     /// Decodes `job`, whose samples are then read with [`row`](Self::row).
     ///
     /// The passes are compiled once for each instruction set level and run

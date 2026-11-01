@@ -21,15 +21,18 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::codestream::{Codestream, Rect, Siz};
 use crate::error::Warnings;
+use crate::executor::Executor;
 use crate::limits::clear_for;
 use crate::output::{
     self, Decoded, DecodedShape, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach,
     Samples, SamplesMut,
 };
-use crate::pipeline::{self, Chain, Ctx, Lane, Ops, Setup};
+use crate::pipeline::ahead::{self, Ahead, Shared};
+use crate::pipeline::{self, Chain, Ctx, Input, Lane, Ops, Setup};
 use crate::tier1;
 use crate::tier2::{self, Keep, Packets, TilePackets};
 use crate::tile::{
@@ -63,6 +66,19 @@ pub struct DecodeRequest<'a> {
     fixed_point: bool,
     cancel: Option<&'a AtomicBool>,
     region: Option<(u32, u32, u32, u32)>,
+    executor: Option<Exec<'a>>,
+}
+
+/// An executor a request holds.
+#[derive(Clone, Copy)]
+struct Exec<'a>(&'a dyn Executor);
+
+impl std::fmt::Debug for Exec<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Executor")
+            .field("threads", &self.0.threads())
+            .finish()
+    }
 }
 
 impl<'a> DecodeRequest<'a> {
@@ -183,6 +199,26 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
+    /// Spreads the decode over `executor`'s threads: code-blocks are decoded
+    /// ahead of the inverse transform on the threads past the first, and the
+    /// output, warnings and errors are those of a decode on one thread.
+    /// Tiles decoded whole run on the caller's thread. The working memory
+    /// counted against
+    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes)
+    /// grows with the threads: the rows of code-blocks decoded ahead, a
+    /// code-block decoder for each thread, and each thread's copy of the
+    /// codewords of a tile's largest code-block.
+    #[must_use]
+    pub fn executor(mut self, executor: &'a dyn Executor) -> Self {
+        self.executor = Some(Exec(executor));
+        self
+    }
+
+    /// The threads the decode spreads over.
+    fn threads(&self) -> usize {
+        self.executor.map_or(1, |e| e.0.threads().max(1))
+    }
+
     fn cancelled(&self) -> Result<(), Error> {
         if self.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             Err(Error::Cancelled)
@@ -237,6 +273,9 @@ pub struct Decoder {
     /// The bytes the decode under way has counted against the limit
     /// before any tile is decoded whole.
     counted: u64,
+    /// Code-blocks decoded ahead of the transform, where a decode spreads
+    /// over threads.
+    ahead: Ahead,
 }
 
 impl Default for Decoder {
@@ -261,6 +300,7 @@ impl Default for Decoder {
             lines_f: Vec::new(),
             bytes: Vec::new(),
             counted: 0,
+            ahead: Ahead::default(),
         }
     }
 }
@@ -665,7 +705,7 @@ impl Decoder {
         }
         bytes = bytes
             .saturating_add(chain_bytes(cs, req))
-            .saturating_add(tier1_bytes(cs, req))
+            .saturating_add(tier1_bytes(cs, req).saturating_mul(req.threads() as u64))
             .saturating_add(state_bytes(cs));
         limits::check("decoded bytes", bytes, cs.limits.max_decoded_bytes)?;
         self.counted = bytes;
@@ -954,6 +994,55 @@ impl Decoder {
                 Path::Deep => unreachable!("deep tiles are decoded whole"),
             }
         }
+        // Spread over threads, every strip's code-blocks are listed to be
+        // decoded ahead.
+        let threads = req.threads();
+        if threads > 1 {
+            let lane = |path| match path {
+                Path::Rev16 | Path::Irr16 => 0,
+                Path::Rev32 => 1,
+                _ => 2,
+            };
+            let mut feeds = [0; 3];
+            for c in (0..n).filter(|&c| self.needed[c]) {
+                feeds[lane(self.paths[c])] += 1 + 3 * usize::from(tile.comps[c].levels);
+            }
+            self.ahead.begin(feeds);
+            // Each component's strips take feeds from where those of every
+            // strip of the components before it on its sample type end.
+            let mut first = [0u32; 3];
+            for c in (0..n).filter(|&c| self.needed[c]) {
+                let strips = 1 + 3 * u32::from(tile.comps[c].levels);
+                let ahead = &mut self.ahead;
+                match self.paths[c] {
+                    Path::Rev16 => self.chains16[c].feed(ahead, &pipeline::REV_I16, first[0]),
+                    Path::Irr16 => self.chains16[c].feed(ahead, &pipeline::IRR_I16, first[0]),
+                    Path::Rev32 => self.chains32[c].feed(ahead, &pipeline::REV_I32, first[1]),
+                    Path::Irr32 => self.chains_f[c].feed(ahead, &pipeline::IRR_F32, first[2]),
+                    Path::Deep => unreachable!("deep tiles are decoded whole"),
+                }
+                first[lane(self.paths[c])] += strips;
+            }
+            let input = Input {
+                data,
+                tile,
+                layers: req.layers.unwrap_or(u16::MAX),
+            };
+            let (room, contributions) = self.ahead.plan(&input);
+            // Every thread makes room for a copy of any block's codewords
+            // and contributions, which on one thread grows with the input.
+            let copy = room.copy_bytes() + (contributions * size_of::<Contribution>()) as u64;
+            let copies = copy.saturating_mul(threads as u64);
+            let counted = self.counted.saturating_add(copies);
+            limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
+            self.ahead.ready(threads, self.level, &room, contributions);
+            self.t1.reserve(&room);
+            if self.gather.capacity() < contributions {
+                self.gather = Vec::with_capacity(contributions);
+            }
+        }
+        let ahead = (threads > 1).then_some(&self.ahead);
+        let layers = req.layers.unwrap_or(u16::MAX);
         let mut ctx = Ctx {
             data,
             tile,
@@ -961,9 +1050,10 @@ impl Decoder {
             t1: &mut self.t1,
             gather: &mut self.gather,
             w,
-            layers: req.layers.unwrap_or(u16::MAX),
+            layers,
             cancel: req.cancel,
             level: self.level,
+            ahead,
         };
         let mut parts = Parts {
             level: self.level,
@@ -976,6 +1066,43 @@ impl Decoder {
             bytes: &mut self.bytes,
             paths: &self.paths,
         };
+        let (Some(ahead), Some(executor)) = (ahead, req.executor) else {
+            return Self::lines(&mut parts, &mut ctx, target, comps, mct);
+        };
+        // The transform on the first job, which takes what it needs of its
+        // state from the lock once; workers on the rest.
+        let shared = Shared {
+            input: Input { data, tile, layers },
+            cancel: req.cancel,
+            level: self.level,
+        };
+        let main = Mutex::new(Some((&mut parts, &mut ctx, target)));
+        let result = Mutex::new(Ok(()));
+        let count = threads.min(ahead.jobs() + 1);
+        executor.0.run(count, &|i| {
+            if i > 0 {
+                ahead.work(i - 1, &shared);
+                return;
+            }
+            let taken = main.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some((parts, ctx, target)) = taken {
+                ahead.start();
+                let r = Self::lines(parts, ctx, target, comps, mct);
+                ahead.finish();
+                *result.lock().unwrap_or_else(PoisonError::into_inner) = r;
+            }
+        });
+        result.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Pulls a tile's lines through the chains of `parts` into `target`.
+    fn lines(
+        parts: &mut Parts<'_>,
+        ctx: &mut Ctx<'_>,
+        target: &mut Target<'_>,
+        comps: &Range<u16>,
+        mct: bool,
+    ) -> Result<(), Error> {
         let rect_of = |parts: &Parts<'_>, c: usize| parts.rect(c);
         match target {
             Target::Pixels { .. } => {
@@ -987,10 +1114,10 @@ impl Decoder {
                 } else {
                     usize::from(comps.end)
                 };
-                let rect = rect_of(&parts, usize::from(comps.start));
+                let rect = rect_of(parts, usize::from(comps.start));
                 for y in rect.y0..rect.y1 {
                     for c in first..last {
-                        parts.pull(c, y, &mut ctx)?;
+                        parts.pull(c, y, ctx)?;
                     }
                     if mct {
                         parts.colour();
@@ -1001,10 +1128,10 @@ impl Decoder {
             Target::Planes(_) => {
                 let groups = if mct { 3 } else { 0 };
                 if mct {
-                    let rect = rect_of(&parts, 0);
+                    let rect = rect_of(parts, 0);
                     for y in rect.y0..rect.y1 {
                         for c in 0..3 {
-                            parts.pull(c, y, &mut ctx)?;
+                            parts.pull(c, y, ctx)?;
                         }
                         parts.colour();
                         for c in 0..3 {
@@ -1015,9 +1142,9 @@ impl Decoder {
                     }
                 }
                 for c in usize::from(comps.start).max(groups)..usize::from(comps.end) {
-                    let rect = rect_of(&parts, c);
+                    let rect = rect_of(parts, c);
                     for y in rect.y0..rect.y1 {
-                        parts.pull(c, y, &mut ctx)?;
+                        parts.pull(c, y, ctx)?;
                         parts.plane_line(target, c - usize::from(comps.start), c, rect, y);
                     }
                 }
@@ -1058,6 +1185,7 @@ impl Decoder {
             layers: req.layers.unwrap_or(u16::MAX),
             cancel: req.cancel,
             level: self.level,
+            ahead: None,
         };
         for (c, slot) in work.iter_mut().enumerate() {
             if self.needed[c] {
@@ -1747,11 +1875,12 @@ impl Shape {
 }
 
 /// The working memory a decode into 8-bit pixels counts beside the pixels:
-/// its chains ([`chain_bytes`]), its code-block decoder ([`tier1_bytes`])
-/// and what it keeps for each component ([`state_bytes`]).
+/// its chains ([`chain_bytes`]), its code-block decoders ([`tier1_bytes`]),
+/// one per thread, and what it keeps for each component ([`state_bytes`]).
 fn line_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
+    let decoders = tier1_bytes(cs, req).saturating_mul(req.threads() as u64);
     chain_bytes(cs, req)
-        .saturating_add(tier1_bytes(cs, req))
+        .saturating_add(decoders)
         .saturating_add(state_bytes(cs))
 }
 
@@ -1779,8 +1908,11 @@ fn state_bytes(cs: &Codestream) -> u64 {
 /// that sample type, at the tile's own size and levels: a strip a row of
 /// its subband's code-blocks, a level its ring and the two halves it lifts
 /// a line in. Beside them, each component's line handed out, for each
-/// sample type, and the pixels made of it. Tiles decoded whole count their
-/// own as they come.
+/// sample type, and the pixels made of it. Spread over threads, each strip
+/// counts its slots as more of it, each feed its outcomes, each sample
+/// type's feeds themselves, the list of code-blocks the most any tile
+/// lists, and the workers. Tiles decoded whole count their own as they
+/// come.
 fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     let Ok((comps, _)) = requested(cs, req) else {
         return 0;
@@ -1791,8 +1923,10 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     let wanted = |c: usize| (usize::from(comps.start)..usize::from(comps.end)).contains(&c);
     // The components asked for, and those the colour transform joins.
     let partners = (0..3.min(n)).filter(|&c| !wanted(c));
+    let ahead = req.threads() > 1;
+    let copies = if ahead { 1 + ahead::SLOTS as u64 } else { 1 };
     let mut total = 0u64;
-    for c in (usize::from(comps.start)..usize::from(comps.end)).chain(partners) {
+    for c in (usize::from(comps.start)..usize::from(comps.end)).chain(partners.clone()) {
         let comp = siz.components[c];
         // Per sample type: each strip's samples, each level's ring and
         // half-line, and the widest line handed out.
@@ -1801,6 +1935,10 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
         let mut halves = [[0u64; 32]; 3];
         let mut lines = [0u64; 3];
         let mut tops = [None::<u8>; 3];
+        // Decoded ahead: each strip's code-blocks in a row, and the most
+        // levels any tile gives the component.
+        let mut row_blocks = [[0u64; 1 + 3 * 32]; 3];
+        let mut most_levels = [None::<u8>; 3];
         for t in 0..siz.tiles() {
             let p = cs.tile_params(t);
             let Some(cp) = (c < p.comps.len()).then(|| &p.comps[c]) else {
@@ -1822,12 +1960,14 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
             };
             let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
             let rows = 1u64 << cp.style.ycb;
-            let mut strip = |k: usize, nb: u8, orient: Orient| {
+            let mut strip = |k: usize, r: u8, nb: u8, orient: Orient| {
                 let band = band_rect(tc, nb.into(), orient);
                 let s = rows.min(band.height().into()) * u64::from(band.width());
                 strips[lane][k] = strips[lane][k].max(s);
+                let (across, _) = block_grid(cp, r, band);
+                row_blocks[lane][k] = row_blocks[lane][k].max(across);
             };
-            strip(0, levels, Orient::Ll);
+            strip(0, 0, levels, Orient::Ll);
             for r in 1..=top {
                 let (ring, half) =
                     pipeline::level_samples(rect_at_level(tc, (levels - r).into()), deep);
@@ -1835,16 +1975,17 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
                 rings[lane][j] = rings[lane][j].max(ring);
                 halves[lane][j] = halves[lane][j].max(half);
                 for (b, orient) in [Orient::Hl, Orient::Lh, Orient::Hh].into_iter().enumerate() {
-                    strip(1 + 3 * j + b, levels - r + 1, orient);
+                    strip(1 + 3 * j + b, r, levels - r + 1, orient);
                 }
             }
             let width = rect_at_level(tc, (levels - top).into()).width();
             lines[lane] = lines[lane].max(width.into());
             tops[lane] = tops[lane].max(Some(top));
+            most_levels[lane] = most_levels[lane].max(Some(levels));
         }
         let mut widest = 0;
         for lane in 0..3 {
-            let samples = strips[lane].iter().sum::<u64>()
+            let samples = strips[lane].iter().sum::<u64>() * copies
                 + rings[lane].iter().sum::<u64>()
                 + 2 * halves[lane].iter().sum::<u64>()
                 + lines[lane];
@@ -1853,12 +1994,78 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
             if let Some(top) = tops[lane] {
                 total = total.saturating_add(pipeline::chain_struct_bytes(top));
             }
+            if let (true, Some(levels)) = (ahead, most_levels[lane]) {
+                // Its feeds, one per strip at every level, and each feed's
+                // outcomes.
+                let outcomes = row_blocks[lane].iter().map(|&b| ahead::outcome_bytes(b));
+                total = total
+                    .saturating_add(ahead::feed_bytes(1 + 3 * u64::from(levels)))
+                    .saturating_add(outcomes.sum());
+            }
             widest = widest.max(lines[lane]);
         }
         // The pixels a line of the component makes.
         total = total.saturating_add(widest);
     }
+    if ahead {
+        // The list of code-blocks: the most any tile lists, and its rows.
+        let mut most = (0u64, 0u64);
+        for t in 0..siz.tiles() {
+            let p = cs.tile_params(t);
+            let joins = p.mct && n >= 3 && (0..3).any(wanted);
+            let (mut blocks, mut rows) = (0u64, 0u64);
+            let range = usize::from(comps.start)..usize::from(comps.end);
+            for c in range.chain(partners.clone()).filter(|&c| c < p.comps.len()) {
+                let cp = &p.comps[c];
+                let comp = siz.components[c];
+                let line_based = !matches!(path_of(cp, comp.precision, req), Path::Deep);
+                let Some(top) = cp.style.levels.checked_sub(req.reduce) else {
+                    continue;
+                };
+                if !line_based || !wanted(c) && !joins {
+                    continue;
+                }
+                let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
+                let levels = cp.style.levels;
+                for r in 0..=top {
+                    let orients: &[Orient] = if r == 0 {
+                        &[Orient::Ll]
+                    } else {
+                        &[Orient::Hl, Orient::Lh, Orient::Hh]
+                    };
+                    let nb = if r == 0 { levels } else { levels - r + 1 };
+                    for &orient in orients {
+                        let (across, down) = block_grid(cp, r, band_rect(tc, nb.into(), orient));
+                        blocks += across * down;
+                        rows += down;
+                    }
+                }
+            }
+            most = (most.0.max(blocks), most.1.max(rows));
+        }
+        total = total
+            .saturating_add(ahead::list_bytes(most.0, most.1))
+            .saturating_add(ahead::worker_bytes(req.threads()));
+    }
     total
+}
+
+/// The code-blocks across and down the subband `band` of resolution `r`
+/// of a tile-component of parameters `cp`, each at most its coding style's
+/// size and its precincts'.
+fn block_grid(cp: &CompParams, r: u8, band: Rect) -> (u64, u64) {
+    if band.is_empty() {
+        return (0, 0);
+    }
+    let (ppx, ppy) = cp.style.precinct(r.into());
+    let (pbx, pby) = if r == 0 {
+        (ppx, ppy)
+    } else {
+        (ppx - 1, ppy - 1)
+    };
+    let (xcb, ycb) = (cp.style.xcb.min(pbx), cp.style.ycb.min(pby));
+    let span = |lo: u32, hi: u32, e: u8| u64::from(hi).div_ceil(1 << e) - u64::from(lo >> e);
+    (span(band.x0, band.x1, xcb), span(band.y0, band.y1, ycb))
 }
 
 /// The bytes a decode's code-block decoder holds: its buffers
