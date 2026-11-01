@@ -261,20 +261,24 @@ allocations for its headers' tables.
 
 ## Encoding
 
-`encoder/` writes Second Life's upload profile: one tile the image's size,
-8-bit components, LRCP, 64x64 code-blocks with no style flags, default
+`encoder/` writes any of Part 1's parameters (`params.rs`), Second Life's
+upload profile among them as a preset: one tile the image's size, 8-bit
+components, LRCP, 64x64 code-blocks with no style flags, default
 precincts, five decomposition levels at every size, and quality layers
 whose cumulative sizes are 600 and 2000 bytes, then four times larger up
 to an eighth of the raw image (and one more with no limit when lossless).
 
 | Stage | Module | Does |
 |---|---|---|
-| Prepare | `prepare.rs` | packs the rows top to bottom, drops an alpha that is opaque everywhere, fills under transparent pixels where asked, resizes |
-| Colour and wavelet | `mod.rs`, `forward.rs`, `kernels.rs`, `vector.rs` | level shifts, the forward colour transform and the forward wavelet (F.4), in `f32` for the 9/7 and 16-bit integers for the 5/3 |
-| Tier-1 | `block.rs`, `mq.rs` | quantises each code-block and codes its passes, with each pass's length and distortion |
+| Plan | `plan.rs` | the codestream in the decoder's own types (SIZ, each component's coding style and quantisation, the progression and its changes), checked against Part 1's limits and a declared profile's |
+| Prepare | `prepare.rs`, `source.rs`, `samples.rs` | packs interleaved rows top to bottom, drops an alpha that is opaque everywhere, fills under transparent pixels where asked, resizes; takes planar components of any depth |
+| Colour and wavelet | `mod.rs`, `forward.rs`, `kernels.rs`, `vector.rs` | level shifts, the forward colour transform and the forward wavelet (F.4) over each tile-component from wherever it starts on the grid, in `f32` for the 9/7 of up to 16 bits and `f64` past them, and integers for the 5/3 |
+| Regions of interest | `roi.rs` | which coefficients a region's samples need, traced back through each level, and the shift that puts them above the rest (Annex H) |
+| Tier-1 | `block.rs`, `mq.rs` | quantises each code-block and codes its passes in every style, with each pass's length and distortion, on 32- or 64-bit magnitudes |
 | Weights | `weights.rs` | what a unit of error in each subband and component costs in the image |
-| Allocation and Tier-2 | `alloc.rs`, `packets.rs` | decides what each layer holds, and writes the packets |
-| Markers | `write.rs` | the main header, the tile-part header and packet lengths |
+| Allocation and Tier-2 | `alloc.rs`, `packets.rs` | decides what each layer holds, over every tile or tile by tile, and writes the packets in the decoder's progression walk |
+| Markers | `write.rs` | the main and tile-part headers, every optional marker segment, tile-parts split where the plan says |
+| JP2 | `jp2.rs` | the signature, file type and header boxes around the codestream, from the JP2 reader's types |
 
 - **Preparing** resizes colour in linear light, through tables of the sRGB
   curve that give exactly what its formula gives, renormalises normal
@@ -338,7 +342,14 @@ to an eighth of the raw image (and one more with no limit when lossless).
   frequency weighting tables (J.11.4, Tables J.24 and J.25) at their
   nearest viewing distance, any distance on request, applied to the
   distortion rather than the steps (J.11.2); or a measured chroma-only
-  profile, or none.
+  profile, or none. They are taken to an 8-bit range's code values
+  whatever a component's precision, so components of several depths
+  share one allocation.
+- **The layout** is the decoder's: tiles laid out with its `Tile`, packets
+  ordered by its progression walk, so that the two agree on every
+  precinct, code-block and packet by construction. Out-of-band bytes
+  (PLM, PLT, PPM, PPT and the packet headers they hold) are guessed,
+  allocated, measured and allocated again until the layers fit.
 
 ## Tests
 

@@ -136,6 +136,72 @@ OpenJPEG's HTJ2K codestreams and JPH file to that.
 Annex D, which is informative, has an encoder compliant when the
 reference decoder of ITU-T T.804 | ISO/IEC 15444-5 fully decodes its
 codestreams, over the images and parameters it is designed for. pnj2k's
+encoder writes every parameter Part 1 lets an encoder choose, as the
+README's "Known limits" bound them, with Second Life's upload profile a
+preset of them, and has not been run against T.804's reference decoder,
+so it makes no Annex D claim. Other decoders stand in for it:
+
+- The `encode` fuzz target checks that every codestream it makes parses
+  and decodes in pnj2k's strict mode at every discard and, for Part 1's
+  parameters, with every number of layers, that each of Second Life's
+  layers ends where the encoder reports, and that a lossless encode
+  decodes to its image. The encoder's unit tests decode their codestreams
+  in strict mode too.
+- `tests/encode_params.rs` encodes valid combinations of the encoder's
+  parameters (tiles and tile-parts, levels, code-blocks and every style,
+  precincts, progressions and their changes, quantisation, per component,
+  layers of every kind, every optional marker, profiles, regions of
+  interest, component registration, images of 1 to 38 bits anywhere on
+  the grid) and decodes each in strict mode at every reduction and layer
+  count, lossless ones exactly; `pnj2k-oracle`'s twin decodes the same
+  encodes in OpenJPEG, the 5/3 bit for bit and the 9/7 within 2 of an
+  8-bit range, but for the cases below.
+- JP2 files the encoder writes parse in strict mode, which holds every
+  box to its place and to the codestream, their headers reading back
+  through pnj2k's JP2 reader as written: colour specifications
+  enumerated and ICC, palettes, component mappings, channel definitions,
+  resolutions and bits per component. `pnj2k-oracle`'s `jp2_files` has
+  OpenJPEG read a palette image and channel definitions that reorder the
+  colours, to the channels pnj2k's reader gives.
+- `pnj2k-oracle`'s `encode_quality --check` decodes each encode of a
+  sample of Second Life textures in pnj2k's strict mode, in OpenJPEG and
+  in the resilience reference (CONTRIBUTING.md); it runs where such a
+  sample is at hand, not in CI.
+
+### What OpenJPEG misreads
+
+OpenJPEG 2.5.4 misreads or refuses some valid codestreams the property
+test draws, which its twin passes over:
+
+| Codestream | OpenJPEG | T.800 |
+|---|---|---|
+| RPCL or PCRL where components' separations are not powers of two apart | steps through positions by the smallest precinct step, passing over some precincts' packets | B.12.1.3 visits every position |
+| PPM holding the packet headers of tile-parts of several tiles that take turns | takes the headers tile by tile | A.7.4 gives the kth to the kth tile-part in the codestream |
+| A tile-part with no bytes after SOD, its packets' headers packed elsewhere and every packet empty | fails the tile | Part 1 allows it |
+| A tile holding no sample of a component | fails the tile | Part 1 allows it: B.3's bounds may be empty |
+| A region of interest over code-blocks coded with bypass | codes passes without the arithmetic coder from the block's planes less the shift | D.6 counts from the first plane coded |
+| Code-blocks of more than 30 bit-planes with the region of interest's shift | refuses them | Part 1 bounds the shift at 255 (37 in Profiles 0 and 1) |
+| Samples of more than 16 bits | holds them in 32 bits, its 9/7 in `f32` | Part 1 takes up to 38 bits |
+
+One more the encoder works around: OpenJPEG tests the magnitudes it
+decodes, at twice their value, against 2^s for a region of interest's
+shift s, so it takes a coefficient outside the region in its top plane for
+one of the region. The least shift H.1 allows is as many planes as the
+coefficients outside the region reach; pnj2k's encoder writes one more,
+which OpenJPEG then reads right and every decoder reads as H.1 has it.
+
+## HTJ2K and JPH
+
+Not supported. HTJ2K (ITU-T T.814 | ISO/IEC 15444-15) codestreams, and
+codestreams whose code-block style asks for HT code-blocks, fail with
+`Error::Unsupported`, as do JPH files; the nonregression test holds
+OpenJPEG's HTJ2K codestreams and JPH file to that.
+
+## Encoder
+
+Annex D, which is informative, has an encoder compliant when the
+reference decoder of ITU-T T.804 | ISO/IEC 15444-5 fully decodes its
+codestreams, over the images and parameters it is designed for. pnj2k's
 encoder writes the parameters the README's "Known limits" list, Second
 Life's upload profile a preset of them, and has not been run against
 T.804's reference decoder, so it makes no Annex D claim. Other decoders

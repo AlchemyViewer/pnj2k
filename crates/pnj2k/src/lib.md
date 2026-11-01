@@ -1,6 +1,6 @@
-A JPEG 2000 codec: a decoder for Part 1 (ISO/IEC 15444-1, ITU-T T.800)
-codestreams and JP2 files, and an encoder for Second Life's texture upload
-profile.
+A JPEG 2000 codec: a decoder and an encoder for Part 1 (ISO/IEC 15444-1,
+ITU-T T.800) codestreams and JP2 files, with Second Life's texture upload
+profile a preset of the encoder.
 
 0.1.0 is a beta, and the API may still change in 0.2. Its one cargo feature
 for ordinary use, `parallel`, implements [`Executor`] for rayon's thread
@@ -147,11 +147,51 @@ assert_eq!(cs.info().width, 8);
 
 # Encoding
 
-An [`Encoder`] writes Second Life's upload profile
-([`EncodeParams::second_life`]): one tile, LRCP progression, 64x64
-code-blocks, five decomposition levels at every size, and quality layers
-whose cumulative sizes are 600 and 2000 bytes, then four times larger up to
-an eighth of the raw image:
+An [`Encoder`] writes a codestream, or a JP2 file ([`EncodeParams::jp2`],
+[`Jp2`]), from interleaved 8-bit pixels ([`Encoder::encode`]) or from
+planar components of 1 to 38 bits ([`Encoder::encode_components`]).
+[`EncodeParams::new`] starts from Part 1's usual parameters: one tile,
+five decomposition levels of the 9/7 wavelet (the 5/3 where
+[`reversible`](EncodeParams::reversible)), 64x64 code-blocks, the colour
+transform where the first three components allow it, LRCP progression,
+and one quality layer of every pass. Every parameter Part 1 lets an
+encoder choose is set on top of it: tiles and tile-parts, levels,
+code-blocks and their style, precincts, the progression and its changes,
+quantisation, each per component ([`ComponentParams`]); quality layers by
+bytes, slope, PSNR or every pass ([`Layer`]); the optional marker segments
+([`Markers`]); Profile 0 or 1 ([`Profile`]); a region of interest
+([`Roi`]):
+
+```rust
+let rgb: Vec<u8> = (0..96 * 64).flat_map(|i| [(i % 96) as u8, (i / 96) as u8, 40]).collect();
+let image = pnj2k::ImageRef::new(&rgb, 96, 64, 96 * 3, 3);
+let params = pnj2k::EncodeParams::new()
+    .reversible(true)
+    .tiles(pnj2k::Tiles::new(64, 64))
+    .progression(pnj2k::Progression::Rpcl)
+    .layers(&[pnj2k::Layer::Bytes(3000), pnj2k::Layer::All])
+    .markers(pnj2k::Markers::SOP | pnj2k::Markers::EPH)
+    .jp2(pnj2k::Jp2::new());
+let bytes = pnj2k::Encoder::new(params).encode(&image)?;
+
+let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
+assert_eq!((cs.info().tiles, cs.info().layers), (2, 2));
+assert!(cs.jp2_header().is_some());
+# Ok::<(), pnj2k::Error>(())
+```
+
+Each quality layer ends at or below its byte target with every header
+counted, and takes the passes that remove the most weighted squared error
+for their bytes, each pass cut at the fewest bytes that decode it.
+Parameters outside Part 1's limits, or that break a declared profile, are
+refused with [`Error::InvalidParameter`], its message naming the parameter
+and the limit.
+
+[`EncodeParams::second_life`] is a preset of the same parameters, Second
+Life's upload profile: one tile, LRCP progression, 64x64 code-blocks, five
+decomposition levels at every size, and quality layers whose cumulative
+sizes are 600 and 2000 bytes, then four times larger up to an eighth of
+the raw image:
 
 ```rust
 let rgba: Vec<u8> = (0..64 * 64)
@@ -240,7 +280,13 @@ assert_eq!(image.width(), 256);
   code-block past the 62 bit-planes pnj2k decodes; and a layer of every
   pass after which a code-block would still lack passes, a packet adding
   at most 164 to a code-block (T.800 Table B.4), as only a large shift
-  makes it. A declared profile refuses what breaks it.
+  makes it. A declared profile refuses what breaks it. The encoder
+  chooses its parameters per image and per component, which the main
+  header carries for every tile, so its tile-part headers hold no COD,
+  COC, QCD, QCC, RGN or POC of their own; and it declares Profile 0 or
+  Profile 1 at most, the profiles past them (Rsiz's cinema, broadcast and
+  IMF values) being for sequences of frames, whose limits one image does
+  not carry.
 - A comment can hold only what ISO/IEC 8859-15 (Latin-9) can encode;
   other text is refused with [`Error::InvalidRequest`].
 - A parse or decode keeps the first 256 distinct warnings and drops the

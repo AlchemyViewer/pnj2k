@@ -81,16 +81,37 @@ The first release.
 
 ### Encoder
 
-- `Encoder`, `EncodeParams`, `ImageRef`, `Content` and `Weighting`: an
-  encoder for Second Life's upload profile, lossy or lossless, through
-  `Encoder::encode` or into the caller's buffer through
-  `Encoder::encode_into`. Quality layers land on their byte targets with
-  every header counted; passes are cut at exact lengths and allocated by
-  weighted distortion, with T.800's contrast sensitivity weights by
-  default; a quality cap; an opaque alpha dropped; data maps coded without
-  the colour transform; lossless normal maps with the colour transform an
-  estimate says codes smaller; an opt-in fill under transparent pixels;
-  packet lengths (PLT) on request; comments written in Latin-9.
+- `Encoder` and `EncodeParams`: an encoder for every parameter Part 1
+  lets an encoder choose, from interleaved 8-bit pixels (`ImageRef`,
+  `Encoder::encode`, `Encoder::encode_into`) or planar components of 1 to
+  38 bits, signed or not, subsampled and anywhere on the reference grid
+  (`Components`, `ComponentRef`, `Encoder::encode_components`).
+  `EncodeParams::new` gives Part 1's usual parameters, and on top of them:
+  tiles (`Tiles`) and tile-parts (`TileParts`, `TileAllocation`),
+  decomposition levels, the wavelet and the colour transform, code-blocks
+  and their style (`BlockStyle`), precincts, the progression and its
+  changes (`ProgressionChange`), quantisation (`Quantisation`,
+  `QuantisationStyle`), each per component (`ComponentParams`); quality
+  layers by bytes, slope, PSNR or every pass (`Layer`, `Layers`); SOP,
+  EPH, TLM, PLT, PLM, PPM and PPT (`Markers`); Profile 0 and Profile 1
+  (`Profile`), refusing what breaks them; regions of interest by maxshift
+  (`Roi`); component registration; comments written in Latin-9; and JP2
+  files (`Jp2`, `EncodeParams::jp2`), their headers built from the JP2
+  reader's types. Parameters outside Part 1's limits are refused with
+  `Error::InvalidParameter`.
+- Quality layers land on their byte targets with every header counted;
+  passes are cut at exact lengths and allocated by weighted distortion
+  over every tile, or tile by tile; a quality cap; data maps coded
+  without the colour transform; lossless normal maps with the colour
+  transform an estimate says codes smaller; an opt-in fill under
+  transparent pixels.
+- `EncodeParams::second_life`: Second Life's upload profile as a preset,
+  with `Layers::SecondLife`, T.800's contrast sensitivity weights
+  (`Weighting::NEAR`), the quality cap and an opaque alpha dropped.
+- Constructors for the JP2 reader's types, which the writer takes:
+  `Palette::new`, `ComponentMapping::direct` and `::palette`,
+  `ChannelDefinition::new` with its kinds and associations,
+  `Resolution::new`, and `Colour::SRGB`, `GREYSCALE` and `SYCC`.
 - `resize`, and `EncodeParams::resize`: resampling in linear light for
   colour, with normal maps renormalised.
 - The feature `unstable-measure`, outside semantic versioning: `Report`,
@@ -100,8 +121,11 @@ The first release.
 
 ### C API
 
-- `pnj2k.h`, ABI 2 (`pnj2k_abi_version`, `PNJ2K_ABI_VERSION`), with the
+- `pnj2k.h`, ABI 3 (`pnj2k_abi_version`, `PNJ2K_ABI_VERSION`), with the
   structs' layouts of 64-bit targets, the only ones the library builds for.
+  ABI 3 made a zeroed `pnj2k_encode_params` Part 1's defaults, rather than
+  Second Life's upload profile, which `preset` set to
+  `PNJ2K_PRESET_SECOND_LIFE` keeps.
 - The decoder: `pnj2k_probe`; decoders with an optional allocator
   (`pnj2k_decoder_new`, `pnj2k_decoder_free`); `pnj2k_decode` and
   `pnj2k_decode_planes`, into a caller's buffer and stride or into
@@ -115,10 +139,18 @@ The first release.
   per decoder; cancellation tokens (`pnj2k_cancel_new` and the rest); a
   decode spread over `pnj2k_decode_params.threads` threads, which the
   `parallel` feature keeps in a pool per decoder.
-- The encoder: `pnj2k_encoder_new`, `pnj2k_encode`, `pnj2k_resize`,
-  `pnj2k_buffer_free`, `pnj2k_encoder_free` and
-  `pnj2k_encoder_last_error`. A comment is taken as UTF-8 and written in
-  Latin-9, and the rate is above 0 and at most 1.
+- The encoder: `pnj2k_encoder_new`, `pnj2k_encode`,
+  `pnj2k_encode_components`, `pnj2k_resize`, `pnj2k_buffer_free`,
+  `pnj2k_encoder_free` and `pnj2k_encoder_last_error`, from Part 1's
+  defaults or Second Life's upload profile (`pnj2k_preset`), with every
+  codestream parameter (`pnj2k_codestream_params`, its `PNJ2K_CS_*` fields
+  mask, and `pnj2k_layer`, `pnj2k_progression_change`,
+  `pnj2k_component_params` and `pnj2k_roi`) and JP2 files
+  (`pnj2k_jp2_params`, `pnj2k_channel_mapping`,
+  `pnj2k_channel_definition`, `pnj2k_resolution`); rows of 8 bits or of 9
+  to 16 bits in `uint16_t` (`pnj2k_source.bits`), and planar components
+  (`pnj2k_components`, `pnj2k_component_source`). A comment is taken as
+  UTF-8 and written in Latin-9, and the rate is above 0 and at most 1.
 - Conventions: every struct opens with `struct_size` and names its padding
   as reserved fields; statuses are `uint32_t` values with named constants
   (`pnj2k_status_message` describes each); decode flags use bits 0 to 4
@@ -136,8 +168,9 @@ The first release.
 - `pnj2k decode`, to PNG, PGM, PPM, PNM or PAM at 8 or 16 bits per sample,
   with a reduction, a layer count, a component range, strict mode, fixed
   point, conversion to sRGB (`--srgb`) and upsampling (`--upsample`).
-- `pnj2k encode`, from PNG, PGM, PPM or PAM images of up to 8 bits per
-  sample to codestreams in Second Life's upload profile, with the
-  encoder's options.
+- `pnj2k encode`, from PNG, PGM, PPM or PAM images of 8 or 16 bits per
+  sample, or PGX components, to codestreams or JP2 files, with Part 1's
+  defaults or Second Life's upload profile (`--second-life`) and every
+  encoder parameter.
 - Exit code 1 for a file that could not be read, parsed, decoded, encoded
   or written, and 2 for a usage error.

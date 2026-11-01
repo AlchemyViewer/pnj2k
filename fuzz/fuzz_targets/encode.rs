@@ -1,13 +1,19 @@
 //! Encoding any image never panics, and gives a codestream that parses and
-//! decodes in strict mode at every discard, whose layers end where the
-//! encoder says and hold what their prefixes reach; a lossless encode
-//! decodes to the image exactly.
+//! decodes in strict mode at every discard; a lossless encode decodes to
+//! the image exactly.
 //!
-//! The input's first five bytes choose the image and the encode: width and
-//! height (1 to 128), channels (1 to 5), and flags for the wavelet, the
-//! content, the weighting, packet lengths, filling under transparency,
-//! flipped rows, the quality cap and a resize. The rest are the samples,
-//! repeated to fill the image.
+//! The input's first byte chooses the encode. Even, it is Second Life's
+//! upload profile: the next five bytes give width and height (1 to 128),
+//! channels (1 to 5), and flags for the wavelet, the content, the
+//! weighting, packet lengths, filling under transparency, flipped rows,
+//! the quality cap and a resize, and its layers must end where the encoder
+//! says and hold what their prefixes reach. Odd, it is any of Part 1's
+//! parameters over planar components: the next twelve bytes give the
+//! image (size, components, precision, sign, origin) and the parameters
+//! (levels, code-blocks and their style, progression, tile-parts, tiles,
+//! markers, layers, quantisation, a region of interest, a profile, a JP2
+//! file), and any combination the encoder refuses as a parameter is
+//! passed over. The rest are the samples, repeated to fill the image.
 
 #![no_main]
 
@@ -15,12 +21,21 @@ mod held;
 
 use libfuzzer_sys::fuzz_target;
 use pnj2k::{
-    Codestream, Content, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode,
-    PixelFormat, Weighting,
+    BlockStyle, Codestream, ComponentRef, ComponentSamples, Components, Content, DecodeRequest,
+    Decoder, EncodeParams, Encoder, Error, ImageRef, Jp2, Layer, Markers, Mode, PixelFormat,
+    Profile, Progression, Quantisation, QuantisationStyle, Roi, TileParts, Tiles, Weighting,
 };
 
 fuzz_target!(|input: &[u8]| {
     held::hold(input);
+    match input.split_first() {
+        Some((mode, rest)) if mode & 1 == 0 => second_life(rest),
+        Some((_, rest)) => part1(rest),
+        None => {}
+    }
+});
+
+fn second_life(input: &[u8]) {
     let [w, h, c, f, g, samples @ ..] = input else {
         return;
     };
@@ -96,4 +111,172 @@ fuzz_target!(|input: &[u8]| {
             }
         }
     }
-});
+}
+
+fn part1(input: &[u8]) {
+    let [w, h, c, lv, cb, st, pr, mk, ly, q, t, fl, samples @ ..] = input else {
+        return;
+    };
+    if samples.is_empty() {
+        return;
+    }
+    // The image: 1 to 48 by 1 to 48 on the grid from up to (7, 7), 1 to
+    // 4 components of one precision and sign.
+    let (w, h) = (u32::from(w % 48) + 1, u32::from(h % 48) + 1);
+    let (x0, y0) = (u32::from(fl >> 2 & 7), u32::from(fl >> 5));
+    let n = usize::from(c & 3) + 1;
+    let precision = [1u8, 4, 8, 12, 16, 20, 27, 31][usize::from(c >> 2 & 7)];
+    let signed = c & 32 != 0;
+    let reversible = fl & 1 != 0;
+    let lo = if signed {
+        -(1i64 << (precision - 1))
+    } else {
+        0
+    };
+    let planes: Vec<Vec<i64>> = (0..n)
+        .map(|k| {
+            samples
+                .iter()
+                .cycle()
+                .skip(k * 7)
+                .take((w * h) as usize)
+                .enumerate()
+                .map(|(i, &b)| {
+                    let v = (i64::from(b) << 8 | (i as i64 * 31 + k as i64) & 255)
+                        & ((1i64 << precision) - 1);
+                    lo + v
+                })
+                .collect()
+        })
+        .collect();
+    let refs: Vec<ComponentRef<'_>> = planes
+        .iter()
+        .map(|p| {
+            ComponentRef::new(ComponentSamples::I64(p), w, h, w as usize)
+                .precision(precision, signed)
+        })
+        .collect();
+    let image = Components::new(w, h, &refs).offset(x0, y0);
+
+    // The parameters.
+    let (bw, bh) = (2 + u32::from(cb & 7) % 5, 2 + u32::from(cb >> 3 & 7) % 5);
+    let style = BlockStyle::from_bits(st & 63).expect("six flags");
+    let progression = [
+        Progression::Lrcp,
+        Progression::Rlcp,
+        Progression::Rpcl,
+        Progression::Pcrl,
+        Progression::Cprl,
+    ][usize::from(pr & 7) % 5];
+    let tile_parts = [
+        TileParts::One,
+        TileParts::Resolutions,
+        TileParts::Layers,
+        TileParts::Components,
+    ][usize::from(pr >> 3 & 3)];
+    let mut markers = Markers::NONE;
+    for (bit, m) in [
+        (1, Markers::SOP),
+        (2, Markers::EPH),
+        (4, Markers::TLM),
+        (8, Markers::PLT),
+        (16, Markers::PLM),
+    ] {
+        if mk & bit != 0 {
+            markers |= m;
+        }
+    }
+    markers |= [Markers::NONE, Markers::PPM, Markers::PPT, Markers::NONE][usize::from(mk >> 5 & 3)];
+    // One to four layers: byte targets, a PSNR, then every pass where
+    // lossless or asked.
+    let mut layers: Vec<Layer> = (0..u64::from(ly & 3))
+        .map(|k| Layer::Bytes(200 + k * 400 + u64::from(ly >> 2) * 50))
+        .collect();
+    if ly & 64 != 0 {
+        layers.push(Layer::Psnr(30.0 + f64::from(ly >> 2 & 15)));
+    }
+    if reversible || ly & 128 != 0 || layers.is_empty() {
+        layers.push(Layer::All);
+    }
+    let lossless = reversible && layers.last() == Some(&Layer::All);
+    let mut params = EncodeParams::new()
+        .reversible(reversible)
+        .levels(lv % 8)
+        .code_blocks(1 << bw, 1 << bh)
+        .block_style(style)
+        .progression(progression)
+        .tile_parts(tile_parts)
+        .markers(markers)
+        .layers(&layers)
+        .quantisation(
+            Quantisation::new()
+                .guard_bits(q & 7)
+                .style(if q & 8 != 0 {
+                    QuantisationStyle::Derived
+                } else {
+                    QuantisationStyle::Expounded
+                })
+                .step([1.0 / 256.0, 1.0 / 64.0, 1.0 / 4096.0, 1.0 / 16.0][usize::from(q >> 4 & 3)]),
+        );
+    if lv & 8 != 0 {
+        params = params.precincts(&[(u8::from(lv >> 4 & 1), 1), (3, 4)]);
+    }
+    if t & 1 != 0 {
+        let (tw, th) = (u32::from(t >> 1 & 7) * 8 + 8, u32::from(t >> 4 & 7) * 8 + 8);
+        params = params.tiles(Tiles::new(tw, th).offset(x0.min(u32::from(t >> 7)), y0.min(1)));
+    }
+    if fl & 2 != 0 {
+        let rect = (x0 + u32::from(q >> 6) * 3, y0, w / 2 + 1, h / 3 + 1);
+        params = params.roi(Roi::new().rect(rect.0, rect.1, rect.2, rect.3));
+    }
+    if q & 64 != 0 && q & 128 != 0 {
+        params = params.profile(if lv & 128 != 0 {
+            Profile::One
+        } else {
+            Profile::Zero
+        });
+    }
+    let jp2 = st & 64 != 0;
+    if jp2 {
+        params = params.jp2(Jp2::new());
+    }
+    let mut encoder = Encoder::new(params);
+    let bytes = match encoder.encode_components(&image) {
+        Ok(bytes) => bytes,
+        // A combination of parameters the encoder refuses as such.
+        Err(Error::InvalidParameter(_)) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let report = encoder.report().clone();
+    let codestream = *report.ends.last().unwrap() as usize;
+    assert!(codestream <= bytes.len());
+    assert_eq!(codestream == bytes.len(), !jp2);
+    let cs = Codestream::parse(&bytes, Mode::Strict).expect("parses strictly");
+    assert_eq!(cs.jp2_header().is_some(), jp2);
+    assert_eq!(usize::from(cs.info().layers), layers.len());
+    let mut decoder = Decoder::new();
+    for reduce in 0..=cs.min_levels() {
+        // A reduction that leaves a component no sample is not asked for.
+        let holds = |lo: u32, n: u32| (lo + n).div_ceil(1 << reduce) > lo.div_ceil(1 << reduce);
+        if !holds(x0, w) || !holds(y0, h) {
+            break;
+        }
+        for l in 1..=cs.info().layers {
+            let req = DecodeRequest::new().reduce(reduce).layers(l);
+            decoder
+                .decode_planes(&cs, &bytes, &req)
+                .expect("decodes strictly");
+        }
+    }
+    if lossless {
+        let decoded = decoder
+            .decode_planes(&cs, &bytes, &DecodeRequest::new())
+            .expect("decodes to planes");
+        for (k, (plane, want)) in decoded.planes().iter().zip(&planes).enumerate() {
+            for (i, &v) in want.iter().enumerate() {
+                let i = i as u32;
+                assert_eq!(plane.get(i % w, i / w), v, "component {k} sample {i}");
+            }
+        }
+    }
+}

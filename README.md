@@ -1,9 +1,9 @@
 # pnj2k
 
 pnj2k is a JPEG 2000 codec written in Rust, with a C API and a command-line
-tool. It decodes JPEG 2000 Part 1 (ISO/IEC 15444-1, [ITU-T T.800])
-codestreams and JP2 files, and encodes images in the profile Second Life
-viewers upload textures in.
+tool. It decodes and encodes JPEG 2000 Part 1 (ISO/IEC 15444-1,
+[ITU-T T.800]) codestreams and JP2 files. The profile Second Life viewers
+upload textures in is a preset of the encoder.
 
 It is built for images like Second Life's textures: one tile, 8 bits per
 sample, a few components, often decoded at reduced resolution from a
@@ -11,7 +11,7 @@ prefix of the file. Those take code paths written for them. Every other
 Part 1 image decodes through the general paths.
 
 **Status:** 0.1.0 is a beta. The Rust API may still change in 0.2; the C
-API is versioned by its ABI number (now 2). pnj2k is not published on
+API is versioned by its ABI number (now 3). pnj2k is not published on
 crates.io yet, and the project has no public repository URL yet.
 
 ## Quick start
@@ -26,10 +26,11 @@ or later):
 pnj2k = { path = "path/to/pnj2k/crates/pnj2k" }
 ```
 
-Decode a texture at half size, and encode RGBA pixels:
+Decode a texture at half size, and encode RGBA pixels, losslessly in two
+quality layers and in Second Life's upload profile:
 
 ```rust
-use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
+use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Layer, Mode};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data = std::fs::read("texture.j2c")?;
@@ -43,8 +44,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = (64, 64);
     let rgba = vec![200u8; width * height * 4];
     let source = ImageRef::new(&rgba, width as u32, height as u32, width * 4, 4);
+    let lossless = EncodeParams::new()
+        .reversible(true)
+        .layers(&[Layer::Bytes(4000), Layer::All]);
+    std::fs::write("lossless.j2c", Encoder::new(lossless).encode(&source)?)?;
     let bytes = Encoder::new(EncodeParams::second_life()).encode(&source)?;
-    std::fs::write("encoded.j2c", bytes)?;
+    std::fs::write("upload.j2c", bytes)?;
     Ok(())
 }
 ```
@@ -107,8 +112,9 @@ threads, allocators, warnings, cancellation and the encoder.
     cargo install --path crates/pnj2k-cli
 
 installs `pnj2k`, which describes JPEG 2000 files (`pnj2k info`), decodes
-them to PNG or Netpbm images (`pnj2k decode`), and encodes PNG or Netpbm
-images as codestreams in Second Life's upload profile (`pnj2k encode`).
+them to PNG or Netpbm images (`pnj2k decode`), and encodes PNG, Netpbm or
+PGX images as codestreams or JP2 files (`pnj2k encode`, with
+`--second-life` for the upload profile).
 [crates/pnj2k-cli/README.md](crates/pnj2k-cli/README.md) documents each
 command, its options, exit codes and JSON output.
 
@@ -129,11 +135,18 @@ command, its options, exit codes and JSON output.
   each workaround as a warning. Strict mode fails at the first departure
   from the standard instead. [docs/behaviour.md](docs/behaviour.md) is the
   contract.
-- **Encodes Second Life textures**: one tile, five decomposition levels,
-  quality layers whose sizes are 600 and 2000 bytes, then four times
-  larger up to an eighth of the raw image, each landing on its byte target
-  with every header counted; lossy or lossless, for colour, data or normal
-  maps.
+- **Encodes all of Part 1's parameters**: images of 1 to 38 bits per
+  sample, subsampled and anywhere on the reference grid; tiles and
+  tile-parts, any decomposition levels, code-block sizes and styles,
+  precincts, every progression and progression changes, expounded or
+  derived quantisation, per component; quality layers by bytes, slope,
+  PSNR or every pass, byte targets met with every header counted; every
+  optional marker segment, Profiles 0 and 1, regions of interest, and JP2
+  files.
+- **Encodes Second Life textures** through a preset: one tile, five
+  decomposition levels, quality layers whose sizes are 600 and 2000 bytes,
+  then four times larger up to an eighth of the raw image; lossy or
+  lossless, for colour, data or normal maps.
 - **Uses the CPU's vector instructions**, chosen at run time through
   [`fearless_simd`]: SSE2 to AVX-512 on x86-64, NEON on AArch64, simd128 on
   WebAssembly, with a scalar form elsewhere, every one giving the same
@@ -180,7 +193,13 @@ Life textures drawn from one viewer's cache:
   needing more than Part 1's 37 magnitude bit-planes, a region of interest
   shifting a code-block past the 62 bit-planes pnj2k decodes, and a layer
   of every pass that would leave a code-block passes short, a packet
-  adding at most 164 (T.800 Table B.4), are refused with an error.
+  adding at most 164 (T.800 Table B.4), are refused with an error. The encoder
+  chooses its parameters per image and per component, which the main
+  header carries for every tile, so its tile-part headers hold no COD,
+  COC, QCD, QCC, RGN or POC of their own; and it declares Profile 0 or
+  Profile 1 at most, the profiles past them (Rsiz's cinema, broadcast and
+  IMF values) being for sequences of frames, whose limits one image does
+  not carry.
 - The C API's structs have 64-bit layouts, and the C library builds only
   for 64-bit targets.
 

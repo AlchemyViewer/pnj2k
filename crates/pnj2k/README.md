@@ -1,8 +1,8 @@
 # pnj2k
 
-A JPEG 2000 codec in Rust: a decoder for Part 1 (ISO/IEC 15444-1,
-[ITU-T T.800]) codestreams and JP2 files, and an encoder for Second Life's
-texture upload profile.
+A JPEG 2000 codec in Rust: a decoder and an encoder for Part 1 (ISO/IEC
+15444-1, [ITU-T T.800]) codestreams and JP2 files, with Second Life's
+texture upload profile a preset of the encoder.
 
 **Status:** 0.1.0 is a beta. The API may still change in 0.2. Known limits
 are listed [below](#known-limits).
@@ -133,11 +133,56 @@ the decode fails with `Error::OutOfMemory` rather than aborting.
 
 ## Encoding
 
-An `Encoder` writes Second Life's upload profile
-(`EncodeParams::second_life`), which every Second Life viewer decodes: one
-tile, LRCP progression, 64x64 code-blocks, five decomposition levels at
-every size, and quality layers whose cumulative sizes are 600 and 2000
-bytes, then four times larger up to an eighth of the raw image:
+An `Encoder` writes a codestream, or a JP2 file (`EncodeParams::jp2`), from
+interleaved 8-bit pixels (`Encoder::encode`) or from planar components of
+1 to 38 bits (`Encoder::encode_components`). `EncodeParams::new` starts
+from Part 1's usual parameters: one tile, five decomposition levels of the
+9/7 wavelet (the 5/3 where reversible), 64x64 code-blocks, the colour
+transform where the first three components allow it, LRCP progression,
+and one quality layer of every pass. Every parameter Part 1 lets an
+encoder choose is set on top of it: tiles and tile-parts, levels,
+code-blocks and their style, precincts, the progression and its changes,
+quantisation, each per component (`ComponentParams`); quality layers by
+bytes, slope, PSNR or every pass (`Layer`); the optional marker segments
+(`Markers`); Profile 0 or 1 (`Profile`); a region of interest (`Roi`); and
+the JP2 file's header (`Jp2`):
+
+```rust
+use pnj2k::{Codestream, EncodeParams, Encoder, ImageRef, Jp2, Layer, Markers, Mode, Progression, Tiles};
+
+fn main() -> Result<(), pnj2k::Error> {
+    let rgb: Vec<u8> = (0..96 * 64)
+        .flat_map(|i| [(i % 96) as u8, (i / 96) as u8, 40])
+        .collect();
+    let image = ImageRef::new(&rgb, 96, 64, 96 * 3, 3);
+    let params = EncodeParams::new()
+        .reversible(true)
+        .tiles(Tiles::new(64, 64))
+        .progression(Progression::Rpcl)
+        .layers(&[Layer::Bytes(3000), Layer::All])
+        .markers(Markers::SOP | Markers::EPH)
+        .jp2(Jp2::new());
+    let bytes = Encoder::new(params).encode(&image)?;
+
+    let cs = Codestream::parse(&bytes, Mode::Strict)?;
+    assert_eq!((cs.info().tiles, cs.info().layers), (2, 2));
+    assert!(cs.jp2_header().is_some());
+    Ok(())
+}
+```
+
+Each quality layer ends at or below its byte target with every header
+counted. Parameters outside Part 1's limits, or that break a declared
+profile, are refused with `Error::InvalidParameter`, its message naming
+the parameter and the limit.
+
+### Second Life's upload profile
+
+`EncodeParams::second_life` is a preset of the same parameters, the
+profile every Second Life viewer decodes: one tile, LRCP progression,
+64x64 code-blocks, five decomposition levels at every size, and quality
+layers whose cumulative sizes are 600 and 2000 bytes, then four times
+larger up to an eighth of the raw image:
 
 ```rust
 fn main() -> Result<(), pnj2k::Error> {
@@ -240,18 +285,23 @@ Without them, a decode gives the channels as the file holds them.
   other enumerated spaces, such as JPX's, and other ICC profiles are
   refused with `Error::Unsupported`. Upsampling replicates samples and
   ignores component registration (CRG) offsets.
-- The encoder writes a raw codestream (no JP2 file) from interleaved
-  8-bit pixels of 1 to 16 channels and up to 32,768 samples per side, or
-  from planar components (`Encoder::encode_components`) of 1 to 38 bits,
-  signed or not, subsampled, anywhere on the reference grid: tile grids,
-  tile-parts, any decomposition levels, any code-block size and coding
-  style, precincts, progression and progression changes, expounded or
-  derived quantisation, per component, layers by bytes, slope, PSNR or
-  every pass, with TLM, PLT and component registration. A lossless encode whose coefficients need more magnitude
-  bit-planes than Part 1 describes (37), which only components of more
-  than 33 bits can, is refused with `Error::InvalidParameter`. SOP, EPH,
-  PLM, PPM and PPT, declared profiles and regions of interest are refused
-  with `Error::InvalidParameter` until they are written.
+- The encoder takes interleaved 8-bit pixels of 1 to 16 channels and up
+  to 32,768 samples per side, or planar components of 1 to 38 bits. Its
+  JP2 files hold every header box T.800 Annex I defines and no XML, UUID
+  or intellectual property box. These are refused with
+  `Error::InvalidParameter`: a lossless encode whose coefficients need
+  more magnitude bit-planes than Part 1 describes (37), which only
+  components of more than 33 bits can; a region of interest shifting a
+  code-block past the 62 bit-planes pnj2k decodes; and a layer of every
+  pass after which a code-block would still lack passes, a packet adding
+  at most 164 to a code-block (T.800 Table B.4), as only a large shift
+  makes it. The encoder
+  chooses its parameters per image and per component, which the main
+  header carries for every tile, so its tile-part headers hold no COD,
+  COC, QCD, QCC, RGN or POC of their own; and it declares Profile 0 or
+  Profile 1 at most, the profiles past them (Rsiz's cinema, broadcast and
+  IMF values) being for sequences of frames, whose limits one image does
+  not carry.
 - A comment can hold only what Latin-9 can encode; other text is refused
   with `Error::InvalidRequest`.
 - A parse or decode keeps the first 256 distinct warnings and drops the
