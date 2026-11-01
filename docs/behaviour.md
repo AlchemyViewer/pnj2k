@@ -64,6 +64,16 @@ coding parameters for more tile-components than the data has bytes (at
 least 65,536) fails with `Error::LimitExceeded` before holding them, which
 no conforming codestream does.
 
+An image wider, taller or of more samples than `max_width`, `max_height`
+or `max_area` allow is refused as SIZ is read, before the parse allocates
+anything: to take one, raise those three (and `max_tiles` where it has
+more tiles). A decode of it at a reduced resolution
+(`DecodeRequest::reduce`) or of a region (`DecodeRequest::region`) then
+holds samples for what it gives, and the transform's few lines across it,
+not for the whole image; each tile it reads is still laid out whole,
+within `max_code_blocks` and `max_layout_bytes`, and a tile too deep for
+the line-based transform is decoded whole.
+
 A decode reserves its output and working planes before it fills them.
 Where the system refuses that memory, the decode fails with
 `Error::OutOfMemory` rather than aborting.
@@ -149,6 +159,13 @@ resource limits and decode what came before (A.1.3 to A.1.5). Where a
 codestream asks for more than the decoder holds, it decodes what those
 bounds allow:
 
+- **Image size** (A.1.2). A decoder decodes an image larger than its
+  class, at the largest resolution the class holds: 16,384 samples a side
+  in the highest. The default `max_width` and `max_height`, 65,535, pass
+  that, and an image past them is refused as SIZ is read
+  (`Error::LimitExceeded`). With the limits raised, a decode that discards
+  levels (`DecodeRequest::reduce`) gives the image at the resolution a
+  class asks for, and its memory follows that resolution (above).
 - **Deep code-blocks** (A.1.6). A code-block of more than 62 bit-planes,
   which only a large region-of-interest shift can give (Mb is at most 37,
   and the shift at most 255), decodes its 62 most significant planes, in

@@ -17,6 +17,23 @@ use crate::Error;
 /// up to 1 GiB; a caller that knows its images are small sets smaller
 /// limits, so that a hostile header cannot make it allocate much.
 ///
+/// The default sides pass the 16384 of T.803's highest compliance class.
+/// T.803 A.1.2 has a decoder decode an image larger than its class at the
+/// largest resolution the class holds; here an image wider or taller than
+/// [`max_width`](Self::max_width) or [`max_height`](Self::max_height), or
+/// of more than [`max_area`](Self::max_area) samples, is refused with
+/// [`Error::LimitExceeded`] as SIZ is read. A caller that takes larger
+/// images raises those three, and [`max_tiles`](Self::max_tiles) where
+/// they have more tiles, and decodes them at a reduced resolution
+/// ([`DecodeRequest::reduce`](crate::DecodeRequest::reduce)) or a region at
+/// a time ([`DecodeRequest::region`](crate::DecodeRequest::region)). Such a
+/// decode holds samples for what it gives, and the transform's few lines
+/// across it, within [`max_decoded_bytes`](Self::max_decoded_bytes), not
+/// for the whole image, though each tile it reads is laid out whole,
+/// within [`max_code_blocks`](Self::max_code_blocks) and
+/// [`max_layout_bytes`](Self::max_layout_bytes), and a tile too deep for
+/// the line-based transform is decoded whole.
+///
 /// ```
 /// let limits = pnj2k::Limits::default()
 ///     .max_width(4096)
@@ -28,12 +45,13 @@ use crate::Error;
 #[non_exhaustive]
 pub struct Limits {
     /// The widest image, in samples on the reference grid: SIZ's Xsiz less
-    /// XOsiz.
+    /// XOsiz. A wider image is refused as SIZ is read.
     pub max_width: u32,
     /// The tallest image, in samples on the reference grid: Ysiz less
-    /// YOsiz.
+    /// YOsiz. A taller image is refused as SIZ is read.
     pub max_height: u32,
-    /// The most samples on the reference grid, width times height.
+    /// The most samples on the reference grid, width times height. An
+    /// image of more is refused as SIZ is read.
     pub max_area: u64,
     /// The most components (Csiz).
     pub max_components: u16,
