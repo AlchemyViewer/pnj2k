@@ -86,6 +86,8 @@ pub(crate) struct Tile {
     pub(crate) parts: Vec<u32>,
     /// PPT marker segments' packet headers, ordered by their index.
     pub(crate) ppt: Vec<(u8, Range<usize>)>,
+    /// How many of its tile-parts the codestream has held so far.
+    pub(crate) parts_met: u32,
     /// Its coding parameters, where its tile-part headers change any.
     pub(crate) own: Option<TileParams>,
 }
@@ -485,7 +487,13 @@ impl<'a> Parser<'a> {
             }
         }
         let (body, next) = self.main_segment(pos)?;
-        let siz = segments::parse_siz(body, pos, &self.limits)?;
+        let (siz, extra) = segments::parse_siz(body, pos, &self.limits)?;
+        if extra {
+            self.w.push(Warning::BadSegmentLength {
+                code: SIZ,
+                offset: pos,
+            })?;
+        }
         pos = next;
         let n = siz.components.len();
         let mut main = CodingParams::default();
@@ -542,6 +550,7 @@ impl<'a> Parser<'a> {
         tiles.resize_with(siz.tiles() as usize, || None);
         let mut tile_parts = Vec::new();
         let mut eoc = false;
+        let mut any_sot = false;
         while pos + 2 <= end {
             match self.code(pos) {
                 Some(EOC) => {
@@ -552,6 +561,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 Some(SOT) => {
+                    any_sot = true;
                     pos = self.tile_part(pos, &siz, &mut tiles, &mut tile_parts)?;
                 }
                 _ => {
@@ -567,6 +577,8 @@ impl<'a> Parser<'a> {
         }
         if !eoc {
             self.w.push(Warning::Truncated)?;
+        } else if !any_sot {
+            self.w.push(Warning::NoTileParts)?;
         }
 
         if !self.ppm.is_empty() {
@@ -697,21 +709,7 @@ impl<'a> Parser<'a> {
         main: &mut CodingParams,
     ) -> Result<(), Error> {
         match code {
-            COD => main.cod = Some(segments::parse_cod(body, pos)?),
-            COC => {
-                let (c, s) = segments::parse_coc(body, pos, n)?;
-                set_component(&mut main.coc, n, c, s);
-            }
-            QCD => main.qcd = Some(segments::parse_qcd(body, pos)?),
-            QCC => {
-                let (c, q) = segments::parse_qcc(body, pos, n)?;
-                set_component(&mut main.qcc, n, c, q);
-            }
-            RGN => {
-                let (c, s) = segments::parse_rgn(body, pos, n)?;
-                set_component(&mut main.rgn, n, c, s);
-            }
-            POC => main.poc.extend(segments::parse_poc(body, pos, n)?),
+            COD | COC | QCD | QCC | RGN | POC => self.coding_segment(code, body, pos, n, main)?,
             PPM => {
                 let (&z, _) = body.split_first().ok_or(Error::Invalid {
                     what: "PPM length",
@@ -721,6 +719,63 @@ impl<'a> Parser<'a> {
             }
             COM => self.comment(body),
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Reads a COD, COC, QCD, QCC, RGN or POC marker segment into `p`.
+    fn coding_segment(
+        &mut self,
+        code: u16,
+        body: &[u8],
+        pos: usize,
+        n: usize,
+        p: &mut CodingParams,
+    ) -> Result<(), Error> {
+        let twice = match code {
+            COD => p.cod.is_some(),
+            QCD => p.qcd.is_some(),
+            _ => false,
+        };
+        let extra = match code {
+            COD => {
+                let (cod, extra) = segments::parse_cod(body, pos)?;
+                p.cod = Some(cod);
+                extra
+            }
+            COC => {
+                let (c, s, extra) = segments::parse_coc(body, pos, n)?;
+                set_component(&mut p.coc, n, c, s);
+                extra
+            }
+            QCD => {
+                let (q, extra) = segments::parse_qcd(body, pos)?;
+                p.qcd = Some(q);
+                extra
+            }
+            QCC => {
+                let (c, q, extra) = segments::parse_qcc(body, pos, n)?;
+                set_component(&mut p.qcc, n, c, q);
+                extra
+            }
+            RGN => {
+                let (c, s, extra) = segments::parse_rgn(body, pos, n)?;
+                set_component(&mut p.rgn, n, c, s);
+                extra
+            }
+            _ => {
+                let (pocs, extra) = segments::parse_poc(body, pos, n)?;
+                p.poc.extend(pocs);
+                extra
+            }
+        };
+        if twice {
+            self.w
+                .push(Warning::DuplicateSegment { code, offset: pos })?;
+        }
+        if extra {
+            self.w
+                .push(Warning::BadSegmentLength { code, offset: pos })?;
         }
         Ok(())
     }
@@ -777,6 +832,14 @@ impl<'a> Parser<'a> {
             None
         };
         let tile = taken.get_or_insert_with(Box::default);
+        if known {
+            // A tile's tile-parts are indexed in the order they come.
+            let index = u32::from(data[sot + 10]);
+            if index != tile.parts_met {
+                self.w.push(Warning::TilePartOrder { offset: sot })?;
+            }
+            tile.parts_met = tile.parts_met.saturating_add(1);
+        }
         let mut sod = None;
         // The marker segment that ends where `pos` is, where one does.
         let mut last = None;
@@ -917,27 +980,14 @@ impl<'a> Parser<'a> {
         tile: &mut Tile,
         first: bool,
     ) -> Result<(), Error> {
-        let p = &mut tile.params;
         match code {
             COD | COC | QCD | QCC | RGN if !first => {
                 self.w
                     .push(Warning::MisplacedMarker { code, offset: pos })?;
             }
-            COD => p.cod = Some(segments::parse_cod(body, pos)?),
-            COC => {
-                let (c, s) = segments::parse_coc(body, pos, n)?;
-                set_component(&mut p.coc, n, c, s);
+            COD | COC | QCD | QCC | RGN | POC => {
+                self.coding_segment(code, body, pos, n, &mut tile.params)?;
             }
-            QCD => p.qcd = Some(segments::parse_qcd(body, pos)?),
-            QCC => {
-                let (c, q) = segments::parse_qcc(body, pos, n)?;
-                set_component(&mut p.qcc, n, c, q);
-            }
-            RGN => {
-                let (c, s) = segments::parse_rgn(body, pos, n)?;
-                set_component(&mut p.rgn, n, c, s);
-            }
-            POC => p.poc.extend(segments::parse_poc(body, pos, n)?),
             PPT => {
                 let (&z, _) = body.split_first().ok_or(Error::Invalid {
                     what: "PPT length",

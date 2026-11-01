@@ -137,7 +137,7 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
         }
         let body = segment(data, pos, code)?;
         if code == COD {
-            let cod = super::segments::parse_cod(body, pos)?;
+            let (cod, _) = super::segments::parse_cod(body, pos)?;
             return Ok(Info {
                 width: x1 - x0,
                 height: y1 - y0,

@@ -117,6 +117,9 @@ pub enum Warning {
     ///   next marker valid there is searched for from them.
     /// - An SOT marker segment's length is not 10. Its tile-part is skipped
     ///   to the next SOT or EOC marker found by searching forward.
+    /// - It counts bytes past the segment's last field: SIZ's length is more
+    ///   than 38 + 3 * Csiz, or a COD, COC, QCD, QCC, RGN or POC segment
+    ///   holds bytes after its last field. They are ignored.
     BadSegmentLength {
         /// The marker code.
         code: u16,
@@ -138,6 +141,26 @@ pub enum Warning {
         /// The marker code.
         code: u16,
         /// Where the marker starts.
+        offset: usize,
+    },
+    /// A header holds a second COD or QCD marker segment, which T.800
+    /// allows once in each header. The later one is used.
+    DuplicateSegment {
+        /// The marker code.
+        code: u16,
+        /// Where the second one starts.
+        offset: usize,
+    },
+    /// The codestream ends with its EOC marker straight after its main
+    /// header, holding no tile-part, though T.800 A.4.2 requires one. Every
+    /// tile is missing.
+    NoTileParts,
+    /// A tile-part's index (TPsot) is not the number of its tile's
+    /// tile-parts before it in the codestream: they are out of order, or one
+    /// is missing or repeated. Its packet data is read in the order the
+    /// codestream holds it.
+    TilePartOrder {
+        /// Where the tile-part's SOT marker starts.
         offset: usize,
     },
     /// A tile-part names a tile the image does not have, and is skipped.
@@ -224,6 +247,14 @@ impl fmt::Display for Warning {
                 f,
                 "the marker 0x{code:04X} at byte {offset} is not allowed there"
             ),
+            Warning::DuplicateSegment { code, offset } => write!(
+                f,
+                "a second marker segment 0x{code:04X} in its header at byte {offset}"
+            ),
+            Warning::NoTileParts => f.write_str("the codestream holds no tile-part"),
+            Warning::TilePartOrder { offset } => {
+                write!(f, "the tile-part at byte {offset} is out of order")
+            }
             Warning::BadTileIndex { offset } => {
                 write!(
                     f,

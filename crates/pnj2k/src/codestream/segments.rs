@@ -112,7 +112,9 @@ impl Rect {
     }
 }
 
-pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<Siz, Error> {
+/// Parses SIZ, and says whether its body holds bytes past its last
+/// component's fields.
+pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<(Siz, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let mut r = Reader::new(body);
     let rsiz = r.u16().ok_or(invalid("SIZ length"))?;
@@ -153,6 +155,7 @@ pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<Siz,
     if r.remaining() < 3 * usize::from(count) {
         return Err(invalid("SIZ length"));
     }
+    let extra = r.remaining() > 3 * usize::from(count);
     let mut components = Vec::with_capacity(count.into());
     for _ in 0..count {
         let (s, dx, dy) = (
@@ -174,7 +177,7 @@ pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<Siz,
             dy,
         });
     }
-    Ok(Siz {
+    let siz = Siz {
         rsiz,
         x1,
         y1,
@@ -187,7 +190,8 @@ pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<Siz,
         tiles_x: tiles_x as u32,
         tiles_y: tiles_y as u32,
         components,
-    })
+    };
+    Ok((siz, extra))
 }
 
 /// The per-component half of COD and COC (SPcod, SPcoc).
@@ -281,7 +285,8 @@ fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<Cod
     })
 }
 
-pub(crate) fn parse_cod(body: &[u8], offset: usize) -> Result<Cod, Error> {
+/// Parses COD, and says whether its body holds bytes past its last field.
+pub(crate) fn parse_cod(body: &[u8], offset: usize) -> Result<(Cod, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let mut r = Reader::new(body);
     let scod = r.u8().ok_or(invalid("COD length"))?;
@@ -306,21 +311,24 @@ pub(crate) fn parse_cod(body: &[u8], offset: usize) -> Result<Cod, Error> {
         _ => return Err(invalid("component transform")),
     };
     let style = parse_spcod(&mut r, scod & 1 != 0, offset)?;
-    Ok(Cod {
+    let cod = Cod {
         sop: scod & 2 != 0,
         eph: scod & 4 != 0,
         progression,
         layers,
         mct,
         style,
-    })
+    };
+    Ok((cod, r.remaining() > 0))
 }
 
+/// Parses COC: its component and coding style, and whether its body holds
+/// bytes past its last field.
 pub(crate) fn parse_coc(
     body: &[u8],
     offset: usize,
     components: usize,
-) -> Result<(u16, CodingStyle), Error> {
+) -> Result<(u16, CodingStyle, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let mut r = Reader::new(body);
     let c = r.component(components).ok_or(invalid("COC length"))?;
@@ -331,7 +339,8 @@ pub(crate) fn parse_coc(
     if scoc & !1 != 0 {
         return Err(Error::Unsupported("coding style options outside Part 1"));
     }
-    Ok((c, parse_spcod(&mut r, scoc & 1 != 0, offset)?))
+    let style = parse_spcod(&mut r, scoc & 1 != 0, offset)?;
+    Ok((c, style, r.remaining() > 0))
 }
 
 /// Quantisation as QCD or QCC gives it.
@@ -359,7 +368,8 @@ impl Quant {
     }
 }
 
-fn parse_sqcd(r: &mut Reader<'_>, offset: usize) -> Result<Quant, Error> {
+/// Parses Sqcd and SPqcd, and says whether bytes follow them.
+fn parse_sqcd(r: &mut Reader<'_>, offset: usize) -> Result<(Quant, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let s = r.u8().ok_or(invalid("quantisation length"))?;
     let style = s & 0x1F;
@@ -367,7 +377,8 @@ fn parse_sqcd(r: &mut Reader<'_>, offset: usize) -> Result<Quant, Error> {
     let mut steps = Vec::new();
     match style {
         0 => {
-            for &b in r.rest().iter().take(97) {
+            let bytes = r.bytes(r.remaining().min(97)).unwrap_or_default();
+            for &b in bytes {
                 steps.push((b >> 3, 0));
             }
         }
@@ -387,33 +398,43 @@ fn parse_sqcd(r: &mut Reader<'_>, offset: usize) -> Result<Quant, Error> {
     if steps.is_empty() {
         return Err(invalid("quantisation length"));
     }
-    Ok(Quant {
+    let quant = Quant {
         style,
         guard_bits,
         steps,
-    })
+    };
+    Ok((quant, r.remaining() > 0))
 }
 
-pub(crate) fn parse_qcd(body: &[u8], offset: usize) -> Result<Quant, Error> {
+/// Parses QCD, and says whether its body holds bytes past its last field.
+pub(crate) fn parse_qcd(body: &[u8], offset: usize) -> Result<(Quant, bool), Error> {
     parse_sqcd(&mut Reader::new(body), offset)
 }
 
+/// Parses QCC: its component and quantisation, and whether its body holds
+/// bytes past its last field.
 pub(crate) fn parse_qcc(
     body: &[u8],
     offset: usize,
     components: usize,
-) -> Result<(u16, Quant), Error> {
+) -> Result<(u16, Quant, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let mut r = Reader::new(body);
     let c = r.component(components).ok_or(invalid("QCC length"))?;
     if usize::from(c) >= components {
         return Err(invalid("QCC component index"));
     }
-    Ok((c, parse_sqcd(&mut r, offset)?))
+    let (quant, extra) = parse_sqcd(&mut r, offset)?;
+    Ok((c, quant, extra))
 }
 
-/// The RGN marker segment: a component and its region-of-interest shift.
-pub(crate) fn parse_rgn(body: &[u8], offset: usize, components: usize) -> Result<(u16, u8), Error> {
+/// The RGN marker segment: a component and its region-of-interest shift,
+/// and whether its body holds bytes past its last field.
+pub(crate) fn parse_rgn(
+    body: &[u8],
+    offset: usize,
+    components: usize,
+) -> Result<(u16, u8, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let mut r = Reader::new(body);
     let c = r.component(components).ok_or(invalid("RGN length"))?;
@@ -427,7 +448,7 @@ pub(crate) fn parse_rgn(body: &[u8], offset: usize, components: usize) -> Result
         ));
     }
     let shift = r.u8().ok_or(invalid("RGN length"))?;
-    Ok((c, shift))
+    Ok((c, shift, r.remaining() > 0))
 }
 
 /// One progression of a POC marker segment.
@@ -441,7 +462,13 @@ pub(crate) struct Poc {
     pub(crate) progression: Progression,
 }
 
-pub(crate) fn parse_poc(body: &[u8], offset: usize, components: usize) -> Result<Vec<Poc>, Error> {
+/// Parses POC's progressions, and says whether its body holds bytes past
+/// the last.
+pub(crate) fn parse_poc(
+    body: &[u8],
+    offset: usize,
+    components: usize,
+) -> Result<(Vec<Poc>, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let wide = components >= 257;
     let size = if wide { 9 } else { 7 };
@@ -470,7 +497,7 @@ pub(crate) fn parse_poc(body: &[u8], offset: usize, components: usize) -> Result
             progression,
         });
     }
-    Ok(pocs)
+    Ok((pocs, r.remaining() > 0))
 }
 
 #[cfg(test)]
@@ -492,7 +519,8 @@ mod tests {
     #[test]
     fn siz_reads_the_image_and_its_components() {
         let body = siz_body(640, 480, &[(7, 1, 1), (0x8B, 2, 2)]);
-        let siz = parse_siz(&body, 0, &Limits::default()).unwrap();
+        let (siz, extra) = parse_siz(&body, 0, &Limits::default()).unwrap();
+        assert!(!extra);
         assert_eq!((siz.x1, siz.y1, siz.tiles()), (640, 480, 1));
         assert_eq!(
             siz.components[1],
@@ -530,7 +558,8 @@ mod tests {
 
     #[test]
     fn tile_rects_clip_to_the_image() {
-        let mut siz = parse_siz(&siz_body(100, 50, &[(7, 1, 1)]), 0, &Limits::default()).unwrap();
+        let (mut siz, _) =
+            parse_siz(&siz_body(100, 50, &[(7, 1, 1)]), 0, &Limits::default()).unwrap();
         siz.tw = 64;
         siz.th = 32;
         siz.tiles_x = 2;
@@ -543,7 +572,8 @@ mod tests {
     fn cod_reads_coding_parameters() {
         // SOP, EPH and precincts; RPCL; 3 layers; MCT; 2 levels, 32x16 blocks.
         let body = [7, 2, 0, 3, 1, 2, 3, 2, 0x09, 1, 0x55, 0x66, 0x77];
-        let cod = parse_cod(&body, 0).unwrap();
+        let (cod, extra) = parse_cod(&body, 0).unwrap();
+        assert!(!extra);
         assert!(cod.sop && cod.eph && cod.mct);
         assert_eq!(cod.progression, Progression::Rpcl);
         assert_eq!(cod.layers, 3);
@@ -571,16 +601,16 @@ mod tests {
         let body = [1, 0, 0, 1, 0, 1, 4, 4, 0, 0, 0x00, 0x10];
         assert!(parse_cod(&body, 0).is_err());
         let body = [1, 0, 0, 1, 0, 1, 4, 4, 0, 0, 0x00, 0x11];
-        assert_eq!(parse_cod(&body, 0).unwrap().style.precinct(0), (0, 0));
+        assert_eq!(parse_cod(&body, 0).unwrap().0.style.precinct(0), (0, 0));
     }
 
     #[test]
     fn derived_quantisation_steps_follow_the_level() {
-        let q = parse_qcd(&[0x41, 0x48, 0x10], 0).unwrap();
+        let (q, _) = parse_qcd(&[0x41, 0x48, 0x10], 0).unwrap();
         assert_eq!((q.style, q.guard_bits), (1, 2));
         assert_eq!(q.step(0, 5, 5), Some((9, 0x010)));
         assert_eq!(q.step(13, 1, 5), Some((5, 0x010)));
-        let none = parse_qcd(&[0x20, 9 << 3, 10 << 3], 0).unwrap();
+        let (none, _) = parse_qcd(&[0x20, 9 << 3, 10 << 3], 0).unwrap();
         assert_eq!(none.step(1, 1, 1), Some((10, 0)));
         assert_eq!(none.step(2, 1, 1), None);
     }
@@ -588,11 +618,11 @@ mod tests {
     #[test]
     fn poc_widens_its_component_fields_past_256_components() {
         let body = [0, 1, 0, 2, 3, 0, 4];
-        let pocs = parse_poc(&body, 0, 3).unwrap();
+        let (pocs, _) = parse_poc(&body, 0, 3).unwrap();
         assert_eq!(pocs[0].comp_end, 256);
         assert_eq!(pocs[0].progression, Progression::Cprl);
         let wide = [0, 0, 1, 0, 2, 3, 1, 0, 1];
-        let pocs = parse_poc(&wide, 0, 300).unwrap();
+        let (pocs, _) = parse_poc(&wide, 0, 300).unwrap();
         assert_eq!((pocs[0].comp_start, pocs[0].comp_end), (1, 256));
     }
 }
