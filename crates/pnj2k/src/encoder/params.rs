@@ -121,18 +121,21 @@ impl EncodeParams {
     /// Lossless: the 5/3 wavelet and, for colour, the RCT (normal maps: the
     /// smaller of the RCT on and off), with an unbounded last layer that
     /// holds every pass; the quality cap does not apply.
+    #[must_use]
     pub fn reversible(mut self, reversible: bool) -> Self {
         self.reversible = reversible;
         self
     }
 
     /// What the texture holds.
+    #[must_use]
     pub fn content(mut self, content: Content) -> Self {
         self.content = content;
         self
     }
 
     /// How errors are weighted.
+    #[must_use]
     pub fn weighting(mut self, weighting: Weighting) -> Self {
         self.weighting = weighting;
         self
@@ -141,6 +144,7 @@ impl EncodeParams {
     /// A comment (COM) marker segment holding `text`, registered as and
     /// written in ISO/IEC 8859-15 (Latin-9). An encode refuses text with a
     /// character Latin-9 does not have, or of more than 65,531 bytes in it.
+    #[must_use]
     pub fn comment(mut self, text: &str) -> Self {
         self.comment = Some(
             text.chars()
@@ -153,12 +157,14 @@ impl EncodeParams {
     /// A comment (COM) marker segment holding `text`, registered as text
     /// (ISO/IEC 8859-15), in whatever bytes the caller has it. An encode
     /// refuses more than 65,531 bytes.
+    #[must_use]
     pub fn comment_bytes(mut self, text: &[u8]) -> Self {
         self.comment = Some(Ok(text.to_vec()));
         self
     }
 
     /// Whether the image's rows run bottom to top, as OpenGL's do.
+    #[must_use]
     pub fn flip_rows(mut self, flip: bool) -> Self {
         self.flip_rows = flip;
         self
@@ -167,6 +173,7 @@ impl EncodeParams {
     /// Whether the tile-part header carries every packet's length (PLT),
     /// which decoders that read it use to find any layer's bytes exactly
     /// and others skip.
+    #[must_use]
     pub fn packet_lengths(mut self, plt: bool) -> Self {
         self.plt = plt;
         self
@@ -180,6 +187,7 @@ impl EncodeParams {
     /// lossless, which codes flat colour in fewer bytes. Off by default: it
     /// changes pixels an opaque or masked use of the texture shows, which
     /// only the uploader knows to be unused.
+    #[must_use]
     pub fn fill_transparent(mut self, fill: bool) -> Self {
         self.fill_transparent = fill;
         self
@@ -188,6 +196,7 @@ impl EncodeParams {
     /// Resize the image to `width` by `height` before coding: colour
     /// averaged in linear light, normal maps renormalised, data averaged as
     /// it is.
+    #[must_use]
     pub fn resize(mut self, width: u32, height: u32) -> Self {
         self.size = Some((width, height));
         self
@@ -196,6 +205,7 @@ impl EncodeParams {
     /// The last lossy layer's size as a fraction of the raw image's bytes,
     /// at least 600 bytes: an eighth for Second Life. It must be finite and
     /// positive.
+    #[must_use]
     pub fn rate(mut self, rate: f64) -> Self {
         self.rate = rate;
         self
@@ -209,6 +219,7 @@ impl EncodeParams {
     /// [`Weighting`]. The default sits where differences stop being
     /// visible. It must be finite and not negative, and is ignored when
     /// lossless.
+    #[must_use]
     pub fn quality_cap(mut self, mse: Option<f64>) -> Self {
         self.quality_cap = mse;
         self
@@ -258,6 +269,7 @@ impl EncodeParams {
     /// `unstable-measure` feature.
     #[cfg(feature = "unstable-measure")]
     #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
+    #[must_use]
     pub fn chroma_weights(mut self, weights: Option<[f64; 5]>) -> Self {
         self.chroma_weights = weights;
         self
@@ -268,6 +280,7 @@ impl EncodeParams {
     /// versioning, behind the `unstable-measure` feature.
     #[cfg(feature = "unstable-measure")]
     #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
+    #[must_use]
     pub fn pass_skipping(mut self, on: bool) -> Self {
         self.skip_passes = on;
         self
