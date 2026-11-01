@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.12"
-pnj2k = { path = "../crates/pnj2k" }
+pnj2k = { path = "../crates/pnj2k", features = ["unstable-measure"] }
 
 # A workspace of its own: fuzzing builds on nightly with sanitizers, apart
 # from the library's own workspace.

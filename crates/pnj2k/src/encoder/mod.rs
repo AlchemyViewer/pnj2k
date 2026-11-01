@@ -120,8 +120,13 @@ impl Coded {
 }
 
 /// What an encode made: each layer's target and size, for measurement.
+///
+/// Outside semantic versioning: it serves the repository's measurement
+/// tools, behind the `unstable-measure` feature, and may change or go in
+/// any release.
 #[derive(Clone, Debug, Default)]
-#[doc(hidden)]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
+#[cfg_attr(not(feature = "unstable-measure"), allow(unreachable_pub, dead_code))]
 pub struct Report {
     /// Each layer's size target, cumulative from the codestream's start;
     /// `None` for an unbounded last layer.
@@ -173,6 +178,8 @@ pub struct Encoder {
     forecast: Vec<u64>,
     /// The codestream of a second try, where an encode makes two.
     spare: Vec<u8>,
+    /// What the last encode made.
+    #[cfg_attr(not(feature = "unstable-measure"), allow(dead_code))]
     report: Report,
 }
 
@@ -256,8 +263,10 @@ impl Encoder {
         result
     }
 
-    /// What the last encode made.
-    #[doc(hidden)]
+    /// What the last encode made. Outside semantic versioning, as
+    /// [`Report`] is.
+    #[cfg(feature = "unstable-measure")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
     pub fn report(&self) -> &Report {
         &self.report
     }

@@ -19,7 +19,9 @@ pub use codestream::{
     Palette, Progression, probe,
 };
 pub use decoder::{DecodeRequest, Decoder};
-pub use encoder::{Content, EncodeParams, Encoder, ImageRef, Report, Weighting, resize};
+#[cfg(feature = "unstable-measure")]
+pub use encoder::Report;
+pub use encoder::{Content, EncodeParams, Encoder, ImageRef, Weighting, resize};
 pub use error::{Error, Mode, Warning};
 pub use limits::Limits;
 pub use output::{

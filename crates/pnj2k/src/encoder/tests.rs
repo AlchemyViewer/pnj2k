@@ -109,7 +109,7 @@ fn layers_land_on_their_sizes() {
         .weighting(Weighting::Off);
     let mut enc = Encoder::new(params);
     let bytes = enc.encode(&image).unwrap();
-    let report = enc.report().clone();
+    let report = enc.report.clone();
     assert_eq!(
         report.targets,
         [Some(600), Some(2000), Some(8000), Some(24576)]
@@ -176,10 +176,11 @@ fn skipping_passes_leaves_every_layer_as_it_was() {
         }
         let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
         let layers = |skip: bool| {
-            let params = EncodeParams::second_life().pass_skipping(skip);
+            let mut params = EncodeParams::second_life();
+            params.skip_passes = skip;
             let mut enc = Encoder::new(params);
             let bytes = enc.encode(&image).unwrap();
-            enc.report()
+            enc.report
                 .ends
                 .iter()
                 .map(|&e| {
@@ -320,13 +321,13 @@ fn a_lossless_first_layer_holds_the_image_however_many_blocks_end_in_nothing() {
             .content(Content::Data);
         let mut enc = Encoder::new(params);
         let bytes = enc.encode(&image).unwrap();
-        let first = enc.report().ends[0] as usize;
+        let first = enc.report.ends[0] as usize;
         let (out, ..) = decode_in(&bytes[..first], 0, Mode::Lenient);
         let q = psnr(&out, &px);
         assert!(
             q > 40.0,
             "d = {d}: layer 1 of {first} bytes at {q} dB, threshold {}",
-            enc.report().thresholds[0]
+            enc.report.thresholds[0]
         );
     }
 }
@@ -432,7 +433,7 @@ fn a_lossless_normal_map_keeps_the_smaller_transform() {
             let mut enc = Encoder::new(lossless.clone().content(content));
             (
                 enc.encode(&image).unwrap().len(),
-                enc.report().colour_transform,
+                enc.report.colour_transform,
             )
         };
         let (on, _) = len(Content::Colour);
@@ -474,7 +475,7 @@ fn a_huge_rate_ends_the_layers_at_the_largest_size_a_target_holds() {
     for rate in [1e30, f64::MAX] {
         let mut enc = Encoder::new(EncodeParams::second_life().rate(rate));
         enc.encode(&image).unwrap();
-        let targets = &enc.report().targets;
+        let targets = &enc.report.targets;
         assert_eq!(targets.len(), 13, "{rate}: {targets:?}");
         assert_eq!(targets[11], Some(2000 << 20), "{rate}");
         assert_eq!(targets[12], Some(u64::from(u32::MAX)), "{rate}");
@@ -482,7 +483,7 @@ fn a_huge_rate_ends_the_layers_at_the_largest_size_a_target_holds() {
     // A share below the first layer still gives it.
     let mut enc = Encoder::new(EncodeParams::second_life().rate(1e-9));
     enc.encode(&image).unwrap();
-    assert_eq!(enc.report().targets, [Some(600)]);
+    assert_eq!(enc.report.targets, [Some(600)]);
 }
 
 #[test]
@@ -551,7 +552,7 @@ fn a_layer_its_empty_packets_overshoot_takes_nothing() {
     let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
     let mut enc = Encoder::new(EncodeParams::second_life());
     let bytes = enc.encode(&image).unwrap();
-    let report = enc.report();
+    let report = &enc.report;
     assert_eq!(report.targets, [Some(600), Some(2000), Some(2011)]);
     assert!(report.ends[2] > 2011);
     check_layer_ends(report).unwrap();
@@ -585,7 +586,7 @@ proptest! {
         }
         // Every layer within its size, or empty where its packets alone
         // overshoot it, as a last layer just past the one before can.
-        let checked = check_layer_ends(enc.report());
+        let checked = check_layer_ends(&enc.report);
         prop_assert!(checked.is_ok(), "{}", checked.unwrap_err());
     }
 }

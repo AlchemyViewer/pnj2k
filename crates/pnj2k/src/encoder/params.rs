@@ -270,16 +270,20 @@ fn latin_9(c: char) -> Option<u8> {
 impl EncodeParams {
     /// Squared error weights for the chroma components' high-pass bands of
     /// decomposition levels 1 to 5, in place of [`Weighting`]'s, for
-    /// measuring weightings.
-    #[doc(hidden)]
+    /// measuring weightings. Outside semantic versioning, behind the
+    /// `unstable-measure` feature.
+    #[cfg(feature = "unstable-measure")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
     pub fn chroma_weights(mut self, weights: Option<[f64; 5]>) -> Self {
         self.chroma_weights = weights;
         self
     }
 
     /// Whether passes no layer can take go uncoded, as they do by default,
-    /// for measuring what leaving them out changes.
-    #[doc(hidden)]
+    /// for measuring what leaving them out changes. Outside semantic
+    /// versioning, behind the `unstable-measure` feature.
+    #[cfg(feature = "unstable-measure")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
     pub fn pass_skipping(mut self, on: bool) -> Self {
         self.skip_passes = on;
         self
