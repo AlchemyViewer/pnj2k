@@ -41,7 +41,9 @@ impl Prepared {
             if self.opaque(alpha) {
                 self.drop_channel(alpha);
             } else if params.fill_transparent {
-                fill_transparent(&mut self.samples, w, h, n, alpha);
+                // Smooth where it is coded lossily; flat costs a lossless
+                // encode less.
+                fill_transparent(&mut self.samples, w, h, n, alpha, !params.reversible);
             }
         }
         if let Some((tw, th)) = params.size {
@@ -332,11 +334,15 @@ impl Srgb {
 }
 
 /// Fills the colour of pixels whose alpha is 0 from the pixels around them
-/// (pull-push): each level of a pyramid averages the level above, weighting
-/// each pixel by its alpha; then, from the coarsest level up, a pixel of no
-/// weight takes the level below's average. Pixels with any alpha keep their
-/// colour, and alpha is left as it is.
-fn fill_transparent(samples: &mut [u8], w: usize, h: usize, n: usize, alpha: usize) {
+/// (pull-push). Pull: each level of a pyramid, half the size of the one
+/// before down to a single pixel, sums the 2x2 pixels under each of its
+/// own, each pixel's colour weighted by its alpha. Push: from the coarsest
+/// level to the image, a pixel with any weight takes its weighted average,
+/// and one with none takes the coarser level's, interpolated bilinearly
+/// between the four coarser pixels nearest it where `smooth`, else its
+/// parent's alone. Pixels with any alpha keep their colour, and alpha is
+/// left as it is.
+fn fill_transparent(samples: &mut [u8], w: usize, h: usize, n: usize, alpha: usize, smooth: bool) {
     // (colour sums times weight, weight), per level.
     let mut levels: Vec<(usize, usize, Vec<f32>, Vec<f32>)> = Vec::new();
     let mut colour = vec![0f32; w * h * n];
@@ -378,25 +384,31 @@ fn fill_transparent(samples: &mut [u8], w: usize, h: usize, n: usize, alpha: usi
         }
     }
     let mut coarse = avg;
-    let mut coarse_w = 1usize;
+    let (mut coarse_w, mut coarse_h) = (1usize, 1usize);
     for l in (0..top).rev() {
         let (lw, lh, ref c, ref wgt) = levels[l];
+        let across = taps(lw, coarse_w, smooth);
+        let down = taps(lh, coarse_h, smooth);
         let mut here = vec![0f32; lw * lh * n];
-        for y in 0..lh {
-            for x in 0..lw {
+        for (y, &(y0, y1, fy)) in down.iter().enumerate() {
+            for (x, &(x0, x1, fx)) in across.iter().enumerate() {
                 let i = y * lw + x;
-                let j = (y / 2) * coarse_w + x / 2;
+                if wgt[i] > 0.0 {
+                    for k in 0..n {
+                        here[i * n + k] = c[i * n + k] / wgt[i];
+                    }
+                    continue;
+                }
+                let at = |cy: usize, cx: usize, k: usize| coarse[(cy * coarse_w + cx) * n + k];
                 for k in 0..n {
-                    here[i * n + k] = if wgt[i] > 0.0 {
-                        c[i * n + k] / wgt[i]
-                    } else {
-                        coarse[j * n + k]
-                    };
+                    let top = at(y0, x0, k) + (at(y0, x1, k) - at(y0, x0, k)) * fx;
+                    let bottom = at(y1, x0, k) + (at(y1, x1, k) - at(y1, x0, k)) * fx;
+                    here[i * n + k] = top + (bottom - top) * fy;
                 }
             }
         }
         coarse = here;
-        coarse_w = lw;
+        (coarse_w, coarse_h) = (lw, lh);
     }
     for (i, px) in samples.chunks_exact_mut(n).enumerate() {
         if px[alpha] == 0 {
@@ -405,6 +417,23 @@ fn fill_transparent(samples: &mut [u8], w: usize, h: usize, n: usize, alpha: usi
             }
         }
     }
+}
+
+/// Where each of `fine` samples lies between the `coarse` samples of the
+/// coarser level, whose sample `j` stands for samples `2j` and `2j + 1`:
+/// the two it lies between and how far along, held at the edges; or, where
+/// not `smooth`, its parent alone.
+fn taps(fine: usize, coarse: usize, smooth: bool) -> Vec<(usize, usize, f32)> {
+    (0..fine)
+        .map(|x| {
+            if !smooth {
+                return (x / 2, x / 2, 0.0);
+            }
+            let centre = ((x as f32 - 0.5) / 2.0).clamp(0.0, (coarse - 1) as f32);
+            let x0 = centre as usize;
+            (x0, (x0 + 1).min(coarse - 1), centre - x0 as f32)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -482,6 +511,35 @@ mod tests {
         for v in values {
             assert_eq!(srgb.code(v), linear_to_srgb(v), "{v:e}");
         }
+    }
+
+    #[test]
+    fn a_lossy_fill_runs_smoothly_between_its_neighbours() {
+        // Red on the left, black on the right, transparent between.
+        let w = 32;
+        let mut px = vec![0u8; w * 4];
+        for x in 0..4 {
+            px[x * 4..x * 4 + 4].copy_from_slice(&[240, 0, 0, 255]);
+        }
+        for x in w - 4..w {
+            px[x * 4 + 3] = 255;
+        }
+        let red = |smooth| {
+            let mut px = px.clone();
+            fill_transparent(&mut px, w, 1, 4, 3, smooth);
+            px.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0])
+                .collect::<Vec<_>>()
+        };
+        let (smooth, flat) = (red(true), red(false));
+        assert!(smooth.windows(2).all(|p| p[0] >= p[1]), "{smooth:?}");
+        // No step larger than a sixteenth of the way, where the parent's
+        // colour alone jumps a quarter of it.
+        let step = |v: &[u8]| v.windows(2).map(|p| p[0].abs_diff(p[1])).max().unwrap();
+        assert!(step(&smooth[3..w - 3]) <= 15, "{smooth:?}");
+        assert!(step(&flat[3..w - 3]) > 50, "{flat:?}");
     }
 
     #[test]

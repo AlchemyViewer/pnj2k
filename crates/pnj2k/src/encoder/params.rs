@@ -162,11 +162,14 @@ impl EncodeParams {
         self
     }
 
-    /// Fill the colour of fully transparent pixels smoothly from their
-    /// neighbours before coding, which saves bytes and stops halos where
-    /// the texture is filtered. Off by default: it changes pixels an
-    /// opaque or masked use of the texture shows, which only the uploader
-    /// knows to be unused.
+    /// Fill the colour of fully transparent pixels from their neighbours
+    /// before coding, which saves bytes and stops halos where the texture
+    /// is filtered: each takes the alpha-weighted average of the pixels
+    /// around it, from a pyramid of averages, interpolated smoothly between
+    /// the pyramid's pixels when lossy and held flat across each when
+    /// lossless, which codes flat colour in fewer bytes. Off by default: it
+    /// changes pixels an opaque or masked use of the texture shows, which
+    /// only the uploader knows to be unused.
     pub fn fill_transparent(mut self, fill: bool) -> Self {
         self.fill_transparent = fill;
         self
