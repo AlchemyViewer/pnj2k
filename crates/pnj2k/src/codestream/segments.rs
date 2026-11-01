@@ -36,6 +36,7 @@ impl Progression {
 
 /// One component as the SIZ marker segment describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Component {
     /// Bits per sample, 1 to 38.
     pub precision: u8,
