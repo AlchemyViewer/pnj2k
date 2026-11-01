@@ -463,3 +463,55 @@ fn a_main_header_segment_with_a_wrong_length_ends_at_the_next_marker() {
         assert!(Codestream::parse(&b, Mode::Strict).is_err());
     }
 }
+
+#[test]
+fn a_wrong_sot_length_is_a_bad_segment_length() {
+    let mut s = doc_sample();
+    let sot = s.len() - 18;
+    s[sot + 3] = 11;
+    let cs = lenient(&s);
+    assert!(
+        cs.warnings().contains(&Warning::BadSegmentLength {
+            code: SOT,
+            offset: sot
+        }),
+        "{:?}",
+        cs.warnings()
+    );
+}
+
+#[test]
+fn a_main_header_length_landing_on_bytes_that_are_no_marker_is_bad() {
+    let mut b = main_header(1);
+    let com = b.len();
+    seg(&mut b, COM, &[0, 1, b'a', b'b', b'c', b'd']);
+    b.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    let cs = lenient(&b);
+    assert_eq!(
+        cs.warnings(),
+        [
+            Warning::BadSegmentLength {
+                code: COM,
+                offset: com
+            },
+            Warning::Truncated
+        ]
+    );
+}
+
+#[test]
+fn a_tile_part_header_length_landing_on_bytes_that_are_no_marker_is_bad() {
+    let mut header = Vec::new();
+    // A comment of six bytes whose length counts four of them.
+    header.extend_from_slice(&[0xFF, 0x64, 0, 6, 0, 1, b'h', b'i', b'!', b'!']);
+    let b = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
+    let cs = lenient(&b);
+    assert_eq!(
+        cs.warnings(),
+        [Warning::BadSegmentLength {
+            code: COM,
+            offset: main_header(1).len() + 12
+        }]
+    );
+    assert_eq!(cs.tile_parts.len(), 1);
+}

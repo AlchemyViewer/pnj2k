@@ -616,7 +616,9 @@ impl<'a> Parser<'a> {
     ///
     /// A length that ends neither on a marker nor at the end of the data
     /// is wrong: the segment is taken to run to the next marker valid in a
-    /// main header, found by searching forward.
+    /// main header, found by searching forward. Where there is none, the
+    /// length is kept; if it ends on bytes that are not a marker, nothing
+    /// after it is read, and the main header ends with the data.
     fn main_segment(&mut self, pos: usize) -> Result<(&'a [u8], usize), Error> {
         let len = u16_at(self.data, pos + 2)
             .filter(|_| pos + 4 <= self.end)
@@ -640,7 +642,14 @@ impl<'a> Parser<'a> {
                     next = f;
                 }
                 None if next > self.end => return Err(Error::Truncated),
-                None => {}
+                None => {
+                    if self.code(next).is_some_and(|c| c < 0xFF00) {
+                        let code = u16_at(self.data, pos).unwrap_or(0);
+                        self.w
+                            .push(Warning::BadSegmentLength { code, offset: pos })?;
+                        return Ok((&self.data[pos + 4..next], self.end));
+                    }
+                }
             }
         }
         Ok((&self.data[pos + 4..next], next))
@@ -741,7 +750,7 @@ impl<'a> Parser<'a> {
             return Ok(end);
         }
         if u16_at(data, sot + 2) != Some(10) {
-            self.w.push(Warning::SegmentOverrun {
+            self.w.push(Warning::BadSegmentLength {
                 code: SOT,
                 offset: sot,
             })?;
@@ -769,6 +778,8 @@ impl<'a> Parser<'a> {
         };
         let tile = taken.get_or_insert_with(Box::default);
         let mut sod = None;
+        // The marker segment that ends where `pos` is, where one does.
+        let mut last = None;
         loop {
             if pos + 2 > limit {
                 if limit == end {
@@ -784,6 +795,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if is_lengthless(code) {
+                last = None;
                 pos += 2;
                 continue;
             }
@@ -809,6 +821,7 @@ impl<'a> Parser<'a> {
                             let body = &data[pos + 4..next];
                             self.tile_part_segment(code, body, pos, n, tile, first)?;
                         }
+                        last = Some((code, pos));
                         pos = next;
                         continue;
                     }
@@ -822,7 +835,12 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            if is_part1(code) {
+            if let (Some((last, offset)), true) = (last.take(), code < 0xFF00) {
+                // The last segment's length ends on bytes that are not a
+                // marker.
+                self.w
+                    .push(Warning::BadSegmentLength { code: last, offset })?;
+            } else if is_part1(code) {
                 self.w
                     .push(Warning::MisplacedMarker { code, offset: pos })?;
             } else {

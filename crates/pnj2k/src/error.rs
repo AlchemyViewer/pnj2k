@@ -89,7 +89,9 @@ pub enum Warning {
     /// length where that ended on a marker valid there, and otherwise by
     /// searching forward for one.
     UnknownMarker {
-        /// The marker code, 0xFF00 to 0xFFFF.
+        /// The marker code, 0xFF00 to 0xFFFF; or, where damage left no
+        /// marker where one should begin (after a marker that carries no
+        /// segment, or after an SOT marker segment), the two bytes there.
         code: u16,
         /// Where the marker starts.
         offset: usize,
@@ -104,9 +106,16 @@ pub enum Warning {
         /// Where the marker starts.
         offset: usize,
     },
-    /// A main header marker segment's length ends neither on a marker nor
-    /// at the end of the data. The segment was taken to run to the next
-    /// marker found by searching forward.
+    /// A marker segment's length is wrong:
+    ///
+    /// - In a main header, it ends neither on a marker nor at the end of the
+    ///   data. The segment is taken to run to the next marker valid there,
+    ///   found by searching forward; where there is none, the length is
+    ///   kept, and nothing after it is read.
+    /// - In a tile-part header, it ends on bytes that are not a marker. The
+    ///   next marker valid there is searched for from them.
+    /// - An SOT marker segment's length is not 10. Its tile-part is skipped
+    ///   to the next SOT or EOC marker found by searching forward.
     BadSegmentLength {
         /// The marker code.
         code: u16,
