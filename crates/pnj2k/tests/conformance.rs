@@ -3,16 +3,18 @@
 //! peak error and mean squared error limits.
 //!
 //! The streams and references are fetched by `cargo xtask conformance`;
-//! `PNJ2K_CONFORMANCE` names the directory. The limits are T.803's for
-//! class 1 decoders (Tables C.6 and C.7), component by component, as
-//! OpenJPEG's conformance tests take them.
+//! `PNJ2K_CONFORMANCE` names the directory. The limits are those of T.803
+//! (06/2021). Class 1 (Tables C.6 and C.7) compares every listed component
+//! at full resolution, or nearly; class 0 (Tables C.1 and C.4) compares
+//! component 0 at reduced resolution, converted as its Annex B.2.3 has a
+//! decoder's output converted.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, Mode, Plane};
+use pnj2k::{Codestream, DecodeRequest, Decoder, Mode, Plane, Samples};
 
-/// A stream, the levels its reference discards, and each compared
+/// A stream, the levels its class 1 reference discards, and each compared
 /// component's peak and mean squared error limits.
 struct Case {
     name: &'static str,
@@ -124,7 +126,7 @@ const CASES: [Case; 23] = [
     Case {
         name: "p1_05",
         reduce: 0,
-        limits: &[(40, 8.458), (40, 9.816), (40, 10.154)],
+        limits: &[(40, 8.458), (40, 9.716), (40, 10.154)],
     },
     Case {
         name: "p1_06",
@@ -135,6 +137,175 @@ const CASES: [Case; 23] = [
         name: "p1_07",
         reduce: 0,
         limits: &[(0, 0.0), (0, 0.0)],
+    },
+];
+
+/// A stream, the levels its class 0 reference discards, the reference,
+/// and its peak and mean squared error limits. A stream with two
+/// references is listed once for each.
+struct Class0Case {
+    name: &'static str,
+    reduce: u8,
+    reference: &'static str,
+    limit: (i64, f64),
+}
+
+const CLASS_0_CASES: [Class0Case; 26] = [
+    Class0Case {
+        name: "p0_01",
+        reduce: 0,
+        reference: "c0p0_01",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p0_02",
+        reduce: 0,
+        reference: "c0p0_02",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p0_03",
+        reduce: 0,
+        reference: "c0p0_03r0",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p0_03",
+        reduce: 1,
+        reference: "c0p0_03r1",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p0_04",
+        reduce: 3,
+        reference: "c0p0_04",
+        limit: (33, 55.8),
+    },
+    Class0Case {
+        name: "p0_05",
+        reduce: 3,
+        reference: "c0p0_05",
+        limit: (54, 68.0),
+    },
+    Class0Case {
+        name: "p0_06",
+        reduce: 3,
+        reference: "c0p0_06",
+        limit: (109, 743.0),
+    },
+    Class0Case {
+        name: "p0_07",
+        reduce: 0,
+        reference: "c0p0_07",
+        limit: (10, 0.34),
+    },
+    Class0Case {
+        name: "p0_08",
+        reduce: 5,
+        reference: "c0p0_08",
+        limit: (7, 6.72),
+    },
+    Class0Case {
+        name: "p0_09",
+        reduce: 2,
+        reference: "c0p0_09",
+        limit: (4, 1.47),
+    },
+    Class0Case {
+        name: "p0_10",
+        reduce: 0,
+        reference: "c0p0_10",
+        limit: (10, 2.84),
+    },
+    Class0Case {
+        name: "p0_11",
+        reduce: 0,
+        reference: "c0p0_11",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p0_12",
+        reduce: 0,
+        reference: "c0p0_12",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p0_13",
+        reduce: 0,
+        reference: "c0p0_13",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p0_14",
+        reduce: 2,
+        reference: "c0p0_14",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p0_15",
+        reduce: 0,
+        reference: "c0p0_15r0",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p0_15",
+        reduce: 1,
+        reference: "c0p0_15r1",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p0_16",
+        reduce: 0,
+        reference: "c0p0_16",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p1_01",
+        reduce: 0,
+        reference: "c0p1_01",
+        limit: (0, 0.0),
+    },
+    Class0Case {
+        name: "p1_02",
+        reduce: 3,
+        reference: "c0p1_02",
+        limit: (35, 74.0),
+    },
+    Class0Case {
+        name: "p1_03",
+        reduce: 3,
+        reference: "c0p1_03",
+        limit: (28, 18.8),
+    },
+    Class0Case {
+        name: "p1_04",
+        reduce: 0,
+        reference: "c0p1_04r0",
+        limit: (2, 0.550),
+    },
+    Class0Case {
+        name: "p1_04",
+        reduce: 3,
+        reference: "c0p1_04r3",
+        limit: (128, 2042.0),
+    },
+    Class0Case {
+        name: "p1_05",
+        reduce: 4,
+        reference: "c0p1_05",
+        limit: (128, 16384.0),
+    },
+    Class0Case {
+        name: "p1_06",
+        reduce: 1,
+        reference: "c0p1_06",
+        limit: (128, 16384.0),
+    },
+    Class0Case {
+        name: "p1_07",
+        reduce: 0,
+        reference: "c0p1_07",
+        limit: (0, 0.0),
     },
 ];
 
@@ -304,6 +475,143 @@ fn profile_0_and_1_streams_decode_within_t803_limits() {
 #[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
 fn profile_0_and_1_streams_decode_in_strict_mode() {
     let failures = run(Mode::Strict);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Component 0 at `reduce` as T.803 B.2.3 converts a decoder's output for
+/// class 0: as it was before the colour transform, which the decoder
+/// applied to the first three components and the forward RCT or ICT undoes
+/// (B.2.3.1.2), rounded, clipped to the component's depth, and shifted to
+/// at most 8 bits (B.2.3.1.3 to B.2.3.1.5). Gives its width, height and
+/// samples.
+fn class_0_component(
+    decoder: &mut Decoder,
+    cs: &Codestream,
+    data: &[u8],
+    reduce: u8,
+) -> Result<(u32, u32, Vec<i64>), pnj2k::Error> {
+    let info = cs.info();
+    let comps = cs.components();
+    let first = comps[0];
+    let joined = info.colour_transform
+        && comps.len() >= 3
+        && comps[1..3]
+            .iter()
+            .all(|c| (c.dx, c.dy, c.precision) == (first.dx, first.dy, first.precision));
+    let req = DecodeRequest::new()
+        .reduce(reduce)
+        .components(if joined { 0..3 } else { 0..1 })
+        .float_planes(true);
+    let planes = decoder.decode_planes(cs, data, &req)?;
+    let planes = planes.planes();
+    let sample = |c: usize, i: usize| match planes[c].samples() {
+        Samples::F32(v) => f64::from(v[i]),
+        Samples::F64(v) => v[i],
+        Samples::I32(v) => f64::from(v[i]),
+        Samples::I64(v) => v[i] as f64,
+        _ => unreachable!("a sample type this test does not know"),
+    };
+    let depth = u32::from(first.precision);
+    let (low, high) = if first.signed {
+        (-(1i64 << (depth - 1)), (1i64 << (depth - 1)) - 1)
+    } else {
+        (0, (1i64 << depth) - 1)
+    };
+    let shift = depth.saturating_sub(8);
+    let (width, height) = (planes[0].width(), planes[0].height());
+    let samples = (0..width as usize * height as usize)
+        .map(|i| {
+            let v = if !joined {
+                sample(0, i)
+            } else if info.reversible {
+                // G-3: Y = floor((R + 2G + B) / 4), on integers.
+                let (r, g, b) = (sample(0, i), sample(1, i), sample(2, i));
+                ((r.round() + 2.0 * g.round() + b.round()) / 4.0).floor()
+            } else {
+                // G-9.
+                0.299 * sample(0, i) + 0.587 * sample(1, i) + 0.114 * sample(2, i)
+            };
+            (v.round() as i64).clamp(low, high) >> shift
+        })
+        .collect();
+    Ok((width, height, samples))
+}
+
+/// The largest difference and the mean squared error between a reference
+/// image and the same area at the top left of a decoded component, which
+/// class 0 crops to its reference (B.2.3.1.7).
+fn compare_cropped(
+    width: u32,
+    height: u32,
+    samples: &[i64],
+    reference: &Pgx,
+) -> Result<(i64, f64), String> {
+    if width < reference.width || height < reference.height {
+        return Err(format!(
+            "size {width}x{height}, reference {}x{}",
+            reference.width, reference.height
+        ));
+    }
+    let mut peak = 0;
+    let mut sum = 0.0;
+    for y in 0..reference.height {
+        for x in 0..reference.width {
+            let a = samples[(y * width + x) as usize];
+            let b = reference.samples[(y * reference.width + x) as usize];
+            let d = (a - b).abs();
+            peak = peak.max(d);
+            sum += (d as f64) * (d as f64);
+        }
+    }
+    Ok((peak, sum / f64::from(reference.width * reference.height)))
+}
+
+fn run_class_0(mode: Mode) -> Vec<String> {
+    let dir = data_dir();
+    let mut failures = Vec::new();
+    let mut decoder = Decoder::new();
+    for case in &CLASS_0_CASES {
+        let path = dir
+            .join("input/conformance")
+            .join(format!("{}.j2k", case.name));
+        let data = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let component = Codestream::parse(&data, mode)
+            .and_then(|cs| class_0_component(&mut decoder, &cs, &data, case.reduce));
+        let (width, height, samples) = match component {
+            Ok(c) => c,
+            Err(e) => {
+                failures.push(format!("{}: {e}", case.reference));
+                continue;
+            }
+        };
+        let reference = read_pgx(
+            &dir.join("baseline/conformance")
+                .join(format!("{}.pgx", case.reference)),
+        );
+        let (peak_limit, mse_limit) = case.limit;
+        match compare_cropped(width, height, &samples, &reference) {
+            Ok((peak, mse)) if peak <= peak_limit && mse <= mse_limit => {}
+            Ok((peak, mse)) => failures.push(format!(
+                "{}: peak {peak} (limit {peak_limit}), MSE {mse:.4} (limit {mse_limit})",
+                case.reference
+            )),
+            Err(e) => failures.push(format!("{}: {e}", case.reference)),
+        }
+    }
+    failures
+}
+
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
+fn class_0_references_match_at_reduced_resolution() {
+    let failures = run_class_0(Mode::Lenient);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
+fn class_0_references_match_in_strict_mode() {
+    let failures = run_class_0(Mode::Strict);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
