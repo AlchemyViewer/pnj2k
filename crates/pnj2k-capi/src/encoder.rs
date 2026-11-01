@@ -60,8 +60,9 @@ pub unsafe extern "C" fn pnj2k_encoder_free(enc: *mut pnj2k_encoder) {
 }
 
 /// The message of the last call on `enc` that failed, or an empty string
-/// where it succeeded; valid until the next call that takes the encoder.
-/// An empty string for NULL.
+/// after one that succeeded. It is valid until the next encode or resize
+/// on `enc`, or its free. For NULL, the static string "the encoder is
+/// NULL": the failure of a call given a NULL encoder.
 ///
 /// # Safety
 ///
@@ -71,7 +72,7 @@ pub unsafe extern "C" fn pnj2k_encoder_last_error(enc: *const pnj2k_encoder) -> 
     // SAFETY: as this function's contract.
     match unsafe { enc.as_ref() } {
         Some(e) => e.error.as_ptr(),
-        None => c"".as_ptr(),
+        None => c"the encoder is NULL".as_ptr(),
     }
 }
 

@@ -1401,9 +1401,21 @@ fn bad_encode_arguments_are_refused() {
     let narrow = pnj2k_source { stride: 5, ..src };
     assert_eq!(call(&narrow, null(), &mut buf), PNJ2K_INVALID_REQUEST);
     assert!(buf.data.is_null());
-    // SAFETY: NULL gives an empty, static message.
-    let empty = unsafe { CStr::from_ptr(pnj2k_encoder_last_error(null())) };
-    assert_eq!(empty.to_bytes(), b"");
+}
+
+/// The last error of a NULL decoder or encoder is a static message saying
+/// so, the message a call given it would have kept.
+#[test]
+fn last_error_of_null_says_it_is_null() {
+    // SAFETY: NULL gives a static string.
+    let (d, e) = unsafe {
+        (
+            CStr::from_ptr(pnj2k_decoder_last_error(null())),
+            CStr::from_ptr(pnj2k_encoder_last_error(null())),
+        )
+    };
+    assert_eq!(d.to_str().unwrap(), "the decoder is NULL");
+    assert_eq!(e.to_str().unwrap(), "the encoder is NULL");
 }
 
 #[test]

@@ -405,7 +405,8 @@ static void test_encode(void) {
     params.flags = 1u << 30;
     CHECK(pnj2k_encode(enc, &src, &params, &out) == PNJ2K_INVALID_ARGUMENT);
     CHECK(pnj2k_encode(NULL, &src, NULL, &out) == PNJ2K_INVALID_ARGUMENT);
-    CHECK(pnj2k_encoder_last_error(NULL)[0] == '\0');
+    CHECK(strcmp(pnj2k_encoder_last_error(NULL), "the encoder is NULL") == 0);
+    CHECK(strcmp(pnj2k_decoder_last_error(NULL), "the decoder is NULL") == 0);
 
     /* Half the size, in linear light. */
     memset(&image, 0, sizeof image);

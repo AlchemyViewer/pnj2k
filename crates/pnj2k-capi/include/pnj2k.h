@@ -1214,7 +1214,9 @@ void pnj2k_decoder_free(struct pnj2k_decoder *dec);
 
 /**
  * The message of the last call on `dec` that failed, or an empty string
- * after one that succeeded. It is valid until the next call that takes the
+ * after one that succeeded. It is valid until the next parse, extend,
+ * reach, image-info or decode on `dec`, or its free. For NULL, the static
+ * string "the decoder is NULL": the failure of a call given a NULL
  * decoder.
  *
  * # Safety
@@ -1424,8 +1426,9 @@ void pnj2k_encoder_free(struct pnj2k_encoder *enc);
 
 /**
  * The message of the last call on `enc` that failed, or an empty string
- * where it succeeded; valid until the next call that takes the encoder.
- * An empty string for NULL.
+ * after one that succeeded. It is valid until the next encode or resize
+ * on `enc`, or its free. For NULL, the static string "the encoder is
+ * NULL": the failure of a call given a NULL encoder.
  *
  * # Safety
  *
