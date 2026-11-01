@@ -13,7 +13,7 @@ use crate::{Error, limits};
 /// A tile's coding parameters, with the precedence of T.800 A.6.1: a
 /// tile-part header's COC over its COD over the main header's COC over its
 /// COD, and the same for QCC, QCD and RGN.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TileParams {
     pub(crate) progression: Progression,
     pub(crate) layers: u16,
@@ -25,7 +25,7 @@ pub(crate) struct TileParams {
 }
 
 /// One tile-component's coding parameters.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompParams {
     pub(crate) style: CodingStyle,
     pub(crate) quant: Quant,

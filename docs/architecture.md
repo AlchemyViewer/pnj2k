@@ -65,9 +65,10 @@ they warned of, and reads again from that packet; the walk passes over the
 packets already read. A tile-part that damage ended
 stays ended, so a longer prefix carries on at the tile-part after it, and
 PPT headers carry on from the last one read; a longer prefix that finds a
-tile's packet headers elsewhere, or PPT segments before those read, reads
-the tile again from its start. `Codestream::extend` reads this way,
-keeping every layer and resolution (`Packets`).
+tile's packet headers elsewhere, PPT segments before those read, or other
+coding parameters for it, reads the tile again from its start.
+`Codestream::extend` reads this way, keeping every layer and resolution
+(`Packets`).
 
 ## Tier-1
 

@@ -1,8 +1,10 @@
 //! End-to-end decodes of codestreams written here: one sample, at depths
 //! that the 32-bit paths cannot hold.
 
+use super::read_packets;
 use crate::tier1::mq::Context;
 use crate::tier1::mq::encoder::MqEncoder;
+use crate::tier2::Packets;
 use crate::{Codestream, DecodeRequest, Decoder, Mode, Samples, Warning};
 
 /// Packet header bits, with a zero stuffed after every 0xFF byte.
@@ -300,4 +302,38 @@ fn a_colour_transform_over_components_in_different_places_is_skipped() {
     for p in planes.planes() {
         assert_eq!(p.samples(), &Samples::I32(vec![128]));
     }
+}
+
+/// Packets read under some coding parameters are read again where a longer
+/// prefix finds others for the tile, as it can where it resolves a damaged
+/// segment's length otherwise: here the same tile-part under one
+/// decomposition level rather than none.
+#[test]
+fn packets_kept_under_other_parameters_are_read_again() {
+    let stream = |levels: u8| {
+        let mut b = vec![0xFF, 0x4F];
+        let mut siz = vec![0, 0];
+        for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+            siz.extend_from_slice(&v.to_be_bytes());
+        }
+        siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+        segment(&mut b, 0xFF51, &siz);
+        // One layer, irreversible, every subband's step derived from one.
+        segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, levels, 4, 4, 0, 0]);
+        segment(&mut b, 0xFF5C, &[0x41, 0x40, 0]);
+        // A tile-part of one empty packet, where a longer prefix would hold
+        // more.
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 100, 0, 1]);
+        b.extend_from_slice(&[0xFF, 0x93, 0]);
+        b
+    };
+    let (none, one) = (stream(0), stream(1));
+    let old = Codestream::parse(&none, Mode::Lenient).unwrap();
+    let new = Codestream::parse(&one, Mode::Lenient).unwrap();
+    let mut packets = Packets::default();
+    read_packets(&old, &none, &old, &mut packets).unwrap();
+    read_packets(&new, &one, &old, &mut packets).unwrap();
+    let kept = packets.tiles[0].as_deref().unwrap();
+    assert_eq!(kept.tile.comps[0].levels, 1);
+    assert_eq!(kept.tile.resolutions.len(), 2);
 }

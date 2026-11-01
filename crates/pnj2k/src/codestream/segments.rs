@@ -48,7 +48,7 @@ pub struct Component {
 }
 
 /// The SIZ marker segment: the image, its tiles and its components.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Siz {
     pub(crate) rsiz: u16,
     pub(crate) x1: u32,

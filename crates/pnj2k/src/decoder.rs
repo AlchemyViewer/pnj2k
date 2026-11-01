@@ -1075,7 +1075,10 @@ impl Decoder {
 
 /// Reads every tile's packets from `data` into `packets`, every layer and
 /// resolution of every component, carrying on where the read of `old`'s
-/// shorter prefix stopped wherever `old` held the same tile-parts.
+/// shorter prefix stopped wherever `old` held the same tile-parts, image
+/// and coding parameters. A longer prefix can resolve a damaged marker
+/// segment's length otherwise, and change those of a main header whose
+/// bytes it shares.
 pub(crate) fn read_packets(
     cs: &Codestream,
     data: &[u8],
@@ -1099,13 +1102,15 @@ pub(crate) fn read_packets(
                 (tp.data_start, tp.claimed_end)
             })
             .collect();
+        let p = cs.tile_params(t as u32);
         let same = |k: &TilePackets| {
             old.tiles.get(t).is_some_and(|o| o.is_some())
+                && old.siz == cs.siz
+                && old.tile_params(t as u32) == p
                 && k.parts.len() <= parts.len()
                 && k.parts[..] == parts[..k.parts.len()]
                 && !k.parts.is_empty()
         };
-        let p = cs.tile_params(t as u32);
         let rect = cs.siz.tile_rect(t as u32);
         let slot = &mut packets.tiles[t];
         if !slot.as_deref().is_some_and(same) {
