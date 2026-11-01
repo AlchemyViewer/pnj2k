@@ -14,9 +14,12 @@
 //! full resolution unless [`EXPECTED`] says why it does not, so a file
 //! that stops decoding, or starts to, is caught.
 //!
-//! The files are fetched by `cargo xtask testdata`; `PNJ2K_CONFORMANCE`
-//! names the directory. Run the test in release: the time each file is
-//! allowed assumes an optimised decoder.
+//! A second test reads every file's headers against the dumps OpenJPEG's
+//! own tests keep of them.
+//!
+//! The files and the dumps are fetched by `cargo xtask testdata`;
+//! `PNJ2K_CONFORMANCE` names the directory. Run the tests in release: the
+//! time each file is allowed assumes an optimised decoder.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -519,5 +522,133 @@ fn every_file_decodes_or_fails_cleanly() {
             failures.push(format!("{name}: in EXPECTED, but not in the data"));
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The `key=value` fields of an `opj_dump` header dump, in order.
+fn dump_fields(text: &str) -> Vec<(&str, &str)> {
+    text.split(|c: char| c.is_whitespace() || c == ',')
+        .filter_map(|word| word.split_once('='))
+        .collect()
+}
+
+/// What a header dump says, read field by field in the order `opj_dump`
+/// writes them: the image, then the main header's tiling and coding style.
+#[derive(Debug, PartialEq, Eq)]
+struct Dumped {
+    /// x0, y0, x1, y1.
+    area: [u64; 4],
+    /// Each component's dx, dy, precision and signedness.
+    comps: Vec<[u64; 4]>,
+    /// Tile width, tile height and the number of tiles.
+    tiles: [u64; 3],
+    /// Progression order, layers and the colour transform.
+    coding: [u64; 3],
+}
+
+fn read_dump(text: &str) -> Option<Dumped> {
+    let fields = dump_fields(text);
+    let mut at = 0;
+    let mut next = |key: &str| -> Option<u64> {
+        let i = at + fields[at..].iter().position(|(k, _)| *k == key)?;
+        at = i + 1;
+        fields[i].1.parse().ok()
+    };
+    let area = [next("x0")?, next("y0")?, next("x1")?, next("y1")?];
+    let n = next("numcomps")?;
+    let comps = (0..n.min(16384))
+        .map(|_| Some([next("dx")?, next("dy")?, next("prec")?, next("sgnd")?]))
+        .collect::<Option<Vec<_>>>()?;
+    let (tdx, tdy) = (next("tdx")?, next("tdy")?);
+    let tiles = [tdx, tdy, next("tw")? * next("th")?];
+    let coding = [next("prg")?, next("numlayers")?, next("mct")?];
+    Some(Dumped {
+        area,
+        comps,
+        tiles,
+        coding,
+    })
+}
+
+/// What pnj2k reads from the same headers, in a dump's terms.
+fn as_dumped(cs: &Codestream) -> Dumped {
+    let info = cs.info();
+    let (x0, y0) = (u64::from(info.x_offset), u64::from(info.y_offset));
+    let progression = [
+        pnj2k::Progression::Lrcp,
+        pnj2k::Progression::Rlcp,
+        pnj2k::Progression::Rpcl,
+        pnj2k::Progression::Pcrl,
+        pnj2k::Progression::Cprl,
+    ]
+    .iter()
+    .position(|&p| p == info.progression)
+    .map_or(u64::MAX, |p| p as u64);
+    Dumped {
+        area: [
+            x0,
+            y0,
+            x0 + u64::from(info.width),
+            y0 + u64::from(info.height),
+        ],
+        comps: cs
+            .components()
+            .iter()
+            .map(|c| {
+                [
+                    u64::from(c.dx),
+                    u64::from(c.dy),
+                    u64::from(c.precision),
+                    u64::from(c.signed),
+                ]
+            })
+            .collect(),
+        tiles: [
+            u64::from(info.tile_width),
+            u64::from(info.tile_height),
+            u64::from(info.tiles),
+        ],
+        coding: [
+            progression,
+            u64::from(info.layers),
+            u64::from(info.colour_transform),
+        ],
+    }
+}
+
+/// Every nonregression file that both pnj2k and OpenJPEG's `opj_dump` read
+/// the headers of (its dump in `baseline/nonregression/opj_v2_*.txt`): the
+/// image's area, each component's subsampling, precision and signedness,
+/// the tiling, and the main header's progression order, layers and colour
+/// transform are the same.
+#[test]
+#[ignore = "needs the test data: set PNJ2K_CONFORMANCE (cargo xtask testdata)"]
+fn headers_read_as_openjpeg_dumps_them() {
+    let dir = data_dir();
+    let inputs = dir.join("input").join("nonregression");
+    let dumps = dir.join("baseline").join("nonregression");
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for name in files(&inputs) {
+        let stem = name.rsplit('/').next().unwrap_or(&name);
+        let stem = stem.rsplit_once('.').map_or(stem, |(s, _)| s);
+        let Ok(text) = fs::read_to_string(dumps.join(format!("opj_v2_{stem}.txt"))) else {
+            continue;
+        };
+        let Some(theirs) = read_dump(&text) else {
+            continue;
+        };
+        let data = fs::read(inputs.join(&name)).unwrap();
+        let Ok(cs) = Codestream::parse(&data, Mode::Lenient) else {
+            continue;
+        };
+        compared += 1;
+        let ours = as_dumped(&cs);
+        if ours != theirs {
+            failures.push(format!("{name}: pnj2k {ours:?}, opj_dump {theirs:?}"));
+        }
+    }
+    eprintln!("{compared} headers compared");
+    assert!(compared > 50, "{compared} headers compared");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
