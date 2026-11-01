@@ -175,9 +175,11 @@ Life textures drawn from one viewer's cache:
   region-of-interest shift can give, decodes its 62 most significant
   planes and drops the passes of the rest, as T.803 A.1.6 allows: its
   highest compliance class asks a decoder for 30.
-- The encoder writes only Second Life's upload profile, as a raw
-  codestream, from 8-bit samples of 1 to 16 channels and up to 32,768
-  samples per side.
+- The encoder writes raw codestreams, not JP2 files. A lossless encode
+  needing more than Part 1's 37 magnitude bit-planes, a region of interest
+  shifting a code-block past the 62 bit-planes pnj2k decodes, and a layer
+  of every pass that would leave a code-block passes short, a packet
+  adding at most 164 (T.800 Table B.4), are refused with an error.
 - The C API's structs have 64-bit layouts, and the C library builds only
   for 64-bit targets.
 

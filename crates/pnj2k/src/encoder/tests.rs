@@ -656,5 +656,7 @@ proptest! {
 
 mod geometry;
 mod precision;
+mod profiles;
+mod roi;
 mod styles;
 mod targets;

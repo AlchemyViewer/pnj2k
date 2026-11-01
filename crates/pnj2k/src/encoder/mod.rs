@@ -20,6 +20,7 @@ mod packets;
 mod params;
 mod plan;
 mod prepare;
+mod roi;
 mod samples;
 mod source;
 mod vector;
@@ -73,6 +74,8 @@ pub(crate) struct Band {
     pub(crate) blocks: u32,
     /// The code-block style.
     pub(crate) style: u8,
+    /// Its component's region of interest shift (RGN's SPrgn), 0 for none.
+    pub(crate) roi: u8,
     /// The quantisation step's exponent and mantissa (QCD), and the
     /// magnitude bit-planes they give with the guard bits (Mb).
     pub(crate) eps: u8,
@@ -93,6 +96,9 @@ pub(crate) struct Band {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Block {
     pub(crate) planes: u8,
+    /// Its bit-planes before a region of interest's shift: those the
+    /// band's Mb must hold.
+    pub(crate) depth: u8,
     pub(crate) data: usize,
     /// Its first point in [`Coded::hull`], and how many it has.
     pub(crate) hull: u32,
@@ -151,6 +157,8 @@ pub(crate) struct Coded {
     pub(crate) guard_bits: Vec<u8>,
     /// Each tile's samples, every component's together.
     pub(crate) samples: Vec<u64>,
+    /// Each component's region of interest shift, 0 for none.
+    pub(crate) roi: Vec<u8>,
 }
 
 impl Coded {
@@ -246,6 +254,9 @@ pub struct Encoder {
     quantised: Vec<u32>,
     /// A deep code-block's magnitudes, the sign in bit 63.
     wide: Vec<u64>,
+    /// For each component a region of interest applies to, the current
+    /// tile's mask of the coefficients it needs.
+    roi_masks: Vec<Vec<bool>>,
     alloc: alloc::Allocator,
     /// Bytes of hull segments coded so far by their slope, for the bound on
     /// the last layer's threshold.
@@ -274,6 +285,7 @@ impl Encoder {
             lens: Vec::new(),
             quantised: Vec::new(),
             wide: Vec::new(),
+            roi_masks: Vec::new(),
             alloc: alloc::Allocator::default(),
             forecast: Vec::new(),
             spare: Vec::new(),
@@ -325,7 +337,6 @@ impl Encoder {
     pub fn encode_into(&mut self, image: &ImageRef<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
         let result = check(image)
             .and_then(|()| self.params.check())
-            .and_then(|()| refuse_unbuilt(&self.params))
             .and_then(|()| {
                 let params = self.params.clone();
                 let mut prepared = std::mem::take(&mut self.prepared);
@@ -412,7 +423,6 @@ impl Encoder {
         let result = image
             .check()
             .and_then(|()| self.params.check())
-            .and_then(|()| refuse_unbuilt(&self.params))
             .and_then(|()| {
                 if self.params.size.is_some() || self.params.fill_transparent {
                     return Err(Error::InvalidParameter(
@@ -560,6 +570,7 @@ impl Encoder {
         let targets = targets(raw, params, plan);
         let layers = targets.len() as u16;
         self.layout(params, plan, layers)?;
+        self.roi_shifts(src, params, plan)?;
         // The last layer's budget bounds what any layer can take; a last
         // layer of every pass takes everything. Below 64 KB the budget is
         // left alone: skipping saves little there, and the fill after each
@@ -583,11 +594,12 @@ impl Encoder {
         };
         for t in 0..self.coded.tiles.len() {
             let rects = comp_rects(&self.coded.tiles[t].layout);
-            if !transformed {
+            if !transformed || params.roi.is_some() {
                 self.planes.fill(self.level, src, plan, &rects)?;
                 self.planes
                     .transform(self.level, &mut self.forward, plan, &rects);
             }
+            self.roi_masks(params, plan, t, &rects);
             self.code_tile(
                 plan,
                 t,
@@ -643,6 +655,7 @@ impl Encoder {
             self.planes.fill(self.level, src, plan, &rects)?;
             self.planes
                 .transform(self.level, &mut self.forward, plan, &rects);
+            self.roi_masks(params, plan, t, &rects);
             self.code_tile(plan, t, &rects, None, None, &mut skip, false, false)?;
         }
         self.set_guard_bits(plan)?;
@@ -654,6 +667,7 @@ impl Encoder {
             tlm: params.markers.contains(Markers::TLM),
         };
         out.clear();
+        self.alloc.start(params);
         let tlm_at = write::main_header(out, &header, &self.coded, true);
         let main = out.len() as u64;
         let area = |t: usize| plan.tile_rect(t as u32).area();
@@ -689,6 +703,7 @@ impl Encoder {
             self.planes.fill(self.level, src, plan, &rects)?;
             self.planes
                 .transform(self.level, &mut self.forward, plan, &rects);
+            self.roi_masks(params, plan, t, &rects);
             self.code_tile(
                 plan,
                 t,
@@ -700,9 +715,7 @@ impl Encoder {
                 psnr,
             )?;
             let at = out.len() as u64;
-            let (done, parts) =
-                self.alloc
-                    .run_tile(&self.coded, t, &tile_targets, 0, params, out)?;
+            let (done, parts) = self.alloc.run_tile(&self.coded, t, &tile_targets, 0, out)?;
             if t == 0 {
                 header_bytes = at + done.header_bytes;
             }
@@ -718,7 +731,12 @@ impl Encoder {
             self.coded.lens.clear();
         }
         write::patch_tlm(out, &tlm_at, &psots);
+        let added = self.alloc.finish_main(out, main as usize)? as u64;
         out.extend_from_slice(&[0xFF, 0xD9]);
+        for e in &mut ends {
+            *e += added;
+        }
+        header_bytes += added;
         if let Some(last) = ends.last_mut() {
             *last += 2;
         }
@@ -759,6 +777,7 @@ impl Encoder {
             let rect = plan.tile_rect(t);
             let mut layout = Tile::default();
             layout.layout_with(&plan.siz, &limits, rect, &tp)?;
+            plan.check_precincts(params.profile, &layout)?;
             let packets = walk(&mut self.walk, &mut layout, rect, &tp)?;
             let parts = tile_parts(&packets, params.tile_parts, t)?;
             let first_band = coded.bands.len();
@@ -819,6 +838,7 @@ impl Encoder {
                             bh: lb.bh,
                             blocks: (blocks + lb.blocks as usize) as u32,
                             style: comp.style.block_style,
+                            roi: 0,
                             eps,
                             mant,
                             mb: 0,
@@ -931,8 +951,10 @@ impl Encoder {
                 // Magnitudes in 32 bits where they fit, the sign in bit 31;
                 // where a deep component's may not, or one reached the sign
                 // bit, in 64.
-                let mut wide = comp.kind.wide();
+                let shift = u32::from(self.coded.roi[c]);
+                let mut wide = comp.kind.wide() || shift > 0;
                 let mut planes = 0;
+                let mut depth = 0;
                 if !wide {
                     self.quantised.resize(cw * ch, 0);
                     let mut or = 0;
@@ -943,6 +965,7 @@ impl Encoder {
                     }
                     wide = or & block::NEG != 0;
                     planes = (32 - or.leading_zeros()).saturating_sub(frac);
+                    depth = planes;
                 }
                 if wide {
                     self.wide.resize(cw * ch, 0);
@@ -958,9 +981,45 @@ impl Encoder {
                         )));
                     }
                     planes = (64 - or.leading_zeros()).saturating_sub(frac);
+                    depth = planes;
+                    if shift > 0 {
+                        // The region's coefficients' bit-planes shifted
+                        // above every other's, their fraction bits left
+                        // below plane 0, so that one less than a step stays
+                        // insignificant rather than passing for background.
+                        let mask = &self.roi_masks[c];
+                        let fraction = (1u64 << frac) - 1;
+                        let mut or = 0;
+                        for y in 0..ch {
+                            let at = (y0 + y) * w + x0;
+                            for (v, &inside) in self.wide[y * cw..(y + 1) * cw]
+                                .iter_mut()
+                                .zip(&mask[at..at + cw])
+                            {
+                                let mag = *v & !kernels::NEG_64;
+                                if inside && mag >> frac != 0 {
+                                    // Shifted, they fit 63 bits with their
+                                    // fraction, and the bit-planes coded
+                                    // the 62 a decoder holds (MAX_PLANES).
+                                    let bits = 64 - mag.leading_zeros() + shift;
+                                    if bits > 63 || bits - frac > crate::tier1::MAX_PLANES {
+                                        return Err(Error::InvalidParameter(format!(
+                                            "component {c}'s region of interest shift of {shift}: its \
+                                             coefficients pass 62 bit-planes"
+                                        )));
+                                    }
+                                    let shifted = (mag >> frac) << shift << frac | mag & fraction;
+                                    *v = *v & kernels::NEG_64 | shifted;
+                                }
+                                or |= *v & !kernels::NEG_64;
+                            }
+                        }
+                        planes = (64 - or.leading_zeros()).saturating_sub(frac);
+                    }
                 }
                 if !code {
                     self.coded.blocks[index].planes = planes as u8;
+                    self.coded.blocks[index].depth = depth as u8;
                     continue;
                 }
                 let data = self.coded.data.len();
@@ -1043,6 +1102,7 @@ impl Encoder {
                 };
                 self.coded.blocks[index] = Block {
                     planes: planes as u8,
+                    depth: depth as u8,
                     data,
                     hull,
                     points: (self.coded.hull.len() as u32 - hull) as u8,
@@ -1091,7 +1151,7 @@ impl Encoder {
                     let first = band.blocks as usize;
                     let planes = coded.blocks[first..first + (band.bw * band.bh) as usize]
                         .iter()
-                        .map(|b| b.planes)
+                        .map(|b| b.depth)
                         .max()
                         .unwrap_or(0);
                     let m = &mut most[g][k];
@@ -1149,6 +1209,147 @@ impl Encoder {
         }
         Ok(())
     }
+}
+
+impl Encoder {
+    /// Each component's region of interest shift (T.800 H.2.2): one more
+    /// than the most bit-planes any of its coefficients outside the region
+    /// has, over every tile, so that the region's shifted above them are
+    /// told apart by their size alone; 0 for components the region leaves
+    /// alone or holds no coefficient of, or whose coefficients outside it
+    /// are all zero. The most bit-planes is the least shift H.1 allows,
+    /// but OpenJPEG 2.5 tests the magnitudes it decodes at twice their
+    /// value against 2^s, taking a coefficient outside the region in its
+    /// top plane for one of the region; one more plane keeps it apart. A
+    /// pass over every tile, transformed and quantised, finds them.
+    fn roi_shifts(
+        &mut self,
+        src: Source<'_>,
+        params: &EncodeParams,
+        plan: &Plan,
+    ) -> Result<(), Error> {
+        let n = plan.comps.len();
+        self.coded.roi = vec![0; n];
+        if params.roi.is_none() {
+            return Ok(());
+        }
+        let mut most = vec![0u32; n];
+        let mut held = vec![false; n];
+        for t in 0..self.coded.tiles.len() {
+            let rects = comp_rects(&self.coded.tiles[t].layout);
+            self.planes.fill(self.level, src, plan, &rects)?;
+            self.planes
+                .transform(self.level, &mut self.forward, plan, &rects);
+            self.roi_masks(params, plan, t, &rects);
+            for (h, mask) in held.iter_mut().zip(&self.roi_masks) {
+                *h |= mask.contains(&true);
+            }
+            let tile = &self.coded.tiles[t];
+            let first = tile.bands;
+            let count = tile.layout.bands.len();
+            for bi in first..first + count {
+                let band = self.coded.bands[bi];
+                let c = usize::from(band.comp);
+                if self.roi_masks[c].is_empty() {
+                    continue;
+                }
+                let comp = &plan.comps[c];
+                let irreversible = !comp.style.reversible;
+                let frac = if irreversible { kernels::FRAC } else { 0 };
+                let crect = rects[c];
+                let w = crect.width() as usize;
+                let m64 = band_multiplier(&band, comp, crect, plan.siz.components[c].precision);
+                for k in 0..(band.bw * band.bh) as usize {
+                    let index = band.blocks as usize + k;
+                    let rect =
+                        self.coded.tiles[t].layout.blocks[index - self.coded.tiles[t].blocks].rect;
+                    let x0 = band.px + (rect.x0 - band.rect.x0) as usize;
+                    let y0 = band.py + (rect.y0 - band.rect.y0) as usize;
+                    let (cw, ch) = (rect.width() as usize, rect.height() as usize);
+                    self.wide.resize(cw * ch, 0);
+                    let mut or = 0;
+                    for y in 0..ch {
+                        let at = (y0 + y) * w + x0;
+                        let out = &mut self.wide[y * cw..(y + 1) * cw];
+                        self.planes.quantise_wide(comp.kind, c, at, out, m64);
+                        for (v, &inside) in out.iter().zip(&self.roi_masks[c][at..at + cw]) {
+                            if !inside {
+                                or |= v & !kernels::NEG_64;
+                            }
+                        }
+                    }
+                    most[c] = most[c].max((64 - or.leading_zeros()).saturating_sub(frac));
+                }
+            }
+        }
+        let name = match params.profile {
+            Profile::Unrestricted => None,
+            Profile::Zero => Some("Profile 0"),
+            Profile::One => Some("Profile 1"),
+        };
+        for (c, m) in most.into_iter().enumerate() {
+            let m = if held[c] && m > 0 { m + 1 } else { 0 };
+            match name {
+                Some(name) if m > 37 => {
+                    return Err(Error::InvalidParameter(format!(
+                        "{name}: component {c}'s region of interest shift of {m}, past 37 \
+                         (T.800 Table A.45)"
+                    )));
+                }
+                None if m > 255 => {
+                    return Err(Error::InvalidParameter(format!(
+                        "component {c}'s region of interest shift of {m}, past the 255 RGN carries"
+                    )));
+                }
+                _ => {}
+            }
+            self.coded.roi[c] = m as u8;
+        }
+        let roi = self.coded.roi.clone();
+        for band in &mut self.coded.bands {
+            band.roi = roi[usize::from(band.comp)];
+        }
+        Ok(())
+    }
+
+    /// The current tile's region of interest masks, `rects` its
+    /// tile-components: one for each component the region applies to,
+    /// empty for the rest.
+    fn roi_masks(&mut self, params: &EncodeParams, plan: &Plan, _t: usize, rects: &[Rect]) {
+        let n = plan.comps.len();
+        self.roi_masks.resize_with(n, Vec::new);
+        for (c, comp) in plan.comps.iter().enumerate() {
+            self.roi_masks[c].clear();
+            let Some(roi) = params.roi.as_ref().filter(|r| r.takes(c as u16)) else {
+                continue;
+            };
+            let sep = &plan.siz.components[c];
+            let origin = (plan.siz.x0, plan.siz.y0);
+            self.roi_masks[c] = roi::mask(
+                rects[c],
+                (u32::from(sep.dx), u32::from(sep.dy)),
+                comp.style.levels,
+                comp.style.reversible,
+                |x, y| roi.contains(x, y, origin),
+            );
+        }
+    }
+}
+
+/// The multiplier that takes `band`'s samples, as the transform left them
+/// in tile-component `crect`, to quantised magnitudes with their fraction
+/// bits.
+fn band_multiplier(band: &Band, comp: &plan::CompPlan, crect: Rect, precision: u8) -> f64 {
+    if comp.style.reversible {
+        return 1.0;
+    }
+    let regions: Vec<Rect> = (0..=comp.style.levels)
+        .map(|j| rect_at_level(crect, u32::from(j)))
+        .collect();
+    let (xh, yh) = band.orient.offsets();
+    let scale = band_scale(&regions, band.level, xh == 1, yh == 1);
+    let delta = step_size(band.eps, band.mant, band.orient, precision);
+    scale / delta * f64::from(1u32 << kernels::FRAC)
 }
 
 /// Whether components `c` and `d` are quantised alike: the same
@@ -1252,26 +1453,6 @@ fn tile_parts(packets: &[Packet], mode: TileParts, t: u32) -> Result<Vec<u32>, E
         )));
     }
     Ok(parts)
-}
-
-/// Refuses what the encoder does not write yet.
-fn refuse_unbuilt(p: &EncodeParams) -> Result<(), Error> {
-    let not_yet = |what: &str| Err(Error::InvalidParameter(format!("{what}: not written yet")));
-    if p.markers.contains(Markers::SOP)
-        || p.markers.contains(Markers::EPH)
-        || p.markers.contains(Markers::PLM)
-        || p.markers.contains(Markers::PPM)
-        || p.markers.contains(Markers::PPT)
-    {
-        return not_yet("markers other than PLT and TLM");
-    }
-    if p.profile != Profile::Unrestricted {
-        return not_yet("a declared profile");
-    }
-    if p.roi.is_some() {
-        return not_yet("a region of interest");
-    }
-    Ok(())
 }
 
 fn check(image: &ImageRef<'_>) -> Result<(), Error> {

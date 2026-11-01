@@ -229,11 +229,16 @@ assert_eq!(image.width(), 256);
   tile-parts, any decomposition levels, any code-block size and coding
   style, precincts, progression and progression changes, expounded or
   derived quantisation, per component, layers by bytes, slope, PSNR or
-  every pass, with TLM, PLT and component registration. A lossless encode whose coefficients need more magnitude
-  bit-planes than Part 1 describes (37), which only components of more
-  than 33 bits can, is refused with [`Error::InvalidParameter`]. SOP, EPH,
-  PLM, PPM and PPT, declared profiles and regions of interest are refused
-  with [`Error::InvalidParameter`] until they are written.
+  every pass, every optional marker segment Part 1 defines (SOP, EPH,
+  TLM, PLT, PLM, PPM, PPT, CRG), Profile 0 and Profile 1, and regions of
+  interest by the maxshift method. These are refused with
+  [`Error::InvalidParameter`]: a lossless encode whose coefficients need
+  more magnitude bit-planes than Part 1 describes (37), which only
+  components of more than 33 bits can; a region of interest shifting a
+  code-block past the 62 bit-planes pnj2k decodes; and a layer of every
+  pass after which a code-block would still lack passes, a packet adding
+  at most 164 to a code-block (T.800 Table B.4), as only a large shift
+  makes it. A declared profile refuses what breaks it.
 - A comment can hold only what ISO/IEC 8859-15 (Latin-9) can encode;
   other text is refused with [`Error::InvalidRequest`].
 - A parse or decode keeps the first 256 distinct warnings and drops the

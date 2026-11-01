@@ -39,11 +39,12 @@ fn spcod(out: &mut Vec<u8>, style: &CodingStyle, precincts: bool) {
     }
 }
 
-/// SOC, SIZ, COD, COC, QCD, QCC, POC, CRG, TLM and COM, in that order: the
+/// SOC, SIZ, COD, COC, QCD, QCC, POC, RGN, CRG, TLM and COM, in that order: the
 /// image, its tiles and components; the coding style of the first
 /// component in COD and of each component that differs from it in a COC;
 /// the quantisation of the first component in QCD and of each that differs
-/// in a QCC; the progression order changes; the component registration;
+/// in a QCC; the progression order changes; each region of interest shift;
+/// the component registration;
 /// the tile-parts' lengths, written as zeros for [`patch_tlm`] to fill;
 /// the comments. Gives where each tile-part's length lies in `out`, in the
 /// order the tile-parts are written, tile by tile where `by_tile`.
@@ -122,6 +123,15 @@ pub(crate) fn main_header(
             body.push(progression_byte(p.progression));
         }
         marker(out, 0xFF5F, &body);
+    }
+    for (c, &shift) in coded.roi.iter().enumerate() {
+        if shift > 0 {
+            // Maxshift (Srgn 0) by `shift` bit-planes (A.6.3).
+            body.clear();
+            comp_bytes(&mut body, c);
+            body.extend_from_slice(&[0, shift]);
+            marker(out, 0xFF5E, &body);
+        }
     }
     if !plan.registration.is_empty() {
         body.clear();
@@ -262,20 +272,58 @@ pub(crate) fn plt_len(lens: &[u32]) -> usize {
     total + 5 * segments
 }
 
-fn plt_bytes(len: u32) -> usize {
+/// The bytes one packet length takes in PLT or PLM (Table A.36): seven
+/// bits a byte.
+pub(crate) fn plt_bytes(len: u32) -> usize {
     (super::packets::bit_len(len).max(1)).div_ceil(7) as usize
 }
 
+/// The most packet header bytes one PPT, PLM or PPM segment holds: its
+/// length field less the length's and the index's bytes.
+const SEGMENT: usize = 65_535 - 3;
+
+/// The bytes the PPT segments for packet headers of `heads` bytes take,
+/// split as [`tile_header`] splits them: a segment ends with a whole
+/// packet header, so it closes before the header that would take it past
+/// [`SEGMENT`]. Each segment adds its marker, length and index.
+pub(crate) fn ppt_len(heads: &[u32]) -> usize {
+    if heads.is_empty() {
+        return 0;
+    }
+    let (mut total, mut segments, mut seg) = (0, 1, 0);
+    for &h in heads {
+        let h = h as usize;
+        if seg + h > SEGMENT && seg > 0 {
+            segments += 1;
+            seg = 0;
+        }
+        seg += h;
+        total += h;
+    }
+    total + 5 * segments
+}
+
 /// SOT for tile `tile`'s tile-part `part` of `parts`, of `body` bytes of
-/// packets, PLT where given, and SOD; or, writing nothing, an error where
-/// the tile-part is longer than SOT's length (Psot) can say.
+/// packets; PPT, where given, holding its packets' headers, `packed`, each
+/// `heads` long, indexed on from the tile's PPT segments so far, `index`;
+/// PLT where given; and SOD. Or, writing nothing, an error where the
+/// tile-part is longer than SOT's length (Psot) can say, or the tile's
+/// headers need more PPT segments than their index counts.
 pub(crate) fn tile_header(
     out: &mut Vec<u8>,
     (tile, part, parts): (u16, u8, u8),
+    ppt: Option<(&[u8], &[u32], &mut usize)>,
     plt: Option<&[u32]>,
     body: usize,
 ) -> Result<(), Error> {
-    let psot = tile_header_len(plt)
+    let mut segs = Vec::new();
+    if let Some((packed, heads, index)) = ppt {
+        // Indexed through the tile, which OpenJPEG asks of them, and which
+        // orders them within each header too, as T.800 A.7.5 has it.
+        let what = "PPT segments in a tile";
+        *index = split(&mut segs, 0xFF61, packed, heads, *index, what)?;
+    }
+    let psot = (tile_header_len(plt) + segs.len())
         .checked_add(body)
         .and_then(|n| u32::try_from(n).ok())
         .ok_or(Error::InvalidRequest(
@@ -285,6 +333,7 @@ pub(crate) fn tile_header(
     out.extend_from_slice(&tile.to_be_bytes());
     out.extend_from_slice(&psot.to_be_bytes());
     out.extend_from_slice(&[part, parts]);
+    out.extend_from_slice(&segs);
     if let Some(lens) = plt {
         let mut seg = Vec::new();
         let mut index = 0u8;
@@ -300,14 +349,150 @@ pub(crate) fn tile_header(
             if seg.len() + n > PLT_SEGMENT {
                 flush(&mut seg, out, &mut index);
             }
-            for i in (0..n).rev() {
-                let group = (l >> (7 * i)) as u8 & 0x7F;
-                seg.push(if i > 0 { group | 0x80 } else { group });
-            }
+            push_length(&mut seg, l);
         }
         flush(&mut seg, out, &mut index);
     }
     out.extend_from_slice(&[0xFF, 0x93]);
+    Ok(())
+}
+
+/// A packet length in seven-bit groups, most significant first, each but
+/// the last flagged (Table A.36).
+fn push_length(seg: &mut Vec<u8>, l: u32) {
+    let n = plt_bytes(l);
+    for i in (0..n).rev() {
+        let group = (l >> (7 * i)) as u8 & 0x7F;
+        seg.push(if i > 0 { group | 0x80 } else { group });
+    }
+}
+
+/// `packed`, packet headers each `heads` long, as segments of `code`, each
+/// ending with a whole header and indexed from `first`, giving the index
+/// after the last; or an error, naming `what`, past 256 of them or for a
+/// header longer than one holds.
+fn split(
+    out: &mut Vec<u8>,
+    code: u16,
+    packed: &[u8],
+    heads: &[u32],
+    first: usize,
+    what: &str,
+) -> Result<usize, Error> {
+    let mut index = first;
+    let mut body = vec![index as u8];
+    let mut at = 0;
+    for &h in heads {
+        let h = h as usize;
+        if h > SEGMENT {
+            return Err(Error::InvalidParameter(format!(
+                "a packet header of {h} bytes: {what} hold {SEGMENT}"
+            )));
+        }
+        if body.len() - 1 + h > SEGMENT {
+            marker(out, code, &body);
+            index += 1;
+            body = vec![index as u8];
+        }
+        body.extend_from_slice(&packed[at..at + h]);
+        at += h;
+    }
+    if index > 255 {
+        return Err(Error::InvalidParameter(format!(
+            "{} {what}: at most 256",
+            index + 1
+        )));
+    }
+    marker(out, code, &body);
+    Ok(index + 1)
+}
+
+/// PLM segments holding the packet lengths of every tile-part, `parts` in
+/// the order written: each tile-part's bytes of lengths (Nplm) and the
+/// lengths, a tile-part never split; or an error where one needs more than
+/// the 255 bytes Nplm counts, or the lengths more than 256 segments.
+pub(crate) fn plm(out: &mut Vec<u8>, parts: &[Vec<u32>]) -> Result<(), Error> {
+    let mut index = 0usize;
+    let mut body = vec![0];
+    for (i, lens) in parts.iter().enumerate() {
+        let mut part = Vec::new();
+        for &l in lens {
+            push_length(&mut part, l);
+        }
+        if part.len() > 255 {
+            return Err(Error::InvalidParameter(format!(
+                "PLM for tile-part {i}, whose packet lengths take {} bytes: Nplm counts 255",
+                part.len()
+            )));
+        }
+        if body.len() - 1 + 1 + part.len() > SEGMENT {
+            marker(out, 0xFF57, &body);
+            index += 1;
+            body = vec![index as u8];
+        }
+        body.push(part.len() as u8);
+        body.extend_from_slice(&part);
+    }
+    if index > 255 {
+        return Err(Error::InvalidParameter(format!(
+            "{} PLM segments: at most 256",
+            index + 1
+        )));
+    }
+    marker(out, 0xFF57, &body);
+    Ok(())
+}
+
+/// PPM segments holding every packet header, `packed`, each `heads` long,
+/// the tile-parts' counts of them `parts` in the order written: each
+/// tile-part's bytes of headers (Nppm) and the headers, a segment ending
+/// with a whole header and the next carrying on where it ended; or an
+/// error past 256 segments.
+pub(crate) fn ppm(
+    out: &mut Vec<u8>,
+    packed: &[u8],
+    heads: &[u32],
+    parts: &[u32],
+) -> Result<(), Error> {
+    let mut index = 0usize;
+    let mut body = vec![0];
+    let (mut at, mut next) = (0, 0);
+    for &count in parts {
+        let part = &heads[next..next + count as usize];
+        next += count as usize;
+        let bytes: u32 = part.iter().sum();
+        // Nppm with the tile-part's first header, or with none.
+        let first = part.first().map_or(0, |&h| h as usize);
+        if body.len() - 1 + 4 + first > SEGMENT {
+            marker(out, 0xFF60, &body);
+            index += 1;
+            body = vec![index as u8];
+        }
+        body.extend_from_slice(&bytes.to_be_bytes());
+        for &h in part {
+            let h = h as usize;
+            if h > SEGMENT - 4 {
+                return Err(Error::InvalidParameter(format!(
+                    "a packet header of {h} bytes: PPM segments hold {}",
+                    SEGMENT - 4
+                )));
+            }
+            if body.len() - 1 + h > SEGMENT {
+                marker(out, 0xFF60, &body);
+                index += 1;
+                body = vec![index as u8];
+            }
+            body.extend_from_slice(&packed[at..at + h]);
+            at += h;
+        }
+    }
+    if index > 255 {
+        return Err(Error::InvalidParameter(format!(
+            "{} PPM segments: at most 256",
+            index + 1
+        )));
+    }
+    marker(out, 0xFF60, &body);
     Ok(())
 }
 
@@ -321,19 +506,22 @@ mod tests {
         let one = (0, 0, 1);
         for body in [0usize, (1 << 32) - 16, (1 << 32) - 15] {
             let mut out = Vec::new();
-            tile_header(&mut out, one, None, body).unwrap();
+            tile_header(&mut out, one, None, None, body).unwrap();
             assert_eq!(u64::from(psot(&out)), 14 + body as u64, "{body}");
         }
         for body in [(1usize << 32) - 14, 1 << 33, usize::MAX] {
             let mut out = Vec::new();
-            assert!(tile_header(&mut out, one, None, body).is_err(), "{body}");
+            assert!(
+                tile_header(&mut out, one, None, None, body).is_err(),
+                "{body}"
+            );
             assert!(out.is_empty());
         }
         // Packet lengths count against it too.
         let lens = [1u32; 100];
         let most = (1usize << 32) - 1 - tile_header_len(Some(&lens));
-        assert!(tile_header(&mut Vec::new(), one, Some(&lens), most).is_ok());
-        assert!(tile_header(&mut Vec::new(), one, Some(&lens), most + 1).is_err());
+        assert!(tile_header(&mut Vec::new(), one, None, Some(&lens), most).is_ok());
+        assert!(tile_header(&mut Vec::new(), one, None, Some(&lens), most + 1).is_err());
     }
 
     #[test]
@@ -343,7 +531,7 @@ mod tests {
         for (n, len) in [(1, 1), (43_333, 20_000), (13_001, u32::MAX), (100_000, 127)] {
             let lens = vec![len; n];
             let mut out = Vec::new();
-            tile_header(&mut out, (0, 0, 1), Some(&lens), 0).unwrap();
+            tile_header(&mut out, (0, 0, 1), None, Some(&lens), 0).unwrap();
             assert_eq!(out.len(), tile_header_len(Some(&lens)), "{n} of {len}");
         }
     }

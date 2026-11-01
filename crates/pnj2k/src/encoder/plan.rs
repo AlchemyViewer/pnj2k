@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use super::params::{Content, EncodeParams, Quantisation};
+use super::params::{
+    BlockStyle, Content, EncodeParams, Markers, Profile, Quantisation, TileAllocation, TileParts,
+};
 use super::samples::Kind;
 use crate::codestream::{CodingStyle, CompList, Poc, Quant, Rect, Siz};
 use crate::tile::{CompParams, TileParams};
@@ -112,7 +114,8 @@ impl Plan {
                 let (x, y) = comp.style.precinct(r);
                 if comp.precincts && (x == 0 || y == 0) {
                     return Err(invalid(format!(
-                        "component {c}'s precinct exponents ({x}, {y}) at resolution {r}: at                          least 1 past the lowest resolution (T.800 A.21)"
+                        "component {c}'s precinct exponents ({x}, {y}) at resolution {r}: at \
+                         least 1 past the lowest resolution (T.800 A.21)"
                     )));
                 }
             }
@@ -156,6 +159,27 @@ impl Plan {
                 mct && c < 3,
             );
         }
+        if let Some(roi) = &params.roi {
+            if let Some(&c) = roi
+                .components
+                .iter()
+                .flatten()
+                .find(|&&c| usize::from(c) >= n)
+            {
+                return Err(invalid(format!(
+                    "a region of interest on component {c} of an image of {n} components"
+                )));
+            }
+            if let Some((w, h, _)) = &roi.mask
+                && (*w, *h) != (shape.x1 - shape.x0, shape.y1 - shape.y0)
+            {
+                return Err(invalid(format!(
+                    "a region of interest mask of {w}x{h} for an image of {}x{}",
+                    shape.x1 - shape.x0,
+                    shape.y1 - shape.y0
+                )));
+            }
+        }
         if !params.registration.is_empty() && params.registration.len() != n {
             return Err(invalid(format!(
                 "{} component registration offsets for {n} components",
@@ -175,7 +199,11 @@ impl Plan {
             })
             .collect();
         let siz = Siz {
-            rsiz: 0,
+            rsiz: match params.profile {
+                Profile::Unrestricted => 0,
+                Profile::Zero => 1,
+                Profile::One => 2,
+            },
             x1: shape.x1,
             y1: shape.y1,
             x0: shape.x0,
@@ -188,6 +216,7 @@ impl Plan {
             tiles_y: tiles_y as u32,
             components: shape.comps.clone(),
         };
+        check_profile(params, &siz, &comps)?;
         Ok(Self {
             siz,
             comps,
@@ -234,6 +263,29 @@ impl Plan {
         self.siz.tile_rect(index)
     }
 
+    /// Refuses a Profile 0 tile some resolution of which, of at most
+    /// 128x128, has more than one precinct (T.800 Table A.45).
+    pub(crate) fn check_precincts(
+        &self,
+        profile: Profile,
+        layout: &crate::tile::Tile,
+    ) -> Result<(), Error> {
+        if profile != Profile::Zero {
+            return Ok(());
+        }
+        for res in &layout.resolutions {
+            let (w, h) = (res.rect.width(), res.rect.height());
+            if w <= 128 && h <= 128 && res.pw * res.ph > 1 {
+                return Err(invalid(format!(
+                    "Profile 0: a resolution of {w}x{h} in {}x{} precincts, one at most 128x128 (T.800 \
+                     Table A.45)",
+                    res.pw, res.ph
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The highest resolution any component has, plus one.
     pub(crate) fn resolutions(&self) -> u8 {
         self.comps
@@ -242,6 +294,138 @@ impl Plan {
             .max()
             .unwrap_or(1)
     }
+}
+
+/// Refuses parameters that break the profile they declare (T.800 Table
+/// A.45), as far as the parameters and the image tell: the precincts of
+/// Profile 0 wait for the layout ([`Plan::check_precincts`]).
+fn check_profile(params: &EncodeParams, siz: &Siz, comps: &[CompPlan]) -> Result<(), Error> {
+    let name = match params.profile {
+        Profile::Unrestricted => return Ok(()),
+        Profile::Zero => "Profile 0",
+        Profile::One => "Profile 1",
+    };
+    let fail = |what: String| Err(invalid(format!("{name}: {what} (T.800 Table A.45)")));
+    if siz.x1 >= 1 << 31 || siz.y1 >= 1 << 31 {
+        return fail(format!(
+            "an image reaching {}x{} on the reference grid, below 2^31 each",
+            siz.x1, siz.y1
+        ));
+    }
+    let one_tile = u64::from(siz.tw) + u64::from(siz.tx0) >= u64::from(siz.x1)
+        && u64::from(siz.th) + u64::from(siz.ty0) >= u64::from(siz.y1);
+    for (c, comp) in comps.iter().enumerate() {
+        let (xcb, ycb) = (comp.style.xcb, comp.style.ycb);
+        if xcb > 6 || ycb > 6 {
+            return fail(format!(
+                "component {c}'s code-blocks of {}x{}, at most 64 a side",
+                1 << xcb,
+                1 << ycb
+            ));
+        }
+    }
+    if params.profile == Profile::One {
+        let least = siz
+            .components
+            .iter()
+            .map(|c| c.dx.min(c.dy))
+            .min()
+            .unwrap_or(1);
+        if !one_tile && (siz.tw != siz.th || u64::from(siz.tw) > 1024 * u64::from(least)) {
+            return fail(format!(
+                "tiles of {}x{}: square, at most 1024 times the finest sample separation, or one tile",
+                siz.tw, siz.th
+            ));
+        }
+        // Each tile's lowest resolution of the first four components at
+        // most 128 a side, on the reference grid.
+        let ceil = |v: u32, levels: u8| u64::from(v).div_ceil(1u64 << levels.min(63));
+        for t in 0..siz.tiles() {
+            let r = siz.tile_rect(t);
+            for (c, comp) in comps.iter().enumerate().take(4) {
+                let l = comp.style.levels;
+                let (w, h) = (ceil(r.x1, l) - ceil(r.x0, l), ceil(r.y1, l) - ceil(r.y0, l));
+                if w > 128 || h > 128 {
+                    return fail(format!(
+                        "tile {t}'s lowest resolution of component {c}, {w}x{h}, at most 128x128"
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    if (siz.x0, siz.y0, siz.tx0, siz.ty0) != (0, 0, 0, 0) {
+        return fail("an image or tile grid off the origin".to_owned());
+    }
+    if !one_tile && (siz.tw, siz.th) != (128, 128) {
+        return fail(format!(
+            "tiles of {}x{}: 128x128, or one tile",
+            siz.tw, siz.th
+        ));
+    }
+    for (c, comp) in siz.components.iter().enumerate() {
+        if ![1, 2, 4].contains(&comp.dx) || ![1, 2, 4].contains(&comp.dy) {
+            return fail(format!(
+                "component {c} sampled every {}x{}: 1, 2 or 4",
+                comp.dx, comp.dy
+            ));
+        }
+    }
+    let banned = BlockStyle::BYPASS | BlockStyle::RESET | BlockStyle::VERTICALLY_CAUSAL;
+    for (c, comp) in comps.iter().enumerate() {
+        let (xcb, ycb) = (comp.style.xcb, comp.style.ycb);
+        if xcb != ycb || !(5..=6).contains(&xcb) {
+            return fail(format!(
+                "component {c}'s code-blocks of {}x{}: 32x32 or 64x64",
+                1 << xcb,
+                1 << ycb
+            ));
+        }
+        if comp.style.block_style & banned.bits() != 0 {
+            return fail(format!(
+                "component {c}'s bypass, reset or vertically causal code-blocks"
+            ));
+        }
+        // The lowest resolution of the first four components at most
+        // 128x128.
+        if c < 4 {
+            let d = |v: u32| {
+                let l = u32::from(comp.style.levels);
+                if l >= 32 {
+                    u32::from(v > 0)
+                } else {
+                    v.div_ceil(1 << l)
+                }
+            };
+            let (w, h) = if one_tile {
+                (d(siz.x1) - d(siz.x0), d(siz.y1) - d(siz.y0))
+            } else {
+                (d(128), d(128))
+            };
+            if w > 128 || h > 128 {
+                return fail(format!(
+                    "component {c}'s lowest resolution of {w}x{h}, at most 128x128"
+                ));
+            }
+        }
+    }
+    if params.markers.contains(Markers::PPM) || params.markers.contains(Markers::PPT) {
+        return fail("packed packet headers (PPM, PPT)".to_owned());
+    }
+    if let Some(first) = params.progression_changes.first()
+        && (first.resolutions.start, first.components.start) != (0, 0)
+    {
+        return fail("a first progression change not from resolution 0 and component 0".to_owned());
+    }
+    if params.allocation == TileAllocation::PerTile
+        && params.tile_parts != TileParts::One
+        && !one_tile
+    {
+        return fail(
+            "tile-parts written tile by tile: every tile's first tile-part comes first".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// Component `c`'s parameters: its own where `params` sets them, else the

@@ -17,7 +17,7 @@
 //! layer is decided.
 
 use super::packets::{BitWriter, TagTree, UNKNOWN, bit_len};
-use super::params::EncodeParams;
+use super::params::{EncodeParams, Markers};
 use super::write::{self, Header};
 use super::{Coded, Target, log_slope};
 use crate::Error;
@@ -74,10 +74,20 @@ pub(crate) struct Allocator {
     committed: State,
     trial: State,
     bits: BitWriter,
-    /// Every committed packet's bytes, and where each packet slot's lie:
-    /// a slot per tile, layer and precinct.
+    /// Every committed packet's bytes, its header (with EPH) first, and
+    /// where each packet slot's lie: a slot per tile, layer and precinct,
+    /// holding where its bytes start, its header's bytes and all its
+    /// bytes, SOP aside.
     packets: Vec<u8>,
-    slots: Vec<(usize, u32)>,
+    slots: Vec<(usize, u32, u32)>,
+    /// The markers asked for.
+    markers: Markers,
+    /// For PLM, each tile-part's packet lengths; for PPM, every packet
+    /// header in the order written, and each tile-part's bytes of them.
+    plm: Vec<Vec<u32>>,
+    ppm: Vec<u8>,
+    ppm_heads: Vec<u32>,
+    ppm_parts: Vec<u32>,
     /// Each tile's packet lengths in the order they are written.
     lens: Vec<u32>,
     /// The codeword bytes a packet's body takes from each block it holds.
@@ -113,18 +123,32 @@ impl Allocator {
         out: &mut Vec<u8>,
     ) -> Result<Done, Error> {
         out.clear();
+        self.start(params);
         let tlm_at = write::main_header(out, header, coded, false);
         let main = out.len();
         let order = write::tile_part_order(coded, false);
         let span = 0..coded.tiles.len();
-        let (mut done, psots) =
-            self.run_span(coded, span, &order, targets, main, 2, params, out)?;
+        let (mut done, psots) = self.run_span(coded, span, &order, targets, main, 2, out)?;
         write::patch_tlm(out, &tlm_at, &psots);
+        let added = self.finish_main(out, main)?;
         out.extend_from_slice(&[0xFF, 0xD9]);
+        for e in &mut done.ends {
+            *e += added as u64;
+        }
+        done.header_bytes += added as u64;
         if let Some(last) = done.ends.last_mut() {
             *last += 2;
         }
         Ok(done)
+    }
+
+    /// Readies the allocator for an encode with `params`' markers.
+    pub(crate) fn start(&mut self, params: &EncodeParams) {
+        self.markers = params.markers;
+        self.plm.clear();
+        self.ppm.clear();
+        self.ppm_heads.clear();
+        self.ppm_parts.clear();
     }
 
     /// Allocates tile `t`'s passes to layers of `targets`, as though it
@@ -136,19 +160,35 @@ impl Allocator {
         t: usize,
         targets: &[Target],
         before: usize,
-        params: &EncodeParams,
         out: &mut Vec<u8>,
     ) -> Result<(Done, Vec<u32>), Error> {
         let order: Vec<(usize, usize)> = (0..coded.tiles[t].parts.len()).map(|k| (t, k)).collect();
-        self.run_span(coded, t..t + 1, &order, targets, before, 0, params, out)
+        self.run_span(coded, t..t + 1, &order, targets, before, 0, out)
+    }
+
+    /// Writes the PLM and PPM segments the tile-parts written so far need
+    /// at the main header's end, `main` bytes into `out`, giving their
+    /// bytes.
+    pub(crate) fn finish_main(&mut self, out: &mut Vec<u8>, main: usize) -> Result<usize, Error> {
+        let mut segs = Vec::new();
+        if self.markers.contains(Markers::PLM) {
+            write::plm(&mut segs, &self.plm)?;
+        }
+        if self.markers.contains(Markers::PPM) {
+            write::ppm(&mut segs, &self.ppm, &self.ppm_heads, &self.ppm_parts)?;
+        }
+        let n = segs.len();
+        out.splice(main..main, segs);
+        Ok(n)
     }
 
     /// Allocates the passes of the tiles in `span`, `before` bytes into the
     /// output and `eoc` bytes before its end, and writes their tile-parts,
-    /// `order`, onto `out`, giving each one's length. With packet lengths,
-    /// the tile-part headers grow with the packets they describe: allocate,
-    /// measure them, and allocate again until they fit what was allowed
-    /// for them.
+    /// `order`, onto `out`, giving each one's length. Packet lengths and
+    /// packed packet headers grow with the packets they describe (PLT and
+    /// PPT in the tile-part headers, PLM and PPM in the main header, written
+    /// once every tile-part is): allocate, measure them, and allocate again
+    /// until they fit what was allowed for them.
     #[allow(clippy::too_many_arguments)]
     fn run_span(
         &mut self,
@@ -158,92 +198,194 @@ impl Allocator {
         targets: &[Target],
         before: usize,
         eoc: usize,
-        params: &EncodeParams,
         out: &mut Vec<u8>,
     ) -> Result<(Done, Vec<u32>), Error> {
-        let plt_on = params.markers.contains(super::Markers::PLT);
-        let mut lens = std::mem::take(&mut self.lens);
-        let plt_total = |s: &Self, lens: &mut Vec<u32>, ones: bool| -> usize {
-            order
-                .iter()
-                .map(|&(t, k)| {
-                    s.part_lens(coded, t, k, lens, ones);
-                    write::plt_len(lens)
-                })
-                .sum()
-        };
-        let mut plt_guess = if plt_on {
-            plt_total(self, &mut lens, true)
-        } else {
-            0
-        };
+        let m = self.markers;
+        let (mut lens, mut heads) = (std::mem::take(&mut self.lens), Vec::new());
+        let mut guess = self.out_of_band(coded, order, &mut lens, &mut heads, true);
         let tile_headers = order.len() * write::tile_header_len(None);
         let mut done;
         loop {
-            let fixed = before + tile_headers + plt_guess;
-            done = self.allocate(coded, targets, fixed, eoc, span.clone());
-            if !plt_on {
+            let fixed = before + tile_headers + guess;
+            done = self.allocate(coded, targets, fixed, eoc, span.clone())?;
+            let actual = self.out_of_band(coded, order, &mut lens, &mut heads, false);
+            if actual <= guess {
                 break;
             }
-            let actual = plt_total(self, &mut lens, false);
-            if actual <= plt_guess {
-                break;
-            }
-            plt_guess = actual;
+            guess = actual;
         }
         let mut headers = 0;
         let mut psots = Vec::with_capacity(order.len());
+        let mut packed = Vec::new();
+        // Each tile's PPT segments so far.
+        let mut ppt_index = vec![0usize; span.len()];
         for (i, &(t, k)) in order.iter().enumerate() {
             let tile = &coded.tiles[t];
-            self.part_lens(coded, t, k, &mut lens, false);
+            self.part_lens(coded, t, k, &mut lens, &mut heads, false);
             let body: usize = lens.iter().map(|&l| l as usize).sum();
-            let plt = plt_on.then_some(&lens[..]);
+            let plt = m.contains(Markers::PLT).then_some(&lens[..]);
             done.plt_bytes += plt.map_or(0, |l| write::plt_len(l) as u64);
+            // The tile-part's packet headers, where they go out of the
+            // packets.
+            packed.clear();
+            let range = part_range(tile, k);
+            if m.contains(Markers::PPT) || m.contains(Markers::PPM) {
+                for p in &tile.packets[range.clone()] {
+                    let (at, h, _) = self.slots[slot(tile, p)];
+                    packed.extend_from_slice(&self.packets[at..at + h as usize]);
+                }
+            }
+            let index = &mut ppt_index[t - span.start];
+            let ppt = m
+                .contains(Markers::PPT)
+                .then_some((&packed[..], &heads[..], index));
             let at = out.len();
-            write::tile_header(out, (t as u16, k as u8, tile.parts.len() as u8), plt, body)?;
+            write::tile_header(
+                out,
+                (t as u16, k as u8, tile.parts.len() as u8),
+                ppt,
+                plt,
+                body,
+            )?;
             headers += out.len() - at;
             psots.push((out.len() - at + body) as u32);
             if i == 0 {
                 done.header_bytes = out.len() as u64;
             }
-            for p in &tile.packets[part_range(tile, k)] {
-                let slot = tile.slots
-                    + usize::from(p.layer) * tile.layout.precincts.len()
-                    + p.index as usize;
-                let (at, n) = self.slots[slot];
-                out.extend_from_slice(&self.packets[at..at + n as usize]);
+            let first = range.start;
+            for (j, p) in tile.packets[range].iter().enumerate() {
+                let (at, h, n) = self.slots[slot(tile, p)];
+                if m.contains(Markers::SOP) {
+                    // Packets numbered through the tile from 0, wrapping.
+                    let index = ((first + j) % 65_536) as u16;
+                    out.extend_from_slice(&[0xFF, 0x91, 0, 4]);
+                    out.extend_from_slice(&index.to_be_bytes());
+                }
+                let skip = if m.contains(Markers::PPT) || m.contains(Markers::PPM) {
+                    h
+                } else {
+                    0
+                };
+                out.extend_from_slice(&self.packets[at + skip as usize..at + n as usize]);
+            }
+            if m.contains(Markers::PLM) {
+                self.plm.push(lens.clone());
+            }
+            if m.contains(Markers::PPM) {
+                self.ppm.extend_from_slice(&packed);
+                self.ppm_heads.extend_from_slice(&heads);
+                self.ppm_parts.push(heads.len() as u32);
             }
         }
         self.lens = lens;
-        // The allocation counted the PLT it guessed; the bytes it saved
-        // were left unused.
-        let shift = headers as i64 - (tile_headers + plt_guess) as i64;
+        // The allocation counted the bytes it guessed, the main header's
+        // PLM and PPM among them, which [`finish_main`] adds once written;
+        // those it saved were left unused.
+        let shift = headers as i64 - (tile_headers + guess) as i64;
         for e in &mut done.ends {
             *e = (*e as i64 + shift) as u64;
         }
         Ok((done, psots))
     }
 
-    /// Tile `t`'s tile-part `k`'s packet lengths in the order they are
-    /// written, each 1 where `ones`, into `lens`.
-    fn part_lens(&self, coded: &Coded, t: usize, k: usize, lens: &mut Vec<u32>, ones: bool) {
-        let tile = &coded.tiles[t];
-        lens.clear();
-        lens.extend(tile.packets[part_range(tile, k)].iter().map(|p| {
-            if ones {
-                1
-            } else {
-                let slot = tile.slots
-                    + usize::from(p.layer) * tile.layout.precincts.len()
-                    + p.index as usize;
-                self.slots[slot].1
+    /// The bytes of what describes the packets of the tile-parts `order`
+    /// outside them: PLT and PPT segments, and their share of the PLM and
+    /// PPM segments; as though every packet were a byte where `ones`, as a
+    /// first guess.
+    fn out_of_band(
+        &self,
+        coded: &Coded,
+        order: &[(usize, usize)],
+        lens: &mut Vec<u32>,
+        heads: &mut Vec<u32>,
+        ones: bool,
+    ) -> usize {
+        let m = self.markers;
+        let mut total = 0;
+        let (mut plm, mut ppm) = (0, 0);
+        for &(t, k) in order {
+            self.part_lens(coded, t, k, lens, heads, ones);
+            if m.contains(Markers::PLT) {
+                total += write::plt_len(lens);
             }
-        }));
+            if m.contains(Markers::PPT) {
+                total += write::ppt_len(heads);
+            }
+            if m.contains(Markers::PLM) {
+                plm += 1 + lens.iter().map(|&l| write::plt_bytes(l)).sum::<usize>();
+            }
+            if m.contains(Markers::PPM) {
+                ppm += 4;
+            }
+        }
+        // Each main header segment adds its marker, length and index; as
+        // many as the bytes need, and one more for where a packet's do not
+        // split.
+        let segments = |n: usize| if n == 0 { 0 } else { (n / 60_000 + 2) * 5 };
+        let ppm_heads = if m.contains(Markers::PPM) {
+            self.headers_total(coded, order, ones)
+        } else {
+            0
+        };
+        total + plm + segments(plm) + ppm + ppm_heads + segments(ppm + ppm_heads)
+    }
+
+    /// The bytes of the packet headers of the tile-parts `order`.
+    fn headers_total(&self, coded: &Coded, order: &[(usize, usize)], ones: bool) -> usize {
+        order
+            .iter()
+            .map(|&(t, k)| {
+                let tile = &coded.tiles[t];
+                tile.packets[part_range(tile, k)]
+                    .iter()
+                    .map(|p| {
+                        if ones {
+                            1
+                        } else {
+                            self.slots[slot(tile, p)].1 as usize
+                        }
+                    })
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+
+    /// Tile `t`'s tile-part `k`'s packet lengths in the order they are
+    /// written, as the tile-part holds them (SOP, and the header unless it
+    /// is packed elsewhere, with the body), into `lens`, and the headers'
+    /// bytes, with EPH, into `heads`; each 1 where `ones`.
+    fn part_lens(
+        &self,
+        coded: &Coded,
+        t: usize,
+        k: usize,
+        lens: &mut Vec<u32>,
+        heads: &mut Vec<u32>,
+        ones: bool,
+    ) {
+        let m = self.markers;
+        let tile = &coded.tiles[t];
+        let sop = if m.contains(Markers::SOP) { 6 } else { 0 };
+        let packed = m.contains(Markers::PPT) || m.contains(Markers::PPM);
+        lens.clear();
+        heads.clear();
+        for p in &tile.packets[part_range(tile, k)] {
+            let (h, n) = if ones {
+                (1, 1)
+            } else {
+                let (_, h, n) = self.slots[slot(tile, p)];
+                (h, n)
+            };
+            heads.push(h);
+            lens.push(sop + if packed { n - h } else { n });
+        }
     }
 
     /// Chooses every layer's threshold for the tiles in `span`, leaving the
     /// packets in `self.packets`. `fixed` bytes precede the first packet,
-    /// and `eoc_bytes` follow the last.
+    /// and `eoc_bytes` follow the last. A layer of every pass that leaves
+    /// some out, its block's passes past what the layers so far can add,
+    /// is refused.
     fn allocate(
         &mut self,
         coded: &Coded,
@@ -251,7 +393,7 @@ impl Allocator {
         fixed: usize,
         eoc_bytes: usize,
         span: Range<usize>,
-    ) -> Done {
+    ) -> Result<Done, Error> {
         self.span = span;
         self.reset(coded);
         self.packets.clear();
@@ -275,12 +417,32 @@ impl Allocator {
                 }
             };
             let bytes = self.layer(coded, l as u16, t, true);
+            if matches!(target, Target::All) {
+                self.check_every_pass(coded, l)?;
+            }
             end += bytes;
             done.ends.push(end as u64);
             done.thresholds.push(t);
             prev = t;
         }
-        done
+        Ok(done)
+    }
+
+    /// Refuses layer `l`, of every pass, where some block has passes left
+    /// out: more than its layers to `l` add at [`MAX_NEW_PASSES`] each.
+    fn check_every_pass(&self, coded: &Coded, l: usize) -> Result<(), Error> {
+        let blocks = &coded.blocks[self.block_base..self.block_base + self.forced.len()];
+        for (b, sent) in blocks.iter().zip(&self.committed.sent) {
+            let all = coded.points(b).last().map_or(0, |p| p.passes);
+            if sent.passes < all {
+                return Err(Error::InvalidParameter(format!(
+                    "a code-block of {all} coding passes, more than layers 0 to {l} add at \
+                     {MAX_NEW_PASSES} a layer (T.800 Table B.4): layer {l} takes every pass only \
+                     with more layers before it"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The highest threshold, no higher than `prev`, at which the image's
@@ -443,7 +605,7 @@ impl Allocator {
         let slots = coded.tiles.last().map_or(0, |t| {
             t.slots + usize::from(coded.layers) * t.layout.precincts.len()
         });
-        self.slots.resize(slots, (0, 0));
+        self.slots.resize(slots, (0, 0, 0));
         let st = &mut self.committed;
         st.sent.clear();
         st.sent.resize(end - first.blocks, Sent::default());
@@ -466,7 +628,9 @@ impl Allocator {
                                 let i = block_index(band, pb.bx0 + x, pb.by0 + y);
                                 let b = &coded.blocks[i];
                                 if b.planes > 0 {
-                                    zp.lower(x, y, u32::from(band.mb - b.planes));
+                                    // Below Mb plus the region of interest's
+                                    // shift (B.10.5, H.1).
+                                    zp.lower(x, y, u32::from(band.mb + band.roi - b.planes));
                                 }
                             }
                         }
@@ -537,7 +701,7 @@ impl Allocator {
                 for x in pb.bx0..pb.bx1 {
                     let g = block_index(band, x, y);
                     let i = g - self.block_base;
-                    let (passes, _) = take(coded, &self.forced, g, i, t);
+                    let (passes, _) = take(coded, &self.forced, g, i, t, st.sent[i].passes);
                     if passes > st.sent[i].passes {
                         any = true;
                         if st.sent[i].passes == 0 {
@@ -548,15 +712,26 @@ impl Allocator {
             }
         }
         let slot = tile.slots + usize::from(l) * lay.precincts.len() + p as usize;
+        let eph: &[u8] = if self.markers.contains(Markers::EPH) {
+            &[0xFF, 0x92]
+        } else {
+            &[]
+        };
+        let sop = if self.markers.contains(Markers::SOP) {
+            6
+        } else {
+            0
+        };
         if !any {
             bits.put(0);
             bits.finish();
-            let n = bits.out.len();
+            let n = bits.out.len() + eph.len();
             if commit {
-                self.slots[slot] = (self.packets.len(), n as u32);
+                self.slots[slot] = (self.packets.len(), n as u32, n as u32);
                 self.packets.extend_from_slice(&bits.out);
+                self.packets.extend_from_slice(eph);
             }
-            return n;
+            return n + sop - packed(self.markers, n);
         }
         bits.put(1);
         let mut body = 0usize;
@@ -567,8 +742,8 @@ impl Allocator {
                     let g = block_index(band, x, y);
                     let i = g - self.block_base;
                     let (lx, ly) = (x - pb.bx0, y - pb.by0);
-                    let (passes, len) = take(coded, &self.forced, g, i, t);
                     let sent = st.sent[i];
+                    let (passes, len) = take(coded, &self.forced, g, i, t, sent.passes);
                     let new = passes.saturating_sub(sent.passes);
                     if sent.passes == 0 {
                         st.inclusion[tree].encode(bits, lx, ly, u32::from(l) + 1);
@@ -631,16 +806,35 @@ impl Allocator {
             }
         }
         bits.finish();
-        let n = bits.out.len() + body;
+        let head = bits.out.len() + eph.len();
+        let n = head + body;
         if commit {
-            self.slots[slot] = (self.packets.len(), n as u32);
+            self.slots[slot] = (self.packets.len(), head as u32, n as u32);
             self.packets.extend_from_slice(&bits.out);
+            self.packets.extend_from_slice(eph);
             for &(a, b) in spans.iter() {
                 self.packets.extend_from_slice(&coded.data[a..b]);
             }
         }
-        n
+        n + sop - packed(self.markers, head)
     }
+}
+
+/// The bytes of a packet's header, `head`, that PPM or PPT hold rather
+/// than the packet, which count against every layer from the first,
+/// since they precede every packet's data: none where neither is asked
+/// for.
+fn packed(markers: Markers, head: usize) -> usize {
+    if markers.contains(Markers::PPM) || markers.contains(Markers::PPT) {
+        head
+    } else {
+        0
+    }
+}
+
+/// The slot of `tile`'s packet `p`.
+fn slot(tile: &super::TileCoded, p: &crate::tier2::Packet) -> usize {
+    tile.slots + usize::from(p.layer) * tile.layout.precincts.len() + p.index as usize
 }
 
 /// The packets of `tile`'s tile-part `k`, as indices into its packets.
@@ -669,11 +863,19 @@ fn taken(points: &[super::Point], forced: u8, t: u16) -> usize {
         .max(usize::from(forced))
 }
 
+/// The most coding passes a packet adds to a code-block (T.800 Table B.4).
+const MAX_NEW_PASSES: u32 = 164;
+
 /// The passes and bytes block `g` takes at threshold `t`, its forced
-/// points `forced[i]`.
-fn take(coded: &Coded, forced: &[u8], g: usize, i: usize, t: u16) -> (u8, u32) {
+/// points `forced[i]`, having sent `sent` passes: no more than
+/// [`MAX_NEW_PASSES`] past them.
+fn take(coded: &Coded, forced: &[u8], g: usize, i: usize, t: u16, sent: u8) -> (u8, u32) {
     let points = coded.points(&coded.blocks[g]);
-    match taken(points, forced[i], t) {
+    let mut k = taken(points, forced[i], t);
+    while k > 0 && u32::from(points[k - 1].passes) > u32::from(sent) + MAX_NEW_PASSES {
+        k -= 1;
+    }
+    match k {
         0 => (0, 0),
         k => (points[k - 1].passes, points[k - 1].len),
     }

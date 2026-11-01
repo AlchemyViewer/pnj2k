@@ -6,8 +6,8 @@
 
 use pnj2k::{
     BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, EncodeParams,
-    Encoder, ImageRef, Layer, Markers, Progression, ProgressionChange, Quantisation,
-    QuantisationStyle, TileAllocation, TileParts, Tiles,
+    Encoder, ImageRef, Layer, Markers, Profile, Progression, ProgressionChange, Quantisation,
+    QuantisationStyle, Roi, TileAllocation, TileParts, Tiles,
 };
 use proptest::prelude::*;
 
@@ -24,6 +24,12 @@ pub(crate) struct Case {
     /// Whether a position-driven progression (RPCL or PCRL) orders some
     /// of the packets.
     pub(crate) by_position: bool,
+    /// Whether PPM holds the packet headers of tile-parts of several tiles
+    /// that take turns in the codestream.
+    pub(crate) ppm_interleaved: bool,
+    /// Whether a region of interest shifts code-blocks coded with the
+    /// arithmetic coder's bypass.
+    pub(crate) bypass_roi: bool,
 }
 
 /// The image a case encodes.
@@ -110,14 +116,21 @@ impl Case {
 
     /// Encodes the case, failing on any error but those only the layout or
     /// the coefficients tell, which reject the case: too many tile-parts
-    /// for a tile, or coefficients needing more magnitude bit-planes than
+    /// for a tile, coefficients needing more magnitude bit-planes than
     /// Part 1 describes, as a lossless encode of the deepest components
-    /// can.
+    /// can, or a region of interest shifting them past 62 bit-planes, past
+    /// what a declared profile allows, or past the passes a layer of every
+    /// pass can add.
     pub(crate) fn encode_valid(&self) -> Result<Vec<u8>, TestCaseError> {
         match self.encode() {
             Ok(bytes) => Ok(bytes),
             Err(pnj2k::Error::InvalidParameter(m))
-                if m.contains("tile-parts in tile") || m.contains("guard bits, past the 7") =>
+                if m.contains("tile-parts in tile")
+                    || m.contains("guard bits, past the 7")
+                    || m.contains("Nplm counts 255")
+                    || m.contains("coefficients pass 62 bit-planes")
+                    || m.contains("takes every pass only with more layers")
+                    || m.starts_with("Profile") =>
             {
                 Err(TestCaseError::reject(m))
             }
@@ -406,7 +419,13 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
             any::<bool>(),
             any::<bool>(),
         ),
-        0u8..64,
+        (
+            0u8..64,
+            proptest::option::weighted(
+                0.25,
+                ((0u32..70, 0u32..70, 1u32..40, 1u32..40), any::<bool>()),
+            ),
+        ),
     )
         .prop_map(
             |(
@@ -417,7 +436,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                 ((step, derived), comp),
                 (plt, comment),
                 (tiles, parts, tlm, crg, per_tile),
-                style,
+                (style, roi),
             )| {
                 let channels = match &input {
                     Input::Interleaved { channels, .. } => *channels,
@@ -437,6 +456,25 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                 if tlm {
                     markers |= Markers::TLM;
                 }
+                // SOP, EPH, PLM, and packet headers in the packets, PPT or
+                // PPM, from the seed's bits.
+                let bits = match &input {
+                    Input::Interleaved { seed, .. } => *seed,
+                    Input::Planar(p) => p.width ^ p.height << 8,
+                };
+                for (bit, marker) in [(1, Markers::SOP), (2, Markers::EPH), (4, Markers::PLM)] {
+                    if bits & bit != 0 {
+                        markers |= marker;
+                    }
+                }
+                markers |= [Markers::NONE, Markers::PPT, Markers::PPM, Markers::NONE]
+                    [(bits >> 3 & 3) as usize];
+                // Now and then a declared profile, which the parameters
+                // drawn keep to or are refused for.
+                let profile = [Profile::Zero, Profile::One]
+                    .get((bits >> 5 & 7) as usize)
+                    .copied()
+                    .unwrap_or(Profile::Unrestricted);
                 let mut p = EncodeParams::new()
                     .levels(levels)
                     .code_blocks(bw, bh)
@@ -456,6 +494,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                             .guard_bits(guard),
                     )
                     .markers(markers)
+                    .profile(profile)
                     .block_style(BlockStyle::from_bits(style).expect("six flags"))
                     .tile_parts(PARTS[parts])
                     .tile_allocation(if per_tile {
@@ -516,17 +555,40 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                             .precincts(&cp)
                             .reversible(crev),
                     );
-                    lossless &= crev;
+                    // A lone component is lossless by its own wavelet.
+                    lossless = if channels == 1 {
+                        crev && matches!(layers.last(), Some(Layer::All))
+                    } else {
+                        lossless && crev
+                    };
                     if channels <= 3 {
                         p = p.colour_transform(Some(false));
                     }
                 }
+                // Now and then a region of interest, on every component or
+                // the first alone, off the image's origin as the image is.
+                if let Some(((rx, ry, rw, rh), first)) = roi {
+                    let (x0, y0) = match &input {
+                        Input::Planar(pl) => (pl.x0, pl.y0),
+                        Input::Interleaved { .. } => (0, 0),
+                    };
+                    let mut r = Roi::new().rect(x0 + rx, y0 + ry, rw, rh);
+                    if first {
+                        r = r.components(&[0]);
+                    }
+                    p = p.roi(r);
+                }
+                let bypass_roi = roi.is_some() && style & BlockStyle::BYPASS.bits() != 0;
                 Case {
                     input,
                     params: p,
                     lossless,
                     grid,
                     by_position,
+                    ppm_interleaved: markers.contains(Markers::PPM)
+                        && grid.is_some()
+                        && PARTS[parts] != TileParts::One,
+                    bypass_roi,
                 }
             },
         )
