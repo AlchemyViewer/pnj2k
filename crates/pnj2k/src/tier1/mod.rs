@@ -15,10 +15,10 @@
 //!
 //! A coefficient's magnitude is held at twice its value, with the half bit
 //! of the last plane decoded set: one that becomes significant at plane `p`
-//! is written as 1.5 x 2^p, and each refinement moves it by a quarter of
-//! the interval it narrows. Whichever pass decoding stops at, every
-//! non-zero coefficient lies at the middle of the interval its decoded bits
-//! leave, with no pass to fix it up afterwards.
+//! takes the value 1.5 x 2^p, held as 3 << p, and each refinement moves it
+//! by a quarter of the interval it narrows. Whichever pass decoding stops
+//! at, every non-zero coefficient lies at the middle of the interval its
+//! decoded bits leave, with no pass to fix it up afterwards.
 
 pub(crate) mod fast;
 pub(crate) mod mq;
@@ -176,7 +176,7 @@ fn segments(contributions: &[Contribution]) -> impl Iterator<Item = &[Contributi
 }
 
 /// The most bit-planes a code-block may have: a coefficient's magnitude,
-/// held at twice its value with a half bit below it, must fit 64 bits.
+/// held at twice its value with its half bit, stays below 2^63.
 pub(crate) const MAX_PLANES: u32 = 62;
 
 /// A code-block decoder, holding its buffers between blocks.
@@ -301,7 +301,8 @@ impl Decoder {
             buf.extend_from_slice(&data[c.range()]);
             passes = passes.saturating_add(u32::from(c.passes));
         }
-        // As the generic decoder, look for a marker only in data it decodes.
+        // Like the generic decoder, skip the marker search for a block with
+        // no passes or planes.
         let marker = passes > 0 && blk.planes > 0 && holds_marker(&buf);
         buf.extend_from_slice(&[0xFF, 0xFF]);
         let job = fast::Job {

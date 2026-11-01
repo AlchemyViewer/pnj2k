@@ -17,13 +17,14 @@
 //!   stripe that lie outside the block are marked visited for good, so no
 //!   pass tests a coordinate.
 //! - **Only columns with work.** A pass finds a stripe's columns with work
-//!   for it from their words, 16 at a time, and visits only those, by their
-//!   bits: a row neither significant nor visited with a significant
-//!   neighbour for significance propagation (and the column after one that
-//!   gains a significant sample), a row significant before the plane for
-//!   refinement, a row neither significant nor visited for cleanup, which
-//!   clears the stripe's visited bits together once it is done. A column's
-//!   four rows are straight code, each with its shifts constant.
+//!   for it from their words, 16 at a time, and visits only those.
+//!   Significance propagation has work in a row neither significant nor
+//!   visited with a significant neighbour, and in the column after one
+//!   that gains a significant sample. Refinement has work in a row
+//!   significant before the plane. Cleanup has work in a row neither
+//!   significant nor visited, and clears the stripe's visited bits
+//!   together once it is done. A column's four rows are straight code,
+//!   each with its shifts constant.
 //! - **An MQ decoder without branches.** Its registers are locals of each
 //!   pass, the code register reading up to six bytes ahead, and a decision
 //!   selects its sub-interval, exchange, renormalisation shift and next
@@ -34,8 +35,8 @@
 //!   17.1.1) mostly mispredicting.
 //! - **The instruction set's vectors and bit instructions.** The passes are
 //!   compiled for each instruction set level and run at the decoder's,
-//!   which gives them the vectors that find columns with work, `lzcnt` and
-//!   BMI2's shifts.
+//!   which gives them the vectors that find columns with work and, at AVX2
+//!   and above, `lzcnt` and BMI2's shifts.
 //!
 //! Magnitudes are held at twice their value with the half bit of the last
 //! plane decoded, as the generic decoder holds them, the sign in the top
@@ -48,7 +49,8 @@ use super::{CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING};
 use crate::tile::Orient;
 
 /// The most bit-planes this decoder takes: a magnitude at twice its value,
-/// with its half bit, stays clear of the sign bit.
+/// with its half bit, and the intermediate a refinement adds before it
+/// subtracts, stay clear of the sign bit.
 pub(crate) const MAX_PLANES: u32 = 29;
 
 /// The largest code-block side this decoder takes.
@@ -340,8 +342,8 @@ impl Fast {
     ///
     /// The passes are compiled once for each instruction set level and run
     /// at `level`, which gives them the vectors they find columns with work
-    /// with and the bit instructions that come with them (`lzcnt`, and
-    /// BMI2's shifts that take any register).
+    /// with and, at AVX2 and above, the bit instructions that come with
+    /// them (`lzcnt`, and BMI2's shifts that take any register).
     pub(crate) fn decode(&mut self, level: Level, job: &Job<'_>) -> Faults {
         let &Job {
             data,

@@ -16,7 +16,7 @@ fn packed(c: Context) -> u8 {
 }
 
 proptest! {
-    /// The common-path decoder decides as the reference decoder does, on any
+    /// The specialised MQ decoder decides as the reference does, on any
     /// bytes and any sequence of contexts.
     #[test]
     fn mq_matches_the_reference(
