@@ -1196,6 +1196,74 @@ fn regions_with_no_samples_are_refused() {
     assert_eq!(sizes, [(2, 2), (1, 1)]);
 }
 
+/// A component may hold no sample of the image: here the second,
+/// subsampled 32 across, over the columns from 20 to 32, which round up
+/// to the same column of its own. A decode of the whole image gives it as
+/// an empty plane, at full and reduced resolution, and `decoded_shape`
+/// says what a decode into pixels gives. A region must still hold a
+/// sample of every component asked for, and upsampling, which takes each
+/// pixel's sample from its component's, has none to take.
+#[test]
+fn a_whole_image_decode_takes_a_component_with_no_sample() {
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [32u32, 32, 20, 0, 32, 32, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 2, 7, 1, 1, 7, 32, 1]);
+    segment(&mut b, 0xFF51, &siz);
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    segment(&mut b, 0xFF5C, &[2 << 5, 9 << 3, 9 << 3, 9 << 3, 9 << 3]);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    for reduce in [0, 1] {
+        let req = DecodeRequest::new().reduce(reduce);
+        let planes = decoder.decode_planes(&cs, &b, &req).unwrap();
+        let sizes: Vec<_> = planes
+            .planes()
+            .iter()
+            .map(|p| (p.width(), p.height()))
+            .collect();
+        assert_eq!(sizes, [(12 >> reduce, 32 >> reduce), (0, 32 >> reduce)]);
+        let alone = req.components(1..2);
+        let planes = decoder.decode_planes(&cs, &b, &alone).unwrap();
+        assert_eq!(planes.planes()[0].width(), 0);
+    }
+    let first = DecodeRequest::new().components(0..1);
+    let image = decoder.decode(&cs, &b, &first).unwrap();
+    assert_eq!((image.width(), image.height()), (12, 32));
+    for req in [
+        DecodeRequest::new(),
+        DecodeRequest::new().components(1..2),
+        DecodeRequest::new().reduce(1),
+    ] {
+        let pixels = decoder.decode(&cs, &b, &req);
+        match (cs.decoded_shape(&req), &pixels) {
+            (Ok(shape), Ok(image)) => {
+                assert_eq!((shape.width, shape.height), (image.width(), image.height()));
+            }
+            (Err(_), Err(e)) => assert!(!matches!(e, Error::OutOfMemory), "{e}"),
+            (shape, _) => panic!("shape {shape:?}, pixels {:?}", pixels.err()),
+        }
+    }
+    for req in [
+        DecodeRequest::new().region(0, 0, 4, 4),
+        DecodeRequest::new().upsample(true),
+        DecodeRequest::new().components(1..2).upsample(true),
+    ] {
+        assert!(matches!(
+            decoder.decode_planes(&cs, &b, &req),
+            Err(Error::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            decoder.decode(&cs, &b, &req),
+            Err(Error::InvalidRequest(_))
+        ));
+        assert!(cs.decoded_shape(&req).is_err());
+    }
+}
+
 /// Runs every job on the caller's thread in turn, in the order given or
 /// backwards: the transform's job before the workers' or after them.
 struct InTurn {

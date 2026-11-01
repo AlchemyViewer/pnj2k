@@ -596,8 +596,10 @@ impl Decoder {
     /// codestream: components not in the image, more levels discarded than
     /// 32 or than a tile-component decoded has, a format whose channels are
     /// not as many as the image's, more than four channels with no format,
-    /// or channels of different sizes. [`Error::OutOfMemory`] where the
-    /// system refuses memory for the samples or the working planes.
+    /// channels of different sizes, or a region, or a decode that
+    /// upsamples, where a component asked for holds no sample.
+    /// [`Error::OutOfMemory`] where the system refuses memory for the
+    /// samples or the working planes.
     /// [`Error::DataMismatch`] where `data` is not the data parsed or a
     /// longer prefix of it; [`Error::LimitExceeded`] where the output and
     /// the working memory together pass
@@ -736,7 +738,9 @@ impl Decoder {
     /// the request asks for [fixed point](DecodeRequest::fixed_point).
     ///
     /// Where the request [upsamples](DecodeRequest::upsample), every plane
-    /// is at the image's size.
+    /// is at the image's size. A component subsampled so far that it holds
+    /// no sample of the image at the resolution decoded, which T.800 B.2
+    /// allows, gives an empty plane.
     ///
     /// # Errors
     ///
@@ -1972,7 +1976,10 @@ fn image_channels(
 
 /// The components a request decodes and the area it decodes on the
 /// reference grid, where they, the levels it discards and its region can be
-/// in the image: a region must hold a sample of every component asked for.
+/// in the image. A region must hold a sample of every component asked for,
+/// and so must the area a decode upsamples, since each pixel takes its
+/// component's sample; a decode of the whole image gives a component that
+/// holds no sample of it, which T.800 B.2 allows, as an empty plane.
 fn requested(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<(Range<u16>, Rect), Error> {
     let n = cs.siz.components.len();
     let comps = req.components.clone().unwrap_or(0..n as u16);
@@ -1990,12 +1997,19 @@ fn requested(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<(Range<u16>, Re
     if req.upsamples() && req.region.is_some() {
         area = widen_for_upsampling(&cs.siz, &comps, req.reduce, area);
     }
-    if comps
-        .clone()
-        .any(|c| comp_area(&cs.siz, usize::from(c), req.reduce, area).is_empty())
-    {
+    let empty = || {
+        comps
+            .clone()
+            .any(|c| comp_area(&cs.siz, usize::from(c), req.reduce, area).is_empty())
+    };
+    if req.region.is_some() && empty() {
         return Err(Error::InvalidRequest(
             "the region holds no sample of a component asked for",
+        ));
+    }
+    if req.upsamples() && empty() {
+        return Err(Error::InvalidRequest(
+            "a component asked for holds no sample to upsample",
         ));
     }
     Ok((comps, area))

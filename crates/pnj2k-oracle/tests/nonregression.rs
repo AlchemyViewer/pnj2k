@@ -80,6 +80,12 @@ const DISAGREE: &[(&str, &[&str])] = &[
         &["issue364-903.jp2"],
     ),
     (
+        "a JP2 image header box wider than SIZ's image, over a component \
+         that holds no sample of it: pnj2k decodes the codestream as SIZ \
+         gives it, the component an empty plane, and OpenJPEG refuses",
+        &["issue733.jp2"],
+    ),
+    (
         "damaged tile-parts, which the two recover differently",
         &["issue363-4723.jp2"],
     ),

@@ -42,11 +42,14 @@ proptest! {
         for reduce in 0..=cs.min_levels().min(1) {
             let ours = dec.decode_planes(&cs, &bytes, &DecodeRequest::new().reduce(reduce));
             // At a reduction, a subsampled component may have no sample,
-            // which pnj2k refuses to decode, and OpenJPEG sizes a component
-            // from its full size rather than from the reference grid (T.800
-            // B.5): only where both decode it, alike in size, is it
-            // compared.
-            if reduce > 0 && ours.is_err() {
+            // which pnj2k gives as an empty plane and OpenJPEG fails to
+            // decode, and OpenJPEG sizes a component from its full size
+            // rather than from the reference grid (T.800 B.5): only where
+            // both decode it, alike in size, is it compared.
+            let empty = ours
+                .as_ref()
+                .is_ok_and(|p| p.planes().iter().any(|p| p.width() == 0 || p.height() == 0));
+            if reduce > 0 && (ours.is_err() || empty) {
                 continue;
             }
             let ours = ours.map_err(|e| TestCaseError::fail(format!("pnj2k, reduce {reduce}: {e}")))?;

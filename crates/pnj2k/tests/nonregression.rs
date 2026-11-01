@@ -202,12 +202,6 @@ const EXPECTED: &[(&str, &str, &[&str])] = &[
             "mem-b2ace68c-1381.jp2",
         ],
     ),
-    (
-        "invalid request",
-        "component 1 holds no sample of the image: XRsiz 32 over the 12 \
-         columns from 20 to 32",
-        &["issue733.jp2"],
-    ),
 ];
 
 /// The group of [`EXPECTED`] that lists `name`: what it fails with.
