@@ -1,12 +1,19 @@
-//! `pnj2k encode`: a PNG or PNM image to a JPEG 2000 codestream.
+//! `pnj2k encode`: a PNG, PNM or PGX image to a JPEG 2000 codestream or
+//! JP2 file, with Part 1's defaults or Second Life's upload profile.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use pnj2k::{Codestream, Content, EncodeParams, Encoder, ImageRef, Mode, Weighting};
+use pnj2k::{
+    BlockStyle, Codestream, Colour, ComponentRef, ComponentSamples, Components, Content,
+    EncodeParams, Encoder, ImageRef, Jp2, Layer, Markers, Mode, Profile, Progression,
+    ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts, Tiles,
+    Weighting,
+};
 
 use crate::failure::{Failure, read_file, write_file};
 use crate::layers::layer_ends;
-use crate::raster::{self, Image8};
+use crate::pgx::{self, Pgx};
+use crate::raster::{self, Input, InputSamples};
 
 /// The most samples per side the encoder takes.
 const MAX_SIDE: u32 = 32768;
@@ -14,19 +21,32 @@ const MAX_SIDE: u32 = 32768;
 /// Arguments of `pnj2k encode`.
 #[derive(clap::Args)]
 pub(crate) struct EncodeArgs {
-    /// The image to encode: PNG, binary PGM, binary PPM or PAM, of 8 bits
-    /// per sample.
-    #[arg(value_name = "INPUT")]
-    input: PathBuf,
-    /// The codestream to write, such as out.j2c.
+    /// The image to encode: PNG, binary PGM, binary PPM or PAM, of 8 or 16
+    /// bits per sample (PNM's maximum up to 65535, its bits as many as the
+    /// maximum takes).
+    #[arg(value_name = "INPUT", required_unless_present = "component")]
+    input: Option<PathBuf>,
+    /// A PGX file holding one component, of 1 to 32 bits, signed or not, in
+    /// place of INPUT; repeated, one a component in order. A component
+    /// smaller than the largest is subsampled to fit it.
+    #[arg(long, value_name = "FILE", conflicts_with = "input")]
+    component: Vec<PathBuf>,
+    /// The file to write: a codestream (.j2c, .j2k) or, where it ends in
+    /// .jp2, a JP2 file.
     #[arg(short, long, value_name = "OUTPUT")]
     output: PathBuf,
+    /// Start from Second Life's upload profile rather than Part 1's
+    /// defaults: one tile, 5 levels, layers of 600 and 2000 bytes and four
+    /// times larger up to an eighth of the raw image, contrast sensitivity
+    /// weighting, the quality cap, and an opaque alpha channel dropped.
+    #[arg(long)]
+    second_life: bool,
     /// Code losslessly: the 5/3 wavelet, the reversible colour transform,
     /// and a last layer that holds every pass.
     #[arg(long)]
     lossless: bool,
-    /// The last lossy layer's size as a fraction of the raw image's bytes,
-    /// above 0 and at most 1. Second Life's is 0.125.
+    /// Second Life's layer schedule, its last lossy layer this fraction of
+    /// the raw image's bytes, above 0 and at most 1. The preset's is 0.125.
     #[arg(long, value_name = "F", value_parser = parse_rate)]
     rate: Option<f64>,
     /// What the image holds: colour, data (channels of numbers, such as
@@ -35,36 +55,130 @@ pub(crate) struct EncodeArgs {
     #[arg(long, value_enum, default_value_t = ContentArg::Colour)]
     content: ContentArg,
     /// How the error of each subband is weighted: near (contrast
-    /// sensitivity for texels seen close up, the default), chroma (chroma
-    /// weighted down), off, or distance=N (contrast sensitivity at N
-    /// texels per degree).
+    /// sensitivity for texels seen close up, --second-life's default),
+    /// chroma (chroma weighted down), off (the default otherwise), or
+    /// distance=N (contrast sensitivity at N texels per degree).
     #[arg(long, value_name = "WEIGHTING", value_parser = parse_weighting)]
     weighting: Option<Weighting>,
     /// Fill every layer to its size, rather than stopping where
-    /// differences stop being visible.
+    /// differences stop being visible, as --second-life does.
     #[arg(long, conflicts_with = "quality_cap")]
     no_quality_cap: bool,
     /// Stop adding passes once the mean squared error per sample, in 8-bit
-    /// code values, falls to MSE. By default the encoder's own cap, where
-    /// differences stop being visible.
+    /// code values, falls to MSE.
     #[arg(long, value_name = "MSE", value_parser = parse_quality_cap)]
     quality_cap: Option<f64>,
-    /// Resize the image to W by H before coding.
+    /// Resize the image to W by H before coding (8-bit images only).
     #[arg(long, value_name = "WxH", value_parser = parse_size)]
     resize: Option<(u32, u32)>,
     /// Carry TEXT in a comment marker segment, written in ISO/IEC 8859-15
     /// (Latin-9) as its registration says: at most 65,531 characters, each
-    /// one Latin-9 has.
+    /// one Latin-9 has. Repeat for more comments.
     #[arg(long, value_name = "TEXT")]
-    comment: Option<String>,
+    comment: Vec<String>,
     /// Fill the colour of fully transparent pixels smoothly from their
     /// neighbours before coding: smaller, and no halos where the texture
     /// is filtered, but it changes pixels an opaque use would show.
     #[arg(long)]
     fill_transparent: bool,
-    /// Write every packet's length in the tile-part header (PLT).
+    /// The image's origin on the reference grid.
+    #[arg(long, value_name = "X,Y", value_parser = parse_pair)]
+    origin: Option<(u32, u32)>,
+    /// Tiles of W by H, their grid from X,Y (the origin by default).
+    #[arg(long, value_name = "WxH[@X,Y]", value_parser = parse_tiles)]
+    tiles: Option<Tiles>,
+    /// A tile-part where the resolution, layer or component changes, or
+    /// one a tile.
+    #[arg(long, value_enum)]
+    tile_parts: Option<TilePartsArg>,
+    /// Meet the layer targets tile by tile, each tile its share of each,
+    /// its tile-parts written together.
     #[arg(long)]
-    packet_lengths: bool,
+    per_tile: bool,
+    /// Decomposition levels, 0 to 32.
+    #[arg(long, value_name = "N")]
+    levels: Option<u8>,
+    /// The colour transform over the first three components: on or off.
+    #[arg(long, value_enum)]
+    mct: Option<OnOff>,
+    /// Code-blocks of W by H: powers of two from 4 to 1024, at most 4096
+    /// samples.
+    #[arg(long, value_name = "WxH", value_parser = parse_blocks)]
+    blocks: Option<(u32, u32)>,
+    /// Code-block style flags, comma-separated: bypass, reset, termall,
+    /// vcausal, pterm, segmark.
+    #[arg(long, value_name = "FLAGS", value_parser = parse_block_style)]
+    block_style: Option<BlockStyle>,
+    /// Precinct sizes, powers of two, from the highest resolution down,
+    /// the last repeated: WxH[,WxH...].
+    #[arg(long, value_name = "SIZES", value_parser = parse_precincts)]
+    precincts: Option<List<(u8, u8)>>,
+    /// The progression order: lrcp, rlcp, rpcl, pcrl or cprl.
+    #[arg(long, value_name = "ORDER", value_parser = parse_progression)]
+    progression: Option<Progression>,
+    /// Progression order changes: RS,CS,LYE,RE,CE,ORDER[;...], each the
+    /// first resolution and component, the layer past the last, the
+    /// resolution and component past the last, and the order.
+    #[arg(long, value_name = "VOLUMES", value_parser = parse_poc)]
+    poc: Option<List<ProgressionChange>>,
+    /// The quality layers, comma-separated, each a byte count, bpp:F (bits
+    /// per pixel of the image), psnr:DB, slope:S or all (every pass).
+    #[arg(long, value_name = "TARGETS", value_parser = parse_layers)]
+    layers: Option<List<LayerArg>>,
+    /// The fewest guard bits, 1 to 7.
+    #[arg(long, value_name = "N")]
+    guard_bits: Option<u8>,
+    /// How the 9/7's steps are signalled: expounded or derived.
+    #[arg(long, value_enum)]
+    quantisation: Option<QuantisationArg>,
+    /// The base quantisation step, as a fraction of each component's
+    /// range.
+    #[arg(long, value_name = "F")]
+    step: Option<f64>,
+    /// A region of interest, coded first: a rectangle on the reference
+    /// grid, on the components listed or on every one. Repeat for more
+    /// rectangles, all on the same components.
+    #[arg(long, value_name = "X,Y,W,H[:C,...]", value_parser = parse_roi)]
+    roi: Vec<RoiArg>,
+    /// A start of packet marker segment before each packet (SOP).
+    #[arg(long)]
+    sop: bool,
+    /// An end of packet header marker after each packet header (EPH).
+    #[arg(long)]
+    eph: bool,
+    /// Tile-part lengths in the main header (TLM).
+    #[arg(long)]
+    tlm: bool,
+    /// Every packet's length in the tile-part headers (PLT).
+    #[arg(long, alias = "packet-lengths")]
+    plt: bool,
+    /// Every packet's length in the main header (PLM).
+    #[arg(long)]
+    plm: bool,
+    /// The packet headers in the main header (PPM).
+    #[arg(long, conflicts_with = "ppt")]
+    ppm: bool,
+    /// The packet headers in the tile-part headers (PPT).
+    #[arg(long)]
+    ppt: bool,
+    /// Declare Profile 0 or 1, and refuse what breaks it.
+    #[arg(long, value_name = "N", value_parser = parse_profile)]
+    profile: Option<Profile>,
+    /// Component registration offsets (CRG), in 65,536ths of a sample:
+    /// X,Y[;X,Y...], one pair a component.
+    #[arg(long, value_name = "OFFSETS", value_parser = parse_crg)]
+    crg: Option<List<(u16, u16)>>,
+    /// Write a JP2 file, whatever the output's extension.
+    #[arg(long)]
+    jp2: bool,
+    /// The JP2 file's colour space: srgb, grey or sycc. By default sRGB
+    /// for three components or more and greyscale for fewer.
+    #[arg(long, value_enum, conflicts_with = "icc")]
+    colour: Option<ColourArg>,
+    /// The JP2 file's colour space as a restricted ICC profile, read from
+    /// FILE.
+    #[arg(long, value_name = "FILE")]
+    icc: Option<PathBuf>,
 }
 
 /// What the image holds.
@@ -77,6 +191,61 @@ enum ContentArg {
     Data,
     /// A normal map.
     Normal,
+}
+
+/// How tiles split into tile-parts.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum TilePartsArg {
+    /// One a tile.
+    One,
+    /// Where the resolution changes.
+    Resolution,
+    /// Where the layer changes.
+    Layer,
+    /// Where the component changes.
+    Component,
+}
+
+/// On or off.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+/// How quantisation steps are signalled.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum QuantisationArg {
+    Expounded,
+    Derived,
+}
+
+/// A JP2 file's enumerated colour space.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ColourArg {
+    Srgb,
+    #[value(alias = "gray")]
+    Grey,
+    Sycc,
+}
+
+/// A layer target as given: bits per pixel wait for the image's size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LayerArg {
+    Layer(Layer),
+    Bpp(f64),
+}
+
+/// A list given as one argument, which clap would take for one of several
+/// arguments were it a `Vec`.
+#[derive(Clone, Debug, PartialEq)]
+struct List<T>(Vec<T>);
+
+/// A region of interest rectangle and the components it is on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RoiArg {
+    rect: (u32, u32, u32, u32),
+    components: Option<Vec<u16>>,
 }
 
 /// Parses a rate above 0 and at most 1.
@@ -111,29 +280,224 @@ fn parse_weighting(s: &str) -> Result<Weighting, String> {
     }
 }
 
-/// Parses `WxH`, each side 1 to 32768.
-fn parse_size(s: &str) -> Result<(u32, u32), String> {
-    let bad = || format!("the size is WxH, each side 1 to {MAX_SIDE}");
-    let (w, h) = s.split_once(['x', 'X']).ok_or_else(bad)?;
-    let side = |t: &str| match t.parse::<u32>() {
-        Ok(n) if (1..=MAX_SIDE).contains(&n) => Ok(n),
-        _ => Err(bad()),
-    };
-    Ok((side(w)?, side(h)?))
+/// Parses `AxB`, each a number.
+fn parse_dims(s: &str) -> Option<(u32, u32)> {
+    let (a, b) = s.split_once(['x', 'X'])?;
+    Some((a.parse().ok()?, b.parse().ok()?))
 }
 
-/// The encode's parameters: Second Life's upload profile, with what the
-/// arguments change.
-fn params(args: &EncodeArgs) -> EncodeParams {
-    let mut p = EncodeParams::second_life()
+/// Parses `WxH`, each side 1 to 32768.
+fn parse_size(s: &str) -> Result<(u32, u32), String> {
+    match parse_dims(s) {
+        Some((w, h)) if (1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h) => Ok((w, h)),
+        _ => Err(format!("the size is WxH, each side 1 to {MAX_SIDE}")),
+    }
+}
+
+/// Parses `X,Y`.
+fn parse_pair(s: &str) -> Result<(u32, u32), String> {
+    s.split_once(',')
+        .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))
+        .ok_or_else(|| "the position is X,Y".to_owned())
+}
+
+/// Parses `WxH[@X,Y]`.
+fn parse_tiles(s: &str) -> Result<Tiles, String> {
+    let bad = || "the tiles are WxH or WxH@X,Y, each side at least 1".to_owned();
+    let (size, at) = match s.split_once('@') {
+        Some((size, at)) => (size, Some(parse_pair(at).map_err(|_| bad())?)),
+        None => (s, None),
+    };
+    let (w, h) = parse_dims(size)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .ok_or_else(bad)?;
+    let (x, y) = at.unwrap_or((0, 0));
+    Ok(Tiles::new(w, h).offset(x, y))
+}
+
+/// Parses code-blocks of `WxH`.
+fn parse_blocks(s: &str) -> Result<(u32, u32), String> {
+    parse_dims(s).ok_or_else(|| "the code-blocks are WxH".to_owned())
+}
+
+/// Parses comma-separated code-block style flags.
+fn parse_block_style(s: &str) -> Result<BlockStyle, String> {
+    s.split(',').try_fold(BlockStyle::NONE, |style, flag| {
+        let f = match flag {
+            "bypass" => BlockStyle::BYPASS,
+            "reset" => BlockStyle::RESET,
+            "termall" => BlockStyle::TERMINATE_ALL,
+            "vcausal" => BlockStyle::VERTICALLY_CAUSAL,
+            "pterm" => BlockStyle::PREDICTABLE,
+            "segmark" => BlockStyle::SEGMENTATION,
+            _ => {
+                return Err(format!(
+                    "{flag:?} is not bypass, reset, termall, vcausal, pterm or segmark"
+                ));
+            }
+        };
+        Ok(style | f)
+    })
+}
+
+/// Parses precinct sizes, powers of two, from the highest resolution down,
+/// into exponents from the lowest up.
+fn parse_precincts(s: &str) -> Result<List<(u8, u8)>, String> {
+    let exponent = |v: u32| v.is_power_of_two().then(|| v.trailing_zeros() as u8);
+    let mut out = s
+        .split(',')
+        .map(|p| {
+            parse_dims(p)
+                .and_then(|(w, h)| Some((exponent(w)?, exponent(h)?)))
+                .ok_or_else(|| format!("{p:?} is not WxH of powers of two"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    out.reverse();
+    Ok(List(out))
+}
+
+/// Parses a progression order.
+fn parse_progression(s: &str) -> Result<Progression, String> {
+    Ok(match s.to_ascii_lowercase().as_str() {
+        "lrcp" => Progression::Lrcp,
+        "rlcp" => Progression::Rlcp,
+        "rpcl" => Progression::Rpcl,
+        "pcrl" => Progression::Pcrl,
+        "cprl" => Progression::Cprl,
+        _ => return Err(format!("{s:?} is not lrcp, rlcp, rpcl, pcrl or cprl")),
+    })
+}
+
+/// Parses `RS,CS,LYE,RE,CE,ORDER[;...]`.
+fn parse_poc(s: &str) -> Result<List<ProgressionChange>, String> {
+    s.split(';')
+        .map(|v| {
+            let bad = || format!("{v:?} is not RS,CS,LYE,RE,CE,ORDER");
+            let f: Vec<&str> = v.split(',').collect();
+            let [rs, cs, lye, re, ce, order] = f[..] else {
+                return Err(bad());
+            };
+            let n = |t: &str| t.parse::<u16>().map_err(|_| bad());
+            let r = |t: &str| t.parse::<u8>().map_err(|_| bad());
+            Ok(ProgressionChange::new(
+                parse_progression(order)?,
+                r(rs)?..r(re)?,
+                n(cs)?..n(ce)?,
+                n(lye)?,
+            ))
+        })
+        .collect::<Result<_, _>>()
+        .map(List)
+}
+
+/// Parses comma-separated layer targets.
+fn parse_layers(s: &str) -> Result<List<LayerArg>, String> {
+    s.split(',')
+        .map(|t| {
+            let number = |v: &str, what: &str| match v.parse::<f64>() {
+                Ok(x) if x.is_finite() && x > 0.0 => Ok(x),
+                _ => Err(format!("{t:?}: {what} is a finite number above 0")),
+            };
+            Ok(if t == "all" {
+                LayerArg::Layer(Layer::All)
+            } else if let Some(v) = t.strip_prefix("bpp:") {
+                LayerArg::Bpp(number(v, "a bit rate")?)
+            } else if let Some(v) = t.strip_prefix("psnr:") {
+                LayerArg::Layer(Layer::Psnr(number(v, "a PSNR")?))
+            } else if let Some(v) = t.strip_prefix("slope:") {
+                LayerArg::Layer(Layer::Slope(number(v, "a slope")?))
+            } else {
+                LayerArg::Layer(Layer::Bytes(t.parse().map_err(|_| {
+                    format!("{t:?} is not a byte count, bpp:F, psnr:DB, slope:S or all")
+                })?))
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(List)
+}
+
+/// Parses `X,Y,W,H[:C,...]`.
+fn parse_roi(s: &str) -> Result<RoiArg, String> {
+    let bad = || format!("{s:?} is not X,Y,W,H or X,Y,W,H:C,...");
+    let (rect, comps) = match s.split_once(':') {
+        Some((r, c)) => (r, Some(c)),
+        None => (s, None),
+    };
+    let v: Vec<u32> = rect
+        .split(',')
+        .map(|t| t.parse().map_err(|_| bad()))
+        .collect::<Result<_, _>>()?;
+    let [x, y, w, h] = v[..] else {
+        return Err(bad());
+    };
+    let components = comps
+        .map(|c| {
+            c.split(',')
+                .map(|t| t.parse::<u16>().map_err(|_| bad()))
+                .collect()
+        })
+        .transpose()?;
+    Ok(RoiArg {
+        rect: (x, y, w, h),
+        components,
+    })
+}
+
+/// Parses `0` or `1`.
+fn parse_profile(s: &str) -> Result<Profile, String> {
+    match s {
+        "0" => Ok(Profile::Zero),
+        "1" => Ok(Profile::One),
+        _ => Err("the profile is 0 or 1".to_owned()),
+    }
+}
+
+/// Parses `X,Y[;X,Y...]`.
+fn parse_crg(s: &str) -> Result<List<(u16, u16)>, String> {
+    s.split(';')
+        .map(|p| {
+            p.split_once(',')
+                .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))
+                .ok_or_else(|| format!("{p:?} is not X,Y, each 0 to 65535"))
+        })
+        .collect::<Result<_, _>>()
+        .map(List)
+}
+
+/// Whether the output is a JP2 file, by the flag or its extension; fails
+/// for the extensions of files pnj2k does not write.
+fn writes_jp2(args: &EncodeArgs) -> Result<bool, Failure> {
+    let ext = args
+        .output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(ext.as_deref(), Some("jpx" | "jpf" | "jph")) {
+        return Err(Failure::usage(format!(
+            "{}: pnj2k writes codestreams and JP2 files; use .j2c, .j2k or .jp2",
+            args.output.display()
+        )));
+    }
+    Ok(args.jp2 || ext.as_deref() == Some("jp2"))
+}
+
+/// The encode's parameters: Part 1's defaults or Second Life's upload
+/// profile, with what the arguments change, for an image of `area`
+/// reference grid points.
+fn params(args: &EncodeArgs, area: u64, jp2: bool) -> Result<EncodeParams, Failure> {
+    let mut p = if args.second_life {
+        EncodeParams::second_life()
+    } else {
+        EncodeParams::new()
+    };
+    p = p
         .reversible(args.lossless)
         .content(match args.content {
             ContentArg::Colour => Content::Colour,
             ContentArg::Data => Content::Data,
             ContentArg::Normal => Content::Normal,
         })
-        .fill_transparent(args.fill_transparent)
-        .packet_lengths(args.packet_lengths);
+        .fill_transparent(args.fill_transparent);
     if let Some(rate) = args.rate {
         p = p.rate(rate);
     }
@@ -148,65 +512,293 @@ fn params(args: &EncodeArgs) -> EncodeParams {
     if let Some((w, h)) = args.resize {
         p = p.resize(w, h);
     }
-    if let Some(comment) = &args.comment {
+    for comment in &args.comment {
         p = p.comment(comment);
     }
-    p
+    if let Some(tiles) = args.tiles {
+        p = p.tiles(tiles);
+    }
+    if let Some(parts) = args.tile_parts {
+        p = p.tile_parts(match parts {
+            TilePartsArg::One => TileParts::One,
+            TilePartsArg::Resolution => TileParts::Resolutions,
+            TilePartsArg::Layer => TileParts::Layers,
+            TilePartsArg::Component => TileParts::Components,
+        });
+    }
+    if args.per_tile {
+        p = p.tile_allocation(TileAllocation::PerTile);
+    }
+    if let Some(levels) = args.levels {
+        p = p.levels(levels);
+    }
+    if let Some(mct) = args.mct {
+        p = p.colour_transform(Some(matches!(mct, OnOff::On)));
+    }
+    if let Some((w, h)) = args.blocks {
+        p = p.code_blocks(w, h);
+    }
+    if let Some(style) = args.block_style {
+        p = p.block_style(style);
+    }
+    if let Some(List(precincts)) = &args.precincts {
+        p = p.precincts(precincts);
+    }
+    if let Some(order) = args.progression {
+        p = p.progression(order);
+    }
+    if let Some(List(poc)) = &args.poc {
+        p = p.progression_changes(poc);
+    }
+    if let Some(List(layers)) = &args.layers {
+        let layers: Vec<Layer> = layers
+            .iter()
+            .map(|l| match *l {
+                LayerArg::Layer(l) => l,
+                LayerArg::Bpp(bpp) => Layer::Bytes((bpp * area as f64 / 8.0).round() as u64),
+            })
+            .collect();
+        p = p.layers(&layers);
+    }
+    if args.guard_bits.is_some() || args.quantisation.is_some() || args.step.is_some() {
+        let mut q = Quantisation::new();
+        if let Some(bits) = args.guard_bits {
+            q = q.guard_bits(bits);
+        }
+        if let Some(style) = args.quantisation {
+            q = q.style(match style {
+                QuantisationArg::Expounded => QuantisationStyle::Expounded,
+                QuantisationArg::Derived => QuantisationStyle::Derived,
+            });
+        }
+        if let Some(step) = args.step {
+            q = q.step(step);
+        }
+        p = p.quantisation(q);
+    }
+    if !args.roi.is_empty() {
+        let components = &args.roi[0].components;
+        if args.roi.iter().any(|r| &r.components != components) {
+            return Err(Failure::usage(
+                "every --roi rectangle is on the same components",
+            ));
+        }
+        let mut roi = Roi::new();
+        for r in &args.roi {
+            roi = roi.rect(r.rect.0, r.rect.1, r.rect.2, r.rect.3);
+        }
+        if let Some(c) = components {
+            roi = roi.components(c);
+        }
+        p = p.roi(roi);
+    }
+    let mut markers = Markers::NONE;
+    for (on, m) in [
+        (args.sop, Markers::SOP),
+        (args.eph, Markers::EPH),
+        (args.tlm, Markers::TLM),
+        (args.plt, Markers::PLT),
+        (args.plm, Markers::PLM),
+        (args.ppm, Markers::PPM),
+        (args.ppt, Markers::PPT),
+    ] {
+        if on {
+            markers |= m;
+        }
+    }
+    if markers != Markers::NONE {
+        p = p.markers(markers);
+    }
+    if let Some(profile) = args.profile {
+        p = p.profile(profile);
+    }
+    if let Some(List(crg)) = &args.crg {
+        p = p.registration(crg);
+    }
+    if jp2 {
+        let mut header = Jp2::new();
+        if let Some(colour) = args.colour {
+            header = header.colour(match colour {
+                ColourArg::Srgb => Colour::SRGB,
+                ColourArg::Grey => Colour::GREYSCALE,
+                ColourArg::Sycc => Colour::SYCC,
+            });
+        }
+        if let Some(path) = &args.icc {
+            header = header.colour(Colour::Icc(read_file(path)?));
+        }
+        p = p.jp2(header);
+    } else if args.colour.is_some() || args.icc.is_some() {
+        return Err(Failure::usage(
+            "--colour and --icc describe a JP2 file: add --jp2 or name a .jp2 output",
+        ));
+    }
+    Ok(p)
 }
 
-/// Fails where `path` names a JP2 file, which the encoder does not write.
-fn check_output(path: &Path) -> Result<(), Failure> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    if matches!(ext.as_deref(), Some("jp2" | "jpx" | "jpf" | "jph")) {
-        return Err(Failure::usage(format!(
-            "{}: pnj2k writes raw codestreams, not JP2 files; use .j2c or .j2k",
-            path.display()
-        )));
+/// What the encode read: an image of interleaved samples, or PGX
+/// components.
+enum Source {
+    Raster(PathBuf, Input),
+    Pgx(Vec<Pgx>),
+}
+
+/// Reads what the arguments name.
+fn read_source(args: &EncodeArgs) -> Result<Source, Failure> {
+    if let Some(input) = &args.input {
+        let data = read_file(input)?;
+        return Ok(Source::Raster(input.clone(), raster::read(input, &data)?));
     }
-    Ok(())
+    args.component
+        .iter()
+        .map(|path| {
+            let data = read_file(path)?;
+            pgx::decode(&data).map_err(|e| Failure::failed(path, "cannot read the component", e))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Source::Pgx)
+}
+
+/// The sample separation that sizes a component of `n` samples to the
+/// image's `span` from `lo` (T.800 B.2), where one does.
+fn separation(lo: u32, span: u32, n: u32) -> Option<u8> {
+    (1..=255u8).find(|&d| (lo + span).div_ceil(u32::from(d)) - lo.div_ceil(u32::from(d)) == n)
 }
 
 /// Runs `pnj2k encode`.
 pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
-    check_output(&args.output)?;
-    let data = read_file(&args.input)?;
-    let image = raster::read(&args.input, &data)?;
-    let stride = image.width as usize * usize::from(image.channels);
-    let input = ImageRef::new(
-        &image.samples,
-        image.width,
-        image.height,
-        stride,
-        image.channels,
-    );
-    let bytes = Encoder::new(params(args))
-        .encode(&input)
-        .map_err(|e| Failure::codec(&args.input, "cannot encode", e))?;
+    let jp2 = writes_jp2(args)?;
+    let source = read_source(args)?;
+    let (x0, y0) = args.origin.unwrap_or((0, 0));
+    let mut encoder = Encoder::new(EncodeParams::new());
+    let (bytes, read) = match &source {
+        Source::Raster(path, image) => {
+            let area = u64::from(image.width) * u64::from(image.height);
+            encoder.set_params(params(args, area, jp2)?);
+            let n = usize::from(image.channels);
+            let encoded = match (&image.samples, args.origin) {
+                (InputSamples::U8(px), None) => encoder.encode(&ImageRef::new(
+                    px,
+                    image.width,
+                    image.height,
+                    image.width as usize * n,
+                    image.channels,
+                )),
+                (samples, _) => {
+                    // Planar components, one a channel.
+                    let u8s: Vec<Vec<u8>>;
+                    let u16s: Vec<Vec<u16>>;
+                    let planes: Vec<ComponentSamples<'_>> = match samples {
+                        InputSamples::U8(px) => {
+                            u8s = (0..n)
+                                .map(|c| px.iter().skip(c).step_by(n).copied().collect())
+                                .collect();
+                            u8s.iter().map(|v| ComponentSamples::U8(v)).collect()
+                        }
+                        InputSamples::U16 { samples, .. } => {
+                            u16s = (0..n)
+                                .map(|c| samples.iter().skip(c).step_by(n).copied().collect())
+                                .collect();
+                            u16s.iter().map(|v| ComponentSamples::U16(v)).collect()
+                        }
+                    };
+                    let refs: Vec<ComponentRef<'_>> = planes
+                        .into_iter()
+                        .map(|s| {
+                            ComponentRef::new(s, image.width, image.height, image.width as usize)
+                                .precision(image.bits(), false)
+                        })
+                        .collect();
+                    encoder.encode_components(
+                        &Components::new(image.width, image.height, &refs).offset(x0, y0),
+                    )
+                }
+            };
+            let bits = image.bits();
+            let read = format!(
+                "read {}: {}x{}, {}, {} channels{}\n",
+                path.display(),
+                image.width,
+                image.height,
+                image.format,
+                image.channels,
+                if bits == 8 {
+                    String::new()
+                } else {
+                    format!(", {bits} bits")
+                }
+            );
+            (
+                encoded.map_err(|e| Failure::codec(path, "cannot encode", e))?,
+                read,
+            )
+        }
+        Source::Pgx(comps) => {
+            let w = comps.iter().map(|c| c.width).max().unwrap_or(0);
+            let h = comps.iter().map(|c| c.height).max().unwrap_or(0);
+            encoder.set_params(params(args, u64::from(w) * u64::from(h), jp2)?);
+            let mut refs = Vec::with_capacity(comps.len());
+            for (k, c) in comps.iter().enumerate() {
+                let (Some(dx), Some(dy)) =
+                    (separation(x0, w, c.width), separation(y0, h, c.height))
+                else {
+                    return Err(Failure::usage(format!(
+                        "{}: a component of {}x{} that no subsampling fits to {w}x{h}",
+                        args.component[k].display(),
+                        c.width,
+                        c.height
+                    )));
+                };
+                refs.push(
+                    ComponentRef::new(
+                        ComponentSamples::I64(&c.samples),
+                        c.width,
+                        c.height,
+                        c.width as usize,
+                    )
+                    .precision(c.precision, c.signed)
+                    .subsampling(dx, dy),
+                );
+            }
+            let first = &args.component[0];
+            let encoded = encoder
+                .encode_components(&Components::new(w, h, &refs).offset(x0, y0))
+                .map_err(|e| Failure::codec(first, "cannot encode", e))?;
+            let read = format!(
+                "read {} PGX components: {w}x{h}, {}\n",
+                comps.len(),
+                comps
+                    .iter()
+                    .map(|c| format!(
+                        "{} bits{}",
+                        c.precision,
+                        if c.signed { " signed" } else { "" }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            (encoded, read)
+        }
+    };
     write_file(&args.output, &bytes)?;
-    print!("{}", summary(args, &image, &bytes)?);
+    print!("{read}{}", summary(args, &bytes)?);
     Ok(())
 }
 
-/// What the encode read and wrote, from the codestream itself.
-fn summary(args: &EncodeArgs, image: &Image8, bytes: &[u8]) -> Result<String, Failure> {
+/// What the encode wrote, from the file itself.
+fn summary(args: &EncodeArgs, bytes: &[u8]) -> Result<String, Failure> {
     let cs = Codestream::parse(bytes, Mode::Strict)
         .map_err(|e| Failure::failed(&args.output, "cannot parse what was written", e))?;
     let info = cs.info();
     let mut out = format!(
-        "read {}: {}x{}, {}, {} channels\n",
-        args.input.display(),
-        image.width,
-        image.height,
-        image.format,
-        image.channels
-    );
-    out += &format!(
-        "wrote {}: {} bytes, {}x{}, {} components, {} wavelet{}\n",
+        "wrote {}: {} bytes, {}{}x{}, {} components, {} wavelet{}\n",
         args.output.display(),
         bytes.len(),
+        if cs.jp2_header().is_some() {
+            "JP2, "
+        } else {
+            ""
+        },
         info.width,
         info.height,
         info.components,
@@ -268,5 +860,60 @@ mod tests {
         assert!(parse_weighting("distance=-1").is_err());
         assert!(parse_weighting("far").is_err());
         assert!(parse_quality_cap("NaN").is_err());
+    }
+
+    #[test]
+    fn codestream_arguments_parse() {
+        assert_eq!(
+            parse_tiles("64x32@1,2"),
+            Ok(Tiles::new(64, 32).offset(1, 2))
+        );
+        assert_eq!(parse_tiles("64x32"), Ok(Tiles::new(64, 32)));
+        assert!(parse_tiles("0x32").is_err());
+        assert_eq!(
+            parse_block_style("bypass,segmark"),
+            Ok(BlockStyle::BYPASS | BlockStyle::SEGMENTATION)
+        );
+        assert!(parse_block_style("bypass,fast").is_err());
+        assert_eq!(
+            parse_precincts("256x256,128x64"),
+            Ok(List(vec![(7, 6), (8, 8)]))
+        );
+        assert!(parse_precincts("100x100").is_err());
+        assert_eq!(parse_progression("RPCL"), Ok(Progression::Rpcl));
+        assert_eq!(
+            parse_poc("0,0,1,2,3,rlcp;2,0,1,33,3,cprl"),
+            Ok(List(vec![
+                ProgressionChange::new(Progression::Rlcp, 0..2, 0..3, 1),
+                ProgressionChange::new(Progression::Cprl, 2..33, 0..3, 1),
+            ]))
+        );
+        assert!(parse_poc("0,0,1,2,3").is_err());
+        assert_eq!(
+            parse_layers("600,bpp:0.5,psnr:40,slope:12,all"),
+            Ok(List(vec![
+                LayerArg::Layer(Layer::Bytes(600)),
+                LayerArg::Bpp(0.5),
+                LayerArg::Layer(Layer::Psnr(40.0)),
+                LayerArg::Layer(Layer::Slope(12.0)),
+                LayerArg::Layer(Layer::All),
+            ]))
+        );
+        assert!(parse_layers("psnr:-1").is_err());
+        assert!(parse_layers("lots").is_err());
+        assert_eq!(
+            parse_roi("1,2,3,4:0,2"),
+            Ok(RoiArg {
+                rect: (1, 2, 3, 4),
+                components: Some(vec![0, 2])
+            })
+        );
+        assert!(parse_roi("1,2,3").is_err());
+        assert_eq!(parse_crg("0,0;32768,0"), Ok(List(vec![(0, 0), (32768, 0)])));
+        assert!(parse_profile("2").is_err());
+        assert_eq!(separation(0, 10, 5), Some(2));
+        assert_eq!(separation(1, 10, 5), Some(2));
+        assert_eq!(separation(0, 10, 4), Some(3));
+        assert_eq!(separation(0, 10, 11), None);
     }
 }

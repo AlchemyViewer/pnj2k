@@ -38,10 +38,10 @@ impl Raster<'_> {
     }
 }
 
-/// An image read for encoding: 8-bit samples, interleaved, row after row
-/// with no padding.
+/// An image read for encoding: samples interleaved, row after row with no
+/// padding.
 #[derive(Debug)]
-pub(crate) struct Image8 {
+pub(crate) struct Input {
     /// Width in pixels.
     pub(crate) width: u32,
     /// Height in pixels.
@@ -49,9 +49,37 @@ pub(crate) struct Image8 {
     /// Channels per pixel.
     pub(crate) channels: u8,
     /// The samples.
-    pub(crate) samples: Vec<u8>,
+    pub(crate) samples: InputSamples,
     /// The file format it was read from.
     pub(crate) format: &'static str,
+}
+
+/// An image's samples as read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum InputSamples {
+    /// 8-bit samples.
+    U8(Vec<u8>),
+    /// Samples of 9 to 16 bits, each below `1 << bits`.
+    U16 { samples: Vec<u16>, bits: u8 },
+}
+
+impl Input {
+    /// The samples, where they are 8-bit.
+    #[cfg(test)]
+    pub(crate) fn as_u8(&self) -> Option<&[u8]> {
+        match &self.samples {
+            InputSamples::U8(v) => Some(v),
+            InputSamples::U16 { .. } => None,
+        }
+    }
+
+    /// Bits per sample.
+    pub(crate) fn bits(&self) -> u8 {
+        match &self.samples {
+            InputSamples::U8(_) => 8,
+            InputSamples::U16 { bits, .. } => *bits,
+        }
+    }
 }
 
 /// The image formats `decode` writes, named by the output's extension.
@@ -143,7 +171,7 @@ pub(crate) fn write(path: &Path, format: OutputFormat, raster: &Raster<'_>) -> R
 }
 
 /// Reads the PNG, PGM, PPM or PAM image in `data`, read from `path`.
-pub(crate) fn read(path: &Path, data: &[u8]) -> Result<Image8, Failure> {
+pub(crate) fn read(path: &Path, data: &[u8]) -> Result<Input, Failure> {
     let image = if pngfile::is_png(data) {
         pngfile::decode(data)
     } else if pnm::is_pnm(data) {

@@ -501,7 +501,27 @@ fn bad_arguments_fail_with_exit_code_2() {
             "1",
         ],
         &["encode", i, "-o", "o.j2c", "--resize", "0x10"],
-        &["encode", i, "-o", "o.jp2"],
+        &["encode", i, "-o", "o.jpx"],
+        &["encode", i, "-o", "o.j2c", "--colour", "srgb"],
+        &["encode", i, "-o", "o.j2c", "--tiles", "0x8"],
+        &["encode", i, "-o", "o.j2c", "--block-style", "fast"],
+        &["encode", i, "-o", "o.j2c", "--precincts", "100x100"],
+        &["encode", i, "-o", "o.j2c", "--layers", "lots"],
+        &["encode", i, "-o", "o.j2c", "--poc", "0,0,1"],
+        &["encode", i, "-o", "o.j2c", "--profile", "2"],
+        &["encode", i, "-o", "o.j2c", "--levels", "40"],
+        &[
+            "encode",
+            i,
+            "-o",
+            "o.j2c",
+            "--roi",
+            "0,0,4,4:0",
+            "--roi",
+            "4,4,4,4",
+        ],
+        &["encode", i, "-o", "o.j2c", "--ppm", "--ppt"],
+        &["encode", "-o", "o.j2c"],
         &["info", j, "--frobnicate"],
     ] {
         let out = pnj2k(args);
@@ -597,6 +617,7 @@ fn encode_prints_where_each_layer_ends() {
         path_str(&input),
         "-o",
         path_str(&j2c),
+        "--second-life",
         "--no-quality-cap",
     ]);
     assert_exit(&out, 0);
@@ -676,15 +697,25 @@ fn decode_writes_sixteen_bits_when_asked() {
     let want: Vec<u16> = pixels.iter().map(|&v| u16::from(v) * 257).collect();
     assert_eq!(wide, want);
 
-    // 16-bit images are not encoded: the encoder takes 8-bit samples.
+    // A 16-bit image encodes as a 16-bit component, and decodes back.
+    let (b, again) = (dir.join("b.j2c"), dir.join("again.png"));
     let out = pnj2k([
         "encode",
         path_str(&output),
         "-o",
-        path_str(&dir.join("b.j2c")),
+        path_str(&b),
+        "--lossless",
     ]);
-    assert_exit(&out, 1);
-    assert!(stderr(&out).contains("16-bit"), "{}", stderr(&out));
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("1 channels, 16 bits"),
+        "{}",
+        stdout(&out)
+    );
+    let out = pnj2k(["decode", path_str(&b), "-o", path_str(&again)]);
+    assert_exit(&out, 0);
+    let (_, _, _, depth, back) = read_png(&again);
+    assert_eq!((depth, back), (16, samples));
 }
 
 #[test]
@@ -1017,4 +1048,159 @@ mod json {
             }
         }
     }
+}
+
+#[test]
+fn encode_takes_codestream_options() {
+    let dir = scratch("options");
+    let (input, j2c, output) = (dir.join("in.ppm"), dir.join("a.j2c"), dir.join("out.ppm"));
+    let pixels = gradient(70, 50, 3);
+    write_pnm(&input, 70, 50, 3, &pixels);
+    let out = pnj2k([
+        "encode",
+        path_str(&input),
+        "-o",
+        path_str(&j2c),
+        "--lossless",
+        "--tiles",
+        "32x32",
+        "--tile-parts",
+        "layer",
+        "--levels",
+        "2",
+        "--blocks",
+        "16x32",
+        "--block-style",
+        "termall,segmark",
+        "--precincts",
+        "64x64,32x32",
+        "--progression",
+        "rpcl",
+        "--layers",
+        "bpp:1,all",
+        "--sop",
+        "--eph",
+        "--tlm",
+        "--plt",
+        "--roi",
+        "10,10,20,20",
+        "--comment",
+        "one",
+        "--comment",
+        "two",
+    ]);
+    assert_exit(&out, 0);
+    let out = pnj2k(["info", "--json", path_str(&j2c)]);
+    assert_exit(&out, 0);
+    let json = json::parse(&stdout(&out));
+    let f = &json.array()[0];
+    assert_eq!(f.get("progression").str(), "RPCL");
+    assert_eq!(f.get("layers").num(), 2.0);
+    assert_eq!(f.get("comments").array().len(), 2);
+    let text = stdout(&pnj2k(["info", path_str(&j2c)]));
+    for want in ["SOP", "EPH", "TLM", "PLT", "RGN", "6 of 32x32", "16x32"] {
+        assert!(text.contains(want), "{want} missing from:\n{text}");
+    }
+    let out = pnj2k(["decode", path_str(&j2c), "-o", path_str(&output)]);
+    assert_exit(&out, 0);
+    assert_eq!(read_netpbm(&output), (70, 50, 3, pixels));
+}
+
+#[test]
+fn encode_writes_jp2_files() {
+    let dir = scratch("jp2_out");
+    let (input, jp2) = (dir.join("in.pgm"), dir.join("a.jp2"));
+    write_pnm(&input, 20, 16, 1, &gradient(20, 16, 1));
+    let out = pnj2k(["encode", path_str(&input), "-o", path_str(&jp2)]);
+    assert_exit(&out, 0);
+    assert!(stdout(&out).contains("JP2, 20x16"), "{}", stdout(&out));
+    let out = pnj2k(["info", "--json", path_str(&jp2)]);
+    let json = json::parse(&stdout(&out));
+    assert_eq!(json.array()[0].get("container").str(), "jp2");
+    // --jp2 makes one whatever the extension.
+    let other = dir.join("b.j2c");
+    let out = pnj2k([
+        "encode",
+        path_str(&input),
+        "-o",
+        path_str(&other),
+        "--jp2",
+        "--colour",
+        "grey",
+    ]);
+    assert_exit(&out, 0);
+    assert!(
+        std::fs::read(&other)
+            .unwrap()
+            .starts_with(b"\0\0\0\x0cjP  ")
+    );
+}
+
+/// Writes a big-endian PGX file of one component.
+fn write_pgx(path: &Path, w: u32, h: u32, depth: u32, signed: bool, samples: &[i32]) {
+    let sign = if signed { '-' } else { '+' };
+    let mut data = format!("PG ML {sign} {depth} {w} {h}\n").into_bytes();
+    for &v in samples {
+        if depth <= 8 {
+            data.push(v as u8);
+        } else {
+            data.extend_from_slice(&(v as u16).to_be_bytes());
+        }
+    }
+    std::fs::write(path, data).unwrap();
+}
+
+#[test]
+fn encode_reads_pgx_components() {
+    let dir = scratch("pgx");
+    let (a, b, j2c) = (dir.join("a.pgx"), dir.join("b.pgx"), dir.join("out.j2c"));
+    let first: Vec<i32> = (0..30 * 20).map(|i| i * 7 % 4096).collect();
+    let second: Vec<i32> = (0..15 * 10).map(|i| i * 11 % 512 - 256).collect();
+    write_pgx(&a, 30, 20, 12, false, &first);
+    write_pgx(&b, 15, 10, 9, true, &second);
+    let out = pnj2k([
+        "encode",
+        "--component",
+        path_str(&a),
+        "--component",
+        path_str(&b),
+        "-o",
+        path_str(&j2c),
+        "--lossless",
+    ]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("2 PGX components: 30x20"),
+        "{}",
+        stdout(&out)
+    );
+    let bytes = std::fs::read(&j2c).unwrap();
+    let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict).unwrap();
+    let comps = cs.components();
+    assert_eq!((comps[0].precision, comps[0].signed), (12, false));
+    assert_eq!(
+        (comps[1].precision, comps[1].signed, comps[1].dx),
+        (9, true, 2)
+    );
+    let planes = pnj2k::Decoder::new()
+        .decode_planes(&cs, &bytes, &pnj2k::DecodeRequest::new())
+        .unwrap();
+    let p = &planes.planes()[1];
+    for (i, &v) in second.iter().enumerate() {
+        let i = i as u32;
+        assert_eq!(p.get(i % 15, i / 15), i64::from(v), "sample {i}");
+    }
+    // A component no subsampling fits.
+    let c = dir.join("c.pgx");
+    write_pgx(&c, 7, 20, 8, false, &[0; 140]);
+    let out = pnj2k([
+        "encode",
+        "--component",
+        path_str(&a),
+        "--component",
+        path_str(&c),
+        "-o",
+        path_str(&j2c),
+    ]);
+    assert_exit(&out, 2);
 }

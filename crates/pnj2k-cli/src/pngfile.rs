@@ -4,7 +4,7 @@ use std::io::Cursor;
 
 use png::{BitDepth, ColorType, Transformations};
 
-use crate::raster::{Image8, Raster, Samples};
+use crate::raster::{Input, InputSamples, Raster, Samples};
 
 /// The eight bytes every PNG file starts with.
 const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -52,17 +52,12 @@ pub(crate) fn encode(raster: &Raster<'_>) -> Result<Vec<u8>, png::EncodingError>
 /// transparency chunks become alpha and grey of fewer bits is scaled to
 /// 8. 16-bit samples are refused, the encoder taking 8-bit samples only.
 /// An animated PNG gives its first frame.
-pub(crate) fn decode(data: &[u8]) -> Result<Image8, String> {
+pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
     let mut decoder = png::Decoder::new(Cursor::new(data));
     decoder.set_transformations(Transformations::EXPAND);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let (_, depth) = reader.output_color_type();
-    if depth == BitDepth::Sixteen {
-        return Err(
-            "16-bit samples; the encoder takes 8-bit samples, so convert the image to 8 bits per sample first"
-                .to_owned(),
-        );
-    }
+    let wide = depth == BitDepth::Sixteen;
     let size = reader
         .output_buffer_size()
         .ok_or("an image too large to hold")?;
@@ -78,16 +73,29 @@ pub(crate) fn decode(data: &[u8]) -> Result<Image8, String> {
         ColorType::Rgba => 4,
         ColorType::Indexed => return Err("a palette that was not expanded".to_owned()),
     };
-    let row = frame.width as usize * channels;
+    let row = frame.width as usize * channels * if wide { 2 } else { 1 };
     if frame.line_size != row {
         return Err("rows of an unexpected size".to_owned());
     }
     buf.truncate(frame.buffer_size());
-    Ok(Image8 {
+    let samples = if wide {
+        InputSamples::U16 {
+            samples: buf
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_be_bytes(b))
+                .collect(),
+            bits: 16,
+        }
+    } else {
+        InputSamples::U8(buf)
+    };
+    Ok(Input {
         width: frame.width,
         height: frame.height,
         channels: channels as u8,
-        samples: buf,
+        samples,
         format: "PNG",
     })
 }
@@ -109,20 +117,26 @@ mod tests {
             let image = decode(&encode(&raster).unwrap()).unwrap();
             assert_eq!((image.width, image.height), (4, 3));
             assert_eq!(usize::from(image.channels), channels);
-            assert_eq!(image.samples, &pixels[..12 * channels]);
+            assert_eq!(image.as_u8().unwrap(), &pixels[..12 * channels]);
         }
     }
 
     #[test]
-    fn sixteen_bit_images_are_refused() {
+    fn sixteen_bit_images_are_read_as_16_bits() {
         let raster = Raster {
-            width: 1,
+            width: 2,
             height: 1,
             channels: 1,
-            samples: Samples::U16(&[1000]),
+            samples: Samples::U16(&[1000, 65535]),
         };
-        let err = decode(&encode(&raster).unwrap()).unwrap_err();
-        assert!(err.contains("16-bit"), "{err}");
+        let image = decode(&encode(&raster).unwrap()).unwrap();
+        assert_eq!(
+            image.samples,
+            InputSamples::U16 {
+                samples: vec![1000, 65535],
+                bits: 16
+            }
+        );
     }
 
     #[test]

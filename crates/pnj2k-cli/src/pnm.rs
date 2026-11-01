@@ -1,6 +1,6 @@
 //! Binary PGM (P5), PPM (P6) and PAM (P7) images, as Netpbm defines them.
 
-use crate::raster::{Image8, Raster, Samples};
+use crate::raster::{Input, InputSamples, Raster, Samples};
 
 /// Whether `data` starts like a binary PGM, PPM or PAM file.
 pub(crate) fn is_pnm(data: &[u8]) -> bool {
@@ -38,7 +38,7 @@ pub(crate) fn encode(raster: &Raster<'_>, pam: bool) -> Vec<u8> {
 /// Decodes the first image of a binary PGM, PPM or PAM file, of 8-bit
 /// samples: a maximum below 255 is scaled up to it, and one above is
 /// refused, the encoder taking 8-bit samples only.
-pub(crate) fn decode(data: &[u8]) -> Result<Image8, String> {
+pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
     let (header, format) = match data.get(..2) {
         Some(b"P5") => (pnm_header(data, 1)?, "PGM"),
         Some(b"P6") => (pnm_header(data, 3)?, "PPM"),
@@ -63,28 +63,39 @@ pub(crate) fn decode(data: &[u8]) -> Result<Image8, String> {
     if max == 0 || max > 65535 {
         return Err(format!("a maximum sample value of {max}"));
     }
-    if max > 255 {
-        return Err(format!(
-            "16-bit samples (maximum {max}); the encoder takes 8-bit samples, so convert the image to 8 bits per sample first"
-        ));
-    }
+    // Samples past 255 take two bytes, most significant first.
+    let unit = if max > 255 { 2 } else { 1 };
     let len = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(depth as usize))
+        .and_then(|n| n.checked_mul(unit))
         .ok_or("an image too large to hold")?;
     let raster = data
         .get(start..)
         .and_then(|r| r.get(..len))
         .ok_or("the data ends before the pixels the header gives")?;
-    let samples = if max == 255 {
-        raster.to_vec()
+    let samples = if max > 255 {
+        // As many bits as the maximum takes, each sample as it is.
+        InputSamples::U16 {
+            samples: raster
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_be_bytes(b).min(max as u16))
+                .collect(),
+            bits: (32 - max.leading_zeros()) as u8,
+        }
+    } else if max == 255 {
+        InputSamples::U8(raster.to_vec())
     } else {
-        raster
-            .iter()
-            .map(|&v| ((u32::from(v).min(max) * 255 + max / 2) / max) as u8)
-            .collect()
+        InputSamples::U8(
+            raster
+                .iter()
+                .map(|&v| ((u32::from(v).min(max) * 255 + max / 2) / max) as u8)
+                .collect(),
+        )
     };
-    Ok(Image8 {
+    Ok(Input {
         width,
         height,
         channels: depth as u8,
@@ -225,7 +236,7 @@ mod tests {
                 let image = decode(&encode(&raster, pam)).unwrap();
                 assert_eq!((image.width, image.height), (3, 2));
                 assert_eq!(usize::from(image.channels), channels);
-                assert_eq!(image.samples, &pixels[..6 * channels]);
+                assert_eq!(image.as_u8().unwrap(), &pixels[..6 * channels]);
             }
         }
     }
@@ -235,7 +246,21 @@ mod tests {
         let mut data = b"P5 # a comment\n2 # width\n1\n15\n".to_vec();
         data.extend_from_slice(&[0, 15]);
         let image = decode(&data).unwrap();
-        assert_eq!(image.samples, [0, 255]);
+        assert_eq!(image.as_u8().unwrap(), [0, 255]);
+    }
+
+    #[test]
+    fn maxima_past_255_are_read_as_their_bits() {
+        let mut data = b"P5\n2 1\n4095\n".to_vec();
+        data.extend_from_slice(&[0x0F, 0xFF, 0xFF, 0xFF]);
+        let image = decode(&data).unwrap();
+        assert_eq!(
+            image.samples,
+            InputSamples::U16 {
+                samples: vec![4095, 4095],
+                bits: 12
+            }
+        );
     }
 
     #[test]
@@ -244,7 +269,7 @@ mod tests {
             &b"P5\n"[..],
             b"P6\n2 2\n255\n\0\0",
             b"P5\n99999999999 1\n255\n",
-            b"P5\n1 1\n65535\n\0\0",
+            b"P5\n1 1\n65535\n\0",
             b"P7\nWIDTH 1\nENDHDR\n",
             b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 17\nMAXVAL 255\nENDHDR\n",
         ] {

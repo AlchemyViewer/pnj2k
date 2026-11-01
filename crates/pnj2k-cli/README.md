@@ -2,8 +2,8 @@
 
 `pnj2k`, the command-line tool for the [pnj2k] JPEG 2000 codec. It
 describes JPEG 2000 codestreams and JP2 files, decodes them to PNG or
-Netpbm images, and encodes PNG or Netpbm images as codestreams in Second
-Life's upload profile.
+Netpbm images, and encodes PNG, Netpbm or PGX images as codestreams or JP2
+files, from Part 1's defaults or Second Life's upload profile.
 
 ## Installing
 
@@ -134,16 +134,22 @@ definitions applied.
 
 ### `pnj2k encode <input> -o <output>`
 
-Encodes a PNG, PGM, PPM or PAM image as a raw codestream in Second Life's
-upload profile: one tile, LRCP, 64x64 code-blocks, five decomposition
-levels, the irreversible colour transform, and quality layers of 600 and
-2000 bytes, then four times larger up to an eighth of the raw image. It
-prints what it read, what it wrote, and where each layer ends, found by
-parsing the codestream written: `end` is the length of the shortest prefix
-that holds the layer whole, and `bytes` the layer's share of it. The EOC
+Encodes a PNG, PGM, PPM or PAM image, or PGX components, as a codestream
+or, for an output ending in `.jp2` or with `--jp2`, a JP2 file. By default
+it takes Part 1's usual parameters: one tile, five decomposition levels of
+the 9/7 wavelet (the 5/3 with `--lossless`), 64x64 code-blocks, the colour
+transform where the first three components allow it, LRCP, and one quality
+layer of every pass. `--second-life` takes Second Life's upload profile
+instead: quality layers of 600 and 2000 bytes, then four times larger up to
+an eighth of the raw image, contrast sensitivity weighting, the quality
+cap, and an alpha channel that is opaque everywhere dropped.
+
+It prints what it read, what it wrote, and where each layer ends, found by
+parsing the file written: `end` is the length of the shortest prefix that
+holds the layer whole, and `bytes` the layer's share of it. The EOC
 marker's two bytes follow the last layer.
 
-    $ pnj2k encode texture.png -o texture.j2c --comment "uploaded"
+    $ pnj2k encode texture.png -o texture.j2c --second-life --comment "uploaded"
     read texture.png: 256x256, PNG, 3 channels
     wrote texture.j2c: 24573 bytes, 256x256, 3 components, 9/7 wavelet, colour transform
       layer    end  bytes
@@ -152,12 +158,11 @@ marker's two bytes follow the last layer.
       3       7999   6000
       4      24571  16572
 
-Options:
+What the image is and how it is weighed:
 
+- `--second-life` starts from Second Life's upload profile.
 - `--lossless` codes losslessly: the 5/3 wavelet, the reversible colour
   transform, and a last layer that holds every pass.
-- `--rate F` sets the last lossy layer's size as a fraction of the raw
-  image's bytes, above 0 and at most 1. Second Life's is 0.125.
 - `--content colour|data|normal` says what the image holds. `data` (masks,
   packed channels) is coded with no colour transform and every component
   weighted the same; `normal` (a normal map) is coded as data, resized
@@ -166,28 +171,64 @@ Options:
   `color` is taken for `colour`.
 - `--weighting near|chroma|off|distance=N` sets how the error of each
   subband is weighted when the encoder decides what each layer holds:
-  `near`, the default, weights by contrast sensitivity for texels seen
-  close up; `chroma` weights chroma down; `off` weights nothing;
-  `distance=N` weights by contrast sensitivity at N texels per degree of
-  view.
+  `near`, `--second-life`'s default, weights by contrast sensitivity for
+  texels seen close up; `chroma` weights chroma down; `off`, the default
+  otherwise, weights nothing; `distance=N` weights by contrast sensitivity
+  at N texels per degree of view.
+- `--rate F` takes Second Life's layer schedule, its last lossy layer F
+  times the raw image's bytes, above 0 and at most 1. The preset's is
+  0.125.
 - `--quality-cap MSE` stops adding passes once the mean squared error per
   sample, in 8-bit code values, falls to MSE; `--no-quality-cap` fills
-  every layer to its size. By default the encoder stops where differences
-  stop being visible. Lossless encodes take every pass whatever the cap.
-- `--resize WxH` resizes the image before coding: colour averaged in linear
-  light, normal maps renormalised, data averaged as it is.
+  every layer to its size, as Part 1's defaults do. Lossless encodes take
+  every pass whatever the cap.
+- `--resize WxH` resizes an 8-bit image before coding: colour averaged in
+  linear light, normal maps renormalised, data averaged as it is.
+- `--fill-transparent` fills the colour of fully transparent pixels of an
+  8-bit image smoothly from their neighbours before coding, which saves
+  bytes and stops halos where the texture is filtered, but changes pixels
+  an opaque use of the texture would show.
 - `--comment TEXT` carries TEXT in a comment marker segment, written in
   ISO/IEC 8859-15 (Latin-9) as its registration says: at most 65,531
   characters, each one Latin-9 has, or the encode fails as a usage error.
-- `--fill-transparent` fills the colour of fully transparent pixels
-  smoothly from their neighbours before coding, which saves bytes and stops
-  halos where the texture is filtered, but changes pixels an opaque use of
-  the texture would show.
-- `--packet-lengths` writes every packet's length in the tile-part header
-  (PLT).
+  Repeat it for more comments.
 
-The alpha channel of a grey-and-alpha or RGBA image is dropped where it is
-opaque everywhere, leaving one or three components.
+How it is coded:
+
+- `--origin X,Y` places the image at X,Y on the reference grid.
+- `--tiles WxH[@X,Y]` tiles the image, the grid from X,Y.
+- `--tile-parts one|resolution|layer|component` starts a tile-part where
+  the resolution, layer or component changes; `--per-tile` meets the layer
+  targets tile by tile, each tile its share of each.
+- `--levels N` sets the decomposition levels, 0 to 32.
+- `--mct on|off` turns the colour transform on or off.
+- `--blocks WxH` sets the code-block size, powers of two from 4 to 1024 and
+  at most 4096 samples; `--block-style` takes `bypass`, `reset`, `termall`,
+  `vcausal`, `pterm` and `segmark`, comma-separated.
+- `--precincts WxH[,WxH...]` sets precinct sizes, powers of two, from the
+  highest resolution down, the last repeated.
+- `--progression lrcp|rlcp|rpcl|pcrl|cprl` sets the progression order, and
+  `--poc RS,CS,LYE,RE,CE,ORDER[;...]` progression order changes.
+- `--layers` sets the quality layers, comma-separated: byte counts,
+  `bpp:F` (bits per pixel of the image), `psnr:DB`, `slope:S` or `all`
+  (every pass), in any mix.
+- `--quantisation expounded|derived`, `--step F` (the base step, a fraction
+  of each component's range) and `--guard-bits N` set the quantisation.
+- `--roi X,Y,W,H[:C,...]` codes a region of interest first, on the
+  components listed or every one; repeat it for more rectangles.
+- `--sop`, `--eph`, `--tlm`, `--plt` (or `--packet-lengths`), `--plm`,
+  `--ppm` and `--ppt` write the optional marker segments.
+- `--profile 0|1` declares Profile 0 or 1, refusing what breaks it.
+- `--crg X,Y[;X,Y...]` writes component registration offsets.
+- `--jp2` writes a JP2 file whatever the extension; `--colour
+  srgb|grey|sycc` or `--icc FILE` sets its colour space, by default sRGB
+  for three components or more and greyscale for fewer.
+- `--component FILE`, repeated, reads PGX components in place of an image,
+  one a component in order; one smaller than the largest is subsampled to
+  fit it.
+
+Parameters the encoder refuses (levels past 32, a layer list of no layers,
+what breaks a declared profile) are usage errors, the message naming them.
 
 ## Image formats
 
@@ -206,12 +247,14 @@ big-endian, with a maximum of 65535. Any other extension, or a format that
 cannot hold the image's channels, is a usage error.
 
 `encode` reads PNG, binary PGM (P5), binary PPM (P6) and PAM (P7) files of
-up to 8 bits per sample, telling them apart by their first bytes. PNG
+8 or 16 bits per sample, telling them apart by their first bytes. PNG
 palettes are looked up and transparency chunks become alpha; Netpbm
-samples whose maximum is below 255 are scaled to 255. A PAM file may have 1
-to 16 channels. The encoder takes 8-bit samples only, so 16-bit images are
-refused. `encode` writes raw codestreams, and refuses an output named
-`.jp2`, `.jpx`, `.jpf` or `.jph`.
+samples whose maximum is below 255 are scaled to 255, and those whose
+maximum is past it are coded as they are, at as many bits as the maximum
+takes. A PAM file may have 1 to 16 channels. With `--component` it reads
+PGX files, one component each, of 1 to 32 bits, signed or not. `encode`
+writes codestreams and JP2 files, and refuses an output named `.jpx`,
+`.jpf` or `.jph`.
 
 ## Exit codes
 
