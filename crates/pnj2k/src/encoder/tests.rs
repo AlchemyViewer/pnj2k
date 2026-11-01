@@ -571,8 +571,14 @@ fn bypass_encodes_decode_at_every_layer() {
         let px = texture(w, h, n, seed);
         let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
         let encode = |bypass: bool| {
-            let mut params = EncodeParams::second_life().reversible(reversible);
-            params.bypass = bypass;
+            let style = if bypass {
+                BlockStyle::BYPASS
+            } else {
+                BlockStyle::NONE
+            };
+            let params = EncodeParams::second_life()
+                .reversible(reversible)
+                .block_style(style);
             let mut enc = Encoder::new(params);
             let bytes = enc.encode(&image).unwrap();
             (bytes, enc.report.clone())

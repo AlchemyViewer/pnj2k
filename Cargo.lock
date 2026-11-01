@@ -603,6 +603,7 @@ dependencies = [
  "hayro-jpeg2000",
  "j2k",
  "pnj2k",
+ "proptest",
  "ssimulacra2",
 ]
 

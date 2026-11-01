@@ -54,6 +54,11 @@ pub enum Error {
     /// The request cannot be met for this codestream.
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
+    /// An encode's parameters break a limit of Part 1, or of the profile
+    /// they declare, or do not fit the image: the message names the
+    /// parameter and the limit.
+    #[error("invalid parameter: {0}")]
+    InvalidParameter(String),
     /// The system refused memory: for a decode's samples or working
     /// planes, which may be more than the address space can hold.
     #[error("the system refused memory")]

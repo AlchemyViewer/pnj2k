@@ -23,7 +23,11 @@ pub use codestream::{
 pub use decoder::{DecodeRequest, Decoder};
 #[cfg(feature = "unstable-measure")]
 pub use encoder::Report;
-pub use encoder::{Content, EncodeParams, Encoder, ImageRef, Weighting, resize};
+pub use encoder::{
+    BlockStyle, ComponentParams, Content, EncodeParams, Encoder, ImageRef, Layer, Layers, Markers,
+    Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts,
+    Tiles, Weighting, resize,
+};
 pub use error::{Error, Mode, Warning};
 pub use executor::{Executor, ScopedThreads};
 pub use limits::Limits;

@@ -50,7 +50,7 @@ use crate::error::Warnings;
 use crate::tile::{CodeBlock, Contribution, NONE, Precinct, Tile, TileParams, items};
 use crate::{Error, Warning, limits};
 use bits::Bad;
-use progression::{Order, Packet};
+pub(crate) use progression::{Order, Packet, Walk};
 use tagtree::Node;
 
 /// The SOP marker (T.800 A.8.1), which begins a six-byte segment.

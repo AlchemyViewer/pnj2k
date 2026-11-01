@@ -36,7 +36,10 @@ impl Failure {
     /// components it lacks or a comment Latin-9 cannot hold, and otherwise
     /// a failure.
     pub(crate) fn codec(path: &Path, what: &str, error: pnj2k::Error) -> Self {
-        let usage = matches!(error, pnj2k::Error::InvalidRequest(_));
+        let usage = matches!(
+            error,
+            pnj2k::Error::InvalidRequest(_) | pnj2k::Error::InvalidParameter(_)
+        );
         let message = format!("{}: {what}: {error}", path.display());
         if usage {
             Self::Usage(message)

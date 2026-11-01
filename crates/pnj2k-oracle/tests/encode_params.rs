@@ -1,0 +1,86 @@
+//! Encoder compliance against OpenJPEG (ITU-T T.803 Annex D, with
+//! OpenJPEG standing in for the reference decoder): what pnj2k encodes
+//! with any valid combination of parameters, OpenJPEG decodes, to pnj2k's
+//! own decode: reversible components bit for bit, irreversible ones within
+//! 2, at full resolution and one reduction.
+
+#![cfg(feature = "openjpeg")]
+
+#[path = "../../pnj2k/tests/encode_cases/mod.rs"]
+mod encode_cases;
+
+use encode_cases::{case, image};
+use pnj2k::{Codestream, DecodeRequest, Decoder, Encoder, ImageRef, Mode};
+use pnj2k_oracle::openjpeg;
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+    #[test]
+    fn openjpeg_decodes_what_pnj2k_encodes(c in case()) {
+        let px = image(c.w, c.h, c.channels, c.seed);
+        let img = ImageRef::new(&px, c.w, c.h, (c.w * u32::from(c.channels)) as usize, c.channels);
+        let bytes = Encoder::new(c.params.clone())
+            .encode(&img)
+            .map_err(|e| TestCaseError::fail(format!("encode: {e}")))?;
+        let cs = Codestream::parse(&bytes, Mode::Strict)
+            .map_err(|e| TestCaseError::fail(format!("parse: {e}")))?;
+        let mut dec = Decoder::new();
+        for reduce in 0..=cs.min_levels().min(1) {
+            let ours = dec
+                .decode_planes(&cs, &bytes, &DecodeRequest::new().reduce(reduce))
+                .map_err(|e| TestCaseError::fail(format!("pnj2k, reduce {reduce}: {e}")))?;
+            let theirs = openjpeg::decode_planes(&bytes, u32::from(reduce), 0)
+                .map_err(|e| TestCaseError::fail(format!("OpenJPEG, reduce {reduce}: {}", e.0)))?;
+            prop_assert_eq!(ours.planes().len(), theirs.len());
+            for (k, (a, b)) in ours.planes().iter().zip(&theirs).enumerate() {
+                prop_assert_eq!((a.width(), a.height()), (b.width, b.height), "component {}", k);
+                let exact = is_reversible(&bytes, k);
+                let tolerance = if exact { 0 } else { 2 };
+                for y in 0..a.height() {
+                    for x in 0..a.width() {
+                        let (u, v) = (a.get(x, y), i64::from(b.samples[(y * b.width + x) as usize]));
+                        prop_assert!(
+                            u.abs_diff(v) <= tolerance,
+                            "component {} at ({}, {}), reduce {}: pnj2k {}, OpenJPEG {}",
+                            k, x, y, reduce, u, v
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether component `k` of the codestream takes the reversible wavelet,
+/// from its COC or the COD.
+fn is_reversible(bytes: &[u8], k: usize) -> bool {
+    let mut i = 2;
+    let mut cod = None;
+    let mut coc = None;
+    // Csiz, after SOC and SIZ's marker, length, Rsiz and eight sizes.
+    let wide = u16::from_be_bytes([bytes[40], bytes[41]]) > 256;
+    while i + 4 <= bytes.len() {
+        let code = u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+        let len = usize::from(u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]));
+        let body = &bytes[i + 4..i + 2 + len];
+        match code {
+            0xFF52 => cod = Some(body[9] == 1),
+            0xFF53 => {
+                let (c, at) = if wide {
+                    (usize::from(u16::from_be_bytes([body[0], body[1]])), 2)
+                } else {
+                    (usize::from(body[0]), 1)
+                };
+                if c == k {
+                    coc = Some(body[at + 5] == 1);
+                }
+            }
+            0xFF90 => break,
+            _ => {}
+        }
+        i += 2 + len;
+    }
+    coc.or(cod).unwrap_or(false)
+}

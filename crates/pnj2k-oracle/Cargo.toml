@@ -22,6 +22,9 @@ hayro-jpeg2000 = { version = "0.4.1", default-features = false, features = ["std
 j2k = { version = "0.13.1", optional = true }
 ssimulacra2 = { version = "0.5.1", default-features = false, optional = true }
 
+[dev-dependencies]
+proptest.workspace = true
+
 [build-dependencies]
 cc = "1.2.62"
 

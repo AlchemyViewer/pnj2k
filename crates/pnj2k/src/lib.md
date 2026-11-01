@@ -161,8 +161,8 @@ assert_eq!(cs.info().components, 3);
 Each quality layer ends at its byte target with every header counted, and
 takes the passes that remove the most weighted squared error for their
 bytes, each pass cut at the fewest bytes that decode it. For lossy colour
-the default [`Weighting`] uses T.800's contrast sensitivity weights for
-texels seen close up. A quality cap ([`EncodeParams::quality_cap`]) stops
+the preset weights errors by T.800's contrast sensitivity weights for
+texels seen close up ([`Weighting::NEAR`]). A quality cap ([`EncodeParams::quality_cap`]) stops
 adding passes once the estimated error is too small to see, so that smooth
 textures come out smaller than their last layer allows.
 [`EncodeParams::reversible`] codes losslessly. [`Content`] says what a
@@ -205,9 +205,14 @@ assert_eq!(image.width(), 256);
 - A code-block of more than 62 bit-planes, which only a large
   region-of-interest shift can give, is refused with
   [`Error::Unsupported`].
-- The encoder writes only Second Life's upload profile, as a raw
-  codestream, from 8-bit samples of 1 to 16 channels and up to 32,768
-  samples per side.
+- The encoder writes one tile at the origin, as a raw codestream, from
+  8-bit samples of 1 to 16 channels and up to 32,768 samples per side:
+  any decomposition levels, code-blocks up to 64 wide, precincts,
+  progression and progression changes, per component. Tile grids,
+  tile-parts, code-block styles past bypass, derived quantisation, slope
+  and PSNR targets, markers past PLT, declared profiles, regions of
+  interest and component registration are refused with
+  [`Error::InvalidParameter`] until they are written.
 - A comment can hold only what ISO/IEC 8859-15 (Latin-9) can encode;
   other text is refused with [`Error::InvalidRequest`].
 - A parse or decode keeps the first 256 distinct warnings and drops the

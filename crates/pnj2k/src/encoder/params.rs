@@ -1,6 +1,8 @@
 //! What an encode is asked for: the image, and the parameters.
 
-use crate::Error;
+use std::ops::{BitOr, BitOrAssign, Range};
+
+use crate::{Error, Progression};
 
 /// What a texture holds, which decides how its components are coded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -22,13 +24,15 @@ pub enum Content {
 }
 
 /// How the squared error of each subband and component is weighted when
-/// the encoder decides which passes each layer takes. The default is
-/// [`NEAR`](Self::NEAR). Lossy colour content only: data, normal maps and
-/// lossless encodes are unweighted; alpha is never weighted.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// the encoder decides which passes each layer takes. Lossy colour content
+/// only: data, normal maps and lossless encodes are unweighted; alpha is
+/// never weighted.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub enum Weighting {
-    /// Every subband and component by its plain squared error in the image.
+    /// Every subband and component by its plain squared error in the image:
+    /// [`EncodeParams::new`]'s.
+    #[default]
     Off,
     /// Colour textures' chroma weighted down at every level, the finest
     /// most, so that luminance takes more of each layer; luminance as
@@ -46,90 +50,761 @@ pub enum Weighting {
 
 impl Weighting {
     /// [`Distance`](Self::Distance) at T.800's nearest table, 1000 samples:
-    /// texels seen close up. It costs a texture next to nothing at full
-    /// size and helps its smaller mips, which is how a texture is mostly
-    /// seen; the farther tables give up more of the full size.
+    /// texels seen close up, [`EncodeParams::second_life`]'s. It costs a
+    /// texture next to nothing at full size and helps its smaller mips,
+    /// which is how a texture is mostly seen; the farther tables give up
+    /// more of the full size.
     pub const NEAR: Self = Self::Distance(17.453_293);
 }
 
-impl Default for Weighting {
-    fn default() -> Self {
-        Self::NEAR
+/// The tile grid (T.800 B.3): tiles `width` by `height` on the reference
+/// grid, the first at `(x0, y0)`. The grid's origin must lie at or above
+/// and left of the image's, and its first tile must reach into the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Tiles {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) x0: u32,
+    pub(crate) y0: u32,
+}
+
+impl Tiles {
+    /// Tiles `width` by `height`, from the reference grid's origin.
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            x0: 0,
+            y0: 0,
+        }
+    }
+
+    /// The grid's origin: XTOsiz and YTOsiz.
+    #[must_use]
+    pub fn offset(mut self, x0: u32, y0: u32) -> Self {
+        self.x0 = x0;
+        self.y0 = y0;
+        self
     }
 }
 
-/// An encode's parameters. [`second_life`](Self::second_life) gives the
-/// profile every Second Life viewer streams: one tile, LRCP, 64x64
-/// code-blocks, 5 decomposition levels at every size, the colour transform
-/// for colour content (the irreversible one, or the reversible one when
-/// lossless), and quality layers of 600 and 2000 bytes, then four times
-/// larger up to an eighth of the raw image, with an unbounded last layer
-/// when lossless. Where the eighth is under 2000 bytes the lossy layers are
-/// 600 bytes and the eighth, and where it is under 600 the only lossy layer
-/// is 600 bytes.
+/// How each tile's packets are split into tile-parts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TileParts {
+    /// One tile-part a tile.
+    #[default]
+    One,
+    /// A new tile-part wherever the packet order moves to a new resolution.
+    Resolutions,
+    /// A new tile-part wherever it moves to a new layer.
+    Layers,
+    /// A new tile-part wherever it moves to a new component.
+    Components,
+}
+
+/// How the bytes of each layer are shared out among tiles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TileAllocation {
+    /// One threshold a layer over every code-block of every tile, so that
+    /// each byte goes where it removes most error. Every tile is coded
+    /// before any is written, so the coded image is held whole.
+    #[default]
+    Global,
+    /// Each tile on its own, taking its area's share of each byte target
+    /// and meeting each slope or PSNR target alone, so that only a tile's
+    /// samples and codewords are held at a time.
+    PerTile,
+}
+
+/// Code-block coding style flags (T.800 Table A.19), combined with `|`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BlockStyle(u8);
+
+impl BlockStyle {
+    /// No flags.
+    pub const NONE: Self = Self(0);
+    /// Selective arithmetic coding bypass: significance propagation and
+    /// refinement passes from the fifth bit-plane coded as raw bits.
+    pub const BYPASS: Self = Self(0x01);
+    /// The arithmetic coder's contexts reset at each coding pass.
+    pub const RESET: Self = Self(0x02);
+    /// Every coding pass terminated.
+    pub const TERMINATE_ALL: Self = Self(0x04);
+    /// Vertically causal contexts: each stripe coded without looking at
+    /// the stripe below.
+    pub const VERTICALLY_CAUSAL: Self = Self(0x08);
+    /// Predictable termination, which lets a decoder detect errors.
+    pub const PREDICTABLE: Self = Self(0x10);
+    /// A segmentation symbol after each cleanup pass, which lets a decoder
+    /// detect errors.
+    pub const SEGMENTATION: Self = Self(0x20);
+
+    /// The flags as the COD marker segment's code-block style byte has
+    /// them.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The flags of a code-block style byte, or `None` where it sets a bit
+    /// Part 1 reserves.
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits & !0x3F == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    /// Whether every flag of `other` is set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitOr for BlockStyle {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for BlockStyle {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Optional marker segments and markers, combined with `|`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Markers(u8);
+
+impl Markers {
+    /// None.
+    pub const NONE: Self = Self(0);
+    /// A start of packet (SOP) marker segment before every packet.
+    pub const SOP: Self = Self(0x01);
+    /// An end of packet header (EPH) marker after every packet header.
+    pub const EPH: Self = Self(0x02);
+    /// Every tile-part's length in the main header (TLM).
+    pub const TLM: Self = Self(0x04);
+    /// Every packet's length in its tile-part's header (PLT), which
+    /// decoders that read it use to find any layer's bytes exactly and
+    /// others skip.
+    pub const PLT: Self = Self(0x08);
+    /// Every packet's length in the main header (PLM).
+    pub const PLM: Self = Self(0x10);
+    /// Every packet header in the main header (PPM).
+    pub const PPM: Self = Self(0x20);
+    /// Each tile-part's packet headers in its own header (PPT).
+    pub const PPT: Self = Self(0x40);
+
+    /// Whether every marker of `other` is asked for.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitOr for Markers {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for Markers {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// What the codestream declares it keeps to, in SIZ's Rsiz (T.800 Table
+/// A.10). An encode checks the codestream against what it declares and
+/// refuses parameters that break it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Profile {
+    /// Every capability of Part 1 (Rsiz 0).
+    #[default]
+    Unrestricted,
+    /// Profile 0's restrictions (Rsiz 1, Table A.45): the widest
+    /// interchange.
+    Zero,
+    /// Profile 1's restrictions (Rsiz 2, Table A.45).
+    One,
+}
+
+/// A quality layer's target. Each layer's slope threshold is at or below
+/// the one before it, so a target the layer before already met gives a
+/// layer with no new passes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Layer {
+    /// The bytes of the output from its start to the end of the layer:
+    /// every header, the packet headers and lengths of later layers that
+    /// the main or tile-part headers hold, and the end of codestream
+    /// marker with the last layer. The layer takes as many passes as fit.
+    Bytes(u64),
+    /// The passes that remove at least this much weighted squared error
+    /// per byte, the error in 8-bit code values whatever the components'
+    /// precision. A slope of `16 ln 2 x mse` sits where a coder spends its
+    /// bytes at a mean squared error of `mse` a sample.
+    Slope(f64),
+    /// The passes that bring the image's peak signal to noise ratio, in
+    /// decibels over every component each against its own peak, to this,
+    /// as estimated from the error each pass removes.
+    Psnr(f64),
+    /// Every pass: lossless where the wavelet is reversible.
+    All,
+}
+
+/// The quality layers an encode writes.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Layers {
+    /// One layer per target, in order.
+    Targets(Vec<Layer>),
+    /// Second Life's schedule: layers of 600 and 2000 bytes, then four
+    /// times larger up to `rate` times the raw image's bytes, which is the
+    /// last lossy layer; then, when lossless, one more with every pass.
+    /// Where `rate`'s share is under 2000 bytes the lossy layers are 600
+    /// bytes and the share, and where it is under 600 the only lossy layer
+    /// is 600 bytes.
+    SecondLife {
+        /// The last lossy layer's share of the raw image: finite and
+        /// positive.
+        rate: f64,
+    },
+}
+
+/// A progression order change (T.800 A.6.6): packets of layers up to
+/// `layer_end`, of the resolutions and components in their ranges, in
+/// `progression`'s order. Changes follow one another; together they must
+/// give every packet once.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProgressionChange {
+    pub(crate) resolutions: Range<u8>,
+    pub(crate) components: Range<u16>,
+    pub(crate) layer_end: u16,
+    pub(crate) progression: Progression,
+}
+
+impl ProgressionChange {
+    /// The packets of the layers below `layer_end`, the resolutions in
+    /// `resolutions` and the components in `components`, in `progression`'s
+    /// order.
+    pub fn new(
+        progression: Progression,
+        resolutions: Range<u8>,
+        components: Range<u16>,
+        layer_end: u16,
+    ) -> Self {
+        Self {
+            resolutions,
+            components,
+            layer_end,
+            progression,
+        }
+    }
+}
+
+/// How the irreversible wavelet's coefficients are quantised (T.800
+/// Annex E).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum QuantisationStyle {
+    /// A step for every subband in QCD or QCC.
+    #[default]
+    Expounded,
+    /// One step, the others derived from it as T.800 E.1.1.2 has them.
+    Derived,
+}
+
+/// Quantisation: its style, its step and its guard bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quantisation {
+    pub(crate) style: QuantisationStyle,
+    pub(crate) step: f64,
+    pub(crate) guard_bits: u8,
+}
+
+impl Default for Quantisation {
+    fn default() -> Self {
+        Self {
+            style: QuantisationStyle::Expounded,
+            step: DEFAULT_STEP,
+            guard_bits: 1,
+        }
+    }
+}
+
+impl Quantisation {
+    /// The default: expounded, a step of 1/256 of the component's range at
+    /// unit gain, at least one guard bit.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The style.
+    #[must_use]
+    pub fn style(mut self, style: QuantisationStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    /// The step of a subband of unit synthesis gain as a fraction of the
+    /// component's range, `2^precision`: finite and positive. Each
+    /// subband's step is it divided by the square root of the subband's
+    /// gain, so that a unit of error costs the same in every subband. The
+    /// finer it is, the more passes a code-block has and the more of them
+    /// rate allocation chooses from; its default is fine enough that the
+    /// layers' targets, not the step, decide the quality.
+    #[must_use]
+    pub fn step(mut self, step: f64) -> Self {
+        self.step = step;
+        self
+    }
+
+    /// The fewest guard bits, 0 to 7. The encoder writes more where a
+    /// subband's coefficients need them.
+    #[must_use]
+    pub fn guard_bits(mut self, bits: u8) -> Self {
+        self.guard_bits = bits;
+        self
+    }
+}
+
+/// The default step: 1/256 of a component's range, a code value of an
+/// 8-bit one.
+const DEFAULT_STEP: f64 = 1.0 / 256.0;
+
+/// One component's coding parameters where they differ from the image's
+/// (COC and QCC); what it leaves unset, the component takes from the
+/// image's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ComponentParams {
+    pub(crate) levels: Option<u8>,
+    pub(crate) reversible: Option<bool>,
+    pub(crate) code_blocks: Option<(u32, u32)>,
+    pub(crate) block_style: Option<BlockStyle>,
+    pub(crate) precincts: Option<Vec<(u8, u8)>>,
+    pub(crate) quantisation: Option<Quantisation>,
+}
+
+impl ComponentParams {
+    /// Nothing set: the image's parameters.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decomposition levels, 0 to 32.
+    #[must_use]
+    pub fn levels(mut self, levels: u8) -> Self {
+        self.levels = Some(levels);
+        self
+    }
+
+    /// Whether the component takes the reversible 5/3 wavelet rather than
+    /// the irreversible 9/7. Components the colour transform joins take
+    /// one wavelet.
+    #[must_use]
+    pub fn reversible(mut self, reversible: bool) -> Self {
+        self.reversible = Some(reversible);
+        self
+    }
+
+    /// Code-block width and height, as [`EncodeParams::code_blocks`].
+    #[must_use]
+    pub fn code_blocks(mut self, width: u32, height: u32) -> Self {
+        self.code_blocks = Some((width, height));
+        self
+    }
+
+    /// Code-block style.
+    #[must_use]
+    pub fn block_style(mut self, style: BlockStyle) -> Self {
+        self.block_style = Some(style);
+        self
+    }
+
+    /// Precinct sizes, as [`EncodeParams::precincts`].
+    #[must_use]
+    pub fn precincts(mut self, exponents: &[(u8, u8)]) -> Self {
+        self.precincts = Some(exponents.to_vec());
+        self
+    }
+
+    /// Quantisation.
+    #[must_use]
+    pub fn quantisation(mut self, quantisation: Quantisation) -> Self {
+        self.quantisation = Some(quantisation);
+        self
+    }
+}
+
+/// A region of interest coded ahead of the rest of the image by the
+/// maxshift method (T.800 Annex H): the code-block coefficients that
+/// contribute to it scaled up past every other coefficient, so that every
+/// layer holds it first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Roi {
+    pub(crate) rects: Vec<(u32, u32, u32, u32)>,
+    pub(crate) mask: Option<(u32, u32, Vec<bool>)>,
+    pub(crate) components: Option<Vec<u16>>,
+}
+
+impl Roi {
+    /// No region yet: add rectangles or a mask.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the rectangle `width` by `height` from `(x0, y0)` on the
+    /// reference grid.
+    #[must_use]
+    pub fn rect(mut self, x0: u32, y0: u32, width: u32, height: u32) -> Self {
+        self.rects.push((x0, y0, width, height));
+        self
+    }
+
+    /// Adds a mask over the image's area on the reference grid, `width` by
+    /// `height` values row after row: true inside the region.
+    #[must_use]
+    pub fn mask(mut self, width: u32, height: u32, inside: Vec<bool>) -> Self {
+        self.mask = Some((width, height, inside));
+        self
+    }
+
+    /// The components the region applies to; every component by default.
+    #[must_use]
+    pub fn components(mut self, components: &[u16]) -> Self {
+        self.components = Some(components.to_vec());
+        self
+    }
+}
+
+/// An encode's parameters: Part 1's every option, set by builder methods
+/// on top of a preset. [`new`](Self::new) (and [`Default`]) gives Part 1's
+/// usual defaults, [`second_life`](Self::second_life) the profile Second
+/// Life's viewers stream.
 ///
 /// ```
-/// let params = pnj2k::EncodeParams::second_life()
+/// use pnj2k::{EncodeParams, Layer, Progression};
+///
+/// let params = EncodeParams::new()
+///     .levels(6)
+///     .code_blocks(32, 32)
+///     .progression(Progression::Rpcl)
+///     .layers(&[Layer::Bytes(20_000), Layer::All]);
+/// let texture = EncodeParams::second_life()
 ///     .content(pnj2k::Content::Data)
 ///     .comment("uploaded by pnj2k");
-/// # let _ = params;
+/// # let _ = (params, texture);
 /// ```
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct EncodeParams {
+    pub(crate) tiles: Option<Tiles>,
+    pub(crate) tile_parts: TileParts,
+    pub(crate) allocation: TileAllocation,
+    pub(crate) levels: u8,
     pub(crate) reversible: bool,
+    pub(crate) colour_transform: Option<bool>,
+    pub(crate) code_blocks: (u32, u32),
+    pub(crate) block_style: BlockStyle,
+    pub(crate) precincts: Vec<(u8, u8)>,
+    pub(crate) quantisation: Quantisation,
+    /// Per-component overrides, sorted by component, each once.
+    pub(crate) components: Vec<(u16, ComponentParams)>,
+    pub(crate) progression: Progression,
+    pub(crate) progression_changes: Vec<ProgressionChange>,
+    pub(crate) layers: Layers,
+    pub(crate) markers: Markers,
+    pub(crate) profile: Profile,
+    pub(crate) roi: Option<Roi>,
+    pub(crate) registration: Vec<(u16, u16)>,
+    /// Each comment's registration and bytes, or the first character of
+    /// its text that ISO/IEC 8859-15 does not have.
+    pub(crate) comments: Vec<(u16, Result<Vec<u8>, char>)>,
     pub(crate) content: Content,
     pub(crate) weighting: Weighting,
-    /// The comment's bytes, or the first character of its text that
-    /// ISO/IEC 8859-15 does not have.
-    pub(crate) comment: Option<Result<Vec<u8>, char>>,
     pub(crate) flip_rows: bool,
-    pub(crate) plt: bool,
+    pub(crate) drop_opaque_alpha: bool,
     pub(crate) fill_transparent: bool,
     pub(crate) size: Option<(u32, u32)>,
-    pub(crate) rate: f64,
     pub(crate) quality_cap: Option<f64>,
     pub(crate) chroma_weights: Option<[f64; 5]>,
     pub(crate) skip_passes: bool,
-    pub(crate) bypass: bool,
 }
 
 impl Default for EncodeParams {
     fn default() -> Self {
-        Self::second_life()
+        Self::new()
     }
 }
 
 impl EncodeParams {
-    /// Second Life's upload profile.
-    pub fn second_life() -> Self {
+    /// Part 1's usual defaults: one tile; 5 decomposition levels; 64x64
+    /// code-blocks with no style flags; no precincts; LRCP progression; one
+    /// layer of every pass; the irreversible 9/7 wavelet, and the colour
+    /// transform where the first three components allow it; expounded
+    /// quantisation at [`Quantisation::new`]'s step; no weighting and no
+    /// quality cap; Rsiz 0.
+    pub fn new() -> Self {
         Self {
+            tiles: None,
+            tile_parts: TileParts::One,
+            allocation: TileAllocation::Global,
+            levels: 5,
             reversible: false,
+            colour_transform: None,
+            code_blocks: (64, 64),
+            block_style: BlockStyle::NONE,
+            precincts: Vec::new(),
+            quantisation: Quantisation::new(),
+            components: Vec::new(),
+            progression: Progression::Lrcp,
+            progression_changes: Vec::new(),
+            layers: Layers::Targets(vec![Layer::All]),
+            markers: Markers::NONE,
+            profile: Profile::Unrestricted,
+            roi: None,
+            registration: Vec::new(),
+            comments: Vec::new(),
             content: Content::Colour,
-            weighting: Weighting::default(),
-            comment: None,
+            weighting: Weighting::Off,
             flip_rows: false,
-            plt: false,
+            drop_opaque_alpha: false,
             fill_transparent: false,
             size: None,
-            rate: 1.0 / 8.0,
-            quality_cap: Some(DEFAULT_QUALITY_CAP),
+            quality_cap: None,
             chroma_weights: None,
             skip_passes: true,
-            bypass: false,
         }
     }
 
-    /// Lossless: the 5/3 wavelet and, for colour, the RCT (normal maps: the
-    /// smaller of the RCT on and off), with an unbounded last layer that
-    /// holds every pass; the quality cap does not apply.
+    /// Second Life's upload profile, which every Second Life and OpenSim
+    /// viewer streams: one tile, LRCP, 64x64 code-blocks, 5 decomposition
+    /// levels at every size, the colour transform for colour content (the
+    /// irreversible one, or the reversible one when lossless), the
+    /// [`Layers::SecondLife`] schedule at an eighth of the raw image,
+    /// [`Weighting::NEAR`], the default quality cap, and an alpha channel
+    /// that is opaque everywhere dropped. Any parameter may be set on top
+    /// of it, at the cost of what Second Life's viewers expect.
+    pub fn second_life() -> Self {
+        Self {
+            layers: Layers::SecondLife { rate: 1.0 / 8.0 },
+            weighting: Weighting::NEAR,
+            drop_opaque_alpha: true,
+            quality_cap: Some(DEFAULT_QUALITY_CAP),
+            ..Self::new()
+        }
+    }
+
+    /// The tile grid; one tile over the whole image by default.
+    #[must_use]
+    pub fn tiles(mut self, tiles: Tiles) -> Self {
+        self.tiles = Some(tiles);
+        self
+    }
+
+    /// How tiles are split into tile-parts.
+    #[must_use]
+    pub fn tile_parts(mut self, tile_parts: TileParts) -> Self {
+        self.tile_parts = tile_parts;
+        self
+    }
+
+    /// How layers' bytes are shared out among tiles.
+    #[must_use]
+    pub fn tile_allocation(mut self, allocation: TileAllocation) -> Self {
+        self.allocation = allocation;
+        self
+    }
+
+    /// Decomposition levels, 0 to 32. Part 1 allows more levels than a
+    /// side has samples for; the lowest resolutions are then a sample
+    /// across.
+    #[must_use]
+    pub fn levels(mut self, levels: u8) -> Self {
+        self.levels = levels;
+        self
+    }
+
+    /// Lossless: the reversible 5/3 wavelet and, where the colour transform
+    /// is used, the reversible one. With [`Layer::All`] last, which the
+    /// Second Life schedule adds itself, the image decodes exactly; the
+    /// quality cap does not apply.
     #[must_use]
     pub fn reversible(mut self, reversible: bool) -> Self {
         self.reversible = reversible;
         self
     }
 
-    /// What the texture holds.
+    /// Whether the first three components go through the colour transform:
+    /// `None`, the default, where [`Content`] is colour and they have one
+    /// sample separation, precision and wavelet. `Some(true)` with
+    /// components that cannot take it is refused.
+    #[must_use]
+    pub fn colour_transform(mut self, mct: Option<bool>) -> Self {
+        self.colour_transform = mct;
+        self
+    }
+
+    /// Code-block width and height: powers of two from 4 to 1024, together
+    /// at most 4096 samples. A precinct smaller than a code-block clips it.
+    #[must_use]
+    pub fn code_blocks(mut self, width: u32, height: u32) -> Self {
+        self.code_blocks = (width, height);
+        self
+    }
+
+    /// Code-block coding style.
+    #[must_use]
+    pub fn block_style(mut self, style: BlockStyle) -> Self {
+        self.block_style = style;
+        self
+    }
+
+    /// Precinct sizes as width and height exponents, 2^x by 2^y, from the
+    /// lowest resolution up, the last repeating for the resolutions past
+    /// the list: 0 to 15, and at least 1 past the lowest resolution. None,
+    /// the default, is one precinct a resolution.
+    #[must_use]
+    pub fn precincts(mut self, exponents: &[(u8, u8)]) -> Self {
+        self.precincts = exponents.to_vec();
+        self
+    }
+
+    /// Quantisation of the irreversible wavelet's coefficients, and the
+    /// guard bits of both.
+    #[must_use]
+    pub fn quantisation(mut self, quantisation: Quantisation) -> Self {
+        self.quantisation = quantisation;
+        self
+    }
+
+    /// Component `component`'s parameters where they differ from the
+    /// image's, replacing any set before for it.
+    #[must_use]
+    pub fn component(mut self, component: u16, params: ComponentParams) -> Self {
+        match self.components.binary_search_by_key(&component, |e| e.0) {
+            Ok(i) => self.components[i].1 = params,
+            Err(i) => self.components.insert(i, (component, params)),
+        }
+        self
+    }
+
+    /// The progression order.
+    #[must_use]
+    pub fn progression(mut self, progression: Progression) -> Self {
+        self.progression = progression;
+        self
+    }
+
+    /// Progression order changes (POC), in place of the progression order;
+    /// none by default.
+    #[must_use]
+    pub fn progression_changes(mut self, changes: &[ProgressionChange]) -> Self {
+        self.progression_changes = changes.to_vec();
+        self
+    }
+
+    /// The quality layers, one per target, 1 to 65,535 of them.
+    #[must_use]
+    pub fn layers(mut self, targets: &[Layer]) -> Self {
+        self.layers = Layers::Targets(targets.to_vec());
+        self
+    }
+
+    /// Second Life's layer schedule, its last lossy layer `rate` times the
+    /// raw image's bytes (an eighth in the preset), at least 600 bytes. It
+    /// must be finite and positive.
+    #[must_use]
+    pub fn rate(mut self, rate: f64) -> Self {
+        self.layers = Layers::SecondLife { rate };
+        self
+    }
+
+    /// Optional markers and marker segments.
+    #[must_use]
+    pub fn markers(mut self, markers: Markers) -> Self {
+        self.markers = markers;
+        self
+    }
+
+    /// Whether the tile-part headers carry every packet's length (PLT),
+    /// which decoders that read it use to find any layer's bytes exactly
+    /// and others skip: [`Markers::PLT`].
+    #[must_use]
+    pub fn packet_lengths(mut self, plt: bool) -> Self {
+        if plt {
+            self.markers |= Markers::PLT;
+        } else {
+            self.markers = Markers(self.markers.0 & !Markers::PLT.0);
+        }
+        self
+    }
+
+    /// The restrictions the codestream declares and keeps to.
+    #[must_use]
+    pub fn profile(mut self, profile: Profile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// A region of interest, coded first.
+    #[must_use]
+    pub fn roi(mut self, roi: Roi) -> Self {
+        self.roi = Some(roi);
+        self
+    }
+
+    /// Component registration (CRG): each component's offset on the
+    /// reference grid, in 65,536ths of its sample separation, horizontal
+    /// then vertical; one pair per component, or none.
+    #[must_use]
+    pub fn registration(mut self, offsets: &[(u16, u16)]) -> Self {
+        self.registration = offsets.to_vec();
+        self
+    }
+
+    /// Adds a comment (COM) marker segment holding `text`, registered as
+    /// and written in ISO/IEC 8859-15 (Latin-9). An encode refuses text
+    /// with a character Latin-9 does not have, or of more than 65,531 bytes
+    /// in it.
+    #[must_use]
+    pub fn comment(mut self, text: &str) -> Self {
+        self.comments.push((
+            1,
+            text.chars()
+                .map(|c| crate::latin9::encode(c).ok_or(c))
+                .collect(),
+        ));
+        self
+    }
+
+    /// Adds a comment (COM) marker segment holding `text`, registered as
+    /// text (ISO/IEC 8859-15), in whatever bytes the caller has it. An
+    /// encode refuses more than 65,531 bytes.
+    #[must_use]
+    pub fn comment_bytes(mut self, text: &[u8]) -> Self {
+        self.comments.push((1, Ok(text.to_vec())));
+        self
+    }
+
+    /// Adds a comment (COM) marker segment of binary data (registration
+    /// 0). An encode refuses more than 65,531 bytes.
+    #[must_use]
+    pub fn binary_comment(mut self, data: &[u8]) -> Self {
+        self.comments.push((0, Ok(data.to_vec())));
+        self
+    }
+
+    /// What the image holds.
     #[must_use]
     pub fn content(mut self, content: Content) -> Self {
         self.content = content;
@@ -143,28 +818,6 @@ impl EncodeParams {
         self
     }
 
-    /// A comment (COM) marker segment holding `text`, registered as and
-    /// written in ISO/IEC 8859-15 (Latin-9). An encode refuses text with a
-    /// character Latin-9 does not have, or of more than 65,531 bytes in it.
-    #[must_use]
-    pub fn comment(mut self, text: &str) -> Self {
-        self.comment = Some(
-            text.chars()
-                .map(|c| crate::latin9::encode(c).ok_or(c))
-                .collect(),
-        );
-        self
-    }
-
-    /// A comment (COM) marker segment holding `text`, registered as text
-    /// (ISO/IEC 8859-15), in whatever bytes the caller has it. An encode
-    /// refuses more than 65,531 bytes.
-    #[must_use]
-    pub fn comment_bytes(mut self, text: &[u8]) -> Self {
-        self.comment = Some(Ok(text.to_vec()));
-        self
-    }
-
     /// Whether the image's rows run bottom to top, as OpenGL's do.
     #[must_use]
     pub fn flip_rows(mut self, flip: bool) -> Self {
@@ -172,12 +825,12 @@ impl EncodeParams {
         self
     }
 
-    /// Whether the tile-part header carries every packet's length (PLT),
-    /// which decoders that read it use to find any layer's bytes exactly
-    /// and others skip.
+    /// Whether an alpha channel that is opaque everywhere is left out, as
+    /// the Second Life preset does: the second of two channels or the
+    /// fourth of four. Interleaved 8-bit images only.
     #[must_use]
-    pub fn packet_lengths(mut self, plt: bool) -> Self {
-        self.plt = plt;
+    pub fn drop_opaque_alpha(mut self, drop: bool) -> Self {
+        self.drop_opaque_alpha = drop;
         self
     }
 
@@ -188,7 +841,7 @@ impl EncodeParams {
     /// the pyramid's pixels when lossy and held flat across each when
     /// lossless, which codes flat colour in fewer bytes. Off by default: it
     /// changes pixels an opaque or masked use of the texture shows, which
-    /// only the uploader knows to be unused.
+    /// only the uploader knows to be unused. Interleaved 8-bit images only.
     #[must_use]
     pub fn fill_transparent(mut self, fill: bool) -> Self {
         self.fill_transparent = fill;
@@ -197,30 +850,21 @@ impl EncodeParams {
 
     /// Resize the image to `width` by `height` before coding: colour
     /// averaged in linear light, normal maps renormalised, data averaged as
-    /// it is.
+    /// it is. Interleaved 8-bit images only.
     #[must_use]
     pub fn resize(mut self, width: u32, height: u32) -> Self {
         self.size = Some((width, height));
         self
     }
 
-    /// The last lossy layer's size as a fraction of the raw image's bytes,
-    /// at least 600 bytes: an eighth for Second Life. It must be finite and
-    /// positive.
-    #[must_use]
-    pub fn rate(mut self, rate: f64) -> Self {
-        self.rate = rate;
-        self
-    }
-
     /// The mean squared error per sample, in 8-bit code values, at which
-    /// the encoder stops adding passes however large the last layer may
-    /// be, estimated from each pass's rate-distortion slope (measured
-    /// errors land within about a factor of two of it); or `None` to fill
-    /// every layer to its size. The error is the image's own, whatever the
-    /// [`Weighting`]. The default sits where differences stop being
-    /// visible. It must be finite and not negative, and is ignored when
-    /// lossless.
+    /// the encoder stops adding passes however large a layer may be,
+    /// estimated from each pass's rate-distortion slope (measured errors
+    /// land within about a factor of two of it); or `None`, the default of
+    /// [`new`](Self::new), to fill every layer to its target. The error is
+    /// the image's own, whatever the [`Weighting`]. The Second Life preset's
+    /// sits where differences stop being visible. It must be finite and not
+    /// negative, and is ignored when lossless.
     #[must_use]
     pub fn quality_cap(mut self, mse: Option<f64>) -> Self {
         self.quality_cap = mse;
@@ -229,12 +873,85 @@ impl EncodeParams {
 }
 
 impl EncodeParams {
-    /// Refuses parameters no encode can meet.
+    /// Refuses parameters no encode can meet, whatever the image: each
+    /// value against its own range. What depends on the image is checked
+    /// when the encode plans it.
     pub(crate) fn check(&self) -> Result<(), Error> {
-        if !(self.rate.is_finite() && self.rate > 0.0) {
-            return Err(Error::InvalidRequest(
-                "a rate that is not finite and positive",
+        let bad = |s: String| Err(Error::InvalidParameter(s));
+        if let Some(t) = self.tiles
+            && (t.width == 0 || t.height == 0)
+        {
+            return bad(format!(
+                "tiles of {}x{}: a tile has samples",
+                t.width, t.height
             ));
+        }
+        if self.levels > 32 {
+            return bad(format!("{} decomposition levels: at most 32", self.levels));
+        }
+        check_blocks("the image's", self.code_blocks)?;
+        check_precincts("the image's", &self.precincts)?;
+        check_quantisation("the image's", &self.quantisation)?;
+        for (c, p) in &self.components {
+            let who = format!("component {c}'s");
+            if let Some(l) = p.levels
+                && l > 32
+            {
+                return bad(format!("{who} {l} decomposition levels: at most 32"));
+            }
+            if let Some(b) = p.code_blocks {
+                check_blocks(&who, b)?;
+            }
+            if let Some(pr) = &p.precincts {
+                check_precincts(&who, pr)?;
+            }
+            if let Some(q) = &p.quantisation {
+                check_quantisation(&who, q)?;
+            }
+        }
+        match &self.layers {
+            Layers::Targets(t) if t.is_empty() || t.len() > 65_535 => {
+                return bad(format!("{} quality layers: 1 to 65535", t.len()));
+            }
+            Layers::Targets(t) => {
+                for (i, l) in t.iter().enumerate() {
+                    let fine = match *l {
+                        Layer::Bytes(_) | Layer::All => true,
+                        Layer::Slope(s) => s.is_finite() && s >= 0.0,
+                        Layer::Psnr(p) => p.is_finite(),
+                    };
+                    if !fine {
+                        return bad(format!("layer {i}'s target {l:?}: not a finite number"));
+                    }
+                }
+            }
+            Layers::SecondLife { rate } => {
+                if !(rate.is_finite() && *rate > 0.0) {
+                    return Err(Error::InvalidRequest(
+                        "a rate that is not finite and positive",
+                    ));
+                }
+            }
+        }
+        for (i, pc) in self.progression_changes.iter().enumerate() {
+            if pc.resolutions.start >= pc.resolutions.end
+                || pc.components.start >= pc.components.end
+                || pc.layer_end == 0
+                || pc.resolutions.end > 33
+                || pc.components.end > 16_384
+            {
+                return bad(format!(
+                    "progression change {i}: resolutions {:?}, components {:?} and layers to {} \
+                     hold no packet or pass Part 1's limits",
+                    pc.resolutions, pc.components, pc.layer_end
+                ));
+            }
+        }
+        if self.progression_changes.len() > 255 * 255 {
+            return bad("more progression changes than POC marker segments hold".to_owned());
+        }
+        if self.markers.contains(Markers::PPM) && self.markers.contains(Markers::PPT) {
+            return bad("packed packet headers in both the main header (PPM) and the tile-part headers (PPT)".to_owned());
         }
         if self
             .quality_cap
@@ -244,21 +961,72 @@ impl EncodeParams {
                 "a quality cap that is negative or not finite",
             ));
         }
-        match &self.comment {
-            Some(Err(_)) => Err(Error::InvalidRequest(
-                "a comment with a character ISO/IEC 8859-15 does not have",
-            )),
-            Some(Ok(c)) if c.len() > MAX_COMMENT => {
-                Err(Error::InvalidRequest("a comment longer than 65531 bytes"))
+        for (_, c) in &self.comments {
+            match c {
+                Err(_) => {
+                    return Err(Error::InvalidRequest(
+                        "a comment with a character ISO/IEC 8859-15 does not have",
+                    ));
+                }
+                Ok(c) if c.len() > MAX_COMMENT => {
+                    return Err(Error::InvalidRequest("a comment longer than 65531 bytes"));
+                }
+                _ => {}
             }
-            _ => Ok(()),
         }
+        if let Some(roi) = &self.roi
+            && let Some((w, h, m)) = &roi.mask
+            && (*w as usize).checked_mul(*h as usize) != Some(m.len())
+        {
+            return bad(format!(
+                "a region of interest mask of {} values for {w}x{h}",
+                m.len()
+            ));
+        }
+        Ok(())
     }
 
-    /// The comment's bytes, once [`check`](Self::check) has passed.
-    pub(crate) fn comment_text(&self) -> Option<&[u8]> {
-        self.comment.as_ref().and_then(|c| c.as_deref().ok())
+    /// The comments' registrations and bytes, once [`check`](Self::check)
+    /// has passed.
+    pub(crate) fn comment_list(&self) -> impl Iterator<Item = (u16, &[u8])> + '_ {
+        self.comments
+            .iter()
+            .filter_map(|(r, c)| c.as_deref().ok().map(|c| (*r, c)))
     }
+}
+
+fn check_blocks(who: &str, (w, h): (u32, u32)) -> Result<(), Error> {
+    let pow2 = |v: u32| v.is_power_of_two() && (4..=1024).contains(&v);
+    if !pow2(w) || !pow2(h) || w * h > 4096 {
+        return Err(Error::InvalidParameter(format!(
+            "{who} code-blocks of {w}x{h}: powers of two from 4 to 1024, at most 4096 samples"
+        )));
+    }
+    Ok(())
+}
+
+fn check_precincts(who: &str, list: &[(u8, u8)]) -> Result<(), Error> {
+    for (r, &(x, y)) in list.iter().enumerate() {
+        let least = u8::from(r > 0);
+        if x > 15 || y > 15 || x < least || y < least {
+            return Err(Error::InvalidParameter(format!(
+                "{who} precinct exponents ({x}, {y}) at resolution {r}: 0 to 15, at least 1 past \
+                 the lowest resolution"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_quantisation(who: &str, q: &Quantisation) -> Result<(), Error> {
+    if !(q.step.is_finite() && q.step > 0.0) || q.guard_bits > 7 {
+        return Err(Error::InvalidParameter(format!(
+            "{who} quantisation step {} and {} guard bits: a finite positive step, 0 to 7 guard \
+             bits",
+            q.step, q.guard_bits
+        )));
+    }
+    Ok(())
 }
 
 /// The longest comment a COM marker segment holds.
@@ -289,21 +1057,24 @@ impl EncodeParams {
     }
 
     /// Whether code-blocks are coded with selective arithmetic coding
-    /// bypass, their significance propagation and refinement passes from
-    /// the tenth on raw bits, for measuring what it costs and saves; off by
-    /// default. Outside semantic versioning, behind the `unstable-measure`
+    /// bypass: [`BlockStyle::BYPASS`], added to or taken from the image's
+    /// style. Outside semantic versioning, behind the `unstable-measure`
     /// feature.
     #[cfg(feature = "unstable-measure")]
     #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
     #[must_use]
     pub fn bypass(mut self, on: bool) -> Self {
-        self.bypass = on;
+        self.block_style = if on {
+            self.block_style | BlockStyle::BYPASS
+        } else {
+            BlockStyle(self.block_style.0 & !BlockStyle::BYPASS.0)
+        };
         self
     }
 }
 
-/// The default quality cap: a mean squared error of half a code value
-/// squared, aiming at about 51 dB (49 to 52 dB measured).
+/// The Second Life preset's quality cap: a mean squared error of half a
+/// code value squared, aiming at about 51 dB (49 to 52 dB measured).
 pub(crate) const DEFAULT_QUALITY_CAP: f64 = 0.5;
 
 /// An image to encode: rows of interleaved 8-bit samples, `stride` bytes

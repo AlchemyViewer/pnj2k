@@ -38,7 +38,7 @@ impl Fail {
                 E::Invalid { .. } => PNJ2K_INVALID_DATA,
                 E::Unsupported(_) => PNJ2K_UNSUPPORTED,
                 E::LimitExceeded { .. } => PNJ2K_LIMIT_EXCEEDED,
-                E::InvalidRequest(_) => PNJ2K_INVALID_REQUEST,
+                E::InvalidRequest(_) | E::InvalidParameter(_) => PNJ2K_INVALID_REQUEST,
                 E::OutOfMemory => PNJ2K_OUT_OF_MEMORY,
                 E::DataMismatch => PNJ2K_DATA_MISMATCH,
                 E::Strict(_) => PNJ2K_STRICT,

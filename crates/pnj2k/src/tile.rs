@@ -8,9 +8,9 @@
 
 use std::sync::Arc;
 
-use crate::codestream::{Codestream, CodingStyle, CompList, Poc, Progression, Quant, Rect};
+use crate::codestream::{Codestream, CodingStyle, CompList, Poc, Progression, Quant, Rect, Siz};
 use crate::tier2::TagTrees;
-use crate::{Error, limits};
+use crate::{Error, Limits, limits};
 
 /// A tile's coding parameters, each from the marker segment that takes
 /// precedence: a tile-part header's COC over its COD over the main
@@ -357,6 +357,18 @@ impl Tile {
         rect: Rect,
         p: &TileParams,
     ) -> Result<(), Error> {
+        self.layout_with(&cs.siz, &cs.limits, rect, p)
+    }
+
+    /// As [`layout`](Self::layout), for the image `siz` describes under
+    /// `limits`: what an encoder lays out before it has a codestream.
+    pub(crate) fn layout_with(
+        &mut self,
+        siz: &Siz,
+        limits: &Limits,
+        rect: Rect,
+        p: &TileParams,
+    ) -> Result<(), Error> {
         self.comps.clear();
         self.resolutions.clear();
         self.bands.clear();
@@ -366,7 +378,7 @@ impl Tile {
         self.contributions.clear();
         self.tags.clear();
         self.broken.clear();
-        let limit = cs.limits.max_layout_bytes;
+        let limit = limits.max_layout_bytes;
         let check = |bytes: u64| limits::check("layout bytes in a tile", bytes, limit);
         let levels = || p.comps.iter().map(|c| u64::from(c.style.levels));
         let resolutions: u64 = levels().map(|l| l + 1).sum();
@@ -382,7 +394,7 @@ impl Tile {
         let mut precincts = 0u64;
         let mut precinct_bands = 0u64;
         for (c, cp) in p.comps.iter().enumerate() {
-            let comp = cs.siz.components[c];
+            let comp = siz.components[c];
             let (dx, dy) = (u32::from(comp.dx), u32::from(comp.dy));
             let crect = component_rect(rect, dx, dy);
             let levels = cp.style.levels;
@@ -398,7 +410,7 @@ impl Tile {
                 let (ppx, ppy) = cp.style.precinct(r.into());
                 let (pw, ph) = precinct_counts(rr, ppx, ppy);
                 precincts += u64::from(pw) * u64::from(ph);
-                limits::check("precincts in a tile", precincts, cs.limits.max_code_blocks)?;
+                limits::check("precincts in a tile", precincts, limits.max_code_blocks)?;
                 let orients: &[Orient] = if r == 0 {
                     &[Orient::Ll]
                 } else {
@@ -447,7 +459,7 @@ impl Tile {
                         (bx0, by0, bw, bh)
                     };
                     blocks += u64::from(bw) * u64::from(bh);
-                    limits::check("code-blocks in a tile", blocks, cs.limits.max_code_blocks)?;
+                    limits::check("code-blocks in a tile", blocks, limits.max_code_blocks)?;
                     self.bands.push(Band {
                         orient,
                         rect: band,

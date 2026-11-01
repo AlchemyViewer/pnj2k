@@ -38,7 +38,7 @@ impl Prepared {
         self.channels = image.channels;
         self.raw_channels = image.channels;
         if let Some(alpha) = alpha_channel(self.channels) {
-            if self.opaque(alpha) {
+            if params.drop_opaque_alpha && self.opaque(alpha) {
                 self.drop_channel(alpha);
             } else if params.fill_transparent {
                 // Smooth where it is coded lossily; flat costs a lossless

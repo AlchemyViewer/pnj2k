@@ -114,6 +114,27 @@ impl CompList {
     pub(crate) fn min_levels(&self) -> u8 {
         self.min_levels
     }
+
+    /// The list of every component's parameters in turn, as an encoder
+    /// lays its tiles out: the first component's taken by the rest that
+    /// share them.
+    pub(crate) fn from_params(params: Vec<CompParams>) -> Self {
+        let len = params.len();
+        let min_levels = params.iter().map(|p| p.style.levels).min().unwrap_or(0);
+        let mut params = params.into_iter();
+        let first = params.next().expect("an image has a component");
+        let named = params
+            .enumerate()
+            .filter(|(_, p)| *p != first)
+            .map(|(i, p)| (i as u16 + 1, p))
+            .collect();
+        Self {
+            len,
+            named,
+            others: Others::Same(first),
+            min_levels,
+        }
+    }
 }
 
 impl Index<usize> for CompList {

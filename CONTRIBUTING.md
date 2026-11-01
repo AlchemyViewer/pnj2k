@@ -140,6 +140,11 @@ The tests that read them:
 | `pnj2k-oracle` `tests/truncation.rs` | `PNJ2K_CORPUS`, and `PNJ2K_REF_DECODE` for one test | Every prefix decodes, reach never falls, damaged copies decode, every prefix decodes as the resilience reference decodes it, and a codestream extended prefix by prefix decodes each as one parsed afresh does |
 | `pnj2k-oracle` `tests/second_life.rs` | `PNJ2K_CORPUS` | Every fifth texture, decoded and encoded again with the Second Life preset and some of its levers, gives the codestreams whose digests `second-life-digests.tsv` beside the sample holds; `PNJ2K_SECOND_LIFE_RECORD` writes that file, only ever from the preset as verified in world |
 
+`pnj2k`'s `tests/encode_params.rs` encodes valid combinations of the
+encoder's parameters, which `tests/encode_cases` draws, and decodes each
+strictly; `pnj2k-oracle`'s `tests/encode_params.rs`, with the `openjpeg`
+feature, decodes the same cases in OpenJPEG and compares.
+
 `pnj2k`'s `tests/second_life.rs` holds the preset's codestreams for
 generated images to digests in the test itself, with no data needed.
 Every Second Life viewer reads those bytes, so a change to the encoder
