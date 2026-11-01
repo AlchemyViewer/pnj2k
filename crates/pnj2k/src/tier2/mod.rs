@@ -488,6 +488,11 @@ impl Reader<'_, '_> {
         let start = (self.part, self.pos, self.packed_pos);
         let part_end = self.s.parts[self.part].end;
         let whole = self.s.parts[self.part].whole;
+        if self.headers == Headers::PerTile && self.pos >= part_end {
+            // A PPT header past the last tile-part's data: a later
+            // tile-part may hold its packet's bodies.
+            self.cut(start);
+        }
         let data = self.data;
         if self.sop
             && data.get(self.pos..self.pos + 2) == Some(&[0xFF, 0x91])
@@ -1070,6 +1075,26 @@ mod tests {
         b.extend_from_slice(&[0xFF, 0xD9]);
         let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
         assert_eq!(fresh.0.len(), 1);
+        assert_eq!(fresh.1, []);
+        assert_eq!(resumed, fresh);
+    }
+
+    /// PPT headers can run on past a tile-part's data, their packets'
+    /// bodies in the tile-part after it: a packet read before that
+    /// tile-part arrives is read again from it once it does.
+    #[test]
+    fn ppt_packets_past_a_tile_part_are_read_again() {
+        let mut b = main_header(1, 0);
+        // Both layers' headers, one pass of four bytes each, in the first
+        // tile-part; the second layer's bytes in the second.
+        let mut ppt = Vec::new();
+        segment(&mut ppt, 0xFF61, &[0, 0xE4, 0xC8]);
+        tile_part(&mut b, 0, 2, &ppt, &[0x11, 0x22, 0x33, 0x44], 0);
+        let cut = b.len();
+        tile_part(&mut b, 1, 2, &[], &[0x55, 0x66, 0x77, 0x08], 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
+        assert_eq!(fresh.0.len(), 2);
         assert_eq!(fresh.1, []);
         assert_eq!(resumed, fresh);
     }
