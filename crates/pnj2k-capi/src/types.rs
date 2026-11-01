@@ -612,7 +612,11 @@ pub struct pnj2k_encode_params {
     /// `PNJ2K_INVALID_ARGUMENT`.
     pub rate: f32,
     /// The mean squared error per sample past which no more passes are
-    /// added, in 8-bit code values, above 0; 0 for the default.
+    /// added, in 8-bit code values, above 0; 0 for the default, so that a
+    /// zeroed struct takes it. A cap of 0 would add every pass, which
+    /// `PNJ2K_ENCODE_NO_QUALITY_CAP` asks for. Any other value is
+    /// `PNJ2K_INVALID_ARGUMENT`. Ignored under `PNJ2K_ENCODE_NO_QUALITY_CAP`
+    /// and when lossless.
     pub quality_cap: f32,
 }
 
