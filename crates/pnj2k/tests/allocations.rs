@@ -1,41 +1,66 @@
-//! A decoder that has decoded an image allocates nothing to decode it, or
-//! another no larger, into a caller's buffer again.
+//! A decoder that has decoded a codestream into a caller's buffer, its
+//! lines straight into 8-bit pixels, allocates nothing to decode it again
+//! with the same request where nothing is warned of; and no decode takes
+//! more memory than its limits let it.
 //!
-//! The global allocator here counts the allocations each thread makes.
+//! The global allocator here counts the allocations each thread makes and
+//! the bytes it holds.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::PathBuf;
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, ImageMut, Mode, PixelFormat};
+use pnj2k::{
+    Codestream, Content, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageMut, ImageRef,
+    Limits, Mode, PixelFormat,
+};
 
 struct Counting;
 
 thread_local! {
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+    static HELD: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+fn hold(bytes: usize) {
+    HELD.with(|h| {
+        let now = h.get() + bytes;
+        h.set(now);
+        PEAK.with(|p| p.set(p.get().max(now)));
+    });
+}
+
+fn release(bytes: usize) {
+    HELD.with(|h| h.set(h.get().saturating_sub(bytes)));
 }
 
 // SAFETY: every call is passed to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.with(|c| c.set(c.get() + 1));
+        hold(layout.size());
         // SAFETY: the caller's contract is the system allocator's.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.with(|c| c.set(c.get() + 1));
+        hold(layout.size());
         // SAFETY: as for alloc.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCATIONS.with(|c| c.set(c.get() + 1));
+        hold(new_size);
+        release(layout.size());
         // SAFETY: as for alloc.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        release(layout.size());
         // SAFETY: as for alloc.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -48,7 +73,50 @@ fn allocations() -> u64 {
     ALLOCATIONS.with(Cell::get)
 }
 
-/// Decodes `data` into `out` at every discard up to `levels`, warming the
+/// Runs `f`, giving its result and the most bytes held during it beyond
+/// those held before.
+fn peak<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let base = HELD.with(Cell::get);
+    PEAK.with(|p| p.set(base));
+    let r = f();
+    (r, PEAK.with(Cell::get) - base)
+}
+
+/// Pixels of `channels` channels: a smooth picture under noise.
+fn picture(width: u32, height: u32, channels: u8, seed: u64) -> Vec<u8> {
+    let mut s = seed | 1;
+    let mut v = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..u32::from(channels) {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let smooth = (x * 3 + y * 5 + c * 40) % 256;
+                v.push((smooth as u8).wrapping_add((s % 32) as u8));
+            }
+        }
+    }
+    v
+}
+
+/// A texture coded as a Second Life viewer uploads one.
+fn texture(width: u32, height: u32, channels: u8, reversible: bool, seed: u64) -> Vec<u8> {
+    let pixels = picture(width, height, channels, seed);
+    let image = ImageRef::new(
+        &pixels,
+        width,
+        height,
+        width as usize * usize::from(channels),
+        channels,
+    );
+    let params = EncodeParams::second_life()
+        .reversible(reversible)
+        .content(Content::Colour);
+    Encoder::new(params).encode(&image).unwrap()
+}
+
+/// Decodes `data` into `out` at every discard up to five, warming the
 /// decoder, then again, giving the allocations of the second round and
 /// whether the decodes warned.
 fn second_round(decoder: &mut Decoder, data: &[u8], out: &mut Vec<u8>) -> Option<(u64, bool)> {
@@ -85,14 +153,121 @@ fn second_round(decoder: &mut Decoder, data: &[u8], out: &mut Vec<u8>) -> Option
     Some((count, warned))
 }
 
+/// Textures with coded data, lossy and lossless, of one to four channels,
+/// decoded at every discard by one decoder, each a second time.
 #[test]
 fn a_warm_decoder_allocates_nothing() {
-    let data = pnj2k::doc_sample();
     let mut decoder = Decoder::new();
     let mut out = Vec::new();
-    let (count, warned) = second_round(&mut decoder, &data, &mut out).expect("the sample decodes");
-    assert!(!warned);
-    assert_eq!(count, 0);
+    for (width, height, channels, reversible) in [
+        (96, 80, 3, false),
+        (64, 64, 4, false),
+        (50, 70, 1, true),
+        (33, 65, 2, false),
+        (64, 48, 3, true),
+    ] {
+        let data = texture(width, height, channels, reversible, 7);
+        let (count, warned) = second_round(&mut decoder, &data, &mut out).expect("it decodes");
+        assert!(!warned, "{width}x{height}x{channels}");
+        assert_eq!(
+            count, 0,
+            "{width}x{height}x{channels}, reversible {reversible}"
+        );
+    }
+}
+
+/// The smallest `max_decoded_bytes` under which `decode` succeeds: a limit
+/// below it fails with `LimitExceeded`.
+fn least_limit(data: &[u8], decode: &dyn Fn(&Codestream) -> Result<(), Error>) -> u64 {
+    let accepts = |limit: u64| {
+        let limits = Limits::default().max_decoded_bytes(limit);
+        let cs = Codestream::parse_with_limits(data, Mode::Lenient, limits).unwrap();
+        match decode(&cs) {
+            Ok(()) => true,
+            Err(Error::LimitExceeded { .. }) => false,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let (mut low, mut high) = (0u64, 1 << 30);
+    assert!(accepts(high));
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if accepts(mid) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    high
+}
+
+/// A decode of a codestream by a fresh decoder.
+type Decode = fn(&mut Decoder, &Codestream, &[u8]) -> Result<(), Error>;
+
+/// Under the smallest limit it is allowed, a fresh decoder holds no more
+/// than that limit at once, whether it decodes into pixels it allocates,
+/// pixels interleaved from planes, or planes; here for textures decoded
+/// line by line, and for one whose region-of-interest shift has it decoded
+/// whole.
+#[test]
+fn a_decode_holds_no_more_than_its_limit() {
+    let decodes: [(&str, Decode); 3] = [
+        ("pixels", |d, cs, data| {
+            d.decode(cs, data, &DecodeRequest::new()).map(drop)
+        }),
+        ("16-bit pixels", |d, cs, data| {
+            let format = PixelFormat::from_channels(usize::from(cs.info().components), 16);
+            let req = DecodeRequest::new().format(format.unwrap());
+            d.decode(cs, data, &req).map(drop)
+        }),
+        ("planes", |d, cs, data| {
+            d.decode_planes(cs, data, &DecodeRequest::new()).map(drop)
+        }),
+    ];
+    let streams = [
+        ("lossy RGB", texture(256, 256, 3, false, 3)),
+        ("lossless RGBA", texture(128, 96, 4, true, 4)),
+        ("region of interest", region_of_interest(256)),
+    ];
+    for (name, data) in &streams {
+        for (kind, decode) in decodes {
+            let limit = least_limit(data, &|cs| decode(&mut Decoder::new(), cs, data));
+            let limits = Limits::default().max_decoded_bytes(limit);
+            let cs = Codestream::parse_with_limits(data, Mode::Lenient, limits).unwrap();
+            let (r, held) = peak(|| decode(&mut Decoder::new(), &cs, data));
+            r.unwrap();
+            eprintln!("{name}, {kind}: held {held} under a limit of {limit}");
+            assert!(
+                held as u64 <= limit,
+                "{name}, {kind}: held {held} under {limit}"
+            );
+        }
+    }
+}
+
+/// One 8-bit component of `side` by `side` in one tile, one level of the
+/// 5/3, empty packets, and a region-of-interest shift of 25, which takes
+/// the tile past the bit-planes the line-based paths hold.
+fn region_of_interest(side: u32) -> Vec<u8> {
+    let segment = |b: &mut Vec<u8>, code: u16, body: &[u8]| {
+        b.extend_from_slice(&code.to_be_bytes());
+        b.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        b.extend_from_slice(body);
+    };
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [side, side, 0, 0, side, side, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+    segment(&mut b, 0xFF51, &siz);
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    segment(&mut b, 0xFF5C, &[2 << 5, 9 << 3, 10 << 3, 10 << 3, 11 << 3]);
+    segment(&mut b, 0xFF5E, &[0, 0, 25]);
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    b.extend_from_slice(&(12u32 + 2 + 2).to_be_bytes());
+    b.extend_from_slice(&[0, 1, 0xFF, 0x93, 0, 0, 0xFF, 0xD9]);
+    b
 }
 
 /// Every texture of a corpus sample that decodes without warnings, decoded
