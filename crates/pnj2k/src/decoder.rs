@@ -168,7 +168,11 @@ impl<'a> DecodeRequest<'a> {
 /// warnings.
 ///
 /// ```
-/// # let bytes = pnj2k::doc_sample();
+/// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
+/// let grey = vec![128u8; 8 * 8];
+/// let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+///     .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+///
 /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
 /// let mut decoder = pnj2k::Decoder::new();
 /// let image = decoder.decode(&cs, &bytes, &pnj2k::DecodeRequest::new())?;

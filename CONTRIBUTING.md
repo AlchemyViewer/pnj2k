@@ -176,7 +176,7 @@ run `cargo xtask header` and commit the header with the change.
   NULL pointers, wrong sizes, short buffers and a panic raised inside its
   guard (`tests::hook`). `cargo xtask c-test` compiles
   `ctest/pnj2k_test.c` with the platform's C compiler, warnings as errors,
-  links it to the static library and runs it on the documentation's sample;
+  links it to the static library and runs it on a tiny codestream it writes;
   it fails if the program does not call every function the header declares.
 
 [cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz

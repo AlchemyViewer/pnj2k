@@ -16,7 +16,11 @@ as wanted, at any reduced resolution, into interleaved pixels or into one
 plane a component:
 
 ```rust
-# let bytes = pnj2k::doc_sample();
+// An 8x8 mid-grey texture, encoded as Second Life uploads it.
+let grey = vec![128u8; 8 * 8];
+let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+
 let info = pnj2k::probe(&bytes)?;
 println!("{}x{}, {} components", info.width, info.height, info.components);
 
@@ -36,7 +40,10 @@ A decode can write into the caller's buffer, with a stride and with its
 rows flipped, as images stored bottom-up want:
 
 ```rust
-# let bytes = pnj2k::doc_sample();
+// An 8x8 mid-grey texture, encoded as Second Life uploads it.
+let grey = vec![128u8; 8 * 8];
+let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
 # let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
 # let mut decoder = pnj2k::Decoder::new();
 let mut buf = vec![0u8; 16 * 8];
@@ -50,7 +57,10 @@ size, precision and signedness, which interleaved pixels cannot hold for
 subsampled, signed or deep components:
 
 ```rust
-# let bytes = pnj2k::doc_sample();
+// An 8x8 mid-grey texture, encoded as Second Life uploads it.
+let grey = vec![128u8; 8 * 8];
+let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
 # let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
 # let mut decoder = pnj2k::Decoder::new();
 let planes = decoder.decode_planes(&cs, &bytes, &pnj2k::DecodeRequest::new())?;
@@ -102,7 +112,11 @@ data held, so that a caller fetching byte ranges knows what its bytes
 decode to:
 
 ```rust
-# let bytes = pnj2k::doc_sample();
+// An 8x8 mid-grey texture, encoded as Second Life uploads it.
+let grey = vec![128u8; 8 * 8];
+let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+
 let prefix = &bytes[..bytes.len() - 3];
 let cs = pnj2k::Codestream::parse(prefix, pnj2k::Mode::Lenient)?;
 let image = pnj2k::Decoder::new().decode(&cs, prefix, &pnj2k::DecodeRequest::new())?;
@@ -123,7 +137,11 @@ code-blocks and the memory a decode takes, checked before anything is
 allocated:
 
 ```rust
-# let bytes = pnj2k::doc_sample();
+// An 8x8 mid-grey texture, encoded as Second Life uploads it.
+let grey = vec![128u8; 8 * 8];
+let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+
 let limits = pnj2k::Limits::default()
     .max_width(4096)
     .max_height(4096)
@@ -137,7 +155,11 @@ with [`Codestream::extend`], which reads only the packets the new bytes
 hold; [`Codestream::reach`] says what a prefix holds without decoding it:
 
 ```rust
-# let bytes = pnj2k::doc_sample();
+// An 8x8 mid-grey texture, encoded as Second Life uploads it.
+let grey = vec![128u8; 8 * 8];
+let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+
 let short = &bytes[..bytes.len() - 6];
 let mut cs = pnj2k::Codestream::parse(short, pnj2k::Mode::Lenient)?;
 assert!(!cs.reach(short)?.is_complete());

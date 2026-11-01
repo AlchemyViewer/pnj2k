@@ -1,7 +1,7 @@
 //! `cargo xtask c-test`: builds the C API's static library in release,
 //! compiles `crates/pnj2k-capi/ctest/pnj2k_test.c` against it with the
 //! platform's compiler, as C and again as C++, warnings as errors, and runs
-//! each on the documentation's sample codestream. It also checks that the
+//! each on a tiny codestream it writes. It also checks that the
 //! program calls every function the header declares.
 
 use std::collections::BTreeSet;
@@ -46,8 +46,8 @@ pub(crate) fn run(root: &Path) -> Result<(), String> {
     }
     let out = target_dir(root).join("ctest");
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let sample = out.join("doc_sample.j2c");
-    fs::write(&sample, pnj2k::doc_sample()).map_err(|e| format!("{}: {e}", sample.display()))?;
+    let sample = out.join("tiny.j2c");
+    fs::write(&sample, tiny_codestream()).map_err(|e| format!("{}: {e}", sample.display()))?;
     let native = native_static_libs(&out)?;
     let build = Build {
         host: &host,
@@ -280,6 +280,26 @@ fn native_static_libs(out: &Path) -> Result<Vec<String>, String> {
         .find_map(|l| l.split_once("native-static-libs: ").map(|(_, libs)| libs))
         .ok_or_else(|| format!("rustc printed no native libraries:\n{stderr}"))?;
     Ok(libs.split_whitespace().map(str::to_owned).collect())
+}
+
+/// A tiny codestream: an 8x8 greyscale image whose packets are all empty,
+/// so that it decodes to mid-grey.
+fn tiny_codestream() -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    // SIZ: 8x8, one tile, one 8-bit unsigned component.
+    b.extend_from_slice(&[0xFF, 0x51, 0, 41, 0, 0]);
+    for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+        b.extend_from_slice(&v.to_be_bytes());
+    }
+    b.extend_from_slice(&[0, 1, 7, 1, 1]);
+    // COD: LRCP, one layer, one level, 64x64 code-blocks, 5/3.
+    b.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    // QCD: no quantisation, one guard bit.
+    b.extend_from_slice(&[0xFF, 0x5C, 0, 7, 0x20, 8 << 3, 9 << 3, 9 << 3, 10 << 3]);
+    // One tile-part holding two empty packets.
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 16, 0, 1]);
+    b.extend_from_slice(&[0xFF, 0x93, 0, 0, 0xFF, 0xD9]);
+    b
 }
 
 #[cfg(test)]

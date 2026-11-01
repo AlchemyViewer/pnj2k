@@ -142,7 +142,11 @@ fn latin_9(b: u8) -> char {
 /// decodes, on any thread.
 ///
 /// ```
-/// # let bytes = pnj2k::doc_sample();
+/// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
+/// let grey = vec![128u8; 8 * 8];
+/// let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+///     .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+///
 /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
 /// assert_eq!(cs.info().width, 8);
 /// assert!(cs.warnings().is_empty());
@@ -282,7 +286,11 @@ impl Codestream {
     /// packets read here rather than reading them again.
     ///
     /// ```
-    /// # let bytes = pnj2k::doc_sample();
+    /// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
+    /// let grey = vec![128u8; 8 * 8];
+    /// let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    ///     .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+    ///
     /// let mut cs = pnj2k::Codestream::parse(&bytes[..bytes.len() - 6], pnj2k::Mode::Lenient)?;
     /// assert!(!cs.reach(&bytes[..bytes.len() - 6])?.is_complete());
     /// cs.extend(&bytes)?;
@@ -324,7 +332,11 @@ impl Codestream {
     /// [`Decoder::decode_into`](crate::Decoder::decode_into) needs.
     ///
     /// ```
-    /// # let bytes = pnj2k::doc_sample();
+    /// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
+    /// let grey = vec![128u8; 8 * 8];
+    /// let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    ///     .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+    ///
     /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
     /// let req = pnj2k::DecodeRequest::new().reduce(1);
     /// let shape = cs.decoded_shape(&req)?;

@@ -1,5 +1,24 @@
 use super::*;
-use crate::doc_sample;
+
+/// A tiny codestream: an 8x8 greyscale image whose packets are all empty,
+/// so that it decodes to mid-grey.
+fn tiny_codestream() -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    // SIZ: 8x8, one tile, one 8-bit unsigned component.
+    b.extend_from_slice(&[0xFF, 0x51, 0, 41, 0, 0]);
+    for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+        b.extend_from_slice(&v.to_be_bytes());
+    }
+    b.extend_from_slice(&[0, 1, 7, 1, 1]);
+    // COD: LRCP, one layer, one level, 64x64 code-blocks, 5/3.
+    b.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    // QCD: no quantisation, one guard bit.
+    b.extend_from_slice(&[0xFF, 0x5C, 0, 7, 0x20, 8 << 3, 9 << 3, 9 << 3, 10 << 3]);
+    // One tile-part holding two empty packets.
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 16, 0, 1]);
+    b.extend_from_slice(&[0xFF, 0x93, 0, 0, 0xFF, 0xD9]);
+    b
+}
 
 /// Appends a marker segment with its length.
 fn seg(out: &mut Vec<u8>, code: u16, body: &[u8]) {
@@ -63,8 +82,8 @@ fn lenient(data: &[u8]) -> Codestream {
 }
 
 #[test]
-fn the_doc_sample_parses_cleanly() {
-    let cs = lenient(&doc_sample());
+fn the_tiny_codestream_parses_cleanly() {
+    let cs = lenient(&tiny_codestream());
     assert!(cs.warnings().is_empty());
     assert_eq!(cs.tile_parts.len(), 1);
     let tp = &cs.tile_parts[0];
@@ -74,8 +93,8 @@ fn the_doc_sample_parses_cleanly() {
         (info.width, info.height, info.levels, info.layers),
         (8, 8, 1, 1)
     );
-    assert_eq!(probe(&doc_sample()).unwrap(), info);
-    assert!(Codestream::parse(&doc_sample(), Mode::Strict).is_ok());
+    assert_eq!(probe(&tiny_codestream()).unwrap(), info);
+    assert!(Codestream::parse(&tiny_codestream(), Mode::Strict).is_ok());
 }
 
 #[test]
@@ -84,7 +103,7 @@ fn not_a_codestream_and_short_data_differ() {
     assert_eq!(probe(b"").unwrap_err(), Error::Truncated);
     assert_eq!(probe(&[0xFF]).unwrap_err(), Error::Truncated);
     assert_eq!(probe(&jp2::SIGNATURE[..5]).unwrap_err(), Error::Truncated);
-    let s = doc_sample();
+    let s = tiny_codestream();
     for cut in 0..60 {
         assert_eq!(
             Codestream::parse(&s[..cut], Mode::Lenient).unwrap_err(),
@@ -96,7 +115,7 @@ fn not_a_codestream_and_short_data_differ() {
 
 #[test]
 fn every_prefix_past_the_main_header_parses() {
-    let s = doc_sample();
+    let s = tiny_codestream();
     let header = s.len() - 18;
     for cut in header..s.len() {
         let cs = lenient(&s[..cut]);
@@ -207,7 +226,7 @@ fn zero_lengths_run_to_the_next_tile_part_or_eoc() {
 
 #[test]
 fn bytes_after_eoc_are_ignored() {
-    let mut b = doc_sample();
+    let mut b = tiny_codestream();
     b.extend_from_slice(b"heap");
     let cs = lenient(&b);
     assert_eq!(
@@ -305,7 +324,7 @@ fn ppt_segments_are_ordered_by_index() {
 
 #[test]
 fn a_jp2_file_parses_its_codestream() {
-    let cs = doc_sample();
+    let cs = tiny_codestream();
     let mut f = jp2::SIGNATURE.to_vec();
     let mut ihdr = vec![0, 0, 0, 0x16];
     ihdr.extend_from_slice(b"ihdr");
@@ -329,7 +348,7 @@ fn a_jp2_file_parses_its_codestream() {
 fn limits_refuse_large_images() {
     let lim = Limits::default().max_area(63);
     assert!(matches!(
-        Codestream::parse_with_limits(&doc_sample(), Mode::Lenient, lim),
+        Codestream::parse_with_limits(&tiny_codestream(), Mode::Lenient, lim),
         Err(Error::LimitExceeded {
             what: "image area",
             ..
@@ -369,7 +388,7 @@ proptest::proptest! {
         flips in proptest::collection::vec((0usize..90, proptest::num::u8::ANY), 1..6),
         cut in 0usize..100,
     ) {
-        let mut s = doc_sample();
+        let mut s = tiny_codestream();
         for (i, v) in flips {
             if let Some(b) = s.get_mut(i) {
                 *b = v;
@@ -386,7 +405,7 @@ proptest::proptest! {
 /// tile-part, each followed by a 0xFF30 marker, so that each is a warning
 /// of its own.
 fn distinct_warnings(n: usize) -> Vec<u8> {
-    let s = doc_sample();
+    let s = tiny_codestream();
     let sot = s.len() - 18;
     let mut b = s[..sot].to_vec();
     for _ in 0..n {
@@ -402,7 +421,7 @@ fn the_first_distinct_warnings_are_kept_up_to_the_cap() {
     let cs = lenient(&b);
     let w = cs.warnings();
     assert_eq!(w.len(), crate::error::MAX_WARNINGS);
-    let sot = doc_sample().len() - 18;
+    let sot = tiny_codestream().len() - 18;
     for (i, w) in w.iter().enumerate() {
         assert!(
             matches!(w, Warning::UnknownMarker { code: 0xFF80, offset, .. } if *offset == sot + 6 * i),
@@ -472,7 +491,7 @@ fn a_main_header_segment_with_a_wrong_length_ends_at_the_next_marker() {
 
 #[test]
 fn a_wrong_sot_length_is_a_bad_segment_length() {
-    let mut s = doc_sample();
+    let mut s = tiny_codestream();
     let sot = s.len() - 18;
     s[sot + 3] = 11;
     let cs = lenient(&s);
@@ -788,7 +807,7 @@ fn part_2_segments_that_change_decoding_are_refused() {
 #[test]
 fn part_2_capabilities_in_rsiz_are_refused() {
     let with_rsiz = |rsiz: u16| {
-        let mut b = doc_sample();
+        let mut b = tiny_codestream();
         b[6..8].copy_from_slice(&rsiz.to_be_bytes());
         b
     };

@@ -79,7 +79,12 @@ fn a_palette_is_not_given_room_its_box_cannot_fill() {
     let ihdr = boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0]);
     let mut f = b"\x00\x00\x00\x0cjP  \r\n\x87\n".to_vec();
     f.extend(boxed(b"jp2h", &[ihdr, boxed(b"pclr", &pclr)].concat()));
-    f.extend(boxed(b"jp2c", &pnj2k::doc_sample()));
+    let pixels = [128u8; 64];
+    let image = pnj2k::ImageRef::new(&pixels, 8, 8, 8, 1);
+    let codestream = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+        .encode(&image)
+        .unwrap();
+    f.extend(boxed(b"jp2c", &codestream));
     let (peak, parsed) = peak_of_parse(&f);
     assert!(
         matches!(

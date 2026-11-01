@@ -349,11 +349,31 @@ fn u64_at(d: &[u8], pos: usize) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// A tiny codestream: an 8x8 greyscale image whose packets are all empty,
+    /// so that it decodes to mid-grey.
+    fn tiny_codestream() -> Vec<u8> {
+        let mut b = vec![0xFF, 0x4F];
+        // SIZ: 8x8, one tile, one 8-bit unsigned component.
+        b.extend_from_slice(&[0xFF, 0x51, 0, 41, 0, 0]);
+        for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+            b.extend_from_slice(&v.to_be_bytes());
+        }
+        b.extend_from_slice(&[0, 1, 7, 1, 1]);
+        // COD: LRCP, one layer, one level, 64x64 code-blocks, 5/3.
+        b.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+        // QCD: no quantisation, one guard bit.
+        b.extend_from_slice(&[0xFF, 0x5C, 0, 7, 0x20, 8 << 3, 9 << 3, 9 << 3, 10 << 3]);
+        // One tile-part holding two empty packets.
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 16, 0, 1]);
+        b.extend_from_slice(&[0xFF, 0x93, 0, 0, 0xFF, 0xD9]);
+        b
+    }
+
     /// No input makes the walk panic: every prefix of a codestream with a
     /// tile-part, and every byte of it changed.
     #[test]
     fn the_walk_survives_any_damage() {
-        let base = pnj2k::doc_sample();
+        let base = tiny_codestream();
         for n in 0..=base.len() {
             let _ = scan(&base[..n], 1);
         }
@@ -369,7 +389,7 @@ mod tests {
 
     #[test]
     fn the_sample_holds_its_markers() {
-        let s = scan(&pnj2k::doc_sample(), 1);
+        let s = scan(&tiny_codestream(), 1);
         let names: Vec<String> = s.markers.iter().map(|&(m, _)| marker_name(m)).collect();
         assert_eq!(names, ["SOC", "SIZ", "COD", "QCD", "SOT", "SOD", "EOC"]);
         assert_eq!(s.tile_parts, 1);

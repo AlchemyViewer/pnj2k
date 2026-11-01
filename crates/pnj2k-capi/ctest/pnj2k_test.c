@@ -2,13 +2,13 @@
 
 /*
  * Calls every function in pnj2k.h, as a C program linked to the library
- * does: decodes the documentation's sample, an 8x8 greyscale codestream
- * whose packets are empty, so that it decodes to mid-grey, and encodes an
- * image and decodes it back. It also checks every struct's layout as the
- * compiler sees it.
+ * does: decodes a tiny codestream, an 8x8 greyscale image whose packets
+ * are empty, so that it decodes to mid-grey, and encodes an image and
+ * decodes it back. It also checks every struct's layout as the compiler
+ * sees it.
  *
  * `cargo xtask c-test` builds it as C and as C++ against the static
- * library and runs each with the sample's path. It exits 0 when every
+ * library and runs each with the codestream's path. It exits 0 when every
  * check passes.
  */
 
@@ -624,7 +624,7 @@ int main(int argc, char **argv) {
     unsigned char *data;
 
     if (argc != 2) {
-        fprintf(stderr, "usage: %s <the documentation's sample codestream>\n", argv[0]);
+        fprintf(stderr, "usage: %s <the tiny codestream>\n", argv[0]);
         return 2;
     }
     data = read_file(argv[1], &len);

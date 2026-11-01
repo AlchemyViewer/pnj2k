@@ -28,8 +28,8 @@ pub(crate) mod hook {
     }
 }
 
-/// The documentation's sample, an 8x8 mid-grey image with `components`
-/// components: empty packets, one layer, one level.
+/// A tiny codestream, an 8x8 mid-grey image with `components` components:
+/// empty packets, one layer, one level.
 fn sample(components: u16) -> Vec<u8> {
     let mut b = vec![0xFF, 0x4F];
     let siz_len = 38 + 3 * components;

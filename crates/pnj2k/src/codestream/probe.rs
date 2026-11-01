@@ -77,7 +77,11 @@ pub struct Info {
 /// refuses whatever a parse refuses in them.
 ///
 /// ```
-/// # let bytes = pnj2k::doc_sample();
+/// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
+/// let grey = vec![128u8; 8 * 8];
+/// let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+///     .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+///
 /// let info = pnj2k::probe(&bytes)?;
 /// assert_eq!((info.width, info.height, info.components), (8, 8, 1));
 /// # Ok::<(), pnj2k::Error>(())
