@@ -19,8 +19,8 @@
 //! `pnj2k-d<pixels per degree>`, `pnj2k-plt` (packet lengths), `pnj2k-nocap`
 //! (no quality cap), `pnj2k-cw<w1>/<w2>/...` (chroma weights by level, the
 //! last repeated), and any of those joined with `+plt`, `+nocap`,
-//! `+noskip` (every pass coded), `+lossless`, `+data` or `+normal` (the
-//! content);
+//! `+noskip` (every pass coded), `+bypass` (selective arithmetic coding
+//! bypass), `+lossless`, `+data` or `+normal` (the content);
 //! `openjpeg` (no weights), `openjpeg-w` (the viewer's component weights);
 //! `ref`. `--sizes` writes each pnj2k encode's header and packet length
 //! bytes and each layer's end.
@@ -157,6 +157,7 @@ fn pnj2k_params(name: &str) -> Option<EncodeParams> {
             "plt" => p = p.packet_lengths(true),
             "nocap" => p = p.quality_cap(None),
             "noskip" => p = p.pass_skipping(false),
+            "bypass" => p = p.bypass(true),
             "off" => p = p.weighting(Weighting::Off),
             "lossless" => p = p.reversible(true),
             "data" => p = p.content(Content::Data),
