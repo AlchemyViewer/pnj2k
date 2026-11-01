@@ -1383,7 +1383,7 @@ fn bad_encode_arguments_are_refused() {
     ] {
         assert_eq!(call(&src, &p, &mut buf), PNJ2K_INVALID_ARGUMENT, "{what}");
     }
-    // A buffer too short for the image, no channels, too many, no pixels.
+    // A buffer too short for the image, no pixels, a stride too short.
     let short = pnj2k_source { size: 10, ..src };
     assert_eq!(call(&short, null(), &mut buf), PNJ2K_INVALID_REQUEST);
     let null_pixels = pnj2k_source {
@@ -1394,6 +1394,47 @@ fn bad_encode_arguments_are_refused() {
     let narrow = pnj2k_source { stride: 5, ..src };
     assert_eq!(call(&narrow, null(), &mut buf), PNJ2K_INVALID_REQUEST);
     assert!(buf.data.is_null());
+}
+
+/// `rate` is a fraction of the raw image above 0 and at most 1; anything
+/// else is refused at the boundary before the encoder works out its layers.
+#[test]
+fn rate_is_refused_outside_0_to_1() {
+    let px = [128u8; 4];
+    let enc = Enc::new();
+    let src = source(&px, 2, 2, 1);
+    for rate in [
+        f32::MAX,
+        f32::INFINITY,
+        f32::NAN,
+        2.0,
+        1.0001,
+        -1.0,
+        -f32::MIN_POSITIVE,
+    ] {
+        let p = pnj2k_encode_params {
+            rate,
+            ..encode_params()
+        };
+        let mut buf = buffer();
+        // SAFETY: valid encoder, source, params and buffer.
+        let s = unsafe { pnj2k_encode(enc.0, &src, &p, &mut buf) };
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{rate}: {}", enc.error());
+        assert!(enc.error().contains("rate"), "{}", enc.error());
+    }
+    for rate in [1.0, 0.5, 1e-6] {
+        let p = pnj2k_encode_params {
+            rate,
+            ..encode_params()
+        };
+        let mut buf = buffer();
+        // SAFETY: valid encoder, source, params and buffer; freed once.
+        unsafe {
+            let s = pnj2k_encode(enc.0, &src, &p, &mut buf);
+            assert_eq!(s, PNJ2K_OK, "{rate}: {}", enc.error());
+            pnj2k_buffer_free(&mut buf);
+        }
+    }
 }
 
 /// Strides whose rows run past the end of memory: `stride * (height - 1)`

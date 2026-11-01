@@ -540,8 +540,9 @@ pub struct pnj2k_encode_params {
     pub resize_width: u32,
     /// See `resize_width`.
     pub resize_height: u32,
-    /// The last lossy layer's size as a fraction of the raw image's bytes;
-    /// 0 for an eighth.
+    /// The last lossy layer's size as a fraction of the raw image's bytes,
+    /// above 0 and at most 1; 0 for an eighth. Any other value is
+    /// `PNJ2K_INVALID_ARGUMENT`.
     pub rate: f32,
     /// The mean squared error per sample past which no more passes are
     /// added, in 8-bit code values; 0 for the default.

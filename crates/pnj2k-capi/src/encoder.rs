@@ -76,6 +76,10 @@ pub unsafe extern "C" fn pnj2k_encoder_last_error(enc: *const pnj2k_encoder) -> 
     }
 }
 
+/// The largest `pnj2k_encode_params.rate`: a last lossy layer as large as
+/// the raw image.
+const MAX_RATE: f32 = 1.0;
+
 /// The parameters `params` describes, or the defaults where it is NULL.
 ///
 /// # Safety
@@ -128,8 +132,11 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
         (w, h) => e = e.resize(w, h),
     }
     if p.rate != 0.0 {
-        if !(p.rate.is_finite() && p.rate > 0.0) {
-            return Err(arg("rate is not a positive fraction"));
+        if !(p.rate > 0.0 && p.rate <= MAX_RATE) {
+            return Err(arg(format!(
+                "rate is {}, not a fraction above 0 and at most {MAX_RATE}",
+                p.rate
+            )));
         }
         e = e.rate(f64::from(p.rate));
     }
