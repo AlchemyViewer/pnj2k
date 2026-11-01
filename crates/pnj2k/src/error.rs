@@ -1,5 +1,6 @@
 //! What a parse or decode can fail with, and what it can work around.
 
+use std::collections::HashSet;
 use std::fmt;
 
 /// Why a parse or decode failed.
@@ -54,7 +55,12 @@ pub enum Error {
 ///
 /// Offsets count bytes from the start of the data passed in, a JP2 file's
 /// boxes included.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// A parse or a decode records each warning once: a warning equal to one
+/// already recorded, of the same kind with the same offset or tile, adds
+/// nothing. It records at most 256 distinct warnings, the first it meets,
+/// and drops the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Warning {
     /// The data ends before the codestream does: some tile-part, or the
@@ -238,11 +244,18 @@ pub enum Mode {
     Strict,
 }
 
-/// Collects warnings, failing at the first in strict mode.
+/// The most distinct warnings a parse or decode records.
+pub(crate) const MAX_WARNINGS: usize = 256;
+
+/// Collects warnings, failing at the first in strict mode. It records each
+/// distinct warning once, in the order met, and no more than
+/// [`MAX_WARNINGS`] of them.
 #[derive(Debug)]
 pub(crate) struct Warnings {
     mode: Mode,
     list: Vec<Warning>,
+    /// The warnings in `list`.
+    seen: HashSet<Warning>,
 }
 
 impl Warnings {
@@ -250,19 +263,23 @@ impl Warnings {
         Self {
             mode,
             list: Vec::new(),
+            seen: HashSet::new(),
         }
     }
 
-    /// Records `warning`, or fails with it in strict mode. A warning already
-    /// recorded is not recorded again.
+    /// Records `warning`, or fails with it in strict mode.
     pub(crate) fn push(&mut self, warning: Warning) -> Result<(), Error> {
         if self.mode == Mode::Strict {
             return Err(Error::Strict(warning));
         }
-        if !self.list.contains(&warning) {
+        self.record(warning);
+        Ok(())
+    }
+
+    fn record(&mut self, warning: Warning) {
+        if self.list.len() < MAX_WARNINGS && self.seen.insert(warning) {
             self.list.push(warning);
         }
-        Ok(())
     }
 
     pub(crate) fn mode(&self) -> Mode {
@@ -276,18 +293,67 @@ impl Warnings {
 
     /// Drops the warnings recorded after the first `len`.
     pub(crate) fn truncate(&mut self, len: usize) {
-        self.list.truncate(len);
+        if len < self.list.len() {
+            for w in self.list.drain(len..) {
+                self.seen.remove(&w);
+            }
+        }
     }
 
     pub(crate) fn into_vec(self) -> Vec<Warning> {
         self.list
     }
 
+    /// Records each of `warnings` in turn, failing in neither mode.
     pub(crate) fn extend_from(&mut self, warnings: &[Warning]) {
-        for w in warnings {
-            if !self.list.contains(w) {
-                self.list.push(*w);
-            }
+        for &w in warnings {
+            self.record(w);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_warning_is_recorded_once_until_it_is_dropped() {
+        let mut w = Warnings::new(Mode::Lenient);
+        let a = Warning::BadTileIndex { offset: 1 };
+        let b = Warning::BadTileIndex { offset: 2 };
+        w.push(a).unwrap();
+        w.push(a).unwrap();
+        w.push(b).unwrap();
+        assert_eq!(w.len(), 2);
+        w.truncate(1);
+        w.extend_from(&[b, a, b]);
+        assert_eq!(w.into_vec(), [a, b]);
+    }
+
+    #[test]
+    fn at_most_the_cap_is_recorded() {
+        let mut w = Warnings::new(Mode::Lenient);
+        let many: Vec<Warning> = (0..MAX_WARNINGS + 10)
+            .map(|offset| Warning::BadTileIndex { offset })
+            .collect();
+        w.extend_from(&many[..10]);
+        for &x in &many {
+            w.push(x).unwrap();
+        }
+        assert_eq!(w.len(), MAX_WARNINGS);
+        // Dropping some makes room for others again.
+        w.truncate(MAX_WARNINGS - 1);
+        w.push(many[MAX_WARNINGS + 5]).unwrap();
+        let list = w.into_vec();
+        assert_eq!(list[..MAX_WARNINGS - 1], many[..MAX_WARNINGS - 1]);
+        assert_eq!(list[MAX_WARNINGS - 1], many[MAX_WARNINGS + 5]);
+    }
+
+    #[test]
+    fn strict_mode_fails_at_the_first_warning() {
+        let mut w = Warnings::new(Mode::Strict);
+        let a = Warning::Truncated;
+        assert_eq!(w.push(a), Err(Error::Strict(a)));
+        assert_eq!(w.len(), 0);
     }
 }

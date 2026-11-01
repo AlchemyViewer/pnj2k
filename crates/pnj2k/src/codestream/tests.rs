@@ -376,6 +376,68 @@ proptest::proptest! {
     }
 }
 
+/// The doc sample with `n` unknown segments of no body before its
+/// tile-part, each followed by a 0xFF30 marker, so that each is a warning
+/// of its own.
+fn distinct_warnings(n: usize) -> Vec<u8> {
+    let s = doc_sample();
+    let sot = s.len() - 18;
+    let mut b = s[..sot].to_vec();
+    for _ in 0..n {
+        b.extend_from_slice(&[0xFF, 0x80, 0x00, 0x02, 0xFF, 0x30]);
+    }
+    b.extend_from_slice(&s[sot..]);
+    b
+}
+
+#[test]
+fn the_first_distinct_warnings_are_kept_up_to_the_cap() {
+    let b = distinct_warnings(1000);
+    let cs = lenient(&b);
+    let w = cs.warnings();
+    assert_eq!(w.len(), crate::error::MAX_WARNINGS);
+    let sot = doc_sample().len() - 18;
+    for (i, w) in w.iter().enumerate() {
+        assert!(
+            matches!(w, Warning::UnknownMarker { code: 0xFF80, offset, .. } if *offset == sot + 6 * i),
+            "{i}: {w:?}"
+        );
+    }
+    assert!(matches!(
+        Codestream::parse(&b, Mode::Strict),
+        Err(Error::Strict(Warning::UnknownMarker { offset, .. })) if offset == sot
+    ));
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "times parses and decodes: run with --release"
+)]
+fn recording_warnings_takes_linear_time() {
+    let time = |n: usize| {
+        let b = distinct_warnings(n);
+        (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let cs = lenient(&b);
+                crate::Decoder::new()
+                    .decode(&cs, &b, &crate::DecodeRequest::new())
+                    .unwrap();
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (small, large) = (time(20_000), time(80_000));
+    // Four times the warnings: linear is four times the time, quadratic
+    // sixteen.
+    assert!(
+        large < small * 8,
+        "20000 warnings: {small:?}; 80000: {large:?}"
+    );
+}
+
 #[test]
 fn a_main_header_segment_with_a_wrong_length_ends_at_the_next_marker() {
     for len in [0x0106u16, 0x0004] {
