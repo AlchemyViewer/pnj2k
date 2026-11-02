@@ -292,3 +292,38 @@ fn growing_tiles_hold_no_more_layout_than_the_limit() {
         assert!(peak < limit + MB / 4, "{tiles} tiles: {} KB", peak >> 10);
     }
 }
+
+/// One tile of the reference grid's point (1, 1), and `comps` components
+/// sampled every 255 points, none of which samples it, of 32 levels.
+fn empty_components(comps: u16) -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    let mut s = vec![0, 0];
+    for v in [2u32, 2, 1, 1, 1, 1, 1, 1] {
+        s.extend_from_slice(&v.to_be_bytes());
+    }
+    s.extend_from_slice(&comps.to_be_bytes());
+    for _ in 0..comps {
+        s.extend_from_slice(&[7, 255, 255]);
+    }
+    segment(&mut b, 0xFF51, &s);
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 32, 4, 4, 0, 1]);
+    segment(&mut b, 0xFF5C, &[0x41, 0x48, 0x10]);
+    empty_tile_part(&mut b, 0);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+/// Tile-components that sample none of the tile share one layout of
+/// their resolutions and subbands, rather than each laying out 33 and 97:
+/// here 16384 of them, which apart would take over 100 MB.
+#[test]
+fn empty_tile_components_share_their_layout() {
+    let data = empty_components(16384);
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let (reach, peak, _) = measure(|| cs.reach(&data));
+    assert!(reach.unwrap().is_complete());
+    assert!(peak < 4 * MB, "{} KB", peak >> 10);
+    let (planes, _, _) =
+        measure(|| pnj2k::Decoder::new().decode_planes(&cs, &data, &pnj2k::DecodeRequest::new()));
+    assert_eq!(planes.unwrap().planes().len(), 16384);
+}

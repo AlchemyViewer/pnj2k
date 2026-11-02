@@ -209,6 +209,12 @@ impl<'s> Order<'s> {
         self.walk.live.clear();
         self.walk.live.reserve_exact(t.resolutions.len());
         for (c, tc) in t.comps.iter().enumerate() {
+            // A tile-component that samples none of the tile has no
+            // precincts at any resolution, its full one among them.
+            let full = t.resolutions[(tc.res + u32::from(tc.levels)) as usize];
+            if full.pw == 0 || full.ph == 0 {
+                continue;
+            }
             for r in 0..=tc.levels {
                 let ri = tc.res + u32::from(r);
                 let rr = t.resolutions[ri as usize];

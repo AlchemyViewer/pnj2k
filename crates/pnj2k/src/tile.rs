@@ -6,6 +6,7 @@
 //! start in the next, so that a decoder keeps one [`Tile`] and lays each
 //! tile out in it again without allocating once the arrays have grown.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::codestream::{Codestream, CodingStyle, CompList, Poc, Progression, Quant, Rect, Siz};
@@ -93,7 +94,14 @@ pub(crate) struct Tile {
     /// state those headers are coded against is not known. Empty until
     /// one is marked.
     pub(crate) broken: Vec<u64>,
+    /// The first resolution of each kind of tile-component that samples
+    /// none of the tile, by what lays it out, which every one alike shares.
+    empty: HashMap<EmptyComp, u32>,
 }
+
+/// What lays out a tile-component that samples none of the tile: its area
+/// as `(x0, y0, x1, y1)`, its precision and its coding parameters' place.
+type EmptyComp = ((u32, u32, u32, u32), u8, usize);
 
 /// A tile-component: one component's part of the tile.
 #[derive(Clone, Copy, Debug, Default)]
@@ -302,6 +310,12 @@ pub(crate) fn precinct_counts(rr: Rect, ppx: u8, ppy: u8) -> (u32, u32) {
     (count(rr.x0, rr.x1, ppx), count(rr.y0, rr.y1, ppy))
 }
 
+/// The bytes a table of `n` empty tile-components takes: each entry and
+/// its control byte.
+fn empty_bytes(n: u64) -> u64 {
+    items::<(EmptyComp, u32)>(n).saturating_add(n)
+}
+
 /// The bytes `n` items of `T` take.
 pub(crate) fn items<T>(n: u64) -> u64 {
     n.saturating_mul(size_of::<T>() as u64)
@@ -350,24 +364,41 @@ impl Tile {
     /// Lays out tile `rect`'s code-blocks and precincts, refusing more of
     /// either than the limits allow, or a layout of more bytes than they
     /// allow, before any is made. Resolutions and subbands are made first,
-    /// within the byte limit but unbounded by the counts.
+    /// within the byte limit but unbounded by the counts. Tile-components
+    /// that sample none of the tile share their resolutions and subbands
+    /// with any others alike.
     pub(crate) fn layout(
         &mut self,
         cs: &Codestream,
         rect: Rect,
         p: &TileParams,
     ) -> Result<(), Error> {
-        self.layout_with(&cs.siz, &cs.limits, rect, p)
+        self.lay(&cs.siz, &cs.limits, rect, p, true)
     }
 
     /// As [`layout`](Self::layout), for the image `siz` describes under
-    /// `limits`: what an encoder lays out before it has a codestream.
+    /// `limits`: what an encoder lays out before it has a codestream. Each
+    /// tile-component has resolutions and subbands of its own, which the
+    /// encoder fills.
     pub(crate) fn layout_with(
         &mut self,
         siz: &Siz,
         limits: &Limits,
         rect: Rect,
         p: &TileParams,
+    ) -> Result<(), Error> {
+        self.lay(siz, limits, rect, p, false)
+    }
+
+    /// Lays the tile out, empty tile-components alike sharing theirs where
+    /// `share` says so.
+    fn lay(
+        &mut self,
+        siz: &Siz,
+        limits: &Limits,
+        rect: Rect,
+        p: &TileParams,
+        share: bool,
     ) -> Result<(), Error> {
         self.comps.clear();
         self.resolutions.clear();
@@ -378,17 +409,39 @@ impl Tile {
         self.contributions.clear();
         self.tags.clear();
         self.broken.clear();
+        self.empty.clear();
         let limit = limits.max_layout_bytes;
         let check = |bytes: u64| limits::check("layout bytes in a tile", bytes, limit);
-        let levels = || p.comps.iter().map(|c| u64::from(c.style.levels));
-        let resolutions: u64 = levels().map(|l| l + 1).sum();
-        let bands: u64 = levels().map(|l| 3 * l + 1).sum();
+        // A tile-component that samples none of the tile has no precincts
+        // or code-blocks, and its resolutions and subbands are those of any
+        // other alike: it shares theirs, laid out once, so that a tile of
+        // many such takes a step for each, not for each of its levels.
+        let empty_key = |c: usize, cp: &CompParams| {
+            let comp = siz.components[c];
+            let crect = component_rect(rect, comp.dx.into(), comp.dy.into());
+            let area = (crect.x0, crect.y0, crect.x1, crect.y1);
+            (share && crect.is_empty())
+                .then(|| (area, comp.precision, std::ptr::from_ref(cp) as usize))
+        };
+        let (mut resolutions, mut bands) = (0u64, 0u64);
+        for (c, cp) in p.comps.iter().enumerate() {
+            if let Some(key) = empty_key(c, cp) {
+                if self.empty.contains_key(&key) {
+                    continue;
+                }
+                self.empty.insert(key, resolutions as u32);
+            }
+            let levels = u64::from(cp.style.levels);
+            resolutions += levels + 1;
+            bands += 3 * levels + 1;
+        }
         // With the lists a walk over the tile's packets keeps for each
         // resolution.
         let mut bytes = items::<TileComp>(p.comps.len() as u64)
             .saturating_add(items::<Res>(resolutions))
             .saturating_add(Walk::bytes_for(resolutions))
-            .saturating_add(items::<Band>(bands));
+            .saturating_add(items::<Band>(bands))
+            .saturating_add(empty_bytes(self.empty.capacity() as u64));
         check(bytes)?;
         self.comps.reserve_exact(p.comps.len());
         self.resolutions.reserve_exact(resolutions as usize);
@@ -402,12 +455,17 @@ impl Tile {
             let crect = component_rect(rect, dx, dy);
             let levels = cp.style.levels;
             let precision = i32::from(comp.precision);
+            let laid = self.resolutions.len() as u32;
+            let res = empty_key(c, cp).map_or(laid, |key| self.empty[&key]);
             self.comps.push(TileComp {
                 levels,
                 dx,
                 dy,
-                res: self.resolutions.len() as u32,
+                res,
             });
+            if res != laid {
+                continue;
+            }
             for r in 0..=levels {
                 let rr = rect_at_level(crect, u32::from(levels - r));
                 let (ppx, ppy) = cp.style.precinct(r.into());
@@ -525,8 +583,15 @@ impl Tile {
                 }
             }
         }
+        // Each resolution once: those a tile-component shares with an
+        // earlier one lie before the next to lay.
+        let mut next = 0;
         for c in 0..self.comps.len() {
             let tc = self.comps[c];
+            if tc.res < next {
+                continue;
+            }
+            next = tc.res + u32::from(tc.levels) + 1;
             for r in 0..=usize::from(tc.levels) {
                 let ri = tc.res as usize + r;
                 self.resolutions[ri].precincts = self.precincts.len() as u32;
@@ -577,6 +642,7 @@ impl Tile {
             + held(&self.contributions)
             + held(&self.broken)
             + self.tags.bytes()
+            + empty_bytes(self.empty.capacity() as u64)
     }
 
     /// Whether precinct `p`'s later packet headers cannot be read.

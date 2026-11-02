@@ -957,8 +957,15 @@ impl Decoder {
         let wanted = |c: usize| (usize::from(comps.start)..usize::from(comps.end)).contains(&c);
         let joins = p.mct && n >= 3 && (0..3).any(wanted);
         clear_for(&mut self.needed, n)?;
+        // A component that samples none of the tile gives none of its
+        // samples, so it is decoded only where the colour transform joins
+        // it to others.
+        let samples_none = |c: usize| {
+            let comp = cs.siz.components[c];
+            component_rect(rect, comp.dx.into(), comp.dy.into()).is_empty()
+        };
         self.needed
-            .extend((0..n).map(|c| wanted(c) || (joins && c < 3)));
+            .extend((0..n).map(|c| (joins && c < 3) || wanted(c) && !samples_none(c)));
         // The packets an extended codestream kept, or this decode's own.
         let kept = cs
             .packets_for(data)
@@ -985,7 +992,11 @@ impl Decoder {
             (None, None) => unreachable!("a tile is kept or read"),
         };
         reach.add(tile, p.layers);
-        let result = self.tile_body(cs, data, t, p, req, comps, area, joins, tile, target, w);
+        let result = if self.needed.contains(&true) {
+            self.tile_body(cs, data, t, p, req, comps, area, joins, tile, target, w)
+        } else {
+            Ok(())
+        };
         if let Some(own) = own {
             self.tile = own;
         }
@@ -1310,6 +1321,10 @@ impl Decoder {
                     }
                 }
                 for c in usize::from(comps.start).max(groups)..usize::from(comps.end) {
+                    // Not needed: it samples none of the tile.
+                    if parts.paths[c] == Path::Deep {
+                        continue;
+                    }
                     let rect = rect_of(parts, c);
                     for y in rect.y0..rect.y1 {
                         parts.pull(c, y, ctx)?;
@@ -2195,6 +2210,12 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
             if !wanted(c) && !joins {
                 continue;
             }
+            // A tile-component that samples none of the tile takes no chain
+            // where the colour transform does not join it.
+            let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
+            if tc.is_empty() && !(joins && c < 3) {
+                continue;
+            }
             let lane = match path_of(cp, comp.precision, req) {
                 Path::Rev16 | Path::Irr16 => 0,
                 Path::Rev32 => 1,
@@ -2205,7 +2226,6 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
             let Some(top) = levels.checked_sub(req.reduce) else {
                 continue;
             };
-            let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
             let rows = 1u64 << cp.style.ycb;
             let mut strip = |k: usize, r: u8, nb: u8, orient: Orient| {
                 let band = band_rect(tc, nb.into(), orient);
@@ -2273,6 +2293,9 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
                     continue;
                 }
                 let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
+                if tc.is_empty() && !(joins && c < 3) {
+                    continue;
+                }
                 let levels = cp.style.levels;
                 for r in 0..=top {
                     let orients: &[Orient] = if r == 0 {
@@ -2744,20 +2767,33 @@ impl ReachAcc {
     }
 
     pub(crate) fn add(&mut self, tile: &Tile, layers: u16) {
-        for (d, slot) in self.layers[..self.count].iter_mut().enumerate() {
-            let mut least = layers;
-            for c in 0..tile.comps.len() {
-                let levels = usize::from(tile.comps[c].levels);
-                let Some(top) = levels.checked_sub(d) else {
-                    continue;
-                };
-                for res in &tile.comp_resolutions(c)[..=top] {
-                    for p in tile.res_precincts(res) {
-                        least = least.min(p.complete);
-                    }
+        // For each discard, the least layers the precincts of the
+        // resolutions it keeps have whole: each tile-component's least up
+        // to each resolution, from its lowest.
+        let mut least = [layers; output::REACH_LEVELS];
+        for c in 0..tile.comps.len() {
+            let res = tile.comp_resolutions(c);
+            let levels = usize::from(tile.comps[c].levels);
+            // One that samples none of the tile has no precinct at all.
+            if res[levels].pw == 0 || res[levels].ph == 0 {
+                continue;
+            }
+            let mut upto = [u16::MAX; output::REACH_LEVELS];
+            let mut so_far = u16::MAX;
+            for (r, rr) in res.iter().enumerate() {
+                for p in tile.res_precincts(rr) {
+                    so_far = so_far.min(p.complete);
+                }
+                upto[r] = so_far;
+            }
+            for (d, l) in least[..self.count].iter_mut().enumerate() {
+                if let Some(top) = levels.checked_sub(d) {
+                    *l = (*l).min(upto[top]);
                 }
             }
-            *slot = (*slot).min(least);
+        }
+        for (slot, l) in self.layers[..self.count].iter_mut().zip(least) {
+            *slot = (*slot).min(l);
         }
         let whole = tile.precincts.iter().all(|p| p.complete >= layers);
         self.complete &= whole;
