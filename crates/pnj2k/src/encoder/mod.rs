@@ -1499,8 +1499,6 @@ fn skip_budget(targets: &[Target], params: &EncodeParams) -> Option<u64> {
         .filter(|&b| params.skip_passes && b >= MIN_SKIP_BUDGET)
 }
 
-/// Limits under which the encoder lays its own tiles out: none but the
-/// image's.
 /// What an encode may ask that grows with its parameters rather than its
 /// image, which bounds the encoder's memory and time by the image: so many
 /// for each of the image's samples, and so many more, that a small image
@@ -1551,6 +1549,8 @@ fn bound(what: &str, units: u64, allowance: Allowance, plan: &Plan) -> Result<()
     Ok(())
 }
 
+/// Limits under which the encoder lays its own tiles out: none but the
+/// image's.
 fn layout_limits() -> Limits {
     Limits::default()
         .max_code_blocks(u64::MAX)
