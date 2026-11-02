@@ -421,7 +421,8 @@ pub(crate) const REACH_LEVELS: usize = 33;
 
 /// How much of the codestream the data held: for each number of discarded
 /// resolution levels, the quality layers whose packets were all wholly
-/// present for the resolutions such a decode needs.
+/// present for the resolutions such a decode needs, in the tiles a decode
+/// reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reach {
     pub(crate) layers: [u16; REACH_LEVELS],
@@ -447,7 +448,9 @@ impl Reach {
         (reduce < self.count).then(|| self.layers[usize::from(reduce)])
     }
 
-    /// Whether every packet of every tile was wholly present.
+    /// Whether every packet of every tile was wholly present: of every
+    /// tile a region touches, for the decode of a region
+    /// ([`DecodeRequest::region`](crate::DecodeRequest::region)).
     pub fn is_complete(&self) -> bool {
         self.complete
     }

@@ -123,7 +123,9 @@ A prefix decodes to exactly this:
   number of discarded levels, the quality layers whose packets were all
   wholly present for the resolutions such a decode needs, and whether every
   packet of the codestream was. `Codestream::reach` gives the same without
-  decoding. A longer prefix of the same data never reaches less.
+  decoding. A longer prefix of the same data never reaches less. A decode
+  of a region reads only the tiles the region touches, so its reach, and
+  the warnings it gives of packets, cover those tiles alone.
 
 A `Warning::Truncated` is recorded wherever the data ends before the
 codestream's EOC marker.

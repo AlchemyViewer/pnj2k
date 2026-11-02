@@ -177,8 +177,8 @@ impl<'a> DecodeRequest<'a> {
     /// to the image. The output is that rectangle, the same pixels a decode
     /// of the whole image has there. Tiles the rectangle misses are not
     /// read, and of the others only the code-blocks and transform samples
-    /// its pixels depend on are decoded. [`Reach`] then covers the tiles
-    /// the rectangle touches.
+    /// its pixels depend on are decoded. [`Reach`], and the warnings of
+    /// packets, then cover the tiles the rectangle touches.
     ///
     /// The rectangle is in the samples of the first component asked for,
     /// which are the pixels wherever the components asked for are of one
