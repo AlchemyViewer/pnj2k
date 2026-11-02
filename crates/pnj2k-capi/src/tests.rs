@@ -1938,6 +1938,8 @@ fn threads_decode_as_the_callers_thread_does() {
     let s = unsafe { pnj2k_encode(enc.0, &source(&px, w, h, 3), null(), &mut buf) };
     assert_eq!(s, PNJ2K_OK, "{}", enc.error());
     let bytes = contents(&buf);
+    // SAFETY: the buffer an encode filled.
+    unsafe { pnj2k_buffer_free(&mut buf) };
     let dec = Dec::new();
     let decode = |threads: u32, reduce: u32| {
         let mut p = params();
