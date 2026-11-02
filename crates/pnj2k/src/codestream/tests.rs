@@ -366,6 +366,29 @@ fn a_jp2_file_parses_its_codestream() {
     assert_eq!(parsed.check_data(&cs), Err(Error::DataMismatch));
 }
 
+/// A header box after the codestream box that is damaged, here holding an
+/// image header box of no contents, is warned of and passed over: the
+/// codestream, which needs nothing past its box, decodes all the same.
+#[test]
+fn a_damaged_header_after_the_codestream_ends_only_the_search() {
+    let f = jp2_file(&[
+        file_type(),
+        jp2_box(b"jp2c", &tiny_codestream()),
+        header(&[jp2_box(b"ihdr", &[])]),
+    ]);
+    let parsed = Codestream::parse(&f, Mode::Lenient).unwrap();
+    assert!(
+        parsed
+            .warnings()
+            .iter()
+            .any(|w| matches!(w, Warning::InvalidBox { kind, .. } if *kind == *b"jp2h")),
+        "{:?}",
+        parsed.warnings()
+    );
+    assert!(parsed.reach(&f).unwrap().is_complete());
+    assert!(Codestream::parse(&f, Mode::Strict).is_err());
+}
+
 /// A tile-part whose length runs past the end of a whole codestream box
 /// ends with the box: its packets are not read from the boxes after it,
 /// here a free box holding the bytes of the two empty packets it lacks.

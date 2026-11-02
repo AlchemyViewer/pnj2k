@@ -474,7 +474,17 @@ fn header_after(data: &[u8], cs: &JBox, w: &mut Warnings) -> Result<(Jp2Header, 
                 kind: JP2H,
                 offset: pos,
             })?;
-            return read_header(data, b.contents, w);
+            return match read_header(data, b.contents, w) {
+                // Damaged, it is passed over as though there were none.
+                Err(Error::Invalid { .. } | Error::Truncated) => {
+                    w.push(Warning::InvalidBox {
+                        kind: JP2H,
+                        offset: pos,
+                    })?;
+                    Ok((Jp2Header::default(), Places::default()))
+                }
+                read => read,
+            };
         }
         more = !b.cut && !b.to_end;
         pos = b.contents.end;
