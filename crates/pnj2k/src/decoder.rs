@@ -2502,6 +2502,11 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         None
     };
     if let Some((format, width, height)) = fused_shape(cs, req, &comps, area, conversion.as_ref()) {
+        // Plain components, every one a channel: as many as the colour
+        // space's colours, as on every other path.
+        if let Some(c) = &conversion {
+            c.check_channels(comps.len())?;
+        }
         return Ok(Shape {
             format,
             width,

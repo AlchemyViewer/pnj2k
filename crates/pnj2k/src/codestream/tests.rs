@@ -366,6 +366,26 @@ fn a_jp2_file_parses_its_codestream() {
     assert_eq!(parsed.check_data(&cs), Err(Error::DataMismatch));
 }
 
+/// Converting to sRGB needs a channel for each of the colour space's
+/// colours: a file of one 8-bit component whose colour specification says
+/// sRGB is refused as one of a deeper component is, its pixels not taken
+/// for grey.
+#[test]
+fn srgb_needs_a_channel_for_each_colour() {
+    let srgb = [1, 0, 0, 0, 0, 0, 16];
+    let f = jp2_file(&[
+        file_type(),
+        header(&[jp2_box(b"ihdr", &IHDR), jp2_box(b"colr", &srgb)]),
+        jp2_box(b"jp2c", &tiny_codestream()),
+    ]);
+    let cs = Codestream::parse(&f, Mode::Lenient).unwrap();
+    let req = crate::DecodeRequest::new().srgb(true);
+    assert!(matches!(
+        crate::Decoder::new().decode(&cs, &f, &req),
+        Err(Error::Invalid { .. })
+    ));
+}
+
 /// A header box after the codestream box that is damaged, here holding an
 /// image header box of no contents, is warned of and passed over: the
 /// codestream, which needs nothing past its box, decodes all the same.
