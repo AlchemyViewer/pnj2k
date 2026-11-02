@@ -510,6 +510,9 @@ struct Parser<'a> {
     sots: Vec<Option<u32>>,
     /// Whether the header being read has held a POC marker segment.
     poc_seen: bool,
+    /// The indices the header being read has given its TLM, PLT, PPM and
+    /// PPT marker segments (Ztlm, Zplt, Zppm, Zppt), a bit for each.
+    indices: [[u64; 4]; 4],
     /// The tile whose tile-part with TPsot 0 should come next where the
     /// tile-parts keep Profile 0's order, and whether one with a later
     /// TPsot has come.
@@ -543,6 +546,7 @@ impl<'a> Parser<'a> {
             ppm: Vec::new(),
             sots: Vec::new(),
             poc_seen: false,
+            indices: [[0; 4]; 4],
             next_first: 0,
             later_seen: false,
             parts_in_order: true,
@@ -859,11 +863,36 @@ impl<'a> Parser<'a> {
                     what: "PPM length",
                     offset: pos,
                 })?;
+                self.index(code, z, pos)?;
                 self.ppm.push((z, pos + 5..pos + 4 + body.len()));
+            }
+            TLM => {
+                if let Some(&z) = body.first() {
+                    self.index(code, z, pos)?;
+                }
             }
             COM => self.comment(body),
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Notes index `z` of the TLM, PLT, PPM or PPT marker segment at `pos`,
+    /// warning where the header has given it to one already: no more than
+    /// 256 can be numbered apart (T.800 A.7).
+    fn index(&mut self, code: u16, z: u8, pos: usize) -> Result<(), Error> {
+        let kind = match code {
+            TLM => 0,
+            PLT => 1,
+            PPM => 2,
+            _ => 3,
+        };
+        let (word, bit) = (usize::from(z / 64), 1u64 << (z % 64));
+        let seen = &mut self.indices[kind][word];
+        if *seen & bit != 0 {
+            return self.w.push(Warning::DuplicateSegment { code, offset: pos });
+        }
+        *seen |= bit;
         Ok(())
     }
 
@@ -956,6 +985,7 @@ impl<'a> Parser<'a> {
         let end = self.end;
         self.sots.push(None);
         self.poc_seen = false;
+        self.indices = [[0; 4]; 4];
         if sot + 12 > end {
             self.w.push(Warning::Truncated)?;
             return Ok(end);
@@ -1172,7 +1202,13 @@ impl<'a> Parser<'a> {
                     what: "PPT length",
                     offset: pos,
                 })?;
+                self.index(code, z, pos)?;
                 tile.ppt.push((z, pos + 5..pos + 4 + body.len()));
+            }
+            PLT => {
+                if let Some(&z) = body.first() {
+                    self.index(code, z, pos)?;
+                }
             }
             COM => self.comment(body),
             _ => {}

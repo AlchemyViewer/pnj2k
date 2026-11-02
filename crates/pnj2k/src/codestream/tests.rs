@@ -984,6 +984,40 @@ fn a_second_cod_or_qcd_in_a_header_is_reported() {
     }
 }
 
+/// TLM, PLT, PPM and PPT number their segments in a header apart: an index
+/// given twice in one header is reported, and once in each of two is not.
+#[test]
+fn an_index_given_twice_in_a_header_is_reported() {
+    for code in [markers::TLM, PPM] {
+        let mut b = main_header(1);
+        seg(&mut b, code, &[3, 0, 0, 0, 0]);
+        let at = b.len();
+        // The first PPM holds the one tile-part's Nppm.
+        seg(&mut b, code, &[3]);
+        let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+        assert_eq!(
+            lenient(&b).warnings(),
+            [Warning::DuplicateSegment { code, offset: at }],
+            "{code:04X}"
+        );
+        assert!(Codestream::parse(&b, Mode::Strict).is_err());
+    }
+    for code in [PLT, PPT] {
+        let mut header = Vec::new();
+        seg(&mut header, code, &[3, 0]);
+        let first = tile_part(0, &header, &[0], None);
+        let at = main_header(1).len() + first.len() + 12 + header.len();
+        seg(&mut header, code, &[3, 0]);
+        let second = part_index(tile_part(0, &header, &[0], None), 1);
+        let b = eoc([main_header(1), first, second].concat());
+        assert_eq!(
+            lenient(&b).warnings(),
+            [Warning::DuplicateSegment { code, offset: at }],
+            "{code:04X}"
+        );
+    }
+}
+
 #[test]
 fn tile_parts_out_of_order_are_reported() {
     let part = |index: u8| part_index(tile_part(0, &[], &[0], None), index);

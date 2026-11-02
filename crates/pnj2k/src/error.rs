@@ -181,7 +181,11 @@ pub enum Warning {
         offset: usize,
     },
     /// A header holds a second COD or QCD marker segment, which T.800
-    /// allows once in each header. The later one is used.
+    /// allows once in each header. The later one is used. Or it holds a
+    /// second TLM, PLT, PPM or PPT marker segment of one index (Ztlm,
+    /// Zplt, Zppm or Zppt), which numbers each apart from the header's
+    /// others of its kind, so that no more than 256 can be (T.800 A.7):
+    /// those of one index are read in the order the header holds them.
     DuplicateSegment {
         /// The marker code.
         code: u16,
