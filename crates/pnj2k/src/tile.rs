@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use crate::codestream::{Codestream, CodingStyle, CompList, Poc, Progression, Quant, Rect, Siz};
-use crate::tier2::TagTrees;
+use crate::tier2::{TagTrees, Walk};
 use crate::{Error, Limits, limits};
 
 /// A tile's coding parameters, each from the marker segment that takes
@@ -383,8 +383,11 @@ impl Tile {
         let levels = || p.comps.iter().map(|c| u64::from(c.style.levels));
         let resolutions: u64 = levels().map(|l| l + 1).sum();
         let bands: u64 = levels().map(|l| 3 * l + 1).sum();
+        // With the lists a walk over the tile's packets keeps for each
+        // resolution.
         let mut bytes = items::<TileComp>(p.comps.len() as u64)
             .saturating_add(items::<Res>(resolutions))
+            .saturating_add(Walk::bytes_for(resolutions))
             .saturating_add(items::<Band>(bands));
         check(bytes)?;
         self.comps.reserve_exact(p.comps.len());

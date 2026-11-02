@@ -100,10 +100,43 @@ pub(crate) struct Walk {
     /// one of its precincts' walks has reached: `u16::MAX` for one with no
     /// precincts.
     low: Vec<u16>,
+    /// Every resolution with precincts: its component, its level and its
+    /// index in [`Tile::resolutions`], by component and then level.
+    live: Vec<(u16, u8, u32)>,
+    /// Those a volume walks, by level and then component.
+    pairs: Vec<(u8, u16, u32)>,
     cursors: Vec<Cursor>,
     /// The cursors by where their next precinct starts: row, column, the
     /// order's tie between components and resolutions, and the cursor.
     heap: BinaryHeap<Reverse<(u64, u64, u32, u32)>>,
+}
+
+impl Walk {
+    /// The bytes a walk over a tile of `resolutions` resolutions keeps:
+    /// for each, a layer count and a place in either list.
+    pub(crate) fn bytes_for(resolutions: u64) -> u64 {
+        let each = size_of::<u16>() + size_of::<(u16, u8, u32)>() + size_of::<(u8, u16, u32)>();
+        resolutions.saturating_mul(each as u64)
+    }
+
+    /// Readies [`pairs`](Self::pairs) for a volume of components `comps`,
+    /// levels `res` and `layers` layers: the resolutions among them with
+    /// precincts whose walks have not all reached its layers, so that a
+    /// volume takes no step for a resolution with no packet to give.
+    fn select(&mut self, comps: Range<u16>, res: Range<u8>, layers: u16) {
+        self.pairs.clear();
+        self.pairs.reserve_exact(self.live.len());
+        let from = self.live.partition_point(|&(c, _, _)| c < comps.start);
+        for &(c, r, ri) in &self.live[from..] {
+            if c >= comps.end {
+                break;
+            }
+            if res.contains(&r) && self.low[ri as usize] < layers {
+                self.pairs.push((r, c, ri));
+            }
+        }
+        self.pairs.sort_unstable();
+    }
 }
 
 /// Walks a tile's packets in order, each once: a packet the tile's
@@ -142,10 +175,9 @@ impl<'s> Order<'s> {
         }
     }
 
-    /// Progression volume `i`: the tile's one where it has no POC.
-    fn volume(&self, t: &Tile, i: usize) -> Option<Volume> {
-        let max_res = t.comps.iter().map(|c| c.levels + 1).max().unwrap_or(0);
-        let n = t.comps.len() as u16;
+    /// Progression volume `i` of a tile of `n` components and at most
+    /// `max_res` resolutions: the tile's one where it has no POC.
+    fn volume(&self, i: usize, n: u16, max_res: u8) -> Option<Volume> {
         if self.pocs.is_empty() {
             return (i == 0).then_some(Volume {
                 layers: self.layers,
@@ -169,12 +201,26 @@ impl<'s> Order<'s> {
         mut f: impl FnMut(&mut Tile, Packet) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         self.walk.low.clear();
+        self.walk.low.reserve_exact(t.resolutions.len());
         for r in &t.resolutions {
             let least = t.res_precincts(r).iter().map(|p| p.visited).min();
             self.walk.low.push(least.unwrap_or(u16::MAX));
         }
+        self.walk.live.clear();
+        self.walk.live.reserve_exact(t.resolutions.len());
+        for (c, tc) in t.comps.iter().enumerate() {
+            for r in 0..=tc.levels {
+                let ri = tc.res + u32::from(r);
+                let rr = t.resolutions[ri as usize];
+                if rr.pw > 0 && rr.ph > 0 {
+                    self.walk.live.push((c as u16, r, ri));
+                }
+            }
+        }
+        let max_res = t.comps.iter().map(|c| c.levels + 1).max().unwrap_or(0);
+        let n = t.comps.len() as u16;
         let mut i = 0;
-        while let Some(v) = self.volume(t, i) {
+        while let Some(v) = self.volume(i, n, max_res) {
             i += 1;
             if v.res.0 >= v.res.1 || v.comps.0 >= v.comps.1 || v.layers == 0 {
                 continue;
@@ -217,39 +263,35 @@ impl<'s> Order<'s> {
         res: Range<u8>,
         f: &mut impl FnMut(&mut Tile, Packet) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        let res_index = |t: &Tile, c: u16, r: u8| {
-            let tc = t.comps.get(usize::from(c))?;
-            (r <= tc.levels).then(|| tc.res as usize + usize::from(r))
-        };
+        self.walk.select(v.comps.0..v.comps.1, res, v.layers);
+        let Walk { low, pairs, .. } = &mut *self.walk;
         let mut l = 0;
-        while l < v.layers {
+        while l < v.layers && !pairs.is_empty() {
             let mut next = u16::MAX;
-            for r in res.clone() {
-                for c in v.comps.0..v.comps.1 {
-                    let Some(ri) = res_index(t, c, r) else {
-                        continue;
-                    };
-                    #[cfg(test)]
-                    STEPS.with(|s| s.set(s.get() + 1));
-                    let low = &mut self.walk.low[ri];
-                    if *low <= l {
-                        let rr = t.resolutions[ri];
-                        let mut least = u16::MAX;
-                        for index in rr.precincts..rr.precincts + rr.pw * rr.ph {
-                            let p = Packet {
-                                layer: l,
-                                res: r,
-                                comp: c,
-                                index,
-                            };
-                            emit(t, p, f)?;
-                            least = least.min(t.precincts[index as usize].visited);
-                        }
-                        *low = least;
+            for &(r, c, ri) in pairs.iter() {
+                #[cfg(test)]
+                STEPS.with(|s| s.set(s.get() + 1));
+                let low = &mut low[ri as usize];
+                if *low <= l {
+                    let rr = t.resolutions[ri as usize];
+                    let mut least = u16::MAX;
+                    for index in rr.precincts..rr.precincts + rr.pw * rr.ph {
+                        let p = Packet {
+                            layer: l,
+                            res: r,
+                            comp: c,
+                            index,
+                        };
+                        emit(t, p, f)?;
+                        least = least.min(t.precincts[index as usize].visited);
                     }
-                    next = next.min(*low);
+                    *low = least;
                 }
+                next = next.min(*low);
             }
+            // A resolution whose precincts have all reached the volume's
+            // layers takes no more steps.
+            pairs.retain(|&(_, _, ri)| low[ri as usize] < v.layers);
             l = (l + 1).max(next);
         }
         ControlFlow::Continue(())
@@ -269,40 +311,36 @@ impl<'s> Order<'s> {
         tie: impl Fn(u16, u8) -> u32,
         f: &mut impl FnMut(&mut Tile, Packet) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        let Walk { low, cursors, heap } = &mut *self.walk;
+        self.walk.select(comps, res, v.layers);
+        let Walk {
+            low,
+            pairs,
+            cursors,
+            heap,
+            ..
+        } = &mut *self.walk;
         cursors.clear();
         heap.clear();
         let (tx0, ty0) = (u64::from(self.tile.x0), u64::from(self.tile.y0));
-        for c in comps {
-            let Some(&tc) = t.comps.get(usize::from(c)) else {
-                continue;
+        for &(r, c, ri) in pairs.iter() {
+            let tc = t.comps[usize::from(c)];
+            let rr = t.resolutions[ri as usize];
+            let level = u32::from(tc.levels - r);
+            let cursor = Cursor {
+                comp: c,
+                res: r,
+                ri,
+                first: rr.precincts,
+                pw: rr.pw,
+                ph: rr.ph,
+                px: 0,
+                py: 0,
+                x: Axis::new(tx0, tc.dx.into(), level, rr.rect.x0, rr.ppx),
+                y: Axis::new(ty0, tc.dy.into(), level, rr.rect.y0, rr.ppy),
             };
-            for r in res.clone().filter(|&r| r <= tc.levels) {
-                let ri = tc.res + u32::from(r);
-                let rr = t.resolutions[ri as usize];
-                // An empty resolution has no precincts to start, and one
-                // whose precincts have all reached the volume's layers has
-                // no packet to give.
-                if rr.pw == 0 || rr.ph == 0 || low[ri as usize] >= v.layers {
-                    continue;
-                }
-                let level = u32::from(tc.levels - r);
-                let cursor = Cursor {
-                    comp: c,
-                    res: r,
-                    ri,
-                    first: rr.precincts,
-                    pw: rr.pw,
-                    ph: rr.ph,
-                    px: 0,
-                    py: 0,
-                    x: Axis::new(tx0, tc.dx.into(), level, rr.rect.x0, rr.ppx),
-                    y: Axis::new(ty0, tc.dy.into(), level, rr.rect.y0, rr.ppy),
-                };
-                let key = (cursor.y.start(0), cursor.x.start(0), tie(c, r));
-                heap.push(Reverse((key.0, key.1, key.2, cursors.len() as u32)));
-                cursors.push(cursor);
-            }
+            let key = (cursor.y.start(0), cursor.x.start(0), tie(c, r));
+            heap.push(Reverse((key.0, key.1, key.2, cursors.len() as u32)));
+            cursors.push(cursor);
         }
         while let Some(Reverse((_, _, tie, k))) = heap.pop() {
             #[cfg(test)]
@@ -468,6 +506,43 @@ mod tests {
         }
     }
 
+    /// Nor do they take one where other resolutions still have packets: a
+    /// layer costs a step for each resolution with packets in it alone.
+    #[test]
+    fn layer_walks_step_only_through_resolutions_with_precincts() {
+        let empty = (3, 3, 2, vec![(0, 0), (1, 1), (1, 1)]);
+        let mut comps = vec![(1, 1, 0, vec![(15, 15)])];
+        comps.extend(std::iter::repeat_n(empty, 4096));
+        for order in [Progression::Lrcp, Progression::Rlcp] {
+            let g = Geometry {
+                rect: Rect {
+                    x0: 1,
+                    y0: 1,
+                    x1: 2,
+                    y1: 2,
+                },
+                comps: comps.clone(),
+                layers: 1000,
+                order,
+                pocs: vec![],
+            };
+            let mut t = tile_of(&g);
+            assert_eq!(t.precincts.len(), 1);
+            let mut walk = Walk::default();
+            STEPS.with(|s| s.set(0));
+            let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, usize::MAX, &mut walk);
+            let mut packets = 0;
+            let walked = order.visit(&mut t, |_, _| {
+                packets += 1;
+                ControlFlow::Continue(())
+            });
+            assert!(walked.is_continue());
+            assert_eq!(packets, 1000);
+            let steps = STEPS.with(std::cell::Cell::get);
+            assert!(steps <= 1000, "{steps} steps");
+        }
+    }
+
     /// A component's subsampling, levels, and precinct exponents per
     /// resolution.
     type Comp = (u32, u32, u8, Vec<(u8, u8)>);
@@ -613,8 +688,9 @@ mod tests {
             walk: &mut Walk::default(),
         };
         let rect = g.rect;
+        let max_res = t.comps.iter().map(|c| c.levels + 1).max().unwrap_or(0);
         let mut i = 0;
-        while let Some(v) = order.volume(t, i) {
+        while let Some(v) = order.volume(i, t.comps.len() as u16, max_res) {
             i += 1;
             if v.res.0 >= v.res.1 || v.comps.0 >= v.comps.1 || v.layers == 0 {
                 continue;
