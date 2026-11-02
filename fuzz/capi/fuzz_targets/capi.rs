@@ -3,8 +3,17 @@
 //! drawn from the input, and every pointer reaching exactly the bytes it
 //! claims and no further, so that AddressSanitizer reports a read or write
 //! past them on either side of the boundary. Memory the library hands the
-//! caller comes from the caller's allocator, which may refuse, and must all
-//! be given back by the run's end.
+//! caller comes from the caller's allocator, which may refuse, or raise
+//! the decode's cancellation token, and must all be given back by the
+//! run's end.
+//!
+//! Every call returns a status the library names, never `PNJ2K_INTERNAL`,
+//! a panic it caught; a decoder's or encoder's message is set exactly
+//! where a call on it failed. A call fails where a struct it is given
+//! claims a size that is not whole words, as no header's is. A call that
+//! fills a struct zeroes its bytes past the fields this library knows
+//! where it succeeds, and leaves an image or buffer as it was, and its
+//! out pointer NULL, where it fails.
 //!
 //! The input's first byte, doubled, is how many bytes after it choose the
 //! calls; with none, every choice takes its first value, which decodes the
@@ -23,7 +32,7 @@ use std::mem::{size_of, zeroed};
 use std::ops::RangeInclusive;
 use std::ptr::{self, null, null_mut};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
 
 use libfuzzer_sys::arbitrary::Unstructured;
 use libfuzzer_sys::arbitrary::unstructured::Int;
@@ -122,6 +131,11 @@ impl Block {
         self.ptr.cast()
     }
 
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the block holds `len` initialised bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
     fn layout(len: usize) -> Layout {
         Layout::from_size_align(len.max(1), 16).unwrap()
     }
@@ -136,16 +150,18 @@ impl Drop for Block {
 
 /// The size a caller says its `T` is: this header's most often, otherwise
 /// an older header's, smaller, which the library may refuse, or a newer
-/// one's, larger, with its tail zero or not. Always whole words, as C
-/// lays a struct of words out, and never less than `struct_size` itself.
+/// one's, larger, with its tail zero or not. Whole words, as C lays a
+/// struct of words out, but for one now and then that ends inside a field,
+/// which the library must refuse; never less than `struct_size` itself.
 fn claimed<T>(p: &mut Pick) -> (usize, bool) {
     let size = size_of::<T>();
     let words = 8 * p.int(1usize..=4);
-    match p.int(0u8..=15) {
+    match p.int(0u8..=16) {
         0..=11 => (size, false),
         12 => (size.saturating_sub(words).max(8), false),
         13 => (size + words, false),
         14 => (size + words, true),
+        15 => (size + p.int(1usize..=7) - 8 * usize::from(p.bool()), false),
         _ => (8, false),
     }
 }
@@ -161,8 +177,8 @@ fn versioned_array<T>(p: &mut Pick, values: &[T]) -> Block {
     let (len, noisy) = claimed::<T>(p);
     let block = Block::new(len * values.len().max(1));
     for (i, value) in values.iter().enumerate() {
-        // SAFETY: element `i` lies inside the block at `i * len`, which is
-        // a whole number of words, and both hold `len.min(size)` bytes.
+        // SAFETY: element `i` lies inside the block at `i * len`, and both
+        // hold `len.min(size)` bytes; `len` need not be whole words.
         unsafe {
             let at = block.ptr.add(i * len);
             ptr::copy_nonoverlapping(
@@ -170,7 +186,7 @@ fn versioned_array<T>(p: &mut Pick, values: &[T]) -> Block {
                 at,
                 len.min(size_of::<T>()),
             );
-            at.cast::<usize>().write(len);
+            at.cast::<usize>().write_unaligned(len);
             if noisy {
                 for j in size_of::<T>()..len {
                     at.add(j).write(p.int(0..=u8::MAX));
@@ -181,11 +197,104 @@ fn versioned_array<T>(p: &mut Pick, values: &[T]) -> Block {
     block
 }
 
-/// An empty `T` for the library to fill, at a size the caller claims.
+/// A `T` the library only fills, at a size the caller claims, holding
+/// what the caller left in it before, which the library must overwrite.
 fn out<T>(p: &mut Pick) -> Block {
+    let block = cleared::<T>(p);
+    // SAFETY: the block holds at least 8 bytes, `struct_size` among them.
+    unsafe { ptr::write_bytes(block.ptr.add(8), 0xa5, block.len - 8) };
+    block
+}
+
+/// A zeroed `T` for the library to read and then fill, at a size the
+/// caller claims, as the header asks of an image or a buffer.
+fn cleared<T>(p: &mut Pick) -> Block {
     // SAFETY: the API's structs hold integers, raw pointers and nullable
     // function pointers alone, for which zero is a value.
     versioned(p, &unsafe { zeroed::<T>() })
+}
+
+/// `s`, which must be a status the library names, and not a panic it
+/// caught.
+fn named(s: pnj2k_status) -> pnj2k_status {
+    assert_ne!(
+        s, PNJ2K_INTERNAL,
+        "a panic, or an error the C API does not name"
+    );
+    // SAFETY: the library's strings are NUL-terminated and static.
+    let message = unsafe { CStr::from_ptr(pnj2k_status_message(s)) };
+    assert_ne!(message.to_bytes(), b"unknown status", "status {s}");
+    s
+}
+
+/// `s`, of a parse, extend, reach, image info or decode on `dec`, whose
+/// message must be the failure's, or empty after a success.
+fn said(dec: *const pnj2k_decoder, s: pnj2k_status) -> pnj2k_status {
+    // SAFETY: a live decoder; its message lives until its next call.
+    let message = unsafe { CStr::from_ptr(pnj2k_decoder_last_error(dec)) };
+    assert_eq!(
+        message.is_empty(),
+        named(s) == PNJ2K_OK,
+        "{message:?} after status {s}"
+    );
+    s
+}
+
+/// As `said`, of an encode or resize on `enc`.
+fn encoded(enc: *const pnj2k_encoder, s: pnj2k_status) -> pnj2k_status {
+    // SAFETY: as in `said`.
+    let message = unsafe { CStr::from_ptr(pnj2k_encoder_last_error(enc)) };
+    assert_eq!(
+        message.is_empty(),
+        named(s) == PNJ2K_OK,
+        "{message:?} after status {s}"
+    );
+    s
+}
+
+/// `s`, of a call given each of `structs` alone, not in an array: a
+/// failure where one claims a size that is not whole words.
+fn refused(s: pnj2k_status, structs: &[&Block]) -> pnj2k_status {
+    if let Some(b) = structs.iter().find(|b| b.len % 8 != 0) {
+        assert_ne!(s, PNJ2K_OK, "a struct of {} bytes was taken", b.len);
+    }
+    s
+}
+
+/// Checks that a call that filled `block` as a `T` zeroed its bytes past
+/// the `T` this library knows.
+fn zero_past<T>(block: &Block) {
+    let past = block.bytes().get(size_of::<T>()..).unwrap_or_default();
+    assert!(
+        past.iter().all(|&b| b == 0),
+        "{} bytes past the fields not zeroed",
+        std::any::type_name::<T>()
+    );
+}
+
+/// `s`, of a call given `block`, an `out` struct, to fill as a `T` alone.
+fn wrote<T>(s: pnj2k_status, block: &Block) -> pnj2k_status {
+    if refused(named(s), &[block]) == PNJ2K_OK {
+        zero_past::<T>(block);
+    }
+    s
+}
+
+/// `s`, of a call that fills `block` as a `T`, which held `before`: where
+/// it succeeded, the bytes past the `T` this library knows are zero; where
+/// it failed, the struct is as it was.
+fn filled<T>(s: pnj2k_status, block: &Block, before: &[u8]) -> pnj2k_status {
+    if s == PNJ2K_OK {
+        zero_past::<T>(block);
+    } else {
+        assert_eq!(
+            block.bytes(),
+            before,
+            "a failed call changed its {}",
+            std::any::type_name::<T>()
+        );
+    }
+    s
 }
 
 /// What the library wrote into `block`, as far as the block reaches.
@@ -218,7 +327,23 @@ static LEFT: AtomicIsize = AtomicIsize::new(-1);
 /// alignment, by address.
 static LIVE: Mutex<Option<HashMap<usize, (usize, usize)>>> = Mutex::new(None);
 
+/// Allocations the caller's allocator makes before it raises `TOKEN`, less
+/// one; negative never raises.
+static RAISE_IN: AtomicIsize = AtomicIsize::new(-1);
+
+/// The cancellation token of the decode under way, taken, and so NULL,
+/// once the allocator raises it.
+static TOKEN: AtomicPtr<pnj2k_cancel> = AtomicPtr::new(null_mut());
+
 unsafe extern "C" fn allocate(_: *mut c_void, size: usize, align: usize) -> *mut c_void {
+    if RAISE_IN.fetch_sub(1, Ordering::Relaxed) == 0 {
+        let token = TOKEN.swap(null_mut(), Ordering::Relaxed);
+        if !token.is_null() {
+            // SAFETY: a token from `pnj2k_cancel_new`, freed only after the
+            // decode it was given to, and after it is taken back from here.
+            unsafe { pnj2k_cancel_raise(token) };
+        }
+    }
     if LEFT.fetch_sub(1, Ordering::Relaxed) == 0 {
         return null_mut();
     }
@@ -273,6 +398,14 @@ fn allocator(p: &mut Pick) -> Option<Block> {
 
 fn ptr_of<T>(block: &Option<Block>) -> *const T {
     block.as_ref().map_or(null(), |b| b.at())
+}
+
+/// Checks that a decoder or an encoder, `made`, was refused where its
+/// allocator claims a size that is not whole words.
+fn made_with(made: bool, alloc: &Option<Block>) {
+    if let Some(a) = alloc.as_ref().filter(|a| a.len % 8 != 0) {
+        assert!(!made, "an allocator of {} bytes was taken", a.len);
+    }
 }
 
 /// Parse limits that hold a decode to the fuzzer's time and memory, smaller
@@ -371,39 +504,72 @@ fn decode(p: &mut Pick, data: &[u8]) {
     let alloc = allocator(p);
     // SAFETY: NULL or an allocator struct of the size it claims.
     let dec = unsafe { pnj2k_decoder_new(ptr_of(&alloc)) };
+    made_with(!dec.is_null(), &alloc);
     if dec.is_null() {
         return;
     }
+    // The decode's cancellation token, chosen here, where the choice's
+    // place in the input does not move with the image's components.
+    let cancel = (p.int(0u8..=7) == 7).then(pnj2k_cancel_new);
+    let mut raised = false;
+    if let Some(token) = cancel {
+        if p.bool() {
+            raised = true;
+            // SAFETY: the token made above.
+            unsafe { pnj2k_cancel_raise(token) };
+        }
+        // Or the caller's allocator raises it during the decode.
+        TOKEN.store(token, Ordering::Relaxed);
+        RAISE_IN.store(p.int(0..=8) - 1, Ordering::Relaxed);
+    }
+    let token = cancel.unwrap_or(null_mut());
     let parse_value = parse_params(p);
     let parse = versioned(p, &parse_value);
     let cut = match p.int(0u8..=3) {
         0..=2 => data.len(),
         _ => data.len() * usize::from(p.int(0u8..=254)) / 255,
     };
-    let mut cs = null_mut();
+    // Not NULL, so that a failed parse is seen to clear it.
+    let mut cs = ptr::NonNull::dangling().as_ptr();
     // SAFETY: valid decoder, data, params and out pointer.
     let parsed = unsafe { pnj2k_codestream_parse(dec, data.as_ptr(), cut, parse.at(), &mut cs) };
-    if parsed == PNJ2K_OK {
+    if refused(said(dec, parsed), &[&parse]) == PNJ2K_OK {
         describe(p, dec, cs, &data[..cut]);
         let mut held = cut;
         if p.bool() {
             // SAFETY: valid decoder and codestream; `data` opens with the
             // bytes it was parsed from.
-            if unsafe { pnj2k_codestream_extend(dec, cs, data.as_ptr(), data.len()) } == PNJ2K_OK {
+            let s = unsafe { pnj2k_codestream_extend(dec, cs, data.as_ptr(), data.len()) };
+            if said(dec, s) == PNJ2K_OK {
                 held = data.len();
             }
         }
-        decode_parsed(p, dec, cs, &data[..held], &parse);
+        decode_parsed(p, dec, cs, &data[..held], &parse, token);
         // SAFETY: the codestream the parse made, freed once.
         unsafe { pnj2k_codestream_free(cs) };
     } else {
         assert!(cs.is_null());
-        let params_value = decode_params(p, parse.at(), null());
+        let params_value = decode_params(p, parse.at(), token);
         let params = versioned(p, &params_value);
         let (img, _pixels) = image(p, None);
+        let before = img.bytes().to_vec();
         // SAFETY: valid decoder, data, params and image.
-        if unsafe { pnj2k_decode(dec, data.as_ptr(), cut, params.at(), img.at()) } == PNJ2K_OK {
+        let s = unsafe { pnj2k_decode(dec, data.as_ptr(), cut, params.at(), img.at()) };
+        let s = filled::<pnj2k_image>(refused(said(dec, s), &[&params, &img]), &img, &before);
+        if s == PNJ2K_OK {
             free_image(&img);
+        }
+    }
+    if let Some(token) = cancel {
+        // Taken back from the allocator, NULL where it raised the token.
+        raised |= TOKEN.swap(null_mut(), Ordering::Relaxed).is_null();
+        RAISE_IN.store(-1, Ordering::Relaxed);
+        // SAFETY: the token made above, freed once, after the decodes.
+        unsafe {
+            assert_eq!(pnj2k_cancel_is_raised(token), raised);
+            pnj2k_cancel_reset(token);
+            assert!(!pnj2k_cancel_is_raised(token));
+            pnj2k_cancel_free(token);
         }
     }
     // SAFETY: valid decoder.
@@ -417,24 +583,24 @@ fn decode(p: &mut Pick, data: &[u8]) {
 fn describe(p: &mut Pick, dec: *mut pnj2k_decoder, cs: *mut pnj2k_codestream, data: &[u8]) {
     let info = out::<pnj2k_info>(p);
     // SAFETY: valid codestream and out struct, as in every call below.
-    let components = unsafe {
-        if pnj2k_codestream_info(cs, info.at()) == PNJ2K_OK {
-            read_back::<pnj2k_info>(&info).components as usize
-        } else {
-            0
-        }
+    let s = unsafe { pnj2k_codestream_info(cs, info.at()) };
+    let components = if wrote::<pnj2k_info>(s, &info) == PNJ2K_OK {
+        read_back::<pnj2k_info>(&info).components as usize
+    } else {
+        0
     };
     for i in 0..=components.min(16) {
         let c = out::<pnj2k_component>(p);
         // SAFETY: as above.
-        unsafe { pnj2k_codestream_component(cs, i, c.at()) };
+        wrote::<pnj2k_component>(unsafe { pnj2k_codestream_component(cs, i, c.at()) }, &c);
     }
     // SAFETY: as above.
     let comments = unsafe { pnj2k_codestream_comment_count(cs) };
     for i in 0..=comments.min(16) {
         let c = out::<pnj2k_comment>(p);
         // SAFETY: as above.
-        if unsafe { pnj2k_codestream_comment(cs, i, c.at()) } == PNJ2K_OK {
+        let s = unsafe { pnj2k_codestream_comment(cs, i, c.at()) };
+        if wrote::<pnj2k_comment>(s, &c) == PNJ2K_OK {
             let comment = read_back::<pnj2k_comment>(&c);
             if comment.len > 0 && c.len >= size_of::<pnj2k_comment>() {
                 // SAFETY: the comment's bytes live as long as the codestream.
@@ -445,7 +611,8 @@ fn describe(p: &mut Pick, dec: *mut pnj2k_decoder, cs: *mut pnj2k_codestream, da
     }
     let reach = out::<pnj2k_reach>(p);
     // SAFETY: valid decoder, codestream, data and out struct.
-    unsafe { pnj2k_codestream_reach(dec, cs, data.as_ptr(), data.len(), reach.at()) };
+    let s = unsafe { pnj2k_codestream_reach(dec, cs, data.as_ptr(), data.len(), reach.at()) };
+    wrote::<pnj2k_reach>(said(dec, s), &reach);
 }
 
 fn decode_parsed(
@@ -454,24 +621,21 @@ fn decode_parsed(
     cs: *mut pnj2k_codestream,
     data: &[u8],
     parse: &Block,
+    cancel: *mut pnj2k_cancel,
 ) {
-    let cancel = (p.int(0u8..=7) == 7).then(|| pnj2k_cancel_new());
-    if let Some(token) = cancel {
-        if p.bool() {
-            // SAFETY: the token made above.
-            unsafe { pnj2k_cancel_raise(token) };
-        }
-    }
-    let params_value = decode_params(p, parse.at(), cancel.unwrap_or(null_mut()));
+    let params_value = decode_params(p, parse.at(), cancel);
     let params = versioned(p, &params_value);
-    let info_out = out::<pnj2k_image>(p);
+    let info_out = cleared::<pnj2k_image>(p);
+    let before = info_out.bytes().to_vec();
     // SAFETY: valid decoder, codestream, params and out struct.
-    let info = (unsafe { pnj2k_codestream_image_info(dec, cs, params.at(), info_out.at()) }
-        == PNJ2K_OK)
+    let s = unsafe { pnj2k_codestream_image_info(dec, cs, params.at(), info_out.at()) };
+    let s = refused(said(dec, s), &[&params, &info_out]);
+    let info = (filled::<pnj2k_image>(s, &info_out, &before) == PNJ2K_OK)
         .then(|| read_back::<pnj2k_image>(&info_out));
     match p.int(0u8..=3) {
         0 | 1 => {
             let (img, _pixels) = image(p, info.as_ref());
+            let before = img.bytes().to_vec();
             // SAFETY: valid decoder, codestream, data, params and image.
             let s = unsafe {
                 if p.int(0u8..=1) == 0 {
@@ -487,12 +651,14 @@ fn decode_parsed(
                     pnj2k_decode(dec, data.as_ptr(), data.len(), params.at(), img.at())
                 }
             };
-            if s == PNJ2K_OK {
+            let s = refused(said(dec, s), &[&params, &img]);
+            if filled::<pnj2k_image>(s, &img, &before) == PNJ2K_OK {
                 free_image(&img);
             }
         }
         _ => {
-            let mut planes = null_mut();
+            // Not NULL, so that a failed decode is seen to clear it.
+            let mut planes = ptr::NonNull::dangling().as_ptr();
             // SAFETY: valid decoder, codestream, data, params and out pointer.
             let s = unsafe {
                 if p.bool() {
@@ -508,13 +674,13 @@ fn decode_parsed(
                     pnj2k_decode_planes(dec, data.as_ptr(), data.len(), params.at(), &mut planes)
                 }
             };
-            if s == PNJ2K_OK {
+            if refused(said(dec, s), &[&params]) == PNJ2K_OK {
                 // SAFETY: the planes the decode made, freed once.
                 unsafe {
                     let count = pnj2k_planes_count(planes);
                     for i in 0..=count {
                         let plane = out::<pnj2k_plane>(p);
-                        pnj2k_planes_get(planes, i, plane.at());
+                        wrote::<pnj2k_plane>(pnj2k_planes_get(planes, i, plane.at()), &plane);
                     }
                     pnj2k_planes_free(planes);
                 }
@@ -523,17 +689,9 @@ fn decode_parsed(
             }
         }
     }
-    if let Some(token) = cancel {
-        // SAFETY: the token made above, freed once, after the decode.
-        unsafe {
-            pnj2k_cancel_is_raised(token);
-            pnj2k_cancel_reset(token);
-            pnj2k_cancel_free(token);
-        }
-    }
     let reach = out::<pnj2k_reach>(p);
     // SAFETY: valid decoder and out struct.
-    unsafe { pnj2k_decoder_reach(dec, reach.at()) };
+    wrote::<pnj2k_reach>(unsafe { pnj2k_decoder_reach(dec, reach.at()) }, &reach);
 }
 
 /// Every warning the last decode gave, and one past them.
@@ -543,7 +701,7 @@ fn warnings(p: &mut Pick, dec: *mut pnj2k_decoder) {
         let count = pnj2k_decoder_warning_count(dec);
         for i in 0..=count.min(64) {
             let w = out::<pnj2k_warning>(p);
-            pnj2k_decoder_warning(dec, i, w.at());
+            wrote::<pnj2k_warning>(pnj2k_decoder_warning(dec, i, w.at()), &w);
         }
     }
 }
@@ -551,7 +709,10 @@ fn warnings(p: &mut Pick, dec: *mut pnj2k_decoder) {
 fn probe(p: &mut Pick, data: &[u8]) {
     let info = out::<pnj2k_info>(p);
     // SAFETY: valid data and out struct.
-    unsafe { pnj2k_probe(data.as_ptr(), data.len(), info.at()) };
+    wrote::<pnj2k_info>(
+        unsafe { pnj2k_probe(data.as_ptr(), data.len(), info.at()) },
+        &info,
+    );
     text(pnj2k_version());
     text(pnj2k_status_message(p.int(0..=u32::MAX)));
     assert_eq!(pnj2k_abi_version(), PNJ2K_ABI_VERSION);
@@ -794,15 +955,17 @@ fn jp2_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_jp2_params {
 }
 
 /// Encodes into a buffer and, where that works, decodes the buffer back
-/// and gives it back.
+/// and gives it back. `source` is the struct `call` passes as the image.
 fn encode_into(
     p: &mut Pick,
     call: impl FnOnce(*mut pnj2k_encoder, *const pnj2k_encode_params, *mut pnj2k_buffer) -> pnj2k_status,
+    source: &Block,
     data: &[u8],
 ) {
     let alloc = allocator(p);
     // SAFETY: NULL or an allocator struct of the size it claims.
     let enc = unsafe { pnj2k_encoder_new(ptr_of(&alloc)) };
+    made_with(!enc.is_null(), &alloc);
     if enc.is_null() {
         return;
     }
@@ -811,8 +974,12 @@ fn encode_into(
         .bool()
         .then(|| encode_params(p, data, &mut held))
         .map(|e| versioned(p, &e));
-    let buf = out::<pnj2k_buffer>(p);
-    if call(enc, ptr_of(&params), buf.at()) == PNJ2K_OK {
+    let buf = cleared::<pnj2k_buffer>(p);
+    let before = buf.bytes().to_vec();
+    let s = encoded(enc, call(enc, ptr_of(&params), buf.at()));
+    let mut structs = vec![source, &buf];
+    structs.extend(&params);
+    if filled::<pnj2k_buffer>(refused(s, &structs), &buf, &before) == PNJ2K_OK {
         let bytes = read_back::<pnj2k_buffer>(&buf);
         // SAFETY: a decoder with the library's allocator, the buffer's
         // bytes, and an image for the library to allocate.
@@ -823,7 +990,10 @@ fn encode_into(
             let params_value = decode_params(p, parse.at(), null());
             let params = versioned(p, &params_value);
             let (img, _pixels) = image(p, None);
-            if pnj2k_decode(dec, bytes.data, bytes.len, params.at(), img.at()) == PNJ2K_OK {
+            let before = img.bytes().to_vec();
+            let s = pnj2k_decode(dec, bytes.data, bytes.len, params.at(), img.at());
+            let s = refused(said(dec, s), &[&params, &img]);
+            if filled::<pnj2k_image>(s, &img, &before) == PNJ2K_OK {
                 free_image(&img);
             }
             pnj2k_decoder_free(dec);
@@ -883,10 +1053,14 @@ fn encode(p: &mut Pick, data: &[u8]) {
         // source, sizes and an image, each of the size it claims.
         unsafe {
             let enc = pnj2k_encoder_new(ptr_of(&alloc));
+            made_with(!enc.is_null(), &alloc);
             if !enc.is_null() {
                 let w = p.int(0..=64);
                 let h = p.int(0..=64);
-                if pnj2k_resize(enc, src.at(), w, h, p.int(0..=4), img.at()) == PNJ2K_OK {
+                let before = img.bytes().to_vec();
+                let s = pnj2k_resize(enc, src.at(), w, h, p.int(0..=4), img.at());
+                let s = refused(encoded(enc, s), &[&src, &img]);
+                if filled::<pnj2k_image>(s, &img, &before) == PNJ2K_OK {
                     free_image(&img);
                 }
                 pnj2k_encoder_free(enc);
@@ -898,6 +1072,7 @@ fn encode(p: &mut Pick, data: &[u8]) {
     encode_into(
         p,
         |enc, params, buf| unsafe { pnj2k_encode(enc, src.at(), params, buf) },
+        &src,
         data,
     );
 }
@@ -955,6 +1130,7 @@ fn encode_components(p: &mut Pick, data: &[u8]) {
     encode_into(
         p,
         |enc, params, buf| unsafe { pnj2k_encode_components(enc, image.at(), params, buf) },
+        &image,
         data,
     );
     drop(samples);
