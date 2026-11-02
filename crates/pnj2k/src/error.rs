@@ -240,7 +240,9 @@ pub enum Warning {
         tile: u32,
     },
     /// A code-block's packet headers give it more coding passes than its
-    /// bit-planes allow. The passes past the last are not decoded.
+    /// bit-planes allow, as where its zero bit-planes are as many as its
+    /// Mb (T.800 B.10.5) or more, which leaves it none. The passes past the
+    /// last are not decoded.
     TooManyPasses {
         /// The tile.
         tile: u32,

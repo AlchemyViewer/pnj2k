@@ -1125,10 +1125,11 @@ impl Reader<'_, '_> {
                     }
                     // Mb plus the ROI shift, less the zero bit-planes, are
                     // coded; each takes three passes but the first, one.
+                    // Zero bit-planes that reach them leave none.
                     let zero = zero_planes.unwrap_or(u32::from(cb.zero_planes));
                     let planes = band.mb + roi - zero as i32;
                     let max_passes = if planes > 0 { 3 * planes as u32 - 2 } else { 0 };
-                    self.too_many_passes |= planes > 0 && done > max_passes;
+                    self.too_many_passes |= done > max_passes;
                     if logging {
                         self.s.log.push(Change::Block(index, cb));
                     }
@@ -1450,6 +1451,30 @@ mod tests {
         let (contributions, warnings) = fresh(&b);
         assert_eq!(contributions.len(), 25);
         assert_eq!(warnings, [Warning::TooManyPasses { tile: 0 }]);
+    }
+
+    /// Zero bit-planes as many as Mb, 9 here, leave a code-block no pass:
+    /// one its header gives it is warned of, and takes no contribution.
+    #[test]
+    fn zero_bit_planes_that_reach_mb_leave_no_pass() {
+        for (zero, warned) in [(8, false), (9, true)] {
+            let mut b = header(1, 0, 1, 0);
+            let mut h = HeaderBits::default();
+            // Non-empty, the block included, its zero bit-planes, then one
+            // pass, no length-bits increment, and no bytes.
+            h.bits(1, 1).bits(1, 1).bits(0, zero).bits(1, 1);
+            h.bits(0, 1).bits(0, 1).bits(0, 3);
+            tile_part(&mut b, 0, 1, &[], &h.finish(), 0);
+            b.extend_from_slice(&[0xFF, 0xD9]);
+            let (contributions, warnings) = fresh(&b);
+            assert_eq!(contributions.len(), usize::from(!warned), "{zero}");
+            let expected: &[Warning] = if warned {
+                &[Warning::TooManyPasses { tile: 0 }]
+            } else {
+                &[]
+            };
+            assert_eq!(warnings, expected, "{zero}");
+        }
     }
 
     /// A header damaged in a tile-part the data cuts short ends the

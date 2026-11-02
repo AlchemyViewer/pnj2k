@@ -272,8 +272,8 @@ In lenient mode:
 ### Packets
 
 - **Packet headers.** A packet is damaged where its header holds values
-  that cannot be right (a code-block with more zero bit-planes than the
-  code allows, a length of more than 32 bits) or runs into a marker (0xFF
+  that cannot be right (a code-block with 255 or more zero bit-planes, a
+  length of more than 32 bits) or runs into a marker (0xFF
   followed by a byte of 0x80 or more), where it references bytes past a
   tile-part that is whole, or, under PPM, where the PPM headers end inside
   it (`Warning::BadPacketHeader`). Damage ends the reading of the tile: its
@@ -302,7 +302,8 @@ In lenient mode:
 - **Code-block data.** A marker (0xFF followed by a byte above 0x8F) inside
   a code-block's data ends that code-block's data there
   (`Warning::MarkerInCodeBlock`). A code-block's headers that give it more
-  passes than its bit-planes allow are warned of once read whole, and the
+  passes than its bit-planes allow, as where its zero bit-planes reach its
+  Mb (B.10.5) and leave it none, are warned of once read whole, and the
   passes past the last are neither kept nor decoded
   (`Warning::TooManyPasses`). A wrong segmentation symbol ends the
   code-block's decoding at that bit-plane
