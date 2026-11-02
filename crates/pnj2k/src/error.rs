@@ -302,8 +302,9 @@ pub enum Warning {
     },
     /// A JP2 box disagrees with the codestream: an image header box whose
     /// height, width or component count is not that of SIZ's image (T.800
-    /// I.5.3.1), or a
-    /// channel definition box that names a channel the image does not have
+    /// I.5.3.1), a component mapping box with a mapping type Table I.14
+    /// reserves (MTYP past 1), which is read as direct use, or a channel
+    /// definition box that names a channel the image does not have
     /// (I.5.3.6). The codestream's size is used, and a definition of a
     /// channel the image lacks is ignored.
     InvalidBox {

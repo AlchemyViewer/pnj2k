@@ -329,7 +329,8 @@ In lenient mode:
   parse.
 - **Boxes that disagree with the codestream.** An image header box whose
   height, width or component count is not that of SIZ's image (I.5.3.1),
-  and a channel
+  a component mapping box with a mapping type Table I.14 reserves (MTYP
+  past 1), read as direct use, and a channel
   definition box that names a channel the image does not have (I.5.3.6),
   are `Warning::InvalidBox`, naming the box's type and where it starts.
   The image is decoded as SIZ gives it, and a definition of a channel

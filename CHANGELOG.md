@@ -73,9 +73,10 @@ The first release.
   `Warning::MisplacedBox`; `PNJ2K_WARNING_MISSING_BOX` and
   `PNJ2K_WARNING_MISPLACED_BOX` in C), and a header box after the
   codestream box is read. An image header box whose size or component
-  count is not SIZ's, and a channel definition box that names a channel
-  the image does not have, are warned of too (`Warning::InvalidBox`;
-  `PNJ2K_WARNING_INVALID_BOX` in C).
+  count is not SIZ's, a component mapping box of a reserved type, and a
+  channel definition box that names a channel the image does not have,
+  are warned of too (`Warning::InvalidBox`; `PNJ2K_WARNING_INVALID_BOX`
+  in C).
 - Vector kernels for SSE2 to AVX-512, NEON and WebAssembly simd128 through
   `fearless_simd`, chosen at run time, each giving what its scalar form
   gives bit for bit.

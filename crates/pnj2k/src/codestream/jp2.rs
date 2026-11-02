@@ -568,14 +568,23 @@ fn read_header(
             }
             PCLR => h.palette = Some(read_palette(&mut r).ok_or(invalid("JP2 palette"))?),
             CMAP => {
+                let mut reserved = false;
                 while r.remaining() >= 4 {
                     let component = r.u16().unwrap_or(0);
                     let kind = r.u8().unwrap_or(0);
                     let column = r.u8().unwrap_or(0);
+                    // Table I.14 reserves mapping types past 1.
+                    reserved |= kind > 1;
                     h.mapping.push(ComponentMapping {
                         component,
                         palette_column: (kind == 1).then_some(column),
                     });
+                }
+                if reserved {
+                    w.push(Warning::InvalidBox {
+                        kind: CMAP,
+                        offset: pos,
+                    })?;
                 }
             }
             CDEF => {

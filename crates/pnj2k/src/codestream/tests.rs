@@ -629,6 +629,24 @@ fn jp2_boxes_that_disagree_with_the_codestream_are_warned_of() {
             }
         );
     }
+    // A component mapping of a reserved type, read as direct use.
+    let reserved = jp2_box(b"cmap", &[0, 0, 2, 0]);
+    let f = jp2_file(&[
+        file_type(),
+        header(&[ihdr.clone(), colr.clone(), reserved]),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    assert_eq!(
+        jp2_warning(&f),
+        Warning::InvalidBox {
+            kind: *b"cmap",
+            offset: at + ihdr.len() + colr.len()
+        }
+    );
+    assert_eq!(
+        lenient(&f).jp2_header().unwrap().mapping,
+        [ComponentMapping::direct(0)]
+    );
     // A channel definition of channel 1 in an image of one component.
     let beyond = jp2_box(b"cdef", &[0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1]);
     let f = jp2_file(&[

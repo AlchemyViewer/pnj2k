@@ -595,7 +595,8 @@ typedef enum pnj2k_warning_kind {
   /**
    * The JP2 box of type `code` at `offset` disagrees with the
    * codestream: an image header box whose height, width or component
-   * count is not SIZ's, or a channel definition box that names a
+   * count is not SIZ's, a component mapping box with a reserved mapping
+   * type, read as direct use, or a channel definition box that names a
    * channel the image does not have. The codestream's size is used, and
    * such a definition is ignored.
    */
