@@ -1971,7 +1971,8 @@ mod tests {
         use crate::{Codestream, Limits, Mode};
         let build = |empty: usize| {
             let mut b = header(1, 0, 1, 0);
-            let mut body = [0, 0, 0, 0, 33, 1, 0].repeat(empty);
+            // Volumes of a component the image lacks give no packet.
+            let mut body = [0, 1, 0, 1, 33, 2, 0].repeat(empty);
             body.extend_from_slice(&[0, 0, 0, 1, 33, 1, 0]);
             segment(&mut b, 0xFF5F, &body);
             tile_part(&mut b, 0, 1, &[], &packet(0x11), 0);

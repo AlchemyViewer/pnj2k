@@ -554,12 +554,13 @@ pub(crate) struct Poc {
 }
 
 /// Parses POC's progressions, and says whether its body holds bytes past
-/// the last.
+/// the last, and whether any progression has bounds Table A.32 does not
+/// allow.
 pub(crate) fn parse_poc(
     body: &[u8],
     offset: usize,
     components: usize,
-) -> Result<(Vec<Poc>, bool), Error> {
+) -> Result<(Vec<Poc>, bool, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let wide = components >= 257;
     let size = if wide { 9 } else { 7 };
@@ -568,6 +569,7 @@ pub(crate) fn parse_poc(
     }
     let mut r = Reader::new(body);
     let mut pocs = Vec::with_capacity(body.len() / size);
+    let mut out_of_range = false;
     while r.remaining() >= size {
         let res_start = r.u8().unwrap_or(0);
         let comp_start = r.component(components).unwrap_or(0);
@@ -579,6 +581,14 @@ pub(crate) fn parse_poc(
         }
         let order = r.u8().unwrap_or(0);
         let progression = Progression::from_u8(order).ok_or(invalid("POC progression order"))?;
+        // A 16-bit CEpoc of 0 is allowed too, though what it means is not.
+        let comps_ok = if wide {
+            comp_start <= 16_383 && (comp_end == 0 || (comp_start < comp_end && comp_end <= 16_384))
+        } else {
+            comp_start < comp_end
+        };
+        out_of_range |=
+            res_start > 32 || res_end <= res_start || res_end > 33 || layer_end == 0 || !comps_ok;
         pocs.push(Poc {
             res_start,
             comp_start,
@@ -588,7 +598,7 @@ pub(crate) fn parse_poc(
             progression,
         });
     }
-    Ok((pocs, r.remaining() > 0))
+    Ok((pocs, r.remaining() > 0, out_of_range))
 }
 
 #[cfg(test)]
@@ -709,11 +719,31 @@ mod tests {
     #[test]
     fn poc_widens_its_component_fields_past_256_components() {
         let body = [0, 1, 0, 2, 3, 0, 4];
-        let (pocs, _) = parse_poc(&body, 0, 3).unwrap();
+        let (pocs, _, bad) = parse_poc(&body, 0, 3).unwrap();
         assert_eq!(pocs[0].comp_end, 256);
         assert_eq!(pocs[0].progression, Progression::Cprl);
+        assert!(!bad);
         let wide = [0, 0, 1, 0, 2, 3, 1, 0, 1];
-        let (pocs, _) = parse_poc(&wide, 0, 300).unwrap();
+        let (pocs, _, bad) = parse_poc(&wide, 0, 300).unwrap();
         assert_eq!((pocs[0].comp_start, pocs[0].comp_end), (1, 256));
+        assert!(!bad);
+    }
+
+    /// Each bound of Table A.32, at its last value allowed and past it.
+    #[test]
+    fn poc_bounds_past_table_a32_are_noted() {
+        let bad = |body: &[u8], n| parse_poc(body, 0, n).unwrap().2;
+        // RSpoc, CSpoc, LYEpoc, REpoc, CEpoc, Ppoc.
+        assert!(!bad(&[32, 0, 0, 1, 33, 1, 0], 3));
+        assert!(bad(&[33, 0, 0, 1, 34, 1, 0], 3));
+        assert!(bad(&[0, 0, 0, 1, 34, 1, 0], 3));
+        assert!(bad(&[2, 0, 0, 1, 2, 1, 0], 3));
+        assert!(bad(&[0, 0, 0, 0, 1, 1, 0], 3));
+        assert!(!bad(&[0, 254, 0, 1, 1, 255, 0], 3));
+        assert!(bad(&[0, 2, 0, 1, 1, 2, 0], 3));
+        assert!(!bad(&[0, 0x3F, 0xFF, 0, 1, 1, 0x40, 0, 0], 300));
+        assert!(!bad(&[0, 0, 5, 0, 1, 1, 0, 0, 0], 300));
+        assert!(bad(&[0, 0x40, 0, 0, 1, 1, 0x40, 1, 0], 300));
+        assert!(bad(&[0, 0, 5, 0, 1, 1, 0, 5, 0], 300));
     }
 }

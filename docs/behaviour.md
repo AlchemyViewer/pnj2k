@@ -240,6 +240,11 @@ In lenient mode:
   progression (`Warning::InvalidSegment`), ends that tile-part's header.
   The tile-part then has no packet data; the tiles and tile-parts before
   and after it are read as usual.
+- **POC bounds.** A POC progression whose bounds Table A.32 does not
+  allow (a start resolution past 32, an end resolution past 33 or not past
+  its start, an end component not past its start, or no layer) gives the
+  packets its bounds cover in the tile, if any, in a main or tile-part
+  header alike (`Warning::InvalidSegment`).
 
 ### Profiles
 

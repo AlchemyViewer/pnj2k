@@ -869,6 +869,41 @@ fn an_invalid_tile_part_segment_ends_only_its_header() {
     assert!(matches!(lenient_err(&b), Error::Unsupported(_)));
 }
 
+/// A POC progression outside Table A.32's bounds is warned of wherever it
+/// lies, and read for what its bounds cover.
+#[test]
+fn poc_bounds_past_table_a32_are_reported() {
+    let at = main_header(1).len();
+    for (layers, warned) in [(1, false), (0, true)] {
+        let mut b = main_header(1);
+        seg(&mut b, markers::POC, &[0, 0, 0, layers, 2, 1, 0]);
+        let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+        let expected: &[Warning] = if warned {
+            &[Warning::InvalidSegment {
+                code: markers::POC,
+                offset: at,
+            }]
+        } else {
+            &[]
+        };
+        assert_eq!(lenient(&b).warnings(), expected);
+        assert_eq!(Codestream::parse(&b, Mode::Strict).is_ok(), !warned);
+    }
+    // In a tile-part header, it ends nothing.
+    let mut header = Vec::new();
+    seg(&mut header, markers::POC, &[0, 0, 0, 1, 0, 1, 0]);
+    let b = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
+    let cs = lenient(&b);
+    assert_eq!(
+        cs.warnings(),
+        [Warning::InvalidSegment {
+            code: markers::POC,
+            offset: main_header(1).len() + 12
+        }]
+    );
+    assert_eq!(cs.tile_parts.len(), 1);
+}
+
 #[test]
 fn a_codestream_without_tile_parts_is_reported() {
     let b = eoc(main_header(1));

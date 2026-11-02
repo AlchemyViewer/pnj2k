@@ -32,6 +32,9 @@
 //! - A tile-part header segment that runs past the end of its tile-part,
 //!   has a length below 2, or holds a value the standard does not allow
 //!   ends that header, and the tile-part has no packet data.
+//! - A POC progression whose bounds Table A.32 does not allow, in either
+//!   header, gives the packets its bounds cover in the tile
+//!   ([`Warning::InvalidSegment`]).
 //! - The data may end anywhere after the main header; bytes after EOC are
 //!   ignored.
 //! - A codestream that declares Profile 0 or Profile 1 in Rsiz but breaks
@@ -885,7 +888,10 @@ impl<'a> Parser<'a> {
                 extra
             }
             _ => {
-                let (pocs, extra) = segments::parse_poc(body, pos, n)?;
+                let (pocs, extra, out_of_range) = segments::parse_poc(body, pos, n)?;
+                if out_of_range {
+                    self.w.push(Warning::InvalidSegment { code, offset: pos })?;
+                }
                 p.poc.extend(pocs);
                 extra
             }

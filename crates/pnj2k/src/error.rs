@@ -155,7 +155,11 @@ pub enum Warning {
     },
     /// A tile-part header's marker segment holds a value the standard does
     /// not allow. The header, and with it the tile-part, ends there: the
-    /// tile-part has no packet data.
+    /// tile-part has no packet data. Or a POC marker segment, in a main or
+    /// tile-part header, holds a progression whose bounds T.800 Table A.32
+    /// does not allow: a start resolution past 32, an end resolution past
+    /// 33 or not past its start, an end component not past its start, or
+    /// no layer. It gives the packets its bounds cover, if any.
     InvalidSegment {
         /// The marker code.
         code: u16,
