@@ -1202,7 +1202,9 @@ pub struct pnj2k_jp2_params {
     pub mapping: *const pnj2k_channel_mapping,
     /// The channels `mapping` holds.
     pub mapping_count: usize,
-    /// What each channel is; NULL for no channel definitions.
+    /// What each channel is; NULL for no channel definitions. Channels
+    /// given none take the colours in turn, so that the box written defines
+    /// every channel: an alpha channel's definition alone is enough.
     pub channels: *const pnj2k_channel_definition,
     /// The definitions `channels` holds.
     pub channel_count: usize,

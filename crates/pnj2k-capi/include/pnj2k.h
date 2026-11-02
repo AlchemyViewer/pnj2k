@@ -1868,7 +1868,9 @@ typedef struct pnj2k_jp2_params {
    */
   size_t mapping_count;
   /**
-   * What each channel is; NULL for no channel definitions.
+   * What each channel is; NULL for no channel definitions. Channels
+   * given none take the colours in turn, so that the box written defines
+   * every channel: an alpha channel's definition alone is enough.
    */
   const struct pnj2k_channel_definition *channels;
   /**

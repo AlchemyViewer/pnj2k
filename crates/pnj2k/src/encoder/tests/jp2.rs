@@ -61,11 +61,24 @@ fn icc(class: &[u8; 4], grey: bool) -> Vec<u8> {
 fn the_colour_specification_follows_the_channels() {
     let (w, h) = (24u32, 20u32);
     let opacity = |c: u16| ChannelDefinition::new(c, ChannelDefinition::OPACITY, 0);
-    for (channels, defs, want) in [
-        (1u8, vec![], Colour::GREYSCALE),
-        (2, vec![opacity(1)], Colour::GREYSCALE),
-        (3, vec![], Colour::SRGB),
-        (4, vec![opacity(3)], Colour::SRGB),
+    let colour = |c: u16, k: u16| ChannelDefinition::new(c, ChannelDefinition::COLOUR, k);
+    // The box lists every channel (T.800 I.5.3.6): those left out take the
+    // colours in turn.
+    for (channels, defs, want, written) in [
+        (1u8, vec![], Colour::GREYSCALE, vec![]),
+        (
+            2,
+            vec![opacity(1)],
+            Colour::GREYSCALE,
+            vec![colour(0, 1), opacity(1)],
+        ),
+        (3, vec![], Colour::SRGB, vec![]),
+        (
+            4,
+            vec![opacity(3)],
+            Colour::SRGB,
+            vec![colour(0, 1), colour(1, 2), colour(2, 3), opacity(3)],
+        ),
     ] {
         let px = texture(w, h, channels, u32::from(channels));
         let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
@@ -75,7 +88,7 @@ fn the_colour_specification_follows_the_channels() {
         let bytes = Encoder::new(params).encode(&image).unwrap();
         let h = header_of(&bytes);
         assert_eq!(h.colour, [want], "{channels} channels");
-        assert_eq!(h.channels, defs);
+        assert_eq!(h.channels, written);
         assert_eq!(
             (h.width, h.height, h.components),
             (w, 20, u16::from(channels))
@@ -291,6 +304,34 @@ fn headers_t800_does_not_allow_are_refused() {
         3,
         Jp2::new().channels(&[ChannelDefinition::new(0, 0, 4)]),
     );
+    // Two channels of one colour, and so a colour of none; and a colour no
+    // channel left out can take.
+    refused(
+        &rgb,
+        3,
+        Jp2::new().channels(&[
+            ChannelDefinition::new(0, 0, 1),
+            ChannelDefinition::new(1, 0, 1),
+        ]),
+    );
+    refused(
+        &rgb,
+        3,
+        Jp2::new().channels(&[
+            ChannelDefinition::new(0, 1, 0),
+            ChannelDefinition::new(1, 1, 0),
+        ]),
+    );
+    // A resolution of a numerator of 0.
+    let none = Resolution {
+        vertical_numerator: 0,
+        vertical_denominator: 1,
+        vertical_exponent: 0,
+        horizontal_numerator: 1,
+        horizontal_denominator: 1,
+        horizontal_exponent: 0,
+    };
+    refused(&rgb, 3, Jp2::new().capture_resolution(none));
     // Palettes without a mapping, of no entries or too many, of values
     // outside their columns, and mappings past the components or columns.
     refused(&grey, 1, Jp2::new().palette(palette(), &[]));

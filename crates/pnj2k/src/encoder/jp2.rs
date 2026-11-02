@@ -72,7 +72,10 @@ impl Jp2 {
 
     /// What each channel is. Where the encode drops an opaque alpha
     /// channel ([`EncodeParams::drop_opaque_alpha`](super::EncodeParams::drop_opaque_alpha)),
-    /// a definition of that channel is left out.
+    /// a definition of that channel is left out. A channel given none takes
+    /// the first colour of the colour space no channel has, or past them
+    /// none, so that the box defines every channel and every colour (T.800
+    /// I.5.3.6): an alpha channel's definition alone is enough.
     #[must_use]
     pub fn channels(mut self, channels: &[ChannelDefinition]) -> Self {
         self.channels = channels.to_vec();
@@ -281,18 +284,82 @@ impl Jp2 {
                 )));
             }
         }
+        complete_channels(&mut h.channels, channels, colours)?;
         for (what, r) in [
             ("capture", h.capture_resolution),
             ("display", h.display_resolution),
         ] {
-            if r.is_some_and(|r| r.vertical_denominator == 0 || r.horizontal_denominator == 0) {
+            if r.is_some_and(|r| {
+                [
+                    r.vertical_numerator,
+                    r.vertical_denominator,
+                    r.horizontal_numerator,
+                    r.horizontal_denominator,
+                ]
+                .contains(&0)
+            }) {
                 return Err(invalid(format!(
-                    "a {what} resolution with a denominator of 0 (T.800 I.5.3.7)"
+                    "a {what} resolution with a numerator or denominator of 0 (T.800 I.5.3.7)"
                 )));
             }
         }
         Ok(h)
     }
+}
+
+/// Completes the channel definitions `defs` of an image of `channels`
+/// channels in a colour space of `colours` colours, where any are given:
+/// T.800 I.5.3.6 has a channel definition box list every channel, and one
+/// for each colour. A channel left out takes the first colour no channel
+/// has, and past them has no type nor association; then each colour must
+/// have its channel, and no two channels the same type and association.
+fn complete_channels(
+    defs: &mut Vec<ChannelDefinition>,
+    channels: usize,
+    colours: usize,
+) -> Result<(), Error> {
+    if defs.is_empty() {
+        return Ok(());
+    }
+    let has_colour = |defs: &[ChannelDefinition], k: usize| {
+        defs.iter()
+            .any(|c| c.kind == ChannelDefinition::COLOUR && usize::from(c.association) == k)
+    };
+    for channel in 0..channels {
+        if defs.iter().any(|c| usize::from(c.channel) == channel) {
+            continue;
+        }
+        let def = match (1..=colours).find(|&k| !has_colour(defs, k)) {
+            Some(k) => ChannelDefinition::new(channel as u16, ChannelDefinition::COLOUR, k as u16),
+            None => ChannelDefinition::new(
+                channel as u16,
+                ChannelDefinition::UNSPECIFIED,
+                ChannelDefinition::NO_ASSOCIATION,
+            ),
+        };
+        defs.push(def);
+    }
+    defs.sort_by_key(|c| c.channel);
+    if let Some(k) = (1..=colours).find(|&k| !has_colour(defs, k)) {
+        return Err(invalid(format!(
+            "no channel of colour {k} of {colours} (T.800 I.5.3.6)"
+        )));
+    }
+    for (i, a) in defs.iter().enumerate() {
+        let specified = a.kind != ChannelDefinition::UNSPECIFIED
+            && a.association != ChannelDefinition::NO_ASSOCIATION;
+        if specified
+            && defs[..i]
+                .iter()
+                .any(|b| (b.kind, b.association) == (a.kind, a.association))
+        {
+            return Err(invalid(format!(
+                "two channels of type {} and association {} (T.800 I.5.3.6)",
+                a.kind, a.association
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a palette or mapping T.800 I.5.3.4 and I.5.3.5 do not allow, for
