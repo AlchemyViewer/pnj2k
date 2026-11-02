@@ -795,6 +795,7 @@ impl Decoder {
             flip: req.flip_rows,
         };
         let mut reach = ReachAcc::new(cs.min_levels());
+        let mut walked = Walked::new(cs, req, &comps, area, &mut target);
         for t in 0..siz.tiles() {
             req.cancelled()?;
             self.tile(
@@ -807,6 +808,7 @@ impl Decoder {
                 &mut target,
                 &mut reach,
                 &mut w,
+                &mut walked,
             )?;
         }
         Ok(Run {
@@ -876,6 +878,7 @@ impl Decoder {
         let mut reach = ReachAcc::new(cs.min_levels());
         {
             let mut target = Target::Planes(&mut planes);
+            let mut walked = Walked::new(cs, req, &comps, area, &mut target);
             for t in 0..siz.tiles() {
                 req.cancelled()?;
                 self.tile(
@@ -888,6 +891,7 @@ impl Decoder {
                     &mut target,
                     &mut reach,
                     &mut w,
+                    &mut walked,
                 )?;
             }
         }
@@ -920,6 +924,7 @@ impl Decoder {
         target: &mut Target<'_>,
         reach: &mut ReachAcc,
         w: &mut Warnings,
+        walked: &mut Walked,
     ) -> Result<(), Error> {
         let p = cs.tile_params(t);
         let rect = cs.siz.tile_rect(t);
@@ -933,29 +938,27 @@ impl Decoder {
         if req.region.is_some() && comps.clone().all(|c| window(usize::from(c)).is_empty()) {
             return Ok(());
         }
+        // Tiles with no coding parameters of their own share the main
+        // header's, which are checked once.
+        if !std::ptr::eq(p, walked.checked) {
+            check_levels(p, comps, req)?;
+            walked.checked = p;
+        }
+        if !has_parts(cs, t) {
+            reach.missing();
+            if !walked.filled {
+                for c in comps.clone() {
+                    let c = usize::from(c);
+                    fill(target, c - usize::from(comps.start), window(c), comps.len());
+                }
+            }
+            return Ok(());
+        }
         let wanted = |c: usize| (usize::from(comps.start)..usize::from(comps.end)).contains(&c);
         let joins = p.mct && n >= 3 && (0..3).any(wanted);
         clear_for(&mut self.needed, n)?;
         self.needed
             .extend((0..n).map(|c| wanted(c) || (joins && c < 3)));
-        for (c, cp) in p.comps.iter().enumerate() {
-            if self.needed[c] && cp.style.levels < req.reduce {
-                return Err(Error::InvalidRequest(
-                    "more levels discarded than a tile-component has",
-                ));
-            }
-        }
-        let has_parts = cs.tiles[t as usize]
-            .as_deref()
-            .is_some_and(|t| !t.parts.is_empty());
-        if !has_parts {
-            reach.missing();
-            for c in comps.clone() {
-                let c = usize::from(c);
-                fill(target, c - usize::from(comps.start), window(c), comps.len());
-            }
-            return Ok(());
-        }
         // The packets an extended codestream kept, or this decode's own.
         let kept = cs
             .packets_for(data)
@@ -1611,10 +1614,7 @@ pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
     let mut scratch = tier2::Scratch::default();
     let mut w = Warnings::new(cs.mode);
     for t in 0..cs.siz.tiles() {
-        let has_parts = cs.tiles[t as usize]
-            .as_deref()
-            .is_some_and(|ct| !ct.parts.is_empty());
-        if !has_parts {
+        if !has_parts(cs, t) {
             acc.missing();
             continue;
         }
@@ -2088,6 +2088,66 @@ fn state_bytes(cs: &Codestream) -> u64 {
     (n * (chains + lines + rest) + MAX_CHANNELS * size_of::<Vec<u8>>()) as u64
 }
 
+/// What a decode's walk over its tiles carries from tile to tile.
+struct Walked {
+    /// Whether every component's output was filled ahead, as a tile with
+    /// no tile-part is, so that such tiles take no step for each component.
+    filled: bool,
+    /// The coding parameters the request was last checked against.
+    checked: *const TileParams,
+}
+
+impl Walked {
+    /// Fills the output of every component of `comps` over `area` where
+    /// some tile has no tile-part: once, rather than once a tile for each
+    /// component, the tiles decoded then writing over their own samples.
+    fn new(
+        cs: &Codestream,
+        req: &DecodeRequest<'_>,
+        comps: &Range<u16>,
+        area: Rect,
+        target: &mut Target<'_>,
+    ) -> Self {
+        let filled = (0..cs.siz.tiles()).any(|t| !has_parts(cs, t));
+        if filled {
+            for c in comps.clone() {
+                let window = comp_area(&cs.siz, usize::from(c), req.reduce, area);
+                fill(target, usize::from(c - comps.start), window, comps.len());
+            }
+        }
+        Self {
+            filled,
+            checked: std::ptr::null(),
+        }
+    }
+}
+
+/// Fails where the request discards more levels than a tile of
+/// parameters `p` has in a component it decodes or the colour transform
+/// joins to them.
+fn check_levels(p: &TileParams, comps: &Range<u16>, req: &DecodeRequest<'_>) -> Result<(), Error> {
+    let n = p.comps.len();
+    let range = usize::from(comps.start)..usize::from(comps.end);
+    let joins = p.mct && n >= 3 && range.start < 3;
+    let partners = if joins { 0..3 } else { 0..0 };
+    for c in range.chain(partners).filter(|&c| c < n) {
+        if p.comps[c].style.levels < req.reduce {
+            return Err(Error::InvalidRequest(
+                "more levels discarded than a tile-component has",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether tile `t` has a tile-part: one with none is filled, never
+/// decoded, so it takes none of the working memory decoding does.
+fn has_parts(cs: &Codestream, t: u32) -> bool {
+    cs.tiles[t as usize]
+        .as_deref()
+        .is_some_and(|ct| !ct.parts.is_empty())
+}
+
 /// The bytes the line-based chains of a decode hold, from the headers. A
 /// decoder keeps one chain per component and sample type, and each strip
 /// and level of a chain at the most any tile has needed of it, so each
@@ -2099,7 +2159,8 @@ fn state_bytes(cs: &Codestream) -> u64 {
 /// counts its slots as more of it, each feed its outcomes, each sample
 /// type's feeds themselves, the list of code-blocks the most any tile
 /// lists, and the workers. Tiles decoded whole count their own as they
-/// come.
+/// come, and tiles with no tile-part count nothing, so that what this
+/// takes follows the tile-parts the codestream has.
 fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     let Ok((comps, _)) = requested(cs, req) else {
         return 0;
@@ -2126,7 +2187,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
         // levels any tile gives the component.
         let mut row_blocks = [[0u64; 1 + 3 * 32]; 3];
         let mut most_levels = [None::<u8>; 3];
-        for t in 0..siz.tiles() {
+        for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
             let p = cs.tile_params(t);
             let Some(cp) = (c < p.comps.len()).then(|| &p.comps[c]) else {
                 continue;
@@ -2197,7 +2258,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     if ahead {
         // The list of code-blocks: the most any tile lists, and its rows.
         let mut most = (0u64, 0u64);
-        for t in 0..siz.tiles() {
+        for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
             let p = cs.tile_params(t);
             let joins = p.mct && n >= 3 && (0..3).any(wanted);
             let (mut blocks, mut rows) = (0u64, 0u64);
@@ -2257,8 +2318,8 @@ fn block_grid(cp: &CompParams, r: u8, band: Rect) -> (u64, u64) {
 
 /// The bytes a decode's code-block decoder holds: its buffers
 /// ([`tier1::buffer_bytes`]) at the largest code-block the coding styles of
-/// the components it may decode allow in any tile, clipped to the
-/// tile-component.
+/// the components it may decode allow in any tile with a tile-part, clipped
+/// to the tile-component.
 fn tier1_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     let Ok((comps, _)) = requested(cs, req) else {
         return 0;
@@ -2266,7 +2327,7 @@ fn tier1_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     let siz = &cs.siz;
     let n = siz.components.len();
     let mut most = 0;
-    for t in 0..siz.tiles() {
+    for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
         let p = cs.tile_params(t);
         let rect = siz.tile_rect(t);
         // The components asked for, and the first three, which the colour
