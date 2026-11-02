@@ -1697,9 +1697,15 @@ pub(crate) fn check_resize(from: (u32, u32), to: (u32, u32)) -> Result<(), Error
 
 /// The quantisation step nearest `delta` that QCD can carry for a band of
 /// orientation `orient` of a component of `precision` bits: its exponent,
-/// mantissa and value (E.1.1.1).
+/// mantissa and value (E.1.1.1). A `delta` finer or coarser than any it
+/// carries, 0, infinity and NaN among them, takes the finest or the
+/// coarsest.
 fn step(delta: f64, orient: Orient, precision: u8) -> (u8, u16, f64) {
     let rb = i32::from(precision) + gain_bits(orient);
+    // `max` before `min`, so that NaN takes the finest.
+    let delta = delta
+        .max(step_size(31, 0, orient, precision))
+        .min(step_size(0, 2047, orient, precision));
     let mut e = delta.log2().floor() as i32;
     let mut mant = ((delta / f64::from(e).exp2() - 1.0) * 2048.0).round() as i32;
     if mant >= 2048 {

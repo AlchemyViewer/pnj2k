@@ -125,6 +125,41 @@ fn a_step_too_fine_for_32_bits_codes_in_64() {
     }
 }
 
+#[test]
+fn a_step_past_what_qcd_carries_takes_the_nearest_it_does() {
+    // 0 (a step so fine its band's share underflows), infinity (a band of
+    // no gain) and NaN have no exponent; past 31 bits finer or 2^rb
+    // coarser, QCD has none.
+    let finest = step_size(31, 0, Orient::Ll, 8);
+    let coarsest = step_size(0, 2047, Orient::Ll, 8);
+    for (delta, want) in [
+        (0.0, (31, 0, finest)),
+        (finest / 1024.0, (31, 0, finest)),
+        (f64::NAN, (31, 0, finest)),
+        (f64::INFINITY, (0, 2047, coarsest)),
+        (coarsest * 1024.0, (0, 2047, coarsest)),
+    ] {
+        assert_eq!(step(delta, Orient::Ll, 8), want, "{delta}");
+    }
+    // Inside the range, the nearest step, as before.
+    assert_eq!(step(1.0, Orient::Ll, 8), (8, 0, 1.0));
+}
+
+#[test]
+fn the_smallest_step_encodes() {
+    // Over 32 levels the LL band's gain grows past what the smallest step
+    // divided by its square root keeps above 0.
+    let (w, h) = (16u32, 16u32);
+    let data = samples(w, h, 8, false);
+    let params = EncodeParams::new()
+        .levels(32)
+        .quantisation(Quantisation::new().step(f64::from_bits(1)));
+    let (_, got) = round_trip(params, w, h, 8, false, &data).unwrap();
+    for (a, b) in data.iter().zip(&got) {
+        assert!((a - b).abs() <= 1, "{a} against {b}");
+    }
+}
+
 /// The main header's QCD body.
 fn qcd(bytes: &[u8]) -> &[u8] {
     let mut at = 2;
