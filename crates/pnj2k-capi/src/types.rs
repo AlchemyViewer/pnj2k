@@ -289,8 +289,8 @@ pub struct pnj2k_allocator {
 /// describe. All zeros are the defaults: lenient mode, at most 65535
 /// samples per side, an area of 65535 times 65535, 16384 components,
 /// 65535 tiles, 2^24 code-blocks per tile, decodes of up to 1 GiB, tile
-/// layouts of up to 256 MiB and walks of up to 1024 progression volumes
-/// per tile.
+/// layouts of up to 256 MiB and walks of up to 9361 progression volumes
+/// per tile, the most one POC marker segment holds.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_parse_params {

@@ -1963,7 +1963,7 @@ mod tests {
     }
 
     /// A tile's walk takes at most `max_progression_volumes` progression
-    /// volumes, 1024 by default, and warns where its POC segments give
+    /// volumes, 9,361 by default, and warns where its POC segments give
     /// more, which fails strict mode: here the volume past the limit would
     /// hold the tile's one packet.
     #[test]
@@ -1988,10 +1988,12 @@ mod tests {
                 .map(|()| (contributions(&tile), w.into_vec()))
         };
         let past = Warning::TooManyVolumes { tile: 0 };
-        let walked = fresh(&build(1023));
+        // The most progressions one POC segment holds, 9,361.
+        let walked = fresh(&build(9360));
         assert_eq!((walked.0.len(), walked.1), (1, vec![]));
-        assert_eq!(fresh(&build(1024)), (vec![], vec![past.clone()]));
-        let raised = read_with(&build(1024), Mode::Lenient, 1025).unwrap();
+        let default = Limits::default().max_progression_volumes;
+        assert!(read_with(&build(9360), Mode::Strict, default).is_ok());
+        let raised = read_with(&build(3), Mode::Lenient, 4).unwrap();
         assert_eq!((raised.0.len(), raised.1), (1, vec![]));
         let lowered = read_with(&build(3), Mode::Lenient, 3).unwrap();
         assert_eq!(lowered, (vec![], vec![past.clone()]));

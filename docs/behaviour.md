@@ -50,7 +50,7 @@ and how many progression volumes a tile's walk takes:
 | `max_code_blocks` | the code-blocks, and the precincts, in one tile, checked as it is laid out | 2^24 |
 | `max_layout_bytes` | the memory a tile's layout of code-blocks, precincts and tag trees takes, with the contributions its packets add, counted as their list grows: one tile's for a decode or a reach, every tile's together for a codestream `extend` has read | 256 MiB |
 | `max_decoded_bytes` | the memory a decode takes for samples: its output, or the caller's buffer standing for it, its working planes, those of tiles decoded whole included, the strips and lines of its inverse transform, each at the most any tile needs of it, its code-block decoder's flags and magnitudes at the largest code-block the coding styles allow, what it keeps for each component of a tile, whichever it decodes, and the planes upsampling and a colour conversion make, with a conversion's tables; spread over threads, a code-block decoder per thread, the rows of code-blocks decoded ahead, and each thread's copy of the codewords of the tile's largest code-block, counted as each tile is laid out | 1 GiB |
-| `max_progression_volumes` | the progression volumes a tile's walk through its packets takes from its POC segments, each of which costs a step for every component and resolution it covers | 1,024 |
+| `max_progression_volumes` | the progression volumes a tile's walk through its packets takes from its POC segments, each of which costs a step for every component and resolution it covers | 9,361, the most one POC segment holds |
 
 Each but `max_progression_volumes` is refused with `Error::LimitExceeded`.
 A tile whose POC segments give more volumes than `max_progression_volumes`
@@ -180,7 +180,9 @@ bounds allow:
 - **Progression volumes** (A.1.11). The classes above 0 put no explicit
   limit on the progression order changes a codestream holds, so a tile's
   walk takes as many volumes from its POC segments as
-  `Limits::max_progression_volumes` allows, 1,024 by default, and warns
+  `Limits::max_progression_volumes` allows, 9,361 by default (the most
+  one POC segment holds, so that a tile one segment orders is walked
+  whole), and warns
   where they give more (`Warning::TooManyVolumes`). Raising the limit walks
   them all.
 
