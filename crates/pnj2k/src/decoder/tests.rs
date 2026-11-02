@@ -1404,6 +1404,53 @@ fn threaded_decodes_match_one_thread() {
     assert!(compared > 500, "{compared} decodes compared");
 }
 
+/// Runs jobs in turn, keeping the most it was asked to run at once.
+struct Counting {
+    most: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::Executor for Counting {
+    fn threads(&self) -> usize {
+        8
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        self.most
+            .fetch_max(count, std::sync::atomic::Ordering::Relaxed);
+        (0..count).for_each(job);
+    }
+}
+
+/// A tile starts no more threads than its code-blocks repay: none past the
+/// caller's for tiles of a few small blocks, which would otherwise start
+/// them for every tile, and every one it may for a large tile.
+#[test]
+fn tiles_start_the_threads_their_blocks_repay() {
+    use crate::{ComponentRef, Components, EncodeParams, Encoder, Tiles};
+
+    let side = 512u32;
+    let px = busy_image(side, side, 1, 7);
+    let comps = [ComponentRef::new(&px[..], side, side, side as usize)];
+    for (tiles, threaded) in [(8, false), (512, true)] {
+        let params = EncodeParams::new()
+            .reversible(true)
+            .tiles(Tiles::new(tiles, tiles));
+        let bytes = Encoder::new(params)
+            .encode_components(&Components::new(side, side, &comps))
+            .unwrap();
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let counting = Counting {
+            most: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let req = DecodeRequest::new();
+        let alone = Decoder::new().decode(&cs, &bytes, &req);
+        let spread = Decoder::new().decode(&cs, &bytes, &req.clone().executor(&counting));
+        assert!(spread == alone, "{tiles}x{tiles} tiles");
+        let most = counting.most.into_inner();
+        assert_eq!(most > 1, threaded, "{tiles}x{tiles} tiles ran {most} jobs");
+    }
+}
+
 /// A codestream whose code-blocks hold markers warns of each as a decode on
 /// one thread does, in the same order, and in strict mode fails at the same
 /// one; a cancelled decode is cancelled however it is spread.

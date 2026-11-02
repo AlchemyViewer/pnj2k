@@ -1192,9 +1192,8 @@ impl Decoder {
             let copies = copy.saturating_mul(threads as u64);
             let counted = self.counted.saturating_add(copies);
             limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
-            // Workers only for the threads the decode starts, which are no
-            // more than the tile has jobs for.
-            let started = threads.min(self.ahead.jobs().saturating_add(1));
+            // Workers only for the threads the tile's decode starts.
+            let started = self.ahead.threads_for(threads);
             self.ahead
                 .ready(started, self.level, &room, contributions)?;
             self.t1.reserve(&room)?;
@@ -1239,7 +1238,7 @@ impl Decoder {
         };
         let main = Mutex::new(Some((&mut parts, &mut ctx, target)));
         let result = Mutex::new(None);
-        let count = threads.min(ahead.jobs() + 1);
+        let count = ahead.threads_for(threads);
         executor.0.run(count, &|i| {
             if i > 0 {
                 ahead.work(i - 1, &shared);

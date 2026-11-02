@@ -42,6 +42,12 @@ const NONE: u32 = u32::MAX;
 /// can take.
 const LOOK_AHEAD: usize = 256;
 
+/// The samples of code-blocks to decode a thread is started for, at the
+/// least: the largest code-block's. Starting a thread, tens of
+/// microseconds, then costs no more than decoding about one such block,
+/// however small a tile's code-blocks are.
+const SAMPLES_PER_THREAD: u64 = 1 << 12;
+
 /// The bytes a decode ahead's list takes for `blocks` code-blocks in `rows`
 /// rows: each block's job and its claim, and each row's place in the order
 /// and its first job.
@@ -201,6 +207,8 @@ pub(crate) struct Ahead {
     sched: Mutex<Sched>,
     wake: Condvar,
     workers: Vec<Mutex<Worker>>,
+    /// The samples of the code-blocks listed that have passes to decode.
+    samples: u64,
 }
 
 impl Ahead {
@@ -329,6 +337,7 @@ impl Ahead {
         sched.failed = false;
         let mut room = Room::default();
         let mut contributions = 0;
+        self.samples = 0;
         for job in &self.jobs {
             let (band, roi, style) = match job.lane {
                 0 => self.feeds16[job.feed as usize].block_style(),
@@ -358,6 +367,7 @@ impl Ahead {
                 continue;
             }
             let (w, h) = (cb.rect.width(), cb.rect.height());
+            self.samples += u64::from(w) * u64::from(h);
             let fast = tier1::goes_fast(w, h, style, planes as u32, one_segment);
             room.add(w, h, bytes, segments, fast);
         }
@@ -391,9 +401,15 @@ impl Ahead {
         Ok(())
     }
 
-    /// The code-blocks listed.
-    pub(crate) fn jobs(&self) -> usize {
-        self.jobs.len()
+    /// The threads, of the `threads` a decode may spread over, that the
+    /// tile planned starts: the transform's, and a worker for each
+    /// [`SAMPLES_PER_THREAD`] samples of code-blocks it decodes, no more
+    /// than it has code-blocks. A decode is the same on any number.
+    pub(crate) fn threads_for(&self, threads: usize) -> usize {
+        let workers = usize::try_from(self.samples / SAMPLES_PER_THREAD).unwrap_or(usize::MAX);
+        threads
+            .min(self.jobs.len().saturating_add(1))
+            .min(workers.saturating_add(1))
     }
 
     /// Marks the transform running, so that workers wait for the work it

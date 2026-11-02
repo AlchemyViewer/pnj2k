@@ -47,11 +47,13 @@ pub trait Executor: Sync {
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync));
 }
 
-/// Threads started for each decode with [`std::thread::scope`]: the jobs
-/// past the first on threads of their own, the first on the caller's. Each
-/// decode starts its threads again, a few allocations and tens of
-/// microseconds each; a pool that keeps them, such as rayon's behind the
-/// `parallel` feature, does not.
+/// Threads started for each tile a decode spreads with
+/// [`std::thread::scope`]: the jobs past the first on threads of their own,
+/// the first on the caller's. Each tile starts its threads again, a few
+/// allocations and tens of microseconds each, so a tile starts no more
+/// than its code-blocks repay, none past the caller's for a tile of a few
+/// small ones; a pool that keeps them, such as rayon's behind the
+/// `parallel` feature, does not start them again.
 ///
 /// ```
 /// let threads = pnj2k::ScopedThreads::new(4);
