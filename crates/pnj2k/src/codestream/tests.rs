@@ -52,14 +52,15 @@ fn main_header(tiles: u32) -> Vec<u8> {
 }
 
 /// A tile-part of `tile` holding `header` segments and `payload`, with
-/// its length set to `psot` or, where that is `None`, to its true length.
+/// its length set to `psot` or, where that is `None`, to its true length,
+/// and no count of its tile's tile-parts (TNsot 0).
 fn tile_part(tile: u16, header: &[u8], payload: &[u8], psot: Option<u32>) -> Vec<u8> {
     let len = 12 + header.len() + 2 + payload.len();
     let psot = psot.unwrap_or(len as u32);
     let mut b = vec![0xFF, 0x90, 0, 10];
     b.extend_from_slice(&tile.to_be_bytes());
     b.extend_from_slice(&psot.to_be_bytes());
-    b.extend_from_slice(&[0, 1]);
+    b.extend_from_slice(&[0, 0]);
     b.extend_from_slice(header);
     b.extend_from_slice(&[0xFF, 0x93]);
     b.extend_from_slice(payload);
@@ -959,6 +960,42 @@ fn tile_parts_out_of_order_are_reported() {
         Codestream::parse(&swapped, Mode::Strict),
         Err(Error::Strict(Warning::TilePartOrder { .. }))
     ));
+}
+
+/// A tile-part may count its tile's tile-parts (TNsot), as many as the
+/// codestream holds, or not (0): a count of any other is reported once the
+/// codestream is whole.
+#[test]
+fn a_count_of_tile_parts_past_those_held_is_reported() {
+    let counted = |count: u8| {
+        let mut tp = tile_part(0, &[], &[0, 0], None);
+        tp[11] = count;
+        tp
+    };
+    let first = main_header(1).len();
+    let second = first + counted(0).len();
+    for (counts, warned) in [
+        ([0, 0], &[][..]),
+        ([2, 2], &[]),
+        ([0, 2], &[]),
+        ([1, 1], &[first, second]),
+        ([2, 3], &[second]),
+    ] {
+        let parts = [counted(counts[0]), part_index(counted(counts[1]), 1)];
+        let b = eoc([main_header(1), parts.concat()].concat());
+        let expected: Vec<_> = warned
+            .iter()
+            .map(|&offset| Warning::TilePartOrder { offset })
+            .collect();
+        assert_eq!(lenient(&b).warnings(), expected, "{counts:?}");
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).is_ok(),
+            warned.is_empty()
+        );
+        // Cut short, the codestream may hold more.
+        let cut = &b[..b.len() - 2];
+        assert_eq!(lenient(cut).warnings(), [Warning::Truncated], "{counts:?}");
+    }
 }
 
 #[test]

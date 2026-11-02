@@ -517,6 +517,9 @@ struct Parser<'a> {
     later_seen: bool,
     /// Whether the tile-parts have kept that order.
     parts_in_order: bool,
+    /// Each tile-part that counts its tile's tile-parts (TNsot not 0): the
+    /// tile, the count, and where its SOT marker starts.
+    counts: Vec<(u32, u8, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -543,6 +546,7 @@ impl<'a> Parser<'a> {
             next_first: 0,
             later_seen: false,
             parts_in_order: true,
+            counts: Vec::new(),
         })
     }
 
@@ -660,6 +664,16 @@ impl<'a> Parser<'a> {
             self.w.push(Warning::Truncated)?;
         } else if !any_sot {
             self.w.push(Warning::NoTileParts)?;
+        }
+        // A count of a tile's tile-parts is how many the codestream holds
+        // (T.800 A.4.2), which only a whole one shows.
+        if eoc {
+            for &(t, count, sot) in &self.counts {
+                let met = tiles[t as usize].as_ref().map_or(0, |t| t.parts_met);
+                if met != u32::from(count) {
+                    self.w.push(Warning::TilePartOrder { offset: sot })?;
+                }
+            }
         }
 
         if !self.ppm.is_empty() {
@@ -976,6 +990,9 @@ impl<'a> Parser<'a> {
                 self.w.push(Warning::TilePartOrder { offset: sot })?;
             }
             tile.parts_met = tile.parts_met.saturating_add(1);
+            if data[sot + 11] != 0 {
+                self.counts.push((isot, data[sot + 11], sot));
+            }
         }
         let mut sod = None;
         // The marker segment that ends where `pos` is, where one does.
