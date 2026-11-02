@@ -326,7 +326,9 @@ run `cargo xtask header` and commit the header with the change.
   and the library refuses otherwise. A struct's smallest `struct_size`
   (`Versioned::MIN_SIZE`) is its size in the first ABI that had it,
   written out; a later field goes at its end, zero meaning its default.
-  Anything that would break a program built against an earlier header
+  `ffi::caller_size` takes sizes from that up to 4096 that are a multiple
+  of the struct's alignment, as `sizeof` is, so that no field is read in
+  part. Anything that would break a program built against an earlier header
   raises `PNJ2K_ABI_VERSION`.
 - The unit tests in `src/tests.rs` call each entry point as C does, with
   NULL pointers, wrong sizes, short buffers and a panic raised inside its

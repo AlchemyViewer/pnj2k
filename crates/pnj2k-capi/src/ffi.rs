@@ -110,7 +110,9 @@ macro_rules! versioned {
             const NAME: &'static str = stringify!($t);
             const MIN_SIZE: usize = $min;
         }
-        const _: () = assert!(size_of::<$t>() >= $t::MIN_SIZE);)*
+        const _: () = assert!(
+            size_of::<$t>() >= $t::MIN_SIZE && $t::MIN_SIZE % align_of::<$t>() == 0
+        );)*
     };
 }
 
@@ -210,7 +212,10 @@ unsafe impl Plain for pnj2k_components {}
 // SAFETY: raw pointers, integers and a nullable function pointer.
 unsafe impl Plain for pnj2k_buffer {}
 
-/// The caller's `struct_size` for the struct at `ptr`, checked.
+/// The caller's `struct_size` for the struct at `ptr`, checked: a size some
+/// header declares, which is a multiple of the struct's alignment. One that
+/// is not would end the struct inside a field, which the library would read
+/// in part.
 ///
 /// # Safety
 ///
@@ -227,6 +232,13 @@ unsafe fn caller_size<T: Versioned>(ptr: *const T) -> Result<usize, Fail> {
             "{}.struct_size is {size}, not the sizeof(pnj2k_...) this library takes ({})",
             T::NAME,
             T::MIN_SIZE
+        )));
+    }
+    if size % align_of::<T>() != 0 {
+        return Err(arg(format!(
+            "{}.struct_size is {size}, not a multiple of the struct's alignment ({})",
+            T::NAME,
+            align_of::<T>()
         )));
     }
     Ok(size)

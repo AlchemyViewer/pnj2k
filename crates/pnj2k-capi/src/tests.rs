@@ -419,6 +419,14 @@ fn struct_sizes_are_checked() {
     assert_eq!(s, PNJ2K_OK);
     assert_eq!((n.info.width, n.later), (8, [0, 0]));
     assert_eq!(n.info.struct_size, size_of::<Newer>());
+    // A size no header declares, which is not a multiple of the struct's
+    // alignment: refused, and nothing written.
+    n.info.struct_size = size_of::<pnj2k_info>() + 4;
+    n.info.width = 0;
+    // SAFETY: the struct holds more than the size it claims.
+    let s = unsafe { pnj2k_probe(data.as_ptr(), data.len(), (&raw mut n).cast()) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    assert_eq!(n.info.width, 0);
 
     // An input struct from a newer header: taken where the fields this
     // library does not know are zero, refused otherwise.
@@ -2128,6 +2136,12 @@ fn bad_encode_arguments_are_refused() {
     ] {
         assert_eq!(call(&src, &p, &mut buf), PNJ2K_INVALID_ARGUMENT, "{what}");
     }
+    // A size between the first ABI's and this one's, but ending halfway into
+    // the codestream pointer, which would be read in part.
+    let mut p = encode_params();
+    p.struct_size = 60;
+    assert_eq!(call(&src, &p, &mut buf), PNJ2K_INVALID_ARGUMENT);
+    assert!(enc.error().contains("alignment"), "{}", enc.error());
     // A buffer too short for the image, no pixels, a stride too short.
     let short = pnj2k_source { size: 10, ..src };
     assert_eq!(call(&short, null(), &mut buf), PNJ2K_INVALID_REQUEST);
