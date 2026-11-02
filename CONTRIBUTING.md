@@ -211,6 +211,11 @@ cd fuzz
 cargo +nightly fuzz run -O decode -- -timeout=20 -rss_limit_mb=4096
 ```
 
+The workspace builds with overflow checks and debug assertions, which
+`cargo fuzz -O` otherwise turns off (its `[profile.release]`): an
+overflow that wraps would leave nothing for the fuzzer to see. They cost
+the decode target about a tenth of its speed.
+
 Each target reads its input as follows:
 
 | Target | Input | Checks |

@@ -18,6 +18,14 @@ pnj2k = { path = "../crates/pnj2k", features = ["unstable-measure"] }
 [workspace]
 members = ["."]
 
+# Overflow checks and debug assertions in every fuzz build, `cargo fuzz -O`
+# included, which otherwise turns them off: an overflow that wraps leaves
+# nothing for the fuzzer to see. They cost the decode target about a tenth
+# of its speed.
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
 [[bin]]
 name = "parse"
 path = "fuzz_targets/parse.rs"
