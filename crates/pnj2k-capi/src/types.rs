@@ -212,8 +212,10 @@ pub enum pnj2k_warning_kind {
     /// codestream: an image header box whose height, width or component
     /// count is not SIZ's, a component mapping box with a reserved mapping
     /// type, read as direct use, or a channel definition box that names a
-    /// channel the image does not have. The codestream's size is used, and
-    /// such a definition is ignored.
+    /// channel the image does not have, leaves one out, gives a colour no
+    /// channel, or gives two channels one type and association. The
+    /// codestream's size is used, and a definition of a channel the image
+    /// lacks is ignored.
     PNJ2K_WARNING_INVALID_BOX = 20,
 }
 

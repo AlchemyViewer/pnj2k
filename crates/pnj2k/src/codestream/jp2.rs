@@ -619,9 +619,9 @@ fn read_header(
 /// Checks header `h`, read with `places`, against the codestream's `siz`,
 /// recording in `w` an image header box whose height, width or component
 /// count is not that of SIZ's image (T.800 I.5.3.1) and a channel
-/// definition box that names a channel the image does not have (I.5.3.6):
-/// its channels are the component mapping's where a palette maps them, as
-/// a decode makes them, and otherwise the components.
+/// definition box I.5.3.6 does not allow: its channels are the component
+/// mapping's where a palette maps them, as a decode makes them, and
+/// otherwise the components.
 pub(crate) fn check_against(
     h: &Jp2Header,
     places: Places,
@@ -639,13 +639,50 @@ pub(crate) fn check_against(
         _ => siz.components.len(),
     };
     if let Some(offset) = places.cdef
-        && h.channels
-            .iter()
-            .any(|d| usize::from(d.channel) >= channels)
+        && !channels_allowed(&h.channels, channels, colours(h))
     {
         w.push(Warning::InvalidBox { kind: CDEF, offset })?;
     }
     Ok(())
+}
+
+/// The colours of the colour space `h` gives, where the decoder knows it.
+fn colours(h: &Jp2Header) -> usize {
+    crate::colour::Conversion::of(Some(h)).map_or(0, |c| c.colours())
+}
+
+/// Whether T.800 I.5.3.6 allows channel definitions `defs` of an image of
+/// `channels` channels in a colour space of `colours` colours: each names
+/// one of its channels, and each channel and colour has one; no two
+/// channels have one type and association, but where either is
+/// unspecified.
+fn channels_allowed(defs: &[ChannelDefinition], channels: usize, colours: usize) -> bool {
+    let mut defined = vec![false; channels];
+    for d in defs {
+        match defined.get_mut(usize::from(d.channel)) {
+            Some(seen) => *seen = true,
+            None => return false,
+        }
+    }
+    let colour = |k: usize| {
+        defs.iter()
+            .any(|d| d.kind == ChannelDefinition::COLOUR && usize::from(d.association) == k)
+    };
+    // One channel may have a type and association twice over.
+    let mut pairs: Vec<_> = defs
+        .iter()
+        .filter(|d| {
+            d.kind != ChannelDefinition::UNSPECIFIED
+                && d.association != ChannelDefinition::NO_ASSOCIATION
+        })
+        .map(|d| (d.kind, d.association, d.channel))
+        .collect();
+    pairs.sort_unstable();
+    defined.iter().all(|&d| d)
+        && (1..=colours).all(colour)
+        && pairs
+            .windows(2)
+            .all(|w| (w[0].0, w[0].1) != (w[1].0, w[1].1) || w[0].2 == w[1].2)
 }
 
 /// Reads a resolution box's capture and display resolution boxes. They

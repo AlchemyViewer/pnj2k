@@ -676,6 +676,66 @@ fn jp2_boxes_that_disagree_with_the_codestream_are_warned_of() {
     assert!(Codestream::parse(&f, Mode::Strict).is_ok());
 }
 
+/// A channel definition box names each of the image's channels, gives
+/// each colour a channel, and no two channels one type and association
+/// (T.800 I.5.3.6), or is warned of.
+#[test]
+fn channel_definitions_must_be_whole_and_distinct() {
+    // Two components, of a greyscale image.
+    let mut cs = vec![0xFF, 0x4F];
+    seg(&mut cs, SIZ, &siz(8, 8, 8, 2));
+    seg(&mut cs, markers::COD, &COD);
+    seg(&mut cs, markers::QCD, &QCD);
+    let cs = eoc([cs, tile_part(0, &[], &[0, 0, 0, 0], None)].concat());
+    let ihdr = jp2_box(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, 2, 7, 7, 0, 0]);
+    let colr = jp2_box(b"colr", &GREY);
+    let at = jp2::SIGNATURE.len() + 20 + 8 + ihdr.len() + colr.len();
+    let (grey, opacity, none) = ((0, 1), (1, 0), (65535, 65535));
+    for (defs, allowed) in [
+        (&[grey, opacity][..], true),
+        (&[grey, none], true),
+        (&[none, grey], true),
+        // Channel 1 left out.
+        (&[grey], false),
+        (&[grey, grey], false),
+        (&[opacity, opacity], false),
+        // No grey channel.
+        (&[opacity, none], false),
+    ] {
+        let mut body = (defs.len() as u16).to_be_bytes().to_vec();
+        for (channel, &(kind, association)) in defs.iter().enumerate() {
+            for v in [channel as u16, kind, association] {
+                body.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        let f = jp2_file(&[
+            file_type(),
+            header(&[ihdr.clone(), colr.clone(), jp2_box(b"cdef", &body)]),
+            jp2_box(b"jp2c", &cs),
+        ]);
+        if allowed {
+            assert_eq!(lenient(&f).warnings(), [], "{defs:?}");
+        } else {
+            assert_eq!(
+                jp2_warning(&f),
+                Warning::InvalidBox {
+                    kind: *b"cdef",
+                    offset: at
+                },
+                "{defs:?}"
+            );
+        }
+    }
+    // One channel may be described twice over: grey, grey, then opacity.
+    let body = [0, 3, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0];
+    let f = jp2_file(&[
+        file_type(),
+        header(&[ihdr, colr, jp2_box(b"cdef", &body)]),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    assert_eq!(lenient(&f).warnings(), []);
+}
+
 #[test]
 fn limits_refuse_large_images() {
     let lim = Limits::default().max_area(63);
