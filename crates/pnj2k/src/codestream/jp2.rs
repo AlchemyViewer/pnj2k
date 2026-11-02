@@ -608,11 +608,11 @@ fn read_header(
 }
 
 /// Checks header `h`, read with `places`, against the codestream's `siz`,
-/// recording in `w` an image header box whose height or width is not that
-/// of SIZ's image (T.800 I.5.3.1) and a channel definition box that names
-/// a channel the image does not have (I.5.3.6): its channels are the
-/// component mapping's where a palette maps them, as a decode makes them,
-/// and otherwise the components.
+/// recording in `w` an image header box whose height, width or component
+/// count is not that of SIZ's image (T.800 I.5.3.1) and a channel
+/// definition box that names a channel the image does not have (I.5.3.6):
+/// its channels are the component mapping's where a palette maps them, as
+/// a decode makes them, and otherwise the components.
 pub(crate) fn check_against(
     h: &Jp2Header,
     places: Places,
@@ -621,7 +621,7 @@ pub(crate) fn check_against(
 ) -> Result<(), Error> {
     let size = (siz.x1.saturating_sub(siz.x0), siz.y1.saturating_sub(siz.y0));
     if let Some(offset) = places.ihdr
-        && (h.width, h.height) != size
+        && ((h.width, h.height) != size || usize::from(h.components) != siz.components.len())
     {
         w.push(Warning::InvalidBox { kind: IHDR, offset })?;
     }

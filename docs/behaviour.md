@@ -328,7 +328,8 @@ In lenient mode:
   file holds nowhere else, and damage there ends the search, not the
   parse.
 - **Boxes that disagree with the codestream.** An image header box whose
-  height or width is not that of SIZ's image (I.5.3.1), and a channel
+  height, width or component count is not that of SIZ's image (I.5.3.1),
+  and a channel
   definition box that names a channel the image does not have (I.5.3.6),
   are `Warning::InvalidBox`, naming the box's type and where it starts.
   The image is decoded as SIZ gives it, and a definition of a channel

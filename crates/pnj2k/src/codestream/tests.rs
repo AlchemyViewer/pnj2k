@@ -600,11 +600,11 @@ fn jp2_boxes_out_of_order_are_warned_of() {
     assert_eq!(lenient(&f).jp2_header().unwrap().width, 8);
 }
 
-/// An image header box gives SIZ's image size (T.800 I.5.3.1), and a
-/// channel definition box names only the image's channels (I.5.3.6). A
-/// box that departs from either is warned of where it starts, which
-/// strict mode fails on, and lenient mode decodes the image as the
-/// codestream gives it.
+/// An image header box gives SIZ's image size and components (T.800
+/// I.5.3.1), and a channel definition box names only the image's channels
+/// (I.5.3.6). A box that departs from either is warned of where it
+/// starts, which strict mode fails on, and lenient mode decodes the image
+/// as the codestream gives it.
 #[test]
 fn jp2_boxes_that_disagree_with_the_codestream_are_warned_of() {
     let cs = tiny_codestream();
@@ -613,7 +613,8 @@ fn jp2_boxes_that_disagree_with_the_codestream_are_warned_of() {
     let at = jp2::SIGNATURE.len() + 20 + 8;
     let wide = jp2_box(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 9, 0, 1, 7, 7, 0, 0]);
     let tall = jp2_box(b"ihdr", &[0, 0, 0, 9, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0]);
-    for other in [wide, tall] {
+    let more = jp2_box(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, 3, 7, 7, 0, 0]);
+    for other in [wide, tall, more] {
         let f = jp2_file(&[
             file_type(),
             header(&[other, colr.clone()]),

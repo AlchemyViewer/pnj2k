@@ -594,10 +594,10 @@ typedef enum pnj2k_warning_kind {
   PNJ2K_WARNING_MISPLACED_BOX = 19,
   /**
    * The JP2 box of type `code` at `offset` disagrees with the
-   * codestream: an image header box whose height or width is not
-   * SIZ's, or a channel definition box that names a channel the image
-   * does not have. The codestream's size is used, and such a definition
-   * is ignored.
+   * codestream: an image header box whose height, width or component
+   * count is not SIZ's, or a channel definition box that names a
+   * channel the image does not have. The codestream's size is used, and
+   * such a definition is ignored.
    */
   PNJ2K_WARNING_INVALID_BOX = 20,
 } pnj2k_warning_kind;
