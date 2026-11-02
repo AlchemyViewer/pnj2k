@@ -1,0 +1,961 @@
+//! The C API called as a C program calls it, with every struct's size,
+//! every buffer's size and stride, every flag and every parameter array
+//! drawn from the input, and every pointer reaching exactly the bytes it
+//! claims and no further, so that AddressSanitizer reports a read or write
+//! past them on either side of the boundary. Memory the library hands the
+//! caller comes from the caller's allocator, which may refuse, and must all
+//! be given back by the run's end.
+//!
+//! The input's first byte, doubled, is how many bytes after it choose the
+//! calls; with none, every choice takes its first value, which decodes the
+//! rest with the defaults. The rest is the codestream a decode reads, or
+//! the samples an encode takes.
+
+#![no_main]
+
+#[path = "../../fuzz_targets/held.rs"]
+mod held;
+
+use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char, c_void};
+use std::mem::{size_of, zeroed};
+use std::ops::RangeInclusive;
+use std::ptr::{self, null, null_mut};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use libfuzzer_sys::arbitrary::Unstructured;
+use libfuzzer_sys::arbitrary::unstructured::Int;
+use libfuzzer_sys::fuzz_target;
+use pnj2k_capi::*;
+
+fuzz_target!(|input: &[u8]| {
+    held::hold(input);
+    let [n, rest @ ..] = input else {
+        return;
+    };
+    let (choices, data) = rest.split_at((usize::from(*n) * 2).min(rest.len()));
+    let mut p = Pick(Unstructured::new(choices));
+    LEFT.store(p.rarely(0..=64) - 1, Ordering::Relaxed);
+    match p.int(0u8..=3) {
+        0 => decode(&mut p, data),
+        1 => encode(&mut p, data),
+        2 => encode_components(&mut p, data),
+        _ => probe(&mut p, data),
+    }
+    let live = LIVE.lock().unwrap();
+    assert!(
+        live.as_ref().is_none_or(HashMap::is_empty),
+        "the caller's allocator still holds {live:?}"
+    );
+});
+
+/// The choices the input makes.
+struct Pick<'a>(Unstructured<'a>);
+
+impl Pick<'_> {
+    /// A value in `range`; its start once the choices run out.
+    fn int<T: Int>(&mut self, range: RangeInclusive<T>) -> T {
+        let start = *range.start();
+        self.0.int_in_range(range).unwrap_or(start)
+    }
+
+    /// Most often 0, otherwise a value in `range`.
+    fn rarely<T: Int + Default>(&mut self, range: RangeInclusive<T>) -> T {
+        if self.int(0u8..=3) < 3 {
+            T::default()
+        } else {
+            self.int(range)
+        }
+    }
+
+    fn bool(&mut self) -> bool {
+        self.int(0u8..=1) == 1
+    }
+
+    fn f64(&mut self) -> f64 {
+        f64::from_bits(self.int(0..=u64::MAX))
+    }
+
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.int(0..=u8::MAX)).collect()
+    }
+}
+
+/// Zeroed memory of exactly `len` bytes, aligned for every field the API's
+/// structs hold, freed on drop.
+struct Block {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Block {
+    fn new(len: usize) -> Self {
+        // SAFETY: the layout's size is not zero.
+        let ptr = unsafe { alloc_zeroed(Self::layout(len)) };
+        assert!(!ptr.is_null());
+        Self { ptr, len }
+    }
+
+    /// A block holding `bytes`.
+    fn of(bytes: &[u8]) -> Self {
+        let block = Self::new(bytes.len());
+        // SAFETY: the block holds `bytes.len()` bytes; the two do not overlap.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), block.ptr, bytes.len()) };
+        block
+    }
+
+    /// A block of `len` bytes cycling through `bytes`.
+    fn cycled(bytes: &[u8], len: usize) -> Self {
+        let block = Self::new(len);
+        if !bytes.is_empty() {
+            for i in 0..len {
+                // SAFETY: `i` lies inside the block.
+                unsafe { block.ptr.add(i).write(bytes[i % bytes.len()]) };
+            }
+        }
+        block
+    }
+
+    fn at<T>(&self) -> *mut T {
+        self.ptr.cast()
+    }
+
+    fn layout(len: usize) -> Layout {
+        Layout::from_size_align(len.max(1), 16).unwrap()
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        // SAFETY: allocated with this layout in `new`.
+        unsafe { dealloc(self.ptr, Self::layout(self.len)) };
+    }
+}
+
+/// The size a caller says its `T` is: this header's most often, otherwise
+/// an older header's, smaller, which the library may refuse, or a newer
+/// one's, larger, with its tail zero or not. Always whole words, as C
+/// lays a struct of words out, and never less than `struct_size` itself.
+fn claimed<T>(p: &mut Pick) -> (usize, bool) {
+    let size = size_of::<T>();
+    let words = 8 * p.int(1usize..=4);
+    match p.int(0u8..=15) {
+        0..=11 => (size, false),
+        12 => (size.saturating_sub(words).max(8), false),
+        13 => (size + words, false),
+        14 => (size + words, true),
+        _ => (8, false),
+    }
+}
+
+/// `value` as a caller claiming one of `claimed`'s sizes lays it out.
+fn versioned<T>(p: &mut Pick, value: &T) -> Block {
+    versioned_array(p, std::slice::from_ref(value))
+}
+
+/// `values` as a caller lays an array of them out: one after another at
+/// the size it claims for each, every one opening with that size.
+fn versioned_array<T>(p: &mut Pick, values: &[T]) -> Block {
+    let (len, noisy) = claimed::<T>(p);
+    let block = Block::new(len * values.len().max(1));
+    for (i, value) in values.iter().enumerate() {
+        // SAFETY: element `i` lies inside the block at `i * len`, which is
+        // a whole number of words, and both hold `len.min(size)` bytes.
+        unsafe {
+            let at = block.ptr.add(i * len);
+            ptr::copy_nonoverlapping(
+                (value as *const T).cast::<u8>(),
+                at,
+                len.min(size_of::<T>()),
+            );
+            at.cast::<usize>().write(len);
+            if noisy {
+                for j in size_of::<T>()..len {
+                    at.add(j).write(p.int(0..=u8::MAX));
+                }
+            }
+        }
+    }
+    block
+}
+
+/// An empty `T` for the library to fill, at a size the caller claims.
+fn out<T>(p: &mut Pick) -> Block {
+    // SAFETY: the API's structs hold integers, raw pointers and nullable
+    // function pointers alone, for which zero is a value.
+    versioned(p, &unsafe { zeroed::<T>() })
+}
+
+/// What the library wrote into `block`, as far as the block reaches.
+fn read_back<T>(block: &Block) -> T {
+    // SAFETY: as in `out`.
+    let mut value = unsafe { zeroed::<T>() };
+    // SAFETY: both hold `block.len.min(size)` bytes; they do not overlap.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            block.ptr,
+            (&raw mut value).cast::<u8>(),
+            block.len.min(size_of::<T>()),
+        );
+    }
+    value
+}
+
+/// Checks that the library gave a C string.
+fn text(s: *const c_char) {
+    assert!(!s.is_null());
+    // SAFETY: the library's strings are NUL-terminated and outlive this.
+    let _ = unsafe { CStr::from_ptr(s) }.to_bytes().len();
+}
+
+/// Allocations the caller's allocator makes before it refuses one, less
+/// one; negative never refuses.
+static LEFT: AtomicIsize = AtomicIsize::new(-1);
+
+/// The caller's allocator's live allocations: each one's size and
+/// alignment, by address.
+static LIVE: Mutex<Option<HashMap<usize, (usize, usize)>>> = Mutex::new(None);
+
+unsafe extern "C" fn allocate(_: *mut c_void, size: usize, align: usize) -> *mut c_void {
+    if LEFT.fetch_sub(1, Ordering::Relaxed) == 0 {
+        return null_mut();
+    }
+    let Ok(layout) = Layout::from_size_align(size.max(1), align) else {
+        return null_mut();
+    };
+    // SAFETY: the layout's size is not zero.
+    let ptr = unsafe { alloc(layout) };
+    if !ptr.is_null() {
+        let mut live = LIVE.lock().unwrap();
+        live.get_or_insert_with(HashMap::new)
+            .insert(ptr as usize, (size, align));
+    }
+    ptr.cast()
+}
+
+unsafe extern "C" fn deallocate(_: *mut c_void, ptr: *mut c_void, size: usize, align: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    let held = LIVE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .remove(&(ptr as usize));
+    assert_eq!(
+        held,
+        Some((size, align)),
+        "freed with another size or alignment"
+    );
+    // SAFETY: allocated in `allocate` with this layout, checked above.
+    unsafe {
+        dealloc(
+            ptr.cast(),
+            Layout::from_size_align_unchecked(size.max(1), align),
+        )
+    };
+}
+
+/// The allocator a decoder or encoder is made with: none, or the counting
+/// one above, its functions sometimes missing.
+fn allocator(p: &mut Pick) -> Option<Block> {
+    if !p.bool() {
+        return None;
+    }
+    // SAFETY: as in `out`.
+    let mut a: pnj2k_allocator = unsafe { zeroed() };
+    a.allocate = (p.int(0u8..=7) != 7).then_some(allocate as _);
+    a.deallocate = (p.int(0u8..=7) != 7).then_some(deallocate as _);
+    Some(versioned(p, &a))
+}
+
+fn ptr_of<T>(block: &Option<Block>) -> *const T {
+    block.as_ref().map_or(null(), |b| b.at())
+}
+
+/// Parse limits that hold a decode to the fuzzer's time and memory, smaller
+/// still where the input says.
+fn parse_params(p: &mut Pick) -> pnj2k_parse_params {
+    // SAFETY: as in `out`.
+    let mut params: pnj2k_parse_params = unsafe { zeroed() };
+    params.mode = p.rarely(1..=2);
+    params.max_area = 1 << (20 - p.rarely(0..=16));
+    params.max_components = 8 - p.rarely(0..=7);
+    params.max_tiles = 1024 >> p.rarely(0..=10);
+    params.max_code_blocks = 1 << (14 - p.rarely(0..=14));
+    params.max_decoded_bytes = 64 << (20 - p.rarely(0..=20));
+    params.max_width = p.rarely(1..=4096);
+    params.max_height = p.rarely(1..=4096);
+    params.max_progression_volumes = p.rarely(1..=64);
+    params.max_layout_bytes = p.rarely(1..=1 << 24);
+    params
+}
+
+fn decode_params(
+    p: &mut Pick,
+    parse: *const pnj2k_parse_params,
+    cancel: *const pnj2k_cancel,
+) -> pnj2k_decode_params {
+    // SAFETY: as in `out`.
+    let mut params: pnj2k_decode_params = unsafe { zeroed() };
+    params.parse = parse;
+    params.cancel = cancel;
+    params.reduce = p.rarely(1..=40);
+    params.first_component = p.rarely(1..=9);
+    params.component_count = p.rarely(1..=9);
+    params.format = p.rarely(1..=9);
+    params.flags = p.rarely(1..=63) | (p.rarely(0..=7) << 5);
+    params.layers = p.rarely(1..=70000);
+    if p.int(0u8..=3) == 3 {
+        params.region_x = p.int(0..=300);
+        params.region_y = p.int(0..=300);
+        params.region_width = p.int(0..=300);
+        params.region_height = p.int(0..=300);
+    }
+    params.threads = p.rarely(1..=3);
+    params.reserved = u32::from(p.int(0u8..=31) == 31);
+    params
+}
+
+/// Where a decode writes: the library's memory (pixels NULL), or the
+/// caller's, of a stride and size near what `info` asks, or anything where
+/// nothing is known. The pixels' block, where the caller's, is the second.
+fn image(p: &mut Pick, info: Option<&pnj2k_image>) -> (Block, Option<Block>) {
+    // SAFETY: as in `out`.
+    let mut image: pnj2k_image = unsafe { zeroed() };
+    let mut pixels = None;
+    if p.int(0u8..=3) != 3 {
+        let (stride, size) = match info {
+            Some(i) => (i.stride, i.size),
+            None => (p.int(0..=1024), p.int(0..=1 << 16)),
+        };
+        let stride = match p.int(0u8..=7) {
+            0..=3 => stride,
+            4 => 0,
+            5 => stride + p.int(1..=64),
+            6 => stride.saturating_sub(1),
+            _ => p.int(0..=usize::MAX),
+        };
+        let rows = usize::try_from(info.map_or(1, |i| i.height)).unwrap_or(1);
+        let need = match (stride, info) {
+            (0, _) | (_, None) => size,
+            (s, Some(i)) => s
+                .saturating_mul(rows.saturating_sub(1))
+                .saturating_add(i.stride),
+        };
+        let len = match p.int(0u8..=7) {
+            0..=4 => need,
+            5 => need + p.int(1..=64),
+            6 => need.saturating_sub(p.int(1..=64)),
+            _ => p.int(0..=1 << 16),
+        }
+        .min(1 << 28);
+        let block = Block::new(len);
+        image.pixels = block.at();
+        image.size = len;
+        image.stride = stride;
+        pixels = Some(block);
+    }
+    (versioned(p, &image), pixels)
+}
+
+/// Gives back a decode's image where the library's memory holds it.
+fn free_image(image: &Block) {
+    // SAFETY: the image the decode wrote, freed once.
+    unsafe { pnj2k_image_free(image.at()) };
+}
+
+fn decode(p: &mut Pick, data: &[u8]) {
+    let alloc = allocator(p);
+    // SAFETY: NULL or an allocator struct of the size it claims.
+    let dec = unsafe { pnj2k_decoder_new(ptr_of(&alloc)) };
+    if dec.is_null() {
+        return;
+    }
+    let parse_value = parse_params(p);
+    let parse = versioned(p, &parse_value);
+    let cut = match p.int(0u8..=3) {
+        0..=2 => data.len(),
+        _ => data.len() * usize::from(p.int(0u8..=254)) / 255,
+    };
+    let mut cs = null_mut();
+    // SAFETY: valid decoder, data, params and out pointer.
+    let parsed = unsafe { pnj2k_codestream_parse(dec, data.as_ptr(), cut, parse.at(), &mut cs) };
+    if parsed == PNJ2K_OK {
+        describe(p, dec, cs, &data[..cut]);
+        let mut held = cut;
+        if p.bool() {
+            // SAFETY: valid decoder and codestream; `data` opens with the
+            // bytes it was parsed from.
+            if unsafe { pnj2k_codestream_extend(dec, cs, data.as_ptr(), data.len()) } == PNJ2K_OK {
+                held = data.len();
+            }
+        }
+        decode_parsed(p, dec, cs, &data[..held], &parse);
+        // SAFETY: the codestream the parse made, freed once.
+        unsafe { pnj2k_codestream_free(cs) };
+    } else {
+        assert!(cs.is_null());
+        let params_value = decode_params(p, parse.at(), null());
+        let params = versioned(p, &params_value);
+        let (img, _pixels) = image(p, None);
+        // SAFETY: valid decoder, data, params and image.
+        if unsafe { pnj2k_decode(dec, data.as_ptr(), cut, params.at(), img.at()) } == PNJ2K_OK {
+            free_image(&img);
+        }
+    }
+    // SAFETY: valid decoder.
+    text(unsafe { pnj2k_decoder_last_error(dec) });
+    warnings(p, dec);
+    // SAFETY: the decoder made above, freed once.
+    unsafe { pnj2k_decoder_free(dec) };
+}
+
+/// Everything a codestream says of itself, and one index past each list.
+fn describe(p: &mut Pick, dec: *mut pnj2k_decoder, cs: *mut pnj2k_codestream, data: &[u8]) {
+    let info = out::<pnj2k_info>(p);
+    // SAFETY: valid codestream and out struct, as in every call below.
+    let components = unsafe {
+        if pnj2k_codestream_info(cs, info.at()) == PNJ2K_OK {
+            read_back::<pnj2k_info>(&info).components as usize
+        } else {
+            0
+        }
+    };
+    for i in 0..=components.min(16) {
+        let c = out::<pnj2k_component>(p);
+        // SAFETY: as above.
+        unsafe { pnj2k_codestream_component(cs, i, c.at()) };
+    }
+    // SAFETY: as above.
+    let comments = unsafe { pnj2k_codestream_comment_count(cs) };
+    for i in 0..=comments.min(16) {
+        let c = out::<pnj2k_comment>(p);
+        // SAFETY: as above.
+        if unsafe { pnj2k_codestream_comment(cs, i, c.at()) } == PNJ2K_OK {
+            let comment = read_back::<pnj2k_comment>(&c);
+            if comment.len > 0 && c.len >= size_of::<pnj2k_comment>() {
+                // SAFETY: the comment's bytes live as long as the codestream.
+                let bytes = unsafe { std::slice::from_raw_parts(comment.data, comment.len) };
+                let _ = bytes.iter().map(|&b| usize::from(b)).sum::<usize>();
+            }
+        }
+    }
+    let reach = out::<pnj2k_reach>(p);
+    // SAFETY: valid decoder, codestream, data and out struct.
+    unsafe { pnj2k_codestream_reach(dec, cs, data.as_ptr(), data.len(), reach.at()) };
+}
+
+fn decode_parsed(
+    p: &mut Pick,
+    dec: *mut pnj2k_decoder,
+    cs: *mut pnj2k_codestream,
+    data: &[u8],
+    parse: &Block,
+) {
+    let cancel = (p.int(0u8..=7) == 7).then(|| pnj2k_cancel_new());
+    if let Some(token) = cancel {
+        if p.bool() {
+            // SAFETY: the token made above.
+            unsafe { pnj2k_cancel_raise(token) };
+        }
+    }
+    let params_value = decode_params(p, parse.at(), cancel.unwrap_or(null_mut()));
+    let params = versioned(p, &params_value);
+    let info_out = out::<pnj2k_image>(p);
+    // SAFETY: valid decoder, codestream, params and out struct.
+    let info = (unsafe { pnj2k_codestream_image_info(dec, cs, params.at(), info_out.at()) }
+        == PNJ2K_OK)
+        .then(|| read_back::<pnj2k_image>(&info_out));
+    match p.int(0u8..=3) {
+        0 | 1 => {
+            let (img, _pixels) = image(p, info.as_ref());
+            // SAFETY: valid decoder, codestream, data, params and image.
+            let s = unsafe {
+                if p.int(0u8..=1) == 0 {
+                    pnj2k_codestream_decode(
+                        dec,
+                        cs,
+                        data.as_ptr(),
+                        data.len(),
+                        params.at(),
+                        img.at(),
+                    )
+                } else {
+                    pnj2k_decode(dec, data.as_ptr(), data.len(), params.at(), img.at())
+                }
+            };
+            if s == PNJ2K_OK {
+                free_image(&img);
+            }
+        }
+        _ => {
+            let mut planes = null_mut();
+            // SAFETY: valid decoder, codestream, data, params and out pointer.
+            let s = unsafe {
+                if p.bool() {
+                    pnj2k_codestream_decode_planes(
+                        dec,
+                        cs,
+                        data.as_ptr(),
+                        data.len(),
+                        params.at(),
+                        &mut planes,
+                    )
+                } else {
+                    pnj2k_decode_planes(dec, data.as_ptr(), data.len(), params.at(), &mut planes)
+                }
+            };
+            if s == PNJ2K_OK {
+                // SAFETY: the planes the decode made, freed once.
+                unsafe {
+                    let count = pnj2k_planes_count(planes);
+                    for i in 0..=count {
+                        let plane = out::<pnj2k_plane>(p);
+                        pnj2k_planes_get(planes, i, plane.at());
+                    }
+                    pnj2k_planes_free(planes);
+                }
+            } else {
+                assert!(planes.is_null());
+            }
+        }
+    }
+    if let Some(token) = cancel {
+        // SAFETY: the token made above, freed once, after the decode.
+        unsafe {
+            pnj2k_cancel_is_raised(token);
+            pnj2k_cancel_reset(token);
+            pnj2k_cancel_free(token);
+        }
+    }
+    let reach = out::<pnj2k_reach>(p);
+    // SAFETY: valid decoder and out struct.
+    unsafe { pnj2k_decoder_reach(dec, reach.at()) };
+}
+
+/// Every warning the last decode gave, and one past them.
+fn warnings(p: &mut Pick, dec: *mut pnj2k_decoder) {
+    // SAFETY: valid decoder and out structs.
+    unsafe {
+        let count = pnj2k_decoder_warning_count(dec);
+        for i in 0..=count.min(64) {
+            let w = out::<pnj2k_warning>(p);
+            pnj2k_decoder_warning(dec, i, w.at());
+        }
+    }
+}
+
+fn probe(p: &mut Pick, data: &[u8]) {
+    let info = out::<pnj2k_info>(p);
+    // SAFETY: valid data and out struct.
+    unsafe { pnj2k_probe(data.as_ptr(), data.len(), info.at()) };
+    text(pnj2k_version());
+    text(pnj2k_status_message(p.int(0..=u32::MAX)));
+    assert_eq!(pnj2k_abi_version(), PNJ2K_ABI_VERSION);
+}
+
+/// The blocks a set of parameters points into, held until the call.
+type Held = Vec<Block>;
+
+/// An array of `n` elements, NULL where `n` is 0.
+fn array_of<T>(held: &mut Held, p: &mut Pick, values: &[T]) -> *const T {
+    if values.is_empty() {
+        return null();
+    }
+    let block = versioned_array(p, values);
+    let at = block.at();
+    held.push(block);
+    at
+}
+
+/// Plain values, as many as `n`, from the input.
+fn plain<T: Copy>(held: &mut Held, values: &[T]) -> *const T {
+    if values.is_empty() {
+        return null();
+    }
+    let len = size_of::<T>() * values.len();
+    let block = Block::new(len);
+    // SAFETY: the block holds `len` bytes, aligned for `T`.
+    unsafe { ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), block.ptr, len) };
+    let at = block.at();
+    held.push(block);
+    at
+}
+
+fn encode_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_encode_params {
+    // SAFETY: as in `out`.
+    let mut e: pnj2k_encode_params = unsafe { zeroed() };
+    if p.int(0u8..=3) == 3 {
+        let mut text = data[..data.len().min(p.int(0..=40))].to_vec();
+        text.retain(|&b| b != 0);
+        text.push(0);
+        let block = Block::of(&text);
+        e.comment = block.at();
+        held.push(block);
+    }
+    e.flags = p.rarely(0..=31) << 16 | p.rarely(0..=31);
+    e.content = p.rarely(1..=4);
+    e.weighting = p.rarely(1..=5);
+    e.pixels_per_degree = p.f64() as f32;
+    e.resize_width = p.rarely(1..=40);
+    e.resize_height = p.rarely(1..=40);
+    e.rate = if p.bool() { p.f64() as f32 } else { 0.0 };
+    e.quality_cap = if p.bool() { p.f64() as f32 } else { 0.0 };
+    e.preset = p.rarely(1..=2);
+    e.reserved = u32::from(p.int(0u8..=31) == 31);
+    if p.bool() {
+        let cs = codestream_params(p, held);
+        e.codestream = array_of(held, p, &[cs]);
+    }
+    if p.int(0u8..=3) == 3 {
+        let j = jp2_params(p, data, held);
+        e.jp2 = array_of(held, p, &[j]);
+    }
+    e
+}
+
+fn codestream_params(p: &mut Pick, held: &mut Held) -> pnj2k_codestream_params {
+    // SAFETY: as in `out`.
+    let mut c: pnj2k_codestream_params = unsafe { zeroed() };
+    c.fields = if p.int(0u8..=15) == 15 {
+        p.int(0..=u64::MAX)
+    } else {
+        p.int(0..=(1 << 20) - 1)
+    };
+    c.tile_width = p.rarely(1..=64);
+    c.tile_height = p.rarely(1..=64);
+    c.tile_parts = p.rarely(1..=4);
+    c.tile_allocation = p.rarely(1..=3);
+    c.levels = p.rarely(1..=34);
+    c.colour_transform = p.rarely(1..=3);
+    c.block_width = p.rarely(1..=128);
+    c.block_height = p.rarely(1..=128);
+    c.block_style = p.rarely(1..=127);
+    c.progression = p.rarely(1..=6);
+    c.quantisation_style = p.rarely(1..=4);
+    c.guard_bits = p.rarely(1..=9);
+    c.markers = p.rarely(1..=255);
+    c.profile = p.rarely(1..=4);
+    c.step = if p.bool() { p.f64() } else { 0.0 };
+    // Pairs of exponents: `2 * precinct_count` bytes.
+    let precincts: Vec<u8> = (0..2 * p.rarely(1usize..=4))
+        .map(|_| p.int(0..=16))
+        .collect();
+    c.precincts = plain(held, &precincts);
+    c.precinct_count = precincts.len() / 2;
+    let changes: Vec<pnj2k_progression_change> = (0..p.rarely(1..=3))
+        .map(|_| {
+            // SAFETY: as in `out`.
+            let mut ch: pnj2k_progression_change = unsafe { zeroed() };
+            ch.progression = p.int(0..=5);
+            ch.resolution_start = p.int(0..=6);
+            ch.resolution_end = p.int(0..=7);
+            ch.component_start = p.int(0..=5);
+            ch.component_end = p.int(0..=6);
+            ch.layer_end = p.int(0..=6);
+            ch
+        })
+        .collect();
+    c.progression_changes = array_of(held, p, &changes);
+    c.progression_change_count = changes.len();
+    let layers: Vec<pnj2k_layer> = (0..p.rarely(1..=5))
+        .map(|_| {
+            // SAFETY: as in `out`.
+            let mut l: pnj2k_layer = unsafe { zeroed() };
+            l.kind = p.int(0..=4);
+            l.value = p.f64();
+            l.reserved = u32::from(p.int(0u8..=31) == 31);
+            l
+        })
+        .collect();
+    c.layers = array_of(held, p, &layers);
+    c.layer_count = layers.len();
+    let components: Vec<pnj2k_component_params> = (0..p.rarely(1..=3))
+        .map(|_| {
+            // SAFETY: as in `out`.
+            let mut k: pnj2k_component_params = unsafe { zeroed() };
+            k.fields = p.int(0..=63);
+            k.component = p.int(0..=5);
+            k.levels = p.int(0..=8);
+            k.reversible = p.int(0..=2);
+            k.block_width = 1 << p.int(1..=7);
+            k.block_height = 1 << p.int(1..=7);
+            k.block_style = p.int(0..=127);
+            k.quantisation_style = p.int(0..=3);
+            k.guard_bits = p.int(0..=8);
+            k.step = p.f64();
+            let own: Vec<u8> = (0..2 * p.int(0usize..=2)).map(|_| p.int(0..=16)).collect();
+            k.precincts = plain(held, &own);
+            k.precinct_count = own.len() / 2;
+            k
+        })
+        .collect();
+    c.components = array_of(held, p, &components);
+    c.component_count = components.len();
+    if p.int(0u8..=3) == 3 {
+        // SAFETY: as in `out`.
+        let mut roi: pnj2k_roi = unsafe { zeroed() };
+        let rects: Vec<u32> = (0..4 * p.int(0usize..=2)).map(|_| p.int(0..=80)).collect();
+        roi.rects = plain(held, &rects);
+        roi.rect_count = rects.len() / 4;
+        if p.bool() {
+            roi.mask_width = p.int(1..=48);
+            roi.mask_height = p.int(1..=48);
+            let mask = p.bytes((roi.mask_width * roi.mask_height) as usize);
+            roi.mask = plain(held, &mask);
+        }
+        let comps: Vec<u16> = (0..p.int(0..=3)).map(|_| p.int(0..=5)).collect();
+        roi.components = plain(held, &comps);
+        roi.component_count = comps.len();
+        c.roi = array_of(held, p, &[roi]);
+    }
+    let comments: Vec<pnj2k_comment> = (0..p.rarely(1..=2))
+        .map(|_| {
+            // SAFETY: as in `out`.
+            let mut m: pnj2k_comment = unsafe { zeroed() };
+            let n = p.int(0..=16);
+            let bytes = p.bytes(n);
+            m.data = plain(held, &bytes);
+            m.len = bytes.len();
+            m.registration = p.int(0..=2);
+            m
+        })
+        .collect();
+    c.comments = array_of(held, p, &comments);
+    c.comment_count = comments.len();
+    let registration: Vec<u16> = (0..2 * p.rarely(1usize..=5))
+        .map(|_| p.int(0..=u16::MAX))
+        .collect();
+    c.registration = plain(held, &registration);
+    c.registration_count = registration.len() / 2;
+    c
+}
+
+fn jp2_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_jp2_params {
+    // SAFETY: as in `out`.
+    let mut j: pnj2k_jp2_params = unsafe { zeroed() };
+    j.flags = p.rarely(1..=15);
+    j.enumerated = p.rarely(1..=20);
+    if p.int(0u8..=3) == 3 {
+        let icc = &data[..data.len().min(p.int(0..=512))];
+        j.icc = plain(held, icc);
+        j.icc_len = icc.len();
+    }
+    if p.int(0u8..=3) == 3 {
+        let columns: Vec<u8> = (0..p.int(1..=3)).map(|_| p.int(0..=255)).collect();
+        let values: Vec<i64> = (0..columns.len() * p.int(0..=8))
+            .map(|_| p.int(-300..=300))
+            .collect();
+        j.palette_columns = plain(held, &columns);
+        j.palette_column_count = columns.len();
+        j.palette_values = plain(held, &values);
+        j.palette_value_count = values.len();
+    }
+    let mapping: Vec<pnj2k_channel_mapping> = (0..p.rarely(1..=4))
+        .map(|_| {
+            // SAFETY: as in `out`.
+            let mut m: pnj2k_channel_mapping = unsafe { zeroed() };
+            m.component = p.int(0..=5);
+            m.palette_column = p.int(-1..=3);
+            m
+        })
+        .collect();
+    j.mapping = array_of(held, p, &mapping);
+    j.mapping_count = mapping.len();
+    let channels: Vec<pnj2k_channel_definition> = (0..p.rarely(1..=5))
+        .map(|_| {
+            // SAFETY: as in `out`.
+            let mut d: pnj2k_channel_definition = unsafe { zeroed() };
+            d.channel = p.int(0..=5);
+            d.kind = [0, 1, 2, 3, 65535][usize::from(p.int(0u8..=4))];
+            d.association = [0, 1, 2, 3, 65535][usize::from(p.int(0u8..=4))];
+            d
+        })
+        .collect();
+    j.channels = array_of(held, p, &channels);
+    j.channel_count = channels.len();
+    for resolution in [&mut j.capture_resolution, &mut j.display_resolution] {
+        if p.int(0u8..=3) == 3 {
+            // SAFETY: as in `out`.
+            let mut r: pnj2k_resolution = unsafe { zeroed() };
+            r.vertical_numerator = p.int(0..=u32::MAX);
+            r.vertical_denominator = p.int(0..=u32::MAX);
+            r.vertical_exponent = p.int(-130..=130);
+            r.horizontal_numerator = p.int(0..=u32::MAX);
+            r.horizontal_denominator = p.int(0..=u32::MAX);
+            r.horizontal_exponent = p.int(-130..=130);
+            *resolution = array_of(held, p, &[r]);
+        }
+    }
+    j
+}
+
+/// Encodes into a buffer and, where that works, decodes the buffer back
+/// and gives it back.
+fn encode_into(
+    p: &mut Pick,
+    call: impl FnOnce(*mut pnj2k_encoder, *const pnj2k_encode_params, *mut pnj2k_buffer) -> pnj2k_status,
+    data: &[u8],
+) {
+    let alloc = allocator(p);
+    // SAFETY: NULL or an allocator struct of the size it claims.
+    let enc = unsafe { pnj2k_encoder_new(ptr_of(&alloc)) };
+    if enc.is_null() {
+        return;
+    }
+    let mut held = Held::new();
+    let params = p
+        .bool()
+        .then(|| encode_params(p, data, &mut held))
+        .map(|e| versioned(p, &e));
+    let buf = out::<pnj2k_buffer>(p);
+    if call(enc, ptr_of(&params), buf.at()) == PNJ2K_OK {
+        let bytes = read_back::<pnj2k_buffer>(&buf);
+        // SAFETY: a decoder with the library's allocator, the buffer's
+        // bytes, and an image for the library to allocate.
+        unsafe {
+            let dec = pnj2k_decoder_new(null());
+            let parse_value = parse_params(p);
+            let parse = versioned(p, &parse_value);
+            let params_value = decode_params(p, parse.at(), null());
+            let params = versioned(p, &params_value);
+            let (img, _pixels) = image(p, None);
+            if pnj2k_decode(dec, bytes.data, bytes.len, params.at(), img.at()) == PNJ2K_OK {
+                free_image(&img);
+            }
+            pnj2k_decoder_free(dec);
+            pnj2k_buffer_free(buf.at());
+        }
+    }
+    // SAFETY: valid encoder.
+    text(unsafe { pnj2k_encoder_last_error(enc) });
+    drop(held);
+    // SAFETY: the encoder made above, freed once.
+    unsafe { pnj2k_encoder_free(enc) };
+}
+
+fn encode(p: &mut Pick, data: &[u8]) {
+    let width: u32 = p.int(1..=48) - p.rarely(1..=1);
+    let height: u32 = p.int(1..=48) - p.rarely(1..=1);
+    let channels: u32 = p.int(1..=5) + p.rarely(1..=12);
+    let bits: u32 = if p.bool() {
+        p.int(9..=16)
+    } else {
+        p.rarely(1..=40)
+    };
+    let sample = if bits > 8 { 2 } else { 1 };
+    let row = width as usize * channels as usize * sample;
+    let stride = match p.int(0u8..=7) {
+        0..=4 => 0,
+        5 => row + p.int(1..=16),
+        6 => row,
+        _ => row.saturating_sub(1),
+    };
+    let rows = height.saturating_sub(1) as usize;
+    let need = if stride == 0 {
+        row * height as usize
+    } else {
+        stride * rows + row
+    };
+    let len = match p.int(0u8..=7) {
+        0..=5 => need,
+        6 => need + p.int(1..=16),
+        _ => need.saturating_sub(1),
+    };
+    let pixels = Block::cycled(data, len);
+    // SAFETY: as in `out`.
+    let mut src: pnj2k_source = unsafe { zeroed() };
+    src.pixels = pixels.at();
+    src.size = len;
+    src.stride = stride;
+    src.width = width;
+    src.height = height;
+    src.channels = channels;
+    src.bits = bits;
+    let src = versioned(p, &src);
+    if p.int(0u8..=3) == 3 {
+        let (img, _out) = image(p, None);
+        let alloc = allocator(p);
+        // SAFETY: NULL or an allocator struct of the size it claims; a
+        // source, sizes and an image, each of the size it claims.
+        unsafe {
+            let enc = pnj2k_encoder_new(ptr_of(&alloc));
+            if !enc.is_null() {
+                let w = p.int(0..=64);
+                let h = p.int(0..=64);
+                if pnj2k_resize(enc, src.at(), w, h, p.int(0..=4), img.at()) == PNJ2K_OK {
+                    free_image(&img);
+                }
+                pnj2k_encoder_free(enc);
+            }
+        }
+        return;
+    }
+    // SAFETY: a valid encoder, source, params or NULL, and buffer.
+    encode_into(
+        p,
+        |enc, params, buf| unsafe { pnj2k_encode(enc, src.at(), params, buf) },
+        data,
+    );
+}
+
+fn encode_components(p: &mut Pick, data: &[u8]) {
+    let width: u32 = p.int(1..=40);
+    let height: u32 = p.int(1..=40);
+    let mut samples = Held::new();
+    let components: Vec<pnj2k_component_source> = (0..p.int(1..=4) + p.rarely(1..=2))
+        .map(|_| {
+            // SAFETY: as in `out`.
+            let mut c: pnj2k_component_source = unsafe { zeroed() };
+            c.sample_type = p.int(0..=3) + p.rarely(1..=1);
+            c.dx = p.rarely(1..=4);
+            c.dy = p.rarely(1..=4);
+            let (dx, dy) = (c.dx.max(1), c.dy.max(1));
+            c.width = width.div_ceil(dx) + p.rarely(1..=1);
+            c.height = height.div_ceil(dy) - p.rarely(1..=1).min(height.div_ceil(dy));
+            c.precision = p.int(1..=16) + p.rarely(1..=24);
+            c.is_signed = u32::from(p.bool());
+            let size = if c.sample_type % 2 == 0 { 4 } else { 8 };
+            let row = c.width as usize * size;
+            c.stride = match p.int(0u8..=5) {
+                0..=3 => 0,
+                4 => row + size * p.int(1..=4),
+                _ => row + 1,
+            };
+            let rows = c.height.saturating_sub(1) as usize;
+            let need = if c.stride == 0 {
+                row * c.height as usize
+            } else {
+                c.stride * rows + row
+            };
+            let len = if p.int(0u8..=7) == 7 {
+                need.saturating_sub(1)
+            } else {
+                need
+            };
+            let block = Block::cycled(data, len);
+            c.samples = block.at();
+            c.size = len;
+            samples.push(block);
+            c
+        })
+        .collect();
+    let array = versioned_array(p, &components);
+    // SAFETY: as in `out`.
+    let mut image: pnj2k_components = unsafe { zeroed() };
+    image.width = width;
+    image.height = height;
+    image.components = array.at();
+    image.count = components.len();
+    let image = versioned(p, &image);
+    // SAFETY: a valid encoder, image, params or NULL, and buffer.
+    encode_into(
+        p,
+        |enc, params, buf| unsafe { pnj2k_encode_components(enc, image.at(), params, buf) },
+        data,
+    );
+    drop(samples);
+}

@@ -1,0 +1,32 @@
+[package]
+name = "pnj2k-fuzz-capi"
+description = "A cargo-fuzz target for pnj2k's C API"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.12"
+pnj2k-capi = { path = "../../crates/pnj2k-capi" }
+
+# Apart from the other targets: the C API's crate builds a DLL beside its
+# library, which on MSVC links only without cargo fuzz's `/include:main`
+# (see build.rs), and the others keep building as they did.
+[workspace]
+members = ["."]
+
+# As the other targets': overflow checks and debug assertions under -O too.
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "capi"
+path = "fuzz_targets/capi.rs"
+test = false
+doc = false
+bench = false

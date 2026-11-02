@@ -140,15 +140,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: fuzz
+          workspaces: |
+            fuzz
+            fuzz/capi
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
       - run: cargo fmt --check
         working-directory: fuzz
+      - run: cargo fmt --check
+        working-directory: fuzz/capi
       # cargo fuzz build has no --locked: fetching with it first fails where
-      # fuzz/Cargo.lock would change, and the build then uses the lock as is.
+      # a Cargo.lock would change, and the build then uses the lock as is.
       - run: cargo fetch --locked
         working-directory: fuzz
+      - run: cargo fetch --locked
+        working-directory: fuzz/capi
       - run: cargo fuzz build
         working-directory: fuzz
+      - run: cargo fuzz build --fuzz-dir fuzz/capi

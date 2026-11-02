@@ -203,18 +203,30 @@ cargo nextest run -p pnj2k-oracle --features openjpeg --release --run-ignored on
 
 ## Fuzzing
 
-`fuzz/` holds [cargo-fuzz] targets in a workspace of its own. Fuzzing
-needs a nightly toolchain:
+`fuzz/` holds [cargo-fuzz] targets in a workspace of its own, and
+`fuzz/capi/` the C API's target in another. Fuzzing needs a nightly
+toolchain:
 
 ```
 cd fuzz
 cargo +nightly fuzz run -O decode -- -timeout=20 -rss_limit_mb=4096
 ```
 
-The workspace builds with overflow checks and debug assertions, which
-`cargo fuzz -O` otherwise turns off (its `[profile.release]`): an
+Both workspaces build with overflow checks and debug assertions, which
+`cargo fuzz -O` otherwise turns off (their `[profile.release]`): an
 overflow that wraps would leave nothing for the fuzzer to see. They cost
 the decode target about a tenth of its speed.
+
+The C API's target runs from the repository's root:
+
+```
+cargo +nightly fuzz run -O --fuzz-dir fuzz/capi capi -- -timeout=30 -rss_limit_mb=4096
+```
+
+On Windows add `--no-include-main-msvc` to its builds and runs: its
+dependency on `pnj2k-capi` builds that crate's DLL too, which does not
+link with the `/include:main` cargo fuzz hands every link there, so its
+build script hands it to the fuzz binary alone.
 
 Each target reads its input as follows:
 
@@ -225,12 +237,15 @@ Each target reads its input as follows:
 | `extend` | Bytes 0 and 1: two places to cut the data, in 255ths of its length. Byte 2: bits 0-1 the levels discarded, bit 2 fixed point, bit 3 planes, bits 4-5 one less than the threads the decodes spread over. The rest: the codestream | A codestream extended over the three prefixes decodes each as one parsed afresh does, and its reach is the decode's |
 | `region` | Bytes 0 and 1: as `decode`'s. Bytes 2 to 5: the region's left edge, top edge, width and height, in 255ths of the image's as decoded. Byte 6: bits 0-1 one less than the threads the region's decode spreads over. The rest: the codestream | A region decodes, over any threads, to the pixels, or the samples of each plane, that a decode of the whole image on one thread has there |
 | `icc` | Byte 0: bits 0-1 the image's channels less 1 (grey, grey and alpha, RGB, RGBA), bit 2 16-bit output, bit 3 strict mode, bit 4 an enumerated colour space (the next four bytes) rather than an ICC profile. The rest: the profile, in the colour specification box of a JP2 file around a small lossless codestream of that many channels | A conversion to sRGB never panics, gives the shape `decoded_shape` gives or fails as it does, and gives the same pixels again |
+| `capi` (`fuzz/capi`) | Byte 0: twice it, the bytes after it that choose the calls, every choice its first value once they run out. The choices: whether the caller's allocator refuses and when; decoding (parse, describe, extend, decode into the caller's buffer or the library's, or into planes, by codestream or by bytes, with a cancellation token), encoding (interleaved rows or planar components, with or without parameters, codestream parameters and JP2 parameters), resizing, or probing; and every struct's size, buffer's size and stride, flag and parameter array. The rest: the codestream, or the samples, repeated | Under AddressSanitizer, no call reads or writes past what a pointer claims, on either side; every struct a call fills comes back as its size says; the library gives back through the caller's allocator, with the size and alignment it took, all it took from it |
 | `encode` | Byte 0: even for Second Life's upload profile, odd for Part 1's parameters. For the profile, bytes 1 and 2: width and height less 1, modulo 128; byte 3: channels less 1, modulo 5; bytes 4 and 5: flags for the wavelet, content, weighting, packet lengths, fill, row flip, quality cap and resize. For Part 1, bytes 1 to 12: the image's size, components, precision, sign and origin, and the levels, code-blocks and style, progression and tile-parts, markers, layers, quantisation, tiles, region of interest, profile and JP2 output. The rest: samples, repeated to fill the image | The codestream parses and decodes in strict mode at every discard (and, for Part 1, with every number of layers), each of the profile's layers ends where the encoder reports, and a lossless encode decodes to the image; Part 1's parameters the encoder refuses as such are passed over |
 
 Corpus directories (`fuzz/corpus/<target>`) are never committed. Seed
 `parse` with codestreams as they are; `decode`, `extend` and `region` with
 the same codestreams behind their parameter bytes; `icc` with ICC profiles
-behind its byte (`\000` for grey, `\002` for RGB); `encode` needs no seeds.
+behind its byte (`\000` for grey, `\002` for RGB); `capi` with the same
+codestreams behind a `\000`, which decodes each with every default;
+`encode` needs no seeds.
 `cargo xtask seed` seeds `parse`, `decode`, `extend` and `region` from
 every JPEG 2000 file of the test data (`cargo xtask testdata`), the
 conformance files and the nonregression files, each behind parameter
