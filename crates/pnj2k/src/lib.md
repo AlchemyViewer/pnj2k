@@ -131,6 +131,12 @@ past it a decode warns rather than fails. Where the system refuses memory
 for a decode's samples or working planes, the decode fails with
 [`Error::OutOfMemory`].
 
+A decode's time follows the coding passes its packet headers claim, which
+T.800 requires decoded however few bytes lie behind them, so a small file
+can take as long as a real image of its size. A caller that must bound it
+lowers [`Limits::max_area`] or [`Limits::max_decoded_bytes`], or raises
+the flag it gives [`DecodeRequest::cancel`].
+
 ```rust
 let grey = vec![128u8; 8 * 8];
 let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())

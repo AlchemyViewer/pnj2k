@@ -131,6 +131,12 @@ fn main() -> Result<(), pnj2k::Error> {
 Where the system refuses memory for a decode's samples or working planes,
 the decode fails with `Error::OutOfMemory` rather than aborting.
 
+A decode's time follows the coding passes its packet headers claim, which
+T.800 requires decoded however few bytes lie behind them, so a small file
+can take as long as a real image of its size. A caller that must bound it
+lowers `max_area` or `max_decoded_bytes`, or raises the flag it gives
+`DecodeRequest::cancel`.
+
 ## Encoding
 
 An `Encoder` writes a codestream, or a JP2 file (`EncodeParams::jp2`), from

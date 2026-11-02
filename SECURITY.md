@@ -35,7 +35,8 @@ Each of these is a security bug there:
 
 - a crash, a panic or an abort;
 - a read or write outside a buffer;
-- a hang, or work out of proportion to the input's size;
+- a hang, or work out of proportion to the input's size, but for the
+  coding passes T.800 requires decoded (below);
 - memory use past what the `Limits` given to a parse or decode allow
   (below).
 
@@ -67,3 +68,19 @@ image allows: packets or tile layouts past four for each of the image's
 samples and 2^20 more, steps of its layers' searches past 16 for each
 sample and 2^24 more, or a resize to more pixels than 64 times the
 image's and 2048 by 2048 together.
+
+## Decoding time
+
+A decode's time follows the coding passes its packet headers claim, not
+the bytes behind them. T.800 D.4.1 has a decoder decode every pass a
+header signals, reading 0xFF where the pass's bytes run out, and T.803's
+compliance class 2 asks for up to 88 passes of each code-block of an image
+of 16,384 by 16,384 samples. A few bytes of packet header can claim that
+many passes for a 64 by 64 code-block, so a small file can take as long
+to decode as a real image of its size: on one thread, about 2 to 4
+minutes for a file of about 1 MB that claims the 1 GiB of samples the
+default `Limits` allow. That is not a security bug. A caller that must
+bound a decode's time sets a smaller `max_area` or `max_decoded_bytes`,
+spreads the decode over threads, or raises its cancellation flag
+(`DecodeRequest::cancel`, or `pnj2k_cancel_raise` in C), which a decode
+checks before each tile and each code-block.

@@ -78,6 +78,18 @@ A decode reserves its output and working planes before it fills them.
 Where the system refuses that memory, the decode fails with
 `Error::OutOfMemory` rather than aborting.
 
+The limits bound a decode's memory, and its time only through it. A
+decode decodes every coding pass the packet headers give a code-block,
+as T.800 D.4.1 requires, with 0xFF where the pass's bytes run out; T.803
+A.1.6 asks a decoder of compliance class 2 for up to 88 passes of each
+code-block. A few bytes of header give a 64 by 64 code-block that many,
+so a small file can take as long to decode as a real image of its size:
+about 2 to 4 minutes on one thread for one of about 1 MB that claims the
+1 GiB of samples the default limits allow. A smaller `max_area` or
+`max_decoded_bytes` bounds that time, and so does
+`DecodeRequest::cancel`, whose flag a decode checks before each tile and
+each code-block.
+
 ## Truncation
 
 A codestream cut anywhere after its main header decodes, in lenient mode,
