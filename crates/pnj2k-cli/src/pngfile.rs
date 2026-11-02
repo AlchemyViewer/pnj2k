@@ -9,10 +9,14 @@ use crate::raster::{Input, InputSamples, Raster, Samples};
 /// The eight bytes every PNG file starts with.
 const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-/// How many times its compressed size a PNG's pixels may be. Deflate
-/// expands by at most 1032 times; a file claiming more pixels than that
-/// cannot hold them, and is refused before its buffer is allocated.
+/// How many times its compressed size a PNG's scanlines may be, before
+/// they are expanded to bytes. Deflate expands by at most 1032 times; a
+/// file claiming more scanline bytes than that cannot hold them, and is
+/// refused before its buffer is allocated.
 const MAX_EXPANSION: usize = 1100;
+
+/// The widest and tallest image the encoder takes.
+const MAX_SIDE: u32 = 1 << 15;
 
 /// Whether `data` starts like a PNG file.
 pub(crate) fn is_png(data: &[u8]) -> bool {
@@ -56,14 +60,22 @@ pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
     let mut decoder = png::Decoder::new(Cursor::new(data));
     decoder.set_transformations(Transformations::EXPAND);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let info = reader.info();
+    if info.width > MAX_SIDE || info.height > MAX_SIDE {
+        return Err("an image wider or taller than 32,768, which the encoder refuses".to_owned());
+    }
+    // The scanlines as the file holds them, a filter byte and packed
+    // samples each, which deflate expands its data to: a palette or fewer
+    // bits a sample expand them further once inflated.
+    let scanlines = info.raw_row_length().saturating_mul(info.height as usize);
+    if scanlines / MAX_EXPANSION > data.len() {
+        return Err("the file claims more pixels than its data can hold".to_owned());
+    }
     let (_, depth) = reader.output_color_type();
     let wide = depth == BitDepth::Sixteen;
     let size = reader
         .output_buffer_size()
         .ok_or("an image too large to hold")?;
-    if size / MAX_EXPANSION > data.len() {
-        return Err("the file claims more pixels than its data can hold".to_owned());
-    }
     let mut buf = vec![0; size];
     let frame = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let channels = match frame.color_type {

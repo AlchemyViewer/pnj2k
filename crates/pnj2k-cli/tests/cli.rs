@@ -1217,3 +1217,34 @@ fn encode_reads_pgx_components() {
     ]);
     assert_exit(&out, 2);
 }
+
+/// A PNG of fewer bits a sample expands past what its compressed size
+/// bounds, so the bound is on its scanlines as the file holds them: a
+/// 4096 x 4096 one-bit greyscale PNG of a few kilobytes encodes. A side
+/// past what the encoder takes is refused before the image is read.
+#[test]
+fn encode_reads_one_bit_pngs_and_refuses_sides_past_the_encoders() {
+    let dir = scratch("onebit");
+    let one_bit = |path: &Path, side: u32| {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, side, side);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::One);
+        let mut writer = encoder.write_header().unwrap();
+        let row = (side as usize).div_ceil(8);
+        let pixels: Vec<u8> = (0..row * side as usize)
+            .map(|i| (i % 7 == 0) as u8 * 0xAA)
+            .collect();
+        writer.write_image_data(&pixels).unwrap();
+        writer.finish().unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    let (png, j2c) = (dir.join("one.png"), dir.join("one.j2c"));
+    one_bit(&png, 4096);
+    assert_exit(&pnj2k(["encode", path_str(&png), "-o", path_str(&j2c)]), 0);
+    let big = dir.join("big.png");
+    one_bit(&big, 40_000);
+    let out = pnj2k(["encode", path_str(&big), "-o", path_str(&j2c)]);
+    assert_exit(&out, 1);
+    assert!(stderr(&out).contains("32,768"), "{}", stderr(&out));
+}
