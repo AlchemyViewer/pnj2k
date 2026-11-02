@@ -33,7 +33,9 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the same
 checks with `--locked`: the tests and clippy on Windows, Linux (x86-64 and
 AArch64) and macOS, a check of the workspace at the minimum supported Rust
 version, the docs of `pnj2k` and `pnj2k-capi` built as docs.rs builds them
-(nightly, `--cfg docsrs`, every feature), and a build of the fuzz targets.
+(nightly, `--cfg docsrs`, every feature), a build of the fuzz targets, and
+on Linux the C API's checks for undefined behaviour (Miri and
+AddressSanitizer, under [Unsafe code](#unsafe-code)).
 On Linux it also runs the tests that need the test data alone (below),
 fetched by `cargo xtask testdata` and cached under the hash of the task's
 source, which pins the commit and the paths. The OpenJPEG differentials
@@ -72,6 +74,30 @@ pinning of `pnj2k-oracle`.
   holds (`clippy::undocumented_unsafe_blocks`).
 - No panic crosses the C API: each entry point catches it and returns an
   error status.
+- The C API's unit tests run under Miri, which fails on undefined
+  behaviour in the Rust it runs: a pointer used past the bytes it may
+  reach, a write through a borrow that has ended, a read of uninitialised
+  memory, a data race. A test that takes minutes under it is marked
+  `#[cfg_attr(miri, ignore = "minutes under Miri")]`.
+- The same tests, and the C test program, run under AddressSanitizer,
+  which catches the library reading or writing past what a caller gave
+  it, and a C caller doing so to the library's memory; on Linux,
+  LeakSanitizer fails a leak too. The library and the standard library
+  are both built with it (`-Zbuild-std`).
+
+These need a nightly toolchain with the `miri` and `rust-src` components:
+
+```
+cargo +nightly miri nextest run -p pnj2k-capi
+RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std \
+  --target x86_64-unknown-linux-gnu -p pnj2k-capi --lib --tests
+cargo +nightly xtask c-test --asan
+```
+
+On Windows, name `x86_64-pc-windows-msvc` as the target; the test binary
+then needs the directory of MSVC's `cl.exe`, which holds
+AddressSanitizer's runtime, on `PATH`. `c-test --asan` puts it there for
+the C program.
 
 ## SIMD kernels
 
@@ -274,7 +300,8 @@ run `cargo xtask header` and commit the header with the change.
   platform's compiler, warnings as errors, links each to the static
   library and runs both on a tiny codestream it writes; the program checks
   every struct's layout too, and the task fails if it does not call every
-  function the header declares.
+  function the header declares. Both run under Miri or AddressSanitizer
+  as well (see [Unsafe code](#unsafe-code)).
 
 [cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz
 [fearless_simd]: https://crates.io/crates/fearless_simd

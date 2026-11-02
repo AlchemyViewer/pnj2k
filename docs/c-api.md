@@ -29,6 +29,8 @@ file, which lists them too:
 `cargo xtask c-test` builds `crates/pnj2k-capi/ctest/pnj2k_test.c`, a
 program that calls every function and checks every struct's layout,
 against the static library, as C and again as C++, and runs both.
+`cargo +nightly xtask c-test --asan` does the same with the library and
+the program built with AddressSanitizer.
 
 ## The ABI
 

@@ -17,6 +17,9 @@ tasks:
   header --check    fail if the committed header differs from the C API
   c-test            build the C API's static library and run the C program
                     that calls every function in its header
+  c-test --asan     the same, the library and the program both built with
+                    AddressSanitizer; needs a nightly toolchain with
+                    rust-src (cargo +nightly xtask c-test --asan)
   testdata [--dir <dir>]
                     fetch OpenJPEG's test data: the ISO/IEC 15444-4
                     conformance files and reference images, and its
@@ -41,7 +44,8 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["header"] => header(false),
         ["header", "--check"] => header(true),
-        ["c-test"] => ctest::run(&workspace_root()),
+        ["c-test"] => ctest::run(&workspace_root(), false),
+        ["c-test", "--asan"] => ctest::run(&workspace_root(), true),
         ["testdata" | "conformance", rest @ ..] => testdata::run(rest, &workspace_root()),
         ["seed", rest @ ..] => seed::run(rest, &workspace_root()),
         ["baseline", rest @ ..] => baseline(rest),

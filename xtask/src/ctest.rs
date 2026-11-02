@@ -3,6 +3,11 @@
 //! platform's compiler, as C and again as C++, warnings as errors, and runs
 //! each on a tiny codestream it writes. It also checks that the
 //! program calls every function the header declares.
+//!
+//! `cargo +nightly xtask c-test --asan` builds the library, with the
+//! standard library, and the program with AddressSanitizer, so that a
+//! bad read or write on either side of the boundary, and on gcc and
+//! clang a leak, fails the run.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -17,25 +22,38 @@ enum Language {
     Cpp,
 }
 
-pub(crate) fn run(root: &Path) -> Result<(), String> {
+pub(crate) fn run(root: &Path, asan: bool) -> Result<(), String> {
     let crate_dir = root.join("crates").join("pnj2k-capi");
     let source = crate_dir.join("ctest").join("pnj2k_test.c");
     let header = crate_dir.join("include").join("pnj2k.h");
     every_function_called(&header, &source)?;
 
+    let host = host_triple()?;
+    let msvc = host.ends_with("-msvc");
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(&cargo)
+    let mut command = Command::new(&cargo);
+    command
         .current_dir(root)
-        .args(["build", "--release", "--package", "pnj2k-capi"])
-        .status()
-        .map_err(|e| format!("cargo: {e}"))?;
+        .args(["build", "--release", "--package", "pnj2k-capi"]);
+    let mut release = target_dir(root);
+    if asan {
+        // rustc links no crate built with a sanitizer to one built without,
+        // so the standard library is built with it too. Naming the target
+        // keeps RUSTFLAGS off the build scripts, and the library apart; line
+        // tables let a report name pnj2k's lines.
+        let mut flags = env::var("RUSTFLAGS").unwrap_or_default();
+        flags.push_str(" -Zsanitizer=address -Cdebuginfo=line-tables-only");
+        command
+            .args(["-Zbuild-std", "--target", &host])
+            .env("RUSTFLAGS", flags.trim_start());
+        release.push(&host);
+    }
+    release.push("release");
+    let status = command.status().map_err(|e| format!("cargo: {e}"))?;
     if !status.success() {
         return Err(format!("cargo build: {status}"));
     }
 
-    let host = host_triple()?;
-    let msvc = host.ends_with("-msvc");
-    let release = target_dir(root).join("release");
     let library = release.join(if msvc {
         "pnj2k_capi.lib"
     } else {
@@ -44,7 +62,7 @@ pub(crate) fn run(root: &Path) -> Result<(), String> {
     if !library.is_file() {
         return Err(format!("{} was not built", library.display()));
     }
-    let out = target_dir(root).join("ctest");
+    let out = target_dir(root).join(if asan { "ctest-asan" } else { "ctest" });
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let sample = out.join("tiny.j2c");
     fs::write(&sample, tiny_codestream()).map_err(|e| format!("{}: {e}", sample.display()))?;
@@ -55,12 +73,28 @@ pub(crate) fn run(root: &Path) -> Result<(), String> {
         source: &source,
         library: &library,
         native: &native,
+        asan,
     };
 
+    // MSVC's AddressSanitizer runtime is a DLL beside its compiler.
+    let runtime_path = if asan && msvc {
+        let cl = cc::windows_registry::find_tool(&host, "cl.exe")
+            .ok_or_else(|| "no cl.exe, whose directory holds ASan's runtime".to_owned())?;
+        let current = env::var_os("PATH").unwrap_or_default();
+        let dirs = cl.path().parent().map(Path::to_path_buf).into_iter();
+        let dirs = dirs.chain(env::split_paths(&current));
+        Some(env::join_paths(dirs).map_err(|e| format!("PATH: {e}"))?)
+    } else {
+        None
+    };
     for language in [Language::C, Language::Cpp] {
         let exe = build.compile(language, &out)?;
-        let status = Command::new(&exe)
-            .arg(&sample)
+        let mut run = Command::new(&exe);
+        run.arg(&sample);
+        if let Some(path) = &runtime_path {
+            run.env("PATH", path);
+        }
+        let status = run
             .status()
             .map_err(|e| format!("{}: {e}", exe.display()))?;
         if !status.success() {
@@ -78,6 +112,8 @@ struct Build<'a> {
     library: &'a Path,
     /// The system libraries the static library needs.
     native: &'a [String],
+    /// Whether the program is built with AddressSanitizer.
+    asan: bool,
 }
 
 impl Build<'_> {
@@ -98,7 +134,8 @@ impl Build<'_> {
             .target(self.host)
             .host(self.host)
             .opt_level(0)
-            .debug(false)
+            // AddressSanitizer's reports name lines from the debug information.
+            .debug(self.asan)
             .out_dir(&dir)
             .include(self.include)
             .define("_CRT_SECURE_NO_WARNINGS", None)
@@ -112,6 +149,9 @@ impl Build<'_> {
             if language == Language::Cpp {
                 cmd.arg("/TP");
             }
+            if self.asan {
+                cmd.arg("/fsanitize=address");
+            }
             cmd.arg(self.source)
                 .arg(format!("/Fe{}", exe.display()))
                 .arg(format!("/Fo{}\\", dir.display()))
@@ -119,6 +159,9 @@ impl Build<'_> {
                 .arg(self.library)
                 .args(self.native);
         } else {
+            if self.asan {
+                cmd.args(["-fsanitize=address", "-fno-omit-frame-pointer"]);
+            }
             match language {
                 Language::C => cmd.arg("-std=c99").arg(self.source),
                 // The source keeps its `.c` name, so the language is named

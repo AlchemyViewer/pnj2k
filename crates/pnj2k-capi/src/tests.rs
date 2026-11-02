@@ -1931,6 +1931,7 @@ fn contents(buf: &pnj2k_buffer) -> Vec<u8> {
 /// caller's thread, whether the decoder starts its threads or keeps a pool,
 /// and as the thread count changes from one decode to the next.
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
 fn threads_decode_as_the_callers_thread_does() {
     let (w, h) = (300u32, 200u32);
     let px = gradient(w, h, false);
@@ -2567,6 +2568,7 @@ fn encoded(src: &pnj2k_source, p: &pnj2k_encode_params) -> Result<Vec<u8>, (pnj2
 /// A zeroed struct, and NULL, take Part 1's defaults; the Second Life
 /// preset takes its schedule.
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
 fn a_zeroed_struct_takes_part_1s_defaults() {
     let (w, h) = (96u32, 80u32);
     let px = gradient(w, h, true);
@@ -2600,6 +2602,7 @@ fn a_zeroed_struct_takes_part_1s_defaults() {
 /// Each member of the codestream parameters that `fields` names reaches
 /// the encode, and the rest stay the preset's.
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
 fn codestream_params_reach_the_encoder() {
     let (w, h) = (100u32, 70u32);
     let px = gradient(w, h, false);
