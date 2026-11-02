@@ -935,7 +935,7 @@ impl Decoder {
         }
         let wanted = |c: usize| (usize::from(comps.start)..usize::from(comps.end)).contains(&c);
         let joins = p.mct && n >= 3 && (0..3).any(wanted);
-        clear_for(&mut self.needed, n);
+        clear_for(&mut self.needed, n)?;
         self.needed
             .extend((0..n).map(|c| wanted(c) || (joins && c < 3)));
         for (c, cp) in p.comps.iter().enumerate() {
@@ -1004,10 +1004,10 @@ impl Decoder {
     ) -> Result<(), Error> {
         let n = p.comps.len();
         tile.layout(cs, rect, p)?;
-        clear_for(&mut self.keep, n);
+        clear_for(&mut self.keep, n)?;
         self.keep
             .extend((0..n).map(|c| self.needed[c].then(|| p.comps[c].style.levels - req.reduce)));
-        clear_for(&mut self.styles, n);
+        clear_for(&mut self.styles, n)?;
         self.styles
             .extend(p.comps.iter().map(|c| c.style.block_style));
         let keep = Keep {
@@ -1049,8 +1049,8 @@ impl Decoder {
 
         // How each component is synthesised, and its samples the decode
         // gives.
-        clear_for(&mut self.paths, n);
-        clear_for(&mut self.windows, n);
+        clear_for(&mut self.paths, n)?;
+        clear_for(&mut self.windows, n)?;
         for c in 0..n {
             let (path, window) = if self.needed[c] {
                 let tc = &tile.comps[c];
@@ -1146,7 +1146,7 @@ impl Decoder {
                 Path::Rev32 => self.chains32[c].setup(&s, &pipeline::REV_I32, false),
                 Path::Irr32 => self.chains_f[c].setup(&s, &pipeline::IRR_F32, false),
                 Path::Deep => unreachable!("deep tiles are decoded whole"),
-            }
+            }?;
         }
         // Spread over threads, every strip's code-blocks are listed to be
         // decoded ahead.
@@ -1161,7 +1161,7 @@ impl Decoder {
             for c in (0..n).filter(|&c| self.needed[c]) {
                 feeds[lane(self.paths[c])] += 1 + 3 * usize::from(tile.comps[c].levels);
             }
-            self.ahead.begin(feeds);
+            self.ahead.begin(feeds)?;
             // Each component's strips take feeds from where those of every
             // strip of the components before it on its sample type end.
             let mut first = [0u32; 3];
@@ -1174,7 +1174,7 @@ impl Decoder {
                     Path::Rev32 => self.chains32[c].feed(ahead, &pipeline::REV_I32, first[1]),
                     Path::Irr32 => self.chains_f[c].feed(ahead, &pipeline::IRR_F32, first[2]),
                     Path::Deep => unreachable!("deep tiles are decoded whole"),
-                }
+                }?;
                 first[lane(self.paths[c])] += strips;
             }
             let input = Input {
@@ -1182,17 +1182,18 @@ impl Decoder {
                 tile,
                 layers: req.layers.unwrap_or(u16::MAX),
             };
-            let (room, contributions) = self.ahead.plan(&input);
+            let (room, contributions) = self.ahead.plan(&input)?;
             // Every thread makes room for a copy of any block's codewords
             // and contributions, which on one thread grows with the input.
             let copy = room.copy_bytes() + (contributions * size_of::<Contribution>()) as u64;
             let copies = copy.saturating_mul(threads as u64);
             let counted = self.counted.saturating_add(copies);
             limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
-            self.ahead.ready(threads, self.level, &room, contributions);
-            self.t1.reserve(&room);
+            self.ahead
+                .ready(threads, self.level, &room, contributions)?;
+            self.t1.reserve(&room)?;
             if self.gather.capacity() < contributions {
-                self.gather = Vec::with_capacity(contributions);
+                clear_for(&mut self.gather, contributions)?;
             }
         }
         let ahead = (threads > 1).then_some(&self.ahead);

@@ -246,8 +246,11 @@ keeps for every component of a tile, whichever it decodes. Each buffer a
 decoder keeps between blocks or tiles grows to what the largest of them
 needs and no more, letting the smaller go before it takes the larger. It
 reserves them with `try_reserve`, so that memory the system refuses is
-`Error::OutOfMemory`. A tile's layout counts the list of contributions
-its packets add as the list grows. Spread over threads, a decode counts
+`Error::OutOfMemory`, all but a Tier-1 decoder's buffers for one
+code-block, grown as a block needs past the room it was given: at most
+4096 samples and the block's own codewords, whose refusal aborts. A
+tile's layout counts the list of contributions its packets add as the
+list grows. Spread over threads, a decode counts
 each strip's slots as more of its strips, the list of code-blocks and the
 outcomes it keeps, and a Tier-1 decoder per thread, and as it lays each
 tile out each thread's copy of the codewords of the tile's largest

@@ -137,7 +137,7 @@ fn a_worker_that_panics_unblocks_the_transform() {
 #[test]
 fn a_transform_that_panics_lets_the_workers_return() {
     let mut ahead = one_feed(1, 1);
-    ahead.ready(2, Isa::new(), &Room::default(), 0);
+    ahead.ready(2, Isa::new(), &Room::default(), 0).unwrap();
     // Every block claimed, so that the worker can only wait.
     lock(&ahead.sched).claimed.fill(true);
     let ahead = std::sync::Arc::new(ahead);

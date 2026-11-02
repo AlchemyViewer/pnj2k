@@ -206,14 +206,15 @@ pub(crate) struct Ahead {
 impl Ahead {
     /// Starts laying out a tile's decode ahead of `feeds` feeds of each
     /// sample type, every feed idle until it is given a strip.
-    pub(crate) fn begin(&mut self, feeds: [usize; 3]) {
+    pub(crate) fn begin(&mut self, feeds: [usize; 3]) -> Result<(), Error> {
         self.used = [0; 3];
-        size(&mut self.feeds16, feeds[0]);
-        size(&mut self.feeds32, feeds[1]);
-        size(&mut self.feeds_f, feeds[2]);
+        size(&mut self.feeds16, feeds[0])?;
+        size(&mut self.feeds32, feeds[1])?;
+        size(&mut self.feeds_f, feeds[2])?;
         idle(&mut self.feeds16);
         idle(&mut self.feeds32);
         idle(&mut self.feeds_f);
+        Ok(())
     }
 
     /// Gives feed `index` of its sample type a strip of `band`, of
@@ -231,7 +232,7 @@ impl Ahead {
         ops: &'static Ops<T>,
         cols: (u32, u32),
         rows: (u32, u32),
-    ) -> u32 {
+    ) -> Result<u32, Error> {
         let lane = usize::from(T::LANE);
         let i = index as usize;
         self.used[lane] = self.used[lane].max(i + 1);
@@ -268,19 +269,19 @@ impl Ahead {
             s.row = NONE;
             s.left = 0;
             s.taken = false;
-            grow_exact(&mut s.samples, len, T::default());
-            clear_for(&mut s.outcomes, blocks);
+            grow_exact(&mut s.samples, len, T::default())?;
+            clear_for(&mut s.outcomes, blocks)?;
         }
         let spare = feed.spare.get_mut().unwrap_or_else(PoisonError::into_inner);
-        clear_for(spare, blocks);
-        index
+        clear_for(spare, blocks)?;
+        Ok(index)
     }
 
     /// Lists every code-block of the feeds added, in the order their rows
     /// are needed; gives the room any of the blocks of `input` listed
     /// needs, which may fall to any thread, and the most contributions a
     /// block listed has.
-    pub(crate) fn plan(&mut self, input: &Input<'_>) -> (Room, usize) {
+    pub(crate) fn plan(&mut self, input: &Input<'_>) -> Result<(Room, usize), Error> {
         let used = self.used;
         let tallies = [
             tally(&self.feeds16[..used[0]]),
@@ -289,15 +290,15 @@ impl Ahead {
         ];
         let rows = tallies.iter().map(|t| t.0).sum();
         let blocks = tallies.iter().map(|t| t.1).sum();
-        clear_for(&mut self.order, rows);
-        rows_of(0, &mut self.feeds16[..used[0]], &mut self.order);
-        rows_of(1, &mut self.feeds32[..used[1]], &mut self.order);
-        rows_of(2, &mut self.feeds_f[..used[2]], &mut self.order);
+        clear_for(&mut self.order, rows)?;
+        rows_of(0, &mut self.feeds16[..used[0]], &mut self.order)?;
+        rows_of(1, &mut self.feeds32[..used[1]], &mut self.order)?;
+        rows_of(2, &mut self.feeds_f[..used[2]], &mut self.order)?;
         self.order.sort_by(|a, b| {
             a.0.total_cmp(&b.0)
                 .then((a.1, a.2, a.3).cmp(&(b.1, b.2, b.3)))
         });
-        clear_for(&mut self.jobs, blocks);
+        clear_for(&mut self.jobs, blocks)?;
         for &(_, lane, feed, row) in &self.order {
             let f = feed as usize;
             let (cols, first) = match lane {
@@ -316,11 +317,11 @@ impl Ahead {
             }
         }
         let sched = self.sched.get_mut().unwrap_or_else(PoisonError::into_inner);
-        clear_for(&mut sched.claimed, self.jobs.len());
+        clear_for(&mut sched.claimed, self.jobs.len())?;
         sched.claimed.resize(self.jobs.len(), false);
         sched.first = 0;
         for (lane, passed) in sched.passed.iter_mut().enumerate() {
-            clear_for(passed, used[lane]);
+            clear_for(passed, used[lane])?;
             passed.resize(used[lane], 0);
         }
         sched.running = false;
@@ -360,15 +361,22 @@ impl Ahead {
             let fast = tier1::goes_fast(w, h, style, planes as u32, one_segment);
             room.add(w, h, bytes, segments, fast);
         }
-        (room, contributions)
+        Ok((room, contributions))
     }
 
     /// Readies workers for `threads` threads in all, each with `room` and
     /// room for `contributions` contributions.
-    pub(crate) fn ready(&mut self, threads: usize, level: Isa, room: &Room, contributions: usize) {
+    pub(crate) fn ready(
+        &mut self,
+        threads: usize,
+        level: Isa,
+        room: &Room,
+        contributions: usize,
+    ) -> Result<(), Error> {
         let workers = threads.saturating_sub(1);
         self.workers
-            .reserve_exact(workers.saturating_sub(self.workers.len()));
+            .try_reserve_exact(workers.saturating_sub(self.workers.len()))
+            .map_err(|_| Error::OutOfMemory)?;
         while self.workers.len() < workers {
             self.workers.push(Mutex::new(Worker {
                 t1: tier1::Decoder::new(level),
@@ -377,9 +385,10 @@ impl Ahead {
         }
         for worker in &mut self.workers[..workers] {
             let worker = worker.get_mut().unwrap_or_else(PoisonError::into_inner);
-            worker.t1.reserve(room);
-            clear_for(&mut worker.gather, contributions);
+            worker.t1.reserve(room)?;
+            clear_for(&mut worker.gather, contributions)?;
         }
+        Ok(())
     }
 
     /// The code-blocks listed.
@@ -648,11 +657,14 @@ pub(crate) fn full_row(band: &Band) -> usize {
 
 /// Lengthens `feeds` to `n` where it is shorter, taking only the room that
 /// needs.
-fn size<T: Lane>(feeds: &mut Vec<Feed<T>>, n: usize) {
+fn size<T: Lane>(feeds: &mut Vec<Feed<T>>, n: usize) -> Result<(), Error> {
     if feeds.len() < n {
-        feeds.reserve_exact(n - feeds.len());
+        feeds
+            .try_reserve_exact(n - feeds.len())
+            .map_err(|_| Error::OutOfMemory)?;
         feeds.resize_with(n, Feed::default);
     }
+    Ok(())
 }
 
 /// The rows and code-blocks `feeds` need.
@@ -673,15 +685,20 @@ fn idle<T>(feeds: &mut [Feed<T>]) {
 
 /// Adds every row of `feeds`, of sample type `lane`, to `order`, each by
 /// where its first line lies among its feed's rows the decode needs.
-fn rows_of<T>(lane: u8, feeds: &mut [Feed<T>], order: &mut Vec<(f64, u8, u32, u32)>) {
+fn rows_of<T>(
+    lane: u8,
+    feeds: &mut [Feed<T>],
+    order: &mut Vec<(f64, u8, u32, u32)>,
+) -> Result<(), Error> {
     for (f, feed) in feeds.iter_mut().enumerate() {
         let (k0, k1) = feed.rows;
-        clear_for(&mut feed.first_job, (k1 - k0) as usize);
+        clear_for(&mut feed.first_job, (k1 - k0) as usize)?;
         let lines = f64::from((k1 - k0).max(1));
         for k in k0..k1 {
             order.push((f64::from(k - k0) / lines, lane, f as u32, k));
         }
     }
+    Ok(())
 }
 
 impl<T> Feed<T> {
@@ -704,8 +721,10 @@ impl<T: Lane> Feed<T> {
         if !free {
             return false;
         }
+        // Never allocates: add_feed gave every slot a full row's room, and
+        // the strip's rows swapped into the slots have it too.
         let len = full_row(&self.band);
-        grow_exact(&mut slot.samples, len, T::default());
+        slot.samples.resize(len, T::default());
         let blocks = (self.cols.1 - self.cols.0) as usize;
         slot.row = row;
         slot.left = blocks as u32;

@@ -52,8 +52,8 @@ use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, dispatch, mask32x16, u32x16};
 
 use super::mq::Raw;
-use super::{CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING, holds_marker};
-use crate::limits::grow_exact;
+use super::{CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING, grow, holds_marker};
+use crate::Error;
 use crate::tile::Orient;
 
 /// The most bit-planes this decoder takes: a magnitude at twice its value,
@@ -383,13 +383,20 @@ impl Fast {
 
     /// Makes room for `mags` magnitudes and `words` context words, letting
     /// a buffer with less go before taking the larger.
-    pub(crate) fn reserve(&mut self, mags: usize, words: usize) {
+    pub(crate) fn reserve(&mut self, mags: usize, words: usize) -> Result<(), Error> {
         if self.mags.capacity() < mags {
-            self.mags = Vec::with_capacity(mags);
+            self.mags = Vec::new();
+            self.mags
+                .try_reserve_exact(mags)
+                .map_err(|_| Error::OutOfMemory)?;
         }
         if self.words.capacity() < words {
-            self.words = Vec::with_capacity(words);
+            self.words = Vec::new();
+            self.words
+                .try_reserve_exact(words)
+                .map_err(|_| Error::OutOfMemory)?;
         }
+        Ok(())
     }
 
     /// Decodes `job`, whose samples are then read with [`row`](Self::row).
@@ -413,7 +420,7 @@ impl Fast {
             .fold(0u32, |n, seg| n.saturating_add(seg.passes));
         debug_assert!(width <= MAX_SIDE && height <= MAX_SIDE && planes <= MAX_PLANES);
         let (w, h) = (width as usize, height as usize);
-        grow_exact(&mut self.mags, w * h, 0);
+        grow(&mut self.mags, w * h);
         self.mags[..w * h].fill(0);
         self.width = w;
         self.height = h;
@@ -429,7 +436,7 @@ impl Fast {
         let stride = w + 2;
         self.words.clear();
         // Past the last stripe, room to read a stripe's words 16 at a time.
-        grow_exact(&mut self.words, words(w, h), 0);
+        grow(&mut self.words, words(w, h));
         // The rows of a last stripe that lie outside the block.
         let short = h % 4;
         let outside = if short == 0 {

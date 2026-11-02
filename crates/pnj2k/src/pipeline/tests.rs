@@ -222,14 +222,14 @@ proptest! {
             };
             if wide {
                 let mut c = Chain::default();
-                c.setup(&Setup { tile: &tile, comp: 0, top: top as u8, window: tile.comp_resolutions(0)[top].rect, precision: 8, roi: 0, style: 0 }, &REV_I32, false);
+                c.setup(&Setup { tile: &tile, comp: 0, top: top as u8, window: tile.comp_resolutions(0)[top].rect, precision: 8, roi: 0, style: 0 }, &REV_I32, false).unwrap();
                 fill(&mut c, 0.5, |k, i, _| bands[k][i]);
                 run(&tile, &mut c, &REV_I32, |y, line| {
                     check(y, &line.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
                 });
             } else {
                 let mut c = Chain::default();
-                c.setup(&Setup { tile: &tile, comp: 0, top: top as u8, window: tile.comp_resolutions(0)[top].rect, precision: 8, roi: 0, style: 0 }, &REV_I16, false);
+                c.setup(&Setup { tile: &tile, comp: 0, top: top as u8, window: tile.comp_resolutions(0)[top].rect, precision: 8, roi: 0, style: 0 }, &REV_I16, false).unwrap();
                 fill(&mut c, 0.5, |k, i, _| bands[k][i] as i16);
                 run(&tile, &mut c, &REV_I16, |y, line| {
                     check(y, &line.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
@@ -249,7 +249,7 @@ proptest! {
         let width = rect.width() as usize;
         let setup = Setup { tile: &tile, comp: 0, top: top as u8, window: tile.comp_resolutions(0)[top].rect, precision: 8, roi: 0, style: 0 };
         let mut c = Chain::default();
-        c.setup(&setup, &IRR_F32, false);
+        c.setup(&setup, &IRR_F32, false).unwrap();
         fill(&mut c, 0.5, |k, i, fold| (f64::from(bands[k][i]) * fold) as f32);
         run(&tile, &mut c, &IRR_F32, |y, line| {
             let row = &want[(y - rect.y0) as usize * width..][..width];
@@ -358,7 +358,7 @@ fn fixed_point_matches(case: &Case, tile: &Tile, image: &[f64]) {
         style: 0,
     };
     let mut c = Chain::default();
-    c.setup(&setup, &IRR_I16, true);
+    c.setup(&setup, &IRR_I16, true).unwrap();
     fill(&mut c, unit / 2.0, |k, i, fold| {
         (bands[k][i] * fold * unit).round() as i16
     });

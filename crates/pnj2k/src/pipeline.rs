@@ -566,7 +566,7 @@ impl<T: Lane> Strip<T> {
         } else {
             (y1 - y0) as usize * self.stride
         };
-        grow_exact(&mut self.samples, len, T::default());
+        grow_exact(&mut self.samples, len, T::default())?;
         let (c0, c1) = self.block_cols();
         if c0 >= c1 {
             return Ok(());
@@ -623,19 +623,26 @@ struct Level<T> {
 }
 
 impl<T: Lane> Level<T> {
-    fn setup(&mut self, rect: Rect, below_factor: f32, cols: (u32, u32), slots: usize) {
+    fn setup(
+        &mut self,
+        rect: Rect,
+        below_factor: f32,
+        cols: (u32, u32),
+        slots: usize,
+    ) -> Result<(), Error> {
         self.rect = rect;
         self.cols = cols;
         self.slots = slots;
         self.width = rect.width() as usize;
         self.stride = self.width;
-        grow_exact(&mut self.ring, slots * self.stride, T::default());
+        grow_exact(&mut self.ring, slots * self.stride, T::default())?;
         let half = PAD + self.width.div_ceil(2) + MARGIN as usize;
-        grow_exact(&mut self.lo, half, T::default());
-        grow_exact(&mut self.hi, half, T::default());
+        grow_exact(&mut self.lo, half, T::default())?;
+        grow_exact(&mut self.hi, half, T::default())?;
         self.held = [u32::MAX; DEEP_RING];
         self.stage = [0; DEEP_RING];
         self.below_factor = below_factor;
+        Ok(())
     }
 
     fn line(&self, slot: usize) -> &[T] {
@@ -806,7 +813,7 @@ fn high((n0, n1): (u32, u32)) -> (u32, u32) {
 
 impl<T: Lane> Chain<T> {
     /// Lays the chain out for a tile-component.
-    pub(crate) fn setup(&mut self, s: &Setup<'_>, ops: &Ops<T>, fixed: bool) {
+    pub(crate) fn setup(&mut self, s: &Setup<'_>, ops: &Ops<T>, fixed: bool) -> Result<(), Error> {
         let res = s.tile.comp_resolutions(s.comp);
         let top = usize::from(s.top);
         self.level_count = top;
@@ -888,8 +895,9 @@ impl<T: Lane> Chain<T> {
             }
             let below = if r == 1 { 1.0 } else { he * ve };
             let slots = ring_slots(level.rect.height(), deep);
-            self.levels[r - 1].setup(level.rect, below as f32, cols[r], slots);
+            self.levels[r - 1].setup(level.rect, below as f32, cols[r], slots)?;
         }
+        Ok(())
     }
 
     /// The part of the resolution handed out that a decode asks for.
@@ -900,7 +908,12 @@ impl<T: Lane> Chain<T> {
     /// Gives each strip in use a feed in `ahead`, strip `k` feed
     /// `first + k`, its code-blocks to be decoded ahead of the transform
     /// with `ops`.
-    pub(crate) fn feed(&mut self, ahead: &mut Ahead, ops: &'static Ops<T>, first: u32) {
+    pub(crate) fn feed(
+        &mut self,
+        ahead: &mut Ahead,
+        ops: &'static Ops<T>,
+        first: u32,
+    ) -> Result<(), Error> {
         for (k, strip) in self.strips[..1 + 3 * self.level_count]
             .iter_mut()
             .enumerate()
@@ -915,8 +928,9 @@ impl<T: Lane> Chain<T> {
                 ops,
                 (c0, c1),
                 strip.rows,
-            );
+            )?;
         }
+        Ok(())
     }
 
     /// Line `y` of the part of the resolution handed out. Lines must be

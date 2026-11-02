@@ -26,8 +26,8 @@
 pub(crate) mod fast;
 pub(crate) mod mq;
 
+use crate::Error;
 use crate::codestream::block_style;
-use crate::limits::grow_exact;
 use crate::tile::{Contribution, Orient};
 use mq::{Context, Mq, Raw};
 
@@ -257,9 +257,26 @@ impl Room {
 
 /// Grows `v`'s capacity to `n` where it is less, letting its storage go
 /// before taking the larger, its contents with it.
-fn room<T>(v: &mut Vec<T>, n: usize) {
+fn room<T>(v: &mut Vec<T>, n: usize) -> Result<(), Error> {
     if v.capacity() < n {
-        *v = Vec::with_capacity(n);
+        *v = Vec::new();
+        v.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
+    }
+    Ok(())
+}
+
+/// Lengthens a code-block's buffer `v` to `len` with zeros, as
+/// [`grow_exact`](crate::limits::grow_exact) does, where the decoder was
+/// not given the room ahead. A buffer holds at most one code-block's
+/// samples or words, 4096 samples, so memory the system refuses for it is
+/// not reported but aborts.
+pub(crate) fn grow<T: Clone + Default>(v: &mut Vec<T>, len: usize) {
+    if v.len() < len {
+        if v.capacity() < len {
+            *v = Vec::new();
+        }
+        v.reserve_exact(len - v.len());
+        v.resize(len, T::default());
     }
 }
 
@@ -367,12 +384,12 @@ impl Decoder {
 
     /// Makes room for every block `room` was given, so that decoding one
     /// allocates nothing.
-    pub(crate) fn reserve(&mut self, room: &Room) {
-        self::room(&mut self.flags, room.flags);
-        self::room(&mut self.mags, room.mags);
-        self::room(&mut self.buf, room.bytes);
-        self::room(&mut self.segments, room.segments);
-        self.fast.reserve(room.fast_mags, room.fast_words);
+    pub(crate) fn reserve(&mut self, room: &Room) -> Result<(), Error> {
+        self::room(&mut self.flags, room.flags)?;
+        self::room(&mut self.mags, room.mags)?;
+        self::room(&mut self.buf, room.bytes)?;
+        self::room(&mut self.segments, room.segments)?;
+        self.fast.reserve(room.fast_mags, room.fast_words)
     }
 
     /// Decodes a code-block's passes. Its coefficients are then read with
@@ -456,9 +473,9 @@ impl Decoder {
         self.height = h;
         self.stride = w + 2;
         self.flags.clear();
-        grow_exact(&mut self.flags, self.stride * (h + 2), 0);
+        grow(&mut self.flags, self.stride * (h + 2));
         self.mags.clear();
-        grow_exact(&mut self.mags, w * h, 0);
+        grow(&mut self.mags, w * h);
         let mut faults = Faults::default();
         let total: u32 = blk.contributions.iter().map(|c| u32::from(c.passes)).sum();
         if blk.planes == 0 || total == 0 || w == 0 || h == 0 {

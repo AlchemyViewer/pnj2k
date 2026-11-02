@@ -179,25 +179,31 @@ pub(crate) fn check(what: &'static str, value: u64, limit: u64) -> Result<(), Er
 }
 
 /// Empties `v` with room for `n`, taking exactly that room where it has
-/// less and letting its storage go first.
-pub(crate) fn clear_for<T>(v: &mut Vec<T>, n: usize) {
+/// less and letting its storage go first; [`Error::OutOfMemory`] where the
+/// system refuses it.
+pub(crate) fn clear_for<T>(v: &mut Vec<T>, n: usize) -> Result<(), Error> {
     v.clear();
     if v.capacity() < n {
-        *v = Vec::with_capacity(n);
+        *v = Vec::new();
+        v.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
     }
+    Ok(())
 }
 
 /// Lengthens `v` to `len` with `value` where it is shorter, reserving only
 /// the room that takes, so that a buffer kept between blocks or tiles holds
 /// what the largest of them needs and no more. Where it needs more room it
 /// lets its buffer go before taking the larger one, so that it never holds
-/// both, and keeps its contents only where it had room.
-pub(crate) fn grow_exact<T: Clone>(v: &mut Vec<T>, len: usize, value: T) {
+/// both, and keeps its contents only where it had room;
+/// [`Error::OutOfMemory`] where the system refuses it.
+pub(crate) fn grow_exact<T: Clone>(v: &mut Vec<T>, len: usize, value: T) -> Result<(), Error> {
     if v.len() < len {
         if v.capacity() < len {
             *v = Vec::new();
         }
-        v.reserve_exact(len - v.len());
+        v.try_reserve_exact(len - v.len())
+            .map_err(|_| Error::OutOfMemory)?;
         v.resize(len, value);
     }
+    Ok(())
 }
