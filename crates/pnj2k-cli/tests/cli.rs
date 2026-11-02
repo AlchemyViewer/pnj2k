@@ -1203,4 +1203,17 @@ fn encode_reads_pgx_components() {
         path_str(&j2c),
     ]);
     assert_exit(&out, 2);
+    // An origin that runs the components past the reference grid's end.
+    let out = pnj2k([
+        "encode",
+        "--component",
+        path_str(&a),
+        "--component",
+        path_str(&b),
+        "--origin",
+        "4294967295,0",
+        "-o",
+        path_str(&j2c),
+    ]);
+    assert_exit(&out, 2);
 }

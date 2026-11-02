@@ -662,7 +662,13 @@ fn read_source(args: &EncodeArgs) -> Result<Source, Failure> {
 /// The sample separation that sizes a component of `n` samples to the
 /// image's `span` from `lo` (T.800 B.2), where one does.
 fn separation(lo: u32, span: u32, n: u32) -> Option<u8> {
-    (1..=255u8).find(|&d| (lo + span).div_ceil(u32::from(d)) - lo.div_ceil(u32::from(d)) == n)
+    // In u64: an origin near the grid's end runs the span past u32, which
+    // the encoder then refuses.
+    let (lo, end) = (u64::from(lo), u64::from(lo) + u64::from(span));
+    (1..=255u8).find(|&d| {
+        let d = u64::from(d);
+        end.div_ceil(d) - lo.div_ceil(d) == u64::from(n)
+    })
 }
 
 /// Runs `pnj2k encode`.

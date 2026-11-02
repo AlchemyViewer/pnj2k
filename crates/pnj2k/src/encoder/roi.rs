@@ -29,7 +29,7 @@ impl Roi {
                 && y >= y0
                 && x - x0 < *w
                 && y - y0 < *h
-                && inside[((y - y0) * w + (x - x0)) as usize]
+                && inside[(y - y0) as usize * *w as usize + (x - x0) as usize]
         })
     }
 
