@@ -708,3 +708,35 @@ fn parameters_ask_no_more_than_the_image_allows() {
         2048 * 2048 * 4
     );
 }
+
+/// The encoder writes no marker segment whose fields cannot hold it:
+/// CRG's length holds 16,383 components, TLM's one-byte index 256
+/// segments, and a tile-part's PLT one-byte index 256 segments too.
+#[test]
+fn marker_segments_stay_within_their_fields() {
+    let one = [7u8];
+    let comps: Vec<ComponentRef<'_>> = (0..16_384)
+        .map(|_| ComponentRef::new(&one[..], 1, 1, 1))
+        .collect();
+    let params = EncodeParams::new()
+        .reversible(true)
+        .registration(&vec![(1, 2); 16_384]);
+    let refused = Encoder::new(params).encode_components(&Components::new(1, 1, &comps));
+    assert!(
+        matches!(refused, Err(Error::InvalidParameter(_))),
+        "{refused:?}"
+    );
+
+    let most = 256 * ((65_535 - 4) / 6);
+    assert!(write::tlm_fits(most, 300).is_ok());
+    assert!(write::tlm_fits(most + 1, 300).is_err());
+
+    // Lengths of a byte each, 65,000 to a segment.
+    let fits = vec![1u32; 256 * 65_000];
+    let mut out = Vec::new();
+    assert!(write::tile_header(&mut out, (0, 0, 1), None, Some(&fits), 0).is_ok());
+    let over = vec![1u32; 256 * 65_000 + 1];
+    let mut out = Vec::new();
+    assert!(write::tile_header(&mut out, (0, 0, 1), None, Some(&over), 0).is_err());
+    assert!(out.is_empty());
+}

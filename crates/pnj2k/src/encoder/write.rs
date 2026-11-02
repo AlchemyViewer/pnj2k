@@ -143,10 +143,9 @@ pub(crate) fn main_header(
     }
     let mut lengths = Vec::new();
     if h.tlm {
-        // Ttlm in one byte for up to 256 tiles, else two; Ptlm in four.
-        let st = if coded.tiles.len() > 256 { 2 } else { 1 };
+        let st = tlm_index_bytes(coded.tiles.len());
         let tiles = tile_part_order(coded, by_tile);
-        for (z, chunk) in tiles.chunks((65_535 - 4) / (st + 4)).enumerate() {
+        for (z, chunk) in tiles.chunks(tlm_per_segment(st)).enumerate() {
             body.clear();
             body.push(z as u8);
             body.push((st as u8) << 4 | 1 << 6);
@@ -169,6 +168,45 @@ pub(crate) fn main_header(
         marker(out, 0xFF64, &com);
     }
     lengths
+}
+
+/// The bytes of a tile's index in TLM for `tiles` tiles: one for up to 256
+/// tiles, else two.
+fn tlm_index_bytes(tiles: usize) -> usize {
+    if tiles > 256 { 2 } else { 1 }
+}
+
+/// The tile-parts one TLM segment lists, each its tile's index of `st`
+/// bytes and its length of four, within the 65,535 its length field allows.
+fn tlm_per_segment(st: usize) -> usize {
+    (65_535 - 4) / (st + 4)
+}
+
+/// Refuses `tile_parts` tile-parts of `tiles` tiles where TLM cannot list
+/// them: Ztlm, one byte, indexes at most 256 segments (T.800 A.7.1).
+pub(crate) fn tlm_fits(tile_parts: usize, tiles: usize) -> Result<(), Error> {
+    let most = 256 * tlm_per_segment(tlm_index_bytes(tiles));
+    if tile_parts > most {
+        return Err(Error::InvalidParameter(format!(
+            "{tile_parts} tile-parts in TLM: its 256 segments list at most {most}"
+        )));
+    }
+    Ok(())
+}
+
+/// The PLT segments the packet lengths `lens` take, split as
+/// [`tile_header`] splits them.
+fn plt_segments(lens: &[u32]) -> usize {
+    let (mut segments, mut seg) = (1, 0);
+    for &l in lens {
+        let n = plt_bytes(l);
+        if seg + n > PLT_SEGMENT {
+            segments += 1;
+            seg = 0;
+        }
+        seg += n;
+    }
+    segments
 }
 
 /// The tile-parts in the order they are written, as tile and tile-part
@@ -257,19 +295,8 @@ const PLT_SEGMENT: usize = 65_000;
 /// segment closes before the length that would take it past
 /// [`PLT_SEGMENT`]. Each segment adds its marker, length and index.
 pub(crate) fn plt_len(lens: &[u32]) -> usize {
-    let mut total = 0;
-    let mut segments = 1;
-    let mut seg = 0;
-    for &l in lens {
-        let n = plt_bytes(l);
-        if seg + n > PLT_SEGMENT {
-            segments += 1;
-            seg = 0;
-        }
-        seg += n;
-        total += n;
-    }
-    total + 5 * segments
+    let total: usize = lens.iter().map(|&l| plt_bytes(l)).sum();
+    total + 5 * plt_segments(lens)
 }
 
 /// The bytes one packet length takes in PLT or PLM (Table A.36): seven
@@ -308,7 +335,8 @@ pub(crate) fn ppt_len(heads: &[u32]) -> usize {
 /// `heads` long, indexed on from the tile's PPT segments so far, `index`;
 /// PLT where given; and SOD. Or, writing nothing, an error where the
 /// tile-part is longer than SOT's length (Psot) can say, or the tile's
-/// headers need more PPT segments than their index counts.
+/// headers need more PPT segments than their index counts, or its packet
+/// lengths more PLT segments than theirs (Zplt, one byte: T.800 A.7.3).
 pub(crate) fn tile_header(
     out: &mut Vec<u8>,
     (tile, part, parts): (u16, u8, u8),
@@ -316,6 +344,11 @@ pub(crate) fn tile_header(
     plt: Option<&[u32]>,
     body: usize,
 ) -> Result<(), Error> {
+    if plt.is_some_and(|lens| plt_segments(lens) > 256) {
+        return Err(Error::InvalidParameter(
+            "packet lengths of a tile-part past the 256 PLT segments it holds".into(),
+        ));
+    }
     let mut segs = Vec::new();
     if let Some((packed, heads, index)) = ppt {
         // Indexed through the tile, which OpenJPEG asks of them, and which
@@ -342,6 +375,7 @@ pub(crate) fn tile_header(
             body.extend_from_slice(seg);
             marker(out, 0xFF58, &body);
             seg.clear();
+            // Past the last segment only, which no segment then takes.
             *index = index.wrapping_add(1);
         };
         for &l in lens {

@@ -186,6 +186,12 @@ impl Plan {
                 params.registration.len()
             )));
         }
+        // Lcrg, at most 65,534, holds four bytes for each component.
+        if !params.registration.is_empty() && n > 16_383 {
+            return Err(invalid(format!(
+                "component registration for {n} components: CRG holds at most 16383"
+            )));
+        }
         let pocs = params
             .progression_changes
             .iter()

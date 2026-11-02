@@ -610,6 +610,10 @@ impl Encoder {
             SEARCHED,
             plan,
         )?;
+        if params.markers.contains(Markers::TLM) {
+            let tile_parts = self.coded.tiles.iter().map(|t| t.parts.len()).sum();
+            write::tlm_fits(tile_parts, self.coded.tiles.len())?;
+        }
         self.roi_shifts(src, params, plan)?;
         // The last layer's budget bounds what any layer can take; a last
         // layer of every pass takes everything. Below 64 KB the budget is
