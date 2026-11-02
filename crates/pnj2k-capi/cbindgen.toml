@@ -14,10 +14,12 @@ header = '''
  *   Every struct opens with struct_size, which the caller sets to sizeof
  *   the struct before passing it, whether the library reads it or fills
  *   it: zero the struct, then set struct_size, and every field has its
- *   default. Fields named reserved must be zero, and the library writes
- *   them zero. Fields that hold an enumeration's value are uint32_t, and
- *   so is pnj2k_status, so that a program never holds a value outside an
- *   enumeration's range.
+ *   default. A struct_size from another header is taken where it is a
+ *   multiple of 8, as every sizeof is, from the struct's size in the
+ *   first ABI that had it up to 4096. Fields named reserved must be
+ *   zero, and the library writes them zero. Fields that hold an
+ *   enumeration's value are uint32_t, and so is pnj2k_status, so that a
+ *   program never holds a value outside an enumeration's range.
  *
  * Statuses and messages
  *   Every function that can fail returns a pnj2k_status, PNJ2K_OK being 0.

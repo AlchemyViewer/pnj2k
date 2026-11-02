@@ -77,8 +77,12 @@ and the library's tests and the C test program check them.
   reads and writes only the fields the program's struct has. It takes a
   newer struct only where the fields it does not know are zero, which is
   what they default to, and refuses one that sets them with
-  `PNJ2K_INVALID_ARGUMENT`; it zeroes them in a struct it fills. A
-  `struct_size` smaller than this ABI's struct, or past 4096, is refused.
+  `PNJ2K_INVALID_ARGUMENT`; it zeroes them in a struct it fills. A struct
+  from an older header is smaller, and the fields it lacks take their
+  defaults. A `struct_size` smaller than the struct's size in the first ABI
+  that had it, past 4096, or not a multiple of 8, which every `sizeof` is,
+  is refused with `PNJ2K_INVALID_ARGUMENT`: the last would end the struct
+  inside a field.
 - **`reserved` fields are zero.** A call refuses a struct it reads whose
   `reserved` field is not, and writes zero in every struct it fills.
 - **Fields that hold an enumeration's value are `uint32_t`**, and so are
