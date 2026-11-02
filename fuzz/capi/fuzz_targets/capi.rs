@@ -347,7 +347,7 @@ fn image(p: &mut Pick, info: Option<&pnj2k_image>) -> (Block, Option<Block>) {
         };
         let len = match p.int(0u8..=7) {
             0..=4 => need,
-            5 => need + p.int(1..=64),
+            5 => need.saturating_add(p.int(1..=64)),
             6 => need.saturating_sub(p.int(1..=64)),
             _ => p.int(0..=1 << 16),
         }
