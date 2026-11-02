@@ -166,6 +166,9 @@ struct Sched {
     /// Whether the transform is running, and whether it has finished.
     running: bool,
     done: bool,
+    /// Whether a thread panicked decoding a code-block it claimed, which
+    /// its row then waits for in vain.
+    failed: bool,
 }
 
 /// A worker's Tier-1 decoder and contributions.
@@ -322,6 +325,7 @@ impl Ahead {
         }
         sched.running = false;
         sched.done = false;
+        sched.failed = false;
         let mut room = Room::default();
         let mut contributions = 0;
         for job in &self.jobs {
@@ -384,16 +388,12 @@ impl Ahead {
     }
 
     /// Marks the transform running, so that workers wait for the work it
-    /// frees.
-    pub(crate) fn start(&self) {
+    /// frees, until the guard given is dropped, the transform finished or
+    /// unwound by a panic, which lets them return.
+    pub(crate) fn start(&self) -> Running<'_> {
         lock(&self.sched).running = true;
         self.wake.notify_all();
-    }
-
-    /// Marks the transform finished, so that the workers return.
-    pub(crate) fn finish(&self) {
-        lock(&self.sched).done = true;
-        self.wake.notify_all();
+        Running(self)
     }
 
     /// Worker `i`'s loop: claims code-blocks and decodes them until the
@@ -480,6 +480,7 @@ impl Ahead {
         gather: &mut Vec<Contribution>,
         shared: &Shared<'_>,
     ) {
+        let _unwinding = Failing(self);
         let f = job.feed as usize;
         match job.lane {
             0 => self.feeds16[f].decode(job, t1, gather, shared),
@@ -525,6 +526,12 @@ impl Ahead {
         let outcomes = loop {
             ctx.cancelled()?;
             let mut sched = lock(&self.sched);
+            if sched.failed {
+                // A block claimed will never be decoded: unwind as the
+                // thread that claimed it did, rather than wait for it.
+                drop(sched);
+                panic!("a thread decoding code-blocks ahead panicked");
+            }
             let passed = sched.passed[lane][f];
             let mut slot = lock(&fd.slots[k as usize % SLOTS]);
             // Asked for again once passed, its slot then holding the strip's
@@ -605,6 +612,30 @@ impl Ahead {
             }
         }
         Ok(true)
+    }
+}
+
+/// The transform running, from [`Ahead::start`]; dropped, it marks the
+/// transform finished, so that the workers return.
+pub(crate) struct Running<'a>(&'a Ahead);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.sched).done = true;
+        self.0.wake.notify_all();
+    }
+}
+
+/// A code-block being decoded ahead; dropped as a panic unwinds, it marks
+/// the decode failed, so that the transform does not wait for the block.
+struct Failing<'a>(&'a Ahead);
+
+impl Drop for Failing<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            lock(&self.0.sched).failed = true;
+            self.0.wake.notify_all();
+        }
     }
 }
 

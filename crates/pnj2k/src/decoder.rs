@@ -1231,7 +1231,7 @@ impl Decoder {
             level: self.level,
         };
         let main = Mutex::new(Some((&mut parts, &mut ctx, target)));
-        let result = Mutex::new(Ok(()));
+        let result = Mutex::new(None);
         let count = threads.min(ahead.jobs() + 1);
         executor.0.run(count, &|i| {
             if i > 0 {
@@ -1240,13 +1240,21 @@ impl Decoder {
             }
             let taken = main.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some((parts, ctx, target)) = taken {
-                ahead.start();
+                // Finished when dropped, however the transform ends, so that
+                // no worker waits on after it.
+                let _running = ahead.start();
                 let r = Self::lines(parts, ctx, target, comps, mct);
-                ahead.finish();
-                *result.lock().unwrap_or_else(PoisonError::into_inner) = r;
+                *result.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
             }
         });
-        result.into_inner().unwrap_or_else(PoisonError::into_inner)
+        // An executor that returns with the transform's job not run, or
+        // caught unwinding, leaves the tile undecoded.
+        result
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or(Err(Error::InvalidRequest(
+                "the executor did not run the transform's job to its end",
+            )))
     }
 
     /// Pulls a tile's lines through the chains of `parts` into `target`.
