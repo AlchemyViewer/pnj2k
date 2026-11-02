@@ -170,7 +170,7 @@ Life textures drawn from one viewer's cache:
 - Timed on one core of an AMD Zen 5 CPU, pnj2k decoded 1.46 to 1.78 times
   as many megapixels per second as OpenJPEG 2.5.4 at full resolution,
   measured at commit 29ed3c5, before the 0.1.0 review fixes.
-- Over every fifth texture of that sample (106), at commit ea3b43a,
+- Over every fifth texture of that sample (106), at commit f809ad8,
   pnj2k's encodes cut at the 600 and 2000-byte layers a viewer fetches
   first, decoded at full size, scored 0.8 dB higher in PSNR on average
   than OpenJPEG 2.5.4's as an OpenJPEG-based viewer uploads them. At

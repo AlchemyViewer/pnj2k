@@ -128,19 +128,27 @@ tables; OpenJPEG made 600 to 9,600 per decode and asked for 1 to 87 MB.
 ## Encoding speed
 
 `pnj2k-oracle`'s `encode_quality --time` times encoders on one thread
-over a sample, the time of each encode alone.
+over a sample, the time of each encode alone. It does not pin itself:
+set the process's affinity to one core (Windows) or run it under
+`taskset`.
 
-Measured at commit 25a2580 on 2026-11-01, **before the 0.1.0 review
-fixes**, and not timed again since; the rustc version was not recorded.
-The machine and pinning are those of the decoding numbers; over every
-fifth texture of the sample, in two runs:
+```
+PNJ2K_OPENJPEG_DIR=<an installed OpenJPEG 2.5> \
+  cargo run -p pnj2k-oracle --features openjpeg,quality --release --bin encode_quality -- \
+  target/test-data/corpus --encoders pnj2k,pnj2k-nocap,pnj2k+noskip,openjpeg-w \
+  --every 5 --time --discards 0 --no-ssimulacra2
+```
+
+Measured at commit f809ad8 on 2026-11-02 with rustc 1.99.1, on the
+machine and core of the decoding numbers, with other work running on its
+other cores; over every fifth texture of the sample, in two runs:
 
 | Encoder | MP/s |
 |---|---|
-| pnj2k, defaults | 17.2 to 17.4 |
-| pnj2k, no quality cap | 17.2 to 17.4 |
-| pnj2k, every pass coded | 13.2 to 13.3 |
-| OpenJPEG 2.5.4 as a Second Life viewer uploads | 11.1 |
+| pnj2k, defaults | 16.2 |
+| pnj2k, no quality cap | 16.0 to 16.3 |
+| pnj2k, every pass coded | 12.4 to 13.0 |
+| OpenJPEG 2.5.4 as a Second Life viewer uploads | 10.6 to 11.0 |
 
 Tier-1 coding is about nine tenths of an encode; the passes no layer can
 take, about three fifths of what coding every pass would write, are not
@@ -171,9 +179,10 @@ PNJ2K_OPENJPEG_DIR=<an installed OpenJPEG 2.5> \
 
 ### Measured
 
-Measured at commit ea3b43a on 2026-11-01 with rustc 1.99.1, on an AMD
+Measured at commit f809ad8 on 2026-11-02 with rustc 1.99.1, on an AMD
 Ryzen 9 9950X3D (Zen 5) under Windows 11, against OpenJPEG 2.5.4 from
-vcpkg. Quality does not depend on timing, so the run used eight threads.
+vcpkg; every figure is the same as at commit ea3b43a on 2026-11-01.
+Quality does not depend on timing, so the run used eight threads.
 Bytes are the mean length of the prefix decoded; "pnj2k higher" is the
 share of textures where pnj2k's PSNR was higher.
 
