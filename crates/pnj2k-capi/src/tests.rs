@@ -413,8 +413,9 @@ fn struct_sizes_are_checked() {
         later: [!0, !0],
     };
     n.info.struct_size = size_of::<Newer>();
-    // SAFETY: the struct holds the size it claims.
-    let s = unsafe { pnj2k_probe(data.as_ptr(), data.len(), &raw mut n.info) };
+    // SAFETY: the struct holds the size it claims, and the pointer is the
+    // whole struct's, as a C caller's is, not its first field's.
+    let s = unsafe { pnj2k_probe(data.as_ptr(), data.len(), (&raw mut n).cast()) };
     assert_eq!(s, PNJ2K_OK);
     assert_eq!((n.info.width, n.later), (8, [0, 0]));
     assert_eq!(n.info.struct_size, size_of::<Newer>());
@@ -434,13 +435,14 @@ fn struct_sizes_are_checked() {
         later: 0,
     };
     p.params.struct_size = size_of::<NewerParams>();
-    // SAFETY: valid decoder, data, params and image.
+    // SAFETY: valid decoder, data, params (the whole struct's pointer) and
+    // image.
     let s = unsafe {
         pnj2k_decode(
             dec.0,
             data.as_ptr(),
             data.len(),
-            &raw const p.params,
+            (&raw const p).cast(),
             &mut img,
         )
     };
@@ -452,7 +454,7 @@ fn struct_sizes_are_checked() {
             dec.0,
             data.as_ptr(),
             data.len(),
-            &raw const p.params,
+            (&raw const p).cast(),
             &mut img,
         )
     };
