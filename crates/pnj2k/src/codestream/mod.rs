@@ -320,6 +320,35 @@ impl Codestream {
         crate::decoder::reach(self, data)
     }
 
+    /// For each quality layer `data` holds whole at full size, where the
+    /// last of its packets, and of those of the layers before it, ends: a
+    /// prefix of that length holds the layer whole, and in a codestream
+    /// whole and undamaged no shorter one does, save where a prefix ending
+    /// before an SOP marker holds packets whose headers lie in PPM or PPT
+    /// that a longer one cuts. Read in one pass over the packets, without
+    /// decoding.
+    ///
+    /// ```
+    /// let grey = vec![128u8; 64 * 64];
+    /// let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    ///     .encode(&pnj2k::ImageRef::new(&grey, 64, 64, 64, 1))?;
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+    /// let ends = cs.layer_ends(&bytes)?;
+    /// for (layer, &end) in ends.iter().enumerate() {
+    ///     let prefix = &bytes[..end as usize];
+    ///     let held = pnj2k::Codestream::parse(prefix, pnj2k::Mode::Lenient)?.reach(prefix)?;
+    ///     assert!(held.layers(0) >= Some(layer as u16 + 1));
+    /// }
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`reach`](Self::reach).
+    pub fn layer_ends(&self, data: &[u8]) -> Result<Vec<u64>, Error> {
+        crate::decoder::layer_ends(self, data)
+    }
+
     /// The pixel format, width and height that
     /// [`Decoder::decode`](crate::Decoder::decode) gives for `req`, worked
     /// out from the headers without decoding: the size of buffer

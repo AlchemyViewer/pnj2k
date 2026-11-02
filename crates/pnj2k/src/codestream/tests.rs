@@ -1260,3 +1260,48 @@ fn the_data_check_costs_little_beside_a_decode() {
         assert!(share < 0.01, "{len} bytes: {:.3}%", share * 100.0);
     }
 }
+
+/// Each layer's end, read in one pass, is the shortest prefix that holds
+/// the layer whole, as parsing every prefix finds it: here over tiles,
+/// progressions and packed headers, every tile holding packets of each
+/// layer.
+#[test]
+fn layer_ends_are_the_shortest_prefixes_holding_each_layer() {
+    use crate::{ComponentRef, Components, EncodeParams, Encoder, Layer, Markers, Tiles};
+
+    let (w, h) = (48u32, 40u32);
+    let px: Vec<u8> = (0..w * h).map(|i| (i * 37 % 251) as u8).collect();
+    let comps = [ComponentRef::new(&px[..], w, h, w as usize)];
+    let layers = [Layer::Bytes(300), Layer::Bytes(900), Layer::All];
+    for (progression, markers) in [
+        (Progression::Lrcp, Markers::NONE),
+        (Progression::Rpcl, Markers::EPH),
+        (Progression::Pcrl, Markers::PPT),
+        (Progression::Cprl, Markers::PPM),
+    ] {
+        let params = EncodeParams::new()
+            .tiles(Tiles::new(32, 24))
+            .progression(progression)
+            .markers(markers)
+            .layers(&layers);
+        let bytes = Encoder::new(params)
+            .encode_components(&Components::new(w, h, &comps))
+            .unwrap();
+        let held = |n: usize| {
+            let prefix = &bytes[..n];
+            Codestream::parse(prefix, Mode::Lenient)
+                .and_then(|cs| cs.reach(prefix))
+                .ok()
+                .and_then(|r| r.layers(0))
+                .unwrap_or(0)
+        };
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let ends = cs.layer_ends(&bytes).unwrap();
+        assert_eq!(ends.len(), layers.len(), "{progression:?}");
+        for (i, &end) in ends.iter().enumerate() {
+            let layer = i as u16 + 1;
+            let shortest = (0..=bytes.len()).find(|&n| held(n) >= layer).unwrap();
+            assert_eq!(end as usize, shortest, "{progression:?} layer {layer}");
+        }
+    }
+}

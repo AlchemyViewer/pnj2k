@@ -203,6 +203,12 @@ pub(crate) struct Scratch {
     /// keeps every such tile, so the limit bounds them together.
     held: Vec<u64>,
     held_total: u64,
+    /// Where asked for, for each layer, the furthest byte at which a
+    /// precinct's packet of that layer, read whole, ends.
+    pub(crate) ends: Option<Vec<usize>>,
+    /// Where each run of the packed headers came from: its first byte in
+    /// them and in the data.
+    packed_from: Vec<(usize, usize)>,
     /// Packets the reader has been asked to read.
     #[cfg(test)]
     packets: usize,
@@ -441,17 +447,26 @@ pub(crate) fn read(
         return Ok(());
     }
     s.packed.clear();
+    s.packed_from.clear();
     match headers {
         Headers::PerPart => {
             let i = ct.parts[at.part];
-            gather(data, &cs.tile_parts[i as usize].ppm, &mut s.packed);
+            gather(data, &cs.tile_parts[i as usize].ppm, s);
         }
         Headers::PerTile => {
             for (_, r) in &ct.ppt {
-                gather(data, std::slice::from_ref(r), &mut s.packed);
+                gather(data, std::slice::from_ref(r), s);
             }
         }
         Headers::Inline => {}
+    }
+    // Where layers' ends are asked for, the tile's first tile-part's header
+    // too: without it the tile holds no layer.
+    if let (Some(ends), Some(first)) = (&mut s.ends, s.parts.first()) {
+        if ends.is_empty() {
+            ends.push(0);
+        }
+        ends[0] = ends[0].max(first.start);
     }
     // The walk takes no more volumes than the limit allows.
     let max_volumes = usize::try_from(cs.limits.max_progression_volumes).unwrap_or(usize::MAX);
@@ -533,13 +548,24 @@ pub(crate) fn read(
     }
 }
 
-/// Appends the bytes of `ranges` that `data` holds to `out`, as one run of
-/// packed headers.
-fn gather(data: &[u8], ranges: &[std::ops::Range<usize>], out: &mut Vec<u8>) {
+/// Appends the bytes of `ranges` that `data` holds to the scratch's packed
+/// headers, as one run, noting where each came from.
+fn gather(data: &[u8], ranges: &[std::ops::Range<usize>], s: &mut Scratch) {
     for r in ranges {
         if let Some(b) = data.get(r.start..r.end.min(data.len())) {
-            out.extend_from_slice(b);
+            s.packed_from.push((s.packed.len(), r.start));
+            s.packed.extend_from_slice(b);
         }
+    }
+}
+
+/// Where in the data the packed headers' byte before `pos` lies, plus one:
+/// the end in the data of packed headers read up to `pos`.
+fn packed_end(from: &[(usize, usize)], pos: usize) -> usize {
+    let i = from.partition_point(|&(at, _)| at < pos);
+    match i.checked_sub(1) {
+        Some(i) => from[i].1 + (pos - from[i].0),
+        None => 0,
     }
 }
 
@@ -573,7 +599,8 @@ impl Reader<'_, '_> {
                 .map(|t| &self.cs.tile_parts[t.parts[self.part] as usize].ppm)
                 .map_or(&[][..], |v| &v[..]);
             self.s.packed.clear();
-            gather(self.data, ranges, &mut self.s.packed);
+            self.s.packed_from.clear();
+            gather(self.data, ranges, self.s);
             self.packed_pos = 0;
         }
         true
@@ -856,6 +883,7 @@ impl Reader<'_, '_> {
         }
 
         // The bodies: each code-block's contributions, in header order.
+        let bodies = self.pos;
         let kept = self.keep.resolutions[c].is_some_and(|max| pkt.res <= max);
         let mut overrun = false;
         if nonempty {
@@ -933,6 +961,28 @@ impl Reader<'_, '_> {
         let precinct = &mut tile.precincts[pkt.index as usize];
         if precinct.complete == pkt.layer {
             precinct.complete += 1;
+            // Where the packet ends: its bodies, after its header where the
+            // header lies with them; or its header where it lies apart.
+            if self.s.ends.is_some() {
+                let end = match self.headers {
+                    Headers::Inline => self.pos,
+                    _ => {
+                        let header = packed_end(&self.s.packed_from, self.packed_pos);
+                        if self.pos > bodies {
+                            header.max(self.pos)
+                        } else {
+                            header
+                        }
+                    }
+                };
+                if let Some(ends) = &mut self.s.ends {
+                    let l = usize::from(pkt.layer);
+                    if ends.len() <= l {
+                        ends.resize(l + 1, 0);
+                    }
+                    ends[l] = ends[l].max(end);
+                }
+            }
         }
         self.forget();
         ControlFlow::Continue(())

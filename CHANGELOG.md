@@ -37,7 +37,8 @@ The first release.
   `parallel` feature implements `Executor` for rayon's `ThreadPool`.
 - Prefixes: a file cut short decodes to what its whole packets give.
   `Reach` says how many quality layers the data held for each number of
-  discarded levels; `Codestream::reach` says it without decoding, and
+  discarded levels; `Codestream::reach` says it without decoding,
+  `Codestream::layer_ends` where each layer's last packet ends, and
   `Codestream::extend` takes a longer prefix of the same data, reading only
   the packets it adds.
 - Code-blocks of any depth: one of more than 62 bit-planes, which only a

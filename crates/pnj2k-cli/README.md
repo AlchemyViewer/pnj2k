@@ -65,10 +65,10 @@ Options:
   lenient mode works around and reports as a warning fails the file
   instead.
 - `--json` prints JSON instead of text (below).
-- `--layer-ends` also finds where each quality layer ends: the length of
-  the shortest prefix that holds the layer whole at full size. Each layer
-  takes a binary search over the file's length, parsing the prefix and
-  reading its packet headers at each step, so this is slow on large files.
+- `--layer-ends` also finds where each quality layer ends: where its last
+  packet, and those of the layers before it, ends, the length of the
+  prefix that holds the layer whole at full size. It reads the packet
+  headers once, as `Codestream::layer_ends` does.
 
 Warnings are those the parse reports, about the headers and the
 tile-parts. Damage inside packets shows only when the file is decoded,
@@ -299,7 +299,7 @@ these members, in this order:
 | `comments` | array | Per comment: `registration` (0 binary, 1 text), `length` in bytes, and `text`, or `null` where it is not text. |
 | `jp2` | object or null | A JP2 file's header: `width`, `height` and `components` from the image header, and its `bits_per_component` (BPC: the precision less 1, the high bit set for signed, 255 where components differ), `compression` (C), `colourspace_unknown` (UnkC) and `intellectual_property` (IPR); `component_bits`, the bits per component box's values in BPC's form, empty without one; `colour`, per colour specification, the first the one a reader uses, `{"kind": "enumerated", "space": N}` (16 sRGB, 17 greyscale, 18 sYCC) or `{"kind": "icc", "length": N}`; `palette`, `null` or `entries` and `columns` (per column `precision` and `signed`); `mapping`, per channel `component` and `palette_column` (or `null`); `channels`, per channel definition `channel`, `kind` (0 colour, 1 opacity, 2 premultiplied opacity, 65535 unspecified) and `association`; `capture_resolution` and `display_resolution`, `null` or `vertical` and `horizontal` in grid points per metre (`null` for a zero denominator). |
 | `reach` | object | `complete`, whether every packet was wholly present, and `layers`, per number of discarded levels from 0, the layers wholly present. |
-| `layer_ends` | array or null | With `--layer-ends`, per layer the data holds whole, the shortest prefix that holds it; otherwise `null`. |
+| `layer_ends` | array or null | With `--layer-ends`, per layer the data holds whole, where its last packet ends: the prefix that holds it; otherwise `null`. |
 | `warnings` | array | The parse's warnings, as text. |
 
 Later versions may add members; the members here keep their names and

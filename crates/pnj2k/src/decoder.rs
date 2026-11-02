@@ -1666,6 +1666,58 @@ pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
     Ok(acc.finish())
 }
 
+/// For each layer `data` holds whole at full size, the length of the
+/// shortest prefix holding it: where the last of its packets, and of those
+/// of the layers before it, ends.
+pub(crate) fn layer_ends(cs: &Codestream, data: &[u8]) -> Result<Vec<u64>, Error> {
+    cs.check_data(data)?;
+    let mut acc = ReachAcc::new(cs.min_levels());
+    let mut tile = Tile::default();
+    let mut scratch = tier2::Scratch::default();
+    scratch.ends = Some(Vec::new());
+    let mut w = Warnings::new(cs.mode);
+    for t in 0..cs.siz.tiles() {
+        if !has_parts(cs, t) {
+            return Ok(Vec::new());
+        }
+        let p = cs.tile_params(t);
+        let rect = cs.siz.tile_rect(t);
+        tile.layout(cs, rect, p)?;
+        let none: Vec<Option<u8>> = vec![None; p.comps.len()];
+        let styles: Vec<u8> = p.comps.iter().map(|c| c.style.block_style).collect();
+        let keep = Keep {
+            resolutions: &none,
+            layers: u16::MAX,
+        };
+        tier2::read(
+            cs,
+            data,
+            t,
+            rect,
+            p,
+            &mut tile,
+            &keep,
+            &styles,
+            &mut w,
+            &mut scratch,
+            None,
+        )?;
+        acc.add(&tile, p.layers);
+    }
+    let whole = usize::from(acc.finish().layers(0).unwrap_or(0));
+    let ends = scratch.ends.unwrap_or_default();
+    let mut furthest = 0;
+    Ok((0..whole)
+        .map(|l| {
+            furthest = furthest.max(ends.get(l).copied().unwrap_or(0));
+            // Data that ends on 0xFF may end inside a marker, so a reader
+            // takes the byte after it too.
+            let after = usize::from(furthest > 0 && data.get(furthest - 1) == Some(&0xFF));
+            (furthest + after).min(data.len()) as u64
+        })
+        .collect())
+}
+
 /// The most bit-planes a code-block of component `c` up to resolution
 /// `top` can have.
 fn max_planes(tile: &Tile, c: usize, top: u8, roi: i32) -> i32 {
