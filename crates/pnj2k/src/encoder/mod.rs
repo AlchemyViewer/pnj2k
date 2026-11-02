@@ -625,10 +625,7 @@ impl Encoder {
         if params.allocation == TileAllocation::PerTile && self.coded.tiles.len() > 1 {
             return self.code_per_tile(src, params, plan, &targets, out);
         }
-        let budget = targets
-            .last()
-            .and_then(|t| t.bytes())
-            .filter(|&b| params.skip_passes && b >= MIN_SKIP_BUDGET);
+        let budget = skip_budget(&targets, params);
         let psnr = targets.iter().any(|t| matches!(t, Target::Psnr(_)));
         self.forecast.clear();
         self.forecast.resize(FORECAST_BUCKETS, 0);
@@ -733,10 +730,7 @@ impl Encoder {
                     other => other,
                 })
                 .collect();
-            let budget = tile_targets
-                .last()
-                .and_then(|t| t.bytes())
-                .filter(|&b| params.skip_passes && b >= MIN_SKIP_BUDGET);
+            let budget = skip_budget(&tile_targets, params);
             self.forecast.clear();
             self.forecast.resize(FORECAST_BUCKETS, 0);
             let mut skip = Skip {
@@ -1473,13 +1467,36 @@ struct Skip {
     since: u32,
 }
 
-/// The bound on the last layer's threshold a slope target gives it from
+/// The bound on the last layer's threshold slope targets give it from
 /// the start: no pass below it is taken; 0 for none.
 fn slope_bound(targets: &[Target], params: &EncodeParams) -> u16 {
-    match targets.last() {
-        Some(&Target::Slope(t)) if params.skip_passes => t,
+    // A layer never takes back what one before it took, so every pass any
+    // layer's target asks for is coded: the least slope of them all, and
+    // none where a layer's target is not a slope.
+    let slopes = targets.iter().map(|t| match *t {
+        Target::Slope(s) => Some(s),
+        _ => None,
+    });
+    match slopes.collect::<Option<Vec<u16>>>() {
+        Some(s) if params.skip_passes => s.into_iter().min().unwrap_or(0),
         _ => 0,
     }
+}
+
+/// The budget that bounds what any layer of `targets` can take, past which
+/// passes are not coded: the largest of them, where every one is a size of
+/// at least [`MIN_SKIP_BUDGET`]. A layer never takes back what one before
+/// it took, so a later layer smaller than an earlier one bounds nothing,
+/// and a layer of every pass, a PSNR or a slope may take more than any size.
+fn skip_budget(targets: &[Target], params: &EncodeParams) -> Option<u64> {
+    let sizes = targets
+        .iter()
+        .map(|t| t.bytes())
+        .collect::<Option<Vec<u64>>>()?;
+    sizes
+        .into_iter()
+        .max()
+        .filter(|&b| params.skip_passes && b >= MIN_SKIP_BUDGET)
 }
 
 /// Limits under which the encoder lays its own tiles out: none but the

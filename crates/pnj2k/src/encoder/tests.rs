@@ -740,3 +740,26 @@ fn marker_segments_stay_within_their_fields() {
     assert!(write::tile_header(&mut out, (0, 0, 1), None, Some(&over), 0).is_err());
     assert!(out.is_empty());
 }
+
+/// A layer never takes back what one before it took, so a later target
+/// smaller than an earlier one, or a slope after a layer of every pass,
+/// skips no pass an earlier layer takes: a lossless layer before them stays
+/// lossless.
+#[test]
+fn a_later_smaller_target_skips_no_pass_an_earlier_layer_takes() {
+    let (w, h) = (512u32, 512u32);
+    let px: Vec<u8> = (0..w * h * 3)
+        .map(|i| ((u64::from(i) * 7919) ^ (u64::from(i) >> 3)) as u8)
+        .collect();
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    for layers in [
+        vec![Layer::All, Layer::Bytes(70_000)],
+        vec![Layer::Bytes(400_000), Layer::Bytes(70_000)],
+        vec![Layer::All, Layer::Slope(1e4)],
+    ] {
+        let params = EncodeParams::new().reversible(true).layers(&layers);
+        let bytes = Encoder::new(params).encode(&image).unwrap();
+        let (decoded, _, _) = decode_all(&bytes, 0);
+        assert!(decoded == px, "{layers:?}");
+    }
+}
