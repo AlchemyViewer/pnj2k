@@ -894,11 +894,25 @@ impl Reader<'_, '_> {
                                 .layout_bytes()
                                 .saturating_add(items::<Contribution>(more as u64));
                             let limit = self.cs.limits.max_layout_bytes;
-                            if let Err(e) = limits::check("layout bytes in a tile", bytes, limit) {
+                            // Read resumably, the tile is held beside every
+                            // other a codestream keeps, which the limit
+                            // bounds together as the list grows.
+                            let t = self.tile as usize;
+                            let others = self.s.held.get(t).map_or(0, |&h| self.s.held_total - h);
+                            let checked = limits::check("layout bytes in a tile", bytes, limit)
+                                .and_then(|()| {
+                                    let total = others.saturating_add(bytes);
+                                    limits::check("layout bytes across tiles", total, limit)
+                                });
+                            if let Err(e) = checked {
                                 self.error = Some(e);
                                 return ControlFlow::Break(());
                             }
                             tile.contributions.reserve_exact(more);
+                            if let Some(h) = self.s.held.get_mut(t) {
+                                *h = bytes;
+                                self.s.held_total = others + bytes;
+                            }
                         }
                         add(tile, entry.block, style, passes, range, pkt.layer);
                     }

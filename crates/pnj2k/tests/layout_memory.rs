@@ -245,3 +245,50 @@ fn contributions_stay_proportionate_to_the_input() {
     assert!(cs.reach(&data).unwrap().is_complete());
     assert!(held < 8 * data.len(), "{held} B held for {} B", data.len());
 }
+
+/// `tiles` tiles of 64 x 64 in a row, each of 256 4 x 4 code-blocks in
+/// precincts of their own, termination on every pass and 37 bit-planes:
+/// one packet a precinct gives its block 109 passes of no bytes.
+fn growing_tiles(tiles: u32) -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    segment(&mut b, 0xFF51, &siz(64 * tiles, 64, 64, &[(1, 1)]));
+    segment(&mut b, 0xFF52, &[1, 0, 0, 1, 0, 0, 0, 0, 0x04, 1, 0x22]);
+    segment(&mut b, 0xFF5C, &[0xE0, 31 << 3]);
+    // Non-empty, included, no zero bit-planes, 109 passes (37 and more:
+    // 1111 11111 and seven bits), no length-bits increment, then 109
+    // lengths of three zero bits.
+    let mut bits: Vec<u8> = vec![1, 1, 1];
+    bits.extend([1; 9]);
+    bits.extend((0..7).rev().map(|i| ((109 - 37) >> i & 1) as u8));
+    bits.push(0);
+    bits.extend([0; 109 * 3]);
+    let packet = stuffed(&bits);
+    for t in 0..tiles {
+        let body = packet.repeat(256);
+        let len = 14 + body.len() as u32;
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10]);
+        b.extend_from_slice(&(t as u16).to_be_bytes());
+        b.extend_from_slice(&len.to_be_bytes());
+        b.extend_from_slice(&[0, 1, 0xFF, 0x93]);
+        b.extend_from_slice(&body);
+    }
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+/// The contributions an extended codestream's tiles add as their packets
+/// are read count against the limit with every tile it keeps, within the
+/// one call that reads them: each tile here fits it alone, three do not.
+#[test]
+fn growing_tiles_hold_no_more_layout_than_the_limit() {
+    let limit = 3 * MB / 2;
+    let limits = Limits::default().max_layout_bytes(limit as u64);
+    for (tiles, fits) in [(1, true), (3, false)] {
+        let data = growing_tiles(tiles);
+        let mut cs =
+            Codestream::parse_with_limits(&data[..data.len() - 2], Mode::Lenient, limits).unwrap();
+        let (extended, peak, _) = measure(|| cs.extend(&data));
+        assert_eq!(extended.is_ok(), fits, "{tiles} tiles: {extended:?}");
+        assert!(peak < limit + MB / 4, "{tiles} tiles: {} KB", peak >> 10);
+    }
+}
