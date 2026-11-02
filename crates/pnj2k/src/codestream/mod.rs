@@ -1096,7 +1096,11 @@ impl<'a> Parser<'a> {
         match (claimed, found) {
             (Some(e), None) if e > end => {
                 self.w.push(Warning::LengthPastEnd { offset: sot })?;
-                Ok((end, e, end))
+                // A codestream box that ends before the data does is whole:
+                // no longer prefix brings the tile-part more, and what
+                // follows the box is not its data.
+                let claimed = if end < data.len() { end } else { e };
+                Ok((end, claimed, end))
             }
             (None, Some(f)) if self.code(f) == Some(EOC) => Ok((f, f, f)),
             // A length of 0 runs to EOC, which a longer prefix may bring.

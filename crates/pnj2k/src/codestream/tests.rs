@@ -366,6 +366,32 @@ fn a_jp2_file_parses_its_codestream() {
     assert_eq!(parsed.check_data(&cs), Err(Error::DataMismatch));
 }
 
+/// A tile-part whose length runs past the end of a whole codestream box
+/// ends with the box: its packets are not read from the boxes after it,
+/// here a free box holding the bytes of the two empty packets it lacks.
+#[test]
+fn a_tile_part_ends_with_its_codestream_box() {
+    let mut cs = tiny_codestream();
+    // Cut after SOD, the tile-part's length still claiming its packets.
+    cs.truncate(cs.len() - 4);
+    let boxes = [
+        file_type(),
+        header(&[jp2_box(b"ihdr", &IHDR), jp2_box(b"colr", &GREY)]),
+        jp2_box(b"jp2c", &cs),
+    ];
+    let alone = jp2_file(&boxes);
+    let mut followed = alone.clone();
+    followed.extend_from_slice(&jp2_box(b"free", &[0, 0, 0xFF, 0xD9]));
+    let reach = |f: &[u8]| {
+        Codestream::parse(f, Mode::Lenient)
+            .unwrap()
+            .reach(f)
+            .unwrap()
+    };
+    assert!(!reach(&alone).is_complete());
+    assert_eq!(reach(&followed), reach(&alone));
+}
+
 /// The warning a lenient parse of `f` gives alone, which a strict parse
 /// fails with.
 fn jp2_warning(f: &[u8]) -> Warning {
