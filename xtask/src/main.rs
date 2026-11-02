@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod ctest;
+mod fuzzcov;
 mod seed;
 mod testdata;
 
@@ -20,6 +21,13 @@ tasks:
   c-test --asan     the same, the library and the program both built with
                     AddressSanitizer; needs a nightly toolchain with
                     rust-src (cargo +nightly xtask c-test --asan)
+  fuzz-coverage [--corpus <dir>] [<target>...]
+                    run every fuzz target's corpus (default: each fuzz
+                    directory's corpus/<target>; with --corpus,
+                    <dir>/<target>) under coverage instrumentation and
+                    report which of the library and the C API they reach,
+                    into target/fuzz-coverage; needs a nightly toolchain
+                    with llvm-tools and cargo-fuzz
   testdata [--dir <dir>]
                     fetch OpenJPEG's test data: the ISO/IEC 15444-4
                     conformance files and reference images, and its
@@ -46,6 +54,7 @@ fn main() -> ExitCode {
         ["header", "--check"] => header(true),
         ["c-test"] => ctest::run(&workspace_root(), false),
         ["c-test", "--asan"] => ctest::run(&workspace_root(), true),
+        ["fuzz-coverage", rest @ ..] => fuzzcov::run(rest, &workspace_root()),
         ["testdata" | "conformance", rest @ ..] => testdata::run(rest, &workspace_root()),
         ["seed", rest @ ..] => seed::run(rest, &workspace_root()),
         ["baseline", rest @ ..] => baseline(rest),

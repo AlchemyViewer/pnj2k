@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,14 +77,8 @@ pub(crate) fn run(root: &Path, asan: bool) -> Result<(), String> {
         asan,
     };
 
-    // MSVC's AddressSanitizer runtime is a DLL beside its compiler.
     let runtime_path = if asan && msvc {
-        let cl = cc::windows_registry::find_tool(&host, "cl.exe")
-            .ok_or_else(|| "no cl.exe, whose directory holds ASan's runtime".to_owned())?;
-        let current = env::var_os("PATH").unwrap_or_default();
-        let dirs = cl.path().parent().map(Path::to_path_buf).into_iter();
-        let dirs = dirs.chain(env::split_paths(&current));
-        Some(env::join_paths(dirs).map_err(|e| format!("PATH: {e}"))?)
+        Some(asan_runtime_path(&host)?)
     } else {
         None
     };
@@ -284,7 +279,19 @@ fn called(code: &str) -> BTreeSet<&str> {
     names
 }
 
-fn host_triple() -> Result<String, String> {
+/// `PATH` with MSVC's AddressSanitizer runtime on it: a DLL beside its
+/// compiler, which every binary built with the sanitizer loads, and on
+/// Windows every fuzz binary.
+pub(crate) fn asan_runtime_path(host: &str) -> Result<OsString, String> {
+    let cl = cc::windows_registry::find_tool(host, "cl.exe")
+        .ok_or_else(|| "no cl.exe, whose directory holds ASan's runtime".to_owned())?;
+    let current = env::var_os("PATH").unwrap_or_default();
+    let dirs = cl.path().parent().map(Path::to_path_buf).into_iter();
+    let dirs = dirs.chain(env::split_paths(&current));
+    env::join_paths(dirs).map_err(|e| format!("PATH: {e}"))
+}
+
+pub(crate) fn host_triple() -> Result<String, String> {
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let out = Command::new(rustc)
         .arg("-vV")
@@ -296,7 +303,7 @@ fn host_triple() -> Result<String, String> {
         .ok_or_else(|| "rustc -vV names no host".to_owned())
 }
 
-fn target_dir(root: &Path) -> PathBuf {
+pub(crate) fn target_dir(root: &Path) -> PathBuf {
     env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from)
 }
 

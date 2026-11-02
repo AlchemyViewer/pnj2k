@@ -1,0 +1,257 @@
+//! `cargo +nightly xtask fuzz-coverage [--corpus <dir>] [<target>...]`:
+//! which of the library's and the C API's code the fuzz corpora reach.
+//!
+//! Every target of both fuzz directories (`fuzz`, `fuzz/capi`) is built
+//! with coverage instrumentation, under AddressSanitizer as `cargo fuzz
+//! coverage` builds them (on Windows its runtime defines the coverage
+//! counters' sections), and runs its corpus once (libFuzzer's `-runs=0`,
+//! which reads the directory itself: `cargo fuzz coverage` names every file
+//! on one command line, too long on Windows).
+//! The profiles are merged into one report over every target, printed by
+//! file and written as HTML under `target/fuzz-coverage/html`. A file the
+//! corpora never reach shows where a seed or a target is missing.
+//!
+//! Needs cargo-fuzz and nightly's `llvm-tools` component.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+
+use crate::ctest::{asan_runtime_path, host_triple, target_dir};
+
+/// The fuzz directories, and whether each one's build takes
+/// `--no-include-main-msvc` on MSVC (see `fuzz/capi/build.rs`).
+const FUZZ_DIRS: [(&str, bool); 2] = [("fuzz", false), ("fuzz/capi", true)];
+
+/// Paths llvm-cov leaves out: dependencies, the standard library, and the
+/// fuzz targets themselves.
+const IGNORE: &str = r"[\\/](\.cargo|\.rustup|rustc|library|fuzz)[\\/]";
+
+pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
+    let mut corpus_root = None;
+    let mut only = Vec::new();
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        match arg {
+            "--corpus" => {
+                let dir = args.next().ok_or("--corpus needs a directory")?;
+                corpus_root = Some(PathBuf::from(dir));
+            }
+            name if !name.starts_with('-') => only.push(name),
+            _ => return Err(format!("fuzz-coverage: unknown option {arg}")),
+        }
+    }
+
+    let host = host_triple()?;
+    let msvc = host.ends_with("-msvc");
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let out = target_dir(root).join("fuzz-coverage");
+    let build_dir = out.join("build");
+    let raw = out.join("raw");
+    // A run's profiles are its own.
+    let _ = fs::remove_dir_all(&raw);
+    for dir in ["raw", "new", "logs"] {
+        let d = out.join(dir);
+        fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+
+    // Every target to cover: its fuzz directory, name and corpus.
+    let mut targets = Vec::new();
+    for (dir, no_main) in FUZZ_DIRS {
+        let names = list(&cargo, root, dir)?;
+        let names: Vec<String> = names
+            .into_iter()
+            .filter(|n| only.is_empty() || only.contains(&n.as_str()))
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        let mut build = Command::new(&cargo);
+        build
+            .current_dir(root)
+            .args(["fuzz", "build", "-O", "--fuzz-dir", dir])
+            .arg("--target-dir")
+            .arg(&build_dir);
+        if msvc && no_main {
+            build.arg("--no-include-main-msvc");
+        }
+        let mut flags = env::var("RUSTFLAGS").unwrap_or_default();
+        flags.push_str(" -Cinstrument-coverage");
+        build.env("RUSTFLAGS", flags.trim_start());
+        let status = build
+            .status()
+            .map_err(|e| format!("cargo fuzz build: {e}"))?;
+        if !status.success() {
+            return Err(format!("cargo fuzz build --fuzz-dir {dir}: {status}"));
+        }
+        for name in names {
+            let corpus = corpus_root
+                .as_ref()
+                .map_or_else(|| root.join(dir).join("corpus"), PathBuf::clone)
+                .join(&name);
+            targets.push((name, corpus));
+        }
+    }
+    if targets.is_empty() {
+        return Err("fuzz-coverage: no such target".to_owned());
+    }
+
+    // Every corpus at once, each in a process of its own.
+    let release = build_dir.join(&host).join("release");
+    let runtime_path = if msvc {
+        Some(asan_runtime_path(&host)?)
+    } else {
+        None
+    };
+    let mut runs: Vec<(String, PathBuf, Child)> = Vec::new();
+    for (name, corpus) in &targets {
+        if !corpus.is_dir() {
+            println!("{name}: no corpus at {}, left out", corpus.display());
+            continue;
+        }
+        let bin = release.join(if msvc {
+            format!("{name}.exe")
+        } else {
+            name.clone()
+        });
+        // libFuzzer keeps what a run finds in its first directory, so that
+        // is a scratch one and the corpus is only read.
+        let new = out.join("new").join(name);
+        let _ = fs::remove_dir_all(&new);
+        fs::create_dir_all(&new).map_err(|e| format!("{}: {e}", new.display()))?;
+        let log = out.join("logs").join(format!("{name}.txt"));
+        let log_file = fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+        let mut cmd = Command::new(&bin);
+        cmd.arg(&new)
+            .arg(corpus)
+            .args(["-runs=0", "-timeout=60", "-rss_limit_mb=4096"])
+            .env("LLVM_PROFILE_FILE", raw.join(format!("{name}-%p.profraw")))
+            .stdout(log_file.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log_file);
+        if let Some(path) = &runtime_path {
+            cmd.env("PATH", path);
+        }
+        let child = cmd.spawn().map_err(|e| format!("{}: {e}", bin.display()))?;
+        runs.push((name.clone(), bin, child));
+    }
+    let mut objects = Vec::new();
+    let mut failed = Vec::new();
+    for (name, bin, mut child) in runs {
+        let status = child.wait().map_err(|e| format!("{name}: {e}"))?;
+        if status.success() {
+            println!("{name}: corpus run");
+        } else {
+            failed.push(format!("{name} ({status})"));
+        }
+        objects.push(bin);
+    }
+    if !failed.is_empty() {
+        return Err(format!(
+            "a corpus input failed: {}; the runs' logs are in {}",
+            failed.join(", "),
+            out.join("logs").display(),
+        ));
+    }
+
+    let tools = llvm_tools()?;
+    let profdata = out.join("coverage.profdata");
+    let mut profiles: Vec<PathBuf> = fs::read_dir(&raw)
+        .map_err(|e| format!("{}: {e}", raw.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    profiles.sort();
+    let status = Command::new(tools.join(exe("llvm-profdata")))
+        .args(["merge", "-sparse"])
+        .args(&profiles)
+        .arg("-o")
+        .arg(&profdata)
+        .status()
+        .map_err(|e| format!("llvm-profdata: {e}"))?;
+    if !status.success() {
+        return Err(format!("llvm-profdata merge: {status}"));
+    }
+
+    let cov = |subcommand: &str| {
+        let mut cmd = Command::new(tools.join(exe("llvm-cov")));
+        cmd.arg(subcommand)
+            .arg(format!("--instr-profile={}", profdata.display()))
+            .arg(format!("--ignore-filename-regex={IGNORE}"));
+        for (i, object) in objects.iter().enumerate() {
+            if i > 0 {
+                cmd.arg("--object");
+            }
+            cmd.arg(object);
+        }
+        cmd
+    };
+    let html = out.join("html");
+    let status = cov("show")
+        .args(["--format=html", "--show-line-counts-or-regions"])
+        .arg(format!("--output-dir={}", html.display()))
+        .status()
+        .map_err(|e| format!("llvm-cov: {e}"))?;
+    if !status.success() {
+        return Err(format!("llvm-cov show: {status}"));
+    }
+    let status = cov("report")
+        .status()
+        .map_err(|e| format!("llvm-cov: {e}"))?;
+    if !status.success() {
+        return Err(format!("llvm-cov report: {status}"));
+    }
+    println!("\n{}", html.join("index.html").display());
+    Ok(())
+}
+
+/// The targets of the fuzz directory `dir`.
+fn list(cargo: &std::ffi::OsStr, root: &Path, dir: &str) -> Result<Vec<String>, String> {
+    let output = Command::new(cargo)
+        .current_dir(root)
+        .args(["fuzz", "list", "--fuzz-dir", dir])
+        .output()
+        .map_err(|e| format!("cargo fuzz list: {e} (cargo install cargo-fuzz)"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo fuzz list --fuzz-dir {dir}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The directory of the toolchain's LLVM tools.
+fn llvm_tools() -> Result<PathBuf, String> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(&rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|e| format!("rustc: {e}"))?;
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let dir = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(host_triple()?)
+        .join("bin");
+    if dir.join(exe("llvm-cov")).is_file() {
+        Ok(dir)
+    } else {
+        Err(format!(
+            "no llvm-cov in {} (rustup component add llvm-tools)",
+            dir.display()
+        ))
+    }
+}
+
+fn exe(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    }
+}

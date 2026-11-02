@@ -267,6 +267,21 @@ there aborts past libFuzzer's handlers, so each target saves the input it
 was running itself, as `panic-<hash>` beside libFuzzer's artifacts
 (`fuzz_targets/held.rs`).
 
+What the corpora reach:
+
+```
+cargo +nightly xtask fuzz-coverage
+```
+
+builds every target of both workspaces with coverage instrumentation,
+runs each corpus once, and reports by file which of the library's and the
+C API's lines the targets reached together, as text and as HTML under
+`target/fuzz-coverage/html`. A file the corpora barely reach wants seeds
+or a target. `--corpus <dir>` reads `<dir>/<target>` in place of each
+workspace's `corpus/<target>`, and naming targets covers those alone. It
+needs nightly's `llvm-tools` component. (`cargo fuzz coverage` names
+every corpus file on one command line, which is too long for Windows.)
+
 ## Measuring
 
 `cargo xtask corpus --cache <dir> --out <dir>` samples a Second Life
