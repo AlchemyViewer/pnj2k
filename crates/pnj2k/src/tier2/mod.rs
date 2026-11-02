@@ -433,9 +433,15 @@ pub(crate) fn read(
                 ..r.at
             };
         } else if r.at.part > 0 {
-            // A tile-part that had not yet begun: start there.
+            // A tile-part that had not yet begun: start there, PPT's
+            // headers, which run through the tile, where they were.
             at = At {
                 part: r.at.part,
+                packed_pos: if headers == Headers::PerTile {
+                    r.at.packed_pos
+                } else {
+                    0
+                },
                 ..At::default()
             };
         }
@@ -535,8 +541,15 @@ pub(crate) fn read(
                 res.done = walked.is_continue() || r.ended;
                 res.lost = r.lost;
                 res.passed = r.passed;
+                // On at a later tile-part: PPM's headers are its own, but
+                // PPT's run through the tile, and carry on where they were.
                 res.at = At {
                     part: if r.lost { r.wait } else { r.part + 1 },
+                    packed_pos: if r.headers == Headers::PerTile {
+                        r.packed_pos
+                    } else {
+                        0
+                    },
                     ..At::default()
                 };
             }
@@ -1967,6 +1980,26 @@ mod tests {
         let strict = read_with(&build(3), Mode::Strict, 3);
         assert_eq!(strict, Err(Error::Strict(past)));
         assert!(read_with(&build(3), Mode::Strict, 4).is_ok());
+    }
+
+    /// PPT's headers run through the tile: where they run out before its
+    /// packets do in a codestream whole, reading on at a later tile-part
+    /// carries on where they ran out, so a codestream extended over the
+    /// same data again reads no header twice.
+    #[test]
+    fn ppt_headers_run_out_once() {
+        let mut b = header(1, 0, 3, 0);
+        // The first layer's header: the block included, no zero bit-planes,
+        // one pass of one byte; the second layer's empty; none for the third,
+        // which runs out of headers with bytes of its tile-part still left.
+        let mut ppt = Vec::new();
+        segment(&mut ppt, 0xFF61, &[0, 0xE1, 0x00]);
+        tile_part(&mut b, 0, 2, &ppt, &[0x80, 0, 0], 0);
+        tile_part(&mut b, 1, 2, &[], &[], 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (resumed, fresh) = resumed_and_fresh(&b, &[b.len()]);
+        assert_eq!(fresh.0.len(), 1);
+        assert_eq!(resumed, fresh);
     }
 
     #[test]
