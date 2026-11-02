@@ -68,7 +68,7 @@ pub(crate) fn feed_bytes(feeds: u64) -> u64 {
 /// The bytes the workers of a decode on `threads` threads take themselves,
 /// beside their Tier-1 decoders' buffers.
 pub(crate) fn worker_bytes(threads: usize) -> u64 {
-    (threads.saturating_sub(1) * size_of::<Mutex<Worker>>()) as u64
+    (threads.saturating_sub(1) as u64).saturating_mul(size_of::<Mutex<Worker>>() as u64)
 }
 
 /// What decoding a code-block gave.

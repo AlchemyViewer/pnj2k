@@ -59,10 +59,14 @@ impl Threads {
     /// the `parallel` feature, or where a pool cannot be built, it starts
     /// its threads for each decode.
     pub(crate) fn executor(&mut self, n: u32) -> Option<&dyn Executor> {
+        // No more than the machine runs at once, so that a count from the
+        // caller, taken before any limit is checked, never starts more; a
+        // decode is the same on any number.
+        let most = std::thread::available_parallelism().map_or(1, usize::from);
+        let n = (n as usize).min(most);
         if n <= 1 {
             return None;
         }
-        let n = n as usize;
         #[cfg(feature = "parallel")]
         {
             if self

@@ -374,9 +374,10 @@ pub struct pnj2k_decode_params {
     /// The threads to spread the decode over, the caller's among them: code-
     /// blocks are decoded ahead of the transform on the others, and the
     /// output, warnings and errors are those of a decode on the caller's
-    /// alone. 0 or 1 for the caller's alone. The decoder starts the threads
-    /// for each decode, or with the `parallel` feature keeps a pool of as
-    /// many as the last decode asked for.
+    /// alone. 0 or 1 for the caller's alone, and no more than the machine
+    /// runs at once are taken. The decoder starts the threads for each
+    /// decode, or with the `parallel` feature keeps a pool of as many as
+    /// the last decode took.
     pub threads: u32,
     /// Zero.
     pub reserved: u32,

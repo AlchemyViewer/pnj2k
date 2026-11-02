@@ -1189,8 +1189,11 @@ impl Decoder {
             let copies = copy.saturating_mul(threads as u64);
             let counted = self.counted.saturating_add(copies);
             limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
+            // Workers only for the threads the decode starts, which are no
+            // more than the tile has jobs for.
+            let started = threads.min(self.ahead.jobs().saturating_add(1));
             self.ahead
-                .ready(threads, self.level, &room, contributions)?;
+                .ready(started, self.level, &room, contributions)?;
             self.t1.reserve(&room)?;
             if self.gather.capacity() < contributions {
                 clear_for(&mut self.gather, contributions)?;
