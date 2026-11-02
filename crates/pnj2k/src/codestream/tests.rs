@@ -309,6 +309,48 @@ fn ppm_headers_are_split_among_tile_parts() {
     assert_eq!(bytes(&cs.tile_parts[0]), [0xAA, 0xBB]);
     assert_eq!(bytes(&cs.tile_parts[1]), [0xBB, 0xCC]);
     assert_eq!(cs.tile_parts[1].ppm.len(), 2);
+    assert_eq!(cs.warnings(), []);
+}
+
+/// PPM's bytes are what the tile-parts' Nppm call for: fewer, or in a
+/// codestream whole more, are reported, and each tile-part takes what
+/// there is.
+#[test]
+fn ppm_bytes_past_or_short_of_the_nppm_are_reported() {
+    let build = |ppm: &[u8]| {
+        let mut b = main_header(2);
+        let at = b.len();
+        seg(&mut b, PPM, ppm);
+        let parts = [tile_part(0, &[], &[1], None), tile_part(1, &[], &[2], None)];
+        (eoc([b, parts.concat()].concat()), at)
+    };
+    let whole = [0, 0, 0, 0, 1, 0xAA, 0, 0, 0, 1, 0xBB];
+    for (ppm, warned) in [
+        (whole.to_vec(), false),
+        // The second tile-part's headers cut short, or its Nppm missing.
+        (whole[..10].to_vec(), true),
+        (whole[..8].to_vec(), true),
+        ([&whole[..], &[0]].concat(), true),
+    ] {
+        let (b, at) = build(&ppm);
+        let cs = lenient(&b);
+        let expected: &[Warning] = if warned {
+            &[Warning::BadSegmentLength {
+                code: PPM,
+                offset: at,
+            }]
+        } else {
+            &[]
+        };
+        assert_eq!(cs.warnings(), expected, "{ppm:?}");
+        assert_eq!(cs.tile_parts[0].ppm.len(), 1);
+        assert_eq!(cs.tile_parts[0].ppm[0], at + 9..at + 10);
+        assert_eq!(Codestream::parse(&b, Mode::Strict).is_ok(), !warned);
+    }
+    // Cut short, the codestream may hold tile-parts for bytes left over.
+    let (b, _) = build(&whole);
+    let cut = &b[..b.len() - tile_part(1, &[], &[2], None).len() - 2];
+    assert_eq!(lenient(cut).warnings(), [Warning::Truncated]);
 }
 
 #[test]

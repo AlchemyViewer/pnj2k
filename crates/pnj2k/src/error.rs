@@ -147,6 +147,11 @@ pub enum Warning {
     /// - It counts bytes past the segment's last field: SIZ's length is more
     ///   than 38 + 3 * Csiz, or a COD, COC, QCD, QCC, RGN or POC segment
     ///   holds bytes after its last field. They are ignored.
+    /// - PPM's marker segments together hold fewer bytes than the Nppm of
+    ///   the tile-parts the codestream holds call for, or, in a codestream
+    ///   whole, more (T.800 A.7.4). Each tile-part takes what they hold of
+    ///   its headers, and bytes left over are ignored. The offset is that
+    ///   of the last PPM segment, by Zppm.
     BadSegmentLength {
         /// The marker code.
         code: u16,

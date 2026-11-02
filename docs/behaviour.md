@@ -286,7 +286,10 @@ In lenient mode:
   and read where present.
 - **Packed headers.** PPM holds one Nppm for each SOT marker the
   codestream holds, in order (A.7.4), whether or not the parse kept that
-  tile-part, and a tile-part with Nppm 0 holds no packets. A tile's PPT
+  tile-part, and a tile-part with Nppm 0 holds no packets. PPM segments
+  that end before the last of those Nppm's bytes, or, in a codestream
+  whole, hold bytes past them, are `Warning::BadSegmentLength`; each
+  tile-part takes what they hold of its headers. A tile's PPT
   segments are read in the order of the tile-parts whose headers hold
   them, then by Zppt within each header (A.7.5). Packed headers that end
   inside a packet's header, or PPT bodies past the last tile-part's data,

@@ -686,13 +686,26 @@ impl<'a> Parser<'a> {
             self.ppm.sort_by_key(|p| p.0);
             let mut cursor = Chunks::new(data, &self.ppm);
             // One Nppm for every tile-part, in the order found (T.800
-            // A.7.4), whether or not its packet data is read.
+            // A.7.4), whether or not its packet data is read, and in a
+            // codestream whole none more.
+            let mut short = false;
             for &made in &self.sots {
-                let Some(n) = cursor.u32() else { break };
+                let Some(n) = cursor.u32() else {
+                    short = true;
+                    break;
+                };
                 let chunk = cursor.take(n as usize);
+                short |= chunk.iter().map(|r| r.len()).sum::<usize>() < n as usize;
                 if let Some(i) = made {
                     tile_parts[i as usize].ppm = chunk;
                 }
+            }
+            if short || (eoc && !cursor.at_end()) {
+                let last = self.ppm.last().map_or(0, |p| p.1.start - 5);
+                self.w.push(Warning::BadSegmentLength {
+                    code: PPM,
+                    offset: last,
+                })?;
             }
         }
         // A tile's parameters take memory for the components its headers
@@ -1207,6 +1220,13 @@ impl<'a> Chunks<'a> {
             v = v << 8 | u32::from(self.byte()?);
         }
         Some(v)
+    }
+
+    /// Whether no byte remains.
+    fn at_end(&self) -> bool {
+        let rest = self.ranges.get(self.index..).unwrap_or_default();
+        let from = |i: usize, r: &Range<usize>| if i == 0 { self.pos } else { r.start };
+        rest.iter().enumerate().all(|(i, r)| from(i, r) >= r.end)
     }
 
     /// The next `n` bytes, or as many as remain, as ranges of the data.
