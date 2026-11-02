@@ -134,6 +134,29 @@ impl TagTrees {
         Ok(self.nodes[leaf as usize].0 < threshold)
     }
 
+    /// The level of the node over leaf `(x, y)` of tree `tree` that
+    /// decoding has proved at or above `threshold`, where one is and every
+    /// node above it is known: decoding the leaf, or any other under that
+    /// node, would then read no bit and find it not below `threshold`.
+    /// Decoding the leaf would also bring the lower bounds of the nodes
+    /// below it up to the node's, which every decode works out again from
+    /// above.
+    pub(crate) fn proved_above(&self, tree: u32, x: u32, y: u32, threshold: u32) -> Option<u32> {
+        let (first, count) = self.trees[tree as usize];
+        for level in (0..count).rev() {
+            let (w, start) = self.levels[(first + level) as usize];
+            let node = self.nodes[(start + (y >> level) * w + (x >> level)) as usize];
+            if node.1 >= threshold {
+                return Some(level);
+            }
+            if node.0 == u32::MAX {
+                // Not known: decoding reads its bits here.
+                return None;
+            }
+        }
+        None
+    }
+
     /// Puts a node back as it was.
     pub(crate) fn restore(&mut self, index: u32, node: Node) {
         self.nodes[index as usize] = node;
@@ -245,6 +268,14 @@ mod tests {
             for t in 1..=max {
                 for y in 0..h {
                     for x in 0..w {
+                        // Where a node over the leaf is proved at or above
+                        // the threshold, decoding reads no bit and finds the
+                        // leaf not below it.
+                        if trees.proved_above(tree, x, y, t).is_some() {
+                            let mut none = Bits::new(&[]);
+                            let got = trees.clone().decode(tree, &mut none, x, y, t, &mut |_, _| {});
+                            proptest::prop_assert_eq!(got, Ok(false));
+                        }
                         let below = trees.decode(tree, &mut bits, x, y, t, &mut |_, _| {}).unwrap();
                         proptest::prop_assert_eq!(below, values[(y * w + x) as usize] < t);
                     }

@@ -943,30 +943,48 @@ impl Reader<'_, '_> {
         let precinct = tile.precincts[pkt.index as usize];
         let res = &tile.resolutions
             [tile.comps[usize::from(pkt.comp)].res as usize + usize::from(pkt.res)];
+        let threshold = u32::from(pkt.layer) + 1;
         for b in 0..u32::from(res.band_count) {
             let pb = tile.precinct_bands[(precinct.bands + b) as usize];
             let band = tile.bands[(res.bands + b) as usize];
-            for by in pb.by0..pb.by1 {
-                for bx in pb.bx0..pb.bx1 {
-                    let (lx, ly) = (bx - pb.bx0, by - pb.by0);
+            // The blocks in raster order, past those under an inclusion
+            // node already proved at or above the threshold: none of them
+            // is included, and decoding them would read no bit. A node gets
+            // there only by reading a bit of this packet, so the blocks
+            // visited follow the bits read, not the precinct's blocks. A
+            // row whose blocks all lie under such nodes is passed with the
+            // rows below it they cover.
+            let mut by = pb.by0;
+            while by < pb.by1 {
+                let ly = by - pb.by0;
+                let mut covered = pb.by1;
+                let mut live = false;
+                let mut next = pb.bx0;
+                while next < pb.bx1 {
+                    let bx = next;
+                    next += 1;
+                    let lx = bx - pb.bx0;
                     let index = band.blocks + (by - band.by0) * band.bw + (bx - band.bx0);
                     let cb = tile.blocks[index as usize];
+                    if !cb.included
+                        && let Some(level) = tile.tags.proved_above(pb.inclusion, lx, ly, threshold)
+                    {
+                        let end = ((lx >> level) + 1) << level;
+                        next = pb.bx0 + end.min(pb.bx1 - pb.bx0);
+                        covered = covered.min(pb.by0 + (((ly >> level) + 1) << level));
+                        continue;
+                    }
+                    live = true;
                     let included = if cb.included {
                         bits.bit()? == 1
                     } else {
                         let log = &mut self.s.log;
-                        tile.tags.decode(
-                            pb.inclusion,
-                            bits,
-                            lx,
-                            ly,
-                            u32::from(pkt.layer) + 1,
-                            &mut |i, n| {
+                        tile.tags
+                            .decode(pb.inclusion, bits, lx, ly, threshold, &mut |i, n| {
                                 if logging {
                                     log.push(Change::Node(i, n));
                                 }
-                            },
-                        )?
+                            })?
                     };
                     if !included {
                         continue;
@@ -1032,6 +1050,7 @@ impl Reader<'_, '_> {
                         max_passes,
                     });
                 }
+                by = if live { by + 1 } else { covered.max(by + 1) };
             }
         }
         Ok(true)
