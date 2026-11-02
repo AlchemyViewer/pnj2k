@@ -661,3 +661,50 @@ mod profiles;
 mod roi;
 mod styles;
 mod targets;
+
+/// Parameters that ask for work or memory out of proportion to the image
+/// are refused before it is taken: packets past the image's samples, here
+/// 16,000 layers of one-sample precincts over 64 x 64; tile layouts held
+/// together, here a tile for each point of a grid a one-sample component
+/// spans; and a resize to far more pixels than the image has. The same
+/// parameters on a small scale encode.
+#[test]
+fn parameters_ask_no_more_than_the_image_allows() {
+    let grey = texture(64, 64, 1, 7);
+    let image = ImageRef::new(&grey, 64, 64, 64, 1);
+    let packets = |layers: usize| {
+        EncodeParams::new()
+            .reversible(true)
+            .levels(0)
+            .precincts(&[(0, 0)])
+            .layers(&vec![Layer::All; layers])
+    };
+    let refused = Encoder::new(packets(16_000)).encode(&image);
+    assert!(
+        matches!(refused, Err(Error::InvalidParameter(_))),
+        "{refused:?}"
+    );
+    assert!(Encoder::new(packets(8)).encode(&image).is_ok());
+
+    let one = [7u8];
+    let comps: Vec<ComponentRef<'_>> = (0..64)
+        .map(|_| ComponentRef::new(&one[..], 1, 1, 1).subsampling(255, 255))
+        .collect();
+    let tiled = EncodeParams::new().reversible(true).tiles(Tiles::new(1, 1));
+    let refused = Encoder::new(tiled).encode_components(&Components::new(255, 255, &comps));
+    assert!(
+        matches!(refused, Err(Error::InvalidParameter(_))),
+        "{refused:?}"
+    );
+
+    let pixel = [1u8, 2, 3, 4];
+    let tiny = ImageRef::new(&pixel, 1, 1, 4, 4);
+    assert!(matches!(
+        resize(&tiny, 8192, 8192, Content::Colour),
+        Err(Error::InvalidRequest(_))
+    ));
+    assert_eq!(
+        resize(&tiny, 2048, 2048, Content::Colour).unwrap().len(),
+        2048 * 2048 * 4
+    );
+}

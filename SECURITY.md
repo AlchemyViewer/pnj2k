@@ -62,4 +62,8 @@ with what its headers claim. Memory for a decode's samples and working
 planes that the system refuses fails the decode with `Error::OutOfMemory`
 (`PNJ2K_OUT_OF_MEMORY` in C) rather than aborting. The encoder takes its
 memory from the image it is given, up to 32,768 samples per side and 16
-channels.
+channels, and refuses parameters that would ask more of it than the
+image allows: packets or tile layouts past four for each of the image's
+samples and 2^20 more, steps of its layers' searches past 16 for each
+sample and 2^24 more, or a resize to more pixels than 64 times the
+image's and 2048 by 2048 together.

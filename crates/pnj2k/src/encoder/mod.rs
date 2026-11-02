@@ -42,7 +42,7 @@ use fearless_simd::Level;
 
 use crate::codestream::{Rect, block_style};
 use crate::tier2::{Packet, Walk};
-use crate::tile::{Orient, Tile, TileParams, rect_at_level};
+use crate::tile::{Orient, Tile, TileParams, component_rect, rect_at_level};
 use crate::{Component, Error, Limits};
 use block::{Coder, Job, PassOut};
 use forward::{Forward, band_scale};
@@ -589,6 +589,27 @@ impl Encoder {
         let targets = targets(raw, params, plan);
         let layers = targets.len() as u16;
         self.layout(params, plan, layers)?;
+        // Each layer whose target is a size or a PSNR searches for its
+        // threshold, and each step of the search sizes every code-block's
+        // passes and every packet.
+        let searches = targets
+            .iter()
+            .filter(|t| matches!(t, Target::Bytes(_) | Target::Psnr(_)))
+            .count() as u64;
+        let per_layer: u64 = self
+            .coded
+            .tiles
+            .iter()
+            .map(|t| t.layout.precincts.len() as u64)
+            .sum();
+        let packets = per_layer.saturating_mul(layers.into());
+        let sized = (self.coded.blocks.len() as u64).saturating_add(packets);
+        bound(
+            "layer searches over code-blocks and packets",
+            searches.saturating_mul(sized),
+            SEARCHED,
+            plan,
+        )?;
         self.roi_shifts(src, params, plan)?;
         // The last layer's budget bounds what any layer can take; a last
         // layer of every pass takes everything. Below 64 KB the budget is
@@ -804,12 +825,24 @@ impl Encoder {
             })
             .collect();
         let limits = layout_limits();
+        // Every tile's layout is held at once: each tile-component's
+        // resolutions and subbands.
+        let per_tile: u64 = plan
+            .comps
+            .iter()
+            .map(|c| 4 * u64::from(c.style.levels) + 2)
+            .sum();
+        let entries = per_tile.saturating_mul(plan.siz.tiles().into());
+        bound("resolutions and subbands laid out", entries, HELD, plan)?;
         let (mut blocks, mut precinct_bands, mut slots) = (0usize, 0usize, 0usize);
         for t in 0..plan.siz.tiles() {
             let rect = plan.tile_rect(t);
             let mut layout = Tile::default();
             layout.layout_with(&plan.siz, &limits, rect, &tp)?;
             plan.check_precincts(params.profile, &layout)?;
+            let held =
+                (slots as u64).saturating_add(u64::from(layers) * layout.precincts.len() as u64);
+            bound("packets", held, HELD, plan)?;
             let packets = walk(&mut self.walk, &mut layout, rect, &tp)?;
             let parts = tile_parts(&packets, params.tile_parts, t)?;
             let first_band = coded.bands.len();
@@ -1447,6 +1480,56 @@ fn slope_bound(targets: &[Target], params: &EncodeParams) -> u16 {
 
 /// Limits under which the encoder lays its own tiles out: none but the
 /// image's.
+/// What an encode may ask that grows with its parameters rather than its
+/// image, which bounds the encoder's memory and time by the image: so many
+/// for each of the image's samples, and so many more, that a small image
+/// takes any ordinary parameters.
+#[derive(Clone, Copy)]
+struct Allowance {
+    per_sample: u64,
+    base: u64,
+}
+
+/// Packets held and resolutions and subbands laid out, some tens of bytes
+/// each.
+const HELD: Allowance = Allowance {
+    per_sample: 4,
+    base: 1 << 20,
+};
+
+/// Steps of the layers' searches, each sizing a code-block's passes or a
+/// packet, about a tenth of a microsecond.
+const SEARCHED: Allowance = Allowance {
+    per_sample: 16,
+    base: 1 << 24,
+};
+
+/// Refuses parameters that ask `units` of `what` for an image that allows
+/// fewer under `allowance`, its samples counted on each component's grid.
+fn bound(what: &str, units: u64, allowance: Allowance, plan: &Plan) -> Result<(), Error> {
+    let siz = &plan.siz;
+    let image = Rect {
+        x0: siz.x0,
+        y0: siz.y0,
+        x1: siz.x1,
+        y1: siz.y1,
+    };
+    let samples: u64 = siz
+        .components
+        .iter()
+        .map(|c| component_rect(image, c.dx.into(), c.dy.into()).area())
+        .sum();
+    let most = samples
+        .saturating_mul(allowance.per_sample)
+        .saturating_add(allowance.base);
+    if units > most {
+        return Err(Error::InvalidParameter(format!(
+            "{units} {what} for an image of {samples} samples: at most {most}"
+        )));
+    }
+    Ok(())
+}
+
 fn layout_limits() -> Limits {
     Limits::default()
         .max_code_blocks(u64::MAX)
@@ -1536,7 +1619,8 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
 /// # Errors
 ///
 /// [`Error::InvalidRequest`] for an image `Encoder::encode` refuses, or a
-/// size of no samples or more than 32,768 per side.
+/// size of no samples, of more than 32,768 per side, or of more pixels
+/// than 64 times the image's and 2048 by 2048 together.
 pub fn resize(
     image: &ImageRef<'_>,
     width: u32,
@@ -1544,9 +1628,7 @@ pub fn resize(
     content: Content,
 ) -> Result<Vec<u8>, Error> {
     check(image)?;
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
-        return Err(Error::InvalidRequest("a size to resize to out of range"));
-    }
+    check_resize((image.width, image.height), (width, height))?;
     let (w, h) = (image.width as usize, image.height as usize);
     let n = usize::from(image.channels);
     let mut packed = Vec::with_capacity(w * h * n);
@@ -1563,6 +1645,33 @@ pub fn resize(
         &mut out,
     );
     Ok(out)
+}
+
+/// The most pixels a resize may make for each pixel of the image, beside
+/// [`RESIZE_BASE`]: its working memory, a few floats a sample of what it
+/// makes, then comes from the image.
+const RESIZE_PER_PIXEL: u64 = 64;
+
+/// The pixels any image may be resized to: 2048 by 2048.
+const RESIZE_BASE: u64 = 1 << 22;
+
+/// Refuses a resize of an image of `from` pixels to `to`: a side of none or
+/// more than 32,768, or more pixels than the image allows.
+pub(crate) fn check_resize(from: (u32, u32), to: (u32, u32)) -> Result<(), Error> {
+    let (tw, th) = to;
+    if tw == 0 || th == 0 || tw > MAX_SIDE || th > MAX_SIDE {
+        return Err(Error::InvalidRequest("a size to resize to out of range"));
+    }
+    let pixels = u64::from(from.0) * u64::from(from.1);
+    let most = pixels
+        .saturating_mul(RESIZE_PER_PIXEL)
+        .saturating_add(RESIZE_BASE);
+    if u64::from(tw) * u64::from(th) > most {
+        return Err(Error::InvalidRequest(
+            "a size to resize to of more pixels than the image allows",
+        ));
+    }
+    Ok(())
 }
 
 /// The quantisation step nearest `delta` that QCD can carry for a band of

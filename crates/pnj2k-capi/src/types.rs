@@ -37,7 +37,11 @@ pub const PNJ2K_LIMIT_EXCEEDED: pnj2k_status = 5;
 /// have, more levels discarded than it has, a pixel format that does not
 /// fit them. Or an image the encoder or a resize cannot take: no samples, a
 /// side over 32768, other than 1 to 16 channels, a source buffer or stride
-/// too short, a comment over 65531 bytes, a size to resize to out of range.
+/// too short, a comment over 65531 bytes, a size to resize to out of range
+/// or of more pixels than 64 times the image's and 2048 by 2048 together.
+/// Or encode parameters that ask more of the encoder than the image allows:
+/// packets or tile layouts past four for each of its samples and 2^20
+/// more, or steps of its layers' searches past 16 a sample and 2^24 more.
 pub const PNJ2K_INVALID_REQUEST: pnj2k_status = 6;
 
 /// The data handed to a call on a codestream is not the data the

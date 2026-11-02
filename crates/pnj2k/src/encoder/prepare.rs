@@ -47,9 +47,7 @@ impl Prepared {
             }
         }
         if let Some((tw, th)) = params.size {
-            if tw == 0 || th == 0 || tw > super::MAX_SIDE || th > super::MAX_SIDE {
-                return Err(Error::InvalidRequest("a size to resize to out of range"));
-            }
+            super::check_resize((self.width, self.height), (tw, th))?;
             if (tw, th) != (self.width, self.height) {
                 self.resize(tw, th, params.content);
             }

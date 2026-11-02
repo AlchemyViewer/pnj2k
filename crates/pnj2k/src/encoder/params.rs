@@ -862,7 +862,8 @@ impl EncodeParams {
 
     /// Resize the image to `width` by `height` before coding: colour
     /// averaged in linear light, normal maps renormalised, data averaged as
-    /// it is. Interleaved 8-bit images only.
+    /// it is. Interleaved 8-bit images only, to no more pixels than 64
+    /// times the image's and 2048 by 2048 together.
     #[must_use]
     pub fn resize(mut self, width: u32, height: u32) -> Self {
         self.size = Some((width, height));
