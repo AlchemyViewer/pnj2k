@@ -5,33 +5,73 @@
 use crate::tile::Orient;
 use crate::transform::Coef;
 
-/// The squared norm of a 1D synthesis basis function: a unit impulse in the
-/// low-pass (or high-pass) band of level `level`, synthesised to full
-/// resolution, far from the line's ends. Exact for the 9/7; the 5/3's
-/// rounding is left out.
-fn basis_energy(level: u8, high: bool, irreversible: bool) -> f64 {
+/// The levels whose basis functions are synthesised whole. Deeper ones
+/// follow from the last of them through the low-pass filter's
+/// autocorrelation, since synthesising each takes a line twice as long as
+/// the level above's.
+const WHOLE_LEVELS: u8 = 12;
+
+/// Synthesises the interleaved `line`, low-pass samples even and high-pass
+/// odd, by the 9/7 (`irreversible`) or the 5/3.
+fn synthesize(line: &mut [f64], irreversible: bool, ext: &mut Vec<f64>) {
+    if irreversible {
+        f64::synthesize(line, 0, ext);
+    } else {
+        synthesize_53(line);
+    }
+}
+
+/// The squared norms of the 1D synthesis basis functions of levels 1 to
+/// `levels`: a unit impulse in the low-pass (or high-pass) band of each,
+/// synthesised to full resolution, far from the line's ends. Exact for the
+/// 9/7; the 5/3's rounding is left out.
+fn energies(levels: u8, high: bool, irreversible: bool) -> Vec<f64> {
     let n = 64usize;
-    let mut line = vec![0.0f64; 2 * n];
-    // Interleaved: low-pass samples even, high-pass odd.
-    line[n + usize::from(high)] = 1.0;
     let mut ext = Vec::new();
-    let mut synth = |line: &mut Vec<f64>| {
-        if irreversible {
-            f64::synthesize(line, 0, &mut ext);
-        } else {
-            synthesize_53(line);
-        }
-    };
-    synth(&mut line);
-    for _ in 1..level {
+    let mut line = vec![0.0f64; 2 * n];
+    line[n + usize::from(high)] = 1.0;
+    synthesize(&mut line, irreversible, &mut ext);
+    let energy = |line: &[f64]| line.iter().map(|v| v * v).sum::<f64>();
+    let mut out = vec![energy(&line)];
+    for _ in 1..levels.min(WHOLE_LEVELS) {
         let mut next = vec![0.0; 2 * line.len()];
         for (i, &v) in line.iter().enumerate() {
             next[2 * i] = v;
         }
         line = next;
-        synth(&mut line);
+        synthesize(&mut line, irreversible, &mut ext);
+        out.push(energy(&line));
     }
-    line.iter().map(|v| v * v).sum()
+    if levels <= WHOLE_LEVELS {
+        return out;
+    }
+    // Each deeper basis function is the low-pass synthesis filter applied
+    // to the one a level up, upsampled, so its autocorrelation follows
+    // R'(d) = sum over e of R(e) A(d - 2e), where A is the filter's own:
+    // and R' at the lags A spans needs R at those alone. Its energy is R'(0).
+    let mut filter = vec![0.0f64; 2 * n];
+    filter[n] = 1.0;
+    synthesize(&mut filter, irreversible, &mut ext);
+    let lag = |v: &[f64], d: usize| v.iter().zip(&v[d..]).map(|(a, b)| a * b).sum::<f64>();
+    let first = filter.iter().position(|&v| v != 0.0).unwrap_or(0);
+    let last = filter.iter().rposition(|&v| v != 0.0).unwrap_or(0);
+    let span = last - first;
+    let a: Vec<f64> = (0..=span).map(|d| lag(&filter, d)).collect();
+    let at = |v: &[f64], d: isize| v[d.unsigned_abs()];
+    let mut r: Vec<f64> = (0..=span).map(|d| lag(&line, d)).collect();
+    let reach = span as isize;
+    for _ in WHOLE_LEVELS..levels {
+        r = (0..=reach)
+            .map(|d| {
+                (-reach..=reach)
+                    .filter(|e| (d - 2 * e).abs() <= reach)
+                    .map(|e| at(&r, e) * at(&a, d - 2 * e))
+                    .sum()
+            })
+            .collect();
+        out.push(r[0]);
+    }
+    out
 }
 
 /// The 5/3 synthesis without its rounding, on an interleaved line far
@@ -61,12 +101,8 @@ pub(crate) struct Gains {
 
 impl Gains {
     pub(crate) fn new(levels: u8, irreversible: bool) -> Self {
-        let low = (1..=levels.max(1))
-            .map(|l| basis_energy(l, false, irreversible))
-            .collect();
-        let high = (1..=levels.max(1))
-            .map(|l| basis_energy(l, true, irreversible))
-            .collect();
+        let low = energies(levels.max(1), false, irreversible);
+        let high = energies(levels.max(1), true, irreversible);
         Self { low, high }
     }
 
@@ -243,6 +279,57 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The energy of level `level`'s basis function, synthesised whole.
+    fn whole(level: u8, high: bool, irreversible: bool) -> f64 {
+        let n = 64usize;
+        let mut ext = Vec::new();
+        let mut line = vec![0.0f64; 2 * n];
+        line[n + usize::from(high)] = 1.0;
+        synthesize(&mut line, irreversible, &mut ext);
+        for _ in 1..level {
+            let mut next = vec![0.0; 2 * line.len()];
+            for (i, &v) in line.iter().enumerate() {
+                next[2 * i] = v;
+            }
+            line = next;
+            synthesize(&mut line, irreversible, &mut ext);
+        }
+        line.iter().map(|v| v * v).sum()
+    }
+
+    /// The energies past the levels synthesised whole, worked out from
+    /// the autocorrelation, are those synthesising them gives; those up to
+    /// them are synthesised as before, bit for bit.
+    #[test]
+    fn deep_energies_follow_from_the_autocorrelation() {
+        let deepest = WHOLE_LEVELS + 3;
+        for irreversible in [false, true] {
+            for high in [false, true] {
+                let got = energies(deepest, high, irreversible);
+                assert_eq!(got.len(), usize::from(deepest));
+                for level in 1..=deepest {
+                    let want = whole(level, high, irreversible);
+                    let have = got[usize::from(level) - 1];
+                    if level <= WHOLE_LEVELS {
+                        assert_eq!(have.to_bits(), want.to_bits(), "level {level}");
+                    } else {
+                        let err = (have / want - 1.0).abs();
+                        assert!(err < 1e-12, "level {level}: {have} against {want}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 32 levels, Part 1's most, take no time.
+    #[test]
+    fn the_deepest_energies_are_quick() {
+        let start = std::time::Instant::now();
+        let g = Gains::new(32, true);
+        assert!(g.band(32, Orient::Ll).is_finite());
+        assert!(start.elapsed().as_secs() < 2);
+    }
 
     #[test]
     fn the_97_gains_follow_its_normalisation() {

@@ -785,10 +785,23 @@ impl Encoder {
         coded.lens.clear();
         coded.layers = layers;
         coded.samples.clear();
+        // Made once for each number of levels and wavelet, which are all
+        // the gains depend on.
+        let mut made: Vec<((u8, bool), Gains)> = Vec::new();
         let gains: Vec<Gains> = plan
             .comps
             .iter()
-            .map(|c| Gains::new(c.style.levels, !c.style.reversible))
+            .map(|c| {
+                let key = (c.style.levels, !c.style.reversible);
+                match made.iter().find(|(k, _)| *k == key) {
+                    Some((_, g)) => g.clone(),
+                    None => {
+                        let g = Gains::new(key.0, key.1);
+                        made.push((key, g.clone()));
+                        g
+                    }
+                }
+            })
             .collect();
         let limits = layout_limits();
         let (mut blocks, mut precinct_bands, mut slots) = (0usize, 0usize, 0usize);
