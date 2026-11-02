@@ -233,6 +233,9 @@ pub(crate) struct Resume {
     lost: bool,
     /// While `lost`, the bytes passed over since the damage.
     passed: usize,
+    /// While `lost`, the last tile-part `passed` counts, and where its data
+    /// ended then.
+    counted: Option<(usize, usize)>,
     /// Where the reads so far found packet headers, and the tile's PPT
     /// segments: a longer prefix that finds them elsewhere, or other PPT
     /// segments before those, reads the tile again from its start.
@@ -344,6 +347,9 @@ struct Reader<'a, 'w> {
     /// packet passed over takes at least one of them, which bounds how
     /// far an SOP marker segment may move the walk on.
     passed: usize,
+    /// While `lost`, the last tile-part `passed` counts, and where its data
+    /// ended: the only one a longer prefix can lengthen, the last there was.
+    counted: Option<(usize, usize)>,
     /// While `lost`, the tile-part a longer prefix is to bring before
     /// reading can take up again.
     wait: usize,
@@ -404,7 +410,7 @@ pub(crate) fn read(
         pos: s.parts.first().map_or(0, |p| p.start),
         packed_pos: 0,
     };
-    let (mut lost, mut passed) = (false, 0);
+    let (mut lost, mut passed, mut counted) = (false, 0, None);
     if let Some(r) = resume.as_deref_mut() {
         let ppt = ct.ppt.iter().map(|(_, range)| range);
         if r.headers.is_some_and(|h| h != headers) || !r.ppt.iter().eq(ppt.take(r.ppt.len())) {
@@ -427,6 +433,13 @@ pub(crate) fn read(
         r.undo(tile);
         w.truncate(r.warnings);
         (lost, passed) = (r.lost, r.passed);
+        // The bytes a longer prefix adds to the last tile-part passed over
+        // are passed over too.
+        if let Some((part, end)) = r.counted.filter(|&(part, _)| part < s.parts.len()) {
+            let now = s.parts[part].end;
+            passed += now.saturating_sub(end);
+            counted = Some((part, now));
+        }
         if r.at.part < s.parts.len() {
             at = At {
                 pos: r.at.pos.max(s.parts[r.at.part].start),
@@ -506,6 +519,7 @@ pub(crate) fn read(
         lost,
         target: None,
         passed,
+        counted,
         wait: 0,
     };
     let mut walk = std::mem::take(&mut r.s.walk);
@@ -541,6 +555,7 @@ pub(crate) fn read(
                 res.done = walked.is_continue() || r.ended;
                 res.lost = r.lost;
                 res.passed = r.passed;
+                res.counted = r.counted;
                 // On at a later tile-part: PPM's headers are its own, but
                 // PPT's run through the tile, and carry on where they were.
                 res.at = At {
@@ -703,6 +718,7 @@ impl Reader<'_, '_> {
         self.break_precinct(tile, pkt.index);
         let end = self.s.parts[self.part].end;
         self.passed = end.saturating_sub(from.pos);
+        self.counted = Some((self.part, end));
         if self.headers != Headers::Inline {
             self.passed += self.s.packed.len().saturating_sub(from.packed_pos);
         }
@@ -752,6 +768,7 @@ impl Reader<'_, '_> {
                 }
                 // Reading does not take up here: its bytes are passed over.
                 self.passed += rest.len() + self.s.packed.len() - self.packed_pos;
+                self.counted = Some((self.part, part.end));
             }
             if !self.next_part() {
                 if !self.truncated {
@@ -1998,6 +2015,50 @@ mod tests {
         tile_part(&mut b, 1, 2, &[], &[], 0);
         b.extend_from_slice(&[0xFF, 0xD9]);
         let (resumed, fresh) = resumed_and_fresh(&b, &[b.len()]);
+        assert_eq!(fresh.0.len(), 1);
+        assert_eq!(resumed, fresh);
+    }
+
+    /// Damage in a tile-part the data cuts short counts its bytes as far as
+    /// the data goes; a longer prefix that brings the rest counts them too,
+    /// so that a later tile-part's SOP marker segment takes reading up as a
+    /// fresh read of the longer prefix takes it. Here the 21st packet's,
+    /// 18 packets on, past the 8 bytes the cut prefix holds of the damaged
+    /// packet but within the 48 the whole holds.
+    #[test]
+    fn a_longer_prefix_counts_the_damaged_tile_parts_bytes() {
+        let mut b = vec![0xFF, 0x4F];
+        let mut siz = vec![0, 0];
+        for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+            siz.extend_from_slice(&v.to_be_bytes());
+        }
+        siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+        segment(&mut b, 0xFF51, &siz);
+        // SOP marker segments, and a precinct for each sample: 64 packets
+        // in one layer, each of a precinct of its own.
+        segment(&mut b, 0xFF52, &[0x03, 0, 0, 1, 0, 0, 4, 4, 0, 1, 0x00]);
+        segment(&mut b, 0xFF5C, &[0x40, 8 << 3]);
+        let sop = |n: u16| {
+            let mut v = vec![0xFF, 0x91, 0, 4];
+            v.extend_from_slice(&n.to_be_bytes());
+            v
+        };
+        // The first packet empty, the second's header damaged, then bytes
+        // passed over.
+        let mut first = sop(0);
+        first.push(0);
+        first.extend(sop(1));
+        first.extend_from_slice(&[0xFF, 0xA0]);
+        first.extend_from_slice(&[0; 40]);
+        tile_part(&mut b, 0, 2, &[], &first, 0);
+        let cut = b.len() - 40;
+        // Reading takes up at the 21st packet: its block included, one pass
+        // of one byte.
+        let mut second = sop(20);
+        second.extend_from_slice(&[0xE1, 0x80]);
+        tile_part(&mut b, 1, 2, &[], &second, 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
         assert_eq!(fresh.0.len(), 1);
         assert_eq!(resumed, fresh);
     }
