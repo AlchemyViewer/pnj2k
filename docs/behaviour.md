@@ -309,8 +309,10 @@ In lenient mode:
   (`Warning::BadSegmentationSymbol`).
 - **Colour transforms.** Where the three components a colour transform
   joins differ in their samples, in number or in place on the reference
-  grid, or in wavelet, the transform is not applied to that tile
-  (`Warning::ColourTransformSkipped`).
+  grid, or in wavelet, or the image has fewer than three, the transform is
+  not applied to that tile (`Warning::ColourTransformSkipped`). Where they
+  differ in bit depth alone, which G.2 and G.3 do not allow either, it is
+  applied, as the encoder applied it (`Warning::ColourTransformDepth`).
 
 ### JP2 boxes
 

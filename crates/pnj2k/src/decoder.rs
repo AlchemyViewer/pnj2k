@@ -956,6 +956,10 @@ impl Decoder {
         }
         let wanted = |c: usize| (usize::from(comps.start)..usize::from(comps.end)).contains(&c);
         let joins = p.mct && n >= 3 && (0..3).any(wanted);
+        // The colour transform joins three components (T.800 G.2, G.3).
+        if p.mct && n < 3 {
+            w.push(Warning::ColourTransformSkipped { tile: t })?;
+        }
         clear_for(&mut self.needed, n)?;
         // A component that samples none of the tile gives none of its
         // samples, so it is decoded only where the colour transform joins
@@ -1096,6 +1100,11 @@ impl Decoder {
             let same_samples =
                 (1..3).all(|c| top(c) == top(0) && self.windows[c] == self.windows[0]);
             if same_wavelet && same_samples {
+                // Of one bit depth too, which the transform needs not.
+                let depth = |c: usize| cs.siz.components[c].precision;
+                if (1..3).any(|c| depth(c) != depth(0)) {
+                    w.push(Warning::ColourTransformDepth { tile: t })?;
+                }
                 mct_ok = true;
                 let widest = self.paths[..3].iter().copied().max().unwrap_or(Path::Deep);
                 self.paths[..3].fill(widest);

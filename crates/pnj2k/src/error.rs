@@ -252,9 +252,16 @@ pub enum Warning {
         tile: u32,
     },
     /// The three components a colour transform joins differ in their
-    /// samples' number or place, or in wavelet, so the transform was not
-    /// applied to a tile.
+    /// samples' number or place, or in wavelet, or the image has fewer than
+    /// three, so the transform was not applied to a tile.
     ColourTransformSkipped {
+        /// The tile.
+        tile: u32,
+    },
+    /// The three components a colour transform joins differ in bit depth,
+    /// which T.800 G.2 and G.3 do not allow. The transform was applied to
+    /// the tile all the same, as the encoder applied it.
+    ColourTransformDepth {
         /// The tile.
         tile: u32,
     },
@@ -391,6 +398,10 @@ impl fmt::Display for Warning {
             Warning::ColourTransformSkipped { tile } => write!(
                 f,
                 "the colour transform could not be applied to tile {tile}"
+            ),
+            Warning::ColourTransformDepth { tile } => write!(
+                f,
+                "the colour transform joins components of different bit depths in tile {tile}"
             ),
             Warning::TooManyVolumes { tile } => {
                 write!(f, "more progression volumes than the limit in tile {tile}")

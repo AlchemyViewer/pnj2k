@@ -686,6 +686,86 @@ fn a_colour_transform_over_components_in_different_places_is_skipped() {
     }
 }
 
+/// The colour transform joins three components: in an image of fewer, a
+/// COD that asks for it is warned of, and nothing is joined.
+#[test]
+fn a_colour_transform_over_fewer_than_three_components_is_skipped() {
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [1u32, 1, 0, 0, 1, 1, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&[0, 2, 7, 1, 1, 7, 1, 1]);
+    segment(&mut b, 0xFF51, &siz);
+    // One layer, the colour transform, no levels, reversible.
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 1, 0, 4, 4, 0, 1]);
+    segment(&mut b, 0xFF5C, &[0x40, 9 << 3]);
+    // One empty packet per component.
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    b.extend_from_slice(&(12u32 + 2 + 2).to_be_bytes());
+    b.extend_from_slice(&[0, 1, 0xFF, 0x93, 0, 0, 0xFF, 0xD9]);
+
+    let skipped = Warning::ColourTransformSkipped { tile: 0 };
+    let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, &b, &DecodeRequest::new())
+        .unwrap();
+    assert_eq!(planes.warnings(), std::slice::from_ref(&skipped));
+    for p in planes.planes() {
+        assert_eq!(p.samples(), &Samples::I32(vec![128]));
+    }
+    let cs = Codestream::parse(&b, Mode::Strict).unwrap();
+    let strict = Decoder::new().decode_planes(&cs, &b, &DecodeRequest::new());
+    assert_eq!(strict.err(), Some(Error::Strict(skipped)));
+}
+
+/// Components of different bit depths, which T.800 G.2 does not let the
+/// colour transform join, are joined all the same, as the encoder joined
+/// them, and warned of: here a lossless RGB image whose blue component SIZ
+/// is made to call 10-bit, which shifts its samples by 384.
+#[test]
+fn a_colour_transform_over_mixed_depths_is_applied() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let (w, h) = (8u32, 8u32);
+    let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 37 % 256) as u8).collect();
+    let params = EncodeParams::new()
+        .reversible(true)
+        .colour_transform(Some(true));
+    let mut b = Encoder::new(params)
+        .encode(&ImageRef::new(&rgb, w, h, 3 * w as usize, 3))
+        .unwrap();
+    // SIZ's third Ssiz, after SOC, SIZ's marker and length, Rsiz, the
+    // eight grid values, Csiz and two components.
+    assert_eq!(b[48], 7);
+    b[48] = 9;
+
+    let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, &b, &DecodeRequest::new())
+        .unwrap();
+    assert_eq!(
+        planes.warnings(),
+        [Warning::ColourTransformDepth { tile: 0 }]
+    );
+    for (c, p) in planes.planes().iter().enumerate() {
+        let shift = if c == 2 { 384 } else { 0 };
+        let expected: Vec<i32> = rgb
+            .iter()
+            .skip(c)
+            .step_by(3)
+            .map(|&v| i32::from(v) + shift)
+            .collect();
+        assert_eq!(p.samples(), &Samples::I32(expected), "{c}");
+    }
+    let cs = Codestream::parse(&b, Mode::Strict).unwrap();
+    let strict = Decoder::new().decode_planes(&cs, &b, &DecodeRequest::new());
+    assert!(matches!(
+        strict,
+        Err(Error::Strict(Warning::ColourTransformDepth { .. }))
+    ));
+}
+
 /// Reversible components the colour transform joins stay joined where one
 /// takes the deep path and the others a 32-bit one: here a region of
 /// interest shifts the first component's coefficients past 30 bit-planes.

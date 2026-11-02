@@ -217,6 +217,9 @@ pub enum pnj2k_warning_kind {
     /// codestream's size is used, and a definition of a channel the image
     /// lacks is ignored.
     PNJ2K_WARNING_INVALID_BOX = 20,
+    /// The colour transform joins components of different bit depths in
+    /// `tile`, which T.800 does not allow; it is applied all the same.
+    PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH = 21,
 }
 
 /// `pnj2k_decode_params.flags`: writes the last row first, as images
