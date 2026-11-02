@@ -523,7 +523,13 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
 /// unsigned output of `bits` bits, scaling with rounding.
 pub(crate) fn scale(v: i64, precision: u8, signed: bool, bits: u32) -> u32 {
     let p = u32::from(precision);
-    let u = if signed { v + (1i64 << (p - 1)) } else { v };
+    // Saturating: a float plane's sample past the range comes saturated
+    // to i64's, and clamps to the most either way.
+    let u = if signed {
+        v.saturating_add(1i64 << (p - 1))
+    } else {
+        v
+    };
     let max_in = (1u64 << p) - 1;
     let u = (u.max(0) as u64).min(max_in);
     if p == bits {
@@ -677,6 +683,16 @@ mod tests {
         assert_eq!(scale(-3, 8, false, 8), 0);
         assert_eq!(scale((1 << 38) - 1, 38, false, 16), 65535);
         assert_eq!(scale(1 << 37, 38, false, 16), 32768);
+    }
+
+    /// A float plane's sample far past its range, which comes to `scale`
+    /// saturated to i64's, clamps as any sample past the range does.
+    #[test]
+    fn samples_saturated_to_i64_clamp() {
+        assert_eq!(scale(i64::MAX, 8, true, 8), 255);
+        assert_eq!(scale(i64::MAX, 38, true, 16), 65535);
+        assert_eq!(scale(i64::MIN, 8, true, 8), 0);
+        assert_eq!(scale(i64::MIN, 8, false, 8), 0);
     }
 
     fn plane(values: &[i32]) -> Plane {
