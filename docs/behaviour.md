@@ -345,9 +345,13 @@ In lenient mode:
 - **Boxes that disagree with the codestream.** An image header box whose
   height, width or component count is not that of SIZ's image (I.5.3.1),
   a component mapping box with a mapping type Table I.14 reserves (MTYP
-  past 1), read as direct use, and a channel definition box that I.5.3.6
-  does not allow, are `Warning::InvalidBox`, naming the box's type and
-  where it starts. A channel definition box must name only the image's
+  past 1), read as direct use, or that names a component the codestream
+  does not have or a column the palette does not have (I.5.3.5), and a
+  channel definition box that I.5.3.6 does not allow, are
+  `Warning::InvalidBox`, naming the box's type and where it starts. A
+  decode into pixels, which applies the mapping, refuses a mapping that
+  names what the file does not have with `Error::Invalid`; a decode of
+  planes, or of components named, does not apply it. A channel definition box must name only the image's
   channels, and each of them; give each colour of the colour space a
   channel, where the decoder knows the colour space; and give no two
   channels one type and association, but where either is unspecified.

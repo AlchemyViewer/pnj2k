@@ -314,7 +314,10 @@ pub enum Warning {
     /// A JP2 box disagrees with the codestream: an image header box whose
     /// height, width or component count is not that of SIZ's image (T.800
     /// I.5.3.1), a component mapping box with a mapping type Table I.14
-    /// reserves (MTYP past 1), which is read as direct use, or a channel
+    /// reserves (MTYP past 1), which is read as direct use, or that names
+    /// a component the codestream does not have or a column the palette
+    /// does not have, which a decode into pixels refuses with
+    /// [`Error::Invalid`] where it applies the mapping, or a channel
     /// definition box I.5.3.6 does not allow: one that names a channel the
     /// image does not have, leaves one of its channels out, gives a colour
     /// of the colour space no channel, or gives two channels one type and

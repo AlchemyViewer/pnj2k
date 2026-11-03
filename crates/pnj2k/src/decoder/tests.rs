@@ -1613,6 +1613,74 @@ fn lossless(px: &[u8], channels: u8) -> Vec<u8> {
     Encoder::new(params).encode(&image).unwrap()
 }
 
+/// A component mapping that names a component the codestream lacks, or a
+/// column the palette lacks, is warned of, and refused by a decode into
+/// pixels, which applies it, and its shape alike; a decode of planes, or
+/// of components named, does not apply it, and gives the components.
+#[test]
+fn a_component_mapping_past_the_file_is_refused_where_it_applies() {
+    let px = busy_image(8, 8, 1, 7);
+    let cs = lossless(&px, 1);
+    // Four entries of two 8-bit columns.
+    let pclr = vec![0, 4, 2, 7, 7, 0, 255, 80, 170, 170, 80, 255, 0];
+    let colr = vec![1, 0, 0, 0, 0, 0, 17];
+    let cmap = |entries: [(u16, u8); 2]| {
+        let mut b = Vec::new();
+        for (component, column) in entries {
+            b.extend_from_slice(&component.to_be_bytes());
+            b.extend_from_slice(&[1, column]);
+        }
+        b
+    };
+    let file = |entries| {
+        let boxes = [
+            (b"colr", colr.clone()),
+            (b"pclr", pclr.clone()),
+            (b"cmap", cmap(entries)),
+        ];
+        jp2_file(&cs, 1, &boxes)
+    };
+    let pixels = DecodeRequest::new();
+    let good = file([(0, 0), (0, 1)]);
+    let parsed = Codestream::parse(&good, Mode::Strict).unwrap();
+    assert_eq!(
+        parsed.decoded_shape(&pixels).unwrap().format,
+        PixelFormat::GrayAlpha8
+    );
+    Decoder::new().decode(&parsed, &good, &pixels).unwrap();
+
+    for (entries, what) in [
+        ([(1, 0), (0, 1)], "JP2 component mapping"),
+        ([(0, 0), (0, 2)], "JP2 palette column"),
+    ] {
+        let f = file(entries);
+        assert!(
+            matches!(
+                Codestream::parse(&f, Mode::Strict),
+                Err(Error::Strict(Warning::InvalidBox { kind, .. })) if kind == *b"cmap"
+            ),
+            "{what}"
+        );
+        let parsed = Codestream::parse(&f, Mode::Lenient).unwrap();
+        assert!(
+            parsed
+                .warnings()
+                .iter()
+                .any(|w| matches!(w, Warning::InvalidBox { kind, .. } if *kind == *b"cmap")),
+            "{what}: {:?}",
+            parsed.warnings()
+        );
+        let refused = Error::Invalid { what, offset: 0 };
+        assert_eq!(parsed.decoded_shape(&pixels).unwrap_err(), refused);
+        let mut d = Decoder::new();
+        assert_eq!(d.decode(&parsed, &f, &pixels).unwrap_err(), refused);
+        let planes = d.decode_planes(&parsed, &f, &pixels).unwrap();
+        assert_eq!(planes.planes().len(), 1, "{what}");
+        let named = DecodeRequest::new().components(0..1);
+        assert_eq!(d.decode(&parsed, &f, &named).unwrap().as_u8().unwrap(), px);
+    }
+}
+
 /// sYCC channels, put in the colour order the channel definitions give and
 /// with opacity after them, convert to sRGB; the opacity is left as it is.
 #[test]

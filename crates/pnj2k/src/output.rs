@@ -461,25 +461,17 @@ impl Reach {
 /// the channel definitions' order, colour channels by their association
 /// and the rest after them.
 pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plane>, Error> {
-    // The header keeps no box's offset, so no segment is named.
-    let bad = |what| Error::Invalid { what, offset: 0 };
-    let mapped = match &h.palette {
-        Some(palette) if !h.mapping.is_empty() => {
+    let mapped = match (&h.palette, h.mapped(planes.len())) {
+        (Some(palette), Some(mapped)) => {
             let columns = palette.columns.len();
             let mut out = Vec::with_capacity(h.mapping.len());
-            for m in &h.mapping {
-                let src = planes
-                    .get(usize::from(m.component))
-                    .ok_or(bad("JP2 component mapping"))?;
-                let Some(column) = m.palette_column else {
+            for m in mapped {
+                let m = m?;
+                let src = &planes[m.component];
+                let Some((column, precision, signed)) = m.column else {
                     out.push(src.clone());
                     continue;
                 };
-                let column = usize::from(column);
-                let &(precision, signed) = palette
-                    .columns
-                    .get(column)
-                    .ok_or(bad("JP2 palette column"))?;
                 let last = i64::from(palette.entries) - 1;
                 let n = src.len();
                 let look = |i: usize| {

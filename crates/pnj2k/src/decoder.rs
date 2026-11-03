@@ -2547,28 +2547,15 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         .collect();
     if let Some(h) = cs.jp2_header()
         && req.components.is_none()
-        && let Some(palette) = &h.palette
-        && !h.mapping.is_empty()
+        && let Some(channels) = h.mapped(planes.len())
     {
-        // The header keeps no box's offset, so no segment is named.
-        let bad = |what| Error::Invalid { what, offset: 0 };
-        planes = h
-            .mapping
-            .iter()
+        planes = channels
             .map(|m| {
-                let &(w, h, precision) = planes
-                    .get(usize::from(m.component))
-                    .ok_or(bad("JP2 component mapping"))?;
-                match m.palette_column {
-                    None => Ok((w, h, precision)),
-                    Some(column) => palette
-                        .columns
-                        .get(usize::from(column))
-                        .map(|&(p, _)| (w, h, p))
-                        .ok_or(bad("JP2 palette column")),
-                }
+                let m = m?;
+                let (w, h, precision) = planes[m.component];
+                Ok((w, h, m.column.map_or(precision, |(_, p, _)| p)))
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, Error>>()?;
         // Each mapped plane is counted at the widest samples.
         mapped = planes.iter().fold(0u64, |sum, &(w, h, _)| {
             sum.saturating_add(8 * u64::from(w) * u64::from(h))

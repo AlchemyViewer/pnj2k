@@ -200,6 +200,49 @@ impl Palette {
     }
 }
 
+impl Jp2Header {
+    /// The channels the component mapping makes where a palette maps them
+    /// (T.800 I.5.3.5), of a codestream of `components` components, in
+    /// order; `None` where the components are the channels.
+    ///
+    /// A channel that names a component past `components`, or a column
+    /// the palette does not have, is [`Error::Invalid`].
+    pub(crate) fn mapped(
+        &self,
+        components: usize,
+    ) -> Option<impl Iterator<Item = Result<MappedChannel, Error>> + '_> {
+        let palette = self.palette.as_ref().filter(|_| !self.mapping.is_empty())?;
+        // The header keeps no box's offset, so no segment is named.
+        let bad = |what| Error::Invalid { what, offset: 0 };
+        Some(self.mapping.iter().map(move |m| {
+            let component = usize::from(m.component);
+            if component >= components {
+                return Err(bad("JP2 component mapping"));
+            }
+            let column = match m.palette_column {
+                None => None,
+                Some(c) => {
+                    let c = usize::from(c);
+                    let &(precision, signed) =
+                        palette.columns.get(c).ok_or(bad("JP2 palette column"))?;
+                    Some((c, precision, signed))
+                }
+            };
+            Ok(MappedChannel { component, column })
+        }))
+    }
+}
+
+/// A channel a JP2 file's component mapping makes.
+pub(crate) struct MappedChannel {
+    /// The codestream component it takes.
+    pub(crate) component: usize,
+    /// The palette column it looks the component's samples up in, with
+    /// that column's precision and signedness; `None` where it takes them
+    /// as they are.
+    pub(crate) column: Option<(usize, u8, bool)>,
+}
+
 /// One entry of a component mapping box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -400,11 +443,13 @@ pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
     Err(no_codestream(whole))
 }
 
-/// Where the image header and channel definition boxes a header was read
-/// from start, for [`check_against`] once the codestream's SIZ is read.
+/// Where the image header, component mapping and channel definition boxes
+/// a header was read from start, for [`check_against`] once the
+/// codestream's SIZ is read.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Places {
     ihdr: Option<usize>,
+    cmap: Option<usize>,
     cdef: Option<usize>,
 }
 
@@ -568,6 +613,7 @@ fn read_header(
             }
             PCLR => h.palette = Some(read_palette(&mut r).ok_or(invalid("JP2 palette"))?),
             CMAP => {
+                places.cmap = Some(pos);
                 let mut reserved = false;
                 while r.remaining() >= 4 {
                     let component = r.u16().unwrap_or(0);
@@ -618,10 +664,12 @@ fn read_header(
 
 /// Checks header `h`, read with `places`, against the codestream's `siz`,
 /// recording in `w` an image header box whose height, width or component
-/// count is not that of SIZ's image (T.800 I.5.3.1) and a channel
-/// definition box I.5.3.6 does not allow: its channels are the component
-/// mapping's where a palette maps them, as a decode makes them, and
-/// otherwise the components.
+/// count is not that of SIZ's image (T.800 I.5.3.1), a component mapping
+/// box that names a component the codestream does not have or a column
+/// the palette does not have (I.5.3.5), and a channel definition box
+/// I.5.3.6 does not allow: its channels are the component mapping's where
+/// a palette maps them, as a decode makes them, and otherwise the
+/// components.
 pub(crate) fn check_against(
     h: &Jp2Header,
     places: Places,
@@ -629,15 +677,19 @@ pub(crate) fn check_against(
     w: &mut Warnings,
 ) -> Result<(), Error> {
     let size = (siz.x1.saturating_sub(siz.x0), siz.y1.saturating_sub(siz.y0));
+    let components = siz.components.len();
     if let Some(offset) = places.ihdr
-        && ((h.width, h.height) != size || usize::from(h.components) != siz.components.len())
+        && ((h.width, h.height) != size || usize::from(h.components) != components)
     {
         w.push(Warning::InvalidBox { kind: IHDR, offset })?;
     }
-    let channels = match &h.palette {
-        Some(_) if !h.mapping.is_empty() => h.mapping.len(),
-        _ => siz.components.len(),
-    };
+    if let Some(offset) = places.cmap
+        && h.mapped(components)
+            .is_some_and(|mut m| m.any(|c| c.is_err()))
+    {
+        w.push(Warning::InvalidBox { kind: CMAP, offset })?;
+    }
+    let channels = h.mapped(components).map_or(components, Iterator::count);
     if let Some(offset) = places.cdef
         && !channels_allowed(&h.channels, channels, colours(h))
     {
