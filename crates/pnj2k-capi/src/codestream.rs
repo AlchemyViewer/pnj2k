@@ -86,6 +86,34 @@ pub unsafe extern "C" fn pnj2k_probe(
     })
 }
 
+/// Reads a main header as `pnj2k_probe` does, refusing an image larger
+/// than `params` allows as `pnj2k_codestream_parse` refuses it, so that a
+/// probe ahead of a parse with raised limits takes what the parse takes.
+/// `params` may be NULL for the default limits; its mode is checked as a
+/// parse checks it, and changes nothing, a probe warning of nothing.
+///
+/// # Safety
+///
+/// As `pnj2k_probe`; `params` is NULL or points to a `pnj2k_parse_params`
+/// whose `struct_size` is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_probe_with_limits(
+    data: *const u8,
+    len: usize,
+    params: *const pnj2k_parse_params,
+    info: *mut pnj2k_info,
+) -> pnj2k_status {
+    guard(|| {
+        // SAFETY: as this function's contract.
+        let data = unsafe { bytes(data, len) }?;
+        // SAFETY: as this function's contract.
+        let (_, limits) = unsafe { parse_options(params) }?;
+        let i = pnj2k::probe_with_limits(data, limits)?;
+        // SAFETY: as this function's contract.
+        unsafe { write_out(info, &info_out(&i, i.levels)) }
+    })
+}
+
 /// The codestream behind `cs`.
 ///
 /// # Safety

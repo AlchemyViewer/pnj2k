@@ -255,6 +255,11 @@ limit refuses nothing: a tile whose POC segments give more volumes is
 walked through that many, and the decode warns
 `PNJ2K_WARNING_TOO_MANY_VOLUMES`, which strict mode fails on.
 
+`pnj2k_probe` checks an image against the default limits. A program that
+raises them probes with `pnj2k_probe_with_limits`, handing it the same
+`pnj2k_parse_params`, so that the probe takes what the parse takes; its
+mode is checked and changes nothing.
+
 ## Codestreams: parse once, decode many
 
 `pnj2k_codestream_parse` reads the main header and where each tile-part's

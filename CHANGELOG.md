@@ -18,6 +18,8 @@ The first release.
   with the 9/7 wavelet in 16-bit fixed point on request, and cancellable.
 - `Codestream::decoded_shape`, giving a `DecodedShape`: the pixel format
   and size a decode gives, from the headers alone.
+- `probe_with_limits`, a probe under the `Limits` a parse is given
+  (`pnj2k_probe_with_limits` in C).
 - `DecodeRequest::region`: a rectangle of the image decoded alone, its
   samples those of a whole decode, reading only the tiles it touches and
   decoding only the code-blocks and transform samples it needs.
@@ -128,10 +130,10 @@ The first release.
   ABI 3 made a zeroed `pnj2k_encode_params` Part 1's defaults, rather than
   Second Life's upload profile, which `preset` set to
   `PNJ2K_PRESET_SECOND_LIFE` keeps.
-- The decoder: `pnj2k_probe`; decoders with an optional allocator
-  (`pnj2k_decoder_new`, `pnj2k_decoder_free`); `pnj2k_decode` and
-  `pnj2k_decode_planes`, into a caller's buffer and stride or into
-  allocated pixels (`pnj2k_image_free`, `pnj2k_planes_count`,
+- The decoder: `pnj2k_probe` and `pnj2k_probe_with_limits`; decoders with
+  an optional allocator (`pnj2k_decoder_new`, `pnj2k_decoder_free`);
+  `pnj2k_decode` and `pnj2k_decode_planes`, into a caller's buffer and
+  stride or into allocated pixels (`pnj2k_image_free`, `pnj2k_planes_count`,
   `pnj2k_planes_get`, `pnj2k_planes_free`), of the whole image or a
   region of it, converted to sRGB (`PNJ2K_SRGB`) or upsampled
   (`PNJ2K_UPSAMPLE`) on request; codestreams parsed once with limits

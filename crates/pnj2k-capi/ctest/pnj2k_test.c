@@ -428,6 +428,7 @@ static void test_layout(void) {
 
 static void test_probe(const unsigned char *data, size_t len) {
     pnj2k_info info;
+    pnj2k_parse_params parse;
     memset(&info, 0, sizeof info);
     info.struct_size = sizeof info;
     CHECK_STATUS(NULL, pnj2k_probe(data, len, &info), PNJ2K_OK);
@@ -438,6 +439,18 @@ static void test_probe(const unsigned char *data, size_t len) {
     CHECK_STATUS(NULL, pnj2k_probe(NULL, 5, &info), PNJ2K_INVALID_ARGUMENT);
     info.struct_size = 4;
     CHECK_STATUS(NULL, pnj2k_probe(data, len, &info), PNJ2K_INVALID_ARGUMENT);
+
+    /* Under limits, as a parse takes them. */
+    memset(&parse, 0, sizeof parse);
+    parse.struct_size = sizeof parse;
+    info.struct_size = sizeof info;
+    CHECK_STATUS(NULL, pnj2k_probe_with_limits(data, len, NULL, &info), PNJ2K_OK);
+    CHECK(info.width == 8 && info.height == 8);
+    parse.max_width = 7;
+    CHECK_STATUS(NULL, pnj2k_probe_with_limits(data, len, &parse, &info),
+                 PNJ2K_LIMIT_EXCEEDED);
+    parse.max_width = 8;
+    CHECK_STATUS(NULL, pnj2k_probe_with_limits(data, len, &parse, &info), PNJ2K_OK);
 }
 
 static void test_decode(const unsigned char *data, size_t len) {

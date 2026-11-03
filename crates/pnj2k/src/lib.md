@@ -129,7 +129,9 @@ bounds is allocated. [`Limits::max_progression_volumes`] bounds instead
 the progression volumes a tile's walk takes from its POC segments, and
 past it a decode warns rather than fails. Where the system refuses memory
 for a decode's samples or working planes, the decode fails with
-[`Error::OutOfMemory`].
+[`Error::OutOfMemory`]. [`probe`] checks an image against the default
+limits, and [`probe_with_limits`] against those a parse is given, so that a
+probe ahead of a parse takes what the parse takes.
 
 A decode's time follows the coding passes its packet headers claim, which
 T.800 requires decoded however few bytes lie behind them, so a small file

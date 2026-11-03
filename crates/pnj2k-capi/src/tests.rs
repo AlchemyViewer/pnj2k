@@ -389,6 +389,44 @@ fn probe_refuses_bad_arguments_and_data() {
 }
 
 #[test]
+fn probe_with_limits_takes_a_parses_limits() {
+    let data = sample(1);
+    let (ptr, len) = (data.as_ptr(), data.len());
+    let mut i = info();
+    let mut pp = parse_params();
+    // SAFETY: valid data and info, and params valid or NULL.
+    unsafe {
+        assert_eq!(pnj2k_probe_with_limits(ptr, len, null(), &mut i), PNJ2K_OK);
+        assert_eq!((i.width, i.height, i.components), (8, 8, 1));
+        pp.max_width = 7;
+        assert_eq!(
+            pnj2k_probe_with_limits(ptr, len, &pp, &mut i),
+            PNJ2K_LIMIT_EXCEEDED
+        );
+        pp.max_width = 8;
+        assert_eq!(pnj2k_probe_with_limits(ptr, len, &pp, &mut i), PNJ2K_OK);
+        // The mode is checked, and a strict one changes nothing.
+        pp.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+        assert_eq!(pnj2k_probe_with_limits(ptr, len, &pp, &mut i), PNJ2K_OK);
+        pp.mode = 7;
+        assert_eq!(
+            pnj2k_probe_with_limits(ptr, len, &pp, &mut i),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        pp = parse_params();
+        pp.struct_size = 8;
+        assert_eq!(
+            pnj2k_probe_with_limits(ptr, len, &pp, &mut i),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_probe_with_limits(ptr, len, null(), null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+    }
+}
+
+#[test]
 fn struct_sizes_are_checked() {
     let data = sample(1);
     let mut i = info();

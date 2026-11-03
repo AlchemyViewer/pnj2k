@@ -1296,6 +1296,29 @@ fn a_probe_walks_a_damaged_main_header_as_a_parse_does() {
 }
 
 #[test]
+fn a_probe_takes_the_limits_a_parse_takes() {
+    // Wider than the default limits allow.
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(70_000, 8, 70_000, 1));
+    seg(&mut b, markers::COD, &COD);
+    seg(&mut b, markers::QCD, &QCD);
+    let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+    let parse =
+        |limits| Codestream::parse_with_limits(&b, Mode::Lenient, limits).map(|cs| cs.info());
+    assert!(matches!(probe(&b), Err(Error::LimitExceeded { .. })));
+    assert_eq!(probe(&b), parse(Limits::default()));
+    let wide = Limits::default().max_width(70_000);
+    assert_eq!(probe_with_limits(&b, wide).unwrap().width, 70_000);
+    assert_eq!(probe_with_limits(&b, wide), parse(wide));
+    let narrow = Limits::default().max_width(69_999);
+    assert!(matches!(
+        probe_with_limits(&b, narrow),
+        Err(Error::LimitExceeded { .. })
+    ));
+    assert_eq!(probe_with_limits(&b, narrow), parse(narrow));
+}
+
+#[test]
 fn a_probe_reports_the_first_cod_where_a_parse_takes_the_later() {
     let mut three = COD;
     three[2..4].copy_from_slice(&3u16.to_be_bytes());

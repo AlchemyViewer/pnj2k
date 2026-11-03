@@ -94,6 +94,19 @@ pub struct Info {
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
 pub fn probe(data: &[u8]) -> Result<Info, Error> {
+    probe_with_limits(data, Limits::default())
+}
+
+/// Reads a main header as [`probe`] does, refusing an image larger than
+/// `limits` allow, as
+/// [`Codestream::parse_with_limits`](crate::Codestream::parse_with_limits)
+/// refuses it: a probe ahead of a parse with raised limits takes what the
+/// parse takes.
+///
+/// # Errors
+///
+/// As [`probe`], [`Error::LimitExceeded`] for an image over `limits`.
+pub fn probe_with_limits(data: &[u8], limits: Limits) -> Result<Info, Error> {
     let (start, end, jp2) = if data.starts_with(jp2::SIGNATURE) {
         let range = jp2::find_codestream(data)?;
         (range.start, range.end, true)
@@ -120,7 +133,7 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
     }
     let mut header = MainHeader::new(data, data.len(), pos);
     let (body, _) = header.segment()?;
-    let siz = check_siz(body, pos, &Limits::default())?;
+    let siz = check_siz(body, pos, &limits)?;
     let (mut components, mut precision, mut signed, mut subsampled) = (0, 0, false, false);
     for c in siz.components() {
         components += 1;

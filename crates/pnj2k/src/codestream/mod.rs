@@ -56,7 +56,7 @@ use std::sync::Arc;
 
 pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution};
 pub(crate) use params::{CodingParams, CompList};
-pub use probe::{Info, probe};
+pub use probe::{Info, probe, probe_with_limits};
 pub(crate) use segments::{Cod, CodingStyle, Poc, Quant, Rect, Siz, block_style};
 pub use segments::{Component, Progression};
 

@@ -108,7 +108,8 @@ code-blocks and precincts per tile, the memory a tile's layout takes, and
 the bytes of samples a decode holds. Each is checked before what it bounds
 is allocated. `max_progression_volumes` bounds instead the progression
 volumes a tile's walk takes from its POC segments, and past it a decode
-warns rather than fails. The defaults take any image up to 65,535 samples
+warns rather than fails. `probe` checks an image against the default
+limits, and `probe_with_limits` against those a parse is given. The defaults take any image up to 65,535 samples
 per side, 256 MiB of layout and 1 GiB of samples; a caller that knows its
 images are small sets smaller limits:
 

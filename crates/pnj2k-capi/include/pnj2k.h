@@ -1006,7 +1006,7 @@ typedef struct pnj2k_parse_params {
   uint32_t max_tiles;
   /**
    * The most progression volumes a tile's walk through its packets takes
-   * from its POC marker segments; 0 for the default, 1024. A tile whose
+   * from its POC marker segments; 0 for the default, 9361. A tile whose
    * POC segments give more is walked through that many, and the decode
    * warns `PNJ2K_WARNING_TOO_MANY_VOLUMES`, which strict mode fails on.
    */
@@ -2230,6 +2230,23 @@ const char *pnj2k_version(void);
  * is NULL or points to a `pnj2k_info` whose `struct_size` is set.
  */
 pnj2k_status pnj2k_probe(const uint8_t *data, size_t len, struct pnj2k_info *info);
+
+/**
+ * Reads a main header as `pnj2k_probe` does, refusing an image larger
+ * than `params` allows as `pnj2k_codestream_parse` refuses it, so that a
+ * probe ahead of a parse with raised limits takes what the parse takes.
+ * `params` may be NULL for the default limits; its mode is checked as a
+ * parse checks it, and changes nothing, a probe warning of nothing.
+ *
+ * # Safety
+ *
+ * As `pnj2k_probe`; `params` is NULL or points to a `pnj2k_parse_params`
+ * whose `struct_size` is set.
+ */
+pnj2k_status pnj2k_probe_with_limits(const uint8_t *data,
+                                     size_t len,
+                                     const struct pnj2k_parse_params *params,
+                                     struct pnj2k_info *info);
 
 /**
  * Parses a raw codestream or a JP2 file: the main header, and where each

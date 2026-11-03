@@ -326,7 +326,7 @@ pub struct pnj2k_parse_params {
     /// The most tiles; 0 for the default, 65535.
     pub max_tiles: u32,
     /// The most progression volumes a tile's walk through its packets takes
-    /// from its POC marker segments; 0 for the default, 1024. A tile whose
+    /// from its POC marker segments; 0 for the default, 9361. A tile whose
     /// POC segments give more is walked through that many, and the decode
     /// warns `PNJ2K_WARNING_TOO_MANY_VOLUMES`, which strict mode fails on.
     pub max_progression_volumes: u32,

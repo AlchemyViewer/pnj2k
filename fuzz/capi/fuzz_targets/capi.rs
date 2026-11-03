@@ -716,6 +716,15 @@ fn probe(p: &mut Pick, data: &[u8]) {
     text(pnj2k_version());
     text(pnj2k_status_message(p.int(0..=u32::MAX)));
     assert_eq!(pnj2k_abi_version(), PNJ2K_ABI_VERSION);
+    // A probe under limits, which takes them as a parse does.
+    let parse_value = parse_params(p);
+    let parse = versioned(p, &parse_value);
+    let info = out::<pnj2k_info>(p);
+    // SAFETY: valid data, params and out struct.
+    let s = unsafe { pnj2k_probe_with_limits(data.as_ptr(), data.len(), parse.at(), info.at()) };
+    if refused(named(s), &[&parse, &info]) == PNJ2K_OK {
+        zero_past::<pnj2k_info>(&info);
+    }
 }
 
 /// The blocks a set of parameters points into, held until the call.
