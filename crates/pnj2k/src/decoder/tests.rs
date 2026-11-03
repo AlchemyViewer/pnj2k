@@ -1204,6 +1204,108 @@ fn regions_decode_as_the_whole_image_cropped() {
     assert!(compared > 300, "{compared} regions compared");
 }
 
+/// The rows of `px`, `row` samples each, last first.
+fn last_first<T: Copy>(px: &[T], row: usize) -> Vec<T> {
+    px.chunks(row).rev().flatten().copied().collect()
+}
+
+/// A decode with its rows flipped gives the rows of one without, last
+/// first, on each path that writes rows: lines straight into 8-bit pixels,
+/// for both wavelets, the planes of a 16-bit decode interleaved, and an
+/// image with a tile that has no tile-part; whole, reduced and in a
+/// region.
+#[test]
+fn flipped_rows_are_the_rows_last_first() {
+    use crate::{EncodeParams, Encoder, ImageRef, Tiles};
+
+    let (width, height) = (70, 45);
+    let px = busy_image(width, height, 3, 11);
+    let image = ImageRef::new(&px, width, height, width as usize * 3, 3);
+    let tiled = EncodeParams::new().tiles(Tiles::new(32, 32));
+    let mut decoder = Decoder::new();
+    let mut compared = 0;
+    for (name, params, missing) in [
+        ("irreversible", EncodeParams::new(), false),
+        ("reversible", EncodeParams::new().reversible(true), false),
+        ("tiled", tiled.clone(), false),
+        ("missing", tiled, true),
+    ] {
+        let mut bytes = Encoder::new(params).encode(&image).unwrap();
+        if missing {
+            // Cut before the last tile's only tile-part: at its SOT, which
+            // coded data never holds.
+            let sot = bytes.windows(2).rposition(|m| m == [0xFF, 0x90]).unwrap();
+            bytes.truncate(sot);
+        }
+        let cs = Codestream::parse(&bytes, Mode::Lenient).unwrap();
+        for req in [
+            DecodeRequest::new(),
+            DecodeRequest::new().reduce(1),
+            DecodeRequest::new().region(5, 7, 40, 30),
+            DecodeRequest::new().format(PixelFormat::Rgb16),
+            DecodeRequest::new()
+                .format(PixelFormat::Rgb16)
+                .region(40, 3, 30, 42),
+        ] {
+            let at = format!("{name} {req:?}");
+            let plain = decoder.decode(&cs, &bytes, &req).unwrap();
+            if req.region.is_none() {
+                assert_eq!(plain.reach().is_complete(), !missing, "{at}");
+            }
+            let flipped = decoder
+                .decode(&cs, &bytes, &req.clone().flip_rows(true))
+                .unwrap();
+            assert_eq!(
+                (flipped.width(), flipped.height(), flipped.format()),
+                (plain.width(), plain.height(), plain.format()),
+                "{at}"
+            );
+            let row = plain.width() as usize * 3;
+            match (plain.as_u8(), plain.as_u16()) {
+                (Some(p), _) => assert!(flipped.as_u8() == Some(&last_first(p, row)), "{at}"),
+                (_, Some(p)) => assert!(flipped.as_u16() == Some(&last_first(p, row)), "{at}"),
+                _ => unreachable!("{at}: a decode gives 8 or 16 bits"),
+            }
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 20);
+}
+
+/// A tile decoded whole writes its rows flipped as a decode in lines does:
+/// here a 1x2 image of 1x1 tiles, each holding one sample under a
+/// region-of-interest shift of 30, 38 bit-planes in all, and the same
+/// image with its second tile missing.
+#[test]
+fn a_tile_decoded_whole_flips_its_rows() {
+    let tile = |sample| roi_sample(sample, 30, true, true);
+    let sot = |b: &[u8]| b.windows(2).position(|m| m == [0xFF, 0x90]).unwrap();
+    let (top, bottom) = (tile(200), tile(60));
+    let mut b = top[..top.len() - 2].to_vec();
+    // SIZ's height, after SOC, the marker, its length, Rsiz and the width.
+    b[12..16].copy_from_slice(&2u32.to_be_bytes());
+    let missing = [&b[..], &[0xFF, 0xD9]].concat();
+    let mut part = bottom[sot(&bottom)..bottom.len() - 2].to_vec();
+    // Isot, after the marker and its length.
+    part[4..6].copy_from_slice(&1u16.to_be_bytes());
+    b.extend_from_slice(&part);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    let mut decoder = Decoder::new();
+    for (bytes, want) in [(b, [200, 60]), (missing, [200, 128])] {
+        let cs = Codestream::parse(&bytes, Mode::Lenient).unwrap();
+        let cp = &cs.main_params.comps[0];
+        assert_eq!(
+            super::path_of(cp, 8, &DecodeRequest::new()),
+            super::Path::Deep
+        );
+        let plain = decoder.decode(&cs, &bytes, &DecodeRequest::new()).unwrap();
+        assert_eq!(plain.as_u8(), Some(&want[..]));
+        let req = DecodeRequest::new().flip_rows(true);
+        let flipped = decoder.decode(&cs, &bytes, &req).unwrap();
+        assert_eq!(flipped.as_u8(), Some(&last_first(&want, 1)[..]));
+    }
+}
+
 /// A region's decode runs Tier-1 only on the code-blocks its pixels need:
 /// a corner of a 512x512 image takes few of them, and the whole image as
 /// many as a decode with no region.

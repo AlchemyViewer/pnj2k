@@ -97,3 +97,59 @@ fn precincts_clip_their_code_blocks() {
     assert_eq!(c[0] & 1, 1);
     assert_eq!(&c[10..16], &[0x55, 0x44, 0x44, 0x44, 0x44, 0x44]);
 }
+
+/// Progression changes that leave out packets, of a resolution, a
+/// component or a layer, are refused rather than written into a codestream
+/// that lacks them; changes that give every packet encode, and decode
+/// losslessly.
+#[test]
+fn progression_changes_must_give_every_packet() {
+    use crate::{Progression, ProgressionChange};
+
+    let (w, h) = (64u32, 48u32);
+    let px = texture(w, h, 3, 5);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    // Five levels, six resolutions; three components; two layers.
+    let with = |changes: &[ProgressionChange]| {
+        let params = EncodeParams::new()
+            .reversible(true)
+            .levels(5)
+            .layers(&[Layer::Bytes(3000), Layer::All])
+            .progression_changes(changes);
+        Encoder::new(params).encode(&image)
+    };
+    let change = ProgressionChange::new;
+    for (changes, name) in [
+        (
+            vec![change(Progression::Lrcp, 0..1, 0..3, 2)],
+            "a resolution",
+        ),
+        (
+            vec![change(Progression::Lrcp, 0..6, 0..2, 2)],
+            "a component",
+        ),
+        (vec![change(Progression::Lrcp, 0..6, 0..3, 1)], "a layer"),
+        (
+            vec![
+                change(Progression::Rpcl, 0..3, 0..3, 2),
+                change(Progression::Cprl, 3..6, 1..3, 2),
+            ],
+            "a component of the finer resolutions",
+        ),
+    ] {
+        match with(&changes) {
+            Err(Error::InvalidParameter(m)) => {
+                assert!(m.contains("leave out packets"), "{name}: {m}");
+            }
+            other => panic!("{name}: {:?}", other.map(|b| b.len())),
+        }
+    }
+    let bytes = with(&[
+        change(Progression::Rpcl, 0..3, 0..3, 2),
+        change(Progression::Cprl, 3..6, 0..3, 1),
+        change(Progression::Lrcp, 3..6, 0..3, 2),
+    ])
+    .unwrap();
+    let (out, ..) = decode_all(&bytes, 0);
+    assert_eq!(out, px);
+}

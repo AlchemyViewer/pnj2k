@@ -947,6 +947,134 @@ mod tests {
         );
     }
 
+    /// A box framed as one larger than 4 GiB is: LBox 1, then the box's
+    /// whole length in the 64-bit XLBox.
+    fn xl_boxed(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+        let mut b = 1u32.to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(&((contents.len() + 16) as u64).to_be_bytes());
+        b.extend_from_slice(contents);
+        b
+    }
+
+    #[test]
+    fn a_box_may_give_its_length_in_64_bits() {
+        let codestream = b"\xff\x4f\xff\x51";
+        let ihdr = boxed(b"ihdr", &[0, 0, 0, 4, 0, 0, 0, 8, 0, 3, 7, 7, 0, 0]);
+        let mut jp2h = xl_boxed(b"colr", &[1, 0, 0, 0, 0, 0, 16]);
+        jp2h.splice(0..0, ihdr);
+        let mut f = SIGNATURE.to_vec();
+        f.extend(xl_boxed(b"ftyp", b"jp2 \0\0\0\0jp2 "));
+        f.extend(xl_boxed(b"jp2h", &jp2h));
+        f.extend(xl_boxed(b"jp2c", codestream));
+        // A box after the codestream box, which the contents must not take.
+        f.extend(boxed(b"free", &[0; 4]));
+        let (range, h, _) = read(&f, &mut lenient()).unwrap();
+        assert_eq!(&f[range.clone()], codestream);
+        assert_eq!(find_codestream(&f).unwrap(), range);
+        assert_eq!((h.width, h.height, h.components), (8, 4, 3));
+        assert_eq!(h.colour, vec![Colour::Enumerated(16)]);
+        // An XLBox of 16 frames a box with no contents.
+        let mut empty = SIGNATURE.to_vec();
+        empty.extend(xl_boxed(b"free", b""));
+        empty.extend(boxed(b"jp2c", codestream));
+        assert_eq!(&empty[find_codestream(&empty).unwrap()], codestream);
+        // An XLBox longer than the data is a box cut short.
+        let mut cut = SIGNATURE.to_vec();
+        cut.extend(xl_boxed(b"jp2c", codestream));
+        cut.truncate(cut.len() - 1);
+        let range = find_codestream(&cut).unwrap();
+        assert_eq!(range, SIGNATURE.len() + 16..cut.len());
+    }
+
+    #[test]
+    fn a_box_length_under_its_header_is_invalid() {
+        let at = SIGNATURE.len();
+        let invalid = Err(Error::Invalid {
+            what: "JP2 box length",
+            offset: at,
+        });
+        let with_box = |b: Vec<u8>| [&SIGNATURE[..], &b, &boxed(b"jp2c", b"\xff\x4f")].concat();
+        // An XLBox shorter than the 16 bytes of the box's header.
+        let mut short = xl_boxed(b"free", b"");
+        short[15] = 15;
+        // LBox 2 to 7, which T.800 I.4 reserves.
+        let mut reserved = boxed(b"free", b"");
+        reserved[3] = 5;
+        for (f, name) in [
+            (with_box(short), "XLBox 15"),
+            (with_box(reserved), "LBox 5"),
+        ] {
+            assert_eq!(read(&f, &mut lenient()).map(|r| r.0), invalid, "{name}");
+            assert_eq!(find_codestream(&f), invalid, "{name}");
+        }
+        // Data that ends inside the XLBox is a prefix of a longer file.
+        let f = &with_box(xl_boxed(b"free", b""))[..at + 12];
+        assert_eq!(read(f, &mut lenient()).map(|r| r.0), Err(Error::Truncated));
+        assert_eq!(find_codestream(f), Err(Error::Truncated));
+        // Inside a whole header box, the same cut XLBox is invalid.
+        let mut jp2h = boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0]);
+        let inner = jp2h.len();
+        jp2h.extend_from_slice(&xl_boxed(b"free", b"")[..12]);
+        let f = [&SIGNATURE[..], &boxed(b"jp2h", &jp2h), &boxed(b"jp2c", b"")].concat();
+        assert_eq!(
+            read(&f, &mut lenient()).map(|r| r.0),
+            Err(Error::Invalid {
+                what: "JP2 box length",
+                offset: at + 8 + inner,
+            })
+        );
+    }
+
+    #[test]
+    fn header_boxes_too_short_for_their_fields_are_invalid() {
+        // Where with_header_boxes puts the first box after the image
+        // header: past the signature, the file type box, the header box's
+        // own header and the image header box.
+        let after_ihdr = SIGNATURE.len() + 20 + 8 + 22;
+        let invalid = |what| {
+            Err(Error::Invalid {
+                what,
+                offset: after_ihdr,
+            })
+        };
+        for (cdef, name) in [
+            (&[0][..], "no count"),
+            (&[0, 1, 0, 0, 0, 0][..], "a cut channel"),
+        ] {
+            let f = with_header_boxes(&[boxed(b"cdef", cdef)]);
+            assert_eq!(
+                read(&f, &mut lenient()).map(|r| r.0),
+                invalid("JP2 channel definition"),
+                "{name}"
+            );
+        }
+        // An image header box without the whole of its NC field.
+        let mut f = with_header_boxes(&[]);
+        let ihdr = SIGNATURE.len() + 20 + 8;
+        let jp2h = ihdr - 8;
+        f.drain(ihdr + 8 + 9..ihdr + 22);
+        f[ihdr + 3] -= 5;
+        f[jp2h + 3] -= 5;
+        assert_eq!(
+            read(&f, &mut lenient()).map(|r| r.0),
+            Err(Error::Invalid {
+                what: "JP2 image header",
+                offset: ihdr,
+            })
+        );
+        // A file type box too short to hold its minor version.
+        let mut f = SIGNATURE.to_vec();
+        f.extend(boxed(b"ftyp", b"jpx \0\0"));
+        f.extend(boxed(b"jp2c", b"\xff\x4f\xff\x51"));
+        let invalid = Err(Error::Invalid {
+            what: "JP2 file type",
+            offset: SIGNATURE.len(),
+        });
+        assert_eq!(read(&f, &mut lenient()).map(|r| r.0), invalid);
+        assert_eq!(find_codestream(&f), invalid);
+    }
+
     #[test]
     fn a_whole_file_without_a_codestream_box_is_invalid() {
         let ihdr = boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 7, 7, 0, 0]);

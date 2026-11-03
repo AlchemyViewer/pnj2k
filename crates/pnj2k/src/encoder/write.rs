@@ -569,4 +569,216 @@ mod tests {
             assert_eq!(out.len(), tile_header_len(Some(&lens)), "{n} of {len}");
         }
     }
+
+    /// The marker segments of `code` in `out`, up to SOD: each its index
+    /// and the rest of its body.
+    fn segments(out: &[u8], code: u16) -> Vec<(u8, &[u8])> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        while at < out.len() {
+            let m = u16::from_be_bytes([out[at], out[at + 1]]);
+            if m == 0xFF93 {
+                break;
+            }
+            let len = usize::from(u16::from_be_bytes([out[at + 2], out[at + 3]]));
+            if m == code {
+                found.push((out[at + 4], &out[at + 5..at + 2 + len]));
+            }
+            at += 2 + if m == 0xFF90 { 10 } else { len };
+        }
+        found
+    }
+
+    /// Packet headers of `heads` bytes, each byte its header's number.
+    fn packed(heads: &[u32]) -> Vec<u8> {
+        let each = heads.iter().enumerate();
+        each.flat_map(|(i, &h)| std::iter::repeat_n(i as u8, h as usize))
+            .collect()
+    }
+
+    /// Where each of `heads` ends in their bytes taken together.
+    fn ends(heads: &[u32]) -> Vec<usize> {
+        let mut sum = 0;
+        heads
+            .iter()
+            .map(|&h| {
+                sum += h as usize;
+                sum
+            })
+            .collect()
+    }
+
+    #[test]
+    fn packet_headers_take_the_bytes_counted_for_them() {
+        let s = SEGMENT as u32;
+        for heads in [
+            vec![1],
+            vec![s],
+            vec![s, 1],
+            vec![s - 1, 1, 1],
+            vec![30_000; 7],
+            vec![1; 200_000],
+        ] {
+            let at = format!("{} headers, the first {}", heads.len(), heads[0]);
+            let packed = packed(&heads);
+            let mut index = 3;
+            let mut out = Vec::new();
+            let ppt = Some((&packed[..], &heads[..], &mut index));
+            tile_header(&mut out, (0, 0, 1), ppt, None, 0).unwrap();
+            assert_eq!(out.len(), tile_header_len(None) + ppt_len(&heads), "{at}");
+            let segs = segments(&out, 0xFF61);
+            assert_eq!(index, 3 + segs.len(), "{at}");
+            // Indexed on from the index given, together the headers, and
+            // each ending with a whole one.
+            let ends = ends(&heads);
+            let mut joined = Vec::new();
+            for (i, (z, body)) in segs.iter().enumerate() {
+                assert_eq!(usize::from(*z), 3 + i, "{at}");
+                joined.extend_from_slice(body);
+                assert!(ends.contains(&joined.len()), "{at}: segment {i}");
+            }
+            assert!(joined == packed, "{at}");
+        }
+    }
+
+    #[test]
+    fn ppt_segments_past_their_index_or_a_header_past_one_are_refused() {
+        let s = SEGMENT as u32;
+        let two = [s, s];
+        let packed = packed(&two);
+        // Indexed from 254, the two segments take the last two indices.
+        let mut out = Vec::new();
+        assert_eq!(split(&mut out, 0xFF61, &packed, &two, 254, "PPT"), Ok(256));
+        assert_eq!(segments(&out, 0xFF61).len(), 2);
+        let refused = |r: Result<usize, Error>, want: &str| match r {
+            Err(Error::InvalidParameter(m)) => assert!(m.contains(want), "{m}"),
+            other => panic!("{other:?}"),
+        };
+        refused(
+            split(&mut Vec::new(), 0xFF61, &packed, &two, 255, "PPT"),
+            "257 PPT: at most 256",
+        );
+        let long = [s + 1];
+        let packed = self::packed(&long);
+        refused(
+            split(&mut Vec::new(), 0xFF61, &packed, &long, 0, "PPT"),
+            "a packet header of 65533 bytes",
+        );
+    }
+
+    #[test]
+    fn plm_splits_between_tile_parts() {
+        // Tile-parts whose lengths take 255 bytes, Nplm one more: 255 of
+        // them fill a segment. And ones whose lengths take 70: 922 of them
+        // take 65,462 bytes, and one more 71, a byte past the segment.
+        let (part, seventy) = (vec![u32::MAX; 51], vec![u32::MAX; 14]);
+        for (part, n, want) in [
+            (&part, 1, 1),
+            (&part, 255, 1),
+            (&part, 256, 2),
+            (&part, 600, 3),
+            (&seventy, 922, 1),
+            (&seventy, 923, 2),
+        ] {
+            let parts = vec![part.clone(); n];
+            let mut out = Vec::new();
+            plm(&mut out, &parts).unwrap();
+            let segs = segments(&out, 0xFF57);
+            assert_eq!(segs.len(), want, "{n} tile-parts");
+            let mut read = Vec::new();
+            for (i, (z, mut body)) in segs.into_iter().enumerate() {
+                assert_eq!(usize::from(z), i);
+                while let Some((&nplm, rest)) = body.split_first() {
+                    let (lens, rest) = rest.split_at(usize::from(nplm));
+                    read.push(lens.to_vec());
+                    body = rest;
+                }
+            }
+            let mut one = Vec::new();
+            for &l in part {
+                push_length(&mut one, l);
+            }
+            assert_eq!(read, vec![one; n], "{n} tile-parts");
+        }
+        // 256 segments hold 65,280 tile-parts; one more takes a 257th.
+        let parts = vec![part.clone(); 256 * 255];
+        assert!(plm(&mut Vec::new(), &parts).is_ok());
+        let parts = vec![part; 256 * 255 + 1];
+        assert_eq!(
+            plm(&mut Vec::new(), &parts),
+            Err(Error::InvalidParameter(
+                "257 PLM segments: at most 256".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn ppm_carries_tile_parts_on_across_segments() {
+        let s = SEGMENT as u32;
+        for (heads, parts) in [
+            (vec![30_000; 7], vec![3, 0, 4]),
+            (vec![s - 4, 1], vec![1, 1]),
+            (vec![s - 5, 1, s - 4], vec![2, 1]),
+            (vec![1; 70_000], vec![35_000, 35_000]),
+            // Room for the next tile-part's header, but not its Nppm too.
+            (vec![s - 6, 1], vec![1, 1]),
+        ] {
+            let at = format!("{parts:?} tile-parts, the first header {}", heads[0]);
+            let packed = packed(&heads);
+            let mut out = Vec::new();
+            ppm(&mut out, &packed, &heads, &parts).unwrap();
+            let segs = segments(&out, 0xFF60);
+            let mut joined = Vec::new();
+            for (i, (z, body)) in segs.iter().enumerate() {
+                assert_eq!(usize::from(*z), i, "{at}");
+                joined.extend_from_slice(body);
+            }
+            // Each tile-part's Nppm, its headers' bytes, then the headers,
+            // noting where a segment may end: after a header, or after an
+            // Nppm with none, never between an Nppm and its first header.
+            let (mut pos, mut next, mut may_end) = (0, 0, Vec::new());
+            let mut headers = Vec::new();
+            for &count in &parts {
+                let part = &heads[next..next + count as usize];
+                let bytes: u32 = part.iter().sum();
+                assert_eq!(joined[pos..pos + 4], bytes.to_be_bytes(), "{at}");
+                pos += 4;
+                if part.is_empty() {
+                    may_end.push(pos);
+                }
+                headers.extend_from_slice(&joined[pos..pos + bytes as usize]);
+                for &h in part {
+                    pos += h as usize;
+                    may_end.push(pos);
+                }
+                next += count as usize;
+            }
+            assert_eq!(pos, joined.len(), "{at}");
+            assert!(headers == packed, "{at}");
+            let mut sum = 0;
+            for (i, (_, body)) in segs.iter().enumerate() {
+                sum += body.len();
+                assert!(
+                    may_end.contains(&sum),
+                    "{at}: segment {i} ends inside a header"
+                );
+            }
+        }
+        let refused = |heads: &[u32], want: &str| {
+            let packed = packed(heads);
+            match ppm(&mut Vec::new(), &packed, heads, &[heads.len() as u32]) {
+                Err(Error::InvalidParameter(m)) => assert_eq!(m, want),
+                other => panic!("{other:?}"),
+            }
+        };
+        refused(
+            &[s - 3],
+            "a packet header of 65529 bytes: PPM segments hold 65528",
+        );
+        // One header of the most a segment holds a segment, after Nppm.
+        let most = vec![s - 4; 256];
+        let packed = packed(&most);
+        assert!(ppm(&mut Vec::new(), &packed, &most, &[256]).is_ok());
+        refused(&[s - 4; 257], "257 PPM segments: at most 256");
+    }
 }
