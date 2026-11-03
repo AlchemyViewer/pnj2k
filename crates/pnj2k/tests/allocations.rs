@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pnj2k::{
-    Codestream, Content, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageMut, ImageRef,
-    Limits, Mode, PixelFormat,
+    Codestream, Colour, ComponentRef, Components, Content, DecodeRequest, Decoder, EncodeParams,
+    Encoder, Error, ImageMut, ImageRef, Jp2, Limits, Mode, PixelFormat,
 };
 
 struct Counting;
@@ -381,6 +381,125 @@ fn a_decode_of_many_components_holds_no_more_than_its_limit() {
     ];
     let data = many_components(64);
     holds_within_limits("64 components", &data, &decodes, four_threads_running());
+}
+
+/// A conversion to sRGB counts the planes it makes and the tables of its
+/// channels' values: here from sYCC, from matrix and grey ICC profiles,
+/// with tables of 8, 12 and 16-bit channels, and from signed greyscale,
+/// whose channel alone is made again.
+#[test]
+fn an_srgb_decode_holds_no_more_than_its_limit() {
+    let _turn = turn();
+    let decodes: [(&str, Decode); 4] = [
+        ("sRGB pixels", |d, cs, data| {
+            d.decode(cs, data, &DecodeRequest::new().srgb(true))
+                .map(drop)
+        }),
+        ("16-bit sRGB pixels", |d, cs, data| {
+            let format = PixelFormat::from_channels(usize::from(cs.info().components), 16);
+            let req = DecodeRequest::new().srgb(true).format(format.unwrap());
+            d.decode(cs, data, &req).map(drop)
+        }),
+        ("a region's sRGB pixels", |d, cs, data| {
+            let req = DecodeRequest::new().srgb(true).region(5, 9, 40, 30);
+            d.decode(cs, data, &req).map(drop)
+        }),
+        ("sRGB pixels on four threads", |d, cs, data| {
+            let threads = pnj2k::ScopedThreads::new(4);
+            let req = DecodeRequest::new().srgb(true).executor(&threads);
+            d.decode(cs, data, &req).map(drop)
+        }),
+    ];
+    let streams = [
+        ("sYCC", planar(3, 8, false, Colour::SYCC)),
+        ("16-bit sYCC", planar(3, 16, false, Colour::SYCC)),
+        (
+            "a matrix profile",
+            planar(3, 8, false, Colour::Icc(icc(false))),
+        ),
+        (
+            "a 12-bit matrix profile",
+            planar(3, 12, false, Colour::Icc(icc(false))),
+        ),
+        (
+            "a grey profile",
+            planar(1, 8, false, Colour::Icc(icc(true))),
+        ),
+        ("signed greyscale", planar(1, 8, true, Colour::GREYSCALE)),
+    ];
+    let running = four_threads_running();
+    for (name, data) in &streams {
+        holds_within_limits(name, data, &decodes, running);
+    }
+}
+
+/// A JP2 file of `channels` components of 96 by 64 of `bits` bits, signed
+/// where `signed`, in the colour space `colour`, with no colour transform.
+fn planar(channels: u8, bits: u8, signed: bool, colour: Colour) -> Vec<u8> {
+    let (w, h) = (96u32, 64u32);
+    let pixels = picture(w, h, channels, u64::from(bits));
+    let offset = if signed { 1 << (bits - 1) } else { 0 };
+    let samples: Vec<Vec<i32>> = (0..usize::from(channels))
+        .map(|c| {
+            let at = pixels.iter().skip(c).step_by(usize::from(channels));
+            at.map(|&v| (i32::from(v) << (bits - 8)) - offset).collect()
+        })
+        .collect();
+    let comps: Vec<ComponentRef<'_>> = samples
+        .iter()
+        .map(|s| ComponentRef::new(&s[..], w, h, w as usize).precision(bits, signed))
+        .collect();
+    let params = EncodeParams::new()
+        .colour_transform(Some(false))
+        .jp2(Jp2::new().colour(colour));
+    Encoder::new(params)
+        .encode_components(&Components::new(w, h, &comps))
+        .unwrap()
+}
+
+/// A restricted ICC display profile: monochrome where `grey`, else
+/// three-component matrix-based, sRGB's primaries adapted to D50, under a
+/// tone curve of gamma 1.8.
+fn icc(grey: bool) -> Vec<u8> {
+    let curve = b"curv\0\0\0\0\0\0\0\x01\x01\xCD".to_vec();
+    let xyz = |x: f64, y: f64, z: f64| {
+        let mut t = b"XYZ \0\0\0\0".to_vec();
+        for v in [x, y, z] {
+            t.extend_from_slice(&((v * 65536.0).round() as i32).to_be_bytes());
+        }
+        t
+    };
+    let tags: Vec<(&[u8; 4], Vec<u8>)> = if grey {
+        vec![(b"kTRC", curve)]
+    } else {
+        vec![
+            (b"rXYZ", xyz(0.4361, 0.2225, 0.0139)),
+            (b"gXYZ", xyz(0.3851, 0.7169, 0.0971)),
+            (b"bXYZ", xyz(0.1431, 0.0606, 0.7141)),
+            (b"rTRC", curve.clone()),
+            (b"gTRC", curve.clone()),
+            (b"bTRC", curve),
+        ]
+    };
+    let mut p = vec![0u8; 128];
+    p[12..16].copy_from_slice(b"mntr");
+    p[16..20].copy_from_slice(if grey { b"GRAY" } else { b"RGB " });
+    p[20..24].copy_from_slice(b"XYZ ");
+    p[36..40].copy_from_slice(b"acsp");
+    p.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+    let mut offset = 132 + 12 * tags.len();
+    let mut data = Vec::new();
+    for (sig, t) in &tags {
+        p.extend_from_slice(*sig);
+        p.extend_from_slice(&(offset as u32).to_be_bytes());
+        p.extend_from_slice(&(t.len() as u32).to_be_bytes());
+        data.extend_from_slice(t);
+        offset += t.len();
+    }
+    p.extend(data);
+    let size = p.len() as u32;
+    p[..4].copy_from_slice(&size.to_be_bytes());
+    p
 }
 
 /// What four threads take to run beside a decode's own memory: four jobs
