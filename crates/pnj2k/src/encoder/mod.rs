@@ -316,14 +316,13 @@ impl Encoder {
     /// - a buffer too short for the image's rows, or a stride whose rows no
     ///   buffer can hold;
     /// - a size to resize to of no samples or more than 32,768 per side;
-    /// - a rate that is not finite and positive, or a quality cap that is
-    ///   negative or not finite;
-    /// - a comment with a character ISO/IEC 8859-15 does not have, or longer
-    ///   than 65,531 bytes;
     /// - coded data longer than one tile-part can hold, 4 GiB.
     ///
-    /// [`Error::InvalidParameter`] for parameters outside Part 1's limits or
-    /// that do not fit the image, the message naming which.
+    /// [`Error::InvalidParameter`] for parameters outside their own range
+    /// (a rate that is not finite and positive, a quality cap that is
+    /// negative or not finite, a comment with a character ISO/IEC 8859-15
+    /// does not have or longer than 65,531 bytes), outside Part 1's limits,
+    /// or that do not fit the image, the message naming which.
     pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_into(image, &mut out)?;

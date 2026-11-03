@@ -51,12 +51,14 @@ pub enum Error {
         /// The limit.
         limit: u64,
     },
-    /// The request cannot be met for this codestream.
+    /// The request cannot be met: a decode's for this codestream, or an
+    /// encode's or a resize's for the image handed in, as
+    /// [`Encoder::encode`](crate::Encoder::encode) lists.
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
-    /// An encode's parameters break a limit of Part 1, or of the profile
-    /// they declare, or do not fit the image: the message names the
-    /// parameter and the limit.
+    /// An encode's parameters are outside their own range, break a limit of
+    /// Part 1 or of the profile they declare, or do not fit the image: the
+    /// message names the parameter and the limit.
     #[error("invalid parameter: {0}")]
     InvalidParameter(String),
     /// The system refused memory: for a decode's samples or working

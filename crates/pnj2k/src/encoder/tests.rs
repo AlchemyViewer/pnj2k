@@ -380,6 +380,14 @@ fn a_comment_latin_9_cannot_hold_is_refused() {
             "{text}"
         );
     }
+    // A COM marker segment holds 65,531 bytes of comment.
+    let longest = "a".repeat(65_531);
+    let params = EncodeParams::second_life().comment(&longest);
+    assert!(Encoder::new(params).encode(&image).is_ok());
+    let text = longest + "a";
+    assert!(refused(EncodeParams::second_life().comment(&text), &image));
+    let params = EncodeParams::second_life().comment_bytes(text.as_bytes());
+    assert!(refused(params, &image));
     // Bytes are taken as they are.
     let params = EncodeParams::second_life().comment_bytes(&[0xA4]);
     let bytes = Encoder::new(params).encode(&image).unwrap();
@@ -460,10 +468,11 @@ fn a_lossless_normal_map_keeps_the_smaller_transform() {
     }
 }
 
+/// Whether an encode refuses `params` as parameters, whatever the image.
 fn refused(params: EncodeParams, image: &ImageRef<'_>) -> bool {
     matches!(
         Encoder::new(params).encode(image),
-        Err(Error::InvalidRequest(_))
+        Err(Error::InvalidParameter(_))
     )
 }
 
@@ -520,7 +529,13 @@ fn a_stride_past_any_buffer_is_refused() {
     let px = [1u8, 2, 3];
     for stride in [usize::MAX / 2 + 1, usize::MAX] {
         let image = ImageRef::new(&px, 1, 3, stride, 1);
-        assert!(refused(EncodeParams::second_life(), &image), "{stride}");
+        assert!(
+            matches!(
+                Encoder::new(EncodeParams::second_life()).encode(&image),
+                Err(Error::InvalidRequest(_))
+            ),
+            "{stride}"
+        );
         assert!(
             matches!(
                 resize(&image, 1, 1, Content::Colour),

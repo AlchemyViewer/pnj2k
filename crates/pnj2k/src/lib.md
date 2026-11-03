@@ -294,7 +294,7 @@ assert_eq!(image.width(), 256);
   IMF values) being for sequences of frames, whose limits one image does
   not carry.
 - A comment can hold only what ISO/IEC 8859-15 (Latin-9) can encode;
-  other text is refused with [`Error::InvalidRequest`].
+  other text is refused with [`Error::InvalidParameter`].
 - A parse or decode keeps the first 256 distinct warnings and drops the
   rest.
 

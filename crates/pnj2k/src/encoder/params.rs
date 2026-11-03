@@ -940,9 +940,7 @@ impl EncodeParams {
             }
             Layers::SecondLife { rate } => {
                 if !(rate.is_finite() && *rate > 0.0) {
-                    return Err(Error::InvalidRequest(
-                        "a rate that is not finite and positive",
-                    ));
+                    return bad(format!("a rate of {rate}: finite and positive"));
                 }
             }
         }
@@ -966,23 +964,23 @@ impl EncodeParams {
         if self.markers.contains(Markers::PPM) && self.markers.contains(Markers::PPT) {
             return bad("packed packet headers in both the main header (PPM) and the tile-part headers (PPT)".to_owned());
         }
-        if self
-            .quality_cap
-            .is_some_and(|mse| !(mse.is_finite() && mse >= 0.0))
+        if let Some(mse) = self.quality_cap
+            && !(mse.is_finite() && mse >= 0.0)
         {
-            return Err(Error::InvalidRequest(
-                "a quality cap that is negative or not finite",
-            ));
+            return bad(format!("a quality cap of {mse}: finite and not negative"));
         }
-        for (_, c) in &self.comments {
+        for (i, (_, c)) in self.comments.iter().enumerate() {
             match c {
-                Err(_) => {
-                    return Err(Error::InvalidRequest(
-                        "a comment with a character ISO/IEC 8859-15 does not have",
+                Err(ch) => {
+                    return bad(format!(
+                        "comment {i}: {ch:?} is a character ISO/IEC 8859-15 does not have"
                     ));
                 }
                 Ok(c) if c.len() > MAX_COMMENT => {
-                    return Err(Error::InvalidRequest("a comment longer than 65531 bytes"));
+                    return bad(format!(
+                        "comment {i} of {} bytes: at most {MAX_COMMENT}",
+                        c.len()
+                    ));
                 }
                 _ => {}
             }
