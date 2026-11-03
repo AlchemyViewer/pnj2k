@@ -988,21 +988,9 @@ impl Encoder {
             let floor = cap
                 .filter(|_| irreversible)
                 .map_or(0, |mse| alloc::visually_lossless(mse * band.visual));
-            // The multiplier that takes the band's samples, as the
-            // transform left them, to quantised magnitudes with their
-            // fraction bits.
-            let m64 = if irreversible {
-                let regions: Vec<Rect> = (0..=comp.style.levels)
-                    .map(|j| rect_at_level(crect, u32::from(j)))
-                    .collect();
-                let (xh, yh) = band.orient.offsets();
-                let scale = band_scale(&regions, band.level, xh == 1, yh == 1);
-                let precision = plan.siz.components[c].precision;
-                let delta = step_size(band.eps, band.mant, band.orient, precision);
-                scale / delta * f64::from(1u32 << frac)
-            } else {
-                1.0
-            };
+            // As roi_shifts measures the coefficients outside a region, so
+            // that its shift lifts the region's above them.
+            let m64 = band_multiplier(&band, comp, crect, plan.siz.components[c].precision);
             let m = m64 as f32;
             for k in 0..(band.bw * band.bh) as usize {
                 let index = band.blocks as usize + k;
@@ -1400,7 +1388,9 @@ impl Encoder {
 
 /// The multiplier that takes `band`'s samples, as the transform left them
 /// in tile-component `crect`, to quantised magnitudes with their fraction
-/// bits.
+/// bits. Both the coding of a tile and the measure of a region of
+/// interest's shift quantise with it, so that the shift is measured on
+/// the magnitudes coded.
 fn band_multiplier(band: &Band, comp: &plan::CompPlan, crect: Rect, precision: u8) -> f64 {
     if comp.style.reversible {
         return 1.0;
