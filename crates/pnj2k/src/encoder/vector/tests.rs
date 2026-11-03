@@ -25,6 +25,27 @@ fn floats(n: usize) -> impl Strategy<Value = Vec<f32>> {
     proptest::collection::vec(-5000.0f32..5000.0, n)
 }
 
+/// Coefficients whose products reach and pass the 32 bits a magnitude
+/// holds: at and around 2^31 and 2^32, beyond, infinite and not a number.
+fn far_floats(n: usize) -> impl Strategy<Value = Vec<f32>> {
+    let far = prop_oneof![
+        -5000.0f32..5000.0,
+        prop_oneof![1e9f32..1e12, -1e12f32..-1e9],
+        prop::sample::select(vec![
+            2_147_483_520.0f32,
+            2_147_483_648.0,
+            4_294_967_040.0,
+            4_294_967_296.0,
+            -4_294_967_296.0,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ]),
+    ];
+    proptest::collection::vec(far, n)
+}
+
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|f| f.to_bits()).collect()
 }
@@ -92,6 +113,25 @@ proptest! {
     fn quantising_matches_its_scalar_form(row in (0usize..70).prop_flat_map(floats), m in 0.01f32..300.0) {
         let mut want = vec![0; row.len()];
         let or = kernels::quantise_f32(&mut want, &row, m);
+        for level in levels() {
+            let mut got = vec![0; row.len()];
+            prop_assert_eq!(quantise_f32(level, &mut got, &row, m), or, "{:?}", level);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+
+    /// A magnitude of 2^31 or more must set the OR's top bit, which sends
+    /// the code-block to 64 bits; one that wrapped would be coded wrong.
+    #[test]
+    fn quantising_saturates_as_its_scalar_form(
+        row in (0usize..70).prop_flat_map(far_floats),
+        m in prop_oneof![Just(1.0f32), 0.01f32..300.0],
+    ) {
+        let mut want = vec![0; row.len()];
+        let or = kernels::quantise_f32(&mut want, &row, m);
+        if row.iter().any(|v| v.abs() * m >= 2_147_483_648.0) {
+            prop_assert_ne!(or & 1 << 31, 0);
+        }
         for level in levels() {
             let mut got = vec![0; row.len()];
             prop_assert_eq!(quantise_f32(level, &mut got, &row, m), or, "{:?}", level);

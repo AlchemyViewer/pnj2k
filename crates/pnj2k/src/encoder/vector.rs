@@ -122,7 +122,10 @@ fn quantise<S: Simd>(simd: S, out: &mut [u32], row: &[f32], m: f32) -> u32 {
     let (rs, rrest) = row.as_chunks::<N>();
     for (o, r) in os.iter_mut().zip(rs) {
         let v = f32x16::from_slice(simd, r);
-        let q = u32x16::truncate_from(v.abs() * mv);
+        // The precise form saturates as `as u32` does, so a magnitude of
+        // 2^32 or more keeps its top bit and the block goes to 64 bits;
+        // on x86 the plain form wraps it, to 0 at 2^32.
+        let q = u32x16::truncate_from_precise(v.abs() * mv);
         or |= q;
         let negative = v.simd_lt(zero) & q.simd_ne(none);
         negative.select(q | sign, q).store_slice(o);
