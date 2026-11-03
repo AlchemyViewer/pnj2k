@@ -65,16 +65,33 @@ pub(crate) fn outcome_bytes(blocks: u64) -> u64 {
     (SLOTS as u64 + 1) * blocks * size_of::<Outcome>() as u64
 }
 
+/// The most a [`Mutex`] or [`Condvar`] takes beside itself: where the
+/// standard library builds them on pthreads, as on Apple's systems, each
+/// allocates its pthread lock when first used, 64 bytes on macOS. Counted
+/// on every system, so that a limit holds on any.
+const LOCK_BYTES: u64 = 64;
+
+/// The locks a decode ahead shares among its jobs: the list's and the
+/// condition workers wait on, and the transform's state and result the
+/// decoder hands its jobs.
+const SHARED_LOCKS: u64 = 4;
+
 /// The bytes `feeds` feeds take themselves, beside their rows and outcomes,
-/// with the row the transform has passed in each.
+/// with the row the transform has passed in each and the locks of their
+/// slots and spare outcomes.
 pub(crate) fn feed_bytes(feeds: u64) -> u64 {
-    feeds * (size_of::<Feed<f32>>() + size_of::<u32>()) as u64
+    let locks = (SLOTS as u64 + 1) * LOCK_BYTES;
+    feeds * ((size_of::<Feed<f32>>() + size_of::<u32>()) as u64 + locks)
 }
 
 /// The bytes the workers of a decode on `threads` threads take themselves,
-/// beside their Tier-1 decoders' buffers.
+/// with their locks, beside their Tier-1 decoders' buffers, and the locks
+/// the jobs share.
 pub(crate) fn worker_bytes(threads: usize) -> u64 {
-    (threads.saturating_sub(1) as u64).saturating_mul(size_of::<Mutex<Worker>>() as u64)
+    let worker = size_of::<Mutex<Worker>>() as u64 + LOCK_BYTES;
+    (threads.saturating_sub(1) as u64)
+        .saturating_mul(worker)
+        .saturating_add(SHARED_LOCKS * LOCK_BYTES)
 }
 
 /// What decoding a code-block gave.
@@ -302,7 +319,9 @@ impl Ahead {
         rows_of(0, &mut self.feeds16[..used[0]], &mut self.order)?;
         rows_of(1, &mut self.feeds32[..used[1]], &mut self.order)?;
         rows_of(2, &mut self.feeds_f[..used[2]], &mut self.order)?;
-        self.order.sort_by(|a, b| {
+        // No two rows compare equal, so an unstable sort orders them as a
+        // stable one would, without the scratch a stable sort allocates.
+        self.order.sort_unstable_by(|a, b| {
             a.0.total_cmp(&b.0)
                 .then((a.1, a.2, a.3).cmp(&(b.1, b.2, b.3)))
         });

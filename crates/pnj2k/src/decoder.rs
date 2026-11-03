@@ -2233,9 +2233,10 @@ fn has_parts(cs: &Codestream, t: u32) -> bool {
 /// sample type, and the pixels made of it. Spread over threads, each strip
 /// counts its slots as more of it, each feed its outcomes, each sample
 /// type's feeds themselves, the list of code-blocks the most any tile
-/// lists, and the workers. Tiles decoded whole count their own as they
-/// come, and tiles with no tile-part count nothing, so that what this
-/// takes follows the tile-parts the codestream has.
+/// lists, and the workers, with every lock of theirs. Tiles decoded whole
+/// count their own as they come, and tiles with no tile-part count
+/// nothing, so that what this takes follows the tile-parts the codestream
+/// has.
 fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     let Ok((comps, _)) = requested(cs, req) else {
         return 0;
