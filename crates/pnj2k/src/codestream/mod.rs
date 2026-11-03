@@ -495,6 +495,166 @@ fn skip_unexpected(
     search(data, pos + 1, end, valid).unwrap_or(end)
 }
 
+/// A main header's markers, walked from SIZ to its end without allocating:
+/// as a parse reads them and as a probe does, so that the two find the
+/// same marker segments in a damaged header.
+struct MainHeader<'a> {
+    data: &'a [u8],
+    end: usize,
+    /// Where the next marker starts.
+    pos: usize,
+}
+
+/// What a main header's walk meets next.
+enum Marker<'a> {
+    /// A marker segment a main header may hold, and whether its length
+    /// was wrong.
+    Segment {
+        code: u16,
+        pos: usize,
+        body: &'a [u8],
+        bad_length: bool,
+    },
+    /// A marker a main header may not hold, skipped.
+    Unexpected { code: u16, pos: usize },
+    /// An SOT or EOC marker, where the main header ends; the walk stays on
+    /// it.
+    End,
+    /// The data ends between marker segments.
+    Out,
+}
+
+impl<'a> MainHeader<'a> {
+    fn new(data: &'a [u8], end: usize, pos: usize) -> Self {
+        Self { data, end, pos }
+    }
+
+    fn code(&self, pos: usize) -> Option<u16> {
+        u16_at(self.data, pos).filter(|_| pos + 2 <= self.end)
+    }
+
+    /// The next marker, past lengthless ones.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for a Part 2 marker segment decoding needs,
+    /// and as [`MainHeader::segment`] for a marker segment.
+    fn next(&mut self) -> Result<Marker<'a>, Error> {
+        loop {
+            let pos = self.pos;
+            let Some(code) = self.code(pos) else {
+                return if pos <= self.end {
+                    Ok(Marker::Out)
+                } else {
+                    Err(Error::Truncated)
+                };
+            };
+            if code == SOT || code == EOC {
+                return Ok(Marker::End);
+            }
+            if is_lengthless(code) {
+                self.pos += 2;
+                continue;
+            }
+            if is_main_header_segment(code) {
+                let (body, bad_length) = self.segment()?;
+                return Ok(Marker::Segment {
+                    code,
+                    pos,
+                    body,
+                    bad_length,
+                });
+            }
+            if let Some(capability) = part2_capability(code) {
+                return Err(Error::Unsupported(capability));
+            }
+            self.pos = skip_unexpected(self.data, pos, self.end, code, valid_in_main_header);
+            return Ok(Marker::Unexpected { code, pos });
+        }
+    }
+
+    /// The body of the marker segment the walk is on, and whether its
+    /// length was wrong; the walk moves past it. The main header must be
+    /// whole.
+    ///
+    /// A length that ends neither on a marker nor at the end of the data
+    /// is wrong: the segment is taken to run to the next marker valid in a
+    /// main header, found by searching forward. Where there is none, the
+    /// length is kept; if it ends on bytes that are not a marker, nothing
+    /// after it is read, and the main header ends with the data.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] where the segment runs past the data, and
+    /// [`Error::Invalid`] for a length under 2.
+    fn segment(&mut self) -> Result<(&'a [u8], bool), Error> {
+        let pos = self.pos;
+        let len = u16_at(self.data, pos + 2)
+            .filter(|_| pos + 4 <= self.end)
+            .ok_or(Error::Truncated)?;
+        if len < 2 {
+            return Err(Error::Invalid {
+                what: "marker segment length",
+                offset: pos,
+            });
+        }
+        let mut next = pos + 2 + usize::from(len);
+        let mut bad_length = false;
+        if next > self.end || !self.lands(next) {
+            match search(self.data, pos + 4, self.end, valid_in_main_header) {
+                // The length was right, and the damage lies after it.
+                Some(f) if f == next => {}
+                Some(f) => {
+                    bad_length = true;
+                    next = f;
+                }
+                None if next > self.end => return Err(Error::Truncated),
+                None => {
+                    if self.code(next).is_some_and(|c| c < 0xFF00) {
+                        self.pos = self.end;
+                        return Ok((&self.data[pos + 4..next], true));
+                    }
+                }
+            }
+        }
+        self.pos = next;
+        Ok((&self.data[pos + 4..next], bad_length))
+    }
+
+    /// Whether a main header segment ending at `at` plausibly ends there:
+    /// at the end of the data, or on a marker that may follow it, whose own
+    /// length (for a marker segment Part 1 defines) ends on a marker in
+    /// turn. Packet data can hold byte pairs that look like main header
+    /// markers, but rarely two in a row a segment apart.
+    fn lands(&self, at: usize) -> bool {
+        let (data, end) = (self.data, self.end);
+        let Some(code) = self.code(at) else {
+            return true;
+        };
+        if code < 0xFF30 {
+            return false;
+        }
+        if code == SOT {
+            return u16_at(data, at + 2)
+                .filter(|_| at + 4 <= end)
+                .is_none_or(|l| l == 10);
+        }
+        if code == EOC || is_lengthless(code) {
+            return true;
+        }
+        if is_part1(code) && !is_main_header_segment(code) {
+            return false;
+        }
+        let Some(len) = u16_at(data, at + 2).filter(|_| at + 4 <= end) else {
+            return true;
+        };
+        let after = at + 2 + usize::from(len);
+        len >= 2
+            && after <= end
+            && (after + 2 > end || u16_at(data, after).is_some_and(|c| c >= 0xFF30))
+    }
+}
+
 struct Parser<'a> {
     data: &'a [u8],
     start: usize,
@@ -577,7 +737,14 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        let (body, next) = self.main_segment(pos)?;
+        let mut header = MainHeader::new(data, end, pos);
+        let (body, bad_length) = header.segment()?;
+        if bad_length {
+            self.w.push(Warning::BadSegmentLength {
+                code: SIZ,
+                offset: pos,
+            })?;
+        }
         let (siz, extra) = segments::parse_siz(body, pos, &self.limits)?;
         if extra {
             self.w.push(Warning::BadSegmentLength {
@@ -588,48 +755,43 @@ impl<'a> Parser<'a> {
         if let Some((header, places)) = &self.jp2 {
             jp2::check_against(header, *places, &siz, &mut self.w)?;
         }
-        pos = next;
         let n = siz.components.len();
         let mut main = CodingParams::default();
 
         // The main header, up to the first SOT.
         loop {
-            let Some(code) = self.code(pos) else {
+            match header.next()? {
+                Marker::Segment {
+                    code,
+                    pos,
+                    body,
+                    bad_length,
+                } => {
+                    if bad_length {
+                        self.w
+                            .push(Warning::BadSegmentLength { code, offset: pos })?;
+                    }
+                    self.main_header_segment(code, body, pos, n, &mut main)?;
+                }
+                Marker::Unexpected { code, pos } if is_part1(code) => {
+                    self.w
+                        .push(Warning::MisplacedMarker { code, offset: pos })?;
+                }
+                Marker::Unexpected { code, pos } => {
+                    self.w.push(Warning::UnknownMarker {
+                        code,
+                        offset: pos,
+                        defined_by: defined_by(code),
+                    })?;
+                }
+                Marker::End => break,
                 // The data ends between marker segments: the main header
                 // may be whole, with nothing after it.
-                if pos + 2 > end && pos <= end && main.cod.is_some() && main.qcd.is_some() {
-                    break;
-                }
-                return Err(Error::Truncated);
-            };
-            if code == SOT || code == EOC {
-                break;
+                Marker::Out if main.cod.is_some() && main.qcd.is_some() => break,
+                Marker::Out => return Err(Error::Truncated),
             }
-            if is_lengthless(code) {
-                pos += 2;
-                continue;
-            }
-            if is_main_header_segment(code) {
-                let (body, next) = self.main_segment(pos)?;
-                self.main_header_segment(code, body, pos, n, &mut main)?;
-                pos = next;
-                continue;
-            }
-            if let Some(capability) = part2_capability(code) {
-                return Err(Error::Unsupported(capability));
-            }
-            if is_part1(code) {
-                self.w
-                    .push(Warning::MisplacedMarker { code, offset: pos })?;
-            } else {
-                self.w.push(Warning::UnknownMarker {
-                    code,
-                    offset: pos,
-                    defined_by: defined_by(code),
-                })?;
-            }
-            pos = skip_unexpected(data, pos, end, code, valid_in_main_header);
         }
+        pos = header.pos;
         let Some(cod) = main.cod else {
             return Err(Error::Invalid {
                 what: "main header without COD",
@@ -769,83 +931,6 @@ impl<'a> Parser<'a> {
             packets: None,
             warnings: self.w.into_vec(),
         })
-    }
-
-    /// The body of the main header's marker segment at `pos`, and where
-    /// the next marker starts. The main header must be whole.
-    ///
-    /// A length that ends neither on a marker nor at the end of the data
-    /// is wrong: the segment is taken to run to the next marker valid in a
-    /// main header, found by searching forward. Where there is none, the
-    /// length is kept; if it ends on bytes that are not a marker, nothing
-    /// after it is read, and the main header ends with the data.
-    fn main_segment(&mut self, pos: usize) -> Result<(&'a [u8], usize), Error> {
-        let len = u16_at(self.data, pos + 2)
-            .filter(|_| pos + 4 <= self.end)
-            .ok_or(Error::Truncated)?;
-        if len < 2 {
-            return Err(Error::Invalid {
-                what: "marker segment length",
-                offset: pos,
-            });
-        }
-        let mut next = pos + 2 + usize::from(len);
-        if next > self.end || !self.lands_in_main_header(next) {
-            let found = search(self.data, pos + 4, self.end, valid_in_main_header);
-            match found {
-                // The length was right, and the damage lies after it.
-                Some(f) if f == next => {}
-                Some(f) => {
-                    let code = u16_at(self.data, pos).unwrap_or(0);
-                    self.w
-                        .push(Warning::BadSegmentLength { code, offset: pos })?;
-                    next = f;
-                }
-                None if next > self.end => return Err(Error::Truncated),
-                None => {
-                    if self.code(next).is_some_and(|c| c < 0xFF00) {
-                        let code = u16_at(self.data, pos).unwrap_or(0);
-                        self.w
-                            .push(Warning::BadSegmentLength { code, offset: pos })?;
-                        return Ok((&self.data[pos + 4..next], self.end));
-                    }
-                }
-            }
-        }
-        Ok((&self.data[pos + 4..next], next))
-    }
-
-    /// Whether a main header segment ending at `at` plausibly ends there:
-    /// at the end of the data, or on a marker that may follow it, whose own
-    /// length (for a marker segment Part 1 defines) ends on a marker in
-    /// turn. Packet data can hold byte pairs that look like main header
-    /// markers, but rarely two in a row a segment apart.
-    fn lands_in_main_header(&self, at: usize) -> bool {
-        let (data, end) = (self.data, self.end);
-        let Some(code) = u16_at(data, at).filter(|_| at + 2 <= end) else {
-            return true;
-        };
-        if code < 0xFF30 {
-            return false;
-        }
-        if code == SOT {
-            return u16_at(data, at + 2)
-                .filter(|_| at + 4 <= end)
-                .is_none_or(|l| l == 10);
-        }
-        if code == EOC || is_lengthless(code) {
-            return true;
-        }
-        if is_part1(code) && !is_main_header_segment(code) {
-            return false;
-        }
-        let Some(len) = u16_at(data, at + 2).filter(|_| at + 4 <= end) else {
-            return true;
-        };
-        let after = at + 2 + usize::from(len);
-        len >= 2
-            && after <= end
-            && (after + 2 > end || u16_at(data, after).is_some_and(|c| c >= 0xFF30))
     }
 
     fn main_header_segment(

@@ -1256,6 +1256,68 @@ fn probe_refuses_every_siz_parse_refuses() {
 }
 
 #[test]
+fn a_probe_walks_a_damaged_main_header_as_a_parse_does() {
+    // Each segment before COD in turn given a length three bytes too long:
+    // SIZ, a comment, and a marker segment no part defines.
+    let stream = |longer: usize| {
+        let mut b = vec![0xFF, 0x4F];
+        let mut starts = Vec::new();
+        for (code, body) in [
+            (SIZ, siz(8, 8, 8, 1)),
+            (markers::COM, vec![0, 1, b'h', b'i']),
+            (0xFF6B, vec![1, 2, 3]),
+        ] {
+            starts.push(b.len());
+            seg(&mut b, code, &body);
+        }
+        b[starts[longer] + 3] += 3;
+        seg(&mut b, markers::COD, &COD);
+        seg(&mut b, markers::QCD, &QCD);
+        eoc([b, tile_part(0, &[], &[0, 0], None)].concat())
+    };
+    for longer in 0..3 {
+        let b = stream(longer);
+        let cs = lenient(&b);
+        assert!(
+            cs.warnings()
+                .iter()
+                .any(|w| matches!(w, Warning::BadSegmentLength { .. })),
+            "segment {longer}: {:?}",
+            cs.warnings()
+        );
+        assert_eq!(probe(&b), Ok(cs.info()), "segment {longer}");
+    }
+
+    // A main header that ends before its COD is refused alike.
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+    let b = eoc(b);
+    assert_eq!(probe(&b), Err(lenient_err(&b)));
+}
+
+#[test]
+fn a_probe_reports_the_first_cod_where_a_parse_takes_the_later() {
+    let mut three = COD;
+    three[2..4].copy_from_slice(&3u16.to_be_bytes());
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+    seg(&mut b, markers::COD, &COD);
+    seg(&mut b, markers::COD, &three);
+    seg(&mut b, markers::QCD, &QCD);
+    let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+    let cs = lenient(&b);
+    assert!(matches!(
+        cs.warnings(),
+        [Warning::DuplicateSegment {
+            code: markers::COD,
+            ..
+        }]
+    ));
+    assert_eq!(cs.info().layers, 3);
+    assert_eq!(probe(&b).unwrap().layers, 1);
+}
+
+#[test]
 fn part_2_segments_that_change_decoding_are_refused() {
     let cases = [
         (0xFF70, "variable DC offsets (Part 2)"),

@@ -1,9 +1,9 @@
 //! What a codestream's main header says, read without allocating.
 
-use super::jp2;
-use super::markers::{self, COD, SIZ, SOC, SOT};
+use super::markers::{COD, SIZ, SOC};
 use super::reader::u16_at;
 use super::segments::{Progression, check_siz};
+use super::{MainHeader, Marker, jp2};
 use crate::{Error, Limits};
 
 /// A summary of what a codestream's main header says.
@@ -63,8 +63,15 @@ pub struct Info {
 /// Reads the size, components, levels and layers of a codestream or JP2
 /// file from its main header, without allocating and without decoding.
 ///
-/// Only the main header is read, up to its coding style (COD) marker
-/// segment, so a prefix holding that much is enough.
+/// Only the main header is read, up to its first coding style (COD) marker
+/// segment, so a prefix holding that much is enough. Its marker segments
+/// are walked as [`Codestream::parse`](crate::Codestream::parse) walks
+/// them, a wrong length found as a parse finds it
+/// ([`Warning::BadSegmentLength`](crate::Warning::BadSegmentLength)), so
+/// the two read the same segments. Only in a damaged main header that
+/// holds a second COD do they differ: a probe reports the first, and a
+/// parse uses the later one and warns of it
+/// ([`Warning::DuplicateSegment`](crate::Warning::DuplicateSegment)).
 ///
 /// # Errors
 ///
@@ -100,8 +107,19 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
         None => return Err(Error::Truncated),
         Some(_) => return Err(Error::NotJpeg2000),
     }
-    let mut pos = start + 2;
-    let body = segment(data, pos, SIZ)?;
+    let pos = start + 2;
+    match u16_at(data, pos) {
+        Some(SIZ) => {}
+        None => return Err(Error::Truncated),
+        Some(_) => {
+            return Err(Error::Invalid {
+                what: "SIZ must follow SOC",
+                offset: pos,
+            });
+        }
+    }
+    let mut header = MainHeader::new(data, data.len(), pos);
+    let (body, _) = header.segment()?;
     let siz = check_siz(body, pos, &Limits::default())?;
     let (mut components, mut precision, mut signed, mut subsampled) = (0, 0, false, false);
     for c in siz.components() {
@@ -110,51 +128,47 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
         signed |= c.signed;
         subsampled |= c.dx != 1 || c.dy != 1;
     }
-    pos += 2 + body.len() + 2;
-
-    loop {
-        let code = u16_at(data, pos).ok_or(Error::Truncated)?;
-        if markers::is_lengthless(code) {
-            pos += 2;
-            continue;
+    let (body, pos) = loop {
+        match header.next()? {
+            Marker::Segment {
+                code: COD,
+                body,
+                pos,
+                ..
+            } => break (body, pos),
+            Marker::Segment { .. } | Marker::Unexpected { .. } => {}
+            Marker::End => {
+                return Err(Error::Invalid {
+                    what: "main header without COD",
+                    offset: start,
+                });
+            }
+            Marker::Out => return Err(Error::Truncated),
         }
-        if code == SOT {
-            return Err(Error::Invalid {
-                what: "main header without COD",
-                offset: start,
-            });
-        }
-        if let Some(capability) = markers::part2_capability(code) {
-            return Err(Error::Unsupported(capability));
-        }
-        let body = segment(data, pos, code)?;
-        if code == COD {
-            let (cod, _) = super::segments::parse_cod(body, pos)?;
-            return Ok(Info {
-                width: siz.x1 - siz.x0,
-                height: siz.y1 - siz.y0,
-                x_offset: siz.x0,
-                y_offset: siz.y0,
-                components,
-                precision,
-                signed,
-                subsampled,
-                tile_width: siz.tw,
-                tile_height: siz.th,
-                tiles: siz.tiles_x * siz.tiles_y,
-                levels: cod.style.levels,
-                layers: cod.layers,
-                progression: cod.progression,
-                reversible: cod.style.reversible,
-                colour_transform: cod.mct,
-                code_block_width: 1 << cod.style.xcb,
-                code_block_height: 1 << cod.style.ycb,
-                profile: siz.rsiz,
-                jp2,
-            });
-        }
-        pos += 2 + body.len() + 2;
-    }
+    };
+    let (cod, _) = super::segments::parse_cod(body, pos)?;
+    Ok(Info {
+        width: siz.x1 - siz.x0,
+        height: siz.y1 - siz.y0,
+        x_offset: siz.x0,
+        y_offset: siz.y0,
+        components,
+        precision,
+        signed,
+        subsampled,
+        tile_width: siz.tw,
+        tile_height: siz.th,
+        tiles: siz.tiles_x * siz.tiles_y,
+        levels: cod.style.levels,
+        layers: cod.layers,
+        progression: cod.progression,
+        reversible: cod.style.reversible,
+        colour_transform: cod.mct,
+        code_block_width: 1 << cod.style.xcb,
+        code_block_height: 1 << cod.style.ycb,
+        profile: siz.rsiz,
+        jp2,
+    })
 }
 
 /// Checks that `data` begins as a raw codestream would.
@@ -167,23 +181,4 @@ pub(crate) fn start_of_codestream(data: &[u8]) -> Result<(), Error> {
         }
         _ => Err(Error::NotJpeg2000),
     }
-}
-
-/// The body of the marker segment at `pos`, which must carry `code`.
-fn segment(data: &[u8], pos: usize, code: u16) -> Result<&[u8], Error> {
-    let found = u16_at(data, pos).ok_or(Error::Truncated)?;
-    if found != code {
-        return Err(Error::Invalid {
-            what: "SIZ must follow SOC",
-            offset: pos,
-        });
-    }
-    let len = usize::from(u16_at(data, pos + 2).ok_or(Error::Truncated)?);
-    if len < 2 {
-        return Err(Error::Invalid {
-            what: "marker segment length",
-            offset: pos,
-        });
-    }
-    data.get(pos + 4..pos + 2 + len).ok_or(Error::Truncated)
 }
