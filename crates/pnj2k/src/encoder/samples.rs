@@ -12,6 +12,7 @@ use super::source::Components;
 use super::{kernels, vector};
 use crate::Error;
 use crate::codestream::Rect;
+use crate::output::flip_row;
 
 /// The forward irreversible colour transform's factors in `f64`, as
 /// [`kernels::ICT`] has them.
@@ -209,12 +210,7 @@ impl Planes {
             shifted.clear();
             shifted.reserve(r.area() as usize);
             for y in r.y0..r.y1 {
-                let row = (y - cy0) as usize;
-                let row = if flip {
-                    comp.height as usize - 1 - row
-                } else {
-                    row
-                };
+                let row = flip_row((y - cy0) as usize, comp.height as usize, flip);
                 let at = row * comp.stride + (r.x0 - cx0) as usize;
                 for i in at..at + r.width() as usize {
                     let v = comp.samples.get(i);

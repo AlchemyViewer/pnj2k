@@ -42,7 +42,7 @@ use fearless_simd::Level;
 
 use crate::codestream::{Rect, block_style};
 use crate::tier2::{Packet, Walk};
-use crate::tile::{Orient, Tile, TileParams, component_rect, rect_at_level};
+use crate::tile::{Orient, Tile, TileParams, component_rect, rect_at_level, subbands};
 use crate::{Component, Error, Limits};
 use block::{Coder, Job, PassOut};
 use forward::{Forward, band_scale};
@@ -856,10 +856,10 @@ impl Encoder {
                 let peak2 = (f64::from(precision).exp2() - 1.0).powi(2);
                 for r in 0..=levels {
                     let res = layout.resolutions[tc.res as usize + usize::from(r)];
-                    for b in 0..usize::from(res.band_count) {
-                        let lb = layout.bands[res.bands as usize + b];
-                        let level = if r == 0 { levels } else { levels - r + 1 };
-                        let orient = lb.orient;
+                    let laid = &layout.bands[res.bands as usize..][..usize::from(res.band_count)];
+                    for (lb, s) in laid.iter().zip(subbands(levels, r)) {
+                        debug_assert_eq!(lb.orient, s.orient);
+                        let (level, orient) = (s.level, s.orient);
                         // The band's corner of the region its level split:
                         // the low-pass samples first on each axis.
                         let (xh, yh) = orient.offsets();

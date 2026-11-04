@@ -632,6 +632,13 @@ pub(crate) fn interleave(
     Ok(())
 }
 
+/// Where row `row` of an image `height` rows high lies in its buffer: the
+/// same row, or that row counted from the bottom where the rows are
+/// flipped.
+pub(crate) fn flip_row(row: usize, height: usize, flip: bool) -> usize {
+    if flip { height - 1 - row } else { row }
+}
+
 fn write_rows(
     planes: &[Plane],
     flip: bool,
@@ -643,7 +650,7 @@ fn write_rows(
 ) {
     let channels = planes.len();
     for y in 0..h {
-        let row = if flip { h - 1 - y } else { y } * stride;
+        let row = flip_row(y, h, flip) * stride;
         for (c, p) in planes.iter().enumerate() {
             for x in 0..w {
                 let v = p.samples.int(y * p.width as usize + x);

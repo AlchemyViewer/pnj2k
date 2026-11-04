@@ -37,7 +37,7 @@ use crate::pipeline::{self, Chain, Ctx, Input, Lane, Ops, Setup};
 use crate::tier1;
 use crate::tier2::{self, Keep, Packets, TilePackets};
 use crate::tile::{
-    CompParams, Contribution, Orient, Tile, TileParams, band_rect, component_rect, rect_at_level,
+    CompParams, Contribution, Tile, TileParams, band_rect, component_rect, rect_at_level, subbands,
 };
 use crate::transform::kernels::{self, FIX};
 use crate::transform::vector;
@@ -1762,15 +1762,10 @@ fn area_len(rect: Rect) -> Result<usize, Error> {
 fn path_of(cp: &CompParams, precision: u8, req: &DecodeRequest<'_>) -> Path {
     let levels = cp.style.levels;
     let top = levels.saturating_sub(req.reduce);
-    // Each subband of resolutions 0 to `top`: its index in the order of
-    // T.800 F.3.1 and its level.
-    let bands = std::iter::once((0, levels)).chain(
-        (1..=top)
-            .flat_map(|r| (0..3).map(move |b| (1 + 3 * (usize::from(r) - 1) + b, levels - r + 1))),
-    );
-    let planes = bands
-        .filter_map(|(index, nb)| cp.quant.step(index, nb, levels))
-        .map(|(eps, _)| i32::from(cp.quant.guard_bits) + eps - 1 + i32::from(cp.roi_shift))
+    let planes = (0..=top)
+        .flat_map(|r| subbands(levels, r))
+        .filter_map(|s| cp.quant.step(s.index, s.level, levels))
+        .map(|(eps, _)| cp.quant.mb(eps) + i32::from(cp.roi_shift))
         .max()
         .unwrap_or(0);
     if cp.style.reversible {
@@ -1892,12 +1887,7 @@ impl Parts<'_> {
         };
         let channels = comps.len();
         let width = rect.width() as usize;
-        let row = (y - *y0) as usize;
-        let row = if *flip {
-            *height as usize - 1 - row
-        } else {
-            row
-        };
+        let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
         let start = row * *stride + (rect.x0 - *x0) as usize * channels;
         let dst = &mut out[start..start + width * channels];
         let first = usize::from(comps.start);
@@ -2289,22 +2279,21 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
                 continue;
             };
             let rows = 1u64 << cp.style.ycb;
-            let mut strip = |k: usize, r: u8, nb: u8, orient: Orient| {
-                let band = band_rect(tc, nb.into(), orient);
-                let s = rows.min(band.height().into()) * u64::from(band.width());
-                strips[lane][k] = strips[lane][k].max(s);
-                let (across, _) = block_grid(cp, r, band);
-                row_blocks[lane][k] = row_blocks[lane][k].max(across);
-            };
-            strip(0, 0, levels, Orient::Ll);
-            for r in 1..=top {
-                let (ring, half) =
-                    pipeline::level_samples(rect_at_level(tc, (levels - r).into()), deep);
-                let j = usize::from(r) - 1;
-                rings[lane][j] = rings[lane][j].max(ring);
-                halves[lane][j] = halves[lane][j].max(half);
-                for (b, orient) in [Orient::Hl, Orient::Lh, Orient::Hh].into_iter().enumerate() {
-                    strip(1 + 3 * j + b, r, levels - r + 1, orient);
+            for r in 0..=top {
+                if r > 0 {
+                    let (ring, half) =
+                        pipeline::level_samples(rect_at_level(tc, (levels - r).into()), deep);
+                    let j = usize::from(r) - 1;
+                    rings[lane][j] = rings[lane][j].max(ring);
+                    halves[lane][j] = halves[lane][j].max(half);
+                }
+                // One strip a subband, in the order of T.800 F.3.1.
+                for s in subbands(levels, r) {
+                    let band = band_rect(tc, s.level.into(), s.orient);
+                    let samples = rows.min(band.height().into()) * u64::from(band.width());
+                    strips[lane][s.index] = strips[lane][s.index].max(samples);
+                    let (across, _) = block_grid(cp, r, band);
+                    row_blocks[lane][s.index] = row_blocks[lane][s.index].max(across);
                 }
             }
             let width = rect_at_level(tc, (levels - top).into()).width();
@@ -2358,16 +2347,10 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
                 if tc.is_empty() && !(joins && c < 3) {
                     continue;
                 }
-                let levels = cp.style.levels;
                 for r in 0..=top {
-                    let orients: &[Orient] = if r == 0 {
-                        &[Orient::Ll]
-                    } else {
-                        &[Orient::Hl, Orient::Lh, Orient::Hh]
-                    };
-                    let nb = if r == 0 { levels } else { levels - r + 1 };
-                    for &orient in orients {
-                        let (across, down) = block_grid(cp, r, band_rect(tc, nb.into(), orient));
+                    for s in subbands(cp.style.levels, r) {
+                        let band = band_rect(tc, s.level.into(), s.orient);
+                        let (across, down) = block_grid(cp, r, band);
                         blocks += across * down;
                         rows += down;
                     }
@@ -2389,13 +2372,7 @@ fn block_grid(cp: &CompParams, r: u8, band: Rect) -> (u64, u64) {
     if band.is_empty() {
         return (0, 0);
     }
-    let (ppx, ppy) = cp.style.precinct(r.into());
-    let (pbx, pby) = if r == 0 {
-        (ppx, ppy)
-    } else {
-        (ppx - 1, ppy - 1)
-    };
-    let (xcb, ycb) = (cp.style.xcb.min(pbx), cp.style.ycb.min(pby));
+    let (xcb, ycb) = cp.style.block_size(r);
     let span = |lo: u32, hi: u32, e: u8| u64::from(hi).div_ceil(1 << e) - u64::from(lo >> e);
     (span(band.x0, band.x1, xcb), span(band.y0, band.y1, ycb))
 }
@@ -2651,12 +2628,7 @@ fn fill(target: &mut Target<'_>, index: usize, region: Rect, channels: usize) {
             ..
         } => {
             for y in region.y0..region.y1 {
-                let row = (y - *y0) as usize;
-                let row = if *flip {
-                    *height as usize - 1 - row
-                } else {
-                    row
-                };
+                let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
                 let start = row * *stride + (region.x0 - *x0) as usize * channels + index;
                 for x in 0..region.width() as usize {
                     out[start + x * channels] = 128;
@@ -2680,12 +2652,7 @@ fn put_plane(target: &mut Target<'_>, index: usize, channels: usize, plane: &Pla
         return;
     };
     for y in 0..plane.height {
-        let row = (plane.y0 + y - *y0) as usize;
-        let row = if *flip {
-            *height as usize - 1 - row
-        } else {
-            row
-        };
+        let row = output::flip_row((plane.y0 + y - *y0) as usize, *height as usize, *flip);
         let start = row * *stride + (plane.x0 - *x0) as usize * channels + index;
         for x in 0..plane.width {
             out[start + x as usize * channels] = plane.get(x, y).clamp(0, 255) as u8;

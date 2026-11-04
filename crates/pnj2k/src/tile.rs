@@ -78,6 +78,38 @@ impl Orient {
     }
 }
 
+/// A subband of a tile-component, as [`subbands`] gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Subband {
+    pub(crate) orient: Orient,
+    /// Its place in the order of T.800 F.3.1, 0 the lowest LL: its step's
+    /// index in QCD or QCC.
+    pub(crate) index: usize,
+    /// Its decomposition level, nb (T.800 B.5).
+    pub(crate) level: u8,
+}
+
+/// The subbands of resolution `r` of a tile-component of `levels`
+/// decomposition levels: LL at resolution 0, and HL, LH and HH above it,
+/// each split from the level below (T.800 B.5), in the order of F.3.1.
+pub(crate) fn subbands(levels: u8, r: u8) -> impl ExactSizeIterator<Item = Subband> {
+    let orients: &[Orient] = if r == 0 {
+        &[Orient::Ll]
+    } else {
+        &[Orient::Hl, Orient::Lh, Orient::Hh]
+    };
+    let (first, level) = if r == 0 {
+        (0, levels)
+    } else {
+        (1 + 3 * (usize::from(r) - 1), levels - r + 1)
+    };
+    orients.iter().enumerate().map(move |(b, &orient)| Subband {
+        orient,
+        index: first + b,
+        level,
+    })
+}
+
 /// A tile's geometry and Tier-2 state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Tile {
@@ -472,19 +504,9 @@ impl Tile {
                 let (pw, ph) = precinct_counts(rr, ppx, ppy);
                 precincts += u64::from(pw) * u64::from(ph);
                 limits::check("precincts in a tile", precincts, limits.max_code_blocks)?;
-                let orients: &[Orient] = if r == 0 {
-                    &[Orient::Ll]
-                } else {
-                    &[Orient::Hl, Orient::Lh, Orient::Hh]
-                };
-                precinct_bands += u64::from(pw) * u64::from(ph) * orients.len() as u64;
-                let (pbx, pby) = if r == 0 {
-                    (ppx, ppy)
-                } else {
-                    (ppx - 1, ppy - 1)
-                };
-                let xcb = cp.style.xcb.min(pbx);
-                let ycb = cp.style.ycb.min(pby);
+                let subbands = subbands(levels, r);
+                precinct_bands += u64::from(pw) * u64::from(ph) * subbands.len() as u64;
+                let (xcb, ycb) = cp.style.block_size(r);
                 self.resolutions.push(Res {
                     rect: rr,
                     ppx,
@@ -492,22 +514,22 @@ impl Tile {
                     pw,
                     ph,
                     bands: self.bands.len() as u32,
-                    band_count: orients.len() as u8,
+                    band_count: subbands.len() as u8,
                     precincts: 0,
                 });
-                for (b, &orient) in orients.iter().enumerate() {
-                    let nb = if r == 0 { levels } else { levels - r + 1 };
-                    let band = band_rect(crect, nb.into(), orient);
-                    let index = if r == 0 {
-                        0
-                    } else {
-                        1 + 3 * (usize::from(r) - 1) + b
-                    };
-                    let (eps, mant) = cp.quant.step(index, nb, levels).ok_or(Error::Invalid {
-                        what: "quantisation for fewer subbands than the tile-component has",
-                        offset: 0,
-                    })?;
-                    let mb = i32::from(cp.quant.guard_bits) + eps - 1;
+                for Subband {
+                    orient,
+                    index,
+                    level,
+                } in subbands
+                {
+                    let band = band_rect(crect, level.into(), orient);
+                    let (eps, mant) =
+                        cp.quant.step(index, level, levels).ok_or(Error::Invalid {
+                            what: "quantisation for fewer subbands than the tile-component has",
+                            offset: 0,
+                        })?;
+                    let mb = cp.quant.mb(eps);
                     let rb = precision + orient.gain_bits();
                     let step = (f64::from(rb - eps)).exp2() * (1.0 + f64::from(mant) / 2048.0);
                     let (bx0, by0, bw, bh) = if band.is_empty() {

@@ -305,6 +305,19 @@ impl CodingStyle {
         let p = self.precincts[r.min(32)];
         (p & 15, p >> 4)
     }
+
+    /// Code-block width and height exponents at resolution `r`: the coding
+    /// style's, each at most its precinct's, which above resolution 0 is
+    /// one less in each subband than in the resolution (T.800 B.7).
+    pub(crate) fn block_size(&self, r: u8) -> (u8, u8) {
+        let (ppx, ppy) = self.precinct(r.into());
+        let (pbx, pby) = if r == 0 {
+            (ppx, ppy)
+        } else {
+            (ppx - 1, ppy - 1)
+        };
+        (self.xcb.min(pbx), self.ycb.min(pby))
+    }
 }
 
 /// The COD marker segment.
@@ -448,6 +461,13 @@ impl Quant {
         } else {
             self.steps.get(band).map(|&(e, m)| (i32::from(e), m))
         }
+    }
+
+    /// The bit-planes Mb that a subband of exponent `eps` codes, less any
+    /// region-of-interest shift: its guard bits and its exponent less one
+    /// (T.800 E.1.1.1, Equation E-2).
+    pub(crate) fn mb(&self, eps: i32) -> i32 {
+        i32::from(self.guard_bits) + eps - 1
     }
 }
 
