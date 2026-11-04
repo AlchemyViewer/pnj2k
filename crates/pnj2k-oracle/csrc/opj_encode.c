@@ -84,7 +84,8 @@ static void quiet(const char *msg, void *user)
  * to bottom, with layers ending at `layer_bytes` (0 for an unbounded last
  * layer). `weighted` sets the component weights 1, 0.3, 0.3, 1 through the
  * viewer's patched OpenJPEG. Returns 0 and the codestream in `out`, to be
- * released with pnj2k_oracle_opj_free, or nonzero.
+ * released with pnj2k_oracle_opj_free, 2 when lossy colour weighting needs
+ * an unpatched library's missing hook, or 1 for an encode failure.
  */
 int pnj2k_oracle_opj_encode(const unsigned char *px, int w, int h, int comps, int reversible,
                             const unsigned int *layer_bytes, int layers, int weighted,
@@ -102,6 +103,11 @@ int pnj2k_oracle_opj_encode(const unsigned char *px, int w, int h, int comps, in
     if (comps < 1 || comps > 16 || layers < 1 || layers > 100) {
         return 1;
     }
+#ifndef PNJ2K_OPJ_COMPONENT_WEIGHTS
+    if (weighted && !reversible && comps >= 3) {
+        return 2;
+    }
+#endif
     opj_set_default_encoder_parameters(&params);
     params.cod_format = 0;
     params.prog_order = OPJ_LRCP;
@@ -152,10 +158,12 @@ int pnj2k_oracle_opj_encode(const unsigned char *px, int w, int h, int comps, in
     opj_set_error_handler(codec, quiet, NULL);
     opj_set_warning_handler(codec, quiet, NULL);
     opj_set_info_handler(codec, quiet, NULL);
+#ifdef PNJ2K_OPJ_COMPONENT_WEIGHTS
     if (weighted && !reversible && comps >= 3) {
         OPJ_FLOAT32 weights[4] = { 1.0f, 0.3f, 0.3f, 1.0f };
         opj_set_component_weights(codec, comps < 4 ? (OPJ_UINT32)comps : 4u, weights);
     }
+#endif
     if (!opj_setup_encoder(codec, &params, image)) {
         goto done;
     }

@@ -2,6 +2,11 @@
 
 use crate::Error;
 
+/// The bytes reserved by a vector, including its unused capacity.
+pub(crate) fn held<T>(v: &Vec<T>) -> u64 {
+    (v.capacity() as u64).saturating_mul(size_of::<T>() as u64)
+}
+
 /// The largest image a parse or decode accepts.
 ///
 /// A parse checks the image's width, height, area, components and tiles

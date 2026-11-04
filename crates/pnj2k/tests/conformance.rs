@@ -696,6 +696,35 @@ fn reduced_size(cs: &Codestream, reduce: u8) -> (u32, u32) {
     )
 }
 
+/// Whether the region `(x, y, width, height)` of the first component's
+/// samples at reduction `reduce`, clipped to the image, holds a sample of
+/// every component: its area on the reference grid, as T.800 B.2 maps a
+/// component's samples there, meets each component's grid in both axes.
+fn region_holds_every_component(
+    cs: &Codestream,
+    reduce: u8,
+    (x, y, width, height): (u32, u32, u32, u32),
+) -> bool {
+    let info = cs.info();
+    let comps = cs.components();
+    let (dx, dy) = (comps[0].dx, comps[0].dy);
+    // The grid positions the first component's samples `at..at + len`
+    // stand for, from one image edge to the other.
+    let axis = |lo: u32, len_image: u32, at: u32, len: u32, sub: u8| {
+        let e = u64::from(sub) << reduce;
+        let hi = u64::from(lo) + u64::from(len_image);
+        let first = u64::from(lo).div_ceil(e) + u64::from(at);
+        let last = (first + u64::from(len)).min(hi.div_ceil(e));
+        (first * e, (last * e).min(hi))
+    };
+    let (x0, x1) = axis(info.x_offset, info.width, x, width, dx);
+    let (y0, y1) = axis(info.y_offset, info.height, y, height, dy);
+    comps.iter().all(|c| {
+        let (ex, ey) = (u64::from(c.dx) << reduce, u64::from(c.dy) << reduce);
+        x1.div_ceil(ex) > x0.div_ceil(ex) && y1.div_ceil(ey) > y0.div_ceil(ey)
+    })
+}
+
 /// Samples `x..x + w` by `y..y + h` of a plane, its origin at (0, 0).
 fn crop_plane(plane: &Plane, (x, y, w, h): (u32, u32, u32, u32)) -> Vec<i64> {
     let mut out = Vec::new();
@@ -750,8 +779,13 @@ fn regions_decode_as_whole_images_cropped() {
                 let at = format!("{name} reduce {reduce} region {region:?}");
                 let part = match decoder.decode_planes(&cs, &data, &req) {
                     Ok(p) => p,
-                    // A subsampled component may hold no sample of it.
-                    Err(pnj2k::Error::InvalidRequest(_)) => continue,
+                    // A subsampled component may hold no sample of it,
+                    // which alone makes a region within the image invalid.
+                    Err(pnj2k::Error::InvalidRequest(_))
+                        if !region_holds_every_component(&cs, reduce, region) =>
+                    {
+                        continue;
+                    }
                     Err(e) => {
                         failures.push(format!("{at}: {e}"));
                         continue;

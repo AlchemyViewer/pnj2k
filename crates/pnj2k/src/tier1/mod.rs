@@ -179,18 +179,6 @@ fn segments(contributions: &[Contribution]) -> impl Iterator<Item = &[Contributi
     })
 }
 
-/// The bytes a decoder's buffers take for a block of `width` by `height`
-/// samples: the generic decoder's flags and magnitudes and, for a block the
-/// specialised decoder takes, its magnitudes and context words.
-pub(crate) fn buffer_bytes(width: u32, height: u32) -> u64 {
-    let (w, h) = (u64::from(width), u64::from(height));
-    let mut bytes = (w + 2) * (h + 2) * 4 + w * h * 8;
-    if width <= fast::MAX_SIDE && height <= fast::MAX_SIDE {
-        bytes += w * h * 4 + fast::words(width as usize, height as usize) as u64 * 4;
-    }
-    bytes
-}
-
 /// Whether a block of `width` by `height` samples, of style `style` and
 /// `planes` bit-planes, goes to the specialised decoder: one with no style
 /// flags but predictable termination, which needs nothing of a decoder,
@@ -246,6 +234,26 @@ impl Room {
         // Each segment's bytes and the 0xFF 0xFF after them.
         self.bytes = self.bytes.max(bytes + 2 * segments);
         self.segments = self.segments.max(segments);
+    }
+
+    /// Takes in a block of `width` by `height` samples whose style and
+    /// codewords are not known, which may go to either decoder: room in the
+    /// generic one's buffers and, where its sides allow, the specialised
+    /// one's.
+    pub(crate) fn add_shape(&mut self, width: u32, height: u32) {
+        self.add(width, height, 0, 0, false);
+        if width <= fast::MAX_SIDE && height <= fast::MAX_SIDE {
+            self.add(width, height, 0, 0, true);
+        }
+    }
+
+    /// The bytes a decoder's buffers take for every block it was given,
+    /// each buffer at the most any block needs of it, as
+    /// [`Decoder::buffers_held`] counts them: the generic decoder keeps its
+    /// flags and magnitudes, and the specialised one its own, whichever
+    /// block needed each.
+    pub(crate) fn buffer_bytes(&self) -> u64 {
+        (self.flags * 4 + self.mags * 8 + (self.fast_mags + self.fast_words) * 4) as u64
     }
 
     /// The bytes a decoder's copy of a block's codewords takes, for any of
@@ -376,10 +384,14 @@ impl Decoder {
         }
     }
 
-    /// The bytes [`buffer_bytes`] counts, as the decoder holds them.
-    #[cfg(test)]
+    /// The bytes [`Room::buffer_bytes`] counts, as the decoder holds them.
     pub(crate) fn buffers_held(&self) -> u64 {
         (self.flags.capacity() * 4 + self.mags.capacity() * 8) as u64 + self.fast.buffers_held()
+    }
+
+    /// All reserved storage, including copies of codewords and their segments.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.buffers_held() + crate::limits::held(&self.buf) + crate::limits::held(&self.segments)
     }
 
     /// Makes room for every block `room` was given, so that decoding one

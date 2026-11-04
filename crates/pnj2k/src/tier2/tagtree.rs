@@ -59,6 +59,22 @@ impl TagTrees {
             + size(self.nodes.capacity(), size_of::<Node>())
     }
 
+    /// Extra storage for these total counts beyond the retained capacities.
+    pub(crate) fn growth(&self, trees: u64, levels: u64, nodes: u64) -> u64 {
+        Self::bytes_for(
+            trees.saturating_sub(self.trees.capacity() as u64),
+            levels.saturating_sub(self.levels.capacity() as u64),
+            nodes.saturating_sub(self.nodes.capacity() as u64),
+        )
+    }
+
+    /// Releases unused capacity while preserving every tree's state.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.trees.shrink_to_fit();
+        self.levels.shrink_to_fit();
+        self.nodes.shrink_to_fit();
+    }
+
     /// Makes room for `trees` more trees of `levels` levels and `nodes`
     /// nodes in all.
     pub(crate) fn reserve(&mut self, trees: usize, levels: usize, nodes: usize) {

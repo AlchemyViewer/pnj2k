@@ -243,10 +243,17 @@ pub struct Report {
 #[derive(Debug)]
 pub struct Encoder {
     params: EncodeParams,
+    prepared: prepare::Prepared,
+    working: Working,
+}
+
+/// Reusable coding buffers, borrowed separately from the parameters and
+/// the prepared image throughout an encode.
+#[derive(Debug)]
+struct Working {
     level: Level,
     forward: Forward,
     coder: Coder,
-    prepared: prepare::Prepared,
     /// The planes of the tile being coded.
     planes: Planes,
     coded: Coded,
@@ -276,22 +283,24 @@ impl Encoder {
     pub fn new(params: EncodeParams) -> Self {
         Self {
             params,
-            level: Level::new(),
-            forward: Forward::default(),
-            coder: Coder::default(),
             prepared: prepare::Prepared::default(),
-            planes: Planes::default(),
-            coded: Coded::default(),
-            walk: Walk::default(),
-            passes: Vec::new(),
-            lens: Vec::new(),
-            quantised: Vec::new(),
-            wide: Vec::new(),
-            roi_masks: Vec::new(),
-            alloc: alloc::Allocator::default(),
-            forecast: Vec::new(),
-            spare: Vec::new(),
-            report: Report::default(),
+            working: Working {
+                level: Level::new(),
+                forward: Forward::default(),
+                coder: Coder::default(),
+                planes: Planes::default(),
+                coded: Coded::default(),
+                walk: Walk::default(),
+                passes: Vec::new(),
+                lens: Vec::new(),
+                quantised: Vec::new(),
+                wide: Vec::new(),
+                roi_masks: Vec::new(),
+                alloc: alloc::Allocator::default(),
+                forecast: Vec::new(),
+                spare: Vec::new(),
+                report: Report::default(),
+            },
         }
     }
 
@@ -315,7 +324,9 @@ impl Encoder {
     ///   more than 16 channels;
     /// - a buffer too short for the image's rows, or a stride whose rows no
     ///   buffer can hold;
-    /// - a size to resize to of no samples or more than 32,768 per side;
+    /// - a size to resize to of no samples, of more than 32,768 per side,
+    ///   or of more pixels than 64 times the image's and 2048 by 2048
+    ///   together, or whose working buffer the address space cannot hold;
     /// - coded data longer than one tile-part can hold, 4 GiB.
     ///
     /// [`Error::InvalidParameter`] for parameters outside their own range
@@ -336,37 +347,36 @@ impl Encoder {
     ///
     /// As [`encode`](Self::encode), leaving `out` empty.
     pub fn encode_into(&mut self, image: &ImageRef<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
-        let result = check(image)
-            .and_then(|()| self.params.check())
-            .and_then(|()| {
-                let params = self.params.clone();
-                let mut prepared = std::mem::take(&mut self.prepared);
-                let result = prepared.run(image, &params).and_then(|()| {
-                    let shape = Shape {
-                        x0: 0,
-                        y0: 0,
-                        x1: prepared.width,
-                        y1: prepared.height,
-                        comps: vec![
-                            Component {
-                                precision: 8,
-                                signed: false,
-                                dx: 1,
-                                dy: 1,
-                            };
-                            usize::from(prepared.channels)
-                        ],
-                    };
-                    let raw = u64::from(prepared.raw_width)
-                        * u64::from(prepared.raw_height)
-                        * u64::from(prepared.raw_channels);
-                    let dropped = prepared.channels < prepared.raw_channels;
-                    let src = Source::Interleaved(&prepared);
-                    self.encode_source(src, &shape, raw, dropped, &params, out)
-                });
-                self.prepared = prepared;
-                result
-            });
+        let Self {
+            params,
+            prepared,
+            working,
+        } = self;
+        let result = check(image).and_then(|()| params.check()).and_then(|()| {
+            prepared.run(image, params).and_then(|()| {
+                let shape = Shape {
+                    x0: 0,
+                    y0: 0,
+                    x1: prepared.width,
+                    y1: prepared.height,
+                    comps: vec![
+                        Component {
+                            precision: 8,
+                            signed: false,
+                            dx: 1,
+                            dy: 1,
+                        };
+                        usize::from(prepared.channels)
+                    ],
+                };
+                let raw = u64::from(prepared.raw_width)
+                    * u64::from(prepared.raw_height)
+                    * u64::from(prepared.raw_channels);
+                let dropped = prepared.channels < prepared.raw_channels;
+                let src = Source::Interleaved(prepared);
+                working.encode_source(src, &shape, raw, dropped, params, out)
+            })
+        });
         if result.is_err() {
             out.clear();
         }
@@ -397,10 +407,18 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidRequest`] for a buffer too short for its component,
-    /// a stride whose rows no buffer can hold, or a sample outside its
-    /// component's precision; otherwise as [`encode`](Self::encode). An
-    /// encode of a planar image cannot resize it, fill under its alpha or
+    /// [`Error::InvalidRequest`] for an image of no samples, a buffer too
+    /// short for its component, a stride shorter than a row or whose rows
+    /// no buffer can hold, a sample outside its component's precision, or
+    /// coded data longer than one tile-part can hold, 4 GiB.
+    /// [`Error::InvalidParameter`] for no or more than 16,384 components,
+    /// invalid component precision, subsampling or dimensions, an image's
+    /// far corner at or past 2^32 - 1, or encoding parameters outside their
+    /// range or Part 1's limits or that do not fit the image.
+    /// Planar images do not have the interleaved input's limits of 16
+    /// channels and 32,768 samples per side.
+    ///
+    /// An encode of a planar image cannot resize it, fill under its alpha or
     /// drop an opaque alpha: [`EncodeParams::resize`] and
     /// [`EncodeParams::fill_transparent`] are refused with
     /// [`Error::InvalidParameter`], and
@@ -423,43 +441,44 @@ impl Encoder {
         image: &Components<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let result = image
-            .check()
-            .and_then(|()| self.params.check())
-            .and_then(|()| {
-                if self.params.size.is_some() || self.params.fill_transparent {
-                    return Err(Error::InvalidParameter(
-                        "a resize or a fill under alpha of a planar image: interleaved 8-bit images \
+        let Self {
+            params, working, ..
+        } = self;
+        let result = image.check().and_then(|()| params.check()).and_then(|()| {
+            if params.size.is_some() || params.fill_transparent {
+                return Err(Error::InvalidParameter(
+                    "a resize or a fill under alpha of a planar image: interleaved 8-bit images \
                          only"
-                            .to_owned(),
-                    ));
-                }
-                let params = self.params.clone();
-                let (x1, y1) = image.far()?;
-                let shape = Shape {
-                    x0: image.x0,
-                    y0: image.y0,
-                    x1,
-                    y1,
-                    comps: image
-                        .comps
-                        .iter()
-                        .map(|c| Component {
-                            precision: c.precision,
-                            signed: c.signed,
-                            dx: c.dx,
-                            dy: c.dy,
-                        })
-                        .collect(),
-                };
-                let raw = image
+                        .to_owned(),
+                ));
+            }
+            let (x1, y1) = image.far()?;
+            let shape = Shape {
+                x0: image.x0,
+                y0: image.y0,
+                x1,
+                y1,
+                comps: image
                     .comps
                     .iter()
-                    .map(|c| u64::from(c.width) * u64::from(c.height) * u64::from(c.precision.div_ceil(8)))
-                    .sum();
-                let src = Source::Planar(image, params.flip_rows);
-                self.encode_source(src, &shape, raw, false, &params, out)
-            });
+                    .map(|c| Component {
+                        precision: c.precision,
+                        signed: c.signed,
+                        dx: c.dx,
+                        dy: c.dy,
+                    })
+                    .collect(),
+            };
+            let raw = image
+                .comps
+                .iter()
+                .map(|c| {
+                    u64::from(c.width) * u64::from(c.height) * u64::from(c.precision.div_ceil(8))
+                })
+                .sum();
+            let src = Source::Planar(image, params.flip_rows);
+            working.encode_source(src, &shape, raw, false, params, out)
+        });
         if result.is_err() {
             out.clear();
         }
@@ -471,9 +490,11 @@ impl Encoder {
     #[cfg(feature = "unstable-measure")]
     #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
     pub fn report(&self) -> &Report {
-        &self.report
+        &self.working.report
     }
+}
 
+impl Working {
     /// Encodes `src`, of `shape` and `raw` bytes as handed in, an opaque
     /// alpha channel of it dropped where `dropped`.
     fn encode_source(
@@ -513,7 +534,9 @@ impl Encoder {
     /// apart by an estimate of the bits each leaves the first three
     /// components as the wavelet transforms them, before either is coded;
     /// where the estimates lie within [`RCT_MARGIN`] of each other, and for
-    /// a smaller image, both are coded and the smaller kept.
+    /// a smaller image, both are coded and the smaller kept. Where the RCT
+    /// leaves coefficients past the bit-planes a codestream describes, the
+    /// image is coded with it off.
     fn encode_normal_map(
         &mut self,
         src: Source<'_>,
@@ -526,19 +549,32 @@ impl Encoder {
         let off = Plan::new(params, shape, Some(false))?;
         let one_tile = on.siz.tiles() == 1;
         let area = u64::from(shape.x1 - shape.x0) * u64::from(shape.y1 - shape.y0);
-        if area > RCT_BOTH_SAMPLES {
+        let mut both = true;
+        let coded_on = if area > RCT_BOTH_SAMPLES {
             let bits_off = self.estimate(src, &off)?;
             let bits_on = self.estimate(src, &on)?;
             if bits_on.abs_diff(bits_off) as f64 > RCT_MARGIN * bits_on.min(bits_off) as f64 {
-                // One tile's planes still hold the last estimate's.
                 if bits_on > bits_off {
                     return self.code(src, raw, params, &off, false, out);
                 }
-                return self.code(src, raw, params, &on, one_tile, out);
+                both = false;
             }
-            self.code(src, raw, params, &on, one_tile, out)?;
+            // One tile's planes still hold the last estimate's.
+            self.code(src, raw, params, &on, one_tile, out)
         } else {
-            self.code(src, raw, params, &on, false, out)?;
+            self.code(src, raw, params, &on, false, out)
+        };
+        match coded_on {
+            Ok(()) if !both => return Ok(()),
+            Ok(()) => {}
+            // Coefficients the transform leaves too many bit-planes for the
+            // guard bits a codestream carries, which those of the
+            // components themselves may not need: the image codes as it
+            // is, as with the transform turned off.
+            Err(Error::InvalidParameter(_)) => {
+                return self.code(src, raw, params, &off, false, out);
+            }
+            Err(e) => return Err(e),
         }
         let first = std::mem::take(&mut self.report);
         let mut spare = std::mem::take(&mut self.spare);
@@ -1261,7 +1297,7 @@ impl Encoder {
     }
 }
 
-impl Encoder {
+impl Working {
     /// Each component's region of interest shift (T.800 H.2.2): one more
     /// than the most bit-planes any of its coefficients outside the region
     /// has, over every tile, so that the region's shifted above them are
@@ -1630,7 +1666,8 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
 ///
 /// [`Error::InvalidRequest`] for an image `Encoder::encode` refuses, or a
 /// size of no samples, of more than 32,768 per side, or of more pixels
-/// than 64 times the image's and 2048 by 2048 together.
+/// than 64 times the image's and 2048 by 2048 together, or a working
+/// buffer larger than the address space can hold.
 pub fn resize(
     image: &ImageRef<'_>,
     width: u32,
@@ -1638,7 +1675,7 @@ pub fn resize(
     content: Content,
 ) -> Result<Vec<u8>, Error> {
     check(image)?;
-    check_resize((image.width, image.height), (width, height))?;
+    check_resize((image.width, image.height), (width, height), image.channels)?;
     let (w, h) = (image.width as usize, image.height as usize);
     let n = usize::from(image.channels);
     let mut packed = Vec::with_capacity(w * h * n);
@@ -1667,7 +1704,7 @@ const RESIZE_BASE: u64 = 1 << 22;
 
 /// Refuses a resize of an image of `from` pixels to `to`: a side of none or
 /// more than 32,768, or more pixels than the image allows.
-pub(crate) fn check_resize(from: (u32, u32), to: (u32, u32)) -> Result<(), Error> {
+pub(crate) fn check_resize(from: (u32, u32), to: (u32, u32), channels: u8) -> Result<(), Error> {
     let (tw, th) = to;
     if tw == 0 || th == 0 || tw > MAX_SIDE || th > MAX_SIDE {
         return Err(Error::InvalidRequest("a size to resize to out of range"));
@@ -1679,6 +1716,14 @@ pub(crate) fn check_resize(from: (u32, u32), to: (u32, u32)) -> Result<(), Error
     if u64::from(tw) * u64::from(th) > most {
         return Err(Error::InvalidRequest(
             "a size to resize to of more pixels than the image allows",
+        ));
+    }
+    let source_bytes = pixels * u64::from(channels) * size_of::<f32>() as u64;
+    let output_bytes =
+        u64::from(tw) * u64::from(th) * u64::from(channels) * size_of::<f32>() as u64;
+    if source_bytes.max(output_bytes) > isize::MAX as u64 {
+        return Err(Error::InvalidRequest(
+            "a resize working buffer past the address space",
         ));
     }
     Ok(())

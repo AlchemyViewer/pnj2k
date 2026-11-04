@@ -21,7 +21,7 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, Weak};
 
 use crate::codestream::{Codestream, Rect, Siz};
 use crate::colour::Conversion;
@@ -304,11 +304,12 @@ impl<'a> DecodeRequest<'a> {
 }
 
 /// Decodes codestreams. One serves any number of decodes, one at a time,
-/// and keeps the working memory each needed, never releasing it, so that a
-/// decode needs memory only beyond what an earlier one left. Decoding a
-/// codestream into a caller's buffer again with the same request allocates
-/// nothing where the lines go straight into its pixels (see
-/// [`decode_into`](Self::decode_into)), no tile is decoded whole and
+/// and reuses the working memory each needed. Retained buffers are released
+/// when keeping them would exceed a subsequent decode's limits. Consecutive
+/// successful decodes of the same parsed codestream and its parsed data
+/// into a caller's buffer with the same request allocate nothing where the
+/// lines go straight into its pixels (see [`decode_into`](Self::decode_into)),
+/// no tile is decoded whole and
 /// nothing is warned of; a decode that warns allocates its list of
 /// warnings.
 ///
@@ -351,6 +352,48 @@ pub struct Decoder {
     /// Code-blocks decoded ahead of the transform, where a decode spreads
     /// over threads.
     ahead: Ahead,
+    cache: Option<CachedDecode>,
+}
+
+/// Sizing inputs for a decode that can reuse the previous memory budget.
+#[derive(PartialEq, Eq)]
+struct CachedRequest {
+    reduce: u8,
+    components: Option<Range<u16>>,
+    format: Option<PixelFormat>,
+    layers: Option<u16>,
+    float_planes: bool,
+    fixed_point: bool,
+    region: Option<(u32, u32, u32, u32)>,
+    threads: usize,
+    srgb: bool,
+    upsample: bool,
+    pixels: bool,
+}
+
+impl CachedRequest {
+    fn new(req: &DecodeRequest<'_>, pixels: bool) -> Self {
+        Self {
+            reduce: req.reduce,
+            components: req.components.clone(),
+            format: req.format,
+            layers: req.layers,
+            float_planes: req.float_planes,
+            fixed_point: req.fixed_point,
+            region: req.region,
+            threads: req.threads(),
+            srgb: req.srgb,
+            upsample: req.upsample,
+            pixels,
+        }
+    }
+}
+
+struct CachedDecode {
+    stream: Option<Weak<()>>,
+    request: CachedRequest,
+    /// Older buffers charged beside this request's working-memory estimate.
+    extra: u64,
 }
 
 impl Default for Decoder {
@@ -376,6 +419,7 @@ impl Default for Decoder {
             bytes: Vec::new(),
             counted: 0,
             ahead: Ahead::default(),
+            cache: None,
         }
     }
 }
@@ -576,6 +620,126 @@ impl Decoder {
         Self::default()
     }
 
+    /// Storage kept from earlier decodes, including inactive sample types,
+    /// beside the tile layout, which
+    /// [`max_layout_bytes`](crate::Limits::max_layout_bytes) bounds instead.
+    fn held_bytes(&self) -> u64 {
+        use limits::held;
+        fn lines<T>(v: &Vec<Vec<T>>) -> u64 {
+            held(v) + v.iter().map(held).sum::<u64>()
+        }
+        self.t1.held_bytes()
+            + self.t2.held_bytes()
+            + held(&self.keep)
+            + held(&self.styles)
+            + held(&self.needed)
+            + held(&self.paths)
+            + held(&self.windows)
+            + held(&self.gather)
+            + held(&self.chains16)
+            + held(&self.chains32)
+            + held(&self.chains_f)
+            + self.chains16.iter().map(Chain::held_bytes).sum::<u64>()
+            + self.chains32.iter().map(Chain::held_bytes).sum::<u64>()
+            + self.chains_f.iter().map(Chain::held_bytes).sum::<u64>()
+            + lines(&self.lines16)
+            + lines(&self.lines32)
+            + lines(&self.lines_f)
+            + lines(&self.bytes)
+            + self.ahead.held_bytes()
+    }
+
+    fn release_cache(&mut self) {
+        #[cfg(test)]
+        let hook = self.ahead.worker_block_done.take();
+        #[cfg(test)]
+        let started = self.ahead.transform_started.take();
+        *self = Self::default();
+        #[cfg(test)]
+        {
+            self.ahead.worker_block_done = hook;
+            self.ahead.transform_started = started;
+        }
+    }
+
+    /// Deep samples and parallel codeword copies finish their accounting
+    /// after the header-only budget. Retry once without
+    /// old buffers when their retained capacities make a later check fail,
+    /// but not where the value is past the limit even without them.
+    fn retry_without_cache<T>(&mut self, result: &Result<T, Error>) -> bool {
+        let (Err(Error::LimitExceeded { what, value, limit }), Some(cache)) = (result, &self.cache)
+        else {
+            return false;
+        };
+        if *what != "decoded bytes"
+            || cache.extra == 0
+            || value.saturating_sub(cache.extra) > *limit
+        {
+            return false;
+        }
+        self.release_cache();
+        true
+    }
+
+    /// Runs a decode, again without old buffers where
+    /// [`retry_without_cache`](Self::retry_without_cache) says, and
+    /// forgets the budget of one that fails.
+    fn cached<T>(
+        &mut self,
+        mut run: impl FnMut(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut result = run(self);
+        if self.retry_without_cache(&result) {
+            result = run(self);
+        }
+        if result.is_err() {
+            self.cache = None;
+        }
+        result
+    }
+
+    /// A changed request may need every old buffer beside its new ones.
+    /// Charge that storage conservatively, evicting it before allocating
+    /// when the combined budget would exceed the current limits. An
+    /// identical decode keeps its previous charge and needs no new cache.
+    fn budget(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        req: &DecodeRequest<'_>,
+        pixels: bool,
+        fresh: u64,
+    ) -> Result<u64, Error> {
+        let stream = cs.cache_identity(data.len());
+        let request = CachedRequest::new(req, pixels);
+        let mut extra = match (&self.cache, &stream) {
+            (Some(old), Some(stream))
+                if old.stream.as_ref().is_some_and(|s| s.ptr_eq(stream))
+                    && old.request == request =>
+            {
+                old.extra
+            }
+            _ => self.held_bytes(),
+        };
+        if fresh.saturating_add(extra) > cs.limits.max_decoded_bytes {
+            self.release_cache();
+            extra = 0;
+        }
+        // A layout past this codestream's limit goes alone: laying a tile
+        // out trims what it keeps to the limit, and the rest stays warm.
+        if self.tile.layout_bytes() > cs.limits.max_layout_bytes {
+            self.tile = Tile::default();
+        }
+        let counted = fresh.saturating_add(extra);
+        limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
+        self.cache = Some(CachedDecode {
+            stream,
+            request,
+            extra,
+        });
+        Ok(counted)
+    }
+
     /// Decodes into an image of interleaved pixels.
     ///
     /// For a JP2 file whose header has a palette or channel definitions,
@@ -609,11 +773,20 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
     ) -> Result<Image, Error> {
+        self.cached(|d| d.decode_image(cs, data, req))
+    }
+
+    fn decode_image(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        req: &DecodeRequest<'_>,
+    ) -> Result<Image, Error> {
         let shape = shape(cs, req)?;
         let len = shape.samples()?;
         if shape.fused {
             let counted = shape.bytes().saturating_add(line_bytes(cs, req));
-            limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
+            let counted = self.budget(cs, data, req, true, counted)?;
             let mut pixels = output::filled(len, 0)?;
             let stride = shape.width as usize * shape.format.channels();
             let run = self.run_pixels(cs, data, req, &mut pixels, stride, shape.height, counted)?;
@@ -668,7 +841,8 @@ impl Decoder {
     /// Where the format is 8-bit and the pixels are the components, each of
     /// 8 bits, unsigned and not subsampled, with no JP2 palette or channel
     /// definitions to apply, the lines go straight into the buffer; decoding
-    /// again with the same request then allocates nothing unless a tile is
+    /// the same parsed codestream and its parsed data again with the same
+    /// request then allocates nothing unless a tile is
     /// decoded whole or the decode warns. Other decodes make planes first,
     /// and allocate them on every decode.
     ///
@@ -685,6 +859,16 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         mut out: ImageMut<'_>,
     ) -> Result<Decoded, Error> {
+        self.cached(|d| d.decode_buffer(cs, data, req, &mut out))
+    }
+
+    fn decode_buffer(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        req: &DecodeRequest<'_>,
+        out: &mut ImageMut<'_>,
+    ) -> Result<Decoded, Error> {
         let shape = shape(cs, req)?;
         if (shape.width, shape.height) != (out.width, out.height) {
             return Err(Error::InvalidRequest(
@@ -695,7 +879,7 @@ impl Decoder {
         // The caller's buffer counts as the output decode would allocate.
         if shape.fused {
             let counted = shape.bytes().saturating_add(line_bytes(cs, req));
-            limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
+            let counted = self.budget(cs, data, req, true, counted)?;
             let SamplesMut::U8(buf) = &mut out.samples else {
                 unreachable!("an 8-bit format's buffer was checked to hold bytes");
             };
@@ -719,7 +903,7 @@ impl Decoder {
                 "the planes differ from the shape the headers give",
             ));
         }
-        output::interleave(&run.planes, format, req.flip_rows, &mut out)?;
+        output::interleave(&run.planes, format, req.flip_rows, out)?;
         Ok(Decoded {
             format,
             reach: run.reach,
@@ -753,7 +937,7 @@ impl Decoder {
                 "decode_planes gives components, which no colour conversion applies to",
             ));
         }
-        self.run_planes(cs, data, req, 0)
+        self.cached(|d| d.run_planes(cs, data, req, 0))
     }
 
     fn start(
@@ -852,7 +1036,7 @@ impl Decoder {
             .saturating_add(chain_bytes(cs, req))
             .saturating_add(tier1_bytes(cs, req).saturating_mul(req.threads() as u64))
             .saturating_add(state_bytes(cs));
-        limits::check("decoded bytes", bytes, cs.limits.max_decoded_bytes)?;
+        let bytes = self.budget(cs, data, req, false, bytes)?;
         self.counted = bytes;
         let mut planes: Vec<Plane> = planes
             .into_iter()
@@ -961,15 +1145,8 @@ impl Decoder {
             w.push(Warning::ColourTransformSkipped { tile: t })?;
         }
         clear_for(&mut self.needed, n)?;
-        // A component that samples none of the tile gives none of its
-        // samples, so it is decoded only where the colour transform joins
-        // it to others.
-        let samples_none = |c: usize| {
-            let comp = cs.siz.components[c];
-            component_rect(rect, comp.dx.into(), comp.dy.into()).is_empty()
-        };
         self.needed
-            .extend((0..n).map(|c| (joins && c < 3) || wanted(c) && !samples_none(c)));
+            .extend((0..n).map(|c| needs(&cs.siz, rect, joins, wanted(c), c)));
         // The packets an extended codestream kept, or this decode's own.
         let kept = cs
             .packets_for(data)
@@ -1084,34 +1261,30 @@ impl Decoder {
             self.paths.push(path);
             self.windows.push(window);
         }
-        let mct = joins && self.needed[..3].iter().all(|&b| b);
-        let mut mct_ok = false;
-        if mct {
-            // The components' wavelets, not their paths: the deep path
-            // runs both.
-            let same_wavelet =
-                (1..3).all(|c| p.comps[c].style.reversible == p.comps[0].style.reversible);
-            let top = |c: usize| {
-                let tc = &tile.comps[c];
-                tile.comp_resolutions(c)[usize::from(tc.levels - req.reduce)].rect
-            };
-            // The same samples: as many, at the same places on each
-            // component's grid, so that one rectangle lays out all three.
-            let same_samples =
-                (1..3).all(|c| top(c) == top(0) && self.windows[c] == self.windows[0]);
-            if same_wavelet && same_samples {
+        let mct_ok = match transform_in(
+            &cs.siz,
+            p,
+            cs.siz.tile_rect(t),
+            req.reduce,
+            area,
+            joins,
+            &self.needed,
+        ) {
+            Transform::Applies => {
                 // Of one bit depth too, which the transform needs not.
                 let depth = |c: usize| cs.siz.components[c].precision;
                 if (1..3).any(|c| depth(c) != depth(0)) {
                     w.push(Warning::ColourTransformDepth { tile: t })?;
                 }
-                mct_ok = true;
-                let widest = self.paths[..3].iter().copied().max().unwrap_or(Path::Deep);
-                self.paths[..3].fill(widest);
-            } else {
-                w.push(Warning::ColourTransformSkipped { tile: t })?;
+                widen_paths(&mut self.paths);
+                true
             }
-        }
+            Transform::Skipped => {
+                w.push(Warning::ColourTransformSkipped { tile: t })?;
+                false
+            }
+            Transform::Absent => false,
+        };
         let deep = (0..n).any(|c| self.needed[c] && self.paths[c] == Path::Deep);
         if deep {
             return self.deep_tile(cs, data, t, p, req, comps, mct_ok, tile, target, w);
@@ -1135,19 +1308,21 @@ impl Decoder {
         w: &mut Warnings,
     ) -> Result<(), Error> {
         let n = p.comps.len();
-        fn grow<T>(v: &mut Vec<T>, k: usize, f: impl FnMut() -> T) {
+        fn grow<T>(v: &mut Vec<T>, k: usize, f: impl FnMut() -> T) -> Result<(), Error> {
             if v.len() < k {
-                v.reserve_exact(k - v.len());
+                v.try_reserve_exact(k - v.len())
+                    .map_err(|_| Error::OutOfMemory)?;
                 v.resize_with(k, f);
             }
+            Ok(())
         }
-        grow(&mut self.chains16, n, Chain::default);
-        grow(&mut self.chains32, n, Chain::default);
-        grow(&mut self.chains_f, n, Chain::default);
-        grow(&mut self.lines16, n, Vec::new);
-        grow(&mut self.lines32, n, Vec::new);
-        grow(&mut self.lines_f, n, Vec::new);
-        grow(&mut self.bytes, MAX_CHANNELS, Vec::new);
+        grow(&mut self.chains16, n, Chain::default)?;
+        grow(&mut self.chains32, n, Chain::default)?;
+        grow(&mut self.chains_f, n, Chain::default)?;
+        grow(&mut self.lines16, n, Vec::new)?;
+        grow(&mut self.lines32, n, Vec::new)?;
+        grow(&mut self.lines_f, n, Vec::new)?;
+        grow(&mut self.bytes, MAX_CHANNELS, Vec::new)?;
         for c in 0..n {
             if !self.needed[c] {
                 continue;
@@ -1310,7 +1485,7 @@ impl Decoder {
                     if mct {
                         parts.colour();
                     }
-                    parts.pixels(target, comps, rect, y);
+                    parts.pixels(target, comps, rect, y)?;
                 }
             }
             Target::Planes(_) => {
@@ -1785,6 +1960,74 @@ fn path_of(cp: &CompParams, precision: u8, req: &DecodeRequest<'_>) -> Path {
     }
 }
 
+/// What the colour transform does in a tile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Transform {
+    /// It joins none of the components a decode needs.
+    Absent,
+    /// It joins the first three.
+    Applies,
+    /// It would join them, but they differ in their wavelets or their
+    /// samples.
+    Skipped,
+}
+
+/// What the colour transform of the tile at `rect` on the reference grid,
+/// of parameters `p`, does in a decode discarding `reduce` levels over
+/// `area`, where `joins` says the tile transforms a component the decode
+/// asks for and `needed` which components it decodes. The three must share
+/// their wavelet and their samples: as many, at the same places on each
+/// component's grid, so that one rectangle lays out all three. From the
+/// headers alone, so that the budget of a decode resolves the paths its
+/// tiles take as they do.
+fn transform_in(
+    siz: &Siz,
+    p: &TileParams,
+    rect: Rect,
+    reduce: u8,
+    area: Rect,
+    joins: bool,
+    needed: &[bool],
+) -> Transform {
+    if !(joins && needed.len() >= 3 && needed[..3].iter().all(|&b| b)) {
+        return Transform::Absent;
+    }
+    // The components' wavelets, not their paths: the deep path runs both.
+    let same_wavelet = (1..3).all(|c| p.comps[c].style.reversible == p.comps[0].style.reversible);
+    let top = |c: usize| {
+        let comp = siz.components[c];
+        rect_at_level(
+            component_rect(rect, comp.dx.into(), comp.dy.into()),
+            reduce.into(),
+        )
+    };
+    let window = |c: usize| top(c).intersect(comp_area(siz, c, reduce, area));
+    let same_samples = (1..3).all(|c| top(c) == top(0) && window(c) == window(0));
+    if same_wavelet && same_samples {
+        Transform::Applies
+    } else {
+        Transform::Skipped
+    }
+}
+
+/// Gives the colour transform's three components the widest of their
+/// paths, which the transform runs them all in.
+fn widen_paths(paths: &mut [Path]) {
+    let widest = paths[..3].iter().copied().max().unwrap_or(Path::Deep);
+    paths[..3].fill(widest);
+}
+
+/// Whether a decode needs component `c` of the tile at `rect`, where
+/// `wanted` says it asks for it and `joins` that the tile's colour
+/// transform joins a component it asks for: a component that samples none
+/// of the tile gives none of its samples, so it is decoded only where the
+/// colour transform joins it to others.
+fn needs(siz: &Siz, rect: Rect, joins: bool, wanted: bool, c: usize) -> bool {
+    let comp = siz.components[c];
+    let samples_none = component_rect(rect, comp.dx.into(), comp.dy.into()).is_empty();
+    (joins && c < 3) || wanted && !samples_none
+}
+
 /// The chains and line buffers of a tile being decoded line by line.
 struct Parts<'d> {
     level: Level,
@@ -1798,12 +2041,10 @@ struct Parts<'d> {
     paths: &'d [Path],
 }
 
-fn copy_line<T: Lane>(dst: &mut Vec<T>, src: &[T]) {
-    dst.clear();
-    if dst.capacity() < src.len() {
-        *dst = Vec::with_capacity(src.len());
-    }
+fn copy_line<T: Lane>(dst: &mut Vec<T>, src: &[T]) -> Result<(), Error> {
+    clear_for(dst, src.len())?;
     dst.extend_from_slice(src);
+    Ok(())
 }
 
 impl Parts<'_> {
@@ -1829,15 +2070,15 @@ impl Parts<'_> {
             Path::Rev16 | Path::Irr16 => {
                 let ops = self.ops16(c);
                 let line = self.chains16[c].line(y, ops, ctx)?;
-                copy_line(&mut self.lines16[c], line);
+                copy_line(&mut self.lines16[c], line)?;
             }
             Path::Rev32 => {
                 let line = self.chains32[c].line(y, &pipeline::REV_I32, ctx)?;
-                copy_line(&mut self.lines32[c], line);
+                copy_line(&mut self.lines32[c], line)?;
             }
             Path::Irr32 => {
                 let line = self.chains_f[c].line(y, &pipeline::IRR_F32, ctx)?;
-                copy_line(&mut self.lines_f[c], line);
+                copy_line(&mut self.lines_f[c], line)?;
             }
             Path::Deep => {}
         }
@@ -1872,7 +2113,13 @@ impl Parts<'_> {
     }
 
     /// Writes line `y` of the channels into the pixels.
-    fn pixels(&mut self, target: &mut Target<'_>, comps: &Range<u16>, rect: Rect, y: u32) {
+    fn pixels(
+        &mut self,
+        target: &mut Target<'_>,
+        comps: &Range<u16>,
+        rect: Rect,
+        y: u32,
+    ) -> Result<(), Error> {
         let Target::Pixels {
             out,
             stride,
@@ -1883,7 +2130,7 @@ impl Parts<'_> {
             ..
         } = target
         else {
-            return;
+            return Ok(());
         };
         let channels = comps.len();
         let width = rect.width() as usize;
@@ -1898,7 +2145,7 @@ impl Parts<'_> {
                 *r = &self.lines_f[first + k];
             }
             vector::pack_f32(self.level, dst, &rows[..channels], width);
-            return;
+            return Ok(());
         }
         let mut rows: [&[i16]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
         if all(Path::Irr16) || all(Path::Rev16) {
@@ -1910,16 +2157,13 @@ impl Parts<'_> {
             } else {
                 vector::pack_i16(self.level, dst, &rows[..channels], width);
             }
-            return;
+            return Ok(());
         }
         // Mixed paths: each channel to bytes, then interleaved.
         for k in 0..channels {
             let c = first + k;
             let bytes = &mut self.bytes[k];
-            bytes.clear();
-            if bytes.capacity() < width {
-                *bytes = Vec::with_capacity(width);
-            }
+            clear_for(bytes, width)?;
             match self.paths[c] {
                 Path::Irr16 => bytes.extend(
                     self.lines16[c][..width]
@@ -1948,6 +2192,7 @@ impl Parts<'_> {
                 *v = self.bytes[k][x];
             }
         }
+        Ok(())
     }
 
     /// Writes line `y` of component `c` into plane `index`.
@@ -2228,7 +2473,7 @@ fn has_parts(cs: &Codestream, t: u32) -> bool {
 /// nothing, so that what this takes follows the tile-parts the codestream
 /// has.
 fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
-    let Ok((comps, _)) = requested(cs, req) else {
+    let Ok((comps, area)) = requested(cs, req) else {
         return 0;
     };
     let siz = &cs.siz;
@@ -2255,20 +2500,12 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
         let mut most_levels = [None::<u8>; 3];
         for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
             let p = cs.tile_params(t);
-            let Some(cp) = (c < p.comps.len()).then(|| &p.comps[c]) else {
+            let Some(path) = tile_path(cs, t, p, req, area, &wanted, c) else {
                 continue;
             };
-            let joins = p.mct && n >= 3 && (0..3).any(wanted);
-            if !wanted(c) && !joins {
-                continue;
-            }
-            // A tile-component that samples none of the tile takes no chain
-            // where the colour transform does not join it.
+            let cp = &p.comps[c];
             let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
-            if tc.is_empty() && !(joins && c < 3) {
-                continue;
-            }
-            let lane = match path_of(cp, comp.precision, req) {
+            let lane = match path {
                 Path::Rev16 | Path::Irr16 => 0,
                 Path::Rev32 => 1,
                 Path::Irr32 => 2,
@@ -2330,23 +2567,19 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
         let mut most = (0u64, 0u64);
         for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
             let p = cs.tile_params(t);
-            let joins = p.mct && n >= 3 && (0..3).any(wanted);
             let (mut blocks, mut rows) = (0u64, 0u64);
             let range = usize::from(comps.start)..usize::from(comps.end);
-            for c in range.chain(partners.clone()).filter(|&c| c < p.comps.len()) {
+            for c in range.chain(partners.clone()) {
+                match tile_path(cs, t, p, req, area, &wanted, c) {
+                    None | Some(Path::Deep) => continue,
+                    Some(_) => {}
+                }
                 let cp = &p.comps[c];
                 let comp = siz.components[c];
-                let line_based = !matches!(path_of(cp, comp.precision, req), Path::Deep);
                 let Some(top) = cp.style.levels.checked_sub(req.reduce) else {
                     continue;
                 };
-                if !line_based || !wanted(c) && !joins {
-                    continue;
-                }
                 let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
-                if tc.is_empty() && !(joins && c < 3) {
-                    continue;
-                }
                 for r in 0..=top {
                     for s in subbands(cp.style.levels, r) {
                         let band = band_rect(tc, s.level.into(), s.orient);
@@ -2365,6 +2598,38 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     total
 }
 
+/// The path component `c` of tile `t`, of parameters `p`, takes in a
+/// decode of `req` over `area`, where `wanted` says which components it
+/// asks for, as [`Decoder::tile_body`] resolves it: its own, or the widest
+/// of the three the colour transform joins; `None` where the decode does
+/// not need it.
+#[allow(clippy::too_many_arguments)]
+fn tile_path(
+    cs: &Codestream,
+    t: u32,
+    p: &TileParams,
+    req: &DecodeRequest<'_>,
+    area: Rect,
+    wanted: &dyn Fn(usize) -> bool,
+    c: usize,
+) -> Option<Path> {
+    let siz = &cs.siz;
+    let n = siz.components.len();
+    let rect = siz.tile_rect(t);
+    let joins = p.mct && n >= 3 && (0..3).any(wanted);
+    if c >= p.comps.len() || !needs(siz, rect, joins, wanted(c), c) {
+        return None;
+    }
+    let own = |c: usize| path_of(&p.comps[c], siz.components[c].precision, req);
+    if c < 3 {
+        let needed = [0, 1, 2].map(|c| c < p.comps.len() && needs(siz, rect, joins, wanted(c), c));
+        if transform_in(siz, p, rect, req.reduce, area, joins, &needed) == Transform::Applies {
+            return (0..3).map(own).max();
+        }
+    }
+    Some(own(c))
+}
+
 /// The code-blocks across and down the subband `band` of resolution `r`
 /// of a tile-component of parameters `cp`, each at most its coding style's
 /// size and its precincts'.
@@ -2378,16 +2643,18 @@ fn block_grid(cp: &CompParams, r: u8, band: Rect) -> (u64, u64) {
 }
 
 /// The bytes a decode's code-block decoder holds: its buffers
-/// ([`tier1::buffer_bytes`]) at the largest code-block the coding styles of
-/// the components it may decode allow in any tile with a tile-part, clipped
-/// to the tile-component.
+/// ([`tier1::Room::buffer_bytes`]), each at the most any code-block the
+/// coding styles of the components it may decode allow in a tile with a
+/// tile-part needs of it, clipped to the tile-component. The decoder keeps
+/// each buffer at the most any block has needed of it, so that blocks of
+/// different shapes, square and long and thin, each grow some.
 fn tier1_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     let Ok((comps, _)) = requested(cs, req) else {
         return 0;
     };
     let siz = &cs.siz;
     let n = siz.components.len();
-    let mut most = 0;
+    let mut room = tier1::Room::default();
     for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
         let p = cs.tile_params(t);
         let rect = siz.tile_rect(t);
@@ -2400,10 +2667,10 @@ fn tier1_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
             let style = &p.comps[c].style;
             let w = (1u32 << style.xcb).min(tc.width());
             let h = (1u32 << style.ycb).min(tc.height());
-            most = most.max(tier1::buffer_bytes(w, h));
+            room.add_shape(w, h);
         }
     }
-    most
+    room.buffer_bytes()
 }
 
 /// The format and size of a decode whose lines can go straight into

@@ -91,8 +91,8 @@ proptest::proptest! {
 }
 
 /// A decoder's buffers, grown block by block, hold no more than
-/// [`buffer_bytes`] counts for the largest block, whichever decoder each
-/// block went to.
+/// [`Room::buffer_bytes`] counts for the largest block, whichever decoder
+/// each block went to.
 #[test]
 fn buffers_hold_what_the_largest_block_needs() {
     let contributions = [Contribution {
@@ -116,7 +116,48 @@ fn buffers_hold_what_the_largest_block_needs() {
             d.decode(&[0x12, 0x34, 0x56], &block);
         }
     }
-    let (held, counted) = (d.buffers_held(), buffer_bytes(64, 64));
+    let mut room = Room::default();
+    room.add_shape(64, 64);
+    let (held, counted) = (d.buffers_held(), room.buffer_bytes());
+    assert!(held <= counted, "held {held}, counted {counted}");
+}
+
+/// Blocks of different shapes each grow a buffer of their own: a square
+/// block the specialised decoder's, a long thin one the generic one's
+/// flags, so that the decoder holds more than either block alone counts,
+/// and no more than [`Room`] counts for both.
+#[test]
+fn buffers_hold_what_blocks_of_every_shape_need() {
+    let contributions = [Contribution {
+        start: 0,
+        len: 3,
+        passes: 4,
+        new_segment: true,
+        ..Contribution::default()
+    }];
+    let mut d = Decoder::default();
+    let mut room = Room::default();
+    let mut largest = 0;
+    for (width, height) in [(64, 64), (4, 1024)] {
+        let block = Block {
+            width,
+            height,
+            orient: Orient::Hl,
+            style: 0,
+            planes: 6,
+            contributions: &contributions,
+        };
+        d.decode(&[0x12, 0x34, 0x56], &block);
+        room.add_shape(width, height);
+        let mut alone = Room::default();
+        alone.add_shape(width, height);
+        largest = largest.max(alone.buffer_bytes());
+    }
+    let (held, counted) = (d.buffers_held(), room.buffer_bytes());
+    assert!(
+        held > largest,
+        "held {held}, the largest block alone {largest}"
+    );
     assert!(held <= counted, "held {held}, counted {counted}");
 }
 

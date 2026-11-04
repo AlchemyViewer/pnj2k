@@ -107,7 +107,7 @@ fn layers_land_on_their_targets_across_tiles() {
             .markers(Markers::PLT),
     );
     let bytes = enc.encode(&image).unwrap();
-    let report = enc.report.clone();
+    let report = enc.working.report.clone();
     assert_eq!(*report.ends.last().unwrap() as usize, bytes.len());
     for (&t, &e) in targets.iter().zip(&report.ends) {
         assert!(e <= t, "{e} over {t}");

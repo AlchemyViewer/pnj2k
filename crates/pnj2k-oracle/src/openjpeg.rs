@@ -144,11 +144,14 @@ unsafe extern "C" {
 /// components, quality layers ending at `layer_bytes` (0 for an unbounded
 /// last layer), and fewer levels where a side is too short for OpenJPEG to
 /// take five. `weighted` sets the viewer's component weights 1, 0.3, 0.3
-/// and 1 through its patched OpenJPEG.
+/// and 1 through its patched OpenJPEG for lossy encodes with at least three
+/// components. Weights have no effect on other encodes. An upstream OpenJPEG
+/// installation returns an error when an encode needs the weighting hook.
 ///
 /// # Errors
 ///
-/// OpenJPEG refused the image or the parameters.
+/// OpenJPEG refused the image or the parameters, or weighted lossy colour
+/// was requested from a library without the viewer's weighting hook.
 pub fn encode(
     px: &[u8],
     width: u32,
@@ -180,6 +183,11 @@ pub fn encode(
             &mut len,
         )
     };
+    if status == 2 {
+        return Err(Error::new(
+            "OpenJPEG component weighting requires a viewer-patched library",
+        ));
+    }
     if status != 0 || out.is_null() {
         return Err(Error::new("OpenJPEG could not encode the image"));
     }
@@ -189,6 +197,54 @@ pub fn encode(
     // SAFETY: as above; released once.
     unsafe { pnj2k_oracle_opj_free(out) };
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod encode_tests {
+    use super::*;
+
+    #[test]
+    fn unweighted_lossless_encode_round_trips() {
+        let pixels: Vec<u8> = (0..16 * 16 * 3).map(|i| (i * 37) as u8).collect();
+        let bytes = encode(&pixels, 16, 16, 3, true, &[0], false).unwrap();
+        let planes = decode_planes(&bytes, 0, 0).unwrap();
+        assert_eq!(planes.len(), 3);
+        for (channel, plane) in planes.iter().enumerate() {
+            let expected: Vec<i32> = pixels
+                .iter()
+                .skip(channel)
+                .step_by(3)
+                .map(|&v| i32::from(v))
+                .collect();
+            assert_eq!(plane.samples, expected);
+        }
+    }
+
+    #[test]
+    fn weighted_encode_requires_the_installed_hook() {
+        let pixels = vec![128u8; 16 * 16 * 3];
+        let encoded = encode(&pixels, 16, 16, 3, false, &[200], true);
+        if cfg!(openjpeg_component_weights) {
+            let bytes = encoded.unwrap();
+            assert_eq!(decode_planes(&bytes, 0, 0).unwrap().len(), 3);
+        } else {
+            assert_eq!(
+                encoded.unwrap_err().0,
+                "OpenJPEG component weighting requires a viewer-patched library"
+            );
+        }
+    }
+
+    #[test]
+    fn weights_remain_a_noop_for_reversible_or_fewer_than_three_components() {
+        for (reversible, components) in [(true, 3u8), (false, 1), (false, 2)] {
+            let pixels = vec![128u8; 16 * 16 * usize::from(components)];
+            let encode_with = |weighted| {
+                encode(&pixels, 16, 16, components, reversible, &[200], weighted).unwrap()
+            };
+            assert_eq!(encode_with(true), encode_with(false));
+        }
+    }
 }
 
 /// A component as OpenJPEG decodes it.

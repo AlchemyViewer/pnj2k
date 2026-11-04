@@ -42,7 +42,7 @@ fn every_code_block_style_is_signalled_and_decodes() {
         ]);
         let mut enc = Encoder::new(lossy);
         let bytes = enc.encode(&image).unwrap();
-        let ends = enc.report.ends.clone();
+        let ends = enc.working.report.ends.clone();
         assert!(
             ends.iter().zip([1500, 5000, 15_000]).all(|(&e, t)| e <= t),
             "{style:?}: {ends:?}"

@@ -7,10 +7,12 @@
 //! linked with `lib/` as its run-time search path.
 
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=PNJ2K_OPENJPEG_DIR");
+    println!("cargo:rustc-check-cfg=cfg(openjpeg_component_weights)");
     if env::var_os("CARGO_FEATURE_OPENJPEG").is_none() {
         return;
     }
@@ -23,13 +25,17 @@ fn main() {
     };
     let root = PathBuf::from(dir);
     let lib = root.join("lib");
+    let include = root.join("include").join("openjpeg-2.5");
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let shared = !msvc && !lib.join("libopenjp2.a").exists();
     // The shim that drives OpenJPEG's encoder as a viewer's upload does.
     println!("cargo:rerun-if-changed=csrc/opj_encode.c");
+    println!(
+        "cargo:rerun-if-changed={}",
+        include.join("openjpeg.h").display()
+    );
     let mut shim = cc::Build::new();
-    shim.file("csrc/opj_encode.c")
-        .include(root.join("include").join("openjpeg-2.5"))
+    shim.include(include)
         // As OpenJPEG is built, so that its heap calls go where OpenJPEG's do.
         .static_crt(true)
         .warnings(true);
@@ -38,6 +44,28 @@ fn main() {
         // visibility, which a shared library cannot resolve.
         shim.define("OPJ_STATIC", None);
     }
+    // The component-weighting function belongs to the viewer's patch,
+    // not upstream OpenJPEG. Check its declaration with the target compiler.
+    let probe = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"))
+        .join("component_weights.c");
+    fs::write(
+        &probe,
+        "#include \"openjpeg.h\"\nvoid probe(void) { (void)&opj_set_component_weights; }\n",
+    )
+    .expect("write OpenJPEG capability probe");
+    let component_weights = shim
+        .clone()
+        .file(probe)
+        .cargo_metadata(false)
+        .cargo_warnings(false)
+        .warnings(false)
+        .try_compile_intermediates()
+        .is_ok();
+    if component_weights {
+        shim.define("PNJ2K_OPJ_COMPONENT_WEIGHTS", None);
+        println!("cargo:rustc-cfg=openjpeg_component_weights");
+    }
+    shim.file("csrc/opj_encode.c");
     shim.compile("pnj2k_oracle_opj");
     println!("cargo:rustc-link-search=native={}", lib.display());
     if shared {

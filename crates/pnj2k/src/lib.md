@@ -82,10 +82,13 @@ greyscale, with subsampled components upsampled first, as ITU-T T.803
 Annex G tests a JP2 reader. [`DecodeRequest::upsample`] upsamples alone.
 [`Jp2Header`] gives what the file's header box says.
 
-A decoder keeps the working memory each decode needed. Decoding the same
-codestream into a caller's buffer again with the same request allocates
-nothing where the lines go straight into its pixels, no tile is decoded
-whole and nothing is warned of.
+A decoder reuses working memory between decodes, releasing retained
+buffers when keeping them would exceed a subsequent decode's limits.
+Consecutive successful decodes using the same parsed [`Codestream`], the
+data it was parsed from and the same request reuse those buffers. Writing
+those decodes into a caller's buffer allocates nothing where the lines go
+straight into its pixels, no tile is decoded whole and nothing is warned
+of.
 
 # Prefixes and reach
 
@@ -188,9 +191,12 @@ assert!(cs.jp2_header().is_some());
 # Ok::<(), pnj2k::Error>(())
 ```
 
-Each quality layer ends at or below its byte target with every header
-counted, and takes the passes that remove the most weighted squared error
-for their bytes, each pass cut at the fewest bytes that decode it.
+Layer byte targets count codestream headers and packet data; JP2 boxes
+are additional. A layer takes as many passes as fit its target. If
+headers, empty packets and passes retained from earlier layers already
+exceed the target, the layer adds no passes and its size exceeds the
+target. The passes chosen remove the most weighted squared error for
+their bytes, each pass cut at the fewest bytes that decode it.
 Parameters outside Part 1's limits, or that break a declared profile, are
 refused with [`Error::InvalidParameter`], its message naming the parameter
 and the limit.
@@ -217,9 +223,9 @@ assert_eq!(cs.info().components, 3);
 # Ok::<(), pnj2k::Error>(())
 ```
 
-Each quality layer ends at its byte target with every header counted, and
-takes the passes that remove the most weighted squared error for their
-bytes, each pass cut at the fewest bytes that decode it. For lossy colour
+Layer sizes follow the byte-target rules above, and each layer takes the
+passes that remove the most weighted squared error for their bytes, each
+pass cut at the fewest bytes that decode it. For lossy colour
 the preset weights errors by T.800's contrast sensitivity weights for
 texels seen close up ([`Weighting::NEAR`]). A quality cap ([`EncodeParams::quality_cap`]) stops
 adding passes once the estimated error is too small to see, so that smooth
@@ -239,9 +245,9 @@ One decode can spread over threads too ([`DecodeRequest::executor`]): its
 code-blocks are decoded ahead of the inverse transform on the threads past
 the first, and its pixels, warnings and errors are those of a decode on one
 thread. An [`Executor`] supplies the threads: [`ScopedThreads`] starts them
-for each decode, and with the `parallel` feature a rayon pool keeps them,
-so that a decoder that has decoded an image allocates nothing to decode it
-again on the pool.
+for each tile, and with the `parallel` feature a rayon pool keeps them,
+so the repeated decodes into a caller's buffer described above also
+allocate nothing on the pool.
 
 ```rust
 # let grey = vec![128u8; 256 * 256];

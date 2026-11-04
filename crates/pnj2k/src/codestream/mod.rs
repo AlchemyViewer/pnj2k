@@ -151,6 +151,8 @@ impl Comment {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Codestream {
+    /// Shared by clones, replaced whenever headers or cached packets change.
+    cache_identity: Arc<()>,
     pub(crate) siz: Siz,
     /// The main header's COD marker segment, which every main header holds.
     cod: Cod,
@@ -174,6 +176,11 @@ pub struct Codestream {
 }
 
 impl Codestream {
+    /// Identifies exactly the immutable data parsed, not a longer prefix.
+    pub(crate) fn cache_identity(&self, len: usize) -> Option<std::sync::Weak<()>> {
+        (len == self.data_len).then(|| Arc::downgrade(&self.cache_identity))
+    }
+
     /// Parses a raw codestream or a JP2 file, with the default [`Limits`].
     ///
     /// # Errors
@@ -303,6 +310,7 @@ impl Codestream {
     pub fn extend(&mut self, data: &[u8]) -> Result<(), Error> {
         self.check_data(data)?;
         let mut next = Self::parse_with_limits(data, self.mode, self.limits)?;
+        self.cache_identity = Arc::new(());
         let mut packets = self.packets.take().map(|p| *p).unwrap_or_default();
         crate::decoder::read_packets(&next, data, self, &mut packets)?;
         next.packets = Some(Box::new(packets));
@@ -457,6 +465,9 @@ fn digest(bytes: &[u8]) -> u64 {
     h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
     h ^ h >> 33
 }
+
+/// How many codes that carry no segment `MainHeader::lands` looks past.
+const LENGTHLESS_RUN: usize = 8;
 
 /// The first position at or after `from`, before `end`, where a marker
 /// `accept` takes begins.
@@ -625,13 +636,27 @@ impl<'a> MainHeader<'a> {
     /// at the end of the data, or on a marker that may follow it, whose own
     /// length (for a marker segment Part 1 defines) ends on a marker in
     /// turn. Packet data can hold byte pairs that look like main header
-    /// markers, but rarely two in a row a segment apart.
-    fn lands(&self, at: usize) -> bool {
+    /// markers, but rarely two in a row a segment apart. A code that
+    /// carries no segment, which packet data often holds (0xFF30 to
+    /// 0xFF3F), lands only where the marker after it would; past
+    /// [`LENGTHLESS_RUN`] of them, it does not, so that a long run costs
+    /// each segment that ends in it a bounded look.
+    fn lands(&self, mut at: usize) -> bool {
         let (data, end) = (self.data, self.end);
-        let Some(code) = self.code(at) else {
+        let Some(mut code) = self.code(at) else {
             return true;
         };
-        if code < 0xFF30 {
+        for _ in 0..LENGTHLESS_RUN {
+            if !is_lengthless(code) {
+                break;
+            }
+            at += 2;
+            let Some(next) = self.code(at) else {
+                return true;
+            };
+            code = next;
+        }
+        if code < 0xFF30 || is_lengthless(code) {
             return false;
         }
         if code == SOT {
@@ -639,7 +664,7 @@ impl<'a> MainHeader<'a> {
                 .filter(|_| at + 4 <= end)
                 .is_none_or(|l| l == 10);
         }
-        if code == EOC || is_lengthless(code) {
+        if code == EOC {
             return true;
         }
         if is_part1(code) && !is_main_header_segment(code) {
@@ -916,6 +941,7 @@ impl<'a> Parser<'a> {
         )?;
 
         Ok(Codestream {
+            cache_identity: Arc::new(()),
             main_params,
             siz,
             cod,

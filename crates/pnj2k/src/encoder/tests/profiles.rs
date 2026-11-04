@@ -157,7 +157,7 @@ fn optional_markers_are_written_and_decode() {
     ] {
         let mut enc = Encoder::new(base.clone().markers(markers));
         let bytes = enc.encode(&image).unwrap();
-        let ends = enc.report.ends.clone();
+        let ends = enc.working.report.ends.clone();
         for (&e, t) in ends.iter().zip([3000, 9000]) {
             assert!(e <= t, "{markers:?}: {e} over {t}");
         }

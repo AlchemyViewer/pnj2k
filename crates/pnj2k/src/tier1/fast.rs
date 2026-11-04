@@ -376,7 +376,6 @@ pub(crate) fn words(w: usize, h: usize) -> usize {
 
 impl Fast {
     /// The bytes its magnitudes and context words hold.
-    #[cfg(test)]
     pub(super) fn buffers_held(&self) -> u64 {
         ((self.mags.capacity() + self.words.capacity()) * 4) as u64
     }

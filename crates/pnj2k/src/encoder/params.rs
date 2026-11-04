@@ -244,10 +244,13 @@ pub enum Profile {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Layer {
-    /// The bytes of the output from its start to the end of the layer:
-    /// every header, the packet headers and lengths of later layers that
-    /// the main or tile-part headers hold, and the end of codestream
-    /// marker with the last layer. The layer takes as many passes as fit.
+    /// The target bytes from the codestream's start to the end of the
+    /// layer: every codestream header, the packet headers and lengths of
+    /// later layers that the main or tile-part headers hold, and the end
+    /// of codestream marker with the last layer. JP2 boxes are additional.
+    /// The layer takes as many passes as fit. Where headers, empty packets
+    /// and passes retained from earlier layers already exceed the target,
+    /// the layer adds no passes and its size exceeds the target.
     Bytes(u64),
     /// The passes that remove at least this much weighted squared error
     /// per byte, the error in 8-bit code values whatever the components'

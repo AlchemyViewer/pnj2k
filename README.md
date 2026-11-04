@@ -140,7 +140,9 @@ command, its options, exit codes and JSON output.
   tile-parts, any decomposition levels, code-block sizes and styles,
   precincts, every progression and progression changes, expounded or
   derived quantisation, per component; quality layers by bytes, slope,
-  PSNR or every pass, byte targets met with every header counted; every
+  PSNR or every pass, byte targets counting codestream headers and packet
+  data. Required headers, empty packets or earlier layers can exceed a
+  target; JP2 boxes are additional. It writes every
   optional marker segment, Profiles 0 and 1, regions of interest, and JP2
   files.
 - **Encodes Second Life textures** through a preset: one tile, five

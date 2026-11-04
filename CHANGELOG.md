@@ -103,12 +103,13 @@ The first release.
   files (`Jp2`, `EncodeParams::jp2`), their headers built from the JP2
   reader's types. Parameters outside Part 1's limits are refused with
   `Error::InvalidParameter`.
-- Quality layers land on their byte targets with every header counted;
-  passes are cut at exact lengths and allocated by weighted distortion
-  over every tile, or tile by tile; a quality cap; data maps coded
-  without the colour transform; lossless normal maps with the colour
-  transform an estimate says codes smaller; an opt-in fill under
-  transparent pixels.
+- Quality layer byte targets count codestream headers and packet data.
+  Required headers, empty packets or earlier layers can exceed a target;
+  JP2 boxes are additional. Passes are cut at exact lengths and allocated
+  by weighted distortion over every tile, or tile by tile; a quality cap;
+  data maps coded without the colour transform; lossless normal maps with
+  the colour transform an estimate says codes smaller; an opt-in fill
+  under transparent pixels.
 - `EncodeParams::second_life`: Second Life's upload profile as a preset,
   with `Layers::SecondLife`, T.800's contrast sensitivity weights
   (`Weighting::NEAR`), the quality cap and an opaque alpha dropped.

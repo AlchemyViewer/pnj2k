@@ -112,6 +112,15 @@ pub(crate) struct Walk {
 }
 
 impl Walk {
+    pub(crate) fn held_bytes(&self) -> u64 {
+        use crate::limits::held;
+        held(&self.low)
+            + held(&self.live)
+            + held(&self.pairs)
+            + held(&self.cursors)
+            + (self.heap.capacity() * size_of::<Reverse<(u64, u64, u32, u32)>>()) as u64
+    }
+
     /// The bytes a walk over a tile of `resolutions` resolutions keeps:
     /// for each, a layer count and a place in either list.
     pub(crate) fn bytes_for(resolutions: u64) -> u64 {

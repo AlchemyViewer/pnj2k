@@ -1683,6 +1683,268 @@ fn threaded_decodes_warn_and_fail_as_one_thread() {
     }
 }
 
+/// Changing layouts must count retained capacities, even where the new
+/// tile has no contributions to trigger another layout-memory check.
+#[test]
+fn changing_tile_layouts_stays_within_the_layout_limit() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let pixels = [128u8; 64 * 64];
+    let make = |levels, blocks| {
+        Encoder::new(
+            EncodeParams::new()
+                .reversible(true)
+                .levels(levels)
+                .code_blocks(blocks, blocks),
+        )
+        .encode(&ImageRef::new(&pixels, 64, 64, 64, 1))
+        .unwrap()
+    };
+    let warm = make(0, 4);
+    let next = make(1, 16);
+    let req = DecodeRequest::new();
+    let mut decoder = Decoder::new();
+    let cs = Codestream::parse(&warm, Mode::Strict).unwrap();
+    decoder.decode(&cs, &warm, &req).unwrap();
+    let limit = decoder.tile.layout_bytes();
+    let cs = Codestream::parse_with_limits(
+        &next,
+        Mode::Strict,
+        Limits::default().max_layout_bytes(limit),
+    )
+    .unwrap();
+    let expected = Decoder::new().decode(&cs, &next, &req).unwrap();
+    assert_eq!(decoder.decode(&cs, &next, &req).unwrap(), expected);
+    assert!(
+        decoder.tile.layout_bytes() <= limit,
+        "retained {} layout bytes under limit {limit}",
+        decoder.tile.layout_bytes()
+    );
+}
+
+/// A kept layout past a later codestream's layout limit is dropped alone:
+/// the sample-path buffers stay for the next decode.
+#[test]
+fn an_oversized_kept_layout_goes_alone() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let pixels = [128u8; 64 * 64];
+    let bytes = Encoder::new(
+        EncodeParams::new()
+            .reversible(true)
+            .levels(0)
+            .code_blocks(4, 4),
+    )
+    .encode(&ImageRef::new(&pixels, 64, 64, 64, 1))
+    .unwrap();
+    let req = DecodeRequest::new();
+    let mut decoder = Decoder::new();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    decoder.decode(&cs, &bytes, &req).unwrap();
+    let layout = decoder.tile.layout_bytes();
+    let held = decoder.held_bytes();
+    assert!(layout > 0 && held > 0);
+    let tight = Codestream::parse_with_limits(
+        &bytes,
+        Mode::Strict,
+        Limits::default().max_layout_bytes(layout - 1),
+    )
+    .unwrap();
+    let counted = decoder.budget(&tight, &bytes, &req, true, 0).unwrap();
+    assert_eq!(decoder.tile.layout_bytes(), 0);
+    assert_eq!(decoder.held_bytes(), held);
+    assert_eq!(counted, held);
+}
+
+/// A fresh layout that exceeds its limit cannot be repaired by throwing
+/// away an earlier decode's storage and repeating the same decode.
+#[test]
+fn an_oversized_tile_layout_is_not_retried() {
+    let warm = empty_tile(128, None);
+    let next = empty_tile(256, None);
+    let req = DecodeRequest::new();
+    let mut decoder = Decoder::new();
+    decoder
+        .decode(
+            &Codestream::parse(&warm, Mode::Lenient).unwrap(),
+            &warm,
+            &req,
+        )
+        .unwrap();
+    let mut fresh = Decoder::new();
+    fresh
+        .decode(
+            &Codestream::parse(&next, Mode::Lenient).unwrap(),
+            &next,
+            &req,
+        )
+        .unwrap();
+    let limit = fresh.tile.layout_bytes() - 1;
+    let cs = Codestream::parse_with_limits(
+        &next,
+        Mode::Lenient,
+        Limits::default().max_layout_bytes(limit),
+    )
+    .unwrap();
+    let expected = Decoder::new().decode(&cs, &next, &req).unwrap_err();
+    assert!(matches!(
+        expected,
+        Error::LimitExceeded {
+            what: "layout bytes in a tile",
+            ..
+        }
+    ));
+    let mut attempts = 0;
+    let result = decoder.cached(|d| {
+        attempts += 1;
+        d.decode_image(&cs, &next, &req)
+    });
+    assert_eq!(result.unwrap_err(), expected);
+    assert_eq!(
+        attempts, 1,
+        "an intrinsically oversized layout cannot benefit from a retry"
+    );
+    // The decoder remains usable after the failed request.
+    decoder
+        .decode(
+            &Codestream::parse(&warm, Mode::Lenient).unwrap(),
+            &warm,
+            &req,
+        )
+        .unwrap();
+}
+
+/// A late limit failure is retried without old buffers only where they
+/// could account for the excess: a decode past the limit without them
+/// keeps them and runs once.
+#[test]
+fn only_failures_old_buffers_cause_are_retried() {
+    use super::{CachedDecode, CachedRequest};
+
+    let limit = 1000;
+    for (what, value, extra, retried) in [
+        ("decoded bytes", 1200, 300, true),
+        ("decoded bytes", 1300, 300, true),
+        ("decoded bytes", 1301, 300, false),
+        ("decoded bytes", 1200, 0, false),
+        ("layout bytes in a tile", 1200, 500, false),
+        ("layout bytes across tiles", 1200, 500, false),
+    ] {
+        let mut decoder = Decoder::new();
+        decoder.cache = Some(CachedDecode {
+            stream: None,
+            request: CachedRequest::new(&DecodeRequest::new(), false),
+            extra,
+        });
+        let failed: Result<(), Error> = Err(Error::LimitExceeded { what, value, limit });
+        assert_eq!(
+            decoder.retry_without_cache(&failed),
+            retried,
+            "{what} {value} with {extra} held"
+        );
+        assert_eq!(decoder.cache.is_none(), retried);
+    }
+    let mut decoder = Decoder::new();
+    let failed: Result<(), Error> = Err(Error::LimitExceeded {
+        what: "decoded bytes",
+        value: 1200,
+        limit,
+    });
+    assert!(!decoder.retry_without_cache(&failed));
+}
+
+/// Cancellation while a worker holds an unfinished block releases every
+/// job, and the same decoder can decode again once the flag is lowered.
+#[test]
+fn threaded_cancellation_after_worker_progress_allows_reuse() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use crate::{EncodeParams, Encoder, Executor, ImageRef, ScopedThreads};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct AfterWorker(Mutex<mpsc::Receiver<()>>);
+
+    impl Executor for AfterWorker {
+        fn threads(&self) -> usize {
+            2
+        }
+
+        fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+            assert_eq!(count, 2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| job(1));
+                self.0.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                job(0);
+            });
+        }
+    }
+
+    let side = 128;
+    let pixels = busy_image(side, side, 1, 37);
+    let bytes = Encoder::new(
+        EncodeParams::new()
+            .reversible(true)
+            .levels(0)
+            .code_blocks(16, 16),
+    )
+    .encode(&ImageRef::new(&pixels, side, side, side as usize, 1))
+    .unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (progress, progressed) = mpsc::channel();
+    let (running, started) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    let worker_cancel = cancel.clone();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(|| {
+            let mut decoder = Decoder::new();
+            let resumed = Mutex::new(resumed);
+            let once = AtomicBool::new(false);
+            decoder.ahead.worker_block_done = Some(Box::new(move || {
+                if !once.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    progress.send(()).unwrap();
+                    resumed.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                }
+            }));
+            decoder.ahead.transform_started = Some(Box::new(move || {
+                running.send(()).unwrap();
+            }));
+            // The worker has decoded a block and claimed the next before
+            // the transform starts, so the latter cannot finish first.
+            let executor = AfterWorker(Mutex::new(progressed));
+            let request = DecodeRequest::new()
+                .cancel(&worker_cancel)
+                .executor(&executor);
+            assert_eq!(decoder.decode(&cs, &bytes, &request), Err(Error::Cancelled));
+
+            decoder.ahead.worker_block_done = None;
+            decoder.ahead.transform_started = None;
+            worker_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+            let threads = ScopedThreads::new(2);
+            let request = DecodeRequest::new()
+                .cancel(&worker_cancel)
+                .executor(&threads);
+            let image = decoder.decode(&cs, &bytes, &request).unwrap();
+            assert_eq!(image.as_u8().unwrap(), pixels);
+        });
+        finished.send(result).unwrap();
+    });
+    // The transform has entered its scheduler after real worker progress.
+    // The worker is still holding the next block until this thread resumes it.
+    started
+        .recv_timeout(TIMEOUT)
+        .expect("transform did not start");
+    assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    resume.send(()).unwrap();
+    if let Err(panic) = done.recv_timeout(TIMEOUT).expect("cancelled decode hung") {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// `codestream` in a JP2 file whose header box holds an image header for
 /// `components` and then `boxes`, each a type and its contents.
 fn jp2_file(codestream: &[u8], components: u16, boxes: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {

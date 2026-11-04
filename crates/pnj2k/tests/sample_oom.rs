@@ -1,0 +1,202 @@
+//! Sample allocation failures return an error and leave the decoder reusable.
+//! Each injected failure runs in a child process, so an infallible allocation
+//! that aborts becomes a test failure rather than terminating the test suite.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use pnj2k::{
+    Codestream, ComponentMapping, ComponentParams, ComponentRef, Components, DecodeRequest,
+    Decoder, EncodeParams, Encoder, Error, ImageRef, Jp2, Mode, Palette,
+};
+
+struct Failing;
+
+static FAIL_SIZE: AtomicUsize = AtomicUsize::new(0);
+static MATCHES_LEFT: AtomicUsize = AtomicUsize::new(0);
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+fn refuse(size: usize) -> bool {
+    if size != FAIL_SIZE.load(Ordering::Relaxed) {
+        return false;
+    }
+    if MATCHES_LEFT.fetch_sub(1, Ordering::Relaxed) != 1 {
+        return false;
+    }
+    // Only one failure: error reporting and the subsequent retry can allocate.
+    FAIL_SIZE.store(0, Ordering::Relaxed);
+    FAILED.store(true, Ordering::Relaxed);
+    true
+}
+
+// SAFETY: successful requests and every deallocation go unchanged to System.
+// An injected allocation failure returns null and leaves an old realloc
+// allocation untouched, as GlobalAlloc requires.
+unsafe impl GlobalAlloc for Failing {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if refuse(layout.size()) {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: the caller supplies System's required layout.
+            unsafe { System.alloc(layout) }
+        }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if refuse(layout.size()) {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: the caller supplies System's required layout.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if refuse(new_size) {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: ptr came from System and the caller supplies its layout.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: every non-null allocation returned here came from System.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Failing = Failing;
+
+const CASE_ENV: &str = "PNJ2K_TEST_SAMPLE_OOM_CASE";
+// Odd dimensions distinguish a complete sample plane and a final output
+// line from the transform's smaller bands and the tile's metadata arrays.
+const WIDTH: u32 = 173;
+const HEIGHT: u32 = 89;
+const SAMPLES: usize = WIDTH as usize * HEIGHT as usize;
+
+fn input(case: &str) -> (Vec<u8>, usize, usize) {
+    let pixels: Vec<u8> = (0..SAMPLES).map(|i| (i % 256) as u8).collect();
+    if matches!(case, "plane32" | "line32") {
+        let samples: Vec<u16> = pixels.iter().map(|&v| u16::from(v) * 257).collect();
+        let component = ComponentRef::new(&samples[..], WIDTH, HEIGHT, WIDTH as usize);
+        let bytes = Encoder::new(EncodeParams::new().reversible(true))
+            .encode_components(&Components::new(WIDTH, HEIGHT, &[component]))
+            .unwrap();
+        let size = if case == "plane32" {
+            SAMPLES * size_of::<i32>()
+        } else {
+            WIDTH as usize * size_of::<i32>()
+        };
+        return (bytes, size, 1);
+    }
+    let mut params = EncodeParams::new().reversible(case != "line_float");
+    let (size, occurrence, channels) = match case {
+        "output8" => (SAMPLES, 1, 1),
+        "line16" => (WIDTH as usize * size_of::<i16>(), 1, 1),
+        "line_float" => (WIDTH as usize * size_of::<f32>(), 1, 1),
+        "mixed_pixels" => {
+            params = params
+                .colour_transform(Some(false))
+                .component(1, ComponentParams::new().reversible(false));
+            (WIDTH as usize, 1, 2)
+        }
+        "palette32" | "palette64" | "palette_direct" => {
+            let precision = if case == "palette64" { 32 } else { 8 };
+            let palette = Palette::new(&[(precision, false)], vec![0, 255]);
+            let mapping = if case == "palette_direct" {
+                ComponentMapping::direct(0)
+            } else {
+                ComponentMapping::palette(0, 0)
+            };
+            params = params.jp2(Jp2::new().palette(palette, &[mapping]));
+            if case == "palette64" {
+                (SAMPLES * size_of::<i64>(), 1, 1)
+            } else {
+                // The first allocation holds the decoded component; the
+                // second holds its mapped channel or direct copy.
+                (SAMPLES * size_of::<i32>(), 2, 1)
+            }
+        }
+        _ => panic!("unknown sample allocation case {case}"),
+    };
+    let pixels: Vec<u8> = pixels
+        .into_iter()
+        .flat_map(|v| std::iter::repeat_n(v, channels))
+        .collect();
+    let image = ImageRef::new(
+        &pixels,
+        WIDTH,
+        HEIGHT,
+        WIDTH as usize * channels,
+        channels as u8,
+    );
+    (
+        Encoder::new(params).encode(&image).unwrap(),
+        size,
+        occurrence,
+    )
+}
+
+#[test]
+fn sample_allocation_failures_are_recoverable() {
+    let executable = std::env::current_exe().unwrap();
+    for case in [
+        "output8",
+        "plane32",
+        "line16",
+        "line32",
+        "line_float",
+        "mixed_pixels",
+        "palette32",
+        "palette64",
+        "palette_direct",
+    ] {
+        let output = Command::new(&executable)
+            .args([
+                "--exact",
+                "sample_allocation_failure_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CASE_ENV, case)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{case}: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "run in a subprocess by sample_allocation_failures_are_recoverable"]
+fn sample_allocation_failure_child() {
+    let Ok(case) = std::env::var(CASE_ENV) else {
+        return;
+    };
+    let (data, size, occurrence) = input(&case);
+    let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+    let req = DecodeRequest::new();
+    let expected = Decoder::new().decode(&cs, &data, &req).unwrap();
+    let mut decoder = Decoder::new();
+    MATCHES_LEFT.store(occurrence, Ordering::Relaxed);
+    FAILED.store(false, Ordering::Relaxed);
+    FAIL_SIZE.store(size, Ordering::Relaxed);
+    let result = decoder.decode(&cs, &data, &req);
+    FAIL_SIZE.store(0, Ordering::Relaxed);
+    assert!(
+        FAILED.load(Ordering::Relaxed),
+        "{case}: allocation not reached"
+    );
+    assert!(
+        matches!(result, Err(Error::OutOfMemory)),
+        "{case}: {result:?}"
+    );
+    assert_eq!(decoder.decode(&cs, &data, &req).unwrap(), expected);
+}

@@ -61,10 +61,13 @@ size from the headers. `Decoder::decode_planes` gives every requested
 component exactly, each at its own size, precision and signedness, which
 interleaved pixels cannot hold for subsampled, signed or deep components.
 
-A decoder keeps the working memory each decode needed. Decoding the same
-codestream into a caller's buffer again with the same request allocates
-nothing where the lines go straight into its pixels, no tile is decoded
-whole and nothing is warned of.
+A decoder reuses working memory between decodes, releasing retained
+buffers when keeping them would exceed a subsequent decode's limits.
+Consecutive successful decodes using the same parsed `Codestream`, the
+data it was parsed from and the same request reuse those buffers. Writing
+those decodes into a caller's buffer allocates nothing where the lines go
+straight into its pixels, no tile is decoded whole and nothing is warned
+of.
 
 ## Prefixes and reach
 
@@ -178,8 +181,11 @@ fn main() -> Result<(), pnj2k::Error> {
 }
 ```
 
-Each quality layer ends at or below its byte target with every header
-counted. Parameters outside Part 1's limits, or that break a declared
+Layer byte targets count codestream headers and packet data; JP2 boxes
+are additional. A layer takes as many passes as fit its target. If
+headers, empty packets and passes retained from earlier layers already
+exceed the target, the layer adds no passes and its size exceeds the
+target. Parameters outside Part 1's limits, or that break a declared
 profile, are refused with `Error::InvalidParameter`, its message naming
 the parameter and the limit.
 
@@ -209,7 +215,7 @@ fn main() -> Result<(), pnj2k::Error> {
 }
 ```
 
-- Each quality layer ends at its byte target with every header counted.
+- Layer sizes follow the byte-target rules above.
 - Each pass is cut at the fewest bytes that decode it, and each layer takes
   the passes that remove the most weighted squared error for their bytes.
   For lossy colour, the preset's weighting (`Weighting::NEAR`) uses T.800's
@@ -225,7 +231,8 @@ fn main() -> Result<(), pnj2k::Error> {
   transform, data maps are coded without it, and a lossless normal map is
   coded with the reversible colour transform or without it, whichever an
   estimate of their bits says is smaller (both, keeping the smaller, where
-  the estimates are close).
+  the estimates are close; without it, where it would leave coefficients
+  past the bit-planes a codestream describes).
 - `EncodeParams::resize` and the free function `resize` resample colour in
   linear light.
 - Comments are written in ISO/IEC 8859-15 (Latin-9), as T.800 registers
@@ -243,9 +250,9 @@ One decode can spread over threads too (`DecodeRequest::executor`): its
 code-blocks are decoded ahead of the inverse transform on the threads past
 the first, and its pixels, warnings and errors are those of a decode on one
 thread. An `Executor` supplies the threads: `ScopedThreads` starts them for
-each decode, and with the `parallel` feature a rayon pool keeps them, so
-that a decoder that has decoded an image allocates nothing to decode it
-again on the pool. It suits one large image decoded alone; a program
+each tile, and with the `parallel` feature a rayon pool keeps them, so
+the repeated decodes into a caller's buffer described above also allocate
+nothing on the pool. It suits one large image decoded alone; a program
 decoding many images at once gains more from a decoder per thread.
 
 ## Speed

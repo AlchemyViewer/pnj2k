@@ -230,19 +230,32 @@ a decode is the same on every machine. The crate forbids `unsafe` code.
 ## Memory
 
 A `Decoder` keeps the tile layout, Tier-2's scratch, Tier-1's buffers,
-every chain's strips, rings and half-lines, and the line buffers, and
-grows them, never shrinking them. Decoding a codestream into a caller's
-buffer again with the same request allocates nothing where its lines go
-straight into 8-bit pixels, no tile is decoded whole and nothing is warned
-of; the `allocations` test holds that with a counting allocator, and holds
-each decode's peak memory to its `max_decoded_bytes` and `max_layout_bytes`
-together. A decode counts against the first, before allocating anything,
+every chain's strips, rings and half-lines, and the line buffers for reuse.
+Before a changed decode, it counts retained storage beside the new
+decode's memory estimate and releases the retained buffers if their
+combined budget would exceed the current limits. Consecutive successful
+decodes using the same parsed `Codestream`, the data it was parsed from
+and the same request reuse those buffers. Writing those decodes into a
+caller's buffer allocates nothing where the lines go straight into 8-bit
+pixels, no tile is decoded whole and nothing is warned of. The
+`allocations` test holds that with a counting allocator, and holds each
+decode's peak memory to its `max_decoded_bytes` and `max_layout_bytes`
+together. Tile layouts check their retained capacities before growing,
+trimming unused storage when needed to fit `max_layout_bytes`. Packet
+contributions do the same as they grow, counted with the packet walk as
+laying the tile out counts it, so that a layout kept at its least limit
+fits again for the same request. A layout that still exceeds its
+limit fails without restarting the decode. A decode counts against the
+first limit, before allocating anything,
 its output and working planes and the list of them; its chains as the
 decoder keeps them, one per component and sample type, each strip (a row
 of its subband's code-blocks) and each level (its ring and half-lines) at
 the most any tile needs of it, at that tile's own size and levels, with
-the paths taken from the headers alone; the Tier-1 decoder's buffers at
-the largest code-block the coding styles allow; and what the decoder
+the paths taken from the headers alone, as the tile resolves them, the
+colour transform's three components at the widest of their paths; the
+Tier-1 decoder's buffers, each at the most any code-block the coding
+styles allow needs of it, since the generic and specialised decoders
+each keep their own; and what the decoder
 keeps for every component of a tile, whichever it decodes. Each buffer a
 decoder keeps between blocks or tiles grows to what the largest of them
 needs and no more, letting the smaller go before it takes the larger. It
@@ -258,8 +271,8 @@ tile out each thread's copy of the codewords of the tile's largest
 code-block, which on one thread grows only with the input; it sizes
 every slot and every thread's Tier-1 decoder for the largest of the
 tile's rows and code-blocks as it lays them out, and gives each strip the
-same feed at every reduction, so that on a pool which keeps its threads
-a warm decoder allocates nothing whichever thread decodes which block.
+same feed at every reduction, so the repeated decodes described above
+allocate nothing on a pool whichever thread decodes which block.
 Parsing a codestream makes a few
 allocations for its headers' tables.
 
@@ -299,7 +312,9 @@ to an eighth of the raw image (and one more with no limit when lossless).
   quantisation. A lossless normal map takes the reversible colour
   transform or none, whichever an estimate of both transforms' bits says
   is smaller; where the estimates lie within 5%, and for images of 64x64
-  samples or fewer, both are coded and the smaller kept.
+  samples or fewer, both are coded and the smaller kept. Where the
+  transform leaves coefficients past the bit-planes a codestream
+  describes, the image is coded without it.
 - **Quantisation** divides by one step per band, the base step over the
   square root of the band's energy gain, fine enough that every layer's
   rate is decided by truncation; it keeps six fraction bits for the

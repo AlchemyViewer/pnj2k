@@ -149,6 +149,29 @@ fn ff3x_markers_are_skipped_silently() {
 }
 
 #[test]
+fn a_main_header_length_landing_on_an_ff3x_code_in_packet_data_is_bad() {
+    // A comment of eight bytes whose length counts 256 more, landing in
+    // the packet data on 0xFF3B followed by no marker, as a texture's
+    // damaged COM did.
+    let mut b = main_header(1);
+    let com = b.len();
+    b.extend_from_slice(&[0xFF, 0x64, 0x01, 0x06, 0, 1, b'h', b'i']);
+    let mut payload = vec![0u8; 300];
+    let at = com + 2 + 0x106 - (com + 8 + 14);
+    payload[at..at + 4].copy_from_slice(&[0xFF, 0x3B, 0x0C, 0x97]);
+    let b = eoc([b, tile_part(0, &[], &payload, None)].concat());
+    let cs = lenient(&b);
+    assert!(
+        matches!(cs.warnings(), [Warning::BadSegmentLength { code: COM, offset }] if *offset == com),
+        "{:?}",
+        cs.warnings()
+    );
+    assert_eq!(cs.tile_parts.len(), 1);
+    let tp = &cs.tile_parts[0];
+    assert_eq!(tp.claimed_end - tp.data_start, payload.len());
+}
+
+#[test]
 fn unknown_segments_are_skipped_by_length_where_it_lands() {
     let mut b = main_header(1);
     seg(&mut b, 0xFF67, &[1, 2, 3, 4, 5]);

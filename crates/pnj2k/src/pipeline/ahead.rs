@@ -25,7 +25,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-use super::{Ctx, Input, Lane, Ops, decode_block, store_block};
+use super::{Ctx, Input, Lane, Needs, Ops, block_planes, decode_block, store_block, taken};
 use crate::Error;
 use crate::limits::{clear_for, grow_exact};
 use crate::tier1::{self, Faults, Room};
@@ -212,6 +212,13 @@ pub(crate) struct Shared<'a> {
 /// between decodes.
 #[derive(Default)]
 pub(crate) struct Ahead {
+    #[cfg(test)]
+    /// Runs after one worker block is decoded and the next is claimed,
+    /// before that next block completes, to coordinate cancellation tests.
+    pub(crate) worker_block_done: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    /// Runs once the transform has marked its scheduler running.
+    pub(crate) transform_started: Option<Box<dyn Fn() + Send + Sync>>,
     pub(crate) feeds16: Vec<Feed<i16>>,
     pub(crate) feeds32: Vec<Feed<i32>>,
     pub(crate) feeds_f: Vec<Feed<f32>>,
@@ -229,6 +236,47 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
+    /// Storage retained between decodes, including workers no longer used.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        use crate::limits::held;
+        fn feeds<T>(feeds: &Vec<Feed<T>>) -> u64 {
+            held(feeds)
+                + feeds
+                    .iter()
+                    .map(|f| {
+                        held(&f.first_job)
+                            + held(&lock(&f.spare))
+                            + f.slots
+                                .iter()
+                                .map(|s| {
+                                    let s = lock(s);
+                                    held(&s.samples) + held(&s.outcomes) + LOCK_BYTES
+                                })
+                                .sum::<u64>()
+                            + LOCK_BYTES
+                    })
+                    .sum::<u64>()
+        }
+        let sched = lock(&self.sched);
+        feeds(&self.feeds16)
+            + feeds(&self.feeds32)
+            + feeds(&self.feeds_f)
+            + held(&self.jobs)
+            + held(&self.order)
+            + held(&sched.claimed)
+            + sched.passed.iter().map(held).sum::<u64>()
+            + held(&self.workers)
+            + self
+                .workers
+                .iter()
+                .map(|w| {
+                    let w = lock(w);
+                    w.t1.held_bytes() + held(&w.gather) + LOCK_BYTES
+                })
+                .sum::<u64>()
+            + SHARED_LOCKS * LOCK_BYTES
+    }
+
     /// Starts laying out a tile's decode ahead of `feeds` feeds of each
     /// sample type, every feed idle until it is given a strip.
     pub(crate) fn begin(&mut self, feeds: [usize; 3]) -> Result<(), Error> {
@@ -364,31 +412,23 @@ impl Ahead {
                 _ => self.feeds_f[job.feed as usize].block_style(),
             };
             let cb = &input.tile.blocks[(band.blocks + job.row * band.bw + job.col) as usize];
-            let (mut bytes, mut segments, mut count, mut passes) = (0, 0, 0, 0u32);
-            let mut one_segment = true;
+            let mut needs = Needs::default();
             if cb.passes > 0 {
-                for c in input.tile.block_contributions(cb) {
-                    if c.layer >= input.layers {
-                        break;
-                    }
-                    bytes += c.len as usize;
-                    segments += usize::from(c.new_segment);
-                    one_segment &= count == 0 || !c.new_segment;
-                    passes += u32::from(c.passes);
-                    count += 1;
+                for c in taken(input, cb) {
+                    needs.add(c);
                 }
             }
-            contributions = contributions.max(count);
+            contributions = contributions.max(needs.count);
             // Room for the decoder the block goes to, where it is decoded:
             // with passes and bit-planes, as decode_block decodes it.
-            let planes = band.mb + roi as i32 - i32::from(cb.zero_planes);
-            if passes == 0 || planes <= 0 {
+            let Some(planes) = block_planes(&band, cb, roi) else {
+                continue;
+            };
+            if needs.passes == 0 {
                 continue;
             }
-            let (w, h) = (cb.rect.width(), cb.rect.height());
-            self.samples += u64::from(w) * u64::from(h);
-            let fast = tier1::goes_fast(w, h, style, planes as u32, one_segment);
-            room.add(w, h, bytes, segments, fast);
+            self.samples += u64::from(cb.rect.width()) * u64::from(cb.rect.height());
+            needs.room(&mut room, cb, planes, style);
         }
         Ok((room, contributions))
     }
@@ -437,6 +477,10 @@ impl Ahead {
     pub(crate) fn start(&self) -> Running<'_> {
         lock(&self.sched).running = true;
         self.wake.notify_all();
+        #[cfg(test)]
+        if let Some(started) = &self.transform_started {
+            started();
+        }
         Running(self)
     }
 
@@ -449,6 +493,8 @@ impl Ahead {
         };
         let mut worker = lock(worker);
         let worker = &mut *worker;
+        #[cfg(test)]
+        let mut decoded = false;
         loop {
             let job = {
                 let mut sched = lock(&self.sched);
@@ -468,7 +514,15 @@ impl Ahead {
                         .unwrap_or_else(PoisonError::into_inner);
                 }
             };
+            #[cfg(test)]
+            if decoded && let Some(done) = &self.worker_block_done {
+                done();
+            }
             self.decode(job, &mut worker.t1, &mut worker.gather, shared);
+            #[cfg(test)]
+            {
+                decoded = true;
+            }
         }
     }
 

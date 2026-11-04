@@ -247,6 +247,23 @@ pub enum Samples {
 }
 
 impl Samples {
+    fn try_clone(&self) -> Result<Self, Error> {
+        fn copy<T: Copy>(samples: &[T]) -> Result<Vec<T>, Error> {
+            let mut out = Vec::new();
+            out.try_reserve_exact(samples.len())
+                .map_err(|_| Error::OutOfMemory)?;
+            out.extend_from_slice(samples);
+            Ok(out)
+        }
+
+        Ok(match self {
+            Self::I32(v) => Self::I32(copy(v)?),
+            Self::I64(v) => Self::I64(copy(v)?),
+            Self::F32(v) => Self::F32(copy(v)?),
+            Self::F64(v) => Self::F64(copy(v)?),
+        })
+    }
+
     /// Sample `i` as an integer, rounding floating-point samples.
     pub(crate) fn int(&self, i: usize) -> i64 {
         match self {
@@ -288,6 +305,12 @@ impl Plane {
     /// The samples.
     pub fn samples(&self) -> &Samples {
         &self.samples
+    }
+
+    /// Takes the sample buffer without copying it. Read the plane's size,
+    /// origin, precision and signedness before consuming it where needed.
+    pub fn into_samples(self) -> Samples {
+        self.samples
     }
 
     /// The samples, where they are `i32`.
@@ -464,12 +487,17 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
     let mapped = match (&h.palette, h.mapped(planes.len())) {
         (Some(palette), Some(mapped)) => {
             let columns = palette.columns.len();
-            let mut out = Vec::with_capacity(h.mapping.len());
+            let mut out = Vec::new();
+            out.try_reserve_exact(h.mapping.len())
+                .map_err(|_| Error::OutOfMemory)?;
             for m in mapped {
                 let m = m?;
                 let src = &planes[m.component];
                 let Some((column, precision, signed)) = m.column else {
-                    out.push(src.clone());
+                    out.push(Plane {
+                        samples: src.samples.try_clone()?,
+                        ..*src
+                    });
                     continue;
                 };
                 let last = i64::from(palette.entries) - 1;
@@ -478,15 +506,25 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
                     palette.values[src.samples.int(i).clamp(0, last) as usize * columns + column]
                 };
                 let samples = if precision > 31 {
-                    Samples::I64((0..n).map(look).collect())
+                    let mut values = Vec::new();
+                    values
+                        .try_reserve_exact(n)
+                        .map_err(|_| Error::OutOfMemory)?;
+                    values.extend((0..n).map(look));
+                    Samples::I64(values)
                 } else {
-                    Samples::I32((0..n).map(|i| look(i) as i32).collect())
+                    let mut values = Vec::new();
+                    values
+                        .try_reserve_exact(n)
+                        .map_err(|_| Error::OutOfMemory)?;
+                    values.extend((0..n).map(|i| look(i) as i32));
+                    Samples::I32(values)
                 };
                 out.push(Plane {
                     precision,
                     signed,
                     samples,
-                    ..src.clone()
+                    ..*src
                 });
             }
             out
@@ -496,22 +534,26 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
     if h.channels.is_empty() {
         return Ok(mapped);
     }
-    let mut keyed: Vec<((u8, u16, usize), Plane)> = mapped
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let def = h.channels.iter().find(|d| usize::from(d.channel) == i);
-            let key = match def {
-                Some(d) if d.kind == 0 && d.association != 0 && d.association != 65535 => {
-                    (0, d.association, i)
-                }
-                _ => (1, 0, i),
-            };
-            (key, p)
-        })
-        .collect();
-    keyed.sort_by_key(|(k, _)| *k);
-    Ok(keyed.into_iter().map(|(_, p)| p).collect())
+    let mut keyed: Vec<((u8, u16, usize), Plane)> = Vec::new();
+    keyed
+        .try_reserve_exact(mapped.len())
+        .map_err(|_| Error::OutOfMemory)?;
+    keyed.extend(mapped.into_iter().enumerate().map(|(i, p)| {
+        let def = h.channels.iter().find(|d| usize::from(d.channel) == i);
+        let key = match def {
+            Some(d) if d.kind == 0 && d.association != 0 && d.association != 65535 => {
+                (0, d.association, i)
+            }
+            _ => (1, 0, i),
+        };
+        (key, p)
+    }));
+    keyed.sort_unstable_by_key(|(k, _)| *k);
+    let mut out = Vec::new();
+    out.try_reserve_exact(keyed.len())
+        .map_err(|_| Error::OutOfMemory)?;
+    out.extend(keyed.into_iter().map(|(_, p)| p));
+    Ok(out)
 }
 
 /// Converts integer sample `v` of a component of `precision` bits to an
@@ -706,6 +748,35 @@ mod tests {
             precision: 8,
             signed: false,
             samples: Samples::I32(values.to_vec()),
+        }
+    }
+
+    #[test]
+    fn taking_plane_samples_keeps_each_sample_buffer() {
+        fn address(samples: &Samples) -> usize {
+            match samples {
+                Samples::I32(v) => v.as_ptr() as usize,
+                Samples::I64(v) => v.as_ptr() as usize,
+                Samples::F32(v) => v.as_ptr() as usize,
+                Samples::F64(v) => v.as_ptr() as usize,
+            }
+        }
+
+        for samples in [
+            Samples::I32(vec![-3, 7]),
+            Samples::I64(vec![1 << 35, 7]),
+            Samples::F32(vec![1.25, 7.5]),
+            Samples::F64(vec![1.25, 7.5]),
+        ] {
+            let expected = samples.clone();
+            let at = address(&samples);
+            let p = Plane {
+                samples,
+                ..plane(&[0, 0])
+            };
+            let taken = p.into_samples();
+            assert_eq!(taken, expected);
+            assert_eq!(address(&taken), at);
         }
     }
 

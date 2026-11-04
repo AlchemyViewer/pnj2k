@@ -49,7 +49,7 @@ and how many progression volumes a tile's walk takes:
 | `max_tiles` | the tiles in the image's grid | 65,535 |
 | `max_code_blocks` | the code-blocks, and the precincts, in one tile, checked as it is laid out | 2^24 |
 | `max_layout_bytes` | the memory a tile's layout of code-blocks, precincts and tag trees takes, with the contributions its packets add, counted as their list grows: one tile's for a decode or a reach, every tile's together for a codestream `extend` has read | 256 MiB |
-| `max_decoded_bytes` | the memory a decode takes for samples: its output, or the caller's buffer standing for it, its working planes, those of tiles decoded whole included, the strips and lines of its inverse transform, each at the most any tile needs of it, its code-block decoder's flags and magnitudes at the largest code-block the coding styles allow, what it keeps for each component of a tile, whichever it decodes, and the planes upsampling and a colour conversion make, with a conversion's tables; spread over threads, a code-block decoder per thread, the rows of code-blocks decoded ahead, each thread's copy of the codewords of the tile's largest code-block, counted as each tile is laid out, and the locks the threads share, counted at the most any system takes for one | 1 GiB |
+| `max_decoded_bytes` | the memory a decode takes for samples: its output, or the caller's buffer standing for it, its working planes, those of tiles decoded whole included, the strips and lines of its inverse transform, each at the most any tile needs of it, its code-block decoder's flags and magnitudes, each at the most any code-block the coding styles allow needs of it, what it keeps for each component of a tile, whichever it decodes, and the planes upsampling and a colour conversion make, with a conversion's tables; spread over threads, a code-block decoder per thread, the rows of code-blocks decoded ahead, each thread's copy of the codewords of the tile's largest code-block, counted as each tile is laid out, and the locks the threads share, counted at the most any system takes for one | 1 GiB |
 | `max_progression_volumes` | the progression volumes a tile's walk through its packets takes from its POC segments, each of which costs a step for every component and resolution it covers | 9,361, the most one POC segment holds |
 
 Each but `max_progression_volumes` is refused with `Error::LimitExceeded`.
@@ -77,6 +77,12 @@ the line-based transform is decoded whole.
 A decode reserves its output and working planes before it fills them.
 Where the system refuses that memory, the decode fails with
 `Error::OutOfMemory` rather than aborting.
+
+A decoder reuses working buffers between decodes. Before a changed
+decode, it releases retained buffers if keeping them alongside the new
+decode's memory budget would exceed the current codestream's limits.
+Consecutive successful decodes of the same parsed codestream and its
+parsed data with the same request keep reusing those buffers.
 
 The limits bound a decode's memory, and its time only through it. A
 decode decodes every coding pass the packet headers give a code-block,

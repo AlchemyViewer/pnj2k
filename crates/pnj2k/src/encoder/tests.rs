@@ -109,7 +109,7 @@ fn layers_land_on_their_sizes() {
         .weighting(Weighting::Off);
     let mut enc = Encoder::new(params);
     let bytes = enc.encode(&image).unwrap();
-    let report = enc.report.clone();
+    let report = enc.working.report.clone();
     assert_eq!(
         report.targets,
         [Some(600), Some(2000), Some(8000), Some(24576)]
@@ -180,7 +180,8 @@ fn skipping_passes_leaves_every_layer_as_it_was() {
             params.skip_passes = skip;
             let mut enc = Encoder::new(params);
             let bytes = enc.encode(&image).unwrap();
-            enc.report
+            enc.working
+                .report
                 .ends
                 .iter()
                 .map(|&e| {
@@ -321,13 +322,13 @@ fn a_lossless_first_layer_holds_the_image_however_many_blocks_end_in_nothing() {
             .content(Content::Data);
         let mut enc = Encoder::new(params);
         let bytes = enc.encode(&image).unwrap();
-        let first = enc.report.ends[0] as usize;
+        let first = enc.working.report.ends[0] as usize;
         let (out, ..) = decode_in(&bytes[..first], 0, Mode::Lenient);
         let q = psnr(&out, &px);
         assert!(
             q > 40.0,
             "d = {d}: layer 1 of {first} bytes at {q} dB, threshold {}",
-            enc.report.thresholds[0]
+            enc.working.report.thresholds[0]
         );
     }
 }
@@ -433,6 +434,63 @@ fn encoding_into_a_buffer_reuses_it() {
 }
 
 #[test]
+fn encoding_errors_preserve_parameters_and_the_previous_report() {
+    let pixels = texture(8, 8, 1, 9);
+    let image = ImageRef::new(&pixels, 8, 8, 8, 1);
+    let params = EncodeParams::new()
+        .reversible(true)
+        .roi(Roi::new().mask(8, 8, vec![true; 64]));
+    let mut enc = Encoder::new(params);
+    let expected = enc.encode(&image).unwrap();
+    let report = enc.working.report.clone();
+    let mask_address = enc
+        .params()
+        .roi
+        .as_ref()
+        .unwrap()
+        .mask
+        .as_ref()
+        .unwrap()
+        .2
+        .as_ptr();
+    let small = ImageRef::new(&pixels, 2, 2, 2, 1);
+    let component = [ComponentRef::new(&pixels[..], 2, 2, 2)];
+    let small_planes = Components::new(2, 2, &component);
+    for planar in [false, true] {
+        let mut out = expected.clone();
+        let result = if planar {
+            enc.encode_components_into(&small_planes, &mut out)
+        } else {
+            enc.encode_into(&small, &mut out)
+        };
+        assert!(matches!(result, Err(Error::InvalidParameter(_))));
+        assert!(out.is_empty());
+        assert_eq!(enc.working.report.ends, report.ends);
+        assert_eq!(enc.working.report.targets, report.targets);
+        assert_eq!(enc.working.report.thresholds, report.thresholds);
+        assert_eq!(
+            enc.params()
+                .roi
+                .as_ref()
+                .unwrap()
+                .mask
+                .as_ref()
+                .unwrap()
+                .2
+                .as_ptr(),
+            mask_address
+        );
+        assert_eq!(enc.encode(&image).unwrap(), expected);
+    }
+    let component = [ComponentRef::new(&pixels[..], 8, 8, 8)];
+    assert_eq!(
+        enc.encode_components(&Components::new(8, 8, &component))
+            .unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn a_lossless_normal_map_keeps_the_smaller_transform() {
     let (w, h) = (96u32, 80u32);
     let grey: Vec<u8> = texture(w, h, 1, 3).iter().flat_map(|&v| [v; 3]).collect();
@@ -452,7 +510,7 @@ fn a_lossless_normal_map_keeps_the_smaller_transform() {
             let mut enc = Encoder::new(lossless.clone().content(content));
             (
                 enc.encode(&image).unwrap().len(),
-                enc.report.colour_transform,
+                enc.working.report.colour_transform,
             )
         };
         let (on, _) = len(Content::Colour);
@@ -495,7 +553,7 @@ fn a_huge_rate_ends_the_layers_at_the_largest_size_a_target_holds() {
     for rate in [1e30, f64::MAX] {
         let mut enc = Encoder::new(EncodeParams::second_life().rate(rate));
         enc.encode(&image).unwrap();
-        let targets = &enc.report.targets;
+        let targets = &enc.working.report.targets;
         assert_eq!(targets.len(), 13, "{rate}: {targets:?}");
         assert_eq!(targets[11], Some(2000 << 20), "{rate}");
         assert_eq!(targets[12], Some(u64::from(u32::MAX)), "{rate}");
@@ -503,7 +561,7 @@ fn a_huge_rate_ends_the_layers_at_the_largest_size_a_target_holds() {
     // A share below the first layer still gives it.
     let mut enc = Encoder::new(EncodeParams::second_life().rate(1e-9));
     enc.encode(&image).unwrap();
-    assert_eq!(enc.report.targets, [Some(600)]);
+    assert_eq!(enc.working.report.targets, [Some(600)]);
 }
 
 #[test]
@@ -596,7 +654,7 @@ fn bypass_encodes_decode_at_every_layer() {
                 .block_style(style);
             let mut enc = Encoder::new(params);
             let bytes = enc.encode(&image).unwrap();
-            (bytes, enc.report.clone())
+            (bytes, enc.working.report.clone())
         };
         let ((bytes, report), (plain, plain_report)) = (encode(true), encode(false));
         let at = format!("{w}x{h}x{n} reversible {reversible}");
@@ -630,7 +688,7 @@ fn a_layer_its_empty_packets_overshoot_takes_nothing() {
     let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
     let mut enc = Encoder::new(EncodeParams::second_life());
     let bytes = enc.encode(&image).unwrap();
-    let report = &enc.report;
+    let report = &enc.working.report;
     assert_eq!(report.targets, [Some(600), Some(2000), Some(2011)]);
     assert!(report.ends[2] > 2011);
     check_layer_ends(report).unwrap();
@@ -664,7 +722,7 @@ proptest! {
         }
         // Every layer within its size, or empty where its packets alone
         // overshoot it, as a last layer just past the one before can.
-        let checked = check_layer_ends(&enc.report);
+        let checked = check_layer_ends(&enc.working.report);
         prop_assert!(checked.is_ok(), "{}", checked.unwrap_err());
     }
 }
@@ -776,5 +834,31 @@ fn a_later_smaller_target_skips_no_pass_an_earlier_layer_takes() {
         let bytes = Encoder::new(params).encode(&image).unwrap();
         let (decoded, _, _) = decode_all(&bytes, 0);
         assert!(decoded == px, "{layers:?}");
+    }
+}
+
+/// An automatic normal-map encode codes with the colour transform off
+/// where the transform cannot represent the image's coefficients: here a
+/// signed 38-bit image whose transformed components would need more bits
+/// than a codestream holds, which codes exactly without it.
+#[test]
+fn a_normal_map_the_transform_cannot_represent_codes_without_it() {
+    let values: [[i64; 1]; 3] = [[1 << 36], [-(1 << 36)], [1 << 36]];
+    let comps: Vec<_> = values
+        .iter()
+        .map(|v| ComponentRef::new(&v[..], 1, 1, 1).precision(38, true))
+        .collect();
+    let params = EncodeParams::new()
+        .reversible(true)
+        .content(Content::Normal);
+    let bytes = Encoder::new(params)
+        .encode_components(&Components::new(1, 1, &comps))
+        .unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, &bytes, &DecodeRequest::new())
+        .unwrap();
+    for (plane, v) in planes.planes().iter().zip(&values) {
+        assert_eq!(plane.get(0, 0), v[0]);
     }
 }

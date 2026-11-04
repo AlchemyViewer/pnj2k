@@ -288,6 +288,270 @@ fn least_limit(
 /// A decode of a codestream by a fresh decoder.
 type Decode = fn(&mut Decoder, &Codestream, &[u8]) -> Result<(), Error>;
 
+/// Limits that permit a fresh decoder to complete this request.
+fn request_limits(data: &[u8], req: &DecodeRequest<'_>) -> Limits {
+    let decode = |cs: &Codestream| Decoder::new().decode(cs, data, req).map(drop);
+    Limits::default()
+        .max_decoded_bytes(least_limit(data, Limits::max_decoded_bytes, &decode))
+        .max_layout_bytes(least_limit(data, Limits::max_layout_bytes, &decode))
+}
+
+/// A sequence keeps every old buffer in the measurement. Measuring each
+/// decode's new allocations alone would miss the storage already retained.
+fn sequence_within_limits(cases: &[(&[u8], DecodeRequest<'_>)]) {
+    let mut limits = Limits::default().max_decoded_bytes(0).max_layout_bytes(0);
+    for (data, req) in cases {
+        let needed = request_limits(data, req);
+        limits.max_decoded_bytes = limits.max_decoded_bytes.max(needed.max_decoded_bytes);
+        limits.max_layout_bytes = limits.max_layout_bytes.max(needed.max_layout_bytes);
+    }
+    let streams: Vec<_> = cases
+        .iter()
+        .map(|(data, _)| Codestream::parse_with_limits(data, Mode::Strict, limits).unwrap())
+        .collect();
+    let expected: Vec<_> = cases
+        .iter()
+        .zip(&streams)
+        .map(|((data, req), cs)| Decoder::new().decode(cs, data, req).unwrap())
+        .collect();
+    let base = ALL_HELD.load(Ordering::Relaxed);
+    let mut decoder = Decoder::new();
+    let limit = limits.max_decoded_bytes + limits.max_layout_bytes;
+    for (i, ((data, req), cs)) in cases.iter().zip(&streams).enumerate() {
+        ALL_PEAK.store(ALL_HELD.load(Ordering::Relaxed), Ordering::Relaxed);
+        let image = decoder.decode(cs, data, req).unwrap();
+        let held = ALL_PEAK.load(Ordering::Relaxed).saturating_sub(base);
+        assert_eq!(image, expected[i]);
+        assert!(
+            held as u64 <= limit,
+            "decode {i} of a reused decoder held {held} under limit {limit}"
+        );
+    }
+    // The last decode warmed this exact request. Budget enforcement must
+    // preserve those useful buffers even under the small limits above.
+    let (data, req) = cases.last().unwrap();
+    let cs = streams.last().unwrap();
+    let expected = expected.last().unwrap();
+    let mut pixels = vec![0; expected.as_u8().unwrap().len()];
+    let before = all_allocations();
+    decoder
+        .decode_into(
+            cs,
+            data,
+            req,
+            ImageMut::new(
+                &mut pixels,
+                expected.width(),
+                expected.height(),
+                expected.width() as usize * expected.format().channels(),
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        all_allocations() - before,
+        0,
+        "a warm decode under tight limits"
+    );
+    assert_eq!(pixels, expected.as_u8().unwrap());
+}
+
+/// Switching between the line transform's sample types must not let old
+/// chains evade the next request's memory limit.
+#[test]
+fn a_reused_decoder_counts_buffers_of_previous_sample_types() {
+    let _turn = turn();
+    let reversible = texture(2048, 64, 1, true, 7);
+    let irreversible = texture(2048, 64, 1, false, 7);
+    let samples: Vec<u16> = picture(2048, 64, 1, 7)
+        .into_iter()
+        .map(|v| u16::from(v) * 257)
+        .collect();
+    let component = ComponentRef::new(&samples[..], 2048, 64, 2048);
+    let wide = Encoder::new(EncodeParams::new().reversible(true))
+        .encode_components(&Components::new(2048, 64, &[component]))
+        .unwrap();
+
+    sequence_within_limits(&[
+        (&reversible, DecodeRequest::new()),
+        (&irreversible, DecodeRequest::new()),
+        (&reversible, DecodeRequest::new()),
+    ]);
+    sequence_within_limits(&[
+        (&irreversible, DecodeRequest::new()),
+        (&wide, DecodeRequest::new().format(PixelFormat::Gray8)),
+        (&reversible, DecodeRequest::new()),
+        (&irreversible, DecodeRequest::new()),
+    ]);
+}
+
+/// A smaller request may lower the budget after a larger parallel decode.
+/// Its returned image and retained decoder state must fit the new limits,
+/// including buffers and workers that only the previous request needed.
+#[test]
+fn a_reused_decoder_releases_storage_when_limits_tighten() {
+    let _turn = turn();
+    let large = texture(1024, 256, 3, false, 9);
+    let small = texture(64, 64, 1, true, 8);
+    let req = DecodeRequest::new();
+    let limits = request_limits(&small, &req);
+    let large_cs = Codestream::parse(&large, Mode::Strict).unwrap();
+    let small_cs = Codestream::parse_with_limits(&small, Mode::Strict, limits).unwrap();
+    let expected = Decoder::new().decode(&small_cs, &small, &req).unwrap();
+    let threads = pnj2k::ScopedThreads::new(4);
+    let base = ALL_HELD.load(Ordering::Relaxed);
+    let mut decoder = Decoder::new();
+    drop(
+        decoder
+            .decode(&large_cs, &large, &DecodeRequest::new().executor(&threads))
+            .unwrap(),
+    );
+    let limit = limits.max_decoded_bytes + limits.max_layout_bytes;
+    let previously_held = ALL_HELD.load(Ordering::Relaxed).saturating_sub(base);
+    assert!(previously_held as u64 > limit, "the budget must tighten");
+    let image = decoder.decode(&small_cs, &small, &req).unwrap();
+    let held = ALL_HELD.load(Ordering::Relaxed).saturating_sub(base);
+    assert_eq!(image, expected);
+    assert!(held as u64 <= limit, "retained {held} under limit {limit}");
+}
+
+/// Cloning a parse preserves its reusable state; extending only one clone
+/// and alternating it with the original must still charge retained buffers.
+#[test]
+fn a_reused_decoder_tracks_cloned_and_extended_codestreams() {
+    let _turn = turn();
+    let data = texture(512, 64, 1, false, 6);
+    let req = DecodeRequest::new();
+    let limits = request_limits(&data, &req);
+    let prefix = &data[..data.len() / 2];
+    let original = Codestream::parse_with_limits(prefix, Mode::Lenient, limits).unwrap();
+    let mut extended = original.clone();
+    extended.extend(&data).unwrap();
+    let cases = [
+        (&original, prefix),
+        (&extended, &data[..]),
+        (&original, &data[..]),
+        (&extended, &data[..]),
+    ];
+    let expected: Vec<_> = cases
+        .iter()
+        .map(|(cs, bytes)| Decoder::new().decode(cs, bytes, &req).unwrap())
+        .collect();
+    let base = ALL_HELD.load(Ordering::Relaxed);
+    let mut decoder = Decoder::new();
+    for (i, (cs, bytes)) in cases.iter().enumerate() {
+        ALL_PEAK.store(ALL_HELD.load(Ordering::Relaxed), Ordering::Relaxed);
+        let image = decoder.decode(cs, bytes, &req).unwrap();
+        let held = ALL_PEAK.load(Ordering::Relaxed).saturating_sub(base);
+        assert_eq!(image, expected[i]);
+        assert!(held as u64 <= limits.max_decoded_bytes + limits.max_layout_bytes);
+    }
+    let same_parse = extended.clone();
+    let last = expected.last().unwrap();
+    let mut out = vec![0; last.as_u8().unwrap().len()];
+    let before = all_allocations();
+    decoder
+        .decode_into(
+            &same_parse,
+            &data,
+            &req,
+            ImageMut::new(&mut out, last.width(), last.height(), last.width() as usize),
+        )
+        .unwrap();
+    assert_eq!(all_allocations() - before, 0, "cloning a warm parse");
+    assert_eq!(out, last.as_u8().unwrap());
+}
+
+/// Error exits must not prevent a subsequent valid request from reclaiming
+/// or reusing scratch under its tight budget.
+#[test]
+fn a_reused_decoder_recovers_after_cancelled_and_invalid_requests() {
+    let _turn = turn();
+    let data = texture(512, 64, 1, true, 3);
+    let req = DecodeRequest::new();
+    let limits = request_limits(&data, &req);
+    let cs = Codestream::parse_with_limits(&data, Mode::Strict, limits).unwrap();
+    let expected = Decoder::new().decode(&cs, &data, &req).unwrap();
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let base = ALL_HELD.load(Ordering::Relaxed);
+    let mut decoder = Decoder::new();
+    drop(decoder.decode(&cs, &data, &req).unwrap());
+    for (bad, cancellation) in [
+        (DecodeRequest::new().cancel(&cancelled), true),
+        (DecodeRequest::new().format(PixelFormat::Rgb8), false),
+    ] {
+        let result = decoder.decode(&cs, &data, &bad);
+        assert!(matches!(
+            (&result, cancellation),
+            (Err(Error::Cancelled), true) | (Err(Error::InvalidRequest(_)), false)
+        ));
+        ALL_PEAK.store(ALL_HELD.load(Ordering::Relaxed), Ordering::Relaxed);
+        let image = decoder.decode(&cs, &data, &req).unwrap();
+        let held = ALL_PEAK.load(Ordering::Relaxed).saturating_sub(base);
+        assert_eq!(image, expected);
+        assert!(held as u64 <= limits.max_decoded_bytes + limits.max_layout_bytes);
+    }
+}
+
+/// A tile decoded whole adds its working planes after the initial header
+/// budget. Old line buffers must not make that later check reject a decode
+/// that fits once those buffers are released.
+#[test]
+fn a_reused_decoder_releases_buffers_for_a_late_tile_budget() {
+    let _turn = turn();
+    let lines = texture(128, 64, 1, true, 8);
+    let deep = region_of_interest(256);
+    sequence_within_limits(&[
+        (&lines, DecodeRequest::new()),
+        (&deep, DecodeRequest::new()),
+        (&lines, DecodeRequest::new()),
+    ]);
+    let pixels = picture(256, 256, 1, 8);
+    let same_layout = Encoder::new(EncodeParams::new().reversible(true).levels(1))
+        .encode(&ImageRef::new(&pixels, 256, 256, 256, 1))
+        .unwrap();
+    sequence_within_limits(&[
+        (&same_layout, DecodeRequest::new()),
+        (&deep, DecodeRequest::new()),
+        (&same_layout, DecodeRequest::new()),
+    ]);
+}
+
+/// Image validation can borrow a large parameter set before any samples
+/// are encoded; rejecting the image must not first copy its ROI mask.
+#[test]
+fn rejected_encodes_do_not_copy_large_parameters() {
+    let _turn = turn();
+    let params = EncodeParams::new().levels(0).roi(pnj2k::Roi::new().mask(
+        1024,
+        1024,
+        vec![true; 1024 * 1024],
+    ));
+    let mut encoder = Encoder::new(params);
+    let pixels = [12u8; 4];
+    let image = ImageRef::new(&pixels, 2, 2, 2, 1);
+    let component = [ComponentRef::new(&pixels[..], 2, 2, 2)];
+    let planes = Components::new(2, 2, &component);
+    for planar in [false, true] {
+        let mut out = vec![99; 16];
+        let (result, held) = peak(|| {
+            if planar {
+                encoder.encode_components_into(&planes, &mut out)
+            } else {
+                encoder.encode_into(&image, &mut out)
+            }
+        });
+        assert!(
+            matches!(result, Err(Error::InvalidParameter(_))),
+            "{result:?}"
+        );
+        assert!(out.is_empty());
+        assert!(
+            held < 64 * 1024,
+            "copied large parameters: peak {held} bytes, planar={planar}"
+        );
+    }
+}
+
 /// Under the smallest limits it is allowed, a fresh decoder, every thread
 /// of a decode spread over four counted, holds no more than those limits
 /// together at once, `max_decoded_bytes` for its samples
@@ -350,6 +614,7 @@ fn a_decode_holds_no_more_than_its_limit() {
         ("lossy RGB of 64x64 blocks", texture(192, 128, 3, false, 9)),
         ("tiles of both wavelets", mixed_tiles()),
         ("a narrow tile, then a wide one", offset_tiles()),
+        ("lossless RGB, one component's region", component_roi()),
     ];
     for (name, data) in &streams {
         holds_within_limits(name, data, &decodes, running);
@@ -653,6 +918,22 @@ fn offset_tiles() -> Vec<u8> {
     }
     b.extend_from_slice(&[0xFF, 0xD9]);
     b
+}
+
+/// A lossless RGB texture whose region of interest is in its second
+/// component alone, so that its shift takes that component, and not the
+/// others, past the bit-planes of 16-bit samples; the colour transform
+/// then decodes all three in 32 bits.
+fn component_roi() -> Vec<u8> {
+    let (width, height) = (256, 128);
+    let pixels = picture(width, height, 3, 11);
+    let image = ImageRef::new(&pixels, width, height, width as usize * 3, 3);
+    let roi = pnj2k::Roi::new().rect(32, 16, 64, 48).components(&[1]);
+    let params = EncodeParams::second_life()
+        .reversible(true)
+        .content(Content::Colour)
+        .roi(roi);
+    Encoder::new(params).encode(&image).unwrap()
 }
 
 /// One 8-bit component of `side` by `side` in one tile, one level of the

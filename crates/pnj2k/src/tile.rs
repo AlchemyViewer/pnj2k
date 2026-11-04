@@ -353,6 +353,11 @@ pub(crate) fn items<T>(n: u64) -> u64 {
     n.saturating_mul(size_of::<T>() as u64)
 }
 
+/// The extra storage needed for `len` items beside what `v` already holds.
+fn growth<T>(v: &Vec<T>, len: u64) -> u64 {
+    items::<T>(len.saturating_sub(v.capacity() as u64))
+}
+
 /// The code-blocks of subband `band` that precinct `(i, j)` of resolution
 /// `res` holds, as columns and rows `(x0, y0, x1, y1)` of the subband's
 /// code-block grid, ends exclusive: none where the precinct does not reach
@@ -468,13 +473,19 @@ impl Tile {
             bands += 3 * levels + 1;
         }
         // With the lists a walk over the tile's packets keeps for each
-        // resolution.
-        let mut bytes = items::<TileComp>(p.comps.len() as u64)
+        // resolution, which the limit counts beside the tile's own storage.
+        let walk = Walk::bytes_for(resolutions);
+        let headers = items::<TileComp>(p.comps.len() as u64)
             .saturating_add(items::<Res>(resolutions))
-            .saturating_add(Walk::bytes_for(resolutions))
-            .saturating_add(items::<Band>(bands))
-            .saturating_add(empty_bytes(self.empty.capacity() as u64));
-        check(bytes)?;
+            .saturating_add(walk)
+            .saturating_add(items::<Band>(bands));
+        check(headers.saturating_add(empty_bytes(self.empty.len() as u64)))?;
+        self.make_room(limit, |tile| {
+            walk.saturating_add(growth(&tile.comps, p.comps.len() as u64))
+                .saturating_add(growth(&tile.resolutions, resolutions))
+                .saturating_add(growth(&tile.bands, bands))
+        })?;
+        let mut bytes = headers.saturating_add(empty_bytes(self.empty.capacity() as u64));
         self.comps.reserve_exact(p.comps.len());
         self.resolutions.reserve_exact(resolutions as usize);
         self.bands.reserve_exact(bands as usize);
@@ -581,7 +592,14 @@ impl Tile {
             check(bytes.saturating_add(TagTrees::bytes_for(2 * precinct_bands, levels, nodes)))?;
         }
         // Make the code-blocks and precincts only once every count has
-        // passed its limit.
+        // passed its limit. Each old array can be larger than the new
+        // layout needs, so their capacities must also fit together.
+        self.make_room(limit, |tile| {
+            walk.saturating_add(growth(&tile.blocks, blocks))
+                .saturating_add(growth(&tile.precincts, precincts))
+                .saturating_add(growth(&tile.precinct_bands, precinct_bands))
+                .saturating_add(tile.tags.growth(2 * precinct_bands, levels, nodes))
+        })?;
         self.blocks.reserve_exact(blocks as usize);
         self.precincts.reserve_exact(precincts as usize);
         self.precinct_bands.reserve_exact(precinct_bands as usize);
@@ -650,7 +668,35 @@ impl Tile {
         }
     }
 
-    /// The bytes the layout holds: everything but the contributions.
+    /// Checks the retained layout and `extra` bytes needed for its next
+    /// allocations. Discards unused capacity only where keeping it would
+    /// exceed the limit, preserving the layout already built.
+    fn make_room(&mut self, limit: u64, extra: impl Fn(&Self) -> u64) -> Result<(), Error> {
+        if self.layout_bytes().saturating_add(extra(self)) > limit {
+            self.shrink_to_fit();
+        }
+        limits::check(
+            "layout bytes in a tile",
+            self.layout_bytes().saturating_add(extra(self)),
+            limit,
+        )
+    }
+
+    /// Releases unused capacity without changing the layout or packet state.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.comps.shrink_to_fit();
+        self.resolutions.shrink_to_fit();
+        self.bands.shrink_to_fit();
+        self.precincts.shrink_to_fit();
+        self.precinct_bands.shrink_to_fit();
+        self.blocks.shrink_to_fit();
+        self.contributions.shrink_to_fit();
+        self.broken.shrink_to_fit();
+        self.tags.shrink_to_fit();
+        self.empty.shrink_to_fit();
+    }
+
+    /// The bytes the layout holds, including its contributions.
     pub(crate) fn layout_bytes(&self) -> u64 {
         fn held<T>(v: &Vec<T>) -> u64 {
             items::<T>(v.capacity() as u64)
@@ -732,6 +778,53 @@ impl Tile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Capacity an earlier layout left is kept only where it fits the
+    /// limit beside the packet walk the limit also counts, so a layout at
+    /// its least limit keeps no more than a fresh one.
+    #[test]
+    fn kept_capacity_fits_beside_the_walk() {
+        use crate::{EncodeParams, Encoder, ImageRef, Mode};
+
+        let pixels = [128u8; 64 * 64];
+        let bytes = Encoder::new(EncodeParams::new().reversible(true).levels(2))
+            .encode(&ImageRef::new(&pixels, 64, 64, 64, 1))
+            .unwrap();
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let (p, rect) = (cs.tile_params(0), cs.siz.tile_rect(0));
+        let lay = |tile: &mut Tile, limit: u64| {
+            let limits = Limits::default().max_layout_bytes(limit);
+            tile.lay(&cs.siz, &limits, rect, p, true)
+        };
+        // The least limit a fresh layout takes.
+        let (mut low, mut high) = (0u64, 1 << 30);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if lay(&mut Tile::default(), mid).is_ok() {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        let limit = low;
+        let mut fresh = Tile::default();
+        lay(&mut fresh, limit).unwrap();
+        let walk = Walk::bytes_for(fresh.resolutions.len() as u64);
+        assert!(walk > 0);
+        // Every amount of spare code-block capacity up to past the walk's.
+        let most = walk as usize / size_of::<CodeBlock>() + 2;
+        for spare in 1..=most {
+            let mut tile = Tile::default();
+            lay(&mut tile, u64::MAX).unwrap();
+            tile.blocks.reserve_exact(spare);
+            lay(&mut tile, limit).unwrap();
+            assert!(
+                tile.layout_bytes() + walk <= limit,
+                "{spare} spare blocks: {} laid out and {walk} walked under {limit}",
+                tile.layout_bytes()
+            );
+        }
+    }
 
     #[test]
     fn subbands_follow_b5() {

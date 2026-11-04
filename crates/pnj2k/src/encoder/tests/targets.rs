@@ -92,7 +92,7 @@ fn slope_targets_take_more_passes_as_they_fall() {
     ];
     let mut enc = Encoder::new(EncodeParams::new().layers(&layers));
     let bytes = enc.encode(&image).unwrap();
-    let ends = enc.report.ends.clone();
+    let ends = enc.working.report.ends.clone();
     assert!(ends.windows(2).all(|e| e[0] < e[1]), "{ends:?}");
     for (l, mse) in [20.0, 4.0, 1.0].into_iter().enumerate() {
         let q = decoded_psnr(&bytes, &px, l as u16 + 1);
@@ -120,7 +120,7 @@ fn targets_of_every_kind_mix_and_never_rise() {
     ];
     let mut enc = Encoder::new(EncodeParams::new().reversible(true).layers(&layers));
     let bytes = enc.encode(&image).unwrap();
-    let report = enc.report.clone();
+    let report = enc.working.report.clone();
     assert!(
         report.thresholds.windows(2).all(|t| t[0] >= t[1]),
         "{:?}",

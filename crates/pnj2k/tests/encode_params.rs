@@ -27,7 +27,7 @@ fn decode_everywhere(bytes: &[u8], layers: u16) -> Result<Vec<Vec<i64>>, TestCas
             span(x0, x1, dx) && span(y0, y1, dy)
         })
     };
-    for reduce in (0..=cs.min_levels().min(3)).filter(|&r| holds(r)) {
+    for reduce in (0..=cs.min_levels()).filter(|&r| holds(r)) {
         for l in 1..=layers {
             let req = DecodeRequest::new().reduce(reduce).layers(l);
             dec.decode_planes(&cs, bytes, &req)

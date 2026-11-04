@@ -214,6 +214,21 @@ pub(crate) struct Scratch {
     packets: usize,
 }
 
+impl Scratch {
+    pub(crate) fn held_bytes(&self) -> u64 {
+        use crate::limits::held;
+        held(&self.parts)
+            + held(&self.packed)
+            + held(&self.entries)
+            + held(&self.lens)
+            + self.walk.held_bytes()
+            + held(&self.log)
+            + held(&self.held)
+            + self.ends.as_ref().map_or(0, held)
+            + held(&self.packed_from)
+    }
+}
+
 /// Where a resumable read stopped: the tile-part, byte and packed-header
 /// position to read on from, and the changes made from the packet there
 /// on, to put back before reading again from it.
@@ -944,11 +959,15 @@ impl Reader<'_, '_> {
                         tile.blocks[bi].closed = true;
                     } else {
                         // The list doubles as it grows, counted with the
-                        // layout before it does.
+                        // layout before it does, and with the walk the
+                        // limit counts beside the layout as laying it out
+                        // does, so that a layout kept for the same tile
+                        // again fits as it did.
                         let list = &tile.contributions;
                         if list.len() == list.capacity() {
                             let more = list.capacity().max(4);
-                            let bytes = tile
+                            let walk = Walk::bytes_for(tile.resolutions.len() as u64);
+                            let mut bytes = tile
                                 .layout_bytes()
                                 .saturating_add(items::<Contribution>(more as u64));
                             let limit = self.cs.limits.max_layout_bytes;
@@ -957,11 +976,21 @@ impl Reader<'_, '_> {
                             // bounds together as the list grows.
                             let t = self.tile as usize;
                             let others = self.s.held.get(t).map_or(0, |&h| self.s.held_total - h);
-                            let checked = limits::check("layout bytes in a tile", bytes, limit)
-                                .and_then(|()| {
-                                    let total = others.saturating_add(bytes);
-                                    limits::check("layout bytes across tiles", total, limit)
-                                });
+                            if bytes.saturating_add(others).saturating_add(walk) > limit {
+                                tile.shrink_to_fit();
+                                bytes = tile
+                                    .layout_bytes()
+                                    .saturating_add(items::<Contribution>(more as u64));
+                            }
+                            let checked = limits::check(
+                                "layout bytes in a tile",
+                                bytes.saturating_add(walk),
+                                limit,
+                            )
+                            .and_then(|()| {
+                                let total = others.saturating_add(bytes).saturating_add(walk);
+                                limits::check("layout bytes across tiles", total, limit)
+                            });
                             if let Err(e) = checked {
                                 self.error = Some(e);
                                 return ControlFlow::Break(());

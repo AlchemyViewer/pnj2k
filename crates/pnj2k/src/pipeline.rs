@@ -300,13 +300,33 @@ impl Ctx<'_> {
             tile: self.tile,
             layers: self.layers,
         };
-        match decode_block(self.t1, self.gather, &input, band, cb, roi, style) {
-            Some(faults) => {
-                self.report(faults)?;
-                Ok(true)
-            }
-            None => Ok(false),
+        // Workers reserve their largest block before starting. This path
+        // gathers and reserves each block as it comes, so Tier-1's
+        // infallible inner loops only write into storage whose allocation
+        // already succeeded; where workers made room for every block, the
+        // reservation finds it already there.
+        self.gather.clear();
+        let Some(planes) = block_planes(band, cb, roi) else {
+            return Ok(false);
+        };
+        if cb.passes == 0 {
+            return Ok(false);
         }
+        let mut needs = Needs::default();
+        for c in taken(&input, cb) {
+            self.gather.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+            self.gather.push(*c);
+            needs.add(c);
+        }
+        if needs.passes == 0 {
+            return Ok(false);
+        }
+        let mut room = tier1::Room::default();
+        needs.room(&mut room, cb, planes, style);
+        self.t1.reserve(&room)?;
+        let faults = decode_gathered(self.t1, self.gather, &input, band, cb, planes, style);
+        self.report(faults)?;
+        Ok(true)
     }
 
     /// Warns of what went wrong in a code-block decoded.
@@ -358,32 +378,104 @@ pub(crate) fn decode_block(
     style: u8,
 ) -> Option<Faults> {
     gather.clear();
-    let mut passes = 0u32;
-    if cb.passes > 0 {
-        for c in input.tile.block_contributions(cb) {
-            if c.layer >= input.layers {
-                break;
-            }
-            passes += u32::from(c.passes);
-            gather.push(*c);
-        }
-    }
-    let planes = band.mb + roi as i32 - i32::from(cb.zero_planes);
-    if passes == 0 || planes <= 0 {
+    let planes = block_planes(band, cb, roi)?;
+    if cb.passes == 0 {
         return None;
     }
+    let mut passes = 0u32;
+    for c in taken(input, cb) {
+        passes += u32::from(c.passes);
+        gather.push(*c);
+    }
+    (passes > 0).then(|| decode_gathered(t1, gather, input, band, cb, planes, style))
+}
+
+/// Decodes code-block `cb` of `band`, of `planes` bit-planes, from the
+/// contributions `gather` holds of it.
+fn decode_gathered(
+    t1: &mut tier1::Decoder,
+    gather: &[Contribution],
+    input: &Input<'_>,
+    band: &Band,
+    cb: &CodeBlock,
+    planes: u32,
+    style: u8,
+) -> Faults {
     let blk = Block {
         width: cb.rect.width(),
         height: cb.rect.height(),
         orient: band.orient,
         style,
-        planes: planes as u32,
+        planes,
         contributions: gather,
     };
     let faults = t1.decode(input.data, &blk);
     #[cfg(test)]
     BLOCKS_DECODED.with(|n| n.set(n.get() + 1));
-    Some(faults)
+    faults
+}
+
+/// The bit-planes code-block `cb` of `band` codes under a region-of-interest
+/// shift of `roi`, or `None` where it codes none and is left undecoded.
+pub(crate) fn block_planes(band: &Band, cb: &CodeBlock, roi: u32) -> Option<u32> {
+    let planes = band.mb + roi as i32 - i32::from(cb.zero_planes);
+    u32::try_from(planes).ok().filter(|&p| p > 0)
+}
+
+/// Code-block `cb`'s contributions in the layers a decode of `input` takes.
+pub(crate) fn taken<'t>(
+    input: &Input<'t>,
+    cb: &CodeBlock,
+) -> impl Iterator<Item = &'t Contribution> + 't {
+    let layers = input.layers;
+    input
+        .tile
+        .block_contributions(cb)
+        .take_while(move |c| c.layer < layers)
+}
+
+/// What a code-block's contributions ask of Tier-1, summed as they are
+/// taken.
+pub(crate) struct Needs {
+    /// The contributions.
+    pub(crate) count: usize,
+    /// The coding passes they hold.
+    pub(crate) passes: u32,
+    bytes: usize,
+    segments: usize,
+    /// Whether they are all of one codeword segment.
+    one_segment: bool,
+}
+
+impl Default for Needs {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            passes: 0,
+            bytes: 0,
+            segments: 0,
+            one_segment: true,
+        }
+    }
+}
+
+impl Needs {
+    pub(crate) fn add(&mut self, c: &Contribution) {
+        self.bytes += c.len as usize;
+        self.segments += usize::from(c.new_segment);
+        self.one_segment &= self.count == 0 || !c.new_segment;
+        self.passes += u32::from(c.passes);
+        self.count += 1;
+    }
+
+    /// Adds to `room` what decoding code-block `cb`, of `planes` bit-planes
+    /// and code-block style `style`, takes: the decoder it goes to, as
+    /// [`decode_block`] decodes it.
+    pub(crate) fn room(&self, room: &mut tier1::Room, cb: &CodeBlock, planes: u32, style: u8) {
+        let (w, h) = (cb.rect.width(), cb.rect.height());
+        let fast = tier1::goes_fast(w, h, style, planes, self.one_segment);
+        room.add(w, h, self.bytes, self.segments, fast);
+    }
 }
 
 /// Coefficient `(x, y)` of the block `t1` last decoded under a
@@ -812,18 +904,35 @@ fn high((n0, n1): (u32, u32)) -> (u32, u32) {
 }
 
 impl<T: Lane> Chain<T> {
+    /// Reserved storage, including levels and strips kept from earlier decodes.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        use crate::limits::held;
+        held(&self.levels)
+            + held(&self.strips)
+            + self
+                .levels
+                .iter()
+                .map(|l| held(&l.ring) + held(&l.lo) + held(&l.hi))
+                .sum::<u64>()
+            + self.strips.iter().map(|s| held(&s.samples)).sum::<u64>()
+    }
+
     /// Lays the chain out for a tile-component.
     pub(crate) fn setup(&mut self, s: &Setup<'_>, ops: &Ops<T>, fixed: bool) -> Result<(), Error> {
         let res = s.tile.comp_resolutions(s.comp);
         let top = usize::from(s.top);
         self.level_count = top;
         if self.levels.len() < top {
-            self.levels.reserve_exact(top - self.levels.len());
+            self.levels
+                .try_reserve_exact(top - self.levels.len())
+                .map_err(|_| Error::OutOfMemory)?;
             self.levels.resize_with(top, Level::default);
         }
         let strips = 1 + 3 * top;
         if self.strips.len() < strips {
-            self.strips.reserve_exact(strips - self.strips.len());
+            self.strips
+                .try_reserve_exact(strips - self.strips.len())
+                .map_err(|_| Error::OutOfMemory)?;
             self.strips.resize_with(strips, Strip::default);
         }
         let rect = res[top].rect;

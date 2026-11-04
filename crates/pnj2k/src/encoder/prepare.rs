@@ -47,7 +47,7 @@ impl Prepared {
             }
         }
         if let Some((tw, th)) = params.size {
-            super::check_resize((self.width, self.height), (tw, th))?;
+            super::check_resize((self.width, self.height), (tw, th), self.channels)?;
             if (tw, th) != (self.width, self.height) {
                 self.resize(tw, th, params.content);
             }
@@ -129,30 +129,18 @@ pub(crate) fn resample(
         }
         let across = filter(w, tw_);
         let down = filter(h, th_);
-        // Rows first, then columns.
-        let mut mid = vec![0f32; tw_ * h * n];
-        for y in 0..h {
-            for (x, taps) in across.iter().enumerate() {
-                for c in 0..n {
-                    let mut s = 0.0;
-                    for &(i, wgt) in taps {
-                        s += lin[(y * w + i) * n + c] * wgt;
-                    }
-                    mid[(y * tw_ + x) * n + c] = s;
-                }
-            }
-        }
         let mut out = vec![0f32; tw_ * th_ * n];
-        for (y, taps) in down.iter().enumerate() {
-            for x in 0..tw_ {
-                for c in 0..n {
-                    let mut s = 0.0;
-                    for &(i, wgt) in taps {
-                        s += mid[(i * tw_ + x) * n + c] * wgt;
-                    }
-                    out[(y * tw_ + x) * n + c] = s;
-                }
-            }
+        // Shrink before growing across the other axis, so the intermediate
+        // never holds more pixels than the source or destination. Keep the
+        // existing row-first rounding for all other sizes.
+        if tw_ > w && th_ < h {
+            let mut mid = vec![0f32; w * th_ * n];
+            resample_columns(&lin, w, n, &down, &mut mid);
+            resample_rows(&mid, w, th_, n, &across, &mut out);
+        } else {
+            let mut mid = vec![0f32; tw_ * h * n];
+            resample_rows(&lin, w, h, n, &across, &mut mid);
+            resample_columns(&mid, tw_, n, &down, &mut out);
         }
         // Normal vectors back to unit length.
         let vector: Vec<usize> = (0..n).filter(|&c| kinds[c] == Kind::Vector).collect();
@@ -175,6 +163,47 @@ pub(crate) fn resample(
                     Kind::Vector => ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8,
                     Kind::Plain => v.round().clamp(0.0, 255.0) as u8,
                 });
+            }
+        }
+    }
+}
+
+fn resample_rows(
+    source: &[f32],
+    width: usize,
+    height: usize,
+    channels: usize,
+    filter: &[Vec<(usize, f32)>],
+    out: &mut [f32],
+) {
+    for y in 0..height {
+        for (x, taps) in filter.iter().enumerate() {
+            for c in 0..channels {
+                let mut sum = 0.0;
+                for &(i, weight) in taps {
+                    sum += source[(y * width + i) * channels + c] * weight;
+                }
+                out[(y * filter.len() + x) * channels + c] = sum;
+            }
+        }
+    }
+}
+
+fn resample_columns(
+    source: &[f32],
+    width: usize,
+    channels: usize,
+    filter: &[Vec<(usize, f32)>],
+    out: &mut [f32],
+) {
+    for (y, taps) in filter.iter().enumerate() {
+        for x in 0..width {
+            for c in 0..channels {
+                let mut sum = 0.0;
+                for &(i, weight) in taps {
+                    sum += source[(i * width + x) * channels + c] * weight;
+                }
+                out[(y * width + x) * channels + c] = sum;
             }
         }
     }
@@ -557,6 +586,40 @@ mod tests {
             "{:?}",
             p.samples
         );
+    }
+
+    #[test]
+    fn shrinking_rows_before_growing_columns_keeps_data_channels() {
+        let px = [0u8, 40, 20, 60, 40, 80, 60, 100];
+        let image = ImageRef::new(&px, 2, 4, 2, 1);
+        let mut prepared = Prepared::default();
+        prepared
+            .run(
+                &image,
+                &EncodeParams::new().content(Content::Data).resize(4, 2),
+            )
+            .unwrap();
+        assert_eq!(prepared.samples, [10, 20, 40, 50, 50, 60, 80, 90]);
+    }
+
+    #[test]
+    fn opposing_resizes_keep_linear_light_and_unweighted_alpha() {
+        let px = [0u8, 0, 0, 0, 255, 255, 255, 255];
+        let image = ImageRef::new(&px, 1, 2, 4, 4);
+        let resized = crate::resize(&image, 4, 1, Content::Colour).unwrap();
+        assert_eq!(resized, [188, 188, 188, 128].repeat(4));
+        let resized = crate::resize(&image, 4, 1, Content::Data).unwrap();
+        assert_eq!(resized, [128; 16]);
+    }
+
+    #[test]
+    fn opposing_resizes_renormalise_normals_after_both_passes() {
+        let px = [255u8, 128, 128, 128, 255, 128];
+        let image = ImageRef::new(&px, 1, 2, 3, 3);
+        let resized = crate::resize(&image, 4, 1, Content::Normal).unwrap();
+        for normal in resized.as_chunks::<3>().0 {
+            assert_eq!(normal, &[218, 218, 128]);
+        }
     }
 
     #[test]

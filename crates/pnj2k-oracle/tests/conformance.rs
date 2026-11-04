@@ -9,9 +9,26 @@ use std::path::PathBuf;
 
 use pnj2k_oracle::{facts, openjpeg};
 
-/// OpenJPEG does not skip the marker 0xFF30, which has no length and which
-/// Part 1 says a decoder skips, in p0_02's main header.
-const REFUSED: [&str; 1] = ["p0_02.j2k"];
+/// Some viewer builds refuse the lengthless 0xFF30 in p0_02's main header.
+/// Stock 2.5.4's unknown-marker reader skips it and decodes the file.
+/// Either outcome is allowed; a build that decodes it is compared below.
+const MAY_REFUSE: [&str; 1] = ["p0_02.j2k"];
+
+/// Stock OpenJPEG 2.5.4's 9/7 inverse calls `opj_aligned_malloc(0)` for
+/// these empty reduced tiles, and its allocator returns NULL. In p1_05,
+/// tile 225 spans (526, 520)..(529, 524), empty at reduce 5; tile 1 spans
+/// (17, 12)..(45, 39), empty at reduce 6. Reduce 7 takes the inverse's
+/// one-resolution early return and succeeds. Among p1_06's 3-by-3 tiles,
+/// tile 16 spans (9, 9)..(12, 12), empty at reduce 2, and tile 6 spans
+/// (3, 3)..(6, 6), empty at reduce 3. A build that fixes this may decode
+/// these requests too; every other reduction must still decode.
+/// See OpenJPEG v2.5.4's `opj_dwt_decode_tile_97` and `opj_aligned_alloc_n`.
+const REDUCED_REFUSALS: [(&str, u32, &str); 4] = [
+    ("p1_05.j2k", 5, "Failed to decode tile 225/225"),
+    ("p1_05.j2k", 6, "Failed to decode tile 1/225"),
+    ("p1_06.j2k", 2, "Failed to decode tile 16/16"),
+    ("p1_06.j2k", 3, "Failed to decode tile 6/16"),
+];
 
 fn codestreams() -> Vec<(String, Vec<u8>)> {
     let dir = std::env::var_os("PNJ2K_CONFORMANCE")
@@ -32,22 +49,30 @@ fn codestreams() -> Vec<(String, Vec<u8>)> {
 #[test]
 #[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
 fn openjpeg_decodes_profile_0_and_1_but_the_known_refusals() {
-    let mut refused = Vec::new();
+    let mut unexpected = Vec::new();
     for (name, data) in codestreams() {
-        let levels = facts::read(&data).map_or(0, |f| f.min_levels);
+        let levels = facts::read(&data)
+            .unwrap_or_else(|| panic!("{name}: cannot read the conformance headers"))
+            .min_levels;
         let fails = (0..=u32::from(levels))
-            .filter(|&reduce| openjpeg::decode_planes(&data, reduce, 0).is_err())
-            .count();
-        match fails {
-            0 => {}
-            n if n == usize::from(levels) + 1 => refused.push(name),
-            n => panic!(
-                "{name}: OpenJPEG refuses {n} of {} reduce levels",
-                levels + 1
-            ),
+            .filter_map(|reduce| {
+                openjpeg::decode_planes(&data, reduce, 0)
+                    .err()
+                    .map(|error| (reduce, error.to_string()))
+            })
+            .collect::<Vec<_>>();
+        if fails.len() == usize::from(levels) + 1 && MAY_REFUSE.contains(&name.as_str()) {
+            continue;
+        }
+        if !fails.iter().all(|(reduce, error)| {
+            REDUCED_REFUSALS.iter().any(|&(file, level, diagnostic)| {
+                name == file && *reduce == level && error.contains(diagnostic)
+            })
+        }) {
+            unexpected.push(format!("{name}: unexpected OpenJPEG refusals: {fails:?}"));
         }
     }
-    assert_eq!(refused, REFUSED);
+    assert!(unexpected.is_empty(), "{}", unexpected.join("\n"));
 }
 
 /// OpenJPEG's heap calls reach the counters: a decode asks for at least the
@@ -89,7 +114,6 @@ fn pnj2k_matches_openjpeg_on_every_file() {
         .unwrap()
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|n| [".j2k", ".j2c", ".jp2"].iter().any(|ext| n.ends_with(ext)))
-        .filter(|n| !REFUSED.contains(&n.as_str()))
         .collect();
     names.sort();
     assert!(names.len() > 50, "{} files", names.len());
@@ -97,8 +121,11 @@ fn pnj2k_matches_openjpeg_on_every_file() {
     let mut decoder = Decoder::new();
     for name in &names {
         let data = fs::read(dir.join(name)).unwrap();
-        let theirs = openjpeg::decode_planes(&data, 0, 0)
-            .unwrap_or_else(|e| panic!("{name}: OpenJPEG: {e}"));
+        let theirs = match openjpeg::decode_planes(&data, 0, 0) {
+            Ok(planes) => planes,
+            Err(_) if MAY_REFUSE.contains(&name.as_str()) => continue,
+            Err(error) => panic!("{name}: OpenJPEG: {error}"),
+        };
         let allowed = if pnj2k::probe(&data).unwrap().reversible {
             0
         } else {

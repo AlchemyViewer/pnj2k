@@ -31,15 +31,20 @@ the crate's rustdoc front page is `src/lib.md`.
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the same
 checks with `--locked`: the tests and clippy on Windows, Linux (x86-64 and
-AArch64) and macOS, a check of the workspace at the minimum supported Rust
+AArch64) and macOS, the tests only a 32-bit address space reaches on
+32-bit x86 Linux, a check of the workspace at the minimum supported Rust
 version, the docs of `pnj2k` and `pnj2k-capi` built as docs.rs builds them
 (nightly, `--cfg docsrs`, every feature), a build of the fuzz targets, and
 on Linux the C API's checks for undefined behaviour (Miri and
 AddressSanitizer, under [Unsafe code](#unsafe-code)).
 On Linux it also runs the tests that need the test data alone (below),
 fetched by `cargo xtask testdata` and cached under the hash of the task's
-source, which pins the commit and the paths. The OpenJPEG differentials
-stay local: they expect OpenJPEG 2.5.4, and Ubuntu 24.04 packages 2.5.0.
+source, which pins the commit and the paths. A separate Linux job builds
+and caches OpenJPEG 2.5.4 at commit
+`6c4a29b00211eb0430fa0e5e890f1ce5c80f409f`, the commit its signed `v2.5.4`
+tag names, and runs the oracle's unit tests, encoder parameter
+differentials and JP2 writer tests with the `openjpeg` feature. Tests that
+need a private corpus or the resilience reference remain local.
 
 ## Minimum supported Rust version
 
@@ -55,8 +60,11 @@ them. `pnj2k-oracle` and `xtask` never ship and are left out of that check.
 
 ## Features
 
-`pnj2k` has one feature, `unstable-measure`, outside semantic versioning:
-it makes public what an encode made (`Report`, `Encoder::report`) and the
+`parallel` implements `Executor` for rayon's thread pools. The ordinary
+tests and clippy run both with and without it in CI.
+
+`unstable-measure` is outside semantic versioning. It makes public what
+an encode made (`Report`, `Encoder::report`) and the
 switches the measurement tools turn (`EncodeParams::chroma_weights`,
 `EncodeParams::pass_skipping`). `pnj2k-oracle` and the fuzz targets turn
 it on. Nothing a user needs goes behind it, and nothing behind it is
@@ -154,7 +162,7 @@ so any codec whose command line fits the template can stand in.
 |---|---|---|
 | `PNJ2K_CONFORMANCE` | OpenJPEG's test data at a pinned commit: its conformance directories, the JPEG 2000 files of `input/nonregression`, and the header dumps of `baseline/nonregression` | `cargo xtask testdata` |
 | `PNJ2K_CORPUS` | A sample of real-world codestreams with a `manifest.tsv` | `cargo xtask corpus` |
-| `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5 tree with `include/openjpeg-2.5` and `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature; outside MSVC, a `lib/` without the static library links the shared one | your OpenJPEG build, or a distribution's |
+| `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5.4 tree with `include/openjpeg-2.5` and `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature; outside MSVC, a `lib/` without the static library links the shared one | your OpenJPEG build |
 | `PNJ2K_REF_DECODE` | The resilience reference's decoder command line, as a template (`pnj2k_oracle::command`) | you |
 | `PNJ2K_REF_ENCODE` | The resilience reference's encoder command line, as a template (`pnj2k_oracle::command::EncodeCommand`) | you |
 | `PNJ2K_REF_TIME` | For `baseline`: a command line that decodes and reports its own time, as a template with `{in}` and `{reduce}` | you |
@@ -177,7 +185,27 @@ The tests that read them:
 `pnj2k`'s `tests/encode_params.rs` encodes valid combinations of the
 encoder's parameters, which `tests/encode_cases` draws, and decodes each
 strictly; `pnj2k-oracle`'s `tests/encode_params.rs`, with the `openjpeg`
-feature, decodes the same cases in OpenJPEG and compares.
+feature, decodes the same cases in OpenJPEG and compares. CI runs both.
+To run the differential locally, set `PNJ2K_OPENJPEG_DIR` to an OpenJPEG
+2.5.4 installation and run:
+
+```
+cargo test -p pnj2k-oracle --release --features openjpeg --lib --test encode_params --test jp2_files
+```
+
+For a library-only installation from OpenJPEG's source, use CMake with
+`BUILD_SHARED_LIBS=OFF`, `BUILD_CODEC=OFF`, `BUILD_TESTING=OFF`, and
+`CMAKE_INSTALL_LIBDIR=lib`. Set `CMAKE_INSTALL_PREFIX` to the directory
+that `PNJ2K_OPENJPEG_DIR` will name, then build and install. This needs a
+C compiler and CMake; the codec executables' image-library dependencies
+are unnecessary.
+
+The CI tests work with stock OpenJPEG. Weighted lossy colour encodes require
+the `opj_set_component_weights` extension found in patched builds. The
+oracle checks the installed headers at build time and rejects weighted
+lossy requests with three or more components when the extension is
+unavailable. Reversible and one- or two-component encodes do not apply
+these weights and work with either build.
 
 `pnj2k`'s `tests/second_life.rs` holds the preset's codestreams for
 generated images to digests in the test itself, with no data needed.
@@ -202,6 +230,14 @@ cargo nextest run -p pnj2k-oracle --features openjpeg --release --run-ignored on
 ```
 
 ## Fuzzing
+
+`pnj2k`'s `tests/fuzz_oracles.rs` runs the extension and region targets'
+checks on generated full, truncated, damaged and subsampled images in
+the ordinary test suite. Extension compares incremental packet reads
+with fresh packet reads, so both must meet the aggregate layout limit.
+Regions compare serial and threaded outcomes as well as cropped samples;
+only extra worker buffers exceeding the decoded-byte limit may make the
+threaded request fail where the serial request succeeds.
 
 `fuzz/` holds [cargo-fuzz] targets in a workspace of its own, and
 `fuzz/capi/` the C API's target in another. Fuzzing needs a nightly

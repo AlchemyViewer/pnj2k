@@ -89,6 +89,20 @@ jobs:
           RUSTFLAGS: -Zsanitizer=address -Cdebuginfo=line-tables-only
       - run: cargo --locked xtask c-test --asan
 
+  # The tests that only a 32-bit address space reaches, such as a resize
+  # whose working buffer is past it.
+  i686:
+    name: Test (32-bit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - run: cargo test -p pnj2k --target i686-unknown-linux-gnu --locked --test resize_memory
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest
@@ -120,6 +134,41 @@ jobs:
         run: cargo --locked xtask testdata --dir "$PNJ2K_CONFORMANCE"
       # Every test that needs the test data and nothing else, by its file.
       - run: cargo test -p pnj2k --release --locked --test conformance --test jp2_reader --test nonregression -- --include-ignored
+
+  encoder-differential:
+    name: Encoder against OpenJPEG 2.5.4
+    runs-on: ubuntu-24.04
+    env:
+      # The commit signed tag v2.5.4 points to, not a moving branch.
+      OPENJPEG_REV: 6c4a29b00211eb0430fa0e5e890f1ce5c80f409f
+      PNJ2K_OPENJPEG_DIR: ${{ runner.temp }}/openjpeg-2.5.4
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        id: openjpeg
+        with:
+          path: ${{ env.PNJ2K_OPENJPEG_DIR }}
+          key: openjpeg-ubuntu-24.04-${{ runner.arch }}-${{ env.OPENJPEG_REV }}-static-v1
+      - uses: actions/checkout@v5
+        if: steps.openjpeg.outputs.cache-hit != 'true'
+        with:
+          repository: uclouvain/openjpeg
+          ref: ${{ env.OPENJPEG_REV }}
+          path: .openjpeg-src
+          persist-credentials: false
+      - name: Build the pinned reference library
+        if: steps.openjpeg.outputs.cache-hit != 'true'
+        run: |
+          cmake -S .openjpeg-src -B "$RUNNER_TEMP/openjpeg-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PNJ2K_OPENJPEG_DIR" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_CODEC=OFF -DBUILD_TESTING=OFF
+          cmake --build "$RUNNER_TEMP/openjpeg-build" --parallel 2
+          cmake --install "$RUNNER_TEMP/openjpeg-build"
+      - run: cargo test -p pnj2k-oracle --release --locked --features openjpeg --lib --test encode_params --test jp2_files
 
   docs-rs:
     name: docs.rs
