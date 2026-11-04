@@ -47,11 +47,11 @@ const _: () = {
 /// decoded at discards 0 to 2 on three and on eight threads: the same
 /// pixels, warnings and reach as on one, or the same error.
 #[test]
-#[ignore = "needs a corpus sample: set PNJ2K_CORPUS (cargo xtask corpus)"]
+#[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
 fn corpus_threaded_decodes_match_one_thread() {
     let dir = std::env::var_os("PNJ2K_CORPUS")
         .map(PathBuf::from)
-        .expect("set PNJ2K_CORPUS to a sample made by `cargo xtask corpus`");
+        .expect("set PNJ2K_CORPUS to a corpus sample (see CONTRIBUTING.md)");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))

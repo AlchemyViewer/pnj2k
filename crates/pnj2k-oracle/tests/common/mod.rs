@@ -11,8 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode, Reach};
 use pnj2k_oracle::Pixels;
 
-/// A texture of the sample, as `cargo xtask corpus` describes it in
-/// `manifest.tsv`.
+/// A texture of the sample, as its `manifest.tsv` describes it.
 #[derive(Clone, Debug)]
 pub(crate) struct Sample {
     pub(crate) name: String,
@@ -26,7 +25,7 @@ pub(crate) struct Sample {
 pub(crate) fn corpus() -> Vec<Sample> {
     let dir = std::env::var_os("PNJ2K_CORPUS")
         .map(PathBuf::from)
-        .expect("set PNJ2K_CORPUS to a sample made by `cargo xtask corpus`");
+        .expect("set PNJ2K_CORPUS to a corpus sample (see CONTRIBUTING.md)");
     let manifest =
         fs::read_to_string(dir.join("manifest.tsv")).expect("manifest.tsv in PNJ2K_CORPUS");
     let mut lines = manifest.lines();

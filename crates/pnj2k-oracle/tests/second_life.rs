@@ -41,7 +41,7 @@ fn variants() -> Vec<(&'static str, EncodeParams)> {
 }
 
 #[test]
-#[ignore = "needs a corpus sample: set PNJ2K_CORPUS (cargo xtask corpus)"]
+#[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
 fn second_life_codestreams_of_the_sample_are_unchanged() {
     let corpus = common::corpus();
     let dir = std::path::PathBuf::from(std::env::var_os("PNJ2K_CORPUS").expect("PNJ2K_CORPUS"));

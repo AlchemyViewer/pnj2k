@@ -26,12 +26,11 @@ T.803's conformance tests.
 
 ## The sample
 
-The numbers below come from a sample of 526 Second Life textures that
-`cargo xtask corpus` drew from one viewer's texture cache: single-tile,
-8-bit, 3 to 5 components, mostly irreversible. The encoder's numbers use
-every fifth texture of it (`--every 5`): 106 textures, 37.8 megapixels.
-The sample is not in the repository; CONTRIBUTING.md says how to draw
-one.
+The numbers below come from a sample of 526 Second Life textures:
+single-tile, 8-bit, 3 to 5 components, mostly irreversible. The encoder's
+numbers use every fifth texture of it (`--every 5`): 106 textures, 37.8
+megapixels. The sample is not in the repository; CONTRIBUTING.md
+describes its form.
 
 ## Decoding speed
 
@@ -58,7 +57,6 @@ parsing the codestream afresh and writing interleaved 8-bit pixels into
 the buffer with `decode_into`.
 
 ```
-cargo xtask corpus --cache <a viewer's texture cache> --out target/test-data/corpus
 PNJ2K_OPENJPEG_DIR=<an installed OpenJPEG 2.5> \
   cargo xtask baseline target/test-data/corpus --pin 4 --only OpenJPEG,pnj2k
 ```

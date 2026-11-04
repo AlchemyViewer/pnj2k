@@ -50,7 +50,7 @@ fn whole(decoder: &mut Decoder, s: &Sample, data: &[u8]) -> Vec<Pixels> {
 }
 
 #[test]
-#[ignore = "needs a corpus sample: set PNJ2K_CORPUS (cargo xtask corpus)"]
+#[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
 fn every_prefix_decodes_and_reach_never_falls() {
     let samples = corpus();
     let results = parallel(&samples, |s| {
@@ -184,7 +184,7 @@ fn every_prefix_decodes_as_the_reference_decodes_it() {
 /// the same reach and warnings, and its reach without a decode is the
 /// decodes' reach.
 #[test]
-#[ignore = "needs a corpus sample: set PNJ2K_CORPUS (cargo xtask corpus)"]
+#[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
 fn extended_prefixes_decode_as_fresh_ones() {
     let samples = corpus();
     let results = parallel(&samples, |s| {
@@ -293,7 +293,7 @@ fn damaged(data: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 }
 
 #[test]
-#[ignore = "needs a corpus sample: set PNJ2K_CORPUS (cargo xtask corpus)"]
+#[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
 fn damage_lenient_mode_takes_never_fails() {
     let samples = corpus();
     let results = parallel(&samples, |s| {

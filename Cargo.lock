@@ -1006,7 +1006,6 @@ dependencies = [
  "cbindgen",
  "cc",
  "pnj2k",
- "pnj2k-oracle",
 ]
 
 [[package]]

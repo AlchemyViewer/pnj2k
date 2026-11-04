@@ -964,12 +964,12 @@ fn region_of_interest(side: u32) -> Vec<u8> {
 /// Every texture of a corpus sample that decodes without warnings, decoded
 /// at every discard by one decoder after it has decoded them all once.
 #[test]
-#[ignore = "needs a corpus sample: set PNJ2K_CORPUS (cargo xtask corpus)"]
+#[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
 fn corpus_decodes_allocate_nothing_in_steady_state() {
     let _turn = turn();
     let dir = std::env::var_os("PNJ2K_CORPUS")
         .map(PathBuf::from)
-        .expect("set PNJ2K_CORPUS to a sample made by `cargo xtask corpus`");
+        .expect("set PNJ2K_CORPUS to a corpus sample (see CONTRIBUTING.md)");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))

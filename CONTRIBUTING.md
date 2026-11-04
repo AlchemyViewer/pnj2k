@@ -161,7 +161,7 @@ so any codec whose command line fits the template can stand in.
 | Variable | Holds | Made by |
 |---|---|---|
 | `PNJ2K_CONFORMANCE` | OpenJPEG's test data at a pinned commit: its conformance directories, the JPEG 2000 files of `input/nonregression`, and the header dumps of `baseline/nonregression` | `cargo xtask testdata` |
-| `PNJ2K_CORPUS` | A sample of real-world codestreams with a `manifest.tsv` | `cargo xtask corpus` |
+| `PNJ2K_CORPUS` | A sample of real-world codestreams with a `manifest.tsv` | you; see [Measuring](#measuring) |
 | `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5.4 tree with `include/openjpeg-2.5` and `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature; outside MSVC, a `lib/` without the static library links the shared one | your OpenJPEG build |
 | `PNJ2K_REF_DECODE` | The resilience reference's decoder command line, as a template (`pnj2k_oracle::command`) | you |
 | `PNJ2K_REF_ENCODE` | The resilience reference's encoder command line, as a template (`pnj2k_oracle::command::EncodeCommand`) | you |
@@ -320,11 +320,13 @@ every corpus file on one command line, which is too long for Windows.)
 
 ## Measuring
 
-`cargo xtask corpus --cache <dir> --out <dir>` samples a Second Life
-viewer's texture cache: the textures it holds whole, grouped by structure,
-a few from each group, and every one with something unusual about it, with
-a `manifest.tsv` describing each. `cargo xtask baseline <dir> --pin <core>`
-times pnj2k, OpenJPEG, hayro-jpeg2000 and j2k on such a sample on one
+A corpus sample is a directory of codestreams (`.j2c`) and a
+`manifest.tsv`: a row of column names, then a row for each file, tab
+separated. The corpus tests read the columns `file`, `wavelet` (the COD
+transformation: 1 for 5/3, 0 for 9/7), `levels` and `oddities`
+(comma-separated; `psot` marks a tile-part longer than the data), and
+`encode_quality` takes the first column as the file. `cargo xtask
+baseline <dir> --pin <core>` times pnj2k, OpenJPEG, hayro-jpeg2000 and j2k on such a sample on one
 pinned core, in release, counts their allocations, and compares every
 decode, the resilience reference's too, with OpenJPEG's; `--only
 OpenJPEG,pnj2k` times just those two. [docs/performance.md] describes the

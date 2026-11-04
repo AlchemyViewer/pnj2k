@@ -1,8 +1,8 @@
 //! pnj2k against the reference decoders on a sample of real-world
-//! textures (`PNJ2K_CORPUS`, made by `cargo xtask corpus`), at every
-//! discard the textures allow up to 5: reversible (5/3) textures must match
-//! bit for bit, irreversible (9/7) ones within 2 code values, the spread
-//! the references themselves show between each other.
+//! textures (`PNJ2K_CORPUS`), at every discard the textures allow up to 5:
+//! reversible (5/3) textures must match bit for bit, irreversible (9/7)
+//! ones within 2 code values, the spread the references themselves show
+//! between each other.
 
 mod common;
 
@@ -28,7 +28,7 @@ fn openjpeg_refuses(s: &Sample) -> bool {
 
 #[cfg(feature = "openjpeg")]
 #[test]
-#[ignore = "needs a corpus sample: set PNJ2K_CORPUS (cargo xtask corpus)"]
+#[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
 fn pnj2k_matches_openjpeg_at_every_discard() {
     use pnj2k::{Codestream, DecodeRequest, Mode};
     use pnj2k_oracle::openjpeg;
