@@ -1,15 +1,16 @@
-//! The restrictions a codestream that declares Profile 0 or Profile 1 in
-//! SIZ's Rsiz keeps (T.800 A.10, Table A.45), checked once it is parsed.
+//! Checks Profile 0 and Profile 1 restrictions after parsing. See SIZ's
+//! Rsiz field in T.800 A.10 and Table A.45.
 //!
-//! Each restriction broken is warned of once, by the name Table A.45 gives
-//! its row. The checks read the headers' segments as they came, and the
-//! tiles' geometry where a restriction is on it: every tile's for the LL
-//! resolution of Profile 1, and tile 0's for Profile 0's precincts. Tile 0
-//! stands for every tile there: tiles of 128 by 128 from the origin, or one
-//! for the whole image, sub-sampled by 1, 2 or 4 and coded as the main
-//! header says, as Profile 0 has them, start their resolutions on the same
-//! powers of two, so that none has more precincts than tile 0. A tile that
-//! breaks those restrictions is warned of by them.
+//! Each broken restriction produces one warning named after its table row.
+//! Checks use the original header segments and, when needed, tile geometry.
+//! Profile 1's LL-resolution check visits every tile. Profile 0's precinct
+//! check needs only tile 0.
+//!
+//! Profile 0 permits origin-aligned 128x128 tiles or one tile covering the
+//! image, subsampling by 1, 2 or 4, and main-header coding parameters. These
+//! restrictions align each tile's resolutions to the same powers of two,
+//! so no tile has more precincts than tile 0. Separate warnings cover any
+//! violation of those assumptions.
 
 use super::params::CodingParams;
 use super::segments::{CodingStyle, block_style};

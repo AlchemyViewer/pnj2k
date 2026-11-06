@@ -1,13 +1,14 @@
 //! The MQ arithmetic encoder (T.800 Annex C.2), the raw bits of selective
 //! arithmetic coding bypass (D.6), and the least number of bytes a decoder
-//! needs to decode each coding pass (Taubman and Marcellin, section
-//! 12.3.2).
+//! needs to decode each coding pass (T.800 D.4.3; Taubman and Marcellin,
+//! section 12.3.2).
 //!
-//! A code-block's passes are one codeword, or under bypass one per
-//! codeword segment. The encoder keeps its registers at the end of every
-//! pass; once the codeword is flushed, each pass gets the shortest prefix
-//! that a decoder, which reads 1 bits past the end of what it is given,
-//! decodes that pass from correctly.
+//! The block coder groups passes into MQ or raw codeword segments according
+//! to the coding style (D.4, D.6). For each MQ segment, this module records
+//! the encoder registers after every pass. Once the segment is flushed,
+//! each snapshot determines the shortest byte prefix that decodes all
+//! passes up to that point, with the decoder supplying 1 bits beyond the
+//! prefix as D.4.1 specifies. Raw segments use bit-position marks instead.
 
 use crate::tier1::fast::{QE, TABLE};
 
@@ -246,10 +247,9 @@ impl RawEncoder {
     }
 }
 
-/// The bytes of a flushed raw segment that a decoder needs to decode each
-/// pass, for passes that ended at `marks`, written into `lens`: each mark,
-/// less the 0xFF bytes it ends with, whose 1 bits are what a decoder reads
-/// past the end of what it is given anyway.
+/// Writes each raw pass's required byte count to `lens`, using the end
+/// positions in `marks`. Trailing 0xFF bytes are omitted because the
+/// decoder supplies those 1 bits past the end of the segment.
 pub(crate) fn raw_lengths(segment: &[u8], marks: &[u32], lens: &mut Vec<u32>) {
     lens.clear();
     let mut prev = 0;

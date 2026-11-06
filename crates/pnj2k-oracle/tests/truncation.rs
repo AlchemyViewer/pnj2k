@@ -1,9 +1,8 @@
-//! pnj2k on truncated and damaged copies of a sample of real-world
-//! textures (`PNJ2K_CORPUS`): every prefix past the main header decodes,
-//! what the data reaches never falls as bytes are added, every prefix
-//! recovers at least what the resilience reference does, a codestream
-//! extended prefix by prefix decodes as each prefix parsed afresh does, and
-//! damage the lenient mode takes never fails a decode.
+//! Tests truncated and damaged textures from `PNJ2K_CORPUS`.
+//! Every prefix after the main header must decode. Reported reach must
+//! not fall as data grows, and recovery must match or exceed the resilience
+//! reference. Extending a codestream must decode each prefix like a fresh
+//! parse. Damage accepted in lenient mode must not fail decoding.
 
 mod common;
 
@@ -179,10 +178,9 @@ fn every_prefix_decodes_as_the_reference_decodes_it() {
     );
 }
 
-/// One codestream, extended by each prefix in turn, decodes each prefix as
-/// a codestream parsed from it afresh does, every plane bit for bit, with
-/// the same reach and warnings, and its reach without a decode is the
-/// decodes' reach.
+/// Extending one codestream through successive prefixes must match a
+/// fresh parse of each prefix. Compare planes bit for bit, reach and
+/// warnings. Calling `reach` without decoding must report the same reach.
 #[test]
 #[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
 fn extended_prefixes_decode_as_fresh_ones() {

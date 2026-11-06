@@ -34,9 +34,9 @@ impl<'a> Bits<'a> {
         self.pos
     }
 
-    /// Reads one bit. The byte after 0xFF gives seven bits, its first being
-    /// the stuffed zero: a byte of 0x80 or more there is a marker, which no
-    /// header holds, so the header is invalid.
+    /// Reads one bit. After 0xFF, the next byte's MSB must be a stuffed
+    /// zero, leaving seven payload bits (T.800 B.10.1). A set MSB makes
+    /// the header invalid, whether it belongs to a marker or damaged data.
     pub(crate) fn bit(&mut self) -> Result<u32, Bad> {
         if self.left == 0 {
             let next = *self.data.get(self.pos).ok_or(Bad::Short)?;
@@ -113,7 +113,7 @@ mod tests {
         assert_eq!(b.consumed(), 3);
     }
 
-    /// A byte of 0x80 or more after 0xFF is a marker, not header bits.
+    /// After 0xFF, a marker or any other byte with a set MSB is invalid.
     #[test]
     fn a_marker_after_ff_ends_the_header_as_invalid() {
         let mut b = Bits::new(&[0xFF, 0x91, 0x00]);

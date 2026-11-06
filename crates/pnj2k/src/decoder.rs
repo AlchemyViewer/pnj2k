@@ -1,21 +1,22 @@
-//! The decode pipeline, a tile at a time: Tier-2 reads the packets, and
-//! each wanted tile-component is synthesised line by line ([`pipeline`]),
-//! Tier-1 decoding each row of code-blocks as the transform first needs
-//! it. The coefficients are dequantised (T.800 E.1) and, under a region of
-//! interest, shifted back down (Annex H) as they leave Tier-1. The inverse
-//! colour transform joins the first three components a line at a time
-//! (Annex G), and each line is level shifted (G.1.2), and for integer
-//! output rounded and clamped, straight into the caller's pixels or into
-//! the component's plane; floating-point planes are only level shifted.
+//! Decodes one tile at a time. Tier-2 reads packets. The line-based
+//! transform in [`pipeline`] requests rows of code-blocks from Tier-1 as it
+//! needs them. Coefficients leave Tier-1 dequantised and shifted down for
+//! any region of interest. See T.800 E.1 and Annex H.
 //!
-//! A component of up to 8 bits is synthesised in 16-bit samples for the
-//! 5/3 where it has at most 14 bit-planes, and for the 9/7 where a request
-//! asks for fixed point (the component's range spanning 13 bits). Deeper
-//! ones, and the 9/7 otherwise, run in `i32` and `f32`. A tile with a
-//! component whose precision or bit-planes overflow those, a
-//! region-of-interest shift counting toward the bit-planes, is decoded
-//! whole, each component in `i32` or `f32` where those hold it and in
-//! `i64` or `f64` where not.
+//! The inverse colour transform combines the first three components one
+//! line at a time. Output lines receive the DC level shift, then integer
+//! outputs are rounded and clamped into pixels or component planes.
+//! Floating-point planes receive only the level shift. See Annex G and
+//! G.1.2.
+//!
+//! Components up to 8 bits use 16-bit samples for the 5/3 when they have at
+//! most 14 bit-planes, or for the 9/7 when fixed point is requested. Fixed
+//! point maps the component's range to 13 bits. Other line-based paths use
+//! `i32` and `f32`.
+//!
+//! A tile is decoded whole if any component exceeds those types' precision
+//! or bit-plane range, including any ROI shift. Each component then uses
+//! `i32` or `f32` where sufficient, and `i64` or `f64` otherwise.
 //!
 //! [`pipeline`]: crate::pipeline
 
@@ -113,12 +114,13 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// The pixel format for [`Decoder::decode`] and [`Decoder::decode_into`].
-    /// Its channels must be as many as the components decoded, or a JP2
-    /// file's channels; samples of other depths are scaled to its depth
-    /// with rounding, signed ones offset to unsigned first. Without one,
-    /// one to four channels give grey, grey and alpha, RGB or RGBA, 16 bits
-    /// per channel where any is deeper than 8.
+    /// Sets the pixel format for [`Decoder::decode`] and [`Decoder::decode_into`].
+    /// Its channel count must match the selected components or JP2 channels.
+    /// Samples are scaled to the format's depth with rounding. Signed samples
+    /// are first offset to unsigned values.
+    ///
+    /// Without a format, one to four channels select grey, grey and alpha, RGB
+    /// or RGBA. Output uses 16 bits per channel if any channel is deeper than 8.
     #[must_use]
     pub fn format(mut self, format: PixelFormat) -> Self {
         self.format = Some(format);
@@ -203,15 +205,15 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Spreads the decode over `executor`'s threads: code-blocks are decoded
-    /// ahead of the inverse transform on the threads past the first, and the
-    /// output, warnings and errors are those of a decode on one thread.
-    /// Tiles decoded whole run on the caller's thread. The working memory
-    /// counted against
-    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes)
-    /// grows with the threads: the rows of code-blocks decoded ahead, a
-    /// code-block decoder for each thread, and each thread's copy of the
-    /// codewords of a tile's largest code-block.
+    /// Uses `executor` to decode code-blocks ahead of the inverse transform.
+    /// The other threads decode blocks while the transform runs. Output,
+    /// warnings and errors match a single-threaded decode. Tiles that require
+    /// whole-tile decoding run on the caller's thread.
+    ///
+    /// Memory charged to [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes)
+    /// grows with the thread count. It includes rows decoded ahead, one
+    /// code-block decoder per thread, and each thread's copy of the codewords
+    /// for the tile's largest code-block.
     #[must_use]
     pub fn executor(mut self, executor: &'a dyn Executor) -> Self {
         self.executor = Some(Exec(executor));
@@ -270,14 +272,13 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Upsamples components subsampled on the reference grid to the
-    /// image's size there, at the resolution decoded, so that every
-    /// component, and every channel, gives one sample per pixel: each pixel
-    /// takes the sample of its component at or before it on the grid,
-    /// clamped to the component's samples. Component registration (CRG)
-    /// offsets are ignored. [`region`](Self::region) is then in the
-    /// image's pixels, and [`Decoder::decode_planes`] gives every plane at
-    /// the image's size.
+    /// Upsamples components to the image's size at the decoded resolution.
+    /// Each pixel takes the component sample at or before its reference-grid
+    /// position, clamped to the component's bounds. CRG registration offsets
+    /// are ignored.
+    ///
+    /// [`region`](Self::region) then uses image-pixel coordinates, and
+    /// [`Decoder::decode_planes`] returns every plane at the image's size.
     #[must_use]
     pub fn upsample(mut self, upsample: bool) -> Self {
         self.upsample = upsample;
@@ -303,15 +304,15 @@ impl<'a> DecodeRequest<'a> {
     }
 }
 
-/// Decodes codestreams. One serves any number of decodes, one at a time,
-/// and reuses the working memory each needed. Retained buffers are released
-/// when keeping them would exceed a subsequent decode's limits. Consecutive
-/// successful decodes of the same parsed codestream and its parsed data
-/// into a caller's buffer with the same request allocate nothing where the
-/// lines go straight into its pixels (see [`decode_into`](Self::decode_into)),
-/// no tile is decoded whole and
-/// nothing is warned of; a decode that warns allocates its list of
-/// warnings.
+/// Decodes codestreams one at a time and reuses working buffers between calls.
+/// Buffers are released if retaining them would exceed the next decode's
+/// limits.
+///
+/// Repeated successful decodes into a caller's buffer allocate nothing if
+/// the parsed codestream, data and request are unchanged, lines go directly
+/// into pixels, no tile requires whole-tile decoding, and there are no
+/// warnings. See [`decode_into`](Self::decode_into). A decode that reports
+/// warnings allocates a warning list.
 ///
 /// ```
 /// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
@@ -567,11 +568,10 @@ fn pixel_rect(reduce: u8, area: Rect) -> Rect {
     }
 }
 
-/// `area`, a region's on the reference grid, widened left and up so that
-/// each of `comps` holds, within it, the sample at or before each of the
-/// region's pixels: a pixel at `u` on the grid at the resolution decoded
-/// takes a sample from as far back as `u - d + 1`, `d` the largest
-/// subsampling. It stops at the image's edge.
+/// Widens reference-grid `area` left and up to include the preceding
+/// sample of every component in `comps`. At the decoded resolution, a
+/// pixel at `u` may need a sample as far back as `u - d + 1`, where `d` is
+/// the largest subsampling factor. The widened area stops at the image edge.
 fn widen_for_upsampling(siz: &Siz, comps: &Range<u16>, reduce: u8, area: Rect) -> Rect {
     let (dx, dy) = comps.clone().fold((1u8, 1u8), |(x, y), c| {
         let k = siz.components[usize::from(c)];
@@ -911,9 +911,11 @@ impl Decoder {
         })
     }
 
-    /// Decodes into one plane per component, each at its own size,
-    /// precision and signedness: exact output for any Part 1 image, unless
-    /// the request asks for [fixed point](DecodeRequest::fixed_point).
+    /// Decodes into one plane per component, preserving each component's
+    /// size, precision and signedness without scaling to a pixel format.
+    /// Lossy codestreams still give reconstructed samples; requesting
+    /// [fixed point](DecodeRequest::fixed_point) adds its documented
+    /// approximation to the irreversible wavelet.
     ///
     /// Where the request [upsamples](DecodeRequest::upsample), every plane
     /// is at the image's size. A component subsampled so far that it holds
@@ -1664,6 +1666,9 @@ fn decode_component<T: FromCoefficient>(
         for band in tile.res_bands(res) {
             let bw = band.rect.width() as usize;
             let mut buf = output::filled(area_len(band.rect)?, T::default())?;
+            // Tier-1 returns doubled magnitudes. Halve the step for
+            // irreversible
+            // dequantisation.
             let half_step = band.step / 2.0;
             for blk in tile.band_blocks(band) {
                 if !ctx.decode_block(band, blk, roi, cp.style.block_style)? {
@@ -1684,6 +1689,8 @@ fn decode_component<T: FromCoefficient>(
         bands.push(list);
     }
 
+    // Start with the coarsest LL band. Each reconstructed resolution then
+    // becomes the LL input for the next synthesis level.
     let mut cur = std::mem::take(&mut bands[0][0]);
     let mut cur_rect = resolutions[0].rect;
     let (mut out, mut line, mut ext) = (Vec::new(), Vec::new(), Vec::new());
@@ -2017,11 +2024,10 @@ fn widen_paths(paths: &mut [Path]) {
     paths[..3].fill(widest);
 }
 
-/// Whether a decode needs component `c` of the tile at `rect`, where
-/// `wanted` says it asks for it and `joins` that the tile's colour
-/// transform joins a component it asks for: a component that samples none
-/// of the tile gives none of its samples, so it is decoded only where the
-/// colour transform joins it to others.
+/// Whether the decode needs component `c` of tile `rect`. `wanted`
+/// selects output components; `joins` includes components required by the
+/// colour transform. An empty tile-component is needed only when that
+/// transform joins it to other components.
 fn needs(siz: &Siz, rect: Rect, joins: bool, wanted: bool, c: usize) -> bool {
     let comp = siz.components[c];
     let samples_none = component_rect(rect, comp.dx.into(), comp.dy.into()).is_empty();
@@ -2215,6 +2221,8 @@ impl Parts<'_> {
                 Samples::F64(s) => s[base + x] = v as f64,
             }
         };
+        // Float planes retain reconstructed values outside the nominal range.
+        // Only integer output is rounded and clamped.
         let put_float = |plane: &mut Plane, x: usize, v: f64| {
             let v = v + dc as f64;
             match &mut plane.samples {
@@ -2291,12 +2299,12 @@ fn image_channels(
     }
 }
 
-/// The components a request decodes and the area it decodes on the
-/// reference grid, where they, the levels it discards and its region can be
-/// in the image. A region must hold a sample of every component asked for,
-/// and so must the area a decode upsamples, since each pixel takes its
-/// component's sample; a decode of the whole image gives a component that
-/// holds no sample of it, which T.800 B.2 allows, as an empty plane.
+/// Validates the requested components, reduction and region, then returns
+/// the components and reference-grid area to decode.
+///
+/// A region or upsampled decode must include a sample from every selected
+/// component. A whole-image decode without upsampling can return an empty
+/// plane for a component with no samples, as T.800 B.2 allows.
 fn requested(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<(Range<u16>, Rect), Error> {
     let n = cs.siz.components.len();
     let comps = req.components.clone().unwrap_or(0..n as u16);

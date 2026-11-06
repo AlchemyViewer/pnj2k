@@ -383,13 +383,14 @@ pub struct pnj2k_decode_params {
     pub region_width: u32,
     /// The rectangle's height; with `region_width`, 0 for the whole image.
     pub region_height: u32,
-    /// The threads to spread the decode over, the caller's among them: code-
-    /// blocks are decoded ahead of the transform on the others, and the
-    /// output, warnings and errors are those of a decode on the caller's
-    /// alone. 0 or 1 for the caller's alone, and no more than the machine
-    /// runs at once are taken. The decoder starts the threads for each
-    /// decode, or with the `parallel` feature keeps a pool of as many as
-    /// the last decode took.
+    /// Number of decode threads, including the caller. Other threads
+    /// decode blocks ahead of the transform. Output, warnings and errors
+    /// match a decode on the caller alone.
+    ///
+    /// 0 or 1 uses only the caller. The count is capped at the machine's
+    /// available parallelism. Threads start for each decode unless the
+    /// `parallel` feature is enabled, which retains a pool sized for the
+    /// last decode.
     pub threads: u32,
     /// Zero.
     pub reserved: u32,
@@ -467,12 +468,11 @@ pub struct pnj2k_image {
     /// The first row's first sample, aligned to 2 for a 16-bit format; NULL
     /// on input for the decoder to allocate the pixels.
     pub pixels: *mut u8,
-    /// The size in bytes of the buffer at `pixels`: on input, the caller's
-    /// buffer's, which a decode into it leaves; after a decode that
-    /// allocated the pixels, the bytes the image takes; after
-    /// `pnj2k_codestream_image_info`, the bytes a decode of the same
-    /// parameters needs, for the caller to allocate. `pnj2k_image_free`
-    /// never reads it: it frees `capacity` bytes.
+    /// Buffer size in bytes. Caller-owned buffers keep their supplied size
+    /// after decoding. For decoder-allocated pixels, this is the image's
+    /// byte count. After `pnj2k_codestream_image_info`, it is the size needed
+    /// to decode with the same parameters. `pnj2k_image_free` frees
+    /// `capacity` bytes and does not read this field.
     pub size: usize,
     /// Bytes from one row to the next, even for a 16-bit format; 0 on input
     /// for rows packed together.
@@ -1210,9 +1210,9 @@ pub struct pnj2k_jp2_params {
     pub mapping: *const pnj2k_channel_mapping,
     /// The channels `mapping` holds.
     pub mapping_count: usize,
-    /// What each channel is; NULL for no channel definitions. Channels
-    /// given none take the colours in turn, so that the box written defines
-    /// every channel: an alpha channel's definition alone is enough.
+    /// Channel definitions, or NULL if none are supplied. Undefined
+    /// channels are assigned unclaimed colours in order, so the written box
+    /// defines every channel. Supplying only the alpha definition is enough.
     pub channels: *const pnj2k_channel_definition,
     /// The definitions `channels` holds.
     pub channel_count: usize,

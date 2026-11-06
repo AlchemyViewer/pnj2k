@@ -1,17 +1,17 @@
-//! `cargo +nightly xtask fuzz-coverage [--corpus <dir>] [<target>...]`:
-//! which of the library's and the C API's code the fuzz corpora reach.
+//! Reports which library and C API code the fuzz corpora reach.
+//! Run `cargo +nightly xtask fuzz-coverage [--corpus <dir>] [<target>...]`.
 //!
-//! Every target of both fuzz directories (`fuzz`, `fuzz/capi`) is built
-//! with coverage instrumentation, under AddressSanitizer as `cargo fuzz
-//! coverage` builds them (on Windows its runtime defines the coverage
-//! counters' sections), and runs its corpus once (libFuzzer's `-runs=0`,
-//! which reads the directory itself: `cargo fuzz coverage` names every file
-//! on one command line, too long on Windows).
-//! The profiles are merged into one report over every target, printed by
-//! file and written as HTML under `target/fuzz-coverage/html`. A file the
-//! corpora never reach shows where a seed or a target is missing.
+//! Builds targets from `fuzz` and `fuzz/capi` with coverage instrumentation
+//! and AddressSanitizer, as `cargo fuzz coverage` does. On Windows, the
+//! sanitizer runtime defines the coverage counter sections.
 //!
-//! Needs cargo-fuzz and nightly's `llvm-tools` component.
+//! Each target reads its corpus directory with libFuzzer's `-runs=0`.
+//! Passing the directory avoids the Windows command-line length limit
+//! that `cargo fuzz coverage` can hit by listing every corpus file.
+//!
+//! Merges profiles across targets, prints results by file, and writes HTML
+//! to `target/fuzz-coverage/html`. Unreached files identify missing seeds
+//! or targets. Requires cargo-fuzz and nightly's `llvm-tools` component.
 
 use std::env;
 use std::fs;

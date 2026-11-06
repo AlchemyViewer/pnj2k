@@ -2,16 +2,15 @@
 //! implementation on scoped threads with no dependency, and, behind the
 //! `parallel` feature, one on rayon's thread pools.
 
-/// Runs a decode's jobs on threads, for
-/// [`DecodeRequest::executor`](crate::DecodeRequest::executor).
+/// Runs jobs for [`DecodeRequest::executor`](crate::DecodeRequest::executor).
 ///
-/// A decode asks it for [`threads`](Self::threads) jobs at once: one runs the
-/// inverse transform and the others decode code-blocks ahead of it. The
-/// decode's output is the same whatever the executor, the threads and the
-/// order the jobs run in. Jobs may run at once or one after another: a job
-/// that decodes code-blocks waits for work only while the transform's job
-/// runs, so an executor that runs them in turn leaves the work to the
-/// transform's.
+/// A decode submits [`threads`](Self::threads) jobs. One runs the inverse
+/// transform; the others decode code-blocks ahead of it. Output does not
+/// depend on the executor, thread count or job order.
+///
+/// Jobs may run concurrently or in sequence. Workers wait for work only
+/// while the transform job runs. If the executor runs a worker first, that
+/// worker decodes what it can and returns. The transform handles the rest.
 ///
 /// ```
 /// use pnj2k::Executor;
@@ -47,13 +46,12 @@ pub trait Executor: Sync {
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync));
 }
 
-/// Threads started for each tile a decode spreads with
-/// [`std::thread::scope`]: the jobs past the first on threads of their own,
-/// the first on the caller's. Each tile starts its threads again, a few
-/// allocations and tens of microseconds each, so a tile starts no more
-/// than its code-blocks repay, none past the caller's for a tile of a few
-/// small ones; a pool that keeps them, such as rayon's behind the
-/// `parallel` feature, does not start them again.
+/// Starts scoped threads for each tile using [`std::thread::scope`].
+/// The first job runs on the caller's thread; other jobs get their own
+/// threads. Starting threads costs allocations and tens of microseconds,
+/// so small tiles use fewer workers and may run on the caller alone.
+/// A persistent pool, such as rayon with the `parallel` feature, avoids
+/// this startup cost.
 ///
 /// ```
 /// let threads = pnj2k::ScopedThreads::new(4);

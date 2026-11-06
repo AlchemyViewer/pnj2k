@@ -1,8 +1,9 @@
-//! Encoder compliance against OpenJPEG (ITU-T T.803 Annex D, with
-//! OpenJPEG standing in for the reference decoder): what pnj2k encodes
-//! with any valid combination of parameters, OpenJPEG decodes, to pnj2k's
-//! own decode: reversible components bit for bit, irreversible ones within
-//! 2 of an 8-bit range, at full resolution and one reduction.
+//! Checks encoder compliance against OpenJPEG using ITU-T T.803 Annex D,
+//! with OpenJPEG as the reference decoder. OpenJPEG must decode pnj2k
+//! streams produced with valid parameter combinations. Decodes must match
+//! pnj2k bit for bit for reversible components and within 2 code values
+//! on an 8-bit scale for irreversible components. Tests full resolution
+//! and one reduction.
 
 #![cfg(feature = "openjpeg")]
 
@@ -56,11 +57,11 @@ proptest! {
         let mut dec = Decoder::new();
         for reduce in 0..=cs.min_levels().min(1) {
             let ours = dec.decode_planes(&cs, &bytes, &DecodeRequest::new().reduce(reduce));
-            // At a reduction, a subsampled component may have no sample,
-            // which pnj2k gives as an empty plane and OpenJPEG fails to
-            // decode, and OpenJPEG sizes a component from its full size
-            // rather than from the reference grid (T.800 B.5): only where
-            // both decode it, alike in size, is it compared.
+            // At reduced resolution, a subsampled component can have no samples.
+            // pnj2k returns an empty plane; OpenJPEG can fail to decode it.
+            // OpenJPEG also derives reduced dimensions from the component's
+            // full size instead of the reference grid in T.800 B.5. Compare
+            // only components that both codecs decode at matching dimensions.
             let empty = ours
                 .as_ref()
                 .is_ok_and(|p| p.planes().iter().any(|p| p.width() == 0 || p.height() == 0));

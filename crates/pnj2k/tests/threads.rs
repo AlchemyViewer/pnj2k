@@ -1,9 +1,9 @@
-//! Which types cross threads, checked as the test compiles: a parsed
-//! codestream is shared by any number of decoding threads, a decoder or an
-//! encoder moves to the thread that uses it, and what a call takes or
-//! gives may go to any thread and be shared there. And decodes of the
-//! corpus sample spread over threads give what decodes on one thread give,
-//! for whole files and for the prefixes a viewer's fetcher decodes.
+//! Checks `Send` and `Sync` bounds at compile time. A parsed codestream
+//! can be shared by decoding threads. A decoder or encoder can move to the
+//! thread that uses it. Request and result types can be moved and shared.
+//!
+//! Also compares threaded corpus decodes with single-threaded decodes,
+//! for complete files and the prefixes a viewer fetches.
 
 use std::path::PathBuf;
 

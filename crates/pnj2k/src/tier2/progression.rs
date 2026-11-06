@@ -267,10 +267,10 @@ impl<'s> Order<'s> {
         ControlFlow::Continue(())
     }
 
-    /// The layer-driven walk of B.12.1.1 and B.12.1.2: layers, then the
-    /// resolutions in `res`, then components, then each resolution's
-    /// precincts in raster order. A layer that every precinct has passed
-    /// is passed over whole.
+    /// Walks layers, then the resolutions in `res`, then components and
+    /// precincts in raster order. This is LRCP (T.800 B.12.1.1); RLCP
+    /// (B.12.1.2) calls it once per resolution from an outer loop. Skips
+    /// layers that every precinct has already visited.
     fn layered(
         &mut self,
         t: &mut Tile,
@@ -337,6 +337,9 @@ impl<'s> Order<'s> {
         cursors.clear();
         heap.clear();
         let (tx0, ty0) = (u64::from(self.tile.x0), u64::from(self.tile.y0));
+        // Keep only the next precinct of each resolution in the heap. Advancing
+        // its cursor preserves raster order without scanning reference-grid
+        // points.
         for &(r, c, ri) in pairs.iter() {
             let tc = t.comps[usize::from(c)];
             let rr = t.resolutions[ri as usize];
@@ -380,6 +383,9 @@ impl<'s> Order<'s> {
                 heap.push(Reverse((cur.y.start(cur.py), cur.x.start(cur.px), tie, k)));
             }
         }
+        // All selected precincts reached this layer count. A callback that
+        // stops
+        // early returns above, before these shared lower bounds advance.
         for cur in cursors.iter() {
             let low = &mut low[cur.ri as usize];
             *low = (*low).max(v.layers);

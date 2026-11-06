@@ -1,24 +1,20 @@
-//! The C API of [pnj2k], the JPEG 2000 codec.
+//! C API for the [pnj2k] JPEG 2000 codec.
 //!
-//! C programs include `include/pnj2k.h`, which `cargo xtask header` generates
-//! from this crate, and link the static or shared library it builds.
-//! `docs/c-api.md` in the repository describes how to use it.
+//! Include `include/pnj2k.h` and link the static or shared library built by
+//! this crate. `cargo xtask header` generates the header from these types
+//! and functions. See `docs/c-api.md` for usage.
 //!
-//! The names are C's, since the header is generated from them: every
-//! function, type and constant starts with `pnj2k_` or `PNJ2K_`.
+//! Names use the C prefixes `pnj2k_` and `PNJ2K_`.
 //!
-//! - Every struct the caller fills or reads opens with `struct_size`, which
-//!   the caller sets to `sizeof` the struct, so that later fields extend it
-//!   without breaking programs built against an earlier header. A struct
-//!   has no padding: what would be padding is a `reserved` field, zero.
-//! - Every function that can fail returns a `pnj2k_status`, a `uint32_t`;
-//!   those that take a decoder or an encoder also keep a message on it,
-//!   which `pnj2k_decoder_last_error` and `pnj2k_encoder_last_error`
-//!   return.
-//! - No panic crosses the boundary: each entry point catches one and
-//!   returns `PNJ2K_INTERNAL`.
-//! - Every pointer is checked for NULL, and every size and stride against
-//!   what it describes, with checked arithmetic.
+//! - Caller-visible structs start with `struct_size`. Set it to `sizeof`
+//!   the struct so later fields can be added without breaking older callers.
+//!   Structs use zeroed `reserved` fields wherever padding would occur.
+//! - Functions that can fail return `pnj2k_status`, a `uint32_t`. Decoder
+//!   and encoder calls also store a message returned by
+//!   `pnj2k_decoder_last_error` or `pnj2k_encoder_last_error`.
+//! - Entry points catch panics and return `PNJ2K_INTERNAL`.
+//! - Pointers are checked for NULL. Sizes and strides use checked arithmetic
+//!   and are checked against the data they describe.
 
 #![allow(non_camel_case_types)]
 

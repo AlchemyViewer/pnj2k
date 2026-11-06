@@ -114,13 +114,11 @@ impl Case {
         }
     }
 
-    /// Encodes the case, failing on any error but those only the layout or
-    /// the coefficients tell, which reject the case: too many tile-parts
-    /// for a tile, coefficients needing more magnitude bit-planes than
-    /// Part 1 describes, as a lossless encode of the deepest components
-    /// can, or a region of interest shifting them past 62 bit-planes, past
-    /// what a declared profile allows, or past the passes a layer of every
-    /// pass can add.
+    /// Encodes a test case. Rejects cases whose validity depends on the
+    /// layout or transformed coefficients, and fails on other errors.
+    /// Rejections include too many tile-parts, coefficients needing more
+    /// bit-planes than Part 1 permits, or an ROI shift exceeding 62 planes,
+    /// a profile limit or the passes available in an all-pass layer.
     pub(crate) fn encode_valid(&self) -> Result<Vec<u8>, TestCaseError> {
         match self.encode() {
             Ok(bytes) => Ok(bytes),

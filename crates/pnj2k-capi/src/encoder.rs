@@ -217,16 +217,14 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
     Ok(e)
 }
 
-/// Encodes the image `image` describes with `params` (NULL for the
-/// defaults) and gives the codestream in `out`, in memory from the
-/// encoder's allocator that `pnj2k_buffer_free` frees: it sets `data`,
-/// `len`, `capacity`, `release` and `release_user`. `enc` keeps the
-/// failure's message.
+/// Encodes `image` with `params` and writes the codestream to `out`.
+/// NULL `params` selects the defaults. The encoder's allocator supplies
+/// the buffer, which `pnj2k_buffer_free` releases. Sets `data`, `len`,
+/// `capacity`, `release` and `release_user`. `enc` stores any error message.
 ///
-/// `out` is checked before anything else. It must not hold the bytes of an
-/// earlier encode (`data` and `release` set): that is
-/// `PNJ2K_INVALID_ARGUMENT` until `pnj2k_buffer_free` frees them. On
-/// failure `out` is unchanged.
+/// `out` is checked first. If both `data` and `release` are set, free the
+/// previous buffer before encoding again. Otherwise the call returns
+/// `PNJ2K_INVALID_ARGUMENT`. Failure leaves `out` unchanged.
 ///
 /// # Safety
 ///
@@ -318,6 +316,8 @@ fn deep_channels(src: &pnj2k_source, pixels: &[u8]) -> Result<Vec<Vec<u16>>, Fai
             .map_err(|_| Fail::Codec(pnj2k::Error::OutOfMemory))?;
         out.push(c);
     }
+    // Byte buffers need not be aligned for u16. Reading native-endian pairs
+    // matches C uint16_t samples without casting the caller's pointer.
     for y in 0..h {
         let row = &pixels[y * rows.stride..y * rows.stride + rows.row];
         for (i, v) in row.as_chunks::<2>().0.iter().enumerate() {
@@ -327,12 +327,13 @@ fn deep_channels(src: &pnj2k_source, pixels: &[u8]) -> Result<Vec<Vec<u16>>, Fai
     Ok(out)
 }
 
-/// Encodes the planar image `image` describes with `params` (NULL for the
-/// defaults) and gives the codestream in `out`, as `pnj2k_encode` does.
-/// Each component's samples are of its `sample_type`, at its own size,
-/// precision and subsampling. An encode of a planar image cannot resize
-/// it or fill under its alpha (`PNJ2K_INVALID_REQUEST`), and keeps an
-/// opaque alpha channel.
+/// Encodes planar `image` with `params` and returns the codestream in
+/// `out`, with the same allocation rules as `pnj2k_encode`. NULL `params`
+/// selects the defaults. Components use their own `sample_type`, dimensions,
+/// precision and subsampling.
+///
+/// Planar input cannot be resized or filled under alpha. Those requests
+/// return `PNJ2K_INVALID_REQUEST`. Opaque alpha channels are kept.
 ///
 /// # Safety
 ///
@@ -407,6 +408,7 @@ unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'
             _ => ComponentSamples::I64(elements(c.samples.cast::<i64>(), n, "samples")?),
         }
     };
+    // C sizes and strides are in bytes. ComponentRef strides count samples.
     let stride = if c.stride == 0 {
         c.width as usize
     } else {

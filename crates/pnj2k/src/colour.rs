@@ -1,17 +1,16 @@
-//! Converting a JP2 file's colours to sRGB, as T.800 I.3 and ITU-T T.803
-//! Annex G have a JP2 reader do: the colour space of the first colour
-//! specification box (I.3.3), applied to the image's channels once the
-//! palette and the channel definitions have made them.
+//! Converts JP2 channels to sRGB after palette lookup and channel mapping.
+//! Uses the first colour specification box, as T.800 I.3.3 requires. See
+//! also T.800 I.3 and the reader tests in ITU-T T.803 Annex G.
 //!
-//! A channel's samples are first mapped to the colour space's values as
-//! I.5.3.3 maps them: unsigned samples of p bits over [0, 2^p - 1], signed
-//! ones from the colour space's zero over [0, 2^(p-1) - 1]. sYCC converts
-//! to sRGB by the inverse of IEC 61966-2-1 Amd 1's matrix; a restricted
-//! ICC profile takes its channels through its curves (and matrix) to the
-//! profile connection space, XYZ under D50, whence the Bradford adaptation
-//! to D65 and IEC 61966-2-1's matrix and curve give sRGB (J.8.3). The
-//! arithmetic is in `f64`, and each result is rounded to the output's
-//! depth once.
+//! Sample values map to the colour space using I.5.3.3. Unsigned p-bit
+//! samples span [0, 2^p - 1]. Signed samples span [0, 2^(p-1) - 1] from the
+//! colour space's zero. The inverse IEC 61966-2-1 Amd 1 matrix converts sYCC
+//! to sRGB.
+//!
+//! Restricted ICC profiles apply curves and a matrix to produce XYZ under
+//! D50. Bradford adaptation converts to D65, then the IEC 61966-2-1 matrix
+//! and curve produce sRGB. See J.8.3. Arithmetic uses `f64`, with one final
+//! rounding to the output depth.
 
 mod icc;
 

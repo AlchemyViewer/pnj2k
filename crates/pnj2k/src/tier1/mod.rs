@@ -5,14 +5,14 @@
 //! rows: significance propagation, magnitude refinement and cleanup, the
 //! first plane by cleanup alone. Every code-block style is handled:
 //! selective arithmetic coding bypass, context reset, termination on every
-//! pass, vertically causal contexts, predictable termination (which needs
-//! nothing of a decoder) and segmentation symbols.
+//! pass, vertically causal contexts, predictable termination (decoded
+//! without checking its termination pattern) and segmentation symbols.
 //!
-//! Blocks with no style flags but predictable termination and selective
-//! arithmetic coding bypass, at most 64x64 samples and 29 bit-planes, go to
-//! a decoder specialised for them ([`fast`]), those without bypass in one
-//! codeword segment; the rest go to the generic one here, which is also
-//! the specialised one's reference in tests.
+//! Blocks of at most 64x64 samples and 29 bit-planes use the specialised
+//! decoder ([`fast`]) if their only possible style flags are predictable
+//! termination and selective arithmetic coding bypass. Without bypass,
+//! they must also have a single codeword segment. Other blocks use the
+//! generic decoder here, which is the specialised decoder's test reference.
 //!
 //! A coefficient's magnitude is held at twice its value, with the half bit
 //! of the last plane decoded set: one that becomes significant at plane `p`
@@ -179,11 +179,10 @@ fn segments(contributions: &[Contribution]) -> impl Iterator<Item = &[Contributi
     })
 }
 
-/// Whether a block of `width` by `height` samples, of style `style` and
-/// `planes` bit-planes, goes to the specialised decoder: one with no style
-/// flags but predictable termination, which needs nothing of a decoder,
-/// and selective arithmetic coding bypass, and without bypass in one
-/// codeword segment, as `one_segment` says.
+/// Whether the specialised decoder supports this block's size, depth and
+/// style. Only BYPASS and ERTERM may be set; ERTERM does not change symbol
+/// decoding, and this decoder does not validate its termination pattern
+/// (T.800 D.4.2). Without BYPASS, `one_segment` must also be true.
 pub(crate) fn goes_fast(
     width: u32,
     height: u32,

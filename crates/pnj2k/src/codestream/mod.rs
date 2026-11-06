@@ -109,9 +109,9 @@ pub struct Comment {
 }
 
 impl Comment {
-    /// The comment as text, where it is registered as text (Rcom 1): its
-    /// bytes read as ISO/IEC 8859-15, one character per byte. It borrows
-    /// the bytes where every one is ASCII.
+    /// Decodes Rcom 1 text as ISO/IEC 8859-15, one character per byte.
+    /// Returns `None` for other registrations. ASCII text borrows the
+    /// original bytes.
     pub fn text(&self) -> Option<Cow<'_, str>> {
         if self.registration != 1 {
             None
@@ -283,11 +283,10 @@ impl Codestream {
         levels
     }
 
-    /// Takes a longer prefix of the same data: every header is parsed again,
-    /// and every tile's packets are read, carrying on from where the last
-    /// call stopped, so that a prefix that grows has its packets read once.
-    /// Decodes and [`reach`](Self::reach) given exactly `data` then use the
-    /// packets read here rather than reading them again.
+    /// Extends the parsed codestream with a longer prefix of the same data.
+    /// Headers are parsed again. Packet reading resumes at each tile's last
+    /// incomplete packet, so completed packets are not reread. Decodes and
+    /// [`reach`](Self::reach) with exactly `data` reuse the cached packets.
     ///
     /// ```
     /// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
@@ -331,13 +330,13 @@ impl Codestream {
         crate::decoder::reach(self, data)
     }
 
-    /// For each quality layer `data` holds whole at full size, where the
-    /// last of its packets, and of those of the layers before it, ends: a
-    /// prefix of that length holds the layer whole, and in a codestream
-    /// whole and undamaged no shorter one does, save where a prefix ending
-    /// before an SOP marker holds packets whose headers lie in PPM or PPT
-    /// that a longer one cuts. Read in one pass over the packets, without
-    /// decoding.
+    /// Returns the prefix length containing each complete quality layer at
+    /// full resolution. Counts through the last packet in that layer or any
+    /// earlier layer. Scans packets once without decoding samples.
+    ///
+    /// For an undamaged codestream, these are the shortest such prefixes,
+    /// with an exception for PPM or PPT headers. A prefix ending before an
+    /// SOP can retain a packet whose packed header a longer prefix cuts.
     ///
     /// ```
     /// let grey = vec![128u8; 64 * 64];

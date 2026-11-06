@@ -1,15 +1,13 @@
-//! The encoder: an image to a codestream (T.800 Annexes A to G run
-//! forwards).
+//! Encodes images as codestreams using T.800 Annexes A to G.
 //!
-//! An encode plans the codestream from its parameters ([`plan`]), applies
-//! the DC level shift and the colour transform, transforms each
-//! tile-component with the wavelet, quantises each code-block's
-//! coefficients and codes them, and then decides which coding passes each
-//! quality layer takes: a threshold on the slope of each code-block's
-//! distortion-rate hull, searched for a layer at a time so that the layer,
-//! with every header byte counted, lands on its target. Tiles are laid out,
-//! and their packets ordered, by the decoder's own layout and progression
-//! walk, so that the two agree by construction.
+//! The encoder resolves parameters in [`plan`], applies DC level shift and
+//! colour transform, then wavelet-transforms each tile-component. Tier-1
+//! quantises and codes the coefficients. Rate allocation assigns coding
+//! passes to quality layers using distortion-rate slopes and counts all
+//! header bytes against the targets.
+//!
+//! The encoder uses the decoder's tile layout and progression walk, so
+//! both use the same code-block geometry and packet order.
 
 mod alloc;
 mod block;
@@ -529,14 +527,12 @@ impl Working {
         Ok(())
     }
 
-    /// Encodes a lossless normal map with whichever of the RCT on or off
-    /// gives the smaller file. Above [`RCT_BOTH_SAMPLES`], the two are told
-    /// apart by an estimate of the bits each leaves the first three
-    /// components as the wavelet transforms them, before either is coded;
-    /// where the estimates lie within [`RCT_MARGIN`] of each other, and for
-    /// a smaller image, both are coded and the smaller kept. Where the RCT
-    /// leaves coefficients past the bit-planes a codestream describes, the
-    /// image is coded with it off.
+    /// Chooses whether to use the RCT for a lossless normal map.
+    /// Images above [`RCT_BOTH_SAMPLES`] use estimates of the first three
+    /// components' coded bits after the wavelet transform. If the estimates
+    /// are within [`RCT_MARGIN`], or the image is smaller, both versions are
+    /// encoded and the smaller file is kept. The RCT is disabled if its
+    /// coefficients need more bit-planes than the codestream can describe.
     fn encode_normal_map(
         &mut self,
         src: Source<'_>,
@@ -970,22 +966,20 @@ impl Working {
         Ok(())
     }
 
-    /// Quantises and codes every code-block of tile `t`, whose
-    /// tile-components are `rects` and whose planes hold it transformed,
-    /// keeping each one's codeword and the points of its hull.
+    /// Quantises and codes tile `t`'s code-blocks from transformed planes.
+    /// `rects` holds the tile-component bounds. Keeps each block's codeword
+    /// and distortion-rate hull.
     ///
-    /// Passes no layer is expected to take are not coded. The coarse
-    /// resolutions of every component go first, so that by the finest,
-    /// which hold most of the samples and most of the passes, the hulls of
-    /// the rest bound the last layer's threshold from below: the threshold
-    /// at which the blocks coded so far would already fill the layer's
-    /// `budget`, which more blocks only raise. A block stops after a
-    /// bit-plane whose slope falls an octave below the bound; an LL block
-    /// codes every pass. With the quality `cap`, a mean squared error per
-    /// sample, each irreversible block's hull ends at its band's floor: the
-    /// slope below which passes would take the image's plain error under
-    /// the cap, weighted as the band's slopes are. Unless `code`, the blocks
-    /// are quantised and their bit-planes counted, and nothing is coded.
+    /// Coarse resolutions are coded first. Their hulls bound the last layer's
+    /// threshold from below, using the slope at which the blocks already
+    /// coded would fill `budget`. Adding blocks can only raise this bound.
+    /// An LL block codes every pass. Other blocks stop after a bit-plane
+    /// whose slope falls an octave below the bound.
+    ///
+    /// For irreversible blocks, quality `cap` sets the hull's minimum slope.
+    /// It estimates the image's unweighted mean squared error, then applies
+    /// the band's weight to compare against the weighted slopes. If `code`
+    /// is false, only quantisation and bit-plane counting run.
     #[allow(clippy::too_many_arguments)]
     fn code_tile(
         &mut self,
@@ -1298,16 +1292,16 @@ impl Working {
 }
 
 impl Working {
-    /// Each component's region of interest shift (T.800 H.2.2): one more
-    /// than the most bit-planes any of its coefficients outside the region
-    /// has, over every tile, so that the region's shifted above them are
-    /// told apart by their size alone; 0 for components the region leaves
-    /// alone or holds no coefficient of, or whose coefficients outside it
-    /// are all zero. The most bit-planes is the least shift H.1 allows,
-    /// but OpenJPEG 2.5 tests the magnitudes it decodes at twice their
-    /// value against 2^s, taking a coefficient outside the region in its
-    /// top plane for one of the region; one more plane keeps it apart. A
-    /// pass over every tile, transformed and quantised, finds them.
+    /// Finds the ROI shift for each component across all tiles. See T.800 H.2.2.
+    /// The shift is one more than the maximum background bit-plane count.
+    /// It is zero for components outside the ROI, components with no ROI
+    /// coefficients, or components whose background coefficients are all zero.
+    ///
+    /// H.1 permits a shift equal to the background bit-plane count. OpenJPEG
+    /// 2.5 compares doubled decoded magnitudes against 2^s, which can mistake
+    /// top-plane background coefficients for ROI coefficients. The extra
+    /// bit-plane avoids that ambiguity. Finding the shifts requires a pass
+    /// over every tile after transformation and quantisation.
     fn roi_shifts(
         &mut self,
         src: Source<'_>,
@@ -1754,10 +1748,11 @@ fn step(delta: f64, orient: Orient, precision: u8) -> (u8, u16, f64) {
     )
 }
 
-/// The exponent and mantissa a component of `precision` bits whose `levels`
-/// levels have `gains` signals for derived quantisation: its LL band's,
-/// at `base` over the square root of its gain, as fine as needed for the
-/// finest band's derived exponent, `levels - 1` less, not to fall below 0.
+/// Returns the LL exponent and mantissa for scalar-derived quantisation
+/// of a `precision`-bit component with `levels` and `gains`. The LL step
+/// starts at `base` divided by the square root of its gain. It is reduced
+/// if needed to keep the finest band's derived exponent non-negative,
+/// since that exponent is `levels - 1` below the LL exponent.
 fn derived_step(base: f64, gains: &Gains, levels: u8, precision: u8) -> (u8, u16) {
     let (eps, mant, _) = step(
         base / gains.band(levels, Orient::Ll).sqrt(),
@@ -1797,15 +1792,15 @@ fn colour_weight(mct: bool, irreversible: bool, c: usize) -> f64 {
     }
 }
 
-/// The visual weight of a band of component `c`, an error weight: for
-/// [`Weighting::Distance`], Annex J's contrast sensitivity weight squared,
-/// from Table J.25 for the colour transform's components and from Table
-/// J.24 for a grey image's; for [`Weighting::Chroma`], [`CHROMA_WEIGHTS`]
-/// for the chroma components and 1 for luminance; and, in place of either,
-/// the chroma weights `EncodeParams::chroma_weights` gives, where it gives
-/// them. Data, normal maps, reversible components and LL bands are weighted 1,
-/// and so is alpha, which is never weighted: a cut-out's edge is seen at
-/// every distance.
+/// Returns component `c`'s visual squared-error weight for a band.
+/// [`Weighting::Distance`] squares Annex J's contrast-sensitivity weights.
+/// It uses Table J.25 for colour-transform components and Table J.24 for
+/// greyscale. [`Weighting::Chroma`] uses [`CHROMA_WEIGHTS`] for chroma and
+/// 1 for luminance. Explicit `EncodeParams::chroma_weights` override the
+/// chroma weights.
+///
+/// Data, normal maps, reversible components and LL bands have weight 1.
+/// Alpha also has weight 1, since its edges remain visible at every distance.
 fn visual_weight(
     params: &EncodeParams,
     mct: bool,
@@ -1843,13 +1838,12 @@ fn visual_weight(
     }
 }
 
-/// [`Weighting::Chroma`]'s squared error weights for the chroma components'
-/// bands, decomposition levels 1 to 5. Measured on a sample of Second Life
-/// textures: of the profiles tried, the one whose decodes did best against
-/// an OpenJPEG-based viewer's uploads by PSNR, SSIM and SSIMULACRA 2
-/// together, at every layer and at full size and three discards. Weighting
-/// the finest level alone, by a contrast sensitivity, did worse: the
-/// metrics reward luminance's share of every level.
+/// Squared-error weights for chroma bands at decomposition levels 1 to 5,
+/// used by [`Weighting::Chroma`]. Selected on a sample of Second Life
+/// textures by comparing PSNR, SSIM and SSIMULACRA 2 with an OpenJPEG-based
+/// viewer's uploads, at every layer, full size and three discards.
+/// Weighting only the finest level scored worse. The selected weights
+/// allocate more bytes to luminance at every level.
 const CHROMA_WEIGHTS: [f64; 5] = [0.15, 0.3, 0.3, 0.3, 0.3];
 
 /// Each layer's target. Under [`Layers::SecondLife`]: 600 and 2000 bytes,
@@ -1962,15 +1956,15 @@ pub(crate) fn log_slope(slope: f64) -> u16 {
     }
 }
 
-/// A code-block's hull (Taubman and Marcellin, section 8.2), from the
-/// passes coded, their lengths and the distortion each removes, weighted
-/// by the first of the weights: the points whose slopes fall strictly and
-/// stay above `floor`, appended to `out`, each with the distortion its
-/// passes remove by the second. A reversible block's last pass always ends a point, so that a
-/// threshold of zero takes every pass: where the passes after the last
-/// point remove no error and add no bytes, the last point takes them;
-/// where they add bytes, they are a point of their own at the lowest
-/// slope.
+/// Builds a code-block's distortion-rate hull from its coded passes.
+/// See Taubman and Marcellin, section 8.2. Appends points with strictly
+/// decreasing slopes above `floor` to `out`. The first weight scales the
+/// slopes; the second scales the recorded distortion reduction.
+///
+/// A reversible block's last pass always ends a point, so threshold zero
+/// includes every pass. Trailing passes that add neither error reduction
+/// nor bytes extend the last point. Trailing passes that add bytes get
+/// their own point at the lowest slope.
 fn hull_points(
     passes: &[PassOut],
     lens: &[u32],

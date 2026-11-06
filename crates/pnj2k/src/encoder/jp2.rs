@@ -8,14 +8,15 @@ use crate::codestream::jp2::SIGNATURE;
 use crate::colour::Conversion;
 use crate::{ChannelDefinition, Colour, ComponentMapping, Error, Jp2Header, Palette, Resolution};
 
-/// The header of a JP2 file to write around a codestream (T.800 Annex I),
-/// for [`EncodeParams::jp2`](super::EncodeParams::jp2). The image header
-/// box, and the bits per component box where the components' depths
-/// differ, are made from the codestream; the colour specification is the
-/// one given or, by default, sRGB for three colour channels or more and
-/// greyscale for fewer, the channels counted less those the channel
-/// definitions make opacity. A palette, channel definitions and
-/// resolutions are written where given.
+/// JP2 metadata written around a codestream. See T.800 Annex I and
+/// [`EncodeParams::jp2`](super::EncodeParams::jp2).
+///
+/// The image header comes from the codestream. Components with different
+/// depths also get a bits-per-component box. An explicit colour specification
+/// is used as given. Otherwise, the default is sRGB for at least three
+/// colour channels and greyscale for fewer. Opacity channels do not count
+/// toward that choice. Optional palette, channel definitions and resolution
+/// metadata are written when supplied.
 ///
 /// ```
 /// use pnj2k::{ChannelDefinition, Colour, EncodeParams, Encoder, ImageRef, Jp2};
@@ -70,12 +71,14 @@ impl Jp2 {
         self
     }
 
-    /// What each channel is. Where the encode drops an opaque alpha
-    /// channel ([`EncodeParams::drop_opaque_alpha`](super::EncodeParams::drop_opaque_alpha)),
-    /// a definition of that channel is left out. A channel given none takes
-    /// the first colour of the colour space no channel has, or past them
-    /// none, so that the box defines every channel and every colour (T.800
-    /// I.5.3.6): an alpha channel's definition alone is enough.
+    /// Sets channel definitions. If encoding drops an opaque alpha channel,
+    /// its definition is omitted. See
+    /// [`EncodeParams::drop_opaque_alpha`](super::EncodeParams::drop_opaque_alpha).
+    ///
+    /// Undefined channels are assigned unclaimed colours in order, then no
+    /// colour association once all colours have channels. This defines every
+    /// channel and colour as T.800 I.5.3.6 requires, so supplying only the
+    /// alpha definition is sufficient.
     #[must_use]
     pub fn channels(mut self, channels: &[ChannelDefinition]) -> Self {
         self.channels = channels.to_vec();

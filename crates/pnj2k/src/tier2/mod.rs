@@ -10,31 +10,29 @@
 //!
 //! Truncation and damage are handled as `docs/behaviour.md` describes:
 //!
-//! - A code-block's state changes only once every bit of its header entry
-//!   has been read, so a header cut mid-entry leaves the block as it was.
-//!   The tag-tree nodes the entry has decoded keep what they learned; a
-//!   resumable read logs them, and puts them back to read the header again
-//!   from a longer prefix.
-//! - A packet the data cuts short, in its header, an SOP or EPH marker, or
-//!   its bodies, ends the reading of its tile-part, and a longer prefix
-//!   reads it again. Under PPT, whose headers can run on into a later
-//!   tile-part's segment and whose bodies can lie in a later tile-part,
-//!   packed headers or bodies that end while the codestream is truncated
-//!   are cut the same way.
-//! - A code-block takes the contributions whose bytes are wholly present;
-//!   a contribution cut short is dropped, and so is every later one to that
-//!   block. Nor does it take contributions past the passes its bit-planes
-//!   allow.
-//! - Damage, a header holding values that cannot be right or bodies past a
-//!   whole tile-part, ends the tile's reading. Where SOP marker segments may
-//!   mark packets and the headers are not PPT's, reading takes up again at
-//!   a later tile-part's first SOP, for the packets whose precincts lost
-//!   none before.
+//! - A code-block's header state is committed only after its complete
+//!   header entry has been read. A truncated entry leaves that state
+//!   unchanged. Tag-tree updates remain, but a resumable read logs their
+//!   previous states and restores them before retrying with a longer prefix.
+//! - Input ending in a packet header, SOP or EPH marker, or body stops
+//!   reading of that tile-part. A longer prefix retries the packet. With
+//!   PPT, headers and bodies can continue in later tile-parts; exhausting
+//!   either while the codestream is truncated also leaves the packet
+//!   incomplete.
+//! - Only contributions whose bytes are all present are retained. The
+//!   first incomplete contribution and every later contribution to that
+//!   block are dropped, as are passes beyond the block's bit-plane limit.
+//! - Invalid header values or bodies extending beyond a complete tile-part
+//!   are treated as damage and stop the tile's reading. If SOP markers are
+//!   enabled and headers are not in PPT, reading can resume at a later
+//!   tile-part's first SOP. Precincts with missing earlier packets remain
+//!   unreadable because their packet-header state is no longer known.
 //!
-//! Reading can be resumable. Each packet's changes are logged until it is
-//! read whole; once the data ends inside a packet, later changes stay
-//! logged too, so the read continues as a fresh read of the prefix would,
-//! and a longer prefix can put them back and read again from that packet.
+//! Resumable reading logs each packet's changes until the packet is
+//! complete. Once an incomplete packet is found, its changes and all later
+//! changes remain logged. The current prefix still produces the same result
+//! as a fresh read; extending it first rolls back those changes and resumes
+//! at the incomplete packet.
 
 mod bits;
 mod progression;
@@ -116,16 +114,16 @@ struct Entry {
     max_passes: u32,
 }
 
-/// Where reading lost after damage stands for a packet.
+/// How to handle a packet while resynchronising after damage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Resync {
-    /// Reading takes up again at this packet.
+    /// Resume reading at this packet.
     Read,
-    /// The packet lies before where reading takes up again.
+    /// Skip this packet because it precedes the resynchronisation point.
     Skip,
-    /// A longer prefix may show where reading takes up again.
+    /// Wait for more data to locate a resynchronisation point.
     Wait,
-    /// Reading does not take up again.
+    /// No resynchronisation point is available; stop reading this tile.
     End,
 }
 
@@ -2076,12 +2074,11 @@ mod tests {
         assert_eq!(resumed, fresh);
     }
 
-    /// Damage in a tile-part the data cuts short counts its bytes as far as
-    /// the data goes; a longer prefix that brings the rest counts them too,
-    /// so that a later tile-part's SOP marker segment takes reading up as a
-    /// fresh read of the longer prefix takes it. Here the 21st packet's,
-    /// 18 packets on, past the 8 bytes the cut prefix holds of the damaged
-    /// packet but within the 48 the whole holds.
+    /// A longer prefix must count newly arrived bytes of a damaged tile-part
+    /// when deciding whether a later SOP permits resynchronisation. The
+    /// result must match a fresh read of that prefix. Here the 21st packet's
+    /// SOP is 18 packets ahead, beyond the cut prefix's 8 damaged bytes but
+    /// within the complete tile-part's 48.
     #[test]
     fn a_longer_prefix_counts_the_damaged_tile_parts_bytes() {
         let mut b = vec![0xFF, 0x4F];

@@ -193,6 +193,9 @@ impl Planes {
         for (c, comp) in image.comps.iter().enumerate() {
             let r = rects[c];
             let (dx, dy) = (u32::from(comp.dx), u32::from(comp.dy));
+            // Tile bounds use absolute component coordinates. Source rows start
+            // at
+            // the image's first sample on that component grid.
             let (cx0, cy0) = (image.x0.div_ceil(dx), image.y0.div_ceil(dy));
             let (lo, hi) = if comp.signed {
                 (
@@ -246,6 +249,9 @@ impl Planes {
                 Kind::I64 => self.l[c].copy_from_slice(&shifted),
             }
         }
+        // The plan gives all three joined components the same storage type.
+        // The 16- and 32-bit integer branches widen intermediates before
+        // storage.
         if plan.mct {
             match plan.comps[0].kind {
                 Kind::F32 => {

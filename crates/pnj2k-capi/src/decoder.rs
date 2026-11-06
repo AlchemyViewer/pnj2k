@@ -971,10 +971,11 @@ pub(crate) unsafe fn decode_planes(
     Ok(())
 }
 
-/// Parses `data` and decodes it into planes in one call, one per component
-/// at its own size, precision and signedness: exact output for any Part 1
-/// image. `*out` is set to the planes, or to NULL on every failure; free
-/// them with `pnj2k_planes_free`.
+/// Parses `data` and decodes it into one plane per component, preserving
+/// each component's size, precision and signedness without scaling to a
+/// pixel format. Lossy codestreams still give reconstructed samples.
+/// `*out` is set to the planes, or to NULL on every failure; free them with
+/// `pnj2k_planes_free`.
 ///
 /// # Safety
 ///

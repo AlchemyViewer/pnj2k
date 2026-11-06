@@ -229,11 +229,10 @@ proptest! {
     }
 }
 
-/// The contributions of `passes` passes of a block coded with selective
-/// arithmetic coding bypass, a codeword segment at a time as Tier-2 splits
-/// them ([`segment_end`]), each segment's bytes taken from `segments` in
-/// turn, and those `split` names given in two contributions, as two layers
-/// give a segment; with the data they lie in.
+/// Builds contributions for `passes` bypass-coded passes and their
+/// backing data. Takes each codeword from `segments` and splits passes
+/// at [`segment_end`] boundaries, as Tier-2 does. Segments named in
+/// `split` are divided between two contributions to model two layers.
 fn bypass_block(passes: u32, segments: &[Vec<u8>], split: &[bool]) -> (Vec<Contribution>, Vec<u8>) {
     let mut data = Vec::new();
     let mut contributions = Vec::new();

@@ -359,11 +359,10 @@ impl Plane {
         }
     }
 
-    /// The plane of a component subsampled by `dx` and `dy`, at the
-    /// resolution decoded, upsampled to the pixels of `out` on the image's
-    /// grid at that resolution: each pixel takes the sample at or before
-    /// it, that whose place on the grid is the greatest at or before the
-    /// pixel's, clamped to the plane (T.803 G.3 b leaves the method open).
+    /// Upsamples a plane subsampled by `dx` and `dy` into `out` at the
+    /// decoded resolution. Each output pixel takes the sample at or before
+    /// its reference-grid position, clamped to the plane's bounds.
+    /// T.803 G.3 b leaves the upsampling method open.
     pub(crate) fn upsample(self, dx: u32, dy: u32, out: Rect) -> Result<Plane, Error> {
         if (self.x0, self.y0, self.width, self.height)
             == (out.x0, out.y0, out.width(), out.height())
@@ -493,6 +492,10 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
             for m in mapped {
                 let m = m?;
                 let src = &planes[m.component];
+                // Mappings can reuse a component for several output channels,
+                // so a
+                // direct-use channel clones samples instead of consuming the
+                // source plane.
                 let Some((column, precision, signed)) = m.column else {
                     out.push(Plane {
                         samples: src.samples.try_clone()?,
@@ -534,6 +537,8 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
     if h.channels.is_empty() {
         return Ok(mapped);
     }
+    // The original index breaks ties so opacity and unspecified channels
+    // keep their file order even with an unstable sort.
     let mut keyed: Vec<((u8, u16, usize), Plane)> = Vec::new();
     keyed
         .try_reserve_exact(mapped.len())

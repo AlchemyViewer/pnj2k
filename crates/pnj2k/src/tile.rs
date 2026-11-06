@@ -13,12 +13,10 @@ use crate::codestream::{Codestream, CodingStyle, CompList, Poc, Progression, Qua
 use crate::tier2::{TagTrees, Walk};
 use crate::{Error, Limits, limits};
 
-/// A tile's coding parameters, each from the marker segment that takes
-/// precedence: a tile-part header's COC over its COD over the main
-/// header's COC over its COD (A.6.1, A.6.2), the same for QCC and QCD
-/// (A.6.4, A.6.5), a tile-part header's RGN over the main header's
-/// (A.6.3), and its POC over the main header's (A.6.6). The parse works
-/// them out (`codestream::params`).
+/// Resolved tile coding parameters. T.800 gives precedence to tile COC
+/// over tile COD, main COC and main COD, in that order. QCC and QCD follow
+/// the same order. Tile RGN and POC override their main-header versions.
+/// See A.6.1 to A.6.6. `codestream::params` resolves these parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TileParams {
     /// The progression order where no POC gives one.
@@ -449,10 +447,10 @@ impl Tile {
         self.empty.clear();
         let limit = limits.max_layout_bytes;
         let check = |bytes: u64| limits::check("layout bytes in a tile", bytes, limit);
-        // A tile-component that samples none of the tile has no precincts
-        // or code-blocks, and its resolutions and subbands are those of any
-        // other alike: it shares theirs, laid out once, so that a tile of
-        // many such takes a step for each, not for each of its levels.
+        // Empty tile-components have no precincts or code-blocks. Those
+        // with matching geometry and parameters share one resolution and
+        // subband layout. This keeps layout work proportional to the number
+        // of empty components instead of their combined level count.
         let empty_key = |c: usize, cp: &CompParams| {
             let comp = siz.components[c];
             let crect = component_rect(rect, comp.dx.into(), comp.dy.into());

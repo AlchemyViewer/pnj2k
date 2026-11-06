@@ -1,14 +1,15 @@
-//! Regions of interest by the maxshift method (T.800 Annex H): which of a
-//! tile-component's wavelet coefficients a region needs, and how far they
-//! are shifted above the rest.
+//! Builds ROI coefficient masks and maxshift values for T.800 Annex H.
 //!
-//! The mask starts as the region's samples and is traced back through
-//! each level of the inverse transform, columns then rows as the forward
-//! transform runs them (H.3.1): a sample at place `2n` or `2n + 1` of a
-//! line needs low-pass coefficients `n` and `n + 1` and high-pass ones
-//! `n - 1` to `n + 1` under the 5/3, and `n - 1` to `n + 2` and `n - 2` to
-//! `n + 2` under the 9/7. It is laid out as the transform leaves its
-//! coefficients, each level's low-pass samples first on each axis.
+//! The mask starts with the region's samples. Dependencies are traced
+//! back through each inverse-transform level, columns then rows to match
+//! this implementation's forward transform. T.800 H.3.1.1 and H.3.1.2 give
+//! these inclusive ranges covering both samples at `2n` and `2n + 1`:
+//!
+//! - 5/3 low-pass `n..=n + 1`, high-pass `n - 1..=n + 1`.
+//! - 9/7 low-pass `n - 1..=n + 2`, high-pass `n - 2..=n + 2`.
+//!
+//! The mask uses the forward transform's layout, with low-pass samples
+//! first on each axis at every level.
 
 use super::params::Roi;
 use crate::codestream::Rect;
@@ -41,10 +42,11 @@ impl Roi {
     }
 }
 
-/// The mask of the tile-component `rect`, of a component sampled every
-/// `dx` by `dy`, whose `levels` levels of the 5/3 (`reversible`) or the 9/7
-/// a region `inside` reference grid points needs: true for every
-/// coefficient it needs, laid out as the transform leaves them.
+/// Builds a coefficient mask for tile-component `rect`, sampled every
+/// `dx` by `dy` reference-grid points. `inside` selects the region on the
+/// reference grid. Traces its dependencies through `levels` of the 5/3
+/// (`reversible`) or 9/7 transform and marks the needed coefficients in
+/// the forward transform's layout.
 pub(crate) fn mask(
     rect: Rect,
     (dx, dy): (u32, u32),

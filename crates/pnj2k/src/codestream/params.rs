@@ -1,13 +1,10 @@
-//! Coding parameters as headers give them, and as each tile-component
-//! takes them under the precedence of T.800 A.6.1.
+//! Resolves tile-component parameters using the precedence in T.800 A.6.1.
 //!
-//! A header names the components its COC, QCC and RGN segments set, and
-//! no others, so what a parse holds for them grows with the headers'
-//! bytes. A tile's parameters are kept as one set that most of its
-//! components take and the components that differ from it, never one entry
-//! per component: a tile whose headers set neither COD nor QCD defers to
-//! the main header's parameters for every component it does not name, and
-//! the parameters share their quantisation rather than copying it.
+//! COC, QCC and RGN entries are stored only for the components named in the
+//! headers, so storage grows with header bytes. Each tile has a default
+//! parameter set and a list of component overrides. Without a tile COD or
+//! QCD, unnamed components use the main header's parameters. Quantisation
+//! data is shared instead of copied.
 
 use std::ops::Index;
 use std::sync::Arc;
@@ -299,8 +296,11 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Component `c`'s parameters: the tile's COC over its COD over the
-    /// main header's COC over its COD, and the same for QCC, QCD and RGN.
+    /// Resolves component `c`'s parameters with precedence
+    /// `tile COC > tile COD > main COC > main COD` (T.800 A.6.1, A.6.2).
+    /// Quantisation follows the same order
+    /// with QCC and QCD (A.6.4, A.6.5). ROI shift uses tile RGN over main
+    /// RGN, defaulting to zero (A.6.3).
     fn component(&self, c: u16, tile: Option<&CodingParams>) -> CompParams {
         let main = self.main;
         let tile_cod = tile.and_then(|t| t.cod.as_ref());

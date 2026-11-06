@@ -11,8 +11,8 @@
 //! that starts on an odd place starts with a high-pass sample. The 9/7
 //! runs in `f32` (`f64` past 16 bits) without its factors K and 1/K, which
 //! [`band_scale`] folds into each band's quantisation instead; the 5/3 in
-//! 16-, 32- or 64-bit integers. A line of one sample is left as it is on an even place and
-//! doubled on an odd one, as F.4.6 (1D_SD) has it.
+//! 16-, 32- or 64-bit integers. A one-sample line is unchanged if its grid
+//! position is even and doubled if it is odd (F.4.6, 1D_SD).
 
 use super::{kernels, vector};
 use crate::codestream::Rect;
@@ -193,9 +193,9 @@ pub(crate) struct Forward {
 }
 
 impl Forward {
-    /// Transforms `plane`, the samples of the tile-component `rect` row
-    /// after row, `rect`'s width apart, by `levels` levels of the 9/7 for
-    /// `f32` and of the 5/3 for integers.
+    /// Transforms the row-major samples of tile-component `rect` in place
+    /// through `levels` decomposition levels. Floating-point types use the
+    /// 9/7 wavelet; integer types use the 5/3 wavelet.
     pub(crate) fn run<T: Lifting>(
         &mut self,
         level: Level,

@@ -1180,13 +1180,14 @@ typedef struct pnj2k_decode_params {
    */
   uint32_t region_height;
   /**
-   * The threads to spread the decode over, the caller's among them: code-
-   * blocks are decoded ahead of the transform on the others, and the
-   * output, warnings and errors are those of a decode on the caller's
-   * alone. 0 or 1 for the caller's alone, and no more than the machine
-   * runs at once are taken. The decoder starts the threads for each
-   * decode, or with the `parallel` feature keeps a pool of as many as
-   * the last decode took.
+   * Number of decode threads, including the caller. Other threads
+   * decode blocks ahead of the transform. Output, warnings and errors
+   * match a decode on the caller alone.
+   *
+   * 0 or 1 uses only the caller. The count is capped at the machine's
+   * available parallelism. Threads start for each decode unless the
+   * `parallel` feature is enabled, which retains a pool sized for the
+   * last decode.
    */
   uint32_t threads;
   /**
@@ -1222,12 +1223,11 @@ typedef struct pnj2k_image {
    */
   uint8_t *pixels;
   /**
-   * The size in bytes of the buffer at `pixels`: on input, the caller's
-   * buffer's, which a decode into it leaves; after a decode that
-   * allocated the pixels, the bytes the image takes; after
-   * `pnj2k_codestream_image_info`, the bytes a decode of the same
-   * parameters needs, for the caller to allocate. `pnj2k_image_free`
-   * never reads it: it frees `capacity` bytes.
+   * Buffer size in bytes. Caller-owned buffers keep their supplied size
+   * after decoding. For decoder-allocated pixels, this is the image's
+   * byte count. After `pnj2k_codestream_image_info`, it is the size needed
+   * to decode with the same parameters. `pnj2k_image_free` frees
+   * `capacity` bytes and does not read this field.
    */
   size_t size;
   /**
@@ -1880,9 +1880,9 @@ typedef struct pnj2k_jp2_params {
    */
   size_t mapping_count;
   /**
-   * What each channel is; NULL for no channel definitions. Channels
-   * given none take the colours in turn, so that the box written defines
-   * every channel: an alpha channel's definition alone is enough.
+   * Channel definitions, or NULL if none are supplied. Undefined
+   * channels are assigned unclaimed colours in order, so the written box
+   * defines every channel. Supplying only the alpha definition is enough.
    */
   const struct pnj2k_channel_definition *channels;
   /**
@@ -2606,10 +2606,11 @@ pnj2k_status pnj2k_decode(struct pnj2k_decoder *dec,
 void pnj2k_image_free(struct pnj2k_image *image);
 
 /**
- * Parses `data` and decodes it into planes in one call, one per component
- * at its own size, precision and signedness: exact output for any Part 1
- * image. `*out` is set to the planes, or to NULL on every failure; free
- * them with `pnj2k_planes_free`.
+ * Parses `data` and decodes it into one plane per component, preserving
+ * each component's size, precision and signedness without scaling to a
+ * pixel format. Lossy codestreams still give reconstructed samples.
+ * `*out` is set to the planes, or to NULL on every failure; free them with
+ * `pnj2k_planes_free`.
  *
  * # Safety
  *
@@ -2694,16 +2695,14 @@ void pnj2k_encoder_free(struct pnj2k_encoder *enc);
 const char *pnj2k_encoder_last_error(const struct pnj2k_encoder *enc);
 
 /**
- * Encodes the image `image` describes with `params` (NULL for the
- * defaults) and gives the codestream in `out`, in memory from the
- * encoder's allocator that `pnj2k_buffer_free` frees: it sets `data`,
- * `len`, `capacity`, `release` and `release_user`. `enc` keeps the
- * failure's message.
+ * Encodes `image` with `params` and writes the codestream to `out`.
+ * NULL `params` selects the defaults. The encoder's allocator supplies
+ * the buffer, which `pnj2k_buffer_free` releases. Sets `data`, `len`,
+ * `capacity`, `release` and `release_user`. `enc` stores any error message.
  *
- * `out` is checked before anything else. It must not hold the bytes of an
- * earlier encode (`data` and `release` set): that is
- * `PNJ2K_INVALID_ARGUMENT` until `pnj2k_buffer_free` frees them. On
- * failure `out` is unchanged.
+ * `out` is checked first. If both `data` and `release` are set, free the
+ * previous buffer before encoding again. Otherwise the call returns
+ * `PNJ2K_INVALID_ARGUMENT`. Failure leaves `out` unchanged.
  *
  * # Safety
  *
@@ -2720,12 +2719,13 @@ pnj2k_status pnj2k_encode(struct pnj2k_encoder *enc,
                           struct pnj2k_buffer *out);
 
 /**
- * Encodes the planar image `image` describes with `params` (NULL for the
- * defaults) and gives the codestream in `out`, as `pnj2k_encode` does.
- * Each component's samples are of its `sample_type`, at its own size,
- * precision and subsampling. An encode of a planar image cannot resize
- * it or fill under its alpha (`PNJ2K_INVALID_REQUEST`), and keeps an
- * opaque alpha channel.
+ * Encodes planar `image` with `params` and returns the codestream in
+ * `out`, with the same allocation rules as `pnj2k_encode`. NULL `params`
+ * selects the defaults. Components use their own `sample_type`, dimensions,
+ * precision and subsampling.
+ *
+ * Planar input cannot be resized or filled under alpha. Those requests
+ * return `PNJ2K_INVALID_REQUEST`. Opaque alpha channels are kept.
  *
  * # Safety
  *

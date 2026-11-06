@@ -42,8 +42,8 @@ impl TagTrees {
         (levels, nodes)
     }
 
-    /// The bytes `trees` trees of `levels` levels and `nodes` nodes in all
-    /// take.
+    /// Storage in bytes for `trees` trees with `levels` levels and `nodes`
+    /// nodes in total.
     pub(crate) fn bytes_for(trees: u64, levels: u64, nodes: u64) -> u64 {
         let size = |n: u64, s: usize| n.saturating_mul(s as u64);
         size(trees, size_of::<(u32, u32)>())
@@ -104,8 +104,8 @@ impl TagTrees {
     }
 
     /// Decodes whether leaf `(x, y)` of tree `tree` is below `threshold`,
-    /// reading as many bits as that takes, and gives the answer. `log` is
-    /// told each node's state before it changes.
+    /// reading as many bits as needed. For each changed node, `log`
+    /// receives its index and previous state so the change can be undone.
     pub(crate) fn decode(
         &mut self,
         tree: u32,
@@ -124,6 +124,8 @@ impl TagTrees {
             let index = start + ny * w + nx;
             let node = &mut self.nodes[index as usize];
             let before = *node;
+            // A parent stores the minimum of its children, so its lower bound
+            // also constrains each child on this path.
             if low > node.1 {
                 node.1 = low;
             } else {
@@ -140,6 +142,9 @@ impl TagTrees {
                     }
                 }
             }
+            // Log partial progress before propagating a read error. Resuming
+            // the
+            // packet must undo these changes even if the node was cut short.
             node.1 = low;
             if *node != before {
                 log(index, before);
@@ -150,13 +155,15 @@ impl TagTrees {
         Ok(self.nodes[leaf as usize].0 < threshold)
     }
 
-    /// The level of the node over leaf `(x, y)` of tree `tree` that
-    /// decoding has proved at or above `threshold`, where one is and every
-    /// node above it is known: decoding the leaf, or any other under that
-    /// node, would then read no bit and find it not below `threshold`.
-    /// Decoding the leaf would also bring the lower bounds of the nodes
-    /// below it up to the node's, which every decode works out again from
-    /// above.
+    /// Finds a node on leaf `(x, y)`'s root-to-leaf path whose lower bound
+    /// proves the leaf is not below `threshold`. Returns its level (0 for
+    /// a leaf), or `None` if the stored state cannot prove this bound
+    /// without reading bits.
+    ///
+    /// Every leaf under the returned node can be rejected without reading
+    /// bits. A normal decode would also propagate this lower bound to its
+    /// descendants; skipping that update is safe because each decode
+    /// recomputes the inherited bound while descending the tree.
     pub(crate) fn proved_above(&self, tree: u32, x: u32, y: u32, threshold: u32) -> Option<u32> {
         let (first, count) = self.trees[tree as usize];
         for level in (0..count).rev() {

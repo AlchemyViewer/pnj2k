@@ -31,14 +31,14 @@ fn one_feed(rows: u32, cols: u32) -> Ahead {
     ahead
 }
 
-/// A row the strip asks for once past it, which it then decodes itself,
-/// leaves its slot to the rows after it even where a worker had begun it:
-/// the blocks no worker claimed are passed over, so that the slot frees
-/// once those claimed are decoded. Here a worker has decoded the first
-/// block of row 0 when the transform, having taken row 1 first as a
-/// region's window starting below a level's first line does, asks for row
-/// 0; row 2, which takes row 0's slot, would otherwise wait for a block no
-/// thread would decode.
+/// A request for an earlier row must not keep its slot occupied after
+/// the strip decides to decode that row itself. Unclaimed blocks are
+/// skipped; the slot is freed when claimed blocks finish.
+///
+/// Here a worker has decoded row 0's first block. The transform takes
+/// row 1 first, as a region can require, then requests row 0. Row 2 reuses
+/// row 0's slot and would otherwise wait for blocks that no thread will
+/// decode.
 #[test]
 fn a_passed_row_a_worker_began_frees_its_slot() {
     let ahead = one_feed(4, 2);

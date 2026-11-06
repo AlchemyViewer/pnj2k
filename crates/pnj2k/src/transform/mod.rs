@@ -1,16 +1,15 @@
-//! The inverse discrete wavelet transform (T.800 Annex F): the reversible
-//! 5/3 in integers and the irreversible 9/7 in floating point.
+//! Whole-plane inverse wavelet transform. Implements the reversible 5/3
+//! with integers and the irreversible 9/7 with floating point. See
+//! T.800 Annex F.
 //!
-//! This whole-plane form is the path for tiles holding a component too
-//! deep for the line-based synthesis ([`crate::pipeline`]), and that
-//! synthesis's reference in tests; [`kernels`] holds the line-based form's
-//! kernels.
+//! Tiles with components too deep for the line-based [`crate::pipeline`]
+//! use this transform. It is also the line-based transform's test reference.
+//! The [`kernels`] module contains scalar kernels for line-based synthesis.
 //!
-//! Each level interleaves its four subbands into the next resolution's
-//! samples (2D_INTERLEAVE), then synthesises every row and then every
-//! column (HOR_SR, VER_SR), extending each line symmetrically at its ends
-//! (F.3.7). A decode at reduced resolution stops that many levels early;
-//! the LL band of the last level kept is the image at that size.
+//! Each level interleaves its four subbands with 2D_INTERLEAVE, then
+//! synthesises rows with HOR_SR and columns with VER_SR. Lines use symmetric
+//! extension at both ends, as F.3.7 specifies. Reduced-resolution decoding
+//! stops early and returns the LL band at the requested resolution.
 
 pub(crate) mod kernels;
 pub(crate) mod vector;

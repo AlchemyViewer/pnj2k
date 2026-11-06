@@ -39,15 +39,15 @@ fn spcod(out: &mut Vec<u8>, style: &CodingStyle, precincts: bool) {
     }
 }
 
-/// SOC, SIZ, COD, COC, QCD, QCC, POC, RGN, CRG, TLM and COM, in that order: the
-/// image, its tiles and components; the coding style of the first
-/// component in COD and of each component that differs from it in a COC;
-/// the quantisation of the first component in QCD and of each that differs
-/// in a QCC; the progression order changes; each region of interest shift;
-/// the component registration;
-/// the tile-parts' lengths, written as zeros for [`patch_tlm`] to fill;
-/// the comments. Gives where each tile-part's length lies in `out`, in the
-/// order the tile-parts are written, tile by tile where `by_tile`.
+/// Writes the main header in SOC, SIZ, COD, COC, QCD, QCC, POC, RGN,
+/// CRG, TLM, COM order.
+///
+/// COD and QCD use the first component's parameters. COC and QCC carry
+/// overrides for other components. TLM lengths start at zero for
+/// [`patch_tlm`] to fill later.
+///
+/// Returns each tile-part length's position in `out`, in write order.
+/// With `by_tile`, all parts of each tile are written together.
 pub(crate) fn main_header(
     out: &mut Vec<u8>,
     h: &Header<'_>,
@@ -209,11 +209,9 @@ fn plt_segments(lens: &[u32]) -> usize {
     segments
 }
 
-/// The tile-parts in the order they are written, as tile and tile-part
-/// index: every tile's first tile-part, then every second, and so on, so
-/// that each tile-part index of every tile comes before the next index of
-/// any (as Profile 0 has them); or, where `by_tile`, each tile's tile-parts
-/// in turn.
+/// Returns tile and tile-part indices in write order. By default, all
+/// tiles' first parts precede all second parts, and so on, as Profile 0
+/// requires. With `by_tile`, each tile's parts are consecutive.
 pub(crate) fn tile_part_order(coded: &Coded, by_tile: bool) -> Vec<(usize, usize)> {
     if by_tile {
         return coded
@@ -477,11 +475,11 @@ pub(crate) fn plm(out: &mut Vec<u8>, parts: &[Vec<u32>]) -> Result<(), Error> {
     Ok(())
 }
 
-/// PPM segments holding every packet header, `packed`, each `heads` long,
-/// the tile-parts' counts of them `parts` in the order written: each
-/// tile-part's bytes of headers (Nppm) and the headers, a segment ending
-/// with a whole header and the next carrying on where it ended; or an
-/// error past 256 segments.
+/// Writes PPM segments containing packet headers from `packed`.
+/// `heads` gives each header's length; `parts` gives the tile-part header
+/// byte counts in write order. Each tile-part contributes Nppm and its
+/// headers. Segments split between complete packet headers. Returns an
+/// error if more than 256 segments are needed.
 pub(crate) fn ppm(
     out: &mut Vec<u8>,
     packed: &[u8],

@@ -1,24 +1,19 @@
-//! The C API called as a C program calls it, with every struct's size,
-//! every buffer's size and stride, every flag and every parameter array
-//! drawn from the input, and every pointer reaching exactly the bytes it
-//! claims and no further, so that AddressSanitizer reports a read or write
-//! past them on either side of the boundary. Memory the library hands the
-//! caller comes from the caller's allocator, which may refuse, or raise
-//! the decode's cancellation token, and must all be given back by the
-//! run's end.
+//! Fuzzes the C API with input-selected struct sizes, buffer sizes,
+//! strides, flags and parameter arrays. Pointers cover exactly the bytes
+//! they claim so AddressSanitizer can detect out-of-bounds access in either
+//! the library or caller. The caller's allocator supplies returned memory
+//! and may refuse allocations or raise cancellation. All memory must be
+//! returned by the end of the run.
 //!
-//! Every call returns a status the library names, never `PNJ2K_INTERNAL`,
-//! a panic it caught; a decoder's or encoder's message is set exactly
-//! where a call on it failed. A call fails where a struct it is given
-//! claims a size that is not whole words, as no header's is. A call that
-//! fills a struct zeroes its bytes past the fields this library knows
-//! where it succeeds, and leaves an image or buffer as it was, and its
-//! out pointer NULL, where it fails.
+//! Calls must return a defined status and never `PNJ2K_INTERNAL`, which
+//! reports a caught panic. Decoder and encoder error messages must be set
+//! exactly when calls fail. Struct sizes must use whole words. Successful
+//! struct outputs zero bytes beyond known fields. Failed calls preserve
+//! image and buffer structs and leave object output pointers NULL.
 //!
-//! The input's first byte, doubled, is how many bytes after it choose the
-//! calls; with none, every choice takes its first value, which decodes the
-//! rest with the defaults. The rest is the codestream a decode reads, or
-//! the samples an encode takes.
+//! Twice the input's first byte gives the number of following bytes used
+//! to choose calls. With no choice bytes, defaults decode the remaining
+//! input. Remaining bytes supply the codestream or encoder samples.
 
 #![no_main]
 

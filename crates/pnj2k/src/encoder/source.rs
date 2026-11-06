@@ -213,6 +213,8 @@ impl<'a> Components<'a> {
                 )));
             }
             let (dx, dy) = (u32::from(comp.dx), u32::from(comp.dy));
+            // Round both absolute edges to keep subsampling aligned when the
+            // image origin falls between component samples.
             let w = x1.div_ceil(dx) - self.x0.div_ceil(dx);
             let h = y1.div_ceil(dy) - self.y0.div_ceil(dy);
             if (comp.width, comp.height) != (w, h) {

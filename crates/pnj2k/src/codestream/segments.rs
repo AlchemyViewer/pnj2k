@@ -331,6 +331,8 @@ pub(crate) struct Cod {
     pub(crate) style: CodingStyle,
 }
 
+/// Parses the shared SPcod and SPcoc fields of COD and COC. See T.800
+/// A.6.1 and A.6.2.
 fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<CodingStyle, Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let short = || invalid("coding style length");
@@ -342,6 +344,8 @@ fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<Cod
     if levels > 32 {
         return Err(invalid("decomposition level count"));
     }
+    // Each stored exponent is two less than the actual log2 dimension.
+    // The sum limit therefore caps code-block area at 2^12 samples.
     if xcb > 8 || ycb > 8 || xcb + ycb > 8 {
         return Err(invalid("code-block size"));
     }

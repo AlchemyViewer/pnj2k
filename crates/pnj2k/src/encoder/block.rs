@@ -1,31 +1,30 @@
-//! Tier-1 encoding (T.800 Annex D): a code-block's quantised coefficients
-//! coded as passes of one MQ codeword, with each pass's length and the
-//! distortion it removes.
+//! Tier-1 encoder for T.800 Annex D. Records each pass's cumulative byte
+//! length and distortion reduction. Without style flags, all passes share
+//! one MQ codeword.
 //!
-//! Under selective arithmetic coding bypass (D.6) the passes are codeword
-//! segments instead: the first ten one MQ codeword, then each plane's
-//! significance propagation and refinement passes raw bits and its cleanup
-//! an MQ codeword of its own, the contexts carrying on from one to the
-//! next. Each segment is terminated, and keeps only the bytes its last
-//! pass needs.
+//! With selective arithmetic coding bypass, the first ten passes share an
+//! MQ segment. Starting at the fifth coded bit-plane, significance
+//! propagation and refinement share a raw segment and cleanup has its own
+//! MQ segment. TERMALL gives every pass its own segment. MQ contexts carry
+//! over unless RESET is set. See D.6 and Table D.9.
 //!
-//! The coder is the decoder's specialised one run forwards
-//! ([`crate::tier1::fast`]): one context word per column of a stripe, the
-//! same tables, padding instead of edge tests, and each stripe's columns
-//! with work in a pass found 16 at a time from their words. Where the
-//! decoder decodes a decision, the coder codes the one the sample's bit
-//! gives.
+//! Segments are terminated and trimmed to the bytes their last pass needs.
+//! Predictable termination retains the full termination pattern from D.4.2.
 //!
-//! **Distortion.** Decoders reconstruct a coefficient at the middle of the
-//! interval its decoded bits leave (E.1 with r = 1/2). The squared error a
-//! pass removes from one coefficient, in units of the square of the step,
-//! is then linear in the fraction of the coefficient below the coded
-//! plane, the square terms cancelling, so each pass sums those fractions
-//! and counts its decisions rather than looking each coefficient up in a
-//! table. An irreversible coefficient carries fraction bits below plane 0
-//! from its quantisation, taken at the middle of what they leave; a
-//! reversible one has none, and its last plane is decoded exactly rather
-//! than to a midpoint.
+//! The encoder shares context words and tables with [`crate::tier1::fast`].
+//! It uses padding instead of edge tests and scans stripe columns 16 at a
+//! time to find work. It encodes the sample bits where the decoder would
+//! read decisions.
+//!
+//! Distortion uses midpoint reconstruction, E.1 with r = 1/2. The squared
+//! terms cancel when computing a pass's error reduction. The result is
+//! linear in the coefficient's fraction below the coded plane, so a pass
+//! can sum fractions and count decisions instead of using a per-coefficient
+//! lookup table.
+//!
+//! Irreversible coefficients retain fraction bits below plane 0 and use
+//! the midpoint of the remaining interval. Reversible coefficients have
+//! no fraction bits and reconstruct exactly at the last plane.
 
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, dispatch, mask32x16, u32x16};
@@ -174,6 +173,8 @@ impl Coder {
         } else {
             VISITED_ALL & !((1 << (28 + short)) - 1)
         };
+        // Mark unused rows in the final stripe visited so every coding pass
+        // skips them without a separate height check.
         if outside != 0 {
             let row = stripes * stride + 1;
             self.words[row..row + w].fill(outside);
@@ -272,10 +273,10 @@ impl Acc<u64> {
     }
 }
 
-/// Visits the columns of the stripe at `$row` in which `$work` finds work,
-/// left to right and 64 at a time, giving each column `$x` to `$body`,
-/// which gives whether it made a sample significant: the next column may
-/// then have work it did not have when its 64 were scanned.
+/// Visits active stripe columns left to right, scanning 64 at a time
+/// with `$work`. Calls `$body` with column `$x`. If the body makes a sample
+/// significant, it returns true so the next column is visited even if the
+/// initial scan found no work there.
 macro_rules! each_column {
     ($blk:ident, $simd:ident, $row:expr, $work:expr, |$x:ident| $body:expr) => {{
         let mut c0 = 0;

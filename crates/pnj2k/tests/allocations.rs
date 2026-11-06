@@ -1,12 +1,13 @@
-//! A decoder that has decoded a codestream into a caller's buffer, its
-//! lines straight into 8-bit pixels, allocates nothing to decode it again
-//! with the same request where nothing is warned of, on one thread or on a
-//! thread pool; and no decode takes more memory than its limits let it.
+//! Checks decoder allocation counts and peak memory.
 //!
-//! The global allocator here counts the allocations each thread makes and
-//! the bytes it holds, and those of every thread together, for decodes
-//! spread over threads. The tests take turns, so that every thread's are
-//! one test's.
+//! Repeated decodes into a caller's buffer allocate nothing when lines go
+//! directly to 8-bit pixels and the request produces no warnings. This
+//! holds on one thread and with a thread pool. Every decode must stay
+//! within its memory limits.
+//!
+//! The global allocator counts calls and retained bytes per thread and
+//! across all threads. Tests run one at a time so their allocations do not
+//! mix.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -552,15 +553,13 @@ fn rejected_encodes_do_not_copy_large_parameters() {
     }
 }
 
-/// Under the smallest limits it is allowed, a fresh decoder, every thread
-/// of a decode spread over four counted, holds no more than those limits
-/// together at once, `max_decoded_bytes` for its samples
-/// and `max_layout_bytes` for its tile's layout, whether it decodes into
-/// pixels it allocates, pixels interleaved from planes, or planes, of the
-/// whole image or a region starting below its first line; here for
-/// textures decoded line by line, square, short and wide, and tall and
-/// narrow, and for one whose region-of-interest shift has it decoded
-/// whole.
+/// Checks peak memory at the smallest limits that permit a decode.
+/// Counts all four threads for parallel decodes. Combined memory must fit
+/// `max_decoded_bytes` plus `max_layout_bytes`, whether output is direct
+/// pixels, pixels interleaved from planes, or component planes.
+///
+/// Covers whole images and regions, square images, wide and tall strips,
+/// and whole-tile decoding caused by an ROI shift.
 #[test]
 fn a_decode_holds_no_more_than_its_limit() {
     fn region(cs: &Codestream) -> DecodeRequest<'static> {
@@ -779,11 +778,10 @@ fn four_threads_running() -> u64 {
     peak(|| threads.run(4, &wait)).1 as u64
 }
 
-/// Checks that each of `decodes` of the stream `data`, named `name`, by a
-/// fresh decoder under the smallest limits it is allowed, holds no more
-/// than those limits together at once, and a decode on four threads no
-/// more beside them than `running`, what the threads take to run. The
-/// stream is one tile, whose layout every decode of it lays.
+/// Checks each decode in `decodes` against the smallest limits that let
+/// it succeed with a fresh decoder. Combined sample and layout memory
+/// must fit those limits. Parallel decodes may also use `running` bytes
+/// for four live threads. `name` identifies this single-tile stream.
 fn holds_within_limits(name: &str, data: &[u8], decodes: &[(&str, Decode)], running: u64) {
     let layout = least_limit(data, Limits::max_layout_bytes, &|cs| {
         Decoder::new()

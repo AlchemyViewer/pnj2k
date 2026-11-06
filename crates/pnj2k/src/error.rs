@@ -23,11 +23,11 @@ pub enum Error {
     Invalid {
         /// What is wrong.
         what: &'static str,
-        /// Where in the data the offending marker segment or box starts.
-        /// Where no single one is to blame, it is the codestream's start for
-        /// what its main header lacks or holds together (no COD or QCD, PPM
-        /// with PPT), and 0 otherwise: a JP2 file with no codestream box,
-        /// its component mapping and palette columns, a missing
+        /// Byte offset of the offending marker segment or box. Errors involving
+        /// missing main-header fields or incompatible segments, such as missing
+        /// COD or QCD or combined PPM and PPT, use the codestream's start.
+        /// Other errors without one offending segment use zero, including a
+        /// missing codestream box, invalid palette mapping or missing
         /// quantisation step.
         offset: usize,
     },
@@ -37,11 +37,11 @@ pub enum Error {
     /// or JPX file that a JP2 reader cannot read.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
-    /// The image is larger than the [`Limits`](crate::Limits) allow; or its
-    /// tile-part headers would have a parse hold coding parameters for more
-    /// tile-components than the data has bytes (at least 65536 allowed),
-    /// which no conforming codestream needs, since every tile-component it
-    /// holds has a packet of at least a byte.
+    /// The image exceeds [`Limits`](crate::Limits). Parsing also limits
+    /// stored coding parameters when tile-part headers would create more
+    /// tile-component entries than there are input bytes, with at least
+    /// 65536 entries allowed. Conforming input needs no more, because every
+    /// present tile-component has a packet of at least one byte.
     #[error("{what} is {value}, over the limit of {limit}")]
     LimitExceeded {
         /// Which limit.
@@ -182,12 +182,12 @@ pub enum Warning {
         /// Where the marker starts.
         offset: usize,
     },
-    /// A header holds a second COD or QCD marker segment, which T.800
-    /// allows once in each header. The later one is used. Or it holds a
-    /// second TLM, PLT, PPM or PPT marker segment of one index (Ztlm,
-    /// Zplt, Zppm or Zppt), which numbers each apart from the header's
-    /// others of its kind, so that no more than 256 can be (T.800 A.7):
-    /// those of one index are read in the order the header holds them.
+    /// A header repeats COD or QCD. T.800 allows only one of each per
+    /// header; the later segment takes precedence.
+    ///
+    /// Also reports repeated TLM, PLT, PPM or PPT indices. Ztlm, Zplt, Zppm
+    /// and Zppt distinguish at most 256 segments of each kind per header.
+    /// Segments sharing an index are read in file order. See T.800 A.7.
     DuplicateSegment {
         /// The marker code.
         code: u16,
@@ -213,16 +213,15 @@ pub enum Warning {
         /// Where the tile-part's SOT marker starts.
         offset: usize,
     },
-    /// A packet is damaged: its header holds values that cannot be right or
-    /// runs into a marker, ends where its tile-part is whole, or gives
-    /// bodies that run past a whole tile-part. A header PPM holds is
-    /// damaged where the PPM headers end inside it, and one PPT holds
-    /// where the PPT headers end inside it once the codestream is whole.
-    /// The tile's later packets are not read, from its tile-part or any
-    /// later one, unless SOP marker segments may mark them and PPT does not
-    /// hold their headers: reading then takes up again at the first SOP
-    /// marker segment of a later tile-part, for the packets of precincts
-    /// that lost none before.
+    /// A packet has invalid header values, encounters a marker, or extends
+    /// past a complete tile-part. A PPM header is damaged if packed headers
+    /// end inside it. PPT exhaustion is damage only when the codestream is
+    /// complete.
+    ///
+    /// Reading stops for this tile unless SOP markers are enabled and
+    /// headers are outside PPT. In that case, reading can resume at the
+    /// first SOP in a later tile-part. Precincts with missing earlier
+    /// packets cannot resume because their header state is unknown.
     BadPacketHeader {
         /// The tile.
         tile: u32,
@@ -311,19 +310,20 @@ pub enum Warning {
         /// Where the box starts.
         offset: usize,
     },
-    /// A JP2 box disagrees with the codestream: an image header box whose
-    /// height, width or component count is not that of SIZ's image (T.800
-    /// I.5.3.1), a component mapping box with a mapping type Table I.14
-    /// reserves (MTYP past 1), which is read as direct use, or that names
-    /// a component the codestream does not have or a column the palette
-    /// does not have, which a decode into pixels refuses with
-    /// [`Error::Invalid`] where it applies the mapping, or a channel
-    /// definition box I.5.3.6 does not allow: one that names a channel the
-    /// image does not have, leaves one of its channels out, gives a colour
-    /// of the colour space no channel, or gives two channels one type and
-    /// association, but where either is unspecified. The codestream's size
-    /// is used, the definitions are read as they are, and a definition of
-    /// a channel the image lacks is ignored.
+    /// A JP2 box disagrees with the codestream or has invalid channel metadata.
+    ///
+    /// - Image header dimensions or component count differ from SIZ.
+    ///   The decoder uses SIZ. See T.800 I.5.3.1.
+    /// - The component mapping uses a reserved type above 1. The decoder
+    ///   treats it as direct use. See Table I.14.
+    /// - The mapping names a missing component or palette column. Pixel
+    ///   decoding returns [`Error::Invalid`] when applying that mapping.
+    /// - Channel definitions name a missing channel, omit a channel or
+    ///   colour, or assign the same type and association to distinct
+    ///   channels without an unspecified field. See I.5.3.6.
+    ///
+    /// Definitions are read as supplied. Definitions for missing channels
+    /// are ignored.
     InvalidBox {
         /// The box's type.
         kind: [u8; 4],

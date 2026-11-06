@@ -1,19 +1,18 @@
-//! Encoding any image never panics, and gives a codestream that parses and
-//! decodes in strict mode at every discard; a lossless encode decodes to
-//! the image exactly.
+//! Fuzzes encoding for panics and invalid output. Encoded streams must
+//! parse and decode in strict mode at every discard. Lossless output must
+//! match the input exactly.
 //!
-//! The input's first byte chooses the encode. Even, it is Second Life's
-//! upload profile: the next five bytes give width and height (1 to 128),
-//! channels (1 to 5), and flags for the wavelet, the content, the
-//! weighting, packet lengths, filling under transparency, flipped rows,
-//! the quality cap and a resize, and its layers must end where the encoder
-//! says and hold what their prefixes reach. Odd, it is any of Part 1's
-//! parameters over planar components: the next twelve bytes give the
-//! image (size, components, precision, sign, origin) and the parameters
-//! (levels, code-blocks and their style, progression, tile-parts, tiles,
-//! markers, layers, quantisation, a region of interest, a profile, a JP2
-//! file), and any combination the encoder refuses as a parameter is
-//! passed over. The rest are the samples, repeated to fill the image.
+//! The first byte selects the input format. An even value uses Second
+//! Life's upload profile. The next five bytes select dimensions from 1 to
+//! 128, one to five channels, and options for wavelet, content, weighting,
+//! packet lengths, transparent fill, row order, quality cap and resize.
+//! Layer ends must match the encoder's report and the reach of each prefix.
+//!
+//! An odd first byte selects planar input with Part 1 parameters. The next
+//! twelve bytes select image geometry, components, precision, signedness,
+//! and encoding parameters, including ROI, profile and JP2 output.
+//! Rejected parameter combinations are skipped. Remaining bytes supply
+//! samples, repeated to fill the image.
 
 #![no_main]
 
@@ -243,7 +242,7 @@ fn part1(input: &[u8]) {
     let mut encoder = Encoder::new(params);
     let bytes = match encoder.encode_components(&image) {
         Ok(bytes) => bytes,
-        // A combination of parameters the encoder refuses as such.
+        // Skip parameter combinations rejected by the encoder.
         Err(Error::InvalidParameter(_)) => return,
         Err(e) => panic!("{e}"),
     };

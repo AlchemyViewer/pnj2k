@@ -1,52 +1,46 @@
-//! The code-block decoder for the common case: no code-block style flags
-//! but predictable termination and selective arithmetic coding bypass, at
-//! most 64x64 samples and at most [`MAX_PLANES`] bit-planes. It decodes
-//! exactly what the generic decoder does, faster.
+//! Specialised code-block decoder for blocks up to 64x64 samples and
+//! [`MAX_PLANES`] bit-planes. Supports predictable termination and selective
+//! arithmetic coding bypass, with no other style flags. Without bypass,
+//! the block must have one codeword segment. Coefficients match the generic
+//! decoder.
 //!
-//! - **One context word per column of a stripe.** Each word holds the
-//!   significance of the column's 3x6 neighbourhood (the row above the
-//!   stripe, its four rows and the row below, each with the columns to
-//!   either side), so that row `r`'s eight neighbours and itself are the
-//!   nine bits at `3r`. Beside them sit the column's six signs and, for
-//!   each of its four rows, whether it has been refined and whether the
-//!   current bit-plane has visited it.
-//! - **Contexts from tables**: zero coding from the nine-bit window, sign
-//!   coding from the four neighbours' significance and signs.
-//! - **No edge tests.** The words have a column of padding on either side
-//!   and a stripe of padding above and below, and the rows of a last
-//!   stripe that lie outside the block are marked visited for good, so no
-//!   pass tests a coordinate.
-//! - **Only columns with work.** A pass finds a stripe's columns with work
-//!   for it from their words, 16 at a time, and visits only those.
-//!   Significance propagation has work in a row neither significant nor
-//!   visited with a significant neighbour, and in the column after one
-//!   that gains a significant sample. Refinement has work in a row
-//!   significant before the plane. Cleanup has work in a row neither
-//!   significant nor visited, and clears the stripe's visited bits
-//!   together once it is done. A column's four rows are straight code,
-//!   each with its shifts constant.
-//! - **An MQ decoder without branches.** Its registers are locals of each
-//!   pass, the code register reading up to six bytes ahead, and a decision
-//!   selects its sub-interval, exchange, renormalisation shift and next
-//!   state with no branch, only the refill of read-ahead bytes branching.
-//!   In the high-rate blocks where Tier-1's time goes, half or more of the
-//!   decisions renormalise and their symbols are close to a coin's toss,
-//!   which leaves the common-path shortcut (Taubman and Marcellin, section
-//!   17.1.1) mostly mispredicting.
-//! - **The instruction set's vectors and bit instructions.** The passes are
-//!   compiled for each instruction set level and run at the decoder's,
-//!   which gives them the vectors that find columns with work and, at AVX2
-//!   and above, `lzcnt` and BMI2's shifts.
-//! - **Bypass in passes of its own.** Under selective arithmetic coding
-//!   bypass (D.6) the significance propagation and refinement passes from
-//!   the tenth on are raw bits, each such pair a codeword segment of its
-//!   own and each cleanup another, on which the MQ decoder starts again.
-//!   Their raw twins find columns with work as the others do and read a bit
-//!   where those decide one, the sign with no context.
+//! One context word covers each stripe column's 3x6 neighbourhood. It
+//! includes the stripe's four rows and one row above and below, with a
+//! neighbouring column on either side. Row `r`'s nine-bit window starts at
+//! bit `3r`. The word also holds six signs and each stripe row's refinement
+//! and visit flags. Zero and sign contexts come from lookup tables.
 //!
-//! Magnitudes are held at twice their value with the half bit of the last
-//! plane decoded, as the generic decoder holds them, the sign in the top
-//! bit. Only the block's own area is cleared before it is decoded.
+//! Padding columns and stripes avoid coordinate checks. Rows outside the
+//! block in the final stripe are permanently marked visited.
+//!
+//! Each pass scans 16 context words at a time and visits columns with work.
+//! Significance propagation visits unvisited, insignificant samples with
+//! significant neighbours. A new significant sample can activate the next
+//! column. Refinement visits samples significant before the bit-plane.
+//! Cleanup visits remaining samples and clears visit flags after each
+//! stripe. Each column's four rows use fixed shifts.
+//!
+//! The MQ registers are local to each pass. The code register reads up to
+//! six bytes ahead. Table lookups and arithmetic select the sub-interval,
+//! exchange, renormalisation shift and next state without branching.
+//! Refilling input still branches. In high-rate blocks, at least half the
+//! decisions renormalise and symbols approach equal probability, making
+//! the common-path shortcut hard to predict. See Taubman and Marcellin,
+//! section 17.1.1.
+//!
+//! Passes compile for the decoder's selected instruction set. Vectors
+//! select active columns. AVX2 and higher also use `lzcnt` and BMI2 shifts.
+//!
+//! With bypass, the first ten passes use MQ coding. From zero-based pass
+//! index 10, each significance propagation and refinement pair forms a
+//! raw segment, and each cleanup pass forms an MQ segment. The MQ decoder
+//! restarts for each MQ segment but retains its contexts. Raw passes use
+//! the same column selection and read sign bits without prediction.
+//! See T.800 D.6 and Table D.9.
+//!
+//! Magnitudes are stored doubled, with the half bit from the last decoded
+//! plane and the sign in the top bit, as in the generic decoder. Only the
+//! block's own area is cleared before decoding.
 
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, dispatch, mask32x16, u32x16};
@@ -186,14 +180,14 @@ const fn sign_table() -> [u8; 256] {
     t
 }
 
-/// The probability estimation table (T.800 Table C.2), indexed by a context
-/// state that holds its most probable symbol in bit 0. Each entry is one
-/// word, so that a decision loads it once: Qe shifted to the top of the
-/// code register in its top 16 bits ([`QE`]), the state after a least
-/// probable symbol in bits 8 to 15 and after a most probable one in bits 0
-/// to 7, the switch of the most probable symbol built in. Indexed by any
-/// byte, so that no lookup needs a bounds check; states past the 94 that
-/// exist are never reached.
+/// Packed probability estimation table from T.800 Table C.2.
+/// The index combines a probability state with its most probable symbol
+/// in bit 0. Each entry stores Qe in bits 48 to 63, the next state after
+/// an LPS in bits 8 to 15, and the next state after an MPS in bits 0 to 7.
+/// Next states include any MPS switch. [`QE`] selects the Qe field.
+///
+/// All byte values are valid indices, avoiding a bounds check. Only the
+/// 94 combinations of probability state and MPS are reachable.
 pub(crate) static TABLE: [u64; 256] = state_table();
 
 /// Qe's bits in an entry of [`TABLE`].
@@ -223,12 +217,11 @@ pub(crate) const INITIAL: [u8; 19] = {
     c
 };
 
-/// The MQ decoder's registers (T.800 C.3): the code register `C` in the top
-/// 16 bits of a 64-bit word, with up to 47 bits of the codeword read ahead
-/// below it and a 1 bit, the sentinel, just below those, and the interval
-/// `A` at the same scale. The sentinel's place says how many bits lie ahead,
-/// so no register counts them: fewer than 16 once the low 32 bits are
-/// clear. They are a local of each pass, kept in registers.
+/// MQ registers for T.800 C.3. The top 16 bits of a 64-bit word hold `C`.
+/// Up to 47 read-ahead bits follow, with a 1-bit sentinel below them.
+/// `A` uses the same scale. The sentinel position tracks the read-ahead
+/// count without a separate register. Fewer than 16 bits remain when the
+/// low 32 bits are zero. Each pass keeps these registers in local variables.
 #[derive(Clone, Copy)]
 struct Reg {
     a: u64,

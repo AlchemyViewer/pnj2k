@@ -1,26 +1,20 @@
-//! Code-blocks decoded ahead of the transform, on other threads.
+//! Decodes code-blocks on worker threads before the transform needs them.
 //!
-//! Each subband a decode needs is a [`Feed`]: up to [`SLOTS`] rows of its
-//! code-blocks held beside the strip's own. One list holds every code-block
-//! the decode needs, in the order the transform will need their rows: each
-//! row by where it starts among the subband's rows the decode needs.
-//! Workers claim blocks from the list, decode each with a Tier-1 decoder of
-//! their own into its row's slot, and keep what decoding it gave; a row
-//! takes a slot once the transform has taken, or passed, the row the slot
-//! held.
+//! Each subband has a [`Feed`] with up to [`SLOTS`] rows of code-blocks,
+//! in addition to the strip's own row. A shared work list orders blocks by
+//! row start within each subband's requested rows. Workers claim blocks and decode
+//! them into row slots using their own Tier-1 decoders. A slot can be reused
+//! after the transform consumes or passes its previous row.
 //!
-//! Where the transform would decode a row of code-blocks, it takes the row
-//! from its slot instead, decoding itself the blocks of the row no worker
-//! has claimed while it waits for those one has. It then reports what
-//! decoding each block gave, in order, as decoding it would have, so the
-//! samples, warnings and errors are those of a decode on one thread. A row
-//! it asks for again once past it, or whose slot a later row holds, it
-//! decodes itself, as on one thread.
+//! When the transform needs a row, it takes the decoded blocks from the
+//! slot, decodes any unclaimed blocks itself, and waits for claimed blocks
+//! to finish. It reports block outcomes in order, so samples, warnings and
+//! errors match a single-threaded decode. If a requested row has already
+//! been passed or its slot reused, the transform decodes it again.
 //!
-//! A worker waits for work only while the transform runs: under an
-//! executor that runs the jobs one after another, the workers that run
-//! before the transform decode what they can and return, leaving the rest
-//! to it.
+//! Workers wait for work only while the transform runs. An executor may
+//! run jobs in sequence. Workers scheduled before the transform decode
+//! what they can and return; the transform handles the remaining blocks.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -496,6 +490,8 @@ impl Ahead {
         #[cfg(test)]
         let mut decoded = false;
         loop {
+            // Hold the scheduler lock only while claiming or waiting for work.
+            // Decoding outside it lets other workers and the transform advance.
             let job = {
                 let mut sched = lock(&self.sched);
                 loop {
@@ -505,6 +501,10 @@ impl Ahead {
                     if let Some(job) = self.claim(&mut sched) {
                         break job;
                     }
+                    // A worker scheduled before the transform must return when
+                    // blocked,
+                    // so a sequential executor can eventually run the transform
+                    // job.
                     if !sched.running {
                         return;
                     }
@@ -533,6 +533,7 @@ impl Ahead {
         while sched.first < self.jobs.len() && sched.claimed[sched.first] {
             sched.first += 1;
         }
+        // Look past blocked rows for work in other subbands with free slots.
         let end = (sched.first + LOOK_AHEAD).min(self.jobs.len());
         for j in sched.first..end {
             if sched.claimed[j] {
@@ -591,11 +592,10 @@ impl Ahead {
         self.wake.notify_all();
     }
 
-    /// Takes row `k` of feed `feed` into `samples`, a strip's, where it was
-    /// decoded ahead or can be, decoding with the transform's Tier-1
-    /// decoder the row's blocks no worker has claimed, and reports what
-    /// decoding each gave, in order, as a decode on one thread does; gives
-    /// whether it took the row, or left it for the strip to decode.
+    /// Copies row `k` from `feed` into the strip's `samples` if the row is
+    /// available for decoding ahead. The transform's Tier-1 decoder handles
+    /// unclaimed blocks. Reports all block outcomes in single-threaded order.
+    /// Returns false if the strip must decode the row itself.
     pub(crate) fn take<T: Lane>(
         &self,
         feed: u32,

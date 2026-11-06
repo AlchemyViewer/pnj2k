@@ -1,16 +1,15 @@
-//! The line-based synthesis's kernels in vector form, for the instruction
-//! set the decoder found: SSE2, SSE4.2, AVX2, AVX-512, NEON or WASM
-//! simd128, through [`fearless_simd`], whose scalar fallback runs these
-//! same functions on arrays where there is none. Each gives exactly what
-//! its scalar form in [`kernels`] gives, the same operations in the same
-//! order, so that a decode is the same on every machine: the
-//! floating-point 9/7, the 9/7 in 16-bit fixed point, the 5/3 in 16-bit
-//! integers, the colour transforms, the transfers from Tier-1 and the
-//! packers into pixels.
+//! Vector kernels for line-based synthesis. The decoder selects SSE2,
+//! SSE4.2, AVX2, AVX-512, NEON or WASM simd128 through [`fearless_simd`].
+//! Other targets run the same functions through its scalar fallback.
 //!
-//! The kernels work on 16 samples at a time, for `f32x16` a whole register
-//! under AVX-512 and two or four under the others, and finish a line's
-//! last few samples with the scalar form.
+//! Each kernel matches its scalar reference in [`kernels`], with identical
+//! operations in the same order. This applies to the floating-point 9/7,
+//! 16-bit fixed-point 9/7, 16-bit integer 5/3, colour transforms, Tier-1
+//! transfers and pixel packing. Decoded output is the same on every machine.
+//!
+//! Kernels process 16 samples at a time. An `f32x16` fits one AVX-512
+//! register or two or four registers on other targets. Scalar kernels
+//! handle the remaining samples at the end of a line.
 
 use fearless_simd::prelude::*;
 use fearless_simd::{
@@ -340,6 +339,8 @@ fn fix_step<S: Simd>(simd: S, lift: Lift, x: &mut [i16], a: &[i16], b: &[i16]) {
         let v = match lift {
             Lift::Delta => v - mulhrs(simd, s, kernels::Q_DELTA),
             Lift::Gamma => v - mulhrs(simd, s, kernels::Q_GAMMA),
+            // Q_BETA stores eight times the factor. Undo that scale with the
+            // same rounding as the scalar kernel.
             Lift::Beta => v + ((mulhrs(simd, s, kernels::Q_BETA) + four) >> 3),
             Lift::Alpha => v + mulhrs(simd, s, kernels::Q_ALPHA),
         };

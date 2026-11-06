@@ -45,10 +45,11 @@ fn energies(levels: u8, high: bool, irreversible: bool) -> Vec<f64> {
     if levels <= WHOLE_LEVELS {
         return out;
     }
-    // Each deeper basis function is the low-pass synthesis filter applied
-    // to the one a level up, upsampled, so its autocorrelation follows
-    // R'(d) = sum over e of R(e) A(d - 2e), where A is the filter's own:
-    // and R' at the lags A spans needs R at those alone. Its energy is R'(0).
+    // A deeper basis function applies the low-pass synthesis filter to
+    // an upsampled copy of the previous one. Its autocorrelation is
+    // R'(d) = sum over e of R(e) A(d - 2e), where A is the filter's
+    // autocorrelation. Only the lags covered by A are needed. The energy
+    // is R'(0).
     let mut filter = vec![0.0f64; 2 * n];
     filter[n] = 1.0;
     synthesize(&mut filter, irreversible, &mut ext);

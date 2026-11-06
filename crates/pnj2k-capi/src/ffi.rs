@@ -331,10 +331,11 @@ pub(crate) unsafe fn elements<'a, T: Copy>(
     Ok(unsafe { slice::from_raw_parts(ptr, count) })
 }
 
-/// Reads the struct the caller filled in at `ptr`: its first `struct_size`
-/// bytes, any fields past them zero. Fields a later header added are taken
-/// only where the caller left them zero, which is what they default to.
-/// Reserved fields are not checked.
+/// Reads the caller's versioned struct at `ptr`. Copies the bytes shared
+/// by the caller's struct and this library's version; fields missing from
+/// an older caller's struct default to zero. Extra bytes from a newer
+/// caller must all be zero, since this library cannot interpret them.
+/// Use `read_in` to check known reserved fields as well.
 ///
 /// # Safety
 ///

@@ -1,10 +1,9 @@
-//! JP2 files (T.800 Annex I): the boxes around a codestream.
+//! JP2 boxes around a codestream. See T.800 Annex I.
 //!
-//! A JP2 file is a sequence of boxes. The decoder checks that the file type
-//! box, where one follows the signature, names JP2 as the file's brand or
-//! as a brand it is compatible with, reads the header box for the colour
-//! and channel descriptions it holds, and decodes the first contiguous
-//! codestream box; every other box is skipped.
+//! The decoder checks the file type box after the signature, if present,
+//! for the JP2 brand or compatibility with it. It reads colour and channel
+//! metadata from the header box and decodes the first contiguous codestream
+//! box. It skips other boxes.
 
 use std::ops::Range;
 
@@ -366,6 +365,9 @@ fn read_box(data: &[u8], pos: usize, end: usize, whole: bool) -> Result<Option<J
         }
         l => (pos + 8, pos.checked_add(l as usize)),
     };
+    // None also represents a length that overflowed usize. Only LBox 0
+    // means "to end". Overflowing explicit lengths still count as cut or
+    // invalid.
     let (stop, cut) = match box_end {
         None if len == 0 => (end, false),
         Some(e) if e <= end => (e, false),
@@ -662,14 +664,13 @@ fn read_header(
     Ok((h, places))
 }
 
-/// Checks header `h`, read with `places`, against the codestream's `siz`,
-/// recording in `w` an image header box whose height, width or component
-/// count is not that of SIZ's image (T.800 I.5.3.1), a component mapping
-/// box that names a component the codestream does not have or a column
-/// the palette does not have (I.5.3.5), and a channel definition box
-/// I.5.3.6 does not allow: its channels are the component mapping's where
-/// a palette maps them, as a decode makes them, and otherwise the
-/// components.
+/// Checks header `h` against the codestream's `siz` and records mismatches
+/// in `w`. `places` supplies the box offsets.
+///
+/// Checks image dimensions and component count against SIZ, component and
+/// palette indices in the component mapping, and channel definitions. See
+/// T.800 I.5.3.1, I.5.3.5 and I.5.3.6. Channel indices refer to palette-mapped
+/// channels when a palette applies, or directly to components otherwise.
 pub(crate) fn check_against(
     h: &Jp2Header,
     places: Places,
@@ -703,11 +704,10 @@ fn colours(h: &Jp2Header) -> usize {
     crate::colour::Conversion::of(Some(h)).map_or(0, |c| c.colours())
 }
 
-/// Whether T.800 I.5.3.6 allows channel definitions `defs` of an image of
-/// `channels` channels in a colour space of `colours` colours: each names
-/// one of its channels, and each channel and colour has one; no two
-/// channels have one type and association, but where either is
-/// unspecified.
+/// Checks channel definitions against T.800 I.5.3.6: every channel index
+/// must exist, every channel must be defined, and every colour must have
+/// an associated colour channel. Distinct channels cannot share a type
+/// and association unless either field is unspecified.
 fn channels_allowed(defs: &[ChannelDefinition], channels: usize, colours: usize) -> bool {
     let mut defined = vec![false; channels];
     for d in defs {
@@ -720,7 +720,8 @@ fn channels_allowed(defs: &[ChannelDefinition], channels: usize, colours: usize)
         defs.iter()
             .any(|d| d.kind == ChannelDefinition::COLOUR && usize::from(d.association) == k)
     };
-    // One channel may have a type and association twice over.
+    // Repeated definitions of the same channel with the same type and
+    // association are allowed; only collisions between channels fail.
     let mut pairs: Vec<_> = defs
         .iter()
         .filter(|d| {

@@ -316,11 +316,10 @@ fn roi_sample(sample: u8, shift: u8, region: bool, reversible: bool) -> Vec<u8> 
     b
 }
 
-/// The sample [`roi_sample`] decodes to where the planes below `dropped`
-/// are not decoded: a coefficient of the region, whose bits all lie above
-/// them, shifted back down whole, and one of the background truncated to
-/// the planes decoded and, where any are dropped, reconstructed at the
-/// middle of the interval they leave.
+/// Expected output of [`roi_sample`] when planes below `dropped` are
+/// omitted. ROI bits lie above those planes and survive the shift back
+/// down. Background coefficients retain only decoded planes, with midpoint
+/// reconstruction when lower planes are omitted.
 fn truncated(sample: u8, region: bool, dropped: u32) -> i64 {
     let coefficient = i64::from(sample) - 128;
     let magnitude = coefficient.unsigned_abs();
@@ -652,10 +651,10 @@ fn deep_irreversible_samples_reconstruct_at_the_midpoint() {
     }
 }
 
-/// Components that hold as many samples as one another but at different
-/// places on the reference grid are not joined by a colour transform: here
-/// one sample each, the first component's at x = 2 on its grid and the
-/// others' at x = 1 on grids of half its resolution.
+/// The colour transform must not join components whose samples occupy
+/// different reference-grid positions, even when their sample counts match.
+/// Here each component has one sample. The first is at x = 2 on its grid;
+/// the others are at x = 1 on grids with half that resolution.
 #[test]
 fn a_colour_transform_over_components_in_different_places_is_skipped() {
     let mut b = vec![0xFF, 0x4F];
@@ -719,10 +718,10 @@ fn a_colour_transform_over_fewer_than_three_components_is_skipped() {
     assert_eq!(strict.err(), Some(Error::Strict(skipped)));
 }
 
-/// Components of different bit depths, which T.800 G.2 does not let the
-/// colour transform join, are joined all the same, as the encoder joined
-/// them, and warned of: here a lossless RGB image whose blue component SIZ
-/// is made to call 10-bit, which shifts its samples by 384.
+/// Decoding joins components with different bit depths when the encoder
+/// used the colour transform, but warns because T.800 G.2 forbids this.
+/// Here SIZ is changed to label a lossless RGB image's blue component as
+/// 10-bit, shifting its decoded samples by 384.
 #[test]
 fn a_colour_transform_over_mixed_depths_is_applied() {
     use crate::{EncodeParams, Encoder, ImageRef};
@@ -1209,11 +1208,10 @@ fn last_first<T: Copy>(px: &[T], row: usize) -> Vec<T> {
     px.chunks(row).rev().flatten().copied().collect()
 }
 
-/// A decode with its rows flipped gives the rows of one without, last
-/// first, on each path that writes rows: lines straight into 8-bit pixels,
-/// for both wavelets, the planes of a 16-bit decode interleaved, and an
-/// image with a tile that has no tile-part; whole, reduced and in a
-/// region.
+/// Flipping rows must reverse the output of an otherwise identical
+/// decode. Covers direct 8-bit output with both wavelets, interleaved
+/// 16-bit planes, and an image missing a tile-part. Checks whole images,
+/// reduced resolution and regions.
 #[test]
 fn flipped_rows_are_the_rows_last_first() {
     use crate::{EncodeParams, Encoder, ImageRef, Tiles};
@@ -1977,10 +1975,10 @@ fn lossless(px: &[u8], channels: u8) -> Vec<u8> {
     Encoder::new(params).encode(&image).unwrap()
 }
 
-/// A component mapping that names a component the codestream lacks, or a
-/// column the palette lacks, is warned of, and refused by a decode into
-/// pixels, which applies it, and its shape alike; a decode of planes, or
-/// of components named, does not apply it, and gives the components.
+/// A component mapping with a missing component or palette column must
+/// produce a warning. Pixel decoding and `decoded_shape` reject the
+/// mapping. Plane decoding and requests that select components bypass
+/// channel mapping and return the components.
 #[test]
 fn a_component_mapping_past_the_file_is_refused_where_it_applies() {
     let px = busy_image(8, 8, 1, 7);

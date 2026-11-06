@@ -1,15 +1,17 @@
 //! Rate allocation: which coding passes each quality layer takes, and the
 //! packets that carry them.
 //!
-//! Each code-block's passes are cut at the points of its hull. A layer
-//! takes, from every block of every tile, the passes up to its last point
-//! whose slope lies above the layer's threshold; thresholds never rise from
-//! one layer to the next. The threshold of each layer in turn is searched
-//! for so that the output up to the end of the layer's packets, the main
-//! and tile-part headers and every packet header counted (the tag trees and
-//! length codes run as they will be written, empty packets included),
-//! lands within a tolerance below the layer's target. A layer that even
-//! empty packets overshoot takes no passes.
+//! Each code-block's distortion-rate convex hull supplies truncation
+//! points with decreasing slopes. A layer initially takes the passes up to
+//! the last point above its threshold; thresholds never increase between
+//! layers, so earlier passes remain included.
+//!
+//! For a byte target, the threshold search counts the main and tile-part
+//! headers and every packet, including empty packets. Packet headers are
+//! sized by running the same tag-tree and length codes used for writing.
+//! The search aims to fit within a tolerance below the target, then a fill
+//! adds further hull points, steepest first, while they fit. If headers and
+//! earlier layers already exceed the target, the layer adds no new passes.
 //!
 //! A layer's packets are sized precinct by precinct, in whatever order: a
 //! packet's header depends only on the packets of its precinct's earlier
@@ -575,6 +577,10 @@ impl Allocator {
             }
             let before = self.forced[i];
             self.forced[i] = k as u8 + 1;
+            // Adding passes can also grow packet headers. Measure the whole
+            // layer
+            // before keeping a candidate that passed the payload-only size
+            // check.
             let size = self.layer(coded, l, t, false) as i64;
             if size <= room {
                 used = size;
@@ -582,6 +588,9 @@ impl Allocator {
                 self.forced[i] = before;
             }
             tries += 1;
+            // Each trial rebuilds packet headers. Bound that work even when
+            // many
+            // small improvements fit the remaining bytes.
             if tries >= TRIES || room - used < 2 {
                 break;
             }

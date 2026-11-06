@@ -77,10 +77,9 @@ jobs:
         with:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
-      # rustc links no crate built with a sanitizer to one built without, so
-      # the standard library is built with it too; naming the target keeps
-      # RUSTFLAGS off the build scripts. The flags are each step's, not the
-      # job's, so that they stay off xtask.
+      # Build the standard library with the same sanitizer as the crate.
+      # Naming the target keeps RUSTFLAGS off build scripts. Set the flags
+      # per step so xtask does not receive them.
       - run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu -p pnj2k-capi --lib --tests --locked
         env:
           RUSTFLAGS: -Zsanitizer=address -Cdebuginfo=line-tables-only
@@ -123,8 +122,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # OpenJPEG's test data, at the commit and paths xtask/src/testdata.rs
-      # pins, so that the file's hash names what the cache holds.
+      # Cache OpenJPEG test data by the hash of xtask/src/testdata.rs,
+      # which pins the commit and selected paths.
       - uses: actions/cache@v4
         id: test-data
         with:
@@ -199,8 +198,8 @@ jobs:
         working-directory: fuzz
       - run: cargo fmt --check
         working-directory: fuzz/capi
-      # cargo fuzz build has no --locked: fetching with it first fails where
-      # a Cargo.lock would change, and the build then uses the lock as is.
+      # cargo fuzz build has no --locked option. Fetch with --locked first
+      # to reject lockfile changes, then build using the existing lockfiles.
       - run: cargo fetch --locked
         working-directory: fuzz
       - run: cargo fetch --locked

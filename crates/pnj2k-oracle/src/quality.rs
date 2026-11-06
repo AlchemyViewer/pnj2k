@@ -169,6 +169,8 @@ pub fn reduced(img: &Image, levels: u8) -> Image {
                 .collect()
         })
         .collect();
+    // Keep intermediate samples in f64 through all discarded levels.
+    // Rounding after each level would change the reference samples.
     for _ in 0..levels {
         let (lw, lh) = (w.div_ceil(2), h.div_ceil(2));
         for p in &mut planes {
@@ -235,6 +237,9 @@ fn low_pass(x: &[f64]) -> Vec<f64> {
             }
         }
     };
+    // Each lifting step needs neighbours updated by the previous step.
+    // Shrink the valid range by one at each end. Four reflected samples
+    // cover all four steps.
     // Positions are relative to the line's start at index m.
     step(&mut e, false, 1, ALPHA);
     step(&mut e, true, 2, BETA);

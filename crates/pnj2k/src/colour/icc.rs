@@ -164,6 +164,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
             for (i, (trc, xyz)) in sigs.into_iter().enumerate() {
                 curves[i] = curve(tag(trc)?.ok_or(UNRESTRICTED)?)?;
                 let column = colorant(tag(xyz)?.ok_or(UNRESTRICTED)?)?;
+                // ICC colorant tags are matrix columns. This array stores rows
+                // first.
                 for (row, v) in column.into_iter().enumerate() {
                     colorants[row][i] = v;
                 }

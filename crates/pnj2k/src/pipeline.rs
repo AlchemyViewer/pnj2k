@@ -1,41 +1,33 @@
-//! The line-based decode of a tile-component (T.800 Annex F, organised as
-//! Chrysafis and Ortega's line-based transform).
+//! Line-based inverse transform for one tile-component. Implements
+//! T.800 Annex F using Chrysafis and Ortega's line-based organisation.
 //!
-//! Each subband is a [`Strip`]: one row of code-blocks at a time, decoded
-//! by Tier-1 when the transform first needs a line of it. Each level of the
-//! inverse transform is a [`Level`]: it synthesises the resolution above it
-//! one line at a time, pulling lines from the level below and from its
-//! three subbands, and keeps the few lines its vertical lifting steps still
-//! need in a ring. A [`Chain`] of levels, rooted at the resolution asked
-//! for, hands out that resolution's lines in order, so the working set is a
-//! row of code-blocks per subband and a few lines per level, never a plane,
-//! and nothing of the levels and subbands above the resolution asked for
-//! is made.
+//! A [`Strip`] holds one row of code-blocks from a subband. Tier-1 decodes
+//! that row when the transform first requests one of its lines. A [`Level`]
+//! synthesises a resolution from the level below and its three subbands.
+//! It keeps the lines needed by vertical lifting in a ring buffer.
 //!
-//! Horizontally a line is synthesised as two halves, the low-pass samples
-//! and the high-pass, each step updating one half from the other read at
-//! two offsets; the halves are interleaved at the end. Symmetric extension
-//! (F.3.7) fills a margin on either side of each half beforehand.
-//! Vertically, extension is only a reflected line index.
+//! A [`Chain`] returns lines in order at the requested resolution. Its
+//! working memory holds a row of code-blocks per subband and a few lines
+//! per level. It does not build full planes or higher resolutions.
 //!
-//! The 9/7's scaling factor K is folded into the subbands' dequantisation
-//! wherever the subband is decoded, and applied to the level below's lines
-//! as they enter a level, so that every level's output has unit gain and a
-//! decode at reduced resolution needs no rescaling.
+//! Horizontal synthesis lifts separate low-pass and high-pass halves,
+//! then interleaves them. Each step reads the other half at two offsets.
+//! Symmetric extension fills both margins before lifting. Vertical
+//! extension reflects row indices. See F.3.7.
 //!
-//! A decode of part of the resolution, a window, asks only for the window's
-//! lines, and each level synthesises only the columns the level above it
-//! needs: the window's at the top, and below each level the samples of the
-//! positions four either side of its columns, as far as the lifting steps
-//! reach. Every kernel works sample by sample, so a window's samples are
-//! those of the whole decode. Strips decode only the code-blocks under
-//! their columns, and only the rows of code-blocks that lines are asked
-//! of.
+//! The 9/7 scaling factor K is folded into subband dequantisation and
+//! applied to lines entering from the level below. Every level therefore
+//! has unit gain, including at reduced resolutions.
 //!
-//! A decode spread over threads decodes code-blocks ahead of the transform
-//! on them ([`ahead`]); the transform takes each row of code-blocks from
-//! there where it would decode it, so its samples are those of a decode on
-//! one thread.
+//! A window requests only its own lines. Each level computes the columns
+//! needed by the level above, with four neighbouring positions on either
+//! side for lifting. Strips decode only the code-blocks covering those
+//! columns and requested rows. Kernels work sample by sample, so window
+//! samples match a crop of the full decode.
+//!
+//! With multiple threads, [`ahead`] decodes code-block rows before the
+//! transform requests them. The transform consumes those rows at the same
+//! point it would decode them on one thread, with the same samples.
 
 use std::fmt::Debug;
 use std::ops::Range;
@@ -226,11 +218,10 @@ const RING: usize = 8;
 /// neighbours already past the step it needs.
 const DEEP_RING: usize = 32;
 
-/// The lines a level `height` lines high keeps in its ring: [`RING`], or
-/// [`DEEP_RING`] for a window that starts below the resolution's first
-/// line, but no more than the level's lines rounded up to a power of two,
-/// which hold every one of them, so that a short level's ring is no larger
-/// than the level.
+/// Returns the ring size for a level of `height` lines. Uses [`RING`], or
+/// [`DEEP_RING`] when a window starts below the first line. The size is
+/// capped at `height` rounded up to a power of two, enough to hold every
+/// line of a short level.
 fn ring_slots(height: u32, deep: bool) -> usize {
     let slots = if deep { DEEP_RING } else { RING };
     height
@@ -361,13 +352,11 @@ pub(crate) struct Input<'a> {
     pub(crate) layers: u16,
 }
 
-/// Decodes code-block `cb` of `band` with Tier-1 `t1`, under a
-/// region-of-interest shift of `roi` and code-block style `style`, giving
-/// what went wrong in it, or `None` where it is left undecoded: a block
-/// with no pass in the layers the decode takes, or no bit-plane, its
-/// coefficients all zero. A block of more than
-/// [`MAX_PLANES`](tier1::MAX_PLANES) bit-planes decodes that many of its
-/// most significant ones.
+/// Decodes `cb` from `band` with Tier-1 decoder `t1`, ROI shift `roi`
+/// and code-block style `style`. Returns the block's decoding issues, or
+/// `None` for a zero block with no retained passes or bit-planes. Blocks
+/// beyond [`MAX_PLANES`](tier1::MAX_PLANES) decode only that many of their
+/// most significant bit-planes.
 pub(crate) fn decode_block(
     t1: &mut tier1::Decoder,
     gather: &mut Vec<Contribution>,
@@ -1090,6 +1079,8 @@ fn ensure<T: Lane>(
     }
     while levels[j].stage[slot] < stage {
         let have = levels[j].stage[slot];
+        // Lifting alternates even and odd rows. This row advances every other
+        // step, using neighbours at the intervening stage.
         let next = if have == 0 {
             2 - u8::from(y.is_multiple_of(2))
         } else {

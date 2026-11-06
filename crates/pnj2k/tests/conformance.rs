@@ -478,12 +478,11 @@ fn profile_0_and_1_streams_decode_in_strict_mode() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Component 0 at `reduce` as T.803 B.2.3 converts a decoder's output for
-/// class 0: as it was before the colour transform, which the decoder
-/// applied to the first three components and the forward RCT or ICT undoes
-/// (B.2.3.1.2), rounded, clipped to the component's depth, and shifted to
-/// at most 8 bits (B.2.3.1.3 to B.2.3.1.5). Gives its width, height and
-/// samples.
+/// Converts component 0 at `reduce` to T.803 B.2.3 class 0 output.
+/// Undoes the inverse colour transform on the first three components
+/// with forward RCT or ICT, as B.2.3.1.2 specifies. Then rounds, clips to
+/// the component's depth and shifts to at most 8 bits, following
+/// B.2.3.1.3 to B.2.3.1.5. Returns width, height and samples.
 fn class_0_component(
     decoder: &mut Decoder,
     cs: &Codestream,
@@ -736,11 +735,10 @@ fn crop_plane(plane: &Plane, (x, y, w, h): (u32, u32, u32, u32)) -> Vec<i64> {
     out
 }
 
-/// Every codestream and JP2 file in the conformance directory (tiles,
-/// image offsets, subsampled and 12-bit components, both wavelets, both
-/// colour transforms), at every discard: each region's planes hold the
-/// samples a decode of the whole image has there, and its pixels, where a
-/// decode gives pixels, are the whole image's cropped.
+/// Regions must match crops of full decodes at every discard level.
+/// Checks planes and, where supported, pixels for all conformance
+/// codestreams and JP2 files. Covers tiles, offsets, subsampled and 12-bit
+/// components, both wavelets and both colour transforms.
 #[test]
 #[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
 fn regions_decode_as_whole_images_cropped() {

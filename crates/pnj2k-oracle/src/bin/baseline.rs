@@ -1,25 +1,22 @@
-//! Times pnj2k and the reference decoders on a sample of codestreams, on
-//! one thread, and reports for each size class, component count and discard
-//! level: megapixels decoded per second and the median and 99th-percentile
-//! time per image; then how far each decode lies from the resilience
-//! reference's, or from OpenJPEG's where none is named, and what each
-//! refused.
+//! Times pnj2k and reference decoders on one thread. Reports throughput,
+//! median decode time and 99th-percentile time by image size class, component
+//! count and discard level. Also reports sample differences and refused
+//! files, comparing with the resilience reference or OpenJPEG if absent.
 //!
 //! ```text
 //! baseline <sample dir> [--discards 0,1,2] [--min-ms 30] [--runs 3]
 //!                       [--pin <core>] [--raw <file.tsv>] [--only <name,...>]
 //! ```
 //!
-//! The resilience reference's decoder in `PNJ2K_REF_DECODE` (see
-//! `pnj2k_oracle::command`) is the decode the others are compared with, but
-//! is not timed: its time would be the process's and the files'. A decoder
-//! that times itself is timed from `PNJ2K_REF_TIME`, a template with `{in}`
-//! and `{reduce}`, and `PNJ2K_REF_TIME_PATTERN`, the text its report puts
-//! before the seconds. `--only <name,...>` keeps the references named.
+//! `PNJ2K_REF_DECODE` supplies the resilience reference's command template.
+//! See `pnj2k_oracle::command`. That command supplies comparison samples,
+//! but its process and file overhead exclude it from timing. A decoder
+//! that reports its own elapsed time can use `PNJ2K_REF_TIME`, with `{in}`
+//! and `{reduce}` placeholders. `PNJ2K_REF_TIME_PATTERN` identifies the text
+//! before the seconds. `--only <name,...>` selects reference decoders.
 //!
-//! Each timed decoder's heap use is taken from its second decode: Rust's
-//! through a counting global allocator, and OpenJPEG's C heap calls where
-//! `pnj2k_oracle::openjpeg::heap_use` counts them.
+//! Heap use comes from the second decode. A global allocator counts Rust
+//! allocations; `pnj2k_oracle::openjpeg::heap_use` counts OpenJPEG C heap calls.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet};

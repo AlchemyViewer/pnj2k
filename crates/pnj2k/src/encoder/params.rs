@@ -127,11 +127,14 @@ impl BlockStyle {
     /// No flags.
     pub const NONE: Self = Self(0);
     /// Selective arithmetic coding bypass: significance propagation and
-    /// refinement passes from the fifth bit-plane coded as raw bits.
+    /// refinement use raw bits from the fifth coded bit-plane, counting
+    /// from the most significant one (T.800 D.6, Table D.9).
     pub const BYPASS: Self = Self(0x01);
-    /// The arithmetic coder's contexts reset at each coding pass.
+    /// Resets the arithmetic coder's contexts to Table D.7's initial states
+    /// at each coding pass (T.800 Table A.19).
     pub const RESET: Self = Self(0x02);
-    /// Every coding pass terminated.
+    /// Terminates every coding pass in its own codeword segment (T.800
+    /// D.4 and D.6), including raw passes when BYPASS is also set.
     pub const TERMINATE_ALL: Self = Self(0x04);
     /// Vertically causal contexts: each stripe coded without looking at
     /// the stripe below.
@@ -449,10 +452,11 @@ impl ComponentParams {
     }
 }
 
-/// A region of interest coded ahead of the rest of the image by the
-/// maxshift method (T.800 Annex H): the code-block coefficients that
-/// contribute to it scaled up past every other coefficient, so that every
-/// layer holds it first.
+/// A region of interest prioritised by the maxshift method (T.800 H.2).
+/// Coefficients needed to reconstruct the region are shifted so that their
+/// magnitude bits lie above the background's. This places them earlier in
+/// each code-block's coding passes; layer allocation still decides which
+/// passes from each block are included.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Roi {
     pub(crate) rects: Vec<(u32, u32, u32, u32)>,
@@ -490,10 +494,10 @@ impl Roi {
     }
 }
 
-/// An encode's parameters: Part 1's every option, set by builder methods
-/// on top of a preset. [`new`](Self::new) (and [`Default`]) gives Part 1's
-/// usual defaults, [`second_life`](Self::second_life) the profile Second
-/// Life's viewers stream.
+/// Encoding parameters for Part 1, set through builder methods.
+/// [`new`](Self::new) and [`Default`] use the usual Part 1 defaults.
+/// [`second_life`](Self::second_life) uses the profile streamed by
+/// Second Life viewers. Builder methods override either preset.
 ///
 /// ```
 /// use pnj2k::{EncodeParams, Layer, Progression};
@@ -552,12 +556,15 @@ impl Default for EncodeParams {
 }
 
 impl EncodeParams {
-    /// Part 1's usual defaults: one tile; 5 decomposition levels; 64x64
-    /// code-blocks with no style flags; no precincts; LRCP progression; one
-    /// layer of every pass; the irreversible 9/7 wavelet, and the colour
-    /// transform where the first three components allow it; expounded
-    /// quantisation at [`Quantisation::new`]'s step; no weighting and no
-    /// quality cap; Rsiz 0; a raw codestream.
+    /// Uses the usual Part 1 defaults.
+    ///
+    /// Writes a raw codestream with Rsiz 0, one tile, LRCP progression and
+    /// one layer containing every pass. Uses 5 decomposition levels, 64x64
+    /// code-blocks without style flags, and implicit 2^15 by 2^15 precincts.
+    ///
+    /// The wavelet is irreversible 9/7. The colour transform is enabled when
+    /// the first three components support it. Quantisation is scalar expounded
+    /// at [`Quantisation::new`]'s step. Weighting and the quality cap are off.
     pub fn new() -> Self {
         Self {
             tiles: None,
@@ -592,14 +599,16 @@ impl EncodeParams {
         }
     }
 
-    /// Second Life's upload profile, which every Second Life and OpenSim
-    /// viewer streams: one tile, LRCP, 64x64 code-blocks, 5 decomposition
-    /// levels at every size, the colour transform for colour content (the
-    /// irreversible one, or the reversible one when lossless), the
-    /// [`Layers::SecondLife`] schedule at an eighth of the raw image,
-    /// [`Weighting::NEAR`], the default quality cap, and an alpha channel
-    /// that is opaque everywhere dropped. Any parameter may be set on top
-    /// of it, at the cost of what Second Life's viewers expect.
+    /// Uses Second Life's upload profile.
+    ///
+    /// Writes one tile with LRCP progression, 64x64 code-blocks and 5
+    /// decomposition levels at every image size. Colour content uses the
+    /// irreversible colour transform, or the reversible transform when lossless.
+    ///
+    /// Uses [`Layers::SecondLife`] at an eighth of the raw image size,
+    /// [`Weighting::NEAR`] and the default quality cap. Fully opaque alpha
+    /// channels are dropped. Builder methods can override the preset, but
+    /// changes may break Second Life and OpenSim viewer expectations.
     pub fn second_life() -> Self {
         Self {
             layers: Layers::SecondLife { rate: 1.0 / 8.0 },
@@ -676,9 +685,11 @@ impl EncodeParams {
     }
 
     /// Precinct sizes as width and height exponents, 2^x by 2^y, from the
-    /// lowest resolution up, the last repeating for the resolutions past
-    /// the list: 0 to 15, and at least 1 past the lowest resolution. None,
-    /// the default, is one precinct a resolution.
+    /// lowest resolution up; the last pair repeats for later resolutions.
+    /// Exponents range from 0 to 15, and must be at least 1 above the lowest
+    /// resolution. An empty list uses the implicit exponents (15, 15) at
+    /// every resolution (T.800 Tables A.13 and A.23). A resolution crossing
+    /// those precinct boundaries has more than one precinct.
     #[must_use]
     pub fn precincts(mut self, exponents: &[(u8, u8)]) -> Self {
         self.precincts = exponents.to_vec();
@@ -849,14 +860,14 @@ impl EncodeParams {
         self
     }
 
-    /// Fill the colour of fully transparent pixels from their neighbours
-    /// before coding, which saves bytes and stops halos where the texture
-    /// is filtered: each takes the alpha-weighted average of the pixels
-    /// around it, from a pyramid of averages, interpolated smoothly between
-    /// the pyramid's pixels when lossy and held flat across each when
-    /// lossless, which codes flat colour in fewer bytes. Off by default: it
-    /// changes pixels an opaque or masked use of the texture shows, which
-    /// only the uploader knows to be unused. Interleaved 8-bit images only.
+    /// Fills fully transparent pixels with colour from their neighbours
+    /// before encoding. This saves bytes and avoids halos during filtering.
+    /// Uses a pyramid of alpha-weighted averages, with bilinear interpolation
+    /// for lossy encoding and constant colour per pyramid pixel for lossless
+    /// encoding.
+    ///
+    /// Off by default because these pixels may be visible if the texture is
+    /// used as opaque or masked content. Applies only to interleaved 8-bit images.
     #[must_use]
     pub fn fill_transparent(mut self, fill: bool) -> Self {
         self.fill_transparent = fill;
@@ -873,14 +884,15 @@ impl EncodeParams {
         self
     }
 
-    /// The mean squared error per sample, in 8-bit code values, at which
-    /// the encoder stops adding passes however large a layer may be,
-    /// estimated from each pass's rate-distortion slope (measured errors
-    /// land within about a factor of two of it); or `None`, the default of
-    /// [`new`](Self::new), to fill every layer to its target. The error is
-    /// the image's own, whatever the [`Weighting`]. The Second Life preset's
-    /// sits where differences stop being visible. It must be finite and not
-    /// negative, and is ignored when lossless.
+    /// Sets the mean squared error per sample, in 8-bit code values, at
+    /// which the encoder stops adding passes regardless of remaining layer
+    /// space. The estimate uses rate-distortion slopes. Measured errors fall
+    /// within about a factor of two of the estimate.
+    ///
+    /// The cap uses unweighted image error, independent of [`Weighting`].
+    /// `None`, the default for [`new`](Self::new), fills layers to their
+    /// targets. The Second Life preset sets a cap by default.
+    /// The value must be finite and non-negative. Lossless encoding ignores it.
     #[must_use]
     pub fn quality_cap(mut self, mse: Option<f64>) -> Self {
         self.quality_cap = mse;

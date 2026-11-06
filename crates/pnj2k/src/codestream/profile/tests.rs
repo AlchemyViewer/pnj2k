@@ -1,10 +1,10 @@
 use crate::{Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning};
 
-/// A codestream of one 8-bit component per sub-sampling, one layer of the
-/// 5/3 with no quantisation, every packet empty: by default 256 by 256 in
-/// tiles of 128 by 128, one level, 64 by 64 code-blocks with no style
-/// flags and maximal precincts, which keeps every restriction of
-/// Profile 0 and of Profile 1.
+/// Builds a stream with one 8-bit component per subsampling setting,
+/// one layer, reversible 5/3, no quantisation and empty packets.
+/// Defaults are a 256x256 image, 128x128 tiles, one decomposition level,
+/// 64x64 blocks without style flags, and maximum precinct sizes.
+/// These defaults meet both Profile 0 and Profile 1 restrictions.
 #[derive(Clone)]
 struct Stream {
     rsiz: u16,

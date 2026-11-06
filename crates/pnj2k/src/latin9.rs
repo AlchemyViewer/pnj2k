@@ -1,7 +1,7 @@
-//! ISO/IEC 8859-15 (Latin-9), the character set T.800 registers comment
-//! text in (Rcom 1, Table A.44): ISO/IEC 8859-1's characters at their own
-//! code points, but for eight bytes it gives to the euro sign, S and Z
-//! with caron, the OE ligature and Y with diaeresis.
+//! ISO/IEC 8859-15 (Latin-9), used for COM text with Rcom = 1 (T.800
+//! A.9.2, Table A.44). It shares Latin-1's byte values except for eight
+//! replacements: the euro sign, upper- and lower-case S and Z with caron,
+//! upper- and lower-case OE ligatures, and Y with diaeresis.
 
 /// The eight bytes Latin-9 reassigns, and the characters it gives them.
 const REASSIGNED: [(u8, char); 8] = [
@@ -15,7 +15,7 @@ const REASSIGNED: [(u8, char); 8] = [
     (0xBE, '\u{178}'),
 ];
 
-/// The character byte `b` is.
+/// Decodes one Latin-9 byte to its Unicode character.
 pub(crate) fn decode(b: u8) -> char {
     REASSIGNED
         .iter()
@@ -23,7 +23,7 @@ pub(crate) fn decode(b: u8) -> char {
         .map_or(char::from(b), |&(_, c)| c)
 }
 
-/// The byte that is `c`, where Latin-9 has `c`.
+/// Encodes `c` as one Latin-9 byte, or returns `None` if it is not representable.
 pub(crate) fn encode(c: char) -> Option<u8> {
     if let Some(&(b, _)) = REASSIGNED.iter().find(|&&(_, r)| r == c) {
         return Some(b);
