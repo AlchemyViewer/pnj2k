@@ -1,9 +1,9 @@
 # Compliance
 
-pnj2k's decoder implementation compliance statement, in the shape ITU-T
-T.803 (06/2021) | ISO/IEC 15444-4:2021 gives one in its Annex E, with the
-tests behind each entry. Clause and table numbers are T.803's unless they
-name T.800. A claim here holds for what the tests show and no further.
+This implementation compliance statement follows ITU-T T.803 (06/2021) |
+ISO/IEC 15444-4:2021 Annex E. It lists the tests supporting each claim.
+Clause and table numbers refer to T.803 unless T.800 is named explicitly.
+Claims apply only to the tested configurations and inputs described here.
 
 ## Settings
 
@@ -19,9 +19,9 @@ with. Every claim below holds with the default settings:
 - `Mode::Lenient` and `Mode::Strict` alike: each test runs in both.
 - The default `Limits`.
 
-They do not hold with `DecodeRequest::fixed_point`, which runs the 9/7 in
-16-bit fixed point for components of up to 8 bits and misses the tightest
-limits T.803 sets. The JP2 claim holds with `DecodeRequest::srgb` on too
+These claims exclude `DecodeRequest::fixed_point`. Its 16-bit fixed-point
+9/7 transform for components of up to 8 bits exceeds T.803's tightest error
+limits. The JP2 claim also applies with `DecodeRequest::srgb` enabled
 ([JP2 files](#jp2-files)).
 
 For Cclass 0 the test converts the decoder's output as B.2.3 describes:
@@ -55,18 +55,18 @@ mode, by `crates/pnj2k/tests/conformance.rs`:
 | Profile-0 Cclass 1 | C.6 | `profile_0_and_1_streams_decode_within_t803_limits`, `profile_0_and_1_streams_decode_in_strict_mode` | Every component the table lists of `p0_01` to `p0_16`: 35 reference images |
 | Profile-1 Cclass 1 | C.7 | the same | Every component the table lists of `p1_01` to `p1_07`: 17 reference images |
 
-Each decoded component lies within its reference's peak error and mean
-squared error (B.2.4, B.2.5). Cclass 0 compares component 0 at the
-resolution its table gives; Cclass 1 every listed component. The
-codestreams and references are the ISO/IEC 15444-4 set, version 1.5, as
-OpenJPEG's test data repository holds it: `cargo xtask testdata` fetches
-it, and CONTRIBUTING.md says how to run the tests, which CI runs on Linux.
+Each decoded component meets its reference's peak-error and mean-squared-error
+limits from B.2.4 and B.2.5. Cclass 0 compares component 0 at the resolution
+specified in its table. Cclass 1 compares every listed component.
+The codestreams and references are version 1.5 of the ISO/IEC 15444-4 set
+from OpenJPEG's test data repository. `cargo xtask testdata` fetches them.
+[CONTRIBUTING.md](../CONTRIBUTING.md) gives the test commands. CI runs them
+on Linux.
 
-Annex A's parameters for these classes (W, H, C, Ncb, Ncomp, Lbody, M, P,
-B, TL, L, every progression, tile-part and precinct) all lie within the
-default `Limits` and what the decoder implements, as the Cclass 2 table
-below sets out. The suite exercises them only as far as its codestreams
-reach, and so do these tests.
+The default `Limits` and decoder support cover Annex A's parameters for
+these classes: W, H, C, Ncb, Ncomp, Lbody, M, P, B, TL, L, progressions,
+tile-parts and precincts. The Cclass 2 table below gives the bounds.
+The tests establish coverage only for combinations present in the suite.
 
 ## Cclass 2
 
@@ -115,14 +115,13 @@ within the peak error of 4 G.4.3 allows, in either mode:
 | `file8.jp2` | 1 |
 | `file9.jp2` | 0 |
 
-The claim holds with `srgb` on, which upsamples subsampled components to
-the image's size and converts sYCC and the restricted ICC profiles to
-sRGB, and grey to sRGB's greyscale. A decode without it gives the
-channels as the file holds them, its palette and channel definitions
-applied but neither upsampled nor converted, which Annex G does not test.
-Upsampling ignores component registration (CRG): each pixel takes the
-sample of its component at or before it on the reference grid, whatever
-offsets a CRG marker segment gives.
+The claim requires `srgb`. This option upsamples components to the image
+size, converts sYCC and restricted ICC profiles to sRGB, and converts grey
+to sRGB greyscale. Without it, decoding applies palettes and channel
+definitions but does not upsample or convert colour, which Annex G does
+not test. Upsampling ignores component registration offsets from CRG.
+Each pixel uses its component's sample at or before that pixel on the
+reference grid.
 
 ## HTJ2K and JPH
 
@@ -133,13 +132,12 @@ OpenJPEG's HTJ2K codestreams and JPH file to that.
 
 ## Encoder
 
-Annex D, which is informative, has an encoder compliant when the
-reference decoder of ITU-T T.804 | ISO/IEC 15444-5 fully decodes its
-codestreams, over the images and parameters it is designed for. pnj2k's
-encoder writes every parameter Part 1 lets an encoder choose, as the
-README's "Known limits" bound them, with Second Life's upload profile a
-preset of them, and has not been run against T.804's reference decoder,
-so it makes no Annex D claim. Other decoders stand in for it:
+The informative Annex D defines encoder compliance by successful decoding
+with the T.804 | ISO/IEC 15444-5 reference decoder, over the images and
+parameters the encoder is designed to support. pnj2k has not been tested
+with that decoder and makes no Annex D claim. Its supported parameters
+are bounded by the README's known limits and include the Second Life
+preset. Validation uses the following tests and decoders:
 
 - The `encode` fuzz target checks that every codestream it makes parses
   and decodes in pnj2k's strict mode at every discard and, for Part 1's
@@ -183,47 +181,9 @@ test draws, which its twin passes over:
 | Code-blocks of more than 30 bit-planes with the region of interest's shift | refuses them | Part 1 bounds the shift at 255 (37 in Profiles 0 and 1) |
 | Samples of more than 16 bits | holds them in 32 bits, its 9/7 in `f32` | Part 1 takes up to 38 bits |
 
-One more the encoder works around: OpenJPEG tests the magnitudes it
-decodes, at twice their value, against 2^s for a region of interest's
-shift s, so it takes a coefficient outside the region in its top plane for
-one of the region. The least shift H.1 allows is as many planes as the
-coefficients outside the region reach; pnj2k's encoder writes one more,
-which OpenJPEG then reads right and every decoder reads as H.1 has it.
-
-## HTJ2K and JPH
-
-Not supported. HTJ2K (ITU-T T.814 | ISO/IEC 15444-15) codestreams, and
-codestreams whose code-block style asks for HT code-blocks, fail with
-`Error::Unsupported`, as do JPH files; the nonregression test holds
-OpenJPEG's HTJ2K codestreams and JPH file to that.
-
-## Encoder
-
-Annex D, which is informative, has an encoder compliant when the
-reference decoder of ITU-T T.804 | ISO/IEC 15444-5 fully decodes its
-codestreams, over the images and parameters it is designed for. pnj2k's
-encoder writes the parameters the README's "Known limits" list, Second
-Life's upload profile a preset of them, and has not been run against
-T.804's reference decoder, so it makes no Annex D claim. Other decoders
-stand in for it:
-
-- The `encode` fuzz target checks that every codestream it makes parses
-  and decodes in pnj2k's strict mode at every discard, that each quality
-  layer ends where the encoder reports, and that a lossless encode decodes
-  to its image. The encoder's unit tests decode their codestreams in
-  strict mode too.
-- `tests/encode_params.rs` encodes valid combinations of the encoder's
-  parameters and decodes each in strict mode at every reduction and layer
-  count, lossless ones exactly; `pnj2k-oracle`'s twin decodes the same
-  encodes in OpenJPEG, the 5/3 bit for bit and the 9/7 within 2.
-- JP2 files the encoder writes parse in strict mode, which holds every
-  box to its place and to the codestream, their headers reading back
-  through pnj2k's JP2 reader as written: colour specifications
-  enumerated and ICC, palettes, component mappings, channel definitions,
-  resolutions and bits per component. `pnj2k-oracle`'s `jp2_files` has
-  OpenJPEG read a palette image and channel definitions that reorder the
-  colours, to the channels pnj2k's reader gives.
-- `pnj2k-oracle`'s `encode_quality --check` decodes each encode of a
-  sample of Second Life textures in pnj2k's strict mode, in OpenJPEG and
-  in the resilience reference (CONTRIBUTING.md); it runs where such a
-  sample is at hand, not in CI.
+The encoder also works around OpenJPEG's ROI magnitude comparison.
+OpenJPEG compares doubled decoded magnitudes against 2^s for ROI shift s.
+That can classify a coefficient outside the ROI as inside it when its top
+bit-plane is set. T.800 H.1 allows a shift equal to the number of bit-planes
+used outside the ROI. pnj2k writes one extra plane of shift, which remains
+valid under H.1 and avoids OpenJPEG's misclassification.

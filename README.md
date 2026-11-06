@@ -1,18 +1,18 @@
 # pnj2k
 
 pnj2k is a JPEG 2000 codec written in Rust, with a C API and a command-line
-tool. It decodes and encodes JPEG 2000 Part 1 (ISO/IEC 15444-1,
-[ITU-T T.800]) codestreams and JP2 files. The profile Second Life viewers
-upload textures in is a preset of the encoder.
+tool. It decodes and encodes Part 1 codestreams and JP2 files, as defined
+by ISO/IEC 15444-1 and [ITU-T T.800]. The encoder includes a preset for
+Second Life's texture upload profile.
 
-It is built for images like Second Life's textures: one tile, 8 bits per
-sample, a few components, often decoded at reduced resolution from a
-prefix of the file. Those take code paths written for them. Every other
-Part 1 image decodes through the general paths.
+The decoder includes specialised paths for common Second Life texture
+layouts: one tile, 8-bit samples and a few components. These textures are
+often decoded at reduced resolution from a file prefix. General decoder
+paths support other Part 1 image layouts.
 
-**Status:** 0.1.0 is a beta. The Rust API may still change in 0.2; the C
-API is versioned by its ABI number (now 3). pnj2k is not published on
-crates.io yet, and the project has no public repository URL yet.
+Version 0.1.0 is a beta. The Rust API may change in 0.2. The C API has a
+separate ABI version, currently 3. pnj2k is not yet published on crates.io
+and has no public repository URL.
 
 ## Quick start
 
@@ -26,8 +26,9 @@ or later):
 pnj2k = { path = "path/to/pnj2k/crates/pnj2k" }
 ```
 
-Decode a texture at half size, and encode RGBA pixels, losslessly in two
-quality layers and in Second Life's upload profile:
+This example decodes a texture at half size, then encodes RGBA pixels twice:
+a lossless codestream with two quality layers, and a codestream using
+Second Life's upload profile.
 
 ```rust
 use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Layer, Mode};
@@ -66,7 +67,7 @@ Build the static and shared libraries with
 
     cargo cinstall --package pnj2k-capi --release --prefix /usr/local
 
-Then decode, here at half size into pixels the library allocates:
+Decode at half size into pixels allocated by the library:
 
 ```c
 #include <pnj2k.h>
@@ -120,54 +121,46 @@ command, its options, exit codes and JSON output.
 
 ## What it does
 
-- **Decodes all of Part 1**, with the limits below: every progression
-  order, progression order changes, tiles, precincts, packed packet
-  headers, SOP and EPH markers, every code-block style, regions of
-  interest, both wavelets and both colour transforms, at 1 to 38 bits per
-  sample, signed or unsigned, subsampled or not. JP2 files decode with
-  their palettes and channel definitions.
-- **Decodes prefixes.** A file cut short decodes to the best image its
-  whole packets give, and the result says how many quality layers the data
-  held at each resolution. A parsed codestream can take a longer prefix of
-  the same data, reading only the new packets.
-- **Two modes.** The default, lenient mode decodes every conforming
-  codestream and works around truncation and damage where it can, listing
-  each workaround as a warning. Strict mode fails at the first departure
-  from the standard instead. [docs/behaviour.md](docs/behaviour.md) is the
-  contract.
-- **Encodes all of Part 1's parameters**: images of 1 to 38 bits per
-  sample, subsampled and anywhere on the reference grid; tiles and
-  tile-parts, any decomposition levels, code-block sizes and styles,
-  precincts, every progression and progression changes, expounded or
-  derived quantisation, per component; quality layers by bytes, slope,
-  PSNR or every pass, byte targets counting codestream headers and packet
-  data. Required headers, empty packets or earlier layers can exceed a
-  target; JP2 boxes are additional. It writes every
-  optional marker segment, Profiles 0 and 1, regions of interest, and JP2
-  files.
-- **Encodes Second Life textures** through a preset: one tile, five
-  decomposition levels, quality layers whose sizes are 600 and 2000 bytes,
-  then four times larger up to an eighth of the raw image; lossy or
-  lossless, for colour, data or normal maps.
-- **Uses the CPU's vector instructions**, chosen at run time through
-  [`fearless_simd`]: SSE2 to AVX-512 on x86-64, NEON on AArch64, simd128 on
-  WebAssembly, with a scalar form elsewhere, every one giving the same
-  result bit for bit.
+- Decodes Part 1 within the limits below. Supports every progression order,
+  progression changes, tiles, precincts, packed packet headers, SOP and EPH,
+  every code-block style, maxshift regions of interest, both wavelets and
+  both colour transforms. Components may be signed or unsigned, subsampled
+  or full size, with 1 to 38 bits per sample. JP2 decoding applies palettes
+  and channel definitions.
+- Decodes truncated files once the main header is complete. Results report
+  the complete quality layers at each resolution. A parsed codestream can
+  accept a longer prefix and resume packet reading.
+- Offers lenient and strict modes. Lenient mode works around supported
+  truncation and damage and records warnings. Strict mode fails where
+  lenient mode would warn. See [docs/behaviour.md](docs/behaviour.md).
+- Encodes Part 1 images with 1 to 38 bits per sample, subsampling and image
+  offsets. Options include tiles, tile-parts, decomposition levels,
+  code-block sizes and styles, precincts, progression changes, per-component
+  quantisation, optional markers, Profiles 0 and 1, ROI and JP2 output.
+  Layers can target bytes, slope or PSNR, or include every pass. Byte targets
+  count codestream headers and packet data. Required overhead or earlier
+  layers can exceed a target. JP2 boxes are additional.
+- Includes Second Life's upload preset for colour, data and normal maps.
+  It uses one tile, five decomposition levels, and cumulative layer targets
+  of 600 and 2000 bytes, then four times larger up to an eighth of the raw
+  image. Lossy and lossless encoding are supported.
+- Selects CPU vector instructions at run time through [`fearless_simd`].
+  Uses SSE2 to AVX-512 on x86-64, NEON on AArch64 and simd128 on WebAssembly,
+  with a scalar fallback elsewhere. Results match bit for bit.
 
 ## Compliance
 
-[docs/compliance.md](docs/compliance.md) states which compliance points
-of ITU-T T.803 (ISO/IEC 15444-4) pnj2k meets, in the shape of its
-implementation compliance statement: Profile-0 and Profile-1 codestreams
-at Cclass 0 and Cclass 1, tested against T.803's conformance codestreams,
-and JP2 files read to sRGB, tested by its Annex G, in lenient and strict
-mode, and the tests behind each entry.
+[docs/compliance.md](docs/compliance.md) records the supported compliance
+points and their tests using ITU-T T.803's implementation statement format.
+It covers Profile-0 and Profile-1 codestreams at Cclass 0 and Cclass 1,
+and JP2 conversion to sRGB under Annex G. Tests run in lenient and strict
+mode against the ISO/IEC 15444-4 conformance files.
 
 ## Performance
 
 [docs/performance.md](docs/performance.md) gives the measurements, each
-with its machine, commit and method. In short, on a sample of 526 Second
-Life textures drawn from one viewer's cache:
+with its machine, commit and method. The measurements use 526 Second Life
+textures from one viewer's cache:
 
 - Timed on one core of an AMD Zen 5 CPU, pnj2k decoded 1.46 to 1.78 times
   as many megapixels per second as OpenJPEG 2.5.4 at full resolution,
@@ -182,39 +175,37 @@ Life textures drawn from one viewer's cache:
 
 ## Known limits
 
-- Part 2 marker segments and capabilities, HTJ2K (Part 15) code-blocks,
-  and JPEG 2000 files whose file type box does not list JP2 (Motion JPEG
-  2000, JPX files that are not JP2 compatible) are refused with an error
-  that names what the data needs. JPIP is out of scope.
-- A code-block of more than 62 bit-planes, which only a large
-  region-of-interest shift can give, decodes its 62 most significant
-  planes and drops the passes of the rest, as T.803 A.1.6 allows: its
-  highest compliance class asks a decoder for 30.
-- The encoder's JP2 files hold the header boxes and the codestream, and
-  no XML, UUID or intellectual property box. A lossless encode
-  needing more than Part 1's 37 magnitude bit-planes, a region of interest
-  shifting a code-block past the 62 bit-planes pnj2k decodes, and a layer
-  of every pass that would leave a code-block passes short, a packet
-  adding at most 164 (T.800 Table B.4), are refused with an error. The encoder
-  chooses its parameters per image and per component, which the main
-  header carries for every tile, so its tile-part headers hold no COD,
-  COC, QCD, QCC, RGN or POC of their own; and it declares Profile 0 or
-  Profile 1 at most, the profiles past them (Rsiz's cinema, broadcast and
-  IMF values) being for sequences of frames, whose limits one image does
-  not carry.
-- The C API's structs have 64-bit layouts, and the C library builds only
-  for 64-bit targets.
+- Part 2 capabilities and marker segments, HTJ2K code-blocks, and file
+  types without JP2 compatibility are unsupported. Errors identify the
+  unsupported feature. This includes Motion JPEG 2000 and incompatible JPX
+  files. JPIP is outside the project's scope.
+- Blocks deeper than 62 bit-planes decode their 62 most significant planes
+  and discard lower passes. Such depths require a large ROI shift. T.803
+  A.1.6 permits partial decoding beyond the compliance class's guarantee,
+  which is 30 planes in the highest class.
+- JP2 output contains header boxes and the codestream, without XML, UUID or
+  intellectual property boxes.
+- Encoding fails if lossless coefficients require more than Part 1's 37
+  magnitude bit-planes, an ROI shift pushes a block beyond 62 planes, or an
+  all-pass layer cannot include every pass. A packet can add at most 164
+  passes per block, as T.800 Table B.4 specifies.
+- Coding parameters are chosen per image and component and written in the
+  main header for all tiles. Tile-part headers have no separate COD, COC,
+  QCD, QCC, RGN or POC. The encoder declares at most Profile 0 or Profile 1.
+  Cinema, broadcast and IMF profiles describe frame sequences whose limits
+  cannot be established from one image.
+- The C API uses 64-bit struct layouts and builds only for 64-bit targets.
 
 ## Safety
 
-The codec crate forbids `unsafe` code. Among the crates that ship, only
-the C API has any, each block with the reason it holds. No input should
-make any of them panic or read outside a buffer; fuzzing of parsing,
-decoding, extending, converting colour and encoding holds the codec to
-that. `Limits` bound what hostile headers can make a parse or decode
-allocate, and how many progression volumes a tile's walk takes.
-[SECURITY.md](SECURITY.md) says what counts as a security bug and how to
-report one.
+The codec crate forbids `unsafe` code. The C API is the only shipped crate
+that uses it, with a safety comment for each block. No input should cause
+a panic or out-of-bounds access. Fuzz targets check parsing, decoding,
+extension, colour conversion and encoding against that requirement.
+
+`Limits` bound allocations driven by headers and the number of progression
+volumes read per tile. [SECURITY.md](SECURITY.md) defines security bugs and
+explains how to report them.
 
 ## Crates
 

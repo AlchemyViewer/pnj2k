@@ -22,31 +22,29 @@ working memory of every stage, kept between decodes.
 
 ## Parse
 
-`Codestream::parse` reads the main header, the JP2 boxes around it if there
-are any, and every tile-part header it reaches (Annex A, Annex I), and
-records where each tile-part's packet data lies, as offsets. It keeps no
-reference to the bytes: each decode is handed the data again, the same
-bytes or a longer prefix of them, and checks it against a 64-bit digest of
-every byte the parse read. A JP2 file's file type box is checked for JP2
-before anything else, and boxes missing or out of place are warned of
-(`jp2.rs`).
+`Codestream::parse` reads the main header, surrounding JP2 boxes and every
+tile-part header it reaches. It records packet-data offsets without
+borrowing the input. Each decode receives the bytes again, either unchanged
+or extended with a longer prefix, and checks the parsed prefix's 64-bit
+digest. See Annexes A and I. `codestream/jp2.rs` checks JP2 compatibility
+and warns about missing or misplaced boxes.
 
-Headers keep the components their COC, QCC and RGN segments name as sparse
-lists, and quantisation is shared rather than copied
-(`codestream/params.rs`). Each tile's coding parameters are resolved once,
-under A.6.1 to A.6.6's precedence, into a `CompList`: one set that most
-components take and the components that differ from it. A tile whose
-headers set neither COD nor QCD defers to the main header's parameters,
-so a parse grows with the headers' bytes, not with tiles times
-components; before resolving, the parse bounds the entries it would hold
-by the data's length. Comments are kept as bytes, and `Comment::text`
-reads them as ISO/IEC 8859-15 (Latin-9) through `latin9.rs`, which the
-encoder writes them through too.
+`codestream/params.rs` stores COC, QCC and RGN entries only for named
+components and shares quantisation data. It resolves each tile once using
+A.6.1 to A.6.6 precedence. A `CompList` holds default parameters and sparse
+component overrides. If a tile sets neither COD nor QCD, unnamed components
+use the main-header parameters. Storage therefore follows header length,
+rather than tile count multiplied by component count. The parser checks an
+input-based bound on parameter entries before resolving them.
 
-`Codestream::extend` takes a longer prefix: it parses every header again,
-which costs little, and reads every tile's packets on from where the last
-call stopped (below), keeping them in the codestream. A decode or reach
-given exactly that data uses them rather than reading the packets again.
+COM text remains stored as bytes. `Comment::text` and the encoder use
+`latin9.rs` for ISO/IEC 8859-15 conversion.
+
+`Codestream::extend` reparses headers and resumes each tile at its first
+incomplete packet. If coding parameters, tile-parts or packed-header
+placement change, it rereads that tile from the start. It caches the packets
+in the codestream. Decodes and reach queries using exactly that data reuse
+the cache.
 
 ## Layout
 
@@ -62,156 +60,151 @@ layout counts its bytes before it allocates them, against
 
 ## Tier-2
 
-`tier2::read` walks a tile's packets in their progression across its
-tile-parts, reading each packet header's code-block entries (B.10:
-inclusion and zero bit-plane tag trees, pass counts, lengths) from the
-packet data or from PPM or PPT, and appending each code-block's
-contributions to its list. A code-block whose passes reach what its
-bit-planes allow is closed and takes no more. A precinct records the
-layers whose packets the walk has reached and those read whole, which give
-a decode's `Reach`.
+`tier2::read` walks a tile's packets in progression order across tile-parts.
+Packet headers come from inline data, PPM or PPT. Each header supplies
+inclusion, zero bit-planes, pass counts and lengths, as B.10 defines. The
+reader appends contributions to each code-block's list. A block closes
+once it has all passes its bit-planes allow. Precincts record both visited
+layers and layers read completely; complete layers determine `Reach`.
 
-The walk (`progression.rs`, B.12) visits packets in the order the
-progression and its POC volumes give, without stepping over empty
-positions of the reference grid. For the position-driven orders it merges
-each component and resolution's precincts by where each starts, through a
-heap of one cursor per resolution; for every order it passes over a layer,
-resolution or volume whose packets have all been reached in one step. A
-tile's walk takes at most `Limits::max_progression_volumes` progression
-volumes, 9,361 by default (the most one POC segment holds), and a tile
-whose POC segments give more warns (`Warning::TooManyVolumes`) as it is
-read.
+`progression.rs` implements B.12 without scanning empty reference-grid
+positions. Position-driven orders merge precincts through a heap with
+one cursor per component and resolution. Other skips pass over completed
+layers, resolutions and progression volumes in one step. A tile reads at
+most `Limits::max_progression_volumes`, default 9,361, the maximum in one
+POC segment. Additional volumes produce `Warning::TooManyVolumes`.
 
-Reading can be resumable: every change a packet makes (tag-tree nodes,
-code-block state, the precinct's counts) is logged as the state before it,
-until the packet has been read whole. Where the data ends inside a packet,
-reading goes on as a fresh read of the prefix does, every change from that
-packet on logged, and the log is kept with the place the packet began at
-(`Resume`), so that a longer prefix puts those changes back, with what
-they warned of, and reads again from that packet; the walk passes over the
-packets already read. Damage ends a tile's reading for every longer prefix
-too, unless SOP marker segments let it take up again at a later tile-part;
-a longer prefix that finds a tile's packet headers elsewhere, PPT segments
-before those read, or other coding parameters for it, reads the tile again
-from its start. `Codestream::extend` reads this way, keeping every layer
-and resolution (`Packets`).
+Resumable reads log previous tag-tree, block and precinct states until a
+packet is complete. If a packet is incomplete, its changes and all later
+changes stay logged. `Resume` stores the log, the packet's starting
+position and the warning state needed for rollback. The current prefix
+still produces the same result as a fresh read. A longer prefix rolls
+back to the first incomplete packet and retries it, skipping completed
+packets.
+
+Damage normally stops that tile for all longer prefixes. SOP markers can
+permit recovery at a later tile-part. Changed header placement, newly
+inserted PPT segments or changed coding parameters instead require a fresh
+read from the tile's start. `Codestream::extend` uses resumable reads while
+retaining every layer and resolution in `Packets`.
 
 ## Tier-1
 
-`tier1/` decodes a code-block's coding passes (Annex D) into magnitudes,
-held at twice their value with the half bit of the last plane decoded, so
-that whichever pass decoding stops at, every coefficient lies at the middle
-of its interval (E.1, r = 1/2) with no pass to fix it up. The coefficients
-are dequantised by one definition, whichever decoder ran.
+`tier1/` decodes coding passes into coefficient magnitudes using Annex D.
+Magnitudes are stored doubled, with the half bit from the last decoded
+plane. Each reconstructed coefficient is at its interval's midpoint,
+using E.1 with r = 1/2, without a later correction pass. Both decoders use
+the same dequantisation definition.
 
-- **The generic decoder** (`tier1/mod.rs`, with the MQ decoder of Annex C
-  and the raw bit reader in `mq.rs`) takes every code-block style (bypass,
-  reset, termination on every pass, vertically causal contexts,
-  predictable termination, segmentation symbols), any size and any
-  depth, decoding a block's 62 most significant bit-planes and dropping
-  the passes of any below them. It is the reference the specialised
-  decoder is tested against.
-- **The specialised decoder** (`tier1/fast.rs`) takes blocks with no style
-  flags but predictable termination and selective arithmetic coding
-  bypass, of at most 64x64 samples and 29 bit-planes, those without bypass
-  in one codeword segment: every block in the Second Life corpus. It keeps one context word per column of a stripe, holding the
-  significance of the column's 3x6 neighbourhood, its signs, and each
-  row's refinement and visit bits, so zero coding is one table lookup with
-  nine of those bits. Padding columns and stripes, and rows outside the
-  block marked visited, mean no pass tests a coordinate. A pass finds a
-  stripe's columns with work for it from their words, 16 at a time, and
-  visits only those, each column's four rows straight code. The MQ decoder
-  holds its registers as locals of each pass, reads up to six bytes ahead
-  (adding a byte that may carry into a 0xFF only where C.3's BYTEIN would
-  reach it), and decides each symbol, and its context's next state,
-  without a branch on it or on renormalisation. The passes are compiled
-  once for each instruction set level and run at the decoder's (below),
-  which gives them the vectors that find columns with work and, at AVX2
-  and above, `lzcnt` and BMI2's shifts. Under bypass it takes the block's
-  codeword segments, the MQ decoder starting again on each arithmetic one,
-  and raw twins of the significance propagation and refinement passes
-  read a bit where those decide one.
+The generic decoder in `tier1/mod.rs` supports every code-block size, depth
+and style, including bypass, reset, per-pass termination, vertically causal
+contexts, predictable termination and segmentation symbols. Its MQ decoder
+and raw reader are in `mq.rs`. It decodes at most the 62 most significant
+bit-planes and is the specialised decoder's test reference.
+
+The specialised decoder in `tier1/fast.rs` supports blocks up to 64x64
+samples and 29 bit-planes. Its only supported flags are predictable
+termination and selective arithmetic coding bypass. Without bypass, the
+block must have one codeword segment. This covers every block in the
+Second Life corpus.
+
+Each stripe column has a context word containing its 3x6 significance
+neighbourhood, signs, and per-row refinement and visit bits. Zero coding
+uses a lookup indexed by nine significance bits. Padding columns and
+stripes, plus visited flags on rows outside the block, remove coordinate
+checks. Passes scan 16 context words at a time and visit active columns,
+with fixed shifts for each of their four rows.
+
+MQ registers remain local to each pass. The decoder reads up to six bytes
+ahead. Bytes that can carry into 0xFF wait until C.3's BYTEIN would consume
+them. Symbol decisions, context updates and renormalisation use branch-free
+arithmetic. Passes compile for each instruction set, using vectors to find
+active columns and, on AVX2 and higher, `lzcnt` and BMI2 shifts.
+
+Under bypass, the MQ decoder restarts at each arithmetic segment. Raw
+significance-propagation and refinement passes use the same column
+selection but read bits directly.
 
 ## Inverse transform
 
-`pipeline.rs` synthesises a tile-component line by line (Annex F, in the
-line-based form of Chrysafis and Ortega).
+`pipeline.rs` implements Annex F as a line-based transform following
+Chrysafis and Ortega.
 
-- A **`Strip`** is a subband, one row of code-blocks at a time: when the
-  transform first needs a line of it, Tier-1 decodes the row of
-  code-blocks that holds it and their coefficients are dequantised into
-  it (E.1).
-- A **`Level`** synthesises one resolution from the level below and three
-  subbands. Horizontally a line is lifted as two halves, its low-pass and
-  high-pass samples, each step updating one half from the other read at
-  two offsets; symmetric extension (F.3.7) fills a margin on either side of
-  each half first, and the halves are interleaved at the end. Vertically
-  the level keeps the eight lines its steps still need in a ring, each with
-  the steps it has had, or, where the level is shorter, its lines rounded
-  up to a power of two; bringing a line to a step brings its neighbours to
-  the step before, and extension is a reflected line index.
-- A **`Chain`** holds a tile-component's strips and levels, rooted at the
-  resolution a decode asks for, and hands out that resolution's lines in
-  order, pulling lines down the levels to the strips. Nothing of the
-  resolutions above the one asked for is decoded or made.
-- A **region** (`DecodeRequest::region`) is a window of that resolution.
-  The chain hands out only the window's lines, and each level synthesises
-  only the columns the level above needs: the window's at the top, then
-  below each level the samples of the positions four either side of its
-  columns, as far as the lifting steps reach. Strips decode only the
-  code-blocks under their columns. Every kernel works sample by sample,
-  so a window's samples are the whole decode's. A window that starts
-  below the resolution's first line asks each level below for its lines
-  from the last down, so its levels keep 32 lines rather than eight
-  (fewer where a level is shorter): a line lifted twice would take
-  neighbours already past the step it needs. Tiles a region misses are
-  not read.
-- **Decoding ahead** (`pipeline/ahead.rs`), where a decode spreads over an
-  `Executor`'s threads: each strip has a feed of two slots for rows of its
-  code-blocks, and one list holds every code-block the decode needs, by
-  where its row starts among its subband's rows needed. Workers claim
-  blocks from the list, decode each with a Tier-1 decoder of their own
-  into its row's slot, and keep what decoding it gave; a row takes a slot
-  once the transform has taken or passed the row the slot held. The
-  transform, where its strip would decode a row, takes it from the slot,
-  decoding itself the blocks no worker has claimed, and reports each
-  block's warnings and errors in order where the strip would have, so the
-  output, warnings and errors are a decode's on one thread. A row asked
-  for again once passed, or whose slot a later row holds, the strip
-  decodes. Workers wait only while the transform runs, so an executor that
-  runs the jobs in turn cannot deadlock. Tiles decoded whole run on the
-  caller's thread.
+A `Strip` holds one row of code-blocks from a subband. Tier-1 decodes the
+row when synthesis first needs one of its lines, then dequantises the
+coefficients into the strip. See E.1.
 
-The 9/7's K is folded into each subband's dequantisation and applied to
-the level below's lines as they enter a level, so every level has unit
-gain; a line of one sample takes 1D_SR's halving (F.3.6) the same way.
-Components of up to 8 bits run the 5/3 in 16-bit integers where they have
-at most 14 bit-planes, and the 9/7 in `f32`, or in 16-bit fixed point with
-13 fraction bits where a request asks for it
-(`DecodeRequest::fixed_point`), with the odd samples held at half their
-value through each direction's steps. Deeper components run in `i32` and
-`f32`. A tile with a component whose precision or bit-planes overflow
-those, a region-of-interest shift counting toward the bit-planes, is
-decoded whole by the whole-plane transform in `transform/mod.rs`, each
-component in `i32` or `f32` where those hold it and in `i64` or `f64` where
-not; that transform is also the line-based one's reference in tests.
-Integer lifting wraps, in both, since hostile code-blocks can give any
-coefficients.
+A `Level` synthesises one resolution from the level below and three
+subbands. Horizontal lifting operates on separate low-pass and high-pass
+halves. Each step reads the other half at two offsets. Symmetric extension
+fills margins before lifting, then the halves are interleaved. Vertical
+lifting keeps required lines and their stages in a ring buffer, using
+reflected row indices for extension. See F.3.7.
+
+The normal ring has eight lines, or fewer for short levels, with capacity
+rounded up to a power of two. Before a line advances a lifting stage, its
+neighbours advance to the previous stage. A `Chain` owns all strips and
+levels for a tile-component and returns lines in order at the requested
+resolution. Higher resolutions are not decoded or constructed.
+
+For `DecodeRequest::region`, the chain returns only the window's lines.
+Each level synthesises the columns needed by the level above, extending
+four positions on either side for lifting. Strips decode only the
+code-blocks under those columns. Sample-by-sample kernels make the result
+identical to a crop of the full decode. A window starting below the first
+line can request lower-level rows in reverse order. Those levels use
+32-line rings instead of eight, reduced for short levels, to avoid lifting
+a line again after its neighbours have advanced too far. Untouched tiles
+are not read.
+
+`pipeline/ahead.rs` decodes blocks before synthesis on executor threads.
+Each strip has two row slots. The shared work list orders rows by their
+relative positions within each subband's requested rows, approximating
+transform order. Workers claim blocks and decode them with private Tier-1
+decoders. A row can reuse a slot after the transform takes or passes its
+previous row.
+
+The transform swaps a ready row into its strip, decodes unclaimed blocks
+itself and waits for claimed blocks. It reports outcomes in block order,
+so samples, warnings and errors match a single-threaded decode. If a row
+has been passed or its slot reused, the strip decodes it itself and workers
+skip its unclaimed blocks. Workers wait only while the transform runs,
+which allows executors to run jobs in sequence without deadlock.
+Whole-tile decoding stays on the caller's thread.
+
+The 9/7 scaling factor K is folded into subband dequantisation and applied
+to lines entering from the level below. Each level has unit gain. The
+one-sample case applies 1D_SR's halving through the same mechanism. See
+F.3.6.
+
+Components up to 8 bits use 16-bit integer 5/3 when they have at most 14
+bit-planes. The 9/7 uses `f32`, or 16-bit fixed point when requested for
+integer output. Fixed point maps the component's range to 13 bits and holds
+odd samples at half their value during each direction's lifting steps.
+Deeper components use `i32` or `f32`.
+
+A component whose precision or bit-planes exceed these paths, including
+ROI shifts, sends the tile to `transform/mod.rs` for whole-plane synthesis.
+Each component uses `i32` or `f32` where sufficient and `i64` or `f64`
+otherwise. The whole-plane transform is also the line-based transform's
+test reference. Both use wrapping integer lifting because hostile blocks
+can produce arbitrary coefficients.
 
 ## Output
 
-`Decoder` pulls a line of each component a tile needs, runs the inverse
-colour transform on the first three components' lines (Annex G), and
-writes each line, level shifted (G.1.2), and for integer output rounded
-and clamped, either straight into the caller's interleaved 8-bit pixels,
-with its stride and row flip, or into the component's plane. Pixel formats
-wider than 8 bits, components of other depths or sizes, and JP2 palettes
-and channel definitions go through planes first and are interleaved after
-(`output.rs`). A request for sRGB, or for upsampling, upsamples those
-planes to the image's size by replication; for sRGB the channels the
-palette and channel definitions make are then converted, from sYCC or
-through a restricted ICC profile, which `colour/icc.rs` reads, to sRGB
-in `f64` (`colour.rs`).
+`Decoder` pulls a line from each needed component and applies the inverse
+colour transform to the first three. It then applies DC level shift and,
+for integer output, rounding and clamping. See Annex G and G.1.2.
+
+Lines can go directly into interleaved 8-bit pixels with the caller's
+stride and row order. Wider pixel formats, other component depths or sizes,
+and JP2 palettes or channel definitions use component planes first, then
+interleave through `output.rs`.
+
+Upsampling replicates samples to the image's dimensions. For sRGB output,
+palette lookup and channel definitions first form the channels. `colour.rs`
+then converts sYCC or a restricted ICC profile to sRGB using `f64`.
+`colour/icc.rs` parses the profiles.
 
 ## Kernels and instruction sets
 
@@ -229,52 +222,53 @@ a decode is the same on every machine. The crate forbids `unsafe` code.
 
 ## Memory
 
-A `Decoder` keeps the tile layout, Tier-2's scratch, Tier-1's buffers,
-every chain's strips, rings and half-lines, and the line buffers for reuse.
-Before a changed decode, it counts retained storage beside the new
-decode's memory estimate and releases the retained buffers if their
-combined budget would exceed the current limits. Consecutive successful
-decodes using the same parsed `Codestream`, the data it was parsed from
-and the same request reuse those buffers. Writing those decodes into a
-caller's buffer allocates nothing where the lines go straight into 8-bit
-pixels, no tile is decoded whole and nothing is warned of. The
-`allocations` test holds that with a counting allocator, and holds each
-decode's peak memory to its `max_decoded_bytes` and `max_layout_bytes`
-together. Tile layouts check their retained capacities before growing,
-trimming unused storage when needed to fit `max_layout_bytes`. Packet
-contributions do the same as they grow, counted with the packet walk as
-laying the tile out counts it, so that a layout kept at its least limit
-fits again for the same request. A layout that still exceeds its
-limit fails without restarting the decode. A decode counts against the
-first limit, before allocating anything,
-its output and working planes and the list of them; its chains as the
-decoder keeps them, one per component and sample type, each strip (a row
-of its subband's code-blocks) and each level (its ring and half-lines) at
-the most any tile needs of it, at that tile's own size and levels, with
-the paths taken from the headers alone, as the tile resolves them, the
-colour transform's three components at the widest of their paths; the
-Tier-1 decoder's buffers, each at the most any code-block the coding
-styles allow needs of it, since the generic and specialised decoders
-each keep their own; and what the decoder
-keeps for every component of a tile, whichever it decodes. Each buffer a
-decoder keeps between blocks or tiles grows to what the largest of them
-needs and no more, letting the smaller go before it takes the larger. It
-reserves them with `try_reserve`, so that memory the system refuses is
-`Error::OutOfMemory`, all but a Tier-1 decoder's buffers for one
-code-block, grown as a block needs past the room it was given: at most
-4096 samples and the block's own codewords, whose refusal aborts. A
-tile's layout counts the list of contributions its packets add as the
-list grows. Spread over threads, a decode counts
-each strip's slots as more of its strips, the list of code-blocks and the
-outcomes it keeps, and a Tier-1 decoder per thread, and as it lays each
-tile out each thread's copy of the codewords of the tile's largest
-code-block, which on one thread grows only with the input; it sizes
-every slot and every thread's Tier-1 decoder for the largest of the
-tile's rows and code-blocks as it lays them out, and gives each strip the
-same feed at every reduction, so the repeated decodes described above
-allocate nothing on a pool whichever thread decodes which block.
-Parsing a codestream makes a few
-allocations for its headers' tables.
+A `Decoder` retains tile layout, Tier-2 scratch, Tier-1 buffers, transform
+strips and rings, half-lines and output lines. Before a changed request,
+it adds retained storage to the new memory estimate and releases retained
+buffers if the total exceeds the limits.
+
+Repeated successful decodes reuse buffers when the parsed `Codestream`,
+input data and request are unchanged. Writing into a caller's buffer then
+allocates nothing if lines go directly into 8-bit pixels, no tile is
+decoded whole and there are no warnings. `allocations` checks this with a
+counting allocator. It also checks peak memory against the sample and
+layout limits, with the measured worker-thread running cost allowed for
+parallel decodes.
+
+Tile layouts count retained capacity before growing and trim unused
+storage when needed for `max_layout_bytes`. Contributions count as their
+lists grow, alongside packet-walk storage. A layout that fits at its
+minimum limit can therefore fit the same request again. If it still
+exceeds the limit, decoding fails without restarting the layout.
+
+Before allocating samples, `max_decoded_bytes` accounts for:
+
+- Output pixels or planes, including caller-supplied buffers, working
+  planes and plane lists.
+- One transform chain per component and sample type. Each strip holds a
+  row of code-blocks; each level holds its ring and half-lines. Capacities
+  follow the largest tile that needs that component and sample type, using
+  each tile's own dimensions and levels. Header-only path selection matches
+  actual decoding, with colour-transform components using the widest of
+  their three paths.
+- Each Tier-1 buffer at the largest size any permitted code-block needs.
+  Generic and specialised decoders retain separate buffers.
+- State retained for every component of a tile, including components not
+  selected for output.
+
+Retained buffers grow only to the largest requirement encountered. Before
+growing, they release the smaller allocation. Fallible reservations return
+`Error::OutOfMemory`. The exception is Tier-1 storage grown beyond its
+reservation while decoding one block, at most 4096 samples and that block's
+codewords. Failure of those allocations aborts.
+
+Parallel decoding also counts row slots, job and outcome lists, and one
+Tier-1 decoder per thread. Tile layout charges each thread's copy of the
+largest block's codewords; on one thread, those copies grow with input.
+Slots and worker buffers are sized for the tile's largest rows and blocks.
+A strip uses the same feed at every reduction, preserving allocation-free
+repeated decodes on a persistent pool regardless of which worker claims
+each block. Parsing separately allocates header tables.
 
 ## Encoding
 
@@ -297,78 +291,79 @@ to an eighth of the raw image (and one more with no limit when lossless).
 | Markers | `write.rs` | the main and tile-part headers, every optional marker segment, tile-parts split where the plan says |
 | JP2 | `jp2.rs` | the signature, file type and header boxes around the codestream, from the JP2 reader's types |
 
-- **Preparing** resizes colour in linear light, through tables of the sRGB
-  curve that give exactly what its formula gives, renormalises normal
-  maps' vectors, and averages data as it is. The fill under fully
-  transparent pixels pushes colour down a pyramid, interpolated bilinearly
-  between the coarser pixels for a lossy encode and taken from the parent
-  for a lossless one.
-- **The wavelet** transforms each component's plane in place, each level
-  the columns and then the rows of the last low-pass band, lifting each
-  line as two halves as the decoder does. The 9/7 runs in `f32`: the
-  coarsest bands' steps are a few hundredths of a code value, finer than
-  16-bit fixed point holds them, and what a texture shows at a distance is
-  made of them. Its factors K and 1/K are folded into each band's
-  quantisation. A lossless normal map takes the reversible colour
-  transform or none, whichever an estimate of both transforms' bits says
-  is smaller; where the estimates lie within 5%, and for images of 64x64
-  samples or fewer, both are coded and the smaller kept. Where the
-  transform leaves coefficients past the bit-planes a codestream
-  describes, the image is coded without it.
-- **Quantisation** divides by one step per band, the base step over the
-  square root of the band's energy gain, fine enough that every layer's
-  rate is decided by truncation; it keeps six fraction bits for the
-  distortion model, and ORs the magnitudes to count the block's
-  bit-planes.
-- **Tier-1** is the decoder's specialised block decoder run forwards: the
-  same context words and tables. The MQ encoder keeps its registers at the
-  end of every pass; once the codeword is flushed, each pass gets the least
-  number of bytes that, with the 1 bits a decoder reads past them, decode
-  it correctly. Under selective arithmetic coding bypass, which
-  `unstable-measure` turns on for measuring and the upload profile leaves
-  off, the passes are codeword segments instead (D.6): the first ten one
-  MQ codeword, then each plane's significance propagation and refinement
-  passes raw bits and its cleanup an MQ codeword of its own, each segment
-  terminated and cut to the bytes its last pass needs, so that a packet
-  gives a length for each segment a contribution reaches into. Each pass
-  also gives the squared error it removes, exactly for the midpoint
-  reconstruction decoders use: linear in each coefficient's fraction below
-  the coded plane, so a pass sums fractions and counts decisions. A block's hull keeps the points whose slopes fall
-  strictly, as 16-bit logs; a lossless block's last pass is always a point,
-  extended over the passes after it that add no bytes.
-- **Passes no layer can take** are not coded. The coarse resolutions of
-  every component are coded first; a histogram of hull bytes by slope then
-  bounds the last layer's threshold from below, and a block stops after a
-  bit-plane whose slope falls an octave below the bound. A plane that
-  removes no error stops nothing, since refinement can add error that the
-  planes below take away again, and the quality cap stops nothing either: a
-  plane's slope over its passes is no guide to the slopes of the passes at
-  the cap.
-- **Allocation** searches each layer's threshold on the hulls' slopes,
-  thresholds never rising from layer to layer, so that the codestream up
-  to the end of the layer's packets lands on its size with every header
-  counted: the main and tile-part headers, the packet length segments as
-  the writer splits them, and every packet header, the tag trees and
-  length codes run as they will be written, empty packets included. A fill
-  then adds blocks' next points, steepest first, where the layer still
-  fits. The quality cap ends each block's hull where its passes take the
-  image's own error, as estimated from their slopes, to the cap, whatever
-  the weighting.
-- **Weights** take a unit squared error in a band's quantised coefficient
-  to the image: the step squared, the band's synthesis energy gain, the
-  inverse colour transform's column energy and the visual weight
-  (`Weighting`): for lossy colour, by default T.800's recommended
-  frequency weighting tables (J.11.4, Tables J.24 and J.25) at their
-  nearest viewing distance, any distance on request, applied to the
-  distortion rather than the steps (J.11.2); or a measured chroma-only
-  profile, or none. They are taken to an 8-bit range's code values
-  whatever a component's precision, so components of several depths
-  share one allocation.
-- **The layout** is the decoder's: tiles laid out with its `Tile`, packets
-  ordered by its progression walk, so that the two agree on every
-  precinct, code-block and packet by construction. Out-of-band bytes
-  (PLM, PLT, PPM, PPT and the packet headers they hold) are guessed,
-  allocated, measured and allocated again until the layers fit.
+Preparation resizes colour in linear light using sRGB lookup tables that
+match the formula exactly. It renormalises normal vectors and averages
+packed data without colour conversion. Transparent fill propagates colour
+through a pyramid, interpolating bilinearly for lossy output and using the
+parent colour for lossless output.
+
+The forward wavelet transforms each component in place, columns then rows
+of the current LL band, with low-pass and high-pass halves as in decoding.
+The 9/7 uses `f32` for components up to 16 bits and `f64` above that.
+Coarse-band steps can be only a few hundredths of a code value, too fine
+for 16-bit fixed point. K and 1/K are folded into band quantisation.
+
+Lossless normal maps use the reversible colour transform when estimated
+bits favour it. If estimates differ by no more than 5%, or the image has
+at most 64x64 samples, both versions are encoded and the smaller is kept.
+If transformed coefficients exceed the codestream's bit-plane range, the
+encoder disables that colour transform.
+
+Quantisation divides by the base step over the square root of each band's
+energy gain. The step is fine enough for layer truncation to determine the
+rate. Six fraction bits support distortion estimates; ORing magnitudes
+gives the block's bit-plane count.
+
+Tier-1 shares context words and tables with the specialised decoder. MQ
+register snapshots after each pass determine the shortest byte prefix
+that decodes all passes through that point, including the decoder's
+synthetic 1 bits beyond the prefix.
+
+Selective arithmetic coding bypass is available for measurement through
+`unstable-measure` and is off in the upload preset. In D.6's default
+termination pattern, the first ten passes share an MQ segment. Later
+significance-propagation and refinement pairs share raw segments, and each
+cleanup pass has an MQ segment. Each segment is terminated, and each
+packet contribution supplies the lengths for the segments it reaches.
+TERMALL instead terminates every pass. Predictable termination retains
+its complete termination bytes.
+
+Passes record the exact squared-error reduction for midpoint reconstruction.
+After the square terms cancel, this is linear in the coefficient's fraction
+below the coded plane. The calculation sums fractions and counts decisions.
+A block's distortion-rate hull retains strictly decreasing slopes as
+16-bit logarithms. A lossless block always has a final point, extended to
+include later passes that add no bytes.
+
+Pass skipping starts with coarse resolutions. A histogram of their hull
+bytes by slope provides a lower bound on the last layer's threshold.
+A block stops after a bit-plane whose slope falls an octave below that
+bound. A plane with no error reduction cannot trigger stopping, since
+refinement can add error that lower planes remove. The quality cap does
+not trigger pass skipping either. A whole plane's slope cannot establish
+the slopes of individual passes near the cap.
+
+For byte targets, allocation searches layer thresholds that never increase
+between layers. It sizes the main and tile-part headers, length-marker
+segments and packet headers exactly, including empty packets, by running
+the tag trees and length codes as written. A bounded fill then tries each
+block's next hull point, steepest first, retaining points that fit.
+The quality cap ends hulls at the slope corresponding to the image's
+unweighted error target, scaled for comparison with weighted slopes.
+
+Error weights combine the quantisation step squared, wavelet synthesis
+energy, inverse colour-transform column energy and visual weight.
+The Second Life preset uses T.800's recommended frequency weights at the
+nearest viewing distance. Other distances, a measured chroma weighting,
+or no visual weighting can be selected. See J.11.4 and Tables J.24 and
+J.25. Visual weights apply to distortion rather than quantisation steps,
+as J.11.2 describes. All weights use an 8-bit code-value scale so different
+component precisions share one allocation.
+
+The encoder reuses the decoder's `Tile` geometry and progression walk.
+PLM, PLT, PPM, PPT and packed-header overhead are initially estimated,
+then measured after allocation. Allocation repeats until layers fit the
+measured overhead.
 
 ## Tests
 

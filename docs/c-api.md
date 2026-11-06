@@ -1,11 +1,11 @@
 # The C API
 
-`pnj2k-capi` gives C and C++ programs the decoder (probing, parsing,
-decoding into a buffer of the caller's or into planes, warnings, reach and
-cancellation) and the encoder, from Part 1's defaults or Second Life's
-upload profile, to codestreams and JP2 files.
-`crates/pnj2k-capi/include/pnj2k.h` holds every declaration and documents
-each; this page says how they fit together.
+`pnj2k-capi` exposes the decoder and encoder to C and C++ programs.
+It supports probing, parsing, decoding to a caller's buffer or component
+planes, warnings, reach and cancellation. The encoder writes codestreams
+and JP2 files with Part 1 defaults or the Second Life upload preset.
+`crates/pnj2k-capi/include/pnj2k.h` documents every declaration.
+This page explains how to use them together.
 
 ## Building and linking
 
@@ -72,23 +72,21 @@ and the library's tests and the C test program check them.
   params.struct_size = sizeof params;
   ```
 
-  A struct from a newer header is larger, with fields this library does not
-  know at its end or in what this library calls `reserved`. The library
-  reads and writes only the fields the program's struct has. It takes a
-  newer struct only where the fields it does not know are zero, which is
-  what they default to, and refuses one that sets them with
-  `PNJ2K_INVALID_ARGUMENT`; it zeroes them in a struct it fills. A struct
-  from an older header is smaller, and the fields it lacks take their
-  defaults. A `struct_size` smaller than the struct's size in the first ABI
-  that had it, past 4096, or not a multiple of 8, which every `sizeof` is,
-  is refused with `PNJ2K_INVALID_ARGUMENT`: the last would end the struct
-  inside a field.
+  The library reads and writes only fields present within `struct_size`.
+  Missing fields in older structs take their defaults. In newer input
+  structs, unknown fields at the end or in `reserved` must be zero.
+  Nonzero unknown fields give `PNJ2K_INVALID_ARGUMENT`. The library zeroes
+  unknown fields in output structs.
+
+  `struct_size` must be at least the struct's size in the first ABI that
+  defined it, no greater than 4096, and a multiple of 8. Invalid sizes give
+  `PNJ2K_INVALID_ARGUMENT`. The alignment requirement prevents a struct
+  from ending partway through a field.
 - **`reserved` fields are zero.** A call refuses a struct it reads whose
   `reserved` field is not, and writes zero in every struct it fills.
-- **Fields that hold an enumeration's value are `uint32_t`**, and so are
-  statuses: assign the enumerators (`params.format = PNJ2K_FORMAT_RGBA8;`).
-  No program then holds a value outside an enumeration's range, whatever a
-  later library returns.
+- Enumeration fields and statuses use `uint32_t`. Assign named constants,
+  such as `params.format = PNJ2K_FORMAT_RGBA8;`. Using an integer type
+  allows future numeric values without creating an invalid enum value.
 - **Functions that can fail return a `pnj2k_status`**, a `uint32_t`;
   `PNJ2K_OK` is 0, and the statuses are `#define`d constants. A call that
   takes a decoder keeps a message describing its failure, which
@@ -105,14 +103,13 @@ and the library's tests and the C test program check them.
   nothing is read or written outside a buffer whatever the numbers. Functions
   that free ignore NULL. A pointer that is not NULL must be valid: the
   library cannot tell.
-- **No panic crosses the boundary.** A panic inside the library, which is a
-  bug, returns `PNJ2K_INTERNAL` and resets the decoder or encoder it
-  happened in, which can be used again. Memory handed to the program comes
-  from an allocator that may return NULL, which gives `PNJ2K_OUT_OF_MEMORY`;
-  the library's working memory comes from the system allocator, and the
-  library aborts where that fails, as Rust does, but for a decode's samples
-  and working planes, which it reserves first and gives
-  `PNJ2K_OUT_OF_MEMORY` for where the system refuses them.
+- No panic crosses the C API boundary. An internal panic is a bug and
+  returns `PNJ2K_INTERNAL`. It resets the affected decoder or encoder,
+  which can then be reused. A caller-supplied allocator may return NULL,
+  producing `PNJ2K_OUT_OF_MEMORY`. Working memory uses the system allocator.
+  Failure there normally aborts, as Rust does. Decode sample and working
+  plane allocations use fallible reservations instead, returning
+  `PNJ2K_OUT_OF_MEMORY` if refused.
 - **Data is borrowed, never kept.** Each call is handed the bytes it reads;
   nothing holds on to them after it returns.
 
@@ -127,8 +124,9 @@ and the library's tests and the C test program check them.
 | `pnj2k_planes` | An opaque handle: read from any number of threads, freed once, on any thread, which then runs `deallocate`. |
 | `pnj2k_image`, `pnj2k_buffer` | Plain memory: the program's to share. Freed on any thread, which then runs `deallocate`. |
 
-Every object may be freed on any thread, and outlives the decoder or
-encoder that made it.
+Objects may be freed on any thread. Returned objects can outlive the
+decoder or encoder that created them, provided their allocator remains
+valid as described below.
 
 ## Decoding into a buffer
 
@@ -173,12 +171,12 @@ static int decode_rgba(pnj2k_decoder *dec, const uint8_t *data, size_t len,
 }
 ```
 
-The decode sets the image's `width`, `height`, `format` and `stride`.
-Rows are `stride` bytes apart: 0 on input for rows packed together, or any
-larger value. A buffer smaller than the image, or a stride shorter than a
-row, gives `PNJ2K_BUFFER_TOO_SMALL`; a stride whose rows would run past any
-buffer gives `PNJ2K_INVALID_ARGUMENT`; nothing is written past `size`. On
-failure the struct is unchanged, though the pixels may be partly written.
+The decode sets `width`, `height`, `format` and `stride`. Set the input
+`stride` to 0 for packed rows, or to at least the row's byte length.
+An undersized buffer or a stride shorter than a row gives
+`PNJ2K_BUFFER_TOO_SMALL`. A nonzero stride whose rows exceed the valid address
+range gives `PNJ2K_INVALID_ARGUMENT`. The decoder writes nothing beyond `size`.
+On failure, the struct is unchanged, but pixel data may be partly written.
 
 With `pixels` NULL the decoder allocates the pixels instead, from its
 allocator, and sets `pixels`, `size` (the bytes the image takes),
@@ -217,18 +215,20 @@ decoded as well, but not output. A JP2 file decoded with no components named
 gives its channels: palette indices looked up, channels in the order its
 channel definitions give.
 
-`PNJ2K_SRGB` converts those channels to sRGB, and grey to sRGB's
-greyscale, as the file's first colour specification says: from sYCC, and
-from restricted ICC profiles (monochrome and three-component matrix-based
-input and display profiles), opacity left as it is, each sample rounded
-once to the format's depth. sRGB, greyscale and raw codestreams are left
-as they are. It upsamples as `PNJ2K_UPSAMPLE` does, which on its own
-brings subsampled components to the image's size, each pixel taking the
-sample at or before it, so that they decode to one image. A colour space
-outside those is `PNJ2K_UNSUPPORTED`, a profile that cannot be read
-`PNJ2K_INVALID_DATA`, and `PNJ2K_SRGB` with components named, or given to
-`pnj2k_decode_planes`, `PNJ2K_INVALID_REQUEST`; this is the conversion
-ITU-T T.803 Annex G tests a JP2 reader on.
+`PNJ2K_SRGB` converts sYCC and restricted ICC colour to sRGB, and grey to
+sRGB greyscale, using the first colour specification. Supported ICC profiles
+are monochrome and three-component matrix-based input or display profiles.
+Opacity is unchanged. Samples are rounded once to the output format's depth.
+sRGB, greyscale and raw codestreams need no colour conversion.
+
+This option implies `PNJ2K_UPSAMPLE`, which brings subsampled components
+to the image size. Each pixel uses the sample at or before it on the
+reference grid. `PNJ2K_UPSAMPLE` alone does no colour conversion.
+
+Unsupported colour spaces give `PNJ2K_UNSUPPORTED`. Unreadable profiles
+give `PNJ2K_INVALID_DATA`. `PNJ2K_SRGB` with an explicit component selection,
+or with `pnj2k_decode_planes`, gives `PNJ2K_INVALID_REQUEST`.
+ITU-T T.803 Annex G defines the JP2 reader conversion tests.
 
 The decode flags are bits 0 to 4; any other bit, an encode flag's included,
 gives `PNJ2K_INVALID_ARGUMENT`.
@@ -293,14 +293,13 @@ pnj2k_codestream_free(cs);
 - `pnj2k_codestream_image_info` fills an image's width, height, format,
   stride and the `size` a decode of the same parameters needs, without
   decoding.
-- `pnj2k_codestream_extend` takes a longer prefix of the same file: it
-  parses every header again and reads every tile's packets on from where it
-  stopped, and decodes given exactly that data use them. The data must be
-  the data parsed before, or a longer prefix of it; data found to be
-  otherwise gives `PNJ2K_DATA_MISMATCH`, so a program that reuses a buffer
-  for another file parses that file afresh. On failure, or a panic, the
-  codestream keeps the headers it had, and its decodes read its packets
-  again.
+- `pnj2k_codestream_extend` accepts a longer prefix of the same file,
+  parses its headers again, and resumes at each tile's first incomplete
+  packet. Changes to parameters, tile-parts or packed-header placement
+  make it reread the tile. Decodes given exactly that data use the retained
+  packets. Changed or shorter input gives `PNJ2K_DATA_MISMATCH`, so parse
+  a new file afresh when reusing an input buffer. On failure or panic,
+  existing headers remain, and later decodes read packets again.
 - `pnj2k_codestream_component` and `pnj2k_codestream_comment` describe the
   components and the comment marker segments, numbered in the order they
   appear, the main header's before the tile-parts'. A comment's bytes last
@@ -328,12 +327,12 @@ is the same.
 
 ## Planes
 
-`pnj2k_decode_planes` and `pnj2k_codestream_decode_planes` decode each
-component into a plane of its own, at its own size, precision and
-signedness: exact output for any Part 1 image, including those whose
-components differ in size or are deeper than 16 bits; with
-`PNJ2K_UPSAMPLE`, each at the image's size. `*out` is NULL after every
-failure.
+`pnj2k_decode_planes` and `pnj2k_codestream_decode_planes` return each
+requested component's decoded samples at its own size, precision and
+signedness, including components deeper than 16 bits. These samples are
+exact unless `PNJ2K_FIXED_POINT` requests the approximate transform.
+With `PNJ2K_UPSAMPLE`, every plane has the image size.
+`*out` is NULL after every failure.
 
 ```c
 pnj2k_planes *planes = NULL;
@@ -478,14 +477,16 @@ if (pnj2k_encode(enc, &src, &params, &out) == PNJ2K_OK) {
 pnj2k_encoder_free(enc);
 ```
 
-`preset` set to `PNJ2K_PRESET_SECOND_LIFE` takes Second Life's upload
-profile instead, which Second Life and OpenSim viewers stream: one tile,
-LRCP, 64x64 code-blocks, 5 levels at every size, quality layers of 600 and
-2000 bytes and then four times larger up to an eighth of the raw image,
-the library's error weighting and quality cap, and an RGBA image whose
-alpha is 255 everywhere coded as three components (the layers' sizes stay
-those of the image handed in). A program built for ABI 2, whose zeroed
-struct was that profile, sets it:
+Set `preset` to `PNJ2K_PRESET_SECOND_LIFE` for the upload profile used by
+Second Life and OpenSim viewers. It uses one tile, LRCP, 64x64 code-blocks
+and 5 decomposition levels at every image size. Quality-layer targets are
+600 and 2000 bytes, then four times larger up to an eighth of the raw image.
+The preset enables error weighting and the quality cap.
+
+For an RGBA image with alpha 255 everywhere, the preset writes three
+components. Layer targets still use the original four-channel image size.
+Programs built for ABI 2 must select this preset explicitly to retain
+the behaviour of their previously zeroed parameter structs:
 
 ```c
 params.preset = PNJ2K_PRESET_SECOND_LIFE;
@@ -501,11 +502,11 @@ the preset's:
 |---|---|
 | `comment` | a comment marker segment's text, NUL-terminated UTF-8, written in ISO/IEC 8859-15 (Latin-9) as its registration says; NULL for none |
 | `flags` | `PNJ2K_ENCODE_REVERSIBLE` (lossless: the 5/3 wavelet, the reversible colour transform, every pass), `PNJ2K_ENCODE_FLIP_ROWS`, `PNJ2K_ENCODE_PACKET_LENGTHS` (PLT, added to the codestream's markers), `PNJ2K_ENCODE_FILL_TRANSPARENT` (fill the colour under alpha 0 from its neighbours), `PNJ2K_ENCODE_NO_QUALITY_CAP` |
-| `content` | `PNJ2K_CONTENT_COLOUR`; `PNJ2K_CONTENT_DATA` for packed maps (no colour transform, equal weights); `PNJ2K_CONTENT_NORMAL` for normal maps (renormalised when resized; lossless with whichever colour transform gives less) |
+| `content` | `PNJ2K_CONTENT_COLOUR`; `PNJ2K_CONTENT_DATA` for packed maps (no colour transform, equal weights); `PNJ2K_CONTENT_NORMAL` for normal maps (renormalised when resized; lossless with a colour transform selected by estimated encoded size) |
 | `weighting` | `PNJ2K_WEIGHTING_DEFAULT` (the preset's), `_OFF`, `_CHROMA`, or `_DISTANCE` with `pixels_per_degree` above 0 |
 | `resize_width`, `resize_height` | resize first: colour in linear light, normals renormalised |
 | `rate` | Second Life's layer schedule, its last lossy layer this fraction of the raw image, above 0 and at most 1, and at least 600 bytes; 0 for the preset's layers |
-| `quality_cap` | the mean squared error per sample past which no passes are added, above 0; 0 for the preset's (none for Part 1's) |
+| `quality_cap` | estimated mean squared error per sample at which to stop adding passes, in 8-bit code values, above 0; 0 uses the preset's cap, which is absent for Part 1 |
 | `preset` | `PNJ2K_PRESET_PART1` or `PNJ2K_PRESET_SECOND_LIFE` |
 | `codestream` | a `pnj2k_codestream_params`, or NULL for the preset's |
 | `jp2` | a `pnj2k_jp2_params` to write a JP2 file, or NULL for a raw codestream |
@@ -549,14 +550,14 @@ restriction) is `PNJ2K_INVALID_REQUEST`, its message naming it.
 
 ### JP2 files
 
-`pnj2k_jp2_params` describes the header of the JP2 file to write. Zeroed,
-it takes sRGB for three colour channels or more and greyscale for fewer,
-and writes nothing more; `enumerated` (16, 17 or 18) or `icc` and
-`icc_len` (a restricted ICC profile) set the colour specification;
-`palette_columns`, `palette_values` and `mapping` a palette and its
-component mapping; `channels` the channel definitions; the resolutions and
-`PNJ2K_JP2_COLOURSPACE_UNKNOWN` the rest. Layer byte targets count the
-codestream; the boxes come on top.
+`pnj2k_jp2_params` describes the JP2 header. A zeroed struct selects sRGB
+for three or more colour channels and greyscale for fewer, with no optional
+metadata. Set `enumerated` to 16, 17 or 18, or supply a restricted ICC
+profile through `icc` and `icc_len`, to choose the colour specification.
+`palette_columns`, `palette_values` and `mapping` define a palette and its
+component mapping. `channels` defines channel roles and associations.
+Resolution fields and `PNJ2K_JP2_COLOURSPACE_UNKNOWN` control the remaining
+metadata. Layer byte targets cover the codestream. JP2 boxes add to it.
 
 ### Deeper samples and planar images
 
@@ -571,10 +572,10 @@ channel of other images is kept.
 
 ### Checks
 
-The encode checks `out` before anything else. `out` must not hold the bytes
-of an earlier encode: until `pnj2k_buffer_free` frees them, an encode into
-it gives `PNJ2K_INVALID_ARGUMENT`, rather than lose them. On failure `out`
-is unchanged.
+The encoder checks `out` first. If both `out.data` and `out.release` are
+set, the buffer still holds library-owned bytes and encoding returns
+`PNJ2K_INVALID_ARGUMENT`. Call `pnj2k_buffer_free` before reusing that
+buffer. On failure, `out` is unchanged.
 
 A source is checked as an output buffer is: its `stride`, 0 for packed
 rows, must hold a row, and `size` its rows, or the encode gives

@@ -222,9 +222,9 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
 /// the buffer, which `pnj2k_buffer_free` releases. Sets `data`, `len`,
 /// `capacity`, `release` and `release_user`. `enc` stores any error message.
 ///
-/// `out` is checked first. If it still holds an earlier encode's bytes
-/// (`data` and `release` both set), the call returns
-/// `PNJ2K_INVALID_ARGUMENT`; free them with `pnj2k_buffer_free` first.
+/// `out` is checked first. If both `data` and `release` are set, it still
+/// holds library-owned bytes and the call returns `PNJ2K_INVALID_ARGUMENT`.
+/// Free the buffer with `pnj2k_buffer_free` before encoding again.
 /// Failure leaves `out` unchanged.
 ///
 /// # Safety
@@ -334,8 +334,8 @@ fn deep_channels(src: &pnj2k_source, pixels: &[u8]) -> Result<Vec<Vec<u16>>, Fai
 /// precision and subsampling.
 ///
 /// Planar input cannot be resized or filled under alpha. Those requests
-/// return `PNJ2K_INVALID_REQUEST`. Opaque alpha channels are kept, whatever
-/// the params ask.
+/// return `PNJ2K_INVALID_REQUEST`. Planar input always keeps opaque alpha
+/// channels, including with the Second Life preset.
 ///
 /// # Safety
 ///

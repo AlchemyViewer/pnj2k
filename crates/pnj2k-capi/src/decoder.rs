@@ -975,9 +975,10 @@ pub(crate) unsafe fn decode_planes(
 }
 
 /// Parses `data` and decodes it into one plane per component, preserving
-/// each component's size (the image's under `PNJ2K_UPSAMPLE`), precision
-/// and signedness without scaling to a pixel format. The output is exact
-/// for any Part 1 image unless the request sets `PNJ2K_FIXED_POINT`.
+/// each component's precision and signedness without scaling to a pixel
+/// format. Planes use the component's size, or the image's size with
+/// `PNJ2K_UPSAMPLE`. Decoded samples are exact unless `PNJ2K_FIXED_POINT`
+/// requests the approximate transform.
 /// `*out` is set to the planes, or to NULL on every failure; free them with
 /// `pnj2k_planes_free`.
 ///

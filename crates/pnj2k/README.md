@@ -1,11 +1,11 @@
 # pnj2k
 
-A JPEG 2000 codec in Rust: a decoder and an encoder for Part 1 (ISO/IEC
-15444-1, [ITU-T T.800]) codestreams and JP2 files, with Second Life's
-texture upload profile a preset of the encoder.
+A Rust decoder and encoder for JPEG 2000 Part 1 codestreams and JP2
+files, defined by ISO/IEC 15444-1 and [ITU-T T.800]. The encoder
+includes a preset for Second Life's texture upload profile.
 
-**Status:** 0.1.0 is a beta. The API may still change in 0.2. Known limits
-are listed [below](#known-limits).
+Version 0.1.0 is a beta. The API may change in 0.2. See the
+[known limits](#known-limits).
 
 ## Installing
 
@@ -17,19 +17,18 @@ its repository:
 pnj2k = { path = "path/to/pnj2k/crates/pnj2k" }
 ```
 
-It needs Rust 1.89 or later. Its one cargo feature for ordinary use,
-`parallel`, implements `Executor` for rayon's thread pools;
-`unstable-measure` exposes the encoder's measurement hooks for the
-repository's own tools, outside semantic versioning.
+Rust 1.89 or later is required. The `parallel` feature implements
+`Executor` for rayon thread pools. `unstable-measure` exposes measurement
+hooks used by this repository's tools and is outside semantic versioning.
 
 ## Decoding
 
-`probe` reads a codestream's size and structure from its main header
-without allocating. `Codestream::parse` reads every header and records
-where the packet data lies. A `Decoder` then decodes the parsed
-codestream, as often as wanted, at any reduced resolution, whole or a
-rectangle of it (`DecodeRequest::region`), into interleaved pixels or into
-one plane per component:
+`probe` reads image dimensions and coding information from the main
+header without allocating. `Codestream::parse` reads headers and
+records packet-data offsets. A `Decoder` can reuse that parsed codestream
+for repeated decodes, at full or reduced resolution, for the whole image
+or a rectangle selected by `DecodeRequest::region`. Output can be
+interleaved pixels or one plane per component:
 
 ```rust
 fn main() -> Result<(), pnj2k::Error> {
@@ -54,30 +53,31 @@ fn main() -> Result<(), pnj2k::Error> {
 }
 ```
 
-`Decoder::decode_into` writes into the caller's buffer instead, with a
-stride, and with its rows flipped where the request asks, as images stored
-bottom-up want. `Codestream::decoded_shape` gives the buffer's format and
-size from the headers. `Decoder::decode_planes` gives every requested
-component exactly, each at its own size, precision and signedness, which
-interleaved pixels cannot hold for subsampled, signed or deep components.
+`Decoder::decode_into` writes into a caller-supplied buffer with a
+chosen stride. The request can flip rows for bottom-up storage.
+`Codestream::decoded_shape` reports the required format and dimensions
+from the headers.
 
-A decoder reuses working memory between decodes, releasing retained
-buffers when keeping them would exceed a subsequent decode's limits.
-Consecutive successful decodes using the same parsed `Codestream`, the
-data it was parsed from and the same request reuse those buffers. Writing
-those decodes into a caller's buffer allocates nothing where the lines go
-straight into its pixels, no tile is decoded whole and nothing is warned
-of.
+`Decoder::decode_planes` returns each requested component's decoded
+samples exactly, at its own size, precision and signedness. This supports
+subsampled, signed and deep components that pixel formats cannot represent.
+`DecodeRequest::fixed_point` uses an approximate transform for integer output.
+
+A decoder reuses working buffers and releases them if retaining them would
+exceed the next decode's limits. Repeated successful decodes reuse buffers
+when the parsed `Codestream`, input data and request are unchanged.
+Writing into a caller's buffer then allocates nothing if lines go directly
+into pixels, no tile requires whole-tile decoding, and there are no warnings.
 
 ## Prefixes and reach
 
-A file cut short decodes, in lenient mode, to the best image its whole
-packets give, once its main header is whole. The result's `Reach` says
-how many quality layers the data held for each number of discarded
-resolution levels, so that a caller fetching byte ranges knows what its
-bytes decode to. `Codestream::extend` takes a longer prefix of the same
-data and reads only the packets the new bytes hold, and
-`Codestream::reach` says what a prefix holds without decoding it:
+In lenient mode, a truncated file decodes once its main header is complete.
+The decoder uses the complete contributions available in the prefix.
+The result's `Reach` reports complete quality layers for each reduction level.
+`Codestream::extend` accepts a longer prefix and resumes packet reading.
+It rereads a tile if its parameters, tile-parts or packed-header placement
+change. `Codestream::reach` reports available layers without decoding
+samples:
 
 ```rust
 fn main() -> Result<(), pnj2k::Error> {
@@ -135,11 +135,11 @@ fn main() -> Result<(), pnj2k::Error> {
 Where the system refuses memory for a decode's samples or working planes,
 the decode fails with `Error::OutOfMemory` rather than aborting.
 
-A decode's time follows the coding passes its packet headers claim, which
-T.800 requires decoded however few bytes lie behind them, so a small file
-can take as long as a real image of its size. A caller that must bound it
-lowers `max_area` or `max_decoded_bytes`, or raises the flag it gives
-`DecodeRequest::cancel`.
+Decode time depends on the passes signalled in packet headers. T.800
+requires decoding them even when little data remains, so a small file can
+cost as much time as a full image of its dimensions. To limit that work,
+reduce `max_area` or `max_decoded_bytes`, or raise the flag passed
+to `DecodeRequest::cancel`.
 
 ## Encoding
 
@@ -299,23 +299,22 @@ Without them, a decode gives the channels as the file holds them.
   other enumerated spaces, such as JPX's, and other ICC profiles are
   refused with `Error::Unsupported`. Upsampling replicates samples and
   ignores component registration (CRG) offsets.
-- The encoder takes interleaved 8-bit pixels of 1 to 16 channels and up
-  to 32,768 samples per side, or planar components of 1 to 38 bits. Its
-  JP2 files hold every header box T.800 Annex I defines and no XML, UUID
-  or intellectual property box. These are refused with
-  `Error::InvalidParameter`: a lossless encode whose coefficients need
-  more magnitude bit-planes than Part 1 describes (37), which only
-  components of more than 33 bits can; a region of interest shifting a
-  code-block past the 62 bit-planes pnj2k decodes; and a layer of every
-  pass after which a code-block would still lack passes, a packet adding
-  at most 164 to a code-block (T.800 Table B.4), as only a large shift
-  makes it. The encoder
-  chooses its parameters per image and per component, which the main
-  header carries for every tile, so its tile-part headers hold no COD,
-  COC, QCD, QCC, RGN or POC of their own; and it declares Profile 0 or
-  Profile 1 at most, the profiles past them (Rsiz's cinema, broadcast and
-  IMF values) being for sequences of frames, whose limits one image does
-  not carry.
+- Interleaved encoding accepts 8-bit pixels with 1 to 16 channels, up to
+  32,768 samples per side. `Encoder::encode_components` accepts planar
+  components of 1 to 38 bits, signed or unsigned, subsampled and offset
+  on the reference grid. `Jp2` writes JP2 header boxes, without XML,
+  UUID or intellectual property boxes.
+- Encoding fails with `Error::InvalidParameter` if lossless coefficients
+  need more than Part 1's 37 magnitude bit-planes, which can occur only
+  above 33-bit input precision. It also fails if an ROI shift pushes a
+  code-block beyond 62 planes, or an all-pass layer cannot include every
+  pass. Each packet can add at most 164 passes per block, as T.800
+  Table B.4 specifies. Large ROI shifts can exceed that bound.
+- Coding parameters are chosen per image and component and written in the
+  main header for all tiles. Tile-part headers have no separate COD, COC,
+  QCD, QCC, RGN or POC. Only Profiles 0 and 1 can be declared. Parameters
+  that violate a declared profile are refused. Cinema, broadcast and IMF
+  profiles cover frame sequences whose limits one image cannot establish.
 - A comment can hold only what Latin-9 can encode; other text is refused
   with `Error::InvalidParameter`.
 - A parse or decode keeps the first 256 distinct warnings and drops the
@@ -337,11 +336,10 @@ and encodes files with more options.
 
 ## Safety
 
-The crate forbids `unsafe` code (`#![forbid(unsafe_code)]`). No input makes
-it panic; fuzzing of parsing, decoding, extending, converting colour and
-encoding holds that.
-[SECURITY.md](../../SECURITY.md) says what counts as a security bug and how
-to report one.
+The crate forbids `unsafe` code (`#![forbid(unsafe_code)]`). No input
+should cause a panic. Fuzz targets check parsing, decoding, extension,
+colour conversion and encoding against that requirement.
+[SECURITY.md](../../SECURITY.md) defines security bugs and how to report them.
 
 ## Minimum supported Rust version
 

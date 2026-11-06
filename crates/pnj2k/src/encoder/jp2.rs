@@ -75,12 +75,14 @@ impl Jp2 {
     /// its definition is omitted. See
     /// [`EncodeParams::drop_opaque_alpha`](super::EncodeParams::drop_opaque_alpha).
     ///
-    /// Undefined channels are assigned unclaimed colours in order, then the
-    /// unspecified type and no association once all colours have channels.
-    /// This defines every channel and colour as T.800 I.5.3.6 requires, so
-    /// supplying only the alpha definition is sufficient. Definitions that
-    /// give each colour its channel in order, and nothing else, write no
-    /// box, as I.5.3.6 requires.
+    /// Undefined channels take unclaimed colours in order. Once all colours
+    /// are assigned, remaining channels get the unspecified type and no
+    /// association. Supplying only the alpha definition is therefore enough
+    /// to define every channel and colour as T.800 I.5.3.6 requires.
+    ///
+    /// If the definitions only restate the implicit colour order and there
+    /// are no other channels, the channel definition box is omitted, as
+    /// I.5.3.6 requires.
     #[must_use]
     pub fn channels(mut self, channels: &[ChannelDefinition]) -> Self {
         self.channels = channels.to_vec();
@@ -137,7 +139,8 @@ impl Jp2 {
             if !h.component_bits.is_empty() {
                 write_box(b, b"bpcc", |b| b.extend_from_slice(&h.component_bits));
             }
-            // METH, then PREC and APPROX, which JP2 has 0 (Table I.11).
+            // METH selects the method. PREC and APPROX are zero in JP2
+            // (Table I.11).
             write_box(b, b"colr", |b| match &h.colour[0] {
                 Colour::Enumerated(space) => {
                     b.extend_from_slice(&[1, 0, 0]);
@@ -155,9 +158,9 @@ impl Jp2 {
                     for &(precision, signed) in &p.columns {
                         b.push((precision - 1) | u8::from(signed) << 7);
                     }
-                    // Each value in its column's bits rounded up to whole
-                    // bytes, held in the low-order bits and padded with
-                    // zeros above them, signed or not (T.800 I.5.3.4).
+                    // Store each value in the low-order bits of whole bytes.
+                    // Pad the upper bits with zeros, including for signed
+                    // columns (T.800 I.5.3.4).
                     for entry in p.values.chunks(p.columns.len()) {
                         for (&v, &(precision, _)) in entry.iter().zip(&p.columns) {
                             let n = usize::from(precision).div_ceil(8);
@@ -303,9 +306,8 @@ impl Jp2 {
             }
         }
         complete_channels(&mut h.channels, channels, colours)?;
-        // Colour channels alone, in their colours' order, are what a reader
-        // assumes without the box, which then shall not exist (T.800
-        // I.5.3.6).
+        // T.800 I.5.3.6 forbids a channel definition box that only restates
+        // the implicit colour order and describes no other channels.
         if channels == colours
             && h.channels.iter().all(|c| {
                 c.kind == ChannelDefinition::COLOUR

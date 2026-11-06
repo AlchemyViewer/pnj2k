@@ -285,10 +285,10 @@ impl Codestream {
 
     /// Extends the parsed codestream with a longer prefix of the same data.
     /// Headers are parsed again. Packet reading resumes at each tile's first
-    /// incomplete packet, so completed packets are normally not reread; a
-    /// tile whose parameters, tile-parts or packed-header placement changed
-    /// is read again from its start. Decodes and
-    /// [`reach`](Self::reach) with exactly `data` reuse the cached packets.
+    /// incomplete packet. Completed packets are reused unless parameters,
+    /// tile-parts or packed-header placement changed, in which case the tile
+    /// is read again from its start. Decodes and [`reach`](Self::reach) with
+    /// exactly `data` reuse the cached packets.
     ///
     /// ```
     /// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
@@ -1025,7 +1025,7 @@ impl<'a> Parser<'a> {
             self.poc_seen = true;
         }
         // A header holds one COD and one QCD at most (T.800 A.6.1, A.6.4).
-        // A repeat replaces the first, so this looks before the parse does.
+        // Check for a repeat before parsing replaces the previous segment.
         let twice = match code {
             COD => p.cod.is_some(),
             QCD => p.qcd.is_some(),

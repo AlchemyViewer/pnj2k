@@ -1,9 +1,8 @@
 # Truncated, damaged and hostile input
 
-What `pnj2k` does with a codestream or JP2 file that is cut short, that
-departs from ISO/IEC 15444-1 (ITU-T T.800), or that asks for more than a
-caller allows: the contract a caller can rely on. Clause numbers are
-T.800's.
+This document defines how `pnj2k` handles truncated files, departures from
+ISO/IEC 15444-1 (ITU-T T.800), and requests that exceed the caller's limits.
+Clause numbers refer to T.800.
 
 ## Modes
 
@@ -48,21 +47,33 @@ and how many progression volumes a tile's walk takes:
 | `max_components` | the components (Csiz) | 16,384 |
 | `max_tiles` | the tiles in the image's grid | 65,535 |
 | `max_code_blocks` | the code-blocks, and the precincts, in one tile, checked as it is laid out | 2^24 |
-| `max_layout_bytes` | the memory a tile's layout of code-blocks, precincts and tag trees takes, with the contributions its packets add, counted as their list grows: one tile's for a decode or a reach, every tile's together for a codestream `extend` has read | 256 MiB |
-| `max_decoded_bytes` | the memory a decode takes for samples: its output, or the caller's buffer standing for it, its working planes, those of tiles decoded whole included, the strips and lines of its inverse transform, each at the most any tile needs of it, its code-block decoder's flags and magnitudes, each at the most any code-block the coding styles allow needs of it, what it keeps for each component of a tile, whichever it decodes, and the planes upsampling and a colour conversion make, with a conversion's tables; spread over threads, a code-block decoder per thread, the rows of code-blocks decoded ahead, each thread's copy of the codewords of the tile's largest code-block, counted as each tile is laid out, and the locks the threads share, counted at the most any system takes for one | 1 GiB |
+| `max_layout_bytes` | tile layouts, including code-blocks, precincts, tag trees and packet contributions; accounting is described below | 256 MiB |
+| `max_decoded_bytes` | output samples and decode workspace, including parallel decoding and colour conversion; accounting is described below | 1 GiB |
 | `max_progression_volumes` | the progression volumes a tile's walk through its packets takes from its POC segments, each of which costs a step for every component and resolution it covers | 9,361, the most one POC segment holds |
 
-Each but `max_progression_volumes` is refused with `Error::LimitExceeded`.
-A tile whose POC segments give more volumes than `max_progression_volumes`
-is walked through that many: its packets that only later volumes give are
-not read, and the decode warns (`Warning::TooManyVolumes`), which strict
-mode fails on.
+All limits except `max_progression_volumes` fail with `Error::LimitExceeded`.
+When POC segments exceed that limit, the decoder walks only the permitted
+volumes and records `Warning::TooManyVolumes`. Packets found only in later
+volumes are not read. Strict mode fails on the warning.
 
-Whatever else a parse holds grows with the length of the data, not with
-what its headers claim: a parse whose tile-part headers would have it hold
-coding parameters for more tile-components than the data has bytes (at
-least 65,536) fails with `Error::LimitExceeded` before holding them, which
-no conforming codestream does.
+`max_layout_bytes` counts one tile for decoding or `reach`. For `extend`,
+it counts all retained tile layouts together. Packet contributions count
+as their lists grow.
+
+`max_decoded_bytes` counts the output or caller-supplied buffer, working
+planes, inverse-transform strips and lines, and code-block flags and
+magnitudes. Each reusable buffer counts at the largest size any tile or
+permitted code-block needs. Accounting includes state for every tile
+component, whole-tile decoding where needed, upsampling, colour-conversion
+planes and lookup tables. Parallel decoding also counts one code-block
+decoder per thread, rows decoded ahead, a copy of the largest tile
+code-block's codewords per thread, and shared locks at their largest
+platform size.
+
+Other parse storage grows with input length. Tile-component coding
+parameters have an entry budget of `max(input_bytes, 65536)`. A parse
+exceeding that budget fails with `Error::LimitExceeded` before allocating
+the entries. Conforming codestreams stay within this budget.
 
 An image wider, taller or of more samples than `max_width`, `max_height`
 or `max_area` allow is refused as SIZ is read, before the parse allocates
@@ -148,11 +159,12 @@ A prefix decodes to exactly this:
 A `Warning::Truncated` is recorded wherever the data ends before the
 codestream's EOC marker.
 
-`Codestream::extend` takes a longer prefix of the same data. It parses
-every header again and reads every tile's packets on from where the last
-call stopped, and a decode or reach given exactly that data uses the
-packets it read. Each prefix decodes as a codestream parsed afresh from it
-would.
+`Codestream::extend` accepts a longer prefix of the same data and parses
+its headers again. Packet reading resumes at each tile's first incomplete
+packet. If parameters, tile-parts or packed-header placement change,
+the tile is read again from the start. A decode or `reach` given exactly
+the extended data uses those retained packets. Results match parsing
+that prefix afresh.
 
 ### Quality as bytes arrive
 
@@ -289,19 +301,18 @@ In lenient mode:
 
 ### Packets
 
-- **Packet headers.** A packet is damaged where its header holds values
-  that cannot be right (a code-block with 255 or more zero bit-planes, a
-  length of more than 32 bits) or runs into a marker (0xFF
-  followed by a byte of 0x80 or more), where it references bytes past a
-  tile-part that is whole, or, under PPM, where the PPM headers end inside
-  it (`Warning::BadPacketHeader`). Damage ends the reading of the tile: its
-  later packets, in that tile-part and later ones, are not read, since
-  they are coded against what the damaged one set. Where the coding style
-  allows SOP marker segments and the headers are not PPT's, reading takes
-  up again at the first SOP marker segment of a later tile-part, by the
-  packet number its Nsop gives (modulo 65,536, A.8.1), for the packets of
-  precincts that lost none before; a number further on than the bytes
-  passed over could hold packets is not taken.
+- **Packet headers.** Invalid header values include 255 or more zero
+  bit-planes for a code-block and a length requiring more than 32 bits.
+  A header also fails if the byte after 0xFF has its most significant bit
+  set, violating B.10.1's bit-stuffing rule. References beyond a complete
+  tile-part and PPM headers ending mid-packet are damage too.
+  Each records `Warning::BadPacketHeader` and stops reading that tile's
+  later packets, whose state depends on the damaged header.
+  If SOP is enabled and headers are not packed in PPT, reading can resume
+  at the first SOP of a later tile-part. Its Nsop selects the packet number
+  modulo 65,536, as A.8.1 specifies. Only precincts that lost no earlier
+  packets can resume. A jump is rejected if the skipped bytes could not
+  hold that many packets.
 - **EPH markers.** A missing EPH marker that the coding style promises is
   read past (`Warning::MissingEph`). Where the data ends where the marker
   would be, that is truncation instead. SOP marker segments are optional,

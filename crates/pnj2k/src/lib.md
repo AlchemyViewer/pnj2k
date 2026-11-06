@@ -1,20 +1,20 @@
-A JPEG 2000 codec: a decoder and an encoder for Part 1 (ISO/IEC 15444-1,
-ITU-T T.800) codestreams and JP2 files, with Second Life's texture upload
-profile a preset of the encoder.
+A Rust decoder and encoder for JPEG 2000 Part 1 codestreams and JP2
+files, defined by ISO/IEC 15444-1 and ITU-T T.800. The encoder
+includes a preset for Second Life's texture upload profile.
 
-0.1.0 is a beta, and the API may still change in 0.2. Its one cargo feature
-for ordinary use, `parallel`, implements [`Executor`] for rayon's thread
-pools; `unstable-measure` exposes the encoder's measurement hooks for the
-repository's own tools, outside semantic versioning.
+Version 0.1.0 is a beta. The API may change in 0.2. The `parallel` feature
+implements [`Executor`] for rayon thread pools. `unstable-measure` exposes
+measurement hooks used by this repository's tools and is outside semantic
+versioning.
 
 # Decoding
 
-[`probe`] reads a codestream's size and structure from its main header
-without allocating. [`Codestream::parse`] reads every header and records
-where the packet data lies. A [`Decoder`] then decodes the parsed
-codestream, as often as wanted, at any reduced resolution, whole or a
-rectangle of it ([`DecodeRequest::region`]), into interleaved pixels or into
-one plane per component:
+[`probe`] reads image dimensions and coding information from the main
+header without allocating. [`Codestream::parse`] reads headers and
+records packet-data offsets. A [`Decoder`] can reuse that parsed codestream
+for repeated decodes, at full or reduced resolution, for the whole image
+or a rectangle selected by [`DecodeRequest::region`]. Output can be
+interleaved pixels or one plane per component:
 
 ```rust
 // An 8x8 mid-grey texture, encoded as Second Life uploads it, gives the
@@ -37,10 +37,10 @@ assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
 # Ok::<(), pnj2k::Error>(())
 ```
 
-[`Decoder::decode_into`] writes into the caller's buffer, with a stride,
-and with its rows flipped where the request asks, as images stored
-bottom-up want. [`Codestream::decoded_shape`] gives the buffer's format
-and size from the headers:
+[`Decoder::decode_into`] writes into a caller-supplied buffer with a
+chosen stride. The request can flip rows for bottom-up storage.
+[`Codestream::decoded_shape`] reports the required format and dimensions
+from the headers:
 
 ```rust
 let grey = vec![128u8; 8 * 8];
@@ -57,9 +57,11 @@ pnj2k::Decoder::new().decode_into(&cs, &bytes, &req, out)?;
 # Ok::<(), pnj2k::Error>(())
 ```
 
-[`Decoder::decode_planes`] gives every requested component exactly, each
-at its own size, precision and signedness, which interleaved pixels cannot
-hold for subsampled, signed or deep components:
+[`Decoder::decode_planes`] returns each requested component's decoded
+samples exactly, at its own size, precision and signedness. It supports
+subsampled, signed and deep components that pixel formats cannot represent.
+Fixed-point decoding uses the approximation documented by
+[`DecodeRequest::fixed_point`].
 
 ```rust
 let grey = vec![128u8; 8 * 8];
@@ -74,30 +76,28 @@ for plane in planes.planes() {
 # Ok::<(), pnj2k::Error>(())
 ```
 
-A JP2 file says what its colours are. A decode gives its channels as the
-file holds them, with its palette applied and its channels in their
-order, unless the request asks for sRGB ([`DecodeRequest::srgb`]): then
-sYCC and restricted ICC profiles are converted to sRGB, and grey to sRGB's
-greyscale, with subsampled components upsampled first, as ITU-T T.803
-Annex G tests a JP2 reader. [`DecodeRequest::upsample`] upsamples alone.
-[`Jp2Header`] gives what the file's header box says.
+JP2 pixel decoding applies the palette and channel definitions. By default,
+channels retain the file's colour space. [`DecodeRequest::srgb`] converts
+sYCC and restricted ICC profiles to sRGB, and grey to sRGB's greyscale.
+It upsamples components first, as the reader tests in ITU-T T.803 Annex G
+require. [`DecodeRequest::upsample`] upsamples without colour conversion.
+[`Jp2Header`] exposes the header metadata.
 
-A decoder reuses working memory between decodes, releasing retained
-buffers when keeping them would exceed a subsequent decode's limits.
-Consecutive successful decodes using the same parsed [`Codestream`], the
-data it was parsed from and the same request reuse those buffers. Writing
-those decodes into a caller's buffer allocates nothing where the lines go
-straight into its pixels, no tile is decoded whole and nothing is warned
-of.
+A decoder reuses working buffers and releases them if retaining them would
+exceed the next decode's limits. Repeated successful decodes reuse buffers
+when the parsed [`Codestream`], input data and request are unchanged.
+Writing into a caller's buffer then allocates nothing if lines go directly
+into pixels, no tile requires whole-tile decoding, and there are no warnings.
 
 # Prefixes and reach
 
-A file cut short decodes, in lenient mode, to the best image its whole
-packets give, once its main header is whole. The result's [`Reach`] says
-how many quality layers the data held for each number of discarded
-resolution levels. [`Codestream::extend`] takes a longer prefix of the
-same data and reads only the packets the new bytes hold, and
-[`Codestream::reach`] says what a prefix holds without decoding it:
+In lenient mode, a truncated file decodes once its main header is complete.
+The decoder uses the complete contributions available in the prefix.
+The result's [`Reach`] reports complete quality layers for each reduction level.
+[`Codestream::extend`] accepts a longer prefix and resumes packet reading.
+It rereads a tile if its parameters, tile-parts or packed-header placement
+change. [`Codestream::reach`] reports available layers without decoding
+samples:
 
 ```rust
 let grey = vec![128u8; 8 * 8];
@@ -136,11 +136,11 @@ for a decode's samples or working planes, the decode fails with
 limits, and [`probe_with_limits`] against those a parse is given, so that a
 probe ahead of a parse takes what the parse takes.
 
-A decode's time follows the coding passes its packet headers claim, which
-T.800 requires decoded however few bytes lie behind them, so a small file
-can take as long as a real image of its size. A caller that must bound it
-lowers [`Limits::max_area`] or [`Limits::max_decoded_bytes`], or raises
-the flag it gives [`DecodeRequest::cancel`].
+Decode time depends on the passes signalled in packet headers. T.800
+requires decoding them even when little data remains, so a small file can
+cost as much time as a full image of its dimensions. To limit that work,
+reduce [`Limits::max_area`] or [`Limits::max_decoded_bytes`], or raise the flag passed
+to [`DecodeRequest::cancel`].
 
 ```rust
 let grey = vec![128u8; 8 * 8];
@@ -223,16 +223,16 @@ assert_eq!(cs.info().components, 3);
 # Ok::<(), pnj2k::Error>(())
 ```
 
-Layer sizes follow the byte-target rules above, and each layer takes the
-passes that remove the most weighted squared error for their bytes, each
-pass cut at the fewest bytes that decode it. For lossy colour
-the preset weights errors by T.800's contrast sensitivity weights for
-texels seen close up ([`Weighting::NEAR`]). A quality cap ([`EncodeParams::quality_cap`]) stops
-adding passes once the estimated error is too small to see, so that smooth
-textures come out smaller than their last layer allows.
-[`EncodeParams::reversible`] codes losslessly. [`Content`] says what a
-texture holds: colour, data maps coded without the colour transform, or
-normal maps. [`resize`] resamples as an encode asked to resize does.
+Layer sizes follow the byte-target rules above. For lossy colour, the
+preset uses T.800's contrast-sensitivity weights for close viewing through
+[`Weighting::NEAR`]. [`EncodeParams::quality_cap`] stops adding passes at
+an estimated mean squared error of 0.5 per sample in 8-bit code values.
+Measured errors fall within about a factor of two of this estimate.
+Smooth textures can therefore use fewer bytes than the final layer target.
+
+[`EncodeParams::reversible`] enables lossless coding, for which the cap does
+not apply. [`Content`] selects colour, packed data or normal-map treatment.
+[`resize`] uses the same resampling as the encoder.
 
 # Threads
 
@@ -276,31 +276,22 @@ assert_eq!(image.width(), 256);
   enumerated spaces, such as JPX's, and other ICC profiles are refused
   with [`Error::Unsupported`]. Upsampling replicates samples and ignores
   component registration (CRG) offsets.
-- The encoder writes a raw codestream, or a JP2 file of every header box
-  T.800 Annex I defines ([`Jp2`]) but no XML, UUID or intellectual
-  property box, from interleaved 8-bit pixels of 1 to 16 channels and up
-  to 32,768 samples per side, or from planar components
-  ([`Encoder::encode_components`]) of 1 to 38 bits, signed or not,
-  subsampled, anywhere on the reference grid: tile grids,
-  tile-parts, any decomposition levels, any code-block size and coding
-  style, precincts, progression and progression changes, expounded or
-  derived quantisation, per component, layers by bytes, slope, PSNR or
-  every pass, every optional marker segment Part 1 defines (SOP, EPH,
-  TLM, PLT, PLM, PPM, PPT, CRG), Profile 0 and Profile 1, and regions of
-  interest by the maxshift method. These are refused with
-  [`Error::InvalidParameter`]: a lossless encode whose coefficients need
-  more magnitude bit-planes than Part 1 describes (37), which only
-  components of more than 33 bits can; a region of interest shifting a
-  code-block past the 62 bit-planes pnj2k decodes; and a layer of every
-  pass after which a code-block would still lack passes, a packet adding
-  at most 164 to a code-block (T.800 Table B.4), as only a large shift
-  makes it. A declared profile refuses what breaks it. The encoder
-  chooses its parameters per image and per component, which the main
-  header carries for every tile, so its tile-part headers hold no COD,
-  COC, QCD, QCC, RGN or POC of their own; and it declares Profile 0 or
-  Profile 1 at most, the profiles past them (Rsiz's cinema, broadcast and
-  IMF values) being for sequences of frames, whose limits one image does
-  not carry.
+- Interleaved encoding accepts 8-bit pixels with 1 to 16 channels, up to
+  32,768 samples per side. [`Encoder::encode_components`] accepts planar
+  components of 1 to 38 bits, signed or unsigned, subsampled and offset
+  on the reference grid. [`Jp2`] writes JP2 header boxes, without XML,
+  UUID or intellectual property boxes.
+- Encoding fails with [`Error::InvalidParameter`] if lossless coefficients
+  need more than Part 1's 37 magnitude bit-planes, which can occur only
+  above 33-bit input precision. It also fails if an ROI shift pushes a
+  code-block beyond 62 planes, or an all-pass layer cannot include every
+  pass. Each packet can add at most 164 passes per block, as T.800
+  Table B.4 specifies. Large ROI shifts can exceed that bound.
+- Coding parameters are chosen per image and component and written in the
+  main header for all tiles. Tile-part headers have no separate COD, COC,
+  QCD, QCC, RGN or POC. Only Profiles 0 and 1 can be declared. Parameters
+  that violate a declared profile are refused. Cinema, broadcast and IMF
+  profiles cover frame sequences whose limits one image cannot establish.
 - A comment can hold only what ISO/IEC 8859-15 (Latin-9) can encode;
   other text is refused with [`Error::InvalidParameter`].
 - A parse or decode keeps the first 256 distinct warnings and drops the

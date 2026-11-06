@@ -1,10 +1,9 @@
 # Performance
 
-How fast `pnj2k` decodes and encodes, how much image quality its encodes
-give for their bytes, and how each was measured. Each set of numbers gives
-the machine, the commit and the date it was measured at, and says where
-it predates the code as it now is. For the pipeline behind the numbers,
-see [architecture.md](architecture.md).
+This document records decoding speed, encoding speed and encoded image
+quality, with the method, machine, commit and date for each measurement.
+Historical results are identified where they predate the current code.
+See [architecture.md](architecture.md) for the codec pipeline.
 
 ## Instruction sets
 
@@ -96,18 +95,20 @@ p99 milliseconds per image, at discard 0:
 | 2048 | 4 | 286 | 174 |
 
 At discard 0, pnj2k decoded 1.46 to 1.78 times OpenJPEG's megapixels per
-second, and its p99 times were 1.39 to 1.65 times shorter. At discard 1
-it decoded 1.35 to 1.58 times OpenJPEG's megapixels per second, and at
-discard 2 1.32 to 1.50 times; the same run gave p99 times 1.44 to 1.63 and
-1.45 to 1.57 times shorter there, whose milliseconds are not reproduced
-here. The sample's few five-component textures (four at each size),
-decoded as RGBA and a fifth channel, ran at 1.71 to 2.14 times OpenJPEG's
-speed at discard 0. pnj2k's decodes lay within two code values of the
-resilience reference's at every discard, as OpenJPEG's did, and its
-reversible ones matched OpenJPEG's bit for bit; it decoded the 13 textures
-whose tile-part lengths run past their data, which OpenJPEG refuses.
+second. OpenJPEG's p99 time was 1.39 to 1.65 times pnj2k's.
+At discard 1, throughput was 1.35 to 1.58 times OpenJPEG's, and at discard
+2 it was 1.32 to 1.50 times. OpenJPEG's p99 time was respectively 1.44 to
+1.63 and 1.45 to 1.57 times pnj2k's. Those millisecond measurements are
+not reproduced here.
 
-**Where the time goes**, in the same run. Tier-1 took nearly all of it:
+The sample had four five-component textures at each size. Decoding them
+as RGBA plus a fifth channel ran at 1.71 to 2.14 times OpenJPEG's speed
+at discard 0. pnj2k and OpenJPEG both stayed within two code values of the
+resilience reference at every discard. Reversible decodes matched
+OpenJPEG bit for bit. pnj2k also decoded the 13 textures whose tile-part
+lengths exceed their data, which OpenJPEG refuses.
+
+In the same run, Tier-1 took most of the decoding time:
 90 to 98% of a decode at discard 0, and about 70% at discard 2, where
 Tier-2's packet headers and the transform took most of the rest. On
 high-rate textures a code-block's arithmetic decoder makes 8 to 11
@@ -117,7 +118,7 @@ Significance propagation took half of Tier-1's time: its outcomes are
 close to a coin's toss, and the branches they decide mispredict, about
 one decision in two.
 
-**Memory.** A warm `Decoder` decodes the same codestream into a caller's
+A warm `Decoder` decodes the same codestream into a caller's
 buffer again with no allocation where nothing is warned of
 (`tests/allocations.rs` holds that). In the same run, each decode also
 parsed its codestream, which took 14 or 15 allocations for its headers'
@@ -143,7 +144,7 @@ other cores; over every fifth texture of the sample, in two runs:
 
 | Encoder | MP/s |
 |---|---|
-| pnj2k, defaults | 16.2 |
+| pnj2k, Second Life preset | 16.2 |
 | pnj2k, no quality cap | 16.0 to 16.3 |
 | pnj2k, every pass coded | 12.4 to 13.0 |
 | OpenJPEG 2.5.4 as a Second Life viewer uploads | 10.6 to 11.0 |
@@ -157,17 +158,21 @@ quality cap ends what layers take but skips nothing.
 
 ### Method
 
-`encode_quality` encodes each texture of the sample, decoded at full
-quality, with pnj2k's defaults (`pnj2k`) and with OpenJPEG as an
-OpenJPEG-based Second Life viewer uploads, with the viewer's component
-weights (`openjpeg-w`). It cuts each codestream at each quality layer's
-byte target (600, 2000, then four times larger up to an eighth of the raw
-image, and that eighth), or keeps it whole where it is shorter, decodes
-the cut with pnj2k at full size and with levels discarded, and scores the
-decode against the original, reduced exactly for a discard: PSNR over
-every channel, and SSIMULACRA 2 of the colour channels. A texture counts
-toward a target only where its layers reach it, so fewer textures count
-toward the larger targets; the last lossy layer is each texture's largest.
+`encode_quality` decodes each source texture at full quality, then encodes
+it using pnj2k's Second Life preset (`pnj2k`) and the settings of an
+OpenJPEG-based Second Life viewer, including its component weights
+(`openjpeg-w`).
+
+The tool cuts each codestream at the quality-layer byte targets: 600,
+2000, then four times larger up to an eighth of the raw image, including
+that eighth. A shorter codestream is kept whole. Each prefix is decoded
+with pnj2k at full size and with resolution levels discarded. The decoded
+image is compared with the source, reduced exactly when levels are
+discarded. PSNR covers every channel. SSIMULACRA 2 covers colour channels.
+
+A texture counts toward a target only if its layers reach that target,
+so fewer textures count toward larger targets. The last lossy layer is
+each texture's largest.
 
 ```
 PNJ2K_OPENJPEG_DIR=<an installed OpenJPEG 2.5> \

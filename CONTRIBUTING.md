@@ -29,22 +29,23 @@ doctests, hence the separate `--doc` run; without nextest, `cargo test
 `crates/pnj2k/README.md`, which `ReadmeDoctests` in `lib.rs` brings in;
 the crate's rustdoc front page is `src/lib.md`.
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the same
-checks with `--locked`: the tests and clippy on Windows, Linux (x86-64 and
-AArch64) and macOS, the tests only a 32-bit address space reaches on
-32-bit x86 Linux, a check of the workspace at the minimum supported Rust
-version, the docs of `pnj2k` and `pnj2k-capi` built as docs.rs builds them
-(nightly, `--cfg docsrs`, every feature), a build of the fuzz targets, and
-on Linux the C API's checks for undefined behaviour (Miri and
-AddressSanitizer, under [Unsafe code](#unsafe-code)).
-On Linux it also runs the tests that need the test data alone (below),
-fetched by `cargo xtask testdata` and cached under the hash of the task's
-source, which pins the commit and the paths. A separate Linux job builds
-and caches OpenJPEG 2.5.4 at commit
-`6c4a29b00211eb0430fa0e5e890f1ce5c80f409f`, the commit its signed `v2.5.4`
-tag names, and runs the oracle's unit tests, encoder parameter
-differentials and JP2 writer tests with the `openjpeg` feature. Tests that
-need a private corpus or the resilience reference remain local.
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs checks
+with `--locked`. Tests and clippy run on Windows, Linux x86-64 and AArch64,
+and macOS. Linux x86 also runs tests that require a 32-bit address space.
+Other jobs check the minimum supported Rust version, build the fuzz
+targets, and build `pnj2k` and `pnj2k-capi` docs as docs.rs does, using
+nightly, `--cfg docsrs` and every feature. Linux runs Miri and
+AddressSanitizer checks for the C API, described under
+[Unsafe code](#unsafe-code).
+
+Linux also runs tests that require only the public test data.
+`cargo xtask testdata` fetches it. The cache key hashes the task's source,
+which pins the data commit and paths. A separate Linux job builds and
+caches OpenJPEG 2.5.4 at commit
+`6c4a29b00211eb0430fa0e5e890f1ce5c80f409f`, named by its signed `v2.5.4`
+tag. That job runs oracle unit tests, encoder parameter differentials
+and JP2 writer tests with the `openjpeg` feature. Tests requiring a private
+corpus or the resilience reference run locally.
 
 ## Minimum supported Rust version
 
@@ -63,12 +64,11 @@ them. `pnj2k-oracle` and `xtask` never ship and are left out of that check.
 `parallel` implements `Executor` for rayon's thread pools. The ordinary
 tests and clippy run both with and without it in CI.
 
-`unstable-measure` is outside semantic versioning. It makes public what
-an encode made (`Report`, `Encoder::report`) and the
-switches the measurement tools turn (`EncodeParams::chroma_weights`,
-`EncodeParams::pass_skipping`). `pnj2k-oracle` and the fuzz targets turn
-it on. Nothing a user needs goes behind it, and nothing behind it is
-promised to stay.
+`unstable-measure` exposes encoding reports through `Report` and
+`Encoder::report`, and measurement options through
+`EncodeParams::chroma_weights` and `EncodeParams::pass_skipping`.
+The oracle and fuzz targets enable it. These interfaces are outside
+semantic versioning and may change without a compatibility guarantee.
 
 ## Unsafe code
 
@@ -320,17 +320,18 @@ every corpus file on one command line, which is too long for Windows.)
 
 ## Measuring
 
-A corpus sample is a directory of codestreams (`.j2c`) and a
-`manifest.tsv`: a row of column names, then a row for each file, tab
-separated. The corpus tests read the columns `file`, `wavelet` (the COD
-transformation: 1 for 5/3, 0 for 9/7), `levels` and `oddities`
-(comma-separated; `psot` marks a tile-part longer than the data), and
-`encode_quality` takes the first column as the file. `cargo xtask
-baseline <dir> --pin <core>` times pnj2k, OpenJPEG, hayro-jpeg2000 and j2k on such a sample on one
-pinned core, in release, counts their allocations, and compares every
-decode, the resilience reference's too, with OpenJPEG's; `--only
-OpenJPEG,pnj2k` times just those two. [docs/performance.md] describes the
-method and the numbers.
+A corpus sample contains codestreams (`.j2c`) and a tab-separated
+`manifest.tsv` with a header row and one row per file. Corpus tests read
+`file`, `wavelet`, `levels` and `oddities`. The `wavelet` column uses COD's
+transformation values: 1 for 5/3 and 0 for 9/7. `oddities` is a
+comma-separated list, where `psot` marks a tile-part longer than the data.
+`encode_quality` uses the first column as the file name.
+
+`cargo xtask baseline <dir> --pin <core>` times pnj2k, OpenJPEG,
+hayro-jpeg2000 and j2k in release mode on one pinned core. It counts
+allocations and compares decodes with the resilience reference when
+configured, otherwise with OpenJPEG. `--only OpenJPEG,pnj2k` times those
+two decoders. [docs/performance.md] describes the method and results.
 
 `pnj2k-oracle`'s `encode_quality` (features `openjpeg` and `quality`)
 compares encoders on such a sample: each texture, decoded at full quality,
@@ -375,8 +376,9 @@ run `cargo xtask header` and commit the header with the change.
   platform's compiler, warnings as errors, links each to the static
   library and runs both on a tiny codestream it writes; the program checks
   every struct's layout too, and the task fails if it does not call every
-  function the header declares. Both run under Miri or AddressSanitizer
-  as well (see [Unsafe code](#unsafe-code)).
+  function the header declares. Unit tests also run under Miri and
+  AddressSanitizer. The C and C++ programs run under AddressSanitizer
+  (see [Unsafe code](#unsafe-code)).
 
 [cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz
 [fearless_simd]: https://crates.io/crates/fearless_simd

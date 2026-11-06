@@ -10,12 +10,12 @@ The first release.
 
 ### Decoder
 
-- `probe`, `Codestream`, `Decoder` and `DecodeRequest`: a decoder for every
-  JPEG 2000 Part 1 codestream and JP2 file, into interleaved 8- or 16-bit
-  pixels (`Image`, or the caller's buffer through `ImageMut`) or one plane
-  per component (`Planes`), at any reduced resolution, with at most a given
-  number of quality layers, for a range of components, with rows flipped,
-  with the 9/7 wavelet in 16-bit fixed point on request, and cancellable.
+- `probe`, `Codestream`, `Decoder` and `DecodeRequest` decode Part 1
+  codestreams and JP2 files to interleaved 8- or 16-bit pixels (`Image`
+  or the caller's buffer through `ImageMut`) or component planes (`Planes`).
+  Requests select reduced resolution, a layer limit, a component range,
+  flipped rows and an optional 16-bit fixed-point 9/7 transform.
+  Decoding supports cancellation.
 - `Codestream::decoded_shape`, giving a `DecodedShape`: the pixel format
   and size a decode gives, from the headers alone.
 - `probe_with_limits`, a probe under the `Limits` a parse is given
@@ -23,13 +23,13 @@ The first release.
 - `DecodeRequest::region`: a rectangle of the image decoded alone, its
   samples those of a whole decode, reading only the tiles it touches and
   decoding only the code-blocks and transform samples it needs.
-- `DecodeRequest::srgb`: a JP2 file's colours converted to sRGB, and its
-  grey to sRGB's greyscale, as ITU-T T.803 Annex G tests a JP2 reader:
-  from sYCC, and from restricted ICC profiles (monochrome and
-  three-component matrix-based input and display profiles, read by the
-  crate itself) through XYZ under D50 and the Bradford adaptation, in
-  `f64` and rounded once to the output's depth, opacity left as it is.
-  The first colour specification box is the one used.
+- `DecodeRequest::srgb` converts JP2 colour to sRGB and grey to sRGB
+  greyscale, as tested by ITU-T T.803 Annex G. It supports sYCC and
+  restricted ICC profiles read by the crate. Three-component matrix-based
+  input and display profiles convert through XYZ D50, Bradford adaptation
+  to D65, and sRGB. Monochrome profiles map grey to luminance, then apply
+  the sRGB curve. Calculations use `f64`, with one rounding to the output
+  depth. Opacity is unchanged. The first colour specification box is used.
 - `DecodeRequest::upsample`: subsampled components upsampled to the
   image's size, so that `decode` and `decode_into` take them; implied by
   `srgb`.
@@ -37,12 +37,13 @@ The first release.
   spread over threads, its code-blocks decoded ahead of the transform, its
   pixels, warnings and errors those of a decode on one thread. The
   `parallel` feature implements `Executor` for rayon's `ThreadPool`.
-- Prefixes: a file cut short decodes to what its whole packets give.
-  `Reach` says how many quality layers the data held for each number of
-  discarded levels; `Codestream::reach` says it without decoding,
-  `Codestream::layer_ends` where each layer's last packet ends, and
-  `Codestream::extend` takes a longer prefix of the same data, reading only
-  the packets it adds.
+- Truncated files decode once the main header is complete, using complete
+  packet contributions. `Reach` reports complete layers for each number
+  of discarded levels. `Codestream::reach` reports them without decoding.
+  `Codestream::layer_ends` reports each layer's last packet end.
+  `Codestream::extend` accepts a longer prefix and resumes packet reading,
+  rereading a tile if parameters, tile-parts or packed-header placement
+  change.
 - Code-blocks of any depth: one of more than 62 bit-planes, which only a
   large region-of-interest shift gives, decodes its 62 most significant
   planes and drops the passes of the rest, as T.803 A.1.6 allows.

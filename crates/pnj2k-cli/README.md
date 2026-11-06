@@ -1,9 +1,9 @@
 # pnj2k-cli
 
-`pnj2k`, the command-line tool for the [pnj2k] JPEG 2000 codec. It
-describes JPEG 2000 codestreams and JP2 files, decodes them to PNG or
-Netpbm images, and encodes PNG, Netpbm or PGX images as codestreams or JP2
-files, from Part 1's defaults or Second Life's upload profile.
+`pnj2k` is the command-line tool for the [pnj2k] JPEG 2000 codec. It
+inspects codestreams and JP2 files, decodes them to PNG or Netpbm images,
+and encodes PNG, Netpbm or PGX input as codestreams or JP2 files.
+Encoding starts with Part 1 defaults or the Second Life upload preset.
 
 ## Installing
 
@@ -15,19 +15,19 @@ From the repository:
 
 ### `pnj2k info <file>...`
 
-Describes each file in turn: the container, the image size and offset, the
-profile, each component's precision, signedness, sub-sampling and
-decomposition levels, the tiles and tile-parts, the layers, the
-progression order, the code-block size and style, the precincts, the
-wavelet, the colour transform, the quantisation, whether packets carry SOP
-and EPH markers, the markers the main and tile-part headers hold, the
-comments, a JP2 file's header (the bits per component, the image header's
-flags, the colour specifications, the first of which a reader uses and the
-rest marked ignored, the palette, component mapping and channel
-definitions, and the capture and display resolutions), and what the data
-holds: for each number of
-discarded resolution levels, the quality layers whose packets are wholly
-present. A file cut short is described as far as its data goes.
+Describes each file's container, image geometry, profile, components,
+tiles, tile-parts and coding parameters. The report includes progression,
+code-blocks, precincts, wavelet, colour transform, quantisation, packet
+markers, header markers and comments.
+
+For JP2 files, it also reports the image-header fields, bits per component,
+colour specifications, palette, component mapping, channel definitions
+and capture and display resolutions. The first colour specification is
+used. Later specifications are marked ignored.
+
+For every number of discarded resolution levels, the report lists the
+quality layers whose packets are complete. Truncated files are described
+as far as the available data allows.
 
     $ pnj2k info texture.j2c
     texture.j2c
@@ -65,10 +65,9 @@ Options:
   lenient mode works around and reports as a warning fails the file
   instead.
 - `--json` prints JSON instead of text (below).
-- `--layer-ends` also finds where each quality layer ends: where its last
-  packet, and those of the layers before it, ends, the length of the
-  prefix that holds the layer whole at full size. It reads the packet
-  headers once, as `Codestream::layer_ends` does.
+- `--layer-ends` reports the shortest prefix containing each complete
+  quality layer at full resolution, including all earlier layers.
+  It reads packet headers once, as `Codestream::layer_ends` does.
 
 Warnings are those the parse reports, about the headers and the
 tile-parts. Damage inside packets shows only when the file is decoded,
@@ -166,8 +165,9 @@ What the image is and how it is weighed:
 - `--content colour|data|normal` says what the image holds. `data` (masks,
   packed channels) is coded with no colour transform and every component
   weighted the same; `normal` (a normal map) is coded as data, resized
-  with its vectors renormalised, and with `--lossless` coded with whichever
-  of the reversible colour transform on or off gives the smaller file.
+  with its vectors renormalised. With `--lossless`, an estimate chooses
+  whether to use the reversible colour transform. If estimates are close,
+  the encoder tries both and keeps the smaller result.
   `color` is taken for `colour`.
 - `--weighting near|chroma|off|distance=N` sets how the error of each
   subband is weighted when the encoder decides what each layer holds:
@@ -178,10 +178,10 @@ What the image is and how it is weighed:
 - `--rate F` takes Second Life's layer schedule, its last lossy layer F
   times the raw image's bytes, above 0 and at most 1. The preset's is
   0.125.
-- `--quality-cap MSE` stops adding passes once the mean squared error per
-  sample, in 8-bit code values, falls to MSE; `--no-quality-cap` fills
-  every layer to its size, as Part 1's defaults do. Lossless encodes take
-  every pass whatever the cap.
+- `--quality-cap MSE` stops adding passes at an estimated mean squared
+  error of MSE per sample, in 8-bit code values. `--no-quality-cap` fills
+  layers up to their byte targets, as Part 1 defaults do. Lossless encodes
+  include every pass regardless of the cap.
 - `--resize WxH` resizes an 8-bit image before coding: colour averaged in
   linear light, normal maps renormalised, data averaged as it is.
 - `--fill-transparent` fills the colour of fully transparent pixels of an
@@ -205,8 +205,9 @@ How it is coded:
 - `--blocks WxH` sets the code-block size, powers of two from 4 to 1024 and
   at most 4096 samples; `--block-style` takes `bypass`, `reset`, `termall`,
   `vcausal`, `pterm` and `segmark`, comma-separated.
-- `--precincts WxH[,WxH...]` sets precinct sizes, powers of two, from the
-  highest resolution down, the last repeated.
+- `--precincts WxH[,WxH...]` sets power-of-two precinct sizes. List them
+  from highest resolution to lowest. If fewer sizes than resolutions are
+  given, the first size repeats for the remaining higher resolutions.
 - `--progression lrcp|rlcp|rpcl|pcrl|cprl` sets the progression order, and
   `--poc RS,CS,LYE,RE,CE,ORDER[;...]` progression order changes.
 - `--layers` sets the quality layers, comma-separated: byte counts,
@@ -214,8 +215,8 @@ How it is coded:
   (every pass), in any mix.
 - `--quantisation expounded|derived`, `--step F` (the base step, a fraction
   of each component's range) and `--guard-bits N` set the quantisation.
-- `--roi X,Y,W,H[:C,...]` codes a region of interest first, on the
-  components listed or every one; repeat it for more rectangles.
+- `--roi X,Y,W,H[:C,...]` prioritises a region of interest using maxshift,
+  on the listed components or all components. Repeat for more rectangles.
 - `--sop`, `--eph`, `--tlm`, `--plt` (or `--packet-lengths`), `--plm`,
   `--ppm` and `--ppt` write the optional marker segments.
 - `--profile 0|1` declares Profile 0 or 1, refusing what breaks it.
@@ -297,13 +298,27 @@ these members, in this order:
 | `sop`, `eph` | boolean | Whether packets carry SOP markers before them and EPH markers after their headers. |
 | `markers` | array | Per marker the headers hold, in the order each first appears: `name` (such as `"SIZ"`, or `"0xFF59"` for one without a name here) and `count`. |
 | `comments` | array | Per comment: `registration` (0 binary, 1 text), `length` in bytes, and `text`, or `null` where it is not text. |
-| `jp2` | object or null | A JP2 file's header: `width`, `height` and `components` from the image header, and its `bits_per_component` (BPC: the precision less 1, the high bit set for signed, 255 where components differ), `compression` (C), `colourspace_unknown` (UnkC) and `intellectual_property` (IPR); `component_bits`, the bits per component box's values in BPC's form, empty without one; `colour`, per colour specification, the first the one a reader uses, `{"kind": "enumerated", "space": N}` (16 sRGB, 17 greyscale, 18 sYCC) or `{"kind": "icc", "length": N}`; `palette`, `null` or `entries` and `columns` (per column `precision` and `signed`); `mapping`, per channel `component` and `palette_column` (or `null`); `channels`, per channel definition `channel`, `kind` (0 colour, 1 opacity, 2 premultiplied opacity, 65535 unspecified) and `association`; `capture_resolution` and `display_resolution`, `null` or `vertical` and `horizontal` in grid points per metre (`null` for a zero denominator). |
+| `jp2` | object or null | JP2 header metadata, described below. `null` for raw codestreams. |
 | `reach` | object | `complete`, whether every packet was wholly present, and `layers`, per number of discarded levels from 0, the layers wholly present. |
 | `layer_ends` | array or null | With `--layer-ends`, per layer the data holds whole, where its last packet ends: the prefix that holds it; otherwise `null`. |
 | `warnings` | array | The parse's warnings, as text. |
 
-Later versions may add members; the members here keep their names and
-meanings.
+The `jp2` object has these members:
+
+| Member | Meaning |
+|---|---|
+| `width`, `height`, `components` | Values from the image header. |
+| `bits_per_component` | BPC: precision minus 1, with the high bit set for signed samples. 255 means components differ. |
+| `compression`, `colourspace_unknown`, `intellectual_property` | The image header's C, UnkC and IPR fields. |
+| `component_bits` | Bits-per-component box values in BPC form. Empty if the box is absent. |
+| `colour` | Colour specifications in file order. The first is used. Entries are `{"kind": "enumerated", "space": N}` with 16 for sRGB, 17 for greyscale or 18 for sYCC, or `{"kind": "icc", "length": N}`. |
+| `palette` | `null`, or an object with `entries` and `columns`. Each column gives `precision` and `signed`. |
+| `mapping` | Per channel, `component` and `palette_column`. The latter is `null` for a direct mapping. |
+| `channels` | Per definition, `channel`, `kind` and `association`. Kinds are 0 for colour, 1 for opacity, 2 for premultiplied opacity and 65535 for unspecified. |
+| `capture_resolution`, `display_resolution` | `null`, or `vertical` and `horizontal` in grid points per metre. A zero denominator gives `null` for that value. |
+
+Later versions may add members. Existing member names and meanings remain
+unchanged.
 
 ## Licence
 

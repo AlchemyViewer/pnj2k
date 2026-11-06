@@ -175,8 +175,8 @@ pub(crate) fn main_header(
     lengths
 }
 
-/// The bytes of a tile's index in TLM for `tiles` tiles: one for up to 255
-/// tiles, as an 8-bit Ttlm runs 0 to 254, else two (T.800 Table A.33).
+/// Returns the TLM tile-index width: one byte for up to 255 tiles, two
+/// otherwise. One-byte Ttlm indices range from 0 to 254 (T.800 Table A.33).
 fn tlm_index_bytes(tiles: usize) -> usize {
     if tiles > 255 { 2 } else { 1 }
 }
@@ -499,9 +499,8 @@ pub(crate) fn ppm(
         let part = &heads[next..next + count as usize];
         next += count as usize;
         let bytes: u32 = part.iter().sum();
-        // Every PPM segment ends with a whole packet header (T.800 A.7.4),
-        // so Nppm goes in the segment that takes the tile-part's first
-        // header, where it has one.
+        // PPM segments split only between complete packet headers (T.800
+        // A.7.4). Keep Nppm in the same segment as the first header, if any.
         let first = part.first().map_or(0, |&h| h as usize);
         if body.len() - 1 + 4 + first > SEGMENT {
             marker(out, 0xFF60, &body);
@@ -511,8 +510,8 @@ pub(crate) fn ppm(
         body.extend_from_slice(&bytes.to_be_bytes());
         for &h in part {
             let h = h as usize;
-            // Every header is held to what fits beside an Nppm, as a
-            // tile-part's first one must.
+            // Leave room for Nppm, even when this is not the first header.
+            // The first header in a tile-part must fit beside it.
             if h > SEGMENT - 4 {
                 return Err(Error::InvalidParameter(format!(
                     "a packet header of {h} bytes: PPM segments hold {}",
