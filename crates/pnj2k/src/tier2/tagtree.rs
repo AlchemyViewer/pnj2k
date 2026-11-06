@@ -143,8 +143,8 @@ impl TagTrees {
                 }
             }
             // Log partial progress before propagating a read error. Resuming
-            // the
-            // packet must undo these changes even if the node was cut short.
+            // the packet must undo these changes even if the node was cut
+            // short.
             node.1 = low;
             if *node != before {
                 log(index, before);

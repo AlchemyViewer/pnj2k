@@ -2,9 +2,9 @@
 //!
 //! COC, QCC and RGN entries are stored only for the components named in the
 //! headers, so storage grows with header bytes. Each tile has a default
-//! parameter set and a list of component overrides. Without a tile COD or
-//! QCD, unnamed components use the main header's parameters. Quantisation
-//! data is shared instead of copied.
+//! parameter set and a list of component overrides. When a tile's headers
+//! set neither COD nor QCD, components they do not name use the main
+//! header's parameters. Quantisation data is shared instead of copied.
 
 use std::ops::Index;
 use std::sync::Arc;

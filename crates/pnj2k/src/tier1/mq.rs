@@ -1,11 +1,11 @@
 //! The MQ arithmetic decoder (T.800 Annex C) and the raw bit reader that
 //! selective arithmetic coding bypass uses (D.6).
 //!
-//! The caller appends a synthetic 0xFF 0xFF sentinel to each segment
-//! (T.800 D.4.1); these bytes are not part of the codestream. A byte above
-//! 0x8F following 0xFF is treated as a marker and is never consumed, so
-//! both readers supply 1 bits at the segment's end without reading past
-//! the sentinel.
+//! The caller appends a synthetic 0xFF 0xFF sentinel to each segment;
+//! these bytes are not part of the codestream. A byte above 0x8F following
+//! 0xFF is treated as a marker and is never consumed, so both readers
+//! supply 1 bits at the segment's end, as T.800 D.4.1 expects, without
+//! reading past the sentinel.
 
 /// Probability estimation (T.800 Table C.2): Qe, the next state after a
 /// most probable symbol, the next state after a least probable symbol, and

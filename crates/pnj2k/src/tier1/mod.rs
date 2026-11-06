@@ -759,6 +759,9 @@ impl Decoder {
         for y0 in (0..self.height).step_by(4) {
             for x in 0..self.width {
                 let mut y = y0;
+                // Run-length coding needs four rows left in the block, each
+                // to be decoded in this pass with the zero context (T.800
+                // D.3.4).
                 if y0 + 4 <= self.height {
                     let run = (y0..y0 + 4).all(|yy| {
                         let i = self.index(x, yy);
@@ -768,6 +771,9 @@ impl Decoder {
                         if mq.decode(&mut cx[CTX_RUN]) == 0 {
                             continue;
                         }
+                        // Two UNIFORM bits, MSB first, give the first
+                        // significant row, whose sign alone is left to
+                        // decode.
                         let u = &mut cx[CTX_UNIFORM];
                         let r = mq.decode(u) << 1 | mq.decode(u);
                         y = y0 + r as usize;

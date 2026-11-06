@@ -8,7 +8,7 @@
 //! the encoder registers after every pass. Once the segment is flushed,
 //! each snapshot determines the shortest byte prefix that decodes all
 //! passes up to that point, with the decoder supplying 1 bits beyond the
-//! prefix as D.4.1 specifies. Raw segments use bit-position marks instead.
+//! prefix as D.4.1 specifies. Raw segments record byte-count marks instead.
 
 use crate::tier1::fast::{QE, TABLE};
 

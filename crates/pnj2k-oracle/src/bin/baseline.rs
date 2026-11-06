@@ -245,6 +245,8 @@ fn run(options: Options) -> Result<(), String> {
             let first = runs.len();
             let mut decoded: Vec<Option<Pixels>> = Vec::with_capacity(decoders.len());
             for (d, decoder) in decoders.iter_mut().enumerate() {
+                // The reference command's process overhead keeps it out of
+                // timing; it supplies samples only.
                 let measured = if names[d] == COMMAND {
                     decoder.decode(&data, discard).map(|pixels| Measured {
                         pixels,
@@ -305,6 +307,7 @@ fn run(options: Options) -> Result<(), String> {
                     class,
                     components: facts.components,
                     discard,
+                    // The timer's name is the last of `names`.
                     decoder: names.len() - 1,
                     seconds: None,
                     heap: None,

@@ -492,10 +492,9 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
             for m in mapped {
                 let m = m?;
                 let src = &planes[m.component];
-                // Mappings can reuse a component for several output channels,
-                // so a
-                // direct-use channel clones samples instead of consuming the
-                // source plane.
+                // Mappings can reuse a component for several output
+                // channels, so a direct-use channel clones samples instead
+                // of consuming the source plane.
                 let Some((column, precision, signed)) = m.column else {
                     out.push(Plane {
                         samples: src.samples.try_clone()?,
@@ -537,8 +536,9 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
     if h.channels.is_empty() {
         return Ok(mapped);
     }
-    // The original index breaks ties so opacity and unspecified channels
-    // keep their file order even with an unstable sort.
+    // The original index breaks ties, so channels with equal keys (colour
+    // channels sharing an association, and all others) keep their file
+    // order even with an unstable sort.
     let mut keyed: Vec<((u8, u16, usize), Plane)> = Vec::new();
     keyed
         .try_reserve_exact(mapped.len())

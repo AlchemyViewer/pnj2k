@@ -10,9 +10,9 @@
 //! G.1.2.
 //!
 //! Components up to 8 bits use 16-bit samples for the 5/3 when they have at
-//! most 14 bit-planes, or for the 9/7 when fixed point is requested. Fixed
-//! point maps the component's range to 13 bits. Other line-based paths use
-//! `i32` and `f32`.
+//! most 14 bit-planes, or for the 9/7 when fixed point is requested for
+//! integer output. Fixed point maps the component's range to 13 bits. Other
+//! line-based paths use `i32` and `f32`.
 //!
 //! A tile is decoded whole if any component exceeds those types' precision
 //! or bit-plane range, including any ROI shift. Each component then uses
@@ -568,10 +568,11 @@ fn pixel_rect(reduce: u8, area: Rect) -> Rect {
     }
 }
 
-/// Widens reference-grid `area` left and up to include the preceding
-/// sample of every component in `comps`. At the decoded resolution, a
-/// pixel at `u` may need a sample as far back as `u - d + 1`, where `d` is
-/// the largest subsampling factor. The widened area stops at the image edge.
+/// Widens reference-grid `area` left and up to include the sample at or
+/// before each pixel, for every component in `comps`. At the decoded
+/// resolution, a pixel at `u` may need a sample as far back as `u - d + 1`,
+/// where `d` is the largest subsampling factor. The widened area stops at
+/// the image edge.
 fn widen_for_upsampling(siz: &Siz, comps: &Range<u16>, reduce: u8, area: Rect) -> Rect {
     let (dx, dy) = comps.clone().fold((1u8, 1u8), |(x, y), c| {
         let k = siz.components[usize::from(c)];
@@ -913,9 +914,9 @@ impl Decoder {
 
     /// Decodes into one plane per component, preserving each component's
     /// size, precision and signedness without scaling to a pixel format.
-    /// Lossy codestreams still give reconstructed samples; requesting
-    /// [fixed point](DecodeRequest::fixed_point) adds its documented
-    /// approximation to the irreversible wavelet.
+    /// The output is exact for any Part 1 image unless the request asks for
+    /// [fixed point](DecodeRequest::fixed_point), which approximates the
+    /// irreversible wavelet for integer planes.
     ///
     /// Where the request [upsamples](DecodeRequest::upsample), every plane
     /// is at the image's size. A component subsampled so far that it holds
@@ -1541,6 +1542,8 @@ impl Decoder {
         let n = p.comps.len();
         let pixels = matches!(target, Target::Pixels { .. });
         let bytes = self.deep_bytes(cs, p, tile, req.reduce, mct, pixels);
+        // Checked, not added to `self.counted`: what the tile holds is
+        // freed on return, before the next tile is decoded.
         let counted = self.counted.saturating_add(bytes);
         limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
         let mut work: Vec<Option<(Work, Rect)>> = (0..n).map(|_| None).collect();
@@ -1575,6 +1578,9 @@ impl Decoder {
                 Target::Planes(planes) => store(&mut planes[index], window, decoded, &wk),
                 Target::Pixels { .. } => {
                     // A plane of the window, then its samples as pixels.
+                    // Only 8-bit components go straight into pixels, and
+                    // `store` clamps to their range, so `i32` holds any
+                    // work.
                     let comp = cs.siz.components[c];
                     let mut plane = Plane {
                         width: window.width(),
@@ -1667,8 +1673,7 @@ fn decode_component<T: FromCoefficient>(
             let bw = band.rect.width() as usize;
             let mut buf = output::filled(area_len(band.rect)?, T::default())?;
             // Tier-1 returns doubled magnitudes. Halve the step for
-            // irreversible
-            // dequantisation.
+            // irreversible dequantisation.
             let half_step = band.step / 2.0;
             for blk in tile.band_blocks(band) {
                 if !ctx.decode_block(band, blk, roi, cp.style.block_style)? {
@@ -1790,6 +1795,8 @@ pub(crate) fn read_packets(
             resolutions: &all,
             layers: u16::MAX,
         };
+        // A resumed read goes on with what the reads before it warned of,
+        // as `tier2::read` requires of its warnings.
         let mut w = Warnings::new(cs.mode);
         w.extend_from(&state.warnings);
         tier2::read(
@@ -1833,6 +1840,8 @@ pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
         }
         let rect = cs.siz.tile_rect(t);
         tile.layout(cs, rect, p)?;
+        // Reach needs only how many layers each precinct has whole, not
+        // the code-blocks' data.
         let none: Vec<Option<u8>> = vec![None; p.comps.len()];
         let styles: Vec<u8> = p.comps.iter().map(|c| c.style.block_style).collect();
         let keep = Keep {
@@ -2025,9 +2034,9 @@ fn widen_paths(paths: &mut [Path]) {
 }
 
 /// Whether the decode needs component `c` of tile `rect`. `wanted`
-/// selects output components; `joins` includes components required by the
-/// colour transform. An empty tile-component is needed only when that
-/// transform joins it to other components.
+/// says whether the decode outputs it; `joins` says whether the tile's
+/// colour transform joins a wanted component, so components 0-2 are all
+/// needed. An empty tile-component is needed only in that case.
 fn needs(siz: &Siz, rect: Rect, joins: bool, wanted: bool, c: usize) -> bool {
     let comp = siz.components[c];
     let samples_none = component_rect(rect, comp.dx.into(), comp.dy.into()).is_empty();
@@ -2165,7 +2174,9 @@ impl Parts<'_> {
             }
             return Ok(());
         }
-        // Mixed paths: each channel to bytes, then interleaved.
+        // Mixed paths: each channel to bytes, then interleaved. Only 8-bit
+        // unsigned components go straight into pixels, so the inverse DC
+        // level shift is 128 (T.800 G.1.2).
         for k in 0..channels {
             let c = first + k;
             let bytes = &mut self.bytes[k];
@@ -2244,6 +2255,7 @@ impl Parts<'_> {
                 }
             }
             Path::Irr16 => {
+                // Fixed-point samples carry `FIX - precision` fraction bits.
                 let shift = FIX - precision.min(FIX);
                 for (x, &v) in self.lines16[c][..width].iter().enumerate() {
                     if float {
@@ -2692,12 +2704,17 @@ fn fused_shape(
     area: Rect,
     conversion: Option<&Conversion>,
 ) -> Option<(PixelFormat, u32, u32)> {
+    // Naming components turns the JP2 component mapping off, as
+    // `image_channels` does.
     if let Some(h) = cs.jp2_header()
         && req.components.is_none()
         && (h.palette.is_some() || !h.channels.is_empty())
     {
         return None;
     }
+    // Only unsigned components are fused (below), which a conversion that
+    // keeps unsigned channels leaves as they are: the fused shape needs no
+    // conversion.
     if conversion.is_some_and(|c| !c.keeps_unsigned()) {
         return None;
     }

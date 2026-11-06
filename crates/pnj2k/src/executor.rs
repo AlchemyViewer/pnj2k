@@ -4,7 +4,8 @@
 
 /// Runs jobs for [`DecodeRequest::executor`](crate::DecodeRequest::executor).
 ///
-/// A decode submits [`threads`](Self::threads) jobs. One runs the inverse
+/// A decode submits up to [`threads`](Self::threads) jobs per tile, fewer
+/// for tiles with little code-block work. One runs the inverse
 /// transform; the others decode code-blocks ahead of it. Output does not
 /// depend on the executor, thread count or job order.
 ///
@@ -49,7 +50,7 @@ pub trait Executor: Sync {
 /// Starts scoped threads for each tile using [`std::thread::scope`].
 /// The first job runs on the caller's thread; other jobs get their own
 /// threads. Starting threads costs allocations and tens of microseconds,
-/// so small tiles use fewer workers and may run on the caller alone.
+/// so small tiles run on fewer threads, perhaps the caller's alone.
 /// A persistent pool, such as rayon with the `parallel` feature, avoids
 /// this startup cost.
 ///

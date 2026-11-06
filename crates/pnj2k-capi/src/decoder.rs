@@ -280,6 +280,9 @@ fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
             at(offset),
             0,
         ),
+        // InvalidSegment, DuplicateSegment, NoTileParts and TilePartOrder
+        // have no C kind, nor do variants added later: the message names
+        // each.
         _ => (PNJ2K_WARNING_OTHER, 0, 0, 0),
     }
 }
@@ -972,8 +975,9 @@ pub(crate) unsafe fn decode_planes(
 }
 
 /// Parses `data` and decodes it into one plane per component, preserving
-/// each component's size, precision and signedness without scaling to a
-/// pixel format. Lossy codestreams still give reconstructed samples.
+/// each component's size (the image's under `PNJ2K_UPSAMPLE`), precision
+/// and signedness without scaling to a pixel format. The output is exact
+/// for any Part 1 image unless the request sets `PNJ2K_FIXED_POINT`.
 /// `*out` is set to the planes, or to NULL on every failure; free them with
 /// `pnj2k_planes_free`.
 ///

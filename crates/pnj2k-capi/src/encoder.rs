@@ -222,9 +222,10 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
 /// the buffer, which `pnj2k_buffer_free` releases. Sets `data`, `len`,
 /// `capacity`, `release` and `release_user`. `enc` stores any error message.
 ///
-/// `out` is checked first. If both `data` and `release` are set, free the
-/// previous buffer before encoding again. Otherwise the call returns
-/// `PNJ2K_INVALID_ARGUMENT`. Failure leaves `out` unchanged.
+/// `out` is checked first. If it still holds an earlier encode's bytes
+/// (`data` and `release` both set), the call returns
+/// `PNJ2K_INVALID_ARGUMENT`; free them with `pnj2k_buffer_free` first.
+/// Failure leaves `out` unchanged.
 ///
 /// # Safety
 ///
@@ -333,7 +334,8 @@ fn deep_channels(src: &pnj2k_source, pixels: &[u8]) -> Result<Vec<Vec<u16>>, Fai
 /// precision and subsampling.
 ///
 /// Planar input cannot be resized or filled under alpha. Those requests
-/// return `PNJ2K_INVALID_REQUEST`. Opaque alpha channels are kept.
+/// return `PNJ2K_INVALID_REQUEST`. Opaque alpha channels are kept, whatever
+/// the params ask.
 ///
 /// # Safety
 ///

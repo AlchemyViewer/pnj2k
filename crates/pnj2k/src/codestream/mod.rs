@@ -284,8 +284,10 @@ impl Codestream {
     }
 
     /// Extends the parsed codestream with a longer prefix of the same data.
-    /// Headers are parsed again. Packet reading resumes at each tile's last
-    /// incomplete packet, so completed packets are not reread. Decodes and
+    /// Headers are parsed again. Packet reading resumes at each tile's first
+    /// incomplete packet, so completed packets are normally not reread; a
+    /// tile whose parameters, tile-parts or packed-header placement changed
+    /// is read again from its start. Decodes and
     /// [`reach`](Self::reach) with exactly `data` reuse the cached packets.
     ///
     /// ```
@@ -334,7 +336,7 @@ impl Codestream {
     /// full resolution. Counts through the last packet in that layer or any
     /// earlier layer. Scans packets once without decoding samples.
     ///
-    /// For an undamaged codestream, these are the shortest such prefixes,
+    /// For a whole, undamaged codestream, these are the shortest such prefixes,
     /// with an exception for PPM or PPT headers. A prefix ending before an
     /// SOP can retain a packet whose packed header a longer prefix cuts.
     ///
@@ -1022,6 +1024,8 @@ impl<'a> Parser<'a> {
             }
             self.poc_seen = true;
         }
+        // A header holds one COD and one QCD at most (T.800 A.6.1, A.6.4).
+        // A repeat replaces the first, so this looks before the parse does.
         let twice = match code {
             COD => p.cod.is_some(),
             QCD => p.qcd.is_some(),

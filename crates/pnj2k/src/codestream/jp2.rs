@@ -470,6 +470,7 @@ pub(crate) fn read(
             if !file_type {
                 check_file_type(data, pos, &b)?;
             }
+            // It follows the signature box directly (T.800 I.2.2).
             if pos != SIGNATURE.len() {
                 w.push(Warning::MisplacedBox {
                     kind: FTYP,

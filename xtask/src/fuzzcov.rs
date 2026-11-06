@@ -177,6 +177,8 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
         cmd.arg(subcommand)
             .arg(format!("--instr-profile={}", profdata.display()))
             .arg(format!("--ignore-filename-regex={IGNORE}"));
+        // llvm-cov takes the first binary bare, and each other after
+        // --object.
         for (i, object) in objects.iter().enumerate() {
             if i > 0 {
                 cmd.arg("--object");

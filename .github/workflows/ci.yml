@@ -77,7 +77,8 @@ jobs:
         with:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
-      # Build the standard library with the same sanitizer as the crate.
+      # rustc will not link sanitized crates with unsanitized ones, so build
+      # the standard library with the same sanitizer as the crate.
       # Naming the target keeps RUSTFLAGS off build scripts. Set the flags
       # per step so xtask does not receive them.
       - run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu -p pnj2k-capi --lib --tests --locked

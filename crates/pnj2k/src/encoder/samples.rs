@@ -152,6 +152,8 @@ impl Planes {
                 );
                 vector::ict_from_u8(level, l, cb, cr, px, n);
             } else if mct {
+                // Interleaved input is 8-bit, where `Kind::of` gives the
+                // reversible transform's components `I16` planes.
                 let p = &mut self.i;
                 let (a, rest) = p.split_at_mut(1);
                 let (b, c) = rest.split_at_mut(1);
@@ -193,9 +195,8 @@ impl Planes {
         for (c, comp) in image.comps.iter().enumerate() {
             let r = rects[c];
             let (dx, dy) = (u32::from(comp.dx), u32::from(comp.dy));
-            // Tile bounds use absolute component coordinates. Source rows start
-            // at
-            // the image's first sample on that component grid.
+            // Tile bounds use absolute component coordinates. Source rows
+            // start at the image's first sample on that component grid.
             let (cx0, cy0) = (image.x0.div_ceil(dx), image.y0.div_ceil(dy));
             let (lo, hi) = if comp.signed {
                 (

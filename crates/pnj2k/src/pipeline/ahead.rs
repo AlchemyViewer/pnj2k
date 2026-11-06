@@ -1,16 +1,19 @@
 //! Decodes code-blocks on worker threads before the transform needs them.
 //!
 //! Each subband has a [`Feed`] with up to [`SLOTS`] rows of code-blocks,
-//! in addition to the strip's own row. A shared work list orders blocks by
-//! row start within each subband's requested rows. Workers claim blocks and decode
-//! them into row slots using their own Tier-1 decoders. A slot can be reused
-//! after the transform consumes or passes its previous row.
+//! in addition to the strip's own row. One work list holds every subband's
+//! blocks, ordered by each row's position relative to its subband's
+//! requested rows, which approximates the order the transform needs them.
+//! Workers claim blocks and decode them into row slots using their own
+//! Tier-1 decoders. A slot can be reused after the transform takes or
+//! passes its previous row.
 //!
 //! When the transform needs a row, it takes the decoded blocks from the
 //! slot, decodes any unclaimed blocks itself, and waits for claimed blocks
 //! to finish. It reports block outcomes in order, so samples, warnings and
 //! errors match a single-threaded decode. If a requested row has already
-//! been passed or its slot reused, the transform decodes it again.
+//! been passed, or a later row holds its slot, the strip decodes it itself,
+//! as on one thread, and workers skip its unclaimed blocks.
 //!
 //! Workers wait for work only while the transform runs. An executor may
 //! run jobs in sequence. Workers scheduled before the transform decode
@@ -501,10 +504,9 @@ impl Ahead {
                     if let Some(job) = self.claim(&mut sched) {
                         break job;
                     }
-                    // A worker scheduled before the transform must return when
-                    // blocked,
-                    // so a sequential executor can eventually run the transform
-                    // job.
+                    // A worker scheduled before the transform must return
+                    // when blocked, so a sequential executor can eventually
+                    // run the transform job.
                     if !sched.running {
                         return;
                     }
@@ -533,7 +535,8 @@ impl Ahead {
         while sched.first < self.jobs.len() && sched.claimed[sched.first] {
             sched.first += 1;
         }
-        // Look past blocked rows for work in other subbands with free slots.
+        // Look past jobs whose rows cannot take a slot yet, for any row
+        // that holds a slot or can take one.
         let end = (sched.first + LOOK_AHEAD).min(self.jobs.len());
         for j in sched.first..end {
             if sched.claimed[j] {
@@ -592,10 +595,10 @@ impl Ahead {
         self.wake.notify_all();
     }
 
-    /// Copies row `k` from `feed` into the strip's `samples` if the row is
-    /// available for decoding ahead. The transform's Tier-1 decoder handles
-    /// unclaimed blocks. Reports all block outcomes in single-threaded order.
-    /// Returns false if the strip must decode the row itself.
+    /// Swaps decoded row `k` of `feed` into the strip's `samples`. Decodes
+    /// the row's unclaimed blocks with the transform's Tier-1 decoder and
+    /// waits for claimed ones. Reports all block outcomes in single-threaded
+    /// order. Returns false if the strip must decode the row itself.
     pub(crate) fn take<T: Lane>(
         &self,
         feed: u32,

@@ -691,7 +691,9 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
                     image.channels,
                 )),
                 (samples, _) => {
-                    // Planar components, one a channel.
+                    // ImageRef takes 8-bit samples at the grid's origin
+                    // only, so 16-bit samples or `--origin` go as planar
+                    // components, one a channel.
                     let u8s: Vec<Vec<u8>>;
                     let u16s: Vec<Vec<u16>>;
                     let planes: Vec<ComponentSamples<'_>> = match samples {

@@ -2607,8 +2607,9 @@ void pnj2k_image_free(struct pnj2k_image *image);
 
 /**
  * Parses `data` and decodes it into one plane per component, preserving
- * each component's size, precision and signedness without scaling to a
- * pixel format. Lossy codestreams still give reconstructed samples.
+ * each component's size (the image's under `PNJ2K_UPSAMPLE`), precision
+ * and signedness without scaling to a pixel format. The output is exact
+ * for any Part 1 image unless the request sets `PNJ2K_FIXED_POINT`.
  * `*out` is set to the planes, or to NULL on every failure; free them with
  * `pnj2k_planes_free`.
  *
@@ -2700,9 +2701,10 @@ const char *pnj2k_encoder_last_error(const struct pnj2k_encoder *enc);
  * the buffer, which `pnj2k_buffer_free` releases. Sets `data`, `len`,
  * `capacity`, `release` and `release_user`. `enc` stores any error message.
  *
- * `out` is checked first. If both `data` and `release` are set, free the
- * previous buffer before encoding again. Otherwise the call returns
- * `PNJ2K_INVALID_ARGUMENT`. Failure leaves `out` unchanged.
+ * `out` is checked first. If it still holds an earlier encode's bytes
+ * (`data` and `release` both set), the call returns
+ * `PNJ2K_INVALID_ARGUMENT`; free them with `pnj2k_buffer_free` first.
+ * Failure leaves `out` unchanged.
  *
  * # Safety
  *
@@ -2725,7 +2727,8 @@ pnj2k_status pnj2k_encode(struct pnj2k_encoder *enc,
  * precision and subsampling.
  *
  * Planar input cannot be resized or filled under alpha. Those requests
- * return `PNJ2K_INVALID_REQUEST`. Opaque alpha channels are kept.
+ * return `PNJ2K_INVALID_REQUEST`. Opaque alpha channels are kept, whatever
+ * the params ask.
  *
  * # Safety
  *

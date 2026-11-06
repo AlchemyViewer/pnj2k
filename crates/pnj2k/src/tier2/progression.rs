@@ -234,6 +234,8 @@ impl<'s> Order<'s> {
         }
         let max_res = t.comps.iter().map(|c| c.levels + 1).max().unwrap_or(0);
         let n = t.comps.len() as u16;
+        // Every volume's layers start at 0, and `emit` passes over the
+        // packets earlier volumes gave: no packet repeats (T.800 B.12.2).
         let mut i = 0;
         while let Some(v) = self.volume(i, n, max_res) {
             i += 1;
@@ -337,9 +339,9 @@ impl<'s> Order<'s> {
         cursors.clear();
         heap.clear();
         let (tx0, ty0) = (u64::from(self.tile.x0), u64::from(self.tile.y0));
-        // Keep only the next precinct of each resolution in the heap. Advancing
-        // its cursor preserves raster order without scanning reference-grid
-        // points.
+        // Keep only the next precinct of each component-resolution in the
+        // heap. Advancing its cursor preserves raster order without scanning
+        // reference-grid points.
         for &(r, c, ri) in pairs.iter() {
             let tc = t.comps[usize::from(c)];
             let rr = t.resolutions[ri as usize];
@@ -384,8 +386,8 @@ impl<'s> Order<'s> {
             }
         }
         // All selected precincts reached this layer count. A callback that
-        // stops
-        // early returns above, before these shared lower bounds advance.
+        // stops early returns above, before these shared lower bounds
+        // advance.
         for cur in cursors.iter() {
             let low = &mut low[cur.ri as usize];
             *low = (*low).max(v.layers);

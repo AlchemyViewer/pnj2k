@@ -1,6 +1,6 @@
 //! Tier-1 encoder for T.800 Annex D. Records each pass's cumulative byte
-//! length and distortion reduction. Without style flags, all passes share
-//! one MQ codeword.
+//! length and the distortion that pass removes. Without BYPASS or TERMALL,
+//! all passes share one MQ codeword.
 //!
 //! With selective arithmetic coding bypass, the first ten passes share an
 //! MQ segment. Starting at the fifth coded bit-plane, significance
@@ -9,7 +9,8 @@
 //! over unless RESET is set. See D.6 and Table D.9.
 //!
 //! Segments are terminated and trimmed to the bytes their last pass needs.
-//! Predictable termination retains the full termination pattern from D.4.2.
+//! Predictable termination retains the full termination pattern from D.4.2
+//! (MQ) or D.6 (raw).
 //!
 //! The encoder shares context words and tables with [`crate::tier1::fast`].
 //! It uses padding instead of edge tests and scans stripe columns 16 at a
@@ -166,8 +167,12 @@ impl Coder {
         let stripes = h.div_ceil(4);
         let stride = w + 2;
         self.words.clear();
+        // A padding stripe above and below, a padding column either side,
+        // and spare words for the 16-word loads in `columns` that run past
+        // the last row's end.
         self.words.resize((stripes + 2) * stride + 64, 0);
         let short = h % 4;
+        // Row r's visit flag is bit 28 + r: these are rows `short` to 3.
         let outside = if short == 0 {
             0
         } else {
@@ -179,6 +184,7 @@ impl Coder {
             let row = stripes * stride + 1;
             self.words[row..row + w].fill(outside);
         }
+        // LL and LH share zero coding contexts (Table D.1).
         let zc = match job.orient {
             Orient::Ll | Orient::Lh => &ZC[0],
             Orient::Hl => &ZC[1],
@@ -469,7 +475,6 @@ impl<M: Magnitude> Block<'_, M> {
                     });
                 }
             }
-            // A cleanup pass is always arithmetic coded.
             Kind::Cleanup => debug_assert!(false, "a cleanup pass is never raw"),
         }
     }
@@ -508,6 +513,9 @@ impl<M: Magnitude> Block<'_, M> {
                         self.cleanup(mq, out, cx, s, row + x, x);
                         false
                     });
+                    // Cleanup is the plane's last pass: the stripe's visit
+                    // flags clear for the next plane, save those marking
+                    // rows outside the block.
                     let keep = if s + 1 == self.stripes {
                         !VISITED_ALL | self.outside
                     } else {

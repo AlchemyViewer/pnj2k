@@ -113,6 +113,7 @@ fn profile_0(p: &Parsed<'_>) -> [Option<&'static str>; 13] {
     let components = || siz.components.iter();
     let image_ll = || {
         let (width, height) = (u64::from(siz.x1 - siz.x0), u64::from(siz.y1 - siz.y0));
+        // Table A.45 bounds the LL band of components 0 to 3 only.
         first.comps.iter().take(4).any(|c| {
             let levels = c.style.levels;
             ll_over_128(width, levels) || ll_over_128(height, levels)

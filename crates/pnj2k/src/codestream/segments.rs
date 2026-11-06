@@ -196,6 +196,8 @@ pub(crate) fn check_siz<'a>(
     if x1 <= x0 || y1 <= y0 {
         return Err(invalid("SIZ image size"));
     }
+    // The tile grid starts at or before the image area, and tile 0 holds
+    // at least one of its points (T.800 Equations B-3 and B-4).
     if tw == 0 || th == 0 || tx0 > x0 || ty0 > y0 {
         return Err(invalid("SIZ tile grid"));
     }
@@ -204,6 +206,7 @@ pub(crate) fn check_siz<'a>(
     {
         return Err(invalid("SIZ tile grid"));
     }
+    // Csiz is 1 to 16 384 (T.800 Table A.9).
     if count == 0 || count > 16384 {
         return Err(invalid("SIZ component count"));
     }
@@ -219,6 +222,7 @@ pub(crate) fn check_siz<'a>(
     let tiles_x = (u64::from(x1 - tx0)).div_ceil(u64::from(tw));
     let tiles_y = (u64::from(y1 - ty0)).div_ceil(u64::from(th));
     let tiles = tiles_x * tiles_y;
+    // Isot numbers tiles 0 to 65 534 (T.800 Table A.5).
     if tiles > 65535 {
         return Err(invalid("SIZ tile count"));
     }
@@ -229,6 +233,7 @@ pub(crate) fn check_siz<'a>(
         .ok_or(invalid("SIZ length"))?
         .as_chunks::<3>();
     for &[s, dx, dy] in components {
+        // Ssiz gives 1 to 38 bits (T.800 Table A.11).
         if (s & 0x7F) + 1 > 38 {
             return Err(invalid("SIZ component precision"));
         }

@@ -554,9 +554,9 @@ fn rejected_encodes_do_not_copy_large_parameters() {
 }
 
 /// Checks peak memory at the smallest limits that permit a decode.
-/// Counts all four threads for parallel decodes. Combined memory must fit
-/// `max_decoded_bytes` plus `max_layout_bytes`, whether output is direct
-/// pixels, pixels interleaved from planes, or component planes.
+/// Peak memory must fit `max_decoded_bytes` plus `max_layout_bytes`, plus
+/// the four threads' own running cost for parallel decodes, whether output
+/// is direct pixels, pixels interleaved from planes, or component planes.
 ///
 /// Covers whole images and regions, square images, wide and tall strips,
 /// and whole-tile decoding caused by an ROI shift.
@@ -779,9 +779,9 @@ fn four_threads_running() -> u64 {
 }
 
 /// Checks each decode in `decodes` against the smallest limits that let
-/// it succeed with a fresh decoder. Combined sample and layout memory
-/// must fit those limits. Parallel decodes may also use `running` bytes
-/// for four live threads. `name` identifies this single-tile stream.
+/// it succeed with a fresh decoder. Peak heap held during the decode must
+/// fit the sum of those limits. Parallel decodes may also use `running`
+/// bytes for four live threads. `name` labels the stream in messages.
 fn holds_within_limits(name: &str, data: &[u8], decodes: &[(&str, Decode)], running: u64) {
     let layout = least_limit(data, Limits::max_layout_bytes, &|cs| {
         Decoder::new()

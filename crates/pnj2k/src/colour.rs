@@ -7,10 +7,11 @@
 //! colour space's zero. The inverse IEC 61966-2-1 Amd 1 matrix converts sYCC
 //! to sRGB.
 //!
-//! Restricted ICC profiles apply curves and a matrix to produce XYZ under
-//! D50. Bradford adaptation converts to D65, then the IEC 61966-2-1 matrix
-//! and curve produce sRGB. See J.8.3. Arithmetic uses `f64`, with one final
-//! rounding to the output depth.
+//! A three-component restricted ICC profile applies its curves and matrix
+//! to produce XYZ under D50. Bradford adaptation converts to D65, then the
+//! IEC 61966-2-1 matrix and curve produce sRGB. A monochrome profile's grey
+//! curve gives luminance, which the sRGB curve encodes. See J.8.3.
+//! Arithmetic uses `f64`, with one final rounding to the output depth.
 
 mod icc;
 

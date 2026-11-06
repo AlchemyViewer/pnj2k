@@ -7,9 +7,10 @@
 //!
 //! Calls must return a defined status and never `PNJ2K_INTERNAL`, which
 //! reports a caught panic. Decoder and encoder error messages must be set
-//! exactly when calls fail. Struct sizes must use whole words. Successful
-//! struct outputs zero bytes beyond known fields. Failed calls preserve
-//! image and buffer structs and leave object output pointers NULL.
+//! exactly when calls fail. A `struct_size` that is not a whole number of
+//! words must be refused. Successful struct outputs zero bytes beyond
+//! known fields. Failed calls preserve image and buffer structs and leave
+//! object output pointers NULL.
 //!
 //! Twice the input's first byte gives the number of following bytes used
 //! to choose calls. With no choice bytes, defaults decode the remaining

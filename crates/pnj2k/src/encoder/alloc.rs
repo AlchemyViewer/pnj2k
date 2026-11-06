@@ -10,8 +10,10 @@
 //! headers and every packet, including empty packets. Packet headers are
 //! sized by running the same tag-tree and length codes used for writing.
 //! The search aims to fit within a tolerance below the target, then a fill
-//! adds further hull points, steepest first, while they fit. If headers and
-//! earlier layers already exceed the target, the layer adds no new passes.
+//! offers each block its next hull point, steepest first, keeping those
+//! that fit, for a bounded number of trials. If headers, earlier layers and
+//! this layer's empty packets already exceed the target, the layer adds no
+//! new passes.
 //!
 //! A layer's packets are sized precinct by precinct, in whatever order: a
 //! packet's header depends only on the packets of its precinct's earlier
@@ -578,9 +580,8 @@ impl Allocator {
             let before = self.forced[i];
             self.forced[i] = k as u8 + 1;
             // Adding passes can also grow packet headers. Measure the whole
-            // layer
-            // before keeping a candidate that passed the payload-only size
-            // check.
+            // layer before keeping a candidate that passed the payload-only
+            // size check.
             let size = self.layer(coded, l, t, false) as i64;
             if size <= room {
                 used = size;
@@ -589,8 +590,7 @@ impl Allocator {
             }
             tries += 1;
             // Each trial rebuilds packet headers. Bound that work even when
-            // many
-            // small improvements fit the remaining bytes.
+            // many small improvements fit the remaining bytes.
             if tries >= TRIES || room - used < 2 {
                 break;
             }
@@ -702,7 +702,10 @@ impl Allocator {
             let tree = tile.precinct_bands + precinct.bands as usize + b - self.tree_base;
             (pb, tree, &coded.bands[tile.bands + res.bands as usize + b])
         };
-        // What each block takes, and whether any takes anything.
+        // What each block takes, and whether any takes anything. Blocks
+        // first included in this layer lower their inclusion leaves before
+        // any leaf is coded: a node holds its leaves' least (B.10.2), so
+        // coding one block reads values its neighbours set.
         let mut any = false;
         for b in 0..usize::from(res.band_count) {
             let (pb, tree, band) = band_of(b);
@@ -726,11 +729,14 @@ impl Allocator {
         } else {
             &[]
         };
+        // An SOP marker segment is six bytes (A.8.1). It is counted here but
+        // written with the tile-part, outside the slot.
         let sop = if self.markers.contains(Markers::SOP) {
             6
         } else {
             0
         };
+        // The header's first bit says whether the packet is empty (B.10.3).
         if !any {
             bits.put(0);
             bits.finish();
@@ -759,6 +765,8 @@ impl Allocator {
                         if new == 0 {
                             continue;
                         }
+                        // No value reaches this threshold, so P is coded in
+                        // full (B.10.5).
                         st.zero_planes[tree].encode(bits, lx, ly, u32::MAX);
                     } else {
                         bits.put(u32::from(new > 0));
@@ -790,6 +798,9 @@ impl Allocator {
                     } else {
                         pieces.push((new, bytes));
                     }
+                    // Each length takes Lblock + floor(log2 passes) bits
+                    // (B-19). One Lblock serves every segment, raised once
+                    // before the first until each length fits (B.10.7.2).
                     let log = |take: u32| 31 - take.leading_zeros();
                     let mut lblock = u32::from(sent.lblock);
                     while pieces

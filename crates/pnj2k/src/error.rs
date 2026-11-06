@@ -23,12 +23,12 @@ pub enum Error {
     Invalid {
         /// What is wrong.
         what: &'static str,
-        /// Byte offset of the offending marker segment or box. Errors involving
-        /// missing main-header fields or incompatible segments, such as missing
-        /// COD or QCD or combined PPM and PPT, use the codestream's start.
-        /// Other errors without one offending segment use zero, including a
-        /// missing codestream box, invalid palette mapping or missing
-        /// quantisation step.
+        /// Byte offset of the offending marker segment or box. Errors about
+        /// missing or incompatible main-header segments, such as missing COD
+        /// or QCD or combined PPM and PPT, use the codestream's start. Other
+        /// errors without one offending segment use zero, including a
+        /// missing codestream box, a component mapping naming a missing
+        /// component or palette column, or a missing quantisation step.
         offset: usize,
     },
     /// The data needs something outside Part 1 and its JP2 file format, or
@@ -321,6 +321,8 @@ pub enum Warning {
     /// - Channel definitions name a missing channel, omit a channel or
     ///   colour, or assign the same type and association to distinct
     ///   channels without an unspecified field. See I.5.3.6.
+    /// - A JP2 header box after the codestream box cannot be read. The
+    ///   decoder ignores it.
     ///
     /// Definitions are read as supplied. Definitions for missing channels
     /// are ignored.

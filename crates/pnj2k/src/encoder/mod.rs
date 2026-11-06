@@ -788,6 +788,9 @@ impl Working {
             if t == 0 {
                 header_bytes = at + done.header_bytes;
             }
+            // Each tile is allocated as though alone and written whole, so
+            // a layer's end sums every tile's bytes through that layer
+            // rather than marking a place in the codestream.
             for (l, e) in done.ends.iter().enumerate() {
                 ends[l] += e;
                 thresholds[l] = thresholds[l].max(done.thresholds[l]);
@@ -976,9 +979,9 @@ impl Working {
     /// An LL block codes every pass. Other blocks stop after a bit-plane
     /// whose slope falls an octave below the bound.
     ///
-    /// For irreversible blocks, quality `cap` sets the hull's minimum slope.
-    /// It estimates the image's unweighted mean squared error, then applies
-    /// the band's weight to compare against the weighted slopes. If `code`
+    /// For irreversible blocks, quality `cap`, an unweighted mean squared
+    /// error, sets the hull's minimum slope. The cap is scaled by the band's
+    /// visual weight so it compares against the weighted slopes. If `code`
     /// is false, only quantisation and bit-plane counting run.
     #[allow(clippy::too_many_arguments)]
     fn code_tile(
@@ -1358,6 +1361,9 @@ impl Working {
                             }
                         }
                     }
+                    // The OR of the background's magnitudes has their
+                    // highest plane: its bit length, less the fraction bits
+                    // irreversible magnitudes carry, is the bit-plane count.
                     most[c] = most[c].max((64 - or.leading_zeros()).saturating_sub(frac));
                 }
             }
@@ -1796,8 +1802,8 @@ fn colour_weight(mct: bool, irreversible: bool, c: usize) -> f64 {
 /// [`Weighting::Distance`] squares Annex J's contrast-sensitivity weights.
 /// It uses Table J.25 for colour-transform components and Table J.24 for
 /// greyscale. [`Weighting::Chroma`] uses [`CHROMA_WEIGHTS`] for chroma and
-/// 1 for luminance. Explicit `EncodeParams::chroma_weights` override the
-/// chroma weights.
+/// 1 for luminance. Explicit `EncodeParams::chroma_weights` replace either
+/// weighting: chroma bands take them and every other band takes 1.
 ///
 /// Data, normal maps, reversible components and LL bands have weight 1.
 /// Alpha also has weight 1, since its edges remain visible at every distance.

@@ -255,6 +255,7 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
             }
             return;
         }
+        // Psot counts from the SOT marker's first byte (T.800 A.4.2).
         match usize::try_from(psot).ok().and_then(|p| sot.checked_add(p)) {
             Some(p) => pos = p,
             None => return,

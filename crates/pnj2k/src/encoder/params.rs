@@ -686,10 +686,11 @@ impl EncodeParams {
 
     /// Precinct sizes as width and height exponents, 2^x by 2^y, from the
     /// lowest resolution up; the last pair repeats for later resolutions.
-    /// Exponents range from 0 to 15, and must be at least 1 above the lowest
-    /// resolution. An empty list uses the implicit exponents (15, 15) at
-    /// every resolution (T.800 Tables A.13 and A.23). A resolution crossing
-    /// those precinct boundaries has more than one precinct.
+    /// Exponents range from 0 to 15, and must be at least 1 at every
+    /// resolution above the lowest. An empty list uses the implicit
+    /// exponents (15, 15) at every resolution (T.800 Tables A.13 and A.23).
+    /// A resolution crossing those precinct boundaries has more than one
+    /// precinct.
     #[must_use]
     pub fn precincts(mut self, exponents: &[(u8, u8)]) -> Self {
         self.precincts = exponents.to_vec();
@@ -773,7 +774,7 @@ impl EncodeParams {
         self
     }
 
-    /// A region of interest, coded first.
+    /// A region of interest, prioritised by maxshift (see [`Roi`]).
     #[must_use]
     pub fn roi(mut self, roi: Roi) -> Self {
         self.roi = Some(roi);
@@ -959,6 +960,8 @@ impl EncodeParams {
                 }
             }
         }
+        // Table A.32 has each change cover a resolution, a component and a
+        // layer, with REpoc at most 33 and CEpoc at most 16,384.
         for (i, pc) in self.progression_changes.iter().enumerate() {
             if pc.resolutions.start >= pc.resolutions.end
                 || pc.components.start >= pc.components.end
@@ -976,6 +979,7 @@ impl EncodeParams {
         if self.progression_changes.len() > 255 * 255 {
             return bad("more progression changes than POC marker segments hold".to_owned());
         }
+        // A codestream uses one or the other (T.800 Table A.2, note c).
         if self.markers.contains(Markers::PPM) && self.markers.contains(Markers::PPT) {
             return bad("packed packet headers in both the main header (PPM) and the tile-part headers (PPT)".to_owned());
         }

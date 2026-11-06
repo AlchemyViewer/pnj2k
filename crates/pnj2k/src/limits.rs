@@ -29,8 +29,9 @@ pub(crate) fn held<T>(v: &Vec<T>) -> u64 {
 /// limit sample memory through [`DecodeRequest::reduce`](crate::DecodeRequest::reduce)
 /// or [`DecodeRequest::region`](crate::DecodeRequest::region).
 ///
-/// Sample memory includes the requested output and transform lines,
-/// within [`max_decoded_bytes`](Self::max_decoded_bytes). Each touched tile
+/// Such a decode holds samples for its output and the transform's few
+/// lines across it, not for the whole image, within
+/// [`max_decoded_bytes`](Self::max_decoded_bytes). Each touched tile
 /// still needs its complete layout, within [`max_code_blocks`](Self::max_code_blocks)
 /// and [`max_layout_bytes`](Self::max_layout_bytes). Components too deep
 /// for line-based synthesis require whole-tile decoding.

@@ -7,9 +7,9 @@
 //! behind parameter bytes that decode it at full resolution in lenient
 //! mode; `encode` reads images, not codestreams, and is left alone. A seed
 //! is named after its directory and file, so seeding again overwrites the
-//! same seeds and keeps the rest of a corpus. Files larger than `--max-bytes` are skipped: libFuzzer sizes
-//! its inputs by its corpus, and the targets' limits refuse such images
-//! anyway.
+//! same seeds and keeps the rest of a corpus. Files larger than
+//! `--max-bytes` are skipped: libFuzzer sizes its inputs by its corpus,
+//! and the targets' limits refuse such images anyway.
 
 use std::fs;
 use std::path::{Path, PathBuf};
