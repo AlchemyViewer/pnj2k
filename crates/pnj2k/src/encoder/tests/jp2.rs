@@ -199,6 +199,11 @@ fn a_palette_image_decodes_through_its_palette() {
     let got = header_of(&bytes);
     assert_eq!(got.palette, Some(palette));
     assert_eq!(got.mapping, mapping);
+    // NE, NPC and B, then entry 0: 0, then -2048 as 12 bits padded above
+    // with zeros (T.800 I.5.3.4), then 0.
+    let pclr = bytes.windows(4).position(|w| w == b"pclr").unwrap() + 4;
+    assert_eq!(bytes[pclr..pclr + 6], [0, 8, 3, 7, 0x8B, 0]);
+    assert_eq!(bytes[pclr + 6..pclr + 10], [0x00, 0x08, 0x00, 0x00]);
     assert_eq!(got.colour, [Colour::SRGB]);
     assert_eq!(got.bits_per_component, 2);
     // The channels are the palette's columns, looked up.
@@ -244,7 +249,10 @@ fn an_alpha_channel_dropped_takes_its_definition_with_it() {
             .unwrap();
         let got = header_of(&bytes);
         assert_eq!(got.components, 3);
-        assert_eq!(got.channels, defs[..3]);
+        // R, G and B in order are what a reader assumes, so T.800 I.5.3.6
+        // has no channel definition box say so.
+        assert_eq!(got.channels, []);
+        assert!(!bytes.windows(4).any(|w| w == b"cdef"));
         assert_eq!(got.colour, [Colour::SRGB]);
     }
     // Kept, the channel keeps it.
@@ -252,6 +260,38 @@ fn an_alpha_channel_dropped_takes_its_definition_with_it() {
         .encode(&image)
         .unwrap();
     assert_eq!(header_of(&bytes).channels, defs);
+}
+
+#[test]
+fn channel_definitions_of_colours_in_order_write_no_box() {
+    let (w, h) = (8u32, 8u32);
+    let rgb = texture(w, h, 3, 5);
+    let image = ImageRef::new(&rgb, w, h, (w * 3) as usize, 3);
+    let encode = |defs: &[ChannelDefinition]| {
+        let jp2 = Jp2::new().channels(defs);
+        Encoder::new(EncodeParams::new().jp2(jp2))
+            .encode(&image)
+            .unwrap()
+    };
+    let in_order = [
+        ChannelDefinition::new(0, ChannelDefinition::COLOUR, 1),
+        ChannelDefinition::new(1, ChannelDefinition::COLOUR, 2),
+        ChannelDefinition::new(2, ChannelDefinition::COLOUR, 3),
+    ];
+    // Given whole, or in part and completed, the definitions only restate
+    // the order a reader assumes.
+    for defs in [&in_order[..], &in_order[..1]] {
+        let bytes = encode(defs);
+        assert!(!bytes.windows(4).any(|w| w == b"cdef"), "{defs:?}");
+        assert_eq!(header_of(&bytes).channels, []);
+    }
+    // Reordered, the box says so.
+    let swapped = [
+        ChannelDefinition::new(0, ChannelDefinition::COLOUR, 2),
+        ChannelDefinition::new(1, ChannelDefinition::COLOUR, 1),
+        ChannelDefinition::new(2, ChannelDefinition::COLOUR, 3),
+    ];
+    assert_eq!(header_of(&encode(&swapped)).channels, swapped);
 }
 
 #[test]
@@ -335,6 +375,17 @@ fn headers_t800_does_not_allow_are_refused() {
     // Palettes without a mapping, of no entries or too many, of values
     // outside their columns, and mappings past the components or columns.
     refused(&grey, 1, Jp2::new().palette(palette(), &[]));
+    // More channels than a channel definition box can describe, refused
+    // as that rather than as a missing mapping.
+    let long = vec![ComponentMapping::palette(0, 0); 65_536];
+    let image = ImageRef::new(&grey, w, h, w as usize, 1);
+    match Encoder::new(EncodeParams::new().jp2(Jp2::new().palette(palette(), &long))).encode(&image)
+    {
+        Err(Error::InvalidParameter(m)) => {
+            assert!(m.contains("65536 channels"), "{m}");
+        }
+        other => panic!("{other:?}"),
+    }
     refused(
         &grey,
         1,

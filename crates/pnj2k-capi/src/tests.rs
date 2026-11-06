@@ -2868,12 +2868,16 @@ fn jp2_params_write_a_jp2_file() {
             palette_column: c,
         })
         .collect();
-    let channels: Vec<pnj2k_channel_definition> = (0..3)
-        .map(|c| pnj2k_channel_definition {
+    // Green and red swapped: colours in order would write no box (T.800
+    // I.5.3.6).
+    let channels: Vec<pnj2k_channel_definition> = [2, 1, 3]
+        .into_iter()
+        .zip(0..)
+        .map(|(association, c)| pnj2k_channel_definition {
             struct_size: size_of::<pnj2k_channel_definition>(),
             channel: c,
             kind: 0,
-            association: c + 1,
+            association,
             reserved: 0,
         })
         .collect();
@@ -2908,7 +2912,13 @@ fn jp2_params_write_a_jp2_file() {
         (4, &values[..])
     );
     assert_eq!(hdr.mapping.len(), 3);
-    assert_eq!(hdr.channels.len(), 3);
+    assert_eq!(
+        hdr.channels
+            .iter()
+            .map(|c| (c.channel, c.kind, c.association))
+            .collect::<Vec<_>>(),
+        [(0, 0, 2), (1, 0, 1), (2, 0, 3)]
+    );
     assert_eq!(
         hdr.display_resolution,
         Some(pnj2k::Resolution::new((72, 1, -2), (96, 2, 1)))

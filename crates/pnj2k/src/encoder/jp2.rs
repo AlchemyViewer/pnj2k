@@ -75,10 +75,12 @@ impl Jp2 {
     /// its definition is omitted. See
     /// [`EncodeParams::drop_opaque_alpha`](super::EncodeParams::drop_opaque_alpha).
     ///
-    /// Undefined channels are assigned unclaimed colours in order, then no
-    /// colour association once all colours have channels. This defines every
-    /// channel and colour as T.800 I.5.3.6 requires, so supplying only the
-    /// alpha definition is sufficient.
+    /// Undefined channels are assigned unclaimed colours in order, then the
+    /// unspecified type and no association once all colours have channels.
+    /// This defines every channel and colour as T.800 I.5.3.6 requires, so
+    /// supplying only the alpha definition is sufficient. Definitions that
+    /// give each colour its channel in order, and nothing else, write no
+    /// box, as I.5.3.6 requires.
     #[must_use]
     pub fn channels(mut self, channels: &[ChannelDefinition]) -> Self {
         self.channels = channels.to_vec();
@@ -113,6 +115,8 @@ impl Jp2 {
         let h = self.header(siz, dropped)?;
         let mut out = SIGNATURE.to_vec();
         write_box(&mut out, b"ftyp", |b| {
+            // The brand, minor version 0, and a compatibility list of JP2
+            // alone (Table I.4).
             b.extend_from_slice(b"jp2 ");
             b.extend_from_slice(&0u32.to_be_bytes());
             b.extend_from_slice(b"jp2 ");
@@ -122,6 +126,7 @@ impl Jp2 {
                 b.extend_from_slice(&h.height.to_be_bytes());
                 b.extend_from_slice(&h.width.to_be_bytes());
                 b.extend_from_slice(&h.components.to_be_bytes());
+                // The last byte, IPR, says the file has no IPR box.
                 b.extend_from_slice(&[
                     h.bits_per_component,
                     h.compression,
@@ -132,6 +137,7 @@ impl Jp2 {
             if !h.component_bits.is_empty() {
                 write_box(b, b"bpcc", |b| b.extend_from_slice(&h.component_bits));
             }
+            // METH, then PREC and APPROX, which JP2 has 0 (Table I.11).
             write_box(b, b"colr", |b| match &h.colour[0] {
                 Colour::Enumerated(space) => {
                     b.extend_from_slice(&[1, 0, 0]);
@@ -149,9 +155,13 @@ impl Jp2 {
                     for &(precision, signed) in &p.columns {
                         b.push((precision - 1) | u8::from(signed) << 7);
                     }
+                    // Each value in its column's bits rounded up to whole
+                    // bytes, held in the low-order bits and padded with
+                    // zeros above them, signed or not (T.800 I.5.3.4).
                     for entry in p.values.chunks(p.columns.len()) {
                         for (&v, &(precision, _)) in entry.iter().zip(&p.columns) {
                             let n = usize::from(precision).div_ceil(8);
+                            let v = v as u64 & ((1 << precision) - 1);
                             b.extend_from_slice(&v.to_be_bytes()[8 - n..]);
                         }
                     }
@@ -210,6 +220,8 @@ impl Jp2 {
         let n = comps.len();
         let bits = |c: &crate::Component| (c.precision - 1) | u8::from(c.signed) << 7;
         let same = comps.iter().all(|c| bits(c) == bits(&comps[0]));
+        // BPC is 255 where the components differ, sending a reader to the
+        // bits-per-component box; C is always 7 (T.800 I.5.3.1).
         let mut h = Jp2Header {
             width: siz.x1 - siz.x0,
             height: siz.y1 - siz.y0,
@@ -237,6 +249,8 @@ impl Jp2 {
             }
             None => n,
         };
+        // An opaque alpha is dropped from the end, so its definition is the
+        // one numbered one past the channels left.
         h.channels = self
             .channels
             .iter()
@@ -258,6 +272,7 @@ impl Jp2 {
                 )));
             }
         }
+        // Types 1 and 2: opacity and premultiplied opacity (Table I.16).
         let opacity = h
             .channels
             .iter()
@@ -288,6 +303,17 @@ impl Jp2 {
             }
         }
         complete_channels(&mut h.channels, channels, colours)?;
+        // Colour channels alone, in their colours' order, are what a reader
+        // assumes without the box, which then shall not exist (T.800
+        // I.5.3.6).
+        if channels == colours
+            && h.channels.iter().all(|c| {
+                c.kind == ChannelDefinition::COLOUR
+                    && usize::from(c.association) == usize::from(c.channel) + 1
+            })
+        {
+            h.channels.clear();
+        }
         for (what, r) in [
             ("capture", h.capture_resolution),
             ("display", h.display_resolution),
@@ -402,10 +428,17 @@ fn check_palette(p: &Palette, mapping: &[ComponentMapping], n: usize) -> Result<
             )));
         }
     }
-    if mapping.is_empty() || mapping.len() > usize::from(u16::MAX) {
+    if mapping.is_empty() {
         return Err(invalid(
             "a palette without a component mapping (T.800 I.5.3.5)".to_owned(),
         ));
+    }
+    if mapping.len() > usize::from(u16::MAX) {
+        return Err(invalid(format!(
+            "a component mapping of {} channels: at most 65,535, as many as a \
+             channel definition box describes (T.800 Table I.19)",
+            mapping.len()
+        )));
     }
     for m in mapping {
         if usize::from(m.component) >= n

@@ -94,6 +94,28 @@ fn tile_parts_follow_their_index_across_tiles_and_tlm_lists_them() {
 }
 
 #[test]
+fn tlm_takes_two_byte_tile_indices_past_255_tiles() {
+    // 15 by 17 tiles, then 16 by 16: an 8-bit Ttlm runs 0 to 254 (T.800
+    // Table A.33), so the 256th tile needs 16 bits.
+    for (w, h, st) in [(60u32, 68u32, 1u8), (64, 64, 2)] {
+        let px = texture(w, h, 1, 6);
+        let image = ImageRef::new(&px, w, h, w as usize, 1);
+        let params = EncodeParams::new()
+            .tiles(Tiles::new(4, 4))
+            .markers(Markers::TLM);
+        let bytes = Encoder::new(params).encode(&image).unwrap();
+        let at = bytes.windows(2).position(|b| b == [0xFF, 0x55]).unwrap();
+        assert_eq!(bytes[at + 5] >> 4 & 3, st, "{w}x{h}");
+        let parts = tile_parts(&bytes);
+        assert_eq!(parts.len(), (w * h / 16) as usize);
+        assert_eq!(
+            tlm(&bytes),
+            parts.iter().map(|&(t, _, _, l)| (t, l)).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn layers_land_on_their_targets_across_tiles() {
     let (w, h) = (256u32, 192u32);
     let px = texture(w, h, 3, 2);

@@ -77,6 +77,8 @@ pub(crate) fn main_header(
     body.push(u8::from(plan.mct));
     spcod(&mut body, &first.style, first.precincts);
     marker(out, 0xFF52, &body);
+    // Ccoc, Cqcc, Crgn and CSpoc take two bytes where Csiz passes 256
+    // (Tables A.22, A.31, A.24 and A.32).
     let wide = siz.components.len() > 256;
     let comp_bytes = |body: &mut Vec<u8>, c: usize| {
         if wide {
@@ -148,6 +150,9 @@ pub(crate) fn main_header(
         for (z, chunk) in tiles.chunks(tlm_per_segment(st)).enumerate() {
             body.clear();
             body.push(z as u8);
+            // Stlm: ST, Ttlm's bytes, in bits 4 and 5, and SP set for a
+            // 32-bit Ptlm (Table A.34). Each Ptlm's position counts the
+            // marker and Ltlm that `marker` writes ahead of the body.
             body.push((st as u8) << 4 | 1 << 6);
             for &(t, _) in chunk {
                 if st == 2 {
@@ -170,10 +175,10 @@ pub(crate) fn main_header(
     lengths
 }
 
-/// The bytes of a tile's index in TLM for `tiles` tiles: one for up to 256
-/// tiles, else two.
+/// The bytes of a tile's index in TLM for `tiles` tiles: one for up to 255
+/// tiles, as an 8-bit Ttlm runs 0 to 254, else two (T.800 Table A.33).
 fn tlm_index_bytes(tiles: usize) -> usize {
-    if tiles > 256 { 2 } else { 1 }
+    if tiles > 255 { 2 } else { 1 }
 }
 
 /// The tile-parts one TLM segment lists, each its tile's index of `st`
@@ -210,8 +215,9 @@ fn plt_segments(lens: &[u32]) -> usize {
 }
 
 /// Returns tile and tile-part indices in write order. By default, all
-/// tiles' first parts precede all second parts, and so on, as Profile 0
-/// requires. With `by_tile`, each tile's parts are consecutive.
+/// tiles' first parts precede all second parts, and so on, which meets
+/// Profile 0's rule that every tile's first part comes first, in tile
+/// order. With `by_tile`, each tile's parts are consecutive.
 pub(crate) fn tile_part_order(coded: &Coded, by_tile: bool) -> Vec<(usize, usize)> {
     if by_tile {
         return coded
@@ -475,10 +481,10 @@ pub(crate) fn plm(out: &mut Vec<u8>, parts: &[Vec<u32>]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Writes PPM segments containing packet headers from `packed`.
-/// `heads` gives each header's length; `parts` gives the tile-part header
-/// byte counts in write order. Each tile-part contributes Nppm and its
-/// headers. Segments split between complete packet headers. Returns an
+/// Writes PPM segments containing packet headers from `packed`. `heads`
+/// gives each header's length; `parts` gives the number of packet headers
+/// in each tile-part, in write order. Each tile-part contributes Nppm and
+/// its headers. Segments split between complete packet headers. Returns an
 /// error if more than 256 segments are needed.
 pub(crate) fn ppm(
     out: &mut Vec<u8>,
@@ -493,7 +499,9 @@ pub(crate) fn ppm(
         let part = &heads[next..next + count as usize];
         next += count as usize;
         let bytes: u32 = part.iter().sum();
-        // Nppm with the tile-part's first header, or with none.
+        // Every PPM segment ends with a whole packet header (T.800 A.7.4),
+        // so Nppm goes in the segment that takes the tile-part's first
+        // header, where it has one.
         let first = part.first().map_or(0, |&h| h as usize);
         if body.len() - 1 + 4 + first > SEGMENT {
             marker(out, 0xFF60, &body);
@@ -503,6 +511,8 @@ pub(crate) fn ppm(
         body.extend_from_slice(&bytes.to_be_bytes());
         for &h in part {
             let h = h as usize;
+            // Every header is held to what fits beside an Nppm, as a
+            // tile-part's first one must.
             if h > SEGMENT - 4 {
                 return Err(Error::InvalidParameter(format!(
                     "a packet header of {h} bytes: PPM segments hold {}",
