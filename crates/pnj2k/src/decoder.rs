@@ -914,9 +914,11 @@ impl Decoder {
 
     /// Decodes into one plane per component, preserving each component's
     /// size, precision and signedness without scaling to a pixel format.
-    /// The output is exact for any Part 1 image unless the request asks for
-    /// [fixed point](DecodeRequest::fixed_point), which approximates the
-    /// irreversible wavelet for integer planes.
+    /// Complete reversible inputs reconstruct exactly within the supported
+    /// code-block precision. For code-blocks deeper than 62 bit-planes, lower
+    /// passes are discarded in either mode without a warning. Irreversible
+    /// decoding is approximate; [fixed point](DecodeRequest::fixed_point)
+    /// uses an integer approximation of the irreversible wavelet.
     ///
     /// Where the request [upsamples](DecodeRequest::upsample), every plane
     /// is at the image's size. A component subsampled so far that it holds

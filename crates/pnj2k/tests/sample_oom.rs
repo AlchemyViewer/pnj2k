@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pnj2k::{
-    Codestream, ComponentMapping, ComponentParams, ComponentRef, Components, DecodeRequest,
+    Codestream, Colour, ComponentMapping, ComponentParams, ComponentRef, Components, DecodeRequest,
     Decoder, EncodeParams, Encoder, Error, ImageRef, Jp2, Mode, Palette,
 };
 
@@ -94,6 +94,27 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
     }
     let mut params = EncodeParams::new().reversible(case != "line_float");
     let (size, occurrence, channels) = match case {
+        "icc" => {
+            const ENTRIES: usize = 65536;
+            let mut profile = vec![0u8; 156 + ENTRIES * 2];
+            let size = profile.len() as u32;
+            profile[..4].copy_from_slice(&size.to_be_bytes());
+            profile[12..16].copy_from_slice(b"mntr");
+            profile[16..20].copy_from_slice(b"GRAY");
+            profile[20..24].copy_from_slice(b"XYZ ");
+            profile[36..40].copy_from_slice(b"acsp");
+            profile[128..132].copy_from_slice(&1u32.to_be_bytes());
+            profile[132..136].copy_from_slice(b"kTRC");
+            profile[136..140].copy_from_slice(&144u32.to_be_bytes());
+            profile[140..144].copy_from_slice(&(12 + ENTRIES as u32 * 2).to_be_bytes());
+            profile[144..148].copy_from_slice(b"curv");
+            profile[152..156].copy_from_slice(&(ENTRIES as u32).to_be_bytes());
+            for (i, entry) in profile[156..].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                entry.copy_from_slice(&(i as u16).to_be_bytes());
+            }
+            params = params.jp2(Jp2::new().colour(Colour::Icc(profile)));
+            (ENTRIES * size_of::<f64>(), 1, 1)
+        }
         "output8" => (SAMPLES, 1, 1),
         "line16" => (WIDTH as usize * size_of::<i16>(), 1, 1),
         "line_float" => (WIDTH as usize * size_of::<f32>(), 1, 1),
@@ -144,6 +165,7 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
 fn sample_allocation_failures_are_recoverable() {
     let executable = std::env::current_exe().unwrap();
     for case in [
+        "icc",
         "output8",
         "plane32",
         "line16",
@@ -182,7 +204,7 @@ fn sample_allocation_failure_child() {
     };
     let (data, size, occurrence) = input(&case);
     let cs = Codestream::parse(&data, Mode::Strict).unwrap();
-    let req = DecodeRequest::new();
+    let req = DecodeRequest::new().srgb(case == "icc");
     let expected = Decoder::new().decode(&cs, &data, &req).unwrap();
     let mut decoder = Decoder::new();
     MATCHES_LEFT.store(occurrence, Ordering::Relaxed);

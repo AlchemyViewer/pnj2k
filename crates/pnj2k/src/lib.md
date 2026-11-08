@@ -58,7 +58,7 @@ pnj2k::Decoder::new().decode_into(&cs, &bytes, &req, out)?;
 ```
 
 [`Decoder::decode_planes`] returns each requested component's decoded
-samples exactly, at its own size, precision and signedness. It supports
+samples without pixel-format scaling, at its own size, precision and signedness. It supports
 subsampled, signed and deep components that pixel formats cannot represent.
 Fixed-point decoding uses the approximation documented by
 [`DecodeRequest::fixed_point`].

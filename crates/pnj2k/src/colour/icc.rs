@@ -121,7 +121,8 @@ fn fixed_at(p: &[u8], at: usize) -> Option<f64> {
 /// [`Error::Invalid`] where the profile's header, tag table or tags do not
 /// fit its bytes or hold what their types need; [`Error::Unsupported`]
 /// for a profile of another class, colour space or connection space, or
-/// without the tags its class needs.
+/// without the tags its class needs; [`Error::OutOfMemory`] if a curve table
+/// cannot be allocated.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
     let size = u32_at(bytes, 0).ok_or_else(invalid)? as usize;
     if size < 132 || size > bytes.len() {
@@ -203,10 +204,13 @@ fn curve(t: &[u8]) -> Result<Curve, Error> {
                 _ if n > MAX_TABLE => Err(UNRESTRICTED),
                 _ => {
                     let (pairs, _) = entries.as_chunks::<2>();
-                    let table = pairs[..n]
-                        .iter()
-                        .map(|&b| f64::from(u16::from_be_bytes(b)) / 65535.0)
-                        .collect();
+                    let mut table = Vec::new();
+                    table.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
+                    table.extend(
+                        pairs[..n]
+                            .iter()
+                            .map(|&b| f64::from(u16::from_be_bytes(b)) / 65535.0),
+                    );
                     Ok(Curve::Table(table))
                 }
             }

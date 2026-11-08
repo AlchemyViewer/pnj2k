@@ -401,6 +401,13 @@ fn no_codestream(whole: bool) -> Error {
 fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<(), Error> {
     const JP2: &[u8; 4] = b"jp2 ";
     let contents = &data[b.contents.clone()];
+    // A complete box needs a brand, minor version and whole compatibility entries.
+    if !b.cut && (contents.len() < 8 || !contents.len().is_multiple_of(4)) {
+        return Err(Error::Invalid {
+            what: "JP2 file type",
+            offset: pos,
+        });
+    }
     let brand = contents.first_chunk::<4>();
     let (compatible, _) = contents.get(8..).unwrap_or_default().as_chunks::<4>();
     if brand == Some(JP2) || compatible.contains(JP2) {
@@ -887,6 +894,17 @@ mod tests {
             f.splice(at..at + old, boxed(b"ftyp", ftyp));
             f
         };
+        for len in [4, 5, 6, 7, 9, 10, 11, 13, 14, 15] {
+            let mut payload = b"jp2 \0\0\0\0jp2 ".to_vec();
+            payload.resize(len, 0);
+            let malformed = with_type(&payload);
+            let invalid = Err(Error::Invalid {
+                what: "JP2 file type",
+                offset: SIGNATURE.len(),
+            });
+            assert_eq!(read(&malformed, &mut lenient()).map(|r| r.0), invalid);
+            assert_eq!(find_codestream(&malformed), invalid);
+        }
         let jpx = with_type(b"jpx \0\0\0\0jpx jp2 ");
         assert!(read(&jpx, &mut lenient()).is_ok());
         assert!(find_codestream(&jpx).is_ok());

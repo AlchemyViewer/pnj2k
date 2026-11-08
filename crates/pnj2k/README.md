@@ -59,7 +59,7 @@ chosen stride. The request can flip rows for bottom-up storage.
 from the headers.
 
 `Decoder::decode_planes` returns each requested component's decoded
-samples exactly, at its own size, precision and signedness. This supports
+samples without pixel-format scaling, at its own size, precision and signedness. This supports
 subsampled, signed and deep components that pixel formats cannot represent.
 `DecodeRequest::fixed_point` uses an approximate transform for integer output.
 
