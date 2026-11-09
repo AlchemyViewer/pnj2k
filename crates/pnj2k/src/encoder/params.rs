@@ -976,8 +976,13 @@ impl EncodeParams {
                 ));
             }
         }
-        if self.progression_changes.len() > 255 * 255 {
-            return bad("more progression changes than POC marker segments hold".to_owned());
+        // A header holds one POC marker segment (T.800 A.6.6), of at most
+        // 65,535 bytes, and a change takes 7 of them.
+        if self.progression_changes.len() > MAX_PROGRESSION_CHANGES {
+            return bad(format!(
+                "{} progression changes: a POC marker segment holds at most                  {MAX_PROGRESSION_CHANGES}",
+                self.progression_changes.len()
+            ));
         }
         // A codestream uses one or the other (T.800 Table A.2, note c).
         if self.markers.contains(Markers::PPM) && self.markers.contains(Markers::PPT) {
@@ -1061,6 +1066,12 @@ fn check_quantisation(who: &str, q: &Quantisation) -> Result<(), Error> {
 
 /// The longest comment a COM marker segment holds.
 const MAX_COMMENT: usize = 65535 - 4;
+
+/// The progression changes one POC marker segment holds (T.800 Table
+/// A.32): Lpoc is at most 65,535 and counts itself, and a change takes 7
+/// bytes, or 9 where the image has more than 256 components.
+pub(crate) const MAX_PROGRESSION_CHANGES: usize = (65_535 - 2) / 7;
+pub(crate) const MAX_WIDE_PROGRESSION_CHANGES: usize = (65_535 - 2) / 9;
 
 impl EncodeParams {
     /// Squared error weights for the chroma components' high-pass bands of

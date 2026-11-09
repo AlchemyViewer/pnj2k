@@ -107,11 +107,11 @@ pub(crate) fn main_header(
             marker(out, 0xFF5D, &body);
         }
     }
-    // A POC segment holds as many changes as its length allows.
-    let entry = if wide { 9 } else { 7 };
-    for chunk in plan.pocs.chunks((65_535 - 2) / entry) {
+    // A header holds one POC segment (A.6.6); the plan bounds the changes
+    // to what its length allows.
+    if !plan.pocs.is_empty() {
         body.clear();
-        for p in chunk {
+        for p in &plan.pocs {
             body.push(p.res_start);
             comp_bytes(&mut body, usize::from(p.comp_start));
             body.extend_from_slice(&p.layer_end.to_be_bytes());

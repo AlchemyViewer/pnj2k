@@ -154,6 +154,47 @@ fn progression_changes_must_give_every_packet() {
     assert_eq!(out, px);
 }
 
+/// A header holds one POC marker segment (T.800 A.6.6), whose length
+/// bounds its changes: 9361 of 7 bytes, or 7281 of 9 for more than 256
+/// components (Table A.32). As many encode into one segment and decode;
+/// one more is refused.
+#[test]
+fn progression_changes_fill_one_poc_segment_and_no_more() {
+    use crate::{Progression, ProgressionChange};
+
+    let px = [100u8; 16];
+    for (count, most) in [(1u16, 9361usize), (257, 7281)] {
+        let comps = vec![ComponentRef::new(&px[..], 4, 4, 4); usize::from(count)];
+        let with = |changes: usize| {
+            let all = ProgressionChange::new(Progression::Rlcp, 0..33, 0..count, 1);
+            let params = EncodeParams::new()
+                .reversible(true)
+                .colour_transform(Some(false))
+                .levels(1)
+                .progression_changes(&vec![all; changes]);
+            Encoder::new(params).encode_components(&Components::new(4, 4, &comps))
+        };
+        let bytes = with(most).unwrap();
+        let pocs = main_segments(&bytes, 0xFF5F);
+        assert_eq!(pocs.len(), 1, "{count} components");
+        let entry = if count > 256 { 9 } else { 7 };
+        assert_eq!(pocs[0].len(), most * entry, "{count} components");
+        assert!(pocs[0].len() + 2 <= 65_535);
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        assert_eq!(cs.tile_params(0).pocs.len(), most);
+        let planes = Decoder::new()
+            .decode_planes(&cs, &bytes, &DecodeRequest::new())
+            .unwrap();
+        assert_eq!(planes.planes()[usize::from(count) - 1].get(3, 3), 100);
+        match with(most + 1) {
+            Err(Error::InvalidParameter(m)) => {
+                assert!(m.contains("POC marker segment"), "{count} components: {m}");
+            }
+            other => panic!("{count} components: {:?}", other.map(|b| b.len())),
+        }
+    }
+}
+
 /// The bodies of the main header's marker segments of `code`.
 fn main_segments(bytes: &[u8], code: u16) -> Vec<&[u8]> {
     let mut found = Vec::new();

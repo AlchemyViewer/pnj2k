@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use super::params::{
-    BlockStyle, Content, EncodeParams, Markers, Profile, Quantisation, TileAllocation, TileParts,
+    BlockStyle, Content, EncodeParams, MAX_WIDE_PROGRESSION_CHANGES, Markers, Profile,
+    Quantisation, TileAllocation, TileParts,
 };
 use super::samples::Kind;
 use crate::codestream::{CodingStyle, CompList, Poc, Quant, Rect, Siz};
@@ -119,6 +120,14 @@ impl Plan {
                     )));
                 }
             }
+        }
+        // Past 256 components a change takes 9 bytes of the one POC marker
+        // segment a header holds (T.800 A.6.6, Table A.32).
+        let changes = params.progression_changes.len();
+        if n > 256 && changes > MAX_WIDE_PROGRESSION_CHANGES {
+            return Err(invalid(format!(
+                "{changes} progression changes: a POC marker segment holds at most                  {MAX_WIDE_PROGRESSION_CHANGES} for more than 256 components"
+            )));
         }
         for (i, pc) in params.progression_changes.iter().enumerate() {
             if usize::from(pc.components.start) >= n {
