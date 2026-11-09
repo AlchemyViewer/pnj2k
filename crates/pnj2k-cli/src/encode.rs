@@ -679,7 +679,9 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
     let mut encoder = Encoder::new(EncodeParams::new());
     let (bytes, read) = match &source {
         Source::Raster(path, image) => {
-            let area = u64::from(image.width) * u64::from(image.height);
+            // Bit rates are of the image as coded, so after any resize.
+            let (w, h) = args.resize.unwrap_or((image.width, image.height));
+            let area = u64::from(w) * u64::from(h);
             encoder.set_params(params(args, area, jp2)?);
             let n = usize::from(image.channels);
             let encoded = match (&image.samples, args.origin) {

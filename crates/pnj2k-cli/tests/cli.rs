@@ -1106,6 +1106,32 @@ fn encode_takes_codestream_options() {
     assert_eq!(read_netpbm(&output), (70, 50, 3, pixels));
 }
 
+/// A bit rate is of the image as coded: after `--resize`, its area.
+#[test]
+fn bit_rates_count_the_resized_image() {
+    let dir = scratch("bpp-resize");
+    let (input, j2c) = (dir.join("in.png"), dir.join("a.j2c"));
+    // Noise, which no target reaches before it runs out of bytes.
+    let noise: Vec<u8> = (0..128 * 128 * 3u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    write_png(&input, 128, 128, 3, &noise);
+    let out = pnj2k([
+        "encode",
+        path_str(&input),
+        "-o",
+        path_str(&j2c),
+        "--resize",
+        "64x64",
+        "--layers",
+        "bpp:1",
+    ]);
+    assert_exit(&out, 0);
+    // One bit a pixel of 64x64 is 512 bytes; of the 128x128 input, 2048.
+    let len = std::fs::metadata(&j2c).unwrap().len();
+    assert!(len <= 512, "{len} bytes");
+}
+
 #[test]
 fn encode_writes_jp2_files() {
     let dir = scratch("jp2_out");
