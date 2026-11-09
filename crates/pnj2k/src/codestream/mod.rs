@@ -668,7 +668,10 @@ impl<'a> MainHeader<'a> {
         if code == EOC {
             return true;
         }
-        if is_part1(code) && !is_main_header_segment(code) {
+        // A tile-part header's segment here is misplaced, not a sign that
+        // the segment before it ends elsewhere: it lands as a main
+        // header's does, where its own length ends on a marker.
+        if is_part1(code) && !is_main_header_segment(code) && !is_tile_part_segment(code) {
             return false;
         }
         let Some(len) = u16_at(data, at + 2).filter(|_| at + 4 <= end) else {

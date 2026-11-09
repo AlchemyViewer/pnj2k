@@ -2106,6 +2106,38 @@ fn main_header_segments_in_a_tile_part_header_are_misplaced() {
     }
 }
 
+/// A tile-part header's PPT and PLT are not a main header's (T.800 Table
+/// A.2): there each is skipped, and the segment before it keeps its
+/// length, whether the header's last or not.
+#[test]
+fn tile_part_header_segments_in_a_main_header_are_misplaced() {
+    for (code, body) in [(PPT, &[0, 0][..]), (PLT, &[0, 1])] {
+        for last in [false, true] {
+            let mut b = vec![0xFF, 0x4F];
+            seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+            seg(&mut b, markers::COD, &COD);
+            if last {
+                seg(&mut b, markers::QCD, &QCD);
+            }
+            let at = b.len();
+            seg(&mut b, code, body);
+            if !last {
+                seg(&mut b, markers::QCD, &QCD);
+            }
+            b.extend(tile_part(0, &[], &[0], None));
+            let b = eoc(b);
+            let want = Warning::MisplacedMarker { code, offset: at };
+            let cs = lenient(&b);
+            assert_eq!(cs.warnings(), std::slice::from_ref(&want), "{code:04X}");
+            assert_eq!(cs.tile_parts.len(), 1);
+            assert_eq!(
+                Codestream::parse(&b, Mode::Strict).unwrap_err(),
+                Error::Strict(want)
+            );
+        }
+    }
+}
+
 /// COD, COC, QCD, QCC and RGN are for a tile's first tile-part header
 /// alone (T.800 A.6.1 to A.6.5): in a later one each is skipped, and the
 /// tile keeps the parameters it had.
