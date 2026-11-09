@@ -331,7 +331,9 @@ impl Encoder {
     /// (a rate that is not finite and positive, a quality cap that is
     /// negative or not finite, a comment with a character ISO/IEC 8859-15
     /// does not have or longer than 65,531 bytes), outside Part 1's limits,
-    /// or that do not fit the image, the message naming which.
+    /// or that do not fit the image, the message naming which; or for an
+    /// image placed by [`ImageRef::offset`] whose far corner, after any
+    /// resize, is at or past 2^32 - 1.
     pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_into(image, &mut out)?;
@@ -352,11 +354,22 @@ impl Encoder {
         } = self;
         let result = check(image).and_then(|()| params.check()).and_then(|()| {
             prepared.run(image, params).and_then(|()| {
+                // The far corner of the image as coded, after any resize.
+                let far = |x0: u32, side: u32| x0.checked_add(side).filter(|&x| x < u32::MAX);
+                let (Some(x1), Some(y1)) = (
+                    far(image.x0, prepared.width),
+                    far(image.y0, prepared.height),
+                ) else {
+                    return Err(Error::InvalidParameter(format!(
+                        "an image of {}x{} from ({}, {}): past the reference grid's 2^32 - 1                          points",
+                        prepared.width, prepared.height, image.x0, image.y0
+                    )));
+                };
                 let shape = Shape {
-                    x0: 0,
-                    y0: 0,
-                    x1: prepared.width,
-                    y1: prepared.height,
+                    x0: image.x0,
+                    y0: image.y0,
+                    x1,
+                    y1,
                     comps: vec![
                         Component {
                             precision: 8,

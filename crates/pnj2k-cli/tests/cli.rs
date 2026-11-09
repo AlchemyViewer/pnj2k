@@ -1132,6 +1132,34 @@ fn bit_rates_count_the_resized_image() {
     assert!(len <= 512, "{len} bytes");
 }
 
+/// An origin, even the grid's own, leaves resizing and alpha handling to
+/// 8-bit images as they are without one.
+#[test]
+fn an_origin_keeps_resizing_and_alpha_handling() {
+    let dir = scratch("origin-resize");
+    let input = dir.join("in.png");
+    write_png(&input, 64, 48, 4, &gradient(64, 48, 4));
+    for origin in ["0,0", "10,20"] {
+        let (j2c, output) = (dir.join("a.j2c"), dir.join("out.png"));
+        let out = pnj2k([
+            "encode",
+            path_str(&input),
+            "-o",
+            path_str(&j2c),
+            "--origin",
+            origin,
+            "--resize",
+            "32x24",
+            "--fill-transparent",
+        ]);
+        assert_exit(&out, 0);
+        let out = pnj2k(["decode", path_str(&j2c), "-o", path_str(&output)]);
+        assert_exit(&out, 0);
+        let (w, h, channels, ..) = read_png(&output);
+        assert_eq!((w, h, channels), (32, 24, 4), "--origin {origin}");
+    }
+}
+
 /// Tiles given no start take the image's origin, so that the first tile
 /// reaches into an image placed away from the grid's origin.
 #[test]

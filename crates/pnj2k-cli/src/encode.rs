@@ -706,34 +706,25 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             let area = u64::from(w) * u64::from(h);
             encoder.set_params(params(args, area, jp2)?);
             let n = usize::from(image.channels);
-            let encoded = match (&image.samples, args.origin) {
-                (InputSamples::U8(px), None) => encoder.encode(&ImageRef::new(
-                    px,
-                    image.width,
-                    image.height,
-                    image.width as usize * n,
-                    image.channels,
-                )),
-                (samples, _) => {
-                    // ImageRef takes 8-bit samples at the grid's origin
-                    // only, so 16-bit samples or `--origin` go as planar
-                    // components, one a channel.
-                    let u8s: Vec<Vec<u8>>;
-                    let u16s: Vec<Vec<u16>>;
-                    let planes: Vec<ComponentSamples<'_>> = match samples {
-                        InputSamples::U8(px) => {
-                            u8s = (0..n)
-                                .map(|c| px.iter().skip(c).step_by(n).copied().collect())
-                                .collect();
-                            u8s.iter().map(|v| ComponentSamples::U8(v)).collect()
-                        }
-                        InputSamples::U16 { samples, .. } => {
-                            u16s = (0..n)
-                                .map(|c| samples.iter().skip(c).step_by(n).copied().collect())
-                                .collect();
-                            u16s.iter().map(|v| ComponentSamples::U16(v)).collect()
-                        }
-                    };
+            let encoded = match &image.samples {
+                InputSamples::U8(px) => encoder.encode(
+                    &ImageRef::new(
+                        px,
+                        image.width,
+                        image.height,
+                        image.width as usize * n,
+                        image.channels,
+                    )
+                    .offset(x0, y0),
+                ),
+                InputSamples::U16 { samples, .. } => {
+                    // ImageRef takes 8-bit samples, so 16-bit samples go
+                    // as planar components, one a channel.
+                    let planes: Vec<Vec<u16>> = (0..n)
+                        .map(|c| samples.iter().skip(c).step_by(n).copied().collect())
+                        .collect();
+                    let planes: Vec<ComponentSamples<'_>> =
+                        planes.iter().map(|v| ComponentSamples::U16(v)).collect();
                     let refs: Vec<ComponentRef<'_>> = planes
                         .into_iter()
                         .map(|s| {

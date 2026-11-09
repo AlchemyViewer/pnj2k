@@ -247,6 +247,46 @@ fn a_planar_image_off_the_origin_round_trips_losslessly() {
 }
 
 #[test]
+fn an_interleaved_image_off_the_origin_round_trips_and_resizes() {
+    let (w, h) = (37u32, 29u32);
+    let px = texture(w, h, 4, 2);
+    let image = ImageRef::new(&px, w, h, w as usize * 4, 4).offset(3, 5);
+    let origin = |bytes: &[u8]| {
+        let siz = &Codestream::parse(bytes, Mode::Strict).unwrap().siz;
+        (siz.x0, siz.y0, siz.x1, siz.y1)
+    };
+    for params in [
+        EncodeParams::new().reversible(true),
+        EncodeParams::new()
+            .reversible(true)
+            .tiles(Tiles::new(16, 8).offset(1, 2))
+            .levels(3),
+    ] {
+        let bytes = Encoder::new(params).encode(&image).unwrap();
+        assert_eq!(origin(&bytes), (3, 5, 40, 34));
+        assert_eq!(decode_all(&bytes, 0), (px.clone(), w, h));
+    }
+    // A resize, and a fill under alpha, keep the origin.
+    let params = EncodeParams::new()
+        .reversible(true)
+        .resize(20, 15)
+        .content(crate::Content::Data);
+    let resized = crate::resize(&image, 20, 15, crate::Content::Data).unwrap();
+    let bytes = Encoder::new(params.clone()).encode(&image).unwrap();
+    assert_eq!(origin(&bytes), (3, 5, 23, 20));
+    assert_eq!(decode_all(&bytes, 0), (resized, 20, 15));
+    let bytes = Encoder::new(params.fill_transparent(true))
+        .encode(&image)
+        .unwrap();
+    assert_eq!(origin(&bytes), (3, 5, 23, 20));
+    // A far corner past the reference grid.
+    let err = Encoder::new(EncodeParams::new())
+        .encode(&image.offset(u32::MAX - 10, 0))
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidParameter(_)), "{err}");
+}
+
+#[test]
 fn planar_images_that_do_not_fit_are_refused() {
     let px = [0u8; 64];
     let wide = [0u16; 64];

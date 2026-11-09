@@ -1108,7 +1108,8 @@ impl EncodeParams {
 pub(crate) const DEFAULT_QUALITY_CAP: f64 = 0.5;
 
 /// An image to encode: rows of interleaved 8-bit samples, `stride` bytes
-/// from one row to the next.
+/// from one row to the next, at the reference grid's origin unless
+/// [`offset`](Self::offset) places it.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageRef<'a> {
     pub(crate) samples: &'a [u8],
@@ -1116,6 +1117,8 @@ pub struct ImageRef<'a> {
     pub(crate) height: u32,
     pub(crate) stride: usize,
     pub(crate) channels: u8,
+    pub(crate) x0: u32,
+    pub(crate) y0: u32,
 }
 
 impl<'a> ImageRef<'a> {
@@ -1128,6 +1131,17 @@ impl<'a> ImageRef<'a> {
             height,
             stride,
             channels,
+            x0: 0,
+            y0: 0,
         }
+    }
+
+    /// The image area's origin on the reference grid: XOsiz and YOsiz
+    /// (T.800 B.2). A resize keeps the origin and changes the size.
+    #[must_use]
+    pub fn offset(mut self, x0: u32, y0: u32) -> Self {
+        self.x0 = x0;
+        self.y0 = y0;
+        self
     }
 }

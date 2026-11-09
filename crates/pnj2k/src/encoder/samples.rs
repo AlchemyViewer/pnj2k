@@ -130,15 +130,17 @@ impl Planes {
     }
 
     /// From interleaved 8-bit pixels, whose components all have the tile's
-    /// area.
+    /// area. The tile's rectangle is on the reference grid; the pixels
+    /// start at the image's origin there.
     fn fill_interleaved(&mut self, level: Level, img: &Prepared, plan: &Plan, r: Rect) {
         let n = usize::from(img.channels);
         let w = img.width as usize;
-        let (x0, x1) = (r.x0 as usize, r.x1 as usize);
+        let (ox, oy) = (plan.siz.x0, plan.siz.y0);
+        let (x0, x1) = ((r.x0 - ox) as usize, (r.x1 - ox) as usize);
         let tw = x1 - x0;
         let mct = plan.mct;
         let mct_kind = plan.comps[0].kind;
-        for (y, ty) in (r.y0 as usize..r.y1 as usize).zip(0..) {
+        for (y, ty) in ((r.y0 - oy) as usize..(r.y1 - oy) as usize).zip(0..) {
             let px = &img.samples[(y * w + x0) * n..(y * w + x1) * n];
             let row = ty * tw..(ty + 1) * tw;
             if mct && mct_kind == Kind::F32 {
