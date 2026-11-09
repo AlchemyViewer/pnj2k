@@ -2043,6 +2043,38 @@ fn a_component_mapping_past_the_file_is_refused_where_it_applies() {
     }
 }
 
+/// One grey channel the channel definitions make red, green and blue
+/// (T.800 I.5.3.6 lets a channel have several descriptions) decodes as
+/// RGB, each colour the channel's samples, with or without sRGB.
+#[test]
+fn a_channel_defined_as_three_colours_gives_each() {
+    let px = busy_image(8, 8, 1, 5);
+    let cs = lossless(&px, 1);
+    let mut cdef = vec![0, 3];
+    for association in 1u16..=3 {
+        for v in [0, 0, association] {
+            cdef.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    let f = jp2_file(
+        &cs,
+        1,
+        &[(b"colr", vec![1, 0, 0, 0, 0, 0, 16]), (b"cdef", cdef)],
+    );
+    let parsed = Codestream::parse(&f, Mode::Strict).unwrap();
+    assert!(parsed.warnings().is_empty(), "{:?}", parsed.warnings());
+    let rgb: Vec<u8> = px.iter().flat_map(|&v| [v; 3]).collect();
+    let mut decoder = Decoder::new();
+    for req in [DecodeRequest::new(), DecodeRequest::new().srgb(true)] {
+        assert_eq!(
+            parsed.decoded_shape(&req).unwrap().format,
+            PixelFormat::Rgb8
+        );
+        let image = decoder.decode(&parsed, &f, &req).unwrap();
+        assert_eq!(image.as_u8().unwrap(), rgb);
+    }
+}
+
 /// sYCC channels, put in the colour order the channel definitions give and
 /// with opacity after them, convert to sRGB; the opacity is left as it is.
 #[test]

@@ -213,7 +213,8 @@ is deeper than 8. Samples are scaled to the format's depth and clamped.
 stride even. Components a colour transform joins to those asked for are
 decoded as well, but not output. A JP2 file decoded with no components named
 gives its channels: palette indices looked up, channels in the order its
-channel definitions give.
+channel definitions give, a channel defined as several colours given once
+for each.
 
 `PNJ2K_SRGB` converts sYCC and restricted ICC colour to sRGB, and grey to
 sRGB greyscale, using the first colour specification. Supported ICC profiles

@@ -1,5 +1,6 @@
 //! What a decode gives: interleaved pixels, or one plane per component.
 
+use crate::codestream::ChannelDefinition;
 use crate::codestream::Rect;
 use crate::{Error, Jp2Header, Warning};
 
@@ -536,29 +537,73 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
     if h.channels.is_empty() {
         return Ok(mapped);
     }
-    // The original index breaks ties, so channels with equal keys (colour
-    // channels sharing an association, and all others) keep their file
-    // order even with an unstable sort.
-    let mut keyed: Vec<((u8, u16, usize), Plane)> = Vec::new();
-    keyed
-        .try_reserve_exact(mapped.len())
-        .map_err(|_| Error::OutOfMemory)?;
-    keyed.extend(mapped.into_iter().enumerate().map(|(i, p)| {
-        let def = h.channels.iter().find(|d| usize::from(d.channel) == i);
-        let key = match def {
-            Some(d) if d.kind == 0 && d.association != 0 && d.association != 65535 => {
-                (0, d.association, i)
-            }
-            _ => (1, 0, i),
-        };
-        (key, p)
-    }));
-    keyed.sort_unstable_by_key(|(k, _)| *k);
+    let order = channel_order(&h.channels, mapped.len())?;
+    // How many more times each channel is taken: it is cloned until its
+    // last, which takes the plane itself.
+    let mut left = vec![0usize; mapped.len()];
+    for &i in &order {
+        left[i] += 1;
+    }
+    let mut planes: Vec<Option<Plane>> = mapped.into_iter().map(Some).collect();
     let mut out = Vec::new();
-    out.try_reserve_exact(keyed.len())
+    out.try_reserve_exact(order.len())
         .map_err(|_| Error::OutOfMemory)?;
-    out.extend(keyed.into_iter().map(|(_, p)| p));
+    for i in order {
+        left[i] -= 1;
+        let plane = if left[i] == 0 {
+            planes[i]
+                .take()
+                .expect("a channel is taken whole once, last")
+        } else {
+            let src = planes[i]
+                .as_ref()
+                .expect("a channel is cloned before it is taken");
+            Plane {
+                samples: src.samples.try_clone()?,
+                ..*src
+            }
+        };
+        out.push(plane);
+    }
     Ok(out)
+}
+
+/// The order of a JP2 file's `n` channels by their definitions `defs`
+/// (T.800 I.5.3.6), as the index of the channel each output takes: colour
+/// channels by their association, then the rest in file order. A channel
+/// defined as several colours (I.5.3.6 lets a channel have several
+/// descriptions) is taken once for each, so that a grey channel
+/// associated with red, green and blue gives all three.
+pub(crate) fn channel_order(defs: &[ChannelDefinition], n: usize) -> Result<Vec<usize>, Error> {
+    let mut colours: Vec<(u16, usize)> = Vec::new();
+    colours
+        .try_reserve_exact(defs.len())
+        .map_err(|_| Error::OutOfMemory)?;
+    colours.extend(
+        defs.iter()
+            .filter(|d| {
+                d.kind == ChannelDefinition::COLOUR
+                    && d.association != ChannelDefinition::WHOLE_IMAGE
+                    && d.association != ChannelDefinition::NO_ASSOCIATION
+                    && usize::from(d.channel) < n
+            })
+            .map(|d| (d.association, usize::from(d.channel))),
+    );
+    // By association, ties in file order; a definition given twice counts
+    // once.
+    colours.sort_unstable();
+    colours.dedup();
+    let mut coloured = vec![false; n];
+    for &(_, i) in &colours {
+        coloured[i] = true;
+    }
+    let mut order = Vec::new();
+    order
+        .try_reserve_exact(colours.len() + n)
+        .map_err(|_| Error::OutOfMemory)?;
+    order.extend(colours.iter().map(|&(_, i)| i));
+    order.extend((0..n).filter(|&i| !coloured[i]));
+    Ok(order)
 }
 
 /// Converts integer sample `v` of a component of `precision` bits to an
@@ -819,6 +864,35 @@ mod tests {
             .collect();
         assert_eq!(rows, [vec![4, 3, 4], vec![40, 20, 40], vec![30, 10, 30]]);
         assert_eq!(out[0].precision, 4);
+    }
+
+    /// A channel defined as several colours is taken for each (T.800
+    /// I.5.3.6 lets one channel have several descriptions).
+    #[test]
+    fn a_channel_defined_as_several_colours_is_taken_for_each() {
+        use crate::codestream::ChannelDefinition;
+        let colour = |channel, association| ChannelDefinition {
+            channel,
+            kind: 0,
+            association,
+        };
+        let h = Jp2Header {
+            channels: vec![
+                colour(0, 3),
+                colour(0, 1),
+                colour(0, 2),
+                colour(0, 2),
+                ChannelDefinition {
+                    channel: 1,
+                    kind: 1,
+                    association: 0,
+                },
+            ],
+            ..Jp2Header::default()
+        };
+        let out = jp2_channels(&h, vec![plane(&[7]), plane(&[255])]).unwrap();
+        let got: Vec<i64> = out.iter().map(|p| p.get(0, 0)).collect();
+        assert_eq!(got, [7, 7, 7, 255]);
     }
 
     #[test]

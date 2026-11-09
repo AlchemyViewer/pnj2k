@@ -747,7 +747,9 @@ impl Decoder {
     /// and a request that names no components, the pixels are the file's
     /// channels: palette indices are looked up and colour channels put in
     /// the order the channel definitions give, opacity after them. A
-    /// request for [sRGB](DecodeRequest::srgb) then converts the colours.
+    /// channel defined as several colours gives each, so one grey channel
+    /// defined as red, green and blue decodes as RGB. A request for
+    /// [sRGB](DecodeRequest::srgb) then converts the colours.
     ///
     /// # Errors
     ///
@@ -2831,6 +2833,22 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         mapped = planes.iter().fold(0u64, |sum, &(w, h, _)| {
             sum.saturating_add(8 * u64::from(w) * u64::from(h))
         });
+    }
+    // Then the channel definitions' order, a channel defined as several
+    // colours taken for each, each copy counted at the widest samples.
+    if let Some(header) = cs.jp2_header()
+        && req.components.is_none()
+        && !header.channels.is_empty()
+    {
+        let order = output::channel_order(&header.channels, planes.len())?;
+        let mut taken = vec![false; planes.len()];
+        for &i in &order {
+            if std::mem::replace(&mut taken[i], true) {
+                let (w, h, _) = planes[i];
+                mapped = mapped.saturating_add(8 * u64::from(w) * u64::from(h));
+            }
+        }
+        planes = order.iter().map(|&i| planes[i]).collect();
     }
     let format = format_for(planes.len(), planes.iter().any(|p| p.2 > 8), req)?;
     let (width, height) = same_size(planes.iter().map(|p| (p.0, p.1)))?;
