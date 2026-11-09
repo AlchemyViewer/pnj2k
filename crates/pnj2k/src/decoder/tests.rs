@@ -77,12 +77,26 @@ fn segment(out: &mut Vec<u8>, code: u16, body: &[u8]) {
 /// codes it losslessly, or irreversible with a step of 1, whose index is
 /// reconstructed at the middle of its interval.
 fn one_sample(precision: u8, signed: bool, sample: i64, reversible: bool) -> Vec<u8> {
-    let p = u32::from(precision);
     let coefficient = if signed {
         sample
     } else {
-        sample - (1i64 << (p - 1))
+        sample - (1i64 << (precision - 1))
     };
+    one_coefficient(precision, signed, coefficient, reversible, 0)
+}
+
+/// A 1x1 image of one component of `precision` bits, with no decomposition
+/// levels, whose one quantised coefficient is `coefficient`: reversible
+/// with no quantisation, or irreversible with the exponent `precision` and
+/// `mantissa`, a step of 1 + `mantissa` / 2^11 (T.800 Formula E-3).
+fn one_coefficient(
+    precision: u8,
+    signed: bool,
+    coefficient: i64,
+    reversible: bool,
+    mantissa: u16,
+) -> Vec<u8> {
+    let p = u32::from(precision);
     let magnitude = coefficient.unsigned_abs();
     // Mb = guard bits + exponent - 1, with the exponent's 5 bits.
     let (guard, exponent) = if reversible {
@@ -171,7 +185,7 @@ fn one_sample(precision: u8, signed: bool, sample: i64, reversible: bool) -> Vec
     let qcd = if reversible {
         vec![(guard as u8) << 5, (exponent as u8) << 3]
     } else {
-        let v = (exponent as u16) << 11;
+        let v = (exponent as u16) << 11 | mantissa;
         vec![(guard as u8) << 5 | 2, (v >> 8) as u8, v as u8]
     };
     segment(&mut b, 0xFF5C, &qcd);
@@ -2267,4 +2281,563 @@ fn subsampled_components_upsample_to_the_image() {
             .all(|p| (p.width(), p.height()) == (1, 1))
     );
     assert_eq!(cs.decoded_shape(&one).unwrap().width, 1);
+}
+
+/// The codestream of T.800 J.10.
+const WORKED_EXAMPLE: [u8; 100] = [
+    0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x09,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x09,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x01, 0xFF, 0x5C, 0x00,
+    0x07, 0x40, 0x40, 0x48, 0x48, 0x50, 0xFF, 0x52, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01,
+    0x04, 0x04, 0x00, 0x01, 0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x01,
+    0xFF, 0x93, 0xC7, 0xD4, 0x0C, 0x01, 0x8F, 0x0D, 0xC8, 0x75, 0x5D, 0xC0, 0x7C, 0x21, 0x80, 0x0F,
+    0xB1, 0x76, 0xFF, 0xD9,
+];
+
+fn integers(samples: &Samples) -> Vec<i64> {
+    match samples {
+        Samples::I32(v) => v.iter().map(|&s| i64::from(s)).collect(),
+        Samples::I64(v) => v.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn floats(samples: &Samples) -> Vec<f64> {
+    match samples {
+        Samples::F32(v) => v.iter().map(|&s| f64::from(s)).collect(),
+        Samples::F64(v) => v.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The codestream of T.800 J.10 decodes to the samples J.10.5 gives, as
+/// pixels and as planes, with nothing to warn of; a level discarded leaves
+/// its low-pass coefficients of J.10.4, level shifted (G.1.2).
+#[test]
+fn the_worked_example_decodes_to_its_samples() {
+    let data = &WORKED_EXAMPLE[..];
+    for mode in [Mode::Strict, Mode::Lenient] {
+        let cs = Codestream::parse(data, mode).unwrap();
+        assert_eq!(cs.warnings(), []);
+        let mut decoder = Decoder::new();
+        let req = DecodeRequest::new().format(PixelFormat::Gray8);
+        let image = decoder.decode(&cs, data, &req).unwrap();
+        assert_eq!((image.width(), image.height()), (1, 9));
+        assert_eq!(
+            image.as_u8().unwrap(),
+            [101, 103, 104, 105, 96, 97, 96, 102, 109]
+        );
+        assert_eq!(image.warnings(), []);
+        let planes = decoder
+            .decode_planes(&cs, data, &DecodeRequest::new())
+            .unwrap();
+        let p = &planes.planes()[0];
+        assert_eq!(
+            (p.width(), p.height(), p.precision(), p.signed()),
+            (1, 9, 8, false)
+        );
+        assert_eq!(
+            integers(p.samples()),
+            [101, 103, 104, 105, 96, 97, 96, 102, 109]
+        );
+        assert_eq!(planes.warnings(), []);
+
+        let low = [-26 + 128, -22 + 128, -30 + 128, -32 + 128, -19 + 128];
+        let image = decoder.decode(&cs, data, &req.reduce(1)).unwrap();
+        assert_eq!((image.width(), image.height()), (1, 5));
+        assert_eq!(image.as_u8().unwrap(), low.map(|v| v as u8));
+        let planes = decoder
+            .decode_planes(&cs, data, &DecodeRequest::new().reduce(1))
+            .unwrap();
+        assert_eq!(integers(planes.planes()[0].samples()), low);
+    }
+}
+
+/// An irreversible coefficient is its index, taken half a step further
+/// from zero, times the step (T.800 Formulae E-3 and E-6): E-6 adds r
+/// steps to an index whose every bit-plane is decoded too, r the decoder's
+/// to choose and 1/2 here, and gives an index of 0 as 0. Exponent 8 over 8
+/// bits (Formula E-4) and a mantissa of 0x400 give a step of 1.5, one of
+/// 0x200 a step of 1.25.
+#[test]
+fn a_mantissa_scales_the_reconstruction() {
+    for (mantissa, index, want) in [
+        (0x400, 51, 128.0 + 51.5 * 1.5),
+        (0x400, -51, 128.0 - 51.5 * 1.5),
+        (0x400, 0, 128.0),
+        (0x200, 3, 128.0 + 3.5 * 1.25),
+        (0x200, -100, 128.0 - 100.5 * 1.25),
+    ] {
+        let data = one_coefficient(8, false, index, false, mantissa);
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        let mut decoder = Decoder::new();
+        let req = DecodeRequest::new().float_planes(true);
+        let planes = decoder.decode_planes(&cs, &data, &req).unwrap();
+        let at = format!("mantissa {mantissa:#x}, index {index}");
+        assert_eq!(floats(planes.planes()[0].samples()), [want], "{at}");
+        assert_eq!(planes.warnings(), [], "{at}");
+        // 205.25, 50.75, 128, 132.375 and 2.375: none of them a tie.
+        let (ints, _) = decode_one(&data);
+        assert_eq!(integers(&ints), [want.round() as i64], "{at}");
+    }
+}
+
+/// Only an unsigned component is level shifted (T.800 G.1.2): the same
+/// coefficient decodes as itself in a signed component, and 2^(Ssiz - 1)
+/// higher in an unsigned one.
+#[test]
+fn only_unsigned_components_are_level_shifted() {
+    for (precision, coefficient, shifted) in [
+        (8, -100, 28),
+        (8, 100, 228),
+        (12, -2000, 48),
+        (20, -500_000, 24_288),
+        (20, 500_000, 1_024_288),
+    ] {
+        for (signed, want) in [(true, coefficient), (false, shifted)] {
+            let data = one_coefficient(precision, signed, coefficient, true, 0);
+            let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+            let planes = Decoder::new()
+                .decode_planes(&cs, &data, &DecodeRequest::new())
+                .unwrap();
+            let p = &planes.planes()[0];
+            let at = format!("{precision} bits, signed {signed}");
+            assert_eq!((p.precision(), p.signed()), (precision, signed), "{at}");
+            assert_eq!(integers(p.samples()), [want], "{at}");
+            assert_eq!(planes.warnings(), [], "{at}");
+        }
+    }
+}
+
+/// One tile at the origin of one component, 64x64 code-blocks, LRCP, the
+/// 5/3.
+struct Single<'a> {
+    width: u32,
+    height: u32,
+    ssiz: u8,
+    layers: u8,
+    levels: u8,
+    /// The code-block style.
+    style: u8,
+    qcd: &'a [u8],
+    /// A region-of-interest shift.
+    rgn: Option<u8>,
+}
+
+impl Single<'_> {
+    /// The codestream whose one tile-part holds `packets`.
+    fn codestream(&self, packets: &[u8]) -> Vec<u8> {
+        let mut b = vec![0xFF, 0x4F];
+        let mut siz = vec![0, 0];
+        for v in [self.width, self.height, 0, 0, self.width, self.height, 0, 0] {
+            siz.extend_from_slice(&v.to_be_bytes());
+        }
+        siz.extend_from_slice(&[0, 1, self.ssiz, 1, 1]);
+        segment(&mut b, 0xFF51, &siz);
+        let cod = [0, 0, 0, self.layers, 0, self.levels, 4, 4, self.style, 1];
+        segment(&mut b, 0xFF52, &cod);
+        segment(&mut b, 0xFF5C, self.qcd);
+        if let Some(shift) = self.rgn {
+            segment(&mut b, 0xFF5E, &[0, 0, shift]);
+        }
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+        b.extend_from_slice(&((12 + 2 + packets.len()) as u32).to_be_bytes());
+        b.extend_from_slice(&[0, 1, 0xFF, 0x93]);
+        b.extend_from_slice(packets);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        b
+    }
+}
+
+/// In a coding pass's decisions, the label of a bit that selective
+/// arithmetic coding bypass sends raw.
+const RAW: usize = 19;
+
+/// A coding pass: its decisions in order, each under its context label of
+/// T.800 Tables D.1 to D.4, 17 for the run-length context and 18 for
+/// UNIFORM, or [`RAW`].
+type Pass = Vec<(usize, u32)>;
+
+/// A code-block's passes as codeword segments, each its passes and its
+/// bytes, under the code-block `style`: terminated where T.800 Tables D.8
+/// and D.9 say, the passes from the eleventh on that are not cleanup
+/// passes raw under selective arithmetic coding bypass (D.6), the contexts
+/// set as Table D.7 has them at first and, where the style resets them,
+/// after every pass. A segment of no decision has no byte (D.4.1).
+fn code_passes(passes: &[Pass], style: u8) -> Vec<(u32, Vec<u8>)> {
+    let (bypass, reset, every) = (style & 1 != 0, style & 2 != 0, style & 4 != 0);
+    let initial = || -> [Context; 19] {
+        std::array::from_fn(|label| {
+            Context::new(match label {
+                0 => 4,
+                17 => 3,
+                18 => 46,
+                _ => 0,
+            })
+        })
+    };
+    let mut contexts = initial();
+    let (mut mq, mut raw) = (MqEncoder::new(), BitWriter::new());
+    let (mut count, mut decisions) = (0, 0);
+    let mut segments = Vec::new();
+    for (i, pass) in passes.iter().enumerate() {
+        let (cleanup, refinement) = (i % 3 == 0, i % 3 == 2);
+        let is_raw = bypass && i >= 10 && !cleanup;
+        for &(label, bit) in pass {
+            assert_eq!(label == RAW, is_raw, "pass {i}");
+            if is_raw {
+                raw.bit(bit);
+            } else {
+                mq.encode(&mut contexts[label], bit);
+            }
+        }
+        count += 1;
+        decisions += pass.len();
+        if reset {
+            contexts = initial();
+        }
+        let last = i + 1 == passes.len();
+        if last || every || bypass && i >= 9 && (cleanup || refinement) {
+            let bytes = if decisions == 0 {
+                Vec::new()
+            } else if is_raw {
+                std::mem::replace(&mut raw, BitWriter::new()).finish()
+            } else {
+                std::mem::replace(&mut mq, MqEncoder::new()).finish()
+            };
+            segments.push((count, bytes));
+            (count, decisions) = (0, 0);
+        }
+    }
+    segments
+}
+
+/// The lengths of a code-block's codeword segments in a packet header
+/// (T.800 B.10.7.2), each segment its passes and its bytes: the increments
+/// to Lblock, `lblock` before them, that the longest needs, once, then
+/// every length. Gives Lblock after them.
+fn segment_lengths(w: &mut BitWriter, lblock: u32, segments: &[(u32, usize)]) -> u32 {
+    let extra = segments
+        .iter()
+        .map(|&(passes, len)| (usize::BITS - len.leading_zeros()).saturating_sub(passes.ilog2()))
+        .max()
+        .map_or(0, |bits| bits.saturating_sub(lblock));
+    for _ in 0..extra {
+        w.bit(1);
+    }
+    w.bit(0);
+    for &(passes, len) in segments {
+        w.bits(len as u32, lblock + extra + passes.ilog2());
+    }
+    lblock + extra
+}
+
+/// A packet of one code-block, first included in it with `zero_planes`
+/// zero bit-planes: its header, then its segments' bytes.
+fn first_packet(zero_planes: u32, segments: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.bits(0b11, 2);
+    for _ in 0..zero_planes {
+        w.bit(0);
+    }
+    w.bit(1);
+    pass_count(&mut w, segments.iter().map(|s| s.0).sum());
+    let lengths: Vec<(u32, usize)> = segments.iter().map(|s| (s.0, s.1.len())).collect();
+    segment_lengths(&mut w, 3, &lengths);
+    let mut packet = w.finish();
+    for (_, bytes) in segments {
+        packet.extend_from_slice(bytes);
+    }
+    packet
+}
+
+/// The passes of a code-block of one sample, of the bit-planes from the
+/// first 1 of `magnitude` down. With no neighbour, the sample becomes
+/// significant in the first cleanup pass under context label 0, its sign
+/// under 9, and each bit-plane after refines it, under 14 first and then
+/// 16, between a significance propagation pass and a cleanup pass that
+/// decide nothing. With `segmentation`, every cleanup pass ends in the
+/// segmentation symbol (T.800 D.5).
+fn lone_passes(magnitude: u64, negative: bool, segmentation: bool) -> Vec<Pass> {
+    let planes = 64 - magnitude.leading_zeros();
+    let symbol: Pass = if segmentation {
+        vec![(18, 1), (18, 0), (18, 1), (18, 0)]
+    } else {
+        Vec::new()
+    };
+    let mut first = vec![(0, 1), (9, u32::from(negative))];
+    first.extend_from_slice(&symbol);
+    let mut passes = vec![first];
+    for plane in (0..planes - 1).rev() {
+        let label = if plane == planes - 2 { 14 } else { 16 };
+        passes.push(Vec::new());
+        passes.push(vec![(label, (magnitude >> plane & 1) as u32)]);
+        passes.push(symbol.clone());
+    }
+    passes
+}
+
+/// A 1x1 image of one unsigned 8-bit component, reversible with no
+/// decomposition levels and 8 bit-planes (T.800 Formula E-2), whose
+/// code-block of the `style` holds `passes`, in one layer.
+fn lone_styled(style: u8, passes: &[Pass]) -> Vec<u8> {
+    let planes = (passes.len() as u32).div_ceil(3);
+    let packet = first_packet(8 - planes, &code_passes(passes, style));
+    Single {
+        width: 1,
+        height: 1,
+        ssiz: 7,
+        layers: 1,
+        levels: 0,
+        style,
+        qcd: &[1 << 5, 8 << 3],
+        rgn: None,
+    }
+    .codestream(&packet)
+}
+
+fn decoded_integers(data: &[u8]) -> Vec<i64> {
+    let cs = Codestream::parse(data, Mode::Strict).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, data, &DecodeRequest::new())
+        .unwrap();
+    assert_eq!(planes.warnings(), []);
+    integers(planes.planes()[0].samples())
+}
+
+/// A segmentation symbol of 1010 under the UNIFORM context ends every
+/// cleanup pass of a code-block whose style has them (T.800 D.5, Table
+/// A.19): the sample decodes past them. Another symbol is a warning, and
+/// fails a strict decode.
+#[test]
+fn segmentation_symbols_end_each_cleanup_pass() {
+    for (sample, magnitude, negative) in [(219, 91, false), (37, 91, true), (129, 1, false)] {
+        let passes = lone_passes(magnitude, negative, true);
+        assert_eq!(decoded_integers(&lone_styled(0x20, &passes)), [sample]);
+    }
+    let mut passes = lone_passes(91, false, true);
+    passes.last_mut().unwrap().last_mut().unwrap().1 = 1;
+    let data = lone_styled(0x20, &passes);
+    let wrong = Warning::BadSegmentationSymbol { tile: 0 };
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, &data, &DecodeRequest::new())
+        .unwrap();
+    assert_eq!(planes.warnings(), std::slice::from_ref(&wrong));
+    let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+    let strict = Decoder::new().decode_planes(&cs, &data, &DecodeRequest::new());
+    assert_eq!(strict.err(), Some(Error::Strict(wrong)));
+}
+
+/// A code-block whose style resets the context probabilities takes every
+/// coding pass with the contexts as T.800 Table D.7 sets them (Table
+/// A.19): here the refinement context of every bit-plane from the third.
+#[test]
+fn contexts_reset_after_each_coding_pass() {
+    for (sample, magnitude, negative) in [(219, 91, false), (37, 91, true), (255, 127, false)] {
+        let passes = lone_passes(magnitude, negative, false);
+        let data = lone_styled(0x02, &passes);
+        assert_ne!(data, lone_styled(0, &passes));
+        assert_eq!(decoded_integers(&data), [sample]);
+    }
+}
+
+/// A code-block whose style terminates every coding pass gives each its
+/// own codeword segment, their lengths one after another in the packet
+/// header (T.800 Table D.8, B.10.7.2), alone and with the other styles of
+/// one sample.
+#[test]
+fn each_coding_pass_terminates_in_its_own_segment() {
+    for style in [0x04, 0x06, 0x24, 0x26] {
+        for (sample, magnitude, negative) in [(219, 91, false), (37, 91, true), (1, 127, true)] {
+            let passes = lone_passes(magnitude, negative, style & 0x20 != 0);
+            assert_eq!(code_passes(&passes, style).len(), passes.len());
+            let data = lone_styled(style, &passes);
+            assert_eq!(decoded_integers(&data), [sample], "style {style:#x}");
+        }
+    }
+}
+
+/// The passes of a code-block one sample wide and three high, of six
+/// bit-planes, holding -34, -1 and 3 from the top, under selective
+/// arithmetic coding bypass. Too short for the run-length context, its
+/// samples go under their contexts of T.800 Table D.1 for the LL subband:
+/// 3 for the second while the first alone is significant above it, 0 for
+/// the third until the fifth bit-plane's cleanup pass makes it
+/// significant. The fifth and sixth bit-planes' significance propagation
+/// and magnitude refinement passes are raw (Table D.9), a raw sign of 1
+/// negative (Formula D-2).
+fn bypassed_column(segmentation: bool) -> Vec<Pass> {
+    let mut passes: Vec<Pass> = vec![
+        vec![(0, 1), (9, 1), (3, 0), (0, 0)],
+        vec![(3, 0)],
+        vec![(14, 0)],
+        vec![(0, 0)],
+        vec![(3, 0)],
+        vec![(16, 0)],
+        vec![(0, 0)],
+        vec![(3, 0)],
+        vec![(16, 0)],
+        vec![(0, 0)],
+        vec![(RAW, 0)],
+        vec![(RAW, 1)],
+        vec![(0, 1), (9, 0)],
+        vec![(RAW, 1), (RAW, 1)],
+        vec![(RAW, 0), (RAW, 1)],
+        vec![],
+    ];
+    if segmentation {
+        for pass in passes.iter_mut().step_by(3) {
+            pass.extend_from_slice(&[(18, 1), (18, 0), (18, 1), (18, 0)]);
+        }
+    }
+    passes
+}
+
+/// [`bypassed_column`] as a 1x3 image of one unsigned 8-bit component,
+/// reversible with no decomposition levels and 8 bit-planes.
+fn bypassed(style: u8) -> Vec<u8> {
+    let segments = code_passes(&bypassed_column(style & 0x20 != 0), style);
+    Single {
+        width: 1,
+        height: 3,
+        ssiz: 7,
+        layers: 1,
+        levels: 0,
+        style,
+        qcd: &[1 << 5, 8 << 3],
+        rgn: None,
+    }
+    .codestream(&first_packet(2, &segments))
+}
+
+/// Under selective arithmetic coding bypass the first ten passes are one
+/// arithmetic codeword, then each bit-plane gives a raw segment of its
+/// significance propagation and magnitude refinement passes and an
+/// arithmetic one of its cleanup pass (T.800 D.6, Table D.9): raw bits
+/// from the most significant of each byte, the last byte padded.
+#[test]
+fn selective_bypass_reads_raw_passes() {
+    let segments = code_passes(&bypassed_column(false), 0x01);
+    let passes: Vec<u32> = segments.iter().map(|s| s.0).collect();
+    assert_eq!(passes, [10, 2, 1, 2, 1]);
+    assert_eq!(segments[1].1, [0x40]);
+    assert_eq!(segments[3].1, [0xD0]);
+    assert_eq!(decoded_integers(&bypassed(0x01)), [94, 127, 131]);
+}
+
+/// Selective arithmetic coding bypass with the other styles: terminating
+/// every pass ends the raw significance propagation passes too (T.800
+/// D.6), and the arithmetic passes between raw ones keep or reset their
+/// contexts and end in segmentation symbols as their style says.
+#[test]
+fn selective_bypass_joins_the_other_styles() {
+    let segments = code_passes(&bypassed_column(false), 0x05);
+    assert_eq!(segments.len(), 16);
+    for (pass, byte) in [(10, 0x00), (11, 0x80), (13, 0xC0), (14, 0x40)] {
+        assert_eq!(segments[pass], (1, vec![byte]));
+    }
+    for style in [0x03, 0x05, 0x07, 0x21, 0x23, 0x25, 0x27] {
+        assert_eq!(
+            decoded_integers(&bypassed(style)),
+            [94, 127, 131],
+            "style {style:#x}"
+        );
+    }
+}
+
+/// A coefficient under a region-of-interest shift s belongs to the region
+/// where one of its first Mb bits is set, and is then those Mb bits; one
+/// with none set is of the background, and is the bits after its first s
+/// (T.800 H.1, Formulae H-1 and H-3). Here s is the 8 of Mb, in a 10-bit
+/// component: 2^s coded is 1 of the region, as is 2^(s + 1) - 1, and
+/// 2^s - 1 is the background's 255.
+#[test]
+fn a_region_of_interest_shift_divides_at_its_power_of_two() {
+    for (coded, negative, sample) in [
+        (0x0100, false, 512 + 1),
+        (0x0100, true, 512 - 1),
+        (0x01FF, false, 512 + 1),
+        (0x00FF, false, 512 + 255),
+        (0x00FF, true, 512 - 255),
+        (0x0080, true, 512 - 128),
+        (0x0001, false, 512 + 1),
+        (0xFFFF, true, 512 - 255),
+        (0x8000, false, 512 + 128),
+        (0x80FF, false, 512 + 128),
+    ] {
+        let passes = lone_passes(coded, negative, false);
+        let planes = (passes.len() as u32).div_ceil(3);
+        let packet = first_packet(16 - planes, &code_passes(&passes, 0));
+        let data = Single {
+            width: 1,
+            height: 1,
+            ssiz: 9,
+            layers: 1,
+            levels: 0,
+            style: 0,
+            qcd: &[1 << 5, 8 << 3],
+            rgn: Some(8),
+        }
+        .codestream(&packet);
+        assert_eq!(
+            decoded_integers(&data),
+            [sample],
+            "{coded:#x}, negative {negative}"
+        );
+    }
+}
+
+/// A 1x1 tile-component under one decomposition level has a resolution
+/// level 1 whose one precinct holds no code-block (T.800 Formulae B-14 to
+/// B-16), and whose packet is in every layer all the same, empty (B.6,
+/// B.9). Here two layers under LRCP: the second layer's passes of the one
+/// LL code-block come after the first layer's empty packet. The lone LL
+/// coefficient is the sample (F.3.6).
+#[test]
+fn packets_of_an_empty_precinct_are_in_every_layer() {
+    for (sample, magnitude, negative) in [(219, 91, false), (37, 91, true)] {
+        let passes = lone_passes(magnitude, negative, false);
+        let segments = code_passes(&passes, 0);
+        let (count, body) = (segments[0].0, &segments[0].1);
+        assert_eq!(count, 19);
+        let cut = body.len() / 2;
+
+        let mut packets = Vec::new();
+        // Mb is 2 + 8 - 1 for the LL subband: 2 zero bit-planes over 7.
+        let mut w = BitWriter::new();
+        w.bits(0b11, 2);
+        w.bits(0b001, 3);
+        pass_count(&mut w, 10);
+        let lblock = block_length(&mut w, 3, 10, cut as u32);
+        packets.extend_from_slice(&w.finish());
+        packets.extend_from_slice(&body[..cut]);
+        packets.push(0);
+        let mut w = BitWriter::new();
+        w.bits(0b11, 2);
+        pass_count(&mut w, 9);
+        block_length(&mut w, lblock, 9, (body.len() - cut) as u32);
+        packets.extend_from_slice(&w.finish());
+        packets.extend_from_slice(&body[cut..]);
+        packets.push(0);
+
+        let data = Single {
+            width: 1,
+            height: 1,
+            ssiz: 7,
+            layers: 2,
+            levels: 1,
+            style: 0,
+            qcd: &[2 << 5, 8 << 3, 9 << 3, 9 << 3, 10 << 3],
+            rgn: None,
+        }
+        .codestream(&packets);
+        assert_eq!(decoded_integers(&data), [sample]);
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        let image = Decoder::new()
+            .decode(&cs, &data, &DecodeRequest::new())
+            .unwrap();
+        assert_eq!(image.as_u8().unwrap(), [sample as u8]);
+        assert_eq!(image.warnings(), []);
+    }
 }

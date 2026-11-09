@@ -1218,6 +1218,7 @@ fn add(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tile::Orient;
 
     /// A range near the top of `usize` is measured without wrapping, as on
     /// a target whose `usize` is 32 bits.
@@ -2115,6 +2116,253 @@ mod tests {
         let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
         assert_eq!(fresh.0.len(), 1);
         assert_eq!(resumed, fresh);
+    }
+
+    /// The main header of a `width` by `height` image of one 8-bit
+    /// component in one tile, with COD and QCD bodies.
+    fn image(width: u32, height: u32, cod: &[u8], qcd: &[u8]) -> Vec<u8> {
+        let mut b = vec![0xFF, 0x4F];
+        let mut siz = vec![0, 0];
+        for v in [width, height, 0, 0, width, height, 0, 0] {
+            siz.extend_from_slice(&v.to_be_bytes());
+        }
+        siz.extend_from_slice(&[0, 1, 7, 1, 1]);
+        segment(&mut b, 0xFF51, &siz);
+        segment(&mut b, 0xFF52, cod);
+        segment(&mut b, 0xFF5C, qcd);
+        b
+    }
+
+    /// Each contribution of `cb`: its bytes, passes and layer.
+    fn given(tile: &Tile, cb: &CodeBlock) -> Vec<(u32, u16, u16)> {
+        let c = tile.block_contributions(cb);
+        c.map(|c| (c.len, c.passes, c.layer)).collect()
+    }
+
+    /// The two packet headers of T.800 Table B.5, for a subband of 3 by 2
+    /// code-blocks in two layers: each code-block's first layer, zero
+    /// bit-planes, passes, length bits and bytes as the table gives them.
+    #[test]
+    fn headers_read_as_table_b5() {
+        let mut b = image(12, 8, &[0, 0, 0, 2, 0, 0, 0, 0, 0, 1], &[0x40, 8 << 3]);
+        let mut h = HeaderBits::default();
+        h.bits(1, 1);
+        h.bits(0b111, 3).bits(0b000111, 6).bits(0b1100, 4);
+        h.bits(0, 1).bits(0b0100, 4);
+        h.bits(1, 1).bits(0b01, 2).bits(0b10, 2);
+        h.bits(0b10, 2).bits(0b00100, 5);
+        h.bits(0, 1).bits(0, 1).bits(0, 1);
+        let first = h.finish();
+        assert_eq!(first, [0xF1, 0xF0, 0x96, 0x88, 0x00]);
+        let mut h = HeaderBits::default();
+        h.bits(1, 1);
+        h.bits(1, 1).bits(0b1100, 4).bits(0, 1).bits(0b1010, 4);
+        h.bits(0, 1);
+        h.bits(0b10, 2);
+        h.bits(0, 1);
+        h.bits(1, 1).bits(1, 1).bits(0, 1).bits(0, 1).bits(0b001, 3);
+        h.bits(1, 1).bits(0b00011, 5).bits(0, 1).bits(0, 1);
+        h.bits(0b010, 3);
+        let second = h.finish();
+        assert_eq!(second, [0xF1, 0x49, 0x86, 0x31, 0x00]);
+        let body = [first, vec![0x11; 4 + 4], second, vec![0x22; 10 + 1 + 2]].concat();
+        tile_part(&mut b, 0, 1, &[], &body, 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (tile, warnings) = fresh_tile(&b);
+        assert_eq!(warnings, []);
+        assert_eq!(tile.blocks.len(), 6);
+        let block = |x: usize, y: usize| tile.blocks[y * 3 + x];
+        let state = |x, y| {
+            let cb = block(x, y);
+            (cb.included, cb.zero_planes, cb.lblock, given(&tile, &cb))
+        };
+        assert_eq!(state(0, 0), (true, 3, 3, vec![(4, 3, 0), (10, 3, 1)]));
+        assert_eq!(state(1, 0), (true, 4, 4, vec![(4, 2, 0)]));
+        assert_eq!(state(2, 0), (false, 0, 3, vec![]));
+        assert_eq!(state(0, 1), (false, 0, 3, vec![]));
+        assert_eq!(state(1, 1), (true, 3, 3, vec![(1, 1, 1)]));
+        assert_eq!(state(2, 1), (true, 6, 3, vec![(2, 1, 1)]));
+        // Each code-block's bytes follow the last's, in raster order.
+        let starts = |x, y| -> Vec<usize> {
+            let c = tile.block_contributions(&block(x, y));
+            c.map(|c| c.start).collect()
+        };
+        let data = b.len() - 2 - body.len();
+        assert_eq!(starts(0, 0), [data + 5, data + 18]);
+        assert_eq!(starts(1, 0), [data + 9]);
+        assert_eq!(starts(1, 1), [data + 28]);
+        assert_eq!(starts(2, 1), [data + 29]);
+    }
+
+    /// The code-block of T.800 B.10.7.1 NOTE 1: 6, 31, 44 and 134 bytes
+    /// of 1, 9, 2 and 5 passes in successive layers, its length bits
+    /// growing by two and then by one, from 3 to 6 (Equation B-19).
+    #[test]
+    fn lengths_read_as_the_note_of_b10_7_1() {
+        let mut b = header(1, 0, 4, 0);
+        let mut body = Vec::new();
+        let mut h = HeaderBits::default();
+        // Non-empty, the block included, no zero bit-planes, one pass.
+        h.bits(1, 1).bits(1, 1).bits(1, 1).bits(0, 1);
+        h.bits(0, 1).bits(0b110, 3);
+        body.extend(h.finish());
+        body.extend_from_slice(&[0x11; 6]);
+        // Non-empty, the block included, nine passes.
+        h.bits(1, 1).bits(1, 1).bits(0b1111_00011, 9);
+        h.bits(0, 1).bits(0b011111, 6);
+        body.extend(h.finish());
+        body.extend_from_slice(&[0x22; 31]);
+        // Two passes.
+        h.bits(1, 1).bits(1, 1).bits(0b10, 2);
+        h.bits(0b110, 3).bits(0b101100, 6);
+        body.extend(h.finish());
+        body.extend_from_slice(&[0x33; 44]);
+        // Five passes.
+        h.bits(1, 1).bits(1, 1).bits(0b1110, 4);
+        h.bits(0b10, 2).bits(0b10000110, 8);
+        body.extend(h.finish());
+        body.extend_from_slice(&[0x44; 134]);
+        tile_part(&mut b, 0, 1, &[], &body, 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (tile, warnings) = fresh_tile(&b);
+        assert_eq!(warnings, []);
+        let cb = tile.blocks[0];
+        assert_eq!(
+            given(&tile, &cb),
+            [(6, 1, 0), (31, 9, 1), (44, 2, 2), (134, 5, 3)]
+        );
+        assert_eq!(cb.lblock, 6);
+    }
+
+    /// The packet of the NOTE of T.800 B.10.7.2, under selective bypass:
+    /// after nine passes, the tenth to the fourteenth in codeword segments
+    /// of 1, 2, 1 and 1 passes and 6, 75, 134 and 192 bytes, the length
+    /// bits raised once from 3 to 8.
+    #[test]
+    fn segment_lengths_read_as_the_note_of_b10_7_2() {
+        let mut b = header(1, 0, 2, block_style::BYPASS);
+        let mut body = Vec::new();
+        let mut h = HeaderBits::default();
+        // Non-empty, the block included, no zero bit-planes, nine passes
+        // of five bytes.
+        h.bits(1, 1).bits(1, 1).bits(1, 1).bits(0b1111_00011, 9);
+        h.bits(0, 1).bits(5, 6);
+        body.extend(h.finish());
+        body.extend_from_slice(&[0x11; 5]);
+        // Non-empty, the block included, five passes.
+        h.bits(1, 1).bits(1, 1).bits(0b1110, 4);
+        h.bits(0b11_1110, 6);
+        h.bits(0b0000_0110, 8);
+        h.bits(0b0_0100_1011, 9);
+        h.bits(0b1000_0110, 8);
+        h.bits(0b1100_0000, 8);
+        body.extend(h.finish());
+        body.extend_from_slice(&[0x22; 6 + 75 + 134 + 192]);
+        tile_part(&mut b, 0, 1, &[], &body, 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (tile, warnings) = fresh_tile(&b);
+        assert_eq!(warnings, []);
+        let cb = tile.blocks[0];
+        assert_eq!(
+            given(&tile, &cb),
+            [(5, 9, 0), (6, 1, 1), (75, 2, 1), (134, 1, 1), (192, 1, 1)]
+        );
+        assert_eq!(cb.lblock, 8);
+        let starts: Vec<bool> = tile
+            .block_contributions(&cb)
+            .map(|c| c.new_segment)
+            .collect();
+        assert_eq!(starts, [true, false, true, true, true]);
+    }
+
+    /// A precinct that holds no code-block still has a packet in every
+    /// layer (T.800 B.6, B.9): a 5 by 1 image's third precinct of 2 by 2
+    /// at the higher resolution holds its last sample, which is low-pass.
+    /// Its packets passed over, the second layer's would be read from the
+    /// wrong bytes.
+    #[test]
+    fn a_precinct_of_no_code_blocks_has_its_packets() {
+        let cod = [1, 0, 0, 2, 0, 1, 4, 4, 0, 1, 0xFF, 0x11];
+        let qcd = [0x40, 8 << 3, 9 << 3, 9 << 3, 10 << 3];
+        let mut b = image(5, 1, &cod, &qcd);
+        let body = [
+            // The first layer. The lowest resolution: one pass of one byte.
+            &[0xE1, 0x11][..],
+            // The first HL code-block: two passes of one byte.
+            &[0xF0, 0x40, 0x22],
+            // The second: three passes of one byte.
+            &[0xF8, 0x10, 0x33],
+            // The precinct of no code-blocks.
+            &[0x00],
+            // The second layer: one more pass of one byte.
+            &[0xC2, 0x44],
+            // The first HL code-block: one more pass of one byte.
+            &[0xC2, 0x55],
+            // The second: two more passes of one byte.
+            &[0xE0, 0x80, 0x66],
+            &[0x00],
+        ]
+        .concat();
+        tile_part(&mut b, 0, 1, &[], &body, 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (tile, warnings) = fresh_tile(&b);
+        assert_eq!(warnings, []);
+        let res = tile.comp_resolutions(0)[1];
+        assert_eq!((res.pw, res.ph), (3, 1));
+        let last = tile.res_precincts(&res)[2];
+        for band in 0..3 {
+            let pb = tile.precinct_bands[last.bands as usize + band];
+            assert_eq!((pb.bx0, pb.bx1), (0, 0));
+        }
+        let all: Vec<_> = tile.blocks.iter().map(|cb| given(&tile, cb)).collect();
+        assert_eq!(
+            all,
+            [
+                [(1, 1, 0), (1, 1, 1)],
+                [(1, 2, 0), (1, 1, 1)],
+                [(1, 3, 0), (1, 2, 1)],
+            ]
+        );
+    }
+
+    /// A packet's subbands go HL, LH, HH (T.800 B.10.8), in its header
+    /// and its bytes alike: one, two and three passes of as many bytes.
+    #[test]
+    fn a_packet_orders_its_subbands_hl_lh_hh() {
+        let cod = [0, 0, 0, 1, 0, 1, 4, 4, 0, 1];
+        let qcd = [0x40, 8 << 3, 9 << 3, 9 << 3, 10 << 3];
+        let mut b = image(8, 8, &cod, &qcd);
+        let mut h = HeaderBits::default();
+        h.bits(1, 1);
+        // Each: the block included, no zero bit-planes, its passes, no
+        // more length bits, its bytes.
+        h.bits(1, 1).bits(1, 1).bits(0, 1).bits(0, 1).bits(1, 3);
+        h.bits(1, 1).bits(1, 1).bits(0b10, 2).bits(0, 1).bits(2, 4);
+        h.bits(1, 1).bits(1, 1).bits(0b1100, 4);
+        h.bits(0, 1).bits(3, 4);
+        let body = [&[0xE1, 0x11][..], &h.finish(), &[0x22; 6]].concat();
+        tile_part(&mut b, 0, 1, &[], &body, 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (tile, warnings) = fresh_tile(&b);
+        assert_eq!(warnings, []);
+        let data = b.len() - 2 - 6;
+        let got: Vec<_> = tile
+            .res_bands(&tile.comp_resolutions(0)[1])
+            .iter()
+            .map(|band| {
+                let cb = tile.band_blocks(band)[0];
+                let c = tile.block_contributions(&cb).next().unwrap();
+                (band.orient, cb.passes, c.start - data, c.len)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Orient::Hl, 1, 0, 1),
+                (Orient::Lh, 2, 1, 2),
+                (Orient::Hh, 3, 3, 3),
+            ]
+        );
     }
 
     #[test]

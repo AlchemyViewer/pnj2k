@@ -129,6 +129,80 @@ proptest! {
     }
 }
 
+/// The inverse reversible transform (Formulae G-6 to G-8) at every level,
+/// on rows long enough for its vectors and their remainder; the quotient's
+/// floor is not its truncation.
+#[test]
+fn the_reversible_colour_transform_is_formulae_g6_to_g8() {
+    let triples = [
+        ([8i16, 43, -130], [-100i16, 30, 73]),
+        ([-21, -72, 101], [73, -28, -100]),
+    ];
+    let row = |c: usize, out: bool| -> Vec<i16> {
+        (0..37)
+            .map(|i| {
+                let (from, to) = triples[i % 2];
+                if out { to[c] } else { from[c] }
+            })
+            .collect()
+    };
+    for level in levels() {
+        let (mut y0, mut y1, mut y2) = (row(0, false), row(1, false), row(2, false));
+        rct_i16(level, &mut y0, &mut y1, &mut y2);
+        assert_eq!(
+            (y0, y1, y2),
+            (row(0, true), row(1, true), row(2, true)),
+            "{level:?}"
+        );
+    }
+}
+
+/// The inverse irreversible transform (Formulae G-12 to G-14) of
+/// (100, -20, 30) at every level: 142.06, 85.4584 and 64.56; the
+/// fixed-point form on the same samples with five fraction bits.
+#[test]
+fn the_colour_transform_is_formulae_g12_to_g14() {
+    let want = [142.06, 85.4584, 64.56];
+    for level in levels() {
+        let (mut r, mut g, mut b) = (vec![100.0f32; 37], vec![-20.0f32; 37], vec![30.0f32; 37]);
+        ict_f32(level, &mut r, &mut g, &mut b);
+        for (row, want) in [r, g, b].iter().zip(want) {
+            assert!(
+                row.iter().all(|v| (f64::from(*v) - want).abs() < 1e-3),
+                "{level:?}: {row:?}"
+            );
+        }
+        let (mut r, mut g, mut b) = (
+            vec![100i16 << 5; 37],
+            vec![-20i16 << 5; 37],
+            vec![30i16 << 5; 37],
+        );
+        ict_i16(level, &mut r, &mut g, &mut b);
+        for (row, want) in [r, g, b].iter().zip(want) {
+            assert!(
+                row.iter()
+                    .all(|v| (f64::from(*v) / 32.0 - want).abs() < 0.05),
+                "{level:?}: {row:?}"
+            );
+        }
+    }
+}
+
+/// The two steps of 1D_FILTR5-3R (Formulae F-5 and F-6) at every level, on
+/// the interleaved line 10, -3, 4, 7, -6 at an even place, repeated.
+#[test]
+fn the_reversible_steps_are_formulae_f5_and_f6() {
+    let rep = |v: [i16; 3]| -> Vec<i16> { v.iter().cycle().take(36).copied().collect() };
+    for level in levels() {
+        let mut even = rep([10, 4, -6]);
+        rev_update_i16(level, &mut even, &rep([-3, -3, 7]), &rep([-3, 7, 7]));
+        assert_eq!(even, rep([11, 3, -10]), "{level:?}");
+        let mut odd = rep([-3, 7, -3]);
+        rev_predict_i16(level, &mut odd, &rep([11, 3, 11]), &rep([3, -10, 3]));
+        assert_eq!(odd, rep([4, 3, 4]), "{level:?}");
+    }
+}
+
 fn shorts(n: usize) -> impl Strategy<Value = Vec<i16>> {
     proptest::collection::vec(any::<i16>(), n)
 }

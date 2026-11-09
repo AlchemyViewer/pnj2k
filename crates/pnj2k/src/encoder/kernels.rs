@@ -252,6 +252,78 @@ mod tests {
         assert!(cb[0].abs() < 1e-4 && cr[0].abs() < 1e-4);
     }
 
+    /// The lifting parameters and K, digit for digit (Table F.4), and the
+    /// single-precision ones at `f32`'s precision.
+    #[test]
+    fn the_lifting_parameters_are_table_f4s() {
+        assert_eq!(ALPHA_64.to_string(), "-1.586134342059924");
+        assert_eq!(BETA_64.to_string(), "-0.052980118572961");
+        assert_eq!(GAMMA_64.to_string(), "0.882911075530934");
+        assert_eq!(DELTA_64.to_string(), "0.443506852043971");
+        assert_eq!(K.to_string(), "1.230174104914001");
+        let close = |single: f32, table: f64| (f64::from(single) - table).abs() < 1e-7;
+        assert!(close(ALPHA, -1.586_134_342_059_924));
+        assert!(close(BETA, -0.052_980_118_572_961));
+        assert!(close(GAMMA, 0.882_911_075_530_934));
+        assert!(close(DELTA, 0.443_506_852_043_971));
+    }
+
+    /// The two steps of 1D_FILTD5-3R (Formulae F-9 and F-10) on the line
+    /// 11, 4, 3, 3, -10 at an even place, its ends reflected: 10, -3, 4,
+    /// 7, -6.
+    #[test]
+    fn the_53_steps_are_formulae_f9_and_f10() {
+        macro_rules! check {
+            ($predict:ident, $update:ident) => {
+                let mut odd = [4, 3];
+                $predict(&mut odd, &[11, 3], &[3, -10]);
+                assert_eq!(odd, [-3, 7]);
+                let mut even = [11, 3, -10];
+                $update(&mut even, &[-3, -3, 7], &[-3, 7, 7]);
+                assert_eq!(even, [10, 4, -6]);
+            };
+        }
+        check!(predict_i16, update_i16);
+        check!(predict_i32, update_i32);
+        check!(predict_i64, update_i64);
+    }
+
+    /// The level shift (G.1.1) and the forward reversible transform
+    /// (Formulae G-3 to G-5), where the quotient's floor is not its
+    /// truncation: (-100, 30, 73) and (73, -28, -100) after the shift.
+    #[test]
+    fn the_reversible_colour_transform_is_formulae_g3_to_g5() {
+        let px = [28u8, 158, 201, 201, 100, 28];
+        let (mut y0, mut y1, mut y2) = ([0i16; 2], [0i16; 2], [0i16; 2]);
+        rct_from_u8(&mut y0, &mut y1, &mut y2, &px, 3);
+        assert_eq!((y0, y1, y2), ([8, -21], [43, -72], [-130, 101]));
+    }
+
+    /// The level shift and the forward irreversible transform (Formulae
+    /// G-9 to G-11) of (72, -28, -100) after the shift: -6.308, -52.87472
+    /// and 55.85432.
+    #[test]
+    fn the_colour_transform_is_formulae_g9_to_g11() {
+        let px = [200u8, 100, 28];
+        let (mut y, mut cb, mut cr) = ([0f32], [0f32], [0f32]);
+        ict_from_u8(&mut y, &mut cb, &mut cr, &px, 3);
+        assert!((y[0] + 6.308).abs() < 2e-3, "{}", y[0]);
+        assert!((cb[0] + 52.874_72).abs() < 2e-3, "{}", cb[0]);
+        assert!((cr[0] - 55.854_32).abs() < 2e-3, "{}", cr[0]);
+    }
+
+    /// The level shift of unsigned 8-bit samples (Formula G-1) takes 128.
+    #[test]
+    fn the_level_shift_takes_half_the_range() {
+        let px = [0u8, 9, 128, 9, 255, 9];
+        let mut ints = [0i16; 3];
+        int_from_u8(&mut ints, &px, 2, 0);
+        assert_eq!(ints, [-128, 0, 127]);
+        let mut floats = [0f32; 3];
+        f32_from_u8(&mut floats, &px, 2, 0);
+        assert_eq!(floats, [-128.0, 0.0, 127.0]);
+    }
+
     #[test]
     fn the_53_steps_undo_the_decoders() {
         use crate::transform::kernels as inv;

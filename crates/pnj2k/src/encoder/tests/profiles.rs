@@ -48,20 +48,33 @@ fn what_breaks_a_profile_is_refused() {
     let image = ImageRef::new(&px, w, h, w as usize, 1);
     let zero = || EncodeParams::new().profile(Profile::Zero);
     let one = || EncodeParams::new().profile(Profile::One);
-    for (what, params) in [
-        ("tiles", zero().tiles(Tiles::new(64, 64))),
-        ("code-blocks", zero().code_blocks(64, 32)),
-        ("code-blocks", zero().code_blocks(16, 16)),
-        ("bypass", zero().block_style(BlockStyle::BYPASS)),
+    // Each with the profile and the restriction its refusal names.
+    for (profile, what, params) in [
+        (0, "tiles of 64x64", zero().tiles(Tiles::new(64, 64))),
+        (0, "code-blocks of 64x32", zero().code_blocks(64, 32)),
+        (0, "code-blocks of 16x16", zero().code_blocks(16, 16)),
         (
-            "vertically causal",
+            0,
+            "bypass, reset or vertically causal",
+            zero().block_style(BlockStyle::BYPASS),
+        ),
+        (
+            0,
+            "bypass, reset or vertically causal",
+            zero().block_style(BlockStyle::RESET),
+        ),
+        (
+            0,
+            "bypass, reset or vertically causal",
             zero().block_style(BlockStyle::VERTICALLY_CAUSAL),
         ),
-        ("packed", zero().markers(Markers::PPT)),
-        ("lowest resolution", zero().levels(0)),
-        ("precincts", zero().precincts(&[(6, 6)])),
+        (0, "packed packet headers", zero().markers(Markers::PPT)),
+        (0, "packed packet headers", zero().markers(Markers::PPM)),
+        (0, "lowest resolution of 256x256", zero().levels(0)),
+        (0, "precincts", zero().precincts(&[(6, 6)])),
         (
-            "progression change",
+            0,
+            "first progression change",
             zero().progression_changes(&[ProgressionChange::new(
                 Progression::Rpcl,
                 1..33,
@@ -69,18 +82,24 @@ fn what_breaks_a_profile_is_refused() {
                 1,
             )]),
         ),
-        ("code-blocks", one().code_blocks(128, 32)),
-        ("tiles", one().tiles(Tiles::new(64, 128))),
+        (1, "code-blocks of 128x32", one().code_blocks(128, 32)),
+        (1, "tiles of 64x128", one().tiles(Tiles::new(64, 128))),
         (
-            "tiles",
-            one()
-                .tiles(Tiles::new(2048, 2048).offset(0, 0))
-                .tiles(Tiles::new(128, 96)),
+            1,
+            "lowest resolution of component 0, 256x256",
+            one().levels(0),
         ),
     ] {
         let err = Encoder::new(params).encode(&image).unwrap_err();
         match err {
-            Error::InvalidParameter(m) => assert!(m.contains("Profile"), "{what}: {m}"),
+            Error::InvalidParameter(m) => {
+                assert!(
+                    m.starts_with(&format!("Profile {profile}: ")),
+                    "{what}: {m}"
+                );
+                assert!(m.contains(what), "{what}: {m}");
+                assert!(m.contains("Table A.45"), "{what}: {m}");
+            }
             e => panic!("{what}: {e}"),
         }
     }
@@ -106,6 +125,53 @@ fn what_breaks_a_profile_is_refused() {
         matches!(err, Error::InvalidParameter(ref m) if m.contains("origin")),
         "{err}"
     );
+}
+
+/// Profile 1's tiles are square and at most 1024 times the finest sample
+/// separation a side, or one tile for the image (T.800 Table A.45): tiles
+/// of 2048 hold components sampled every 2, and none sampled every 1.
+#[test]
+fn profile_1_bounds_its_tiles_by_the_finest_sample_separation() {
+    // Two tiles of 2048 across a grid of 2049 by 4, 128 at their lowest
+    // resolution.
+    let params = EncodeParams::new()
+        .profile(Profile::One)
+        .reversible(true)
+        .tiles(Tiles::new(2048, 2048))
+        .levels(4);
+    let full = vec![0u8; 2049 * 4];
+    let half = vec![0u8; 1025 * 4];
+    let every = |dx: u8, dy: u8| {
+        let (w, h) = (2049u32.div_ceil(dx.into()), 4u32.div_ceil(dy.into()));
+        let samples = if dx == 1 { &full } else { &half };
+        ComponentRef::new(&samples[..(w * h) as usize], w, h, w as usize).subsampling(dx, dy)
+    };
+    let encode = |comps: &[ComponentRef<'_>]| {
+        Encoder::new(params.clone()).encode_components(&Components::new(2049, 4, comps))
+    };
+    let bytes = encode(&[every(2, 2), every(2, 4)]).unwrap();
+    assert_eq!(rsiz(&bytes), 2);
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    assert_eq!((cs.info().tile_width, cs.info().tiles), (2048, 2));
+    for comps in [
+        &[every(1, 1)][..],
+        &[every(2, 2), every(1, 2)],
+        &[every(2, 1)],
+    ] {
+        match encode(comps).unwrap_err() {
+            Error::InvalidParameter(m) => {
+                assert!(m.starts_with("Profile 1: tiles of 2048x2048"), "{m}");
+            }
+            e => panic!("{e}"),
+        }
+    }
+    // One tile for the image may be any size.
+    let one = params.clone().tiles(Tiles::new(2049, 4)).levels(5);
+    let bytes = Encoder::new(one)
+        .encode_components(&Components::new(2049, 4, &[every(1, 1)]))
+        .unwrap();
+    assert_eq!(rsiz(&bytes), 2);
+    assert!(Codestream::parse(&bytes, Mode::Strict).is_ok());
 }
 
 /// The marker segments of `code` in the main and tile-part headers.
@@ -180,5 +246,49 @@ fn optional_markers_are_written_and_decode() {
                 "{markers:?}"
             );
         }
+    }
+}
+
+/// Nsop numbers a tile's packets from 0, through all its tile-parts (T.800
+/// A.8.1).
+#[test]
+fn nsop_counts_each_tile_s_packets_across_its_tile_parts() {
+    let (w, h) = (128u32, 96u32);
+    let px = texture(w, h, 3, 19);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let params = EncodeParams::new()
+        .tiles(Tiles::new(64, 64))
+        .tile_parts(TileParts::Layers)
+        .layers(&[Layer::Bytes(3000), Layer::Bytes(9000), Layer::All])
+        .reversible(true)
+        .markers(Markers::SOP);
+    let bytes = Encoder::new(params).encode(&image).unwrap();
+    let at = |i: usize| u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+    let mut i = 2;
+    while at(i) != 0xFF90 {
+        i += 2 + usize::from(at(i + 2));
+    }
+    // Each tile's Nsop, in the order the codestream holds them, and where
+    // each of its tile-parts starts among them.
+    let mut counts = vec![Vec::new(); 4];
+    let mut starts = vec![Vec::new(); 4];
+    while at(i) == 0xFF90 {
+        let tile = usize::from(at(i + 4));
+        let psot =
+            u32::from_be_bytes([bytes[i + 6], bytes[i + 7], bytes[i + 8], bytes[i + 9]]) as usize;
+        starts[tile].push(counts[tile].len());
+        // Neither a packet header nor a code-block's bytes hold 0xFF91.
+        for sop in bytes[i..i + psot].windows(6) {
+            if sop[..4] == [0xFF, 0x91, 0, 4] {
+                counts[tile].push(u16::from_be_bytes([sop[4], sop[5]]));
+            }
+        }
+        i += psot;
+    }
+    // Three layers, six resolutions and three components a tile.
+    let want: Vec<u16> = (0..3 * 6 * 3).collect();
+    for (tile, (counts, starts)) in counts.iter().zip(&starts).enumerate() {
+        assert_eq!(*counts, want, "tile {tile}");
+        assert_eq!(*starts, [0, 18, 36], "tile {tile}");
     }
 }

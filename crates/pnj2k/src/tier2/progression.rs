@@ -664,6 +664,329 @@ mod tests {
         t
     }
 
+    /// The packets of `g`'s tile in the walk's order, each as its layer,
+    /// component, resolution and precinct within that resolution.
+    fn walked(g: &Geometry) -> Vec<(u16, u16, u8, u32)> {
+        let mut t = tile_of(g);
+        let mut walk = Walk::default();
+        let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, usize::MAX, &mut walk);
+        let mut got = Vec::new();
+        let walked = order.visit(&mut t, |t, p| {
+            let res = t.comp_resolutions(usize::from(p.comp))[usize::from(p.res)];
+            got.push((p.layer, p.comp, p.res, p.index - res.precincts));
+            ControlFlow::Continue(())
+        });
+        assert!(walked.is_continue());
+        got
+    }
+
+    /// The tile at 17, 10 to 33, 18 of one component subsampled 2 by 3, of
+    /// two levels and precincts 1, 2 and 4 wide and high from the lowest
+    /// resolution up: precincts start every 8 across at every resolution,
+    /// the lowest's first on 24 and the others' on the tile's edge, and
+    /// all on row 12.
+    fn offset_tile(order: Progression) -> Geometry {
+        Geometry {
+            rect: Rect {
+                x0: 17,
+                y0: 10,
+                x1: 33,
+                y1: 18,
+            },
+            comps: vec![(2, 3, 2, vec![(0, 0), (1, 1), (2, 2)])],
+            layers: 1,
+            order,
+            pocs: vec![],
+        }
+    }
+
+    /// Resolution and precinct of each packet of a one-layer,
+    /// one-component walk.
+    fn by_resolution(g: &Geometry) -> Vec<(u8, u32)> {
+        walked(g).iter().map(|&(_, _, r, k)| (r, k)).collect()
+    }
+
+    /// T.800 B.12.1.4 and B.12.1.5 give a precinct where a position is a
+    /// multiple of its stride, or is the tile's edge where its resolution
+    /// does not begin on a precinct boundary: the lowest resolution's
+    /// first precinct follows the first of both resolutions above it.
+    #[test]
+    fn positions_order_the_resolutions_of_an_offset_tile() {
+        let expected = [
+            (1, 0),
+            (2, 0),
+            (0, 0),
+            (1, 1),
+            (2, 1),
+            (0, 1),
+            (1, 2),
+            (2, 2),
+        ];
+        assert_eq!(by_resolution(&offset_tile(Progression::Cprl)), expected);
+        assert_eq!(by_resolution(&offset_tile(Progression::Pcrl)), expected);
+    }
+
+    /// T.800 B.12.1.3 takes each resolution's positions in turn.
+    #[test]
+    fn rpcl_takes_each_resolution_of_an_offset_tile_in_turn() {
+        let expected = [
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2, 0),
+            (2, 1),
+            (2, 2),
+        ];
+        assert_eq!(by_resolution(&offset_tile(Progression::Rpcl)), expected);
+    }
+
+    /// The same tile of two components of one level each: the first not
+    /// subsampled, its precincts 4 by 4 and then 16 by 8; the second
+    /// subsampled 2 by 2, its precincts 2 by 2 and then 4 by 2. Precincts
+    /// start on rows 10 and 16, and on 12 too in the second component's
+    /// higher resolution, and on columns 17, 24 and 32, but 17 and 32
+    /// alone in the first component's higher resolution.
+    fn two_components(order: Progression) -> Geometry {
+        Geometry {
+            rect: Rect {
+                x0: 17,
+                y0: 10,
+                x1: 33,
+                y1: 18,
+            },
+            comps: vec![
+                (1, 1, 1, vec![(2, 2), (4, 3)]),
+                (2, 2, 1, vec![(1, 1), (2, 1)]),
+            ],
+            layers: 1,
+            order,
+            pocs: vec![],
+        }
+    }
+
+    /// Component, resolution and precinct of each packet of a one-layer
+    /// walk.
+    fn by_component(g: &Geometry) -> Vec<(u16, u8, u32)> {
+        walked(g).iter().map(|&(_, c, r, k)| (c, r, k)).collect()
+    }
+
+    /// T.800 B.12.1.4: at each position, each component's resolutions.
+    #[test]
+    fn pcrl_interleaves_components_at_each_position() {
+        let expected = [
+            (0, 0, 0),
+            (0, 1, 0),
+            (1, 0, 0),
+            (1, 1, 0),
+            (0, 0, 1),
+            (1, 0, 1),
+            (1, 1, 1),
+            (0, 0, 2),
+            (0, 1, 1),
+            (1, 0, 2),
+            (1, 1, 2),
+            (1, 1, 3),
+            (1, 1, 4),
+            (1, 1, 5),
+            (0, 0, 3),
+            (0, 1, 2),
+            (1, 0, 3),
+            (1, 1, 6),
+            (0, 0, 4),
+            (1, 0, 4),
+            (1, 1, 7),
+            (0, 0, 5),
+            (0, 1, 3),
+            (1, 0, 5),
+            (1, 1, 8),
+        ];
+        assert_eq!(by_component(&two_components(Progression::Pcrl)), expected);
+    }
+
+    /// T.800 B.12.1.3: within a resolution, each position's components.
+    #[test]
+    fn rpcl_interleaves_components_within_a_resolution() {
+        let expected = [
+            (0, 0, 0),
+            (1, 0, 0),
+            (0, 0, 1),
+            (1, 0, 1),
+            (0, 0, 2),
+            (1, 0, 2),
+            (0, 0, 3),
+            (1, 0, 3),
+            (0, 0, 4),
+            (1, 0, 4),
+            (0, 0, 5),
+            (1, 0, 5),
+            (0, 1, 0),
+            (1, 1, 0),
+            (1, 1, 1),
+            (0, 1, 1),
+            (1, 1, 2),
+            (1, 1, 3),
+            (1, 1, 4),
+            (1, 1, 5),
+            (0, 1, 2),
+            (1, 1, 6),
+            (1, 1, 7),
+            (0, 1, 3),
+            (1, 1, 8),
+        ];
+        assert_eq!(by_component(&two_components(Progression::Rpcl)), expected);
+    }
+
+    /// T.800 B.12.1.5: each component's positions in turn.
+    #[test]
+    fn cprl_takes_each_component_in_turn() {
+        let expected = [
+            (0, 0, 0),
+            (0, 1, 0),
+            (0, 0, 1),
+            (0, 0, 2),
+            (0, 1, 1),
+            (0, 0, 3),
+            (0, 1, 2),
+            (0, 0, 4),
+            (0, 0, 5),
+            (0, 1, 3),
+            (1, 0, 0),
+            (1, 1, 0),
+            (1, 0, 1),
+            (1, 1, 1),
+            (1, 0, 2),
+            (1, 1, 2),
+            (1, 1, 3),
+            (1, 1, 4),
+            (1, 1, 5),
+            (1, 0, 3),
+            (1, 1, 6),
+            (1, 0, 4),
+            (1, 1, 7),
+            (1, 0, 5),
+            (1, 1, 8),
+        ];
+        assert_eq!(by_component(&two_components(Progression::Cprl)), expected);
+    }
+
+    fn volume(res: (u8, u8), comps: (u16, u16), layer_end: u16, progression: Progression) -> Poc {
+        Poc {
+            res_start: res.0,
+            comp_start: comps.0,
+            layer_end,
+            res_end: res.1,
+            comp_end: comps.1,
+            progression,
+        }
+    }
+
+    /// An 8 by 8 tile of `comps` components of `levels` levels, one
+    /// precinct to a resolution, in two layers and the volumes `pocs`.
+    fn volumes(comps: usize, levels: u8, pocs: Vec<Poc>) -> Geometry {
+        let precincts = vec![(15, 15); usize::from(levels) + 1];
+        Geometry {
+            rect: Rect {
+                x0: 0,
+                y0: 0,
+                x1: 8,
+                y1: 8,
+            },
+            comps: vec![(1, 1, levels, precincts); comps],
+            layers: 2,
+            order: Progression::Lrcp,
+            pocs,
+        }
+    }
+
+    /// T.800 B.12.2: a volume's layers start at 0, and it gives no packet
+    /// an earlier volume gave. Both layers of the lowest resolution by
+    /// resolution, then the rest by layer; and one layer by layer, then
+    /// the rest by resolution.
+    #[test]
+    fn a_later_volume_gives_only_what_is_left() {
+        let by_layer = |g: &Geometry| -> Vec<(u16, u8)> {
+            walked(g).iter().map(|&(l, _, r, _)| (l, r)).collect()
+        };
+        let g = volumes(
+            1,
+            1,
+            vec![
+                volume((0, 1), (0, 1), 2, Progression::Rlcp),
+                volume((0, 2), (0, 1), 2, Progression::Lrcp),
+            ],
+        );
+        assert_eq!(by_layer(&g), [(0, 0), (1, 0), (0, 1), (1, 1)]);
+        let g = volumes(
+            1,
+            1,
+            vec![
+                volume((0, 2), (0, 1), 1, Progression::Lrcp),
+                volume((0, 2), (0, 1), 2, Progression::Rlcp),
+            ],
+        );
+        assert_eq!(by_layer(&g), [(0, 0), (0, 1), (1, 0), (1, 1)]);
+    }
+
+    /// A volume's components run from CSpoc up to CEpoc (T.800 B-21): the
+    /// second component's two layers, then the first layer of what is
+    /// left, then the second.
+    #[test]
+    fn volumes_bound_their_components() {
+        let g = volumes(
+            2,
+            0,
+            vec![
+                volume((0, 1), (1, 2), 2, Progression::Lrcp),
+                volume((0, 1), (0, 2), 1, Progression::Lrcp),
+                volume((0, 1), (0, 2), 2, Progression::Lrcp),
+            ],
+        );
+        let got: Vec<(u16, u16)> = walked(&g).iter().map(|&(l, c, _, _)| (l, c)).collect();
+        assert_eq!(got, [(0, 1), (1, 1), (0, 0), (1, 0)]);
+    }
+
+    /// An 8-bit CEpoc of 0 stands for 256 (T.800 Table A.32): its volume
+    /// runs through the last component.
+    #[test]
+    fn a_cepoc_of_zero_ends_past_every_component() {
+        let mut b = vec![0xFF, 0x4F];
+        let mut siz = vec![0, 0];
+        for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+            siz.extend_from_slice(&v.to_be_bytes());
+        }
+        siz.extend_from_slice(&[0, 3, 7, 1, 1, 7, 1, 1, 7, 1, 1]);
+        segment(&mut b, 0xFF51, &siz);
+        segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 0, 4, 4, 0, 1]);
+        segment(&mut b, 0xFF5C, &[0x40, 8 << 3]);
+        segment(&mut b, 0xFF5F, &[0, 1, 0, 1, 1, 0, 0]);
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 14, 0, 1, 0xFF, 0x93]);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+        let (p, rect) = (cs.tile_params(0), cs.siz.tile_rect(0));
+        assert_eq!(p.pocs.len(), 1);
+        assert_eq!(p.pocs[0].comp_end, 256);
+        let mut tile = Tile::default();
+        tile.layout(&cs, rect, p).unwrap();
+        let mut walk = Walk::default();
+        let mut order = Order::new(
+            rect,
+            p.layers,
+            p.progression,
+            &p.pocs,
+            usize::MAX,
+            &mut walk,
+        );
+        let mut comps = Vec::new();
+        let walked = order.visit(&mut tile, |_, p| {
+            comps.push(p.comp);
+            ControlFlow::Continue(())
+        });
+        assert!(walked.is_continue());
+        assert_eq!(comps, [1, 2]);
+    }
+
     fn progression() -> impl Strategy<Value = Progression> {
         proptest::sample::select(vec![
             Progression::Lrcp,

@@ -214,6 +214,98 @@ mod tests {
         }
     }
 
+    proptest! {
+        /// No header ends in 0xFF, and the byte after each 0xFF begins
+        /// with the stuffed zero bit (T.800 B.10.1), whatever its bits.
+        #[test]
+        fn no_header_ends_in_ff(written in proptest::collection::vec(0u32..2, 0..80)) {
+            let mut bits = BitWriter::default();
+            bits.clear();
+            for &bit in &written {
+                bits.put(bit);
+            }
+            bits.finish();
+            prop_assert_ne!(bits.out.last(), Some(&0xFF));
+            for pair in bits.out.windows(2) {
+                prop_assert!(pair[0] != 0xFF || pair[1] < 0x80, "{:02X?}", bits.out);
+            }
+            let mut reader = Bits::new(&bits.out);
+            for &bit in &written {
+                prop_assert_eq!(reader.bit(), Ok(bit));
+            }
+        }
+    }
+
+    /// A zero bit follows a 0xFF byte, so the byte after it holds seven
+    /// bits (T.800 B.10.1).
+    #[test]
+    fn a_zero_bit_is_stuffed_after_ff() {
+        let written = |runs: &[(u32, u32)]| {
+            let mut bits = BitWriter::default();
+            bits.clear();
+            for &(v, n) in runs {
+                bits.bits(v, n);
+            }
+            bits.finish();
+            bits.out
+        };
+        assert_eq!(written(&[(0xFF, 8), (0b101, 3)]), [0xFF, 0b0101_0000]);
+        assert_eq!(written(&[(0xFFFF, 16)]), [0xFF, 0x7F, 0x80]);
+        assert_eq!(written(&[(0, 4), (0xFFF, 12)]), [0x0F, 0xFF, 0x00]);
+        assert_eq!(written(&[(0, 4), (0xFFF, 12), (1, 1)]), [0x0F, 0xFF, 0x40]);
+    }
+
+    /// The codewords of T.800 Table B.4, each after a zero bit and before
+    /// a one.
+    #[test]
+    fn pass_counts_are_written_as_table_b4() {
+        let cases: [(u32, &[u8]); 9] = [
+            (1, &[0b0010_0000]),
+            (2, &[0b0101_0000]),
+            (3, &[0b0110_0100]),
+            (4, &[0b0110_1100]),
+            (5, &[0b0111_0100]),
+            (6, &[0b0111_1000, 0b0010_0000]),
+            (36, &[0b0111_1111, 0b1010_0000]),
+            (37, &[0b0111_1111, 0b1100_0000, 0b0100_0000]),
+            (164, &[0b0111_1111, 0b1111_1111, 0b0110_0000]),
+        ];
+        for (n, bytes) in cases {
+            let mut bits = BitWriter::default();
+            bits.clear();
+            bits.put(0);
+            bits.passes(n);
+            bits.put(1);
+            bits.finish();
+            assert_eq!(bits.out, bytes, "{n} passes");
+        }
+    }
+
+    /// The tag tree the NOTE of T.800 B.10.2 codes, of 6 by 3 leaves: the
+    /// first three leaves, 1, 3 and 2, under nodes of 1 at every level
+    /// above them, take the bits 01111, 001 and 101. The other leaves are
+    /// not the NOTE's, and keep those nodes at 1.
+    #[test]
+    fn a_tag_tree_is_written_as_the_note_of_b10_2() {
+        let values = [[1, 3, 2, 3, 2, 3], [2, 2, 1, 4, 3, 2], [2, 2, 2, 2, 1, 2]];
+        let mut tree = TagTree::new(6, 3, UNKNOWN);
+        for (y, row) in values.iter().enumerate() {
+            for (x, &v) in row.iter().enumerate() {
+                tree.lower(x as u32, y as u32, v);
+            }
+        }
+        // Each leaf's bits before a one.
+        let coded: [&[u8]; 3] = [&[0b0111_1100], &[0b0011_0000], &[0b1011_0000]];
+        for (x, bytes) in coded.into_iter().enumerate() {
+            let mut bits = BitWriter::default();
+            bits.clear();
+            tree.encode(&mut bits, x as u32, 0, 8);
+            bits.put(1);
+            bits.finish();
+            assert_eq!(bits.out, bytes, "leaf {x}");
+        }
+    }
+
     #[test]
     fn a_header_ending_in_ff_takes_the_stuffed_byte() {
         let mut bits = BitWriter::default();

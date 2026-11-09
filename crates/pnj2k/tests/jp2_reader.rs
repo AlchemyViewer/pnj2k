@@ -97,6 +97,11 @@ fn read_tiff(data: &[u8]) -> Tiff {
         }
     }
     let row = width as usize * channels;
+    assert!(
+        samples.len() >= row * height as usize,
+        "{} samples for {width}x{height} of {channels} channels",
+        samples.len()
+    );
     samples.truncate(row * height as usize);
     if one(317, 1) == 2 {
         for line in samples.chunks_mut(row) {
@@ -169,6 +174,11 @@ fn lzw(src: &[u8]) -> Vec<u8> {
 /// against `want`, each of whose channels a greyscale decode is compared
 /// with.
 fn compare(got: &[u8], channels: usize, want: &Tiff) -> (i64, f64) {
+    assert_eq!(
+        got.len() / channels,
+        want.samples.len() / want.channels,
+        "as many pixels as the reference"
+    );
     let mut peak = 0;
     let mut sum = 0.0;
     for (g, w) in got.chunks(channels).zip(want.samples.chunks(want.channels)) {

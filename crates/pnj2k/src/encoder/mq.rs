@@ -392,6 +392,43 @@ mod tests {
             .all(|&(k, d)| dec.decode(&mut cx[k]) == u32::from(d))
     }
 
+    /// The decisions of Tables J.22 and J.23 code to bytes that decode to
+    /// them however the codeword is ended, to the example's own bytes under
+    /// predictable termination (D.4.2), and to all of those but the last,
+    /// which the flush settles, under a flush (C.2.9).
+    #[test]
+    fn the_worked_example_codes_to_its_bytes() {
+        use crate::tier1::mq::spec;
+        for block in &spec::EXAMPLE {
+            let code = |predictable: bool| {
+                let mut out = Vec::new();
+                let mut enc = MqEncoder::new(&out);
+                let mut cx = spec::initial().map(|c| c.state << 1 | c.mps);
+                for &(label, bit) in block.decisions {
+                    enc.encode(&mut out, &mut cx[label], bit);
+                }
+                if predictable {
+                    enc.flush_predictable(&mut out);
+                } else {
+                    enc.flush(&mut out);
+                }
+                out
+            };
+            let settled = block.bytes.len() - 1;
+            assert_eq!(code(true), block.bytes);
+            assert_eq!(code(false)[..settled], block.bytes[..settled]);
+            for predictable in [false, true] {
+                let mut data = code(predictable);
+                data.extend_from_slice(&[0xFF, 0xFF]);
+                let mut dec = Mq::new(&data);
+                let mut cx = spec::initial();
+                for (i, &(label, bit)) in block.decisions.iter().enumerate() {
+                    assert_eq!(dec.decode(&mut cx[label]), bit, "decision {i}");
+                }
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn each_pass_decodes_from_its_length_and_no_shorter(

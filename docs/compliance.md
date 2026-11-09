@@ -55,8 +55,8 @@ mode, by `crates/pnj2k/tests/conformance.rs`:
 | Profile-0 Cclass 1 | C.6 | `profile_0_and_1_streams_decode_within_t803_limits`, `profile_0_and_1_streams_decode_in_strict_mode` | Every component the table lists of `p0_01` to `p0_16`: 35 reference images |
 | Profile-1 Cclass 1 | C.7 | the same | Every component the table lists of `p1_01` to `p1_07`: 17 reference images |
 
-Each decoded component meets its reference's peak-error and mean-squared-error
-limits from B.2.4 and B.2.5. Cclass 0 compares component 0 at the resolution
+Each decoded component meets the peak-error and mean-squared-error limits
+its table gives, measured as B.2.4 and B.2.5 define. Cclass 0 compares component 0 at the resolution
 specified in its table. Cclass 1 compares every listed component.
 The codestreams and references are version 1.5 of the ISO/IEC 15444-4 set
 from OpenJPEG's test data repository. `cargo xtask testdata` fetches them.
@@ -99,8 +99,9 @@ Tested by Annex G's procedure, in lenient and in strict mode, by
 `crates/pnj2k/tests/jp2_reader.rs` (`jp2_files_convert_to_srgb_within_t803_limits`,
 `jp2_files_convert_in_strict_mode`). Each of `file1.jp2` to `file9.jp2`,
 from the same ISO/IEC 15444-4 set, is decoded at full resolution with
-`DecodeRequest::srgb(true)` into 8-bit pixels, RGB or grey as its
-reference holds them, and compared with its reference image. All nine lie
+`DecodeRequest::srgb(true)` into 8-bit pixels, and compared with its
+reference image, which is RGB: a greyscale decode is compared with each
+of the reference's three channels. All nine lie
 within the peak error of 4 G.4.3 allows, in either mode:
 
 | File | Peak error |

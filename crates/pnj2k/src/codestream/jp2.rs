@@ -1213,4 +1213,569 @@ mod tests {
         let p = read_palette(&mut Reader::new(&bytes)).unwrap();
         assert_eq!(p.values, vec![31, -8, 0x7FFF_FFFF]);
     }
+
+    const FILE_TYPE: &[u8] = b"jp2 \0\0\0\0jp2 ";
+    const SRGB: [u8; 7] = [1, 0, 0, 0, 0, 0, 16];
+    const GREYSCALE: [u8; 7] = [1, 0, 0, 0, 0, 0, 17];
+
+    /// Samples of an 8 by 8 image of `channels` 8-bit channels.
+    fn samples(channels: u8) -> Vec<u8> {
+        (0..64 * u32::from(channels))
+            .map(|i| (i * 37 % 251) as u8)
+            .collect()
+    }
+
+    /// A lossless codestream of `px`, rows of `w` pixels of `channels`
+    /// 8-bit channels, with no colour transform.
+    fn lossless(px: &[u8], w: u32, channels: u8) -> Vec<u8> {
+        let stride = w as usize * usize::from(channels);
+        let h = (px.len() / stride) as u32;
+        let image = crate::ImageRef::new(px, w, h, stride, channels);
+        let params = crate::EncodeParams::new()
+            .reversible(true)
+            .colour_transform(Some(false));
+        crate::Encoder::new(params).encode(&image).unwrap()
+    }
+
+    /// The image header box of an 8 by 8 image of `nc` 8-bit components.
+    fn ihdr(nc: u8) -> Vec<u8> {
+        boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, nc, 7, 7, 0, 0])
+    }
+
+    /// A header box of `boxes`.
+    fn header_box(boxes: &[Vec<u8>]) -> Vec<u8> {
+        boxed(b"jp2h", &boxes.concat())
+    }
+
+    /// A file of the signature box and then `boxes`.
+    fn file_of(boxes: &[Vec<u8>]) -> Vec<u8> {
+        [&SIGNATURE[..], &boxes.concat()].concat()
+    }
+
+    /// A JP2 file of `codestream` whose header box holds `header`.
+    fn jp2(header: &[Vec<u8>], codestream: &[u8]) -> Vec<u8> {
+        file_of(&[
+            boxed(b"ftyp", FILE_TYPE),
+            header_box(header),
+            boxed(b"jp2c", codestream),
+        ])
+    }
+
+    /// Parses `f` strictly, which fails on anything a lenient parse warns
+    /// of.
+    fn strict(f: &[u8]) -> crate::Codestream {
+        let cs = crate::Codestream::parse(f, Mode::Strict).unwrap();
+        assert_eq!(cs.warnings(), []);
+        cs
+    }
+
+    /// The pixels of `f`, parsed strictly and decoded in `format`.
+    fn pixels(f: &[u8], format: crate::PixelFormat) -> Vec<u8> {
+        let cs = strict(f);
+        let req = crate::DecodeRequest::new().format(format);
+        let img = crate::Decoder::new().decode(&cs, f, &req).unwrap();
+        img.as_u8().unwrap().to_vec()
+    }
+
+    /// A channel definition box of `defs`, each a channel, a type and an
+    /// association (T.800 Table I.19).
+    fn cdef(defs: &[(u16, u16, u16)]) -> Vec<u8> {
+        let mut b = (defs.len() as u16).to_be_bytes().to_vec();
+        for &(channel, kind, association) in defs {
+            for v in [channel, kind, association] {
+                b.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        boxed(b"cdef", &b)
+    }
+
+    /// T.800 Table I.5: HEIGHT, WIDTH, NC, BPC, C, UnkC and then IPR.
+    #[test]
+    fn the_image_header_ends_with_unkc_and_then_ipr() {
+        let px: Vec<u8> = (0..6 * 5 * 3).map(|i| (i * 7 % 256) as u8).collect();
+        let cs = lossless(&px, 6, 3);
+        for (tail, unknown, ipr) in [([1, 0], true, false), ([0, 1], false, true)] {
+            let mut ihdr = vec![0, 0, 0, 5, 0, 0, 0, 6, 0, 3, 7, 7];
+            ihdr.extend_from_slice(&tail);
+            let f = file_of(&[
+                boxed(b"ftyp", FILE_TYPE),
+                header_box(&[boxed(b"ihdr", &ihdr), boxed(b"colr", &SRGB)]),
+                boxed(b"jp2i", &[0; 4]),
+                boxed(b"jp2c", &cs),
+            ]);
+            let parsed = strict(&f);
+            let h = parsed.jp2_header().unwrap();
+            assert_eq!((h.height, h.width, h.components), (5, 6, 3));
+            assert_eq!((h.bits_per_component, h.compression), (7, 7));
+            assert_eq!(
+                (h.colourspace_unknown, h.intellectual_property),
+                (unknown, ipr),
+                "{tail:?}"
+            );
+        }
+    }
+
+    /// T.800 I.4: a box of LBox 0 holds every byte to the end of the file,
+    /// and one of LBox 1 gives its length, its 16-byte header counted, in
+    /// XLBox.
+    #[test]
+    fn a_codestream_box_may_run_to_the_end_or_take_an_extended_length() {
+        let px = samples(3);
+        let cs = lossless(&px, 8, 3);
+        let before = [
+            boxed(b"ftyp", FILE_TYPE),
+            header_box(&[ihdr(3), boxed(b"colr", &SRGB)]),
+        ];
+        let mut to_end = file_of(&before);
+        to_end.extend_from_slice(b"\0\0\0\0jp2c");
+        let start = to_end.len();
+        to_end.extend_from_slice(&cs);
+        assert_eq!(
+            read(&to_end, &mut Warnings::new(Mode::Strict)).unwrap().0,
+            start..to_end.len()
+        );
+        assert_eq!(find_codestream(&to_end).unwrap(), start..to_end.len());
+        assert_eq!(pixels(&to_end, crate::PixelFormat::Rgb8), px);
+
+        let mut extended = file_of(&before);
+        extended.extend_from_slice(b"\0\0\0\x01jp2c");
+        extended.extend_from_slice(&(cs.len() as u64 + 16).to_be_bytes());
+        let start = extended.len();
+        extended.extend_from_slice(&cs);
+        extended.extend(boxed(b"xml ", b"<a/>"));
+        let range = start..start + cs.len();
+        assert_eq!(
+            read(&extended, &mut Warnings::new(Mode::Strict)).unwrap().0,
+            range
+        );
+        assert_eq!(find_codestream(&extended).unwrap(), range);
+        assert_eq!(pixels(&extended, crate::PixelFormat::Rgb8), px);
+    }
+
+    /// T.800 Tables I.12 and I.13: NE in two bytes, NPC in one, each B a
+    /// sign bit over the depth less 1, and each value big-endian in the low
+    /// bits of as many whole bytes as its column's depth needs.
+    #[test]
+    fn palette_fields_and_values_are_read_as_table_i12_lays_them_out() {
+        let palette = |bytes: &[u8]| read_palette(&mut Reader::new(bytes)).unwrap();
+        let p = palette(&[0, 1, 1, 0x09, 0x02, 0x01]);
+        assert_eq!((p.entries, &p.columns[..]), (1, &[(10, false)][..]));
+        assert_eq!(p.values, [513]);
+        // Three entries of a signed 8-bit, a 4-bit and a 10-bit column.
+        let p = palette(&[
+            0, 3, 3, 0x87, 0x03, 0x09, 0x80, 0x00, 0x00, 0x00, 0xFF, 0x0F, 0x03, 0xFF, 0x7F, 0x05,
+            0x01, 0x00,
+        ]);
+        assert_eq!(p.entries, 3);
+        assert_eq!(p.columns, [(8, true), (4, false), (10, false)]);
+        assert_eq!(p.values, [-128, 0, 0, -1, 15, 1023, 127, 5, 256]);
+        // The deepest columns, of 38 bits, take five bytes a value.
+        let p = palette(&[
+            0, 2, 2, 0x25, 0xA5, 0x3F, 0xFF, 0xFF, 0xFF, 0xFE, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x02, 0x1F, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        assert_eq!(p.columns, [(38, false), (38, true)]);
+        assert_eq!(p.values, [(1 << 38) - 2, -(1 << 37), 258, (1 << 37) - 1]);
+    }
+
+    /// T.800 Table I.12: a palette holds up to 1024 entries.
+    #[test]
+    fn a_palette_of_1024_entries_parses_strictly() {
+        let mut pclr = vec![0x04, 0x00, 2, 0x00, 0x25];
+        for e in 0..1024u64 {
+            pclr.push((e % 2) as u8);
+            pclr.extend_from_slice(&(e << 28).to_be_bytes()[3..]);
+        }
+        let cs = lossless(&samples(1), 8, 1);
+        let f = jp2(
+            &[
+                ihdr(1),
+                boxed(b"colr", &GREYSCALE),
+                boxed(b"pclr", &pclr),
+                boxed(b"cmap", &[0, 0, 1, 0]),
+            ],
+            &cs,
+        );
+        let parsed = strict(&f);
+        let p = parsed.jp2_header().unwrap().palette.as_ref().unwrap();
+        assert_eq!((p.entries, p.values.len()), (1024, 2048));
+        assert_eq!(p.columns, [(1, false), (38, false)]);
+        assert_eq!(p.values[2046..], [1, 1023 << 28]);
+    }
+
+    /// T.800 I.5.3.4 to I.5.3.6: a component mapping box makes each channel
+    /// from a component, as it is (MTYP 0) or through a palette column
+    /// (MTYP 1), and the channel definition box says what each channel is.
+    /// A signed column's values are offset to unsigned and a column's
+    /// values are scaled to the output depth, as every channel's are
+    /// outside a conversion to sRGB.
+    #[test]
+    fn a_palette_and_a_direct_component_make_the_channels() {
+        // Component 0 indexes the palette, whose first column is grey, and
+        // component 1 is opacity.
+        let px: Vec<u8> = (0..64u32)
+            .flat_map(|i| [(i % 4) as u8, (i * 4 + 3) as u8])
+            .collect();
+        let cs = lossless(&px, 8, 2);
+        let pclr = [
+            0, 4, 3, 0x09, 0x87, 0x03, 0x00, 0x00, 0x80, 0x00, 0x03, 0xFF, 0xFF, 0x0F, 0x02, 0x01,
+            0x00, 0x05, 0x01, 0x00, 0x7F, 0x03,
+        ];
+        let cmap = [0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2, 0, 1, 0, 0];
+        let f = jp2(
+            &[
+                ihdr(2),
+                boxed(b"colr", &GREYSCALE),
+                boxed(b"pclr", &pclr),
+                boxed(b"cmap", &cmap),
+                cdef(&[(0, 0, 1), (1, 65535, 65535), (2, 65535, 65535), (3, 1, 0)]),
+            ],
+            &cs,
+        );
+        let parsed = strict(&f);
+        let h = parsed.jp2_header().unwrap();
+        assert_eq!(
+            h.mapping,
+            [
+                ComponentMapping::palette(0, 0),
+                ComponentMapping::palette(0, 1),
+                ComponentMapping::palette(0, 2),
+                ComponentMapping::direct(1),
+            ]
+        );
+        assert_eq!(
+            h.palette.as_ref().unwrap().values,
+            [0, -128, 0, 1023, -1, 15, 513, 0, 5, 256, 127, 3]
+        );
+        // 0, 1023, 513 and 256 of 10 bits; -128, -1, 0 and 127 of 8 signed
+        // bits; 0, 15, 5 and 3 of 4 bits.
+        let colours = [[0, 0, 0], [255, 127, 255], [128, 128, 85], [64, 255, 51]];
+        let got = pixels(&f, crate::PixelFormat::Rgba8);
+        for (i, (got, src)) in got.chunks(4).zip(px.chunks(2)).enumerate() {
+            let c = colours[usize::from(src[0])];
+            assert_eq!(got, [c[0], c[1], c[2], src[1]], "pixel {i}");
+        }
+    }
+
+    /// T.800 I.5.2: a reader reads a file whatever its minor version, and
+    /// any file with the JP2 brand among those it is compatible with,
+    /// whatever its own brand and the others listed.
+    #[test]
+    fn a_file_type_naming_jp2_among_others_is_read() {
+        let px = samples(3);
+        let cs = lossless(&px, 8, 3);
+        let header = header_box(&[ihdr(3), boxed(b"colr", &SRGB)]);
+        let with_type =
+            |ftyp: &[u8]| file_of(&[boxed(b"ftyp", ftyp), header.clone(), boxed(b"jp2c", &cs)]);
+        let plain = with_type(FILE_TYPE);
+        let want = strict(&plain).jp2_header().cloned();
+        for ftyp in [
+            &b"jp2 \0\0\0\x01jp2 "[..],
+            b"jp2 \xFF\xFF\xFF\xFFjp2 ",
+            b"jp2 \0\0\0\0abcdjp2 wxyz",
+            b"jpx \0\0\0\0jpx jp2 ",
+            b"abcd\0\0\0\x07wxyzabcdjp2 ",
+        ] {
+            let f = with_type(ftyp);
+            assert_eq!(strict(&f).jp2_header().cloned(), want, "{ftyp:?}");
+            assert_eq!(pixels(&f, crate::PixelFormat::Rgb8), px, "{ftyp:?}");
+            assert_eq!(crate::probe(&f).unwrap(), crate::probe(&plain).unwrap());
+        }
+    }
+
+    /// T.800 I.2.2, I.7 and I.8: boxes a reader does not know, or need not
+    /// read, may lie between the boxes it reads, and are skipped; so are
+    /// image header boxes outside the header box (I.5.3.1).
+    #[test]
+    fn boxes_a_reader_need_not_read_are_skipped() {
+        let px = samples(3);
+        let cs = lossless(&px, 8, 3);
+        let file_type = boxed(b"ftyp", FILE_TYPE);
+        let header = header_box(&[ihdr(3), boxed(b"colr", &SRGB)]);
+        let codestream = boxed(b"jp2c", &cs);
+        let plain = file_of(&[file_type.clone(), header.clone(), codestream.clone()]);
+        let want = strict(&plain).jp2_header().cloned();
+
+        let uuid = [0x5A; 16];
+        let ulst = boxed(b"ulst", &[&[0, 1][..], &uuid].concat());
+        let url = boxed(b"url ", b"\0\0\0\0http://example.com/\0");
+        let stray_ihdr = boxed(b"ihdr", &[0, 0, 0, 99, 0, 0, 0, 99, 0, 1, 15, 7, 1, 1]);
+        let skipped = [
+            boxed(b"xml ", b"<?xml version=\"1.0\"?><a/>"),
+            boxed(b"uuid", &[&uuid[..], b"data"].concat()),
+            boxed(b"uinf", &[ulst, url].concat()),
+            boxed(b"rreq", &[1, 0x80, 0x80, 0, 0, 0, 0]),
+            boxed(b"jpch", &boxed(b"lbl ", b"x")),
+            boxed(b"jplh", &boxed(b"colr", &[1, 0, 0, 0, 0, 0, 18])),
+            boxed(b"ftbl", &[]),
+            boxed(b"\0\0\0\x01", &[0xFF; 9]),
+            xl_boxed(b"free", &[0; 5]),
+            stray_ihdr,
+            boxed(b"colr", &[1, 0, 0, 0, 0, 0, 18]),
+        ];
+        let check = |f: &[u8], name: &str| {
+            assert_eq!(strict(f).jp2_header().cloned(), want, "{name}");
+            assert_eq!(pixels(f, crate::PixelFormat::Rgb8), px, "{name}");
+            assert_eq!(&f[find_codestream(f).unwrap()], &cs[..], "{name}");
+        };
+        for b in &skipped {
+            let name = String::from_utf8_lossy(&b[4..8]).into_owned();
+            check(
+                &file_of(&[
+                    file_type.clone(),
+                    b.clone(),
+                    header.clone(),
+                    codestream.clone(),
+                ]),
+                &format!("{name} before the header box"),
+            );
+            check(
+                &file_of(&[
+                    file_type.clone(),
+                    header.clone(),
+                    b.clone(),
+                    codestream.clone(),
+                ]),
+                &format!("{name} before the codestream box"),
+            );
+            check(
+                &file_of(&[
+                    file_type.clone(),
+                    header.clone(),
+                    codestream.clone(),
+                    b.clone(),
+                ]),
+                &format!("{name} after the codestream box"),
+            );
+        }
+        let all = skipped.concat();
+        check(
+            &file_of(&[
+                file_type.clone(),
+                all.clone(),
+                header.clone(),
+                all.clone(),
+                codestream.clone(),
+                all,
+            ]),
+            "every box in every place",
+        );
+        // Inside the header box, boxes other standards define are ignored
+        // (I.5.3).
+        for unknown in [
+            boxed(b"abcd", &[1, 2, 3]),
+            boxed(b"lbl ", b"name"),
+            xl_boxed(b"uuid", &uuid),
+        ] {
+            let f = jp2(&[ihdr(3), boxed(b"colr", &SRGB), unknown], &cs);
+            check(&f, "inside the header box");
+        }
+    }
+
+    /// T.800 I.5.3.3: a reader ignores a colour specification box of a
+    /// method other than 1 and 2 whole, and the precedence and
+    /// approximation of the others.
+    #[test]
+    fn colour_specifications_of_other_methods_are_ignored_strictly() {
+        let px = samples(3);
+        let cs = lossless(&px, 8, 3);
+        let f = jp2(
+            &[
+                ihdr(3),
+                boxed(b"colr", &[3, 0, 0, 0, 0, 0, 17, 9, 9]),
+                boxed(b"colr", &[0xFF, 0, 0]),
+                boxed(b"colr", &[1, 0x80, 0xFF, 0, 0, 0, 16]),
+            ],
+            &cs,
+        );
+        assert_eq!(strict(&f).jp2_header().unwrap().colour, [Colour::SRGB]);
+        assert_eq!(pixels(&f, crate::PixelFormat::Rgb8), px);
+    }
+
+    /// T.800 Table I.10: 16 is sRGB, 17 greyscale and 18 sYCC, in the four
+    /// bytes after METH, PREC and APPROX (Table I.11).
+    #[test]
+    fn enumerated_colour_spaces_are_table_i10s() {
+        for (nc, space, want) in [
+            (3, 16, Colour::SRGB),
+            (1, 17, Colour::GREYSCALE),
+            (3, 18, Colour::SYCC),
+        ] {
+            let cs = lossless(&samples(nc), 8, nc);
+            let f = jp2(&[ihdr(nc), boxed(b"colr", &[1, 0, 0, 0, 0, 0, space])], &cs);
+            assert_eq!(strict(&f).jp2_header().unwrap().colour, [want]);
+        }
+    }
+
+    /// T.800 I.5.4: a reader ignores every codestream after the first.
+    #[test]
+    fn a_second_codestream_box_is_ignored() {
+        let px = samples(3);
+        let cs = lossless(&px, 8, 3);
+        let other: Vec<u8> = (0..4 * 4).map(|i| i as u8).collect();
+        let plain = jp2(&[ihdr(3), boxed(b"colr", &SRGB)], &cs);
+        let want = strict(&plain).jp2_header().cloned();
+        for second in [
+            boxed(b"jp2c", &lossless(&other, 4, 1)),
+            boxed(b"jp2c", b"\xff\x4f\xff\x51\x00"),
+            boxed(b"jp2c", &[]),
+        ] {
+            let f = [&plain[..], &second].concat();
+            assert_eq!(strict(&f).jp2_header().cloned(), want);
+            assert_eq!(&f[find_codestream(&f).unwrap()], &cs[..]);
+            assert_eq!(pixels(&f, crate::PixelFormat::Rgb8), px);
+            let (got, first) = (crate::probe(&f).unwrap(), crate::probe(&plain).unwrap());
+            assert_eq!(got, first);
+        }
+    }
+
+    /// T.800 I.5.1: the signature box's contents are 0D 0A 87 0A, which a
+    /// transfer that clears bit 7 or rewrites line endings damages.
+    #[test]
+    fn a_damaged_signature_is_not_jpeg_2000() {
+        assert_eq!(
+            SIGNATURE,
+            &[
+                0, 0, 0, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A
+            ]
+        );
+        let cs = lossless(&samples(1), 8, 1);
+        let plain = jp2(&[ihdr(1), boxed(b"colr", &GREYSCALE)], &cs);
+        strict(&plain);
+        let rest = &plain[SIGNATURE.len()..];
+        for (contents, name) in [
+            (&[0x0D, 0x0A, 0x07, 0x0A][..], "bit 7 cleared"),
+            (&[0x0A, 0x87, 0x0A], "CR LF made LF"),
+            (&[0x0D, 0x0D, 0x0A, 0x87, 0x0A], "LF made CR LF"),
+            (&[0x0D, 0x0A, 0x87, 0x0D, 0x0A], "the last LF made CR LF"),
+            (&[0x0D, 0x87, 0x0A], "CR LF made CR"),
+        ] {
+            // The length the box was written with, and the length it has.
+            for len in [12, 8 + contents.len() as u8] {
+                let f = [&[0, 0, 0, len][..], b"jP  ", contents, rest].concat();
+                for mode in [Mode::Lenient, Mode::Strict] {
+                    assert_eq!(
+                        crate::Codestream::parse(&f, mode).err(),
+                        Some(Error::NotJpeg2000),
+                        "{name}"
+                    );
+                }
+                assert_eq!(crate::probe(&f).err(), Some(Error::NotJpeg2000), "{name}");
+            }
+        }
+    }
+
+    /// T.800 Tables I.16 and I.17: types 0 colour, 1 opacity, 2
+    /// premultiplied opacity and 65535 unspecified; associations 0 the
+    /// whole image, 65535 none, and otherwise a colour. A channel may have
+    /// several descriptions (I.5.3.6).
+    #[test]
+    fn channel_types_and_associations_are_read_strictly() {
+        assert_eq!(
+            cdef(&[(3, 2, 0), (1, 0, 0x0102)]),
+            boxed(b"cdef", &[0, 2, 0, 3, 0, 2, 0, 0, 0, 1, 0, 0, 1, 2])
+        );
+        let cs = lossless(&samples(4), 8, 4);
+        let colours = [(0, 0, 1), (1, 0, 2), (2, 0, 3)];
+        for last in [
+            &[(3, 2, 0)][..],
+            &[(3, 1, 0)],
+            &[(3, 1, 2)],
+            &[(3, 2, 3)],
+            &[(3, 1, 1), (3, 1, 2)],
+            &[(3, 65535, 65535)],
+            &[(3, 65535, 0)],
+        ] {
+            let defs = [&colours[..], last].concat();
+            let f = jp2(&[ihdr(4), boxed(b"colr", &SRGB), cdef(&defs)], &cs);
+            let want: Vec<_> = defs
+                .iter()
+                .map(|&(c, k, a)| ChannelDefinition::new(c, k, a))
+                .collect();
+            assert_eq!(strict(&f).jp2_header().unwrap().channels, want);
+        }
+        assert_eq!(
+            (
+                ChannelDefinition::COLOUR,
+                ChannelDefinition::OPACITY,
+                ChannelDefinition::PREMULTIPLIED_OPACITY,
+                ChannelDefinition::UNSPECIFIED,
+                ChannelDefinition::WHOLE_IMAGE,
+                ChannelDefinition::NO_ASSOCIATION,
+            ),
+            (0, 1, 2, 65535, 0, 65535)
+        );
+    }
+
+    /// T.800 I.5.3.6 and Table I.18: a colour channel's association names
+    /// its colour, 1 red, 2 green and 3 blue, whatever the channel's place
+    /// among the components, and a decode gives the colours in order with
+    /// the other channels after them.
+    #[test]
+    fn channels_are_decoded_in_the_order_of_their_colours() {
+        let px = samples(4);
+        let cs = lossless(&px, 8, 4);
+        // Blue, green, red and opacity; then opacity, blue, red and green.
+        for (defs, order) in [
+            ([(0, 0, 3), (1, 0, 2), (2, 0, 1), (3, 1, 0)], [2, 1, 0, 3]),
+            ([(0, 1, 0), (1, 0, 3), (2, 0, 1), (3, 0, 2)], [2, 3, 1, 0]),
+            ([(3, 0, 1), (2, 2, 0), (1, 0, 2), (0, 0, 3)], [3, 1, 0, 2]),
+        ] {
+            let f = jp2(&[ihdr(4), boxed(b"colr", &SRGB), cdef(&defs)], &cs);
+            let got = pixels(&f, crate::PixelFormat::Rgba8);
+            for (i, (got, src)) in got.chunks(4).zip(px.chunks(4)).enumerate() {
+                assert_eq!(got, order.map(|c| src[c]), "pixel {i} of {defs:?}");
+            }
+        }
+        let px = samples(3);
+        let cs = lossless(&px, 8, 3);
+        let f = jp2(
+            &[
+                ihdr(3),
+                boxed(b"colr", &SRGB),
+                cdef(&[(0, 0, 3), (1, 0, 2), (2, 0, 1)]),
+            ],
+            &cs,
+        );
+        let got = pixels(&f, crate::PixelFormat::Rgb8);
+        for (got, src) in got.chunks(3).zip(px.chunks(3)) {
+            assert_eq!(got, [src[2], src[1], src[0]]);
+        }
+    }
+
+    /// T.800 I.5.3.1 and I.5.3.2: where the components differ in depth or
+    /// sign, BPC is 255 and a bits per component box gives each one's, its
+    /// sign bit over its depth less 1, in the codestream's order.
+    #[test]
+    fn components_of_differing_depths_take_a_bits_per_component_box() {
+        let deep: Vec<u16> = (0..64).map(|i| i * 61 % 4096).collect();
+        let signed: Vec<i32> = (0..64).map(|i| i * 3 - 96).collect();
+        let comps = [
+            crate::ComponentRef::new(&deep[..], 8, 8, 8).precision(12, false),
+            crate::ComponentRef::new(&signed[..], 8, 8, 8).precision(8, true),
+        ];
+        let params = crate::EncodeParams::new().reversible(true);
+        let cs = crate::Encoder::new(params)
+            .encode_components(&crate::Components::new(8, 8, &comps))
+            .unwrap();
+        let f = jp2(
+            &[
+                boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, 2, 0xFF, 7, 0, 0]),
+                boxed(b"bpcc", &[0x0B, 0x87]),
+                boxed(b"colr", &GREYSCALE),
+                cdef(&[(0, 0, 1), (1, 65535, 65535)]),
+            ],
+            &cs,
+        );
+        let parsed = strict(&f);
+        let h = parsed.jp2_header().unwrap();
+        assert_eq!(h.bits_per_component, 255);
+        assert_eq!(h.component_bits, [0x0B, 0x87]);
+        let depths: Vec<_> = parsed
+            .components()
+            .iter()
+            .map(|c| (c.precision - 1) | u8::from(c.signed) << 7)
+            .collect();
+        assert_eq!(depths, h.component_bits);
+    }
 }

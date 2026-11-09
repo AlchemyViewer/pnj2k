@@ -1,5 +1,6 @@
 use super::*;
 use crate::codestream::block_style;
+use crate::tier1::mq::{Mq, spec};
 use crate::tier1::{Block as DecBlock, Decoder};
 use crate::tier2::segment_end;
 use crate::tile::Contribution;
@@ -254,6 +255,48 @@ proptest! {
             let m = (mag(v) >> frac) as f64;
             let want = if reversible || m == 0.0 { m } else { m + 0.5 };
             prop_assert_eq!(r, want);
+        }
+    }
+}
+
+/// The coefficients of J.10's two code-blocks code to bytes that decode,
+/// in the contexts of Tables J.22 and J.23, to the decisions there, and
+/// under predictable termination (D.4.2) to the example's own bytes.
+#[test]
+fn the_worked_example_codes_to_its_bytes() {
+    for block in &spec::EXAMPLE {
+        let data: Vec<u32> = block
+            .coefficients
+            .iter()
+            .map(|&v| v.unsigned_abs() | if v < 0 { NEG } else { 0 })
+            .collect();
+        for style in [0, block_style::ERTERM] {
+            let job = Job {
+                data: &data,
+                width: 1,
+                height: data.len(),
+                orient: block.orient,
+                planes: block.planes,
+                passes: u32::from(block.passes),
+                reversible: true,
+                frac: 0,
+                stop: 0.0,
+                weight: 1.0,
+                style,
+            };
+            let mut out = Vec::new();
+            let mut passes = Vec::new();
+            Coder::default().code(Level::new(), &job, &mut out, &mut passes);
+            assert_eq!(passes.len(), usize::from(block.passes));
+            if style == block_style::ERTERM {
+                assert_eq!(out, block.bytes);
+            }
+            out.extend_from_slice(&[0xFF, 0xFF]);
+            let mut mq = Mq::new(&out);
+            let mut cx = spec::initial();
+            for (i, &(label, bit)) in block.decisions.iter().enumerate() {
+                assert_eq!(mq.decode(&mut cx[label]), bit, "style {style} decision {i}");
+            }
         }
     }
 }

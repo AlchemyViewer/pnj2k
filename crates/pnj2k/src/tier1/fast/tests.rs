@@ -1,7 +1,7 @@
 use super::*;
 use crate::codestream::block_style;
 use crate::tier1::mq::encoder::MqEncoder;
-use crate::tier1::mq::{self, Context};
+use crate::tier1::mq::{self, Context, spec};
 use crate::tier1::{Block as GenericBlock, Decoder, holds_marker};
 use crate::tier2::segment_end;
 use crate::tile::Contribution;
@@ -93,6 +93,46 @@ proptest! {
         let want = bytes.windows(2).any(|p| p[0] == 0xFF && p[1] > 0x8F);
         prop_assert_eq!(holds_marker(&bytes), want);
     }
+}
+
+/// Each index of Table C.2 with either most probable symbol: Qe, and the
+/// next indices with the symbol each leaves, a SWITCH of 1 inverting it.
+#[test]
+fn the_packed_states_follow_table_c2() {
+    for (i, &(qe, nmps, nlps, switch)) in spec::TABLE_C2.iter().enumerate() {
+        for mps in 0..2 {
+            let e = TABLE[i << 1 | usize::from(mps)];
+            assert_eq!(e >> 48, u64::from(qe), "index {i}");
+            assert_eq!(e as u8, nmps << 1 | mps, "index {i}");
+            assert_eq!((e >> 8) as u8, nlps << 1 | (mps ^ switch), "index {i}");
+        }
+    }
+}
+
+/// Tables J.22 and J.23.
+#[test]
+fn the_worked_example_decodes_to_its_decisions() {
+    for block in &spec::EXAMPLE {
+        let data = with_sentinel(block.bytes.to_vec());
+        let (mut fast, mut reg) = Mq::new(&data);
+        let mut cx = spec::initial().map(packed);
+        for (i, &(label, bit)) in block.decisions.iter().enumerate() {
+            assert_eq!(fast.decode(&mut reg, &mut cx[label]), bit, "decision {i}");
+        }
+    }
+}
+
+/// A marker after the first byte (C.3.4): from index 0 the first decision
+/// is the less probable symbol, 1 bits shifted in after it, as the
+/// reference decoder's registers show.
+#[test]
+fn a_decision_at_a_marker_shifts_in_one_bits() {
+    let data = with_sentinel(vec![0xFF, 0x90]);
+    let (mut fast, mut reg) = Mq::new(&data);
+    let mut cx = 0;
+    assert_eq!(fast.decode(&mut reg, &mut cx), 1);
+    assert_eq!(cx, 1 << 1 | 1);
+    assert_eq!((reg.a >> 48, reg.c >> 48), (0xA7FC, 0xA7FB));
 }
 
 fn check_block(

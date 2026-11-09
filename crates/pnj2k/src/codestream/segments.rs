@@ -775,4 +775,212 @@ mod tests {
         assert!(bad(&[0, 0x40, 0, 0, 1, 1, 0x40, 1, 0], 300));
         assert!(bad(&[0, 0, 5, 0, 1, 1, 0, 5, 0], 300));
     }
+
+    /// A COD body of one layer, one level and 64x64 code-blocks with byte
+    /// `at` set to `v`.
+    fn cod_with(at: usize, v: u8) -> [u8; 10] {
+        let mut body = [0, 0, 0, 1, 0, 1, 4, 4, 0, 1];
+        body[at] = v;
+        body
+    }
+
+    fn invalid<T: std::fmt::Debug>(parsed: Result<T, Error>) -> bool {
+        matches!(parsed, Err(Error::Invalid { .. }))
+    }
+
+    /// SGcod at the ends of its ranges: the five progression orders of
+    /// T.800 Table A.16, 1 to 65 535 layers (Table A.14) and the two
+    /// component transformation values of Table A.17.
+    #[test]
+    fn sgcod_fields_are_held_to_tables_a14_to_a17() {
+        for (v, order) in [
+            (0, Progression::Lrcp),
+            (1, Progression::Rlcp),
+            (2, Progression::Rpcl),
+            (3, Progression::Pcrl),
+            (4, Progression::Cprl),
+        ] {
+            let (cod, extra) = parse_cod(&cod_with(1, v), 0).unwrap();
+            assert_eq!((cod.progression, extra), (order, false));
+        }
+        assert!(invalid(parse_cod(&cod_with(1, 5), 0)));
+        assert!(invalid(parse_cod(&cod_with(1, 0xFF), 0)));
+        for layers in [1u16, 2, 0x0100, 65535] {
+            let mut body = cod_with(0, 0);
+            body[2..4].copy_from_slice(&layers.to_be_bytes());
+            assert_eq!(parse_cod(&body, 0).unwrap().0.layers, layers);
+        }
+        assert!(invalid(parse_cod(&cod_with(3, 0), 0)));
+        assert!(!parse_cod(&cod_with(4, 0), 0).unwrap().0.mct);
+        assert!(parse_cod(&cod_with(4, 1), 0).unwrap().0.mct);
+    }
+
+    /// SPcod and SPcoc at the ends of their ranges (T.800 Table A.15): 0 to
+    /// 32 decomposition levels; code-block exponents xcb and ycb of 2 to
+    /// 10, the byte plus 2, that sum to 12 at most (Table A.18); the six
+    /// code-block style bits (Table A.19); the two wavelets (Table A.20).
+    #[test]
+    fn spcod_fields_are_held_to_tables_a15_to_a20() {
+        // COD's SPcod starts at byte 5, COC's SPcoc after Ccoc and Scoc.
+        let coc_with = |at: usize, v: u8| {
+            let body = cod_with(at, v);
+            [&[0, 0][..], &body[5..]].concat()
+        };
+        let styles = |at: usize, v: u8| {
+            let cod = parse_cod(&cod_with(at, v), 0).map(|(cod, _)| cod.style);
+            let coc = parse_coc(&coc_with(at, v), 0, 1).map(|(_, style, _)| style);
+            assert_eq!(cod, coc, "byte {at} of {v}");
+            cod
+        };
+        for levels in [0, 1, 32] {
+            assert_eq!(styles(5, levels).unwrap().levels, levels);
+        }
+        assert!(invalid(styles(5, 33)));
+        for (x, y) in [(0, 0), (8, 0), (0, 8), (4, 4), (6, 2), (2, 6), (7, 1)] {
+            let mut body = cod_with(6, x);
+            body[7] = y;
+            let style = parse_cod(&body, 0).unwrap().0.style;
+            assert_eq!((style.xcb, style.ycb), (x + 2, y + 2));
+            let coc = [&[0, 0][..], &body[5..]].concat();
+            assert_eq!(parse_coc(&coc, 0, 1).unwrap().1, style);
+        }
+        // An exponent of 11, and sums of 13.
+        for (x, y) in [(9, 0), (0, 9), (5, 4), (4, 5), (8, 1), (1, 8), (8, 8)] {
+            let mut body = cod_with(6, x);
+            body[7] = y;
+            assert!(invalid(parse_cod(&body, 0)), "{x} and {y}");
+            let coc = [&[0, 0][..], &body[5..]].concat();
+            assert!(invalid(parse_coc(&coc, 0, 1)), "{x} and {y}");
+        }
+        for style in 0..0x40 {
+            assert_eq!(styles(8, style).unwrap().block_style, style);
+        }
+        assert!(!styles(9, 0).unwrap().reversible);
+        assert!(styles(9, 1).unwrap().reversible);
+    }
+
+    /// Precinct sizes are present where bit 0 of Scod or Scoc says so, a
+    /// byte for each resolution from the lowest, PPx in its low four bits
+    /// and PPy in its high (T.800 Table A.21); absent, both are 15 (Tables
+    /// A.13 and A.23). Lcod runs to 45 and Lcoc to 43 (Tables A.12 and
+    /// A.22).
+    #[test]
+    fn precinct_sizes_are_a_byte_for_each_resolution() {
+        let body = [1, 0, 0, 1, 0, 2, 4, 4, 0, 1, 0x00, 0x21, 0xFE];
+        let (cod, extra) = parse_cod(&body, 0).unwrap();
+        assert!(!extra);
+        let sizes: Vec<_> = (0..3).map(|r| cod.style.precinct(r)).collect();
+        assert_eq!(sizes, [(0, 0), (1, 2), (14, 15)]);
+        let coc = [&[0, 1][..], &body[5..]].concat();
+        assert_eq!(parse_coc(&coc, 0, 1).unwrap(), (0, cod.style, false));
+        // A byte short, and a byte over.
+        assert!(invalid(parse_cod(&body[..12], 0)));
+        assert!(parse_cod(&[&body[..], &[0x11]].concat(), 0).unwrap().1);
+
+        let (cod, extra) = parse_cod(&cod_with(5, 2), 0).unwrap();
+        assert!(!extra);
+        for r in 0..3 {
+            assert_eq!(cod.style.precinct(r), (15, 15));
+        }
+
+        // 32 levels: 33 resolutions.
+        let mut most = vec![1, 0, 0, 1, 0, 32, 4, 4, 0, 1];
+        most.extend((0..33).map(|r| 0x11 + (r % 15)));
+        assert_eq!(most.len() + 2, 45);
+        let (cod, extra) = parse_cod(&most, 0).unwrap();
+        assert!(!extra);
+        assert_eq!(cod.style.precinct(0), (1, 1));
+        assert_eq!(cod.style.precinct(32), (3, 1));
+        let coc = [&[1, 0, 1][..], &most[5..]].concat();
+        assert_eq!(coc.len() + 2, 43);
+        assert_eq!(parse_coc(&coc, 0, 257).unwrap(), (256, cod.style, false));
+    }
+
+    /// Sqcd holds the guard bits, 0 to 7, in its three high bits and the
+    /// style in its five low (T.800 Table A.28).
+    #[test]
+    fn sqcd_holds_guard_bits_and_style() {
+        for guard in 0..8u8 {
+            for style in 0..3u8 {
+                let (q, extra) = parse_qcd(&[guard << 5 | style, 0x48, 0x10], 0).unwrap();
+                assert_eq!((q.guard_bits, q.style), (guard, style));
+                // Two exponents, or one step size.
+                assert_eq!(
+                    (q.steps.len(), extra),
+                    (if style == 0 { 2 } else { 1 }, false)
+                );
+                let (c, qcc, _) = parse_qcc(&[2, guard << 5 | style, 0x48, 0x10], 0, 3).unwrap();
+                assert_eq!((c, qcc), (2, q));
+            }
+        }
+    }
+
+    /// SPqcd by style (T.800 Tables A.27 to A.30): with no quantisation an
+    /// exponent in the five high bits of a byte for each subband, Lqcd
+    /// 4 + 3 NL; scalar derived one step size of an exponent of five bits
+    /// and a mantissa of eleven, Lqcd 5; scalar expounded one for each
+    /// subband, Lqcd 5 + 6 NL, 197 at most.
+    #[test]
+    fn spqcd_lengths_follow_the_quantisation_style() {
+        for levels in [0usize, 1, 5, 32] {
+            let bands = 3 * levels + 1;
+            let exponent = |band: usize| (band % 32) as u8;
+            let mantissa = |band: usize| (band * 21 % 0x800) as u16;
+
+            let mut none = vec![0x40];
+            none.extend((0..bands).map(|b| exponent(b) << 3));
+            assert_eq!(none.len() + 2, 4 + 3 * levels);
+            let (q, extra) = parse_qcd(&none, 0).unwrap();
+            assert!(!extra);
+            let want: Vec<_> = (0..bands).map(|b| (exponent(b), 0)).collect();
+            assert_eq!(q.steps, want, "{levels} levels");
+
+            let mut expounded = vec![0x42];
+            for b in 0..bands {
+                let v = u16::from(exponent(b)) << 11 | mantissa(b);
+                expounded.extend_from_slice(&v.to_be_bytes());
+            }
+            assert_eq!(expounded.len() + 2, 5 + 6 * levels);
+            let (q, extra) = parse_qcd(&expounded, 0).unwrap();
+            assert!(!extra);
+            let want: Vec<_> = (0..bands).map(|b| (exponent(b), mantissa(b))).collect();
+            assert_eq!(q.steps, want, "{levels} levels");
+            for (band, step) in want.iter().enumerate() {
+                let (e, m) = q.step(band, 0, levels as u8).unwrap();
+                assert_eq!((e, m), (i32::from(step.0), step.1));
+            }
+        }
+        // 32 levels expounded is Lqcd's most.
+        assert_eq!(5 + 6 * 32, 197);
+
+        let (q, extra) = parse_qcd(&[0x41, 0xFF, 0xFF], 0).unwrap();
+        assert_eq!((q.steps, extra), (vec![(31, 0x7FF)], false));
+        let (q, extra) = parse_qcd(&[0x41, 0x00, 0x01], 0).unwrap();
+        assert_eq!((q.steps, extra), (vec![(0, 1)], false));
+        // Lqcd 5 holds all a derived step size is.
+        let (q, extra) = parse_qcd(&[0x41, 0x48, 0x10, 0x50, 0x20], 0).unwrap();
+        assert_eq!((q.steps, extra), (vec![(9, 0x10)], true));
+
+        // Lqcd below 4, or no whole step size.
+        assert!(invalid(parse_qcd(&[0x40], 0)));
+        assert!(invalid(parse_qcd(&[0x41, 0x48], 0)));
+        assert!(invalid(parse_qcd(&[0x42, 0x48], 0)));
+        assert!(invalid(parse_qcd(&[], 0)));
+    }
+
+    /// SPrgn is a shift of 0 to 255 (T.800 Table A.26) for a component the
+    /// image has (Table A.24).
+    #[test]
+    fn rgn_reads_a_shift_for_a_component_of_the_image() {
+        for shift in [0, 1, 37, 255] {
+            assert_eq!(parse_rgn(&[2, 0, shift], 0, 3).unwrap(), (2, shift, false));
+        }
+        assert!(invalid(parse_rgn(&[3, 0, 5], 0, 3)));
+        assert!(invalid(parse_rgn(&[2, 0], 0, 3)));
+        assert_eq!(
+            parse_rgn(&[0x3F, 0xFF, 0, 5], 0, 16384).unwrap(),
+            (16383, 5, false)
+        );
+        assert!(invalid(parse_rgn(&[0x40, 0x00, 0, 5], 0, 16384)));
+    }
 }

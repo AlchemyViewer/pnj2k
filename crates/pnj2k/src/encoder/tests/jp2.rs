@@ -436,6 +436,157 @@ fn headers_t800_does_not_allow_are_refused() {
     );
 }
 
+/// The header box of `bytes`, which follows the signature and file type
+/// boxes, and the type of the box after it.
+fn header_box(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let len = u32::from_be_bytes(bytes[32..36].try_into().unwrap()) as usize;
+    (&bytes[32..32 + len], &bytes[32 + len + 4..32 + len + 8])
+}
+
+/// T.800 Tables I.5, I.11, I.19 and I.20: the image header's HEIGHT, WIDTH,
+/// NC, BPC, C, UnkC and IPR; the colour specification's METH, PREC, APPROX
+/// and EnumCS; the channel definitions' N, then Cn, Typ and Asoc for each;
+/// and each resolution's two numerators and denominators, vertical first,
+/// before its two exponents.
+#[test]
+fn the_header_boxes_are_written_as_annex_i_lays_them_out() {
+    let (w, h) = (30u32, 18u32);
+    let px = texture(w, h, 4, 2);
+    let image = ImageRef::new(&px, w, h, (w * 4) as usize, 4);
+    for unknown in [false, true] {
+        let jp2 = Jp2::new()
+            .channels(&[ChannelDefinition::new(3, ChannelDefinition::OPACITY, 0)])
+            .capture_resolution(Resolution::new((3, 2, 4), (11, 2, -2)))
+            .display_resolution(Resolution::new((72, 1, 0), (300, 7, -128)))
+            .colourspace_unknown(unknown);
+        let bytes = Encoder::new(EncodeParams::new().jp2(jp2))
+            .encode(&image)
+            .unwrap();
+        let want = [
+            &b"\x00\x00\x00\x7Bjp2h"[..],
+            b"\x00\x00\x00\x16ihdr\x00\x00\x00\x12\x00\x00\x00\x1E\x00\x04\x07\x07",
+            &[u8::from(unknown), 0],
+            b"\x00\x00\x00\x0Fcolr\x01\x00\x00\x00\x00\x00\x10",
+            b"\x00\x00\x00\x22cdef\x00\x04",
+            b"\x00\x00\x00\x00\x00\x01",
+            b"\x00\x01\x00\x00\x00\x02",
+            b"\x00\x02\x00\x00\x00\x03",
+            b"\x00\x03\x00\x01\x00\x00",
+            b"\x00\x00\x00\x2Cres ",
+            b"\x00\x00\x00\x12resc\x00\x03\x00\x02\x00\x0B\x00\x02\x04\xFE",
+            b"\x00\x00\x00\x12resd\x00\x48\x00\x01\x01\x2C\x00\x07\x00\x80",
+        ]
+        .concat();
+        let (header, next) = header_box(&bytes);
+        assert_eq!(header, want);
+        assert_eq!(next, b"jp2c");
+    }
+}
+
+/// T.800 I.5.3.1 and I.5.3.2: components that differ in depth or sign
+/// write a BPC of 255 and a bits per component box of each one's sign bit
+/// over its depth less 1.
+#[test]
+fn differing_depths_write_bpc_255_and_a_bits_per_component_box() {
+    let (w, h) = (30u32, 18u32);
+    let grey: Vec<u16> = (0..w * h).map(|i| (i * 37 % 4096) as u16).collect();
+    let aux: Vec<i32> = (0..w * h).map(|i| (i * 11 % 256) as i32 - 128).collect();
+    let comps = [
+        ComponentRef::new(&grey[..], w, h, w as usize).precision(12, false),
+        ComponentRef::new(&aux[..], w, h, w as usize).precision(8, true),
+    ];
+    let unspecified = ChannelDefinition::new(
+        1,
+        ChannelDefinition::UNSPECIFIED,
+        ChannelDefinition::NO_ASSOCIATION,
+    );
+    let params = EncodeParams::new()
+        .reversible(true)
+        .jp2(Jp2::new().channels(&[unspecified]));
+    let bytes = Encoder::new(params)
+        .encode_components(&Components::new(w, h, &comps))
+        .unwrap();
+    let want = [
+        &b"\x00\x00\x00\x4Djp2h"[..],
+        b"\x00\x00\x00\x16ihdr\x00\x00\x00\x12\x00\x00\x00\x1E\x00\x02\xFF\x07\x00\x00",
+        b"\x00\x00\x00\x0Abpcc\x0B\x87",
+        b"\x00\x00\x00\x0Fcolr\x01\x00\x00\x00\x00\x00\x11",
+        b"\x00\x00\x00\x16cdef\x00\x02",
+        b"\x00\x00\x00\x00\x00\x01",
+        b"\x00\x01\xFF\xFF\xFF\xFF",
+    ]
+    .concat();
+    assert_eq!(header_box(&bytes).0, want);
+}
+
+/// T.800 Tables I.12 and I.15: the palette's NE, NPC and each B, then its
+/// values entry by entry, each in the low bits of whole bytes; and the
+/// mapping's CMP, MTYP and PCOL for each channel, MTYP 1 through the
+/// palette and 0 direct with a PCOL of 0.
+#[test]
+fn a_palette_and_its_mapping_are_written_as_annex_i_lays_them_out() {
+    let (w, h) = (8u32, 8u32);
+    let px: Vec<u8> = (0..w * h).flat_map(|i| [(i % 2) as u8, i as u8]).collect();
+    let image = ImageRef::new(&px, w, h, (w * 2) as usize, 2);
+    let palette = Palette::new(
+        &[(10, false), (8, true), (4, false)],
+        vec![513, -2, 5, 1023, 127, 15],
+    );
+    let mapping = [
+        ComponentMapping::palette(0, 0),
+        ComponentMapping::palette(0, 1),
+        ComponentMapping::palette(0, 2),
+        ComponentMapping::direct(1),
+    ];
+    let unspecified = |c| {
+        ChannelDefinition::new(
+            c,
+            ChannelDefinition::UNSPECIFIED,
+            ChannelDefinition::NO_ASSOCIATION,
+        )
+    };
+    let jp2 = Jp2::new()
+        .colour(Colour::GREYSCALE)
+        .palette(palette, &mapping)
+        .channels(&[
+            unspecified(1),
+            unspecified(2),
+            ChannelDefinition::new(3, ChannelDefinition::OPACITY, 0),
+        ]);
+    let params = EncodeParams::new().reversible(true).jp2(jp2);
+    let bytes = Encoder::new(params).encode(&image).unwrap();
+    let want = [
+        &b"\x00\x00\x00\x7Djp2h"[..],
+        b"\x00\x00\x00\x16ihdr\x00\x00\x00\x08\x00\x00\x00\x08\x00\x02\x07\x07\x00\x00",
+        b"\x00\x00\x00\x0Fcolr\x01\x00\x00\x00\x00\x00\x11",
+        b"\x00\x00\x00\x16pclr\x00\x02\x03\x09\x87\x03",
+        b"\x02\x01\xFE\x05",
+        b"\x03\xFF\x7F\x0F",
+        b"\x00\x00\x00\x18cmap",
+        b"\x00\x00\x01\x00",
+        b"\x00\x00\x01\x01",
+        b"\x00\x00\x01\x02",
+        b"\x00\x01\x00\x00",
+        b"\x00\x00\x00\x22cdef\x00\x04",
+        b"\x00\x00\x00\x00\x00\x01",
+        b"\x00\x01\xFF\xFF\xFF\xFF",
+        b"\x00\x02\xFF\xFF\xFF\xFF",
+        b"\x00\x03\x00\x01\x00\x00",
+    ]
+    .concat();
+    assert_eq!(header_box(&bytes).0, want);
+    // The file reads back strictly, and decodes through the palette.
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    assert_eq!(cs.warnings(), []);
+    let req = DecodeRequest::new().format(PixelFormat::Rgba8);
+    let img = Decoder::new().decode(&cs, &bytes, &req).unwrap();
+    let colours = [[128, 126, 85], [255, 255, 255]];
+    for (got, src) in img.as_u8().unwrap().chunks(4).zip(px.chunks(2)) {
+        let c = colours[usize::from(src[0])];
+        assert_eq!(got, [c[0], c[1], c[2], src[1]]);
+    }
+}
+
 #[test]
 fn a_codestream_box_past_32_bits_takes_an_extended_length() {
     let mut b = Vec::new();

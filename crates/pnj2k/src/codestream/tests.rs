@@ -1709,3 +1709,636 @@ fn layer_ends_are_the_shortest_prefixes_holding_each_layer() {
         }
     }
 }
+
+/// A codestream of one 8x8 tile whose main header holds SIZ with `siz`
+/// and then `main`, and whose one tile-part's header holds `header`.
+fn codestream_of(siz: &[u8], main: &[(u16, &[u8])], header: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, siz);
+    for &(code, body) in main {
+        seg(&mut b, code, body);
+    }
+    let mut h = Vec::new();
+    for &(code, body) in header {
+        seg(&mut h, code, body);
+    }
+    eoc([b, tile_part(0, &h, &[0, 0], None)].concat())
+}
+
+/// [`codestream_of`] an 8x8 image of `components` 8-bit components.
+fn codestream(components: u16, main: &[(u16, &[u8])], header: &[(u16, &[u8])]) -> Vec<u8> {
+    codestream_of(&siz(8, 8, 8, components), main, header)
+}
+
+/// The COD and QCD of [`main_header`].
+const BOTH: [(u16, &[u8]); 2] = [(markers::COD, &COD), (markers::QCD, &QCD)];
+
+fn strict(data: &[u8]) -> Codestream {
+    Codestream::parse(data, Mode::Strict).unwrap()
+}
+
+/// The error a parse fails with, which is one in either mode.
+fn refused(data: &[u8]) -> Error {
+    let err = lenient_err(data);
+    assert_eq!(Codestream::parse(data, Mode::Strict).unwrap_err(), err);
+    err
+}
+
+/// SIZ's fields at the ends of their ranges: Ssiz 1 to 38 bits with its
+/// sign bit (T.800 Table A.11), XRsiz and YRsiz 1 to 255 and Csiz 1 to
+/// 16 384, which Lsiz 41 to 49 190 holds (Table A.9).
+#[test]
+fn siz_fields_are_held_to_tables_a9_and_a11() {
+    let with = |ssiz: u8, dx: u8, dy: u8| {
+        let mut body = siz(8, 8, 8, 1);
+        let at = body.len() - 3;
+        body[at..].copy_from_slice(&[ssiz, dx, dy]);
+        codestream_of(&body, &BOTH, &[])
+    };
+    for (ssiz, precision, signed) in [
+        (0x00, 1, false),
+        (0x25, 38, false),
+        (0x80, 1, true),
+        (0xA5, 38, true),
+    ] {
+        let b = with(ssiz, 1, 1);
+        let cs = strict(&b);
+        let want = Component {
+            precision,
+            signed,
+            dx: 1,
+            dy: 1,
+        };
+        assert_eq!(cs.components(), [want], "Ssiz {ssiz:#04X}");
+        assert_eq!(probe(&b).unwrap().precision, precision);
+    }
+    for ssiz in [0x26, 0x7F, 0xA6, 0xFF] {
+        let b = with(ssiz, 1, 1);
+        let want = Error::Invalid {
+            what: "SIZ component precision",
+            offset: 2,
+        };
+        assert_eq!(refused(&b), want, "Ssiz {ssiz:#04X}");
+        assert_eq!(probe(&b), Err(want));
+    }
+    let cs = strict(&with(7, 255, 255));
+    assert_eq!((cs.components()[0].dx, cs.components()[0].dy), (255, 255));
+    for (dx, dy) in [(0, 1), (1, 0)] {
+        let want = Error::Invalid {
+            what: "SIZ component subsampling",
+            offset: 2,
+        };
+        assert_eq!(refused(&with(7, dx, dy)), want);
+    }
+
+    let b = codestream(1, &BOTH, &[]);
+    assert_eq!(u16_at(&b, 4), Some(41));
+    assert_eq!(strict(&b).components().len(), 1);
+    let b = codestream(16384, &BOTH, &[]);
+    assert_eq!(u16_at(&b, 4), Some(49190));
+    assert_eq!(strict(&b).components().len(), 16384);
+    assert_eq!(probe(&b).unwrap().components, 16384);
+    for count in [0, 16385] {
+        let b = codestream(count, &BOTH, &[]);
+        let want = Error::Invalid {
+            what: "SIZ component count",
+            offset: 2,
+        };
+        assert_eq!(refused(&b), want, "Csiz {count}");
+        assert_eq!(probe(&b), Err(want));
+    }
+}
+
+/// Isot numbers tiles 0 to 65 534 (T.800 Table A.5), so an image has at
+/// most 65 535: one more is no codestream's, and fewer than the default
+/// `Limits::max_tiles` are a limit's to refuse.
+#[test]
+fn an_image_has_at_most_the_tiles_isot_numbers() {
+    let header = |width: u32, height: u32| {
+        let mut b = vec![0xFF, 0x4F];
+        seg(&mut b, SIZ, &siz(width, height, 1, 1));
+        seg(&mut b, markers::COD, &COD);
+        seg(&mut b, markers::QCD, &QCD);
+        b
+    };
+    // 255 by 257 tiles of one sample: 65 535.
+    let most = header(255, 257);
+    let b = eoc([most.clone(), tile_part(65534, &[], &[0, 0], None)].concat());
+    let cs = lenient(&b);
+    assert_eq!(cs.info().tiles, 65535);
+    assert_eq!(probe(&b).unwrap().tiles, 65535);
+    assert_eq!(cs.tile_parts.len(), 1);
+    assert_eq!(cs.tiles[65534].as_ref().unwrap().parts, [0]);
+    assert!(
+        !cs.warnings()
+            .iter()
+            .any(|w| matches!(w, Warning::BadTileIndex { .. })),
+        "{:?}",
+        cs.warnings()
+    );
+    // Isot 65 535 names no tile of it.
+    let past = eoc([most.clone(), tile_part(65535, &[], &[0, 0], None)].concat());
+    let at = most.len();
+    assert!(
+        lenient(&past)
+            .warnings()
+            .contains(&Warning::BadTileIndex { offset: at })
+    );
+    // 256 by 256 tiles: 65 536.
+    let b = eoc([header(256, 256), tile_part(0, &[], &[0, 0], None)].concat());
+    let want = Error::Invalid {
+        what: "SIZ tile count",
+        offset: 2,
+    };
+    assert_eq!(refused(&b), want);
+    assert_eq!(probe(&b), Err(want));
+    // The limit refuses what it is set below.
+    let fewer = Limits::default().max_tiles(65534);
+    let b = eoc(most);
+    assert_eq!(
+        Codestream::parse_with_limits(&b, Mode::Lenient, fewer).unwrap_err(),
+        Error::LimitExceeded {
+            what: "tile count",
+            value: 65535,
+            limit: 65534
+        }
+    );
+}
+
+/// The order a tile's packets take: its progression volumes' where it has
+/// any, and its coding style's otherwise.
+fn orders(p: &TileParams) -> Vec<Progression> {
+    if p.pocs.is_empty() {
+        vec![p.progression]
+    } else {
+        p.pocs.iter().map(|v| v.progression).collect()
+    }
+}
+
+/// A tile's progression order is its tile-part header's POC's, else the
+/// main header's POC's, else its tile-part header's COD's, else the main
+/// header's COD's (T.800 A.6.6).
+#[test]
+fn the_progression_order_follows_t800_precedence() {
+    use Progression::{Cprl, Lrcp, Rlcp, Rpcl};
+    let cod = |order: u8| [0, order, 0, 1, 0, 1, 4, 4, 0, 1];
+    // Every packet of a tile of one layer, two resolutions and a component.
+    let poc = |order: u8| [0, 0, 0, 1, 2, 1, order];
+    for (main_poc, want) in [
+        (false, [Lrcp, Rpcl, Cprl, Cprl]),
+        (true, [Rlcp, Rlcp, Cprl, Cprl]),
+    ] {
+        let mut b = vec![0xFF, 0x4F];
+        seg(&mut b, SIZ, &siz(32, 8, 8, 1));
+        seg(&mut b, markers::COD, &cod(0));
+        seg(&mut b, markers::QCD, &QCD);
+        if main_poc {
+            seg(&mut b, markers::POC, &poc(1));
+        }
+        // Tile 0 sets nothing; tile 1 a COD; tile 2 a COD and a POC; tile 3
+        // a POC.
+        let mut tile_cod = Vec::new();
+        seg(&mut tile_cod, markers::COD, &cod(2));
+        let mut tile_poc = Vec::new();
+        seg(&mut tile_poc, markers::POC, &poc(4));
+        let headers = [
+            Vec::new(),
+            tile_cod.clone(),
+            [tile_cod, tile_poc.clone()].concat(),
+            tile_poc,
+        ];
+        for (t, header) in headers.iter().enumerate() {
+            b.extend(tile_part(t as u16, header, &[0, 0], None));
+        }
+        let cs = strict(&eoc(b));
+        for (t, want) in want.into_iter().enumerate() {
+            assert_eq!(
+                orders(cs.tile_params(t as u32)),
+                [want],
+                "tile {t}, main POC {main_poc}"
+            );
+        }
+    }
+}
+
+/// A tile's later tile-part headers may hold a POC too, one a header,
+/// whose progressions follow those of the headers before it (T.800 A.6.6).
+#[test]
+fn a_poc_in_a_later_tile_part_header_adds_its_progressions() {
+    let mut first = Vec::new();
+    seg(&mut first, markers::POC, &[0, 0, 0, 1, 1, 1, 1]);
+    let mut second = Vec::new();
+    seg(&mut second, markers::POC, &[1, 0, 0, 1, 2, 1, 2]);
+    let mut b = main_header(1);
+    // The main header's POC is no part of a tile that has its own.
+    seg(&mut b, markers::POC, &[0, 0, 0, 1, 2, 1, 4]);
+    let b = eoc([
+        b,
+        tile_part(0, &first, &[0], None),
+        part_index(tile_part(0, &second, &[0], None), 1),
+    ]
+    .concat());
+    let cs = strict(&b);
+    let p = cs.tile_params(0);
+    assert_eq!(orders(p), [Progression::Rlcp, Progression::Rpcl]);
+    let bounds: Vec<_> = p.pocs.iter().map(|v| (v.res_start, v.res_end)).collect();
+    assert_eq!(bounds, [(0, 1), (1, 2)]);
+    assert_eq!(cs.tiles[0].as_ref().unwrap().parts, [0, 1]);
+}
+
+/// CSpoc and CEpoc are 8 bits each for fewer than 257 components and 16
+/// from there, so that Lpoc counts 7 or 9 bytes a progression (T.800
+/// Table A.32), and an 8-bit CEpoc of 0 is 256.
+#[test]
+fn poc_component_bounds_widen_at_257_components() {
+    let with = |components: u16, poc: &[u8]| {
+        codestream(components, &[BOTH[0], BOTH[1], (markers::POC, poc)], &[])
+    };
+    // Components 255 to the 256th.
+    let b = with(256, &[0, 255, 0, 1, 2, 0, 0]);
+    let p = strict(&b).tile_params(0).pocs[0];
+    assert_eq!((p.comp_start, p.comp_end), (255, 256));
+    // Components 256 to the 257th.
+    let b = with(257, &[0, 1, 0, 0, 1, 2, 1, 1, 0]);
+    let p = strict(&b).tile_params(0).pocs[0];
+    assert_eq!((p.comp_start, p.comp_end), (256, 257));
+    assert_eq!((p.res_start, p.res_end, p.layer_end), (0, 2, 1));
+    // Two progressions of 7 bytes are two for 256 components, and no
+    // whole number of 9 for 257.
+    let two = [0, 0, 0, 1, 1, 1, 0, 1, 0, 0, 1, 2, 1, 0];
+    assert_eq!(strict(&with(256, &two)).tile_params(0).pocs.len(), 2);
+    let b = with(257, &two);
+    let at = b.len() - 2 - tile_part(0, &[], &[0, 0], None).len() - (4 + two.len());
+    assert_eq!(
+        lenient(&b).warnings(),
+        [Warning::BadSegmentLength {
+            code: markers::POC,
+            offset: at
+        }]
+    );
+}
+
+/// Ccoc, Cqcc and Crgn are 8 bits for fewer than 257 components and 16
+/// from there, which Lcoc, Lqcc and Lrgn count (T.800 Tables A.22, A.24
+/// and A.31): the same fields after either name a component alike.
+#[test]
+fn component_indices_widen_at_257_components() {
+    // Two levels and 32x32 code-blocks; three guard bits; a shift of 9.
+    let style = [0, 2, 3, 3, 0, 1];
+    let quant = [
+        0x60,
+        8 << 3,
+        9 << 3,
+        9 << 3,
+        10 << 3,
+        9 << 3,
+        9 << 3,
+        10 << 3,
+    ];
+    let region = [0, 9];
+    for (components, index) in [(256u16, &[255u8][..]), (257, &[1, 0])] {
+        let named = |fields: &[u8]| [index, fields].concat();
+        let (coc, qcc, rgn) = (named(&style), named(&quant), named(&region));
+        // Lcoc 9 or 10, Lqcc 5 + 3 NL or 6 + 3 NL, Lrgn 5 or 6.
+        let wide = index.len();
+        assert_eq!(
+            (coc.len() + 2, qcc.len() + 2, rgn.len() + 2),
+            (8 + wide, 10 + wide, 4 + wide)
+        );
+        let named: [(u16, &[u8]); 3] = [
+            (markers::COC, &coc),
+            (markers::QCC, &qcc),
+            (markers::RGN, &rgn),
+        ];
+        for in_tile in [false, true] {
+            let b = if in_tile {
+                codestream(components, &BOTH, &named)
+            } else {
+                codestream(components, &[&BOTH[..], &named[..]].concat(), &[])
+            };
+            let cs = strict(&b);
+            let p = cs.tile_params(0);
+            let c = usize::from(components) - 1;
+            let at = format!("{components} components, in a tile-part header: {in_tile}");
+            let cp = &p.comps[c];
+            assert_eq!(
+                (cp.style.levels, cp.style.xcb, cp.style.ycb),
+                (2, 5, 5),
+                "{at}"
+            );
+            assert_eq!((cp.quant.guard_bits, cp.quant.steps.len()), (3, 7), "{at}");
+            assert_eq!(cp.roi_shift, 9, "{at}");
+            // No other component takes them.
+            for other in [0, 1, c - 1] {
+                let cp = &p.comps[other];
+                assert_eq!(
+                    (cp.style.levels, cp.quant.guard_bits, cp.roi_shift),
+                    (1, 1, 0),
+                    "{at}, component {other}"
+                );
+            }
+        }
+    }
+}
+
+/// Scod's bits 1 and 2 say whether SOP marker segments may be used and
+/// whether EPH markers are (T.800 Table A.13), and a tile's COD is used
+/// for it in place of the main header's (A.6.1).
+#[test]
+fn scod_sop_and_eph_bits_are_read_tile_over_main() {
+    let cod = |scod: u8| [scod, 0, 0, 1, 0, 1, 4, 4, 0, 1];
+    for (scod, sop, eph) in [
+        (0x00, false, false),
+        (0x02, true, false),
+        (0x04, false, true),
+        (0x06, true, true),
+    ] {
+        let b = codestream(1, &[(markers::COD, &cod(scod)), BOTH[1]], &[]);
+        let cs = strict(&b);
+        let p = cs.tile_params(0);
+        assert_eq!((p.sop, p.eph), (sop, eph), "Scod {scod:#04X}");
+    }
+    for (main, tile, want) in [
+        (0x02, 0x04, (false, true)),
+        (0x06, 0x00, (false, false)),
+        (0x00, 0x06, (true, true)),
+    ] {
+        let mut b = vec![0xFF, 0x4F];
+        seg(&mut b, SIZ, &siz(16, 8, 8, 1));
+        seg(&mut b, markers::COD, &cod(main));
+        seg(&mut b, markers::QCD, &QCD);
+        let mut header = Vec::new();
+        seg(&mut header, markers::COD, &cod(tile));
+        let b = eoc([
+            b,
+            tile_part(0, &[], &[0, 0], None),
+            tile_part(1, &header, &[0, 0], None),
+        ]
+        .concat());
+        let cs = strict(&b);
+        let (p0, p1) = (cs.tile_params(0), cs.tile_params(1));
+        assert_eq!((p0.sop, p0.eph), (main & 2 != 0, main & 4 != 0));
+        assert_eq!((p1.sop, p1.eph), want, "main {main:#04X}, tile {tile:#04X}");
+    }
+}
+
+/// A main header's marker segments are not a tile-part header's (T.800
+/// Table A.2): TLM, PLM, PPM and CRG there are each skipped.
+#[test]
+fn main_header_segments_in_a_tile_part_header_are_misplaced() {
+    for (code, body) in [
+        (markers::TLM, &[0, 0x40, 0, 0, 0, 16][..]),
+        (markers::PLM, &[0, 1, 2]),
+        (PPM, &[0, 0, 0, 0, 1, 0]),
+        (markers::CRG, &[0, 0, 0, 0]),
+    ] {
+        let b = codestream(1, &BOTH, &[(code, body)]);
+        let at = main_header(1).len() + 12;
+        let want = Warning::MisplacedMarker { code, offset: at };
+        let cs = lenient(&b);
+        assert_eq!(cs.warnings(), std::slice::from_ref(&want), "{code:04X}");
+        assert!(!cs.ppm && cs.tile_parts[0].ppm.is_empty());
+        assert_eq!(cs.tile_parts.len(), 1);
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(want)
+        );
+    }
+}
+
+/// COD, COC, QCD, QCC and RGN are for a tile's first tile-part header
+/// alone (T.800 A.6.1 to A.6.5): in a later one each is skipped, and the
+/// tile keeps the parameters it had.
+#[test]
+fn coding_segments_in_a_later_tile_part_header_are_misplaced() {
+    let mut quant = vec![0x60];
+    quant.extend([9 << 3; 4]);
+    let cases: [(u16, Vec<u8>); 5] = [
+        (markers::COD, vec![0, 2, 0, 1, 0, 0, 4, 4, 0, 1]),
+        (markers::COC, vec![0, 0, 0, 4, 4, 0, 1]),
+        (markers::QCD, quant.clone()),
+        (markers::QCC, [&[0][..], &quant].concat()),
+        (markers::RGN, vec![0, 0, 9]),
+    ];
+    for (code, body) in cases {
+        let first = tile_part(0, &[], &[0], None);
+        let mut header = Vec::new();
+        seg(&mut header, code, &body);
+        let at = main_header(1).len() + first.len() + 12;
+        let b = eoc([
+            main_header(1),
+            first,
+            part_index(tile_part(0, &header, &[0], None), 1),
+        ]
+        .concat());
+        let want = Warning::MisplacedMarker { code, offset: at };
+        let cs = lenient(&b);
+        assert_eq!(cs.warnings(), std::slice::from_ref(&want), "{code:04X}");
+        assert_eq!(cs.tiles[0].as_ref().unwrap().parts, [0, 1]);
+        let p = cs.tile_params(0);
+        let cp = &p.comps[0];
+        assert_eq!(
+            (
+                p.progression,
+                cp.style.levels,
+                cp.quant.guard_bits,
+                cp.roi_shift
+            ),
+            (Progression::Lrcp, 1, 1, 0),
+            "{code:04X}"
+        );
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(want)
+        );
+        // In the first tile-part's header, none is out of place.
+        let b = eoc([main_header(1), tile_part(0, &header, &[0], None)].concat());
+        assert!(strict(&b).warnings().is_empty(), "{code:04X}");
+    }
+}
+
+/// Packet headers are packed in PPM marker segments or in PPT, never
+/// both in one codestream (T.800 Table A.2).
+#[test]
+fn ppm_and_ppt_together_are_refused() {
+    let ppm: (u16, &[u8]) = (PPM, &[0, 0, 0, 0, 2, 0, 0]);
+    let ppt: (u16, &[u8]) = (PPT, &[0, 0, 0]);
+    let b = codestream(1, &[BOTH[0], BOTH[1], ppm], &[ppt]);
+    assert_eq!(
+        refused(&b),
+        Error::Invalid {
+            what: "PPM and PPT together",
+            offset: 0
+        }
+    );
+    // Either alone is allowed.
+    assert!(strict(&codestream(1, &[BOTH[0], BOTH[1], ppm], &[])).ppm);
+    let cs = strict(&codestream(1, &BOTH, &[ppt]));
+    assert_eq!(cs.tiles[0].as_ref().unwrap().ppt.len(), 1);
+}
+
+/// A main header holds a QCD (T.800 Table A.2), and SIZ comes straight
+/// after SOC (A.5.1).
+#[test]
+fn a_main_header_without_qcd_or_with_siz_late_is_refused() {
+    let none = Error::Invalid {
+        what: "main header without QCD",
+        offset: 0,
+    };
+    assert_eq!(refused(&codestream(1, &[BOTH[0]], &[])), none);
+    // A QCC for the one component stands in for no QCD, nor does a
+    // tile-part header's.
+    let qcc = [&[0][..], &QCD].concat();
+    let b = codestream(1, &[BOTH[0], (markers::QCC, &qcc)], &[]);
+    assert_eq!(refused(&b), none);
+    assert_eq!(refused(&codestream(1, &[BOTH[0]], &[BOTH[1]])), none);
+
+    for (code, body) in [(COM, &[0, 1, b'h', b'i'][..]), (markers::COD, &COD)] {
+        let mut b = vec![0xFF, 0x4F];
+        seg(&mut b, code, body);
+        b.extend_from_slice(&main_header(1)[2..]);
+        let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+        let late = Error::Invalid {
+            what: "SIZ must follow SOC",
+            offset: 2,
+        };
+        assert_eq!(refused(&b), late, "{code:04X}");
+    }
+}
+
+/// What Part 2 puts in Part 1's own marker segments is refused in either
+/// mode, in a main header or a tile-part's: Scod's bits 3 to 5 (T.801
+/// Table A.5), an array-based component transformation (Table A.8), a
+/// transformation kernel past 1 (Table A.10), a quantisation style past
+/// scalar expounded (Table A.12) and a region of interest that is no
+/// maximum shift (Table A.16).
+#[test]
+fn part_2_values_in_part_1_segments_are_refused() {
+    let mut cases: Vec<(u16, Vec<u8>, &str)> = Vec::new();
+    for bit in 3..6 {
+        cases.push((
+            markers::COD,
+            vec![1 << bit, 0, 0, 1, 0, 1, 4, 4, 0, 1],
+            "coding style options outside Part 1",
+        ));
+    }
+    cases.push((
+        markers::COD,
+        vec![0, 0, 0, 1, 2, 1, 4, 4, 0, 1],
+        "array-based component transforms (Part 2)",
+    ));
+    for kernel in [2, 3, 255] {
+        let what = "wavelet kernels other than 9/7 and 5/3 (Part 2)";
+        cases.push((markers::COD, vec![0, 0, 0, 1, 0, 1, 4, 4, 0, kernel], what));
+        cases.push((markers::COC, vec![0, 0, 1, 4, 4, 0, kernel], what));
+    }
+    for style in [3u8, 4, 5, 9, 10] {
+        let what = "quantisation styles outside Part 1";
+        let sqcd = 0x20 | style;
+        cases.push((markers::QCD, vec![sqcd, 0x48, 0, 0x48, 0], what));
+        cases.push((markers::QCC, vec![0, sqcd, 0x48, 0, 0x48, 0], what));
+    }
+    for srgn in [1, 2] {
+        let mut body = vec![0, srgn];
+        body.extend([0; 16]);
+        cases.push((
+            markers::RGN,
+            body,
+            "region-of-interest styles other than maxshift (Part 2)",
+        ));
+    }
+    for (code, body, what) in cases {
+        let want = Error::Unsupported(what);
+        // In place of the main header's own COD or QCD, or after them.
+        let cod: &[u8] = if code == markers::COD { &body } else { &COD };
+        let qcd: &[u8] = if code == markers::QCD { &body } else { &QCD };
+        let mut main: Vec<(u16, &[u8])> = vec![(markers::COD, cod), (markers::QCD, qcd)];
+        if !matches!(code, markers::COD | markers::QCD) {
+            main.push((code, &body[..]));
+        }
+        let at = format!("{code:04X} {body:?}");
+        assert_eq!(refused(&codestream(1, &main, &[])), want, "{at}");
+        let b = codestream(1, &BOTH, &[(code, &body[..])]);
+        assert_eq!(refused(&b), want, "{at}, in a tile-part header");
+    }
+}
+
+/// Code-block style bits 6 and 7, which T.800 Table A.19 leaves to other
+/// Recommendations and T.814 takes for its block coder, are refused in a
+/// COD or a COC, in a main header or a tile-part's.
+#[test]
+fn part_15_code_block_styles_are_refused() {
+    for (style, what) in [
+        (0x40, "HTJ2K (Part 15) code-blocks"),
+        (0x80, "code-block style bit 7 (Part 15)"),
+        (0xC0, "HTJ2K (Part 15) code-blocks"),
+    ] {
+        let cod = [0, 0, 0, 1, 0, 1, 4, 4, style, 1];
+        let coc = [0, 0, 1, 4, 4, style, 1];
+        for b in [
+            codestream(1, &[(markers::COD, &cod), BOTH[1]], &[]),
+            codestream(1, &[BOTH[0], BOTH[1], (markers::COC, &coc)], &[]),
+            codestream(1, &BOTH, &[(markers::COD, &cod)]),
+            codestream(1, &BOTH, &[(markers::COC, &coc)]),
+        ] {
+            assert_eq!(refused(&b), Error::Unsupported(what), "{style:#04X}");
+        }
+    }
+}
+
+/// Each capability T.801 Table A.2 gives a bit of Rsiz, 0 to 11, where
+/// bit 15 is set, with bit 14 or without.
+#[test]
+fn every_part_2_capability_in_rsiz_is_refused() {
+    let names = [
+        "variable DC offsets (Part 2)",
+        "variable scalar quantisation (Part 2)",
+        "trellis coded quantisation (Part 2)",
+        "visual masking (Part 2)",
+        "single sample overlap transforms (Part 2)",
+        "arbitrary decomposition styles (Part 2)",
+        "arbitrary transformation kernels (Part 2)",
+        "whole sample symmetric transformation kernels (Part 2)",
+        "multiple component transformations (Part 2)",
+        "non-linear point transformations (Part 2)",
+        "arbitrary shaped regions of interest (Part 2)",
+        "precinct-dependent quantisation (Part 2)",
+    ];
+    for (bit, what) in names.into_iter().enumerate() {
+        for high in [0x8000u16, 0xC000] {
+            let rsiz = high | 1 << bit;
+            let mut b = tiny_codestream();
+            b[6..8].copy_from_slice(&rsiz.to_be_bytes());
+            let want = Error::Unsupported(what);
+            assert_eq!(refused(&b), want, "Rsiz {rsiz:#06X}");
+            assert_eq!(probe(&b), Err(want), "Rsiz {rsiz:#06X}");
+        }
+    }
+}
+
+/// T.807's SEC marker segment (0xFF65) is no part of Part 1: it is
+/// skipped with a warning that names its part, and strict mode refuses it.
+#[test]
+fn a_sec_marker_segment_is_unknown_and_names_part_8() {
+    let sec: (u16, &[u8]) = (0xFF65, &[0, 0, 0, 0]);
+    for (b, at) in [
+        (
+            codestream(1, &[BOTH[0], BOTH[1], sec], &[]),
+            main_header(1).len(),
+        ),
+        (codestream(1, &BOTH, &[sec]), main_header(1).len() + 12),
+    ] {
+        let want = Warning::UnknownMarker {
+            code: 0xFF65,
+            offset: at,
+            defined_by: Some("Part 8"),
+        };
+        let cs = lenient(&b);
+        assert_eq!(cs.warnings(), std::slice::from_ref(&want));
+        assert_eq!(cs.tile_parts.len(), 1);
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(want)
+        );
+    }
+}

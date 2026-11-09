@@ -350,3 +350,131 @@ fn tile_grids_that_miss_the_image_are_refused() {
         .unwrap_err();
     assert!(matches!(err, Error::InvalidParameter(_)), "{err}");
 }
+
+/// SIZ holds three bytes a component after its 38 of length and fields:
+/// Ssiz, the sign in bit 7 over the depth less one, then XRsiz and YRsiz
+/// (T.800 Tables A.9 and A.11).
+#[test]
+fn siz_gives_each_component_its_sign_depth_and_separation() {
+    let a = [0u8; 16 * 8];
+    let b = [-2048i32; 8 * 8];
+    let c = [0u16; 16 * 4];
+    let comps = [
+        ComponentRef::new(&a[..], 16, 8, 16),
+        ComponentRef::new(&b[..], 8, 8, 8)
+            .precision(12, true)
+            .subsampling(2, 1),
+        ComponentRef::new(&c[..], 16, 4, 16)
+            .precision(16, false)
+            .subsampling(1, 2),
+    ];
+    let params = EncodeParams::new()
+        .reversible(true)
+        .colour_transform(Some(false));
+    let bytes = Encoder::new(params)
+        .encode_components(&Components::new(16, 8, &comps))
+        .unwrap();
+    assert_eq!(bytes[..4], [0xFF, 0x4F, 0xFF, 0x51]);
+    let lsiz = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    assert_eq!(lsiz, 38 + 3 * 3);
+    let word =
+        |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    // Xsiz, Ysiz, XOsiz, YOsiz.
+    assert_eq!([word(8), word(12), word(16), word(20)], [16, 8, 0, 0]);
+    assert_eq!(bytes[40..42], [0, 3]);
+    assert_eq!(bytes[42..4 + lsiz], [0x07, 1, 1, 0x8B, 2, 1, 0x0F, 1, 2]);
+    // The next marker follows the last component.
+    assert_eq!(bytes[4 + lsiz], 0xFF);
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let c = cs.components()[1];
+    assert_eq!((c.precision, c.signed, c.dx, c.dy), (12, true, 2, 1));
+}
+
+/// A tile-part's header: the bodies of its marker segments of `code`, and
+/// where its packet data starts.
+fn tile_part_segments(bytes: &[u8], sot: usize, code: u16) -> (Vec<&[u8]>, usize) {
+    let at = |i: usize| u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+    let mut found = Vec::new();
+    let mut m = sot + 12;
+    while at(m) != 0xFF93 {
+        let len = usize::from(at(m + 2));
+        if at(m) == code {
+            found.push(&bytes[m + 4..m + 2 + len]);
+        }
+        m += 2 + len;
+    }
+    (found, m + 2)
+}
+
+/// The packet lengths a tile-part's PLT marker segments list, in the
+/// order of their index: seven bits a byte from the most significant, the
+/// high bit set on all but a length's last (T.800 Table A.36). Also
+/// whether any length took more than a byte.
+fn plt_lengths(segments: &[&[u8]]) -> (Vec<u64>, bool) {
+    let mut ordered = segments.to_vec();
+    ordered.sort_by_key(|s| s[0]);
+    let (mut lengths, mut long) = (Vec::new(), false);
+    let mut length = 0u64;
+    for &b in ordered.iter().flat_map(|s| &s[1..]) {
+        length = length << 7 | u64::from(b & 0x7F);
+        if b & 0x80 == 0 {
+            lengths.push(length);
+            length = 0;
+        } else {
+            long = true;
+        }
+    }
+    assert_eq!(length, 0, "the last length is whole");
+    (lengths, long)
+}
+
+/// PLT lists the length of each packet of its tile-part, which counts the
+/// packet's header where the packet holds it and not where a PPT does
+/// (T.800 A.7.3).
+#[test]
+fn plt_lengths_are_the_packets_of_their_tile_part() {
+    let (w, h) = (128u32, 96u32);
+    let px = texture(w, h, 3, 7);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    // Every pass in one layer, so that packing headers changes no packet.
+    let base = EncodeParams::new()
+        .reversible(true)
+        .layers(&[Layer::All])
+        .tiles(Tiles::new(64, 64));
+    // Each tile-part's packet lengths, its packet data's length and its
+    // packed headers'.
+    let measure = |markers: Markers| {
+        let bytes = Encoder::new(base.clone().markers(markers))
+            .encode(&image)
+            .unwrap();
+        assert!(Codestream::parse(&bytes, Mode::Strict).is_ok());
+        let mut sot = main_header_end(&bytes);
+        let mut parts = Vec::new();
+        let mut any_long = false;
+        for &(.., psot) in &tile_parts(&bytes) {
+            let (plt, data) = tile_part_segments(&bytes, sot, 0xFF58);
+            let (ppt, _) = tile_part_segments(&bytes, sot, 0xFF61);
+            let (lengths, long) = plt_lengths(&plt);
+            any_long |= long;
+            let packed: usize = ppt.iter().map(|s| s.len() - 1).sum();
+            parts.push((lengths, (sot + psot as usize - data) as u64, packed as u64));
+            sot += psot as usize;
+        }
+        assert!(any_long, "a packet of 128 bytes or more");
+        parts
+    };
+    let inline = measure(Markers::PLT);
+    let packed = measure(Markers::PLT | Markers::PPT);
+    assert_eq!(inline.len(), 4);
+    for (t, (a, b)) in inline.iter().zip(&packed).enumerate() {
+        // Six resolutions of three components.
+        assert_eq!((a.0.len(), b.0.len()), (18, 18), "tile {t}");
+        assert_eq!(a.0.iter().sum::<u64>(), a.1, "tile {t}");
+        assert_eq!(a.2, 0);
+        assert_eq!(b.0.iter().sum::<u64>(), b.1, "tile {t}, headers in PPT");
+        // The headers a PPT holds are what its packets' lengths lose.
+        assert!(b.2 > 0);
+        assert_eq!(a.1, b.1 + b.2, "tile {t}");
+        assert!(a.0.iter().zip(&b.0).all(|(a, b)| a > b), "tile {t}");
+    }
+}

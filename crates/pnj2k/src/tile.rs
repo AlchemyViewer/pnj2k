@@ -901,4 +901,228 @@ mod tests {
         assert_eq!(ceil_div_pow2(5, 64), 1);
         assert_eq!(ceil_div_pow2(0, 70), 0);
     }
+
+    fn segment(b: &mut Vec<u8>, code: u16, body: &[u8]) {
+        b.extend_from_slice(&code.to_be_bytes());
+        b.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        b.extend_from_slice(body);
+    }
+
+    /// A codestream of SIZ's eight sizes from Xsiz to YTOsiz, 8-bit
+    /// components subsampled as `comps` gives XRsiz and YRsiz, COD and QCD
+    /// bodies, and one tile-part of no packets.
+    fn parsed(sizes: [u32; 8], comps: &[(u8, u8)], cod: &[u8], qcd: &[u8]) -> Codestream {
+        let mut b = vec![0xFF, 0x4F];
+        let mut siz = vec![0, 0];
+        for v in sizes {
+            siz.extend_from_slice(&v.to_be_bytes());
+        }
+        siz.extend_from_slice(&(comps.len() as u16).to_be_bytes());
+        for &(dx, dy) in comps {
+            siz.extend_from_slice(&[7, dx, dy]);
+        }
+        segment(&mut b, 0xFF51, &siz);
+        segment(&mut b, 0xFF52, cod);
+        segment(&mut b, 0xFF5C, qcd);
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 14, 0, 1, 0xFF, 0x93]);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        Codestream::parse(&b, crate::Mode::Lenient).unwrap()
+    }
+
+    /// Tile `t` of `cs`, laid out.
+    fn laid(cs: &Codestream, t: u32) -> Tile {
+        let mut tile = Tile::default();
+        tile.layout(cs, cs.siz.tile_rect(t), cs.tile_params(t))
+            .unwrap();
+        tile
+    }
+
+    fn rect(x0: u32, y0: u32, x1: u32, y1: u32) -> Rect {
+        Rect { x0, y0, x1, y1 }
+    }
+
+    /// The code-blocks precinct `k` of `res` holds, subband by subband,
+    /// each in raster order.
+    fn held(tile: &Tile, res: &Res, k: usize) -> Vec<Vec<Rect>> {
+        let precinct = tile.res_precincts(res)[k];
+        let bands = tile.res_bands(res).iter().enumerate();
+        bands
+            .map(|(b, band)| {
+                let pb = tile.precinct_bands[precinct.bands as usize + b];
+                let mut blocks = Vec::new();
+                for by in pb.by0..pb.by1 {
+                    for bx in pb.bx0..pb.bx1 {
+                        let i = (by - band.by0) * band.bw + (bx - band.bx0);
+                        blocks.push(tile.band_blocks(band)[i as usize].rect);
+                    }
+                }
+                blocks
+            })
+            .collect()
+    }
+
+    /// Tile 4 of a 3 by 4 grid offset from an offset image (T.800 B-5 to
+    /// B-10), its component subsampled 2 by 3 (B-12): the resolutions of
+    /// B-14, the subbands of B-15, the precincts of B-16 and the
+    /// code-blocks of B-17 and B-18, a precinct of the middle resolution
+    /// holding none.
+    #[test]
+    fn an_offset_subsampled_tile_follows_b5_to_b18() {
+        // Two levels, 4 by 4 code-blocks, precincts 1, 2 and 4 samples wide
+        // and high from the lowest resolution up.
+        let cod = [1, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0x00, 0x11, 0x22];
+        let mut qcd = vec![0x40];
+        qcd.extend([8u8, 9, 9, 10, 9, 9, 10].map(|exponent| exponent << 3));
+        let cs = parsed([40, 34, 3, 5, 16, 8, 1, 2], &[(2, 3)], &cod, &qcd);
+        assert_eq!((cs.siz.tiles_x, cs.siz.tiles_y), (3, 4));
+        assert_eq!(cs.siz.tile_rect(4), rect(17, 10, 33, 18));
+        let tile = laid(&cs, 4);
+        let res = tile.comp_resolutions(0);
+        let shape = |r: usize| (res[r].rect, res[r].pw, res[r].ph);
+        assert_eq!(shape(0), (rect(3, 1, 5, 2), 2, 1));
+        assert_eq!(shape(1), (rect(5, 2, 9, 3), 3, 1));
+        assert_eq!(shape(2), (rect(9, 4, 17, 6), 3, 1));
+        let bands = |r: usize| -> Vec<(Orient, Rect, u8, u8)> {
+            let bands = tile.res_bands(&res[r]).iter();
+            bands.map(|b| (b.orient, b.rect, b.xcb, b.ycb)).collect()
+        };
+        assert_eq!(bands(0), [(Orient::Ll, rect(3, 1, 5, 2), 0, 0)]);
+        assert_eq!(
+            bands(1),
+            [
+                (Orient::Hl, rect(2, 1, 4, 2), 0, 0),
+                (Orient::Lh, rect(3, 1, 5, 1), 0, 0),
+                (Orient::Hh, rect(2, 1, 4, 1), 0, 0),
+            ]
+        );
+        assert_eq!(
+            bands(2),
+            [
+                (Orient::Hl, rect(4, 2, 8, 3), 1, 1),
+                (Orient::Lh, rect(5, 2, 9, 3), 1, 1),
+                (Orient::Hh, rect(4, 2, 8, 3), 1, 1),
+            ]
+        );
+        assert_eq!(held(&tile, &res[0], 0), [[rect(3, 1, 4, 2)]]);
+        assert_eq!(held(&tile, &res[0], 1), [[rect(4, 1, 5, 2)]]);
+        assert_eq!(
+            held(&tile, &res[1], 0),
+            [vec![rect(2, 1, 3, 2)], vec![], vec![]]
+        );
+        assert_eq!(
+            held(&tile, &res[1], 1),
+            [vec![rect(3, 1, 4, 2)], vec![], vec![]]
+        );
+        assert_eq!(held(&tile, &res[1], 2), [vec![], vec![], vec![]]);
+        assert_eq!(
+            held(&tile, &res[2], 0),
+            [[rect(4, 2, 6, 3)], [rect(5, 2, 6, 3)], [rect(4, 2, 6, 3)]]
+        );
+        assert_eq!(
+            held(&tile, &res[2], 1),
+            [[rect(6, 2, 8, 3)], [rect(6, 2, 8, 3)], [rect(6, 2, 8, 3)]]
+        );
+        assert_eq!(
+            held(&tile, &res[2], 2),
+            [vec![], vec![rect(8, 2, 9, 3)], vec![]]
+        );
+        assert_eq!(tile.blocks.len(), 2 + 2 + 2 + 3 + 2);
+        assert_eq!(tile.precincts.len(), 2 + 3 + 3);
+    }
+
+    /// Code-blocks of nominal width and height 64 under precincts of 64:
+    /// whole at the lowest resolution, but 32 above it, where a precinct
+    /// spans half as far in each subband (T.800 B-17, B-18).
+    #[test]
+    fn code_blocks_halve_under_precincts_above_the_lowest_resolution() {
+        let cod = [1, 0, 0, 1, 0, 1, 4, 4, 0, 1, 0x66, 0x66];
+        let qcd = [0x40, 8 << 3, 9 << 3, 9 << 3, 10 << 3];
+        let cs = parsed([128, 128, 0, 0, 128, 128, 0, 0], &[(1, 1)], &cod, &qcd);
+        let tile = laid(&cs, 0);
+        let res = tile.comp_resolutions(0);
+        let shape = |r: usize| (res[r].rect, res[r].pw, res[r].ph);
+        assert_eq!(shape(0), (rect(0, 0, 64, 64), 1, 1));
+        assert_eq!(held(&tile, &res[0], 0), [[rect(0, 0, 64, 64)]]);
+        assert_eq!(shape(1), (rect(0, 0, 128, 128), 2, 2));
+        for band in tile.res_bands(&res[1]) {
+            assert_eq!(band.rect, rect(0, 0, 64, 64));
+            assert_eq!((band.xcb, band.ycb), (5, 5));
+        }
+        for (k, x, y) in [(0, 0, 0), (1, 32, 0), (2, 0, 32), (3, 32, 32)] {
+            let block = [rect(x, y, x + 32, y + 32)];
+            assert_eq!(held(&tile, &res[1], k), [block; 3], "precinct {k}");
+        }
+    }
+
+    /// The subbands of resolution `r` of component 0: orientation, step
+    /// size and Mb.
+    fn steps(tile: &Tile, r: usize) -> Vec<(Orient, f64, i32)> {
+        let bands = tile.res_bands(&tile.comp_resolutions(0)[r]).iter();
+        bands.map(|b| (b.orient, b.step, b.mb)).collect()
+    }
+
+    /// Expounded quantisation of 8-bit samples with two guard bits: each
+    /// subband's own exponent and mantissa give its step (T.800 E-3) from
+    /// its nominal range (E-4, Table E.1), and its exponent Mb (E-2).
+    #[test]
+    fn expounded_steps_follow_e3() {
+        let cod = [0, 0, 0, 1, 0, 1, 4, 4, 0, 0];
+        let pairs = [(8u16, 0u16), (9, 0x400), (9, 0), (9, 0x200)];
+        let mut qcd = vec![0x42];
+        for (exponent, mantissa) in pairs {
+            qcd.extend_from_slice(&(exponent << 11 | mantissa).to_be_bytes());
+        }
+        let cs = parsed([16, 16, 0, 0, 16, 16, 0, 0], &[(1, 1)], &cod, &qcd);
+        let tile = laid(&cs, 0);
+        assert_eq!(steps(&tile, 0), [(Orient::Ll, 1.0, 9)]);
+        assert_eq!(
+            steps(&tile, 1),
+            [
+                (Orient::Hl, 1.5, 10),
+                (Orient::Lh, 1.0, 10),
+                (Orient::Hh, 2.5, 10),
+            ]
+        );
+    }
+
+    /// Derived quantisation: the lowest subband's exponent 10 and mantissa
+    /// 16, each other subband's exponent less by the levels it lies above
+    /// the lowest (T.800 E-5), here two levels of 8-bit samples.
+    #[test]
+    fn derived_steps_follow_e5() {
+        let cod = [0, 0, 0, 1, 0, 2, 4, 4, 0, 0];
+        let qcd = [0x41, 10 << 3, 0x10];
+        let cs = parsed([16, 16, 0, 0, 16, 16, 0, 0], &[(1, 1)], &cod, &qcd);
+        let tile = laid(&cs, 0);
+        assert_eq!(steps(&tile, 0), [(Orient::Ll, 0.251953125, 11)]);
+        assert_eq!(
+            steps(&tile, 1),
+            [
+                (Orient::Hl, 0.50390625, 11),
+                (Orient::Lh, 0.50390625, 11),
+                (Orient::Hh, 1.0078125, 11),
+            ]
+        );
+        assert_eq!(
+            steps(&tile, 2),
+            [
+                (Orient::Hl, 1.0078125, 10),
+                (Orient::Lh, 1.0078125, 10),
+                (Orient::Hh, 2.015625, 10),
+            ]
+        );
+    }
+
+    /// With no quantisation, Mb is each subband's exponent and the guard
+    /// bits, one here, less one (T.800 E-2).
+    #[test]
+    fn reversible_bit_planes_follow_e2() {
+        let cod = [0, 0, 0, 1, 0, 1, 4, 4, 0, 1];
+        let qcd = [0x20, 8 << 3, 9 << 3, 11 << 3, 10 << 3];
+        let cs = parsed([16, 16, 0, 0, 16, 16, 0, 0], &[(1, 1)], &cod, &qcd);
+        let tile = laid(&cs, 0);
+        let mb = |r: usize| -> Vec<i32> { steps(&tile, r).iter().map(|s| s.2).collect() };
+        assert_eq!(mb(0), [8]);
+        assert_eq!(mb(1), [9, 11, 10]);
+    }
 }

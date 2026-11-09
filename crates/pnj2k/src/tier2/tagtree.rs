@@ -337,6 +337,43 @@ mod tests {
         }
     }
 
+    /// The tag tree the NOTE of T.800 B.10.2 codes, of 6 by 3 leaves: the
+    /// bits 01111 give the first leaf as 1 under nodes of 1 at every
+    /// level, 001 the second as 3, and 101 a node of 1 over the third and
+    /// the third as 2. Each leaf's decoding reads its own bits and no more.
+    #[test]
+    fn the_note_of_b10_2_decodes() {
+        // The NOTE's eleven bits, then 10101.
+        let bytes = [0b0111_1001, 0b1011_0101];
+        let mut bits = Bits::new(&bytes);
+        let mut trees = TagTrees::default();
+        let tree = trees.add(6, 3);
+        let left = [
+            (1, 0b001_1011_0101, 11),
+            (3, 0b1011_0101, 8),
+            (2, 0b1_0101, 5),
+        ];
+        for (x, (value, rest, n)) in left.into_iter().enumerate() {
+            let x = x as u32;
+            assert_eq!(
+                trees.decode(tree, &mut bits, x, 0, 255, &mut |_, _| {}),
+                Ok(true)
+            );
+            assert_eq!(trees.value(tree, x, 0), Some(value), "leaf {x}");
+            assert_eq!(bits.clone().bits(n), Ok(rest), "after leaf {x}");
+        }
+        // The nodes above them: every level's first, and the next over
+        // the third leaf.
+        let level = |l: u32, x: u32| {
+            let (first, count) = trees.trees[tree as usize];
+            assert_eq!(count, 4);
+            let (_, start) = trees.levels[(first + l) as usize];
+            trees.nodes[(start + x) as usize].0
+        };
+        assert_eq!([level(3, 0), level(2, 0), level(1, 0)], [1, 1, 1]);
+        assert_eq!(level(1, 1), 1);
+    }
+
     #[test]
     fn a_cut_stream_fails() {
         let mut trees = TagTrees::default();

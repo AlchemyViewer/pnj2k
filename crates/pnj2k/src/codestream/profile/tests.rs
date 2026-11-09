@@ -25,6 +25,8 @@ struct Stream {
     tile_header: Vec<(u16, Vec<u8>)>,
     /// Whether tile 0's packet headers are packed in a PPT segment.
     ppt: bool,
+    /// Whether every tile's packet headers are packed in a PPM segment.
+    ppm: bool,
     /// The tiles whose tile-parts follow the main header, in order; every
     /// tile in turn where `None`.
     order: Option<Vec<u16>>,
@@ -46,6 +48,7 @@ impl Stream {
             main: Vec::new(),
             tile_header: Vec::new(),
             ppt: false,
+            ppm: false,
             order: None,
         }
     }
@@ -92,9 +95,23 @@ impl Stream {
         let all: Vec<u16> = (0..tiles_x * tiles_y).collect();
         // One empty packet per resolution and component.
         let packets = vec![0u8; (usize::from(self.levels) + 1) * self.sub.len()];
-        for &t in self.order.as_ref().unwrap_or(&all) {
+        let order = self.order.as_ref().unwrap_or(&all);
+        if self.ppm {
+            // Zppm, then each tile-part's Nppm and packet headers.
+            let mut ppm = vec![0];
+            for _ in order {
+                ppm.extend_from_slice(&(packets.len() as u32).to_be_bytes());
+                ppm.extend_from_slice(&packets);
+            }
+            segment(&mut b, 0xFF60, &ppm);
+        }
+        for &t in order {
             let mut header = Vec::new();
-            let mut body = packets.clone();
+            let mut body = if self.ppm {
+                Vec::new()
+            } else {
+                packets.clone()
+            };
             if t == 0 {
                 for (code, segment_body) in &self.tile_header {
                     segment(&mut header, *code, segment_body);
@@ -263,6 +280,109 @@ fn each_restriction_of_profiles_0_and_1_is_checked() {
                 ..p0.clone()
             },
         ),
+        // Sampled every 8 down.
+        (
+            "sub-sampling",
+            Stream {
+                sub: vec![(1, 8)],
+                ..p0.clone()
+            },
+        ),
+        // 64 by 32.
+        (
+            "code-block size",
+            Stream {
+                block: (4, 3),
+                ..p0.clone()
+            },
+        ),
+        // Reset of context probabilities, and vertically causal contexts.
+        (
+            "code-block style",
+            Stream {
+                style: 0x02,
+                ..p0.clone()
+            },
+        ),
+        (
+            "code-block style",
+            Stream {
+                style: 0x08,
+                ..p0.clone()
+            },
+        ),
+        (
+            "packed headers",
+            Stream {
+                ppm: true,
+                ..p0.clone()
+            },
+        ),
+        // A COC, a QCD and a QCC in a tile-part header.
+        (
+            "COD, COC, QCD, QCC",
+            Stream {
+                tile_header: vec![(0xFF53, vec![0, 0, 1, 4, 4, 0, 1])],
+                ..p0.clone()
+            },
+        ),
+        (
+            "COD, COC, QCD, QCC",
+            Stream {
+                tile_header: vec![(0xFF5C, vec![0x20, 72, 72, 72, 72])],
+                ..p0.clone()
+            },
+        ),
+        (
+            "COD, COC, QCD, QCC",
+            Stream {
+                tile_header: vec![(0xFF5D, vec![0, 0x20, 72, 72, 72, 72])],
+                ..p0.clone()
+            },
+        ),
+        // Tiles of 128 by 64.
+        (
+            "tiles",
+            Stream {
+                tile: (128, 64),
+                ..p0.clone()
+            },
+        ),
+        // One tile of 256 by 256 whose fourth component has no levels.
+        (
+            "LL resolution",
+            Stream {
+                tile: (256, 256),
+                sub: vec![(1, 1); 5],
+                main: vec![(0xFF53, vec![3, 0, 0, 4, 4, 0, 1])],
+                ..p0.clone()
+            },
+        ),
+        // The first progression starts at component 1.
+        (
+            "parsability",
+            Stream {
+                sub: vec![(1, 1); 2],
+                main: vec![(0xFF5F, vec![0, 1, 0, 1, 2, 2, 0, 0, 0, 0, 1, 2, 1, 0])],
+                ..p0.clone()
+            },
+        ),
+        // A tile-part header's POC whose first starts at resolution 1.
+        (
+            "parsability",
+            Stream {
+                tile_header: vec![(0xFF5F, vec![1, 0, 0, 1, 2, 1, 0, 0, 0, 0, 1, 1, 1, 0])],
+                ..p0.clone()
+            },
+        ),
+        // Precincts of 64 by 64 on the resolution of 128 a side.
+        (
+            "precinct size",
+            Stream {
+                precincts: Some(vec![0x77, 0x66]),
+                ..p0.clone()
+            },
+        ),
         // Profile 1.
         (
             "image size",
@@ -314,6 +434,63 @@ fn each_restriction_of_profiles_0_and_1_is_checked() {
                 ..p1.clone()
             },
         ),
+        // Square tiles of 2048 a side, 128 at their lowest resolution, of
+        // components sampled every 1, or every 2 and every 1 by 2.
+        (
+            "tiles",
+            Stream {
+                size: (4096, 2048),
+                tile: (2048, 2048),
+                levels: 4,
+                ..p1.clone()
+            },
+        ),
+        (
+            "tiles",
+            Stream {
+                size: (4096, 2048),
+                tile: (2048, 2048),
+                sub: vec![(2, 2), (1, 2)],
+                levels: 4,
+                ..p1.clone()
+            },
+        ),
+        // 8 by 128.
+        (
+            "code-block size",
+            Stream {
+                block: (1, 5),
+                ..p1.clone()
+            },
+        ),
+        // A shift of 38 in a tile-part header.
+        (
+            "RGN marker segment",
+            Stream {
+                tile_header: vec![(0xFF5E, vec![0, 0, 38])],
+                ..p1.clone()
+            },
+        ),
+        // Four tiles of 256 by 256 with no levels.
+        (
+            "LL resolution",
+            Stream {
+                size: (512, 512),
+                tile: (256, 256),
+                levels: 0,
+                ..p1.clone()
+            },
+        ),
+        // One tile of 256 by 256 whose fourth component has no levels.
+        (
+            "LL resolution",
+            Stream {
+                tile: (256, 256),
+                sub: vec![(1, 1); 5],
+                main: vec![(0xFF53, vec![3, 0, 0, 4, 4, 0, 1])],
+                ..p1.clone()
+            },
+        ),
     ];
     for (restriction, s) in cases {
         let profile = (s.rsiz - 1) as u8;
@@ -356,4 +533,254 @@ fn a_codestream_that_breaks_its_profile_decodes_leniently() {
         restriction: "code-block style",
     };
     assert_eq!(image.warnings(), [want]);
+}
+
+/// Each row of Table A.45 at the edge of what it allows, and what a
+/// profile does not restrict: these keep their profile, and parse in
+/// strict mode.
+#[test]
+fn what_table_a45_allows_parses_in_strict_mode() {
+    let p0 = Stream::new(1);
+    let p1 = Stream::new(2);
+    let poc_late = vec![1, 0, 0, 1, 2, 1, 0, 0, 0, 0, 1, 1, 1, 0];
+    let mut cases: Vec<(&str, Stream)> = Vec::new();
+    // Profile 0: t, p and s of the code-block style, alone and together.
+    for style in [0x04, 0x10, 0x20, 0x34] {
+        let s = Stream {
+            style,
+            ..p0.clone()
+        };
+        cases.push(("termination, predictable termination, segmentation", s));
+    }
+    cases.extend([
+        (
+            "code-blocks of 32 by 32",
+            Stream {
+                block: (3, 3),
+                ..p0.clone()
+            },
+        ),
+        (
+            "a shift of 37",
+            Stream {
+                main: vec![(0xFF5E, vec![0, 0, 37])],
+                ..p0.clone()
+            },
+        ),
+        (
+            "an RGN in a tile-part header",
+            Stream {
+                tile_header: vec![(0xFF5E, vec![0, 0, 37])],
+                ..p0.clone()
+            },
+        ),
+        (
+            "sampling every 1, 2 and 4",
+            Stream {
+                sub: vec![(1, 1), (2, 2), (4, 4), (4, 1), (1, 2)],
+                ..p0.clone()
+            },
+        ),
+        (
+            "one tile of 128 at its lowest resolution",
+            Stream {
+                tile: (256, 256),
+                ..p0.clone()
+            },
+        ),
+        (
+            "one tile that is not square",
+            Stream {
+                size: (200, 100),
+                tile: (200, 100),
+                ..p0.clone()
+            },
+        ),
+        (
+            "one tile larger than the image",
+            Stream {
+                size: (100, 100),
+                tile: (512, 512),
+                levels: 0,
+                ..p0.clone()
+            },
+        ),
+        (
+            "a fifth component with no levels",
+            Stream {
+                tile: (256, 256),
+                sub: vec![(1, 1); 5],
+                main: vec![(0xFF53, vec![4, 0, 0, 4, 4, 0, 1])],
+                ..p0.clone()
+            },
+        ),
+        (
+            "a POC whose first progression starts at 0",
+            Stream {
+                main: vec![(0xFF5F, vec![0, 0, 0, 1, 1, 1, 0, 1, 0, 0, 1, 2, 1, 0])],
+                ..p0.clone()
+            },
+        ),
+        (
+            "a tile-part header's POC that starts at 0",
+            Stream {
+                tile_header: vec![(0xFF5F, vec![0, 0, 0, 1, 2, 1, 2])],
+                ..p0.clone()
+            },
+        ),
+        (
+            "precincts of 128 by 128",
+            Stream {
+                precincts: Some(vec![0x77, 0x77]),
+                ..p0.clone()
+            },
+        ),
+        (
+            "precincts of 64 by 64 on a resolution of 64",
+            Stream {
+                precincts: Some(vec![0x66, 0x77]),
+                ..p0.clone()
+            },
+        ),
+        (
+            "four precincts on a resolution of 256",
+            Stream {
+                tile: (256, 256),
+                precincts: Some(vec![0x77, 0x77]),
+                ..p0.clone()
+            },
+        ),
+        // Profile 1.
+        (
+            "tiles of 2048 sampled every 2",
+            Stream {
+                size: (4096, 2048),
+                tile: (2048, 2048),
+                sub: vec![(2, 2), (2, 4)],
+                levels: 4,
+                ..p1.clone()
+            },
+        ),
+        (
+            "tiles of 1024",
+            Stream {
+                size: (2048, 1024),
+                tile: (1024, 1024),
+                levels: 3,
+                ..p1.clone()
+            },
+        ),
+        (
+            "one tile that is not square",
+            Stream {
+                size: (300, 200),
+                tile: (300, 200),
+                levels: 2,
+                ..p1.clone()
+            },
+        ),
+        (
+            "an origin off 0",
+            Stream {
+                origin: (5, 7),
+                tile_origin: (3, 2),
+                ..p1.clone()
+            },
+        ),
+        (
+            "a shift of 37",
+            Stream {
+                main: vec![(0xFF5E, vec![0, 0, 37])],
+                ..p1.clone()
+            },
+        ),
+        (
+            "sampling every 3 by 5",
+            Stream {
+                sub: vec![(3, 5)],
+                ..p1.clone()
+            },
+        ),
+        (
+            "code-blocks of 4 by 64",
+            Stream {
+                block: (0, 4),
+                ..p1.clone()
+            },
+        ),
+        (
+            "code-blocks of 64 by 4",
+            Stream {
+                block: (4, 0),
+                ..p1.clone()
+            },
+        ),
+        (
+            "every code-block style",
+            Stream {
+                style: 0x3F,
+                ..p1.clone()
+            },
+        ),
+        (
+            "PPT",
+            Stream {
+                ppt: true,
+                ..p1.clone()
+            },
+        ),
+        (
+            "PPM",
+            Stream {
+                ppm: true,
+                ..p1.clone()
+            },
+        ),
+        (
+            "a COD in a tile-part header",
+            Stream {
+                tile_header: vec![(0xFF52, vec![0, 0, 0, 1, 0, 1, 4, 4, 0, 1])],
+                ..p1.clone()
+            },
+        ),
+        (
+            "a fifth component with no levels",
+            Stream {
+                tile: (256, 256),
+                sub: vec![(1, 1); 5],
+                main: vec![(0xFF53, vec![4, 0, 0, 4, 4, 0, 1])],
+                ..p1.clone()
+            },
+        ),
+        (
+            "a POC whose first progression starts late",
+            Stream {
+                main: vec![(0xFF5F, poc_late)],
+                ..p1.clone()
+            },
+        ),
+        (
+            "tile-parts out of the tiles' order",
+            Stream {
+                order: Some(vec![1, 0, 2, 3]),
+                ..p1.clone()
+            },
+        ),
+        (
+            "precincts of 16 by 16",
+            Stream {
+                precincts: Some(vec![0x44, 0x44]),
+                ..p1.clone()
+            },
+        ),
+    ]);
+    for (what, s) in cases {
+        let profile = s.rsiz - 1;
+        let parsed = Codestream::parse_with_limits(&s.bytes(), Mode::Strict, wide());
+        assert!(
+            parsed.is_ok(),
+            "Profile {profile}, {what}: {:?}",
+            parsed.err()
+        );
+    }
 }

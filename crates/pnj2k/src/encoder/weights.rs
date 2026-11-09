@@ -357,6 +357,56 @@ mod tests {
         }
     }
 
+    /// The 5-3 synthesis filters' taps follow from Formulae F-5 and F-6
+    /// without their rounding: 1/2, 1, 1/2 low-pass and -1/8, -1/4, 3/4,
+    /// -1/4, -1/8 high-pass, of squared norms 3/2 and 23/32. A level deeper,
+    /// each is spread by the low-pass filter: 1/4, 1/2, 3/4, 1, ... of
+    /// squared norm 11/4, and -1/16, -1/8, -3/16, -1/4, 1/4, 3/4, ... of
+    /// squared norm 59/64.
+    #[test]
+    fn the_53_gains_are_its_filters_squared_norms() {
+        let g = Gains::new(2, false);
+        let (l1, h1) = (1.5, 0.718_75);
+        assert_eq!(g.band(1, Orient::Ll), l1 * l1);
+        assert_eq!(g.band(1, Orient::Hl), l1 * h1);
+        assert_eq!(g.band(1, Orient::Lh), l1 * h1);
+        assert_eq!(g.band(1, Orient::Hh), h1 * h1);
+        let (l2, h2) = (2.75, 0.921_875);
+        assert_eq!(g.band(2, Orient::Ll), l2 * l2);
+        assert_eq!(g.band(2, Orient::Hl), l2 * h2);
+        assert_eq!(g.band(2, Orient::Lh), l2 * h2);
+        assert_eq!(g.band(2, Orient::Hh), h2 * h2);
+        assert_eq!(g.band(0, Orient::Ll), 1.0);
+    }
+
+    /// The 9-7's first-level gains are the squared norms of its synthesis
+    /// filters' impulse responses (Table J.2).
+    #[test]
+    fn the_97_gains_are_its_filters_squared_norms() {
+        use crate::transform::tests::{SYNTHESIS_HIGH, SYNTHESIS_LOW};
+        let norm =
+            |taps: &[f64]| taps[0] * taps[0] + 2.0 * taps[1..].iter().map(|t| t * t).sum::<f64>();
+        let (l, h) = (norm(&SYNTHESIS_LOW), norm(&SYNTHESIS_HIGH));
+        let g = Gains::new(1, true);
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(close(g.band(1, Orient::Ll), l * l));
+        assert!(close(g.band(1, Orient::Hl), l * h));
+        assert!(close(g.band(1, Orient::Lh), l * h));
+        assert!(close(g.band(1, Orient::Hh), h * h));
+    }
+
+    /// The colour transforms' energies are the squared columns of their
+    /// inverses (Formulae G-6 to G-8 without the rounding, and G-12 to
+    /// G-14 at the precision they print).
+    #[test]
+    fn the_colour_energies_are_the_inverses_squared_columns() {
+        assert_eq!(RCT_ENERGY, [3.0, 0.6875, 0.6875]);
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-4;
+        assert_eq!(ICT_ENERGY[0], 3.0);
+        assert!(close(ICT_ENERGY[1], 0.344_13 * 0.344_13 + 1.772 * 1.772));
+        assert!(close(ICT_ENERGY[2], 1.402 * 1.402 + 0.714_14 * 0.714_14));
+    }
+
     /// Texels per degree at a viewing distance of `samples`.
     fn ppd(samples: f64) -> f64 {
         samples * std::f64::consts::PI / 180.0

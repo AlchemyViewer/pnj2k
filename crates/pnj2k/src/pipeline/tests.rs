@@ -428,3 +428,68 @@ proptest! {
         }
     }
 }
+
+/// A tile-component of one sample under one decomposition level has one
+/// coefficient, in the subband its origin's parities choose (T.800
+/// Formula B-15), and each 1D_SR over a signal of length one gives it
+/// whole at an even place and halved at an odd one (F.3.6), for either
+/// wavelet: the sample is the LL coefficient, half the HL or the LH one,
+/// or a quarter of the HH one.
+#[test]
+fn a_lone_coefficient_is_halved_along_each_odd_coordinate() {
+    for (x0, y0, band, divisor) in [(0, 0, 0, 1), (1, 0, 1, 2), (0, 1, 2, 2), (1, 1, 3, 4)] {
+        let case = Case {
+            x0,
+            y0,
+            w: 1,
+            h: 1,
+            levels: 1,
+            reduce: 0,
+            seed: 0,
+        };
+        let areas = |tile: &Tile| -> Vec<u64> {
+            tile.comp_resolutions(0)
+                .iter()
+                .flat_map(|r| tile.res_bands(r))
+                .map(|b| b.rect.area())
+                .collect()
+        };
+        let lone: Vec<u64> = (0..4).map(|k| u64::from(k == band)).collect();
+        fn setup(tile: &Tile) -> Setup<'_> {
+            Setup {
+                tile,
+                comp: 0,
+                top: 1,
+                window: tile.comp_resolutions(0)[1].rect,
+                precision: 8,
+                roi: 0,
+                style: 0,
+            }
+        }
+
+        let tile = layout(&case, true);
+        assert_eq!(areas(&tile), lone, "{case:?}");
+        let mut c = Chain::default();
+        c.setup(&setup(&tile), &REV_I32, false).unwrap();
+        fill(&mut c, 0.5, |_, _, _| 84i32);
+        run(&tile, &mut c, &REV_I32, |_, line| {
+            assert_eq!(line, [84 / divisor], "{case:?}");
+        });
+        let mut c = Chain::default();
+        c.setup(&setup(&tile), &REV_I16, false).unwrap();
+        fill(&mut c, 0.5, |_, _, _| -84i16);
+        run(&tile, &mut c, &REV_I16, |_, line| {
+            assert_eq!(line, [-84 / divisor as i16], "{case:?}");
+        });
+
+        let tile = layout(&case, false);
+        assert_eq!(areas(&tile), lone, "{case:?}");
+        let mut c = Chain::default();
+        c.setup(&setup(&tile), &IRR_F32, false).unwrap();
+        fill(&mut c, 0.5, |_, _, fold| (84.0 * fold) as f32);
+        run(&tile, &mut c, &IRR_F32, |_, line| {
+            let want = 84.0 / divisor as f32;
+            assert!((line[0] - want).abs() <= 1e-4, "{} in {case:?}", line[0]);
+        });
+    }
+}

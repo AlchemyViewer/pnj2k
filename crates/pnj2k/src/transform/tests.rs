@@ -176,3 +176,349 @@ fn a_level_interleaves_by_absolute_parity() {
     );
     assert_eq!(out, [10, 10, 10]);
 }
+
+/// 1D_FILTR5-3R (F.3.8.1, Formulae F-5 and F-6) over the extension of
+/// Formula F-4, on a line starting at an even place and at an odd one; the
+/// forward helper takes each result back (Formulae F-9 and F-10).
+#[test]
+fn the_53_synthesises_a_line_worked_from_its_formulae() {
+    let y = [10, -3, 4, 7, -6];
+    for (i0, x) in [(0, [11, 4, 3, 3, -10]), (1, [3, -7, 4, 7, 1])] {
+        let mut narrow = y;
+        i32::synthesize(&mut narrow, i0, &mut Vec::new());
+        assert_eq!(narrow, x, "i0 {i0}");
+        let mut wide = y.map(i64::from);
+        i64::synthesize(&mut wide, i0, &mut Vec::new());
+        assert_eq!(wide, x.map(i64::from), "i0 {i0}");
+        assert_eq!(analyse_53(&x, i0), y, "i0 {i0}");
+    }
+}
+
+/// 1D_SR on a line of one sample (F.3.6): the sample at an even place, half
+/// of it at an odd one; 1D_SD (F.4.6) doubles it there.
+#[test]
+fn a_lone_sample_is_kept_at_an_even_place_and_halved_at_an_odd_one() {
+    macro_rules! check {
+        ($t:ty, $even:expr, $odd:expr, $half:expr) => {
+            for i0 in [0, 2] {
+                let mut line: [$t; 1] = [$even];
+                <$t>::synthesize(&mut line, i0, &mut Vec::new());
+                assert_eq!(line, [$even]);
+            }
+            for i0 in [1, 3] {
+                let mut line: [$t; 1] = [$odd];
+                <$t>::synthesize(&mut line, i0, &mut Vec::new());
+                assert_eq!(line, [$half]);
+            }
+        };
+    }
+    check!(i32, 7, 6, 3);
+    check!(i64, 7, 6, 3);
+    check!(f32, 7.0, 5.0, 2.5);
+    check!(f64, 7.0, 5.0, 2.5);
+    assert_eq!(analyse_53(&[7], 0), [7]);
+    assert_eq!(analyse_53(&[3], 1), [6]);
+    assert_eq!(analyse_97(&[7.0], 0), [7.0]);
+    assert_eq!(analyse_97(&[2.5], 1), [5.0]);
+}
+
+/// 2D_SR (F.3.2) on a region one sample wide at an odd place across: its
+/// rows are lone high-pass samples, halved (F.3.6), and its column is then
+/// synthesised by Formulae F-5 and F-6.
+#[test]
+fn a_level_one_sample_wide_at_an_odd_place_halves_its_rows() {
+    fn band(data: &[i32]) -> BandBuf<'_, i32> {
+        BandBuf {
+            x0: 0,
+            y0: 0,
+            width: u32::from(!data.is_empty()),
+            height: data.len() as u32,
+            data,
+        }
+    }
+    let run = |hl: &[i32], hh: &[i32], region| {
+        let mut out = Vec::new();
+        synthesize_level(
+            &band(&[]),
+            &band(hl),
+            &band(&[]),
+            &band(hh),
+            region,
+            &mut out,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        out
+    };
+    assert_eq!(run(&[20, -12], &[6], (1, 0, 2, 3)), [8, 3, -8]);
+    assert_eq!(run(&[6], &[], (1, 0, 2, 1)), [3]);
+    assert_eq!(run(&[], &[12], (1, 1, 2, 2)), [3]);
+}
+
+/// The lifting parameters and K, digit for digit (Table F.4).
+#[test]
+fn the_lifting_parameters_are_table_f4s() {
+    assert_eq!(ALPHA.to_string(), "-1.586134342059924");
+    assert_eq!(BETA.to_string(), "-0.052980118572961");
+    assert_eq!(GAMMA.to_string(), "0.882911075530934");
+    assert_eq!(DELTA.to_string(), "0.443506852043971");
+    assert_eq!(K.to_string(), "1.230174104914001");
+}
+
+/// The 9-7 synthesis filters' impulse responses (Table J.2), from the
+/// centre tap outwards.
+pub(crate) const SYNTHESIS_LOW: [f64; 4] = [
+    1.115_087_052_457,
+    0.591_271_763_114_250,
+    -0.057_543_526_228_500,
+    -0.091_271_763_114_250,
+];
+pub(crate) const SYNTHESIS_HIGH: [f64; 5] = [
+    0.602_949_018_236_360,
+    -0.266_864_118_442_875,
+    -0.078_223_266_528_990,
+    0.016_864_118_442_875,
+    0.026_748_757_410_811,
+];
+
+/// 1D_FILTR9-7I (F.3.8.2, Formula F-7) gives a lone low-pass or high-pass
+/// sample the synthesis filters' impulse responses (Table J.2), on a line
+/// starting at an even place and at an odd one.
+#[test]
+fn the_97_synthesises_its_filters_impulse_responses() {
+    for i0 in 0..2u32 {
+        for (place, taps) in [(8, &SYNTHESIS_LOW[..]), (9, &SYNTHESIS_HIGH[..])] {
+            let at = place - i0 as usize;
+            let want: Vec<f64> = (0..18usize)
+                .map(|j| taps.get(j.abs_diff(at)).copied().unwrap_or(0.0))
+                .collect();
+            let mut double = vec![0.0f64; 18];
+            double[at] = 1.0;
+            f64::synthesize(&mut double, i0, &mut Vec::new());
+            for (j, (g, w)) in double.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - w).abs() < 1e-12,
+                    "i0 {i0}, sample {j}: {g} against {w}"
+                );
+            }
+            let mut single = vec![0.0f32; 18];
+            single[at] = 1.0;
+            f32::synthesize(&mut single, i0, &mut Vec::new());
+            for (j, (g, w)) in single.iter().zip(&want).enumerate() {
+                assert!(
+                    (f64::from(*g) - w).abs() < 1e-6,
+                    "i0 {i0}, sample {j}: {g} against {w}"
+                );
+            }
+        }
+    }
+}
+
+/// The source tile-component samples of the worked example of J.4
+/// (Table J.3), 13 wide and 17 high.
+pub(crate) const J3: [[i32; 13]; 17] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    [1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    [2, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    [3, 3, 3, 4, 5, 5, 6, 7, 8, 9, 10, 11, 12],
+    [4, 4, 4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 12],
+    [5, 5, 5, 5, 6, 7, 7, 8, 9, 10, 11, 12, 13],
+    [6, 6, 6, 6, 7, 7, 8, 9, 10, 10, 11, 12, 13],
+    [7, 7, 7, 7, 8, 8, 9, 9, 10, 11, 12, 13, 13],
+    [8, 8, 8, 8, 8, 9, 10, 10, 11, 12, 12, 13, 14],
+    [9, 9, 9, 9, 9, 10, 10, 11, 12, 12, 13, 14, 15],
+    [10, 10, 10, 10, 10, 11, 11, 12, 12, 13, 14, 14, 15],
+    [11, 11, 11, 11, 11, 12, 12, 13, 13, 14, 14, 15, 16],
+    [12, 12, 12, 12, 12, 13, 13, 13, 14, 15, 15, 16, 16],
+    [13, 13, 13, 13, 13, 13, 14, 14, 15, 15, 16, 17, 17],
+    [14, 14, 14, 14, 14, 14, 15, 15, 16, 16, 17, 17, 18],
+    [15, 15, 15, 15, 15, 15, 16, 16, 17, 17, 18, 18, 19],
+    [16, 16, 16, 16, 16, 16, 17, 17, 17, 18, 18, 19, 20],
+];
+
+/// The subbands of a two-level decomposition of [`J3`], row by row.
+pub(crate) struct Bands {
+    pub(crate) ll2: [[i32; 4]; 5],
+    pub(crate) hl2: [[i32; 3]; 5],
+    pub(crate) lh2: [[i32; 4]; 4],
+    pub(crate) hh2: [[i32; 3]; 4],
+    pub(crate) hl1: [[i32; 6]; 9],
+    pub(crate) lh1: [[i32; 7]; 8],
+    pub(crate) hh1: [[i32; 6]; 8],
+}
+
+impl Bands {
+    /// The 13 by 17 plane with each subband in its corner: a level's
+    /// low-pass band at the top left, HL to its right, LH below it.
+    pub(crate) fn plane(&self) -> Vec<i32> {
+        fn put<const W: usize, const H: usize>(
+            plane: &mut [i32],
+            (x0, y0): (usize, usize),
+            band: &[[i32; W]; H],
+        ) {
+            for (y, row) in band.iter().enumerate() {
+                plane[(y0 + y) * 13 + x0..][..W].copy_from_slice(row);
+            }
+        }
+        let mut plane = vec![0; 13 * 17];
+        put(&mut plane, (0, 0), &self.ll2);
+        put(&mut plane, (4, 0), &self.hl2);
+        put(&mut plane, (0, 5), &self.lh2);
+        put(&mut plane, (4, 5), &self.hh2);
+        put(&mut plane, (7, 0), &self.hl1);
+        put(&mut plane, (0, 9), &self.lh1);
+        put(&mut plane, (7, 9), &self.hh1);
+        plane
+    }
+}
+
+/// The 9-7 decomposition of [`J3`], rounded to the nearest integer
+/// (Tables J.4 to J.10).
+pub(crate) const J4_97: Bands = Bands {
+    ll2: [
+        [1, 4, 8, 11],
+        [4, 5, 8, 11],
+        [8, 9, 11, 13],
+        [12, 12, 14, 16],
+        [15, 15, 17, 18],
+    ],
+    hl2: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+    lh2: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+    hh2: [[-1, 0, 0], [0, -1, 0], [0, 0, 0], [0, 0, 0]],
+    hl1: [
+        [0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0],
+        [0, -1, 0, 0, 0, 0],
+        [0, 0, 0, -1, 0, 0],
+        [0, 0, 1, 1, 0, -1],
+        [0, 0, 0, 0, 0, 0],
+        [0, 0, -1, -1, -1, 0],
+        [0, 0, 0, 0, 0, 0],
+    ],
+    lh1: [
+        [0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, -1, 0, 0, 0],
+        [0, 0, 0, 0, 0, 1, 1],
+        [0, 0, 0, 0, -1, 1, 0],
+        [0, 0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0],
+    ],
+    hh1: [
+        [-1, 0, 0, 0, 0, 0],
+        [0, 0, -1, 0, 0, 0],
+        [0, -1, 1, 0, 0, 0],
+        [0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 0, -1, 0],
+        [0, 0, 0, 0, 0, 0],
+        [0, 0, -1, 0, -1, 1],
+        [0, 0, 0, 0, -1, 0],
+    ],
+};
+
+/// The 5-3 decomposition of [`J3`] (Tables J.11 to J.17).
+pub(crate) const J4_53: Bands = Bands {
+    ll2: [
+        [0, 4, 8, 12],
+        [4, 5, 8, 12],
+        [8, 8, 11, 15],
+        [12, 12, 14, 18],
+        [16, 16, 18, 20],
+    ],
+    hl2: [[0, 0, 0], [0, 1, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]],
+    lh2: [[0, 0, 0, 0], [0, 1, 1, 1], [0, 0, 0, 0], [0, 0, 0, 0]],
+    hh2: [[-1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, 0]],
+    hl1: [
+        [0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0],
+        [0, 1, 0, 1, 0, 0],
+        [0, 0, 0, 0, -1, 1],
+        [0, 0, 0, 0, 1, 1],
+        [0, 0, 1, 1, 0, -1],
+        [0, 0, 1, 0, 1, 1],
+        [0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0],
+    ],
+    lh1: [
+        [0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 1, 1],
+        [0, 0, 1, 0, 0, 1, 1],
+        [0, 0, 0, 0, 1, 0, 2],
+        [0, 0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 0, 1, 1, 0],
+    ],
+    hh1: [
+        [0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 0, 1, 0],
+        [0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 1, 0, 0],
+        [0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 0, -1, 0],
+    ],
+};
+
+/// Two levels of 2D_SR (F.3.2) of subbands at the grid's origin.
+fn reconstruct<T: Coef + From<i32>>(bands: &Bands) -> Vec<T> {
+    fn flat<T: From<i32>, const W: usize, const H: usize>(band: &[[i32; W]; H]) -> Vec<T> {
+        band.iter().flatten().map(|&v| T::from(v)).collect()
+    }
+    fn band<T>(width: u32, data: &[T]) -> BandBuf<'_, T> {
+        BandBuf {
+            x0: 0,
+            y0: 0,
+            width,
+            height: data.len() as u32 / width,
+            data,
+        }
+    }
+    let (ll2, hl2, lh2, hh2) = (
+        flat::<T, 4, 5>(&bands.ll2),
+        flat::<T, 3, 5>(&bands.hl2),
+        flat::<T, 4, 4>(&bands.lh2),
+        flat::<T, 3, 4>(&bands.hh2),
+    );
+    let (hl1, lh1, hh1) = (
+        flat::<T, 6, 9>(&bands.hl1),
+        flat::<T, 7, 8>(&bands.lh1),
+        flat::<T, 6, 8>(&bands.hh1),
+    );
+    let (mut ll1, mut out) = (Vec::new(), Vec::new());
+    let (mut line, mut ext) = (Vec::new(), Vec::new());
+    synthesize_level(
+        &band(4, &ll2),
+        &band(3, &hl2),
+        &band(4, &lh2),
+        &band(3, &hh2),
+        (0, 0, 7, 9),
+        &mut ll1,
+        &mut line,
+        &mut ext,
+    );
+    synthesize_level(
+        &band(7, &ll1),
+        &band(6, &hl1),
+        &band(7, &lh1),
+        &band(6, &hh1),
+        (0, 0, 13, 17),
+        &mut out,
+        &mut line,
+        &mut ext,
+    );
+    out
+}
+
+/// Two levels of 2D_SR take the 5-3 subbands of the worked example
+/// (Tables J.11 to J.17) back to its source samples (Table J.3).
+#[test]
+fn the_53_reconstructs_annex_js_worked_example() {
+    let source: Vec<i32> = J3.iter().flatten().copied().collect();
+    assert_eq!(reconstruct::<i32>(&J4_53), source);
+    let wide: Vec<i64> = source.iter().map(|&v| i64::from(v)).collect();
+    assert_eq!(reconstruct::<i64>(&J4_53), wide);
+}

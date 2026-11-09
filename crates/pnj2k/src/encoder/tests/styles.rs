@@ -153,3 +153,52 @@ fn progression_changes_must_give_every_packet() {
     let (out, ..) = decode_all(&bytes, 0);
     assert_eq!(out, px);
 }
+
+/// The bodies of the main header's marker segments of `code`.
+fn main_segments(bytes: &[u8], code: u16) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    let mut at = 2;
+    while bytes[at..at + 2] != [0xFF, 0x90] {
+        let len = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+        if bytes[at..at + 2] == code.to_be_bytes() {
+            found.push(&bytes[at + 4..at + 2 + len]);
+        }
+        at += 2 + len;
+    }
+    found
+}
+
+/// A component's own coding style is a COC whose Ccoc is 8 bits for
+/// fewer than 257 components and 16 from there: Lcoc 9, then 10 (T.800
+/// Table A.22).
+#[test]
+fn coc_names_its_component_in_16_bits_from_257_components() {
+    let px = [100u8; 16];
+    for (count, index) in [(256u16, &[255u8][..]), (257, &[1, 0])] {
+        let comps = vec![ComponentRef::new(&px[..], 4, 4, 4); usize::from(count)];
+        let last = count - 1;
+        let params = EncodeParams::new()
+            .reversible(true)
+            .colour_transform(Some(false))
+            .levels(2)
+            .component(last, ComponentParams::new().levels(1));
+        let bytes = Encoder::new(params)
+            .encode_components(&Components::new(4, 4, &comps))
+            .unwrap();
+        let cocs = main_segments(&bytes, 0xFF53);
+        assert_eq!(cocs.len(), 1, "{count} components");
+        let coc = cocs[0];
+        assert_eq!(coc.len() + 2, 8 + index.len(), "{count} components");
+        // Ccoc; maximal precincts; one level, 64x64 code-blocks of no
+        // style, the 5/3 wavelet.
+        assert_eq!(coc, [index, &[0, 1, 4, 4, 0, 1]].concat());
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let p = cs.tile_params(0);
+        assert_eq!(p.comps[usize::from(last)].style.levels, 1);
+        assert_eq!(p.comps[usize::from(last) - 1].style.levels, 2);
+        let planes = Decoder::new()
+            .decode_planes(&cs, &bytes, &DecodeRequest::new())
+            .unwrap();
+        assert_eq!(planes.planes()[usize::from(last)].get(3, 3), 100);
+    }
+}

@@ -50,6 +50,44 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|f| f.to_bits()).collect()
 }
 
+/// The two steps of 1D_FILTD5-3R (Formulae F-9 and F-10) at every level,
+/// on the line 11, 4, 3, 3, -10 at an even place, repeated.
+#[test]
+fn the_53_steps_are_formulae_f9_and_f10() {
+    let rep = |v: [i16; 3]| -> Vec<i16> { v.iter().cycle().take(36).copied().collect() };
+    for level in levels() {
+        let mut odd = rep([4, 3, 4]);
+        predict_i16(level, &mut odd, &rep([11, 3, 11]), &rep([3, -10, 3]));
+        assert_eq!(odd, rep([-3, 7, -3]), "{level:?}");
+        let mut even = rep([11, 3, -10]);
+        update_i16(level, &mut even, &rep([-3, -3, 7]), &rep([-3, 7, 7]));
+        assert_eq!(even, rep([10, 4, -6]), "{level:?}");
+    }
+}
+
+/// The level shift and the forward irreversible transform (Formulae G-9
+/// to G-11) at every level, of (72, -28, -100) after the shift: -6.308,
+/// -52.87472 and 55.85432.
+#[test]
+fn the_colour_transform_is_formulae_g9_to_g11() {
+    let px: Vec<u8> = [200u8, 100, 28]
+        .iter()
+        .cycle()
+        .take(3 * 37)
+        .copied()
+        .collect();
+    for level in levels() {
+        let (mut y, mut cb, mut cr) = (vec![0.0f32; 37], vec![0.0f32; 37], vec![0.0f32; 37]);
+        ict_from_u8(level, &mut y, &mut cb, &mut cr, &px, 3);
+        for (row, want) in [y, cb, cr].iter().zip([-6.308, -52.874_72, 55.854_32]) {
+            assert!(
+                row.iter().all(|v| (f64::from(*v) - want).abs() < 2e-3),
+                "{level:?}: {row:?}"
+            );
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn lifting_matches_its_scalar_form(

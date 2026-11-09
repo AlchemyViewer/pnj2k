@@ -1,4 +1,7 @@
+use super::mq::encoder::MqEncoder;
+use super::mq::spec;
 use super::*;
+use std::ops::RangeInclusive;
 
 #[test]
 fn zero_coding_follows_table_d1() {
@@ -27,6 +30,357 @@ fn sign_contexts_follow_table_d3() {
     assert_eq!(Decoder::sign_context(SIG_S | NEG_S), (10, 1));
     assert_eq!(Decoder::sign_context(SIG_E | SIG_W | NEG_W), (9, 0));
     assert_eq!(Decoder::sign_context(SIG_E | NEG_E | SIG_N), (11, 1));
+}
+
+/// Any count of significant neighbours: Table D.1's "x".
+const X: RangeInclusive<u32> = 0..=4;
+
+/// A row of Table D.1: the counts of significant horizontal, vertical and
+/// diagonal neighbours it takes, and its context label.
+type Row = (
+    RangeInclusive<u32>,
+    RangeInclusive<u32>,
+    RangeInclusive<u32>,
+    u8,
+);
+
+/// Table D.1 for LL and LH subbands.
+const D1_LL_LH: [Row; 9] = [
+    (2..=2, X, X, 8),
+    (1..=1, 1..=4, X, 7),
+    (1..=1, 0..=0, 1..=4, 6),
+    (1..=1, 0..=0, 0..=0, 5),
+    (0..=0, 2..=2, X, 4),
+    (0..=0, 1..=1, X, 3),
+    (0..=0, 0..=0, 2..=4, 2),
+    (0..=0, 0..=0, 1..=1, 1),
+    (0..=0, 0..=0, 0..=0, 0),
+];
+
+/// Table D.1 for the HL subband.
+const D1_HL: [Row; 9] = [
+    (X, 2..=2, X, 8),
+    (1..=4, 1..=1, X, 7),
+    (0..=0, 1..=1, 1..=4, 6),
+    (0..=0, 1..=1, 0..=0, 5),
+    (2..=2, 0..=0, X, 4),
+    (1..=1, 0..=0, X, 3),
+    (0..=0, 0..=0, 2..=4, 2),
+    (0..=0, 0..=0, 1..=1, 1),
+    (0..=0, 0..=0, 0..=0, 0),
+];
+
+/// Table D.1 for the HH subband: the count of significant horizontal and
+/// vertical neighbours, that of diagonal ones, and the context label.
+const D1_HH: [(RangeInclusive<u32>, RangeInclusive<u32>, u8); 9] = [
+    (X, 3..=4, 8),
+    (1..=4, 2..=2, 7),
+    (0..=0, 2..=2, 6),
+    (2..=4, 1..=1, 5),
+    (1..=1, 1..=1, 4),
+    (0..=0, 1..=1, 3),
+    (2..=4, 0..=0, 2),
+    (1..=1, 0..=0, 1),
+    (0..=0, 0..=0, 0),
+];
+
+/// Every neighbourhood in every subband takes the label of the first row
+/// of Table D.1 it fits, in both decoders' tables: the specialised one's
+/// is indexed by a window of NW, N, NE, W, the sample, E, SW, S and SE
+/// from bit 0.
+#[test]
+fn zero_coding_follows_every_row_of_table_d1() {
+    for n in 0..256u32 {
+        let [nw, north, ne, w, e, sw, s, se] = std::array::from_fn(|b| n >> b & 1);
+        let (h, v, d) = (w + e, north + s, nw + ne + sw + se);
+        let three = |rows: &[Row]| {
+            let fits = |r: &&Row| r.0.contains(&h) && r.1.contains(&v) && r.2.contains(&d);
+            rows.iter().find(fits).unwrap().3
+        };
+        let hh = D1_HH
+            .iter()
+            .find(|r| r.0.contains(&(h + v)) && r.1.contains(&d))
+            .unwrap()
+            .2;
+        let flags: u32 = [
+            (north, SIG_N),
+            (s, SIG_S),
+            (w, SIG_W),
+            (e, SIG_E),
+            (nw, SIG_NW),
+            (ne, SIG_NE),
+            (sw, SIG_SW),
+            (se, SIG_SE),
+        ]
+        .iter()
+        .map(|&(significant, flag)| significant * flag)
+        .sum();
+        for (orient, want) in [three(&D1_LL_LH), three(&D1_HL), hh]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                ZERO_CODING[orient][flags as usize], want,
+                "{orient}: {h} {v} {d}"
+            );
+            for own in 0..2 {
+                let window = nw
+                    | north << 1
+                    | ne << 2
+                    | w << 3
+                    | own << 4
+                    | e << 5
+                    | sw << 6
+                    | s << 7
+                    | se << 8;
+                assert_eq!(
+                    fast::ZC[orient][window as usize],
+                    want,
+                    "{orient}: {h} {v} {d}"
+                );
+            }
+        }
+    }
+}
+
+/// Table D.2: two neighbours, each 0 where insignificant, 1 where
+/// significant and positive and -1 where significant and negative, and
+/// their contribution.
+const D2: [(i32, i32, i32); 9] = [
+    (1, 1, 1),
+    (-1, 1, 0),
+    (0, 1, 1),
+    (1, -1, 0),
+    (-1, -1, -1),
+    (0, -1, -1),
+    (1, 0, 1),
+    (-1, 0, -1),
+    (0, 0, 0),
+];
+
+/// Table D.3: the horizontal and vertical contributions, the context label
+/// and the XORbit.
+const D3: [(i32, i32, usize, u32); 9] = [
+    (1, 1, 13, 0),
+    (1, 0, 12, 0),
+    (1, -1, 11, 0),
+    (0, 1, 10, 0),
+    (0, 0, 9, 0),
+    (0, -1, 10, 1),
+    (-1, 1, 11, 1),
+    (-1, 0, 12, 1),
+    (-1, -1, 13, 1),
+];
+
+/// Every state of the four neighbours gives the label and XORbit of
+/// Tables D.2 and D.3, in both decoders: the specialised one's table takes
+/// the significance and sign of N, S, W and E, two bits each from bit 0,
+/// and holds the label's offset from 9 with the XORbit in bit 3.
+#[test]
+fn sign_contexts_follow_every_row_of_tables_d2_and_d3() {
+    let contribution = |a, b| D2.iter().find(|r| (r.0, r.1) == (a, b)).unwrap().2;
+    let flag = |state, sig, neg| match state {
+        0 => 0,
+        1 => sig,
+        _ => sig | neg,
+    };
+    let states = [0, 1, -1];
+    for (n, s) in states.into_iter().flat_map(|n| states.map(|s| (n, s))) {
+        for (w, e) in states.into_iter().flat_map(|w| states.map(|e| (w, e))) {
+            let (h, v) = (contribution(w, e), contribution(n, s));
+            let &(_, _, label, xor) = D3.iter().find(|r| (r.0, r.1) == (h, v)).unwrap();
+            let flags = flag(n, SIG_N, NEG_N)
+                | flag(s, SIG_S, NEG_S)
+                | flag(w, SIG_W, NEG_W)
+                | flag(e, SIG_E, NEG_E);
+            assert_eq!(
+                Decoder::sign_context(flags),
+                (label, xor),
+                "{n} {s} {w} {e}"
+            );
+            let index =
+                flag(n, 1, 2) | flag(s, 1, 2) << 2 | flag(w, 1, 2) << 4 | flag(e, 1, 2) << 6;
+            assert_eq!(
+                u32::from(fast::SC[index as usize]),
+                (label - 9) as u32 | xor << 3,
+                "{n} {s} {w} {e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn initial_states_follow_table_d7() {
+    assert_eq!(INITIAL, spec::initial());
+    assert_eq!(fast::INITIAL, spec::initial().map(|c| c.state << 1 | c.mps));
+}
+
+/// The last block's coefficients, row after row, where every pass of every
+/// plane was decoded.
+fn values(d: &Decoder, width: usize, height: usize) -> Vec<i32> {
+    let mut out = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let (m, neg) = d.coefficient(x, y);
+            let v = (m >> 1) as i32;
+            out.push(if neg { -v } else { v });
+        }
+    }
+    out
+}
+
+fn one_codeword(bytes: &[u8], passes: u16) -> [Contribution; 1] {
+    [Contribution {
+        len: bytes.len() as u32,
+        passes,
+        new_segment: true,
+        ..Contribution::default()
+    }]
+}
+
+/// The two code-blocks of J.10, through both decoders.
+#[test]
+fn the_worked_example_decodes_to_its_coefficients() {
+    for block in &spec::EXAMPLE {
+        let contributions = one_codeword(block.bytes, block.passes);
+        let height = block.coefficients.len();
+        let blk = Block {
+            width: 1,
+            height: height as u32,
+            orient: block.orient,
+            style: 0,
+            planes: block.planes,
+            contributions: &contributions,
+        };
+        let mut d = Decoder::default();
+        assert_eq!(d.decode(block.bytes, &blk), Faults::default());
+        assert!(d.fast_used());
+        assert_eq!(values(&d, 1, height), block.coefficients);
+        assert_eq!(d.decode_generic(block.bytes, &blk), Faults::default());
+        assert!(!d.fast_used());
+        assert_eq!(values(&d, 1, height), block.coefficients);
+    }
+}
+
+/// Codes `decisions`, each a context label and a bit, into one codeword
+/// from Table D.7's states.
+fn coded(decisions: &[(usize, u32)]) -> Vec<u8> {
+    let mut enc = MqEncoder::new();
+    let mut cx = spec::initial();
+    for &(label, bit) in decisions {
+        enc.encode(&mut cx[label], bit);
+    }
+    enc.finish()
+}
+
+/// The bits `bytes` decode to in the contexts `labels`.
+fn decoded(bytes: &[u8], labels: impl Iterator<Item = usize>) -> Vec<u32> {
+    let mut data = bytes.to_vec();
+    data.extend_from_slice(&[0xFF, 0xFF]);
+    let mut mq = Mq::new(&data);
+    let mut cx = spec::initial();
+    labels.map(|label| mq.decode(&mut cx[label])).collect()
+}
+
+/// A column of five in an LL subband with vertically causal contexts (D.7).
+/// Row 4, alone in the second stripe, is found at the first plane. At the
+/// next, row 3 does not see it: no sample has a significant neighbour for
+/// significance propagation, row 4 is refined with none (14), and cleanup
+/// finds row 3 by a run (17, 18, 18), its sign with no contribution (9).
+/// At the last, row 2 is found beside row 3 (3), its sign under row 3's
+/// (10, XORbit 1); rows 3 and 4 are refined (15, 16); cleanup takes row 0
+/// (0) and finds row 1 beside row 2 (3, and 10 for its sign).
+#[test]
+fn vertically_causal_contexts_leave_out_the_next_stripe() {
+    let decisions = [
+        (17, 0),
+        (0, 1),
+        (9, 0),
+        (14, 1),
+        (17, 1),
+        (18, 1),
+        (18, 1),
+        (9, 1),
+        (3, 1),
+        (10, 1),
+        (15, 0),
+        (16, 1),
+        (0, 0),
+        (3, 1),
+        (10, 0),
+    ];
+    let bytes = coded(&decisions);
+    let contributions = one_codeword(&bytes, 7);
+    let block = |style| Block {
+        width: 1,
+        height: 5,
+        orient: Orient::Ll,
+        style,
+        planes: 3,
+        contributions: &contributions,
+    };
+    let mut d = Decoder::default();
+    d.decode(&bytes, &block(block_style::VCAUSAL));
+    assert_eq!(values(&d, 1, 5), [0, 1, 1, -2, 7]);
+    // Without the style, row 3 sees row 4 and the bytes mean something else.
+    d.decode(&bytes, &block(0));
+    assert_ne!(values(&d, 1, 5), [0, 1, 1, -2, 7]);
+}
+
+/// Table D.4 on a block of two by two in an LL subband, through both
+/// decoders. The first sample is found at the first plane and refined
+/// alone (14), then again (16) at the plane where the sample diagonal to it
+/// is found; that one's first refinement, with only its diagonal neighbour
+/// significant, takes 15, and every later one 16.
+#[test]
+fn refinement_contexts_follow_table_d4() {
+    let decisions = [
+        (0, 1),
+        (9, 0),
+        (3, 0),
+        (5, 0),
+        (1, 0),
+        (3, 0),
+        (5, 0),
+        (1, 0),
+        (14, 1),
+        (3, 0),
+        (5, 0),
+        (1, 1),
+        (9, 1),
+        (16, 0),
+        (7, 0),
+        (7, 0),
+        (16, 1),
+        (15, 1),
+        (7, 0),
+        (7, 0),
+        (16, 0),
+        (16, 1),
+    ];
+    let bytes = coded(&decisions);
+    let contributions = one_codeword(&bytes, 13);
+    let blk = Block {
+        width: 2,
+        height: 2,
+        orient: Orient::Ll,
+        style: 0,
+        planes: 5,
+        contributions: &contributions,
+    };
+    let mut d = Decoder::default();
+    d.decode(&bytes, &blk);
+    assert!(d.fast_used());
+    assert_eq!(values(&d, 2, 2), [26, 0, 0, -7]);
+    d.decode_generic(&bytes, &blk);
+    assert_eq!(values(&d, 2, 2), [26, 0, 0, -7]);
+    // Another label at any of the first three refinements reads other bits.
+    let bits = decisions.map(|(_, bit)| bit);
+    for (at, label) in [(8, 15), (13, 15), (17, 14), (17, 16)] {
+        let mut labels = decisions.map(|(label, _)| label);
+        labels[at] = label;
+        assert_ne!(decoded(&bytes, labels.into_iter()), bits, "{label} at {at}");
+    }
 }
 
 #[test]

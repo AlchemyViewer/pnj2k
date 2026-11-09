@@ -161,4 +161,24 @@ mod tests {
         assert_eq!(Bits::new(&[0xFF, 0x00]).passes(), Ok(36));
         assert_eq!(Bits::new(&[0xFF]).passes(), Err(Bad::Short));
     }
+
+    /// Where the codewords of T.800 Table B.4 change length: 4 is 1101,
+    /// 36 the last of nine bits, and 37 and 38 the first of sixteen. The
+    /// longer ones follow a zero bit, so that none meets a stuffed bit.
+    #[test]
+    fn pass_count_codewords_change_length_as_table_b4() {
+        assert_eq!(Bits::new(&[0b1101_0000]).passes(), Ok(4));
+        let cases: [(&[u8], u32); 5] = [
+            (&[0b0111_1000, 0b0000_0000], 6),
+            (&[0b0111_1111, 0b0100_0000], 35),
+            (&[0b0111_1111, 0b1000_0000], 36),
+            (&[0b0111_1111, 0b1100_0000, 0b0000_0000], 37),
+            (&[0b0111_1111, 0b1100_0000, 0b1000_0000], 38),
+        ];
+        for (bytes, n) in cases {
+            let mut b = Bits::new(bytes);
+            assert_eq!(b.bit(), Ok(0));
+            assert_eq!(b.passes(), Ok(n), "{bytes:?}");
+        }
+    }
 }

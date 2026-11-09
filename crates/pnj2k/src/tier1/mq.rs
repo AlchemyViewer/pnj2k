@@ -340,6 +340,163 @@ pub(crate) mod encoder {
 }
 
 #[cfg(test)]
+pub(crate) mod spec {
+    //! Values transcribed from T.800 for known-answer tests: Table C.2,
+    //! Table D.7 and the worked decoding example of J.10.
+
+    use super::Context;
+    use crate::tile::Orient;
+
+    /// Table C.2: Qe, NMPS, NLPS and SWITCH for each index.
+    pub(crate) const TABLE_C2: [(u32, u8, u8, u8); 47] = [
+        (0x5601, 1, 1, 1),
+        (0x3401, 2, 6, 0),
+        (0x1801, 3, 9, 0),
+        (0x0AC1, 4, 12, 0),
+        (0x0521, 5, 29, 0),
+        (0x0221, 38, 33, 0),
+        (0x5601, 7, 6, 1),
+        (0x5401, 8, 14, 0),
+        (0x4801, 9, 14, 0),
+        (0x3801, 10, 14, 0),
+        (0x3001, 11, 17, 0),
+        (0x2401, 12, 18, 0),
+        (0x1C01, 13, 20, 0),
+        (0x1601, 29, 21, 0),
+        (0x5601, 15, 14, 1),
+        (0x5401, 16, 14, 0),
+        (0x5101, 17, 15, 0),
+        (0x4801, 18, 16, 0),
+        (0x3801, 19, 17, 0),
+        (0x3401, 20, 18, 0),
+        (0x3001, 21, 19, 0),
+        (0x2801, 22, 19, 0),
+        (0x2401, 23, 20, 0),
+        (0x2201, 24, 21, 0),
+        (0x1C01, 25, 22, 0),
+        (0x1801, 26, 23, 0),
+        (0x1601, 27, 24, 0),
+        (0x1401, 28, 25, 0),
+        (0x1201, 29, 26, 0),
+        (0x1101, 30, 27, 0),
+        (0x0AC1, 31, 28, 0),
+        (0x09C1, 32, 29, 0),
+        (0x08A1, 33, 30, 0),
+        (0x0521, 34, 31, 0),
+        (0x0441, 35, 32, 0),
+        (0x02A1, 36, 33, 0),
+        (0x0221, 37, 34, 0),
+        (0x0141, 38, 35, 0),
+        (0x0111, 39, 36, 0),
+        (0x0085, 40, 37, 0),
+        (0x0049, 41, 38, 0),
+        (0x0025, 42, 39, 0),
+        (0x0015, 43, 40, 0),
+        (0x0009, 44, 41, 0),
+        (0x0005, 45, 42, 0),
+        (0x0001, 45, 43, 0),
+        (0x5601, 46, 46, 0),
+    ];
+
+    /// Table D.7: each context label's initial index, the most probable
+    /// symbol 0.
+    pub(crate) fn initial() -> [Context; 19] {
+        std::array::from_fn(|label| {
+            Context::new(match label {
+                18 => 46,
+                17 => 3,
+                0 => 4,
+                _ => 0,
+            })
+        })
+    }
+
+    /// A code-block of J.10, one sample wide.
+    pub(crate) struct CodeBlock {
+        pub(crate) orient: Orient,
+        /// Bit-planes coded: the subband's, less the zero bit-planes of
+        /// Tables J.20 and J.21.
+        pub(crate) planes: u32,
+        pub(crate) passes: u16,
+        pub(crate) bytes: &'static [u8],
+        /// Tables J.22 and J.23: each context label and the bit decoded.
+        pub(crate) decisions: &'static [(usize, u32)],
+        pub(crate) coefficients: &'static [i32],
+    }
+
+    pub(crate) const EXAMPLE: [CodeBlock; 2] = [
+        CodeBlock {
+            orient: Orient::Ll,
+            planes: 9 - 3,
+            passes: 16,
+            bytes: &[0x01, 0x8F, 0x0D, 0xC8, 0x75, 0x5D],
+            decisions: &[
+                (17, 1),
+                (18, 1),
+                (18, 1),
+                (9, 1),
+                (3, 0),
+                (3, 1),
+                (10, 0),
+                (3, 1),
+                (10, 0),
+                (15, 0),
+                (0, 1),
+                (9, 1),
+                (4, 1),
+                (10, 0),
+                (15, 1),
+                (15, 0),
+                (15, 1),
+                (16, 0),
+                (15, 0),
+                (16, 0),
+                (16, 1),
+                (16, 1),
+                (16, 0),
+                (16, 0),
+                (16, 1),
+                (16, 1),
+                (16, 1),
+                (16, 0),
+                (16, 1),
+                (16, 0),
+                (16, 0),
+                (16, 0),
+                (16, 0),
+                (16, 1),
+            ],
+            coefficients: &[-26, -22, -30, -32, -19],
+        },
+        CodeBlock {
+            orient: Orient::Lh,
+            planes: 10 - 7,
+            passes: 7,
+            bytes: &[0x0F, 0xB1, 0x76],
+            decisions: &[
+                (17, 1),
+                (18, 0),
+                (18, 1),
+                (9, 0),
+                (3, 0),
+                (0, 0),
+                (3, 0),
+                (3, 0),
+                (14, 0),
+                (0, 0),
+                (3, 1),
+                (10, 0),
+                (3, 1),
+                (10, 0),
+                (3, 0),
+                (16, 1),
+            ],
+            coefficients: &[1, 5, 1, 0],
+        },
+    ];
+}
+
+#[cfg(test)]
 mod tests {
     use super::encoder::MqEncoder;
     use super::*;
@@ -384,15 +541,94 @@ mod tests {
         }
     }
 
+    /// D.6: the first bit after 0xFF is dropped, whatever it is; a byte
+    /// above 0x8F after 0xFF is a marker, never read.
     #[test]
     fn raw_bits_skip_the_stuffed_bit_and_stop_at_markers() {
-        let data = with_sentinel(vec![0xFF, 0x7F, 0xFF, 0x90]);
+        let data = with_sentinel(vec![0xFF, 0x7F, 0xFF, 0x0F, 0xA5, 0xFF, 0x8F, 0xFF, 0x90]);
         let mut raw = Raw::new(&data);
-        let bits: Vec<u32> = (0..8 + 7 + 8 + 8).map(|_| raw.bit()).collect();
-        assert!(bits[..8].iter().all(|&b| b == 1));
-        assert!(bits[8..15].iter().all(|&b| b == 1));
-        // 0xFF then a marker: ones from then on, the marker never read.
-        assert!(bits[15..].iter().all(|&b| b == 1));
-        assert_eq!(raw.pos, 3);
+        let want = concat!(
+            "11111111", "1111111", "11111111", "0001111", "10100101", "11111111", "0001111",
+            "11111111",
+        );
+        for (i, bit) in want.bytes().enumerate() {
+            assert_eq!(raw.bit(), u32::from(bit - b'0'), "bit {i}");
+        }
+        assert_eq!(raw.pos, 8);
+        assert!((0..40).all(|_| raw.bit() == 1));
+        assert_eq!(raw.pos, 8);
+    }
+
+    #[test]
+    fn states_follow_table_c2() {
+        for (i, &(qe, nmps, nlps, switch)) in spec::TABLE_C2.iter().enumerate() {
+            assert_eq!(STATES[i], (qe, nmps, nlps, switch == 1), "index {i}");
+        }
+    }
+
+    /// INITDEC and BYTEIN (C.3.4, C.3.5): a byte enters above the low eight
+    /// bits; one after 0xFF enters a bit higher and holds 7 bits where it is
+    /// at most 0x8F, and is a marker otherwise, left unread with 0xFF00
+    /// added in its place.
+    #[test]
+    fn the_byte_after_ff_holds_seven_bits_or_is_a_marker() {
+        let registers = |bytes: &[u8]| {
+            let data = with_sentinel(bytes.to_vec());
+            let mq = Mq::new(&data);
+            (mq.c, mq.ct, mq.pos)
+        };
+        assert_eq!(registers(&[0x12, 0x34]), (0x091A_0000, 1, 1));
+        assert_eq!(registers(&[0xFF, 0x8F]), (0x800F_0000, 0, 1));
+        assert_eq!(registers(&[0xFF, 0x90]), (0x7FFF_8000, 1, 0));
+    }
+
+    /// DECODE and RENORMD at a marker (Figures C.15, C.16 and C.18), from
+    /// index 0: the upper sub-interval, the smaller, gives the less
+    /// probable symbol, and the two shifts that follow take 0xFF00 in.
+    #[test]
+    fn a_decision_at_a_marker_shifts_in_one_bits() {
+        let data = with_sentinel(vec![0xFF, 0x90]);
+        let mut mq = Mq::new(&data);
+        let mut cx = Context::new(0);
+        assert_eq!(mq.decode(&mut cx), 1);
+        assert_eq!(cx, Context { state: 1, mps: 1 });
+        assert_eq!((mq.a, mq.c, mq.ct, mq.pos), (0xA7FC, 0xA7FB_FE00, 7, 0));
+    }
+
+    /// Tables J.22 and J.23.
+    #[test]
+    fn the_worked_example_decodes_to_its_decisions() {
+        for block in &spec::EXAMPLE {
+            let data = with_sentinel(block.bytes.to_vec());
+            let mut mq = Mq::new(&data);
+            let mut cx = spec::initial();
+            for (i, &(label, bit)) in block.decisions.iter().enumerate() {
+                assert_eq!(mq.decode(&mut cx[label]), bit, "decision {i}");
+            }
+        }
+    }
+
+    /// The decisions of Tables J.22 and J.23, coded and flushed (C.2.9),
+    /// give the example's bytes up to the last, which the flush settles,
+    /// and decode to the decisions.
+    #[test]
+    fn the_worked_example_codes_to_bytes_that_decode() {
+        for block in &spec::EXAMPLE {
+            let mut enc = MqEncoder::new();
+            let mut cx = spec::initial();
+            for &(label, bit) in block.decisions {
+                enc.encode(&mut cx[label], bit);
+            }
+            let bytes = enc.finish();
+            let settled = block.bytes.len() - 1;
+            assert_eq!(bytes.len(), block.bytes.len());
+            assert_eq!(bytes[..settled], block.bytes[..settled]);
+            let data = with_sentinel(bytes);
+            let mut mq = Mq::new(&data);
+            let mut cx = spec::initial();
+            for (i, &(label, bit)) in block.decisions.iter().enumerate() {
+                assert_eq!(mq.decode(&mut cx[label]), bit, "decision {i}");
+            }
+        }
     }
 }

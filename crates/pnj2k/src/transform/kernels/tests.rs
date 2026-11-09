@@ -33,6 +33,70 @@ fn the_f32_lifting_parameters_are_table_f4s() {
     assert_eq!(BETA.to_bits(), (B as f32).to_bits() + 1);
 }
 
+/// The single-precision lifting parameters are Table F.4's values, typed
+/// out, at `f32`'s precision.
+#[test]
+fn the_f32_lifting_parameters_round_table_f4s_digits() {
+    let close = |single: f32, table: f64| (f64::from(single) - table).abs() < 1e-7;
+    assert!(close(ALPHA, -1.586_134_342_059_924));
+    assert!(close(BETA, -0.052_980_118_572_961));
+    assert!(close(GAMMA, 0.882_911_075_530_934));
+    assert!(close(DELTA, 0.443_506_852_043_971));
+}
+
+/// The two steps of 1D_FILTR5-3R (Formulae F-5 and F-6) on the interleaved
+/// line 10, -3, 4, 7, -6 at an even place, its ends reflected (Formula
+/// F-4): 11, 4, 3, 3, -10.
+#[test]
+fn the_reversible_steps_are_formulae_f5_and_f6() {
+    macro_rules! check {
+        ($update:ident, $predict:ident) => {
+            let mut even = [10, 4, -6];
+            $update(&mut even, &[-3, -3, 7], &[-3, 7, 7]);
+            assert_eq!(even, [11, 3, -10]);
+            let mut odd = [-3, 7];
+            $predict(&mut odd, &even[..2], &even[1..]);
+            assert_eq!(odd, [4, 3]);
+        };
+    }
+    check!(rev_update_i16, rev_predict_i16);
+    check!(rev_update_i32, rev_predict_i32);
+}
+
+/// The inverse reversible transform (Formulae G-6 to G-8), where the
+/// quotient's floor is not its truncation.
+#[test]
+fn the_reversible_colour_transform_is_formulae_g6_to_g8() {
+    macro_rules! check {
+        ($rct:ident) => {
+            let (mut y0, mut y1, mut y2) = ([8, -21], [43, -72], [-130, 101]);
+            $rct(&mut y0, &mut y1, &mut y2);
+            assert_eq!((y0, y1, y2), ([-100, 73], [30, -28], [73, -100]));
+        };
+    }
+    check!(rct_i16);
+    check!(rct_i32);
+    check!(rct_i64);
+}
+
+/// The inverse irreversible transform (Formulae G-12 to G-14) of
+/// (100, -20, 30): 142.06, 85.4584 and 64.56; the fixed-point form on the
+/// same samples with five fraction bits.
+#[test]
+fn the_colour_transform_is_formulae_g12_to_g14() {
+    let (mut r, mut g, mut b) = ([100.0f32], [-20.0f32], [30.0f32]);
+    ict_f32(&mut r, &mut g, &mut b);
+    assert!((r[0] - 142.06).abs() < 1e-3, "{}", r[0]);
+    assert!((g[0] - 85.4584).abs() < 1e-3, "{}", g[0]);
+    assert!((b[0] - 64.56).abs() < 1e-3, "{}", b[0]);
+    let (mut r, mut g, mut b) = ([100i16 << 5], [-20i16 << 5], [30i16 << 5]);
+    ict_i16(&mut r, &mut g, &mut b);
+    let close = |fixed: i16, want: f64| (f64::from(fixed) / 32.0 - want).abs() < 0.05;
+    assert!(close(r[0], 142.06), "{}", r[0]);
+    assert!(close(g[0], 85.4584), "{}", g[0]);
+    assert!(close(b[0], 64.56), "{}", b[0]);
+}
+
 fn sums(n: usize) -> impl Strategy<Value = (Vec<i16>, Vec<i16>, Vec<i16>)> {
     // Lines within a component's range of 8-bit samples and the transform's
     // gain, so that nothing wraps.
