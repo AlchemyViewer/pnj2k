@@ -252,8 +252,9 @@ cannot hold the image's channels, is a usage error.
 8 or 16 bits per sample, telling them apart by their first bytes. PNG
 palettes are looked up and transparency chunks become alpha; Netpbm
 samples whose maximum is below 255 are scaled to 255, and those whose
-maximum is past it are coded as they are, at as many bits as the maximum
-takes. A PAM file may have 1 to 16 channels. With `--component` it reads
+maximum is past it are coded at as many bits as the maximum takes, scaled
+so that the maximum stays white: a maximum of 4095 or 65535 leaves them
+as they are, and one of 1000 scales them to 1023. A PAM file may have 1 to 16 channels. With `--component` it reads
 PGX files, one component each, of 1 to 32 bits, signed or not. `encode`
 writes codestreams and JP2 files, and refuses an output named `.jpx`,
 `.jpf` or `.jph`.

@@ -35,9 +35,10 @@ pub(crate) fn encode(raster: &Raster<'_>, pam: bool) -> Vec<u8> {
     out
 }
 
-/// Decodes the first image of a binary PGM, PPM or PAM file, of 8-bit
-/// samples: a maximum below 255 is scaled up to it, and one above is
-/// refused, the encoder taking 8-bit samples only.
+/// Decodes the first image of a binary PGM, PPM or PAM file. The maximum
+/// is white (Netpbm), so samples are scaled to the full range of the bits
+/// they are kept in: a maximum below 255 up to 8 bits, and one above to
+/// as many bits as it takes, 9 to 16, where it is not already all ones.
 pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
     let (header, format) = match data.get(..2) {
         Some(b"P5") => (pnm_header(data, 1)?, "PGM"),
@@ -75,15 +76,21 @@ pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
         .and_then(|r| r.get(..len))
         .ok_or("the data ends before the pixels the header gives")?;
     let samples = if max > 255 {
-        // As many bits as the maximum takes, each sample as it is.
+        // As many bits as the maximum takes, each sample scaled to their
+        // range, which leaves it as it is where the maximum fills them.
+        let bits = 32 - max.leading_zeros();
+        let full = (1u32 << bits) - 1;
         InputSamples::U16 {
             samples: raster
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|&b| u16::from_be_bytes(b).min(max as u16))
+                .map(|&b| {
+                    let v = u32::from(u16::from_be_bytes(b)).min(max);
+                    ((v * full + max / 2) / max) as u16
+                })
                 .collect(),
-            bits: (32 - max.leading_zeros()) as u8,
+            bits: bits as u8,
         }
     } else if max == 255 {
         InputSamples::U8(raster.to_vec())
@@ -259,6 +266,25 @@ mod tests {
             InputSamples::U16 {
                 samples: vec![4095, 4095],
                 bits: 12
+            }
+        );
+    }
+
+    /// The maximum is white, also where it is not a power of two less one.
+    #[test]
+    fn maxima_past_255_are_scaled_to_their_bits() {
+        let mut data = b"P5
+3 1
+256
+"
+        .to_vec();
+        data.extend_from_slice(&[0, 0, 0, 128, 1, 0]);
+        let image = decode(&data).unwrap();
+        assert_eq!(
+            image.samples,
+            InputSamples::U16 {
+                samples: vec![0, 256, 511],
+                bits: 9
             }
         );
     }
