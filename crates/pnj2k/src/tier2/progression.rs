@@ -122,9 +122,14 @@ impl Walk {
     }
 
     /// The bytes a walk over a tile of `resolutions` resolutions keeps:
-    /// for each, a layer count and a place in either list.
+    /// for each, a layer count, a place in either list, and the cursor and
+    /// heap entry a position-driven volume gives it.
     pub(crate) fn bytes_for(resolutions: u64) -> u64 {
-        let each = size_of::<u16>() + size_of::<(u16, u8, u32)>() + size_of::<(u8, u16, u32)>();
+        let each = size_of::<u16>()
+            + size_of::<(u16, u8, u32)>()
+            + size_of::<(u8, u16, u32)>()
+            + size_of::<Cursor>()
+            + size_of::<Reverse<(u64, u64, u32, u32)>>();
         resolutions.saturating_mul(each as u64)
     }
 
@@ -338,6 +343,9 @@ impl<'s> Order<'s> {
         } = &mut *self.walk;
         cursors.clear();
         heap.clear();
+        // Exactly, as `bytes_for` counts them.
+        cursors.reserve_exact(pairs.len());
+        heap.reserve_exact(pairs.len());
         let (tx0, ty0) = (u64::from(self.tile.x0), u64::from(self.tile.y0));
         // Keep only the next precinct of each component-resolution in the
         // heap. Advancing its cursor preserves raster order without scanning
@@ -493,6 +501,13 @@ mod tests {
             assert_eq!(packets, 512);
             let steps = STEPS.with(std::cell::Cell::get);
             assert!(steps <= 2 * 512, "{steps} steps");
+            // The limit counts what the walk holds, cursors and heap too.
+            let budget = Walk::bytes_for(tile.resolutions.len() as u64);
+            assert!(
+                walk.held_bytes() <= budget,
+                "{} > {budget}",
+                walk.held_bytes()
+            );
         }
     }
 
