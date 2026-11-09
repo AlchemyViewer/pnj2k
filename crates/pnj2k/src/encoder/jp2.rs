@@ -78,7 +78,10 @@ impl Jp2 {
     /// Undefined channels take unclaimed colours in order. Once all colours
     /// are assigned, remaining channels get the unspecified type and no
     /// association. Supplying only the alpha definition is therefore enough
-    /// to define every channel and colour as T.800 I.5.3.6 requires.
+    /// to define every channel and colour as T.800 I.5.3.6 requires. With
+    /// no definition given, an image of more channels than its colour
+    /// space has colours is still written with the box, as I.5.3.6
+    /// requires: its channels past the colours are of unspecified type.
     ///
     /// If the definitions only restate the implicit colour order and there
     /// are no other channels, the channel definition box is omitted, as
@@ -339,9 +342,10 @@ impl Jp2 {
 }
 
 /// Completes the channel definitions `defs` of an image of `channels`
-/// channels in a colour space of `colours` colours, where any are given:
-/// T.800 I.5.3.6 has a channel definition box list every channel, and one
-/// for each colour. A channel left out takes the first colour no channel
+/// channels in a colour space of `colours` colours, where any are given
+/// or the image has channels past its colours: T.800 I.5.3.6 has a
+/// channel definition box list every channel, and one for each colour,
+/// and has an image of auxiliary channels hold the box. A channel left out takes the first colour no channel
 /// has, and past them has no type nor association; then each colour must
 /// have its channel, and no two channels the same type and association.
 fn complete_channels(
@@ -349,7 +353,7 @@ fn complete_channels(
     channels: usize,
     colours: usize,
 ) -> Result<(), Error> {
-    if defs.is_empty() {
+    if defs.is_empty() && channels <= colours {
         return Ok(());
     }
     let has_colour = |defs: &[ChannelDefinition], k: usize| {

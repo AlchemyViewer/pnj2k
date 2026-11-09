@@ -262,6 +262,48 @@ fn an_alpha_channel_dropped_takes_its_definition_with_it() {
     assert_eq!(header_of(&bytes).channels, defs);
 }
 
+/// An image of channels past its colours holds a channel definition box
+/// listing every channel (T.800 I.5.3.6), with or without a definition
+/// given: the colours in order, then channels of unspecified type and no
+/// association. An image of its colours alone has none.
+#[test]
+fn auxiliary_channels_are_defined_where_no_definition_is_given() {
+    let (w, h) = (16u32, 12u32);
+    let colour = |k: u16| ChannelDefinition::new(k, ChannelDefinition::COLOUR, k + 1);
+    let auxiliary = |k: u16| {
+        ChannelDefinition::new(
+            k,
+            ChannelDefinition::UNSPECIFIED,
+            ChannelDefinition::NO_ASSOCIATION,
+        )
+    };
+    for (channels, space, want) in [
+        (1u8, Colour::GREYSCALE, vec![]),
+        (2, Colour::GREYSCALE, vec![colour(0), auxiliary(1)]),
+        (3, Colour::SRGB, vec![]),
+        (
+            4,
+            Colour::SRGB,
+            vec![colour(0), colour(1), colour(2), auxiliary(3)],
+        ),
+    ] {
+        let px = texture(w, h, channels, 3);
+        let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
+        let params = EncodeParams::new().reversible(true).jp2(Jp2::new());
+        let bytes = Encoder::new(params).encode(&image).unwrap();
+        let got = header_of(&bytes);
+        assert_eq!(got.colour, [space], "{channels} channels");
+        assert_eq!(got.channels, want, "{channels} channels");
+        assert_eq!(
+            bytes.windows(4).any(|w| w == b"cdef"),
+            !want.is_empty(),
+            "{channels} channels"
+        );
+        let (out, ..) = decode_all(&bytes, 0);
+        assert_eq!(out, px, "{channels} channels");
+    }
+}
+
 #[test]
 fn channel_definitions_of_colours_in_order_write_no_box() {
     let (w, h) = (8u32, 8u32);
