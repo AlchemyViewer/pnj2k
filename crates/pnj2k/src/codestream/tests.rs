@@ -1948,7 +1948,7 @@ fn a_poc_in_a_later_tile_part_header_adds_its_progressions() {
 
 /// CSpoc and CEpoc are 8 bits each for fewer than 257 components and 16
 /// from there, so that Lpoc counts 7 or 9 bytes a progression (T.800
-/// Table A.32), and an 8-bit CEpoc of 0 is 256.
+/// Table A.32), and a CEpoc of 0 is 256 at either width.
 #[test]
 fn poc_component_bounds_widen_at_257_components() {
     let with = |components: u16, poc: &[u8]| {
@@ -1963,6 +1963,10 @@ fn poc_component_bounds_widen_at_257_components() {
     let p = strict(&b).tile_params(0).pocs[0];
     assert_eq!((p.comp_start, p.comp_end), (256, 257));
     assert_eq!((p.res_start, p.res_end, p.layer_end), (0, 2, 1));
+    // Components 255 to the 256th of 257, by a CEpoc of 0.
+    let b = with(257, &[0, 0, 255, 0, 1, 2, 0, 0, 0]);
+    let p = strict(&b).tile_params(0).pocs[0];
+    assert_eq!((p.comp_start, p.comp_end), (255, 256));
     // Two progressions of 7 bytes are two for 256 components, and no
     // whole number of 9 for 257.
     let two = [0, 0, 0, 1, 1, 1, 0, 1, 0, 0, 1, 2, 1, 0];

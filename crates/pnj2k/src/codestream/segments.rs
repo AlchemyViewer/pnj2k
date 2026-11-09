@@ -576,7 +576,8 @@ pub(crate) struct Poc {
     pub(crate) layer_end: u16,
     /// The resolution level it ends before (REpoc).
     pub(crate) res_end: u8,
-    /// The component it ends before (CEpoc); an 8-bit CEpoc of 0 means 256.
+    /// The component it ends before (CEpoc); a CEpoc of 0 means 256, of
+    /// either width (Table A.32).
     pub(crate) comp_end: u16,
     /// The order it follows (Ppoc).
     pub(crate) progression: Progression,
@@ -605,17 +606,14 @@ pub(crate) fn parse_poc(
         let layer_end = r.u16().unwrap_or(0);
         let res_end = r.u8().unwrap_or(0);
         let mut comp_end = r.component(components).unwrap_or(0);
-        if comp_end == 0 && !wide {
+        // Table A.32 allows a CEpoc of 0 at either width, and reads it as
+        // 256.
+        if comp_end == 0 {
             comp_end = 256;
         }
         let order = r.u8().unwrap_or(0);
         let progression = Progression::from_u8(order).ok_or(invalid("POC progression order"))?;
-        // A 16-bit CEpoc of 0 is allowed too, though what it means is not.
-        let comps_ok = if wide {
-            comp_start <= 16_383 && (comp_end == 0 || (comp_start < comp_end && comp_end <= 16_384))
-        } else {
-            comp_start < comp_end
-        };
+        let comps_ok = comp_start < comp_end && comp_end <= 16_384;
         out_of_range |=
             res_start > 32 || res_end <= res_start || res_end > 33 || layer_end == 0 || !comps_ok;
         pocs.push(Poc {
@@ -756,6 +754,11 @@ mod tests {
         let (pocs, _, bad) = parse_poc(&wide, 0, 300).unwrap();
         assert_eq!((pocs[0].comp_start, pocs[0].comp_end), (1, 256));
         assert!(!bad);
+        // A CEpoc of 0 is 256 in 16 bits as in 8 (Table A.32).
+        let zero = [0, 0, 1, 0, 2, 3, 0, 0, 1];
+        let (pocs, _, bad) = parse_poc(&zero, 0, 300).unwrap();
+        assert_eq!((pocs[0].comp_start, pocs[0].comp_end), (1, 256));
+        assert!(!bad);
     }
 
     /// Each bound of Table A.32, at its last value allowed and past it.
@@ -772,6 +775,9 @@ mod tests {
         assert!(bad(&[0, 2, 0, 1, 1, 2, 0], 3));
         assert!(!bad(&[0, 0x3F, 0xFF, 0, 1, 1, 0x40, 0, 0], 300));
         assert!(!bad(&[0, 0, 5, 0, 1, 1, 0, 0, 0], 300));
+        // A 16-bit CEpoc of 0 is 256, which CSpoc must come before.
+        assert!(!bad(&[0, 0, 255, 0, 1, 1, 0, 0, 0], 300));
+        assert!(bad(&[0, 1, 0, 0, 1, 1, 0, 0, 0], 300));
         assert!(bad(&[0, 0x40, 0, 0, 1, 1, 0x40, 1, 0], 300));
         assert!(bad(&[0, 0, 5, 0, 1, 1, 0, 5, 0], 300));
     }
