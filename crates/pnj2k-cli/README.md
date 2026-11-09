@@ -196,7 +196,8 @@ What the image is and how it is weighed:
 How it is coded:
 
 - `--origin X,Y` places the image at X,Y on the reference grid.
-- `--tiles WxH[@X,Y]` tiles the image, the grid from X,Y.
+- `--tiles WxH[@X,Y]` tiles the image, the grid from X,Y, or from the
+  image's origin without them.
 - `--tile-parts one|resolution|layer|component` starts a tile-part where
   the resolution, layer or component changes; `--per-tile` meets the layer
   targets tile by tile, each tile its share of each.

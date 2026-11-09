@@ -1132,6 +1132,33 @@ fn bit_rates_count_the_resized_image() {
     assert!(len <= 512, "{len} bytes");
 }
 
+/// Tiles given no start take the image's origin, so that the first tile
+/// reaches into an image placed away from the grid's origin.
+#[test]
+fn tiles_start_at_the_origin_by_default() {
+    let dir = scratch("tiles-origin");
+    let (input, j2c, output) = (dir.join("in.pgm"), dir.join("a.j2c"), dir.join("out.pgm"));
+    let pixels = gradient(100, 80, 1);
+    write_pnm(&input, 100, 80, 1, &pixels);
+    let out = pnj2k([
+        "encode",
+        path_str(&input),
+        "-o",
+        path_str(&j2c),
+        "--lossless",
+        "--origin",
+        "100,100",
+        "--tiles",
+        "64x64",
+        "--levels",
+        "0",
+    ]);
+    assert_exit(&out, 0);
+    let out = pnj2k(["decode", path_str(&j2c), "-o", path_str(&output)]);
+    assert_exit(&out, 0);
+    assert_eq!(read_netpbm(&output), (100, 80, 1, pixels));
+}
+
 #[test]
 fn encode_writes_jp2_files() {
     let dir = scratch("jp2_out");

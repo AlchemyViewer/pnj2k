@@ -86,7 +86,7 @@ pub(crate) struct EncodeArgs {
     origin: Option<(u32, u32)>,
     /// Tiles of W by H, their grid from X,Y (the origin by default).
     #[arg(long, value_name = "WxH[@X,Y]", value_parser = parse_tiles)]
-    tiles: Option<Tiles>,
+    tiles: Option<TilesArg>,
     /// A tile-part where the resolution, layer or component changes, or
     /// one a tile.
     #[arg(long, value_enum)]
@@ -301,8 +301,27 @@ fn parse_pair(s: &str) -> Result<(u32, u32), String> {
         .ok_or_else(|| "the position is X,Y".to_owned())
 }
 
+/// Tiles as `--tiles` gives them: a size, and where the grid starts if
+/// it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TilesArg {
+    width: u32,
+    height: u32,
+    at: Option<(u32, u32)>,
+}
+
+impl TilesArg {
+    /// The tile grid, from the image's origin `origin` where no start is
+    /// given: T.800 B.3 has the grid start at or before the image and its
+    /// first tile reach into it.
+    fn tiles(self, origin: (u32, u32)) -> Tiles {
+        let (x, y) = self.at.unwrap_or(origin);
+        Tiles::new(self.width, self.height).offset(x, y)
+    }
+}
+
 /// Parses `WxH[@X,Y]`.
-fn parse_tiles(s: &str) -> Result<Tiles, String> {
+fn parse_tiles(s: &str) -> Result<TilesArg, String> {
     let bad = || "the tiles are WxH or WxH@X,Y, each side at least 1".to_owned();
     let (size, at) = match s.split_once('@') {
         Some((size, at)) => (size, Some(parse_pair(at).map_err(|_| bad())?)),
@@ -311,8 +330,11 @@ fn parse_tiles(s: &str) -> Result<Tiles, String> {
     let (w, h) = parse_dims(size)
         .filter(|&(w, h)| w > 0 && h > 0)
         .ok_or_else(bad)?;
-    let (x, y) = at.unwrap_or((0, 0));
-    Ok(Tiles::new(w, h).offset(x, y))
+    Ok(TilesArg {
+        width: w,
+        height: h,
+        at,
+    })
 }
 
 /// Parses code-blocks of `WxH`.
@@ -516,7 +538,7 @@ fn params(args: &EncodeArgs, area: u64, jp2: bool) -> Result<EncodeParams, Failu
         p = p.comment(comment);
     }
     if let Some(tiles) = args.tiles {
-        p = p.tiles(tiles);
+        p = p.tiles(tiles.tiles(args.origin.unwrap_or((0, 0))));
     }
     if let Some(parts) = args.tile_parts {
         p = p.tile_parts(match parts {
@@ -874,11 +896,12 @@ mod tests {
 
     #[test]
     fn codestream_arguments_parse() {
-        assert_eq!(
-            parse_tiles("64x32@1,2"),
-            Ok(Tiles::new(64, 32).offset(1, 2))
-        );
-        assert_eq!(parse_tiles("64x32"), Ok(Tiles::new(64, 32)));
+        let at = parse_tiles("64x32@1,2").unwrap();
+        assert_eq!(at.tiles((5, 6)), Tiles::new(64, 32).offset(1, 2));
+        // Without a start, the grid starts at the image's origin.
+        let from_origin = parse_tiles("64x32").unwrap();
+        assert_eq!(from_origin.tiles((0, 0)), Tiles::new(64, 32));
+        assert_eq!(from_origin.tiles((5, 6)), Tiles::new(64, 32).offset(5, 6));
         assert!(parse_tiles("0x32").is_err());
         assert_eq!(
             parse_block_style("bypass,segmark"),
