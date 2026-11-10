@@ -14,11 +14,20 @@ fn parameters_for_a_dropped_alpha_are_passed_over() {
     };
     let params = [
         EncodeParams::second_life()
-            .component(3, ComponentParams::new().reversible(true)),
+            .into_builder()
+            .component(3, ComponentParams::new().reversible(true))
+            .build()
+            .unwrap(),
         EncodeParams::second_life()
-            .roi(Roi::new().rect(0, 0, 8, 8).components(&[3])),
+            .into_builder()
+            .roi(Roi::new().rect(0, 0, 8, 8).components(&[3]))
+            .build()
+            .unwrap(),
         EncodeParams::second_life()
-            .registration(&[(0, 0); 4]),
+            .into_builder()
+            .registration(&[(0, 0); 4])
+            .build()
+            .unwrap(),
     ];
     for (i, p) in params.into_iter().enumerate() {
         for (alpha, components) in [(128, 4), (255, 3)] {

@@ -494,8 +494,15 @@ mod tests {
         let px = [1u8, 2, 3, 4];
         let image = ImageRef::new(&px, 1, 4, 1, 1);
         let mut p = Prepared::default();
-        p.run(&image, &EncodeParams::second_life().flip_rows(true))
-            .unwrap();
+        p.run(
+            &image,
+            &EncodeParams::second_life()
+                .into_builder()
+                .flip_rows(true)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(p.samples, [4, 3, 2, 1]);
     }
 
@@ -511,8 +518,15 @@ mod tests {
         }
         let image = ImageRef::new(&px, 8, 8, 32, 4);
         let mut p = Prepared::default();
-        p.run(&image, &EncodeParams::second_life().fill_transparent(true))
-            .unwrap();
+        p.run(
+            &image,
+            &EncodeParams::second_life()
+                .into_builder()
+                .fill_transparent(true)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(&p.samples[..4], &[200, 10, 10, 0]);
         assert_eq!(
             &p.samples[(3 * 8 + 3) * 4..(3 * 8 + 3) * 4 + 4],
@@ -589,8 +603,15 @@ mod tests {
             .collect();
         let image = ImageRef::new(&px, 4, 2, 12, 3);
         let mut p = Prepared::default();
-        p.run(&image, &EncodeParams::second_life().resize(2, 1))
-            .unwrap();
+        p.run(
+            &image,
+            &EncodeParams::second_life()
+                .into_builder()
+                .resize(2, 1)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!((p.width, p.height), (2, 1));
         // Half of linear light is sRGB 188, not 128.
         assert!(
@@ -608,7 +629,11 @@ mod tests {
         prepared
             .run(
                 &image,
-                &EncodeParams::new().content(Content::Data).resize(4, 2),
+                &EncodeParams::builder()
+                    .content(Content::Data)
+                    .resize(4, 2)
+                    .build()
+                    .unwrap(),
             )
             .unwrap();
         assert_eq!(prepared.samples, [10, 20, 40, 50, 50, 60, 80, 90]);
@@ -641,8 +666,11 @@ mod tests {
         let image = ImageRef::new(&px, 2, 1, 6, 3);
         let mut p = Prepared::default();
         let params = EncodeParams::second_life()
+            .into_builder()
             .content(Content::Normal)
-            .resize(1, 1);
+            .resize(1, 1)
+            .build()
+            .unwrap();
         p.run(&image, &params).unwrap();
         let v: Vec<f32> = p
             .samples

@@ -1,9 +1,9 @@
 //! The codestream and JP2 parameters an encode takes past its preset, read
-//! from their structs into `EncodeParams`.
+//! from their structs into an `EncodeParamsBuilder`.
 
 use pnj2k::{
-    BlockStyle, ChannelDefinition, Colour, ComponentMapping, ComponentParams, EncodeParams, Jp2,
-    Layer, Markers, Palette, Profile, Progression, ProgressionChange, Quantisation,
+    BlockStyle, ChannelDefinition, Colour, ComponentMapping, ComponentParams, EncodeParamsBuilder,
+    Jp2, Layer, Markers, Palette, Profile, Progression, ProgressionChange, Quantisation,
     QuantisationStyle, Resolution, Roi, TileAllocation, TileParts, Tiles,
 };
 
@@ -101,9 +101,9 @@ unsafe fn precincts(ptr: *const u8, count: usize) -> Result<Vec<(u8, u8)>, Fail>
 /// is 0, and otherwise points to that many readable values or structs, as
 /// the struct's documentation says.
 pub(crate) unsafe fn codestream(
-    mut e: EncodeParams,
+    mut e: EncodeParamsBuilder,
     c: &pnj2k_codestream_params,
-) -> Result<EncodeParams, Fail> {
+) -> Result<EncodeParamsBuilder, Fail> {
     let known = (PNJ2K_CS_REGISTRATION << 1) - 1;
     if c.fields & !known != 0 {
         return Err(arg(format!(

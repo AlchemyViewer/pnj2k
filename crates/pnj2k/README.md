@@ -165,13 +165,14 @@ fn main() -> Result<(), pnj2k::Error> {
         .flat_map(|i| [(i % 96) as u8, (i / 96) as u8, 40])
         .collect();
     let image = ImageRef::new(&rgb, 96, 64, 96 * 3, 3);
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
         .tiles(Tiles::new(64, 64))
         .progression(Progression::Rpcl)
         .layers(&[Layer::Bytes(3000), Layer::All])
         .markers(Markers::SOP | Markers::EPH)
-        .jp2(Jp2::new());
+        .jp2(Jp2::new())
+        .build()?;
     let bytes = Encoder::new(params).encode(&image)?;
 
     let cs = Codestream::parse(&bytes, Mode::Strict)?;
@@ -205,8 +206,10 @@ fn main() -> Result<(), pnj2k::Error> {
         .collect();
     let image = pnj2k::ImageRef::new(&rgba, 64, 64, 64 * 4, 4);
     let params = pnj2k::EncodeParams::second_life()
+        .into_builder()
         .content(pnj2k::Content::Colour)
-        .comment("uploaded");
+        .comment("uploaded")
+        .build()?;
     let bytes = pnj2k::Encoder::new(params).encode(&image)?;
 
     // An alpha of 255 everywhere is dropped, leaving three components.
@@ -225,8 +228,8 @@ fn main() -> Result<(), pnj2k::Error> {
   pass's rate-distortion slope, reaches a mean squared error of 0.5 per
   sample, so that smooth textures come out smaller than their last layer
   allows. Measured errors land within about a factor of two of the
-  estimate. `EncodeParams::quality_cap` changes or removes the cap.
-- `EncodeParams::reversible` codes losslessly, with an unbounded last
+  estimate. `EncodeParamsBuilder::quality_cap` changes or removes the cap.
+- `EncodeParamsBuilder::reversible` codes losslessly, with an unbounded last
   layer; the quality cap does not apply.
 - `Content` says what a texture holds: colour goes through the colour
   transform, data maps are coded without it, and a lossless normal map is
@@ -234,7 +237,7 @@ fn main() -> Result<(), pnj2k::Error> {
   estimate of their bits says is smaller (both, keeping the smaller, where
   the estimates are close; without it, where it would leave coefficients
   past the bit-planes a codestream describes).
-- `EncodeParams::resize` and the free function `resize` resample colour in
+- `EncodeParamsBuilder::resize` and the free function `resize` resample colour in
   linear light.
 - Comments are written in ISO/IEC 8859-15 (Latin-9), as T.800 registers
   them; `Comment::text` reads them back.

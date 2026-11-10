@@ -80,9 +80,11 @@ fn the_colour_specification_follows_the_channels() {
     ] {
         let px = texture(w, h, channels, u32::from(channels));
         let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
-        let params = EncodeParams::new()
+        let params = EncodeParams::builder()
             .reversible(true)
-            .jp2(Jp2::new().channels(&defs));
+            .jp2(Jp2::new().channels(&defs))
+            .build()
+            .unwrap();
         let bytes = Encoder::new(params).encode(&image).unwrap();
         let h = header_of(&bytes);
         assert_eq!(h.colour, [want], "{channels} channels");
@@ -127,7 +129,11 @@ fn every_header_box_reads_back_as_written() {
         .capture_resolution(capture)
         .display_resolution(display)
         .colourspace_unknown(true);
-    let params = EncodeParams::new().reversible(true).jp2(jp2);
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .jp2(jp2)
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params).encode_components(&image).unwrap();
     let got = header_of(&bytes);
     assert_eq!(
@@ -188,9 +194,11 @@ fn a_palette_image_decodes_through_its_palette() {
         ComponentMapping::palette(0, 1),
         ComponentMapping::palette(0, 2),
     ];
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
-        .jp2(Jp2::new().palette(palette.clone(), &mapping));
+        .jp2(Jp2::new().palette(palette.clone(), &mapping))
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params)
         .encode_components(&Components::new(w, h, &comps))
         .unwrap();
@@ -240,9 +248,12 @@ fn an_alpha_channel_dropped_takes_its_definition_with_it() {
     let jp2 = Jp2::new().channels(&defs);
     for params in [
         EncodeParams::second_life(),
-        EncodeParams::new().drop_opaque_alpha(true),
+        EncodeParams::builder()
+            .drop_opaque_alpha(true)
+            .build()
+            .unwrap(),
     ] {
-        let bytes = Encoder::new(params.jp2(jp2.clone()))
+        let bytes = Encoder::new(params.into_builder().jp2(jp2.clone()).build().unwrap())
             .encode(&image)
             .unwrap();
         let got = header_of(&bytes);
@@ -254,7 +265,7 @@ fn an_alpha_channel_dropped_takes_its_definition_with_it() {
         assert_eq!(got.colour, [Colour::SRGB]);
     }
     // Kept, the channel keeps it.
-    let bytes = Encoder::new(EncodeParams::new().jp2(jp2))
+    let bytes = Encoder::new(EncodeParams::builder().jp2(jp2).build().unwrap())
         .encode(&image)
         .unwrap();
     assert_eq!(header_of(&bytes).channels, defs);
@@ -287,7 +298,11 @@ fn auxiliary_channels_are_defined_where_no_definition_is_given() {
     ] {
         let px = texture(w, h, channels, 3);
         let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
-        let params = EncodeParams::new().reversible(true).jp2(Jp2::new());
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .jp2(Jp2::new())
+            .build()
+            .unwrap();
         let bytes = Encoder::new(params).encode(&image).unwrap();
         let got = header_of(&bytes);
         assert_eq!(got.colour, [space], "{channels} channels");
@@ -309,7 +324,7 @@ fn channel_definitions_of_colours_in_order_write_no_box() {
     let image = ImageRef::new(&rgb, w, h, (w * 3) as usize, 3);
     let encode = |defs: &[ChannelDefinition]| {
         let jp2 = Jp2::new().channels(defs);
-        Encoder::new(EncodeParams::new().jp2(jp2))
+        Encoder::new(EncodeParams::builder().jp2(jp2).build().unwrap())
             .encode(&image)
             .unwrap()
     };
@@ -341,7 +356,7 @@ fn headers_t800_does_not_allow_are_refused() {
     let rgb = texture(w, h, 3, 4);
     let refused = |px: &[u8], n: u8, jp2: Jp2| {
         let image = ImageRef::new(px, w, h, (w * u32::from(n)) as usize, n);
-        match Encoder::new(EncodeParams::new().jp2(jp2)).encode(&image) {
+        match Encoder::new(EncodeParams::builder().jp2(jp2).build().unwrap()).encode(&image) {
             Err(Error::InvalidParameter(m)) => assert!(m.starts_with("JP2: "), "{m}"),
             other => panic!("{other:?}"),
         }
@@ -419,7 +434,13 @@ fn headers_t800_does_not_allow_are_refused() {
     // as that rather than as a missing mapping.
     let long = vec![ComponentMapping::palette(0, 0); 65_536];
     let image = ImageRef::new(&grey, w, h, w as usize, 1);
-    match Encoder::new(EncodeParams::new().jp2(Jp2::new().palette(palette(), &long))).encode(&image)
+    match Encoder::new(
+        EncodeParams::builder()
+            .jp2(Jp2::new().palette(palette(), &long))
+            .build()
+            .unwrap(),
+    )
+    .encode(&image)
     {
         Err(Error::InvalidParameter(m)) => {
             assert!(m.contains("65536 channels"), "{m}");
@@ -499,7 +520,7 @@ fn the_header_boxes_are_written_as_annex_i_lays_them_out() {
             .capture_resolution(Resolution::new((3, 2, 4), (11, 2, -2)))
             .display_resolution(Resolution::new((72, 1, 0), (300, 7, -128)))
             .colourspace_unknown(unknown);
-        let bytes = Encoder::new(EncodeParams::new().jp2(jp2))
+        let bytes = Encoder::new(EncodeParams::builder().jp2(jp2).build().unwrap())
             .encode(&image)
             .unwrap();
         let want = [
@@ -540,9 +561,11 @@ fn differing_depths_write_bpc_255_and_a_bits_per_component_box() {
         ChannelDefinition::UNSPECIFIED,
         ChannelDefinition::NO_ASSOCIATION,
     );
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
-        .jp2(Jp2::new().channels(&[unspecified]));
+        .jp2(Jp2::new().channels(&[unspecified]))
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params)
         .encode_components(&Components::new(w, h, &comps))
         .unwrap();
@@ -593,7 +616,11 @@ fn a_palette_and_its_mapping_are_written_as_annex_i_lays_them_out() {
             unspecified(2),
             ChannelDefinition::new(3, ChannelDefinition::OPACITY, 0),
         ]);
-    let params = EncodeParams::new().reversible(true).jp2(jp2);
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .jp2(jp2)
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params).encode(&image).unwrap();
     let want = [
         &b"\x00\x00\x00\x7Djp2h"[..],

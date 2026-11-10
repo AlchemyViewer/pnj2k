@@ -476,7 +476,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                     .get((bits >> 5 & 7) as usize)
                     .copied()
                     .unwrap_or(Profile::Unrestricted);
-                let mut p = EncodeParams::new()
+                let mut p = EncodeParams::builder()
                     .levels(levels)
                     .code_blocks(bw, bh)
                     .precincts(&pr)
@@ -582,7 +582,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                 let bypass_roi = roi.is_some() && style & BlockStyle::BYPASS.bits() != 0;
                 Case {
                     input,
-                    params: p,
+                    params: p.build().unwrap(),
                     lossless,
                     grid,
                     by_position,

@@ -54,6 +54,7 @@ fn second_life(input: &[u8]) {
     };
     let resize = (g & 3 == 3).then(|| (u32::from(g >> 2 & 15) + 1, u32::from(g >> 4) + 1));
     let mut params = EncodeParams::second_life()
+        .into_builder()
         .reversible(reversible)
         .content(content)
         .weighting(weighting)
@@ -68,6 +69,7 @@ fn second_life(input: &[u8]) {
         params = params.resize(rw, rh);
     }
     let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
+    let params = params.build().expect("parameters within their ranges");
     let mut encoder = Encoder::new(params);
     let bytes = encoder.encode(&image).expect("a valid image encodes");
     let report = encoder.report().clone();
@@ -198,7 +200,7 @@ fn part1(input: &[u8]) {
         layers.push(Layer::All);
     }
     let lossless = reversible && layers.last() == Some(&Layer::All);
-    let mut params = EncodeParams::new()
+    let mut params = EncodeParams::builder()
         .reversible(reversible)
         .levels(lv % 8)
         .code_blocks(1 << bw, 1 << bh)
@@ -239,6 +241,12 @@ fn part1(input: &[u8]) {
     if jp2 {
         params = params.jp2(Jp2::new());
     }
+    let params = match params.build() {
+        Ok(params) => params,
+        // Skip parameters outside their own ranges.
+        Err(Error::InvalidParameter(_)) => return,
+        Err(e) => panic!("{e}"),
+    };
     let mut encoder = Encoder::new(params);
     let bytes = match encoder.encode_components(&image) {
         Ok(bytes) => bytes,

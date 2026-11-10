@@ -9,7 +9,7 @@ use crate::colour::Conversion;
 use crate::{ChannelDefinition, Colour, ComponentMapping, Error, Jp2Header, Palette, Resolution};
 
 /// JP2 metadata written around a codestream. See T.800 Annex I and
-/// [`EncodeParams::jp2`](super::EncodeParams::jp2).
+/// [`EncodeParamsBuilder::jp2`](super::EncodeParamsBuilder::jp2).
 ///
 /// The image header comes from the codestream. Components with different
 /// depths also get a bits-per-component box. An explicit colour specification
@@ -34,7 +34,7 @@ use crate::{ChannelDefinition, Colour, ComponentMapping, Error, Jp2Header, Palet
 ///     ChannelDefinition::new(3, ChannelDefinition::OPACITY, ChannelDefinition::WHOLE_IMAGE),
 /// ]);
 /// let image = ImageRef::new(&px, 16, 16, 16 * 4, 4);
-/// let bytes = Encoder::new(EncodeParams::new().jp2(jp2)).encode(&image)?;
+/// let bytes = Encoder::new(EncodeParams::builder().jp2(jp2).build()?).encode(&image)?;
 /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
 /// assert_eq!(cs.jp2_header().unwrap().channels.len(), 4);
 /// # Ok::<(), pnj2k::Error>(())
@@ -80,7 +80,7 @@ impl Jp2 {
 
     /// Sets channel definitions. If encoding drops an opaque alpha channel,
     /// its definition is omitted. See
-    /// [`EncodeParams::drop_opaque_alpha`](super::EncodeParams::drop_opaque_alpha).
+    /// [`EncodeParamsBuilder::drop_opaque_alpha`](super::EncodeParamsBuilder::drop_opaque_alpha).
     ///
     /// Undefined channels take unclaimed colours in order. Once all colours
     /// are assigned, remaining channels get the unspecified type and no

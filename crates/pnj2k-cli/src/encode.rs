@@ -2,7 +2,7 @@
 //! JP2 file, with Part 1's defaults or Second Life's upload profile.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pnj2k::{
     BlockStyle, Codestream, Colour, ComponentRef, ComponentSamples, Components, Content,
@@ -506,12 +506,12 @@ fn writes_jp2(args: &EncodeArgs) -> Result<bool, Failure> {
 
 /// The encode's parameters: Part 1's defaults or Second Life's upload
 /// profile, with what the arguments change, for an image of `area`
-/// reference grid points.
-fn params(args: &EncodeArgs, area: u64, jp2: bool) -> Result<EncodeParams, Failure> {
+/// reference grid points, read from `path`.
+fn params(args: &EncodeArgs, path: &Path, area: u64, jp2: bool) -> Result<EncodeParams, Failure> {
     let mut p = if args.second_life {
-        EncodeParams::second_life()
+        EncodeParams::second_life().into_builder()
     } else {
-        EncodeParams::new()
+        EncodeParams::builder()
     };
     p = p
         .reversible(args.lossless)
@@ -656,7 +656,9 @@ fn params(args: &EncodeArgs, area: u64, jp2: bool) -> Result<EncodeParams, Failu
             "--colour and --icc describe a JP2 file: add --jp2 or name a .jp2 output",
         ));
     }
-    Ok(p)
+    // A parameter out of its range fails as an encode's refusal does.
+    p.build()
+        .map_err(|e| Failure::codec(path, "cannot encode", &e))
 }
 
 /// What the encode read: an image of interleaved samples, or PGX
@@ -705,7 +707,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             // Bit rates are of the image as coded, so after any resize.
             let (w, h) = args.resize.unwrap_or((image.width, image.height));
             let area = u64::from(w) * u64::from(h);
-            encoder.set_params(params(args, area, jp2)?);
+            encoder.set_params(params(args, path, area, jp2)?);
             let n = usize::from(image.channels);
             let encoded = match &image.samples {
                 InputSamples::U8(px) => encoder.encode(
@@ -760,7 +762,12 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
         Source::Pgx(comps) => {
             let w = comps.iter().map(|c| c.width).max().unwrap_or(0);
             let h = comps.iter().map(|c| c.height).max().unwrap_or(0);
-            encoder.set_params(params(args, u64::from(w) * u64::from(h), jp2)?);
+            encoder.set_params(params(
+                args,
+                &args.component[0],
+                u64::from(w) * u64::from(h),
+                jp2,
+            )?);
             let mut refs = Vec::with_capacity(comps.len());
             for (k, c) in comps.iter().enumerate() {
                 let (Some(dx), Some(dy)) =

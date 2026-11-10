@@ -1258,9 +1258,11 @@ mod tests {
         let stride = w as usize * usize::from(channels);
         let h = (px.len() / stride) as u32;
         let image = crate::ImageRef::new(px, w, h, stride, channels);
-        let params = crate::EncodeParams::new()
+        let params = crate::EncodeParams::builder()
             .reversible(true)
-            .colour_transform(Some(false));
+            .colour_transform(Some(false))
+            .build()
+            .unwrap();
         crate::Encoder::new(params).encode(&image).unwrap()
     }
 
@@ -1781,7 +1783,10 @@ mod tests {
             crate::ComponentRef::new(&*deep, 8, 8, 8).precision(12, false),
             crate::ComponentRef::new(&*signed, 8, 8, 8).precision(8, true),
         ];
-        let params = crate::EncodeParams::new().reversible(true);
+        let params = crate::EncodeParams::builder()
+            .reversible(true)
+            .build()
+            .unwrap();
         let cs = crate::Encoder::new(params)
             .encode_components(&crate::Components::new(8, 8, &comps))
             .unwrap();

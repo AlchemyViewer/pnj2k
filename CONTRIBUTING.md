@@ -81,7 +81,7 @@ tests and clippy run both with and without it in CI.
 
 `unstable-measure` exposes encoding reports through `Report` and
 `Encoder::report`, and measurement options through
-`EncodeParams::chroma_weights` and `EncodeParams::pass_skipping`.
+`EncodeParamsBuilder::chroma_weights` and `EncodeParamsBuilder::pass_skipping`.
 The oracle and fuzz targets enable it. These interfaces are outside
 semantic versioning and may change without a compatibility guarantee.
 

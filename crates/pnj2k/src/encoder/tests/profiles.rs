@@ -12,22 +12,31 @@ fn a_codestream_that_keeps_to_its_profile_declares_it() {
     let (w, h) = (300u32, 200u32);
     let px = texture(w, h, 3, 16);
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
-    let zero = EncodeParams::new()
+    let zero = EncodeParams::builder()
         .profile(Profile::Zero)
         .code_blocks(32, 32)
         .block_style(BlockStyle::TERMINATE_ALL | BlockStyle::SEGMENTATION | BlockStyle::PREDICTABLE)
-        .precincts(&[(7, 7)]);
+        .precincts(&[(7, 7)])
+        .build()
+        .unwrap();
     for params in [
         zero.clone(),
         zero.clone()
+            .into_builder()
             .tiles(Tiles::new(128, 128))
-            .tile_parts(TileParts::Layers),
-        EncodeParams::new()
+            .tile_parts(TileParts::Layers)
+            .build()
+            .unwrap(),
+        EncodeParams::builder()
             .profile(Profile::One)
-            .tiles(Tiles::new(96, 96)),
-        EncodeParams::new()
+            .tiles(Tiles::new(96, 96))
+            .build()
+            .unwrap(),
+        EncodeParams::builder()
             .profile(Profile::One)
-            .markers(Markers::PPM),
+            .markers(Markers::PPM)
+            .build()
+            .unwrap(),
     ] {
         let want = if params.profile == Profile::Zero {
             1
@@ -46,8 +55,8 @@ fn what_breaks_a_profile_is_refused() {
     let (w, h) = (256u32, 256u32);
     let px = texture(w, h, 1, 17);
     let image = ImageRef::new(&px, w, h, w as usize, 1);
-    let zero = || EncodeParams::new().profile(Profile::Zero);
-    let one = || EncodeParams::new().profile(Profile::One);
+    let zero = || EncodeParams::builder().profile(Profile::Zero);
+    let one = || EncodeParams::builder().profile(Profile::One);
     // Each with the profile and the restriction its refusal names.
     for (profile, what, params) in [
         (0, "tiles of 64x64", zero().tiles(Tiles::new(64, 64))),
@@ -90,7 +99,9 @@ fn what_breaks_a_profile_is_refused() {
             one().levels(0),
         ),
     ] {
-        let err = Encoder::new(params).encode(&image).unwrap_err();
+        let err = Encoder::new(params.build().unwrap())
+            .encode(&image)
+            .unwrap_err();
         match err {
             Error::InvalidParameter(m) => {
                 assert!(
@@ -110,15 +121,15 @@ fn what_breaks_a_profile_is_refused() {
         ComponentRef::new(&*a, 64, 64, 64),
         ComponentRef::new(&b[..], 8, 8, 8).subsampling(8, 8),
     ];
-    let err = Encoder::new(zero())
+    let err = Encoder::new(zero().build().unwrap())
         .encode_components(&Components::new(64, 64, &comps))
         .unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter(ref m) if m.contains("sampled")),
         "{err}"
     );
-    let comps = [ComponentRef::new(&a[..], 64, 64, 64)];
-    let err = Encoder::new(zero())
+    let comps = [ComponentRef::new(&*a, 64, 64, 64)];
+    let err = Encoder::new(zero().build().unwrap())
         .encode_components(&Components::new(64, 64, &comps).offset(1, 0))
         .unwrap_err();
     assert!(
@@ -134,11 +145,13 @@ fn what_breaks_a_profile_is_refused() {
 fn profile_1_bounds_its_tiles_by_the_finest_sample_separation() {
     // Two tiles of 2048 across a grid of 2049 by 4, 128 at their lowest
     // resolution.
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .profile(Profile::One)
         .reversible(true)
         .tiles(Tiles::new(2048, 2048))
-        .levels(4);
+        .levels(4)
+        .build()
+        .unwrap();
     let full = vec![0u8; 2049 * 4];
     let half = vec![0u8; 1025 * 4];
     let every = |dx: u8, dy: u8| {
@@ -166,7 +179,13 @@ fn profile_1_bounds_its_tiles_by_the_finest_sample_separation() {
         }
     }
     // One tile for the image may be any size.
-    let one = params.clone().tiles(Tiles::new(2049, 4)).levels(5);
+    let one = params
+        .clone()
+        .into_builder()
+        .tiles(Tiles::new(2049, 4))
+        .levels(5)
+        .build()
+        .unwrap();
     let bytes = Encoder::new(one)
         .encode_components(&Components::new(2049, 4, &[every(1, 1)]))
         .unwrap();
@@ -209,7 +228,7 @@ fn optional_markers_are_written_and_decode() {
     let (w, h) = (128u32, 96u32);
     let px = texture(w, h, 3, 18);
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
-    let base = EncodeParams::new()
+    let base = EncodeParams::builder()
         .tiles(Tiles::new(64, 64))
         .tile_parts(TileParts::Layers)
         .layers(&[Layer::Bytes(3000), Layer::Bytes(9000), Layer::All])
@@ -221,7 +240,7 @@ fn optional_markers_are_written_and_decode() {
         Markers::PPT | Markers::EPH,
         Markers::PPM | Markers::SOP | Markers::EPH,
     ] {
-        let mut enc = Encoder::new(base.clone().markers(markers));
+        let mut enc = Encoder::new(base.clone().markers(markers).build().unwrap());
         let bytes = enc.encode(&image).unwrap();
         let ends = enc.working.report.ends.clone();
         for (&e, t) in ends.iter().zip([3000, 9000]) {
@@ -256,12 +275,14 @@ fn nsop_counts_each_tile_s_packets_across_its_tile_parts() {
     let (w, h) = (128u32, 96u32);
     let px = texture(w, h, 3, 19);
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .tiles(Tiles::new(64, 64))
         .tile_parts(TileParts::Layers)
         .layers(&[Layer::Bytes(3000), Layer::Bytes(9000), Layer::All])
         .reversible(true)
-        .markers(Markers::SOP);
+        .markers(Markers::SOP)
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params).encode(&image).unwrap();
     let at = |i: usize| u16::from_be_bytes([bytes[i], bytes[i + 1]]);
     let mut i = 2;

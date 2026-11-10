@@ -59,11 +59,13 @@ fn tile_parts_follow_their_index_across_tiles_and_tlm_lists_them() {
     let (w, h) = (64u32, 48u32);
     let px = texture(w, h, 3, 1);
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .tiles(Tiles::new(16, 16))
         .tile_parts(TileParts::Layers)
         .layers(&[Layer::Bytes(2000), Layer::Bytes(6000), Layer::All])
-        .markers(Markers::TLM);
+        .markers(Markers::TLM)
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params.clone()).encode(&image).unwrap();
     let parts = tile_parts(&bytes);
     // Every tile's first tile-part, then every second, then every third.
@@ -78,9 +80,12 @@ fn tile_parts_follow_their_index_across_tiles_and_tlm_lists_them() {
     let (out, ..) = decode_all(&bytes, 0);
     assert!(psnr(&out, &px) > 40.0);
     // Tile by tile, each tile's tile-parts in turn.
-    let bytes = Encoder::new(params.tile_allocation(TileAllocation::PerTile))
-        .encode(&image)
+    let per_tile = params
+        .into_builder()
+        .tile_allocation(TileAllocation::PerTile)
+        .build()
         .unwrap();
+    let bytes = Encoder::new(per_tile).encode(&image).unwrap();
     let parts = tile_parts(&bytes);
     let want: Vec<(u16, u8, u8)> = (0..12u16)
         .flat_map(|t| (0..3u8).map(move |k| (t, k, 3)))
@@ -100,9 +105,11 @@ fn tlm_takes_two_byte_tile_indices_past_255_tiles() {
     for (w, h, st) in [(60u32, 68u32, 1u8), (64, 64, 2)] {
         let px = texture(w, h, 1, 6);
         let image = ImageRef::new(&px, w, h, w as usize, 1);
-        let params = EncodeParams::new()
+        let params = EncodeParams::builder()
             .tiles(Tiles::new(4, 4))
-            .markers(Markers::TLM);
+            .markers(Markers::TLM)
+            .build()
+            .unwrap();
         let bytes = Encoder::new(params).encode(&image).unwrap();
         let at = bytes.windows(2).position(|b| b == [0xFF, 0x55]).unwrap();
         assert_eq!(bytes[at + 5] >> 4 & 3, st, "{w}x{h}");
@@ -123,10 +130,12 @@ fn layers_land_on_their_targets_across_tiles() {
     let targets = [2_000u64, 8_000, 30_000];
     let layers: Vec<Layer> = targets.iter().map(|&b| Layer::Bytes(b)).collect();
     let mut enc = Encoder::new(
-        EncodeParams::new()
+        EncodeParams::builder()
             .tiles(Tiles::new(64, 64).offset(0, 0))
             .layers(&layers)
-            .markers(Markers::PLT),
+            .markers(Markers::PLT)
+            .build()
+            .unwrap(),
     );
     let bytes = enc.encode(&image).unwrap();
     let report = enc.working.report.clone();
@@ -157,10 +166,12 @@ fn a_tile_by_tile_encode_gives_each_tile_its_share() {
     // Tiles of 128x128 and 64x128: two shares of two thirds and a third.
     let target = 24_000u64;
     let mut enc = Encoder::new(
-        EncodeParams::new()
+        EncodeParams::builder()
             .tiles(Tiles::new(128, 128))
             .tile_allocation(TileAllocation::PerTile)
-            .layers(&[Layer::Bytes(target)]),
+            .layers(&[Layer::Bytes(target)])
+            .build()
+            .unwrap(),
     );
     let bytes = enc.encode(&image).unwrap();
     assert!(
@@ -232,13 +243,15 @@ fn a_planar_image_off_the_origin_round_trips_losslessly() {
     ];
     let image = Components::new(width, height, &comps).offset(x0, y0);
     for params in [
-        EncodeParams::new().reversible(true),
-        EncodeParams::new()
+        EncodeParams::builder().reversible(true).build().unwrap(),
+        EncodeParams::builder()
             .reversible(true)
             .tiles(Tiles::new(16, 8).offset(1, 2))
             .levels(3)
             .precincts(&[(3, 3), (4, 4)])
-            .progression(Progression::Cprl),
+            .progression(Progression::Cprl)
+            .build()
+            .unwrap(),
     ] {
         let got = planar_round_trip(params, &comps, image);
         assert_eq!(got[0], a.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
@@ -256,28 +269,35 @@ fn an_interleaved_image_off_the_origin_round_trips_and_resizes() {
         (siz.x0, siz.y0, siz.x1, siz.y1)
     };
     for params in [
-        EncodeParams::new().reversible(true),
-        EncodeParams::new()
+        EncodeParams::builder().reversible(true).build().unwrap(),
+        EncodeParams::builder()
             .reversible(true)
             .tiles(Tiles::new(16, 8).offset(1, 2))
-            .levels(3),
+            .levels(3)
+            .build()
+            .unwrap(),
     ] {
         let bytes = Encoder::new(params).encode(&image).unwrap();
         assert_eq!(origin(&bytes), (3, 5, 40, 34));
         assert_eq!(decode_all(&bytes, 0), (px.clone(), w, h));
     }
     // A resize, and a fill under alpha, keep the origin.
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
         .resize(20, 15)
-        .content(crate::Content::Data);
+        .content(crate::Content::Data)
+        .build()
+        .unwrap();
     let resized = crate::resize(&image, 20, 15, crate::Content::Data).unwrap();
     let bytes = Encoder::new(params.clone()).encode(&image).unwrap();
     assert_eq!(origin(&bytes), (3, 5, 23, 20));
     assert_eq!(decode_all(&bytes, 0), (resized, 20, 15));
-    let bytes = Encoder::new(params.fill_transparent(true))
-        .encode(&image)
+    let filled = params
+        .into_builder()
+        .fill_transparent(true)
+        .build()
         .unwrap();
+    let bytes = Encoder::new(filled).encode(&image).unwrap();
     assert_eq!(origin(&bytes), (3, 5, 23, 20));
     // A far corner past the reference grid.
     let err = Encoder::new(EncodeParams::new())
@@ -312,11 +332,17 @@ fn planar_images_that_do_not_fit_are_refused() {
     // A resize or a fill, which take interleaved 8-bit images.
     let fine = [ComponentRef::new(&px[..], 8, 8, 8)];
     assert!(matches!(
-        refused(&fine, p().resize(4, 4)),
+        refused(&fine, EncodeParams::builder().resize(4, 4).build().unwrap()),
         Error::InvalidParameter(_)
     ));
     assert!(matches!(
-        refused(&fine, p().fill_transparent(true)),
+        refused(
+            &fine,
+            EncodeParams::builder()
+                .fill_transparent(true)
+                .build()
+                .unwrap()
+        ),
         Error::InvalidParameter(_)
     ));
     // A short buffer.
@@ -334,7 +360,7 @@ fn tile_grids_that_miss_the_image_are_refused() {
         Tiles::new(16, 16).offset(11, 0),
         Tiles::new(4, 4).offset(0, 0),
     ] {
-        let err = Encoder::new(EncodeParams::new().tiles(tiles))
+        let err = Encoder::new(EncodeParams::builder().tiles(tiles).build().unwrap())
             .encode_components(&image)
             .unwrap_err();
         assert!(
@@ -344,10 +370,15 @@ fn tile_grids_that_miss_the_image_are_refused() {
     }
     // 65,536 tiles of one sample.
     let big = vec![0u8; 256 * 256];
-    let comps = [ComponentRef::new(&big[..], 256, 256, 256)];
-    let err = Encoder::new(EncodeParams::new().tiles(Tiles::new(1, 1)))
-        .encode_components(&Components::new(256, 256, &comps))
-        .unwrap_err();
+    let comps = [ComponentRef::new(&*big, 256, 256, 256)];
+    let err = Encoder::new(
+        EncodeParams::builder()
+            .tiles(Tiles::new(1, 1))
+            .build()
+            .unwrap(),
+    )
+    .encode_components(&Components::new(256, 256, &comps))
+    .unwrap_err();
     assert!(matches!(err, Error::InvalidParameter(_)), "{err}");
 }
 
@@ -368,9 +399,11 @@ fn siz_gives_each_component_its_sign_depth_and_separation() {
             .precision(16, false)
             .subsampling(1, 2),
     ];
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
-        .colour_transform(Some(false));
+        .colour_transform(Some(false))
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params)
         .encode_components(&Components::new(16, 8, &comps))
         .unwrap();
@@ -437,14 +470,14 @@ fn plt_lengths_are_the_packets_of_their_tile_part() {
     let px = texture(w, h, 3, 7);
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
     // Every pass in one layer, so that packing headers changes no packet.
-    let base = EncodeParams::new()
+    let base = EncodeParams::builder()
         .reversible(true)
         .layers(&[Layer::All])
         .tiles(Tiles::new(64, 64));
     // Each tile-part's packet lengths, its packet data's length and its
     // packed headers'.
     let measure = |markers: Markers| {
-        let bytes = Encoder::new(base.clone().markers(markers))
+        let bytes = Encoder::new(base.clone().markers(markers).build().unwrap())
             .encode(&image)
             .unwrap();
         Codestream::parse(&bytes, Mode::Strict).unwrap();

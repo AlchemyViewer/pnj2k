@@ -1630,7 +1630,11 @@ fn the_data_check_costs_little_beside_a_decode() {
         })
         .collect();
     let image = crate::ImageRef::new(&rgba, 1024, 1024, 1024 * 4, 4);
-    let params = crate::EncodeParams::second_life().reversible(true);
+    let params = crate::EncodeParams::second_life()
+        .into_builder()
+        .reversible(true)
+        .build()
+        .unwrap();
     let data = crate::Encoder::new(params).encode(&image).unwrap();
     assert!(data.len() > 1 << 20, "{} bytes", data.len());
     let mut decoder = crate::Decoder::new();
@@ -1685,11 +1689,13 @@ fn layer_ends_are_the_shortest_prefixes_holding_each_layer() {
         (Progression::Pcrl, Markers::PPT),
         (Progression::Cprl, Markers::PPM),
     ] {
-        let params = EncodeParams::new()
+        let params = EncodeParams::builder()
             .tiles(Tiles::new(32, 24))
             .progression(progression)
             .markers(markers)
-            .layers(&layers);
+            .layers(&layers)
+            .build()
+            .unwrap();
         let bytes = Encoder::new(params)
             .encode_components(&Components::new(w, h, &comps))
             .unwrap();

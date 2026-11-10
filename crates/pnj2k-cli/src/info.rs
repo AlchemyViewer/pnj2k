@@ -743,8 +743,11 @@ mod tests {
         let pixels: Vec<u8> = (0..24 * 20 * 4).map(|i| (i * 7 % 251) as u8).collect();
         let image = pnj2k::ImageRef::new(&pixels, 24, 20, 24 * 4, 4);
         let params = pnj2k::EncodeParams::second_life()
+            .into_builder()
             .comment("sample")
-            .packet_lengths(true);
+            .packet_lengths(true)
+            .build()
+            .unwrap();
         pnj2k::Encoder::new(params).encode(&image).unwrap()
     }
 

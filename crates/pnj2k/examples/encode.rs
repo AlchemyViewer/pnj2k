@@ -31,7 +31,10 @@ fn run(input: &Path, output: &Path, lossless: bool) -> Result<(), Box<dyn std::e
     let ppm = read_netpbm(&data)?;
     let stride = ppm.width as usize * usize::from(ppm.channels);
     let image = ImageRef::new(&ppm.samples, ppm.width, ppm.height, stride, ppm.channels);
-    let params = EncodeParams::second_life().reversible(lossless);
+    let params = EncodeParams::second_life()
+        .into_builder()
+        .reversible(lossless)
+        .build()?;
     let bytes = Encoder::new(params).encode(&image)?;
     std::fs::write(output, &bytes)?;
 

@@ -45,9 +45,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = (64, 64);
     let rgba = vec![200u8; width * height * 4];
     let source = ImageRef::new(&rgba, width as u32, height as u32, width * 4, 4);
-    let lossless = EncodeParams::new()
+    let lossless = EncodeParams::builder()
         .reversible(true)
-        .layers(&[Layer::Bytes(4000), Layer::All]);
+        .layers(&[Layer::Bytes(4000), Layer::All])
+        .build()?;
     std::fs::write("lossless.j2c", Encoder::new(lossless).encode(&source)?)?;
     let bytes = Encoder::new(EncodeParams::second_life()).encode(&source)?;
     std::fs::write("upload.j2c", bytes)?;

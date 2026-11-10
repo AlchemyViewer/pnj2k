@@ -30,16 +30,20 @@ fn every_code_block_style_is_signalled_and_decodes() {
     let all = flags.iter().fold(BlockStyle::NONE, |a, &f| a | f);
     for style in flags.into_iter().chain([all]) {
         // Losslessly, every pass; and lossy in three layers, cut short.
-        let lossless = EncodeParams::new().reversible(true).block_style(style);
+        let lossless = EncodeParams::builder()
+            .reversible(true)
+            .block_style(style)
+            .build()
+            .unwrap();
         let bytes = Encoder::new(lossless).encode(&image).unwrap();
         assert_eq!(cod(&bytes)[8], style.bits());
         let (out, ..) = decode_all(&bytes, 0);
         assert_eq!(out, px, "{style:?}");
-        let lossy = EncodeParams::new().block_style(style).layers(&[
-            Layer::Bytes(1500),
-            Layer::Bytes(5000),
-            Layer::Bytes(15_000),
-        ]);
+        let lossy = EncodeParams::builder()
+            .block_style(style)
+            .layers(&[Layer::Bytes(1500), Layer::Bytes(5000), Layer::Bytes(15_000)])
+            .build()
+            .unwrap();
         let mut enc = Encoder::new(lossy);
         let bytes = enc.encode(&image).unwrap();
         let ends = enc.working.report.ends.clone();
@@ -62,10 +66,12 @@ fn wide_and_tall_code_blocks_round_trip() {
             BlockStyle::NONE,
             BlockStyle::BYPASS | BlockStyle::TERMINATE_ALL,
         ] {
-            let params = EncodeParams::new()
+            let params = EncodeParams::builder()
                 .reversible(true)
                 .code_blocks(bw, bh)
-                .block_style(style);
+                .block_style(style)
+                .build()
+                .unwrap();
             let bytes = Encoder::new(params).encode(&image).unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
             assert_eq!(
@@ -85,10 +91,12 @@ fn precincts_clip_their_code_blocks() {
     let (w, h) = (96u32, 80u32);
     let px = texture(w, h, 3, 10);
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
         .precincts(&[(5, 5), (4, 4)])
-        .progression(crate::Progression::Rpcl);
+        .progression(crate::Progression::Rpcl)
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params).encode(&image).unwrap();
     let (out, ..) = decode_all(&bytes, 0);
     assert_eq!(out, px);
@@ -111,11 +119,13 @@ fn progression_changes_must_give_every_packet() {
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
     // Five levels, six resolutions; three components; two layers.
     let with = |changes: &[ProgressionChange]| {
-        let params = EncodeParams::new()
+        let params = EncodeParams::builder()
             .reversible(true)
             .levels(5)
             .layers(&[Layer::Bytes(3000), Layer::All])
-            .progression_changes(changes);
+            .progression_changes(changes)
+            .build()
+            .unwrap();
         Encoder::new(params).encode(&image)
     };
     let change = ProgressionChange::new;
@@ -167,12 +177,15 @@ fn progression_changes_fill_one_poc_segment_and_no_more() {
         let comps = vec![ComponentRef::new(&px[..], 4, 4, 4); usize::from(count)];
         let with = |changes: usize| {
             let all = ProgressionChange::new(Progression::Rlcp, 0..33, 0..count, 1);
-            let params = EncodeParams::new()
+            EncodeParams::builder()
                 .reversible(true)
                 .colour_transform(Some(false))
                 .levels(1)
-                .progression_changes(&vec![all; changes]);
-            Encoder::new(params).encode_components(&Components::new(4, 4, &comps))
+                .progression_changes(&vec![all; changes])
+                .build()
+                .and_then(|params| {
+                    Encoder::new(params).encode_components(&Components::new(4, 4, &comps))
+                })
         };
         let bytes = with(most).unwrap();
         let pocs = main_segments(&bytes, 0xFF5F);
@@ -221,11 +234,13 @@ fn coc_names_its_component_in_16_bits_from_257_components() {
     for (count, index) in [(256u16, &[255u8][..]), (257, &[1, 0])] {
         let comps = vec![ComponentRef::new(&px[..], 4, 4, 4); usize::from(count)];
         let last = count - 1;
-        let params = EncodeParams::new()
+        let params = EncodeParams::builder()
             .reversible(true)
             .colour_transform(Some(false))
             .levels(2)
-            .component(last, ComponentParams::new().levels(1));
+            .component(last, ComponentParams::new().levels(1))
+            .build()
+            .unwrap();
         let bytes = Encoder::new(params)
             .encode_components(&Components::new(4, 4, &comps))
             .unwrap();

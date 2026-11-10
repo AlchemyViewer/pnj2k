@@ -734,9 +734,11 @@ fn a_colour_transform_over_mixed_depths_is_applied() {
 
     let (w, h) = (8u32, 8u32);
     let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 37 % 256) as u8).collect();
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
-        .colour_transform(Some(true));
+        .colour_transform(Some(true))
+        .build()
+        .unwrap();
     let mut b = Encoder::new(params)
         .encode(&ImageRef::new(&rgb, w, h, 3 * w as usize, 3))
         .unwrap();
@@ -790,10 +792,12 @@ fn a_colour_transform_joins_reversible_components_on_any_path() {
         .iter()
         .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(20, false))
         .collect();
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
         .levels(2)
-        .roi(Roi::new().rect(4, 4, 8, 8).components(&[0]));
+        .roi(Roi::new().rect(4, 4, 8, 8).components(&[0]))
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params)
         .encode_components(&Components::new(w, h, &comps))
         .unwrap();
@@ -1162,7 +1166,11 @@ fn regions_decode_as_the_whole_image_cropped() {
             channels,
         );
         for (reversible, fixed) in [(false, false), (false, true), (true, false)] {
-            let params = EncodeParams::second_life().reversible(reversible);
+            let params = EncodeParams::second_life()
+                .into_builder()
+                .reversible(reversible)
+                .build()
+                .unwrap();
             let bytes = Encoder::new(params).encode(&image).unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
             for reduce in 0..=cs.min_levels() {
@@ -1225,12 +1233,19 @@ fn flipped_rows_are_the_rows_last_first() {
     let (width, height) = (70, 45);
     let px = busy_image(width, height, 3, 11);
     let image = ImageRef::new(&px, width, height, width as usize * 3, 3);
-    let tiled = EncodeParams::new().tiles(Tiles::new(32, 32));
+    let tiled = EncodeParams::builder()
+        .tiles(Tiles::new(32, 32))
+        .build()
+        .unwrap();
     let mut decoder = Decoder::new();
     let mut compared = 0;
     for (name, params, missing) in [
         ("irreversible", EncodeParams::new(), false),
-        ("reversible", EncodeParams::new().reversible(true), false),
+        (
+            "reversible",
+            EncodeParams::builder().reversible(true).build().unwrap(),
+            false,
+        ),
         ("tiled", tiled.clone(), false),
         ("missing", tiled, true),
     ] {
@@ -1320,7 +1335,11 @@ fn a_region_decodes_only_the_code_blocks_it_needs() {
 
     let px = busy_image(512, 512, 3, 7);
     let image = ImageRef::new(&px, 512, 512, 512 * 3, 3);
-    let params = EncodeParams::second_life().reversible(true);
+    let params = EncodeParams::second_life()
+        .into_builder()
+        .reversible(true)
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params).encode(&image).unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let mut decoder = Decoder::new();
@@ -1556,7 +1575,11 @@ fn threaded_decodes_match_one_thread() {
         let stride = width as usize * usize::from(channels);
         let image = ImageRef::new(&px, width, height, stride, channels);
         for (reversible, fixed) in [(false, false), (false, true), (true, false)] {
-            let params = EncodeParams::second_life().reversible(reversible);
+            let params = EncodeParams::second_life()
+                .into_builder()
+                .reversible(reversible)
+                .build()
+                .unwrap();
             let bytes = Encoder::new(params).encode(&image).unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
             for reduce in 0..=cs.min_levels() {
@@ -1621,9 +1644,11 @@ fn tiles_start_the_threads_their_blocks_repay() {
     let px = busy_image(side, side, 1, 7);
     let comps = [ComponentRef::new(&*px, side, side, side as usize)];
     for (tiles, threaded) in [(8, false), (512, true)] {
-        let params = EncodeParams::new()
+        let params = EncodeParams::builder()
             .reversible(true)
-            .tiles(Tiles::new(tiles, tiles));
+            .tiles(Tiles::new(tiles, tiles))
+            .build()
+            .unwrap();
         let bytes = Encoder::new(params)
             .encode_components(&Components::new(side, side, &comps))
             .unwrap();
@@ -1699,10 +1724,12 @@ fn changing_tile_layouts_stays_within_the_layout_limit() {
     let pixels = [128u8; 64 * 64];
     let make = |levels, blocks| {
         Encoder::new(
-            EncodeParams::new()
+            EncodeParams::builder()
                 .reversible(true)
                 .levels(levels)
-                .code_blocks(blocks, blocks),
+                .code_blocks(blocks, blocks)
+                .build()
+                .unwrap(),
         )
         .encode(&ImageRef::new(&pixels, 64, 64, 64, 1))
         .unwrap()
@@ -1737,10 +1764,12 @@ fn an_oversized_kept_layout_goes_alone() {
 
     let pixels = [128u8; 64 * 64];
     let bytes = Encoder::new(
-        EncodeParams::new()
+        EncodeParams::builder()
             .reversible(true)
             .levels(0)
-            .code_blocks(4, 4),
+            .code_blocks(4, 4)
+            .build()
+            .unwrap(),
     )
     .encode(&ImageRef::new(&pixels, 64, 64, 64, 1))
     .unwrap();
@@ -1891,10 +1920,12 @@ fn threaded_cancellation_after_worker_progress_allows_reuse() {
     let side = 128;
     let pixels = busy_image(side, side, 1, 37);
     let bytes = Encoder::new(
-        EncodeParams::new()
+        EncodeParams::builder()
             .reversible(true)
             .levels(0)
-            .code_blocks(16, 16),
+            .code_blocks(16, 16)
+            .build()
+            .unwrap(),
     )
     .encode(&ImageRef::new(&pixels, side, side, side as usize, 1))
     .unwrap();
@@ -1978,8 +2009,11 @@ fn jp2_file(codestream: &[u8], components: u16, boxes: &[(&[u8; 4], Vec<u8>)]) -
 fn lossless(px: &[u8], channels: u8) -> Vec<u8> {
     use crate::{Content, EncodeParams, Encoder, ImageRef};
     let params = EncodeParams::second_life()
+        .into_builder()
         .reversible(true)
-        .content(Content::Data);
+        .content(Content::Data)
+        .build()
+        .unwrap();
     let image = ImageRef::new(px, 8, 8, 8 * usize::from(channels), channels);
     Encoder::new(params).encode(&image).unwrap()
 }

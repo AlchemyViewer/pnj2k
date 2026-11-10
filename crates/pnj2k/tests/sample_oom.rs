@@ -81,8 +81,8 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
     let pixels: Vec<u8> = (0..SAMPLES).map(|i| (i % 256) as u8).collect();
     if matches!(case, "plane32" | "line32") {
         let samples: Vec<u16> = pixels.iter().map(|&v| u16::from(v) * 257).collect();
-        let component = ComponentRef::new(&samples[..], WIDTH, HEIGHT, WIDTH as usize);
-        let bytes = Encoder::new(EncodeParams::new().reversible(true))
+        let component = ComponentRef::new(&*samples, WIDTH, HEIGHT, WIDTH as usize);
+        let bytes = Encoder::new(EncodeParams::builder().reversible(true).build().unwrap())
             .encode_components(&Components::new(WIDTH, HEIGHT, &[component]))
             .unwrap();
         let size = if case == "plane32" {
@@ -92,7 +92,7 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
         };
         return (bytes, size, 1);
     }
-    let mut params = EncodeParams::new().reversible(case != "line_float");
+    let mut params = EncodeParams::builder().reversible(case != "line_float");
     let (size, occurrence, channels) = match case {
         "icc" => {
             const ENTRIES: usize = 65536;
@@ -155,7 +155,9 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
         channels as u8,
     );
     (
-        Encoder::new(params).encode(&image).unwrap(),
+        Encoder::new(params.build().unwrap())
+            .encode(&image)
+            .unwrap(),
         size,
         occurrence,
     )

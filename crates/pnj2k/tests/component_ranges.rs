@@ -8,9 +8,11 @@ use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, Im
 /// `10 * (c + 1)`.
 fn four_components() -> Vec<u8> {
     let pixels: Vec<u8> = (0..8 * 8).flat_map(|_| [10, 20, 30, 40]).collect();
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
-        .colour_transform(Some(false));
+        .colour_transform(Some(false))
+        .build()
+        .unwrap();
     Encoder::new(params)
         .encode(&ImageRef::new(&pixels, 8, 8, 8 * 4, 4))
         .unwrap()

@@ -51,7 +51,7 @@ fn every_precision_round_trips_losslessly_where_part_1_describes_it() {
             let (w, h) = (23, 17);
             let data = samples(w, h, bits, signed);
             let (_, got) = round_trip(
-                EncodeParams::new().reversible(true),
+                EncodeParams::builder().reversible(true).build().unwrap(),
                 w,
                 h,
                 bits,
@@ -72,12 +72,28 @@ fn deep_components_round_trip_where_their_coefficients_fit() {
         .iter()
         .map(|&v| v + (1 << 36))
         .collect();
-    let (_, got) = round_trip(EncodeParams::new().reversible(true), w, h, 38, true, &data).unwrap();
+    let (_, got) = round_trip(
+        EncodeParams::builder().reversible(true).build().unwrap(),
+        w,
+        h,
+        38,
+        true,
+        &data,
+    )
+    .unwrap();
     assert_eq!(got, data);
     // Over its whole range, a 38-bit component needs more magnitude
     // bit-planes than QCD's guard bits and exponent describe.
     let full = samples(w, h, 38, true);
-    let err = round_trip(EncodeParams::new().reversible(true), w, h, 38, true, &full).unwrap_err();
+    let err = round_trip(
+        EncodeParams::builder().reversible(true).build().unwrap(),
+        w,
+        h,
+        38,
+        true,
+        &full,
+    )
+    .unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter(ref m) if m.contains("guard bits")),
         "{err}"
@@ -116,8 +132,10 @@ fn a_step_too_fine_for_32_bits_codes_in_64() {
     // 2^-26 of the range: magnitudes past 31 bits with their fraction bits.
     let (w, h) = (16u32, 16u32);
     let data = samples(w, h, 8, false);
-    let fine =
-        EncodeParams::new().quantisation(Quantisation::new().step(1.0 / f64::from(1u32 << 26)));
+    let fine = EncodeParams::builder()
+        .quantisation(Quantisation::new().step(1.0 / f64::from(1u32 << 26)))
+        .build()
+        .unwrap();
     let (_, got) = round_trip(fine, w, h, 8, false, &data).unwrap();
     // So fine a step leaves only the transform's rounding.
     for (a, b) in data.iter().zip(&got) {
@@ -151,9 +169,11 @@ fn the_smallest_step_encodes() {
     // divided by its square root keeps above 0.
     let (w, h) = (16u32, 16u32);
     let data = samples(w, h, 8, false);
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .levels(32)
-        .quantisation(Quantisation::new().step(f64::from_bits(1)));
+        .quantisation(Quantisation::new().step(f64::from_bits(1)))
+        .build()
+        .unwrap();
     let (_, got) = round_trip(params, w, h, 8, false, &data).unwrap();
     for (a, b) in data.iter().zip(&got) {
         assert!((a - b).abs() <= 1, "{a} against {b}");
@@ -177,8 +197,10 @@ fn derived_quantisation_signals_one_step_and_decodes() {
     let (w, h) = (64u32, 48u32);
     let px = texture(w, h, 3, 6);
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
-    let derived =
-        EncodeParams::new().quantisation(Quantisation::new().style(QuantisationStyle::Derived));
+    let derived = EncodeParams::builder()
+        .quantisation(Quantisation::new().style(QuantisationStyle::Derived))
+        .build()
+        .unwrap();
     let bytes = Encoder::new(derived).encode(&image).unwrap();
     let q = qcd(&bytes);
     assert_eq!(q[0] & 0x1F, 1, "scalar derived");
@@ -192,9 +214,11 @@ fn derived_quantisation_signals_one_step_and_decodes() {
         "derived {a} dB, expounded {b} dB"
     );
     // Its reversible components need no steps.
-    let lossless = EncodeParams::new()
+    let lossless = EncodeParams::builder()
         .reversible(true)
-        .quantisation(Quantisation::new().style(QuantisationStyle::Derived));
+        .quantisation(Quantisation::new().style(QuantisationStyle::Derived))
+        .build()
+        .unwrap();
     let bytes = Encoder::new(lossless).encode(&image).unwrap();
     assert_eq!(qcd(&bytes)[0] & 0x1F, 0);
     let (out, ..) = decode_all(&bytes, 0);

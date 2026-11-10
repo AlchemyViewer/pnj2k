@@ -127,7 +127,7 @@ fn pnj2k_params(name: &str) -> Option<EncodeParams> {
     // Options join with '+'; chroma weights by level with '/'.
     let mut parts = name.split('+');
     let base = parts.next()?;
-    let mut p = EncodeParams::second_life();
+    let mut p = EncodeParams::second_life().into_builder();
     match base {
         "pnj2k" => {}
         "pnj2k-off" => p = p.weighting(Weighting::Off),
@@ -165,7 +165,7 @@ fn pnj2k_params(name: &str) -> Option<EncodeParams> {
             _ => return None,
         }
     }
-    Some(p)
+    p.build().ok()
 }
 
 /// Each layer's byte target, as the viewer's upload sets them for an image

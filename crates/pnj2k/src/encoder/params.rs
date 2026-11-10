@@ -436,7 +436,7 @@ impl ComponentParams {
         self
     }
 
-    /// Code-block width and height, as [`EncodeParams::code_blocks`].
+    /// Code-block width and height, as [`EncodeParamsBuilder::code_blocks`].
     #[must_use]
     pub fn code_blocks(mut self, width: u32, height: u32) -> Self {
         self.code_blocks = Some((width, height));
@@ -450,7 +450,7 @@ impl ComponentParams {
         self
     }
 
-    /// Precinct sizes, as [`EncodeParams::precincts`].
+    /// Precinct sizes, as [`EncodeParamsBuilder::precincts`].
     #[must_use]
     pub fn precincts(mut self, exponents: &[(u8, u8)]) -> Self {
         self.precincts = Some(exponents.to_vec());
@@ -509,23 +509,34 @@ impl Roi {
     }
 }
 
-/// Encoding parameters for Part 1, set through builder methods.
+/// Encoding parameters for Part 1, each within its own range.
+///
 /// [`new`](Self::new) and [`Default`] use the usual Part 1 defaults.
 /// [`second_life`](Self::second_life) uses the profile streamed by
-/// Second Life viewers. Builder methods override either preset.
+/// Second Life viewers. [`builder`](Self::builder) starts from the
+/// defaults and [`into_builder`](Self::into_builder) from a preset, to set
+/// others; [`EncodeParamsBuilder::build`] checks them.
+///
+/// # Examples
 ///
 /// ```
 /// use pnj2k::{EncodeParams, Layer, Progression};
 ///
-/// let params = EncodeParams::new()
+/// let params = EncodeParams::builder()
 ///     .levels(6)
 ///     .code_blocks(32, 32)
 ///     .progression(Progression::Rpcl)
-///     .layers(&[Layer::Bytes(20_000), Layer::All]);
+///     .layers(&[Layer::Bytes(20_000), Layer::All])
+///     .build()?;
 /// let texture = EncodeParams::second_life()
+///     .into_builder()
 ///     .content(pnj2k::Content::Data)
-///     .comment("uploaded by pnj2k");
+///     .comment("uploaded by pnj2k")
+///     .build()?;
+/// // A parameter outside its range is refused before any encode.
+/// assert!(EncodeParams::builder().levels(33).build().is_err());
 /// # let _ = (params, texture);
+/// # Ok::<(), pnj2k::Error>(())
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -636,24 +647,80 @@ impl EncodeParams {
         }
     }
 
+    /// A builder that starts from the usual Part 1 defaults,
+    /// [`new`](Self::new)'s.
+    #[must_use]
+    pub fn builder() -> EncodeParamsBuilder {
+        Self::new().into_builder()
+    }
+
+    /// A builder that starts from these parameters: a preset's, to change
+    /// some of them.
+    #[must_use]
+    pub fn into_builder(self) -> EncodeParamsBuilder {
+        EncodeParamsBuilder { params: self }
+    }
+}
+
+/// Builds [`EncodeParams`], from [`EncodeParams::builder`] or
+/// [`EncodeParams::into_builder`].
+///
+/// Each method sets one parameter and [`build`](Self::build) checks them
+/// all, so that an [`Encoder`](crate::Encoder) holds only parameters some
+/// image can be encoded with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncodeParamsBuilder {
+    params: EncodeParams,
+}
+
+impl EncodeParamsBuilder {
+    /// The parameters, each checked against its own range.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`], its message naming which, for a
+    /// parameter outside its own range whatever the image:
+    ///
+    /// - tiles of no samples, more than 32 decomposition levels, code-blocks
+    ///   or precincts outside the sizes Part 1 has, a quantisation step that
+    ///   is not finite and positive or more than 7 guard bits, for the image
+    ///   or a component;
+    /// - no or more than 65,535 layers, a layer's slope or PSNR that is not
+    ///   a finite number, or a rate that is not finite and positive;
+    /// - a progression change that holds no packet or passes Part 1's
+    ///   limits, or more changes than one POC marker segment holds;
+    /// - packed packet headers in both the main header and the tile-part
+    ///   headers;
+    /// - a quality cap that is negative or not finite;
+    /// - a comment with a character ISO/IEC 8859-15 does not have, or
+    ///   longer than 65,531 bytes;
+    /// - a region of interest mask whose values are not its width times its
+    ///   height.
+    ///
+    /// What depends on the image is checked when it is encoded.
+    pub fn build(self) -> Result<EncodeParams, Error> {
+        self.params.check()?;
+        Ok(self.params)
+    }
+
     /// The tile grid; one tile over the whole image by default.
     #[must_use]
     pub fn tiles(mut self, tiles: Tiles) -> Self {
-        self.tiles = Some(tiles);
+        self.params.tiles = Some(tiles);
         self
     }
 
     /// How tiles are split into tile-parts.
     #[must_use]
     pub fn tile_parts(mut self, tile_parts: TileParts) -> Self {
-        self.tile_parts = tile_parts;
+        self.params.tile_parts = tile_parts;
         self
     }
 
     /// How layers' bytes are shared out among tiles.
     #[must_use]
     pub fn tile_allocation(mut self, allocation: TileAllocation) -> Self {
-        self.allocation = allocation;
+        self.params.allocation = allocation;
         self
     }
 
@@ -662,7 +729,7 @@ impl EncodeParams {
     /// across.
     #[must_use]
     pub fn levels(mut self, levels: u8) -> Self {
-        self.levels = levels;
+        self.params.levels = levels;
         self
     }
 
@@ -672,7 +739,7 @@ impl EncodeParams {
     /// quality cap does not apply.
     #[must_use]
     pub fn reversible(mut self, reversible: bool) -> Self {
-        self.reversible = reversible;
+        self.params.reversible = reversible;
         self
     }
 
@@ -682,7 +749,7 @@ impl EncodeParams {
     /// components that cannot take it is refused.
     #[must_use]
     pub fn colour_transform(mut self, mct: Option<bool>) -> Self {
-        self.colour_transform = mct;
+        self.params.colour_transform = mct;
         self
     }
 
@@ -690,14 +757,14 @@ impl EncodeParams {
     /// at most 4096 samples. A precinct smaller than a code-block clips it.
     #[must_use]
     pub fn code_blocks(mut self, width: u32, height: u32) -> Self {
-        self.code_blocks = (width, height);
+        self.params.code_blocks = (width, height);
         self
     }
 
     /// Code-block coding style.
     #[must_use]
     pub fn block_style(mut self, style: BlockStyle) -> Self {
-        self.block_style = style;
+        self.params.block_style = style;
         self
     }
 
@@ -710,7 +777,7 @@ impl EncodeParams {
     /// precinct.
     #[must_use]
     pub fn precincts(mut self, exponents: &[(u8, u8)]) -> Self {
-        self.precincts = exponents.to_vec();
+        self.params.precincts = exponents.to_vec();
         self
     }
 
@@ -718,7 +785,7 @@ impl EncodeParams {
     /// guard bits of both.
     #[must_use]
     pub fn quantisation(mut self, quantisation: Quantisation) -> Self {
-        self.quantisation = quantisation;
+        self.params.quantisation = quantisation;
         self
     }
 
@@ -726,9 +793,13 @@ impl EncodeParams {
     /// image's, replacing any set before for it.
     #[must_use]
     pub fn component(mut self, component: u16, params: ComponentParams) -> Self {
-        match self.components.binary_search_by_key(&component, |e| e.0) {
-            Ok(i) => self.components[i].1 = params,
-            Err(i) => self.components.insert(i, (component, params)),
+        match self
+            .params
+            .components
+            .binary_search_by_key(&component, |e| e.0)
+        {
+            Ok(i) => self.params.components[i].1 = params,
+            Err(i) => self.params.components.insert(i, (component, params)),
         }
         self
     }
@@ -736,7 +807,7 @@ impl EncodeParams {
     /// The progression order.
     #[must_use]
     pub fn progression(mut self, progression: Progression) -> Self {
-        self.progression = progression;
+        self.params.progression = progression;
         self
     }
 
@@ -744,14 +815,14 @@ impl EncodeParams {
     /// none by default.
     #[must_use]
     pub fn progression_changes(mut self, changes: &[ProgressionChange]) -> Self {
-        self.progression_changes = changes.to_vec();
+        self.params.progression_changes = changes.to_vec();
         self
     }
 
     /// The quality layers, one per target, 1 to 65,535 of them.
     #[must_use]
     pub fn layers(mut self, targets: &[Layer]) -> Self {
-        self.layers = Layers::Targets(targets.to_vec());
+        self.params.layers = Layers::Targets(targets.to_vec());
         self
     }
 
@@ -760,14 +831,14 @@ impl EncodeParams {
     /// must be finite and positive.
     #[must_use]
     pub fn rate(mut self, rate: f64) -> Self {
-        self.layers = Layers::SecondLife { rate };
+        self.params.layers = Layers::SecondLife { rate };
         self
     }
 
     /// Optional markers and marker segments.
     #[must_use]
     pub fn markers(mut self, markers: Markers) -> Self {
-        self.markers = markers;
+        self.params.markers = markers;
         self
     }
 
@@ -777,9 +848,9 @@ impl EncodeParams {
     #[must_use]
     pub fn packet_lengths(mut self, plt: bool) -> Self {
         if plt {
-            self.markers |= Markers::PLT;
+            self.params.markers |= Markers::PLT;
         } else {
-            self.markers = Markers(self.markers.0 & !Markers::PLT.0);
+            self.params.markers = Markers(self.params.markers.0 & !Markers::PLT.0);
         }
         self
     }
@@ -787,14 +858,14 @@ impl EncodeParams {
     /// The restrictions the codestream declares and keeps to.
     #[must_use]
     pub fn profile(mut self, profile: Profile) -> Self {
-        self.profile = profile;
+        self.params.profile = profile;
         self
     }
 
     /// A region of interest, prioritised by maxshift (see [`Roi`]).
     #[must_use]
     pub fn roi(mut self, roi: Roi) -> Self {
-        self.roi = Some(roi);
+        self.params.roi = Some(roi);
         self
     }
 
@@ -803,7 +874,7 @@ impl EncodeParams {
     /// boxes come on top of them.
     #[must_use]
     pub fn jp2(mut self, jp2: Jp2) -> Self {
-        self.jp2 = Some(jp2);
+        self.params.jp2 = Some(jp2);
         self
     }
 
@@ -812,7 +883,7 @@ impl EncodeParams {
     /// then vertical; one pair per component, or none.
     #[must_use]
     pub fn registration(mut self, offsets: &[(u16, u16)]) -> Self {
-        self.registration = offsets.to_vec();
+        self.params.registration = offsets.to_vec();
         self
     }
 
@@ -822,7 +893,7 @@ impl EncodeParams {
     /// in it.
     #[must_use]
     pub fn comment(mut self, text: &str) -> Self {
-        self.comments.push((
+        self.params.comments.push((
             1,
             text.chars()
                 .map(|c| crate::latin9::encode(c).ok_or(c))
@@ -836,7 +907,7 @@ impl EncodeParams {
     /// encode refuses more than 65,531 bytes.
     #[must_use]
     pub fn comment_bytes(mut self, text: &[u8]) -> Self {
-        self.comments.push((1, Ok(text.to_vec())));
+        self.params.comments.push((1, Ok(text.to_vec())));
         self
     }
 
@@ -844,28 +915,28 @@ impl EncodeParams {
     /// 0). An encode refuses more than 65,531 bytes.
     #[must_use]
     pub fn binary_comment(mut self, data: &[u8]) -> Self {
-        self.comments.push((0, Ok(data.to_vec())));
+        self.params.comments.push((0, Ok(data.to_vec())));
         self
     }
 
     /// What the image holds.
     #[must_use]
     pub fn content(mut self, content: Content) -> Self {
-        self.content = content;
+        self.params.content = content;
         self
     }
 
     /// How errors are weighted.
     #[must_use]
     pub fn weighting(mut self, weighting: Weighting) -> Self {
-        self.weighting = weighting;
+        self.params.weighting = weighting;
         self
     }
 
     /// Whether the image's rows run bottom to top, as OpenGL's do.
     #[must_use]
     pub fn flip_rows(mut self, flip: bool) -> Self {
-        self.flip_rows = flip;
+        self.params.flip_rows = flip;
         self
     }
 
@@ -881,7 +952,7 @@ impl EncodeParams {
     /// The same parameters so encode an image whatever its alpha holds.
     #[must_use]
     pub fn drop_opaque_alpha(mut self, drop: bool) -> Self {
-        self.drop_opaque_alpha = drop;
+        self.params.drop_opaque_alpha = drop;
         self
     }
 
@@ -895,7 +966,7 @@ impl EncodeParams {
     /// used as opaque or masked content. Applies only to interleaved 8-bit images.
     #[must_use]
     pub fn fill_transparent(mut self, fill: bool) -> Self {
-        self.fill_transparent = fill;
+        self.params.fill_transparent = fill;
         self
     }
 
@@ -905,7 +976,7 @@ impl EncodeParams {
     /// times the image's and 2048 by 2048 together.
     #[must_use]
     pub fn resize(mut self, width: u32, height: u32) -> Self {
-        self.size = Some((width, height));
+        self.params.size = Some((width, height));
         self
     }
 
@@ -915,12 +986,53 @@ impl EncodeParams {
     /// within about a factor of two of the estimate.
     ///
     /// The cap uses unweighted image error, independent of [`Weighting`].
-    /// `None`, the default for [`new`](Self::new), fills layers to their
+    /// `None`, the default for [`EncodeParams::new`], fills layers to their
     /// targets. The Second Life preset sets a cap by default.
     /// The value must be finite and non-negative. Lossless encoding ignores it.
     #[must_use]
     pub fn quality_cap(mut self, mse: Option<f64>) -> Self {
-        self.quality_cap = mse;
+        self.params.quality_cap = mse;
+        self
+    }
+}
+
+impl EncodeParamsBuilder {
+    /// Squared error weights for the chroma components' high-pass bands of
+    /// decomposition levels 1 to 5, in place of [`Weighting`]'s, for
+    /// measuring weightings. Outside semantic versioning, behind the
+    /// `unstable-measure` feature.
+    #[cfg(feature = "unstable-measure")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
+    #[must_use]
+    pub fn chroma_weights(mut self, weights: Option<[f64; 5]>) -> Self {
+        self.params.chroma_weights = weights;
+        self
+    }
+
+    /// Whether passes no layer can take go uncoded, as they do by default,
+    /// for measuring what leaving them out changes. Outside semantic
+    /// versioning, behind the `unstable-measure` feature.
+    #[cfg(feature = "unstable-measure")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
+    #[must_use]
+    pub fn pass_skipping(mut self, on: bool) -> Self {
+        self.params.skip_passes = on;
+        self
+    }
+
+    /// Whether code-blocks are coded with selective arithmetic coding
+    /// bypass: [`BlockStyle::BYPASS`], added to or taken from the image's
+    /// style. Outside semantic versioning, behind the `unstable-measure`
+    /// feature.
+    #[cfg(feature = "unstable-measure")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
+    #[must_use]
+    pub fn bypass(mut self, on: bool) -> Self {
+        self.params.block_style = if on {
+            self.params.block_style | BlockStyle::BYPASS
+        } else {
+            BlockStyle(self.params.block_style.0 & !BlockStyle::BYPASS.0)
+        };
         self
     }
 }
@@ -1098,47 +1210,6 @@ const MAX_COMMENT: usize = 65535 - 4;
 /// bytes, or 9 where the image has more than 256 components.
 pub(crate) const MAX_PROGRESSION_CHANGES: usize = (65_535 - 2) / 7;
 pub(crate) const MAX_WIDE_PROGRESSION_CHANGES: usize = (65_535 - 2) / 9;
-
-impl EncodeParams {
-    /// Squared error weights for the chroma components' high-pass bands of
-    /// decomposition levels 1 to 5, in place of [`Weighting`]'s, for
-    /// measuring weightings. Outside semantic versioning, behind the
-    /// `unstable-measure` feature.
-    #[cfg(feature = "unstable-measure")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
-    #[must_use]
-    pub fn chroma_weights(mut self, weights: Option<[f64; 5]>) -> Self {
-        self.chroma_weights = weights;
-        self
-    }
-
-    /// Whether passes no layer can take go uncoded, as they do by default,
-    /// for measuring what leaving them out changes. Outside semantic
-    /// versioning, behind the `unstable-measure` feature.
-    #[cfg(feature = "unstable-measure")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
-    #[must_use]
-    pub fn pass_skipping(mut self, on: bool) -> Self {
-        self.skip_passes = on;
-        self
-    }
-
-    /// Whether code-blocks are coded with selective arithmetic coding
-    /// bypass: [`BlockStyle::BYPASS`], added to or taken from the image's
-    /// style. Outside semantic versioning, behind the `unstable-measure`
-    /// feature.
-    #[cfg(feature = "unstable-measure")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
-    #[must_use]
-    pub fn bypass(mut self, on: bool) -> Self {
-        self.block_style = if on {
-            self.block_style | BlockStyle::BYPASS
-        } else {
-            BlockStyle(self.block_style.0 & !BlockStyle::BYPASS.0)
-        };
-        self
-    }
-}
 
 impl EncodeParams {
     /// These parameters less what they say of component `c` alone: the

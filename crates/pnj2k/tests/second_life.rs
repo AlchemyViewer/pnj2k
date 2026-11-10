@@ -10,7 +10,7 @@
 //! With `PNJ2K_SECOND_LIFE_RECORD` set, the test prints the table instead
 //! of checking it.
 
-use pnj2k::{Content, EncodeParams, Encoder, ImageRef, Weighting};
+use pnj2k::{Content, EncodeParams, EncodeParamsBuilder, Encoder, ImageRef, Weighting};
 
 /// What a generated image's last channel holds, when it has 2 or 4.
 #[derive(Clone, Copy)]
@@ -81,7 +81,7 @@ fn case(
     (w, h): (u32, u32),
     channels: u8,
     alpha: Alpha,
-    params: EncodeParams,
+    params: EncodeParamsBuilder,
 ) -> Case {
     Case {
         name: name.into(),
@@ -89,7 +89,7 @@ fn case(
         h,
         channels,
         alpha,
-        params,
+        params: params.build().unwrap(),
     }
 }
 
@@ -103,7 +103,7 @@ fn content_name(c: Content) -> &'static str {
 }
 
 fn cases() -> Vec<Case> {
-    let sl = EncodeParams::second_life;
+    let sl = || EncodeParams::second_life().into_builder();
     let mut out = Vec::new();
     let contents = [Content::Colour, Content::Data, Content::Normal];
     // Small images, where the layers are mostly headers: every channel
@@ -213,7 +213,7 @@ fn cases() -> Vec<Case> {
         }
     }
     // The other levers, each alone and some together.
-    let levers: Vec<(&str, EncodeParams)> = vec![
+    let levers: Vec<(&str, EncodeParamsBuilder)> = vec![
         ("plt", sl().packet_lengths(true)),
         ("plt lossless", sl().packet_lengths(true).reversible(true)),
         ("comment", sl().comment("Second Life upload, été")),

@@ -9,8 +9,10 @@ fn the_most_layers_there_can_be_are_all_reached() {
     let grey = [128u8; 8 * 8];
     let most = usize::from(u16::MAX);
     let bytes = Encoder::new(
-        EncodeParams::new()
-            .layers(&vec![Layer::All; most]),
+        EncodeParams::builder()
+            .layers(&vec![Layer::All; most])
+            .build()
+            .unwrap(),
     )
     .encode(&ImageRef::new(&grey, 8, 8, 8, 1))
     .unwrap();

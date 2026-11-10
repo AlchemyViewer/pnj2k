@@ -42,11 +42,13 @@ fn check(bytes: &[u8]) {
 fn fuzz_oracles_cover_full_truncated_and_damaged_codestreams() {
     let pixels: Vec<u8> = (0..32 * 24).map(|n| (n * 37) as u8).collect();
     let mut bytes = Encoder::new(
-        EncodeParams::new()
+        EncodeParams::builder()
             .reversible(true)
             .levels(2)
             .code_blocks(8, 8)
-            .layers(&[Layer::Bytes(250), Layer::All]),
+            .layers(&[Layer::Bytes(250), Layer::All])
+            .build()
+            .unwrap(),
     )
     .encode(&ImageRef::new(&pixels, 32, 24, 32, 1))
     .unwrap();
@@ -64,8 +66,14 @@ fn region_oracle_checks_empty_subsampled_regions() {
         ComponentRef::new(&first[..], 4, 4, 4).subsampling(2, 2),
         ComponentRef::new(&second[..], 2, 2, 2).subsampling(3, 3),
     ];
-    let bytes = Encoder::new(EncodeParams::new().reversible(true).levels(1))
-        .encode_components(&Components::new(8, 8, &components).offset(1, 1))
-        .unwrap();
+    let bytes = Encoder::new(
+        EncodeParams::builder()
+            .reversible(true)
+            .levels(1)
+            .build()
+            .unwrap(),
+    )
+    .encode_components(&Components::new(8, 8, &components).offset(1, 1))
+    .unwrap();
     check(&bytes);
 }

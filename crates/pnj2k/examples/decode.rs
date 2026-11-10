@@ -114,11 +114,13 @@ mod tests {
     fn an_unsupported_colour_space_is_written_unconverted() {
         let pixels = [10u8, 20, 30, 40, 50, 60];
         let mut bytes = Encoder::new(
-            EncodeParams::new()
+            EncodeParams::builder()
                 .reversible(true)
                 .levels(0)
                 .colour_transform(Some(false))
-                .jp2(Jp2::new().colour(Colour::SRGB)),
+                .jp2(Jp2::new().colour(Colour::SRGB))
+                .build()
+                .unwrap(),
         )
         .encode(&ImageRef::new(&pixels, 2, 1, 6, 3))
         .unwrap();
@@ -143,10 +145,12 @@ mod tests {
             ComponentRef::new(&cb[..], 1, 1, 1).subsampling(2, 1),
             ComponentRef::new(&cr[..], 1, 1, 1).subsampling(2, 1),
         ];
-        let params = EncodeParams::new()
+        let params = EncodeParams::builder()
             .reversible(true)
             .levels(0)
-            .jp2(Jp2::new().colour(Colour::SYCC));
+            .jp2(Jp2::new().colour(Colour::SYCC))
+            .build()
+            .unwrap();
         let bytes = Encoder::new(params)
             .encode_components(&Components::new(2, 1, &components))
             .unwrap();

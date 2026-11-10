@@ -22,7 +22,7 @@ fn psnr_targets_land_near_their_decibels() {
         let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
         let goals = [32.0, 38.0, 44.0];
         let layers: Vec<Layer> = goals.iter().map(|&db| Layer::Psnr(db)).collect();
-        let bytes = Encoder::new(EncodeParams::new().layers(&layers))
+        let bytes = Encoder::new(EncodeParams::builder().layers(&layers).build().unwrap())
             .encode(&image)
             .unwrap();
         let mut last = 0.0;
@@ -53,9 +53,11 @@ fn psnr_targets_weigh_every_precision_against_its_peak() {
         ComponentRef::new(&*b, w, h, w as usize).precision(12, false),
     ];
     let image = Components::new(w, h, &comps);
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .colour_transform(Some(false))
-        .layers(&[Layer::Psnr(40.0)]);
+        .layers(&[Layer::Psnr(40.0)])
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params).encode_components(&image).unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
@@ -90,7 +92,7 @@ fn slope_targets_take_more_passes_as_they_fall() {
         Layer::Slope(slope(4.0)),
         Layer::Slope(slope(1.0)),
     ];
-    let mut enc = Encoder::new(EncodeParams::new().layers(&layers));
+    let mut enc = Encoder::new(EncodeParams::builder().layers(&layers).build().unwrap());
     let bytes = enc.encode(&image).unwrap();
     let ends = enc.working.report.ends.clone();
     assert!(ends.windows(2).all(|e| e[0] < e[1]), "{ends:?}");
@@ -118,7 +120,13 @@ fn targets_of_every_kind_mix_and_never_rise() {
         Layer::Psnr(45.0),
         Layer::All,
     ];
-    let mut enc = Encoder::new(EncodeParams::new().reversible(true).layers(&layers));
+    let mut enc = Encoder::new(
+        EncodeParams::builder()
+            .reversible(true)
+            .layers(&layers)
+            .build()
+            .unwrap(),
+    );
     let bytes = enc.encode(&image).unwrap();
     let report = enc.working.report.clone();
     assert!(

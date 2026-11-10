@@ -785,9 +785,15 @@ mod tests {
         use crate::{EncodeParams, Encoder, ImageRef, Mode};
 
         let pixels = [128u8; 64 * 64];
-        let bytes = Encoder::new(EncodeParams::new().reversible(true).levels(2))
-            .encode(&ImageRef::new(&pixels, 64, 64, 64, 1))
-            .unwrap();
+        let bytes = Encoder::new(
+            EncodeParams::builder()
+                .reversible(true)
+                .levels(2)
+                .build()
+                .unwrap(),
+        )
+        .encode(&ImageRef::new(&pixels, 64, 64, 64, 1))
+        .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let (p, rect) = (cs.tile_params(0), cs.siz.tile_rect(0));
         let lay = |tile: &mut Tile, limit: u64| {

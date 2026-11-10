@@ -17,9 +17,11 @@ fn a_tile_of_no_packets_writes_no_plt_or_ppt() {
     let components = [ComponentRef::new(&sample[..], 1, 1, 1).subsampling(2, 1)];
     let image = Components::new(2, 1, &components);
     for markers in [Markers::PLT, Markers::PPT, Markers::PLT | Markers::PPT] {
-        let params = EncodeParams::new()
+        let params = EncodeParams::builder()
             .tiles(Tiles::new(1, 1))
-            .markers(markers);
+            .markers(markers)
+            .build()
+            .unwrap();
         let bytes = Encoder::new(params).encode_components(&image).unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         assert_eq!(cs.info().tiles, 2);

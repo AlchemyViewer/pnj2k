@@ -49,7 +49,11 @@ fn a_region_of_interest_comes_first_and_decodes_whole() {
     let r = (64, 48, 48, 40);
     let roi = Roi::new().rect(r.0, r.1, r.2, r.3);
     // Losslessly, every sample back.
-    let lossless = EncodeParams::new().reversible(true).roi(roi.clone());
+    let lossless = EncodeParams::builder()
+        .reversible(true)
+        .roi(roi.clone())
+        .build()
+        .unwrap();
     let bytes = Encoder::new(lossless).encode(&image).unwrap();
     let shifts = rgn(&bytes);
     assert_eq!(shifts.len(), 3, "{shifts:?}");
@@ -57,19 +61,27 @@ fn a_region_of_interest_comes_first_and_decodes_whole() {
     let (out, ..) = decode_all(&bytes, 0);
     assert_eq!(out, px);
     // A region off the image shifts nothing.
-    let off = EncodeParams::new()
+    let off = EncodeParams::builder()
         .reversible(true)
-        .roi(Roi::new().rect(w, 0, 10, 10));
-    let plain = Encoder::new(EncodeParams::new().reversible(true))
+        .roi(Roi::new().rect(w, 0, 10, 10))
+        .build()
+        .unwrap();
+    let plain = Encoder::new(EncodeParams::builder().reversible(true).build().unwrap())
         .encode(&image)
         .unwrap();
     assert_eq!(Encoder::new(off).encode(&image).unwrap(), plain);
     // At a small budget the region takes it first.
     let budget = [Layer::Bytes(6_000)];
-    let with = Encoder::new(EncodeParams::new().layers(&budget).roi(roi))
-        .encode(&image)
-        .unwrap();
-    let without = Encoder::new(EncodeParams::new().layers(&budget))
+    let with = Encoder::new(
+        EncodeParams::builder()
+            .layers(&budget)
+            .roi(roi)
+            .build()
+            .unwrap(),
+    )
+    .encode(&image)
+    .unwrap();
+    let without = Encoder::new(EncodeParams::builder().layers(&budget).build().unwrap())
         .encode(&image)
         .unwrap();
     let (a, ..) = decode_all(&with, 0);
@@ -108,11 +120,13 @@ fn a_region_by_mask_on_some_components_off_the_origin() {
         })
         .collect();
     let roi = Roi::new().mask(w, h, disc).components(&[1]);
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
         .tiles(Tiles::new(32, 32).offset(1, 1))
         .colour_transform(Some(false))
-        .roi(roi);
+        .roi(roi)
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params).encode_components(&image).unwrap();
     let shifts = rgn(&bytes);
     assert_eq!(shifts.len(), 1);
@@ -139,9 +153,11 @@ fn a_region_of_interest_keeps_to_profile_0() {
     let (w, h) = (128u32, 128u32);
     let px = texture(w, h, 1, 24);
     let image = ImageRef::new(&px, w, h, w as usize, 1);
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .profile(Profile::Zero)
-        .roi(Roi::new().rect(10, 10, 30, 30));
+        .roi(Roi::new().rect(10, 10, 30, 30))
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params).encode(&image).unwrap();
     let shifts = rgn(&bytes);
     assert!(shifts[0].1 <= 37);
@@ -151,7 +167,7 @@ fn a_region_of_interest_keeps_to_profile_0() {
     // A region on a component the image lacks, and a mask of another size.
     let refused = |roi: Roi| {
         matches!(
-            Encoder::new(EncodeParams::new().roi(roi)).encode(&image),
+            Encoder::new(EncodeParams::builder().roi(roi).build().unwrap()).encode(&image),
             Err(Error::InvalidParameter(_))
         )
     };
@@ -172,13 +188,15 @@ fn a_packet_adds_at_most_164_passes_to_a_block() {
     let comps = [ComponentRef::new(&*samples, w, h, w as usize).precision(30, false)];
     let image = Components::new(w, h, &comps);
     let params = |layers: &[Layer]| {
-        EncodeParams::new()
+        EncodeParams::builder()
             .reversible(true)
             .levels(1)
             .code_blocks(8, 8)
             .markers(Markers::EPH)
             .layers(layers)
             .roi(Roi::new().rect(0, 0, 3, 3))
+            .build()
+            .unwrap()
     };
     // One layer of every pass cannot hold them.
     let err = Encoder::new(params(&[Layer::All]))

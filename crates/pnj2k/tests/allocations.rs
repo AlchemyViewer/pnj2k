@@ -141,8 +141,11 @@ fn texture(width: u32, height: u32, channels: u8, reversible: bool, seed: u64) -
         channels,
     );
     let params = EncodeParams::second_life()
+        .into_builder()
         .reversible(reversible)
-        .content(Content::Colour);
+        .content(Content::Colour)
+        .build()
+        .unwrap();
     Encoder::new(params).encode(&image).unwrap()
 }
 
@@ -367,8 +370,8 @@ fn a_reused_decoder_counts_buffers_of_previous_sample_types() {
         .into_iter()
         .map(|v| u16::from(v) * 257)
         .collect();
-    let component = ComponentRef::new(&samples[..], 2048, 64, 2048);
-    let wide = Encoder::new(EncodeParams::new().reversible(true))
+    let component = ComponentRef::new(&*samples, 2048, 64, 2048);
+    let wide = Encoder::new(EncodeParams::builder().reversible(true).build().unwrap())
         .encode_components(&Components::new(2048, 64, &[component]))
         .unwrap();
 
@@ -507,9 +510,15 @@ fn a_reused_decoder_releases_buffers_for_a_late_tile_budget() {
         (&lines, DecodeRequest::new()),
     ]);
     let pixels = picture(256, 256, 1, 8);
-    let same_layout = Encoder::new(EncodeParams::new().reversible(true).levels(1))
-        .encode(&ImageRef::new(&pixels, 256, 256, 256, 1))
-        .unwrap();
+    let same_layout = Encoder::new(
+        EncodeParams::builder()
+            .reversible(true)
+            .levels(1)
+            .build()
+            .unwrap(),
+    )
+    .encode(&ImageRef::new(&pixels, 256, 256, 256, 1))
+    .unwrap();
     sequence_within_limits(&[
         (&same_layout, DecodeRequest::new()),
         (&deep, DecodeRequest::new()),
@@ -522,11 +531,11 @@ fn a_reused_decoder_releases_buffers_for_a_late_tile_budget() {
 #[test]
 fn rejected_encodes_do_not_copy_large_parameters() {
     let _turn = turn();
-    let params = EncodeParams::new().levels(0).roi(pnj2k::Roi::new().mask(
-        1024,
-        1024,
-        vec![true; 1024 * 1024],
-    ));
+    let params = EncodeParams::builder()
+        .levels(0)
+        .roi(pnj2k::Roi::new().mask(1024, 1024, vec![true; 1024 * 1024]))
+        .build()
+        .unwrap();
     let mut encoder = Encoder::new(params);
     let pixels = [12u8; 4];
     let image = ImageRef::new(&pixels, 2, 2, 2, 1);
@@ -713,9 +722,11 @@ fn planar(channels: u8, bits: u8, signed: bool, colour: Colour) -> Vec<u8> {
         .iter()
         .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(bits, signed))
         .collect();
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .colour_transform(Some(false))
-        .jp2(Jp2::new().colour(colour));
+        .jp2(Jp2::new().colour(colour))
+        .build()
+        .unwrap();
     Encoder::new(params)
         .encode_components(&Components::new(w, h, &comps))
         .unwrap()
@@ -928,9 +939,12 @@ fn component_roi() -> Vec<u8> {
     let image = ImageRef::new(&pixels, width, height, width as usize * 3, 3);
     let roi = pnj2k::Roi::new().rect(32, 16, 64, 48).components(&[1]);
     let params = EncodeParams::second_life()
+        .into_builder()
         .reversible(true)
         .content(Content::Colour)
-        .roi(roi);
+        .roi(roi)
+        .build()
+        .unwrap();
     Encoder::new(params).encode(&image).unwrap()
 }
 

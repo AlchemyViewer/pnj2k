@@ -37,9 +37,11 @@ fn openjpeg_reads_a_palette_image() {
     let values: Vec<i64> = (0..16).flat_map(|e| [e * 16, 255 - e * 9, e * 3]).collect();
     let palette = Palette::new(&[(8, false); 3], values.clone());
     let mapping = [0, 1, 2].map(|c| ComponentMapping::palette(0, c));
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
-        .jp2(Jp2::new().palette(palette, &mapping));
+        .jp2(Jp2::new().palette(palette, &mapping))
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params)
         .encode_components(&Components::new(w, h, &comps))
         .unwrap();
@@ -68,10 +70,12 @@ fn openjpeg_reads_channel_definitions() {
         ChannelDefinition::new(2, ChannelDefinition::COLOUR, 2),
         ChannelDefinition::new(3, ChannelDefinition::COLOUR, 1),
     ];
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
         .colour_transform(Some(false))
-        .jp2(Jp2::new().channels(&defs));
+        .jp2(Jp2::new().channels(&defs))
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params).encode(&image).unwrap();
     let (ours, theirs) = both(&bytes, 4);
     // Both put the colours in order, opacity after them.

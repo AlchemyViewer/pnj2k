@@ -373,7 +373,11 @@ mod tests {
                 .map(|i| (i * 5 % 253) as u8)
                 .collect();
             let image = pnj2k::ImageRef::new(&pixels, 16, 12, 16 * usize::from(channels), channels);
-            let params = pnj2k::EncodeParams::second_life().content(pnj2k::Content::Data);
+            let params = pnj2k::EncodeParams::second_life()
+                .into_builder()
+                .content(pnj2k::Content::Data)
+                .build()
+                .unwrap();
             let base = pnj2k::Encoder::new(params).encode(&image).unwrap();
             for i in 0..base.len() {
                 for v in [0x00, 0x01, 0xFF] {

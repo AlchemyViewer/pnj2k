@@ -142,8 +142,8 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
     // SAFETY: as this function's contract.
     let p = unsafe { read_in(params) }?;
     let mut e = match p.preset {
-        0 => EncodeParams::new(),
-        1 => EncodeParams::second_life(),
+        0 => EncodeParams::builder(),
+        1 => EncodeParams::second_life().into_builder(),
         v => return Err(arg(format!("preset {v} is not a pnj2k_preset"))),
     };
     let known = PNJ2K_ENCODE_REVERSIBLE
@@ -222,7 +222,7 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
         // SAFETY: as this function's contract.
         e = e.jp2(unsafe { params::jp2(&j) }?);
     }
-    Ok(e)
+    Ok(e.build()?)
 }
 
 /// Encodes `image` with `params` and writes the codestream to `out`.

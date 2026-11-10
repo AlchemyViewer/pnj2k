@@ -75,7 +75,13 @@ fn lossless_round_trips() {
             px[usize::from(n) - 1] = 0;
         }
         let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
-        let mut enc = Encoder::new(EncodeParams::second_life().reversible(true));
+        let mut enc = Encoder::new(
+            EncodeParams::second_life()
+                .into_builder()
+                .reversible(true)
+                .build()
+                .unwrap(),
+        );
         let bytes = enc.encode(&image).unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         assert_eq!(cs.info().levels, 5);
@@ -105,8 +111,11 @@ fn layers_land_on_their_sizes() {
     let px = texture(w, h, n, 7);
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, n);
     let params = EncodeParams::second_life()
+        .into_builder()
         .quality_cap(None)
-        .weighting(Weighting::Off);
+        .weighting(Weighting::Off)
+        .build()
+        .unwrap();
     let mut enc = Encoder::new(params);
     let bytes = enc.encode(&image).unwrap();
     let report = enc.working.report.clone();
@@ -145,9 +154,12 @@ fn quality_rises_with_rate_to_the_steps_limit() {
     let mut last = 0.0;
     for rate in [0.0625, 0.125, 0.25, 0.5, 2.0] {
         let params = EncodeParams::second_life()
+            .into_builder()
             .quality_cap(None)
             .weighting(Weighting::Off)
-            .rate(rate);
+            .rate(rate)
+            .build()
+            .unwrap();
         let bytes = Encoder::new(params).encode(&image).unwrap();
         let (out, ..) = decode_all(&bytes, 0);
         let q = psnr(&out, &px);
@@ -213,7 +225,12 @@ fn the_quality_cap_holds_the_image_error_whatever_the_weighting() {
     let px = texture(w, h, n, 5);
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, n);
     let capped = |weighting| {
-        let params = EncodeParams::second_life().weighting(weighting).rate(2.0);
+        let params = EncodeParams::second_life()
+            .into_builder()
+            .weighting(weighting)
+            .rate(2.0)
+            .build()
+            .unwrap();
         let bytes = Encoder::new(params).encode(&image).unwrap();
         let (out, ..) = decode_all(&bytes, 0);
         (psnr(&out, &px), bytes.len())
@@ -318,8 +335,11 @@ fn a_lossless_first_layer_holds_the_image_however_many_blocks_end_in_nothing() {
         let px = dots(side, d);
         let image = ImageRef::new(&px, side, side, side as usize, 1);
         let params = EncodeParams::second_life()
+            .into_builder()
             .reversible(true)
-            .content(Content::Data);
+            .content(Content::Data)
+            .build()
+            .unwrap();
         let mut enc = Encoder::new(params);
         let bytes = enc.encode(&image).unwrap();
         let first = enc.working.report.ends[0] as usize;
@@ -360,8 +380,13 @@ fn comment_of(bytes: &[u8]) -> (u16, &[u8]) {
 fn a_comment_is_written_in_latin_9() {
     let px = texture(8, 8, 1, 1);
     let image = ImageRef::new(&px, 8, 8, 8, 1);
-    let encode =
-        |text: &str| Encoder::new(EncodeParams::second_life().comment(text)).encode(&image);
+    let encode = |text: &str| {
+        EncodeParams::second_life()
+            .into_builder()
+            .comment(text)
+            .build()
+            .and_then(|params| Encoder::new(params).encode(&image))
+    };
     let bytes = encode("caf\u{e9} \u{20ac}5 \u{152}uvre \u{fe}").unwrap();
     assert_eq!(comment_of(&bytes), (1, &b"caf\xE9 \xA45 \xBCuvre \xFE"[..]));
     // Its length is counted in Latin-9.
@@ -377,20 +402,32 @@ fn a_comment_latin_9_cannot_hold_is_refused() {
     // currency sign.
     for text in ["\u{a4}", "price \u{bd}", "\u{65e5}\u{672c}", "\u{1f600}"] {
         assert!(
-            refused(EncodeParams::second_life().comment(text), &image),
+            refused(EncodeParams::second_life().into_builder().comment(text)),
             "{text}"
         );
     }
     // A COM marker segment holds 65,531 bytes of comment.
     let longest = "a".repeat(65_531);
-    let params = EncodeParams::second_life().comment(&longest);
-    assert!(Encoder::new(params).encode(&image).is_ok());
+    let params = EncodeParams::second_life()
+        .into_builder()
+        .comment(&longest)
+        .build()
+        .unwrap();
+    Encoder::new(params).encode(&image).unwrap();
     let text = longest + "a";
-    assert!(refused(EncodeParams::second_life().comment(&text), &image));
-    let params = EncodeParams::second_life().comment_bytes(text.as_bytes());
-    assert!(refused(params, &image));
+    assert!(refused(
+        EncodeParams::second_life().into_builder().comment(&text)
+    ));
+    let params = EncodeParams::second_life()
+        .into_builder()
+        .comment_bytes(text.as_bytes());
+    assert!(refused(params));
     // Bytes are taken as they are.
-    let params = EncodeParams::second_life().comment_bytes(&[0xA4]);
+    let params = EncodeParams::second_life()
+        .into_builder()
+        .comment_bytes(&[0xA4])
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params).encode(&image).unwrap();
     assert_eq!(comment_of(&bytes), (1, &[0xA4u8][..]));
 }
@@ -400,7 +437,11 @@ fn a_comment_reads_back_as_it_was_written() {
     let px = texture(8, 8, 1, 1);
     let image = ImageRef::new(&px, 8, 8, 8, 1);
     let text = "Caf\u{e9} \u{152}uvre, 5 \u{20ac}, \u{160}ibenik, \u{17d}ut, \u{178}";
-    let params = EncodeParams::second_life().comment(text);
+    let params = EncodeParams::second_life()
+        .into_builder()
+        .comment(text)
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params).encode(&image).unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     assert_eq!(cs.comments()[0].text().as_deref(), Some(text));
@@ -414,8 +455,11 @@ fn encoding_into_a_buffer_reuses_it() {
     for params in [
         EncodeParams::second_life(),
         EncodeParams::second_life()
+            .into_builder()
             .reversible(true)
-            .content(Content::Normal),
+            .content(Content::Normal)
+            .build()
+            .unwrap(),
     ] {
         let mut enc = Encoder::new(params);
         let want = enc.encode(&image).unwrap();
@@ -437,9 +481,11 @@ fn encoding_into_a_buffer_reuses_it() {
 fn encoding_errors_preserve_parameters_and_the_previous_report() {
     let pixels = texture(8, 8, 1, 9);
     let image = ImageRef::new(&pixels, 8, 8, 8, 1);
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
-        .roi(Roi::new().mask(8, 8, vec![true; 64]));
+        .roi(Roi::new().mask(8, 8, vec![true; 64]))
+        .build()
+        .unwrap();
     let mut enc = Encoder::new(params);
     let expected = enc.encode(&image).unwrap();
     let report = enc.working.report.clone();
@@ -505,9 +551,9 @@ fn a_lossless_normal_map_keeps_the_smaller_transform() {
     let mixed = texture(w, h, 3, 5);
     for (px, rct) in [(&grey, Some(true)), (&apart, Some(false)), (&mixed, None)] {
         let image = ImageRef::new(px, w, h, (w * 3) as usize, 3);
-        let lossless = EncodeParams::second_life().reversible(true);
+        let lossless = EncodeParams::second_life().into_builder().reversible(true);
         let len = |content| {
-            let mut enc = Encoder::new(lossless.clone().content(content));
+            let mut enc = Encoder::new(lossless.clone().content(content).build().unwrap());
             (
                 enc.encode(&image).unwrap().len(),
                 enc.working.report.colour_transform,
@@ -526,21 +572,17 @@ fn a_lossless_normal_map_keeps_the_smaller_transform() {
     }
 }
 
-/// Whether an encode refuses `params` as parameters, whatever the image.
-fn refused(params: EncodeParams, image: &ImageRef<'_>) -> bool {
-    matches!(
-        Encoder::new(params).encode(image),
-        Err(Error::InvalidParameter(_))
-    )
+/// Whether `params` are refused when built, as out of their ranges whatever
+/// the image.
+fn refused(params: EncodeParamsBuilder) -> bool {
+    matches!(params.build(), Err(Error::InvalidParameter(_)))
 }
 
 #[test]
 fn a_rate_that_is_not_finite_and_positive_is_refused() {
-    let px = texture(16, 16, 3, 1);
-    let image = ImageRef::new(&px, 16, 16, 48, 3);
     for rate in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -0.0, -1.0] {
         assert!(
-            refused(EncodeParams::second_life().rate(rate), &image),
+            refused(EncodeParams::second_life().into_builder().rate(rate)),
             "{rate}"
         );
     }
@@ -551,7 +593,13 @@ fn a_huge_rate_ends_the_layers_at_the_largest_size_a_target_holds() {
     let px = texture(16, 16, 3, 1);
     let image = ImageRef::new(&px, 16, 16, 48, 3);
     for rate in [1e30, f64::MAX] {
-        let mut enc = Encoder::new(EncodeParams::second_life().rate(rate));
+        let mut enc = Encoder::new(
+            EncodeParams::second_life()
+                .into_builder()
+                .rate(rate)
+                .build()
+                .unwrap(),
+        );
         enc.encode(&image).unwrap();
         let targets = &enc.working.report.targets;
         assert_eq!(targets.len(), 13, "{rate}: {targets:?}");
@@ -559,7 +607,13 @@ fn a_huge_rate_ends_the_layers_at_the_largest_size_a_target_holds() {
         assert_eq!(targets[12], Some(u64::from(u32::MAX)), "{rate}");
     }
     // A share below the first layer still gives it.
-    let mut enc = Encoder::new(EncodeParams::second_life().rate(1e-9));
+    let mut enc = Encoder::new(
+        EncodeParams::second_life()
+            .into_builder()
+            .rate(1e-9)
+            .build()
+            .unwrap(),
+    );
     enc.encode(&image).unwrap();
     assert_eq!(enc.working.report.targets, [Some(600)]);
 }
@@ -571,13 +625,18 @@ fn a_quality_cap_that_is_negative_or_not_finite_is_refused() {
     for cap in [f64::INFINITY, f64::NAN, -1.0, -f64::MIN_POSITIVE] {
         for reversible in [false, true] {
             let params = EncodeParams::second_life()
+                .into_builder()
                 .quality_cap(Some(cap))
                 .reversible(reversible);
-            assert!(refused(params, &image), "{cap}");
+            assert!(refused(params), "{cap}");
         }
     }
     for cap in [0.0, 1e300] {
-        let params = EncodeParams::second_life().quality_cap(Some(cap));
+        let params = EncodeParams::second_life()
+            .into_builder()
+            .quality_cap(Some(cap))
+            .build()
+            .unwrap();
         assert!(Encoder::new(params).encode(&image).is_ok(), "{cap}");
     }
 }
@@ -650,8 +709,11 @@ fn bypass_encodes_decode_at_every_layer() {
                 BlockStyle::NONE
             };
             let params = EncodeParams::second_life()
+                .into_builder()
                 .reversible(reversible)
-                .block_style(style);
+                .block_style(style)
+                .build()
+                .unwrap();
             let mut enc = Encoder::new(params);
             let bytes = enc.encode(&image).unwrap();
             (bytes, enc.working.report.clone())
@@ -708,7 +770,7 @@ proptest! {
     ) {
         let px = texture(w, h, n, seed);
         let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
-        let mut enc = Encoder::new(EncodeParams::second_life().reversible(reversible).comment("pnj2k test"));
+        let mut enc = Encoder::new(EncodeParams::second_life().into_builder().reversible(reversible).comment("pnj2k test").build().unwrap());
         let bytes = enc.encode(&image).unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let info = cs.info();
@@ -746,11 +808,13 @@ fn parameters_ask_no_more_than_the_image_allows() {
     let grey = texture(64, 64, 1, 7);
     let image = ImageRef::new(&grey, 64, 64, 64, 1);
     let packets = |layers: usize| {
-        EncodeParams::new()
+        EncodeParams::builder()
             .reversible(true)
             .levels(0)
             .precincts(&[(0, 0)])
             .layers(&vec![Layer::All; layers])
+            .build()
+            .unwrap()
     };
     let refused = Encoder::new(packets(16_000)).encode(&image);
     assert!(
@@ -763,7 +827,11 @@ fn parameters_ask_no_more_than_the_image_allows() {
     let comps: Vec<ComponentRef<'_>> = (0..64)
         .map(|_| ComponentRef::new(&one[..], 1, 1, 1).subsampling(255, 255))
         .collect();
-    let tiled = EncodeParams::new().reversible(true).tiles(Tiles::new(1, 1));
+    let tiled = EncodeParams::builder()
+        .reversible(true)
+        .tiles(Tiles::new(1, 1))
+        .build()
+        .unwrap();
     let refused = Encoder::new(tiled).encode_components(&Components::new(255, 255, &comps));
     assert!(
         matches!(refused, Err(Error::InvalidParameter(_))),
@@ -791,9 +859,11 @@ fn marker_segments_stay_within_their_fields() {
     let comps: Vec<ComponentRef<'_>> = (0..16_384)
         .map(|_| ComponentRef::new(&one[..], 1, 1, 1))
         .collect();
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
-        .registration(&vec![(1, 2); 16_384]);
+        .registration(&vec![(1, 2); 16_384])
+        .build()
+        .unwrap();
     let refused = Encoder::new(params).encode_components(&Components::new(1, 1, &comps));
     assert!(
         matches!(refused, Err(Error::InvalidParameter(_))),
@@ -830,7 +900,11 @@ fn a_later_smaller_target_skips_no_pass_an_earlier_layer_takes() {
         vec![Layer::Bytes(400_000), Layer::Bytes(70_000)],
         vec![Layer::All, Layer::Slope(1e4)],
     ] {
-        let params = EncodeParams::new().reversible(true).layers(&layers);
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .layers(&layers)
+            .build()
+            .unwrap();
         let bytes = Encoder::new(params).encode(&image).unwrap();
         let (decoded, _, _) = decode_all(&bytes, 0);
         assert!(decoded == px, "{layers:?}");
@@ -848,9 +922,11 @@ fn a_normal_map_the_transform_cannot_represent_codes_without_it() {
         .iter()
         .map(|v| ComponentRef::new(&v[..], 1, 1, 1).precision(38, true))
         .collect();
-    let params = EncodeParams::new()
+    let params = EncodeParams::builder()
         .reversible(true)
-        .content(Content::Normal);
+        .content(Content::Normal)
+        .build()
+        .unwrap();
     let bytes = Encoder::new(params)
         .encode_components(&Components::new(1, 1, &comps))
         .unwrap();
@@ -868,7 +944,10 @@ fn a_normal_map_the_transform_cannot_represent_codes_without_it() {
 /// are weighted alike, none taken for grey with the others its alpha.
 #[test]
 fn untransformed_colours_are_weighted_alike() {
-    let params = EncodeParams::new().weighting(Weighting::NEAR);
+    let params = EncodeParams::builder()
+        .weighting(Weighting::NEAR)
+        .build()
+        .unwrap();
     let weight = |mct, n, c| visual_weight(&params, mct, n, false, c, 1, Orient::Hh);
     let one = 1f64.to_bits();
     for c in 0..3 {

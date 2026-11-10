@@ -26,8 +26,8 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// The levers each texture is encoded with.
 fn variants() -> Vec<(&'static str, EncodeParams)> {
-    let sl = EncodeParams::second_life;
-    vec![
+    let sl = || EncodeParams::second_life().into_builder();
+    [
         ("lossy", sl()),
         ("lossless", sl().reversible(true)),
         ("data", sl().content(Content::Data)),
@@ -38,6 +38,9 @@ fn variants() -> Vec<(&'static str, EncodeParams)> {
         ("plt comment", sl().packet_lengths(true).comment("pnj2k")),
         ("no cap", sl().quality_cap(None)),
     ]
+    .into_iter()
+    .map(|(name, params)| (name, params.build().expect("parameters in range")))
+    .collect()
 }
 
 #[test]

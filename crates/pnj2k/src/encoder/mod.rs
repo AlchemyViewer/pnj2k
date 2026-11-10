@@ -28,9 +28,9 @@ mod write;
 
 pub use jp2::Jp2;
 pub use params::{
-    BlockStyle, ComponentParams, Content, EncodeParams, ImageRef, Layer, Layers, Markers, Profile,
-    ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts, Tiles,
-    Weighting,
+    BlockStyle, ComponentParams, Content, EncodeParams, EncodeParamsBuilder, ImageRef, Layer,
+    Layers, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
+    TileAllocation, TileParts, Tiles, Weighting,
 };
 pub use source::{ComponentRef, ComponentSamples, Components};
 
@@ -347,13 +347,15 @@ impl Encoder {
     ///   together, or whose working buffer the address space cannot hold;
     /// - coded data longer than one tile-part can hold, 4 GiB.
     ///
-    /// [`Error::InvalidParameter`] for parameters outside their own range
-    /// (a rate that is not finite and positive, a quality cap that is
-    /// negative or not finite, a comment with a character ISO/IEC 8859-15
-    /// does not have or longer than 65,531 bytes), outside Part 1's limits,
-    /// or that do not fit the image, the message naming which; or for an
-    /// image placed by [`ImageRef::offset`] whose far corner, after any
-    /// resize, is at or past 2^32 - 1.
+    /// [`Error::InvalidParameter`] for parameters that pass Part 1's limits
+    /// with this image or do not fit it, the message naming which (each
+    /// parameter's own range is [`EncodeParamsBuilder::build`]'s to check);
+    /// or for an image placed by [`ImageRef::offset`] whose far corner,
+    /// after any resize, is at or past 2^32 - 1.
+    ///
+    /// [`Error::OutOfMemory`] where the system refuses the memory of the
+    /// encoder's working planes, which for the largest images are more
+    /// than a 32-bit address space holds.
     pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_into(image, &mut out)?;
@@ -372,7 +374,7 @@ impl Encoder {
             prepared,
             working,
         } = self;
-        let result = check(image).and_then(|()| params.check()).and_then(|()| {
+        let result = check(image).and_then(|()| {
             prepared.run(image, params).and_then(|()| {
                 // The far corner of the image as coded, after any resize.
                 let far = |x0: u32, side: u32| x0.checked_add(side).filter(|&x| x < u32::MAX);
@@ -432,7 +434,8 @@ impl Encoder {
     ///         .subsampling(2, 2),
     /// ];
     /// let image = Components::new(16, 16, &comps);
-    /// let bytes = Encoder::new(EncodeParams::new().reversible(true)).encode_components(&image)?;
+    /// let params = EncodeParams::builder().reversible(true).build()?;
+    /// let bytes = Encoder::new(params).encode_components(&image)?;
     /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
     /// assert_eq!(cs.components()[1].dx, 2);
     /// # Ok::<(), pnj2k::Error>(())
@@ -446,16 +449,16 @@ impl Encoder {
     /// coded data longer than one tile-part can hold, 4 GiB.
     /// [`Error::InvalidParameter`] for no or more than 16,384 components,
     /// invalid component precision, subsampling or dimensions, an image's
-    /// far corner at or past 2^32 - 1, or encoding parameters outside their
-    /// range or Part 1's limits or that do not fit the image.
+    /// far corner at or past 2^32 - 1, or encoding parameters outside
+    /// Part 1's limits or that do not fit the image.
     /// Planar images do not have the interleaved input's limits of 16
     /// channels and 32,768 samples per side.
     ///
     /// An encode of a planar image cannot resize it, fill under its alpha or
-    /// drop an opaque alpha: [`EncodeParams::resize`] and
-    /// [`EncodeParams::fill_transparent`] are refused with
+    /// drop an opaque alpha: [`EncodeParamsBuilder::resize`] and
+    /// [`EncodeParamsBuilder::fill_transparent`] are refused with
     /// [`Error::InvalidParameter`], and
-    /// [`EncodeParams::drop_opaque_alpha`] does nothing.
+    /// [`EncodeParamsBuilder::drop_opaque_alpha`] does nothing.
     pub fn encode_components(&mut self, image: &Components<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_components_into(image, &mut out)?;
@@ -477,7 +480,7 @@ impl Encoder {
         let Self {
             params, working, ..
         } = self;
-        let result = image.check().and_then(|()| params.check()).and_then(|()| {
+        let result = image.check().and_then(|()| {
             if params.size.is_some() || params.fill_transparent {
                 return Err(Error::InvalidParameter(
                     "a resize or a fill under alpha of a planar image: interleaved 8-bit images \
@@ -1857,7 +1860,7 @@ fn colour_weight(mct: bool, irreversible: bool, c: usize) -> f64 {
 /// [`Weighting::Distance`] squares Annex J's contrast-sensitivity weights.
 /// It uses Table J.25 for colour-transform components and Table J.24 for
 /// greyscale. [`Weighting::Chroma`] uses [`CHROMA_WEIGHTS`] for chroma and
-/// 1 for luminance. Explicit `EncodeParams::chroma_weights` replace either
+/// 1 for luminance. Explicit `EncodeParamsBuilder::chroma_weights` replace either
 /// weighting: chroma bands take them and every other band takes 1.
 ///
 /// Data, normal maps, reversible components and LL bands have weight 1.

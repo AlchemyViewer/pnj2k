@@ -32,8 +32,11 @@ fn codestream(channels: u8) -> &'static [u8] {
         let n = (SIDE * SIDE) as usize * usize::from(channels);
         let px: Vec<u8> = (0..n).map(|i| (i * 37 % 256) as u8).collect();
         let params = EncodeParams::second_life()
+            .into_builder()
             .reversible(true)
-            .content(Content::Data);
+            .content(Content::Data)
+            .build()
+            .expect("the parameters are in range");
         let row = SIDE as usize * usize::from(channels);
         let image = ImageRef::new(&px, SIDE, SIDE, row, channels);
         Encoder::new(params)

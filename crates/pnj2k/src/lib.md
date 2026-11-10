@@ -161,12 +161,14 @@ assert_eq!(cs.info().width, 8);
 An [`Encoder`] writes a codestream, or a JP2 file ([`EncodeParams::jp2`],
 [`Jp2`]), from interleaved 8-bit pixels ([`Encoder::encode`]) or from
 planar components of 1 to 38 bits ([`Encoder::encode_components`]).
-[`EncodeParams::new`] starts from Part 1's usual parameters: one tile,
-five decomposition levels of the 9/7 wavelet (the 5/3 where
-[`reversible`](EncodeParams::reversible)), 64x64 code-blocks, the colour
-transform where the first three components allow it, LRCP progression,
-and one quality layer of every pass. Every parameter Part 1 lets an
-encoder choose is set on top of it: tiles and tile-parts, levels,
+[`EncodeParams::new`] gives Part 1's usual parameters: one tile, five
+decomposition levels of the 9/7 wavelet (the 5/3 where
+[`reversible`](EncodeParamsBuilder::reversible)), 64x64 code-blocks, the
+colour transform where the first three components allow it, LRCP
+progression, and one quality layer of every pass.
+[`EncodeParams::builder`] sets every parameter Part 1 lets an encoder
+choose on top of them, and [`EncodeParamsBuilder::build`] checks each
+against its range: tiles and tile-parts, levels,
 code-blocks and their style, precincts, the progression and its changes,
 quantisation, each per component ([`ComponentParams`]); quality layers by
 bytes, slope, PSNR or every pass ([`Layer`]); the optional marker segments
@@ -176,13 +178,14 @@ bytes, slope, PSNR or every pass ([`Layer`]); the optional marker segments
 ```rust
 let rgb: Vec<u8> = (0..96 * 64).flat_map(|i| [(i % 96) as u8, (i / 96) as u8, 40]).collect();
 let image = pnj2k::ImageRef::new(&rgb, 96, 64, 96 * 3, 3);
-let params = pnj2k::EncodeParams::new()
+let params = pnj2k::EncodeParams::builder()
     .reversible(true)
     .tiles(pnj2k::Tiles::new(64, 64))
     .progression(pnj2k::Progression::Rpcl)
     .layers(&[pnj2k::Layer::Bytes(3000), pnj2k::Layer::All])
     .markers(pnj2k::Markers::SOP | pnj2k::Markers::EPH)
-    .jp2(pnj2k::Jp2::new());
+    .jp2(pnj2k::Jp2::new())
+    .build()?;
 let bytes = pnj2k::Encoder::new(params).encode(&image)?;
 
 let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
@@ -199,7 +202,9 @@ target. The passes chosen remove the most weighted squared error for
 their bytes, each pass cut at the fewest bytes that decode it.
 Parameters outside Part 1's limits, or that break a declared profile, are
 refused with [`Error::InvalidParameter`], its message naming the parameter
-and the limit.
+and the limit: by [`build`](EncodeParamsBuilder::build) where the
+parameter alone is out of range, and by the encode where the image
+decides.
 
 [`EncodeParams::second_life`] is a preset of the same parameters, Second
 Life's upload profile: one tile, LRCP progression, 64x64 code-blocks, five
@@ -213,8 +218,10 @@ let rgba: Vec<u8> = (0..64 * 64)
     .collect();
 let image = pnj2k::ImageRef::new(&rgba, 64, 64, 64 * 4, 4);
 let params = pnj2k::EncodeParams::second_life()
+    .into_builder()
     .content(pnj2k::Content::Colour)
-    .comment("uploaded");
+    .comment("uploaded")
+    .build()?;
 let bytes = pnj2k::Encoder::new(params).encode(&image)?;
 
 // An alpha of 255 everywhere is dropped, leaving three components.
@@ -225,12 +232,12 @@ assert_eq!(cs.info().components, 3);
 
 Layer sizes follow the byte-target rules above. For lossy colour, the
 preset uses T.800's contrast-sensitivity weights for close viewing through
-[`Weighting::NEAR`]. [`EncodeParams::quality_cap`] stops adding passes at
+[`Weighting::NEAR`]. [`EncodeParamsBuilder::quality_cap`] stops adding passes at
 an estimated mean squared error of 0.5 per sample in 8-bit code values.
 Measured errors fall within about a factor of two of this estimate.
 Smooth textures can therefore use fewer bytes than the final layer target.
 
-[`EncodeParams::reversible`] enables lossless coding, for which the cap does
+[`EncodeParamsBuilder::reversible`] enables lossless coding, for which the cap does
 not apply. [`Content`] selects colour, packed data or normal-map treatment.
 [`resize`] uses the same resampling as the encoder.
 

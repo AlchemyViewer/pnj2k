@@ -102,7 +102,7 @@ The first release.
   EPH, TLM, PLT, PLM, PPM and PPT (`Markers`); Profile 0 and Profile 1
   (`Profile`), refusing what breaks them; regions of interest by maxshift
   (`Roi`); component registration; comments written in Latin-9; and JP2
-  files (`Jp2`, `EncodeParams::jp2`), their headers built from the JP2
+  files (`Jp2`, `EncodeParamsBuilder::jp2`), their headers built from the JP2
   reader's types. Parameters outside Part 1's limits are refused with
   `Error::InvalidParameter`.
 - Quality layer byte targets count codestream headers and packet data.
@@ -119,11 +119,11 @@ The first release.
   `Palette::new`, `ComponentMapping::direct` and `::palette`,
   `ChannelDefinition::new` with its kinds and associations,
   `Resolution::new`, and `Colour::SRGB`, `GREYSCALE` and `SYCC`.
-- `resize`, and `EncodeParams::resize`: resampling in linear light for
+- `resize`, and `EncodeParamsBuilder::resize`: resampling in linear light for
   colour, with normal maps renormalised.
 - The feature `unstable-measure`, outside semantic versioning: `Report`,
-  `Encoder::report`, `EncodeParams::chroma_weights`,
-  `EncodeParams::pass_skipping` and `EncodeParams::bypass`, for the
+  `Encoder::report`, `EncodeParamsBuilder::chroma_weights`,
+  `EncodeParamsBuilder::pass_skipping` and `EncodeParamsBuilder::bypass`, for the
   repository's measurement tools.
 
 ### C API

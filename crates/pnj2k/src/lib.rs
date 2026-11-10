@@ -30,7 +30,7 @@ pub use encoder::Report;
 #[doc(inline)]
 pub use encoder::{
     BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, EncodeParams,
-    Encoder, ImageRef, Jp2, Layer, Layers, Markers, Profile, ProgressionChange, Quantisation,
+    EncodeParamsBuilder, Encoder, ImageRef, Jp2, Layer, Layers, Markers, Profile, ProgressionChange, Quantisation,
     QuantisationStyle, Roi, TileAllocation, TileParts, Tiles, Weighting, resize,
 };
 #[doc(inline)]
