@@ -126,7 +126,8 @@ impl Plan {
         let changes = params.progression_changes.len();
         if n > 256 && changes > MAX_WIDE_PROGRESSION_CHANGES {
             return Err(invalid(format!(
-                "{changes} progression changes: a POC marker segment holds at most                  {MAX_WIDE_PROGRESSION_CHANGES} for more than 256 components"
+                "{changes} progression changes: a POC marker segment holds at most \
+                 {MAX_WIDE_PROGRESSION_CHANGES} for more than 256 components"
             )));
         }
         for (i, pc) in params.progression_changes.iter().enumerate() {

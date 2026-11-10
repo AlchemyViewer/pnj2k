@@ -15,8 +15,10 @@ use crate::{ChannelDefinition, Colour, ComponentMapping, Error, Jp2Header, Palet
 /// depths also get a bits-per-component box. An explicit colour specification
 /// is used as given. Otherwise, the default is sRGB for at least three
 /// colour channels and greyscale for fewer. Opacity channels do not count
-/// toward that choice. Optional palette, channel definitions and resolution
-/// metadata are written when supplied.
+/// toward that choice. An image of more channels than its colour space has
+/// colours gets a channel definition box, whether or not definitions are
+/// supplied ([`Jp2::channels`]). Optional palette and resolution metadata
+/// are written when supplied.
 ///
 /// ```
 /// use pnj2k::{ChannelDefinition, Colour, EncodeParams, Encoder, ImageRef, Jp2};
@@ -46,7 +48,9 @@ pub struct Jp2 {
 }
 
 impl Jp2 {
-    /// A header of the default colour specification and nothing more.
+    /// A header of the default colour specification, with channel
+    /// definitions where the image has channels past its colours
+    /// ([`Jp2::channels`]), and nothing more.
     pub fn new() -> Self {
         Self::default()
     }
@@ -345,9 +349,11 @@ impl Jp2 {
 /// channels in a colour space of `colours` colours, where any are given
 /// or the image has channels past its colours: T.800 I.5.3.6 has a
 /// channel definition box list every channel, and one for each colour,
-/// and has an image of auxiliary channels hold the box. A channel left out takes the first colour no channel
-/// has, and past them has no type nor association; then each colour must
-/// have its channel, and no two channels the same type and association.
+/// and has an image of auxiliary channels hold the box. A channel left
+/// out takes the first colour no channel has, and past them has no type
+/// nor association; then each colour must have its channel, and no two
+/// channels the same type and association, but where either is
+/// unspecified.
 fn complete_channels(
     defs: &mut Vec<ChannelDefinition>,
     channels: usize,

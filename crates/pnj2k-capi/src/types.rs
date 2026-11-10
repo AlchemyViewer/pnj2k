@@ -1179,7 +1179,10 @@ pub struct pnj2k_resolution {
 
 /// The header of a JP2 file to write around the codestream. A zeroed
 /// struct takes the default colour specification, sRGB for three colour
-/// channels or more and greyscale for fewer, and writes nothing more.
+/// channels or more and greyscale for fewer, defines the channels of an
+/// image that has more of them than its colour space has colours, the
+/// colours in order and the rest of unspecified type (T.800 I.5.3.6), and
+/// writes nothing more.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_jp2_params {

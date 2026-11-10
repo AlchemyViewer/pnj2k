@@ -977,10 +977,12 @@ impl EncodeParams {
             }
         }
         // A header holds one POC marker segment (T.800 A.6.6), of at most
-        // 65,535 bytes, and a change takes 7 of them.
+        // 65,535 bytes, and a change takes at least 7 of them; the plan
+        // holds an image of more than 256 components to its 9.
         if self.progression_changes.len() > MAX_PROGRESSION_CHANGES {
             return bad(format!(
-                "{} progression changes: a POC marker segment holds at most                  {MAX_PROGRESSION_CHANGES}",
+                "{} progression changes: a POC marker segment holds at most \
+                 {MAX_PROGRESSION_CHANGES}",
                 self.progression_changes.len()
             ));
         }

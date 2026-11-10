@@ -188,7 +188,10 @@ fn progression_changes_fill_one_poc_segment_and_no_more() {
         assert_eq!(planes.planes()[usize::from(count) - 1].get(3, 3), 100);
         match with(most + 1) {
             Err(Error::InvalidParameter(m)) => {
-                assert!(m.contains("POC marker segment"), "{count} components: {m}");
+                assert!(
+                    m.contains(&format!("holds at most {most}")),
+                    "{count} components: {m}"
+                );
             }
             other => panic!("{count} components: {:?}", other.map(|b| b.len())),
         }

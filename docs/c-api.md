@@ -553,7 +553,10 @@ restriction) is `PNJ2K_INVALID_REQUEST`, its message naming it.
 
 `pnj2k_jp2_params` describes the JP2 header. A zeroed struct selects sRGB
 for three or more colour channels and greyscale for fewer, with no optional
-metadata. Set `enumerated` to 16, 17 or 18, or supply a restricted ICC
+metadata. An image of more channels than its colour space has colours
+always gets a channel definition box, which T.800 I.5.3.6 requires: with
+no `channels` given, the colours in order and the rest of unspecified
+type. Set `enumerated` to 16, 17 or 18, or supply a restricted ICC
 profile through `icc` and `icc_len`, to choose the colour specification.
 `palette_columns`, `palette_values` and `mapping` define a palette and its
 component mapping. `channels` defines channel roles and associations.
