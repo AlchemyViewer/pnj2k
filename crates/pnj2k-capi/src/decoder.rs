@@ -11,7 +11,7 @@ use pnj2k::{
 };
 
 use crate::ffi::{
-    Allocator, Fail, Handle, Rows, Side, arg, bytes, catch, clear_out, guard, overlap,
+    Allocator, Fail, Handle, Rows, Side, Unowned, arg, bytes, catch, clear_out, guard, overlap,
     read_in, read_struct, status_text, text, with, write_out,
 };
 use crate::types::{
@@ -699,9 +699,13 @@ pub(crate) unsafe fn decode_image(
         req = req.executor(executor);
     }
     let owned = image.pixels.is_null();
+    // Pixels the decoder allocates go back to the allocator unless the
+    // decode succeeds: where it fails, and where it panics.
+    let mut unowned = None;
     let (pixels, capacity) = if owned {
         let capacity = l.needed.max(1);
-        (d.alloc.alloc(capacity)?, capacity)
+        let made = unowned.insert(Unowned::new(d.alloc, capacity)?);
+        (made.ptr(), capacity)
     } else {
         if image.size < l.needed {
             return Err(Fail::TooSmall(format!(
@@ -744,17 +748,11 @@ pub(crate) unsafe fn decode_image(
             ImageMut::new_u16(buf, l.width, l.height, l.stride / 2),
         )
     };
-    let decoded = match decoded {
-        Ok(decoded) => decoded,
-        Err(e) => {
-            if owned {
-                // SAFETY: the allocator gave `pixels` for `capacity` bytes
-                // just now, and nothing kept it.
-                unsafe { d.alloc.free(pixels, capacity) };
-            }
-            return Err(e.into());
-        }
-    };
+    let decoded = decoded?;
+    // The image takes the pixels from here.
+    if let Some(made) = unowned {
+        made.keep();
+    }
     d.record(decoded.warnings(), Some(decoded.reach().clone()));
     image.pixels = pixels;
     if owned {
@@ -872,6 +870,10 @@ pub unsafe extern "C" fn pnj2k_image_free(image: *mut pnj2k_image) {
             };
             img.pixels = ptr::null_mut();
             img.size = 0;
+            // The stride was this image's row. Left set, the next decode
+            // would take it for the stride its caller asks for, and refuse
+            // an image with a longer row.
+            img.stride = 0;
             img.capacity = 0;
         }
         img.release = None;

@@ -377,8 +377,9 @@ pnj2k_decoder *dec = pnj2k_decoder_new(&alloc);
 (`PNJ2K_ALIGNMENT`, 16); `size` is never 0, and a NULL ends the call with
 `PNJ2K_OUT_OF_MEMORY`. `deallocate` is given back the size and alignment it
 was asked for. `allocate` runs on the calling thread; `deallocate` on
-whichever thread frees. Neither may unwind, and both must work for as long
-as anything they allocated lives. The decoder or encoder keeps a copy of
+whichever thread frees. Neither may unwind, neither may call a pnj2k
+function on the decoder, encoder or planes whose call it runs in, and both
+must work for as long as anything they allocated lives. The decoder or encoder keeps a copy of
 the struct. Images and buffers whose memory came from the program's own
 allocator may be freed by the program instead of `pnj2k_image_free` or
 `pnj2k_buffer_free`, given the size in their `capacity`; planes need

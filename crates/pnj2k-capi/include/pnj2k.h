@@ -51,7 +51,10 @@
  *   once. A cancellation token is raised or reset from any thread. Every
  *   object may be freed on any thread; an allocator's allocate runs on the
  *   thread of the call that allocates, and its deallocate on whichever
- *   thread frees.
+ *   thread frees. Neither may call a pnj2k function on the decoder, encoder
+ *   or planes whose call it runs in. Memory a call is handed to read, such
+ *   as codestream data or source pixels, must not be written until the call
+ *   returns.
  *
  * Failures
  *   Every pointer is checked for NULL, every struct_size and reserved
@@ -1240,7 +1243,8 @@ typedef struct pnj2k_image {
   size_t size;
   /**
    * Bytes from one row to the next, even for a 16-bit format; 0 on input
-   * for rows packed together.
+   * for rows packed together. `pnj2k_image_free` clears it with the
+   * pixels it frees.
    */
   size_t stride;
   /**

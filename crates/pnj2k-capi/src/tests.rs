@@ -1177,6 +1177,29 @@ fn an_allocated_image_is_freed_before_it_is_filled_again() {
     assert_eq!(c.live.load(Ordering::Relaxed), 0);
 }
 
+/// An image freed keeps nothing of the image it held: one with a longer
+/// row decodes into the same struct.
+#[test]
+fn a_freed_image_takes_an_image_with_a_longer_row() {
+    let (grey, rgb) = (sample(1), sample(3));
+    let dec = Dec::new();
+    let mut img = image(&mut []);
+    img.pixels = null_mut();
+    // SAFETY: a live decoder, readable data and an image for the decoder to
+    // allocate, freed before it is filled again and once more at the end.
+    unsafe {
+        let s = pnj2k_decode(dec.0, grey.as_ptr(), grey.len(), null(), &raw mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(img.stride, 8);
+        pnj2k_image_free(&raw mut img);
+        assert_eq!((img.stride, img.size), (0, 0));
+        let s = pnj2k_decode(dec.0, rgb.as_ptr(), rgb.len(), null(), &raw mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(img.stride, 24);
+        pnj2k_image_free(&raw mut img);
+    }
+}
+
 #[test]
 fn an_allocator_that_refuses_is_out_of_memory() {
     let data = sample(1);

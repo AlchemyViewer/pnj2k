@@ -609,6 +609,44 @@ impl Allocator {
     }
 }
 
+/// Memory from an [`Allocator`] that nothing owns yet. Dropped, it frees
+/// the memory, so that a call which fails, or panics, before handing the
+/// memory to its caller does not leak it; [`keep`](Self::keep) hands it
+/// over.
+pub(crate) struct Unowned {
+    alloc: Allocator,
+    ptr: *mut u8,
+    size: usize,
+}
+
+impl Unowned {
+    /// `size` bytes, not 0, from `alloc`.
+    pub(crate) fn new(alloc: Allocator, size: usize) -> Result<Self, Fail> {
+        let ptr = alloc.alloc(size)?;
+        Ok(Self { alloc, ptr, size })
+    }
+
+    /// The memory's first byte.
+    pub(crate) fn ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    /// The memory, now its caller's to free.
+    pub(crate) fn keep(self) -> *mut u8 {
+        let ptr = self.ptr;
+        std::mem::forget(self);
+        ptr
+    }
+}
+
+impl Drop for Unowned {
+    fn drop(&mut self) {
+        // SAFETY: `new` took `ptr` from `alloc` for `size` bytes, and
+        // nothing has been given it since: `keep` forgets the guard.
+        unsafe { self.alloc.free(self.ptr, self.size) };
+    }
+}
+
 unsafe extern "C" fn system_alloc(_: *mut c_void, size: usize, align: usize) -> *mut c_void {
     match Layout::from_size_align(size, align) {
         // SAFETY: the layout has a size, as `alloc` needs.

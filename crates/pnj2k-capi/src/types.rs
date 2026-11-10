@@ -493,7 +493,8 @@ pub struct pnj2k_image {
     /// `capacity` bytes and does not read this field.
     pub size: usize,
     /// Bytes from one row to the next, even for a 16-bit format; 0 on input
-    /// for rows packed together.
+    /// for rows packed together. `pnj2k_image_free` clears it with the
+    /// pixels it frees.
     pub stride: usize,
     /// Width in pixels.
     pub width: u32,
