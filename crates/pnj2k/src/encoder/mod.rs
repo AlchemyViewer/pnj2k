@@ -381,7 +381,7 @@ impl Encoder {
                     far(image.y0, prepared.height),
                 ) else {
                     return Err(Error::InvalidParameter(format!(
-                        "an image of {}x{} from ({}, {}): past the reference grid's 2^32 - 1                          points",
+                        "an image of {}x{} from ({}, {}): past the reference grid's 2^32 - 1 points",
                         prepared.width, prepared.height, image.x0, image.y0
                     )));
                 };
@@ -540,6 +540,16 @@ impl Working {
         params: &EncodeParams,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
+        // What the parameters say of an alpha dropped for being opaque they
+        // say of no component: the image is coded without it, where it
+        // would otherwise be refused or taken by what its pixels hold.
+        let without_alpha;
+        let params = if dropped {
+            without_alpha = params.without_component(shape.comps.len());
+            &without_alpha
+        } else {
+            params
+        };
         let plan = Plan::new(params, shape, None)?;
         // A JP2 file's boxes, checked before anything is coded.
         let boxes = params
@@ -955,6 +965,7 @@ impl Working {
                         let visual = visual_weight(
                             params,
                             plan.mct,
+                            plan.comps.len(),
                             comp.style.reversible,
                             c,
                             level,
@@ -1851,17 +1862,29 @@ fn colour_weight(mct: bool, irreversible: bool, c: usize) -> f64 {
 ///
 /// Data, normal maps, reversible components and LL bands have weight 1.
 /// Alpha also has weight 1, since its edges remain visible at every distance.
+/// So have the colours of an image of `n` components, three or more, that
+/// the colour transform does not join: they are neither luminance nor
+/// chroma, and Annex J has no table for them.
 fn visual_weight(
     params: &EncodeParams,
     mct: bool,
+    n: usize,
     reversible: bool,
     c: usize,
     level: u8,
     orient: Orient,
 ) -> f64 {
-    // Alpha follows the colour transform's three components, or grey.
-    let alpha = if mct { c >= 3 } else { c >= 1 };
-    if reversible || params.content != Content::Colour || orient == Orient::Ll || alpha {
+    // Alpha follows three colours, or grey: by the image's components, not
+    // by whether the colour transform joins them.
+    let colours = if n >= 3 { 3 } else { 1 };
+    let alpha = c >= colours;
+    let untransformed = colours == 3 && !mct;
+    if reversible
+        || params.content != Content::Colour
+        || orient == Orient::Ll
+        || alpha
+        || untransformed
+    {
         return 1.0;
     }
     let chroma = mct && (c == 1 || c == 2);

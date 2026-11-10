@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 use super::params::{Content, EncodeParams, ImageRef};
 use crate::Error;
+use crate::output::filled;
 
 /// Packed rows of interleaved 8-bit samples, top to bottom.
 #[derive(Debug, Default)]
@@ -43,7 +44,7 @@ impl Prepared {
             } else if params.fill_transparent {
                 // Smooth where it is coded lossily; flat costs a lossless
                 // encode less.
-                fill_transparent(&mut self.samples, w, h, n, alpha, !params.reversible);
+                fill_transparent(&mut self.samples, w, h, n, alpha, !params.reversible)?;
             }
         }
         if let Some((tw, th)) = params.size {
@@ -370,11 +371,20 @@ impl Srgb {
 /// between the four coarser pixels nearest it where `smooth`, else its
 /// parent's alone. Pixels with any alpha keep their colour, and alpha is
 /// left as it is.
-fn fill_transparent(samples: &mut [u8], w: usize, h: usize, n: usize, alpha: usize, smooth: bool) {
+fn fill_transparent(
+    samples: &mut [u8],
+    w: usize,
+    h: usize,
+    n: usize,
+    alpha: usize,
+    smooth: bool,
+) -> Result<(), Error> {
     // (colour sums times weight, weight), per level.
     let mut levels: Vec<(usize, usize, Vec<f32>, Vec<f32>)> = Vec::new();
-    let mut colour = vec![0f32; w * h * n];
-    let mut weight = vec![0f32; w * h];
+    // Four bytes a sample: more than a 32-bit address space holds for the
+    // largest images, which fail here rather than abort.
+    let mut colour = filled(w * h * n, 0f32)?;
+    let mut weight = filled(w * h, 0f32)?;
     for (i, px) in samples.chunks_exact(n).enumerate() {
         let a = f32::from(px[alpha]) / 255.0;
         weight[i] = a;
@@ -386,8 +396,8 @@ fn fill_transparent(samples: &mut [u8], w: usize, h: usize, n: usize, alpha: usi
     while levels.last().is_some_and(|l| l.0 > 1 || l.1 > 1) {
         let (lw, lh, ref col, ref wgt) = *levels.last().expect("a level");
         let (nw, nh) = (lw.div_ceil(2), lh.div_ceil(2));
-        let mut c2 = vec![0f32; nw * nh * n];
-        let mut w2 = vec![0f32; nw * nh];
+        let mut c2 = filled(nw * nh * n, 0f32)?;
+        let mut w2 = filled(nw * nh, 0f32)?;
         for y in 0..lh {
             for x in 0..lw {
                 let (i, j) = (y * lw + x, (y / 2) * nw + x / 2);
@@ -417,7 +427,7 @@ fn fill_transparent(samples: &mut [u8], w: usize, h: usize, n: usize, alpha: usi
         let (lw, lh, ref c, ref wgt) = levels[l];
         let across = taps(lw, coarse_w, smooth);
         let down = taps(lh, coarse_h, smooth);
-        let mut here = vec![0f32; lw * lh * n];
+        let mut here = filled(lw * lh * n, 0f32)?;
         for (y, &(y0, y1, fy)) in down.iter().enumerate() {
             for (x, &(x0, x1, fx)) in across.iter().enumerate() {
                 let i = y * lw + x;
@@ -445,6 +455,7 @@ fn fill_transparent(samples: &mut [u8], w: usize, h: usize, n: usize, alpha: usi
             }
         }
     }
+    Ok(())
 }
 
 /// Where each of `fine` samples lies between the `coarse` samples of the
@@ -554,7 +565,7 @@ mod tests {
         }
         let red = |smooth| {
             let mut px = px.clone();
-            fill_transparent(&mut px, w, 1, 4, 3, smooth);
+            fill_transparent(&mut px, w, 1, 4, 3, smooth).unwrap();
             px.as_chunks::<4>()
                 .0
                 .iter()

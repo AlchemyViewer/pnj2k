@@ -200,8 +200,12 @@ pub(crate) fn tlm_fits(tile_parts: usize, tiles: usize) -> Result<(), Error> {
 }
 
 /// The PLT segments the packet lengths `lens` take, split as
-/// [`tile_header`] splits them.
+/// [`tile_header`] splits them: none for a tile-part of no packets, which
+/// would leave a segment below the least Lplt allows (T.800 Table A.37).
 fn plt_segments(lens: &[u32]) -> usize {
+    if lens.is_empty() {
+        return 0;
+    }
     let (mut segments, mut seg) = (1, 0);
     for &l in lens {
         let n = plt_bytes(l);
@@ -348,6 +352,9 @@ pub(crate) fn tile_header(
     plt: Option<&[u32]>,
     body: usize,
 ) -> Result<(), Error> {
+    // A tile-part of no packets has no lengths to give: a PLT segment of
+    // its index alone would be shorter than Table A.37 allows.
+    let plt = plt.filter(|lens| !lens.is_empty());
     if plt.is_some_and(|lens| plt_segments(lens) > 256) {
         return Err(Error::InvalidParameter(
             "packet lengths of a tile-part past the 256 PLT segments it holds".into(),
@@ -417,6 +424,11 @@ fn split(
     first: usize,
     what: &str,
 ) -> Result<usize, Error> {
+    // No packet, no segment: one of its index alone would be shorter than
+    // Table A.39 allows, and it would take an index from those that follow.
+    if heads.is_empty() {
+        return Ok(first);
+    }
     let mut index = first;
     let mut body = vec![index as u8];
     let mut at = 0;

@@ -748,7 +748,7 @@ impl Allocator {
             bits.finish();
             let n = bits.out.len() + eph.len();
             if commit {
-                self.slots[slot] = (self.packets.len(), n as u32, n as u32);
+                self.slots[slot] = (self.packets.len(), len32(n), len32(n));
                 self.packets.extend_from_slice(&bits.out);
                 self.packets.extend_from_slice(eph);
             }
@@ -838,7 +838,7 @@ impl Allocator {
         let head = bits.out.len() + eph.len();
         let n = head + body;
         if commit {
-            self.slots[slot] = (self.packets.len(), head as u32, n as u32);
+            self.slots[slot] = (self.packets.len(), len32(head), len32(n));
             self.packets.extend_from_slice(&bits.out);
             self.packets.extend_from_slice(eph);
             for &(a, b) in spans.iter() {
@@ -847,6 +847,14 @@ impl Allocator {
         }
         n + sop - packed(self.markers, head)
     }
+}
+
+/// `n` bytes as a packet's length or its header's, or the most 32 bits say
+/// where it is more. A tile-part holding such a packet is longer than Psot
+/// can say, so its write is refused rather than given a length that
+/// wrapped.
+fn len32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// The bytes of a packet's header, `head`, that PPM or PPT hold rather

@@ -872,6 +872,13 @@ impl EncodeParams {
     /// Whether an alpha channel that is opaque everywhere is left out, as
     /// the Second Life preset does: the second of two channels or the
     /// fourth of four. Interleaved 8-bit images only.
+    ///
+    /// What the parameters say of the alpha alone then applies to nothing,
+    /// and is passed over: its [component parameters](Self::component), its
+    /// [registration](Self::registration) offset, its place among a
+    /// [region of interest](Self::roi)'s components and a
+    /// [progression change](Self::progression_changes) that starts at it.
+    /// The same parameters so encode an image whatever its alpha holds.
     #[must_use]
     pub fn drop_opaque_alpha(mut self, drop: bool) -> Self {
         self.drop_opaque_alpha = drop;
@@ -1130,6 +1137,33 @@ impl EncodeParams {
             BlockStyle(self.block_style.0 & !BlockStyle::BYPASS.0)
         };
         self
+    }
+}
+
+impl EncodeParams {
+    /// These parameters less what they say of component `c` alone: the
+    /// alpha an encode dropped for being opaque, which the image coded no
+    /// longer has. Its own parameters, its registration offset, its place
+    /// among a region of interest's components and a progression change
+    /// that starts at it go; a region of interest left with no component
+    /// goes with them.
+    pub(crate) fn without_component(&self, c: usize) -> Self {
+        let mut p = self.clone();
+        p.components.retain(|&(i, _)| usize::from(i) != c);
+        if p.registration.len() == c + 1 {
+            p.registration.truncate(c);
+        }
+        p.progression_changes
+            .retain(|change| usize::from(change.components.start) != c);
+        if let Some(roi) = &mut p.roi
+            && let Some(list) = &mut roi.components
+        {
+            list.retain(|&i| usize::from(i) != c);
+            if list.is_empty() {
+                p.roi = None;
+            }
+        }
+        p
     }
 }
 

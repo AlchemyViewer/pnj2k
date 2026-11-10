@@ -89,13 +89,21 @@ pub(crate) struct Planes {
     pub(crate) l: Vec<Vec<i64>>,
 }
 
-/// Clears `planes[c]` to `len` zeros, making room for it.
-fn plane<T: Copy + Default>(planes: &mut Vec<Vec<T>>, n: usize, c: usize, len: usize) {
+/// Clears `planes[c]` to `len` zeros, making room for it, or fails where
+/// the system, or a 32-bit address space, has none to give.
+fn plane<T: Copy + Default>(
+    planes: &mut Vec<Vec<T>>,
+    n: usize,
+    c: usize,
+    len: usize,
+) -> Result<(), Error> {
     if planes.len() < n {
         planes.resize_with(n, Vec::new);
     }
     planes[c].clear();
+    planes[c].try_reserve_exact(len)?;
     planes[c].resize(len, T::default());
+    Ok(())
 }
 
 impl Planes {
@@ -113,11 +121,11 @@ impl Planes {
         for (c, comp) in plan.comps.iter().enumerate() {
             let len = rects[c].area() as usize;
             match comp.kind {
-                Kind::F32 => plane(&mut self.f, n, c, len),
-                Kind::I16 => plane(&mut self.i, n, c, len),
-                Kind::I32 => plane(&mut self.w, n, c, len),
-                Kind::F64 => plane(&mut self.d, n, c, len),
-                Kind::I64 => plane(&mut self.l, n, c, len),
+                Kind::F32 => plane(&mut self.f, n, c, len)?,
+                Kind::I16 => plane(&mut self.i, n, c, len)?,
+                Kind::I32 => plane(&mut self.w, n, c, len)?,
+                Kind::F64 => plane(&mut self.d, n, c, len)?,
+                Kind::I64 => plane(&mut self.l, n, c, len)?,
             }
         }
         match src {

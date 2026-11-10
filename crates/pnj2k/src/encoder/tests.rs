@@ -862,3 +862,23 @@ fn a_normal_map_the_transform_cannot_represent_codes_without_it() {
         assert_eq!(plane.get(0, 0), v[0]);
     }
 }
+
+/// Alpha follows three colours or grey by the image's components, whether
+/// or not the colour transform joins the colours: three it does not join
+/// are weighted alike, none taken for grey with the others its alpha.
+#[test]
+fn untransformed_colours_are_weighted_alike() {
+    let params = EncodeParams::new().weighting(Weighting::NEAR);
+    let weight = |mct, n, c| visual_weight(&params, mct, n, false, c, 1, Orient::Hh);
+    let one = 1f64.to_bits();
+    for c in 0..3 {
+        assert_eq!(weight(false, 3, c).to_bits(), one, "component {c}");
+        assert_eq!(weight(false, 4, c).to_bits(), one, "component {c}");
+        assert!(weight(true, 4, c) < 1.0, "component {c}");
+    }
+    assert_eq!(weight(false, 4, 3).to_bits(), one);
+    assert_eq!(weight(true, 4, 3).to_bits(), one);
+    // Grey is weighted, and its alpha is not.
+    assert!(weight(false, 2, 0) < 1.0);
+    assert_eq!(weight(false, 2, 1).to_bits(), one);
+}
