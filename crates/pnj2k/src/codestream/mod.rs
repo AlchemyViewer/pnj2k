@@ -467,6 +467,13 @@ fn digest(bytes: &[u8]) -> u64 {
     h ^ h >> 33
 }
 
+/// Markers a main header's walk stops at after a marker segment it may not
+/// hold: those that may follow one, and a tile-part header's segments,
+/// misplaced in turn.
+fn met_in_main_header(code: u16) -> bool {
+    valid_in_main_header(code) || is_tile_part_segment(code)
+}
+
 /// How many codes that carry no segment `MainHeader::lands` looks past.
 const LENGTHLESS_RUN: usize = 8;
 
@@ -580,7 +587,7 @@ impl<'a> MainHeader<'a> {
             if let Some(capability) = part2_capability(code) {
                 return Err(Error::Unsupported(capability));
             }
-            self.pos = skip_unexpected(self.data, pos, self.end, code, valid_in_main_header);
+            self.pos = skip_unexpected(self.data, pos, self.end, code, met_in_main_header);
             return Ok(Marker::Unexpected { code, pos });
         }
     }
@@ -627,6 +634,23 @@ impl<'a> MainHeader<'a> {
                         return Ok((&self.data[pos + 4..next], true));
                     }
                 }
+            }
+        } else if self
+            .code(next)
+            .is_some_and(|c| is_tile_part_segment(c) && !is_main_header_segment(c))
+        {
+            // The length ends on a tile-part header's segment, which is
+            // misplaced here at best: a main header's segment within the
+            // length that ends on a marker in turn is likelier where this
+            // one ends.
+            let mut from = pos + 4;
+            while let Some(f) = search(self.data, from, next, valid_in_main_header) {
+                if self.lands(f) {
+                    bad_length = true;
+                    next = f;
+                    break;
+                }
+                from = f + 1;
             }
         }
         self.pos = next;

@@ -2142,6 +2142,88 @@ fn tile_part_header_segments_in_a_main_header_are_misplaced() {
     }
 }
 
+/// Misplaced segments one after another are each skipped by their
+/// lengths, and what a skipped one holds is not read: a PPT whose bytes
+/// look like a COD of five levels leaves the header's own.
+#[test]
+fn misplaced_segments_in_a_row_are_each_skipped() {
+    let mut b = main_header(1);
+    let first = b.len();
+    let mut looks_like_cod = vec![0];
+    seg(
+        &mut looks_like_cod,
+        markers::COD,
+        &[0, 0, 0, 1, 0, 5, 4, 4, 0, 1],
+    );
+    seg(&mut b, PPT, &looks_like_cod);
+    let second = b.len();
+    seg(&mut b, PLT, &[0, 1]);
+    b.extend(tile_part(0, &[], &[0], None));
+    let cs = lenient(&eoc(b));
+    assert_eq!(
+        cs.warnings(),
+        [
+            Warning::MisplacedMarker {
+                code: PPT,
+                offset: first
+            },
+            Warning::MisplacedMarker {
+                code: PLT,
+                offset: second
+            },
+        ]
+    );
+    assert_eq!(cs.tile_params(0).comps[0].style.levels, COD[5]);
+}
+
+/// A main header's last segment ends on SOT whatever its bytes look
+/// like: packed packet headers that read as a COD ending on a marker are
+/// the PPM's own.
+#[test]
+fn a_last_segment_holding_marker_like_bytes_ends_at_its_length() {
+    let mut b = main_header(1);
+    let mut body = vec![0, 0, 0, 0, 14];
+    seg(&mut body, markers::COD, &[0, 0, 0, 1, 0, 5, 4, 4, 0, 1]);
+    seg(&mut b, PPM, &body);
+    b.extend(tile_part(0, &[], &[], None));
+    let cs = Codestream::parse(&eoc(b), Mode::Strict).unwrap();
+    assert_eq!(cs.warnings(), []);
+    assert_eq!(cs.tile_params(0).comps[0].style.levels, COD[5]);
+}
+
+/// A length that runs over the next segment and ends on a misplaced one
+/// is still wrong: the segment ends at the main header segment within it
+/// that ends on a marker, which is read.
+#[test]
+fn a_length_ending_on_a_misplaced_segment_past_another_is_wrong() {
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+    let cod = b.len();
+    seg(&mut b, markers::COD, &COD);
+    seg(&mut b, markers::QCD, &QCD);
+    let ppt = b.len();
+    seg(&mut b, PPT, &[0, 0]);
+    b.extend(tile_part(0, &[], &[0], None));
+    let mut b = eoc(b);
+    let over = (ppt - cod - 2) as u16;
+    b[cod + 2..cod + 4].copy_from_slice(&over.to_be_bytes());
+    let cs = lenient(&b);
+    assert_eq!(
+        cs.warnings(),
+        [
+            Warning::BadSegmentLength {
+                code: markers::COD,
+                offset: cod
+            },
+            Warning::MisplacedMarker {
+                code: PPT,
+                offset: ppt
+            },
+        ]
+    );
+    assert_eq!(cs.tile_parts.len(), 1);
+}
+
 /// COD, COC, QCD, QCC and RGN are for a tile's first tile-part header
 /// alone (T.800 A.6.1 to A.6.5): in a later one each is skipped, and the
 /// tile keeps the parameters it had.
