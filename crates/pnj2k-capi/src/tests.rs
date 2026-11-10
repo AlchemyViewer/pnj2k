@@ -3090,6 +3090,38 @@ fn deep_rows_encode_as_components_of_their_bits() {
     assert_eq!(s, PNJ2K_INVALID_REQUEST);
 }
 
+/// Rows of `uint16_t` at an odd address, or an odd number of bytes apart,
+/// encode as the same rows aligned and packed together do.
+#[test]
+fn deep_rows_need_not_be_aligned_or_evenly_spaced() {
+    let (w, h) = (9u32, 5u32);
+    let samples: Vec<u16> = (0..w * h * 3).map(|i| (i * 53 % 1024) as u16).collect();
+    let packed: Vec<u8> = samples.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let mut p = encode_params();
+    p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    p.flags = PNJ2K_ENCODE_REVERSIBLE;
+    let mut src = source(&packed, w, h, 3);
+    src.bits = 10;
+    let want = encoded(&src, &p).unwrap();
+    let row = (w * 3 * 2) as usize;
+    for (lead, stride) in [(1, row), (0, row + 1), (1, row + 3), (0, row + 2)] {
+        // The rows `stride` bytes apart, `lead` bytes into a buffer whose
+        // other bytes are no sample's.
+        let mut bytes = vec![0xA5u8; lead + stride * h as usize];
+        for y in 0..h as usize {
+            bytes[lead + y * stride..][..row].copy_from_slice(&packed[y * row..][..row]);
+        }
+        let mut src = source(&bytes[lead..], w, h, 3);
+        src.bits = 10;
+        src.stride = stride;
+        assert_eq!(
+            encoded(&src, &p).unwrap(),
+            want,
+            "{lead} bytes in, rows {stride} apart"
+        );
+    }
+}
+
 /// Planar components of any sample type, precision and subsampling, off
 /// the origin, encode and decode back.
 #[test]

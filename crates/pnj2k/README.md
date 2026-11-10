@@ -143,14 +143,16 @@ to `DecodeRequest::cancel`.
 
 ## Encoding
 
-An `Encoder` writes a codestream, or a JP2 file (`EncodeParams::jp2`), from
-interleaved 8-bit pixels (`Encoder::encode`) or from planar components of
-1 to 38 bits (`Encoder::encode_components`). `EncodeParams::new` starts
-from Part 1's usual parameters: one tile, five decomposition levels of the
-9/7 wavelet (the 5/3 where reversible), 64x64 code-blocks, the colour
-transform where the first three components allow it, LRCP progression,
-and one quality layer of every pass. Every parameter Part 1 lets an
-encoder choose is set on top of it: tiles and tile-parts, levels,
+An `Encoder` writes a codestream, or a JP2 file (`EncodeParamsBuilder::jp2`), from
+interleaved 8-bit pixels (`Encoder::encode`), interleaved 16-bit ones
+(`ImageRef16`, `Encoder::encode16`) or planar components of 1 to 38 bits
+(`Encoder::encode_components`). `EncodeParams::new` gives Part 1's usual
+parameters: one tile, five decomposition levels of the 9/7 wavelet (the
+5/3 where reversible), 64x64 code-blocks, the colour transform where the
+first three components allow it, LRCP progression, and one quality layer
+of every pass. `EncodeParams::builder` sets every parameter Part 1 lets an
+encoder choose on top of them, and its `build` checks each against its
+range: tiles and tile-parts, levels,
 code-blocks and their style, precincts, the progression and its changes,
 quantisation, each per component (`ComponentParams`); quality layers by
 bytes, slope, PSNR or every pass (`Layer`); the optional marker segments

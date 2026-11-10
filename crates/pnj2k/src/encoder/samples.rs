@@ -225,8 +225,8 @@ impl Planes {
             shifted.reserve(r.area() as usize);
             for y in r.y0..r.y1 {
                 let row = flip_row((y - cy0) as usize, comp.height as usize, flip);
-                let at = row * comp.stride + (r.x0 - cx0) as usize;
-                for i in at..at + r.width() as usize {
+                let at = row * comp.stride + (r.x0 - cx0) as usize * comp.step;
+                for i in (at..).step_by(comp.step).take(r.width() as usize) {
                     let v = comp.samples.get(i);
                     if v < lo || v > hi {
                         return Err(Error::InvalidRequest(

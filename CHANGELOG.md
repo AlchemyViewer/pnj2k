@@ -89,10 +89,13 @@ The first release.
 - `Encoder` and `EncodeParams`: an encoder for every parameter Part 1
   lets an encoder choose, from interleaved 8-bit pixels (`ImageRef`,
   placed on the reference grid by `ImageRef::offset`, `Encoder::encode`,
-  `Encoder::encode_into`) or planar components of 1 to
-  38 bits, signed or not, subsampled and anywhere on the reference grid
-  (`Components`, `ComponentRef`, `Encoder::encode_components`).
-  `EncodeParams::new` gives Part 1's usual parameters, and on top of them:
+  `Encoder::encode_into`), interleaved 16-bit ones (`ImageRef16`,
+  `Encoder::encode16`, `Encoder::encode16_into`) or planar components of
+  1 to 38 bits, signed or not, subsampled and anywhere on the reference
+  grid (`Components`, `ComponentRef`, `Encoder::encode_components`).
+  `EncodeParams::new` gives Part 1's usual parameters, and
+  `EncodeParams::builder` an `EncodeParamsBuilder` that sets on top of
+  them, its `build` checking each against its range:
   tiles (`Tiles`) and tile-parts (`TileParts`, `TileAllocation`),
   decomposition levels, the wavelet and the colour transform, code-blocks
   and their style (`BlockStyle`), precincts, the progression and its

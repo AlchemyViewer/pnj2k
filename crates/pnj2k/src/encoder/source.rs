@@ -84,6 +84,9 @@ pub struct ComponentRef<'a> {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) stride: usize,
+    /// Samples from one of the component's to the next along a row: 1, or
+    /// the channels of the interleaved rows it is a channel of.
+    pub(crate) step: usize,
     pub(crate) precision: u8,
     pub(crate) signed: bool,
     pub(crate) dx: u8,
@@ -111,6 +114,7 @@ impl<'a> ComponentRef<'a> {
             width,
             height,
             stride,
+            step: 1,
             precision,
             signed: false,
             dx: 1,
@@ -138,8 +142,119 @@ impl<'a> ComponentRef<'a> {
     }
 }
 
-/// A planar image to encode: its area on the reference grid, `width` by
-/// `height` points from `(x0, y0)`, and its components. Each component's
+/// The most channels interleaved rows hold.
+pub(crate) const MAX_CHANNELS: usize = 16;
+
+/// An image to encode of samples deeper than 8 bits: rows of interleaved
+/// `u16` samples.
+///
+/// A row is `stride` samples from the next, and the image lies at the
+/// reference grid's origin unless [`offset`](Self::offset) places it. An
+/// encode codes each channel as one component of
+/// [`precision`](Self::precision) bits, as it does a
+/// [planar image](Components)'s.
+///
+/// # Examples
+///
+/// ```
+/// use pnj2k::{EncodeParams, Encoder, ImageRef16};
+///
+/// // Two pixels of 12-bit RGB.
+/// let pixels = [0u16, 2048, 4095, 4095, 2048, 0];
+/// let image = ImageRef16::new(&pixels, 2, 1, 6, 3).precision(12);
+/// let bytes = Encoder::new(EncodeParams::new()).encode16(&image)?;
+/// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
+/// assert_eq!(cs.components().len(), 3);
+/// assert_eq!(cs.components()[0].precision, 12);
+/// # Ok::<(), pnj2k::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageRef16<'a> {
+    samples: &'a [u16],
+    width: u32,
+    height: u32,
+    stride: usize,
+    channels: u8,
+    precision: u8,
+    x0: u32,
+    y0: u32,
+}
+
+impl<'a> ImageRef16<'a> {
+    /// An image of `channels` interleaved channels, 1 to 16, of 16 bits
+    /// until [`precision`](Self::precision) says otherwise.
+    #[must_use]
+    pub fn new(samples: &'a [u16], width: u32, height: u32, stride: usize, channels: u8) -> Self {
+        Self {
+            samples,
+            width,
+            height,
+            stride,
+            channels,
+            precision: 16,
+            x0: 0,
+            y0: 0,
+        }
+    }
+
+    /// Bits per sample, 1 to 16: every sample lies in `0..2^bits`.
+    #[must_use]
+    pub fn precision(mut self, bits: u8) -> Self {
+        self.precision = bits;
+        self
+    }
+
+    /// The image area's origin on the reference grid: XOsiz and YOsiz
+    /// (T.800 B.2).
+    #[must_use]
+    pub fn offset(mut self, x0: u32, y0: u32) -> Self {
+        self.x0 = x0;
+        self.y0 = y0;
+        self
+    }
+
+    /// The area on the reference grid: its size and its origin.
+    pub(crate) fn area(&self) -> (u32, u32, u32, u32) {
+        (self.width, self.height, self.x0, self.y0)
+    }
+
+    /// The channels as components, each a view of every `channels`th
+    /// sample, and how many they are. Refuses a count of channels the rows
+    /// cannot have and a stride shorter than a row; what a component's own
+    /// check covers is left to it.
+    pub(crate) fn components(&self) -> Result<([ComponentRef<'a>; MAX_CHANNELS], usize), Error> {
+        let n = usize::from(self.channels);
+        if n == 0 || n > MAX_CHANNELS {
+            return Err(Error::InvalidRequest(
+                "an image of no or more than 16 channels",
+            ));
+        }
+        if (self.width as usize)
+            .checked_mul(n)
+            .is_none_or(|row| self.stride < row)
+        {
+            return Err(Error::InvalidRequest("a stride shorter than a row"));
+        }
+        let channel = |c: usize| ComponentRef {
+            // A buffer of fewer samples than channels is too short for any
+            // image, which the component's check says of its empty view.
+            samples: ComponentSamples::U16(self.samples.get(c..).unwrap_or_default()),
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            step: n,
+            precision: self.precision,
+            signed: false,
+            dx: 1,
+            dy: 1,
+        };
+        Ok((std::array::from_fn(|c| channel(c.min(n - 1))), n))
+    }
+}
+
+/// A planar image to encode: an area of the reference grid and its components.
+///
+/// The area is `width` by `height` points from `(x0, y0)`. Each component's
 /// size is the number of its samples the area holds (T.800 B.2): for a
 /// separation of `dx`, `ceil((x0 + width) / dx) - ceil(x0 / dx)` across.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -229,13 +344,18 @@ impl<'a> Components<'a> {
                     "component {c} has no samples in the image's area"
                 )));
             }
-            if comp.stride < w as usize {
+            // A row's samples in the buffer, from its first to its last.
+            let row = (w as usize - 1)
+                .checked_mul(comp.step)
+                .and_then(|n| n.checked_add(1))
+                .ok_or(Error::InvalidRequest("a stride past any buffer"))?;
+            if comp.stride < row {
                 return Err(Error::InvalidRequest("a stride shorter than a row"));
             }
             let need = comp
                 .stride
                 .checked_mul(h as usize - 1)
-                .and_then(|n| n.checked_add(w as usize))
+                .and_then(|n| n.checked_add(row))
                 .ok_or(Error::InvalidRequest("a stride past any buffer"))?;
             if comp.samples.len() < need {
                 return Err(Error::InvalidRequest("a buffer too short for the image"));

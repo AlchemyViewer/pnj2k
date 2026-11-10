@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use pnj2k::{
     BlockStyle, Codestream, Colour, ComponentRef, ComponentSamples, Components, Content,
-    EncodeParams, Encoder, ImageRef, Jp2, Layer, Markers, Mode, Profile, Progression,
+    EncodeParams, Encoder, ImageRef, ImageRef16, Jp2, Layer, Markers, Mode, Profile, Progression,
     ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts, Tiles,
     Weighting,
 };
@@ -720,25 +720,17 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
                     )
                     .offset(x0, y0),
                 ),
-                InputSamples::U16 { samples, .. } => {
-                    // ImageRef takes 8-bit samples, so 16-bit samples go
-                    // as planar components, one a channel.
-                    let planes: Vec<Vec<u16>> = (0..n)
-                        .map(|c| samples.iter().skip(c).step_by(n).copied().collect())
-                        .collect();
-                    let planes: Vec<ComponentSamples<'_>> =
-                        planes.iter().map(|v| ComponentSamples::U16(v)).collect();
-                    let refs: Vec<ComponentRef<'_>> = planes
-                        .into_iter()
-                        .map(|s| {
-                            ComponentRef::new(s, image.width, image.height, image.width as usize)
-                                .precision(image.bits(), false)
-                        })
-                        .collect();
-                    encoder.encode_components(
-                        &Components::new(image.width, image.height, &refs).offset(x0, y0),
+                InputSamples::U16 { samples, .. } => encoder.encode16(
+                    &ImageRef16::new(
+                        samples,
+                        image.width,
+                        image.height,
+                        image.width as usize * n,
+                        image.channels,
                     )
-                }
+                    .precision(image.bits())
+                    .offset(x0, y0),
+                ),
             };
             let bits = image.bits();
             let read = format!(

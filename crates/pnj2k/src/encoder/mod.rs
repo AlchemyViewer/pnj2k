@@ -32,7 +32,7 @@ pub use params::{
     Layers, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
     TileAllocation, TileParts, Tiles, Weighting,
 };
-pub use source::{ComponentRef, ComponentSamples, Components};
+pub use source::{ComponentRef, ComponentSamples, Components, ImageRef16};
 
 use std::ops::ControlFlow;
 
@@ -519,6 +519,48 @@ impl Encoder {
             out.clear();
         }
         result
+    }
+
+    /// Encodes `image`, rows of interleaved 16-bit samples, as a
+    /// codestream: each channel one component, as
+    /// [`encode_components`](Self::encode_components) codes a planar
+    /// image's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`] for an image of no samples, of no or more
+    /// than 16 channels, a buffer too short for its rows, a stride shorter
+    /// than a row or whose rows no buffer can hold, a sample outside the
+    /// image's precision, or coded data longer than one tile-part can hold,
+    /// 4 GiB. [`Error::InvalidParameter`] for a precision that is not 1 to
+    /// 16 bits, an image's far corner at or past 2^32 - 1, or encoding
+    /// parameters outside Part 1's limits or that do not fit the image.
+    ///
+    /// As with a planar image, [`EncodeParamsBuilder::resize`] and
+    /// [`EncodeParamsBuilder::fill_transparent`] are refused with
+    /// [`Error::InvalidParameter`], and
+    /// [`EncodeParamsBuilder::drop_opaque_alpha`] does nothing.
+    pub fn encode16(&mut self, image: &ImageRef16<'_>) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.encode16_into(image, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes `image` into `out`, replacing what it holds and reusing its
+    /// allocation.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode16`](Self::encode16), leaving `out` empty.
+    pub fn encode16_into(
+        &mut self,
+        image: &ImageRef16<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let (width, height, x0, y0) = image.area();
+        let (channels, n) = image.components().inspect_err(|_| out.clear())?;
+        let planar = Components::new(width, height, &channels[..n]).offset(x0, y0);
+        self.encode_components_into(&planar, out)
     }
 
     /// What the last encode made. Outside semantic versioning, as

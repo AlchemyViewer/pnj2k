@@ -158,8 +158,9 @@ assert_eq!(cs.info().width, 8);
 
 # Encoding
 
-An [`Encoder`] writes a codestream, or a JP2 file ([`EncodeParams::jp2`],
-[`Jp2`]), from interleaved 8-bit pixels ([`Encoder::encode`]) or from
+An [`Encoder`] writes a codestream, or a JP2 file ([`EncodeParamsBuilder::jp2`],
+[`Jp2`]), from interleaved 8-bit pixels ([`Encoder::encode`]),
+interleaved 16-bit ones ([`ImageRef16`], [`Encoder::encode16`]) or
 planar components of 1 to 38 bits ([`Encoder::encode_components`]).
 [`EncodeParams::new`] gives Part 1's usual parameters: one tile, five
 decomposition levels of the 9/7 wavelet (the 5/3 where
