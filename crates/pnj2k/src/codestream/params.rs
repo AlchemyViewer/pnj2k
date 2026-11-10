@@ -137,7 +137,8 @@ impl CompList {
 impl Index<usize> for CompList {
     type Output = CompParams;
 
-    fn index(&self, c: usize) -> &CompParams {
+    fn index(&self, index: usize) -> &CompParams {
+        let c = index;
         assert!(
             c < self.len,
             "component {c} of a tile of {} components",

@@ -118,7 +118,7 @@ mod tests {
     fn a_marker_after_ff_ends_the_header_as_invalid() {
         let mut b = Bits::new(&[0xFF, 0x91, 0x00]);
         assert_eq!(b.bits(8), Ok(0xFF));
-        assert!(b.bit().is_err());
+        b.bit().unwrap_err();
         assert_ne!(Bits::new(&[0xFF, 0x80]).bits(9), Bits::new(&[0xFF]).bits(9));
     }
 

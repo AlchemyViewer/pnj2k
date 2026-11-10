@@ -34,6 +34,20 @@ impl Progression {
     }
 }
 
+/// The order's initials, as T.800 names it: `LRCP`, `RLCP`, `RPCL`, `PCRL`
+/// or `CPRL`.
+impl std::fmt::Display for Progression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Lrcp => "LRCP",
+            Self::Rlcp => "RLCP",
+            Self::Rpcl => "RPCL",
+            Self::Pcrl => "PCRL",
+            Self::Cprl => "CPRL",
+        })
+    }
+}
+
 /// One component as the SIZ marker segment describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -373,6 +387,10 @@ fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<Cod
     if precincts {
         for (res, size) in sizes.iter_mut().enumerate().take(usize::from(levels) + 1) {
             let p = r.u8().ok_or_else(short)?;
+            #[expect(
+                clippy::verbose_bit_mask,
+                reason = "the two nibbles are PPx and PPy, and are tested alike"
+            )]
             if res > 0 && (p & 15 == 0 || p >> 4 == 0) {
                 return Err(invalid("precinct size"));
             }
@@ -480,6 +498,11 @@ impl Quant {
     }
 }
 
+/// The most subbands a tile-component has, and so the most steps a QCD or
+/// QCC holds: the LL band and three for each of Part 1's 32 decomposition
+/// levels.
+const MAX_SUBBANDS: usize = 3 * 32 + 1;
+
 /// Parses Sqcd and SPqcd, and says whether bytes follow them.
 fn parse_sqcd(r: &mut Reader<'_>, offset: usize) -> Result<(Quant, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
@@ -489,7 +512,8 @@ fn parse_sqcd(r: &mut Reader<'_>, offset: usize) -> Result<(Quant, bool), Error>
     let mut steps = Vec::new();
     match style {
         0 => {
-            let bytes = r.bytes(r.remaining().min(97)).unwrap_or_default();
+            let bytes = r.bytes(r.remaining().min(MAX_SUBBANDS)).unwrap_or_default();
+            steps.reserve_exact(bytes.len());
             for &b in bytes {
                 steps.push((b >> 3, 0));
             }
@@ -498,8 +522,9 @@ fn parse_sqcd(r: &mut Reader<'_>, offset: usize) -> Result<(Quant, bool), Error>
             let count = if style == 1 {
                 1
             } else {
-                (r.remaining() / 2).min(97)
+                (r.remaining() / 2).min(MAX_SUBBANDS)
             };
+            steps.reserve_exact(count);
             for _ in 0..count {
                 let v = r.u16().ok_or(invalid("quantisation length"))?;
                 steps.push(((v >> 11) as u8, v & 0x7FF));
@@ -674,14 +699,14 @@ mod tests {
         ));
         let mut short = siz_body(16, 16, &[(7, 1, 1), (7, 1, 1)]);
         short.truncate(short.len() - 1);
-        assert!(parse_siz(&short, 0, &Limits::default()).is_err());
+        parse_siz(&short, 0, &Limits::default()).unwrap_err();
     }
 
     #[test]
     fn siz_refuses_impossible_values() {
-        assert!(parse_siz(&siz_body(16, 16, &[(38, 1, 1)]), 0, &Limits::default()).is_err());
-        assert!(parse_siz(&siz_body(16, 16, &[(7, 0, 1)]), 0, &Limits::default()).is_err());
-        assert!(parse_siz(&siz_body(0, 16, &[(7, 1, 1)]), 0, &Limits::default()).is_err());
+        parse_siz(&siz_body(16, 16, &[(38, 1, 1)]), 0, &Limits::default()).unwrap_err();
+        parse_siz(&siz_body(16, 16, &[(7, 0, 1)]), 0, &Limits::default()).unwrap_err();
+        parse_siz(&siz_body(0, 16, &[(7, 1, 1)]), 0, &Limits::default()).unwrap_err();
     }
 
     #[test]
@@ -727,7 +752,7 @@ mod tests {
     #[test]
     fn precinct_exponents_above_resolution_zero_are_nonzero() {
         let body = [1, 0, 0, 1, 0, 1, 4, 4, 0, 0, 0x00, 0x10];
-        assert!(parse_cod(&body, 0).is_err());
+        parse_cod(&body, 0).unwrap_err();
         let body = [1, 0, 0, 1, 0, 1, 4, 4, 0, 0, 0x00, 0x11];
         assert_eq!(parse_cod(&body, 0).unwrap().0.style.precinct(0), (0, 0));
     }
@@ -790,6 +815,10 @@ mod tests {
         body
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "takes a parse's result as the call returns it"
+    )]
     fn invalid<T: std::fmt::Debug>(parsed: Result<T, Error>) -> bool {
         matches!(parsed, Err(Error::Invalid { .. }))
     }
@@ -956,8 +985,6 @@ mod tests {
                 assert_eq!((e, m), (i32::from(step.0), step.1));
             }
         }
-        // 32 levels expounded is Lqcd's most.
-        assert_eq!(5 + 6 * 32, 197);
 
         let (q, extra) = parse_qcd(&[0x41, 0xFF, 0xFF], 0).unwrap();
         assert_eq!((q.steps, extra), (vec![(31, 0x7FF)], false));

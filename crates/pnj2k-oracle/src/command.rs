@@ -41,6 +41,7 @@ impl Command {
     /// # Errors
     ///
     /// The template is empty or has no `{in}` or `{out}`.
+    #[must_use]
     pub fn from_env(var: &str) -> Option<Result<Self, Error>> {
         let template = env::var(var).ok()?;
         Some(Self::new(var, &template))
@@ -52,6 +53,9 @@ impl Command {
     ///
     /// The template is empty or has no `{in}` or `{out}`.
     pub fn new(name: &str, template: &str) -> Result<Self, Error> {
+        /// Counts instances, so that each has a directory of its own and
+        /// instances on several threads do not share files.
+        static INSTANCES: AtomicU32 = AtomicU32::new(0);
         let template = split(template)?;
         let has = |p: &str| template.iter().any(|a| a.contains(p));
         if template.is_empty() || !has("{in}") || !has("{out}") {
@@ -59,9 +63,6 @@ impl Command {
                 "{name}: a template needs {{in}} and {{out}}"
             )));
         }
-        // Each instance has a directory of its own, so that instances on
-        // several threads do not share files.
-        static INSTANCES: AtomicU32 = AtomicU32::new(0);
         let n = INSTANCES.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("pnj2k-oracle-{}-{n}", process::id()));
         Ok(Self {
@@ -149,6 +150,7 @@ impl Timer {
     /// # Errors
     ///
     /// The template is empty or has no `{in}`.
+    #[must_use]
     pub fn from_env(var: &str, pattern_var: &str) -> Option<Result<Self, Error>> {
         let template = env::var(var).ok()?;
         let pattern = env::var(pattern_var).ok()?;
@@ -179,6 +181,7 @@ impl Timer {
     }
 
     /// The tool's name, for reports.
+    #[must_use]
     pub fn name(&self) -> &str {
         &self.command.name
     }
@@ -306,7 +309,7 @@ mod tests {
                 "{reduce}"
             ]
         );
-        assert!(split(r#"a "b"#).is_err());
+        split(r#"a "b"#).unwrap_err();
     }
 
     #[test]
@@ -320,8 +323,8 @@ mod tests {
 
     #[test]
     fn needs_input_and_output() {
-        assert!(Command::new("t", "dec -i {in}").is_err());
-        assert!(Command::new("t", "").is_err());
+        Command::new("t", "dec -i {in}").unwrap_err();
+        Command::new("t", "").unwrap_err();
     }
 
     #[test]
@@ -329,7 +332,7 @@ mod tests {
         let text = "Header\nDecode time = 0.259000 seconds (0.02 us/sample)\n";
         assert_eq!(seconds_after(text, "Decode time ="), Some(0.259));
         assert_eq!(seconds_after(text, "Missing"), None);
-        assert!(Timer::new("t", "dec -o {out}", "x").is_err());
+        Timer::new("t", "dec -o {out}", "x").unwrap_err();
     }
 
     #[test]
@@ -337,7 +340,7 @@ mod tests {
         let p = interleave(&[(2, 1, vec![1, 2]), (2, 1, vec![3, 4])]).unwrap();
         assert_eq!((p.width, p.height, p.channels), (2, 1, 2));
         assert_eq!(p.data, [1, 3, 2, 4]);
-        assert!(interleave(&[(2, 1, vec![1, 2]), (1, 1, vec![3])]).is_err());
+        interleave(&[(2, 1, vec![1, 2]), (1, 1, vec![3])]).unwrap_err();
     }
 }
 
@@ -369,6 +372,7 @@ impl EncodeCommand {
     /// # Errors
     ///
     /// The template is empty or has no `{in}` or `{out}`.
+    #[must_use]
     pub fn from_env(var: &str) -> Option<Result<Self, Error>> {
         let template = env::var(var).ok()?;
         Some(Self::new(var, &template))
@@ -380,6 +384,9 @@ impl EncodeCommand {
     ///
     /// The template is empty or has no `{in}` or `{out}`.
     pub fn new(name: &str, template: &str) -> Result<Self, Error> {
+        /// Counts instances, so that each has a directory of its own and
+        /// instances on several threads do not share files.
+        static INSTANCES: AtomicU32 = AtomicU32::new(0);
         let template = split(template)?;
         let has = |p: &str| template.iter().any(|a| a.contains(p));
         if template.is_empty() || !has("{in}") || !has("{out}") {
@@ -387,7 +394,6 @@ impl EncodeCommand {
                 "{name}: a template needs {{in}} and {{out}}"
             )));
         }
-        static INSTANCES: AtomicU32 = AtomicU32::new(0);
         let n = INSTANCES.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("pnj2k-oracle-enc-{}-{n}", process::id()));
         Ok(Self {
@@ -398,6 +404,7 @@ impl EncodeCommand {
     }
 
     /// The tool's name, its variable's.
+    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }

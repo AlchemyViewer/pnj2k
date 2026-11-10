@@ -51,8 +51,8 @@ mod tests {
 
     #[test]
     fn refuses_sixteen_bit_and_short_files() {
-        assert!(read(b"P5 1 1 65535\n\x00\x00").is_err());
-        assert!(read(b"P5 2 2 255\n\x00").is_err());
-        assert!(read(b"P2 1 1 255\n0").is_err());
+        read(b"P5 1 1 65535\n\x00\x00").unwrap_err();
+        read(b"P5 2 2 255\n\x00").unwrap_err();
+        read(b"P2 1 1 255\n0").unwrap_err();
     }
 }

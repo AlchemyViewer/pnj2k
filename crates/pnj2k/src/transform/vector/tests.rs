@@ -4,7 +4,6 @@ use proptest::prelude::*;
 /// Every instruction set level the host can run, best first.
 fn levels() -> Vec<Level> {
     let best = Level::new();
-    #[allow(unused_mut)]
     let mut all = vec![best];
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
@@ -12,7 +11,7 @@ fn levels() -> Vec<Level> {
         all.extend(best.as_avx2().map(Level::Avx2));
         all.extend(best.as_sse4_2().map(Level::Sse4_2));
         all.extend(best.as_sse2().map(Level::Sse2));
-    }
+    };
     all.push(Level::baseline());
     all
 }
@@ -118,7 +117,7 @@ proptest! {
                     .collect()
             })
             .collect();
-        let refs: Vec<&[f32]> = rows.iter().map(|r| &r[..]).collect();
+        let refs: Vec<&[f32]> = rows.iter().map(|r| &**r).collect();
         let mut want = vec![0u8; width * channels];
         kernels::pack_f32(&mut want, &refs, width);
         for level in levels() {
@@ -266,7 +265,7 @@ proptest! {
         let rows: Vec<Vec<i16>> = (0..channels)
             .map(|c| (0..width).map(|x| seed[(c * 70 + x) % seed.len()]).collect())
             .collect();
-        let refs: Vec<&[i16]> = rows.iter().map(|r| &r[..]).collect();
+        let refs: Vec<&[i16]> = rows.iter().map(|r| &**r).collect();
         let mut want = vec![0u8; width * channels];
         kernels::pack_int(&mut want, &refs, width);
         for level in levels() {
@@ -355,7 +354,7 @@ proptest! {
         let rows: Vec<Vec<i16>> = (0..channels)
             .map(|c| (0..width).map(|x| seed[(c * 70 + x) % seed.len()]).collect())
             .collect();
-        let refs: Vec<&[i16]> = rows.iter().map(|r| &r[..]).collect();
+        let refs: Vec<&[i16]> = rows.iter().map(|r| &**r).collect();
         let mut want = vec![0u8; width * channels];
         kernels::pack_fix(&mut want, &refs, width);
         for level in levels() {

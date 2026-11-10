@@ -74,10 +74,10 @@ struct Image {
     icc_profile_len: u32,
 }
 
-type MsgFn = extern "C" fn(*const c_char, *mut c_void);
-type ReadFn = extern "C" fn(*mut c_void, usize, *mut c_void) -> usize;
-type SkipFn = extern "C" fn(i64, *mut c_void) -> i64;
-type SeekFn = extern "C" fn(i64, *mut c_void) -> c_int;
+type MsgFn = unsafe extern "C" fn(*const c_char, *mut c_void);
+type ReadFn = unsafe extern "C" fn(*mut c_void, usize, *mut c_void) -> usize;
+type SkipFn = unsafe extern "C" fn(i64, *mut c_void) -> i64;
+type SeekFn = unsafe extern "C" fn(i64, *mut c_void) -> c_int;
 type FreeFn = extern "C" fn(*mut c_void);
 
 unsafe extern "system" {
@@ -408,7 +408,13 @@ struct Reader<'a> {
     pos: usize,
 }
 
-extern "C" fn read(buffer: *mut c_void, n: usize, user: *mut c_void) -> usize {
+/// Reads up to `n` bytes into `buffer`.
+///
+/// # Safety
+///
+/// `user` points to the [`Reader`] registered with the stream, which no
+/// other call is using, and `buffer` to at least `n` writable bytes.
+unsafe extern "C" fn read(buffer: *mut c_void, n: usize, user: *mut c_void) -> usize {
     // SAFETY: `user` is the Reader that decode_with registered, which
     // outlives the stream, and OpenJPEG calls back on one thread.
     let reader = unsafe { &mut *user.cast::<Reader<'_>>() };
@@ -426,7 +432,13 @@ extern "C" fn read(buffer: *mut c_void, n: usize, user: *mut c_void) -> usize {
     count
 }
 
-extern "C" fn skip(n: i64, user: *mut c_void) -> i64 {
+/// Moves `n` bytes on, or back.
+///
+/// # Safety
+///
+/// `user` points to the [`Reader`] registered with the stream, which no
+/// other call is using.
+unsafe extern "C" fn skip(n: i64, user: *mut c_void) -> i64 {
     // SAFETY: as in `read`.
     let reader = unsafe { &mut *user.cast::<Reader<'_>>() };
     let len = reader.data.len() as i64;
@@ -439,7 +451,13 @@ extern "C" fn skip(n: i64, user: *mut c_void) -> i64 {
     next - pos
 }
 
-extern "C" fn seek(n: i64, user: *mut c_void) -> c_int {
+/// Moves to byte `n`.
+///
+/// # Safety
+///
+/// `user` points to the [`Reader`] registered with the stream, which no
+/// other call is using.
+unsafe extern "C" fn seek(n: i64, user: *mut c_void) -> c_int {
     // SAFETY: as in `read`.
     let reader = unsafe { &mut *user.cast::<Reader<'_>>() };
     if n < 0 || n as u64 > reader.data.len() as u64 {
@@ -449,7 +467,14 @@ extern "C" fn seek(n: i64, user: *mut c_void) -> c_int {
     1
 }
 
-extern "C" fn collect(message: *const c_char, user: *mut c_void) {
+/// Keeps a message OpenJPEG gives.
+///
+/// # Safety
+///
+/// `message` is NULL or a NUL-terminated string, and `user` NULL or the
+/// list of messages registered with the codec, which no other call is
+/// using.
+unsafe extern "C" fn collect(message: *const c_char, user: *mut c_void) {
     if message.is_null() || user.is_null() {
         return;
     }

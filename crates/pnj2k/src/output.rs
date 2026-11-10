@@ -28,6 +28,7 @@ pub enum PixelFormat {
 
 impl PixelFormat {
     /// The number of channels per pixel.
+    #[must_use]
     pub fn channels(self) -> usize {
         match self {
             Self::Gray8 | Self::Gray16 => 1,
@@ -38,6 +39,7 @@ impl PixelFormat {
     }
 
     /// The number of bits per channel: 8 or 16.
+    #[must_use]
     pub fn bits(self) -> u32 {
         match self {
             Self::Gray8 | Self::GrayAlpha8 | Self::Rgb8 | Self::Rgba8 => 8,
@@ -46,6 +48,7 @@ impl PixelFormat {
     }
 
     /// The format with `channels` channels of `bits` bits, if there is one.
+    #[must_use]
     pub fn from_channels(channels: usize, bits: u32) -> Option<Self> {
         Some(match (channels, bits) {
             (1, 8) => Self::Gray8,
@@ -97,26 +100,31 @@ pub struct Image {
 
 impl Image {
     /// Width in pixels.
+    #[must_use]
     pub fn width(&self) -> u32 {
         self.width
     }
 
     /// Height in pixels.
+    #[must_use]
     pub fn height(&self) -> u32 {
         self.height
     }
 
     /// The pixel format.
+    #[must_use]
     pub fn format(&self) -> PixelFormat {
         self.format
     }
 
     /// The samples, of either width.
+    #[must_use]
     pub fn pixels(&self) -> &Pixels {
         &self.pixels
     }
 
     /// The samples of an 8-bit format, or `None` for a 16-bit one.
+    #[must_use]
     pub fn as_u8(&self) -> Option<&[u8]> {
         match &self.pixels {
             Pixels::U8(v) => Some(v),
@@ -125,6 +133,7 @@ impl Image {
     }
 
     /// The samples of a 16-bit format, or `None` for an 8-bit one.
+    #[must_use]
     pub fn as_u16(&self) -> Option<&[u16]> {
         match &self.pixels {
             Pixels::U16(v) => Some(v),
@@ -133,16 +142,19 @@ impl Image {
     }
 
     /// Takes the samples.
+    #[must_use]
     pub fn into_pixels(self) -> Pixels {
         self.pixels
     }
 
     /// What the data held for each resolution.
+    #[must_use]
     pub fn reach(&self) -> &Reach {
         &self.reach
     }
 
     /// What the parse and the decode worked around.
+    #[must_use]
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
@@ -204,16 +216,19 @@ pub struct Decoded {
 
 impl Decoded {
     /// The pixel format written.
+    #[must_use]
     pub fn format(&self) -> PixelFormat {
         self.format
     }
 
     /// What the data held for each resolution.
+    #[must_use]
     pub fn reach(&self) -> &Reach {
         &self.reach
     }
 
     /// What the parse and the decode worked around.
+    #[must_use]
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
@@ -251,8 +266,7 @@ impl Samples {
     fn try_clone(&self) -> Result<Self, Error> {
         fn copy<T: Copy>(samples: &[T]) -> Result<Vec<T>, Error> {
             let mut out = Vec::new();
-            out.try_reserve_exact(samples.len())
-                .map_err(|_| Error::OutOfMemory)?;
+            out.try_reserve_exact(samples.len())?;
             out.extend_from_slice(samples);
             Ok(out)
         }
@@ -278,43 +292,51 @@ impl Samples {
 
 impl Plane {
     /// Width in samples.
+    #[must_use]
     pub fn width(&self) -> u32 {
         self.width
     }
 
     /// Height in samples.
+    #[must_use]
     pub fn height(&self) -> u32 {
         self.height
     }
 
     /// Where the plane starts on the component's own grid, at the
     /// resolution decoded.
+    #[must_use]
     pub fn origin(&self) -> (u32, u32) {
         (self.x0, self.y0)
     }
 
     /// The number of bits per sample.
+    #[must_use]
     pub fn precision(&self) -> u8 {
         self.precision
     }
 
     /// Whether samples are signed.
+    #[must_use]
     pub fn signed(&self) -> bool {
         self.signed
     }
 
     /// The samples.
+    #[must_use]
     pub fn samples(&self) -> &Samples {
         &self.samples
     }
 
     /// Takes the sample buffer without copying it. Read the plane's size,
     /// origin, precision and signedness before consuming it where needed.
+    #[must_use]
     pub fn into_samples(self) -> Samples {
         self.samples
     }
 
     /// The samples, where they are `i32`.
+    #[must_use]
     pub fn as_i32(&self) -> Option<&[i32]> {
         match &self.samples {
             Samples::I32(v) => Some(v),
@@ -328,6 +350,7 @@ impl Plane {
     /// # Panics
     ///
     /// Where `(x, y)` lies outside the plane.
+    #[must_use]
     pub fn get(&self, x: u32, y: u32) -> i64 {
         assert!(
             x < self.width && y < self.height,
@@ -391,7 +414,7 @@ impl Plane {
             .checked_mul(out.height() as usize)
             .ok_or(Error::OutOfMemory)?;
         let mut v = Vec::new();
-        v.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+        v.try_reserve_exact(len)?;
         if self.width == 0 || self.height == 0 {
             return Ok(v);
         }
@@ -412,6 +435,10 @@ impl Plane {
 /// [`Decoder::decode_planes`](crate::Decoder::decode_planes).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Planes {
+    #[expect(
+        clippy::struct_field_names,
+        reason = "the planes are what the type holds, beside what the decode reports of them"
+    )]
     pub(crate) planes: Vec<Plane>,
     pub(crate) reach: Reach,
     pub(crate) warnings: Vec<Warning>,
@@ -419,21 +446,25 @@ pub struct Planes {
 
 impl Planes {
     /// The planes of the components the request asked for, in order.
+    #[must_use]
     pub fn planes(&self) -> &[Plane] {
         &self.planes
     }
 
     /// Takes the planes.
+    #[must_use]
     pub fn into_planes(self) -> Vec<Plane> {
         self.planes
     }
 
     /// What the data held for each resolution.
+    #[must_use]
     pub fn reach(&self) -> &Reach {
         &self.reach
     }
 
     /// What the parse and the decode worked around.
+    #[must_use]
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
@@ -442,10 +473,11 @@ impl Planes {
 /// Discard levels a [`Reach`] can describe: none to 32.
 pub(crate) const REACH_LEVELS: usize = 33;
 
-/// How much of the codestream the data held: for each number of discarded
-/// resolution levels, the quality layers whose packets were all wholly
-/// present for the resolutions such a decode needs, in the tiles a decode
-/// reads.
+/// How much of the codestream the data held.
+///
+/// For each number of discarded resolution levels, it gives the quality
+/// layers whose packets were all wholly present for the resolutions such a
+/// decode needs, in the tiles a decode reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reach {
     pub(crate) layers: [u16; REACH_LEVELS],
@@ -467,6 +499,7 @@ impl Default for Reach {
 impl Reach {
     /// Complete layers for a decode that discards `reduce` levels, or `None`
     /// where some tile-component has fewer levels than that.
+    #[must_use]
     pub fn layers(&self, reduce: u8) -> Option<u16> {
         (reduce < self.count).then(|| self.layers[usize::from(reduce)])
     }
@@ -474,6 +507,7 @@ impl Reach {
     /// Whether every packet of every tile was wholly present: of every
     /// tile a region touches, for the decode of a region
     /// ([`DecodeRequest::region`](crate::DecodeRequest::region)).
+    #[must_use]
     pub fn is_complete(&self) -> bool {
         self.complete
     }
@@ -488,8 +522,7 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
         (Some(palette), Some(mapped)) => {
             let columns = palette.columns.len();
             let mut out = Vec::new();
-            out.try_reserve_exact(h.mapping.len())
-                .map_err(|_| Error::OutOfMemory)?;
+            out.try_reserve_exact(h.mapping.len())?;
             for m in mapped {
                 let m = m?;
                 let src = &planes[m.component];
@@ -510,16 +543,12 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
                 };
                 let samples = if precision > 31 {
                     let mut values = Vec::new();
-                    values
-                        .try_reserve_exact(n)
-                        .map_err(|_| Error::OutOfMemory)?;
+                    values.try_reserve_exact(n)?;
                     values.extend((0..n).map(look));
                     Samples::I64(values)
                 } else {
                     let mut values = Vec::new();
-                    values
-                        .try_reserve_exact(n)
-                        .map_err(|_| Error::OutOfMemory)?;
+                    values.try_reserve_exact(n)?;
                     values.extend((0..n).map(|i| look(i) as i32));
                     Samples::I32(values)
                 };
@@ -546,8 +575,7 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
     }
     let mut planes: Vec<Option<Plane>> = mapped.into_iter().map(Some).collect();
     let mut out = Vec::new();
-    out.try_reserve_exact(order.len())
-        .map_err(|_| Error::OutOfMemory)?;
+    out.try_reserve_exact(order.len())?;
     for i in order {
         left[i] -= 1;
         let plane = if left[i] == 0 {
@@ -576,9 +604,7 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
 /// associated with red, green and blue gives all three.
 pub(crate) fn channel_order(defs: &[ChannelDefinition], n: usize) -> Result<Vec<usize>, Error> {
     let mut colours: Vec<(u16, usize)> = Vec::new();
-    colours
-        .try_reserve_exact(defs.len())
-        .map_err(|_| Error::OutOfMemory)?;
+    colours.try_reserve_exact(defs.len())?;
     colours.extend(
         defs.iter()
             .filter(|d| {
@@ -598,9 +624,7 @@ pub(crate) fn channel_order(defs: &[ChannelDefinition], n: usize) -> Result<Vec<
         coloured[i] = true;
     }
     let mut order = Vec::new();
-    order
-        .try_reserve_exact(colours.len() + n)
-        .map_err(|_| Error::OutOfMemory)?;
+    order.try_reserve_exact(colours.len() + n)?;
     order.extend(colours.iter().map(|&(_, i)| i));
     order.extend((0..n).filter(|&i| !coloured[i]));
     Ok(order)
@@ -655,7 +679,7 @@ pub(crate) fn buffer_len(
 /// them.
 pub(crate) fn filled<T: Clone>(len: usize, v: T) -> Result<Vec<T>, Error> {
     let mut out = Vec::new();
-    out.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+    out.try_reserve_exact(len)?;
     out.resize(len, v);
     Ok(out)
 }
@@ -972,11 +996,22 @@ mod tests {
         assert_eq!(same, plane(&[1, 2]));
     }
 
+    /// Each shape of one to four channels of 8 or 16 bits has one format,
+    /// which gives the shape back; no other shape has any.
     #[test]
-    fn formats_know_their_shape() {
-        assert_eq!(PixelFormat::from_channels(4, 8), Some(PixelFormat::Rgba8));
-        assert_eq!(PixelFormat::Rgb16.channels(), 3);
-        assert_eq!(PixelFormat::GrayAlpha16.bits(), 16);
-        assert_eq!(PixelFormat::from_channels(5, 8), None);
+    fn a_format_and_its_shape_name_each_other() {
+        let mut found = std::collections::HashSet::new();
+        for channels in 0..=5 {
+            for bits in [0, 1, 8, 12, 16, 32] {
+                let format = PixelFormat::from_channels(channels, bits);
+                let shaped = (1..=4).contains(&channels) && matches!(bits, 8 | 16);
+                assert_eq!(format.is_some(), shaped, "{channels} of {bits} bits");
+                if let Some(f) = format {
+                    assert_eq!((f.channels(), f.bits()), (channels, bits));
+                    assert!(found.insert(f), "{f:?} has two shapes");
+                }
+            }
+        }
+        assert_eq!(found.len(), 8);
     }
 }

@@ -5,21 +5,22 @@
 //! ```
 
 use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 
 use pnj2k::{Codestream, DecodeRequest, Decoder, Error, Mode, Pixels};
 
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let (input, output) = match args.as_slice() {
-        [i, o, ..] => (i, o),
-        _ => {
-            eprintln!("usage: decode <input> <output> [reduce]");
-            return ExitCode::FAILURE;
-        }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [input, output, ..] = args.as_slice() else {
+        eprintln!("usage: decode <input> <output> [reduce]");
+        return ExitCode::FAILURE;
     };
-    let reduce = args.get(2).and_then(|r| r.parse().ok()).unwrap_or(0);
-    match run(input, output, reduce) {
+    let reduce = args
+        .get(2)
+        .and_then(|r| r.to_str()?.parse().ok())
+        .unwrap_or(0);
+    match run(Path::new(input), Path::new(output), reduce) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
@@ -28,7 +29,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(input: &str, output: &str, reduce: u8) -> Result<(), Box<dyn std::error::Error>> {
+fn run(input: &Path, output: &Path, reduce: u8) -> Result<(), Box<dyn std::error::Error>> {
     let data = std::fs::read(input)?;
     let cs = Codestream::parse(&data, Mode::Lenient)?;
     let request = DecodeRequest::new().reduce(reduce);
@@ -98,7 +99,7 @@ mod tests {
         let input = dir.join("in.jp2");
         let output = dir.join("out.ppm");
         std::fs::write(&input, bytes).unwrap();
-        let result = run(input.to_str().unwrap(), output.to_str().unwrap(), 0);
+        let result = run(&input, &output, 0);
         let ppm = std::fs::read(&output);
         std::fs::remove_file(&input).unwrap();
         if output.exists() {

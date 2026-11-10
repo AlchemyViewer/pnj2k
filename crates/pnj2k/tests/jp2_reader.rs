@@ -152,11 +152,11 @@ fn lzw(src: &[u8]) -> Vec<u8> {
             None => table[code].clone(),
             Some(p) if code < table.len() => {
                 let e = table[code].clone();
-                table.push([&p[..], &e[..1]].concat());
+                table.push([(&**p), &e[..1]].concat());
                 e
             }
             Some(p) => {
-                let e = [&p[..], &p[..1]].concat();
+                let e = [(&**p), &p[..1]].concat();
                 table.push(e.clone());
                 e
             }
@@ -283,7 +283,7 @@ fn regions_of_an_upsampled_decode_are_the_whole_cropped() {
                 let start = (row * w + x as usize) * 3;
                 want.extend_from_slice(&px[start..start + pw * 3]);
             }
-            assert_eq!(part.as_u8().unwrap(), &want[..], "{reduce} {x} {y}");
+            assert_eq!(part.as_u8().unwrap(), &*want, "{reduce} {x} {y}");
             let shape = cs.decoded_shape(&req).unwrap();
             let mut buf = vec![0u8; pw * ph * 3];
             let out = ImageMut::new(&mut buf, shape.width, shape.height, pw * 3);

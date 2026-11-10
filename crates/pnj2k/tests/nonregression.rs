@@ -129,7 +129,7 @@ const EXPECTED: &[(&str, &str, &[&str])] = &[
     ),
     (
         "truncated",
-        "the data ends inside the main header",
+        "the data ends before the main header does",
         &[
             "edf_c2_1673169.jp2",
             "edf_c2_1674177.jp2",

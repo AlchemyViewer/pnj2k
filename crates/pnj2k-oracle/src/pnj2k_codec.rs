@@ -5,10 +5,12 @@ use pnj2k::{Codestream, DecodeRequest, ImageMut, Mode, PixelFormat};
 
 use crate::{Decoder, Error, Pixels};
 
-/// pnj2k as a [`Decoder`]: one decoder and its output buffers kept between
-/// decodes, as an application decoding texture after texture keeps them.
-/// Five components are decoded as Second Life's viewer decodes its bakes,
-/// the first four as RGBA and the fifth on its own, both into buffers.
+/// pnj2k as a [`Decoder`].
+///
+/// One decoder and its output buffers are kept between decodes, as an
+/// application decoding texture after texture keeps them. Five components
+/// are decoded as Second Life's viewer decodes its bakes, the first four as
+/// RGBA and the fifth on its own, both into buffers.
 #[derive(Debug, Default)]
 pub struct Pnj2k {
     decoder: pnj2k::Decoder,
@@ -18,6 +20,10 @@ pub struct Pnj2k {
     fixed_point: bool,
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "passed to `map_err`, which hands the error over by value"
+)]
 fn error(e: pnj2k::Error) -> Error {
     Error::new(e.to_string())
 }
@@ -25,6 +31,7 @@ fn error(e: pnj2k::Error) -> Error {
 impl Pnj2k {
     /// pnj2k asked for the irreversible wavelet in 16-bit fixed point
     /// ([`DecodeRequest::fixed_point`]), named `pnj2k-16`.
+    #[must_use]
     pub fn fixed_point() -> Self {
         Self {
             fixed_point: true,

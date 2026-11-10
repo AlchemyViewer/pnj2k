@@ -738,7 +738,7 @@ impl Tile {
     pub(crate) fn comp_resolutions(&self, c: usize) -> &[Res] {
         let tc = &self.comps[c];
         let start = tc.res as usize;
-        &self.resolutions[start..start + usize::from(tc.levels) + 1]
+        &self.resolutions[start..=(start + usize::from(tc.levels))]
     }
 
     /// A resolution's subbands.
@@ -1094,21 +1094,21 @@ mod tests {
         let qcd = [0x41, 10 << 3, 0x10];
         let cs = parsed([16, 16, 0, 0, 16, 16, 0, 0], &[(1, 1)], &cod, &qcd);
         let tile = laid(&cs, 0);
-        assert_eq!(steps(&tile, 0), [(Orient::Ll, 0.251953125, 11)]);
+        assert_eq!(steps(&tile, 0), [(Orient::Ll, 0.251_953_125, 11)]);
         assert_eq!(
             steps(&tile, 1),
             [
-                (Orient::Hl, 0.50390625, 11),
-                (Orient::Lh, 0.50390625, 11),
-                (Orient::Hh, 1.0078125, 11),
+                (Orient::Hl, 0.503_906_25, 11),
+                (Orient::Lh, 0.503_906_25, 11),
+                (Orient::Hh, 1.007_812_5, 11),
             ]
         );
         assert_eq!(
             steps(&tile, 2),
             [
-                (Orient::Hl, 1.0078125, 10),
-                (Orient::Lh, 1.0078125, 10),
-                (Orient::Hh, 2.015625, 10),
+                (Orient::Hl, 1.007_812_5, 10),
+                (Orient::Lh, 1.007_812_5, 10),
+                (Orient::Hh, 2.015_625, 10),
             ]
         );
     }

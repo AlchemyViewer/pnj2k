@@ -12,9 +12,7 @@
 //! handle the remaining samples at the end of a line.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{
-    Level, Simd, SimdCvtFloat, SimdCvtTruncate, dispatch, f32x16, i16x16, i32x8, i32x16, u32x16,
-};
+use fearless_simd::{Level, dispatch, f32x16, i16x16, i32x8, i32x16, u32x16};
 
 use super::kernels::{self, ALPHA, BETA, DELTA, GAMMA};
 use crate::tier1::fast::NEG;

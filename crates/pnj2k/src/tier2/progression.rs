@@ -159,7 +159,7 @@ impl Walk {
 pub(crate) struct Order<'s> {
     tile: Rect,
     layers: u16,
-    order: Progression,
+    progression: Progression,
     /// The progression volumes the POC segments give, as many as the walk
     /// takes.
     pocs: &'s [Poc],
@@ -183,7 +183,7 @@ impl<'s> Order<'s> {
         Self {
             tile,
             layers,
-            order,
+            progression: order,
             pocs: &pocs[..pocs.len().min(max_volumes)],
             walk,
         }
@@ -197,7 +197,7 @@ impl<'s> Order<'s> {
                 layers: self.layers,
                 res: (0, max_res),
                 comps: (0, n),
-                order: self.order,
+                order: self.progression,
             });
         }
         self.pocs.get(i).map(|p| Volume {
@@ -1044,7 +1044,7 @@ mod tests {
         let order = Order {
             tile: g.rect,
             layers: g.layers,
-            order: g.order,
+            progression: g.order,
             pocs: &g.pocs,
             walk: &mut Walk::default(),
         };
@@ -1192,7 +1192,10 @@ mod tests {
 
     /// The packets of the precinct of component `c` and resolution `r`
     /// that starts at `(x, y)`, if one does.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a packet's place, as the progression loops count it"
+    )]
     fn literal_at(
         t: &mut Tile,
         tile: Rect,

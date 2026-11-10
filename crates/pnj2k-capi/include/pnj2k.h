@@ -103,21 +103,24 @@
 #define PNJ2K_FLOAT_PLANES 4
 
 /**
- * `pnj2k_decode_params.flags`: converts a JP2 file's colours to sRGB,
- * and its grey to sRGB's greyscale, as its first colour specification
- * says (sYCC, or a restricted ICC profile), upsampling as
- * `PNJ2K_UPSAMPLE` does; sRGB, greyscale and raw codestreams are left as
- * they are. `pnj2k_decode` alone takes it: with components named, or for
- * `pnj2k_decode_planes`, it is `PNJ2K_INVALID_REQUEST`.
+ * `pnj2k_decode_params.flags`: converts a JP2 file's colours to sRGB.
+ *
+ * Colours go to sRGB, and grey to sRGB's greyscale, as the file's first
+ * colour specification says (sYCC, or a restricted ICC profile),
+ * upsampling as `PNJ2K_UPSAMPLE` does; sRGB, greyscale and raw
+ * codestreams are left as they are. `pnj2k_decode` alone takes it: with
+ * components named, or for `pnj2k_decode_planes`, it is
+ * `PNJ2K_INVALID_REQUEST`.
  */
 #define PNJ2K_SRGB 8
 
 /**
- * `pnj2k_decode_params.flags`: upsamples components subsampled on the
- * reference grid to the image's size, each pixel taking the sample at or
- * before it, so that they decode to one image; the region is then in the
- * image's pixels, and `pnj2k_decode_planes` gives every plane at the
- * image's size.
+ * `pnj2k_decode_params.flags`: upsamples subsampled components.
+ *
+ * Components subsampled on the reference grid are brought to the image's
+ * size, each pixel taking the sample at or before it, so that they decode
+ * to one image; the region is then in the image's pixels, and
+ * `pnj2k_decode_planes` gives every plane at the image's size.
  */
 #define PNJ2K_UPSAMPLE 16
 
@@ -955,8 +958,9 @@ typedef struct pnj2k_info {
 } pnj2k_info;
 
 /**
- * How to parse a codestream: its mode and the largest image it may
- * describe. All zeros are the defaults: lenient mode, at most 65535
+ * How to parse a codestream: its mode and the largest image allowed.
+ *
+ * All zeros are the defaults: lenient mode, at most 65535
  * samples per side, an area of 65535 times 65535, 16384 components,
  * 65535 tiles, 2^24 code-blocks per tile, decodes of up to 1 GiB, tile
  * layouts of up to 256 MiB and walks of up to 9361 progression volumes
@@ -1197,9 +1201,12 @@ typedef struct pnj2k_decode_params {
 } pnj2k_decode_params;
 
 /**
- * Frees memory the matching allocation function returned, given the size
- * and alignment it was asked for. `size` is never 0. It runs on whichever
- * thread frees the image, planes or buffer, and must not unwind.
+ * Frees memory the matching allocation function returned.
+ *
+ * It is given the size and alignment the allocation was asked for. `size`
+ * is never 0. It runs on whichever thread frees the image, planes or
+ * buffer, and must not unwind. It must not call a pnj2k function on the
+ * decoder, encoder or planes whose call it runs in.
  */
 typedef void (*pnj2k_free_fn)(void *user, void *ptr, size_t size, size_t align);
 
@@ -1273,9 +1280,11 @@ typedef struct pnj2k_image {
 } pnj2k_image;
 
 /**
- * Allocates `size` bytes aligned to `align`, a power of two, or returns
- * NULL. `size` is never 0. It runs on the thread of the call that
- * allocates, and must not unwind.
+ * Allocates `size` bytes aligned to `align`, a power of two, or returns NULL.
+ *
+ * `size` is never 0. It runs on the thread of the call that allocates,
+ * and must not unwind. It must not call a pnj2k function on the decoder or
+ * encoder whose call it runs in.
  */
 typedef void *(*pnj2k_alloc_fn)(void *user, size_t size, size_t align);
 
@@ -1442,10 +1451,11 @@ typedef struct pnj2k_source {
 } pnj2k_source;
 
 /**
- * A progression order change (POC): the packets of the layers below
- * `layer_end`, the resolutions from `resolution_start` up to
- * `resolution_end` and the components from `component_start` up to
- * `component_end`, in `progression`'s order.
+ * A progression order change (POC).
+ *
+ * It gives the packets of the layers below `layer_end`, the resolutions
+ * from `resolution_start` up to `resolution_end` and the components from
+ * `component_start` up to `component_end`, in `progression`'s order.
  */
 typedef struct pnj2k_progression_change {
   /**
@@ -1825,8 +1835,9 @@ typedef struct pnj2k_resolution {
 } pnj2k_resolution;
 
 /**
- * The header of a JP2 file to write around the codestream. A zeroed
- * struct takes the default colour specification, sRGB for three colour
+ * The header of a JP2 file to write around the codestream.
+ *
+ * A zeroed struct takes the default colour specification, sRGB for three colour
  * channels or more and greyscale for fewer, defines the channels of an
  * image that has more of them than its colour space has colours, the
  * colours in order and the rest of unspecified type (T.800 I.5.3.6), and
@@ -1903,7 +1914,9 @@ typedef struct pnj2k_jp2_params {
 } pnj2k_jp2_params;
 
 /**
- * How to encode. All zeros but `struct_size` are Part 1's defaults
+ * How to encode.
+ *
+ * All zeros but `struct_size` are Part 1's defaults
  * (`PNJ2K_PRESET_PART1`): one tile, five levels of the 9/7 wavelet, the
  * colour transform where three colour components allow it, one layer of
  * every pass, a raw codestream. `preset` set to `PNJ2K_PRESET_SECOND_LIFE`
@@ -1988,10 +2001,11 @@ typedef struct pnj2k_encode_params {
 } pnj2k_encode_params;
 
 /**
- * Bytes an encode made, in memory from the encoder's allocator, freed with
- * `pnj2k_buffer_free`, which needs no encoder. The caller zeroes it but
- * for `struct_size` before an encode fills it, and frees it before
- * another encode fills it again.
+ * Bytes an encode made, in memory from the encoder's allocator.
+ *
+ * They are freed with `pnj2k_buffer_free`, which needs no encoder. The
+ * caller zeroes the struct but for `struct_size` before an encode fills
+ * it, and frees it before another encode fills it again.
  */
 typedef struct pnj2k_buffer {
   /**
@@ -2144,9 +2158,11 @@ typedef struct pnj2k_components {
 #define PNJ2K_LIMIT_EXCEEDED 5
 
 /**
- * The request cannot be met for this codestream: components it does not
- * have, more levels discarded than it has, a pixel format that does not
- * fit them. Or an image the encoder or a resize cannot take: no samples, a
+ * The request cannot be met for this codestream or image.
+ *
+ * For a codestream: components it does not have, more levels discarded
+ * than it has, a pixel format that does not fit them. Or an image the
+ * encoder or a resize cannot take: no samples, a
  * side over 32768, other than 1 to 16 channels, a source buffer or stride
  * too short, a comment over 65531 bytes, a size to resize to out of range
  * or of more pixels than 64 times the image's and 2048 by 2048 together.
@@ -2157,11 +2173,13 @@ typedef struct pnj2k_components {
 #define PNJ2K_INVALID_REQUEST 6
 
 /**
- * The data handed to a call on a codestream is not the data the
- * codestream was parsed from, or a longer prefix of it: it is shorter, or
- * its first bytes, as many as were parsed, differ from them. They are
- * compared by a 64-bit digest of them all, so data that differs is taken
- * for the same only by a chance of about one in 2^64.
+ * The data is not the data the codestream was parsed from.
+ *
+ * The data handed to a call on a codestream must be that data or a longer
+ * prefix of it: this data is shorter, or its first bytes, as many as were
+ * parsed, differ from them. They are compared by a 64-bit digest of them
+ * all, so data that differs is taken for the same only by a chance of
+ * about one in 2^64.
  */
 #define PNJ2K_DATA_MISMATCH 7
 
@@ -2176,10 +2194,12 @@ typedef struct pnj2k_components {
 #define PNJ2K_CANCELLED 9
 
 /**
- * An argument is wrong: a NULL pointer, a `struct_size` this library does
- * not take, a reserved field that is not zero, a value outside its
- * enumeration, unknown flags, a stride whose rows run past any buffer, a
- * struct still holding memory the library allocated.
+ * An argument is wrong.
+ *
+ * A NULL pointer, a `struct_size` this library does not take, a reserved
+ * field that is not zero, a value outside its enumeration, unknown flags,
+ * a stride whose rows run past any buffer, a struct still holding memory
+ * the library allocated.
  */
 #define PNJ2K_INVALID_ARGUMENT 10
 
@@ -2196,8 +2216,10 @@ typedef struct pnj2k_components {
 #define PNJ2K_OUT_OF_MEMORY 12
 
 /**
- * A bug in pnj2k: a panic, caught at the boundary. The decoder or encoder
- * it happened in has been reset and can be used again. After one inside
+ * A bug in pnj2k: a panic, caught at the boundary.
+ *
+ * The decoder or encoder it happened in has been reset and can be used
+ * again. After one inside
  * `pnj2k_codestream_extend`, the codestream keeps the headers it had
  * before, and its decodes read its packets again.
  */
@@ -2221,11 +2243,12 @@ uint32_t pnj2k_abi_version(void);
 const char *pnj2k_version(void);
 
 /**
- * Reads the size, components, levels and layers of a codestream or JP2
- * file from its main header, without allocating and without decoding.
- * Only the main header is read, up to its coding style (COD) marker
- * segment, so a prefix holding that much is enough. Takes no decoder, and
- * so keeps no message: `pnj2k_status_message` describes the status.
+ * Reads a codestream's or JP2 file's size, components, levels and layers.
+ *
+ * Nothing is allocated or decoded. Only the main header is read, up to
+ * its coding style (COD) marker segment, so a prefix holding that much is
+ * enough. Takes no decoder, and so keeps no message:
+ * `pnj2k_status_message` describes the status.
  *
  * # Safety
  *
@@ -2235,11 +2258,13 @@ const char *pnj2k_version(void);
 pnj2k_status pnj2k_probe(const uint8_t *data, size_t len, struct pnj2k_info *info);
 
 /**
- * Reads a main header as `pnj2k_probe` does, refusing an image larger
- * than `params` allows as `pnj2k_codestream_parse` refuses it, so that a
- * probe ahead of a parse with raised limits takes what the parse takes.
- * `params` may be NULL for the default limits; its mode is checked as a
- * parse checks it, and changes nothing, a probe warning of nothing.
+ * Reads a main header as `pnj2k_probe` does, within `params`' limits.
+ *
+ * An image larger than `params` allows is refused as
+ * `pnj2k_codestream_parse` refuses it, so that a probe ahead of a parse
+ * with raised limits takes what the parse takes. `params` may be NULL for
+ * the default limits; its mode is checked as a parse checks it, and
+ * changes nothing, a probe warning of nothing.
  *
  * # Safety
  *
@@ -2252,10 +2277,12 @@ pnj2k_status pnj2k_probe_with_limits(const uint8_t *data,
                                      struct pnj2k_info *info);
 
 /**
- * Parses a raw codestream or a JP2 file: the main header, and where each
- * tile-part's packets lie. `params` may be NULL for lenient mode and the
- * default limits, which its decodes keep. `*out` is set to the codestream,
- * or to NULL on every failure; free it with `pnj2k_codestream_free`.
+ * Parses a raw codestream or a JP2 file.
+ *
+ * The parse reads the main header, and where each tile-part's packets
+ * lie. `params` may be NULL for lenient mode and the default limits,
+ * which its decodes keep. `*out` is set to the codestream, or to NULL on
+ * every failure; free it with `pnj2k_codestream_free`.
  *
  * `dec` keeps the failure's message and the parse's warnings.
  *
@@ -2285,13 +2312,14 @@ pnj2k_status pnj2k_codestream_parse(struct pnj2k_decoder *dec,
 void pnj2k_codestream_free(struct pnj2k_codestream *cs);
 
 /**
- * Takes a longer prefix of the same data: every header is parsed again,
- * and every tile's packets are read, carrying on from where the last call
- * stopped. Decodes and reaches given exactly this data then use the
- * packets read here. Comments read from the codestream before the call
- * are no longer valid after it. On failure, a panic's included, the
- * codestream keeps the headers it had before, though its decodes may read
- * its packets again.
+ * Takes a longer prefix of the same data.
+ *
+ * Every header is parsed again, and every tile's packets are read,
+ * carrying on from where the last call stopped. Decodes and reaches given
+ * exactly this data then use the packets read here. Comments read from
+ * the codestream before the call are no longer valid after it. On
+ * failure, a panic's included, the codestream keeps the headers it had
+ * before, though its decodes may read its packets again.
  *
  * `data` must be the data the codestream was parsed from, or a longer
  * prefix of it; data found to be otherwise gives `PNJ2K_DATA_MISMATCH`.
@@ -2343,10 +2371,11 @@ pnj2k_status pnj2k_codestream_component(const struct pnj2k_codestream *cs,
 size_t pnj2k_codestream_comment_count(const struct pnj2k_codestream *cs);
 
 /**
- * Fills `out` with comment `index`. Comments are numbered in the order
- * they appear, the main header's before the tile-parts'. The comment's
- * bytes are valid until the codestream is extended or freed. Keeps no
- * message.
+ * Fills `out` with comment `index`.
+ *
+ * Comments are numbered in the order they appear, the main header's
+ * before the tile-parts'. The comment's bytes are valid until the
+ * codestream is extended or freed. Keeps no message.
  *
  * # Safety
  *
@@ -2358,10 +2387,11 @@ pnj2k_status pnj2k_codestream_comment(const struct pnj2k_codestream *cs,
                                       struct pnj2k_comment *out);
 
 /**
- * Fills `out` with how much of the codestream `data` holds, without
- * decoding: for each number of discarded levels, the quality layers whose
- * packets are wholly present. A decode of the same data reports the same.
- * `dec` keeps the failure's message.
+ * Fills `out` with how much of the codestream `data` holds.
+ *
+ * Nothing is decoded. For each number of discarded levels, `out` gives
+ * the quality layers whose packets are wholly present. A decode of the
+ * same data reports the same. `dec` keeps the failure's message.
  *
  * # Safety
  *
@@ -2376,12 +2406,13 @@ pnj2k_status pnj2k_codestream_reach(struct pnj2k_decoder *dec,
                                     struct pnj2k_reach *out);
 
 /**
- * Fills `out`'s width, height, format, stride and size as a decode of
- * `params` would, without decoding: `size` is the bytes a buffer of
- * `stride` bytes per row needs, `stride` packed where it was 0. `out`'s
- * pixels, capacity, release and release_user are left alone, so an image
- * holding pixels the decoder allocated still frees them. `dec` keeps the
- * failure's message.
+ * Fills `out` with the shape a decode of `params` would give.
+ *
+ * Nothing is decoded. The call sets `out`'s width, height, format, stride
+ * and size: `size` is the bytes a buffer of `stride` bytes per row needs,
+ * `stride` packed where it was 0. `out`'s pixels, capacity, release and
+ * `release_user` are left alone, so an image holding pixels the decoder
+ * allocated still frees them. `dec` keeps the failure's message.
  *
  * # Safety
  *
@@ -2430,10 +2461,12 @@ pnj2k_status pnj2k_codestream_decode_planes(struct pnj2k_decoder *dec,
                                             struct pnj2k_planes **out);
 
 /**
- * Makes a decoder. `alloc`, which may be NULL for the system allocator,
- * provides the memory the decoder hands to the caller: the pixels of
- * images it allocates and the samples of planes. The decoder keeps a copy
- * of it, so `*alloc` itself need not outlive the call.
+ * Makes a decoder.
+ *
+ * `alloc`, which may be NULL for the system allocator, provides the
+ * memory the decoder hands to the caller: the pixels of images it
+ * allocates and the samples of planes. The decoder keeps a copy of it, so
+ * `*alloc` itself need not outlive the call.
  *
  * Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
  * function NULL). Free the decoder with `pnj2k_decoder_free`.
@@ -2456,11 +2489,12 @@ struct pnj2k_decoder *pnj2k_decoder_new(const struct pnj2k_allocator *alloc);
 void pnj2k_decoder_free(struct pnj2k_decoder *dec);
 
 /**
- * The message of the last call on `dec` that failed, or an empty string
- * after one that succeeded. It is valid until the next parse, extend,
- * reach, image info or decode on `dec`, or its free. For NULL, the static
- * string "the decoder is NULL": the failure of a call given a NULL
- * decoder.
+ * The message of the last call on `dec` that failed.
+ *
+ * It is an empty string after a call that succeeded. It is valid until
+ * the next parse, extend, reach, image info or decode on `dec`, or its
+ * free. For NULL, the static string "the decoder is NULL": the failure of
+ * a call given a NULL decoder.
  *
  * # Safety
  *
@@ -2488,6 +2522,7 @@ size_t pnj2k_decoder_warning_count(const struct pnj2k_decoder *dec);
 
 /**
  * Fills `out` with warning `index` of the last successful call on `dec`.
+ *
  * Its message is valid until the next parse, extend, reach, image info or
  * decode on `dec`, or its free. Keeps no message of its own failure.
  *
@@ -2594,12 +2629,15 @@ pnj2k_status pnj2k_decode(struct pnj2k_decoder *dec,
                           struct pnj2k_image *out);
 
 /**
- * Frees the pixels a decode allocated, `capacity` bytes, through the
- * function in `image->release`, and clears `pixels`, `size`, `capacity`,
- * `release` and `release_user`. Pixels in the caller's own buffer are
- * left alone, and only `release` and `release_user` cleared. It needs no
- * decoder, runs on any thread, and ignores NULL and an image whose
- * `struct_size` it does not take.
+ * Frees the pixels a decode allocated.
+ *
+ * The pixels, `capacity` bytes, are freed through the function in
+ * `image->release`, and `pixels`, `size`, `stride`, `capacity`, `release`
+ * and `release_user` are cleared, so that the image can be handed to
+ * another decode as it is, whatever that decode's row. Pixels in the
+ * caller's own buffer are left alone, and only `release` and
+ * `release_user` cleared. It needs no decoder, runs on any thread, and
+ * ignores NULL and an image whose `struct_size` it does not take.
  *
  * # Safety
  *
@@ -2609,9 +2647,10 @@ pnj2k_status pnj2k_decode(struct pnj2k_decoder *dec,
 void pnj2k_image_free(struct pnj2k_image *image);
 
 /**
- * Parses `data` and decodes it into one plane per component, preserving
- * each component's precision and signedness without scaling to a pixel
- * format. Planes use the component's size, or the image's size with
+ * Parses `data` and decodes it into one plane per component.
+ *
+ * Each component keeps its precision and signedness, without scaling to a
+ * pixel format. Planes use the component's size, or the image's size with
  * `PNJ2K_UPSAMPLE`. Decoded samples are exact unless `PNJ2K_FIXED_POINT`
  * requests the approximate transform.
  * `*out` is set to the planes, or to NULL on every failure; free them with
@@ -2662,10 +2701,11 @@ pnj2k_status pnj2k_planes_get(const struct pnj2k_planes *planes,
 void pnj2k_planes_free(struct pnj2k_planes *planes);
 
 /**
- * Makes an encoder. `alloc`, which may be NULL for the system allocator,
- * provides the memory of the codestreams it hands to the caller. The
- * encoder keeps a copy of it, so `*alloc` itself need not outlive the
- * call.
+ * Makes an encoder.
+ *
+ * `alloc`, which may be NULL for the system allocator, provides the
+ * memory of the codestreams it hands to the caller. The encoder keeps a
+ * copy of it, so `*alloc` itself need not outlive the call.
  *
  * Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
  * function NULL). Free the encoder with `pnj2k_encoder_free`.
@@ -2688,10 +2728,12 @@ struct pnj2k_encoder *pnj2k_encoder_new(const struct pnj2k_allocator *alloc);
 void pnj2k_encoder_free(struct pnj2k_encoder *enc);
 
 /**
- * The message of the last call on `enc` that failed, or an empty string
- * after one that succeeded. It is valid until the next encode or resize
- * on `enc`, or its free. For NULL, the static string "the encoder is
- * NULL": the failure of a call given a NULL encoder.
+ * The message of the last call on `enc` that failed.
+ *
+ * It is an empty string after a call that succeeded. It is valid until
+ * the next encode or resize on `enc`, or its free. For NULL, the static
+ * string "the encoder is NULL": the failure of a call given a NULL
+ * encoder.
  *
  * # Safety
  *
@@ -2701,6 +2743,7 @@ const char *pnj2k_encoder_last_error(const struct pnj2k_encoder *enc);
 
 /**
  * Encodes `image` with `params` and writes the codestream to `out`.
+ *
  * NULL `params` selects the defaults. The encoder's allocator supplies
  * the buffer, which `pnj2k_buffer_free` releases. Sets `data`, `len`,
  * `capacity`, `release` and `release_user`. `enc` stores any error message.
@@ -2725,9 +2768,10 @@ pnj2k_status pnj2k_encode(struct pnj2k_encoder *enc,
                           struct pnj2k_buffer *out);
 
 /**
- * Encodes planar `image` with `params` and returns the codestream in
- * `out`, with the same allocation rules as `pnj2k_encode`. NULL `params`
- * selects the defaults. Components use their own `sample_type`, dimensions,
+ * Encodes planar `image` with `params` and returns the codestream in `out`.
+ *
+ * The allocation rules are those of `pnj2k_encode`. NULL `params` selects
+ * the defaults. Components use their own `sample_type`, dimensions,
  * precision and subsampling.
  *
  * Planar input cannot be resized or filled under alpha. Those requests
@@ -2748,13 +2792,15 @@ pnj2k_status pnj2k_encode_components(struct pnj2k_encoder *enc,
                                      struct pnj2k_buffer *out);
 
 /**
- * Resizes the image `image` describes to `width` by `height` into the
- * caller's buffer in `out` (`pixels`, `size` and, unless rows are packed,
- * `stride`), as an encode asked to resize does: colour averaged in linear
- * light, normal maps' vectors renormalised, data averaged as it is, by
- * `content`, a `pnj2k_content`. Sets `out`'s width, height and stride, and
- * its format for one to four channels (0 for more). `enc` keeps the
- * failure's message.
+ * Resizes the image `image` describes to `width` by `height`.
+ *
+ * The result goes into the caller's buffer in `out` (`pixels`, `size`
+ * and, unless rows are packed, `stride`). The resize is the one an encode
+ * asked to resize does: colour averaged in linear light, normal maps'
+ * vectors renormalised, data averaged as it is, by `content`, a
+ * `pnj2k_content`. Sets `out`'s width, height and stride, and its format
+ * for one to four channels (0 for more). `enc` keeps the failure's
+ * message.
  *
  * `out`'s rows are checked before the resize: `out->stride` must hold a
  * row of `width` pixels of the source's channels (`PNJ2K_BUFFER_TOO_SMALL`
@@ -2781,10 +2827,12 @@ pnj2k_status pnj2k_resize(struct pnj2k_encoder *enc,
                           struct pnj2k_image *out);
 
 /**
- * Frees the bytes an encode gave, `capacity` bytes, through the function
- * in `buffer->release`, and clears `data`, `len`, `capacity`, `release`
- * and `release_user`. It needs no encoder, runs on any thread, and ignores
- * NULL and a buffer whose `struct_size` it does not take.
+ * Frees the bytes an encode gave.
+ *
+ * The bytes, `capacity` of them, are freed through the function in
+ * `buffer->release`, and `data`, `len`, `capacity`, `release` and
+ * `release_user` are cleared. It needs no encoder, runs on any thread,
+ * and ignores NULL and a buffer whose `struct_size` it does not take.
  *
  * # Safety
  *

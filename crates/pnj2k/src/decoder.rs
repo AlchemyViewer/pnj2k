@@ -48,6 +48,8 @@ use fearless_simd::Level;
 
 /// What to decode, and into what.
 ///
+/// # Examples
+///
 /// ```
 /// let req = pnj2k::DecodeRequest::new()
 ///     .reduce(2)
@@ -88,6 +90,7 @@ impl std::fmt::Debug for Exec<'_> {
 impl<'a> DecodeRequest<'a> {
     /// The whole image, every component, at full resolution, in the pixel
     /// format the components suggest.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -189,6 +192,8 @@ impl<'a> DecodeRequest<'a> {
     /// components subsampled otherwise, each plane holds its component's
     /// samples that lie where the rectangle does on the image.
     ///
+    /// # Examples
+    ///
     /// ```
     /// # let grey = vec![128u8; 8 * 8];
     /// # let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
@@ -256,6 +261,8 @@ impl<'a> DecodeRequest<'a> {
     /// and [`Error::InvalidRequest`] where the request names
     /// [`components`](Self::components), which turns the channels off.
     ///
+    /// # Examples
+    ///
     /// ```
     /// # let grey = vec![128u8; 8 * 8];
     /// # let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
@@ -313,6 +320,8 @@ impl<'a> DecodeRequest<'a> {
 /// into pixels, no tile requires whole-tile decoding, and there are no
 /// warnings. See [`decode_into`](Self::decode_into). A decode that reports
 /// warnings allocates a warning list.
+///
+/// # Examples
 ///
 /// ```
 /// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
@@ -606,6 +615,36 @@ fn comp_area(siz: &Siz, c: usize, reduce: u8, area: Rect) -> Rect {
 /// Integer planes hold components up to this many bits as `i32`.
 const I32_PRECISION: u8 = 31;
 
+/// Components up to this many bits can take the 16-bit line-based paths:
+/// the 5/3 where they have at most [`REV16_PLANES`] bit-planes, the 9/7
+/// where fixed point is asked for.
+const NARROW_PRECISION: u8 = 8;
+
+/// The most bit-planes, any region-of-interest shift included, of a
+/// component the 5/3 synthesises in 16-bit samples.
+const REV16_PLANES: i32 = 14;
+
+/// The line-based 5/3 works in `i32` for components up to this many bits
+/// and [`REV32_PLANES`] bit-planes. One past either is decoded with its
+/// tile whole, in 64-bit samples: [`path_of`] and [`wide_work`] draw the
+/// same line, so that a component sent the deep way is given samples wide
+/// enough for it.
+const REV32_PRECISION: u8 = 26;
+
+/// The most bit-planes, any region-of-interest shift included, of a
+/// component the 5/3 synthesises in `i32`.
+const REV32_PLANES: i32 = 30;
+
+/// The 9/7 works in `f32` for components up to this many bits, and float
+/// planes hold them as `f32`; deeper ones take `f64`.
+const IRR32_PRECISION: u8 = 16;
+
+/// What [`Error::LimitExceeded`] calls
+/// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes). A decode
+/// that fails on that limit is tried again without the buffers it kept, so
+/// every check of the limit names it by this.
+const DECODED_BYTES: &str = "decoded bytes";
+
 /// The most components a decode interleaves.
 const MAX_CHANNELS: usize = 4;
 
@@ -617,6 +656,7 @@ struct Run {
 
 impl Decoder {
     /// A decoder with no working memory yet.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -672,9 +712,7 @@ impl Decoder {
         else {
             return false;
         };
-        if *what != "decoded bytes"
-            || cache.extra == 0
-            || value.saturating_sub(cache.extra) > *limit
+        if *what != DECODED_BYTES || cache.extra == 0 || value.saturating_sub(cache.extra) > *limit
         {
             return false;
         }
@@ -732,7 +770,7 @@ impl Decoder {
             self.tile = Tile::default();
         }
         let counted = fresh.saturating_add(extra);
-        limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
+        limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)?;
         self.cache = Some(CachedDecode {
             stream,
             request,
@@ -758,7 +796,9 @@ impl Decoder {
     /// 32 or than a tile-component decoded has, a format whose channels are
     /// not as many as the image's, more than four channels with no format,
     /// channels of different sizes, or a region, or a decode that
-    /// upsamples, where a component asked for holds no sample.
+    /// upsamples, where a component asked for holds no sample; and where
+    /// the request's [executor](DecodeRequest::executor) returns without
+    /// having run every job to its end.
     /// [`Error::OutOfMemory`] where the system refuses memory for the
     /// samples or the working planes.
     /// [`Error::DataMismatch`] where `data` is not the data parsed or a
@@ -947,22 +987,12 @@ impl Decoder {
         self.cached(|d| d.run_planes(cs, data, req, 0))
     }
 
-    fn start(
-        &self,
-        cs: &Codestream,
-        data: &[u8],
-        req: &DecodeRequest<'_>,
-    ) -> Result<(Range<u16>, Rect, Warnings), Error> {
-        cs.check_data(data)?;
-        let (comps, area) = requested(cs, req)?;
-        let mut w = Warnings::new(cs.mode);
-        w.extend_from(cs.warnings());
-        Ok((comps, area, w))
-    }
-
     /// Decodes into 8-bit pixels, `counted` bytes having been counted
     /// against the limit for the output and the lines.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a decode's inputs and running state, grouped by no other call"
+    )]
     fn run_pixels(
         &mut self,
         cs: &Codestream,
@@ -973,7 +1003,7 @@ impl Decoder {
         height: u32,
         counted: u64,
     ) -> Result<Run, Error> {
-        let (comps, area, mut w) = self.start(cs, data, req)?;
+        let (comps, area, mut w) = start(cs, data, req)?;
         let siz = &cs.siz;
         self.counted = counted;
         let origin = comp_area(siz, usize::from(comps.start), req.reduce, area);
@@ -1017,7 +1047,7 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         extra: u64,
     ) -> Result<Planes, Error> {
-        let (comps, area, mut w) = self.start(cs, data, req)?;
+        let (comps, area, mut w) = start(cs, data, req)?;
         let siz = &cs.siz;
         let mut planes = Vec::with_capacity(comps.len());
         // The planes, and the list of them.
@@ -1030,7 +1060,12 @@ impl Decoder {
         for c in comps.clone() {
             let comp = siz.components[usize::from(c)];
             let rect = comp_area(siz, usize::from(c), req.reduce, area);
-            let wide = comp.precision > if req.float_planes { 16 } else { I32_PRECISION };
+            let narrowest = if req.float_planes {
+                IRR32_PRECISION
+            } else {
+                I32_PRECISION
+            };
+            let wide = comp.precision > narrowest;
             let size = if wide { 8 } else { 4 };
             bytes = bytes.saturating_add(rect.area() * size);
             // An upsampled plane is made beside the component's.
@@ -1103,7 +1138,10 @@ impl Decoder {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a decode's inputs and running state, grouped by no other call"
+    )]
     fn tile(
         &mut self,
         cs: &Codestream,
@@ -1159,20 +1197,17 @@ impl Decoder {
             .packets_for(data)
             .and_then(|p| p.tiles.get(t as usize))
             .and_then(|t| t.as_deref());
-        let own = match kept {
-            Some(k) => {
-                w.extend_from(&k.warnings);
-                None
+        let own = if let Some(k) = kept {
+            w.extend_from(&k.warnings);
+            None
+        } else {
+            let mut tile = std::mem::take(&mut self.tile);
+            let read = self.read_tile(cs, data, t, rect, p, req, &mut tile, w);
+            if let Err(e) = read {
+                self.tile = tile;
+                return Err(e);
             }
-            None => {
-                let mut tile = std::mem::take(&mut self.tile);
-                let read = self.read_tile(cs, data, t, rect, p, req, &mut tile, w);
-                if let Err(e) = read {
-                    self.tile = tile;
-                    return Err(e);
-                }
-                Some(tile)
-            }
+            Some(tile)
         };
         let tile = match (&own, kept) {
             (Some(own), _) => own,
@@ -1192,7 +1227,10 @@ impl Decoder {
     }
 
     /// Lays a tile out and reads the packets a decode keeps into it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a decode's inputs and running state, grouped by no other call"
+    )]
     fn read_tile(
         &mut self,
         cs: &Codestream,
@@ -1232,7 +1270,10 @@ impl Decoder {
     }
 
     /// Decodes a tile whose packets have been read.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a decode's inputs and running state, grouped by no other call"
+    )]
     fn tile_body(
         &mut self,
         cs: &Codestream,
@@ -1300,7 +1341,10 @@ impl Decoder {
     }
 
     /// Decodes a tile line by line.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a decode's inputs and running state, grouped by no other call"
+    )]
     fn lines_tile(
         &mut self,
         cs: &Codestream,
@@ -1315,14 +1359,6 @@ impl Decoder {
         w: &mut Warnings,
     ) -> Result<(), Error> {
         let n = p.comps.len();
-        fn grow<T>(v: &mut Vec<T>, k: usize, f: impl FnMut() -> T) -> Result<(), Error> {
-            if v.len() < k {
-                v.try_reserve_exact(k - v.len())
-                    .map_err(|_| Error::OutOfMemory)?;
-                v.resize_with(k, f);
-            }
-            Ok(())
-        }
         grow(&mut self.chains16, n, Chain::default)?;
         grow(&mut self.chains32, n, Chain::default)?;
         grow(&mut self.chains_f, n, Chain::default)?;
@@ -1393,7 +1429,7 @@ impl Decoder {
             let copy = room.copy_bytes() + (contributions * size_of::<Contribution>()) as u64;
             let copies = copy.saturating_mul(threads as u64);
             let counted = self.counted.saturating_add(copies);
-            limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
+            limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)?;
             // Workers only for the threads the tile's decode starts.
             let started = self.ahead.threads_for(threads);
             self.ahead
@@ -1429,7 +1465,7 @@ impl Decoder {
             paths: &self.paths,
         };
         let (Some(ahead), Some(executor)) = (ahead, req.executor) else {
-            return Self::lines(&mut parts, &mut ctx, target, comps, mct);
+            return pull_lines(&mut parts, &mut ctx, target, comps, mct);
         };
         // The transform on the first job, which takes what it needs of its
         // state from the lock once; workers on the rest.
@@ -1451,7 +1487,7 @@ impl Decoder {
                 // Finished when dropped, however the transform ends, so that
                 // no worker waits on after it.
                 let _running = ahead.start();
-                let r = Self::lines(parts, ctx, target, comps, mct);
+                let r = pull_lines(parts, ctx, target, comps, mct);
                 *result.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
             }
         });
@@ -1465,71 +1501,12 @@ impl Decoder {
             )))
     }
 
-    /// Pulls a tile's lines through the chains of `parts` into `target`.
-    fn lines(
-        parts: &mut Parts<'_>,
-        ctx: &mut Ctx<'_>,
-        target: &mut Target<'_>,
-        comps: &Range<u16>,
-        mct: bool,
-    ) -> Result<(), Error> {
-        let rect_of = |parts: &Parts<'_>, c: usize| parts.rect(c);
-        match target {
-            Target::Pixels { .. } => {
-                // Every channel and the colour transform's components, a
-                // line of each at a time.
-                let first = if mct { 0 } else { usize::from(comps.start) };
-                let last = if mct {
-                    usize::from(comps.end).max(3)
-                } else {
-                    usize::from(comps.end)
-                };
-                let rect = rect_of(parts, usize::from(comps.start));
-                for y in rect.y0..rect.y1 {
-                    for c in first..last {
-                        parts.pull(c, y, ctx)?;
-                    }
-                    if mct {
-                        parts.colour();
-                    }
-                    parts.pixels(target, comps, rect, y)?;
-                }
-            }
-            Target::Planes(_) => {
-                let groups = if mct { 3 } else { 0 };
-                if mct {
-                    let rect = rect_of(parts, 0);
-                    for y in rect.y0..rect.y1 {
-                        for c in 0..3 {
-                            parts.pull(c, y, ctx)?;
-                        }
-                        parts.colour();
-                        for c in 0..3 {
-                            if comps.contains(&(c as u16)) {
-                                parts.plane_line(target, c - usize::from(comps.start), c, rect, y);
-                            }
-                        }
-                    }
-                }
-                for c in usize::from(comps.start).max(groups)..usize::from(comps.end) {
-                    // Not needed: it samples none of the tile.
-                    if parts.paths[c] == Path::Deep {
-                        continue;
-                    }
-                    let rect = rect_of(parts, c);
-                    for y in rect.y0..rect.y1 {
-                        parts.pull(c, y, ctx)?;
-                        parts.plane_line(target, c - usize::from(comps.start), c, rect, y);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Decodes a tile whole, for components the line-based paths cannot
     /// hold.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a decode's inputs and running state, grouped by no other call"
+    )]
     fn deep_tile(
         &mut self,
         cs: &Codestream,
@@ -1549,7 +1526,7 @@ impl Decoder {
         // Checked, not added to `self.counted`: what the tile holds is
         // freed on return, before the next tile is decoded.
         let counted = self.counted.saturating_add(bytes);
-        limits::check("decoded bytes", counted, cs.limits.max_decoded_bytes)?;
+        limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)?;
         let mut work: Vec<Option<(Work, Rect)>> = (0..n).map(|_| None).collect();
         let mut ctx = Ctx {
             data,
@@ -1714,7 +1691,7 @@ fn decode_component<T: FromCoefficient>(
                 y0: b.rect.y0,
                 width: b.rect.width(),
                 height: b.rect.height(),
-                data: &coefficients[i][..],
+                data: &coefficients[i],
             }
         };
         let ll = BandBuf {
@@ -1726,8 +1703,7 @@ fn decode_component<T: FromCoefficient>(
         };
         let rr = res.rect;
         out.clear();
-        out.try_reserve_exact(area_len(rr)?)
-            .map_err(|_| Error::OutOfMemory)?;
+        out.try_reserve_exact(area_len(rr)?)?;
         synthesize_level(
             &ll,
             &view(0),
@@ -1775,7 +1751,7 @@ pub(crate) fn read_packets(
             .collect();
         let p = cs.tile_params(t as u32);
         let same = |k: &TilePackets| {
-            old.tiles.get(t).is_some_and(|o| o.is_some())
+            old.tiles.get(t).is_some_and(Option::is_some)
                 && old.siz == cs.siz
                 && old.tile_params(t as u32) == p
                 && k.parts.len() <= parts.len()
@@ -1939,10 +1915,96 @@ fn wide_work(cs: &Codestream, p: &TileParams, tile: &Tile, c: usize, top: u8) ->
     let cp = &p.comps[c];
     let precision = cs.siz.components[c].precision;
     if cp.style.reversible {
-        precision > 26 || max_planes(tile, c, top, i32::from(cp.roi_shift)) > 30
+        precision > REV32_PRECISION
+            || max_planes(tile, c, top, i32::from(cp.roi_shift)) > REV32_PLANES
     } else {
-        precision > 16
+        precision > IRR32_PRECISION
     }
+}
+
+/// What a decode starts from: the components and the area `req` asks for,
+/// and the warnings of the parse, which `data` is checked to be the data of.
+fn start(
+    cs: &Codestream,
+    data: &[u8],
+    req: &DecodeRequest<'_>,
+) -> Result<(Range<u16>, Rect, Warnings), Error> {
+    cs.check_data(data)?;
+    let (comps, area) = requested(cs, req)?;
+    let mut w = Warnings::new(cs.mode);
+    w.extend_from(cs.warnings());
+    Ok((comps, area, w))
+}
+
+/// Pulls a tile's lines through the chains of `parts` into `target`.
+fn pull_lines(
+    parts: &mut Parts<'_>,
+    ctx: &mut Ctx<'_>,
+    target: &mut Target<'_>,
+    comps: &Range<u16>,
+    mct: bool,
+) -> Result<(), Error> {
+    let rect_of = |parts: &Parts<'_>, c: usize| parts.rect(c);
+    match target {
+        Target::Pixels { .. } => {
+            // Every channel and the colour transform's components, a
+            // line of each at a time.
+            let first = if mct { 0 } else { usize::from(comps.start) };
+            let last = if mct {
+                usize::from(comps.end).max(3)
+            } else {
+                usize::from(comps.end)
+            };
+            let rect = rect_of(parts, usize::from(comps.start));
+            for y in rect.y0..rect.y1 {
+                for c in first..last {
+                    parts.pull(c, y, ctx)?;
+                }
+                if mct {
+                    parts.colour();
+                }
+                parts.pixels(target, comps, rect, y)?;
+            }
+        }
+        Target::Planes(_) => {
+            let groups = if mct { 3 } else { 0 };
+            if mct {
+                let rect = rect_of(parts, 0);
+                for y in rect.y0..rect.y1 {
+                    for c in 0..3 {
+                        parts.pull(c, y, ctx)?;
+                    }
+                    parts.colour();
+                    for c in 0..3 {
+                        if comps.contains(&(c as u16)) {
+                            parts.plane_line(target, c - usize::from(comps.start), c, rect, y);
+                        }
+                    }
+                }
+            }
+            for c in usize::from(comps.start).max(groups)..usize::from(comps.end) {
+                // Not needed: it samples none of the tile.
+                if parts.paths[c] == Path::Deep {
+                    continue;
+                }
+                let rect = rect_of(parts, c);
+                for y in rect.y0..rect.y1 {
+                    parts.pull(c, y, ctx)?;
+                    parts.plane_line(target, c - usize::from(comps.start), c, rect, y);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lengthens `v` to `k` elements, each made by `f`, where it is shorter.
+fn grow<T>(v: &mut Vec<T>, k: usize, f: impl FnMut() -> T) -> Result<(), Error> {
+    if v.len() < k {
+        v.try_reserve_exact(k - v.len())?;
+        v.resize_with(k, f);
+    }
+    Ok(())
 }
 
 /// The samples of `rect`, where they can be held in memory.
@@ -1964,16 +2026,16 @@ fn path_of(cp: &CompParams, precision: u8, req: &DecodeRequest<'_>) -> Path {
         .max()
         .unwrap_or(0);
     if cp.style.reversible {
-        if precision <= 8 && planes <= 14 {
+        if precision <= NARROW_PRECISION && planes <= REV16_PLANES {
             Path::Rev16
-        } else if precision <= 26 && planes <= 30 {
+        } else if precision <= REV32_PRECISION && planes <= REV32_PLANES {
             Path::Rev32
         } else {
             Path::Deep
         }
-    } else if precision <= 8 && req.fixed_point && !req.float_planes {
+    } else if precision <= NARROW_PRECISION && req.fixed_point && !req.float_planes {
         Path::Irr16
-    } else if precision <= 16 {
+    } else if precision <= IRR32_PRECISION {
         Path::Irr32
     } else {
         Path::Deep
@@ -2108,7 +2170,7 @@ impl Parts<'_> {
     fn colour(&mut self) {
         match self.paths[0] {
             Path::Rev16 | Path::Irr16 => {
-                let [a, b, c, ..] = &mut self.lines16[..] else {
+                let [a, b, c, ..] = &mut *self.lines16 else {
                     return;
                 };
                 if self.paths[0] == Path::Rev16 {
@@ -2118,12 +2180,12 @@ impl Parts<'_> {
                 }
             }
             Path::Rev32 => {
-                if let [a, b, c, ..] = &mut self.lines32[..] {
+                if let [a, b, c, ..] = &mut *self.lines32 {
                     kernels::rct_i32(a, b, c);
                 }
             }
             Path::Irr32 => {
-                if let [a, b, c, ..] = &mut self.lines_f[..] {
+                if let [a, b, c, ..] = &mut *self.lines_f {
                     vector::ict_f32(self.level, a, b, c);
                 }
             }
@@ -2627,7 +2689,6 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
 /// asks for, as [`Decoder::tile_body`] resolves it: its own, or the widest
 /// of the three the colour transform joins; `None` where the decode does
 /// not need it.
-#[allow(clippy::too_many_arguments)]
 fn tile_path(
     cs: &Codestream,
     t: u32,
@@ -3057,8 +3118,7 @@ fn colour_transform(work: &mut [Option<(Work, Rect)>]) -> Result<(), Error> {
 fn widen(w: &mut Work, int: bool, float: bool) -> Result<(), Error> {
     fn wider<A: Copy, B: From<A>>(v: &[A]) -> Result<Vec<B>, Error> {
         let mut out = Vec::new();
-        out.try_reserve_exact(v.len())
-            .map_err(|_| Error::OutOfMemory)?;
+        out.try_reserve_exact(v.len())?;
         out.extend(v.iter().map(|&s| B::from(s)));
         Ok(out)
     }

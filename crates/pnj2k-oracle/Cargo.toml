@@ -18,15 +18,15 @@ quality = ["dep:ssimulacra2"]
 
 [dependencies]
 pnj2k = { workspace = true, features = ["unstable-measure"] }
-hayro-jpeg2000 = { version = "0.4.1", default-features = false, features = ["std", "simd"], optional = true }
-j2k = { version = "0.13.1", optional = true }
-ssimulacra2 = { version = "0.5.1", default-features = false, optional = true }
+hayro-jpeg2000 = { workspace = true, features = ["simd"], optional = true }
+j2k = { workspace = true, optional = true }
+ssimulacra2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
 
 [build-dependencies]
-cc = "1.2.62"
+cc.workspace = true
 
 [[bin]]
 name = "baseline"

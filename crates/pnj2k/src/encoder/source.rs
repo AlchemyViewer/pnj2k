@@ -4,7 +4,7 @@
 use crate::Error;
 
 /// A component's samples, row after row.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ComponentSamples<'a> {
     /// Up to 8 bits, unsigned.
@@ -78,7 +78,7 @@ impl<'a> From<&'a [i64]> for ComponentSamples<'a> {
 
 /// One component of an image to encode: `width` by `height` samples on
 /// its own grid, `stride` samples from one row to the next.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ComponentRef<'a> {
     pub(crate) samples: ComponentSamples<'a>,
     pub(crate) width: u32,
@@ -142,7 +142,7 @@ impl<'a> ComponentRef<'a> {
 /// `height` points from `(x0, y0)`, and its components. Each component's
 /// size is the number of its samples the area holds (T.800 B.2): for a
 /// separation of `dx`, `ceil((x0 + width) / dx) - ceil(x0 / dx)` across.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Components<'a> {
     pub(crate) comps: &'a [ComponentRef<'a>],
     pub(crate) width: u32,
@@ -154,6 +154,7 @@ pub struct Components<'a> {
 impl<'a> Components<'a> {
     /// An image `width` by `height` reference grid points from the
     /// origin, of `components`.
+    #[must_use]
     pub fn new(width: u32, height: u32, components: &'a [ComponentRef<'a>]) -> Self {
         Self {
             comps: components,

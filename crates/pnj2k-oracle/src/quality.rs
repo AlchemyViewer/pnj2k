@@ -18,6 +18,7 @@ pub struct Image {
 impl Image {
     /// The image with `channels` channels: extra ones dropped, missing ones
     /// filled with 255 (an opaque alpha an encoder left out).
+    #[must_use]
     pub fn with_channels(&self, channels: u8) -> Image {
         let (from, to) = (usize::from(self.channels), usize::from(channels));
         let mut samples = Vec::with_capacity(self.samples.len() / from * to);
@@ -36,6 +37,7 @@ impl Image {
 }
 
 /// PSNR over every channel, in dB; infinite for identical images.
+#[must_use]
 pub fn psnr(a: &Image, b: &Image) -> f64 {
     let mse = a
         .samples
@@ -72,6 +74,7 @@ fn luma(img: &Image) -> Vec<f64> {
 /// SSIM of luminance (Wang et al., IEEE TIP 2004): an 11x11 Gaussian window
 /// of deviation 1.5 over every position it fits, K1 = 0.01, K2 = 0.03. `None`
 /// for an image smaller than the window.
+#[must_use]
 pub fn ssim(a: &Image, b: &Image) -> Option<f64> {
     const R: usize = 5;
     let (w, h) = (a.width as usize, a.height as usize);
@@ -152,10 +155,12 @@ pub fn ssimulacra2(a: &Image, b: &Image) -> Option<f64> {
     compute_frame_ssimulacra2(rgb(a)?, rgb(b)?).ok()
 }
 
-/// What a decoder gives with `levels` resolution levels discarded, made
-/// exactly: each channel's low-pass band after `levels` levels of the 9/7
+/// What a decoder gives with `levels` resolution levels discarded, made exactly.
+///
+/// Each channel is its low-pass band after `levels` levels of the 9/7
 /// analysis (T.800 F.4.8.2, a low-pass of unit gain), rounded and clamped.
 /// An encoder's decode at that discard is measured against it.
+#[must_use]
 pub fn reduced(img: &Image, levels: u8) -> Image {
     let n = usize::from(img.channels);
     let (mut w, mut h) = (img.width as usize, img.height as usize);

@@ -43,7 +43,7 @@
 //! block's own area is cleared before decoding.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, Simd, dispatch, mask32x16, u32x16};
+use fearless_simd::{Level, dispatch, mask32x16, u32x16};
 
 use super::mq::Raw;
 use super::{CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING, grow, holds_marker};
@@ -240,7 +240,11 @@ impl<'a> Mq<'a> {
     /// Starts decoding `data`, which ends with 0xFF 0xFF (INITDEC), giving
     /// the input and the registers.
     fn new(data: &'a [u8]) -> (Self, Reg) {
-        debug_assert!(data.ends_with(&[0xFF, 0xFF]));
+        debug_assert!(
+            data.ends_with(&[0xFF, 0xFF]),
+            "a codeword segment of {} bytes without the 0xFF 0xFF that ends it",
+            data.len()
+        );
         let mut mq = Self {
             data,
             pos: 1,
@@ -378,15 +382,11 @@ impl Fast {
     pub(crate) fn reserve(&mut self, mags: usize, words: usize) -> Result<(), Error> {
         if self.mags.capacity() < mags {
             self.mags = Vec::new();
-            self.mags
-                .try_reserve_exact(mags)
-                .map_err(|_| Error::OutOfMemory)?;
+            self.mags.try_reserve_exact(mags)?;
         }
         if self.words.capacity() < words {
             self.words = Vec::new();
-            self.words
-                .try_reserve_exact(words)
-                .map_err(|_| Error::OutOfMemory)?;
+            self.words.try_reserve_exact(words)?;
         }
         Ok(())
     }
@@ -410,7 +410,10 @@ impl Fast {
         let passes = segments
             .iter()
             .fold(0u32, |n, seg| n.saturating_add(seg.passes));
-        debug_assert!(width <= MAX_SIDE && height <= MAX_SIDE && planes <= MAX_PLANES);
+        debug_assert!(
+            width <= MAX_SIDE && height <= MAX_SIDE && planes <= MAX_PLANES,
+            "a block of {width}x{height} and {planes} planes, which this decoder does not take"
+        );
         let (w, h) = (width as usize, height as usize);
         grow(&mut self.mags, w * h);
         self.mags[..w * h].fill(0);
@@ -900,7 +903,10 @@ impl Block<'_> {
     /// Magnitude refinement of the column at word `i`, column `x` of stripe
     /// `s`, in plane `plane`.
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass's registers, which the caller keeps in locals for the optimiser"
+    )]
     fn refinement(
         &mut self,
         mq: &mut Mq<'_>,

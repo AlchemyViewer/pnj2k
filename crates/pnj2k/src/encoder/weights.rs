@@ -87,7 +87,7 @@ fn synthesize_53(line: &mut [f64]) {
     for j in (1..n).step_by(2) {
         let l = line[j - 1];
         let r = if j + 1 < n { line[j + 1] } else { line[j - 1] };
-        line[j] += (l + r) / 2.0;
+        line[j] += f64::midpoint(l, r);
     }
 }
 

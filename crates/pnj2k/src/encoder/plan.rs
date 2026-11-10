@@ -279,29 +279,6 @@ impl Plan {
         self.siz.tile_rect(index)
     }
 
-    /// Refuses a Profile 0 tile some resolution of which, of at most
-    /// 128x128, has more than one precinct (T.800 Table A.45).
-    pub(crate) fn check_precincts(
-        &self,
-        profile: Profile,
-        layout: &crate::tile::Tile,
-    ) -> Result<(), Error> {
-        if profile != Profile::Zero {
-            return Ok(());
-        }
-        for res in &layout.resolutions {
-            let (w, h) = (res.rect.width(), res.rect.height());
-            if w <= 128 && h <= 128 && res.pw * res.ph > 1 {
-                return Err(invalid(format!(
-                    "Profile 0: a resolution of {w}x{h} in {}x{} precincts, one at most 128x128 (T.800 \
-                     Table A.45)",
-                    res.pw, res.ph
-                )));
-            }
-        }
-        Ok(())
-    }
-
     /// The highest resolution any component has, plus one.
     pub(crate) fn resolutions(&self) -> u8 {
         self.comps
@@ -312,9 +289,28 @@ impl Plan {
     }
 }
 
+/// Refuses a Profile 0 tile some resolution of which, of at most 128x128,
+/// has more than one precinct (T.800 Table A.45).
+pub(crate) fn check_precincts(profile: Profile, layout: &crate::tile::Tile) -> Result<(), Error> {
+    if profile != Profile::Zero {
+        return Ok(());
+    }
+    for res in &layout.resolutions {
+        let (w, h) = (res.rect.width(), res.rect.height());
+        if w <= 128 && h <= 128 && res.pw * res.ph > 1 {
+            return Err(invalid(format!(
+                "Profile 0: a resolution of {w}x{h} in {}x{} precincts, one at most 128x128 (T.800 \
+                 Table A.45)",
+                res.pw, res.ph
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses parameters that break the profile they declare (T.800 Table
 /// A.45), as far as the parameters and the image tell: the precincts of
-/// Profile 0 wait for the layout ([`Plan::check_precincts`]).
+/// Profile 0 wait for the layout ([`check_precincts`]).
 fn check_profile(params: &EncodeParams, siz: &Siz, comps: &[CompPlan]) -> Result<(), Error> {
     let name = match params.profile {
         Profile::Unrestricted => return Ok(()),

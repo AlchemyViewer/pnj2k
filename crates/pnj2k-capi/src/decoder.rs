@@ -11,10 +11,15 @@ use pnj2k::{
 };
 
 use crate::ffi::{
-    Allocator, Fail, Handle, Rows, Side, arg, bytes, catch, clear_out, guard, overlap, read_in,
-    read_struct, status_text, text, with, write_out,
+    Allocator, Fail, Handle, Rows, Side, arg, bytes, catch, clear_out, guard, overlap,
+    read_in, read_struct, status_text, text, with, write_out,
 };
-use crate::types::*;
+use crate::types::{
+    PNJ2K_ALIGNMENT, PNJ2K_FIXED_POINT, PNJ2K_FLIP_ROWS, PNJ2K_FLOAT_PLANES, PNJ2K_REACH_LEVELS,
+    PNJ2K_SRGB, PNJ2K_UPSAMPLE, pnj2k_allocator, pnj2k_decode_params, pnj2k_image,
+    pnj2k_parse_params, pnj2k_pixel_format, pnj2k_plane, pnj2k_reach, pnj2k_sample_type,
+    pnj2k_status, pnj2k_warning, pnj2k_warning_kind,
+};
 
 /// A decoder: the working memory decodes reuse, the allocator for what it
 /// hands out, and what its last call reported.
@@ -101,10 +106,12 @@ impl Handle for pnj2k_decoder {
     }
 }
 
-/// Makes a decoder. `alloc`, which may be NULL for the system allocator,
-/// provides the memory the decoder hands to the caller: the pixels of
-/// images it allocates and the samples of planes. The decoder keeps a copy
-/// of it, so `*alloc` itself need not outlive the call.
+/// Makes a decoder.
+///
+/// `alloc`, which may be NULL for the system allocator, provides the
+/// memory the decoder hands to the caller: the pixels of images it
+/// allocates and the samples of planes. The decoder keeps a copy of it, so
+/// `*alloc` itself need not outlive the call.
 ///
 /// Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
 /// function NULL). Free the decoder with `pnj2k_decoder_free`.
@@ -145,11 +152,12 @@ pub unsafe extern "C" fn pnj2k_decoder_free(dec: *mut pnj2k_decoder) {
     }
 }
 
-/// The message of the last call on `dec` that failed, or an empty string
-/// after one that succeeded. It is valid until the next parse, extend,
-/// reach, image info or decode on `dec`, or its free. For NULL, the static
-/// string "the decoder is NULL": the failure of a call given a NULL
-/// decoder.
+/// The message of the last call on `dec` that failed.
+///
+/// It is an empty string after a call that succeeded. It is valid until
+/// the next parse, extend, reach, image info or decode on `dec`, or its
+/// free. For NULL, the static string "the decoder is NULL": the failure of
+/// a call given a NULL decoder.
 ///
 /// # Safety
 ///
@@ -185,6 +193,7 @@ pub unsafe extern "C" fn pnj2k_decoder_warning_count(dec: *const pnj2k_decoder) 
 }
 
 /// Fills `out` with warning `index` of the last successful call on `dec`.
+///
 /// Its message is valid until the next parse, extend, reach, image info or
 /// decode on `dec`, or its free. Keeps no message of its own failure.
 ///
@@ -224,7 +233,17 @@ pub unsafe extern "C" fn pnj2k_decoder_warning(
 
 /// A warning's kind, marker code, offset and tile.
 fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
-    use pnj2k_warning_kind::*;
+    use pnj2k_warning_kind::{
+        PNJ2K_WARNING_BAD_PACKET_HEADER, PNJ2K_WARNING_BAD_SEGMENT_LENGTH,
+        PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL, PNJ2K_WARNING_BAD_TILE_INDEX,
+        PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH, PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED,
+        PNJ2K_WARNING_INVALID_BOX, PNJ2K_WARNING_LENGTH_MISMATCH, PNJ2K_WARNING_LENGTH_PAST_END,
+        PNJ2K_WARNING_MARKER_IN_CODE_BLOCK, PNJ2K_WARNING_MISPLACED_BOX,
+        PNJ2K_WARNING_MISPLACED_MARKER, PNJ2K_WARNING_MISSING_BOX, PNJ2K_WARNING_MISSING_EPH,
+        PNJ2K_WARNING_OTHER, PNJ2K_WARNING_PROFILE_RESTRICTION, PNJ2K_WARNING_SEGMENT_OVERRUN,
+        PNJ2K_WARNING_TOO_MANY_PASSES, PNJ2K_WARNING_TOO_MANY_VOLUMES, PNJ2K_WARNING_TRAILING_DATA,
+        PNJ2K_WARNING_TRUNCATED, PNJ2K_WARNING_UNKNOWN_MARKER,
+    };
     let at = |offset: &usize| *offset as u64;
     match w {
         Warning::Truncated => (PNJ2K_WARNING_TRUNCATED, 0, 0, 0),
@@ -414,8 +433,10 @@ impl<'a> Params<'a> {
     /// # Safety
     ///
     /// `params` is NULL or points to a `pnj2k_decode_params` whose
-    /// `struct_size` is set, and whose `cancel` is NULL or a token that
-    /// lives for `'a`.
+    /// `struct_size` is set, whose `cancel` is NULL or a token that lives
+    /// for `'a`, and whose `parse` is NULL or points to a
+    /// `pnj2k_parse_params` whose `struct_size` is set, which lives for
+    /// `'a` too: [`parse_options`](Self::parse_options) reads it.
     pub(crate) unsafe fn read(params: *const pnj2k_decode_params) -> Result<Self, Fail> {
         let raw = if params.is_null() {
             pnj2k_decode_params {
@@ -574,7 +595,11 @@ fn pixel_format(v: u32) -> Result<PixelFormat, Fail> {
 }
 
 fn format_value(f: PixelFormat) -> u32 {
-    use pnj2k_pixel_format::*;
+    use pnj2k_pixel_format::{
+        PNJ2K_FORMAT_AUTO, PNJ2K_FORMAT_GRAY_ALPHA8, PNJ2K_FORMAT_GRAY_ALPHA16, PNJ2K_FORMAT_GRAY8,
+        PNJ2K_FORMAT_GRAY16, PNJ2K_FORMAT_RGB8, PNJ2K_FORMAT_RGB16, PNJ2K_FORMAT_RGBA8,
+        PNJ2K_FORMAT_RGBA16,
+    };
     (match f {
         PixelFormat::Gray8 => PNJ2K_FORMAT_GRAY8,
         PixelFormat::GrayAlpha8 => PNJ2K_FORMAT_GRAY_ALPHA8,
@@ -687,7 +712,7 @@ pub(crate) unsafe fn decode_image(
         if overlap(image.pixels, l.needed, data.as_ptr(), data.len()) {
             return Err(arg("the pixels overlap the data"));
         }
-        if l.format.bits() == 16 && !image.pixels.cast::<u16>().is_aligned() {
+        if l.format.bits() == 16 && !image.pixels.addr().is_multiple_of(align_of::<u16>()) {
             return Err(arg("the pixels are not aligned to 2 for a 16-bit format"));
         }
         (image.pixels, 0)
@@ -704,6 +729,10 @@ pub(crate) unsafe fn decode_image(
             ImageMut::new(buf, l.width, l.height, l.stride),
         )
     } else {
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "the alignment is checked above, or is the allocator's"
+        )]
         // SAFETY: as above; `pixels` is aligned to 2 (checked, or from the
         // allocator's alignment) and `needed` is even, the stride and a
         // row both being.
@@ -805,12 +834,15 @@ pub unsafe extern "C" fn pnj2k_decode(
     }
 }
 
-/// Frees the pixels a decode allocated, `capacity` bytes, through the
-/// function in `image->release`, and clears `pixels`, `size`, `capacity`,
-/// `release` and `release_user`. Pixels in the caller's own buffer are
-/// left alone, and only `release` and `release_user` cleared. It needs no
-/// decoder, runs on any thread, and ignores NULL and an image whose
-/// `struct_size` it does not take.
+/// Frees the pixels a decode allocated.
+///
+/// The pixels, `capacity` bytes, are freed through the function in
+/// `image->release`, and `pixels`, `size`, `stride`, `capacity`, `release`
+/// and `release_user` are cleared, so that the image can be handed to
+/// another decode as it is, whatever that decode's row. Pixels in the
+/// caller's own buffer are left alone, and only `release` and
+/// `release_user` cleared. It needs no decoder, runs on any thread, and
+/// ignores NULL and an image whose `struct_size` it does not take.
 ///
 /// # Safety
 ///
@@ -836,7 +868,7 @@ pub unsafe extern "C" fn pnj2k_image_free(image: *mut pnj2k_image) {
                     img.pixels.cast(),
                     img.capacity,
                     PNJ2K_ALIGNMENT,
-                )
+                );
             };
             img.pixels = ptr::null_mut();
             img.size = 0;
@@ -881,12 +913,14 @@ impl Drop for pnj2k_planes {
 
 /// The samples of a plane: their type, where they start, and their bytes.
 fn samples_of(s: &Samples) -> (pnj2k_sample_type, *const u8, usize) {
-    use pnj2k_sample_type::*;
+    use pnj2k_sample_type::{
+        PNJ2K_SAMPLES_F32, PNJ2K_SAMPLES_F64, PNJ2K_SAMPLES_I32, PNJ2K_SAMPLES_I64,
+    };
     match s {
-        Samples::I32(v) => (PNJ2K_SAMPLES_I32, v.as_ptr().cast(), size_of_val(&v[..])),
-        Samples::I64(v) => (PNJ2K_SAMPLES_I64, v.as_ptr().cast(), size_of_val(&v[..])),
-        Samples::F32(v) => (PNJ2K_SAMPLES_F32, v.as_ptr().cast(), size_of_val(&v[..])),
-        Samples::F64(v) => (PNJ2K_SAMPLES_F64, v.as_ptr().cast(), size_of_val(&v[..])),
+        Samples::I32(v) => (PNJ2K_SAMPLES_I32, v.as_ptr().cast(), size_of_val(&**v)),
+        Samples::I64(v) => (PNJ2K_SAMPLES_I64, v.as_ptr().cast(), size_of_val(&**v)),
+        Samples::F32(v) => (PNJ2K_SAMPLES_F32, v.as_ptr().cast(), size_of_val(&**v)),
+        Samples::F64(v) => (PNJ2K_SAMPLES_F64, v.as_ptr().cast(), size_of_val(&**v)),
         _ => unreachable!("a sample type this API does not name"),
     }
 }
@@ -919,7 +953,13 @@ fn planes_out(planes: Planes, alloc: Allocator) -> Result<pnj2k_planes, Fail> {
         out.sizes.push(0);
     }
     if !alloc.custom {
-        out._kept = Some(planes);
+        #[expect(
+            clippy::used_underscore_binding,
+            reason = "held, never read: it keeps alive the samples the planes point into"
+        )]
+        {
+            out._kept = Some(planes);
+        }
     }
     Ok(out)
 }
@@ -974,9 +1014,10 @@ pub(crate) unsafe fn decode_planes(
     Ok(())
 }
 
-/// Parses `data` and decodes it into one plane per component, preserving
-/// each component's precision and signedness without scaling to a pixel
-/// format. Planes use the component's size, or the image's size with
+/// Parses `data` and decodes it into one plane per component.
+///
+/// Each component keeps its precision and signedness, without scaling to a
+/// pixel format. Planes use the component's size, or the image's size with
 /// `PNJ2K_UPSAMPLE`. Decoded samples are exact unless `PNJ2K_FIXED_POINT`
 /// requests the approximate transform.
 /// `*out` is set to the planes, or to NULL on every failure; free them with

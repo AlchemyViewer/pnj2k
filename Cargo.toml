@@ -11,21 +11,93 @@ publish = false
 
 [workspace.dependencies]
 cbindgen = { version = "0.29.4", default-features = false }
-clap = { version = "4.6.7", features = ["derive"] }
+cc = "1.2.62"
+clap = { version = "4.6.7", default-features = false }
+fearless_simd = { version = "1.2.0", default-features = false, features = ["std"] }
+hayro-jpeg2000 = { version = "0.4.1", default-features = false, features = ["std"] }
+j2k = "0.13.1"
 pnj2k = { path = "crates/pnj2k", version = "0.1.0" }
 pnj2k-oracle = { path = "crates/pnj2k-oracle" }
 png = "0.18.1"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+rayon = "1.12.0"
+ssimulacra2 = { version = "0.5.1", default-features = false }
 thiserror = { version = "2.0.21", default-features = false }
 
 [workspace.lints.rust]
+ambiguous_negative_literals = "warn"
+missing_debug_implementations = "warn"
 missing_docs = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
 unreachable_pub = "warn"
 unsafe_op_in_unsafe_fn = "deny"
+unused_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
 
 [workspace.lints.clippy]
+cargo = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+
+# From the restriction group.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+as_pointer_underscore = "warn"
+assertions_on_result_states = "warn"
+clone_on_ref_ptr = "warn"
+deref_by_slicing = "warn"
+disallowed_script_idents = "warn"
+empty_drop = "warn"
+empty_enum_variants_with_brackets = "warn"
+empty_structs_with_brackets = "warn"
+fn_to_numeric_cast_any = "warn"
+if_then_some_else_none = "warn"
+redundant_type_annotations = "warn"
+renamed_function_params = "warn"
+semicolon_outside_block = "warn"
 undocumented_unsafe_blocks = "deny"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+unneeded_field_pattern = "warn"
+unused_result_ok = "warn"
+too_long_first_doc_paragraph = "warn"
+
+# Opted out of, each for the reason given.
+
+# The codec's arithmetic moves between the widths the standard gives its
+# fields and the widths the kernels work in; where a conversion can fail on
+# input, the code checks it with `try_from`.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+# The standard's parameter names (XRsiz, SPcod, CEpoc) are prose in a doc
+# comment, not code.
+doc_markdown = "allow"
+# `fearless_simd::dispatch!` compiles a kernel for an instruction set only
+# where every function on its path is inlined into it.
+inline_always = "allow"
+# The maths keeps the standard's names: a, b, c, d, i, j, x, y.
+many_single_char_names = "allow"
+similar_names = "allow"
+# The errors discarded are `TryFromIntError`, `ParseIntError` and
+# `Utf8Error`, each replaced by a message that says more.
+map_err_ignore = "allow"
+# Transitive: cbindgen's dependencies, in xtask alone, disagree about syn.
+multiple_crate_versions = "allow"
+# Options and codestream flags are independent switches, not states.
+struct_excessive_bools = "allow"
+# A coding pass or a packet reader is one long function by the standard's
+# own flow charts; splitting it at 100 lines would hide the correspondence.
+too_many_lines = "allow"
+# Box and tag types are written, and passed, as `b"jp2h"`.
+trivially_copy_pass_by_ref = "allow"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"

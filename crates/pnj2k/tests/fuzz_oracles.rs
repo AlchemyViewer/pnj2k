@@ -2,6 +2,10 @@
 
 #[path = "../../../fuzz/fuzz_targets/extend_check.rs"]
 mod extend_check;
+#[expect(
+    clippy::float_cmp,
+    reason = "a region gives the very samples the whole image does, so they are compared exactly"
+)]
 #[path = "../../../fuzz/fuzz_targets/region_check.rs"]
 mod region_check;
 

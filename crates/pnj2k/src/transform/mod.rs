@@ -101,7 +101,8 @@ const DELTA: f64 = 0.443_506_852_043_971;
 pub(crate) const K: f64 = 1.230_174_104_914_001;
 
 macro_rules! irreversible {
-    ($t:ty) => {
+    // `$narrow` takes a constant, an f64, to `$t`.
+    ($t:ty, $narrow:expr) => {
         impl Coef for $t {
             fn synthesize(line: &mut [Self], i0: u32, ext: &mut Vec<Self>) {
                 let n = line.len();
@@ -116,12 +117,13 @@ macro_rules! irreversible {
                 }
                 extend(line, ext);
                 let len = ext.len();
-                let (k, inv_k) = (K as $t, (1.0 / K) as $t);
+                let narrow: fn(f64) -> $t = $narrow;
+                let (k, inv_k) = (narrow(K), narrow(1.0 / K));
                 for (j, e) in ext.iter_mut().enumerate() {
                     *e *= if is_even(i0, j) { k } else { inv_k };
                 }
                 let step = |ext: &mut Vec<$t>, even: bool, from: usize, c: f64| {
-                    let c = c as $t;
+                    let c = narrow(c);
                     for j in from..len - from {
                         if is_even(i0, j) == even {
                             ext[j] -= c * (ext[j - 1] + ext[j + 1]);
@@ -138,8 +140,8 @@ macro_rules! irreversible {
     };
 }
 
-irreversible!(f32);
-irreversible!(f64);
+irreversible!(f32, |c| c as f32);
+irreversible!(f64, |c| c);
 
 /// A subband's samples, row by row.
 pub(crate) struct BandBuf<'a, T> {
@@ -165,7 +167,10 @@ impl<T: Copy + Default> BandBuf<'_, T> {
 
 /// One level of synthesis: the next resolution, `x0..x1` by `y0..y1`, from
 /// the LL band below it and the level's HL, LH and HH bands.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the four sub-bands of a level and the scratch lines the caller reuses"
+)]
 pub(crate) fn synthesize_level<T: Coef>(
     ll: &BandBuf<'_, T>,
     hl: &BandBuf<'_, T>,

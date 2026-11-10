@@ -107,7 +107,7 @@ fn what_breaks_a_profile_is_refused() {
     let a = vec![0u8; 64 * 64];
     let b = [0u8; 8 * 8];
     let comps = [
-        ComponentRef::new(&a[..], 64, 64, 64),
+        ComponentRef::new(&*a, 64, 64, 64),
         ComponentRef::new(&b[..], 8, 8, 8).subsampling(8, 8),
     ];
     let err = Encoder::new(zero())
@@ -171,7 +171,7 @@ fn profile_1_bounds_its_tiles_by_the_finest_sample_separation() {
         .encode_components(&Components::new(2049, 4, &[every(1, 1)]))
         .unwrap();
     assert_eq!(rsiz(&bytes), 2);
-    assert!(Codestream::parse(&bytes, Mode::Strict).is_ok());
+    Codestream::parse(&bytes, Mode::Strict).unwrap();
 }
 
 /// The marker segments of `code` in the main and tile-part headers.

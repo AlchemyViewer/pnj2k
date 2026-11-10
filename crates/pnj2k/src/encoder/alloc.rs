@@ -193,7 +193,10 @@ impl Allocator {
     /// PPT in the tile-part headers, PLM and PPM in the main header, written
     /// once every tile-part is): allocate, measure them, and allocate again
     /// until they fit what was allowed for them.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an allocation's inputs and running state, grouped by no other call"
+    )]
     fn run_span(
         &mut self,
         coded: &Coded,
@@ -227,7 +230,7 @@ impl Allocator {
             let tile = &coded.tiles[t];
             self.part_lens(coded, t, k, &mut lens, &mut heads, false);
             let body: usize = lens.iter().map(|&l| l as usize).sum();
-            let plt = m.contains(Markers::PLT).then_some(&lens[..]);
+            let plt = m.contains(Markers::PLT).then_some(&*lens);
             done.plt_bytes += plt.map_or(0, |l| write::plt_len(l) as u64);
             // The tile-part's packet headers, where they go out of the
             // packets.
@@ -242,7 +245,7 @@ impl Allocator {
             let index = &mut ppt_index[t - span.start];
             let ppt = m
                 .contains(Markers::PPT)
-                .then_some((&packed[..], &heads[..], index));
+                .then_some((&*packed, &*heads, index));
             let at = out.len();
             write::tile_header(
                 out,
@@ -677,7 +680,10 @@ impl Allocator {
 
     /// Writes (or sizes) the packet of layer `l` of precinct `p` of
     /// resolution `res` of `tile` at threshold `t`, giving its bytes.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a packet's place (resolution, precinct, layer, tile) beside the allocation's state"
+    )]
     fn packet(
         &mut self,
         coded: &Coded,
@@ -794,14 +800,17 @@ impl Allocator {
                             pieces.push((take, to - at));
                             at = to;
                         }
-                        debug_assert_eq!(at, len);
+                        assert_eq!(
+                            at, len,
+                            "a block's codeword segments end at byte {at} of the {len} its passes take"
+                        );
                     } else {
                         pieces.push((new, bytes));
                     }
                     // Each length takes Lblock + floor(log2 passes) bits
                     // (B-19). One Lblock serves every segment, raised once
                     // before the first until each length fits (B.10.7.2).
-                    let log = |take: u32| 31 - take.leading_zeros();
+                    let log = |take: u32| take.ilog2();
                     let mut lblock = u32::from(sent.lblock);
                     while pieces
                         .iter()

@@ -1,4 +1,7 @@
-use crate::{Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning};
+//! The restrictions of Profile 0 and Profile 1 (T.800 A.10, Table A.45),
+//! which a parse warns of where a codestream that declares one breaks it.
+
+use pnj2k::{Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning};
 
 /// Builds a stream with one 8-bit component per subsampling setting,
 /// one layer, reversible 5/3, no quantisation and empty packets.

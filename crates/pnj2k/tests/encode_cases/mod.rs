@@ -2,7 +2,10 @@
 //! combinations of parameters and generated images to encode with them.
 //! `pnj2k`'s `tests/encode_params.rs` and the oracle's take them alike.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared by test binaries that each use a part of it"
+)]
 
 use pnj2k::{
     BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, EncodeParams,

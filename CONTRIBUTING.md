@@ -47,6 +47,21 @@ tag. That job runs oracle unit tests, encoder parameter differentials
 and JP2 writer tests with the `openjpeg` feature. Tests requiring a private
 corpus or the resilience reference run locally.
 
+## Lints
+
+The lints are the workspace's, in the root `Cargo.toml`, and every crate
+inherits them: clippy's `pedantic` and `cargo` groups with its default
+ones, and the lints named there from its `restriction` group. A lint the
+workspace opts out of is listed there with its reason.
+
+- Override a lint for one item with `#[expect(lint, reason = "...")]`,
+  which warns once the lint no longer fires there. `#[allow]`, with a
+  reason too, is for code that is expanded or compiled more than one way,
+  where the lint fires in some and not in others.
+- An assertion says what it found: `assert!` and `debug_assert!` carry a
+  message outside tests.
+- A doc comment opens with one short sentence, on its own paragraph.
+
 ## Minimum supported Rust version
 
 Rust 1.89, the `rust-version` in `Cargo.toml`. Check it with

@@ -8,7 +8,17 @@ use std::ffi::{CStr, CString, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::{ptr, slice};
 
-use crate::types::*;
+use crate::types::{
+    PNJ2K_ALIGNMENT, PNJ2K_BUFFER_TOO_SMALL, PNJ2K_CANCELLED, PNJ2K_DATA_MISMATCH, PNJ2K_INTERNAL,
+    PNJ2K_INVALID_ARGUMENT, PNJ2K_INVALID_DATA, PNJ2K_INVALID_REQUEST, PNJ2K_LIMIT_EXCEEDED,
+    PNJ2K_NOT_JPEG2000, PNJ2K_OK, PNJ2K_OUT_OF_MEMORY, PNJ2K_STRICT, PNJ2K_TRUNCATED,
+    PNJ2K_UNSUPPORTED, pnj2k_allocator, pnj2k_buffer, pnj2k_channel_definition,
+    pnj2k_channel_mapping, pnj2k_codestream_params, pnj2k_comment, pnj2k_component,
+    pnj2k_component_params, pnj2k_component_source, pnj2k_components, pnj2k_decode_params,
+    pnj2k_encode_params, pnj2k_free_fn, pnj2k_image, pnj2k_info, pnj2k_jp2_params, pnj2k_layer,
+    pnj2k_parse_params, pnj2k_plane, pnj2k_progression_change, pnj2k_reach, pnj2k_resolution,
+    pnj2k_roi, pnj2k_source, pnj2k_status, pnj2k_warning,
+};
 
 /// Why a call failed.
 #[derive(Debug)]
@@ -356,7 +366,7 @@ pub(crate) unsafe fn read_struct<T: Plain>(ptr: *const T) -> Result<T, Fail> {
             (&raw mut value).cast::<u8>(),
             size.min(known),
         );
-    }
+    };
     if size > known {
         // SAFETY: bytes `known..size` lie inside the caller's struct.
         let tail = unsafe { slice::from_raw_parts(ptr.cast::<u8>().add(known), size - known) };
@@ -388,11 +398,11 @@ pub(crate) unsafe fn write_out<T: Versioned>(ptr: *mut T, value: &T) -> Result<(
     // untyped copy that may include padding, and the two do not overlap.
     unsafe {
         ptr::copy_nonoverlapping(
-            (value as *const T).cast::<u8>().add(head),
+            std::ptr::from_ref::<T>(value).cast::<u8>().add(head),
             ptr.cast::<u8>().add(head),
             size.min(known) - head,
         );
-    }
+    };
     if size > known {
         // SAFETY: bytes `known..size` lie inside the caller's struct.
         unsafe { ptr::write_bytes(ptr.cast::<u8>().add(known), 0, size - known) };
@@ -441,7 +451,7 @@ impl Rows {
         stride: usize,
         side: Side,
     ) -> Result<Self, Fail> {
-        let fits = |n: &usize| *n <= isize::MAX as usize;
+        let fits = |n: &usize| isize::try_from(*n).is_ok();
         let row = (width as usize)
             .checked_mul(pixel)
             .filter(fits)
@@ -569,7 +579,10 @@ impl Allocator {
 
     /// `size` bytes, not 0, aligned to `PNJ2K_ALIGNMENT`.
     pub(crate) fn alloc(&self, size: usize) -> Result<*mut u8, Fail> {
-        debug_assert!(size > 0);
+        debug_assert!(
+            size > 0,
+            "an allocation of no bytes, which the allocator is never asked for"
+        );
         // SAFETY: the allocator's contract: `alloc` takes any size and a
         // power-of-two alignment, and returns NULL or that much memory.
         let p = unsafe { (self.alloc)(self.user, size, PNJ2K_ALIGNMENT) };

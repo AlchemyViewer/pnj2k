@@ -1,6 +1,7 @@
 //! `pnj2k encode`: a PNG, PNM or PGX image to a JPEG 2000 codestream or
 //! JP2 file, with Part 1's defaults or Second Life's upload profile.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use pnj2k::{
@@ -752,7 +753,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
                 }
             );
             (
-                encoded.map_err(|e| Failure::codec(path, "cannot encode", e))?,
+                encoded.map_err(|e| Failure::codec(path, "cannot encode", &e))?,
                 read,
             )
         }
@@ -786,7 +787,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             let first = &args.component[0];
             let encoded = encoder
                 .encode_components(&Components::new(w, h, &refs).offset(x0, y0))
-                .map_err(|e| Failure::codec(first, "cannot encode", e))?;
+                .map_err(|e| Failure::codec(first, "cannot encode", &e))?;
             let read = format!(
                 "read {} PGX components: {w}x{h}, {}\n",
                 comps.len(),
@@ -851,12 +852,15 @@ fn summary(args: &EncodeArgs, bytes: &[u8]) -> Result<String, Failure> {
             .unwrap_or(0)
     };
     let (w0, w1, w2) = (width(0), width(1), width(2));
-    out += &format!(
-        "  {:<w0$}  {:>w1$}  {:>w2$}\n",
+    let cannot_fail = "a String takes every write";
+    writeln!(
+        out,
+        "  {:<w0$}  {:>w1$}  {:>w2$}",
         header[0], header[1], header[2]
-    );
+    )
+    .expect(cannot_fail);
     for [layer, end, size] in &rows {
-        out += &format!("  {layer:<w0$}  {end:>w1$}  {size:>w2$}\n");
+        writeln!(out, "  {layer:<w0$}  {end:>w1$}  {size:>w2$}").expect(cannot_fail);
     }
     Ok(out)
 }
@@ -868,9 +872,9 @@ mod tests {
     #[test]
     fn arguments_parse() {
         assert_eq!(parse_size("512x256"), Ok((512, 256)));
-        assert!(parse_size("0x1").is_err());
-        assert!(parse_size("40000x1").is_err());
-        assert!(parse_size("512").is_err());
+        parse_size("0x1").unwrap_err();
+        parse_size("40000x1").unwrap_err();
+        parse_size("512").unwrap_err();
         assert_eq!(parse_rate("0.5"), Ok(0.5));
         for bad in ["0", "-1", "1.5", "NaN", "inf"] {
             assert!(parse_rate(bad).is_err(), "{bad}");
@@ -880,9 +884,9 @@ mod tests {
             parse_weighting("distance=30"),
             Ok(Weighting::Distance(30.0))
         );
-        assert!(parse_weighting("distance=-1").is_err());
-        assert!(parse_weighting("far").is_err());
-        assert!(parse_quality_cap("NaN").is_err());
+        parse_weighting("distance=-1").unwrap_err();
+        parse_weighting("far").unwrap_err();
+        parse_quality_cap("NaN").unwrap_err();
     }
 
     #[test]
@@ -893,17 +897,17 @@ mod tests {
         let from_origin = parse_tiles("64x32").unwrap();
         assert_eq!(from_origin.tiles((0, 0)), Tiles::new(64, 32));
         assert_eq!(from_origin.tiles((5, 6)), Tiles::new(64, 32).offset(5, 6));
-        assert!(parse_tiles("0x32").is_err());
+        parse_tiles("0x32").unwrap_err();
         assert_eq!(
             parse_block_style("bypass,segmark"),
             Ok(BlockStyle::BYPASS | BlockStyle::SEGMENTATION)
         );
-        assert!(parse_block_style("bypass,fast").is_err());
+        parse_block_style("bypass,fast").unwrap_err();
         assert_eq!(
             parse_precincts("256x256,128x64"),
             Ok(List(vec![(7, 6), (8, 8)]))
         );
-        assert!(parse_precincts("100x100").is_err());
+        parse_precincts("100x100").unwrap_err();
         assert_eq!(parse_progression("RPCL"), Ok(Progression::Rpcl));
         assert_eq!(
             parse_poc("0,0,1,2,3,rlcp;2,0,1,33,3,cprl"),
@@ -912,7 +916,7 @@ mod tests {
                 ProgressionChange::new(Progression::Cprl, 2..33, 0..3, 1),
             ]))
         );
-        assert!(parse_poc("0,0,1,2,3").is_err());
+        parse_poc("0,0,1,2,3").unwrap_err();
         assert_eq!(
             parse_layers("600,bpp:0.5,psnr:40,slope:12,all"),
             Ok(List(vec![
@@ -923,8 +927,8 @@ mod tests {
                 LayerArg::Layer(Layer::All),
             ]))
         );
-        assert!(parse_layers("psnr:-1").is_err());
-        assert!(parse_layers("lots").is_err());
+        parse_layers("psnr:-1").unwrap_err();
+        parse_layers("lots").unwrap_err();
         assert_eq!(
             parse_roi("1,2,3,4:0,2"),
             Ok(RoiArg {
@@ -932,9 +936,9 @@ mod tests {
                 components: Some(vec![0, 2])
             })
         );
-        assert!(parse_roi("1,2,3").is_err());
+        parse_roi("1,2,3").unwrap_err();
         assert_eq!(parse_crg("0,0;32768,0"), Ok(List(vec![(0, 0), (32768, 0)])));
-        assert!(parse_profile("2").is_err());
+        parse_profile("2").unwrap_err();
         assert_eq!(separation(0, 10, 5), Some(2));
         assert_eq!(separation(1, 10, 5), Some(2));
         assert_eq!(separation(0, 10, 4), Some(3));

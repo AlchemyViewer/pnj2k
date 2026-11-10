@@ -131,8 +131,9 @@ pub(crate) fn resample(
         let down = filter(h, th_);
         let mut out = vec![0f32; tw_ * th_ * n];
         // Shrink before growing across the other axis, so the intermediate
-        // never holds more pixels than the source or destination. Keep the
-        // existing row-first rounding for all other sizes.
+        // never holds more pixels than the source or destination: columns
+        // first where the image grows across and shrinks down, rows first
+        // for every other size.
         if tw_ > w && th_ < h {
             let mut mid = vec![0f32; w * th_ * n];
             resample_columns(&lin, w, n, &down, &mut mid);

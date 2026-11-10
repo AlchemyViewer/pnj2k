@@ -14,7 +14,12 @@ use crate::ffi::{
     read_struct, with, write_out,
 };
 use crate::params;
-use crate::types::*;
+use crate::types::{
+    PNJ2K_ALIGNMENT, PNJ2K_ENCODE_FILL_TRANSPARENT, PNJ2K_ENCODE_FLIP_ROWS,
+    PNJ2K_ENCODE_NO_QUALITY_CAP, PNJ2K_ENCODE_PACKET_LENGTHS, PNJ2K_ENCODE_REVERSIBLE,
+    pnj2k_allocator, pnj2k_buffer, pnj2k_component_source, pnj2k_components, pnj2k_encode_params,
+    pnj2k_image, pnj2k_pixel_format, pnj2k_source, pnj2k_status,
+};
 
 /// An encoder: the working memory encodes reuse, the allocator for the
 /// bytes it hands out, and the last call's failure.
@@ -56,10 +61,11 @@ fn content(v: u32) -> Result<Content, Fail> {
     }
 }
 
-/// Makes an encoder. `alloc`, which may be NULL for the system allocator,
-/// provides the memory of the codestreams it hands to the caller. The
-/// encoder keeps a copy of it, so `*alloc` itself need not outlive the
-/// call.
+/// Makes an encoder.
+///
+/// `alloc`, which may be NULL for the system allocator, provides the
+/// memory of the codestreams it hands to the caller. The encoder keeps a
+/// copy of it, so `*alloc` itself need not outlive the call.
 ///
 /// Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
 /// function NULL). Free the encoder with `pnj2k_encoder_free`.
@@ -98,10 +104,12 @@ pub unsafe extern "C" fn pnj2k_encoder_free(enc: *mut pnj2k_encoder) {
     }
 }
 
-/// The message of the last call on `enc` that failed, or an empty string
-/// after one that succeeded. It is valid until the next encode or resize
-/// on `enc`, or its free. For NULL, the static string "the encoder is
-/// NULL": the failure of a call given a NULL encoder.
+/// The message of the last call on `enc` that failed.
+///
+/// It is an empty string after a call that succeeded. It is valid until
+/// the next encode or resize on `enc`, or its free. For NULL, the static
+/// string "the encoder is NULL": the failure of a call given a NULL
+/// encoder.
 ///
 /// # Safety
 ///
@@ -218,6 +226,7 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
 }
 
 /// Encodes `image` with `params` and writes the codestream to `out`.
+///
 /// NULL `params` selects the defaults. The encoder's allocator supplies
 /// the buffer, which `pnj2k_buffer_free` releases. Sets `data`, `len`,
 /// `capacity`, `release` and `release_user`. `enc` stores any error message.
@@ -328,9 +337,10 @@ fn deep_channels(src: &pnj2k_source, pixels: &[u8]) -> Result<Vec<Vec<u16>>, Fai
     Ok(out)
 }
 
-/// Encodes planar `image` with `params` and returns the codestream in
-/// `out`, with the same allocation rules as `pnj2k_encode`. NULL `params`
-/// selects the defaults. Components use their own `sample_type`, dimensions,
+/// Encodes planar `image` with `params` and returns the codestream in `out`.
+///
+/// The allocation rules are those of `pnj2k_encode`. NULL `params` selects
+/// the defaults. Components use their own `sample_type`, dimensions,
 /// precision and subsampling.
 ///
 /// Planar input cannot be resized or filled under alpha. Those requests
@@ -431,14 +441,11 @@ unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'
 /// The image a `pnj2k_source` describes, its pixels `pixels`: 1 to 16
 /// channels, in rows the buffer holds.
 fn image_ref<'a>(src: &pnj2k_source, pixels: &'a [u8]) -> Result<ImageRef<'a>, Fail> {
-    let channels = match u8::try_from(src.channels) {
-        Ok(c @ 1..=16) => c,
-        _ => {
-            return Err(Fail::Request(format!(
-                "an image of {} channels; 1 to 16 are taken",
-                src.channels
-            )));
-        }
+    let Ok(channels @ 1..=16) = u8::try_from(src.channels) else {
+        return Err(Fail::Request(format!(
+            "an image of {} channels; 1 to 16 are taken",
+            src.channels
+        )));
     };
     let rows = Rows::new(
         src.width,
@@ -536,13 +543,15 @@ unsafe fn hand_out(alloc: &Allocator, bytes: &[u8], out: *mut pnj2k_buffer) -> R
     Ok(())
 }
 
-/// Resizes the image `image` describes to `width` by `height` into the
-/// caller's buffer in `out` (`pixels`, `size` and, unless rows are packed,
-/// `stride`), as an encode asked to resize does: colour averaged in linear
-/// light, normal maps' vectors renormalised, data averaged as it is, by
-/// `content`, a `pnj2k_content`. Sets `out`'s width, height and stride, and
-/// its format for one to four channels (0 for more). `enc` keeps the
-/// failure's message.
+/// Resizes the image `image` describes to `width` by `height`.
+///
+/// The result goes into the caller's buffer in `out` (`pixels`, `size`
+/// and, unless rows are packed, `stride`). The resize is the one an encode
+/// asked to resize does: colour averaged in linear light, normal maps'
+/// vectors renormalised, data averaged as it is, by `content`, a
+/// `pnj2k_content`. Sets `out`'s width, height and stride, and its format
+/// for one to four channels (0 for more). `enc` keeps the failure's
+/// message.
 ///
 /// `out`'s rows are checked before the resize: `out->stride` must hold a
 /// row of `width` pixels of the source's channels (`PNJ2K_BUFFER_TOO_SMALL`
@@ -561,6 +570,10 @@ unsafe fn hand_out(alloc: &Allocator, bytes: &[u8], out: *mut pnj2k_buffer) -> R
 /// is NULL or points to a `pnj2k_image` whose `struct_size` is set and whose
 /// `pixels` are `size` writable bytes that nothing else uses during the call.
 #[unsafe(no_mangle)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "the entry point catches a panic and returns PNJ2K_INTERNAL"
+)]
 pub unsafe extern "C" fn pnj2k_resize(
     enc: *mut pnj2k_encoder,
     image: *const pnj2k_source,
@@ -605,7 +618,11 @@ pub unsafe extern "C" fn pnj2k_resize(
             }
             let resized = pnj2k::resize(&img, width, height, content)?;
             // Packed rows of the size asked for, which `rows.needed` bounds.
-            assert_eq!(resized.len(), rows.row * height as usize);
+            assert_eq!(
+                resized.len(),
+                rows.row * height as usize,
+                "a resize gave other than packed rows of the size asked for"
+            );
             for y in 0..height as usize {
                 // SAFETY: `dst.pixels` holds `rows.needed` writable bytes,
                 // checked above, which row `y` lies inside, `y * stride`
@@ -632,10 +649,12 @@ pub unsafe extern "C" fn pnj2k_resize(
     }
 }
 
-/// Frees the bytes an encode gave, `capacity` bytes, through the function
-/// in `buffer->release`, and clears `data`, `len`, `capacity`, `release`
-/// and `release_user`. It needs no encoder, runs on any thread, and ignores
-/// NULL and a buffer whose `struct_size` it does not take.
+/// Frees the bytes an encode gave.
+///
+/// The bytes, `capacity` of them, are freed through the function in
+/// `buffer->release`, and `data`, `len`, `capacity`, `release` and
+/// `release_user` are cleared. It needs no encoder, runs on any thread,
+/// and ignores NULL and a buffer whose `struct_size` it does not take.
 ///
 /// # Safety
 ///
@@ -659,7 +678,7 @@ pub unsafe extern "C" fn pnj2k_buffer_free(buffer: *mut pnj2k_buffer) {
                     buf.data.cast(),
                     buf.capacity,
                     PNJ2K_ALIGNMENT,
-                )
+                );
             };
         }
         buf.data = ptr::null_mut();

@@ -883,8 +883,7 @@ mod json {
                 Value::Object(fields) => fields
                     .iter()
                     .find(|(k, _)| k == key)
-                    .map(|(_, v)| v)
-                    .unwrap_or_else(|| panic!("no key {key:?}")),
+                    .map_or_else(|| panic!("no key {key:?}"), |(_, v)| v),
                 _ => panic!("not an object: {self:?}"),
             }
         }
@@ -929,7 +928,7 @@ mod json {
 
     impl Parser<'_> {
         fn space(&mut self) {
-            while self.s.get(self.i).is_some_and(|c| c.is_ascii_whitespace()) {
+            while self.s.get(self.i).is_some_and(u8::is_ascii_whitespace) {
                 self.i += 1;
             }
         }
@@ -1314,7 +1313,7 @@ fn encode_reads_one_bit_pngs_and_refuses_sides_past_the_encoders() {
         let mut writer = encoder.write_header().unwrap();
         let row = (side as usize).div_ceil(8);
         let pixels: Vec<u8> = (0..row * side as usize)
-            .map(|i| (i % 7 == 0) as u8 * 0xAA)
+            .map(|i| u8::from(i % 7 == 0) * 0xAA)
             .collect();
         writer.write_image_data(&pixels).unwrap();
         writer.finish().unwrap();

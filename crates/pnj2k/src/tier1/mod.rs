@@ -267,7 +267,7 @@ impl Room {
 fn room<T>(v: &mut Vec<T>, n: usize) -> Result<(), Error> {
     if v.capacity() < n {
         *v = Vec::new();
-        v.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
+        v.try_reserve_exact(n)?;
     }
     Ok(())
 }
@@ -533,13 +533,13 @@ impl Decoder {
                 let plane = planes - 1 - k.div_ceil(3);
                 match (pass_kind(k), &mut coder, raw(k)) {
                     (Pass::Significance, Coder::Mq(mq), false) => {
-                        self.significance(plane, orient, vcausal, mq, &mut cx)
+                        self.significance(plane, orient, vcausal, mq, &mut cx);
                     }
                     (Pass::Significance, Coder::Raw(raw), true) => {
-                        self.significance_raw(plane, vcausal, raw)
+                        self.significance_raw(plane, vcausal, raw);
                     }
                     (Pass::Refinement, Coder::Mq(mq), false) => {
-                        self.refinement(plane, vcausal, mq, &mut cx)
+                        self.refinement(plane, vcausal, mq, &mut cx);
                     }
                     (Pass::Refinement, Coder::Raw(raw), true) => self.refinement_raw(plane, raw),
                     (Pass::Cleanup, Coder::Mq(mq), false) => {

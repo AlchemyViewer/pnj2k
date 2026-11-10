@@ -16,7 +16,10 @@
 //! - Pointers are checked for NULL. Sizes and strides use checked arithmetic
 //!   and are checked against the data they describe.
 
-#![allow(non_camel_case_types)]
+#![expect(
+    non_camel_case_types,
+    reason = "the types carry the names the C header gives them"
+)]
 
 // The structs' sizes and offsets are fixed for 64-bit targets, which every
 // field's place and every `struct_size` the library takes assume.
@@ -30,13 +33,41 @@ mod ffi;
 mod params;
 mod types;
 
+// The crate's root is the C header's one namespace. Every public item of
+// these modules is a function or a type the header declares, and
+// `cargo xtask header --check` holds the two together, so the modules are
+// re-exported whole rather than by a list that would repeat the header.
+#[doc(inline)]
 pub use codestream::*;
+#[doc(inline)]
 pub use decoder::*;
+#[doc(inline)]
 pub use encoder::*;
+#[doc(inline)]
 pub use types::*;
 
 #[cfg(test)]
 mod tests;
+
+// What the header's thread rules rest on, checked in every build since the
+// handles cross the boundary as raw pointers, which the compiler checks
+// nothing of: decoders, encoders, planes and tokens move between threads,
+// with the warnings and reach a decoder keeps, and codestreams and planes
+// are shared.
+const _: () = {
+    const fn send<T: Send>() {}
+    const fn sync<T: Sync>() {}
+    send::<pnj2k::Decoder>();
+    send::<pnj2k::Encoder>();
+    send::<pnj2k::Warning>();
+    send::<pnj2k::Reach>();
+    send::<pnj2k::Planes>();
+    sync::<pnj2k::Planes>();
+    send::<pnj2k::Codestream>();
+    sync::<pnj2k::Codestream>();
+    send::<pnj2k_cancel>();
+    sync::<pnj2k_cancel>();
+};
 
 /// The version of the ABI this library implements: every struct's layout,
 /// and every function's, constant's and status's meaning.

@@ -159,7 +159,7 @@ fn one_coefficient(
             _ => w.bits(0b1111_1111_1000_0000 | (passes - 37), 16),
         }
         let len = body.len() as u32;
-        let base = 3 + (31 - passes.leading_zeros());
+        let base = 3 + passes.ilog2();
         let need = 32 - len.leading_zeros();
         let extra = need.saturating_sub(base);
         for _ in 0..extra {
@@ -215,7 +215,7 @@ fn pass_count(w: &mut BitWriter, passes: u32) {
 /// to Lblock, `lblock` before them, that `len` bytes in `passes` passes
 /// need, then the length. Gives Lblock after them.
 fn block_length(w: &mut BitWriter, lblock: u32, passes: u32, len: u32) -> u32 {
-    let base = lblock + (31 - passes.leading_zeros());
+    let base = lblock + passes.ilog2();
     let extra = (32 - len.max(1).leading_zeros()).saturating_sub(base);
     for _ in 0..extra {
         w.bit(1);
@@ -399,7 +399,7 @@ fn discarding_past_the_levels_fails_without_tile_data() {
     assert!(matches!(r, Err(Error::InvalidRequest(_))), "{:?}", r.err());
     let r = decoder.decode_planes(&cs, &data, &req);
     assert!(matches!(r, Err(Error::InvalidRequest(_))), "{:?}", r.err());
-    assert!(decoder.decode(&cs, &data, &req.reduce(1)).is_ok());
+    decoder.decode(&cs, &data, &req.reduce(1)).unwrap();
 }
 
 /// The output of a decode into pixels counts toward `max_decoded_bytes`
@@ -436,7 +436,7 @@ fn the_output_counts_toward_the_decoded_bytes() {
     // Room for the output and the lines.
     let limits = Limits::default().max_decoded_bytes(64 << 20);
     let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
-    assert!(decoder.decode(&cs, &data, &DecodeRequest::new()).is_ok());
+    decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
     // The largest image the default limits parse: its 4 GiB of pixels pass
     // no limit.
     let data = header_only(0, 0, 65535, 65535, 512, 512, 0);
@@ -480,12 +480,10 @@ fn a_tile_decoded_whole_counts_toward_the_decoded_bytes() {
     let mut decoder = Decoder::new();
     let line = empty_tile(side, None);
     let cs = Codestream::parse_with_limits(&line, Mode::Lenient, limits).unwrap();
-    assert!(decoder.decode(&cs, &line, &DecodeRequest::new()).is_ok());
-    assert!(
-        decoder
-            .decode_planes(&cs, &line, &DecodeRequest::new())
-            .is_ok()
-    );
+    decoder.decode(&cs, &line, &DecodeRequest::new()).unwrap();
+    decoder
+        .decode_planes(&cs, &line, &DecodeRequest::new())
+        .unwrap();
     let deep = empty_tile(side, Some(25));
     let cs = Codestream::parse_with_limits(&deep, Mode::Lenient, limits).unwrap();
     let r = decoder.decode(&cs, &deep, &DecodeRequest::new());
@@ -614,13 +612,7 @@ fn deep_code_blocks_decode_their_most_significant_planes() {
 fn midpoint(precision: u8, signed: bool, sample: i64) -> f64 {
     let dc = if signed { 0 } else { 1i64 << (precision - 1) };
     let q = sample - dc;
-    let half = if q > 0 {
-        0.5
-    } else if q < 0 {
-        -0.5
-    } else {
-        0.0
-    };
+    let half = 0.5 * q.signum() as f64;
     q as f64 + half + dc as f64
 }
 
@@ -796,7 +788,7 @@ fn a_colour_transform_joins_reversible_components_on_any_path() {
         .collect();
     let comps: Vec<ComponentRef<'_>> = samples
         .iter()
-        .map(|s| ComponentRef::new(&s[..], w, h, w as usize).precision(20, false))
+        .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(20, false))
         .collect();
     let params = EncodeParams::new()
         .reversible(true)
@@ -906,7 +898,7 @@ fn block_header(w: &mut BitWriter, zero_planes: u32, passes: u32, len: u32) {
         6..=36 => w.bits(0b1_1110_0000 | (passes - 6), 9),
         _ => w.bits(0xFF80 | (passes - 37), 16),
     }
-    let base = 3 + (31 - passes.leading_zeros());
+    let base = 3 + passes.ilog2();
     let need = 32 - len.max(1).leading_zeros();
     for _ in base..need {
         w.bit(1);
@@ -1062,7 +1054,7 @@ fn predictable_termination_decodes_as_no_style() {
             let x = decoder.decode_planes(&a, &plain, &req).unwrap();
             let y = decoder.decode_planes(&b, &erterm, &req).unwrap();
             let bits = |p: &crate::Planes| match p.planes()[0].samples() {
-                Samples::F32(v) => v.iter().map(|s| s.to_bits() as i64).collect(),
+                Samples::F32(v) => v.iter().map(|s| i64::from(s.to_bits())).collect(),
                 Samples::I32(v) => v.iter().map(|&s| i64::from(s)).collect::<Vec<_>>(),
                 other => panic!("{other:?}"),
             };
@@ -1296,7 +1288,7 @@ fn a_tile_decoded_whole_flips_its_rows() {
     let mut b = top[..top.len() - 2].to_vec();
     // SIZ's height, after SOC, the marker, its length, Rsiz and the width.
     b[12..16].copy_from_slice(&2u32.to_be_bytes());
-    let missing = [&b[..], &[0xFF, 0xD9]].concat();
+    let missing = [&*b, &[0xFF, 0xD9]].concat();
     let mut part = bottom[sot(&bottom)..bottom.len() - 2].to_vec();
     // Isot, after the marker and its length.
     part[4..6].copy_from_slice(&1u16.to_be_bytes());
@@ -1314,7 +1306,7 @@ fn a_tile_decoded_whole_flips_its_rows() {
         assert_eq!(plain.as_u8(), Some(&want[..]));
         let req = DecodeRequest::new().flip_rows(true);
         let flipped = decoder.decode(&cs, &bytes, &req).unwrap();
-        assert_eq!(flipped.as_u8(), Some(&last_first(&want, 1)[..]));
+        assert_eq!(flipped.as_u8(), Some(&*last_first(&want, 1)));
     }
 }
 
@@ -1395,7 +1387,7 @@ fn regions_with_no_samples_are_refused() {
             decoder.decode(&cs, &bytes, &req),
             Err(Error::InvalidRequest(_))
         ));
-        assert!(cs.decoded_shape(&req).is_err());
+        cs.decoded_shape(&req).unwrap_err();
     }
     // A region reaching past the image is clipped to it.
     let req = DecodeRequest::new().region(3, 3, 100, 100).reduce(1);
@@ -1495,7 +1487,7 @@ fn a_whole_image_decode_takes_a_component_with_no_sample() {
             decoder.decode(&cs, &b, &req),
             Err(Error::InvalidRequest(_))
         ));
-        assert!(cs.decoded_shape(&req).is_err());
+        cs.decoded_shape(&req).unwrap_err();
     }
 }
 
@@ -1521,7 +1513,10 @@ impl crate::Executor for InTurn {
 
 /// The executors decodes spread over threads are tried on.
 fn executors() -> Vec<Box<dyn crate::Executor>> {
-    #[allow(unused_mut)]
+    #[cfg_attr(
+        not(feature = "parallel"),
+        expect(unused_mut, reason = "only the `parallel` feature adds an executor")
+    )]
     let mut all: Vec<Box<dyn crate::Executor>> = vec![
         Box::new(crate::ScopedThreads::new(2)),
         Box::new(crate::ScopedThreads::new(3)),
@@ -1624,7 +1619,7 @@ fn tiles_start_the_threads_their_blocks_repay() {
 
     let side = 512u32;
     let px = busy_image(side, side, 1, 7);
-    let comps = [ComponentRef::new(&px[..], side, side, side as usize)];
+    let comps = [ComponentRef::new(&*px, side, side, side as usize)];
     for (tiles, threaded) in [(8, false), (512, true)] {
         let params = EncodeParams::new()
             .reversible(true)
@@ -1909,7 +1904,7 @@ fn threaded_cancellation_after_worker_progress_allows_reuse() {
     let (running, started) = mpsc::channel();
     let (resume, resumed) = mpsc::channel();
     let (finished, done) = mpsc::channel();
-    let worker_cancel = cancel.clone();
+    let worker_cancel = std::sync::Arc::clone(&cancel);
     std::thread::spawn(move || {
         let result = std::panic::catch_unwind(|| {
             let mut decoder = Decoder::new();
@@ -2188,7 +2183,7 @@ fn srgb_applies_a_monochrome_profile() {
         parsed.decoded_shape(&req),
         Err(Error::Unsupported(_))
     ));
-    assert!(decoder.decode(&parsed, &f, &DecodeRequest::new()).is_ok());
+    decoder.decode(&parsed, &f, &DecodeRequest::new()).unwrap();
     // A profile cut short.
     let f = jp2_file(&cs, 1, &[(b"colr", colr[..100].to_vec())]);
     let parsed = Codestream::parse(&f, Mode::Strict).unwrap();
@@ -2213,7 +2208,7 @@ fn srgb_needs_the_channels() {
         decoder.decode(&parsed, &cs, &named),
         Err(Error::InvalidRequest(_))
     ));
-    assert!(parsed.decoded_shape(&named).is_err());
+    parsed.decoded_shape(&named).unwrap_err();
     assert!(matches!(
         decoder.decode_planes(&parsed, &cs, &DecodeRequest::new().srgb(true)),
         Err(Error::InvalidRequest(_))

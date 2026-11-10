@@ -148,7 +148,7 @@ fn a_layout_takes_what_it_needs_and_its_limit_counts_it() {
     let data = tiny_precincts(512);
     let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
     let (reach, peak, _) = measure(|| cs.reach(&data));
-    assert!(reach.is_ok());
+    reach.unwrap();
     // 262,144 code-blocks and precincts, about 120 bytes each.
     assert!(peak < 40 * MB, "{} MB", peak / MB);
     let limits = Limits::default().max_layout_bytes(16 << 20);

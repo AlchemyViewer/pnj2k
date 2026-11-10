@@ -544,7 +544,7 @@ mod tests {
                 }
             }
             p.truncate(cut.max(4));
-            for bytes in [&p[..], &junk[..]] {
+            for bytes in [&*p, &*junk] {
                 let Ok(profile) = icc::parse(bytes) else {
                     continue;
                 };

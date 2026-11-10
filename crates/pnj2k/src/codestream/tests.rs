@@ -85,7 +85,7 @@ fn lenient(data: &[u8]) -> Codestream {
 #[test]
 fn the_tiny_codestream_parses_cleanly() {
     let cs = lenient(&tiny_codestream());
-    assert!(cs.warnings().is_empty());
+    assert_eq!(cs.warnings(), []);
     assert_eq!(cs.tile_parts.len(), 1);
     let tp = &cs.tile_parts[0];
     assert_eq!(tp.claimed_end - tp.data_start, 2);
@@ -95,7 +95,7 @@ fn the_tiny_codestream_parses_cleanly() {
         (8, 8, 1, 1)
     );
     assert_eq!(probe(&tiny_codestream()).unwrap(), info);
-    assert!(Codestream::parse(&tiny_codestream(), Mode::Strict).is_ok());
+    Codestream::parse(&tiny_codestream(), Mode::Strict).unwrap();
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn every_prefix_past_the_main_header_parses() {
                 .all(|w| matches!(w, Warning::Truncated | Warning::LengthPastEnd { .. })),
             "cut at {cut}: {w:?}"
         );
-        assert!(Codestream::parse(&s[..cut], Mode::Strict).is_err());
+        Codestream::parse(&s[..cut], Mode::Strict).unwrap_err();
     }
 }
 
@@ -308,7 +308,7 @@ fn a_segment_overrunning_its_tile_part_ends_the_header() {
     let b = eoc([main_header(1), tp].concat());
     let cs = lenient(&b);
     assert!(cs.tile_parts.is_empty());
-    assert!(!cs.warnings().is_empty());
+    assert_ne!(cs.warnings(), []);
 }
 
 #[test]
@@ -425,7 +425,7 @@ fn a_jp2_file_parses_its_codestream() {
         jp2_box(b"jp2c", &cs),
     ]);
     let parsed = Codestream::parse(&f, Mode::Strict).unwrap();
-    assert!(parsed.warnings().is_empty());
+    assert_eq!(parsed.warnings(), []);
     assert_eq!(parsed.jp2_header().unwrap().components, 1);
     assert!(probe(&f).unwrap().jp2);
     parsed.check_data(&f).unwrap();
@@ -472,7 +472,7 @@ fn a_damaged_header_after_the_codestream_ends_only_the_search() {
         parsed.warnings()
     );
     assert!(parsed.reach(&f).unwrap().is_complete());
-    assert!(Codestream::parse(&f, Mode::Strict).is_err());
+    Codestream::parse(&f, Mode::Strict).unwrap_err();
 }
 
 /// A tile-part whose length runs past the end of a whole codestream box
@@ -696,7 +696,7 @@ fn jp2_boxes_that_disagree_with_the_codestream_are_warned_of() {
         header(&[ihdr, colr, within]),
         jp2_box(b"jp2c", &cs),
     ]);
-    assert!(Codestream::parse(&f, Mode::Strict).is_ok());
+    Codestream::parse(&f, Mode::Strict).unwrap();
 }
 
 /// A channel definition box names each of the image's channels, gives
@@ -900,7 +900,7 @@ fn a_main_header_segment_with_a_wrong_length_ends_at_the_next_marker() {
             cs.warnings()
         );
         assert_eq!(cs.tile_parts.len(), 1);
-        assert!(Codestream::parse(&b, Mode::Strict).is_err());
+        Codestream::parse(&b, Mode::Strict).unwrap_err();
     }
 }
 
@@ -1072,7 +1072,7 @@ fn a_second_cod_or_qcd_in_a_header_is_reported() {
             lenient(&b).warnings(),
             [Warning::DuplicateSegment { code, offset: at }]
         );
-        assert!(Codestream::parse(&b, Mode::Strict).is_err());
+        Codestream::parse(&b, Mode::Strict).unwrap_err();
 
         let mut header = Vec::new();
         seg(&mut header, code, body);
@@ -1102,7 +1102,7 @@ fn an_index_given_twice_in_a_header_is_reported() {
             [Warning::DuplicateSegment { code, offset: at }],
             "{code:04X}"
         );
-        assert!(Codestream::parse(&b, Mode::Strict).is_err());
+        Codestream::parse(&b, Mode::Strict).unwrap_err();
     }
     for code in [PLT, PPT] {
         let mut header = Vec::new();
@@ -1124,7 +1124,7 @@ fn an_index_given_twice_in_a_header_is_reported() {
 fn tile_parts_out_of_order_are_reported() {
     let part = |index: u8| part_index(tile_part(0, &[], &[0], None), index);
     let ordered = eoc([main_header(1), part(0), part(1)].concat());
-    assert!(lenient(&ordered).warnings().is_empty());
+    assert_eq!(lenient(&ordered).warnings(), []);
     let swapped = eoc([main_header(1), part(1), part(0)].concat());
     let at = main_header(1).len();
     assert_eq!(
@@ -1230,7 +1230,7 @@ fn bytes_past_a_segments_fields_are_reported() {
             [Warning::BadSegmentLength { code, offset: at }],
             "{code:04X}"
         );
-        assert!(Codestream::parse(&b, Mode::Strict).is_err());
+        Codestream::parse(&b, Mode::Strict).unwrap_err();
 
         let mut header = Vec::new();
         seg(&mut header, code, &body);
@@ -1427,7 +1427,7 @@ fn part_2_capabilities_in_rsiz_are_refused() {
     // Bit 15 alone names no capability that changes decoding, and Rsiz
     // values below it are Part 1's profiles.
     for rsiz in [0x8000, 0x0001, 0x0307] {
-        assert!(lenient(&with_rsiz(rsiz)).warnings().is_empty());
+        assert_eq!(lenient(&with_rsiz(rsiz)).warnings(), []);
     }
 }
 
@@ -1504,7 +1504,7 @@ proptest::proptest! {
         let (mut fewest, mut fewest_main) = (u8::MAX, u8::MAX);
         for c in 0..4 {
             let ([main_coc, main_qcc, main_rgn], [coc, qcc, rgn]) = (main_named[c], tile_named[c]);
-            let levels = if coc { 3 } else if tile_cod { 2 } else if main_coc { 1 } else { 0 };
+            let levels = if coc { 3 } else if tile_cod { 2 } else { u8::from(main_coc) };
             let guard = if qcc { 4 } else if tile_qcd { 3 } else if main_qcc { 2 } else { 1 };
             let shift = if rgn { 6 } else if main_rgn { 5 } else { 0 };
             let cp = &p.comps[c];
@@ -1567,7 +1567,7 @@ fn min_levels_counts_only_the_levels_components_take() {
     let cs = lenient(&b);
     assert_eq!(cs.min_levels(), 2);
     let req = crate::DecodeRequest::new().reduce(2);
-    assert!(crate::Decoder::new().decode(&cs, &b, &req).is_ok());
+    crate::Decoder::new().decode(&cs, &b, &req).unwrap();
     // A tile that sets none keeps the main header's.
     let b = eoc([
         header(2, &[]),
@@ -1675,7 +1675,7 @@ fn layer_ends_are_the_shortest_prefixes_holding_each_layer() {
 
     let (w, h) = (48u32, 40u32);
     let px: Vec<u8> = (0..w * h).map(|i| (i * 37 % 251) as u8).collect();
-    let comps = [ComponentRef::new(&px[..], w, h, w as usize)];
+    let comps = [ComponentRef::new(&*px, w, h, w as usize)];
     let layers = [Layer::Bytes(300), Layer::Bytes(900), Layer::All];
     for (progression, markers) in [
         (Progression::Lrcp, Markers::NONE),
@@ -2372,11 +2372,11 @@ fn part_2_values_in_part_1_segments_are_refused() {
         let qcd: &[u8] = if code == markers::QCD { &body } else { &QCD };
         let mut main: Vec<(u16, &[u8])> = vec![(markers::COD, cod), (markers::QCD, qcd)];
         if !matches!(code, markers::COD | markers::QCD) {
-            main.push((code, &body[..]));
+            main.push((code, &*body));
         }
         let at = format!("{code:04X} {body:?}");
         assert_eq!(refused(&codestream(1, &main, &[])), want, "{at}");
-        let b = codestream(1, &BOTH, &[(code, &body[..])]);
+        let b = codestream(1, &BOTH, &[(code, &*body)]);
         assert_eq!(refused(&b), want, "{at}, in a tile-part header");
     }
 }

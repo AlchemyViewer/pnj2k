@@ -225,8 +225,8 @@ fn a_planar_image_off_the_origin_round_trips_losslessly() {
         .collect();
     let b: Vec<i32> = (0..w1 * h1).map(|i| (i as i32 * 37) % 1024 - 512).collect();
     let comps = [
-        ComponentRef::new(&a[..], width, height, width as usize).precision(12, false),
-        ComponentRef::new(&b[..], w1, h1, w1 as usize)
+        ComponentRef::new(&*a, width, height, width as usize).precision(12, false),
+        ComponentRef::new(&*b, w1, h1, w1 as usize)
             .precision(10, true)
             .subsampling(2, 3),
     ];
@@ -327,7 +327,7 @@ fn planar_images_that_do_not_fit_are_refused() {
 #[test]
 fn tile_grids_that_miss_the_image_are_refused() {
     let px = texture(32, 32, 1, 4);
-    let comps = [ComponentRef::new(&px[..], 32, 32, 32)];
+    let comps = [ComponentRef::new(&*px, 32, 32, 32)];
     let image = Components::new(32, 32, &comps).offset(10, 10);
     for tiles in [
         // Past the image's origin, or not reaching it.
@@ -447,7 +447,7 @@ fn plt_lengths_are_the_packets_of_their_tile_part() {
         let bytes = Encoder::new(base.clone().markers(markers))
             .encode(&image)
             .unwrap();
-        assert!(Codestream::parse(&bytes, Mode::Strict).is_ok());
+        Codestream::parse(&bytes, Mode::Strict).unwrap();
         let mut sot = main_header_end(&bytes);
         let mut parts = Vec::new();
         let mut any_long = false;

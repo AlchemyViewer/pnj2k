@@ -39,6 +39,10 @@ pub(crate) struct Style {
     /// Decomposition levels.
     pub(crate) levels: u8,
     /// The code-block style flags.
+    #[expect(
+        clippy::struct_field_names,
+        reason = "`block style` is the standard's name for these flags of a coding style"
+    )]
     pub(crate) block_style: u8,
     /// Each resolution's precinct size as exponents (width, height),
     /// lowest resolution first; empty where precincts are maximal.

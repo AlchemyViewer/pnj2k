@@ -365,8 +365,8 @@ fn a_comment_is_written_in_latin_9() {
     let bytes = encode("caf\u{e9} \u{20ac}5 \u{152}uvre \u{fe}").unwrap();
     assert_eq!(comment_of(&bytes), (1, &b"caf\xE9 \xA45 \xBCuvre \xFE"[..]));
     // Its length is counted in Latin-9.
-    assert!(encode(&"\u{e9}".repeat(65_531)).is_ok());
-    assert!(encode(&"\u{e9}".repeat(65_532)).is_err());
+    encode(&"\u{e9}".repeat(65_531)).unwrap();
+    encode(&"\u{e9}".repeat(65_532)).unwrap_err();
 }
 
 #[test]
@@ -428,7 +428,7 @@ fn encoding_into_a_buffer_reuses_it() {
         // An error leaves it empty.
         let bad = ImageRef::new(&px, w, h, 1, 3);
         assert!(enc.encode_into(&bad, &mut out).is_err());
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
         assert_eq!(out.as_ptr(), at);
     }
 }
@@ -454,7 +454,7 @@ fn encoding_errors_preserve_parameters_and_the_previous_report() {
         .2
         .as_ptr();
     let small = ImageRef::new(&pixels, 2, 2, 2, 1);
-    let component = [ComponentRef::new(&pixels[..], 2, 2, 2)];
+    let component = [ComponentRef::new(&*pixels, 2, 2, 2)];
     let small_planes = Components::new(2, 2, &component);
     for planar in [false, true] {
         let mut out = expected.clone();
@@ -464,7 +464,7 @@ fn encoding_errors_preserve_parameters_and_the_previous_report() {
             enc.encode_into(&small, &mut out)
         };
         assert!(matches!(result, Err(Error::InvalidParameter(_))));
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
         assert_eq!(enc.working.report.ends, report.ends);
         assert_eq!(enc.working.report.targets, report.targets);
         assert_eq!(enc.working.report.thresholds, report.thresholds);
@@ -482,7 +482,7 @@ fn encoding_errors_preserve_parameters_and_the_previous_report() {
         );
         assert_eq!(enc.encode(&image).unwrap(), expected);
     }
-    let component = [ComponentRef::new(&pixels[..], 8, 8, 8)];
+    let component = [ComponentRef::new(&*pixels, 8, 8, 8)];
     assert_eq!(
         enc.encode_components(&Components::new(8, 8, &component))
             .unwrap(),
@@ -757,7 +757,7 @@ fn parameters_ask_no_more_than_the_image_allows() {
         matches!(refused, Err(Error::InvalidParameter(_))),
         "{refused:?}"
     );
-    assert!(Encoder::new(packets(8)).encode(&image).is_ok());
+    Encoder::new(packets(8)).encode(&image).unwrap();
 
     let one = [7u8];
     let comps: Vec<ComponentRef<'_>> = (0..64)
@@ -801,17 +801,17 @@ fn marker_segments_stay_within_their_fields() {
     );
 
     let most = 256 * ((65_535 - 4) / 6);
-    assert!(write::tlm_fits(most, 300).is_ok());
+    write::tlm_fits(most, 300).unwrap();
     assert!(write::tlm_fits(most + 1, 300).is_err());
 
     // Lengths of a byte each, 65,000 to a segment.
     let fits = vec![1u32; 256 * 65_000];
     let mut out = Vec::new();
-    assert!(write::tile_header(&mut out, (0, 0, 1), None, Some(&fits), 0).is_ok());
+    write::tile_header(&mut out, (0, 0, 1), None, Some(&fits), 0).unwrap();
     let over = vec![1u32; 256 * 65_000 + 1];
     let mut out = Vec::new();
     assert!(write::tile_header(&mut out, (0, 0, 1), None, Some(&over), 0).is_err());
-    assert!(out.is_empty());
+    assert_eq!(out, [] as [u8; 0]);
 }
 
 /// A layer never takes back what one before it took, so a later target

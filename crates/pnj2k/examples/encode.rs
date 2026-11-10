@@ -5,21 +5,19 @@
 //! cargo run --release --example encode -- image.ppm out.j2c [lossless]
 //! ```
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use pnj2k::{Codestream, EncodeParams, Encoder, ImageRef, Mode};
 
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let (input, output) = match args.as_slice() {
-        [i, o, ..] => (i, o),
-        _ => {
-            eprintln!("usage: encode <input.pgm|input.ppm> <output.j2c> [lossless]");
-            return ExitCode::FAILURE;
-        }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [input, output, ..] = args.as_slice() else {
+        eprintln!("usage: encode <input.pgm|input.ppm> <output.j2c> [lossless]");
+        return ExitCode::FAILURE;
     };
     let lossless = args.get(2).is_some_and(|a| a == "lossless");
-    match run(input, output, lossless) {
+    match run(Path::new(input), Path::new(output), lossless) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
@@ -28,7 +26,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(input: &str, output: &str, lossless: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn run(input: &Path, output: &Path, lossless: bool) -> Result<(), Box<dyn std::error::Error>> {
     let data = std::fs::read(input)?;
     let ppm = read_netpbm(&data)?;
     let stride = ppm.width as usize * usize::from(ppm.channels);
@@ -40,7 +38,8 @@ fn run(input: &str, output: &str, lossless: bool) -> Result<(), Box<dyn std::err
     // Parse what was written, in strict mode, to report it.
     let info = Codestream::parse(&bytes, Mode::Strict)?.info();
     println!(
-        "wrote {output}: {} bytes, {}x{}, {} components, {} quality layers",
+        "wrote {}: {} bytes, {}x{}, {} components, {} quality layers",
+        output.display(),
         bytes.len(),
         info.width,
         info.height,

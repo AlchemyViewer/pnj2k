@@ -85,7 +85,11 @@ pub(crate) struct Mq<'a> {
 impl<'a> Mq<'a> {
     /// Starts decoding `data`, which must end with 0xFF 0xFF (INITDEC).
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        debug_assert!(data.ends_with(&[0xFF, 0xFF]));
+        debug_assert!(
+            data.ends_with(&[0xFF, 0xFF]),
+            "a codeword segment of {} bytes without the 0xFF 0xFF that ends it",
+            data.len()
+        );
         let mut mq = Self {
             data,
             pos: 0,
@@ -180,7 +184,11 @@ pub(crate) struct Raw<'a> {
 impl<'a> Raw<'a> {
     /// Starts reading `data`, which must end with 0xFF 0xFF.
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        debug_assert!(data.ends_with(&[0xFF, 0xFF]));
+        debug_assert!(
+            data.ends_with(&[0xFF, 0xFF]),
+            "a codeword segment of {} bytes without the 0xFF 0xFF that ends it",
+            data.len()
+        );
         Self {
             data,
             pos: 0,

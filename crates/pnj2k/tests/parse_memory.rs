@@ -70,7 +70,9 @@ fn boxed(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_palette_is_not_given_room_its_box_cannot_fill() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // 1024 entries of 255 columns of 38 bits: 1.3 MB of values claimed,
     // three bytes held.
     let mut pclr = vec![0x04, 0x00, 255];
@@ -147,7 +149,9 @@ fn coc(c: u16) -> Vec<u8> {
 
 #[test]
 fn tile_part_headers_cost_memory_by_their_bytes_not_by_components() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (small, large) = (many_components(8, &[], coc), many_components(40, &[], coc));
     let (p8, parsed8) = peak_of_parse(&small);
     let (p40, parsed40) = peak_of_parse(&large);
@@ -160,7 +164,9 @@ fn tile_part_headers_cost_memory_by_their_bytes_not_by_components() {
 
 #[test]
 fn main_header_components_are_not_held_again_for_each_tile() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // The main header gives every component a QCC of its own, which a
     // parse holds twice, as the header gives it and as the component takes
     // it: some 140 bytes for each of 8.

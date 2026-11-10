@@ -4,7 +4,6 @@ use proptest::prelude::*;
 /// Every instruction set level the host can run, best first.
 fn levels() -> Vec<Level> {
     let best = Level::new();
-    #[allow(unused_mut)]
     let mut all = vec![best];
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
@@ -12,7 +11,7 @@ fn levels() -> Vec<Level> {
         all.extend(best.as_avx2().map(Level::Avx2));
         all.extend(best.as_sse4_2().map(Level::Sse4_2));
         all.extend(best.as_sse2().map(Level::Sse2));
-    }
+    };
     all.push(Level::baseline());
     all
 }

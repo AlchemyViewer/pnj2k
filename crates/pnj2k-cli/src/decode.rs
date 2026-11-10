@@ -60,12 +60,11 @@ fn parse_components(s: &str) -> Result<Range<u16>, String> {
             .parse::<u16>()
             .map_err(|_| format!("{t:?} is not a component number"))
     };
-    let range = match s.split_once("..") {
-        Some((a, b)) => number(a)?..number(b)?,
-        None => {
-            let a = number(s)?;
-            a..a.checked_add(1).ok_or("a component number too large")?
-        }
+    let range = if let Some((a, b)) = s.split_once("..") {
+        number(a)?..number(b)?
+    } else {
+        let a = number(s)?;
+        a..a.checked_add(1).ok_or("a component number too large")?
     };
     if range.is_empty() {
         return Err(format!("{s:?} names no components"));
@@ -92,7 +91,7 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<(), Failure> {
         Mode::Lenient
     };
     let cs = Codestream::parse(&data, mode)
-        .map_err(|e| Failure::codec(&args.input, "cannot parse", e))?;
+        .map_err(|e| Failure::codec(&args.input, "cannot parse", &e))?;
     let mut req = DecodeRequest::new()
         .reduce(args.reduce)
         .fixed_point(args.fixed_point)
@@ -160,7 +159,7 @@ fn decode_pixels(
 ) -> Result<(), Failure> {
     let shape = cs
         .decoded_shape(&req)
-        .map_err(|e| Failure::codec(&args.input, "cannot decode", e))?;
+        .map_err(|e| Failure::codec(&args.input, "cannot decode", &e))?;
     let channels = shape.format.channels();
     format.check(&args.output, channels)?;
     let req = match args
@@ -172,7 +171,7 @@ fn decode_pixels(
     };
     let image = Decoder::new()
         .decode(cs, data, &req)
-        .map_err(|e| Failure::codec(&args.input, "cannot decode", e))?;
+        .map_err(|e| Failure::codec(&args.input, "cannot decode", &e))?;
     print_warnings(&args.input, image.warnings());
     let samples = match image.pixels() {
         Pixels::U8(v) => raster::Samples::U8(v),
@@ -216,7 +215,7 @@ fn decode_planes(
     format.check(&args.output, 1)?;
     let planes = Decoder::new()
         .decode_planes(cs, data, req)
-        .map_err(|e| Failure::codec(&args.input, "cannot decode", e))?;
+        .map_err(|e| Failure::codec(&args.input, "cannot decode", &e))?;
     print_warnings(&args.input, planes.warnings());
     let first = args.components.as_ref().map_or(0, |r| r.start);
     for (plane, index) in planes.planes().iter().zip(u32::from(first)..) {
@@ -339,9 +338,9 @@ mod tests {
     fn components_parse() {
         assert_eq!(parse_components("0..3"), Ok(0..3));
         assert_eq!(parse_components("2"), Ok(2..3));
-        assert!(parse_components("3..3").is_err());
-        assert!(parse_components("a..b").is_err());
-        assert!(parse_components("65535").is_err());
+        parse_components("3..3").unwrap_err();
+        parse_components("a..b").unwrap_err();
+        parse_components("65535").unwrap_err();
     }
 
     #[test]

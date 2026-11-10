@@ -5,7 +5,7 @@
 //! last samples with the scalar form.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, Simd, SimdCvtTruncate, dispatch, f32x16, i16x16, u32x16};
+use fearless_simd::{Level, dispatch, f32x16, i16x16, u32x16};
 
 use super::kernels;
 

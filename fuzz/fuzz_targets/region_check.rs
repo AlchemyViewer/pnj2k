@@ -234,7 +234,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "assertion `left == right` failed")]
     fn a_threaded_success_to_error_regression_fails() {
         check_threaded(&Ok(1u8), &Err(Error::InvalidRequest("regression")));
     }
@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "assertion `left == right` failed")]
     fn other_limits_cannot_hide_a_threaded_regression() {
         check_threaded(
             &Ok(1u8),

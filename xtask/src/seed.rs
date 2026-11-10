@@ -34,9 +34,10 @@ const SOURCES: [&str; 2] = ["input/conformance", "input/nonregression"];
 const EXTENSIONS: [&str; 6] = ["j2k", "j2c", "jpc", "jp2", "jph", "jhc"];
 
 pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
-    let mut data = std::env::var_os("PNJ2K_CONFORMANCE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target").join("test-data").join("openjpeg-data"));
+    let mut data = std::env::var_os("PNJ2K_CONFORMANCE").map_or_else(
+        || root.join("target").join("test-data").join("openjpeg-data"),
+        PathBuf::from,
+    );
     let mut out = root.join("fuzz").join("corpus");
     let mut max_bytes = 1u64 << 20;
     let mut it = args.iter();

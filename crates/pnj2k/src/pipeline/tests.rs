@@ -110,7 +110,7 @@ fn reference<T: Coef + Default>(
             y0: rb[i].rect.y0,
             width: rb[i].rect.width(),
             height: rb[i].rect.height(),
-            data: &bands[1 + 3 * r + i][..],
+            data: &bands[1 + 3 * r + i],
         };
         let ll = BandBuf {
             x0: cur_rect.x0,
@@ -218,7 +218,7 @@ proptest! {
             let check = |y: u32, line: &[i64]| {
                 let row = &want[(y - rect.y0) as usize * width..][..width];
                 let row: Vec<i64> = row.iter().map(|&v| i64::from(v)).collect();
-                assert_eq!(line, &row[..], "row {y} of {case:?}");
+                assert_eq!(line, &*row, "row {y} of {case:?}");
             };
             if wide {
                 let mut c = Chain::default();
@@ -436,6 +436,10 @@ proptest! {
 /// wavelet: the sample is the LL coefficient, half the HL or the LH one,
 /// or a quarter of the HH one.
 #[test]
+#[expect(
+    clippy::items_after_statements,
+    reason = "the helper stands beside the one loop that calls it"
+)]
 fn a_lone_coefficient_is_halved_along_each_odd_coordinate() {
     for (x0, y0, band, divisor) in [(0, 0, 0, 1), (1, 0, 1, 2), (0, 1, 2, 2), (1, 1, 3, 4)] {
         let case = Case {

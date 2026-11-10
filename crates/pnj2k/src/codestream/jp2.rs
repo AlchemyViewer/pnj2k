@@ -103,7 +103,7 @@ impl Colour {
 /// A capture or default display resolution box (T.800 I.5.3.7): each
 /// axis's grid resolution as a numerator, a denominator and a power of
 /// ten, (N / D) * 10^E reference grid points per metre.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Resolution {
     /// The vertical resolution's numerator.
@@ -123,6 +123,7 @@ pub struct Resolution {
 impl Resolution {
     /// A resolution of `vertical` and `horizontal`, each a numerator, a
     /// denominator and a power of ten.
+    #[must_use]
     pub fn new(vertical: (u16, u16, i8), horizontal: (u16, u16, i8)) -> Self {
         Self {
             vertical_numerator: vertical.0,
@@ -136,6 +137,7 @@ impl Resolution {
 
     /// The vertical resolution in reference grid points per metre, or
     /// `None` where its denominator is 0.
+    #[must_use]
     pub fn vertical(&self) -> Option<f64> {
         per_metre(
             self.vertical_numerator,
@@ -146,6 +148,7 @@ impl Resolution {
 
     /// The horizontal resolution in reference grid points per metre, or
     /// `None` where its denominator is 0.
+    #[must_use]
     pub fn horizontal(&self) -> Option<f64> {
         per_metre(
             self.horizontal_numerator,
@@ -189,6 +192,7 @@ impl Palette {
     /// A palette of `columns`, each a precision of 1 to 38 bits and
     /// whether it is signed, holding `values` entry by entry: as many
     /// entries as `values` has whole rows of columns.
+    #[must_use]
     pub fn new(columns: &[(u8, bool)], values: Vec<i64>) -> Self {
         let entries = values.len().checked_div(columns.len()).unwrap_or(0);
         Self {
@@ -243,7 +247,7 @@ pub(crate) struct MappedChannel {
 }
 
 /// One entry of a component mapping box.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ComponentMapping {
     /// The codestream component.
@@ -255,6 +259,7 @@ pub struct ComponentMapping {
 
 impl ComponentMapping {
     /// A channel that is codestream component `component` as it is.
+    #[must_use]
     pub fn direct(component: u16) -> Self {
         Self {
             component,
@@ -264,6 +269,7 @@ impl ComponentMapping {
 
     /// A channel that is column `column` of the palette, indexed by
     /// codestream component `component`.
+    #[must_use]
     pub fn palette(component: u16, column: u8) -> Self {
         Self {
             component,
@@ -273,7 +279,7 @@ impl ComponentMapping {
 }
 
 /// One entry of a channel definition box.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ChannelDefinition {
     /// The channel.
@@ -301,6 +307,7 @@ impl ChannelDefinition {
 
     /// Channel `channel`, of `kind`, associated with colour `association`
     /// (1-based), the whole image or none.
+    #[must_use]
     pub fn new(channel: u16, kind: u16, association: u16) -> Self {
         Self {
             channel,
@@ -906,8 +913,8 @@ mod tests {
             assert_eq!(find_codestream(&malformed), invalid);
         }
         let jpx = with_type(b"jpx \0\0\0\0jpx jp2 ");
-        assert!(read(&jpx, &mut lenient()).is_ok());
-        assert!(find_codestream(&jpx).is_ok());
+        read(&jpx, &mut lenient()).unwrap();
+        find_codestream(&jpx).unwrap();
         let jpx_only = with_type(b"jpx \0\0\0\0jpx jpxb");
         let refused = Err(Error::Unsupported(
             "JPX files that are not JP2 compatible (Part 2)",
@@ -947,7 +954,7 @@ mod tests {
             offset: SIGNATURE.len() + 8 + ihdr.len(),
         });
         for pad in 1..8 {
-            let f = with_header(&[&ihdr[..], &vec![0; pad]].concat());
+            let f = with_header(&[&*ihdr, &vec![0; pad]].concat());
             assert_eq!(
                 read(&f, &mut lenient()).map(|r| r.0),
                 invalid,
@@ -1359,7 +1366,7 @@ mod tests {
     fn palette_fields_and_values_are_read_as_table_i12_lays_them_out() {
         let palette = |bytes: &[u8]| read_palette(&mut Reader::new(bytes)).unwrap();
         let p = palette(&[0, 1, 1, 0x09, 0x02, 0x01]);
-        assert_eq!((p.entries, &p.columns[..]), (1, &[(10, false)][..]));
+        assert_eq!((p.entries, &*p.columns), (1, &[(10, false)][..]));
         assert_eq!(p.values, [513]);
         // Three entries of a signed 8-bit, a 4-bit and a 10-bit column.
         let p = palette(&[
@@ -1516,7 +1523,7 @@ mod tests {
         let check = |f: &[u8], name: &str| {
             assert_eq!(strict(f).jp2_header().cloned(), want, "{name}");
             assert_eq!(pixels(f, crate::PixelFormat::Rgb8), px, "{name}");
-            assert_eq!(&f[find_codestream(f).unwrap()], &cs[..], "{name}");
+            assert_eq!(&f[find_codestream(f).unwrap()], &*cs, "{name}");
         };
         for b in &skipped {
             let name = String::from_utf8_lossy(&b[4..8]).into_owned();
@@ -1620,9 +1627,9 @@ mod tests {
             boxed(b"jp2c", b"\xff\x4f\xff\x51\x00"),
             boxed(b"jp2c", &[]),
         ] {
-            let f = [&plain[..], &second].concat();
+            let f = [&*plain, &second].concat();
             assert_eq!(strict(&f).jp2_header().cloned(), want);
-            assert_eq!(&f[find_codestream(&f).unwrap()], &cs[..]);
+            assert_eq!(&f[find_codestream(&f).unwrap()], &*cs);
             assert_eq!(pixels(&f, crate::PixelFormat::Rgb8), px);
             let (got, first) = (crate::probe(&f).unwrap(), crate::probe(&plain).unwrap());
             assert_eq!(got, first);
@@ -1751,8 +1758,8 @@ mod tests {
         let deep: Vec<u16> = (0..64).map(|i| i * 61 % 4096).collect();
         let signed: Vec<i32> = (0..64).map(|i| i * 3 - 96).collect();
         let comps = [
-            crate::ComponentRef::new(&deep[..], 8, 8, 8).precision(12, false),
-            crate::ComponentRef::new(&signed[..], 8, 8, 8).precision(8, true),
+            crate::ComponentRef::new(&*deep, 8, 8, 8).precision(12, false),
+            crate::ComponentRef::new(&*signed, 8, 8, 8).precision(8, true),
         ];
         let params = crate::EncodeParams::new().reversible(true);
         let cs = crate::Encoder::new(params)

@@ -92,7 +92,7 @@ fn a_worker_that_panics_unblocks_the_transform() {
     let ahead = std::sync::Arc::new(one_feed(1, 1));
     let job = ahead.claim(&mut lock(&ahead.sched)).unwrap();
     let worker = within_seconds("the worker", {
-        let ahead = ahead.clone();
+        let ahead = std::sync::Arc::clone(&ahead);
         move || {
             let tile = Tile::default();
             let shared = Shared {
@@ -143,7 +143,7 @@ fn a_transform_that_panics_lets_the_workers_return() {
     let ahead = std::sync::Arc::new(ahead);
     let running = ahead.start();
     let worker = std::thread::spawn({
-        let ahead = ahead.clone();
+        let ahead = std::sync::Arc::clone(&ahead);
         move || {
             let tile = Tile::default();
             let shared = Shared {

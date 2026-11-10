@@ -1,8 +1,6 @@
 use super::*;
-use crate::codestream::block_style;
 use crate::tier1::mq::{Mq, spec};
 use crate::tier1::{Block as DecBlock, Decoder};
-use crate::tier2::segment_end;
 use crate::tile::Contribution;
 use proptest::prelude::*;
 
@@ -65,7 +63,10 @@ fn contributions(lens: &[u32], passes: usize, style: u8, whole: bool) -> Vec<Con
 
 /// Decodes `contributions` from `bytes`, giving each coefficient's
 /// reconstruction in units of the step.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a test helper: a code-block's geometry and coding style, spelt out at each call"
+)]
 fn decode(
     bytes: &[u8],
     contributions: &[Contribution],
@@ -126,6 +127,10 @@ proptest! {
     /// codeword segments decode to over the same passes, and removes the
     /// squared error the coder says it does, under every code-block style.
     #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "a decoded coefficient is an integer or an integer and a half, exactly"
+    )]
     fn passes_decode_from_their_lengths(
         (w, h, orient, data) in block(),
         reversible: bool,
@@ -207,6 +212,10 @@ proptest! {
     /// removing about the squared error the coder says it does, and every
     /// pass to the coefficients.
     #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "a decoded coefficient is an integer or an integer and a half, exactly"
+    )]
     fn deep_passes_decode_from_their_lengths(
         (w, h, orient, depth, data) in deep_block(),
         reversible: bool,

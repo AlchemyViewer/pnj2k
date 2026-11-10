@@ -207,7 +207,14 @@ impl Target {
 /// any release.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
-#[cfg_attr(not(feature = "unstable-measure"), allow(unreachable_pub, dead_code))]
+#[cfg_attr(
+    not(feature = "unstable-measure"),
+    expect(
+        unreachable_pub,
+        dead_code,
+        reason = "exported, and read whole, only with the `unstable-measure` feature"
+    )
+)]
 pub struct Report {
     /// Each layer's size target, cumulative from the codestream's start;
     /// `None` for a layer of every pass.
@@ -229,6 +236,8 @@ pub struct Report {
 
 /// An encoder: one per thread, keeping its working memory between images.
 ///
+/// # Examples
+///
 /// ```
 /// let pixels = vec![128u8; 16 * 16 * 3];
 /// let image = pnj2k::ImageRef::new(&pixels, 16, 16, 16 * 3, 3);
@@ -238,11 +247,21 @@ pub struct Report {
 /// assert_eq!(cs.info().levels, 5);
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
-#[derive(Debug)]
 pub struct Encoder {
     params: EncodeParams,
     prepared: prepare::Prepared,
     working: Working,
+}
+
+/// The parameters and the instruction set alone: the working memory is
+/// megabytes of samples.
+impl std::fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Encoder")
+            .field("params", &self.params)
+            .field("level", &self.working.level)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Reusable coding buffers, borrowed separately from the parameters and
@@ -271,13 +290,13 @@ struct Working {
     /// The codestream of a second try, where an encode makes two.
     spare: Vec<u8>,
     /// What the last encode made.
-    #[cfg_attr(not(feature = "unstable-measure"), allow(dead_code))]
     report: Report,
 }
 
 impl Encoder {
     /// An encoder for `params`, at the best instruction set level the CPU
     /// has.
+    #[must_use]
     pub fn new(params: EncodeParams) -> Self {
         Self {
             params,
@@ -303,6 +322,7 @@ impl Encoder {
     }
 
     /// The parameters.
+    #[must_use]
     pub fn params(&self) -> &EncodeParams {
         &self.params
     }
@@ -395,6 +415,8 @@ impl Encoder {
     }
 
     /// Encodes the planar image `image` as a codestream.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use pnj2k::{ComponentRef, Components, EncodeParams, Encoder};
@@ -500,6 +522,7 @@ impl Encoder {
     /// [`Report`] is.
     #[cfg(feature = "unstable-measure")]
     #[cfg_attr(docsrs, doc(cfg(feature = "unstable-measure")))]
+    #[must_use]
     pub fn report(&self) -> &Report {
         &self.working.report
     }
@@ -859,13 +882,12 @@ impl Working {
             .iter()
             .map(|c| {
                 let key = (c.style.levels, !c.style.reversible);
-                match made.iter().find(|(k, _)| *k == key) {
-                    Some((_, g)) => g.clone(),
-                    None => {
-                        let g = Gains::new(key.0, key.1);
-                        made.push((key, g.clone()));
-                        g
-                    }
+                if let Some((_, g)) = made.iter().find(|(k, _)| *k == key) {
+                    g.clone()
+                } else {
+                    let g = Gains::new(key.0, key.1);
+                    made.push((key, g.clone()));
+                    g
                 }
             })
             .collect();
@@ -884,7 +906,7 @@ impl Working {
             let rect = plan.tile_rect(t);
             let mut layout = Tile::default();
             layout.layout_with(&plan.siz, &limits, rect, &tp)?;
-            plan.check_precincts(params.profile, &layout)?;
+            plan::check_precincts(params.profile, &layout)?;
             let held =
                 (slots as u64).saturating_add(u64::from(layers) * layout.precincts.len() as u64);
             bound("packets", held, HELD, plan)?;
@@ -906,7 +928,10 @@ impl Working {
                     let res = layout.resolutions[tc.res as usize + usize::from(r)];
                     let laid = &layout.bands[res.bands as usize..][..usize::from(res.band_count)];
                     for (lb, s) in laid.iter().zip(subbands(levels, r)) {
-                        debug_assert_eq!(lb.orient, s.orient);
+                        debug_assert_eq!(
+                            lb.orient, s.orient,
+                            "resolution {r}'s bands are not laid out in the order of its subbands"
+                        );
                         let (level, orient) = (s.level, s.orient);
                         // The band's corner of the region its level split:
                         // the low-pass samples first on each axis.
@@ -961,7 +986,7 @@ impl Working {
             }
             coded
                 .samples
-                .push(comp_rects(&layout).iter().map(|r| r.area()).sum());
+                .push(comp_rects(&layout).iter().map(Rect::area).sum());
             let tile_blocks = layout.blocks.len();
             let tile_precinct_bands = layout.precinct_bands.len();
             let tile_slots = usize::from(layers) * layout.precincts.len();
@@ -996,7 +1021,10 @@ impl Working {
     /// error, sets the hull's minimum slope. The cap is scaled by the band's
     /// visual weight so it compares against the weighted slopes. If `code`
     /// is false, only quantisation and bit-plane counting run.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an encode's inputs and running state, grouped by no other call"
+    )]
     fn code_tile(
         &mut self,
         plan: &Plan,
@@ -1149,10 +1177,10 @@ impl Working {
                 let (data_out, passes) = (&mut self.coded.data, &mut self.passes);
                 if wide {
                     self.coder
-                        .code(self.level, &job!(&self.wide[..]), data_out, passes);
+                        .code(self.level, &job!(&*self.wide), data_out, passes);
                 } else {
                     self.coder
-                        .code(self.level, &job!(&self.quantised[..]), data_out, passes);
+                        .code(self.level, &job!(&*self.quantised), data_out, passes);
                 }
                 self.lens.clear();
                 self.lens.extend(self.passes.iter().map(|p| p.len));
@@ -1658,13 +1686,16 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Resizes `image` to `width` by `height`, as an encode asked to resize it
-/// does: colour averaged in linear light, normal maps' vectors
-/// renormalised, data averaged as it is. Shrinking averages the pixels each
-/// new pixel covers; growing interpolates linearly. Colour is averaged
-/// without weighting by alpha, so the colour under transparent pixels
-/// bleeds into the visible pixels beside them. Gives packed rows of the
-/// image's channels.
+/// Resizes `image` to `width` by `height`, as an encode asked to resize it does.
+///
+/// Colour is averaged in linear light, normal maps' vectors are
+/// renormalised, and data is averaged as it is. Shrinking averages the
+/// pixels each new pixel covers; growing interpolates linearly. Colour is
+/// averaged without weighting by alpha, so the colour under transparent
+/// pixels bleeds into the visible pixels beside them. Gives packed rows of
+/// the image's channels.
+///
+/// # Examples
 ///
 /// ```
 /// let pixels = [0u8, 0, 0, 255, 255, 255];
@@ -1842,9 +1873,8 @@ fn visual_weight(
         };
     }
     match params.weighting {
-        Weighting::Off => 1.0,
         Weighting::Chroma if chroma => CHROMA_WEIGHTS[usize::from(level.clamp(1, 5)) - 1],
-        Weighting::Chroma => 1.0,
+        Weighting::Off | Weighting::Chroma => 1.0,
         Weighting::Distance(ppd) => {
             let table = if mct {
                 &weights::COLOUR[c]

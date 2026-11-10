@@ -379,10 +379,8 @@ mod tests {
         let mut trees = TagTrees::default();
         let tree = trees.add(2, 2);
         let mut bits = Bits::new(&[]);
-        assert!(
-            trees
-                .decode(tree, &mut bits, 0, 0, 1, &mut |_, _| {})
-                .is_err()
-        );
+        trees
+            .decode(tree, &mut bits, 0, 0, 1, &mut |_, _| {})
+            .unwrap_err();
     }
 }

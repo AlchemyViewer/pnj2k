@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn damaged_files_are_refused() {
         let good = b"PG ML + 8 2 2\n\x01\x02\x03\x04".to_vec();
-        assert!(decode(&good).is_ok());
+        decode(&good).unwrap();
         for n in 0..good.len() {
             assert!(decode(&good[..n]).is_err(), "{n} bytes");
         }

@@ -316,6 +316,10 @@ fn second_life_codestreams_are_unchanged() {
 }
 
 /// Each case's name, codestream length and digest, from pnj2k 18385e6.
+#[expect(
+    clippy::unreadable_literal,
+    reason = "a digest is compared whole, never read by its digits"
+)]
 const DIGESTS: &[(&str, usize, u64)] = &[
     ("1x1 c1 colour lossy", 122, 0x4c28bb335f20b83d),
     ("1x1 c1 colour lossless", 112, 0x1e9cd074b46fb5a3),

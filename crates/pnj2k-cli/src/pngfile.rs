@@ -52,10 +52,9 @@ pub(crate) fn encode(raster: &Raster<'_>) -> Result<Vec<u8>, png::EncodingError>
     Ok(out)
 }
 
-/// Decodes a PNG of 8-bit samples, or fewer: palettes are looked up,
-/// transparency chunks become alpha and grey of fewer bits is scaled to
-/// 8. 16-bit samples are refused, the encoder taking 8-bit samples only.
-/// An animated PNG gives its first frame.
+/// Decodes a PNG: palettes are looked up, transparency chunks become
+/// alpha and grey of fewer than 8 bits is scaled to 8. 16-bit samples are
+/// kept as they are. An animated PNG gives its first frame.
 pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
     let mut decoder = png::Decoder::new(Cursor::new(data));
     decoder.set_transformations(Transformations::EXPAND);
@@ -163,6 +162,6 @@ mod tests {
         for n in 0..good.len() {
             let _ = decode(&good[..n]);
         }
-        assert!(decode(b"\x89PNG\r\n\x1a\nnot a png").is_err());
+        decode(b"\x89PNG\r\n\x1a\nnot a png").unwrap_err();
     }
 }

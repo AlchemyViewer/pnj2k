@@ -20,11 +20,28 @@ struct Node {
 }
 
 /// One tag tree (B.10.2) over a precinct band's code-blocks.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct TagTree {
     /// Each level's width and where its nodes start, leaves first.
     levels: Vec<(u32, u32)>,
     nodes: Vec<Node>,
+}
+
+impl Clone for TagTree {
+    fn clone(&self) -> Self {
+        Self {
+            levels: self.levels.clone(),
+            nodes: self.nodes.clone(),
+        }
+    }
+
+    /// Copies `source` into this tree's own buffers. The allocator copies
+    /// every tree of a tile for each trial of a layer, which the derived
+    /// form would allocate anew each time.
+    fn clone_from(&mut self, source: &Self) {
+        self.levels.clone_from(&source.levels);
+        self.nodes.clone_from(&source.nodes);
+    }
 }
 
 impl TagTree {

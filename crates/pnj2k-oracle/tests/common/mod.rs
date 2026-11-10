@@ -1,7 +1,10 @@
 //! What the corpus tests share: the sample, a thread pool, and pnj2k's
 //! decodes in the oracle's pixel form.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared by test binaries that each use a part of it"
+)]
 
 use std::fs;
 use std::path::PathBuf;
@@ -61,7 +64,7 @@ pub(crate) fn corpus() -> Vec<Sample> {
 pub(crate) fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {

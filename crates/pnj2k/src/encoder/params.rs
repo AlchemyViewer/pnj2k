@@ -24,10 +24,12 @@ pub enum Content {
     Normal,
 }
 
-/// How the squared error of each subband and component is weighted when
-/// the encoder decides which passes each layer takes. Lossy colour content
-/// only: data, normal maps and lossless encodes are unweighted; alpha is
-/// never weighted.
+/// How squared error is weighted when the encoder chooses each layer's passes.
+///
+/// The weights are by subband and component. Lossy colour content only:
+/// data, normal maps and lossless encodes are unweighted; alpha is never
+/// weighted, nor are three colours or more that the colour transform does
+/// not join, which are neither luminance nor chroma.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub enum Weighting {
@@ -58,9 +60,11 @@ impl Weighting {
     pub const NEAR: Self = Self::Distance(17.453_293);
 }
 
-/// The tile grid (T.800 B.3): tiles `width` by `height` on the reference
-/// grid, the first at `(x0, y0)`. The grid's origin must lie at or above
-/// and left of the image's, and its first tile must reach into the image.
+/// The tile grid (T.800 B.3).
+///
+/// Tiles are `width` by `height` on the reference grid, the first at
+/// `(x0, y0)`. The grid's origin must lie at or above and left of the
+/// image's, and its first tile must reach into the image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tiles {
     pub(crate) width: u32,
@@ -71,6 +75,7 @@ pub struct Tiles {
 
 impl Tiles {
     /// Tiles `width` by `height`, from the reference grid's origin.
+    #[must_use]
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             width,
@@ -147,12 +152,14 @@ impl BlockStyle {
 
     /// The flags as the COD marker segment's code-block style byte has
     /// them.
+    #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 
     /// The flags of a code-block style byte, or `None` where it sets a bit
     /// Part 1 reserves.
+    #[must_use]
     pub const fn from_bits(bits: u8) -> Option<Self> {
         if bits & !0x3F == 0 {
             Some(Self(bits))
@@ -162,6 +169,7 @@ impl BlockStyle {
     }
 
     /// Whether every flag of `other` is set.
+    #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -206,6 +214,7 @@ impl Markers {
     pub const PPT: Self = Self(0x40);
 
     /// Whether every marker of `other` is asked for.
+    #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -287,10 +296,11 @@ pub enum Layers {
     },
 }
 
-/// A progression order change (T.800 A.6.6): packets of layers up to
-/// `layer_end`, of the resolutions and components in their ranges, in
-/// `progression`'s order. Changes follow one another; together they must
-/// give every packet once.
+/// A progression order change (T.800 A.6.6).
+///
+/// It gives the packets of layers up to `layer_end`, of the resolutions and
+/// components in their ranges, in `progression`'s order. Changes follow one
+/// another; together they must give every packet once.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProgressionChange {
     pub(crate) resolutions: Range<u8>,
@@ -303,6 +313,7 @@ impl ProgressionChange {
     /// The packets of the layers below `layer_end`, the resolutions in
     /// `resolutions` and the components in `components`, in `progression`'s
     /// order.
+    #[must_use]
     pub fn new(
         progression: Progression,
         resolutions: Range<u8>,
@@ -351,6 +362,7 @@ impl Default for Quantisation {
 impl Quantisation {
     /// The default: expounded, a step of 1/256 of the component's range at
     /// unit gain, at least one guard bit.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -403,6 +415,7 @@ pub struct ComponentParams {
 
 impl ComponentParams {
     /// Nothing set: the image's parameters.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -453,6 +466,7 @@ impl ComponentParams {
 }
 
 /// A region of interest prioritised by the maxshift method (T.800 H.2).
+///
 /// Coefficients needed to reconstruct the region are shifted so that their
 /// magnitude bits lie above the background's. This places them earlier in
 /// each code-block's coding passes; layer allocation still decides which
@@ -466,6 +480,7 @@ pub struct Roi {
 
 impl Roi {
     /// No region yet: add rectangles or a mask.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -512,7 +527,7 @@ impl Roi {
 ///     .comment("uploaded by pnj2k");
 /// # let _ = (params, texture);
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct EncodeParams {
     pub(crate) tiles: Option<Tiles>,
@@ -565,6 +580,7 @@ impl EncodeParams {
     /// The wavelet is irreversible 9/7. The colour transform is enabled when
     /// the first three components support it. Quantisation is scalar expounded
     /// at [`Quantisation::new`]'s step. Weighting and the quality cap are off.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             tiles: None,
@@ -609,6 +625,7 @@ impl EncodeParams {
     /// [`Weighting::NEAR`] and the default quality cap. Fully opaque alpha
     /// channels are dropped. Builder methods can override the preset, but
     /// changes may break Second Life and OpenSim viewer expectations.
+    #[must_use]
     pub fn second_life() -> Self {
         Self {
             layers: Layers::SecondLife { rate: 1.0 / 8.0 },
@@ -1123,7 +1140,7 @@ pub(crate) const DEFAULT_QUALITY_CAP: f64 = 0.5;
 /// An image to encode: rows of interleaved 8-bit samples, `stride` bytes
 /// from one row to the next, at the reference grid's origin unless
 /// [`offset`](Self::offset) places it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageRef<'a> {
     pub(crate) samples: &'a [u8],
     pub(crate) width: u32,
@@ -1137,6 +1154,7 @@ pub struct ImageRef<'a> {
 impl<'a> ImageRef<'a> {
     /// An image of `channels` interleaved 8-bit channels, 1 to 16: grey,
     /// grey and alpha, RGB, RGBA, or more.
+    #[must_use]
     pub fn new(samples: &'a [u8], width: u32, height: u32, stride: usize, channels: u8) -> Self {
         Self {
             samples,

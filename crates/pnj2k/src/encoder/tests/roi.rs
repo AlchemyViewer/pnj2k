@@ -97,8 +97,8 @@ fn a_region_by_mask_on_some_components_off_the_origin() {
     let a: Vec<u8> = texture(w, h, 1, 22);
     let b: Vec<u8> = texture(w, h, 1, 23);
     let comps = [
-        ComponentRef::new(&a[..], w, h, w as usize),
-        ComponentRef::new(&b[..], w, h, w as usize),
+        ComponentRef::new(&*a, w, h, w as usize),
+        ComponentRef::new(&*b, w, h, w as usize),
     ];
     let image = Components::new(w, h, &comps).offset(x0, y0);
     let disc: Vec<bool> = (0..w * h)
@@ -169,7 +169,7 @@ fn a_packet_adds_at_most_164_passes_to_a_block() {
         .enumerate()
         .map(|(i, v)| i32::from(v) << 22 | (i as i32 * 40_503) & 0x3F_FFFF)
         .collect();
-    let comps = [ComponentRef::new(&samples[..], w, h, w as usize).precision(30, false)];
+    let comps = [ComponentRef::new(&*samples, w, h, w as usize).precision(30, false)];
     let image = Components::new(w, h, &comps);
     let params = |layers: &[Layer]| {
         EncodeParams::new()

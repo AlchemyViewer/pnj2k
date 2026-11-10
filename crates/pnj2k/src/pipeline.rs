@@ -305,7 +305,7 @@ impl Ctx<'_> {
         }
         let mut needs = Needs::default();
         for c in taken(&input, cb) {
-            self.gather.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+            self.gather.try_reserve(1)?;
             self.gather.push(*c);
             needs.add(c);
         }
@@ -522,7 +522,10 @@ fn undrop(m: u64, dropped: u32, roi: u32) -> u64 {
 /// `samples`, rows `stride` apart: the coefficients `t1` decoded,
 /// dequantised by `factor` and shifted back down by `roi`, or zeros where
 /// it was left undecoded.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a code-block's destination and dequantisation, read once from the tile"
+)]
 fn store_block<T: Lane>(
     samples: &mut [T],
     stride: usize,
@@ -912,16 +915,12 @@ impl<T: Lane> Chain<T> {
         let top = usize::from(s.top);
         self.level_count = top;
         if self.levels.len() < top {
-            self.levels
-                .try_reserve_exact(top - self.levels.len())
-                .map_err(|_| Error::OutOfMemory)?;
+            self.levels.try_reserve_exact(top - self.levels.len())?;
             self.levels.resize_with(top, Level::default);
         }
         let strips = 1 + 3 * top;
         if self.strips.len() < strips {
-            self.strips
-                .try_reserve_exact(strips - self.strips.len())
-                .map_err(|_| Error::OutOfMemory)?;
+            self.strips.try_reserve_exact(strips - self.strips.len())?;
             self.strips.resize_with(strips, Strip::default);
         }
         let rect = res[top].rect;
@@ -1012,7 +1011,7 @@ impl<T: Lane> Chain<T> {
         ops: &'static Ops<T>,
         first: u32,
     ) -> Result<(), Error> {
-        for (k, strip) in self.strips[..1 + 3 * self.level_count]
+        for (k, strip) in self.strips[..=(3 * self.level_count)]
             .iter_mut()
             .enumerate()
         {
@@ -1104,7 +1103,10 @@ fn ensure<T: Lane>(
 /// The ring's slot `x` mutably and slots `a` and `b` shared, `x` distinct
 /// from both.
 fn three<T>(ring: &mut [T], stride: usize, x: usize, a: usize, b: usize) -> (&mut [T], &[T], &[T]) {
-    debug_assert!(x != a && x != b);
+    debug_assert!(
+        x != a && x != b,
+        "ring slot {x} lifted from itself: its neighbours are {a} and {b}"
+    );
     let (before, rest) = ring.split_at_mut(x * stride);
     let (xs, after) = rest.split_at_mut(stride);
     let (before, after) = (&*before, &*after);
@@ -1157,6 +1159,10 @@ fn load<T: Lane>(
         } else {
             let s = pull(below, strips_low, j - 1, v, ops, ctx)?;
             lv.lo[lo.clone()].copy_from_slice(&below[j - 1].line(s)[lw]);
+            #[expect(
+                clippy::float_cmp,
+                reason = "a level with nothing to scale by is given exactly 1.0"
+            )]
             if lv.below_factor != 1.0 {
                 (ops.scale)(ctx.level, &mut lv.lo[lo], lv.below_factor);
             }

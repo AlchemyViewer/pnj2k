@@ -205,7 +205,7 @@ fn curve(t: &[u8]) -> Result<Curve, Error> {
                 _ => {
                     let (pairs, _) = entries.as_chunks::<2>();
                     let mut table = Vec::new();
-                    table.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
+                    table.try_reserve_exact(n)?;
                     table.extend(
                         pairs[..n]
                             .iter()

@@ -187,7 +187,8 @@ headers, empty packets and passes retained from earlier layers already
 exceed the target, the layer adds no passes and its size exceeds the
 target. Parameters outside Part 1's limits, or that break a declared
 profile, are refused with `Error::InvalidParameter`, its message naming
-the parameter and the limit.
+the parameter and the limit: by `build` where the parameter alone is out
+of range, and by the encode where the image decides.
 
 ### Second Life's upload profile
 

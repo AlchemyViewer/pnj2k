@@ -22,9 +22,9 @@ unstable-measure = []
 parallel = ["dep:rayon"]
 
 [dependencies]
-fearless_simd = { version = "1.2.0", default-features = false, features = ["std"] }
+fearless_simd.workspace = true
 thiserror.workspace = true
-rayon = { version = "1.12.0", optional = true }
+rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

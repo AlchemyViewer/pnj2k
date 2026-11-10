@@ -28,7 +28,7 @@
 //! no fraction bits and reconstruct exactly at the last plane.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, Simd, dispatch, mask32x16, u32x16};
+use fearless_simd::{Level, dispatch, mask32x16, u32x16};
 
 use super::mq::{self, MqEncoder, RawEncoder, Snapshot};
 use crate::codestream::block_style;
@@ -160,7 +160,10 @@ impl Coder {
         passes: &mut Vec<PassOut>,
     ) {
         let (w, h) = (job.width, job.height);
-        debug_assert!(w <= MAX_BLOCK_SIDE && h <= MAX_BLOCK_SIDE && w * h <= MAX_BLOCK_AREA);
+        debug_assert!(
+            w <= MAX_BLOCK_SIDE && h <= MAX_BLOCK_SIDE && w * h <= MAX_BLOCK_AREA,
+            "a code-block of {w}x{h}, larger than Part 1 has"
+        );
         if job.planes == 0 || job.passes == 0 || w == 0 || h == 0 {
             return;
         }
@@ -475,7 +478,7 @@ impl<M: Magnitude> Block<'_, M> {
                     });
                 }
             }
-            Kind::Cleanup => debug_assert!(false, "a cleanup pass is never raw"),
+            Kind::Cleanup => unreachable!("a cleanup pass is never raw"),
         }
     }
 
@@ -585,7 +588,6 @@ impl<M: Magnitude> Block<'_, M> {
 
     /// Codes row `R`'s sign, `neg`, in the context its neighbours give.
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     fn sign<const R: u32>(
         &self,
         mq: &mut MqEncoder,
@@ -611,7 +613,6 @@ impl<M: Magnitude> Block<'_, M> {
 
     /// Zero coding of row `R` and, where its bit is set, its sign.
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     fn zero_code<const R: u32>(
         &mut self,
         mq: &mut MqEncoder,

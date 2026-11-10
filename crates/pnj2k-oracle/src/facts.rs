@@ -81,6 +81,7 @@ pub struct Facts {
 
 impl Facts {
     /// The longer side, in pixels.
+    #[must_use]
     pub fn longest_side(&self) -> u32 {
         self.width.max(self.height)
     }
@@ -89,6 +90,7 @@ impl Facts {
 /// Reads the headers of a raw codestream or of the first codestream in a
 /// JP2 file, or gives `None` where no main header with SIZ and COD can be
 /// read.
+#[must_use]
 pub fn read(data: &[u8]) -> Option<Facts> {
     let (codestream, jp2) = if data.starts_with(JP2_SIGNATURE) {
         (jp2_codestream(data)?, true)
@@ -104,7 +106,7 @@ pub fn read(data: &[u8]) -> Option<Facts> {
 fn jp2_codestream(data: &[u8]) -> Option<&[u8]> {
     let mut pos = 0;
     while pos + 8 <= data.len() {
-        let length = u32_at(data, pos)? as u64;
+        let length = u64::from(u32_at(data, pos)?);
         let kind = &data[pos + 4..pos + 8];
         let (header, length) = match length {
             0 => (8, (data.len() - pos) as u64),

@@ -1,5 +1,7 @@
 //! Binary PGM (P5), PPM (P6) and PAM (P7) images, as Netpbm defines them.
 
+use std::cmp::Ordering;
+
 use crate::raster::{Input, InputSamples, Raster, Samples};
 
 /// Whether `data` starts like a binary PGM, PPM or PAM file.
@@ -75,32 +77,32 @@ pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
         .get(start..)
         .and_then(|r| r.get(..len))
         .ok_or("the data ends before the pixels the header gives")?;
-    let samples = if max > 255 {
-        // As many bits as the maximum takes, each sample scaled to their
-        // range, which leaves it as it is where the maximum fills them.
-        let bits = 32 - max.leading_zeros();
-        let full = (1u32 << bits) - 1;
-        InputSamples::U16 {
-            samples: raster
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| {
-                    let v = u32::from(u16::from_be_bytes(b)).min(max);
-                    ((v * full + max / 2) / max) as u16
-                })
-                .collect(),
-            bits: bits as u8,
+    let samples = match max.cmp(&255) {
+        Ordering::Greater => {
+            // As many bits as the maximum takes, each sample scaled to their
+            // range, which leaves it as it is where the maximum fills them.
+            let bits = 32 - max.leading_zeros();
+            let full = (1u32 << bits) - 1;
+            InputSamples::U16 {
+                samples: raster
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&b| {
+                        let v = u32::from(u16::from_be_bytes(b)).min(max);
+                        ((v * full + max / 2) / max) as u16
+                    })
+                    .collect(),
+                bits: bits as u8,
+            }
         }
-    } else if max == 255 {
-        InputSamples::U8(raster.to_vec())
-    } else {
-        InputSamples::U8(
+        Ordering::Equal => InputSamples::U8(raster.to_vec()),
+        Ordering::Less => InputSamples::U8(
             raster
                 .iter()
                 .map(|&v| ((u32::from(v).min(max) * 255 + max / 2) / max) as u8)
                 .collect(),
-        )
+        ),
     };
     Ok(Input {
         width,

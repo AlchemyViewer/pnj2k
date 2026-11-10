@@ -33,9 +33,11 @@ pub const PNJ2K_UNSUPPORTED: pnj2k_status = 4;
 /// The image is larger than the limits allow.
 pub const PNJ2K_LIMIT_EXCEEDED: pnj2k_status = 5;
 
-/// The request cannot be met for this codestream: components it does not
-/// have, more levels discarded than it has, a pixel format that does not
-/// fit them. Or an image the encoder or a resize cannot take: no samples, a
+/// The request cannot be met for this codestream or image.
+///
+/// For a codestream: components it does not have, more levels discarded
+/// than it has, a pixel format that does not fit them. Or an image the
+/// encoder or a resize cannot take: no samples, a
 /// side over 32768, other than 1 to 16 channels, a source buffer or stride
 /// too short, a comment over 65531 bytes, a size to resize to out of range
 /// or of more pixels than 64 times the image's and 2048 by 2048 together.
@@ -44,11 +46,13 @@ pub const PNJ2K_LIMIT_EXCEEDED: pnj2k_status = 5;
 /// more, or steps of its layers' searches past 16 a sample and 2^24 more.
 pub const PNJ2K_INVALID_REQUEST: pnj2k_status = 6;
 
-/// The data handed to a call on a codestream is not the data the
-/// codestream was parsed from, or a longer prefix of it: it is shorter, or
-/// its first bytes, as many as were parsed, differ from them. They are
-/// compared by a 64-bit digest of them all, so data that differs is taken
-/// for the same only by a chance of about one in 2^64.
+/// The data is not the data the codestream was parsed from.
+///
+/// The data handed to a call on a codestream must be that data or a longer
+/// prefix of it: this data is shorter, or its first bytes, as many as were
+/// parsed, differ from them. They are compared by a 64-bit digest of them
+/// all, so data that differs is taken for the same only by a chance of
+/// about one in 2^64.
 pub const PNJ2K_DATA_MISMATCH: pnj2k_status = 7;
 
 /// Strict mode met something lenient mode works around.
@@ -57,10 +61,12 @@ pub const PNJ2K_STRICT: pnj2k_status = 8;
 /// The cancellation token was raised.
 pub const PNJ2K_CANCELLED: pnj2k_status = 9;
 
-/// An argument is wrong: a NULL pointer, a `struct_size` this library does
-/// not take, a reserved field that is not zero, a value outside its
-/// enumeration, unknown flags, a stride whose rows run past any buffer, a
-/// struct still holding memory the library allocated.
+/// An argument is wrong.
+///
+/// A NULL pointer, a `struct_size` this library does not take, a reserved
+/// field that is not zero, a value outside its enumeration, unknown flags,
+/// a stride whose rows run past any buffer, a struct still holding memory
+/// the library allocated.
 pub const PNJ2K_INVALID_ARGUMENT: pnj2k_status = 10;
 
 /// An output buffer is smaller than the image, or its stride shorter than
@@ -71,8 +77,10 @@ pub const PNJ2K_BUFFER_TOO_SMALL: pnj2k_status = 11;
 /// handed to the caller or for a decode's samples and working planes.
 pub const PNJ2K_OUT_OF_MEMORY: pnj2k_status = 12;
 
-/// A bug in pnj2k: a panic, caught at the boundary. The decoder or encoder
-/// it happened in has been reset and can be used again. After one inside
+/// A bug in pnj2k: a panic, caught at the boundary.
+///
+/// The decoder or encoder it happened in has been reset and can be used
+/// again. After one inside
 /// `pnj2k_codestream_extend`, the codestream keeps the headers it had
 /// before, and its decodes read its packets again.
 pub const PNJ2K_INTERNAL: pnj2k_status = 13;
@@ -238,19 +246,22 @@ pub const PNJ2K_FIXED_POINT: u32 = 2;
 /// unrounded and unclamped, rather than integers.
 pub const PNJ2K_FLOAT_PLANES: u32 = 4;
 
-/// `pnj2k_decode_params.flags`: converts a JP2 file's colours to sRGB,
-/// and its grey to sRGB's greyscale, as its first colour specification
-/// says (sYCC, or a restricted ICC profile), upsampling as
-/// `PNJ2K_UPSAMPLE` does; sRGB, greyscale and raw codestreams are left as
-/// they are. `pnj2k_decode` alone takes it: with components named, or for
-/// `pnj2k_decode_planes`, it is `PNJ2K_INVALID_REQUEST`.
+/// `pnj2k_decode_params.flags`: converts a JP2 file's colours to sRGB.
+///
+/// Colours go to sRGB, and grey to sRGB's greyscale, as the file's first
+/// colour specification says (sYCC, or a restricted ICC profile),
+/// upsampling as `PNJ2K_UPSAMPLE` does; sRGB, greyscale and raw
+/// codestreams are left as they are. `pnj2k_decode` alone takes it: with
+/// components named, or for `pnj2k_decode_planes`, it is
+/// `PNJ2K_INVALID_REQUEST`.
 pub const PNJ2K_SRGB: u32 = 8;
 
-/// `pnj2k_decode_params.flags`: upsamples components subsampled on the
-/// reference grid to the image's size, each pixel taking the sample at or
-/// before it, so that they decode to one image; the region is then in the
-/// image's pixels, and `pnj2k_decode_planes` gives every plane at the
-/// image's size.
+/// `pnj2k_decode_params.flags`: upsamples subsampled components.
+///
+/// Components subsampled on the reference grid are brought to the image's
+/// size, each pixel taking the sample at or before it, so that they decode
+/// to one image; the region is then in the image's pixels, and
+/// `pnj2k_decode_planes` gives every plane at the image's size.
 pub const PNJ2K_UPSAMPLE: u32 = 16;
 
 /// The alignment of the memory a decoder or encoder allocates for the
@@ -261,15 +272,20 @@ pub const PNJ2K_ALIGNMENT: usize = 16;
 /// The entries of `pnj2k_reach.layers`: discarding none to 32 levels.
 pub const PNJ2K_REACH_LEVELS: usize = 33;
 
-/// Allocates `size` bytes aligned to `align`, a power of two, or returns
-/// NULL. `size` is never 0. It runs on the thread of the call that
-/// allocates, and must not unwind.
+/// Allocates `size` bytes aligned to `align`, a power of two, or returns NULL.
+///
+/// `size` is never 0. It runs on the thread of the call that allocates,
+/// and must not unwind. It must not call a pnj2k function on the decoder or
+/// encoder whose call it runs in.
 pub type pnj2k_alloc_fn =
     Option<unsafe extern "C" fn(user: *mut c_void, size: usize, align: usize) -> *mut c_void>;
 
-/// Frees memory the matching allocation function returned, given the size
-/// and alignment it was asked for. `size` is never 0. It runs on whichever
-/// thread frees the image, planes or buffer, and must not unwind.
+/// Frees memory the matching allocation function returned.
+///
+/// It is given the size and alignment the allocation was asked for. `size`
+/// is never 0. It runs on whichever thread frees the image, planes or
+/// buffer, and must not unwind. It must not call a pnj2k function on the
+/// decoder, encoder or planes whose call it runs in.
 pub type pnj2k_free_fn =
     Option<unsafe extern "C" fn(user: *mut c_void, ptr: *mut c_void, size: usize, align: usize)>;
 
@@ -293,8 +309,9 @@ pub struct pnj2k_allocator {
     pub user: *mut c_void,
 }
 
-/// How to parse a codestream: its mode and the largest image it may
-/// describe. All zeros are the defaults: lenient mode, at most 65535
+/// How to parse a codestream: its mode and the largest image allowed.
+///
+/// All zeros are the defaults: lenient mode, at most 65535
 /// samples per side, an area of 65535 times 65535, 16384 components,
 /// 65535 tiles, 2^24 code-blocks per tile, decodes of up to 1 GiB, tile
 /// layouts of up to 256 MiB and walks of up to 9361 progression volumes
@@ -665,7 +682,9 @@ pub const PNJ2K_ENCODE_FILL_TRANSPARENT: u32 = 1 << 19;
 /// size.
 pub const PNJ2K_ENCODE_NO_QUALITY_CAP: u32 = 1 << 20;
 
-/// How to encode. All zeros but `struct_size` are Part 1's defaults
+/// How to encode.
+///
+/// All zeros but `struct_size` are Part 1's defaults
 /// (`PNJ2K_PRESET_PART1`): one tile, five levels of the 9/7 wavelet, the
 /// colour transform where three colour components allow it, one layer of
 /// every pass, a raw codestream. `preset` set to `PNJ2K_PRESET_SECOND_LIFE`
@@ -751,10 +770,11 @@ pub struct pnj2k_source {
     pub bits: u32,
 }
 
-/// Bytes an encode made, in memory from the encoder's allocator, freed with
-/// `pnj2k_buffer_free`, which needs no encoder. The caller zeroes it but
-/// for `struct_size` before an encode fills it, and frees it before
-/// another encode fills it again.
+/// Bytes an encode made, in memory from the encoder's allocator.
+///
+/// They are freed with `pnj2k_buffer_free`, which needs no encoder. The
+/// caller zeroes the struct but for `struct_size` before an encode fills
+/// it, and frees it before another encode fills it again.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_buffer {
@@ -948,10 +968,11 @@ pub struct pnj2k_layer {
     pub value: f64,
 }
 
-/// A progression order change (POC): the packets of the layers below
-/// `layer_end`, the resolutions from `resolution_start` up to
-/// `resolution_end` and the components from `component_start` up to
-/// `component_end`, in `progression`'s order.
+/// A progression order change (POC).
+///
+/// It gives the packets of the layers below `layer_end`, the resolutions
+/// from `resolution_start` up to `resolution_end` and the components from
+/// `component_start` up to `component_end`, in `progression`'s order.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_progression_change {
@@ -1177,8 +1198,9 @@ pub struct pnj2k_resolution {
     pub horizontal_exponent: i32,
 }
 
-/// The header of a JP2 file to write around the codestream. A zeroed
-/// struct takes the default colour specification, sRGB for three colour
+/// The header of a JP2 file to write around the codestream.
+///
+/// A zeroed struct takes the default colour specification, sRGB for three colour
 /// channels or more and greyscale for fewer, defines the channels of an
 /// image that has more of them than its colour space has colours, the
 /// colours in order and the rest of unspecified type (T.800 I.5.3.6), and

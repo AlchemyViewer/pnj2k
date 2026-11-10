@@ -13,6 +13,8 @@
 /// while the transform job runs. If the executor runs a worker first, that
 /// worker decodes what it can and returns. The transform handles the rest.
 ///
+/// # Examples
+///
 /// ```
 /// use pnj2k::Executor;
 ///
@@ -44,10 +46,14 @@ pub trait Executor: Sync {
 
     /// Runs `job(0)` to `job(count - 1)`, each once, at once or in turn,
     /// returning once every one has returned.
+    ///
+    /// A decode whose executor returns with a job not run, or not run to
+    /// its end, fails with [`Error::InvalidRequest`](crate::Error::InvalidRequest).
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync));
 }
 
 /// Starts scoped threads for each tile using [`std::thread::scope`].
+///
 /// The first job runs on the caller's thread; other jobs get their own
 /// threads. Starting threads costs allocations and tens of microseconds,
 /// so small tiles run on fewer threads, perhaps the caller's alone.
@@ -59,7 +65,7 @@ pub trait Executor: Sync {
 /// let req = pnj2k::DecodeRequest::new().executor(&threads);
 /// # let _ = req;
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScopedThreads {
     threads: usize,
 }
@@ -67,16 +73,23 @@ pub struct ScopedThreads {
 impl ScopedThreads {
     /// An executor of `threads` threads, the caller's among them; 0 counts
     /// as 1.
+    #[must_use]
     pub fn new(threads: usize) -> Self {
         Self {
             threads: threads.max(1),
         }
     }
+
+    /// How many threads a decode spreads over, the caller's among them.
+    #[must_use]
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
 }
 
 impl Executor for ScopedThreads {
     fn threads(&self) -> usize {
-        self.threads
+        Self::threads(self)
     }
 
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {

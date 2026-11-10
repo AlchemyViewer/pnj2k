@@ -49,8 +49,8 @@ fn psnr_targets_weigh_every_precision_against_its_peak() {
     let a: Vec<u8> = base.clone();
     let b: Vec<u16> = base.iter().map(|&v| u16::from(v) * 16 + 7).collect();
     let comps = [
-        ComponentRef::new(&a[..], w, h, w as usize),
-        ComponentRef::new(&b[..], w, h, w as usize).precision(12, false),
+        ComponentRef::new(&*a, w, h, w as usize),
+        ComponentRef::new(&*b, w, h, w as usize).precision(12, false),
     ];
     let image = Components::new(w, h, &comps);
     let params = EncodeParams::new()
@@ -75,7 +75,7 @@ fn psnr_targets_weigh_every_precision_against_its_peak() {
     let qa = db(0, &|i| f64::from(a[i]), 255.0);
     let qb = db(1, &|i| f64::from(b[i]), 4095.0);
     assert!((qa - qb).abs() < 3.0, "8-bit {qa} dB, 12-bit {qb} dB");
-    assert!((qa + qb) / 2.0 > 38.5, "{qa} and {qb} dB for 40");
+    assert!(f64::midpoint(qa, qb) > 38.5, "{qa} and {qb} dB for 40");
 }
 
 #[test]

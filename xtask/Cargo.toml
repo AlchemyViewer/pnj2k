@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 cbindgen.workspace = true
-cc = "1.2.41"
+cc.workspace = true
 pnj2k.workspace = true
 
 [lints]

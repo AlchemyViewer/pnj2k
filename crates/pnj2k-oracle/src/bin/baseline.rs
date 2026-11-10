@@ -357,7 +357,9 @@ fn time(
     let mut times = Vec::new();
     let mut heap = None;
     let started = Instant::now();
-    while times.len() < options.runs || (started.elapsed() < options.min && times.len() < 1000) {
+    // Once at least, whatever is asked: the median below is of some run.
+    let runs = options.runs.max(1);
+    while times.len() < runs || (started.elapsed() < options.min && times.len() < 1000) {
         let before = heap_now();
         let t = Instant::now();
         decoder.decode_quietly(black_box(data), discard)?;

@@ -2,7 +2,7 @@ use super::*;
 use crate::codestream::block_style;
 use crate::tier1::mq::encoder::MqEncoder;
 use crate::tier1::mq::{self, Context, spec};
-use crate::tier1::{Block as GenericBlock, Decoder, holds_marker};
+use crate::tier1::{Block as GenericBlock, Decoder};
 use crate::tier2::segment_end;
 use crate::tile::Contribution;
 use proptest::prelude::*;
@@ -292,7 +292,7 @@ fn bypass_block(passes: u32, segments: &[Vec<u8>], split: &[bool]) -> (Vec<Contr
                 passes: passes as u16,
                 new_segment,
                 ..Contribution::default()
-            })
+            });
         };
         if split.get(i) == Some(&true) && n >= 2 {
             piece(start, len / 2, n / 2, true);

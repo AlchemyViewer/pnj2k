@@ -59,11 +59,11 @@ pub struct HeapUse {
 impl Add for HeapUse {
     type Output = HeapUse;
 
-    fn add(self, other: HeapUse) -> HeapUse {
+    fn add(self, rhs: HeapUse) -> HeapUse {
         HeapUse {
-            calls: self.calls + other.calls,
-            bytes: self.bytes + other.bytes,
-            zeroed: self.zeroed + other.zeroed,
+            calls: self.calls + rhs.calls,
+            bytes: self.bytes + rhs.bytes,
+            zeroed: self.zeroed + rhs.zeroed,
         }
     }
 }
@@ -72,7 +72,8 @@ impl Sub for HeapUse {
     type Output = HeapUse;
 
     /// The use between an earlier reading and this one.
-    fn sub(self, earlier: HeapUse) -> HeapUse {
+    fn sub(self, rhs: HeapUse) -> HeapUse {
+        let earlier = rhs;
         HeapUse {
             calls: self.calls.saturating_sub(earlier.calls),
             bytes: self.bytes.saturating_sub(earlier.bytes),
@@ -107,6 +108,7 @@ pub struct Difference {
 impl Pixels {
     /// Compares two decodes sample by sample, or gives `None` where their
     /// shapes differ.
+    #[must_use]
     pub fn difference(&self, other: &Pixels) -> Option<Difference> {
         let same_shape = (self.width, self.height, self.channels)
             == (other.width, other.height, other.channels)
@@ -196,7 +198,7 @@ mod tests {
     fn difference_reports_the_largest_error() {
         let d = pixels(vec![0, 10]).difference(&pixels(vec![1, 7])).unwrap();
         assert_eq!(d.max, 3);
-        let mse: f64 = (1.0 + 9.0) / 2.0;
+        let mse = f64::midpoint(1.0, 9.0);
         assert!((d.psnr - 10.0 * (65025.0 / mse).log10()).abs() < 1e-9);
     }
 

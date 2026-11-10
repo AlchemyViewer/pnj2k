@@ -31,7 +31,7 @@ fn main() -> ExitCode {
                 if info.signed { ", signed" } else { "" }
             );
             println!(
-                "{} tiles of {}x{}, {} levels, {} layers, {:?}, {} wavelet{}",
+                "{} tiles of {}x{}, {} levels, {} layers, {}, {} wavelet{}",
                 info.tiles,
                 info.tile_width,
                 info.tile_height,

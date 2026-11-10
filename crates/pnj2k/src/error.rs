@@ -1,7 +1,7 @@
 //! What the crate's calls can fail with, and what a parse or decode can
 //! work around.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, TryReserveError};
 use std::fmt;
 
 /// Why a call failed: a parse, decode, encode or resize.
@@ -78,6 +78,13 @@ pub enum Error {
     /// The request's cancellation flag was raised.
     #[error("cancelled")]
     Cancelled,
+}
+
+impl From<TryReserveError> for Error {
+    /// A reservation the system refused is [`Error::OutOfMemory`].
+    fn from(_: TryReserveError) -> Self {
+        Error::OutOfMemory
+    }
 }
 
 /// Something lenient mode worked around, and strict mode refuses.

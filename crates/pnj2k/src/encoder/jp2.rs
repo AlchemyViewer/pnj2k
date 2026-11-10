@@ -20,6 +20,8 @@ use crate::{ChannelDefinition, Colour, ComponentMapping, Error, Jp2Header, Palet
 /// supplied ([`Jp2::channels`]). Optional palette and resolution metadata
 /// are written when supplied.
 ///
+/// # Examples
+///
 /// ```
 /// use pnj2k::{ChannelDefinition, Colour, EncodeParams, Encoder, ImageRef, Jp2};
 ///
@@ -51,6 +53,7 @@ impl Jp2 {
     /// A header of the default colour specification, with channel
     /// definitions where the image has channels past its colours
     /// ([`Jp2::channels`]), and nothing more.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -468,7 +471,7 @@ fn check_palette(p: &Palette, mapping: &[ComponentMapping], n: usize) -> Result<
     Ok(())
 }
 
-fn invalid(what: String) -> Error {
+fn invalid(what: impl std::fmt::Display) -> Error {
     Error::InvalidParameter(format!("JP2: {what}"))
 }
 
@@ -485,15 +488,12 @@ fn write_box(out: &mut Vec<u8>, kind: &[u8; 4], fill: impl FnOnce(&mut Vec<u8>))
 /// Appends the header of a codestream box of `len` bytes of contents: an
 /// extended length where the box passes what 32 bits count.
 pub(crate) fn codestream_box(out: &mut Vec<u8>, len: u64) {
-    match u32::try_from(len + 8) {
-        Ok(n) => {
-            out.extend_from_slice(&n.to_be_bytes());
-            out.extend_from_slice(b"jp2c");
-        }
-        Err(_) => {
-            out.extend_from_slice(&1u32.to_be_bytes());
-            out.extend_from_slice(b"jp2c");
-            out.extend_from_slice(&(len + 16).to_be_bytes());
-        }
+    if let Ok(n) = u32::try_from(len + 8) {
+        out.extend_from_slice(&n.to_be_bytes());
+        out.extend_from_slice(b"jp2c");
+    } else {
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(b"jp2c");
+        out.extend_from_slice(&(len + 16).to_be_bytes());
     }
 }

@@ -291,7 +291,10 @@ impl Ahead {
     /// code-block columns `cols` and subband rows `rows` needed, giving the
     /// index. A strip keeps its feed whatever the levels discarded, so that
     /// the rows they swap stay their size and are not allocated again.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a sub-band's geometry and dequantisation, read once from the tile"
+    )]
     pub(crate) fn add_feed<T: Lane>(
         &mut self,
         index: u32,
@@ -441,8 +444,7 @@ impl Ahead {
     ) -> Result<(), Error> {
         let workers = threads.saturating_sub(1);
         self.workers
-            .try_reserve_exact(workers.saturating_sub(self.workers.len()))
-            .map_err(|_| Error::OutOfMemory)?;
+            .try_reserve_exact(workers.saturating_sub(self.workers.len()))?;
         while self.workers.len() < workers {
             self.workers.push(Mutex::new(Worker {
                 t1: tier1::Decoder::new(level),
@@ -751,9 +753,7 @@ pub(crate) fn full_row(band: &Band) -> usize {
 /// needs.
 fn size<T: Lane>(feeds: &mut Vec<Feed<T>>, n: usize) -> Result<(), Error> {
     if feeds.len() < n {
-        feeds
-            .try_reserve_exact(n - feeds.len())
-            .map_err(|_| Error::OutOfMemory)?;
+        feeds.try_reserve_exact(n - feeds.len())?;
         feeds.resize_with(n, Feed::default);
     }
     Ok(())
@@ -859,7 +859,10 @@ impl<T: Lane> Feed<T> {
             cb.rect.height() as usize,
         );
         let mut slot = lock(&self.slots[job.row as usize % SLOTS]);
-        debug_assert_eq!(slot.row, job.row);
+        debug_assert_eq!(
+            slot.row, job.row,
+            "the slot of a claimed block was given to another row"
+        );
         if let Some(ops) = self.ops {
             store_block(
                 &mut slot.samples,

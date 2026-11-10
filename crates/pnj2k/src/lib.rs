@@ -17,21 +17,29 @@ mod tier2;
 mod tile;
 mod transform;
 
+#[doc(inline)]
 pub use codestream::{
     ChannelDefinition, Codestream, Colour, Comment, Component, ComponentMapping, Info, Jp2Header,
     Palette, Progression, Resolution, probe, probe_with_limits,
 };
+#[doc(inline)]
 pub use decoder::{DecodeRequest, Decoder};
 #[cfg(feature = "unstable-measure")]
+#[doc(inline)]
 pub use encoder::Report;
+#[doc(inline)]
 pub use encoder::{
     BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, EncodeParams,
     Encoder, ImageRef, Jp2, Layer, Layers, Markers, Profile, ProgressionChange, Quantisation,
     QuantisationStyle, Roi, TileAllocation, TileParts, Tiles, Weighting, resize,
 };
+#[doc(inline)]
 pub use error::{Error, Mode, Warning};
+#[doc(inline)]
 pub use executor::{Executor, ScopedThreads};
+#[doc(inline)]
 pub use limits::Limits;
+#[doc(inline)]
 pub use output::{
     Decoded, DecodedShape, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach, Samples,
 };

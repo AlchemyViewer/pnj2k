@@ -83,6 +83,8 @@ pub struct Info {
 /// [`Codestream::parse`](crate::Codestream::parse) checks them, so a probe
 /// refuses whatever a parse refuses in them.
 ///
+/// # Examples
+///
 /// ```
 /// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
 /// let grey = vec![128u8; 8 * 8];

@@ -65,7 +65,11 @@ use crate::output::Reach;
 use crate::tier2::Packets;
 use crate::tile::TileParams;
 use crate::{Error, Limits, Mode, Warning, limits};
-use markers::*;
+use markers::{
+    COC, COD, COM, EOC, PLT, POC, PPM, PPT, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM, defined_by,
+    is_lengthless, is_main_header_segment, is_part1, is_tile_part_segment, part2_capability,
+    valid_in_main_header, valid_in_tile_part_header,
+};
 use params::Resolver;
 use reader::{u16_at, u32_at};
 
@@ -138,6 +142,8 @@ impl Comment {
 /// [`Error::DataMismatch`] otherwise. One parse serves any number of
 /// decodes, on any thread.
 ///
+/// # Examples
+///
 /// ```
 /// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
 /// let grey = vec![128u8; 8 * 8];
@@ -206,6 +212,7 @@ impl Codestream {
     }
 
     /// A summary of the main header.
+    #[must_use]
     pub fn info(&self) -> Info {
         let s = &self.siz;
         let cod = self.cod;
@@ -235,31 +242,37 @@ impl Codestream {
     }
 
     /// The components, as the SIZ marker segment describes them.
+    #[must_use]
     pub fn components(&self) -> &[Component] {
         &self.siz.components
     }
 
     /// What the parse worked around.
+    #[must_use]
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
 
     /// The comment marker segments, main header first.
+    #[must_use]
     pub fn comments(&self) -> &[Comment] {
         &self.comments
     }
 
     /// The JP2 header, where the data is a JP2 file.
+    #[must_use]
     pub fn jp2_header(&self) -> Option<&Jp2Header> {
         self.jp2.as_ref()
     }
 
     /// The mode the codestream was parsed in, which its decodes keep.
+    #[must_use]
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
     /// The limits the codestream was parsed with, which its decodes keep.
+    #[must_use]
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
@@ -268,6 +281,7 @@ impl Codestream {
     /// precedence of T.800 A.6.1: the most a decode can discard. A tile
     /// whose tile-part headers set none of its own, or that the data does
     /// not reach, counts with the main header's.
+    #[must_use]
     pub fn min_levels(&self) -> u8 {
         let mut levels = u8::MAX;
         let mut main = false;
@@ -289,6 +303,8 @@ impl Codestream {
     /// tile-parts or packed-header placement changed, in which case the tile
     /// is read again from its start. Decodes and [`reach`](Self::reach) with
     /// exactly `data` reuse the cached packets.
+    ///
+    /// # Examples
     ///
     /// ```
     /// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
@@ -340,6 +356,8 @@ impl Codestream {
     /// with an exception for PPM or PPT headers. A prefix ending before an
     /// SOP can retain a packet whose packed header a longer prefix cuts.
     ///
+    /// # Examples
+    ///
     /// ```
     /// let grey = vec![128u8; 64 * 64];
     /// let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
@@ -366,6 +384,8 @@ impl Codestream {
     /// out from the headers without decoding: the size of buffer
     /// [`Decoder::decode_into`](crate::Decoder::decode_into) needs.
     ///
+    /// # Examples
+    ///
     /// ```
     /// // An 8x8 mid-grey texture, encoded as Second Life uploads it.
     /// let grey = vec![128u8; 8 * 8];
@@ -389,6 +409,10 @@ impl Codestream {
     /// discarded than a codestream can have. A decode can still fail where
     /// a tile-component has fewer levels than `req` discards; a `reduce` no
     /// larger than [`min_levels`](Self::min_levels) never fails this way.
+    /// For a request that asks for [sRGB](crate::DecodeRequest::srgb), also
+    /// the errors it lists, [`Error::Unsupported`] among them; and
+    /// [`Error::OutOfMemory`] where the system refuses memory for a JP2
+    /// file's channel order or the tables of its ICC profile.
     pub fn decoded_shape(
         &self,
         req: &crate::DecodeRequest<'_>,
@@ -875,7 +899,10 @@ impl<'a> Parser<'a> {
                 }
                 break;
             }
-            debug_assert_eq!(code, SOT);
+            debug_assert_eq!(
+                code, SOT,
+                "the walk between tile-parts stopped at byte {pos} on a marker that is neither SOT nor EOC"
+            );
             any_sot = true;
             pos = self.tile_part(pos, &siz, &mut tiles, &mut tile_parts)?;
         }
@@ -914,7 +941,7 @@ impl<'a> Parser<'a> {
                     break;
                 };
                 let chunk = cursor.take(n as usize);
-                short |= chunk.iter().map(|r| r.len()).sum::<usize>() < n as usize;
+                short |= chunk.iter().map(ExactSizeIterator::len).sum::<usize>() < n as usize;
                 if let Some(i) = made {
                     tile_parts[i as usize].ppm = chunk;
                 }

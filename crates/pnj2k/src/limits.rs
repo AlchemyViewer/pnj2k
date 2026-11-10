@@ -24,9 +24,9 @@ pub(crate) fn held<T>(v: &Vec<T>) -> u64 {
 /// above [`max_width`](Self::max_width), [`max_height`](Self::max_height)
 /// or [`max_area`](Self::max_area) while reading SIZ.
 ///
-/// To accept larger images, raise those limits and, if needed,
-/// [`max_tiles`](Self::max_tiles). Use reduced resolution or regions to
-/// limit sample memory through [`DecodeRequest::reduce`](crate::DecodeRequest::reduce)
+/// To accept larger images, raise those limits. Use reduced resolution or
+/// regions to limit sample memory through
+/// [`DecodeRequest::reduce`](crate::DecodeRequest::reduce)
 /// or [`DecodeRequest::region`](crate::DecodeRequest::region).
 ///
 /// Such a decode holds samples for its output and the transform's few
@@ -36,8 +36,10 @@ pub(crate) fn held<T>(v: &Vec<T>) -> u64 {
 /// and [`max_layout_bytes`](Self::max_layout_bytes). Components too deep
 /// for line-based synthesis require whole-tile decoding.
 ///
+/// # Examples
+///
 /// ```
-/// let limits = pnj2k::Limits::default()
+/// let limits = pnj2k::Limits::new()
 ///     .max_width(4096)
 ///     .max_height(4096)
 ///     .max_components(5);
@@ -58,6 +60,10 @@ pub struct Limits {
     /// The most components (Csiz).
     pub max_components: u16,
     /// The most tiles in the image's tile grid.
+    ///
+    /// The default, 65,535, is the most Part 1 can number (Isot, T.800
+    /// Table A.5), and a grid of more is invalid whatever this is: the
+    /// limit can be lowered, and raising it admits nothing.
     pub max_tiles: u32,
     /// The most code-blocks, and the most precincts, in one tile, checked as
     /// a decode lays the tile out.
@@ -98,8 +104,11 @@ impl Default for Limits {
             max_height: 65535,
             max_area: 65535 * 65535,
             max_components: 16384,
+            // The most tiles Isot numbers (T.800 Table A.5).
             max_tiles: 65535,
             max_code_blocks: 1 << 24,
+            // 1 GiB: one 16384 x 16384 component, the largest of T.803's
+            // highest compliance class, as a plane of 32-bit samples.
             max_decoded_bytes: 1 << 30,
             max_layout_bytes: 1 << 28,
             max_progression_volumes: 9361,
@@ -108,6 +117,12 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// The default limits, as [`Limits::default`] gives them.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Sets [`max_width`](Self::max_width).
     #[must_use]
     pub fn max_width(mut self, value: u32) -> Self {
@@ -188,7 +203,7 @@ pub(crate) fn clear_for<T>(v: &mut Vec<T>, n: usize) -> Result<(), Error> {
     v.clear();
     if v.capacity() < n {
         *v = Vec::new();
-        v.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
+        v.try_reserve_exact(n)?;
     }
     Ok(())
 }
@@ -203,8 +218,7 @@ pub(crate) fn grow_exact<T: Clone>(v: &mut Vec<T>, len: usize, value: T) -> Resu
         if v.capacity() < len {
             *v = Vec::new();
         }
-        v.try_reserve_exact(len - v.len())
-            .map_err(|_| Error::OutOfMemory)?;
+        v.try_reserve_exact(len - v.len())?;
         v.resize(len, value);
     }
     Ok(())

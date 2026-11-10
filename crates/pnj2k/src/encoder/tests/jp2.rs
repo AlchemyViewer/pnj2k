@@ -2,9 +2,7 @@
 //! decoder's JP2 reader.
 
 use super::*;
-use crate::{
-    ChannelDefinition, Colour, ComponentMapping, Error, Jp2, Jp2Header, Palette, Resolution,
-};
+use crate::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution};
 
 /// Parses `bytes` strictly, which fails on any box missing, misplaced or
 /// at odds with the codestream, and gives its JP2 header.
@@ -94,7 +92,7 @@ fn the_colour_specification_follows_the_channels() {
             (w, 20, u16::from(channels))
         );
         assert_eq!((h.bits_per_component, h.compression), (7, 7));
-        assert!(h.component_bits.is_empty());
+        assert_eq!(h.component_bits, [] as [u8; 0]);
         let (out, ..) = decode_all(&bytes, 0);
         assert_eq!(out, px, "{channels} channels");
     }
@@ -109,9 +107,9 @@ fn every_header_box_reads_back_as_written() {
     let b: Vec<i32> = (0..w * h).map(|i| (i * 11 % 256) as i32 - 128).collect();
     let c: Vec<u16> = (0..w * h).map(|i| (i * 53 % 4096) as u16).collect();
     let comps = [
-        ComponentRef::new(&a[..], w, h, w as usize).precision(12, false),
-        ComponentRef::new(&b[..], w, h, w as usize).precision(8, true),
-        ComponentRef::new(&c[..], w, h, w as usize).precision(12, false),
+        ComponentRef::new(&*a, w, h, w as usize).precision(12, false),
+        ComponentRef::new(&*b, w, h, w as usize).precision(8, true),
+        ComponentRef::new(&*c, w, h, w as usize).precision(12, false),
     ];
     let image = Components::new(w, h, &comps).offset(3, 5);
     let capture = Resolution::new((3, 2, 4), (11, 2, -2));
@@ -179,7 +177,7 @@ fn a_palette_image_decodes_through_its_palette() {
     // and a 1-bit column.
     let (w, h) = (16u32, 12u32);
     let idx: Vec<u8> = (0..w * h).map(|i| (i * 5 % 8) as u8).collect();
-    let comps = [ComponentRef::new(&idx[..], w, h, w as usize).precision(3, false)];
+    let comps = [ComponentRef::new(&*idx, w, h, w as usize).precision(3, false)];
     let columns = [(8u8, false), (12, true), (1, false)];
     let values: Vec<i64> = (0..8)
         .flat_map(|e| [e * 30, e * 500 - 2048, e % 2])
@@ -534,8 +532,8 @@ fn differing_depths_write_bpc_255_and_a_bits_per_component_box() {
     let grey: Vec<u16> = (0..w * h).map(|i| (i * 37 % 4096) as u16).collect();
     let aux: Vec<i32> = (0..w * h).map(|i| (i * 11 % 256) as i32 - 128).collect();
     let comps = [
-        ComponentRef::new(&grey[..], w, h, w as usize).precision(12, false),
-        ComponentRef::new(&aux[..], w, h, w as usize).precision(8, true),
+        ComponentRef::new(&*grey, w, h, w as usize).precision(12, false),
+        ComponentRef::new(&*aux, w, h, w as usize).precision(8, true),
     ];
     let unspecified = ChannelDefinition::new(
         1,

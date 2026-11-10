@@ -195,9 +195,13 @@ fn the_53_decomposes_annex_js_worked_example() {
     let want = J4_53.plane();
     macro_rules! check {
         ($t:ty) => {
-            let mut plane: Vec<$t> = J3.iter().flatten().map(|&v| v as $t).collect();
+            let mut plane: Vec<$t> = J3
+                .iter()
+                .flatten()
+                .map(|&v| <$t>::try_from(v).unwrap())
+                .collect();
             Forward::default().run(Level::new(), &mut plane, rect(0, 0, 13, 17), 2);
-            let got: Vec<i32> = plane.iter().map(|&v| v as i32).collect();
+            let got: Vec<i32> = plane.iter().map(|&v| i32::try_from(v).unwrap()).collect();
             assert_eq!(got, want);
         };
     }
@@ -216,7 +220,11 @@ fn the_97_decomposes_annex_js_worked_example() {
     let f = scales(r, 2);
     macro_rules! check {
         ($t:ty) => {
-            let mut plane: Vec<$t> = J3.iter().flatten().map(|&v| v as $t).collect();
+            let mut plane: Vec<$t> = J3
+                .iter()
+                .flatten()
+                .map(|&v| <$t>::from(i16::try_from(v).unwrap()))
+                .collect();
             Forward::default().run(Level::new(), &mut plane, r, 2);
             let got: Vec<i32> = plane
                 .iter()

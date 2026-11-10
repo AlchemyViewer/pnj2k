@@ -384,7 +384,10 @@ struct Reader<'a, 'w> {
 ///
 /// With `resume`, the layouts of every tile read with `s` are held to the
 /// limits together.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a decode's inputs and running state, grouped by no other call"
+)]
 pub(crate) fn read(
     cs: &Codestream,
     data: &[u8],
@@ -552,35 +555,32 @@ pub(crate) fn read(
         res.ppt.clear();
         res.ppt
             .extend(ct.ppt.iter().map(|(_, range)| range.clone()));
-        match r.reread {
-            Some(at) => {
-                // The changes made from the packet to read again on.
-                res.undo.extend_from_slice(&r.s.log);
-                res.contributions = r.contributions_before;
-                res.warnings = r.warnings_before;
-                res.at = at;
-                res.done = false;
-                res.lost = false;
-            }
-            None => {
-                res.contributions = tile.contributions.len();
-                res.warnings = r.w.len();
-                res.done = walked.is_continue() || r.ended;
-                res.lost = r.lost;
-                res.passed = r.passed;
-                res.counted = r.counted;
-                // On at a later tile-part: PPM's headers are its own, but
-                // PPT's run through the tile, and carry on where they were.
-                res.at = At {
-                    part: if r.lost { r.wait } else { r.part + 1 },
-                    packed_pos: if r.headers == Headers::PerTile {
-                        r.packed_pos
-                    } else {
-                        0
-                    },
-                    ..At::default()
-                };
-            }
+        if let Some(at) = r.reread {
+            // The changes made from the packet to read again on.
+            res.undo.extend_from_slice(&r.s.log);
+            res.contributions = r.contributions_before;
+            res.warnings = r.warnings_before;
+            res.at = at;
+            res.done = false;
+            res.lost = false;
+        } else {
+            res.contributions = tile.contributions.len();
+            res.warnings = r.w.len();
+            res.done = walked.is_continue() || r.ended;
+            res.lost = r.lost;
+            res.passed = r.passed;
+            res.counted = r.counted;
+            // On at a later tile-part: PPM's headers are its own, but
+            // PPT's run through the tile, and carry on where they were.
+            res.at = At {
+                part: if r.lost { r.wait } else { r.part + 1 },
+                packed_pos: if r.headers == Headers::PerTile {
+                    r.packed_pos
+                } else {
+                    0
+                },
+                ..At::default()
+            };
         }
     }
     match r.error {
@@ -638,7 +638,7 @@ impl Reader<'_, '_> {
             let t = self.cs.tiles[self.tile as usize].as_deref();
             let ranges = t
                 .map(|t| &self.cs.tile_parts[t.parts[self.part] as usize].ppm)
-                .map_or(&[][..], |v| &v[..]);
+                .map_or(&[][..], |v| &**v);
             self.s.packed.clear();
             self.s.packed_from.clear();
             gather(self.data, ranges, self.s);
@@ -798,7 +798,7 @@ impl Reader<'_, '_> {
         #[cfg(test)]
         {
             self.s.packets += 1;
-        }
+        };
         self.forget();
         let mut before = tile.precincts[pkt.index as usize];
         before.visited -= 1;
@@ -1021,15 +1021,14 @@ impl Reader<'_, '_> {
             // Where the packet ends: its bodies, after its header where the
             // header lies with them; or its header where it lies apart.
             if self.s.ends.is_some() {
-                let end = match self.headers {
-                    Headers::Inline => self.pos,
-                    _ => {
-                        let header = packed_end(&self.s.packed_from, self.packed_pos);
-                        if self.pos > bodies {
-                            header.max(self.pos)
-                        } else {
-                            header
-                        }
+                let end = if self.headers == Headers::Inline {
+                    self.pos
+                } else {
+                    let header = packed_end(&self.s.packed_from, self.packed_pos);
+                    if self.pos > bodies {
+                        header.max(self.pos)
+                    } else {
+                        header
                     }
                 };
                 if let Some(ends) = &mut self.s.ends {
@@ -1142,7 +1141,7 @@ impl Reader<'_, '_> {
                         let take = left
                             .min(segment_end(style, done).saturating_sub(done))
                             .max(1);
-                        let n = lblock + (31 - take.leading_zeros());
+                        let n = lblock + take.ilog2();
                         if n > 32 {
                             return Err(Bad::Invalid);
                         }
@@ -1402,7 +1401,7 @@ mod tests {
         s: &mut Scratch,
         resume: Option<&mut Resume>,
     ) -> Result<(), Error> {
-        use crate::{Codestream, Mode};
+        use crate::Mode;
         let cs = Codestream::parse(data, Mode::Lenient).unwrap();
         read_parsed(&cs, data, tile, w, s, resume)
     }
@@ -2045,14 +2044,14 @@ mod tests {
         let walked = fresh(&build(9360));
         assert_eq!((walked.0.len(), walked.1), (1, vec![]));
         let default = Limits::default().max_progression_volumes;
-        assert!(read_with(&build(9360), Mode::Strict, default).is_ok());
+        read_with(&build(9360), Mode::Strict, default).unwrap();
         let raised = read_with(&build(3), Mode::Lenient, 4).unwrap();
         assert_eq!((raised.0.len(), raised.1), (1, vec![]));
         let lowered = read_with(&build(3), Mode::Lenient, 3).unwrap();
         assert_eq!(lowered, (vec![], vec![past.clone()]));
         let strict = read_with(&build(3), Mode::Strict, 3);
         assert_eq!(strict, Err(Error::Strict(past)));
-        assert!(read_with(&build(3), Mode::Strict, 4).is_ok());
+        read_with(&build(3), Mode::Strict, 4).unwrap();
     }
 
     /// PPT's headers run through the tile: where they run out before its
@@ -2147,7 +2146,7 @@ mod tests {
         let mut b = image(12, 8, &[0, 0, 0, 2, 0, 0, 0, 0, 0, 1], &[0x40, 8 << 3]);
         let mut h = HeaderBits::default();
         h.bits(1, 1);
-        h.bits(0b111, 3).bits(0b000111, 6).bits(0b1100, 4);
+        h.bits(0b111, 3).bits(0b00_0111, 6).bits(0b1100, 4);
         h.bits(0, 1).bits(0b0100, 4);
         h.bits(1, 1).bits(0b01, 2).bits(0b10, 2);
         h.bits(0b10, 2).bits(0b00100, 5);
@@ -2209,17 +2208,17 @@ mod tests {
         body.extend_from_slice(&[0x11; 6]);
         // Non-empty, the block included, nine passes.
         h.bits(1, 1).bits(1, 1).bits(0b1111_00011, 9);
-        h.bits(0, 1).bits(0b011111, 6);
+        h.bits(0, 1).bits(0b01_1111, 6);
         body.extend(h.finish());
         body.extend_from_slice(&[0x22; 31]);
         // Two passes.
         h.bits(1, 1).bits(1, 1).bits(0b10, 2);
-        h.bits(0b110, 3).bits(0b101100, 6);
+        h.bits(0b110, 3).bits(0b10_1100, 6);
         body.extend(h.finish());
         body.extend_from_slice(&[0x33; 44]);
         // Five passes.
         h.bits(1, 1).bits(1, 1).bits(0b1110, 4);
-        h.bits(0b10, 2).bits(0b10000110, 8);
+        h.bits(0b10, 2).bits(0b1000_0110, 8);
         body.extend(h.finish());
         body.extend_from_slice(&[0x44; 134]);
         tile_part(&mut b, 0, 1, &[], &body, 0);
@@ -2380,7 +2379,10 @@ mod tests {
             .map(|c| (c.passes, c.new_segment))
             .collect();
         assert_eq!(shape, [(4, true), (6, false), (2, true), (1, true)]);
-        let ranges: Vec<_> = tile.block_contributions(&cb).map(|c| c.range()).collect();
+        let ranges: Vec<_> = tile
+            .block_contributions(&cb)
+            .map(super::super::tile::Contribution::range)
+            .collect();
         assert_eq!(ranges, [0..3, 3..9, 9..10, 10..12]);
         assert_eq!(cb.passes, 13);
     }

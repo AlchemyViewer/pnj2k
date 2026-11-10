@@ -3,9 +3,7 @@
 use std::fmt::{Display, Write};
 use std::path::{Path, PathBuf};
 
-use pnj2k::{
-    Codestream, Colour, Comment, Component, Info, Jp2Header, Mode, Progression, Reach, Resolution,
-};
+use pnj2k::{Codestream, Colour, Comment, Component, Info, Jp2Header, Mode, Reach, Resolution};
 
 use crate::failure::Failure;
 use crate::json::Value;
@@ -110,18 +108,6 @@ fn facts(data: &[u8], mode: Mode, want_ends: bool) -> Result<Facts, String> {
         warnings: cs.warnings().iter().map(ToString::to_string).collect(),
         layer_ends: want_ends.then(|| layer_ends(data)),
     })
-}
-
-/// The progression order's name.
-fn progression(p: Progression) -> &'static str {
-    match p {
-        Progression::Lrcp => "LRCP",
-        Progression::Rlcp => "RLCP",
-        Progression::Rpcl => "RPCL",
-        Progression::Pcrl => "PCRL",
-        Progression::Cprl => "CPRL",
-        _ => "unknown",
-    }
 }
 
 /// What the capabilities field (Rsiz) says.
@@ -285,7 +271,7 @@ fn text(path: &Path, f: &Facts) -> String {
         ),
     );
     line(o, 2, "layers", i.layers);
-    line(o, 2, "progression", progression(i.progression));
+    line(o, 2, "progression", i.progression);
     let style = f
         .scan
         .cod
@@ -632,7 +618,7 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
         ("levels", i.levels.into()),
         ("min_levels", f.min_levels.into()),
         ("layers", i.layers.into()),
-        ("progression", progression(i.progression).into()),
+        ("progression", i.progression.to_string().into()),
         (
             "code_block",
             Value::Object(vec![

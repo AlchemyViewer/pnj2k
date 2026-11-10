@@ -18,7 +18,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
 pnj2k.workspace = true
-rayon = { version = "1.12.0", optional = true }
+rayon = { workspace = true, optional = true }
 
 [features]
 # Turned on by cargo-c's builds; the API is the same without it.

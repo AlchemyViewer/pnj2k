@@ -541,7 +541,10 @@ pub(crate) fn ppm(
 mod tests {
     use super::*;
 
+    // Its bodies run to 2^32 bytes and past, which a 32-bit `usize` cannot
+    // name.
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn psot_is_the_tile_parts_length_or_the_write_is_refused() {
         let psot = |out: &[u8]| u32::from_be_bytes([out[6], out[7], out[8], out[9]]);
         let one = (0, 0, 1);
@@ -556,12 +559,12 @@ mod tests {
                 tile_header(&mut out, one, None, None, body).is_err(),
                 "{body}"
             );
-            assert!(out.is_empty());
+            assert_eq!(out, [] as [u8; 0]);
         }
         // Packet lengths count against it too.
         let lens = [1u32; 100];
         let most = (1usize << 32) - 1 - tile_header_len(Some(&lens));
-        assert!(tile_header(&mut Vec::new(), one, None, Some(&lens), most).is_ok());
+        tile_header(&mut Vec::new(), one, None, Some(&lens), most).unwrap();
         assert!(tile_header(&mut Vec::new(), one, None, Some(&lens), most + 1).is_err());
     }
 
@@ -630,7 +633,7 @@ mod tests {
             let packed = packed(&heads);
             let mut index = 3;
             let mut out = Vec::new();
-            let ppt = Some((&packed[..], &heads[..], &mut index));
+            let ppt = Some((&*packed, &*heads, &mut index));
             tile_header(&mut out, (0, 0, 1), ppt, None, 0).unwrap();
             assert_eq!(out.len(), tile_header_len(None) + ppt_len(&heads), "{at}");
             let segs = segments(&out, 0xFF61);
@@ -709,7 +712,7 @@ mod tests {
         }
         // 256 segments hold 65,280 tile-parts; one more takes a 257th.
         let parts = vec![part.clone(); 256 * 255];
-        assert!(plm(&mut Vec::new(), &parts).is_ok());
+        plm(&mut Vec::new(), &parts).unwrap();
         let parts = vec![part; 256 * 255 + 1];
         assert_eq!(
             plm(&mut Vec::new(), &parts),
@@ -785,7 +788,7 @@ mod tests {
         // One header of the most a segment holds a segment, after Nppm.
         let most = vec![s - 4; 256];
         let packed = packed(&most);
-        assert!(ppm(&mut Vec::new(), &packed, &most, &[256]).is_ok());
+        ppm(&mut Vec::new(), &packed, &most, &[256]).unwrap();
         refused(&[s - 4; 257], "257 PPM segments: at most 256");
     }
 }

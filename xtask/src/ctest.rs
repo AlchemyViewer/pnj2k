@@ -354,6 +354,8 @@ fn tiny_codestream() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     /// A function named only in a comment, or in another name, is not
@@ -365,9 +367,15 @@ mod tests {
         let header = dir.join("pnj2k.h");
         let source = dir.join("test.c");
         let names: Vec<String> = (0..32).map(|i| format!("pnj2k_f{i}")).collect();
-        let declarations: String = names.iter().map(|n| format!("void {n}(void);\n")).collect();
+        let mut declarations = String::new();
+        for n in &names {
+            writeln!(declarations, "void {n}(void);").unwrap();
+        }
         fs::write(&header, declarations).unwrap();
-        let mut calls: String = names[..30].iter().map(|n| format!("{n}();\n")).collect();
+        let mut calls = String::new();
+        for n in &names[..30] {
+            writeln!(calls, "{n}();").unwrap();
+        }
         calls.push_str("/* pnj2k_f30() */\nmy_pnj2k_f31();\n");
         fs::write(&source, calls).unwrap();
         let result = every_function_called(&header, &source);

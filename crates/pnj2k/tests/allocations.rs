@@ -429,9 +429,9 @@ fn a_reused_decoder_tracks_cloned_and_extended_codestreams() {
     extended.extend(&data).unwrap();
     let cases = [
         (&original, prefix),
-        (&extended, &data[..]),
-        (&original, &data[..]),
-        (&extended, &data[..]),
+        (&extended, &*data),
+        (&original, &*data),
+        (&extended, &*data),
     ];
     let expected: Vec<_> = cases
         .iter()
@@ -545,7 +545,7 @@ fn rejected_encodes_do_not_copy_large_parameters() {
             matches!(result, Err(Error::InvalidParameter(_))),
             "{result:?}"
         );
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
         assert!(
             held < 64 * 1024,
             "copied large parameters: peak {held} bytes, planar={planar}"
@@ -711,7 +711,7 @@ fn planar(channels: u8, bits: u8, signed: bool, colour: Colour) -> Vec<u8> {
         .collect();
     let comps: Vec<ComponentRef<'_>> = samples
         .iter()
-        .map(|s| ComponentRef::new(&s[..], w, h, w as usize).precision(bits, signed))
+        .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(bits, signed))
         .collect();
     let params = EncodeParams::new()
         .colour_transform(Some(false))

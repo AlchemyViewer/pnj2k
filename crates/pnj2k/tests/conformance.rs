@@ -349,11 +349,11 @@ fn read_pgx(path: &Path) -> Pgx {
             true
         }
         s if s.starts_with('-') => {
-            rest[0] = s[1..].to_owned();
+            rest[0].remove(0);
             true
         }
         s if s.starts_with('+') => {
-            rest[0] = s[1..].to_owned();
+            rest[0].remove(0);
             false
         }
         _ => false,

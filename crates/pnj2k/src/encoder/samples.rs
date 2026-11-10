@@ -258,7 +258,7 @@ impl Planes {
         if plan.mct {
             match plan.comps[0].kind {
                 Kind::F32 => {
-                    let [a, b, c, ..] = &mut self.f[..] else {
+                    let [a, b, c, ..] = &mut *self.f else {
                         unreachable!("the colour transform joins three components")
                     };
                     for ((y, u), v) in a.iter_mut().zip(b.iter_mut()).zip(c.iter_mut()) {
@@ -273,7 +273,7 @@ impl Planes {
                     }
                 }
                 Kind::I16 => {
-                    let [a, b, c, ..] = &mut self.i[..] else {
+                    let [a, b, c, ..] = &mut *self.i else {
                         unreachable!("the colour transform joins three components")
                     };
                     for ((y, u), v) in a.iter_mut().zip(b.iter_mut()).zip(c.iter_mut()) {
@@ -286,7 +286,7 @@ impl Planes {
                     }
                 }
                 Kind::I32 => {
-                    let [a, b, c, ..] = &mut self.w[..] else {
+                    let [a, b, c, ..] = &mut *self.w else {
                         unreachable!("the colour transform joins three components")
                     };
                     for ((y, u), v) in a.iter_mut().zip(b.iter_mut()).zip(c.iter_mut()) {
@@ -299,7 +299,7 @@ impl Planes {
                     }
                 }
                 Kind::F64 => {
-                    let [a, b, c, ..] = &mut self.d[..] else {
+                    let [a, b, c, ..] = &mut *self.d else {
                         unreachable!("the colour transform joins three components")
                     };
                     for ((y, u), v) in a.iter_mut().zip(b.iter_mut()).zip(c.iter_mut()) {
@@ -310,7 +310,7 @@ impl Planes {
                     }
                 }
                 Kind::I64 => {
-                    let [a, b, c, ..] = &mut self.l[..] else {
+                    let [a, b, c, ..] = &mut *self.l else {
                         unreachable!("the colour transform joins three components")
                     };
                     for ((y, u), v) in a.iter_mut().zip(b.iter_mut()).zip(c.iter_mut()) {

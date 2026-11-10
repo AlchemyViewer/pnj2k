@@ -211,6 +211,3 @@ fn tile_ll_over_128(p: &Parsed<'_>) -> bool {
         })
     })
 }
-
-#[cfg(test)]
-mod tests;
