@@ -60,6 +60,11 @@ pub trait Executor: Sync {
 /// A persistent pool, such as rayon with the `parallel` feature, avoids
 /// this startup cost.
 ///
+/// A job whose thread the system refuses to start runs on the caller's
+/// thread instead, so a decode short of threads is slower, never failed.
+///
+/// # Examples
+///
 /// ```
 /// let threads = pnj2k::ScopedThreads::new(4);
 /// let req = pnj2k::DecodeRequest::new().executor(&threads);
@@ -95,7 +100,13 @@ impl Executor for ScopedThreads {
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
         std::thread::scope(|s| {
             for i in 1..count {
-                s.spawn(move || job(i));
+                let spawned = std::thread::Builder::new().spawn_scoped(s, move || job(i));
+                if spawned.is_err() {
+                    // The system has no thread to give. A worker run before
+                    // the transform decodes what it can and returns, as
+                    // the trait allows.
+                    job(i);
+                }
             }
             if count > 0 {
                 job(0);

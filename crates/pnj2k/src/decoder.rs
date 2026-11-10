@@ -1067,10 +1067,10 @@ impl Decoder {
             };
             let wide = comp.precision > narrowest;
             let size = if wide { 8 } else { 4 };
-            bytes = bytes.saturating_add(rect.area() * size);
+            bytes = bytes.saturating_add(rect.area().saturating_mul(size));
             // An upsampled plane is made beside the component's.
             if let Some(p) = pixels {
-                bytes = bytes.saturating_add(p.area() * size);
+                bytes = bytes.saturating_add(p.area().saturating_mul(size));
             }
             planes.push((rect, comp, wide));
         }
@@ -1604,10 +1604,11 @@ impl Decoder {
             let top = usize::from(tile.comps[c].levels - reduce);
             let area = tile.comp_resolutions(c)[top].rect.area();
             let size = if wide(c) || (widened && c < 3) { 8 } else { 4 };
-            works = works.saturating_add(area * size);
-            beside = beside.max(area * size * 3 / 2);
+            let held = area.saturating_mul(size);
+            works = works.saturating_add(held);
+            beside = beside.max(held.saturating_add(held / 2));
             if pixels || widened {
-                beside = beside.max(area * 4);
+                beside = beside.max(area.saturating_mul(4));
             }
         }
         works.saturating_add(beside)
@@ -3143,6 +3144,10 @@ pub(crate) struct ReachAcc {
     layers: [u16; output::REACH_LEVELS],
     count: usize,
     complete: bool,
+    /// Whether a tile has been counted. Until one is, `layers` holds no
+    /// count: its `u16::MAX` is also what a codestream of 65 535 layers,
+    /// all of them whole, comes to.
+    counted: bool,
 }
 
 impl ReachAcc {
@@ -3151,12 +3156,14 @@ impl ReachAcc {
             layers: [u16::MAX; output::REACH_LEVELS],
             count: (usize::from(levels) + 1).min(output::REACH_LEVELS),
             complete: true,
+            counted: false,
         }
     }
 
     pub(crate) fn missing(&mut self) {
         self.layers.fill(0);
         self.complete = false;
+        self.counted = true;
     }
 
     pub(crate) fn add(&mut self, tile: &Tile, layers: u16) {
@@ -3190,15 +3197,15 @@ impl ReachAcc {
         }
         let whole = tile.precincts.iter().all(|p| p.complete >= layers);
         self.complete &= whole;
+        self.counted = true;
     }
 
     pub(crate) fn finish(self) -> Reach {
         let mut layers = self.layers;
-        for l in &mut layers {
-            if *l == u16::MAX {
-                *l = 0;
-            }
-        }
+        // Only the first `count` discards have a count, and those only once
+        // a tile has been counted.
+        let counted = if self.counted { self.count } else { 0 };
+        layers[counted..].fill(0);
         Reach {
             layers,
             count: self.count as u8,

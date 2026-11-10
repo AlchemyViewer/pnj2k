@@ -20,7 +20,7 @@ pub const PNJ2K_OK: pnj2k_status = 0;
 /// The data is neither a JPEG 2000 codestream nor a JP2 file.
 pub const PNJ2K_NOT_JPEG2000: pnj2k_status = 1;
 
-/// The data ends inside the main header, so there is nothing to decode.
+/// The data ends before the main header does, so there is nothing to decode.
 pub const PNJ2K_TRUNCATED: pnj2k_status = 2;
 
 /// A header holds a value the standard does not allow.
@@ -180,8 +180,9 @@ pub enum pnj2k_warning_kind {
     /// The marker segment `code` at `offset` runs past the end of its
     /// header or of the data.
     PNJ2K_WARNING_SEGMENT_OVERRUN = 6,
-    /// The main header marker segment `code` at `offset` has a length that
-    /// does not end on a marker.
+    /// The marker segment `code` at `offset` has a wrong length: one that
+    /// does not end on a marker, that counts bytes past the segment's last
+    /// field, or that is below the least the segment can have.
     PNJ2K_WARNING_BAD_SEGMENT_LENGTH = 7,
     /// The marker `code` at `offset` is not allowed there, and is ignored.
     PNJ2K_WARNING_MISPLACED_MARKER = 8,

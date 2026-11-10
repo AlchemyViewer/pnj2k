@@ -15,7 +15,7 @@ pub enum Error {
     /// decode. A JP2 file that ends before its codestream box, or between
     /// boxes with none of them a codestream box, is truncated too: a prefix
     /// of a longer file can end there.
-    #[error("the data ends inside the main header")]
+    #[error("the data ends before the main header does")]
     Truncated,
     /// A header holds a value the standard does not allow, or a JP2 file's
     /// boxes do not fit together.
@@ -41,7 +41,9 @@ pub enum Error {
     /// stored coding parameters when tile-part headers would create more
     /// tile-component entries than there are input bytes, with at least
     /// 65536 entries allowed. Conforming input needs no more, because every
-    /// present tile-component has a packet of at least one byte.
+    /// present tile-component has a packet of at least one byte. A JP2
+    /// file's ICC profile is likewise limited to curve tables of 65,536
+    /// entries.
     #[error("{what} is {value}, over the limit of {limit}")]
     LimitExceeded {
         /// Which limit.
@@ -161,6 +163,9 @@ pub enum Warning {
     ///   whole, more (T.800 A.7.4). Each tile-part takes what they hold of
     ///   its headers, and bytes left over are ignored. The offset is that
     ///   of the last PPM segment, by Zppm.
+    /// - It is below the least its segment can have: a COM of less than 5,
+    ///   a TLM of less than 6, a PLT or a PPT of less than 4 (Tables A.43,
+    ///   A.33, A.37 and A.39). What the segment does hold is read.
     BadSegmentLength {
         /// The marker code.
         code: u16,
@@ -371,7 +376,7 @@ impl fmt::Display for Warning {
             ),
             Warning::BadSegmentLength { code, offset } => write!(
                 f,
-                "the marker segment 0x{code:04X} at byte {offset} has a length that does not end on a marker"
+                "the marker segment 0x{code:04X} at byte {offset} has a wrong length"
             ),
             Warning::InvalidSegment { code, offset } => write!(
                 f,
@@ -387,7 +392,10 @@ impl fmt::Display for Warning {
             ),
             Warning::NoTileParts => f.write_str("the codestream holds no tile-part"),
             Warning::TilePartOrder { offset } => {
-                write!(f, "the tile-part at byte {offset} is out of order")
+                write!(
+                    f,
+                    "the tile-part at byte {offset} is out of order or miscounts its tile's tile-parts"
+                )
             }
             Warning::BadTileIndex { offset } => {
                 write!(
@@ -439,7 +447,7 @@ impl fmt::Display for Warning {
             ),
             Warning::InvalidBox { kind, offset } => write!(
                 f,
-                "the JP2 box '{}' at byte {offset} disagrees with the codestream",
+                "the JP2 box '{}' at byte {offset} is invalid or disagrees with the codestream",
                 box_name(kind)
             ),
         }

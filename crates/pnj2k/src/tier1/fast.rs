@@ -290,7 +290,11 @@ impl<'a> Mq<'a> {
                 if next & 0x80 != 0 && bits >= 0 {
                     break;
                 }
-                c += u64::from(next) << (41 - bits);
+                // The stuff bit carries into the bits above it. Where the
+                // register is at or past the interval those are all ones,
+                // and the carry runs out of the register, as it does out
+                // of the generic decoder's (`mq.rs`): the sum wraps.
+                c = c.wrapping_add(u64::from(next) << (41 - bits));
                 bits += 7;
             } else {
                 c += u64::from(next) << (40 - bits);

@@ -161,7 +161,9 @@ impl<T: Copy + Default> BandBuf<'_, T> {
         if u >= self.width || v >= self.height {
             return T::default();
         }
-        self.data[(v * self.width + u) as usize]
+        // In `usize`: a band of a tile decoded whole may hold more samples
+        // than a `u32` counts where the limits are raised.
+        self.data[v as usize * self.width as usize + u as usize]
     }
 }
 

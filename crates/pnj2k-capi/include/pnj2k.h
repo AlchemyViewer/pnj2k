@@ -536,8 +536,9 @@ typedef enum pnj2k_warning_kind {
    */
   PNJ2K_WARNING_SEGMENT_OVERRUN = 6,
   /**
-   * The main header marker segment `code` at `offset` has a length that
-   * does not end on a marker.
+   * The marker segment `code` at `offset` has a wrong length: one that
+   * does not end on a marker, that counts bytes past the segment's last
+   * field, or that is below the least the segment can have.
    */
   PNJ2K_WARNING_BAD_SEGMENT_LENGTH = 7,
   /**
@@ -2137,7 +2138,7 @@ typedef struct pnj2k_components {
 #define PNJ2K_NOT_JPEG2000 1
 
 /**
- * The data ends inside the main header, so there is nothing to decode.
+ * The data ends before the main header does, so there is nothing to decode.
  */
 #define PNJ2K_TRUNCATED 2
 

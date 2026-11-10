@@ -1090,12 +1090,14 @@ fn a_second_cod_or_qcd_in_a_header_is_reported() {
 /// given twice in one header is reported, and once in each of two is not.
 #[test]
 fn an_index_given_twice_in_a_header_is_reported() {
-    for code in [markers::TLM, PPM] {
+    // The first PPM holds the one tile-part's Nppm, so the second holds its
+    // index alone; a TLM is no shorter than its index, Stlm and one length.
+    let again: [(u16, &[u8]); 2] = [(markers::TLM, &[3, 0, 0, 0]), (PPM, &[3])];
+    for (code, second) in again {
         let mut b = main_header(1);
         seg(&mut b, code, &[3, 0, 0, 0, 0]);
         let at = b.len();
-        // The first PPM holds the one tile-part's Nppm.
-        seg(&mut b, code, &[3]);
+        seg(&mut b, code, second);
         let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
         assert_eq!(
             lenient(&b).warnings(),
@@ -2458,5 +2460,105 @@ fn a_sec_marker_segment_is_unknown_and_names_part_8() {
             Codestream::parse(&b, Mode::Strict).unwrap_err(),
             Error::Strict(want)
         );
+    }
+}
+
+/// A COM, TLM, PLT or PPT marker segment shorter than any Annex A allows
+/// (Tables A.43, A.33, A.37 and A.39) is warned of, and fails a strict
+/// parse. A comment that has its registration still reads, empty.
+#[test]
+fn segments_below_their_least_length_are_warned_of() {
+    let cases: [(u16, &[u8], bool); 5] = [
+        (markers::COM, &[], true),
+        (markers::COM, &[0, 1], true),
+        (markers::TLM, &[], true),
+        (markers::PLT, &[], false),
+        (markers::PPT, &[0], false),
+    ];
+    for (code, body, in_main) in cases {
+        let extra = [(code, body)];
+        let main = [BOTH[0], BOTH[1], extra[0]];
+        let b = if in_main {
+            codestream(1, &main, &[])
+        } else {
+            codestream(1, &BOTH, &extra)
+        };
+        let cs = lenient(&b);
+        assert!(
+            matches!(cs.warnings(), [Warning::BadSegmentLength { code: c, .. }] if *c == code),
+            "{code:#06X} of {} bytes: {:?}",
+            body.len(),
+            cs.warnings()
+        );
+        assert!(matches!(
+            Codestream::parse(&b, Mode::Strict),
+            Err(Error::Strict(Warning::BadSegmentLength { .. }))
+        ));
+        let empty = code == markers::COM && body.len() == 2;
+        assert_eq!(cs.comments().len(), usize::from(empty));
+    }
+    // The least each may be is taken without a word.
+    let least = [(markers::COM, &[0, 1, b'a'][..])];
+    let main = [BOTH[0], BOTH[1], least[0]];
+    assert_eq!(strict(&codestream(1, &main, &[])).comments().len(), 1);
+    let least = [(markers::PLT, &[0, 1][..])];
+    strict(&codestream(1, &BOTH, &least));
+}
+
+/// A codestream box that is whole keeps its end in data that goes on past
+/// it: parsed from a file that ends with the box, the codestream is later
+/// given the file with a free box after it, whose bytes are not the
+/// packets the tile-part lacks.
+#[test]
+fn a_whole_codestream_box_keeps_its_end_in_longer_data() {
+    let mut cs = tiny_codestream();
+    cs.truncate(cs.len() - 4);
+    let alone = jp2_file(&[
+        file_type(),
+        header(&[jp2_box(b"ihdr", &IHDR), jp2_box(b"colr", &GREY)]),
+        jp2_box(b"jp2c", &cs),
+    ]);
+    let mut followed = alone.clone();
+    followed.extend_from_slice(&jp2_box(b"free", &[0, 0, 0xFF, 0xD9]));
+    let parsed = lenient(&alone);
+    assert!(!parsed.reach(&alone).unwrap().is_complete());
+    assert_eq!(
+        parsed.reach(&followed).unwrap(),
+        lenient(&followed).reach(&followed).unwrap()
+    );
+    assert!(!parsed.reach(&followed).unwrap().is_complete());
+}
+
+/// A main header cut short by the end of the data is truncated: a longer
+/// prefix may hold the rest. Cut short by the end of a codestream box that
+/// is whole, it is invalid, for no longer prefix brings it more.
+#[test]
+fn a_main_header_a_whole_box_cuts_short_is_invalid() {
+    let cs = tiny_codestream();
+    for keep in [2, 50] {
+        let cut = jp2_file(&[
+            file_type(),
+            header(&[jp2_box(b"ihdr", &IHDR), jp2_box(b"colr", &GREY)]),
+            jp2_box(b"jp2c", &cs[..keep]),
+        ]);
+        let mut whole = cut.clone();
+        whole.extend_from_slice(&jp2_box(b"free", &[0; 4]));
+        for f in [&cut, &whole] {
+            let invalid = |e: Error| {
+                matches!(
+                    e,
+                    Error::Invalid {
+                        what: "codestream box that ends inside the main header",
+                        ..
+                    }
+                )
+            };
+            assert!(invalid(lenient_err(f)), "{keep}: {:?}", lenient_err(f));
+            assert!(invalid(crate::probe(f).unwrap_err()), "{keep}");
+        }
+        // The same bytes with the box's length still to come.
+        let open = &cut[..cut.len() - 1];
+        assert_eq!(lenient_err(open), Error::Truncated, "{keep}");
+        assert_eq!(crate::probe(open), Err(Error::Truncated), "{keep}");
     }
 }

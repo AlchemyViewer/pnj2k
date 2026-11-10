@@ -215,6 +215,18 @@ fn a_codeword_ending_ff_80_decodes_as_the_generic_decoder_does() {
     check_block(47, 28, 2, 1, 2, &bytes).unwrap();
 }
 
+/// Two bytes after 0xFF with the stuff bit set, the second read where the
+/// first has left the code register at or past the interval: its carry
+/// runs through bits that are all ones and out of the register, as the
+/// generic decoder's does, and the block decodes as the generic one does.
+#[test]
+fn a_carry_out_of_the_register_decodes_as_the_generic_decoder_does() {
+    let bytes = [0x3E, 0x89, 0xFF, 0x80, 0x00, 0x05, 0xFF, 0x80];
+    for passes in 7..=10 {
+        check_block(7, 5, 4, 0, passes, &bytes).unwrap();
+    }
+}
+
 /// Bytes after 0xFF with the stuff bit set, which carries into the 0xFF:
 /// the carry joins the code register when BYTEIN reads the byte, once the
 /// bits before it have been shifted in, so the decisions before then are

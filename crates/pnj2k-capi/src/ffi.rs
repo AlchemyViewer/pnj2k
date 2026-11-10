@@ -710,7 +710,10 @@ pub(crate) fn status_text(status: u32) -> &'static CStr {
             PNJ2K_NOT_JPEG2000,
             c"not a JPEG 2000 codestream or JP2 file",
         ),
-        (PNJ2K_TRUNCATED, c"the data ends inside the main header"),
+        (
+            PNJ2K_TRUNCATED,
+            c"the data ends before the main header does",
+        ),
         (PNJ2K_INVALID_DATA, c"a header holds an invalid value"),
         (PNJ2K_UNSUPPORTED, c"unsupported codestream"),
         (PNJ2K_LIMIT_EXCEEDED, c"the image exceeds the limits"),

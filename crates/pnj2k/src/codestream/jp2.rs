@@ -436,9 +436,10 @@ fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<(), Error> {
     }
 }
 
-/// Where the first contiguous codestream box's contents lie, without
-/// allocating: for a probe.
-pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
+/// Where the first contiguous codestream box's contents lie, and whether
+/// the box is whole (it ends where its own length says, within the data),
+/// without allocating: for a probe.
+pub(crate) fn find_codestream_box(data: &[u8]) -> Result<(Range<usize>, bool), Error> {
     let mut pos = SIGNATURE.len();
     let mut whole = false;
     let mut file_type = false;
@@ -448,7 +449,8 @@ pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
             file_type = true;
         }
         if b.kind == JP2C {
-            return Ok(b.contents);
+            let whole = !b.cut && !b.to_end;
+            return Ok((b.contents, whole));
         }
         if b.cut {
             break;
@@ -459,14 +461,31 @@ pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
     Err(no_codestream(whole))
 }
 
+/// Where the first contiguous codestream box's contents lie.
+#[cfg(test)]
+pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
+    find_codestream_box(data).map(|(contents, _)| contents)
+}
+
 /// Where the image header, component mapping and channel definition boxes
 /// a header was read from start, for [`check_against`] once the
-/// codestream's SIZ is read.
+/// codestream's SIZ is read; and whether the codestream box is whole.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Places {
     ihdr: Option<usize>,
     cmap: Option<usize>,
     cdef: Option<usize>,
+    /// Whether the codestream box ends where its own length says, within
+    /// the data: a longer prefix of the file then brings the codestream
+    /// nothing more, and what follows the box is not its data.
+    codestream_whole: bool,
+}
+
+impl Places {
+    /// Whether the codestream box is whole.
+    pub(crate) fn codestream_whole(&self) -> bool {
+        self.codestream_whole
+    }
 }
 
 /// Reads a JP2 file's header box and finds its codestream, recording in
@@ -497,10 +516,11 @@ pub(crate) fn read(
             if !file_type {
                 w.push(Warning::MissingBox { kind: FTYP })?;
             }
-            let (header, places) = match header {
+            let (header, mut places) = match header {
                 Some(h) => h,
                 None => header_after(data, &b, w)?,
             };
+            places.codestream_whole = !b.cut && !b.to_end;
             return Ok((b.contents, header, places));
         }
         if b.kind == JP2H && !b.cut {

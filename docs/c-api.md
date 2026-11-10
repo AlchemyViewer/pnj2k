@@ -606,7 +606,7 @@ resize:
 |---|---|
 | `PNJ2K_OK` | success |
 | `PNJ2K_NOT_JPEG2000` | neither a codestream nor a JP2 file |
-| `PNJ2K_TRUNCATED` | the data ends inside the main header |
+| `PNJ2K_TRUNCATED` | the data ends before the main header does |
 | `PNJ2K_INVALID_DATA` | a header holds a value the standard does not allow |
 | `PNJ2K_UNSUPPORTED` | outside Part 1, or outside what pnj2k decodes |
 | `PNJ2K_LIMIT_EXCEEDED` | the image is larger than the limits allow |

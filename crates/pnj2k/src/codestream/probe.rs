@@ -109,14 +109,20 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
 ///
 /// As [`probe`], [`Error::LimitExceeded`] for an image over `limits`.
 pub fn probe_with_limits(data: &[u8], limits: Limits) -> Result<Info, Error> {
-    let (start, end, jp2) = if data.starts_with(jp2::SIGNATURE) {
-        let range = jp2::find_codestream(data)?;
-        (range.start, range.end, true)
+    let (start, end, jp2, whole) = if data.starts_with(jp2::SIGNATURE) {
+        let (range, whole) = jp2::find_codestream_box(data)?;
+        (range.start, range.end, true, whole)
     } else {
         start_of_codestream(data)?;
-        (0, data.len(), false)
+        (0, data.len(), false, false)
     };
-    let data = &data[..end];
+    main_header_info(&data[..end], start, jp2, &limits)
+        .map_err(|e| super::unextendable(e, whole, start))
+}
+
+/// What the main header of the codestream at `start`, which `data` ends
+/// with, says of it.
+fn main_header_info(data: &[u8], start: usize, jp2: bool, limits: &Limits) -> Result<Info, Error> {
     match u16_at(data, start) {
         Some(SOC) => {}
         None => return Err(Error::Truncated),
@@ -135,7 +141,7 @@ pub fn probe_with_limits(data: &[u8], limits: Limits) -> Result<Info, Error> {
     }
     let mut header = MainHeader::new(data, data.len(), pos);
     let (body, _) = header.segment()?;
-    let siz = check_siz(body, pos, &limits)?;
+    let siz = check_siz(body, pos, limits)?;
     let (mut components, mut precision, mut signed, mut subsampled) = (0, 0, false, false);
     for c in siz.components() {
         components += 1;

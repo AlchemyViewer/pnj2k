@@ -732,10 +732,27 @@ impl<'a> MainHeader<'a> {
     }
 }
 
+/// The error a main header fails with: where it is cut short inside a
+/// codestream box that is whole, starting at `start`, the file is invalid
+/// rather than truncated, since no longer prefix of it brings the header
+/// more.
+pub(crate) fn unextendable(e: Error, whole: bool, start: usize) -> Error {
+    match e {
+        Error::Truncated if whole => Error::Invalid {
+            what: "codestream box that ends inside the main header",
+            offset: start,
+        },
+        e => e,
+    }
+}
+
 struct Parser<'a> {
     data: &'a [u8],
     start: usize,
     end: usize,
+    /// Whether the codestream lies in a JP2 codestream box that is whole:
+    /// it then ends at `end` whatever a longer prefix of the file holds.
+    whole: bool,
     limits: Limits,
     w: Warnings,
     /// A JP2 file's header, and where the boxes checked against SIZ start.
@@ -765,17 +782,18 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new(data: &'a [u8], mode: Mode, limits: Limits) -> Result<Self, Error> {
         let mut w = Warnings::new(mode);
-        let (range, jp2) = if data.starts_with(jp2::SIGNATURE) {
+        let (range, jp2, whole) = if data.starts_with(jp2::SIGNATURE) {
             let (range, header, places) = jp2::read(data, &mut w)?;
-            (range, Some((header, places)))
+            (range, Some((header, places)), places.codestream_whole())
         } else {
             probe::start_of_codestream(data)?;
-            (0..data.len(), None)
+            (0..data.len(), None, false)
         };
         Ok(Self {
             data,
             start: range.start,
             end: range.end,
+            whole,
             limits,
             w,
             jp2,
@@ -795,7 +813,12 @@ impl<'a> Parser<'a> {
         u16_at(self.data, pos).filter(|_| pos + 2 <= self.end)
     }
 
-    fn run(mut self) -> Result<Codestream, Error> {
+    fn run(self) -> Result<Codestream, Error> {
+        let (whole, start) = (self.whole, self.start);
+        self.walk().map_err(|e| unextendable(e, whole, start))
+    }
+
+    fn walk(mut self) -> Result<Codestream, Error> {
         let data = self.data;
         let end = self.end;
         match self.code(self.start) {
@@ -1022,6 +1045,7 @@ impl<'a> Parser<'a> {
         n: usize,
         main: &mut CodingParams,
     ) -> Result<(), Error> {
+        self.check_shortest(code, body, pos)?;
         match code {
             COD | COC | QCD | QCC | RGN | POC => self.coding_segment(code, body, pos, n, main)?,
             PPM => {
@@ -1039,6 +1063,29 @@ impl<'a> Parser<'a> {
             }
             COM => self.comment(body),
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Warns of a COM, TLM, PLT or PPT marker segment at `pos` shorter than
+    /// any Annex A allows: the fields it must have and one entry after
+    /// them. What it does hold is still read. The other segments' parsers
+    /// refuse a short one themselves.
+    fn check_shortest(&mut self, code: u16, body: &[u8], pos: usize) -> Result<(), Error> {
+        // The least length field less its own two bytes.
+        let shortest = match code {
+            // Lcom is at least 5: Rcom and a byte of comment (Table A.43).
+            COM => 3,
+            // Ltlm is at least 6: Ztlm, Stlm and a 16-bit Ptlm (Table A.33).
+            TLM => 4,
+            // Lplt and Lppt are at least 4: the index and a byte (Tables
+            // A.37 and A.39).
+            PLT | PPT => 2,
+            _ => 0,
+        };
+        if body.len() < shortest {
+            self.w
+                .push(Warning::BadSegmentLength { code, offset: pos })?;
         }
         Ok(())
     }
@@ -1330,15 +1377,16 @@ impl<'a> Parser<'a> {
         match (claimed, found) {
             (Some(e), None) if e > end => {
                 self.w.push(Warning::LengthPastEnd { offset: sot })?;
-                // A codestream box that ends before the data does is whole:
-                // no longer prefix brings the tile-part more, and what
-                // follows the box is not its data.
-                let claimed = if end < data.len() { end } else { e };
+                // In a codestream box that is whole, no longer prefix brings
+                // the tile-part more, and what follows the box is not its
+                // data.
+                let claimed = if self.whole { end } else { e };
                 Ok((end, claimed, end))
             }
             (None, Some(f)) if self.code(f) == Some(EOC) => Ok((f, f, f)),
-            // A length of 0 runs to EOC, which a longer prefix may bring.
-            (None, None) if end == data.len() => Ok((end, usize::MAX, end)),
+            // A length of 0 runs to EOC, which a longer prefix may bring
+            // unless the codestream's box is whole.
+            (None, None) if !self.whole => Ok((end, usize::MAX, end)),
             (None, None) => Ok((end, end, end)),
             (_, found) => {
                 self.w.push(Warning::LengthMismatch { offset: sot })?;
@@ -1357,6 +1405,7 @@ impl<'a> Parser<'a> {
         tile: &mut Tile,
         first: bool,
     ) -> Result<(), Error> {
+        self.check_shortest(code, body, pos)?;
         match code {
             COD | COC | QCD | QCC | RGN if !first => {
                 self.w
