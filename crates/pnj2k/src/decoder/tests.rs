@@ -2383,8 +2383,8 @@ fn a_mantissa_scales_the_reconstruction() {
 }
 
 /// Only an unsigned component is level shifted (T.800 G.1.2): the same
-/// coefficient decodes as itself in a signed component, and 2^(Ssiz - 1)
-/// higher in an unsigned one.
+/// coefficient decodes as itself in a signed component, and half the
+/// component's range higher in an unsigned one.
 #[test]
 fn only_unsigned_components_are_level_shifted() {
     for (precision, coefficient, shifted) in [
@@ -2466,16 +2466,7 @@ type Pass = Vec<(usize, u32)>;
 /// after every pass. A segment of no decision has no byte (D.4.1).
 fn code_passes(passes: &[Pass], style: u8) -> Vec<(u32, Vec<u8>)> {
     let (bypass, reset, every) = (style & 1 != 0, style & 2 != 0, style & 4 != 0);
-    let initial = || -> [Context; 19] {
-        std::array::from_fn(|label| {
-            Context::new(match label {
-                0 => 4,
-                17 => 3,
-                18 => 46,
-                _ => 0,
-            })
-        })
-    };
+    let initial = crate::tier1::mq::spec::initial;
     let mut contexts = initial();
     let (mut mq, mut raw) = (MqEncoder::new(), BitWriter::new());
     let (mut count, mut decisions) = (0, 0);

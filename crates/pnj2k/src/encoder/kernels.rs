@@ -253,7 +253,8 @@ mod tests {
     }
 
     /// The lifting parameters and K, digit for digit (Table F.4), and the
-    /// single-precision ones at `f32`'s precision.
+    /// single-precision ones the `f32` nearest them, but beta, which is
+    /// the next one up, as the decoder's is.
     #[test]
     fn the_lifting_parameters_are_table_f4s() {
         assert_eq!(ALPHA_64.to_string(), "-1.586134342059924");
@@ -261,11 +262,11 @@ mod tests {
         assert_eq!(GAMMA_64.to_string(), "0.882911075530934");
         assert_eq!(DELTA_64.to_string(), "0.443506852043971");
         assert_eq!(K.to_string(), "1.230174104914001");
-        let close = |single: f32, table: f64| (f64::from(single) - table).abs() < 1e-7;
-        assert!(close(ALPHA, -1.586_134_342_059_924));
-        assert!(close(BETA, -0.052_980_118_572_961));
-        assert!(close(GAMMA, 0.882_911_075_530_934));
-        assert!(close(DELTA, 0.443_506_852_043_971));
+        let steps = |single: f32, table: f64| single.to_bits() - (table as f32).to_bits();
+        assert_eq!(steps(ALPHA, -1.586_134_342_059_924), 0);
+        assert_eq!(steps(BETA, -0.052_980_118_572_961), 1);
+        assert_eq!(steps(GAMMA, 0.882_911_075_530_934), 0);
+        assert_eq!(steps(DELTA, 0.443_506_852_043_971), 0);
     }
 
     /// The two steps of 1D_FILTD5-3R (Formulae F-9 and F-10) on the line

@@ -33,15 +33,15 @@ fn the_f32_lifting_parameters_are_table_f4s() {
     assert_eq!(BETA.to_bits(), (B as f32).to_bits() + 1);
 }
 
-/// The single-precision lifting parameters are Table F.4's values, typed
-/// out, at `f32`'s precision.
+/// The single-precision lifting parameters are the `f32` nearest Table
+/// F.4's values, typed out, but beta, which is the next one up.
 #[test]
 fn the_f32_lifting_parameters_round_table_f4s_digits() {
-    let close = |single: f32, table: f64| (f64::from(single) - table).abs() < 1e-7;
-    assert!(close(ALPHA, -1.586_134_342_059_924));
-    assert!(close(BETA, -0.052_980_118_572_961));
-    assert!(close(GAMMA, 0.882_911_075_530_934));
-    assert!(close(DELTA, 0.443_506_852_043_971));
+    let steps = |single: f32, table: f64| single.to_bits() - (table as f32).to_bits();
+    assert_eq!(steps(ALPHA, -1.586_134_342_059_924), 0);
+    assert_eq!(steps(BETA, -0.052_980_118_572_961), 1);
+    assert_eq!(steps(GAMMA, 0.882_911_075_530_934), 0);
+    assert_eq!(steps(DELTA, 0.443_506_852_043_971), 0);
 }
 
 /// The two steps of 1D_FILTR5-3R (Formulae F-5 and F-6) on the interleaved
