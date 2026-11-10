@@ -506,7 +506,7 @@ fn decode(p: &mut Pick, data: &[u8]) {
     }
     // The decode's cancellation token, chosen here, where the choice's
     // place in the input does not move with the image's components.
-    let cancel = (p.int(0u8..=7) == 7).then(pnj2k_cancel_new);
+    let cancel = (p.int(0u8..=7) == 7).then(|| pnj2k_cancel_new());
     let mut raised = false;
     if let Some(token) = cancel {
         if p.bool() {
