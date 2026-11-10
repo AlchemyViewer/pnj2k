@@ -11,7 +11,7 @@ use pnj2k::{
     Weighting,
 };
 
-use crate::failure::{Failure, read_file, write_file};
+use crate::failure::{Failure, print, read_file, write_file};
 use crate::layers::layer_ends;
 use crate::pgx::{self, Pgx};
 use crate::raster::{self, Input, InputSamples};
@@ -805,7 +805,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
         }
     };
     write_file(&args.output, &bytes)?;
-    print!("{read}{}", summary(args, &bytes)?);
+    print(format_args!("{read}{}", summary(args, &bytes)?))?;
     Ok(())
 }
 

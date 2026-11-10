@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode, PixelFormat, Pixels, Plane, Reach, Samples};
 
-use crate::failure::{Failure, print_warnings, read_file};
+use crate::failure::{Failure, print_warnings, println, read_file};
 use crate::raster::{self, OutputFormat, Raster};
 
 /// Arguments of `pnj2k decode`.
@@ -191,7 +191,7 @@ fn decode_pixels(
         samples,
     };
     raster::write(&args.output, format, &out)?;
-    println!(
+    println(format_args!(
         "wrote {}: {}x{}, {}, {} bits per sample{}",
         args.output.display(),
         out.width,
@@ -199,8 +199,7 @@ fn decode_pixels(
         channel_names(channels),
         out.bits(),
         partial(cs, image.reach(), args.reduce)
-    );
-    Ok(())
+    ))
 }
 
 /// Decodes into one grey image per component, `out-0.png` and on, numbered
@@ -235,16 +234,16 @@ fn decode_planes(
             },
         };
         raster::write(&path, format, &out)?;
-        println!(
+        println(format_args!(
             "wrote {}: component {index}, {}x{}, grey, {bits} bits per sample",
             path.display(),
             out.width,
             out.height
-        );
+        ))?;
     }
     let note = partial(cs, planes.reach(), args.reduce);
     if !note.is_empty() {
-        println!("{}{note}", args.input.display());
+        println(format_args!("{}{note}", args.input.display()))?;
     }
     Ok(())
 }

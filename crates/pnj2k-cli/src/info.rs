@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use pnj2k::{Codestream, Colour, Comment, Component, Info, Jp2Header, Mode, Reach, Resolution};
 
-use crate::failure::Failure;
+use crate::failure::{Failure, print, println};
 use crate::json::Value;
 use crate::layers::layer_ends;
 use crate::scan::{self, BLOCK_STYLES, Scan, Style};
@@ -66,14 +66,14 @@ pub(crate) fn run(args: &InfoArgs) -> Result<(), Failure> {
             entries.push(json(path, &facts));
         } else if let Ok(facts) = &facts {
             if printed {
-                println!();
+                println("")?;
             }
-            print!("{}", text(path, facts));
+            print(text(path, facts))?;
             printed = true;
         }
     }
     if args.json {
-        print!("{}", Value::Array(entries).to_pretty());
+        print(Value::Array(entries).to_pretty())?;
     }
     if failed {
         Err(Failure::Reported)

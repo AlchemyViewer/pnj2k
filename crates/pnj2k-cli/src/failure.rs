@@ -1,6 +1,7 @@
 //! Why a command failed, and the exit code that says so.
 
 use std::fmt::Display;
+use std::io::{ErrorKind, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -18,6 +19,9 @@ pub(crate) enum Failure {
     Failed(String),
     /// Something failed, and every message has been printed already.
     Reported,
+    /// Standard output's reader has gone, as `head` goes once it has its
+    /// lines: there is no one left to tell, and nothing has failed.
+    OutputClosed,
 }
 
 impl Failure {
@@ -60,6 +64,7 @@ impl Failure {
                 ExitCode::from(FAILED)
             }
             Self::Reported => ExitCode::from(FAILED),
+            Self::OutputClosed => ExitCode::SUCCESS,
         }
     }
 }
@@ -69,9 +74,47 @@ pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, Failure> {
     std::fs::read(path).map_err(|e| Failure::failed(path, "cannot read", e))
 }
 
-/// Writes `bytes` to the file at `path`.
+/// Writes `bytes` to the file at `path`. A write that fails part way
+/// leaves no file there, where it would leave the start of one that a
+/// later step could take for whole.
 pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    std::fs::write(path, bytes).map_err(|e| Failure::failed(path, "cannot write", e))
+    let failed = |e| Failure::failed(path, "cannot write", e);
+    let mut file = std::fs::File::create(path).map_err(failed)?;
+    let written = file.write_all(bytes).and_then(|()| file.flush());
+    if let Err(e) = written {
+        // Only a file this call made or emptied, never a device or a pipe.
+        let regular = file.metadata().is_ok_and(|m| m.is_file());
+        drop(file);
+        if regular {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(failed(e));
+    }
+    Ok(())
+}
+
+/// Writes `text` to standard output.
+pub(crate) fn print(text: impl Display) -> Result<(), Failure> {
+    let mut out = std::io::stdout().lock();
+    written(write!(out, "{text}").and_then(|()| out.flush()))
+}
+
+/// Writes `text` and a line's end to standard output.
+pub(crate) fn println(text: impl Display) -> Result<(), Failure> {
+    let mut out = std::io::stdout().lock();
+    written(writeln!(out, "{text}").and_then(|()| out.flush()))
+}
+
+/// What a write to standard output comes to: a reader that has gone ends
+/// the command quietly, and any other error fails it.
+fn written(result: std::io::Result<()>) -> Result<(), Failure> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Err(Failure::OutputClosed),
+        Err(e) => Err(Failure::Failed(format!(
+            "cannot write to standard output: {e}"
+        ))),
+    }
 }
 
 /// Prints what a parse or decode of the file at `path` worked around.
