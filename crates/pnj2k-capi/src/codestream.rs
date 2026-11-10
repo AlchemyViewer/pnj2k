@@ -394,7 +394,7 @@ pub unsafe extern "C" fn pnj2k_codestream_image_info(
         with(dec, |_| {
             let cs = codestream(cs)?;
             let params = Params::read(params)?;
-            let req = params.request(cs.components().len())?;
+            let req = params.request()?;
             image_info(cs, &req, out)
         })
     }
@@ -423,7 +423,7 @@ pub unsafe extern "C" fn pnj2k_codestream_decode(
             let cs = codestream(cs)?;
             let data = bytes(data, len)?;
             let params = Params::read(params)?;
-            let req = params.request(cs.components().len())?;
+            let req = params.request()?;
             decode_image(d, cs, data, req, params.threads(), out)
         })
     }
@@ -453,7 +453,7 @@ pub unsafe extern "C" fn pnj2k_codestream_decode_planes(
             let cs = codestream(cs)?;
             let data = bytes(data, len)?;
             let params = Params::read(params)?;
-            let req = params.request(cs.components().len())?;
+            let req = params.request()?;
             decode_planes(d, cs, data, req, params.threads(), out)
         })
     }

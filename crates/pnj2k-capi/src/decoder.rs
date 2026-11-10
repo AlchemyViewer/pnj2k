@@ -491,8 +491,8 @@ impl<'a> Params<'a> {
         unsafe { parse_options(self.raw.parse) }
     }
 
-    /// The request, for a codestream of `components` components.
-    pub(crate) fn request(&self, components: usize) -> Result<DecodeRequest<'a>, Fail> {
+    /// The request.
+    pub(crate) fn request(&self) -> Result<DecodeRequest<'a>, Fail> {
         let p = &self.raw;
         let mut req = DecodeRequest::new()
             .reduce(u8::try_from(p.reduce).unwrap_or(u8::MAX))
@@ -502,17 +502,21 @@ impl<'a> Params<'a> {
             .srgb(p.flags & PNJ2K_SRGB != 0)
             .upsample(p.flags & PNJ2K_UPSAMPLE != 0);
         if p.first_component != 0 || p.component_count != 0 {
-            let first = u64::from(p.first_component);
-            let end = match p.component_count {
-                0 => components as u64,
-                n => first + u64::from(n),
+            let outside = || {
+                Fail::from(Error::InvalidRequest(
+                    "the components asked for are not in the image",
+                ))
             };
-            let (Ok(first), Ok(end)) = (u16::try_from(first), u16::try_from(end)) else {
-                return Err(
-                    Error::InvalidRequest("the components asked for are not in the image").into(),
-                );
+            let first = u16::try_from(p.first_component).map_err(|_| outside())?;
+            req = match p.component_count {
+                // From the first to the image's last.
+                0 => req.components(first..),
+                n => {
+                    let end =
+                        u16::try_from(u64::from(first) + u64::from(n)).map_err(|_| outside())?;
+                    req.components(first..end)
+                }
             };
-            req = req.components(first..end);
         }
         if let Some(f) = self.format {
             req = req.format(f);
@@ -826,7 +830,7 @@ pub unsafe extern "C" fn pnj2k_decode(
             let params = Params::read(params)?;
             let (mode, limits) = params.parse_options()?;
             let cs = Codestream::parse_with_limits(data, mode, limits)?;
-            let req = params.request(cs.components().len())?;
+            let req = params.request()?;
             decode_image(d, &cs, data, req, params.threads(), out)
         })
     }
@@ -1045,7 +1049,7 @@ pub unsafe extern "C" fn pnj2k_decode_planes(
             let params = Params::read(params)?;
             let (mode, limits) = params.parse_options()?;
             let cs = Codestream::parse_with_limits(data, mode, limits)?;
-            let req = params.request(cs.components().len())?;
+            let req = params.request()?;
             decode_planes(d, &cs, data, req, params.threads(), out)
         })
     }

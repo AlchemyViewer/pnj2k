@@ -20,7 +20,7 @@
 //!
 //! [`pipeline`]: crate::pipeline
 
-use std::ops::Range;
+use std::ops::{Bound, Range, RangeBounds};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError, Weak};
 
@@ -62,7 +62,7 @@ use fearless_simd::Level;
 #[non_exhaustive]
 pub struct DecodeRequest<'a> {
     reduce: u8,
-    components: Option<Range<u16>>,
+    components: Option<(Bound<u16>, Bound<u16>)>,
     format: Option<PixelFormat>,
     flip_rows: bool,
     layers: Option<u16>,
@@ -106,14 +106,15 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Decodes only the components in `range`. Components a colour
-    /// transform joins to them are decoded as well, but not output. An
-    /// empty range, or one past the image's components, fails with
-    /// [`Error::InvalidRequest`]. Naming components, even every one, turns
-    /// off a JP2 file's palette and channel mapping.
+    /// Decodes only the components in `range`: `0..3`, `1..=1`, or `2..`
+    /// for the third to the last. Components a colour transform joins to
+    /// them are decoded as well, but not output. An empty range, or one
+    /// past the image's components, fails with [`Error::InvalidRequest`].
+    /// Naming components, even every one as `..` does, turns off a JP2
+    /// file's palette and channel mapping.
     #[must_use]
-    pub fn components(mut self, range: Range<u16>) -> Self {
-        self.components = Some(range);
+    pub fn components(mut self, range: impl RangeBounds<u16>) -> Self {
+        self.components = Some((range.start_bound().cloned(), range.end_bound().cloned()));
         self
     }
 
@@ -369,7 +370,7 @@ pub struct Decoder {
 #[derive(PartialEq, Eq)]
 struct CachedRequest {
     reduce: u8,
-    components: Option<Range<u16>>,
+    components: Option<(Bound<u16>, Bound<u16>)>,
     format: Option<PixelFormat>,
     layers: Option<u16>,
     float_planes: bool,
@@ -385,7 +386,7 @@ impl CachedRequest {
     fn new(req: &DecodeRequest<'_>, pixels: bool) -> Self {
         Self {
             reduce: req.reduce,
-            components: req.components.clone(),
+            components: req.components,
             format: req.format,
             layers: req.layers,
             float_planes: req.float_planes,
@@ -2378,6 +2379,23 @@ fn image_channels(
     }
 }
 
+/// The components `bounds` names in an image of `n`, an open end its last:
+/// none where a bound lies past every component number.
+fn named((start, end): (Bound<u16>, Bound<u16>), n: usize) -> Option<Range<u16>> {
+    let start = match start {
+        Bound::Included(s) => s,
+        Bound::Excluded(s) => s.checked_add(1)?,
+        Bound::Unbounded => 0,
+    };
+    let end = match end {
+        Bound::Included(e) => e.checked_add(1)?,
+        Bound::Excluded(e) => e,
+        // An image has at most 16,384 components.
+        Bound::Unbounded => u16::try_from(n).ok()?,
+    };
+    Some(start..end)
+}
+
 /// Validates the requested components, reduction and region, then returns
 /// the components and reference-grid area to decode.
 ///
@@ -2386,12 +2404,15 @@ fn image_channels(
 /// plane for a component with no samples, as T.800 B.2 allows.
 fn requested(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<(Range<u16>, Rect), Error> {
     let n = cs.siz.components.len();
-    let comps = req.components.clone().unwrap_or(0..n as u16);
-    if comps.is_empty() || usize::from(comps.end) > n {
+    let comps = match req.components {
+        Some(bounds) => named(bounds, n),
+        None => Some(0..n as u16),
+    };
+    let Some(comps) = comps.filter(|c| !c.is_empty() && usize::from(c.end) <= n) else {
         return Err(Error::InvalidRequest(
             "the components asked for are not in the image",
         ));
-    }
+    };
     if req.reduce > 32 {
         return Err(Error::InvalidRequest(
             "more levels discarded than a codestream can have",
