@@ -546,3 +546,31 @@ fn predictable_termination_takes_the_specialised_decoder() {
         assert_eq!(d.fast_used(), fast, "style {style:#x}");
     }
 }
+
+/// The specialised decoder's passes run at AVX2 on a machine with as much
+/// or more, and at the machine's own level on one with less.
+#[test]
+fn the_passes_run_at_avx2_at_most() {
+    use fearless_simd::Level;
+    let best = Level::new();
+    let level = passes_level(best);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        assert_eq!(
+            matches!(level, Level::Avx2(_)),
+            best.as_avx2().is_some(),
+            "from {best:?} to {level:?}"
+        );
+        if let Some(sse) = best.as_sse4_2() {
+            let lower = passes_level(Level::Sse4_2(sse));
+            assert!(matches!(lower, Level::Sse4_2(_)), "to {lower:?}");
+        }
+    }
+    let baseline = passes_level(Level::baseline());
+    assert_eq!(format!("{baseline:?}"), format!("{:?}", Level::baseline()));
+    // A decoder made for the machine's best level decodes at the passes'.
+    assert_eq!(
+        format!("{:?}", Decoder::new(best).level),
+        format!("{level:?}")
+    );
+}

@@ -12,10 +12,12 @@ The transform's and the output's kernels are written once over
 has: SSE2, SSE4.2, AVX2 and AVX-512 on x86-64, NEON on AArch64 and simd128
 on WebAssembly, with its scalar fallback elsewhere. A `Decoder` or an
 `Encoder` finds the best level the CPU has when it is made, and every
-kernel runs at that level. Tier-1, scalar code, runs at the same level
-too, for the bit instructions that come with AVX2 (`lzcnt`, BMI2's
-shifts). Every kernel gives exactly what its scalar form gives, so a
-decode or an encode is the same on every machine.
+kernel runs at that level. Tier-1, scalar code, is compiled for each
+level too, for the bit instructions that come with AVX2 (`lzcnt`, BMI2's
+shifts); the decoder's runs at AVX2 where the CPU has AVX-512, which its
+passes use nothing of and measured 3 to 5% slower compiled for. Every
+kernel gives exactly what its scalar form gives, so a decode or an encode
+is the same on every machine.
 
 The irreversible (9/7) wavelet runs in 16-bit fixed point by default for
 components of up to 8 bits, the faster of its two forms, and in 32-bit

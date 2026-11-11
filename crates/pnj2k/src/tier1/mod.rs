@@ -365,8 +365,22 @@ enum Coder<'a> {
     Raw(Raw<'a>),
 }
 
+/// The level the specialised decoder's passes run at, of a machine whose
+/// best is `level`: AVX2 where it has more.
+///
+/// The passes are scalar code that wants the bit instructions AVX2 brings
+/// and nothing of AVX-512, and compiled for AVX-512 they measured 3 to 5%
+/// slower on a Zen 5 than compiled for AVX2.
+pub(crate) fn passes_level(level: fearless_simd::Level) -> fearless_simd::Level {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let Some(avx2) = level.as_avx2() {
+        return fearless_simd::Level::Avx2(avx2);
+    }
+    level
+}
+
 impl Decoder {
-    /// A decoder whose specialised path runs at `level`.
+    /// A decoder for a machine whose best level is `level`.
     pub(crate) fn new(level: fearless_simd::Level) -> Self {
         Self {
             flags: Vec::new(),
@@ -379,7 +393,7 @@ impl Decoder {
             fast: fast::Fast::default(),
             fast_used: false,
             dropped: 0,
-            level,
+            level: passes_level(level),
         }
     }
 

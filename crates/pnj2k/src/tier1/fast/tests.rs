@@ -17,6 +17,11 @@ fn packed(c: Context) -> u8 {
     c.state << 1 | c.mps
 }
 
+/// A context as the generic decoder holds it, as the passes hold it.
+fn held(c: Context) -> Cx {
+    Cx::of(packed(c))
+}
+
 proptest! {
     /// The specialised MQ decoder decides as the reference does, on any
     /// bytes and any sequence of contexts.
@@ -29,12 +34,12 @@ proptest! {
         let mut reference = mq::Mq::new(&data);
         let (mut fast, mut d) = Mq::new(&data);
         let mut rc = super::super::INITIAL;
-        let mut fc = INITIAL;
+        let mut fc = INITIAL_CX;
         for &k in &contexts {
             let want = reference.decode(&mut rc[k]);
             let got = fast.decode(&mut d, &mut fc[k]);
             prop_assert_eq!(got, want);
-            prop_assert_eq!(fc[k], packed(rc[k]));
+            prop_assert_eq!(fc[k], held(rc[k]));
         }
     }
 
@@ -52,7 +57,7 @@ proptest! {
         }
         let data = with_sentinel(enc.finish());
         let (mut dec, mut reg) = Mq::new(&data);
-        let mut cx = init.map(packed);
+        let mut cx = init.map(held);
         for &(k, d) in &symbols {
             prop_assert_eq!(dec.decode(&mut reg, &mut cx[k]), u32::from(d));
         }
@@ -74,7 +79,7 @@ proptest! {
     ) {
         let data = with_sentinel(bytes);
         let (mut mq, mut d) = Mq::new(&data);
-        let mut cx = INITIAL;
+        let mut cx = INITIAL_CX;
         // Any decisions first, for any registers and states.
         for &k in &contexts {
             mq.decode(&mut d, &mut cx[k]);
@@ -147,13 +152,32 @@ fn the_packed_states_follow_table_c2() {
     }
 }
 
+/// A context holds its state and that state's Qe, and what follows a state
+/// is the contexts of the states Table C.2 gives it.
+#[test]
+fn a_context_holds_its_states_qe_and_what_follows_it() {
+    for i in 0..94u8 {
+        let e = TABLE[usize::from(i)];
+        let cx = Cx::of(i);
+        assert_eq!(cx.state(), i);
+        assert_eq!(cx.0 & QE, e & QE, "state {i}");
+        assert_eq!(cx.0 & !QE, u64::from(i), "state {i}");
+        assert_eq!(
+            NEXT[usize::from(i)],
+            [Cx::of(e as u8), Cx::of((e >> 8) as u8)],
+            "state {i}"
+        );
+    }
+    assert_eq!(INITIAL_CX, INITIAL.map(Cx::of));
+}
+
 /// Tables J.22 and J.23.
 #[test]
 fn the_worked_example_decodes_to_its_decisions() {
     for block in &spec::EXAMPLE {
         let data = with_sentinel(block.bytes.to_vec());
         let (mut fast, mut reg) = Mq::new(&data);
-        let mut cx = spec::initial().map(packed);
+        let mut cx = spec::initial().map(held);
         for (i, &(label, bit)) in block.decisions.iter().enumerate() {
             assert_eq!(fast.decode(&mut reg, &mut cx[label]), bit, "decision {i}");
         }
@@ -167,17 +191,17 @@ fn the_worked_example_decodes_to_its_decisions() {
 fn a_decision_at_a_marker_shifts_in_one_bits() {
     let data = with_sentinel(vec![0xFF, 0x90]);
     let (mut fast, mut reg) = Mq::new(&data);
-    let mut cx = 0;
+    let mut cx = Cx::of(0);
     assert_eq!(fast.decode(&mut reg, &mut cx), 1);
-    assert_eq!(cx, 1 << 1 | 1);
+    assert_eq!(cx, Cx::of(1 << 1 | 1));
     assert_eq!((reg.a >> 48, reg.c >> 48), (0xA7FC, 0xA7FB));
 }
 
-/// What one decision in a context of state `state` leaves of the registers
-/// `d`, read from where `mq` has read to, and whether it was the more
-/// probable symbol with no renormalisation: Qe taken from both registers,
-/// and the state and the input as they were.
-fn in_turn(mq: &Mq<'_>, d: Reg, state: u8) -> (Reg, bool) {
+/// What one decision in the context `state` leaves of the registers `d`,
+/// read from where `mq` has read to, and whether it was the more probable
+/// symbol with no renormalisation: Qe taken from both registers, and the
+/// context and the input as they were.
+fn in_turn(mq: &Mq<'_>, d: Reg, state: Cx) -> (Reg, bool) {
     let mut one = Mq {
         data: mq.data,
         pos: mq.pos,
@@ -185,8 +209,8 @@ fn in_turn(mq: &Mq<'_>, d: Reg, state: u8) -> (Reg, bool) {
     };
     let (mut reg, mut cx) = (d, state);
     let bit = one.decode(&mut reg, &mut cx);
-    let qe = TABLE[usize::from(state)] & QE;
-    let plain = bit == u32::from(state & 1)
+    let qe = TABLE[usize::from(state.state())] & QE;
+    let plain = bit == u32::from(state.state() & 1)
         && cx == state
         && (reg.a, reg.c) == (d.a.wrapping_sub(qe), d.c.wrapping_sub(qe))
         && (one.pos, one.marker) == (mq.pos, mq.marker);
@@ -201,7 +225,7 @@ fn in_turn(mq: &Mq<'_>, d: Reg, state: u8) -> (Reg, bool) {
 fn a_stripe_of_probable_decisions_is_taken_together() {
     let data = with_sentinel(Vec::new());
     let (mut mq, mut d) = Mq::new(&data);
-    let mut cx = INITIAL;
+    let mut cx = INITIAL_CX;
     let mut together = d;
     let mut learnt = 0;
     while together.skip(cx[CTX_RUN], 64) < 64 {
@@ -343,11 +367,11 @@ fn a_carry_into_ff_waits_for_bytein() {
     let mut reference = mq::Mq::new(&data);
     let (mut fast, mut d) = Mq::new(&data);
     let mut rc = super::super::INITIAL;
-    let mut fc = INITIAL;
+    let mut fc = INITIAL_CX;
     for (i, &k) in contexts.iter().enumerate() {
         let want = reference.decode(&mut rc[k]);
         assert_eq!(fast.decode(&mut d, &mut fc[k]), want, "decision {i}");
-        assert_eq!(fc[k], packed(rc[k]), "decision {i}");
+        assert_eq!(fc[k], held(rc[k]), "decision {i}");
     }
 }
 
@@ -369,12 +393,12 @@ proptest! {
         let mut reference = mq::Mq::new(&data);
         let (mut fast, mut d) = Mq::new(&data);
         let mut rc = super::super::INITIAL;
-        let mut fc = INITIAL;
+        let mut fc = INITIAL_CX;
         for &k in &contexts {
             let want = reference.decode(&mut rc[k]);
             let got = fast.decode(&mut d, &mut fc[k]);
             prop_assert_eq!(got, want);
-            prop_assert_eq!(fc[k], packed(rc[k]));
+            prop_assert_eq!(fc[k], held(rc[k]));
         }
     }
 }

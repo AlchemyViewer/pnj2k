@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 1e5c6fa8d7c98798702dd6286fe8f9acbd18b1930183265e1a732d166f970ebf # shrinks to width = 1, height = 1, planes = 1, orient = 0, passes = 0, bytes = [255, 144]
+cc 8ae55f3161a29faef53ad129df4f9b6ad108085658692adbe5be5d826dc04b0c # shrinks to width = 1, height = 3, planes = 16, orient = 0, passes = 46, bytes = [0]

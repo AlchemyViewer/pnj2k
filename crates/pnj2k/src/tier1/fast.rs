@@ -33,6 +33,12 @@
 //! the common-path shortcut hard to predict. See Taubman and Marcellin,
 //! section 17.1.1.
 //!
+//! A context holds its state's Qe beside the state, so that a decision
+//! starts from the context alone and the lookup of the states that may
+//! follow runs beside it. Each choice a decision makes is marked as one no
+//! branch predicts: the compiler otherwise makes branches of some of
+//! them, and of different ones as the code around them changes.
+//!
 //! A cleanup pass takes a run of columns with nothing significant in or
 //! around them together. Each codes one run-length decision, and while
 //! those are certain to be the more probable symbol with no
@@ -40,9 +46,9 @@
 //! else, so as many as are certain take that many times Qe at once. In
 //! low-rate blocks they are most of a cleanup pass's decisions.
 //!
-//! Passes compile for the decoder's selected instruction set. Vectors find
-//! a stripe's empty columns. AVX2 and higher also use `lzcnt`, `tzcnt` and
-//! BMI2 shifts.
+//! Passes compile for the decoder's selected instruction set, AVX2 at
+//! most ([`super::passes_level`]). Vectors find a stripe's empty columns.
+//! AVX2 also brings `lzcnt`, `tzcnt` and BMI2 shifts.
 //!
 //! With bypass, the first ten passes use MQ coding. From zero-based pass
 //! index 10, each significance propagation and refinement pair forms a
@@ -54,6 +60,8 @@
 //! Magnitudes are stored doubled, with the half bit from the last decoded
 //! plane and the sign in the top bit, as in the generic decoder. Only the
 //! block's own area is cleared before decoding.
+
+use std::hint::select_unpredictable;
 
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, dispatch, mask32x16, u32x16};
@@ -241,6 +249,52 @@ pub(crate) const INITIAL: [u8; 19] = {
     c
 };
 
+/// A context as the passes hold it: its state, an index of [`TABLE`], in
+/// the low byte, and that state's Qe beside it where [`QE`] has it.
+///
+/// A decision needs Qe before anything else, and the context's next state
+/// only once it is made. With Qe held here the decision starts from the
+/// context itself, and the lookup of what follows it ([`NEXT`]) runs beside
+/// the decision, not ahead of it: a decision in the context the one before
+/// it used waits on one lookup the less.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cx(u64);
+
+impl Cx {
+    /// The context in state `state`.
+    pub(crate) const fn of(state: u8) -> Self {
+        Self(TABLE[state as usize] & QE | state as u64)
+    }
+
+    /// The context's state.
+    pub(crate) const fn state(self) -> u8 {
+        self.0 as u8
+    }
+}
+
+/// For each state, the context a more probable symbol that renormalises
+/// leaves, and the one a less probable symbol leaves.
+static NEXT: [[Cx; 2]; 256] = {
+    let mut t = [[Cx(0); 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = [Cx::of(TABLE[i] as u8), Cx::of((TABLE[i] >> 8) as u8)];
+        i += 1;
+    }
+    t
+};
+
+/// The contexts as a block's first pass finds them ([`INITIAL`]).
+pub(crate) const INITIAL_CX: [Cx; 19] = {
+    let mut c = [Cx(0); 19];
+    let mut i = 0;
+    while i < 19 {
+        c[i] = Cx::of(INITIAL[i]);
+        i += 1;
+    }
+    c
+};
+
 /// MQ registers for T.800 C.3. The top 16 bits of a 64-bit word hold `C`.
 /// Up to 47 read-ahead bits follow, with a 1-bit sentinel below them.
 /// `A` uses the same scale. The sentinel position tracks the read-ahead
@@ -253,8 +307,8 @@ struct Reg {
 }
 
 impl Reg {
-    /// Takes up to `n` decisions in a context of state `state` together,
-    /// giving how many it took.
+    /// Takes up to `n` decisions in the context `cx` together, giving how
+    /// many it took.
     ///
     /// It takes those certain to be the state's more probable symbol with
     /// no renormalisation. Such a decision takes the upper sub-interval,
@@ -264,8 +318,8 @@ impl Reg {
     /// are, where `C` is at least `k` times Qe and `A` that much above
     /// 0x8000.
     #[inline(always)]
-    fn skip(&mut self, state: u8, n: u32) -> u32 {
-        let qe = (TABLE[usize::from(state)] >> 48) as u32;
+    fn skip(&mut self, cx: Cx, n: u32) -> u32 {
+        let qe = (cx.0 >> 48) as u32;
         let above = ((self.a >> 48) as u32).saturating_sub(0x8000);
         let room = ((self.c >> 48) as u32).min(above);
         // No state has a Qe of 0; an index past the states takes nothing.
@@ -277,13 +331,13 @@ impl Reg {
     }
 
     /// Takes the run-length decisions of up to `run` empty columns
-    /// together, in the run-length context's state `state`, giving how many
-    /// columns it took: none of a run of one, or where 1 is the state's
-    /// more probable symbol.
+    /// together, the run-length context being `cx`, giving how many columns
+    /// it took: none of a run of one, or where 1 is the context's more
+    /// probable symbol.
     #[inline(always)]
-    fn run(&mut self, state: u8, run: u32) -> usize {
-        if run > 1 && state & 1 == 0 {
-            self.skip(state, run) as usize
+    fn run(&mut self, cx: Cx, run: u32) -> usize {
+        if run > 1 && cx.0 & 1 == 0 {
+            self.skip(cx, run) as usize
         } else {
             0
         }
@@ -367,32 +421,38 @@ impl<'a> Mq<'a> {
         c | 1 << (47 - bits)
     }
 
-    /// Decodes one decision in the context whose state is `cx` (DECODE),
-    /// without a branch on the symbol or on renormalisation: half or more
-    /// of a high-rate block's decisions renormalise, and their outcome is
-    /// close to a coin's toss.
+    /// Decodes one decision in the context `cx` (DECODE), without a branch
+    /// on the symbol or on renormalisation: half or more of a high-rate
+    /// block's decisions renormalise, and their outcome is close to a
+    /// coin's toss.
     #[inline(always)]
-    fn decode(&mut self, r: &mut Reg, cx: &mut u8) -> u32 {
-        let state = *cx;
-        let e = TABLE[usize::from(state)];
-        let qe = e & QE;
+    fn decode(&mut self, r: &mut Reg, cx: &mut Cx) -> u32 {
+        let was = *cx;
+        let qe = was.0 & QE;
+        let next = &NEXT[usize::from(was.state())];
         let a = r.a - qe;
         // The lower sub-interval leaves C and takes Qe as the interval; the
         // upper takes Qe from C. Where the sub-interval taken is the smaller,
         // the symbols are exchanged.
+        // Each choice below is marked as one no branch would predict, so
+        // that the compiler makes it a conditional move: left to itself it
+        // makes some of them branches, and which ones changes with the code
+        // around and the target it compiles for.
         let lower = r.c < qe;
-        let c = if lower { r.c } else { r.c - qe };
-        let a = if lower { qe } else { a };
+        let c = select_unpredictable(lower, r.c, r.c.wrapping_sub(qe));
+        let a = select_unpredictable(lower, qe, a);
         let lps = lower == (r.a - qe >= qe);
         let n = a.leading_zeros();
-        let mps = if n != 0 { e as u8 } else { state };
-        *cx = if lps { (e >> 8) as u8 } else { mps };
+        // Both of the contexts that may follow are read whatever the
+        // decision, and one of the three chosen.
+        let mps = select_unpredictable(n != 0, next[0], was);
+        *cx = select_unpredictable(lps, next[1], mps);
         r.a = a << n;
         r.c = c << n;
         if r.c as u32 == 0 {
             r.c = self.refill(r.c);
         }
-        u32::from(state & 1) ^ u32::from(lps)
+        (was.0 as u32 & 1) ^ u32::from(lps)
     }
 }
 
@@ -461,8 +521,8 @@ impl Fast {
     ///
     /// The passes are compiled once for each instruction set level and run
     /// at `level`, which gives them the vectors they find empty columns
-    /// with and, at AVX2 and above, the bit instructions that come with
-    /// them (`lzcnt`, `tzcnt`, and BMI2's shifts that take any register).
+    /// with and, at AVX2, the bit instructions that come with them
+    /// (`lzcnt`, `tzcnt`, and BMI2's shifts that take any register).
     pub(crate) fn decode(&mut self, level: Level, job: &Job<'_>) -> Faults {
         let &Job {
             data,
@@ -679,7 +739,7 @@ trait Decisions {
 struct Arithmetic<'a, 'd> {
     mq: &'a mut Mq<'d>,
     d: &'a mut Reg,
-    cx: &'a mut [u8; 19],
+    cx: &'a mut [Cx; 19],
 }
 
 impl Decisions for Arithmetic<'_, '_> {
@@ -735,7 +795,7 @@ impl Block<'_> {
         bypass: bool,
     ) -> usize {
         let raw = |k: u32| bypass && k >= 10 && !k.is_multiple_of(3);
-        let mut cx = INITIAL;
+        let mut cx = INITIAL_CX;
         let mut k = 0u32;
         for (n, seg) in segments.iter().enumerate() {
             let bytes = &data[seg.start..seg.end];
@@ -803,7 +863,7 @@ impl Block<'_> {
         planes: u32,
         mq: &mut Mq<'_>,
         reg: &mut Reg,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
     ) {
         let (kind, plane) = pass(k, planes);
         match kind {
@@ -826,7 +886,7 @@ impl Block<'_> {
         simd: S,
         mq: &mut Mq<'_>,
         reg: &mut Reg,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
     ) {
         simd.vectorize(
             #[inline(always)]
@@ -852,7 +912,7 @@ impl Block<'_> {
         plane: u32,
         mq: &mut Mq<'_>,
         reg: &mut Reg,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
     ) {
         simd.vectorize(
             #[inline(always)]
@@ -876,7 +936,7 @@ impl Block<'_> {
         simd: S,
         mq: &mut Mq<'_>,
         reg: &mut Reg,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
     ) {
         simd.vectorize(
             #[inline(always)]
@@ -945,11 +1005,10 @@ impl Block<'_> {
         // A first row is the row below the stripe above; a last row, the
         // row above the stripe below.
         let edge = u32::from(r == 0 || r == 3);
-        let (j, low, sign) = if r == 0 {
-            (i - self.stride, window_shift(4, -1), sign_shift(4))
-        } else {
-            (i + self.stride, window_shift(-1, -1), sign_shift(-1))
-        };
+        let first = r == 0;
+        let j = select_unpredictable(first, i - self.stride, i + self.stride);
+        let low = select_unpredictable(first, window_shift(4, -1), window_shift(-1, -1));
+        let sign = select_unpredictable(first, sign_shift(4), sign_shift(-1));
         let far = &mut self.words[j - 1..j + 2];
         far[0] |= edge << (low + 2);
         far[1] |= edge << (low + 1) | (neg & edge) << sign;
@@ -1049,7 +1108,7 @@ impl Block<'_> {
         &mut self,
         mq: &mut Mq<'_>,
         d: &mut Reg,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
         s: usize,
         x0: usize,
         empty: u64,
@@ -1138,7 +1197,7 @@ impl Block<'_> {
         &mut self,
         mq: &mut Mq<'_>,
         d: &mut Reg,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
         f: &mut u32,
         i: usize,
         m: usize,
