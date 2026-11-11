@@ -204,3 +204,52 @@ fn packing_rounds_level_shifts_and_clamps() {
     pack_int(&mut out, &[&b], 4);
     assert_eq!(out, [128, 0, 255, 133]);
 }
+
+/// Four rows of `width` samples: luma, the two chroma and one channel
+/// more.
+fn rows<T: std::fmt::Debug>(
+    sample: impl Strategy<Value = T>,
+    width: usize,
+) -> impl Strategy<Value = Vec<Vec<T>>> {
+    proptest::collection::vec(proptest::collection::vec(sample, width), 4)
+}
+
+/// The pixels `pack` makes of `rows`.
+fn packed<T>(rows: &[Vec<T>], pack: fn(&mut [u8], &[&[T]], usize)) -> Vec<u8> {
+    let width = rows[0].len();
+    let refs: Vec<&[T]> = rows.iter().map(|r| &**r).collect();
+    let mut out = vec![0u8; width * rows.len()];
+    pack(&mut out, &refs, width);
+    out
+}
+
+/// `rows` with the first three through `colour` in place.
+fn coloured<T: Clone>(rows: &[Vec<T>], colour: fn(&mut [T], &mut [T], &mut [T])) -> Vec<Vec<T>> {
+    let mut rows = rows.to_vec();
+    let [y, cb, cr, ..] = &mut *rows else {
+        panic!("a colour transform joins three rows");
+    };
+    colour(y, cb, cr);
+    rows
+}
+
+proptest! {
+    /// A line packed through its colour transform is the line the transform
+    /// in place and then the packer give, for three channels and for four,
+    /// on samples of any value and on samples near the range of a byte,
+    /// which the packers do not clamp.
+    #[test]
+    fn packing_through_a_colour_transform_is_the_transform_then_the_packing(
+        channels in 3usize..=4,
+        (ints, fixed, floats) in (0usize..40).prop_flat_map(|w| (
+            rows(prop_oneof![any::<i16>(), -200i16..200], w),
+            rows(prop_oneof![any::<i16>(), -6000i16..6000], w),
+            rows(-200.0f32..200.0, w),
+        )),
+    ) {
+        let (ints, fixed, floats) = (&ints[..channels], &fixed[..channels], &floats[..channels]);
+        prop_assert_eq!(packed(ints, rct_pack_int), packed(&coloured(ints, rct_i16), pack_int));
+        prop_assert_eq!(packed(fixed, ict_pack_fix), packed(&coloured(fixed, ict_i16), pack_fix));
+        prop_assert_eq!(packed(floats, ict_pack_f32), packed(&coloured(floats, ict_f32), pack_f32));
+    }
+}

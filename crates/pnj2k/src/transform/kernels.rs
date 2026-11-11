@@ -248,38 +248,107 @@ pub(crate) fn pack_f32(out: &mut [u8], rows: &[&[f32]], width: usize) {
     }
 }
 
+/// A 16-bit integer sample of an 8-bit component as a byte: level shifted
+/// and clamped.
+#[inline(always)]
+pub(crate) fn int_to_u8(v: i16) -> u8 {
+    (i32::from(v) + 128).clamp(0, 255) as u8
+}
+
 /// 16-bit integer samples of 8-bit components, no colour transform.
 pub(crate) fn pack_int(out: &mut [u8], rows: &[&[i16]], width: usize) {
     let n = rows.len();
     for (c, row) in rows.iter().enumerate() {
         for (x, &v) in row[..width].iter().enumerate() {
-            out[x * n + c] = (i32::from(v) + 128).clamp(0, 255) as u8;
+            out[x * n + c] = int_to_u8(v);
         }
     }
+}
+
+/// One pixel through the irreversible colour transform (T.800 G.3) in
+/// 16-bit fixed point: red, green and blue of luma `l` and chroma `u` and
+/// `v`.
+#[inline(always)]
+pub(crate) fn ict_pixel_i16(l: i16, u: i16, v: i16) -> [i16; 3] {
+    let r = l.wrapping_add(v).wrapping_add(mulhrs(v, Q_CR_R));
+    let g = l
+        .wrapping_sub(mulhrs(u, Q_CB_G))
+        .wrapping_sub(mulhrs(v, Q_CR_G));
+    let b = l.wrapping_add(u).wrapping_add(mulhrs(u, Q_CB_B));
+    [r, g, b]
 }
 
 /// The irreversible colour transform (T.800 G.3) on 16-bit fixed-point
 /// rows in place.
 pub(crate) fn ict_i16(y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
     for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
-        let (l, u, v) = (*y, *cb, *cr);
-        let r = l.wrapping_add(v).wrapping_add(mulhrs(v, Q_CR_R));
-        let g = l
-            .wrapping_sub(mulhrs(u, Q_CB_G))
-            .wrapping_sub(mulhrs(v, Q_CR_G));
-        let b = l.wrapping_add(u).wrapping_add(mulhrs(u, Q_CB_B));
-        (*y, *cb, *cr) = (r, g, b);
+        [*y, *cb, *cr] = ict_pixel_i16(*y, *cb, *cr);
     }
+}
+
+/// One pixel through the reversible colour transform (T.800 G.2) in 16
+/// bits: red, green and blue of luma `l` and chroma `u` and `v`.
+#[inline(always)]
+pub(crate) fn rct_pixel_i16(l: i16, u: i16, v: i16) -> [i16; 3] {
+    let g = l.wrapping_sub(u.wrapping_add(v) >> 2);
+    [v.wrapping_add(g), g, u.wrapping_add(g)]
 }
 
 /// The reversible colour transform (T.800 G.2) on 16-bit rows in place.
 pub(crate) fn rct_i16(y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
     for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
-        let g = y.wrapping_sub(cb.wrapping_add(*cr) >> 2);
-        let r = cr.wrapping_add(g);
-        let b = cb.wrapping_add(g);
-        (*y, *cb, *cr) = (r, g, b);
+        [*y, *cb, *cr] = rct_pixel_i16(*y, *cb, *cr);
     }
+}
+
+// The output stage with the colour transform: rows of luma and the two
+// chroma, and of any channel after them, to interleaved 8-bit samples.
+// Each gives the bytes its colour transform in place and then its packer
+// give, without the rows between: a line goes from the wavelet to the
+// pixels in one pass.
+
+/// A row's pixels from its colour and its other channels: `colour` gives
+/// pixel `x` its first three bytes, and `byte` each later channel's from
+/// its sample.
+#[inline(always)]
+fn pack_coloured<T: Copy>(
+    out: &mut [u8],
+    rows: &[&[T]],
+    width: usize,
+    colour: impl Fn(T, T, T) -> [u8; 3],
+    byte: impl Fn(T) -> u8,
+) {
+    let n = rows.len();
+    let [y, cb, cr, rest @ ..] = rows else {
+        panic!("{n} rows for a colour transform of three");
+    };
+    for (x, px) in out[..width * n].chunks_exact_mut(n).enumerate() {
+        px[..3].copy_from_slice(&colour(y[x], cb[x], cr[x]));
+        for (p, row) in px[3..].iter_mut().zip(rest) {
+            *p = byte(row[x]);
+        }
+    }
+}
+
+/// Floating-point samples of 8-bit components, the first three rows
+/// through [`ict_f32`].
+pub(crate) fn ict_pack_f32(out: &mut [u8], rows: &[&[f32]], width: usize) {
+    let colour = |l, u, v| ict_pixel_f32(l, u, v).map(f32_to_u8);
+    pack_coloured(out, rows, width, colour, f32_to_u8);
+}
+
+/// 16-bit fixed-point samples of 8-bit components, the first three rows
+/// through [`ict_i16`].
+pub(crate) fn ict_pack_fix(out: &mut [u8], rows: &[&[i16]], width: usize) {
+    let colour = |l, u, v| ict_pixel_i16(l, u, v).map(fix_to_u8);
+    pack_coloured(out, rows, width, colour, fix_to_u8);
+}
+
+/// 16-bit integer samples of 8-bit components, the first three rows
+/// through [`rct_i16`].
+pub(crate) fn rct_pack_int(out: &mut [u8], rows: &[&[i16]], width: usize) {
+    let colour = |l, u, v| rct_pixel_i16(l, u, v).map(int_to_u8);
+    pack_coloured(out, rows, width, colour, int_to_u8);
 }
 
 pub(crate) fn rct_i32(y: &mut [i32], cb: &mut [i32], cr: &mut [i32]) {
@@ -301,14 +370,20 @@ pub(crate) fn rct_i64(y: &mut [i64], cb: &mut [i64], cr: &mut [i64]) {
     }
 }
 
+/// One pixel through the irreversible colour transform (T.800 G.3) in
+/// floating point: red, green and blue of luma `l` and chroma `u` and `v`.
+#[inline(always)]
+pub(crate) fn ict_pixel_f32(l: f32, u: f32, v: f32) -> [f32; 3] {
+    [
+        l + 1.402 * v,
+        l - 0.344_136 * u - 0.714_136 * v,
+        l + 1.772 * u,
+    ]
+}
+
 pub(crate) fn ict_f32(y: &mut [f32], cb: &mut [f32], cr: &mut [f32]) {
     for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
-        let (l, u, v) = (*y, *cb, *cr);
-        (*y, *cb, *cr) = (
-            l + 1.402 * v,
-            l - 0.344_136 * u - 0.714_136 * v,
-            l + 1.772 * u,
-        );
+        [*y, *cb, *cr] = ict_pixel_f32(*y, *cb, *cr);
     }
 }
 

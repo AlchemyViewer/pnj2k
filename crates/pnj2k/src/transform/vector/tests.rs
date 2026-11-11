@@ -157,6 +157,15 @@ fn packing_what_is_not_a_sample_matches_its_scalar_form() {
                 pack_f32(level, &mut got, &refs, 40);
                 assert_eq!(got, want, "{channels} channels, odd in {at}, {level:?}");
             }
+            if channels < 3 {
+                continue;
+            }
+            kernels::ict_pack_f32(&mut want, &refs, 40);
+            for level in levels() {
+                let mut got = vec![0u8; 40 * channels];
+                ict_pack_f32(level, &mut got, &refs, 40);
+                assert_eq!(got, want, "{channels} coloured, odd in {at}, {level:?}");
+            }
         }
     }
 }
@@ -309,6 +318,55 @@ proptest! {
     }
 }
 
+/// Samples around the range of a byte, each channel's its own, so that a
+/// channel in another's byte of the pixel shows: 16-bit integers level
+/// shifted and clamped, and fixed point rounded half to even as well.
+#[test]
+fn short_packing_keeps_each_channel_in_its_byte() {
+    const WIDTH: usize = 40;
+    let whole = |c: usize, x: usize| ((x * 7 + c * 61) % 300) as i16 - 150;
+    for channels in 1..=4usize {
+        let ints: Vec<Vec<i16>> = (0..channels)
+            .map(|c| (0..WIDTH).map(|x| whole(c, x)).collect())
+            .collect();
+        let fixed: Vec<Vec<i16>> = (0..channels)
+            .map(|c| {
+                (0..WIDTH)
+                    .map(|x| (whole(c, x) << (kernels::FIX - 8)) + ((x * 11 + c) % 32) as i16)
+                    .collect()
+            })
+            .collect();
+
+        let refs: Vec<&[i16]> = ints.iter().map(|r| &**r).collect();
+        let mut want = vec![0u8; WIDTH * channels];
+        kernels::pack_int(&mut want, &refs, WIDTH);
+        for (x, px) in want.chunks_exact(channels).enumerate() {
+            for (c, &byte) in px.iter().enumerate() {
+                assert_eq!(i32::from(byte), (i32::from(ints[c][x]) + 128).clamp(0, 255));
+            }
+        }
+        for level in levels() {
+            let mut got = vec![0u8; WIDTH * channels];
+            pack_i16(level, &mut got, &refs, WIDTH);
+            assert_eq!(got, want, "{channels} channels, {level:?}");
+        }
+
+        let refs: Vec<&[i16]> = fixed.iter().map(|r| &**r).collect();
+        let mut want = vec![0u8; WIDTH * channels];
+        kernels::pack_fix(&mut want, &refs, WIDTH);
+        for (x, px) in want.chunks_exact(channels).enumerate() {
+            for (c, &byte) in px.iter().enumerate() {
+                assert_eq!(byte, kernels::fix_to_u8(fixed[c][x]));
+            }
+        }
+        for level in levels() {
+            let mut got = vec![0u8; WIDTH * channels];
+            pack_fix(level, &mut got, &refs, WIDTH);
+            assert_eq!(got, want, "{channels} channels, fixed point, {level:?}");
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn fixed_point_steps_match_their_scalar_form(
@@ -395,5 +453,51 @@ proptest! {
             pack_fix(level, &mut got, &refs, width);
             prop_assert_eq!(&got, &want, "{:?}", level);
         }
+    }
+}
+
+/// Four rows of `width` samples: luma, the two chroma and one channel
+/// more.
+fn rows<T: std::fmt::Debug>(
+    sample: impl Strategy<Value = T>,
+    width: usize,
+) -> impl Strategy<Value = Vec<Vec<T>>> {
+    proptest::collection::vec(proptest::collection::vec(sample, width), 4)
+}
+
+/// Holds a packer through a colour transform, at every level, to its
+/// scalar form's pixels of `rows`.
+fn check_coloured<T>(
+    rows: &[Vec<T>],
+    kernel: fn(Level, &mut [u8], &[&[T]], usize),
+    scalar: fn(&mut [u8], &[&[T]], usize),
+) -> Result<(), TestCaseError> {
+    let width = rows[0].len();
+    let refs: Vec<&[T]> = rows.iter().map(|r| &**r).collect();
+    let mut want = vec![0u8; width * rows.len()];
+    scalar(&mut want, &refs, width);
+    for level in levels() {
+        let mut got = vec![0u8; width * rows.len()];
+        kernel(level, &mut got, &refs, width);
+        prop_assert_eq!(&got, &want, "{:?}", level);
+    }
+    Ok(())
+}
+
+proptest! {
+    /// Three channels and four, on samples of any value and on samples
+    /// near the range of a byte, which the packers do not clamp.
+    #[test]
+    fn packing_through_a_colour_transform_matches_its_scalar_form(
+        channels in 3usize..=4,
+        (ints, fixed, floats) in (0usize..70).prop_flat_map(|w| (
+            rows(prop_oneof![any::<i16>(), -200i16..200], w),
+            rows(prop_oneof![any::<i16>(), -6000i16..6000], w),
+            rows(-200.0f32..200.0, w),
+        )),
+    ) {
+        check_coloured(&ints[..channels], rct_pack_i16, kernels::rct_pack_int)?;
+        check_coloured(&fixed[..channels], ict_pack_fix, kernels::ict_pack_fix)?;
+        check_coloured(&floats[..channels], ict_pack_f32, kernels::ict_pack_f32)?;
     }
 }

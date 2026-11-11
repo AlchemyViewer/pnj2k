@@ -116,8 +116,17 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
             (ENTRIES * size_of::<f64>(), 1, 1)
         }
         "output8" => (SAMPLES, 1, 1),
-        "line16" => (WIDTH as usize * size_of::<i16>(), 1, 1),
-        "line_float" => (WIDTH as usize * size_of::<f32>(), 1, 1),
+        // Three channels the colour transform joins, of which the decode
+        // asks for one: see `lone_channel`.
+        "line16" | "line_float" => {
+            params = params.colour_transform(Some(true));
+            let sample = if case == "line16" {
+                size_of::<i16>()
+            } else {
+                size_of::<f32>()
+            };
+            (WIDTH as usize * sample, 1, 3)
+        }
         "mixed_pixels" => {
             params = params
                 .colour_transform(Some(false))
@@ -163,6 +172,18 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
     )
 }
 
+/// Whether the case decodes the first channel alone of three that the
+/// colour transform joins.
+///
+/// A decode of every channel packs each line into the pixels from where
+/// the wavelet holds it, and allocates no line. The transform of a channel
+/// decoded without the others runs in place on a line of each, which the
+/// decoder copies out of the wavelet: those lines are the allocation the
+/// case fails.
+fn lone_channel(case: &str) -> bool {
+    matches!(case, "line16" | "line_float")
+}
+
 #[test]
 fn sample_allocation_failures_are_recoverable() {
     let executable = std::env::current_exe().unwrap();
@@ -206,7 +227,10 @@ fn sample_allocation_failure_child() {
     };
     let (data, size, occurrence) = input(&case);
     let cs = Codestream::parse(&data, Mode::Strict).unwrap();
-    let req = DecodeRequest::new().srgb(case == "icc");
+    let mut req = DecodeRequest::new().srgb(case == "icc");
+    if lone_channel(&case) {
+        req = req.components(0..1);
+    }
     let expected = Decoder::new().decode(&cs, &data, &req).unwrap();
     let mut decoder = Decoder::new();
     MATCHES_LEFT.store(occurrence, Ordering::Relaxed);

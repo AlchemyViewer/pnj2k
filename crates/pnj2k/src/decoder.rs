@@ -1958,7 +1958,12 @@ fn pull_lines(
                 usize::from(comps.end)
             };
             let rect = rect_of(parts, usize::from(comps.start));
+            let straight = parts.straight(comps, mct);
             for y in rect.y0..rect.y1 {
+                if let Some(path) = straight {
+                    parts.pixels_straight(path, target, comps, mct, y, ctx)?;
+                    continue;
+                }
                 for c in first..last {
                     parts.pull(c, y, ctx)?;
                 }
@@ -2130,6 +2135,31 @@ fn copy_line<T: Lane>(dst: &mut Vec<T>, src: &[T]) -> Result<(), Error> {
     Ok(())
 }
 
+/// The bytes of line `y` of `rect` in a target of pixels, `channels` to a
+/// pixel, or `None` for a target of planes.
+fn pixel_row<'t>(
+    target: &'t mut Target<'_>,
+    channels: usize,
+    rect: Rect,
+    y: u32,
+) -> Option<&'t mut [u8]> {
+    let Target::Pixels {
+        out,
+        stride,
+        height,
+        x0,
+        y0,
+        flip,
+        ..
+    } = target
+    else {
+        return None;
+    };
+    let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
+    let start = row * *stride + (rect.x0 - *x0) as usize * channels;
+    Some(&mut out[start..start + rect.width() as usize * channels])
+}
+
 impl Parts<'_> {
     fn rect(&self, c: usize) -> Rect {
         match self.paths[c] {
@@ -2195,6 +2225,72 @@ impl Parts<'_> {
         }
     }
 
+    /// The path the channels of `comps` share, where a line of each can go
+    /// from its chain into the pixels with no copy between.
+    ///
+    /// That is where one vector packer takes every channel, and the colour
+    /// transform, where there is one, joins the first three of them and no
+    /// component besides.
+    fn straight(&self, comps: &Range<u16>, mct: bool) -> Option<Path> {
+        let (first, last) = (usize::from(comps.start), usize::from(comps.end));
+        let channels = self.paths.get(first..last)?;
+        let path = *channels.first()?;
+        let packed = matches!(path, Path::Irr32 | Path::Irr16 | Path::Rev16);
+        let shared = channels.iter().all(|&p| p == path);
+        let joined = !mct || (first == 0 && channels.len() >= 3);
+        (packed && shared && joined && channels.len() <= MAX_CHANNELS).then_some(path)
+    }
+
+    /// Pulls line `y` of each channel and writes the lines into the pixels
+    /// from where their chains hold them, through the colour transform
+    /// where `mct`, along the `path` that [`straight`](Self::straight) gave.
+    fn pixels_straight(
+        &mut self,
+        path: Path,
+        target: &mut Target<'_>,
+        comps: &Range<u16>,
+        mct: bool,
+        y: u32,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), Error> {
+        let (first, last) = (usize::from(comps.start), usize::from(comps.end));
+        let channels = last - first;
+        let rect = self.rect(first);
+        let width = rect.width() as usize;
+        let level = self.level;
+        if path == Path::Irr32 {
+            let mut rows: [&[f32]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
+            for (row, chain) in rows.iter_mut().zip(&mut self.chains_f[first..last]) {
+                *row = chain.line(y, &pipeline::IRR_F32, ctx)?;
+            }
+            let Some(dst) = pixel_row(target, channels, rect, y) else {
+                return Ok(());
+            };
+            if mct {
+                vector::ict_pack_f32(level, dst, &rows[..channels], width);
+            } else {
+                vector::pack_f32(level, dst, &rows[..channels], width);
+            }
+            return Ok(());
+        }
+        let ops = self.ops16(first);
+        let mut rows: [&[i16]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
+        for (row, chain) in rows.iter_mut().zip(&mut self.chains16[first..last]) {
+            *row = chain.line(y, ops, ctx)?;
+        }
+        let Some(dst) = pixel_row(target, channels, rect, y) else {
+            return Ok(());
+        };
+        let rows = &rows[..channels];
+        match (path, mct) {
+            (Path::Irr16, true) => vector::ict_pack_fix(level, dst, rows, width),
+            (Path::Irr16, false) => vector::pack_fix(level, dst, rows, width),
+            (_, true) => vector::rct_pack_i16(level, dst, rows, width),
+            (_, false) => vector::pack_i16(level, dst, rows, width),
+        }
+        Ok(())
+    }
+
     /// Writes line `y` of the channels into the pixels.
     fn pixels(
         &mut self,
@@ -2203,23 +2299,11 @@ impl Parts<'_> {
         rect: Rect,
         y: u32,
     ) -> Result<(), Error> {
-        let Target::Pixels {
-            out,
-            stride,
-            height,
-            x0,
-            y0,
-            flip,
-            ..
-        } = target
-        else {
-            return Ok(());
-        };
         let channels = comps.len();
         let width = rect.width() as usize;
-        let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
-        let start = row * *stride + (rect.x0 - *x0) as usize * channels;
-        let dst = &mut out[start..start + width * channels];
+        let Some(dst) = pixel_row(target, channels, rect, y) else {
+            return Ok(());
+        };
         let first = usize::from(comps.start);
         let all = |p: Path| (first..first + channels).all(|c| self.paths[c] == p);
         if all(Path::Irr32) {

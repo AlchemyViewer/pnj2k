@@ -206,6 +206,15 @@ stride and row order. Wider pixel formats, other component depths or sizes,
 and JP2 palettes or channel definitions use component planes first, then
 interleave through `output.rs`.
 
+Where one vector packer takes every channel of the pixels, a line goes
+from the wavelet into them in one pass: the packer reads each component's
+line where its chain holds it, runs the colour transform on sixteen
+pixels in registers and stores each pixel as one word, a channel in each
+byte. Otherwise, as for channels on different paths, for one channel
+decoded without the others its colour transform joins, and for planes,
+the lines are copied out of the chains and the transform runs on the
+copies in place.
+
 Upsampling replicates samples to the image's dimensions. For sRGB output,
 palette lookup and channel definitions first form the channels. `colour.rs`
 then converts sYCC or a restricted ICC profile to sRGB using `f64`.

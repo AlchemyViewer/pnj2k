@@ -1146,6 +1146,53 @@ fn crop(px: &[u8], width: u32, channels: usize, (x, y, w, h): (u32, u32, u32, u3
     out
 }
 
+/// A decode of every channel packs each line into the pixels from where
+/// the wavelet holds it, through the colour transform on its way. For a
+/// channel decoded alone, the transform runs in place on lines copied out
+/// of the wavelet. Each gives the other's samples: for both wavelets and
+/// the 9/7 in fixed point, with a fourth channel and without, at full size
+/// and reduced.
+#[test]
+fn a_channel_decoded_alone_is_the_channel_of_the_whole() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let mut decoder = Decoder::new();
+    for (width, height, channels) in [(200u32, 137u32, 3u8), (83, 41, 4)] {
+        let px = busy_image(width, height, channels, width ^ height);
+        let n = usize::from(channels);
+        let image = ImageRef::new(&px, width, height, width as usize * n, channels);
+        for (reversible, fixed) in [(false, false), (false, true), (true, false)] {
+            let params = EncodeParams::second_life()
+                .into_builder()
+                .reversible(reversible)
+                .build()
+                .unwrap();
+            let bytes = Encoder::new(params).encode(&image).unwrap();
+            let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+            for reduce in 0..=cs.min_levels().min(2) {
+                let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
+                let full = decoder.decode(&cs, &bytes, &whole).unwrap();
+                let full = full.as_u8().unwrap();
+                for c in 0..u16::from(channels) {
+                    let alone = whole.clone().components(c..=c);
+                    let part = decoder.decode(&cs, &bytes, &alone).unwrap();
+                    let want: Vec<u8> = full
+                        .iter()
+                        .skip(usize::from(c))
+                        .step_by(n)
+                        .copied()
+                        .collect();
+                    assert!(
+                        part.as_u8() == Some(&*want),
+                        "{width}x{height}x{channels}, reversible {reversible}, fixed {fixed}, \
+                         reduce {reduce}: channel {c} differs"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A region decodes to the pixels and samples a whole decode gives there,
 /// exactly, for both wavelets and every sample type the transform runs
 /// in, at every reduction, for regions at the corners, astride code-block
