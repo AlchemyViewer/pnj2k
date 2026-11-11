@@ -13,9 +13,14 @@ The first release.
 - `probe`, `Codestream`, `Decoder` and `DecodeRequest` decode Part 1
   codestreams and JP2 files to interleaved 8- or 16-bit pixels (`Image`
   or the caller's buffer through `ImageMut`) or component planes (`Planes`).
-  Requests select reduced resolution, a layer limit, a component range,
-  flipped rows and an optional 16-bit fixed-point 9/7 transform.
-  Decoding supports cancellation.
+  Requests select reduced resolution, a layer limit, a component range
+  and flipped rows. Decoding supports cancellation.
+- The 9/7 wavelet of components of up to 8 bits in 16-bit fixed point, a
+  decode's default: faster than floating point and within about a code
+  value of it, though outside the tightest limits of ITU-T T.803.
+  `DecodeRequest::fixed_point(false)` asks for floating point, as do
+  `PNJ2K_FLOATING_POINT` in C and `pnj2k decode --floating-point`; the
+  compliance statement's claims are made with it.
 - `Codestream::decoded_shape`, giving a `DecodedShape`: the pixel format
   and size a decode gives, from the headers alone.
 - `probe_with_limits`, a probe under the `Limits` a parse is given
@@ -132,11 +137,13 @@ The first release.
 
 ### C API
 
-- `pnj2k.h`, ABI 3 (`pnj2k_abi_version`, `PNJ2K_ABI_VERSION`), with the
+- `pnj2k.h`, ABI 4 (`pnj2k_abi_version`, `PNJ2K_ABI_VERSION`), with the
   structs' layouts of 64-bit targets, the only ones the library builds for.
   ABI 3 made a zeroed `pnj2k_encode_params` Part 1's defaults, rather than
   Second Life's upload profile, which `preset` set to
-  `PNJ2K_PRESET_SECOND_LIFE` keeps.
+  `PNJ2K_PRESET_SECOND_LIFE` keeps. ABI 4 made fixed point a decode's
+  default, and its flag of value 2 `PNJ2K_FLOATING_POINT` where it was
+  `PNJ2K_FIXED_POINT`.
 - The decoder: `pnj2k_probe` and `pnj2k_probe_with_limits`; decoders with
   an optional allocator (`pnj2k_decoder_new`, `pnj2k_decoder_free`);
   `pnj2k_decode` and `pnj2k_decode_planes`, into a caller's buffer and
@@ -180,8 +187,10 @@ The first release.
   bits, flags, colour specifications and resolutions among it) and reach,
   as text or JSON, with optional layer ends.
 - `pnj2k decode`, to PNG, PGM, PPM, PNM or PAM at 8 or 16 bits per sample,
-  with a reduction, a layer count, a component range, strict mode, fixed
-  point, conversion to sRGB (`--srgb`) and upsampling (`--upsample`).
+  with a reduction, a layer count, a component range, strict mode,
+  floating point (`--floating-point`), conversion to sRGB (`--srgb`) and
+  upsampling (`--upsample`), on every core unless `--threads` says
+  otherwise.
 - `pnj2k encode`, from PNG, PGM, PPM or PAM images of 8 or 16 bits per
   sample, or PGX components, to codestreams or JP2 files, with Part 1's
   defaults or Second Life's upload profile (`--second-life`) and every

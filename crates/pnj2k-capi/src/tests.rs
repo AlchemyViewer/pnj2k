@@ -2130,6 +2130,56 @@ fn threads_decode_as_the_callers_thread_does() {
     }
 }
 
+/// A decode with no flag runs the 9/7 wavelet in fixed point, as a
+/// `DecodeRequest` does by default, and with `PNJ2K_FLOATING_POINT` in
+/// floating point: each gives the pixels the Rust decoder gives for it, and
+/// the two are not the same.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn the_wavelet_is_in_fixed_point_unless_the_flag_asks_for_floating_point() {
+    let (w, h) = (96u32, 64u32);
+    let px = gradient(w, h, false);
+    let enc = Enc::new();
+    let mut buf = buffer();
+    // SAFETY: valid encoder, source and buffer.
+    let s = unsafe { pnj2k_encode(enc.0, &source(&px, w, h, 3), null(), &raw mut buf) };
+    assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+    let bytes = contents(&buf);
+    // SAFETY: the buffer an encode filled.
+    unsafe { pnj2k_buffer_free(&raw mut buf) };
+    let dec = Dec::new();
+    let decode = |flags: u32| {
+        let mut p = params();
+        p.flags = flags;
+        let mut out = vec![0u8; (w * h * 3) as usize];
+        let mut img = image(&mut out);
+        // SAFETY: valid decoder, data, params and image.
+        let s = unsafe {
+            pnj2k_decode(
+                dec.0,
+                bytes.as_ptr(),
+                bytes.len(),
+                &raw const p,
+                &raw mut img,
+            )
+        };
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        out
+    };
+    let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient).unwrap();
+    let rust = |req: &pnj2k::DecodeRequest<'_>| {
+        let image = pnj2k::Decoder::new().decode(&cs, &bytes, req).unwrap();
+        image.as_u8().unwrap().to_vec()
+    };
+    let (fixed, floating) = (decode(0), decode(PNJ2K_FLOATING_POINT));
+    assert_eq!(fixed, rust(&pnj2k::DecodeRequest::new()));
+    assert_eq!(
+        floating,
+        rust(&pnj2k::DecodeRequest::new().fixed_point(false))
+    );
+    assert_ne!(fixed, floating, "the flag changed nothing");
+}
+
 #[test]
 fn encodes_decode_back() {
     let (w, h) = (40u32, 24u32);
@@ -2309,7 +2359,7 @@ fn bad_encode_arguments_are_refused() {
 #[test]
 fn encode_and_decode_flags_are_apart() {
     let decode =
-        PNJ2K_FLIP_ROWS | PNJ2K_FIXED_POINT | PNJ2K_FLOAT_PLANES | PNJ2K_SRGB | PNJ2K_UPSAMPLE;
+        PNJ2K_FLIP_ROWS | PNJ2K_FLOATING_POINT | PNJ2K_FLOAT_PLANES | PNJ2K_SRGB | PNJ2K_UPSAMPLE;
     let encode = PNJ2K_ENCODE_REVERSIBLE
         | PNJ2K_ENCODE_FLIP_ROWS
         | PNJ2K_ENCODE_PACKET_LENGTHS
@@ -2320,7 +2370,7 @@ fn encode_and_decode_flags_are_apart() {
     let enc = Enc::new();
     for flag in [
         PNJ2K_FLIP_ROWS,
-        PNJ2K_FIXED_POINT,
+        PNJ2K_FLOATING_POINT,
         PNJ2K_FLOAT_PLANES,
         PNJ2K_SRGB,
         PNJ2K_UPSAMPLE,

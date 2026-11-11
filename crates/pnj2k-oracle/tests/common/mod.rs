@@ -104,7 +104,11 @@ pub(crate) fn decode_with_reach(
     reduce: u8,
 ) -> Result<(Pixels, Reach), pnj2k::Error> {
     let cs = Codestream::parse(data, Mode::Lenient)?;
-    let decoded = decoder.decode_planes(&cs, data, &DecodeRequest::new().reduce(reduce))?;
+    let decoded = decoder.decode_planes(
+        &cs,
+        data,
+        &DecodeRequest::new().fixed_point(false).reduce(reduce),
+    )?;
     let planes = decoded.planes();
     let (w, h) = (planes[0].width(), planes[0].height());
     let channels = planes.len();

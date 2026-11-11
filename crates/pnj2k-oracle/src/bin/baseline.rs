@@ -242,7 +242,7 @@ fn decoders(only: Option<&[String]>) -> Result<Vec<Box<dyn Decoder>>, String> {
     let mut list: Vec<Box<dyn Decoder>> = vec![
         Box::<OpenJpeg>::default(),
         Box::<pnj2k_codec::Pnj2k>::default(),
-        Box::new(pnj2k_codec::Pnj2k::fixed_point()),
+        Box::new(pnj2k_codec::Pnj2k::floating()),
     ];
     if only.is_some_and(|names| names.iter().any(|n| n == "pnj2k-fresh")) {
         list.push(Box::new(pnj2k_codec::Pnj2k::fresh()));

@@ -56,7 +56,7 @@ proptest! {
             .map_err(|e| TestCaseError::fail(format!("parse: {e}")))?;
         let mut dec = Decoder::new();
         for reduce in 0..=cs.min_levels().min(1) {
-            let ours = dec.decode_planes(&cs, &bytes, &DecodeRequest::new().reduce(reduce));
+            let ours = dec.decode_planes(&cs, &bytes, &DecodeRequest::new().fixed_point(false).reduce(reduce));
             // At reduced resolution, a subsampled component can have no samples.
             // pnj2k returns an empty plane; OpenJPEG can fail to decode it.
             // OpenJPEG also derives reduced dimensions from the component's

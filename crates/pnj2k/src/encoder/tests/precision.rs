@@ -34,7 +34,7 @@ fn round_trip(
     assert_eq!(cs.components()[0].precision, bits);
     assert_eq!(cs.components()[0].signed, signed);
     let planes = Decoder::new()
-        .decode_planes(&cs, &bytes, &DecodeRequest::new())
+        .decode_planes(&cs, &bytes, &request())
         .unwrap();
     let p = &planes.planes()[0];
     let got = (0..h)

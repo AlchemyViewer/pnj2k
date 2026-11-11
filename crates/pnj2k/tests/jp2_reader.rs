@@ -209,7 +209,10 @@ fn run(mode: Mode) -> (Vec<String>, bool) {
         } else {
             PixelFormat::Gray8
         };
-        let req = DecodeRequest::new().srgb(true).format(format);
+        let req = DecodeRequest::new()
+            .fixed_point(false)
+            .srgb(true)
+            .format(format);
         let image = Codestream::parse(&data, mode).and_then(|cs| decoder.decode(&cs, &data, &req));
         let image = match image {
             Ok(image) => image,
@@ -266,7 +269,10 @@ fn regions_of_an_upsampled_decode_are_the_whole_cropped() {
     let cs = Codestream::parse(&data, Mode::Strict).unwrap();
     let mut decoder = Decoder::new();
     for reduce in [0, 1, 3] {
-        let whole = DecodeRequest::new().srgb(true).reduce(reduce);
+        let whole = DecodeRequest::new()
+            .fixed_point(false)
+            .srgb(true)
+            .reduce(reduce);
         let image = decoder.decode(&cs, &data, &whole).unwrap();
         let w = image.width() as usize;
         let px = image.as_u8().unwrap();

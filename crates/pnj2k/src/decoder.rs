@@ -68,7 +68,9 @@ pub struct DecodeRequest<'a> {
     flip_rows: bool,
     layers: Option<u16>,
     float_planes: bool,
-    fixed_point: bool,
+    /// Whether the 9/7 wavelet runs in floating point where fixed point
+    /// would do.
+    floating: bool,
     cancel: Option<&'a AtomicBool>,
     region: Option<(u32, u32, u32, u32)>,
     executor: Option<Exec<'a>>,
@@ -90,7 +92,9 @@ impl std::fmt::Debug for Exec<'_> {
 
 impl<'a> DecodeRequest<'a> {
     /// The whole image, every component, at full resolution, in the pixel
-    /// format the components suggest.
+    /// format the components suggest, on the caller's thread, the 9/7
+    /// wavelet in [fixed point](Self::fixed_point) where that holds its
+    /// samples.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -158,15 +162,28 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Runs the irreversible (9/7) wavelet in 16-bit fixed point, rather
-    /// than 32-bit floating point, for components of up to 8 bits: twice the
-    /// samples per vector instruction. Its samples lie within about a code
-    /// value of the floating point's, an error of about 0.12 code values
-    /// RMS, which is outside the tightest limits ITU-T T.803 sets for
-    /// conformance. Deeper components always use floating point.
+    /// Runs the irreversible (9/7) wavelet of components of up to 8 bits in
+    /// 16-bit fixed point, as a decode does by default, or in 32-bit
+    /// floating point where `fixed` is false.
+    ///
+    /// Fixed point has twice the samples per vector instruction and is
+    /// the faster. Its samples lie within about a code value of the
+    /// floating point's, an error of about 0.12 code values RMS, which is
+    /// outside the tightest limits ITU-T T.803 sets for conformance: a
+    /// decode held to those asks for floating point. Deeper components
+    /// always use floating point, as do
+    /// [floating-point planes](Self::float_planes).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// // The 9/7 wavelet in floating point, as T.803's limits ask.
+    /// let req = pnj2k::DecodeRequest::new().fixed_point(false);
+    /// # let _ = req;
+    /// ```
     #[must_use]
     pub fn fixed_point(mut self, fixed: bool) -> Self {
-        self.fixed_point = fixed;
+        self.floating = !fixed;
         self
     }
 
@@ -411,7 +428,7 @@ impl CachedRequest {
             format: req.format,
             layers: req.layers,
             float_planes: req.float_planes,
-            fixed_point: req.fixed_point,
+            fixed_point: !req.floating,
             region: req.region,
             threads: req.threads(),
             srgb: req.srgb,
@@ -998,8 +1015,9 @@ impl Decoder {
     /// Complete reversible inputs reconstruct exactly within the supported
     /// code-block precision. For code-blocks deeper than 62 bit-planes, lower
     /// passes are discarded in either mode without a warning. Irreversible
-    /// decoding is approximate; [fixed point](DecodeRequest::fixed_point)
-    /// uses an integer approximation of the irreversible wavelet.
+    /// decoding is approximate, and by default uses an integer
+    /// approximation of the irreversible wavelet for components of up to 8
+    /// bits ([fixed point](DecodeRequest::fixed_point)).
     ///
     /// Where the request [upsamples](DecodeRequest::upsample), every plane
     /// is at the image's size. A component subsampled so far that it holds
@@ -2174,7 +2192,7 @@ fn path_of(cp: &CompParams, precision: u8, req: &DecodeRequest<'_>) -> Path {
         } else {
             Path::Deep
         }
-    } else if precision <= NARROW_PRECISION && req.fixed_point && !req.float_planes {
+    } else if precision <= NARROW_PRECISION && !req.floating && !req.float_planes {
         Path::Irr16
     } else if precision <= IRR32_PRECISION {
         Path::Irr32

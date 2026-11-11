@@ -435,6 +435,7 @@ fn run(mode: Mode) -> Vec<String> {
         let data = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let planes = Codestream::parse(&data, mode).and_then(|cs| {
             let req = DecodeRequest::new()
+                .fixed_point(false)
                 .reduce(case.reduce)
                 .components(0..case.limits.len() as u16);
             decoder.decode_planes(&cs, &data, &req)
@@ -498,6 +499,7 @@ fn class_0_component(
             .iter()
             .all(|c| (c.dx, c.dy, c.precision) == (first.dx, first.dy, first.precision));
     let req = DecodeRequest::new()
+        .fixed_point(false)
         .reduce(reduce)
         .components(if joined { 0..3 } else { 0..1 })
         .float_planes(true);
@@ -640,12 +642,20 @@ fn decoded_shape_is_the_shape_decodes_give() {
             continue;
         };
         let n = cs.components().len() as u16;
-        let mut requests = vec![DecodeRequest::new(), DecodeRequest::new().components(0..1)];
+        let mut requests = vec![
+            DecodeRequest::new().fixed_point(false),
+            DecodeRequest::new().fixed_point(false).components(0..1),
+        ];
         if n > 1 {
-            requests.push(DecodeRequest::new().components(1..n));
-            requests.push(DecodeRequest::new().format(PixelFormat::Rgba8));
+            requests.push(DecodeRequest::new().fixed_point(false).components(1..n));
             requests.push(
                 DecodeRequest::new()
+                    .fixed_point(false)
+                    .format(PixelFormat::Rgba8),
+            );
+            requests.push(
+                DecodeRequest::new()
+                    .fixed_point(false)
                     .components(0..1)
                     .format(PixelFormat::Gray16),
             );
@@ -758,7 +768,7 @@ fn regions_decode_as_whole_images_cropped() {
             continue;
         };
         for reduce in 0..=cs.min_levels() {
-            let whole = DecodeRequest::new().reduce(reduce);
+            let whole = DecodeRequest::new().fixed_point(false).reduce(reduce);
             let Ok(full) = decoder.decode_planes(&cs, &data, &whole) else {
                 continue;
             };
@@ -860,7 +870,7 @@ fn threaded_decodes_match_one_thread() {
                 continue;
             };
             for reduce in 0..=cs.min_levels() {
-                let whole = DecodeRequest::new().reduce(reduce);
+                let whole = DecodeRequest::new().fixed_point(false).reduce(reduce);
                 let (w, h) = reduced_size(&cs, reduce);
                 let requests = [
                     whole.clone(),

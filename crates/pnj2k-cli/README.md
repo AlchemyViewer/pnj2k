@@ -102,9 +102,12 @@ Options:
   otherwise. Samples are scaled to it with rounding, and signed samples
   offset by half their range.
 - `--strict` decodes in strict mode.
-- `--fixed-point` runs the irreversible (9/7) wavelet in 16-bit fixed point
-  for components of up to 8 bits: faster, and within about a code value of
-  floating point.
+- `--floating-point` runs the irreversible (9/7) wavelet in 32-bit
+  floating point for components of up to 8 bits, rather than the 16-bit
+  fixed point a decode runs it in by default: slower, within about a code
+  value of it, and what the tightest limits of ITU-T T.803 ask.
+- `--threads N` decodes on N threads. By default a decode takes as many as
+  the machine runs at once; the image is the same on any number.
 - `--srgb` converts a JP2 file's colours to sRGB, and its grey to sRGB's
   greyscale, as its first colour specification says: from sYCC and from
   restricted ICC profiles (monochrome and three-component matrix-based

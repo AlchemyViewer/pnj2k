@@ -97,6 +97,13 @@ ABI 3 changed what a zeroed `pnj2k_encode_params` means, from Second
 Life's upload profile to Part 1's defaults: a program built for ABI 2 sets
 `preset` to `PNJ2K_PRESET_SECOND_LIFE` to keep the profile.
 
+ABI 4 changed what a decode does with no flag set, and the meaning of the
+flag of value 2. A decode now runs the irreversible wavelet of components
+of up to 8 bits in 16-bit fixed point by default, and the flag, once
+`PNJ2K_FIXED_POINT`, is `PNJ2K_FLOATING_POINT`: a program built for ABI 3
+that set it now sets nothing, and one that did not sets
+`PNJ2K_FLOATING_POINT` to keep floating point.
+
 The layouts are those of 64-bit targets, and the library builds for no
 other. Each struct's size is a multiple of 8 with no padding: what would be
 padding is a field named `reserved`. Every size and field offset is fixed,
@@ -243,7 +250,7 @@ allocated.
 | `reduce` | resolution levels to discard: each side halved that many times, rounding up | full resolution |
 | `first_component`, `component_count` | the components to decode, in order | every one |
 | `format` | a `pnj2k_pixel_format` | the format the components suggest |
-| `flags` | `PNJ2K_FLIP_ROWS` (last row first), `PNJ2K_FIXED_POINT` (16-bit 9/7), `PNJ2K_FLOAT_PLANES`, `PNJ2K_SRGB` (a JP2 file's colours to sRGB), `PNJ2K_UPSAMPLE` (subsampled components to the image's size) | none |
+| `flags` | `PNJ2K_FLIP_ROWS` (last row first), `PNJ2K_FLOATING_POINT` (the 9/7 of components of up to 8 bits in 32-bit floating point, not the default 16-bit fixed point), `PNJ2K_FLOAT_PLANES`, `PNJ2K_SRGB` (a JP2 file's colours to sRGB), `PNJ2K_UPSAMPLE` (subsampled components to the image's size) | none |
 | `layers` | the most quality layers | all of them |
 | `region_x`, `region_y`, `region_width`, `region_height` | a rectangle of the image as decoded, in the first component's samples (the image's pixels where the decode upsamples), clipped to the image; tiles it misses are not read | the whole image (width and height both 0) |
 | `threads` | the threads to spread the decode over, the caller's among them, giving what a decode on the caller's alone gives, and at most as many as the machine runs at once; the decoder starts them for each decode, or with the crate's `parallel` feature keeps a pool | the caller's thread alone (0 or 1) |
@@ -373,8 +380,10 @@ is the same.
 
 `pnj2k_decode_planes` and `pnj2k_codestream_decode_planes` return each
 requested component's decoded samples at its own size, precision and
-signedness, including components deeper than 16 bits. These samples are
-exact unless `PNJ2K_FIXED_POINT` requests the approximate transform.
+signedness, including components deeper than 16 bits. Samples of the
+reversible wavelet are exact. The irreversible wavelet of components of up
+to 8 bits runs in 16-bit fixed point unless `PNJ2K_FLOATING_POINT` asks
+for floating point.
 With `PNJ2K_UPSAMPLE`, every plane has the image size.
 `*out` is NULL after every failure.
 

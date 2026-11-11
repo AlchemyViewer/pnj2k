@@ -148,7 +148,7 @@ fn layers_land_on_their_targets_across_tiles() {
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let mut last = 0.0;
     for l in 1..=3 {
-        let req = DecodeRequest::new()
+        let req = request()
             .layers(l)
             .format(PixelFormat::from_channels(3, 8).unwrap());
         let img = Decoder::new().decode(&cs, &bytes, &req).unwrap();
@@ -209,7 +209,7 @@ fn planar_round_trip(
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     assert_eq!(cs.components().len(), comps.len());
     let planes = Decoder::new()
-        .decode_planes(&cs, &bytes, &DecodeRequest::new())
+        .decode_planes(&cs, &bytes, &request())
         .unwrap();
     planes
         .planes()

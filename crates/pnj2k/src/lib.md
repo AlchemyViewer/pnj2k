@@ -60,8 +60,9 @@ pnj2k::Decoder::new().decode_into(&cs, &bytes, &req, out)?;
 [`Decoder::decode_planes`] returns each requested component's decoded
 samples without pixel-format scaling, at its own size, precision and signedness. It supports
 subsampled, signed and deep components that pixel formats cannot represent.
-Fixed-point decoding uses the approximation documented by
-[`DecodeRequest::fixed_point`].
+For components of up to 8 bits a decode runs the irreversible wavelet in
+16-bit fixed point, the approximation [`DecodeRequest::fixed_point`]
+documents, unless that asks for floating point.
 
 ```rust
 let grey = vec![128u8; 8 * 8];
@@ -256,7 +257,8 @@ Its pixels, warnings and errors are those of a decode on one thread. An
 [`Executor`] supplies the threads: [`ScopedThreads`] starts them
 for each tile, and with the `parallel` feature a rayon pool keeps them,
 so the repeated decodes into a caller's buffer described above also
-allocate nothing on the pool.
+allocate nothing on the pool, but for the block rayon's own queue takes
+for every 63rd job handed to a pool from outside it.
 
 ```rust
 # let grey = vec![128u8; 256 * 256];

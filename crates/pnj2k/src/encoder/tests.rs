@@ -24,6 +24,12 @@ fn texture(w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
     out
 }
 
+/// A request for a decode in floating point: these tests measure the
+/// encoder, through the decoder that adds the least of its own.
+fn request() -> DecodeRequest<'static> {
+    DecodeRequest::new().fixed_point(false)
+}
+
 fn decode_all(bytes: &[u8], reduce: u8) -> (Vec<u8>, u32, u32) {
     decode_in(bytes, reduce, Mode::Strict)
 }
@@ -32,7 +38,7 @@ fn decode_in(bytes: &[u8], reduce: u8, mode: Mode) -> (Vec<u8>, u32, u32) {
     let cs = Codestream::parse(bytes, mode).expect("parses");
     let channels = cs.components().len().min(4) as u16;
     let format = PixelFormat::from_channels(usize::from(channels), 8).unwrap();
-    let req = DecodeRequest::new()
+    let req = request()
         .reduce(reduce)
         .components(0..channels)
         .format(format);
@@ -87,7 +93,7 @@ fn lossless_round_trips() {
         assert_eq!(cs.info().levels, 5);
         assert!(cs.info().reversible);
         let planes = Decoder::new()
-            .decode_planes(&cs, &bytes, &DecodeRequest::new())
+            .decode_planes(&cs, &bytes, &request())
             .unwrap();
         for c in 0..usize::from(n) {
             let plane = &planes.planes()[c];
@@ -199,7 +205,7 @@ fn skipping_passes_leaves_every_layer_as_it_was() {
                 .map(|&e| {
                     let prefix = &bytes[..e as usize];
                     let cs = Codestream::parse(prefix, Mode::Lenient).unwrap();
-                    let req = DecodeRequest::new()
+                    let req = request()
                         .components(0..u16::from(n.min(4)))
                         .format(PixelFormat::from_channels(usize::from(n.min(4)), 8).unwrap());
                     let img = Decoder::new().decode(&cs, prefix, &req).unwrap();
@@ -932,7 +938,7 @@ fn a_normal_map_the_transform_cannot_represent_codes_without_it() {
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
-        .decode_planes(&cs, &bytes, &DecodeRequest::new())
+        .decode_planes(&cs, &bytes, &request())
         .unwrap();
     for (plane, v) in planes.planes().iter().zip(&values) {
         assert_eq!(plane.get(0, 0), v[0]);

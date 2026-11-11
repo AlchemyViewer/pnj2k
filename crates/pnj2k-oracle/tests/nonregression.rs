@@ -131,7 +131,7 @@ fn files(dir: &Path) -> Vec<String> {
 /// How the two decodes of a file compare, or `None` where they agree.
 fn compare(decoder: &mut Decoder, data: &[u8]) -> Option<String> {
     let ours = Codestream::parse(data, Mode::Lenient).and_then(|cs| {
-        let planes = decoder.decode_planes(&cs, data, &DecodeRequest::new())?;
+        let planes = decoder.decode_planes(&cs, data, &DecodeRequest::new().fixed_point(false))?;
         Ok((cs.info().reversible, planes))
     });
     let theirs = openjpeg::decode_components(data, 0, false);

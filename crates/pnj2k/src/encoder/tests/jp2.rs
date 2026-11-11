@@ -156,7 +156,7 @@ fn every_header_box_reads_back_as_written() {
     // The codestream inside decodes exactly.
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
-        .decode_planes(&cs, &bytes, &DecodeRequest::new())
+        .decode_planes(&cs, &bytes, &request())
         .unwrap();
     assert_eq!(
         planes.planes()[1].get(4, 2),
@@ -215,11 +215,7 @@ fn a_palette_image_decodes_through_its_palette() {
     // The channels are the palette's columns, looked up.
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let img = Decoder::new()
-        .decode(
-            &cs,
-            &bytes,
-            &DecodeRequest::new().format(PixelFormat::Rgb16),
-        )
+        .decode(&cs, &bytes, &request().format(PixelFormat::Rgb16))
         .unwrap();
     let px = img.as_u16().unwrap();
     for (i, &e) in idx.iter().enumerate() {
@@ -645,7 +641,7 @@ fn a_palette_and_its_mapping_are_written_as_annex_i_lays_them_out() {
     // The file reads back strictly, and decodes through the palette.
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     assert_eq!(cs.warnings(), []);
-    let req = DecodeRequest::new().format(PixelFormat::Rgba8);
+    let req = request().format(PixelFormat::Rgba8);
     let img = Decoder::new().decode(&cs, &bytes, &req).unwrap();
     let colours = [[128, 126, 85], [255, 255, 255]];
     for (got, src) in img.as_u8().unwrap().chunks(4).zip(px.chunks(2)) {

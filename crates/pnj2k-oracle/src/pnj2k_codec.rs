@@ -52,7 +52,9 @@ pub struct Pnj2k {
     pixels: Vec<u8>,
     rgba: Vec<u8>,
     fifth: Vec<u8>,
-    fixed_point: bool,
+    /// Whether the 9/7 wavelet runs in floating point, not the fixed
+    /// point a decode runs it in by default.
+    floating: bool,
     /// Whether each decode starts from a new decoder and new buffers.
     fresh: bool,
     /// What decodes over more than one thread run on.
@@ -68,12 +70,13 @@ fn error(e: pnj2k::Error) -> Error {
 }
 
 impl Pnj2k {
-    /// pnj2k asked for the irreversible wavelet in 16-bit fixed point
-    /// ([`DecodeRequest::fixed_point`]), named `pnj2k-16`.
+    /// pnj2k asked for the irreversible wavelet in 32-bit floating point,
+    /// not the 16-bit fixed point of its default
+    /// ([`DecodeRequest::fixed_point`]), named `pnj2k-float`.
     #[must_use]
-    pub fn fixed_point() -> Self {
+    pub fn floating() -> Self {
         Self {
-            fixed_point: true,
+            floating: true,
             ..Self::default()
         }
     }
@@ -98,7 +101,7 @@ impl Pnj2k {
         let cs = Codestream::parse(data, Mode::Lenient).map_err(error)?;
         let mut req = DecodeRequest::new()
             .reduce(reduce)
-            .fixed_point(self.fixed_point);
+            .fixed_point(!self.floating);
         if let Some(spread) = &self.spread {
             req = req.executor(spread);
         }
@@ -172,8 +175,8 @@ impl Pnj2k {
 
 impl Decoder for Pnj2k {
     fn name(&self) -> &str {
-        if self.fixed_point {
-            "pnj2k-16"
+        if self.floating {
+            "pnj2k-float"
         } else if self.fresh {
             "pnj2k-fresh"
         } else {
@@ -231,7 +234,7 @@ mod tests {
         let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
             .encode(&pnj2k::ImageRef::new(&rgb, 256, 256, 256 * 3, 3))
             .unwrap();
-        for mut decoder in [Pnj2k::default(), Pnj2k::fixed_point()] {
+        for mut decoder in [Pnj2k::default(), Pnj2k::floating()] {
             let one = decoder.decode(&bytes, 0).unwrap();
             assert_eq!((one.width, one.height, one.channels), (256, 256, 3));
             assert!(decoder.set_threads(4));

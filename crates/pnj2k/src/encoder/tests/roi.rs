@@ -133,7 +133,7 @@ fn a_region_by_mask_on_some_components_off_the_origin() {
     assert_eq!(shifts[0].0, 1);
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
-        .decode_planes(&cs, &bytes, &DecodeRequest::new())
+        .decode_planes(&cs, &bytes, &request())
         .unwrap();
     for (k, want) in [&a, &b].into_iter().enumerate() {
         let p = &planes.planes()[k];
@@ -217,7 +217,7 @@ fn a_packet_adds_at_most_164_passes_to_a_block() {
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let planes = Decoder::new()
-            .decode_planes(&cs, &bytes, &DecodeRequest::new())
+            .decode_planes(&cs, &bytes, &request())
             .unwrap();
         if layers.len() == 2 {
             let p = &planes.planes()[0];

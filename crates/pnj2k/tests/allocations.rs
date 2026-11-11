@@ -189,13 +189,20 @@ fn second_round_on(
             if out.len() < len {
                 out.resize(len, 0);
             }
-            let image = ImageMut::new(&mut out[..len], w, h, w as usize * n);
-            let mut req = DecodeRequest::new().reduce(reduce).format(format);
-            if let Some(executor) = executor {
-                req = req.executor(executor);
+            // The 9/7 in fixed point, a decode's default, and in floating
+            // point: a decoder keeps the buffers of both.
+            for fixed in [true, false] {
+                let image = ImageMut::new(&mut out[..len], w, h, w as usize * n);
+                let mut req = DecodeRequest::new()
+                    .reduce(reduce)
+                    .format(format)
+                    .fixed_point(fixed);
+                if let Some(executor) = executor {
+                    req = req.executor(executor);
+                }
+                let decoded = decoder.decode_into(&cs, data, &req, image).ok()?;
+                warned |= !decoded.warnings().is_empty();
             }
-            let decoded = decoder.decode_into(&cs, data, &req, image).ok()?;
-            warned |= !decoded.warnings().is_empty();
         }
         if round == 1 {
             count = allocations() - before;
@@ -230,6 +237,11 @@ fn a_warm_decoder_allocates_nothing() {
 
 /// And spread over a rayon pool's threads, which it keeps: no thread
 /// allocates once the decoder and the pool are warm.
+///
+/// The decodes are made from one of the pool's own threads. Handed to the
+/// pool from outside it, a job goes through a queue rayon keeps in blocks
+/// of 63, so every 63rd such decode would count the block rayon takes
+/// then, which is none of the decoder's.
 #[cfg(feature = "parallel")]
 #[test]
 fn a_warm_decoder_on_a_thread_pool_allocates_nothing() {
@@ -248,8 +260,9 @@ fn a_warm_decoder_on_a_thread_pool_allocates_nothing() {
         (256, 128, 3, true),
     ] {
         let data = texture(width, height, channels, reversible, 7);
-        let (count, warned) =
-            second_round_on(&mut decoder, &data, &mut out, Some(&pool)).expect("it decodes");
+        let (count, warned) = pool
+            .install(|| second_round_on(&mut decoder, &data, &mut out, Some(&pool)))
+            .expect("it decodes");
         assert!(!warned, "{width}x{height}x{channels}");
         assert_eq!(
             count, 0,
@@ -375,15 +388,19 @@ fn a_reused_decoder_counts_buffers_of_previous_sample_types() {
         .encode_components(&Components::new(2048, 64, &[component]))
         .unwrap();
 
+    // The 9/7 in floating point, which fixed point, a decode's default,
+    // would run in the 16 bits of the 5/3.
+    let floating = DecodeRequest::new().fixed_point(false);
     sequence_within_limits(&[
         (&reversible, DecodeRequest::new()),
-        (&irreversible, DecodeRequest::new()),
+        (&irreversible, floating.clone()),
         (&reversible, DecodeRequest::new()),
     ]);
     sequence_within_limits(&[
-        (&irreversible, DecodeRequest::new()),
+        (&irreversible, floating.clone()),
         (&wide, DecodeRequest::new().format(PixelFormat::Gray8)),
         (&reversible, DecodeRequest::new()),
+        (&irreversible, floating),
         (&irreversible, DecodeRequest::new()),
     ]);
 }
@@ -578,9 +595,22 @@ fn a_decode_holds_no_more_than_its_limit() {
     }
     let _turn = turn();
     let running = four_threads_running();
-    let decodes: [(&str, Decode); 8] = [
+    let decodes: [(&str, Decode); 11] = [
         ("pixels", |d, cs, data| {
             d.decode(cs, data, &DecodeRequest::new()).map(drop)
+        }),
+        ("pixels in floating point", |d, cs, data| {
+            let req = DecodeRequest::new().fixed_point(false);
+            d.decode(cs, data, &req).map(drop)
+        }),
+        ("planes in floating point", |d, cs, data| {
+            let req = DecodeRequest::new().fixed_point(false);
+            d.decode_planes(cs, data, &req).map(drop)
+        }),
+        ("pixels in floating point on four threads", |d, cs, data| {
+            let threads = pnj2k::ScopedThreads::new(4);
+            let req = DecodeRequest::new().fixed_point(false).executor(&threads);
+            d.decode(cs, data, &req).map(drop)
         }),
         ("16-bit pixels", |d, cs, data| {
             let format = PixelFormat::from_channels(usize::from(cs.info().components), 16);

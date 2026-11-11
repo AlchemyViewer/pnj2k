@@ -224,10 +224,11 @@ one-sample case applies 1D_SR's halving through the same mechanism. See
 F.3.6.
 
 Components up to 8 bits use 16-bit integer 5/3 when they have at most 14
-bit-planes. The 9/7 uses `f32`, or 16-bit fixed point when requested for
-integer output. Fixed point maps the component's range to 13 bits and holds
-odd samples at half their value during each direction's lifting steps.
-Deeper components use `i32` or `f32`.
+bit-planes. Their 9/7 uses 16-bit fixed point for integer output, and
+`f32` where a request asks for floating point or for floating-point
+planes. Fixed point maps the component's range to 13 bits and holds odd
+samples at half their value during each direction's lifting steps. Deeper
+components use `i32` or `f32`.
 
 A component whose precision or bit-planes exceed these paths, including
 ROI shifts, sends the tile to `transform/mod.rs` for whole-plane synthesis.

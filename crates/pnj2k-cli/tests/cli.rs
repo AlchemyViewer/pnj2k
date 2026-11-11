@@ -362,6 +362,47 @@ fn decode_reduce_halves_each_side() {
     }
 }
 
+/// A decode gives the same image on every core, its default, as on one
+/// thread or three. Asked for floating point, it gives one within two code
+/// values of the fixed point's, and not the same.
+#[test]
+fn decode_takes_threads_and_floating_point() {
+    let dir = scratch("threads");
+    let (input, j2c) = (dir.join("in.ppm"), dir.join("a.j2c"));
+    let pixels: Vec<u8> = (0..256 * 256 * 3usize)
+        .map(|i| (i * 31 % 251 + i / 768 % 5) as u8)
+        .collect();
+    write_pnm(&input, 256, 256, 3, &pixels);
+    assert_exit(
+        &pnj2k(["encode", path_str(&input), "-o", path_str(&j2c)]),
+        0,
+    );
+    let decode = |name: &str, more: &[&str]| {
+        let output = dir.join(name);
+        let mut args = vec!["decode", path_str(&j2c), "-o", path_str(&output)];
+        args.extend_from_slice(more);
+        assert_exit(&pnj2k(args), 0);
+        let (w, h, channels, samples) = read_netpbm(&output);
+        assert_eq!((w, h, channels), (256, 256, 3));
+        samples
+    };
+    let by_default = decode("all.ppm", &[]);
+    assert_eq!(decode("one.ppm", &["--threads", "1"]), by_default);
+    assert_eq!(decode("three.ppm", &["--threads", "3"]), by_default);
+    let floating = decode("float.ppm", &["--floating-point"]);
+    assert_ne!(
+        floating, by_default,
+        "floating point gave fixed point's image"
+    );
+    let apart = floating
+        .iter()
+        .zip(&by_default)
+        .map(|(a, b)| a.abs_diff(*b));
+    assert!(apart.max() <= Some(2));
+    let on_one = decode("float1.ppm", &["--floating-point", "--threads", "1"]);
+    assert_eq!(on_one, floating);
+}
+
 #[test]
 fn a_truncated_file_decodes_with_a_warning() {
     let dir = scratch("truncated");
@@ -488,6 +529,9 @@ fn bad_arguments_fail_with_exit_code_2() {
         &["decode", j, "-o", "o.ppm"],
         &["decode", j, "-o", png, "--reduce", "9"],
         &["decode", j, "-o", png, "--components", "3"],
+        &["decode", j, "-o", png, "--threads", "0"],
+        &["decode", j, "-o", png, "--threads", "many"],
+        &["decode", j, "-o", png, "--fixed-point"],
         &["encode", i, "-o", "o.j2c", "--rate", "0"],
         &["encode", i, "-o", "o.j2c", "--weighting", "far"],
         &["encode", i, "-o", "o.j2c", "--content", "paint"],

@@ -202,7 +202,7 @@ fn extended_prefixes_decode_as_fresh_ones() {
             }
             let fresh = Codestream::parse(prefix, Mode::Lenient).unwrap();
             for reduce in 0..=s.levels.min(5) {
-                let req = DecodeRequest::new().reduce(reduce);
+                let req = DecodeRequest::new().fixed_point(false).reduce(reduce);
                 let a = decoder.decode_planes(&extended, prefix, &req).unwrap();
                 let b = decoder.decode_planes(&fresh, prefix, &req).unwrap();
                 if a != b {
@@ -214,7 +214,7 @@ fn extended_prefixes_decode_as_fresh_ones() {
             }
             let without = extended.reach(prefix).unwrap();
             let with = decoder
-                .decode_planes(&fresh, prefix, &DecodeRequest::new())
+                .decode_planes(&fresh, prefix, &DecodeRequest::new().fixed_point(false))
                 .unwrap();
             if &without != with.reach() || fresh.reach(prefix).unwrap() != without {
                 failures.push(format!(

@@ -1762,6 +1762,67 @@ fn threaded_decodes_warn_and_fail_as_one_thread() {
     }
 }
 
+/// A decode runs the 9/7 wavelet of components of up to 8 bits in 16-bit
+/// fixed point unless it is asked for floating point: its pixels and its
+/// planes are the fixed point's, within two code values of the floating
+/// point's and not the same. The 5/3 decodes exactly either way, and deeper
+/// components in floating point either way.
+#[test]
+fn a_decode_is_in_fixed_point_unless_asked_for_floating_point() {
+    use crate::{ComponentRef, Components, EncodeParams, Encoder, ImageRef};
+
+    let (width, height) = (96u32, 64u32);
+    let px = busy_image(width, height, 3, 11);
+    let image = ImageRef::new(&px, width, height, width as usize * 3, 3);
+    let lossy = Encoder::new(EncodeParams::second_life())
+        .encode(&image)
+        .unwrap();
+    let cs = Codestream::parse(&lossy, Mode::Strict).unwrap();
+    let mut decoder = Decoder::new();
+    let (plain, fixed, floating) = (
+        DecodeRequest::new(),
+        DecodeRequest::new().fixed_point(true),
+        DecodeRequest::new().fixed_point(false),
+    );
+    let by_default = decoder.decode(&cs, &lossy, &plain).unwrap();
+    assert_eq!(by_default, decoder.decode(&cs, &lossy, &fixed).unwrap());
+    let in_floating = decoder.decode(&cs, &lossy, &floating).unwrap();
+    let (a, b) = (by_default.as_u8().unwrap(), in_floating.as_u8().unwrap());
+    assert_ne!(a, b, "fixed point gave floating point's pixels");
+    let apart = a.iter().zip(b).map(|(&a, &b)| a.abs_diff(b)).max();
+    assert!(apart <= Some(2), "{apart:?} code values apart");
+    let planes = |d: &mut Decoder, req| d.decode_planes(&cs, &lossy, req).unwrap();
+    let by_default = planes(&mut decoder, &plain);
+    assert_eq!(by_default, planes(&mut decoder, &fixed));
+    assert_ne!(by_default, planes(&mut decoder, &floating));
+
+    // The 5/3, in integers whatever is asked.
+    let reversible = EncodeParams::second_life()
+        .into_builder()
+        .reversible(true)
+        .build()
+        .unwrap();
+    let lossless = Encoder::new(reversible).encode(&image).unwrap();
+    let cs = Codestream::parse(&lossless, Mode::Strict).unwrap();
+    for req in [&plain, &floating] {
+        let exact = decoder.decode(&cs, &lossless, req).unwrap();
+        assert_eq!(exact.as_u8().unwrap(), px);
+    }
+
+    // Sixteen bits, which fixed point does not hold.
+    let samples: Vec<u16> = px.iter().map(|&v| u16::from(v) * 257).collect();
+    let component = ComponentRef::new(&samples[..(width * height) as usize], width, height, 96);
+    let lossy = EncodeParams::builder().reversible(false).build().unwrap();
+    let deep = Encoder::new(lossy)
+        .encode_components(&Components::new(width, height, &[component]))
+        .unwrap();
+    let cs = Codestream::parse(&deep, Mode::Strict).unwrap();
+    assert_eq!(
+        decoder.decode_planes(&cs, &deep, &plain).unwrap(),
+        decoder.decode_planes(&cs, &deep, &floating).unwrap()
+    );
+}
+
 /// A decode over threads has a job of its own synthesise each component, as
 /// far as it has the jobs. Run before the output's job, each fills the
 /// batches its pipe has room for and returns; the output's job writes

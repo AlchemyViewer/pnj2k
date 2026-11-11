@@ -17,11 +17,17 @@ too, for the bit instructions that come with AVX2 (`lzcnt`, BMI2's
 shifts). Every kernel gives exactly what its scalar form gives, so a
 decode or an encode is the same on every machine.
 
-The irreversible (9/7) wavelet runs in 32-bit floating point by default.
-`DecodeRequest::fixed_point` runs it in 16-bit fixed point for components
-of up to 8 bits, within about a code value of the floating point (about
-0.12 code values RMS), which is outside the tightest limits of ITU-T
-T.803's conformance tests.
+The irreversible (9/7) wavelet runs in 16-bit fixed point by default for
+components of up to 8 bits, the faster of its two forms, and in 32-bit
+floating point for deeper ones. `DecodeRequest::fixed_point(false)` runs
+it in floating point for every component. Fixed point lies within about a
+code value of the floating point (about 0.12 code values RMS), which is
+outside the tightest limits of ITU-T T.803's conformance tests
+([compliance.md](compliance.md)). In the harness, `pnj2k` is the decoder
+with its defaults and `pnj2k-float` the decoder asked for floating point.
+The numbers below were taken when floating point was the default and the
+harness named fixed point `pnj2k-16`: where one of them says pnj2k
+without saying which, it is floating point.
 
 ## The sample
 

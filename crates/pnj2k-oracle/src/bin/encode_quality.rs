@@ -195,6 +195,7 @@ fn decode_pnj2k(
     let cs = Codestream::parse(bytes, mode).map_err(|e| e.to_string())?;
     let n = cs.components().len().min(4) as u16;
     let req = DecodeRequest::new()
+        .fixed_point(false)
         .reduce(reduce.min(cs.min_levels()))
         .components(0..n)
         .format(PixelFormat::from_channels(usize::from(n), 8).unwrap());

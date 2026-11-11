@@ -83,7 +83,7 @@
  * a status, or a field in a struct's `reserved` bytes or at its end, which
  * `struct_size` tells apart, does not.
  */
-#define PNJ2K_ABI_VERSION 3
+#define PNJ2K_ABI_VERSION 4
 
 /**
  * `pnj2k_decode_params.flags`: writes the last row first, as images
@@ -94,10 +94,13 @@
 
 /**
  * `pnj2k_decode_params.flags`: runs the irreversible (9/7) wavelet in
- * 16-bit fixed point for components of up to 8 bits, within about a code
- * value of the default floating point.
+ * 32-bit floating point for components of up to 8 bits.
+ *
+ * A decode runs it in 16-bit fixed point for them by default, which is
+ * faster and within about a code value of floating point; the tightest
+ * limits of ITU-T T.803 ask for floating point.
  */
-#define PNJ2K_FIXED_POINT 2
+#define PNJ2K_FLOATING_POINT 2
 
 /**
  * `pnj2k_decode_params.flags`: gives planes floating-point samples,
@@ -1158,7 +1161,7 @@ typedef struct pnj2k_decode_params {
    */
   uint32_t format;
   /**
-   * `PNJ2K_FLIP_ROWS`, `PNJ2K_FIXED_POINT`, `PNJ2K_FLOAT_PLANES`,
+   * `PNJ2K_FLIP_ROWS`, `PNJ2K_FLOATING_POINT`, `PNJ2K_FLOAT_PLANES`,
    * `PNJ2K_SRGB` and `PNJ2K_UPSAMPLE`, or'd. Any other bit, an encode
    * flag's included, is `PNJ2K_INVALID_ARGUMENT`.
    */
@@ -2656,8 +2659,9 @@ void pnj2k_image_free(struct pnj2k_image *image);
  *
  * Each component keeps its precision and signedness, without scaling to a
  * pixel format. Planes use the component's size, or the image's size with
- * `PNJ2K_UPSAMPLE`. Decoded samples are exact unless `PNJ2K_FIXED_POINT`
- * requests the approximate transform.
+ * `PNJ2K_UPSAMPLE`. Samples of the reversible wavelet are exact. The
+ * irreversible wavelet of components of up to 8 bits runs in 16-bit fixed
+ * point unless `PNJ2K_FLOATING_POINT` asks for floating point.
  * `*out` is set to the planes, or to NULL on every failure; free them with
  * `pnj2k_planes_free`.
  *

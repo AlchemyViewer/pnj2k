@@ -8,20 +8,26 @@ Claims apply only to the tested configurations and inputs described here.
 ## Settings
 
 T.803 B.2.2 asks a statement to note the settings its claims were tested
-with. Every claim below holds with the default settings:
+with. Every claim below holds with these settings:
 
-- `DecodeRequest::new()`, with `reduce` and `components` set to the
-  resolution and components each reference image holds, as B.2.2 allows.
-  The 9/7 wavelet then runs in 32-bit floating point, or 64-bit for
-  components deeper than 16 bits, and coefficients whose bit-planes are
-  not all decoded are reconstructed at the middle of their interval
-  (T.800 E.1, r = 1/2), as A.1.7 suggests.
+- `DecodeRequest::new().fixed_point(false)`, with `reduce` and
+  `components` set to the resolution and components each reference image
+  holds, as B.2.2 allows. The 9/7 wavelet then runs in 32-bit floating
+  point, or 64-bit for components deeper than 16 bits, and coefficients
+  whose bit-planes are not all decoded are reconstructed at the middle of
+  their interval (T.800 E.1, r = 1/2), as A.1.7 suggests. In the C API
+  that is `PNJ2K_FLOATING_POINT`, and `--floating-point` to
+  `pnj2k decode`.
 - `Mode::Lenient` and `Mode::Strict` alike: each test runs in both.
 - The default `Limits`.
 
-These claims exclude `DecodeRequest::fixed_point`. Its 16-bit fixed-point
-9/7 transform for components of up to 8 bits exceeds T.803's tightest error
-limits. The JP2 claim also applies with `DecodeRequest::srgb` enabled
+One of these is not a decode's default. Left to itself, a decode runs the
+9/7 wavelet of components of up to 8 bits in 16-bit fixed point, which is
+faster ([performance.md](performance.md)) and lies within about a code
+value of floating point, but exceeds T.803's tightest error limits. These
+claims exclude it: a decode held to them asks for floating point. The 5/3
+wavelet and components deeper than 8 bits decode the same either way. The
+JP2 claim also applies with `DecodeRequest::srgb` enabled
 ([JP2 files](#jp2-files)).
 
 For Cclass 0 the test converts the decoder's output as B.2.3 describes:

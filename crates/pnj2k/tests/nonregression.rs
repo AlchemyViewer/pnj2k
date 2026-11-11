@@ -361,7 +361,7 @@ fn exercise(data: &[u8]) -> Report {
         reduces.dedup();
         for reduce in reduces {
             let at = format!("{mode:?} reduce {reduce}");
-            let req = DecodeRequest::new().reduce(reduce);
+            let req = DecodeRequest::new().fixed_point(false).reduce(reduce);
             let (planes, held) = peak(|| decoder.decode_planes(&cs, data, &req));
             checks.call(&format!("{at} planes"), planes.as_ref().map(drop), held);
             if reduce == 0 {
@@ -414,7 +414,7 @@ fn exercise(data: &[u8]) -> Report {
                 checks.fail(format!("{at}: extends, but does not parse"));
                 break;
             };
-            let req = DecodeRequest::new();
+            let req = DecodeRequest::new().fixed_point(false);
             let (a, held) = peak(|| decoder.decode_planes(&extended, prefix, &req));
             checks.call(&format!("{at}, decoded"), a.as_ref().map(drop), held);
             let b = decoder.decode_planes(&fresh, prefix, &req);
@@ -539,7 +539,7 @@ fn a_stuffed_1_bit_is_damage_in_kodak_2layers_lrcp() {
     let data = fs::read(path).unwrap();
     let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
     let planes = Decoder::new()
-        .decode_planes(&cs, &data, &DecodeRequest::new())
+        .decode_planes(&cs, &data, &DecodeRequest::new().fixed_point(false))
         .unwrap();
     assert_eq!(planes.reach().layers(0), Some(1));
     let warnings = planes.warnings();
@@ -548,7 +548,7 @@ fn a_stuffed_1_bit_is_damage_in_kodak_2layers_lrcp() {
         "{warnings:?}"
     );
     let cs = Codestream::parse(&data, Mode::Strict).unwrap();
-    let strict = Decoder::new().decode_planes(&cs, &data, &DecodeRequest::new());
+    let strict = Decoder::new().decode_planes(&cs, &data, &DecodeRequest::new().fixed_point(false));
     assert_eq!(
         strict.err(),
         Some(Error::Strict(Warning::TooManyPasses { tile: 0 }))

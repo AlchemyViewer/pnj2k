@@ -196,7 +196,7 @@ fn progression_changes_fill_one_poc_segment_and_no_more() {
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         assert_eq!(cs.tile_params(0).pocs.len(), most);
         let planes = Decoder::new()
-            .decode_planes(&cs, &bytes, &DecodeRequest::new())
+            .decode_planes(&cs, &bytes, &request())
             .unwrap();
         assert_eq!(planes.planes()[usize::from(count) - 1].get(3, 3), 100);
         match with(most + 1) {
@@ -256,7 +256,7 @@ fn coc_names_its_component_in_16_bits_from_257_components() {
         assert_eq!(p.comps[usize::from(last)].style.levels, 1);
         assert_eq!(p.comps[usize::from(last) - 1].style.levels, 2);
         let planes = Decoder::new()
-            .decode_planes(&cs, &bytes, &DecodeRequest::new())
+            .decode_planes(&cs, &bytes, &request())
             .unwrap();
         assert_eq!(planes.planes()[usize::from(last)].get(3, 3), 100);
     }

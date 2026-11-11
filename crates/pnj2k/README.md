@@ -61,7 +61,9 @@ from the headers.
 `Decoder::decode_planes` returns each requested component's decoded
 samples without pixel-format scaling, at its own size, precision and signedness. This supports
 subsampled, signed and deep components that pixel formats cannot represent.
-`DecodeRequest::fixed_point` uses an approximate transform for integer output.
+For components of up to 8 bits a decode runs the irreversible wavelet in
+16-bit fixed point; `DecodeRequest::fixed_point(false)` asks for floating
+point.
 
 A decoder reuses working buffers and releases them if retaining them would
 exceed the next decode's limits. Repeated successful decodes reuse buffers
@@ -259,8 +261,10 @@ Its pixels, warnings and errors are those of a decode on one thread. An
 `Executor` supplies the threads: `ScopedThreads` starts them for
 each tile, and with the `parallel` feature a rayon pool keeps them, so
 the repeated decodes into a caller's buffer described above also allocate
-nothing on the pool. It suits one large image decoded alone; a program
-decoding many images at once gains more from a decoder per thread.
+nothing on the pool, but for the block rayon's own queue takes for every
+63rd job handed to a pool from outside it. It suits one large image
+decoded alone; a program decoding many images at once gains more from a
+decoder per thread.
 
 ## Speed
 
@@ -270,8 +274,11 @@ caller's pixels. The wavelet and pixel kernels run on the best instruction
 set the CPU has, found once per decoder: SSE2 to AVX-512 on x86-64, NEON
 on AArch64, simd128 on WebAssembly, and a scalar form elsewhere. Every
 level gives the same result, bit for bit. The irreversible wavelet runs in
-32-bit floating point; `DecodeRequest::fixed_point` runs it in 16-bit
-fixed point for components of up to 8 bits, within about a code value.
+16-bit fixed point for components of up to 8 bits, and in 32-bit floating
+point for deeper ones. `DecodeRequest::fixed_point(false)` runs it in
+floating point throughout: slower, within about a code value of fixed
+point, and what the tightest limits of ITU-T T.803 ask
+([docs/compliance.md](../../docs/compliance.md)).
 [docs/performance.md](../../docs/performance.md) has measurements and how
 they were taken.
 

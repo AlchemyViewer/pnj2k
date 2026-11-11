@@ -7,7 +7,7 @@ use super::*;
 fn decoded_psnr(bytes: &[u8], px: &[u8], layers: u16) -> f64 {
     let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
     let n = cs.components().len();
-    let req = DecodeRequest::new()
+    let req = request()
         .layers(layers)
         .format(PixelFormat::from_channels(n, 8).unwrap());
     let img = Decoder::new().decode(&cs, bytes, &req).unwrap();
@@ -61,7 +61,7 @@ fn psnr_targets_weigh_every_precision_against_its_peak() {
     let bytes = Encoder::new(params).encode_components(&image).unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
-        .decode_planes(&cs, &bytes, &DecodeRequest::new())
+        .decode_planes(&cs, &bytes, &request())
         .unwrap();
     let db = |k: usize, want: &dyn Fn(usize) -> f64, peak: f64| {
         let p = &planes.planes()[k];

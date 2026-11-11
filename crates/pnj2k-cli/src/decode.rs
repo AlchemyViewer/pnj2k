@@ -1,10 +1,14 @@
 //! `pnj2k decode`: a JPEG 2000 file to PNG, PGM, PPM or PAM.
 
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, Mode, PixelFormat, Pixels, Plane, Reach, Samples};
+use pnj2k::{
+    Codestream, DecodeRequest, Decoder, Mode, PixelFormat, Pixels, Plane, Reach, Samples,
+    ScopedThreads,
+};
 
 use crate::failure::{Failure, print_warnings, println, read_file};
 use crate::raster::{self, OutputFormat, Raster};
@@ -37,11 +41,16 @@ pub(crate) struct DecodeArgs {
     /// around it and reporting a warning.
     #[arg(long)]
     strict: bool,
-    /// Run the irreversible (9/7) wavelet in 16-bit fixed point for
-    /// components of up to 8 bits: faster, and within about a code value
-    /// of floating point.
+    /// Run the irreversible (9/7) wavelet in 32-bit floating point for
+    /// components of up to 8 bits, rather than 16-bit fixed point: slower,
+    /// within about a code value of it, and what the tightest limits of
+    /// ITU-T T.803 ask.
     #[arg(long)]
-    fixed_point: bool,
+    floating_point: bool,
+    /// Decode on N threads. By default, as many as the machine runs at
+    /// once; the image is the same on any number.
+    #[arg(long, value_name = "N")]
+    threads: Option<NonZeroUsize>,
     /// Convert a JP2 file's colours to sRGB, and its grey to sRGB's
     /// greyscale, as its colour specification says: sYCC, and restricted
     /// ICC profiles. Upsamples as --upsample does.
@@ -92,11 +101,19 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<(), Failure> {
     };
     let cs = Codestream::parse(&data, mode)
         .map_err(|e| Failure::codec(&args.input, "cannot parse", &e))?;
+    let threads = args
+        .threads
+        .or_else(|| std::thread::available_parallelism().ok())
+        .map_or(1, NonZeroUsize::get);
+    let executor = ScopedThreads::new(threads);
     let mut req = DecodeRequest::new()
         .reduce(args.reduce)
-        .fixed_point(args.fixed_point)
+        .fixed_point(!args.floating_point)
         .srgb(args.srgb)
         .upsample(args.upsample);
+    if threads > 1 {
+        req = req.executor(&executor);
+    }
     if let Some(layers) = args.layers {
         req = req.layers(layers);
     }

@@ -132,7 +132,7 @@ fn pnj2k_matches_openjpeg_on_every_file() {
             2
         };
         let cs = Codestream::parse(&data, Mode::Lenient).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let req = DecodeRequest::new();
+        let req = DecodeRequest::new().fixed_point(false);
         let eight_bit = theirs.iter().all(|p| p.precision == 8 && !p.signed);
         let one_size = theirs
             .iter()

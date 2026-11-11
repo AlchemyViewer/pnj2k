@@ -15,7 +15,11 @@ fn both(bytes: &[u8], n: usize) -> (Vec<u8>, Vec<u8>) {
     let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
     let format = PixelFormat::from_channels(n, 8).unwrap();
     let ours = Decoder::new()
-        .decode(&cs, bytes, &DecodeRequest::new().format(format))
+        .decode(
+            &cs,
+            bytes,
+            &DecodeRequest::new().fixed_point(false).format(format),
+        )
         .unwrap();
     let theirs = openjpeg::decode_planes(bytes, 0, 0).unwrap();
     assert_eq!(theirs.len(), n);

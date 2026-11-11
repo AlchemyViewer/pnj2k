@@ -239,9 +239,12 @@ pub enum pnj2k_warning_kind {
 pub const PNJ2K_FLIP_ROWS: u32 = 1;
 
 /// `pnj2k_decode_params.flags`: runs the irreversible (9/7) wavelet in
-/// 16-bit fixed point for components of up to 8 bits, within about a code
-/// value of the default floating point.
-pub const PNJ2K_FIXED_POINT: u32 = 2;
+/// 32-bit floating point for components of up to 8 bits.
+///
+/// A decode runs it in 16-bit fixed point for them by default, which is
+/// faster and within about a code value of floating point; the tightest
+/// limits of ITU-T T.803 ask for floating point.
+pub const PNJ2K_FLOATING_POINT: u32 = 2;
 
 /// `pnj2k_decode_params.flags`: gives planes floating-point samples,
 /// unrounded and unclamped, rather than integers.
@@ -383,7 +386,7 @@ pub struct pnj2k_decode_params {
     /// A `pnj2k_pixel_format`; `PNJ2K_FORMAT_AUTO` for the one the
     /// components suggest.
     pub format: u32,
-    /// `PNJ2K_FLIP_ROWS`, `PNJ2K_FIXED_POINT`, `PNJ2K_FLOAT_PLANES`,
+    /// `PNJ2K_FLIP_ROWS`, `PNJ2K_FLOATING_POINT`, `PNJ2K_FLOAT_PLANES`,
     /// `PNJ2K_SRGB` and `PNJ2K_UPSAMPLE`, or'd. Any other bit, an encode
     /// flag's included, is `PNJ2K_INVALID_ARGUMENT`.
     pub flags: u32,

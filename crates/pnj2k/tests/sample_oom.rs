@@ -92,7 +92,8 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
         };
         return (bytes, size, 1);
     }
-    let mut params = EncodeParams::builder().reversible(case != "line_float");
+    let lossy = matches!(case, "line_fixed" | "line_float");
+    let mut params = EncodeParams::builder().reversible(!lossy);
     let (size, occurrence, channels) = match case {
         "icc" => {
             const ENTRIES: usize = 65536;
@@ -118,12 +119,12 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
         "output8" => (SAMPLES, 1, 1),
         // Three channels the colour transform joins, of which the decode
         // asks for one: see `lone_channel`.
-        "line16" | "line_float" => {
+        "line16" | "line_fixed" | "line_float" => {
             params = params.colour_transform(Some(true));
-            let sample = if case == "line16" {
-                size_of::<i16>()
-            } else {
+            let sample = if case == "line_float" {
                 size_of::<f32>()
+            } else {
+                size_of::<i16>()
             };
             (WIDTH as usize * sample, 1, 3)
         }
@@ -181,7 +182,7 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
 /// decoder copies out of the wavelet: those lines are the allocation the
 /// case fails.
 fn lone_channel(case: &str) -> bool {
-    matches!(case, "line16" | "line_float")
+    matches!(case, "line16" | "line_fixed" | "line_float")
 }
 
 #[test]
@@ -193,6 +194,7 @@ fn sample_allocation_failures_are_recoverable() {
         "plane32",
         "line16",
         "line32",
+        "line_fixed",
         "line_float",
         "mixed_pixels",
         "palette32",
@@ -227,7 +229,11 @@ fn sample_allocation_failure_child() {
     };
     let (data, size, occurrence) = input(&case);
     let cs = Codestream::parse(&data, Mode::Strict).unwrap();
-    let mut req = DecodeRequest::new().srgb(case == "icc");
+    // The 9/7 in 16-bit fixed point, a decode's default, but for the
+    // case that fails a line of floating point.
+    let mut req = DecodeRequest::new()
+        .srgb(case == "icc")
+        .fixed_point(case != "line_float");
     if lone_channel(&case) {
         req = req.components(0..1);
     }

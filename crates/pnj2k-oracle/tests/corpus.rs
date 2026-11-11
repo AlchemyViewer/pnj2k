@@ -44,8 +44,11 @@ fn pnj2k_matches_openjpeg_at_every_discard() {
             Err(e) => return (vec![format!("{}: {e}", s.name)], 0),
         };
         for reduce in 0..=s.levels.min(5) {
-            let ours = match decoder.decode_planes(&cs, &data, &DecodeRequest::new().reduce(reduce))
-            {
+            let ours = match decoder.decode_planes(
+                &cs,
+                &data,
+                &DecodeRequest::new().fixed_point(false).reduce(reduce),
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     failures.push(format!("{} at {reduce}: pnj2k: {e}", s.name));
