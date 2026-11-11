@@ -146,30 +146,71 @@ pub(crate) fn ict_f32(level: Level, y: &mut [f32], cb: &mut [f32], cr: &mut [f32
     dispatch!(level, simd => ict(simd, y, cb, cr));
 }
 
+/// Writes the low `n` bytes of each of sixteen words to `out`, word after
+/// word and low byte first: sixteen pixels of `n` channels, 1 to 4, each
+/// pixel a word with a channel in each byte from the lowest.
+///
+/// A pixel's bytes are stored together, which costs a store for each pixel
+/// rather than one for each of its channels.
+#[inline(always)]
+fn spread(out: &mut [u8], words: &[i32; N], n: usize) {
+    match n {
+        4 => {
+            let (pixels, _) = out.as_chunks_mut::<4>();
+            for (p, w) in pixels.iter_mut().zip(words) {
+                *p = w.to_le_bytes();
+            }
+        }
+        3 => {
+            // A word is stored whole. Its fourth byte falls on the next
+            // pixel's first, which that pixel's word then writes; the last
+            // pixel has none after it, and stores its three bytes alone.
+            let out = &mut out[..3 * N];
+            for (x, w) in words[..N - 1].iter().enumerate() {
+                out[3 * x..3 * x + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            out[3 * (N - 1)..].copy_from_slice(&words[N - 1].to_le_bytes()[..3]);
+        }
+        2 => {
+            let (pixels, _) = out.as_chunks_mut::<2>();
+            for (p, w) in pixels.iter_mut().zip(words) {
+                *p = (*w as u16).to_le_bytes();
+            }
+        }
+        _ => {
+            for (p, w) in out.iter_mut().zip(words) {
+                *p = *w as u8;
+            }
+        }
+    }
+}
+
 /// Rows of floating-point samples of 8-bit components to interleaved
 /// bytes, as [`kernels::pack_f32`] does.
 #[inline(always)]
 fn pack<S: Simd>(simd: S, out: &mut [u8], rows: &[&[f32]], width: usize) {
     let n = rows.len();
+    assert!(n <= 4, "{n} channels packed into pixels of at most 4");
     let whole = width / N * N;
     let (low, high, level) = (
         f32x16::splat(simd, 0.0),
         f32x16::splat(simd, 255.0),
         f32x16::splat(simd, 128.0),
     );
-    let mut bytes = [[0i32; N]; 4];
+    // A channel's low byte alone, as a cast to `u8` keeps it: whatever an
+    // instruction set's conversion makes of a NaN the clamp let through
+    // stays out of the pixel's other channels.
+    let byte = i32x16::splat(simd, 0xFF);
+    let mut words = [0i32; N];
     for x0 in (0..whole).step_by(N) {
+        let mut pixels = i32x16::splat(simd, 0);
         for (c, row) in rows.iter().enumerate() {
             let v = f32x16::from_slice(simd, &row[x0..x0 + N]);
             let v = (v.round_ties_even() + level).max(low).min(high);
-            i32x16::truncate_from(v).store_slice(&mut bytes[c]);
+            pixels |= (i32x16::truncate_from(v) & byte) << (8 * c as u32);
         }
-        let px = &mut out[x0 * n..(x0 + N) * n];
-        for (x, p) in px.chunks_exact_mut(n).enumerate() {
-            for (c, v) in p.iter_mut().enumerate() {
-                *v = bytes[c][x] as u8;
-            }
-        }
+        pixels.store_slice(&mut words);
+        spread(&mut out[x0 * n..(x0 + N) * n], &words, n);
     }
     let tail: [&[f32]; 4] = std::array::from_fn(|c| rows.get(c).map_or(&[][..], |r| &r[whole..]));
     kernels::pack_f32(&mut out[whole * n..], &tail[..n], width - whole);

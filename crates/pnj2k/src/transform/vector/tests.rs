@@ -128,6 +128,39 @@ proptest! {
     }
 }
 
+/// Samples no component gives but a kernel must still pack as its scalar
+/// form does: infinities clamp to the range's ends, a NaN becomes 0, and
+/// neither reaches the pixel's other channels.
+#[test]
+fn packing_what_is_not_a_sample_matches_its_scalar_form() {
+    let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3.0e38, -3.0e38];
+    for channels in 1..=4 {
+        for at in 0..channels {
+            let rows: Vec<Vec<f32>> = (0..channels)
+                .map(|c| {
+                    (0..40)
+                        .map(|x| {
+                            if c == at {
+                                odd[x % odd.len()]
+                            } else {
+                                (c * 50 + x) as f32 - 128.0
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<&[f32]> = rows.iter().map(|r| &**r).collect();
+            let mut want = vec![0u8; 40 * channels];
+            kernels::pack_f32(&mut want, &refs, 40);
+            for level in levels() {
+                let mut got = vec![0u8; 40 * channels];
+                pack_f32(level, &mut got, &refs, 40);
+                assert_eq!(got, want, "{channels} channels, odd in {at}, {level:?}");
+            }
+        }
+    }
+}
+
 /// The inverse reversible transform (Formulae G-6 to G-8) at every level,
 /// on rows long enough for its vectors and their remainder; the quotient's
 /// floor is not its truncation.

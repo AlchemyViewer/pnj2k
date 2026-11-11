@@ -28,6 +28,13 @@
 //! the common-path shortcut hard to predict. See Taubman and Marcellin,
 //! section 17.1.1.
 //!
+//! A cleanup pass takes a run of columns with nothing significant in or
+//! around them together. Each codes one run-length decision, and while
+//! those are certain to be the more probable symbol with no
+//! renormalisation, each takes Qe from the registers and changes nothing
+//! else, so as many as are certain take that many times Qe at once. In
+//! low-rate blocks they are most of a cleanup pass's decisions.
+//!
 //! Passes compile for the decoder's selected instruction set. Vectors
 //! select active columns. AVX2 and higher also use `lzcnt` and BMI2 shifts.
 //!
@@ -226,6 +233,31 @@ pub(crate) const INITIAL: [u8; 19] = {
 struct Reg {
     a: u64,
     c: u64,
+}
+
+impl Reg {
+    /// Takes up to `n` decisions in a context of state `state` together,
+    /// giving how many it took.
+    ///
+    /// It takes those certain to be the state's more probable symbol with
+    /// no renormalisation. Such a decision takes the upper sub-interval,
+    /// Qe from `A` and from `C` (DECODE, C.3.2), leaving the state as it is
+    /// and shifting nothing in. The next decision is one where `C` is at
+    /// least Qe before it and `A` at least 0x8000 after it; so the next `k`
+    /// are, where `C` is at least `k` times Qe and `A` that much above
+    /// 0x8000.
+    #[inline(always)]
+    fn skip(&mut self, state: u8, n: u32) -> u32 {
+        let qe = (TABLE[usize::from(state)] >> 48) as u32;
+        let above = ((self.a >> 48) as u32).saturating_sub(0x8000);
+        let room = ((self.c >> 48) as u32).min(above);
+        // No state has a Qe of 0; an index past the states takes nothing.
+        let k = room.checked_div(qe).unwrap_or(0).min(n);
+        let taken = u64::from(k * qe) << 48;
+        self.a -= taken;
+        self.c -= taken;
+        k
+    }
 }
 
 /// The MQ decoder's input: the codeword and how far it has been read.
@@ -531,6 +563,14 @@ pub(crate) fn cleans<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
     row(0) | row(1) | row(2) | row(3)
 }
 
+/// Which of 16 columns' words are empty: nothing significant in the column
+/// or around it and no row visited, so that cleanup codes the column in
+/// run-length mode.
+#[inline(always)]
+pub(crate) fn empties<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
+    v.simd_eq(u32x16::splat(simd, 0))
+}
+
 /// One block's state while its passes are decoded.
 struct Block<'b> {
     words: &'b mut [u32],
@@ -674,8 +714,30 @@ impl Block<'_> {
                 for s in 0..self.stripes {
                     let row = (s + 1) * self.stride + 1;
                     let mut rest = self.columns(simd, row, cleans) & all;
+                    // The columns empty as the stripe starts. Decoding a
+                    // column changes, of the columns after it in its
+                    // stripe, only the next, so a run of them ahead of the
+                    // column being decoded is as it was.
+                    let empty = self.columns(simd, row, empties) & all;
                     while rest != 0 {
                         let x = rest.trailing_zeros() as usize;
+                        if self.words[row + x] == 0 {
+                            // Run-length mode, for this column and each of
+                            // the run after it. Where 0 is the more
+                            // probable symbol, as many of their decisions
+                            // as are certain to be it are taken together:
+                            // no sample of those columns is significant,
+                            // and nothing but the registers changes.
+                            let run = (empty >> x).trailing_ones();
+                            let state = cx[CTX_RUN];
+                            if run > 1 && state & 1 == 0 {
+                                let k = d.skip(state, run);
+                                if k != 0 {
+                                    rest &= !((u64::MAX >> (64 - k)) << x);
+                                    continue;
+                                }
+                            }
+                        }
                         rest &= rest - 1;
                         self.cleanup(mq, &mut d, cx, s, row + x, x);
                     }

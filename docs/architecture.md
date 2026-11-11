@@ -121,6 +121,11 @@ them. Symbol decisions, context updates and renormalisation use branch-free
 arithmetic. Passes compile for each instruction set, using vectors to find
 active columns and, on AVX2 and higher, `lzcnt` and BMI2 shifts.
 
+A cleanup pass takes a run of columns with nothing significant in or around
+them together. Each codes one run-length decision; while those are certain
+to be the more probable symbol with no renormalisation, each only takes Qe
+from the registers, so the decoder takes that many times Qe in one step.
+
 Under bypass, the MQ decoder restarts at each arithmetic segment. Raw
 significance-propagation and refinement passes use the same column
 selection but read bits directly.

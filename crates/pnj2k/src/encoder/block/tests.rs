@@ -324,9 +324,37 @@ fn the_specialised_decoder_agrees() {
             data.push(if seed & 1 != 0 { v | NEG } else { v });
         }
     }
-    let p = planes(&data, 0);
+    specialised_round_trip(w, h, &data);
+}
+
+/// A block of zeros but for a sample in a hundred or so: most columns of
+/// its cleanup passes have nothing significant in or around them, and the
+/// specialised decoder takes their run-length decisions together, between
+/// the columns it decodes one by one.
+#[test]
+fn the_specialised_decoder_agrees_on_a_sparse_block() {
+    let (w, h) = (64usize, 64usize);
+    let mut data = vec![0u32; w * h];
+    let mut seed = 2024u32;
+    for v in &mut data {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        if (seed >> 16).is_multiple_of(97) {
+            let m = 1 + (seed >> 8) % 255;
+            *v = if seed & 1 != 0 { m | NEG } else { m };
+        }
+    }
+    let set = data.iter().filter(|&&v| v != 0).count();
+    assert!((20..100).contains(&set), "{set} samples set");
+    specialised_round_trip(w, h, &data);
+}
+
+/// Codes `data`, a block of `w` by `h` coefficients, with and without
+/// bypass, and decodes each through the decoder's specialised path to the
+/// coefficients coded.
+fn specialised_round_trip(w: usize, h: usize, data: &[u32]) {
+    let p = planes(data, 0);
     let job = Job {
-        data: &data,
+        data,
         width: w,
         height: h,
         orient: Orient::Hh,

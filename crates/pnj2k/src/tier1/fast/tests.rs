@@ -58,6 +58,44 @@ proptest! {
         }
     }
 
+    /// Decisions taken together leave the registers where taking them in
+    /// turn does, each the more probable symbol with its state and the
+    /// input as they were; and unless all asked for were taken, the
+    /// decision after them is not such a one. Short codewords run out into
+    /// 1 bits, which leave states where many are taken.
+    #[test]
+    fn decisions_taken_together_are_those_taken_in_turn(
+        bytes in prop_oneof![
+            1 => proptest::collection::vec(any::<u8>(), 0..4),
+            3 => proptest::collection::vec(any::<u8>(), 0..300),
+        ],
+        contexts in proptest::collection::vec(0usize..19, 0..2000),
+        n in 0u32..=64,
+    ) {
+        let data = with_sentinel(bytes);
+        let (mut mq, mut d) = Mq::new(&data);
+        let mut cx = INITIAL;
+        // Any decisions first, for any registers and states.
+        for &k in &contexts {
+            mq.decode(&mut d, &mut cx[k]);
+        }
+        for &state in &cx {
+            let mut together = d;
+            let took = together.skip(state, n);
+            prop_assert!(took <= n);
+            let mut reg = d;
+            for _ in 0..took {
+                let (next, plain) = in_turn(&mq, reg, state);
+                prop_assert!(plain);
+                reg = next;
+            }
+            prop_assert_eq!((reg.a, reg.c), (together.a, together.c));
+            if took < n {
+                prop_assert!(!in_turn(&mq, reg, state).1);
+            }
+        }
+    }
+
     /// A block decodes to what the generic decoder gives, whatever the
     /// bytes, size, depth, orientation and pass count.
     #[test]
@@ -133,6 +171,66 @@ fn a_decision_at_a_marker_shifts_in_one_bits() {
     assert_eq!(fast.decode(&mut reg, &mut cx), 1);
     assert_eq!(cx, 1 << 1 | 1);
     assert_eq!((reg.a >> 48, reg.c >> 48), (0xA7FC, 0xA7FB));
+}
+
+/// What one decision in a context of state `state` leaves of the registers
+/// `d`, read from where `mq` has read to, and whether it was the more
+/// probable symbol with no renormalisation: Qe taken from both registers,
+/// and the state and the input as they were.
+fn in_turn(mq: &Mq<'_>, d: Reg, state: u8) -> (Reg, bool) {
+    let mut one = Mq {
+        data: mq.data,
+        pos: mq.pos,
+        marker: mq.marker,
+    };
+    let (mut reg, mut cx) = (d, state);
+    let bit = one.decode(&mut reg, &mut cx);
+    let qe = TABLE[usize::from(state)] & QE;
+    let plain = bit == u32::from(state & 1)
+        && cx == state
+        && (reg.a, reg.c) == (d.a.wrapping_sub(qe), d.c.wrapping_sub(qe))
+        && (one.pos, one.marker) == (mq.pos, mq.marker);
+    (reg, plain)
+}
+
+/// A codeword of 1 bits alone decodes as the more probable symbol for
+/// ever. Once the run-length context has learnt that, a stripe's 64
+/// columns are taken together, to the registers 64 decisions in turn
+/// leave.
+#[test]
+fn a_stripe_of_probable_decisions_is_taken_together() {
+    let data = with_sentinel(Vec::new());
+    let (mut mq, mut d) = Mq::new(&data);
+    let mut cx = INITIAL;
+    let mut together = d;
+    let mut learnt = 0;
+    while together.skip(cx[CTX_RUN], 64) < 64 {
+        assert_eq!(mq.decode(&mut d, &mut cx[CTX_RUN]), 0);
+        together = d;
+        learnt += 1;
+        assert!(learnt < 10_000, "no state took a stripe together");
+    }
+    let state = cx[CTX_RUN];
+    // Asked for any number, it takes every decision that is certain and
+    // stops at the first that is not.
+    let mut all = d;
+    let most = all.skip(state, u32::MAX);
+    let (mut reg, mut certain) = (d, 0);
+    loop {
+        let (next, plain) = in_turn(&mq, reg, state);
+        if !plain {
+            break;
+        }
+        reg = next;
+        certain += 1;
+    }
+    assert_eq!(most, certain);
+    assert_eq!((all.a, all.c), (reg.a, reg.c));
+    for i in 0..64 {
+        assert_eq!(mq.decode(&mut d, &mut cx[CTX_RUN]), 0, "decision {i}");
+    }
+    assert_eq!(cx[CTX_RUN], state);
+    assert_eq!((together.a, together.c), (d.a, d.c));
 }
 
 fn check_block(
