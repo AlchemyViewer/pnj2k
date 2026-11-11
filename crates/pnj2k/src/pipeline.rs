@@ -27,7 +27,10 @@
 //!
 //! With multiple threads, [`ahead`] decodes code-block rows before the
 //! transform requests them. The transform consumes those rows at the same
-//! point it would decode them on one thread, with the same samples.
+//! point it would decode them on one thread, with the same samples. Such a
+//! row lies in cells, a few code-block columns each, so that threads store
+//! blocks into it without waiting on each other; a strip reads its lines
+//! from them cell by cell.
 
 use std::fmt::Debug;
 use std::ops::Range;
@@ -41,7 +44,7 @@ use crate::tile::{Band, CodeBlock, Contribution, Orient, Tile};
 use crate::transform::kernels::{self, FIX, K};
 use crate::transform::{reflect, vector};
 use crate::{Error, Warning};
-use ahead::{Ahead, Feed};
+use ahead::{Ahead, Cells, Feed};
 use fearless_simd::Level as Isa;
 
 pub(crate) mod ahead;
@@ -570,7 +573,16 @@ struct Strip<T> {
     factor: f32,
     width: usize,
     stride: usize,
+    /// The row held, decoded here; decoded ahead, only the line a chain of
+    /// no level hands out.
     samples: Vec<T>,
+    /// The row held, decoded ahead: a cell's samples each, swapped with
+    /// those of its feed's rows.
+    cells: Vec<Vec<T>>,
+    /// How a row decoded ahead is cut into cells.
+    cut: Cells,
+    /// Whether the row held lies in `cells`.
+    celled: bool,
     /// The subband rows the strip holds.
     y0: u32,
     y1: u32,
@@ -596,6 +608,7 @@ impl<T: Lane> Strip<T> {
         self.stride = self.width;
         self.y0 = band.rect.y0;
         self.y1 = band.rect.y0;
+        self.celled = false;
         self.held = u32::MAX;
         self.cols = (cols.0.max(band.rect.x0), cols.1.min(band.rect.x1));
         self.rows = (rows.0.max(band.rect.y0), rows.1.min(band.rect.y1));
@@ -614,14 +627,12 @@ impl<T: Lane> Strip<T> {
         (c0, c1)
     }
 
-    /// Subband row `v`, its row of code-blocks decoded where the strip
-    /// holds another. A decode asks for rows in order but for a few before
-    /// the first it needs, so rows of code-blocks it never needs are never
-    /// decoded, and one is decoded twice at most.
-    fn row(&mut self, v: u32, ops: &Ops<T>, ctx: &mut Ctx<'_>) -> Result<&[T], Error> {
-        if self.width == 0 {
-            return Ok(&[]);
-        }
+    /// Where subband row `v` lies among the lines of the row of code-blocks
+    /// held, that row decoded where the strip holds another. A decode asks
+    /// for rows in order but for a few before the first it needs, so rows
+    /// of code-blocks it never needs are never decoded, and one is decoded
+    /// twice at most.
+    fn reach(&mut self, v: u32, ops: &Ops<T>, ctx: &mut Ctx<'_>) -> Result<usize, Error> {
         let band = self.band;
         let k = (v >> band.ycb)
             .saturating_sub(band.by0)
@@ -629,8 +640,46 @@ impl<T: Lane> Strip<T> {
         if (v < self.y0 || v >= self.y1) && self.held != k {
             self.decode_row(k, ops, ctx)?;
         }
-        let i = (v.saturating_sub(self.y0) as usize).min((self.y1 - self.y0) as usize - 1);
-        Ok(&self.samples[i * self.stride..i * self.stride + self.width])
+        Ok((v.saturating_sub(self.y0) as usize).min((self.y1 - self.y0) as usize - 1))
+    }
+
+    /// Subband row `v`, whole. Of a row decoded ahead, the columns the
+    /// decode needs are gathered from its cells.
+    fn row(&mut self, v: u32, ops: &Ops<T>, ctx: &mut Ctx<'_>) -> Result<&[T], Error> {
+        if self.width == 0 {
+            return Ok(&[]);
+        }
+        let i = self.reach(v, ops, ctx)?;
+        if !self.celled {
+            return Ok(&self.samples[i * self.stride..i * self.stride + self.width]);
+        }
+        let cols = self.cut.cols();
+        let line = &mut self.samples[..self.width];
+        self.cut
+            .gather(&self.cells, i, cols.clone(), &mut line[cols]);
+        Ok(line)
+    }
+
+    /// Copies columns `cols` of subband row `v`, counted from the subband's
+    /// first and among those the decode needs, to `out`.
+    fn copy(
+        &mut self,
+        v: u32,
+        cols: Range<usize>,
+        out: &mut [T],
+        ops: &Ops<T>,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), Error> {
+        if self.width == 0 {
+            return Ok(());
+        }
+        let i = self.reach(v, ops, ctx)?;
+        if self.celled {
+            self.cut.gather(&self.cells, i, cols, out);
+        } else {
+            out.copy_from_slice(&self.samples[i * self.stride..][cols]);
+        }
+        Ok(())
     }
 
     /// Decodes row `k` of code-blocks into the strip, or where code-blocks
@@ -643,33 +692,41 @@ impl<T: Lane> Strip<T> {
         let y1 = ((u64::from(band.by0 + k) + 1) << ycb).min(u64::from(band.rect.y1)) as u32;
         self.y0 = y0;
         self.y1 = y1;
-        // Decoded ahead, a full row's room, as the rows swapped with the
-        // feed's have.
-        let len = if ctx.ahead.is_some() {
-            ahead::full_row(&band)
-        } else {
-            (y1 - y0) as usize * self.stride
-        };
-        grow_exact(&mut self.samples, len, T::default())?;
+        // Decoded ahead, the row lies in the cells laid out for it, which
+        // the strip swaps with its feed's.
+        self.celled = ctx.ahead.is_some();
+        if !self.celled {
+            let len = (y1 - y0) as usize * self.stride;
+            grow_exact(&mut self.samples, len, T::default())?;
+        }
         let (c0, c1) = self.block_cols();
         if c0 >= c1 {
             return Ok(());
         }
         if let Some(ahead) = ctx.ahead
-            && ahead.take::<T>(self.feed, k, &mut self.samples, ctx)?
+            && ahead.take::<T>(self.feed, k, &mut self.cells, ctx)?
         {
             return Ok(());
         }
         let first = (band.blocks + k * band.bw) as usize;
         let tile = ctx.tile;
-        for cb in &tile.blocks[first + c0 as usize..first + c1 as usize] {
+        let blocks = &tile.blocks[first + c0 as usize..first + c1 as usize];
+        for (i, cb) in blocks.iter().enumerate() {
             let ox = (cb.rect.x0 - band.rect.x0) as usize;
             let oy = (cb.rect.y0 - y0) as usize;
             let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
             let decoded = ctx.decode_block(&band, cb, self.roi, self.style)?;
+            // Into the row whole, or into the block's cell of it.
+            let (samples, stride, ox) = if self.celled {
+                let cell = self.cut.of_block(i as u32);
+                let (at, width) = self.cut.span(cell);
+                (&mut self.cells[cell], width, ox - at)
+            } else {
+                (&mut self.samples, self.stride, ox)
+            };
             store_block(
-                &mut self.samples,
-                self.stride,
+                samples,
+                stride,
                 (ox, oy, bw, bh),
                 decoded,
                 ctx.t1,
@@ -906,7 +963,11 @@ impl<T: Lane> Chain<T> {
                 .iter()
                 .map(|l| held(&l.ring) + held(&l.lo) + held(&l.hi))
                 .sum::<u64>()
-            + self.strips.iter().map(|s| held(&s.samples)).sum::<u64>()
+            + self
+                .strips
+                .iter()
+                .map(|s| held(&s.samples) + held(&s.cells) + s.cells.iter().map(held).sum::<u64>())
+                .sum::<u64>()
     }
 
     /// Lays the chain out for a tile-component.
@@ -1004,18 +1065,26 @@ impl<T: Lane> Chain<T> {
 
     /// Gives each strip in use a feed in `ahead`, strip `k` feed
     /// `first + k`, its code-blocks to be decoded ahead of the transform
-    /// with `ops`.
+    /// with `ops`, and the cells its rows then lie in.
     pub(crate) fn feed(
         &mut self,
         ahead: &mut Ahead,
         ops: &'static Ops<T>,
         first: u32,
     ) -> Result<(), Error> {
+        // A chain of no level hands its strip's lines out whole, each
+        // gathered from the cells into a line of its own.
+        let whole = self.level_count == 0;
         for (k, strip) in self.strips[..=(3 * self.level_count)]
             .iter_mut()
             .enumerate()
         {
             let (c0, c1) = strip.block_cols();
+            strip.cut = Cells::new(&strip.band, (c0, c1));
+            strip.cut.lay(&mut strip.cells)?;
+            if whole {
+                grow_exact(&mut strip.samples, strip.width, T::default())?;
+            }
             strip.feed = ahead.add_feed(
                 first + k as u32,
                 strip.band,
@@ -1025,6 +1094,7 @@ impl<T: Lane> Chain<T> {
                 ops,
                 (c0, c1),
                 strip.rows,
+                strip.cut,
             )?;
         }
         Ok(())
@@ -1154,8 +1224,7 @@ fn load<T: Lane>(
     let (strips_low, own) = strips.split_at_mut(1 + 3 * j);
     if y.is_multiple_of(2) {
         if j == 0 {
-            let row = strips_low[0].row(v, ops, ctx)?;
-            lv.lo[lo.clone()].copy_from_slice(&row[lw]);
+            strips_low[0].copy(v, lw, &mut lv.lo[lo.clone()], ops, ctx)?;
         } else {
             let s = pull(below, strips_low, j - 1, v, ops, ctx)?;
             lv.lo[lo.clone()].copy_from_slice(&below[j - 1].line(s)[lw]);
@@ -1167,13 +1236,10 @@ fn load<T: Lane>(
                 (ops.scale)(ctx.level, &mut lv.lo[lo], lv.below_factor);
             }
         }
-        let row = own[0].row(v, ops, ctx)?;
-        lv.hi[hi].copy_from_slice(&row[hw]);
+        own[0].copy(v, hw, &mut lv.hi[hi], ops, ctx)?;
     } else {
-        let row = own[1].row(v, ops, ctx)?;
-        lv.lo[lo].copy_from_slice(&row[lw]);
-        let row = own[2].row(v, ops, ctx)?;
-        lv.hi[hi].copy_from_slice(&row[hw]);
+        own[1].copy(v, lw, &mut lv.lo[lo], ops, ctx)?;
+        own[2].copy(v, hw, &mut lv.hi[hi], ops, ctx)?;
     }
     lv.horizontal(slot, ops, ctx.level);
     // A column of one line: an odd line is halved (1D_SR, F.3.6).

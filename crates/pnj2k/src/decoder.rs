@@ -2658,12 +2658,14 @@ fn has_parts(cs: &Codestream, t: u32) -> bool {
 /// its subband's code-blocks, a level its ring and the two halves it lifts
 /// a line in. Beside them, each component's line handed out, for each
 /// sample type, and the pixels made of it. Spread over threads, each strip
-/// counts its slots as more of it, each feed its outcomes, each sample
-/// type's feeds themselves, the list of code-blocks the most any tile
-/// lists, and the workers, with every lock of theirs. Tiles decoded whole
-/// count their own as they come, and tiles with no tile-part count
-/// nothing, so that what this takes follows the tile-parts the codestream
-/// has.
+/// holds its row in cells, counted at the most cells and the largest cell
+/// any tile gives it, and counts its slots as more of the same; a chain of
+/// no level counts the line it gathers from them; each feed counts what
+/// its rows take beside their samples, each sample type its feeds
+/// themselves, the list the rows of code-blocks the most any tile lists,
+/// and the workers every lock of theirs. Tiles decoded whole count their
+/// own as they come, and tiles with no tile-part count nothing, so that
+/// what this takes follows the tile-parts the codestream has.
 fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
     let Ok((comps, area)) = requested(cs, req) else {
         return 0;
@@ -2686,9 +2688,12 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
         let mut halves = [[0u64; 32]; 3];
         let mut lines = [0u64; 3];
         let mut tops = [None::<u8>; 3];
-        // Decoded ahead: each strip's code-blocks in a row, and the most
-        // levels any tile gives the component.
-        let mut row_blocks = [[0u64; 1 + 3 * 32]; 3];
+        // Decoded ahead: the cells each strip's row is cut into, the
+        // code-blocks in one and the samples of the largest; the line a
+        // chain of no level gathers; and the most levels any tile gives
+        // the component.
+        let mut cells = [[(0u64, 0u64, 0u64); 1 + 3 * 32]; 3];
+        let mut gathered = [0u64; 3];
         let mut most_levels = [None::<u8>; 3];
         for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
             let p = cs.tile_params(t);
@@ -2717,22 +2722,42 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
                     halves[lane][j] = halves[lane][j].max(half);
                 }
                 // One strip a subband, in the order of T.800 F.3.1.
+                let (xcb, _) = cp.style.block_size(r);
                 for s in subbands(levels, r) {
                     let band = band_rect(tc, s.level.into(), s.orient);
-                    let samples = rows.min(band.height().into()) * u64::from(band.width());
+                    let high = rows.min(band.height().into());
+                    let samples = high * u64::from(band.width());
                     strips[lane][s.index] = strips[lane][s.index].max(samples);
                     let (across, _) = block_grid(cp, r, band);
-                    row_blocks[lane][s.index] = row_blocks[lane][s.index].max(across);
+                    let (count, group, wide) = ahead::cell_grid(across, xcb, band.width().into());
+                    let most = &mut cells[lane][s.index];
+                    *most = (
+                        most.0.max(count),
+                        most.1.max(group),
+                        most.2.max(wide * high),
+                    );
                 }
             }
             let width = rect_at_level(tc, (levels - top).into()).width();
             lines[lane] = lines[lane].max(width.into());
+            if top == 0 {
+                gathered[lane] = gathered[lane].max(width.into());
+            }
             tops[lane] = tops[lane].max(Some(top));
             most_levels[lane] = most_levels[lane].max(Some(levels));
         }
         let mut widest = 0;
         for lane in 0..3 {
-            let samples = strips[lane].iter().sum::<u64>() * copies
+            // Decoded ahead, a strip's row lies in cells, as each of its
+            // feed's slots' does.
+            let rows = if ahead {
+                let row = |&(count, _, most): &(u64, u64, u64)| count.saturating_mul(most);
+                let held = cells[lane].iter().map(row).fold(0u64, u64::saturating_add);
+                held.saturating_mul(copies).saturating_add(gathered[lane])
+            } else {
+                strips[lane].iter().sum::<u64>()
+            };
+            let samples = rows
                 + rings[lane].iter().sum::<u64>()
                 + 2 * halves[lane].iter().sum::<u64>()
                 + lines[lane];
@@ -2742,12 +2767,14 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
                 total = total.saturating_add(pipeline::chain_struct_bytes(top));
             }
             if let (true, Some(levels)) = (ahead, most_levels[lane]) {
-                // Its feeds, one per strip at every level, and each feed's
-                // outcomes.
-                let outcomes = row_blocks[lane].iter().map(|&b| ahead::outcome_bytes(b));
+                // Its feeds, one per strip at every level, and what each
+                // feed's rows take beside their samples.
+                let rows = cells[lane]
+                    .iter()
+                    .map(|&(count, group, _)| ahead::row_bytes(count, group));
                 total = total
                     .saturating_add(ahead::feed_bytes(1 + 3 * u64::from(levels)))
-                    .saturating_add(outcomes.sum());
+                    .saturating_add(rows.fold(0u64, u64::saturating_add));
             }
             widest = widest.max(lines[lane]);
         }
@@ -2755,11 +2782,11 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
         total = total.saturating_add(widest);
     }
     if ahead {
-        // The list of code-blocks: the most any tile lists, and its rows.
-        let mut most = (0u64, 0u64);
+        // The list of rows of code-blocks: the most any tile lists.
+        let mut most = 0u64;
         for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
             let p = cs.tile_params(t);
-            let (mut blocks, mut rows) = (0u64, 0u64);
+            let mut rows = 0u64;
             let range = usize::from(comps.start)..usize::from(comps.end);
             for c in range.chain(partners.clone()) {
                 match tile_path(cs, t, p, req, area, &wanted, c) {
@@ -2775,16 +2802,15 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
                 for r in 0..=top {
                     for s in subbands(cp.style.levels, r) {
                         let band = band_rect(tc, s.level.into(), s.orient);
-                        let (across, down) = block_grid(cp, r, band);
-                        blocks += across * down;
+                        let (_, down) = block_grid(cp, r, band);
                         rows += down;
                     }
                 }
             }
-            most = (most.0.max(blocks), most.1.max(rows));
+            most = most.max(rows);
         }
         total = total
-            .saturating_add(ahead::list_bytes(most.0, most.1))
+            .saturating_add(ahead::list_bytes(most))
             .saturating_add(ahead::worker_bytes(req.threads()));
     }
     total

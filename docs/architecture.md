@@ -163,11 +163,32 @@ a line again after its neighbours have advanced too far. Untouched tiles
 are not read.
 
 `pipeline/ahead.rs` decodes blocks before synthesis on executor threads.
-Each strip has two row slots. The shared work list orders rows by their
+Each strip has two row slots. The shared list orders rows by their
 relative positions within each subband's requested rows, approximating
-transform order. Workers claim blocks and decode them with private Tier-1
-decoders. A row can reuse a slot after the transform takes or passes its
-previous row.
+transform order. Workers claim a row's blocks a few at a time, 4096
+samples' worth, and decode them with private Tier-1 decoders. A row can
+reuse a slot after the transform takes or passes its previous row.
+
+A row decoded ahead lies in cells, each the code-block columns of 512
+samples across, eight of 64. Every cell has its own samples and its own
+lock, held only to store a block, and a row's claims go round its cells,
+so threads at work on one row seldom store into the same cell. One buffer
+for the row would make every store wait on the others: a store writes
+memory another core read last, and on 16 threads those waits took a fifth
+to half of the workers' time. A strip swaps a row's cells with its own
+and reads each line from them cell by cell, which at that width costs the
+transform nothing measurable. A cell for each code-block of 64 would cost
+it 4 to 7% on 12 to 16 threads.
+
+One lock guards the list and which row each slot holds. A thread takes it
+once for each claim and counts off the blocks it decoded before as it
+does. No thread is woken for a block that leaves it nothing to do: the
+transform wakes when the row it waits for is whole, and a waiting worker
+when another's claim leaves blocks to claim. The transform wakes a worker
+itself only where none is at work to do so, or where it waits for the
+row. Wake-ups are counted, so that no more are sent than workers wait,
+and sent after the list's lock is released, so that a thread does not
+wake only to wait for it.
 
 The transform swaps a ready row into its strip, decodes unclaimed blocks
 itself and waits for claimed blocks. It reports outcomes in block order,
@@ -276,13 +297,16 @@ growing, they release the smaller allocation. Fallible reservations return
 reservation while decoding one block, at most 4096 samples and that block's
 codewords. Failure of those allocations aborts.
 
-Parallel decoding also counts row slots, job and outcome lists, and one
-Tier-1 decoder per thread. Tile layout charges each thread's copy of the
-largest block's codewords; on one thread, those copies grow with input.
-Slots and worker buffers are sized for the tile's largest rows and blocks.
-A strip uses the same feed at every reduction, preserving allocation-free
-repeated decodes on a persistent pool regardless of which worker claims
-each block. Parsing separately allocates header tables.
+Parallel decoding also counts row slots, the list of rows, and one
+Tier-1 decoder per thread. A strip's row and its slots' count cell by
+cell, at the most cells and the largest cell any tile gives the strip,
+which is the row's samples or a little over. Tile layout charges each
+thread's copy of the largest block's codewords; on one thread, those
+copies grow with input. Cells and worker buffers are sized for the tile's
+largest rows and blocks. A strip uses the same feed at every reduction,
+preserving allocation-free repeated decodes on a persistent pool
+regardless of which worker claims each block. Parsing separately
+allocates header tables.
 
 ## Encoding
 
