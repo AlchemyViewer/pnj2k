@@ -160,19 +160,22 @@ mode against the ISO/IEC 15444-4 conformance files.
 ## Performance
 
 [docs/performance.md](docs/performance.md) gives the measurements, each
-with its machine, commit and method. The measurements use 526 Second Life
+with its machine, commit and method. The measurements use Second Life
 textures from one viewer's cache:
 
-- Timed on one core of an AMD Zen 5 CPU, pnj2k decoded 1.46 to 1.78 times
-  as many megapixels per second as OpenJPEG 2.5.4 at full resolution,
-  measured at commit 29ed3c5, before the 0.1.0 review fixes.
-- Over every fifth texture of that sample (106), at commit f809ad8,
-  pnj2k's encodes cut at the 600 and 2000-byte layers a viewer fetches
-  first, decoded at full size, scored 0.8 dB higher in PSNR on average
-  than OpenJPEG 2.5.4's as an OpenJPEG-based viewer uploads them. At
-  larger layers pnj2k's encodes came out 3 to 5% smaller under its
-  quality cap, and scored 0.2 to 1.6 dB lower in PSNR at full size and
-  0.03 to 0.9 dB higher with two levels discarded.
+- Timed on one core of an AMD Zen 5 CPU at commit 5e62678, over 508
+  textures, pnj2k decoded 1.94 to 2.26 times as many megapixels per
+  second as OpenJPEG 2.5.4 at full resolution: 1.97 to 2.26 times on
+  irreversible textures and 1.59 to 1.93 times on lossless ones. Over 16
+  threads, on photographs of 9.2 and 25.6 megapixels, it decoded 6.0 to
+  8.7 times as many.
+- Over every fifth texture of an earlier sample of 526 (106), at commit
+  f809ad8, pnj2k's encodes cut at the 600 and 2000-byte layers a viewer
+  fetches first, decoded at full size, scored 0.8 dB higher in PSNR on
+  average than OpenJPEG 2.5.4's as an OpenJPEG-based viewer uploads
+  them. At larger layers pnj2k's encodes came out 3 to 5% smaller under
+  its quality cap, and scored 0.2 to 1.6 dB lower in PSNR at full size
+  and 0.03 to 0.9 dB higher with two levels discarded.
 
 ## Known limits
 
