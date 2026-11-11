@@ -149,6 +149,9 @@ The first release.
   per decoder; cancellation tokens (`pnj2k_cancel_new` and the rest); a
   decode spread over `pnj2k_decode_params.threads` threads, which the
   `parallel` feature keeps in a pool per decoder.
+- The `mimalloc` feature: the library's own memory from mimalloc in
+  place of the system's allocator, for programs that make a decoder for
+  each image or decode on many threads at once.
 - The encoder: `pnj2k_encoder_new`, `pnj2k_encode`,
   `pnj2k_encode_components`, `pnj2k_resize`, `pnj2k_buffer_free`,
   `pnj2k_encoder_free` and `pnj2k_encoder_last_error`, from Part 1's

@@ -18,6 +18,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
 pnj2k.workspace = true
+mimalloc = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 
 [features]
@@ -26,6 +27,10 @@ capi = []
 # Decoders keep a rayon pool for decodes spread over threads, rather than
 # starting threads for each.
 parallel = ["pnj2k/parallel", "dep:rayon"]
+# The library's own memory comes from mimalloc rather than the system's
+# allocator: for the static or shared library, not for a Rust program that
+# links this crate, whose allocator it would set. See docs/c-api.md.
+mimalloc = ["dep:mimalloc"]
 
 # cargo-c (`cargo cbuild`, `cargo cinstall`) builds and installs the library
 # as `pnj2k`, with a pkg-config file and the checked-in header rather than

@@ -186,6 +186,54 @@ threads made the 13 allocations of its codestream's parse and no other.
 OpenJPEG made 21,000 to 107,000 for each decode, about twice as many
 over threads as on one, and asked for 148 to 476 MB.
 
+## Build settings and the allocator
+
+The workspace's release profile, which the command-line tool, the C
+library and the measuring tools are built with, sets one codegen unit and
+thin LTO. A program that depends on the crates is built with its own
+profile.
+
+Measured on 2026-11-11 at commit 401dc59 with rustc 1.99.1, on the
+machine of the numbers above, one thread pinned to a core, best of three
+to five runs: a program of its own linking `pnj2k`, built each way, on
+the two 3840 by 2400 photographs of [Over threads](#over-threads). It
+decoded them encoded at 0.81 and 2 bits per pixel and losslessly, and
+encoded their decodes again with the Second Life preset. Megapixels per
+second against a release build with cargo's defaults (sixteen codegen
+units, no LTO across crates, the baseline x86-64 target):
+
+| Build | Decode | Encode |
+|---|---|---|
+| `codegen-units = 1` | within 1% | 1.04 to 1.05 times |
+| `lto = "thin"` | within 2% | within 1% |
+| `codegen-units = 1` and `lto = "thin"` | within 2% | 1.01 to 1.04 times |
+| `codegen-units = 1` and `lto = "fat"` | within 1% | 1.04 times |
+| `-C target-cpu=x86-64-v3` | 0.92 to 0.94 times | 1.01 to 1.06 times |
+| `-C target-cpu=x86-64-v4` | 0.96 to 1.01 times | 1.03 to 1.05 times |
+| `-C target-cpu=native`, a Zen 5 | 1.08 to 1.20 times | 1.08 to 1.11 times |
+
+Every build decoded to the same samples. No setting of the profile changes
+the decoder's speed: its hot code lies within one crate, and its kernels
+and Tier-1 are compiled for each instruction set whatever the build's
+target. One codegen unit is worth 4% to the encoder. Thin LTO is worth
+nothing to either; it makes the C library smaller where that is built
+alone (see [c-api.md](c-api.md)). Naming the machine's own CPU is worth 8
+to 20%, and naming x86-64-v3 or x86-64-v4, which add instruction sets and
+no CPU, is not: the gain is in how the compiler tunes the code for that
+CPU, not in any instruction it may then use. What of it a portable build
+could have has not been looked into.
+
+With mimalloc as Rust's allocator (`cargo xtask baseline --mimalloc`; the
+`mimalloc` feature of `pnj2k-capi`), a decode by a decoder kept between
+decodes ran as before, since it allocates nothing but the tables of its
+parse. A decode that makes its decoder and its buffers anew (`pnj2k-fresh`
+in the harness) took 3 to 5% longer than the kept decoder's on images of a
+megapixel and more with the system's allocator, and under 1% longer with
+mimalloc; on smaller images, under 1% with either. With 8 and with 16 such
+decodes at once, each on a thread of its own, mimalloc decoded 1.02 to
+1.10 and 1.01 to 1.17 times the megapixels per second, the most on the
+largest image.
+
 ## Encoding speed
 
 `pnj2k-oracle`'s `encode_quality --time` times encoders on one thread

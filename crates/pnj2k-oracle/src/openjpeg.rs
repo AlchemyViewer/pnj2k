@@ -108,11 +108,12 @@ unsafe extern "system" {
 
 /// The C heap calls OpenJPEG has made since the process began, where they
 /// can be counted: on Windows with the MSVC runtime, where OpenJPEG's calls
-/// resolve to this crate's counting forwarders.
+/// resolve to this crate's counting forwarders, and without the `mimalloc`
+/// feature, which those forwarders do not link beside.
 pub fn heap_use() -> Option<HeapUse> {
-    #[cfg(target_env = "msvc")]
+    #[cfg(all(target_env = "msvc", not(feature = "mimalloc")))]
     return Some(crate::crt_heap::usage());
-    #[cfg(not(target_env = "msvc"))]
+    #[cfg(not(all(target_env = "msvc", not(feature = "mimalloc"))))]
     return None;
 }
 

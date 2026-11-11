@@ -50,8 +50,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --features pnj2k-capi/parallel -- -D warnings
       - run: cargo nextest run --workspace --locked
       - run: cargo nextest run -p pnj2k -p pnj2k-capi --locked --features pnj2k-capi/parallel
+      - run: cargo nextest run -p pnj2k-capi --locked --features mimalloc
       - run: cargo test --workspace --doc --locked
       - run: cargo --locked xtask c-test
+      - run: cargo --locked xtask c-test --mimalloc
 
   miri:
     name: Miri

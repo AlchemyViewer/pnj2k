@@ -12,7 +12,8 @@
 //!
 //! The `quality` feature adds SSIMULACRA 2 to [`quality`]'s scores,
 //! `parallel` runs pnj2k's decodes over threads on a rayon pool, and `all`
-//! turns on every feature.
+//! turns on each of those. `mimalloc`, which `all` leaves off, gives the
+//! `baseline` harness's Rust code that allocator in place of the system's.
 //!
 //! [`pnj2k_codec::Pnj2k`] puts pnj2k itself beside them.
 //! [`command::Command`] runs another decoder's command-line tool from a
@@ -32,7 +33,9 @@ mod pgm;
 pub mod pnj2k_codec;
 pub mod quality;
 
-#[cfg(all(feature = "openjpeg", target_env = "msvc"))]
+// mimalloc's own calls into the C runtime import the functions the
+// forwarders define, and the two do not link together.
+#[cfg(all(feature = "openjpeg", target_env = "msvc", not(feature = "mimalloc")))]
 mod crt_heap;
 #[cfg(feature = "hayro")]
 pub mod hayro;

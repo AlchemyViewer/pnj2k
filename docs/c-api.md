@@ -32,6 +32,49 @@ against the static library, as C and again as C++, and runs both.
 `cargo +nightly xtask c-test --asan` does the same with the library and
 the program built with AddressSanitizer.
 
+### Building for speed
+
+The release profile builds with one codegen unit and thin LTO. Cargo runs
+no LTO on a crate built as a Rust library, a static library and a shared
+library at once, which is what `cargo build` makes of this one. Building
+one kind alone runs it, and gives a static library about a third the size:
+
+    cargo rustc --package pnj2k-capi --release --lib --crate-type staticlib
+
+The decoder is as fast either way. A library built for the CPU it will
+run on, with `RUSTFLAGS="-C target-cpu=native"` or that CPU's name,
+decoded 8 to 20% faster on a Zen 5; it runs on no CPU that lacks an
+instruction of that one. [performance.md](performance.md) has the
+measurements.
+
+The `mimalloc` feature gives the library's own memory, which is a
+decoder's and an encoder's buffers, parsed codestreams and messages, to
+[mimalloc] in place of the system's allocator:
+
+    cargo build --package pnj2k-capi --release --features mimalloc
+
+What the library hands to the caller still comes from the caller's
+`pnj2k_allocator`. A program that keeps a decoder for each thread, as
+`pnj2k_decoder_new` asks, gains nothing: after its first decode a decoder
+allocates only the tables of each parse. A program that makes a decoder
+for each image, or decodes on many threads at once, gains a few per cent,
+and up to a sixth with sixteen decodes at once. With the feature:
+
+- A static link needs mimalloc's system libraries beside the standard
+  library's: on Windows `advapi32`, `bcrypt`, `psapi`, `shell32` and
+  `user32`. rustc lists them all for the library as it builds it:
+
+      cargo rustc --package pnj2k-capi --release --lib --features mimalloc -- --print=native-static-libs
+
+- The static library holds mimalloc's own functions (`mi_malloc` and the
+  rest). A program that links mimalloc itself would define them twice: it
+  links the shared library, or leaves the feature off.
+- A Rust program that links this crate as a library takes mimalloc for
+  its global allocator with it.
+
+`cargo xtask c-test --mimalloc` runs the test program on a library built
+with the feature.
+
 ## The ABI
 
 Before anything else, a program checks that the library implements the ABI
@@ -621,3 +664,4 @@ resize:
 | `PNJ2K_INTERNAL` | a bug in pnj2k, caught; the decoder or encoder is reset |
 
 [cargo-c]: https://github.com/lu-zero/cargo-c
+[mimalloc]: https://github.com/microsoft/mimalloc

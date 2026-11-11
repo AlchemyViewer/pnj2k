@@ -16,6 +16,7 @@ clap = { version = "4.6.7", default-features = false }
 fearless_simd = { version = "1.2.0", default-features = false, features = ["std"] }
 hayro-jpeg2000 = { version = "0.4.1", default-features = false, features = ["std"] }
 j2k = "0.13.1"
+mimalloc = { version = "0.1.52", default-features = false }
 pnj2k = { path = "crates/pnj2k", version = "0.1.0" }
 pnj2k-oracle = { path = "crates/pnj2k-oracle" }
 png = "0.18.1"
@@ -23,6 +24,17 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rayon = "1.12.0"
 ssimulacra2 = { version = "0.5.1", default-features = false }
 thiserror = { version = "2.0.21", default-features = false }
+
+# What the command-line tool, the C library and the measuring tools are
+# built with; a program that depends on the crates is built with its own
+# profile. One codegen unit encodes about 4% faster than sixteen. Thin LTO
+# measured the same as none for this workspace's own code, whose hot paths
+# lie within one crate; it optimises the other decoders the measuring
+# harness links across their crates, and makes a smaller C library where
+# that is built as a static or shared library alone (see docs/c-api.md).
+[profile.release]
+codegen-units = 1
+lto = "thin"
 
 [workspace.lints.rust]
 ambiguous_negative_literals = "warn"

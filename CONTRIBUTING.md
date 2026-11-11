@@ -348,8 +348,11 @@ allocations and compares decodes with the resilience reference when
 configured, otherwise with OpenJPEG. `--only OpenJPEG,pnj2k` times those
 two decoders. `--threads 1,2,4,8` times pnj2k, OpenJPEG and a
 `PNJ2K_REF_TIME` template with `{threads}` over each of those thread
-counts, with `--pin` given a core for each thread.
-[docs/performance.md] describes the method and results.
+counts, with `--pin` given a core for each thread. `--only` can also
+name `pnj2k-fresh`, pnj2k with a decoder and buffers made anew for each
+decode, and `cargo xtask baseline --mimalloc <dir>` builds the harness
+with mimalloc as its Rust code's allocator; OpenJPEG's heap is then not
+counted. [docs/performance.md] describes the method and results.
 
 `pnj2k-oracle`'s `encode_quality` (features `openjpeg` and `quality`)
 compares encoders on such a sample: each texture, decoded at full quality,
@@ -396,7 +399,9 @@ run `cargo xtask header` and commit the header with the change.
   every struct's layout too, and the task fails if it does not call every
   function the header declares. Unit tests also run under Miri and
   AddressSanitizer. The C and C++ programs run under AddressSanitizer
-  (see [Unsafe code](#unsafe-code)).
+  (see [Unsafe code](#unsafe-code)). `cargo nextest run -p pnj2k-capi
+  --features mimalloc` and `cargo xtask c-test --mimalloc` run the unit
+  tests and the programs on a library whose memory comes from mimalloc.
 
 [cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz
 [fearless_simd]: https://crates.io/crates/fearless_simd

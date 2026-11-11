@@ -53,6 +53,8 @@ pub struct Pnj2k {
     rgba: Vec<u8>,
     fifth: Vec<u8>,
     fixed_point: bool,
+    /// Whether each decode starts from a new decoder and new buffers.
+    fresh: bool,
     /// What decodes over more than one thread run on.
     spread: Option<Spread>,
 }
@@ -76,8 +78,23 @@ impl Pnj2k {
         }
     }
 
+    /// pnj2k with a decoder and buffers made anew for each decode, as a
+    /// program that keeps neither between decodes has them, named
+    /// `pnj2k-fresh`: every decode allocates what the others keep.
+    #[must_use]
+    pub fn fresh() -> Self {
+        Self {
+            fresh: true,
+            ..Self::default()
+        }
+    }
+
     /// Decodes into the kept buffer, giving the image's shape.
     fn decode_kept(&mut self, data: &[u8], reduce: u8) -> Result<(u32, u32, u32), Error> {
+        if self.fresh {
+            self.decoder = pnj2k::Decoder::new();
+            (self.pixels, self.rgba, self.fifth) = (Vec::new(), Vec::new(), Vec::new());
+        }
         let cs = Codestream::parse(data, Mode::Lenient).map_err(error)?;
         let mut req = DecodeRequest::new()
             .reduce(reduce)
@@ -157,6 +174,8 @@ impl Decoder for Pnj2k {
     fn name(&self) -> &str {
         if self.fixed_point {
             "pnj2k-16"
+        } else if self.fresh {
+            "pnj2k-fresh"
         } else {
             "pnj2k"
         }
@@ -189,6 +208,22 @@ impl Decoder for Pnj2k {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decoder_made_anew_gives_the_pixels_of_one_kept() {
+        let rgb: Vec<u8> = (0..96 * 64 * 3).map(|i| (i * 29 % 253) as u8).collect();
+        let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+            .encode(&pnj2k::ImageRef::new(&rgb, 96, 64, 96 * 3, 3))
+            .unwrap();
+        let (mut kept, mut fresh) = (Pnj2k::default(), Pnj2k::fresh());
+        assert_eq!((kept.name(), fresh.name()), ("pnj2k", "pnj2k-fresh"));
+        let want = kept.decode(&bytes, 0).unwrap();
+        // Twice, a decode at another size between: nothing is carried over.
+        assert_eq!(fresh.decode(&bytes, 0).unwrap(), want);
+        assert_eq!(fresh.decode(&bytes, 1).unwrap().width, 48);
+        fresh.decode_quietly(&bytes, 0).unwrap();
+        assert_eq!(fresh.decode(&bytes, 0).unwrap(), want);
+    }
 
     #[test]
     fn a_decode_over_threads_gives_the_pixels_of_one() {

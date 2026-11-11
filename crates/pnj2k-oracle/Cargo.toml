@@ -18,12 +18,17 @@ quality = ["dep:ssimulacra2"]
 # pnj2k's decodes over threads run on a rayon pool kept between decodes,
 # rather than on threads started for each tile.
 parallel = ["pnj2k/parallel", "dep:rayon"]
+# The `baseline` harness's Rust allocations come from mimalloc rather than
+# the system's allocator. Not among `all`: `cargo xtask baseline
+# --mimalloc` turns it on.
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 pnj2k = { workspace = true, features = ["unstable-measure"] }
 rayon = { workspace = true, optional = true }
 hayro-jpeg2000 = { workspace = true, features = ["simd"], optional = true }
 j2k = { workspace = true, optional = true }
+mimalloc = { workspace = true, optional = true }
 ssimulacra2 = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -26,6 +26,13 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("the C API's struct layouts are defined for 64-bit targets only");
 
+// The memory the library keeps for itself: a decoder's and an encoder's
+// buffers, parsed codestreams, messages. What it hands to the caller comes
+// from the caller's `pnj2k_allocator` whatever this is.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod codestream;
 mod decoder;
 mod encoder;

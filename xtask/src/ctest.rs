@@ -8,13 +8,18 @@
 //! standard library, and the program with AddressSanitizer, so that a
 //! bad read or write on either side of the boundary, and on gcc and
 //! clang a leak, fails the run.
+//!
+//! `cargo xtask c-test --mimalloc` builds the library with its `mimalloc`
+//! feature, so that the program runs on a library whose own memory comes
+//! from that allocator.
 
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// What the test program is compiled as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +28,7 @@ enum Language {
     Cpp,
 }
 
-pub(crate) fn run(root: &Path, asan: bool) -> Result<(), String> {
+pub(crate) fn run(root: &Path, asan: bool, mimalloc: bool) -> Result<(), String> {
     let crate_dir = root.join("crates").join("pnj2k-capi");
     let source = crate_dir.join("ctest").join("pnj2k_test.c");
     let header = crate_dir.join("include").join("pnj2k.h");
@@ -35,7 +40,10 @@ pub(crate) fn run(root: &Path, asan: bool) -> Result<(), String> {
     let mut command = Command::new(&cargo);
     command
         .current_dir(root)
-        .args(["build", "--release", "--package", "pnj2k-capi"]);
+        .args(["rustc", "--release", "--package", "pnj2k-capi", "--lib"]);
+    if mimalloc {
+        command.args(["--features", "mimalloc"]);
+    }
     let mut release = target_dir(root);
     if asan {
         // rustc links no crate built with a sanitizer to one built without,
@@ -50,10 +58,7 @@ pub(crate) fn run(root: &Path, asan: bool) -> Result<(), String> {
         release.push(&host);
     }
     release.push("release");
-    let status = command.status().map_err(|e| format!("cargo: {e}"))?;
-    if !status.success() {
-        return Err(format!("cargo build: {status}"));
-    }
+    let native = build_listing_libs(&mut command)?;
 
     let library = release.join(if msvc {
         "pnj2k_capi.lib"
@@ -63,11 +68,14 @@ pub(crate) fn run(root: &Path, asan: bool) -> Result<(), String> {
     if !library.is_file() {
         return Err(format!("{} was not built", library.display()));
     }
-    let out = target_dir(root).join(if asan { "ctest-asan" } else { "ctest" });
+    let out = target_dir(root).join(match (asan, mimalloc) {
+        (true, _) => "ctest-asan",
+        (false, true) => "ctest-mimalloc",
+        (false, false) => "ctest",
+    });
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let sample = out.join("tiny.j2c");
     fs::write(&sample, tiny_codestream()).map_err(|e| format!("{}: {e}", sample.display()))?;
-    let native = native_static_libs(&out)?;
     let build = Build {
         host: &host,
         include: &crate_dir.join("include"),
@@ -307,29 +315,33 @@ pub(crate) fn target_dir(root: &Path) -> PathBuf {
     env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from)
 }
 
-/// The system libraries a Rust static library needs, as rustc prints them
-/// for an empty one: the standard library's, which are all pnj2k's.
-fn native_static_libs(out: &Path) -> Result<Vec<String>, String> {
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let empty = out.join("empty.rs");
-    fs::write(&empty, "").map_err(|e| format!("{}: {e}", empty.display()))?;
-    let result = Command::new(rustc)
-        .args([
-            "--crate-type=staticlib",
-            "--print=native-static-libs",
-            "--crate-name=empty",
-        ])
-        .arg("--out-dir")
-        .arg(out)
-        .arg(&empty)
-        .output()
-        .map_err(|e| format!("rustc: {e}"))?;
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    let libs = stderr
-        .lines()
-        .find_map(|l| l.split_once("native-static-libs: ").map(|(_, libs)| libs))
-        .ok_or_else(|| format!("rustc printed no native libraries:\n{stderr}"))?;
-    Ok(libs.split_whitespace().map(str::to_owned).collect())
+/// Runs `build`, a `cargo rustc` of the C API's library, and gives the
+/// system libraries its static library needs, as rustc lists them for it:
+/// the standard library's, and with the `mimalloc` feature that
+/// allocator's too. Everything else cargo prints is passed on.
+fn build_listing_libs(build: &mut Command) -> Result<Vec<String>, String> {
+    let mut child = build
+        .args(["--", "--print=native-static-libs"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cargo: {e}"))?;
+    let mut native = None;
+    if let Some(stderr) = child.stderr.take() {
+        for line in BufReader::new(stderr).lines() {
+            let line = line.map_err(|e| format!("cargo: {e}"))?;
+            if let Some((_, libs)) = line.split_once("native-static-libs: ") {
+                native = Some(libs.split_whitespace().map(str::to_owned).collect());
+            } else if !line.contains("native artifacts when linking against this static library") {
+                // All but the note that introduces the list.
+                eprintln!("{line}");
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| format!("cargo: {e}"))?;
+    if !status.success() {
+        return Err(format!("cargo rustc: {status}"));
+    }
+    native.ok_or_else(|| "rustc listed no native libraries for the static library".to_owned())
 }
 
 /// A tiny codestream: an 8x8 greyscale image whose packets are all empty,

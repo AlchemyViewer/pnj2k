@@ -2,6 +2,7 @@
 //! the last call on a decoder reported.
 
 use std::ffi::{CString, c_char};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{ptr, slice};
 
@@ -64,10 +65,18 @@ impl Threads {
     /// the `parallel` feature, or where a pool cannot be built, it starts
     /// its threads for each decode.
     pub(crate) fn executor(&mut self, n: u32) -> Option<&dyn Executor> {
+        /// The threads the machine runs at once, asked of the system once:
+        /// the answer can cost a read of several files, which a decode of
+        /// a small image on one thread would otherwise pay each time.
+        static MOST: OnceLock<usize> = OnceLock::new();
+        if n <= 1 {
+            return None;
+        }
         // No more than the machine runs at once, so that a count from the
         // caller, taken before any limit is checked, never starts more; a
         // decode is the same on any number.
-        let most = std::thread::available_parallelism().map_or(1, usize::from);
+        let most =
+            *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
         let n = (n as usize).min(most);
         if n <= 1 {
             return None;

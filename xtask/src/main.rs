@@ -21,6 +21,7 @@ tasks:
   c-test --asan     the same, the library and the program both built with
                     AddressSanitizer; needs a nightly toolchain with
                     rust-src (cargo +nightly xtask c-test --asan)
+  c-test --mimalloc the same, the library built with its `mimalloc` feature
   fuzz-coverage [--corpus <dir>] [<target>...]
                     run every fuzz target's corpus (default: each fuzz
                     directory's corpus/<target>; with --corpus,
@@ -43,7 +44,8 @@ tasks:
   baseline <sample dir> [options]
                     time pnj2k and the reference decoders on a sample, in
                     release, on one thread or with --threads <n,...> over
-                    several; needs PNJ2K_OPENJPEG_DIR (see CONTRIBUTING.md)
+                    several; --mimalloc gives its Rust code that allocator;
+                    needs PNJ2K_OPENJPEG_DIR (see CONTRIBUTING.md)
   help              show this message
 ";
 
@@ -53,8 +55,9 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["header"] => header(false),
         ["header", "--check"] => header(true),
-        ["c-test"] => ctest::run(&workspace_root(), false),
-        ["c-test", "--asan"] => ctest::run(&workspace_root(), true),
+        ["c-test"] => ctest::run(&workspace_root(), false, false),
+        ["c-test", "--asan"] => ctest::run(&workspace_root(), true, false),
+        ["c-test", "--mimalloc"] => ctest::run(&workspace_root(), false, true),
         ["fuzz-coverage", rest @ ..] => fuzzcov::run(rest, &workspace_root()),
         ["testdata" | "conformance", rest @ ..] => testdata::run(rest, &workspace_root()),
         ["seed", rest @ ..] => seed::run(rest, &workspace_root()),
@@ -74,14 +77,21 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs the oracle's timing harness in release with every reference built.
+/// Runs the oracle's timing harness in release with every reference built,
+/// and with mimalloc as its Rust code's allocator where `--mimalloc` is
+/// among `args`; the harness is given the others.
 fn baseline(args: &[&str]) -> Result<(), String> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let features = if args.contains(&"--mimalloc") {
+        "all,mimalloc"
+    } else {
+        "all"
+    };
     let status = Command::new(cargo)
         .current_dir(workspace_root())
         .args(["run", "--quiet", "--release", "--package", "pnj2k-oracle"])
-        .args(["--features", "all", "--bin", "baseline", "--"])
-        .args(args)
+        .args(["--features", features, "--bin", "baseline", "--"])
+        .args(args.iter().filter(|a| **a != "--mimalloc"))
         .status()
         .map_err(|e| format!("cargo: {e}"))?;
     if status.success() {

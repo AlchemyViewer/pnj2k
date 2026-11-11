@@ -18,6 +18,14 @@
 //! resilience reference or of OpenJPEG. `--pin` holds the process to the
 //! cores named, at least as many as the most threads asked for.
 //!
+//! pnj2k is timed as a program that keeps its decoder and its buffers
+//! between decodes uses it. `--only` can also name `pnj2k-fresh`, which
+//! makes a decoder and its buffers anew for each decode, as a program that
+//! keeps neither does: what the allocator costs shows there. Built with
+//! the `mimalloc` feature (`cargo xtask baseline --mimalloc`), the harness
+//! gives Rust code mimalloc in place of the system's allocator, and counts
+//! what is asked of it as before; OpenJPEG keeps the C heap.
+//!
 //! `PNJ2K_REF_DECODE` supplies the resilience reference's command template.
 //! See `pnj2k_oracle::command`. That command supplies comparison samples,
 //! but its process and file overhead exclude it from timing. A decoder
@@ -29,7 +37,7 @@
 //! Heap use comes from the second decode. A global allocator counts Rust
 //! allocations; `pnj2k_oracle::openjpeg::heap_use` counts OpenJPEG C heap calls.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -47,7 +55,14 @@ const COMMAND: &str = "PNJ2K_REF_DECODE";
 const TIMER: &str = "PNJ2K_REF_TIME";
 const TIMER_PATTERN: &str = "PNJ2K_REF_TIME_PATTERN";
 
-/// The system allocator, counting what Rust code asks of it.
+/// The allocator Rust code is given: mimalloc with the `mimalloc` feature,
+/// the system's without.
+#[cfg(feature = "mimalloc")]
+static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(not(feature = "mimalloc"))]
+static INNER: std::alloc::System = std::alloc::System;
+
+/// The allocator, counting what Rust code asks of it.
 struct Counting;
 
 static RUST_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -60,29 +75,29 @@ fn count(bytes: usize, zeroed: usize) {
     RUST_ZEROED.fetch_add(zeroed as u64, Ordering::Relaxed);
 }
 
-// SAFETY: every call is passed to the system allocator unchanged.
+// SAFETY: every call is passed to the allocator beneath unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count(layout.size(), 0);
-        // SAFETY: the caller's contract is the system allocator's.
-        unsafe { System.alloc(layout) }
+        // SAFETY: the caller's contract is the allocator's beneath.
+        unsafe { INNER.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         count(layout.size(), layout.size());
         // SAFETY: as for alloc.
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { INNER.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         count(new_size, 0);
         // SAFETY: as for alloc.
-        unsafe { System.realloc(ptr, layout, new_size) }
+        unsafe { INNER.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: as for alloc.
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { INNER.dealloc(ptr, layout) }
     }
 }
 
@@ -222,12 +237,16 @@ fn options() -> Result<Options, String> {
     Ok(options)
 }
 
-fn decoders() -> Result<Vec<Box<dyn Decoder>>, String> {
+/// Every decoder built in, and `pnj2k-fresh` where `only` names it.
+fn decoders(only: Option<&[String]>) -> Result<Vec<Box<dyn Decoder>>, String> {
     let mut list: Vec<Box<dyn Decoder>> = vec![
         Box::<OpenJpeg>::default(),
-        Box::<pnj2k_oracle::pnj2k_codec::Pnj2k>::default(),
-        Box::new(pnj2k_oracle::pnj2k_codec::Pnj2k::fixed_point()),
+        Box::<pnj2k_codec::Pnj2k>::default(),
+        Box::new(pnj2k_codec::Pnj2k::fixed_point()),
     ];
+    if only.is_some_and(|names| names.iter().any(|n| n == "pnj2k-fresh")) {
+        list.push(Box::new(pnj2k_codec::Pnj2k::fresh()));
+    }
     #[cfg(feature = "hayro")]
     list.push(Box::new(pnj2k_oracle::hayro::Hayro));
     #[cfg(feature = "j2k")]
@@ -257,7 +276,7 @@ fn run(options: Options) -> Result<(), String> {
             .as_ref()
             .is_none_or(|o| o.iter().any(|n| n == name))
     };
-    let mut decoders = decoders()?;
+    let mut decoders = decoders(options.only.as_deref())?;
     decoders.retain(|d| wanted(d.name()));
     let timer = match Timer::from_env(TIMER, TIMER_PATTERN) {
         Some(t) => Some(t.map_err(|e| e.to_string())?).filter(|t| wanted(t.name())),
@@ -489,6 +508,9 @@ fn report(options: &Options, names: &[String], base: Option<usize>, runs: &[Run]
     let pinned = options.pin.as_deref().map_or("no".to_owned(), list);
     let files: BTreeSet<&str> = runs.iter().map(|r| r.file.as_str()).collect();
     let _ = writeln!(out, "pinned to core: {pinned}; files: {}", files.len());
+    if cfg!(feature = "mimalloc") {
+        let _ = writeln!(out, "Rust's allocator: mimalloc");
+    }
     // A column for the thread count, where decodes ran over threads.
     let threaded = options.threaded();
     if threaded {
