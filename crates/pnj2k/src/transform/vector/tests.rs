@@ -367,7 +367,32 @@ fn short_packing_keeps_each_channel_in_its_byte() {
     }
 }
 
+/// Both forms of the vectors' rounding high multiply against the scalar
+/// one, every lane of them.
+fn check_mulhrs<S: Simd>(simd: S, v: &[i16; N], q: i16) -> Result<(), TestCaseError> {
+    let want = v.map(|a| kernels::mulhrs(a, q));
+    let lanes = i16x16::from_slice(simd, v);
+    let mut got = [0i16; N];
+    mulhrs_wide(simd, lanes, q).store_slice(&mut got);
+    prop_assert_eq!(got, want, "widened, by {}", q);
+    if cfg!(target_endian = "little") {
+        mulhrs_pairs(simd, lanes, q).store_slice(&mut got);
+        prop_assert_eq!(got, want, "by pairs, by {}", q);
+    }
+    Ok(())
+}
+
 proptest! {
+    #[test]
+    fn rounding_high_multiplies_match_their_scalar_form(
+        v in proptest::array::uniform16(prop_oneof![8 => any::<i16>(), 1 => Just(i16::MIN), 1 => Just(i16::MAX)]),
+        q in prop_oneof![8 => any::<i16>(), 1 => Just(i16::MIN), 1 => Just(i16::MAX)],
+    ) {
+        for level in levels() {
+            dispatch!(level, simd => check_mulhrs(simd, &v, q))?;
+        }
+    }
+
     #[test]
     fn fixed_point_steps_match_their_scalar_form(
         (x, a, b) in (0usize..70).prop_flat_map(|n| (shorts(n), shorts(n + 2), shorts(n + 1)))

@@ -427,13 +427,48 @@ pub(crate) fn rct_pack_i16(level: Level, out: &mut [u8], rows: &[&[i16]], width:
 
 // The irreversible wavelet and colour transform in 16-bit fixed point.
 
-/// A rounding high multiply of each lane by `q`, as [`kernels::mulhrs`]:
-/// the products widened to 32 bits, rounded, shifted and narrowed back.
+/// A rounding high multiply of each lane by `q`, as [`kernels::mulhrs`].
+///
+/// Where a 32-bit lane's low half is the first of the two 16-bit lanes it
+/// lies over, the products are taken a pair of lanes at a time
+/// ([`mulhrs_pairs`]), which is the shorter way; elsewhere they are widened
+/// and narrowed back ([`mulhrs_wide`]).
 #[inline(always)]
 fn mulhrs<S: Simd>(simd: S, v: i16x16<S>, q: i16) -> i16x16<S> {
+    if cfg!(target_endian = "little") {
+        mulhrs_pairs(simd, v, q)
+    } else {
+        mulhrs_wide(simd, v, q)
+    }
+}
+
+/// [`mulhrs`] with the products widened to 32 bits, rounded, shifted and
+/// narrowed back.
+#[inline(always)]
+fn mulhrs_wide<S: Simd>(simd: S, v: i16x16<S>, q: i16) -> i16x16<S> {
     let (low, high) = v.widening_mul(i16x16::splat(simd, q));
     let round = i32x8::splat(simd, 1 << 14);
     ((low + round) >> 15).narrow((high + round) >> 15)
+}
+
+/// [`mulhrs`] on a little-endian target.
+///
+/// The products of the even lanes, and then those of the odd lanes, are
+/// each taken whole in 32 bits as sums of adjacent products with every
+/// other factor 0, which is one instruction where there is a multiply and
+/// add of pairs (x86's `pmaddwd`). They are rounded and shifted there and
+/// laid back side by side, an even lane in the low half of its 32 bits and
+/// the odd lane after it in the high half.
+#[inline(always)]
+fn mulhrs_pairs<S: Simd>(simd: S, v: i16x16<S>, q: i16) -> i16x16<S> {
+    let pairs = |first: i16, second: i16| {
+        let factors: [i16; N] = std::array::from_fn(|i| if i % 2 == 0 { first } else { second });
+        v.pairwise_dot_product(i16x16::from_slice(simd, &factors))
+    };
+    let round = i32x8::splat(simd, 1 << 14);
+    let even = (pairs(q, 0) + round) >> 15;
+    let odd = (pairs(0, q) + round) >> 15;
+    ((even & i32x8::splat(simd, 0xFFFF)) | (odd << 16)).bitcast()
 }
 
 /// The 9/7's lifting steps in 16 bits, as [`kernels::irr_delta_i16`] and
