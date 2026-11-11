@@ -152,39 +152,43 @@ PNJ2K_OPENJPEG_DIR=<an installed OpenJPEG 2.5> \
 ```
 
 Measured on 2026-11-11 with rustc 1.99.1, the library as of commit
-78e5a8b, on an AMD Ryzen 9 9950X3D (16 cores) under Windows 11, the
+17dae20, on an AMD Ryzen 9 9950X3D (16 cores) under Windows 11, the
 process held to one hardware thread of each core, with other work
 running on the machine. OpenJPEG 2.5.4, statically linked with AVX2.
 Megapixels per second at discard 0, in two runs; the two 9.2-megapixel
-images are timed together:
+images are timed together, and fixed point is pnj2k's 9/7 transform in
+16-bit fixed point (`pnj2k-16` in the harness):
 
-| Threads | 9.2 MP OpenJPEG | 9.2 MP pnj2k | 25.6 MP OpenJPEG | 25.6 MP pnj2k |
-|---|---|---|---|---|
-| 1 | 25 | 43 | 37 to 39 | 75 to 79 |
-| 2 | 40 to 41 | 81 to 83 | 56 to 57 | 146 |
-| 4 | 60 to 62 | 151 to 158 | 74 to 75 | 261 to 263 |
-| 6 | 75 | 225 to 227 | 87 to 90 | 327 to 330 |
-| 8 | 82 to 83 | 254 to 265 | 96 | 366 to 368 |
-| 12 | 91 to 94 | 283 to 284 | 103 to 106 | 311 to 355 |
-| 16 | 96 to 99 | 295 to 299 | 103 | 336 to 354 |
+| Threads | 9.2 MP OpenJPEG | 9.2 MP pnj2k | 9.2 MP pnj2k, fixed point | 25.6 MP OpenJPEG | 25.6 MP pnj2k | 25.6 MP pnj2k, fixed point |
+|---|---|---|---|---|---|---|
+| 1 | 25 | 42 to 43 | 42 to 43 | 39 to 40 | 77 to 80 | 83 |
+| 2 | 40 to 41 | 79 to 81 | 81 to 82 | 60 to 61 | 150 to 156 | 159 to 165 |
+| 4 | 59 to 60 | 146 to 151 | 152 to 156 | 80 to 84 | 284 to 290 | 285 to 302 |
+| 6 | 73 to 75 | 223 to 227 | 220 to 227 | 95 | 359 to 376 | 421 to 427 |
+| 8 | 83 to 86 | 266 to 275 | 286 to 288 | 97 to 105 | 432 to 441 | 496 to 525 |
+| 12 | 96 to 98 | 331 to 345 | 365 to 371 | 116 to 117 | 431 to 451 | 555 to 571 |
+| 16 | 100 to 105 | 379 to 381 | 416 to 419 | 120 | 423 to 428 | 548 to 561 |
 
 pnj2k decoded 1.7 to 2.0 times OpenJPEG's megapixels per second on one
-thread, 3.1 to 3.8 times on 8 and 3.0 to 3.4 times on 16. Its own
-throughput on 8 threads was 5.9 to 6.2 times one thread's on the
-9.2-megapixel images and 4.6 to 4.9 times on the larger. From 8 threads
-to 16 it rose by 13 to 16% on the 9.2-megapixel images and fell by 3 to
-9% on the larger: one thread runs the whole of a tile's inverse
+thread, 3.2 to 4.6 times on 8 and 3.5 to 3.8 times on 16. Its own
+throughput on 8 threads was 6.2 to 6.6 times one thread's on the
+9.2-megapixel images and 5.5 to 5.6 times on the larger. From 8 threads
+to 16 it rose by 38 to 43% on the 9.2-megapixel images and fell by 1 to
+4% on the larger: one thread runs the whole of a tile's inverse
 transform, colour transform and output (see
-[architecture.md](architecture.md)), and past 8 threads the code-block
-decoders wait on it. In 16-bit fixed point, pnj2k ran within 5% of these
-numbers up to 4 threads and 1 to 15% under them from 6.
+[architecture.md](architecture.md)), and on the larger image the
+code-block decoders keep ahead of it from 8 threads. In fixed point,
+whose transform and output take that thread less time, pnj2k ran within
+7% of these numbers up to 4 threads; from 8 it ran 4 to 12% over them on
+the 9.2-megapixel images, and from 6, 13 to 31% over them on the larger.
 
-OpenJPEG's decodes over threads gave the samples of its decode on one,
-and pnj2k's lay within one code value of them over every number of
-threads, as on one. On the kept pool, a pnj2k decode over any number of
-threads made the 13 allocations of its codestream's parse and no other.
-OpenJPEG made 21,000 to 107,000 for each decode, about twice as many
-over threads as on one, and asked for 148 to 476 MB.
+OpenJPEG's decodes over threads gave the samples of its decode on one.
+pnj2k's lay within one code value of them over every number of threads,
+as on one, and within two in fixed point. On the kept pool, a pnj2k
+decode over any number of threads made the 13 allocations of its
+codestream's parse and no other. OpenJPEG made 21,000 to 103,000 for
+each decode, about twice as many over threads as on one, and asked for
+148 to 476 MB.
 
 ## Build settings and the allocator
 
