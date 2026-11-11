@@ -12,10 +12,11 @@
 //! Predictable termination retains the full termination pattern from D.4.2
 //! (MQ) or D.6 (raw).
 //!
-//! The encoder shares context words and tables with [`crate::tier1::fast`].
-//! It uses padding instead of edge tests and scans stripe columns 16 at a
-//! time to find work. It encodes the sample bits where the decoder would
-//! read decisions.
+//! The encoder shares the context words' windows and signs, and the
+//! tables, with [`crate::tier1::fast`], and keeps each stripe row's
+//! refinement and visit flags in a word's top bits. It uses padding instead
+//! of edge tests and scans stripe columns 16 at a time to find work. It
+//! encodes the sample bits where the decoder would read decisions.
 //!
 //! Distortion uses midpoint reconstruction, E.1 with r = 1/2. The squared
 //! terms cancel when computing a pass's error reduction. The result is
@@ -32,16 +33,59 @@ use fearless_simd::{Level, dispatch, mask32x16, u32x16};
 
 use super::mq::{self, MqEncoder, RawEncoder, Snapshot};
 use crate::codestream::block_style;
-use crate::tier1::fast::refined;
-use crate::tier1::fast::{
-    INITIAL, NEIGHBOURS, SC, SIG_ANY, VISITED_ALL, ZC, cleans, propagates, refines, sig, visited,
-};
+use crate::tier1::fast::{INITIAL, NEIGHBOURS, SC, ZC, sig};
 use crate::tier1::{CTX_RUN, CTX_SIGN, CTX_UNIFORM};
 use crate::tier2::segment_end;
 use crate::tile::Orient;
 
 /// The sign bit of a quantised coefficient of 32 bits.
 pub(crate) const NEG: u32 = 1 << 31;
+
+/// The bit of a column's word saying its sample in row `r` of the stripe
+/// has been refined.
+const fn refined(r: u32) -> u32 {
+    1 << (24 + r)
+}
+
+/// The bit of a column's word saying a pass of this plane has visited its
+/// sample in row `r` of the stripe.
+const fn visited(r: u32) -> u32 {
+    1 << (28 + r)
+}
+
+const SIG_ANY: u32 = sig(0) | sig(1) | sig(2) | sig(3);
+const VISITED_ALL: u32 = 0xF << 28;
+
+/// Which of 16 columns' words show work for significance propagation: a
+/// row neither significant nor visited, with a significant neighbour.
+#[inline(always)]
+fn propagates<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
+    let zero = u32x16::splat(simd, 0);
+    let row = |r: u32| {
+        let free = (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(zero);
+        free & (v & u32x16::splat(simd, NEIGHBOURS << (3 * r))).simd_ne(zero)
+    };
+    row(0) | row(1) | row(2) | row(3)
+}
+
+/// Which of 16 columns' words show work for refinement: a row significant
+/// before this plane.
+#[inline(always)]
+fn refines<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
+    let row = |r: u32| {
+        (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(u32x16::splat(simd, sig(r)))
+    };
+    row(0) | row(1) | row(2) | row(3)
+}
+
+/// Which of 16 columns' words show work for cleanup: a row neither
+/// significant nor visited.
+#[inline(always)]
+fn cleans<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
+    let zero = u32x16::splat(simd, 0);
+    let row = |r: u32| (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(zero);
+    row(0) | row(1) | row(2) | row(3)
+}
 
 /// A quantised coefficient: its magnitude, with its sign in the top bit,
 /// in 32 bits or, for deeper code-blocks, 64.

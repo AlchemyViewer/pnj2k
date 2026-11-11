@@ -109,17 +109,26 @@ block must have one codeword segment. This covers every block in the
 Second Life corpus.
 
 Each stripe column has a context word containing its 3x6 significance
-neighbourhood, signs, and per-row refinement and visit bits. Zero coding
-uses a lookup indexed by nine significance bits. Padding columns and
-stripes, plus visited flags on rows outside the block, remove coordinate
-checks. Passes scan 16 context words at a time and visit active columns,
-with fixed shifts for each of their four rows.
+neighbourhood and signs. Zero coding uses a lookup indexed by nine
+significance bits. Padding columns and stripes remove coordinate checks.
+
+Three maps say which samples a pass codes, a bit for each sample: the
+significant ones, those the plane's significance propagation coded, and
+those refined before. A map word holds 16 columns of a stripe in the order
+a pass visits their samples, so a pass takes a word's set bits one after
+another with no test of the samples between. Significance propagation
+finds its samples by spreading the significant samples' bits to the eight
+places around each; a sample made significant adds the ones it reaches.
+Refinement takes the samples significant before the plane. Cleanup takes
+the rest a column at a time, with fixed shifts for each of the four rows,
+since a column it visits has most of its rows to code.
 
 MQ registers remain local to each pass. The decoder reads up to six bytes
 ahead. Bytes that can carry into 0xFF wait until C.3's BYTEIN would consume
 them. Symbol decisions, context updates and renormalisation use branch-free
-arithmetic. Passes compile for each instruction set, using vectors to find
-active columns and, on AVX2 and higher, `lzcnt` and BMI2 shifts.
+arithmetic. Passes compile for each instruction set, each kind a function
+of its own, using vectors to find a stripe's empty columns and, on AVX2 and
+higher, `lzcnt`, `tzcnt` and BMI2 shifts.
 
 A cleanup pass takes a run of columns with nothing significant in or around
 them together. Each codes one run-length decision; while those are certain
@@ -127,8 +136,8 @@ to be the more probable symbol with no renormalisation, each only takes Qe
 from the registers, so the decoder takes that many times Qe in one step.
 
 Under bypass, the MQ decoder restarts at each arithmetic segment. Raw
-significance-propagation and refinement passes use the same column
-selection but read bits directly.
+significance-propagation and refinement passes take the same samples but
+read bits directly.
 
 ## Inverse transform
 
@@ -374,7 +383,9 @@ energy gain. The step is fine enough for layer truncation to determine the
 rate. Six fraction bits support distortion estimates; ORing magnitudes
 gives the block's bit-plane count.
 
-Tier-1 shares context words and tables with the specialised decoder. MQ
+Tier-1 shares the context words' windows and signs, and the tables, with
+the specialised decoder, and keeps per-row refinement and visit bits in
+the words too, scanning 16 of them at a time for columns with work. MQ
 register snapshots after each pass determine the shortest byte prefix
 that decodes all passes through that point, including the decoder's
 synthetic 1 bits beyond the prefix.

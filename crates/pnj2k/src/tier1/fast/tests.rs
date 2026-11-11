@@ -490,3 +490,75 @@ proptest! {
         check_bypass(width, height, planes, orient, block_style::BYPASS, &contributions, &data)?;
     }
 }
+
+/// A map with the samples `at` of a 64 by 64 block set, each as its column
+/// and row in the block.
+fn map_of(at: &[(usize, usize)]) -> [u64; MAP] {
+    let mut map = [0u64; MAP];
+    for &(x, y) in at {
+        map[group(y / 4, x)] |= 1 << (4 * (x % GROUP) + y % 4);
+    }
+    map
+}
+
+proptest! {
+    /// The samples a significance propagation pass looks at in a group are
+    /// those that are significant or beside a significant one, across the
+    /// groups and stripes around it.
+    #[test]
+    fn samples_around_significant_ones_come_from_the_map(
+        at in proptest::collection::vec((0usize..64, 0usize..64), 0..40),
+    ) {
+        let map = map_of(&at);
+        for s in 0..16 {
+            for x0 in (0..64).step_by(GROUP) {
+                let found = around(&map, group(s, x0));
+                for p in 0..64 {
+                    let (x, y) = (x0 + p / 4, 4 * s + p % 4);
+                    let want = at.iter().any(|&(u, v)| u.abs_diff(x) <= 1 && v.abs_diff(y) <= 1);
+                    prop_assert_eq!(found >> p & 1 != 0, want, "({}, {})", x, y);
+                }
+            }
+        }
+    }
+
+    /// A row's sign context comes from its window's own bits as it does
+    /// from the neighbours taken one at a time.
+    #[test]
+    fn the_sign_table_by_window_is_the_sign_table(
+        f in any::<u32>(),
+        west in any::<u32>(),
+        east in any::<u32>(),
+        r in 0u32..4,
+    ) {
+        let row = r as i32;
+        let bit = |word: u32, shift: u32| word >> shift & 1;
+        // The north, south, west and east neighbours' significance and
+        // sign, as `SC` is indexed.
+        let index = bit(f, window_shift(row - 1, 0))
+            | bit(f, sign_shift(row - 1)) << 1
+            | bit(f, window_shift(row + 1, 0)) << 2
+            | bit(f, sign_shift(row + 1)) << 3
+            | bit(f, window_shift(row, -1)) << 4
+            | bit(west, sign_shift(row)) << 5
+            | bit(f, window_shift(row, 1)) << 6
+            | bit(east, sign_shift(row)) << 7;
+        prop_assert_eq!(sign_entry(f, west, east, r), u32::from(SC[index as usize]));
+    }
+}
+
+/// A sample made significant gives a significant neighbour to the sample
+/// below it and to those beside it in the next column, which are the ones
+/// around it that a pass comes to after it.
+#[test]
+fn a_significant_sample_reaches_the_samples_after_it() {
+    for r in 0..4i32 {
+        let mut want = 0u8;
+        for (dx, dy) in [(0, 1), (1, -1), (1, 0), (1, 1)] {
+            if (0..4).contains(&(r + dy)) {
+                want |= 1 << (4 * dx + r + dy);
+            }
+        }
+        assert_eq!(GAINS[r as usize], want, "row {r}");
+    }
+}
