@@ -604,6 +604,7 @@ dependencies = [
  "j2k",
  "pnj2k",
  "proptest",
+ "rayon",
  "ssimulacra2",
 ]
 

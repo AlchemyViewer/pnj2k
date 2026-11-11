@@ -10,8 +10,9 @@
 //! | `hayro` | hayro-jpeg2000 |
 //! | `j2k` | j2k |
 //!
-//! The `quality` feature adds SSIMULACRA 2 to [`quality`]'s scores, and
-//! `all` turns on every feature.
+//! The `quality` feature adds SSIMULACRA 2 to [`quality`]'s scores,
+//! `parallel` runs pnj2k's decodes over threads on a rayon pool, and `all`
+//! turns on every feature.
 //!
 //! [`pnj2k_codec::Pnj2k`] puts pnj2k itself beside them.
 //! [`command::Command`] runs another decoder's command-line tool from a
@@ -153,6 +154,16 @@ pub trait Decoder {
     /// As [`decode`](Self::decode).
     fn decode_quietly(&mut self, data: &[u8], reduce: u8) -> Result<(), Error> {
         self.decode(data, reduce).map(drop)
+    }
+
+    /// Spreads the decodes that follow over `threads` threads, and says
+    /// whether it can.
+    ///
+    /// A reference decodes on one thread until it is asked for more, and
+    /// any can be asked for one. Where this gives `false`, the decodes that
+    /// follow run on one thread.
+    fn set_threads(&mut self, threads: usize) -> bool {
+        threads == 1
     }
 }
 

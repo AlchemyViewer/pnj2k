@@ -42,7 +42,8 @@ tasks:
                     <n> bytes (default: 1048576)
   baseline <sample dir> [options]
                     time pnj2k and the reference decoders on a sample, in
-                    release; needs PNJ2K_OPENJPEG_DIR (see CONTRIBUTING.md)
+                    release, on one thread or with --threads <n,...> over
+                    several; needs PNJ2K_OPENJPEG_DIR (see CONTRIBUTING.md)
   help              show this message
 ";
 

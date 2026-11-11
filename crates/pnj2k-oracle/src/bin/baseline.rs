@@ -1,19 +1,30 @@
-//! Times pnj2k and reference decoders on one thread. Reports throughput,
-//! median decode time and 99th-percentile time by image size class, component
-//! count and discard level. Also reports sample differences and refused
-//! files, comparing with the resilience reference or OpenJPEG if absent.
+//! Times pnj2k and reference decoders, on one thread or over several.
+//! Reports throughput, median decode time and 99th-percentile time by image
+//! size class, component count, discard level and thread count. Also
+//! reports sample differences and refused files, comparing with the
+//! resilience reference or OpenJPEG if absent.
 //!
 //! ```text
-//! baseline <sample dir> [--discards 0,1,2] [--min-ms 30] [--runs 3]
-//!                       [--pin <core>] [--raw <file.tsv>] [--only <name,...>]
+//! baseline <sample dir> [--discards 0,1,2] [--threads 1,2,4,8] [--min-ms 30]
+//!                       [--runs 3] [--pin <core,...>] [--raw <file.tsv>]
+//!                       [--only <name,...>]
 //! ```
+//!
+//! `--threads` times each decoder that can spread a decode over threads at
+//! each count named: pnj2k on a rayon pool it keeps, OpenJPEG on a pool of
+//! its own for each decode, and `PNJ2K_REF_TIME`'s tool where its template
+//! has `{threads}`. The others are timed on one thread alone. Each decode,
+//! over however many threads, is compared with the first decode of the
+//! resilience reference or of OpenJPEG. `--pin` holds the process to the
+//! cores named, at least as many as the most threads asked for.
 //!
 //! `PNJ2K_REF_DECODE` supplies the resilience reference's command template.
 //! See `pnj2k_oracle::command`. That command supplies comparison samples,
 //! but its process and file overhead exclude it from timing. A decoder
-//! that reports its own elapsed time can use `PNJ2K_REF_TIME`, with `{in}`
-//! and `{reduce}` placeholders. `PNJ2K_REF_TIME_PATTERN` identifies the text
-//! before the seconds. `--only <name,...>` selects reference decoders.
+//! that reports its own elapsed time can use `PNJ2K_REF_TIME`, with `{in}`,
+//! `{reduce}` and `{threads}` placeholders. `PNJ2K_REF_TIME_PATTERN`
+//! identifies the text before the seconds. `--only <name,...>` selects
+//! reference decoders.
 //!
 //! Heap use comes from the second decode. A global allocator counts Rust
 //! allocations; `pnj2k_oracle::openjpeg::heap_use` counts OpenJPEG C heap calls.
@@ -30,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use pnj2k_oracle::command::{Command, Timer};
 use pnj2k_oracle::openjpeg::{self, OpenJpeg};
-use pnj2k_oracle::{Decoder, Difference, Error, HeapUse, Pixels, facts};
+use pnj2k_oracle::{Decoder, Difference, Error, HeapUse, Pixels, facts, pnj2k_codec};
 
 const COMMAND: &str = "PNJ2K_REF_DECODE";
 const TIMER: &str = "PNJ2K_REF_TIME";
@@ -91,14 +102,24 @@ fn heap_now() -> HeapUse {
 struct Options {
     dir: PathBuf,
     discards: Vec<u8>,
+    /// The thread counts decodes are timed over, ascending.
+    threads: Vec<usize>,
     min: Duration,
     runs: usize,
-    pin: Option<usize>,
+    /// The cores the process is held to.
+    pin: Option<Vec<usize>>,
     raw: Option<PathBuf>,
     only: Option<Vec<String>>,
 }
 
-/// One decoder's result on one file at one discard level.
+impl Options {
+    /// Whether any decode is timed over more than one thread.
+    fn threaded(&self) -> bool {
+        self.threads != [1]
+    }
+}
+
+/// One decoder's result on one file at one discard level and thread count.
 struct Run {
     file: String,
     /// The longest side rounded up to a power of two, all of 128 and under
@@ -106,6 +127,8 @@ struct Run {
     class: u32,
     components: u16,
     discard: u8,
+    /// The threads the decode was spread over.
+    threads: usize,
     decoder: usize,
     seconds: Option<f64>,
     /// The heap use of one decode after the first.
@@ -140,6 +163,7 @@ fn options() -> Result<Options, String> {
     let mut options = Options {
         dir: PathBuf::new(),
         discards: vec![0, 1, 2],
+        threads: vec![1],
         min: Duration::from_millis(30),
         runs: 3,
         pin: None,
@@ -156,12 +180,30 @@ fn options() -> Result<Options, String> {
                     .map(|d| d.parse().map_err(|e| format!("--discards: {e}")))
                     .collect::<Result<_, _>>()?;
             }
+            "--threads" => {
+                options.threads = value()?
+                    .split(',')
+                    .map(|t| match t.parse() {
+                        Ok(0) => Err("--threads: a decode runs on one thread at least".to_owned()),
+                        Ok(t) => Ok(t),
+                        Err(e) => Err(format!("--threads: {e}")),
+                    })
+                    .collect::<Result<_, _>>()?;
+                options.threads.sort_unstable();
+                options.threads.dedup();
+            }
             "--min-ms" => {
                 let ms = value()?.parse().map_err(|e| format!("--min-ms: {e}"))?;
                 options.min = Duration::from_millis(ms);
             }
             "--runs" => options.runs = value()?.parse().map_err(|e| format!("--runs: {e}"))?,
-            "--pin" => options.pin = Some(value()?.parse().map_err(|e| format!("--pin: {e}"))?),
+            "--pin" => {
+                let cores = value()?
+                    .split(',')
+                    .map(|c| c.parse().map_err(|e| format!("--pin: {e}")))
+                    .collect::<Result<_, _>>()?;
+                options.pin = Some(cores);
+            }
             "--raw" => options.raw = Some(PathBuf::from(value()?)),
             "--only" => options.only = Some(value()?.split(',').map(str::to_owned).collect()),
             a if !a.starts_with("--") && dir.is_none() => dir = Some(PathBuf::from(a)),
@@ -169,12 +211,20 @@ fn options() -> Result<Options, String> {
         }
     }
     options.dir = dir.ok_or("usage: baseline <sample dir> [options]")?;
+    let most = options.threads.last().copied().unwrap_or(1);
+    if let Some(cores) = &options.pin
+        && cores.len() < most
+    {
+        return Err(format!(
+            "--pin: fewer cores than the {most} threads --threads asks for"
+        ));
+    }
     Ok(options)
 }
 
 fn decoders() -> Result<Vec<Box<dyn Decoder>>, String> {
     let mut list: Vec<Box<dyn Decoder>> = vec![
-        Box::new(OpenJpeg),
+        Box::<OpenJpeg>::default(),
         Box::<pnj2k_oracle::pnj2k_codec::Pnj2k>::default(),
         Box::new(pnj2k_oracle::pnj2k_codec::Pnj2k::fixed_point()),
     ];
@@ -189,8 +239,8 @@ fn decoders() -> Result<Vec<Box<dyn Decoder>>, String> {
 }
 
 fn run(options: Options) -> Result<(), String> {
-    if let Some(core) = options.pin {
-        pin(core)?;
+    if let Some(cores) = &options.pin {
+        pin(cores)?;
     }
     let mut files: Vec<PathBuf> = fs::read_dir(&options.dir)
         .map_err(|e| format!("{}: {e}", options.dir.display()))?
@@ -221,6 +271,11 @@ fn run(options: Options) -> Result<(), String> {
         .iter()
         .position(|n| n == COMMAND)
         .or_else(|| names.iter().position(|n| n == "OpenJPEG"));
+    // That decoder first, so that its decode is there for the others.
+    let order: Vec<usize> = base
+        .into_iter()
+        .chain((0..decoders.len()).filter(|&d| Some(d) != base))
+        .collect();
 
     let mut runs = Vec::new();
     for (n, path) in files.iter().enumerate() {
@@ -242,95 +297,89 @@ fn run(options: Options) -> Result<(), String> {
             if discard > facts.min_levels {
                 continue;
             }
-            let first = runs.len();
-            let mut decoded: Vec<Option<Pixels>> = Vec::with_capacity(decoders.len());
-            for (d, decoder) in decoders.iter_mut().enumerate() {
-                // The reference command's process overhead keeps it out of
-                // timing; it supplies samples only.
-                let measured = if names[d] == COMMAND {
-                    decoder.decode(&data, discard).map(|pixels| Measured {
-                        pixels,
-                        seconds: None,
-                        heap: None,
-                    })
-                } else {
-                    time(decoder.as_mut(), &data, discard, &options)
-                };
-                let mut run = Run {
-                    file: file.clone(),
-                    class,
-                    components: facts.components,
-                    discard,
-                    decoder: d,
-                    seconds: None,
-                    heap: None,
-                    pixels: 0,
-                    against: None,
-                    shape_differs: false,
-                    error: None,
-                };
-                match measured {
-                    Ok(Measured {
-                        pixels,
-                        seconds,
-                        heap,
-                    }) => {
-                        run.seconds = seconds;
-                        run.heap = heap;
-                        run.pixels = u64::from(pixels.width) * u64::from(pixels.height);
-                        decoded.push(Some(pixels));
-                    }
-                    Err(e) => {
-                        run.error = Some(e.to_string());
-                        decoded.push(None);
-                    }
-                }
-                runs.push(run);
-            }
-            if let Some(Some(compared)) = base.and_then(|b| decoded.get(b)) {
-                for (d, run) in runs[first..].iter_mut().enumerate() {
-                    if Some(d) == base {
+            let blank = |decoder: usize, threads: usize| Run {
+                file: file.clone(),
+                class,
+                components: facts.components,
+                discard,
+                threads,
+                decoder,
+                seconds: None,
+                heap: None,
+                pixels: 0,
+                against: None,
+                shape_differs: false,
+                error: None,
+            };
+            // The first decode of the decoder the others are compared with,
+            // which every decode after it is compared with.
+            let mut compared: Option<Pixels> = None;
+            for (i, &threads) in options.threads.iter().enumerate() {
+                for &d in &order {
+                    let decoder = decoders[d].as_mut();
+                    let measured = if names[d] == COMMAND {
+                        // The reference command's process overhead keeps it
+                        // out of timing; it supplies samples only, once.
+                        if i > 0 {
+                            continue;
+                        }
+                        decoder.decode(&data, discard).map(|pixels| Measured {
+                            pixels,
+                            seconds: None,
+                            heap: None,
+                        })
+                    } else if decoder.set_threads(threads) {
+                        time(decoder, &data, discard, &options)
+                    } else {
                         continue;
+                    };
+                    let mut run = blank(d, threads);
+                    match measured {
+                        Ok(Measured {
+                            pixels,
+                            seconds,
+                            heap,
+                        }) => {
+                            run.seconds = seconds;
+                            run.heap = heap;
+                            run.pixels = u64::from(pixels.width) * u64::from(pixels.height);
+                            match &compared {
+                                Some(first) => {
+                                    run.against = pixels.difference(first);
+                                    run.shape_differs = run.against.is_none();
+                                }
+                                None if Some(d) == base => compared = Some(pixels),
+                                None => {}
+                            }
+                        }
+                        Err(e) => run.error = Some(e.to_string()),
                     }
-                    if let Some(pixels) = &decoded[d] {
-                        run.against = pixels.difference(compared);
-                        run.shape_differs = run.against.is_none();
-                    }
+                    runs.push(run);
                 }
-            }
-            if let (Some(t), Some(input)) = (&timer, &timer_input) {
-                let den = 1u32 << discard;
-                let pixels =
-                    u64::from(facts.width.div_ceil(den)) * u64::from(facts.height.div_ceil(den));
-                let mut run = Run {
-                    file: file.clone(),
-                    class,
-                    components: facts.components,
-                    discard,
+                if let (Some(t), Some(input)) = (&timer, &timer_input)
+                    && (threads == 1 || t.threaded())
+                {
+                    let den = 1u32 << discard;
                     // The timer's name is the last of `names`.
-                    decoder: names.len() - 1,
-                    seconds: None,
-                    heap: None,
-                    pixels,
-                    against: None,
-                    shape_differs: false,
-                    error: None,
-                };
-                let mut times = Vec::new();
-                for _ in 0..options.runs.max(3) {
-                    match t.time(input, discard) {
-                        Ok(s) => times.push(s),
-                        Err(e) => {
-                            run.error = Some(e.to_string());
-                            break;
+                    let mut run = blank(names.len() - 1, threads);
+                    run.pixels = u64::from(facts.width.div_ceil(den))
+                        * u64::from(facts.height.div_ceil(den));
+                    let mut times = Vec::new();
+                    for _ in 0..options.runs.max(3) {
+                        match t.time(input, discard, threads) {
+                            Ok(s) => times.push(s),
+                            Err(e) => {
+                                run.error = Some(e.to_string());
+                                break;
+                            }
                         }
                     }
+                    if run.error.is_none() {
+                        times.sort_by(f64::total_cmp);
+                        run.seconds = Some(times[times.len() / 2]);
+                    }
+                    runs.push(run);
                 }
-                if run.error.is_none() {
-                    times.sort_by(f64::total_cmp);
-                    run.seconds = Some(times[times.len() / 2]);
-                }
-                runs.push(run);
             }
         }
         eprint!("\r{}/{} files", n + 1, files.len());
@@ -433,34 +482,60 @@ fn report(options: &Options, names: &[String], base: Option<usize>, runs: &[Run]
     if let Ok(cpu) = std::env::var("PROCESSOR_IDENTIFIER") {
         let _ = writeln!(out, "CPU: {cpu}");
     }
-    let pinned = options.pin.map_or("no".to_owned(), |c| c.to_string());
+    let list = |counts: &[usize]| {
+        let counts: Vec<String> = counts.iter().map(usize::to_string).collect();
+        counts.join(",")
+    };
+    let pinned = options.pin.as_deref().map_or("no".to_owned(), list);
     let files: BTreeSet<&str> = runs.iter().map(|r| r.file.as_str()).collect();
     let _ = writeln!(out, "pinned to core: {pinned}; files: {}", files.len());
+    // A column for the thread count, where decodes ran over threads.
+    let threaded = options.threaded();
+    if threaded {
+        let _ = writeln!(
+            out,
+            "threads: {}; pnj2k's on {}",
+            list(&options.threads),
+            pnj2k_codec::EXECUTOR
+        );
+    }
+    let (lead, lead_rule) = if threaded {
+        ("| Size | C | Images | Threads |", "|---|---|---|---|")
+    } else {
+        ("| Size | C | Images |", "|---|---|---|")
+    };
+    let lead_cells = |group: &[&Run], class: u32, components: u16, threads: usize| {
+        let images: BTreeSet<&str> = group.iter().map(|r| r.file.as_str()).collect();
+        let size = size_label(class);
+        let mut cells = format!("| {size} | {components} | {} |", images.len());
+        if threaded {
+            let _ = write!(cells, " {threads} |");
+        }
+        cells
+    };
     let timed: Vec<usize> = (0..names.len()).filter(|&d| names[d] != COMMAND).collect();
 
-    let mut by_class: BTreeMap<(u8, u32, u16), Vec<&Run>> = BTreeMap::new();
+    let mut by_class: BTreeMap<(u8, u32, u16, usize), Vec<&Run>> = BTreeMap::new();
     for r in runs.iter().filter(|r| r.error.is_none()) {
         by_class
-            .entry((r.discard, r.class, r.components))
+            .entry((r.discard, r.class, r.components, r.threads))
             .or_default()
             .push(r);
     }
     let mut discard = None;
-    for ((d, class, components), group) in &by_class {
+    for ((d, class, components, threads), group) in &by_class {
         if discard != Some(*d) {
             discard = Some(*d);
             let _ = writeln!(out, "\n### Discard {d}: MP/s, p50 ms, p99 ms\n");
-            let mut head = String::from("| Size | C | Images |");
-            let mut rule = String::from("|---|---|---|");
+            let mut head = String::from(lead);
+            let mut rule = String::from(lead_rule);
             for &t in &timed {
                 let _ = write!(head, " {} MP/s | p50 | p99 |", names[t]);
                 rule.push_str("---|---|---|");
             }
             let _ = writeln!(out, "{head}\n{rule}");
         }
-        let images: BTreeSet<&str> = group.iter().map(|r| r.file.as_str()).collect();
-        let size = size_label(*class);
-        let _ = write!(out, "| {size} | {components} | {} |", images.len());
+        out.push_str(&lead_cells(group, *class, *components, *threads));
         for &t in &timed {
             let of: Vec<&Run> = group.iter().copied().filter(|r| r.decoder == t).collect();
             let [mps, p50, p99] = speed(&of);
@@ -473,24 +548,23 @@ fn report(options: &Options, names: &[String], base: Option<usize>, runs: &[Run]
         .filter(|&d| runs.iter().any(|r| r.decoder == d && r.heap.is_some()))
         .collect();
     let mut discard = None;
-    for ((d, class, components), group) in by_class.iter().filter(|_| !counted.is_empty()) {
+    for ((d, class, components, threads), group) in by_class.iter().filter(|_| !counted.is_empty())
+    {
         if discard != Some(*d) {
             discard = Some(*d);
             let _ = writeln!(
                 out,
                 "\n### Discard {d}: heap per decode, medians: allocations, MB, MB zeroed\n"
             );
-            let mut head = String::from("| Size | C | Images |");
-            let mut rule = String::from("|---|---|---|");
+            let mut head = String::from(lead);
+            let mut rule = String::from(lead_rule);
             for &t in &counted {
                 let _ = write!(head, " {} allocs | MB | zeroed |", names[t]);
                 rule.push_str("---|---|---|");
             }
             let _ = writeln!(out, "{head}\n{rule}");
         }
-        let images: BTreeSet<&str> = group.iter().map(|r| r.file.as_str()).collect();
-        let size = size_label(*class);
-        let _ = write!(out, "| {size} | {components} | {} |", images.len());
+        out.push_str(&lead_cells(group, *class, *components, *threads));
         for &t in &counted {
             let heaps: Vec<HeapUse> = group
                 .iter()
@@ -509,19 +583,24 @@ fn report(options: &Options, names: &[String], base: Option<usize>, runs: &[Run]
         None => "nothing".to_owned(),
     };
     let _ = writeln!(out, "\n### Against {against}\n");
+    let (count, count_rule) = if threaded {
+        (" Threads |", "---|")
+    } else {
+        ("", "")
+    };
     let _ = writeln!(
         out,
-        "| Decoder | Discard | Decoded | Failed | Max diff | Min PSNR dB | Shape differs |"
+        "| Decoder |{count} Discard | Decoded | Failed | Max diff | Min PSNR dB | Shape differs |"
     );
-    let _ = writeln!(out, "|---|---|---|---|---|---|---|");
-    let mut by_decoder: BTreeMap<(usize, u8), Vec<&Run>> = BTreeMap::new();
+    let _ = writeln!(out, "|---|{count_rule}---|---|---|---|---|---|");
+    let mut by_decoder: BTreeMap<(usize, usize, u8), Vec<&Run>> = BTreeMap::new();
     for r in runs {
         by_decoder
-            .entry((r.decoder, r.discard))
+            .entry((r.decoder, r.threads, r.discard))
             .or_default()
             .push(r);
     }
-    for ((decoder, d), group) in &by_decoder {
+    for ((decoder, threads, d), group) in &by_decoder {
         let decoded = group.iter().filter(|r| r.error.is_none()).count();
         let diffs: Vec<Difference> = group.iter().filter_map(|r| r.against).collect();
         let max = diffs
@@ -541,9 +620,14 @@ fn report(options: &Options, names: &[String], base: Option<usize>, runs: &[Run]
                 }
             });
         let shapes = group.iter().filter(|r| r.shape_differs).count();
+        let count = if threaded {
+            format!(" {threads} |")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "| {} | {d} | {decoded} | {} | {max} | {psnr} | {shapes} |",
+            "| {} |{count} {d} | {decoded} | {} | {max} | {psnr} | {shapes} |",
             names[*decoder],
             group.len() - decoded,
         );
@@ -570,7 +654,7 @@ fn report(options: &Options, names: &[String], base: Option<usize>, runs: &[Run]
 
 fn raw_rows(names: &[String], runs: &[Run]) -> String {
     let mut out = String::from(
-        "file\tclass\tcomponents\tdiscard\tdecoder\tms\tallocs\tbytes\tzeroed\t\
+        "file\tclass\tcomponents\tdiscard\tthreads\tdecoder\tms\tallocs\tbytes\tzeroed\t\
          pixels\tmax_diff\tpsnr\terror\n",
     );
     for r in runs {
@@ -578,11 +662,12 @@ fn raw_rows(names: &[String], runs: &[Run]) -> String {
             |f: fn(&HeapUse) -> u64| r.heap.as_ref().map_or(String::new(), |h| f(h).to_string());
         let _ = writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.file,
             r.class,
             r.components,
             r.discard,
+            r.threads,
             names[r.decoder],
             r.seconds
                 .map_or(String::new(), |s| format!("{:.4}", s * 1e3)),
@@ -599,27 +684,32 @@ fn raw_rows(names: &[String], runs: &[Run]) -> String {
     out
 }
 
+/// Holds the process, and every thread and tool it starts, to `cores`.
 #[cfg(windows)]
-fn pin(core: usize) -> Result<(), String> {
+fn pin(cores: &[usize]) -> Result<(), String> {
     unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
         fn SetProcessAffinityMask(process: isize, mask: usize) -> i32;
     }
-    let mask = 1usize
-        .checked_shl(core as u32)
-        .ok_or("--pin: no such core")?;
+    let mut mask = 0usize;
+    for &core in cores {
+        mask |= u32::try_from(core)
+            .ok()
+            .and_then(|c| 1usize.checked_shl(c))
+            .ok_or(format!("--pin: no core {core}"))?;
+    }
     // SAFETY: GetCurrentProcess gives a pseudo-handle for this process, which
-    // SetProcessAffinityMask accepts with any mask, failing with 0. Tools the
-    // harness starts inherit the mask.
+    // SetProcessAffinityMask accepts with any mask, failing with 0. Threads
+    // and tools the harness starts inherit the mask.
     let pinned = unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) };
     if pinned == 0 {
-        Err(format!("--pin: core {core} refused"))
+        Err(format!("--pin: cores {cores:?} refused"))
     } else {
         Ok(())
     }
 }
 
 #[cfg(not(windows))]
-fn pin(_core: usize) -> Result<(), String> {
+fn pin(_cores: &[usize]) -> Result<(), String> {
     Err("--pin works on Windows only; run under taskset elsewhere".into())
 }

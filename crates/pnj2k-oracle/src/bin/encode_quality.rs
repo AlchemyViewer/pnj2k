@@ -377,7 +377,7 @@ fn check(
             return;
         }
     };
-    match openjpeg::OpenJpeg.decode(bytes, 0) {
+    match openjpeg::OpenJpeg::default().decode(bytes, 0) {
         Ok(px) => {
             let img = to_image(px, ours.width, ours.height);
             match img.as_ref().and_then(|i| largest_difference(&ours, i)) {

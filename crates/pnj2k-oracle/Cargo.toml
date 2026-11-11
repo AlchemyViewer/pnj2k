@@ -12,12 +12,16 @@ publish = false
 openjpeg = []
 hayro = ["dep:hayro-jpeg2000"]
 j2k = ["dep:j2k"]
-all = ["openjpeg", "hayro", "j2k", "quality"]
+all = ["openjpeg", "hayro", "j2k", "quality", "parallel"]
 # SSIMULACRA 2, for the encoder's quality comparisons.
 quality = ["dep:ssimulacra2"]
+# pnj2k's decodes over threads run on a rayon pool kept between decodes,
+# rather than on threads started for each tile.
+parallel = ["pnj2k/parallel", "dep:rayon"]
 
 [dependencies]
 pnj2k = { workspace = true, features = ["unstable-measure"] }
+rayon = { workspace = true, optional = true }
 hayro-jpeg2000 = { workspace = true, features = ["simd"], optional = true }
 j2k = { workspace = true, optional = true }
 ssimulacra2 = { workspace = true, optional = true }

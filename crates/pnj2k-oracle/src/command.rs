@@ -1,7 +1,7 @@
 //! A reference decoder or encoder run as a command-line tool.
 //!
 //! The command line is a template held in an environment variable, split on
-//! whitespace, with double quotes around any argument holding spaces. Three
+//! whitespace, with double quotes around any argument holding spaces. Four
 //! placeholders are replaced in each argument:
 //!
 //! | Placeholder | Replaced by |
@@ -9,6 +9,7 @@
 //! | `{in}` | the file to decode |
 //! | `{reduce}` | the number of resolution levels to discard |
 //! | `{out}` | a comma-separated list of binary PGM files, one per component, for the tool to write |
+//! | `{threads}` | the number of threads to decode over: 1, but for a [`Timer`] asked for more |
 //!
 //! ```text
 //! PNJ2K_REF_DECODE="C:\tools\decode.exe -quiet -i {in} -o {out} -reduce {reduce}"
@@ -16,7 +17,8 @@
 //!
 //! [`Timer`] runs a tool that times itself and prints the seconds after a
 //! fixed text, from a template with `{in}` and `{reduce}` and that text, so
-//! that neither starting the process nor writing files is counted.
+//! that neither starting the process nor writing files is counted. A
+//! template with `{threads}` can be timed over several threads.
 
 use std::env;
 use std::fs;
@@ -72,13 +74,14 @@ impl Command {
         })
     }
 
-    fn arguments(&self, input: &str, outputs: &str, reduce: u8) -> Vec<String> {
+    fn arguments(&self, input: &str, outputs: &str, reduce: u8, threads: usize) -> Vec<String> {
         self.template
             .iter()
             .map(|a| {
                 a.replace("{in}", input)
                     .replace("{out}", outputs)
                     .replace("{reduce}", &reduce.to_string())
+                    .replace("{threads}", &threads.to_string())
             })
             .collect()
     }
@@ -110,7 +113,7 @@ impl Decoder for Command {
             .map(|o| o.display().to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let args = self.arguments(&input.display().to_string(), &list, reduce);
+        let args = self.arguments(&input.display().to_string(), &list, reduce, 1);
         let output = process::Command::new(&args[0])
             .args(&args[1..])
             .output()
@@ -203,15 +206,26 @@ impl Timer {
         Ok(input)
     }
 
-    /// Runs the tool on a prepared input and gives the seconds it reports.
+    /// Whether the template passes the tool a thread count: whether it has
+    /// `{threads}`.
+    #[must_use]
+    pub fn threaded(&self) -> bool {
+        self.command
+            .template
+            .iter()
+            .any(|a| a.contains("{threads}"))
+    }
+
+    /// Runs the tool on a prepared input, asking it for `threads` threads,
+    /// and gives the seconds it reports.
     ///
     /// # Errors
     ///
     /// The tool fails or reports no time.
-    pub fn time(&self, input: &std::path::Path, reduce: u8) -> Result<f64, Error> {
+    pub fn time(&self, input: &std::path::Path, reduce: u8, threads: usize) -> Result<f64, Error> {
         let args = self
             .command
-            .arguments(&input.display().to_string(), "", reduce);
+            .arguments(&input.display().to_string(), "", reduce, threads);
         let output = process::Command::new(&args[0])
             .args(&args[1..])
             .output()
@@ -316,9 +330,20 @@ mod tests {
     fn fills_the_placeholders() {
         let c = Command::new("t", "dec -i {in} -o {out} -reduce {reduce}").unwrap();
         assert_eq!(
-            c.arguments("a.j2c", "c0.pgm,c1.pgm", 2),
+            c.arguments("a.j2c", "c0.pgm,c1.pgm", 2, 1),
             ["dec", "-i", "a.j2c", "-o", "c0.pgm,c1.pgm", "-reduce", "2"]
         );
+    }
+
+    #[test]
+    fn a_timer_passes_the_threads_its_template_names() {
+        let t = Timer::new("t", "dec -i {in} -threads {threads} -r {reduce}", "x").unwrap();
+        assert!(t.threaded());
+        assert_eq!(
+            t.command.arguments("a.j2c", "", 1, 12),
+            ["dec", "-i", "a.j2c", "-threads", "12", "-r", "1"]
+        );
+        assert!(!Timer::new("t", "dec -i {in}", "x").unwrap().threaded());
     }
 
     #[test]

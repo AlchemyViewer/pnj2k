@@ -1,7 +1,8 @@
 //! OpenJPEG, linked from the installed tree that `PNJ2K_OPENJPEG_DIR` names.
 //!
 //! The declarations below follow `openjpeg.h` of OpenJPEG 2.5. Decodes run
-//! on the calling thread alone.
+//! on the calling thread alone, but for [`OpenJpeg`]'s once it is asked for
+//! more threads.
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::mem::MaybeUninit;
@@ -87,6 +88,7 @@ unsafe extern "system" {
     fn opj_destroy_codec(codec: *mut c_void);
     fn opj_setup_decoder(codec: *mut c_void, parameters: *mut DParameters) -> c_int;
     fn opj_codec_set_threads(codec: *mut c_void, threads: c_int) -> c_int;
+    fn opj_has_thread_support() -> c_int;
     fn opj_decoder_set_strict_mode(codec: *mut c_void, strict: c_int) -> c_int;
     fn opj_set_error_handler(codec: *mut c_void, f: Option<MsgFn>, user: *mut c_void) -> c_int;
     fn opj_set_warning_handler(codec: *mut c_void, f: Option<MsgFn>, user: *mut c_void) -> c_int;
@@ -221,6 +223,21 @@ mod encode_tests {
     }
 
     #[test]
+    fn a_decode_over_threads_gives_the_pixels_of_one() {
+        let pixels: Vec<u8> = (0..128 * 128 * 3).map(|i| (i * 37) as u8).collect();
+        let bytes = encode(&pixels, 128, 128, 3, true, &[0], false).unwrap();
+        let mut decoder = OpenJpeg::default();
+        let one = decoder.decode(&bytes, 0).unwrap();
+        assert_eq!(one.data, pixels);
+        // A library built with no thread support decodes on one alone.
+        if decoder.set_threads(4) {
+            assert_eq!(decoder.decode(&bytes, 0).unwrap(), one);
+        }
+        assert!(decoder.set_threads(1));
+        assert_eq!(decoder.decode(&bytes, 0).unwrap(), one);
+    }
+
+    #[test]
     fn weighted_encode_requires_the_installed_hook() {
         let pixels = vec![128u8; 16 * 16 * 3];
         let encoded = encode(&pixels, 16, 16, 3, false, &[200], true);
@@ -273,7 +290,7 @@ pub struct Plane {
 ///
 /// Whatever OpenJPEG reports.
 pub fn decode_planes(data: &[u8], reduce: u32, layers: u32) -> Result<Vec<Plane>, Error> {
-    decode_with(data, reduce, layers, true, 0, planes)
+    decode_with(data, reduce, layers, true, 0, 0, planes)
 }
 
 /// Decodes `data` with `reduce` resolution levels discarded into the
@@ -286,7 +303,7 @@ pub fn decode_planes(data: &[u8], reduce: u32, layers: u32) -> Result<Vec<Plane>
 ///
 /// Whatever OpenJPEG reports.
 pub fn decode_components(data: &[u8], reduce: u32, strict: bool) -> Result<Vec<Plane>, Error> {
-    decode_with(data, reduce, 0, strict, IGNORE_PCLR_CMAP_CDEF, planes)
+    decode_with(data, reduce, 0, strict, IGNORE_PCLR_CMAP_CDEF, 0, planes)
 }
 
 fn planes(comps: &[ImageComp]) -> Result<Vec<Plane>, Error> {
@@ -305,8 +322,16 @@ fn planes(comps: &[ImageComp]) -> Result<Vec<Plane>, Error> {
 }
 
 /// OpenJPEG as a [`Decoder`], decoding every layer.
+///
+/// Asked for more than one thread, it gives each decode's codec a pool of
+/// that many, as `opj_decompress -threads` does; the calling thread hands
+/// the pool its jobs and waits for them.
 #[derive(Debug, Default)]
-pub struct OpenJpeg;
+pub struct OpenJpeg {
+    /// What `opj_codec_set_threads` is given: 0 for the calling thread
+    /// alone.
+    threads: c_int,
+}
 
 impl Decoder for OpenJpeg {
     fn name(&self) -> &str {
@@ -314,7 +339,32 @@ impl Decoder for OpenJpeg {
     }
 
     fn decode(&mut self, data: &[u8], reduce: u8) -> Result<Pixels, Error> {
-        decode_with(data, u32::from(reduce), 0, true, 0, interleave)
+        decode_with(
+            data,
+            u32::from(reduce),
+            0,
+            true,
+            0,
+            self.threads,
+            interleave,
+        )
+    }
+
+    fn set_threads(&mut self, threads: usize) -> bool {
+        self.threads = 0;
+        if threads == 1 {
+            return true;
+        }
+        // SAFETY: opj_has_thread_support takes nothing and reads how the
+        // library was built.
+        let threaded = unsafe { opj_has_thread_support() } != 0;
+        match c_int::try_from(threads) {
+            Ok(n) if threaded && n > 1 => {
+                self.threads = n;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -326,7 +376,7 @@ impl Decoder for OpenJpeg {
 ///
 /// Whatever OpenJPEG reports.
 pub fn decode_lenient(data: &[u8], reduce: u8) -> Result<Pixels, Error> {
-    decode_with(data, u32::from(reduce), 0, false, 0, interleave)
+    decode_with(data, u32::from(reduce), 0, false, 0, 0, interleave)
 }
 
 /// Interleaves equally sized components into 8-bit samples, level shifting
@@ -494,7 +544,8 @@ fn failure(step: &str, messages: &[String]) -> Error {
     }
 }
 
-/// Decodes `data` with the decoder parameters' `flags` and hands the
+/// Decodes `data` with the decoder parameters' `flags`, on a pool of
+/// `threads` threads or, for 0, the calling thread alone, and hands the
 /// decoded components to `take`, all within the lifetime of OpenJPEG's
 /// image.
 fn decode_with<T>(
@@ -503,6 +554,7 @@ fn decode_with<T>(
     layers: u32,
     strict: bool,
     flags: c_uint,
+    threads: c_int,
     take: impl FnOnce(&[ImageComp]) -> Result<T, Error>,
 ) -> Result<T, Error> {
     // Declared first so that they are dropped last, after the codec and the
@@ -542,7 +594,7 @@ fn decode_with<T>(
         return Err(failure("setup", &messages));
     }
     // SAFETY: the codec is live and set up, and no header is read yet.
-    unsafe { opj_codec_set_threads(codec.0, 0) };
+    unsafe { opj_codec_set_threads(codec.0, threads) };
     if !strict {
         // SAFETY: as above.
         unsafe { opj_decoder_set_strict_mode(codec.0, 0) };

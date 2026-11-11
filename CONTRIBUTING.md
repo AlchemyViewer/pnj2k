@@ -180,7 +180,7 @@ so any codec whose command line fits the template can stand in.
 | `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5.4 tree with `include/openjpeg-2.5` and `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature; outside MSVC, a `lib/` without the static library links the shared one | your OpenJPEG build |
 | `PNJ2K_REF_DECODE` | The resilience reference's decoder command line, as a template (`pnj2k_oracle::command`) | you |
 | `PNJ2K_REF_ENCODE` | The resilience reference's encoder command line, as a template (`pnj2k_oracle::command::EncodeCommand`) | you |
-| `PNJ2K_REF_TIME` | For `baseline`: a command line that decodes and reports its own time, as a template with `{in}` and `{reduce}` | you |
+| `PNJ2K_REF_TIME` | For `baseline`: a command line that decodes and reports its own time, as a template with `{in}` and `{reduce}`, and `{threads}` for it to be timed over threads | you |
 | `PNJ2K_REF_TIME_PATTERN` | For `baseline`: the text that report puts before the seconds | you |
 
 The tests that read them:
@@ -346,7 +346,10 @@ comma-separated list, where `psot` marks a tile-part longer than the data.
 hayro-jpeg2000 and j2k in release mode on one pinned core. It counts
 allocations and compares decodes with the resilience reference when
 configured, otherwise with OpenJPEG. `--only OpenJPEG,pnj2k` times those
-two decoders. [docs/performance.md] describes the method and results.
+two decoders. `--threads 1,2,4,8` times pnj2k, OpenJPEG and a
+`PNJ2K_REF_TIME` template with `{threads}` over each of those thread
+counts, with `--pin` given a core for each thread.
+[docs/performance.md] describes the method and results.
 
 `pnj2k-oracle`'s `encode_quality` (features `openjpeg` and `quality`)
 compares encoders on such a sample: each texture, decoded at full quality,

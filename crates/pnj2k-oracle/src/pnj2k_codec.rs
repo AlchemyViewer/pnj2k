@@ -1,16 +1,51 @@
 //! pnj2k itself, so that the harness times and compares it beside the
 //! references.
 
-use pnj2k::{Codestream, DecodeRequest, ImageMut, Mode, PixelFormat};
+use pnj2k::{Codestream, DecodeRequest, Executor, ImageMut, Mode, PixelFormat};
 
 use crate::{Decoder, Error, Pixels};
+
+/// What [`Pnj2k`] runs a decode over threads on, for reports.
+pub const EXECUTOR: &str = if cfg!(feature = "parallel") {
+    "a rayon pool"
+} else {
+    "scoped threads"
+};
+
+/// A rayon pool, kept between decodes as an application keeps one.
+#[cfg(feature = "parallel")]
+type Spread = rayon::ThreadPool;
+
+/// Threads started for each tile, where the `parallel` feature is off.
+#[cfg(not(feature = "parallel"))]
+type Spread = pnj2k::ScopedThreads;
+
+/// An executor of `threads` threads, or `None` where they do not start.
+#[cfg(feature = "parallel")]
+fn spread(threads: usize) -> Option<Spread> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .ok()
+}
+
+/// An executor of `threads` threads.
+#[cfg(not(feature = "parallel"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the signature of the rayon form, whose pool may not start"
+)]
+fn spread(threads: usize) -> Option<Spread> {
+    Some(pnj2k::ScopedThreads::new(threads))
+}
 
 /// pnj2k as a [`Decoder`].
 ///
 /// One decoder and its output buffers are kept between decodes, as an
 /// application decoding texture after texture keeps them. Five components
 /// are decoded as Second Life's viewer decodes its bakes, the first four as
-/// RGBA and the fifth on its own, both into buffers.
+/// RGBA and the fifth on its own, both into buffers. Asked for more than
+/// one thread, it keeps what [`EXECUTOR`] names between decodes too.
 #[derive(Debug, Default)]
 pub struct Pnj2k {
     decoder: pnj2k::Decoder,
@@ -18,6 +53,8 @@ pub struct Pnj2k {
     rgba: Vec<u8>,
     fifth: Vec<u8>,
     fixed_point: bool,
+    /// What decodes over more than one thread run on.
+    spread: Option<Spread>,
 }
 
 #[expect(
@@ -42,9 +79,12 @@ impl Pnj2k {
     /// Decodes into the kept buffer, giving the image's shape.
     fn decode_kept(&mut self, data: &[u8], reduce: u8) -> Result<(u32, u32, u32), Error> {
         let cs = Codestream::parse(data, Mode::Lenient).map_err(error)?;
-        let req = DecodeRequest::new()
+        let mut req = DecodeRequest::new()
             .reduce(reduce)
             .fixed_point(self.fixed_point);
+        if let Some(spread) = &self.spread {
+            req = req.executor(spread);
+        }
         let info = cs.info();
         let n = usize::from(info.components);
         let e = 1u32 << reduce.min(31);
@@ -135,5 +175,36 @@ impl Decoder for Pnj2k {
 
     fn decode_quietly(&mut self, data: &[u8], reduce: u8) -> Result<(), Error> {
         self.decode_kept(data, reduce).map(|_| ())
+    }
+
+    fn set_threads(&mut self, threads: usize) -> bool {
+        let now = self.spread.as_ref().map_or(1, Executor::threads);
+        if threads != now {
+            self.spread = if threads > 1 { spread(threads) } else { None };
+        }
+        threads == 1 || self.spread.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decode_over_threads_gives_the_pixels_of_one() {
+        let rgb: Vec<u8> = (0..256 * 256 * 3).map(|i| (i * 31 % 251) as u8).collect();
+        let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+            .encode(&pnj2k::ImageRef::new(&rgb, 256, 256, 256 * 3, 3))
+            .unwrap();
+        for mut decoder in [Pnj2k::default(), Pnj2k::fixed_point()] {
+            let one = decoder.decode(&bytes, 0).unwrap();
+            assert_eq!((one.width, one.height, one.channels), (256, 256, 3));
+            assert!(decoder.set_threads(4));
+            assert_eq!(decoder.decode(&bytes, 0).unwrap(), one);
+            assert_eq!(decoder.decode(&bytes, 1).unwrap().width, 128);
+            assert!(decoder.set_threads(1));
+            assert_eq!(decoder.decode(&bytes, 0).unwrap(), one);
+            assert!(!decoder.set_threads(0));
+        }
     }
 }
