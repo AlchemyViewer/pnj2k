@@ -252,10 +252,11 @@ used by one thread at a time, so make one per thread. Requests,
 parameters, results, errors and warnings are all `Send` and `Sync`.
 `tests/threads.rs` checks this as it compiles.
 
-One decode can spread over threads too (`DecodeRequest::executor`): its
-code-blocks are decoded ahead of the inverse transform on the threads past
-the first, and its pixels, warnings and errors are those of a decode on one
-thread. An `Executor` supplies the threads: `ScopedThreads` starts them for
+One decode can spread over threads too (`DecodeRequest::executor`): on
+the threads past the first, its code-blocks are decoded ahead of the
+inverse transform and each component's transform runs ahead of the output.
+Its pixels, warnings and errors are those of a decode on one thread. An
+`Executor` supplies the threads: `ScopedThreads` starts them for
 each tile, and with the `parallel` feature a rayon pool keeps them, so
 the repeated decodes into a caller's buffer described above also allocate
 nothing on the pool. It suits one large image decoded alone; a program

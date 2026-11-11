@@ -1,0 +1,413 @@
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::pipeline::REV_I16;
+use crate::tile::Tile;
+use fearless_simd::Level as Isa;
+
+/// Sample `x` of line `y` of source `c`.
+fn sample(c: usize, y: u32, x: usize) -> i16 {
+    (y as i16)
+        .wrapping_mul(31)
+        .wrapping_add(x as i16)
+        .wrapping_add(c as i16 * 1000)
+}
+
+/// A source of lines `width` samples wide that warns as it gives some
+/// lines, fails at one, or panics at one.
+struct Fake {
+    c: usize,
+    line: Vec<i16>,
+    /// The line it is asked for next: a chain's are asked for in order.
+    next: u32,
+    warns: Vec<(u32, Warning)>,
+    fails: Option<(u32, Error)>,
+    panics: Option<u32>,
+}
+
+impl Fake {
+    fn new(c: usize, first: u32, width: usize) -> Self {
+        Self {
+            c,
+            line: vec![0; width],
+            next: first,
+            warns: Vec::new(),
+            fails: None,
+            panics: None,
+        }
+    }
+}
+
+impl Source<i16> for Fake {
+    fn line(&mut self, y: u32, _: &Ops<i16>, ctx: &mut Ctx<'_>) -> Result<&[i16], Error> {
+        assert_eq!(
+            y, self.next,
+            "source {} asked for its lines in order",
+            self.c
+        );
+        self.next += 1;
+        assert_ne!(self.panics, Some(y), "the source panics at line {y}");
+        for (at, warning) in &self.warns {
+            if *at == y {
+                ctx.w.push(warning.clone())?;
+            }
+        }
+        if let Some((at, e)) = &self.fails
+            && *at == y
+        {
+            return Err(e.clone());
+        }
+        for (x, v) in self.line.iter_mut().enumerate() {
+            *v = sample(self.c, y, x);
+        }
+        Ok(&self.line)
+    }
+}
+
+/// How the batches of a run are filled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Helpers {
+    /// By the output thread alone: no helper comes.
+    None,
+    /// By helpers run before the output thread, as far as the pipes have
+    /// room, and by the output thread from there.
+    Before,
+    /// By helpers on threads of their own, beside the output thread.
+    Beside,
+}
+
+/// Runs `f` with what a thread synthesising lines works with, in `mode`,
+/// giving what it gives and the warnings it recorded.
+fn with_ctx<R>(
+    ahead: &Ahead,
+    tile: &Tile,
+    mode: Mode,
+    f: impl FnOnce(&mut Ctx<'_>) -> R,
+) -> (R, Vec<Warning>) {
+    let mut t1 = tier1::Decoder::default();
+    let mut gather = Vec::new();
+    let mut w = Warnings::new(mode);
+    let r = f(&mut Ctx {
+        data: &[],
+        tile,
+        tile_index: 0,
+        t1: &mut t1,
+        gather: &mut gather,
+        w: &mut w,
+        layers: u16::MAX,
+        cancel: None,
+        level: Isa::new(),
+        ahead: Some(ahead),
+    });
+    (r, w.into_vec())
+}
+
+/// A helper's work at `pipe`, with a decoder of its own.
+fn help(pipe: &Pipe<i16>, source: &Mutex<Fake>, ahead: &Ahead, tile: &Tile, mode: Mode) {
+    let shared = Shared {
+        input: Input {
+            data: &[],
+            tile,
+            layers: u16::MAX,
+        },
+        cancel: None,
+        level: Isa::new(),
+    };
+    let mut t1 = tier1::Decoder::default();
+    let mut gather = Vec::new();
+    let mut crew = Crew {
+        ahead,
+        shared: &shared,
+        tile_index: 0,
+        mode,
+        t1: &mut t1,
+        gather: &mut gather,
+    };
+    pipe.help(source, &REV_I16, &mut crew);
+}
+
+/// What a run over sources gives: every line of each, a line of each in
+/// turn, as far as it got; how it ended; and the warnings it recorded.
+type Outcome = (Vec<Vec<i16>>, Result<(), Error>, Vec<Warning>);
+
+/// The sources' lines taken straight from them, as a decode on one thread
+/// takes a chain's.
+fn alone(mut sources: Vec<Fake>, lines: Range<u32>, mode: Mode) -> Outcome {
+    let (ahead, tile) = (Ahead::default(), Tile::default());
+    let mut got = Vec::new();
+    let (r, warnings) = with_ctx(&ahead, &tile, mode, |ctx| {
+        for y in lines {
+            for source in &mut sources {
+                got.push(source.line(y, &REV_I16, ctx)?.to_vec());
+            }
+        }
+        Ok(())
+    });
+    (got, r, warnings)
+}
+
+/// The sources' lines taken through a pipe each.
+fn piped(sources: Vec<Fake>, lines: Range<u32>, mode: Mode, helpers: Helpers) -> Outcome {
+    let (ahead, tile) = (Ahead::default(), Tile::default());
+    let width = sources[0].line.len();
+    let mut pipes: Vec<Pipe<i16>> = sources.iter().map(|_| Pipe::default()).collect();
+    let mut taps: Vec<Tap<i16>> = sources.iter().map(|_| Tap::default()).collect();
+    for (pipe, tap) in pipes.iter_mut().zip(&mut taps) {
+        pipe.lay(tap, lines.clone(), width).unwrap();
+    }
+    let sources: Vec<Mutex<Fake>> = sources.into_iter().map(Mutex::new).collect();
+    if helpers == Helpers::Before {
+        for (pipe, source) in pipes.iter().zip(&sources) {
+            help(pipe, source, &ahead, &tile, mode);
+        }
+    }
+    let mut got = Vec::new();
+    let (r, warnings) = std::thread::scope(|scope| {
+        let running = ahead.start();
+        if helpers == Helpers::Beside {
+            for (pipe, source) in pipes.iter().zip(&sources) {
+                let (ahead, tile) = (&ahead, &tile);
+                scope.spawn(move || help(pipe, source, ahead, tile, mode));
+            }
+        }
+        let out = with_ctx(&ahead, &tile, mode, |ctx| {
+            for y in lines.clone() {
+                for ((tap, pipe), source) in taps.iter_mut().zip(&pipes).zip(&sources) {
+                    got.push(tap.line(pipe, source, &REV_I16, y, ctx)?.to_vec());
+                }
+            }
+            Ok(())
+        });
+        drop(running);
+        pipes.iter().for_each(Pipe::close);
+        out
+    });
+    (got, r, warnings)
+}
+
+const EVERY: [Helpers; 3] = [Helpers::None, Helpers::Before, Helpers::Beside];
+
+/// A pipe gives its chain's lines, each once and in order, whoever fills
+/// its batches: lines of one sample and of more than a batch holds, one
+/// line and more lines than the pipe has batches for.
+#[test]
+fn a_pipe_gives_its_chains_lines_whoever_fills_its_batches() {
+    for (first, count, width) in [
+        (0, 1, 1),
+        (3, 5, 7),
+        (0, 64, 600),
+        (17, 200, 600),
+        (0, 700, 3),
+        (2, 6, 40_000),
+    ] {
+        let lines = first..first + count;
+        for comps in [1, 3] {
+            let sources = || (0..comps).map(|c| Fake::new(c, first, width)).collect();
+            let want = alone(sources(), lines.clone(), Mode::Lenient);
+            assert_eq!(want.0.len(), count as usize * comps);
+            for (i, line) in want.0.iter().enumerate() {
+                let (c, y) = (i % comps, first + (i / comps) as u32);
+                assert!(line.iter().enumerate().all(|(x, &v)| v == sample(c, y, x)));
+            }
+            for helpers in EVERY {
+                let got = piped(sources(), lines.clone(), Mode::Lenient, helpers);
+                assert!(got == want, "{count} lines of {width}, {helpers:?}");
+            }
+        }
+    }
+}
+
+/// Warnings met in synthesising batches ahead are recorded in the order a
+/// decode on one thread meets them, a line of each component in turn; in
+/// strict mode the decode fails with the first of them; and an error ends
+/// it at its line, with every line before it given.
+#[test]
+fn warnings_and_errors_are_those_of_one_thread() {
+    let marker = |tile| Warning::MarkerInCodeBlock { tile };
+    let passes = |tile| Warning::TooManyPasses { tile };
+    // Batches of 54 lines: warnings in a later batch of one component
+    // come before those of an earlier line of another's later batch.
+    let (lines, width) = (0..200u32, 600);
+    let sources = |fails: Option<(usize, u32)>| -> Vec<Fake> {
+        let mut all: Vec<Fake> = (0..3).map(|c| Fake::new(c, 0, width)).collect();
+        all[0].warns = vec![(60, marker(1)), (10, passes(2)), (150, marker(5))];
+        all[1].warns = vec![(10, marker(3)), (59, marker(1)), (10, passes(2))];
+        all[2].warns = vec![(9, passes(4)), (199, marker(6)), (60, passes(7))];
+        if let Some((c, y)) = fails {
+            all[c].fails = Some((y, Error::OutOfMemory));
+        }
+        all
+    };
+    for mode in [Mode::Lenient, Mode::Strict] {
+        for fails in [
+            None,
+            Some((1, 0)),
+            Some((2, 57)),
+            Some((0, 108)),
+            Some((2, 199)),
+        ] {
+            let want = alone(sources(fails), lines.clone(), mode);
+            match (mode, fails) {
+                // The first line fails before any warns.
+                (Mode::Strict, Some((_, 0))) | (Mode::Lenient, Some(_)) => {
+                    assert_eq!(want.1, Err(Error::OutOfMemory));
+                }
+                (Mode::Strict, _) => assert_eq!(want.1, Err(Error::Strict(passes(4)))),
+                (Mode::Lenient, None) => {
+                    let order = [
+                        passes(4),
+                        passes(2),
+                        marker(3),
+                        marker(1),
+                        passes(7),
+                        marker(5),
+                        marker(6),
+                    ];
+                    assert_eq!(want.2, order);
+                }
+            }
+            for helpers in EVERY {
+                let got = piped(sources(fails), lines.clone(), mode, helpers);
+                assert!(got == want, "{mode:?}, failing at {fails:?}, {helpers:?}");
+            }
+        }
+    }
+}
+
+/// Returns once `ready` holds of the pipe's state, failing where it has not
+/// come to within ten seconds.
+fn until(pipe: &Pipe<i16>, what: &str, ready: impl Fn(&State<i16>) -> bool) {
+    let start = Instant::now();
+    while !ready(&lock(&pipe.state)) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::yield_now();
+    }
+}
+
+/// A helper run before the output thread fills the batches the pipe has
+/// room for and returns, rather than wait for room no thread is there to
+/// make: an executor that runs its jobs in turn then comes to the output.
+#[test]
+fn a_helper_before_the_output_fills_what_there_is_room_for() {
+    let (ahead, tile) = (Ahead::default(), Tile::default());
+    let (mut pipe, mut tap) = (Pipe::default(), Tap::default());
+    pipe.lay(&mut tap, 0..1000, 600).unwrap();
+    let source = Mutex::new(Fake::new(0, 0, 600));
+    help(&pipe, &source, &ahead, &tile, Mode::Lenient);
+    let state = lock(&pipe.state);
+    assert_eq!(state.filled.len(), RING);
+    assert_eq!(state.next, RING as u32 * state.per);
+    assert!(!state.helper && !state.filling);
+}
+
+/// A helper waiting for room in a full pipe returns when the decode ends,
+/// its lines never taken.
+#[test]
+fn a_helper_waiting_for_room_returns_when_the_pipe_closes() {
+    let (ahead, tile) = (Ahead::default(), Tile::default());
+    let (mut pipe, mut tap) = (Pipe::default(), Tap::default());
+    pipe.lay(&mut tap, 0..1000, 600).unwrap();
+    let source = Mutex::new(Fake::new(0, 0, 600));
+    let (done, finished) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let running = ahead.start();
+        scope.spawn(|| {
+            help(&pipe, &source, &ahead, &tile, Mode::Lenient);
+            let _ = done.send(());
+        });
+        until(&pipe, "the helper never filled the pipe", |state| {
+            state.filled.len() == RING && state.helper
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the helper left a decode still running"
+        );
+        drop(running);
+        pipe.close();
+        finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the helper waited on after the decode ended");
+    });
+    assert!(!lock(&pipe.state).helper);
+}
+
+/// A helper that panics with a batch in hand leaves the pipe broken: the
+/// output thread, waiting for the batch, unwinds too rather than wait.
+#[test]
+fn a_helper_that_panics_unwinds_the_output_thread() {
+    let (ahead, tile) = (Ahead::default(), Tile::default());
+    let (mut pipe, mut tap) = (Pipe::default(), Tap::default());
+    pipe.lay(&mut tap, 0..1000, 600).unwrap();
+    let mut fake = Fake::new(0, 0, 600);
+    fake.panics = Some(70);
+    let source = Mutex::new(fake);
+    let (done, finished) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let _running = ahead.start();
+        let helper = scope.spawn(|| help(&pipe, &source, &ahead, &tile, Mode::Lenient));
+        scope.spawn(|| {
+            let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_ctx(&ahead, &tile, Mode::Lenient, |ctx| {
+                    for y in 0..1000 {
+                        tap.line(&pipe, &source, &REV_I16, y, ctx)?;
+                    }
+                    Ok::<(), Error>(())
+                })
+            }));
+            let _ = done.send(taken.is_err());
+        });
+        assert!(helper.join().is_err(), "the helper should panic");
+        let unwound = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the output thread waited on for a batch no thread fills");
+        assert!(unwound, "the output thread should unwind");
+    });
+}
+
+/// A pipe laid out again for lines no larger keeps its batches, those the
+/// last decode left filled and at the tap among them, and allocates none.
+#[test]
+fn a_pipe_laid_out_again_keeps_its_batches() {
+    let (ahead, tile) = (Ahead::default(), Tile::default());
+    let (mut pipe, mut tap) = (Pipe::default(), Tap::default());
+    let mut held = Vec::new();
+    for round in 0..3 {
+        pipe.lay(&mut tap, 5..300, 600).unwrap();
+        let state = pipe.state.get_mut().unwrap();
+        assert_eq!((state.free.len(), state.filled.len()), (RING, 0));
+        let mut batches: Vec<_> = state.free.iter().map(|b| b.samples.as_ptr()).collect();
+        batches.sort_unstable();
+        if round > 0 {
+            assert_eq!(batches, held, "round {round}");
+        }
+        held = batches;
+        // A decode ended part way: batches filled, and one at the tap.
+        let source = Mutex::new(Fake::new(0, 5, 600));
+        help(&pipe, &source, &ahead, &tile, Mode::Lenient);
+        let ((), _) = with_ctx(&ahead, &tile, Mode::Lenient, |ctx| {
+            tap.line(&pipe, &source, &REV_I16, 5, ctx).unwrap();
+        });
+        assert!(tap.batch.samples.capacity() > 0);
+    }
+    let bytes = pipe.held_bytes(&tap);
+    assert!(bytes <= pipe_bytes(600, 2), "{bytes} held");
+}
+
+/// What a decode counts for a pipe covers what the pipe holds, whatever
+/// the width of its lines, and grows with the width.
+#[test]
+fn a_pipes_count_covers_what_it_holds() {
+    let mut last = 0;
+    for width in [1usize, 2, 100, 511, 512, 513, 3000, 32_768, 32_769, 70_000] {
+        let (mut pipe, mut tap) = (Pipe::<i16>::default(), Tap::default());
+        pipe.lay(&mut tap, 0..10, width).unwrap();
+        let (held, counted) = (pipe.held_bytes(&tap), pipe_bytes(width as u64, 2));
+        assert!(
+            held <= counted,
+            "width {width}: {held} held, {counted} counted"
+        );
+        assert!(counted >= last, "width {width}");
+        last = counted;
+    }
+}

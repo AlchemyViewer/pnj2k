@@ -34,9 +34,10 @@ The first release.
   image's size, so that `decode` and `decode_into` take them; implied by
   `srgb`.
 - `DecodeRequest::executor`, `Executor` and `ScopedThreads`: a decode
-  spread over threads, its code-blocks decoded ahead of the transform, its
-  pixels, warnings and errors those of a decode on one thread. The
-  `parallel` feature implements `Executor` for rayon's `ThreadPool`.
+  spread over threads, its code-blocks decoded ahead of the transform and
+  each component's transform run ahead of the output, its pixels, warnings
+  and errors those of a decode on one thread. The `parallel` feature
+  implements `Executor` for rayon's `ThreadPool`.
 - Truncated files decode once the main header is complete, using complete
   packet contributions. `Reach` reports complete layers for each number
   of discarded levels. `Codestream::reach` reports them without decoding.

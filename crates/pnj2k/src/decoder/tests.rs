@@ -1762,6 +1762,44 @@ fn threaded_decodes_warn_and_fail_as_one_thread() {
     }
 }
 
+/// A decode over threads has a job of its own synthesise each component, as
+/// far as it has the jobs. Run before the output's job, each fills the
+/// batches its pipe has room for and returns; the output's job writes
+/// those out and synthesises the rest itself, to the pixels of one thread.
+#[test]
+fn components_are_synthesised_on_jobs_of_their_own() {
+    use std::sync::atomic::Ordering;
+
+    use crate::pipeline::relay::{HELPED, RING};
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let (width, height) = (512u32, 512u32);
+    let px = busy_image(width, height, 3, 5);
+    let image = ImageRef::new(&px, width, height, width as usize * 3, 3);
+    let bytes = Encoder::new(EncodeParams::second_life())
+        .encode(&image)
+        .unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let req = DecodeRequest::new();
+    let want = Decoder::new().decode(&cs, &bytes, &req).unwrap();
+    // Three jobs, the output's last: two helpers, a component each.
+    let turn = InTurn { reverse: true };
+    let before = HELPED.load(Ordering::Relaxed);
+    let got = Decoder::new()
+        .decode(&cs, &bytes, &req.clone().executor(&turn))
+        .unwrap();
+    let helped = HELPED.load(Ordering::Relaxed) - before;
+    assert_eq!(got, want);
+    assert!(helped >= 2 * RING, "helpers filled {helped} batches");
+    // The output's job first: no helper comes while it runs, and it
+    // synthesises every component itself.
+    let turn = InTurn { reverse: false };
+    let got = Decoder::new()
+        .decode(&cs, &bytes, &req.clone().executor(&turn))
+        .unwrap();
+    assert_eq!(got, want);
+}
+
 /// Changing layouts must count retained capacities, even where the new
 /// tile has no contributions to trigger another layout-memory check.
 #[test]

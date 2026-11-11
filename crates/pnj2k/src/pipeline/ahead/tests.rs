@@ -34,6 +34,7 @@ fn one_feed(rows: u32, cols: u32, batch: u32) -> Ahead {
     sched.feeds = vec![State {
         passed: 0,
         slots: [Held::FREE; SLOTS],
+        awaited: [false; SLOTS],
     }];
     ahead
 }
@@ -71,7 +72,11 @@ fn claims(ahead: &Ahead) -> Vec<(u32, u32, u32)> {
 /// come to within ten seconds.
 fn waiting(ahead: &Ahead) {
     let start = Instant::now();
-    while lock(&ahead.sched).awaited == NONE {
+    while !lock(&ahead.sched)
+        .feeds
+        .iter()
+        .any(|feed| feed.awaited.contains(&true))
+    {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "the transform never waited"
@@ -389,7 +394,7 @@ fn the_transform_wakes_when_the_row_it_waits_for_is_whole() {
     let sched = lock(&ahead.sched);
     assert!(sched.feeds[0].slots[0].taken);
     assert_eq!(sched.feeds[0].passed, 1);
-    assert_eq!(sched.awaited, NONE);
+    assert_eq!(sched.feeds[0].awaited, [false; SLOTS]);
 }
 
 /// A worker with nothing to claim sleeps until the transform takes a row,

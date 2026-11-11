@@ -194,9 +194,29 @@ The transform swaps a ready row into its strip, decodes unclaimed blocks
 itself and waits for claimed blocks. It reports outcomes in block order,
 so samples, warnings and errors match a single-threaded decode. If a row
 has been passed or its slot reused, the strip decodes it itself and workers
-skip its unclaimed blocks. Workers wait only while the transform runs,
+skip its unclaimed blocks. Workers wait only while the output thread runs,
 which allows executors to run jobs in sequence without deadlock.
 Whole-tile decoding stays on the caller's thread.
+
+`pipeline/relay.rs` takes the transform off the thread that writes the
+output. The first job writes lines out; each of the next jobs, as many as
+there are components, is a helper that synthesises one component, and the
+rest decode code-blocks. A helper fills batches of its chain's lines, 32768
+samples or 64 lines each, into a pipe that holds three; the output thread
+takes them in order and hands each back when its lines are written. One
+thread at a time has a chain, whoever fills a batch: the helper while it is
+there, and the output thread where none has come or it has gone, so a
+decode never waits for a job its executor has not started. A thread with a
+batch to wait for decodes code-blocks meanwhile. Components past the
+helpers are synthesised by the output thread, as on one thread, and read
+where their chains hold them.
+
+A decode on one thread takes a line of each component in turn, and meets
+its warnings and its error in that order. A batch keeps each warning met in
+synthesising its lines with the line it was met on, and the error that
+ended it; the output thread records and fails with them as it comes to each
+line, so that their order is that of one thread however far ahead the
+batches ran.
 
 The 9/7 scaling factor K is folded into subband dequantisation and applied
 to lines entering from the level below. Each level has unit gain. The
@@ -297,16 +317,17 @@ growing, they release the smaller allocation. Fallible reservations return
 reservation while decoding one block, at most 4096 samples and that block's
 codewords. Failure of those allocations aborts.
 
-Parallel decoding also counts row slots, the list of rows, and one
-Tier-1 decoder per thread. A strip's row and its slots' count cell by
-cell, at the most cells and the largest cell any tile gives the strip,
-which is the row's samples or a little over. Tile layout charges each
-thread's copy of the largest block's codewords; on one thread, those
-copies grow with input. Cells and worker buffers are sized for the tile's
-largest rows and blocks. A strip uses the same feed at every reduction,
-preserving allocation-free repeated decodes on a persistent pool
-regardless of which worker claims each block. Parsing separately
-allocates header tables.
+Parallel decoding also counts row slots, the list of rows, one Tier-1
+decoder per thread, and a pipe's batches for each thread past the first,
+at the widest line a component hands out. A strip's row and its slots'
+count cell by cell, at the most cells and the largest cell any tile gives
+the strip, which is the row's samples or a little over. Tile layout
+charges each thread's copy of the largest block's codewords; on one
+thread, those copies grow with input. Cells and worker buffers are sized
+for the tile's largest rows and blocks. A strip uses the same feed at
+every reduction, preserving allocation-free repeated decodes on a
+persistent pool regardless of which worker claims each block. Parsing
+separately allocates header tables.
 
 ## Encoding
 

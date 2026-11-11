@@ -31,9 +31,14 @@
 //! that the thread it wakes does not wake to wait for the lock, and each
 //! is counted, so that no more are sent than there are workers waiting.
 //!
-//! Workers wait for work only while the transform runs. An executor may
-//! run jobs in sequence. Workers scheduled before the transform decode
-//! what they can and return; the transform handles the remaining blocks.
+//! A decode may run several transforms at once, a component's each
+//! ([`relay`](super::relay)). Each takes the rows of its own subbands, and
+//! those waiting for a row are woken together when one is whole.
+//!
+//! Workers wait for work only while the thread that writes the output
+//! runs, which [`Ahead::start`] marks. An executor may run jobs in
+//! sequence. Workers scheduled before that thread decode what they can and
+//! return; a transform handles the blocks left of the rows it needs.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,7 +55,7 @@ use fearless_simd::Level as Isa;
 /// The rows of code-blocks a feed holds beside its strip's own.
 pub(crate) const SLOTS: usize = 2;
 
-/// A row no slot holds, and a slot the transform does not wait for.
+/// A row no slot holds.
 const NONE: u32 = u32::MAX;
 
 /// The rows past the first with a code-block unclaimed that a worker looks
@@ -115,7 +120,7 @@ pub(crate) fn row_bytes(cells: u64, group: u64) -> u64 {
 /// standard library builds them on pthreads, as on Apple's systems, each
 /// allocates its pthread lock when first used, 64 bytes on macOS. Counted
 /// on every system, so that a limit holds on any.
-const LOCK_BYTES: u64 = 64;
+pub(crate) const LOCK_BYTES: u64 = 64;
 
 /// The locks a decode ahead shares among its jobs: the list's, the
 /// condition the transform waits on and the one workers wait on, and the
@@ -322,6 +327,8 @@ struct State {
     /// The row below which the transform has passed.
     passed: u32,
     slots: [Held; SLOTS],
+    /// Whether its transform waits for the row of each slot.
+    awaited: [bool; SLOTS],
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -468,7 +475,7 @@ struct Claim {
 }
 
 /// What the workers and the transform share of the list.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Sched {
     /// The claims made of each row listed.
     next: Vec<u32>,
@@ -476,7 +483,8 @@ struct Sched {
     first: usize,
     /// Each feed in use.
     feeds: Vec<State>,
-    /// Whether the transform is running, and whether it has finished.
+    /// Whether the thread that writes the output is running, and whether
+    /// it has finished.
     running: bool,
     done: bool,
     /// Whether a thread panicked decoding a code-block it claimed, which
@@ -490,27 +498,6 @@ struct Sched {
     /// and those of them still to send, once the lock is let go.
     roused: u32,
     owed: u32,
-    /// The slot whose row the transform waits for, counted through the
-    /// feeds in use, or [`NONE`].
-    awaited: u32,
-}
-
-impl Default for Sched {
-    fn default() -> Self {
-        Self {
-            next: Vec::new(),
-            first: 0,
-            feeds: Vec::new(),
-            running: false,
-            done: false,
-            failed: false,
-            idle: 0,
-            busy: 0,
-            roused: 0,
-            owed: 0,
-            awaited: NONE,
-        }
-    }
 }
 
 /// A worker's Tier-1 decoder and contributions.
@@ -727,6 +714,7 @@ impl Ahead {
         let unused = State {
             passed: 0,
             slots: [Held::FREE; SLOTS],
+            awaited: [false; SLOTS],
         };
         sched.feeds.resize(self.index.len(), unused);
         sched.running = false;
@@ -736,7 +724,6 @@ impl Ahead {
         sched.busy = 0;
         sched.roused = 0;
         sched.owed = 0;
-        sched.awaited = NONE;
         let mut room = Room::default();
         let mut contributions = 0;
         self.blocks = 0;
@@ -829,9 +816,10 @@ impl Ahead {
             .min(workers.saturating_add(1))
     }
 
-    /// Marks the transform running, so that workers wait for the work it
-    /// frees, until the guard given is dropped, the transform finished or
-    /// unwound by a panic, which lets them return.
+    /// Marks the thread that writes the output running, so that workers
+    /// wait for the work the transforms free, until the guard given is
+    /// dropped, that thread finished or unwound by a panic, which lets
+    /// them return.
     pub(crate) fn start(&self) -> Running<'_> {
         lock(&self.sched).running = true;
         #[cfg(test)]
@@ -841,15 +829,73 @@ impl Ahead {
         Running(self)
     }
 
+    /// Runs `f` with worker `i`'s Tier-1 decoder and contributions, which
+    /// no other job uses; `None` where the decode readied no such worker.
+    pub(crate) fn with_worker<R>(
+        &self,
+        i: usize,
+        f: impl FnOnce(&mut tier1::Decoder, &mut Vec<Contribution>) -> R,
+    ) -> Option<R> {
+        let mut worker = lock(self.workers.get(i)?);
+        let worker = &mut *worker;
+        Some(f(&mut worker.t1, &mut worker.gather))
+    }
+
+    #[cfg(test)]
+    /// Runs the tests' hook for a job past its first piece of work.
+    pub(crate) fn progressed(&self) {
+        if let Some(done) = &self.worker_block_done {
+            done();
+        }
+    }
+
+    /// Whether the transform is running: a thread may then wait for what
+    /// it frees.
+    pub(crate) fn running(&self) -> bool {
+        let sched = lock(&self.sched);
+        sched.running && !sched.done
+    }
+
+    /// Makes one claim and decodes its blocks with `t1`, for a thread with
+    /// something else to wait for; gives whether there was one to make.
+    pub(crate) fn assist(
+        &self,
+        t1: &mut tier1::Decoder,
+        gather: &mut Vec<Contribution>,
+        shared: &Shared<'_>,
+    ) -> bool {
+        let mut sched = lock(&self.sched);
+        if sched.done {
+            return false;
+        }
+        let Some(claim) = self.claim(&mut sched) else {
+            return false;
+        };
+        self.release(sched);
+        let faulty = self.decode(claim, t1, gather, shared);
+        let mut sched = lock(&self.sched);
+        if self.finish(&mut sched, claim, faulty) {
+            Self::rouse(&mut sched);
+        }
+        self.release(sched);
+        true
+    }
+
     /// Worker `i`'s loop: claims code-blocks and decodes them until the
     /// transform finishes, or, while it has not started, until there is
     /// none it can claim.
+    #[cfg(test)]
     pub(crate) fn work(&self, i: usize, shared: &Shared<'_>) {
-        let Some(worker) = self.workers.get(i) else {
-            return;
-        };
-        let mut worker = lock(worker);
-        let worker = &mut *worker;
+        self.with_worker(i, |t1, gather| self.work_with(t1, gather, shared));
+    }
+
+    /// A worker's loop with its decoder `t1` ([`work`](Self::work)).
+    pub(crate) fn work_with(
+        &self,
+        t1: &mut tier1::Decoder,
+        gather: &mut Vec<Contribution>,
+        shared: &Shared<'_>,
+    ) {
         // The claim whose blocks the worker last decoded, and whether
         // anything went wrong in one.
         let mut decoded: Option<(Claim, bool)> = None;
@@ -909,7 +955,7 @@ impl Ahead {
                 }
                 claim
             };
-            let faulty = self.decode(claim, &mut worker.t1, &mut worker.gather, shared);
+            let faulty = self.decode(claim, t1, gather, shared);
             decoded = Some((claim, faulty));
         }
     }
@@ -1024,8 +1070,10 @@ impl Ahead {
             return false;
         }
         let freed = slot.row < state.passed;
-        if sched.awaited == claim.feed * SLOTS as u32 + s as u32 {
-            self.whole.notify_one();
+        // Every transform waiting for a row wakes, and all but the row's
+        // sleep on: they are as many as components at the most, and few.
+        if state.awaited[s] {
+            self.whole.notify_all();
         }
         freed
     }
@@ -1060,20 +1108,26 @@ impl Ahead {
         }
     }
 
-    /// Waits for the row slot `slot`, counted through the feeds in use,
-    /// holds to be whole, or for a thread decoding its blocks to fail.
-    fn wait<'a>(&'a self, mut sched: MutexGuard<'a, Sched>, slot: u32) -> MutexGuard<'a, Sched> {
+    /// Waits for the row slot `slot` of feed `feed`, among those in use,
+    /// holds to be whole, for a thread decoding its blocks to fail, or for
+    /// the decode to end.
+    fn wait<'a>(
+        &'a self,
+        mut sched: MutexGuard<'a, Sched>,
+        feed: usize,
+        slot: usize,
+    ) -> MutexGuard<'a, Sched> {
         // The wake-ups meant so far go first: waiting lets the lock go
         // without sending them.
         for _ in 0..std::mem::take(&mut sched.owed) {
             self.more.notify_one();
         }
-        sched.awaited = slot;
+        sched.feeds[feed].awaited[slot] = true;
         let mut sched = self
             .whole
             .wait(sched)
             .unwrap_or_else(PoisonError::into_inner);
-        sched.awaited = NONE;
+        sched.feeds[feed].awaited[slot] = false;
         sched
     }
 
@@ -1126,10 +1180,14 @@ impl Ahead {
         let entry = self.index[at];
         let place = fd.places[(k - fd.rows.0) as usize] as usize;
         let s = k as usize % SLOTS;
-        let awaited = fd.at * SLOTS as u32 + s as u32;
         let mut sched = lock(&self.sched);
         loop {
             ctx.cancelled()?;
+            // The decode has ended, with a transform still at work on
+            // another thread: its rows are of no more use.
+            if sched.done {
+                return Err(Error::Cancelled);
+            }
             if sched.failed {
                 // A block claimed will never be decoded: unwind as the
                 // thread that claimed it did, rather than wait for it.
@@ -1158,7 +1216,7 @@ impl Ahead {
                     let earlier = fd.places[(slot.row - fd.rows.0) as usize] as usize;
                     self.pass_over(&mut sched, earlier);
                     if sched.feeds[at].slots[s].left > 0 {
-                        sched = self.wait(sched, awaited);
+                        sched = self.wait(sched, at, s);
                         continue;
                     }
                 }
@@ -1208,20 +1266,22 @@ impl Ahead {
                         Self::rouse(&mut sched);
                     }
                 }
-                None => sched = self.wait(sched, awaited),
+                None => sched = self.wait(sched, at, s),
             }
         }
     }
 }
 
-/// The transform running, from [`Ahead::start`]; dropped, it marks the
-/// transform finished, so that the workers return.
+/// The output thread running, from [`Ahead::start`]; dropped, it marks
+/// the decode ended, so that the workers return and no transform waits for
+/// a row.
 pub(crate) struct Running<'a>(&'a Ahead);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         lock(&self.0.sched).done = true;
         self.0.more.notify_all();
+        self.0.whole.notify_all();
     }
 }
 
@@ -1233,7 +1293,7 @@ impl Drop for Failing<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             lock(&self.0.sched).failed = true;
-            self.0.whole.notify_one();
+            self.0.whole.notify_all();
         }
     }
 }

@@ -48,6 +48,7 @@ use ahead::{Ahead, Cells, Feed};
 use fearless_simd::Level as Isa;
 
 pub(crate) mod ahead;
+pub(crate) mod relay;
 
 /// A sample type the synthesis runs in.
 pub(crate) trait Lane: Copy + Default + Debug + Send + Sync + 'static {

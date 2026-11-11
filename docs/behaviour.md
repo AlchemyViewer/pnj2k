@@ -66,8 +66,9 @@ magnitudes. Each reusable buffer counts at the largest size any tile or
 permitted code-block needs. Accounting includes state for every tile
 component, whole-tile decoding where needed, upsampling, colour-conversion
 planes and lookup tables. Parallel decoding also counts one code-block
-decoder per thread, rows decoded ahead, a copy of the largest tile
-code-block's codewords per thread, and shared locks at their largest
+decoder per thread, rows decoded ahead, a few lines of a component
+synthesised ahead for each thread past the first, a copy of the largest
+tile code-block's codewords per thread, and shared locks at their largest
 platform size.
 
 Other parse storage grows with input length. Tile-component coding

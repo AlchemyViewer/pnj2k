@@ -522,6 +522,11 @@ impl Warnings {
         self.list.len()
     }
 
+    /// The warnings recorded after the first `len`.
+    pub(crate) fn since(&self, len: usize) -> &[Warning] {
+        &self.list[len.min(self.list.len())..]
+    }
+
     /// Drops the warnings recorded after the first `len`.
     pub(crate) fn truncate(&mut self, len: usize) {
         if len < self.list.len() {
