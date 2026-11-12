@@ -10,7 +10,9 @@
 //! passes up to that point, with the decoder supplying 1 bits beyond the
 //! prefix as D.4.1 specifies. Raw segments record byte-count marks instead.
 
-use crate::tier1::fast::{QE, TABLE};
+use std::hint::select_unpredictable;
+
+use crate::tier1::fast::Cx;
 
 /// The encoder's registers at the end of a coding pass.
 #[derive(Clone, Copy, Debug, Default)]
@@ -27,7 +29,7 @@ pub(crate) struct Snapshot {
 }
 
 /// The MQ encoder, writing into a caller's buffer.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct MqEncoder {
     a: u32,
     c: u32,
@@ -64,39 +66,71 @@ impl MqEncoder {
         }
     }
 
-    /// Codes decision `d` in the context whose state, with its most
-    /// probable symbol in bit 0, is `cx` (ENCODE). The common case, the
-    /// most probable symbol with no renormalisation, is one comparison.
+    /// Codes decision `d` in the context `cx` (ENCODE), without a branch on
+    /// the symbol, on the exchange or on whether it renormalises: in a
+    /// block coded at a high rate half the decisions renormalise and a
+    /// symbol is close to a coin's toss, so that no branch on either is
+    /// predicted. The one branch left is on whether the shift fills the
+    /// byte in hand.
+    ///
+    /// A context holds its state's Qe beside the state, as the decoder's
+    /// do, so that a decision starts from the context alone and the lookup
+    /// of the states that may follow runs beside it.
     #[inline(always)]
-    pub(crate) fn encode(&mut self, out: &mut Vec<u8>, cx: &mut u8, d: u32) {
-        let e = TABLE[usize::from(*cx)];
-        let qe = ((e & QE) >> 48) as u32;
+    pub(crate) fn encode(&mut self, out: &mut Vec<u8>, cx: &mut Cx, d: u32) {
+        let was = *cx;
+        let qe = was.qe();
+        let next = was.next();
         let a = self.a - qe;
-        let lps = (d ^ u32::from(*cx & 1)) & 1;
-        // A less probable symbol takes the comparison below 0x8000.
-        if (a as i32) - ((lps as i32) << 16) >= 0x8000 {
-            self.a = a;
-            self.c += qe;
-            return;
-        }
-        if lps == 0 {
-            if a < qe {
-                self.a = qe;
-            } else {
-                self.a = a;
-                self.c += qe;
-            }
-            *cx = e as u8;
+        let lps = (d ^ was.mps()) & 1 != 0;
+        // The upper sub-interval, which leaves Qe below it in C, is the
+        // more probable symbol's unless it is the smaller of the two, when
+        // the symbols are exchanged (CODEMPS, CODELPS).
+        let upper = lps == (a < qe);
+        self.a = select_unpredictable(upper, a, qe);
+        self.c += select_unpredictable(upper, qe, 0);
+        // A more probable symbol that leaves A at 0x8000 or above keeps the
+        // state; one that does not takes the next, and a less probable
+        // symbol the one that follows it.
+        let mps = select_unpredictable(a < 0x8000, next[0], was);
+        *cx = select_unpredictable(lps, next[1], mps);
+        let n = (self.a << 16).leading_zeros();
+        if n < self.ct {
+            self.a <<= n;
+            self.c <<= n;
+            self.ct -= n;
         } else {
-            if a < qe {
-                self.a = a;
-                self.c += qe;
-            } else {
-                self.a = qe;
-            }
-            *cx = (e >> 8) as u8;
+            self.renormalise(out);
         }
-        self.renormalise(out);
+    }
+
+    /// Codes `n` decisions of 0 in the context `cx`, to what
+    /// [`encode`](Self::encode) makes of them one after another.
+    ///
+    /// While 0 is the context's more probable symbol, a decision that
+    /// leaves `A` at 0x8000 or above takes Qe from `A`, gives it to `C` and
+    /// changes nothing else (CODEMPS with no renormalisation, C.2.5). As
+    /// many as do are taken together, that many times Qe at once: all that
+    /// `A` has above 0x8000 holds. The one after them renormalises, and is
+    /// coded alone.
+    #[inline(always)]
+    pub(crate) fn encode_zeros(&mut self, out: &mut Vec<u8>, cx: &mut Cx, mut n: u32) {
+        while n > 0 {
+            if cx.mps() == 0 {
+                let qe = cx.qe();
+                // No state has a Qe of 0; an index past the states takes
+                // none together.
+                let k = (self.a - 0x8000).checked_div(qe).unwrap_or(0).min(n);
+                self.a -= k * qe;
+                self.c += k * qe;
+                n -= k;
+                if n == 0 {
+                    break;
+                }
+            }
+            self.encode(out, cx, 0);
+            n -= 1;
+        }
     }
 
     #[inline(always)]
@@ -363,7 +397,7 @@ mod tests {
     fn encode(symbols: &[(usize, bool)], run: usize) -> (Vec<u8>, Vec<Snapshot>, Vec<usize>) {
         let mut out = Vec::new();
         let mut enc = MqEncoder::new(&out);
-        let mut cx = [0u8, 3 << 1, 46 << 1, 4 << 1];
+        let mut cx = [0u8, 3 << 1, 46 << 1, 4 << 1].map(Cx::of);
         let mut snaps = Vec::new();
         let mut ends = Vec::new();
         for (i, &(k, d)) in symbols.iter().enumerate() {
@@ -403,7 +437,7 @@ mod tests {
             let code = |predictable: bool| {
                 let mut out = Vec::new();
                 let mut enc = MqEncoder::new(&out);
-                let mut cx = spec::initial().map(|c| c.state << 1 | c.mps);
+                let mut cx = spec::initial().map(|c| Cx::of(c.state << 1 | c.mps));
                 for &(label, bit) in block.decisions {
                     enc.encode(&mut out, &mut cx[label], bit);
                 }
@@ -500,7 +534,7 @@ mod tests {
         ) {
             let mut out = Vec::new();
             let mut enc = MqEncoder::new(&out);
-            let mut cx = [0u8, 3 << 1, 46 << 1, 4 << 1];
+            let mut cx = [0u8, 3 << 1, 46 << 1, 4 << 1].map(Cx::of);
             for &(k, d) in &symbols {
                 enc.encode(&mut out, &mut cx[k], u32::from(d));
             }
@@ -540,6 +574,43 @@ mod tests {
             }
         }
 
+        /// Runs of zeros coded together leave the bytes, the contexts and
+        /// the registers that coding them one at a time leaves, whatever
+        /// was coded before and whichever symbol a context has come to
+        /// hold the more probable.
+        #[test]
+        fn zeros_coded_together_are_zeros_coded_in_turn(
+            before in proptest::collection::vec((0usize..4, proptest::bool::weighted(0.3)), 0..300),
+            runs in proptest::collection::vec((0usize..4, 0u32..300, any::<bool>()), 1..24),
+        ) {
+            let code = |together: bool| {
+                let mut out = Vec::new();
+                let mut enc = MqEncoder::new(&out);
+                let mut cx = [0u8, 3 << 1, 46 << 1, 4 << 1].map(Cx::of);
+                for &(k, d) in &before {
+                    enc.encode(&mut out, &mut cx[k], u32::from(d));
+                }
+                for &(k, n, one) in &runs {
+                    if together {
+                        enc.encode_zeros(&mut out, &mut cx[k], n);
+                    } else {
+                        for _ in 0..n {
+                            enc.encode(&mut out, &mut cx[k], 0);
+                        }
+                    }
+                    // A 1 after some runs, so that a context comes to hold
+                    // 1 the more probable now and then.
+                    if one {
+                        enc.encode(&mut out, &mut cx[k], 1);
+                    }
+                }
+                let s = enc.snapshot(&out);
+                enc.flush(&mut out);
+                (out, cx, (s.a, s.c, s.ct, s.b, s.started))
+            };
+            prop_assert_eq!(code(true), code(false));
+        }
+
         #[test]
         fn decodes_what_the_test_encoder_writes(
             symbols in proptest::collection::vec((0usize..4, proptest::bool::weighted(0.2)), 0..3000)
@@ -552,7 +623,7 @@ mod tests {
             }
             let mut out = Vec::new();
             let mut enc = MqEncoder::new(&out);
-            let mut states = [0u8, 3 << 1, 46 << 1, 4 << 1];
+            let mut states = [0u8, 3 << 1, 46 << 1, 4 << 1].map(Cx::of);
             for &(k, d) in &symbols {
                 enc.encode(&mut out, &mut states[k], u32::from(d));
             }

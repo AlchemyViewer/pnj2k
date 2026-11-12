@@ -18,6 +18,16 @@
 //! of edge tests and scans stripe columns 16 at a time to find work. It
 //! encodes the sample bits where the decoder would read decisions.
 //!
+//! A cleanup pass takes a run of columns together where each has nothing
+//! significant in or around it and no bit of the plane in its four samples.
+//! Such a column codes one run-length decision, a 0, and changes nothing
+//! else, and the vectors that find a stripe's work find these too, from
+//! the samples' own bits. As many of a run's decisions as cannot
+//! renormalise are one step of the arithmetic encoder
+//! ([`MqEncoder::encode_zeros`]). In a photograph they were three
+//! quarters of a cleanup pass's columns, and a quarter of all an encode's
+//! decisions.
+//!
 //! Distortion uses midpoint reconstruction, E.1 with r = 1/2. The squared
 //! terms cancel when computing a pass's error reduction. The result is
 //! linear in the coefficient's fraction below the coded plane, so a pass
@@ -28,12 +38,14 @@
 //! the midpoint of the remaining interval. Reversible coefficients have
 //! no fraction bits and reconstruct exactly at the last plane.
 
+use std::hint::select_unpredictable;
+
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, dispatch, mask32x16, u32x16};
 
 use super::mq::{self, MqEncoder, RawEncoder, Snapshot};
 use crate::codestream::block_style;
-use crate::tier1::fast::{INITIAL, NEIGHBOURS, SC, ZC, sig};
+use crate::tier1::fast::{Cx, INITIAL_CX, NEIGHBOURS, SC, ZC, sig};
 use crate::tier1::{CTX_RUN, CTX_SIGN, CTX_UNIFORM};
 use crate::tier2::segment_end;
 use crate::tile::Orient;
@@ -98,6 +110,20 @@ pub(crate) trait Magnitude: Copy + Default + 'static {
     fn sign(self) -> u32;
     /// Twice the magnitude below the plane above bit `shift`, plus `half`.
     fn t(self, shift: u32, half: u32) -> Self::Wide;
+    /// The columns with bit `shift` clear in each of four rows.
+    ///
+    /// The rows are of `w` samples and the first starts at `data[m]`; the
+    /// columns are those of `of`, a bit each from the lowest, among the
+    /// `n` from there, at most 16. Bits outside `of` are meaningless.
+    fn clear<S: Simd>(
+        simd: S,
+        data: &[Self],
+        m: usize,
+        w: usize,
+        shift: u32,
+        of: u64,
+        n: usize,
+    ) -> u64;
 }
 
 impl Magnitude for u32 {
@@ -115,6 +141,33 @@ impl Magnitude for u32 {
         let below = self & !NEG & ((2u32 << shift) - 1);
         u64::from(2 * below + half)
     }
+    /// Sixteen columns at once, whichever are asked for.
+    #[inline(always)]
+    fn clear<S: Simd>(
+        simd: S,
+        data: &[u32],
+        m: usize,
+        w: usize,
+        shift: u32,
+        _: u64,
+        n: usize,
+    ) -> u64 {
+        // A row's 16 samples; short of 16 columns, those there are, since
+        // the block's last row has nothing after it.
+        let row = |r: usize| {
+            let at = m + r * w;
+            if n == 16 {
+                u32x16::from_slice(simd, &data[at..at + 16])
+            } else {
+                let mut part = [0u32; 16];
+                part[..n].copy_from_slice(&data[at..at + n]);
+                u32x16::from_slice(simd, &part)
+            }
+        };
+        let any = row(0) | row(1) | row(2) | row(3);
+        let bit = any & u32x16::splat(simd, 1 << shift);
+        bit.simd_eq(u32x16::splat(simd, 0)).to_bitmask()
+    }
 }
 
 impl Magnitude for u64 {
@@ -131,6 +184,27 @@ impl Magnitude for u64 {
     fn t(self, shift: u32, half: u32) -> u128 {
         let below = self & !(1 << 63) & ((2u64 << shift) - 1);
         u128::from(below) * 2 + u128::from(half)
+    }
+    /// A column at a time, and only those asked for: the deep blocks these
+    /// are for are few.
+    #[inline(always)]
+    fn clear<S: Simd>(
+        _: S,
+        data: &[u64],
+        m: usize,
+        w: usize,
+        shift: u32,
+        of: u64,
+        _: usize,
+    ) -> u64 {
+        let (mut rest, mut found) = (of, 0);
+        while rest != 0 {
+            let x = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let any = data[m + x] | data[m + w + x] | data[m + 2 * w + x] | data[m + 3 * w + x];
+            found |= u64::from(any >> shift & 1 == 0) << x;
+        }
+        found
     }
 }
 
@@ -399,7 +473,7 @@ impl<M: Magnitude> Block<'_, M> {
         passes: &mut Vec<PassOut>,
         job: &Job<'_, M>,
     ) {
-        let mut cx = INITIAL;
+        let mut cx = INITIAL_CX;
         let start = out.len();
         // The distortion removed and the bytes output at the last plane's
         // end.
@@ -424,7 +498,7 @@ impl<M: Magnitude> Block<'_, M> {
                     // Contexts reset at every pass boundary, raw passes'
                     // included.
                     if reset {
-                        cx = INITIAL;
+                        cx = INITIAL_CX;
                     }
                     self.acc = Acc::default();
                     let (kind, plane) = pass(k, job.planes);
@@ -448,7 +522,7 @@ impl<M: Magnitude> Block<'_, M> {
                 self.snaps.clear();
                 while k < end {
                     if reset && k > 0 {
-                        cx = INITIAL;
+                        cx = INITIAL_CX;
                     }
                     self.acc = Acc::default();
                     let (kind, plane) = pass(k, job.planes);
@@ -526,6 +600,12 @@ impl<M: Magnitude> Block<'_, M> {
         }
     }
 
+    /// Codes a pass of the arithmetic encoder.
+    ///
+    /// Each kind of pass is a function of its own, compiled for the
+    /// instruction set, with the encoder's registers in a local: the
+    /// optimiser keeps a loop's registers better in a function that holds
+    /// one kind than in one that holds all three.
     #[inline(always)]
     fn pass<S: Simd>(
         &mut self,
@@ -533,18 +613,54 @@ impl<M: Magnitude> Block<'_, M> {
         kind: Kind,
         mq: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
     ) {
         match kind {
-            Kind::Significance => {
+            Kind::Significance => self.significance_pass(simd, mq, out, cx),
+            Kind::Refinement => self.refinement_pass(simd, mq, out, cx),
+            Kind::Cleanup => self.cleanup_pass(simd, mq, out, cx),
+        }
+    }
+
+    /// A significance propagation pass of the arithmetic encoder.
+    #[inline(never)]
+    fn significance_pass<S: Simd>(
+        &mut self,
+        simd: S,
+        enc: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [Cx; 19],
+    ) {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let mut held = *enc;
+                let mq = &mut held;
                 for s in 0..self.stripes {
                     let row = (s + 1) * self.stride + 1;
                     each_column!(self, simd, row, propagates, |x| {
                         self.significance(mq, out, cx, s, row + x, x)
                     });
                 }
-            }
-            Kind::Refinement => {
+                *enc = held;
+            },
+        );
+    }
+
+    /// A magnitude refinement pass of the arithmetic encoder.
+    #[inline(never)]
+    fn refinement_pass<S: Simd>(
+        &mut self,
+        simd: S,
+        enc: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [Cx; 19],
+    ) {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let mut held = *enc;
+                let mq = &mut held;
                 for s in 0..self.stripes {
                     let row = (s + 1) * self.stride + 1;
                     each_column!(self, simd, row, refines, |x| {
@@ -552,14 +668,52 @@ impl<M: Magnitude> Block<'_, M> {
                         false
                     });
                 }
-            }
-            Kind::Cleanup => {
+                *enc = held;
+            },
+        );
+    }
+
+    /// A cleanup pass.
+    #[inline(never)]
+    fn cleanup_pass<S: Simd>(
+        &mut self,
+        simd: S,
+        enc: &mut MqEncoder,
+        out: &mut Vec<u8>,
+        cx: &mut [Cx; 19],
+    ) {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let mut held = *enc;
+                let mq = &mut held;
                 for s in 0..self.stripes {
                     let row = (s + 1) * self.stride + 1;
-                    each_column!(self, simd, row, cleans, |x| {
-                        self.cleanup(mq, out, cx, s, row + x, x);
-                        false
-                    });
+                    let mut c0 = 0;
+                    while c0 < self.w {
+                        let n = (self.w - c0).min(64);
+                        let all = u64::MAX >> (64 - n);
+                        let (work, quiet) = self.to_clean(simd, s, row, c0, n);
+                        let (mut rest, quiet) = (work & all, quiet & all);
+                        while rest != 0 {
+                            let at = rest.trailing_zeros();
+                            let x = c0 + at as usize;
+                            // The quiet columns from this one on. Coding a
+                            // column changes, of the columns after it in its
+                            // stripe, only the next, and a quiet column
+                            // changes none: so the first of a run is looked
+                            // at again, and the rest are as they were.
+                            let run = (quiet >> at).trailing_ones();
+                            if run > 1 && self.words[row + x] == 0 {
+                                mq.encode_zeros(out, &mut cx[CTX_RUN], run);
+                                rest &= u64::MAX.checked_shl(at + run).unwrap_or(0);
+                            } else {
+                                rest &= rest - 1;
+                                self.cleanup(mq, out, cx, s, row + x, x);
+                            }
+                        }
+                        c0 += 64;
+                    }
                     // Cleanup is the plane's last pass: the stripe's visit
                     // flags clear for the next plane, save those marking
                     // rows outside the block.
@@ -572,8 +726,9 @@ impl<M: Magnitude> Block<'_, M> {
                         *f &= keep;
                     }
                 }
-            }
-        }
+                *enc = held;
+            },
+        );
     }
 
     /// Which of the `n` columns, at most 64, from `row` have work by
@@ -596,6 +751,39 @@ impl<M: Magnitude> Block<'_, M> {
         found
     }
 
+    /// The columns with work for cleanup, and the quiet ones among them.
+    ///
+    /// They are of the `n` columns, at most 64, from column `c0` of stripe
+    /// `s`, whose words start at `row`: a bit each.
+    ///
+    /// A quiet column has nothing significant in or around it, so that it
+    /// is coded in run-length mode, and no bit of the plane in its four
+    /// samples, so that its run-length decision is a 0 and nothing of it
+    /// changes. A last stripe short of four rows has none: its words mark
+    /// the rows outside the block.
+    #[inline(always)]
+    fn to_clean<S: Simd>(&self, simd: S, s: usize, row: usize, c0: usize, n: usize) -> (u64, u64) {
+        let zero = u32x16::splat(simd, 0);
+        let (mut work, mut quiet) = (0, 0);
+        let mut x = 0;
+        while x < n {
+            let at = row + c0 + x;
+            let v = u32x16::from_slice(simd, &self.words[at..at + 16]);
+            work |= cleans(simd, v).to_bitmask() << x;
+            // The words past the block's last column are empty too, and
+            // have no samples.
+            let columns = (n - x).min(16);
+            let empty = v.simd_eq(zero).to_bitmask() & ((1 << columns) - 1);
+            if empty != 0 {
+                let m = 4 * s * self.w + c0 + x;
+                let clear = M::clear(simd, self.data, m, self.w, self.shift, empty, columns);
+                quiet |= (empty & clear) << x;
+            }
+            x += 16;
+        }
+        (work, quiet)
+    }
+
     /// The sample of row `R` of the column whose top sample is `m`.
     #[inline(always)]
     fn sample<const R: u32>(&self, m: usize) -> M {
@@ -607,6 +795,19 @@ impl<M: Magnitude> Block<'_, M> {
     #[inline(always)]
     fn t(&self, v: M) -> M::Wide {
         v.t(self.shift, self.half)
+    }
+
+    /// Counts a refinement whose bit is `bit`, of a coefficient whose
+    /// figure is `t`, with no branch on the bit: it is as often one as the
+    /// other.
+    #[inline(always)]
+    fn count_refined(&mut self, bit: u32, t: M::Wide) {
+        let one = bit != 0;
+        let none = M::Wide::default();
+        self.acc.one_n += u64::from(one);
+        self.acc.one_t += select_unpredictable(one, t, none);
+        self.acc.zero_n += u64::from(!one);
+        self.acc.zero_t += select_unpredictable(one, none, t);
     }
 
     #[inline(always)]
@@ -636,7 +837,7 @@ impl<M: Magnitude> Block<'_, M> {
         &self,
         mq: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
         f: u32,
         i: usize,
         neg: u32,
@@ -661,7 +862,7 @@ impl<M: Magnitude> Block<'_, M> {
         &mut self,
         mq: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
         f: &mut u32,
         i: usize,
         m: usize,
@@ -684,7 +885,7 @@ impl<M: Magnitude> Block<'_, M> {
         &mut self,
         mq: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
         s: usize,
         i: usize,
         x: usize,
@@ -705,7 +906,7 @@ impl<M: Magnitude> Block<'_, M> {
         &mut self,
         mq: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
         f: &mut u32,
         i: usize,
         m: usize,
@@ -792,14 +993,7 @@ impl<M: Magnitude> Block<'_, M> {
             let v = self.sample::<R>(m);
             let bit = v.bit(self.shift);
             bits.put(out, bit);
-            let t = self.t(v);
-            if bit != 0 {
-                self.acc.one_n += 1;
-                self.acc.one_t += t;
-            } else {
-                self.acc.zero_n += 1;
-                self.acc.zero_t += t;
-            }
+            self.count_refined(bit, self.t(v));
             *f |= refined(R);
         }
     }
@@ -809,7 +1003,7 @@ impl<M: Magnitude> Block<'_, M> {
         &mut self,
         mq: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
         s: usize,
         i: usize,
         x: usize,
@@ -828,7 +1022,7 @@ impl<M: Magnitude> Block<'_, M> {
         &mut self,
         mq: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
         f: &mut u32,
         m: usize,
     ) {
@@ -843,14 +1037,7 @@ impl<M: Magnitude> Block<'_, M> {
             let v = self.sample::<R>(m);
             let bit = v.bit(self.shift);
             mq.encode(out, &mut cx[ctx], bit);
-            let t = self.t(v);
-            if bit != 0 {
-                self.acc.one_n += 1;
-                self.acc.one_t += t;
-            } else {
-                self.acc.zero_n += 1;
-                self.acc.zero_t += t;
-            }
+            self.count_refined(bit, self.t(v));
             *f |= refined(R);
         }
     }
@@ -860,7 +1047,7 @@ impl<M: Magnitude> Block<'_, M> {
         &mut self,
         mq: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
         s: usize,
         i: usize,
         x: usize,
@@ -918,7 +1105,7 @@ impl<M: Magnitude> Block<'_, M> {
         &mut self,
         mq: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [u8; 19],
+        cx: &mut [Cx; 19],
         f: &mut u32,
         i: usize,
         m: usize,

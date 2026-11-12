@@ -348,6 +348,37 @@ fn the_specialised_decoder_agrees_on_a_sparse_block() {
     specialised_round_trip(w, h, &data);
 }
 
+/// Blocks of zeros but for a sample in sixty or so, of whole and of part
+/// groups of 16 columns and stripes of four rows: the coder takes the
+/// columns between the samples in runs, a run's first column again where
+/// the sample before it has just become significant, and the decoder reads
+/// back what was coded.
+#[test]
+fn sparse_blocks_of_part_groups_and_stripes_round_trip() {
+    for (w, h) in [
+        (64, 61),
+        (37, 23),
+        (61, 9),
+        (17, 5),
+        (16, 4),
+        (1, 9),
+        (64, 3),
+    ] {
+        let mut data = vec![0u32; w * h];
+        let mut seed = 77u32 + (w * 131 + h) as u32;
+        for v in &mut data {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            if (seed >> 16).is_multiple_of(61) {
+                let m = 1 + (seed >> 8) % 1023;
+                *v = if seed & 1 != 0 { m | NEG } else { m };
+            }
+        }
+        // A sample for the block to have a plane, where chance gave none.
+        data[w * h / 2] |= 0x155;
+        specialised_round_trip(w, h, &data);
+    }
+}
+
 /// Codes `data`, a block of `w` by `h` coefficients, with and without
 /// bypass, and decodes each through the decoder's specialised path to the
 /// coefficients coded.

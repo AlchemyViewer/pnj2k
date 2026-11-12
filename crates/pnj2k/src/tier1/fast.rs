@@ -285,6 +285,23 @@ impl Cx {
     pub(crate) const fn state(self) -> u8 {
         self.0 as u8
     }
+
+    /// The state's Qe.
+    pub(crate) const fn qe(self) -> u32 {
+        (self.0 >> 48) as u32
+    }
+
+    /// The state's more probable symbol.
+    pub(crate) const fn mps(self) -> u32 {
+        self.0 as u32 & 1
+    }
+
+    /// The context a more probable symbol that renormalises leaves, and
+    /// the one a less probable symbol leaves.
+    #[inline(always)]
+    pub(crate) fn next(self) -> &'static [Self; 2] {
+        &NEXT[usize::from(self.state())]
+    }
 }
 
 /// For each state, the context a more probable symbol that renormalises

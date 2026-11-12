@@ -397,10 +397,19 @@ gives the block's bit-plane count.
 
 Tier-1 shares the context words' windows and signs, and the tables, with
 the specialised decoder, and keeps per-row refinement and visit bits in
-the words too, scanning 16 of them at a time for columns with work. MQ
-register snapshots after each pass determine the shortest byte prefix
-that decodes all passes through that point, including the decoder's
-synthetic 1 bits beyond the prefix.
+the words too, scanning 16 of them at a time for columns with work. Its
+contexts hold Qe beside their state as the decoder's do, and a decision
+is coded with no branch on the symbol, on the exchange of the
+sub-intervals or on renormalisation: the one branch is on whether the
+shift fills the byte in hand. Each kind of pass is a function of its own,
+with the encoder's registers in a local. A cleanup pass finds, with the
+same vectors and the samples' own bits, the columns that have nothing
+significant in or around them and no bit of the plane: each codes one
+run-length decision of 0, and as many of a run of them as cannot
+renormalise are one step of the arithmetic encoder. MQ register snapshots
+after each pass determine the shortest byte prefix that decodes all
+passes through that point, including the decoder's synthetic 1 bits
+beyond the prefix.
 
 Selective arithmetic coding bypass is available for measurement through
 `unstable-measure` and is off in the upload preset. In D.6's default
