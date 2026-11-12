@@ -27,11 +27,12 @@ thiserror = { version = "2.0.21", default-features = false }
 
 # What the command-line tool, the C library and the measuring tools are
 # built with; a program that depends on the crates is built with its own
-# profile. One codegen unit encodes about 4% faster than sixteen. Thin LTO
-# measured the same as none for this workspace's own code, whose hot paths
-# lie within one crate; it optimises the other decoders the measuring
-# harness links across their crates, and makes a smaller C library where
-# that is built as a static or shared library alone (see docs/c-api.md).
+# profile. One codegen unit encodes 1 to 2% faster than sixteen, and 2 to
+# 3% with thin LTO, which alone measured the same as none for this
+# workspace's own code, whose hot paths lie within one crate; it optimises
+# the other decoders the measuring harness links across their crates, and
+# makes a smaller C library where that is built as a static or shared
+# library alone (see docs/c-api.md and docs/performance.md).
 [profile.release]
 codegen-units = 1
 lto = "thin"

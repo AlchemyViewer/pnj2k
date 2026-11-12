@@ -163,12 +163,15 @@ mode against the ISO/IEC 15444-4 conformance files.
 with its machine, commit and method. The measurements use Second Life
 textures from one viewer's cache:
 
-- Timed on one core of an AMD Zen 5 CPU at commit 5e62678, over 508
-  textures, pnj2k decoded 1.94 to 2.26 times as many megapixels per
-  second as OpenJPEG 2.5.4 at full resolution: 1.97 to 2.26 times on
-  irreversible textures and 1.59 to 1.93 times on lossless ones. Over 16
-  threads, on photographs of 9.2 and 25.6 megapixels, it decoded 6.0 to
-  8.7 times as many.
+- Timed on one core of an AMD Zen 5 CPU at commit 26743ae, over 508
+  textures, pnj2k decoded 2.21 to 2.59 times as many megapixels per
+  second as OpenJPEG 2.5.4 at full resolution: 2.24 to 2.59 times on
+  irreversible textures and 1.90 to 2.19 times on lossless ones. Over 16
+  threads, on photographs of 9.2 and 25.6 megapixels, it decoded 6.2 to
+  8.1 times as many.
+- At the same commit, over every fifth of those textures, pnj2k encoded
+  1.8 to 1.9 times as many megapixels per second in Second Life's upload
+  profile as OpenJPEG 2.5.4 does as an OpenJPEG-based viewer uploads.
 - Over every fifth texture of an earlier sample of 526 (106), at commit
   f809ad8, pnj2k's encodes cut at the 600 and 2000-byte layers a viewer
   fetches first, decoded at full size, scored 0.8 dB higher in PSNR on

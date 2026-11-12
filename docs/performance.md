@@ -40,10 +40,11 @@ reversible. The tables of reversible textures add 69 more from the same
 cache, enough to make 24 of each size class and component count where the
 cache has as many.
 
-The encoder's numbers come from an earlier sample of 526 such textures,
-and use every fifth texture of it (`--every 5`): 106 textures, 37.8
-megapixels. Neither sample is in the repository; CONTRIBUTING.md describes
-their form.
+The encoder's speed comes from every fifth texture of the same sample
+(`--every 5`): 102 textures, 95.2 megapixels. The scores of what it
+encodes come from an earlier sample of 526 such textures, every fifth of
+it: 106 textures, 37.8 megapixels. Neither sample is in the repository;
+CONTRIBUTING.md describes their form.
 
 ## Decoding speed
 
@@ -91,43 +92,46 @@ least: on a CPU with two hardware threads to a core, one of each core's.
 
 ### Measured
 
-Measured on 2026-11-11 with rustc 1.99.1, the library as of commit
-5e62678, on an AMD Ryzen 9 9950X3D (Zen 5, 16 cores) under Windows 11, the
+Measured on 2026-11-12 with rustc 1.99.1, the library as of commit
+26743ae, on an AMD Ryzen 9 9950X3D (Zen 5, 16 cores) under Windows 11, the
 process pinned to one core, with other work running on the machine;
 release build, default target (x86-64, kernels at AVX-512 by run-time
-dispatch). OpenJPEG 2.5.4, statically linked with AVX2. Every figure is
-the mean of two runs. The second ran 4 to 11% faster than the first for
-every decoder alike, so the ratios between decoders are steadier than the
-megapixels.
+dispatch). OpenJPEG 2.5.4, statically linked with AVX2. Every figure is of
+each decode's least time in three runs. The other work slowed whatever
+was being timed by about a fifth, for minutes at a time and every decoder
+alike: a run that fell within such a stretch came out 20 to 25% below
+one that did not. The least of a decode's times is its time when the core
+was its own, and OpenJPEG's figures, of the same OpenJPEG, are within 3%
+of those taken at commit 5e62678.
 
 The sample as drawn, megapixels per second by discard level:
 
 | Size | Components | Images | d0 OpenJPEG | d0 pnj2k | d1 OpenJPEG | d1 pnj2k | d2 OpenJPEG | d2 pnj2k |
 |---|---|---|---|---|---|---|---|---|
-| 512 | 3 | 40 | 20.5 | 39.7 | 10.8 | 19.4 | 6.7 | 12.3 |
-| 512 | 4 | 40 | 17.5 | 35.2 | 10.4 | 19.0 | 6.6 | 12.0 |
-| 1024 | 3 | 40 | 19.5 | 39.0 | 11.4 | 21.0 | 7.8 | 14.1 |
-| 1024 | 4 | 40 | 17.1 | 36.5 | 10.6 | 20.3 | 7.2 | 13.2 |
-| 2048 | 3 | 40 | 13.5 | 26.8 | 9.8 | 18.5 | 7.6 | 14.1 |
-| 2048 | 4 | 40 | 18.0 | 40.6 | 11.1 | 22.2 | 7.4 | 13.9 |
+| 512 | 3 | 40 | 20.5 | 45.4 | 10.9 | 22.6 | 6.7 | 14.3 |
+| 512 | 4 | 40 | 17.9 | 40.5 | 10.5 | 22.3 | 6.6 | 14.1 |
+| 1024 | 3 | 40 | 19.5 | 43.7 | 11.6 | 24.4 | 8.0 | 16.7 |
+| 1024 | 4 | 40 | 16.9 | 41.8 | 10.5 | 23.3 | 7.2 | 15.5 |
+| 2048 | 3 | 40 | 13.5 | 30.5 | 9.8 | 21.3 | 7.7 | 16.3 |
+| 2048 | 4 | 40 | 17.9 | 46.4 | 11.1 | 25.8 | 7.4 | 16.2 |
 
 p99 milliseconds per image, at discard 0:
 
 | Size | Components | OpenJPEG | pnj2k |
 |---|---|---|---|
-| 512 | 3 | 31.3 | 18.5 |
-| 512 | 4 | 21.5 | 11.4 |
-| 1024 | 3 | 171 | 93.6 |
-| 1024 | 4 | 86.7 | 42.6 |
-| 2048 | 3 | 1,140 | 585 |
-| 2048 | 4 | 349 | 167 |
+| 512 | 3 | 32.0 | 16.1 |
+| 512 | 4 | 19.3 | 9.24 |
+| 1024 | 3 | 174 | 80.4 |
+| 1024 | 4 | 88.7 | 39.6 |
+| 2048 | 3 | 1,120 | 485 |
+| 2048 | 4 | 344 | 151 |
 
-At discard 0, pnj2k decoded 1.94 to 2.26 times OpenJPEG's megapixels per
-second, and OpenJPEG's p99 time was 1.70 to 2.09 times pnj2k's. At
-discard 1, throughput was 1.79 to 2.00 times OpenJPEG's, and at discard 2
-it was 1.81 to 1.89 times. In floating point (`pnj2k-float`) pnj2k ran
-within 2% of these numbers, the slower of the two: on one thread Tier-1
-takes most of a decode in either.
+At discard 0, pnj2k decoded 2.21 to 2.59 times OpenJPEG's megapixels per
+second, and OpenJPEG's p99 time was 1.98 to 2.30 times pnj2k's. At
+discard 1, throughput was 2.06 to 2.32 times OpenJPEG's, and at discard 2
+it was 2.09 to 2.18 times. In floating point (`pnj2k-float`) pnj2k ran
+within 1% of these numbers: on one thread Tier-1 takes most of a decode in
+either.
 
 Most of the sample is irreversible, and a reversible texture is far
 longer for its size: of the textures of 512 and up with 3 or 4
@@ -137,34 +141,34 @@ sample's irreversible textures (the 9/7 wavelet), megapixels per second:
 
 | Size | Components | Images | d0 OpenJPEG | d0 pnj2k | d1 OpenJPEG | d1 pnj2k | d2 OpenJPEG | d2 pnj2k |
 |---|---|---|---|---|---|---|---|---|
-| 512 | 3 | 36 | 21.5 | 42.3 | 10.8 | 19.5 | 6.6 | 12.1 |
-| 512 | 4 | 27 | 17.6 | 35.5 | 10.5 | 19.1 | 6.6 | 12.0 |
-| 1024 | 3 | 36 | 21.8 | 45.3 | 11.7 | 21.8 | 7.8 | 14.1 |
-| 1024 | 4 | 40 | 17.1 | 36.5 | 10.6 | 20.3 | 7.2 | 13.2 |
-| 2048 | 3 | 29 | 22.5 | 49.4 | 12.7 | 24.4 | 8.6 | 16.0 |
-| 2048 | 4 | 39 | 18.0 | 40.6 | 11.1 | 22.2 | 7.4 | 13.9 |
+| 512 | 3 | 36 | 21.5 | 48.3 | 10.9 | 22.6 | 6.6 | 14.1 |
+| 512 | 4 | 27 | 18.0 | 40.8 | 10.5 | 22.4 | 6.6 | 14.2 |
+| 1024 | 3 | 36 | 21.9 | 51.4 | 12.0 | 25.4 | 8.0 | 16.8 |
+| 1024 | 4 | 40 | 16.9 | 41.8 | 10.5 | 23.3 | 7.2 | 15.5 |
+| 2048 | 3 | 29 | 22.5 | 55.9 | 12.7 | 28.2 | 8.7 | 18.5 |
+| 2048 | 4 | 39 | 17.9 | 46.4 | 11.1 | 25.8 | 7.4 | 16.2 |
 
 Reversible textures (the 5/3 wavelet, lossless), the sample's and the 69
 added to them, megapixels per second:
 
 | Size | Components | Images | d0 OpenJPEG | d0 pnj2k | d1 OpenJPEG | d1 pnj2k | d2 OpenJPEG | d2 pnj2k |
 |---|---|---|---|---|---|---|---|---|
-| 512 | 3 | 24 | 9.2 | 16.5 | 8.6 | 15.1 | 7.9 | 14.2 |
-| 512 | 4 | 24 | 12.0 | 19.1 | 7.3 | 11.7 | 3.7 | 7.0 |
-| 1024 | 3 | 24 | 6.6 | 12.2 | 6.1 | 11.2 | 5.8 | 10.8 |
-| 2048 | 3 | 24 | 6.3 | 11.7 | 5.8 | 10.8 | 5.6 | 10.3 |
-| 2048 | 4 | 5 | 17.9 | 34.6 | 14.6 | 27.4 | 12.2 | 22.9 |
+| 512 | 3 | 24 | 9.0 | 18.3 | 8.4 | 17.0 | 7.7 | 16.1 |
+| 512 | 4 | 24 | 11.9 | 22.6 | 7.5 | 13.4 | 3.9 | 7.5 |
+| 1024 | 3 | 24 | 6.3 | 13.4 | 5.9 | 12.6 | 5.6 | 11.9 |
+| 2048 | 3 | 24 | 6.1 | 13.1 | 5.7 | 12.2 | 5.4 | 11.7 |
+| 2048 | 4 | 5 | 16.8 | 36.8 | 14.0 | 30.1 | 11.6 | 24.5 |
 
-On irreversible textures pnj2k decoded 1.97 to 2.26 times OpenJPEG's
-megapixels per second at discard 0, 1.80 to 2.00 times at discard 1 and
-1.82 to 1.89 times at discard 2. On reversible ones it decoded 1.59 to
-1.93 times at discard 0, 1.59 to 1.87 times at discard 1 and 1.79 to 1.89
+On irreversible textures pnj2k decoded 2.24 to 2.59 times OpenJPEG's
+megapixels per second at discard 0, 2.08 to 2.32 times at discard 1 and
+2.11 to 2.18 times at discard 2. On reversible ones it decoded 1.90 to
+2.19 times at discard 0, 1.79 to 2.14 times at discard 1 and 1.95 to 2.14
 times at discard 2. Reversible textures of four components are few at
 the larger sizes: the cache held five of them whole at 2048, and one at
 1024, which the table leaves out.
 
 The sample has 13, 12 and 3 five-component textures at the three sizes.
-Decoding them as RGBA plus a fifth channel ran at 2.38 to 2.61 times
+Decoding them as RGBA plus a fifth channel ran at 2.76 to 2.86 times
 OpenJPEG's speed at discard 0.
 
 pnj2k, in fixed point and in floating point, and OpenJPEG all stayed
@@ -177,17 +181,17 @@ OpenJPEG refuses.
 
 Where the time goes was measured apart, with timers around Tier-1 and
 each kind of its passes in a copy of the library made for it, on the
-sample's textures of 512 and up with 3 or 4 components. Tier-1 took 91%
-of the decoding time at discard 0, 89% on irreversible textures and 97%
-on reversible ones, and between 65% and 92% of it on four textures in
+sample's textures of 512 and up with 3 or 4 components. Tier-1 took 90%
+of the decoding time at discard 0, 87% on irreversible textures and 97%
+on reversible ones, and between 69% and 97% of it on four textures in
 five; at discard 2 it took 92%. Of its passes' time, significance
-propagation took 53%, cleanup 31% and refinement 16%. On textures coded
+propagation took 51%, cleanup 34% and refinement 15%. On textures coded
 at a bit per pixel or more, the arithmetic decoder made 9 to 12 decisions
-one at a time for each byte of codestream, at about 7 ns each with all of
-Tier-1's time counted (6 on reversible textures), and on irreversible
-textures took a third as many again together, in the runs of a cleanup
-pass. Four decodes in five ran at 7 to 16 megabytes of codestream per
-second on irreversible textures and at 14 to 18 on reversible ones.
+one at a time for each byte of codestream, at 5 to 6 ns each with all of
+Tier-1's time counted, and on irreversible textures took a third as many
+again together, in the runs of a cleanup pass. Four decodes in five ran
+at 8 to 18 megabytes of codestream per second on irreversible textures
+and at 13 to 20 on reversible ones.
 
 A warm `Decoder` decodes the same codestream into a caller's
 buffer again with no allocation where nothing is warned of
@@ -213,42 +217,43 @@ PNJ2K_OPENJPEG_DIR=<an installed OpenJPEG 2.5> \
   --pin 0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30
 ```
 
-Measured on 2026-11-11 with rustc 1.99.1, the library as of commit
-5e62678, on the machine of the numbers above, the process held to one
+Measured on 2026-11-12 with rustc 1.99.1, the library as of commit
+26743ae, on the machine of the numbers above, the process held to one
 hardware thread of each core, with other work running on the machine.
 OpenJPEG 2.5.4, statically linked with AVX2. Megapixels per second at
-discard 0, in two runs; the two 9.2-megapixel images are timed together,
-and floating point is pnj2k asked for its 9/7 transform in floating point
-(`pnj2k-float` in the harness):
+discard 0, of each decode's least time in three runs; the two
+9.2-megapixel images are timed together, and floating point is pnj2k
+asked for its 9/7 transform in floating point (`pnj2k-float` in the
+harness):
 
 | Threads | 9.2 MP OpenJPEG | 9.2 MP pnj2k | 9.2 MP pnj2k, floating point | 25.6 MP OpenJPEG | 25.6 MP pnj2k | 25.6 MP pnj2k, floating point |
 |---|---|---|---|---|---|---|
-| 1 | 25 | 50 to 52 | 51 | 34 to 40 | 86 to 96 | 80 to 96 |
-| 2 | 41 | 99 to 100 | 96 to 97 | 55 to 61 | 170 | 158 to 160 |
-| 4 | 58 to 60 | 194 to 197 | 188 to 189 | 71 to 72 | 337 to 343 | 316 |
-| 6 | 71 to 73 | 273 to 275 | 262 to 263 | 83 | 466 to 472 | 428 to 430 |
-| 8 | 79 to 83 | 347 to 351 | 331 to 334 | 92 to 97 | 567 to 594 | 516 to 523 |
-| 12 | 92 to 95 | 494 to 497 | 458 to 460 | 100 to 101 | 776 to 792 | 660 to 693 |
-| 16 | 97 to 100 | 584 to 595 | 517 to 525 | 101 to 114 | 878 to 929 | 698 to 755 |
+| 1 | 25 | 59 | 55 | 37 | 98 | 93 |
+| 2 | 39 | 108 | 102 | 59 | 196 | 183 |
+| 4 | 58 | 210 | 201 | 77 | 386 | 354 |
+| 6 | 72 | 298 | 284 | 91 | 562 | 505 |
+| 8 | 80 | 377 | 357 | 100 | 689 | 640 |
+| 12 | 91 | 532 | 494 | 108 | 837 | 725 |
+| 16 | 97 | 598 | 532 | 109 | 880 | 795 |
 
-pnj2k decoded 2.0 to 2.5 times OpenJPEG's megapixels per second on one
-thread, 4.2 to 6.1 times on 8 and 6.0 to 8.7 times on 16. Its own
-throughput on 8 threads was 6.2 to 6.9 times one thread's, and on 16
-threads 9.1 to 11.6 times: from 8 threads to 16 it rose by 48 to 69%.
+pnj2k decoded 2.4 to 2.6 times OpenJPEG's megapixels per second on one
+thread, 4.7 to 6.9 times on 8 and 6.2 to 8.1 times on 16. Its own
+throughput on 8 threads was 6.4 to 7.0 times one thread's, and on 16
+threads 9.0 to 10.2 times: from 8 threads to 16 it rose by 28 to 59%.
 Every thread decodes code-blocks; each component's inverse transform
 runs on a job of its own, and one thread writes the output (see
 [architecture.md](architecture.md)). In floating point, whose transform
-and output take longer, pnj2k ran 2 to 9% under these numbers on 2 to 6
-threads, 4 to 12% under on 8, 7 to 15% on 12 and 11 to 21% on 16; on one
-thread the two were within the runs' spread of each other.
+and output take longer, pnj2k ran 5 to 7% under these numbers on one
+thread, 4 to 10% under on 2 to 6, 5 to 7% on 8, 7 to 13% on 12 and 10 to
+11% on 16.
 
 OpenJPEG's decodes over threads gave the samples of its decode on one.
 pnj2k's lay within two code values of them over every number of threads,
 as on one, and within one in floating point. On the kept pool, a pnj2k
 decode over any number of threads made the 13 allocations of its
-codestream's parse and no other. OpenJPEG made 21,000 to 104,000 for
+codestream's parse and no other. OpenJPEG made 20,000 to 111,000 for
 each decode, about twice as many over threads as on one, and asked for
-148 to 476 MB.
+144 to 476 MB.
 
 ## Build settings and the allocator
 
@@ -257,40 +262,41 @@ library and the measuring tools are built with, sets one codegen unit and
 thin LTO. A program that depends on the crates is built with its own
 profile.
 
-Measured on 2026-11-11 at commit 5e62678 with rustc 1.99.1, on the
+Measured on 2026-11-12 at commit 26743ae with rustc 1.99.1, on the
 machine of the numbers above, one thread pinned to a core: a program of
 its own linking `pnj2k`, built each way, on the two 3840 by 2400
 photographs of [Over threads](#over-threads). It decoded them encoded at
 0.81 and 2 bits per pixel and losslessly, and encoded their decodes again
-with the Second Life preset; each of five rounds timed every build in
-turn, and a build's figure is the median of its ratios to the first in
-the same round. Megapixels per second against a release build with
-cargo's defaults (sixteen codegen units, no LTO across crates, the
-baseline x86-64 target):
+with the Second Life preset; each of nine rounds, eleven for the encodes,
+timed every build in turn, and a build's figure is the median of its
+ratios to the first in the same round. Megapixels per second against a
+release build with cargo's defaults (sixteen codegen units, no LTO across
+crates, the baseline x86-64 target):
 
 | Build | Decode | Encode |
 |---|---|---|
-| `codegen-units = 1` | 1.01 times | 1.04 to 1.05 times |
-| `lto = "thin"` | within 1% | within 2% |
-| `codegen-units = 1` and `lto = "thin"` | within 1% | 1.03 to 1.05 times |
-| `codegen-units = 1` and `lto = "fat"` | 1.01 times | 1.03 to 1.05 times |
-| `-C target-cpu=x86-64-v3` | 1.05 to 1.07 times | 1.04 to 1.06 times |
-| `-C target-cpu=x86-64-v4` | 1.02 times | 1.03 to 1.04 times |
-| `-C target-cpu=native`, a Zen 5 | 1.09 to 1.10 times | 1.11 to 1.16 times |
+| `codegen-units = 1` | 1.00 to 1.02 times | 1.01 to 1.02 times |
+| `lto = "thin"` | within 1% | within 1% |
+| `codegen-units = 1` and `lto = "thin"` | within 1% | 1.02 to 1.03 times |
+| `codegen-units = 1` and `lto = "fat"` | within 1% | 1.02 to 1.03 times |
+| `-C target-cpu=x86-64-v3` | 1.01 times | 1.02 times |
+| `-C target-cpu=x86-64-v4` | 1.01 to 1.02 times | 1.01 to 1.02 times |
+| `-C target-cpu=native`, a Zen 5 | 1.03 to 1.04 times | 1.09 to 1.12 times |
 
 Every build decoded to the same samples and encoded to codestreams of the
-same length. The profile's settings are worth about 1% to the decoder at
+same length. The profile's settings are worth 1 to 2% to the decoder at
 most: its hot code lies within one crate, and its kernels and Tier-1's
 passes are compiled for each instruction set whatever the build's
-target. One codegen unit is worth 4 to 5% to the encoder. Thin LTO is
-worth nothing to the decoder and little to the encoder; it makes the C
+target. One codegen unit is worth 1 to 2% to the encoder, and 2 to 3%
+with thin LTO, which alone is worth nothing to either; it makes the C
 library smaller where that is built alone (see [c-api.md](c-api.md)).
-Naming the machine's own CPU is worth 9 to 10% to the decoder and 11 to
-16% to the encoder, naming x86-64-v3 5 to 7% and 4 to 6%, and naming
-x86-64-v4 2% and 3 to 4%. At commit 401dc59, where a decode ran in
-floating point by default and Tier-1 tested each row of a column,
-x86-64-v3 decoded 6 to 8% slower than the baseline target and only the
-machine's own CPU gained.
+Naming the machine's own CPU is worth 3 to 4% to the decoder and 9 to
+12% to the encoder, naming x86-64-v3 1% and 2%, and naming x86-64-v4 1 to
+2% to each. At commit 5e62678 the machine's own CPU was worth 9 to 10% to
+the decoder and x86-64-v3 5 to 7%, and one codegen unit 4 to 5% to the
+encoder. At commit 401dc59, where a decode ran in floating point by
+default and Tier-1 tested each row of a column, x86-64-v3 decoded 6 to 8%
+slower than the baseline target and only the machine's own CPU gained.
 
 At commit e14592d and before, part of what naming x86-64-v3 gained the
 decoder was one instruction's. A pass found its next sample with `tzcnt`,
@@ -334,16 +340,15 @@ and was one instruction.
 
 With mimalloc as Rust's allocator (`cargo xtask baseline --mimalloc`; the
 `mimalloc` feature of `pnj2k-capi`), a decode by a decoder kept between
-decodes ran within 0.5% of what it does with the system's allocator,
-since it allocates nothing but the tables of its parse. A decode that
-makes its decoder and its buffers anew (`pnj2k-fresh` in the harness)
-took 2 to 5% longer than the kept decoder's on the sample's textures of
-512 and up with the system's allocator, and within 0.5% of it with
-mimalloc; on smaller textures, up to 2% longer with either. With 8 and
-with 16 such decodes at once, each on a thread of its own, mimalloc
-decoded 1.01 to 1.07 and 1.03 to 1.13 times the megapixels per second:
-the least on a 256 by 256 texture and the most on a 9.2-megapixel
-photograph.
+decodes ran within 2% of what it does with the system's allocator, since
+it allocates nothing but the tables of its parse. A decode that makes
+its decoder and its buffers anew (`pnj2k-fresh` in the harness) took 2
+to 4% longer than the kept decoder's on the sample's textures of 512 and
+up with the system's allocator, and within 1% of it with mimalloc; on
+smaller textures, up to 2% longer with either. With 8 and with 16 such
+decodes at once, each on a thread of its own, mimalloc decoded 0.99 to
+1.08 and 0.99 to 1.09 times the megapixels per second: the least on a
+256 by 256 texture and the most on a 9.2-megapixel photograph.
 
 ## Encoding speed
 
@@ -359,21 +364,31 @@ PNJ2K_OPENJPEG_DIR=<an installed OpenJPEG 2.5> \
   --every 5 --time --discards 0 --no-ssimulacra2
 ```
 
-Measured at commit f809ad8 on 2026-11-02 with rustc 1.99.1, on the
+Measured at commit 26743ae on 2026-11-12 with rustc 1.99.1, on the
 machine and core of the decoding numbers, with other work running on its
-other cores; over every fifth texture of the earlier sample, in two runs:
+other cores; over every fifth texture of the sample, in five runs:
 
 | Encoder | MP/s |
 |---|---|
-| pnj2k, Second Life preset | 16.2 |
-| pnj2k, no quality cap | 16.0 to 16.3 |
-| pnj2k, every pass coded | 12.4 to 13.0 |
-| OpenJPEG 2.5.4 as a Second Life viewer uploads | 10.6 to 11.0 |
+| pnj2k, Second Life preset | 17.6 to 17.7 |
+| pnj2k, no quality cap | 17.5 to 18.1 |
+| pnj2k, every pass coded | 15.6 to 16.2 |
+| OpenJPEG 2.5.4 as a Second Life viewer uploads | 9.4 to 9.6 |
 
-Tier-1 coding is about nine tenths of an encode; the passes no layer can
-take, about three fifths of what coding every pass would write, are not
-coded. Only the last layer's budget, from 64 KB up, rules passes out; the
-quality cap ends what layers take but skips nothing.
+pnj2k encoded 1.8 to 1.9 times OpenJPEG's megapixels per second. The
+figures are not to be set beside those of commit f809ad8, 16.2 for the
+preset and 10.6 to 11.0 for OpenJPEG, which were of the earlier sample,
+whose textures are smaller. On three photographs of 9.2 and 25.6
+megapixels and five textures of 512 to 2048 encoded with the preset, each
+timed alone at this commit and at d7777a9, the last before the block
+coder was changed, the encoder ran 1.26 to 1.52 times the megapixels per
+second.
+
+Tier-1 coding took 77 to 91% of an encode of those five textures, the
+most of the smallest; the passes no layer can take, about three fifths of
+what coding every pass would write, are not coded. Only the last layer's
+budget, from 64 KB up, rules passes out; the quality cap ends what layers
+take but skips nothing.
 
 ## Encoded quality
 
