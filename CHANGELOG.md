@@ -61,7 +61,8 @@ The first release.
   decode), and `Mode::Strict`, which fails at the first.
 - `Error`, among its variants `Unsupported` for Part 2, HTJ2K, Motion JPEG
   2000 and JPX files a JP2 reader cannot read, `LimitExceeded`,
-  `OutOfMemory` where the system refuses a decode's memory, `DataMismatch`
+  `OutOfMemory` where the system refuses a decode's memory, for samples or
+  for a tile's layout, `DataMismatch`
   and `Cancelled`.
 - `Limits` on the image's size, components and tiles, the code-blocks and
   precincts per tile, the bytes of a tile's layout (`max_layout_bytes`),
@@ -113,7 +114,12 @@ The first release.
   (`Roi`); component registration; comments written in Latin-9; and JP2
   files (`Jp2`, `EncodeParamsBuilder::jp2`), their headers built from the JP2
   reader's types. Parameters outside Part 1's limits are refused with
-  `Error::InvalidParameter`.
+  `Error::InvalidParameter`, and so are parameters that ask memory or work
+  out of proportion to the image, before a sample is read: packets, tile
+  layouts, the sizings the layers' allocation takes, counted as it runs,
+  and a region's rectangles. Memory the system refuses for an encode's
+  planes, transform, resize, region masks and tile layouts is
+  `Error::OutOfMemory`.
 - Quality layer byte targets count codestream headers and packet data.
   Required headers, empty packets or earlier layers can exceed a target;
   JP2 boxes are additional. Passes are cut at exact lengths and allocated

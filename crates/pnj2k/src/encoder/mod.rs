@@ -40,7 +40,9 @@ use fearless_simd::Level;
 
 use crate::codestream::{Rect, block_style};
 use crate::tier2::{Packet, Walk};
-use crate::tile::{Orient, Tile, TileParams, component_rect, rect_at_level, subbands};
+use crate::tile::{
+    Orient, Tile, TileParams, component_rect, items, precinct_counts, rect_at_level, subbands,
+};
 use crate::{Component, Error, Limits};
 use block::{Coder, Job, PassOut};
 use forward::{Forward, band_scale};
@@ -283,6 +285,9 @@ struct Working {
     /// For each component a region of interest applies to, the current
     /// tile's mask of the coefficients it needs.
     roi_masks: Vec<Vec<bool>>,
+    /// How many of a region's rectangles cover each sample of the
+    /// tile-component being masked.
+    roi_counts: Vec<u32>,
     alloc: alloc::Allocator,
     /// Bytes of hull segments coded so far by their slope, for the bound on
     /// the last layer's threshold.
@@ -313,6 +318,7 @@ impl Encoder {
                 quantised: Vec::new(),
                 wide: Vec::new(),
                 roi_masks: Vec::new(),
+                roi_counts: Vec::new(),
                 alloc: alloc::Allocator::default(),
                 forecast: Vec::new(),
                 spare: Vec::new(),
@@ -350,12 +356,20 @@ impl Encoder {
     /// [`Error::InvalidParameter`] for parameters that pass Part 1's limits
     /// with this image or do not fit it, the message naming which (each
     /// parameter's own range is [`EncodeParamsBuilder::build`]'s to check);
+    /// for parameters that ask more memory or work than the image allows:
+    /// packets or resolutions and subbands past four for each of its
+    /// samples and 2^20 more, tile layouts of code-blocks, precincts and
+    /// tag trees past 16 bytes for each sample and 64 MiB more, sizings
+    /// of a code-block or a packet by the layers' allocation past 16 for
+    /// each sample and 2^24 more, or a region of interest's rectangles,
+    /// over the tile-components it applies to, past as many;
     /// or for an image placed by [`ImageRef::offset`] whose far corner,
     /// after any resize, is at or past 2^32 - 1.
     ///
     /// [`Error::OutOfMemory`] where the system refuses the memory of the
     /// encoder's working planes, which for the largest images are more
-    /// than a 32-bit address space holds.
+    /// than a 32-bit address space holds, of its transform or a resize,
+    /// of a region of interest's masks or of its tiles' layouts.
     pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_into(image, &mut out)?;
@@ -638,6 +652,10 @@ impl Working {
         let area = u64::from(shape.x1 - shape.x0) * u64::from(shape.y1 - shape.y0);
         let mut both = true;
         let coded_on = if area > RCT_BOTH_SAMPLES {
+            // What the parameters ask of the image is refused before
+            // either estimate reads and transforms it: the plans differ
+            // in the colour transform alone, and are laid out alike.
+            self.admit(raw, params, &on)?;
             let bits_off = self.estimate(src, &off)?;
             let bits_on = self.estimate(src, &on)?;
             if bits_on.abs_diff(bits_off) as f64 > RCT_MARGIN * bits_on.min(bits_off) as f64 {
@@ -679,18 +697,16 @@ impl Working {
     }
 
     /// Transforms every tile of `src` under `plan` and estimates the bits
-    /// of its first three components, leaving the last tile's planes.
+    /// of its first three components, leaving the last tile's planes. The
+    /// tiles are those [`admit`](Self::admit) laid out, for a plan of
+    /// `plan`'s geometry.
     fn estimate(&mut self, src: Source<'_>, plan: &Plan) -> Result<u64, Error> {
-        let tp = plan.tile_params(1);
-        let limits = layout_limits();
         let mut bits = 0;
-        let mut layout = Tile::default();
-        for t in 0..plan.siz.tiles() {
-            layout.layout_with(&plan.siz, &limits, plan.tile_rect(t), &tp)?;
-            let rects = comp_rects(&layout);
+        for t in 0..self.coded.tiles.len() {
+            let rects = comp_rects(&self.coded.tiles[t].layout);
             self.planes.fill(self.level, src, plan, &rects)?;
             self.planes
-                .transform(self.level, &mut self.forward, plan, &rects);
+                .transform(self.level, &mut self.forward, plan, &rects)?;
             bits += self.planes.rct_estimate(plan.comps[0].kind);
         }
         Ok(bits)
@@ -708,34 +724,8 @@ impl Working {
         transformed: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let targets = targets(raw, params, plan);
+        let targets = self.admit(raw, params, plan)?;
         let layers = targets.len() as u16;
-        self.layout(params, plan, layers)?;
-        // Each layer whose target is a size or a PSNR searches for its
-        // threshold, and each step of the search sizes every code-block's
-        // passes and every packet.
-        let searches = targets
-            .iter()
-            .filter(|t| matches!(t, Target::Bytes(_) | Target::Psnr(_)))
-            .count() as u64;
-        let per_layer: u64 = self
-            .coded
-            .tiles
-            .iter()
-            .map(|t| t.layout.precincts.len() as u64)
-            .sum();
-        let packets = per_layer.saturating_mul(layers.into());
-        let sized = (self.coded.blocks.len() as u64).saturating_add(packets);
-        bound(
-            "layer searches over code-blocks and packets",
-            searches.saturating_mul(sized),
-            SEARCHED,
-            plan,
-        )?;
-        if params.markers.contains(Markers::TLM) {
-            let tile_parts = self.coded.tiles.iter().map(|t| t.parts.len()).sum();
-            write::tlm_fits(tile_parts, self.coded.tiles.len())?;
-        }
         self.roi_shifts(src, params, plan)?;
         // The last layer's budget bounds what any layer can take; a last
         // layer of every pass takes everything. Below 64 KB the budget is
@@ -760,9 +750,9 @@ impl Working {
             if !transformed || params.roi.is_some() {
                 self.planes.fill(self.level, src, plan, &rects)?;
                 self.planes
-                    .transform(self.level, &mut self.forward, plan, &rects);
+                    .transform(self.level, &mut self.forward, plan, &rects)?;
             }
-            self.roi_masks(params, plan, t, &rects);
+            self.roi_masks(params, plan, &rects)?;
             self.code_tile(
                 plan,
                 t,
@@ -817,8 +807,8 @@ impl Working {
             let rects = comp_rects(&self.coded.tiles[t].layout);
             self.planes.fill(self.level, src, plan, &rects)?;
             self.planes
-                .transform(self.level, &mut self.forward, plan, &rects);
-            self.roi_masks(params, plan, t, &rects);
+                .transform(self.level, &mut self.forward, plan, &rects)?;
+            self.roi_masks(params, plan, &rects)?;
             self.code_tile(plan, t, &rects, None, None, &mut skip, false, false)?;
         }
         self.set_guard_bits(plan)?;
@@ -862,8 +852,8 @@ impl Working {
             let rects = comp_rects(&self.coded.tiles[t].layout);
             self.planes.fill(self.level, src, plan, &rects)?;
             self.planes
-                .transform(self.level, &mut self.forward, plan, &rects);
-            self.roi_masks(params, plan, t, &rects);
+                .transform(self.level, &mut self.forward, plan, &rects)?;
+            self.roi_masks(params, plan, &rects)?;
             self.code_tile(
                 plan,
                 t,
@@ -946,7 +936,6 @@ impl Working {
                 }
             })
             .collect();
-        let limits = layout_limits();
         // Every tile's layout is held at once: each tile-component's
         // resolutions and subbands.
         let per_tile: u64 = plan
@@ -956,15 +945,43 @@ impl Working {
             .sum();
         let entries = per_tile.saturating_mul(plan.siz.tiles().into());
         bound("resolutions and subbands laid out", entries, HELD, plan)?;
+        // Every packet is held too. Their number is each layer's of every
+        // precinct, which the geometry gives before any tile is laid out.
+        let precincts = (0..plan.siz.tiles()).fold(0u64, |n, t| {
+            n.saturating_add(precinct_count(plan, plan.tile_rect(t), &tp))
+        });
+        let packets = precincts.saturating_mul(layers.into());
+        bound("packets", packets, HELD, plan)?;
+        // What the layouts take is the image's to give: each tile is laid
+        // out within what the tiles before it left of the allowance, and
+        // refused before any of its code-blocks or precincts is made.
+        let (samples, most) = allowed(LAID, plan);
+        let over = |bytes: u64| {
+            Error::InvalidParameter(format!(
+                "{bytes} bytes of tile layouts for an image of {samples} samples: at most {most} \
+                 (code-blocks or precincts too small for it)"
+            ))
+        };
+        let mut laid = 0u64;
         let (mut blocks, mut precinct_bands, mut slots) = (0usize, 0usize, 0usize);
         for t in 0..plan.siz.tiles() {
             let rect = plan.tile_rect(t);
             let mut layout = Tile::default();
-            layout.layout_with(&plan.siz, &limits, rect, &tp)?;
+            let limits = layout_limits(most.saturating_sub(laid));
+            layout
+                .layout_with(&plan.siz, &limits, rect, &tp)
+                .map_err(|e| match e {
+                    Error::LimitExceeded { value, .. } => over(laid.saturating_add(value)),
+                    e => e,
+                })?;
             plan::check_precincts(params.profile, &layout)?;
-            let held =
-                (slots as u64).saturating_add(u64::from(layers) * layout.precincts.len() as u64);
-            bound("packets", held, HELD, plan)?;
+            // With the encoder's own entry for each of its code-blocks.
+            laid = laid
+                .saturating_add(layout.layout_bytes())
+                .saturating_add(items::<Block>(layout.blocks.len() as u64));
+            if laid > most {
+                return Err(over(laid));
+            }
             let packets = walk(&mut self.walk, &mut layout, rect, &tp)?;
             let parts = tile_parts(&packets, params.tile_parts, t)?;
             let first_band = coded.bands.len();
@@ -1059,8 +1076,78 @@ impl Working {
             precinct_bands += tile_precinct_bands;
             slots += tile_slots;
         }
+        coded.blocks.try_reserve_exact(blocks)?;
         coded.blocks.resize(blocks, Block::default());
         Ok(())
+    }
+
+    /// Lays `plan` out for `params` and refuses what the parameters ask
+    /// that the image does not allow: everything an encode refuses of them
+    /// before it reads a sample. Gives the layers' targets.
+    fn admit(
+        &mut self,
+        raw: u64,
+        params: &EncodeParams,
+        plan: &Plan,
+    ) -> Result<Vec<Target>, Error> {
+        let targets = targets(raw, params, plan);
+        let layers = targets.len() as u16;
+        self.layout(params, plan, layers)?;
+        // Each layer's packets are sized at least once, to be written, and
+        // those of a layer with a size to meet at least three times: by
+        // its search, by the fill after it and to be written. Each sizing
+        // takes a step for every code-block and every packet of the layer.
+        // The allocator counts the steps it takes against the same
+        // allowance; this refuses, before anything is coded, what no
+        // search could meet.
+        let sizings: u64 = targets
+            .iter()
+            .map(|t| match t {
+                Target::Bytes(_) => 3,
+                _ => 1,
+            })
+            .sum();
+        let per_layer: u64 = self
+            .coded
+            .tiles
+            .iter()
+            .map(|t| t.layout.precincts.len() as u64)
+            .sum();
+        let sized = (self.coded.blocks.len() as u64).saturating_add(per_layer);
+        bound(
+            "sizings of code-blocks and packets by the layers",
+            sizings.saturating_mul(sized),
+            SEARCHED,
+            plan,
+        )?;
+        self.alloc.budget = allowed(SEARCHED, plan).1;
+        if params.markers.contains(Markers::TLM) {
+            let tile_parts = self.coded.tiles.iter().map(|t| t.parts.len()).sum();
+            write::tlm_fits(tile_parts, self.coded.tiles.len())?;
+        }
+        // A region's rectangles are clipped to every tile-component it
+        // applies to, each time the tile's mask is made.
+        if let Some(roi) = &params.roi {
+            let comps = (0..plan.comps.len())
+                .filter(|&c| roi.takes(c as u16))
+                .count() as u64;
+            let marked = (roi.rects.len() as u64)
+                .saturating_mul(comps)
+                .saturating_mul(plan.siz.tiles().into());
+            bound(
+                "region of interest rectangles over tile-components",
+                marked,
+                MARKED,
+                plan,
+            )?;
+            if u32::try_from(roi.rects.len()).is_err() {
+                return Err(Error::InvalidParameter(format!(
+                    "{} region of interest rectangles: fewer than 2^32",
+                    roi.rects.len()
+                )));
+            }
+        }
+        Ok(targets)
     }
 
     /// Quantises and codes tile `t`'s code-blocks from transformed planes.
@@ -1419,8 +1506,8 @@ impl Working {
             let rects = comp_rects(&self.coded.tiles[t].layout);
             self.planes.fill(self.level, src, plan, &rects)?;
             self.planes
-                .transform(self.level, &mut self.forward, plan, &rects);
-            self.roi_masks(params, plan, t, &rects);
+                .transform(self.level, &mut self.forward, plan, &rects)?;
+            self.roi_masks(params, plan, &rects)?;
             for (h, mask) in held.iter_mut().zip(&self.roi_masks) {
                 *h |= mask.contains(&true);
             }
@@ -1498,7 +1585,12 @@ impl Working {
     /// The current tile's region of interest masks, `rects` its
     /// tile-components: one for each component the region applies to,
     /// empty for the rest.
-    fn roi_masks(&mut self, params: &EncodeParams, plan: &Plan, _t: usize, rects: &[Rect]) {
+    fn roi_masks(
+        &mut self,
+        params: &EncodeParams,
+        plan: &Plan,
+        rects: &[Rect],
+    ) -> Result<(), Error> {
         let n = plan.comps.len();
         self.roi_masks.resize_with(n, Vec::new);
         for (c, comp) in plan.comps.iter().enumerate() {
@@ -1508,14 +1600,17 @@ impl Working {
             };
             let sep = &plan.siz.components[c];
             let origin = (plan.siz.x0, plan.siz.y0);
-            self.roi_masks[c] = roi::mask(
+            let mask = &mut self.roi_masks[c];
+            roi.mark(
                 rects[c],
                 (u32::from(sep.dx), u32::from(sep.dy)),
-                comp.style.levels,
-                comp.style.reversible,
-                |x, y| roi.contains(x, y, origin),
-            );
+                origin,
+                mask,
+                &mut self.roi_counts,
+            )?;
+            roi::spread(mask, rects[c], comp.style.levels, comp.style.reversible);
         }
+        Ok(())
     }
 }
 
@@ -1558,6 +1653,7 @@ fn walk(
     tp: &TileParams,
 ) -> Result<Vec<Packet>, Error> {
     let mut packets = Vec::new();
+    packets.try_reserve_exact(usize::from(tp.layers) * layout.precincts.len())?;
     let mut order =
         crate::tier2::Order::new(rect, tp.layers, tp.progression, &tp.pocs, usize::MAX, walk);
     let _ = order.visit(layout, |_, p| {
@@ -1638,16 +1734,33 @@ const HELD: Allowance = Allowance {
     base: 1 << 20,
 };
 
-/// Steps of the layers' searches, each sizing a code-block's passes or a
-/// packet, about a tenth of a microsecond.
+/// Steps of the layers' allocation, each sizing a code-block's passes or a
+/// packet for one layer, about a tenth of a microsecond: every sizing a
+/// search for a layer's threshold makes, every trial of the fill after
+/// it, and the sizing that writes each layer.
 const SEARCHED: Allowance = Allowance {
     per_sample: 16,
     base: 1 << 24,
 };
 
-/// Refuses parameters that ask `units` of `what` for an image that allows
-/// fewer under `allowance`, its samples counted on each component's grid.
-fn bound(what: &str, units: u64, allowance: Allowance, plan: &Plan) -> Result<(), Error> {
+/// Bytes of every tile's layout, held at once: its code-blocks, precincts,
+/// precinct bands and tag trees as the decoder lays them out, and the
+/// encoder's own entry for each code-block.
+const LAID: Allowance = Allowance {
+    per_sample: 16,
+    base: 1 << 26,
+};
+
+/// A region of interest's rectangles clipped to a tile-component, a few
+/// nanoseconds each, for every tile-component the region applies to.
+const MARKED: Allowance = Allowance {
+    per_sample: 16,
+    base: 1 << 24,
+};
+
+/// The image's samples, counted on each component's grid, and the most
+/// units `allowance` gives it.
+fn allowed(allowance: Allowance, plan: &Plan) -> (u64, u64) {
     let siz = &plan.siz;
     let image = Rect {
         x0: siz.x0,
@@ -1663,6 +1776,13 @@ fn bound(what: &str, units: u64, allowance: Allowance, plan: &Plan) -> Result<()
     let most = samples
         .saturating_mul(allowance.per_sample)
         .saturating_add(allowance.base);
+    (samples, most)
+}
+
+/// Refuses parameters that ask `units` of `what` for an image that allows
+/// fewer under `allowance`, its samples counted on each component's grid.
+fn bound(what: &str, units: u64, allowance: Allowance, plan: &Plan) -> Result<(), Error> {
+    let (samples, most) = allowed(allowance, plan);
     if units > most {
         return Err(Error::InvalidParameter(format!(
             "{units} {what} for an image of {samples} samples: at most {most}"
@@ -1671,12 +1791,31 @@ fn bound(what: &str, units: u64, allowance: Allowance, plan: &Plan) -> Result<()
     Ok(())
 }
 
-/// Limits under which the encoder lays its own tiles out: none but the
-/// image's.
-fn layout_limits() -> Limits {
+/// Limits under which the encoder lays one of its own tiles out: `bytes`
+/// of layout, what the image's allowance has left for it, which bounds
+/// its code-blocks and precincts too.
+fn layout_limits(bytes: u64) -> Limits {
     Limits::default()
         .max_code_blocks(u64::MAX)
-        .max_layout_bytes(u64::MAX)
+        .max_layout_bytes(bytes)
+}
+
+/// The precincts of tile `rect` under `tp`, every resolution's of every
+/// tile-component: what laying the tile out makes, counted from its
+/// geometry alone.
+fn precinct_count(plan: &Plan, rect: Rect, tp: &TileParams) -> u64 {
+    let mut n = 0u64;
+    for (comp, cp) in plan.siz.components.iter().zip(tp.comps.iter()) {
+        let crect = component_rect(rect, comp.dx.into(), comp.dy.into());
+        let levels = cp.style.levels;
+        for r in 0..=levels {
+            let rr = rect_at_level(crect, u32::from(levels - r));
+            let (ppx, ppy) = cp.style.precinct(r.into());
+            let (pw, ph) = precinct_counts(rr, ppx, ppy);
+            n = n.saturating_add(u64::from(pw) * u64::from(ph));
+        }
+    }
+    n
 }
 
 /// Each tile-component's area, on its own grid, of a laid out tile.
@@ -1768,6 +1907,10 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
 /// size of no samples, of more than 32,768 per side, or of more pixels
 /// than 64 times the image's and 2048 by 2048 together, or a working
 /// buffer larger than the address space can hold.
+/// [`Error::OutOfMemory`] where the system refuses the memory of the
+/// resize: the image packed, a float for each of its samples, of the
+/// samples it makes and of the image resized along one axis, and the
+/// result.
 pub fn resize(
     image: &ImageRef<'_>,
     width: u32,
@@ -1778,7 +1921,8 @@ pub fn resize(
     check_resize((image.width, image.height), (width, height), image.channels)?;
     let (w, h) = (image.width as usize, image.height as usize);
     let n = usize::from(image.channels);
-    let mut packed = Vec::with_capacity(w * h * n);
+    let mut packed = Vec::new();
+    packed.try_reserve_exact(w * h * n)?;
     for y in 0..h {
         packed.extend_from_slice(&image.samples[y * image.stride..y * image.stride + w * n]);
     }
@@ -1790,7 +1934,7 @@ pub fn resize(
         (width, height),
         content,
         &mut out,
-    );
+    )?;
     Ok(out)
 }
 

@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 use super::params::{Content, EncodeParams, ImageRef};
 use crate::Error;
+use crate::limits::clear_for;
 use crate::output::filled;
 
 /// Packed rows of interleaved 8-bit samples, top to bottom.
@@ -27,8 +28,7 @@ impl Prepared {
     pub(crate) fn run(&mut self, image: &ImageRef<'_>, params: &EncodeParams) -> Result<(), Error> {
         let (w, h) = (image.width as usize, image.height as usize);
         let n = usize::from(image.channels);
-        self.samples.clear();
-        self.samples.reserve(w * h * n);
+        clear_for(&mut self.samples, w * h * n)?;
         for y in 0..h {
             let src = if params.flip_rows { h - 1 - y } else { y };
             let row = &image.samples[src * image.stride..src * image.stride + w * n];
@@ -40,7 +40,7 @@ impl Prepared {
         self.raw_channels = image.channels;
         if let Some(alpha) = alpha_channel(self.channels) {
             if params.drop_opaque_alpha && self.opaque(alpha) {
-                self.drop_channel(alpha);
+                self.drop_channel(alpha)?;
             } else if params.fill_transparent {
                 // Smooth where it is coded lossily; flat costs a lossless
                 // encode less.
@@ -50,7 +50,7 @@ impl Prepared {
         if let Some((tw, th)) = params.size {
             super::check_resize((self.width, self.height), (tw, th), self.channels)?;
             if (tw, th) != (self.width, self.height) {
-                self.resize(tw, th, params.content);
+                self.resize(tw, th, params.content)?;
             }
         }
         self.raw_width = self.width;
@@ -67,11 +67,10 @@ impl Prepared {
             .all(|&a| a == 255)
     }
 
-    fn drop_channel(&mut self, c: usize) {
+    fn drop_channel(&mut self, c: usize) -> Result<(), Error> {
         let n = usize::from(self.channels);
         let mut out = std::mem::take(&mut self.scratch);
-        out.clear();
-        out.reserve(self.samples.len() / n * (n - 1));
+        clear_for(&mut out, self.samples.len() / n * (n - 1))?;
         for px in self.samples.chunks_exact(n) {
             out.extend(
                 px.iter()
@@ -82,9 +81,10 @@ impl Prepared {
         }
         self.scratch = std::mem::replace(&mut self.samples, out);
         self.channels -= 1;
+        Ok(())
     }
 
-    fn resize(&mut self, tw: u32, th: u32, content: Content) {
+    fn resize(&mut self, tw: u32, th: u32, content: Content) -> Result<(), Error> {
         let mut out = std::mem::take(&mut self.scratch);
         resample(
             &self.samples,
@@ -93,16 +93,20 @@ impl Prepared {
             (tw, th),
             content,
             &mut out,
-        );
+        )?;
         self.scratch = std::mem::replace(&mut self.samples, out);
         self.width = tw;
         self.height = th;
+        Ok(())
     }
 }
 
 /// Resamples packed rows of `channels` interleaved channels from `from` to
 /// `to` pixels into `out`: colour averaged in linear light, normal vectors
-/// renormalised, anything else averaged as it is.
+/// renormalised, anything else averaged as it is. Its working memory is a
+/// float for each sample of the image, of what it makes and of the image
+/// resized along one axis: [`Error::OutOfMemory`] where the system refuses
+/// it.
 pub(crate) fn resample(
     samples: &[u8],
     from: (u32, u32),
@@ -110,7 +114,7 @@ pub(crate) fn resample(
     to: (u32, u32),
     content: Content,
     out_px: &mut Vec<u8>,
-) {
+) -> Result<(), Error> {
     {
         let n = usize::from(channels);
         let (w, h) = (from.0 as usize, from.1 as usize);
@@ -118,7 +122,8 @@ pub(crate) fn resample(
         let kinds: Vec<Kind> = (0..n).map(|c| kind(content, channels, c)).collect();
         let srgb = Srgb::get();
         // Samples to linear values.
-        let mut lin: Vec<f32> = Vec::with_capacity(w * h * n);
+        let mut lin: Vec<f32> = Vec::new();
+        lin.try_reserve_exact(w * h * n)?;
         for px in samples[..w * h * n].chunks_exact(n) {
             for (c, &v) in px.iter().enumerate() {
                 lin.push(match kinds[c] {
@@ -130,17 +135,17 @@ pub(crate) fn resample(
         }
         let across = filter(w, tw_);
         let down = filter(h, th_);
-        let mut out = vec![0f32; tw_ * th_ * n];
+        let mut out = filled(tw_ * th_ * n, 0f32)?;
         // Shrink before growing across the other axis, so the intermediate
         // never holds more pixels than the source or destination: columns
         // first where the image grows across and shrinks down, rows first
         // for every other size.
         if tw_ > w && th_ < h {
-            let mut mid = vec![0f32; w * th_ * n];
+            let mut mid = filled(w * th_ * n, 0f32)?;
             resample_columns(&lin, w, n, &down, &mut mid);
             resample_rows(&mid, w, th_, n, &across, &mut out);
         } else {
-            let mut mid = vec![0f32; tw_ * h * n];
+            let mut mid = filled(tw_ * h * n, 0f32)?;
             resample_rows(&lin, w, h, n, &across, &mut mid);
             resample_columns(&mid, tw_, n, &down, &mut out);
         }
@@ -156,8 +161,7 @@ pub(crate) fn resample(
                 }
             }
         }
-        out_px.clear();
-        out_px.reserve(out.len());
+        clear_for(out_px, out.len())?;
         for px in out.chunks_exact(n) {
             for (c, &v) in px.iter().enumerate() {
                 out_px.push(match kinds[c] {
@@ -168,6 +172,7 @@ pub(crate) fn resample(
             }
         }
     }
+    Ok(())
 }
 
 fn resample_rows(

@@ -3271,3 +3271,250 @@ fn planar_components_encode() {
     let s = unsafe { pnj2k_encode_components(enc.0, &image_of(&[]), &raw const p, &raw mut buf) };
     assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
 }
+
+/// The main header of a codestream of `components` components of
+/// `precision` bits, `width` by `height`, with no tile-part: enough to
+/// parse, and to ask a decode for its image.
+fn header(width: u32, height: u32, components: u16, precision: u8) -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    let siz_len = 38 + 3 * components;
+    b.extend_from_slice(&[0xFF, 0x51]);
+    b.extend_from_slice(&siz_len.to_be_bytes());
+    b.extend_from_slice(&[0, 0]);
+    for v in [width, height, 0, 0, width, height, 0, 0] {
+        b.extend_from_slice(&v.to_be_bytes());
+    }
+    b.extend_from_slice(&components.to_be_bytes());
+    for _ in 0..components {
+        b.extend_from_slice(&[precision - 1, 1, 1]);
+    }
+    b.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    let e = precision;
+    b.extend_from_slice(&[0xFF, 0x5C, 0, 7, 0x20]);
+    b.extend_from_slice(&[e << 3, (e + 1) << 3, (e + 1) << 3, (e + 2) << 3]);
+    b
+}
+
+/// A header of 77 bytes claims four 16-bit components 65,535 a side, a
+/// decode's pixels of 34 GB. The decoder refuses them by the limit on
+/// decoded bytes before it asks its allocator for anything.
+#[test]
+fn pixels_past_the_limit_are_refused_before_they_are_allocated() {
+    let data = header(65_535, 65_535, 4, 16);
+    assert_eq!(data.len(), 77);
+    let c = Counting::default();
+    let a = allocator(&c);
+    // SAFETY: valid allocator, data and image.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&raw const a));
+        let mut img = owned_image();
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &raw mut img);
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(s, PNJ2K_LIMIT_EXCEEDED, "{}", dec.error());
+            assert!(
+                dec.error().contains("decoded bytes is 34358689800"),
+                "{}",
+                dec.error()
+            );
+        } else {
+            assert_ne!(s, PNJ2K_OK);
+        }
+        assert!(img.pixels.is_null());
+    };
+    assert_eq!(c.allocs.load(Ordering::Relaxed), 0);
+
+    // A limit the caller sets below a small image's pixels refuses them
+    // the same way, on any machine.
+    let data = sample(1);
+    let mut limits = parse_params();
+    limits.max_decoded_bytes = 63;
+    let mut p = params();
+    p.parse = &raw const limits;
+    // SAFETY: valid allocator, data, params and image.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&raw const a));
+        let mut img = owned_image();
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &raw const p, &raw mut img);
+        assert_eq!(s, PNJ2K_LIMIT_EXCEEDED, "{}", dec.error());
+        assert!(img.pixels.is_null());
+        // The rows' stride counts: 8 rows 64 bytes apart are 456 bytes.
+        let mut wide = parse_params();
+        wide.max_decoded_bytes = 400;
+        p.parse = &raw const wide;
+        img.stride = 64;
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &raw const p, &raw mut img);
+        assert_eq!(s, PNJ2K_LIMIT_EXCEEDED, "{}", dec.error());
+        assert!(dec.error().contains("is 456"), "{}", dec.error());
+    };
+    assert_eq!(c.allocs.load(Ordering::Relaxed), 0);
+}
+
+/// Pixels the decoder allocates are zero wherever the decode writes
+/// nothing: an allocator's memory holds anything, and the bytes between
+/// rows a stride leaves are handed to the caller with the rows.
+#[test]
+fn allocated_pixels_are_zero_between_rows() {
+    /// Memory filled with 0xA5, as an allocator that reuses it may give.
+    unsafe extern "C" fn dirty_alloc(user: *mut c_void, size: usize, align: usize) -> *mut c_void {
+        // SAFETY: as `counting_alloc`'s contract.
+        let p = unsafe { counting_alloc(user, size, align) };
+        // SAFETY: `counting_alloc` gave `size` writable bytes.
+        unsafe { p.cast::<u8>().write_bytes(0xA5, size) };
+        p
+    }
+    let c = Counting::default();
+    let mut a = allocator(&c);
+    a.allocate = Some(dirty_alloc);
+    // SAFETY: valid allocator, data, params and images.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&raw const a));
+        // An 8-bit image at half size: 4 by 4, in rows 8 bytes apart.
+        let data = sample(1);
+        let mut p = params();
+        p.reduce = 1;
+        let mut img = owned_image();
+        img.stride = 8;
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &raw const p, &raw mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!((img.width, img.height, img.stride, img.size), (4, 4, 8, 28));
+        let bytes = std::slice::from_raw_parts(img.pixels, img.size);
+        for (y, row) in bytes.chunks(8).enumerate() {
+            assert_eq!(&row[..4], [128; 4], "row {y}");
+            assert!(row[4..].iter().all(|&v| v == 0), "row {y}: {row:?}");
+        }
+        pnj2k_image_free(&raw mut img);
+
+        // A 16-bit image the same way: samples 6 bytes apart.
+        let mut p = params();
+        p.format = pnj2k_pixel_format::PNJ2K_FORMAT_GRAY16 as u32;
+        let mut img = owned_image();
+        img.stride = 22;
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &raw const p, &raw mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!((img.stride, img.size), (22, 7 * 22 + 16));
+        let bytes = std::slice::from_raw_parts(img.pixels, img.size);
+        for (y, row) in bytes.chunks(22).enumerate() {
+            assert!(row[16..].iter().all(|&v| v == 0), "row {y}: {row:?}");
+        }
+        pnj2k_image_free(&raw mut img);
+    };
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
+}
+
+/// Planes copied into a caller's allocator's memory are held beside the
+/// planes they are copied from, the largest of them twice at once, and
+/// that counts toward the limit on decoded bytes: a limit the decode
+/// itself just fits refuses the copy before the allocator is asked for
+/// anything, and one with room for it takes it.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn plane_copies_count_toward_the_limit() {
+    let (w, h) = (384u32, 384u32);
+    let px: Vec<u8> = (0..w * h).map(|i| (i * 7 % 251) as u8).collect();
+    let mut p = encode_params();
+    p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    p.flags = PNJ2K_ENCODE_REVERSIBLE;
+    let data = encoded(&source(&px, w, h, 1), &p).unwrap();
+    let plane_bytes = (w * h) as usize * size_of::<i32>();
+    let decode = |alloc: *const pnj2k_allocator, limit: u64| {
+        let mut limits = parse_params();
+        limits.max_decoded_bytes = limit;
+        let mut p = params();
+        p.parse = &raw const limits;
+        let mut planes = null_mut();
+        // SAFETY: a valid allocator or NULL, data, params and planes.
+        unsafe {
+            let dec = Dec(pnj2k_decoder_new(alloc));
+            let s = pnj2k_decode_planes(
+                dec.0,
+                data.as_ptr(),
+                data.len(),
+                &raw const p,
+                &raw mut planes,
+            );
+            (s, planes, dec.error())
+        }
+    };
+    // The least limit the decode fits, with the system's allocator.
+    let (mut refused, mut fits) = (plane_bytes as u64, 1u64 << 30);
+    while fits - refused > 1 {
+        let mid = refused + (fits - refused) / 2;
+        let (s, planes, _) = decode(null(), mid);
+        // SAFETY: planes from a decode, or NULL.
+        unsafe { pnj2k_planes_free(planes) };
+        if s == PNJ2K_OK {
+            fits = mid;
+        } else {
+            assert_eq!(s, PNJ2K_LIMIT_EXCEEDED);
+            refused = mid;
+        }
+    }
+    assert!(
+        fits < 2 * plane_bytes as u64,
+        "the decode's working memory, {} bytes, hides the copy's",
+        fits - plane_bytes as u64
+    );
+    let c = Counting::default();
+    let a = allocator(&c);
+    let (s, planes, error) = decode(&raw const a, fits);
+    assert_eq!(s, PNJ2K_LIMIT_EXCEEDED, "{error}");
+    assert!(planes.is_null());
+    assert!(
+        error.contains(&format!("decoded bytes is {}", 2 * plane_bytes)),
+        "{error}"
+    );
+    assert_eq!(c.allocs.load(Ordering::Relaxed), 0);
+
+    let (s, planes, error) = decode(&raw const a, 2 * plane_bytes as u64);
+    assert_eq!(s, PNJ2K_OK, "{error}");
+    assert_eq!(c.allocs.load(Ordering::Relaxed), 1);
+    assert_eq!(c.live.load(Ordering::Relaxed), plane_bytes);
+    let mut pl = plane();
+    // SAFETY: planes from a decode, freed once.
+    unsafe {
+        assert_eq!(pnj2k_planes_get(planes, 0, &raw mut pl), PNJ2K_OK);
+        let samples = std::slice::from_raw_parts(pl.samples.cast::<i32>(), px.len());
+        assert!(samples.iter().zip(&px).all(|(&s, &v)| s == i32::from(v)));
+        pnj2k_planes_free(planes);
+    };
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
+}
+
+/// A buffer that claims a release function and bytes but no capacity is
+/// no allocation of an encode's, which gives at least a byte: freeing it
+/// clears it and releases nothing.
+#[test]
+fn a_buffer_of_no_capacity_releases_nothing() {
+    unsafe extern "C" fn counted(user: *mut c_void, _: *mut c_void, _: usize, _: usize) {
+        // SAFETY: the test passes a counter.
+        unsafe { &*user.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+    }
+    let calls = AtomicUsize::new(0);
+    let mut byte = 0u8;
+    let mut buf = pnj2k_buffer {
+        data: &raw mut byte,
+        len: 0,
+        capacity: 0,
+        release: Some(counted),
+        release_user: ptr::from_ref(&calls).cast_mut().cast(),
+        ..buffer()
+    };
+    // SAFETY: a buffer whose struct_size is set; nothing is released.
+    unsafe { pnj2k_buffer_free(&raw mut buf) };
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(buf.data.is_null() && buf.release.is_none() && buf.release_user.is_null());
+
+    // With a capacity, it is released once.
+    let mut buf = pnj2k_buffer {
+        data: &raw mut byte,
+        len: 1,
+        capacity: 1,
+        release: Some(counted),
+        release_user: ptr::from_ref(&calls).cast_mut().cast(),
+        ..buffer()
+    };
+    // SAFETY: as above; the release function frees nothing.
+    unsafe { pnj2k_buffer_free(&raw mut buf) };
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(buf.data.is_null() && buf.capacity == 0);
+}

@@ -486,7 +486,9 @@ impl Roi {
     }
 
     /// Adds the rectangle `width` by `height` from `(x0, y0)` on the
-    /// reference grid.
+    /// reference grid. Rectangles may overlap; an encode takes as many as
+    /// the image allows, counted over the tile-components the region
+    /// applies to (16 for each of the image's samples and 2^24 more).
     #[must_use]
     pub fn rect(mut self, x0: u32, y0: u32, width: u32, height: u32) -> Self {
         self.rects.push((x0, y0, width, height));

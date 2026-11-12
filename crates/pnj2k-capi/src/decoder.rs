@@ -716,8 +716,25 @@ pub(crate) unsafe fn decode_image(
     // decode succeeds: where it fails, and where it panics.
     let mut unowned = None;
     let (pixels, capacity) = if owned {
+        // The pixels are the decode's output, which the codestream's limit
+        // on decoded bytes counts: rows it does not allow, at this stride,
+        // are refused before the allocator is asked for them. The decode
+        // then counts its working memory beside them.
+        let limit = cs.limits().max_decoded_bytes;
+        if l.needed as u64 > limit {
+            return Err(Fail::Codec(pnj2k::Error::LimitExceeded {
+                what: "decoded bytes",
+                value: l.needed as u64,
+                limit,
+            }));
+        }
         let capacity = l.needed.max(1);
         let made = unowned.insert(Unowned::new(d.alloc, capacity)?);
+        // Zeroed before any of it is read as samples: an allocator gives
+        // memory that holds anything, a decode writes a row's samples and
+        // leaves what lies between rows, and the caller is handed it all.
+        // SAFETY: the allocator gave `capacity` writable bytes.
+        unsafe { ptr::write_bytes(made.ptr(), 0, capacity) };
         (made.ptr(), capacity)
     } else {
         if image.size < l.needed {
@@ -735,9 +752,9 @@ pub(crate) unsafe fn decode_image(
         (image.pixels, 0)
     };
     let decoded = if l.format.bits() == 8 {
-        // SAFETY: `pixels` holds at least `needed` writable bytes, from the
-        // allocator or as the caller promises, that overlap nothing else
-        // this call reads.
+        // SAFETY: `pixels` holds at least `needed` writable bytes, zeroed
+        // from the allocator or as the caller promises, that overlap
+        // nothing else this call reads.
         let buf = unsafe { slice::from_raw_parts_mut(pixels, l.needed) };
         d.decoder.decode_into(
             cs,
@@ -806,7 +823,10 @@ pub(crate) fn refuse_allocated(image: &pnj2k_image) -> Result<(), Fail> {
 /// To decode into a buffer of its own, the caller sets `out->pixels`,
 /// `out->size` and, unless rows are packed, `out->stride`. With
 /// `out->pixels` NULL, the decoder allocates the pixels from its allocator,
-/// and `pnj2k_image_free` frees them. An image holding pixels the decoder
+/// and `pnj2k_image_free` frees them. Pixels it allocates count toward
+/// `max_decoded_bytes` in rows `out->stride` apart, and more of them are
+/// `PNJ2K_LIMIT_EXCEEDED` before the allocator is asked; the bytes a stride
+/// leaves between rows are zero. An image holding pixels the decoder
 /// allocated (`pixels` and `release` set) is refused with
 /// `PNJ2K_INVALID_ARGUMENT` until they are freed.
 ///
@@ -942,39 +962,70 @@ fn samples_of(s: &Samples) -> (pnj2k_sample_type, *const u8, usize) {
 
 /// Hands a decode's planes out: in place with the system allocator,
 /// copied into the caller's allocator's memory otherwise.
-fn planes_out(planes: Planes, alloc: Allocator) -> Result<pnj2k_planes, Fail> {
+///
+/// A copy is made while the plane it copies is still held, and each plane
+/// is let go once copied, so the most held at once is every plane and the
+/// largest again. That counts toward `max_decoded_bytes`, as the planes
+/// did while they were decoded: where it is more, nothing is asked of the
+/// allocator.
+fn planes_out(
+    planes: Planes,
+    alloc: Allocator,
+    max_decoded_bytes: u64,
+) -> Result<pnj2k_planes, Fail> {
+    let count = planes.planes().len();
     let mut out = pnj2k_planes {
-        planes: Vec::with_capacity(planes.planes().len()),
-        sizes: Vec::with_capacity(planes.planes().len()),
+        planes: Vec::with_capacity(count),
+        sizes: Vec::with_capacity(count),
         alloc,
         _kept: None,
     };
-    for p in planes.planes() {
-        let (kind, src, size) = samples_of(p.samples());
-        let samples = if size == 0 {
-            ptr::null()
-        } else if alloc.custom {
-            let dst = alloc.alloc(size)?;
-            // SAFETY: `src` holds the plane's `size` bytes; the allocator
-            // gave `dst` that many; they do not overlap.
-            unsafe { ptr::copy_nonoverlapping(src, dst, size) };
-            out.planes.push(plane_out(p, kind, dst));
-            out.sizes.push(size);
-            continue;
-        } else {
-            src
-        };
-        out.planes.push(plane_out(p, kind, samples));
-        out.sizes.push(0);
-    }
     if !alloc.custom {
+        for p in planes.planes() {
+            let (kind, src, size) = samples_of(p.samples());
+            let samples = if size == 0 { ptr::null() } else { src };
+            out.planes.push(plane_out(p, kind, samples));
+            out.sizes.push(0);
+        }
         #[expect(
             clippy::used_underscore_binding,
             reason = "held, never read: it keeps alive the samples the planes point into"
         )]
         {
             out._kept = Some(planes);
+        };
+        return Ok(out);
+    }
+    let sizes = || {
+        planes
+            .planes()
+            .iter()
+            .map(|p| samples_of(p.samples()).2 as u64)
+    };
+    let held = sizes()
+        .fold(0u64, u64::saturating_add)
+        .saturating_add(sizes().max().unwrap_or(0));
+    if held > max_decoded_bytes {
+        return Err(Fail::Codec(pnj2k::Error::LimitExceeded {
+            what: "decoded bytes",
+            value: held,
+            limit: max_decoded_bytes,
+        }));
+    }
+    for p in planes.into_planes() {
+        let (kind, src, size) = samples_of(p.samples());
+        if size == 0 {
+            out.planes.push(plane_out(&p, kind, ptr::null()));
+            out.sizes.push(0);
+            continue;
         }
+        let dst = alloc.alloc(size)?;
+        // SAFETY: `src` holds the plane's `size` bytes; the allocator
+        // gave `dst` that many; they do not overlap.
+        unsafe { ptr::copy_nonoverlapping(src, dst, size) };
+        out.planes.push(plane_out(&p, kind, dst));
+        out.sizes.push(size);
+        // The plane copied goes here, before the next is copied.
     }
     Ok(out)
 }
@@ -1023,7 +1074,7 @@ pub(crate) unsafe fn decode_planes(
     }
     let planes = d.decoder.decode_planes(cs, data, &req)?;
     d.record(planes.warnings(), Some(planes.reach().clone()));
-    let handed = planes_out(planes, d.alloc)?;
+    let handed = planes_out(planes, d.alloc, cs.limits().max_decoded_bytes)?;
     // SAFETY: as this function's contract.
     unsafe { out.write(Box::into_raw(Box::new(handed))) };
     Ok(())

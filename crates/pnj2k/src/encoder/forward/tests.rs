@@ -103,10 +103,14 @@ fn the_53_analyses_a_line_worked_from_its_formulae() {
                 (1, [3, -7, 4, 7, 1], [-3, 7, 10, 4, -6]),
             ] {
                 let mut row: [$t; 5] = x;
-                Forward::default().run(Level::new(), &mut row, rect(i0, 0, 5, 1), 1);
+                Forward::default()
+                    .run(Level::new(), &mut row, rect(i0, 0, 5, 1), 1)
+                    .unwrap();
                 assert_eq!(row, y, "row at {i0}");
                 let mut column: [$t; 5] = x;
-                Forward::default().run(Level::new(), &mut column, rect(0, i0, 1, 5), 1);
+                Forward::default()
+                    .run(Level::new(), &mut column, rect(0, i0, 1, 5), 1)
+                    .unwrap();
                 assert_eq!(column, y, "column at {i0}");
             }
         };
@@ -124,7 +128,9 @@ fn a_lone_sample_is_kept_at_an_even_place_and_doubled_at_an_odd_one() {
         ($t:ty, $x:expr, $twice:expr, $four:expr) => {
             for (x0, y0, want) in [(0, 0, $x), (1, 0, $twice), (0, 1, $twice), (1, 1, $four)] {
                 let mut plane: [$t; 1] = [$x];
-                Forward::default().run(Level::new(), &mut plane, rect(x0, y0, 1, 1), 1);
+                Forward::default()
+                    .run(Level::new(), &mut plane, rect(x0, y0, 1, 1), 1)
+                    .unwrap();
                 assert_eq!(plane, [want], "at ({x0}, {y0})");
             }
         };
@@ -169,10 +175,14 @@ fn the_97_analyses_by_its_filters_impulse_responses() {
                 .chain((0..N / 2).map(|j| 2 * j + 1));
             let mut double = [0.0f64; N];
             double[place - i0] = 1.0;
-            Forward::default().run(Level::new(), &mut double, r, 1);
+            Forward::default()
+                .run(Level::new(), &mut double, r, 1)
+                .unwrap();
             let mut single = [0.0f32; N];
             single[place - i0] = 1.0;
-            Forward::default().run(Level::new(), &mut single, r, 1);
+            Forward::default()
+                .run(Level::new(), &mut single, r, 1)
+                .unwrap();
             for (j, k) in places.enumerate() {
                 let taps = if k % 2 == 0 {
                     &ANALYSIS_LOW[..]
@@ -200,7 +210,9 @@ fn the_53_decomposes_annex_js_worked_example() {
                 .flatten()
                 .map(|&v| <$t>::try_from(v).unwrap())
                 .collect();
-            Forward::default().run(Level::new(), &mut plane, rect(0, 0, 13, 17), 2);
+            Forward::default()
+                .run(Level::new(), &mut plane, rect(0, 0, 13, 17), 2)
+                .unwrap();
             let got: Vec<i32> = plane.iter().map(|&v| i32::try_from(v).unwrap()).collect();
             assert_eq!(got, want);
         };
@@ -225,7 +237,9 @@ fn the_97_decomposes_annex_js_worked_example() {
                 .flatten()
                 .map(|&v| <$t>::from(i16::try_from(v).unwrap()))
                 .collect();
-            Forward::default().run(Level::new(), &mut plane, r, 2);
+            Forward::default()
+                .run(Level::new(), &mut plane, r, 2)
+                .unwrap();
             let got: Vec<i32> = plane
                 .iter()
                 .zip(&f)
@@ -244,7 +258,7 @@ proptest! {
     #[test]
     fn the_53_matches_the_reference_exactly((rect, px) in plane(), levels in 0u8..=6) {
         let mut got: Vec<i16> = px.iter().map(|&v| v - 128).collect();
-        Forward::default().run(Level::new(), &mut got, rect, levels);
+        Forward::default().run(Level::new(), &mut got, rect, levels).unwrap();
         let mut want: Vec<i32> = px.iter().map(|&v| i32::from(v) - 128).collect();
         reference(&mut want, rect, levels, analyse_53);
         let got: Vec<i32> = got.iter().map(|&v| i32::from(v)).collect();
@@ -256,7 +270,7 @@ proptest! {
         // Samples of up to 23 bits.
         let mut got: Vec<i32> = px.iter().map(|&v| (i32::from(v) - 128) << shift).collect();
         let mut want = got.clone();
-        Forward::default().run(Level::new(), &mut got, rect, levels);
+        Forward::default().run(Level::new(), &mut got, rect, levels).unwrap();
         reference(&mut want, rect, levels, analyse_53);
         prop_assert_eq!(got, want);
     }
@@ -264,7 +278,7 @@ proptest! {
     #[test]
     fn the_97_matches_the_reference((rect, px) in plane(), levels in 0u8..=6) {
         let mut got: Vec<f32> = px.iter().map(|&v| f32::from(v) - 128.0).collect();
-        Forward::default().run(Level::new(), &mut got, rect, levels);
+        Forward::default().run(Level::new(), &mut got, rect, levels).unwrap();
         let mut want: Vec<f64> = px.iter().map(|&v| f64::from(v) - 128.0).collect();
         reference(&mut want, rect, levels, analyse_97);
         let f = scales(rect, levels);

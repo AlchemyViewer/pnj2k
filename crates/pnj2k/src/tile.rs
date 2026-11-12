@@ -401,7 +401,8 @@ impl Tile {
     /// allow, before any is made. Resolutions and subbands are made first,
     /// within the byte limit but unbounded by the counts. Tile-components
     /// that sample none of the tile share their resolutions and subbands
-    /// with any others alike.
+    /// with any others alike. Memory for it that the system refuses is
+    /// [`Error::OutOfMemory`].
     pub(crate) fn layout(
         &mut self,
         cs: &Codestream,
@@ -484,9 +485,9 @@ impl Tile {
                 .saturating_add(growth(&tile.bands, bands))
         })?;
         let mut bytes = headers.saturating_add(empty_bytes(self.empty.capacity() as u64));
-        self.comps.reserve_exact(p.comps.len());
-        self.resolutions.reserve_exact(resolutions as usize);
-        self.bands.reserve_exact(bands as usize);
+        self.comps.try_reserve_exact(p.comps.len())?;
+        self.resolutions.try_reserve_exact(resolutions as usize)?;
+        self.bands.try_reserve_exact(bands as usize)?;
         let mut blocks = 0u64;
         let mut precincts = 0u64;
         let mut precinct_bands = 0u64;
@@ -598,11 +599,17 @@ impl Tile {
                 .saturating_add(growth(&tile.precinct_bands, precinct_bands))
                 .saturating_add(tile.tags.growth(2 * precinct_bands, levels, nodes))
         })?;
-        self.blocks.reserve_exact(blocks as usize);
-        self.precincts.reserve_exact(precincts as usize);
-        self.precinct_bands.reserve_exact(precinct_bands as usize);
-        self.tags
-            .reserve(2 * precinct_bands as usize, levels as usize, nodes as usize);
+        // A count past the address space is memory no system has.
+        let room = |n: u64| usize::try_from(n).map_err(|_| Error::OutOfMemory);
+        self.blocks.try_reserve_exact(room(blocks)?)?;
+        self.precincts.try_reserve_exact(room(precincts)?)?;
+        self.precinct_bands
+            .try_reserve_exact(room(precinct_bands)?)?;
+        self.tags.reserve(
+            room(precinct_bands.saturating_mul(2))?,
+            room(levels)?,
+            room(nodes)?,
+        )?;
         for band in &mut self.bands {
             band.blocks = self.blocks.len() as u32;
             for j in 0..band.bh {

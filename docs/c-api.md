@@ -231,7 +231,11 @@ On failure, the struct is unchanged, but pixel data may be partly written.
 With `pixels` NULL the decoder allocates the pixels instead, from its
 allocator, and sets `pixels`, `size` (the bytes the image takes),
 `capacity` (the allocation's size, the library's alone) and `release`,
-which `pnj2k_image_free` calls to free `capacity` bytes. The image does not
+which `pnj2k_image_free` calls to free `capacity` bytes. The pixels count
+toward `max_decoded_bytes` as rows the input `stride` apart: where they
+are more, the decode gives `PNJ2K_LIMIT_EXCEEDED` before it asks the
+allocator for them. Bytes between rows, which a stride longer than a row
+leaves, are zero. The image does not
 need its decoder to be freed. An image holding pixels the decoder allocated
 is freed before anything fills it again: until then a decode or a resize
 into it gives `PNJ2K_INVALID_ARGUMENT`, rather than lose the allocation.
@@ -411,6 +415,13 @@ provides the memory a decoder or encoder hands to the program: the pixels of
 images a decoder allocates, the samples of planes, which it copies there,
 and an encoder's codestream bytes. Their working memory comes from the
 system allocator.
+
+A plane is copied while the decode still holds it, and let go once it is
+copied, so the planes and the largest of them again are held at once.
+That counts toward `max_decoded_bytes`: where it is more, the decode
+gives `PNJ2K_LIMIT_EXCEEDED` before it asks the allocator for a plane. A
+decode into planes from the system allocator hands out the planes it
+decoded, with no copy.
 
 ```c
 static void *my_alloc(void *user, size_t size, size_t align) { ... }
@@ -662,14 +673,14 @@ resize:
 | `PNJ2K_TRUNCATED` | the data ends before the main header does |
 | `PNJ2K_INVALID_DATA` | a header holds a value the standard does not allow |
 | `PNJ2K_UNSUPPORTED` | outside Part 1, or outside what pnj2k decodes |
-| `PNJ2K_LIMIT_EXCEEDED` | the image is larger than the limits allow |
+| `PNJ2K_LIMIT_EXCEEDED` | the image is larger than the limits allow, or the pixels or planes the decoder would allocate for the caller are |
 | `PNJ2K_INVALID_REQUEST` | components, levels or a format the codestream cannot give; an image the encoder or a resize cannot take: no samples, a side over 32768, other than 1 to 16 channels, a source buffer or stride too short, a comment with a character Latin-9 does not have or of over 65531 characters, a size to resize to out of range; encode parameters outside Part 1's limits or that do not fit the image, the message naming which |
 | `PNJ2K_DATA_MISMATCH` | not the data the codestream was parsed from, or a longer prefix of it |
 | `PNJ2K_STRICT` | strict mode met something lenient mode works around |
 | `PNJ2K_CANCELLED` | the token was raised |
 | `PNJ2K_INVALID_ARGUMENT` | a NULL pointer, a wrong `struct_size`, a `reserved` field set, an unknown value or flag, a stride whose rows run past any buffer, a struct still holding memory the library allocated, a comment that is not UTF-8 |
 | `PNJ2K_BUFFER_TOO_SMALL` | an output buffer or its stride is too small |
-| `PNJ2K_OUT_OF_MEMORY` | an allocator returned NULL: the program's, or the system's for memory handed to the program or for a decode's samples and working planes |
+| `PNJ2K_OUT_OF_MEMORY` | an allocator returned NULL: the program's, or the system's for memory handed to the program, for a decode's samples, working planes and tile layouts, or for an encode's or a resize's working memory |
 | `PNJ2K_INTERNAL` | a bug in pnj2k, caught; the decoder or encoder is reset |
 
 [cargo-c]: https://github.com/lu-zero/cargo-c

@@ -15,6 +15,7 @@
 //! position is even and doubled if it is odd (F.4.6, 1D_SD).
 
 use super::{kernels, vector};
+use crate::Error;
 use crate::codestream::Rect;
 use crate::tile::rect_at_level;
 use fearless_simd::Level;
@@ -196,15 +197,20 @@ impl Forward {
     /// Transforms the row-major samples of tile-component `rect` in place
     /// through `levels` decomposition levels. Floating-point types use the
     /// 9/7 wavelet; integer types use the 5/3 wavelet.
+    ///
+    /// The working memory, as many samples again as the largest level
+    /// transformed holds, is reserved before any sample is changed:
+    /// [`Error::OutOfMemory`] where the system refuses it.
     pub(crate) fn run<T: Lifting>(
         &mut self,
         level: Level,
         plane: &mut [T],
         rect: Rect,
         levels: u8,
-    ) {
+    ) -> Result<(), Error> {
         let width = rect.width() as usize;
         let s = T::scratch(self);
+        s.reserve(rect, levels)?;
         for j in 0..levels {
             let r = rect_at_level(rect, u32::from(j));
             let (rw, rh) = (r.width() as usize, r.height() as usize);
@@ -217,6 +223,40 @@ impl Forward {
                 row(s, level, &mut plane[y * width..y * width + rw], odd);
             }
         }
+        Ok(())
+    }
+}
+
+impl<T: Lifting> Scratch<T> {
+    /// Makes room for what `levels` levels of tile-component `rect` take:
+    /// the halves of the longest row, with their reflected samples, and
+    /// the halves' rows of the largest column pass, so that no level's
+    /// resize allocates.
+    fn reserve(&mut self, rect: Rect, levels: u8) -> Result<(), Error> {
+        let (mut lo, mut hi, mut rows_lo, mut rows_hi) = (0, 0, 0, 0);
+        for j in 0..levels {
+            let r = rect_at_level(rect, u32::from(j));
+            let (rw, rh) = (r.width() as usize, r.height() as usize);
+            if rw == 0 || rh == 0 {
+                break;
+            }
+            if rw >= 2 {
+                let (nl, nh) = halves(rw, r.x0 % 2 == 1);
+                lo = lo.max(nl + 2);
+                hi = hi.max(nh + 2);
+            }
+            if rh >= 2 {
+                let (nl, nh) = halves(rh, r.y0 % 2 == 1);
+                rows_lo = rows_lo.max(nl * rw);
+                rows_hi = rows_hi.max(nh * rw);
+            }
+        }
+        let room = |v: &mut Vec<T>, n: usize| v.try_reserve(n.saturating_sub(v.len()));
+        room(&mut self.lo, lo)?;
+        room(&mut self.hi, hi)?;
+        room(&mut self.rows_lo, rows_lo)?;
+        room(&mut self.rows_hi, rows_hi)?;
+        Ok(())
     }
 }
 

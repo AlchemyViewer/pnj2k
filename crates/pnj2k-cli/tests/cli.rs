@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// Runs `pnj2k` with `args`.
 fn pnj2k<I, S>(args: I) -> Output
@@ -649,6 +649,49 @@ fn more_than_four_components_decode_one_image_each() {
     assert_eq!(channels, 2);
     let want: Vec<u8> = pixels.chunks(5).flat_map(|p| [p[3], p[4]]).collect();
     assert_eq!(samples, want);
+}
+
+/// A decode into one image per component whose standard output's reader
+/// has gone writes every image all the same, and succeeds: only its
+/// reports have no one to read them.
+#[test]
+fn a_closed_standard_output_loses_no_component_image() {
+    let dir = scratch("closed");
+    let (input, j2c) = (dir.join("in.pam"), dir.join("a.j2c"));
+    let pixels = gradient(20, 12, 6);
+    write_pam(&input, 20, 12, 6, &pixels);
+    let out = pnj2k([
+        "encode",
+        path_str(&input),
+        "-o",
+        path_str(&j2c),
+        "--lossless",
+        "--content",
+        "data",
+    ]);
+    assert_exit(&out, 0);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pnj2k"))
+        .args([
+            "decode",
+            path_str(&j2c),
+            "-o",
+            path_str(&dir.join("out.png")),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("pnj2k runs");
+    // The pipe's reader goes before the decode has anything to report.
+    drop(child.stdout.take());
+    let out = child.wait_with_output().expect("pnj2k ends");
+    assert_exit(&out, 0);
+    for c in 0..6 {
+        let (w, h, channels, depth, samples) = read_png(&dir.join(format!("out-{c}.png")));
+        assert_eq!((w, h, channels, depth), (20, 12, 1, 8));
+        let want: Vec<u8> = pixels.iter().skip(c).step_by(6).copied().collect();
+        assert_eq!(samples, want, "component {c}");
+    }
 }
 
 #[test]

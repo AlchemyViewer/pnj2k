@@ -64,7 +64,8 @@ pub enum Error {
     #[error("invalid parameter: {0}")]
     InvalidParameter(String),
     /// The system refused memory: for a decode's samples or working
-    /// planes, which may be more than the address space can hold.
+    /// planes, which may be more than the address space can hold, for a
+    /// tile's layout, or for an encode's or a resize's working memory.
     #[error("the system refused memory")]
     OutOfMemory,
     /// The data passed to a decode, a reach or an extend does not begin with

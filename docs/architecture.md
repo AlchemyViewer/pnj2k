@@ -372,6 +372,20 @@ to an eighth of the raw image (and one more with no limit when lossless).
 | Markers | `write.rs` | the main and tile-part headers, every optional marker segment, tile-parts split where the plan says |
 | JP2 | `jp2.rs` | the signature, file type and header boxes around the codestream, from the JP2 reader's types |
 
+Before it reads a sample, an encode lays every tile out and holds what
+its parameters ask to what the image allows (`admit` in `mod.rs`): the
+resolutions, subbands and packets held, counted from the geometry before
+any tile is laid out; the bytes of the tile layouts, each tile laid out
+within what the tiles before it left; the fewest sizings its layers can
+take; and a region of interest's rectangles. A lossless normal map's
+estimates follow it, on the tiles it laid out. The allocator then counts
+every sizing of a layer against the same allowance as it runs. A region's
+rectangles are marked through a table of how many cover each sample,
+summed in one pass, so a mask costs the samples and the rectangles and
+not their product. The planes, the transform's and a resize's buffers,
+the masks and the layouts are reserved before they are filled, and fail
+with `Error::OutOfMemory` where the system refuses them.
+
 Preparation resizes colour in linear light using sRGB lookup tables that
 match the formula exactly. It renormalises normal vectors and averages
 packed data without colour conversion. Transparent fill propagates colour

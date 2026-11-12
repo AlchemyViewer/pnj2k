@@ -4,6 +4,8 @@
 //! A tile's trees share one arena of nodes, so that laying a tile out again
 //! reuses it.
 
+use std::collections::TryReserveError;
+
 use super::bits::{Bad, Bits};
 
 /// A tag tree node: its value (`u32::MAX` while unknown) and the lower
@@ -76,11 +78,16 @@ impl TagTrees {
     }
 
     /// Makes room for `trees` more trees of `levels` levels and `nodes`
-    /// nodes in all.
-    pub(crate) fn reserve(&mut self, trees: usize, levels: usize, nodes: usize) {
-        self.trees.reserve_exact(trees);
-        self.levels.reserve_exact(levels);
-        self.nodes.reserve_exact(nodes);
+    /// nodes in all, or fails where the system refuses it.
+    pub(crate) fn reserve(
+        &mut self,
+        trees: usize,
+        levels: usize,
+        nodes: usize,
+    ) -> Result<(), TryReserveError> {
+        self.trees.try_reserve_exact(trees)?;
+        self.levels.try_reserve_exact(levels)?;
+        self.nodes.try_reserve_exact(nodes)
     }
 
     /// Adds a tree over `width` by `height` leaves, giving its index; a

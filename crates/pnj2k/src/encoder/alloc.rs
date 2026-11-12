@@ -19,6 +19,13 @@
 //! packet's header depends only on the packets of its precinct's earlier
 //! layers. They are written in the order the progression gives once every
 //! layer is decided.
+//!
+//! Every sizing of a layer takes a step for each code-block and each
+//! packet of the tiles allocated, and the allocator counts them: a search
+//! sizes its layer a few times to some tens, the fill up to 64 times
+//! more, and an allocation is made again where the packets' lengths and
+//! packed headers outgrow what was allowed for them. Steps past what the
+//! encoder allows for the image end the encode.
 
 use super::packets::{BitWriter, TagTree, UNKNOWN, bit_len};
 use super::params::{EncodeParams, Markers};
@@ -109,6 +116,13 @@ pub(crate) struct Allocator {
     span: Range<usize>,
     block_base: usize,
     tree_base: usize,
+    /// The steps an encode's allocation may take, which the encoder sets
+    /// from the image before each encode, and those taken so far.
+    pub(crate) budget: u64,
+    work: u64,
+    /// The steps one sizing of a layer takes: the code-blocks and the
+    /// packets of the tiles being allocated.
+    sized: u64,
 }
 
 /// The fraction of a layer's bytes above its headers that a search may
@@ -148,6 +162,7 @@ impl Allocator {
 
     /// Readies the allocator for an encode with `params`' markers.
     pub(crate) fn start(&mut self, params: &EncodeParams) {
+        self.work = 0;
         self.markers = params.markers;
         self.plm.clear();
         self.ppm.clear();
@@ -402,7 +417,7 @@ impl Allocator {
         span: Range<usize>,
     ) -> Result<Done, Error> {
         self.span = span;
-        self.reset(coded);
+        self.reset(coded)?;
         self.packets.clear();
         let mut done = Done::default();
         let mut end = fixed;
@@ -415,15 +430,19 @@ impl Allocator {
             let t = match *target {
                 Target::All => 0,
                 Target::Slope(t) => t.min(prev),
-                Target::Psnr(db) => self.psnr_threshold(coded, db, prev),
+                Target::Psnr(db) => {
+                    let (t, passes) = self.psnr_threshold(coded, db, prev);
+                    self.spend(passes.saturating_mul(self.forced.len() as u64))?;
+                    t
+                }
                 Target::Bytes(target) => {
                     let room = target.min(i64::MAX as u64) as i64 - (end + eoc) as i64;
-                    let t = self.search(coded, l as u16, prev, room);
-                    self.fill(coded, l as u16, t, room);
+                    let t = self.search(coded, l as u16, prev, room)?;
+                    self.fill(coded, l as u16, t, room)?;
                     t
                 }
             };
-            let bytes = self.layer(coded, l as u16, t, true);
+            let bytes = self.layer(coded, l as u16, t, true)?;
             if matches!(target, Target::All) {
                 self.check_every_pass(coded, l)?;
             }
@@ -456,13 +475,16 @@ impl Allocator {
     /// estimated error reaches a peak signal to noise ratio of `db`: each
     /// block's error before any pass, less what the passes it takes at the
     /// threshold remove, over every sample of the tiles allocated. Where
-    /// even every pass falls short, 0.
-    fn psnr_threshold(&self, coded: &Coded, db: f64, prev: u16) -> u16 {
+    /// even every pass falls short, 0. With it, the passes over the blocks
+    /// the search took.
+    fn psnr_threshold(&self, coded: &Coded, db: f64, prev: u16) -> (u16, u64) {
         let samples: u64 = coded.samples[self.span.clone()].iter().sum();
         let goal = 10f64.powf(-db / 10.0) * samples as f64;
         let blocks = &coded.blocks[self.block_base..self.block_base + self.forced.len()];
         let initial: f64 = blocks.iter().map(|b| f64::from(b.initial)).sum();
-        let error = |t: u16| {
+        let mut passes = 1u64;
+        let mut error = |t: u16| {
+            passes += 1;
             let removed: f64 = blocks
                 .iter()
                 .zip(&self.forced)
@@ -477,12 +499,12 @@ impl Allocator {
             initial - removed
         };
         if error(prev) <= goal {
-            return prev;
+            return (prev, passes);
         }
         // lo meets the goal, hi does not.
         let (mut lo, mut hi) = (0u16, prev);
         if error(lo) > goal {
-            return 0;
+            return (0, passes);
         }
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
@@ -492,22 +514,37 @@ impl Allocator {
                 hi = mid;
             }
         }
-        lo
+        (lo, passes)
+    }
+
+    /// Counts `steps` of the allocation, refusing the encode once it has
+    /// taken more than the image allows.
+    fn spend(&mut self, steps: u64) -> Result<(), Error> {
+        self.work = self.work.saturating_add(steps);
+        if self.work > self.budget {
+            return Err(Error::InvalidParameter(format!(
+                "the layers took more than {} sizings of a code-block or a packet to allocate, \
+                 the most the image allows: fewer layers with a size or a PSNR to meet, or \
+                 larger code-blocks and precincts",
+                self.budget
+            )));
+        }
+        Ok(())
     }
 
     /// The threshold for layer `l` whose packets take the most bytes no
     /// more than `room`, to within [`TOLERANCE`], no higher than `prev`.
-    fn search(&mut self, coded: &Coded, l: u16, prev: u16, room: i64) -> u16 {
-        let size = |s: &mut Self, t: u16| s.layer(coded, l, t, false) as i64;
+    fn search(&mut self, coded: &Coded, l: u16, prev: u16, room: i64) -> Result<u16, Error> {
+        let size = |s: &mut Self, t: u16| s.layer(coded, l, t, false).map(|n| n as i64);
         // With no new passes the layer is its empty packets: where even they
         // do not fit, it takes nothing.
-        let empty = size(self, prev);
+        let empty = size(self, prev)?;
         if empty > room {
-            return prev;
+            return Ok(prev);
         }
-        let all = size(self, 0);
+        let all = size(self, 0)?;
         if all <= room {
-            return 0;
+            return Ok(0);
         }
         // hi fits, lo does not: find the lowest threshold that fits.
         let (mut lo, mut hi) = (0, prev);
@@ -528,7 +565,7 @@ impl Allocator {
             } else {
                 lo + (hi - lo) / 2
             };
-            let s = size(self, guess);
+            let s = size(self, guess)?;
             if s <= room {
                 stalls = if hi - guess < (hi - lo) / 4 {
                     stalls + 1
@@ -547,18 +584,18 @@ impl Allocator {
                 s_lo = s;
             }
         }
-        hi
+        Ok(hi)
     }
 
     /// Fills what the threshold left of layer `l`'s room: each block's next
     /// hull point, steepest first, kept where the layer still fits. A
     /// layer's sizes jump where a large pass crosses the threshold, and
     /// smaller passes of other blocks just below it can take the bytes.
-    fn fill(&mut self, coded: &Coded, l: u16, t: u16, room: i64) {
+    fn fill(&mut self, coded: &Coded, l: u16, t: u16, room: i64) -> Result<(), Error> {
         const TRIES: usize = 64;
-        let mut used = self.layer(coded, l, t, false) as i64;
+        let mut used = self.layer(coded, l, t, false)? as i64;
         if used >= room {
-            return;
+            return Ok(());
         }
         let mut cands = std::mem::take(&mut self.candidates);
         cands.clear();
@@ -572,6 +609,7 @@ impl Allocator {
         }
         cands.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
         let mut tries = 0;
+        let mut tried = Ok(());
         for &(_, i) in &cands {
             let i = i as usize;
             let points = coded.points(&coded.blocks[self.block_base + i]);
@@ -585,7 +623,13 @@ impl Allocator {
             // Adding passes can also grow packet headers. Measure the whole
             // layer before keeping a candidate that passed the payload-only
             // size check.
-            let size = self.layer(coded, l, t, false) as i64;
+            let size = match self.layer(coded, l, t, false) {
+                Ok(size) => size as i64,
+                Err(e) => {
+                    tried = Err(e);
+                    break;
+                }
+            };
             if size <= room {
                 used = size;
             } else {
@@ -599,27 +643,35 @@ impl Allocator {
             }
         }
         self.candidates = cands;
+        tried
     }
 
     /// Lays out the trees and block states of the tiles in the span for the
-    /// first layer.
-    fn reset(&mut self, coded: &Coded) {
+    /// first layer, which counts as a sizing of it.
+    fn reset(&mut self, coded: &Coded) -> Result<(), Error> {
         let tiles = &coded.tiles[self.span.clone()];
         let first = &tiles[0];
         let end = coded
             .tiles
             .get(self.span.end)
             .map_or(coded.blocks.len(), |t| t.blocks);
+        let packets: u64 = tiles.iter().map(|t| t.layout.precincts.len() as u64).sum();
+        self.sized = ((end - first.blocks) as u64).saturating_add(packets);
+        self.spend(self.sized)?;
         self.block_base = first.blocks;
         self.tree_base = first.precinct_bands;
         self.forced.clear();
+        self.forced.try_reserve_exact(end - first.blocks)?;
         self.forced.resize(end - first.blocks, 0);
         let slots = coded.tiles.last().map_or(0, |t| {
             t.slots + usize::from(coded.layers) * t.layout.precincts.len()
         });
+        self.slots
+            .try_reserve_exact(slots.saturating_sub(self.slots.len()))?;
         self.slots.resize(slots, (0, 0, 0));
         let st = &mut self.committed;
         st.sent.clear();
+        st.sent.try_reserve_exact(end - first.blocks)?;
         st.sent.resize(end - first.blocks, Sent::default());
         st.inclusion.clear();
         st.zero_planes.clear();
@@ -651,12 +703,15 @@ impl Allocator {
                 }
             }
         }
+        Ok(())
     }
 
     /// The bytes of layer `l`'s packets at threshold `t`. Where `commit`,
     /// the packets are written and the state moves on; otherwise a copy of
-    /// it is used and thrown away.
-    fn layer(&mut self, coded: &Coded, l: u16, t: u16, commit: bool) -> usize {
+    /// it is used and thrown away. Each call is a sizing of the layer, and
+    /// counts against what the image allows.
+    fn layer(&mut self, coded: &Coded, l: u16, t: u16, commit: bool) -> Result<usize, Error> {
+        self.spend(self.sized)?;
         let mut st = std::mem::take(&mut self.trial);
         if commit {
             std::mem::swap(&mut st, &mut self.committed);
@@ -675,7 +730,7 @@ impl Allocator {
             std::mem::swap(&mut st, &mut self.committed);
         }
         self.trial = st;
-        bytes
+        Ok(bytes)
     }
 
     /// Writes (or sizes) the packet of layer `l` of precinct `p` of

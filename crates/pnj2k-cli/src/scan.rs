@@ -230,7 +230,21 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
         s.count(SOT);
         s.tile_parts += 1;
         pos = next;
-        loop {
+        // Psot counts from the SOT marker's first byte (T.800 A.4.2); a
+        // length of zero runs to the end of the data.
+        let end = match psot {
+            0 => d.len(),
+            p => match usize::try_from(p).ok().and_then(|p| sot.checked_add(p)) {
+                Some(end) => end,
+                None => return,
+            },
+        };
+        // The tile-part's header, no further than the tile-part: a header
+        // that runs past its length ends there, as the library ends it, so
+        // that tile-parts whose lengths overlap are each walked through
+        // their own bytes and no segment is read once for every tile-part
+        // before it.
+        while pos < end {
             let Some(marker) = u16_at(d, pos) else {
                 return;
             };
@@ -246,6 +260,9 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
             let Some((body, next)) = segment(d, pos) else {
                 return;
             };
+            if next > end {
+                break;
+            }
             s.count(marker);
             if marker == COD {
                 let _ = s.cod_segment(body);
@@ -259,11 +276,7 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
             }
             return;
         }
-        // Psot counts from the SOT marker's first byte (T.800 A.4.2).
-        match usize::try_from(psot).ok().and_then(|p| sot.checked_add(p)) {
-            Some(p) => pos = p,
-            None => return,
-        }
+        pos = end;
     }
 }
 
@@ -432,6 +445,54 @@ mod tests {
         );
         assert_eq!(s.tile_parts, 1);
         assert_eq!(s.cod.map(|c| c.levels), Some(1));
+    }
+
+    /// Tile-parts whose lengths end before their headers do, each header
+    /// running on through every tile-part after it, are walked through
+    /// their own bytes: every segment is read once, not once for each
+    /// tile-part before it.
+    #[test]
+    fn overlapping_tile_parts_are_walked_once() {
+        const COM: u16 = 0xFF64;
+        let base = tiny_codestream();
+        let main = &base[..base.len() - 18];
+        for repeats in [1000u32, 2000, 4000] {
+            let mut d = main.to_vec();
+            for _ in 0..repeats {
+                // An SOT whose tile-part ends with the comment after it,
+                // and no SOD before the next.
+                d.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 18, 0, 0]);
+                d.extend_from_slice(&[0xFF, 0x64, 0, 4, 0, 1]);
+            }
+            d.extend_from_slice(&[0xFF, 0x93, 0xFF, 0xD9]);
+            let s = scan(&d, 1);
+            let count = |code: u16| {
+                s.markers
+                    .iter()
+                    .find(|&&(m, _)| m == code)
+                    .map_or(0, |&(_, n)| n)
+            };
+            assert_eq!(s.tile_parts, repeats);
+            assert_eq!(count(SOT), repeats);
+            assert_eq!(count(COM), repeats, "{repeats} tile-parts");
+        }
+    }
+
+    /// A tile-part header segment that runs past its tile-part ends the
+    /// header there, and the walk goes on at the next tile-part.
+    #[test]
+    fn a_header_ends_with_its_tile_part() {
+        let base = tiny_codestream();
+        let sot = base.len() - 18;
+        let mut d = base[..sot].to_vec();
+        // A tile-part of 16 bytes whose comment claims four more.
+        d.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 16, 0, 0]);
+        d.extend_from_slice(&[0xFF, 0x64, 0, 6]);
+        d.extend_from_slice(&base[sot..]);
+        let s = scan(&d, 1);
+        let names: Vec<String> = s.markers.iter().map(|&(m, _)| marker_name(m)).collect();
+        assert_eq!(names, ["SOC", "SIZ", "COD", "QCD", "SOT", "SOD", "EOC"]);
+        assert_eq!(s.tile_parts, 2);
     }
 
     #[test]

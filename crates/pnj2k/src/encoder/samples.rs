@@ -222,7 +222,7 @@ impl Planes {
                 1i64 << (comp.precision - 1)
             };
             shifted.clear();
-            shifted.reserve(r.area() as usize);
+            shifted.try_reserve(r.area() as usize)?;
             for y in r.y0..r.y1 {
                 let row = flip_row((y - cy0) as usize, comp.height as usize, flip);
                 let at = row * comp.stride + (r.x0 - cx0) as usize * comp.step;
@@ -332,24 +332,26 @@ impl Planes {
     }
 
     /// Transforms each component's plane, tile-component `rects[c]`, by its
-    /// levels of its wavelet.
+    /// levels of its wavelet; [`Error::OutOfMemory`] where the system
+    /// refuses the transform's working memory.
     pub(crate) fn transform(
         &mut self,
         level: Level,
         forward: &mut Forward,
         plan: &Plan,
         rects: &[Rect],
-    ) {
+    ) -> Result<(), Error> {
         for (c, comp) in plan.comps.iter().enumerate() {
             let levels = comp.style.levels;
             match comp.kind {
-                Kind::F32 => forward.run(level, &mut self.f[c], rects[c], levels),
-                Kind::I16 => forward.run(level, &mut self.i[c], rects[c], levels),
-                Kind::I32 => forward.run(level, &mut self.w[c], rects[c], levels),
-                Kind::F64 => forward.run(level, &mut self.d[c], rects[c], levels),
-                Kind::I64 => forward.run(level, &mut self.l[c], rects[c], levels),
+                Kind::F32 => forward.run(level, &mut self.f[c], rects[c], levels)?,
+                Kind::I16 => forward.run(level, &mut self.i[c], rects[c], levels)?,
+                Kind::I32 => forward.run(level, &mut self.w[c], rects[c], levels)?,
+                Kind::F64 => forward.run(level, &mut self.d[c], rects[c], levels)?,
+                Kind::I64 => forward.run(level, &mut self.l[c], rects[c], levels)?,
             }
         }
+        Ok(())
     }
 
     /// Quantises row `src..src + out.len()` of component `c`'s plane into

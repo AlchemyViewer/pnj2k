@@ -234,30 +234,43 @@ fn decode_planes(
         .map_err(|e| Failure::codec(&args.input, "cannot decode", &e))?;
     print_warnings(&args.input, planes.warnings());
     let first = args.components.as_ref().map_or(0, |r| r.start);
-    for (plane, index) in planes.planes().iter().zip(u32::from(first)..) {
-        let bits = args
-            .format
-            .unwrap_or(if plane.precision() > 8 { 16 } else { 8 });
-        let path = numbered(&args.output, index);
-        let samples =
-            grey(plane, bits).map_err(|why| Failure::failed(&args.input, "cannot decode", why))?;
-        let out = Raster {
-            width: plane.width(),
-            height: plane.height(),
-            channels: 1,
-            samples: match &samples {
-                Grey::U8(v) => raster::Samples::U8(v),
-                Grey::U16(v) => raster::Samples::U16(v),
-            },
-        };
-        raster::write(&path, format, &out)?;
-        println(format_args!(
-            "wrote {}: component {index}, {}x{}, grey, {bits} bits per sample",
-            path.display(),
-            out.width,
-            out.height
-        ))?;
-    }
+    // Every image is written before any is reported: a reader of standard
+    // output that has gone ends the reports, not the images.
+    let mut reports = Vec::new();
+    let written = planes
+        .planes()
+        .iter()
+        .zip(u32::from(first)..)
+        .try_for_each(|(plane, index)| {
+            let bits = args
+                .format
+                .unwrap_or(if plane.precision() > 8 { 16 } else { 8 });
+            let path = numbered(&args.output, index);
+            let samples = grey(plane, bits)
+                .map_err(|why| Failure::failed(&args.input, "cannot decode", why))?;
+            let out = Raster {
+                width: plane.width(),
+                height: plane.height(),
+                channels: 1,
+                samples: match &samples {
+                    Grey::U8(v) => raster::Samples::U8(v),
+                    Grey::U16(v) => raster::Samples::U16(v),
+                },
+            };
+            raster::write(&path, format, &out)?;
+            reports.push(format!(
+                "wrote {}: component {index}, {}x{}, grey, {bits} bits per sample",
+                path.display(),
+                out.width,
+                out.height
+            ));
+            Ok(())
+        });
+    // The images written are reported even where a later one failed, and
+    // that failure outranks a reader that has gone.
+    let reported = reports.iter().try_for_each(println);
+    written?;
+    reported?;
     let note = partial(cs, planes.reach(), args.reduce);
     if !note.is_empty() {
         println(format_args!("{}{note}", args.input.display()))?;

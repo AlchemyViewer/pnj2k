@@ -31,6 +31,11 @@ pub const PNJ2K_INVALID_DATA: pnj2k_status = 3;
 pub const PNJ2K_UNSUPPORTED: pnj2k_status = 4;
 
 /// The image is larger than the limits allow.
+///
+/// Or the pixels or planes the decoder would allocate for the caller are
+/// more bytes than `max_decoded_bytes`: pixels in rows the stride asked
+/// for apart, or planes copied into the caller's allocator's memory while
+/// the planes decoded are still held. Nothing is asked of the allocator.
 pub const PNJ2K_LIMIT_EXCEEDED: pnj2k_status = 5;
 
 /// The request cannot be met for this codestream or image.
@@ -42,8 +47,13 @@ pub const PNJ2K_LIMIT_EXCEEDED: pnj2k_status = 5;
 /// too short, a comment over 65531 bytes, a size to resize to out of range
 /// or of more pixels than 64 times the image's and 2048 by 2048 together.
 /// Or encode parameters that ask more of the encoder than the image allows:
-/// packets or tile layouts past four for each of its samples and 2^20
-/// more, or steps of its layers' searches past 16 a sample and 2^24 more.
+/// packets, or its tiles' resolutions and subbands, past four for each of
+/// its samples and 2^20 more; tile layouts of code-blocks, precincts and
+/// tag trees past 16 bytes a sample and 64 MiB more; sizings of a
+/// code-block or a packet by its layers' allocation past 16 a sample and
+/// 2^24 more, which may be found only once the image is coded; or a region
+/// of interest's rectangles, over the tile-components it applies to, past
+/// as many.
 pub const PNJ2K_INVALID_REQUEST: pnj2k_status = 6;
 
 /// The data is not the data the codestream was parsed from.
@@ -74,7 +84,8 @@ pub const PNJ2K_INVALID_ARGUMENT: pnj2k_status = 10;
 pub const PNJ2K_BUFFER_TOO_SMALL: pnj2k_status = 11;
 
 /// An allocator returned NULL: the caller's, or the system's for memory
-/// handed to the caller or for a decode's samples and working planes.
+/// handed to the caller, for a decode's samples, working planes and tile
+/// layouts, or for an encode's or a resize's working memory.
 pub const PNJ2K_OUT_OF_MEMORY: pnj2k_status = 12;
 
 /// A bug in pnj2k: a panic, caught at the boundary.

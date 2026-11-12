@@ -56,18 +56,47 @@ or decode may allocate, each checked before what it bounds is allocated:
   for one tile, and for every tile a codestream extended over growing
   prefixes keeps (256 MiB by default);
 - the bytes of samples a decode holds, its output and working planes
-  together (1 GiB by default).
+  together (1 GiB by default). In C, pixels the decoder allocates for the
+  caller, at the stride asked for, and planes it copies into the caller's
+  allocator's memory count as that output before the allocator is asked
+  for them.
 
 Whatever else a parse holds grows with the length of the data rather than
 with what its headers claim. Memory for a decode's samples and working
-planes that the system refuses fails the decode with `Error::OutOfMemory`
-(`PNJ2K_OUT_OF_MEMORY` in C) rather than aborting. The encoder takes its
-memory from the image it is given, up to 32,768 samples per side and 16
-channels, and refuses parameters that would ask more of it than the
-image allows: packets or tile layouts past four for each of the image's
-samples and 2^20 more, steps of its layers' searches past 16 for each
-sample and 2^24 more, or a resize to more pixels than 64 times the
-image's and 2048 by 2048 together.
+planes, or for a tile's layout, that the system refuses fails the decode
+with `Error::OutOfMemory` (`PNJ2K_OUT_OF_MEMORY` in C) rather than
+aborting.
+
+The encoder takes its memory from the image it is given, up to 32,768
+samples per side and 16 channels, and refuses parameters that would ask
+more of it than the image allows, before it reads a sample:
+
+- packets, or the resolutions and subbands of its tiles, past four for
+  each of the image's samples and 2^20 more;
+- tile layouts, the code-blocks, precincts and tag trees of every tile
+  together, past 16 bytes for each sample and 64 MiB more: code-blocks of
+  4 by 4 samples in precincts of 8 by 8 fit an image of any size, and
+  smaller ones an image whose layouts the 64 MiB hold;
+- sizings of a code-block or a packet for a layer, by the search for each
+  layer's threshold, the fill after it and the layer's writing, past 16
+  for each sample and 2^24 more: the fewest the layers can take are
+  refused at the start, and the rest are counted as the allocation runs,
+  which ends the encode where it passes them;
+- a region of interest's rectangles, over the tile-components it applies
+  to, past 16 for each sample and 2^24 more;
+- a resize to more pixels than 64 times the image's and 2048 by 2048
+  together.
+
+Memory the system refuses for the encoder's working planes, its
+transform's and a resize's buffers, a region's masks and its tiles'
+layouts fails the encode or the resize with `Error::OutOfMemory`. What an
+encode holds of its coded data, the codewords, each code-block's
+truncation points and the packets, grows as it codes the image; memory
+refused for those aborts.
+
+The command-line tool reads a PNG whose samples, once its palette and
+transparency are expanded, are no more than 1100 times its file's bytes
+and 64 MiB more.
 
 ## Decoding time
 

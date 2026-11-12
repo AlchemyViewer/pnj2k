@@ -2162,6 +2162,11 @@ typedef struct pnj2k_components {
 
 /**
  * The image is larger than the limits allow.
+ *
+ * Or the pixels or planes the decoder would allocate for the caller are
+ * more bytes than `max_decoded_bytes`: pixels in rows the stride asked
+ * for apart, or planes copied into the caller's allocator's memory while
+ * the planes decoded are still held. Nothing is asked of the allocator.
  */
 #define PNJ2K_LIMIT_EXCEEDED 5
 
@@ -2175,8 +2180,13 @@ typedef struct pnj2k_components {
  * too short, a comment over 65531 bytes, a size to resize to out of range
  * or of more pixels than 64 times the image's and 2048 by 2048 together.
  * Or encode parameters that ask more of the encoder than the image allows:
- * packets or tile layouts past four for each of its samples and 2^20
- * more, or steps of its layers' searches past 16 a sample and 2^24 more.
+ * packets, or its tiles' resolutions and subbands, past four for each of
+ * its samples and 2^20 more; tile layouts of code-blocks, precincts and
+ * tag trees past 16 bytes a sample and 64 MiB more; sizings of a
+ * code-block or a packet by its layers' allocation past 16 a sample and
+ * 2^24 more, which may be found only once the image is coded; or a region
+ * of interest's rectangles, over the tile-components it applies to, past
+ * as many.
  */
 #define PNJ2K_INVALID_REQUEST 6
 
@@ -2219,7 +2229,8 @@ typedef struct pnj2k_components {
 
 /**
  * An allocator returned NULL: the caller's, or the system's for memory
- * handed to the caller or for a decode's samples and working planes.
+ * handed to the caller, for a decode's samples, working planes and tile
+ * layouts, or for an encode's or a resize's working memory.
  */
 #define PNJ2K_OUT_OF_MEMORY 12
 
@@ -2611,7 +2622,10 @@ void pnj2k_cancel_free(struct pnj2k_cancel *token);
  * To decode into a buffer of its own, the caller sets `out->pixels`,
  * `out->size` and, unless rows are packed, `out->stride`. With
  * `out->pixels` NULL, the decoder allocates the pixels from its allocator,
- * and `pnj2k_image_free` frees them. An image holding pixels the decoder
+ * and `pnj2k_image_free` frees them. Pixels it allocates count toward
+ * `max_decoded_bytes` in rows `out->stride` apart, and more of them are
+ * `PNJ2K_LIMIT_EXCEEDED` before the allocator is asked; the bytes a stride
+ * leaves between rows are zero. An image holding pixels the decoder
  * allocated (`pixels` and `release` set) is refused with
  * `PNJ2K_INVALID_ARGUMENT` until they are freed.
  *

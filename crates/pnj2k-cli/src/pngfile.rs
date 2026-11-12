@@ -15,6 +15,20 @@ const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 /// refused before its buffer is allocated.
 const MAX_EXPANSION: usize = 1100;
 
+/// The bytes of expanded samples any PNG may give, whatever its size: a
+/// flat image of a palette's colours deflates to a few hundred bytes and
+/// expands to thousands of times as many, and is still an image to encode.
+const FREE_EXPANSION: usize = 1 << 26;
+
+/// The most bytes of samples a PNG of `len` bytes may expand to:
+/// [`MAX_EXPANSION`] times its size and [`FREE_EXPANSION`] more. A larger
+/// image is refused before its buffer is allocated, so that a small file
+/// cannot take memory out of proportion to it.
+fn expanded_limit(len: usize) -> usize {
+    len.saturating_mul(MAX_EXPANSION)
+        .saturating_add(FREE_EXPANSION)
+}
+
 /// The widest and tallest image the encoder takes.
 const MAX_SIDE: u32 = 1 << 15;
 
@@ -64,18 +78,29 @@ pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
         return Err("an image wider or taller than 32,768, which the encoder refuses".to_owned());
     }
     // The scanlines as the file holds them, a filter byte and packed
-    // samples each, which deflate expands its data to: a palette or fewer
-    // bits a sample expand them further once inflated.
+    // samples each, which deflate expands its data to.
     let scanlines = info.raw_row_length().saturating_mul(info.height as usize);
     if scanlines / MAX_EXPANSION > data.len() {
         return Err("the file claims more pixels than its data can hold".to_owned());
     }
     let (_, depth) = reader.output_color_type();
     let wide = depth == BitDepth::Sixteen;
+    // The samples as they are handed on: a palette, a transparency chunk
+    // and fewer bits a sample expand the scanlines up to 32 times once
+    // inflated, so the scanlines' bound does not bound these.
     let size = reader
         .output_buffer_size()
         .ok_or("an image too large to hold")?;
-    let mut buf = vec![0; size];
+    if size > expanded_limit(data.len()) {
+        return Err(format!(
+            "the file expands to {size} bytes of samples, more than its {} bytes allow",
+            data.len()
+        ));
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size)
+        .map_err(|_| format!("no memory for {size} bytes of samples"))?;
+    buf.resize(size, 0);
     let frame = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let channels = match frame.color_type {
         ColorType::Grayscale => 1,
@@ -148,6 +173,79 @@ mod tests {
                 bits: 16
             }
         );
+    }
+
+    /// A PNG chunk: its length, type, data and CRC.
+    fn chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut crc = u32::MAX;
+        for &b in kind.iter().chain(body) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        let mut out = (body.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&(!crc).to_be_bytes());
+        out
+    }
+
+    /// A 1-bit image with a palette and a transparency chunk expands 32
+    /// times past its scanlines, to RGBA: 32768 a side, its scanlines are
+    /// within deflate's reach of a file of 130 KB, and its samples are
+    /// 4 GiB. It is refused by its headers, before its buffer is made.
+    #[test]
+    fn an_expansion_out_of_proportion_is_refused() {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&MAX_SIDE.to_be_bytes());
+        ihdr.extend_from_slice(&MAX_SIDE.to_be_bytes());
+        // 1 bit a sample, indexed, deflate, adaptive filtering, no interlace.
+        ihdr.extend_from_slice(&[1, 3, 0, 0, 0]);
+        let mut file = SIGNATURE.to_vec();
+        file.extend(chunk(b"IHDR", &ihdr));
+        file.extend(chunk(b"PLTE", &[0, 0, 0, 255, 255, 255]));
+        file.extend(chunk(b"tRNS", &[0, 255]));
+        // A private chunk a reader skips, to the size of the file whose
+        // scanlines deflate could hold.
+        file.extend(chunk(b"prVt", &vec![0; 130_000]));
+        file.extend(chunk(b"IDAT", &[0x78, 0x9C]));
+        file.extend(chunk(b"IEND", &[]));
+        let scanlines = (MAX_SIDE as usize / 8 + 1) * MAX_SIDE as usize;
+        assert!(scanlines / MAX_EXPANSION <= file.len());
+        let error = decode(&file).unwrap_err();
+        if cfg!(target_pointer_width = "64") {
+            assert!(error.contains("expands to 4294967296 bytes"), "{error}");
+        } else {
+            assert_eq!(error, "an image too large to hold");
+        }
+    }
+
+    /// A flat image of a palette's colours expands thousands of times, and
+    /// decodes: [`FREE_EXPANSION`] takes it whatever its file's size.
+    #[test]
+    fn a_flat_palette_image_decodes() {
+        let (width, height) = (2048u32, 1024u32);
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, width, height);
+        encoder.set_color(ColorType::Indexed);
+        encoder.set_depth(BitDepth::One);
+        encoder.set_palette(vec![10, 20, 30, 40, 50, 60]);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&vec![0; (width as usize / 8) * height as usize])
+            .unwrap();
+        writer.finish().unwrap();
+        let samples = width as usize * height as usize * 3;
+        assert!(samples / MAX_EXPANSION > file.len(), "{}", file.len());
+        let image = decode(&file).unwrap();
+        assert_eq!(
+            (image.width, image.height, image.channels),
+            (width, height, 3)
+        );
+        let pixels = image.as_u8().unwrap();
+        assert_eq!(pixels.len(), samples);
+        assert!(pixels.as_chunks::<3>().0.iter().all(|p| p == &[10, 20, 30]));
     }
 
     #[test]

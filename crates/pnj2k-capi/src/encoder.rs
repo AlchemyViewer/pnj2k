@@ -657,8 +657,12 @@ pub unsafe extern "C" fn pnj2k_buffer_free(buffer: *mut pnj2k_buffer) {
         let Ok(mut buf) = (unsafe { read_struct(buffer) }) else {
             return;
         };
+        // An encode gives at least a byte, so a capacity of 0 is no
+        // allocation of this library's: nothing is released for it, as
+        // `pnj2k_image_free` releases nothing.
         if let Some(release) = buf.release
             && !buf.data.is_null()
+            && buf.capacity != 0
         {
             // SAFETY: an encode set `release` to the allocator that gave
             // `data` for `capacity` bytes at `PNJ2K_ALIGNMENT`.

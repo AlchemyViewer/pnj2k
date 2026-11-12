@@ -86,9 +86,9 @@ not for the whole image; each tile it reads is still laid out whole,
 within `max_code_blocks` and `max_layout_bytes`, and a tile too deep for
 the line-based transform is decoded whole.
 
-A decode reserves its output and working planes before it fills them.
-Where the system refuses that memory, the decode fails with
-`Error::OutOfMemory` rather than aborting.
+A decode reserves its output and working planes, and each tile's layout,
+before it fills them. Where the system refuses that memory, the decode
+fails with `Error::OutOfMemory` rather than aborting.
 
 A decoder reuses working buffers between decodes. Before a changed
 decode, it releases retained buffers if keeping them alongside the new

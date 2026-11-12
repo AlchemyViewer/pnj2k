@@ -795,6 +795,7 @@ proptest! {
     }
 }
 
+mod bounds;
 mod geometry;
 mod jp2;
 mod precision;

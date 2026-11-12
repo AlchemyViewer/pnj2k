@@ -12,12 +12,16 @@
 //! first on each axis at every level.
 
 use super::params::Roi;
+use crate::Error;
 use crate::codestream::Rect;
+use crate::limits::clear_for;
 use crate::tile::rect_at_level;
 
 impl Roi {
     /// Whether the reference grid point `(x, y)` lies in the region, whose
-    /// mask covers the image's area from `(x0, y0)`.
+    /// mask covers the image's area from `(x0, y0)`: what
+    /// [`mark`](Self::mark) marks, a point at a time.
+    #[cfg(test)]
     pub(crate) fn contains(&self, x: u32, y: u32, (x0, y0): (u32, u32)) -> bool {
         let rect = self.rects.iter().any(|&(rx, ry, w, h)| {
             x >= rx
@@ -25,13 +29,101 @@ impl Roi {
                 && u64::from(x) < u64::from(rx) + u64::from(w)
                 && u64::from(y) < u64::from(ry) + u64::from(h)
         });
-        rect || self.mask.as_ref().is_some_and(|(w, h, inside)| {
-            x >= x0
-                && y >= y0
-                && x - x0 < *w
-                && y - y0 < *h
-                && inside[(y - y0) as usize * *w as usize + (x - x0) as usize]
+        rect || self.in_mask(x.into(), y.into(), (x0, y0))
+    }
+
+    /// Whether the mask holds the reference grid point `(x, y)`, its
+    /// values covering the image's area from `(x0, y0)`.
+    fn in_mask(&self, x: u64, y: u64, (x0, y0): (u32, u32)) -> bool {
+        self.mask.as_ref().is_some_and(|(w, h, inside)| {
+            let (Some(mx), Some(my)) = (x.checked_sub(x0.into()), y.checked_sub(y0.into())) else {
+                return false;
+            };
+            mx < u64::from(*w)
+                && my < u64::from(*h)
+                && inside[my as usize * *w as usize + mx as usize]
         })
+    }
+
+    /// Fills `m` with tile-component `rect`'s samples that lie in the
+    /// region, row after row: a sample every `dx` by `dy` reference grid
+    /// points, the mask's values covering the image's area from `origin`.
+    ///
+    /// Each rectangle adds to the four corners of what it covers of the
+    /// tile-component, in `counts`, and one pass over the samples sums
+    /// them, so the work is the samples and the rectangles, not their
+    /// product. [`Error::OutOfMemory`] where the system refuses the mask
+    /// or the counts.
+    pub(crate) fn mark(
+        &self,
+        rect: Rect,
+        (dx, dy): (u32, u32),
+        origin: (u32, u32),
+        m: &mut Vec<bool>,
+        counts: &mut Vec<u32>,
+    ) -> Result<(), Error> {
+        let (w, h) = (rect.width() as usize, rect.height() as usize);
+        clear_for(m, w * h)?;
+        m.resize(w * h, false);
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        // The samples of the tile-component whose grid points lie in
+        // `lo..lo + len`, `d` points apart: sample `c` lies at `c * d`.
+        let span = |lo: u32, len: u32, d: u32, first: u32, end: u32| {
+            let a = u64::from(lo).div_ceil(d.into());
+            let b = (u64::from(lo) + u64::from(len)).div_ceil(d.into());
+            let clip = |v: u64| (v.clamp(first.into(), end.into()) - u64::from(first)) as usize;
+            (clip(a), clip(b))
+        };
+        if !self.rects.is_empty() {
+            // One more column and row than the samples, for the corners
+            // past a rectangle's last.
+            let across = w + 1;
+            clear_for(counts, across * (h + 1))?;
+            counts.resize(across * (h + 1), 0);
+            for &(rx, ry, rw, rh) in &self.rects {
+                let (xa, xb) = span(rx, rw, dx, rect.x0, rect.x1);
+                let (ya, yb) = span(ry, rh, dy, rect.y0, rect.y1);
+                if xa == xb || ya == yb {
+                    continue;
+                }
+                // Counts wrap as a whole: fewer rectangles than 2^32 cover
+                // a sample, so its sum is their number.
+                let mut add = |x: usize, y: usize, v: u32| {
+                    let c = &mut counts[y * across + x];
+                    *c = c.wrapping_add(v);
+                };
+                add(xa, ya, 1);
+                add(xb, ya, u32::MAX);
+                add(xa, yb, u32::MAX);
+                add(xb, yb, 1);
+            }
+            for y in 0..h {
+                let mut run = 0u32;
+                for x in 0..w {
+                    run = run.wrapping_add(counts[y * across + x]);
+                    let above = if y == 0 {
+                        0
+                    } else {
+                        counts[(y - 1) * across + x]
+                    };
+                    let covered = run.wrapping_add(above);
+                    counts[y * across + x] = covered;
+                    m[y * w + x] = covered != 0;
+                }
+            }
+        }
+        if self.mask.is_some() {
+            for y in 0..h {
+                let gy = (u64::from(rect.y0) + y as u64) * u64::from(dy);
+                for x in 0..w {
+                    let gx = (u64::from(rect.x0) + x as u64) * u64::from(dx);
+                    m[y * w + x] |= self.in_mask(gx, gy, origin);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether the region applies to component `c`.
@@ -42,26 +134,17 @@ impl Roi {
     }
 }
 
-/// Builds a coefficient mask for tile-component `rect`, sampled every
-/// `dx` by `dy` reference-grid points. `inside` selects the region on the
-/// reference grid. Traces its dependencies through `levels` of the 5/3
-/// (`reversible`) or 9/7 transform and marks the needed coefficients in
-/// the forward transform's layout.
-pub(crate) fn mask(
-    rect: Rect,
-    (dx, dy): (u32, u32),
-    levels: u8,
-    reversible: bool,
-    inside: impl Fn(u32, u32) -> bool,
-) -> Vec<bool> {
+/// Turns `m`, the samples of tile-component `rect` a region holds, into
+/// the mask of the coefficients they need: traces their dependencies
+/// through `levels` of the 5/3 (`reversible`) or 9/7 transform and marks
+/// the needed coefficients in the forward transform's layout.
+pub(crate) fn spread(m: &mut [bool], rect: Rect, levels: u8, reversible: bool) {
     let (w, h) = (rect.width() as usize, rect.height() as usize);
-    let mut m = vec![false; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let (cx, cy) = (rect.x0 + x as u32, rect.y0 + y as u32);
-            m[y * w + x] = inside(cx.saturating_mul(dx), cy.saturating_mul(dy));
-        }
-    }
+    debug_assert_eq!(
+        m.len(),
+        w * h,
+        "a mask of other than its tile-component's samples"
+    );
     let mut line = Vec::new();
     for j in 0..levels {
         let r = rect_at_level(rect, u32::from(j));
@@ -81,7 +164,6 @@ pub(crate) fn mask(
             m[y * w..y * w + rw].copy_from_slice(&row);
         }
     }
-    m
 }
 
 /// The coefficients a line's `needed` samples, the first at place `i0`,
@@ -139,7 +221,10 @@ mod tests {
         ) {
             let rect = Rect { x0, y0, x1: x0 + w, y1: y0 + h };
             let inside = |x: u32, y: u32| x >= rx && y >= ry && x < rx + rw && y < ry + rh;
-            let m = mask(rect, (1, 1), levels, true, inside);
+            let roi = Roi::new().rect(rx, ry, rw, rh);
+            let (mut m, mut counts) = (Vec::new(), Vec::new());
+            roi.mark(rect, (1, 1), (x0, y0), &mut m, &mut counts).unwrap();
+            spread(&mut m, rect, levels, true);
             let mut s = seed | 1;
             let mut plane: Vec<i32> = (0..w * h)
                 .map(|_| {
@@ -150,7 +235,7 @@ mod tests {
                 })
                 .collect();
             let original = plane.clone();
-            Forward::default().run(Level::new(), &mut plane, rect, levels);
+            Forward::default().run(Level::new(), &mut plane, rect, levels).unwrap();
             // Wipe every coefficient the mask leaves out, and invert.
             for (v, &keep) in plane.iter_mut().zip(&m) {
                 if !keep {
@@ -164,6 +249,69 @@ mod tests {
                         let i = (y * w + x) as usize;
                         prop_assert_eq!(back[i], original[i], "({}, {})", x0 + x, y0 + y);
                     }
+                }
+            }
+        }
+    }
+
+    proptest! {
+        /// Rectangles and a mask mark, in one pass over a tile-component's
+        /// samples, the samples whose reference grid points the region
+        /// contains, whatever the rectangles' number, overlap and reach
+        /// past the image.
+        #[test]
+        fn a_region_marks_the_samples_it_contains(
+            (ix0, iy0, iw, ih) in (0u32..7, 0u32..7, 1u32..40, 1u32..40),
+            (dx, dy) in (1u32..4, 1u32..4),
+            (tx, ty, tw, th) in (0u32..20, 0u32..20, 1u32..30, 1u32..30),
+            rects in proptest::collection::vec(
+                (
+                    prop_oneof![0u32..60, Just(u32::MAX - 3)],
+                    0u32..60,
+                    prop_oneof![0u32..25, Just(u32::MAX)],
+                    0u32..25,
+                ),
+                0..12,
+            ),
+            masked: bool,
+            seed: u64,
+        ) {
+            let mut roi = Roi::new();
+            for &(x, y, w, h) in &rects {
+                roi = roi.rect(x, y, w, h);
+            }
+            if masked {
+                let mut s = seed | 1;
+                let inside = (0..iw * ih)
+                    .map(|_| {
+                        s ^= s << 13;
+                        s ^= s >> 7;
+                        s ^= s << 17;
+                        s % 3 == 0
+                    })
+                    .collect();
+                roi = roi.mask(iw, ih, inside);
+            }
+            // A tile of the image, on a component's grid.
+            let tile = Rect {
+                x0: ix0 + tx.min(iw - 1),
+                y0: iy0 + ty.min(ih - 1),
+                x1: (ix0 + tx.min(iw - 1) + tw).min(ix0 + iw),
+                y1: (iy0 + ty.min(ih - 1) + th).min(iy0 + ih),
+            };
+            let rect = crate::tile::component_rect(tile, dx, dy);
+            // Counts a decode before left, and a mask of another size.
+            let (mut m, mut counts) = (vec![true; 5], vec![7; 9]);
+            roi.mark(rect, (dx, dy), (ix0, iy0), &mut m, &mut counts).unwrap();
+            prop_assert_eq!(m.len() as u64, rect.area());
+            for y in rect.y0..rect.y1 {
+                for x in rect.x0..rect.x1 {
+                    let i = ((y - rect.y0) * rect.width() + (x - rect.x0)) as usize;
+                    prop_assert_eq!(
+                        m[i],
+                        roi.contains(x * dx, y * dy, (ix0, iy0)),
+                        "sample ({}, {})", x, y
+                    );
                 }
             }
         }
