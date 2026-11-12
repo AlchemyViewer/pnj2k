@@ -12,10 +12,20 @@
 //!
 //! Which samples a pass codes comes from three maps, a bit for each sample:
 //! the significant ones, those the plane's significance propagation coded,
-//! and those refined before. A map word holds 16 columns of a stripe,
-//! column `x`'s row `r` at bit `4x + r`, the order a pass visits them in:
-//! the samples a pass codes in those columns are the set bits of one word,
-//! taken from the lowest, with no test of the samples between.
+//! and those refined before. A map word holds 16 columns of a stripe in
+//! the order a pass visits their samples, from the top bit down: column
+//! `x`'s row `r`, the word's sample `4x + r`, at bit `63 - (4x + r)`. The
+//! samples a pass codes in those columns are the set bits of one word,
+//! taken from the highest, with no test of the samples between.
+//!
+//! The order runs from the top bit so that the next sample is a count of
+//! leading zeros. From the bottom it would be a count of trailing zeros,
+//! and on some CPUs (a Zen 5 is one) `tzcnt` waits for whatever last wrote
+//! the register it writes, as `lzcnt` does not: where the compiler gave
+//! that count a register a decision had just written, a sample's lookups
+//! could not start until the decision before it was made, and the pass ran
+//! a tenth slower. Which register it gave turned on the code around, and
+//! nothing in the source could say (see `docs/performance.md`).
 //!
 //! Significance propagation codes insignificant samples with a significant
 //! neighbour, found by spreading the significant samples' bits to the eight
@@ -53,7 +63,7 @@
 //!
 //! Passes compile for the decoder's selected instruction set, AVX2 at
 //! most ([`super::passes_level`]). Vectors find a stripe's empty columns.
-//! AVX2 also brings `lzcnt`, `tzcnt` and BMI2 shifts.
+//! AVX2 also brings `lzcnt` and BMI2 shifts.
 //!
 //! With bypass, the first ten passes use MQ coding. From zero-based pass
 //! index 10, each significance propagation and refinement pair forms a
@@ -578,7 +588,13 @@ impl Fast {
             let row = stripes * stride + 1;
             self.words[row..row + w].fill(PARTIAL);
         }
-        let last = TOP * if short == 0 { 0xF } else { (1 << short) - 1 };
+        // Those rows in one column of a group, and in each.
+        let rows = if short == 0 {
+            0xF
+        } else {
+            0xF & !(0xF >> short)
+        };
+        let last = BOTTOM * rows;
         let zc = match orient {
             Orient::Ll | Orient::Lh => &ZC[0],
             Orient::Hl => &ZC[1],
@@ -636,8 +652,8 @@ fn pass(k: u32, planes: u32) -> (Kind, u32) {
 }
 
 /// Columns a pass takes together: a bit for each of their samples in one
-/// word of a map, column `x`'s row `r` at bit `4x + r`, the order a pass
-/// visits them in.
+/// word of a map, in the order a pass visits them from the top bit down.
+/// Column `x`'s row `r` is the word's sample `4x + r`.
 pub(crate) const GROUP: usize = 16;
 
 /// A stripe's groups in a map, with one of padding before and after.
@@ -647,19 +663,32 @@ pub(crate) const PITCH: usize = MAX_SIDE as usize / GROUP + 2;
 /// above and below.
 pub(crate) const MAP: usize = (MAX_SIDE as usize / 4 + 2) * PITCH;
 
+/// A group's first sample in a word of a map.
+const FIRST: u64 = 1 << 63;
+
+/// A group's first column in a word of a map.
+const COLUMN: u64 = 0xF << 60;
+
 /// The first row of each column of a group, and the last.
-const TOP: u64 = 0x1111_1111_1111_1111;
-const BOTTOM: u64 = 0x8888_8888_8888_8888;
+const TOP: u64 = 0x8888_8888_8888_8888;
+const BOTTOM: u64 = 0x1111_1111_1111_1111;
+
+/// The bit of a group's sample `p` in a word of a map.
+#[inline(always)]
+pub(crate) const fn sample(p: u32) -> u64 {
+    FIRST >> p
+}
 
 /// Marks the words of a last stripe of fewer than four rows, none of whose
 /// columns is then empty: such a column is never coded in run-length mode.
 const PARTIAL: u32 = 1 << 31;
 
-/// The samples a sample of row `r` becoming significant gives a significant
-/// neighbour, of those the pass has yet to reach in its group: the one
-/// below it in the low four bits, a bit for each row, and the next column's
-/// beside it in the high four.
-pub(crate) const GAINS: [u8; 4] = [0x32, 0x74, 0xE8, 0xC0];
+/// The samples a sample of row `r` of a group's first column gives a
+/// significant neighbour by becoming significant, of those the pass has yet
+/// to reach in its group: the one below it, and the next column's beside
+/// it. Shifted right by four for each column, they are those of a sample of
+/// that column, the next column's falling off the word after the last.
+pub(crate) const GAINS: [u64; 4] = [0x4C << 56, 0x2E << 56, 0x17 << 56, 0x03 << 56];
 
 /// The map word of the group from column `x0` of stripe `s`.
 #[inline(always)]
@@ -673,10 +702,13 @@ pub(crate) const fn group(s: usize, x0: usize) -> usize {
 #[inline(always)]
 fn upright(sig: &[u64; MAP], k: usize) -> u64 {
     let own = sig[k];
-    own | (own << 1 & !TOP)
-        | (own >> 1 & !BOTTOM)
-        | (sig[k - PITCH] >> 3 & TOP)
-        | (sig[k + PITCH] << 3 & BOTTOM)
+    // A sample tells the one after it in its column and the one before it,
+    // and a stripe's last row tells the first row of the stripe below, as
+    // its first row tells the last of the stripe above.
+    own | (own >> 1 & !TOP)
+        | (own << 1 & !BOTTOM)
+        | (sig[k - PITCH] << 3 & TOP)
+        | (sig[k + PITCH] >> 3 & BOTTOM)
 }
 
 /// The samples of the group at word `k` of the map of significant samples
@@ -687,9 +719,9 @@ pub(crate) fn around(sig: &[u64; MAP], k: usize) -> u64 {
     let own = upright(sig, k);
     // The last column of the group before, and the first of the group
     // after.
-    let west = upright(sig, k - 1) >> 60;
-    let east = upright(sig, k + 1) << 60;
-    own | (own << 4 | west) | (own >> 4 | east)
+    let west = upright(sig, k - 1) << 60;
+    let east = upright(sig, k + 1) >> 60;
+    own | (own >> 4 | west) | (own << 4 | east)
 }
 
 /// The entry of [`SC`] for row `r` of a column whose word is `f`, the
@@ -967,8 +999,16 @@ impl Block<'_> {
         );
     }
 
-    /// The columns of stripe `s`, a bit each, whose words are empty, from
-    /// its words 16 at a time; bits past the block's width are meaningless.
+    /// The columns of stripe `s` whose words are empty, from its words 16
+    /// at a time: a bit each from the bottom bit up, as a vector's mask has
+    /// them and not as a map has its samples. Bits past the block's width
+    /// are meaningless.
+    ///
+    /// A run of them is counted from the bottom, by the count of trailing
+    /// zeros the maps are kept clear of (see the module's documentation).
+    /// Here it costs nothing to wait: the length of a run goes only into a
+    /// decision, which waits for the registers the decision before it
+    /// leaves.
     #[inline(always)]
     fn empty<S: Simd>(&self, simd: S, s: usize) -> u64 {
         let row = (s + 1) * self.stride + 1;
@@ -984,7 +1024,7 @@ impl Block<'_> {
     /// `s`.
     #[inline(always)]
     fn inside(&self, s: usize, x0: usize) -> u64 {
-        let columns = u64::MAX >> (64 - 4 * (self.w - x0).min(GROUP));
+        let columns = u64::MAX << (64 - 4 * (self.w - x0).min(GROUP));
         if s + 1 == self.stripes {
             columns & self.last
         } else {
@@ -1043,8 +1083,8 @@ impl Block<'_> {
         let mut coded = rest;
         let mut new = 0;
         while rest != 0 {
-            let p = rest.trailing_zeros();
-            rest &= rest - 1;
+            let p = rest.leading_zeros();
+            rest &= !sample(p);
             let (x, r) = ((p >> 2) as usize, p & 3);
             let i = base + x;
             let mut f = self.words[i];
@@ -1054,10 +1094,10 @@ impl Block<'_> {
                 self.mags[top + x + r as usize * self.w] = self.mag | neg << 31;
                 self.set_significant(&mut f, i, r, neg);
                 self.words[i] = f;
-                new |= 1 << p;
+                new |= sample(p);
                 // A sample ahead of the pass is as free as it was when the
                 // group began.
-                let gained = u64::from(GAINS[r as usize]) << (p & !3) & free;
+                let gained = GAINS[r as usize] >> (p & !3) & free;
                 rest |= gained;
                 coded |= gained;
             }
@@ -1094,32 +1134,33 @@ impl Block<'_> {
             return;
         }
         let words = &*self.words;
-        // The refinement context of the sample at bit `p` of the group: 14
-        // for a first refinement with no significant neighbour, 15 with
-        // one, and 16 for a later refinement.
+        // The refinement context of the group's sample `p`: 14 for a first
+        // refinement with no significant neighbour, 15 with one, and 16 for
+        // a later refinement.
         let context = |p: u32| {
             let f = words[base + (p >> 2) as usize];
             let first = 14 + usize::from(f >> (3 * (p & 3)) & NEIGHBOURS != 0);
-            if again >> p & 1 != 0 { 16 } else { first }
+            if again & sample(p) != 0 { 16 } else { first }
         };
-        let mut p = rest.trailing_zeros();
-        rest &= rest - 1;
+        let mut p = rest.leading_zeros();
+        rest &= !sample(p);
         let mut ctx = context(p);
         let mut was = cx[ctx];
         loop {
-            // The sample after this one; past the last, the group's first,
-            // whose context is read and not used.
-            let after = rest.trailing_zeros() & 63;
-            let next = context(after);
+            // The sample after this one, 64 where this is the last: the
+            // group's first is then read in its place, and not used.
+            let after = rest.leading_zeros();
+            let read = after & 63;
+            rest &= !sample(read);
+            let next = context(read);
             let stored = cx[next];
             let (bit, now) = mq.decide(d, was);
             cx[ctx] = now;
             let m = top + (p >> 2) as usize + (p & 3) as usize * self.w;
             self.mags[m] = self.mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
-            if rest == 0 {
+            if after == u64::BITS {
                 break;
             }
-            rest &= rest - 1;
             was = select_unpredictable(next == ctx, now, stored);
             p = after;
             ctx = next;
@@ -1135,8 +1176,8 @@ impl Block<'_> {
         let mut rest = self.sig[k] & !self.coded[k];
         self.refined[k] |= rest;
         while rest != 0 {
-            let p = rest.trailing_zeros();
-            rest &= rest - 1;
+            let p = rest.leading_zeros();
+            rest &= !sample(p);
             let m = top + (p >> 2) as usize + (p & 3) as usize * self.w;
             self.mags[m] = self.mags[m].wrapping_add(bits.bit() << (plane + 1)) - (1 << plane);
         }
@@ -1171,13 +1212,13 @@ impl Block<'_> {
         let top = 4 * s * self.w + x0;
         let mut rest = !(self.sig[k] | self.coded[k]) & self.inside(s, x0);
         if from > x0 {
-            rest &= u64::MAX.checked_shl(4 * (from - x0) as u32).unwrap_or(0);
+            rest &= u64::MAX.checked_shr(4 * (from - x0) as u32).unwrap_or(0);
         }
         // The samples made significant.
         let mut new = 0;
         while rest != 0 {
             // The column's first row.
-            let p = rest.trailing_zeros() & !3;
+            let p = rest.leading_zeros() & !3;
             let x = (p >> 2) as usize;
             let i = base + x;
             let m = top + x;
@@ -1192,10 +1233,10 @@ impl Block<'_> {
                 let n = d.run(cx[CTX_RUN], (empty >> (x0 + x)).trailing_ones());
                 if n != 0 {
                     from = x0 + x + n;
-                    rest &= u64::MAX.checked_shl(p + 4 * n as u32).unwrap_or(0);
+                    rest &= u64::MAX.checked_shr(p + 4 * n as u32).unwrap_or(0);
                     continue;
                 }
-                rest &= !(0xF << p);
+                rest &= !(COLUMN >> p);
                 if mq.decode(d, &mut cx[CTX_RUN]) == 0 {
                     continue;
                 }
@@ -1207,32 +1248,33 @@ impl Block<'_> {
                 let neg = mq.decode(d, &mut cx[CTX_SIGN]);
                 self.mags[m + r as usize * self.w] = self.mag | neg << 31;
                 self.set_significant(&mut f, i, r, neg);
-                new |= 1 << (p + r);
+                new |= sample(p + r);
                 // The rows after the first significant one are coded as in
                 // any column.
                 if r < 1 {
-                    new |= self.zero_code::<1>(mq, d, cx, &mut f, i, m) << p;
+                    new |= self.zero_code::<1>(mq, d, cx, &mut f, i, m) >> p;
                 }
                 if r < 2 {
-                    new |= self.zero_code::<2>(mq, d, cx, &mut f, i, m) << p;
+                    new |= self.zero_code::<2>(mq, d, cx, &mut f, i, m) >> p;
                 }
                 if r < 3 {
-                    new |= self.zero_code::<3>(mq, d, cx, &mut f, i, m) << p;
+                    new |= self.zero_code::<3>(mq, d, cx, &mut f, i, m) >> p;
                 }
             } else {
-                let rows = rest >> p;
-                rest &= !(0xF << p);
-                if rows & 1 != 0 {
-                    new |= self.zero_code::<0>(mq, d, cx, &mut f, i, m) << p;
+                // The column's rows to code, as a group's first column.
+                let rows = rest << p;
+                rest &= !(COLUMN >> p);
+                if rows & sample(0) != 0 {
+                    new |= self.zero_code::<0>(mq, d, cx, &mut f, i, m) >> p;
                 }
-                if rows & 2 != 0 {
-                    new |= self.zero_code::<1>(mq, d, cx, &mut f, i, m) << p;
+                if rows & sample(1) != 0 {
+                    new |= self.zero_code::<1>(mq, d, cx, &mut f, i, m) >> p;
                 }
-                if rows & 4 != 0 {
-                    new |= self.zero_code::<2>(mq, d, cx, &mut f, i, m) << p;
+                if rows & sample(2) != 0 {
+                    new |= self.zero_code::<2>(mq, d, cx, &mut f, i, m) >> p;
                 }
-                if rows & 8 != 0 {
-                    new |= self.zero_code::<3>(mq, d, cx, &mut f, i, m) << p;
+                if rows & sample(3) != 0 {
+                    new |= self.zero_code::<3>(mq, d, cx, &mut f, i, m) >> p;
                 }
             }
             self.words[i] = f;
@@ -1243,7 +1285,7 @@ impl Block<'_> {
 
     /// Zero coding of row `R` of the column at word `i`, whose word is `f`
     /// and whose top sample is `m`, and where it becomes significant, its
-    /// sign: gives the row's bit of a column of the map where it does.
+    /// sign: gives the row's bit of a group's first column where it does.
     #[inline(always)]
     fn zero_code<const R: u32>(
         &mut self,
@@ -1262,7 +1304,7 @@ impl Block<'_> {
         let neg = mq.decode(d, &mut cx[CTX_SIGN + (t & 7) as usize]) ^ (t >> 3);
         self.mags[m + R as usize * self.w] = self.mag | neg << 31;
         self.set_significant(f, i, R, neg);
-        1 << R
+        sample(R)
     }
 }
 

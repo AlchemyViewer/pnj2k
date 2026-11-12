@@ -115,13 +115,17 @@ significance bits. Padding columns and stripes remove coordinate checks.
 Three maps say which samples a pass codes, a bit for each sample: the
 significant ones, those the plane's significance propagation coded, and
 those refined before. A map word holds 16 columns of a stripe in the order
-a pass visits their samples, so a pass takes a word's set bits one after
-another with no test of the samples between. Significance propagation
-finds its samples by spreading the significant samples' bits to the eight
-places around each; a sample made significant adds the ones it reaches.
-Refinement takes the samples significant before the plane. Cleanup takes
-the rest a column at a time, with fixed shifts for each of the four rows,
-since a column it visits has most of its rows to code.
+a pass visits their samples, from the top bit down, so a pass takes a
+word's set bits one after another, each found by a count of leading zeros,
+with no test of the samples between. The order runs from the top because
+a count of trailing zeros waits, on some CPUs, for the register it writes
+([performance.md](performance.md#build-settings-and-the-allocator)).
+Significance propagation finds its samples by spreading the significant
+samples' bits to the eight places around each; a sample made significant
+adds the ones it reaches. Refinement takes the samples significant before
+the plane. Cleanup takes the rest a column at a time, with fixed shifts
+for each of the four rows, since a column it visits has most of its rows
+to code.
 
 MQ registers remain local to each pass. The decoder reads up to six bytes
 ahead. Bytes that can carry into 0xFF wait until C.3's BYTEIN would consume
@@ -135,8 +139,8 @@ it stores the one it has just used, and hands that one on in a register
 where the two are the same, so the next decision does not wait to read
 what has only just been stored. Passes compile for each instruction set,
 each kind a function of its own, using vectors to find a stripe's empty
-columns and, on AVX2, `lzcnt`, `tzcnt` and BMI2 shifts. They run at AVX2
-where the CPU has more, since they use nothing of AVX-512.
+columns and, on AVX2, `lzcnt` and BMI2 shifts. They run at AVX2 where the
+CPU has more, since they use nothing more of AVX-512 than wider vectors.
 
 A cleanup pass takes a run of columns with nothing significant in or around
 them together. Each codes one run-length decision; while those are certain

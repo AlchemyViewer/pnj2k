@@ -13,10 +13,11 @@ has: SSE2, SSE4.2, AVX2 and AVX-512 on x86-64, NEON on AArch64 and simd128
 on WebAssembly, with its scalar fallback elsewhere. A `Decoder` or an
 `Encoder` finds the best level the CPU has when it is made, and every
 kernel runs at that level. Tier-1, scalar code, is compiled for each
-level too, for the bit instructions that come with AVX2 (`lzcnt`, `tzcnt`,
-BMI2's shifts); the decoder's runs at AVX2 where the CPU has AVX-512,
-which its passes use nothing of. Every kernel gives exactly what its
-scalar form gives, so a decode or an encode is the same on every machine.
+level too, for the bit instructions that come with AVX2 (`lzcnt`, BMI2's
+shifts); the decoder's runs at AVX2 where the CPU has AVX-512, of which
+its passes use nothing but wider vectors. Every kernel gives exactly what
+its scalar form gives, so a decode or an encode is the same on every
+machine.
 
 The irreversible (9/7) wavelet runs in 16-bit fixed point by default for
 components of up to 8 bits, the faster of its two forms, and in 32-bit
@@ -291,31 +292,45 @@ floating point by default and Tier-1 tested each row of a column,
 x86-64-v3 decoded 6 to 8% slower than the baseline target and only the
 machine's own CPU gained.
 
-Part of what naming x86-64-v3 gains the decoder is one instruction's. A
-pass finds its next sample with `tzcnt`, and on a Zen 5 `tzcnt` waits for
-whatever last wrote the register it writes, as `bsf` does and `blsr` too;
-`lzcnt` and `popcnt` do not. Timed alone, in a loop that multiplies a
-register and then counts into it, `tzcnt` took the multiply's three
-cycles and one more for each turn, and `lzcnt` one cycle. Where the
-compiler gives that count a register the arithmetic decoder's decision
-has just written, a sample's table lookups cannot start until the
-decision before it is made, and significance propagation, the pass that
-takes most, runs 8 to 13% slower. Which register it gives turns on the
-code around, not on anything the source says: of nine variants of the
-passes built while this was looked into, five had it the slow way, among
-them one that only passed by the stripes with nothing to code and one
-that only inlined the refill. The first of those, built so that the
-compiler clears the register, ran as the unchanged passes did. At commit
-e14592d the passes compiled for AVX2 have the register that does not
-wait and those compiled for AVX-512 the one that does, which is the 3 to
-5% that commit measured between the two: built so that the compiler
-clears the register, the two ran within 2% of each other. The compiler
-clears it, with an `xor` of the register ahead of the count, where the
-target CPU is one it knows to need that, which x86-64-v3 and a Zen 5 by
-its own name are and the baseline target is not. With the passes as
-e14592d has them, on one thread: x86-64-v3 1.02 times a build for the
-baseline target, x86-64-v4 1.02 to 1.03 times and the machine's own CPU
-1.03 to 1.04 times.
+At commit e14592d and before, part of what naming x86-64-v3 gained the
+decoder was one instruction's. A pass found its next sample with `tzcnt`,
+and on a Zen 5 `tzcnt` waits for whatever last wrote the register it
+writes, as `bsf`, `bsr`, `blsr`, `blsi` and `blsmsk` do; `lzcnt`,
+`popcnt`, `andn`, `bzhi` and BMI2's shifts do not. Timed alone, in a loop
+that multiplies a register and then counts into it, `tzcnt` took the
+multiply's three cycles and one more for each turn, and `lzcnt` one
+cycle. Where the compiler gave that count a register the arithmetic
+decoder's decision had just written, a sample's table lookups could not
+start until the decision before it was made, and significance
+propagation, the pass that takes most, ran 8 to 13% slower. Which
+register it gave turned on the code around, not on anything the source
+said: of nine variants of the passes built while this was looked into,
+five had it the slow way, among them one that only passed by the stripes
+with nothing to code and one that only inlined the refill. The first of
+those, built so that the compiler clears the register, ran as the
+unchanged passes did. At e14592d the passes compiled for AVX2 had the
+register that does not wait and those compiled for AVX-512 the one that
+does, which is the 3 to 5% that commit measured between the two: built
+so that the compiler clears the register, the two ran within 2% of each
+other. The compiler clears it, with an `xor` of the register ahead of
+the count, where the target CPU is one it knows to need that, which
+x86-64-v3 and a Zen 5 by its own name are and the baseline target is
+not. With the passes as e14592d has them, on one thread: x86-64-v3 1.02
+times a build for the baseline target, x86-64-v4 1.02 to 1.03 times and
+the machine's own CPU 1.03 to 1.04 times.
+
+The maps that say which samples a pass codes now hold them from the top
+bit down, and a pass finds its next with `lzcnt`, whatever register the
+compiler gives it. Built for the baseline target, the passes compiled
+for AVX-512 take the time those compiled for AVX2 do, Tier-1 within 2%
+either way on three of the encodings above, and a build for x86-64-v3
+takes 1 to 2% less time in Tier-1 than one for the baseline target.
+Against e14592d, where the register fell well, a decode on one thread
+has 0.99 to 1.02 times the megapixels per second: refinement takes 8 to
+13% less time, for the context it now hands on (see
+[architecture.md](architecture.md)), and significance propagation about
+2% more, where taking a sample out of its word is now a shift and a mask
+and was one instruction.
 
 With mimalloc as Rust's allocator (`cargo xtask baseline --mimalloc`; the
 `mimalloc` feature of `pnj2k-capi`), a decode by a decoder kept between

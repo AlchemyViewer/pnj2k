@@ -540,9 +540,22 @@ proptest! {
 fn map_of(at: &[(usize, usize)]) -> [u64; MAP] {
     let mut map = [0u64; MAP];
     for &(x, y) in at {
-        map[group(y / 4, x)] |= 1 << (4 * (x % GROUP) + y % 4);
+        map[group(y / 4, x)] |= sample((4 * (x % GROUP) + y % 4) as u32);
     }
     map
+}
+
+/// A pass takes a word's samples from the top bit, and meets them in its
+/// own order: a column before the next, a column's rows from its first.
+#[test]
+fn a_words_samples_are_met_in_the_order_of_a_pass() {
+    for first in 0..64u32 {
+        for second in first + 1..64 {
+            let word = sample(first) | sample(second);
+            assert_eq!(word.leading_zeros(), first);
+            assert_eq!((word & !sample(first)).leading_zeros(), second);
+        }
+    }
 }
 
 proptest! {
@@ -560,7 +573,7 @@ proptest! {
                 for p in 0..64 {
                     let (x, y) = (x0 + p / 4, 4 * s + p % 4);
                     let want = at.iter().any(|&(u, v)| u.abs_diff(x) <= 1 && v.abs_diff(y) <= 1);
-                    prop_assert_eq!(found >> p & 1 != 0, want, "({}, {})", x, y);
+                    prop_assert_eq!(found & sample(p as u32) != 0, want, "({}, {})", x, y);
                 }
             }
         }
@@ -597,10 +610,10 @@ proptest! {
 #[test]
 fn a_significant_sample_reaches_the_samples_after_it() {
     for r in 0..4i32 {
-        let mut want = 0u8;
+        let mut want = 0u64;
         for (dx, dy) in [(0, 1), (1, -1), (1, 0), (1, 1)] {
             if (0..4).contains(&(r + dy)) {
-                want |= 1 << (4 * dx + r + dy);
+                want |= sample((4 * dx + r + dy) as u32);
             }
         }
         assert_eq!(GAINS[r as usize], want, "row {r}");
