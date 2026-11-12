@@ -39,6 +39,11 @@
 //! branch predicts: the compiler otherwise makes branches of some of
 //! them, and of different ones as the code around them changes.
 //!
+//! A decision in the context the one before it used would read what that
+//! one has only just stored. Refinement, whose three contexts mostly
+//! repeat, reads its next sample's context before it stores this one's,
+//! and hands this one's on in a register where they are the same context.
+//!
 //! A cleanup pass takes a run of columns with nothing significant in or
 //! around them together. Each codes one run-length decision, and while
 //! those are certain to be the more probable symbol with no
@@ -454,6 +459,15 @@ impl<'a> Mq<'a> {
         }
         (was.0 as u32 & 1) ^ u32::from(lps)
     }
+
+    /// Decodes one decision in a context the caller holds, `was`, giving the
+    /// decision and the context after it.
+    #[inline(always)]
+    fn decide(&mut self, r: &mut Reg, was: Cx) -> (u32, Cx) {
+        let mut cx = was;
+        let bit = self.decode(r, &mut cx);
+        (bit, cx)
+    }
 }
 
 /// A codeword segment of a [`Job`]: its bytes, which `data[start..end]`
@@ -723,15 +737,14 @@ struct Block<'b> {
     refined: [u64; MAP],
 }
 
-/// What decides a pass's samples: the arithmetic decoder, in the context
-/// each is given, or raw bits, which take no context.
+/// What decides a significance propagation pass's samples: the arithmetic
+/// decoder, in the context each is given, or raw bits, which take no
+/// context.
 trait Decisions {
     /// Whether a sample becomes significant, its zero coding context `ctx`.
     fn significant(&mut self, ctx: u8) -> u32;
     /// A sample's sign, from its entry `t` of [`SC`].
     fn negative(&mut self, t: u32) -> u32;
-    /// A sample's next magnitude bit, its refinement context `ctx`.
-    fn refinement(&mut self, ctx: usize) -> u32;
 }
 
 /// The arithmetic decoder with its registers, which the pass keeps in
@@ -754,11 +767,6 @@ impl Decisions for Arithmetic<'_, '_> {
             .decode(self.d, &mut self.cx[CTX_SIGN + (t & 7) as usize])
             ^ (t >> 3)
     }
-
-    #[inline(always)]
-    fn refinement(&mut self, ctx: usize) -> u32 {
-        self.mq.decode(self.d, &mut self.cx[ctx])
-    }
 }
 
 impl Decisions for Raw<'_> {
@@ -770,11 +778,6 @@ impl Decisions for Raw<'_> {
     /// A raw sign is the bit itself, with no prediction.
     #[inline(always)]
     fn negative(&mut self, _: u32) -> u32 {
-        self.bit()
-    }
-
-    #[inline(always)]
-    fn refinement(&mut self, _: usize) -> u32 {
         self.bit()
     }
 }
@@ -840,7 +843,7 @@ impl Block<'_> {
             Kind::Refinement => {
                 for s in 0..self.stripes {
                     for x in (0..self.w).step_by(GROUP) {
-                        self.refinement(bits, plane, s, x);
+                        self.raw_refinement(bits, plane, s, x);
                     }
                 }
             }
@@ -918,10 +921,9 @@ impl Block<'_> {
             #[inline(always)]
             || {
                 let mut d = *reg;
-                let mut by = Arithmetic { mq, d: &mut d, cx };
                 for s in 0..self.stripes {
                     for x in (0..self.w).step_by(GROUP) {
-                        self.refinement(&mut by, plane, s, x);
+                        self.refinement(mq, &mut d, cx, plane, s, x);
                     }
                 }
                 *reg = d;
@@ -1067,26 +1069,76 @@ impl Block<'_> {
     /// Magnitude refinement of the 16 columns from `x0` of stripe `s`, in
     /// plane `plane`: the samples significant before the plane, found
     /// together from the maps and taken one after another.
+    ///
+    /// A sample's context is read before the decision ahead of it stores
+    /// its own, and where the two are one context the decision hands it
+    /// on: most refinements are in the context the one before them used,
+    /// and would otherwise wait to read what that one has just stored.
     #[inline(always)]
-    fn refinement(&mut self, by: &mut impl Decisions, plane: u32, s: usize, x0: usize) {
+    fn refinement(
+        &mut self,
+        mq: &mut Mq<'_>,
+        d: &mut Reg,
+        cx: &mut [Cx; 19],
+        plane: u32,
+        s: usize,
+        x0: usize,
+    ) {
         let k = group(s, x0);
         let base = (s + 1) * self.stride + 1 + x0;
         let top = 4 * s * self.w + x0;
         let mut rest = self.sig[k] & !self.coded[k];
         let again = self.refined[k];
         self.refined[k] = again | rest;
+        if rest == 0 {
+            return;
+        }
+        let words = &*self.words;
+        // The refinement context of the sample at bit `p` of the group: 14
+        // for a first refinement with no significant neighbour, 15 with
+        // one, and 16 for a later refinement.
+        let context = |p: u32| {
+            let f = words[base + (p >> 2) as usize];
+            let first = 14 + usize::from(f >> (3 * (p & 3)) & NEIGHBOURS != 0);
+            if again >> p & 1 != 0 { 16 } else { first }
+        };
+        let mut p = rest.trailing_zeros();
+        rest &= rest - 1;
+        let mut ctx = context(p);
+        let mut was = cx[ctx];
+        loop {
+            // The sample after this one; past the last, the group's first,
+            // whose context is read and not used.
+            let after = rest.trailing_zeros() & 63;
+            let next = context(after);
+            let stored = cx[next];
+            let (bit, now) = mq.decide(d, was);
+            cx[ctx] = now;
+            let m = top + (p >> 2) as usize + (p & 3) as usize * self.w;
+            self.mags[m] = self.mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
+            if rest == 0 {
+                break;
+            }
+            rest &= rest - 1;
+            was = select_unpredictable(next == ctx, now, stored);
+            p = after;
+            ctx = next;
+        }
+    }
+
+    /// [`refinement`](Self::refinement) from raw bits, which take no
+    /// context.
+    #[inline(always)]
+    fn raw_refinement(&mut self, bits: &mut Raw<'_>, plane: u32, s: usize, x0: usize) {
+        let k = group(s, x0);
+        let top = 4 * s * self.w + x0;
+        let mut rest = self.sig[k] & !self.coded[k];
+        self.refined[k] |= rest;
         while rest != 0 {
             let p = rest.trailing_zeros();
             rest &= rest - 1;
-            let (x, r) = ((p >> 2) as usize, p & 3);
-            let f = self.words[base + x];
-            // 14 for a first refinement with no significant neighbour, 15
-            // with one, and 16 for a later refinement.
-            let first = 14 + usize::from(f >> (3 * r) & NEIGHBOURS != 0);
-            let ctx = if again >> p & 1 != 0 { 16 } else { first };
-            let bit = by.refinement(ctx);
-            let m = top + x + r as usize * self.w;
-            self.mags[m] = self.mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
+            let m = top + (p >> 2) as usize + (p & 3) as usize * self.w;
+            self.mags[m] = self.mags[m].wrapping_add(bits.bit() << (plane + 1)) - (1 << plane);
         }
     }
 

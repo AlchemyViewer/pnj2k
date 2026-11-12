@@ -369,8 +369,14 @@ enum Coder<'a> {
 /// best is `level`: AVX2 where it has more.
 ///
 /// The passes are scalar code that wants the bit instructions AVX2 brings
-/// and nothing of AVX-512, and compiled for AVX-512 they measured 3 to 5%
-/// slower on a Zen 5 than compiled for AVX2.
+/// and nothing of AVX-512. Compiled for AVX-512 they measured 3 to 5%
+/// slower on a Zen 5 than compiled for AVX2, which was the compiler's
+/// choice of a register and not AVX-512: on that CPU `tzcnt` waits for
+/// whatever last wrote the register it writes, and in that build the count
+/// that finds a pass's next sample wrote one the decision before it had
+/// just written, so a sample's lookups could not start until then. The
+/// same code may fall either way at any level (see
+/// `docs/performance.md`).
 pub(crate) fn passes_level(level: fearless_simd::Level) -> fearless_simd::Level {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if let Some(avx2) = level.as_avx2() {

@@ -129,11 +129,14 @@ them. Symbol decisions, context updates and renormalisation use branch-free
 arithmetic, each choice marked for the compiler as one no branch
 predicts. A context holds its state's Qe beside the state, so that a
 decision starts from the context alone and the lookup of the states that
-may follow runs beside it. Passes compile for each instruction set, each
-kind a function of its own, using vectors to find a stripe's empty columns
-and, on AVX2, `lzcnt`, `tzcnt` and BMI2 shifts. They run at AVX2 where the
-CPU has more: they use nothing of AVX-512 and measured slower compiled for
-it.
+may follow runs beside it. A refinement pass, whose three contexts mostly
+repeat from one sample to the next, reads its next sample's context before
+it stores the one it has just used, and hands that one on in a register
+where the two are the same, so the next decision does not wait to read
+what has only just been stored. Passes compile for each instruction set,
+each kind a function of its own, using vectors to find a stripe's empty
+columns and, on AVX2, `lzcnt`, `tzcnt` and BMI2 shifts. They run at AVX2
+where the CPU has more, since they use nothing of AVX-512.
 
 A cleanup pass takes a run of columns with nothing significant in or around
 them together. Each codes one run-length decision; while those are certain

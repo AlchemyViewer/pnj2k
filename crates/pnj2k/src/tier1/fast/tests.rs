@@ -337,6 +337,26 @@ fn a_codeword_ending_ff_80_decodes_as_the_generic_decoder_does() {
     check_block(47, 28, 2, 1, 2, &bytes).unwrap();
 }
 
+/// A codeword long enough to reach every pass, with no 0xFF to end it at a
+/// marker: nine planes of refinement after the first, in the three
+/// refinement contexts as they repeat and as they change from one sample to
+/// the next, in blocks of whole and of part groups and stripes.
+#[test]
+fn refinements_whose_contexts_repeat_and_change_match_the_generic_decoder() {
+    let mut seed = 0x2545_F491u32;
+    let bytes: Vec<u8> = (0..24_000)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 16) % 255) as u8
+        })
+        .collect();
+    for (width, height) in [(64, 64), (37, 23), (16, 4), (1, 9)] {
+        for orient in 0..4 {
+            check_block(width, height, 10, orient, 28, &bytes).unwrap();
+        }
+    }
+}
+
 /// Two bytes after 0xFF with the stuff bit set, the second read where the
 /// first has left the code register at or past the interval: its carry
 /// runs through bits that are all ones and out of the register, as the
