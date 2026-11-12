@@ -435,6 +435,78 @@ fn a_reused_decoder_releases_storage_when_limits_tighten() {
     assert!(held as u64 <= limit, "retained {held} under limit {limit}");
 }
 
+/// A decoder keeps a chain of each sample type, each behind a lock, for
+/// every component of the last tile it laid out, though a decode takes
+/// only some of them. After a decode of one of many components, a decode
+/// of one component keeps that storage only where its limits hold it:
+/// what the decoder keeps then, and the most it holds in that decode
+/// again, fit them at the least limit under which it keeps the storage,
+/// and one byte less gives up the storage. No size is assumed for a lock;
+/// on pthreads each allocates its own when first taken.
+#[test]
+fn a_reused_decoder_counts_the_lock_of_every_chain_it_keeps() {
+    let _turn = turn();
+    let small = many_components(1);
+    let req = DecodeRequest::new().components(0..1);
+    let fresh = request_limits(&small, &req);
+    let layout = fresh.max_layout_bytes;
+    let expected = {
+        let cs = Codestream::parse_with_limits(&small, Mode::Strict, fresh).unwrap();
+        Decoder::new().decode(&cs, &small, &req).unwrap()
+    };
+    // What a decoder that first decodes `warm`, where given, keeps after
+    // decoding `small` under the decoded limit `decoded`, with the image
+    // it gives, and the most it holds in that decode again. Both parses
+    // are made before counting.
+    let run = |warm: Option<&[u8]>, decoded: u64| -> (u64, u64) {
+        let limits = Limits::default()
+            .max_decoded_bytes(decoded)
+            .max_layout_bytes(layout);
+        let cs = Codestream::parse_with_limits(&small, Mode::Strict, limits).unwrap();
+        let warm = warm.map(|data| (Codestream::parse(data, Mode::Strict).unwrap(), data));
+        let base = ALL_HELD.load(Ordering::Relaxed);
+        let mut decoder = Decoder::new();
+        if let Some((warm_cs, data)) = &warm {
+            drop(decoder.decode(warm_cs, data, &req).unwrap());
+        }
+        let image = decoder.decode(&cs, &small, &req).unwrap();
+        let kept = ALL_HELD.load(Ordering::Relaxed).saturating_sub(base);
+        assert_eq!(image, expected, "under the decoded limit {decoded}");
+        drop(image);
+        ALL_PEAK.store(ALL_HELD.load(Ordering::Relaxed), Ordering::Relaxed);
+        let again = decoder.decode(&cs, &small, &req).unwrap();
+        let most = ALL_PEAK.load(Ordering::Relaxed).saturating_sub(base);
+        assert_eq!(again, expected, "again under the decoded limit {decoded}");
+        drop((again, decoder));
+        assert_eq!(ALL_HELD.load(Ordering::Relaxed), base, "a dropped decoder");
+        (kept as u64, most as u64)
+    };
+    let (alone, _) = run(None, fresh.max_decoded_bytes);
+    for n in [23, 64] {
+        let warm = many_components(n);
+        let keeps = |decoded| run(Some(&warm), decoded).0 > alone;
+        let (mut low, mut high) = (fresh.max_decoded_bytes, 1 << 30);
+        assert!(!keeps(low) && keeps(high), "{n} components");
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if keeps(mid) {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        let limit = high + layout;
+        let (kept, most) = run(Some(&warm), high);
+        assert!(
+            kept <= limit && most <= limit,
+            "after {n} components, kept {kept} and held {most} under limits of {high} and {layout}"
+        );
+        let (kept, most) = run(Some(&warm), high - 1);
+        assert_eq!(kept, alone, "{n} components, one byte under");
+        assert!(most < limit, "{n} components, one byte under");
+    }
+}
+
 /// Cloning a parse preserves its reusable state; extending only one clone
 /// and alternating it with the original must still charge retained buffers.
 #[test]

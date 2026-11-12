@@ -716,8 +716,13 @@ impl Decoder {
         fn lines<T>(v: &Vec<Vec<T>>) -> u64 {
             held(v) + v.iter().map(held).sum::<u64>()
         }
+        // Each chain's lock counts as `state_bytes` counts it, whether or
+        // not a decode has taken it yet: taking it here may allocate it.
         fn chains<T: Lane>(v: &Vec<Mutex<Chain<T>>>) -> u64 {
-            held(v) + v.iter().map(|c| lock(c).held_bytes()).sum::<u64>()
+            held(v)
+                + v.iter()
+                    .map(|c| lock(c).held_bytes() + ahead::LOCK_BYTES)
+                    .sum::<u64>()
         }
         fn pipes<T: Lane>(pipes: &Vec<Pipe<T>>, taps: &Vec<Tap<T>>) -> u64 {
             let each = pipes.iter().zip(taps).map(|(p, t)| p.held_bytes(t));

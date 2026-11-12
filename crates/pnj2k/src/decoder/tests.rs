@@ -1938,6 +1938,81 @@ fn an_oversized_kept_layout_goes_alone() {
     assert_eq!(counted, held);
 }
 
+/// `n` 8-bit components of 8 by 8 in one tile, one level of the 5/3, no
+/// colour transform, empty packets.
+fn many_components(n: u16) -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&n.to_be_bytes());
+    for _ in 0..n {
+        siz.extend_from_slice(&[7, 1, 1]);
+    }
+    segment(&mut b, 0xFF51, &siz);
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    segment(&mut b, 0xFF5C, &[2 << 5, 9 << 3, 10 << 3, 10 << 3, 11 << 3]);
+    // One empty packet for each resolution of each component.
+    let packets = 2 * usize::from(n);
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    b.extend_from_slice(&((14 + packets) as u32).to_be_bytes());
+    b.extend_from_slice(&[0, 1, 0xFF, 0x93]);
+    b.extend(std::iter::repeat_n(0, packets));
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+/// Every chain a decoder keeps counts its lock, as [`super::state_bytes`]
+/// counts it, of whichever sample type and whether or not a decode has
+/// taken the lock: on pthreads each allocates its lock when first taken.
+#[test]
+fn every_kept_chain_counts_its_lock() {
+    use std::sync::Mutex;
+
+    use crate::limits::held;
+    use crate::pipeline::ahead::LOCK_BYTES;
+
+    let mut decoder = Decoder::new();
+    let base = decoder.held_bytes();
+    decoder.chains16.resize_with(2, Mutex::default);
+    decoder.chains32.resize_with(3, Mutex::default);
+    decoder.chains_f.resize_with(4, Mutex::default);
+    let vectors = held(&decoder.chains16) + held(&decoder.chains32) + held(&decoder.chains_f);
+    assert_eq!(super::lock(&decoder.chains16[0]).held_bytes(), 0);
+    assert_eq!(
+        decoder.held_bytes(),
+        base + vectors + 9 * LOCK_BYTES,
+        "empty chains of each sample type"
+    );
+
+    // A decode of one of many components lays a chain of every sample
+    // type out for each of them, though it takes one type of one alone.
+    let n = 23;
+    let data = many_components(n);
+    let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+    let req = DecodeRequest::new().components(0..1);
+    let mut decoder = Decoder::new();
+    decoder.decode(&cs, &data, &req).unwrap();
+    for len in [
+        decoder.chains16.len(),
+        decoder.chains32.len(),
+        decoder.chains_f.len(),
+    ] {
+        assert_eq!(len, usize::from(n));
+    }
+    let total = decoder.held_bytes();
+    let vectors = held(&decoder.chains16) + held(&decoder.chains32) + held(&decoder.chains_f);
+    decoder.chains16 = Vec::new();
+    decoder.chains32 = Vec::new();
+    decoder.chains_f = Vec::new();
+    let chains = total - decoder.held_bytes();
+    assert!(
+        chains >= vectors + 3 * u64::from(n) * LOCK_BYTES,
+        "{n} components' chains counted {chains} bytes, {vectors} of them their vectors"
+    );
+}
+
 /// A fresh layout that exceeds its limit cannot be repaired by throwing
 /// away an earlier decode's storage and repeating the same decode.
 #[test]
