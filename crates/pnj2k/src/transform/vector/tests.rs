@@ -442,8 +442,73 @@ proptest! {
         }
     }
 
-    /// A line synthesised under one dispatch is the steps, the restoring
-    /// and the interleaving of the scalar kernels, one after another.
+    /// A line synthesised in one sweep is the line the scalar kernels
+    /// make step by step: of any columns of a line that starts at an even
+    /// or an odd position, in halves as long as a decoder keeps them, with
+    /// whatever lies in them beyond what the columns are made from, at
+    /// every instruction set and not only the one that sweeps. Where the
+    /// halves are too short for a sweep, the steps make the line.
+    #[test]
+    fn swept_lines_match_their_scalar_form(
+        (x0, width, c0, c1) in (0u32..9, 2u32..300).prop_flat_map(|(x0, width)| {
+            (Just(x0), Just(width), 0..width, 1..=width)
+        }).prop_map(|(x0, width, a, b)| {
+            let (a, b) = if a < b { (a, b) } else { (b - 1, a + 1) };
+            (x0, width, x0 + a, x0 + b)
+        }),
+        whole in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        const PAD: usize = kernels::SWEEP;
+        let (c0, c1) = if whole { (x0, x0 + width) } else { (c0, c1) };
+        let plan = Across::new((x0, x0 + width), (c0, c1), PAD);
+        let n = (c1 - c0) as usize;
+        let mut state = seed;
+        let mut next = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 48) as i16
+        };
+        for trail in [kernels::SWEEP + 4, 4] {
+            let half = PAD + (width as usize).div_ceil(2) + trail;
+            let lo: Vec<i16> = (0..half).map(|_| next()).collect();
+            let hi: Vec<i16> = (0..half).map(|_| next()).collect();
+            let sweep = plan.sweep(half, half, n);
+            prop_assert!(
+                trail == 4 || sweep.is_some(),
+                "no sweep of {} columns in halves of {}: {:?}", n, half, plan
+            );
+            let (mut wl, mut wh, mut want) = (lo.clone(), hi.clone(), vec![0i16; n]);
+            kernels::across(
+                &mut wl,
+                &mut wh,
+                &mut want,
+                &plan,
+                4,
+                |s, x, a, b| match s {
+                    0 => kernels::irr_delta_i16(x, a, b),
+                    1 => kernels::irr_gamma_i16(x, a, b),
+                    2 => kernels::irr_beta_i16(x, a, b),
+                    _ => kernels::irr_alpha_i16(x, a, b),
+                },
+                kernels::double_i16,
+                kernels::interleave,
+            );
+            for level in levels() {
+                let (mut gl, mut gh, mut got) = (lo.clone(), hi.clone(), vec![0i16; n]);
+                across_fix(level, &mut gl, &mut gh, &mut got, &plan);
+                prop_assert_eq!(&got, &want, "{:?}, {} after the halves, {:?}", level, trail, plan);
+                if let Some((l, h)) = sweep {
+                    let mut swept = vec![0i16; n];
+                    dispatch!(level, simd => sweep_fix(simd, &lo, &hi, &mut swept, l, h, plan.lo_first));
+                    prop_assert_eq!(&swept, &want, "swept at {:?}, {:?}", level, plan);
+                }
+            }
+        }
+    }
+
+    /// A line synthesised step by step under one dispatch is the steps, the
+    /// restoring and the interleaving of the scalar kernels, one after
+    /// another.
     #[test]
     fn fixed_point_lines_match_their_scalar_form(
         (plan, n) in plans(),
@@ -468,7 +533,7 @@ proptest! {
         );
         for level in levels() {
             let (mut gl, mut gh, mut got) = (lo.clone(), hi.clone(), vec![0i16; n]);
-            across_fix(level, &mut gl, &mut gh, &mut got, &plan);
+            across_fix_steps(level, &mut gl, &mut gh, &mut got, &plan);
             prop_assert_eq!((&got, &gl, &gh), (&want, &wl, &wh), "{:?}", level);
         }
     }
@@ -571,11 +636,12 @@ proptest! {
     ) {
         type Step = fn(Level, &mut [i16], &[i16], &[i16]);
         type Scalar = fn(&mut [i16], &[i16], &[i16]);
-        let steps: [(Step, Scalar); 4] = [
+        let steps: [(Step, Scalar); 5] = [
             (delta_i16, kernels::irr_delta_i16),
             (gamma_i16, kernels::irr_gamma_i16),
             (beta_i16, kernels::irr_beta_i16),
             (alpha_i16, kernels::irr_alpha_i16),
+            (alpha_double_i16, kernels::irr_alpha_double_i16),
         ];
         for (kernel, scalar) in steps {
             let mut want = x.clone();

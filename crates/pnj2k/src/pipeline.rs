@@ -91,8 +91,10 @@ impl Lane for f32 {
 
 /// A sample type and wavelet's kernels.
 pub(crate) struct Ops<T: 'static> {
-    /// The lifting steps in order: even samples are updated by the first
-    /// and third, odd ones by the second and fourth.
+    /// The lifting steps down the columns, in order: even rows are
+    /// updated by the first and third, odd ones by the second and fourth.
+    /// Where odd samples are held at half their value through the steps,
+    /// the last brings them back.
     pub(crate) steps: &'static [Step<T>],
     /// Multiplies a line by a factor between 1 and 2.
     pub(crate) scale: fn(Isa, &mut [T], f32),
@@ -109,9 +111,6 @@ pub(crate) struct Ops<T: 'static> {
     pub(crate) sample: fn(u64, bool, f32) -> T,
     /// Synthesis of a line of one odd-indexed sample (1D_SR, F.3.6).
     pub(crate) lone: fn(T) -> T,
-    /// Brings odd samples held at half their value back after the last
-    /// step down the columns.
-    pub(crate) restore: fn(Isa, &mut [T]),
     /// Whether odd samples are held at half their value through the steps.
     pub(crate) odd_half: bool,
     /// Whether this is the reversible wavelet.
@@ -154,7 +153,6 @@ pub(crate) static REV_I16: Ops<i16> = Ops {
     across: vector::across_rev_i16,
     sample: sample_rev_i16,
     lone: halve_i16,
-    restore: |_, _| {},
     odd_half: false,
     reversible: true,
 };
@@ -187,7 +185,6 @@ pub(crate) static REV_I32: Ops<i32> = Ops {
     },
     sample: sample_rev_i32,
     lone: halve_i32,
-    restore: |_, _| {},
     odd_half: false,
     reversible: true,
 };
@@ -197,14 +194,13 @@ pub(crate) static IRR_I16: Ops<i16> = Ops {
         vector::delta_i16,
         vector::gamma_i16,
         vector::beta_i16,
-        vector::alpha_i16,
+        vector::alpha_double_i16,
     ],
     scale: vector::scale_i16,
     transfer: vector::transfer_i16,
     across: vector::across_fix,
     sample: kernels::dequantise_i16,
     lone: same,
-    restore: vector::double_i16,
     odd_half: true,
     reversible: false,
 };
@@ -221,7 +217,6 @@ pub(crate) static IRR_F32: Ops<f32> = Ops {
     across: vector::across_f32,
     sample: kernels::dequantise_f32,
     lone: same,
-    restore: |_, _| {},
     odd_half: false,
     reversible: false,
 };
@@ -233,10 +228,16 @@ thread_local! {
     pub(crate) static BLOCKS_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Samples reserved before each half-line, at least [`MARGIN`].
-const PAD: usize = 8;
+/// Samples reserved before each half-line: at least [`MARGIN`], and what
+/// a sweep of the line reads before its first pair
+/// ([`Across::sweep`](kernels::Across::sweep)).
+const PAD: usize = kernels::SWEEP;
 /// The extension's margin on either side of a half-line, in samples.
 const MARGIN: isize = 4;
+/// Samples reserved after each half-line: at least [`MARGIN`], and what a
+/// sweep reads past the line's last pair, which is the rest of the pairs it
+/// takes at a time and two more.
+const TRAIL: usize = kernels::SWEEP + 4;
 /// The lines each level keeps in its ring.
 const RING: usize = 8;
 /// Lines a level keeps for a window that starts below the resolution's
@@ -291,7 +292,7 @@ pub(crate) fn chain_struct_bytes(levels: u8) -> u64 {
 pub(crate) fn level_samples(rect: Rect, deep: bool, size: usize) -> (u64, u64) {
     let w = u64::from(rect.width());
     let ring = ring_slots(rect.height(), deep) as u64 * ring_stride(w, size) + ring_lead(size);
-    (ring, PAD as u64 + w.div_ceil(2) + MARGIN as u64)
+    (ring, PAD as u64 + w.div_ceil(2) + TRAIL as u64)
 }
 
 /// What decoding a tile-component's code-blocks needs, a strip at a time
@@ -842,7 +843,7 @@ impl<T: Lane> Level<T> {
         // The samples to the next cache line from where the ring's memory
         // starts, which is on a sample.
         self.base = self.ring.as_ptr().addr().wrapping_neg() % CACHE_LINE / size;
-        let half = PAD + self.width.div_ceil(2) + MARGIN as usize;
+        let half = PAD + self.width.div_ceil(2) + TRAIL;
         grow_exact(&mut self.lo, half, T::default())?;
         grow_exact(&mut self.hi, half, T::default())?;
         self.held = [u32::MAX; DEEP_RING];
@@ -857,7 +858,7 @@ impl<T: Lane> Level<T> {
     /// every line of the level.
     fn plan(&mut self) {
         self.margins = [[(PAD, PAD); 2 * MARGIN as usize]; 2];
-        self.across = Across::default();
+        self.across = Across::new((self.rect.x0, self.rect.x1), self.cols, PAD);
         let n = self.width;
         if n < 2 {
             return;
@@ -880,38 +881,14 @@ impl<T: Lane> Level<T> {
                 );
             }
         }
-        // The columns synthesised: each step's results reach one position
-        // further in, so the columns' own are exact from the halves'
-        // samples four positions either side of them, which may be the
-        // extension's.
-        let (c0, c1) = (i64::from(self.cols.0), i64::from(self.cols.1));
-        for (s, step) in self.across.steps.iter_mut().enumerate() {
-            let s = s as i64 + 1;
-            // Positions this step updates: of its parity, within
-            // c0 - 4 + s..c1 + 4 - s.
-            let (lo, hi) = (c0 - 4 + s, c1 + 4 - s);
-            let updates_even = s % 2 == 1;
-            let first = if updates_even { xl } else { xh };
-            let i0 = (lo - first).div_euclid(2) + i64::from((lo - first).rem_euclid(2) != 0);
-            let i1 = (hi - first + 1).div_euclid(2);
-            if i1 <= i0 {
-                continue;
-            }
-            // The other half's offset: the neighbour before is at
-            // index i - 1 when this half starts first, else at i.
-            let off = if updates_even == even_first { -1 } else { 0 };
-            *step = (
-                (PAD as i64 + i0) as usize,
-                (PAD as i64 + i0 + off) as usize,
-                (i1 - i0) as usize,
-            );
-        }
-        // The columns' samples of each half.
-        let lo_len = ((c1 + 1) / 2 - (c0 + 1) / 2) as usize;
-        let hi_len = (c1 - c0) as usize - lo_len;
-        self.across.lo = (PAD + ((c0 + 1) / 2 - (x0 + 1) / 2) as usize, lo_len);
-        self.across.hi = (PAD + (c0 / 2 - x0 / 2) as usize, hi_len);
-        self.across.lo_first = c0 % 2 == 0;
+        debug_assert!(
+            self.across
+                .sweep(self.lo.len(), self.hi.len(), self.span().len())
+                .is_some(),
+            "halves of {} samples for a sweep of {:?}",
+            self.lo.len(),
+            self.across
+        );
     }
 
     fn line(&self, slot: usize) -> &[T] {
@@ -1249,9 +1226,6 @@ fn ensure<T: Lane>(
         let (x, a, b) = three(&mut lv.ring[lv.base..], s, slot, a, b);
         let (x, a, b) = (&mut x[span.clone()], &a[span.clone()], &b[span]);
         ops.steps[usize::from(next) - 1](ctx.level, x, a, b);
-        if usize::from(next) == ops.steps.len() {
-            (ops.restore)(ctx.level, x);
-        }
         lv.stage[slot] = next;
     }
     Ok(slot)

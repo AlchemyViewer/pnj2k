@@ -113,6 +113,15 @@ pub(crate) fn irr_alpha_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     }
 }
 
+/// The last step with the odd samples it makes doubled back, as
+/// [`irr_alpha_i16`] and then [`double_i16`] leave them.
+pub(crate) fn irr_alpha_double_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        let v = x.wrapping_add(mulhrs(a.wrapping_add(b), Q_ALPHA));
+        *x = v.wrapping_add(v);
+    }
+}
+
 /// Doubles odd samples held at half their value.
 pub(crate) fn double_i16(x: &mut [i16]) {
     for x in x {
@@ -162,10 +171,78 @@ pub(crate) struct Across {
     pub(crate) lo_first: bool,
 }
 
+/// The pairs of samples a sweep of a line takes at a time
+/// ([`Across::sweep`]): the 16-bit lanes of the widest vector.
+pub(crate) const SWEEP: usize = 32;
+
+impl Across {
+    /// The plan for the columns `cols` of a line at the positions `line`,
+    /// each from its first to one past its last, in halves that hold their
+    /// first sample at `pad`.
+    pub(crate) fn new(line: (u32, u32), cols: (u32, u32), pad: usize) -> Self {
+        let mut plan = Self::default();
+        let (x0, x1) = (i64::from(line.0), i64::from(line.1));
+        if x1 - x0 < 2 {
+            return plan;
+        }
+        let even_first = x0 % 2 == 0;
+        // The halves' first positions.
+        let xl = x0 + i64::from(!even_first);
+        let xh = x0 + i64::from(even_first);
+        // The columns synthesised: each step's results reach one position
+        // further in, so the columns' own are exact from the halves'
+        // samples four positions either side of them, which may be the
+        // extension's.
+        let (c0, c1) = (i64::from(cols.0), i64::from(cols.1));
+        for (s, step) in plan.steps.iter_mut().enumerate() {
+            let s = s as i64 + 1;
+            // Positions this step updates: of its parity, within
+            // c0 - 4 + s..c1 + 4 - s.
+            let (lo, hi) = (c0 - 4 + s, c1 + 4 - s);
+            let updates_even = s % 2 == 1;
+            let first = if updates_even { xl } else { xh };
+            let i0 = (lo - first).div_euclid(2) + i64::from((lo - first).rem_euclid(2) != 0);
+            let i1 = (hi - first + 1).div_euclid(2);
+            if i1 <= i0 {
+                continue;
+            }
+            // The other half's offset: the neighbour before is at
+            // index i - 1 when this half starts first, else at i.
+            let off = if updates_even == even_first { -1 } else { 0 };
+            *step = (
+                (pad as i64 + i0) as usize,
+                (pad as i64 + i0 + off) as usize,
+                (i1 - i0) as usize,
+            );
+        }
+        // The columns' samples of each half.
+        let lo_len = ((c1 + 1) / 2 - (c0 + 1) / 2) as usize;
+        let hi_len = (c1 - c0) as usize - lo_len;
+        plan.lo = (pad + ((c0 + 1) / 2 - (x0 + 1) / 2) as usize, lo_len);
+        plan.hi = (pad + (c0 / 2 - x0 / 2) as usize, hi_len);
+        plan.lo_first = c0 % 2 == 0;
+        plan
+    }
+
+    /// Where a sweep of the line starts: the places in the low-pass and
+    /// high-pass halves of the pair the columns start in, an even sample
+    /// and the odd one after it. `None` where halves of `lo` and `hi`
+    /// samples do not hold what a sweep of `out` columns reads: it takes
+    /// [`SWEEP`] pairs at a time, the first from as many before the
+    /// columns' own, and reads each whole.
+    pub(crate) fn sweep(&self, lo: usize, hi: usize, out: usize) -> Option<(usize, usize)> {
+        let l = self.lo.0.checked_sub(usize::from(!self.lo_first))?;
+        let h = self.hi.0;
+        let reach = out.div_ceil(2 * SWEEP) * SWEEP + 2;
+        (l >= SWEEP - 2 && h >= SWEEP - 1 && l + reach <= lo && h + reach <= hi).then_some((l, h))
+    }
+}
+
 /// Synthesises a line horizontally from its halves `lo` and `hi`, extended
 /// already, into `out`: the first `steps` lifting steps of `plan`, each run
 /// by `step` from its number, then the high-pass samples restored and the
-/// halves interleaved.
+/// halves interleaved. The halves are left as the steps made them, which a
+/// line's synthesis need not do: nothing reads them again.
 ///
 /// A line's steps run under one dispatch this way, where the vector forms
 /// take it: a dispatch for each step costs about what a step over a short

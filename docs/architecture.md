@@ -174,11 +174,21 @@ step runs in the halves, and which samples the margins take, is the same
 for every line of a level and worked out once as the level is laid out; a
 line's steps and its interleaving then run under one dispatch to the
 instruction set's kernels, since a dispatch for each step costs about what
-a step over a short line does. Vertical lifting keeps required lines and
-their stages in a ring buffer, using reflected row indices for extension.
-See F.3.7. Each line of a ring starts on a cache line, so that the vectors
-a row is lifted from, as long as a cache line where the instruction set's
-are widest, do not each lie across two.
+a step over a short line does. At AVX-512 a line of the 16-bit fixed
+point is synthesised in one sweep, 32 pairs of samples at a time: each
+step runs a sample behind the one before it, so that what it reads of
+that step's results is the last sample of the block before and the rest
+of this one, both in registers, and a sample is read from the halves
+once and written to the line once. The halves keep 32 samples before
+their first and 36 after their last for what a sweep reads around a
+line. The narrower instruction sets move a register's samples along in
+more instructions than they save, and keep the steps.
+
+Vertical lifting keeps required lines and their stages in a ring buffer,
+using reflected row indices for extension. See F.3.7. Each line of a ring
+starts on a cache line, so that the vectors a row is lifted from, as long
+as a cache line where the instruction set's are widest, do not each lie
+across two.
 
 The normal ring has eight lines, or fewer for short levels, with capacity
 rounded up to a power of two. Before a line advances a lifting stage, its

@@ -18,7 +18,9 @@
 //! line's horizontal synthesis is its lifting steps, the doubling of its
 //! odd samples and the interleaving of its halves under one
 //! ([`kernels::across`]), and a code-block's transfer is every row of it
-//! ([`kernels::block`]).
+//! ([`kernels::block`]). At AVX-512 a line of the 16-bit fixed point is
+//! synthesised in one sweep, each sample read once and each result written
+//! once, with the steps between held in registers ([`sweep_fix`]).
 //!
 //! The 16-bit fixed point multiplies with a rounding high multiply, which
 //! `fearless_simd` has no operation for. On x86 from SSSE3 on it is one
@@ -616,10 +618,132 @@ pub(crate) fn across_rev_i16(
     ));
 }
 
+/// A line of the 9/7 in 16-bit fixed point synthesised horizontally, the
+/// samples [`kernels::across`] gives: in one sweep ([`sweep_fix`]) at
+/// AVX-512, where the halves hold what a sweep reads ([`Across::sweep`]),
+/// which a decoder's do, and otherwise step by step
+/// ([`across_fix_steps`]). A sweep leaves the halves as they were.
+///
+/// A sweep moves a step's results a sample along from one register to the
+/// next, which a register of 512 bits does in an instruction or two. The
+/// narrower sets take two for each 256 bits, and as many again to
+/// interleave them: at AVX2 a sweep is slower than the steps on lines of
+/// 512 samples and more, so those sets keep the steps.
+pub(crate) fn across_fix(
+    level: Level,
+    lo: &mut [i16],
+    hi: &mut [i16],
+    out: &mut [i16],
+    plan: &Across,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let Some(avx512) = level.as_avx512()
+        && let Some((l, h)) = plan.sweep(lo.len(), hi.len(), out.len())
+    {
+        avx512.vectorize(
+            #[inline(always)]
+            || sweep_fix(avx512, lo, hi, out, l, h, plan.lo_first),
+        );
+        return;
+    }
+    across_fix_steps(level, lo, hi, out, plan);
+}
+
+/// A line's horizontal synthesis in one sweep: the four steps, the odd
+/// samples doubled back and the interleaving, [`W`] pairs of samples at a
+/// time, each sample read once and each result written once.
+///
+/// A step updates one half from the other read at two places a sample
+/// apart, so a block of a step's results waits for one sample of the next
+/// block of the step before. Rather than wait, each step runs a sample
+/// behind the one before it: the block it needs is then the last sample of
+/// the block before and all but the last of this one, which the registers
+/// hold. Counting pairs from the columns' first, with `b` the place of a
+/// block's first pair, a block makes
+///
+/// - the even samples after the first step from `b + 2`,
+/// - the odd samples after the second from `b + 1`,
+/// - the even samples after the third from `b + 1`,
+/// - the odd samples after the fourth from `b`,
+///
+/// and its pairs are those from `b`. The block before the columns' first
+/// only primes the registers: of what it makes, the last few samples are
+/// true, which are those the first block of the line takes. `l` and `h`
+/// are the places of pair 0 in the halves ([`Across::sweep`]).
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn sweep_fix<S: Simd>(
+    simd: S,
+    lo: &[i16],
+    hi: &[i16],
+    out: &mut [i16],
+    l: usize,
+    h: usize,
+    lo_first: bool,
+) {
+    let blocks = out.len().div_ceil(2 * W);
+    let (los, _) = lo[l + 2 - W..l + 2 + W * blocks].as_chunks::<W>();
+    let (befores, _) = hi[h + 1 - W..h + 1 + W * blocks].as_chunks::<W>();
+    let (afters, _) = hi[h + 2 - W..h + 2 + W * blocks].as_chunks::<W>();
+    let mut blocks = los.iter().zip(befores).zip(afters);
+    let zero = i16x32::splat(simd, 0);
+    let mut held = [zero; 3];
+    if let Some(((lo, before), after)) = blocks.next() {
+        sweep_block(simd, &mut held, lo, before, after, lo_first);
+    }
+    for (o, ((lo, before), after)) in out.chunks_mut(2 * W).zip(blocks) {
+        let (low, high) = sweep_block(simd, &mut held, lo, before, after, lo_first);
+        if let Ok(o) = <&mut [i16; 2 * W]>::try_from(&mut *o) {
+            low.store_slice(&mut o[..W]);
+            high.store_slice(&mut o[W..]);
+        } else {
+            // The line's last pairs, fewer than a block.
+            let mut pairs = [0i16; 2 * W];
+            low.store_slice(&mut pairs[..W]);
+            high.store_slice(&mut pairs[W..]);
+            o.copy_from_slice(&pairs[..o.len()]);
+        }
+    }
+}
+
+/// A block of a sweep ([`sweep_fix`]): its pairs, as the two vectors the
+/// line takes them in. `lo` holds the block's even samples from two past
+/// its first pair, `before` its odd samples from one past and `after`
+/// those from two past; `held` has the block before's even samples after
+/// the first step, odd after the second and even after the third, and is
+/// left with this block's.
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn sweep_block<S: Simd>(
+    simd: S,
+    held: &mut [i16x32<S>; 3],
+    lo: &[i16; W],
+    before: &[i16; W],
+    after: &[i16; W],
+    lo_first: bool,
+) -> (i16x32<S>, i16x32<S>) {
+    let before = i16x32::from_slice(simd, before);
+    let odd = before + i16x32::from_slice(simd, after);
+    let a = fix_lanes(simd, Lift::Delta, i16x32::from_slice(simd, lo), odd);
+    let even = held[0].slide::<{ W - 1 }>(a);
+    let b = fix_lanes(simd, Lift::Gamma, before, even + a);
+    let odd = held[1].slide::<{ W - 1 }>(b);
+    let c = fix_lanes(simd, Lift::Beta, even, odd + b);
+    let even = held[2].slide::<{ W - 1 }>(c);
+    let d = fix_lanes(simd, Lift::Alpha, odd, even + c);
+    *held = [a, b, c];
+    let d = d + d;
+    if lo_first {
+        even.interleave(d)
+    } else {
+        d.interleave(c)
+    }
+}
+
 /// A line of the 9/7 in 16-bit fixed point synthesised horizontally
 /// ([`kernels::across`]): its four steps, the odd samples doubled back, and
 /// the interleaving of its halves.
-pub(crate) fn across_fix(
+pub(crate) fn across_fix_steps(
     level: Level,
     lo: &mut [i16],
     hi: &mut [i16],
@@ -846,6 +970,9 @@ enum Lift {
     Gamma,
     Beta,
     Alpha,
+    /// The last step and the doubling of the odd samples it makes, as
+    /// [`kernels::irr_alpha_double_i16`].
+    AlphaDouble,
 }
 
 #[inline(always)]
@@ -855,6 +982,7 @@ fn fix_step<S: Simd>(simd: S, lift: Lift, x: &mut [i16], a: &[i16], b: &[i16]) {
         Lift::Gamma => kernels::irr_gamma_i16(x, a, b),
         Lift::Beta => kernels::irr_beta_i16(x, a, b),
         Lift::Alpha => kernels::irr_alpha_i16(x, a, b),
+        Lift::AlphaDouble => kernels::irr_alpha_double_i16(x, a, b),
     };
     lift_lines(
         simd,
@@ -880,6 +1008,10 @@ fn fix_lanes<S: Simd, V: Lanes<S>>(simd: S, lift: Lift, v: V, s: V) -> V {
         // same rounding as the scalar kernel.
         Lift::Beta => v + ((s.mulhrs(simd, kernels::Q_BETA) + 4) >> 3),
         Lift::Alpha => v + s.mulhrs(simd, kernels::Q_ALPHA),
+        Lift::AlphaDouble => {
+            let v = v + s.mulhrs(simd, kernels::Q_ALPHA);
+            v + v
+        }
     }
 }
 
@@ -895,8 +1027,15 @@ pub(crate) fn beta_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
     dispatch!(level, simd => fix_step(simd, Lift::Beta, x, a, b));
 }
 
+#[cfg(test)]
 pub(crate) fn alpha_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
     dispatch!(level, simd => fix_step(simd, Lift::Alpha, x, a, b));
+}
+
+/// The last step down the columns, with the odd samples it makes doubled
+/// back in the same pass ([`kernels::irr_alpha_double_i16`]).
+pub(crate) fn alpha_double_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
+    dispatch!(level, simd => fix_step(simd, Lift::AlphaDouble, x, a, b));
 }
 
 /// Multiplies by a factor between 1 and 2, as [`kernels::scale_i16`].
@@ -933,6 +1072,7 @@ fn double16<S: Simd>(simd: S, x: &mut [i16]) {
     kernels::double_i16(rest);
 }
 
+#[cfg(test)]
 pub(crate) fn double_i16(level: Level, x: &mut [i16]) {
     dispatch!(level, simd => double16(simd, x));
 }

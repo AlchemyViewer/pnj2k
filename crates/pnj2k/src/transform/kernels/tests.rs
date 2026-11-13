@@ -126,6 +126,22 @@ proptest! {
         }
     }
 
+    /// The last step that doubles its samples back leaves what the step
+    /// and then the doubling leave, whatever the samples.
+    #[test]
+    fn the_last_step_doubled_is_the_step_and_the_doubling(
+        x in proptest::collection::vec(any::<i16>(), 40),
+        a in proptest::collection::vec(any::<i16>(), 40),
+        b in proptest::collection::vec(any::<i16>(), 40),
+    ) {
+        let mut want = x.clone();
+        irr_alpha_i16(&mut want, &a, &b);
+        double_i16(&mut want);
+        let mut got = x.clone();
+        irr_alpha_double_i16(&mut got, &a, &b);
+        prop_assert_eq!(got, want);
+    }
+
     #[test]
     fn scaling_by_k_squared_follows_the_product(x in proptest::collection::vec(-15000i16..15000, 64)) {
         let f = (K * K) as f32;
