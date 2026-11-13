@@ -2,3 +2,9 @@
 [[profile.default.overrides]]
 filter = "test(/threaded/) | test(/thread_pool/) | test(/threads_decode/)"
 slow-timeout = { period = "120s", terminate-after = 3 }
+
+# Ends a test of the threads' hand-overs that hangs. Each takes under a
+# second, and gives up a wait of its own after ten.
+[[profile.default.overrides]]
+filter = "test(/^pipeline::(ahead|relay)::/)"
+slow-timeout = { period = "30s", terminate-after = 2 }

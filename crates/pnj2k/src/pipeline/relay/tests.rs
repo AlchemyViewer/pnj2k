@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -156,6 +156,16 @@ fn alone(mut sources: Vec<Fake>, lines: Range<u32>, mode: Mode) -> Outcome {
     (got, r, warnings)
 }
 
+/// The pipes of a run; dropped, it ends them, as a decode's output job
+/// does however it ends, so that no helper waits on at one.
+struct Closing<'a>(&'a [Pipe<i16>]);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.0.iter().for_each(Pipe::close);
+    }
+}
+
 /// The sources' lines taken through a pipe each.
 fn piped(sources: Vec<Fake>, lines: Range<u32>, mode: Mode, helpers: Helpers) -> Outcome {
     let (ahead, tile) = (Ahead::default(), Tile::default());
@@ -173,24 +183,25 @@ fn piped(sources: Vec<Fake>, lines: Range<u32>, mode: Mode, helpers: Helpers) ->
     }
     let mut got = Vec::new();
     let (r, warnings) = std::thread::scope(|scope| {
-        let running = ahead.start();
+        // Dropped as the output ends, by a panic too, as a decode's are:
+        // the helpers then return, and a run that panics fails, where the
+        // scope would else wait for them.
+        let _running = ahead.start();
+        let _closing = Closing(&pipes);
         if helpers == Helpers::Beside {
             for (pipe, source) in pipes.iter().zip(&sources) {
                 let (ahead, tile) = (&ahead, &tile);
                 scope.spawn(move || help(pipe, source, ahead, tile, mode));
             }
         }
-        let out = with_ctx(&ahead, &tile, mode, |ctx| {
+        with_ctx(&ahead, &tile, mode, |ctx| {
             for y in lines.clone() {
                 for ((tap, pipe), source) in taps.iter_mut().zip(&pipes).zip(&sources) {
                     got.push(tap.line(pipe, source, &REV_I16, y, ctx)?.to_vec());
                 }
             }
             Ok(())
-        });
-        drop(running);
-        pipes.iter().for_each(Pipe::close);
-        out
+        })
     });
     (got, r, warnings)
 }
@@ -294,6 +305,44 @@ fn until(pipe: &Pipe<i16>, what: &str, ready: impl Fn(&State<i16>) -> bool) {
     }
 }
 
+/// A pipe, its source and what the threads at it work with, for threads
+/// of no scope to share.
+struct Rig {
+    ahead: Ahead,
+    tile: Tile,
+    pipe: Pipe<i16>,
+    source: Mutex<Fake>,
+}
+
+impl Rig {
+    /// A pipe laid out for 1000 lines of `fake`, 600 samples wide, and
+    /// its tap.
+    fn new(fake: Fake) -> (Arc<Self>, Tap<i16>) {
+        let (mut pipe, mut tap) = (Pipe::default(), Tap::default());
+        pipe.lay(&mut tap, 0..1000, 600).unwrap();
+        let rig = Self {
+            ahead: Ahead::default(),
+            tile: Tile::default(),
+            pipe,
+            source: Mutex::new(fake),
+        };
+        (Arc::new(rig), tap)
+    }
+}
+
+/// Runs `f` on a thread of its own, which says as it ends whether it
+/// unwound. The thread is no scope's, so that a test that finds it
+/// waiting on fails and leaves it, where a scope would wait with it for
+/// good.
+fn apart(f: impl FnOnce() + Send + 'static) -> mpsc::Receiver<bool> {
+    let (done, ended) = mpsc::channel();
+    std::thread::spawn(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let _ = done.send(r.is_err());
+    });
+    ended
+}
+
 /// A helper run before the output thread fills the batches the pipe has
 /// room for and returns, rather than wait for room no thread is there to
 /// make: an executor that runs its jobs in turn then comes to the output.
@@ -314,82 +363,76 @@ fn a_helper_before_the_output_fills_what_there_is_room_for() {
 /// its lines never taken.
 #[test]
 fn a_helper_waiting_for_room_returns_when_the_pipe_closes() {
-    let (ahead, tile) = (Ahead::default(), Tile::default());
-    let (mut pipe, mut tap) = (Pipe::default(), Tap::default());
-    pipe.lay(&mut tap, 0..1000, 600).unwrap();
-    let source = Mutex::new(Fake::new(0, 0, 600));
-    let (done, finished) = mpsc::channel();
-    std::thread::scope(|scope| {
-        let running = ahead.start();
-        scope.spawn(|| {
-            help(&pipe, &source, &ahead, &tile, Mode::Lenient);
-            let _ = done.send(());
-        });
-        until(&pipe, "the helper never filled the pipe", |state| {
-            state.filled.len() == RING && state.helper
-        });
-        assert!(
-            finished.recv_timeout(Duration::from_millis(50)).is_err(),
-            "the helper left a decode still running"
-        );
-        drop(running);
-        pipe.close();
-        finished
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the helper waited on after the decode ended");
+    let (rig, _tap) = Rig::new(Fake::new(0, 0, 600));
+    let running = rig.ahead.start();
+    let helper = apart({
+        let rig = Arc::clone(&rig);
+        move || help(&rig.pipe, &rig.source, &rig.ahead, &rig.tile, Mode::Lenient)
     });
-    assert!(!lock(&pipe.state).helper);
+    until(&rig.pipe, "the helper never filled the pipe", |state| {
+        state.filled.len() == RING && state.helper
+    });
+    assert!(
+        helper.recv_timeout(Duration::from_millis(50)).is_err(),
+        "the helper left a decode still running"
+    );
+    drop(running);
+    rig.pipe.close();
+    let unwound = helper
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the helper waited on after the decode ended");
+    assert!(!unwound, "the helper should return");
+    assert!(!lock(&rig.pipe.state).helper);
 }
 
 /// A helper that panics with a batch in hand leaves the pipe broken: the
 /// output thread, waiting for the batch, unwinds too rather than wait.
 #[test]
 fn a_helper_that_panics_unwinds_the_output_thread() {
-    let (ahead, tile) = (Ahead::default(), Tile::default());
-    let (mut pipe, mut tap) = (Pipe::default(), Tap::default());
-    pipe.lay(&mut tap, 0..1000, 600).unwrap();
     // The panic is in the second batch, and held back until the output
     // thread waits for that batch.
     let (go, held) = mpsc::channel();
     let mut fake = Fake::new(0, 0, 600);
     fake.panics = Some(70);
     fake.held = Some(held);
-    let source = Mutex::new(fake);
-    let (done, finished) = mpsc::channel();
-    std::thread::scope(|scope| {
-        let _running = ahead.start();
-        let helper = scope.spawn(|| help(&pipe, &source, &ahead, &tile, Mode::Lenient));
-        // The helper is at the pipe before the output thread comes. An
-        // output thread that came first would fill the batches itself and
-        // meet the panic on its own thread, leaving the helper to wait for
-        // a batch no thread holds, at a pipe that nothing here closes.
-        until(&pipe, "the helper never came", |state| state.helper);
-        scope.spawn(|| {
-            let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                with_ctx(&ahead, &tile, Mode::Lenient, |ctx| {
-                    for y in 0..1000 {
-                        tap.line(&pipe, &source, &REV_I16, y, ctx)?;
-                    }
-                    Ok::<(), Error>(())
-                })
-            }));
-            let _ = done.send(taken.is_err());
-        });
-        // The helper holds the second batch, and every other is free: the
-        // output thread has written the first out, handed it back, and
-        // found none filled.
-        until(&pipe, "the output thread never came to wait", |state| {
-            state.next == 2 * state.per && state.free.len() == RING - 1
-        });
-        // Dropped by a wait above that fails too, as it unwinds, so that
-        // the helper is never held for good.
-        drop(go);
-        assert!(helper.join().is_err(), "the helper should panic");
-        let unwound = finished
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the output thread waited on for a batch no thread fills");
-        assert!(unwound, "the output thread should unwind");
+    let (rig, mut tap) = Rig::new(fake);
+    let _running = rig.ahead.start();
+    let helper = apart({
+        let rig = Arc::clone(&rig);
+        move || help(&rig.pipe, &rig.source, &rig.ahead, &rig.tile, Mode::Lenient)
     });
+    // The helper is at the pipe before the output thread comes. An output
+    // thread that came first would fill the batches itself and meet the
+    // panic on its own thread, leaving the helper to wait for a batch no
+    // thread holds, at a pipe that nothing here closes.
+    until(&rig.pipe, "the helper never came", |state| state.helper);
+    let output = apart({
+        let rig = Arc::clone(&rig);
+        move || {
+            let _ = with_ctx(&rig.ahead, &rig.tile, Mode::Lenient, |ctx| {
+                for y in 0..1000 {
+                    tap.line(&rig.pipe, &rig.source, &REV_I16, y, ctx)?;
+                }
+                Ok::<(), Error>(())
+            });
+        }
+    });
+    // The helper holds the second batch, and every other is free: the
+    // output thread has written the first out, handed it back, and found
+    // none filled.
+    until(&rig.pipe, "the output thread never came to wait", |state| {
+        state.next == 2 * state.per && state.free.len() == RING - 1
+    });
+    // Dropped by a wait above that fails too, as it unwinds.
+    drop(go);
+    let panicked = helper
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the helper never ended");
+    assert!(panicked, "the helper should panic");
+    let unwound = output
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the output thread waited on for a batch no thread fills");
+    assert!(unwound, "the output thread should unwind");
 }
 
 /// A pipe laid out again for lines no larger keeps its batches, those the
