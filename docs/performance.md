@@ -12,14 +12,16 @@ The transform's and the output's kernels are written once over
 has: SSE2, SSE4.2, AVX2 and AVX-512 on x86-64, NEON on AArch64 and simd128
 on WebAssembly, with its scalar fallback elsewhere. A `Decoder` or an
 `Encoder` finds the best level the CPU has when it is made, and every
-kernel runs at that level. Tier-1, scalar code, is compiled for each
-level too, for the bit instructions that come with AVX2 (`lzcnt`, BMI2's
-shifts); the decoder's runs at AVX2 where the CPU has AVX-512, of which
-its passes use nothing but wider vectors. Every kernel gives exactly what
-its scalar form gives, so a decode or an encode is the same on every
-machine. One operation is an instruction set's own where it has one: the
-16-bit fixed point's rounding multiply is x86's `pmulhrsw` from SSSE3 on
-and AArch64's `sqrdmulh`
+kernel runs at that level. Tier-1, scalar code for the most part, is
+compiled for each level too, for the bit instructions that come with AVX2
+(`lzcnt`, BMI2's shifts) and for the vectors the decoder lists a
+refinement pass's samples with. The decoder's passes run at AVX2 where
+the CPU has AVX-512, of which they use nothing but wider vectors; that
+list alone is made at AVX-512, by its compress. Every kernel gives
+exactly what its scalar form gives, so a decode or an encode is the same
+on every machine. One operation is an instruction set's own where it has
+one: the 16-bit fixed point's rounding multiply is x86's `pmulhrsw` from
+SSSE3 on and AArch64's `sqrdmulh`
 ([architecture.md](architecture.md#kernels-and-instruction-sets)).
 
 The irreversible (9/7) wavelet runs in 16-bit fixed point by default for

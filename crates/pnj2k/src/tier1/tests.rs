@@ -554,6 +554,8 @@ fn the_passes_run_at_avx2_at_most() {
     use fearless_simd::Level;
     let best = Level::new();
     let level = passes_level(best);
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    assert_eq!(format!("{level:?}"), format!("{best:?}"));
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         assert_eq!(
@@ -568,9 +570,11 @@ fn the_passes_run_at_avx2_at_most() {
     }
     let baseline = passes_level(Level::baseline());
     assert_eq!(format!("{baseline:?}"), format!("{:?}", Level::baseline()));
-    // A decoder made for the machine's best level decodes at the passes'.
+    // A decoder keeps the machine's best level, and its passes are taken
+    // to theirs as each block is decoded: a refinement pass's list is made
+    // at the machine's own.
     assert_eq!(
         format!("{:?}", Decoder::new(best).level),
-        format!("{level:?}")
+        format!("{best:?}")
     );
 }

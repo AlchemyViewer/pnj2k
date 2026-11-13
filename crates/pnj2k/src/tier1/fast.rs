@@ -54,6 +54,18 @@
 //! repeat, reads its next sample's context before it stores this one's,
 //! and hands this one's on in a register where they are the same context.
 //!
+//! The samples a refinement pass takes, and the context of each, do not
+//! depend on its decisions. Where the instruction set closes the chosen
+//! lanes of a vector up, by a compress (AVX-512) or by a shuffle from a
+//! table (SSE4.2, AVX2, NEON), the pass first lists them: for a group of
+//! 64 samples the place and the context of every one are made in vectors
+//! from the maps, and those the pass takes are kept, closed up, with no
+//! branch on any sample. Its decisions then run over the list in one loop
+//! that holds the decision, its context and its sample and nothing else,
+//! where a pass taken a group at a time finds each sample, and mispredicts
+//! as each group's samples run out. Elsewhere the pass takes a group at a
+//! time.
+//!
 //! A cleanup pass takes a run of columns with nothing significant in or
 //! around them together. Each codes one run-length decision, and while
 //! those are certain to be the more probable symbol with no
@@ -63,7 +75,9 @@
 //!
 //! Passes compile for the decoder's selected instruction set, AVX2 at
 //! most ([`super::passes_level`]). Vectors find a stripe's empty columns.
-//! AVX2 also brings `lzcnt` and BMI2 shifts.
+//! AVX2 also brings `lzcnt` and BMI2 shifts. A refinement pass's list
+//! alone is made at the machine's own level where that is AVX-512, whose
+//! compress it is made with.
 //!
 //! With bypass, the first ten passes use MQ coding. From zero-based pass
 //! index 10, each significance propagation and refinement pair forms a
@@ -79,10 +93,12 @@
 use std::hint::select_unpredictable;
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, dispatch, mask32x16, u32x16};
+use fearless_simd::{Level, dispatch, mask16x16, mask32x16, u8x16, u16x8, u16x16, u32x16, u64x4};
 
 use super::mq::Raw;
-use super::{CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING, grow, holds_marker};
+use super::{
+    CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING, grow, holds_marker, passes_level,
+};
 use crate::Error;
 use crate::tile::Orient;
 
@@ -534,6 +550,8 @@ pub(crate) struct Fast {
     words: Vec<u32>,
     /// Magnitudes and signs, row after row.
     mags: Vec<u32>,
+    /// The samples of a refinement pass ([`Block::listed`]).
+    list: Vec<u16>,
     width: usize,
     height: usize,
 }
@@ -545,15 +563,23 @@ pub(crate) fn words(w: usize, h: usize) -> usize {
     (h.div_ceil(4) + 2) * (w + 2) + 64
 }
 
+/// The entries the list of a refinement pass takes for a block of `w` by
+/// `h` samples: one that is read and not used, one for each sample, and
+/// what the last vector stored writes past its own.
+pub(crate) fn entries(w: usize, h: usize) -> usize {
+    1 + w * h + 32
+}
+
 impl Fast {
-    /// The bytes its magnitudes and context words hold.
+    /// The bytes its magnitudes, context words and list hold.
     pub(super) fn buffers_held(&self) -> u64 {
-        ((self.mags.capacity() + self.words.capacity()) * 4) as u64
+        ((self.mags.capacity() + self.words.capacity()) * 4 + self.list.capacity() * 2) as u64
     }
 
-    /// Makes room for `mags` magnitudes and `words` context words, letting
-    /// a buffer with less go before taking the larger.
-    pub(crate) fn reserve(&mut self, mags: usize, words: usize) -> Result<(), Error> {
+    /// Makes room for `mags` magnitudes, `words` context words and a list
+    /// of `list` entries, letting a buffer with less go before taking the
+    /// larger.
+    pub(crate) fn reserve(&mut self, mags: usize, words: usize, list: usize) -> Result<(), Error> {
         if self.mags.capacity() < mags {
             self.mags = Vec::new();
             self.mags.try_reserve_exact(mags)?;
@@ -562,15 +588,20 @@ impl Fast {
             self.words = Vec::new();
             self.words.try_reserve_exact(words)?;
         }
+        if self.list.capacity() < list {
+            self.list = Vec::new();
+            self.list.try_reserve_exact(list)?;
+        }
         Ok(())
     }
 
     /// Decodes `job`, whose samples are then read with [`row`](Self::row)
-    /// or [`rows`](Self::rows).
+    /// or [`rows`](Self::rows), on a machine whose best instruction set
+    /// level is `level`.
     ///
     /// The passes are compiled once for each instruction set level and run
-    /// at `level`, which gives them the vectors they find empty columns
-    /// with and, at AVX2, the bit instructions that come with them
+    /// at [`passes_level`], which gives them the vectors they find empty
+    /// columns with and, at AVX2, the bit instructions that come with them
     /// (`lzcnt`, `tzcnt`, and BMI2's shifts that take any register).
     pub(crate) fn decode(&mut self, level: Level, job: &Job<'_>) -> Faults {
         let &Job {
@@ -592,6 +623,7 @@ impl Fast {
         let (w, h) = (width as usize, height as usize);
         grow(&mut self.mags, w * h);
         self.mags[..w * h].fill(0);
+        grow(&mut self.list, entries(w, h));
         self.width = w;
         self.height = h;
         let mut faults = Faults::default();
@@ -628,6 +660,9 @@ impl Fast {
         let mut b = Block {
             words: &mut self.words,
             mags: &mut self.mags[..w * h],
+            list: &mut self.list,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            best: level,
             w,
             stride,
             stripes,
@@ -638,8 +673,10 @@ impl Fast {
             coded: [0; MAP],
             refined: [0; MAP],
         };
-        faults.marker =
-            dispatch!(level, simd => b.passes(simd, data, segments, planes, max_passes, bypass));
+        faults.marker = dispatch!(
+            passes_level(level),
+            simd => b.passes(simd, data, segments, planes, max_passes, bypass)
+        );
         faults
     }
 
@@ -766,6 +803,132 @@ pub(crate) fn sign_entry(f: u32, west: u32, east: u32, r: u32) -> u32 {
     u32::from(SC_WINDOW[index as usize])
 }
 
+/// Four words of a map from word `i`: a stripe's groups, or those a group
+/// to either side of them.
+#[inline(always)]
+fn four<S: Simd>(simd: S, map: &[u64; MAP], i: usize) -> u64x4<S> {
+    u64x4::from_slice(simd, &map[i..i + 4])
+}
+
+/// The samples of the four groups from word `i` of the map of significant
+/// samples `sig`, whose own bits are `own`, that have a significant sample
+/// above or below them, the stripes above and below included: [`upright`]
+/// of four groups at once, without the samples themselves.
+#[inline(always)]
+fn beside<S: Simd>(simd: S, sig: &[u64; MAP], i: usize, own: u64x4<S>) -> u64x4<S> {
+    let (top, bottom) = (u64x4::splat(simd, TOP), u64x4::splat(simd, BOTTOM));
+    ((own >> 1) & !top)
+        | ((own << 1) & !bottom)
+        | ((four(simd, sig, i - PITCH) << 3) & top)
+        | ((four(simd, sig, i + PITCH) >> 3) & bottom)
+}
+
+// A stripe is the four groups a vector of map words holds.
+const _: () = assert!(MAX_SIDE as usize / GROUP == 4);
+
+/// The bits of an entry of a refinement pass's list that hold its sample's
+/// place among the magnitudes; a block has at most 4096.
+const PLACE: u16 = 0xFFF;
+
+/// Where an entry of a refinement pass's list holds its sample's context:
+/// 0 for a first refinement with no significant neighbour, 1 for one with a
+/// neighbour and 2 for a later refinement, which are contexts 14, 15 and
+/// 16.
+const CONTEXT: u32 = 12;
+
+/// An entry's context among the decoder's.
+#[inline(always)]
+fn context(entry: u16) -> usize {
+    14 + usize::from(entry >> CONTEXT & 3)
+}
+
+/// The column and the row of the group's sample that each bit of a map
+/// word stands for, from the lowest bit: bit `b` is sample `63 - b`.
+const COLUMNS: [u16; 64] = {
+    let mut columns = [0; 64];
+    let mut b = 0;
+    while b < 64 {
+        columns[b] = (63 - b as u16) >> 2;
+        b += 1;
+    }
+    columns
+};
+const ROWS: [u16; 64] = {
+    let mut rows = [0; 64];
+    let mut b = 0;
+    while b < 64 {
+        rows[b] = (63 - b as u16) & 3;
+        b += 1;
+    }
+    rows
+};
+
+/// For each choice of eight 16-bit lanes, the bytes that close the chosen
+/// lanes up from the first, in order. The bytes after them are lane 0's.
+const CLOSE: [[u8; 16]; 256] = {
+    let mut table = [[0; 16]; 256];
+    let mut chosen = 0;
+    while chosen < 256 {
+        let (mut lane, mut to) = (0, 0);
+        while lane < 8 {
+            if chosen >> lane & 1 != 0 {
+                table[chosen][2 * to] = 2 * lane as u8;
+                table[chosen][2 * to + 1] = 2 * lane as u8 + 1;
+                to += 1;
+            }
+            lane += 1;
+        }
+        chosen += 1;
+    }
+    table
+};
+
+/// Eight entries closed up to those the low eight bits of `chosen` name,
+/// by a shuffle from [`CLOSE`]; what follows them is not meaningful.
+#[inline(always)]
+fn close<S: Simd>(simd: S, entries: u16x8<S>, chosen: u64) -> u16x8<S> {
+    let control = u8x16::from_slice(simd, &CLOSE[(chosen & 0xFF) as usize]);
+    u16x8::from_bytes(simd.swizzle_dyn_u8x16(entries.to_bytes(), control))
+}
+
+/// Whether a refinement pass is decoded from a list of its samples at
+/// `level`: where a vector's chosen lanes close up by a compress or by a
+/// shuffle that takes its places from a register, which SSE2 lacks.
+#[inline(always)]
+fn lists(level: Level) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        level.as_sse4_2().is_some()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        level.as_neon().is_some()
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = level;
+        false
+    }
+}
+
+/// Where each of the 16 samples from bit `b` of a group's map word lies
+/// among the magnitudes from the group's first, in a block `width` samples
+/// wide.
+#[inline(always)]
+fn places16<S: Simd>(simd: S, width: usize, b: usize) -> u16x16<S> {
+    u16x16::from_slice(simd, &COLUMNS[b..b + 16])
+        + u16x16::from_slice(simd, &ROWS[b..b + 16]) * u16x16::splat(simd, width as u16)
+}
+
+/// [`places16`] of the 32 samples from bit `b`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn places32<S: Simd>(simd: S, width: usize, b: usize) -> fearless_simd::u16x32<S> {
+    use fearless_simd::u16x32;
+    u16x32::from_slice(simd, &COLUMNS[b..b + 32])
+        + u16x32::from_slice(simd, &ROWS[b..b + 32]) * u16x32::splat(simd, width as u16)
+}
+
 /// Which of 16 columns' words are empty: nothing significant in the column
 /// or around it, and the stripe whole, so that cleanup codes the column in
 /// run-length mode.
@@ -778,6 +941,12 @@ pub(crate) fn empties<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
 struct Block<'b> {
     words: &'b mut [u32],
     mags: &'b mut [u32],
+    /// The samples of a refinement pass ([`Self::listed`]).
+    list: &'b mut [u16],
+    /// The machine's best instruction set level, which the passes may run
+    /// below.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    best: Level,
     w: usize,
     stride: usize,
     stripes: usize,
@@ -990,7 +1159,8 @@ impl Block<'_> {
     }
 
     /// A magnitude refinement pass of the arithmetic decoder, in plane
-    /// `plane`.
+    /// `plane`: from a list of its samples where the instruction set makes
+    /// one ([`Self::listed`]), and otherwise a group at a time.
     #[inline(never)]
     fn refinement_pass<S: Simd>(
         &mut self,
@@ -1004,14 +1174,192 @@ impl Block<'_> {
             #[inline(always)]
             || {
                 let mut d = *reg;
-                for s in 0..self.stripes {
-                    for x in (0..self.w).step_by(GROUP) {
-                        self.refinement(mq, &mut d, cx, plane, s, x);
+                if let Some(n) = self.listed(simd) {
+                    self.refine(mq, &mut d, cx, plane, n);
+                } else {
+                    for s in 0..self.stripes {
+                        for x in (0..self.w).step_by(GROUP) {
+                            self.refinement(mq, &mut d, cx, plane, s, x);
+                        }
                     }
                 }
                 *reg = d;
             },
         );
+    }
+
+    /// Lists the samples a refinement pass takes, giving how many, and
+    /// marks them refined; `None` where the instruction set makes no list
+    /// ([`lists`]).
+    ///
+    /// An entry is a sample's place among the magnitudes ([`PLACE`]) and
+    /// its context ([`CONTEXT`]). The entries lie from the list's second in
+    /// the order a pass takes its samples, backwards: a vector's lanes run
+    /// from a map word's lowest bit, which is its group's last sample, so
+    /// closing a group's entries up leaves them last to first, and the
+    /// groups are taken last to first to match. The first entry is one
+    /// more for the pass to read past its last sample, and not use.
+    #[inline(always)]
+    fn listed<S: Simd>(&mut self, simd: S) -> Option<usize> {
+        if !lists(simd.level()) {
+            return None;
+        }
+        self.list[0] = 0;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(avx512) = self.best.as_avx512() {
+            return Some(self.list_at(avx512));
+        }
+        Some(self.list_by_table(simd))
+    }
+
+    /// [`list_by_compress`](Self::list_by_compress) at an instruction set
+    /// the pass itself does not run at.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[inline(never)]
+    fn list_at<S: Simd>(&mut self, simd: S) -> usize {
+        simd.vectorize(
+            #[inline(always)]
+            || self.list_by_compress(simd),
+        )
+    }
+
+    /// The maps of stripe `st` for a refinement pass, a word for each of
+    /// its four groups: the samples the pass takes, those of them refined
+    /// before, and those of the others with a significant sample among the
+    /// eight around them ([`around`], less the sample itself). Marks the
+    /// samples taken as refined. Where the pass takes none of the stripe,
+    /// the other two maps are not made.
+    #[inline(always)]
+    fn refining<S: Simd>(&mut self, simd: S, st: usize) -> [[u64; 4]; 3] {
+        let row = (st + 1) * PITCH;
+        let own = four(simd, &self.sig, row + 1);
+        let taken = own & !four(simd, &self.coded, row + 1);
+        let mut maps = [[0; 4]; 3];
+        taken.store_slice(&mut maps[0]);
+        if maps[0] == [0; 4] {
+            return maps;
+        }
+        let again = four(simd, &self.refined, row + 1);
+        (again | taken).store_slice(&mut self.refined[row + 1..row + 5]);
+        // The columns of the groups a word before and a word after, the
+        // last of the one and the first of the other being the columns
+        // beside each group's first and last.
+        let west = four(simd, &self.sig, row);
+        let west = west | beside(simd, &self.sig, row, west);
+        let east = four(simd, &self.sig, row + 2);
+        let east = east | beside(simd, &self.sig, row + 2, east);
+        let upright = beside(simd, &self.sig, row + 1, own);
+        let column = own | upright;
+        let near = upright | ((column >> 4) | (west << 60)) | ((column << 4) | (east >> 60));
+        again.store_slice(&mut maps[1]);
+        (near & !again).store_slice(&mut maps[2]);
+        maps
+    }
+
+    /// The list a group's 64 samples at a time, 32 to a vector, closed up
+    /// by a compress.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[inline(always)]
+    fn list_by_compress<S: Simd>(&mut self, simd: S) -> usize {
+        use fearless_simd::{mask16x32, u16x32};
+        let places = [places32(simd, self.w, 0), places32(simd, self.w, 32)];
+        let (near, later, none) = (
+            u16x32::splat(simd, 1 << CONTEXT),
+            u16x32::splat(simd, 2 << CONTEXT),
+            u16x32::splat(simd, 0),
+        );
+        let groups = self.w.div_ceil(GROUP);
+        let mut at = 1;
+        for st in (0..self.stripes).rev() {
+            let [taken, again, nears] = self.refining(simd, st);
+            for g in (0..groups).rev() {
+                if taken[g] == 0 {
+                    continue;
+                }
+                let first = u16x32::splat(simd, (4 * st * self.w + GROUP * g) as u16);
+                for (h, places) in places.into_iter().enumerate() {
+                    let half = |map: u64| map >> (32 * h) & 0xFFFF_FFFF;
+                    let context = mask16x32::from_bitmask(simd, half(again[g])).select(later, none)
+                        | mask16x32::from_bitmask(simd, half(nears[g])).select(near, none);
+                    let entries = (places + first) | context;
+                    let chosen = mask16x32::from_bitmask(simd, half(taken[g]));
+                    entries
+                        .compress(chosen)
+                        .store_slice(&mut self.list[at..at + 32]);
+                    at += half(taken[g]).count_ones() as usize;
+                }
+            }
+        }
+        at - 1
+    }
+
+    /// The list for instruction sets without a compress: entries made 16 at
+    /// a time and closed up 8 at a time by a shuffle from a table
+    /// ([`close`]).
+    #[inline(always)]
+    fn list_by_table<S: Simd>(&mut self, simd: S) -> usize {
+        let places = [
+            places16(simd, self.w, 0),
+            places16(simd, self.w, 16),
+            places16(simd, self.w, 32),
+            places16(simd, self.w, 48),
+        ];
+        let (near, later, none) = (
+            u16x16::splat(simd, 1 << CONTEXT),
+            u16x16::splat(simd, 2 << CONTEXT),
+            u16x16::splat(simd, 0),
+        );
+        let groups = self.w.div_ceil(GROUP);
+        let mut at = 1;
+        for st in (0..self.stripes).rev() {
+            let [taken, again, nears] = self.refining(simd, st);
+            for g in (0..groups).rev() {
+                if taken[g] == 0 {
+                    continue;
+                }
+                let first = u16x16::splat(simd, (4 * st * self.w + GROUP * g) as u16);
+                for (q, places) in places.into_iter().enumerate() {
+                    let part = |map: u64| map >> (16 * q) & 0xFFFF;
+                    let context = mask16x16::from_bitmask(simd, part(again[g])).select(later, none)
+                        | mask16x16::from_bitmask(simd, part(nears[g])).select(near, none);
+                    let (low, high) = ((places + first) | context).split();
+                    let chosen = part(taken[g]);
+                    close(simd, low, chosen).store_slice(&mut self.list[at..at + 8]);
+                    at += (chosen & 0xFF).count_ones() as usize;
+                    close(simd, high, chosen >> 8).store_slice(&mut self.list[at..at + 8]);
+                    at += (chosen >> 8).count_ones() as usize;
+                }
+            }
+        }
+        at - 1
+    }
+
+    /// Decodes the refinement pass of plane `plane` from the list of its
+    /// `n` samples ([`Self::listed`]), last entry first.
+    ///
+    /// As in [`refinement`](Self::refinement), a sample's context is read
+    /// before the decision ahead of it stores its own, and the decision
+    /// hands its context on where the two are one.
+    #[inline(always)]
+    fn refine(&mut self, mq: &mut Mq<'_>, d: &mut Reg, cx: &mut [Cx; 19], plane: u32, n: usize) {
+        let mut entries = self.list[..=n].iter().rev();
+        let Some(&first) = entries.next() else {
+            return;
+        };
+        let mut entry = first;
+        let mut ctx = context(entry);
+        let mut was = cx[ctx];
+        for &after in entries {
+            let next = context(after);
+            let stored = cx[next];
+            let (bit, now) = mq.decide(d, was);
+            cx[ctx] = now;
+            let m = usize::from(entry & PLACE);
+            self.mags[m] = self.mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
+            was = select_unpredictable(next == ctx, now, stored);
+            ctx = next;
+            entry = after;
+        }
     }
 
     /// A cleanup pass.

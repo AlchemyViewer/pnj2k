@@ -146,7 +146,26 @@ where the two are the same, so the next decision does not wait to read
 what has only just been stored. Passes compile for each instruction set,
 each kind a function of its own, using vectors to find a stripe's empty
 columns and, on AVX2, `lzcnt` and BMI2 shifts. They run at AVX2 where the
-CPU has more, since they use nothing more of AVX-512 than wider vectors.
+CPU has more, since they use nothing more of AVX-512 than wider vectors,
+but for the list below.
+
+Which samples a refinement pass takes, and the context of each, do not
+depend on its decisions, so the pass lists them before it makes any. For
+a group of 64 samples, vectors hold the place among the magnitudes and
+the context of every one, made from the maps: a sample's context is
+whether it was refined before and, if not, whether any of the eight
+around it is significant, which the map of significant samples gives for
+a stripe's four groups at once. The entries of the samples the pass takes
+are then kept and closed up, by AVX-512's compress, 32 at a time, or by a
+shuffle whose places come from a table, 8 at a time, at SSE4.2, AVX2 and
+NEON; no branch looks at a sample. The decisions run over the list in one
+loop that holds a decision, its context and its sample, where a pass
+taken a group at a time finds each sample as it goes and mispredicts
+where each group's samples run out. A vector's lanes run from a map
+word's lowest bit, which is its group's last sample, so the list is
+written from the pass's last sample to its first and read backwards.
+Where the instruction set has neither a compress nor such a shuffle, the
+pass takes a group at a time.
 
 A cleanup pass takes a run of columns with nothing significant in or around
 them together. Each codes one run-length decision; while those are certain

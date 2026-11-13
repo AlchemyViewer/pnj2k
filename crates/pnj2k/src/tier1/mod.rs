@@ -205,6 +205,7 @@ pub(crate) struct Room {
     mags: usize,
     fast_mags: usize,
     fast_words: usize,
+    fast_list: usize,
     bytes: usize,
     segments: usize,
 }
@@ -226,6 +227,7 @@ impl Room {
         if fast {
             self.fast_mags = self.fast_mags.max(w * h);
             self.fast_words = self.fast_words.max(fast::words(w, h));
+            self.fast_list = self.fast_list.max(fast::entries(w, h));
         } else {
             self.flags = self.flags.max((w + 2) * (h + 2));
             self.mags = self.mags.max(w * h);
@@ -249,10 +251,13 @@ impl Room {
     /// The bytes a decoder's buffers take for every block it was given,
     /// each buffer at the most any block needs of it, as
     /// [`Decoder::buffers_held`] counts them: the generic decoder keeps its
-    /// flags and magnitudes, and the specialised one its own, whichever
-    /// block needed each.
+    /// flags and magnitudes, and the specialised one its own and the list
+    /// of a refinement pass's samples, whichever block needed each.
     pub(crate) fn buffer_bytes(&self) -> u64 {
-        (self.flags * 4 + self.mags * 8 + (self.fast_mags + self.fast_words) * 4) as u64
+        (self.flags * 4
+            + self.mags * 8
+            + (self.fast_mags + self.fast_words) * 4
+            + self.fast_list * 2) as u64
     }
 
     /// The bytes a decoder's copy of a block's codewords takes, for any of
@@ -310,7 +315,8 @@ pub(crate) struct Decoder {
     fast_used: bool,
     /// The bit-planes of the last block below those it decoded.
     dropped: u32,
-    /// The instruction set level the specialised decoder runs at.
+    /// The machine's best instruction set level, which the specialised
+    /// decoder's passes run at or below ([`passes_level`]).
     level: fearless_simd::Level,
 }
 
@@ -393,7 +399,7 @@ impl Decoder {
             fast: fast::Fast::default(),
             fast_used: false,
             dropped: 0,
-            level: passes_level(level),
+            level,
         }
     }
 
@@ -414,7 +420,8 @@ impl Decoder {
         self::room(&mut self.mags, room.mags)?;
         self::room(&mut self.buf, room.bytes)?;
         self::room(&mut self.segments, room.segments)?;
-        self.fast.reserve(room.fast_mags, room.fast_words)
+        self.fast
+            .reserve(room.fast_mags, room.fast_words, room.fast_list)
     }
 
     /// Decodes a code-block's passes. Its coefficients are then read with

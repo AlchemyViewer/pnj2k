@@ -7,6 +7,23 @@ use crate::tier2::segment_end;
 use crate::tile::Contribution;
 use proptest::prelude::*;
 
+/// Every instruction set level the host can run, best first: between
+/// them they take a refinement pass from a list made by a compress, from
+/// one made by a table, and a group at a time.
+fn levels() -> Vec<Level> {
+    let best = Level::new();
+    let mut all = vec![best];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        all.extend(best.as_avx512().map(Level::Avx512));
+        all.extend(best.as_avx2().map(Level::Avx2));
+        all.extend(best.as_sse4_2().map(Level::Sse4_2));
+        all.extend(best.as_sse2().map(Level::Sse2));
+    };
+    all.push(Level::baseline());
+    all
+}
+
 fn with_sentinel(mut v: Vec<u8>) -> Vec<u8> {
     v.extend_from_slice(&[0xFF, 0xFF]);
     v
@@ -282,17 +299,124 @@ fn check_block(
     };
     let mut generic = Decoder::default();
     let want = generic.decode_generic(bytes, &blk);
-    let mut fast = Decoder::default();
     prop_assert!(Decoder::fits_fast(&blk));
-    let got = fast.decode(bytes, &blk);
-    prop_assert_eq!(got, want);
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let (m, neg) = generic.coefficient(x, y);
-            prop_assert_eq!(fast.coefficient(x, y), (m, neg && m != 0), "({}, {})", x, y);
+    for level in levels() {
+        let mut fast = Decoder::new(level);
+        let got = fast.decode(bytes, &blk);
+        prop_assert_eq!(got, want, "{:?}", level);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let (m, neg) = generic.coefficient(x, y);
+                let got = fast.coefficient(x, y);
+                prop_assert_eq!(got, (m, neg && m != 0), "({}, {}) at {:?}", x, y, level);
+            }
         }
     }
     Ok(())
+}
+
+/// What a sample is to a refinement pass in the test of its list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refining {
+    /// Not significant.
+    Not,
+    /// Significant, and never refined.
+    First,
+    /// Significant, and refined in a plane before.
+    Later,
+    /// Made significant by this plane's significance propagation, which
+    /// the pass leaves alone.
+    Coded,
+}
+
+proptest! {
+    /// A refinement pass's list is its samples in the order the pass takes
+    /// them, each with its place and its context, whatever the block's
+    /// size and however few or many of its samples the pass takes: read
+    /// here from the block sample by sample, stripe by stripe and column by
+    /// column, a sample's neighbours being the eight around it that lie in
+    /// the block.
+    #[test]
+    fn a_refinement_list_is_the_passs_samples_in_order(
+        (w, h, kinds) in (1usize..=64, 1usize..=64, 0u8..=255).prop_flat_map(|(w, h, dense)| {
+            let kind = (any::<u8>(), 0u8..3).prop_map(move |(v, k)| {
+                if v > dense {
+                    Refining::Not
+                } else {
+                    [Refining::First, Refining::Later, Refining::Coded][usize::from(k)]
+                }
+            });
+            (Just(w), Just(h), proptest::collection::vec(kind, w * h))
+        }),
+    ) {
+        let stripes = h.div_ceil(4);
+        let kind = |x: i64, y: i64| {
+            if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+                Refining::Not
+            } else {
+                kinds[y as usize * w + x as usize]
+            }
+        };
+        let (mut sig, mut coded, mut refined) = ([0u64; MAP], [0u64; MAP], [0u64; MAP]);
+        let mut want = Vec::new();
+        for s in 0..stripes {
+            for x in 0..w {
+                for r in 0..4 {
+                    let y = 4 * s + r;
+                    let (xi, yi) = (x as i64, y as i64);
+                    let k = group(s, x - x % GROUP);
+                    let bit = sample((4 * (x % GROUP) + r) as u32);
+                    let own = kind(xi, yi);
+                    if own != Refining::Not {
+                        sig[k] |= bit;
+                    }
+                    if own == Refining::Coded {
+                        coded[k] |= bit;
+                    }
+                    if own == Refining::Later {
+                        refined[k] |= bit;
+                    }
+                    if own != Refining::First && own != Refining::Later {
+                        continue;
+                    }
+                    let near = (-1..=1).any(|dy| {
+                        (-1..=1).any(|dx| (dx, dy) != (0, 0) && kind(xi + dx, yi + dy) != Refining::Not)
+                    });
+                    let context = if own == Refining::Later { 2 } else { u16::from(near) };
+                    want.push((y * w + x) as u16 | context << CONTEXT);
+                }
+            }
+        }
+        let after: [u64; MAP] = std::array::from_fn(|k| refined[k] | (sig[k] & !coded[k]));
+        for level in levels() {
+            let mut list = vec![0xFFFFu16; entries(w, h)];
+            let mut b = Block {
+                words: &mut [],
+                mags: &mut [],
+                list: &mut list,
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                best: level,
+                w,
+                stride: w + 2,
+                stripes,
+                last: 0,
+                zc: &ZC[0],
+                mag: 0,
+                sig,
+                coded,
+                refined,
+            };
+            let listed = dispatch!(passes_level(level), simd => b.listed(simd));
+            let Some(n) = listed else {
+                prop_assert!(!lists(passes_level(level)), "no list at {:?}", level);
+                continue;
+            };
+            prop_assert_eq!(b.refined, after, "the samples refined, at {:?}", level);
+            let got: Vec<u16> = list[1..=n].iter().rev().copied().collect();
+            prop_assert_eq!(&got, &want, "{} by {} at {:?}", w, h, level);
+            prop_assert_eq!(context(list[0]), 14, "the entry read past the last, at {:?}", level);
+        }
+    }
 }
 
 #[test]
@@ -481,15 +605,18 @@ fn check_bypass(
     };
     let mut generic = Decoder::default();
     let want = generic.decode_generic(data, &blk);
-    let mut fast = Decoder::default();
     prop_assert!(Decoder::fits_fast(&blk));
-    let got = fast.decode(data, &blk);
-    prop_assert!(fast.fast_used());
-    prop_assert_eq!(got, want);
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let (m, neg) = generic.coefficient(x, y);
-            prop_assert_eq!(fast.coefficient(x, y), (m, neg && m != 0), "({}, {})", x, y);
+    for level in levels() {
+        let mut fast = Decoder::new(level);
+        let got = fast.decode(data, &blk);
+        prop_assert!(fast.fast_used());
+        prop_assert_eq!(got, want, "{:?}", level);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let (m, neg) = generic.coefficient(x, y);
+                let got = fast.coefficient(x, y);
+                prop_assert_eq!(got, (m, neg && m != 0), "({}, {}) at {:?}", x, y, level);
+            }
         }
     }
     Ok(())
