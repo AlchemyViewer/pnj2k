@@ -1069,9 +1069,10 @@ pub(crate) fn scale(v: i64, precision: u8, signed: bool, bits: u32) -> u32 {
     if p == bits {
         return u as u32;
     }
+    // A sample of at most 38 bits times an output's most, of 16 bits, and
+    // half the divisor: 55 bits.
     let max_out = (1u64 << bits) - 1;
-    let wide = u128::from(u) * u128::from(max_out) + u128::from(max_in / 2);
-    (wide / u128::from(max_in)) as u32
+    ((u * max_out + max_in / 2) / max_in) as u32
 }
 
 /// The samples a buffer of `height` rows `stride` apart, each of `width`
@@ -1143,30 +1144,16 @@ pub(crate) fn interleave(
         ));
     }
     out.check(format)?;
-    let bits = format.bits();
+    let rows = Rows {
+        flip,
+        w,
+        h,
+        stride: out.stride,
+        bits: format.bits(),
+    };
     match &mut out.samples {
-        SamplesMut::U8(buf) => {
-            write_rows(
-                planes,
-                flip,
-                w,
-                h,
-                out.stride,
-                |i, v| buf[i] = v as u8,
-                bits,
-            );
-        }
-        SamplesMut::U16(buf) => {
-            write_rows(
-                planes,
-                flip,
-                w,
-                h,
-                out.stride,
-                |i, v| buf[i] = v as u16,
-                bits,
-            );
-        }
+        SamplesMut::U8(buf) => rows.write(planes, buf, |v| v as u8),
+        SamplesMut::U16(buf) => rows.write(planes, buf, |v| v as u16),
     }
     Ok(())
 }
@@ -1178,25 +1165,84 @@ pub(crate) fn flip_row(row: usize, height: usize, flip: bool) -> usize {
     if flip { height - 1 - row } else { row }
 }
 
-fn write_rows(
-    planes: &[Plane],
+/// The rows planes are interleaved into: `h` of `w` pixels, `stride`
+/// samples apart, of `bits` bits, the last first where `flip`.
+struct Rows {
     flip: bool,
     w: usize,
     h: usize,
     stride: usize,
-    mut put: impl FnMut(usize, u32),
     bits: u32,
-) {
-    let channels = planes.len();
-    for y in 0..h {
-        let row = flip_row(y, h, flip) * stride;
-        for (c, p) in planes.iter().enumerate() {
-            for x in 0..w {
-                let v = p.samples.int(y * p.width as usize + x);
-                put(
-                    row + x * channels + c,
-                    scale(v, p.precision, p.signed, bits),
-                );
+}
+
+/// A plane whose samples are 32-bit integers of the output's own depth:
+/// the samples, the plane's width, and what makes them unsigned.
+type Exact<'a> = (&'a [i32], usize, i32);
+
+impl Rows {
+    /// Writes `planes`, one a channel, into `buf`, each sample made a
+    /// sample of the output by `narrow`.
+    fn write<O: Copy>(&self, planes: &[Plane], buf: &mut [O], narrow: impl Fn(u32) -> O + Copy) {
+        // Planes of the output's own depth are only offset and clamped,
+        // a pixel at a time and without a branch: most are such.
+        let packed = match planes.len() {
+            1 => self.exact::<1>(planes).map(|p| self.pack(p, buf, narrow)),
+            2 => self.exact::<2>(planes).map(|p| self.pack(p, buf, narrow)),
+            3 => self.exact::<3>(planes).map(|p| self.pack(p, buf, narrow)),
+            4 => self.exact::<4>(planes).map(|p| self.pack(p, buf, narrow)),
+            _ => None,
+        };
+        if packed.is_some() {
+            return;
+        }
+        let channels = planes.len();
+        for y in 0..self.h {
+            let row = flip_row(y, self.h, self.flip) * self.stride;
+            for (c, p) in planes.iter().enumerate() {
+                for x in 0..self.w {
+                    let v = p.samples.int(y * p.width as usize + x);
+                    buf[row + x * channels + c] =
+                        narrow(scale(v, p.precision, p.signed, self.bits));
+                }
+            }
+        }
+    }
+
+    /// The `N` planes as [`Exact`] ones, where every one is.
+    fn exact<'a, const N: usize>(&self, planes: &'a [Plane]) -> Option<[Exact<'a>; N]> {
+        let mut exact: [Exact<'a>; N] = [(&[], 0, 0); N];
+        for (slot, p) in exact.iter_mut().zip(planes) {
+            let Samples::I32(samples) = &p.samples else {
+                return None;
+            };
+            if u32::from(p.precision) != self.bits {
+                return None;
+            }
+            // Signed samples are offset to unsigned ones, as `scale` has it.
+            let offset = if p.signed { 1 << (p.precision - 1) } else { 0 };
+            *slot = (samples, p.width as usize, offset);
+        }
+        Some(exact)
+    }
+
+    /// Interleaves planes of the output's depth: each sample offset,
+    /// clamped to the depth and narrowed, as [`scale`] leaves it.
+    fn pack<O: Copy, const N: usize>(
+        &self,
+        planes: [Exact<'_>; N],
+        buf: &mut [O],
+        narrow: impl Fn(u32) -> O,
+    ) {
+        let most = ((1u32 << self.bits) - 1) as i32;
+        for y in 0..self.h {
+            let row = flip_row(y, self.h, self.flip) * self.stride;
+            let (pixels, _) = buf[row..row + self.w * N].as_chunks_mut::<N>();
+            let lines = planes.map(|(samples, width, _)| &samples[y * width..][..self.w]);
+            for (x, px) in pixels.iter_mut().enumerate() {
+                for c in 0..N {
+                    let v = lines[c][x].saturating_add(planes[c].2).clamp(0, most);
+                    px[c] = narrow(v as u32);
+                }
             }
         }
     }
@@ -1731,6 +1777,108 @@ mod tests {
         })
             .map(|i| samples.int(i))
             .collect()
+    }
+
+    /// Planes are interleaved as `scale` has each sample, whatever path
+    /// takes them: of the output's depth or another, signed or not, with
+    /// samples past their range, in one to four channels, to rows flipped
+    /// or not and spaced past their width.
+    #[test]
+    fn interleaving_scales_every_sample_into_its_place() {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (w, h) = (5usize, 3usize);
+        for round in 0..200 {
+            let channels = 1 + round % 4;
+            let bits = [8u32, 16][round / 4 % 2];
+            let flip = round / 8 % 2 == 1;
+            let format = PixelFormat::from_channels(channels, bits).unwrap();
+            let planes: Vec<Plane> = (0..channels)
+                .map(|_| {
+                    // Mostly the output's depth, which has a path of its
+                    // own; a plane of another sends every plane the long
+                    // way.
+                    let precision = match next() % 8 {
+                        0 => 1 + (next() % 16) as u8,
+                        _ => bits as u8,
+                    };
+                    let signed = next() % 3 == 0;
+                    // Within the range and a little past it either way.
+                    let span = 3i64 << precision;
+                    let draw = |v: u64| (v % span as u64) as i64 - span / 2;
+                    let samples = match next() % 4 {
+                        0 => Samples::I64((0..w * h).map(|_| draw(next())).collect()),
+                        _ => Samples::I32((0..w * h).map(|_| draw(next()) as i32).collect()),
+                    };
+                    Plane {
+                        width: w as u32,
+                        height: h as u32,
+                        x0: 0,
+                        y0: 0,
+                        precision,
+                        signed,
+                        samples,
+                    }
+                })
+                .collect();
+            let stride = w * channels + round % 3;
+            let len = stride * (h - 1) + w * channels;
+            let want = |x: usize, y: usize, c: usize| {
+                let p = &planes[c];
+                scale(p.samples.int(y * w + x), p.precision, p.signed, bits)
+            };
+            let check = |got: &[u32]| {
+                for y in 0..h {
+                    let row = flip_row(y, h, flip) * stride;
+                    for x in 0..w {
+                        for c in 0..channels {
+                            let at = row + x * channels + c;
+                            assert_eq!(got[at], want(x, y, c), "{round} {x} {y} {c}");
+                        }
+                    }
+                }
+            };
+            if bits == 8 {
+                let mut buf = vec![0u8; len];
+                let mut out = ImageMut::new(&mut buf, w as u32, h as u32, stride);
+                interleave(&planes, format, flip, &mut out).unwrap();
+                check(&buf.iter().map(|&v| u32::from(v)).collect::<Vec<_>>());
+            } else {
+                let mut buf = vec![0u16; len];
+                let mut out = ImageMut::new_u16(&mut buf, w as u32, h as u32, stride);
+                interleave(&planes, format, flip, &mut out).unwrap();
+                check(&buf.iter().map(|&v| u32::from(v)).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// Scaling in 64 bits gives what the wider arithmetic does, for every
+    /// depth a component has and both an output has.
+    #[test]
+    fn scaling_is_exact_at_every_depth() {
+        for precision in 1..=38u8 {
+            for bits in [8u32, 16] {
+                let max_in = (1u128 << precision) - 1;
+                let max_out = (1u128 << bits) - 1;
+                let exact = |u: u128| ((u * max_out + max_in / 2) / max_in) as u32;
+                // Every sample of the shallower depths; of the deeper, the
+                // ends and a spread between them.
+                let step = (max_in / 4099).max(1);
+                let mut u = 0;
+                while u <= max_in {
+                    assert_eq!(scale(u as i64, precision, false, bits), exact(u));
+                    u += step;
+                }
+                for u in [max_in, max_in - 1, max_in / 2, max_in / 2 + 1] {
+                    assert_eq!(scale(u as i64, precision, false, bits), exact(u));
+                }
+            }
+        }
     }
 
     /// Each shape of one to four channels of 8 or 16 bits has one format,

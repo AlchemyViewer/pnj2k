@@ -267,7 +267,12 @@ for integer output, rounding and clamping. See Annex G and G.1.2.
 Lines can go directly into interleaved 8-bit pixels with the caller's
 stride and row order. Wider pixel formats, other component depths or sizes,
 and JP2 palettes or channel definitions use component planes first, then
-interleave through `output.rs`.
+interleave through `output.rs`. Planes whose samples are 32-bit integers
+of the output's own depth, as those of most such decodes are, are
+interleaved a pixel at a time, each sample offset where signed, clamped
+and narrowed without a branch (`Rows::pack`). A plane of another depth,
+of 64-bit or of floating-point samples sends every plane through `scale`
+a sample at a time, which rescales with a rounded division.
 
 Where one vector packer takes every channel of the pixels, a line goes
 from the wavelet into them in one pass: the packer reads each component's
