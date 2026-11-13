@@ -145,11 +145,7 @@ fn same<T>(v: T) -> T {
 pub(crate) static REV_I16: Ops<i16> = Ops {
     steps: &[vector::rev_update_i16, vector::rev_predict_i16],
     scale: |_, _, _| {},
-    transfer: |_, out, stride, mags, width, f| {
-        kernels::block(out, stride, mags, width, |o, m| {
-            kernels::transfer_rev_i16(o, m, f);
-        });
-    },
+    transfer: vector::transfer_rev_i16,
     across: vector::across_rev_i16,
     sample: sample_rev_i16,
     lone: halve_i16,

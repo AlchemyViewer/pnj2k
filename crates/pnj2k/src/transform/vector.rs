@@ -1123,6 +1123,51 @@ pub(crate) fn transfer_i16(
     ));
 }
 
+/// Tier-1's magnitudes, the sign in the top bit, with the half bit dropped
+/// and saturated, as [`kernels::transfer_rev_i16`].
+#[inline(always)]
+fn transfer_rev16<S: Simd>(simd: S, out: &mut [i16], mags: &[u32]) {
+    let len = out.len().min(mags.len());
+    let (out, mags) = (&mut out[..len], &mags[..len]);
+    let magnitude = u32x16::splat(simd, !NEG);
+    let top = i32x16::splat(simd, i32::from(i16::MAX));
+    let (os, or) = out.as_chunks_mut::<N>();
+    let (ms, mr) = mags.as_chunks::<N>();
+    for (o, m) in os.iter_mut().zip(ms) {
+        let m = u32x16::from_slice(simd, m);
+        let whole: i32x16<S> = ((m & magnitude) >> 1).bitcast();
+        let v = whole.min(top);
+        // Every bit set where the sign is: `(v ^ s) - s` is then `-v`.
+        let signed: i32x16<S> = m.bitcast();
+        let s = signed >> 31;
+        let v = (v ^ s) - s;
+        let (low, high) = v.split();
+        low.narrow(high).store_slice(o);
+    }
+    kernels::transfer_rev_i16(or, mr, 0.0);
+}
+
+/// A code-block's rows from Tier-1 ([`kernels::block`]), each as
+/// [`kernels::transfer_rev_i16`] takes it, under one dispatch for them all.
+/// The 5/3 has no factor.
+pub(crate) fn transfer_rev_i16(
+    level: Level,
+    out: &mut [i16],
+    stride: usize,
+    mags: &[u32],
+    width: usize,
+    _: f32,
+) {
+    dispatch!(level, simd => kernels::block(
+        out,
+        stride,
+        mags,
+        width,
+        #[inline(always)]
+        |o, m| transfer_rev16(simd, o, m),
+    ));
+}
+
 /// A vector's pixels through the irreversible colour transform in 16-bit
 /// fixed point, as [`kernels::ict_pixel_i16`] takes one: red, green and
 /// blue of luma `l` and chroma `cu` and `cv`.

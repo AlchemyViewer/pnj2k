@@ -630,6 +630,37 @@ proptest! {
         }
     }
 
+    /// The 5/3's transfer of a block's rows is the scalar transfer of each,
+    /// for magnitudes that fit 16 bits and for those that saturate, and the
+    /// samples between the rows are left as they were.
+    #[test]
+    fn the_reversible_transfer_matches_its_scalar_form(
+        width in 1usize..70,
+        rows in 1usize..4,
+        gap in 0usize..7,
+        seed in proptest::collection::vec((any::<u32>(), 0u32..3), 280),
+    ) {
+        let stride = width + gap;
+        let mags: Vec<u32> = (0..width * rows)
+            .map(|i| seed[i % seed.len()])
+            .map(|(m, kind)| match kind {
+                0 => m,
+                1 => m & (NEG | 0x1_FFFF),
+                _ => m & (NEG | 0x3FF),
+            })
+            .collect();
+        let len = (rows - 1) * stride + width;
+        let mut want = vec![7i16; len];
+        for (y, m) in mags.chunks_exact(width).enumerate() {
+            kernels::transfer_rev_i16(&mut want[y * stride..y * stride + width], m, 0.0);
+        }
+        for level in levels() {
+            let mut got = vec![7i16; len];
+            transfer_rev_i16(level, &mut got, stride, &mags, width, 0.0);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+
     #[test]
     fn fixed_point_steps_match_their_scalar_form(
         (x, a, b) in (0usize..70).prop_flat_map(|n| (shorts(n), shorts(n + 2), shorts(n + 1)))
