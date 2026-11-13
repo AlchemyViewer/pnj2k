@@ -15,7 +15,7 @@ fn sample(c: usize, y: u32, x: usize) -> i16 {
 }
 
 /// A source of lines `width` samples wide that warns as it gives some
-/// lines, fails at one, or panics at one.
+/// lines, fails at one, or panics at one, where it is held until let go.
 struct Fake {
     c: usize,
     line: Vec<i16>,
@@ -24,6 +24,8 @@ struct Fake {
     warns: Vec<(u32, Warning)>,
     fails: Option<(u32, Error)>,
     panics: Option<u32>,
+    /// Holds it at the line it panics at until the sender is dropped.
+    held: Option<mpsc::Receiver<()>>,
 }
 
 impl Fake {
@@ -35,6 +37,7 @@ impl Fake {
             warns: Vec::new(),
             fails: None,
             panics: None,
+            held: None,
         }
     }
 }
@@ -47,6 +50,12 @@ impl Source<i16> for Fake {
             self.c
         );
         self.next += 1;
+        if self.panics == Some(y)
+            && let Some(held) = &self.held
+        {
+            // Nothing is sent: it ends when the sender is dropped.
+            let _ = held.recv();
+        }
         assert_ne!(self.panics, Some(y), "the source panics at line {y}");
         for (at, warning) in &self.warns {
             if *at == y {
@@ -339,13 +348,22 @@ fn a_helper_that_panics_unwinds_the_output_thread() {
     let (ahead, tile) = (Ahead::default(), Tile::default());
     let (mut pipe, mut tap) = (Pipe::default(), Tap::default());
     pipe.lay(&mut tap, 0..1000, 600).unwrap();
+    // The panic is in the second batch, and held back until the output
+    // thread waits for that batch.
+    let (go, held) = mpsc::channel();
     let mut fake = Fake::new(0, 0, 600);
     fake.panics = Some(70);
+    fake.held = Some(held);
     let source = Mutex::new(fake);
     let (done, finished) = mpsc::channel();
     std::thread::scope(|scope| {
         let _running = ahead.start();
         let helper = scope.spawn(|| help(&pipe, &source, &ahead, &tile, Mode::Lenient));
+        // The helper is at the pipe before the output thread comes. An
+        // output thread that came first would fill the batches itself and
+        // meet the panic on its own thread, leaving the helper to wait for
+        // a batch no thread holds, at a pipe that nothing here closes.
+        until(&pipe, "the helper never came", |state| state.helper);
         scope.spawn(|| {
             let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 with_ctx(&ahead, &tile, Mode::Lenient, |ctx| {
@@ -357,6 +375,15 @@ fn a_helper_that_panics_unwinds_the_output_thread() {
             }));
             let _ = done.send(taken.is_err());
         });
+        // The helper holds the second batch, and every other is free: the
+        // output thread has written the first out, handed it back, and
+        // found none filled.
+        until(&pipe, "the output thread never came to wait", |state| {
+            state.next == 2 * state.per && state.free.len() == RING - 1
+        });
+        // Dropped by a wait above that fails too, as it unwinds, so that
+        // the helper is never held for good.
+        drop(go);
         assert!(helper.join().is_err(), "the helper should panic");
         let unwound = finished
             .recv_timeout(Duration::from_secs(10))
