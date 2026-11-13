@@ -93,7 +93,7 @@
 use std::hint::select_unpredictable;
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, dispatch, mask16x16, mask32x16, u8x16, u16x8, u16x16, u32x16, u64x4};
+use fearless_simd::{Level, dispatch, mask32x16, u8x16, u8x32, u16x8, u16x16, u32x16, u64x4};
 
 use super::mq::Raw;
 use super::{
@@ -563,11 +563,17 @@ pub(crate) fn words(w: usize, h: usize) -> usize {
     (h.div_ceil(4) + 2) * (w + 2) + 64
 }
 
+/// The entries of a refinement pass's list that a group's samples are
+/// written into, which is as many as a group has samples: the list has so
+/// many from where a group's begin, checked once for the group, and each
+/// of the group's vectors is stored whole inside them.
+const ROOM: usize = 64;
+
 /// The entries the list of a refinement pass takes for a block of `w` by
-/// `h` samples: one that is read and not used, one for each sample, and
-/// what the last vector stored writes past its own.
+/// `h` samples: one that is read and not used, one for each sample, and a
+/// group's room ([`ROOM`]) from the last.
 pub(crate) fn entries(w: usize, h: usize) -> usize {
-    1 + w * h + 32
+    1 + w * h + ROOM
 }
 
 impl Fast {
@@ -830,16 +836,16 @@ const _: () = assert!(MAX_SIDE as usize / GROUP == 4);
 /// place among the magnitudes; a block has at most 4096.
 const PLACE: u16 = 0xFFF;
 
-/// Where an entry of a refinement pass's list holds its sample's context:
-/// 0 for a first refinement with no significant neighbour, 1 for one with a
-/// neighbour and 2 for a later refinement, which are contexts 14, 15 and
-/// 16.
-const CONTEXT: u32 = 12;
+/// Where an entry of a refinement pass's list holds its sample's context,
+/// which is its top two bits: 0 for a first refinement with no significant
+/// neighbour, 1 for one with a neighbour and 2 for a later refinement,
+/// which are contexts 14, 15 and 16.
+const CONTEXT: u32 = 14;
 
 /// An entry's context among the decoder's.
 #[inline(always)]
 fn context(entry: u16) -> usize {
-    14 + usize::from(entry >> CONTEXT & 3)
+    14 + usize::from(entry >> CONTEXT)
 }
 
 /// The column and the row of the group's sample that each bit of a map
@@ -889,6 +895,70 @@ const CLOSE: [[u8; 16]; 256] = {
 fn close<S: Simd>(simd: S, entries: u16x8<S>, chosen: u64) -> u16x8<S> {
     let control = u8x16::from_slice(simd, &CLOSE[(chosen & 0xFF) as usize]);
     u16x8::from_bytes(simd.swizzle_dyn_u8x16(entries.to_bytes(), control))
+}
+
+/// For each 16 samples of a group, from bit 0, 16, 32 or 48 of its map
+/// words, the bytes their lanes take of two of the group's maps lying one
+/// after the other: a lane's low byte is the byte of the first map that has
+/// its sample's bit, and its high byte that of the second. A vector's two
+/// halves each take theirs from a copy of the maps.
+const HELD: [[u8; 32]; 4] = {
+    let mut held = [[0; 32]; 4];
+    let mut q = 0;
+    while q < 4 {
+        let mut lane = 0;
+        while lane < 16 {
+            let byte = (2 * q + lane / 8) as u8;
+            held[q][2 * lane] = byte;
+            held[q][2 * lane + 1] = 8 + byte;
+            lane += 1;
+        }
+        q += 1;
+    }
+    held
+};
+
+/// A lane's sample's bit in each of the two bytes [`HELD`] gives it.
+const BIT: [u16; 16] = {
+    let mut bit = [0; 16];
+    let mut lane = 0;
+    while lane < 16 {
+        bit[lane] = 0x0101 << (lane % 8);
+        lane += 1;
+    }
+    bit
+};
+
+/// The factor that takes a lane's bit of its low byte to bit 14, and to bit
+/// 7, and its bit of its high byte to bit 15, the product kept to 16 bits.
+const LIFT: [u16; 16] = {
+    let mut lift = [0; 16];
+    let mut lane = 0;
+    while lane < 16 {
+        lift[lane] = (1 << 14 | 1 << 7) >> (lane % 8);
+        lane += 1;
+    }
+    lift
+};
+
+// A context's two bits are those the factor takes the maps' bits to.
+const _: () = assert!(CONTEXT == 14);
+
+/// The contexts of the 16 samples from bit `16 * q` of a group's map words,
+/// each where an entry holds it ([`CONTEXT`]). `held` is the group's map of
+/// the samples with a significant sample around them and no refinement
+/// behind them, then its map of those refined before, as bytes, and the
+/// two again.
+///
+/// A lane takes its sample's byte of each map ([`HELD`]) and keeps its
+/// sample's bit of each ([`BIT`]), and one multiplication moves the two
+/// bits to the top of the lane ([`LIFT`]): the maps' bits reach the lanes
+/// without a mask made of either map.
+#[inline(always)]
+fn contexts16<S: Simd>(simd: S, held: u8x32<S>, q: usize) -> u16x16<S> {
+    let own = simd.swizzle_dyn_within_blocks_u8x32(held, u8x32::from_slice(simd, &HELD[q]));
+    let bits = u16x16::from_bytes(own) & u16x16::from_slice(simd, &BIT);
+    (bits * u16x16::from_slice(simd, &LIFT)) & u16x16::splat(simd, 3 << CONTEXT)
 }
 
 /// Whether a refinement pass is decoded from a list of its samples at
@@ -1277,25 +1347,29 @@ impl Block<'_> {
                     continue;
                 }
                 let first = u16x32::splat(simd, (4 * st * self.w + GROUP * g) as u16);
+                // A half's 32 entries are stored after as many as the half
+                // before it kept, which is inside the group's room.
+                let room = &mut self.list[at..at + ROOM];
+                let mut to = 0;
                 for (h, places) in places.into_iter().enumerate() {
                     let half = |map: u64| map >> (32 * h) & 0xFFFF_FFFF;
                     let context = mask16x32::from_bitmask(simd, half(again[g])).select(later, none)
                         | mask16x32::from_bitmask(simd, half(nears[g])).select(near, none);
                     let entries = (places + first) | context;
                     let chosen = mask16x32::from_bitmask(simd, half(taken[g]));
-                    entries
-                        .compress(chosen)
-                        .store_slice(&mut self.list[at..at + 32]);
-                    at += half(taken[g]).count_ones() as usize;
+                    entries.compress(chosen).store_slice(&mut room[to..to + 32]);
+                    to += half(taken[g]).count_ones() as usize;
                 }
+                at += to;
             }
         }
         at - 1
     }
 
     /// The list for instruction sets without a compress: entries made 16 at
-    /// a time and closed up 8 at a time by a shuffle from a table
-    /// ([`close`]).
+    /// a time, their contexts from the group's maps by a shuffle and a
+    /// multiplication ([`contexts16`]), and closed up 8 at a time by a
+    /// shuffle from a table ([`close`]).
     #[inline(always)]
     fn list_by_table<S: Simd>(&mut self, simd: S) -> usize {
         let places = [
@@ -1304,11 +1378,6 @@ impl Block<'_> {
             places16(simd, self.w, 32),
             places16(simd, self.w, 48),
         ];
-        let (near, later, none) = (
-            u16x16::splat(simd, 1 << CONTEXT),
-            u16x16::splat(simd, 2 << CONTEXT),
-            u16x16::splat(simd, 0),
-        );
         let groups = self.w.div_ceil(GROUP);
         let mut at = 1;
         for st in (0..self.stripes).rev() {
@@ -1318,17 +1387,22 @@ impl Block<'_> {
                     continue;
                 }
                 let first = u16x16::splat(simd, (4 * st * self.w + GROUP * g) as u16);
+                let maps = [nears[g], again[g], nears[g], again[g]];
+                let held = u64x4::from_slice(simd, &maps).to_bytes();
+                // Eight entries are stored after as many as the eights
+                // before them kept, which is inside the group's room.
+                let room = &mut self.list[at..at + ROOM];
+                let mut to = 0;
                 for (q, places) in places.into_iter().enumerate() {
-                    let part = |map: u64| map >> (16 * q) & 0xFFFF;
-                    let context = mask16x16::from_bitmask(simd, part(again[g])).select(later, none)
-                        | mask16x16::from_bitmask(simd, part(nears[g])).select(near, none);
-                    let (low, high) = ((places + first) | context).split();
-                    let chosen = part(taken[g]);
-                    close(simd, low, chosen).store_slice(&mut self.list[at..at + 8]);
-                    at += (chosen & 0xFF).count_ones() as usize;
-                    close(simd, high, chosen >> 8).store_slice(&mut self.list[at..at + 8]);
-                    at += (chosen >> 8).count_ones() as usize;
+                    let entries = (places + first) | contexts16(simd, held, q);
+                    let (low, high) = entries.split();
+                    let chosen = taken[g] >> (16 * q) & 0xFFFF;
+                    close(simd, low, chosen).store_slice(&mut room[to..to + 8]);
+                    to += (chosen & 0xFF).count_ones() as usize;
+                    close(simd, high, chosen >> 8).store_slice(&mut room[to..to + 8]);
+                    to += (chosen >> 8).count_ones() as usize;
                 }
+                at += to;
             }
         }
         at - 1

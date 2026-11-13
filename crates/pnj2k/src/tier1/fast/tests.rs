@@ -417,6 +417,29 @@ proptest! {
             prop_assert_eq!(context(list[0]), 14, "the entry read past the last, at {:?}", level);
         }
     }
+
+    /// The contexts a shuffle and a multiplication give 16 samples are
+    /// those the bits of their two maps name, whatever the other bits of
+    /// the maps are.
+    #[test]
+    fn contexts_come_from_the_bits_of_two_maps(near in any::<u64>(), again in any::<u64>()) {
+        // A sample refined before is in the second map alone.
+        let near = near & !again;
+        for level in levels() {
+            for q in 0..4 {
+                let mut got = [0u16; 16];
+                dispatch!(level, simd => {
+                    let held = u64x4::from_slice(simd, &[near, again, near, again]).to_bytes();
+                    contexts16(simd, held, q).store_slice(&mut got);
+                });
+                for (lane, &entry) in got.iter().enumerate() {
+                    let b = 16 * q + lane;
+                    let want = ((again >> b & 1) << 1 | (near >> b & 1)) as u16;
+                    prop_assert_eq!(entry, want << CONTEXT, "bit {} at {:?}", b, level);
+                }
+            }
+        }
+    }
 }
 
 #[test]

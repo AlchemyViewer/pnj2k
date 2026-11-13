@@ -158,14 +158,19 @@ around it is significant, which the map of significant samples gives for
 a stripe's four groups at once. The entries of the samples the pass takes
 are then kept and closed up, by AVX-512's compress, 32 at a time, or by a
 shuffle whose places come from a table, 8 at a time, at SSE4.2, AVX2 and
-NEON; no branch looks at a sample. The decisions run over the list in one
-loop that holds a decision, its context and its sample, where a pass
-taken a group at a time finds each sample as it goes and mispredicts
-where each group's samples run out. A vector's lanes run from a map
-word's lowest bit, which is its group's last sample, so the list is
-written from the pass's last sample to its first and read backwards.
-Where the instruction set has neither a compress nor such a shuffle, the
-pass takes a group at a time.
+NEON; no branch looks at a sample. At those three, the two maps a
+context is made of reach 16 lanes together: a shuffle gives each lane its
+sample's byte of either map, and one multiplication moves the sample's
+bit of each to the entry's top two bits, which are its context. A group's
+entries go into room the list is checked for once for the group, as many
+entries as the group has samples, so no store of them is checked on its
+own. The decisions run over the list in one loop that holds a decision,
+its context and its sample, where a pass taken a group at a time finds
+each sample as it goes and mispredicts where each group's samples run
+out. A vector's lanes run from a map word's lowest bit, which is its
+group's last sample, so the list is written from the pass's last sample
+to its first and read backwards. Where the instruction set has neither a
+compress nor such a shuffle, the pass takes a group at a time.
 
 A cleanup pass takes a run of columns with nothing significant in or around
 them together. Each codes one run-length decision; while those are certain
