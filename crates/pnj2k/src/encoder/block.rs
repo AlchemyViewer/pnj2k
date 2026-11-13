@@ -39,6 +39,7 @@
 //! no fraction bits and reconstruct exactly at the last plane.
 
 use std::hint::select_unpredictable;
+use std::ops::BitOr;
 
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, dispatch, mask32x16, u32x16};
@@ -68,26 +69,40 @@ const fn visited(r: u32) -> u32 {
 const SIG_ANY: u32 = sig(0) | sig(1) | sig(2) | sig(3);
 const VISITED_ALL: u32 = 0xF << 28;
 
+/// What `row` gives for each of a stripe's four rows, in one.
+///
+/// `row` is a closure marked `#[inline(always)]`, as is everything between
+/// a dispatch and a vector operation. A closure bound with `let` cannot be
+/// marked, and a function passed by its name is called through a shim that
+/// is not: where the optimiser leaves either out of line, it is compiled
+/// without the instruction set, and every vector operation in it is a call.
+#[inline(always)]
+fn rows<T: BitOr<Output = T>>(row: impl Fn(u32) -> T) -> T {
+    row(0) | row(1) | row(2) | row(3)
+}
+
 /// Which of 16 columns' words show work for significance propagation: a
 /// row neither significant nor visited, with a significant neighbour.
 #[inline(always)]
 fn propagates<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
     let zero = u32x16::splat(simd, 0);
-    let row = |r: u32| {
-        let free = (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(zero);
-        free & (v & u32x16::splat(simd, NEIGHBOURS << (3 * r))).simd_ne(zero)
-    };
-    row(0) | row(1) | row(2) | row(3)
+    rows(
+        #[inline(always)]
+        |r| {
+            let free = (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(zero);
+            free & (v & u32x16::splat(simd, NEIGHBOURS << (3 * r))).simd_ne(zero)
+        },
+    )
 }
 
 /// Which of 16 columns' words show work for refinement: a row significant
 /// before this plane.
 #[inline(always)]
 fn refines<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
-    let row = |r: u32| {
-        (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(u32x16::splat(simd, sig(r)))
-    };
-    row(0) | row(1) | row(2) | row(3)
+    rows(
+        #[inline(always)]
+        |r| (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(u32x16::splat(simd, sig(r))),
+    )
 }
 
 /// Which of 16 columns' words show work for cleanup: a row neither
@@ -95,8 +110,10 @@ fn refines<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
 #[inline(always)]
 fn cleans<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
     let zero = u32x16::splat(simd, 0);
-    let row = |r: u32| (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(zero);
-    row(0) | row(1) | row(2) | row(3)
+    rows(
+        #[inline(always)]
+        |r| (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(zero),
+    )
 }
 
 /// A quantised coefficient: its magnitude, with its sign in the top bit,
@@ -154,17 +171,19 @@ impl Magnitude for u32 {
     ) -> u64 {
         // A row's 16 samples; short of 16 columns, those there are, since
         // the block's last row has nothing after it.
-        let row = |r: usize| {
-            let at = m + r * w;
-            if n == 16 {
-                u32x16::from_slice(simd, &data[at..at + 16])
-            } else {
-                let mut part = [0u32; 16];
-                part[..n].copy_from_slice(&data[at..at + n]);
-                u32x16::from_slice(simd, &part)
-            }
-        };
-        let any = row(0) | row(1) | row(2) | row(3);
+        let any = rows(
+            #[inline(always)]
+            |r| {
+                let at = m + r as usize * w;
+                if n == 16 {
+                    u32x16::from_slice(simd, &data[at..at + 16])
+                } else {
+                    let mut part = [0u32; 16];
+                    part[..n].copy_from_slice(&data[at..at + n]);
+                    u32x16::from_slice(simd, &part)
+                }
+            },
+        );
         let bit = any & u32x16::splat(simd, 1 << shift);
         bit.simd_eq(u32x16::splat(simd, 0)).to_bitmask()
     }
@@ -404,13 +423,23 @@ impl Acc<u64> {
 /// with `$work`. Calls `$body` with column `$x`. If the body makes a sample
 /// significant, it returns true so the next column is visited even if the
 /// initial scan found no work there.
+///
+/// `$work` is a function's name, called here from a closure marked
+/// `#[inline(always)]` (see [`rows`]).
 macro_rules! each_column {
-    ($blk:ident, $simd:ident, $row:expr, $work:expr, |$x:ident| $body:expr) => {{
+    ($blk:ident, $simd:ident, $row:expr, $work:path, |$x:ident| $body:expr) => {{
         let mut c0 = 0;
         while c0 < $blk.w {
             let n = ($blk.w - c0).min(64);
             let all = u64::MAX >> (64 - n);
-            let mut rest = $blk.columns($simd, $row + c0, n, $work) & all;
+            let found = $blk.columns(
+                $simd,
+                $row + c0,
+                n,
+                #[inline(always)]
+                |simd, v| $work(simd, v),
+            );
+            let mut rest = found & all;
             while rest != 0 {
                 let at = rest.trailing_zeros() as usize;
                 rest &= rest - 1;
@@ -732,7 +761,8 @@ impl<M: Magnitude> Block<'_, M> {
     }
 
     /// Which of the `n` columns, at most 64, from `row` have work by
-    /// `work`, a bit each.
+    /// `work`, a bit each. `work` is a closure marked `#[inline(always)]`
+    /// (see [`rows`]).
     #[inline(always)]
     fn columns<S: Simd>(
         &self,
