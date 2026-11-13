@@ -19,6 +19,7 @@ its passes use nothing but wider vectors. Every kernel gives exactly what
 its scalar form gives, so a decode or an encode is the same on every
 machine. One operation is an instruction set's own where it has one: the
 16-bit fixed point's rounding multiply is x86's `pmulhrsw` from SSSE3 on
+and AArch64's `sqrdmulh`
 ([architecture.md](architecture.md#kernels-and-instruction-sets)).
 
 The irreversible (9/7) wavelet runs in 16-bit fixed point by default for

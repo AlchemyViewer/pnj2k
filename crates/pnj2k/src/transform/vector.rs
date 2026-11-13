@@ -22,10 +22,10 @@
 //!
 //! The 16-bit fixed point multiplies with a rounding high multiply, which
 //! `fearless_simd` has no operation for. On x86 from SSSE3 on it is one
-//! instruction, `pmulhrsw`, taken through `fearless_simd::kernel!`, which
-//! makes the instruction safe to call for whoever holds the token of an
-//! instruction set that has it; elsewhere it is made of the operations
-//! there are ([`Lanes::mulhrs`]).
+//! instruction, `pmulhrsw`, and on AArch64 one, `sqrdmulh`, each taken
+//! through `fearless_simd::kernel!`, which makes the instruction safe to
+//! call for whoever holds the token of an instruction set that has it;
+//! elsewhere it is made of the operations there are ([`Lanes::mulhrs`]).
 
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, dispatch, f32x16, i16x16, i16x32, i32x8, i32x16, u8x16, u8x64, u32x16};
@@ -333,14 +333,26 @@ trait Lanes<S: Simd>: SimdInt<S, Element = i16> {
 }
 
 impl<S: Simd> Lanes<S> for i16x16<S> {
-    /// One instruction where the instruction set has it, x86's `pmulhrsw`
-    /// from SSSE3 on, whose arithmetic [`kernels::mulhrs`] is. Elsewhere,
-    /// where a 32-bit lane's low half is the first of the two 16-bit lanes
-    /// it lies over, the products are taken a pair of lanes at a time
-    /// ([`mulhrs_pairs`]), which is the shorter way, and otherwise widened
-    /// and narrowed back ([`mulhrs_wide`]).
+    /// One instruction where the instruction set has it: x86's `pmulhrsw`
+    /// from SSSE3 on, whose arithmetic [`kernels::mulhrs`] is, and
+    /// AArch64's `sqrdmulh`, which differs from it in one product alone,
+    /// that of -32768 by itself, where it saturates and `pmulhrsw` wraps;
+    /// so it takes every factor but that one. Elsewhere, where a 32-bit
+    /// lane's low half is the first of the two 16-bit lanes it lies over,
+    /// the products are taken a pair of lanes at a time ([`mulhrs_pairs`]),
+    /// which is the shorter way, and otherwise widened and narrowed back
+    /// ([`mulhrs_wide`]).
     #[inline(always)]
     fn mulhrs(self, simd: S, q: i16) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        if q != i16::MIN
+            && let Some(neon) = simd.level().as_neon()
+        {
+            let (a, b) = self.split();
+            let a: fearless_simd::i16x8<S> = native::mulhrs_128(neon, a.into(), q).simd_into(simd);
+            let b: fearless_simd::i16x8<S> = native::mulhrs_128(neon, b.into(), q).simd_into(simd);
+            return a.combine(b);
+        }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             let level = simd.level();
@@ -424,6 +436,22 @@ mod native {
         #[inline(always)]
         pub(super) fn mulhrs_512(_avx512: Avx512, v: __m512i, q: i16) -> __m512i {
             _mm512_mulhrs_epi16(v, _mm512_set1_epi16(q))
+        }
+    );
+}
+
+/// The rounding high multiply as AArch64 has it in one instruction, which
+/// doubles the product, rounds it and keeps its high half, saturating: the
+/// arithmetic of [`kernels::mulhrs`] wherever the doubled product fits 32
+/// bits, which every one does but that of -32768 by itself.
+#[cfg(target_arch = "aarch64")]
+mod native {
+    use core::arch::aarch64::{int16x8_t, vqrdmulhq_n_s16};
+
+    fearless_simd::kernel!(
+        #[inline(always)]
+        pub(super) fn mulhrs_128(_neon: Neon, v: int16x8_t, q: i16) -> int16x8_t {
+            vqrdmulhq_n_s16(v, q)
         }
     );
 }

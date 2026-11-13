@@ -342,12 +342,15 @@ a decode is the same on every machine. The crate forbids `unsafe` code.
 The kernels are written over `fearless_simd`'s vectors, as many lanes at a
 time as an AVX-512 register holds, with one exception: the rounding high
 multiply of the 16-bit fixed point, which those vectors have no operation
-for. On x86 it is the instruction `pmulhrsw`, from SSSE3 on, called
-through `fearless_simd::kernel!`: the macro makes an instruction set's
-instructions safe to call for a caller that holds the set's token, and
-the crate's own code stays without `unsafe`. On other targets, and at
-SSE2, it is made of the vectors' operations, and every form of it is
-tested against the scalar multiply on every level the host runs.
+for. On x86 it is the instruction `pmulhrsw`, from SSSE3 on, and on
+AArch64 `sqrdmulh`, each called through `fearless_simd::kernel!`: the
+macro makes an instruction set's instructions safe to call for a caller
+that holds the set's token, and the crate's own code stays without
+`unsafe`. `sqrdmulh` saturates the one product `pmulhrsw` wraps, that of
+-32768 by itself, so a factor of -32768 is not given to it. On other
+targets, and at SSE2, the multiply is made of the vectors' operations,
+and every form of it is tested against the scalar multiply on every
+level the host runs.
 
 ## Memory
 
