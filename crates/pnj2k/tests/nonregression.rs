@@ -135,7 +135,6 @@ const EXPECTED: &[(&str, &str, &[&str])] = &[
             "edf_c2_1674177.jp2",
             "issue362-2866.jp2",
             "issue362-2894.jp2",
-            "issue826.jp2",
         ],
     ),
     (
@@ -203,6 +202,13 @@ const EXPECTED: &[(&str, &str, &[&str])] = &[
             "issue429.jp2",
             "mem-b2ace68c-1381.jp2",
         ],
+    ),
+    (
+        "invalid",
+        "a codestream box that is whole and ends inside the main header: \
+         the box's own length cuts SIZ short, not the end of the data, so \
+         no longer prefix of the file brings the header more",
+        &["issue826.jp2"],
     ),
 ];
 

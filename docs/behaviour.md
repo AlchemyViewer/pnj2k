@@ -116,7 +116,9 @@ data that ends inside it is `Error::Truncated`. It may end anywhere after
 that, even before the first tile-part, which decodes to an image of every
 component's mid-level (zero coefficients). A JP2 file that ends before its
 codestream box, or between boxes with none of them a codestream box, is
-`Error::Truncated` too, since a longer file could go on.
+`Error::Truncated` too, since a longer file could go on. A main header
+that ends where a whole codestream box does is not truncated: no longer
+file brings it more, and the file is `Error::Invalid` (below).
 
 A prefix decodes to exactly this:
 
@@ -399,7 +401,12 @@ In lenient mode:
   `Error::Unsupported`. The first file type box is checked wherever it
   lies; a file with none is read as JP2 (below).
 - **Broken JP2 boxes.** A box inside a whole header box that does not fit,
-  or a whole file with no codestream box, is `Error::Invalid`. Of the
+  or a whole file with no codestream box, is `Error::Invalid`. So is a
+  codestream box that is whole and ends inside the main header: the box
+  gives its length and the data holds all of it, so its own length cuts
+  the header short, and no longer file brings the header more. A
+  codestream box of length 0, which runs to the end of the file (I.4), or
+  one the data cuts short, leaves such a header `Error::Truncated`. Of the
   colour specification boxes, a reader uses only the first of method 1 or
   2 and ignores the rest (I.3.3), so only that one must be whole: a later
   one cut short is ignored, and so is any box of another method.
