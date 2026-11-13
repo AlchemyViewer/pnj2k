@@ -2538,9 +2538,11 @@ fn subsampled_components_upsample_to_the_image() {
 /// point across, coded exactly with `offsets` as their registration.
 /// Upsampled, each pixel repeats the sample at or before it whatever the
 /// offsets; interpolated, it is the blend of the four samples about it,
-/// each placed by its component's offset against the first's: for pixels
-/// and planes, and for regions at full and at half resolution, which hold
-/// what the whole does there.
+/// each placed by its component's offset against the first's: for planes,
+/// and for regions at full and at half resolution, which hold what the
+/// whole does there. Pixels, which take the planes' rows as they are
+/// upsampled, hold what the planes do: in an image or a caller's buffer,
+/// rows flipped or not, whole or a region.
 #[test]
 fn interpolated_components_blend_the_samples_about_each_pixel() {
     use crate::{ComponentRef, Components, EncodeParams, Encoder, Plane};
@@ -2655,18 +2657,28 @@ fn interpolated_components_blend_the_samples_about_each_pixel() {
         // The first component's samples are the pixels, whatever its own
         // offset.
         assert_eq!(blended.planes()[0].samples(), own.planes()[0].samples());
-        // Pixels hold the planes.
-        let image = decoder.decode(&cs, &bytes, &smooth).unwrap();
-        assert_eq!((image.width(), image.height()), (width, height));
-        let channels: Vec<Vec<i64>> = blended
-            .planes()
-            .iter()
-            .map(|p| integers(p.samples()))
-            .collect();
-        for (i, px) in image.as_u8().unwrap().chunks(3).enumerate() {
-            let want = [channels[0][i], channels[1][i], channels[2][i]];
-            let got = [px[0], px[1], px[2]].map(i64::from);
-            assert_eq!(got, want, "{i}");
+        // Pixels hold the planes: in a decode's own image, rows flipped
+        // or not, and in a caller's buffer whose rows are spaced past
+        // their width.
+        for (req, planes) in [(&repeat, &repeated), (&smooth, &blended)] {
+            let want = interleaved(planes.planes());
+            let image = decoder.decode(&cs, &bytes, req).unwrap();
+            assert_eq!((image.width(), image.height()), (width, height));
+            assert_eq!(image.as_u8().unwrap(), want);
+            let row = width as usize * 3;
+            let flip = req.clone().flip_rows(true);
+            let flipped = decoder.decode(&cs, &bytes, &flip).unwrap();
+            let rows: Vec<&[u8]> = want.chunks(row).rev().collect();
+            assert_eq!(flipped.as_u8().unwrap(), rows.concat());
+            let stride = row + 5;
+            let mut buf = vec![0xAA; stride * (height as usize - 1) + row];
+            let out = ImageMut::new(&mut buf, width, height, stride);
+            decoder.decode_into(&cs, &bytes, req, out).unwrap();
+            for (y, line) in want.chunks(row).enumerate() {
+                assert_eq!(&buf[y * stride..][..row], line, "{offsets:?} {y}");
+                // The bytes between rows are the caller's still.
+                assert!(buf[y * stride + row..].iter().take(5).all(|&b| b == 0xAA));
+            }
         }
         // A region's planes are the whole's there, at either resolution.
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
@@ -2688,6 +2700,8 @@ fn interpolated_components_blend_the_samples_about_each_pixel() {
                     let shape = cs.decoded_shape(&part).unwrap();
                     assert_eq!((shape.width, shape.height), (rw, rh));
                     let planes = decoder.decode_planes(&cs, &bytes, &part).unwrap();
+                    let image = decoder.decode(&cs, &bytes, &part).unwrap();
+                    assert_eq!(image.as_u8().unwrap(), interleaved(planes.planes()));
                     for (p, a) in planes.planes().iter().zip(all.planes()) {
                         assert_eq!((p.width(), p.height()), (rw, rh));
                         for y in 0..rh {
@@ -2700,6 +2714,95 @@ fn interpolated_components_blend_the_samples_about_each_pixel() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Planes of 8-bit samples as interleaved pixels.
+fn interleaved(planes: &[crate::Plane]) -> Vec<u8> {
+    let channel = |p: &crate::Plane| integers(p.samples());
+    let channels: Vec<Vec<i64>> = planes.iter().map(channel).collect();
+    (0..channels[0].len())
+        .flat_map(|i| channels.iter().map(move |c| c[i] as u8))
+        .collect()
+}
+
+/// The pixels of an upsampled decode are its planes' samples scaled to
+/// the format, whether they take the planes' rows as they are made, as
+/// planes of the format's own depth allow, or the planes are made whole
+/// first: unsigned and signed, of 8, 12 and 16 bits and of two depths,
+/// repeated and interpolated.
+#[test]
+fn upsampled_pixels_scale_the_planes_at_any_depth() {
+    use crate::{ComponentRef, Components, EncodeParams, Encoder};
+
+    let (width, height) = (9u32, 7u32);
+    // The first component at every point, the second at every other each
+    // way.
+    let sizes = [
+        (width, height, 1u8),
+        (width.div_ceil(2), height.div_ceil(2), 2),
+    ];
+    let cases = [
+        [(8u8, false), (8, false)],
+        [(8, true), (8, true)],
+        [(16, false), (16, false)],
+        [(16, true), (16, false)],
+        [(12, false), (12, false)],
+        [(8, false), (12, false)],
+    ];
+    let mut decoder = Decoder::new();
+    for depths in cases {
+        let samples: Vec<Vec<i32>> = depths
+            .iter()
+            .zip(sizes)
+            .zip(1..)
+            .map(|((&(bits, signed), (w, h, _)), seed)| {
+                let low = if signed { -(1i32 << (bits - 1)) } else { 0 };
+                busy_image(w, h, 2, seed)
+                    .chunks(2)
+                    .map(|b| low + ((i32::from(b[0]) << 8) | i32::from(b[1])) % (1 << bits))
+                    .collect()
+            })
+            .collect();
+        let comps: Vec<_> = samples
+            .iter()
+            .zip(depths)
+            .zip(sizes)
+            .map(|((s, (bits, signed)), (w, h, d))| {
+                ComponentRef::new(&**s, w, h, w as usize)
+                    .precision(bits, signed)
+                    .subsampling(d, d)
+            })
+            .collect();
+        let params = EncodeParams::builder().reversible(true).build().unwrap();
+        let bytes = Encoder::new(params)
+            .encode_components(&Components::new(width, height, &comps))
+            .unwrap();
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let bits = if depths.iter().any(|d| d.0 > 8) {
+            16
+        } else {
+            8
+        };
+        for interpolate in [false, true] {
+            let req = DecodeRequest::new().upsample(true).interpolate(interpolate);
+            let planes = decoder.decode_planes(&cs, &bytes, &req).unwrap();
+            let want: Vec<u32> = (0..(width * height) as usize)
+                .flat_map(|i| {
+                    let scaled = |p: &crate::Plane| {
+                        crate::output::scale(p.samples().int(i), p.precision(), p.signed(), bits)
+                    };
+                    planes.planes().iter().map(scaled).collect::<Vec<_>>()
+                })
+                .collect();
+            let image = decoder.decode(&cs, &bytes, &req).unwrap();
+            let got: Vec<u32> = match image.pixels() {
+                crate::Pixels::U8(v) => v.iter().map(|&s| u32::from(s)).collect(),
+                crate::Pixels::U16(v) => v.iter().map(|&s| u32::from(s)).collect(),
+            };
+            assert_eq!(image.format().bits(), bits, "{depths:?}");
+            assert_eq!(got, want, "{depths:?} {interpolate}");
         }
     }
 }

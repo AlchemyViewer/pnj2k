@@ -808,6 +808,97 @@ fn an_srgb_decode_holds_no_more_than_its_limit() {
     }
 }
 
+/// An upsampled decode counts what it makes of its subsampled components:
+/// planes of the pixels' size where planes are what it gives or its pixels
+/// are scaled from them, and rows alone where the pixels take them as they
+/// are made. Here 4:2:0 components of 8, 12 and 16 bits, with and without
+/// registration offsets, repeated and interpolated.
+#[test]
+fn an_upsampled_decode_holds_no_more_than_its_limit() {
+    let _turn = turn();
+    let decodes: [(&str, Decode); 8] = [
+        ("repeated pixels", |d, cs, data| {
+            d.decode(cs, data, &DecodeRequest::new().upsample(true))
+                .map(drop)
+        }),
+        ("interpolated pixels", |d, cs, data| {
+            let req = DecodeRequest::new().upsample(true).interpolate(true);
+            d.decode(cs, data, &req).map(drop)
+        }),
+        ("16-bit interpolated pixels", |d, cs, data| {
+            let format = PixelFormat::from_channels(usize::from(cs.info().components), 16);
+            let req = DecodeRequest::new().upsample(true).interpolate(true);
+            d.decode(cs, data, &req.format(format.unwrap())).map(drop)
+        }),
+        ("repeated planes", |d, cs, data| {
+            d.decode_planes(cs, data, &DecodeRequest::new().upsample(true))
+                .map(drop)
+        }),
+        ("interpolated planes", |d, cs, data| {
+            let req = DecodeRequest::new().upsample(true).interpolate(true);
+            d.decode_planes(cs, data, &req).map(drop)
+        }),
+        ("a region's repeated pixels", |d, cs, data| {
+            let req = DecodeRequest::new().upsample(true).region(5, 9, 40, 30);
+            d.decode(cs, data, &req).map(drop)
+        }),
+        ("a region's interpolated pixels", |d, cs, data| {
+            let req = DecodeRequest::new().upsample(true).interpolate(true);
+            d.decode(cs, data, &req.region(5, 9, 40, 30)).map(drop)
+        }),
+        ("interpolated pixels on four threads", |d, cs, data| {
+            let threads = pnj2k::ScopedThreads::new(4);
+            let req = DecodeRequest::new().upsample(true).interpolate(true);
+            d.decode(cs, data, &req.executor(&threads)).map(drop)
+        }),
+    ];
+    let centred = [(0, 0), (1 << 14, 1 << 14), (1 << 14, 1 << 14)];
+    let streams = [
+        ("4:2:0", subsampled(8, &[])),
+        ("12-bit 4:2:0", subsampled(12, &[])),
+        ("16-bit 4:2:0", subsampled(16, &[])),
+        ("4:2:0 with centred chroma", subsampled(8, &centred)),
+        ("16-bit 4:2:0 with centred chroma", subsampled(16, &centred)),
+    ];
+    let running = four_threads_running();
+    for (name, data) in &streams {
+        holds_within_limits(name, data, &decodes, running);
+    }
+}
+
+/// A codestream of three components of `bits` bits over 96 by 64, the
+/// second and third at every other point each way, with `offsets` as their
+/// registration and no colour transform.
+fn subsampled(bits: u8, offsets: &[(u16, u16)]) -> Vec<u8> {
+    let (w, h) = (96u32, 64u32);
+    let sizes = [(w, h, 1u8), (w / 2, h / 2, 2), (w / 2, h / 2, 2)];
+    let samples: Vec<Vec<i32>> = sizes
+        .iter()
+        .zip(1..)
+        .map(|(&(w, h, _), seed)| {
+            let grey = picture(w, h, 1, seed);
+            grey.iter().map(|&v| i32::from(v) << (bits - 8)).collect()
+        })
+        .collect();
+    let comps: Vec<ComponentRef<'_>> = samples
+        .iter()
+        .zip(sizes)
+        .map(|(s, (w, h, d))| {
+            ComponentRef::new(&**s, w, h, w as usize)
+                .precision(bits, false)
+                .subsampling(d, d)
+        })
+        .collect();
+    let params = EncodeParams::builder()
+        .colour_transform(Some(false))
+        .registration(offsets)
+        .build()
+        .unwrap();
+    Encoder::new(params)
+        .encode_components(&Components::new(w, h, &comps))
+        .unwrap()
+}
+
 /// A JP2 file of `channels` components of 96 by 64 of `bits` bits, signed
 /// where `signed`, in the colour space `colour`, with no colour transform.
 fn planar(channels: u8, bits: u8, signed: bool, colour: Colour) -> Vec<u8> {

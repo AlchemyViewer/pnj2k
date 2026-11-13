@@ -1036,7 +1036,29 @@ impl Decoder {
             });
         }
         let extra = shape.bytes().saturating_add(shape.mapped);
-        let mut out = self.run_planes(cs, data, req, extra)?;
+        let mut out = self.run_planes(cs, data, req, extra, shape.rows)?;
+        if shape.rows {
+            let (w, h, format) = (shape.width, shape.height, shape.format);
+            let mut pixels = if format.bits() == 8 {
+                Pixels::U8(output::filled(len, 0)?)
+            } else {
+                Pixels::U16(output::filled(len, 0)?)
+            };
+            let stride = w as usize * format.channels();
+            let mut target = match &mut pixels {
+                Pixels::U8(v) => ImageMut::new(v, w, h, stride),
+                Pixels::U16(v) => ImageMut::new_u16(v, w, h, stride),
+            };
+            pack_upsampled(cs, req, out.planes, format, &mut target)?;
+            return Ok(Image {
+                width: w,
+                height: h,
+                format,
+                pixels,
+                reach: out.reach,
+                warnings: out.warnings,
+            });
+        }
         out.planes = image_channels(cs, req, std::mem::take(&mut out.planes))?;
         let format = choose_format(&out.planes, req)?;
         let (w, h) = same_size(out.planes.iter().map(|p| (p.width, p.height)))?;
@@ -1127,7 +1149,15 @@ impl Decoder {
             });
         }
         let extra = shape.bytes().saturating_add(shape.mapped);
-        let mut run = self.run_planes(cs, data, req, extra)?;
+        let mut run = self.run_planes(cs, data, req, extra, shape.rows)?;
+        if shape.rows {
+            pack_upsampled(cs, req, run.planes, shape.format, out)?;
+            return Ok(Decoded {
+                format: shape.format,
+                reach: run.reach,
+                warnings: run.warnings,
+            });
+        }
         run.planes = image_channels(cs, req, std::mem::take(&mut run.planes))?;
         let format = choose_format(&run.planes, req)?;
         let (w, h) = same_size(run.planes.iter().map(|p| (p.width, p.height)))?;
@@ -1178,7 +1208,7 @@ impl Decoder {
                 "decode_planes gives components, which no colour conversion applies to",
             ));
         }
-        self.cached(|d| d.run_planes(cs, data, req, 0))
+        self.cached(|d| d.run_planes(cs, data, req, 0, false))
     }
 
     /// Decodes into 8-bit pixels, `counted` bytes having been counted
@@ -1240,6 +1270,7 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
         extra: u64,
+        rows: bool,
     ) -> Result<Planes, Error> {
         let (comps, area, mut w) = start(cs, data, req)?;
         let siz = &cs.siz;
@@ -1262,18 +1293,26 @@ impl Decoder {
             let wide = comp.precision > narrowest;
             let size = if wide { 8 } else { 4 };
             bytes = bytes.saturating_add(rect.area().saturating_mul(size));
-            // An upsampled plane is made beside the component's.
-            if let Some(p) = pixels {
+            // An upsampled plane is made beside the component's, unless
+            // the pixels take its rows as they are made.
+            if let (Some(p), false) = (pixels, rows) {
                 bytes = bytes.saturating_add(p.area().saturating_mul(size));
             }
             planes.push((rect, comp, wide));
         }
         // The row of pixels an upsampling makes at a time, and the line
         // of samples an interpolation blends it from, each of the widest
-        // samples.
+        // samples: of one plane at a time, or, where the pixels take the
+        // rows, of every plane at once, with what each keeps of its place.
         if let Some(p) = pixels {
             let each = if req.interpolate { 8 + 16 } else { 8 };
-            bytes = bytes.saturating_add((u64::from(p.width()) + 2) * each);
+            let row = (u64::from(p.width()) + 2) * each;
+            let held = if rows {
+                (row + output::ROW_STATE as u64) * comps.len() as u64
+            } else {
+                row
+            };
+            bytes = bytes.saturating_add(held);
         }
         bytes = bytes
             .saturating_add(chain_bytes(cs, req))
@@ -1322,7 +1361,7 @@ impl Decoder {
                 )?;
             }
         }
-        if let Some(out) = pixels {
+        if let (Some(out), false) = (pixels, rows) {
             planes = planes
                 .into_iter()
                 .zip(comps.clone())
@@ -2965,6 +3004,11 @@ struct Shape {
     mapped: u64,
     /// The colour conversion the request asks for.
     conversion: Option<Conversion>,
+    /// Whether the components' planes are upsampled a row at a time as
+    /// they are interleaved, so that no plane of the pixels' size is made:
+    /// where the channels are the components as they stand, in 32-bit
+    /// integers of the format's own depth.
+    rows: bool,
 }
 
 impl Shape {
@@ -3431,6 +3475,7 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
             fused: true,
             mapped: 0,
             conversion: None,
+            rows: false,
         });
     }
     let siz = &cs.siz;
@@ -3491,6 +3536,17 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         let samples = u64::from(width) * u64::from(height);
         mapped = mapped.saturating_add(c.bytes(samples));
     }
+    // A palette, a component mapping or channel definitions make other
+    // planes of the components', and a conversion reads whole planes.
+    let remade = cs.jp2_header().is_some_and(|h| {
+        req.components.is_none()
+            && (h.palette.is_some() || !h.mapping.is_empty() || !h.channels.is_empty())
+    });
+    let rows = pixels.is_some()
+        && conversion.is_none()
+        && !remade
+        && !req.float_planes
+        && planes.iter().all(|p| u32::from(p.2) == format.bits());
     Ok(Shape {
         format,
         width,
@@ -3498,7 +3554,33 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         fused: false,
         mapped,
         conversion,
+        rows,
     })
+}
+
+/// Interleaves into `out` the components' planes of a decode that
+/// upsamples, each brought to the pixels a row at a time.
+fn pack_upsampled(
+    cs: &Codestream,
+    req: &DecodeRequest<'_>,
+    planes: Vec<Plane>,
+    format: PixelFormat,
+    out: &mut ImageMut<'_>,
+) -> Result<(), Error> {
+    let (comps, _) = requested(cs, req)?;
+    let rect = upsampled_rect(cs, req, comps.start)?;
+    let mut places = Vec::new();
+    places.try_reserve_exact(comps.len())?;
+    places.extend(comps.clone().map(|c| lattices(cs, req, comps.start, c)));
+    output::interleave_upsampled(
+        planes,
+        &places,
+        rect,
+        req.interpolate,
+        format,
+        req.flip_rows,
+        out,
+    )
 }
 
 fn choose_format(planes: &[Plane], req: &DecodeRequest<'_>) -> Result<PixelFormat, Error> {

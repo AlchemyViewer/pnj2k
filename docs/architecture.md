@@ -284,24 +284,32 @@ the lines are copied out of the chains and the transform runs on the
 copies in place.
 
 Upsampling brings each subsampled component's plane to the image's
-dimensions (`Plane::upsample` in `output.rs`), a row of pixels at a time
-in a buffer that is then copied out, so that the plane's memory is written
-once and in order. Repeated, a row is made once for each line of samples.
-Interpolated, a line of samples is first blended down the columns of the
-two lines the row lies between, and the row then blended along it: the
-pixels of a component subsampled by 1 or 2 across in a loop over pairs of
-samples, any other from a table of each pixel's place among the samples,
-which repeats with the subsampling. Integers are summed as sample times
-weight and rounded once, in 32 bits wherever the plane's largest sample
-leaves the sums room. A registration offset (CRG) moves a component's
-samples against the first component's, whose samples the pixels are; the
-weights are then 256ths. The usual case has a form of its own
-(`interpolate_halves`): samples 1 or 2 pixels apart each way, with no
-offset and sums that fit 32 bits, where every weight is a whole or a half
-and a pixel is a sum and a shift. A compiler makes vector instructions of
-those for any processor, which it does not of 32-bit multiplications by
-weights it learns as it runs. Upsampling then costs what writing the
-planes costs, interpolated or repeated.
+dimensions a row of pixels at a time (the `Upsampled` rows of
+`output.rs`). Repeated, a row is made once for each line of samples
+(`Repeated`). Interpolated (`Blended`), a line of samples is first blended
+down the columns of the two lines the row lies between, and the row then
+blended along it: the pixels of a component subsampled by 1 or 2 across in
+a loop over pairs of samples, any other from a table of each pixel's place
+among the samples, which repeats with the subsampling. Integers are summed
+as sample times weight and rounded once, in 32 bits wherever the plane's
+largest sample leaves the sums room. A registration offset (CRG) moves a
+component's samples against the first component's, whose samples the
+pixels are; the weights are then 256ths. The usual case has a form of its
+own (`Halved`): samples 1 or 2 pixels apart each way, with no offset and
+sums that fit 32 bits, where every weight is a whole or a half and a pixel
+is a sum and a shift. A compiler makes vector instructions of those for
+any processor, which it does not of 32-bit multiplications by weights it
+learns as it runs.
+
+Who takes the rows decides what is held. A decode into planes gathers
+each plane's rows as a plane of the pixels' size (`Plane::upsample`), its
+memory written once and in order. A decode into pixels whose channels are
+the components as they stand, in 32-bit integers of the format's own
+depth, interleaves the rows as they are made (`interleave_upsampled`) and
+makes no plane of the pixels' size: beside the components' planes it
+holds a row and a line of samples for each. A palette, a component
+mapping, channel definitions, a conversion to sRGB or planes of another
+depth take whole planes first.
 
 For sRGB output,
 palette lookup and channel definitions first form the channels. `colour.rs`
