@@ -108,6 +108,12 @@ termination and selective arithmetic coding bypass. Without bypass, the
 block must have one codeword segment. This covers every block in the
 Second Life corpus.
 
+Both decoders report a marker inside a codeword segment they began. The
+generic one searches each segment whole. The specialised one's arithmetic
+decoder has looked at every byte it read with the byte before it, and
+reads none past a marker, so its segment is searched from the last byte
+it read: a few bytes, where the passes took the segment to its end.
+
 Each stripe column has a context word containing its 3x6 significance
 neighbourhood and signs. Zero coding uses a lookup indexed by nine
 significance bits. Padding columns and stripes remove coordinate checks.

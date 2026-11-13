@@ -453,6 +453,13 @@ impl<'a> Mq<'a> {
         c | 1 << (47 - bits)
     }
 
+    /// The bytes from the codeword's first that hold no marker: each byte
+    /// read has been looked at with the one before it, and the one to read
+    /// next has not, or is a marker's second.
+    fn examined(&self) -> usize {
+        self.pos - 1
+    }
+
     /// Decodes one decision in the context `cx` (DECODE), without a branch
     /// on the symbol or on renormalisation: half or more of a high-rate
     /// block's decisions renormalise, and their outcome is close to a
@@ -631,13 +638,8 @@ impl Fast {
             coded: [0; MAP],
             refined: [0; MAP],
         };
-        let begun =
+        faults.marker =
             dispatch!(level, simd => b.passes(simd, data, segments, planes, max_passes, bypass));
-        // As the generic decoder does, each segment begun is searched for a
-        // marker.
-        faults.marker = segments[..begun]
-            .iter()
-            .any(|seg| holds_marker(&data[seg.start..seg.end - 2]));
         faults
     }
 
@@ -840,9 +842,15 @@ impl Decisions for Raw<'_> {
 
 impl Block<'_> {
     /// Decodes the passes of `segments` in `data`, the first at plane
-    /// `planes - 1`, giving how many segments it began. As the generic
-    /// decoder does, it stops at pass `limit`, and at a pass its segment's
-    /// coder does not code, a segment's first pass saying whether it is raw.
+    /// `planes - 1`, giving whether a segment it began holds a marker. As
+    /// the generic decoder does, it stops at pass `limit`, and at a pass
+    /// its segment's coder does not code, a segment's first pass saying
+    /// whether it is raw; and each segment begun is searched for a marker.
+    ///
+    /// The arithmetic decoder has looked at every byte it read with the
+    /// byte before it, and reads none past a marker ([`Mq::refill`]), so
+    /// the search of its segment starts at the last byte it read: a few
+    /// bytes, where the passes took the segment to its end.
     #[inline(always)]
     fn passes<S: Simd>(
         &mut self,
@@ -852,34 +860,53 @@ impl Block<'_> {
         planes: u32,
         limit: u32,
         bypass: bool,
-    ) -> usize {
+    ) -> bool {
         let raw = |k: u32| bypass && k >= 10 && !k.is_multiple_of(3);
         let mut cx = INITIAL_CX;
         let mut k = 0u32;
-        for (n, seg) in segments.iter().enumerate() {
+        let mut marker = false;
+        for seg in segments {
             let bytes = &data[seg.start..seg.end];
+            // The segment's own bytes: the 0xFF 0xFF after them are no
+            // marker of its.
+            let own = &bytes[..bytes.len() - 2];
             let end = k.saturating_add(seg.passes);
+            let mut stopped = false;
             if raw(k) {
                 let mut bits = Raw::new(bytes);
                 while k < end {
                     if k >= limit || !raw(k) {
-                        return n + 1;
+                        stopped = true;
+                        break;
                     }
                     self.raw_pass(k, planes, &mut bits);
                     k += 1;
                 }
+                marker |= holds_marker(own);
             } else {
                 let (mut mq, mut d) = Mq::new(bytes);
                 while k < end {
                     if k >= limit || raw(k) {
-                        return n + 1;
+                        stopped = true;
+                        break;
                     }
                     self.pass(simd, k, planes, &mut mq, &mut d, &mut cx);
                     k += 1;
                 }
+                let unread = holds_marker(&own[mq.examined().min(own.len())..]);
+                debug_assert_eq!(
+                    unread,
+                    holds_marker(own),
+                    "a marker before byte {} of a segment the arithmetic decoder read",
+                    mq.examined()
+                );
+                marker |= unread;
+            }
+            if stopped {
+                break;
             }
         }
-        segments.len()
+        marker
     }
 
     /// Decodes pass `k` of a block of `planes` bit-planes, a significance
