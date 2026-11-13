@@ -558,7 +558,8 @@ impl Fast {
         Ok(())
     }
 
-    /// Decodes `job`, whose samples are then read with [`row`](Self::row).
+    /// Decodes `job`, whose samples are then read with [`row`](Self::row)
+    /// or [`rows`](Self::rows).
     ///
     /// The passes are compiled once for each instruction set level and run
     /// at `level`, which gives them the vectors they find empty columns
@@ -645,6 +646,12 @@ impl Fast {
     pub(crate) fn row(&self, y: usize) -> &[u32] {
         let w = self.width;
         &self.mags[y * w..(y + 1) * w]
+    }
+
+    /// The last block's rows, one after another, each as
+    /// [`row`](Self::row) gives it.
+    pub(crate) fn rows(&self) -> &[u32] {
+        &self.mags[..self.width * self.height]
     }
 }
 

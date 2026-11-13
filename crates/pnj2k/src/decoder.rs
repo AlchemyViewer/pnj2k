@@ -3189,8 +3189,9 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
             let rows = 1u64 << cp.style.ycb;
             for r in 0..=top {
                 if r > 0 {
-                    let (ring, half) =
-                        pipeline::level_samples(rect_at_level(tc, (levels - r).into()), deep);
+                    let size = if lane == 0 { 2 } else { 4 };
+                    let rect = rect_at_level(tc, (levels - r).into());
+                    let (ring, half) = pipeline::level_samples(rect, deep, size);
                     let j = usize::from(r) - 1;
                     rings[lane][j] = rings[lane][j].max(ring);
                     halves[lane][j] = halves[lane][j].max(half);

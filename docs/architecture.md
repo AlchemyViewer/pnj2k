@@ -158,14 +158,21 @@ Chrysafis and Ortega.
 
 A `Strip` holds one row of code-blocks from a subband. Tier-1 decodes the
 row when synthesis first needs one of its lines, then dequantises the
-coefficients into the strip. See E.1.
+coefficients into the strip, a code-block at a time. See E.1.
 
 A `Level` synthesises one resolution from the level below and three
 subbands. Horizontal lifting operates on separate low-pass and high-pass
 halves. Each step reads the other half at two offsets. Symmetric extension
-fills margins before lifting, then the halves are interleaved. Vertical
-lifting keeps required lines and their stages in a ring buffer, using
-reflected row indices for extension. See F.3.7.
+fills margins before lifting, then the halves are interleaved. Where each
+step runs in the halves, and which samples the margins take, is the same
+for every line of a level and worked out once as the level is laid out; a
+line's steps and its interleaving then run under one dispatch to the
+instruction set's kernels, since a dispatch for each step costs about what
+a step over a short line does. Vertical lifting keeps required lines and
+their stages in a ring buffer, using reflected row indices for extension.
+See F.3.7. Each line of a ring starts on a cache line, so that the vectors
+a row is lifted from, as long as a cache line where the instruction set's
+are widest, do not each lie across two.
 
 The normal ring has eight lines, or fewer for short levels, with capacity
 rounded up to a power of two. Before a line advances a lifting stage, its
@@ -276,9 +283,11 @@ a sample at a time, which rescales with a rounded division.
 
 Where one vector packer takes every channel of the pixels, a line goes
 from the wavelet into them in one pass: the packer reads each component's
-line where its chain holds it, runs the colour transform on sixteen
-pixels in registers and stores each pixel as one word, a channel in each
-byte. Otherwise, as for channels on different paths, for one channel
+line where its chain holds it, runs the colour transform on the pixels
+of a register and stores them from it: sixteen pixels of four channels as
+the words they are, a channel in each byte, and of three channels by a
+shuffle that closes each four pixels up to their twelve bytes. Otherwise,
+as for channels on different paths, for one channel
 decoded without the others its colour transform joins, and for planes,
 the lines are copied out of the chains and the transform runs on the
 copies in place.
@@ -329,6 +338,16 @@ AVX-512 on x86-64, NEON on AArch64 and simd128 on WebAssembly, and
 `Decoder` finds the best level the CPU has when it is made and passes it
 to every kernel; each kernel gives exactly what its scalar form gives, so
 a decode is the same on every machine. The crate forbids `unsafe` code.
+
+The kernels are written over `fearless_simd`'s vectors, as many lanes at a
+time as an AVX-512 register holds, with one exception: the rounding high
+multiply of the 16-bit fixed point, which those vectors have no operation
+for. On x86 it is the instruction `pmulhrsw`, from SSSE3 on, called
+through `fearless_simd::kernel!`: the macro makes an instruction set's
+instructions safe to call for a caller that holds the set's token, and
+the crate's own code stays without `unsafe`. On other targets, and at
+SSE2, it is made of the vectors' operations, and every form of it is
+tested against the scalar multiply on every level the host runs.
 
 ## Memory
 

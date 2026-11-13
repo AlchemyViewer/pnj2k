@@ -418,9 +418,9 @@ proptest! {
         let level = fearless_simd::Level::new();
         let f = factor as f32;
         let mut wide = vec![0f32; mags.len()];
-        (IRR_F32.transfer)(level, &mut wide, &mags, f);
+        (IRR_F32.transfer)(level, &mut wide, mags.len(), &mags, mags.len(), f);
         let mut narrow = vec![0i16; mags.len()];
-        (IRR_I16.transfer)(level, &mut narrow, &mags, f);
+        (IRR_I16.transfer)(level, &mut narrow, mags.len(), &mags, mags.len(), f);
         for (i, &m) in mags.iter().enumerate() {
             let (mag, neg) = (u64::from(m & !NEG), m & NEG != 0);
             prop_assert_eq!((IRR_F32.sample)(mag, neg, f).to_bits(), wide[i].to_bits());

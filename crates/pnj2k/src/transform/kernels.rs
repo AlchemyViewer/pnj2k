@@ -142,6 +142,76 @@ pub(crate) fn scale_f32(x: &mut [f32], f: f32) {
     }
 }
 
+/// Where a level's lines are synthesised horizontally in their two
+/// halves, the same for every line of the level. Places are indices of a
+/// half's buffer.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Across {
+    /// Each lifting step's samples: where they start in the half the step
+    /// updates, where the other half's start, the first of the two each is
+    /// updated from, and how many there are, none where the step has
+    /// nothing to update. The first and third steps update the low-pass
+    /// half and the others the high-pass half.
+    pub(crate) steps: [(usize, usize, usize); 4],
+    /// The low-pass samples of the columns synthesised: where they start
+    /// and how many.
+    pub(crate) lo: (usize, usize),
+    /// Their high-pass samples.
+    pub(crate) hi: (usize, usize),
+    /// Whether the first of the columns is a low-pass sample.
+    pub(crate) lo_first: bool,
+}
+
+/// Synthesises a line horizontally from its halves `lo` and `hi`, extended
+/// already, into `out`: the first `steps` lifting steps of `plan`, each run
+/// by `step` from its number, then the high-pass samples restored and the
+/// halves interleaved.
+///
+/// A line's steps run under one dispatch this way, where the vector forms
+/// take it: a dispatch for each step costs about what a step over a short
+/// line does.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a line's halves and plan, and the three kernels of its sample type"
+)]
+pub(crate) fn across<T>(
+    lo: &mut [T],
+    hi: &mut [T],
+    out: &mut [T],
+    plan: &Across,
+    steps: usize,
+    step: impl Fn(usize, &mut [T], &[T], &[T]),
+    restore: impl Fn(&mut [T]),
+    interleave: impl Fn(&mut [T], &[T], &[T], bool),
+) {
+    for (s, &(xs, os, len)) in plan.steps[..steps].iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        let (x, other) = if s % 2 == 0 {
+            (&mut *lo, &*hi)
+        } else {
+            (&mut *hi, &*lo)
+        };
+        step(
+            s,
+            &mut x[xs..xs + len],
+            &other[os..os + len],
+            &other[os + 1..os + 1 + len],
+        );
+    }
+    let (lo_at, lo_len) = plan.lo;
+    let (hi_at, hi_len) = plan.hi;
+    restore(&mut hi[hi_at..hi_at + hi_len]);
+    interleave(
+        out,
+        &lo[lo_at..lo_at + lo_len],
+        &hi[hi_at..hi_at + hi_len],
+        plan.lo_first,
+    );
+}
+
 /// Interleaves `lo` and `hi` into `out`, `lo`'s first sample first when
 /// `lo_first`, `out.len()` samples in all.
 pub(crate) fn interleave<T: Copy>(out: &mut [T], lo: &[T], hi: &[T], lo_first: bool) {
@@ -158,6 +228,25 @@ pub(crate) fn interleave<T: Copy>(out: &mut [T], lo: &[T], hi: &[T], lo_first: b
 
 // The transfer from Tier-1: magnitudes at twice their value, with the half
 // bit, and the sign in the top bit.
+
+/// A code-block's rows, one after another, each given to `row` with the
+/// samples it becomes: `mags` holds the rows, `width` magnitudes each, and
+/// `out` the block's samples from its first, rows `stride` apart.
+#[inline(always)]
+pub(crate) fn block<T>(
+    out: &mut [T],
+    stride: usize,
+    mags: &[u32],
+    width: usize,
+    row: impl Fn(&mut [T], &[u32]),
+) {
+    if width == 0 || stride == 0 {
+        return;
+    }
+    for (o, m) in out.chunks_mut(stride).zip(mags.chunks_exact(width)) {
+        row(&mut o[..width], m);
+    }
+}
 
 /// 5/3: the half bit dropped, saturated at `i16::MAX`.
 pub(crate) fn transfer_rev_i16(out: &mut [i16], mags: &[u32], _: f32) {

@@ -69,7 +69,7 @@ proptest! {
         kernels::transfer_irr_f32(&mut want, &mags, f);
         for level in levels() {
             let mut got = vec![0.0; mags.len()];
-            transfer_f32(level, &mut got, &mags, f);
+            transfer_f32(level, &mut got, mags.len(), &mags, mags.len(), f);
             prop_assert_eq!(bits(&got), bits(&want), "{:?}", level);
         }
     }
@@ -367,8 +367,10 @@ fn short_packing_keeps_each_channel_in_its_byte() {
     }
 }
 
-/// Both forms of the vectors' rounding high multiply against the scalar
-/// one, every lane of them.
+/// Every form of the vectors' rounding high multiply against the scalar
+/// one, every lane of them: the two made of other operations, and the one
+/// the kernels take at each width, which is an instruction set's own where
+/// it has one.
 fn check_mulhrs<S: Simd>(simd: S, v: &[i16; N], q: i16) -> Result<(), TestCaseError> {
     let want = v.map(|a| kernels::mulhrs(a, q));
     let lanes = i16x16::from_slice(simd, v);
@@ -379,7 +381,54 @@ fn check_mulhrs<S: Simd>(simd: S, v: &[i16; N], q: i16) -> Result<(), TestCaseEr
         mulhrs_pairs(simd, lanes, q).store_slice(&mut got);
         prop_assert_eq!(got, want, "by pairs, by {}", q);
     }
+    lanes.mulhrs(simd, q).store_slice(&mut got);
+    prop_assert_eq!(got, want, "16 lanes, by {}", q);
+    // 32 lanes: the 16 and then the 16 backwards.
+    let mut both = [0i16; W];
+    both[..N].copy_from_slice(v);
+    both[N..].copy_from_slice(v);
+    both[N..].reverse();
+    let mut wide = [0i16; W];
+    i16x32::from_slice(simd, &both)
+        .mulhrs(simd, q)
+        .store_slice(&mut wide);
+    prop_assert_eq!(
+        wide,
+        both.map(|a| kernels::mulhrs(a, q)),
+        "32 lanes, by {}",
+        q
+    );
     Ok(())
+}
+
+/// A plan for a line's horizontal synthesis that keeps within halves of
+/// `HALF` samples: any steps, and the halves of a line of `n` samples.
+const HALF: usize = 96;
+
+fn plans() -> impl Strategy<Value = (Across, usize)> {
+    let step = (0usize..8, 0usize..8, 0usize..80);
+    (
+        proptest::array::uniform4(step),
+        0usize..8,
+        0usize..8,
+        0usize..150,
+        any::<bool>(),
+    )
+        .prop_map(|(steps, lo_at, hi_at, n, lo_first)| {
+            let first = n - n / 2;
+            let (lo_len, hi_len) = if lo_first {
+                (first, n / 2)
+            } else {
+                (n / 2, first)
+            };
+            let plan = Across {
+                steps,
+                lo: (lo_at, lo_len),
+                hi: (hi_at, hi_len),
+                lo_first,
+            };
+            (plan, n)
+        })
 }
 
 proptest! {
@@ -390,6 +439,129 @@ proptest! {
     ) {
         for level in levels() {
             dispatch!(level, simd => check_mulhrs(simd, &v, q))?;
+        }
+    }
+
+    /// A line synthesised under one dispatch is the steps, the restoring
+    /// and the interleaving of the scalar kernels, one after another.
+    #[test]
+    fn fixed_point_lines_match_their_scalar_form(
+        (plan, n) in plans(),
+        lo in shorts(HALF),
+        hi in shorts(HALF),
+    ) {
+        let (mut wl, mut wh, mut want) = (lo.clone(), hi.clone(), vec![0i16; n]);
+        kernels::across(
+            &mut wl,
+            &mut wh,
+            &mut want,
+            &plan,
+            4,
+            |s, x, a, b| match s {
+                0 => kernels::irr_delta_i16(x, a, b),
+                1 => kernels::irr_gamma_i16(x, a, b),
+                2 => kernels::irr_beta_i16(x, a, b),
+                _ => kernels::irr_alpha_i16(x, a, b),
+            },
+            kernels::double_i16,
+            kernels::interleave,
+        );
+        for level in levels() {
+            let (mut gl, mut gh, mut got) = (lo.clone(), hi.clone(), vec![0i16; n]);
+            across_fix(level, &mut gl, &mut gh, &mut got, &plan);
+            prop_assert_eq!((&got, &gl, &gh), (&want, &wl, &wh), "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn reversible_lines_match_their_scalar_form(
+        (plan, n) in plans(),
+        lo in shorts(HALF),
+        hi in shorts(HALF),
+    ) {
+        let (mut wl, mut wh, mut want) = (lo.clone(), hi.clone(), vec![0i16; n]);
+        kernels::across(
+            &mut wl,
+            &mut wh,
+            &mut want,
+            &plan,
+            2,
+            |s, x, a, b| match s {
+                0 => kernels::rev_update_i16(x, a, b),
+                _ => kernels::rev_predict_i16(x, a, b),
+            },
+            |_| {},
+            kernels::interleave,
+        );
+        for level in levels() {
+            let (mut gl, mut gh, mut got) = (lo.clone(), hi.clone(), vec![0i16; n]);
+            across_rev_i16(level, &mut gl, &mut gh, &mut got, &plan);
+            prop_assert_eq!((&got, &gl, &gh), (&want, &wl, &wh), "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn floating_point_lines_match_their_scalar_form(
+        (plan, n) in plans(),
+        lo in floats(HALF),
+        hi in floats(HALF),
+    ) {
+        let (mut wl, mut wh, mut want) = (lo.clone(), hi.clone(), vec![0f32; n]);
+        kernels::across(
+            &mut wl,
+            &mut wh,
+            &mut want,
+            &plan,
+            4,
+            |s, x, a, b| {
+                let c = [kernels::DELTA, kernels::GAMMA, kernels::BETA, kernels::ALPHA][s];
+                kernels::irr_step_f32(x, a, b, c);
+            },
+            |_| {},
+            kernels::interleave,
+        );
+        for level in levels() {
+            let (mut gl, mut gh, mut got) = (lo.clone(), hi.clone(), vec![0f32; n]);
+            across_f32(level, &mut gl, &mut gh, &mut got, &plan);
+            prop_assert_eq!(
+                (bits(&got), bits(&gl), bits(&gh)),
+                (bits(&want), bits(&wl), bits(&wh)),
+                "{:?}",
+                level
+            );
+        }
+    }
+
+    /// A block's rows are transferred each as its own row is, into rows a
+    /// stride apart, and the samples between them are left as they were.
+    #[test]
+    fn a_blocks_transfer_is_its_rows(
+        width in 1usize..40,
+        rows in 1usize..5,
+        gap in 0usize..7,
+        seed in proptest::collection::vec(any::<u32>(), 200),
+        f in 0.0001f32..10.0,
+    ) {
+        let stride = width + gap;
+        let mags: Vec<u32> = (0..width * rows)
+            .map(|i| seed[i % seed.len()])
+            .map(|m| if m & !NEG == 0 { 0 } else { m })
+            .collect();
+        // The last row ends where its samples do.
+        let len = (rows - 1) * stride + width;
+        let mut want = vec![7i16; len];
+        let mut want_f = vec![7f32; len];
+        for (y, m) in mags.chunks_exact(width).enumerate() {
+            kernels::transfer_irr_i16(&mut want[y * stride..y * stride + width], m, f);
+            kernels::transfer_irr_f32(&mut want_f[y * stride..y * stride + width], m, f);
+        }
+        for level in levels() {
+            let mut got = vec![7i16; len];
+            transfer_i16(level, &mut got, stride, &mags, width, f);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+            let mut got = vec![7f32; len];
+            transfer_f32(level, &mut got, stride, &mags, width, f);
+            prop_assert_eq!(bits(&got), bits(&want_f), "{:?}", level);
         }
     }
 
@@ -443,7 +615,7 @@ proptest! {
         kernels::transfer_irr_i16(&mut want, &mags, f);
         for level in levels() {
             let mut got = vec![0i16; mags.len()];
-            transfer_i16(level, &mut got, &mags, f);
+            transfer_i16(level, &mut got, mags.len(), &mags, mags.len(), f);
             prop_assert_eq!(&got, &want, "{:?}", level);
         }
     }

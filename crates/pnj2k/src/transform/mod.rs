@@ -27,7 +27,28 @@ pub(crate) trait Coef: Copy + Default + std::fmt::Debug + Send + 'static {
 const MARGIN: usize = 4;
 
 /// Index `i` reflected into `lo..hi` (PSE_O, F.3.7); `hi - lo` at least 2.
+///
+/// An index inside the range, or one fold away from it, is found with no
+/// division: a line's extension asks for sixteen of these and a row's
+/// lifting for one at every step, nearly all of them such.
+#[inline]
 pub(crate) fn reflect(i: i64, lo: i64, hi: i64) -> i64 {
+    if i >= lo {
+        if i < hi {
+            return i;
+        }
+        // Folded about the last index.
+        let m = 2 * (hi - 1) - i;
+        if m >= lo {
+            return m;
+        }
+    } else {
+        // Folded about the first.
+        let m = 2 * lo - i;
+        if m < hi {
+            return m;
+        }
+    }
     let n = hi - lo;
     let period = 2 * (n - 1);
     let m = (i - lo).rem_euclid(period);

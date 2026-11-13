@@ -7,14 +7,30 @@
 //! 16-bit fixed-point 9/7, 16-bit integer 5/3, colour transforms, Tier-1
 //! transfers and pixel packing. Decoded output is the same on every machine.
 //!
-//! Kernels process 16 samples at a time. An `f32x16` fits one AVX-512
-//! register or two or four registers on other targets. Scalar kernels
-//! handle the remaining samples at the end of a line.
+//! Kernels take as many samples at a time as one AVX-512 register holds,
+//! which is two or four registers of a narrower instruction set: 16 of 32
+//! bits, an `f32x16`, and 32 of 16 bits, an `i16x32`, with a step of 16
+//! for what that leaves of a line. Scalar kernels handle the remaining
+//! samples at the end of a line.
+//!
+//! What costs as much as a kernel's loop over a short line is getting to
+//! it, so the work of one line or one code-block shares a dispatch: a
+//! line's horizontal synthesis is its lifting steps, the doubling of its
+//! odd samples and the interleaving of its halves under one
+//! ([`kernels::across`]), and a code-block's transfer is every row of it
+//! ([`kernels::block`]).
+//!
+//! The 16-bit fixed point multiplies with a rounding high multiply, which
+//! `fearless_simd` has no operation for. On x86 from SSSE3 on it is one
+//! instruction, `pmulhrsw`, taken through `fearless_simd::kernel!`, which
+//! makes the instruction safe to call for whoever holds the token of an
+//! instruction set that has it; elsewhere it is made of the operations
+//! there are ([`Lanes::mulhrs`]).
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, dispatch, f32x16, i16x16, i32x8, i32x16, u32x16};
+use fearless_simd::{Level, dispatch, f32x16, i16x16, i16x32, i32x8, i32x16, u8x16, u8x64, u32x16};
 
-use super::kernels::{self, ALPHA, BETA, DELTA, GAMMA};
+use super::kernels::{self, ALPHA, Across, BETA, DELTA, GAMMA};
 use crate::tier1::fast::NEG;
 
 const N: usize = 16;
@@ -86,8 +102,26 @@ fn transfer<S: Simd>(simd: S, out: &mut [f32], mags: &[u32], f: f32) {
     kernels::transfer_irr_f32(or, mr, f);
 }
 
-pub(crate) fn transfer_f32(level: Level, out: &mut [f32], mags: &[u32], f: f32) {
-    dispatch!(level, simd => transfer(simd, out, mags, f));
+/// A code-block's rows from Tier-1 ([`kernels::block`]), each as
+/// [`kernels::transfer_irr_f32`] takes it, under one dispatch for them all:
+/// a block has 64 rows of 64 samples at most, and a dispatch for each row
+/// would cost more than the row.
+pub(crate) fn transfer_f32(
+    level: Level,
+    out: &mut [f32],
+    stride: usize,
+    mags: &[u32],
+    width: usize,
+    f: f32,
+) {
+    dispatch!(level, simd => kernels::block(
+        out,
+        stride,
+        mags,
+        width,
+        #[inline(always)]
+        |o, m| transfer(simd, o, m, f),
+    ));
 }
 
 /// `out` from `lo` and `hi` alternately, `lo` first when `lo_first`.
@@ -109,6 +143,7 @@ fn interleave<S: Simd>(simd: S, out: &mut [f32], lo: &[f32], hi: &[f32], lo_firs
     kernels::interleave(&mut out[2 * whole..], lo, hi, lo_first);
 }
 
+#[cfg(test)]
 pub(crate) fn interleave_f32(
     level: Level,
     out: &mut [f32],
@@ -117,6 +152,35 @@ pub(crate) fn interleave_f32(
     lo_first: bool,
 ) {
     dispatch!(level, simd => interleave(simd, out, lo, hi, lo_first));
+}
+
+/// A line of the 9/7 in floating point synthesised horizontally
+/// ([`kernels::across`]): its four steps and the interleaving of its
+/// halves.
+pub(crate) fn across_f32(
+    level: Level,
+    lo: &mut [f32],
+    hi: &mut [f32],
+    out: &mut [f32],
+    plan: &Across,
+) {
+    dispatch!(level, simd => kernels::across(
+        lo,
+        hi,
+        out,
+        plan,
+        4,
+        #[inline(always)]
+        |s, x, a, b| match s {
+            0 => step(simd, DELTA, x, a, b),
+            1 => step(simd, GAMMA, x, a, b),
+            2 => step(simd, BETA, x, a, b),
+            _ => step(simd, ALPHA, x, a, b),
+        },
+        |_| {},
+        #[inline(always)]
+        |out, lo, hi, lo_first| interleave(simd, out, lo, hi, lo_first),
+    ));
 }
 
 /// Sixteen pixels through the irreversible colour transform, as
@@ -162,37 +226,34 @@ pub(crate) fn ict_f32(level: Level, y: &mut [f32], cb: &mut [f32], cr: &mut [f32
 /// word and low byte first: sixteen pixels of `n` channels, 1 to 4, each
 /// pixel a word with a channel in each byte from the lowest.
 ///
-/// A pixel's bytes are stored together, which costs a store for each pixel
-/// rather than one for each of its channels.
+/// Pixels of three and four channels, which most are, go from the register
+/// to `out` where a word's bytes lie low byte first: of four channels as
+/// the words stand, in one store, and of three by a shuffle that closes
+/// each four pixels up to their twelve bytes, in four.
 #[inline(always)]
-fn spread(out: &mut [u8], words: &[i32; N], n: usize) {
-    match n {
-        4 => {
-            let (pixels, _) = out.as_chunks_mut::<4>();
-            for (p, w) in pixels.iter_mut().zip(words) {
-                *p = w.to_le_bytes();
-            }
-        }
-        3 => {
-            // A word is stored whole. Its fourth byte falls on the next
-            // pixel's first, which that pixel's word then writes; the last
-            // pixel has none after it, and stores its three bytes alone.
-            let out = &mut out[..3 * N];
-            for (x, w) in words[..N - 1].iter().enumerate() {
-                out[3 * x..3 * x + 4].copy_from_slice(&w.to_le_bytes());
-            }
-            out[3 * (N - 1)..].copy_from_slice(&words[N - 1].to_le_bytes()[..3]);
-        }
-        2 => {
-            let (pixels, _) = out.as_chunks_mut::<2>();
-            for (p, w) in pixels.iter_mut().zip(words) {
-                *p = (*w as u16).to_le_bytes();
-            }
-        }
-        _ => {
-            for (p, w) in out.iter_mut().zip(words) {
-                *p = *w as u8;
-            }
+fn spread<S: Simd>(simd: S, out: &mut [u8], words: i32x16<S>, n: usize) {
+    /// Where each byte of four pixels of three channels comes from among
+    /// the sixteen of their words; the last four are not kept.
+    const CLOSE: [u8; N] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 15, 15, 15];
+    if cfg!(target_endian = "little") && n == 4 {
+        words.to_bytes().store_slice(&mut out[..4 * N]);
+    } else if cfg!(target_endian = "little") && n == 3 {
+        let close = u8x64::block_splat(u8x16::simd_from(simd, CLOSE));
+        let closed = simd.swizzle_dyn_within_blocks_u8x64(words.to_bytes(), close);
+        let (low, high) = closed.split();
+        let (a, b) = low.split();
+        let (c, d) = high.split();
+        // Each store but the last runs four bytes into the pixels after
+        // its own, which the next then writes.
+        let out = &mut out[..3 * N];
+        a.store_slice(&mut out[..16]);
+        b.store_slice(&mut out[12..28]);
+        c.store_slice(&mut out[24..40]);
+        out[36..].copy_from_slice(&d.as_slice()[..12]);
+    } else {
+        let words: [i32; N] = words.into();
+        for (p, w) in out.chunks_exact_mut(n).zip(words) {
+            p.copy_from_slice(&w.to_le_bytes()[..n]);
         }
     }
 }
@@ -216,7 +277,6 @@ fn pack<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[f32]], width: usi
     // instruction set's conversion makes of a NaN the clamp let through
     // stays out of the pixel's other channels.
     let byte = i32x16::splat(simd, 0xFF);
-    let mut words = [0i32; N];
     for x0 in (0..whole).step_by(N) {
         let mut channels = [low; 4];
         for (v, row) in channels.iter_mut().zip(rows) {
@@ -232,8 +292,7 @@ fn pack<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[f32]], width: usi
             let v = (v.round_ties_even() + level).max(low).min(high);
             pixels |= (i32x16::truncate_from(v) & byte) << (8 * c as u32);
         }
-        pixels.store_slice(&mut words);
-        spread(&mut out[x0 * n..(x0 + N) * n], &words, n);
+        spread(simd, &mut out[x0 * n..(x0 + N) * n], pixels, n);
     }
     let tail: [&[f32]; 4] = std::array::from_fn(|c| rows.get(c).map_or(&[][..], |r| &r[whole..]));
     let (out, tail) = (&mut out[whole * n..], &tail[..n]);
@@ -254,30 +313,206 @@ pub(crate) fn ict_pack_f32(level: Level, out: &mut [u8], rows: &[&[f32]], width:
     dispatch!(level, simd => pack(simd, true, out, rows, width));
 }
 
+// The kernels in 16 bits.
+
+/// The 16-bit lanes a kernel takes at a time where a line has as many: one
+/// AVX-512 register, and two or four of a narrower instruction set's.
+const W: usize = 32;
+
+/// A vector of 16-bit lanes the kernels run on: [`W`] lanes, and [`N`] for
+/// what that leaves of a line, so that a line's scalar tail stays under 16
+/// samples.
+trait Lanes<S: Simd>: SimdInt<S, Element = i16> {
+    /// A rounding high multiply of each lane by `q`, as [`kernels::mulhrs`].
+    fn mulhrs(self, simd: S, q: i16) -> Self;
+
+    /// Stores pixels of `n` channels, 1 to 4, to `out`: a lane of `self`
+    /// has a pixel's first channel in its low byte and its second in its
+    /// high byte, and a lane of `last` its third and fourth.
+    fn spread(self, simd: S, last: Self, out: &mut [u8], n: usize);
+}
+
+impl<S: Simd> Lanes<S> for i16x16<S> {
+    /// One instruction where the instruction set has it, x86's `pmulhrsw`
+    /// from SSSE3 on, whose arithmetic [`kernels::mulhrs`] is. Elsewhere,
+    /// where a 32-bit lane's low half is the first of the two 16-bit lanes
+    /// it lies over, the products are taken a pair of lanes at a time
+    /// ([`mulhrs_pairs`]), which is the shorter way, and otherwise widened
+    /// and narrowed back ([`mulhrs_wide`]).
+    #[inline(always)]
+    fn mulhrs(self, simd: S, q: i16) -> Self {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            let level = simd.level();
+            if let Some(avx2) = level.as_avx2() {
+                return native::mulhrs_256(avx2, self.into(), q).simd_into(simd);
+            }
+            if let Some(sse) = level.as_sse4_2() {
+                let (a, b) = self.split();
+                let a: fearless_simd::i16x8<S> =
+                    native::mulhrs_128(sse, a.into(), q).simd_into(simd);
+                let b: fearless_simd::i16x8<S> =
+                    native::mulhrs_128(sse, b.into(), q).simd_into(simd);
+                return a.combine(b);
+            }
+        }
+        if cfg!(target_endian = "little") {
+            mulhrs_pairs(simd, self, q)
+        } else {
+            mulhrs_wide(simd, self, q)
+        }
+    }
+
+    #[inline(always)]
+    fn spread(self, simd: S, last: Self, out: &mut [u8], n: usize) {
+        spread(simd, out, join(simd, self, last), n);
+    }
+}
+
+impl<S: Simd> Lanes<S> for i16x32<S> {
+    #[inline(always)]
+    fn mulhrs(self, simd: S, q: i16) -> Self {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(avx512) = simd.level().as_avx512() {
+            return native::mulhrs_512(avx512, self.into(), q).simd_into(simd);
+        }
+        let (a, b) = self.split();
+        a.mulhrs(simd, q).combine(b.mulhrs(simd, q))
+    }
+
+    #[inline(always)]
+    fn spread(self, simd: S, last: Self, out: &mut [u8], n: usize) {
+        let (a, b) = self.split();
+        let (c, d) = last.split();
+        let (low, high) = out.split_at_mut(N * n);
+        a.spread(simd, c, low, n);
+        b.spread(simd, d, high, n);
+    }
+}
+
+/// The rounding high multiply as x86 has it in one instruction, called
+/// through `fearless_simd`'s kernels, which take an instruction set's token
+/// as the proof that the instruction is there.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod native {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{
+        __m128i, __m256i, __m512i, _mm_mulhrs_epi16, _mm_set1_epi16, _mm256_mulhrs_epi16,
+        _mm256_set1_epi16, _mm512_mulhrs_epi16, _mm512_set1_epi16,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{
+        __m128i, __m256i, __m512i, _mm_mulhrs_epi16, _mm_set1_epi16, _mm256_mulhrs_epi16,
+        _mm256_set1_epi16, _mm512_mulhrs_epi16, _mm512_set1_epi16,
+    };
+
+    fearless_simd::kernel!(
+        #[inline(always)]
+        pub(super) fn mulhrs_128(_sse: Sse4_2, v: __m128i, q: i16) -> __m128i {
+            _mm_mulhrs_epi16(v, _mm_set1_epi16(q))
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline(always)]
+        pub(super) fn mulhrs_256(_avx2: Avx2, v: __m256i, q: i16) -> __m256i {
+            _mm256_mulhrs_epi16(v, _mm256_set1_epi16(q))
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline(always)]
+        pub(super) fn mulhrs_512(_avx512: Avx512, v: __m512i, q: i16) -> __m512i {
+            _mm512_mulhrs_epi16(v, _mm512_set1_epi16(q))
+        }
+    );
+}
+
+/// A lifting step: `x` updated from the sum of `a` and `b`, [`W`] samples
+/// at a time by `wide`, then [`N`] by `half` where as many are left, and
+/// the rest by `tail`. `wide` and `half` take a vector of `x` and the sum
+/// of the vectors of `a` and `b` over it.
+#[inline(always)]
+fn lift_lines<S: Simd>(
+    simd: S,
+    x: &mut [i16],
+    a: &[i16],
+    b: &[i16],
+    wide: impl Fn(i16x32<S>, i16x32<S>) -> i16x32<S>,
+    half: impl Fn(i16x16<S>, i16x16<S>) -> i16x16<S>,
+    tail: impl Fn(&mut [i16], &[i16], &[i16]),
+) {
+    let len = x.len().min(a.len()).min(b.len());
+    let (x, a, b) = (&mut x[..len], &a[..len], &b[..len]);
+    let (xs, x) = x.as_chunks_mut::<W>();
+    let (av, a) = a.as_chunks::<W>();
+    let (bv, b) = b.as_chunks::<W>();
+    for ((x, a), b) in xs.iter_mut().zip(av).zip(bv) {
+        let s = i16x32::from_slice(simd, a) + i16x32::from_slice(simd, b);
+        wide(i16x32::from_slice(simd, x), s).store_slice(x);
+    }
+    let (xs, x) = x.as_chunks_mut::<N>();
+    let (av, a) = a.as_chunks::<N>();
+    let (bv, b) = b.as_chunks::<N>();
+    for ((x, a), b) in xs.iter_mut().zip(av).zip(bv) {
+        let s = i16x16::from_slice(simd, a) + i16x16::from_slice(simd, b);
+        half(i16x16::from_slice(simd, x), s).store_slice(x);
+    }
+    tail(x, a, b);
+}
+
+/// A line changed in place: [`W`] samples at a time by `wide`, then [`N`]
+/// by `half` where as many are left, giving the rest.
+#[inline(always)]
+fn each<S: Simd>(
+    simd: S,
+    x: &mut [i16],
+    wide: impl Fn(i16x32<S>) -> i16x32<S>,
+    half: impl Fn(i16x16<S>) -> i16x16<S>,
+) -> &mut [i16] {
+    let (xs, x) = x.as_chunks_mut::<W>();
+    for x in xs {
+        wide(i16x32::from_slice(simd, x)).store_slice(x);
+    }
+    let (xs, x) = x.as_chunks_mut::<N>();
+    for x in xs {
+        half(i16x16::from_slice(simd, x)).store_slice(x);
+    }
+    x
+}
+
 /// The 5/3's steps in 16 bits: the update `x -= (a + b + 2) >> 2` of even
 /// samples, or the prediction `x += (a + b) >> 1` of odd ones, wrapping.
 #[inline(always)]
 fn rev_step<S: Simd>(simd: S, update: bool, x: &mut [i16], a: &[i16], b: &[i16]) {
-    let len = x.len().min(a.len()).min(b.len());
-    let (x, a, b) = (&mut x[..len], &a[..len], &b[..len]);
-    let two = i16x16::splat(simd, 2);
-    let (xs, xr) = x.as_chunks_mut::<N>();
-    let (av, ar) = a.as_chunks::<N>();
-    let (bv, br) = b.as_chunks::<N>();
-    for ((x, a), b) in xs.iter_mut().zip(av).zip(bv) {
-        let s = i16x16::from_slice(simd, a) + i16x16::from_slice(simd, b);
-        let v = i16x16::from_slice(simd, x);
-        let v = if update {
-            v - ((s + two) >> 2)
+    let step = |x: &mut [i16], a: &[i16], b: &[i16]| {
+        if update {
+            kernels::rev_update_i16(x, a, b);
         } else {
-            v + (s >> 1)
-        };
-        v.store_slice(x);
-    }
+            kernels::rev_predict_i16(x, a, b);
+        }
+    };
+    lift_lines(
+        simd,
+        x,
+        a,
+        b,
+        #[inline(always)]
+        |v: i16x32<S>, s| rev_lanes(update, v, s),
+        #[inline(always)]
+        |v: i16x16<S>, s| rev_lanes(update, v, s),
+        step,
+    );
+}
+
+/// A step of the 5/3 on the lanes `v`, `s` being the sum of the two lines
+/// it is updated from.
+#[inline(always)]
+fn rev_lanes<S: Simd, V: Lanes<S>>(update: bool, v: V, s: V) -> V {
     if update {
-        kernels::rev_update_i16(xr, ar, br);
+        v - ((s + 2) >> 2)
     } else {
-        kernels::rev_predict_i16(xr, ar, br);
+        v + (s >> 1)
     }
 }
 
@@ -293,10 +528,20 @@ pub(crate) fn rev_predict_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16])
 fn interleave16<S: Simd>(simd: S, out: &mut [i16], lo: &[i16], hi: &[i16], lo_first: bool) {
     let (first, second) = if lo_first { (lo, hi) } else { (hi, lo) };
     let pairs = (out.len() / 2).min(first.len()).min(second.len());
+    // The pairs taken 32 at a time, and with them those taken 16 at a time.
+    let wide = pairs / W * W;
     let whole = pairs / N * N;
-    let (os, _) = out[..2 * whole].as_chunks_mut::<{ 2 * N }>();
-    let (fs, _) = first[..whole].as_chunks::<N>();
-    let (ss, _) = second[..whole].as_chunks::<N>();
+    let (os, _) = out[..2 * wide].as_chunks_mut::<{ 2 * W }>();
+    let (fs, _) = first[..wide].as_chunks::<W>();
+    let (ss, _) = second[..wide].as_chunks::<W>();
+    for ((o, f), s) in os.iter_mut().zip(fs).zip(ss) {
+        let (low, high) = i16x32::from_slice(simd, f).interleave(i16x32::from_slice(simd, s));
+        low.store_slice(&mut o[..W]);
+        high.store_slice(&mut o[W..]);
+    }
+    let (os, _) = out[2 * wide..2 * whole].as_chunks_mut::<{ 2 * N }>();
+    let (fs, _) = first[wide..whole].as_chunks::<N>();
+    let (ss, _) = second[wide..whole].as_chunks::<N>();
     for ((o, f), s) in os.iter_mut().zip(fs).zip(ss) {
         let (low, high) = i16x16::from_slice(simd, f).interleave(i16x16::from_slice(simd, s));
         low.store_slice(&mut o[..N]);
@@ -306,6 +551,7 @@ fn interleave16<S: Simd>(simd: S, out: &mut [i16], lo: &[i16], hi: &[i16], lo_fi
     kernels::interleave(&mut out[2 * whole..], lo, hi, lo_first);
 }
 
+#[cfg(test)]
 pub(crate) fn interleave_i16(
     level: Level,
     out: &mut [i16],
@@ -316,11 +562,67 @@ pub(crate) fn interleave_i16(
     dispatch!(level, simd => interleave16(simd, out, lo, hi, lo_first));
 }
 
+/// A line of the 5/3 in 16 bits synthesised horizontally
+/// ([`kernels::across`]): its two steps and the interleaving of its halves.
+pub(crate) fn across_rev_i16(
+    level: Level,
+    lo: &mut [i16],
+    hi: &mut [i16],
+    out: &mut [i16],
+    plan: &Across,
+) {
+    dispatch!(level, simd => kernels::across(
+        lo,
+        hi,
+        out,
+        plan,
+        2,
+        #[inline(always)]
+        |s, x, a, b| match s {
+            0 => rev_step(simd, true, x, a, b),
+            _ => rev_step(simd, false, x, a, b),
+        },
+        |_| {},
+        #[inline(always)]
+        |out, lo, hi, lo_first| interleave16(simd, out, lo, hi, lo_first),
+    ));
+}
+
+/// A line of the 9/7 in 16-bit fixed point synthesised horizontally
+/// ([`kernels::across`]): its four steps, the odd samples doubled back, and
+/// the interleaving of its halves.
+pub(crate) fn across_fix(
+    level: Level,
+    lo: &mut [i16],
+    hi: &mut [i16],
+    out: &mut [i16],
+    plan: &Across,
+) {
+    dispatch!(level, simd => kernels::across(
+        lo,
+        hi,
+        out,
+        plan,
+        4,
+        #[inline(always)]
+        |s, x, a, b| match s {
+            0 => fix_step(simd, Lift::Delta, x, a, b),
+            1 => fix_step(simd, Lift::Gamma, x, a, b),
+            2 => fix_step(simd, Lift::Beta, x, a, b),
+            _ => fix_step(simd, Lift::Alpha, x, a, b),
+        },
+        #[inline(always)]
+        |x| double16(simd, x),
+        #[inline(always)]
+        |out, lo, hi, lo_first| interleave16(simd, out, lo, hi, lo_first),
+    ));
+}
+
 /// Sixteen pixels through the reversible colour transform, as
 /// [`kernels::rct_pixel_i16`] takes one: red, green and blue of luma `l`
 /// and chroma `cu` and `cv`.
 #[inline(always)]
-fn rct_lanes<S: Simd>(l: i16x16<S>, cu: i16x16<S>, cv: i16x16<S>) -> [i16x16<S>; 3] {
+fn rct_lanes<S: Simd, V: Lanes<S>>(l: V, cu: V, cv: V) -> [V; 3] {
     let g = l - ((cu + cv) >> 2);
     [cv + g, g, cu + g]
 }
@@ -328,13 +630,52 @@ fn rct_lanes<S: Simd>(l: i16x16<S>, cu: i16x16<S>, cv: i16x16<S>) -> [i16x16<S>;
 /// The reversible colour transform in place.
 #[inline(always)]
 fn rct<S: Simd>(simd: S, y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
+    let (y, cb, cr) = colour(
+        simd,
+        y,
+        cb,
+        cr,
+        #[inline(always)]
+        |l: i16x32<S>, cu, cv| rct_lanes(l, cu, cv),
+        #[inline(always)]
+        |l: i16x16<S>, cu, cv| rct_lanes(l, cu, cv),
+    );
+    kernels::rct_i16(y, cb, cr);
+}
+
+/// A colour transform of three lines in place: [`W`] pixels at a time by
+/// `wide`, then [`N`] by `half` where as many are left, giving the rest of
+/// each line. `wide` and `half` take luma and the two chroma and give red,
+/// green and blue.
+#[inline(always)]
+fn colour<'t, S: Simd>(
+    simd: S,
+    y: &'t mut [i16],
+    cb: &'t mut [i16],
+    cr: &'t mut [i16],
+    wide: impl Fn(i16x32<S>, i16x32<S>, i16x32<S>) -> [i16x32<S>; 3],
+    half: impl Fn(i16x16<S>, i16x16<S>, i16x16<S>) -> [i16x16<S>; 3],
+) -> (&'t mut [i16], &'t mut [i16], &'t mut [i16]) {
     let len = y.len().min(cb.len()).min(cr.len());
     let (y, cb, cr) = (&mut y[..len], &mut cb[..len], &mut cr[..len]);
-    let (ys, yr) = y.as_chunks_mut::<N>();
-    let (us, ur) = cb.as_chunks_mut::<N>();
-    let (vs, vr) = cr.as_chunks_mut::<N>();
+    let (ys, y) = y.as_chunks_mut::<W>();
+    let (us, cb) = cb.as_chunks_mut::<W>();
+    let (vs, cr) = cr.as_chunks_mut::<W>();
     for ((y, u), v) in ys.iter_mut().zip(us.iter_mut()).zip(vs.iter_mut()) {
-        let [r, g, b] = rct_lanes(
+        let [r, g, b] = wide(
+            i16x32::from_slice(simd, y),
+            i16x32::from_slice(simd, u),
+            i16x32::from_slice(simd, v),
+        );
+        r.store_slice(y);
+        g.store_slice(u);
+        b.store_slice(v);
+    }
+    let (ys, y) = y.as_chunks_mut::<N>();
+    let (us, cb) = cb.as_chunks_mut::<N>();
+    let (vs, cr) = cr.as_chunks_mut::<N>();
+    for ((y, u), v) in ys.iter_mut().zip(us.iter_mut()).zip(vs.iter_mut()) {
+        let [r, g, b] = half(
             i16x16::from_slice(simd, y),
             i16x16::from_slice(simd, u),
             i16x16::from_slice(simd, v),
@@ -343,7 +684,7 @@ fn rct<S: Simd>(simd: S, y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
         g.store_slice(u);
         b.store_slice(v);
     }
-    kernels::rct_i16(yr, ur, vr);
+    (y, cb, cr)
 }
 
 pub(crate) fn rct_i16(level: Level, y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
@@ -363,13 +704,13 @@ fn join<S: Simd>(simd: S, first: i16x16<S>, last: i16x16<S>) -> i32x16<S> {
     (a.combine(b) & i32x16::splat(simd, 0xFFFF)) | (c.combine(d) << 16)
 }
 
-/// Sixteen samples of each of up to four rows from `x0` on, and zeros for
-/// the rows there are not.
+/// A vector's samples of each of up to four rows from `x0` on, and zeros
+/// for the rows there are not.
 #[inline(always)]
-fn load16<S: Simd>(simd: S, rows: &[&[i16]], x0: usize) -> [i16x16<S>; 4] {
-    let mut channels = [i16x16::splat(simd, 0); 4];
+fn load16<S: Simd, V: Lanes<S>>(simd: S, rows: &[&[i16]], x0: usize) -> [V; 4] {
+    let mut channels = [V::splat(simd, 0); 4];
     for (v, row) in channels.iter_mut().zip(rows) {
-        *v = i16x16::from_slice(simd, &row[x0..x0 + N]);
+        *v = V::from_slice(simd, &row[x0..x0 + V::LEN]);
     }
     channels
 }
@@ -383,28 +724,13 @@ fn pack16<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[i16]], width: u
     let n = rows.len();
     assert!(n <= 4, "{n} channels packed into pixels of at most 4");
     assert!(!mct || n >= 3, "{n} rows for a colour transform of three");
+    let wide = width / W * W;
     let whole = width / N * N;
-    let (low, high, level) = (
-        i16x16::splat(simd, 0),
-        i16x16::splat(simd, 255),
-        i16x16::splat(simd, 128),
-    );
-    let mut words = [0i32; N];
-    for x0 in (0..whole).step_by(N) {
-        let mut channels = load16(simd, rows, x0);
-        if mct {
-            let [l, cu, cv, _] = channels;
-            let [r, g, b] = rct_lanes(l, cu, cv);
-            (channels[0], channels[1], channels[2]) = (r, g, b);
-        }
-        // Channels 0 and 1 of each pixel, then channels 2 and 3.
-        let mut pairs = [low; 2];
-        for (c, v) in channels[..n].iter().enumerate() {
-            let v = v.saturating_add(level).max(low).min(high);
-            pairs[c / 2] |= v << (8 * (c % 2) as u32);
-        }
-        join(simd, pairs[0], pairs[1]).store_slice(&mut words);
-        spread(&mut out[x0 * n..(x0 + N) * n], &words, n);
+    for x0 in (0..wide).step_by(W) {
+        pack16_lanes::<S, i16x32<S>>(simd, mct, out, rows, x0);
+    }
+    for x0 in (wide..whole).step_by(N) {
+        pack16_lanes::<S, i16x16<S>>(simd, mct, out, rows, x0);
     }
     let tail: [&[i16]; 4] = std::array::from_fn(|c| rows.get(c).map_or(&[][..], |r| &r[whole..]));
     let (out, tail) = (&mut out[whole * n..], &tail[..n]);
@@ -413,6 +739,32 @@ fn pack16<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[i16]], width: u
     } else {
         kernels::pack_int(out, tail, width - whole);
     }
+}
+
+/// A vector's pixels from `x0` on, as [`pack16`] packs them.
+#[inline(always)]
+fn pack16_lanes<S: Simd, V: Lanes<S>>(
+    simd: S,
+    mct: bool,
+    out: &mut [u8],
+    rows: &[&[i16]],
+    x0: usize,
+) {
+    let n = rows.len();
+    let (low, high, level) = (V::splat(simd, 0), V::splat(simd, 255), V::splat(simd, 128));
+    let mut channels = load16::<S, V>(simd, rows, x0);
+    if mct {
+        let [l, cu, cv, _] = channels;
+        let [r, g, b] = rct_lanes(l, cu, cv);
+        (channels[0], channels[1], channels[2]) = (r, g, b);
+    }
+    // Channels 0 and 1 of each pixel, then channels 2 and 3.
+    let mut pairs = [low; 2];
+    for (c, v) in channels[..n].iter().enumerate() {
+        let v = v.saturating_add(level).max(low).min(high);
+        pairs[c / 2] |= v << (8 * (c % 2) as u32);
+    }
+    pairs[0].spread(simd, pairs[1], &mut out[x0 * n..(x0 + V::LEN) * n], n);
 }
 
 pub(crate) fn pack_i16(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {
@@ -427,23 +779,9 @@ pub(crate) fn rct_pack_i16(level: Level, out: &mut [u8], rows: &[&[i16]], width:
 
 // The irreversible wavelet and colour transform in 16-bit fixed point.
 
-/// A rounding high multiply of each lane by `q`, as [`kernels::mulhrs`].
-///
-/// Where a 32-bit lane's low half is the first of the two 16-bit lanes it
-/// lies over, the products are taken a pair of lanes at a time
-/// ([`mulhrs_pairs`]), which is the shorter way; elsewhere they are widened
-/// and narrowed back ([`mulhrs_wide`]).
-#[inline(always)]
-fn mulhrs<S: Simd>(simd: S, v: i16x16<S>, q: i16) -> i16x16<S> {
-    if cfg!(target_endian = "little") {
-        mulhrs_pairs(simd, v, q)
-    } else {
-        mulhrs_wide(simd, v, q)
-    }
-}
-
-/// [`mulhrs`] with the products widened to 32 bits, rounded, shifted and
-/// narrowed back.
+/// A rounding high multiply of each lane by `q`, as [`kernels::mulhrs`],
+/// with the products widened to 32 bits, rounded, shifted and narrowed
+/// back.
 #[inline(always)]
 fn mulhrs_wide<S: Simd>(simd: S, v: i16x16<S>, q: i16) -> i16x16<S> {
     let (low, high) = v.widening_mul(i16x16::splat(simd, q));
@@ -451,7 +789,8 @@ fn mulhrs_wide<S: Simd>(simd: S, v: i16x16<S>, q: i16) -> i16x16<S> {
     ((low + round) >> 15).narrow((high + round) >> 15)
 }
 
-/// [`mulhrs`] on a little-endian target.
+/// A rounding high multiply of each lane by `q`, as [`kernels::mulhrs`],
+/// on a little-endian target.
 ///
 /// The products of the even lanes, and then those of the odd lanes, are
 /// each taken whole in 32 bits as sums of adjacent products with every
@@ -483,30 +822,36 @@ enum Lift {
 
 #[inline(always)]
 fn fix_step<S: Simd>(simd: S, lift: Lift, x: &mut [i16], a: &[i16], b: &[i16]) {
-    let len = x.len().min(a.len()).min(b.len());
-    let (x, a, b) = (&mut x[..len], &a[..len], &b[..len]);
-    let four = i16x16::splat(simd, 4);
-    let (xs, xr) = x.as_chunks_mut::<N>();
-    let (av, ar) = a.as_chunks::<N>();
-    let (bv, br) = b.as_chunks::<N>();
-    for ((x, a), b) in xs.iter_mut().zip(av).zip(bv) {
-        let s = i16x16::from_slice(simd, a) + i16x16::from_slice(simd, b);
-        let v = i16x16::from_slice(simd, x);
-        let v = match lift {
-            Lift::Delta => v - mulhrs(simd, s, kernels::Q_DELTA),
-            Lift::Gamma => v - mulhrs(simd, s, kernels::Q_GAMMA),
-            // Q_BETA stores eight times the factor. Undo that scale with the
-            // same rounding as the scalar kernel.
-            Lift::Beta => v + ((mulhrs(simd, s, kernels::Q_BETA) + four) >> 3),
-            Lift::Alpha => v + mulhrs(simd, s, kernels::Q_ALPHA),
-        };
-        v.store_slice(x);
-    }
+    let tail = |x: &mut [i16], a: &[i16], b: &[i16]| match lift {
+        Lift::Delta => kernels::irr_delta_i16(x, a, b),
+        Lift::Gamma => kernels::irr_gamma_i16(x, a, b),
+        Lift::Beta => kernels::irr_beta_i16(x, a, b),
+        Lift::Alpha => kernels::irr_alpha_i16(x, a, b),
+    };
+    lift_lines(
+        simd,
+        x,
+        a,
+        b,
+        #[inline(always)]
+        |v: i16x32<S>, s| fix_lanes(simd, lift, v, s),
+        #[inline(always)]
+        |v: i16x16<S>, s| fix_lanes(simd, lift, v, s),
+        tail,
+    );
+}
+
+/// A step of the 9/7 in 16 bits on the lanes `v`, `s` being the sum of the
+/// two lines it is updated from.
+#[inline(always)]
+fn fix_lanes<S: Simd, V: Lanes<S>>(simd: S, lift: Lift, v: V, s: V) -> V {
     match lift {
-        Lift::Delta => kernels::irr_delta_i16(xr, ar, br),
-        Lift::Gamma => kernels::irr_gamma_i16(xr, ar, br),
-        Lift::Beta => kernels::irr_beta_i16(xr, ar, br),
-        Lift::Alpha => kernels::irr_alpha_i16(xr, ar, br),
+        Lift::Delta => v - s.mulhrs(simd, kernels::Q_DELTA),
+        Lift::Gamma => v - s.mulhrs(simd, kernels::Q_GAMMA),
+        // Q_BETA stores eight times the factor. Undo that scale with the
+        // same rounding as the scalar kernel.
+        Lift::Beta => v + ((s.mulhrs(simd, kernels::Q_BETA) + 4) >> 3),
+        Lift::Alpha => v + s.mulhrs(simd, kernels::Q_ALPHA),
     }
 }
 
@@ -530,12 +875,15 @@ pub(crate) fn alpha_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
 #[inline(always)]
 fn scale16<S: Simd>(simd: S, x: &mut [i16], f: f32) {
     let q = kernels::q15(f64::from(f) - 1.0);
-    let (xs, xr) = x.as_chunks_mut::<N>();
-    for x in xs {
-        let v = i16x16::from_slice(simd, x);
-        (v + mulhrs(simd, v, q)).store_slice(x);
-    }
-    kernels::scale_i16(xr, f);
+    let rest = each(
+        simd,
+        x,
+        #[inline(always)]
+        |v| v + v.mulhrs(simd, q),
+        #[inline(always)]
+        |v| v + v.mulhrs(simd, q),
+    );
+    kernels::scale_i16(rest, f);
 }
 
 pub(crate) fn scale_i16(level: Level, x: &mut [i16], f: f32) {
@@ -546,12 +894,15 @@ pub(crate) fn scale_i16(level: Level, x: &mut [i16], f: f32) {
 /// [`kernels::double_i16`].
 #[inline(always)]
 fn double16<S: Simd>(simd: S, x: &mut [i16]) {
-    let (xs, xr) = x.as_chunks_mut::<N>();
-    for x in xs {
-        let v = i16x16::from_slice(simd, x);
-        (v + v).store_slice(x);
-    }
-    kernels::double_i16(xr);
+    let rest = each(
+        simd,
+        x,
+        #[inline(always)]
+        |v| v + v,
+        #[inline(always)]
+        |v| v + v,
+    );
+    kernels::double_i16(rest);
 }
 
 pub(crate) fn double_i16(level: Level, x: &mut [i16]) {
@@ -584,18 +935,34 @@ fn transfer16<S: Simd>(simd: S, out: &mut [i16], mags: &[u32], f: f32) {
     kernels::transfer_irr_i16(or, mr, f);
 }
 
-pub(crate) fn transfer_i16(level: Level, out: &mut [i16], mags: &[u32], f: f32) {
-    dispatch!(level, simd => transfer16(simd, out, mags, f));
+/// A code-block's rows from Tier-1 ([`kernels::block`]), each as
+/// [`kernels::transfer_irr_i16`] takes it, under one dispatch for them all.
+pub(crate) fn transfer_i16(
+    level: Level,
+    out: &mut [i16],
+    stride: usize,
+    mags: &[u32],
+    width: usize,
+    f: f32,
+) {
+    dispatch!(level, simd => kernels::block(
+        out,
+        stride,
+        mags,
+        width,
+        #[inline(always)]
+        |o, m| transfer16(simd, o, m, f),
+    ));
 }
 
-/// Sixteen pixels through the irreversible colour transform in 16-bit
+/// A vector's pixels through the irreversible colour transform in 16-bit
 /// fixed point, as [`kernels::ict_pixel_i16`] takes one: red, green and
 /// blue of luma `l` and chroma `cu` and `cv`.
 #[inline(always)]
-fn ict16_lanes<S: Simd>(simd: S, l: i16x16<S>, cu: i16x16<S>, cv: i16x16<S>) -> [i16x16<S>; 3] {
-    let r = l + cv + mulhrs(simd, cv, kernels::Q_CR_R);
-    let g = l - mulhrs(simd, cu, kernels::Q_CB_G) - mulhrs(simd, cv, kernels::Q_CR_G);
-    let b = l + cu + mulhrs(simd, cu, kernels::Q_CB_B);
+fn ict16_lanes<S: Simd, V: Lanes<S>>(simd: S, l: V, cu: V, cv: V) -> [V; 3] {
+    let r = l + cv + cv.mulhrs(simd, kernels::Q_CR_R);
+    let g = l - cu.mulhrs(simd, kernels::Q_CB_G) - cv.mulhrs(simd, kernels::Q_CR_G);
+    let b = l + cu + cu.mulhrs(simd, kernels::Q_CB_B);
     [r, g, b]
 }
 
@@ -603,23 +970,17 @@ fn ict16_lanes<S: Simd>(simd: S, l: i16x16<S>, cu: i16x16<S>, cv: i16x16<S>) -> 
 /// [`kernels::ict_i16`].
 #[inline(always)]
 fn ict16<S: Simd>(simd: S, y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
-    let len = y.len().min(cb.len()).min(cr.len());
-    let (y, cb, cr) = (&mut y[..len], &mut cb[..len], &mut cr[..len]);
-    let (ys, yr) = y.as_chunks_mut::<N>();
-    let (us, ur) = cb.as_chunks_mut::<N>();
-    let (vs, vr) = cr.as_chunks_mut::<N>();
-    for ((y, u), v) in ys.iter_mut().zip(us.iter_mut()).zip(vs.iter_mut()) {
-        let [r, g, b] = ict16_lanes(
-            simd,
-            i16x16::from_slice(simd, y),
-            i16x16::from_slice(simd, u),
-            i16x16::from_slice(simd, v),
-        );
-        r.store_slice(y);
-        g.store_slice(u);
-        b.store_slice(v);
-    }
-    kernels::ict_i16(yr, ur, vr);
+    let (y, cb, cr) = colour(
+        simd,
+        y,
+        cb,
+        cr,
+        #[inline(always)]
+        |l: i16x32<S>, cu, cv| ict16_lanes(simd, l, cu, cv),
+        #[inline(always)]
+        |l: i16x16<S>, cu, cv| ict16_lanes(simd, l, cu, cv),
+    );
+    kernels::ict_i16(y, cb, cr);
 }
 
 pub(crate) fn ict_i16(level: Level, y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
@@ -633,37 +994,16 @@ pub(crate) fn ict_i16(level: Level, y: &mut [i16], cb: &mut [i16], cr: &mut [i16
 /// transform on their way, as [`kernels::ict_pack_fix`] does.
 #[inline(always)]
 fn pack_fix16<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[i16]], width: usize) {
-    const SHIFT: u32 = kernels::FIX - 8;
     let n = rows.len();
     assert!(n <= 4, "{n} channels packed into pixels of at most 4");
     assert!(!mct || n >= 3, "{n} rows for a colour transform of three");
+    let wide = width / W * W;
     let whole = width / N * N;
-    let k = |v: i16| i16x16::splat(simd, v);
-    let (low, high, level, half, one) = (
-        k(0),
-        k(255),
-        k(128 << SHIFT),
-        k((1 << (SHIFT - 1)) - 1),
-        k(1),
-    );
-    let mut words = [0i32; N];
-    for x0 in (0..whole).step_by(N) {
-        let mut channels = load16(simd, rows, x0);
-        if mct {
-            let [l, cu, cv, _] = channels;
-            let [r, g, b] = ict16_lanes(simd, l, cu, cv);
-            (channels[0], channels[1], channels[2]) = (r, g, b);
-        }
-        // Channels 0 and 1 of each pixel, then channels 2 and 3.
-        let mut pairs = [low; 2];
-        for (c, v) in channels[..n].iter().enumerate() {
-            let v = v.saturating_add(level);
-            let odd = (v >> SHIFT) & one;
-            let v = v.saturating_add(half).saturating_add(odd) >> SHIFT;
-            pairs[c / 2] |= v.max(low).min(high) << (8 * (c % 2) as u32);
-        }
-        join(simd, pairs[0], pairs[1]).store_slice(&mut words);
-        spread(&mut out[x0 * n..(x0 + N) * n], &words, n);
+    for x0 in (0..wide).step_by(W) {
+        pack_fix_lanes::<S, i16x32<S>>(simd, mct, out, rows, x0);
+    }
+    for x0 in (wide..whole).step_by(N) {
+        pack_fix_lanes::<S, i16x16<S>>(simd, mct, out, rows, x0);
     }
     let tail: [&[i16]; 4] = std::array::from_fn(|c| rows.get(c).map_or(&[][..], |r| &r[whole..]));
     let (out, tail) = (&mut out[whole * n..], &tail[..n]);
@@ -672,6 +1012,36 @@ fn pack_fix16<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[i16]], widt
     } else {
         kernels::pack_fix(out, tail, width - whole);
     }
+}
+
+/// A vector's pixels from `x0` on, as [`pack_fix16`] packs them.
+#[inline(always)]
+fn pack_fix_lanes<S: Simd, V: Lanes<S>>(
+    simd: S,
+    mct: bool,
+    out: &mut [u8],
+    rows: &[&[i16]],
+    x0: usize,
+) {
+    const SHIFT: u32 = kernels::FIX - 8;
+    let n = rows.len();
+    let k = |v: i16| V::splat(simd, v);
+    let (low, high, level, half) = (k(0), k(255), k(128 << SHIFT), k((1 << (SHIFT - 1)) - 1));
+    let mut channels = load16::<S, V>(simd, rows, x0);
+    if mct {
+        let [l, cu, cv, _] = channels;
+        let [r, g, b] = ict16_lanes(simd, l, cu, cv);
+        (channels[0], channels[1], channels[2]) = (r, g, b);
+    }
+    // Channels 0 and 1 of each pixel, then channels 2 and 3.
+    let mut pairs = [low; 2];
+    for (c, v) in channels[..n].iter().enumerate() {
+        let v = v.saturating_add(level);
+        let odd = (v >> SHIFT) & 1;
+        let v = v.saturating_add(half).saturating_add(odd) >> SHIFT;
+        pairs[c / 2] |= v.max(low).min(high) << (8 * (c % 2) as u32);
+    }
+    pairs[0].spread(simd, pairs[1], &mut out[x0 * n..(x0 + V::LEN) * n], n);
 }
 
 pub(crate) fn pack_fix(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {

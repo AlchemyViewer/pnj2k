@@ -429,7 +429,7 @@ impl Decoder {
     }
 
     /// Whether the last block went to the specialised decoder, whose rows
-    /// [`fast_row`](Self::fast_row) gives.
+    /// [`fast_rows`](Self::fast_rows) gives.
     pub(crate) fn fast_used(&self) -> bool {
         self.fast_used
     }
@@ -441,9 +441,10 @@ impl Decoder {
         self.dropped
     }
 
-    /// Row `y` of the last block, where it went to the specialised decoder.
-    pub(crate) fn fast_row(&self, y: usize) -> &[u32] {
-        self.fast.row(y)
+    /// The rows of the last block, one after another, where it went to
+    /// the specialised decoder.
+    pub(crate) fn fast_rows(&self) -> &[u32] {
+        self.fast.rows()
     }
 
     /// Whether a block goes to the specialised decoder ([`goes_fast`]).

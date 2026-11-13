@@ -17,7 +17,9 @@ level too, for the bit instructions that come with AVX2 (`lzcnt`, BMI2's
 shifts); the decoder's runs at AVX2 where the CPU has AVX-512, of which
 its passes use nothing but wider vectors. Every kernel gives exactly what
 its scalar form gives, so a decode or an encode is the same on every
-machine.
+machine. One operation is an instruction set's own where it has one: the
+16-bit fixed point's rounding multiply is x86's `pmulhrsw` from SSSE3 on
+([architecture.md](architecture.md#kernels-and-instruction-sets)).
 
 The irreversible (9/7) wavelet runs in 16-bit fixed point by default for
 components of up to 8 bits, the faster of its two forms, and in 32-bit
