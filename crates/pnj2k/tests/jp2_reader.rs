@@ -261,17 +261,19 @@ fn jp2_files_convert_in_strict_mode() {
 }
 
 /// File 3's chroma is subsampled: a region of its sRGB decode, into a
-/// caller's buffer too, gives what the whole decode gives there.
+/// caller's buffer too, gives what the whole decode gives there, whether
+/// the chroma's samples are repeated or interpolated between.
 #[test]
 #[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
 fn regions_of_an_upsampled_decode_are_the_whole_cropped() {
     let data = std::fs::read(data_dir().join("input/conformance/file3.jp2")).unwrap();
     let cs = Codestream::parse(&data, Mode::Strict).unwrap();
     let mut decoder = Decoder::new();
-    for reduce in [0, 1, 3] {
+    for (reduce, interpolate) in [0, 1, 3, 0, 1, 3].into_iter().zip([false, true].repeat(3)) {
         let whole = DecodeRequest::new()
             .fixed_point(false)
             .srgb(true)
+            .interpolate(interpolate)
             .reduce(reduce);
         let image = decoder.decode(&cs, &data, &whole).unwrap();
         let w = image.width() as usize;
@@ -289,7 +291,8 @@ fn regions_of_an_upsampled_decode_are_the_whole_cropped() {
                 let start = (row * w + x as usize) * 3;
                 want.extend_from_slice(&px[start..start + pw * 3]);
             }
-            assert_eq!(part.as_u8().unwrap(), &*want, "{reduce} {x} {y}");
+            let place = (reduce, interpolate, x, y);
+            assert_eq!(part.as_u8().unwrap(), &*want, "{place:?}");
             let shape = cs.decoded_shape(&req).unwrap();
             let mut buf = vec![0u8; pw * ph * 3];
             let out = ImageMut::new(&mut buf, shape.width, shape.height, pw * 3);

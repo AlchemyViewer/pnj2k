@@ -66,9 +66,9 @@ use crate::tier2::Packets;
 use crate::tile::TileParams;
 use crate::{Error, Limits, Mode, Warning, limits};
 use markers::{
-    COC, COD, COM, EOC, PLT, POC, PPM, PPT, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM, defined_by,
-    is_lengthless, is_main_header_segment, is_part1, is_tile_part_segment, part2_capability,
-    valid_in_main_header, valid_in_tile_part_header,
+    COC, COD, COM, CRG, EOC, PLT, POC, PPM, PPT, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
+    defined_by, is_lengthless, is_main_header_segment, is_part1, is_tile_part_segment,
+    part2_capability, valid_in_main_header, valid_in_tile_part_header,
 };
 use params::Resolver;
 use reader::{u16_at, u32_at};
@@ -173,6 +173,8 @@ pub struct Codestream {
     pub(crate) limits: Limits,
     warnings: Vec<Warning>,
     comments: Vec<Comment>,
+    /// Each component's registration offset (CRG), or none.
+    registration: Vec<(u16, u16)>,
     jp2: Option<Jp2Header>,
     /// The length of the data parsed, and its [`digest`].
     data_len: usize,
@@ -257,6 +259,20 @@ impl Codestream {
     #[must_use]
     pub fn comments(&self) -> &[Comment] {
         &self.comments
+    }
+
+    /// Each component's registration offset (CRG, T.800 A.9.1): how far
+    /// its samples lie right of and below the reference grid points they
+    /// are numbered for, in 65,536ths of the component's sample
+    /// separation, horizontal then vertical. Empty where the main header
+    /// holds no CRG marker segment, as most do not.
+    ///
+    /// The offsets change no sample. A decode that
+    /// [interpolates](crate::DecodeRequest::interpolate) places each
+    /// component's samples by them.
+    #[must_use]
+    pub fn registration(&self) -> &[(u16, u16)] {
+        &self.registration
     }
 
     /// The JP2 header, where the data is a JP2 file.
@@ -758,6 +774,8 @@ struct Parser<'a> {
     /// A JP2 file's header, and where the boxes checked against SIZ start.
     jp2: Option<(Jp2Header, jp2::Places)>,
     comments: Vec<Comment>,
+    /// The main header's CRG marker segment, once read.
+    registration: Option<Vec<(u16, u16)>>,
     ppm: Vec<(u8, Range<usize>)>,
     /// Every SOT marker met, in order: the tile-part it made, as an index
     /// into the tile-parts, or `None` where none was made.
@@ -798,6 +816,7 @@ impl<'a> Parser<'a> {
             w,
             jp2,
             comments: Vec::new(),
+            registration: None,
             ppm: Vec::new(),
             sots: Vec::new(),
             poc_seen: false,
@@ -1029,6 +1048,7 @@ impl<'a> Parser<'a> {
             mode: self.w.mode(),
             limits: self.limits,
             comments: self.comments,
+            registration: self.registration.unwrap_or_default(),
             jp2: self.jp2.map(|(header, _)| header),
             data_len: data.len(),
             data_digest: digest(data),
@@ -1061,9 +1081,40 @@ impl<'a> Parser<'a> {
                     self.index(code, z, pos)?;
                 }
             }
+            CRG => self.registration(body, pos, n)?,
             COM => self.comment(body),
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Reads the CRG marker segment at `pos`: Xcrg then Ycrg for each of
+    /// the `n` components (T.800 Table A.42). One that does not hold as
+    /// many, or a second one, is left unread with a warning: the offsets
+    /// change no sample, and a decode without them places every component
+    /// where the grid does.
+    fn registration(&mut self, body: &[u8], pos: usize, n: usize) -> Result<(), Error> {
+        if self.registration.is_some() {
+            return self.w.push(Warning::DuplicateSegment {
+                code: CRG,
+                offset: pos,
+            });
+        }
+        if body.len() != 4 * n {
+            return self.w.push(Warning::BadSegmentLength {
+                code: CRG,
+                offset: pos,
+            });
+        }
+        let mut offsets = Vec::new();
+        offsets.try_reserve_exact(n)?;
+        offsets.extend(body.as_chunks::<4>().0.iter().map(|b| {
+            (
+                u16::from_be_bytes([b[0], b[1]]),
+                u16::from_be_bytes([b[2], b[3]]),
+            )
+        }));
+        self.registration = Some(offsets);
         Ok(())
     }
 

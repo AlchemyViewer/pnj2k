@@ -116,6 +116,12 @@ Options:
   they are. It cannot be given with `--components`.
 - `--upsample` upsamples sub-sampled components to the image's size, each
   pixel taking the sample at or before it, so that they go to one image.
+- `--interpolate` has `--upsample` and `--srgb` interpolate linearly
+  between a sub-sampled component's samples rather than repeat them, each
+  component placed by its registration offset (CRG): a smoother picture,
+  with colour where the samples lie, in no more time. It is not the
+  picture ITU-T T.803 Annex G's reference image of a sub-sampled file
+  holds, which repeats samples.
 
 A file cut short decodes to what its whole packets give, with a warning,
 and the line on standard output says how many layers the data held at the

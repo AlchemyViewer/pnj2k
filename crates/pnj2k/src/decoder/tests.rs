@@ -2533,6 +2533,177 @@ fn subsampled_components_upsample_to_the_image() {
     assert_eq!(cs.decoded_shape(&one).unwrap().width, 1);
 }
 
+/// An image of three components over 13 by 11 grid points from (3, 2),
+/// the second at every other point each way and the third at every other
+/// point across, coded exactly with `offsets` as their registration.
+/// Upsampled, each pixel repeats the sample at or before it whatever the
+/// offsets; interpolated, it is the blend of the four samples about it,
+/// each placed by its component's offset against the first's: for pixels
+/// and planes, and for regions at full and at half resolution, which hold
+/// what the whole does there.
+#[test]
+fn interpolated_components_blend_the_samples_about_each_pixel() {
+    use crate::{ComponentRef, Components, EncodeParams, Encoder, Plane};
+
+    let (x0, y0, width, height) = (3u32, 2u32, 13u32, 11u32);
+    let subs = [(1u32, 1u32), (2, 2), (2, 1)];
+    let size = |d: u32, from: u32, len: u32| (from + len).div_ceil(d) - from.div_ceil(d);
+    let samples: Vec<Vec<u8>> = subs
+        .iter()
+        .zip(1..)
+        .map(|(&(dx, dy), seed)| busy_image(size(dx, x0, width), size(dy, y0, height), 1, seed))
+        .collect();
+    let coded = |offsets: &[(u16, u16)]| {
+        let comps: Vec<_> = samples
+            .iter()
+            .zip(subs)
+            .map(|(s, (dx, dy))| {
+                let w = size(dx, x0, width);
+                ComponentRef::new(&**s, w, size(dy, y0, height), w as usize)
+                    .subsampling(dx as u8, dy as u8)
+            })
+            .collect();
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .levels(2)
+            .registration(offsets)
+            .build()
+            .unwrap();
+        Encoder::new(params)
+            .encode_components(&Components::new(width, height, &comps).offset(x0, y0))
+            .unwrap()
+    };
+    // The blend at grid point (x, y) of a component's samples, `dx` and
+    // `dy` points apart and lying `on` 256ths of that past where the grid
+    // numbers them: exact, and rounded once.
+    let blend = |plane: &Plane, (dx, dy): (u32, u32), on: (i64, i64), x: u32, y: u32| {
+        let (px, py) = plane.origin();
+        let at = |i: i64, j: i64| {
+            let col = (i - i64::from(px)).clamp(0, i64::from(plane.width()) - 1);
+            let row = (j - i64::from(py)).clamp(0, i64::from(plane.height()) - 1);
+            plane.get(col as u32, row as u32)
+        };
+        let (qx, qy) = (
+            i64::from(x) * 256 / i64::from(dx) - on.0,
+            i64::from(y) * 256 / i64::from(dy) - on.1,
+        );
+        let (i, wx, j, wy) = (
+            qx.div_euclid(256),
+            qx.rem_euclid(256),
+            qy.div_euclid(256),
+            qy.rem_euclid(256),
+        );
+        let sum = (at(i, j) * (256 - wx) + at(i + 1, j) * wx) * (256 - wy)
+            + (at(i, j + 1) * (256 - wx) + at(i + 1, j + 1) * wx) * wy;
+        (2 * sum + (1 << 16)).div_euclid(2 << 16)
+    };
+    let mut decoder = Decoder::new();
+    let cases: [&[(u16, u16)]; 3] = [
+        &[],
+        // Centred among the first component's samples, as the chroma of
+        // most 4:2:0 pictures is, and a whole point on.
+        &[(0, 0), (1 << 14, 1 << 14), (1 << 15, 0)],
+        // The first component itself half a point on: the others are
+        // placed against it, and its own samples are the pixels.
+        &[(1 << 15, 0), (3 << 14, 1 << 14), (1 << 14, 0)],
+    ];
+    for offsets in cases {
+        let bytes = coded(offsets);
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        assert_eq!(cs.registration(), offsets);
+        let own = decoder
+            .decode_planes(&cs, &bytes, &DecodeRequest::new())
+            .unwrap();
+        for (p, s) in own.planes().iter().zip(&samples) {
+            let held: Vec<i64> = s.iter().map(|&v| i64::from(v)).collect();
+            assert_eq!(integers(p.samples()), held);
+        }
+        // Each component's offset against the first's, in 256ths of its
+        // own separation.
+        let first = offsets.first().copied().unwrap_or_default();
+        let on = |c: usize| {
+            let (own, (dx, dy)) = (offsets.get(c).copied().unwrap_or_default(), subs[c]);
+            let along = |own: u16, d: u32, first: u16| {
+                (i64::from(own) * i64::from(d) - i64::from(first)) / (256 * i64::from(d))
+            };
+            (along(own.0, dx, first.0), along(own.1, dy, first.1))
+        };
+        let repeat = DecodeRequest::new().upsample(true);
+        let smooth = repeat.clone().interpolate(true);
+        let repeated = decoder.decode_planes(&cs, &bytes, &repeat).unwrap();
+        let blended = decoder.decode_planes(&cs, &bytes, &smooth).unwrap();
+        for (c, &(dx, dy)) in subs.iter().enumerate() {
+            let (p, r, b) = (
+                &own.planes()[c],
+                &repeated.planes()[c],
+                &blended.planes()[c],
+            );
+            for plane in [r, b] {
+                let shape = (plane.width(), plane.height(), plane.origin());
+                assert_eq!(shape, (width, height, (x0, y0)));
+            }
+            for y in y0..y0 + height {
+                for x in x0..x0 + width {
+                    let at = (x - x0, y - y0);
+                    let before = blend(p, (dx, dy), (0, 0), x - x % dx, y - y % dy);
+                    assert_eq!(r.get(at.0, at.1), before, "{c} {x} {y}");
+                    let want = blend(p, (dx, dy), on(c), x, y);
+                    assert_eq!(b.get(at.0, at.1), want, "{offsets:?} {c} {x} {y}");
+                }
+            }
+        }
+        // The first component's samples are the pixels, whatever its own
+        // offset.
+        assert_eq!(blended.planes()[0].samples(), own.planes()[0].samples());
+        // Pixels hold the planes.
+        let image = decoder.decode(&cs, &bytes, &smooth).unwrap();
+        assert_eq!((image.width(), image.height()), (width, height));
+        let channels: Vec<Vec<i64>> = blended
+            .planes()
+            .iter()
+            .map(|p| integers(p.samples()))
+            .collect();
+        for (i, px) in image.as_u8().unwrap().chunks(3).enumerate() {
+            let want = [channels[0][i], channels[1][i], channels[2][i]];
+            let got = [px[0], px[1], px[2]].map(i64::from);
+            assert_eq!(got, want, "{i}");
+        }
+        // A region's planes are the whole's there, at either resolution.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as u32
+        };
+        for req in [&repeat, &smooth] {
+            for reduce in [0, 1] {
+                let whole = req.clone().reduce(reduce);
+                let all = decoder.decode_planes(&cs, &bytes, &whole).unwrap();
+                let (w, h) = (all.planes()[0].width(), all.planes()[0].height());
+                for _ in 0..48 {
+                    let (rx, ry) = (next() % w, next() % h);
+                    let (rw, rh) = (1 + next() % (w - rx), 1 + next() % (h - ry));
+                    let part = whole.clone().region(rx, ry, rw, rh);
+                    let shape = cs.decoded_shape(&part).unwrap();
+                    assert_eq!((shape.width, shape.height), (rw, rh));
+                    let planes = decoder.decode_planes(&cs, &bytes, &part).unwrap();
+                    for (p, a) in planes.planes().iter().zip(all.planes()) {
+                        assert_eq!((p.width(), p.height()), (rw, rh));
+                        for y in 0..rh {
+                            for x in 0..rw {
+                                let want = a.get(rx + x, ry + y);
+                                let place = (reduce, rx, ry, rw, rh, x, y);
+                                assert_eq!(p.get(x, y), want, "{offsets:?} {place:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The codestream of T.800 J.10.
 const WORKED_EXAMPLE: [u8; 100] = [
     0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x09,

@@ -57,9 +57,16 @@ pub(crate) struct DecodeArgs {
     #[arg(long, conflicts_with = "components")]
     srgb: bool,
     /// Upsample subsampled components to the image's size, so that they
-    /// go to one image.
+    /// go to one image: each pixel takes the sample at or before it.
     #[arg(long)]
     upsample: bool,
+    /// Where --upsample or --srgb upsamples a component, interpolate
+    /// linearly between its samples rather than repeating them, each
+    /// placed by its registration offset (CRG): a smoother picture, but
+    /// not the one ITU-T T.803 Annex G's reference image of a subsampled
+    /// file holds.
+    #[arg(long)]
+    interpolate: bool,
 }
 
 /// Parses `A..B` or `A`.
@@ -110,7 +117,8 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<(), Failure> {
         .reduce(args.reduce)
         .fixed_point(!args.floating_point)
         .srgb(args.srgb)
-        .upsample(args.upsample);
+        .upsample(args.upsample)
+        .interpolate(args.interpolate);
     if threads > 1 {
         req = req.executor(&executor);
     }

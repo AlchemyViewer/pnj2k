@@ -81,7 +81,9 @@ JP2 pixel decoding applies the palette and channel definitions. By default,
 channels retain the file's colour space. [`DecodeRequest::srgb`] converts
 sYCC and restricted ICC profiles to sRGB, and grey to sRGB's greyscale.
 It upsamples components first, as the reader tests in ITU-T T.803 Annex G
-require. [`DecodeRequest::upsample`] upsamples without colour conversion.
+require. [`DecodeRequest::upsample`] upsamples without colour conversion,
+and [`DecodeRequest::interpolate`] has either interpolate between a
+subsampled component's samples rather than repeat them.
 [`Jp2Header`] exposes the header metadata.
 
 A decoder reuses working buffers and releases them if retaining them would
@@ -285,8 +287,11 @@ assert_eq!(image.width(), 256);
 - A conversion to sRGB reads the colour spaces T.800 Annex I defines:
   sRGB, greyscale, sYCC and the restricted ICC profiles. Other
   enumerated spaces, such as JPX's, and other ICC profiles are refused
-  with [`Error::Unsupported`]. Upsampling replicates samples and ignores
-  component registration (CRG) offsets.
+  with [`Error::Unsupported`].
+- Upsampling repeats samples, or with [`DecodeRequest::interpolate`]
+  interpolates linearly between them, each component placed by its
+  registration (CRG) offset against the first's. No longer filter is
+  offered, and repeated samples take no account of the offsets.
 - Interleaved encoding accepts 8-bit pixels with 1 to 16 channels, up to
   32,768 samples per side. [`Encoder::encode_components`] accepts planar
   components of 1 to 38 bits, signed or unsigned, subsampled and offset

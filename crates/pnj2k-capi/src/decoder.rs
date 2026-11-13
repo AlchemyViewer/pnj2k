@@ -16,10 +16,10 @@ use crate::ffi::{
     read_in, read_struct, status_text, text, with, write_out,
 };
 use crate::types::{
-    PNJ2K_ALIGNMENT, PNJ2K_FLIP_ROWS, PNJ2K_FLOAT_PLANES, PNJ2K_FLOATING_POINT, PNJ2K_REACH_LEVELS,
-    PNJ2K_SRGB, PNJ2K_UPSAMPLE, pnj2k_allocator, pnj2k_decode_params, pnj2k_image,
-    pnj2k_parse_params, pnj2k_pixel_format, pnj2k_plane, pnj2k_reach, pnj2k_sample_type,
-    pnj2k_status, pnj2k_warning, pnj2k_warning_kind,
+    PNJ2K_ALIGNMENT, PNJ2K_FLIP_ROWS, PNJ2K_FLOAT_PLANES, PNJ2K_FLOATING_POINT, PNJ2K_INTERPOLATE,
+    PNJ2K_REACH_LEVELS, PNJ2K_SRGB, PNJ2K_UPSAMPLE, pnj2k_allocator, pnj2k_decode_params,
+    pnj2k_image, pnj2k_parse_params, pnj2k_pixel_format, pnj2k_plane, pnj2k_reach,
+    pnj2k_sample_type, pnj2k_status, pnj2k_warning, pnj2k_warning_kind,
 };
 
 /// A decoder: the working memory decodes reuse, the allocator for what it
@@ -426,8 +426,12 @@ pub unsafe extern "C" fn pnj2k_cancel_free(token: *mut pnj2k_cancel) {
 }
 
 /// The flags `pnj2k_decode_params.flags` takes.
-const KNOWN_FLAGS: u32 =
-    PNJ2K_FLIP_ROWS | PNJ2K_FLOATING_POINT | PNJ2K_FLOAT_PLANES | PNJ2K_SRGB | PNJ2K_UPSAMPLE;
+const KNOWN_FLAGS: u32 = PNJ2K_FLIP_ROWS
+    | PNJ2K_FLOATING_POINT
+    | PNJ2K_FLOAT_PLANES
+    | PNJ2K_SRGB
+    | PNJ2K_UPSAMPLE
+    | PNJ2K_INTERPOLATE;
 
 /// A caller's decode parameters, read and checked.
 pub(crate) struct Params<'a> {
@@ -509,7 +513,8 @@ impl<'a> Params<'a> {
             .fixed_point(p.flags & PNJ2K_FLOATING_POINT == 0)
             .float_planes(p.flags & PNJ2K_FLOAT_PLANES != 0)
             .srgb(p.flags & PNJ2K_SRGB != 0)
-            .upsample(p.flags & PNJ2K_UPSAMPLE != 0);
+            .upsample(p.flags & PNJ2K_UPSAMPLE != 0)
+            .interpolate(p.flags & PNJ2K_INTERPOLATE != 0);
         if p.first_component != 0 || p.component_count != 0 {
             let outside = || {
                 Fail::from(Error::InvalidRequest(
@@ -1084,7 +1089,8 @@ pub(crate) unsafe fn decode_planes(
 ///
 /// Each component keeps its precision and signedness, without scaling to a
 /// pixel format. Planes use the component's size, or the image's size with
-/// `PNJ2K_UPSAMPLE`. Samples of the reversible wavelet are exact. The
+/// `PNJ2K_UPSAMPLE`. Samples of the reversible wavelet are exact, but for
+/// those `PNJ2K_INTERPOLATE` makes between a component's own. The
 /// irreversible wavelet of components of up to 8 bits runs in 16-bit fixed
 /// point unless `PNJ2K_FLOATING_POINT` asks for floating point.
 /// `*out` is set to the planes, or to NULL on every failure; free them with

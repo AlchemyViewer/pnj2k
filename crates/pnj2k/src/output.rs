@@ -383,21 +383,52 @@ impl Plane {
         }
     }
 
-    /// Upsamples a plane subsampled by `dx` and `dy` into `out` at the
-    /// decoded resolution. Each output pixel takes the sample at or before
-    /// its reference-grid position, clamped to the plane's bounds.
-    /// T.803 G.3 b leaves the upsampling method open.
-    pub(crate) fn upsample(self, dx: u32, dy: u32, out: Rect) -> Result<Plane, Error> {
-        if (self.x0, self.y0, self.width, self.height)
-            == (out.x0, out.y0, out.width(), out.height())
+    /// Upsamples a plane whose samples lie as `x` and `y` say into `out`
+    /// at the decoded resolution. A pixel takes the sample at or before it
+    /// on the reference grid (T.800 B.2) or, where `interpolate`, a linear
+    /// blend of the four about it, each placed as its lattice says; past
+    /// the plane's edge its nearest sample stands. T.803 G.3 b leaves the
+    /// upsampling method open.
+    pub(crate) fn upsample(
+        self,
+        x: Lattice,
+        y: Lattice,
+        out: Rect,
+        interpolate: bool,
+    ) -> Result<Plane, Error> {
+        let placed = interpolate && (x.offset != 0 || y.offset != 0);
+        if !placed
+            && (self.x0, self.y0, self.width, self.height)
+                == (out.x0, out.y0, out.width(), out.height())
         {
             return Ok(self);
         }
-        let samples = match &self.samples {
-            Samples::I32(v) => Samples::I32(self.replicate(v, dx, dy, out)?),
-            Samples::I64(v) => Samples::I64(self.replicate(v, dx, dy, out)?),
-            Samples::F32(v) => Samples::F32(self.replicate(v, dx, dy, out)?),
-            Samples::F64(v) => Samples::F64(self.replicate(v, dx, dy, out)?),
+        let samples = if interpolate {
+            // The most parts a blend is the sum of.
+            let parts = Phases::new(x).parts * Phases::new(y).parts;
+            let halves = !placed && x.d <= 2 && y.d <= 2;
+            match &self.samples {
+                Samples::I32(v) if halves && fits_i32(v, parts) => {
+                    Samples::I32(self.interpolate_halves(v, x.d, y.d, out)?)
+                }
+                Samples::I32(v) if fits_i32(v, parts) => {
+                    Samples::I32(self.interpolate::<_, i32>(v, x, y, out)?)
+                }
+                Samples::I32(v) => Samples::I32(self.interpolate::<_, i64>(v, x, y, out)?),
+                Samples::I64(v) if fits_i64(v, parts) => {
+                    Samples::I64(self.interpolate::<_, i64>(v, x, y, out)?)
+                }
+                Samples::I64(v) => Samples::I64(self.interpolate::<_, i128>(v, x, y, out)?),
+                Samples::F32(v) => Samples::F32(self.interpolate::<_, f32>(v, x, y, out)?),
+                Samples::F64(v) => Samples::F64(self.interpolate::<_, f64>(v, x, y, out)?),
+            }
+        } else {
+            match &self.samples {
+                Samples::I32(v) => Samples::I32(self.replicate(v, x.d, y.d, out)?),
+                Samples::I64(v) => Samples::I64(self.replicate(v, x.d, y.d, out)?),
+                Samples::F32(v) => Samples::F32(self.replicate(v, x.d, y.d, out)?),
+                Samples::F64(v) => Samples::F64(self.replicate(v, x.d, y.d, out)?),
+            }
         };
         Ok(Plane {
             width: out.width(),
@@ -407,6 +438,158 @@ impl Plane {
             samples,
             ..self
         })
+    }
+
+    /// Each pixel of `out` interpolated between the samples about it, in
+    /// the arithmetic `M`: each row of pixels from one line of samples, the
+    /// blend down the columns of the two lines it lies between, and then
+    /// along that line. A pixel on a sample is that sample, and every other
+    /// lies within the range of its four.
+    fn interpolate<T: Copy + Default, M: Arith<T>>(
+        &self,
+        src: &[T],
+        x: Lattice,
+        y: Lattice,
+        out: Rect,
+    ) -> Result<Vec<T>, Error> {
+        let len = (out.width() as usize)
+            .checked_mul(out.height() as usize)
+            .ok_or(Error::OutOfMemory)?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(len)?;
+        if self.width == 0 || self.height == 0 || len == 0 {
+            return Ok(v);
+        }
+        // Each row is made in a buffer of its own and copied out, so that
+        // the pixels' memory is written once, and in order.
+        let mut row = filled(out.width() as usize, T::default())?;
+        let (px, py) = (Phases::new(x), Phases::new(y));
+        let w = self.width as usize;
+        // The line holds the samples a row's pixels lie among: from the
+        // one at or before the first pixel to the one after the last.
+        let first = px.at(out.x0).0;
+        let n = (px.at(out.x1 - 1).0 - first) as usize + 2;
+        let mut line = filled(n, M::default())?;
+        let (before, held, from) = self.span(first, n);
+        for u in out.y0..out.y1 {
+            let (i, wy) = py.at(u);
+            let (a, b) = (self.line_of(src, i), self.line_of(src, i + 1));
+            // A row of pixels on a line of samples is that line alone.
+            let parts = if wy == 0 {
+                line[..before].fill(M::of(a[0]));
+                line[held..].fill(M::of(a[w - 1]));
+                for (m, &s) in line[before..held].iter_mut().zip(&a[from..]) {
+                    *m = M::of(s);
+                }
+                px.parts
+            } else {
+                let down = |s: T, t: T| M::blend(M::of(s), M::of(t), wy, py.parts);
+                line[..before].fill(down(a[0], b[0]));
+                line[held..].fill(down(a[w - 1], b[w - 1]));
+                let below = &b[from..];
+                for ((m, &s), &t) in line[before..held].iter_mut().zip(&a[from..]).zip(below) {
+                    *m = down(s, t);
+                }
+                px.parts * py.parts
+            };
+            px.across(&mut row, &line, out.x0, first, parts);
+            v.extend_from_slice(&row);
+        }
+        Ok(v)
+    }
+
+    /// How a line of `n` samples from the one numbered `first` lies over
+    /// the plane's columns: how many come before its first column, for
+    /// which that one stands; where those it holds end, which start at
+    /// its column `from`; its last column stands for the rest.
+    fn span(&self, first: i64, n: usize) -> (usize, usize, usize) {
+        let (x0, w) = (i64::from(self.x0), i64::from(self.width));
+        let before = (x0 - first).clamp(0, n as i64);
+        let held = (x0 + w - first).clamp(before, n as i64);
+        let from = (first + before - x0).clamp(0, w);
+        (before as usize, held as usize, from as usize)
+    }
+
+    /// The plane's line of the samples numbered `i` down, the nearest
+    /// where it holds none.
+    fn line_of<'a, T>(&self, src: &'a [T], i: i64) -> &'a [T] {
+        let w = self.width as usize;
+        let r = (i - i64::from(self.y0)).clamp(0, i64::from(self.height) - 1) as usize;
+        &src[r * w..][..w]
+    }
+
+    /// [`interpolate`](Self::interpolate) for the usual case: samples 1 or
+    /// 2 pixels apart each way, lying where the grid numbers them, whose
+    /// sums of four fit 32 bits. Every weight is then a whole or a half,
+    /// and a pixel a sum and a shift, which a compiler makes vector
+    /// instructions of for any processor; of 32-bit multiplications by
+    /// weights it knows only as it runs, it does not.
+    fn interpolate_halves(
+        &self,
+        src: &[i32],
+        dx: u32,
+        dy: u32,
+        out: Rect,
+    ) -> Result<Vec<i32>, Error> {
+        let len = (out.width() as usize)
+            .checked_mul(out.height() as usize)
+            .ok_or(Error::OutOfMemory)?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(len)?;
+        if self.width == 0 || self.height == 0 || len == 0 {
+            return Ok(v);
+        }
+        let mut row = filled(out.width() as usize, 0)?;
+        let w = self.width as usize;
+        let first = i64::from(out.x0 / dx);
+        let n = (i64::from((out.x1 - 1) / dx) - first) as usize + 2;
+        let mut line = filled(n, 0)?;
+        let (before, held, from) = self.span(first, n);
+        for u in out.y0..out.y1 {
+            let i = i64::from(u / dy);
+            let (a, b) = (self.line_of(src, i), self.line_of(src, i + 1));
+            // The line is the samples' own, or the sums of two lines'
+            // where the row lies between them: `1 << down` parts.
+            let down = u32::from(u % dy != 0);
+            if down == 0 {
+                line[..before].fill(a[0]);
+                line[held..].fill(a[w - 1]);
+                line[before..held].copy_from_slice(&a[from..][..held - before]);
+            } else {
+                line[..before].fill(a[0] + b[0]);
+                line[held..].fill(a[w - 1] + b[w - 1]);
+                let below = &b[from..];
+                for ((m, &s), &t) in line[before..held].iter_mut().zip(&a[from..]).zip(below) {
+                    *m = s + t;
+                }
+            }
+            // A pixel on a sample of the line, and one between two.
+            let on = |m: i32| (m + down as i32) >> down;
+            let between = |l: i32, r: i32| (l + r + (1 << down)) >> (down + 1);
+            if dx == 1 {
+                for (o, &m) in row.iter_mut().zip(&line) {
+                    *o = on(m);
+                }
+            } else {
+                // The first pixel may lie between the first two samples;
+                // pairs follow, on a sample and then between it and the
+                // next; the last pixel may lie on a sample alone.
+                let odd = (out.x0 % 2) as usize;
+                let (head, pairs) = row.split_at_mut(odd);
+                if let Some(o) = head.first_mut() {
+                    *o = between(line[0], line[1]);
+                }
+                let (pairs, rest) = pairs.as_chunks_mut::<2>();
+                for (o, m) in pairs.iter_mut().zip(line[odd..].windows(2)) {
+                    *o = [on(m[0]), between(m[0], m[1])];
+                }
+                if let Some(o) = rest.first_mut() {
+                    *o = on(line[odd + pairs.len()]);
+                }
+            }
+            v.extend_from_slice(&row);
+        }
+        Ok(v)
     }
 
     fn replicate<T: Copy>(&self, src: &[T], dx: u32, dy: u32, out: Rect) -> Result<Vec<T>, Error> {
@@ -419,17 +602,257 @@ impl Plane {
             return Ok(v);
         }
         let w = self.width as usize;
+        // A row of pixels, made once for each line of samples and copied
+        // out for each row that repeats it.
+        let mut row = Vec::new();
+        row.try_reserve_exact(out.width() as usize)?;
+        let mut held = None;
         for y in out.y0..out.y1 {
             let sy = (y / dy).saturating_sub(self.y0).min(self.height - 1) as usize;
-            let row = &src[sy * w..][..w];
-            for x in out.x0..out.x1 {
-                let sx = (x / dx).saturating_sub(self.x0).min(self.width - 1) as usize;
-                v.push(row[sx]);
+            if held != Some(sy) {
+                held = Some(sy);
+                let line = &src[sy * w..][..w];
+                row.clear();
+                // The sample at or before each pixel, counted along.
+                let (mut i, mut k) = (out.x0 / dx, out.x0 % dx);
+                for _ in out.x0..out.x1 {
+                    row.push(line[i.saturating_sub(self.x0).min(self.width - 1) as usize]);
+                    k += 1;
+                    if k == dx {
+                        (i, k) = (i + 1, 0);
+                    }
+                }
             }
+            v.extend_from_slice(&row);
         }
         Ok(v)
     }
 }
+
+/// How a component's samples lie along one axis of the pixels an upsampled
+/// decode gives: sample `i` at pixel `i * d + offset / 2^scale`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lattice {
+    /// The component's subsampling, 1 to 255: a sample every `d` pixels.
+    pub(crate) d: u32,
+    /// How far the samples lie past the pixels the reference grid numbers
+    /// them for, in pixels over 2^`scale`: what the component's
+    /// registration (CRG) comes to against the pixels', less than 255
+    /// pixels either way. Replication ignores it.
+    pub(crate) offset: i64,
+    /// The offset's binary point, at most 48.
+    pub(crate) scale: u32,
+}
+
+impl Lattice {
+    /// Samples where the reference grid numbers them, `d` pixels apart.
+    pub(crate) fn new(d: u32) -> Self {
+        Self {
+            d,
+            offset: 0,
+            scale: 0,
+        }
+    }
+}
+
+/// One axis of an interpolation. Pixel `u` lies between the sample
+/// `u / d + shift[u % d]` and the next, the next weighing `weight[u % d]`
+/// parts of `parts`: a lattice repeats every `d` pixels.
+struct Phases {
+    d: u32,
+    /// `d` where the samples lie as the grid numbers them, the weights
+    /// then exact, and 256 where they are offset.
+    parts: u32,
+    shift: [i16; 255],
+    weight: [u16; 255],
+}
+
+impl Phases {
+    fn new(l: Lattice) -> Self {
+        let mut p = Self {
+            d: l.d,
+            parts: l.d,
+            shift: [0; 255],
+            weight: [0; 255],
+        };
+        if l.offset == 0 {
+            for k in 0..l.d {
+                p.weight[k as usize] = k as u16;
+            }
+            return p;
+        }
+        // Offset samples: each pixel's place among them to the nearest
+        // 256th of their separation, far finer than a sample's depth
+        // shows.
+        p.parts = 256;
+        let step = i128::from(l.d) << l.scale;
+        for k in 0..l.d {
+            let at = (i128::from(k) << l.scale) - i128::from(l.offset);
+            let (mut i, mut w) = (
+                at.div_euclid(step),
+                (at.rem_euclid(step) * 512 + step) / (2 * step),
+            );
+            if w == 256 {
+                (i, w) = (i + 1, 0);
+            }
+            p.shift[k as usize] = i as i16;
+            p.weight[k as usize] = w as u16;
+        }
+        p
+    }
+
+    /// The sample at or before pixel `u`, by its index in the component,
+    /// which the component may not reach, and the parts the next weighs.
+    fn at(&self, u: u32) -> (i64, u32) {
+        let k = (u % self.d) as usize;
+        (
+            i64::from(u / self.d) + i64::from(self.shift[k]),
+            u32::from(self.weight[k]),
+        )
+    }
+
+    /// Fills `row`, the pixels from `x0`, from `line`, the samples from
+    /// the one numbered `first`, each already `parts / self.parts` parts.
+    fn across<T, M: Arith<T>>(&self, row: &mut [T], line: &[M], x0: u32, first: i64, parts: u32) {
+        let one = |x: u32| {
+            let (i, w) = self.at(x);
+            let t = (i - first) as usize;
+            M::blend(line[t], line[t + 1], w, self.parts).finish(parts)
+        };
+        match self.d {
+            // Every pixel lies alike between two samples.
+            1 => {
+                let w = u32::from(self.weight[0]);
+                for (o, m) in row.iter_mut().zip(line.windows(2)) {
+                    *o = M::blend(m[0], m[1], w, self.parts).finish(parts);
+                }
+            }
+            // Pixels in pairs, the second a sample on from the first or
+            // between the same two.
+            2 => {
+                let odd = (x0 % 2) as usize;
+                let last = x0 + row.len() as u32 - 1;
+                let (head, pairs) = row.split_at_mut(odd.min(row.len()));
+                if let Some(o) = head.first_mut() {
+                    *o = one(x0);
+                }
+                let even = x0 + odd as u32;
+                let (w0, w1) = (u32::from(self.weight[0]), u32::from(self.weight[1]));
+                let on = usize::from(self.shift[1] != self.shift[0]);
+                let t = (self.at(even).0 - first) as usize;
+                let (pairs, rest) = pairs.as_chunks_mut::<2>();
+                let about = line[t.min(line.len())..].windows(2 + on);
+                for (o, m) in pairs.iter_mut().zip(about) {
+                    o[0] = M::blend(m[0], m[1], w0, self.parts).finish(parts);
+                    o[1] = M::blend(m[on], m[on + 1], w1, self.parts).finish(parts);
+                }
+                if let Some(o) = rest.first_mut() {
+                    *o = one(last);
+                }
+            }
+            _ => {
+                for (o, x) in row.iter_mut().zip(x0..) {
+                    *o = one(x);
+                }
+            }
+        }
+    }
+}
+
+/// The arithmetic samples of type `T` are interpolated in.
+trait Arith<T>: Copy + Default {
+    /// A sample as it is blended.
+    fn of(s: T) -> Self;
+
+    /// `a` and `b` blended, `b` weighing `w` parts of `parts` and `a` the
+    /// rest.
+    fn blend(a: Self, b: Self, w: u32, parts: u32) -> Self;
+
+    /// The sample that a blend of `parts` parts in all comes to.
+    fn finish(self, parts: u32) -> T;
+}
+
+/// Integers are blended exactly, as the sum of each sample times its
+/// parts, and rounded once to the nearest, a half upwards whatever the
+/// sign: a component and the same one offset interpolate alike. `$parts`
+/// takes a count of parts, at most 65,536, into the arithmetic, and
+/// `$narrow` a blend, which lies between its samples, back to a sample.
+macro_rules! integer_arithmetic {
+    ($($t:ty, $m:ty, $parts:expr, $narrow:expr;)*) => {$(
+        impl Arith<$t> for $m {
+            #[inline]
+            fn of(s: $t) -> Self {
+                Self::from(s)
+            }
+
+            #[inline]
+            fn blend(a: Self, b: Self, w: u32, parts: u32) -> Self {
+                let wide = $parts;
+                a * wide(parts - w) + b * wide(w)
+            }
+
+            #[inline]
+            fn finish(self, parts: u32) -> $t {
+                let (wide, narrow) = ($parts, $narrow);
+                let v = self + wide(parts / 2);
+                if parts.is_power_of_two() {
+                    narrow(v >> parts.trailing_zeros())
+                } else {
+                    narrow(v.div_euclid(wide(parts)))
+                }
+            }
+        }
+    )*};
+}
+
+integer_arithmetic! {
+    i32, i32, |n: u32| n as i32, |v: i32| v;
+    i32, i64, i64::from, |v: i64| v as i32;
+    i64, i64, i64::from, |v: i64| v;
+    i64, i128, i128::from, |v: i128| v as i64;
+}
+
+/// Whether blends of `parts` parts of the samples fit 32 bits, a rounding
+/// half and all: the common case, and twice the samples to an instruction.
+fn fits_i32(samples: &[i32], parts: u32) -> bool {
+    let most = samples.iter().fold(0, |m, s| m.max(s.unsigned_abs()));
+    i32::try_from(u64::from(most) * u64::from(parts) + u64::from(parts / 2)).is_ok()
+}
+
+/// Whether blends of `parts` parts of the samples fit 64 bits.
+fn fits_i64(samples: &[i64], parts: u32) -> bool {
+    let most = samples.iter().fold(0, |m, s| m.max(s.unsigned_abs()));
+    i64::try_from(u128::from(most) * u128::from(parts) + u128::from(parts / 2)).is_ok()
+}
+
+/// Floating-point samples are blended as they are. A pixel on a sample is
+/// that sample, whatever its neighbour holds.
+macro_rules! float_arithmetic {
+    ($($t:ty),*) => {$(
+        impl Arith<$t> for $t {
+            #[inline]
+            fn of(s: $t) -> Self {
+                s
+            }
+
+            #[inline]
+            fn blend(a: Self, b: Self, w: u32, parts: u32) -> Self {
+                if w == 0 {
+                    a
+                } else {
+                    a + (b - a) * (w as $t / parts as $t)
+                }
+            }
+
+            #[inline]
+            fn finish(self, _: u32) -> $t {
+                self
+            }
+        }
+    )*};
+}
+
+float_arithmetic!(f32, f64);
 
 /// The requested components' planes, from
 /// [`Decoder::decode_planes`](crate::Decoder::decode_planes).
@@ -956,8 +1379,9 @@ mod tests {
         assert_eq!(p.len(), 1 << 34);
     }
 
+    /// Replicated, a pixel takes the sample at or before it.
     #[test]
-    fn upsampling_takes_the_sample_at_or_before_each_pixel() {
+    fn upsampling_repeats_samples_or_interpolates_between_them() {
         // A component subsampled by 2 over 1..8 by 1..3 of the grid: its
         // samples 1, 2 and 3 across lie at 2, 4 and 6, and its one row at
         // 2 down.
@@ -976,24 +1400,337 @@ mod tests {
             x1: 8,
             y1: 3,
         };
-        let up = p.upsample(2, 2, out).unwrap();
+        let by = Lattice::new;
+        let up = p.clone().upsample(by(2), by(2), out, false).unwrap();
         assert_eq!((up.width, up.height, up.origin()), (7, 2, (1, 1)));
         let row = [10.0, 10.0, 10.0, 20.0, 20.0, 30.0, 30.0];
         assert_eq!(up.samples, Samples::F32([row, row].concat()));
+        // Interpolated, a pixel between two samples lies half way, and
+        // one before the first or past the last takes it.
+        let up = p.upsample(by(2), by(2), out, true).unwrap();
+        assert_eq!((up.width, up.height, up.origin()), (7, 2, (1, 1)));
+        let row = [10.0, 10.0, 15.0, 20.0, 25.0, 30.0, 30.0];
+        assert_eq!(up.samples, Samples::F32([row, row].concat()));
         // A plane already of the pixels' size is kept.
-        let same = plane(&[1, 2])
-            .upsample(
-                1,
-                1,
-                Rect {
-                    x0: 0,
-                    y0: 0,
-                    x1: 2,
-                    y1: 1,
-                },
-            )
+        for interpolate in [false, true] {
+            let same = plane(&[1, 2])
+                .upsample(
+                    by(1),
+                    by(1),
+                    Rect {
+                        x0: 0,
+                        y0: 0,
+                        x1: 2,
+                        y1: 1,
+                    },
+                    interpolate,
+                )
+                .unwrap();
+            assert_eq!(same, plane(&[1, 2]));
+        }
+    }
+
+    /// A plane's samples as rows of integers.
+    fn rows(p: &Plane) -> Vec<Vec<i64>> {
+        (0..p.height)
+            .map(|y| (0..p.width).map(|x| p.get(x, y)).collect())
+            .collect()
+    }
+
+    /// `values` in rows of `width`, from the grid's origin.
+    fn grid(values: &[i32], width: u32) -> Plane {
+        Plane {
+            width,
+            height: values.len() as u32 / width,
+            ..plane(values)
+        }
+    }
+
+    /// The pixels from the origin to `(x1, y1)`.
+    fn to(x1: u32, y1: u32) -> Rect {
+        Rect {
+            x0: 0,
+            y0: 0,
+            x1,
+            y1,
+        }
+    }
+
+    /// Integers are interpolated exactly and rounded once, a half upwards
+    /// whatever the sign, along both axes at once and by any subsampling.
+    #[test]
+    fn interpolation_rounds_integers_once_and_upwards() {
+        let by = Lattice::new;
+        // Four samples at the corners of a 3 by 3 block of pixels: the
+        // middle one is their mean, 2.5, and those between two the mean of
+        // the two.
+        let up = grid(&[0, 1, 4, 5], 2)
+            .upsample(by(2), by(2), to(3, 3), true)
             .unwrap();
-        assert_eq!(same, plane(&[1, 2]));
+        assert_eq!(rows(&up), [[0, 1, 1], [2, 3, 3], [4, 5, 5]]);
+        // The same less 5: every pixel is 5 less, the halves still upwards.
+        let up = grid(&[-5, -4, -1, 0], 2)
+            .upsample(by(2), by(2), to(3, 3), true)
+            .unwrap();
+        assert_eq!(rows(&up), [[-5, -4, -4], [-3, -2, -2], [-1, 0, 0]]);
+        // By 3 across and 1 down: thirds, to the nearest.
+        let up = grid(&[0, 10, 0, 100], 2)
+            .upsample(by(3), by(1), to(4, 2), true)
+            .unwrap();
+        assert_eq!(rows(&up), [[0, 3, 7, 10], [0, 33, 67, 100]]);
+        // Samples whose sums pass 32 bits, and deeper ones whose sums pass
+        // 64, are as exact.
+        let up = grid(&[i32::MAX - 1, i32::MAX, i32::MIN, i32::MIN + 1], 2)
+            .upsample(by(2), by(1), to(3, 2), true)
+            .unwrap();
+        let (top, low) = (i64::from(i32::MAX), i64::from(i32::MIN));
+        assert_eq!(rows(&up), [[top - 1, top, top], [low, low + 1, low + 1]]);
+        let deep = Plane {
+            width: 2,
+            height: 1,
+            samples: Samples::I64(vec![i64::MAX - 1, i64::MAX]),
+            ..plane(&[])
+        };
+        let up = deep.upsample(by(255), by(255), to(256, 1), true).unwrap();
+        assert_eq!(up.get(0, 0), i64::MAX - 1);
+        assert_eq!(up.get(127, 0), i64::MAX - 1);
+        assert_eq!(up.get(128, 0), i64::MAX);
+        assert_eq!(up.get(255, 0), i64::MAX);
+    }
+
+    /// A registration offset places the samples: chroma centred among the
+    /// pixels of a 4:2:0 image lies half a pixel on, and each pixel is
+    /// then three parts its nearer sample and one its farther.
+    #[test]
+    fn interpolation_places_samples_by_their_offset() {
+        // Half a pixel, in pixels over 2^16.
+        let centred = Lattice {
+            d: 2,
+            offset: 1 << 15,
+            scale: 16,
+        };
+        let up = grid(&[0, 100, 200], 3)
+            .upsample(centred, Lattice::new(1), to(6, 1), true)
+            .unwrap();
+        assert_eq!(rows(&up), [[0, 25, 75, 125, 175, 200]]);
+        // Down as across.
+        let up = grid(&[0, 100, 200], 1)
+            .upsample(Lattice::new(1), centred, to(1, 6), true)
+            .unwrap();
+        assert_eq!(rows(&up), [[0], [25], [75], [125], [175], [200]]);
+        // A component as large as the pixels, a quarter of a pixel on:
+        // each pixel a quarter of the way back to the sample before.
+        let quarter = Lattice {
+            d: 1,
+            offset: 1 << 14,
+            scale: 16,
+        };
+        let up = grid(&[0, 100, 200], 3)
+            .upsample(quarter, Lattice::new(1), to(3, 1), true)
+            .unwrap();
+        assert_eq!(rows(&up), [[0, 75, 175]]);
+        // The offset is of the grid's points, and so half as far in the
+        // pixels of a decode at half the resolution.
+        let halved = Lattice {
+            scale: 17,
+            ..centred
+        };
+        let up = grid(&[0, 100, 200], 3)
+            .upsample(halved, Lattice::new(1), to(6, 1), true)
+            .unwrap();
+        assert_eq!(rows(&up), [[0, 38, 88, 138, 188, 200]]);
+        // Replication takes no account of it.
+        let up = grid(&[0, 100, 200], 3)
+            .upsample(centred, Lattice::new(1), to(6, 1), false)
+            .unwrap();
+        assert_eq!(rows(&up), [[0, 0, 100, 100, 200, 200]]);
+    }
+
+    /// Where pixel `u` lies among a lattice's samples: the sample at or
+    /// before it and the weight of the next, in 256ths where the samples
+    /// are offset, worked out for the one pixel alone.
+    fn place(l: Lattice, u: u32) -> (i64, u32, u32) {
+        if l.offset == 0 {
+            return (i64::from(u / l.d), u % l.d, l.d);
+        }
+        let step = i128::from(l.d) << l.scale;
+        let at = (i128::from(u) << l.scale) - i128::from(l.offset);
+        // To the nearest 256th of the samples' separation.
+        let q = (at * 512 + step).div_euclid(2 * step);
+        (q.div_euclid(256) as i64, q.rem_euclid(256) as u32, 256)
+    }
+
+    /// Whatever the plane holds, however its samples lie and wherever the
+    /// pixels do, every pixel is the blend of the four samples about it,
+    /// rounded once: in each arithmetic, over the whole and over any
+    /// rectangle of it from a plane of the samples about that alone.
+    #[test]
+    fn interpolation_blends_the_four_samples_about_each_pixel() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let offset = |d: u32, sixteenths: i64, reduce: u32| Lattice {
+            d,
+            offset: sixteenths << 12,
+            scale: 16 + reduce,
+        };
+        let cases = [
+            (Lattice::new(2), Lattice::new(2)),
+            (Lattice::new(2), Lattice::new(1)),
+            (Lattice::new(1), Lattice::new(2)),
+            (Lattice::new(3), Lattice::new(2)),
+            (Lattice::new(4), Lattice::new(4)),
+            (Lattice::new(5), Lattice::new(3)),
+            // Centred chroma, and offsets either way of each subsampling.
+            (offset(2, 8, 0), offset(2, 8, 0)),
+            (offset(2, 5, 0), offset(1, -7, 0)),
+            (offset(1, 3, 0), offset(2, -27, 1)),
+            (offset(3, -50, 0), offset(4, 61, 2)),
+            (offset(2, 31, 1), offset(3, 47, 0)),
+        ];
+        // Each with samples of 9 bits, whose blends fit 32, and of 31,
+        // whose blends do not.
+        let spreads = |case| [(case, 511u64), (case, 1 << 31)];
+        for ((lx, ly), spread) in cases.into_iter().flat_map(spreads) {
+            let (dx, dy) = (lx.d, ly.d);
+            // The image's pixels from (5, 3), and the samples they hold.
+            let image = Rect {
+                x0: 5,
+                y0: 3,
+                x1: 5 + 6 * dx + 1,
+                y1: 3 + 5 * dy + 2,
+            };
+            let all = Rect {
+                x0: image.x0.div_ceil(dx),
+                y0: image.y0.div_ceil(dy),
+                x1: image.x1.div_ceil(dx),
+                y1: image.y1.div_ceil(dy),
+            };
+            let values: Vec<i32> = (0..all.area())
+                .map(|_| ((next() % spread) as i64 - (spread / 2) as i64) as i32)
+                .collect();
+            let whole = Plane {
+                width: all.width(),
+                height: all.height(),
+                x0: all.x0,
+                y0: all.y0,
+                ..plane(&values)
+            };
+            // The sample numbered (i, j), the nearest where there is none.
+            let sample = |i: i64, j: i64| {
+                let x = i.clamp(i64::from(all.x0), i64::from(all.x1) - 1) as u32 - all.x0;
+                let y = j.clamp(i64::from(all.y0), i64::from(all.y1) - 1) as u32 - all.y0;
+                i128::from(whole.get(x, y))
+            };
+            let blend = |x: u32, y: u32| {
+                let ((i, wx, px), (j, wy, py)) = (place(lx, x), place(ly, y));
+                let (wx, px, wy, py) = (
+                    i128::from(wx),
+                    i128::from(px),
+                    i128::from(wy),
+                    i128::from(py),
+                );
+                let sum = (sample(i, j) * (px - wx) + sample(i + 1, j) * wx) * (py - wy)
+                    + (sample(i, j + 1) * (px - wx) + sample(i + 1, j + 1) * wx) * wy;
+                (2 * sum + px * py).div_euclid(2 * px * py) as i64
+            };
+            let full = whole.clone().upsample(lx, ly, image, true).unwrap();
+            for y in image.y0..image.y1 {
+                for x in image.x0..image.x1 {
+                    let got = full.get(x - image.x0, y - image.y0);
+                    assert_eq!(got, blend(x, y), "{lx:?} {ly:?} {x} {y}");
+                }
+            }
+            // The same samples in each of the other types.
+            let deep = Plane {
+                samples: Samples::I64(values.iter().map(|&s| i64::from(s) << 20).collect()),
+                ..whole.clone()
+            };
+            let up = deep.upsample(lx, ly, image, true).unwrap();
+            // Shifted up, the rounding falls 20 bits lower: within one of
+            // the blend above, shifted.
+            for (a, b) in integers(&up.samples).iter().zip(integers(&full.samples)) {
+                assert!((a - (b << 20)).abs() <= 1 << 20, "{lx:?} {ly:?} {a} {b}");
+            }
+            for float in [
+                Samples::F32(values.iter().map(|&s| s as f32).collect()),
+                Samples::F64(values.iter().map(|&s| f64::from(s)).collect()),
+            ] {
+                let single = matches!(float, Samples::F32(_));
+                let plane = Plane {
+                    samples: float,
+                    ..whole.clone()
+                };
+                let up = plane.upsample(lx, ly, image, true).unwrap();
+                let got: Vec<f64> = match &up.samples {
+                    Samples::F32(v) => v.iter().map(|&s| f64::from(s)).collect(),
+                    Samples::F64(v) => v.clone(),
+                    _ => unreachable!(),
+                };
+                // Single precision holds 24 bits of a 31-bit sample.
+                let slack = 0.5001 + if single { spread as f64 / 1e6 } else { 0.0 };
+                for (a, b) in got.iter().zip(integers(&full.samples)) {
+                    assert!((a - b as f64).abs() <= slack, "{lx:?} {ly:?} {a} {b}");
+                }
+            }
+            // Rectangles of the pixels, each from a plane of the samples
+            // about its own pixels alone.
+            for _ in 0..40 {
+                let x0 = image.x0 + next() as u32 % image.width();
+                let y0 = image.y0 + next() as u32 % image.height();
+                let part = Rect {
+                    x0,
+                    y0,
+                    x1: x0 + 1 + next() as u32 % (image.x1 - x0),
+                    y1: y0 + 1 + next() as u32 % (image.y1 - y0),
+                };
+                // From the sample at or before the first pixel to the one
+                // after the last, of those the image holds.
+                let span = |l: Lattice, from: u32, to: u32, lo: u32, hi: u32| {
+                    let first = place(l, from).0.clamp(i64::from(lo), i64::from(hi) - 1);
+                    let last = (place(l, to - 1).0 + 1).clamp(first, i64::from(hi) - 1);
+                    (first as u32, last as u32 + 1)
+                };
+                let (nx0, nx1) = span(lx, part.x0, part.x1, all.x0, all.x1);
+                let (ny0, ny1) = span(ly, part.y0, part.y1, all.y0, all.y1);
+                let mut samples = Vec::new();
+                for y in ny0..ny1 {
+                    for x in nx0..nx1 {
+                        samples.push(whole.get(x - all.x0, y - all.y0) as i32);
+                    }
+                }
+                let cut = Plane {
+                    width: nx1 - nx0,
+                    height: ny1 - ny0,
+                    x0: nx0,
+                    y0: ny0,
+                    ..plane(&samples)
+                };
+                let up = cut.upsample(lx, ly, part, true).unwrap();
+                for y in part.y0..part.y1 {
+                    for x in part.x0..part.x1 {
+                        let got = up.get(x - part.x0, y - part.y0);
+                        assert_eq!(got, blend(x, y), "{lx:?} {ly:?} {part:?} {x} {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Samples as integers, floating-point ones rounded.
+    fn integers(samples: &Samples) -> Vec<i64> {
+        (0..match samples {
+            Samples::I32(v) => v.len(),
+            Samples::I64(v) => v.len(),
+            Samples::F32(v) => v.len(),
+            Samples::F64(v) => v.len(),
+        })
+            .map(|i| samples.int(i))
+            .collect()
     }
 
     /// Each shape of one to four channels of 8 or 16 bits has one format,

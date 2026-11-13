@@ -30,8 +30,8 @@ use crate::error::Warnings;
 use crate::executor::Executor;
 use crate::limits::clear_for;
 use crate::output::{
-    self, Decoded, DecodedShape, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach,
-    Samples, SamplesMut,
+    self, Decoded, DecodedShape, Image, ImageMut, Lattice, PixelFormat, Pixels, Plane, Planes,
+    Reach, Samples, SamplesMut,
 };
 use crate::pipeline::ahead::{self, Ahead, Shared};
 use crate::pipeline::relay::{self, Crew, Pipe, Tap};
@@ -76,6 +76,7 @@ pub struct DecodeRequest<'a> {
     executor: Option<Exec<'a>>,
     srgb: bool,
     upsample: bool,
+    interpolate: bool,
 }
 
 /// An executor a request holds.
@@ -304,14 +305,76 @@ impl<'a> DecodeRequest<'a> {
 
     /// Upsamples components to the image's size at the decoded resolution.
     /// Each pixel takes the component sample at or before its reference-grid
-    /// position, clamped to the component's bounds. CRG registration offsets
-    /// are ignored.
+    /// position, clamped to the component's bounds, or, where the request
+    /// [interpolates](Self::interpolate), a blend of the samples about it.
+    /// Repeated samples take no account of CRG registration offsets.
     ///
     /// [`region`](Self::region) then uses image-pixel coordinates, and
     /// [`Decoder::decode_planes`] returns every plane at the image's size.
     #[must_use]
     pub fn upsample(mut self, upsample: bool) -> Self {
         self.upsample = upsample;
+        self
+    }
+
+    /// Interpolates between a subsampled component's samples, rather than
+    /// repeating them, where a decode [upsamples](Self::upsample) or
+    /// converts to [sRGB](Self::srgb).
+    ///
+    /// A component's samples lie on the reference grid at their index
+    /// times the subsampling (T.800 B.2). A pixel on a sample takes it,
+    /// and a pixel between samples is interpolated linearly from the two
+    /// about it along each axis, four in all: integer samples exactly,
+    /// rounded once to the nearest and a half upwards. Past a component's
+    /// first or last sample, that sample stands.
+    ///
+    /// A registration offset ([`Codestream::registration`], from CRG)
+    /// moves a component's samples by a fraction of their separation. Each
+    /// component is placed by its offset against that of the first
+    /// component asked for, whose own samples are the pixels and are never
+    /// moved; a pixel's place among offset samples is taken to the nearest
+    /// 256th of their separation. Centred chroma, a quarter of its
+    /// separation on from luma in a 4:2:0 image, then gives each pixel
+    /// three parts of its nearer sample and one of its farther.
+    ///
+    /// The picture is the smoother, and its colour lies where the samples
+    /// do: repeated, a sample is drawn as a block that reaches right of and
+    /// below it. It takes no longer than repeating. A
+    /// [`region`](Self::region) then decodes, of each subsampled
+    /// component, the samples after its last pixel that its pixels blend.
+    /// The reference image ITU-T T.803 Annex G compares a subsampled file
+    /// with repeats samples, so a decode held to its limits does not
+    /// interpolate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// // Grey at every pixel, and a second component at every other one.
+    /// let (grey, sparse) = ([0u8; 16], [0u8, 100, 0, 100]);
+    /// let planes = [
+    ///     pnj2k::ComponentRef::new(&grey[..], 4, 4, 4),
+    ///     pnj2k::ComponentRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
+    /// ];
+    /// let params = pnj2k::EncodeParams::builder().reversible(true).build()?;
+    /// let bytes = pnj2k::Encoder::new(params)
+    ///     .encode_components(&pnj2k::Components::new(4, 4, &planes))?;
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
+    /// let second = |req: &pnj2k::DecodeRequest<'_>| {
+    ///     let image = pnj2k::Decoder::new().decode(&cs, &bytes, req)?;
+    ///     let row = &image.as_u8().unwrap()[..8];
+    ///     Ok::<_, pnj2k::Error>([row[1], row[3], row[5], row[7]])
+    /// };
+    /// // The first row's second channel: its samples at 0 and 2, repeated.
+    /// let req = pnj2k::DecodeRequest::new().upsample(true);
+    /// assert_eq!(second(&req)?, [0, 0, 100, 100]);
+    /// // Interpolated, the pixel between them lies half way, and the last
+    /// // sample stands past itself.
+    /// assert_eq!(second(&req.interpolate(true))?, [0, 50, 100, 100]);
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    #[must_use]
+    pub fn interpolate(mut self, interpolate: bool) -> Self {
+        self.interpolate = interpolate;
         self
     }
 
@@ -417,6 +480,7 @@ struct CachedRequest {
     threads: usize,
     srgb: bool,
     upsample: bool,
+    interpolate: bool,
     pixels: bool,
 }
 
@@ -433,6 +497,7 @@ impl CachedRequest {
             threads: req.threads(),
             srgb: req.srgb,
             upsample: req.upsample,
+            interpolate: req.interpolate,
             pixels,
         }
     }
@@ -625,25 +690,92 @@ fn pixel_rect(reduce: u8, area: Rect) -> Rect {
 }
 
 /// Widens reference-grid `area` left and up to include the sample at or
-/// before each pixel, for every component in `comps`. At the decoded
-/// resolution, a pixel at `u` may need a sample as far back as `u - d + 1`,
-/// where `d` is the largest subsampling factor. The widened area stops at
-/// the image edge.
-fn widen_for_upsampling(siz: &Siz, comps: &Range<u16>, reduce: u8, area: Rect) -> Rect {
+/// before each pixel, for every component in `comps`, and, where pixels
+/// are interpolated (`after`), right and down to include the sample after
+/// each. At the decoded resolution, a pixel at `u` may need a sample as far
+/// back as `u - d + 1` and one as far on as `u + d - 1`, where `d` is the
+/// largest subsampling factor, and each `d` further where registration
+/// offsets place the samples (`placed`): an offset moves a component's
+/// samples by less than its own separation one way, and by less than the
+/// first component's the other. A pixel before a component's first sample
+/// takes that one, which lies less than `d` pixels past the image's first:
+/// the area reaches it. The widened area stops at the image edge.
+fn widen_for_upsampling(
+    siz: &Siz,
+    comps: &Range<u16>,
+    reduce: u8,
+    area: Rect,
+    after: bool,
+    placed: bool,
+) -> Rect {
     let (dx, dy) = comps.clone().fold((1u8, 1u8), |(x, y), c| {
         let k = siz.components[usize::from(c)];
         (x.max(k.dx), y.max(k.dy))
     });
+    let reach = |d: u8| u32::from(d) * (1 + u32::from(placed));
     let back = |edge: u32, at: u32, d: u8| -> u32 {
         let pixel = ceil_div(at, 1u64 << reduce);
-        let from = u64::from(pixel.saturating_sub(u32::from(d) - 1)) << reduce;
+        let from = u64::from(pixel.saturating_sub(reach(d) - 1)) << reduce;
         from.max(u64::from(edge)).min(u64::from(at)) as u32
+    };
+    // The area ends past its last pixel, and a component's sample at `i`
+    // is held where the area passes `i * d` on the grid at the resolution.
+    let on = |low: u32, edge: u32, at: u32, d: u8| -> u32 {
+        if d == 1 && !placed {
+            return at;
+        }
+        let first = u64::from(low) + (u64::from(d) << reduce);
+        let last = u64::from(ceil_div(at, 1u64 << reduce)).saturating_sub(1);
+        let past = if after {
+            ((last + u64::from(reach(d))) << reduce) + 1
+        } else {
+            0
+        };
+        past.max(first).min(u64::from(edge)).max(u64::from(at)) as u32
     };
     Rect {
         x0: back(siz.x0, area.x0, dx),
         y0: back(siz.y0, area.y0, dy),
-        ..area
+        x1: on(siz.x0, siz.x1, area.x1, dx),
+        y1: on(siz.y0, siz.y1, area.y1, dy),
     }
+}
+
+/// How component `c`'s samples lie among the pixels an upsampled decode
+/// gives, across and down: as far apart as it is subsampled, and, where
+/// the decode interpolates, offset as its registration (CRG, T.800 A.9.1)
+/// is against that of `first`, the first component asked for. The pixels
+/// lie where that component's samples do, so its own are never moved.
+///
+/// A registration offset is a fraction of the component's separation at
+/// full resolution; decoded at a reduction, a sample stands for the same
+/// place and the pixels are 2^`reduce` grid points apart.
+fn lattices(cs: &Codestream, req: &DecodeRequest<'_>, first: u16, c: u16) -> (Lattice, Lattice) {
+    let k = cs.siz.components[usize::from(c)];
+    let (mut x, mut y) = (Lattice::new(k.dx.into()), Lattice::new(k.dy.into()));
+    let offsets = cs.registration();
+    if let (true, Some(&own), Some(&its)) = (
+        req.interpolate,
+        offsets.get(usize::from(c)),
+        offsets.get(usize::from(first)),
+    ) {
+        let f = cs.siz.components[usize::from(first)];
+        let against = |own: u16, d: u8, its: u16, fd: u8| {
+            i64::from(own) * i64::from(d) - i64::from(its) * i64::from(fd)
+        };
+        let scale = 16 + u32::from(req.reduce);
+        x = Lattice {
+            offset: against(own.0, k.dx, its.0, f.dx),
+            scale,
+            ..x
+        };
+        y = Lattice {
+            offset: against(own.1, k.dy, its.1, f.dy),
+            scale,
+            ..y
+        };
+    }
+    (x, y)
 }
 
 /// Component `c`'s samples within `area` at the resolution decoded.
@@ -1136,6 +1268,13 @@ impl Decoder {
             }
             planes.push((rect, comp, wide));
         }
+        // The row of pixels an upsampling makes at a time, and the line
+        // of samples an interpolation blends it from, each of the widest
+        // samples.
+        if let Some(p) = pixels {
+            let each = if req.interpolate { 8 + 16 } else { 8 };
+            bytes = bytes.saturating_add((u64::from(p.width()) + 2) * each);
+        }
         bytes = bytes
             .saturating_add(chain_bytes(cs, req))
             .saturating_add(tier1_bytes(cs, req).saturating_mul(req.threads() as u64))
@@ -1186,10 +1325,10 @@ impl Decoder {
         if let Some(out) = pixels {
             planes = planes
                 .into_iter()
-                .zip(comps)
+                .zip(comps.clone())
                 .map(|(p, c)| {
-                    let k = siz.components[usize::from(c)];
-                    p.upsample(k.dx.into(), k.dy.into(), out)
+                    let (x, y) = lattices(cs, req, comps.start, c);
+                    p.upsample(x, y, out, req.interpolate)
                 })
                 .collect::<Result<_, _>>()?;
         }
@@ -2783,7 +2922,11 @@ fn requested(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<(Range<u16>, Re
     }
     let mut area = decode_area(&cs.siz, req, usize::from(comps.start))?;
     if req.upsamples() && req.region.is_some() {
-        area = widen_for_upsampling(&cs.siz, &comps, req.reduce, area);
+        let placed = comps.clone().any(|c| {
+            let (x, y) = lattices(cs, req, comps.start, c);
+            x.offset != 0 || y.offset != 0
+        });
+        area = widen_for_upsampling(&cs.siz, &comps, req.reduce, area, req.interpolate, placed);
     }
     let empty = || {
         comps

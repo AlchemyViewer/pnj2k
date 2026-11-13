@@ -278,7 +278,27 @@ decoded without the others its colour transform joins, and for planes,
 the lines are copied out of the chains and the transform runs on the
 copies in place.
 
-Upsampling replicates samples to the image's dimensions. For sRGB output,
+Upsampling brings each subsampled component's plane to the image's
+dimensions (`Plane::upsample` in `output.rs`), a row of pixels at a time
+in a buffer that is then copied out, so that the plane's memory is written
+once and in order. Repeated, a row is made once for each line of samples.
+Interpolated, a line of samples is first blended down the columns of the
+two lines the row lies between, and the row then blended along it: the
+pixels of a component subsampled by 1 or 2 across in a loop over pairs of
+samples, any other from a table of each pixel's place among the samples,
+which repeats with the subsampling. Integers are summed as sample times
+weight and rounded once, in 32 bits wherever the plane's largest sample
+leaves the sums room. A registration offset (CRG) moves a component's
+samples against the first component's, whose samples the pixels are; the
+weights are then 256ths. The usual case has a form of its own
+(`interpolate_halves`): samples 1 or 2 pixels apart each way, with no
+offset and sums that fit 32 bits, where every weight is a whole or a half
+and a pixel is a sum and a shift. A compiler makes vector instructions of
+those for any processor, which it does not of 32-bit multiplications by
+weights it learns as it runs. Upsampling then costs what writing the
+planes costs, interpolated or repeated.
+
+For sRGB output,
 palette lookup and channel definitions first form the channels. `colour.rs`
 then converts sYCC or a restricted ICC profile to sRGB using `f64`.
 `colour/icc.rs` parses the profiles.

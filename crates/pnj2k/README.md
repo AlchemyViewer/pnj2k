@@ -295,7 +295,9 @@ definitions. `DecodeRequest::srgb` converts a JP2 file's colours to sRGB,
 and grey to sRGB's greyscale, from sYCC and from the restricted ICC
 profiles (monochrome and three-component matrix-based input and display
 profiles), with subsampled components upsampled first, as ITU-T T.803
-Annex G tests a JP2 reader; `DecodeRequest::upsample` upsamples alone.
+Annex G tests a JP2 reader; `DecodeRequest::upsample` upsamples alone,
+and `DecodeRequest::interpolate` has either interpolate between a
+subsampled component's samples rather than repeat them.
 Without them, a decode gives the channels as the file holds them.
 
 ## Known limits
@@ -311,8 +313,11 @@ Without them, a decode gives the channels as the file holds them.
   highest compliance class asks a decoder for 30.
 - A conversion to sRGB reads the colour spaces T.800 Annex I defines;
   other enumerated spaces, such as JPX's, and other ICC profiles are
-  refused with `Error::Unsupported`. Upsampling replicates samples and
-  ignores component registration (CRG) offsets.
+  refused with `Error::Unsupported`.
+- Upsampling repeats samples, or with `DecodeRequest::interpolate`
+  interpolates linearly between them, each component placed by its
+  registration (CRG) offset against the first's. No longer filter is
+  offered, and repeated samples take no account of the offsets.
 - Interleaved encoding accepts 8-bit pixels with 1 to 16 channels, up to
   32,768 samples per side. `Encoder::encode_components` accepts planar
   components of 1 to 38 bits, signed or unsigned, subsampled and offset

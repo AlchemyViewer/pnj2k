@@ -124,11 +124,30 @@
  * `pnj2k_decode_params.flags`: upsamples subsampled components.
  *
  * Components subsampled on the reference grid are brought to the image's
- * size, each pixel taking the sample at or before it, so that they decode
- * to one image; the region is then in the image's pixels, and
+ * size, each pixel taking the sample at or before it, or, with
+ * `PNJ2K_INTERPOLATE`, a blend of the samples about it, so that they
+ * decode to one image; the region is then in the image's pixels, and
  * `pnj2k_decode_planes` gives every plane at the image's size.
  */
 #define PNJ2K_UPSAMPLE 16
+
+/**
+ * `pnj2k_decode_params.flags`: interpolates between a subsampled
+ * component's samples, where `PNJ2K_UPSAMPLE` or `PNJ2K_SRGB` upsamples
+ * it, rather than repeating them.
+ *
+ * A sample lies on the reference grid at its index times the
+ * subsampling, moved by the component's registration offset (CRG)
+ * against the first component's. A pixel on a sample takes it, and one
+ * between samples is interpolated linearly from the four about it:
+ * integers exactly, rounded once to the nearest and a half upwards. Past a
+ * component's first or last sample, that sample stands. The picture is
+ * the smoother, at no more time than repeating takes. The reference image
+ * ITU-T T.803 Annex G compares a subsampled file with repeats samples,
+ * so a decode held to its limits leaves this out. Without `PNJ2K_UPSAMPLE`
+ * or `PNJ2K_SRGB` it does nothing.
+ */
+#define PNJ2K_INTERPOLATE 32
 
 /**
  * The alignment of the memory a decoder or encoder allocates for the
@@ -1162,8 +1181,8 @@ typedef struct pnj2k_decode_params {
   uint32_t format;
   /**
    * `PNJ2K_FLIP_ROWS`, `PNJ2K_FLOATING_POINT`, `PNJ2K_FLOAT_PLANES`,
-   * `PNJ2K_SRGB` and `PNJ2K_UPSAMPLE`, or'd. Any other bit, an encode
-   * flag's included, is `PNJ2K_INVALID_ARGUMENT`.
+   * `PNJ2K_SRGB`, `PNJ2K_UPSAMPLE` and `PNJ2K_INTERPOLATE`, or'd. Any
+   * other bit, an encode flag's included, is `PNJ2K_INVALID_ARGUMENT`.
    */
   uint32_t flags;
   /**
@@ -2673,7 +2692,8 @@ void pnj2k_image_free(struct pnj2k_image *image);
  *
  * Each component keeps its precision and signedness, without scaling to a
  * pixel format. Planes use the component's size, or the image's size with
- * `PNJ2K_UPSAMPLE`. Samples of the reversible wavelet are exact. The
+ * `PNJ2K_UPSAMPLE`. Samples of the reversible wavelet are exact, but for
+ * those `PNJ2K_INTERPOLATE` makes between a component's own. The
  * irreversible wavelet of components of up to 8 bits runs in 16-bit fixed
  * point unless `PNJ2K_FLOATING_POINT` asks for floating point.
  * `*out` is set to the planes, or to NULL on every failure; free them with

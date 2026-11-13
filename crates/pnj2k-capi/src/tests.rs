@@ -892,7 +892,7 @@ fn bad_requests_are_refused() {
         unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), p, &raw mut img) }
     };
     let mut p = params();
-    p.flags = 32;
+    p.flags = 64;
     assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_ARGUMENT);
     p = params();
     p.format = 9;
@@ -2358,8 +2358,12 @@ fn bad_encode_arguments_are_refused() {
 /// flag of the same value.
 #[test]
 fn encode_and_decode_flags_are_apart() {
-    let decode =
-        PNJ2K_FLIP_ROWS | PNJ2K_FLOATING_POINT | PNJ2K_FLOAT_PLANES | PNJ2K_SRGB | PNJ2K_UPSAMPLE;
+    let decode = PNJ2K_FLIP_ROWS
+        | PNJ2K_FLOATING_POINT
+        | PNJ2K_FLOAT_PLANES
+        | PNJ2K_SRGB
+        | PNJ2K_UPSAMPLE
+        | PNJ2K_INTERPOLATE;
     let encode = PNJ2K_ENCODE_REVERSIBLE
         | PNJ2K_ENCODE_FLIP_ROWS
         | PNJ2K_ENCODE_PACKET_LENGTHS
@@ -2374,6 +2378,7 @@ fn encode_and_decode_flags_are_apart() {
         PNJ2K_FLOAT_PLANES,
         PNJ2K_SRGB,
         PNJ2K_UPSAMPLE,
+        PNJ2K_INTERPOLATE,
     ] {
         let p = pnj2k_encode_params {
             flags: flag,
@@ -2402,6 +2407,45 @@ fn encode_and_decode_flags_are_apart() {
             unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), &raw const p, &raw mut img) };
         assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{flag:#x}");
     }
+}
+
+/// `PNJ2K_INTERPOLATE` blends a subsampled component's samples where
+/// `PNJ2K_UPSAMPLE` repeats them, and without it upsamples nothing.
+#[test]
+fn interpolate_blends_the_samples_upsample_repeats() {
+    // Grey at every pixel of 4 by 4, and a second component at every
+    // other one each way.
+    let (grey, sparse) = ([0u8; 16], [0u8, 100, 0, 100]);
+    let planes = [
+        pnj2k::ComponentRef::new(&grey[..], 4, 4, 4),
+        pnj2k::ComponentRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
+    ];
+    let lossless = pnj2k::EncodeParams::builder()
+        .reversible(true)
+        .build()
+        .unwrap();
+    let data = pnj2k::Encoder::new(lossless)
+        .encode_components(&pnj2k::Components::new(4, 4, &planes))
+        .unwrap();
+    let dec = Dec::new();
+    let decode = |flags: u32| {
+        let mut out = [0u8; 32];
+        let mut p = params();
+        p.flags = flags;
+        let mut img = image(&mut out);
+        // SAFETY: valid decoder, data, params and image.
+        let s =
+            unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), &raw const p, &raw mut img) };
+        // The first row's second channel.
+        (s, (img.width, img.stride), [out[1], out[3], out[5], out[7]])
+    };
+    assert_eq!(decode(PNJ2K_UPSAMPLE), (PNJ2K_OK, (4, 8), [0, 0, 100, 100]));
+    assert_eq!(
+        decode(PNJ2K_UPSAMPLE | PNJ2K_INTERPOLATE),
+        (PNJ2K_OK, (4, 8), [0, 50, 100, 100])
+    );
+    // Components of two sizes make no pixels until they are upsampled.
+    assert_eq!(decode(PNJ2K_INTERPOLATE).0, PNJ2K_INVALID_REQUEST);
 }
 
 /// An encode checks `out` before it encodes: a NULL or malformed `out`,

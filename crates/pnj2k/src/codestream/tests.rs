@@ -2118,6 +2118,56 @@ fn main_header_segments_in_a_tile_part_header_are_misplaced() {
     }
 }
 
+/// A main header's CRG gives each component's registration offset, Xcrg
+/// then Ycrg (T.800 Table A.42). One that does not hold an offset for
+/// each component, or a second one, is left unread: the offsets change no
+/// sample, and a decode places every component where the grid does.
+#[test]
+fn registration_offsets_are_read_from_crg() {
+    let two = [0, 1, 0x80, 0, 0xFF, 0xFF, 0, 0];
+    let b = codestream(2, &[BOTH[0], BOTH[1], (markers::CRG, &two)], &[]);
+    assert_eq!(strict(&b).registration(), [(1, 0x8000), (0xFFFF, 0)]);
+    assert_eq!(strict(&codestream(2, &BOTH, &[])).registration(), []);
+    let found = |b: &[u8], nth: usize| {
+        let at = |i: usize| b[i..].starts_with(&markers::CRG.to_be_bytes());
+        (0..b.len()).filter(|&i| at(i)).nth(nth).unwrap()
+    };
+    // Offsets for one component, or for three, of two.
+    for body in [&two[..4], &[0; 12]] {
+        let b = codestream(2, &[BOTH[0], BOTH[1], (markers::CRG, body)], &[]);
+        let want = Warning::BadSegmentLength {
+            code: markers::CRG,
+            offset: found(&b, 0),
+        };
+        let cs = lenient(&b);
+        assert_eq!(cs.warnings(), std::slice::from_ref(&want));
+        assert_eq!(cs.registration(), []);
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(want)
+        );
+    }
+    // A second one: the first one's offsets stand.
+    let main = [
+        BOTH[0],
+        (markers::CRG, &two[..]),
+        BOTH[1],
+        (markers::CRG, &[0; 8]),
+    ];
+    let b = codestream(2, &main, &[]);
+    let want = Warning::DuplicateSegment {
+        code: markers::CRG,
+        offset: found(&b, 1),
+    };
+    let cs = lenient(&b);
+    assert_eq!(cs.warnings(), std::slice::from_ref(&want));
+    assert_eq!(cs.registration(), [(1, 0x8000), (0xFFFF, 0)]);
+    assert_eq!(
+        Codestream::parse(&b, Mode::Strict).unwrap_err(),
+        Error::Strict(want)
+    );
+}
+
 /// A tile-part header's PPT and PLT are not a main header's (T.800 Table
 /// A.2): there each is skipped, and the segment before it keeps its
 /// length, whether the header's last or not.

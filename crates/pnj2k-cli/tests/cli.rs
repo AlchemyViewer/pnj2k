@@ -1389,6 +1389,39 @@ fn encode_reads_pgx_components() {
 /// bounds, so the bound is on its scanlines as the file holds them: a
 /// 4096 x 4096 one-bit greyscale PNG of a few kilobytes encodes. A side
 /// past what the encoder takes is refused before the image is read.
+/// `--interpolate` blends a subsampled component's samples where
+/// `--upsample` repeats them.
+#[test]
+fn decode_interpolates_what_upsample_repeats() {
+    let dir = scratch("interpolate");
+    let (a, b, j2c) = (dir.join("a.pgx"), dir.join("b.pgx"), dir.join("out.j2c"));
+    write_pgx(&a, 4, 4, 8, false, &[0; 16]);
+    write_pgx(&b, 2, 2, 8, false, &[0, 100, 0, 100]);
+    let out = pnj2k([
+        "encode",
+        "--component",
+        path_str(&a),
+        "--component",
+        path_str(&b),
+        "-o",
+        path_str(&j2c),
+        "--lossless",
+    ]);
+    assert_exit(&out, 0);
+    let pam = dir.join("out.pam");
+    for (flags, row) in [
+        (&["--upsample"][..], [0, 0, 100, 100]),
+        (&["--upsample", "--interpolate"], [0, 50, 100, 100]),
+    ] {
+        let args = ["decode", path_str(&j2c), "-o", path_str(&pam)];
+        assert_exit(&pnj2k(args.iter().chain(flags)), 0);
+        let (w, h, channels, samples) = read_netpbm(&pam);
+        assert_eq!((w, h, channels), (4, 4, 2));
+        // The first row's second channel.
+        assert_eq!([samples[1], samples[3], samples[5], samples[7]], row);
+    }
+}
+
 #[test]
 fn encode_reads_one_bit_pngs_and_refuses_sides_past_the_encoders() {
     let dir = scratch("onebit");

@@ -126,9 +126,16 @@ The claim requires `srgb`. This option upsamples components to the image
 size, converts sYCC and restricted ICC profiles to sRGB, and converts grey
 to sRGB greyscale. Without it, decoding applies palettes and channel
 definitions but does not upsample or convert colour, which Annex G does
-not test. Upsampling ignores component registration offsets from CRG.
-Each pixel uses its component's sample at or before that pixel on the
-reference grid.
+not test. Each pixel uses its component's sample at or before that pixel
+on the reference grid, whatever registration offsets CRG gives.
+
+`DecodeRequest::interpolate` (`PNJ2K_INTERPOLATE`, `--interpolate`)
+interpolates between a subsampled component's samples instead, and places
+them by the CRG offsets. T.803 G.3 leaves the upsampling method open, and
+T.800 A.9.1 has CRG change nothing a decoder decodes, but the claim is
+made without the option: `file3.jp2`, the one file of the nine with
+subsampled components, then differs from its reference image by up to 110,
+since the reference repeats samples. The other eight are as above.
 
 ## HTJ2K and JPH
 

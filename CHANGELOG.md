@@ -37,7 +37,14 @@ The first release.
   depth. Opacity is unchanged. The first colour specification box is used.
 - `DecodeRequest::upsample`: subsampled components upsampled to the
   image's size, so that `decode` and `decode_into` take them; implied by
-  `srgb`.
+  `srgb`. Each pixel repeats the sample at or before it, which is what
+  the reference images of ITU-T T.803 Annex G hold.
+- `DecodeRequest::interpolate` (`PNJ2K_INTERPOLATE` in C, `pnj2k decode
+  --interpolate`): an upsampled component interpolated linearly between
+  its samples rather than repeated, integers exactly and rounded once,
+  in no more time than repeating takes. Each component is placed by its
+  registration offset (CRG) against the first's, which
+  `Codestream::registration` gives.
 - `DecodeRequest::executor`, `Executor` and `ScopedThreads`: a decode
   spread over threads, its code-blocks decoded ahead of the transform and
   each component's transform run ahead of the output, its pixels, warnings
