@@ -276,14 +276,16 @@ assert_eq!(image.width(), 256);
 
 # Known limits
 
-- Part 2 marker segments and capabilities, HTJ2K (Part 15)
-  tile-components that mix HT code-blocks with Part 1's, and JPEG 2000
+- Part 2 marker segments and capabilities, and JPEG 2000
   files whose file type box lists neither JP2 nor JPH (Motion JPEG 2000,
   JPX files that are not JP2 compatible) are refused with
   [`Error::Unsupported`], which names what the data needs.
-- An HT code-block ([`BlockStyle::HT`]) is encoded in one quality layer,
-  and decoded from the last of its HT sets within the layers a decode
-  takes.
+- An HT code-block's passes come in sets that each code it over again, so
+  quality layers cost HTJ2K what they do not cost Part 1. An encode
+  writes each code-block's one HT set whole in one layer, which every
+  decoder reads, or lets a layer send another ([`HtSets::Multiple`]), which few
+  do. A decode takes the last of a code-block's HT sets within the layers
+  it takes.
 - A code-block of more than 62 bit-planes, which only a large
   region-of-interest shift can give, decodes its 62 most significant
   planes and drops the passes of the rest, as T.803 A.1.6 allows: its

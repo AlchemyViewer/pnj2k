@@ -40,14 +40,14 @@ Formula G-3 or G-9, B.2.3.1.2), rounds, clips and shifts to at most 8 bits
 
 | Cclass | J2K Profile-0 | J2K Profile-1 | HTJ2K DS0-HT | HTJ2K DS0-HM | HTJ2K DS1-HT | HTJ2K DS1-HM |
 |---|---|---|---|---|---|---|
-| Cclass 0 / Cclass 0h | Supported | Supported | Supported | Not supported | Supported | Not supported |
-| Cclass 1 / Cclass 1h | Supported | Supported | Supported | Not supported | Supported | Not supported |
-| Cclass 2 / Cclass 2h | No test suite (below) | No test suite (below) | No test suite (below) | Not supported | No test suite (below) | Not supported |
+| Cclass 0 / Cclass 0h | Supported | Supported | Supported | Supported | Supported | Supported |
+| Cclass 1 / Cclass 1h | Supported | Supported | Supported | Supported | Supported | Supported |
+| Cclass 2 / Cclass 2h | No test suite (below) | No test suite (below) | No test suite (below) | No test suite (below) | No test suite (below) | No test suite (below) |
 
 | File format | |
 |---|---|
 | JP2 file | Supported, with `DecodeRequest::srgb` on ([JP2 files](#jp2-files)) |
-| JPH file | Read; no claim made ([HTJ2K and JPH](#htj2k-and-jph)) |
+| JPH file | Supported ([HTJ2K and JPH](#htj2k-and-jph)) |
 
 ## J2K Profile-0 and Profile-1, Cclass 0 and Cclass 1
 
@@ -139,33 +139,36 @@ since the reference repeats samples. The other eight are as above.
 
 ## HTJ2K and JPH
 
-HTJ2K codestreams (ITU-T T.814 | ISO/IEC 15444-15) whose tile-components
-each hold code-blocks of one kind decode: the derived sets DS0-HT and
-DS1-HT of T.803 Table 1, at an MMAGB limit of 62 bit-planes, which takes
-every test codestream. `crates/pnj2k/tests/conformance.rs` holds the
-codestreams of T.803's BSETs (C.2.1.1 and C.2.2.1) to the references and
-limits of the Part 1 streams they were transcoded from, in lenient and in
-strict mode:
+HTJ2K codestreams (ITU-T T.814 | ISO/IEC 15444-15) decode, whether a
+tile-component's code-blocks are all of one kind or of both: the derived
+sets DS0-HT, DS0-HM, DS1-HT and DS1-HM of T.803 Table 1, at an MMAGB
+limit of 62 bit-planes, which takes every test codestream.
+`crates/pnj2k/tests/conformance.rs` holds the 40 codestreams of T.803's
+BSETs (C.2.1.1 and C.2.2.1), the three of both kinds of code-block among
+them, to the references and limits of the Part 1 streams they were
+transcoded from, in lenient and in strict mode:
 
-- Cclass 1h: all 37 codestreams, each component within Table C.6 or C.7's
+- Cclass 1h: every codestream, each component within Table C.6 or C.7's
   limits and what Table C.1bis or C.4bis adds for the passes its
   transcoding dropped.
-- Cclass 0h: the codestream of each BSET with the largest MAGB, which is
-  the one a decoder of this precision is tested on (T.803 B.2), within
-  Tables C.1 and C.4's limits. `ds0_ht_03_b11` and `ds0_ht_15_b11`, of a
-  smaller MAGB, drop passes from a region of interest that the class 0
-  reference is cropped to, and are 0.43 in mean squared error there
-  against an allowance of 0.15, which their error over the whole
-  component, 0.11, is within.
+- Cclass 0h: the codestream of each BSET with the largest MAGB, of HT
+  code-blocks alone and of both kinds, which is the one a decoder of this
+  precision is tested on (T.803 B.2), within Tables C.1 and C.4's limits.
+  `ds0_ht_03_b11` and `ds0_ht_15_b11`, of a smaller MAGB, drop passes
+  from a region of interest that the class 0 reference is cropped to, and
+  are 0.43 in mean squared error there against an allowance of 0.15,
+  which their error over the whole component, 0.11, is within.
+
+T.803 gives DS1-HM no codestreams of its own: a decoder that claims it
+is tested on DS1-HT's and DS0-HM's (E.1).
+
+The codestreams whose transcoding lost nothing decode to the samples the
+Part 1 streams decode to, the mixed ones among them.
 
 The codestreams are the JPEG committee's, at
-<https://gitlab.com/wg1/htj2k-codestreams>; `PNJ2K_HTJ2K_CONFORMANCE`
-names a clone of it. `cargo xtask conformance` does not fetch them.
-
-The derived sets DS0-HM and DS1-HM, whose tile-components mix HT
-code-blocks with Part 1's (a code-block style with bits 6 and 7 both set,
-T.814 A.4), are not supported: the three such codestreams of the BSETs
-fail with `Error::Unsupported`, as the same test checks.
+<https://gitlab.com/wg1/htj2k-codestreams>; `cargo xtask testdata`
+fetches them at a pinned commit, and `PNJ2K_HTJ2K_CONFORMANCE` names
+them.
 
 A decoder takes one HT set of a code-block (T.814 7.1.1), and pnj2k takes
 the last that has a cleanup pass within the layers decoded: of a
@@ -174,15 +177,23 @@ codestream that holds several, the most precise.
 JPH files (T.814 Annex D) are read as JP2 files are, with the JPH brand,
 colour specifications of methods 3 and 5, a header with no colour
 specification where its colour space is unknown, and JPH's channel
-definitions. T.803's 20 JPH test files parse in strict mode, and
-`file10_b12.jph` decodes to its five reference components exactly. No
-claim is made for them: `DecodeRequest::srgb` converts a parameterised
-colour space only where it is sRGB's, and the conversion of the others to
-their reference images is untested.
+definitions. T.803 asks a JPH reader to parse the format's boxes and to
+pass the codestream's tests, and not to interpret colour (G.1).
+`tests/jp2_reader.rs` holds its 20 JPH files (G.5) to that: each parses
+in strict mode and decodes; of the first nine, which are the JP2 files
+with their codestreams transcoded, those transcoded without loss convert
+to sRGB within Table G.1's peak error of the JP2 references, within 1 of
+4; and the tenth, of four channels of an application's own colours and
+one of opacity with no colour specification, decodes to its components'
+references exactly. `DecodeRequest::srgb` converts a parameterised
+colour space for H.273's standard dynamic range code points; that
+conversion has no reference images and is tested against the formulae.
 
-The nonregression test decodes OpenJPEG's HTJ2K codestreams and JPH file,
-and against OpenJPH 0.33.0 the lossless ones decode to its samples exactly
-and the lossy one within one code value in floating point.
+Against other decoders: the nonregression test decodes OpenJPEG's HTJ2K
+codestreams and JPH file, to OpenJPEG 2.5.4's samples; pnj2k and OpenJPH
+0.33.0 decode each other's encodes alike (`pnj2k-oracle`'s
+`tests/openjph.rs`); and the HTJ2K reference software decodes pnj2k's
+lossless encodes of several layers to the image.
 
 ## Encoder
 
@@ -201,6 +212,7 @@ preset. Validation uses the following tests and decoders:
   in strict mode too.
 - `tests/encode_params.rs` encodes valid combinations of the encoder's
   parameters (tiles and tile-parts, levels, code-blocks and every style,
+  HT code-blocks among them,
   precincts, progressions and their changes, quantisation, per component,
   layers of every kind, every optional marker, profiles, regions of
   interest, component registration, images of 1 to 38 bits anywhere on
@@ -234,6 +246,16 @@ test draws, which its twin passes over:
 | A region of interest over code-blocks coded with bypass | codes passes without the arithmetic coder from the block's planes less the shift | D.6 counts from the first plane coded |
 | Code-blocks of more than 30 bit-planes with the region of interest's shift | refuses them | Part 1 bounds the shift at 255 (37 in Profiles 0 and 1) |
 | Samples of more than 16 bits | holds them in 32 bits, its 9/7 in `f32` | Part 1 takes up to 38 bits |
+| HT code-blocks a region of interest shifts | refuses them | T.814 A.5 allows a shift of up to 37 |
+
+Of an HT code-block, OpenJPEG reads one HT set, from one packet: it
+refuses a code-block of more passes than a set's three, and takes a
+refinement pass that a later packet brings for more of the cleanup
+segment. The cases write each code-block's one HT set whole in one layer
+(`HtSets::Single`), which it reads; OpenJPH reads one quality layer, and
+the HTJ2K reference software one set of a code-block. A codestream of
+several sets to a code-block (`HtSets::Multiple`) has been decoded by
+pnj2k alone.
 
 The encoder also works around OpenJPEG's ROI magnitude comparison.
 OpenJPEG compares doubled decoded magnitudes against 2^s for ROI shift s.

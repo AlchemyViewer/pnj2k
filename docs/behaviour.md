@@ -206,7 +206,10 @@ bounds allow:
   and the shift at most 255), decodes its 62 most significant planes, in
   either mode and with no warning: the passes of the planes below them
   are dropped, and its coefficients are reconstructed at the middle of
-  the interval the planes decoded leave. A.1.6 asks a decoder only for
+  the interval the planes decoded leave. An HT code-block's cleanup pass
+  codes every plane down to its own together, so one that lies below
+  those kept is read whole and its magnitudes cut to them. A.1.6 asks a
+  decoder only for
   the passes of a code-block's most significant M bit-planes, M being 30
   in the highest class. A coefficient of the region keeps every bit it
   has, since its bits lie in the code-block's top Mb planes.
@@ -340,16 +343,29 @@ In lenient mode:
   (`Warning::TooManyPasses`). A wrong segmentation symbol ends the
   code-block's decoding at that bit-plane
   (`Warning::BadSegmentationSymbol`).
-- **HT code-blocks.** An HT code-block's data that is not as T.814 clause
-  7 has it leaves the code-block's coefficients all zero
-  (`Warning::BadHtCodeBlock`): a cleanup segment too short or too long,
-  or whose last two bytes give an impossible length for its MEL and VLC
-  byte-streams; a bit-stream that runs out; a magnitude wider than the
-  code-block's bit-planes; or first bytes in passes that do not end with
-  a cleanup pass. T.814 gives such data no meaning, and what part of it
-  decoded is not kept. HT code-blocks that neither Rsiz's bit 14 nor a
-  CAP marker segment declares (T.814 A.2, A.3) are decoded all the same
-  (`Warning::HtNotDeclared`).
+- **HT code-blocks.** A decoder takes one HT set of a code-block (T.814
+  7.1.1), the last that has a cleanup pass within the layers decoded.
+  Where that set's cleanup segment is not as clause 7 has it, the last
+  set before it that is takes its place, and with none the code-block's
+  coefficients are all zero (`Warning::BadHtCodeBlock` either way): a
+  cleanup segment too short or too long, or whose last two bytes give an
+  impossible length for its MEL and VLC byte-streams; a bit-stream that
+  runs out; a magnitude wider than the code-block's bit-planes; or first
+  bytes in passes that do not end with a cleanup pass. T.814 gives such
+  data no meaning, and what part of it decoded is not kept. HT
+  code-blocks that neither Rsiz's bit 14 nor a CAP marker segment
+  declares (T.814 A.2, A.3) are decoded all the same
+  (`Warning::HtNotDeclared`). A CPF marker segment's corresponding
+  profile is reported (`Info::corresponding_profile`) and the codestream
+  not held to it.
+- **Tile-components of both kinds of code-block** (code-block style bits
+  6 and 7, T.814 Table A.4). A code-block's first codeword segment that
+  holds bytes tells its kind: an HT code-block's ends with a cleanup pass
+  and holds more than one byte, in a length of more than three bits that
+  begins with a 0, and any other is of Part 1's passes. Passes of no
+  bytes before it count as Part 1's, and a code-block that no segment of
+  bytes tells the kind of decodes to zeros, as an HT code-block of
+  placeholder passes does.
 - **Colour transforms.** Where the three components a colour transform
   joins differ in their samples, in number or in place on the reference
   grid, or in wavelet, or the image has fewer than three, the transform is
@@ -403,9 +419,9 @@ In lenient mode:
   changes nothing decoded and is skipped as an unknown marker; a SIZ whose
   Rsiz sets bit 15 with any of the capability bits 0 to 11; Part 2 values
   in Part 1's own segments (wavelet kernels, array-based component
-  transforms, quantisation and region-of-interest styles); a
-  tile-component of both HT code-blocks and Part 1's (Part 15's code-block
-  style bit 7); a CAP marker segment that flags a part other than Part 15
+  transforms, quantisation and region-of-interest styles); Part 15's
+  code-block style bit 7 without its bit 6; a CAP marker segment that
+  flags a part other than Part 15
   (`Error::Unsupported`, naming what the data needs).
 - **Other file formats.** A JP2 file's file type box must name JP2 as its
   brand or in its compatibility list (I.5.2), or JPH, which makes it a JPH

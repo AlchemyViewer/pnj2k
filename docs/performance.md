@@ -462,4 +462,78 @@ dB lower PSNR, with SSIMULACRA 2 as high or higher; with two levels
 discarded they scored higher at every target. One texture reaches a
 2,048,000-byte layer; it is left out of the tables.
 
+## HT code-blocks
+
+HTJ2K's block coder (ITU-T T.814) trades bytes for speed. Neither of
+pnj2k's HT coders has vector code yet, and these figures are a first
+measure, not a tuned one.
+
+### Three textures, coded alone
+
+Three of the sample's larger textures, the 3rd, 20th and 38th by file
+size (`a214f2a1`, `66c2ddb8` and `361940c6`), two of 2048 by 2048 and
+one of 1024 by 2048, 10.5 megapixels of RGB, each decoded and coded
+again as Part 1's code-blocks
+and as HT ones, lossless and in one layer of an eighth of the raw
+image. The command-line tool was timed whole, reading and writing its
+files, the best of five runs of each, unpinned, with other work running.
+Measured at commit de1fc34 on 2026-11-14 with rustc 1.99.1, on the
+machine of the decoding numbers:
+
+| Code-blocks | Encode, MP/s | Decode on one thread, MP/s | Decode on every thread, MP/s | Bytes |
+|---|---|---|---|---|
+| Part 1, lossless | 11.6 | 17.9 | 119 | 11,882,113 |
+| HT, lossless | 21.3 | 32.0 | 129 | 12,841,087 |
+| Part 1, an eighth | 15.8 | 40.3 | 151 | 3,932,137 |
+| HT, an eighth | 11.2 | 41.3 | 135 | 3,932,158 |
+
+Lossless, HT coded and decoded 1.8 times Part 1's megapixels per second
+on one thread, in 8% more bytes. At an eighth of the raw image the
+decodes took the same time, where the wavelet and the files are most of
+it, and the HT encode was the slower: an HT set codes its block over
+again, so the encoder codes the sets its estimate puts near the last
+layer's threshold, three or so to a block, each with its two refinement
+passes, where Part 1's coder stops at the pass the layer ends with.
+
+The quality at that size, as PSNR over the three channels, in one layer
+and in three of a hundredth, a thirtieth and an eighth of the raw image:
+
+| Code-blocks | 1/100 | 1/30 | 1/8 |
+|---|---|---|---|
+| Part 1, one layer each | 23.4, 40.3, 23.7 | 27.3, 44.5, 30.1 | 35.3, 56.6, 53.4 |
+| HT, one layer each | 23.2, 40.1, 23.4 | 27.1, 44.2, 29.7 | 34.6, 54.7, 50.3 |
+| Part 1, three layers | 23.4, 40.3, 23.7 | 27.3, 44.5, 30.1 | 35.3, 56.6, 53.4 |
+| HT, three layers, one set to a block | 21.3, 37.6, 19.6 | 24.7, 41.9, 23.2 | 34.5, 54.7, 50.0 |
+| HT, three layers, several sets | 23.2, 40.1, 23.4 | 26.6, 43.5, 28.7 | 32.1, 50.5, 45.3 |
+
+In one layer HT was 0.2 to 0.4 dB below Part 1 at the smaller sizes and
+0.8 to 3.1 dB below at an eighth, where a texture is near lossless and a
+decibel is few bytes. Part 1's layers cost it nothing. HT's cost it the
+first layers or the last: written with one set to a block
+(`HtSets::Single`), the last layer is one layer's, and the layers before
+it hold whole blocks or none, 2 to 7 dB below a layer of their size;
+written with several (`HtSets::Multiple`), the first layer is one
+layer's, and the last 2.4 to 5 dB below.
+
+### The sample, with the preset
+
+`encode_quality --time` over every fifth texture of the sample, as
+[Encoding speed](#encoding-speed) has it, with `+ht` for HT code-blocks:
+the Second Life preset's layers and quality cap, unpinned, with other
+work running, at the same commit and date.
+
+| Encoder | MP/s |
+|---|---|
+| pnj2k, Second Life preset | 20.4 |
+| the same, HT code-blocks | 11.0 |
+| the same, HT code-blocks of several sets | 7.5 |
+| pnj2k, the preset lossless | 13.3 |
+| the same, HT code-blocks | 21.2 |
+
+The preset's last lossy layer is an eighth of the raw image, and its
+first layers are 600 and 2000 bytes, which a viewer fetches first: with
+one set to a block those layers were 8.6 and 11.4 dB below Part 1's, and
+with several 4.5 and 6.3 dB. HT code-blocks are for images decoded
+whole.
+
 [fearless_simd]: https://crates.io/crates/fearless_simd

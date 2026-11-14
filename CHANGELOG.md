@@ -100,21 +100,26 @@ The first release.
 - HTJ2K (ITU-T T.814 | ISO/IEC 15444-15): codestreams of HT code-blocks,
   declared by Rsiz and a CAP marker segment, decode, with T.814's
   significance propagation and magnitude refinement passes, placeholder
-  passes and vertically causal contexts; T.803's HTJ2K test codestreams of
-  sets DS0-HT and DS1-HT decode within its limits. JPH files are read:
-  `Jp2Header::jph`, `Colour::Parameterised`,
-  `ChannelDefinition::APPLICATION`. `Warning::HtNotDeclared` and
-  `Warning::BadHtCodeBlock` report what such data gets wrong.
-  Tile-components that mix HT code-blocks with Part 1's are
-  `Error::Unsupported`.
+  passes and vertically causal contexts, and tile-components that hold
+  Part 1's code-blocks among their HT ones; T.803's HTJ2K test
+  codestreams decode within its limits. A damaged HT set gives way to
+  the last before it that decodes. JPH files are read, T.803's within
+  its reader test: `Jp2Header::jph`, `Colour::Parameterised`, which
+  `DecodeRequest::srgb` converts for H.273's standard dynamic range code
+  points, and `ChannelDefinition::APPLICATION`.
+  `Info::corresponding_profile` gives a CPF marker segment's profile.
+  `Warning::HtNotDeclared` and `Warning::BadHtCodeBlock` report what such
+  data gets wrong.
 
 ### Encoder
 
-- `BlockStyle::HT` codes HT code-blocks, HTJ2K's block coder, in one
-  quality layer: the allocation picks the HT set each code-block is
-  written with, so layer targets hold as for Part 1's coder. The
-  codestream is declared an HTJ2K one, and a JP2 header around it makes a
-  JPH file.
+- `BlockStyle::HT` codes HT code-blocks, HTJ2K's block coder: the
+  allocation picks the HT set each code-block is written with, so layer
+  targets hold as for Part 1's coder. Over several layers `HtSets` says
+  how: each code-block's one set whole in one layer, which every decoder
+  reads, or sets added layer by layer. The codestream is declared an
+  HTJ2K one, names a profile it is given as the one it corresponds to
+  (CPF), and a JP2 header around it makes a JPH file.
 
 - `Encoder` and `EncodeParams`: an encoder for every parameter Part 1
   lets an encoder choose, from interleaved 8-bit pixels (`ImageRef`,
@@ -213,8 +218,9 @@ The first release.
 ### Command-line tool
 
 - `pnj2k encode` codes HT code-blocks with `--block-style ht`, or for an
-  output named `.jhc` (an HTJ2K codestream) or `.jph` (a JPH file);
-  `pnj2k info` names a JPH file and the CAP marker segment.
+  output named `.jhc` (an HTJ2K codestream) or `.jph` (a JPH file), over
+  several layers as `--ht-sets` says; `pnj2k info` names a JPH file, the
+  CAP marker segment and the profile an HTJ2K codestream corresponds to.
 
 - `pnj2k info`, describing JPEG 2000 files: the container, image,
   components, tiles, coding style, markers, comments, JP2 header (its

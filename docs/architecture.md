@@ -86,6 +86,14 @@ the placeholders before it, as a segment: a length of zero there says the
 passes are all placeholders, whose one length is zero in its remaining
 bits too.
 
+Where a tile-component's code-blocks are of either kind (T.814 Table
+A.4), the same segment tells a code-block's: an HT code-block's first
+segment of bytes holds more than one, in a length of more than three bits
+that begins with a 0, and what is not one is a segment of Part 1's passes,
+the packet's in one length. The code-block keeps its kind (`tile::Kind`)
+for the segments after and for Tier-1, which decodes it under the flags
+of its own kind; passes of no bytes before it is told count as Part 1's.
+
 Resumable reads log previous tag-tree, block and precinct states until a
 packet is complete. If a packet is incomplete, its changes and all later
 changes stay logged. `Resume` stores the log, the packet's starting
@@ -122,7 +130,8 @@ Second Life corpus.
 
 HT code-blocks go to `tier1/ht.rs` (T.814 clause 7), which decodes one HT
 set, the last that has a cleanup pass, into the generic decoder's
-magnitudes and flags. The cleanup pass codes every bit-plane down to its
+magnitudes and flags; where that set's cleanup segment does not decode,
+the last before it that does. The cleanup pass codes every bit-plane down to its
 own at once, for quads of two by two samples: a VLC bit-stream read
 backwards from the segment's end gives each quad's significance pattern
 and a bound on the bits its magnitudes take, a MEL bit-stream says of a
@@ -134,7 +143,12 @@ magnitudes, each quad's bound predicted from the row above; the decoder
 holds no buffer of its own. The two passes after the cleanup pass are
 Part 1's under bypass, but that the signs of each four columns follow
 their significance bits, and that the refinement bits are read backwards.
-Segments T.814 gives no meaning to leave the block's coefficients zero.
+Segments T.814 gives no meaning to leave the block's coefficients zero,
+where no earlier set decodes. A block of more than 62 bit-planes keeps
+its 62 most significant, as the generic decoder does: a cleanup pass
+below them is read whole, its magnitudes in 128 bits, and each is stored
+cut to the planes kept, while the exponent the row below predicts from
+waits in the high bits of the sample's flags.
 The CxtVLC code's tables (Annex C) are in `tier1/ht/tables.rs`, as Annex C
 lists them, with the decoding and encoding lookups made of them at
 compile time.
@@ -554,18 +568,40 @@ beyond the prefix.
 An HT code-block (`ht.rs`, T.814 Annex F) is coded as an HT set for each
 bit-plane it could be cut at: the cleanup pass down to that plane, and the
 two refinement passes of the plane below. A set codes the block over again
-rather than adding to the set before it, so a block is written with one,
-in one quality layer. The cuts are Part 1's, a pass apart, and each
-removes the squared error Part 1's pass of the same place removes, so the
-allocation runs on them unchanged; what a cut costs is its own set's
-bytes, and a cut that takes as many bytes as a later one is given no
-gain. The packet writer then writes the set the layer's threshold picks:
-the bit-planes above its cleanup pass as zero bit-planes, with no
-placeholder passes, its cleanup segment and what the cut keeps of its
-refinement segment. An encode whose one layer keeps every pass codes the
-last set alone. `write.rs` declares the codestream: bit 14 of Rsiz, and a
-CAP marker segment whose Ccap15 says which of T.814 clause 8's sets it is
-in and bounds its magnitudes.
+rather than adding to the set before it. The cuts are Part 1's, a pass
+apart, and each removes the squared error Part 1's pass of the same place
+removes, so the allocation runs on them unchanged; what a cut costs is
+its own set's bytes, and a cut that takes as many bytes as a later one is
+given no gain. The packet writer then writes the set the layer's
+threshold picks: the bit-planes above its cleanup pass as zero
+bit-planes, its cleanup segment and what the cut keeps of its refinement
+segment. An encode whose layers end in one of every pass codes the last
+set alone.
+
+A layer takes one set of a block, so the sets above and below it are
+wasted work. Where every layer has a size, a first sweep estimates each
+block's sets from its magnitudes alone (`ht::sketch`): a set's bytes from
+the bit lengths of each quad's widest magnitude, and its error from the
+magnitudes each plane leaves insignificant. The estimates tell the
+threshold the last layer will come to, and each block is coded over the
+sets whose estimated slopes lie from two octaves above it to one and a
+half below.
+
+Over several layers (`alloc.rs`, `HtSets`), a block is written with one
+set, whole, in one layer, unless asked otherwise: the last layer is
+allocated first, as though alone, and each layer then takes of a block
+what that leaves it, where it is worth all its bytes, or nothing. Every
+block's zero bit-planes are then known before a packet is written, which
+a precinct's tag tree needs. Asked for several sets, a later layer adds
+the refinement passes a block's set lacks or sends another set whole,
+after passes of no bytes for those between, and a block's first packet
+gives the sets its own skips as placeholder passes, since its tag tree
+cannot wait to learn them.
+
+`write.rs` declares the codestream: bit 14 of Rsiz, a CAP marker segment
+whose Ccap15 says which of T.814 clause 8's sets it is in and bounds its
+magnitudes, and under a profile a CPF marker segment that names it as the
+profile of the Part 1 codestream this one corresponds to.
 
 Selective arithmetic coding bypass is available for measurement through
 `unstable-measure` and is off in the upload preset. In D.6's default

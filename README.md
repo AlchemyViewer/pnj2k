@@ -182,9 +182,8 @@ textures from one viewer's cache:
 
 ## Known limits
 
-- Part 2 capabilities and marker segments, HTJ2K tile-components that
-  mix HT code-blocks with Part 1's, and file types without JP2 or JPH
-  compatibility are unsupported. Errors identify the
+- Part 2 capabilities and marker segments, and file types without JP2
+  or JPH compatibility are unsupported. Errors identify the
   unsupported feature. This includes Motion JPEG 2000 and incompatible JPX
   files. JPIP is outside the project's scope.
 - Blocks deeper than 62 bit-planes decode their 62 most significant planes
