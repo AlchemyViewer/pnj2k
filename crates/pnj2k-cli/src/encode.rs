@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use pnj2k::{
     BlockStyle, Codestream, Colour, ComponentRef, ComponentSamples, Components, Content,
-    EncodeParams, Encoder, ImageRef, ImageRef16, Jp2, Layer, Markers, Mode, Profile, Progression,
-    ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts, Tiles,
-    Weighting,
+    EncodeParams, Encoder, HtSets, ImageRef, ImageRef16, Jp2, Layer, Markers, Mode, Profile,
+    Progression, ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation,
+    TileParts, Tiles, Weighting,
 };
 
 use crate::failure::{Failure, print, read_file, write_file};
@@ -109,9 +109,16 @@ pub(crate) struct EncodeArgs {
     blocks: Option<(u32, u32)>,
     /// Code-block style flags, comma-separated: bypass, reset, termall,
     /// vcausal, pterm, segmark, ht (HTJ2K's block coder, with vcausal or
-    /// alone, in one quality layer).
+    /// alone).
     #[arg(long, value_name = "FLAGS", value_parser = parse_block_style)]
     block_style: Option<BlockStyle>,
+    /// How HT code-blocks go into several layers: single, each
+    /// code-block's one HT set whole in one layer, which every decoder
+    /// reads (the default), or multiple, where a later layer may add to a
+    /// code-block or send it another set, each layer nearer the best for
+    /// its size and the codestream larger.
+    #[arg(long, value_name = "SETS", value_parser = parse_ht_sets)]
+    ht_sets: Option<HtSets>,
     /// Precinct sizes, powers of two, from the highest resolution down,
     /// the last repeated: WxH[,WxH...].
     #[arg(long, value_name = "SIZES", value_parser = parse_precincts)]
@@ -164,7 +171,8 @@ pub(crate) struct EncodeArgs {
     /// The packet headers in the tile-part headers (PPT).
     #[arg(long)]
     ppt: bool,
-    /// Declare Profile 0 or 1, and refuse what breaks it.
+    /// Declare Profile 0 or 1, and refuse what breaks it. An HTJ2K
+    /// codestream names it as the profile it corresponds to (CPF).
     #[arg(long, value_name = "N", value_parser = parse_profile)]
     profile: Option<Profile>,
     /// Component registration offsets (CRG), in 65,536ths of a sample:
@@ -471,6 +479,14 @@ fn parse_roi(s: &str) -> Result<RoiArg, String> {
 }
 
 /// Parses `0` or `1`.
+fn parse_ht_sets(s: &str) -> Result<HtSets, String> {
+    match s {
+        "single" => Ok(HtSets::Single),
+        "multiple" => Ok(HtSets::Multiple),
+        _ => Err("the HT sets are single or multiple".to_owned()),
+    }
+}
+
 fn parse_profile(s: &str) -> Result<Profile, String> {
     match s {
         "0" => Ok(Profile::Zero),
@@ -592,6 +608,9 @@ fn params(args: &EncodeArgs, path: &Path, area: u64, jp2: bool) -> Result<Encode
     }
     if let Some(style) = block_style(args)? {
         p = p.block_style(style);
+    }
+    if let Some(sets) = args.ht_sets {
+        p = p.ht_sets(sets);
     }
     if let Some(List(precincts)) = &args.precincts {
         p = p.precincts(precincts);

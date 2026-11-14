@@ -1,7 +1,8 @@
 //! `cargo xtask seed`: the fuzz targets' corpora, seeded with every JPEG
 //! 2000 file of the test data `cargo xtask testdata` fetches, the
-//! conformance files and the nonregression files, each in the layout its
-//! target reads (CONTRIBUTING.md, "Fuzzing").
+//! conformance files, the nonregression files, and the HTJ2K test
+//! codestreams and JPH files, each in the layout its target reads
+//! (CONTRIBUTING.md, "Fuzzing").
 //!
 //! `parse` takes a file as it is; `decode`, `extend` and `region` take it
 //! behind parameter bytes that decode it at full resolution in lenient
@@ -28,14 +29,28 @@ const TARGETS: [(&str, &[u8]); 4] = [
     ("region", &[0x00, 0xff, 0x55, 0x40, 0x55, 0x80, 0x01]),
 ];
 
-/// The directories of the test data that hold JPEG 2000 files.
+/// The directories of the test data that hold JPEG 2000 files, and those
+/// of the HTJ2K test codestreams.
 const SOURCES: [&str; 2] = ["input/conformance", "input/nonregression"];
+const HTJ2K_SOURCES: [&str; 3] = [
+    "htj2k_bsets_profile0",
+    "htj2k_bsets_profile1",
+    "testfiles_jph",
+];
 
 const EXTENSIONS: [&str; 6] = ["j2k", "j2c", "jpc", "jp2", "jph", "jhc"];
 
 pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
     let mut data = std::env::var_os("PNJ2K_CONFORMANCE").map_or_else(
         || root.join("target").join("test-data").join("openjpeg-data"),
+        PathBuf::from,
+    );
+    let mut htj2k = std::env::var_os("PNJ2K_HTJ2K_CONFORMANCE").map_or_else(
+        || {
+            root.join("target")
+                .join("test-data")
+                .join("htj2k-codestreams")
+        },
         PathBuf::from,
     );
     let mut out = root.join("fuzz").join("corpus");
@@ -45,6 +60,7 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
         let mut value = || it.next().copied().ok_or(format!("{arg} needs a value"));
         match arg {
             "--data" => data = PathBuf::from(value()?),
+            "--htj2k-data" => htj2k = PathBuf::from(value()?),
             "--out" => out = PathBuf::from(value()?),
             "--max-bytes" => {
                 max_bytes = value()?.parse().map_err(|e| format!("--max-bytes: {e}"))?;
@@ -53,7 +69,8 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
         }
     }
     let mut files = Vec::new();
-    for source in SOURCES {
+    let sources = SOURCES.iter().map(|s| (&data, s));
+    for (data, source) in sources.chain(HTJ2K_SOURCES.iter().map(|s| (&htj2k, s))) {
         let dir = data.join(source);
         if !dir.is_dir() {
             return Err(format!(

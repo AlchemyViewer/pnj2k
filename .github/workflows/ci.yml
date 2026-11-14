@@ -121,19 +121,23 @@ jobs:
     runs-on: ubuntu-latest
     env:
       PNJ2K_CONFORMANCE: ${{ github.workspace }}/openjpeg-data
+      PNJ2K_HTJ2K_CONFORMANCE: ${{ github.workspace }}/htj2k-codestreams
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Cache OpenJPEG test data by the hash of xtask/src/testdata.rs,
-      # which pins the commit and selected paths.
+      # Cache OpenJPEG's test data and the HTJ2K test codestreams by the
+      # hash of xtask/src/testdata.rs, which pins the commits and selected
+      # paths.
       - uses: actions/cache@v4
         id: test-data
         with:
-          path: openjpeg-data
-          key: openjpeg-data-${{ hashFiles('xtask/src/testdata.rs') }}
+          path: |
+            openjpeg-data
+            htj2k-codestreams
+          key: test-data-${{ hashFiles('xtask/src/testdata.rs') }}
       - if: steps.test-data.outputs.cache-hit != 'true'
-        run: cargo --locked xtask testdata --dir "$PNJ2K_CONFORMANCE"
+        run: cargo --locked xtask testdata --dir "$PNJ2K_CONFORMANCE" --htj2k-dir "$PNJ2K_HTJ2K_CONFORMANCE"
       # Every test that needs the test data and nothing else, by its file.
       - run: cargo test -p pnj2k --release --locked --test conformance --test jp2_reader --test nonregression -- --include-ignored
 

@@ -21,8 +21,9 @@ mod held;
 use libfuzzer_sys::fuzz_target;
 use pnj2k::{
     BlockStyle, Codestream, ComponentRef, ComponentSamples, Components, Content, DecodeRequest,
-    Decoder, EncodeParams, Encoder, Error, ImageRef, Jp2, Layer, Markers, Mode, PixelFormat,
-    Profile, Progression, Quantisation, QuantisationStyle, Roi, TileParts, Tiles, Weighting,
+    Decoder, EncodeParams, Encoder, Error, HtSets, ImageRef, Jp2, Layer, Markers, Mode,
+    PixelFormat, Profile, Progression, Quantisation, QuantisationStyle, Roi, TileParts, Tiles,
+    Weighting,
 };
 
 fuzz_target!(|input: &[u8]| {
@@ -161,7 +162,15 @@ fn part1(input: &[u8]) {
 
     // The parameters.
     let (bw, bh) = (2 + u32::from(cb & 7) % 5, 2 + u32::from(cb >> 3 & 7) % 5);
-    let style = BlockStyle::from_bits(st & 63).expect("six flags");
+    // The six flags of Part 1's code-blocks, or HT code-blocks, which take
+    // the vertically causal one alone, written with one HT set or several.
+    let style = if st & 64 == 0 { st & 63 } else { 0x40 | st & 8 };
+    let style = BlockStyle::from_bits(style).expect("a style");
+    let sets = if st & 128 == 0 {
+        HtSets::Single
+    } else {
+        HtSets::Multiple
+    };
     let progression = [
         Progression::Lrcp,
         Progression::Rlcp,
@@ -205,6 +214,7 @@ fn part1(input: &[u8]) {
         .levels(lv % 8)
         .code_blocks(1 << bw, 1 << bh)
         .block_style(style)
+        .ht_sets(sets)
         .progression(progression)
         .tile_parts(tile_parts)
         .markers(markers)

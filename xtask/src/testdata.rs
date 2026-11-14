@@ -1,5 +1,7 @@
-//! `cargo xtask testdata`: the files pnj2k's data tests read, from
-//! OpenJPEG's test data repository, checked out at a pinned commit:
+//! `cargo xtask testdata`: the files pnj2k's data tests read, each set a
+//! sparse checkout of its repository at a pinned commit.
+//!
+//! From OpenJPEG's test data repository:
 //!
 //! - `input/conformance` and `baseline/conformance`: the ISO/IEC 15444-4
 //!   conformance codestreams and JP2 files and their reference images,
@@ -12,49 +14,133 @@
 //!
 //! The other files of `input/nonregression` and `baseline/nonregression`,
 //! images in other formats for OpenJPEG's encoder tests and its own
-//! decodes and encodes, are left out. None of it is ever committed: the
-//! conformance notice allows those files to be used for conformance
-//! testing only, and the nonregression files come with no licence.
+//! decodes and encodes, are left out.
 //!
-//! The checkout is sparse and blob-less, so only the files named are
+//! From the JPEG committee's HTJ2K test codestreams, ISO/IEC 15444-4's
+//! for Part 15:
+//!
+//! - the HTJ2K codestreams of `htj2k_bsets_profile0` and
+//!   `htj2k_bsets_profile1`, transcoded from the conformance codestreams;
+//! - the class 0 and class 1 reference images of both profiles, which the
+//!   HTJ2K codestreams are held to as the conformance codestreams are;
+//! - the JPH files of `testfiles_jph`, with the reference images of the
+//!   tenth and those of the JP2 files the others were made from;
+//! - the notices that travel with them.
+//!
+//! None of it is ever committed: the conformance notices allow those
+//! files to be used for conformance testing only, and the nonregression
+//! files come with no licence.
+//!
+//! The checkouts are sparse and blob-less, so only the files named are
 //! downloaded, and running the task again on a checkout fetches only what
 //! it lacks.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const REPOSITORY: &str = "https://github.com/uclouvain/openjpeg-data";
-const COMMIT: &str = "39524bd3a601d90ed8e0177559400d23945f96a9";
-/// The sparse checkout's patterns, as `.gitignore` reads them.
-const PATHS: [&str; 10] = [
-    "/README-OPJ-Data",
-    "/input/conformance/",
-    "/baseline/conformance/",
-    "/input/nonregression/**/*.j2k",
-    "/input/nonregression/**/*.j2c",
-    "/input/nonregression/**/*.jpc",
-    "/input/nonregression/**/*.jp2",
-    "/input/nonregression/**/*.jph",
-    "/input/nonregression/**/*.jhc",
-    "/baseline/nonregression/opj_*.txt",
+/// A set of test data: where it comes from, what of it is fetched, and
+/// the directory and variable that name it.
+struct Source {
+    name: &'static str,
+    repository: &'static str,
+    commit: &'static str,
+    /// The sparse checkout's patterns, as `.gitignore` reads them.
+    paths: &'static [&'static str],
+    /// Its directory under `target/test-data`, and the argument and the
+    /// variable that give another.
+    directory: &'static str,
+    argument: &'static str,
+    variable: &'static str,
+}
+
+const SOURCES: [Source; 2] = [
+    Source {
+        name: "OpenJPEG's test data",
+        repository: "https://github.com/uclouvain/openjpeg-data",
+        commit: "39524bd3a601d90ed8e0177559400d23945f96a9",
+        paths: &[
+            "/README-OPJ-Data",
+            "/input/conformance/",
+            "/baseline/conformance/",
+            "/input/nonregression/**/*.j2k",
+            "/input/nonregression/**/*.j2c",
+            "/input/nonregression/**/*.jpc",
+            "/input/nonregression/**/*.jp2",
+            "/input/nonregression/**/*.jph",
+            "/input/nonregression/**/*.jhc",
+            "/baseline/nonregression/opj_*.txt",
+        ],
+        directory: "openjpeg-data",
+        argument: "--dir",
+        variable: "PNJ2K_CONFORMANCE",
+    },
+    Source {
+        name: "the HTJ2K test codestreams",
+        repository: "https://gitlab.com/wg1/htj2k-codestreams.git",
+        commit: "f6b9ede094a0bd6e1e0427e12721e3f3ee1b704b",
+        paths: &[
+            "/COPYRIGHT.txt",
+            "/README.licence",
+            "/README.txt",
+            "/VERSION.txt",
+            "/htj2k_bsets_profile0/**/*.j2k",
+            "/htj2k_bsets_profile1/**/*.j2k",
+            "/reference_class0_profile0/",
+            "/reference_class0_profile1/",
+            "/reference_class1_profile0/",
+            "/reference_class1_profile1/",
+            "/testfiles_jph/*.jph",
+            "/reference_jph/",
+            "/reference_jp2/",
+        ],
+        directory: "htj2k-codestreams",
+        argument: "--htj2k-dir",
+        variable: "PNJ2K_HTJ2K_CONFORMANCE",
+    },
 ];
 
 pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
-    let dir = match args {
-        [] => root.join("target").join("test-data").join("openjpeg-data"),
-        ["--dir", dir] => PathBuf::from(dir),
-        _ => return Err("usage: cargo xtask testdata [--dir <directory>]".into()),
+    let usage = || {
+        let dirs: Vec<String> = SOURCES
+            .iter()
+            .map(|s| format!("[{} <directory>]", s.argument))
+            .collect();
+        format!("usage: cargo xtask testdata {}", dirs.join(" "))
     };
+    let mut dirs: Vec<PathBuf> = SOURCES
+        .iter()
+        .map(|s| root.join("target").join("test-data").join(s.directory))
+        .collect();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let source = SOURCES.iter().position(|s| s.argument == *arg);
+        match (source, args.next()) {
+            (Some(i), Some(dir)) => dirs[i] = PathBuf::from(dir),
+            _ => return Err(usage()),
+        }
+    }
+    for (source, dir) in SOURCES.iter().zip(&dirs) {
+        fetch(source, dir)?;
+        println!("{} at {}", source.name, dir.display());
+    }
+    for (source, dir) in SOURCES.iter().zip(&dirs) {
+        println!("set {}={}", source.variable, dir.display());
+    }
+    Ok(())
+}
+
+/// Checks out `source`'s files at its commit into `dir`.
+fn fetch(source: &Source, dir: &Path) -> Result<(), String> {
     if !dir.join(".git").exists() {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        git(&dir, &["init", "--quiet"])?;
-        git(&dir, &["remote", "add", "origin", REPOSITORY])?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        git(dir, &["init", "--quiet"])?;
+        git(dir, &["remote", "add", "origin", source.repository])?;
     }
     let mut sparse = vec!["sparse-checkout", "set", "--no-cone"];
-    sparse.extend(PATHS);
-    git(&dir, &sparse)?;
+    sparse.extend(source.paths);
+    git(dir, &sparse)?;
     git(
-        &dir,
+        dir,
         &[
             "fetch",
             "--quiet",
@@ -62,13 +148,10 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
             "1",
             "--filter=blob:none",
             "origin",
-            COMMIT,
+            source.commit,
         ],
     )?;
-    git(&dir, &["checkout", "--quiet", "--detach", COMMIT])?;
-    println!("test data at {}", dir.display());
-    println!("set PNJ2K_CONFORMANCE={}", dir.display());
-    Ok(())
+    git(dir, &["checkout", "--quiet", "--detach", source.commit])
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<(), String> {

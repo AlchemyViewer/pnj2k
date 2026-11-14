@@ -29,18 +29,23 @@ tasks:
                     report which of the library and the C API they reach,
                     into target/fuzz-coverage; needs a nightly toolchain
                     with llvm-tools and cargo-fuzz
-  testdata [--dir <dir>]
+  testdata [--dir <dir>] [--htj2k-dir <dir>]
                     fetch OpenJPEG's test data: the ISO/IEC 15444-4
                     conformance files and reference images, and its
                     nonregression files and header dumps (default:
-                    target/test-data/openjpeg-data); `conformance` is the
-                    same task under its older name
-  seed [--data <dir>] [--out <dir>] [--max-bytes <n>]
+                    target/test-data/openjpeg-data); and the JPEG
+                    committee's HTJ2K test codestreams and JPH files
+                    (default: target/test-data/htj2k-codestreams);
+                    `conformance` is the same task under its older name
+  seed [--data <dir>] [--htj2k-data <dir>] [--out <dir>] [--max-bytes <n>]
                     seed every fuzz target's corpus with the JPEG 2000
                     files of the test data at <dir> (default:
                     PNJ2K_CONFORMANCE, else target/test-data/openjpeg-data)
-                    in <dir> (default: fuzz/corpus), skipping files over
-                    <n> bytes (default: 1048576)
+                    and of the HTJ2K test codestreams (default:
+                    PNJ2K_HTJ2K_CONFORMANCE, else
+                    target/test-data/htj2k-codestreams) in <dir> (default:
+                    fuzz/corpus), skipping files over <n> bytes (default:
+                    1048576)
   baseline <sample dir> [options]
                     time pnj2k and the reference decoders on a sample, in
                     release, on one thread or with --threads <n,...> over

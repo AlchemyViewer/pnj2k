@@ -235,6 +235,11 @@ fn text(path: &Path, f: &Facts) -> String {
         "profile",
         format_args!("{} ({})", i.profile, profile_name(i.profile)),
     );
+    if let Some(profile) = i.corresponding_profile {
+        // The Rsiz of the Part 1 codestream an HTJ2K one corresponds to.
+        let name = u16::try_from(profile).map_or("another profile", profile_name);
+        line(o, 2, "corresponds to", format_args!("{profile} ({name})"));
+    }
     line(o, 2, "components", i.components);
     for (c, comp) in f.components.iter().enumerate() {
         let levels = component_style(&f.scan, c)
@@ -627,6 +632,10 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
         ("x_offset", i.x_offset.into()),
         ("y_offset", i.y_offset.into()),
         ("profile", i.profile.into()),
+        (
+            "corresponding_profile",
+            i.corresponding_profile.map_or(Value::Null, Value::from),
+        ),
         ("components", Value::Array(components)),
         (
             "tiles",
