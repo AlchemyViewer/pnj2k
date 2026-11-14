@@ -278,6 +278,8 @@ struct Working {
     ht: ht::Coder,
     /// Whether the encode keeps every pass: its one layer has no target.
     keeps_all: bool,
+    /// Whether an HT block's last HT set is the only one a layer takes.
+    keeps_last: bool,
     /// The planes of the tile being coded.
     planes: Planes,
     coded: Coded,
@@ -325,6 +327,7 @@ impl Encoder {
                 coder: Coder::default(),
                 ht: ht::Coder::default(),
                 keeps_all: false,
+                keeps_last: false,
                 planes: Planes::default(),
                 coded: Coded::default(),
                 walk: Walk::default(),
@@ -745,7 +748,11 @@ impl Working {
     ) -> Result<(), Error> {
         let targets = self.admit(raw, params, plan)?;
         let layers = targets.len() as u16;
+        // Every pass is kept where the one layer takes every pass; and an
+        // HT block written with one HT set takes the set the last layer
+        // leaves it, the last of them where that layer takes every pass.
         self.keeps_all = targets == [Target::All];
+        self.keeps_last = params.ht_sets == HtSets::Single && targets.last() == Some(&Target::All);
         self.roi_shifts(src, params, plan)?;
         // The last layer's budget bounds what any layer can take; a last
         // layer of every pass takes everything. Below 64 KB the budget is
@@ -1180,7 +1187,7 @@ impl Working {
     ///
     /// An HT block's sets each code it over again, and a layer takes one,
     /// so the sets above the one it will take are as wasted as the passes
-    /// below. Where a size bounds the layers and every block of the tile is
+    /// below. Where every layer has a size and every block of the tile is
     /// an HT one, a first sweep over the blocks estimates each set's bytes
     /// and error from the magnitudes alone ([`ht::sketch`]), which
     /// tells the threshold the last layer will come to, nearly. A block is
@@ -1231,8 +1238,8 @@ impl Working {
         let every_ht = order
             .iter()
             .all(|&bi| self.coded.bands[bi].style & block_style::HT != 0);
-        let sweeps = match budget {
-            Some(_) if code && skip.sets && every_ht && !self.keeps_all => 0..2,
+        let sweeps = match skip.size {
+            Some(_) if code && skip.sets && every_ht => 0..2,
             _ => 1..2,
         };
         self.estimate.clear();
@@ -1242,10 +1249,10 @@ impl Working {
         let estimated = sweeps.start == 0;
         for sweep in sweeps {
             if sweep == 1
-                && let Some(budget) = budget
+                && let Some(size) = skip.size
                 && skip.near == 0
             {
-                skip.near = lower_bound(&self.estimate, (budget as f64 * share) as u64);
+                skip.near = lower_bound(&self.estimate, (size as f64 * share) as u64);
                 self.sketch_at.push(self.sketches.len() as u32);
             }
             // The blocks so far, which both sweeps come to in one order.
@@ -1441,7 +1448,7 @@ impl Working {
                         // Where every pass is kept, the block's last HT set is
                         // the one written. An HT block keeps each set's place
                         // and lengths where another keeps its passes' lengths.
-                        let whole = self.keeps_all && floor == 0;
+                        let whole = (self.keeps_all || self.keeps_last) && floor == 0;
                         let layered = self.coded.layers > 1;
                         let sets = &mut self.coded.lens;
                         let within = (first, last);
@@ -1531,7 +1538,7 @@ impl Working {
             }
         }
         // The next tile's blocks tell their own.
-        if budget.is_some() {
+        if skip.size.is_some() {
             skip.near = 0;
         }
         Ok(())
@@ -1832,8 +1839,11 @@ struct Skip {
     /// Whether an HT block's sets above the one the last layer will take
     /// may be left uncoded: where no layer before it takes another.
     sets: bool,
-    /// Whether a size that bounds the layers is the image's rather than
-    /// the tile's own.
+    /// The largest size a layer may come to, where every layer has one:
+    /// what the estimate of a tile's HT blocks is measured against,
+    /// however small. And whether it is the image's rather than the
+    /// tile's own.
+    size: Option<u64>,
     image: bool,
 }
 
@@ -1843,12 +1853,16 @@ impl Skip {
     fn new(targets: &[Target], params: &EncodeParams, image: bool) -> Self {
         let bound = slope_bound(targets, params);
         let sets = params.skip_passes && (targets.len() == 1 || params.ht_sets == HtSets::Single);
+        let sizes = targets.iter().map(|t| t.bytes());
         Self {
             bound,
             since: 0,
             // The least slope of the targets is the last layer's own.
             near: if sets { bound } else { 0 },
             sets,
+            size: sizes
+                .collect::<Option<Vec<u64>>>()
+                .and_then(|s| s.into_iter().max()),
             image,
         }
     }
