@@ -466,8 +466,7 @@ discarded they scored higher at every target. One texture reaches a
 
 HTJ2K's block coder (ITU-T T.814) trades bytes for speed. These figures
 are a first measure, not a tuned one, and they are from before the
-decoder's cleanup pass had vector code (`tier1/ht/fast.rs`), which a
-code-block of that pass alone now decodes with.
+decoder had vector code (`tier1/ht/fast.rs`).
 
 ### Three textures, coded alone
 

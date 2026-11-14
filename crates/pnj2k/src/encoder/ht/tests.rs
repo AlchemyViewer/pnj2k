@@ -517,6 +517,95 @@ fn specialised_as_generic(level: Level) {
     }
     // Most of them it took.
     assert!(fast > 400, "{fast} at {level:?}");
+    refined_as_generic(level);
+}
+
+/// The same of a set with its refinement passes: a cleanup segment and
+/// a refinement segment with bytes changed or cut short, under either
+/// kind of context, with one refinement pass or both.
+fn refined_as_generic(level: Level) {
+    let mut rng = Rng(0xFACE);
+    let (mut decoder, mut generic) = (Decoder::new(level), Decoder::default());
+    let mut fast = 0;
+    for (w, h, bits, sparse) in [
+        (64, 64, 9, 1),
+        (64, 64, 5, 9),
+        (64, 61, 12, 30),
+        (33, 17, 12, 2),
+        (5, 64, 6, 3),
+        (64, 3, 20, 1),
+        (1, 1, 4, 1),
+    ] {
+        let data = block(&mut rng, w, h, bits, sparse);
+        let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+        let planes = 32 - or.leading_zeros();
+        if planes < 2 {
+            continue;
+        }
+        let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+        Coder::default().code(
+            &job(&data, w, h, planes),
+            false,
+            EVERY,
+            true,
+            &mut out,
+            &mut passes,
+            &mut sets,
+        );
+        for round in 0..200u32 {
+            // A set above the last, which has a bit-plane to refine.
+            let set = rng.below(u64::from(planes) - 1) as usize;
+            let v = &sets[SET_VALUES * set..][..SET_VALUES];
+            let cleanup = v[0] as usize;
+            let both = cleanup + (v[1] + v[2]) as usize;
+            let mut bytes = out.clone();
+            for _ in 0..(round / 20).min(rng.below(4) as u32) {
+                let at = cleanup + rng.below(u64::from(v[1] + v[2] + v[3])) as usize;
+                match rng.below(3) {
+                    0 => bytes[at] ^= 1 << rng.below(8),
+                    1 => bytes[at] = 0xFF,
+                    _ => bytes[at] = rng.next() as u8,
+                }
+            }
+            let cut = if round % 5 == 4 {
+                rng.below(u64::from(v[3]) + 1) as u32
+            } else {
+                v[3]
+            };
+            let refinements = 1 + rng.below(2) as u16;
+            let contributions = [
+                contribution(cleanup, v[1], 3 * set as u16 + 1),
+                contribution(both, cut, refinements),
+            ];
+            let style = block_style::HT
+                | if rng.below(2) == 0 {
+                    block_style::VCAUSAL
+                } else {
+                    0
+                };
+            let block = Block {
+                width: w as u32,
+                height: h as u32,
+                orient: Orient::Ll,
+                style,
+                planes,
+                contributions: &contributions,
+            };
+            let faults = decoder.decode(&bytes, &block);
+            fast += u32::from(decoder.fast_used());
+            assert_eq!(
+                generic.decode_ht_generic(&bytes, &block),
+                faults,
+                "round {round} of {w}x{h} at {level:?}"
+            );
+            assert_eq!(
+                coefficients(&decoder, w, h),
+                coefficients(&generic, w, h),
+                "round {round} of {w}x{h} at {level:?}"
+            );
+        }
+    }
+    assert!(fast > 400, "{fast} at {level:?}");
 }
 
 /// A job that codes `data`, 32-bit magnitudes of `planes` bit-planes.

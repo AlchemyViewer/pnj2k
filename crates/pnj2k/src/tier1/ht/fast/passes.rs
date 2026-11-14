@@ -1,0 +1,301 @@
+//! The specialised HT decoder's significance propagation and magnitude
+//! refinement passes (T.814 7.4, 7.5), over the rows its cleanup pass
+//! left.
+//!
+//! Neither pass touches a sample as it reads. Which samples are
+//! significant is a word of bits for each row, a bit a column; the passes
+//! read their bit-streams against those words and leave words of their
+//! own, the samples a pass found significant, their signs, and the
+//! refinement bits; and the rows are then changed from the words, sixteen
+//! samples at once.
+//!
+//! The significance propagation pass visits an insignificant sample that
+//! has a significant neighbour. Most of those are known before a stripe
+//! is read, from the words of its rows and of the rows either side, and
+//! the pass goes from one column that has any to the next; a sample the
+//! pass finds significant then gives the samples after it, below it and
+//! in the next column, a neighbour.
+
+use fearless_simd::prelude::*;
+use fearless_simd::{mask32x16, u32x16};
+
+use super::{Bits, PAD, Refinement, SIDE, unstuff_backward, unstuff_forward};
+use crate::tier1::fast::NEG;
+
+/// A word of bits for each row of a block, a bit a column.
+type Rows = [u64; SIDE];
+
+/// The low bits of a number at the ones of a pattern of four bits, the
+/// lowest first: by the pattern, then the number.
+static DEPOSIT: [[u8; 16]; 16] = deposit();
+
+const fn deposit() -> [[u8; 16]; 16] {
+    let mut table = [[0u8; 16]; 16];
+    let mut pattern = 0;
+    while pattern < 16 {
+        let mut bits = 0;
+        while bits < 16 {
+            let (mut placed, mut next, mut row) = (0, 0, 0);
+            while row < 4 {
+                if pattern >> row & 1 != 0 {
+                    placed |= (bits >> next & 1) << row;
+                    next += 1;
+                }
+                row += 1;
+            }
+            table[pattern][bits] = placed as u8;
+            bits += 1;
+        }
+        pattern += 1;
+    }
+    table
+}
+
+/// Decodes the passes `after` a cleanup pass, which code bit-plane
+/// `plane`, into `rows`, the `w` by `h` samples that pass left. Their
+/// segment begins `d`, and room for its two bit-streams unstuffed follows
+/// it ([`room`](super::room)).
+#[inline(always)]
+pub(super) fn refine<S: Simd>(
+    simd: S,
+    rows: &mut [u32],
+    d: &mut [u8],
+    after: &Refinement,
+    w: usize,
+    h: usize,
+    plane: u32,
+) {
+    let (segment, rest) = d.split_at_mut(after.len + PAD);
+    let (forwards, backwards) = rest.split_at_mut(after.len + PAD);
+    let segment = &segment[..after.len];
+    let significant = significant(simd, rows, w);
+    let (mut found, mut negative, mut refined) = ([0; SIDE], [0; SIDE], [0; SIDE]);
+    let (limit, _) = unstuff_forward(segment, false, forwards);
+    let bits = Bits::new(forwards, limit);
+    significance(
+        bits,
+        &significant,
+        &mut found,
+        &mut negative,
+        w,
+        h,
+        after.vcausal,
+    );
+    // Without a magnitude refinement pass, no sample is refined.
+    let mut refining = [0; SIDE];
+    if after.passes > 1 {
+        let (limit, _) = unstuff_backward(segment, 0xFF, 0, 0, backwards);
+        refinement(Bits::new(backwards, limit), &significant, &mut refined, h);
+        refining = significant;
+    }
+    apply(simd, rows, w, plane, &refining, &refined, &found, &negative);
+}
+
+/// The samples of `rows`, `w` to a row, that are significant.
+#[inline(always)]
+fn significant<S: Simd>(simd: S, rows: &[u32], w: usize) -> Rows {
+    let zero = u32x16::splat(simd, 0);
+    let mut significant = [0; SIDE];
+    for (row, word) in rows.chunks(w).zip(&mut significant) {
+        let (sixteens, rest) = row.as_chunks::<16>();
+        for (i, samples) in sixteens.iter().enumerate() {
+            let some = u32x16::from_slice(simd, samples).simd_ne(zero);
+            *word |= some.to_bitmask() << (16 * i);
+        }
+        for (i, &sample) in rest.iter().enumerate() {
+            *word |= u64::from(sample != 0) << (16 * sixteens.len() + i);
+        }
+    }
+    significant
+}
+
+/// The bits of column `x` in the four rows of a stripe, the first row's
+/// the lowest.
+#[inline(always)]
+fn column(rows: &[u64; 4], x: u32) -> u32 {
+    let bit = |row: u64, at: u32| ((row >> x & 1) as u32) << at;
+    bit(rows[0], 0) | bit(rows[1], 1) | bit(rows[2], 2) | bit(rows[3], 3)
+}
+
+/// The significance propagation pass (T.814 7.4): Part 1's under bypass,
+/// but that the signs of a group of four columns follow the group's
+/// significance bits. Of the `w` by `h` samples, `significant` are so
+/// before the pass; those it finds significant go to `found`, and those
+/// of them that are negative to `negative`.
+#[inline(always)]
+fn significance(
+    mut bits: Bits<'_>,
+    significant: &Rows,
+    found: &mut Rows,
+    negative: &mut Rows,
+    w: usize,
+    h: usize,
+    vcausal: bool,
+) {
+    let columns = u64::MAX >> (64 - w);
+    // The signs of the samples found in a group of four columns, in the
+    // order they were found: `finds` has a bit for each, four to a column.
+    let signs = |bits: &mut Bits<'_>, mut finds: u32, group: u32, negative: &mut [u64; 4]| {
+        bits.fill();
+        while finds != 0 {
+            let at = finds.trailing_zeros();
+            finds &= finds - 1;
+            let sign = u64::from(bits.take(1));
+            negative[(at & 3) as usize] |= sign << (4 * group + (at >> 2));
+        }
+    };
+    for y in (0..h).step_by(4) {
+        let rows = (h - y).min(4);
+        // The stripe's rows, of those that are in the block.
+        let inside = (1 << rows) - 1;
+        let mut before = [0; 4];
+        before[..rows].copy_from_slice(&significant[y..y + rows]);
+        // The row above, with what the pass found in it, and the row
+        // below, which vertically causal contexts leave out.
+        let above = if y > 0 {
+            significant[y - 1] | found[y - 1]
+        } else {
+            0
+        };
+        let below = if y + 4 < h && !vcausal {
+            significant[y + 4]
+        } else {
+            0
+        };
+        // The samples to visit for what is significant before the stripe
+        // is read: the insignificant ones with a neighbour that is.
+        let near = |over: u64, here: u64, under: u64| {
+            let any = over | here | under;
+            (any | any << 1 | any >> 1) & !here & columns
+        };
+        let visit = [
+            near(above, before[0], before[1]),
+            near(before[0], before[1], before[2]),
+            near(before[1], before[2], before[3]),
+            near(before[2], before[3], below),
+        ];
+        let (mut new, mut signed) = ([0; 4], [0; 4]);
+        // The columns that have a sample to visit.
+        let mut live = visit[0] | visit[1] | visit[2] | visit[3];
+        // The samples of a column that a sample found in the column
+        // before it gave a neighbour, and which column that is.
+        let (mut given, mut to) = (0, u32::MAX);
+        // The group of four columns the pass is in, and what it found
+        // there.
+        let (mut group, mut finds) = (0, 0);
+        while live != 0 {
+            let x = live.trailing_zeros();
+            live &= live - 1;
+            if x >> 2 != group {
+                signs(&mut bits, finds, group, &mut signed);
+                (group, finds) = (x >> 2, 0);
+            }
+            // The column's samples that are in the block and were not
+            // significant, and of those the ones to visit.
+            let open = !column(&before, x) & inside;
+            let mut visits = (column(&visit, x) | if to == x { given } else { 0 }) & open;
+            let mut here = 0;
+            bits.fill();
+            for row in 0..4 {
+                if visits >> row & 1 != 0 && bits.take(1) != 0 {
+                    here |= 1 << row;
+                    // The sample below now has a significant neighbour.
+                    visits |= 2 << row & open;
+                }
+            }
+            if here != 0 {
+                for (row, word) in new.iter_mut().enumerate() {
+                    *word |= u64::from(here >> row & 1) << x;
+                }
+                finds |= here << (4 * (x & 3));
+                // So have the samples of the next column beside them.
+                if x + 1 < w as u32 {
+                    given = (here | here << 1 | here >> 1) & 15;
+                    to = x + 1;
+                    live |= 1 << to;
+                }
+            }
+        }
+        signs(&mut bits, finds, group, &mut signed);
+        found[y..y + rows].copy_from_slice(&new[..rows]);
+        negative[y..y + rows].copy_from_slice(&signed[..rows]);
+    }
+}
+
+/// The magnitude refinement pass (T.814 7.5): a bit for each of the
+/// `significant` samples of the block's `h` rows, a stripe's column by
+/// column, into `refined`.
+#[inline(always)]
+fn refinement(mut bits: Bits<'_>, significant: &Rows, refined: &mut Rows, h: usize) {
+    for y in (0..h).step_by(4) {
+        let rows = (h - y).min(4);
+        let mut stripe = [0; 4];
+        stripe[..rows].copy_from_slice(&significant[y..y + rows]);
+        let mut read = [0u64; 4];
+        let mut live = stripe[0] | stripe[1] | stripe[2] | stripe[3];
+        while live != 0 {
+            let x = live.trailing_zeros();
+            live &= live - 1;
+            let pattern = column(&stripe, x);
+            bits.fill();
+            let column = bits.take(pattern.count_ones());
+            let placed = DEPOSIT[pattern as usize][column as usize & 15];
+            for (row, word) in read.iter_mut().enumerate() {
+                *word |= u64::from(placed >> row & 1) << x;
+            }
+        }
+        refined[y..y + rows].copy_from_slice(&read[..rows]);
+    }
+}
+
+/// Changes `rows`, `w` samples to a row, for the passes at bit-plane
+/// `plane`: the `refining` samples by half that plane, up where
+/// `refined` says so and down where not, which leaves each at the middle
+/// of what its refinement bit says; and the `found` samples to the middle
+/// of that plane, `negative` where that says so.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the words of two passes, read once from their caller"
+)]
+#[inline(always)]
+fn apply<S: Simd>(
+    simd: S,
+    rows: &mut [u32],
+    w: usize,
+    plane: u32,
+    refining: &Rows,
+    refined: &Rows,
+    found: &Rows,
+    negative: &Rows,
+) {
+    let zero = u32x16::splat(simd, 0);
+    let half = u32x16::splat(simd, 1 << plane);
+    let whole = u32x16::splat(simd, 2 << plane);
+    let middle = u32x16::splat(simd, 3 << plane);
+    let sign = u32x16::splat(simd, NEG);
+    for (y, row) in rows.chunks_mut(w).enumerate() {
+        let (refining, refined) = (refining[y], refined[y]);
+        let (found, negative) = (found[y], negative[y]);
+        if refining | found == 0 {
+            continue;
+        }
+        let (sixteens, rest) = row.as_chunks_mut::<16>();
+        for (i, samples) in sixteens.iter_mut().enumerate() {
+            let at = 16 * i;
+            if ((refining | found) >> at) as u16 == 0 {
+                continue;
+            }
+            let of =
+                |word: u64, value| mask32x16::from_bitmask(simd, word >> at).select(value, zero);
+            let refined =
+                u32x16::from_slice(simd, samples) + of(refined, whole) - of(refining, half);
+            (refined | of(found, middle) | of(negative, sign)).store_slice(samples);
+        }
+        let at = 16 * sixteens.len();
+        for (i, sample) in rest.iter_mut().enumerate() {
+            let of = |word: u64, value: u32| if word >> (at + i) & 1 != 0 { value } else { 0 };
+            let refined = *sample + of(refined, 2 << plane) - of(refining, 1 << plane);
+            *sample = refined | of(found, 3 << plane) | of(negative, NEG);
+        }
+    }
+}

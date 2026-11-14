@@ -473,7 +473,8 @@ pub(crate) fn goes_fast(width: u32, height: u32, planes: u32) -> bool {
 /// block whose contributions hold `bytes`: the specialised decoder's copy
 /// of a cleanup segment, which is the longer.
 pub(crate) const fn copy_room(bytes: usize) -> usize {
-    fast::room(bytes)
+    // Every byte counted as the segment that takes the most of each.
+    fast::room(bytes, bytes) - 2 * bytes
 }
 
 impl Decoder {
@@ -512,9 +513,8 @@ impl Decoder {
         if passes > 1 && refinement.iter().all(|c| c.len == 0) {
             passes = 1;
         }
-        if passes > 1 {
-            return None;
-        }
+        // Each segment's bytes, with room after them for their bit-streams
+        // unstuffed.
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
         for c in &blk.contributions[set.cleanup] {
@@ -522,11 +522,23 @@ impl Decoder {
         }
         let len = buf.len();
         faults.marker = holds_marker(&buf);
-        buf.resize(fast::room(len), 0);
+        buf.resize(fast::after(len), 0);
+        let start = buf.len();
+        if passes > 1 {
+            for c in refinement {
+                buf.extend_from_slice(&data[c.range()]);
+            }
+            faults.marker |= holds_marker(&buf[start..]);
+        }
+        let after = fast::Refinement {
+            len: buf.len() - start,
+            passes: passes - 1,
+            vcausal: blk.style & block_style::VCAUSAL != 0,
+        };
+        buf.resize(fast::room(len, after.len), 0);
         let (w, h) = (blk.width as usize, blk.height as usize);
         let (rows, quads) = self.fast.lend(w, h);
-        let level = self.level;
-        let decoded = fast::cleanup(level, rows, quads, &mut buf, len, w, h, plane);
+        let decoded = fast::decode(self.level, rows, quads, &mut buf, len, &after, w, h, plane);
         self.buf = buf;
         decoded.then_some(faults)
     }

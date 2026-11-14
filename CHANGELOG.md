@@ -109,8 +109,8 @@ The first release.
   points, and `ChannelDefinition::APPLICATION`.
   `Info::corresponding_profile` gives a CPF marker segment's profile.
   `Warning::HtNotDeclared` and `Warning::BadHtCodeBlock` report what such
-  data gets wrong. An HT code-block of a cleanup pass alone, up to 64x64
-  samples and 29 bit-planes, is decoded with vector code.
+  data gets wrong. An HT code-block of up to 64x64 samples and 29
+  bit-planes is decoded with vector code.
 
 ### Encoder
 

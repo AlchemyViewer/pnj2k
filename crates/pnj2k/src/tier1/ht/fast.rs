@@ -34,16 +34,37 @@ use fearless_simd::{Level, dispatch, f32x8, i32x8, u8x16, u8x64, u32x4, u32x8, u
 use super::tables::DECODE;
 use super::{MAX_SUFFIX, Mel};
 
-/// The bytes of zeros kept after a cleanup segment's own, which the
-/// unstuffed MagSgn bit-stream ends in and a quad's sixteen bytes are read
-/// from.
-pub(super) const PAD: usize = 16;
+mod passes;
 
-/// The bytes a decoder's copy of a cleanup segment of `len` bytes takes:
-/// the segment and its padding, and as much again for its VLC bit-stream
-/// unstuffed.
-pub(super) const fn room(len: usize) -> usize {
+/// The bytes of zeros kept after a bit-stream unstuffed, which a read of
+/// it past its end takes, a quad's sixteen bytes at the most.
+const PAD: usize = 16;
+
+/// The bytes a decoder's copy of a set's segments takes, a cleanup
+/// segment of `len` bytes and a refinement segment of `refinement`: the
+/// cleanup segment, and as many again for whichever of its bit-streams is
+/// being read, unstuffed; then the refinement segment, and as many again
+/// for each of its two; with padding after each.
+pub(super) const fn room(len: usize, refinement: usize) -> usize {
+    after(len) + 3 * (refinement + PAD)
+}
+
+/// Where the refinement segment begins in a decoder's copy of a set's
+/// segments ([`room`]), after a cleanup segment of `len` bytes.
+pub(super) const fn after(len: usize) -> usize {
     2 * (len + PAD)
+}
+
+/// The passes that follow a set's cleanup pass.
+pub(super) struct Refinement {
+    /// The bytes of their segment, which follow the cleanup segment's
+    /// in the decoder's copy ([`room`]).
+    pub(super) len: usize,
+    /// How many there are: none, the significance propagation pass, or
+    /// that and the magnitude refinement pass.
+    pub(super) passes: u32,
+    /// Whether contexts are vertically causal.
+    pub(super) vcausal: bool,
 }
 
 /// The most samples a side of a code-block has.
@@ -160,47 +181,50 @@ const fn residuals() -> [u32; 320] {
     table
 }
 
-/// Decodes the HT cleanup pass at bit-plane `plane` of the segment
-/// `d[..len]`, which [`room`] says how many bytes follow, into `rows`,
-/// the block's `w` by `h` samples row after row, with `quads` to hold a
-/// word for each quad. Gives whether it did: where it did not, the rows
-/// hold nothing of use, and the segment's bytes are no longer its own
-/// either way.
+/// Decodes an HT set whose cleanup pass is at bit-plane `plane`: its
+/// cleanup segment `d[..len]` and the `passes` after it, whose segment
+/// lies where [`after`] says, in the bytes [`room`] counts. The
+/// samples go to `rows`, the block's `w` by `h` row after row, with
+/// `quads` to hold a word for each quad. Gives whether it did: where it
+/// did not, the rows hold nothing of use.
 #[expect(
     clippy::too_many_arguments,
-    reason = "a block's buffers, its segment and its shape, from one caller"
+    reason = "a block's buffers, its segments and its shape, from one caller"
 )]
-pub(super) fn cleanup(
+pub(super) fn decode(
     level: Level,
     rows: &mut [u32],
     quads: &mut [u32],
     d: &mut [u8],
     len: usize,
+    passes: &Refinement,
     w: usize,
     h: usize,
     plane: u32,
 ) -> bool {
-    dispatch!(level, simd => cleanup_at(simd, rows, quads, d, len, w, h, plane))
+    dispatch!(level, simd => decode_at(simd, rows, quads, d, len, passes, w, h, plane))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "a block's buffers, its segment and its shape, from one caller"
+    reason = "a block's buffers, its segments and its shape, from one caller"
 )]
 #[inline(always)]
-fn cleanup_at<S: Simd>(
+fn decode_at<S: Simd>(
     simd: S,
     rows: &mut [u32],
     quads: &mut [u32],
     d: &mut [u8],
     len: usize,
+    passes: &Refinement,
     w: usize,
     h: usize,
     plane: u32,
 ) -> bool {
-    if !(2..65535).contains(&len) || w > SIDE || h > SIDE || d.len() < room(len) {
+    if !(2..65535).contains(&len) || w > SIDE || h > SIDE || d.len() < room(len, passes.len) {
         return false;
     }
+    let (d, rest) = d.split_at_mut(after(len));
     let (d, unstuffed) = d.split_at_mut(len + PAD);
     let suffix = 16 * usize::from(d[len - 1]) + usize::from(d[len - 2] & 15);
     if suffix < 2 || suffix > len.min(MAX_SUFFIX) {
@@ -212,13 +236,20 @@ fn cleanup_at<S: Simd>(
     d[len - 2] |= 15;
     let (qw, qh) = (w.div_ceil(2), h.div_ceil(2));
     let quads = &mut quads[..qw * qh];
-    let (limit, bits) = unstuff_vlc(&d[..len], prefix, unstuffed);
+    // The VLC bit-stream (T.814 7.1.4) begins with the high four bits
+    // of the segment's last byte but one.
+    let last = d[len - 2];
+    let first = u64::from(last >> 4);
+    let held = if first & 7 < 7 { 4 } else { 3 };
+    let (limit, bits) = unstuff_backward(
+        &d[prefix..len - 2],
+        last,
+        first & ((1 << held) - 1),
+        held,
+        unstuffed,
+    );
     let codewords = Codewords {
-        bytes: unstuffed,
-        limit,
-        at: 0,
-        hold: 0,
-        held: 0,
+        bits: Bits::new(unstuffed, limit),
         run: 0,
     };
     let mut mel = Mel::new(&d[..len], prefix);
@@ -235,29 +266,41 @@ fn cleanup_at<S: Simd>(
     if h % 2 == 1 && quads[(qh - 1) * qw..].iter().any(|q| outside(q, 0b1010)) {
         return false;
     }
-    let (limit, bits) = unstuff_magsgn(d, prefix);
-    second_sweep(simd, rows, quads, d, limit, w, h, plane).is_some_and(|used| used <= bits)
+    // The MagSgn bit-stream (T.814 7.1.2), where the VLC bit-stream was.
+    let (limit, bits) = unstuff_forward(&d[..prefix], true, unstuffed);
+    if second_sweep(simd, rows, quads, unstuffed, limit, w, h, plane).is_none_or(|used| used > bits)
+    {
+        return false;
+    }
+    if passes.passes > 0 {
+        passes::refine(simd, rows, rest, passes, w, h, plane - 1);
+    }
+    true
 }
 
-/// Unstuffs the VLC byte-stream of the cleanup segment `d` (T.814 7.1.4)
-/// into `out`: its bytes from the segment's end back to byte `prefix`,
-/// each byte's bits from its lowest, the first byte giving its high four
-/// and a byte whose low seven bits are all set giving seven where the
-/// byte read before it was above 0x8F. Gives the bytes the bits take, past
-/// which eight bytes are zeros, and how many bits there are.
-fn unstuff_vlc(d: &[u8], prefix: usize, out: &mut [u8]) -> (usize, usize) {
+/// Unstuffs a bit-stream read backwards from the end of `bytes`, the VLC
+/// and MagRef bit-streams (T.814 7.1.4, 7.1.6), into `out`: each byte's
+/// bits from its lowest, a byte whose low seven bits are all set giving
+/// seven where the byte read before it was above 0x8F. `last` is the byte
+/// read before the first of them, and the `held` low bits of `hold` are
+/// the stream's first. Gives the bytes the bits take, past which [`PAD`]
+/// bytes are zeros, and how many bits there are.
+fn unstuff_backward(
+    bytes: &[u8],
+    mut last: u8,
+    mut hold: u64,
+    mut held: u32,
+    out: &mut [u8],
+) -> (usize, usize) {
     const ONES: u64 = 0x0101_0101_0101_0101;
-    let mut pos = d.len() - 2;
-    let mut last = d[pos];
-    let first = u64::from(last >> 4);
-    // The bits not yet written, fewer than eight, from the lowest.
-    let mut held = if first & 7 < 7 { 4 } else { 3 };
-    let mut hold = first & ((1 << held) - 1);
+    // `hold` is the bits not yet written, fewer than eight, from the
+    // lowest.
     let (mut at, mut total) = (0usize, held as usize);
-    while pos > prefix {
-        if let Some((_, bytes)) = d[prefix..pos].split_last_chunk::<8>() {
+    let mut rest = bytes;
+    while let Some((&byte, before)) = rest.split_last() {
+        if let Some((before, eight)) = rest.split_last_chunk::<8>() {
             // The last byte first, which the stream's first bits are.
-            let word = u64::from_be_bytes(*bytes);
+            let word = u64::from_be_bytes(*eight);
             // No byte of the eight has its low seven bits all set: they
             // are 64 bits as they are.
             let v = !(word | ONES << 7);
@@ -266,13 +309,11 @@ fn unstuff_vlc(d: &[u8], prefix: usize, out: &mut [u8]) -> (usize, usize) {
                 hold = word.checked_shr(64 - held).unwrap_or(0);
                 at += 8;
                 total += 64;
-                pos -= 8;
-                last = bytes[0];
+                last = eight[0];
+                rest = before;
                 continue;
             }
         }
-        pos -= 1;
-        let byte = d[pos];
         let n = if last > 0x8F && byte & 0x7F == 0x7F {
             7
         } else {
@@ -288,24 +329,77 @@ fn unstuff_vlc(d: &[u8], prefix: usize, out: &mut [u8]) -> (usize, usize) {
             hold >>= 8;
             held -= 8;
         }
+        rest = before;
     }
     if held > 0 {
         out[at] = hold as u8;
         at += 1;
     }
-    out[at..at + 8].fill(0);
+    out[at..at + PAD].fill(0);
     (at, total)
 }
 
-/// The VLC and MEL bit-streams as the first sweep reads them: what it
-/// reads at every quad, which is all of the VLC bit-stream and, of the
-/// MEL bit-stream, the run it is in. The MEL decoder itself is apart
-/// ([`next_run`]), so that nothing here has an address and all of it
-/// stays in registers.
-struct Codewords<'a> {
-    /// The VLC bit-stream unstuffed ([`unstuff_vlc`]), and the bytes its
-    /// bits take.
+/// Unstuffs a bit-stream read forwards from the start of `bytes`, the
+/// MagSgn and SigProp bit-streams (T.814 7.1.2, 7.1.5), into `out`: each
+/// byte's bits from its lowest, the byte after one of 0xFF giving seven;
+/// then, where `ones` says so, the byte of 0xFF that an encoder may have
+/// dropped from the end of the MagSgn bit-stream. Gives the bytes the
+/// bits take, past which [`PAD`] bytes are zeros, and how many bits there
+/// are.
+fn unstuff_forward(bytes: &[u8], ones: bool, out: &mut [u8]) -> (usize, usize) {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    // The bits not yet written, fewer than eight, from the lowest.
+    let (mut hold, mut held) = (0u64, 0u32);
+    let (mut at, mut total) = (0usize, 0usize);
+    let mut after_ff = false;
+    let mut rest = bytes;
+    while let Some((&byte, after)) = rest.split_first() {
+        if !after_ff && let Some((eight, after)) = rest.split_first_chunk::<8>() {
+            let word = u64::from_le_bytes(*eight);
+            // No byte of the eight is 0xFF: they are 64 bits as they are.
+            if (!word).wrapping_sub(ONES) & word & (ONES << 7) == 0 {
+                out[at..at + 8].copy_from_slice(&(hold | word << held).to_le_bytes());
+                hold = word.checked_shr(64 - held).unwrap_or(0);
+                at += 8;
+                total += 64;
+                rest = after;
+                continue;
+            }
+        }
+        let n = if after_ff { 7 } else { 8 };
+        hold |= u64::from(byte & (0xFF >> (8 - n))) << held;
+        held += n;
+        total += n as usize;
+        after_ff = byte == 0xFF;
+        if held >= 8 {
+            out[at] = hold as u8;
+            at += 1;
+            hold >>= 8;
+            held -= 8;
+        }
+        rest = after;
+    }
+    if ones {
+        let n = if after_ff { 7 } else { 8 };
+        hold |= (0xFF >> (8 - n)) << held;
+        held += n;
+        total += n as usize;
+    }
+    while held > 0 {
+        out[at] = hold as u8;
+        at += 1;
+        hold >>= 8;
+        held = held.saturating_sub(8);
+    }
+    out[at..at + PAD].fill(0);
+    (at, total)
+}
+
+/// A bit-stream unstuffed ([`unstuff_forward`], [`unstuff_backward`]),
+/// read from a word.
+struct Bits<'a> {
     bytes: &'a [u8],
+    /// The bytes its bits take.
     limit: usize,
     /// The byte the word's next bits come from.
     at: usize,
@@ -314,12 +408,19 @@ struct Codewords<'a> {
     /// again.
     hold: u64,
     held: u32,
-    /// Twice the zeros left of the MEL decoder's run, and one more where
-    /// a one ends it.
-    run: u32,
 }
 
-impl Codewords<'_> {
+impl<'a> Bits<'a> {
+    fn new(bytes: &'a [u8], limit: usize) -> Self {
+        Self {
+            bytes,
+            limit,
+            at: 0,
+            hold: 0,
+            held: 0,
+        }
+    }
+
     /// Fills the word to 56 bits or more, with zeros past the stream's
     /// end. What it reads waits on no bit read since the fill before.
     #[inline(always)]
@@ -339,11 +440,34 @@ impl Codewords<'_> {
         self.held -= n;
     }
 
-    /// The bits of the VLC bit-stream read.
+    /// The next `n` bits, of those the last fill left.
+    #[inline(always)]
+    fn take(&mut self, n: u32) -> u32 {
+        let bits = self.hold & ((1 << n) - 1);
+        self.skip(n);
+        bits as u32
+    }
+
+    /// The bits read.
     fn read(&self) -> usize {
         8 * self.at - self.held as usize
     }
+}
 
+/// The VLC and MEL bit-streams as the first sweep reads them: what it
+/// reads at every quad, which is all of the VLC bit-stream and, of the
+/// MEL bit-stream, the run it is in. The MEL decoder itself is apart
+/// ([`next_run`]), so that nothing here has an address and all of it
+/// stays in registers.
+struct Codewords<'a> {
+    /// The VLC bit-stream.
+    bits: Bits<'a>,
+    /// Twice the zeros left of the MEL decoder's run, and one more where
+    /// a one ends it.
+    run: u32,
+}
+
+impl Codewords<'_> {
     /// Whether the next symbol of `mel` is a one.
     #[inline(always)]
     fn symbol(&mut self, mel: &mut Mel<'_>) -> bool {
@@ -365,8 +489,8 @@ impl Codewords<'_> {
         if context == 0 && !self.symbol(mel) {
             return 0;
         }
-        let entry = table[(context as usize | (self.hold & 127) as usize) & 1023];
-        self.skip(entry & 63);
+        let entry = table[(context as usize | (self.bits.hold & 127) as usize) & 1023];
+        self.bits.skip(entry & 63);
         entry
     }
 }
@@ -419,7 +543,7 @@ fn first_sweep(
         for pair in row.chunks_mut(2) {
             let (above, _) = north[x..].split_first_chunk_mut::<3>()?;
             // A pair of quads takes 30 bits at most.
-            codewords.fill();
+            codewords.bits.fill();
             let first = codewords.quad(mel, table, u32::from(above[1]) | west);
             let second = if pair.len() == 2 {
                 codewords.quad(mel, table, u32::from(above[2]) | (first & NEXT))
@@ -434,14 +558,14 @@ fn first_sweep(
             // above 2.
             let both = top && first & second & OFF != 0;
             let base = if both && codewords.symbol(mel) { 2 } else { 0 };
-            let head = (codewords.hold & 63) as usize;
+            let head = (codewords.bits.hold & 63) as usize;
             let index = if both && base == 0 {
                 256 + head
             } else {
                 head | (first & OFF) as usize | ((second & OFF) << 1) as usize
             };
             let found = RESIDUALS[index];
-            let suffixes = codewords.hold >> (found >> 8 & 7);
+            let suffixes = codewords.bits.hold >> (found >> 8 & 7);
             let one = suffixes & ((1 << (found >> 11 & 7)) - 1);
             let other = suffixes >> (found >> 11 & 7) & ((1 << (found >> 14 & 7)) - 1);
             // An extension follows a suffix of 28 or more, and the
@@ -449,7 +573,7 @@ fn first_sweep(
             if one >= 28 || other >= 28 {
                 return None;
             }
-            codewords.skip(found & 63);
+            codewords.bits.skip(found & 63);
             pair[0] = first | (base + (found >> 17 & 7) + one as u32) << RESIDUAL;
             if let Some(quad) = pair.get_mut(1) {
                 *quad = second | (base + (found >> 20 & 7) + other as u32) << RESIDUAL;
@@ -463,61 +587,7 @@ fn first_sweep(
         }
         north[x] = (pending << 7) as u16;
     }
-    Some(codewords.read())
-}
-
-/// Unstuffs the MagSgn byte-stream `d[..prefix]` where it lies (T.814
-/// 7.1.2): each byte's bits from its lowest, the byte after one of 0xFF
-/// giving seven, then the byte of 0xFF that an encoder may have dropped,
-/// and zeros. Gives the bytes the bits take, past which [`PAD`] bytes are
-/// zeros, and how many bits there are.
-fn unstuff_magsgn(d: &mut [u8], prefix: usize) -> (usize, usize) {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    // The bits not yet written, fewer than eight, from the lowest.
-    let (mut hold, mut held) = (0u64, 0u32);
-    let (mut out, mut total) = (0usize, 0usize);
-    let mut after_ff = false;
-    let mut at = 0;
-    while at < prefix {
-        if !after_ff && let Some((bytes, _)) = d[at..prefix].split_first_chunk::<8>() {
-            let word = u64::from_le_bytes(*bytes);
-            let inverse = !word;
-            // No byte of the eight is 0xFF: they are 64 bits as they are.
-            if inverse.wrapping_sub(ONES) & word & (ONES << 7) == 0 {
-                d[out..out + 8].copy_from_slice(&(hold | word << held).to_le_bytes());
-                hold = word.checked_shr(64 - held).unwrap_or(0);
-                out += 8;
-                total += 64;
-                at += 8;
-                continue;
-            }
-        }
-        let byte = d[at];
-        let n = if after_ff { 7 } else { 8 };
-        hold |= u64::from(byte & (0xFF >> (8 - n))) << held;
-        held += n;
-        total += n as usize;
-        after_ff = byte == 0xFF;
-        at += 1;
-        if held >= 8 {
-            d[out] = hold as u8;
-            out += 1;
-            hold >>= 8;
-            held -= 8;
-        }
-    }
-    let n = if after_ff { 7 } else { 8 };
-    hold |= (0xFF >> (8 - n)) << held;
-    held += n;
-    total += n as usize;
-    while held > 0 {
-        d[out] = hold as u8;
-        out += 1;
-        hold >>= 8;
-        held = held.saturating_sub(8);
-    }
-    d[out..out + PAD].fill(0);
-    (out, total)
+    Some(codewords.bits.read())
 }
 
 /// The second sweep (T.814 7.3.7, 7.3.8): the samples' magnitudes and
