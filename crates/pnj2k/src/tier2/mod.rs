@@ -2447,4 +2447,83 @@ mod tests {
         assert_eq!(ranges, [0..3, 3..9, 9..10, 10..12]);
         assert_eq!(cb.passes, 13);
     }
+
+    /// An HT code-block over four layers (T.814 Annex B): two placeholder
+    /// passes; a third, the first cleanup pass and a significance
+    /// propagation pass; the refinement pass and an empty cleanup pass;
+    /// and an empty significance propagation pass. The cleanup pass's
+    /// segment takes the placeholders before it in its packet, and its
+    /// length their bit; the refinement pass goes on the segment of the
+    /// pass before it.
+    #[test]
+    fn ht_segments_read_as_t814_annex_b_lays_them_out() {
+        let mut b = header(1, 0, 4, block_style::HT);
+        let mut body = Vec::new();
+        let mut h = HeaderBits::default();
+        // Non-empty, the block included, no zero bit-planes, two passes:
+        // neither can be a cleanup pass but the first, so a length of
+        // three bits for it, zero, and one more for the two together.
+        h.bits(1, 1).bits(1, 1).bits(1, 1).bits(0b10, 2);
+        h.bits(0, 1).bits(0, 3).bits(0, 1);
+        body.extend(h.finish());
+        // Three passes: the second can be a cleanup pass, so two passes of
+        // five bytes in four bits, and one of two bytes in three.
+        h.bits(1, 1).bits(1, 1).bits(0b1100, 4);
+        h.bits(0, 1).bits(5, 4).bits(2, 3);
+        body.extend(h.finish());
+        body.extend_from_slice(&[0x11; 5 + 2]);
+        // Two passes, each a segment's last: three bytes and none.
+        h.bits(1, 1).bits(1, 1).bits(0b10, 2);
+        h.bits(0, 1).bits(3, 3).bits(0, 3);
+        body.extend(h.finish());
+        body.extend_from_slice(&[0x22; 3]);
+        // One pass of no bytes.
+        h.bits(1, 1).bits(1, 1).bits(0, 1);
+        h.bits(0, 1).bits(0, 3);
+        body.extend(h.finish());
+        tile_part(&mut b, 0, 1, &[], &body, 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (tile, warnings) = fresh_tile(&b);
+        assert_eq!(warnings, []);
+        let cb = tile.blocks[0];
+        assert_eq!(
+            given(&tile, &cb),
+            [
+                (0, 2, 0),
+                (5, 2, 1),
+                (2, 1, 1),
+                (3, 1, 2),
+                (0, 1, 2),
+                (0, 1, 3)
+            ]
+        );
+        let begins: Vec<bool> = tile
+            .block_contributions(&cb)
+            .map(|c| c.new_segment)
+            .collect();
+        assert_eq!(begins, [true, false, true, false, true, true]);
+        assert_eq!((cb.passes, cb.lblock, cb.segment_passes), (8, 3, 1));
+    }
+
+    /// Before an HT code-block's first cleanup pass, bytes in passes of
+    /// which none can be one are damage: here the second pass, after a
+    /// placeholder.
+    #[test]
+    fn ht_bytes_before_a_cleanup_pass_are_damage() {
+        let mut b = header(1, 0, 2, block_style::HT);
+        let mut body = Vec::new();
+        let mut h = HeaderBits::default();
+        h.bits(1, 1).bits(1, 1).bits(1, 1).bits(0, 1);
+        h.bits(0, 1).bits(0, 3);
+        body.extend(h.finish());
+        h.bits(1, 1).bits(1, 1).bits(0, 1);
+        h.bits(0, 1).bits(4, 3);
+        body.extend(h.finish());
+        body.extend_from_slice(&[0x11; 4]);
+        tile_part(&mut b, 0, 1, &[], &body, 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (tile, warnings) = fresh_tile(&b);
+        assert_eq!(warnings, [Warning::BadPacketHeader { tile: 0 }]);
+        assert_eq!(given(&tile, &tile.blocks[0]), [(0, 1, 0)]);
+    }
 }

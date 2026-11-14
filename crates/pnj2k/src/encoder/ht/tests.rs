@@ -314,3 +314,79 @@ fn wide_magnitudes_round_trip() {
         round_trip(&data, (w, h), 6, true);
     }
 }
+
+/// What T.814 gives no meaning to decodes to a block of zeros, and is
+/// reported: a cleanup segment too short, one whose last bytes give its
+/// MEL and VLC byte-streams no bytes or more than it has, and one whose
+/// MagSgn bit-stream runs out. A segment that holds a marker is reported
+/// as any code-block's is.
+#[test]
+fn damaged_segments_decode_to_zeros() {
+    let mut rng = Rng(11);
+    let (w, h) = (16, 12);
+    let data = block(&mut rng, w, h, 12, 1);
+    let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+    let planes = 32 - or.leading_zeros();
+    let job = Job {
+        data: &data,
+        width: w,
+        height: h,
+        orient: Orient::Ll,
+        planes,
+        passes: 3 * planes - 2,
+        reversible: true,
+        frac: 0,
+        stop: 0.0,
+        weight: 1.0,
+        style: block_style::HT,
+    };
+    let (mut whole, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+    Coder::default().code(&job, true, &mut whole, &mut passes, &mut sets);
+    let len = whole.len();
+    let suffix = 16 * usize::from(whole[len - 1]) + usize::from(whole[len - 2] & 15);
+    let mut decoder = Decoder::default();
+    let mut decode = |bytes: &[u8], passes: u16, planes: u32| {
+        let contributions = [contribution(0, bytes.len() as u32, passes)];
+        let faults = decoder.decode(
+            bytes,
+            &Block {
+                width: w as u32,
+                height: h as u32,
+                orient: Orient::Ll,
+                style: block_style::HT,
+                planes,
+                contributions: &contributions,
+            },
+        );
+        let zero = (0..h).all(|y| (0..w).all(|x| decoder.coefficient(x, y).0 == 0));
+        (faults, zero)
+    };
+    let damaged = Faults {
+        damaged: true,
+        ..Faults::default()
+    };
+    assert_eq!(decode(&whole, 1, 1), (Faults::default(), false));
+    // One byte, and a suffix of none, of one byte and of more than the
+    // segment's.
+    assert_eq!(decode(&whole[..1], 1, 1), (damaged, true));
+    for suffix in [0, 1, len + 1, 4095] {
+        let mut bad = whole.clone();
+        bad[len - 1] = (suffix >> 4) as u8;
+        bad[len - 2] = bad[len - 2] & 0xF0 | (suffix & 15) as u8;
+        assert_eq!(decode(&bad, 1, 1), (damaged, true), "a suffix of {suffix}");
+    }
+    // The MagSgn byte-stream cut to its first byte.
+    let cut = [&whole[..1], &whole[len - suffix..]].concat();
+    assert_eq!(decode(&cut, 1, 1), (damaged, true));
+    // A cleanup pass below the block's last bit-plane.
+    let too_many = Faults {
+        too_many_passes: true,
+        ..Faults::default()
+    };
+    assert_eq!(decode(&whole, 4, 1), (too_many, true));
+    // A marker among the MagSgn bytes: the rest of them misread, at best.
+    let mut marked = whole.clone();
+    marked[1] = 0xFF;
+    marked[2] = 0x93;
+    assert!(decode(&marked, 1, 1).0.marker);
+}

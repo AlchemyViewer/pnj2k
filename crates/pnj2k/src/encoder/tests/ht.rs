@@ -169,3 +169,61 @@ fn ht_parameters_are_checked() {
     assert_eq!(BlockStyle::from_bits(0x48), Some(ht(true)));
     assert_eq!(BlockStyle::from_bits(0x80), None);
 }
+
+/// A region of interest's coefficients, shifted above the rest (T.800
+/// Annex H), are HT code-blocks' as any are: Ccap15 flags the RGN marker
+/// segments, every sample comes back losslessly, and at a small budget
+/// the region is the better for it.
+#[test]
+fn ht_with_a_region_of_interest_round_trips() {
+    let (w, h) = (192u32, 160u32);
+    let px = texture(w, h, 3, 21);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let roi = Roi::new().rect(64, 48, 48, 40);
+    let lossless = EncodeParams::builder()
+        .reversible(true)
+        .block_style(BlockStyle::HT)
+        .roi(roi.clone())
+        .build()
+        .unwrap();
+    let bytes = Encoder::new(lossless).encode(&image).unwrap();
+    assert!(segment(&bytes, [0xFF, 0x5E]).is_some());
+    let cap = segment(&bytes, [0xFF, 0x50]).unwrap();
+    assert_eq!(cap[4] & 0x10, 0x10, "{cap:02X?}");
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    assert_eq!(cs.warnings(), &[] as &[Warning]);
+    let (out, ..) = decode_all(&bytes, 0);
+    assert_eq!(out, px);
+
+    let inside = |out: &[u8]| {
+        let mut sum = 0.0;
+        for y in 48..88usize {
+            for x in 64..112usize {
+                for c in 0..3 {
+                    let i = (y * w as usize + x) * 3 + c;
+                    let d = f64::from(out[i]) - f64::from(px[i]);
+                    sum += d * d;
+                }
+            }
+        }
+        sum
+    };
+    let coded = |roi: Option<Roi>| {
+        let mut b = EncodeParams::builder()
+            .block_style(BlockStyle::HT)
+            .layers(&[Layer::Bytes(5_000)]);
+        if let Some(roi) = roi {
+            b = b.roi(roi);
+        }
+        let bytes = Encoder::new(b.build().unwrap()).encode(&image).unwrap();
+        assert!(bytes.len() <= 5_000);
+        decode_all(&bytes, 0).0
+    };
+    let (with, without) = (coded(Some(roi)), coded(None));
+    assert!(
+        inside(&with) < inside(&without),
+        "{} against {}",
+        inside(&with),
+        inside(&without)
+    );
+}
