@@ -37,7 +37,7 @@ const MAGNITUDE_BOUNDS: [u8; 32] = {
 };
 
 /// Part 15's capabilities (Ccap15, T.814 Table A.2), as the plan and the
-/// coded blocks have them. Every HT code-block holds one HT set.
+/// coded blocks have them.
 fn ccap15(h: &Header<'_>, coded: &Coded) -> u16 {
     let plan = h.plan;
     let ht = |style: u8| style & block_style::HT != 0;
@@ -46,6 +46,11 @@ fn ccap15(h: &Header<'_>, coded: &Coded) -> u16 {
     // tile-component's are all of one kind.
     if !plan.comps.iter().all(|c| ht(c.style.block_style)) {
         cap |= 1 << 15;
+    }
+    // An HT code-block holds one HT set for each layer that sent it one:
+    // more than one only over several layers (A.3.3).
+    if coded.layers > 1 {
+        cap |= 1 << 13;
     }
     if coded.roi.iter().any(|&shift| shift > 0) {
         cap |= 1 << 12;

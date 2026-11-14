@@ -156,16 +156,10 @@ fn ht_parameters_are_checked() {
         b.build().unwrap_err();
     };
     refused(EncodeParams::builder().block_style(BlockStyle::HT | BlockStyle::BYPASS));
-    refused(
-        EncodeParams::builder()
-            .block_style(BlockStyle::HT)
-            .layers(&[Layer::Bytes(1000), Layer::All]),
-    );
-    refused(
-        EncodeParams::builder()
-            .component(0, ComponentParams::new().block_style(BlockStyle::HT))
-            .layers(&[Layer::Bytes(1000), Layer::All]),
-    );
+    refused(EncodeParams::builder().component(
+        0,
+        ComponentParams::new().block_style(BlockStyle::HT | BlockStyle::RESET),
+    ));
     assert_eq!(BlockStyle::from_bits(0x48), Some(ht(true)));
     assert_eq!(BlockStyle::from_bits(0x80), None);
 }
@@ -226,4 +220,146 @@ fn ht_with_a_region_of_interest_round_trips() {
         inside(&with),
         inside(&without)
     );
+}
+
+/// HT code-blocks over several quality layers: each layer lands on its
+/// size, its prefix decodes, to a better image than the layer before, and
+/// the last, of every pass, to the image itself. Ccap15 says a code-block
+/// may hold more than one HT set (T.814 A.3.3).
+#[test]
+fn ht_layers_land_on_their_sizes_and_rise_in_quality() {
+    for (w, h, n, seed) in [
+        (192u32, 160u32, 3u8, 31u32),
+        (128, 96, 1, 32),
+        (300, 200, 3, 33),
+    ] {
+        let px = texture(w, h, n, seed);
+        let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
+        let raw = (w * h * u32::from(n)) as u64;
+        let sizes = [raw / 40, raw / 12, raw / 4];
+        let mut layers: Vec<Layer> = sizes.iter().map(|&b| Layer::Bytes(b)).collect();
+        layers.push(Layer::All);
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .block_style(ht(seed % 2 == 0))
+            .layers(&layers)
+            .build()
+            .unwrap();
+        let mut enc = Encoder::new(params);
+        let bytes = enc.encode(&image).unwrap();
+        let report = enc.working.report.clone();
+        let at = format!("{w}x{h}x{n}");
+        let cap = segment(&bytes, [0xFF, 0x50]).unwrap();
+        assert_eq!(cap[4] & 0x20, 0x20, "{at}: {cap:02X?}");
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        assert_eq!(cs.warnings(), &[] as &[Warning]);
+        assert_eq!(cs.info().layers, 4);
+        check_layer_ends(&report).unwrap();
+        let mut last = 0.0;
+        for (l, &end) in report.ends.iter().enumerate() {
+            if let Some(&size) = sizes.get(l) {
+                assert!(end <= size, "{at} layer {l}: {end} over {size}");
+                assert!(
+                    end as f64 >= size as f64 * 0.9,
+                    "{at} layer {l}: {end} well under {size}"
+                );
+            }
+            // The layer's prefix, and the whole codestream decoded to it.
+            let (prefix, ..) = decode_in(&bytes[..end as usize], 0, Mode::Lenient);
+            let channels = cs.components().len() as u16;
+            let req = request()
+                .layers(l as u16 + 1)
+                .components(0..channels)
+                .format(PixelFormat::from_channels(usize::from(channels), 8).unwrap());
+            let img = Decoder::new().decode(&cs, &bytes, &req).unwrap();
+            assert_eq!(img.as_u8().unwrap(), prefix, "{at} layer {l}");
+            let quality = psnr(&prefix, &px);
+            assert!(quality > last, "{at} layer {l}: {quality} dB after {last}");
+            last = quality;
+        }
+        let (out, ..) = decode_all(&bytes, 0);
+        assert_eq!(out, px, "{at}");
+    }
+}
+
+/// A lossy HT encode of several layers: each a better image. An HT set
+/// codes its block over again, so a layer's bytes hold what the layers
+/// before sent of the blocks it sends another set: the first layer is as
+/// good as one layer of its size, and the later ones within three
+/// decibels of one of theirs.
+#[test]
+fn lossy_ht_layers_pay_for_the_sets_before() {
+    let (w, h) = (256u32, 256u32);
+    let px = texture(w, h, 3, 9);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let encode = |layers: &[Layer]| {
+        let params = EncodeParams::builder()
+            .block_style(BlockStyle::HT)
+            .layers(layers)
+            .build()
+            .unwrap();
+        let mut enc = Encoder::new(params);
+        let bytes = enc.encode(&image).unwrap();
+        (bytes, enc.working.report.clone())
+    };
+    let sizes = [3_000u64, 12_000, 40_000];
+    let layers: Vec<Layer> = sizes.iter().map(|&b| Layer::Bytes(b)).collect();
+    let (bytes, report) = encode(&layers);
+    assert!(bytes.len() as u64 <= sizes[2]);
+    check_layer_ends(&report).unwrap();
+    let mut last = 0.0;
+    for (l, &end) in report.ends.iter().enumerate() {
+        let (out, ..) = decode_in(&bytes[..end as usize], 0, Mode::Lenient);
+        let quality = psnr(&out, &px);
+        assert!(quality > last + 1.0, "layer {l}: {quality} dB after {last}");
+        // One layer of the same size.
+        let (alone, _) = encode(&[Layer::Bytes(sizes[l])]);
+        let (out, ..) = decode_all(&alone, 0);
+        let best = psnr(&out, &px);
+        let short = if l == 0 { 0.01 } else { 3.0 };
+        assert!(
+            quality > best - short,
+            "layer {l}: {quality} dB against {best} alone"
+        );
+        last = quality;
+    }
+}
+
+/// HT code-blocks over layers of a quality each, four decibels apart, and
+/// a last of every pass: each layer comes as near its quality as one
+/// layer asked for it does, and the last holds the image.
+#[test]
+fn ht_layers_meet_their_psnr() {
+    let (w, h) = (160u32, 120u32);
+    let px = texture(w, h, 3, 77);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let mut layers: Vec<Layer> = [26.0, 30.0, 34.0, 38.0, 42.0]
+        .iter()
+        .map(|&db| Layer::Psnr(db))
+        .collect();
+    layers.push(Layer::All);
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .block_style(BlockStyle::HT)
+        .code_blocks(16, 16)
+        .layers(&layers)
+        .build()
+        .unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    assert_eq!(cs.warnings(), &[] as &[Warning]);
+    let mut last = 0.0;
+    for (l, db) in [26.0, 30.0, 34.0, 38.0, 42.0].into_iter().enumerate() {
+        let req = request()
+            .layers(l as u16 + 1)
+            .components(0..3)
+            .format(PixelFormat::Rgb8);
+        let img = Decoder::new().decode(&cs, &bytes, &req).unwrap();
+        let quality = psnr(img.as_u8().unwrap(), &px);
+        assert!(quality >= db - 1.5, "layer {l}: {quality} dB for {db}");
+        assert!(quality > last, "layer {l}: {quality} dB after {last}");
+        last = quality;
+    }
+    let (out, ..) = decode_all(&bytes, 0);
+    assert_eq!(out, px);
 }

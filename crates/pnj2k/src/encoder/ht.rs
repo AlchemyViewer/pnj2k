@@ -9,7 +9,9 @@
 //! block is written with, and how many of its passes: the cut points are
 //! Part 1's, a pass apart, and each removes the squared error Part 1's
 //! pass of the same place removes. What differs is the bytes: those of a
-//! cut are its own set's, not a prefix of the next cut's.
+//! cut are its own set's, not a prefix of the next cut's. A later quality
+//! layer adds to a block the refinement passes of the set it has, or
+//! another set whole.
 //!
 //! Where every pass is to be kept, as in a lossless encode, only the last
 //! set, a cleanup pass at the lowest bit-plane, is coded.
@@ -29,9 +31,10 @@ const NEW: u8 = 2;
 /// The values [`Coder::code`] keeps for each HT set of a code-block: where
 /// its bytes start past the block's first, then the bytes of its cleanup
 /// segment, of its refinement segment holding the significance propagation
-/// pass alone, and of the one holding both refinement passes, which follow
-/// one another there.
-pub(crate) const SET_VALUES: usize = 4;
+/// pass alone, of the one holding both refinement passes, and of the
+/// magnitude refinement pass's own, which a layer after the one that sent
+/// the first of them adds to it: they follow one another there.
+pub(crate) const SET_VALUES: usize = 5;
 
 /// The MagSgn and SigProp byte-streams' packer (T.814 F.4): bits from each
 /// byte's lowest, seven in the byte after one of 0xFF.
@@ -249,7 +252,9 @@ pub(crate) struct Coder {
 impl Coder {
     /// Codes `job` onto the end of `out`: an HT set for each bit-plane,
     /// from the highest, or only the last where `whole` says every pass is
-    /// kept. Gives a [`PassOut`] for each cut onto `passes`, whose length
+    /// kept. Where `layered` says the block may be written over several
+    /// quality layers, each set's magnitude refinement pass is kept apart
+    /// as well. Gives a [`PassOut`] for each cut onto `passes`, whose length
     /// is that of the bytes the block takes cut there, and the
     /// [`SET_VALUES`] of each of the block's sets onto `sets`, zeros for
     /// one not coded.
@@ -261,6 +266,7 @@ impl Coder {
         &mut self,
         job: &Job<'_, M>,
         whole: bool,
+        layered: bool,
         out: &mut Vec<u8>,
         passes: &mut Vec<PassOut>,
         sets: &mut Vec<u32>,
@@ -305,12 +311,15 @@ impl Coder {
                 break;
             }
             let found = self.significance(job, plane - 1, vcausal);
-            let alone = self.sigprop_alone(out);
+            let alone = self.sigprop_alone(out, layered);
             values[2] = alone;
             self.cuts.push((cleanup + alone, removed + found));
             let refined = self.refinement(job, plane - 1);
             let both = self.both_refinements(out);
             values[3] = both;
+            if layered {
+                values[4] = self.magref_alone(out);
+            }
             self.cuts.push((cleanup + both, removed + found + refined));
         }
         // Each cut that a later one does not better in bytes.
@@ -597,12 +606,17 @@ impl Coder {
     /// Puts on `out` the refinement segment that holds the significance
     /// propagation pass alone (termSPPacker), and gives its length. The
     /// packer is left as it was, for the segment that holds both passes.
-    fn sigprop_alone(&self, out: &mut Vec<u8>) -> u32 {
+    ///
+    /// A decoder reads the bits past a segment's end as zeros, so a last
+    /// byte of none but zeros is left out: but not where `layered` says a
+    /// later packet may put the magnitude refinement pass's bytes after
+    /// these, which would then be read in its place.
+    fn sigprop_alone(&self, out: &mut Vec<u8>, layered: bool) -> u32 {
         let from = out.len();
         let sp = &self.sigprop;
         out.extend_from_slice(&sp.out);
         let mut after_ff = sp.max == 7;
-        if sp.tmp != 0 {
+        if sp.tmp != 0 || layered && sp.bits > 0 {
             out.push(sp.tmp as u8);
             after_ff = sp.tmp == 0xFF;
         }
@@ -636,6 +650,21 @@ impl Coder {
             }
         }
         out.extend(apart);
+        out.extend(mr.out.iter().rev());
+        (out.len() - from) as u32
+    }
+
+    /// Puts on `out` the magnitude refinement pass's bytes alone, and
+    /// gives their length: a codeword segment that, after the one of
+    /// [`sigprop_alone`](Self::sigprop_alone) in an earlier packet, makes
+    /// with it a refinement segment of both passes (T.814 B.3). Each
+    /// stream ends within its own bytes, read from its own end of them.
+    fn magref_alone(&self, out: &mut Vec<u8>) -> u32 {
+        let from = out.len();
+        let mr = &self.magref;
+        if mr.bits > 0 {
+            out.push(mr.tmp as u8);
+        }
         out.extend(mr.out.iter().rev());
         (out.len() - from) as u32
     }

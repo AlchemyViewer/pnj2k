@@ -1131,9 +1131,6 @@ impl EncodeParams {
                 self.progression_changes.len()
             ));
         }
-        // An HT code-block is coded over again for each cut it could be
-        // written at, and one of those is written: a second layer would
-        // hold it over again.
         let styles = std::iter::once(self.block_style)
             .chain(self.components.iter().filter_map(|c| c.1.block_style));
         for style in styles {
@@ -1144,9 +1141,6 @@ impl EncodeParams {
                 return bad(
                     "HT code-blocks with a flag other than vertically causal contexts".to_owned(),
                 );
-            }
-            if !matches!(&self.layers, Layers::Targets(t) if t.len() == 1) {
-                return bad("HT code-blocks in more than one quality layer".to_owned());
             }
             if self.profile != Profile::Unrestricted {
                 return bad("HT code-blocks under Profile 0 or Profile 1".to_owned());

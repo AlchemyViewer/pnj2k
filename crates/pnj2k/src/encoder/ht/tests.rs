@@ -110,7 +110,7 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
     };
     let mut coder = Coder::default();
     let (mut out, mut passes, mut sets) = (vec![0xAA; 3], Vec::new(), Vec::new());
-    coder.code(&job, false, &mut out, &mut passes, &mut sets);
+    coder.code(&job, false, true, &mut out, &mut passes, &mut sets);
     if planes == 0 {
         assert!(passes.is_empty() && out.len() == 3);
         return;
@@ -185,7 +185,28 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
         }
         let mut after = kept.clone();
         after[0].passes = 3 * set as u16 + 1;
-        for (contributions, planes) in [(kept, planes - set), (after, planes)] {
+        let mut given = vec![(kept, planes - set), (after, planes)];
+        if refinements == 2 {
+            // The two refinement passes a packet each: the significance
+            // propagation pass's segment, and the magnitude refinement
+            // pass's bytes after it, one refinement segment together.
+            let alone = cleanup + v[1] as usize;
+            let own = alone + (v[2] + v[3]) as usize;
+            assert!(v[4] <= v[3]);
+            assert!(!holds_marker(&out[own..own + v[4] as usize]));
+            given.push((
+                vec![
+                    contribution(cleanup, v[1], 1),
+                    contribution(alone, v[2], 1),
+                    Contribution {
+                        new_segment: false,
+                        ..contribution(own, v[4], 1)
+                    },
+                ],
+                planes - set,
+            ));
+        }
+        for (contributions, planes) in given {
             let faults = decoder.decode(
                 &out,
                 &Block {
@@ -238,13 +259,13 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
 
     // Coded for every pass, the block is its last set alone.
     let (mut whole, mut all, mut one) = (Vec::new(), Vec::new(), Vec::new());
-    coder.code(&job, true, &mut whole, &mut all, &mut one);
+    coder.code(&job, true, false, &mut whole, &mut all, &mut one);
     let last = &sets[SET_VALUES * (planes as usize - 1)..];
     assert_eq!(whole, out[3 + last[0] as usize..][..last[1] as usize]);
     assert_eq!(all.len(), passes.len());
     assert_eq!(all.last().unwrap().len, last[1]);
     assert!(all[..all.len() - 1].iter().all(|p| p.gain == 0.0));
-    assert_eq!(one[one.len() - SET_VALUES..], [0, last[1], 0, 0]);
+    assert_eq!(one[one.len() - SET_VALUES..], [0, last[1], 0, 0, 0]);
 }
 
 #[test]
@@ -341,7 +362,7 @@ fn damaged_segments_decode_to_zeros() {
         style: block_style::HT,
     };
     let (mut whole, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
-    Coder::default().code(&job, true, &mut whole, &mut passes, &mut sets);
+    Coder::default().code(&job, true, false, &mut whole, &mut passes, &mut sets);
     let len = whole.len();
     let suffix = 16 * usize::from(whole[len - 1]) + usize::from(whole[len - 2] & 15);
     let mut decoder = Decoder::default();
@@ -430,6 +451,7 @@ fn a_damaged_set_gives_way_to_the_one_before() {
     Coder::default().code(
         &job(&data, w, h, planes),
         false,
+        false,
         &mut out,
         &mut passes,
         &mut sets,
@@ -510,6 +532,7 @@ fn blocks_of_more_than_62_planes_keep_the_top_62() {
     let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
     Coder::default().code(
         &job(&data, w, h, coded),
+        false,
         false,
         &mut out,
         &mut passes,

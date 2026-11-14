@@ -1335,13 +1335,14 @@ impl Working {
                     // the one written. An HT block keeps each set's place
                     // and lengths where another keeps its passes' lengths.
                     let whole = self.keeps_all && floor == 0;
+                    let layered = self.coded.layers > 1;
                     let sets = &mut self.coded.lens;
                     if wide {
-                        self.ht
-                            .code(&job!(&*self.wide), whole, data_out, passes, sets);
+                        let job = job!(&*self.wide);
+                        self.ht.code(&job, whole, layered, data_out, passes, sets);
                     } else {
-                        self.ht
-                            .code(&job!(&*self.quantised), whole, data_out, passes, sets);
+                        let job = job!(&*self.quantised);
+                        self.ht.code(&job, whole, layered, data_out, passes, sets);
                     }
                 } else if wide {
                     self.coder
@@ -2224,7 +2225,7 @@ fn lower_bound(forecast: &[u64], budget: u64) -> u16 {
 }
 
 /// The slope a 16-bit log stands for.
-fn slope_of(log: u16) -> f64 {
+pub(crate) fn slope_of(log: u16) -> f64 {
     ((f64::from(log) - 32768.0) / 256.0).exp2()
 }
 
