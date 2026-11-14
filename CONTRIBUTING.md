@@ -176,6 +176,7 @@ so any codec whose command line fits the template can stand in.
 | Variable | Holds | Made by |
 |---|---|---|
 | `PNJ2K_CONFORMANCE` | OpenJPEG's test data at a pinned commit: its conformance directories, the JPEG 2000 files of `input/nonregression`, and the header dumps of `baseline/nonregression` | `cargo xtask testdata` |
+| `PNJ2K_HTJ2K_CONFORMANCE` | ITU-T T.803's HTJ2K test codestreams, with the Part 1 reference images they are held to | a clone of `https://gitlab.com/wg1/htj2k-codestreams` (281 MB); no xtask fetches it |
 | `PNJ2K_CORPUS` | A sample of real-world codestreams with a `manifest.tsv` | you; see [Measuring](#measuring) |
 | `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5.4 tree with `include/openjpeg-2.5` and `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature; outside MSVC, a `lib/` without the static library links the shared one | your OpenJPEG build |
 | `PNJ2K_REF_DECODE` | The resilience reference's decoder command line, as a template (`pnj2k_oracle::command`) | you |
@@ -188,6 +189,7 @@ The tests that read them:
 | Test | Needs | Checks |
 |---|---|---|
 | `pnj2k` `tests/conformance.rs` | `PNJ2K_CONFORMANCE` | The 15444-4 Profile 0 and 1 codestreams against their reference images, within ITU-T T.803's peak and mean squared error limits, in lenient and strict mode |
+| `pnj2k` `tests/conformance.rs` | `PNJ2K_HTJ2K_CONFORMANCE` | The HTJ2K codestreams of HT code-blocks against the same reference images, within T.803's class 1h limits in lenient and strict mode, and each set's most precise within class 0h; those of both HT and Part 1 code-blocks refused |
 | `pnj2k` `tests/jp2_reader.rs` | `PNJ2K_CONFORMANCE` | ITU-T T.803 Annex G: the nine JP2 files decoded to sRGB against their reference images within Table G.1's peak error, in lenient and strict mode, and regions of an upsampled decode against the whole |
 | `pnj2k` `tests/nonregression.rs` | `PNJ2K_CONFORMANCE` | Every nonregression file probed, parsed in both modes, decoded at several discards into pixels and planes, reached and extended over prefixes, with no panic, within the default limits and a time bound; which files decode, pinned; their headers read as OpenJPEG's dumps read them; two JP2 files' departures from Annex I refused in strict mode; and `kodak_2layers_lrcp.j2c`'s packet header with a 1 where a 0 bit is stuffed taken for damage |
 | `pnj2k-oracle` `tests/conformance.rs` | `PNJ2K_CONFORMANCE`, the `openjpeg` feature | What OpenJPEG decodes of the same codestreams |
