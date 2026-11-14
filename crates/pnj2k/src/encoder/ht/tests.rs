@@ -390,3 +390,321 @@ fn damaged_segments_decode_to_zeros() {
     marked[2] = 0x93;
     assert!(decode(&marked, 1, 1).0.marker);
 }
+
+/// A job that codes `data`, 32-bit magnitudes of `planes` bit-planes.
+fn job(data: &[u32], w: usize, h: usize, planes: u32) -> Job<'_> {
+    Job {
+        data,
+        width: w,
+        height: h,
+        orient: Orient::Ll,
+        planes,
+        passes: 3 * planes - 2,
+        reversible: true,
+        frac: 0,
+        stop: 0.0,
+        weight: 1.0,
+        style: block_style::HT,
+    }
+}
+
+/// The coefficients the decoder holds, a magnitude and whether it is
+/// negative for each.
+fn coefficients(decoder: &Decoder, w: usize, h: usize) -> Vec<(u64, bool)> {
+    (0..w * h)
+        .map(|i| decoder.coefficient(i % w, i / w))
+        .collect()
+}
+
+/// A set whose cleanup segment does not decode gives way to the last
+/// before it that does, with its refinement passes, and the damage is
+/// reported; with none before it the block is zeros.
+#[test]
+fn a_damaged_set_gives_way_to_the_one_before() {
+    let mut rng = Rng(23);
+    let (w, h) = (16, 12);
+    let data = block(&mut rng, w, h, 12, 1);
+    let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+    let planes = 32 - or.leading_zeros();
+    let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+    Coder::default().code(
+        &job(&data, w, h, planes),
+        false,
+        &mut out,
+        &mut passes,
+        &mut sets,
+    );
+    // The set three planes up with both its refinement passes, a set of no
+    // bytes, and the last set.
+    let early = planes - 4;
+    let v = &sets[SET_VALUES * early as usize..][..SET_VALUES];
+    let last = &sets[SET_VALUES * (planes as usize - 1)..][..SET_VALUES];
+    let none = |passes| Contribution {
+        new_segment: true,
+        ..contribution(0, 0, passes)
+    };
+    let given = [
+        contribution(v[0] as usize, v[1], 3 * early as u16 + 1),
+        contribution((v[0] + v[1] + v[2]) as usize, v[3], 2),
+        none(1),
+        none(2),
+        none(1),
+        none(2),
+        contribution(last[0] as usize, last[1], 1),
+    ];
+    let mut decoder = Decoder::default();
+    let mut decode = |bytes: &[u8], contributions: &[Contribution]| {
+        let faults = decoder.decode(
+            bytes,
+            &Block {
+                width: w as u32,
+                height: h as u32,
+                orient: Orient::Ll,
+                style: block_style::HT,
+                planes,
+                contributions,
+            },
+        );
+        (faults, coefficients(&decoder, w, h))
+    };
+    let (faults, whole) = decode(&out, &given);
+    assert_eq!(faults, Faults::default());
+    for (i, &(m, neg)) in whole.iter().enumerate() {
+        let want = u64::from(data[i] & !NEG);
+        assert_eq!(m, if want == 0 { 0 } else { 2 * want + 1 });
+        assert!(m == 0 || neg == (data[i] & NEG != 0));
+    }
+    let (faults, earlier) = decode(&out, &given[..2]);
+    assert_eq!(faults, Faults::default());
+    assert_ne!(earlier, whole);
+
+    // The last set's suffix length made more than the segment's.
+    let mut bad = out.clone();
+    let end = (last[0] + last[1]) as usize;
+    bad[end - 1] = 0xFF;
+    let damaged = Faults {
+        damaged: true,
+        ..Faults::default()
+    };
+    assert_eq!(decode(&bad, &given), (damaged, earlier));
+    // With the earlier set's damaged too, nothing is left.
+    let end = (v[0] + v[1]) as usize;
+    bad[end - 1] = 0xFF;
+    let (faults, zeros) = decode(&bad, &given);
+    assert_eq!(faults, damaged);
+    assert!(zeros.iter().all(|&(m, _)| m == 0));
+}
+
+/// A block of more bit-planes than a magnitude holds keeps its 62 most
+/// significant, as the generic decoder does. A cleanup pass among them
+/// decodes as any does, at its plane among those kept, and one below them
+/// decodes to its magnitudes without their bits below the lowest kept;
+/// refinement passes of a plane not kept are dropped.
+#[test]
+fn blocks_of_more_than_62_planes_keep_the_top_62() {
+    let mut rng = Rng(41);
+    let (w, h) = (9, 6);
+    let data = block(&mut rng, w, h, 14, 1);
+    let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+    let coded = 32 - or.leading_zeros();
+    let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+    Coder::default().code(
+        &job(&data, w, h, coded),
+        false,
+        &mut out,
+        &mut passes,
+        &mut sets,
+    );
+    let last = &sets[SET_VALUES * (coded as usize - 1)..][..SET_VALUES];
+    let mut decoder = Decoder::default();
+    // The last set's cleanup pass, as that of bit-plane `plane` of a
+    // block of `planes`, with `refinements` passes of no meaning after it.
+    let mut decode = |planes: u32, plane: u32, refinements: u16| {
+        let set = planes - 1 - plane;
+        let mut given = vec![contribution(last[0] as usize, last[1], 3 * set as u16 + 1)];
+        if refinements > 0 {
+            given.push(contribution(0, 5, refinements));
+        }
+        let faults = decoder.decode(
+            &out,
+            &Block {
+                width: w as u32,
+                height: h as u32,
+                orient: Orient::Ll,
+                style: block_style::HT,
+                planes,
+                contributions: &given,
+            },
+        );
+        assert_eq!(faults, Faults::default(), "{planes} planes, plane {plane}");
+        (decoder.dropped_planes(), coefficients(&decoder, w, h))
+    };
+    let expected = |held: &dyn Fn(u64) -> u64| -> Vec<(u64, bool)> {
+        data.iter()
+            .map(|&m| {
+                let stored = held(u64::from(m & !NEG));
+                (stored, stored != 0 && m & NEG != 0)
+            })
+            .collect()
+    };
+    // Among the planes kept, at the lowest of them and below it.
+    let at = |up: u32| move |m: u64| if m == 0 { 0 } else { (2 * m + 1) << up };
+    assert_eq!(decode(70, 20, 0), (8, expected(&at(12))));
+    assert_eq!(decode(70, 8, 2), (8, expected(&at(0))));
+    let cut = |down: u32| {
+        move |m: u64| {
+            if m >> down == 0 {
+                0
+            } else {
+                (m >> down) << 1 | 1
+            }
+        }
+    };
+    assert_eq!(decode(70, 5, 2), (8, expected(&cut(3))));
+    assert_eq!(decode(70, 0, 0), (8, expected(&cut(8))));
+    assert_eq!(decode(63, 0, 0), (1, expected(&cut(1))));
+    assert_eq!(decode(300, 0, 0), (238, expected(&cut(238))));
+    // And of no more than 62, nothing is dropped.
+    assert_eq!(decode(62, 0, 0), (0, expected(&at(0))));
+}
+
+/// Codes a block two samples wide, a quad to each two rows, of magnitudes
+/// of as many as 126 bits, as [`Coder::cleanup`] codes one of magnitudes a
+/// coefficient holds: each `(magnitude, negative)`, row after row.
+fn wide_cleanup(samples: &[(u128, bool)]) -> Vec<u8> {
+    let mut coder = Coder::default();
+    coder.magsgn.clear();
+    coder.mel.clear();
+    coder.vlc.start_vlc();
+    let exponent = |m: u128| {
+        if m == 0 {
+            0
+        } else {
+            128 - (2 * m - 1).leading_zeros()
+        }
+    };
+    let mut north = 0u32;
+    let mut above = [0u32; 2];
+    for (qy, rows) in samples.chunks(4).enumerate() {
+        // The quad's samples in its own order: down the first column,
+        // then the second.
+        let quad: Vec<(u128, bool)> = [0, 2, 1, 3]
+            .iter()
+            .filter_map(|&i| rows.get(i).copied())
+            .collect();
+        let rho = (0..quad.len()).fold(0u32, |r, j| r | u32::from(quad[j].0 != 0) << j);
+        let exps: Vec<u32> = quad.iter().map(|&(m, _)| exponent(m)).collect();
+        let most = exps.iter().copied().max().unwrap_or(0);
+        let predictor = if qy > 0 && rho & rho.wrapping_sub(1) != 0 {
+            above[0].max(above[1]).saturating_sub(1).max(1)
+        } else {
+            1
+        };
+        let bound = most.max(predictor);
+        let u = bound - predictor;
+        let emb = if u > 0 {
+            (0..quad.len()).fold(0u32, |e, j| e | u32::from(exps[j] == most) << j)
+        } else {
+            0
+        };
+        let context = if qy == 0 {
+            0
+        } else {
+            north >> 1 & 1 | (north >> 3 & 1) << 2
+        };
+        let word = u32::from(ENCODE[usize::from(qy > 0)][(context << 8 | rho << 4 | emb) as usize]);
+        assert!(word != 0 || (context == 0 && rho == 0));
+        if context == 0 {
+            coder.mel.symbol(rho != 0);
+        }
+        coder.vlc.put(word & 0x7F, word >> 8 & 7);
+        for (v, len) in uvlc(u) {
+            coder.vlc.put(v, len);
+        }
+        let known = word >> 12;
+        for (j, &(m, negative)) in quad.iter().enumerate() {
+            if m != 0 {
+                let v = 2 * (m - 1) + u128::from(negative);
+                let bits = bound - (known >> j & 1);
+                coder.magsgn.put(v as u64, bits.min(64));
+                coder.magsgn.put((v >> 64) as u64, bits.saturating_sub(64));
+            }
+        }
+        north = rho;
+        above = [
+            exps.get(1).copied().unwrap_or(0),
+            exps.get(3).copied().unwrap_or(0),
+        ];
+    }
+    let mut out = Vec::new();
+    coder.finish_cleanup(&mut out);
+    out
+}
+
+/// A cleanup pass of magnitudes wider than a coefficient holds, in a
+/// block of 80 bit-planes: each is read whole, its exponent kept for the
+/// quad below to predict from, and stored cut to the 62 planes kept.
+#[test]
+fn magnitudes_past_64_bits_are_read_and_cut() {
+    let samples = [
+        ((1u128 << 69) + 0x1234_5678_9ABC, true),
+        (1 << 79, false),
+        (5, false),
+        ((1 << 66) | 1, true),
+        ((1 << 68) | 7, false),
+        (1 << 20, true),
+        (3, true),
+        (0, false),
+        (0, false),
+        (0, false),
+        (0, false),
+        (0, false),
+        (u128::MAX >> 48, false),
+        ((1 << 77) | 1, true),
+        (1 << 18, false),
+        (0xABCD_EF01_2345_6789_ABCD, true),
+    ];
+    let segment = wide_cleanup(&samples);
+    let (w, h, planes) = (2, 8, 80);
+    let mut decoder = Decoder::default();
+    let mut decode = |bytes: &[u8]| {
+        let given = [contribution(
+            0,
+            bytes.len() as u32,
+            3 * (planes as u16 - 1) + 1,
+        )];
+        let faults = decoder.decode(
+            bytes,
+            &Block {
+                width: w as u32,
+                height: h as u32,
+                orient: Orient::Ll,
+                style: block_style::HT,
+                planes,
+                contributions: &given,
+            },
+        );
+        (
+            faults,
+            decoder.dropped_planes(),
+            coefficients(&decoder, w, h),
+        )
+    };
+    let expected: Vec<(u64, bool)> = samples
+        .iter()
+        .map(|&(m, negative)| {
+            let kept = (m >> 18) as u64;
+            if kept == 0 {
+                (0, false)
+            } else {
+                (kept << 1 | 1, negative)
+            }
+        })
+        .collect();
+    assert_eq!(decode(&segment), (Faults::default(), 18, expected));
+    // A magnitude of more bits than the block has planes is damage.
+    let over = wide_cleanup(&[(1 << 80, false), (1, false), (1, true), (2, false)]);
+    let (faults, _, zeros) = decode(&over);
+    assert!(faults.damaged);
+    assert!(zeros.iter().all(|&(m, _)| m == 0));
+}

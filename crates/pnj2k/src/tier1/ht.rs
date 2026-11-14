@@ -6,7 +6,9 @@
 //! at once, and its sign; the significance propagation and magnitude
 //! refinement passes after it code the plane below as Part 1's do under
 //! selective arithmetic coding bypass. A decoder takes one set, the last
-//! that has a cleanup pass, since each set codes the block over again.
+//! that has a cleanup pass, since each set codes the block over again; and
+//! where that set's cleanup segment is damaged, the last before it that is
+//! not.
 //!
 //! The cleanup pass's bytes hold three bit-streams. Samples are taken in
 //! quads of two by two. For each quad, the VLC bit-stream, read backwards
@@ -26,7 +28,16 @@
 //!
 //! Damage T.814 gives no meaning to (a segment whose lengths are
 //! impossible, bit-streams that run out, a magnitude too wide for the
-//! block's bit-planes) leaves the block's coefficients all zero.
+//! block's bit-planes) leaves the block's coefficients all zero, where no
+//! earlier set decodes.
+//!
+//! A block of more bit-planes than a magnitude holds keeps its
+//! [`MAX_PLANES`] most significant, as the generic decoder does. A cleanup
+//! pass codes every plane down to its own together, so one that lies below
+//! the planes kept is read whole, its magnitudes in 128 bits, and each is
+//! cut to the planes kept as it is stored; the exponents the row below
+//! predicts from, which the cut magnitudes no longer tell, wait in the
+//! high bits of the samples' flags.
 
 pub(crate) mod tables;
 
@@ -42,6 +53,10 @@ use tables::DECODE;
 /// The most bytes of an HT cleanup segment that its MEL and VLC
 /// byte-streams take together, Scup (T.814 7.1.1).
 const MAX_SUFFIX: usize = 4079;
+
+/// Where a sample's magnitude exponent waits in its flags, above the bits
+/// the passes use, while a cleanup pass below the planes kept is decoded.
+const EXPONENT: u32 = 16;
 
 /// The MEL code's exponents (T.814 Table 2).
 const MEL_E: [u32; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
@@ -61,8 +76,9 @@ struct Set {
     refinement_passes: u32,
 }
 
-/// Finds the HT set to decode among a code-block's contributions, or none
-/// where they hold no cleanup pass.
+/// Finds the HT set to decode among a code-block's contributions: the
+/// last of those before set `below` whose cleanup segment holds bytes, or
+/// none where there is none.
 ///
 /// The passes before the first cleanup pass are placeholders, three for
 /// each bit-plane skipped, and hold no bytes (T.814 B.1); the first
@@ -74,7 +90,7 @@ struct Set {
 ///
 /// Where the first segment that holds bytes does not end where a cleanup
 /// pass can lie.
-fn find_set(contributions: &[Contribution]) -> Result<Option<Set>, ()> {
+fn find_set(contributions: &[Contribution], below: u32) -> Result<Option<Set>, ()> {
     let mut set: Option<Set> = None;
     let mut started = false;
     // Passes before the segment.
@@ -97,6 +113,9 @@ fn find_set(contributions: &[Contribution]) -> Result<Option<Set>, ()> {
                     return Err(());
                 }
                 started = true;
+                if (end - 1) / 3 >= below {
+                    break;
+                }
                 set = Some(Set {
                     index: (end - 1) / 3,
                     cleanup: i..j,
@@ -108,6 +127,9 @@ fn find_set(contributions: &[Contribution]) -> Result<Option<Set>, ()> {
             // A set whose cleanup segment is empty skips a bit-plane, and
             // its refinement segment is empty with it.
             if holds_bytes {
+                if before / 3 >= below {
+                    break;
+                }
                 set = Some(Set {
                     index: before / 3,
                     cleanup: i..j,
@@ -433,7 +455,10 @@ impl Decoder {
     /// coefficients are then read as the generic decoder's are.
     pub(super) fn decode_ht(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
         self.fast_used = false;
-        self.dropped = 0;
+        // Of more bit-planes than a magnitude holds, the most significant
+        // are kept, as the generic decoder keeps them.
+        let dropped = blk.planes.saturating_sub(MAX_PLANES);
+        self.dropped = dropped;
         let (w, h) = (blk.width as usize, blk.height as usize);
         self.width = w;
         self.height = h;
@@ -446,59 +471,67 @@ impl Decoder {
         if blk.planes == 0 || w == 0 || h == 0 {
             return faults;
         }
-        let set = match find_set(blk.contributions) {
-            Ok(Some(set)) => set,
-            Ok(None) => return faults,
-            Err(()) => {
-                faults.damaged = true;
-                return faults;
-            }
-        };
-        // The cleanup pass's bit-plane, counted from the lowest: Part 1's
-        // cleanup pass of the same place among the passes codes it.
-        let Some(plane) = (blk.planes - 1).checked_sub(set.index) else {
-            faults.too_many_passes = true;
-            return faults;
-        };
-        // A block of more bit-planes than a magnitude holds cannot drop
-        // the passes of the lowest, as the generic decoder does: the
-        // cleanup pass codes every plane together.
-        if blk.planes > MAX_PLANES {
-            faults.damaged = true;
-            return faults;
-        }
-        let mut passes = 1 + set.refinement_passes.min(2);
-        if passes > 1 && plane == 0 {
-            faults.too_many_passes = true;
-            passes = 1;
-        }
         let mut buf = std::mem::take(&mut self.buf);
-        buf.clear();
-        for c in &blk.contributions[set.cleanup] {
-            buf.extend_from_slice(&data[c.range()]);
-        }
-        let cleanup = buf.len();
-        if passes > 1 {
-            for c in &blk.contributions[set.refinement] {
-                buf.extend_from_slice(&data[c.range()]);
+        // The last set that has a cleanup pass, and while that one does
+        // not decode, the last before it.
+        let mut below = u32::MAX;
+        loop {
+            let set = match find_set(blk.contributions, below) {
+                Ok(Some(set)) => set,
+                Ok(None) => break,
+                Err(()) => {
+                    faults.damaged = true;
+                    break;
+                }
+            };
+            below = set.index;
+            // The cleanup pass's bit-plane, counted from the lowest: Part
+            // 1's cleanup pass of the same place among the passes codes it.
+            let Some(plane) = (blk.planes - 1).checked_sub(set.index) else {
+                faults.too_many_passes = true;
+                continue;
+            };
+            // Where it lies among the planes kept, or how far below them.
+            let (kept, cut) = match plane.checked_sub(dropped) {
+                Some(kept) => (kept, 0),
+                None => (0, dropped - plane),
+            };
+            let mut passes = 1 + set.refinement_passes.min(2);
+            if passes > 1 && plane == 0 {
+                faults.too_many_passes = true;
             }
-            // The passes of a refinement segment that holds nothing are
-            // not decoded (T.814 B.3).
-            if buf.len() == cleanup {
+            // The refinement passes code the plane below, which is none
+            // or one not kept.
+            if kept == 0 {
                 passes = 1;
             }
-        }
-        let (cup, refinement) = buf.split_at_mut(cleanup);
-        faults.marker = holds_marker(cup) || holds_marker(refinement);
-        if self.ht_cleanup(cup, plane, passes > 1) {
+            buf.clear();
+            for c in &blk.contributions[set.cleanup] {
+                buf.extend_from_slice(&data[c.range()]);
+            }
+            let cleanup = buf.len();
             if passes > 1 {
-                let vcausal = blk.style & block_style::VCAUSAL != 0;
-                self.ht_significance(refinement, plane - 1, vcausal);
+                for c in &blk.contributions[set.refinement] {
+                    buf.extend_from_slice(&data[c.range()]);
+                }
+                // The passes of a refinement segment that holds nothing
+                // are not decoded (T.814 B.3).
+                if buf.len() == cleanup {
+                    passes = 1;
+                }
             }
-            if passes > 2 {
-                self.ht_refinement(refinement, plane - 1);
+            let (cup, refinement) = buf.split_at_mut(cleanup);
+            faults.marker |= holds_marker(cup) || holds_marker(refinement);
+            if self.ht_cleanup(cup, kept, passes > 1, cut) {
+                if passes > 1 {
+                    let vcausal = blk.style & block_style::VCAUSAL != 0;
+                    self.ht_significance(refinement, kept - 1, vcausal);
+                }
+                if passes > 2 {
+                    self.ht_refinement(refinement, kept - 1);
+                }
+                break;
             }
-        } else {
             faults.damaged = true;
             self.flags.fill(0);
             self.mags.fill(0);
@@ -507,12 +540,13 @@ impl Decoder {
         faults
     }
 
-    /// Decodes the HT cleanup pass (T.814 7.3) of the segment `d` at
-    /// bit-plane `plane`, telling each significant sample's neighbours of
-    /// it where `neighbours` says passes follow that ask. Gives whether
-    /// the segment decoded: where it did not, the coefficients are left
-    /// part written.
-    fn ht_cleanup(&mut self, d: &mut [u8], plane: u32, neighbours: bool) -> bool {
+    /// Decodes the HT cleanup pass (T.814 7.3) of the segment `d`, telling
+    /// each significant sample's neighbours of it where `neighbours` says
+    /// passes follow that ask. The pass's bit-plane is `plane` of those
+    /// the block keeps, or lies `cut` planes below the lowest of them.
+    /// Gives whether the segment decoded: where it did not, the
+    /// coefficients are left part written.
+    fn ht_cleanup(&mut self, d: &mut [u8], plane: u32, neighbours: bool, cut: u32) -> bool {
         let len = d.len();
         if !(2..65535).contains(&len) {
             return false;
@@ -607,6 +641,9 @@ impl Decoder {
         if vlc.overrun {
             return false;
         }
+        if cut > 0 {
+            return self.ht_wide_magnitudes(&mut magsgn, cut) && !magsgn.overrun;
+        }
 
         // The second sweep: the samples' magnitudes and signs.
         for qy in 0..qh {
@@ -669,6 +706,73 @@ impl Decoder {
             }
         }
         !magsgn.overrun
+    }
+
+    /// The cleanup pass's second sweep where the pass lies `cut` planes
+    /// below those the block keeps: each magnitude is read whole and
+    /// stored without its `cut` lowest bits, at the half bit of the lowest
+    /// plane kept, or not at all where it has no bit above them. A
+    /// sample's exponent, which its stored magnitude no longer tells,
+    /// waits in its flags for the row below.
+    #[cold]
+    fn ht_wide_magnitudes(&mut self, magsgn: &mut Forward<'_>, cut: u32) -> bool {
+        let (w, h) = (self.width, self.height);
+        let (qw, qh) = (w.div_ceil(2), h.div_ceil(2));
+        for qy in 0..qh {
+            for qx in 0..qw {
+                let at = 2 * qy * w + 2 * qx;
+                let word = std::mem::take(&mut self.mags[at]);
+                let rho = (word >> 4) as u32 & 15;
+                if rho == 0 {
+                    continue;
+                }
+                let (known, known_one) = ((word >> 8) as u32 & 15, (word >> 12) as u32 & 15);
+                let residual = (word >> 16) as u32;
+                let predictor = if qy > 0 && rho & (rho - 1) != 0 {
+                    let x = 2 * qx;
+                    let most = (x.saturating_sub(1)..(x + 3).min(w))
+                        .map(|x| self.flags[self.index(x, 2 * qy - 1)] >> EXPONENT)
+                        .max()
+                        .unwrap_or(0);
+                    most.saturating_sub(1).max(1)
+                } else {
+                    1
+                };
+                let bound = predictor + residual;
+                if bound > 126 {
+                    return false;
+                }
+                for j in 0..4 {
+                    if rho >> j & 1 == 0 {
+                        continue;
+                    }
+                    let m = bound - (known >> j & 1);
+                    let low = u128::from(magsgn.read(m.min(64)));
+                    let high = u128::from(magsgn.read(m.saturating_sub(64)));
+                    let v = low | high << 64 | u128::from(known_one >> j & 1) << m;
+                    let (x, y) = (2 * qx + (j >> 1), 2 * qy + (j & 1));
+                    // Twice the magnitude and one, as the sweep of a pass
+                    // among the planes kept has it.
+                    let double = (v | 1) + 2;
+                    let above = double.checked_shr(cut + 1).unwrap_or(0);
+                    if x >= w || y >= h || above >> MAX_PLANES != 0 {
+                        return false;
+                    }
+                    let i = self.index(x, y);
+                    self.flags[i] |= (128 - (double - 2).leading_zeros()) << EXPONENT;
+                    if above != 0 {
+                        self.mags[y * w + x] = (above as u64) << 1 | 1;
+                        if v & 1 != 0 {
+                            self.flags[i] |= NEG;
+                        }
+                    }
+                }
+            }
+        }
+        for f in &mut self.flags {
+            *f &= (1 << EXPONENT) - 1;
+        }
+        true
     }
 
     /// Decodes the HT significance propagation pass (T.814 7.4) at

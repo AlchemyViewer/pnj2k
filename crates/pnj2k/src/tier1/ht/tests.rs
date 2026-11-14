@@ -35,7 +35,7 @@ fn set(index: u32, cleanup: Range<usize>, refinement: Range<usize>, passes: u32)
 
 #[test]
 fn the_first_bytes_end_with_the_first_cleanup_pass() {
-    let found = |given: &[(u32, u16, bool)]| find_set(&contributions(given));
+    let found = |given: &[(u32, u16, bool)]| find_set(&contributions(given), u32::MAX);
     // One cleanup pass, and one with its two refinement passes.
     assert_eq!(found(&[(9, 1, true)]), Ok(Some(set(0, 0..1, 1..1, 0))));
     assert_eq!(
@@ -63,7 +63,7 @@ fn the_first_bytes_end_with_the_first_cleanup_pass() {
 
 #[test]
 fn the_last_set_with_a_cleanup_pass_is_taken() {
-    let found = |given: &[(u32, u16, bool)]| find_set(&contributions(given));
+    let found = |given: &[(u32, u16, bool)]| find_set(&contributions(given), u32::MAX);
     // A second set takes the first's place, with its own refinement.
     assert_eq!(
         found(&[
@@ -91,4 +91,24 @@ fn the_last_set_with_a_cleanup_pass_is_taken() {
         ]),
         Ok(Some(set(2, 4..5, 5..5, 0)))
     );
+}
+
+/// Where a set does not decode, the last before it is taken, with the
+/// refinement passes of its own: the sets before set `below`.
+#[test]
+fn the_set_before_one_is_found() {
+    let given = contributions(&[
+        (0, 3, true),
+        (9, 1, true),
+        (4, 2, true),
+        (0, 1, true),
+        (0, 2, true),
+        (20, 1, true),
+        (6, 1, true),
+    ]);
+    assert_eq!(find_set(&given, u32::MAX), Ok(Some(set(3, 5..6, 6..7, 1))));
+    assert_eq!(find_set(&given, 3), Ok(Some(set(1, 1..2, 2..3, 2))));
+    assert_eq!(find_set(&given, 2), Ok(Some(set(1, 1..2, 2..3, 2))));
+    assert_eq!(find_set(&given, 1), Ok(None));
+    assert_eq!(find_set(&given, 0), Ok(None));
 }
