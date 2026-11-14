@@ -604,6 +604,25 @@ bit-planes, its cleanup segment and what the cut keeps of its refinement
 segment. An encode whose layers end in one of every pass codes the last
 set alone.
 
+A block of 32-bit magnitudes, at most 64 samples a side and 30 bits deep
+with its fraction bits, is coded by the passes of `ht/fast.rs`, which put
+into the packers what the others put, bit for bit. A packer stuffs a bit
+after some bytes and so takes its bits a byte at a time at best: these
+passes put theirs one after another into a word and from there into
+bytes, with nothing stuffed, and stuff them into the packer when the
+pass is over, seven bytes at a time where none is one a bit follows. The
+cleanup pass makes ready a row of quads ahead of coding them: sixteen
+samples at once, each sample's exponent and the value it is coded as,
+each quad's largest exponent and the largest above it; and for the whole
+row, as words of four bits a quad, which samples are significant, which
+reach the largest exponent, and the quads' contexts. The two refinement
+passes read no sample: significance, the plane's bits and the signs are
+words of bits a row, and a pass takes each column of a stripe that has a
+sample to code from them, by table. The squared error a pass leaves is
+summed in integers, sixteen samples at once, the square of twice a
+sample's distance from what it decodes to being a whole number, so that
+it is the same whatever order it is summed in.
+
 A layer takes one set of a block, so the sets above and below it are
 wasted work. Where every layer has a size, a first sweep estimates each
 block's sets from its magnitudes alone (`ht::sketch`): a set's bytes from

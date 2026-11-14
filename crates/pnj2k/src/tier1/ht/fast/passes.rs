@@ -248,6 +248,14 @@ fn refinement(mut bits: Bits<'_>, significant: &Rows, refined: &mut Rows, h: usi
     }
 }
 
+/// `value` in the lanes whose bit of `word` is set, and nothing in the
+/// rest. A function, which a closure is not, is always compiled with the
+/// instructions its caller has.
+#[inline(always)]
+fn lanes<S: Simd>(simd: S, word: u64, value: u32x16<S>) -> u32x16<S> {
+    mask32x16::from_bitmask(simd, word).select(value, u32x16::splat(simd, 0))
+}
+
 /// Changes `rows`, `w` samples to a row, for the passes at bit-plane
 /// `plane`: the `refining` samples by half that plane, up where
 /// `refined` says so and down where not, which leaves each at the middle
@@ -268,7 +276,6 @@ fn apply<S: Simd>(
     found: &Rows,
     negative: &Rows,
 ) {
-    let zero = u32x16::splat(simd, 0);
     let half = u32x16::splat(simd, 1 << plane);
     let whole = u32x16::splat(simd, 2 << plane);
     let middle = u32x16::splat(simd, 3 << plane);
@@ -285,11 +292,10 @@ fn apply<S: Simd>(
             if ((refining | found) >> at) as u16 == 0 {
                 continue;
             }
-            let of =
-                |word: u64, value| mask32x16::from_bitmask(simd, word >> at).select(value, zero);
-            let refined =
-                u32x16::from_slice(simd, samples) + of(refined, whole) - of(refining, half);
-            (refined | of(found, middle) | of(negative, sign)).store_slice(samples);
+            let refined = u32x16::from_slice(simd, samples) + lanes(simd, refined >> at, whole)
+                - lanes(simd, refining >> at, half);
+            (refined | lanes(simd, found >> at, middle) | lanes(simd, negative >> at, sign))
+                .store_slice(samples);
         }
         let at = 16 * sixteens.len();
         for (i, sample) in rest.iter_mut().enumerate() {

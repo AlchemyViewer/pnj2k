@@ -129,6 +129,8 @@ pub(crate) trait Magnitude: Copy + Default + 'static {
     fn magnitude(self) -> u64;
     /// Twice the magnitude below the plane above bit `shift`, plus `half`.
     fn t(self, shift: u32, half: u32) -> Self::Wide;
+    /// The magnitudes as 32-bit ones, where they are.
+    fn narrow(data: &[Self]) -> Option<&[u32]>;
     /// The columns with bit `shift` clear in each of four rows.
     ///
     /// The rows are of `w` samples and the first starts at `data[m]`; the
@@ -163,6 +165,10 @@ impl Magnitude for u32 {
     fn t(self, shift: u32, half: u32) -> u64 {
         let below = self & !NEG & ((2u32 << shift) - 1);
         u64::from(2 * below + half)
+    }
+    #[inline(always)]
+    fn narrow(data: &[u32]) -> Option<&[u32]> {
+        Some(data)
     }
     /// Sixteen columns at once, whichever are asked for.
     #[inline(always)]
@@ -213,6 +219,10 @@ impl Magnitude for u64 {
     fn t(self, shift: u32, half: u32) -> u128 {
         let below = self & !(1 << 63) & ((2u64 << shift) - 1);
         u128::from(below) * 2 + u128::from(half)
+    }
+    #[inline(always)]
+    fn narrow(_: &[u64]) -> Option<&[u32]> {
+        None
     }
     /// A column at a time, and only those asked for: the deep blocks these
     /// are for are few.

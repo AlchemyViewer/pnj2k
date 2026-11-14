@@ -1,0 +1,900 @@
+//! The HT block coder's passes for the blocks most are: magnitudes of 32
+//! bits, at most [`SIDE`] samples a side and [`MAX_BITS`] bits deep. They
+//! put into the packers what the passes of [`super`] put, bit for bit, and
+//! measure the same error, by other means.
+//!
+//! A packer stuffs a bit after some bytes, so it takes its bits a byte at
+//! a time at best. Here a pass's bits go one after another into a word
+//! and from there into bytes, 32 at a time, with nothing stuffed
+//! ([`Raw`]); when the pass is over they are stuffed into the packer,
+//! seven bytes at a time where none of the seven is one a bit follows.
+//!
+//! The cleanup pass makes ready a row of quads at a time, ahead of the
+//! quads, which are then coded one by one: sixteen samples at once, each
+//! sample's exponent and the value its magnitude and sign are coded as,
+//! and each quad's largest exponent and the largest above it; and for
+//! the whole row, as words of four bits a quad, which samples are
+//! significant, which reach the quad's largest exponent, and the quads'
+//! contexts.
+//!
+//! The significance propagation and magnitude refinement passes read no
+//! sample. Which samples are significant, which have the plane's bit set
+//! and which are negative are words of bits, one for each row, a bit a
+//! column; the passes go by the columns of a stripe that have a sample to
+//! code, and take a column's bits from the words.
+//!
+//! The squared error a pass leaves is summed in integers, sixteen samples
+//! at once, and so is the same whatever order it is summed in: the square
+//! of twice a sample's distance from what it decodes to, with its fraction
+//! bits, is a whole number.
+
+use fearless_simd::prelude::*;
+use fearless_simd::{Level, dispatch, f32x16, i32x16, mask32x16, u32x8, u32x16, u64x8};
+
+use super::{Backward, Coder, Forward};
+use crate::tier1::ht::tables::ENCODE;
+
+/// The most samples a side of a block these passes take has.
+pub(super) const SIDE: usize = 64;
+
+/// The most bits a magnitude these passes take has, fraction bits and
+/// all: twice it, less one, is then a whole number a float converts.
+pub(super) const MAX_BITS: u32 = 30;
+
+/// The sign of a magnitude.
+const NEG: u32 = 1 << 31;
+
+/// A word of bits for each row of a block, a bit a column.
+type Rows = [u64; SIDE];
+
+/// A block these passes take.
+#[derive(Clone, Copy)]
+pub(super) struct Block<'a> {
+    /// Magnitudes, the sign in their top bit, row after row.
+    pub(super) data: &'a [u32],
+    pub(super) w: usize,
+    pub(super) h: usize,
+    /// Fraction bits below plane 0 in each magnitude.
+    pub(super) frac: u32,
+    pub(super) reversible: bool,
+}
+
+impl Block<'_> {
+    /// Twice the middle of what a sample decodes to at `plane`, in units
+    /// of that plane: 1, but that a reversible sample decoded whole is
+    /// exact.
+    fn middle(&self, plane: u32) -> u32 {
+        u32::from(!(self.reversible && plane == 0))
+    }
+
+    /// Twice the half step a sample's value lies above its magnitude.
+    fn half(&self) -> u32 {
+        u32::from(!self.reversible)
+    }
+
+    /// The squared error of `sum`, squares of twice a distance with its
+    /// fraction bits, in steps squared.
+    fn steps(&self, sum: i128) -> f64 {
+        sum as f64 * 0.5f64.powi(2 * self.frac as i32 + 2)
+    }
+}
+
+/// The bits of a pass, one after another with none stuffed.
+#[derive(Debug, Default)]
+pub(super) struct Raw {
+    bytes: Vec<u8>,
+}
+
+impl Raw {
+    /// Begins a pass that puts `most` bits at most.
+    fn begin(&mut self, most: usize) -> Put<'_> {
+        let bytes = most / 8 + 24;
+        if self.bytes.len() < bytes {
+            self.bytes.resize(bytes, 0);
+        }
+        Put {
+            bytes: &mut self.bytes,
+            at: 0,
+            hold: 0,
+            held: 0,
+        }
+    }
+
+    /// The 57 bits or more from bit `at`.
+    #[inline(always)]
+    fn from(&self, at: usize) -> u64 {
+        let (eight, _) = self.bytes[at >> 3..]
+            .split_first_chunk::<8>()
+            .expect("eight bytes past the bits");
+        u64::from_le_bytes(*eight) >> (at & 7)
+    }
+}
+
+/// A pass's bits as they are put into a [`Raw`]: apart from it, so that
+/// a pass holds what it puts with in registers, where a write to the
+/// bytes is not taken for a write to it.
+struct Put<'a> {
+    bytes: &'a mut [u8],
+    /// The bytes written.
+    at: usize,
+    /// The bits not yet a whole byte, fewer than eight, the first the
+    /// lowest.
+    hold: u64,
+    held: u32,
+}
+
+impl Put<'_> {
+    /// The low `len` bits of `bits`, at most 32, which has none above
+    /// them.
+    #[inline(always)]
+    fn put(&mut self, bits: u32, len: u32) {
+        self.put_wide(bits.into(), len);
+    }
+
+    /// The low `len` bits of `bits`, at most 56, which has none above
+    /// them. Every put writes eight bytes from the last whole one, and
+    /// so none waits on whether a word has filled.
+    #[inline(always)]
+    fn put_wide(&mut self, bits: u64, len: u32) {
+        self.hold |= bits << self.held;
+        self.held += len;
+        self.bytes[self.at..self.at + 8].copy_from_slice(&self.hold.to_le_bytes());
+        self.at += (self.held >> 3) as usize;
+        self.hold >>= self.held & !7;
+        self.held &= 7;
+    }
+
+    /// Ends the bits, and gives how many there are: the bytes hold them
+    /// with zeros after.
+    fn end(self) -> usize {
+        self.bytes[self.at..self.at + 8].copy_from_slice(&self.hold.to_le_bytes());
+        self.bytes[self.at + 8..self.at + 16].fill(0);
+        8 * self.at + self.held as usize
+    }
+}
+
+/// Whether any of the low seven bytes of `word` is zero.
+#[inline(always)]
+fn has_zero(word: u64) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let seven = word | 0xFF << 56;
+    seven.wrapping_sub(ONES) & !seven & (ONES << 7) != 0
+}
+
+/// Gives the packer `to`, which holds nothing, the `bits` bits of `raw`,
+/// as [`Forward::put`] would take them: seven bytes at a time where none
+/// of them is 0xFF.
+fn stuff_forward(to: &mut Forward, raw: &Raw, bits: usize) {
+    let (mut at, mut after_ff) = (0, false);
+    loop {
+        let left = bits - at;
+        let word = raw.from(at);
+        if !after_ff && left >= 56 && !has_zero(!word) {
+            to.out.extend_from_slice(&word.to_le_bytes()[..7]);
+            at += 56;
+            continue;
+        }
+        let n = if after_ff { 7 } else { 8 };
+        if left < n {
+            to.tmp = (word & ((1 << left) - 1)) as u32;
+            to.bits = left as u32;
+            to.max = n as u32;
+            return;
+        }
+        let byte = (word & ((1 << n) - 1)) as u8;
+        to.out.push(byte);
+        after_ff = byte == 0xFF;
+        at += n;
+    }
+}
+
+/// Gives the packer `to`, which has no bits in hand, the `bits` bits of
+/// `raw`, as [`Backward::put`] would take them: seven bytes at a time
+/// where none of them has its low seven bits all set.
+fn stuff_backward(to: &mut Backward, raw: &Raw, bits: usize) {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut at = 0;
+    loop {
+        let left = bits - at;
+        let word = raw.from(at);
+        if left >= 56 && !has_zero(!(word | HIGH)) {
+            to.out.extend_from_slice(&word.to_le_bytes()[..7]);
+            to.last = (word >> 48) as u32 & 0xFF;
+            at += 56;
+            continue;
+        }
+        // Seven bits make a byte where they are all set after a byte
+        // above 0x8F.
+        if left >= 7 && to.last > 0x8F && word & 0x7F == 0x7F {
+            to.out.push(0x7F);
+            to.last = 0x7F;
+            at += 7;
+        } else if left >= 8 {
+            to.out.push(word as u8);
+            to.last = word as u32 & 0xFF;
+            at += 8;
+        } else {
+            to.tmp = (word & ((1 << left) - 1)) as u32;
+            to.bits = left as u32;
+            return;
+        }
+    }
+}
+
+/// A residual's U-VLC codeword (T.814 Table 3) below 33, which has no
+/// extension: its prefix in the low three bits and the prefix's bits in
+/// the two above, then its suffix in five and the suffix's bits.
+static RESIDUAL: [u16; 33] = residuals();
+
+const fn residuals() -> [u16; 33] {
+    let mut table = [0u16; 33];
+    let mut u = 1;
+    while u < 33 {
+        let (prefix, bits, suffix, more) = match u {
+            1 => (1, 1, 0, 0),
+            2 => (2, 2, 0, 0),
+            3 | 4 => (4, 3, u - 3, 1),
+            _ => (0, 3, u - 5, 5),
+        };
+        table[u] = (prefix | bits << 3 | suffix << 5 | more << 10) as u16;
+        u += 1;
+    }
+    table
+}
+
+/// What a column of the significance propagation pass comes to: by the
+/// samples of it to code, in the low four bits of the index; those that
+/// are not significant, in the four above; and those with the plane's
+/// bit set, in the four above those. An entry has the samples coded in
+/// its low four bits, one whose bit is set giving the sample below it a
+/// neighbour, and above them the samples found significant.
+static COLUMN: [u8; 4096] = columns();
+
+const fn columns() -> [u8; 4096] {
+    let mut table = [0u8; 4096];
+    let mut i = 0;
+    while i < 4096 {
+        let (open, set) = (i >> 4 & 15, i >> 8 & 15);
+        let mut code = i & 15 & open;
+        let (mut found, mut row) = (0, 0);
+        while row < 4 {
+            if code >> row & 1 != 0 && set >> row & 1 != 0 {
+                found |= 1 << row;
+                code |= 2 << row & open;
+            }
+            row += 1;
+        }
+        table[i] = (code | found << 4) as u8;
+        i += 1;
+    }
+    table
+}
+
+/// What these passes keep between them.
+#[derive(Debug)]
+pub(super) struct Quick {
+    magsgn: Raw,
+    vlc: Raw,
+    sigprop: Raw,
+    magref: Raw,
+    /// The samples the last cleanup pass found significant.
+    significant: Rows,
+    /// Those the last significance propagation pass found.
+    found: Rows,
+}
+
+impl Default for Quick {
+    fn default() -> Self {
+        Self {
+            magsgn: Raw::default(),
+            vlc: Raw::default(),
+            sigprop: Raw::default(),
+            magref: Raw::default(),
+            significant: [0; SIDE],
+            found: [0; SIDE],
+        }
+    }
+}
+
+/// The samples of `data`, `w` to a row, that have a bit of `pattern`
+/// set.
+#[inline(always)]
+fn rows<S: Simd>(simd: S, data: &[u32], w: usize, pattern: u32) -> Rows {
+    let zero = u32x16::splat(simd, 0);
+    let of = u32x16::splat(simd, pattern);
+    let mut rows = [0; SIDE];
+    for (row, word) in data.chunks(w).zip(&mut rows) {
+        let (sixteens, rest) = row.as_chunks::<16>();
+        for (i, samples) in sixteens.iter().enumerate() {
+            let set = (u32x16::from_slice(simd, samples) & of).simd_ne(zero);
+            *word |= set.to_bitmask() << (16 * i);
+        }
+        for (i, &sample) in rest.iter().enumerate() {
+            *word |= u64::from(sample & pattern != 0) << (16 * sixteens.len() + i);
+        }
+    }
+    rows
+}
+
+/// The square of twice the distance, with its fraction bits, of `sample`
+/// from what it decodes to where its magnitude is known down to bit
+/// `shift`: nothing, or the middle of what is left, which `middle` is
+/// twice of in units of that bit. `half` is twice the half step its
+/// value lies above its magnitude.
+#[inline(always)]
+fn square(sample: u32, shift: u32, half: u32, middle: u32) -> u64 {
+    let magnitude = sample & !NEG;
+    let known = magnitude >> shift;
+    let decoded = if known == 0 {
+        0
+    } else {
+        (2 * known + middle) << shift
+    };
+    let distance = u64::from((2 * magnitude + half).abs_diff(decoded));
+    distance * distance
+}
+
+/// The sum of [`square`] over the samples of `data`, `w` to a row, or
+/// over those of them that `of` has.
+#[inline(always)]
+fn squares<S: Simd>(
+    simd: S,
+    data: &[u32],
+    w: usize,
+    of: Option<&Rows>,
+    shift: u32,
+    half: u32,
+    middle: u32,
+) -> i128 {
+    let zero = u32x16::splat(simd, 0);
+    let low = u64x8::splat(simd, 0xFFFF_FFFF);
+    // The squares' low halves and their high halves, which 4096 of them
+    // do not carry out of.
+    let (mut small, mut large) = (u64x8::splat(simd, 0), u64x8::splat(simd, 0));
+    let mut rest = 0u128;
+    for (y, row) in data.chunks(w).enumerate() {
+        let of = of.map_or(u64::MAX, |rows| rows[y]);
+        if of == 0 {
+            continue;
+        }
+        let (sixteens, last) = row.as_chunks::<16>();
+        for (i, samples) in sixteens.iter().enumerate() {
+            let magnitude = u32x16::from_slice(simd, samples) & u32x16::splat(simd, !NEG);
+            let known = magnitude >> shift;
+            let decoded = known
+                .simd_ne(zero)
+                .select((known + known + u32x16::splat(simd, middle)) << shift, zero);
+            let value = magnitude + magnitude + u32x16::splat(simd, half);
+            let distance = value.max(decoded) - value.min(decoded);
+            let distance = mask32x16::from_bitmask(simd, of >> (16 * i)).select(distance, zero);
+            let (first, second) = simd.widening_mul_u32x16(distance, distance);
+            small += (first & low) + (second & low);
+            large += (first >> 32) + (second >> 32);
+        }
+        for (i, &sample) in last.iter().enumerate() {
+            if of >> (16 * sixteens.len() + i) & 1 != 0 {
+                rest += u128::from(square(sample, shift, half, middle));
+            }
+        }
+    }
+    let sum = (u128::from(simd.reduce_sum_u64x8(large)) << 32)
+        + u128::from(simd.reduce_sum_u64x8(small))
+        + rest;
+    sum as i128
+}
+
+/// What [`sketch`](super::sketch) estimates a block's sets from, for
+/// magnitudes these passes take, `w` to a row with `frac` fraction bits:
+/// for the magnitudes of each bit length above the fraction bits, how
+/// many there are, the bit lengths of the widest of their quads summed,
+/// and the squares of their values in steps squared; and how many quads
+/// have a widest magnitude of each bit length. The squares are summed in
+/// integers, twice a value with its fraction bits being a whole number.
+pub(super) fn tally(
+    data: &[u32],
+    w: usize,
+    h: usize,
+    frac: u32,
+    reversible: bool,
+) -> ([u32; 65], [u32; 65], [f64; 65], [u32; 65]) {
+    let half = u32::from(!reversible);
+    let (mut count, mut widest, mut quads) = ([0u32; 65], [0u32; 65], [0u32; 65]);
+    let mut sums = [0u128; 33];
+    let mut rows = data[..w * h].chunks(w);
+    while let Some(upper) = rows.next() {
+        let lower = rows.next().unwrap_or(&[]);
+        for x in (0..w).step_by(2) {
+            let quad = [
+                upper.get(x),
+                lower.get(x),
+                upper.get(x + 1),
+                lower.get(x + 1),
+            ];
+            let length = |sample: &u32| (32 - ((sample & !NEG) >> frac).leading_zeros()) as usize;
+            let most = quad.iter().flatten().map(|&sample| length(sample)).max();
+            let most = most.unwrap_or(0);
+            quads[most] += 1;
+            for &sample in quad.iter().flatten() {
+                let (length, magnitude) = (length(sample), sample & !NEG);
+                let value = u64::from(if magnitude == 0 {
+                    0
+                } else {
+                    2 * magnitude + half
+                });
+                count[length] += 1;
+                widest[length] += most as u32;
+                sums[length] += u128::from(value * value);
+            }
+        }
+    }
+    let mut squares = [0f64; 65];
+    let steps = 0.5f64.powi(2 * frac as i32 + 2);
+    for (square, sum) in squares.iter_mut().zip(sums) {
+        *square = sum as f64 * steps;
+    }
+    (count, widest, squares, quads)
+}
+
+/// The squared error of the block with nothing coded, in steps squared.
+pub(super) fn before(level: Level, block: &Block<'_>) -> f64 {
+    let sum =
+        dispatch!(level, simd => squares(simd, block.data, block.w, None, 31, block.half(), 0));
+    block.steps(sum)
+}
+
+/// Codes the HT cleanup pass at bit-plane `plane` (T.814 F.3) into the
+/// coder's packers, as [`Coder::cleanup`] does but for ending them, and
+/// gives the squared error left after it.
+pub(super) fn cleanup(coder: &mut Coder, level: Level, block: &Block<'_>, plane: u32) -> f64 {
+    let shift = block.frac + plane;
+    coder.mel.clear();
+    let (bits, left) = dispatch!(level, simd => (
+        cleanup_at(simd, coder, block, shift),
+        squares(simd, block.data, block.w, None, shift, block.half(), block.middle(plane)),
+    ));
+    let Coder {
+        quick, magsgn, vlc, ..
+    } = coder;
+    magsgn.clear();
+    stuff_forward(magsgn, &quick.magsgn, bits.0);
+    // The VLC byte-stream's first four bits are the raw bits' first.
+    vlc.start_vlc();
+    (vlc.tmp, vlc.bits) = (0, 0);
+    stuff_backward(vlc, &quick.vlc, bits.1);
+    block.steps(left)
+}
+
+/// The bits of `even` in the even places of a word and those of `odd`
+/// in the odd ones.
+#[inline(always)]
+fn interleave(even: u64, odd: u64) -> u128 {
+    let spread = |bits: u64| {
+        let mut bits = u128::from(bits);
+        bits = (bits | bits << 32) & 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFF;
+        bits = (bits | bits << 16) & 0x0000_FFFF_0000_FFFF_0000_FFFF_0000_FFFF;
+        bits = (bits | bits << 8) & 0x00FF_00FF_00FF_00FF_00FF_00FF_00FF_00FF;
+        bits = (bits | bits << 4) & 0x0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0F;
+        bits = (bits | bits << 2) & 0x3333_3333_3333_3333_3333_3333_3333_3333;
+        (bits | bits << 1) & 0x5555_5555_5555_5555_5555_5555_5555_5555
+    };
+    spread(even) | spread(odd) << 1
+}
+
+/// The contexts of a row of quads (T.814 Equations 1 and 2), four bits
+/// a quad as their significance patterns `row` are: in the first row
+/// from the quad to the left, below it from that quad's second column
+/// and the samples above, which `north` has the patterns of.
+#[inline(always)]
+fn contexts(top: bool, north: u128, row: u128) -> u128 {
+    const ONES: u128 = 0x1111_1111_1111_1111_1111_1111_1111_1111;
+    if top {
+        let west = row << 4;
+        ((west | west >> 1) & ONES) | (west >> 2 & ONES) << 1 | (west >> 3 & ONES) << 2
+    } else {
+        // A quad's lower samples, the first column's and the second's.
+        let (first, second) = (north >> 1 & ONES, north >> 3 & ONES);
+        let west = ((row >> 2 | row >> 3) & ONES) << 4;
+        (second << 4 | first) | west << 1 | (second | first >> 4) << 2
+    }
+}
+
+/// The sixteen samples a row begins with, or those it has and zeros.
+#[inline(always)]
+fn sixteen<S: Simd>(simd: S, row: &[u32]) -> u32x16<S> {
+    if let Some(sixteen) = row.first_chunk::<16>() {
+        u32x16::from_slice(simd, sixteen)
+    } else {
+        let mut sixteen = [0u32; 16];
+        sixteen[..row.len()].copy_from_slice(row);
+        u32x16::from_slice(simd, &sixteen)
+    }
+}
+
+/// Of samples whose magnitudes are coded down to bit `shift`: which are
+/// significant, their exponents, and the values they are coded as.
+#[inline(always)]
+fn ready<S: Simd>(simd: S, sample: u32x16<S>, shift: u32) -> (mask32x16<S>, u32x16<S>, u32x16<S>) {
+    let zero = u32x16::splat(simd, 0);
+    let one = u32x16::splat(simd, 1);
+    let bias = u32x16::splat(simd, 126);
+    let magnitude = (sample & u32x16::splat(simd, !NEG)) >> shift;
+    let on = magnitude.simd_ne(zero);
+    let twice = magnitude + magnitude;
+    // The exponent (T.814 7.3.2), the bits of twice the magnitude less
+    // one: the exponent of the number as a float, of a number that keeps
+    // its top bit and rounds to no power of two above it.
+    let most = on.select(twice - one, zero);
+    let top: i32x16<S> = (most & !(most >> 1)).bitcast();
+    let float: u32x16<S> = f32x16::float_from(top).bitcast();
+    let exponent = (float >> 23).max(bias) - bias;
+    // Twice the magnitude less one, and the sign.
+    (on, exponent, twice - one - one + (sample >> 31))
+}
+
+/// The cleanup pass's bits into the coder's raw MagSgn and VLC
+/// bit-streams, of which it gives how many each has, and its symbols
+/// into the MEL coder.
+#[inline(always)]
+fn cleanup_at<S: Simd>(
+    simd: S,
+    coder: &mut Coder,
+    block: &Block<'_>,
+    shift: u32,
+) -> (usize, usize) {
+    let Block { data, w, h, .. } = *block;
+    let (qw, qh) = (w.div_ceil(2), h.div_ceil(2));
+    let Coder { quick, mel, .. } = coder;
+    let Quick {
+        magsgn,
+        vlc,
+        significant,
+        ..
+    } = quick;
+    // A sample has 31 bits at most, and a quad a codeword of seven and a
+    // residual of eight.
+    let mut magsgn = magsgn.begin(32 * w * h);
+    let mut vlc = vlc.begin(16 * qw * qh + 4);
+    // The four bits the VLC byte-stream begins with, beside the suffix
+    // length.
+    vlc.put(15, 4);
+    let zero = u32x16::splat(simd, 0);
+    // The exponents of the row of samples above a row of quads and of
+    // its own lower samples, a column of none before the first and
+    // zeros after the last.
+    let mut lines = [[0u32; SIDE + 20]; 2];
+    // The values the samples of the quads' two rows are coded as; each
+    // quad's largest exponent; and one less than the largest of the four
+    // samples above it and beside those, or 1.
+    let mut values = [[0u32; SIDE]; 2];
+    let mut mosts = [0u32; SIDE / 2];
+    let mut predictors = [0u32; SIDE / 2];
+    // The significance patterns of the row of quads above.
+    let mut north = 0u128;
+    *significant = [0; SIDE];
+    for qy in 0..qh {
+        let table = &ENCODE[usize::from(qy > 0)];
+        let [first, second] = &mut lines;
+        let (above, below) = if qy % 2 == 0 {
+            (&*first, second)
+        } else {
+            (&*second, first)
+        };
+        let upper = &data[2 * qy * w..][..w];
+        let lower = (2 * qy + 1 < h).then(|| &data[(2 * qy + 1) * w..][..w]);
+        // The samples that are significant, and those that have their
+        // quad's largest exponent, in the quads' upper row and its lower.
+        let (mut rows, mut reach) = ([0u64; 2], [0u64; 2]);
+        for i in 0..w.div_ceil(16) {
+            let at = 16 * i;
+            let (on, exponent, value) = ready(simd, sixteen(simd, &upper[at..]), shift);
+            let (under, deeper, other) = match lower {
+                Some(row) => ready(simd, sixteen(simd, &row[at..]), shift),
+                None => (zero.simd_ne(zero), zero, zero),
+            };
+            // Sixteen of each, which past a row's last sample are of no
+            // magnitude.
+            value.store_slice(&mut values[0][at..at + 16]);
+            other.store_slice(&mut values[1][at..at + 16]);
+            deeper.store_slice(&mut below[at + 1..at + 17]);
+            // The largest exponent of each quad, in each of its columns.
+            let (left, right) = exponent.max(deeper).split();
+            let (even, odd) = left.deinterleave(right);
+            let most = even.max(odd);
+            most.store_slice(&mut mosts[at / 2..at / 2 + 8]);
+            let (left, right) = most.interleave(most);
+            let most = left.combine(right);
+            rows[0] |= on.to_bitmask() << at;
+            rows[1] |= under.to_bitmask() << at;
+            reach[0] |= exponent.simd_eq(most).to_bitmask() << at;
+            reach[1] |= deeper.simd_eq(most).to_bitmask() << at;
+            // The predictor (T.814 Equation 5), from the exponents of
+            // the four samples above a quad and beside those.
+            let near = u32x16::from_slice(simd, &above[at..at + 16])
+                .max(u32x16::from_slice(simd, &above[at + 2..at + 18]));
+            let (left, right) = near.split();
+            let (even, odd) = left.deinterleave(right);
+            let around = even.max(odd).max(u32x8::splat(simd, 2)) - 1;
+            around.store_slice(&mut predictors[at / 2..at / 2 + 8]);
+        }
+        significant[2 * qy] = rows[0];
+        if lower.is_some() {
+            significant[2 * qy + 1] = rows[1];
+        }
+        // A quad's samples run down its first column and then its
+        // second.
+        let patterns = interleave(rows[0], rows[1]);
+        let (mut pattern, mut reaching) = (patterns, interleave(reach[0], reach[1]));
+        let mut context = contexts(qy == 0, north, patterns);
+        north = patterns;
+        let mut qx = 0;
+        while qx < qw {
+            let pair = (qw - qx).min(2);
+            let mut residual = [0u32; 2];
+            for (i, residual) in residual.iter_mut().enumerate().take(pair) {
+                let quad = qx + i;
+                let rho = pattern as u32 & 15;
+                let most = mosts[quad];
+                let predictor = if rho & rho.wrapping_sub(1) != 0 {
+                    predictors[quad]
+                } else {
+                    1
+                };
+                let bound = most.max(predictor);
+                let u = bound - predictor;
+                // The whole EMB pattern: the samples that reach the
+                // bound, where it lies above the predictor.
+                let emb = if u > 0 { reaching as u32 & 15 } else { 0 };
+                let around = context as u32 & 7;
+                let word = u32::from(table[(around << 8 | rho << 4 | emb) as usize]);
+                if around == 0 {
+                    mel.symbol(rho != 0);
+                }
+                vlc.put(word & 0x7F, word >> 8 & 7);
+                let known = word >> 12;
+                // The bits each sample has in the MagSgn bit-stream: the
+                // bound, less one where the codeword tells its top bit,
+                // and none where it is not significant.
+                let mut samples = [(0, 0); 4];
+                for (j, sample) in samples.iter_mut().enumerate() {
+                    let on = (rho >> j & 1).wrapping_neg();
+                    let bits = (bound - (known >> j & 1)) & on;
+                    let value = values[j & 1][2 * quad + (j >> 1)];
+                    *sample = (value & ((1 << bits) - 1), bits);
+                }
+                if bound <= 14 {
+                    // The four together are 56 bits at most.
+                    let (mut bits, mut len) = (0, 0);
+                    for (value, more) in samples {
+                        bits |= u64::from(value) << len;
+                        len += more;
+                    }
+                    magsgn.put_wide(bits, len);
+                } else {
+                    for (value, bits) in samples {
+                        magsgn.put(value, bits);
+                    }
+                }
+                *residual = u;
+                (pattern, reaching, context) = (pattern >> 4, reaching >> 4, context >> 4);
+            }
+            // The residuals (T.814 7.3.6): in the first row, a MEL symbol
+            // says of two that are not 0 whether both are above 2, and
+            // they are then coded from 2 up; if not, and the first is
+            // above 2, the second is 1 or 2 and takes one bit.
+            let both = qy == 0 && residual[0] > 0 && residual[1] > 0;
+            let code = |u: u32| u32::from(RESIDUAL[u as usize]);
+            let mut codes = [code(residual[0]), code(residual[1])];
+            if both {
+                let above_two = residual[0] > 2 && residual[1] > 2;
+                mel.symbol(above_two);
+                if above_two {
+                    codes = [code(residual[0] - 2), code(residual[1] - 2)];
+                } else if residual[0] > 2 {
+                    // One bit and no suffix.
+                    codes[1] = (residual[1] - 1) | 1 << 3;
+                }
+            }
+            // Both quads' prefixes, then their suffixes: 16 bits at most.
+            let [first, second] = codes;
+            let (one, other) = (first >> 3 & 3, second >> 3 & 3);
+            let suffixes = first >> 5 & 31 | (second >> 5 & 31) << (first >> 10);
+            let bits = first & 7 | (second & 7) << one | suffixes << (one + other);
+            vlc.put(bits, one + other + (first >> 10) + (second >> 10));
+            qx += 2;
+        }
+    }
+    (magsgn.end(), vlc.end())
+}
+
+/// The bits of column `x` in the four rows of a stripe, the first row's
+/// the lowest.
+#[inline(always)]
+fn column(rows: &[u64; 4], x: u32) -> u32 {
+    let bit = |row: u64, at: u32| ((row >> x & 1) as u32) << at;
+    bit(rows[0], 0) | bit(rows[1], 1) | bit(rows[2], 2) | bit(rows[3], 3)
+}
+
+/// The stripe of `rows` that begins at row `y` of a block of `h` rows,
+/// with no bits where it has no row.
+#[inline(always)]
+fn stripe(rows: &Rows, y: usize, h: usize) -> [u64; 4] {
+    let mut stripe = [0; 4];
+    let n = (h - y).min(4);
+    stripe[..n].copy_from_slice(&rows[y..y + n]);
+    stripe
+}
+
+/// Codes the HT significance propagation pass at bit-plane `plane`
+/// (T.814 7.4) into the coder's packer, as [`Coder::significance`] does,
+/// and gives the squared error it removes.
+pub(super) fn significance(
+    coder: &mut Coder,
+    level: Level,
+    block: &Block<'_>,
+    plane: u32,
+    vcausal: bool,
+) -> f64 {
+    let Block { data, w, h, .. } = *block;
+    let shift = block.frac + plane;
+    let Coder { quick, sigprop, .. } = coder;
+    let (set, negative) = dispatch!(level, simd => (
+        rows(simd, data, w, 1 << shift),
+        rows(simd, data, w, NEG),
+    ));
+    let Quick {
+        sigprop: raw,
+        significant,
+        found,
+        ..
+    } = quick;
+    // A sample has a bit and, found, a sign.
+    let mut put = raw.begin(2 * w * h);
+    let columns = u64::MAX >> (64 - w);
+    for y in (0..h).step_by(4) {
+        let inside = (1 << (h - y).min(4)) - 1;
+        let before = stripe(significant, y, h);
+        let (set, negative) = (stripe(&set, y, h), stripe(&negative, y, h));
+        // The row above, with what the pass found in it, and the row
+        // below, which vertically causal contexts leave out.
+        let above = if y > 0 {
+            significant[y - 1] | found[y - 1]
+        } else {
+            0
+        };
+        let below = if y + 4 < h && !vcausal {
+            significant[y + 4]
+        } else {
+            0
+        };
+        // The samples to code for what is significant before the stripe
+        // is: the insignificant ones with a neighbour that is.
+        let near = |over: u64, here: u64, under: u64| {
+            let any = over | here | under;
+            (any | any << 1 | any >> 1) & !here & columns
+        };
+        let code = [
+            near(above, before[0], before[1]),
+            near(before[0], before[1], before[2]),
+            near(before[1], before[2], before[3]),
+            near(before[2], before[3], below),
+        ];
+        let mut new = [0u64; 4];
+        // The columns that have a sample to code.
+        let mut live = code[0] | code[1] | code[2] | code[3];
+        // The samples of a column that a sample found in the column
+        // before it gave a neighbour, and which column that is.
+        let (mut given, mut to) = (0, u32::MAX);
+        // The group of four columns the pass is in, and the signs of what
+        // it found there, which follow the group's bits.
+        let (mut group, mut signs, mut count) = (0, 0, 0);
+        while live != 0 {
+            let x = live.trailing_zeros();
+            live &= live - 1;
+            if x >> 2 != group {
+                put.put(signs, count);
+                (group, signs, count) = (x >> 2, 0, 0);
+            }
+            // The column's samples that are in the block and were not
+            // significant, and of those the ones to code before any of
+            // the column is found.
+            let open = !column(&before, x) & inside;
+            let first = (column(&code, x) | if to == x { given } else { 0 }) & open;
+            let (ones, minus) = (column(&set, x), column(&negative, x));
+            let came = u32::from(COLUMN[(first | open << 4 | ones << 8) as usize]);
+            let (coded, here) = (came & 15, came >> 4);
+            let bits = EXTRACT[coded as usize][ones as usize];
+            put.put(bits.into(), coded.count_ones());
+            signs |= u32::from(EXTRACT[here as usize][minus as usize]) << count;
+            count += here.count_ones();
+            if here != 0 {
+                for (row, word) in new.iter_mut().enumerate() {
+                    *word |= u64::from(here >> row & 1) << x;
+                }
+                // So have the samples of the next column beside them.
+                if x + 1 < w as u32 {
+                    given = (here | here << 1 | here >> 1) & 15;
+                    to = x + 1;
+                    live |= 1 << to;
+                }
+            }
+        }
+        put.put(signs, count);
+        let n = (h - y).min(4);
+        found[y..y + n].copy_from_slice(&new[..n]);
+    }
+    sigprop.clear();
+    let bits = put.end();
+    stuff_forward(sigprop, raw, bits);
+    // A sample found had nothing decoded, and now has the plane's bit.
+    let (half, middle) = (block.half(), block.middle(plane));
+    let removed = dispatch!(level, simd => {
+        squares(simd, data, w, Some(found), 31, half, 0)
+            - squares(simd, data, w, Some(found), shift, half, middle)
+    });
+    block.steps(removed)
+}
+
+/// The bits of a number at the ones of a pattern of four bits, one after
+/// another from the lowest: by the pattern, then the number.
+static EXTRACT: [[u8; 16]; 16] = extract();
+
+const fn extract() -> [[u8; 16]; 16] {
+    let mut table = [[0u8; 16]; 16];
+    let mut pattern = 0;
+    while pattern < 16 {
+        let mut bits = 0;
+        while bits < 16 {
+            let (mut taken, mut next, mut row) = (0, 0, 0);
+            while row < 4 {
+                if pattern >> row & 1 != 0 {
+                    taken |= (bits >> row & 1) << next;
+                    next += 1;
+                }
+                row += 1;
+            }
+            table[pattern][bits] = taken as u8;
+            bits += 1;
+        }
+        pattern += 1;
+    }
+    table
+}
+
+/// Codes the HT magnitude refinement pass at bit-plane `plane` (T.814
+/// 7.5) into the coder's packer, as [`Coder::refinement`] does, and gives
+/// the squared error it removes.
+pub(super) fn refinement(coder: &mut Coder, level: Level, block: &Block<'_>, plane: u32) -> f64 {
+    let Block { data, w, h, .. } = *block;
+    let shift = block.frac + plane;
+    let Coder { quick, magref, .. } = coder;
+    let set = dispatch!(level, simd => rows(simd, data, w, 1 << shift));
+    let Quick {
+        magref: raw,
+        significant,
+        ..
+    } = quick;
+    let mut put = raw.begin(w * h);
+    for y in (0..h).step_by(4) {
+        let (before, set) = (stripe(significant, y, h), stripe(&set, y, h));
+        let mut live = before[0] | before[1] | before[2] | before[3];
+        while live != 0 {
+            let x = live.trailing_zeros();
+            live &= live - 1;
+            let pattern = column(&before, x);
+            let bits = EXTRACT[pattern as usize][column(&set, x) as usize];
+            put.put(bits.into(), pattern.count_ones());
+        }
+    }
+    magref.start_magref();
+    let bits = put.end();
+    stuff_backward(magref, raw, bits);
+    // A significant sample was known down to the plane above, and is now
+    // known down to this one.
+    let half = block.half();
+    let (over, here) = (block.middle(plane + 1), block.middle(plane));
+    let removed = dispatch!(level, simd => {
+        squares(simd, data, w, Some(significant), shift + 1, half, over)
+            - squares(simd, data, w, Some(significant), shift, half, here)
+    });
+    block.steps(removed)
+}

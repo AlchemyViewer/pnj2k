@@ -19,6 +19,9 @@
 use super::block::{Job, Magnitude, PassOut};
 use crate::codestream::block_style;
 use crate::tier1::ht::tables::ENCODE;
+use fearless_simd::Level;
+
+mod fast;
 
 /// The MEL code's exponents (T.814 Table 2).
 const MEL_E: [u32; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
@@ -230,8 +233,12 @@ fn error(m: u64, plane: u32, frac: u32, reversible: bool) -> f64 {
 }
 
 /// An HT code-block coder, holding its buffers between blocks.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Coder {
+    /// The instruction set level the passes of [`fast`] run at, for the
+    /// blocks they take, or none where no block is to go to them.
+    level: Option<Level>,
+    quick: fast::Quick,
     magsgn: Forward,
     mel: Mel,
     vlc: Backward,
@@ -247,6 +254,12 @@ pub(crate) struct Coder {
     state: Vec<u8>,
     /// Each cut's bytes and the squared error removed up to it.
     cuts: Vec<(u32, f64)>,
+}
+
+impl Default for Coder {
+    fn default() -> Self {
+        Self::at(Some(Level::new()))
+    }
 }
 
 /// The bits a cleanup pass is estimated to take ([`sketch`]): for
@@ -280,38 +293,11 @@ pub(crate) fn sketch<M: Magnitude>(job: &Job<'_, M>, passes: &mut Vec<PassOut>) 
     // how many, the bit lengths of the widest of their quads summed,
     // and the squares of their values. And how many quads have a
     // widest magnitude of each bit length.
-    let mut count = [0u32; 65];
-    let mut widest = [0u32; 65];
-    let mut squares = [0f64; 65];
-    let mut quads = [0u32; 65];
-    let unit = f64::from(1u32 << job.frac);
-    let half = if job.reversible { 0.0 } else { 0.5 };
-    for y in (0..h).step_by(2) {
-        for x in (0..w).step_by(2) {
-            let mut lengths = [0usize; 4];
-            let mut values = [0f64; 4];
-            let mut n = 0;
-            for sy in y..(y + 2).min(h) {
-                for sx in x..(x + 2).min(w) {
-                    let m = job.data[sy * w + sx].magnitude();
-                    lengths[n] = (64 - (m >> job.frac).leading_zeros()) as usize;
-                    values[n] = if m == 0 {
-                        0.0
-                    } else {
-                        (m as f64 + half) / unit
-                    };
-                    n += 1;
-                }
-            }
-            let most = lengths[..n].iter().copied().max().unwrap_or(0);
-            quads[most] += 1;
-            for i in 0..n {
-                count[lengths[i]] += 1;
-                widest[lengths[i]] += most as u32;
-                squares[lengths[i]] += values[i] * values[i];
-            }
-        }
-    }
+    let narrow = M::narrow(job.data).filter(|_| job.planes + job.frac <= fast::MAX_BITS);
+    let (count, widest, squares, quads) = match narrow {
+        Some(data) => fast::tally(data, w, h, job.frac, job.reversible),
+        None => tally(job),
+    };
     let before: f64 = squares.iter().sum();
     let all = (w.div_ceil(2) * h.div_ceil(2)) as f64;
     let (mut last_bytes, mut last_removed) = (0u32, 0.0);
@@ -357,7 +343,67 @@ pub(crate) fn sketch<M: Magnitude>(job: &Job<'_, M>, passes: &mut Vec<PassOut>) 
     }
 }
 
+/// What [`sketch`] estimates a block's sets from: for the magnitudes of
+/// each bit length above the fraction bits, how many there are, the bit
+/// lengths of the widest of their quads summed, and the squares of their
+/// values; and how many quads have a widest magnitude of each bit
+/// length.
+fn tally<M: Magnitude>(job: &Job<'_, M>) -> ([u32; 65], [u32; 65], [f64; 65], [u32; 65]) {
+    let (w, h) = (job.width, job.height);
+    let mut count = [0u32; 65];
+    let mut widest = [0u32; 65];
+    let mut squares = [0f64; 65];
+    let mut quads = [0u32; 65];
+    let unit = f64::from(1u32 << job.frac);
+    let half = if job.reversible { 0.0 } else { 0.5 };
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let mut lengths = [0usize; 4];
+            let mut values = [0f64; 4];
+            let mut n = 0;
+            for sy in y..(y + 2).min(h) {
+                for sx in x..(x + 2).min(w) {
+                    let m = job.data[sy * w + sx].magnitude();
+                    lengths[n] = (64 - (m >> job.frac).leading_zeros()) as usize;
+                    values[n] = if m == 0 {
+                        0.0
+                    } else {
+                        (m as f64 + half) / unit
+                    };
+                    n += 1;
+                }
+            }
+            let most = lengths[..n].iter().copied().max().unwrap_or(0);
+            quads[most] += 1;
+            for i in 0..n {
+                count[lengths[i]] += 1;
+                widest[lengths[i]] += most as u32;
+                squares[lengths[i]] += values[i] * values[i];
+            }
+        }
+    }
+    (count, widest, squares, quads)
+}
+
 impl Coder {
+    /// A coder whose blocks go to the passes of [`fast`] at `level` where
+    /// those take them, or with none, to the passes here.
+    pub(crate) fn at(level: Option<Level>) -> Self {
+        Self {
+            level,
+            quick: fast::Quick::default(),
+            magsgn: Forward::default(),
+            mel: Mel::default(),
+            vlc: Backward::default(),
+            sigprop: Forward::default(),
+            magref: Backward::default(),
+            exponents: Default::default(),
+            patterns: Default::default(),
+            state: Vec::new(),
+            cuts: Vec::new(),
+        }
+    }
+
     /// Codes `job` onto the end of `out`: an HT set for each bit-plane,
     /// from the highest, or only the last where `whole` says every pass is
     /// kept. Of the sets, only those from the first to the last of
@@ -395,11 +441,29 @@ impl Coder {
         sets.resize(first_set + SET_VALUES * job.planes as usize, 0);
         let vcausal = job.style & block_style::VCAUSAL != 0;
         let (frac, reversible) = (job.frac, job.reversible);
-        let before: f64 = job
-            .data
-            .iter()
-            .map(|m| error(m.magnitude(), u32::MAX - frac, frac, reversible))
-            .sum();
+        // The block as the passes of `fast` take it, where they do.
+        let quick = self
+            .level
+            .zip(M::narrow(job.data))
+            .filter(|_| w.max(h) <= fast::SIDE && job.planes + frac <= fast::MAX_BITS)
+            .map(|(level, data)| {
+                let block = fast::Block {
+                    data,
+                    w,
+                    h,
+                    frac,
+                    reversible,
+                };
+                (level, block)
+            });
+        let before: f64 = match &quick {
+            Some((level, block)) => fast::before(*level, block),
+            None => job
+                .data
+                .iter()
+                .map(|m| error(m.magnitude(), u32::MAX - frac, frac, reversible))
+                .sum(),
+        };
         self.cuts.clear();
         let (first, last) = within;
         let mut last_cleanup = (0u32, 0.0);
@@ -410,7 +474,14 @@ impl Coder {
                 continue;
             }
             let at = (out.len() - start) as u32;
-            let left = self.cleanup(job, plane, out);
+            let left = match &quick {
+                Some((level, block)) => {
+                    let left = fast::cleanup(self, *level, block, plane);
+                    self.finish_cleanup(out);
+                    left
+                }
+                None => self.cleanup(job, plane, out),
+            };
             let cleanup = out.len() as u32 - start as u32 - at;
             let removed = before - left;
             self.cuts.push((cleanup, removed));
@@ -426,11 +497,17 @@ impl Coder {
             if plane == 0 || stop {
                 break;
             }
-            let found = self.significance(job, plane - 1, vcausal);
+            let found = match &quick {
+                Some((level, block)) => fast::significance(self, *level, block, plane - 1, vcausal),
+                None => self.significance(job, plane - 1, vcausal),
+            };
             let alone = self.sigprop_alone(out, layered);
             values[2] = alone;
             self.cuts.push((cleanup + alone, removed + found));
-            let refined = self.refinement(job, plane - 1);
+            let refined = match &quick {
+                Some((level, block)) => fast::refinement(self, *level, block, plane - 1),
+                None => self.refinement(job, plane - 1),
+            };
             let both = self.both_refinements(out);
             values[3] = both;
             if layered {

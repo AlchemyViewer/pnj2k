@@ -114,6 +114,8 @@ The first release.
 
 ### Encoder
 
+- HT code-blocks of up to 64x64 samples are coded with vector code, to
+  the bytes the code without gives.
 - `BlockStyle::HT` codes HT code-blocks, HTJ2K's block coder: the
   allocation picks the HT set each code-block is written with, so layer
   targets hold as for Part 1's coder. Over several layers `HtSets` says

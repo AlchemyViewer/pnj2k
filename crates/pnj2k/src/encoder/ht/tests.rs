@@ -5,7 +5,6 @@
 use super::*;
 use crate::tier1::{Block, Decoder, Faults, holds_marker};
 use crate::tile::{Contribution, NONE, Orient};
-use fearless_simd::Level;
 
 /// A small generator, the same on every run.
 struct Rng(u64);
@@ -606,6 +605,80 @@ fn refined_as_generic(level: Level) {
         }
     }
     assert!(fast > 400, "{fast} at {level:?}");
+}
+
+/// The passes for magnitudes of 32 bits put the bytes the passes for any
+/// put, at every instruction set level, and measure the same error: for
+/// every set of a block and for its last alone, with either kind of
+/// context.
+#[test]
+fn the_quick_passes_code_what_the_others_code() {
+    let mut rng = Rng(0xC0DE);
+    for level in levels() {
+        let (mut quick, mut slow) = (Coder::at(Some(level)), Coder::at(None));
+        for (w, h, bits, sparse) in [
+            (64, 64, 9, 1),
+            (64, 64, 3, 6),
+            (64, 64, 24, 2),
+            (64, 61, 12, 30),
+            (33, 17, 12, 1),
+            (5, 64, 6, 3),
+            (64, 3, 20, 1),
+            (16, 16, 1, 3),
+            (1, 1, 4, 1),
+        ] {
+            for frac in [0, 6] {
+                let data = block(&mut rng, w, h, bits + frac, sparse);
+                let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+                let planes = (32 - or.leading_zeros()).saturating_sub(frac);
+                let style = block_style::HT
+                    | if rng.below(2) == 0 {
+                        block_style::VCAUSAL
+                    } else {
+                        0
+                    };
+                let job = Job {
+                    data: &data,
+                    width: w,
+                    height: h,
+                    orient: Orient::Hl,
+                    planes,
+                    passes: if planes == 0 { 0 } else { 3 * planes - 2 },
+                    reversible: frac == 0,
+                    frac,
+                    stop: 0.0,
+                    weight: 1.0,
+                    style,
+                };
+                for (whole, layered) in [(true, false), (false, true), (false, false)] {
+                    let mut coded = [&mut quick, &mut slow].map(|coder| {
+                        let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+                        coder.code(
+                            &job,
+                            whole,
+                            EVERY,
+                            layered,
+                            &mut out,
+                            &mut passes,
+                            &mut sets,
+                        );
+                        (out, passes, sets)
+                    });
+                    let (out, passes, sets) = coded[1].clone();
+                    let total: f64 = passes.iter().map(|pass| pass.gain).sum();
+                    let at = format!("{w}x{h} of {bits} bits and {frac} at {level:?}");
+                    assert_eq!(coded[0].0, out, "{at}");
+                    assert_eq!(coded[0].2, sets, "{at}");
+                    assert_eq!(coded[0].1.len(), passes.len(), "{at}");
+                    for (a, b) in coded[0].1.drain(..).zip(passes) {
+                        assert_eq!(a.len, b.len, "{at}");
+                        let near = (a.gain - b.gain).abs() <= 1e-9 * total.max(1.0);
+                        assert!(near, "{at}: {} for {}", a.gain, b.gain);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A job that codes `data`, 32-bit magnitudes of `planes` bit-planes.

@@ -590,6 +590,23 @@ fn first_sweep(
     Some(codewords.bits.read())
 }
 
+/// The ones of each lane of `of`, numbers below 16, from `ones`, which
+/// has the ones of each such number. A function, as [`sixteen`] is, since
+/// a closure is not always compiled with the instructions its caller
+/// has.
+#[inline(always)]
+fn count<S: Simd>(ones: u8x16<S>, of: u32x4<S>) -> u32x4<S> {
+    let index: u8x16<S> = of.bitcast();
+    ones.swizzle_dyn_within_blocks(index).bitcast()
+}
+
+/// The sixteen bytes of `d` from byte `at`.
+#[inline(always)]
+fn sixteen<S: Simd>(simd: S, d: &[u8], at: u32) -> u8x16<S> {
+    let at = at as usize;
+    u8x16::from_slice(simd, &d[at..at + 16])
+}
+
 /// The second sweep (T.814 7.3.7, 7.3.8): the samples' magnitudes and
 /// signs at bit-plane `plane` into `rows`, from the quads' words and the
 /// MagSgn bit-stream unstuffed in `d`, whose bits take `limit` bytes with
@@ -687,11 +704,7 @@ fn second_sweep<S: Simd>(
             widest = widest.max(bound);
             // The bits a quad's samples have: the bound for each that is
             // significant, less one where the codeword told its top bit.
-            let count = |of: u32x4<S>| -> u32x4<S> {
-                let index: u8x16<S> = of.bitcast();
-                ones.swizzle_dyn_within_blocks(index).bitcast()
-            };
-            let bits = bound * count(rho) - count((q >> (PATTERN + 4)) & rho);
+            let bits = bound * count(ones, rho) - count(ones, (q >> (PATTERN + 4)) & rho);
             // The bit each quad begins at, and the next group.
             let two = bits + none.slide_within_blocks::<3>(bits);
             let through = pos + two + none.slide_within_blocks::<2>(two);
@@ -700,13 +713,15 @@ fn second_sweep<S: Simd>(
             pos = whole.swizzle_dyn_within_blocks(last).bitcast();
             // The sixteen bytes from the byte each begins in.
             let at = (from >> 3).min(end);
-            let bytes = |i: usize| {
-                let at = at[i] as usize;
-                u8x16::from_slice(simd, &d[at..at + 16])
-            };
-            let stream = bytes(0)
-                .combine(bytes(1))
-                .combine(bytes(2).combine(bytes(3)));
+            let bytes = [
+                sixteen(simd, d, at[0]),
+                sixteen(simd, d, at[1]),
+                sixteen(simd, d, at[2]),
+                sixteen(simd, d, at[3]),
+            ];
+            let stream = bytes[0]
+                .combine(bytes[1])
+                .combine(bytes[2].combine(bytes[3]));
             // Each quad's codeword, with the bound below it and the bit
             // of a byte it begins at above that, in its four samples'
             // lanes.
