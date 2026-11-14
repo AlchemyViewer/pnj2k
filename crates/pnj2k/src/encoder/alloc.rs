@@ -27,11 +27,13 @@
 //! packed headers outgrow what was allowed for them. Steps past what the
 //! encoder allows for the image end the encode.
 
+use super::ht::SET_VALUES;
 use super::packets::{BitWriter, TagTree, UNKNOWN, bit_len};
 use super::params::{EncodeParams, Markers};
 use super::write::{self, Header};
 use super::{Coded, Target, log_slope};
 use crate::Error;
+use crate::codestream::block_style::HT;
 use crate::tier2::segment_end;
 use std::ops::Range;
 
@@ -691,7 +693,10 @@ impl Allocator {
                             for x in 0..w {
                                 let i = block_index(band, pb.bx0 + x, pb.by0 + y);
                                 let b = &coded.blocks[i];
-                                if b.planes > 0 {
+                                // An HT code-block's depend on the HT set
+                                // it is written with, and are set as it is
+                                // included.
+                                if b.planes > 0 && band.style & HT == 0 {
                                     // Below Mb plus the region of interest's
                                     // shift (B.10.5, H.1).
                                     zp.lower(x, y, u32::from(band.mb + band.roi - b.planes));
@@ -779,6 +784,17 @@ impl Allocator {
                         any = true;
                         if st.sent[i].passes == 0 {
                             st.inclusion[tree].lower(x - pb.bx0, y - pb.by0, u32::from(l));
+                            if band.style & HT != 0 {
+                                // The bit-planes above its HT set's cleanup
+                                // pass: its zero bit-planes, and one for
+                                // each set before the one written, which
+                                // stand for that set's placeholder passes
+                                // (T.814 B.3).
+                                let skipped =
+                                    u32::from(band.mb + band.roi - coded.blocks[g].planes)
+                                        + u32::from(passes - 1) / 3;
+                                st.zero_planes[tree].lower(x - pb.bx0, y - pb.by0, skipped);
+                            }
                         }
                     }
                 }
@@ -835,16 +851,42 @@ impl Allocator {
                             continue;
                         }
                     }
-                    let new = u32::from(new);
-                    bits.passes(new);
+                    let mut new = u32::from(new);
                     let bytes = len - sent.len;
+                    let data = coded.blocks[g].data;
                     // The contribution's codeword segments: where passes
                     // end segments of their own (B.10.7.2), each it reaches
                     // into has a length of its own, else it has one.
                     pieces.clear();
                     let terminated = crate::codestream::block_style::BYPASS
                         | crate::codestream::block_style::TERMALL;
-                    if band.style & terminated != 0 {
+                    if band.style & HT != 0 {
+                        // One HT set, the block's only contribution: its
+                        // cleanup pass, a segment of its own, and the
+                        // refinement passes kept of it, which share one
+                        // (T.814 B.2). The sets before it are bit-planes
+                        // skipped, counted with the zero bit-planes.
+                        assert_eq!(sent.passes, 0, "an HT code-block is written in one layer");
+                        let (set, refinements) = ((new - 1) / 3, (new - 1) % 3);
+                        let at = coded.blocks[g].lens as usize + SET_VALUES * set as usize;
+                        let v = &coded.lens[at..at + SET_VALUES];
+                        let cleanup = data + v[0] as usize;
+                        pieces.push((1, v[1]));
+                        spans.push((cleanup, cleanup + v[1] as usize));
+                        if refinements > 0 {
+                            // The segment of both passes follows that of
+                            // the first alone.
+                            let (from, size) = if refinements == 1 {
+                                (v[1], v[2])
+                            } else {
+                                (v[1] + v[2], v[3])
+                            };
+                            let from = cleanup + from as usize;
+                            pieces.push((refinements, size));
+                            spans.push((from, from + size as usize));
+                        }
+                        new = 1 + refinements;
+                    } else if band.style & terminated != 0 {
                         let lens = &coded.lens[coded.blocks[g].lens as usize..];
                         let (mut done, mut at) = (u32::from(sent.passes), sent.len);
                         while done < u32::from(passes) {
@@ -862,6 +904,10 @@ impl Allocator {
                     } else {
                         pieces.push((new, bytes));
                     }
+                    if band.style & HT == 0 {
+                        spans.push((data + sent.len as usize, data + len as usize));
+                    }
+                    bits.passes(new);
                     // Each length takes Lblock + floor(log2 passes) bits
                     // (B-19). One Lblock serves every segment, raised once
                     // before the first until each length fits (B.10.7.2).
@@ -883,8 +929,6 @@ impl Allocator {
                         len,
                         lblock: lblock as u8,
                     };
-                    let data = coded.blocks[g].data;
-                    spans.push((data + sent.len as usize, data + len as usize));
                     body += bytes as usize;
                 }
             }

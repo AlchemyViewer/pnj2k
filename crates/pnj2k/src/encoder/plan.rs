@@ -10,7 +10,7 @@ use super::params::{
     Quantisation, TileAllocation, TileParts,
 };
 use super::samples::Kind;
-use crate::codestream::{CodingStyle, CompList, Poc, Quant, Rect, Siz};
+use crate::codestream::{CodingStyle, CompList, Poc, Quant, RSIZ_HT, Rect, Siz, block_style};
 use crate::tile::{CompParams, TileParams};
 use crate::{Component, Error, Progression};
 
@@ -214,8 +214,13 @@ impl Plan {
                 progression: pc.progression,
             })
             .collect();
+        // Bit 14 of Rsiz says the codestream is an HTJ2K one (T.814 A.2).
+        let ht = comps
+            .iter()
+            .any(|c: &CompPlan| c.style.block_style & block_style::HT != 0);
         let siz = Siz {
             rsiz: match params.profile {
+                Profile::Unrestricted if ht => RSIZ_HT,
                 Profile::Unrestricted => 0,
                 Profile::Zero => 1,
                 Profile::One => 2,

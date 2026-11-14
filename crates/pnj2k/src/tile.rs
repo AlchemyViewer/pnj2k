@@ -243,7 +243,11 @@ pub(crate) struct CodeBlock {
     /// Coding passes its contributions hold (0 where its resolution is not
     /// kept).
     pub(crate) passes: u32,
-    /// Passes in its last codeword segment.
+    /// Passes in its last codeword segment. An HT code-block's segments
+    /// are told from its passes' places instead (T.814 B.2), and it holds
+    /// 1 here once a packet has given it its first HT cleanup pass, 0
+    /// before: the passes before that one are placeholders, which hold no
+    /// bytes (B.1).
     pub(crate) segment_passes: u32,
     /// Its first and last contributions in [`Tile::contributions`].
     pub(crate) first: u32,

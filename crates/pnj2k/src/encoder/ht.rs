@@ -1,0 +1,645 @@
+//! The HT block coder (T.814 Annex F): a code-block's coefficients coded
+//! as HT sets, each a cleanup pass that codes them down to a bit-plane at
+//! once, a significance propagation pass and a magnitude refinement pass
+//! that code the plane below.
+//!
+//! An HT set codes the block over again rather than adding to the set
+//! before it, so a decoder takes one. The coder makes a set for each
+//! bit-plane the block could be cut at, and the allocation picks which a
+//! block is written with, and how many of its passes: the cut points are
+//! Part 1's, a pass apart, and each removes the squared error Part 1's
+//! pass of the same place removes. What differs is the bytes: those of a
+//! cut are its own set's, not a prefix of the next cut's.
+//!
+//! Where every pass is to be kept, as in a lossless encode, only the last
+//! set, a cleanup pass at the lowest bit-plane, is coded.
+
+use super::block::{Job, Magnitude, PassOut};
+use crate::codestream::block_style;
+use crate::tier1::ht::tables::ENCODE;
+
+/// The MEL code's exponents (T.814 Table 2).
+const MEL_E: [u32; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
+
+/// A sample the cleanup pass found significant.
+const SIG: u8 = 1;
+/// A sample the significance propagation pass found significant.
+const NEW: u8 = 2;
+
+/// The values [`Coder::code`] keeps for each HT set of a code-block: where
+/// its bytes start past the block's first, then the bytes of its cleanup
+/// segment, of its refinement segment holding the significance propagation
+/// pass alone, and of the one holding both refinement passes, which follow
+/// one another there.
+pub(crate) const SET_VALUES: usize = 4;
+
+/// The MagSgn and SigProp byte-streams' packer (T.814 F.4): bits from each
+/// byte's lowest, seven in the byte after one of 0xFF.
+#[derive(Debug, Default)]
+struct Forward {
+    out: Vec<u8>,
+    tmp: u32,
+    bits: u32,
+    max: u32,
+}
+
+impl Forward {
+    fn clear(&mut self) {
+        self.out.clear();
+        self.tmp = 0;
+        self.bits = 0;
+        self.max = 8;
+    }
+
+    /// The low `len` bits of `v`, at most 64, the lowest first.
+    #[inline]
+    fn put(&mut self, mut v: u64, mut len: u32) {
+        while len > 0 {
+            let take = (self.max - self.bits).min(len);
+            self.tmp |= ((v & ((1 << take) - 1)) as u32) << self.bits;
+            self.bits += take;
+            v = v.checked_shr(take).unwrap_or(0);
+            len -= take;
+            if self.bits == self.max {
+                self.out.push(self.tmp as u8);
+                self.max = if self.tmp == 0xFF { 7 } else { 8 };
+                self.tmp = 0;
+                self.bits = 0;
+            }
+        }
+    }
+
+    /// Ends the MagSgn byte-stream (termMSPacker): the last byte filled
+    /// with ones, and a last byte of 0xFF left out, which a decoder
+    /// supplies.
+    fn finish_magsgn(&mut self) {
+        if self.bits > 0 {
+            self.tmp |= (0xFF << self.bits) & (0xFF >> (8 - self.max));
+            if self.tmp != 0xFF {
+                self.out.push(self.tmp as u8);
+            }
+        } else if self.max == 7 {
+            self.out.pop();
+        }
+    }
+}
+
+/// The VLC and MagRef byte-streams' packer (T.814 F.4), which a decoder
+/// reads from the last byte written back to the first: bits from each
+/// byte's lowest, seven in a byte that would otherwise read 0x7F after one
+/// above 0x8F.
+#[derive(Debug, Default)]
+struct Backward {
+    out: Vec<u8>,
+    tmp: u32,
+    bits: u32,
+    last: u32,
+}
+
+impl Backward {
+    /// The VLC byte-stream: its first byte the segment's last, which holds
+    /// the suffix length, and four bits of its second for the rest of it.
+    fn start_vlc(&mut self) {
+        self.out.clear();
+        self.out.push(0xFF);
+        self.tmp = 15;
+        self.bits = 4;
+        self.last = 0xFF;
+    }
+
+    fn start_magref(&mut self) {
+        self.out.clear();
+        self.tmp = 0;
+        self.bits = 0;
+        self.last = 0xFF;
+    }
+
+    /// The low `len` bits of `v`, the lowest first.
+    #[inline]
+    fn put(&mut self, mut v: u32, len: u32) {
+        for _ in 0..len {
+            self.tmp |= (v & 1) << self.bits;
+            v >>= 1;
+            self.bits += 1;
+            if self.last > 0x8F && self.tmp == 0x7F {
+                self.bits += 1;
+            }
+            if self.bits == 8 {
+                self.out.push(self.tmp as u8);
+                self.last = self.tmp;
+                self.tmp = 0;
+                self.bits = 0;
+            }
+        }
+    }
+}
+
+/// The MEL coder and its byte-stream's packer (T.814 F.3, F.4): an adaptive
+/// run-length code of the symbols, its bits from each byte's highest.
+#[derive(Debug, Default)]
+struct Mel {
+    out: Vec<u8>,
+    tmp: u32,
+    /// Bits the byte in hand still takes.
+    room: u32,
+    k: usize,
+    run: u32,
+    threshold: u32,
+}
+
+impl Mel {
+    fn clear(&mut self) {
+        self.out.clear();
+        self.tmp = 0;
+        self.room = 8;
+        self.k = 0;
+        self.run = 0;
+        self.threshold = 1;
+    }
+
+    #[inline]
+    fn bit(&mut self, bit: u32) {
+        self.tmp = self.tmp << 1 | bit;
+        self.room -= 1;
+        if self.room == 0 {
+            self.out.push(self.tmp as u8);
+            self.room = if self.tmp == 0xFF { 7 } else { 8 };
+            self.tmp = 0;
+        }
+    }
+
+    /// Codes one symbol.
+    #[inline]
+    fn symbol(&mut self, one: bool) {
+        if one {
+            self.bit(0);
+            for i in (0..MEL_E[self.k]).rev() {
+                self.bit(self.run >> i & 1);
+            }
+            self.run = 0;
+            self.k = self.k.saturating_sub(1);
+        } else {
+            self.run += 1;
+            if self.run < self.threshold {
+                return;
+            }
+            self.bit(1);
+            self.run = 0;
+            self.k = (self.k + 1).min(12);
+        }
+        self.threshold = 1 << MEL_E[self.k];
+    }
+}
+
+/// A residual's U-VLC codeword (T.814 Table 3): its prefix and the
+/// prefix's bits, its suffix and the suffix's, and its extension and the
+/// extension's. None of them for a residual of 0.
+#[inline]
+fn uvlc(u: u32) -> [(u32, u32); 3] {
+    match u {
+        0 => [(0, 0); 3],
+        1 => [(1, 1), (0, 0), (0, 0)],
+        2 => [(2, 2), (0, 0), (0, 0)],
+        3 | 4 => [(4, 3), (u - 3, 1), (0, 0)],
+        5..=32 => [(0, 3), (u - 5, 5), (0, 0)],
+        _ => [(0, 3), (28 + (u - 33) % 4, 5), ((u - 33) / 4, 4)],
+    }
+}
+
+/// The squared error, in steps squared, of a coefficient whose magnitude
+/// with its `frac` fraction bits is `m`, decoded down to bit-plane `plane`
+/// and reconstructed at the middle of what is left: or exactly, for a
+/// reversible coefficient decoded whole. As the Part 1 coder measures it.
+#[inline]
+fn error(m: u64, plane: u32, frac: u32, reversible: bool) -> f64 {
+    if m == 0 {
+        return 0.0;
+    }
+    let half = if reversible { 0.0 } else { 0.5 };
+    let value = (m as f64 + half) / f64::from(1u32 << frac);
+    let q = m.checked_shr(frac + plane).unwrap_or(0);
+    if q == 0 {
+        return value * value;
+    }
+    let middle = if reversible && plane == 0 { 0.0 } else { 0.5 };
+    let d = value - (q as f64 + middle) * f64::from(plane).exp2();
+    d * d
+}
+
+/// An HT code-block coder, holding its buffers between blocks.
+#[derive(Debug, Default)]
+pub(crate) struct Coder {
+    magsgn: Forward,
+    mel: Mel,
+    vlc: Backward,
+    sigprop: Forward,
+    magref: Backward,
+    /// The exponents of the samples above a row of quads, and those of its
+    /// own lower samples, a column either side of each.
+    exponents: [Vec<u8>; 2],
+    /// The significance patterns of the quads above, and of the row's own,
+    /// a quad either side of each.
+    patterns: [Vec<u8>; 2],
+    /// What the passes found of each sample, a sample around the block.
+    state: Vec<u8>,
+    /// Each cut's bytes and the squared error removed up to it.
+    cuts: Vec<(u32, f64)>,
+}
+
+impl Coder {
+    /// Codes `job` onto the end of `out`: an HT set for each bit-plane,
+    /// from the highest, or only the last where `whole` says every pass is
+    /// kept. Gives a [`PassOut`] for each cut onto `passes`, whose length
+    /// is that of the bytes the block takes cut there, and the
+    /// [`SET_VALUES`] of each of the block's sets onto `sets`, zeros for
+    /// one not coded.
+    ///
+    /// A cut that takes as many bytes as a later one is no cut to make: it
+    /// is given the bytes of the cut before it and no gain, which the next
+    /// carries.
+    pub(crate) fn code<M: Magnitude>(
+        &mut self,
+        job: &Job<'_, M>,
+        whole: bool,
+        out: &mut Vec<u8>,
+        passes: &mut Vec<PassOut>,
+        sets: &mut Vec<u32>,
+    ) {
+        let (w, h) = (job.width, job.height);
+        if job.planes == 0 || job.passes == 0 || w == 0 || h == 0 {
+            return;
+        }
+        let start = out.len();
+        let first_set = sets.len();
+        sets.resize(first_set + SET_VALUES * job.planes as usize, 0);
+        let vcausal = job.style & block_style::VCAUSAL != 0;
+        let (frac, reversible) = (job.frac, job.reversible);
+        let before: f64 = job
+            .data
+            .iter()
+            .map(|m| error(m.magnitude(), u32::MAX - frac, frac, reversible))
+            .sum();
+        self.cuts.clear();
+        let mut last_cleanup = (0u32, 0.0);
+        for set in 0..job.planes {
+            let plane = job.planes - 1 - set;
+            if whole && plane > 0 {
+                self.cuts.extend([(0, 0.0); 3]);
+                continue;
+            }
+            let at = (out.len() - start) as u32;
+            let left = self.cleanup(job, plane, out);
+            let cleanup = out.len() as u32 - start as u32 - at;
+            let removed = before - left;
+            self.cuts.push((cleanup, removed));
+            let values = &mut sets[first_set + SET_VALUES * set as usize..][..SET_VALUES];
+            values[0] = at;
+            values[1] = cleanup;
+            // Where a plane's passes remove less error for their bytes than
+            // the allocation will keep, the planes below remove less still.
+            let gain = (removed - last_cleanup.1) * job.weight;
+            let bytes = f64::from(cleanup.saturating_sub(last_cleanup.0).max(1));
+            let stop = set > 0 && job.stop > 0.0 && gain > 0.0 && gain / bytes < job.stop;
+            last_cleanup = (cleanup, removed);
+            if plane == 0 || stop {
+                break;
+            }
+            let found = self.significance(job, plane - 1, vcausal);
+            let alone = self.sigprop_alone(out);
+            values[2] = alone;
+            self.cuts.push((cleanup + alone, removed + found));
+            let refined = self.refinement(job, plane - 1);
+            let both = self.both_refinements(out);
+            values[3] = both;
+            self.cuts.push((cleanup + both, removed + found + refined));
+        }
+        // Each cut that a later one does not better in bytes.
+        let mut least = u32::MAX;
+        let mut keep = [false; 3 * 64];
+        for (i, &(len, _)) in self.cuts.iter().enumerate().rev() {
+            if len < least {
+                least = len;
+                keep[i] = true;
+            }
+        }
+        let mut last = (0u32, 0.0);
+        for (i, &(len, removed)) in self.cuts.iter().enumerate() {
+            if keep[i] {
+                passes.push(PassOut {
+                    len,
+                    gain: removed - last.1,
+                });
+                last = (len, removed);
+            } else {
+                passes.push(PassOut {
+                    len: last.0,
+                    gain: 0.0,
+                });
+            }
+        }
+    }
+
+    /// Codes the HT cleanup pass at bit-plane `plane` onto `out` (T.814
+    /// F.3), and marks the samples it finds significant. Gives the squared
+    /// error left after it.
+    fn cleanup<M: Magnitude>(&mut self, job: &Job<'_, M>, plane: u32, out: &mut Vec<u8>) -> f64 {
+        let (w, h) = (job.width, job.height);
+        let (qw, qh) = (w.div_ceil(2), h.div_ceil(2));
+        let shift = job.frac + plane;
+        self.magsgn.clear();
+        self.mel.clear();
+        self.vlc.start_vlc();
+        for e in &mut self.exponents {
+            e.clear();
+            e.resize(2 * qw + 3, 0);
+        }
+        for p in &mut self.patterns {
+            p.clear();
+            p.resize(qw + 2, 0);
+        }
+        self.state.clear();
+        self.state.resize((w + 2) * (h + 2), 0);
+        let mut left = 0.0;
+        for qy in 0..qh {
+            let table = &ENCODE[usize::from(qy > 0)];
+            let [above, below] = &mut self.exponents;
+            let [north, row] = &mut self.patterns;
+            let mut west = 0u32;
+            let mut qx = 0;
+            while qx < qw {
+                let pair = (qw - qx).min(2);
+                // Each quad's residual and its samples' MagSgn values and
+                // bit counts.
+                let mut residual = [0u32; 2];
+                let mut values = [[(0u64, 0u32); 4]; 2];
+                for i in 0..pair {
+                    let x = qx + i;
+                    let mut rho = 0u32;
+                    let mut exps = [0u32; 4];
+                    let mut mags = [0u64; 4];
+                    let mut signs = [0u64; 4];
+                    for j in 0..4 {
+                        let (sx, sy) = (2 * x + (j >> 1), 2 * qy + (j & 1));
+                        if sx >= w || sy >= h {
+                            continue;
+                        }
+                        let m = job.data[sy * w + sx];
+                        left += error(m.magnitude(), plane, job.frac, job.reversible);
+                        let mu = m.magnitude() >> shift;
+                        if mu == 0 {
+                            continue;
+                        }
+                        rho |= 1 << j;
+                        mags[j] = mu;
+                        signs[j] = u64::from(m.sign());
+                        exps[j] = 64 - (2 * mu - 1).leading_zeros();
+                        self.state[(sy + 1) * (w + 2) + sx + 1] = SIG;
+                    }
+                    let most = exps.iter().copied().max().unwrap_or(0);
+                    // The predictor (T.814 Equation 5), from the exponents
+                    // of the four samples above the quad and beside those.
+                    let predictor = if qy > 0 && rho & (rho.wrapping_sub(1)) != 0 {
+                        let around = above[2 * x..2 * x + 4].iter().copied().max().unwrap_or(0);
+                        u32::from(around).saturating_sub(1).max(1)
+                    } else {
+                        1
+                    };
+                    let bound = most.max(predictor);
+                    let u = bound - predictor;
+                    // The whole EMB pattern: the samples that reach the
+                    // bound, where it lies above the predictor.
+                    let mut emb = 0;
+                    if u > 0 {
+                        for (j, &e) in exps.iter().enumerate() {
+                            emb |= u32::from(e == most) << j;
+                        }
+                    }
+                    let context = if qy == 0 {
+                        u32::from(west & 3 != 0) | (west >> 2 & 1) << 1 | (west >> 3) << 2
+                    } else {
+                        let (nw, n, nf) = (
+                            u32::from(north[x]),
+                            u32::from(north[x + 1]),
+                            u32::from(north[x + 2]),
+                        );
+                        (nw >> 3 | n >> 1) & 1
+                            | u32::from(west & 0b1100 != 0) << 1
+                            | ((n >> 3 | nf >> 1) & 1) << 2
+                    };
+                    let word = u32::from(table[(context << 8 | rho << 4 | emb) as usize]);
+                    debug_assert!(
+                        word != 0 || (context == 0 && rho == 0),
+                        "no CxtVLC codeword for context {context}, pattern {rho:#x}, EMB {emb:#x}"
+                    );
+                    if context == 0 {
+                        self.mel.symbol(rho != 0);
+                    }
+                    self.vlc.put(word & 0x7F, word >> 8 & 7);
+                    let known = word >> 12;
+                    for j in 0..4 {
+                        if rho >> j & 1 != 0 {
+                            let v = 2 * (mags[j] - 1) + signs[j];
+                            values[i][j] = (v, bound - (known >> j & 1));
+                        }
+                    }
+                    residual[i] = u;
+                    west = rho;
+                    row[x + 1] = rho as u8;
+                    below[2 * x + 1] = exps[1] as u8;
+                    below[2 * x + 2] = exps[3] as u8;
+                }
+                // The residuals (T.814 7.3.6): in the first row, a MEL
+                // symbol says of two that are not 0 whether both are above
+                // 2, and they are then coded from 2 up; if not, and the
+                // first is above 2, the second is 1 or 2 and takes one bit.
+                let both = qy == 0 && residual[0] > 0 && residual[1] > 0;
+                let mut codes = [uvlc(residual[0]), uvlc(residual[1])];
+                if both {
+                    let above_two = residual[0] > 2 && residual[1] > 2;
+                    self.mel.symbol(above_two);
+                    if above_two {
+                        codes = [uvlc(residual[0] - 2), uvlc(residual[1] - 2)];
+                    } else if residual[0] > 2 {
+                        codes[1] = [(residual[1] - 1, 1), (0, 0), (0, 0)];
+                    }
+                }
+                for part in 0..3 {
+                    for code in &codes {
+                        self.vlc.put(code[part].0, code[part].1);
+                    }
+                }
+                for quad in &values[..pair] {
+                    for &(v, bits) in quad {
+                        self.magsgn.put(v, bits);
+                    }
+                }
+                qx += 2;
+            }
+            // Every quad of the row wrote its own.
+            self.exponents.swap(0, 1);
+            self.patterns.swap(0, 1);
+        }
+        self.finish_cleanup(out);
+        left
+    }
+
+    /// Ends the cleanup pass's three byte-streams and puts its segment on
+    /// `out` (T.814 F.4): the MagSgn bytes, the MEL bytes, the VLC bytes
+    /// from the last written, and the suffix length in the last two bytes.
+    fn finish_cleanup(&mut self, out: &mut Vec<u8>) {
+        self.magsgn.finish_magsgn();
+        let (mel, vlc) = (&mut self.mel, &mut self.vlc);
+        // Any run in hand (termMEL).
+        if mel.run > 0 {
+            mel.bit(1);
+        }
+        // The two streams' last bytes are one where their bits agree
+        // (termMELandVLCPackers).
+        let mel_tmp = mel.tmp << mel.room;
+        let mel_mask = (0xFF << mel.room) & 0xFF;
+        let vlc_mask = 0xFF >> (8 - vlc.bits);
+        if mel_mask | vlc_mask != 0 {
+            let fuse = mel_tmp | vlc.tmp;
+            if ((fuse ^ mel_tmp) & mel_mask) | ((fuse ^ vlc.tmp) & vlc_mask) == 0 && fuse != 0xFF {
+                mel.out.push(fuse as u8);
+            } else {
+                mel.out.push(mel_tmp as u8);
+                vlc.out.push(vlc.tmp as u8);
+            }
+        }
+        let from = out.len();
+        out.extend_from_slice(&self.magsgn.out);
+        out.extend_from_slice(&mel.out);
+        out.extend(vlc.out.iter().rev());
+        let suffix = mel.out.len() + vlc.out.len();
+        let len = out.len();
+        debug_assert!(len - from >= 2 && len - from < 65535 && (2..=4079).contains(&suffix));
+        out[len - 1] = (suffix >> 4) as u8;
+        out[len - 2] = out[len - 2] & 0xF0 | (suffix & 15) as u8;
+    }
+
+    /// Codes the HT significance propagation pass at bit-plane `plane`
+    /// (T.814 7.4) into its packer: for each sample not significant that
+    /// has a significant neighbour, whether it is at this plane, and, after
+    /// each four columns, the signs of those that are. Gives the squared
+    /// error it removes.
+    fn significance<M: Magnitude>(&mut self, job: &Job<'_, M>, plane: u32, vcausal: bool) -> f64 {
+        let (w, h) = (job.width, job.height);
+        let stride = w + 2;
+        let shift = job.frac + plane;
+        self.sigprop.clear();
+        let mut removed = 0.0;
+        for y0 in (0..h).step_by(4) {
+            for x0 in (0..w).step_by(4) {
+                let mut signs = 0u64;
+                let mut count = 0;
+                for x in x0..(x0 + 4).min(w) {
+                    for y in y0..(y0 + 4).min(h) {
+                        let i = (y + 1) * stride + x + 1;
+                        if self.state[i] != 0 {
+                            continue;
+                        }
+                        let s = &self.state;
+                        let mut around = s[i - stride - 1] | s[i - stride] | s[i - stride + 1];
+                        around |= s[i - 1] | s[i + 1];
+                        // A stripe's last row takes nothing from the next
+                        // where contexts are vertically causal.
+                        if !(vcausal && y % 4 == 3) {
+                            around |= s[i + stride - 1] | s[i + stride] | s[i + stride + 1];
+                        }
+                        if around == 0 {
+                            continue;
+                        }
+                        let m = job.data[y * w + x];
+                        let bit = m.magnitude() >> shift & 1;
+                        self.sigprop.put(bit, 1);
+                        if bit != 0 {
+                            self.state[i] = NEW;
+                            signs |= u64::from(m.sign()) << count;
+                            count += 1;
+                            let mag = m.magnitude();
+                            removed += error(mag, plane + 1, job.frac, job.reversible)
+                                - error(mag, plane, job.frac, job.reversible);
+                        }
+                    }
+                }
+                self.sigprop.put(signs, count);
+            }
+        }
+        removed
+    }
+
+    /// Codes the HT magnitude refinement pass at bit-plane `plane` (T.814
+    /// 7.5) into its packer: the bit at this plane of each sample the
+    /// cleanup pass found significant. Gives the squared error it removes.
+    fn refinement<M: Magnitude>(&mut self, job: &Job<'_, M>, plane: u32) -> f64 {
+        let (w, h) = (job.width, job.height);
+        let stride = w + 2;
+        let shift = job.frac + plane;
+        self.magref.start_magref();
+        let mut removed = 0.0;
+        for y0 in (0..h).step_by(4) {
+            for x in 0..w {
+                for y in y0..(y0 + 4).min(h) {
+                    if self.state[(y + 1) * stride + x + 1] != SIG {
+                        continue;
+                    }
+                    let mag = job.data[y * w + x].magnitude();
+                    self.magref.put((mag >> shift & 1) as u32, 1);
+                    removed += error(mag, plane + 1, job.frac, job.reversible)
+                        - error(mag, plane, job.frac, job.reversible);
+                }
+            }
+        }
+        removed
+    }
+
+    /// Puts on `out` the refinement segment that holds the significance
+    /// propagation pass alone (termSPPacker), and gives its length. The
+    /// packer is left as it was, for the segment that holds both passes.
+    fn sigprop_alone(&self, out: &mut Vec<u8>) -> u32 {
+        let from = out.len();
+        let sp = &self.sigprop;
+        out.extend_from_slice(&sp.out);
+        let mut after_ff = sp.max == 7;
+        if sp.tmp != 0 {
+            out.push(sp.tmp as u8);
+            after_ff = sp.tmp == 0xFF;
+        }
+        // No segment ends in 0xFF.
+        if after_ff {
+            out.push(0);
+        }
+        (out.len() - from) as u32
+    }
+
+    /// Puts on `out` the refinement segment that holds both refinement
+    /// passes (termSPandMRPackers), and gives its length: the SigProp
+    /// bytes, then the MagRef bytes from the last written, the two streams'
+    /// last bytes one where their bits agree.
+    fn both_refinements(&self, out: &mut Vec<u8>) -> u32 {
+        let from = out.len();
+        let (sp, mr) = (&self.sigprop, &self.magref);
+        out.extend_from_slice(&sp.out);
+        // The bits of the SigProp stream's byte in hand, and the bit
+        // stuffed after 0xFF.
+        let sp_mask = 0xFF >> (8 - sp.bits) | (1 << sp.max) & 0x80;
+        let mr_mask = 0xFF >> (8 - mr.bits);
+        let mut apart = None;
+        if sp_mask | mr_mask != 0 {
+            let fuse = sp.tmp | mr.tmp;
+            if ((fuse ^ sp.tmp) & sp_mask) | ((fuse ^ mr.tmp) & mr_mask) == 0 {
+                out.push(fuse as u8);
+            } else {
+                out.push(sp.tmp as u8);
+                apart = Some(mr.tmp as u8);
+            }
+        }
+        out.extend(apart);
+        out.extend(mr.out.iter().rev());
+        (out.len() - from) as u32
+    }
+}
+
+#[cfg(test)]
+mod tests;

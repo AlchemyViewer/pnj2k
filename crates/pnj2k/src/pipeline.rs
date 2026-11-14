@@ -378,6 +378,9 @@ impl Ctx<'_> {
         if faults.segmentation {
             self.w.push(Warning::BadSegmentationSymbol { tile })?;
         }
+        if faults.damaged {
+            self.w.push(Warning::BadHtCodeBlock { tile })?;
+        }
         Ok(())
     }
 

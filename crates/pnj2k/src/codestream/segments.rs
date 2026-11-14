@@ -308,7 +308,7 @@ pub(crate) struct CodingStyle {
     pub(crate) precincts: [u8; 33],
 }
 
-/// Code-block style flags (T.800 Table A.19).
+/// Code-block style flags (T.800 Table A.19, T.814 Tables A.3 and A.4).
 pub(crate) mod block_style {
     pub(crate) const BYPASS: u8 = 0x01;
     pub(crate) const RESET: u8 = 0x02;
@@ -316,6 +316,61 @@ pub(crate) mod block_style {
     pub(crate) const VCAUSAL: u8 = 0x08;
     pub(crate) const ERTERM: u8 = 0x10;
     pub(crate) const SEGMARK: u8 = 0x20;
+    /// Every code-block of the tile-component is an HT code-block (T.814
+    /// A.4), of which only [`VCAUSAL`] changes anything.
+    pub(crate) const HT: u8 = 0x40;
+    /// With [`HT`], the tile-component's code-blocks are of either kind
+    /// (T.814 Table A.4).
+    pub(crate) const MIXED: u8 = 0x80;
+}
+
+/// The CAP marker segment (T.800 A.5.2): which parts' capabilities the
+/// codestream uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cap {
+    /// Part 15's capabilities, Ccap15 (T.814 Table A.2), where Pcap15 is
+    /// set.
+    pub(crate) ccap15: Option<u16>,
+}
+
+/// The bit of SIZ's Rsiz that says the codestream is an HTJ2K one (T.814
+/// A.2).
+pub(crate) const RSIZ_HT: u16 = 1 << 14;
+
+/// Pcap15: the fifteenth bit of Pcap from its most significant (T.800
+/// Table A.11ter).
+const PCAP15: u32 = 1 << (32 - 15);
+
+/// Parses CAP, and says whether its body's length is not what its Pcap
+/// asks for: a Ccap for each part it flags.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] where Pcap flags a part other than Part 15, whose
+/// capabilities may change what the codestream decodes to.
+pub(crate) fn parse_cap(body: &[u8], offset: usize) -> Result<(Cap, bool), Error> {
+    let invalid = |what| Error::Invalid { what, offset };
+    let mut r = Reader::new(body);
+    let pcap = r.u32().ok_or(invalid("CAP length"))?;
+    if pcap & !PCAP15 != 0 {
+        return Err(Error::Unsupported(
+            "capabilities of parts other than Part 15 (CAP)",
+        ));
+    }
+    let ccap15 = if pcap & PCAP15 != 0 {
+        Some(r.u16().ok_or(invalid("CAP length"))?)
+    } else {
+        None
+    };
+    Ok((Cap { ccap15 }, r.remaining() > 0))
+}
+
+/// Writes a CAP marker segment's body for Part 15's capabilities `ccap15`.
+pub(crate) fn cap_body(ccap15: u16) -> [u8; 6] {
+    let mut body = [0; 6];
+    body[..4].copy_from_slice(&PCAP15.to_be_bytes());
+    body[4..].copy_from_slice(&ccap15.to_be_bytes());
+    body
 }
 
 impl CodingStyle {
@@ -368,12 +423,21 @@ fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<Cod
     if xcb > 8 || ycb > 8 || xcb + ycb > 8 {
         return Err(invalid("code-block size"));
     }
-    if block_style & 0x40 != 0 {
-        return Err(Error::Unsupported("HTJ2K (Part 15) code-blocks"));
-    }
-    if block_style & 0x80 != 0 {
-        return Err(Error::Unsupported("code-block style bit 7 (Part 15)"));
-    }
+    // Bit 6 gives HT code-blocks, whose other bits but the vertically
+    // causal one are reserved; with bit 7 a code-block is of either kind,
+    // told apart only by decoding it (T.814 A.4).
+    let block_style = match block_style & (block_style::HT | block_style::MIXED) {
+        0 => block_style,
+        block_style::HT => block_style & (block_style::HT | block_style::VCAUSAL),
+        block_style::MIXED => {
+            return Err(Error::Unsupported("code-block style bit 7 (Part 15)"));
+        }
+        _ => {
+            return Err(Error::Unsupported(
+                "tile-components of both HT and Part 1 code-blocks (Part 15)",
+            ));
+        }
+    };
     let reversible = match transform {
         0 => false,
         1 => true,
@@ -736,13 +800,45 @@ mod tests {
         assert_eq!(cod.style.block_style, 9);
     }
 
+    /// SPcod's bit 6 gives HT code-blocks, of which only the vertically
+    /// causal bit is kept; bit 7, alone or with it, is refused (T.814 A.4).
     #[test]
-    fn cod_refuses_ht_blocks_and_part2_kernels() {
-        let ht = [0, 0, 0, 1, 0, 5, 4, 4, 0x40, 0];
+    fn cod_reads_ht_blocks_and_refuses_mixed_ones() {
+        let style = |s: u8| parse_cod(&[0, 0, 0, 1, 0, 5, 4, 4, s, 0], 0).map(|c| c.0.style);
+        assert_eq!(style(0x40).unwrap().block_style, block_style::HT);
         assert_eq!(
-            parse_cod(&ht, 0),
-            Err(Error::Unsupported("HTJ2K (Part 15) code-blocks"))
+            style(0x48).unwrap().block_style,
+            block_style::HT | block_style::VCAUSAL
         );
+        // Table A.3's reserved bits change nothing.
+        assert_eq!(style(0x77).unwrap().block_style, block_style::HT);
+        assert!(matches!(style(0x80), Err(Error::Unsupported(_))));
+        assert!(matches!(style(0xC0), Err(Error::Unsupported(_))));
+    }
+
+    /// CAP holds a Ccap for each part its Pcap flags, Part 15's the
+    /// fifteenth bit from the top (T.800 Table A.11ter).
+    #[test]
+    fn cap_reads_part_15s_capabilities() {
+        let (cap, extra) = parse_cap(&cap_body(0x0825), 0).unwrap();
+        assert_eq!((cap.ccap15, extra), (Some(0x0825), false));
+        assert_eq!(cap_body(0)[..4], [0, 2, 0, 0]);
+        let (cap, extra) = parse_cap(&[0, 0, 0, 0], 0).unwrap();
+        assert_eq!((cap.ccap15, extra), (None, false));
+        assert!(parse_cap(&[0, 2, 0, 0, 0, 0, 0], 0).unwrap().1);
+        assert!(matches!(
+            parse_cap(&[0, 2, 0, 0, 0], 0),
+            Err(Error::Invalid { .. })
+        ));
+        // Part 2's capabilities, flagged beside Part 15's.
+        assert!(matches!(
+            parse_cap(&[0x40, 2, 0, 0, 0, 0, 0, 0], 0),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn cod_refuses_part2_kernels_and_large_blocks() {
         let atk = [0, 0, 0, 1, 0, 5, 4, 4, 0, 2];
         assert!(matches!(parse_cod(&atk, 0), Err(Error::Unsupported(_))));
         let big = [0, 0, 0, 1, 0, 5, 5, 4, 0, 0];

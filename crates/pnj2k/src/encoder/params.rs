@@ -149,6 +149,13 @@ impl BlockStyle {
     /// A segmentation symbol after each cleanup pass, which lets a decoder
     /// detect errors.
     pub const SEGMENTATION: Self = Self(0x20);
+    /// HT code-blocks: High-Throughput JPEG 2000's block coder (T.814) in
+    /// place of Part 1's, several times faster to code and decode for a
+    /// few percent more bytes. The codestream is then an HTJ2K one, which
+    /// a decoder of Part 1 alone does not read. It takes one quality
+    /// layer, and of the other flags only
+    /// [`VERTICALLY_CAUSAL`](Self::VERTICALLY_CAUSAL).
+    pub const HT: Self = Self(0x40);
 
     /// The flags as the COD marker segment's code-block style byte has
     /// them.
@@ -158,10 +165,10 @@ impl BlockStyle {
     }
 
     /// The flags of a code-block style byte, or `None` where it sets a bit
-    /// Part 1 reserves.
+    /// that is none of these flags.
     #[must_use]
     pub const fn from_bits(bits: u8) -> Option<Self> {
-        if bits & !0x3F == 0 {
+        if bits & !0x7F == 0 {
             Some(Self(bits))
         } else {
             None
@@ -1123,6 +1130,27 @@ impl EncodeParams {
                  {MAX_PROGRESSION_CHANGES}",
                 self.progression_changes.len()
             ));
+        }
+        // An HT code-block is coded over again for each cut it could be
+        // written at, and one of those is written: a second layer would
+        // hold it over again.
+        let styles = std::iter::once(self.block_style)
+            .chain(self.components.iter().filter_map(|c| c.1.block_style));
+        for style in styles {
+            if !style.contains(BlockStyle::HT) {
+                continue;
+            }
+            if style.bits() & !(BlockStyle::HT | BlockStyle::VERTICALLY_CAUSAL).bits() != 0 {
+                return bad(
+                    "HT code-blocks with a flag other than vertically causal contexts".to_owned(),
+                );
+            }
+            if !matches!(&self.layers, Layers::Targets(t) if t.len() == 1) {
+                return bad("HT code-blocks in more than one quality layer".to_owned());
+            }
+            if self.profile != Profile::Unrestricted {
+                return bad("HT code-blocks under Profile 0 or Profile 1".to_owned());
+            }
         }
         // A codestream uses one or the other (T.800 Table A.2, note c).
         if self.markers.contains(Markers::PPM) && self.markers.contains(Markers::PPT) {

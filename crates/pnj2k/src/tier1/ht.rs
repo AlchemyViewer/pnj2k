@@ -1,0 +1,738 @@
+//! HT code-blocks (T.814 clause 7): High-Throughput JPEG 2000's block
+//! coder, decoded into the generic decoder's coefficients.
+//!
+//! An HT code-block's passes come in HT sets of three (T.814 Annex B). A
+//! set's cleanup pass codes every sample's magnitude down to its bit-plane
+//! at once, and its sign; the significance propagation and magnitude
+//! refinement passes after it code the plane below as Part 1's do under
+//! selective arithmetic coding bypass. A decoder takes one set, the last
+//! that has a cleanup pass, since each set codes the block over again.
+//!
+//! The cleanup pass's bytes hold three bit-streams. Samples are taken in
+//! quads of two by two. For each quad, the VLC bit-stream, read backwards
+//! from the segment's end, gives which samples are significant and a bound
+//! on the bits their magnitudes take, coded against the quads above; the
+//! MEL bit-stream, an adaptive run-length code read forwards from the
+//! middle, says of a quad with nothing significant beside it whether it
+//! has anything significant itself; and the MagSgn bit-stream, read
+//! forwards from the start, holds the magnitude and sign bits.
+//!
+//! The VLC and MEL bit-streams depend on no magnitude, so the pass is
+//! decoded in two sweeps: the first reads them into a word for each quad,
+//! and the second reads the magnitudes, each quad's bound predicted from
+//! the magnitudes of the row above it. A quad's word waits in the place of
+//! its top left sample's magnitude, which the second sweep then writes
+//! over, so the decoder holds nothing but the generic decoder's buffers.
+//!
+//! Damage T.814 gives no meaning to (a segment whose lengths are
+//! impossible, bit-streams that run out, a magnitude too wide for the
+//! block's bit-planes) leaves the block's coefficients all zero.
+
+pub(crate) mod tables;
+
+use std::ops::Range;
+
+use super::{
+    Block, Decoder, Faults, MAX_PLANES, NEG, NEIGHBOURS, SIG, VISITED, grow, holds_marker,
+};
+use crate::codestream::block_style;
+use crate::tile::Contribution;
+use tables::DECODE;
+
+/// The most bytes of an HT cleanup segment that its MEL and VLC
+/// byte-streams take together, Scup (T.814 7.1.1).
+const MAX_SUFFIX: usize = 4079;
+
+/// The MEL code's exponents (T.814 Table 2).
+const MEL_E: [u32; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
+
+/// The HT set of a code-block that a decoder takes (T.814 B.3): the last
+/// whose cleanup segment holds bytes.
+#[derive(Debug, PartialEq, Eq)]
+struct Set {
+    /// The sets of three passes before it, placeholder passes among them:
+    /// its cleanup pass codes down to that many bit-planes below the first
+    /// the block codes.
+    index: u32,
+    /// The contributions that hold its cleanup segment.
+    cleanup: Range<usize>,
+    /// Those that hold its refinement segment, and the passes they hold.
+    refinement: Range<usize>,
+    refinement_passes: u32,
+}
+
+/// Finds the HT set to decode among a code-block's contributions, or none
+/// where they hold no cleanup pass.
+///
+/// The passes before the first cleanup pass are placeholders, three for
+/// each bit-plane skipped, and hold no bytes (T.814 B.1); the first
+/// codeword segment that holds any ends with the first cleanup pass. From
+/// there a cleanup pass is a segment of its own, and the two passes after
+/// it share the next (B.2).
+///
+/// # Errors
+///
+/// Where the first segment that holds bytes does not end where a cleanup
+/// pass can lie.
+fn find_set(contributions: &[Contribution]) -> Result<Option<Set>, ()> {
+    let mut set: Option<Set> = None;
+    let mut started = false;
+    // Passes before the segment.
+    let mut before = 0u32;
+    let mut i = 0;
+    while i < contributions.len() {
+        let mut j = i + 1;
+        while j < contributions.len() && !contributions[j].new_segment {
+            j += 1;
+        }
+        let segment = &contributions[i..j];
+        let passes = segment
+            .iter()
+            .fold(0u32, |n, c| n.saturating_add(c.passes.into()));
+        let holds_bytes = segment.iter().any(|c| c.len > 0);
+        let end = before.saturating_add(passes);
+        if !started {
+            if holds_bytes {
+                if passes == 0 || !(end - 1).is_multiple_of(3) {
+                    return Err(());
+                }
+                started = true;
+                set = Some(Set {
+                    index: (end - 1) / 3,
+                    cleanup: i..j,
+                    refinement: j..j,
+                    refinement_passes: 0,
+                });
+            }
+        } else if before.is_multiple_of(3) {
+            // A set whose cleanup segment is empty skips a bit-plane, and
+            // its refinement segment is empty with it.
+            if holds_bytes {
+                set = Some(Set {
+                    index: before / 3,
+                    cleanup: i..j,
+                    refinement: j..j,
+                    refinement_passes: 0,
+                });
+            }
+        } else if let Some(s) = &mut set
+            && s.index == before / 3
+        {
+            if s.refinement_passes == 0 {
+                s.refinement.start = i;
+            }
+            s.refinement.end = j;
+            s.refinement_passes += passes;
+        }
+        before = end;
+        i = j;
+    }
+    Ok(set)
+}
+
+/// A bit-stream read forwards, each byte's lowest bit first, where the
+/// byte after one of 0xFF holds seven bits: the MagSgn and SigProp
+/// bit-streams (T.814 7.1.2 and 7.1.5).
+struct Forward<'a> {
+    data: &'a [u8],
+    pos: usize,
+    /// The bits taken from the bytes and not yet read, the next the
+    /// lowest, and how many they are.
+    hold: u64,
+    bits: u32,
+    /// How many of them, the last, come from past the end of the data.
+    absent: u32,
+    after_ff: bool,
+    /// Whether the data is followed by one byte of 0xFF, as the MagSgn
+    /// byte-stream is.
+    ones: bool,
+    /// Whether a bit was read from past the end of the data.
+    overrun: bool,
+}
+
+impl<'a> Forward<'a> {
+    /// The MagSgn bit-stream of the bytes before a cleanup segment's
+    /// suffix: a byte of 0xFF may follow them, which an encoder drops.
+    fn magsgn(data: &'a [u8]) -> Self {
+        Self::new(data, true)
+    }
+
+    /// The SigProp bit-stream of a refinement segment, with zeros past
+    /// its end.
+    fn sigprop(data: &'a [u8]) -> Self {
+        Self::new(data, false)
+    }
+
+    fn new(data: &'a [u8], ones: bool) -> Self {
+        Self {
+            data,
+            pos: 0,
+            hold: 0,
+            bits: 0,
+            absent: 0,
+            after_ff: false,
+            ones,
+            overrun: false,
+        }
+    }
+
+    #[inline]
+    fn fill(&mut self) {
+        while self.bits <= 56 {
+            let n = if self.after_ff { 7 } else { 8 };
+            let byte = match self.data.get(self.pos) {
+                Some(&b) => b,
+                None if self.ones && self.pos == self.data.len() => 0xFF,
+                None => {
+                    self.absent += n;
+                    0
+                }
+            };
+            self.pos += 1;
+            self.hold |= u64::from(byte & (0xFF >> (8 - n))) << self.bits;
+            self.bits += n;
+            self.after_ff = byte == 0xFF;
+        }
+    }
+
+    /// The next `n` bits, at most 32, the first the lowest.
+    #[inline]
+    fn take(&mut self, n: u32) -> u64 {
+        self.fill();
+        let v = self.hold & ((1 << n) - 1);
+        self.hold >>= n;
+        self.bits -= n;
+        if self.bits < self.absent {
+            self.overrun = true;
+            self.absent = self.bits;
+        }
+        v
+    }
+
+    /// The next `n` bits, at most 64.
+    #[inline]
+    fn read(&mut self, n: u32) -> u64 {
+        if n <= 32 {
+            self.take(n)
+        } else {
+            let low = self.take(32);
+            low | self.take(n - 32) << 32
+        }
+    }
+}
+
+/// A bit-stream read backwards from the end of its bytes, each byte's
+/// lowest bit first, where a byte whose low seven bits are all set holds
+/// seven if the byte read before it was above 0x8F: the VLC and MagRef
+/// bit-streams (T.814 7.1.4 and 7.1.6).
+struct Backward<'a> {
+    data: &'a [u8],
+    /// The bytes left to take are `data[first..pos]`, the last first.
+    pos: usize,
+    first: usize,
+    hold: u64,
+    bits: u32,
+    absent: u32,
+    last: u8,
+    overrun: bool,
+}
+
+impl<'a> Backward<'a> {
+    /// The VLC bit-stream of a cleanup segment whose last two bytes have
+    /// had the suffix length's bits set, which ends before byte `prefix`.
+    /// It starts with the high four bits of the second-last byte.
+    fn vlc(data: &'a [u8], prefix: usize) -> Self {
+        let last = data[data.len() - 2];
+        let hold = u64::from(last >> 4);
+        let bits = if hold & 7 < 7 { 4 } else { 3 };
+        Self {
+            data,
+            pos: data.len() - 2,
+            first: prefix,
+            hold: hold & ((1 << bits) - 1),
+            bits,
+            absent: 0,
+            last,
+            overrun: false,
+        }
+    }
+
+    /// The MagRef bit-stream of a refinement segment, with zeros before
+    /// its start.
+    fn magref(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: data.len(),
+            first: 0,
+            hold: 0,
+            bits: 0,
+            absent: 0,
+            last: 0xFF,
+            overrun: false,
+        }
+    }
+
+    #[inline]
+    fn fill(&mut self) {
+        while self.bits <= 56 {
+            let byte = if self.pos > self.first {
+                self.pos -= 1;
+                self.data[self.pos]
+            } else {
+                self.absent += 8;
+                0
+            };
+            let n = if self.last > 0x8F && byte & 0x7F == 0x7F {
+                7
+            } else {
+                8
+            };
+            self.hold |= u64::from(byte & (0xFF >> (8 - n))) << self.bits;
+            self.bits += n;
+            self.last = byte;
+        }
+    }
+
+    /// The next `n` bits, at most 32, without reading them.
+    #[inline]
+    fn peek(&mut self, n: u32) -> u32 {
+        self.fill();
+        (self.hold & ((1 << n) - 1)) as u32
+    }
+
+    #[inline]
+    fn skip(&mut self, n: u32) {
+        self.hold >>= n;
+        self.bits -= n;
+        if self.bits < self.absent {
+            self.overrun = true;
+            self.absent = self.bits;
+        }
+    }
+
+    #[inline]
+    fn take(&mut self, n: u32) -> u32 {
+        let v = self.peek(n);
+        self.skip(n);
+        v
+    }
+
+    /// A U-VLC prefix (T.814 Table 3): 1, 2, 3 or 5.
+    #[inline]
+    fn prefix(&mut self) -> u32 {
+        let b = self.peek(3);
+        let (value, len) = if b & 1 != 0 {
+            (1, 1)
+        } else if b & 2 != 0 {
+            (2, 2)
+        } else if b & 4 != 0 {
+            (3, 3)
+        } else {
+            (5, 3)
+        };
+        self.skip(len);
+        value
+    }
+
+    /// The U-VLC suffix that follows `prefix`: a bit after 3, five after 5.
+    #[inline]
+    fn suffix(&mut self, prefix: u32) -> u32 {
+        match prefix {
+            3 => self.take(1),
+            5 => self.take(5),
+            _ => 0,
+        }
+    }
+
+    /// The U-VLC extension that follows `suffix`: four bits after 28 or
+    /// more.
+    #[inline]
+    fn extension(&mut self, suffix: u32) -> u32 {
+        if suffix >= 28 { self.take(4) } else { 0 }
+    }
+}
+
+/// The MEL decoder (T.814 7.1.3 and 7.3.3) over a cleanup segment whose
+/// last two bytes have had the suffix length's bits set: bits read
+/// forwards from the suffix's start, each byte's highest first, and ones
+/// past the segment's end.
+struct Mel<'a> {
+    data: &'a [u8],
+    pos: usize,
+    byte: u32,
+    bits: u32,
+    k: usize,
+    run: u32,
+    one: bool,
+}
+
+impl<'a> Mel<'a> {
+    fn new(data: &'a [u8], prefix: usize) -> Self {
+        Self {
+            data,
+            pos: prefix,
+            byte: 0,
+            bits: 0,
+            k: 0,
+            run: 0,
+            one: false,
+        }
+    }
+
+    #[inline]
+    fn bit(&mut self) -> u32 {
+        if self.bits == 0 {
+            self.bits = if self.byte == 0xFF { 7 } else { 8 };
+            self.byte = self.data.get(self.pos).map_or(0xFF, |&b| b.into());
+            self.pos += 1;
+        }
+        self.bits -= 1;
+        self.byte >> self.bits & 1
+    }
+
+    /// The next MEL symbol.
+    #[inline]
+    fn symbol(&mut self) -> u32 {
+        if self.run == 0 && !self.one {
+            let e = MEL_E[self.k];
+            if self.bit() == 1 {
+                self.run = 1 << e;
+                self.k = (self.k + 1).min(12);
+            } else {
+                for _ in 0..e {
+                    self.run = self.run << 1 | self.bit();
+                }
+                self.k = self.k.saturating_sub(1);
+                self.one = true;
+            }
+        }
+        if self.run > 0 {
+            self.run -= 1;
+            0
+        } else {
+            self.one = false;
+            1
+        }
+    }
+}
+
+/// The magnitude exponent (T.814 7.3.2) of a coefficient the cleanup pass
+/// at bit-plane `plane` stored as `m`: twice its magnitude and one, at
+/// that plane.
+#[inline]
+fn exponent(m: u64, plane: u32) -> u32 {
+    if m == 0 {
+        0
+    } else {
+        64 - ((m >> plane) - 2).leading_zeros()
+    }
+}
+
+impl Decoder {
+    /// Decodes an HT code-block: the passes of one HT set. Its
+    /// coefficients are then read as the generic decoder's are.
+    pub(super) fn decode_ht(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
+        self.fast_used = false;
+        self.dropped = 0;
+        let (w, h) = (blk.width as usize, blk.height as usize);
+        self.width = w;
+        self.height = h;
+        self.stride = w + 2;
+        self.flags.clear();
+        grow(&mut self.flags, self.stride * (h + 2));
+        self.mags.clear();
+        grow(&mut self.mags, w * h);
+        let mut faults = Faults::default();
+        if blk.planes == 0 || w == 0 || h == 0 {
+            return faults;
+        }
+        let set = match find_set(blk.contributions) {
+            Ok(Some(set)) => set,
+            Ok(None) => return faults,
+            Err(()) => {
+                faults.damaged = true;
+                return faults;
+            }
+        };
+        // The cleanup pass's bit-plane, counted from the lowest: Part 1's
+        // cleanup pass of the same place among the passes codes it.
+        let Some(plane) = (blk.planes - 1).checked_sub(set.index) else {
+            faults.too_many_passes = true;
+            return faults;
+        };
+        // A block of more bit-planes than a magnitude holds cannot drop
+        // the passes of the lowest, as the generic decoder does: the
+        // cleanup pass codes every plane together.
+        if blk.planes > MAX_PLANES {
+            faults.damaged = true;
+            return faults;
+        }
+        let mut passes = 1 + set.refinement_passes.min(2);
+        if passes > 1 && plane == 0 {
+            faults.too_many_passes = true;
+            passes = 1;
+        }
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        for c in &blk.contributions[set.cleanup] {
+            buf.extend_from_slice(&data[c.range()]);
+        }
+        let cleanup = buf.len();
+        if passes > 1 {
+            for c in &blk.contributions[set.refinement] {
+                buf.extend_from_slice(&data[c.range()]);
+            }
+            // The passes of a refinement segment that holds nothing are
+            // not decoded (T.814 B.3).
+            if buf.len() == cleanup {
+                passes = 1;
+            }
+        }
+        let (cup, refinement) = buf.split_at_mut(cleanup);
+        faults.marker = holds_marker(cup) || holds_marker(refinement);
+        if self.ht_cleanup(cup, plane, passes > 1) {
+            if passes > 1 {
+                let vcausal = blk.style & block_style::VCAUSAL != 0;
+                self.ht_significance(refinement, plane - 1, vcausal);
+            }
+            if passes > 2 {
+                self.ht_refinement(refinement, plane - 1);
+            }
+        } else {
+            faults.damaged = true;
+            self.flags.fill(0);
+            self.mags.fill(0);
+        }
+        self.buf = buf;
+        faults
+    }
+
+    /// Decodes the HT cleanup pass (T.814 7.3) of the segment `d` at
+    /// bit-plane `plane`, telling each significant sample's neighbours of
+    /// it where `neighbours` says passes follow that ask. Gives whether
+    /// the segment decoded: where it did not, the coefficients are left
+    /// part written.
+    fn ht_cleanup(&mut self, d: &mut [u8], plane: u32, neighbours: bool) -> bool {
+        let len = d.len();
+        if !(2..65535).contains(&len) {
+            return false;
+        }
+        let suffix = 16 * usize::from(d[len - 1]) + usize::from(d[len - 2] & 15);
+        if suffix < 2 || suffix > len.min(MAX_SUFFIX) {
+            return false;
+        }
+        let prefix = len - suffix;
+        // The suffix length's bits read as ones (T.814 7.1.1, modDcup).
+        d[len - 1] = 0xFF;
+        d[len - 2] |= 15;
+        let d = &*d;
+        let mut mel = Mel::new(d, prefix);
+        let mut vlc = Backward::vlc(d, prefix);
+        let mut magsgn = Forward::magsgn(&d[..prefix]);
+
+        let (w, h) = (self.width, self.height);
+        let (qw, qh) = (w.div_ceil(2), h.div_ceil(2));
+        // The first sweep: each quad's codeword and residual, kept where
+        // its top left sample's magnitude goes, the residual above the
+        // codeword's sixteen bits.
+        for qy in 0..qh {
+            let table = &DECODE[usize::from(qy > 0)];
+            let row = 2 * qy * w;
+            let pattern = |mags: &[u64], at: usize| (mags[at] >> 4) as u32 & 15;
+            // The significance pattern of the quad to the left.
+            let mut west = 0;
+            let mut qx = 0;
+            while qx < qw {
+                let pair = (qw - qx).min(2);
+                let mut entries = [0u16; 2];
+                for (i, entry) in entries.iter_mut().enumerate().take(pair) {
+                    let x = qx + i;
+                    // T.814 Equations 1 and 2: in the first row from the
+                    // quad to the left, below it from that quad's right
+                    // column and the samples above this one.
+                    let context = if qy == 0 {
+                        u32::from(west & 3 != 0) | (west >> 2 & 1) << 1 | (west >> 3) << 2
+                    } else {
+                        let above = row - 2 * w;
+                        let north = pattern(&self.mags, above + 2 * x);
+                        let north_west = if x > 0 {
+                            pattern(&self.mags, above + 2 * x - 2)
+                        } else {
+                            0
+                        };
+                        let north_far = if x + 1 < qw {
+                            pattern(&self.mags, above + 2 * x + 2)
+                        } else {
+                            0
+                        };
+                        (north_west >> 3 | north >> 1) & 1
+                            | u32::from(west & 0b1100 != 0) << 1
+                            | ((north >> 3 | north_far >> 1) & 1) << 2
+                    };
+                    // A quad with nothing significant beside it has a MEL
+                    // symbol: 0 where it has nothing significant itself.
+                    if context != 0 || mel.symbol() == 1 {
+                        *entry = table[context as usize][vlc.peek(7) as usize];
+                        vlc.skip(u32::from(*entry & 7));
+                    }
+                    west = u32::from(*entry >> 4 & 15);
+                }
+                // The residuals of the quads whose bound lies above its
+                // predictor (T.814 7.3.6): both quads' prefixes, then their
+                // suffixes, then their extensions.
+                let off = [entries[0] & 8 != 0, entries[1] & 8 != 0];
+                // In the first row a MEL symbol says of two such quads
+                // whether both residuals are above 2.
+                let both = qy == 0 && off[0] && off[1];
+                let base = if both && mel.symbol() == 1 { 2 } else { 0 };
+                let first = if off[0] { vlc.prefix() } else { 0 };
+                let second = if !off[1] {
+                    0
+                } else if both && base == 0 && first > 2 {
+                    // After a first residual above 2, the second is 1 or 2.
+                    vlc.take(1) + 1
+                } else {
+                    vlc.prefix()
+                };
+                let suffixes = [vlc.suffix(first), vlc.suffix(second)];
+                let extensions = [vlc.extension(suffixes[0]), vlc.extension(suffixes[1])];
+                for i in 0..pair {
+                    let prefix = if i == 0 { first } else { second };
+                    let u = base + prefix + suffixes[i] + 4 * extensions[i];
+                    self.mags[row + 2 * (qx + i)] = u64::from(entries[i]) | u64::from(u) << 16;
+                }
+                qx += 2;
+            }
+        }
+        if vlc.overrun {
+            return false;
+        }
+
+        // The second sweep: the samples' magnitudes and signs.
+        for qy in 0..qh {
+            for qx in 0..qw {
+                let at = 2 * qy * w + 2 * qx;
+                let word = std::mem::take(&mut self.mags[at]);
+                let rho = (word >> 4) as u32 & 15;
+                if rho == 0 {
+                    continue;
+                }
+                let (known, known_one) = ((word >> 8) as u32 & 15, (word >> 12) as u32 & 15);
+                let residual = (word >> 16) as u32;
+                // The predictor (T.814 Equation 5): 1 in the first row and
+                // for a quad of one significant sample, otherwise one less
+                // than the largest exponent among the four samples above
+                // the quad and to either side of it.
+                let predictor = if qy > 0 && rho & (rho - 1) != 0 {
+                    let above = (2 * qy - 1) * w;
+                    let x = 2 * qx;
+                    let from = x.saturating_sub(1);
+                    let to = (x + 3).min(w);
+                    let most = self.mags[above + from..above + to]
+                        .iter()
+                        .map(|&m| exponent(m, plane))
+                        .max()
+                        .unwrap_or(0);
+                    most.saturating_sub(1).max(1)
+                } else {
+                    1
+                };
+                let bound = predictor + residual;
+                if bound > 63 {
+                    return false;
+                }
+                for j in 0..4 {
+                    if rho >> j & 1 == 0 {
+                        continue;
+                    }
+                    // The bits the sample has in the MagSgn bit-stream: the
+                    // bound, less one where the codeword told its top bit.
+                    let m = bound - (known >> j & 1);
+                    let v = magsgn.read(m) | u64::from(known_one >> j & 1) << m;
+                    let (x, y) = (2 * qx + (j >> 1), 2 * qy + (j & 1));
+                    // Twice the magnitude and one: the magnitude is half
+                    // the value read and one more, and the value's low bit
+                    // its sign.
+                    let double = (v | 1) + 2;
+                    if x >= w || y >= h || double.leading_zeros() <= plane {
+                        return false;
+                    }
+                    self.mags[y * w + x] = double << plane;
+                    let negative = v & 1 != 0;
+                    if neighbours {
+                        self.set_significant(x, y, negative);
+                    } else if negative {
+                        let i = self.index(x, y);
+                        self.flags[i] |= NEG;
+                    }
+                }
+            }
+        }
+        !magsgn.overrun
+    }
+
+    /// Decodes the HT significance propagation pass (T.814 7.4) at
+    /// bit-plane `plane` from the refinement segment `d`: Part 1's pass
+    /// under bypass, but that the signs of a group of four columns follow
+    /// the group's significance bits.
+    fn ht_significance(&mut self, d: &[u8], plane: u32, vcausal: bool) {
+        let mut bits = Forward::sigprop(d);
+        let (w, h) = (self.width, self.height);
+        let mag = 3u64 << plane;
+        for y0 in (0..h).step_by(4) {
+            for x0 in (0..w).step_by(4) {
+                let mut found = [0usize; 16];
+                let mut count = 0;
+                for x in x0..(x0 + 4).min(w) {
+                    for y in y0..(y0 + 4).min(h) {
+                        let i = self.index(x, y);
+                        let f = self.neighbourhood(i, y, vcausal);
+                        if f & SIG != 0 || f & NEIGHBOURS == 0 {
+                            continue;
+                        }
+                        self.flags[i] |= VISITED;
+                        if bits.take(1) == 1 {
+                            self.mags[y * w + x] = mag;
+                            self.set_significant(x, y, false);
+                            found[count] = i;
+                            count += 1;
+                        }
+                    }
+                }
+                for &i in &found[..count] {
+                    if bits.take(1) == 1 {
+                        self.flags[i] |= NEG;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decodes the HT magnitude refinement pass (T.814 7.5) at bit-plane
+    /// `plane` from the refinement segment `d`: a bit for each sample the
+    /// cleanup pass found significant.
+    fn ht_refinement(&mut self, d: &[u8], plane: u32) {
+        let mut bits = Backward::magref(d);
+        let (w, h) = (self.width, self.height);
+        let step = 1u64 << plane;
+        for y0 in (0..h).step_by(4) {
+            for x in 0..w {
+                for y in y0..(y0 + 4).min(h) {
+                    let i = self.index(x, y);
+                    if self.flags[i] & (SIG | VISITED) != SIG {
+                        continue;
+                    }
+                    let m = &mut self.mags[y * w + x];
+                    if bits.take(1) == 1 {
+                        *m += step;
+                    } else {
+                        *m -= step;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

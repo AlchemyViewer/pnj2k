@@ -125,6 +125,8 @@ pub(crate) trait Magnitude: Copy + Default + 'static {
     fn bit(self, shift: u32) -> u32;
     /// 1 where the coefficient is negative.
     fn sign(self) -> u32;
+    /// The magnitude, without the sign.
+    fn magnitude(self) -> u64;
     /// Twice the magnitude below the plane above bit `shift`, plus `half`.
     fn t(self, shift: u32, half: u32) -> Self::Wide;
     /// The columns with bit `shift` clear in each of four rows.
@@ -152,6 +154,10 @@ impl Magnitude for u32 {
     #[inline(always)]
     fn sign(self) -> u32 {
         self >> 31
+    }
+    #[inline(always)]
+    fn magnitude(self) -> u64 {
+        u64::from(self & !NEG)
     }
     #[inline(always)]
     fn t(self, shift: u32, half: u32) -> u64 {
@@ -198,6 +204,10 @@ impl Magnitude for u64 {
     #[inline(always)]
     fn sign(self) -> u32 {
         (self >> 63) as u32
+    }
+    #[inline(always)]
+    fn magnitude(self) -> u64 {
+        self & !(1 << 63)
     }
     #[inline(always)]
     fn t(self, shift: u32, half: u32) -> u128 {

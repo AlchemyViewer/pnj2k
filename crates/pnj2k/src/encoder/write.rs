@@ -5,7 +5,7 @@ use super::Coded;
 use super::params::QuantisationStyle;
 use super::plan::Plan;
 use crate::Error;
-use crate::codestream::CodingStyle;
+use crate::codestream::{CodingStyle, RSIZ_HT, block_style, cap_body};
 
 /// What the main header says beyond the coded blocks.
 #[derive(Clone, Debug)]
@@ -16,6 +16,76 @@ pub(crate) struct Header<'a> {
     pub(crate) layers: u16,
     /// Whether the main header lists every tile-part's length (TLM).
     pub(crate) tlm: bool,
+    /// Whether tile-part headers hold the packet headers (PPT).
+    pub(crate) ppt: bool,
+}
+
+/// The exponents B that the low five bits of Ccap15 can give (T.814 A.3.7,
+/// Table 4): every HT cleanup magnitude lies below a bound B sets.
+const MAGNITUDE_BOUNDS: [u8; 32] = {
+    let mut b = [0; 32];
+    let mut p = 0;
+    while p < 32 {
+        b[p] = match p {
+            0..=19 => p as u8 + 8,
+            20..=30 => 4 * (p as u8 - 19) + 27,
+            _ => 74,
+        };
+        p += 1;
+    }
+    b
+};
+
+/// Part 15's capabilities (Ccap15, T.814 Table A.2), as the plan and the
+/// coded blocks have them. Every HT code-block holds one HT set.
+fn ccap15(h: &Header<'_>, coded: &Coded) -> u16 {
+    let plan = h.plan;
+    let ht = |style: u8| style & block_style::HT != 0;
+    let mut cap = 0;
+    // Bits 14 and 15: every code-block is an HT one, or each
+    // tile-component's are all of one kind.
+    if !plan.comps.iter().all(|c| ht(c.style.block_style)) {
+        cap |= 1 << 15;
+    }
+    if coded.roi.iter().any(|&shift| shift > 0) {
+        cap |= 1 << 12;
+    }
+    // The main header holds every coding parameter: a tile-part header
+    // holds at most the packet headers.
+    if h.ppt {
+        cap |= 1 << 11;
+    }
+    if plan
+        .comps
+        .iter()
+        .any(|c| ht(c.style.block_style) && !c.style.reversible)
+    {
+        cap |= 1 << 5;
+    }
+    // The least bound that holds every HT band's magnitudes, which lie
+    // below two to the band's bit-planes: two to the exponent, or for an
+    // irreversible band at an exponent of 31 or less, to the exponent and
+    // the band's decomposition level less one, 31 at most (T.814 8.7.3).
+    let holds = |b: u32| {
+        coded
+            .bands
+            .iter()
+            .filter(|band| ht(band.style))
+            .all(|band| {
+                let reversible = plan.comps[usize::from(band.comp)].style.reversible;
+                let bound = if b > 31 || reversible {
+                    b
+                } else {
+                    (b + u32::from(band.level)).saturating_sub(1).min(31)
+                };
+                u32::from(band.mb) + u32::from(band.roi) <= bound
+            })
+    };
+    let p = MAGNITUDE_BOUNDS
+        .iter()
+        .position(|&b| holds(b.into()))
+        .unwrap_or(31);
+    cap | p as u16
 }
 
 fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
@@ -69,6 +139,9 @@ pub(crate) fn main_header(
         body.extend_from_slice(&[(c.precision - 1) | u8::from(c.signed) << 7, c.dx, c.dy]);
     }
     marker(out, 0xFF51, &body);
+    if siz.rsiz & RSIZ_HT != 0 {
+        marker(out, 0xFF50, &cap_body(ccap15(h, coded)));
+    }
     let first = &plan.comps[0];
     body.clear();
     body.push(u8::from(first.precincts) | u8::from(plan.sop) << 1 | u8::from(plan.eph) << 2);

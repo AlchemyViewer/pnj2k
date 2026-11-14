@@ -12,6 +12,7 @@
 mod alloc;
 mod block;
 mod forward;
+mod ht;
 mod jp2;
 mod kernels;
 mod mq;
@@ -273,6 +274,10 @@ struct Working {
     level: Level,
     forward: Forward,
     coder: Coder,
+    /// The coder of HT code-blocks.
+    ht: ht::Coder,
+    /// Whether the encode keeps every pass: its one layer has no target.
+    keeps_all: bool,
     /// The planes of the tile being coded.
     planes: Planes,
     coded: Coded,
@@ -310,6 +315,8 @@ impl Encoder {
                 level: Level::new(),
                 forward: Forward::default(),
                 coder: Coder::default(),
+                ht: ht::Coder::default(),
+                keeps_all: false,
                 planes: Planes::default(),
                 coded: Coded::default(),
                 walk: Walk::default(),
@@ -726,6 +733,7 @@ impl Working {
     ) -> Result<(), Error> {
         let targets = self.admit(raw, params, plan)?;
         let layers = targets.len() as u16;
+        self.keeps_all = targets == [Target::All];
         self.roi_shifts(src, params, plan)?;
         // The last layer's budget bounds what any layer can take; a last
         // layer of every pass takes everything. Below 64 KB the budget is
@@ -770,6 +778,7 @@ impl Working {
             comments: params.comment_list().collect(),
             layers,
             tlm: params.markers.contains(Markers::TLM),
+            ppt: params.markers.contains(Markers::PPT),
         };
         let done = self
             .alloc
@@ -818,6 +827,7 @@ impl Working {
             comments: params.comment_list().collect(),
             layers,
             tlm: params.markers.contains(Markers::TLM),
+            ppt: params.markers.contains(Markers::PPT),
         };
         out.clear();
         self.alloc.start(params);
@@ -1294,6 +1304,7 @@ impl Working {
                 // Each pass's length is kept where passes end codeword
                 // segments of their own.
                 let segments = band.style & (block_style::BYPASS | block_style::TERMALL) != 0;
+                let ht = band.style & block_style::HT != 0;
                 let stop = if band.orient == Orient::Ll || skip.bound == 0 {
                     0.0
                 } else {
@@ -1318,7 +1329,21 @@ impl Working {
                     };
                 }
                 let (data_out, passes) = (&mut self.coded.data, &mut self.passes);
-                if wide {
+                let lens = self.coded.lens.len() as u32;
+                if ht {
+                    // Where every pass is kept, the block's last HT set is
+                    // the one written. An HT block keeps each set's place
+                    // and lengths where another keeps its passes' lengths.
+                    let whole = self.keeps_all && floor == 0;
+                    let sets = &mut self.coded.lens;
+                    if wide {
+                        self.ht
+                            .code(&job!(&*self.wide), whole, data_out, passes, sets);
+                    } else {
+                        self.ht
+                            .code(&job!(&*self.quantised), whole, data_out, passes, sets);
+                    }
+                } else if wide {
                     self.coder
                         .code(self.level, &job!(&*self.wide), data_out, passes);
                 } else {
@@ -1327,8 +1352,7 @@ impl Working {
                 }
                 self.lens.clear();
                 self.lens.extend(self.passes.iter().map(|p| p.len));
-                let lens = self.coded.lens.len() as u32;
-                if segments {
+                if segments && !ht {
                     self.coded.lens.extend_from_slice(&self.lens);
                 }
                 let hull = self.coded.hull.len() as u32;

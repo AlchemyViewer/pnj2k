@@ -71,9 +71,14 @@ fn fits(pos: usize, len: usize, end: usize) -> bool {
 }
 
 /// One past the last pass of the codeword segment holding pass `p` (T.800
-/// Table D.9); `u32::MAX` when passes are not terminated.
+/// Table D.9); `u32::MAX` when passes are not terminated. For an HT
+/// code-block, from its first HT cleanup pass on (T.814 B.2): a cleanup
+/// pass, every third, is a segment of its own, and the two passes after it
+/// share one.
 pub(crate) fn segment_end(style: u8, p: u32) -> u32 {
-    if style & block_style::TERMALL != 0 {
+    if style & block_style::HT != 0 {
+        if p % 3 == 1 { p + 2 } else { p + 1 }
+    } else if style & block_style::TERMALL != 0 {
         p + 1
     } else if style & block_style::BYPASS != 0 {
         if p < 10 {
@@ -1137,6 +1142,49 @@ impl Reader<'_, '_> {
                     let lens = self.s.lens.len() as u32;
                     let mut done = cb.signalled;
                     let mut left = passes;
+                    let ht = style & block_style::HT != 0;
+                    let mut ht_cleanup = cb.segment_passes != 0;
+                    if ht && !ht_cleanup {
+                        // No HT cleanup pass has come yet: the passes
+                        // before the first are placeholders, three to a
+                        // bit-plane skipped, that hold no bytes, and the
+                        // packet that brings the first brings no second
+                        // (T.814 B.1, B.3). So the cleanup pass, if it is
+                        // here, is the last of these passes that lies where
+                        // one can, and ends a codeword segment of the
+                        // placeholders before it and itself. A length of
+                        // zero there says it is not here: the passes are
+                        // all placeholders, one segment of them, whose
+                        // length is zero in its remaining bits too.
+                        let after = (done + passes - 1) % 3;
+                        let first = if passes > after {
+                            passes - after
+                        } else {
+                            passes
+                        };
+                        let n = lblock + first.ilog2();
+                        if n > 32 {
+                            return Err(Bad::Invalid);
+                        }
+                        let len = bits.bits(n)?;
+                        let take = if len == 0 {
+                            let more = passes.ilog2() - first.ilog2();
+                            if more > 0 && bits.bits(more)? != 0 {
+                                return Err(Bad::Invalid);
+                            }
+                            passes
+                        } else if passes > after {
+                            ht_cleanup = true;
+                            first
+                        } else {
+                            // Bytes in passes of which none can be a
+                            // cleanup pass.
+                            return Err(Bad::Invalid);
+                        };
+                        self.s.lens.push((take, len));
+                        done = done.saturating_add(take);
+                        left -= take;
+                    }
                     while left > 0 {
                         let take = left
                             .min(segment_end(style, done).saturating_sub(done))
@@ -1163,6 +1211,9 @@ impl Reader<'_, '_> {
                     cb.included = true;
                     cb.lblock = lblock as u8;
                     cb.zero_planes = zero as u8;
+                    if ht {
+                        cb.segment_passes = u32::from(ht_cleanup);
+                    }
                     cb.signalled = done;
                     self.s.entries.push(Entry {
                         block: index,
@@ -1189,11 +1240,21 @@ fn add(
 ) {
     let cb = &mut tile.blocks[block as usize];
     let start = cb.passes;
-    let new_segment = cb.first == NONE || segment_end(style, start - cb.segment_passes) <= start;
-    if new_segment {
-        cb.segment_passes = 0;
-    }
-    cb.segment_passes += passes;
+    let new_segment = if style & block_style::HT != 0 {
+        // An HT code-block's passes begin a segment but for a refinement
+        // pass, which goes on that of the significance propagation pass
+        // before it (T.814 B.2). Placeholder passes hold no bytes, and
+        // whichever segment they count with, the first that holds any ends
+        // with the first cleanup pass.
+        cb.first == NONE || start % 3 != 2
+    } else {
+        let new = cb.first == NONE || segment_end(style, start - cb.segment_passes) <= start;
+        if new {
+            cb.segment_passes = 0;
+        }
+        cb.segment_passes += passes;
+        new
+    };
     cb.passes += passes;
     let index = tile.contributions.len() as u32;
     let last = cb.last;

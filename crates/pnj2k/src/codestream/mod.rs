@@ -57,7 +57,9 @@ use std::sync::Arc;
 pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution};
 pub(crate) use params::{CodingParams, CompList};
 pub use probe::{Info, probe, probe_with_limits};
-pub(crate) use segments::{Cod, CodingStyle, Poc, Quant, Rect, Siz, block_style};
+pub(crate) use segments::{
+    Cod, CodingStyle, Poc, Quant, RSIZ_HT, Rect, Siz, block_style, cap_body,
+};
 pub use segments::{Component, Progression};
 
 use crate::error::Warnings;
@@ -66,7 +68,7 @@ use crate::tier2::Packets;
 use crate::tile::TileParams;
 use crate::{Error, Limits, Mode, Warning, limits};
 use markers::{
-    COC, COD, COM, CRG, EOC, PLT, POC, PPM, PPT, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
+    CAP, COC, COD, COM, CRG, EOC, PLT, POC, PPM, PPT, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
     defined_by, is_lengthless, is_main_header_segment, is_part1, is_tile_part_segment,
     part2_capability, valid_in_main_header, valid_in_tile_part_header,
 };
@@ -795,6 +797,10 @@ struct Parser<'a> {
     /// Each tile-part that counts its tile's tile-parts (TNsot not 0): the
     /// tile, the count, and where its SOT marker starts.
     counts: Vec<(u32, u8, usize)>,
+    /// The main header's CAP marker segment, once read.
+    cap: Option<segments::Cap>,
+    /// Whether a COD or COC marker segment has given HT code-blocks.
+    ht: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -825,6 +831,8 @@ impl<'a> Parser<'a> {
             later_seen: false,
             parts_in_order: true,
             counts: Vec::new(),
+            cap: None,
+            ht: false,
         })
     }
 
@@ -1025,6 +1033,14 @@ impl<'a> Parser<'a> {
             }
         }
         let main_params = resolver.main_params();
+        // HT code-blocks are declared twice over (T.814 A.2, A.3): by bit 14
+        // of Rsiz, and by a CAP marker segment that gives Part 15's
+        // capabilities.
+        let declared =
+            siz.rsiz & segments::RSIZ_HT != 0 && self.cap.is_some_and(|cap| cap.ccap15.is_some());
+        if self.ht && !declared {
+            self.w.push(Warning::HtNotDeclared)?;
+        }
         profile::check(
             &profile::Parsed {
                 siz: &siz,
@@ -1083,6 +1099,19 @@ impl<'a> Parser<'a> {
             }
             CRG => self.registration(body, pos, n)?,
             COM => self.comment(body),
+            CAP => {
+                let (cap, extra) = segments::parse_cap(body, pos)?;
+                if self.cap.is_some() {
+                    self.w
+                        .push(Warning::DuplicateSegment { code, offset: pos })?;
+                } else {
+                    self.cap = Some(cap);
+                }
+                if extra {
+                    self.w
+                        .push(Warning::BadSegmentLength { code, offset: pos })?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1186,11 +1215,13 @@ impl<'a> Parser<'a> {
         let extra = match code {
             COD => {
                 let (cod, extra) = segments::parse_cod(body, pos)?;
+                self.ht |= cod.style.block_style & block_style::HT != 0;
                 p.cod = Some(cod);
                 extra
             }
             COC => {
                 let (c, s, extra) = segments::parse_coc(body, pos, n)?;
+                self.ht |= s.block_style & block_style::HT != 0;
                 p.coc.push((c, s));
                 extra
             }

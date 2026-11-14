@@ -24,6 +24,7 @@
 //! most significant planes it holds and drops the passes of the rest.
 
 pub(crate) mod fast;
+pub(crate) mod ht;
 pub(crate) mod mq;
 
 use crate::Error;
@@ -145,6 +146,9 @@ pub(crate) struct Faults {
     pub(crate) too_many_passes: bool,
     /// A segmentation symbol was wrong.
     pub(crate) segmentation: bool,
+    /// An HT code-block's segments were not as T.814 has them, and its
+    /// coefficients are all zero.
+    pub(crate) damaged: bool,
 }
 
 /// A code-block to decode.
@@ -427,6 +431,9 @@ impl Decoder {
     /// Decodes a code-block's passes. Its coefficients are then read with
     /// [`coefficient`](Self::coefficient).
     pub(crate) fn decode(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
+        if blk.style & block_style::HT != 0 {
+            return self.decode_ht(data, blk);
+        }
         if Self::fits_fast(blk) {
             self.fast_used = true;
             self.dropped = 0;

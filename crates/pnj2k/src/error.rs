@@ -272,6 +272,17 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
+    /// An HT code-block's data is not as T.814 clause 7 has it: its
+    /// cleanup segment is too short or too long, gives an impossible
+    /// length for its MEL and VLC byte-streams, or runs out of bits; a
+    /// magnitude is wider than the code-block's bit-planes; or the passes
+    /// that hold its first bytes do not end with a cleanup pass. T.814
+    /// gives such data no meaning, and the code-block's coefficients are
+    /// all zero.
+    BadHtCodeBlock {
+        /// The tile.
+        tile: u32,
+    },
     /// The three components a colour transform joins differ in their
     /// samples' number or place, or in wavelet, or the image has fewer than
     /// three, so the transform was not applied to a tile.
@@ -294,6 +305,12 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
+    /// A COD or COC marker segment gives HT code-blocks (T.814 A.4), but
+    /// SIZ's Rsiz does not flag an HTJ2K codestream (bit 14), or no CAP
+    /// marker segment gives Part 15's capabilities, though T.814 A.2 and
+    /// A.3 require both. The code-blocks are decoded as HT code-blocks all
+    /// the same.
+    HtNotDeclared,
     /// The codestream declares Profile 0 or Profile 1 in SIZ's Rsiz but
     /// breaks one of the profile's restrictions (T.800 A.10, Table A.45).
     /// It is decoded all the same.
@@ -424,6 +441,12 @@ impl fmt::Display for Warning {
             }
             Warning::BadSegmentationSymbol { tile } => {
                 write!(f, "a wrong segmentation symbol in tile {tile}")
+            }
+            Warning::HtNotDeclared => {
+                f.write_str("HT code-blocks that neither SIZ nor a CAP marker segment declares")
+            }
+            Warning::BadHtCodeBlock { tile } => {
+                write!(f, "a damaged HT code-block in tile {tile}")
             }
             Warning::ColourTransformSkipped { tile } => write!(
                 f,

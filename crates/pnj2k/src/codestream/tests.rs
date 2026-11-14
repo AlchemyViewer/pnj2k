@@ -1008,7 +1008,7 @@ fn an_invalid_tile_part_segment_ends_only_its_header() {
     seg(
         &mut header,
         markers::COD,
-        &[0, 0, 0, 1, 0, 1, 4, 4, 0x40, 1],
+        &[0, 0, 0, 1, 0, 1, 4, 4, 0x80, 1],
     );
     let b = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
     assert!(matches!(lenient_err(&b), Error::Unsupported(_)));
@@ -2439,27 +2439,77 @@ fn part_2_values_in_part_1_segments_are_refused() {
     }
 }
 
-/// Code-block style bits 6 and 7, which T.800 Table A.19 leaves to other
-/// Recommendations and T.814 takes for its block coder, are refused in a
-/// COD or a COC, in a main header or a tile-part's.
+/// Code-block style bit 6, which T.814 takes for its block coder, is read
+/// in a COD or a COC, in a main header or a tile-part's, and warned of
+/// where neither Rsiz nor a CAP marker segment declares it (T.814 A.2,
+/// A.3). Bit 7, which mixes HT code-blocks with Part 1's, is refused.
 #[test]
-fn part_15_code_block_styles_are_refused() {
-    for (style, what) in [
-        (0x40, "HTJ2K (Part 15) code-blocks"),
-        (0x80, "code-block style bit 7 (Part 15)"),
-        (0xC0, "HTJ2K (Part 15) code-blocks"),
-    ] {
+fn part_15_code_block_styles_are_read_or_refused() {
+    let headers = |style: u8| {
         let cod = [0, 0, 0, 1, 0, 1, 4, 4, style, 1];
         let coc = [0, 0, 1, 4, 4, style, 1];
-        for b in [
+        [
             codestream(1, &[(markers::COD, &cod), BOTH[1]], &[]),
             codestream(1, &[BOTH[0], BOTH[1], (markers::COC, &coc)], &[]),
             codestream(1, &BOTH, &[(markers::COD, &cod)]),
             codestream(1, &BOTH, &[(markers::COC, &coc)]),
-        ] {
+        ]
+    };
+    for b in headers(0x40) {
+        let cs = lenient(&b);
+        assert_eq!(cs.warnings(), [Warning::HtNotDeclared]);
+        let style = cs.tile_params(0).comps[0].style.block_style;
+        assert_eq!(style, block_style::HT);
+        assert!(matches!(
+            Codestream::parse(&b, Mode::Strict),
+            Err(Error::Strict(Warning::HtNotDeclared))
+        ));
+    }
+    for (style, what) in [
+        (0x80, "code-block style bit 7 (Part 15)"),
+        (
+            0xC0,
+            "tile-components of both HT and Part 1 code-blocks (Part 15)",
+        ),
+    ] {
+        for b in headers(style) {
             assert_eq!(refused(&b), Error::Unsupported(what), "{style:#04X}");
         }
     }
+}
+
+/// Rsiz's bit 14 and a CAP marker segment that gives Part 15's
+/// capabilities declare HT code-blocks; a CAP that flags another part's
+/// capabilities is refused.
+#[test]
+fn rsiz_and_cap_declare_ht_code_blocks() {
+    let cod = [0, 0, 0, 1, 0, 1, 4, 4, 0x40, 1];
+    let stream = |rsiz: u16, cap: Option<&[u8]>| {
+        let mut b = vec![0xFF, 0x4F];
+        let mut body = siz(8, 8, 8, 1);
+        body[..2].copy_from_slice(&rsiz.to_be_bytes());
+        seg(&mut b, SIZ, &body);
+        if let Some(cap) = cap {
+            seg(&mut b, markers::CAP, cap);
+        }
+        seg(&mut b, markers::COD, &cod);
+        seg(&mut b, markers::QCD, &QCD);
+        eoc([b, tile_part(0, &[], &[0], None)].concat())
+    };
+    let cap = segments::cap_body(0);
+    assert_eq!(lenient(&stream(0x4000, Some(&cap))).warnings(), []);
+    for b in [
+        stream(0, Some(&cap)),
+        stream(0x4000, None),
+        stream(0x4000, Some(&[0, 0, 0, 0])),
+    ] {
+        assert_eq!(lenient(&b).warnings(), [Warning::HtNotDeclared]);
+    }
+    // Part 2's capabilities.
+    assert!(matches!(
+        lenient_err(&stream(0x4000, Some(&[0x40, 2, 0, 0, 0, 0, 0, 0]))),
+        Error::Unsupported(_)
+    ));
 }
 
 /// Each capability T.801 Table A.2 gives a bit of Rsiz, 0 to 11, where
