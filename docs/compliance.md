@@ -40,14 +40,14 @@ Formula G-3 or G-9, B.2.3.1.2), rounds, clips and shifts to at most 8 bits
 
 | Cclass | J2K Profile-0 | J2K Profile-1 | HTJ2K DS0-HT | HTJ2K DS0-HM | HTJ2K DS1-HT | HTJ2K DS1-HM |
 |---|---|---|---|---|---|---|
-| Cclass 0 / Cclass 0h | Supported | Supported | Not supported | Not supported | Not supported | Not supported |
-| Cclass 1 / Cclass 1h | Supported | Supported | Not supported | Not supported | Not supported | Not supported |
-| Cclass 2 / Cclass 2h | No test suite (below) | No test suite (below) | Not supported | Not supported | Not supported | Not supported |
+| Cclass 0 / Cclass 0h | Supported | Supported | Supported | Not supported | Supported | Not supported |
+| Cclass 1 / Cclass 1h | Supported | Supported | Supported | Not supported | Supported | Not supported |
+| Cclass 2 / Cclass 2h | No test suite (below) | No test suite (below) | No test suite (below) | Not supported | No test suite (below) | Not supported |
 
 | File format | |
 |---|---|
 | JP2 file | Supported, with `DecodeRequest::srgb` on ([JP2 files](#jp2-files)) |
-| JPH file | Not supported |
+| JPH file | Read; no claim made ([HTJ2K and JPH](#htj2k-and-jph)) |
 
 ## J2K Profile-0 and Profile-1, Cclass 0 and Cclass 1
 
@@ -139,10 +139,50 @@ since the reference repeats samples. The other eight are as above.
 
 ## HTJ2K and JPH
 
-Not supported. HTJ2K (ITU-T T.814 | ISO/IEC 15444-15) codestreams, and
-codestreams whose code-block style asks for HT code-blocks, fail with
-`Error::Unsupported`, as do JPH files; the nonregression test holds
-OpenJPEG's HTJ2K codestreams and JPH file to that.
+HTJ2K codestreams (ITU-T T.814 | ISO/IEC 15444-15) whose tile-components
+each hold code-blocks of one kind decode: the derived sets DS0-HT and
+DS1-HT of T.803 Table 1, at an MMAGB limit of 62 bit-planes, which takes
+every test codestream. `crates/pnj2k/tests/conformance.rs` holds the
+codestreams of T.803's BSETs (C.2.1.1 and C.2.2.1) to the references and
+limits of the Part 1 streams they were transcoded from, in lenient and in
+strict mode:
+
+- Cclass 1h: all 37 codestreams, each component within Table C.6 or C.7's
+  limits and what Table C.1bis or C.4bis adds for the passes its
+  transcoding dropped.
+- Cclass 0h: the codestream of each BSET with the largest MAGB, which is
+  the one a decoder of this precision is tested on (T.803 B.2), within
+  Tables C.1 and C.4's limits. `ds0_ht_03_b11` and `ds0_ht_15_b11`, of a
+  smaller MAGB, drop passes from a region of interest that the class 0
+  reference is cropped to, and are 0.43 in mean squared error there
+  against an allowance of 0.15, which their error over the whole
+  component, 0.11, is within.
+
+The codestreams are the JPEG committee's, at
+<https://gitlab.com/wg1/htj2k-codestreams>; `PNJ2K_HTJ2K_CONFORMANCE`
+names a clone of it. `cargo xtask conformance` does not fetch them.
+
+The derived sets DS0-HM and DS1-HM, whose tile-components mix HT
+code-blocks with Part 1's (a code-block style with bits 6 and 7 both set,
+T.814 A.4), are not supported: the three such codestreams of the BSETs
+fail with `Error::Unsupported`, as the same test checks.
+
+A decoder takes one HT set of a code-block (T.814 7.1.1), and pnj2k takes
+the last that has a cleanup pass within the layers decoded: of a
+codestream that holds several, the most precise.
+
+JPH files (T.814 Annex D) are read as JP2 files are, with the JPH brand,
+colour specifications of methods 3 and 5, a header with no colour
+specification where its colour space is unknown, and JPH's channel
+definitions. T.803's 20 JPH test files parse in strict mode, and
+`file10_b12.jph` decodes to its five reference components exactly. No
+claim is made for them: `DecodeRequest::srgb` converts a parameterised
+colour space only where it is sRGB's, and the conversion of the others to
+their reference images is untested.
+
+The nonregression test decodes OpenJPEG's HTJ2K codestreams and JPH file,
+and against OpenJPH 0.33.0 the lossless ones decode to its samples exactly
+and the lossy one within one code value in floating point.
 
 ## Encoder
 

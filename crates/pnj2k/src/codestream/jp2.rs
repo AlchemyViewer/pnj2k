@@ -72,6 +72,11 @@ pub struct Jp2Header {
     /// Boxes of other methods are ignored whole, as I.5.3.3 says, and the
     /// precedence and approximation fields of every box are ignored.
     pub colour: Vec<Colour>,
+    /// Whether the file is a JPH file (T.814 Annex D), whose codestream is
+    /// an HTJ2K one: its file type box names the JPH brand. Such a file's
+    /// colour specifications may also be of methods 3 and 5, and it need
+    /// hold none where it says its colour space is unknown.
+    pub jph: bool,
     /// The palette, where the file has one.
     pub palette: Option<Palette>,
     /// How the output channels map to components and palette columns,
@@ -87,8 +92,22 @@ pub struct Jp2Header {
 pub enum Colour {
     /// An enumerated colour space: 16 is sRGB, 17 greyscale, 18 sYCC.
     Enumerated(u32),
-    /// A restricted ICC profile, its bytes as the file holds them.
+    /// An ICC profile, its bytes as the file holds them: a restricted one
+    /// in a JP2 file (method 2), any input profile in a JPH file (method
+    /// 3, T.814 D.4.2).
     Icc(Vec<u8>),
+    /// A JPH file's parameterised colour space (method 5, T.814 D.4.3):
+    /// the code points of Rec. ITU-T H.273.
+    Parameterised {
+        /// ColourPrimaries: 1 is Rec. ITU-R BT.709's, which sRGB shares.
+        primaries: u16,
+        /// TransferCharacteristics: 13 is sRGB's.
+        transfer: u16,
+        /// MatrixCoefficients: 0 is the identity, for RGB.
+        matrix: u16,
+        /// VideoFullRangeFlag: whether samples take their whole range.
+        full_range: bool,
+    },
 }
 
 impl Colour {
@@ -298,6 +317,9 @@ impl ChannelDefinition {
     pub const OPACITY: u16 = 1;
     /// The kind of a premultiplied opacity channel.
     pub const PREMULTIPLIED_OPACITY: u16 = 2;
+    /// The kind of a channel of a JPH file whose colour the application
+    /// defines, as its association names it (T.814 D.6.3).
+    pub const APPLICATION: u16 = 3;
     /// The kind of a channel whose kind is not specified.
     pub const UNSPECIFIED: u16 = 65535;
     /// The association of a channel with the whole image.
@@ -404,9 +426,12 @@ fn no_codestream(whole: bool) -> Error {
 }
 
 /// Checks a file type box: a JP2 reader reads a file that names JP2 as its
-/// brand or among the brands it is compatible with (T.800 I.5.2).
-fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<(), Error> {
+/// brand or among the brands it is compatible with (T.800 I.5.2), and a
+/// JPH file is one that so names JPH (T.814 D.3). Gives whether the file
+/// is a JPH file.
+fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<bool, Error> {
     const JP2: &[u8; 4] = b"jp2 ";
+    const JPH: &[u8; 4] = b"jph ";
     let contents = &data[b.contents.clone()];
     // A complete box needs a brand, minor version and whole compatibility entries.
     if !b.cut && (contents.len() < 8 || !contents.len().is_multiple_of(4)) {
@@ -417,8 +442,11 @@ fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<(), Error> {
     }
     let brand = contents.first_chunk::<4>();
     let (compatible, _) = contents.get(8..).unwrap_or_default().as_chunks::<4>();
+    if brand == Some(JPH) || compatible.contains(JPH) {
+        return Ok(true);
+    }
     if brand == Some(JP2) || compatible.contains(JP2) {
-        return Ok(());
+        return Ok(false);
     }
     if b.cut {
         return Err(Error::Truncated);
@@ -432,7 +460,9 @@ fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<(), Error> {
         Some(b"jpx ") => Err(Error::Unsupported(
             "JPX files that are not JP2 compatible (Part 2)",
         )),
-        _ => Err(Error::Unsupported("JPEG 2000 file formats other than JP2")),
+        _ => Err(Error::Unsupported(
+            "JPEG 2000 file formats other than JP2 and JPH",
+        )),
     }
 }
 
@@ -496,12 +526,13 @@ pub(crate) fn read(
 ) -> Result<(Range<usize>, Jp2Header, Places), Error> {
     let mut header = None;
     let mut file_type = false;
+    let mut jph = false;
     let mut pos = SIGNATURE.len();
     let mut whole = false;
     while let Some(b) = read_box(data, pos, data.len(), false)? {
         if b.kind == FTYP {
             if !file_type {
-                check_file_type(data, pos, &b)?;
+                jph = check_file_type(data, pos, &b)?;
             }
             // The file type box must follow the signature box (T.800 I.2.2).
             if pos != SIGNATURE.len() {
@@ -518,7 +549,7 @@ pub(crate) fn read(
             }
             let (header, mut places) = match header {
                 Some(h) => h,
-                None => header_after(data, &b, w)?,
+                None => header_after(data, &b, jph, w)?,
             };
             places.codestream_whole = !b.cut && !b.to_end;
             return Ok((b.contents, header, places));
@@ -530,7 +561,7 @@ pub(crate) fn read(
                     offset: pos,
                 })?;
             } else {
-                header = Some(read_header(data, b.contents.clone(), w)?);
+                header = Some(read_header(data, b.contents.clone(), jph, w)?);
             }
         }
         if b.cut {
@@ -545,7 +576,12 @@ pub(crate) fn read(
 /// The header of a file whose codestream box `cs` comes before any header
 /// box: the first header box after it, read all the same, or where the
 /// data holds none, an empty header.
-fn header_after(data: &[u8], cs: &JBox, w: &mut Warnings) -> Result<(Jp2Header, Places), Error> {
+fn header_after(
+    data: &[u8],
+    cs: &JBox,
+    jph: bool,
+    w: &mut Warnings,
+) -> Result<(Jp2Header, Places), Error> {
     let mut pos = cs.contents.end;
     // Boxes past the codestream box are not needed to decode it, so
     // damage there ends the search rather than the parse.
@@ -556,7 +592,7 @@ fn header_after(data: &[u8], cs: &JBox, w: &mut Warnings) -> Result<(Jp2Header, 
                 kind: JP2H,
                 offset: pos,
             })?;
-            return match read_header(data, b.contents, w) {
+            return match read_header(data, b.contents, jph, w) {
                 // Damaged, it is passed over as though there were none.
                 Err(Error::Invalid { .. } | Error::Truncated) => {
                     w.push(Warning::InvalidBox {
@@ -575,17 +611,21 @@ fn header_after(data: &[u8], cs: &JBox, w: &mut Warnings) -> Result<(Jp2Header, 
     Ok((Jp2Header::default(), Places::default()))
 }
 
-/// Reads a header box, recording in `w` the boxes it must hold and lacks,
-/// and those out of place, and noting where the boxes [`check_against`]
-/// checks start.
+/// Reads a header box, of a JPH file where `jph`, recording in `w` the
+/// boxes it must hold and lacks, and those out of place, and noting where
+/// the boxes [`check_against`] checks start.
 fn read_header(
     data: &[u8],
     range: Range<usize>,
+    jph: bool,
     w: &mut Warnings,
 ) -> Result<(Jp2Header, Places), Error> {
     // The boxes a header box holds once at most.
     const ONCE: [[u8; 4]; 6] = [IHDR, BPCC, PCLR, CMAP, CDEF, RES];
-    let mut h = Jp2Header::default();
+    let mut h = Jp2Header {
+        jph,
+        ..Jp2Header::default()
+    };
     let mut places = Places::default();
     let mut seen = [false; ONCE.len()];
     let mut colour_box = false;
@@ -634,6 +674,16 @@ fn read_header(
                 let colour = match method {
                     Some(1) => r.u32().map(Colour::Enumerated),
                     Some(2) => Some(Colour::Icc(r.rest().to_vec())),
+                    // A JPH file's own methods (T.814 Table D.1).
+                    Some(3) if jph => Some(Colour::Icc(r.rest().to_vec())),
+                    Some(5) if jph => (|| {
+                        Some(Colour::Parameterised {
+                            primaries: r.u16()?,
+                            transfer: r.u16()?,
+                            matrix: r.u16()?,
+                            full_range: r.u8()? & 0x80 != 0,
+                        })
+                    })(),
                     Some(_) => {
                         pos = b.contents.end;
                         continue;
@@ -693,7 +743,9 @@ fn read_header(
     if !seen[0] {
         w.push(Warning::MissingBox { kind: IHDR })?;
     }
-    if !colour_box {
+    // A JPH file that says its colour space is unknown need not specify
+    // one (T.814 D.2).
+    if !(colour_box || jph && h.colourspace_unknown) {
         w.push(Warning::MissingBox { kind: COLR })?;
     }
     Ok((h, places))
@@ -727,7 +779,7 @@ pub(crate) fn check_against(
     }
     let channels = h.mapped(components).map_or(components, Iterator::count);
     if let Some(offset) = places.cdef
-        && !channels_allowed(&h.channels, channels, colours(h))
+        && !channels_allowed(&h.channels, channels, colours(h), h.jph)
     {
         w.push(Warning::InvalidBox { kind: CDEF, offset })?;
     }
@@ -743,7 +795,16 @@ fn colours(h: &Jp2Header) -> usize {
 /// must exist, every channel must be defined, and every colour must have
 /// an associated colour channel. Distinct channels cannot share a type
 /// and association unless either field is unspecified.
-fn channels_allowed(defs: &[ChannelDefinition], channels: usize, colours: usize) -> bool {
+///
+/// A JPH file's channels may share them (T.814 D.6.2), as the channels of
+/// one colour of a Bayer pattern do, but it has one opacity channel at
+/// most, of the whole image (D.6.1).
+fn channels_allowed(
+    defs: &[ChannelDefinition],
+    channels: usize,
+    colours: usize,
+    jph: bool,
+) -> bool {
     let mut defined = vec![false; channels];
     for d in defs {
         match defined.get_mut(usize::from(d.channel)) {
@@ -766,11 +827,21 @@ fn channels_allowed(defs: &[ChannelDefinition], channels: usize, colours: usize)
         .map(|d| (d.kind, d.association, d.channel))
         .collect();
     pairs.sort_unstable();
-    defined.iter().all(|&d| d)
-        && (1..=colours).all(colour)
-        && pairs
+    let apart = if jph {
+        let opacity = [
+            ChannelDefinition::OPACITY,
+            ChannelDefinition::PREMULTIPLIED_OPACITY,
+        ];
+        let mut opacities = defs.iter().filter(|d| opacity.contains(&d.kind));
+        let first = opacities.next();
+        first.is_none_or(|d| d.association == ChannelDefinition::WHOLE_IMAGE)
+            && opacities.all(|d| Some(d) == first)
+    } else {
+        pairs
             .windows(2)
             .all(|w| (w[0].0, w[0].1) != (w[1].0, w[1].1) || w[0].2 == w[1].2)
+    };
+    defined.iter().all(|&d| d) && (1..=colours).all(colour) && apart
 }
 
 /// Reads a resolution box's capture and display resolution boxes. They
@@ -1809,5 +1880,185 @@ mod tests {
             .map(|c| (c.precision - 1) | u8::from(c.signed) << 7)
             .collect();
         assert_eq!(depths, h.component_bits);
+    }
+
+    /// An HTJ2K codestream of `px`, as [`lossless`] makes one.
+    fn lossless_ht(px: &[u8], w: u32, channels: u8) -> Vec<u8> {
+        let stride = w as usize * usize::from(channels);
+        let h = (px.len() / stride) as u32;
+        let image = crate::ImageRef::new(px, w, h, stride, channels);
+        let params = crate::EncodeParams::builder()
+            .reversible(true)
+            .colour_transform(Some(false))
+            .block_style(crate::BlockStyle::HT)
+            .build()
+            .unwrap();
+        crate::Encoder::new(params).encode(&image).unwrap()
+    }
+
+    /// A file that names the JPH brand, as its own or among those it is
+    /// compatible with, is a JPH file (T.814 D.3), and reads as a JP2 file
+    /// does.
+    #[test]
+    fn a_jph_file_is_read_by_its_brand() {
+        let px = samples(3);
+        let cs = lossless_ht(&px, 8, 3);
+        let header = header_box(&[ihdr(3), boxed(b"colr", &SRGB)]);
+        for (ftyp, jph) in [
+            (&b"jph \0\0\0\0jph "[..], true),
+            (b"abcd\0\0\0\0wxyzjph ", true),
+            (b"jph \0\0\0\0jp2 ", true),
+            (b"jp2 \0\0\0\0jp2 ", false),
+        ] {
+            let f = file_of(&[boxed(b"ftyp", ftyp), header.clone(), boxed(b"jp2c", &cs)]);
+            let h = strict(&f).jp2_header().cloned().unwrap();
+            assert_eq!((h.jph, &*h.colour), (jph, &[Colour::SRGB][..]), "{ftyp:?}");
+            assert_eq!(pixels(&f, crate::PixelFormat::Rgb8), px, "{ftyp:?}");
+        }
+    }
+
+    /// A JPH file's colour specification may give any ICC profile (method
+    /// 3) or H.273's code points (method 5), and it need give none where
+    /// its image header says the colour space is unknown (T.814 D.2,
+    /// D.4). In a JP2 file those methods are ignored, and the box is
+    /// missed.
+    #[test]
+    fn a_jph_files_colour_methods_are_read() {
+        let cs = lossless_ht(&samples(3), 8, 3);
+        let file = |brand: &[u8; 4], boxes: &[Vec<u8>]| {
+            let ftyp = [&brand[..], &[0; 4], brand].concat();
+            file_of(&[
+                boxed(b"ftyp", &ftyp),
+                header_box(boxes),
+                boxed(b"jp2c", &cs),
+            ])
+        };
+        let colours = |f: &[u8]| {
+            let (_, h, _) = read(f, &mut lenient()).unwrap();
+            h.colour
+        };
+        // BT.709's primaries, sRGB's transfer, no matrix, full range.
+        let srgb = boxed(b"colr", &[5, 0, 0, 0, 1, 0, 13, 0, 0, 0x80]);
+        let parameterised = Colour::Parameterised {
+            primaries: 1,
+            transfer: 13,
+            matrix: 0,
+            full_range: true,
+        };
+        let f = file(b"jph ", &[ihdr(3), srgb.clone()]);
+        assert_eq!(colours(&f), std::slice::from_ref(&parameterised));
+        let header = strict(&f).jp2_header().cloned();
+        assert_eq!(
+            crate::colour::Conversion::of(header.as_ref()).unwrap(),
+            crate::colour::Conversion::Srgb(3)
+        );
+        let profile = boxed(b"colr", &[3, 0, 0, 9, 8, 7]);
+        let f = file(b"jph ", &[ihdr(3), profile.clone()]);
+        assert_eq!(colours(&f), [Colour::Icc(vec![9, 8, 7])]);
+        // A box cut short of its code points is damage.
+        let short = boxed(b"colr", &[5, 0, 0, 0, 1, 0, 13]);
+        assert!(matches!(
+            read(&file(b"jph ", &[ihdr(3), short]), &mut lenient()),
+            Err(Error::Invalid { .. })
+        ));
+        // A JP2 reader knows neither method.
+        for b in [srgb, profile] {
+            assert_eq!(colours(&file(b"jp2 ", &[ihdr(3), b])), []);
+        }
+
+        // UnkC, the image header's second-last byte.
+        let mut unknown = ihdr(3);
+        let at = unknown.len() - 2;
+        unknown[at] = 1;
+        let missing = Warning::MissingBox { kind: COLR };
+        for (brand, boxes, warned) in [
+            (b"jph ", &[unknown.clone()], false),
+            (b"jph ", &[ihdr(3)], true),
+            (b"jp2 ", &[unknown], true),
+        ] {
+            let mut w = lenient();
+            read(&file(brand, boxes), &mut w).unwrap();
+            let expected: &[Warning] = if warned {
+                std::slice::from_ref(&missing)
+            } else {
+                &[]
+            };
+            assert_eq!(w.into_vec(), expected, "{brand:?}");
+        }
+    }
+
+    /// A JPH file's channels may share a colour, and name colours of the
+    /// application's own, but only one is an opacity channel, of the
+    /// whole image (T.814 D.6).
+    #[test]
+    fn a_jph_files_channels_may_share_a_colour() {
+        let def = |channel, kind, association| ChannelDefinition {
+            channel,
+            kind,
+            association,
+        };
+        let colour = ChannelDefinition::COLOUR;
+        let bayer = [
+            def(0, colour, 1),
+            def(1, colour, 2),
+            def(2, colour, 2),
+            def(3, colour, 3),
+        ];
+        assert!(channels_allowed(&bayer, 4, 3, true));
+        assert!(!channels_allowed(&bayer, 4, 3, false));
+        let own = ChannelDefinition::APPLICATION;
+        let opacity = ChannelDefinition::OPACITY;
+        let mut named = vec![def(0, own, 700), def(1, own, 700), def(2, opacity, 0)];
+        assert!(channels_allowed(&named, 3, 0, true));
+        // A second opacity channel, or one of a single colour.
+        named[1] = def(1, ChannelDefinition::PREMULTIPLIED_OPACITY, 0);
+        assert!(!channels_allowed(&named, 3, 0, true));
+        named[1] = def(1, own, 700);
+        named[2] = def(2, opacity, 1);
+        assert!(!channels_allowed(&named, 3, 0, true));
+    }
+
+    /// An HTJ2K codestream is written into a JPH file, whose brand and
+    /// compatibility list name JPH alone (T.814 D.3), and a parameterised
+    /// colour specification is written as method 5.
+    #[test]
+    fn an_htj2k_codestream_is_written_as_a_jph_file() {
+        let px = samples(3);
+        let image = crate::ImageRef::new(&px, 8, 8, 24, 3);
+        let colour = Colour::Parameterised {
+            primaries: 1,
+            transfer: 13,
+            matrix: 0,
+            full_range: true,
+        };
+        let params = |style, colour: &Colour| {
+            crate::EncodeParams::builder()
+                .reversible(true)
+                .block_style(style)
+                .jp2(crate::Jp2::new().colour(colour.clone()))
+                .build()
+                .unwrap()
+        };
+        // A JP2 file holds no parameterised colour specification.
+        let refused = crate::Encoder::new(params(crate::BlockStyle::NONE, &colour)).encode(&image);
+        assert!(matches!(refused, Err(Error::InvalidParameter(_))));
+        for (style, brand, colour) in [
+            (crate::BlockStyle::HT, b"jph ", colour),
+            (crate::BlockStyle::NONE, b"jp2 ", Colour::SRGB),
+        ] {
+            let f = crate::Encoder::new(params(style, &colour))
+                .encode(&image)
+                .unwrap();
+            let ftyp = [&brand[..], &[0; 4], brand].concat();
+            assert_eq!(f[SIGNATURE.len()..][..20], boxed(b"ftyp", &ftyp));
+            let cs = crate::Codestream::parse(&f, Mode::Lenient).unwrap();
+            let h = cs.jp2_header().unwrap();
+            let jph = style == crate::BlockStyle::HT;
+            assert_eq!(h.jph, jph);
+            assert_eq!(h.colour, [colour]);
+            let req = crate::DecodeRequest::new().format(crate::PixelFormat::Rgb8);
+            let img = crate::Decoder::new().decode(&cs, &f, &req).unwrap();
+            assert_eq!(img.as_u8().unwrap(), px);
+        }
     }
 }

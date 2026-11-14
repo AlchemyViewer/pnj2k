@@ -339,12 +339,15 @@ fn codestream_range(data: &[u8]) -> Option<Range<usize>> {
 pub(crate) fn marker_name(code: u16) -> String {
     let name = match code {
         0xFF4F => "SOC",
+        0xFF50 => "CAP",
         0xFF51 => "SIZ",
         0xFF52 => "COD",
         0xFF53 => "COC",
         0xFF55 => "TLM",
+        0xFF56 => "PRF",
         0xFF57 => "PLM",
         0xFF58 => "PLT",
+        0xFF59 => "CPF",
         0xFF5C => "QCD",
         0xFF5D => "QCC",
         0xFF5E => "RGN",

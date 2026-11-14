@@ -211,13 +211,24 @@ impl Conversion {
             return Ok(Self::Unspecified);
         };
         match colour {
-            Colour::Enumerated(16) => Ok(Self::Srgb(3)),
+            // sRGB by name, or by its code points: BT.709's primaries,
+            // sRGB's transfer and no matrix, over the samples' whole range.
+            Colour::Enumerated(16)
+            | Colour::Parameterised {
+                primaries: 1,
+                transfer: 13,
+                matrix: 0,
+                full_range: true,
+            } => Ok(Self::Srgb(3)),
             Colour::Enumerated(17) => Ok(Self::Srgb(1)),
             Colour::Enumerated(18) => Ok(Self::Sycc),
             Colour::Enumerated(_) => Err(Error::Unsupported(
                 "enumerated colour spaces other than sRGB, greyscale and sYCC (T.800 Table I.10)",
             )),
             Colour::Icc(bytes) => icc::parse(bytes).map(|p| Self::Icc(Box::new(p))),
+            Colour::Parameterised { .. } => Err(Error::Unsupported(
+                "parameterised colour spaces other than sRGB (T.814 D.4.3)",
+            )),
         }
     }
 

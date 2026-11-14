@@ -207,7 +207,11 @@ fn text(path: &Path, f: &Facts) -> String {
         "container",
         format_args!(
             "{}, {} bytes, parsed in {} mode",
-            if i.jp2 { "JP2" } else { "raw codestream" },
+            match &f.jp2 {
+                Some(h) if h.jph => "JPH",
+                Some(_) => "JP2",
+                None => "raw codestream",
+            },
             f.bytes,
             if f.mode == Mode::Strict {
                 "strict"
@@ -429,6 +433,16 @@ fn text_jp2(o: &mut String, h: &Jp2Header) {
                 None => format!("enumerated {space}"),
             },
             Colour::Icc(profile) => format!("ICC profile, {} bytes", profile.len()),
+            Colour::Parameterised {
+                primaries,
+                transfer,
+                matrix,
+                full_range,
+            } => format!(
+                "parameterised: primaries {primaries}, transfer {transfer}, matrix {matrix}, {} \
+                 range",
+                if *full_range { "full" } else { "narrow" }
+            ),
             _ => "unknown".to_owned(),
         };
         let ignored = if i > 0 { ", ignored" } else { "" };
@@ -589,7 +603,15 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
         .collect();
     Value::Object(vec![
         file,
-        ("container", if i.jp2 { "jp2" } else { "codestream" }.into()),
+        (
+            "container",
+            match &f.jp2 {
+                Some(h) if h.jph => "jph",
+                Some(_) => "jp2",
+                None => "codestream",
+            }
+            .into(),
+        ),
         ("bytes", f.bytes.into()),
         (
             "mode",
@@ -664,6 +686,18 @@ fn json_jp2(h: &Jp2Header) -> Value {
             Colour::Icc(profile) => Value::Object(vec![
                 ("kind", "icc".into()),
                 ("length", profile.len().into()),
+            ]),
+            Colour::Parameterised {
+                primaries,
+                transfer,
+                matrix,
+                full_range,
+            } => Value::Object(vec![
+                ("kind", "parameterised".into()),
+                ("primaries", u32::from(*primaries).into()),
+                ("transfer", u32::from(*transfer).into()),
+                ("matrix", u32::from(*matrix).into()),
+                ("full_range", (*full_range).into()),
             ]),
             _ => Value::Object(vec![("kind", "unknown".into())]),
         })

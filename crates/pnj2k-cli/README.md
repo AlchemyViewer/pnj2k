@@ -214,7 +214,8 @@ How it is coded:
 - `--mct on|off` turns the colour transform on or off.
 - `--blocks WxH` sets the code-block size, powers of two from 4 to 1024 and
   at most 4096 samples; `--block-style` takes `bypass`, `reset`, `termall`,
-  `vcausal`, `pterm` and `segmark`, comma-separated.
+  `vcausal`, `pterm` and `segmark`, comma-separated, or `ht` for HTJ2K's
+  block coder, alone or with `vcausal`, in one quality layer.
 - `--precincts WxH[,WxH...]` sets power-of-two precinct sizes. List them
   from highest resolution to lowest. If fewer sizes than resolutions are
   given, the first size repeats for the remaining higher resolutions.
@@ -265,8 +266,11 @@ maximum is past it are coded at as many bits as the maximum takes, scaled
 so that the maximum stays white: a maximum of 4095 or 65535 leaves them
 as they are, and one of 1000 scales them to 1023. A PAM file may have 1 to 16 channels. With `--component` it reads
 PGX files, one component each, of 1 to 32 bits, signed or not. `encode`
-writes codestreams and JP2 files, and refuses an output named `.jpx`,
-`.jpf` or `.jph`.
+writes codestreams and JP2 files, and refuses an output named `.jpx` or
+`.jpf`. An output named `.jhc`, an HTJ2K codestream, or `.jph`, a JPH
+file, is coded with HT code-blocks, as `--block-style ht` codes any; HT
+code-blocks under a JP2 header make a JPH file, and an output named `.jp2`
+does not take them.
 
 ## Exit codes
 

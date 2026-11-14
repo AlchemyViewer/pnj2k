@@ -33,7 +33,8 @@ pub(crate) struct EncodeArgs {
     #[arg(long, value_name = "FILE", conflicts_with = "input")]
     component: Vec<PathBuf>,
     /// The file to write: a codestream (.j2c, .j2k) or, where it ends in
-    /// .jp2, a JP2 file.
+    /// .jp2, a JP2 file. An HTJ2K codestream (.jhc) or JPH file (.jph) is
+    /// coded with HT code-blocks.
     #[arg(short, long, value_name = "OUTPUT")]
     output: PathBuf,
     /// Start from Second Life's upload profile rather than Part 1's
@@ -107,7 +108,8 @@ pub(crate) struct EncodeArgs {
     #[arg(long, value_name = "WxH", value_parser = parse_blocks)]
     blocks: Option<(u32, u32)>,
     /// Code-block style flags, comma-separated: bypass, reset, termall,
-    /// vcausal, pterm, segmark.
+    /// vcausal, pterm, segmark, ht (HTJ2K's block coder, with vcausal or
+    /// alone, in one quality layer).
     #[arg(long, value_name = "FLAGS", value_parser = parse_block_style)]
     block_style: Option<BlockStyle>,
     /// Precinct sizes, powers of two, from the highest resolution down,
@@ -169,7 +171,8 @@ pub(crate) struct EncodeArgs {
     /// X,Y[;X,Y...], one pair a component.
     #[arg(long, value_name = "OFFSETS", value_parser = parse_crg)]
     crg: Option<List<(u16, u16)>>,
-    /// Write a JP2 file, whatever the output's extension.
+    /// Write a JP2 file, whatever the output's extension: a JPH file
+    /// where the code-blocks are HT ones.
     #[arg(long)]
     jp2: bool,
     /// The JP2 file's colour space: srgb, grey or sycc. By default sRGB
@@ -351,11 +354,12 @@ fn parse_block_style(s: &str) -> Result<BlockStyle, String> {
             "reset" => BlockStyle::RESET,
             "termall" => BlockStyle::TERMINATE_ALL,
             "vcausal" => BlockStyle::VERTICALLY_CAUSAL,
+            "ht" => BlockStyle::HT,
             "pterm" => BlockStyle::PREDICTABLE,
             "segmark" => BlockStyle::SEGMENTATION,
             _ => {
                 return Err(format!(
-                    "{flag:?} is not bypass, reset, termall, vcausal, pterm or segmark"
+                    "{flag:?} is not bypass, reset, termall, vcausal, pterm, segmark or ht"
                 ));
             }
         };
@@ -487,21 +491,46 @@ fn parse_crg(s: &str) -> Result<List<(u16, u16)>, String> {
         .map(List)
 }
 
-/// Whether the output is a JP2 file, by the flag or its extension; fails
-/// for the extensions of files pnj2k does not write.
-fn writes_jp2(args: &EncodeArgs) -> Result<bool, Failure> {
-    let ext = args
-        .output
+/// The output's extension, in lower case.
+fn extension(args: &EncodeArgs) -> Option<String> {
+    args.output
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    if matches!(ext.as_deref(), Some("jpx" | "jpf" | "jph")) {
+        .map(str::to_ascii_lowercase)
+}
+
+/// Whether the output is a JP2 or JPH file, by the flag or its extension;
+/// fails for the extensions of files pnj2k does not write.
+fn writes_jp2(args: &EncodeArgs) -> Result<bool, Failure> {
+    let ext = extension(args);
+    if matches!(ext.as_deref(), Some("jpx" | "jpf")) {
         return Err(Failure::usage(format!(
-            "{}: pnj2k writes codestreams and JP2 files; use .j2c, .j2k or .jp2",
+            "{}: pnj2k writes codestreams, JP2 files and JPH files; use .j2c, .j2k, .jhc, .jp2 \
+             or .jph",
             args.output.display()
         )));
     }
-    Ok(args.jp2 || ext.as_deref() == Some("jp2"))
+    Ok(args.jp2 || matches!(ext.as_deref(), Some("jp2" | "jph")))
+}
+
+/// The code-block style: the flags given, with HT code-blocks where the
+/// output's extension is an HTJ2K codestream's or a JPH file's (T.814
+/// Annex E). Fails where the extension and the flags disagree.
+fn block_style(args: &EncodeArgs) -> Result<Option<BlockStyle>, Failure> {
+    let ext = extension(args);
+    let ht = args.block_style.map(|s| s.contains(BlockStyle::HT));
+    match (ext.as_deref(), ht) {
+        (Some("jhc" | "jph"), Some(false)) => Err(Failure::usage(format!(
+            "{}: an HTJ2K codestream or JPH file holds HT code-blocks; add ht to --block-style",
+            args.output.display()
+        ))),
+        (Some("jhc" | "jph"), None) => Ok(Some(BlockStyle::HT)),
+        (Some("jp2"), Some(true)) => Err(Failure::usage(format!(
+            "{}: HT code-blocks make a JPH file; name it .jph",
+            args.output.display()
+        ))),
+        _ => Ok(args.block_style),
+    }
 }
 
 /// The encode's parameters: Part 1's defaults or Second Life's upload
@@ -561,7 +590,7 @@ fn params(args: &EncodeArgs, path: &Path, area: u64, jp2: bool) -> Result<Encode
     if let Some((w, h)) = args.blocks {
         p = p.code_blocks(w, h);
     }
-    if let Some(style) = args.block_style {
+    if let Some(style) = block_style(args)? {
         p = p.block_style(style);
     }
     if let Some(List(precincts)) = &args.precincts {
@@ -817,10 +846,10 @@ fn summary(args: &EncodeArgs, bytes: &[u8]) -> Result<String, Failure> {
         "wrote {}: {} bytes, {}{}x{}, {} components, {} wavelet{}\n",
         args.output.display(),
         bytes.len(),
-        if cs.jp2_header().is_some() {
-            "JP2, "
-        } else {
-            ""
+        match cs.jp2_header() {
+            Some(h) if h.jph => "JPH, ",
+            Some(_) => "JP2, ",
+            None => "",
         },
         info.width,
         info.height,

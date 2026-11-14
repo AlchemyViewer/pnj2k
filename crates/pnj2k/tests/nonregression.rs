@@ -99,14 +99,10 @@ fn peak<R>(f: impl FnOnce() -> R) -> (R, u64) {
 const EXPECTED: &[(&str, &str, &[&str])] = &[
     (
         "unsupported",
-        "Part 2 or Part 15: other wavelet kernels, coding style options and \
-         component transforms, HTJ2K code-blocks, a JPH file",
+        "Part 2: other wavelet kernels, coding style options and component \
+         transforms",
         &[
             "edf_c2_20.jp2",
-            "htj2k/Bretagne1_ht.j2k",
-            "htj2k/Bretagne1_ht_lossy.j2k",
-            "htj2k/byte.jph",
-            "htj2k/byte_causal.jhc",
             "issue400.jp2",
             "issue495.jp2",
             "issue775.j2k",

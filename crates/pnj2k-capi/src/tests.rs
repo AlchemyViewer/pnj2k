@@ -3017,8 +3017,11 @@ fn codestream_and_jp2_params_out_of_range_are_refused() {
     c.levels = 300;
     refused(&c, "levels");
     c.fields = PNJ2K_CS_BLOCK_STYLE;
-    c.block_style = 0x40;
+    c.block_style = 0x80;
     refused(&c, "block_style");
+    // HT code-blocks take no flag of Part 1's coder, and one layer.
+    c.block_style = PNJ2K_BLOCK_HT | PNJ2K_BLOCK_BYPASS;
+    refused(&c, "HT code-blocks");
     c.fields = PNJ2K_CS_MARKERS;
     c.markers = 0x80;
     refused(&c, "markers");

@@ -340,6 +340,16 @@ In lenient mode:
   (`Warning::TooManyPasses`). A wrong segmentation symbol ends the
   code-block's decoding at that bit-plane
   (`Warning::BadSegmentationSymbol`).
+- **HT code-blocks.** An HT code-block's data that is not as T.814 clause
+  7 has it leaves the code-block's coefficients all zero
+  (`Warning::BadHtCodeBlock`): a cleanup segment too short or too long,
+  or whose last two bytes give an impossible length for its MEL and VLC
+  byte-streams; a bit-stream that runs out; a magnitude wider than the
+  code-block's bit-planes; or first bytes in passes that do not end with
+  a cleanup pass. T.814 gives such data no meaning, and what part of it
+  decoded is not kept. HT code-blocks that neither Rsiz's bit 14 nor a
+  CAP marker segment declares (T.814 A.2, A.3) are decoded all the same
+  (`Warning::HtNotDeclared`).
 - **Colour transforms.** Where the three components a colour transform
   joins differ in their samples, in number or in place on the reference
   grid, or in wavelet, or the image has fewer than three, the transform is
@@ -393,12 +403,14 @@ In lenient mode:
   changes nothing decoded and is skipped as an unknown marker; a SIZ whose
   Rsiz sets bit 15 with any of the capability bits 0 to 11; Part 2 values
   in Part 1's own segments (wavelet kernels, array-based component
-  transforms, quantisation and region-of-interest styles); HTJ2K (Part 15)
-  code-blocks (`Error::Unsupported`, naming what the data needs).
+  transforms, quantisation and region-of-interest styles); a
+  tile-component of both HT code-blocks and Part 1's (Part 15's code-block
+  style bit 7); a CAP marker segment that flags a part other than Part 15
+  (`Error::Unsupported`, naming what the data needs).
 - **Other file formats.** A JP2 file's file type box must name JP2 as its
-  brand or in its compatibility list (I.5.2). Motion JPEG 2000 files, JPX
-  files that are not JP2 compatible and other formats are
-  `Error::Unsupported`. The first file type box is checked wherever it
+  brand or in its compatibility list (I.5.2), or JPH, which makes it a JPH
+  file (T.814 D.3). Motion JPEG 2000 files, JPX files that are not JP2
+  compatible and other formats are `Error::Unsupported`. The first file type box is checked wherever it
   lies; a file with none is read as JP2 (below).
 - **Broken JP2 boxes.** A box inside a whole header box that does not fit,
   or a whole file with no codestream box, is `Error::Invalid`. So is a

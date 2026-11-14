@@ -926,6 +926,13 @@ pub const PNJ2K_BLOCK_PREDICTABLE: u32 = 0x10;
 /// `pnj2k_codestream_params.block_style`: a segmentation symbol after
 /// each cleanup pass.
 pub const PNJ2K_BLOCK_SEGMENTATION: u32 = 0x20;
+/// `pnj2k_codestream_params.block_style`: HT code-blocks, the block coder
+/// of High-Throughput JPEG 2000 (ITU-T T.814) in place of Part 1's.
+///
+/// The codestream is then an HTJ2K one, and a JP2 header around it makes
+/// a JPH file. It takes one quality layer, and of the other flags only
+/// `PNJ2K_BLOCK_VERTICALLY_CAUSAL`.
+pub const PNJ2K_BLOCK_HT: u32 = 0x40;
 
 /// `pnj2k_codestream_params.markers`: a start of packet marker segment
 /// before each packet.

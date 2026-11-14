@@ -8,6 +8,12 @@
 //! at full resolution, or nearly; class 0 (Tables C.1 and C.4) compares
 //! component 0 at reduced resolution, converted as its Annex B.2.3 has a
 //! decoder's output converted.
+//!
+//! The HTJ2K codestreams T.803 derives from them (its BSETs, C.2.1.1 and
+//! C.2.2.1) are held to the same references and limits, each with what
+//! Tables C.1bis and C.4bis add for the passes its transcoding dropped.
+//! They are the JPEG committee's, at <https://gitlab.com/wg1/htj2k-codestreams>;
+//! `PNJ2K_HTJ2K_CONFORMANCE` names a clone of it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -320,6 +326,7 @@ fn data_dir() -> PathBuf {
 struct Pgx {
     width: u32,
     height: u32,
+    depth: u32,
     samples: Vec<i64>,
 }
 
@@ -394,6 +401,7 @@ fn read_pgx(path: &Path) -> Pgx {
     Pgx {
         width,
         height,
+        depth,
         samples,
     }
 }
@@ -620,6 +628,280 @@ fn class_0_references_match_in_strict_mode() {
 /// discard and for several component ranges and formats: where a decode
 /// gives pixels, `decoded_shape` gives their format and size, and where
 /// `decoded_shape` refuses the request, so does the decode.
+/// An HTJ2K test codestream of T.803's BSETs: the Part 1 stream it was
+/// transcoded from, the MAGB value its name ends in, the depth Table
+/// C.1bis or C.4bis gives its errors at, and the peak and mean squared
+/// error the table allows each component beyond the Part 1 stream's own;
+/// none for a component it does not list.
+struct HtCase {
+    base: &'static str,
+    magb: u8,
+    depth: u32,
+    extra: &'static [(i64, f64)],
+}
+
+const HT_CASES: [HtCase; 37] = [
+    ht("p0_01", 11, 8, &[]),
+    ht("p0_02", 11, 8, &[(1, 0.001)]),
+    ht("p0_02", 12, 8, &[]),
+    ht("p0_03", 11, 4, &[(17, 0.15)]),
+    ht("p0_03", 14, 4, &[]),
+    ht("p0_04", 11, 8, &[(2, 0.1), (2, 0.1), (2, 0.1)]),
+    ht("p0_04", 12, 8, &[]),
+    ht(
+        "p0_05",
+        11,
+        8,
+        &[(0, 0.0), (1, 0.001), (1, 0.001), (2, 0.001)],
+    ),
+    ht("p0_05", 12, 8, &[]),
+    ht(
+        "p0_06",
+        11,
+        12,
+        &[(2500, 75000.0), (0, 0.0), (0, 0.0), (200, 2000.0)],
+    ),
+    ht("p0_06", 15, 12, &[(0, 0.0), (0, 0.0), (0, 0.0), (12, 10.0)]),
+    ht("p0_06", 18, 12, &[]),
+    ht("p0_07", 11, 12, &[(40, 25.0), (40, 25.0), (50, 25.0)]),
+    ht("p0_07", 15, 12, &[(2, 0.075), (2, 0.05), (2, 0.075)]),
+    ht("p0_07", 16, 12, &[]),
+    ht("p0_08", 11, 12, &[(40, 45.0), (40, 30.0), (40, 45.0)]),
+    ht("p0_08", 15, 12, &[(0, 0.0), (1, 0.001), (0, 0.0)]),
+    ht("p0_08", 16, 12, &[]),
+    ht("p0_09", 11, 8, &[]),
+    ht("p0_10", 11, 8, &[]),
+    ht("p0_11", 10, 8, &[]),
+    ht("p0_12", 11, 8, &[]),
+    ht("p0_13", 11, 8, &[]),
+    ht("p0_14", 11, 8, &[]),
+    ht("p0_15", 11, 4, &[(17, 0.15)]),
+    ht("p0_15", 14, 4, &[]),
+    ht("p0_16", 11, 8, &[]),
+    ht("p1_01", 11, 8, &[(1, 0.001)]),
+    ht("p1_01", 12, 8, &[]),
+    ht("p1_02", 11, 8, &[(2, 0.1), (2, 0.1), (2, 0.1)]),
+    ht("p1_02", 12, 8, &[]),
+    ht(
+        "p1_03",
+        11,
+        8,
+        &[(0, 0.0), (1, 0.03), (2, 0.05), (2, 0.001)],
+    ),
+    ht("p1_03", 12, 8, &[]),
+    ht("p1_04", 9, 8, &[]),
+    ht("p1_05", 11, 8, &[]),
+    ht("p1_06", 11, 8, &[]),
+    ht("p1_07", 11, 8, &[]),
+];
+
+const fn ht(base: &'static str, magb: u8, depth: u32, extra: &'static [(i64, f64)]) -> HtCase {
+    HtCase {
+        base,
+        magb,
+        depth,
+        extra,
+    }
+}
+
+/// The BSETs' codestreams of both HT and Part 1 code-blocks in one
+/// tile-component (derived sets DS0-HM and DS1-HM), which pnj2k refuses.
+const HM_STREAMS: [&str; 3] = [
+    "htj2k_bsets_profile0/p0_06_bset/ds0_hm_06_b11.j2k",
+    "htj2k_bsets_profile0/p0_06_bset/ds0_hm_06_b18.j2k",
+    "htj2k_bsets_profile0/p0_15_bset/ds0_hm_15_b8.j2k",
+];
+
+fn htj2k_dir() -> PathBuf {
+    std::env::var_os("PNJ2K_HTJ2K_CONFORMANCE")
+        .map(PathBuf::from)
+        .expect(
+            "set PNJ2K_HTJ2K_CONFORMANCE to a clone of https://gitlab.com/wg1/htj2k-codestreams",
+        )
+}
+
+impl HtCase {
+    /// The profile whose streams the case's was transcoded from: 0 or 1.
+    fn profile(&self) -> &'static str {
+        &self.base[1..2]
+    }
+
+    fn name(&self) -> String {
+        let (profile, number) = (self.profile(), &self.base[3..]);
+        format!("ds{profile}_ht_{number}_b{}", self.magb)
+    }
+
+    fn read(&self) -> Vec<u8> {
+        let path = htj2k_dir()
+            .join(format!("htj2k_bsets_profile{}", self.profile()))
+            .join(format!("{}_bset", self.base))
+            .join(format!("{}.j2k", self.name()));
+        fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// Component `c`'s limits: `limit`, a Part 1 limit on errors against a
+    /// reference of `depth` bits, with what the case's table adds, its
+    /// peak error scaled by two to the difference in depth and rounded up
+    /// and its mean squared error by four to it (the NOTEs of Tables
+    /// C.1bis and C.4bis).
+    fn limit(&self, c: usize, limit: (i64, f64), depth: u32) -> (i64, f64) {
+        let (peak, mse) = self.extra.get(c).copied().unwrap_or((0, 0.0));
+        let scale = 2f64.powi(depth as i32 - self.depth as i32);
+        (
+            limit.0 + (peak as f64 * scale).ceil() as i64,
+            limit.1 + mse * scale * scale,
+        )
+    }
+}
+
+/// Every HT test codestream at class 1h: each component the Part 1 stream
+/// it derives from is compared in, against that stream's reference.
+fn run_ht(mode: Mode) -> Vec<String> {
+    let dir = htj2k_dir();
+    let mut failures = Vec::new();
+    let mut decoder = Decoder::new();
+    for ht in &HT_CASES {
+        let case = CASES
+            .iter()
+            .find(|c| c.name == ht.base)
+            .expect("a Part 1 case");
+        let name = ht.name();
+        let data = ht.read();
+        let planes = Codestream::parse(&data, mode).and_then(|cs| {
+            let req = DecodeRequest::new()
+                .fixed_point(false)
+                .reduce(case.reduce)
+                .components(0..case.limits.len() as u16);
+            decoder.decode_planes(&cs, &data, &req)
+        });
+        let planes = match planes {
+            Ok(p) => p,
+            Err(e) => {
+                failures.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        for (c, &limit) in case.limits.iter().enumerate() {
+            let reference = read_pgx(
+                &dir.join(format!("reference_class1_profile{}", ht.profile()))
+                    .join(format!("c1{}-{c}.pgx", ht.base)),
+            );
+            let (peak_limit, mse_limit) = ht.limit(c, limit, reference.depth);
+            match compare(&planes.planes()[c], &reference) {
+                Ok((peak, mse)) if peak <= peak_limit && mse <= mse_limit => {}
+                Ok((peak, mse)) => failures.push(format!(
+                    "{name} component {c}: peak {peak} (limit {peak_limit}), MSE {mse:.4} (limit {mse_limit})"
+                )),
+                Err(e) => failures.push(format!("{name} component {c}: {e}")),
+            }
+        }
+    }
+    failures
+}
+
+/// The HT test codestreams at class 0h: component 0 at the reductions the
+/// Part 1 stream each derives from is compared at.
+///
+/// A decoder is tested on the stream of each BSET with the largest MAGB
+/// within what it takes (T.803 B.2), and pnj2k's 62 bit-planes take
+/// every one, so these are the last of each BSET. A stream of a smaller
+/// MAGB has dropped passes, and its table's allowance for them is the
+/// error over the whole image: `ds0_ht_03_b11` and `ds0_ht_15_b11` drop
+/// theirs from a region of interest that the class 0 reference is cropped
+/// to, where the same error is four times the mean. [`run_ht`] holds
+/// every stream to its allowance over whole components.
+fn run_ht_class_0(mode: Mode) -> Vec<String> {
+    let dir = htj2k_dir();
+    let mut failures = Vec::new();
+    let mut decoder = Decoder::new();
+    for ht in &HT_CASES {
+        if HT_CASES
+            .iter()
+            .any(|other| other.base == ht.base && other.magb > ht.magb)
+        {
+            continue;
+        }
+        let data = ht.read();
+        for case in CLASS_0_CASES.iter().filter(|c| c.name == ht.base) {
+            let name = format!("{} against {}", ht.name(), case.reference);
+            let component = Codestream::parse(&data, mode)
+                .and_then(|cs| class_0_component(&mut decoder, &cs, &data, case.reduce));
+            let (width, height, samples) = match component {
+                Ok(c) => c,
+                Err(e) => {
+                    failures.push(format!("{name}: {e}"));
+                    continue;
+                }
+            };
+            let reference = read_pgx(
+                &dir.join(format!("reference_class0_profile{}", ht.profile()))
+                    .join(format!("{}.pgx", case.reference)),
+            );
+            let (peak_limit, mse_limit) = ht.limit(0, case.limit, reference.depth);
+            match compare_cropped(width, height, &samples, &reference) {
+                Ok((peak, mse)) if peak <= peak_limit && mse <= mse_limit => {}
+                Ok((peak, mse)) => failures.push(format!(
+                    "{name}: peak {peak} (limit {peak_limit}), MSE {mse:.4} (limit {mse_limit})"
+                )),
+                Err(e) => failures.push(format!("{name}: {e}")),
+            }
+        }
+    }
+    failures
+}
+
+#[test]
+#[ignore = "needs the HTJ2K conformance data: set PNJ2K_HTJ2K_CONFORMANCE"]
+fn htj2k_streams_decode_within_t803_limits() {
+    for mode in [Mode::Lenient, Mode::Strict] {
+        let failures = run_ht(mode);
+        assert!(failures.is_empty(), "{mode:?}:\n{}", failures.join("\n"));
+    }
+}
+
+#[test]
+#[ignore = "needs the HTJ2K conformance data: set PNJ2K_HTJ2K_CONFORMANCE"]
+fn htj2k_class_0_references_match_at_reduced_resolution() {
+    for mode in [Mode::Lenient, Mode::Strict] {
+        let failures = run_ht_class_0(mode);
+        assert!(failures.is_empty(), "{mode:?}:\n{}", failures.join("\n"));
+    }
+}
+
+/// The BSETs hold no stream but those of [`HT_CASES`] and [`HM_STREAMS`],
+/// and a stream that mixes code-blocks of both kinds in a tile-component
+/// is refused for what it needs.
+#[test]
+#[ignore = "needs the HTJ2K conformance data: set PNJ2K_HTJ2K_CONFORMANCE"]
+fn htj2k_streams_of_mixed_code_blocks_are_refused() {
+    let dir = htj2k_dir();
+    let mut found = 0;
+    for profile in ["0", "1"] {
+        let sets = dir.join(format!("htj2k_bsets_profile{profile}"));
+        for set in fs::read_dir(&sets).unwrap_or_else(|e| panic!("{}: {e}", sets.display())) {
+            let set = set.unwrap().path();
+            if !set.is_dir() {
+                continue;
+            }
+            for file in fs::read_dir(&set).unwrap() {
+                let name = file.unwrap().file_name();
+                found += usize::from(name.to_string_lossy().ends_with(".j2k"));
+            }
+        }
+    }
+    assert_eq!(found, HT_CASES.len() + HM_STREAMS.len());
+    for stream in HM_STREAMS {
+        let data = fs::read(dir.join(stream)).unwrap();
+        assert!(
+            matches!(
+                Codestream::parse(&data, Mode::Lenient),
+                Err(pnj2k::Error::Unsupported(_))
+            ),
+            "{stream}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
 fn decoded_shape_is_the_shape_decodes_give() {

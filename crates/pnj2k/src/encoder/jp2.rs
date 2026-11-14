@@ -3,8 +3,8 @@
 //! header is described in the decoder's own types, so a written file's
 //! header reads back as the one asked for.
 
-use crate::codestream::Siz;
 use crate::codestream::jp2::SIGNATURE;
+use crate::codestream::{RSIZ_HT, Siz};
 use crate::colour::Conversion;
 use crate::{ChannelDefinition, Colour, ComponentMapping, Error, Jp2Header, Palette, Resolution};
 
@@ -126,12 +126,22 @@ impl Jp2 {
     pub(crate) fn boxes(&self, siz: &Siz, dropped: bool) -> Result<Vec<u8>, Error> {
         let h = self.header(siz, dropped)?;
         let mut out = SIGNATURE.to_vec();
+        // An HTJ2K codestream makes the file a JPH file (T.814 D.3, D.5).
+        let jph = siz.rsiz & RSIZ_HT != 0;
+        if !jph && matches!(h.colour[0], Colour::Parameterised { .. }) {
+            return Err(Error::InvalidParameter(
+                "a parameterised colour specification in a JP2 file: only a JPH file, of HT \
+                 code-blocks, holds one (T.814 D.4.3)"
+                    .to_owned(),
+            ));
+        }
+        let brand = if jph { b"jph " } else { b"jp2 " };
         write_box(&mut out, b"ftyp", |b| {
-            // The brand, minor version 0, and a compatibility list of JP2
-            // alone (Table I.4).
-            b.extend_from_slice(b"jp2 ");
+            // The brand, minor version 0, and a compatibility list of the
+            // brand alone (Table I.4).
+            b.extend_from_slice(brand);
             b.extend_from_slice(&0u32.to_be_bytes());
-            b.extend_from_slice(b"jp2 ");
+            b.extend_from_slice(brand);
         });
         write_box(&mut out, b"jp2h", |b| {
             write_box(b, b"ihdr", |b| {
@@ -159,6 +169,18 @@ impl Jp2 {
                 Colour::Icc(profile) => {
                     b.extend_from_slice(&[2, 0, 0]);
                     b.extend_from_slice(profile);
+                }
+                Colour::Parameterised {
+                    primaries,
+                    transfer,
+                    matrix,
+                    full_range,
+                } => {
+                    b.extend_from_slice(&[5, 0, 0]);
+                    for v in [primaries, transfer, matrix] {
+                        b.extend_from_slice(&v.to_be_bytes());
+                    }
+                    b.push(u8::from(*full_range) << 7);
                 }
             });
             if let Some(p) = &h.palette {

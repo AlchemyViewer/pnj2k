@@ -97,8 +97,24 @@ The first release.
 - Vector kernels for SSE2 to AVX-512, NEON and WebAssembly simd128 through
   `fearless_simd`, chosen at run time, each giving what its scalar form
   gives bit for bit.
+- HTJ2K (ITU-T T.814 | ISO/IEC 15444-15): codestreams of HT code-blocks,
+  declared by Rsiz and a CAP marker segment, decode, with T.814's
+  significance propagation and magnitude refinement passes, placeholder
+  passes and vertically causal contexts; T.803's HTJ2K test codestreams of
+  sets DS0-HT and DS1-HT decode within its limits. JPH files are read:
+  `Jp2Header::jph`, `Colour::Parameterised`,
+  `ChannelDefinition::APPLICATION`. `Warning::HtNotDeclared` and
+  `Warning::BadHtCodeBlock` report what such data gets wrong.
+  Tile-components that mix HT code-blocks with Part 1's are
+  `Error::Unsupported`.
 
 ### Encoder
+
+- `BlockStyle::HT` codes HT code-blocks, HTJ2K's block coder, in one
+  quality layer: the allocation picks the HT set each code-block is
+  written with, so layer targets hold as for Part 1's coder. The
+  codestream is declared an HTJ2K one, and a JP2 header around it makes a
+  JPH file.
 
 - `Encoder` and `EncodeParams`: an encoder for every parameter Part 1
   lets an encoder choose, from interleaved 8-bit pixels (`ImageRef`,
@@ -192,8 +208,13 @@ The first release.
   library's memory is refused until freed; every stride and size is
   checked; no panic crosses the boundary. `pnj2k_version` gives the
   library's version.
+- `PNJ2K_BLOCK_HT` codes HT code-blocks.
 
 ### Command-line tool
+
+- `pnj2k encode` codes HT code-blocks with `--block-style ht`, or for an
+  output named `.jhc` (an HTJ2K codestream) or `.jph` (a JPH file);
+  `pnj2k info` names a JPH file and the CAP marker segment.
 
 - `pnj2k info`, describing JPEG 2000 files: the container, image,
   components, tiles, coding style, markers, comments, JP2 header (its

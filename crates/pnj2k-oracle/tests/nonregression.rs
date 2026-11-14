@@ -22,15 +22,6 @@ use pnj2k_oracle::openjpeg;
 /// The files on which pnj2k and OpenJPEG 2.5.4 are known to disagree, in
 /// groups: why, and the files.
 const DISAGREE: &[(&str, &[&str])] = &[
-    (
-        "HTJ2K and JPH, which pnj2k refuses and OpenJPEG decodes",
-        &[
-            "htj2k/Bretagne1_ht.j2k",
-            "htj2k/Bretagne1_ht_lossy.j2k",
-            "htj2k/byte.jph",
-            "htj2k/byte_causal.jhc",
-        ],
-    ),
     ("taller than pnj2k's default limits allow", &["broken.jpc"]),
     (
         "fewer quantisation step sizes than subbands, which T.800 A.6.4 does \

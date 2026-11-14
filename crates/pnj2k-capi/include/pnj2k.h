@@ -336,6 +336,16 @@
 #define PNJ2K_BLOCK_SEGMENTATION 32
 
 /**
+ * `pnj2k_codestream_params.block_style`: HT code-blocks, the block coder
+ * of High-Throughput JPEG 2000 (ITU-T T.814) in place of Part 1's.
+ *
+ * The codestream is then an HTJ2K one, and a JP2 header around it makes
+ * a JPH file. It takes one quality layer, and of the other flags only
+ * `PNJ2K_BLOCK_VERTICALLY_CAUSAL`.
+ */
+#define PNJ2K_BLOCK_HT 64
+
+/**
  * `pnj2k_codestream_params.markers`: a start of packet marker segment
  * before each packet.
  */
