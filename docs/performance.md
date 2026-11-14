@@ -464,9 +464,10 @@ discarded they scored higher at every target. One texture reaches a
 
 ## HT code-blocks
 
-HTJ2K's block coder (ITU-T T.814) trades bytes for speed. These figures
-are a first measure, not a tuned one, and they are from before the
-decoder had vector code (`tier1/ht/fast.rs`).
+HTJ2K's block coder (ITU-T T.814) trades bytes for speed. Both of
+pnj2k's HT coders have vector code for code-blocks of up to 64 samples a
+side (`tier1/ht/fast.rs`, `encoder/ht/fast.rs`), which every code-block
+of these figures is.
 
 ### Three textures, coded alone
 
@@ -477,26 +478,34 @@ again as Part 1's code-blocks
 and as HT ones, lossless and in one layer of an eighth of the raw
 image. The command-line tool was timed whole, reading and writing its
 files, the best of five runs of each, unpinned, with other work running.
-Measured at commit de1fc34 on 2026-11-14 with rustc 1.99.1, on the
+Measured at commit 44d9dde on 2026-11-14 with rustc 1.99.1, on the
 machine of the decoding numbers:
 
 | Code-blocks | Encode, MP/s | Decode on one thread, MP/s | Decode on every thread, MP/s | Bytes |
 |---|---|---|---|---|
-| Part 1, lossless | 11.6 | 17.9 | 119 | 11,882,113 |
-| HT, lossless | 21.3 | 32.0 | 129 | 12,841,087 |
-| Part 1, an eighth | 15.8 | 40.3 | 151 | 3,932,137 |
-| HT, an eighth | 11.2 | 41.3 | 135 | 3,932,158 |
+| Part 1, lossless | 11.7 | 18.0 | 126 | 11,882,113 |
+| HT, lossless | 59.8 | 108 | 163 | 12,841,087 |
+| Part 1, an eighth | 16.1 | 41.3 | 158 | 3,932,137 |
+| HT, an eighth | 24.4 | 95.8 | 170 | 3,932,158 |
 
-Lossless, HT coded and decoded 1.8 times Part 1's megapixels per second
-on one thread, in 8% more bytes. At an eighth of the raw image the
-decodes took the same time, where the wavelet and the files are most of
-it, and the HT encode was the slower: an HT set codes its block over
-again, so the encoder codes the sets its estimate puts near the last
-layer's threshold, three or so to a block, each with its two refinement
-passes, where Part 1's coder stops at the pass the layer ends with.
+Lossless, HT coded five times and decoded six times Part 1's megapixels
+per second on one thread, in 8% more bytes. At an eighth of the raw
+image it coded one and a half times as many and decoded 2.3 times as
+many, though an HT set codes its block over again: the encoder codes
+the sets its estimate puts near the last layer's threshold, three or so
+to a block, each with its two refinement passes, where Part 1's coder
+stops at the pass the layer ends with. On every thread the decodes come
+nearer one another, the wavelet and the files being most of the time
+there.
+
+Before the HT coders had vector code, at commit de1fc34, the same
+textures coded at 21.3 and 11.2 megapixels per second as HT code-blocks,
+lossless and at an eighth, and decoded on one thread at 32.0 and 41.3.
 
 The quality at that size, as PSNR over the three channels, in one layer
-and in three of a hundredth, a thirtieth and an eighth of the raw image:
+and in three of a hundredth, a thirtieth and an eighth of the raw image,
+measured at commit de1fc34; the encoder writes the same codestreams
+now:
 
 | Code-blocks | 1/100 | 1/30 | 1/8 |
 |---|---|---|---|
@@ -520,15 +529,18 @@ layer's, and the last 2.4 to 5 dB below.
 `encode_quality --time` over every fifth texture of the sample, as
 [Encoding speed](#encoding-speed) has it, with `+ht` for HT code-blocks:
 the Second Life preset's layers and quality cap, unpinned, with other
-work running, at the same commit and date.
+work running, at commit 44d9dde.
 
 | Encoder | MP/s |
 |---|---|
-| pnj2k, Second Life preset | 20.4 |
-| the same, HT code-blocks | 11.0 |
-| the same, HT code-blocks of several sets | 7.5 |
-| pnj2k, the preset lossless | 13.3 |
-| the same, HT code-blocks | 21.2 |
+| pnj2k, Second Life preset | 20.7 |
+| the same, HT code-blocks | 23.7 |
+| the same, HT code-blocks of several sets | 18.5 |
+| pnj2k, the preset lossless | 13.6 |
+| the same, HT code-blocks | 54.9 |
+
+Before the HT coders had vector code, the three HT rows were 11.0, 7.5
+and 21.2.
 
 The preset's last lossy layer is an eighth of the raw image, and its
 first layers are 600 and 2000 bytes, which a viewer fetches first: with
