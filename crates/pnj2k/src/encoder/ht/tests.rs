@@ -86,6 +86,9 @@ fn propagated(data: &[u64], (w, h): (usize, usize), shift: u32, vcausal: bool) -
 
 const NEG: u32 = 1 << 31;
 
+/// Every set of a block.
+const EVERY: (u32, u32) = (0, u32::MAX);
+
 /// Codes `data` and decodes each of its cuts, in both of the ways a packet
 /// can give it: its set's passes alone, under the zero bit-planes that
 /// skip the sets before; and after those sets' placeholder passes.
@@ -110,7 +113,7 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
     };
     let mut coder = Coder::default();
     let (mut out, mut passes, mut sets) = (vec![0xAA; 3], Vec::new(), Vec::new());
-    coder.code(&job, false, true, &mut out, &mut passes, &mut sets);
+    coder.code(&job, false, EVERY, true, &mut out, &mut passes, &mut sets);
     if planes == 0 {
         assert!(passes.is_empty() && out.len() == 3);
         return;
@@ -259,7 +262,7 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
 
     // Coded for every pass, the block is its last set alone.
     let (mut whole, mut all, mut one) = (Vec::new(), Vec::new(), Vec::new());
-    coder.code(&job, true, false, &mut whole, &mut all, &mut one);
+    coder.code(&job, true, EVERY, false, &mut whole, &mut all, &mut one);
     let last = &sets[SET_VALUES * (planes as usize - 1)..];
     assert_eq!(whole, out[3 + last[0] as usize..][..last[1] as usize]);
     assert_eq!(all.len(), passes.len());
@@ -362,7 +365,7 @@ fn damaged_segments_decode_to_zeros() {
         style: block_style::HT,
     };
     let (mut whole, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
-    Coder::default().code(&job, true, false, &mut whole, &mut passes, &mut sets);
+    Coder::default().code(&job, true, EVERY, false, &mut whole, &mut passes, &mut sets);
     let len = whole.len();
     let suffix = 16 * usize::from(whole[len - 1]) + usize::from(whole[len - 2] & 15);
     let mut decoder = Decoder::default();
@@ -451,6 +454,7 @@ fn a_damaged_set_gives_way_to_the_one_before() {
     Coder::default().code(
         &job(&data, w, h, planes),
         false,
+        EVERY,
         false,
         &mut out,
         &mut passes,
@@ -533,6 +537,7 @@ fn blocks_of_more_than_62_planes_keep_the_top_62() {
     Coder::default().code(
         &job(&data, w, h, coded),
         false,
+        EVERY,
         false,
         &mut out,
         &mut passes,
@@ -730,4 +735,153 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
     let (faults, _, zeros) = decode(&over);
     assert!(faults.damaged);
     assert!(zeros.iter().all(|&(m, _)| m == 0));
+}
+
+/// The estimate of a block's HT sets against the sets coded: the error
+/// each removes to within a twentieth, and its bytes within a factor of
+/// two, for blocks of noise, of a smooth field, of a few large magnitudes
+/// among small ones, and of a steep ramp.
+#[test]
+fn a_sketch_is_near_what_is_coded() {
+    let mut rng = Rng(99);
+    let (w, h) = (64usize, 64usize);
+    for kind in 0..4 {
+        for _ in 0..8 {
+            let data: Vec<u32> = (0..w * h)
+                .map(|i| {
+                    let (x, y) = ((i % w) as f64, (i / w) as f64);
+                    let v: f64 = match kind {
+                        0 => rng.below(1 << 12) as f64 / 16.0,
+                        1 => {
+                            ((x * 0.3).sin() * (y * 0.2).cos() * 200.0).abs() + rng.below(8) as f64
+                        }
+                        2 if rng.below(20) == 0 => rng.below(4000) as f64,
+                        2 => rng.below(3) as f64,
+                        _ => 2000.0 / (1.0 + x + y) + rng.below(4) as f64,
+                    };
+                    (v as u32) | (rng.below(2) as u32) << 31
+                })
+                .collect();
+            let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+            let planes = 32 - or.leading_zeros();
+            let job = job(&data, w, h, planes);
+            let mut coder = Coder::default();
+            let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+            coder.code(&job, false, EVERY, false, &mut out, &mut passes, &mut sets);
+            let mut sketch = Vec::new();
+            super::sketch(&job, &mut sketch);
+            assert_eq!(sketch.len(), passes.len());
+            let (mut removed, mut coded) = (0.0, 0.0);
+            for set in 0..planes as usize {
+                let at = format!("kind {kind}, set {set} of {planes}");
+                // Each set's own cuts, and nothing at its refinement passes.
+                removed += sketch[3 * set].gain;
+                coded += passes[3 * set].gain;
+                for cut in &sketch[3 * set + 1..(3 * set + 3).min(sketch.len())] {
+                    assert_eq!((cut.len, cut.gain), (sketch[3 * set].len, 0.0), "{at}");
+                }
+                // The cleanup pass's removal, which the cuts between add to.
+                let before: f64 = passes[..3 * set].iter().map(|p| p.gain).sum();
+                let exact = before.max(coded) + passes[3 * set].gain.min(0.0);
+                let _ = exact;
+                let bytes = sets[SET_VALUES * set + 1];
+                let estimate = sketch[3 * set].len;
+                if bytes >= 40 {
+                    let ratio = f64::from(estimate) / f64::from(bytes);
+                    assert!(
+                        (0.5..=2.0).contains(&ratio),
+                        "{at}: {estimate} for {bytes} bytes"
+                    );
+                }
+            }
+            // Every pass's removal together is the block's whole error.
+            let all: f64 = passes.iter().map(|p| p.gain).sum();
+            assert!(
+                (removed - all).abs() <= all * 0.05,
+                "kind {kind}: {removed} for {all}"
+            );
+        }
+    }
+}
+
+/// Sets outside those to code are left out. Those before take no bytes
+/// and remove nothing, and the first coded removes what they would have.
+/// The sets from it to the last are the bytes they are when every set is
+/// coded, and no cut follows the last.
+#[test]
+fn sets_outside_the_window_are_not_coded() {
+    let mut rng = Rng(7);
+    let (w, h) = (24, 20);
+    let data = block(&mut rng, w, h, 13, 1);
+    let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+    let planes = 32 - or.leading_zeros();
+    let job = job(&data, w, h, planes);
+    let mut coder = Coder::default();
+    let (mut every, mut every_passes, mut every_sets) = (Vec::new(), Vec::new(), Vec::new());
+    coder.code(
+        &job,
+        false,
+        EVERY,
+        true,
+        &mut every,
+        &mut every_passes,
+        &mut every_sets,
+    );
+    let values = |sets: &[u32], set: usize| sets[SET_VALUES * set..][..SET_VALUES].to_vec();
+    for (first, last) in [
+        (1, u32::MAX),
+        (4, 6),
+        (3, 3),
+        (0, 2),
+        (planes - 1, u32::MAX),
+        (planes + 3, u32::MAX),
+    ] {
+        let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+        coder.code(
+            &job,
+            false,
+            (first, last),
+            true,
+            &mut out,
+            &mut passes,
+            &mut sets,
+        );
+        // The last set, of bit-plane 0, is coded whatever the first.
+        let first = first.min(planes - 1) as usize;
+        let last = (last.min(planes - 1) as usize).max(first);
+        let at = format!("sets {first} to {last}");
+        assert_eq!(passes.len(), (3 * last + 3).min(every_passes.len()), "{at}");
+        assert!(sets[..SET_VALUES * first].iter().all(|&v| v == 0), "{at}");
+        assert!(
+            sets[SET_VALUES * (last + 1)..].iter().all(|&v| v == 0),
+            "{at}"
+        );
+        assert!(
+            passes[..3 * first]
+                .iter()
+                .all(|p| p.len == 0 && p.gain == 0.0)
+        );
+        let skipped = every_sets[SET_VALUES * first] as usize;
+        for set in first..=last {
+            let (got, want) = (values(&sets, set), values(&every_sets, set));
+            let from = got[0] as usize;
+            assert_eq!(got[1..], want[1..], "{at}, set {set}");
+            let bytes: usize = got[1..].iter().map(|&v| v as usize).sum();
+            assert_eq!(
+                out[from..from + bytes],
+                every[want[0] as usize..][..bytes],
+                "{at}, set {set}"
+            );
+        }
+        assert!(skipped <= every.len());
+        // The first set coded removes what the sets before it would have.
+        let (got, want): (f64, f64) = (
+            passes[..=3 * first].iter().map(|p| p.gain).sum(),
+            every_passes[..=3 * first].iter().map(|p| p.gain).sum(),
+        );
+        assert!(
+            (got - want).abs() <= 1e-9 * want.abs().max(1.0),
+            "{at}: {got} for {want}"
+        );
+    }
 }

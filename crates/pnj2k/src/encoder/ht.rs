@@ -249,10 +249,120 @@ pub(crate) struct Coder {
     cuts: Vec<(u32, f64)>,
 }
 
+/// The bits a cleanup pass is estimated to take ([`sketch`]): for
+/// each significant sample beyond those of its quad's widest magnitude,
+/// for each quad that holds one, and for each that holds none. Against
+/// the passes coded, they come within a tenth for blocks of noise and of
+/// smooth fields, and within a factor of two for the worst, a few large
+/// magnitudes among small ones, whose quads' residuals they do not count.
+const SKETCH_SAMPLE: f64 = 0.8;
+const SKETCH_QUAD: f64 = 5.0;
+const SKETCH_EMPTY: f64 = 0.25;
+
+/// Estimates each HT set's cleanup pass without coding it: a
+/// [`PassOut`] onto `passes` for each cut [`Coder::code`] would
+/// give one, a set's cleanup pass with the bytes it is estimated to
+/// take and the squared error it is estimated to remove beyond the set
+/// before, and its refinement passes with nothing more.
+///
+/// Both come from how many magnitudes have each number of bits. A
+/// sample significant at a plane takes about the bits that the widest
+/// magnitude of its quad has above the plane, and leaves the error of
+/// a value known to the plane; one not yet significant takes none, and
+/// leaves its square. A quad that holds a significant sample takes a
+/// codeword, and one that holds none next to nothing.
+pub(crate) fn sketch<M: Magnitude>(job: &Job<'_, M>, passes: &mut Vec<PassOut>) {
+    let (w, h) = (job.width, job.height);
+    if job.planes == 0 || job.passes == 0 || w == 0 || h == 0 {
+        return;
+    }
+    // For the magnitudes of each bit length above the fraction bits:
+    // how many, the bit lengths of the widest of their quads summed,
+    // and the squares of their values. And how many quads have a
+    // widest magnitude of each bit length.
+    let mut count = [0u32; 65];
+    let mut widest = [0u32; 65];
+    let mut squares = [0f64; 65];
+    let mut quads = [0u32; 65];
+    let unit = f64::from(1u32 << job.frac);
+    let half = if job.reversible { 0.0 } else { 0.5 };
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let mut lengths = [0usize; 4];
+            let mut values = [0f64; 4];
+            let mut n = 0;
+            for sy in y..(y + 2).min(h) {
+                for sx in x..(x + 2).min(w) {
+                    let m = job.data[sy * w + sx].magnitude();
+                    lengths[n] = (64 - (m >> job.frac).leading_zeros()) as usize;
+                    values[n] = if m == 0 {
+                        0.0
+                    } else {
+                        (m as f64 + half) / unit
+                    };
+                    n += 1;
+                }
+            }
+            let most = lengths[..n].iter().copied().max().unwrap_or(0);
+            quads[most] += 1;
+            for i in 0..n {
+                count[lengths[i]] += 1;
+                widest[lengths[i]] += most as u32;
+                squares[lengths[i]] += values[i] * values[i];
+            }
+        }
+    }
+    let before: f64 = squares.iter().sum();
+    let all = (w.div_ceil(2) * h.div_ceil(2)) as f64;
+    let (mut last_bytes, mut last_removed) = (0u32, 0.0);
+    for set in 0..job.planes {
+        let plane = (job.planes - 1 - set) as usize;
+        let (mut significant, mut magnitude_bits, mut held, mut left) = (0u32, 0u64, 0u32, 0.0);
+        for bits in 0..=64 {
+            if bits > plane {
+                significant += count[bits];
+                magnitude_bits += u64::from(widest[bits]) - u64::from(count[bits]) * plane as u64;
+                held += quads[bits];
+            } else {
+                left += squares[bits];
+            }
+        }
+        // A value known down to the plane lies anywhere in an interval
+        // of two to the plane, and is taken for its middle.
+        let interval = if plane == 0 && job.reversible {
+            0.0
+        } else {
+            (plane as f64).exp2()
+        };
+        left += f64::from(significant) * interval * interval / 12.0;
+        let bits = magnitude_bits as f64
+            + SKETCH_SAMPLE * f64::from(significant)
+            + SKETCH_QUAD * f64::from(held)
+            + SKETCH_EMPTY * (all - f64::from(held));
+        let bytes = ((bits / 8.0).ceil().max(0.0) as u32 + 2).max(last_bytes);
+        let removed = (before - left).max(last_removed);
+        passes.push(PassOut {
+            len: bytes,
+            gain: removed - last_removed,
+        });
+        (last_bytes, last_removed) = (bytes, removed);
+        if plane > 0 {
+            passes.extend(
+                [PassOut {
+                    len: bytes,
+                    gain: 0.0,
+                }; 2],
+            );
+        }
+    }
+}
+
 impl Coder {
     /// Codes `job` onto the end of `out`: an HT set for each bit-plane,
     /// from the highest, or only the last where `whole` says every pass is
-    /// kept. Where `layered` says the block may be written over several
+    /// kept. Of the sets, only those from the first to the last of
+    /// `within` are coded, the others being ones the caller expects no
+    /// layer to take. Where `layered` says the block may be written over several
     /// quality layers, each set's magnitude refinement pass is kept apart
     /// as well. Gives a [`PassOut`] for each cut onto `passes`, whose length
     /// is that of the bytes the block takes cut there, and the
@@ -262,10 +372,15 @@ impl Coder {
     /// A cut that takes as many bytes as a later one is no cut to make: it
     /// is given the bytes of the cut before it and no gain, which the next
     /// carries.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a block, which of its sets to code, and the three lists they go onto"
+    )]
     pub(crate) fn code<M: Magnitude>(
         &mut self,
         job: &Job<'_, M>,
         whole: bool,
+        within: (u32, u32),
         layered: bool,
         out: &mut Vec<u8>,
         passes: &mut Vec<PassOut>,
@@ -286,10 +401,11 @@ impl Coder {
             .map(|m| error(m.magnitude(), u32::MAX - frac, frac, reversible))
             .sum();
         self.cuts.clear();
+        let (first, last) = within;
         let mut last_cleanup = (0u32, 0.0);
         for set in 0..job.planes {
             let plane = job.planes - 1 - set;
-            if whole && plane > 0 {
+            if plane > 0 && (whole || set < first) {
                 self.cuts.extend([(0, 0.0); 3]);
                 continue;
             }
@@ -321,6 +437,9 @@ impl Coder {
                 values[4] = self.magref_alone(out);
             }
             self.cuts.push((cleanup + both, removed + found + refined));
+            if set >= last {
+                break;
+            }
         }
         // Each cut that a later one does not better in bytes.
         let mut least = u32::MAX;

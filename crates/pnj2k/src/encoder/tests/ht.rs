@@ -499,3 +499,34 @@ fn ht_blocks_a_later_layer_includes_keep_their_tag_trees() {
         }
     }
 }
+
+/// Under a size, an HT block is coded over the few sets its estimate
+/// puts near the threshold the size will come to, rather than over every
+/// one: the encode lands on its size as coding every set does, and
+/// within a twentieth of a decibel of it.
+#[test]
+fn coding_the_sets_near_the_threshold_costs_little() {
+    let (w, h) = (768u32, 768u32);
+    let px = texture(w, h, 3, 13);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let raw = u64::from(w * h * 3);
+    for size in [raw / 24, raw / 8, raw / 3] {
+        let encode = |skip: bool| {
+            let mut params = EncodeParams::builder()
+                .block_style(BlockStyle::HT)
+                .layers(&[Layer::Bytes(size)])
+                .build()
+                .unwrap();
+            params.skip_passes = skip;
+            let bytes = Encoder::new(params).encode(&image).unwrap();
+            assert!(bytes.len() as u64 <= size);
+            (bytes.len(), psnr(&decode_all(&bytes, 0).0, &px))
+        };
+        let (near, every) = (encode(true), encode(false));
+        assert!(near.0 as f64 >= size as f64 * 0.97, "{size}: {near:?}");
+        assert!(
+            near.1 > every.1 - 0.05,
+            "{size}: {near:?} against {every:?}"
+        );
+    }
+}

@@ -297,6 +297,14 @@ struct Working {
     /// Bytes of hull segments coded so far by their slope, for the bound on
     /// the last layer's threshold.
     forecast: Vec<u64>,
+    /// The same of a tile's HT code-blocks as their sets are estimated,
+    /// before any is coded; the hull of one block's estimates; and every
+    /// block's, the passes and the slope of each point, with where each
+    /// block's begin, in the order the blocks are coded.
+    estimate: Vec<u64>,
+    sketched: Vec<Point>,
+    sketches: Vec<(u8, u16)>,
+    sketch_at: Vec<u32>,
     /// The codestream of a second try, where an encode makes two.
     spare: Vec<u8>,
     /// What the last encode made.
@@ -328,6 +336,10 @@ impl Encoder {
                 roi_counts: Vec::new(),
                 alloc: alloc::Allocator::default(),
                 forecast: Vec::new(),
+                estimate: Vec::new(),
+                sketched: Vec::new(),
+                sketches: Vec::new(),
+                sketch_at: Vec::new(),
                 spare: Vec::new(),
                 report: Report::default(),
             },
@@ -749,10 +761,7 @@ impl Working {
         let psnr = targets.iter().any(|t| matches!(t, Target::Psnr(_)));
         self.forecast.clear();
         self.forecast.resize(FORECAST_BUCKETS, 0);
-        let mut skip = Skip {
-            bound: slope_bound(&targets, params),
-            since: 0,
-        };
+        let mut skip = Skip::new(&targets, params, true);
         for t in 0..self.coded.tiles.len() {
             let rects = comp_rects(&self.coded.tiles[t].layout);
             if !transformed || params.roi.is_some() {
@@ -857,10 +866,7 @@ impl Working {
             let budget = skip_budget(&tile_targets, params);
             self.forecast.clear();
             self.forecast.resize(FORECAST_BUCKETS, 0);
-            let mut skip = Skip {
-                bound: slope_bound(&tile_targets, params),
-                since: 0,
-            };
+            let mut skip = Skip::new(&tile_targets, params, false);
             let rects = comp_rects(&self.coded.tiles[t].layout);
             self.planes.fill(self.level, src, plan, &rects)?;
             self.planes
@@ -1172,6 +1178,15 @@ impl Working {
     /// An LL block codes every pass. Other blocks stop after a bit-plane
     /// whose slope falls an octave below the bound.
     ///
+    /// An HT block's sets each code it over again, and a layer takes one,
+    /// so the sets above the one it will take are as wasted as the passes
+    /// below. Where a size bounds the layers and every block of the tile is
+    /// an HT one, a first sweep over the blocks estimates each set's bytes
+    /// and error from the magnitudes alone ([`ht::sketch`]), which
+    /// tells the threshold the last layer will come to, nearly. A block is
+    /// then coded over the sets its estimates put near that threshold
+    /// ([`window`]), and not at all where they put none there.
+    ///
     /// For irreversible blocks, quality `cap`, an unweighted mean squared
     /// error, sets the hull's minimum slope. The cap is scaled by the band's
     /// visual weight so it compares against the weighted slopes. If `code`
@@ -1204,219 +1219,320 @@ impl Working {
             }
         }
         let tile_blocks = tile.blocks;
-        for bi in order {
-            let band = self.coded.bands[bi];
-            let c = usize::from(band.comp);
-            let comp = &plan.comps[c];
-            let irreversible = !comp.style.reversible;
-            let frac = if irreversible { kernels::FRAC } else { 0 };
-            let crect = rects[c];
-            let w = crect.width() as usize;
-            // The cap holds the image's plain error, so a band weighted
-            // down has its floor lowered with its slopes.
-            let floor = cap
-                .filter(|_| irreversible)
-                .map_or(0, |mse| alloc::visually_lossless(mse * band.visual));
-            // As roi_shifts measures the coefficients outside a region, so
-            // that its shift lifts the region's above them.
-            let m64 = band_multiplier(&band, comp, crect, plan.siz.components[c].precision);
-            let m = m64 as f32;
-            for k in 0..(band.bw * band.bh) as usize {
-                let index = band.blocks as usize + k;
-                let rect = self.coded.tiles[t].layout.blocks[index - tile_blocks].rect;
-                let x0 = band.px + (rect.x0 - band.rect.x0) as usize;
-                let y0 = band.py + (rect.y0 - band.rect.y0) as usize;
-                let (cw, ch) = (rect.width() as usize, rect.height() as usize);
-                // Magnitudes in 32 bits where they fit, the sign in bit 31;
-                // where a deep component's may not, or one reached the sign
-                // bit, in 64.
-                let shift = u32::from(self.coded.roi[c]);
-                let mut wide = comp.kind.wide() || shift > 0;
-                let mut planes = 0;
-                let mut depth = 0;
-                if !wide {
-                    self.quantised.resize(cw * ch, 0);
-                    let mut or = 0;
-                    for y in 0..ch {
-                        let src = (y0 + y) * w + x0;
-                        let out = &mut self.quantised[y * cw..(y + 1) * cw];
-                        or |= self.planes.quantise(self.level, comp.kind, c, src, out, m);
-                    }
-                    wide = or & block::NEG != 0;
-                    planes = (32 - or.leading_zeros()).saturating_sub(frac);
-                    depth = planes;
-                }
-                if wide {
-                    self.wide.resize(cw * ch, 0);
-                    let mut or = 0;
-                    for y in 0..ch {
-                        let src = (y0 + y) * w + x0;
-                        let out = &mut self.wide[y * cw..(y + 1) * cw];
-                        or |= self.planes.quantise_wide(comp.kind, c, src, out, m64);
-                    }
-                    if or & kernels::NEG_64 != 0 {
-                        return Err(Error::InvalidParameter(format!(
-                            "component {c}'s coefficients past 63 bits at its quantisation step"
-                        )));
-                    }
-                    planes = (64 - or.leading_zeros()).saturating_sub(frac);
-                    depth = planes;
-                    if shift > 0 {
-                        // The region's coefficients' bit-planes shifted
-                        // above every other's, their fraction bits left
-                        // below plane 0, so that one less than a step stays
-                        // insignificant rather than passing for background.
-                        let mask = &self.roi_masks[c];
-                        let fraction = (1u64 << frac) - 1;
+        // The bytes the tile may take of the last layer's, for the sweep
+        // that estimates: its share by samples where the size is the
+        // image's.
+        let share = if skip.image {
+            let all: u64 = self.coded.samples.iter().sum();
+            self.coded.samples[t] as f64 / all.max(1) as f64
+        } else {
+            1.0
+        };
+        let every_ht = order
+            .iter()
+            .all(|&bi| self.coded.bands[bi].style & block_style::HT != 0);
+        let sweeps = match budget {
+            Some(_) if code && skip.sets && every_ht && !self.keeps_all => 0..2,
+            _ => 1..2,
+        };
+        self.estimate.clear();
+        self.estimate.resize(FORECAST_BUCKETS, 0);
+        self.sketches.clear();
+        self.sketch_at.clear();
+        let estimated = sweeps.start == 0;
+        for sweep in sweeps {
+            if sweep == 1
+                && let Some(budget) = budget
+                && skip.near == 0
+            {
+                skip.near = lower_bound(&self.estimate, (budget as f64 * share) as u64);
+                self.sketch_at.push(self.sketches.len() as u32);
+            }
+            // The blocks so far, which both sweeps come to in one order.
+            let mut visited = 0;
+            for &bi in &order {
+                let band = self.coded.bands[bi];
+                let c = usize::from(band.comp);
+                let comp = &plan.comps[c];
+                let irreversible = !comp.style.reversible;
+                let frac = if irreversible { kernels::FRAC } else { 0 };
+                let crect = rects[c];
+                let w = crect.width() as usize;
+                // The cap holds the image's plain error, so a band weighted
+                // down has its floor lowered with its slopes.
+                let floor = cap
+                    .filter(|_| irreversible)
+                    .map_or(0, |mse| alloc::visually_lossless(mse * band.visual));
+                // As roi_shifts measures the coefficients outside a region, so
+                // that its shift lifts the region's above them.
+                let m64 = band_multiplier(&band, comp, crect, plan.siz.components[c].precision);
+                let m = m64 as f32;
+                for k in 0..(band.bw * band.bh) as usize {
+                    let index = band.blocks as usize + k;
+                    let rect = self.coded.tiles[t].layout.blocks[index - tile_blocks].rect;
+                    let x0 = band.px + (rect.x0 - band.rect.x0) as usize;
+                    let y0 = band.py + (rect.y0 - band.rect.y0) as usize;
+                    let (cw, ch) = (rect.width() as usize, rect.height() as usize);
+                    // Magnitudes in 32 bits where they fit, the sign in bit 31;
+                    // where a deep component's may not, or one reached the sign
+                    // bit, in 64.
+                    let shift = u32::from(self.coded.roi[c]);
+                    let mut wide = comp.kind.wide() || shift > 0;
+                    let mut planes = 0;
+                    let mut depth = 0;
+                    if !wide {
+                        self.quantised.resize(cw * ch, 0);
                         let mut or = 0;
                         for y in 0..ch {
-                            let at = (y0 + y) * w + x0;
-                            for (v, &inside) in self.wide[y * cw..(y + 1) * cw]
-                                .iter_mut()
-                                .zip(&mask[at..at + cw])
-                            {
-                                let mag = *v & !kernels::NEG_64;
-                                if inside && mag >> frac != 0 {
-                                    // Shifted, they fit 63 bits with their
-                                    // fraction, and the bit-planes coded
-                                    // the 62 a decoder holds (MAX_PLANES).
-                                    let bits = 64 - mag.leading_zeros() + shift;
-                                    if bits > 63 || bits - frac > crate::tier1::MAX_PLANES {
-                                        return Err(Error::InvalidParameter(format!(
-                                            "component {c}'s region of interest shift of {shift}: its \
-                                             coefficients pass 62 bit-planes"
-                                        )));
-                                    }
-                                    let shifted = (mag >> frac) << shift << frac | mag & fraction;
-                                    *v = *v & kernels::NEG_64 | shifted;
-                                }
-                                or |= *v & !kernels::NEG_64;
-                            }
+                            let src = (y0 + y) * w + x0;
+                            let out = &mut self.quantised[y * cw..(y + 1) * cw];
+                            or |= self.planes.quantise(self.level, comp.kind, c, src, out, m);
+                        }
+                        wide = or & block::NEG != 0;
+                        planes = (32 - or.leading_zeros()).saturating_sub(frac);
+                        depth = planes;
+                    }
+                    if wide {
+                        self.wide.resize(cw * ch, 0);
+                        let mut or = 0;
+                        for y in 0..ch {
+                            let src = (y0 + y) * w + x0;
+                            let out = &mut self.wide[y * cw..(y + 1) * cw];
+                            or |= self.planes.quantise_wide(comp.kind, c, src, out, m64);
+                        }
+                        if or & kernels::NEG_64 != 0 {
+                            return Err(Error::InvalidParameter(format!(
+                                "component {c}'s coefficients past 63 bits at its quantisation step"
+                            )));
                         }
                         planes = (64 - or.leading_zeros()).saturating_sub(frac);
-                    }
-                }
-                if !code {
-                    self.coded.blocks[index].planes = planes as u8;
-                    self.coded.blocks[index].depth = depth as u8;
-                    continue;
-                }
-                let data = self.coded.data.len();
-                self.passes.clear();
-                // Each pass's length is kept where passes end codeword
-                // segments of their own.
-                let segments = band.style & (block_style::BYPASS | block_style::TERMALL) != 0;
-                let ht = band.style & block_style::HT != 0;
-                let stop = if band.orient == Orient::Ll || skip.bound == 0 {
-                    0.0
-                } else {
-                    slope_of(skip.bound) / 2.0
-                };
-                // The job over 32-bit or 64-bit magnitudes alike.
-                macro_rules! job {
-                    ($data:expr) => {
-                        Job {
-                            data: $data,
-                            width: cw,
-                            height: ch,
-                            orient: band.orient,
-                            planes,
-                            passes: if planes == 0 { 0 } else { 3 * planes - 2 },
-                            reversible: !irreversible,
-                            frac,
-                            stop,
-                            weight: band.weight,
-                            style: band.style,
+                        depth = planes;
+                        if shift > 0 {
+                            // The region's coefficients' bit-planes shifted
+                            // above every other's, their fraction bits left
+                            // below plane 0, so that one less than a step stays
+                            // insignificant rather than passing for background.
+                            let mask = &self.roi_masks[c];
+                            let fraction = (1u64 << frac) - 1;
+                            let mut or = 0;
+                            for y in 0..ch {
+                                let at = (y0 + y) * w + x0;
+                                for (v, &inside) in self.wide[y * cw..(y + 1) * cw]
+                                    .iter_mut()
+                                    .zip(&mask[at..at + cw])
+                                {
+                                    let mag = *v & !kernels::NEG_64;
+                                    if inside && mag >> frac != 0 {
+                                        // Shifted, they fit 63 bits with their
+                                        // fraction, and the bit-planes coded
+                                        // the 62 a decoder holds (MAX_PLANES).
+                                        let bits = 64 - mag.leading_zeros() + shift;
+                                        if bits > 63 || bits - frac > crate::tier1::MAX_PLANES {
+                                            return Err(Error::InvalidParameter(format!(
+                                                "component {c}'s region of interest shift of {shift}: its \
+                                             coefficients pass 62 bit-planes"
+                                            )));
+                                        }
+                                        let shifted =
+                                            (mag >> frac) << shift << frac | mag & fraction;
+                                        *v = *v & kernels::NEG_64 | shifted;
+                                    }
+                                    or |= *v & !kernels::NEG_64;
+                                }
+                            }
+                            planes = (64 - or.leading_zeros()).saturating_sub(frac);
                         }
-                    };
-                }
-                let (data_out, passes) = (&mut self.coded.data, &mut self.passes);
-                let lens = self.coded.lens.len() as u32;
-                if ht {
-                    // Where every pass is kept, the block's last HT set is
-                    // the one written. An HT block keeps each set's place
-                    // and lengths where another keeps its passes' lengths.
-                    let whole = self.keeps_all && floor == 0;
-                    let layered = self.coded.layers > 1;
-                    let sets = &mut self.coded.lens;
-                    if wide {
-                        let job = job!(&*self.wide);
-                        self.ht.code(&job, whole, layered, data_out, passes, sets);
-                    } else {
-                        let job = job!(&*self.quantised);
-                        self.ht.code(&job, whole, layered, data_out, passes, sets);
                     }
-                } else if wide {
-                    self.coder
-                        .code(self.level, &job!(&*self.wide), data_out, passes);
-                } else {
-                    self.coder
-                        .code(self.level, &job!(&*self.quantised), data_out, passes);
-                }
-                self.lens.clear();
-                self.lens.extend(self.passes.iter().map(|p| p.len));
-                if segments && !ht {
-                    self.coded.lens.extend_from_slice(&self.lens);
-                }
-                let hull = self.coded.hull.len() as u32;
-                hull_points(
-                    &self.passes,
-                    &self.lens,
-                    (band.weight, band.plain),
-                    !irreversible,
-                    floor,
-                    &mut self.coded.hull,
-                );
-                let initial = if psnr {
-                    // Each coefficient at the middle of what its fraction
-                    // bits leave, in steps.
-                    let half = if irreversible { 0.5 } else { 0.0 };
-                    let unit = f64::from(frac).exp2();
-                    let sq = |m: f64| {
-                        if m == 0.0 {
-                            0.0
+                    if !code {
+                        self.coded.blocks[index].planes = planes as u8;
+                        self.coded.blocks[index].depth = depth as u8;
+                        continue;
+                    }
+                    let data = self.coded.data.len();
+                    self.passes.clear();
+                    // Each pass's length is kept where passes end codeword
+                    // segments of their own.
+                    let segments = band.style & (block_style::BYPASS | block_style::TERMALL) != 0;
+                    let ht = band.style & block_style::HT != 0;
+                    let ll = band.orient == Orient::Ll;
+                    // An octave below the bound, or two below where the
+                    // threshold is only expected.
+                    let stop = match (ll, skip.bound, skip.near) {
+                        (true, ..) | (_, 0, 0) => 0.0,
+                        (_, bound, 0) => slope_of(bound) / 2.0,
+                        (_, 0, near) => slope_of(near) / 4.0,
+                        (_, bound, near) => (slope_of(bound) / 2.0).max(slope_of(near) / 4.0),
+                    };
+                    // The job over 32-bit or 64-bit magnitudes alike.
+                    macro_rules! job {
+                        ($data:expr) => {
+                            Job {
+                                data: $data,
+                                width: cw,
+                                height: ch,
+                                orient: band.orient,
+                                planes,
+                                passes: if planes == 0 { 0 } else { 3 * planes - 2 },
+                                reversible: !irreversible,
+                                frac,
+                                stop,
+                                weight: band.weight,
+                                style: band.style,
+                            }
+                        };
+                    }
+                    // The block's HT sets as its magnitudes alone tell them.
+                    let near = ht && !ll && skip.near > 0 && skip.sets;
+                    let sketch = ht && (sweep == 0 || near && !estimated);
+                    if sketch {
+                        if wide {
+                            ht::sketch(&job!(&*self.wide), &mut self.passes);
                         } else {
-                            ((m + half) / unit).powi(2)
+                            ht::sketch(&job!(&*self.quantised), &mut self.passes);
+                        }
+                        self.lens.clear();
+                        self.lens.extend(self.passes.iter().map(|p| p.len));
+                        self.sketched.clear();
+                        let weights = (band.weight, band.plain);
+                        let sketched = &mut self.sketched;
+                        hull_points(
+                            &self.passes,
+                            &self.lens,
+                            weights,
+                            !irreversible,
+                            floor,
+                            sketched,
+                        );
+                        self.passes.clear();
+                    }
+                    if sweep == 0 {
+                        let mut last = 0;
+                        for p in &self.sketched {
+                            let bucket = (usize::from(p.slope) * FORECAST_BUCKETS) >> 16;
+                            self.estimate[bucket] += u64::from(p.len - last);
+                            last = p.len;
+                        }
+                        self.sketch_at.push(self.sketches.len() as u32);
+                        self.sketches
+                            .extend(self.sketched.iter().map(|p| (p.passes, p.slope)));
+                        self.sketched.clear();
+                        continue;
+                    }
+                    // The sets to code: those the block's estimates put
+                    // near the threshold expected.
+                    let sets = match near {
+                        false => Some((0, u32::MAX)),
+                        true if estimated => {
+                            let at = self.sketch_at[visited] as usize;
+                            let end = self.sketch_at[visited + 1] as usize;
+                            window(self.sketches[at..end].iter().copied(), skip.near)
+                        }
+                        true => {
+                            let points = self.sketched.iter().map(|p| (p.passes, p.slope));
+                            window(points, skip.near)
                         }
                     };
-                    let sum: f64 = if wide {
-                        self.wide
-                            .iter()
-                            .map(|&v| sq((v & !kernels::NEG_64) as f64))
-                            .sum()
+                    visited += 1;
+                    let (data_out, passes) = (&mut self.coded.data, &mut self.passes);
+                    let lens = self.coded.lens.len() as u32;
+                    if let Some((first, last)) = sets
+                        && ht
+                    {
+                        // Where every pass is kept, the block's last HT set is
+                        // the one written. An HT block keeps each set's place
+                        // and lengths where another keeps its passes' lengths.
+                        let whole = self.keeps_all && floor == 0;
+                        let layered = self.coded.layers > 1;
+                        let sets = &mut self.coded.lens;
+                        let within = (first, last);
+                        if wide {
+                            let job = job!(&*self.wide);
+                            self.ht
+                                .code(&job, whole, within, layered, data_out, passes, sets);
+                        } else {
+                            let job = job!(&*self.quantised);
+                            self.ht
+                                .code(&job, whole, within, layered, data_out, passes, sets);
+                        }
+                    } else if ht {
+                        // No set of it is near the threshold: no layer is
+                        // expected to take the block.
+                    } else if wide {
+                        self.coder
+                            .code(self.level, &job!(&*self.wide), data_out, passes);
                     } else {
-                        self.quantised
-                            .iter()
-                            .map(|&v| sq(f64::from(v & !block::NEG)))
-                            .sum()
-                    };
-                    (sum * band.plain) as f32
-                } else {
-                    0.0
-                };
-                self.coded.blocks[index] = Block {
-                    planes: planes as u8,
-                    depth: depth as u8,
-                    data,
-                    hull,
-                    points: (self.coded.hull.len() as u32 - hull) as u8,
-                    initial,
-                    lens,
-                };
-                if let Some(budget) = budget {
-                    let mut last = 0;
-                    for p in &self.coded.hull[hull as usize..] {
-                        let bucket = (usize::from(p.slope) * FORECAST_BUCKETS) >> 16;
-                        self.forecast[bucket] += u64::from(p.len - last);
-                        last = p.len;
+                        self.coder
+                            .code(self.level, &job!(&*self.quantised), data_out, passes);
                     }
-                    skip.since += 1;
-                    if skip.since >= 16 {
-                        skip.since = 0;
-                        skip.bound = skip.bound.max(lower_bound(&self.forecast, budget));
+                    self.lens.clear();
+                    self.lens.extend(self.passes.iter().map(|p| p.len));
+                    if segments && !ht {
+                        self.coded.lens.extend_from_slice(&self.lens);
+                    }
+                    let hull = self.coded.hull.len() as u32;
+                    hull_points(
+                        &self.passes,
+                        &self.lens,
+                        (band.weight, band.plain),
+                        !irreversible,
+                        floor,
+                        &mut self.coded.hull,
+                    );
+                    let initial = if psnr {
+                        // Each coefficient at the middle of what its fraction
+                        // bits leave, in steps.
+                        let half = if irreversible { 0.5 } else { 0.0 };
+                        let unit = f64::from(frac).exp2();
+                        let sq = |m: f64| {
+                            if m == 0.0 {
+                                0.0
+                            } else {
+                                ((m + half) / unit).powi(2)
+                            }
+                        };
+                        let sum: f64 = if wide {
+                            self.wide
+                                .iter()
+                                .map(|&v| sq((v & !kernels::NEG_64) as f64))
+                                .sum()
+                        } else {
+                            self.quantised
+                                .iter()
+                                .map(|&v| sq(f64::from(v & !block::NEG)))
+                                .sum()
+                        };
+                        (sum * band.plain) as f32
+                    } else {
+                        0.0
+                    };
+                    self.coded.blocks[index] = Block {
+                        planes: planes as u8,
+                        depth: depth as u8,
+                        data,
+                        hull,
+                        points: (self.coded.hull.len() as u32 - hull) as u8,
+                        initial,
+                        lens,
+                    };
+                    if let Some(budget) = budget {
+                        let mut last = 0;
+                        for p in &self.coded.hull[hull as usize..] {
+                            let bucket = (usize::from(p.slope) * FORECAST_BUCKETS) >> 16;
+                            self.forecast[bucket] += u64::from(p.len - last);
+                            last = p.len;
+                        }
+                        skip.since += 1;
+                        if skip.since >= 16 {
+                            skip.since = 0;
+                            skip.bound = skip.bound.max(lower_bound(&self.forecast, budget));
+                        }
                     }
                 }
             }
+        }
+        // The next tile's blocks tell their own.
+        if budget.is_some() {
+            skip.near = 0;
         }
         Ok(())
     }
@@ -1710,6 +1826,32 @@ fn walk(
 struct Skip {
     bound: u16,
     since: u32,
+    /// The threshold the last layer is expected to come to, where one is:
+    /// what slope targets give it, or a tile's estimate. 0 for none.
+    near: u16,
+    /// Whether an HT block's sets above the one the last layer will take
+    /// may be left uncoded: where no layer before it takes another.
+    sets: bool,
+    /// Whether a size that bounds the layers is the image's rather than
+    /// the tile's own.
+    image: bool,
+}
+
+impl Skip {
+    /// The skipping `targets` allow from the start, their sizes the
+    /// image's where `image` says so.
+    fn new(targets: &[Target], params: &EncodeParams, image: bool) -> Self {
+        let bound = slope_bound(targets, params);
+        let sets = params.skip_passes && (targets.len() == 1 || params.ht_sets == HtSets::Single);
+        Self {
+            bound,
+            since: 0,
+            // The least slope of the targets is the last layer's own.
+            near: if sets { bound } else { 0 },
+            sets,
+            image,
+        }
+    }
 }
 
 /// The bound on the last layer's threshold slope targets give it from
@@ -2224,6 +2366,29 @@ fn lower_bound(forecast: &[u64], budget: u64) -> u16 {
         }
     }
     0
+}
+
+/// The HT sets of a block to code, of those its estimated hull gives as
+/// `points`, the passes up to each and its slope, where the last layer's
+/// threshold is expected to be `near`: the first and the last of them.
+/// `None` where no set is worth coding.
+///
+/// The first is the last set whose slope lies two octaves above the
+/// threshold: the threshold would have to be four times what is expected
+/// for a layer to stop before it. The last is the last whose slope lies no
+/// more than an octave and a half below: with its refinement passes, it
+/// takes the block as far as a threshold near a third of the expected one
+/// would. A block whose every set lies below that is left uncoded.
+fn window(
+    points: impl DoubleEndedIterator<Item = (u8, u16)> + Clone,
+    near: u16,
+) -> Option<(u32, u32)> {
+    let set = |passes: u8| (u32::from(passes) - 1) / 3;
+    let above = near.saturating_add(2 * 256);
+    let below = near.saturating_sub(256 + 128);
+    let last = points.clone().rev().find(|&(_, slope)| slope >= below)?;
+    let first = points.rev().find(|&(_, slope)| slope > above);
+    Some((first.map_or(0, |(passes, _)| set(passes)), set(last.0)))
 }
 
 /// The slope a 16-bit log stands for.
