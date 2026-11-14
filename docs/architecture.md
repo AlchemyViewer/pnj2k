@@ -149,6 +149,25 @@ its 62 most significant, as the generic decoder does: a cleanup pass
 below them is read whole, its magnitudes in 128 bits, and each is stored
 cut to the planes kept, while the exponent the row below predicts from
 waits in the high bits of the sample's flags.
+
+An HT code-block of up to 64x64 samples and 29 bit-planes whose set is a
+cleanup pass alone goes first to `tier1/ht/fast.rs`, which decodes it
+into the specialised decoder's rows, so that the transform takes them a
+row at a time as it takes that decoder's. It unstuffs the VLC and MagSgn
+bit-streams before it reads them, eight bytes at a time where none of the
+eight can hold a stuffed bit, so that bits are read from the bytes they
+lie in with no state but a place. Its first sweep goes as fast as each
+codeword's length follows from the bits before it: a pair of quads is
+three looks in tables, made so that an entry has its length where a shift
+takes it and its part of the next quad's context where an index does. Its
+second sweep takes four quads to a vector, one to each 128 bits: the
+sixteen bytes from a quad's first bit hold its four samples, a byte
+shuffle picks each sample's out, and the magnitudes, the signs and the
+exponents the next row of quads predicts from are made sixteen samples
+at once. It gives what `ht.rs` gives or nothing: damage, a magnitude
+wider than the rows hold, or a sample of more than 25 bits in the MagSgn
+bit-stream sends the block to `ht.rs`, which reads the segment again.
+
 The CxtVLC code's tables (Annex C) are in `tier1/ht/tables.rs`, as Annex C
 lists them, with the decoding and encoding lookups made of them at
 compile time.

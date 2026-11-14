@@ -36,7 +36,7 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::codestream::Rect;
+use crate::codestream::{Rect, block_style};
 use crate::error::Warnings;
 use crate::limits::grow_exact;
 use crate::tier1::{self, Block, Faults};
@@ -511,7 +511,18 @@ impl Needs {
     /// [`decode_block`] decodes it.
     pub(crate) fn room(&self, room: &mut tier1::Room, cb: &CodeBlock, planes: u32, style: u8) {
         let (w, h) = (cb.rect.width(), cb.rect.height());
-        let fast = tier1::goes_fast(w, h, cb.style(style), planes, self.one_segment);
+        let style = cb.style(style);
+        if style & block_style::HT != 0 {
+            // An HT code-block goes to the generic decoder where the
+            // specialised one does not decode it, so it takes room in both.
+            let bytes = tier1::ht::copy_room(self.bytes);
+            room.add(w, h, bytes, self.segments, false);
+            if tier1::ht::goes_fast(w, h, planes) {
+                room.add(w, h, bytes, self.segments, true);
+            }
+            return;
+        }
+        let fast = tier1::goes_fast(w, h, style, planes, self.one_segment);
         room.add(w, h, self.bytes, self.segments, fast);
     }
 }

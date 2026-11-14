@@ -601,6 +601,18 @@ impl Fast {
         Ok(())
     }
 
+    /// The rows of a block of `w` by `h` samples for another decoder to
+    /// write, which [`row`](Self::row) and [`rows`](Self::rows) then give,
+    /// and with them a word for each of its quads of two by two samples.
+    /// Neither is cleared.
+    pub(super) fn lend(&mut self, w: usize, h: usize) -> (&mut [u32], &mut [u32]) {
+        grow(&mut self.mags, w * h);
+        grow(&mut self.words, w.div_ceil(2) * h.div_ceil(2));
+        self.width = w;
+        self.height = h;
+        (&mut self.mags[..w * h], &mut self.words)
+    }
+
     /// Decodes `job`, whose samples are then read with [`row`](Self::row)
     /// or [`rows`](Self::rows), on a machine whose best instruction set
     /// level is `level`.

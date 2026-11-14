@@ -1,5 +1,7 @@
 //! HT code-blocks (T.814 clause 7): High-Throughput JPEG 2000's block
-//! coder, decoded into the generic decoder's coefficients.
+//! coder, decoded here into the generic decoder's coefficients, and by
+//! the specialised decoder ([`fast`]) into its rows where a block is one
+//! it takes.
 //!
 //! An HT code-block's passes come in HT sets of three (T.814 Annex B). A
 //! set's cleanup pass codes every sample's magnitude down to its bit-plane
@@ -39,6 +41,7 @@
 //! predicts from, which the cut magnitudes no longer tell, wait in the
 //! high bits of the samples' flags.
 
+mod fast;
 pub(crate) mod tables;
 
 use std::ops::Range;
@@ -412,21 +415,28 @@ impl<'a> Mel<'a> {
         self.byte >> self.bits & 1
     }
 
+    /// The next run of MEL symbols: the zeros it has, and whether a one
+    /// ends it.
+    fn next_run(&mut self) -> (u32, bool) {
+        let e = MEL_E[self.k];
+        if self.bit() == 1 {
+            self.k = (self.k + 1).min(12);
+            (1 << e, false)
+        } else {
+            let mut run = 0;
+            for _ in 0..e {
+                run = run << 1 | self.bit();
+            }
+            self.k = self.k.saturating_sub(1);
+            (run, true)
+        }
+    }
+
     /// The next MEL symbol.
     #[inline]
     fn symbol(&mut self) -> u32 {
         if self.run == 0 && !self.one {
-            let e = MEL_E[self.k];
-            if self.bit() == 1 {
-                self.run = 1 << e;
-                self.k = (self.k + 1).min(12);
-            } else {
-                for _ in 0..e {
-                    self.run = self.run << 1 | self.bit();
-                }
-                self.k = self.k.saturating_sub(1);
-                self.one = true;
-            }
+            (self.run, self.one) = self.next_run();
         }
         if self.run > 0 {
             self.run -= 1;
@@ -450,10 +460,80 @@ fn exponent(m: u64, plane: u32) -> u32 {
     }
 }
 
+/// Whether the specialised decoder takes an HT code-block of this size
+/// and depth, as it takes Part 1's: its rows hold so many bit-planes, and
+/// a decoder has room for a block of such sides.
+pub(crate) fn goes_fast(width: u32, height: u32, planes: u32) -> bool {
+    width <= super::fast::MAX_SIDE
+        && height <= super::fast::MAX_SIDE
+        && planes <= super::fast::MAX_PLANES
+}
+
+/// The bytes a decoder's copy of an HT code-block's codewords takes, of a
+/// block whose contributions hold `bytes`: the specialised decoder's copy
+/// of a cleanup segment, which is the longer.
+pub(crate) const fn copy_room(bytes: usize) -> usize {
+    fast::room(bytes)
+}
+
 impl Decoder {
     /// Decodes an HT code-block: the passes of one HT set. Its
-    /// coefficients are then read as the generic decoder's are.
+    /// coefficients are then read as either Part 1 decoder's are, the
+    /// specialised one's where [`fast_used`](Self::fast_used) says so.
     pub(super) fn decode_ht(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
+        if let Some(faults) = self.decode_ht_fast(data, blk) {
+            self.fast_used = true;
+            self.dropped = 0;
+            return faults;
+        }
+        self.decode_ht_generic(data, blk)
+    }
+
+    /// Decodes an HT code-block into the specialised decoder's rows, where
+    /// it is one that decoder takes ([`goes_fast`]) and its last set
+    /// decodes there; and otherwise gives nothing, and leaves the block to
+    /// [`decode_ht_generic`](Self::decode_ht_generic).
+    fn decode_ht_fast(&mut self, data: &[u8], blk: &Block<'_>) -> Option<Faults> {
+        if !goes_fast(blk.width, blk.height, blk.planes) || blk.width == 0 || blk.height == 0 {
+            return None;
+        }
+        let set = find_set(blk.contributions, u32::MAX).ok()??;
+        let plane = (blk.planes.checked_sub(1)?).checked_sub(set.index)?;
+        let mut faults = Faults::default();
+        let mut passes = 1 + set.refinement_passes.min(2);
+        // The refinement passes code the plane below, which is none.
+        if passes > 1 && plane == 0 {
+            faults.too_many_passes = true;
+            passes = 1;
+        }
+        let refinement = &blk.contributions[set.refinement.clone()];
+        // The passes of a refinement segment that holds nothing are not
+        // decoded (T.814 B.3).
+        if passes > 1 && refinement.iter().all(|c| c.len == 0) {
+            passes = 1;
+        }
+        if passes > 1 {
+            return None;
+        }
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        for c in &blk.contributions[set.cleanup] {
+            buf.extend_from_slice(&data[c.range()]);
+        }
+        let len = buf.len();
+        faults.marker = holds_marker(&buf);
+        buf.resize(fast::room(len), 0);
+        let (w, h) = (blk.width as usize, blk.height as usize);
+        let (rows, quads) = self.fast.lend(w, h);
+        let level = self.level;
+        let decoded = fast::cleanup(level, rows, quads, &mut buf, len, w, h, plane);
+        self.buf = buf;
+        decoded.then_some(faults)
+    }
+
+    /// The generic HT decoder: every size and depth, every set where the
+    /// last does not decode, into the generic decoder's coefficients.
+    pub(crate) fn decode_ht_generic(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
         self.fast_used = false;
         // Of more bit-planes than a magnitude holds, the most significant
         // are kept, as the generic decoder keeps them.

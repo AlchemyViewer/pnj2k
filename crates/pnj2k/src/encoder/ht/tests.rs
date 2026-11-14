@@ -5,6 +5,7 @@
 use super::*;
 use crate::tier1::{Block, Decoder, Faults, holds_marker};
 use crate::tile::{Contribution, NONE, Orient};
+use fearless_simd::Level;
 
 /// A small generator, the same on every run.
 struct Rng(u64);
@@ -128,7 +129,7 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
         }
     };
     let before: f64 = mags.iter().map(|&m| value(m) * value(m)).sum();
-    let mut decoder = Decoder::default();
+    let (mut decoder, mut generic) = (Decoder::default(), Decoder::default());
     let mut removed = 0.0;
     let mut last_len = 0;
     for (cut, pass) in passes.iter().enumerate() {
@@ -210,18 +211,19 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
             ));
         }
         for (contributions, planes) in given {
-            let faults = decoder.decode(
-                &out,
-                &Block {
-                    width: w as u32,
-                    height: h as u32,
-                    orient: Orient::Hh,
-                    style,
-                    planes,
-                    contributions: &contributions,
-                },
-            );
+            let block = Block {
+                width: w as u32,
+                height: h as u32,
+                orient: Orient::Hh,
+                style,
+                planes,
+                contributions: &contributions,
+            };
+            let faults = decoder.decode(&out, &block);
             assert_eq!(faults, Faults::default(), "cut {cut} of {w}x{h}");
+            // The specialised decoder gives what the generic one gives.
+            assert_eq!(generic.decode_ht_generic(&out, &block), faults);
+            assert_eq!(coefficients(&decoder, w, h), coefficients(&generic, w, h));
             for y in 0..h {
                 for x in 0..w {
                     let (m, neg) = decoder.coefficient(x, y);
@@ -413,6 +415,108 @@ fn damaged_segments_decode_to_zeros() {
     marked[1] = 0xFF;
     marked[2] = 0x93;
     assert!(decode(&marked, 1, 1).0.marker);
+}
+
+/// Every instruction set level the host can run, best first.
+fn levels() -> Vec<Level> {
+    let best = Level::new();
+    let mut all = vec![best];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        all.extend(best.as_avx512().map(Level::Avx512));
+        all.extend(best.as_avx2().map(Level::Avx2));
+        all.extend(best.as_sse4_2().map(Level::Sse4_2));
+        all.extend(best.as_sse2().map(Level::Sse2));
+    };
+    all.push(Level::baseline());
+    all
+}
+
+/// Whatever a segment holds, the specialised decoder gives what the
+/// generic one gives, at every instruction set level: of a segment with
+/// bytes changed, cut short or read at another bit-plane, the same
+/// coefficients and the same faults.
+#[test]
+fn the_specialised_decoder_gives_what_the_generic_one_gives() {
+    for level in levels() {
+        specialised_as_generic(level);
+    }
+}
+
+fn specialised_as_generic(level: Level) {
+    let mut rng = Rng(0xD1CE);
+    let (mut decoder, mut generic) = (Decoder::new(level), Decoder::default());
+    let mut fast = 0;
+    for (w, h, bits, sparse) in [
+        (64, 64, 9, 1),
+        (64, 64, 3, 6),
+        (64, 64, 27, 2),
+        (33, 17, 12, 1),
+        (5, 64, 6, 3),
+        (64, 3, 20, 1),
+        (1, 1, 4, 1),
+    ] {
+        let data = block(&mut rng, w, h, bits, sparse);
+        let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+        let planes = 32 - or.leading_zeros();
+        let (mut whole, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+        Coder::default().code(
+            &job(&data, w, h, planes),
+            true,
+            EVERY,
+            false,
+            &mut whole,
+            &mut passes,
+            &mut sets,
+        );
+        for round in 0..200 {
+            let mut bytes = whole.clone();
+            // The first rounds leave the segment whole.
+            for _ in 0..(round / 20).min(rng.below(4)) {
+                if bytes.is_empty() {
+                    break;
+                }
+                let at = rng.below(bytes.len() as u64) as usize;
+                match rng.below(4) {
+                    0 => bytes[at] ^= 1 << rng.below(8),
+                    1 => bytes[at] = 0xFF,
+                    2 => bytes[at] = rng.next() as u8,
+                    _ => {
+                        bytes.remove(at);
+                    }
+                }
+            }
+            if bytes.is_empty() {
+                continue;
+            }
+            // The cleanup pass at the block's lowest bit-plane, or above
+            // it, where its magnitudes may be wider than the block's.
+            let planes = 1 + rng.below(if round % 3 == 0 { 31 } else { 1 }) as u32;
+            let contributions = [contribution(0, bytes.len() as u32, 1)];
+            let block = Block {
+                width: w as u32,
+                height: h as u32,
+                orient: Orient::Ll,
+                style: block_style::HT,
+                planes,
+                contributions: &contributions,
+            };
+            let faults = decoder.decode(&bytes, &block);
+            fast += u32::from(decoder.fast_used());
+            assert_eq!(
+                generic.decode_ht_generic(&bytes, &block),
+                faults,
+                "round {round} of {w}x{h} at {level:?}"
+            );
+            assert_eq!(
+                coefficients(&decoder, w, h),
+                coefficients(&generic, w, h),
+                "round {round} of {w}x{h} at {level:?}"
+            );
+        }
+    }
+    // Most of them it took.
+    assert!(fast > 400, "{fast} at {level:?}");
 }
 
 /// A job that codes `data`, 32-bit magnitudes of `planes` bit-planes.
