@@ -280,6 +280,13 @@ struct Working {
     keeps_all: bool,
     /// Whether an HT block's last HT set is the only one a layer takes.
     keeps_last: bool,
+    /// How many encodes coded their HT blocks as their last sets alone and
+    /// then again in full ([`Skip::fits`]), and whether none is to be
+    /// coded as its last set alone for a size.
+    #[cfg(test)]
+    recoded: u32,
+    #[cfg(test)]
+    no_fit: bool,
     /// The planes of the tile being coded.
     planes: Planes,
     coded: Coded,
@@ -328,6 +335,10 @@ impl Encoder {
                 ht: ht::Coder::default(),
                 keeps_all: false,
                 keeps_last: false,
+                #[cfg(test)]
+                recoded: 0,
+                #[cfg(test)]
+                no_fit: false,
                 planes: Planes::default(),
                 coded: Coded::default(),
                 walk: Walk::default(),
@@ -734,6 +745,13 @@ impl Working {
         Ok(bits)
     }
 
+    /// Counts, for the tests, an encode whose HT blocks were coded again
+    /// ([`Skip::fits`]).
+    #[cfg(test)]
+    fn coded_again(&mut self) {
+        self.recoded += 1;
+    }
+
     /// Transforms and codes every tile of `src` under `plan`, lays out the
     /// layers and writes the codestream into `out`. Where `transformed`,
     /// the image is one tile and the planes already hold it transformed.
@@ -766,40 +784,64 @@ impl Working {
         }
         let budget = skip_budget(&targets, params);
         let psnr = targets.iter().any(|t| matches!(t, Target::Psnr(_)));
-        self.forecast.clear();
-        self.forecast.resize(FORECAST_BUCKETS, 0);
         let mut skip = Skip::new(&targets, params, true);
-        for t in 0..self.coded.tiles.len() {
-            let rects = comp_rects(&self.coded.tiles[t].layout);
-            if !transformed || params.roi.is_some() {
-                self.planes.fill(self.level, src, plan, &rects)?;
-                self.planes
-                    .transform(self.level, &mut self.forward, plan, &rects)?;
+        // One layer over one tile can be allocated, looked at, and its
+        // blocks coded again; under a quality cap a block's passes end
+        // where the cap does, not with its last set.
+        let may_fit =
+            targets.len() == 1 && self.coded.tiles.len() == 1 && params.quality_cap.is_none();
+        #[cfg(test)]
+        let may_fit = may_fit && !self.no_fit;
+        skip.may_fit = may_fit;
+        let done = loop {
+            self.forecast.clear();
+            self.forecast.resize(FORECAST_BUCKETS, 0);
+            for t in 0..self.coded.tiles.len() {
+                let rects = comp_rects(&self.coded.tiles[t].layout);
+                if !transformed || params.roi.is_some() {
+                    self.planes.fill(self.level, src, plan, &rects)?;
+                    self.planes
+                        .transform(self.level, &mut self.forward, plan, &rects)?;
+                }
+                self.roi_masks(params, plan, &rects)?;
+                self.code_tile(
+                    plan,
+                    t,
+                    &rects,
+                    budget,
+                    params.quality_cap,
+                    &mut skip,
+                    true,
+                    psnr,
+                )?;
             }
-            self.roi_masks(params, plan, &rects)?;
-            self.code_tile(
+            self.set_guard_bits(plan)?;
+            let header = write::Header {
                 plan,
-                t,
-                &rects,
-                budget,
-                params.quality_cap,
-                &mut skip,
-                true,
-                psnr,
-            )?;
-        }
-        self.set_guard_bits(plan)?;
-        let header = write::Header {
-            plan,
-            comments: params.comment_list().collect(),
-            layers,
-            tlm: params.markers.contains(Markers::TLM),
-            ppt: params.markers.contains(Markers::PPT),
-            ht_sets: layers > 1 && params.ht_sets == HtSets::Multiple,
+                comments: params.comment_list().collect(),
+                layers,
+                tlm: params.markers.contains(Markers::TLM),
+                ppt: params.markers.contains(Markers::PPT),
+                ht_sets: layers > 1 && params.ht_sets == HtSets::Multiple,
+            };
+            let done = self
+                .alloc
+                .run(&self.coded, &targets, params, &header, out)?;
+            // A layer that takes every pass has a threshold of none.
+            if !skip.fits || done.thresholds.last() == Some(&0) {
+                break done;
+            }
+            // The estimate said the size takes every pass, each HT block
+            // was coded as its last set alone, and the size does not: the
+            // blocks are coded again with the sets a threshold chooses
+            // among.
+            skip = Skip::new(&targets, params, true);
+            self.coded.data.clear();
+            self.coded.hull.clear();
+            self.coded.lens.clear();
+            #[cfg(test)]
+            self.coded_again();
         };
-        let done = self
-            .alloc
-            .run(&self.coded, &targets, params, &header, out)?;
         self.report = Report {
             targets: targets.iter().map(|t| t.bytes()).collect(),
             ends: done.ends,
@@ -1253,6 +1295,9 @@ impl Working {
                 && skip.near == 0
             {
                 skip.near = lower_bound(&self.estimate, (size as f64 * share) as u64);
+                // No threshold is expected: every set of every block is
+                // estimated to fit the size.
+                skip.fits = estimated && skip.may_fit && skip.near == 0;
                 self.sketch_at.push(self.sketches.len() as u32);
             }
             // The blocks so far, which both sweeps come to in one order.
@@ -1448,7 +1493,7 @@ impl Working {
                         // Where every pass is kept, the block's last HT set is
                         // the one written. An HT block keeps each set's place
                         // and lengths where another keeps its passes' lengths.
-                        let whole = (self.keeps_all || self.keeps_last) && floor == 0;
+                        let whole = (self.keeps_all || self.keeps_last || skip.fits) && floor == 0;
                         let layered = self.coded.layers > 1;
                         let sets = &mut self.coded.lens;
                         let within = (first, last);
@@ -1845,6 +1890,13 @@ struct Skip {
     /// tile's own.
     size: Option<u64>,
     image: bool,
+    /// Whether a tile whose every HT set is estimated to fit the size may
+    /// be coded as though the size took every pass, each block as its
+    /// last set alone: where the encode can then see whether the size
+    /// did, and code the blocks again if not.
+    may_fit: bool,
+    /// Whether the tile was coded so.
+    fits: bool,
 }
 
 impl Skip {
@@ -1864,6 +1916,8 @@ impl Skip {
                 .collect::<Option<Vec<u64>>>()
                 .and_then(|s| s.into_iter().max()),
             image,
+            may_fit: false,
+            fits: false,
         }
     }
 }

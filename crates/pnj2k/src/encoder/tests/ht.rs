@@ -530,3 +530,46 @@ fn coding_the_sets_near_the_threshold_costs_little() {
         );
     }
 }
+
+/// A size that takes every pass of every block gives the codestream that
+/// no size gives, each HT block coded as its last set alone, where one
+/// layer is allocated over one tile: the image that coding every set
+/// gives. A size the estimate takes for such a one, which is not, is
+/// coded again, to what it would have been coded to at first.
+#[test]
+fn a_size_that_takes_every_pass_codes_each_block_once() {
+    let (w, h) = (256u32, 192u32);
+    let px = texture(w, h, 3, 5);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let params = |size: Option<u64>| {
+        let builder = EncodeParams::builder().block_style(BlockStyle::HT);
+        match size {
+            Some(size) => builder.layers(&[Layer::Bytes(size)]),
+            None => builder,
+        }
+        .build()
+        .unwrap()
+    };
+    let whole = Encoder::new(params(None)).encode(&image).unwrap();
+    let mut again = 0;
+    for permille in [2000u64, 1010, 1000, 995, 980, 960, 930, 850] {
+        let size = whole.len() as u64 * permille / 1000;
+        let mut encoder = Encoder::new(params(Some(size)));
+        let bytes = encoder.encode(&image).unwrap();
+        assert!(bytes.len() as u64 <= size, "{permille}");
+        // The same, with no block coded as its last set alone.
+        let mut every = Encoder::new(params(Some(size)));
+        every.working.no_fit = true;
+        let every = every.encode(&image).unwrap();
+        if permille >= 1000 {
+            assert_eq!(encoder.working.recoded, 0, "{permille}");
+            assert_eq!(bytes, whole, "{permille}");
+            assert_eq!(decode_all(&bytes, 0).0, decode_all(&every, 0).0);
+        } else {
+            assert_eq!(bytes, every, "{permille}");
+            again += encoder.working.recoded;
+        }
+    }
+    // Some of them the estimate took for sizes that take every pass.
+    assert!(again >= 2, "{again}");
+}

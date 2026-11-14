@@ -632,6 +632,18 @@ threshold the last layer will come to, and each block is coded over the
 sets whose estimated slopes lie from two octaves above it to one and a
 half below.
 
+Where the estimates say the size takes every pass of every block, there
+is no threshold to code near, and a layer that takes every pass takes
+each block's last set. One layer over one tile, with no quality cap, is
+then coded as an encode with no size is, each block as its last set
+alone; the allocation says whether the size did take every pass, and
+where it did not the blocks are coded again, over every set. The
+codestream is then the one no size gives. In the textures it was tried
+on that is the image coding every set gives, sample for sample, in a
+thousandth or two more bytes: a set with its refinement passes sometimes
+says in fewer bytes what the set after it says, and the allocation
+takes it where it has both.
+
 Over several layers (`alloc.rs`, `HtSets`), a block is written with one
 set, whole, in one layer, unless asked otherwise: the last layer is
 allocated first, as though alone, and each layer then takes of a block
