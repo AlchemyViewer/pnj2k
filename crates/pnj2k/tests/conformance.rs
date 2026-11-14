@@ -632,15 +632,18 @@ fn class_0_references_match_in_strict_mode() {
 /// transcoded from, the MAGB value its name ends in, the depth Table
 /// C.1bis or C.4bis gives its errors at, and the peak and mean squared
 /// error the table allows each component beyond the Part 1 stream's own;
-/// none for a component it does not list.
+/// none for a component it does not list. One of `mixed` code-blocks holds
+/// Part 1's among its HT ones in a tile-component (derived sets DS0-HM and
+/// DS1-HM), where the others are of HT code-blocks alone (DS0-HT, DS1-HT).
 struct HtCase {
     base: &'static str,
     magb: u8,
     depth: u32,
     extra: &'static [(i64, f64)],
+    mixed: bool,
 }
 
-const HT_CASES: [HtCase; 37] = [
+const HT_CASES: [HtCase; 40] = [
     ht("p0_01", 11, 8, &[]),
     ht("p0_02", 11, 8, &[(1, 0.001)]),
     ht("p0_02", 12, 8, &[]),
@@ -663,6 +666,13 @@ const HT_CASES: [HtCase; 37] = [
     ),
     ht("p0_06", 15, 12, &[(0, 0.0), (0, 0.0), (0, 0.0), (12, 10.0)]),
     ht("p0_06", 18, 12, &[]),
+    hm(
+        "p0_06",
+        11,
+        12,
+        &[(0, 0.0), (0, 0.0), (0, 0.0), (200, 2000.0)],
+    ),
+    hm("p0_06", 18, 12, &[]),
     ht("p0_07", 11, 12, &[(40, 25.0), (40, 25.0), (50, 25.0)]),
     ht("p0_07", 15, 12, &[(2, 0.075), (2, 0.05), (2, 0.075)]),
     ht("p0_07", 16, 12, &[]),
@@ -677,6 +687,7 @@ const HT_CASES: [HtCase; 37] = [
     ht("p0_14", 11, 8, &[]),
     ht("p0_15", 11, 4, &[(17, 0.15)]),
     ht("p0_15", 14, 4, &[]),
+    hm("p0_15", 8, 4, &[]),
     ht("p0_16", 11, 8, &[]),
     ht("p1_01", 11, 8, &[(1, 0.001)]),
     ht("p1_01", 12, 8, &[]),
@@ -701,16 +712,19 @@ const fn ht(base: &'static str, magb: u8, depth: u32, extra: &'static [(i64, f64
         magb,
         depth,
         extra,
+        mixed: false,
     }
 }
 
-/// The BSETs' codestreams of both HT and Part 1 code-blocks in one
-/// tile-component (derived sets DS0-HM and DS1-HM), which pnj2k refuses.
-const HM_STREAMS: [&str; 3] = [
-    "htj2k_bsets_profile0/p0_06_bset/ds0_hm_06_b11.j2k",
-    "htj2k_bsets_profile0/p0_06_bset/ds0_hm_06_b18.j2k",
-    "htj2k_bsets_profile0/p0_15_bset/ds0_hm_15_b8.j2k",
-];
+const fn hm(base: &'static str, magb: u8, depth: u32, extra: &'static [(i64, f64)]) -> HtCase {
+    HtCase {
+        base,
+        magb,
+        depth,
+        extra,
+        mixed: true,
+    }
+}
 
 fn htj2k_dir() -> PathBuf {
     std::env::var_os("PNJ2K_HTJ2K_CONFORMANCE")
@@ -728,7 +742,8 @@ impl HtCase {
 
     fn name(&self) -> String {
         let (profile, number) = (self.profile(), &self.base[3..]);
-        format!("ds{profile}_ht_{number}_b{}", self.magb)
+        let kind = if self.mixed { "hm" } else { "ht" };
+        format!("ds{profile}_{kind}_{number}_b{}", self.magb)
     }
 
     fn read(&self) -> Vec<u8> {
@@ -804,7 +819,8 @@ fn run_ht(mode: Mode) -> Vec<String> {
 ///
 /// A decoder is tested on the stream of each BSET with the largest MAGB
 /// within what it takes (T.803 B.2), and pnj2k's 62 bit-planes take
-/// every one, so these are the last of each BSET. A stream of a smaller
+/// every one, so these are the last of each BSET, of HT code-blocks alone
+/// and of both kinds. A stream of a smaller
 /// MAGB has dropped passes, and its table's allowance for them is the
 /// error over the whole image: `ds0_ht_03_b11` and `ds0_ht_15_b11` drop
 /// theirs from a region of interest that the class 0 reference is cropped
@@ -817,7 +833,7 @@ fn run_ht_class_0(mode: Mode) -> Vec<String> {
     for ht in &HT_CASES {
         if HT_CASES
             .iter()
-            .any(|other| other.base == ht.base && other.magb > ht.magb)
+            .any(|other| other.base == ht.base && other.mixed == ht.mixed && other.magb > ht.magb)
         {
             continue;
         }
@@ -868,12 +884,12 @@ fn htj2k_class_0_references_match_at_reduced_resolution() {
     }
 }
 
-/// The BSETs hold no stream but those of [`HT_CASES`] and [`HM_STREAMS`],
-/// and a stream that mixes code-blocks of both kinds in a tile-component
-/// is refused for what it needs.
+/// The BSETs hold no stream but those of [`HT_CASES`], and those of mixed
+/// code-blocks do hold both kinds: a tile-component whose code-block
+/// style sets bits 6 and 7 (T.814 Table A.4).
 #[test]
 #[ignore = "needs the HTJ2K conformance data: set PNJ2K_HTJ2K_CONFORMANCE"]
-fn htj2k_streams_of_mixed_code_blocks_are_refused() {
+fn htj2k_streams_are_all_listed() {
     let dir = htj2k_dir();
     let mut found = 0;
     for profile in ["0", "1"] {
@@ -889,17 +905,36 @@ fn htj2k_streams_of_mixed_code_blocks_are_refused() {
             }
         }
     }
-    assert_eq!(found, HT_CASES.len() + HM_STREAMS.len());
-    for stream in HM_STREAMS {
-        let data = fs::read(dir.join(stream)).unwrap();
-        assert!(
-            matches!(
-                Codestream::parse(&data, Mode::Lenient),
-                Err(pnj2k::Error::Unsupported(_))
-            ),
-            "{stream}"
-        );
+    assert_eq!(found, HT_CASES.len());
+    for ht in &HT_CASES {
+        let data = ht.read();
+        let styles = main_header_block_styles(&data);
+        assert!(styles.iter().all(|s| s & 0x40 != 0), "{}", ht.name());
+        let mixed = styles.iter().any(|s| s & 0x80 != 0);
+        assert_eq!(mixed, ht.mixed, "{}", ht.name());
     }
+}
+
+/// The code-block styles of a codestream's main header: its COD marker
+/// segment's and those of its COC marker segments (T.800 A.6.1, A.6.2).
+fn main_header_block_styles(data: &[u8]) -> Vec<u8> {
+    let mut styles = Vec::new();
+    let mut components = 0;
+    let mut pos = 2;
+    while pos + 4 <= data.len() {
+        let marker = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let len = usize::from(u16::from_be_bytes([data[pos + 2], data[pos + 3]]));
+        let body = &data[pos + 4..pos + 2 + len];
+        match marker {
+            0xFF51 => components = u16::from_be_bytes([body[34], body[35]]),
+            0xFF52 => styles.push(body[8]),
+            0xFF53 => styles.push(body[if components < 257 { 5 } else { 6 }]),
+            0xFF90 => break,
+            _ => {}
+        }
+        pos += 2 + len;
+    }
+    styles
 }
 
 #[test]

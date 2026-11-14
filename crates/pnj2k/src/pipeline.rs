@@ -443,7 +443,7 @@ fn decode_gathered(
         width: cb.rect.width(),
         height: cb.rect.height(),
         orient: band.orient,
-        style,
+        style: cb.style(style),
         planes,
         contributions: gather,
     };
@@ -511,7 +511,7 @@ impl Needs {
     /// [`decode_block`] decodes it.
     pub(crate) fn room(&self, room: &mut tier1::Room, cb: &CodeBlock, planes: u32, style: u8) {
         let (w, h) = (cb.rect.width(), cb.rect.height());
-        let fast = tier1::goes_fast(w, h, style, planes, self.one_segment);
+        let fast = tier1::goes_fast(w, h, cb.style(style), planes, self.one_segment);
         room.add(w, h, self.bytes, self.segments, fast);
     }
 }

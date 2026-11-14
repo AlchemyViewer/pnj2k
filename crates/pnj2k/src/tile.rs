@@ -218,6 +218,43 @@ pub(crate) struct PrecinctBand {
 /// No contribution: the end of a code-block's list.
 pub(crate) const NONE: u32 = u32::MAX;
 
+/// What a code-block's first codeword segment of bytes says of it, in a
+/// tile-component whose code-blocks are HT ones or may be (T.814 A.4).
+///
+/// An HT code-block's passes before its first HT cleanup pass are
+/// placeholders, which hold no bytes (T.814 B.1), so until a segment holds
+/// some there is nothing to tell. In a tile-component of both kinds of
+/// code-block the same segment tells which this one is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// No segment of it has held bytes. Of T.800's code-blocks alone,
+    /// every code-block stays so.
+    #[default]
+    Unknown,
+    /// It ended with an HT cleanup pass: an HT code-block.
+    Ht,
+    /// It was one of T.800's passes, in a tile-component of both kinds.
+    Part1,
+}
+
+impl CodeBlock {
+    /// The code-block style its bytes are decoded under, of its
+    /// tile-component's `style`: where that allows both kinds of
+    /// code-block (T.814 Table A.4), the flags of its own kind. One no
+    /// segment of bytes has told the kind of holds none, as an HT
+    /// code-block of placeholder passes does.
+    pub(crate) fn style(&self, style: u8) -> u8 {
+        use crate::codestream::block_style::{HT, MIXED, VCAUSAL};
+        if style & MIXED == 0 {
+            style
+        } else if self.kind == Kind::Part1 {
+            style & !(HT | MIXED)
+        } else {
+            style & (HT | VCAUSAL)
+        }
+    }
+}
+
 /// A code-block: its area in its subband, its Tier-2 state and the
 /// contributions packets have given it.
 ///
@@ -243,13 +280,14 @@ pub(crate) struct CodeBlock {
     /// Coding passes its contributions hold (0 where its resolution is not
     /// kept).
     pub(crate) passes: u32,
-    /// Passes in its last codeword segment: 0 for an HT code-block, whose
-    /// segments are told from its passes' places instead (T.814 B.2).
+    /// Passes in its last codeword segment, as T.800's passes lie in them:
+    /// an HT code-block's segments are told from its passes' places
+    /// instead (T.814 B.2), and it counts none here once it is known for
+    /// one.
     pub(crate) segment_passes: u32,
-    /// Whether a packet has given it, an HT code-block, its first HT
-    /// cleanup pass: the passes before that one are placeholders, which
-    /// hold no bytes (T.814 B.1).
-    pub(crate) ht_cleanup: bool,
+    /// Which coder its bytes are for, where its tile-component's style
+    /// leaves that to them.
+    pub(crate) kind: Kind,
     /// Its first and last contributions in [`Tile::contributions`].
     pub(crate) first: u32,
     pub(crate) last: u32,
@@ -266,7 +304,7 @@ impl Default for CodeBlock {
             signalled: 0,
             passes: 0,
             segment_passes: 0,
-            ht_cleanup: false,
+            kind: Kind::Unknown,
             first: NONE,
             last: NONE,
         }

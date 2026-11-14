@@ -424,19 +424,17 @@ fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<Cod
         return Err(invalid("code-block size"));
     }
     // Bit 6 gives HT code-blocks, whose other bits but the vertically
-    // causal one are reserved; with bit 7 a code-block is of either kind,
-    // told apart only by decoding it (T.814 A.4).
+    // causal one are reserved (T.814 Table A.3). With bit 7 a code-block
+    // is of either kind, and T.800's use neither selective arithmetic
+    // coding bypass nor termination on each pass, whose bits are reserved
+    // (Table A.4).
     let block_style = match block_style & (block_style::HT | block_style::MIXED) {
         0 => block_style,
         block_style::HT => block_style & (block_style::HT | block_style::VCAUSAL),
         block_style::MIXED => {
             return Err(Error::Unsupported("code-block style bit 7 (Part 15)"));
         }
-        _ => {
-            return Err(Error::Unsupported(
-                "tile-components of both HT and Part 1 code-blocks (Part 15)",
-            ));
-        }
+        _ => block_style & !(block_style::BYPASS | block_style::TERMALL),
     };
     let reversible = match transform {
         0 => false,
@@ -801,9 +799,11 @@ mod tests {
     }
 
     /// SPcod's bit 6 gives HT code-blocks, of which only the vertically
-    /// causal bit is kept; bit 7, alone or with it, is refused (T.814 A.4).
+    /// causal bit is kept; with bit 7 the code-blocks are of either kind,
+    /// and T.800's keep their flags but bypass and termination on each
+    /// pass; bit 7 alone is refused (T.814 A.4).
     #[test]
-    fn cod_reads_ht_blocks_and_refuses_mixed_ones() {
+    fn cod_reads_ht_and_mixed_blocks() {
         let style = |s: u8| parse_cod(&[0, 0, 0, 1, 0, 5, 4, 4, s, 0], 0).map(|c| c.0.style);
         assert_eq!(style(0x40).unwrap().block_style, block_style::HT);
         assert_eq!(
@@ -813,7 +813,11 @@ mod tests {
         // Table A.3's reserved bits change nothing.
         assert_eq!(style(0x77).unwrap().block_style, block_style::HT);
         assert!(matches!(style(0x80), Err(Error::Unsupported(_))));
-        assert!(matches!(style(0xC0), Err(Error::Unsupported(_))));
+        let both = block_style::HT | block_style::MIXED;
+        assert_eq!(style(0xC0).unwrap().block_style, both);
+        // Table A.4's reserved bits change nothing either.
+        assert_eq!(style(0xC5).unwrap().block_style, both);
+        assert_eq!(style(0xFF).unwrap().block_style, 0xFA);
     }
 
     /// CAP holds a Ccap for each part its Pcap flags, Part 15's the

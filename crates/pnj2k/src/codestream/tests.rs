@@ -2442,7 +2442,8 @@ fn part_2_values_in_part_1_segments_are_refused() {
 /// Code-block style bit 6, which T.814 takes for its block coder, is read
 /// in a COD or a COC, in a main header or a tile-part's, and warned of
 /// where neither Rsiz nor a CAP marker segment declares it (T.814 A.2,
-/// A.3). Bit 7, which mixes HT code-blocks with Part 1's, is refused.
+/// A.3). So it is with bit 7, which lets a tile-component hold Part 1's
+/// code-blocks among its HT ones; bit 7 alone is refused.
 #[test]
 fn part_15_code_block_styles_are_read_or_refused() {
     let headers = |style: u8| {
@@ -2455,26 +2456,21 @@ fn part_15_code_block_styles_are_read_or_refused() {
             codestream(1, &BOTH, &[(markers::COC, &coc)]),
         ]
     };
-    for b in headers(0x40) {
-        let cs = lenient(&b);
-        assert_eq!(cs.warnings(), [Warning::HtNotDeclared]);
-        let style = cs.tile_params(0).comps[0].style.block_style;
-        assert_eq!(style, block_style::HT);
-        assert!(matches!(
-            Codestream::parse(&b, Mode::Strict),
-            Err(Error::Strict(Warning::HtNotDeclared))
-        ));
-    }
-    for (style, what) in [
-        (0x80, "code-block style bit 7 (Part 15)"),
-        (
-            0xC0,
-            "tile-components of both HT and Part 1 code-blocks (Part 15)",
-        ),
-    ] {
-        for b in headers(style) {
-            assert_eq!(refused(&b), Error::Unsupported(what), "{style:#04X}");
+    for given in [0x40, 0xC0] {
+        for b in headers(given) {
+            let cs = lenient(&b);
+            assert_eq!(cs.warnings(), [Warning::HtNotDeclared]);
+            let style = cs.tile_params(0).comps[0].style.block_style;
+            assert_eq!(style, given);
+            assert!(matches!(
+                Codestream::parse(&b, Mode::Strict),
+                Err(Error::Strict(Warning::HtNotDeclared))
+            ));
         }
+    }
+    for b in headers(0x80) {
+        let what = "code-block style bit 7 (Part 15)";
+        assert_eq!(refused(&b), Error::Unsupported(what));
     }
 }
 
