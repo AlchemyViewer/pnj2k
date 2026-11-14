@@ -243,12 +243,13 @@ pub(crate) struct CodeBlock {
     /// Coding passes its contributions hold (0 where its resolution is not
     /// kept).
     pub(crate) passes: u32,
-    /// Passes in its last codeword segment. An HT code-block's segments
-    /// are told from its passes' places instead (T.814 B.2), and it holds
-    /// 1 here once a packet has given it its first HT cleanup pass, 0
-    /// before: the passes before that one are placeholders, which hold no
-    /// bytes (B.1).
+    /// Passes in its last codeword segment: 0 for an HT code-block, whose
+    /// segments are told from its passes' places instead (T.814 B.2).
     pub(crate) segment_passes: u32,
+    /// Whether a packet has given it, an HT code-block, its first HT
+    /// cleanup pass: the passes before that one are placeholders, which
+    /// hold no bytes (T.814 B.1).
+    pub(crate) ht_cleanup: bool,
     /// Its first and last contributions in [`Tile::contributions`].
     pub(crate) first: u32,
     pub(crate) last: u32,
@@ -265,6 +266,7 @@ impl Default for CodeBlock {
             signalled: 0,
             passes: 0,
             segment_passes: 0,
+            ht_cleanup: false,
             first: NONE,
             last: NONE,
         }

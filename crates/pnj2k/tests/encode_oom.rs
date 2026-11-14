@@ -112,10 +112,10 @@ fn case(name: &str) -> (Option<EncodeParams>, usize) {
             (WIDTH as usize + 1) * (HEIGHT as usize + 1) * size_of::<u32>(),
         ),
         // A tile's code-blocks as it is laid out: 4 by 4 samples over
-        // four components of one resolution, 40 bytes each.
+        // four components of one resolution, 44 bytes each.
         "layout" => (
             lossless.levels(0).code_blocks(4, 4),
-            WIDTH.div_ceil(4) as usize * HEIGHT.div_ceil(4) as usize * 4 * 40,
+            WIDTH.div_ceil(4) as usize * HEIGHT.div_ceil(4) as usize * 4 * 44,
         ),
         "resize" | "resize_linear" => {
             let size = if name == "resize" {

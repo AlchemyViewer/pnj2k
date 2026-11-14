@@ -1143,7 +1143,7 @@ impl Reader<'_, '_> {
                     let mut done = cb.signalled;
                     let mut left = passes;
                     let ht = style & block_style::HT != 0;
-                    let mut ht_cleanup = cb.segment_passes != 0;
+                    let mut ht_cleanup = cb.ht_cleanup;
                     if ht && !ht_cleanup {
                         // No HT cleanup pass has come yet: the passes
                         // before the first are placeholders, three to a
@@ -1211,9 +1211,7 @@ impl Reader<'_, '_> {
                     cb.included = true;
                     cb.lblock = lblock as u8;
                     cb.zero_planes = zero as u8;
-                    if ht {
-                        cb.segment_passes = u32::from(ht_cleanup);
-                    }
+                    cb.ht_cleanup = ht_cleanup;
                     cb.signalled = done;
                     self.s.entries.push(Entry {
                         block: index,
@@ -2502,7 +2500,8 @@ mod tests {
             .map(|c| c.new_segment)
             .collect();
         assert_eq!(begins, [true, false, true, false, true, true]);
-        assert_eq!((cb.passes, cb.lblock, cb.segment_passes), (8, 3, 1));
+        assert_eq!((cb.passes, cb.lblock, cb.ht_cleanup), (8, 3, true));
+        assert_eq!(cb.segment_passes, 0);
     }
 
     /// Before an HT code-block's first cleanup pass, bytes in passes of
