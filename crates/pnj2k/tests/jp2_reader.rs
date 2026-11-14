@@ -7,6 +7,13 @@
 //! TIFF images, uncompressed or LZW-compressed with the horizontal
 //! predictor, read by the small reader below; a greyscale decode is
 //! compared with each of their channels.
+//!
+//! And G.5, the JPH reader test: the JPH files, of which the first nine
+//! are the JP2 files with their codestreams transcoded to HTJ2K and are
+//! held to the same reference images, and the tenth, of channels that
+//! are an application's own, to its components' references.
+//! `PNJ2K_HTJ2K_CONFORMANCE` names a clone of the JPEG committee's HTJ2K
+//! test codestreams, which hold them.
 
 use std::path::PathBuf;
 
@@ -300,6 +307,143 @@ fn regions_of_an_upsampled_decode_are_the_whole_cropped() {
             assert_eq!(buf, want);
         }
     }
+}
+
+/// The JPH files: each file's number and the BMAGB values its HTJ2K
+/// codestream comes in, the last of them a transcoding that lost nothing
+/// (T.803 G.5.1).
+const JPH_FILES: [(usize, &[u8]); 10] = [
+    (1, &[11, 12]),
+    (2, &[11, 12]),
+    (3, &[11, 12]),
+    (4, &[11, 12]),
+    (5, &[11, 12]),
+    (6, &[11, 15]),
+    (7, &[11, 15, 19]),
+    (8, &[11]),
+    (9, &[11, 12]),
+    (10, &[11, 12]),
+];
+
+fn htj2k_dir() -> PathBuf {
+    std::env::var_os("PNJ2K_HTJ2K_CONFORMANCE")
+        .map(PathBuf::from)
+        .expect(
+            "set PNJ2K_HTJ2K_CONFORMANCE to a clone of https://gitlab.com/wg1/htj2k-codestreams",
+        )
+}
+
+/// A binary PGM image of 8-bit samples: its width, height and samples.
+fn read_pgm(data: &[u8]) -> (u32, u32, &[u8]) {
+    let mut fields = data.splitn(4, u8::is_ascii_whitespace);
+    assert_eq!(fields.next(), Some(&b"P5"[..]));
+    let mut number = || -> u32 {
+        let field = fields.next().expect("a PGM header");
+        std::str::from_utf8(field).unwrap().parse().unwrap()
+    };
+    let (width, height) = (number(), number());
+    let rest = fields.next().expect("a PGM header");
+    let end = rest.iter().position(u8::is_ascii_whitespace).unwrap();
+    assert_eq!(&rest[..end], b"255");
+    (width, height, &rest[end + 1..])
+}
+
+/// T.803 G.5: every JPH file is a JPH file, parses in strict mode and
+/// decodes. Of the first nine, the one whose codestream lost nothing in
+/// its transcoding converts to sRGB within Table G.1's peak error of the
+/// JP2 file's reference image, as the JP2 file does. The tenth has no
+/// colour specification: its four colour channels are an application's
+/// own, with component registration offsets that lay them out as a Bayer
+/// pattern, and its fifth is opacity. Its components are their
+/// references exactly.
+#[test]
+#[ignore = "needs the HTJ2K conformance data: set PNJ2K_HTJ2K_CONFORMANCE"]
+fn jph_files_parse_and_decode_to_their_references() {
+    let dir = htj2k_dir();
+    let mut decoder = Decoder::new();
+    let mut failures = Vec::new();
+    for (n, variants) in JPH_FILES {
+        for (v, &b) in variants.iter().enumerate() {
+            let name = format!("file{n}_b{b}.jph");
+            let path = dir.join("testfiles_jph").join(&name);
+            let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let cs = match Codestream::parse(&data, Mode::Strict) {
+                Ok(cs) => cs,
+                Err(e) => {
+                    failures.push(format!("{name}: {e}"));
+                    continue;
+                }
+            };
+            let header = cs.jp2_header().expect("a JP2 header");
+            assert!(header.jph, "{name}");
+            assert_eq!(cs.info().profile & 0x4000, 0x4000, "{name}");
+            let exact = v + 1 == variants.len();
+            if n == 10 {
+                // No colour specification, and channels of an
+                // application's own colours and of opacity.
+                assert!(
+                    header.colour.is_empty() && header.colourspace_unknown,
+                    "{name}"
+                );
+                let mut kinds: Vec<(u16, u16)> = header
+                    .channels
+                    .iter()
+                    .map(|c| (c.channel, c.kind))
+                    .collect();
+                kinds.sort_unstable();
+                assert_eq!(kinds, [(0, 3), (1, 3), (2, 3), (3, 3), (4, 1)], "{name}");
+                assert!(cs.registration().iter().any(|&r| r != (0, 0)), "{name}");
+                let planes = decoder.decode_planes(&cs, &data, &DecodeRequest::new());
+                let planes = planes.unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(planes.planes().len(), 5, "{name}");
+                for (c, plane) in planes.planes().iter().enumerate() {
+                    let reference = dir.join(format!("reference_jph/jph_10_{c}.pgm"));
+                    let reference = std::fs::read(&reference).unwrap();
+                    let (width, height, want) = read_pgm(&reference);
+                    assert_eq!((plane.width(), plane.height()), (width, height), "{name}");
+                    let got: Vec<i64> = (0..height)
+                        .flat_map(|y| (0..width).map(move |x| (x, y)))
+                        .map(|(x, y)| plane.get(x, y))
+                        .collect();
+                    let same = got.iter().zip(want).all(|(&g, &w)| g == i64::from(w));
+                    if exact && !same {
+                        failures.push(format!("{name}: component {c} is not its reference"));
+                    }
+                }
+                continue;
+            }
+            let channels = CHANNELS[n - 1];
+            let format = if channels == 3 {
+                PixelFormat::Rgb8
+            } else {
+                PixelFormat::Gray8
+            };
+            let req = DecodeRequest::new()
+                .fixed_point(false)
+                .srgb(true)
+                .format(format);
+            let image = match decoder.decode(&cs, &data, &req) {
+                Ok(image) => image,
+                Err(e) => {
+                    failures.push(format!("{name}: {e}"));
+                    continue;
+                }
+            };
+            let reference = dir.join(format!("reference_jp2/jp2_{n}.tif"));
+            let want = read_tiff(&std::fs::read(&reference).unwrap());
+            assert_eq!(
+                (image.width(), image.height()),
+                (want.width, want.height),
+                "{name}"
+            );
+            let (peak, mse) = compare(image.as_u8().unwrap(), channels, &want);
+            println!("{name}: peak {peak}, mse {mse:.4}");
+            if exact && peak > PEAK {
+                failures.push(format!("{name}: peak {peak}, over {PEAK}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The reader takes what TIFF's LZW and predictor make of a few bytes.

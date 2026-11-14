@@ -12,7 +12,11 @@
 //! IEC 61966-2-1 matrix and curve produce sRGB. A monochrome profile's grey
 //! curve gives luminance, which the sRGB curve encodes. See J.8.3.
 //! Arithmetic uses `f64`, with one final rounding to the output depth.
+//!
+//! A JPH file's parameterised colour space, Rec. ITU-T H.273's code
+//! points (T.814 D.4.3), converts as `cicp` says.
 
+mod cicp;
 mod icc;
 
 use crate::output::{self, Plane, Samples};
@@ -33,6 +37,8 @@ pub(crate) enum Conversion {
     Sycc,
     /// A restricted ICC profile.
     Icc(Box<icc::Profile>),
+    /// A JPH file's parameterised colour space (T.814 D.4.3).
+    Parameterised(Box<cicp::Cicp>),
 }
 
 /// The value of sYCC's chroma channels where they carry no colour, on its
@@ -210,25 +216,31 @@ impl Conversion {
         let Some(colour) = header.and_then(|h| h.colour.first()) else {
             return Ok(Self::Unspecified);
         };
-        match colour {
-            // sRGB by name, or by its code points: BT.709's primaries,
-            // sRGB's transfer and no matrix, over the samples' whole range.
-            Colour::Enumerated(16)
-            | Colour::Parameterised {
-                primaries: 1,
-                transfer: 13,
-                matrix: 0,
-                full_range: true,
-            } => Ok(Self::Srgb(3)),
+        match *colour {
+            Colour::Enumerated(16) => Ok(Self::Srgb(3)),
             Colour::Enumerated(17) => Ok(Self::Srgb(1)),
             Colour::Enumerated(18) => Ok(Self::Sycc),
             Colour::Enumerated(_) => Err(Error::Unsupported(
                 "enumerated colour spaces other than sRGB, greyscale and sYCC (T.800 Table I.10)",
             )),
-            Colour::Icc(bytes) => icc::parse(bytes).map(|p| Self::Icc(Box::new(p))),
-            Colour::Parameterised { .. } => Err(Error::Unsupported(
-                "parameterised colour spaces other than sRGB (T.814 D.4.3)",
-            )),
+            Colour::Icc(ref bytes) => icc::parse(bytes).map(|p| Self::Icc(Box::new(p))),
+            Colour::Parameterised {
+                primaries,
+                transfer,
+                matrix,
+                full_range,
+            } => {
+                // One channel is luma alone, whatever the matrix.
+                let grey = header.is_some_and(|h| h.components == 1 && h.palette.is_none());
+                let space = cicp::Cicp::new(primaries, transfer, matrix, full_range, grey)?;
+                // sRGB by its code points: BT.709's primaries, sRGB's
+                // transfer and no matrix, over the samples' whole range.
+                Ok(if space.is_srgb() {
+                    Self::Srgb(space.colours)
+                } else {
+                    Self::Parameterised(Box::new(space))
+                })
+            }
         }
     }
 
@@ -242,6 +254,7 @@ impl Conversion {
                 icc::Profile::Grey(_) => 1,
                 icc::Profile::Matrix { .. } => 3,
             },
+            Self::Parameterised(p) => p.colours,
         }
     }
 
@@ -360,6 +373,39 @@ impl Conversion {
                     vec![r, g, b]
                 }
             },
+            Self::Parameterised(space) => {
+                // Each channel's signal: its code value from that of a
+                // signal of zero, over those a signal of one lies above
+                // it. A signed sample's code value is its own from the
+                // middle of the channel's range.
+                let signal = |c: usize, i: usize| {
+                    let p = &planes[c];
+                    let (zero, one) = space.range(c, p.precision);
+                    let middle = if p.signed {
+                        f64::from(i32::from(p.precision) - 1).exp2()
+                    } else {
+                        0.0
+                    };
+                    (value(p, i) + middle - zero) / one
+                };
+                if n == 1 {
+                    let mut v = output::filled(len, 0)?;
+                    for (i, s) in v.iter_mut().enumerate() {
+                        *s = quantise(space.grey(signal(0, i)), bits);
+                    }
+                    vec![v]
+                } else {
+                    let [mut r, mut g, mut b] = three()?;
+                    let out = r.iter_mut().zip(g.iter_mut()).zip(b.iter_mut());
+                    for (i, ((r, g), b)) in out.enumerate() {
+                        let rgb = space.srgb([signal(0, i), signal(1, i), signal(2, i)]);
+                        *r = quantise(rgb[0], bits);
+                        *g = quantise(rgb[1], bits);
+                        *b = quantise(rgb[2], bits);
+                    }
+                    vec![r, g, b]
+                }
+            }
         };
         for (p, v) in planes.iter_mut().zip(out) {
             *p = p.with_samples(v, bits);
@@ -611,5 +657,189 @@ mod tests {
             Conversion::of(Some(&broken)),
             Err(Error::Invalid { .. })
         ));
+    }
+
+    /// A parameterised colour space of `primaries`, `transfer` and
+    /// `matrix` (H.273's code points), converted from the three 8-bit
+    /// channels given, over their whole range or the narrow one.
+    fn parameterised(
+        (primaries, transfer, matrix): (u16, u16, u16),
+        full_range: bool,
+        channels: [&[i32]; 3],
+    ) -> Vec<Vec<i64>> {
+        let header = Jp2Header {
+            components: 3,
+            colour: vec![Colour::Parameterised {
+                primaries,
+                transfer,
+                matrix,
+                full_range,
+            }],
+            ..Jp2Header::default()
+        };
+        let conversion = Conversion::of(Some(&header)).unwrap();
+        let mut planes = channels.map(|c| plane(c, 8, false)).to_vec();
+        conversion.convert(&mut planes, 8).unwrap();
+        planes.iter().map(samples).collect()
+    }
+
+    /// sRGB by its code points is left as it is, and so is its greyscale;
+    /// what the module does not convert is unsupported.
+    #[test]
+    fn srgbs_code_points_need_no_conversion() {
+        let space = |components: u16, (primaries, transfer, matrix): (u16, u16, u16)| {
+            let header = Jp2Header {
+                components,
+                colour: vec![Colour::Parameterised {
+                    primaries,
+                    transfer,
+                    matrix,
+                    full_range: true,
+                }],
+                ..Jp2Header::default()
+            };
+            Conversion::of(Some(&header))
+        };
+        assert_eq!(space(3, (1, 13, 0)), Ok(Conversion::Srgb(3)));
+        assert_eq!(space(1, (1, 13, 0)), Ok(Conversion::Srgb(1)));
+        // One channel is luma, whose matrix says nothing of it.
+        assert_eq!(space(1, (1, 13, 5)), Ok(Conversion::Srgb(1)));
+        assert!(matches!(
+            space(3, (1, 13, 5)),
+            Ok(Conversion::Parameterised(_))
+        ));
+        // Unspecified code points, high dynamic range, constant luminance.
+        for unsupported in [
+            (2, 13, 0),
+            (1, 2, 0),
+            (1, 13, 2),
+            (9, 16, 9),
+            (9, 18, 9),
+            (9, 14, 10),
+        ] {
+            assert!(
+                matches!(space(3, unsupported), Err(Error::Unsupported(_))),
+                "{unsupported:?}"
+            );
+        }
+    }
+
+    /// Luma and colour differences come back to red, green and blue by
+    /// the matrix coefficients' weights, over the whole range and over
+    /// video's narrow one (H.273 8.3): here the colours of BT.709 and
+    /// BT.601, under sRGB's transfer so that the matrix alone shows.
+    #[test]
+    fn matrix_coefficients_and_range_give_red_green_and_blue() {
+        // White, black, mid grey, and red: Y = Kr, Cb = -Kr / (2 (1 -
+        // Kb)), Cr = 1/2.
+        let code = |signal: f64, zero: f64, one: f64| (zero + signal * one).round() as i32;
+        for (matrix, kr, kb) in [(1, 0.2126, 0.0722), (5, 0.299, 0.114), (6, 0.299, 0.114)] {
+            let red = [kr, -kr / (2.0 * (1.0 - kb)), 0.5];
+            for full in [true, false] {
+                let (y0, y1, c0, c1) = if full {
+                    (0.0, 255.0, 128.0, 255.0)
+                } else {
+                    (16.0, 219.0, 128.0, 224.0)
+                };
+                let colours = [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.5, 0.0, 0.0], red];
+                let y: Vec<i32> = colours.iter().map(|c| code(c[0], y0, y1)).collect();
+                let cb: Vec<i32> = colours.iter().map(|c| code(c[1], c0, c1)).collect();
+                let cr: Vec<i32> = colours.iter().map(|c| code(c[2], c0, c1)).collect();
+                let out = parameterised((1, 13, matrix), full, [&y, &cb, &cr]);
+                let at = format!("matrix {matrix}, full range {full}: {out:?}");
+                let near = |got: i64, want: i64| (got - want).abs() <= 1;
+                for c in &out {
+                    assert!(near(c[0], 255) && c[1] == 0, "{at}");
+                    assert!(near(c[2], 128), "{at}");
+                }
+                assert!(
+                    near(out[0][3], 255) && out[1][3] <= 2 && out[2][3] <= 2,
+                    "{at}"
+                );
+            }
+        }
+    }
+
+    /// The transfer characteristics come back to linear light and go out
+    /// by sRGB's: a mid grey of BT.709's curve, of a gamma of 2.2 and of
+    /// linear light, each where the two curves put it.
+    #[test]
+    fn transfer_characteristics_are_undone_and_srgbs_applied() {
+        let grey = |transfer: u16| parameterised((1, transfer, 0), true, [&[128], &[128], &[128]]);
+        let v: f64 = 128.0 / 255.0;
+        let expect = |linear: f64| (encode_srgb(linear) * 255.0).round() as i64;
+        // BT.709: v = 1.099 l^0.45 - 0.099.
+        let bt709 = expect(((v + 0.099) / 1.099).powf(1.0 / 0.45));
+        assert_eq!(bt709, 140);
+        for transfer in [1, 6, 14, 15] {
+            assert_eq!(grey(transfer), vec![vec![bt709]; 3], "{transfer}");
+        }
+        assert_eq!(grey(4), vec![vec![expect(v.powf(2.2))]; 3]);
+        assert_eq!(grey(5), vec![vec![expect(v.powf(2.8))]; 3]);
+        assert_eq!(grey(8), vec![vec![expect(v)]; 3]);
+        assert_eq!(grey(8)[0][0], 188);
+        // Black and white stay where they are under any of them.
+        for transfer in [1, 4, 5, 7, 8, 13] {
+            let ends = parameterised((1, transfer, 0), true, [&[0, 255], &[0, 255], &[0, 255]]);
+            assert_eq!(ends, vec![vec![0, 255]; 3], "{transfer}");
+        }
+    }
+
+    /// Primaries wider than sRGB's come into it by way of XYZ: white
+    /// stays white and grey grey, whatever the primaries' own white, and
+    /// a primary sRGB cannot show is clipped to what it can.
+    #[test]
+    fn primaries_convert_through_their_white() {
+        for primaries in [4, 5, 6, 7, 8, 9, 11, 12, 22] {
+            let out = parameterised(
+                (primaries, 13, 0),
+                true,
+                [&[255, 128, 0, 255], &[255, 128, 0, 0], &[255, 128, 0, 0]],
+            );
+            let at = format!("primaries {primaries}: {out:?}");
+            for c in &out {
+                assert!((c[0] - 255).abs() <= 1, "{at}");
+                assert!((c[1] - 128).abs() <= 1, "{at}");
+                assert_eq!(c[2], 0, "{at}");
+            }
+            // Their red is red: as sRGB's, or a little inside or outside
+            // of it.
+            assert!(
+                out[0][3] >= 240 && out[1][3] <= 40 && out[2][3] <= 40,
+                "{at}"
+            );
+        }
+        // BT.2020's and P3's reds lie outside sRGB: no green or blue left.
+        for primaries in [9, 12] {
+            let red = parameterised((primaries, 13, 0), true, [&[255], &[0], &[0]]);
+            assert_eq!(red, [[255], [0], [0]], "{primaries}");
+        }
+        // And sRGB's own green, in BT.2020's primaries, comes back as it.
+        let m = cicp_matrix_to_bt2020();
+        let green = apply(&m, [0.0, 1.0, 0.0]).map(|v| (encode_srgb(v) * 255.0).round() as i32);
+        let out = parameterised((9, 13, 0), true, [&[green[0]], &[green[1]], &[green[2]]]);
+        assert!(
+            out[0][0] <= 3 && out[1][0] >= 252 && out[2][0] <= 3,
+            "{out:?}"
+        );
+    }
+
+    /// Linear sRGB to linear BT.2020, from the chromaticities of each.
+    fn cicp_matrix_to_bt2020() -> Matrix {
+        let xyz = |x: f64, y: f64| [x / y, 1.0, (1.0 - x - y) / y];
+        let to_xyz = |c: [(f64, f64); 4]| {
+            let [r, g, b] = [
+                xyz(c[0].0, c[0].1),
+                xyz(c[1].0, c[1].1),
+                xyz(c[2].0, c[2].1),
+            ];
+            let columns = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
+            let scale = apply(&invert(&columns), xyz(c[3].0, c[3].1));
+            columns.map(|row| [row[0] * scale[0], row[1] * scale[1], row[2] * scale[2]])
+        };
+        let white = (0.3127, 0.3290);
+        let srgb = to_xyz([(0.64, 0.33), (0.30, 0.60), (0.15, 0.06), white]);
+        let bt2020 = to_xyz([(0.708, 0.292), (0.170, 0.797), (0.131, 0.046), white]);
+        mul(&invert(&bt2020), &srgb)
     }
 }
