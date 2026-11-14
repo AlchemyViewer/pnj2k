@@ -152,9 +152,10 @@ impl BlockStyle {
     /// HT code-blocks: High-Throughput JPEG 2000's block coder (T.814) in
     /// place of Part 1's, several times faster to code and decode for a
     /// few percent more bytes. The codestream is then an HTJ2K one, which
-    /// a decoder of Part 1 alone does not read. It takes one quality
-    /// layer, and of the other flags only
-    /// [`VERTICALLY_CAUSAL`](Self::VERTICALLY_CAUSAL).
+    /// a decoder of Part 1 alone does not read. Of the other flags it
+    /// takes only [`VERTICALLY_CAUSAL`](Self::VERTICALLY_CAUSAL), and
+    /// over several quality layers its code-blocks are written as
+    /// [`HtSets`] says.
     pub const HT: Self = Self(0x40);
 
     /// The flags as the COD marker segment's code-block style byte has
@@ -241,9 +242,43 @@ impl BitOrAssign for Markers {
     }
 }
 
+/// How HT code-blocks ([`BlockStyle::HT`]) are written over several
+/// quality layers.
+///
+/// An HT code-block's passes come in HT sets of three, a cleanup pass and
+/// two refinement passes, and each set codes the block over again, down
+/// to its own bit-plane (T.814 Annex B): a decoder takes one. Part 1's
+/// passes each add to the last, so its layers cost nothing; HT's do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HtSets {
+    /// One HT set to a code-block, in one layer: the set and the passes
+    /// of it that the last layer leaves the block with, sent in the first
+    /// layer they are worth their bytes to. No byte is coded twice, and
+    /// the last layer is as good as one layer of its size; a layer before
+    /// it holds the code-blocks most worth their bytes, as they will be,
+    /// and nothing of the rest. Every HTJ2K decoder reads it: OpenJPEG
+    /// and the reference software read an HT code-block from one packet.
+    #[default]
+    Single,
+    /// A layer may add to a code-block the refinement passes of its HT
+    /// set, or send it another set where what that adds is worth the
+    /// whole set's bytes: each layer is then nearer the best image for
+    /// its size, and each after the first the poorer for the sets before
+    /// it. A code-block's first packet gives the bit-planes its set skips
+    /// as placeholder passes (T.814 B.1). Few decoders read more than
+    /// one HT set of a code-block.
+    Multiple,
+}
+
 /// What the codestream declares it keeps to, in SIZ's Rsiz (T.800 Table
 /// A.10). An encode checks the codestream against what it declares and
 /// refuses parameters that break it.
+///
+/// A codestream of HT code-blocks ([`BlockStyle::HT`]) declares Part 15 in
+/// Rsiz instead, and names a profile as that of the Part 1 codestream it
+/// corresponds to, in a CPF marker segment (T.814 A.6): it keeps to the
+/// profile's restrictions all the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Profile {
@@ -558,6 +593,7 @@ pub struct EncodeParams {
     pub(crate) colour_transform: Option<bool>,
     pub(crate) code_blocks: (u32, u32),
     pub(crate) block_style: BlockStyle,
+    pub(crate) ht_sets: HtSets,
     pub(crate) precincts: Vec<(u8, u8)>,
     pub(crate) quantisation: Quantisation,
     /// Per-component overrides, sorted by component, each once.
@@ -611,6 +647,7 @@ impl EncodeParams {
             colour_transform: None,
             code_blocks: (64, 64),
             block_style: BlockStyle::NONE,
+            ht_sets: HtSets::Single,
             precincts: Vec::new(),
             quantisation: Quantisation::new(),
             components: Vec::new(),
@@ -774,6 +811,14 @@ impl EncodeParamsBuilder {
     #[must_use]
     pub fn block_style(mut self, style: BlockStyle) -> Self {
         self.params.block_style = style;
+        self
+    }
+
+    /// How HT code-blocks are written over several quality layers: one HT
+    /// set each unless told otherwise.
+    #[must_use]
+    pub fn ht_sets(mut self, sets: HtSets) -> Self {
+        self.params.ht_sets = sets;
         self
     }
 
@@ -1141,9 +1186,6 @@ impl EncodeParams {
                 return bad(
                     "HT code-blocks with a flag other than vertically causal contexts".to_owned(),
                 );
-            }
-            if self.profile != Profile::Unrestricted {
-                return bad("HT code-blocks under Profile 0 or Profile 1".to_owned());
             }
         }
         // A codestream uses one or the other (T.800 Table A.2, note c).

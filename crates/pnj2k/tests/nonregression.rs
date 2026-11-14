@@ -105,7 +105,6 @@ const EXPECTED: &[(&str, &str, &[&str])] = &[
             "edf_c2_20.jp2",
             "issue400.jp2",
             "issue495.jp2",
-            "issue775.j2k",
             "issue820.jp2",
         ],
     ),
@@ -182,6 +181,7 @@ const EXPECTED: &[(&str, &str, &[&str])] = &[
         &[
             "4241ac039aba57e6a9c948d519d94216_asan_heap-oob_14650f2_7469_602.jp2",
             "dwt_interleave_h.gsr105.jp2",
+            "issue775.j2k",
             "issue775-2.j2k",
             "v4dwt_interleave_h.gsr105.j2k",
         ],

@@ -1,6 +1,6 @@
 //! What a codestream's main header says, read without allocating.
 
-use super::markers::{COD, SIZ, SOC};
+use super::markers::{COD, CPF, SIZ, SOC};
 use super::reader::u16_at;
 use super::segments::{Progression, check_siz};
 use super::{MainHeader, Marker, jp2};
@@ -56,6 +56,13 @@ pub struct Info {
     /// to 11, and bit 14 a capabilities (CAP) marker segment. A codestream
     /// that flags a Part 2 capability is refused.
     pub profile: u16,
+    /// For an HTJ2K codestream (bit 14 of [`profile`](Self::profile)) that
+    /// says so in a CPF marker segment (T.814 A.6), the profile of the
+    /// Part 1 codestream it corresponds to, as that codestream's Rsiz
+    /// would give it: 1 and 2 for Profiles 0 and 1. It is reported and not
+    /// checked: a parse holds a codestream to the profile its own Rsiz
+    /// declares.
+    pub corresponding_profile: Option<u32>,
     /// Whether the data is a JP2 file rather than a raw codestream.
     pub jp2: bool,
 }
@@ -149,6 +156,7 @@ fn main_header_info(data: &[u8], start: usize, jp2: bool, limits: &Limits) -> Re
         signed |= c.signed;
         subsampled |= c.dx != 1 || c.dy != 1;
     }
+    let mut cpf = None;
     let (body, pos) = loop {
         match header.next()? {
             Marker::Segment {
@@ -157,6 +165,10 @@ fn main_header_info(data: &[u8], start: usize, jp2: bool, limits: &Limits) -> Re
                 pos,
                 ..
             } => break (body, pos),
+            // The first that holds a number, as a parse takes it.
+            Marker::Segment {
+                code: CPF, body, ..
+            } => cpf = cpf.or_else(|| super::segments::parse_cpf(body)),
             Marker::Segment { .. } | Marker::Unexpected { .. } => {}
             Marker::End => {
                 return Err(Error::Invalid {
@@ -188,6 +200,7 @@ fn main_header_info(data: &[u8], start: usize, jp2: bool, limits: &Limits) -> Re
         code_block_width: 1 << cod.style.xcb,
         code_block_height: 1 << cod.style.ycb,
         profile: siz.rsiz,
+        corresponding_profile: cpf,
         jp2,
     })
 }

@@ -30,9 +30,9 @@ pub use encoder::Report;
 #[doc(inline)]
 pub use encoder::{
     BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, EncodeParams,
-    EncodeParamsBuilder, Encoder, ImageRef, ImageRef16, Jp2, Layer, Layers, Markers, Profile,
-    ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts, Tiles,
-    Weighting, resize,
+    EncodeParamsBuilder, Encoder, HtSets, ImageRef, ImageRef16, Jp2, Layer, Layers, Markers,
+    Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts,
+    Tiles, Weighting, resize,
 };
 #[doc(inline)]
 pub use error::{Error, Mode, Warning};

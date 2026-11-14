@@ -29,8 +29,8 @@ mod write;
 
 pub use jp2::Jp2;
 pub use params::{
-    BlockStyle, ComponentParams, Content, EncodeParams, EncodeParamsBuilder, ImageRef, Layer,
-    Layers, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
+    BlockStyle, ComponentParams, Content, EncodeParams, EncodeParamsBuilder, HtSets, ImageRef,
+    Layer, Layers, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
     TileAllocation, TileParts, Tiles, Weighting,
 };
 pub use source::{ComponentRef, ComponentSamples, Components, ImageRef16};
@@ -779,6 +779,7 @@ impl Working {
             layers,
             tlm: params.markers.contains(Markers::TLM),
             ppt: params.markers.contains(Markers::PPT),
+            ht_sets: layers > 1 && params.ht_sets == HtSets::Multiple,
         };
         let done = self
             .alloc
@@ -828,6 +829,7 @@ impl Working {
             layers,
             tlm: params.markers.contains(Markers::TLM),
             ppt: params.markers.contains(Markers::PPT),
+            ht_sets: layers > 1 && params.ht_sets == HtSets::Multiple,
         };
         out.clear();
         self.alloc.start(params);

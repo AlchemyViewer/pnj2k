@@ -33,6 +33,8 @@ pub(crate) struct Case {
     /// Whether a region of interest shifts code-blocks coded with the
     /// arithmetic coder's bypass.
     pub(crate) bypass_roi: bool,
+    /// Whether a region of interest shifts HT code-blocks.
+    pub(crate) ht_roi: bool,
 }
 
 /// The image a case encodes.
@@ -421,7 +423,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
             any::<bool>(),
         ),
         (
-            0u8..64,
+            0u8..96,
             proptest::option::weighted(
                 0.25,
                 ((0u32..70, 0u32..70, 1u32..40, 1u32..40), any::<bool>()),
@@ -476,6 +478,10 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                     .get((bits >> 5 & 7) as usize)
                     .copied()
                     .unwrap_or(Profile::Unrestricted);
+                // One style in three is HT code-blocks (T.814), which take
+                // the vertically causal flag alone.
+                let ht = style >= 64;
+                let style = if ht { 0x40 | style & 8 } else { style };
                 let mut p = EncodeParams::builder()
                     .levels(levels)
                     .code_blocks(bw, bh)
@@ -496,7 +502,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                     )
                     .markers(markers)
                     .profile(profile)
-                    .block_style(BlockStyle::from_bits(style).expect("six flags"))
+                    .block_style(BlockStyle::from_bits(style).expect("a style"))
                     .tile_parts(PARTS[parts])
                     .tile_allocation(if per_tile {
                         TileAllocation::PerTile
@@ -580,6 +586,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                     p = p.roi(r);
                 }
                 let bypass_roi = roi.is_some() && style & BlockStyle::BYPASS.bits() != 0;
+                let ht_roi = ht && roi.is_some();
                 Case {
                     input,
                     params: p.build().unwrap(),
@@ -590,6 +597,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                         && grid.is_some()
                         && PARTS[parts] != TileParts::One,
                     bypass_roi,
+                    ht_roi,
                 }
             },
         )

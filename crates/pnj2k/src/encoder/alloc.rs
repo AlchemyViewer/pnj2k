@@ -8,11 +8,33 @@
 //!
 //! An HT code-block's points are HT sets and the refinement passes of
 //! each (T.814 Annex B), and a set codes the block over again. Its first
-//! layer writes the set its point lies in. A later layer adds the
-//! refinement passes of that set, or writes another set whole, after
-//! passes of no bytes for what lies between: the bytes it costs are the
-//! whole set's, so it is taken only where the error it removes beyond
-//! what was sent, over those bytes, lies above the layer's threshold.
+//! layer writes the set its point lies in.
+//!
+//! Written with one set ([`HtSets::Single`]), a block takes what the last
+//! layer leaves it with, whole, in one layer: the last layer is allocated
+//! first, as though it were the only one, and each layer then takes of a
+//! block that point or nothing, the point where the error it removes,
+//! over all its bytes, lies above the layer's threshold. A block is then
+//! in one packet, which is all some decoders read of an HT code-block.
+//!
+//! Written with several ([`HtSets::Multiple`]), a later layer adds the
+//! refinement passes of the set a block has, or writes it another set
+//! whole, after passes of no bytes for what lies between: the bytes that
+//! costs are the whole set's, so it is taken only where the error it
+//! removes beyond what was sent, over those bytes, lies above the
+//! layer's threshold.
+//!
+//! The bit-planes above a block's first set are skipped, and a packet
+//! says so in one of two ways (T.814 B.3): as zero bit-planes with those
+//! the block lacks, or as placeholder passes, three to a set, before the
+//! set's cleanup pass. Zero bit-planes cost fewer bits, but a precinct's
+//! tag tree gives a node the least of its leaves when the first of them
+//! is coded (T.800 B.10.2), so every block's must be known by then. They
+//! are where a block's set is: in one layer, whose packet includes every
+//! block its precinct will, and with one set to a block, which the last
+//! layer's allocation tells before any packet is written. With several
+//! sets over several layers a block's first set is not known until its
+//! layer, and its packet gives placeholder passes.
 //!
 //! For a byte target, the threshold search counts the main and tile-part
 //! headers and every packet, including empty packets. Packet headers are
@@ -37,7 +59,7 @@
 
 use super::ht::SET_VALUES;
 use super::packets::{BitWriter, TagTree, UNKNOWN, bit_len};
-use super::params::{EncodeParams, Markers};
+use super::params::{EncodeParams, HtSets, Markers};
 use super::write::{self, Header};
 use super::{Coded, Target, log_slope, slope_of};
 use crate::Error;
@@ -120,6 +142,15 @@ pub(crate) struct Allocator {
     /// The hull points each block takes whatever the threshold: those the
     /// fill after each layer's search added.
     forced: Vec<u8>,
+    /// Whether an HT code-block is written with one HT set, and then the
+    /// hull points each block has after the last layer, once that is
+    /// known: an HT block takes those, in one layer, or none.
+    single: bool,
+    last: Vec<u8>,
+    bound: bool,
+    /// Whether an HT block's first packet gives the sets before the one
+    /// it writes as placeholder passes rather than as zero bit-planes.
+    placeholders: bool,
     candidates: Vec<(u16, u32)>,
     /// The tiles being allocated, and their first block and precinct band:
     /// block states and trees are kept for them alone.
@@ -174,6 +205,7 @@ impl Allocator {
     pub(crate) fn start(&mut self, params: &EncodeParams) {
         self.work = 0;
         self.markers = params.markers;
+        self.single = params.ht_sets == HtSets::Single;
         self.plm.clear();
         self.ppm.clear();
         self.ppm_heads.clear();
@@ -427,7 +459,33 @@ impl Allocator {
         span: Range<usize>,
     ) -> Result<Done, Error> {
         self.span = span;
+        self.bound = false;
+        self.placeholders = !self.single && targets.len() > 1;
         self.reset(coded)?;
+        if let [before @ .., last] = targets
+            && !before.is_empty()
+            && self.single
+            && self.bands(coded).iter().any(|b| b.style & HT != 0)
+        {
+            // Each layer before the last has its packets, a byte each at
+            // the least, with their markers.
+            let packet =
+                1 + if self.markers.contains(Markers::SOP) {
+                    6
+                } else {
+                    0
+                } + if self.markers.contains(Markers::EPH) {
+                    2
+                } else {
+                    0
+                };
+            let packets: usize = coded.tiles[self.span.clone()]
+                .iter()
+                .map(|t| t.layout.precincts.len())
+                .sum();
+            let headers = before.len() * packets * packet;
+            self.bind(coded, *last, fixed + headers, eoc_bytes)?;
+        }
         self.packets.clear();
         let mut done = Done::default();
         let mut end = fixed;
@@ -464,6 +522,56 @@ impl Allocator {
         Ok(done)
     }
 
+    /// The bands of the tiles allocated, whose blocks follow one another.
+    fn bands<'c>(&self, coded: &'c Coded) -> &'c [super::Band] {
+        let first = coded.tiles[self.span.start].bands;
+        let last = coded
+            .tiles
+            .get(self.span.end)
+            .map_or(coded.bands.len(), |t| t.bands);
+        &coded.bands[first..last]
+    }
+
+    /// What [`choose`] is told of `band`'s code-blocks.
+    fn sets<'a>(&'a self, band: &super::Band) -> Option<Sets<'a>> {
+        sets_of(band, self.bound.then_some(&*self.last))
+    }
+
+    /// Finds the points each block has after the last layer, of target
+    /// `target`, allocated as though it were the only layer after `fixed`
+    /// bytes, and holds the HT blocks to them from here on.
+    fn bind(
+        &mut self,
+        coded: &Coded,
+        target: Target,
+        fixed: usize,
+        eoc_bytes: usize,
+    ) -> Result<(), Error> {
+        let t = match target {
+            Target::All => 0,
+            Target::Slope(t) => t,
+            Target::Psnr(db) => {
+                let (t, passes) = self.psnr_threshold(coded, db, u16::MAX);
+                self.spend(passes.saturating_mul(self.forced.len() as u64))?;
+                t
+            }
+            Target::Bytes(target) => {
+                let room = target.min(i64::MAX as u64) as i64 - (fixed + eoc_bytes) as i64;
+                let t = self.search(coded, 0, u16::MAX, room)?;
+                self.fill(coded, 0, t, room)?;
+                t
+            }
+        };
+        let blocks = &coded.blocks[self.block_base..self.block_base + self.forced.len()];
+        self.last.clear();
+        self.last.try_reserve_exact(blocks.len())?;
+        for (b, &forced) in blocks.iter().zip(&self.forced) {
+            self.last.push(taken(coded.points(b), forced, t) as u8);
+        }
+        self.bound = true;
+        self.reset(coded)
+    }
+
     /// Refuses layer `l`, of every pass, where some block has passes left
     /// out: more than its layers to `l` add at [`MAX_NEW_PASSES`] each.
     fn check_every_pass(&self, coded: &Coded, l: usize) -> Result<(), Error> {
@@ -493,13 +601,7 @@ impl Allocator {
         let end = self.block_base + self.forced.len();
         let blocks = &coded.blocks[self.block_base..end];
         let initial: f64 = blocks.iter().map(|b| f64::from(b.initial)).sum();
-        // The bands of the tiles allocated, whose blocks follow one another.
-        let first = coded.tiles[self.span.start].bands;
-        let last = coded
-            .tiles
-            .get(self.span.end)
-            .map_or(coded.bands.len(), |t| t.bands);
-        let bands = &coded.bands[first..last];
+        let bands = self.bands(coded);
         let mut passes = 1u64;
         let mut error = |t: u16| {
             passes += 1;
@@ -512,12 +614,8 @@ impl Allocator {
                     let points = coded.points(&coded.blocks[g]);
                     // What the block has after the layer: what it takes at
                     // the threshold, or what it was sent already.
-                    let k = choose(coded, &self.forced, g, i, t, sent, sets_of(band));
-                    let had = points
-                        .iter()
-                        .rposition(|p| p.passes <= sent)
-                        .map_or(0, |j| j + 1);
-                    if let Some(p) = points.get(k.max(had).wrapping_sub(1)) {
+                    let k = choose(coded, &self.forced, g, i, t, sent, self.sets(band));
+                    if let Some(p) = points.get(k.max(held(points, sent)).wrapping_sub(1)) {
                         removed += f64::from(p.removed);
                     }
                 }
@@ -625,27 +723,49 @@ impl Allocator {
         }
         let mut cands = std::mem::take(&mut self.candidates);
         cands.clear();
-        let blocks = self.block_base..self.block_base + self.forced.len();
-        for (i, b) in coded.blocks[blocks].iter().enumerate() {
-            let points = coded.points(b);
-            let k = taken(points, self.forced[i], t);
-            if let Some(p) = points.get(k) {
-                cands.push((p.slope, i as u32));
+        // Each block's next point: the one after those it has, or for an
+        // HT block held to one set that has none, the last of the set.
+        let next = |s: &Self, band: &super::Band, g: usize| {
+            let i = g - s.block_base;
+            let sent = s.committed.sent[i].passes;
+            let points = coded.points(&coded.blocks[g]);
+            let sets = s.sets(band);
+            let k = choose(coded, &s.forced, g, i, t, sent, sets).max(held(points, sent));
+            let (first, end) = sets.map_or((1, points.len()), |sets| sets.range(points, i));
+            let next = if k == 0 { first } else { k + 1 };
+            let now = if k == 0 { 0 } else { points[k - 1].len };
+            (next <= end).then(|| (next, points[next - 1].len.saturating_sub(now)))
+        };
+        let bands = self.bands(coded);
+        for band in bands {
+            let from = band.blocks as usize;
+            for g in from..from + (band.bw * band.bh) as usize {
+                if let Some((k, _)) = next(self, band, g) {
+                    let slope = coded.points(&coded.blocks[g])[k - 1].slope;
+                    cands.push((slope, (g - self.block_base) as u32));
+                }
             }
         }
+        // Blocks of one slope keep the order this sort has always given
+        // them, which the bytes of every encode with a fill depend on: the
+        // candidates stay a slope and a block.
         cands.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
         let mut tries = 0;
         let mut tried = Ok(());
         for &(_, i) in &cands {
             let i = i as usize;
-            let points = coded.points(&coded.blocks[self.block_base + i]);
-            let k = taken(points, self.forced[i], t);
-            let now = if k == 0 { 0 } else { points[k - 1].len };
-            if used + i64::from(points[k].len - now) > room {
+            let g = self.block_base + i;
+            // The band whose blocks hold this one: the last that starts at
+            // or before it.
+            let band = &bands[bands.partition_point(|b| b.blocks as usize <= g) - 1];
+            let Some((k, bytes)) = next(self, band, g) else {
+                continue;
+            };
+            if used + i64::from(bytes) > room {
                 continue;
             }
             let before = self.forced[i];
-            self.forced[i] = k as u8 + 1;
+            self.forced[i] = k as u8;
             // Adding passes can also grow packet headers. Measure the whole
             // layer before keeping a candidate that passed the payload-only
             // size check.
@@ -717,13 +837,31 @@ impl Allocator {
                             for x in 0..w {
                                 let i = block_index(band, pb.bx0 + x, pb.by0 + y);
                                 let b = &coded.blocks[i];
-                                // An HT code-block's depend on the HT set
-                                // it is written with, and are set as it is
-                                // included.
-                                if b.planes > 0 && band.style & HT == 0 {
-                                    // Below Mb plus the region of interest's
-                                    // shift (B.10.5, H.1).
-                                    zp.lower(x, y, u32::from(band.mb + band.roi - b.planes));
+                                if b.planes == 0 {
+                                    continue;
+                                }
+                                // Below Mb plus the region of interest's
+                                // shift (B.10.5, H.1).
+                                let lacking = u32::from(band.mb + band.roi - b.planes);
+                                // An HT code-block's count the sets before
+                                // the one it is written with as well, but
+                                // where its packet gives those as
+                                // placeholder passes. They are set here
+                                // where that set is known, and otherwise
+                                // as its one packet includes it.
+                                let sets = if band.style & HT == 0 || self.placeholders {
+                                    Some(0)
+                                } else if self.bound {
+                                    let points = coded.points(b);
+                                    let end = usize::from(self.last[i - first.blocks]);
+                                    points[..end.min(points.len())]
+                                        .last()
+                                        .map(|p| set_of(p.passes))
+                                } else {
+                                    None
+                                };
+                                if let Some(sets) = sets {
+                                    zp.lower(x, y, lacking + sets);
                                 }
                             }
                         }
@@ -781,6 +919,8 @@ impl Allocator {
     ) -> usize {
         let lay = &tile.layout;
         let precinct = lay.precincts[p as usize];
+        let last = self.bound.then_some(&*self.last);
+        let placeholders = self.placeholders;
         let bits = &mut self.bits;
         let spans = &mut self.spans;
         let pieces = &mut self.pieces;
@@ -803,13 +943,13 @@ impl Allocator {
                 for x in pb.bx0..pb.bx1 {
                     let g = block_index(band, x, y);
                     let i = g - self.block_base;
-                    let sets = sets_of(band);
+                    let sets = sets_of(band, last);
                     let (passes, _) = take(coded, &self.forced, g, i, t, st.sent[i].passes, sets);
                     if passes > st.sent[i].passes {
                         any = true;
                         if st.sent[i].passes == 0 {
                             st.inclusion[tree].lower(x - pb.bx0, y - pb.by0, u32::from(l));
-                            if band.style & HT != 0 {
+                            if band.style & HT != 0 && !placeholders {
                                 // The bit-planes above its HT set's cleanup
                                 // pass: its zero bit-planes, and one for
                                 // each set before the one written, which
@@ -860,7 +1000,7 @@ impl Allocator {
                     let i = g - self.block_base;
                     let (lx, ly) = (x - pb.bx0, y - pb.by0);
                     let sent = st.sent[i];
-                    let sets = sets_of(band);
+                    let sets = sets_of(band, last);
                     let (passes, len) = take(coded, &self.forced, g, i, t, sent.passes, sets);
                     let new = passes.saturating_sub(sent.passes);
                     if sent.passes == 0 {
@@ -906,8 +1046,8 @@ impl Allocator {
                             pieces.push((passes, size));
                             spans.push((from, from + size as usize));
                         };
-                        let whole = |piece: &mut dyn FnMut(u32, (u32, u32))| {
-                            piece(1, (0, v[1]));
+                        let whole = |piece: &mut dyn FnMut(u32, (u32, u32)), before: u32| {
+                            piece(before + 1, (0, v[1]));
                             match refinements {
                                 0 => {}
                                 1 => piece(1, alone),
@@ -916,10 +1056,13 @@ impl Allocator {
                         };
                         if sent.passes == 0 {
                             // The block's first contribution. The sets
-                            // before it are bit-planes skipped, counted
-                            // with the zero bit-planes.
-                            whole(&mut piece);
-                            new = 1 + refinements;
+                            // before it are bit-planes skipped: counted
+                            // with the zero bit-planes, or placeholder
+                            // passes, which go with the cleanup pass in
+                            // its segment.
+                            let before = if placeholders { 3 * set } else { 0 };
+                            whole(&mut piece, before);
+                            new = before + 1 + refinements;
                         } else {
                             let (was, had) = place(sent.passes);
                             if was == set {
@@ -948,7 +1091,7 @@ impl Allocator {
                                     pieces.push((passes, size));
                                     spans.push((from, from + size as usize));
                                 };
-                                whole(&mut piece);
+                                whole(&mut piece, 0);
                             }
                         }
                         bytes = pieces.iter().map(|p| p.1).sum();
@@ -1068,18 +1211,65 @@ fn taken(points: &[super::Point], forced: u8, t: u16) -> usize {
 /// The most coding passes a packet adds to a code-block (T.800 Table B.4).
 const MAX_NEW_PASSES: u32 = 164;
 
-/// For a band of HT code-blocks, what a unit of [`Point::removed`] is in
-/// the units of a point's slope: its blocks' points are HT sets, of which
-/// a layer after a block's first sends another only whole ([`choose`]).
-/// `None` for a band of T.800's code-blocks.
-fn sets_of(band: &super::Band) -> Option<f64> {
-    (band.style & HT != 0).then(|| {
-        if band.plain > 0.0 {
+/// What [`choose`] is told of a band of HT code-blocks, whose points are
+/// HT sets and their refinement passes.
+#[derive(Clone, Copy)]
+struct Sets<'a> {
+    /// What a unit of [`Point::removed`] is in the units of a point's
+    /// slope.
+    scale: f64,
+    /// Where a block is written with one HT set, the points each block of
+    /// the tiles allocated has after the last layer.
+    last: Option<&'a [u8]>,
+}
+
+impl Sets<'_> {
+    /// The points block `i` may hold, of `points`, from the least of
+    /// them, counted from 1, to the most: any, or where it is written
+    /// with one HT set, those the last layer leaves it with and no fewer.
+    /// None, the least past the most, where that layer leaves it nothing.
+    fn range(&self, points: &[super::Point], i: usize) -> (usize, usize) {
+        let Some(last) = self.last else {
+            return (1, points.len());
+        };
+        match usize::from(last[i]).min(points.len()) {
+            0 => (1, 0),
+            end => (end, end),
+        }
+    }
+
+    /// Whether the error `removed` that `len` bytes remove is worth them
+    /// at threshold `t`.
+    fn worth(&self, removed: f32, len: u32, t: u16) -> bool {
+        t == 0 || f64::from(removed) * self.scale / f64::from(len.max(1)) > slope_of(t)
+    }
+}
+
+/// The HT set a point of `passes` passes lies in: its cleanup pass, or a
+/// refinement pass after it.
+fn set_of(passes: u8) -> u32 {
+    (u32::from(passes) - 1) / 3
+}
+
+/// What [`choose`] is told of `band`: `None` for a band of T.800's
+/// code-blocks.
+fn sets_of<'a>(band: &super::Band, last: Option<&'a [u8]>) -> Option<Sets<'a>> {
+    (band.style & HT != 0).then(|| Sets {
+        scale: if band.plain > 0.0 {
             band.weight / band.plain
         } else {
             f64::INFINITY
-        }
+        },
+        last,
     })
+}
+
+/// How many points of `points` a block that was sent `sent` passes holds.
+fn held(points: &[super::Point], sent: u8) -> usize {
+    points
+        .iter()
+        .rposition(|p| p.passes <= sent)
+        .map_or(0, |j| j + 1)
 }
 
 /// How many points of its hull block `g` has after a layer at threshold
@@ -1087,13 +1277,21 @@ fn sets_of(band: &super::Band) -> Option<f64> {
 /// than [`MAX_NEW_PASSES`] past them.
 ///
 /// The points of an HT code-block, whose band gives `sets`, are HT sets
-/// and their refinement passes. One that has been sent a set takes
-/// another only whole, whatever of it the set sent already says, so it
-/// takes the last the threshold gives it for which the error the set
-/// removes beyond what was sent, over all its bytes, lies above the
-/// threshold as well; and with none, the passes the threshold gives it of
-/// the set it has. A lower threshold so never takes less. A layer of
-/// every pass and a point forced take theirs regardless.
+/// and their refinement passes.
+///
+/// Written with one set, a block takes the points the last layer leaves
+/// it with or none: those points where the threshold gives it them, or
+/// where the error they remove, over all their bytes, lies above the
+/// threshold, and nothing otherwise.
+///
+/// Written with several, a block that has been sent a set takes another
+/// only whole, whatever of it the set sent already says, so it takes the
+/// last the threshold gives it for which the error the set removes beyond
+/// what was sent, over all its bytes, lies above the threshold as well;
+/// and with none, the passes the threshold gives it of the set it has.
+///
+/// Either way a lower threshold never takes less, and a layer of every
+/// pass and a point forced take theirs regardless.
 fn choose(
     coded: &Coded,
     forced: &[u8],
@@ -1101,32 +1299,42 @@ fn choose(
     i: usize,
     t: u16,
     sent: u8,
-    sets: Option<f64>,
+    sets: Option<Sets<'_>>,
 ) -> usize {
     let points = coded.points(&coded.blocks[g]);
     let mut k = taken(points, forced[i], t);
     while k > 0 && u32::from(points[k - 1].passes) > u32::from(sent) + MAX_NEW_PASSES {
         k -= 1;
     }
-    let Some(scale) = sets else {
+    let Some(sets) = sets else {
         return k;
     };
-    if sent == 0 || t == 0 {
+    if sets.last.is_some() {
+        let (first, end) = sets.range(points, i);
+        let k = k.min(end);
+        if k >= first || sent > 0 || end == 0 {
+            return k;
+        }
+        let p = points[first - 1];
+        return if sets.worth(p.removed, p.len, t) {
+            first
+        } else {
+            0
+        };
+    }
+    if sent == 0 {
         return k;
     }
-    let set = |passes: u8| (u32::from(passes) - 1) / 3;
     let had = points
         .iter()
         .find(|q| q.passes == sent)
         .map_or(0.0, |q| q.removed);
-    let least = slope_of(t);
     while k > usize::from(forced[i]) {
         let p = points[k - 1];
-        if p.passes <= sent || set(p.passes) == set(sent) {
-            break;
-        }
-        let gain = f64::from(p.removed - had) * scale;
-        if gain / f64::from(p.len.max(1)) > least {
+        if p.passes <= sent
+            || set_of(p.passes) == set_of(sent)
+            || sets.worth(p.removed - had, p.len, t)
+        {
             break;
         }
         k -= 1;
@@ -1143,7 +1351,7 @@ fn take(
     i: usize,
     t: u16,
     sent: u8,
-    sets: Option<f64>,
+    sets: Option<Sets<'_>>,
 ) -> (u8, u32) {
     let points = coded.points(&coded.blocks[g]);
     match choose(coded, forced, g, i, t, sent, sets) {

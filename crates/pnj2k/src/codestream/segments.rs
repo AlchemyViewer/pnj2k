@@ -373,6 +373,38 @@ pub(crate) fn cap_body(ccap15: u16) -> [u8; 6] {
     body
 }
 
+/// Parses CPF (T.814 A.6): the profile of the Part 1 codestream an HTJ2K
+/// one corresponds to, CPFnum, which is one less than the number its
+/// 16-bit words hold from the least significant; the most a `u32` holds
+/// where it is more. `None` for a body that is no such number: an odd
+/// length, no word, or a last word of zero.
+pub(crate) fn parse_cpf(body: &[u8]) -> Option<u32> {
+    let (words, rest) = body.as_chunks::<2>();
+    if !rest.is_empty() || matches!(words.last(), None | Some([0, 0])) {
+        return None;
+    }
+    let mut sum = 0u64;
+    for (i, &w) in words.iter().enumerate() {
+        let w = u64::from(u16::from_be_bytes(w));
+        sum = match i {
+            0..=2 => sum | w << (16 * i),
+            _ if w == 0 => sum,
+            _ => u64::MAX,
+        };
+    }
+    Some(u32::try_from(sum - 1).unwrap_or(u32::MAX))
+}
+
+/// Writes a CPF marker segment's body for corresponding profile `num`.
+pub(crate) fn cpf_body(num: u16) -> Vec<u8> {
+    let sum = u32::from(num) + 1;
+    let mut body = (sum as u16).to_be_bytes().to_vec();
+    if sum > 0xFFFF {
+        body.extend_from_slice(&((sum >> 16) as u16).to_be_bytes());
+    }
+    body
+}
+
 impl CodingStyle {
     /// Precinct width and height exponents at resolution `r`.
     pub(crate) fn precinct(&self, r: usize) -> (u8, u8) {
@@ -818,6 +850,27 @@ mod tests {
         // Table A.4's reserved bits change nothing either.
         assert_eq!(style(0xC5).unwrap().block_style, both);
         assert_eq!(style(0xFF).unwrap().block_style, 0xFA);
+    }
+
+    /// CPF holds one more than the corresponding profile's number, in
+    /// 16-bit words from the least significant, the last not zero (T.814
+    /// A.6).
+    #[test]
+    fn cpf_reads_the_corresponding_profile() {
+        assert_eq!(parse_cpf(&[0, 2]), Some(1));
+        assert_eq!(parse_cpf(&[0, 3]), Some(2));
+        assert_eq!(parse_cpf(&[0, 1]), Some(0));
+        assert_eq!(parse_cpf(&[0xFF, 0xFF]), Some(0xFFFE));
+        assert_eq!(parse_cpf(&[0, 0, 0, 1]), Some(0xFFFF));
+        assert_eq!(parse_cpf(&[0x12, 0x34, 0, 2]), Some(0x2_1233));
+        assert_eq!(parse_cpf(&[0, 0, 0, 0, 0, 1]), Some(u32::MAX));
+        for bad in [&[][..], &[0], &[0, 0], &[0, 2, 0], &[0, 2, 0, 0]] {
+            assert_eq!(parse_cpf(bad), None, "{bad:?}");
+        }
+        for num in [0, 1, 2, 4094, 0xFFFE, 0xFFFF] {
+            assert_eq!(parse_cpf(&cpf_body(num)), Some(u32::from(num)));
+        }
+        assert_eq!(cpf_body(1), [0, 2]);
     }
 
     /// CAP holds a Ccap for each part its Pcap flags, Part 15's the

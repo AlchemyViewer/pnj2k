@@ -5,7 +5,7 @@ use super::Coded;
 use super::params::QuantisationStyle;
 use super::plan::Plan;
 use crate::Error;
-use crate::codestream::{CodingStyle, RSIZ_HT, block_style, cap_body};
+use crate::codestream::{CodingStyle, RSIZ_HT, block_style, cap_body, cpf_body};
 
 /// What the main header says beyond the coded blocks.
 #[derive(Clone, Debug)]
@@ -18,6 +18,8 @@ pub(crate) struct Header<'a> {
     pub(crate) tlm: bool,
     /// Whether tile-part headers hold the packet headers (PPT).
     pub(crate) ppt: bool,
+    /// Whether an HT code-block may hold more than one HT set.
+    pub(crate) ht_sets: bool,
 }
 
 /// The exponents B that the low five bits of Ccap15 can give (T.814 A.3.7,
@@ -47,9 +49,7 @@ fn ccap15(h: &Header<'_>, coded: &Coded) -> u16 {
     if !plan.comps.iter().all(|c| ht(c.style.block_style)) {
         cap |= 1 << 15;
     }
-    // An HT code-block holds one HT set for each layer that sent it one:
-    // more than one only over several layers (A.3.3).
-    if coded.layers > 1 {
+    if h.ht_sets {
         cap |= 1 << 13;
     }
     if coded.roi.iter().any(|&shift| shift > 0) {
@@ -146,6 +146,9 @@ pub(crate) fn main_header(
     marker(out, 0xFF51, &body);
     if siz.rsiz & RSIZ_HT != 0 {
         marker(out, 0xFF50, &cap_body(ccap15(h, coded)));
+        if let Some(num) = plan.cpf {
+            marker(out, 0xFF59, &cpf_body(num));
+        }
     }
     let first = &plan.comps[0];
     body.clear();

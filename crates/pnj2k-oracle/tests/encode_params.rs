@@ -45,6 +45,11 @@ proptest! {
         // shift, where T.800 D.6 counts from the first plane coded, so it
         // misreads a shifted block coded with bypass.
         prop_assume!(!c.bypass_roi);
+        // Nor does it decode an HT code-block a region of interest shifts.
+        // (Of an HT code-block it decodes one HT set, and fails one that
+        // holds more passes than a set's three: the cases write one set to
+        // a code-block, however many their layers.)
+        prop_assume!(!c.ht_roi);
         let bytes = c.encode_valid()?;
         // Nor does it take a tile-part with no bytes after SOD, as packed
         // packet headers leave one whose packets are all empty.

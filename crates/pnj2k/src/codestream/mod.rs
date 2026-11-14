@@ -58,7 +58,7 @@ pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, R
 pub(crate) use params::{CodingParams, CompList};
 pub use probe::{Info, probe, probe_with_limits};
 pub(crate) use segments::{
-    Cod, CodingStyle, Poc, Quant, RSIZ_HT, Rect, Siz, block_style, cap_body,
+    Cod, CodingStyle, Poc, Quant, RSIZ_HT, Rect, Siz, block_style, cap_body, cpf_body,
 };
 pub use segments::{Component, Progression};
 
@@ -68,7 +68,7 @@ use crate::tier2::Packets;
 use crate::tile::TileParams;
 use crate::{Error, Limits, Mode, Warning, limits};
 use markers::{
-    CAP, COC, COD, COM, CRG, EOC, PLT, POC, PPM, PPT, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
+    CAP, COC, COD, COM, CPF, CRG, EOC, PLT, POC, PPM, PPT, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
     defined_by, is_lengthless, is_main_header_segment, is_part1, is_tile_part_segment,
     part2_capability, valid_in_main_header, valid_in_tile_part_header,
 };
@@ -177,6 +177,8 @@ pub struct Codestream {
     comments: Vec<Comment>,
     /// Each component's registration offset (CRG), or none.
     registration: Vec<(u16, u16)>,
+    /// The corresponding profile a CPF marker segment gives (T.814 A.6).
+    cpf: Option<u32>,
     jp2: Option<Jp2Header>,
     /// The length of the data parsed, and its [`digest`].
     data_len: usize,
@@ -241,6 +243,7 @@ impl Codestream {
             code_block_width: 1 << cod.style.xcb,
             code_block_height: 1 << cod.style.ycb,
             profile: s.rsiz,
+            corresponding_profile: self.cpf,
             jp2: self.jp2.is_some(),
         }
     }
@@ -799,6 +802,8 @@ struct Parser<'a> {
     counts: Vec<(u32, u8, usize)>,
     /// The main header's CAP marker segment, once read.
     cap: Option<segments::Cap>,
+    /// The CPF marker segment's corresponding profile (T.814 A.6).
+    cpf: Option<u32>,
     /// Whether a COD or COC marker segment has given HT code-blocks.
     ht: bool,
 }
@@ -832,6 +837,7 @@ impl<'a> Parser<'a> {
             parts_in_order: true,
             counts: Vec::new(),
             cap: None,
+            cpf: None,
             ht: false,
         })
     }
@@ -1065,6 +1071,7 @@ impl<'a> Parser<'a> {
             limits: self.limits,
             comments: self.comments,
             registration: self.registration.unwrap_or_default(),
+            cpf: self.cpf,
             jp2: self.jp2.map(|(header, _)| header),
             data_len: data.len(),
             data_digest: digest(data),
@@ -1099,6 +1106,20 @@ impl<'a> Parser<'a> {
             }
             CRG => self.registration(body, pos, n)?,
             COM => self.comment(body),
+            CPF => {
+                // A corresponding profile that is no number says nothing.
+                match segments::parse_cpf(body) {
+                    Some(_) if self.cpf.is_some() => {
+                        self.w
+                            .push(Warning::DuplicateSegment { code, offset: pos })?;
+                    }
+                    Some(num) => self.cpf = Some(num),
+                    None => {
+                        self.w
+                            .push(Warning::BadSegmentLength { code, offset: pos })?;
+                    }
+                }
+            }
             CAP => {
                 let (cap, extra) = segments::parse_cap(body, pos)?;
                 if self.cap.is_some() {

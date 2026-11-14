@@ -47,6 +47,9 @@ pub(crate) struct Plan {
     pub(crate) pocs: Vec<Poc>,
     pub(crate) sop: bool,
     pub(crate) eph: bool,
+    /// The corresponding profile an HTJ2K codestream names (CPF), or
+    /// none.
+    pub(crate) cpf: Option<u16>,
     /// Each component's registration offset (CRG), or none.
     pub(crate) registration: Vec<(u16, u16)>,
 }
@@ -218,13 +221,15 @@ impl Plan {
         let ht = comps
             .iter()
             .any(|c: &CompPlan| c.style.block_style & block_style::HT != 0);
+        // An HTJ2K codestream names its profile as that of the Part 1
+        // codestream it corresponds to, in a CPF marker segment (A.6).
+        let profile = match params.profile {
+            Profile::Unrestricted => 0,
+            Profile::Zero => 1,
+            Profile::One => 2,
+        };
         let siz = Siz {
-            rsiz: match params.profile {
-                Profile::Unrestricted if ht => RSIZ_HT,
-                Profile::Unrestricted => 0,
-                Profile::Zero => 1,
-                Profile::One => 2,
-            },
+            rsiz: if ht { RSIZ_HT } else { profile },
             x1: shape.x1,
             y1: shape.y1,
             x0: shape.x0,
@@ -246,6 +251,7 @@ impl Plan {
             pocs,
             sop: params.markers.contains(super::Markers::SOP),
             eph: params.markers.contains(super::Markers::EPH),
+            cpf: (ht && profile != 0).then_some(profile),
             registration: params.registration.clone(),
         })
     }
