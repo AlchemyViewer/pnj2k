@@ -66,8 +66,8 @@ The first release.
 - `Mode::Lenient`, which works around truncation and damage and reports
   each workaround as a `Warning` (at most 256 distinct ones per parse or
   decode), and `Mode::Strict`, which fails at the first.
-- `Error`, among its variants `Unsupported` for Part 2, HTJ2K, Motion JPEG
-  2000 and JPX files a JP2 reader cannot read, `LimitExceeded`,
+- `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
+  and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or
   for a tile's layout, `DataMismatch`
   and `Cancelled`.

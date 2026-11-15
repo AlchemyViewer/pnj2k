@@ -2,8 +2,9 @@
 
 pnj2k is a JPEG 2000 codec written in Rust, with a C API and a command-line
 tool. It decodes and encodes Part 1 codestreams and JP2 files, as defined
-by ISO/IEC 15444-1 and [ITU-T T.800]. The encoder includes a preset for
-Second Life's texture upload profile.
+by ISO/IEC 15444-1 and [ITU-T T.800], and HTJ2K codestreams and JPH files,
+as defined by ISO/IEC 15444-15 and [ITU-T T.814]. The encoder includes a
+preset for Second Life's texture upload profile.
 
 The decoder includes specialised paths for common Second Life texture
 layouts: one tile, 8-bit samples and a few components. These textures are
@@ -128,6 +129,12 @@ command, its options, exit codes and JSON output.
   both colour transforms. Components may be signed or unsigned, subsampled
   or full size, with 1 to 38 bits per sample. JP2 decoding applies palettes
   and channel definitions.
+- Decodes HTJ2K: codestreams of HT code-blocks, alone or beside Part 1's
+  in a tile-component, and JPH files. Encodes them with the `ht`
+  code-block style: on one thread, two to three times as fast as Part 1's
+  code-blocks at an eighth of the raw image and five to six times
+  lossless, where it takes 8% more bytes
+  ([docs/performance.md](docs/performance.md#ht-code-blocks)).
 - Decodes truncated files once the main header is complete. Results report
   the complete quality layers at each resolution. A parsed codestream can
   accept a longer prefix and resume packet reading.
@@ -154,7 +161,8 @@ command, its options, exit codes and JSON output.
 [docs/compliance.md](docs/compliance.md) records the supported compliance
 points and their tests using ITU-T T.803's implementation statement format.
 It covers Profile-0 and Profile-1 codestreams at Cclass 0 and Cclass 1,
-and JP2 conversion to sRGB under Annex G. Tests run in lenient and strict
+JP2 conversion to sRGB under Annex G, and HTJ2K's test codestreams and
+JPH reader test. Tests run in lenient and strict
 mode against the ISO/IEC 15444-4 conformance files.
 
 ## Performance
@@ -252,5 +260,6 @@ license, shall be dual licensed as above, without any additional terms or
 conditions.
 
 [ITU-T T.800]: https://www.itu.int/rec/T-REC-T.800
+[ITU-T T.814]: https://www.itu.int/rec/T-REC-T.814
 [cargo-c]: https://github.com/lu-zero/cargo-c
 [`fearless_simd`]: https://crates.io/crates/fearless_simd

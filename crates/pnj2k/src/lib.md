@@ -1,6 +1,7 @@
 A Rust decoder and encoder for JPEG 2000 Part 1 codestreams and JP2
-files, defined by ISO/IEC 15444-1 and ITU-T T.800. The encoder
-includes a preset for Second Life's texture upload profile.
+files, defined by ISO/IEC 15444-1 and ITU-T T.800, and for HTJ2K
+codestreams and JPH files, defined by ISO/IEC 15444-15 and ITU-T T.814.
+The encoder includes a preset for Second Life's texture upload profile.
 
 Version 0.1.0 is a beta. The API may change in 0.2. The `parallel` feature
 implements [`Executor`] for rayon thread pools. `unstable-measure` exposes

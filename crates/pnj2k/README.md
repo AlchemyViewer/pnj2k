@@ -1,8 +1,10 @@
 # pnj2k
 
 A Rust decoder and encoder for JPEG 2000 Part 1 codestreams and JP2
-files, defined by ISO/IEC 15444-1 and [ITU-T T.800]. The encoder
-includes a preset for Second Life's texture upload profile.
+files, defined by ISO/IEC 15444-1 and [ITU-T T.800], and for HTJ2K
+codestreams and JPH files, defined by ISO/IEC 15444-15 and
+[ITU-T T.814]. The encoder includes a preset for Second Life's texture
+upload profile.
 
 Version 0.1.0 is a beta. The API may change in 0.2. See the
 [known limits](#known-limits).
@@ -300,6 +302,11 @@ and `DecodeRequest::interpolate` has either interpolate between a
 subsampled component's samples rather than repeat them.
 Without them, a decode gives the channels as the file holds them.
 
+HTJ2K codestreams decode too: HT code-blocks, alone or beside Part 1's in
+a tile-component, with every other feature above. JPH files are read as
+JP2 files are, and `DecodeRequest::srgb` converts their parameterised
+colour for H.273's standard dynamic range code points.
+
 ## Known limits
 
 - Part 2 marker segments and capabilities, and JPEG 2000
@@ -377,3 +384,4 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
 
 [ITU-T T.800]: https://www.itu.int/rec/T-REC-T.800
+[ITU-T T.814]: https://www.itu.int/rec/T-REC-T.814
