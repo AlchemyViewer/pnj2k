@@ -478,73 +478,97 @@ again as Part 1's code-blocks
 and as HT ones, lossless and in one layer of an eighth of the raw
 image. The command-line tool was timed whole, reading and writing its
 files, the best of five runs of each, unpinned, with other work running.
-Measured at commit 44d9dde on 2026-11-14 with rustc 1.99.1, on the
+Measured at commit cde662a on 2026-11-14 with rustc 1.99.1, on the
 machine of the decoding numbers:
 
 | Code-blocks | Encode, MP/s | Decode on one thread, MP/s | Decode on every thread, MP/s | Bytes |
 |---|---|---|---|---|
-| Part 1, lossless | 11.7 | 18.0 | 126 | 11,882,113 |
-| HT, lossless | 59.8 | 108 | 163 | 12,841,087 |
-| Part 1, an eighth | 16.1 | 41.3 | 158 | 3,932,137 |
-| HT, an eighth | 24.4 | 95.8 | 170 | 3,932,158 |
+| Part 1, lossless | 11.5 | 17.7 | 121 | 11,882,113 |
+| HT, lossless | 57.9 | 104 | 159 | 12,841,087 |
+| Part 1, an eighth | 15.9 | 40.4 | 150 | 3,932,137 |
+| HT, an eighth | 34.3 | 88.9 | 162 | 3,932,155 |
 
 Lossless, HT coded five times and decoded six times Part 1's megapixels
 per second on one thread, in 8% more bytes. At an eighth of the raw
-image it coded one and a half times as many and decoded 2.3 times as
-many, though an HT set codes its block over again: the encoder codes
-the sets its estimate puts near the last layer's threshold, three or so
-to a block, each with its two refinement passes, where Part 1's coder
-stops at the pass the layer ends with. On every thread the decodes come
-nearer one another, the wavelet and the files being most of the time
-there.
+image it coded and decoded 2.2 times as many, though an HT set codes its
+block over again: the encoder codes one set of a block, the one its
+estimate of the block chooses, with its two refinement passes, where
+Part 1's coder stops at the pass the layer ends with. On every thread
+the decodes come nearer one another, the wavelet and the files being
+most of the time there.
 
-Before the HT coders had vector code, at commit de1fc34, the same
-textures coded at 21.3 and 11.2 megapixels per second as HT code-blocks,
-lossless and at an eighth, and decoded on one thread at 32.0 and 41.3.
+Before a block was coded as one set, at commit 44d9dde, the encoder
+coded each set its estimate put near the last layer's threshold, two or
+three to a block, and the textures coded at 24.4 megapixels per second
+at an eighth, the other three rows being then 1 to 3% above what they
+are here, as the machine was. Those codestreams decode 3% faster on one
+thread than the ones written now, 91.9 megapixels per second for 88.9
+with one decoder: a block coded as one set more often ends in its
+refinement passes. Before the HT coders had vector code, at commit
+de1fc34, the textures coded at 21.3 and 11.2 megapixels per second as HT
+code-blocks, lossless and at an eighth, and decoded on one thread at
+32.0 and 41.3.
 
 The quality at that size, as PSNR over the three channels, in one layer
 and in three of a hundredth, a thirtieth and an eighth of the raw image,
-measured at commit de1fc34; the encoder writes the same codestreams
-now:
+at commit cde662a:
 
 | Code-blocks | 1/100 | 1/30 | 1/8 |
 |---|---|---|---|
 | Part 1, one layer each | 23.4, 40.3, 23.7 | 27.3, 44.5, 30.1 | 35.3, 56.6, 53.4 |
-| HT, one layer each | 23.2, 40.1, 23.4 | 27.1, 44.2, 29.7 | 34.6, 54.7, 50.3 |
+| HT, one layer each | 23.2, 39.9, 23.3 | 27.1, 44.2, 29.7 | 34.4, 54.3, 50.2 |
 | Part 1, three layers | 23.4, 40.3, 23.7 | 27.3, 44.5, 30.1 | 35.3, 56.6, 53.4 |
-| HT, three layers, one set to a block | 21.3, 37.6, 19.6 | 24.7, 41.9, 23.2 | 34.5, 54.7, 50.0 |
+| HT, three layers, one set to a block | 21.2, 37.4, 19.6 | 24.5, 41.5, 23.2 | 34.4, 54.3, 50.0 |
 | HT, three layers, several sets | 23.2, 40.1, 23.4 | 26.6, 43.5, 28.7 | 32.1, 50.5, 45.3 |
 
 In one layer HT was 0.2 to 0.4 dB below Part 1 at the smaller sizes and
-0.8 to 3.1 dB below at an eighth, where a texture is near lossless and a
-decibel is few bytes. Part 1's layers cost it nothing. HT's cost it the
-first layers or the last: written with one set to a block
-(`HtSets::Single`), the last layer is one layer's, and the layers before
-it hold whole blocks or none, 2 to 7 dB below a layer of their size;
-written with several (`HtSets::Multiple`), the first layer is one
-layer's, and the last 2.4 to 5 dB below.
+0.9 to 3.2 dB below at an eighth, where a texture is near lossless and a
+decibel is few bytes. Of that, coding a block as the one set its
+estimate chooses is up to 0.2 dB at the smaller sizes and 0.1 to 0.4 dB
+at an eighth: the sets near the threshold gave 23.2, 40.1 and 23.4 at a
+hundredth and 34.6, 54.7 and 50.3 at an eighth. Part 1's layers cost it
+nothing. HT's cost it the first layers or the last: written with one set
+to a block (`HtSets::Single`), the last layer is one layer's, and the
+layers before it hold whole blocks or none, 2 to 7 dB below a layer of
+their size; written with several (`HtSets::Multiple`), the first layer
+is one layer's, and the last 2.3 to 5 dB below.
 
 ### The sample, with the preset
 
 `encode_quality --time` over every fifth texture of the sample, as
 [Encoding speed](#encoding-speed) has it, with `+ht` for HT code-blocks:
 the Second Life preset's layers and quality cap, unpinned, with other
-work running, at commit 44d9dde.
+work running, at commit cde662a.
 
 | Encoder | MP/s |
 |---|---|
-| pnj2k, Second Life preset | 20.7 |
-| the same, HT code-blocks | 23.7 |
-| the same, HT code-blocks of several sets | 18.5 |
-| pnj2k, the preset lossless | 13.6 |
-| the same, HT code-blocks | 54.9 |
+| pnj2k, Second Life preset | 20.1 |
+| the same, HT code-blocks | 29.8 |
+| the same, HT code-blocks of several sets | 18.0 |
+| pnj2k, the preset lossless | 13.1 |
+| the same, HT code-blocks | 52.6 |
 
+Before a block was coded as one set, at commit 44d9dde, the first HT row
+was 23.7, the other rows being then 3 to 4% above what they are here.
 Before the HT coders had vector code, the three HT rows were 11.0, 7.5
 and 21.2.
 
+These textures were JPEG 2000 codestreams, and an eighth of the raw
+image is near what most of them were. For 43 of the 77 the estimate says
+the size takes every pass the quality cap leaves, and each block is
+coded once, as the set the cap ends at; three of them are coded again,
+the size not having taken them. Of the other 34, 21 are coded twice,
+their estimates having put the threshold more than an octave below where
+the allocation came to it. Against the sets near the threshold, as coded
+before, the last layers came 0.6 dB nearer their textures in the mean:
+the 21 coded twice 2.2 dB nearer, one of them 15; the 13 coded once on
+trust 1.0 dB further, seven of them by 0.8 to 3.8 dB, each a texture
+above 42 dB; and the 40 coded once as the set the cap ends at 0.3 dB
+nearer, from 2.1 dB further to 6.0 nearer.
+
 The preset's last lossy layer is an eighth of the raw image, and its
 first layers are 600 and 2000 bytes, which a viewer fetches first: with
-one set to a block those layers were 8.6 and 11.4 dB below Part 1's, and
+one set to a block those layers were 8.7 and 11.5 dB below Part 1's, and
 with several 4.5 and 6.3 dB. HT code-blocks are for images decoded
 whole.
 
