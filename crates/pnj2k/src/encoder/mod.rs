@@ -1501,7 +1501,7 @@ impl Working {
                         skip.near
                     };
                     let sets = match near {
-                        false => Some((0, u32::MAX)),
+                        false => Some(ht::Sets::EVERY),
                         true if estimated => {
                             let at = self.sketch_at[visited] as usize;
                             let end = self.sketch_at[visited + 1] as usize;
@@ -1516,7 +1516,7 @@ impl Working {
                     visited += 1;
                     let (data_out, passes) = (&mut self.coded.data, &mut self.passes);
                     let lens = self.coded.lens.len() as u32;
-                    if let Some((first, last)) = sets
+                    if let Some(within) = sets
                         && ht
                     {
                         // Where every pass is kept, the block's last HT set is
@@ -1525,7 +1525,6 @@ impl Working {
                         let whole = (self.keeps_all || self.keeps_last || skip.fits) && floor == 0;
                         let layered = self.coded.layers > 1;
                         let sets = &mut self.coded.lens;
-                        let within = (first, last);
                         if wide {
                             let job = job!(&*self.wide);
                             self.ht
@@ -2496,7 +2495,10 @@ fn lower_bound(forecast: &[u64], budget: u64) -> u16 {
 /// ([`window`]), in 256ths of an octave: three eighths of one. An
 /// estimate's slopes run a fifth to a half of an octave above those of
 /// the sets as coded, so a set chosen by less is one the allocation would
-/// mostly stop before.
+/// mostly stop before. And how far below the threshold the set after it
+/// may lie for the one coded to be coded with its refinement passes,
+/// which take the block towards that set: one further below is one no
+/// layer is expected to go towards.
 const TRUST_MARGIN: u16 = 96;
 
 /// How far above the threshold expected the allocation's may come before
@@ -2519,7 +2521,12 @@ const TRUST_DRIFT: u16 = 256;
 /// in a few more bytes, so the one before a doubtful choice loses less
 /// than the choice does where it was wrong. A block with none above the
 /// threshold is coded as its first, where that lies within an octave and
-/// a half.
+/// a half. The set is coded with its refinement passes where it is the
+/// one before a doubtful choice, where the next set's slope lies within
+/// the margin below the threshold, or where the points end with it, as
+/// they do where a quality cap cuts them; otherwise as its cleanup pass
+/// alone, the passes after it being a third and more of a block's coding
+/// and the allocation having little use for them.
 ///
 /// Otherwise the first is the last set whose slope lies two octaves above
 /// the threshold: the threshold would have to be four times what is
@@ -2532,22 +2539,38 @@ fn window(
     points: impl DoubleEndedIterator<Item = (u8, u16)> + Clone,
     near: u16,
     trust: bool,
-) -> Option<(u32, u32)> {
+) -> Option<ht::Sets> {
     let set = |passes: u8| (u32::from(passes) - 1) / 3;
     let above = near.saturating_add(2 * 256);
     let below = near.saturating_sub(256 + 128);
     if trust {
+        // The first set below the threshold: the one after the choice.
+        let next = points.clone().find(|&(_, slope)| slope < near);
         let mut taken = points.clone().rev().skip_while(|&(_, slope)| slope < near);
-        let (passes, _) = match (taken.next(), taken.next()) {
-            (Some(chosen), Some(before)) if chosen.1 - near < TRUST_MARGIN => before,
-            (Some(chosen), _) => chosen,
-            (None, _) => points.clone().next().filter(|&(_, slope)| slope >= below)?,
+        let ((passes, _), doubtful) = match (taken.next(), taken.next()) {
+            (Some(chosen), Some(before)) if chosen.1 - near < TRUST_MARGIN => (before, true),
+            (Some(chosen), _) => (chosen, false),
+            (None, _) => {
+                let first = points.clone().next();
+                (first.filter(|&(_, slope)| slope >= below)?, false)
+            }
         };
-        return Some((set(passes), set(passes)));
+        // A set with none after it may have had one that a quality cap
+        // cut, however near below.
+        let towards = next.is_none_or(|(_, slope)| near - slope <= TRUST_MARGIN);
+        return Some(ht::Sets {
+            first: set(passes),
+            last: set(passes),
+            refined: doubtful || towards,
+        });
     }
     let last = points.clone().rev().find(|&(_, slope)| slope >= below)?;
     let first = points.rev().find(|&(_, slope)| slope > above);
-    Some((first.map_or(0, |(passes, _)| set(passes)), set(last.0)))
+    Some(ht::Sets {
+        first: first.map_or(0, |(passes, _)| set(passes)),
+        last: set(last.0),
+        refined: true,
+    })
 }
 
 /// The slope a 16-bit log stands for.

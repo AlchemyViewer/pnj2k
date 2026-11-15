@@ -250,6 +250,26 @@ fn error(m: u64, plane: u32, frac: u32, reversible: bool) -> f64 {
     d * d
 }
 
+/// Which of a block's HT sets to code: those from the first to the last,
+/// the others being ones the caller expects no layer to take; and whether
+/// the last of them is coded with its two refinement passes, or as its
+/// cleanup pass alone, the caller expecting no layer to take those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sets {
+    pub(crate) first: u32,
+    pub(crate) last: u32,
+    pub(crate) refined: bool,
+}
+
+impl Sets {
+    /// Every set, each with its refinement passes.
+    pub(crate) const EVERY: Self = Self {
+        first: 0,
+        last: u32::MAX,
+        refined: true,
+    };
+}
+
 /// An HT code-block coder, holding its buffers between blocks.
 #[derive(Debug)]
 pub(crate) struct Coder {
@@ -424,9 +444,9 @@ impl Coder {
 
     /// Codes `job` onto the end of `out`: an HT set for each bit-plane,
     /// from the highest, or only the last where `whole` says every pass is
-    /// kept. Of the sets, only those from the first to the last of
-    /// `within` are coded, the others being ones the caller expects no
-    /// layer to take. Where `layered` says the block may be written over several
+    /// kept. Of the sets, only those `within` names are coded, the last
+    /// of them without its refinement passes where it says so. Where
+    /// `layered` says the block may be written over several
     /// quality layers, each set's magnitude refinement pass is kept apart
     /// as well. Gives a [`PassOut`] for each cut onto `passes`, whose length
     /// is that of the bytes the block takes cut there, and the
@@ -444,7 +464,7 @@ impl Coder {
         &mut self,
         job: &Job<'_, M>,
         whole: bool,
-        within: (u32, u32),
+        within: Sets,
         layered: bool,
         out: &mut Vec<u8>,
         passes: &mut Vec<PassOut>,
@@ -483,7 +503,11 @@ impl Coder {
                 .sum(),
         };
         self.cuts.clear();
-        let (first, last) = within;
+        let Sets {
+            first,
+            last,
+            refined,
+        } = within;
         let mut last_cleanup = (0u32, 0.0);
         for set in 0..job.planes {
             let plane = job.planes - 1 - set;
@@ -512,7 +536,7 @@ impl Coder {
             let bytes = f64::from(cleanup.saturating_sub(last_cleanup.0).max(1));
             let stop = set > 0 && job.stop > 0.0 && gain > 0.0 && gain / bytes < job.stop;
             last_cleanup = (cleanup, removed);
-            if plane == 0 || stop {
+            if plane == 0 || stop || set >= last && !refined {
                 break;
             }
             let found = match &quick {

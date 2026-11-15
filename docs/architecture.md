@@ -640,7 +640,13 @@ those of the sets as coded. A set's two refinement passes take its block
 as far as the next set's cleanup pass would, in a few more bytes, so the
 allocation still has three cuts of each block to choose among, and the
 set before a doubtful choice loses less than the choice does where it
-was wrong. The trust costs what the estimate gets wrong, some tenths of
+was wrong. Those two passes are a third and more of a block's coding,
+and take the block towards the next set: so a set is coded with them
+where it is the one before a doubtful choice, where the next set's
+estimated slope lies within the same three eighths of an octave below
+the threshold, or where the block's estimate ends with the set, as it
+does where a quality cap cuts it; and as its cleanup pass alone
+otherwise. The trust costs what the estimate gets wrong, some tenths of
 a decibel against coding every set
 ([performance.md](performance.md#three-textures-coded-alone)), and the
 encoder takes that for the sets it does not code.

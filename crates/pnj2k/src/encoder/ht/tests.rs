@@ -87,7 +87,7 @@ fn propagated(data: &[u64], (w, h): (usize, usize), shift: u32, vcausal: bool) -
 const NEG: u32 = 1 << 31;
 
 /// Every set of a block.
-const EVERY: (u32, u32) = (0, u32::MAX);
+const EVERY: Sets = Sets::EVERY;
 
 /// Codes `data` and decodes each of its cuts, in both of the ways a packet
 /// can give it: its set's passes alone, under the zero bit-planes that
@@ -1236,15 +1236,12 @@ fn sets_outside_the_window_are_not_coded() {
         (planes + 3, u32::MAX),
     ] {
         let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
-        coder.code(
-            &job,
-            false,
-            (first, last),
-            true,
-            &mut out,
-            &mut passes,
-            &mut sets,
-        );
+        let within = Sets {
+            first,
+            last,
+            refined: true,
+        };
+        coder.code(&job, false, within, true, &mut out, &mut passes, &mut sets);
         // The last set, of bit-plane 0, is coded whatever the first.
         let first = first.min(planes - 1) as usize;
         let last = (last.min(planes - 1) as usize).max(first);
@@ -1282,5 +1279,27 @@ fn sets_outside_the_window_are_not_coded() {
             (got - want).abs() <= 1e-9 * want.abs().max(1.0),
             "{at}: {got} for {want}"
         );
+        // Without its refinement passes the last set is its cleanup pass,
+        // the same bytes, and the block has no cut after it.
+        if last < planes as usize - 1 {
+            let (mut plain, mut cuts, mut alone) = (Vec::new(), Vec::new(), Vec::new());
+            let within = Sets {
+                refined: false,
+                ..within
+            };
+            coder.code(&job, false, within, true, &mut plain, &mut cuts, &mut alone);
+            let (got, want) = (values(&alone, last), values(&sets, last));
+            assert_eq!(got[..2], want[..2], "{at}");
+            assert!(got[2..].iter().all(|&v| v == 0), "{at}");
+            assert_eq!(plain[..], out[..(want[0] + want[1]) as usize], "{at}");
+            assert_eq!(cuts.len(), 3 * last + 1, "{at}");
+            for (cut, with) in cuts.iter().zip(&passes) {
+                assert_eq!((cut.len, cut.gain), (with.len, with.gain), "{at}");
+            }
+            // The sets before it keep theirs.
+            for set in first..last {
+                assert_eq!(values(&alone, set), values(&sets, set), "{at}, set {set}");
+            }
+        }
     }
 }

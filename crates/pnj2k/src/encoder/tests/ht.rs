@@ -500,6 +500,17 @@ fn ht_blocks_a_later_layer_includes_keep_their_tag_trees() {
     }
 }
 
+/// How many of the HT sets `encoder` coded of its last image have their
+/// refinement passes.
+fn sets_refined(encoder: &Encoder) -> usize {
+    let values = encoder
+        .working
+        .coded
+        .lens
+        .chunks(crate::encoder::ht::SET_VALUES);
+    values.filter(|v| v[3] > 0).count()
+}
+
 /// How many HT sets `encoder` coded of each code-block of its last image.
 fn sets_coded(encoder: &Encoder) -> Vec<usize> {
     let coded = &encoder.working.coded;
@@ -516,21 +527,28 @@ fn sets_coded(encoder: &Encoder) -> Vec<usize> {
 /// An HT encode of `px` under `builder`'s parameters, every set of its
 /// blocks coded, or those near the threshold its estimate expects, or the
 /// one set the estimate chooses: its bytes, how many sets it coded of each
-/// block, and whether it coded them again.
+/// block, whether it coded them again, and how many of the sets have
+/// their refinement passes.
 fn coded(
     builder: EncodeParamsBuilder,
     px: &[u8],
     w: u32,
     h: u32,
     sets: &str,
-) -> (Vec<u8>, Vec<usize>, u32) {
+) -> (Vec<u8>, Vec<usize>, u32, usize) {
     let image = ImageRef::new(px, w, h, (w * 3) as usize, 3);
     let mut params = builder.block_style(BlockStyle::HT).build().unwrap();
     params.skip_passes = sets != "every";
     let mut encoder = Encoder::new(params);
     encoder.working.no_trust = sets == "near";
     let bytes = encoder.encode(&image).unwrap();
-    (bytes, sets_coded(&encoder), encoder.working.recoded)
+    let refined = sets_refined(&encoder);
+    (
+        bytes,
+        sets_coded(&encoder),
+        encoder.working.recoded,
+        refined,
+    )
 }
 
 /// Under a size, an HT block is coded as the one set its estimate
@@ -538,7 +556,9 @@ fn coded(
 /// as every one, or as each of those near the threshold: the encode lands
 /// on its size as coding every set does, and within a few tenths of a
 /// decibel of it. The lowest band's blocks alone, one to a component
-/// here, are coded as each set down to the threshold.
+/// here, are coded as each set down to the threshold. A set is coded
+/// without its refinement passes where the next is expected well below
+/// the threshold.
 #[test]
 fn a_block_is_coded_as_the_one_set_its_estimate_chooses() {
     let (w, h) = (768u32, 768u32);
@@ -562,6 +582,9 @@ fn a_block_is_coded_as_the_one_set_its_estimate_chooses() {
             let (one, near, every) = (encode("one"), encode("near"), encode("every"));
             assert_eq!(one.2, 0, "{at}");
             assert!(one.1.iter().filter(|&&n| n > 1).count() <= 3, "{at}");
+            // Some of the sets with the passes that take a block towards
+            // the next, and some without.
+            assert!(one.3 > 0 && one.3 < total(&one.1), "{at}: {}", one.3);
             assert!(total(&one.1) < total(&near.1), "{at}");
             assert!(total(&near.1) < total(&every.1), "{at}");
             assert!(one.0.len() as u64 <= size, "{at}");
@@ -655,10 +678,15 @@ fn under_a_quality_cap_a_block_is_coded_as_the_set_the_cap_ends_at() {
 /// The set a block is coded as on trust is the last of its estimated
 /// hull at or above the threshold, or the one before where it lies above
 /// by less than three eighths of an octave; and the first where none
-/// does and it lies near. Without trust they are those from two octaves
-/// above the threshold to an octave and a half below.
+/// does and it lies near. It is coded with its refinement passes where it
+/// is the one before such a choice, or the set after it lies within
+/// three eighths of an octave below the threshold, or there is none
+/// after it. Without trust the
+/// sets are those from two octaves above the threshold to an octave and
+/// a half below, each with its passes.
 #[test]
 fn the_sets_to_code_follow_the_threshold_expected() {
+    use crate::encoder::ht::Sets;
     use crate::encoder::window;
     // The cleanup passes of sets 0 to 4, an octave and a half apart.
     let slopes = [40_000u16, 39_616, 39_232, 38_848, 38_464];
@@ -668,22 +696,42 @@ fn the_sets_to_code_follow_the_threshold_expected() {
             .enumerate()
             .map(|(set, &slope)| (3 * set as u8 + 1, slope))
     };
+    let one = |set: u32, refined: bool| {
+        Some(Sets {
+            first: set,
+            last: set,
+            refined,
+        })
+    };
     // Well above the threshold, the last such set alone.
-    assert_eq!(window(points(), 39_000, true), Some((2, 2)));
-    assert_eq!(window(points(), 39_232 - 96, true), Some((2, 2)));
-    // Above it by less than the margin, the set before.
-    assert_eq!(window(points(), 39_232 - 95, true), Some((1, 1)));
-    assert_eq!(window(points(), 39_232, true), Some((1, 1)));
+    assert_eq!(window(points(), 39_000, true), one(2, false));
+    assert_eq!(window(points(), 39_232 - 96, true), one(2, false));
+    // Above it by less than the margin, the set before, with the passes
+    // that take the block towards the choice.
+    assert_eq!(window(points(), 39_232 - 95, true), one(1, true));
+    assert_eq!(window(points(), 39_232, true), one(1, true));
+    // The set after the choice within the margin below: the choice, with
+    // the passes that take the block towards it.
+    assert_eq!(window(points(), 38_848 + 96, true), one(2, true));
+    assert_eq!(window(points(), 38_848 + 97, true), one(2, false));
     // The first has none before it.
-    assert_eq!(window(points(), 40_000, true), Some((0, 0)));
-    // None above: the first where it lies within an octave and a half.
-    assert_eq!(window(points(), 40_000 + 384, true), Some((0, 0)));
+    assert_eq!(window(points(), 40_000, true), one(0, false));
+    // None above: the first where it lies within an octave and a half,
+    // with its passes where it lies within the margin.
+    assert_eq!(window(points(), 40_000 + 96, true), one(0, true));
+    assert_eq!(window(points(), 40_000 + 384, true), one(0, false));
     assert_eq!(window(points(), 40_000 + 385, true), None);
     assert_eq!(window(points().take(0), 39_000, true), None);
-    // No threshold takes every point, and the last is the one chosen.
-    assert_eq!(window(points(), 1, true), Some((4, 4)));
+    // No threshold takes every point, and the last is the one chosen:
+    // with its passes, there being no set after it to say otherwise.
+    assert_eq!(window(points(), 1, true), one(4, true));
     // Without trust, each set near the threshold.
-    assert_eq!(window(points(), 39_000, false), Some((1, 3)));
+    let near = Sets {
+        first: 1,
+        last: 3,
+        refined: true,
+    };
+    assert_eq!(window(points(), 39_000, false), Some(near));
     assert_eq!(window(points(), 40_000 + 385, false), None);
 }
 
