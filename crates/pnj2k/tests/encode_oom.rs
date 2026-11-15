@@ -8,7 +8,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use pnj2k::{Content, EncodeParams, Encoder, Error, ImageRef, Roi, resize};
+use pnj2k::{
+    EncodeParams, Encoder, Error, ImageRef,
+    encode::{Content, Roi, resize},
+};
 
 struct Failing;
 

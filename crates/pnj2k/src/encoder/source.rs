@@ -157,7 +157,8 @@ pub(crate) const MAX_CHANNELS: usize = 16;
 /// # Examples
 ///
 /// ```
-/// use pnj2k::{EncodeParams, Encoder, ImageRef16};
+/// use pnj2k::encode::ImageRef16;
+/// use pnj2k::{EncodeParams, Encoder};
 ///
 /// // Two pixels of 12-bit RGB.
 /// let pixels = [0u16, 2048, 4095, 4095, 2048, 0];

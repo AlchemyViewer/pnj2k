@@ -568,7 +568,8 @@ impl Roi {
 /// # Examples
 ///
 /// ```
-/// use pnj2k::{EncodeParams, Layer, Progression};
+/// use pnj2k::encode::Layer;
+/// use pnj2k::{EncodeParams, Progression};
 ///
 /// let params = EncodeParams::builder()
 ///     .levels(6)
@@ -578,7 +579,7 @@ impl Roi {
 ///     .build()?;
 /// let texture = EncodeParams::second_life()
 ///     .into_builder()
-///     .content(pnj2k::Content::Data)
+///     .content(pnj2k::encode::Content::Data)
 ///     .comment("uploaded by pnj2k")
 ///     .build()?;
 /// // A parameter outside its range is refused before any encode.

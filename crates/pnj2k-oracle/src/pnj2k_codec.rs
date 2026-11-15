@@ -1,7 +1,10 @@
 //! pnj2k itself, so that the harness times and compares it beside the
 //! references.
 
-use pnj2k::{Codestream, DecodeRequest, Executor, ImageMut, Mode, PixelFormat};
+use pnj2k::{
+    Codestream, DecodeRequest, Mode,
+    decode::{Executor, ImageMut, PixelFormat},
+};
 
 use crate::{Decoder, Error, Pixels};
 
@@ -18,7 +21,7 @@ type Spread = rayon::ThreadPool;
 
 /// Threads started for each tile, where the `parallel` feature is off.
 #[cfg(not(feature = "parallel"))]
-type Spread = pnj2k::ScopedThreads;
+type Spread = pnj2k::decode::ScopedThreads;
 
 /// An executor of `threads` threads, or `None` where they do not start.
 #[cfg(feature = "parallel")]
@@ -36,7 +39,7 @@ fn spread(threads: usize) -> Option<Spread> {
     reason = "the signature of the rayon form, whose pool may not start"
 )]
 fn spread(threads: usize) -> Option<Spread> {
-    Some(pnj2k::ScopedThreads::new(threads))
+    Some(pnj2k::decode::ScopedThreads::new(threads))
 }
 
 /// pnj2k as a [`Decoder`].

@@ -3,7 +3,11 @@
 use std::fmt::{Display, Write};
 use std::path::{Path, PathBuf};
 
-use pnj2k::{Codestream, Colour, Comment, Component, Info, Jp2Header, Mode, Reach, Resolution};
+use pnj2k::{
+    Codestream, Comment, Component, Info, Mode,
+    decode::Reach,
+    jp2::{Colour, Jp2Header, Resolution},
+};
 
 use crate::failure::{Failure, print, println};
 use crate::json::Value;

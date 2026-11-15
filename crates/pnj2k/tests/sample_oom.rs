@@ -7,8 +7,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pnj2k::{
-    Codestream, Colour, ComponentMapping, ComponentParams, ComponentRef, Components, DecodeRequest,
-    Decoder, EncodeParams, Encoder, Error, ImageRef, Jp2, Mode, Palette,
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode,
+    encode::{ComponentParams, ComponentRef, Components},
+    jp2::{Colour, ComponentMapping, Jp2, Palette},
 };
 
 struct Failing;

@@ -16,7 +16,7 @@
 /// # Examples
 ///
 /// ```
-/// use pnj2k::Executor;
+/// use pnj2k::decode::Executor;
 ///
 /// /// Runs every job on the caller's thread, one after another.
 /// struct InTurn;
@@ -66,7 +66,7 @@ pub trait Executor: Sync {
 /// # Examples
 ///
 /// ```
-/// let threads = pnj2k::ScopedThreads::new(4);
+/// let threads = pnj2k::decode::ScopedThreads::new(4);
 /// let req = pnj2k::DecodeRequest::new().executor(&threads);
 /// # let _ = req;
 /// ```

@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{ptr, slice};
 
 use pnj2k::{
-    Codestream, DecodeRequest, Decoder, Error, Executor, ImageMut, Limits, Mode, PixelFormat,
-    Planes, Reach, Samples, ScopedThreads, Warning,
+    Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning,
+    decode::{Executor, ImageMut, PixelFormat, Planes, Reach, Samples, ScopedThreads},
 };
 
 use crate::ffi::{
@@ -1035,7 +1035,7 @@ fn planes_out(
     Ok(out)
 }
 
-fn plane_out(p: &pnj2k::Plane, kind: pnj2k_sample_type, samples: *const u8) -> pnj2k_plane {
+fn plane_out(p: &pnj2k::decode::Plane, kind: pnj2k_sample_type, samples: *const u8) -> pnj2k_plane {
     let sample = match kind {
         pnj2k_sample_type::PNJ2K_SAMPLES_I32 | pnj2k_sample_type::PNJ2K_SAMPLES_F32 => 4,
         _ => 8,

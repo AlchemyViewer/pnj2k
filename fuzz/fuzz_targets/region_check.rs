@@ -8,7 +8,8 @@
 //! region's decode spreads over. The rest is the codestream.
 
 use pnj2k::{
-    Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Pixels, Plane, Samples, ScopedThreads,
+    Codestream, DecodeRequest, Decoder, Error, Limits, Mode,
+    decode::{Pixels, Plane, Samples, ScopedThreads},
 };
 
 pub(crate) fn check(input: &[u8]) {

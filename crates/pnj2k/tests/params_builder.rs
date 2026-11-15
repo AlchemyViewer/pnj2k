@@ -1,8 +1,11 @@
 //! Encoding parameters, checked when they are built.
 
 use pnj2k::{
-    ComponentParams, EncodeParams, EncodeParamsBuilder, Error, Layer, Markers, Progression,
-    ProgressionChange, Quantisation, Roi, Tiles,
+    EncodeParams, Error, Progression,
+    encode::{
+        ComponentParams, EncodeParamsBuilder, Layer, Markers, ProgressionChange, Quantisation, Roi,
+        Tiles,
+    },
 };
 
 #[test]

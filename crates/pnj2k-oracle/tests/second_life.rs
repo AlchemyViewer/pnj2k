@@ -15,7 +15,7 @@ mod common;
 use std::fmt::Write as _;
 use std::fs;
 
-use pnj2k::{Content, Decoder, EncodeParams, Encoder, ImageRef};
+use pnj2k::{Decoder, EncodeParams, Encoder, ImageRef, encode::Content};
 
 /// 64-bit FNV-1a.
 fn fnv1a(bytes: &[u8]) -> u64 {

@@ -6,7 +6,7 @@
 //! its length, and the third the decode's discard, output and threads. The
 //! rest is the codestream.
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, Limits, Mode, ScopedThreads};
+use pnj2k::{Codestream, DecodeRequest, Decoder, Limits, Mode, decode::ScopedThreads};
 
 pub(crate) fn check(input: &[u8]) {
     let [a, b, c, data @ ..] = input else {

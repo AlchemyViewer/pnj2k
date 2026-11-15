@@ -4,7 +4,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use pnj2k::{Content, ImageRef, resize};
+use pnj2k::{
+    ImageRef,
+    encode::{Content, resize},
+};
 
 struct Counting;
 

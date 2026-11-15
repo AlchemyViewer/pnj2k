@@ -648,9 +648,9 @@ mod tests {
     fn opposing_resizes_keep_linear_light_and_unweighted_alpha() {
         let px = [0u8, 0, 0, 0, 255, 255, 255, 255];
         let image = ImageRef::new(&px, 1, 2, 4, 4);
-        let resized = crate::resize(&image, 4, 1, Content::Colour).unwrap();
+        let resized = crate::encode::resize(&image, 4, 1, Content::Colour).unwrap();
         assert_eq!(resized, [188, 188, 188, 128].repeat(4));
-        let resized = crate::resize(&image, 4, 1, Content::Data).unwrap();
+        let resized = crate::encode::resize(&image, 4, 1, Content::Data).unwrap();
         assert_eq!(resized, [128; 16]);
     }
 
@@ -658,7 +658,7 @@ mod tests {
     fn opposing_resizes_renormalise_normals_after_both_passes() {
         let px = [255u8, 128, 128, 128, 255, 128];
         let image = ImageRef::new(&px, 1, 2, 3, 3);
-        let resized = crate::resize(&image, 4, 1, Content::Normal).unwrap();
+        let resized = crate::encode::resize(&image, 4, 1, Content::Normal).unwrap();
         for normal in resized.as_chunks::<3>().0 {
             assert_eq!(normal, &[218, 218, 128]);
         }

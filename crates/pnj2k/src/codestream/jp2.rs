@@ -1370,7 +1370,7 @@ mod tests {
     }
 
     /// The pixels of `f`, parsed strictly and decoded in `format`.
-    fn pixels(f: &[u8], format: crate::PixelFormat) -> Vec<u8> {
+    fn pixels(f: &[u8], format: crate::decode::PixelFormat) -> Vec<u8> {
         let cs = strict(f);
         let req = crate::DecodeRequest::new().format(format);
         let img = crate::Decoder::new().decode(&cs, f, &req).unwrap();
@@ -1435,7 +1435,7 @@ mod tests {
             start..to_end.len()
         );
         assert_eq!(find_codestream(&to_end).unwrap(), start..to_end.len());
-        assert_eq!(pixels(&to_end, crate::PixelFormat::Rgb8), px);
+        assert_eq!(pixels(&to_end, crate::decode::PixelFormat::Rgb8), px);
 
         let mut extended = file_of(&before);
         extended.extend_from_slice(b"\0\0\0\x01jp2c");
@@ -1449,7 +1449,7 @@ mod tests {
             range
         );
         assert_eq!(find_codestream(&extended).unwrap(), range);
-        assert_eq!(pixels(&extended, crate::PixelFormat::Rgb8), px);
+        assert_eq!(pixels(&extended, crate::decode::PixelFormat::Rgb8), px);
     }
 
     /// T.800 Tables I.12 and I.13: NE in two bytes, NPC in one, each B a
@@ -1550,7 +1550,7 @@ mod tests {
         // 0, 1023, 513 and 256 of 10 bits; -128, -1, 0 and 127 of 8 signed
         // bits; 0, 15, 5 and 3 of 4 bits.
         let colours = [[0, 0, 0], [255, 127, 255], [128, 128, 85], [64, 255, 51]];
-        let got = pixels(&f, crate::PixelFormat::Rgba8);
+        let got = pixels(&f, crate::decode::PixelFormat::Rgba8);
         for (i, (got, src)) in got.chunks(4).zip(px.chunks(2)).enumerate() {
             let c = colours[usize::from(src[0])];
             assert_eq!(got, [c[0], c[1], c[2], src[1]], "pixel {i}");
@@ -1578,7 +1578,7 @@ mod tests {
         ] {
             let f = with_type(ftyp);
             assert_eq!(strict(&f).jp2_header().cloned(), want, "{ftyp:?}");
-            assert_eq!(pixels(&f, crate::PixelFormat::Rgb8), px, "{ftyp:?}");
+            assert_eq!(pixels(&f, crate::decode::PixelFormat::Rgb8), px, "{ftyp:?}");
             assert_eq!(crate::probe(&f).unwrap(), crate::probe(&plain).unwrap());
         }
     }
@@ -1615,7 +1615,7 @@ mod tests {
         ];
         let check = |f: &[u8], name: &str| {
             assert_eq!(strict(f).jp2_header().cloned(), want, "{name}");
-            assert_eq!(pixels(f, crate::PixelFormat::Rgb8), px, "{name}");
+            assert_eq!(pixels(f, crate::decode::PixelFormat::Rgb8), px, "{name}");
             assert_eq!(&f[find_codestream(f).unwrap()], &*cs, "{name}");
         };
         for b in &skipped {
@@ -1689,7 +1689,7 @@ mod tests {
             &cs,
         );
         assert_eq!(strict(&f).jp2_header().unwrap().colour, [Colour::SRGB]);
-        assert_eq!(pixels(&f, crate::PixelFormat::Rgb8), px);
+        assert_eq!(pixels(&f, crate::decode::PixelFormat::Rgb8), px);
     }
 
     /// T.800 Table I.10: 16 is sRGB, 17 greyscale and 18 sYCC, in the four
@@ -1723,7 +1723,7 @@ mod tests {
             let f = [&*plain, &second].concat();
             assert_eq!(strict(&f).jp2_header().cloned(), want);
             assert_eq!(&f[find_codestream(&f).unwrap()], &*cs);
-            assert_eq!(pixels(&f, crate::PixelFormat::Rgb8), px);
+            assert_eq!(pixels(&f, crate::decode::PixelFormat::Rgb8), px);
             let (got, first) = (crate::probe(&f).unwrap(), crate::probe(&plain).unwrap());
             assert_eq!(got, first);
         }
@@ -1822,7 +1822,7 @@ mod tests {
             ([(3, 0, 1), (2, 2, 0), (1, 0, 2), (0, 0, 3)], [3, 1, 0, 2]),
         ] {
             let f = jp2(&[ihdr(4), boxed(b"colr", &SRGB), cdef(&defs)], &cs);
-            let got = pixels(&f, crate::PixelFormat::Rgba8);
+            let got = pixels(&f, crate::decode::PixelFormat::Rgba8);
             for (i, (got, src)) in got.chunks(4).zip(px.chunks(4)).enumerate() {
                 assert_eq!(got, order.map(|c| src[c]), "pixel {i} of {defs:?}");
             }
@@ -1837,7 +1837,7 @@ mod tests {
             ],
             &cs,
         );
-        let got = pixels(&f, crate::PixelFormat::Rgb8);
+        let got = pixels(&f, crate::decode::PixelFormat::Rgb8);
         for (got, src) in got.chunks(3).zip(px.chunks(3)) {
             assert_eq!(got, [src[2], src[1], src[0]]);
         }
@@ -1851,15 +1851,15 @@ mod tests {
         let deep: Vec<u16> = (0..64).map(|i| i * 61 % 4096).collect();
         let signed: Vec<i32> = (0..64).map(|i| i * 3 - 96).collect();
         let comps = [
-            crate::ComponentRef::new(&*deep, 8, 8, 8).precision(12, false),
-            crate::ComponentRef::new(&*signed, 8, 8, 8).precision(8, true),
+            crate::encode::ComponentRef::new(&*deep, 8, 8, 8).precision(12, false),
+            crate::encode::ComponentRef::new(&*signed, 8, 8, 8).precision(8, true),
         ];
         let params = crate::EncodeParams::builder()
             .reversible(true)
             .build()
             .unwrap();
         let cs = crate::Encoder::new(params)
-            .encode_components(&crate::Components::new(8, 8, &comps))
+            .encode_components(&crate::encode::Components::new(8, 8, &comps))
             .unwrap();
         let f = jp2(
             &[
@@ -1890,7 +1890,7 @@ mod tests {
         let params = crate::EncodeParams::builder()
             .reversible(true)
             .colour_transform(Some(false))
-            .block_style(crate::BlockStyle::HT)
+            .block_style(crate::encode::BlockStyle::HT)
             .build()
             .unwrap();
         crate::Encoder::new(params).encode(&image).unwrap()
@@ -1913,7 +1913,7 @@ mod tests {
             let f = file_of(&[boxed(b"ftyp", ftyp), header.clone(), boxed(b"jp2c", &cs)]);
             let h = strict(&f).jp2_header().cloned().unwrap();
             assert_eq!((h.jph, &*h.colour), (jph, &[Colour::SRGB][..]), "{ftyp:?}");
-            assert_eq!(pixels(&f, crate::PixelFormat::Rgb8), px, "{ftyp:?}");
+            assert_eq!(pixels(&f, crate::decode::PixelFormat::Rgb8), px, "{ftyp:?}");
         }
     }
 
@@ -2035,16 +2035,17 @@ mod tests {
             crate::EncodeParams::builder()
                 .reversible(true)
                 .block_style(style)
-                .jp2(crate::Jp2::new().colour(colour.clone()))
+                .jp2(crate::jp2::Jp2::new().colour(colour.clone()))
                 .build()
                 .unwrap()
         };
         // A JP2 file holds no parameterised colour specification.
-        let refused = crate::Encoder::new(params(crate::BlockStyle::NONE, &colour)).encode(&image);
+        let refused =
+            crate::Encoder::new(params(crate::encode::BlockStyle::NONE, &colour)).encode(&image);
         assert!(matches!(refused, Err(Error::InvalidParameter(_))));
         for (style, brand, colour) in [
-            (crate::BlockStyle::HT, b"jph ", colour),
-            (crate::BlockStyle::NONE, b"jp2 ", Colour::SRGB),
+            (crate::encode::BlockStyle::HT, b"jph ", colour),
+            (crate::encode::BlockStyle::NONE, b"jp2 ", Colour::SRGB),
         ] {
             let f = crate::Encoder::new(params(style, &colour))
                 .encode(&image)
@@ -2053,10 +2054,10 @@ mod tests {
             assert_eq!(f[SIGNATURE.len()..][..20], boxed(b"ftyp", &ftyp));
             let cs = crate::Codestream::parse(&f, Mode::Lenient).unwrap();
             let h = cs.jp2_header().unwrap();
-            let jph = style == crate::BlockStyle::HT;
+            let jph = style == crate::encode::BlockStyle::HT;
             assert_eq!(h.jph, jph);
             assert_eq!(h.colour, [colour]);
-            let req = crate::DecodeRequest::new().format(crate::PixelFormat::Rgb8);
+            let req = crate::DecodeRequest::new().format(crate::decode::PixelFormat::Rgb8);
             let img = crate::Decoder::new().decode(&cs, &f, &req).unwrap();
             assert_eq!(img.as_u8().unwrap(), px);
         }

@@ -1,6 +1,8 @@
 //! What a decode and a codestream report of the layers their data held.
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Layer, Mode};
+use pnj2k::{
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode, encode::Layer,
+};
 
 /// A codestream of 65 535 layers, the most there can be (T.800 Table A.14),
 /// reaches every one of them where its data is whole.

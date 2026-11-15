@@ -4,8 +4,10 @@
 #![cfg(feature = "openjpeg")]
 
 use pnj2k::{
-    ChannelDefinition, Codestream, ComponentMapping, ComponentRef, Components, DecodeRequest,
-    Decoder, EncodeParams, Encoder, ImageRef, Jp2, Mode, Palette, PixelFormat,
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode,
+    decode::PixelFormat,
+    encode::{ComponentRef, Components},
+    jp2::{ChannelDefinition, ComponentMapping, Jp2, Palette},
 };
 use pnj2k_oracle::openjpeg;
 

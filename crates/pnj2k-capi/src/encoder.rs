@@ -6,8 +6,8 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
 use pnj2k::{
-    ComponentRef, ComponentSamples, Components, Content, EncodeParams, Encoder, ImageRef,
-    ImageRef16, Weighting,
+    EncodeParams, Encoder, ImageRef,
+    encode::{ComponentRef, ComponentSamples, Components, Content, ImageRef16, Weighting},
 };
 
 use crate::decoder::refuse_allocated;
@@ -606,7 +606,7 @@ pub unsafe extern "C" fn pnj2k_resize(
             if overlap(dst.pixels, rows.needed, src.pixels, src.size) {
                 return Err(arg("the output overlaps the source"));
             }
-            let resized = pnj2k::resize(&img, width, height, content)?;
+            let resized = pnj2k::encode::resize(&img, width, height, content)?;
             // Packed rows of the size asked for, which `rows.needed` bounds.
             assert_eq!(
                 resized.len(),

@@ -10,7 +10,10 @@
 //! With `PNJ2K_SECOND_LIFE_RECORD` set, the test prints the table instead
 //! of checking it.
 
-use pnj2k::{Content, EncodeParams, EncodeParamsBuilder, Encoder, ImageRef, Weighting};
+use pnj2k::{
+    EncodeParams, Encoder, ImageRef,
+    encode::{Content, EncodeParamsBuilder, Weighting},
+};
 
 /// What a generated image's last channel holds, when it has 2 or 4.
 #[derive(Clone, Copy)]

@@ -19,12 +19,7 @@
 mod held;
 
 use libfuzzer_sys::fuzz_target;
-use pnj2k::{
-    BlockStyle, Codestream, ComponentRef, ComponentSamples, Components, Content, DecodeRequest,
-    Decoder, EncodeParams, Encoder, Error, HtSets, ImageRef, Jp2, Layer, Markers, Mode,
-    PixelFormat, Profile, Progression, Quantisation, QuantisationStyle, Roi, TileParts, Tiles,
-    Weighting,
-};
+use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode, Progression, decode::PixelFormat, encode::{BlockStyle, ComponentRef, ComponentSamples, Components, Content, HtSets, Layer, Markers, Profile, Quantisation, QuantisationStyle, Roi, TileParts, Tiles, Weighting}, jp2::Jp2};
 
 fuzz_target!(|input: &[u8]| {
     held::hold(input);

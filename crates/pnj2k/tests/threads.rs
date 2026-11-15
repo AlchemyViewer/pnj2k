@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, Mode, ScopedThreads};
+use pnj2k::{Codestream, DecodeRequest, Decoder, Mode, decode::ScopedThreads};
 
 const fn send<T: Send>() {}
 
@@ -22,25 +22,25 @@ const _: () = {
     send_sync::<pnj2k::DecodeRequest<'static>>();
     send_sync::<pnj2k::EncodeParams>();
     send_sync::<pnj2k::ImageRef<'static>>();
-    send_sync::<pnj2k::ImageMut<'static>>();
+    send_sync::<pnj2k::decode::ImageMut<'static>>();
     send_sync::<pnj2k::Limits>();
-    send_sync::<pnj2k::ScopedThreads>();
+    send_sync::<pnj2k::decode::ScopedThreads>();
 
     // What a call gives.
     send_sync::<pnj2k::Info>();
     send_sync::<pnj2k::Component>();
     send_sync::<pnj2k::Comment>();
-    send_sync::<pnj2k::Jp2Header>();
-    send_sync::<pnj2k::DecodedShape>();
-    send_sync::<pnj2k::Image>();
-    send_sync::<pnj2k::Decoded>();
-    send_sync::<pnj2k::Planes>();
-    send_sync::<pnj2k::Plane>();
-    send_sync::<pnj2k::Reach>();
+    send_sync::<pnj2k::jp2::Jp2Header>();
+    send_sync::<pnj2k::decode::DecodedShape>();
+    send_sync::<pnj2k::decode::Image>();
+    send_sync::<pnj2k::decode::Decoded>();
+    send_sync::<pnj2k::decode::Planes>();
+    send_sync::<pnj2k::decode::Plane>();
+    send_sync::<pnj2k::decode::Reach>();
     send_sync::<pnj2k::Error>();
     send_sync::<pnj2k::Warning>();
     #[cfg(feature = "unstable-measure")]
-    send_sync::<pnj2k::Report>();
+    send_sync::<pnj2k::encode::Report>();
 };
 
 /// Every texture of a corpus sample, whole and cut at 600 and 2000 bytes,
@@ -78,7 +78,7 @@ fn corpus_threaded_decodes_match_one_thread() {
                         failures.push(format!(
                             "{} at {cut} bytes, reduce {reduce}, {} threads",
                             path.display(),
-                            pnj2k::Executor::threads(ex)
+                            pnj2k::decode::Executor::threads(ex)
                         ));
                     }
                     compared += 1;

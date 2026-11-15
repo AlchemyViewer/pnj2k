@@ -1,8 +1,8 @@
 //! Images of interleaved 16-bit samples.
 
 use pnj2k::{
-    Codestream, ComponentRef, Components, DecodeRequest, Decoder, EncodeParams, Encoder, Error,
-    ImageRef16, Mode,
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, Mode,
+    encode::{ComponentRef, Components, ImageRef16},
 };
 
 /// Rows of `width * channels` samples `stride` apart, the gaps between

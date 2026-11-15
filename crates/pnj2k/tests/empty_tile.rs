@@ -1,8 +1,8 @@
 //! Tiles that hold no sample of any component, and so no packet.
 
 use pnj2k::{
-    Codestream, ComponentRef, Components, DecodeRequest, Decoder, EncodeParams, Encoder, Markers,
-    Mode, Tiles,
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Mode,
+    encode::{ComponentRef, Components, Markers, Tiles},
 };
 
 /// A tile-part of no packets has no packet lengths (PLT) and no packed

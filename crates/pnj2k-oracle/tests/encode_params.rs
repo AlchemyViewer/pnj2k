@@ -77,7 +77,7 @@ proptest! {
             let theirs = openjpeg::decode_planes(&bytes, u32::from(reduce), 0)
                 .map_err(|e| TestCaseError::fail(format!("OpenJPEG, reduce {reduce}: {}", e.0)))?;
             prop_assert_eq!(ours.planes().len(), theirs.len());
-            let sizes = |p: &pnj2k::Plane, b: &openjpeg::Plane| (p.width(), p.height()) == (b.width, b.height);
+            let sizes = |p: &pnj2k::decode::Plane, b: &openjpeg::Plane| (p.width(), p.height()) == (b.width, b.height);
             if reduce > 0 && !ours.planes().iter().zip(&theirs).all(|(a, b)| sizes(a, b)) {
                 continue;
             }

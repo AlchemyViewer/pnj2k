@@ -32,7 +32,8 @@ a lossless codestream with two quality layers, and a codestream using
 Second Life's upload profile.
 
 ```rust
-use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Layer, Mode};
+use pnj2k::encode::Layer;
+use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data = std::fs::read("texture.j2c")?;

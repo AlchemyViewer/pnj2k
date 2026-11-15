@@ -112,7 +112,7 @@ fn precincts_clip_their_code_blocks() {
 /// losslessly.
 #[test]
 fn progression_changes_must_give_every_packet() {
-    use crate::{Progression, ProgressionChange};
+    use crate::{Progression, encode::ProgressionChange};
 
     let (w, h) = (64u32, 48u32);
     let px = texture(w, h, 3, 5);
@@ -170,7 +170,7 @@ fn progression_changes_must_give_every_packet() {
 /// one more is refused.
 #[test]
 fn progression_changes_fill_one_poc_segment_and_no_more() {
-    use crate::{Progression, ProgressionChange};
+    use crate::{Progression, encode::ProgressionChange};
 
     let px = [100u8; 16];
     for (count, most) in [(1u16, 9361usize), (257, 7281)] {

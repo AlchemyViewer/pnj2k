@@ -8,9 +8,12 @@
 )]
 
 use pnj2k::{
-    BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, EncodeParams,
-    Encoder, ImageRef, Layer, Markers, Profile, Progression, ProgressionChange, Quantisation,
-    QuantisationStyle, Roi, TileAllocation, TileParts, Tiles,
+    EncodeParams, Encoder, ImageRef, Progression,
+    encode::{
+        BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, Layer,
+        Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation,
+        TileParts, Tiles,
+    },
 };
 use proptest::prelude::*;
 

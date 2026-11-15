@@ -3,6 +3,13 @@ files, defined by ISO/IEC 15444-1 and ITU-T T.800, and for HTJ2K
 codestreams and JPH files, defined by ISO/IEC 15444-15 and ITU-T T.814.
 The encoder includes a preset for Second Life's texture upload profile.
 
+The crate root holds what a decode or an encode begins with: the
+[`Decoder`] and its [`DecodeRequest`], the [`Encoder`] with its
+[`EncodeParams`] and [`ImageRef`], a parsed [`Codestream`], and the
+[`Error`], [`Warning`]s, [`Mode`] and [`Limits`] they share. What a decode
+gives is in [`decode`], what an encode takes besides in [`encode`], and
+the metadata of JP2 and JPH files in [`jp2`].
+
 Version 0.1.0 is a beta. The API may change in 0.2. The `parallel` feature
 implements [`Executor`] for rayon thread pools. `unstable-measure` exposes
 measurement hooks used by this repository's tools and is outside semantic
@@ -31,7 +38,7 @@ let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
 let mut decoder = pnj2k::Decoder::new();
 let req = pnj2k::DecodeRequest::new()
     .reduce(1)
-    .format(pnj2k::PixelFormat::Gray8);
+    .format(pnj2k::decode::PixelFormat::Gray8);
 let image = decoder.decode(&cs, &bytes, &req)?;
 assert_eq!((image.width(), image.height()), (4, 4));
 assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
@@ -53,7 +60,7 @@ let req = pnj2k::DecodeRequest::new().flip_rows(true);
 let shape = cs.decoded_shape(&req)?;
 let stride = 16;
 let mut buf = vec![0u8; stride * shape.height as usize];
-let out = pnj2k::ImageMut::new(&mut buf, shape.width, shape.height, stride);
+let out = pnj2k::decode::ImageMut::new(&mut buf, shape.width, shape.height, stride);
 pnj2k::Decoder::new().decode_into(&cs, &bytes, &req, out)?;
 # Ok::<(), pnj2k::Error>(())
 ```
@@ -168,7 +175,7 @@ interleaved 16-bit ones ([`ImageRef16`], [`Encoder::encode16`]) or
 planar components of 1 to 38 bits ([`Encoder::encode_components`]).
 [`EncodeParams::new`] gives Part 1's usual parameters: one tile, five
 decomposition levels of the 9/7 wavelet (the 5/3 where
-[`reversible`](EncodeParamsBuilder::reversible)), 64x64 code-blocks, the
+[`reversible`](encode::EncodeParamsBuilder::reversible)), 64x64 code-blocks, the
 colour transform where the first three components allow it, LRCP
 progression, and one quality layer of every pass.
 [`EncodeParams::builder`] sets every parameter Part 1 lets an encoder
@@ -185,11 +192,11 @@ let rgb: Vec<u8> = (0..96 * 64).flat_map(|i| [(i % 96) as u8, (i / 96) as u8, 40
 let image = pnj2k::ImageRef::new(&rgb, 96, 64, 96 * 3, 3);
 let params = pnj2k::EncodeParams::builder()
     .reversible(true)
-    .tiles(pnj2k::Tiles::new(64, 64))
+    .tiles(pnj2k::encode::Tiles::new(64, 64))
     .progression(pnj2k::Progression::Rpcl)
-    .layers(&[pnj2k::Layer::Bytes(3000), pnj2k::Layer::All])
-    .markers(pnj2k::Markers::SOP | pnj2k::Markers::EPH)
-    .jp2(pnj2k::Jp2::new())
+    .layers(&[pnj2k::encode::Layer::Bytes(3000), pnj2k::encode::Layer::All])
+    .markers(pnj2k::encode::Markers::SOP | pnj2k::encode::Markers::EPH)
+    .jp2(pnj2k::jp2::Jp2::new())
     .build()?;
 let bytes = pnj2k::Encoder::new(params).encode(&image)?;
 
@@ -207,7 +214,7 @@ target. The passes chosen remove the most weighted squared error for
 their bytes, each pass cut at the fewest bytes that decode it.
 Parameters outside Part 1's limits, or that break a declared profile, are
 refused with [`Error::InvalidParameter`], its message naming the parameter
-and the limit: by [`build`](EncodeParamsBuilder::build) where the
+and the limit: by [`build`](encode::EncodeParamsBuilder::build) where the
 parameter alone is out of range, and by the encode where the image
 decides.
 
@@ -224,7 +231,7 @@ let rgba: Vec<u8> = (0..64 * 64)
 let image = pnj2k::ImageRef::new(&rgba, 64, 64, 64 * 4, 4);
 let params = pnj2k::EncodeParams::second_life()
     .into_builder()
-    .content(pnj2k::Content::Colour)
+    .content(pnj2k::encode::Content::Colour)
     .comment("uploaded")
     .build()?;
 let bytes = pnj2k::Encoder::new(params).encode(&image)?;
@@ -268,7 +275,7 @@ for every 63rd job handed to a pool from outside it.
 # let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
 #     .encode(&pnj2k::ImageRef::new(&grey, 256, 256, 256, 1))?;
 let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
-let threads = pnj2k::ScopedThreads::new(4);
+let threads = pnj2k::decode::ScopedThreads::new(4);
 let req = pnj2k::DecodeRequest::new().executor(&threads);
 let image = pnj2k::Decoder::new().decode(&cs, &bytes, &req)?;
 assert_eq!(image.width(), 256);
@@ -323,3 +330,23 @@ assert_eq!(image.width(), 256);
 The crate forbids `unsafe` code. Its minimum supported Rust version is
 1.89, raised only for a feature the code needs and only in a minor
 release.
+
+[`ComponentParams`]: encode::ComponentParams
+[`Content`]: encode::Content
+[`EncodeParamsBuilder::build`]: encode::EncodeParamsBuilder::build
+[`EncodeParamsBuilder::jp2`]: encode::EncodeParamsBuilder::jp2
+[`EncodeParamsBuilder::quality_cap`]: encode::EncodeParamsBuilder::quality_cap
+[`EncodeParamsBuilder::reversible`]: encode::EncodeParamsBuilder::reversible
+[`Executor`]: decode::Executor
+[`HtSets::Multiple`]: encode::HtSets::Multiple
+[`ImageRef16`]: encode::ImageRef16
+[`Jp2`]: jp2::Jp2
+[`Jp2Header`]: jp2::Jp2Header
+[`Layer`]: encode::Layer
+[`Markers`]: encode::Markers
+[`Profile`]: encode::Profile
+[`Reach`]: decode::Reach
+[`Roi`]: encode::Roi
+[`ScopedThreads`]: decode::ScopedThreads
+[`Weighting::NEAR`]: encode::Weighting::NEAR
+[`resize`]: encode::resize

@@ -2417,15 +2417,15 @@ fn interpolate_blends_the_samples_upsample_repeats() {
     // other one each way.
     let (grey, sparse) = ([0u8; 16], [0u8, 100, 0, 100]);
     let planes = [
-        pnj2k::ComponentRef::new(&grey[..], 4, 4, 4),
-        pnj2k::ComponentRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
+        pnj2k::encode::ComponentRef::new(&grey[..], 4, 4, 4),
+        pnj2k::encode::ComponentRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
     ];
     let lossless = pnj2k::EncodeParams::builder()
         .reversible(true)
         .build()
         .unwrap();
     let data = pnj2k::Encoder::new(lossless)
-        .encode_components(&pnj2k::Components::new(4, 4, &planes))
+        .encode_components(&pnj2k::encode::Components::new(4, 4, &planes))
         .unwrap();
     let dec = Dec::new();
     let decode = |flags: u32| {
@@ -3036,13 +3036,13 @@ fn ht_sets_reach_the_encoder() {
     // The library's own, of the same parameters.
     let image = pnj2k::ImageRef::new(&px, w, h, (w * 3) as usize, 3);
     for (sets, bytes) in [
-        (pnj2k::HtSets::Single, &single),
-        (pnj2k::HtSets::Multiple, &multiple),
+        (pnj2k::encode::HtSets::Single, &single),
+        (pnj2k::encode::HtSets::Multiple, &multiple),
     ] {
         let params = pnj2k::EncodeParams::builder()
-            .block_style(pnj2k::BlockStyle::HT)
+            .block_style(pnj2k::encode::BlockStyle::HT)
             .ht_sets(sets)
-            .layers(&sizes.map(pnj2k::Layer::Bytes))
+            .layers(&sizes.map(pnj2k::encode::Layer::Bytes))
             .build()
             .unwrap();
         let own = pnj2k::Encoder::new(params).encode(&image).unwrap();
@@ -3195,7 +3195,7 @@ fn jp2_params_write_a_jp2_file() {
     let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict).unwrap();
     let hdr = cs.jp2_header().unwrap();
     assert!(hdr.colourspace_unknown);
-    assert_eq!(hdr.colour, [pnj2k::Colour::SRGB]);
+    assert_eq!(hdr.colour, [pnj2k::jp2::Colour::SRGB]);
     let palette = hdr.palette.as_ref().unwrap();
     assert_eq!(
         (palette.entries, palette.values.as_slice()),
@@ -3211,7 +3211,7 @@ fn jp2_params_write_a_jp2_file() {
     );
     assert_eq!(
         hdr.display_resolution,
-        Some(pnj2k::Resolution::new((72, 1, -2), (96, 2, 1)))
+        Some(pnj2k::jp2::Resolution::new((72, 1, -2), (96, 2, 1)))
     );
     assert_eq!(hdr.capture_resolution, None);
 }

@@ -2,7 +2,7 @@
 
 use crate::codestream::ChannelDefinition;
 use crate::codestream::Rect;
-use crate::{Error, Jp2Header, Warning};
+use crate::{Error, Warning, jp2::Jp2Header};
 
 /// An interleaved pixel format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

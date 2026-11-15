@@ -473,7 +473,8 @@ impl Encoder {
     /// # Examples
     ///
     /// ```
-    /// use pnj2k::{ComponentRef, Components, EncodeParams, Encoder};
+    /// use pnj2k::encode::{ComponentRef, Components};
+    /// use pnj2k::{EncodeParams, Encoder};
     ///
     /// // A 12-bit image with a chroma-like second component at half the
     /// // first's resolution across and down.
@@ -2186,7 +2187,7 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
 /// ```
 /// let pixels = [0u8, 0, 0, 255, 255, 255];
 /// let image = pnj2k::ImageRef::new(&pixels, 2, 1, 6, 3);
-/// let half = pnj2k::resize(&image, 1, 1, pnj2k::Content::Colour)?;
+/// let half = pnj2k::encode::resize(&image, 1, 1, pnj2k::encode::Content::Colour)?;
 /// // Half the light, in sRGB.
 /// assert_eq!(half, [188, 188, 188]);
 /// # Ok::<(), pnj2k::Error>(())

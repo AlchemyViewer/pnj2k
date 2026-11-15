@@ -2,9 +2,12 @@
 //! from their structs into an `EncodeParamsBuilder`.
 
 use pnj2k::{
-    BlockStyle, ChannelDefinition, Colour, ComponentMapping, ComponentParams, EncodeParamsBuilder,
-    HtSets, Jp2, Layer, Markers, Palette, Profile, Progression, ProgressionChange, Quantisation,
-    QuantisationStyle, Resolution, Roi, TileAllocation, TileParts, Tiles,
+    Progression,
+    encode::{
+        BlockStyle, ComponentParams, EncodeParamsBuilder, HtSets, Layer, Markers, Profile,
+        ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts, Tiles,
+    },
+    jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2, Palette, Resolution},
 };
 
 use crate::ffi::{Fail, arg, bytes, elements, read_array, read_in};

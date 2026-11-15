@@ -36,7 +36,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use pnj2k::{
-    Codestream, Content, DecodeRequest, EncodeParams, ImageRef, Mode, PixelFormat, Weighting,
+    Codestream, DecodeRequest, EncodeParams, ImageRef, Mode,
+    decode::PixelFormat,
+    encode::{Content, Weighting},
 };
 use pnj2k_oracle::command::{Command, EncodeCommand};
 use pnj2k_oracle::quality::{self, Image};
@@ -159,8 +161,8 @@ fn pnj2k_params(name: &str) -> Option<EncodeParams> {
             "nocap" => p = p.quality_cap(None),
             "noskip" => p = p.pass_skipping(false),
             "bypass" => p = p.bypass(true),
-            "ht" => p = p.block_style(pnj2k::BlockStyle::HT),
-            "htsets" => p = p.ht_sets(pnj2k::HtSets::Multiple),
+            "ht" => p = p.block_style(pnj2k::encode::BlockStyle::HT),
+            "htsets" => p = p.ht_sets(pnj2k::encode::HtSets::Multiple),
             "off" => p = p.weighting(Weighting::Off),
             "lossless" => p = p.reversible(true),
             "data" => p = p.content(Content::Data),

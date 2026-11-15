@@ -16,8 +16,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pnj2k::{
-    Codestream, Colour, ComponentRef, Components, Content, DecodeRequest, Decoder, EncodeParams,
-    Encoder, Error, ImageMut, ImageRef, Jp2, Limits, Mode, PixelFormat,
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Limits, Mode,
+    decode::{ImageMut, PixelFormat},
+    encode::{ComponentRef, Components, Content},
+    jp2::{Colour, Jp2},
 };
 
 struct Counting;
@@ -162,7 +164,7 @@ fn second_round_on(
     decoder: &mut Decoder,
     data: &[u8],
     out: &mut Vec<u8>,
-    executor: Option<&dyn pnj2k::Executor>,
+    executor: Option<&dyn pnj2k::decode::Executor>,
 ) -> Option<(u64, bool)> {
     let allocations = || match executor {
         Some(_) => all_allocations(),
@@ -418,7 +420,7 @@ fn a_reused_decoder_releases_storage_when_limits_tighten() {
     let large_cs = Codestream::parse(&large, Mode::Strict).unwrap();
     let small_cs = Codestream::parse_with_limits(&small, Mode::Strict, limits).unwrap();
     let expected = Decoder::new().decode(&small_cs, &small, &req).unwrap();
-    let threads = pnj2k::ScopedThreads::new(4);
+    let threads = pnj2k::decode::ScopedThreads::new(4);
     let base = ALL_HELD.load(Ordering::Relaxed);
     let mut decoder = Decoder::new();
     drop(
@@ -622,7 +624,7 @@ fn rejected_encodes_do_not_copy_large_parameters() {
     let _turn = turn();
     let params = EncodeParams::builder()
         .levels(0)
-        .roi(pnj2k::Roi::new().mask(1024, 1024, vec![true; 1024 * 1024]))
+        .roi(pnj2k::encode::Roi::new().mask(1024, 1024, vec![true; 1024 * 1024]))
         .build()
         .unwrap();
     let mut encoder = Encoder::new(params);
@@ -680,7 +682,7 @@ fn a_decode_holds_no_more_than_its_limit() {
             d.decode_planes(cs, data, &req).map(drop)
         }),
         ("pixels in floating point on four threads", |d, cs, data| {
-            let threads = pnj2k::ScopedThreads::new(4);
+            let threads = pnj2k::decode::ScopedThreads::new(4);
             let req = DecodeRequest::new().fixed_point(false).executor(&threads);
             d.decode(cs, data, &req).map(drop)
         }),
@@ -699,17 +701,17 @@ fn a_decode_holds_no_more_than_its_limit() {
             d.decode_planes(cs, data, &region(cs)).map(drop)
         }),
         ("pixels on four threads", |d, cs, data| {
-            let threads = pnj2k::ScopedThreads::new(4);
+            let threads = pnj2k::decode::ScopedThreads::new(4);
             let req = DecodeRequest::new().executor(&threads);
             d.decode(cs, data, &req).map(drop)
         }),
         ("planes on four threads", |d, cs, data| {
-            let threads = pnj2k::ScopedThreads::new(4);
+            let threads = pnj2k::decode::ScopedThreads::new(4);
             let req = DecodeRequest::new().executor(&threads);
             d.decode_planes(cs, data, &req).map(drop)
         }),
         ("a region's pixels on four threads", |d, cs, data| {
-            let threads = pnj2k::ScopedThreads::new(4);
+            let threads = pnj2k::decode::ScopedThreads::new(4);
             d.decode(cs, data, &region(cs).executor(&threads)).map(drop)
         }),
     ];
@@ -749,7 +751,7 @@ fn a_decode_of_many_components_holds_no_more_than_its_limit() {
             d.decode(cs, data, &req).map(drop)
         }),
         ("planes on four threads", |d, cs, data| {
-            let threads = pnj2k::ScopedThreads::new(4);
+            let threads = pnj2k::decode::ScopedThreads::new(4);
             let req = DecodeRequest::new().executor(&threads);
             d.decode_planes(cs, data, &req).map(drop)
         }),
@@ -780,7 +782,7 @@ fn an_srgb_decode_holds_no_more_than_its_limit() {
             d.decode(cs, data, &req).map(drop)
         }),
         ("sRGB pixels on four threads", |d, cs, data| {
-            let threads = pnj2k::ScopedThreads::new(4);
+            let threads = pnj2k::decode::ScopedThreads::new(4);
             let req = DecodeRequest::new().srgb(true).executor(&threads);
             d.decode(cs, data, &req).map(drop)
         }),
@@ -847,7 +849,7 @@ fn an_upsampled_decode_holds_no_more_than_its_limit() {
             d.decode(cs, data, &req.region(5, 9, 40, 30)).map(drop)
         }),
         ("interpolated pixels on four threads", |d, cs, data| {
-            let threads = pnj2k::ScopedThreads::new(4);
+            let threads = pnj2k::decode::ScopedThreads::new(4);
             let req = DecodeRequest::new().upsample(true).interpolate(true);
             d.decode(cs, data, &req.executor(&threads)).map(drop)
         }),
@@ -973,8 +975,8 @@ fn icc(grey: bool) -> Vec<u8> {
 /// What four threads take to run beside a decode's own memory: four jobs
 /// that wait for each other, so that every thread is alive at once.
 fn four_threads_running() -> u64 {
-    use pnj2k::Executor;
-    let threads = pnj2k::ScopedThreads::new(4);
+    use pnj2k::decode::Executor;
+    let threads = pnj2k::decode::ScopedThreads::new(4);
     let all = std::sync::Barrier::new(4);
     let wait = |_| {
         all.wait();
@@ -1130,7 +1132,9 @@ fn component_roi() -> Vec<u8> {
     let (width, height) = (256, 128);
     let pixels = picture(width, height, 3, 11);
     let image = ImageRef::new(&pixels, width, height, width as usize * 3, 3);
-    let roi = pnj2k::Roi::new().rect(32, 16, 64, 48).components(&[1]);
+    let roi = pnj2k::encode::Roi::new()
+        .rect(32, 16, 64, 48)
+        .components(&[1]);
     let params = EncodeParams::second_life()
         .into_builder()
         .reversible(true)

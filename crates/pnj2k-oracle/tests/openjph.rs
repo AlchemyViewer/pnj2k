@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pnj2k::{
-    BlockStyle, Codestream, DecodeRequest, Decoder, EncodeParams, EncodeParamsBuilder, Encoder,
-    ImageRef, Layer, Mode, PixelFormat, Progression, Tiles,
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode, Progression,
+    decode::PixelFormat,
+    encode::{BlockStyle, EncodeParamsBuilder, Layer, Tiles},
 };
 
 /// OpenJPH's tools, and a directory of this process's own for the files

@@ -1677,7 +1677,10 @@ fn the_data_check_costs_little_beside_a_decode() {
 /// layer.
 #[test]
 fn layer_ends_are_the_shortest_prefixes_holding_each_layer() {
-    use crate::{ComponentRef, Components, EncodeParams, Encoder, Layer, Markers, Tiles};
+    use crate::{
+        EncodeParams, Encoder,
+        encode::{ComponentRef, Components, Layer, Markers, Tiles},
+    };
 
     let (w, h) = (48u32, 40u32);
     let px: Vec<u8> = (0..w * h).map(|i| (i * 37 % 251) as u8).collect();

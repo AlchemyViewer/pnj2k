@@ -2,7 +2,7 @@
 //! decoder's JP2 reader.
 
 use super::*;
-use crate::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution};
+use crate::jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution};
 
 /// Parses `bytes` strictly, which fails on any box missing, misplaced or
 /// at odds with the codestream, and gives its JP2 header.

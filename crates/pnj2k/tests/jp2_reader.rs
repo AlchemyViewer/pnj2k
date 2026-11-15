@@ -17,7 +17,10 @@
 
 use std::path::PathBuf;
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, ImageMut, Mode, PixelFormat};
+use pnj2k::{
+    Codestream, DecodeRequest, Decoder, Mode,
+    decode::{ImageMut, PixelFormat},
+};
 
 /// Table G.1's peak error, the same for every file.
 const PEAK: i64 = 4;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Codestream, DecodeRequest, Decoder, Mode, PixelFormat};
+use crate::{Codestream, DecodeRequest, Decoder, Mode, decode::PixelFormat};
 use proptest::prelude::*;
 
 /// A synthetic texture: smooth gradients, a few hard edges and some noise,

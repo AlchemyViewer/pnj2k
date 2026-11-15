@@ -150,8 +150,8 @@ fn pnj2k_matches_openjpeg_on_every_file() {
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 let (w, h, n) = (image.width(), image.height(), image.format().channels());
                 let samples: Vec<i64> = match image.pixels() {
-                    pnj2k::Pixels::U8(v) => v.iter().map(|&s| i64::from(s)).collect(),
-                    pnj2k::Pixels::U16(v) => v.iter().map(|&s| i64::from(s)).collect(),
+                    pnj2k::decode::Pixels::U8(v) => v.iter().map(|&s| i64::from(s)).collect(),
+                    pnj2k::decode::Pixels::U16(v) => v.iter().map(|&s| i64::from(s)).collect(),
                     _ => unreachable!(),
                 };
                 (0..n)

@@ -5,10 +5,13 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use pnj2k::{
-    BlockStyle, Codestream, Colour, ComponentRef, ComponentSamples, Components, Content,
-    EncodeParams, Encoder, HtSets, ImageRef, ImageRef16, Jp2, Layer, Markers, Mode, Profile,
-    Progression, ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation,
-    TileParts, Tiles, Weighting,
+    Codestream, EncodeParams, Encoder, ImageRef, Mode, Progression,
+    encode::{
+        BlockStyle, ComponentRef, ComponentSamples, Components, Content, HtSets, ImageRef16, Layer,
+        Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation,
+        TileParts, Tiles, Weighting,
+    },
+    jp2::{Colour, Jp2},
 };
 
 use crate::failure::{Failure, print, read_file, write_file};

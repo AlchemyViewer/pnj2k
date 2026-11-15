@@ -10,8 +10,8 @@ mod extend_check;
 mod region_check;
 
 use pnj2k::{
-    Codestream, ComponentRef, Components, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef,
-    Layer, Markers, Mode, TileParts, Warning,
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode, Warning,
+    encode::{ComponentRef, Components, Layer, Markers, TileParts},
 };
 
 fn check(bytes: &[u8]) {

@@ -10,8 +10,8 @@ use crate::tier1::mq::Context;
 use crate::tier1::mq::encoder::MqEncoder;
 use crate::tier2::Packets;
 use crate::{
-    Codestream, DecodeRequest, Decoder, Error, ImageMut, Limits, Mode, PixelFormat, Samples,
-    Warning,
+    Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning,
+    decode::{ImageMut, PixelFormat, Samples},
 };
 
 /// Packet header bits, with a zero stuffed after every 0xFF byte.
@@ -778,7 +778,10 @@ fn a_colour_transform_over_mixed_depths_is_applied() {
 /// interest shifts the first component's coefficients past 30 bit-planes.
 #[test]
 fn a_colour_transform_joins_reversible_components_on_any_path() {
-    use crate::{ComponentRef, Components, EncodeParams, Encoder, Roi};
+    use crate::{
+        EncodeParams, Encoder,
+        encode::{ComponentRef, Components, Roi},
+    };
 
     let (w, h) = (24u32, 20u32);
     let samples: Vec<Vec<i32>> = (0..3i32)
@@ -1057,7 +1060,7 @@ fn predictable_termination_decodes_as_no_style() {
         ] {
             let x = decoder.decode_planes(&a, &plain, &req).unwrap();
             let y = decoder.decode_planes(&b, &erterm, &req).unwrap();
-            let bits = |p: &crate::Planes| match p.planes()[0].samples() {
+            let bits = |p: &crate::decode::Planes| match p.planes()[0].samples() {
                 Samples::F32(v) => v.iter().map(|s| i64::from(s.to_bits())).collect(),
                 Samples::I32(v) => v.iter().map(|&s| i64::from(s)).collect::<Vec<_>>(),
                 other => panic!("{other:?}"),
@@ -1275,7 +1278,7 @@ fn last_first<T: Copy>(px: &[T], row: usize) -> Vec<T> {
 /// reduced resolution and regions.
 #[test]
 fn flipped_rows_are_the_rows_last_first() {
-    use crate::{EncodeParams, Encoder, ImageRef, Tiles};
+    use crate::{EncodeParams, Encoder, ImageRef, encode::Tiles};
 
     let (width, height) = (70, 45);
     let px = busy_image(width, height, 3, 11);
@@ -1563,7 +1566,7 @@ struct InTurn {
     reverse: bool,
 }
 
-impl crate::Executor for InTurn {
+impl crate::decode::Executor for InTurn {
     fn threads(&self) -> usize {
         3
     }
@@ -1578,15 +1581,15 @@ impl crate::Executor for InTurn {
 }
 
 /// The executors decodes spread over threads are tried on.
-fn executors() -> Vec<Box<dyn crate::Executor>> {
+fn executors() -> Vec<Box<dyn crate::decode::Executor>> {
     #[cfg_attr(
         not(feature = "parallel"),
         expect(unused_mut, reason = "only the `parallel` feature adds an executor")
     )]
-    let mut all: Vec<Box<dyn crate::Executor>> = vec![
-        Box::new(crate::ScopedThreads::new(2)),
-        Box::new(crate::ScopedThreads::new(3)),
-        Box::new(crate::ScopedThreads::new(8)),
+    let mut all: Vec<Box<dyn crate::decode::Executor>> = vec![
+        Box::new(crate::decode::ScopedThreads::new(2)),
+        Box::new(crate::decode::ScopedThreads::new(3)),
+        Box::new(crate::decode::ScopedThreads::new(8)),
         Box::new(InTurn { reverse: false }),
         Box::new(InTurn { reverse: true }),
     ];
@@ -1668,7 +1671,7 @@ struct Counting {
     most: std::sync::atomic::AtomicUsize,
 }
 
-impl crate::Executor for Counting {
+impl crate::decode::Executor for Counting {
     fn threads(&self) -> usize {
         8
     }
@@ -1685,7 +1688,10 @@ impl crate::Executor for Counting {
 /// them for every tile, and every one it may for a large tile.
 #[test]
 fn tiles_start_the_threads_their_blocks_repay() {
-    use crate::{ComponentRef, Components, EncodeParams, Encoder, Tiles};
+    use crate::{
+        EncodeParams, Encoder,
+        encode::{ComponentRef, Components, Tiles},
+    };
 
     let side = 512u32;
     let px = busy_image(side, side, 1, 7);
@@ -1769,7 +1775,10 @@ fn threaded_decodes_warn_and_fail_as_one_thread() {
 /// components in floating point either way.
 #[test]
 fn a_decode_is_in_fixed_point_unless_asked_for_floating_point() {
-    use crate::{ComponentRef, Components, EncodeParams, Encoder, ImageRef};
+    use crate::{
+        EncodeParams, Encoder, ImageRef,
+        encode::{ComponentRef, Components},
+    };
 
     let (width, height) = (96u32, 64u32);
     let px = busy_image(width, height, 3, 11);
@@ -2117,7 +2126,10 @@ fn threaded_cancellation_after_worker_progress_allows_reuse() {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
-    use crate::{EncodeParams, Encoder, Executor, ImageRef, ScopedThreads};
+    use crate::{
+        EncodeParams, Encoder, ImageRef,
+        decode::{Executor, ScopedThreads},
+    };
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -2228,7 +2240,7 @@ fn jp2_file(codestream: &[u8], components: u16, boxes: &[(&[u8; 4], Vec<u8>)]) -
 
 /// An 8x8 image of `channels` channels, coded losslessly.
 fn lossless(px: &[u8], channels: u8) -> Vec<u8> {
-    use crate::{Content, EncodeParams, Encoder, ImageRef};
+    use crate::{EncodeParams, Encoder, ImageRef, encode::Content};
     let params = EncodeParams::second_life()
         .into_builder()
         .reversible(true)
@@ -2545,7 +2557,11 @@ fn subsampled_components_upsample_to_the_image() {
 /// rows flipped or not, whole or a region.
 #[test]
 fn interpolated_components_blend_the_samples_about_each_pixel() {
-    use crate::{ComponentRef, Components, EncodeParams, Encoder, Plane};
+    use crate::{
+        EncodeParams, Encoder,
+        decode::Plane,
+        encode::{ComponentRef, Components},
+    };
 
     let (x0, y0, width, height) = (3u32, 2u32, 13u32, 11u32);
     let subs = [(1u32, 1u32), (2, 2), (2, 1)];
@@ -2719,8 +2735,8 @@ fn interpolated_components_blend_the_samples_about_each_pixel() {
 }
 
 /// Planes of 8-bit samples as interleaved pixels.
-fn interleaved(planes: &[crate::Plane]) -> Vec<u8> {
-    let channel = |p: &crate::Plane| integers(p.samples());
+fn interleaved(planes: &[crate::decode::Plane]) -> Vec<u8> {
+    let channel = |p: &crate::decode::Plane| integers(p.samples());
     let channels: Vec<Vec<i64>> = planes.iter().map(channel).collect();
     (0..channels[0].len())
         .flat_map(|i| channels.iter().map(move |c| c[i] as u8))
@@ -2734,7 +2750,10 @@ fn interleaved(planes: &[crate::Plane]) -> Vec<u8> {
 /// repeated and interpolated.
 #[test]
 fn upsampled_pixels_scale_the_planes_at_any_depth() {
-    use crate::{ComponentRef, Components, EncodeParams, Encoder};
+    use crate::{
+        EncodeParams, Encoder,
+        encode::{ComponentRef, Components},
+    };
 
     let (width, height) = (9u32, 7u32);
     // The first component at every point, the second at every other each
@@ -2790,7 +2809,7 @@ fn upsampled_pixels_scale_the_planes_at_any_depth() {
             let planes = decoder.decode_planes(&cs, &bytes, &req).unwrap();
             let want: Vec<u32> = (0..(width * height) as usize)
                 .flat_map(|i| {
-                    let scaled = |p: &crate::Plane| {
+                    let scaled = |p: &crate::decode::Plane| {
                         crate::output::scale(p.samples().int(i), p.precision(), p.signed(), bits)
                     };
                     planes.planes().iter().map(scaled).collect::<Vec<_>>()
@@ -2798,8 +2817,8 @@ fn upsampled_pixels_scale_the_planes_at_any_depth() {
                 .collect();
             let image = decoder.decode(&cs, &bytes, &req).unwrap();
             let got: Vec<u32> = match image.pixels() {
-                crate::Pixels::U8(v) => v.iter().map(|&s| u32::from(s)).collect(),
-                crate::Pixels::U16(v) => v.iter().map(|&s| u32::from(s)).collect(),
+                crate::decode::Pixels::U8(v) => v.iter().map(|&s| u32::from(s)).collect(),
+                crate::decode::Pixels::U16(v) => v.iter().map(|&s| u32::from(s)).collect(),
             };
             assert_eq!(image.format().bits(), bits, "{depths:?}");
             assert_eq!(got, want, "{depths:?} {interpolate}");

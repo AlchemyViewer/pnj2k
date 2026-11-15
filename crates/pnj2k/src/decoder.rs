@@ -55,7 +55,7 @@ use fearless_simd::Level;
 /// let req = pnj2k::DecodeRequest::new()
 ///     .reduce(2)
 ///     .components(0..1)
-///     .format(pnj2k::PixelFormat::Gray8)
+///     .format(pnj2k::decode::PixelFormat::Gray8)
 ///     .flip_rows(true);
 /// # let _ = req;
 /// ```
@@ -294,7 +294,7 @@ impl<'a> DecodeRequest<'a> {
     /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
     /// let req = pnj2k::DecodeRequest::new().srgb(true);
     /// let image = pnj2k::Decoder::new().decode(&cs, &bytes, &req)?;
-    /// assert_eq!(image.format(), pnj2k::PixelFormat::Gray8);
+    /// assert_eq!(image.format(), pnj2k::decode::PixelFormat::Gray8);
     /// # Ok::<(), pnj2k::Error>(())
     /// ```
     #[must_use]
@@ -352,12 +352,12 @@ impl<'a> DecodeRequest<'a> {
     /// // Grey at every pixel, and a second component at every other one.
     /// let (grey, sparse) = ([0u8; 16], [0u8, 100, 0, 100]);
     /// let planes = [
-    ///     pnj2k::ComponentRef::new(&grey[..], 4, 4, 4),
-    ///     pnj2k::ComponentRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
+    ///     pnj2k::encode::ComponentRef::new(&grey[..], 4, 4, 4),
+    ///     pnj2k::encode::ComponentRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
     /// ];
     /// let params = pnj2k::EncodeParams::builder().reversible(true).build()?;
     /// let bytes = pnj2k::Encoder::new(params)
-    ///     .encode_components(&pnj2k::Components::new(4, 4, &planes))?;
+    ///     .encode_components(&pnj2k::encode::Components::new(4, 4, &planes))?;
     /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
     /// let second = |req: &pnj2k::DecodeRequest<'_>| {
     ///     let image = pnj2k::Decoder::new().decode(&cs, &bytes, req)?;
@@ -418,7 +418,7 @@ impl<'a> DecodeRequest<'a> {
 /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
 /// let mut decoder = pnj2k::Decoder::new();
 /// let image = decoder.decode(&cs, &bytes, &pnj2k::DecodeRequest::new())?;
-/// assert_eq!(image.format(), pnj2k::PixelFormat::Gray8);
+/// assert_eq!(image.format(), pnj2k::decode::PixelFormat::Gray8);
 /// assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
 /// # Ok::<(), pnj2k::Error>(())
 /// ```

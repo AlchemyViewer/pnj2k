@@ -1,6 +1,9 @@
 //! An alpha channel left out for being opaque everywhere.
 
-use pnj2k::{Codestream, ComponentParams, EncodeParams, Encoder, ImageRef, Mode, Roi};
+use pnj2k::{
+    Codestream, EncodeParams, Encoder, ImageRef, Mode,
+    encode::{ComponentParams, Roi},
+};
 
 /// Parameters that address the alpha encode an image whatever its alpha
 /// holds: where the channel is dropped for being opaque they apply to

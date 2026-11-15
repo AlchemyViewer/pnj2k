@@ -67,9 +67,9 @@ const _: () = {
     send::<pnj2k::Decoder>();
     send::<pnj2k::Encoder>();
     send::<pnj2k::Warning>();
-    send::<pnj2k::Reach>();
-    send::<pnj2k::Planes>();
-    sync::<pnj2k::Planes>();
+    send::<pnj2k::decode::Reach>();
+    send::<pnj2k::decode::Planes>();
+    sync::<pnj2k::decode::Planes>();
     send::<pnj2k::Codestream>();
     sync::<pnj2k::Codestream>();
     send::<pnj2k_cancel>();

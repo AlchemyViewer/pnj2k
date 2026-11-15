@@ -8,6 +8,14 @@ Notable changes to the pnj2k crates. The format follows
 
 The first release.
 
+The crate root holds what a decode or an encode begins with: `Decoder`,
+`DecodeRequest`, `Encoder`, `EncodeParams`, `ImageRef`, `Codestream`,
+`Info`, `Component`, `Comment`, `Progression`, `probe`, `Error`,
+`Warning`, `Mode` and `Limits`. The other items named below are in three
+modules: `decode`, what a decode gives and the executors it runs on;
+`encode`, an encode's parameters and its images beyond 8-bit pixels; and
+`jp2`, the metadata of JP2 and JPH files as read and as written.
+
 ### Decoder
 
 - `probe`, `Codestream`, `Decoder` and `DecodeRequest` decode Part 1

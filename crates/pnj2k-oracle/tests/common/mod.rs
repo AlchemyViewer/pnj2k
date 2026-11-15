@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, Mode, Reach};
+use pnj2k::{Codestream, DecodeRequest, Decoder, Mode, decode::Reach};
 use pnj2k_oracle::Pixels;
 
 /// A texture of the sample, as its `manifest.tsv` describes it.

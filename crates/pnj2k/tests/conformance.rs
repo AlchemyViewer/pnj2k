@@ -18,7 +18,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, Mode, Plane, Samples};
+use pnj2k::{
+    Codestream, DecodeRequest, Decoder, Mode,
+    decode::{Plane, Samples},
+};
 
 /// A stream, the levels its class 1 reference discards, and each compared
 /// component's peak and mean squared error limits.
@@ -940,7 +943,7 @@ fn main_header_block_styles(data: &[u8]) -> Vec<u8> {
 #[test]
 #[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
 fn decoded_shape_is_the_shape_decodes_give() {
-    use pnj2k::PixelFormat;
+    use pnj2k::decode::PixelFormat;
 
     let dir = data_dir().join("input").join("conformance");
     let mut names: Vec<String> = fs::read_dir(&dir)
@@ -1136,7 +1139,7 @@ fn regions_decode_as_whole_images_cropped() {
                     let image = decoder.decode(&cs, &data, &req).unwrap();
                     let (rw, rh) = (rw.min(w - x), rh.min(h - y));
                     let channels = full_px.format().channels();
-                    let row = |px: &pnj2k::Image, i: u32, x: u32, len: u32| -> Vec<u16> {
+                    let row = |px: &pnj2k::decode::Image, i: u32, x: u32, len: u32| -> Vec<u16> {
                         let start = ((i * px.width() + x) as usize) * channels;
                         let len = len as usize * channels;
                         match (px.as_u8(), px.as_u16()) {
@@ -1176,7 +1179,10 @@ fn threaded_decodes_match_one_thread() {
         .filter(|n| [".j2k", ".j2c", ".jp2"].iter().any(|ext| n.ends_with(ext)))
         .collect();
     names.sort();
-    let threads = [pnj2k::ScopedThreads::new(3), pnj2k::ScopedThreads::new(8)];
+    let threads = [
+        pnj2k::decode::ScopedThreads::new(3),
+        pnj2k::decode::ScopedThreads::new(8),
+    ];
     let mut decoder = Decoder::new();
     let mut failures = Vec::new();
     let mut compared = 0;

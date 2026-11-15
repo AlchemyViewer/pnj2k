@@ -20,7 +20,10 @@ mod cicp;
 mod icc;
 
 use crate::output::{self, Plane, Samples};
-use crate::{Colour, Error, Jp2Header};
+use crate::{
+    Error,
+    jp2::{Colour, Jp2Header},
+};
 
 pub(crate) use icc::Curve;
 

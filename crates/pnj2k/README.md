@@ -19,8 +19,14 @@ its repository:
 pnj2k = { path = "path/to/pnj2k/crates/pnj2k" }
 ```
 
+The crate root holds what a decode or an encode begins with: `Decoder`
+and `DecodeRequest`, `Encoder`, `EncodeParams` and `ImageRef`,
+`Codestream`, `Error`, `Warning`, `Mode` and `Limits`. What a decode gives
+is in the `decode` module, what an encode takes besides in `encode`, and
+the metadata of JP2 and JPH files in `jp2`.
+
 Rust 1.89 or later is required. The `parallel` feature implements
-`Executor` for rayon thread pools. `unstable-measure` exposes measurement
+`decode::Executor` for rayon thread pools. `unstable-measure` exposes measurement
 hooks used by this repository's tools and is outside semantic versioning.
 
 ## Decoding
@@ -47,7 +53,7 @@ fn main() -> Result<(), pnj2k::Error> {
     let mut decoder = pnj2k::Decoder::new();
     let req = pnj2k::DecodeRequest::new()
         .reduce(1)
-        .format(pnj2k::PixelFormat::Gray8);
+        .format(pnj2k::decode::PixelFormat::Gray8);
     let image = decoder.decode(&cs, &bytes, &req)?;
     assert_eq!((image.width(), image.height()), (4, 4));
     assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
@@ -164,7 +170,9 @@ bytes, slope, PSNR or every pass (`Layer`); the optional marker segments
 the JP2 file's header (`Jp2`):
 
 ```rust
-use pnj2k::{Codestream, EncodeParams, Encoder, ImageRef, Jp2, Layer, Markers, Mode, Progression, Tiles};
+use pnj2k::encode::{Layer, Markers, Tiles};
+use pnj2k::jp2::Jp2;
+use pnj2k::{Codestream, EncodeParams, Encoder, ImageRef, Mode, Progression};
 
 fn main() -> Result<(), pnj2k::Error> {
     let rgb: Vec<u8> = (0..96 * 64)
@@ -213,7 +221,7 @@ fn main() -> Result<(), pnj2k::Error> {
     let image = pnj2k::ImageRef::new(&rgba, 64, 64, 64 * 4, 4);
     let params = pnj2k::EncodeParams::second_life()
         .into_builder()
-        .content(pnj2k::Content::Colour)
+        .content(pnj2k::encode::Content::Colour)
         .comment("uploaded")
         .build()?;
     let bytes = pnj2k::Encoder::new(params).encode(&image)?;

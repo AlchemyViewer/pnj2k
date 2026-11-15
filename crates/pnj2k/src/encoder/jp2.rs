@@ -6,7 +6,10 @@
 use crate::codestream::jp2::SIGNATURE;
 use crate::codestream::{RSIZ_HT, Siz};
 use crate::colour::Conversion;
-use crate::{ChannelDefinition, Colour, ComponentMapping, Error, Jp2Header, Palette, Resolution};
+use crate::{
+    Error,
+    jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution},
+};
 
 /// JP2 metadata written around a codestream. See T.800 Annex I and
 /// [`EncodeParamsBuilder::jp2`](super::EncodeParamsBuilder::jp2).
@@ -23,7 +26,8 @@ use crate::{ChannelDefinition, Colour, ComponentMapping, Error, Jp2Header, Palet
 /// # Examples
 ///
 /// ```
-/// use pnj2k::{ChannelDefinition, Colour, EncodeParams, Encoder, ImageRef, Jp2};
+/// use pnj2k::jp2::{ChannelDefinition, Colour, Jp2};
+/// use pnj2k::{EncodeParams, Encoder, ImageRef};
 ///
 /// // RGBA pixels, the fourth channel opacity.
 /// let px = vec![128u8; 16 * 16 * 4];

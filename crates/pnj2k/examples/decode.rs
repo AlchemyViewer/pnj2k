@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, Error, Mode, Pixels};
+use pnj2k::{Codestream, DecodeRequest, Decoder, Error, Mode, decode::Pixels};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -82,7 +82,11 @@ fn run(input: &Path, output: &Path, reduce: u8) -> Result<(), Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::run;
-    use pnj2k::{Colour, ComponentRef, Components, EncodeParams, Encoder, ImageRef, Jp2};
+    use pnj2k::{
+        EncodeParams, Encoder, ImageRef,
+        encode::{ComponentRef, Components},
+        jp2::{Colour, Jp2},
+    };
 
     /// What the example writes for the file `bytes`, run in a directory
     /// of its own under `name`.

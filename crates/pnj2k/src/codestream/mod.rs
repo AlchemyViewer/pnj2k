@@ -423,7 +423,7 @@ impl Codestream {
     /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
     /// let req = pnj2k::DecodeRequest::new().reduce(1);
     /// let shape = cs.decoded_shape(&req)?;
-    /// assert_eq!(shape.format, pnj2k::PixelFormat::Gray8);
+    /// assert_eq!(shape.format, pnj2k::decode::PixelFormat::Gray8);
     /// assert_eq!((shape.width, shape.height), (4, 4));
     /// # Ok::<(), pnj2k::Error>(())
     /// ```
@@ -444,7 +444,7 @@ impl Codestream {
     pub fn decoded_shape(
         &self,
         req: &crate::DecodeRequest<'_>,
-    ) -> Result<crate::DecodedShape, Error> {
+    ) -> Result<crate::decode::DecodedShape, Error> {
         crate::decoder::decoded_shape(self, req)
     }
 

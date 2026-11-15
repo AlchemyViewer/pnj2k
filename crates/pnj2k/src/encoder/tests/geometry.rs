@@ -285,10 +285,10 @@ fn an_interleaved_image_off_the_origin_round_trips_and_resizes() {
     let params = EncodeParams::builder()
         .reversible(true)
         .resize(20, 15)
-        .content(crate::Content::Data)
+        .content(crate::encode::Content::Data)
         .build()
         .unwrap();
-    let resized = crate::resize(&image, 20, 15, crate::Content::Data).unwrap();
+    let resized = crate::encode::resize(&image, 20, 15, crate::encode::Content::Data).unwrap();
     let bytes = Encoder::new(params.clone()).encode(&image).unwrap();
     assert_eq!(origin(&bytes), (3, 5, 23, 20));
     assert_eq!(decode_all(&bytes, 0), (resized, 20, 15));

@@ -6,8 +6,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use pnj2k::{
-    Codestream, DecodeRequest, Decoder, Mode, PixelFormat, Pixels, Plane, Reach, Samples,
-    ScopedThreads,
+    Codestream, DecodeRequest, Decoder, Mode,
+    decode::{PixelFormat, Pixels, Plane, Reach, Samples, ScopedThreads},
 };
 
 use crate::failure::{Failure, print_warnings, println, read_file};
@@ -413,7 +413,7 @@ mod tests {
             let image = pnj2k::ImageRef::new(&pixels, 16, 12, 16 * usize::from(channels), channels);
             let params = pnj2k::EncodeParams::second_life()
                 .into_builder()
-                .content(pnj2k::Content::Data)
+                .content(pnj2k::encode::Content::Data)
                 .build()
                 .unwrap();
             let base = pnj2k::Encoder::new(params).encode(&image).unwrap();
