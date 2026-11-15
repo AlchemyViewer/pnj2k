@@ -176,6 +176,43 @@ jobs:
           cmake --install "$RUNNER_TEMP/openjpeg-build"
       - run: cargo test -p pnj2k-oracle --release --locked --features openjpeg --lib --test encode_params --test jp2_files
 
+  htj2k-differential:
+    name: HTJ2K against OpenJPH 0.33.0
+    runs-on: ubuntu-24.04
+    env:
+      # The commit tag 0.33.0 points to, not a moving branch.
+      OPENJPH_REV: 345a8bcd1c7a3908e3870797057277660a412073
+      OPENJPH_PREFIX: ${{ runner.temp }}/openjph-0.33.0
+      # Where the install puts ojph_compress and ojph_expand.
+      PNJ2K_OPENJPH_DIR: ${{ runner.temp }}/openjph-0.33.0/bin
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        id: openjph
+        with:
+          path: ${{ env.OPENJPH_PREFIX }}
+          key: openjph-ubuntu-24.04-${{ runner.arch }}-${{ env.OPENJPH_REV }}-static-v1
+      - uses: actions/checkout@v5
+        if: steps.openjph.outputs.cache-hit != 'true'
+        with:
+          repository: aous72/OpenJPH
+          ref: ${{ env.OPENJPH_REV }}
+          path: .openjph-src
+          persist-credentials: false
+      - name: Build the pinned tools
+        if: steps.openjph.outputs.cache-hit != 'true'
+        run: |
+          cmake -S .openjph-src -B "$RUNNER_TEMP/openjph-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$OPENJPH_PREFIX" \
+            -DBUILD_SHARED_LIBS=OFF -DOJPH_ENABLE_TIFF_SUPPORT=OFF -DOJPH_BUILD_TESTS=OFF
+          cmake --build "$RUNNER_TEMP/openjph-build" --parallel 2
+          cmake --install "$RUNNER_TEMP/openjph-build"
+      # Each way: its decodes of pnj2k's HT encodes, and pnj2k's of its.
+      - run: cargo test -p pnj2k-oracle --release --locked --test openjph -- --include-ignored
+
   docs-rs:
     name: docs.rs
     runs-on: ubuntu-latest

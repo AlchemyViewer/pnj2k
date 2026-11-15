@@ -44,8 +44,11 @@ which pins the data commit and paths. A separate Linux job builds and
 caches OpenJPEG 2.5.4 at commit
 `6c4a29b00211eb0430fa0e5e890f1ce5c80f409f`, named by its signed `v2.5.4`
 tag. That job runs oracle unit tests, encoder parameter differentials
-and JP2 writer tests with the `openjpeg` feature. Tests requiring a private
-corpus or the resilience reference run locally.
+and JP2 writer tests with the `openjpeg` feature. Another builds and
+caches OpenJPH's tools at commit
+`345a8bcd1c7a3908e3870797057277660a412073`, which its tag `0.33.0` names,
+and runs `tests/openjph.rs` on them. Tests requiring a private corpus or
+the resilience reference run locally.
 
 ## Lints
 
