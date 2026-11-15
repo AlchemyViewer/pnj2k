@@ -5,6 +5,7 @@
 use super::*;
 use crate::tier1::{Block, Decoder, Faults, holds_marker};
 use crate::tile::{Contribution, NONE, Orient};
+use fearless_simd::dispatch;
 
 /// A small generator, the same on every run.
 struct Rng(u64);
@@ -1039,6 +1040,113 @@ fn a_run_of_mel_zeros_is_its_symbols() {
             );
         }
         assert_eq!(run.out, each.out);
+    }
+}
+
+/// A stripe's bits column by column are each column's four rows together,
+/// at every instruction set level and from any column.
+#[test]
+fn a_stripe_by_column_is_its_plain_form() {
+    let mut rng = Rng(79);
+    for level in levels() {
+        for round in 0..200 {
+            let rows = [(); 4].map(|()| match round % 4 {
+                0 => rng.next(),
+                1 => rng.next() & rng.next(),
+                2 => u64::MAX,
+                _ => 1 << rng.below(64),
+            });
+            for at in [0, 16, 32, 48] {
+                let columns = dispatch!(level, simd => fast::by_column(simd, &rows, at));
+                assert_eq!(
+                    columns,
+                    fast::by_column_plain(&rows, at),
+                    "{rows:x?} from {at}"
+                );
+                for x in 0..16 {
+                    for (row, bits) in rows.iter().enumerate() {
+                        assert_eq!(columns >> (4 * x + row) & 1, bits >> (at + x) & 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A sample the significance propagation pass finds gives the next one a
+/// neighbour, and that one found the next: along a row, down a column and
+/// into the next stripe, aslant up and down across a stripe, and to the
+/// block's last column. The quick passes code such blocks as the others
+/// do, at every instruction set level.
+#[test]
+fn samples_found_one_after_another_are_all_coded() {
+    // One sample significant from the top plane, and a path of samples
+    // with the plane below it away from that one.
+    /// Where the sample so far along a path is.
+    type Path = fn(usize) -> (usize, usize);
+    let paths: [(usize, usize, Path); 7] = [
+        // Along the first row and along the last.
+        (64, 64, |i| (i, 0)),
+        (64, 64, |i| (i, 63)),
+        // Down a column, through every stripe.
+        (64, 64, |i| (5, i)),
+        // Aslant down a stripe and up it again, over and over.
+        (64, 8, |i| {
+            (i, if i / 3 % 2 == 0 { i % 3 } else { 3 - i % 3 })
+        }),
+        // Down the block one column to a stripe.
+        (64, 64, |i| (i / 4, i)),
+        // In a block that ends within a group of columns and a stripe.
+        (61, 7, |i| (i, 1 + i % 2)),
+        (3, 64, |i| (i % 3, i)),
+    ];
+    for level in levels() {
+        let (mut quick, mut slow) = (Coder::at(Some(level)), Coder::at(None));
+        for (case, &(w, h, path)) in paths.iter().enumerate() {
+            for (gap, vcausal) in [(0, false), (0, true), (17, false), (2, true)] {
+                let mut data = vec![0u32; w * h];
+                let mut on = 0;
+                for i in 0.. {
+                    let (x, y) = path(i);
+                    if x >= w || y >= h {
+                        break;
+                    }
+                    // The first has the top plane, the rest the one below:
+                    // but for one in so many, which ends what is found.
+                    let lost = gap > 0 && i % gap == gap - 1;
+                    data[y * w + x] = match i {
+                        0 => 6,
+                        _ if lost => 1,
+                        _ => 2 | (NEG * (i as u32 % 2)),
+                    };
+                    on += 1;
+                }
+                assert!(on >= w.min(h), "case {case}");
+                let style = block_style::HT | if vcausal { block_style::VCAUSAL } else { 0 };
+                let job = Job {
+                    style,
+                    ..job(&data, w, h, 3)
+                };
+                let coded = [&mut quick, &mut slow].map(|coder| {
+                    let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+                    coder.code(&job, false, EVERY, false, &mut out, &mut passes, &mut sets);
+                    (out, passes, sets)
+                });
+                let at = format!("case {case} with a gap of {gap} at {level:?}");
+                assert_eq!(coded[0].0, coded[1].0, "{at}");
+                assert_eq!(coded[0].2, coded[1].2, "{at}");
+                for (a, b) in coded[0].1.iter().zip(&coded[1].1) {
+                    assert_eq!((a.len, a.gain), (b.len, b.gain), "{at}");
+                }
+                // The pass after the first cleanup found the whole path,
+                // where nothing ended it and each sample is beside the
+                // one before: a bit and a sign for each.
+                if gap == 0 && case < 6 {
+                    let alone = coded[0].2[2] as usize;
+                    assert!(alone >= (on - 1) / 4, "{at}: {alone} bytes for {on}");
+                }
+            }
+        }
     }
 }
 

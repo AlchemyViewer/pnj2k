@@ -20,16 +20,20 @@
 //! The significance propagation and magnitude refinement passes read no
 //! sample. Which samples are significant, which have the plane's bit set
 //! and which are negative are words of bits, one for each row, a bit a
-//! column; the passes go by the columns of a stripe that have a sample to
-//! code, and take a column's bits from the words.
+//! column. Which samples a pass codes is worked out for the four rows of
+//! a stripe as words, every column at once; the stripe's bits are then
+//! turned column by column, sixteen columns to a word, and go out a group
+//! of four columns at a time.
 //!
-//! The squared error a pass leaves is summed in integers, sixteen samples
-//! at once, and so is the same whatever order it is summed in: the square
-//! of twice a sample's distance from what it decodes to, with its fraction
-//! bits, is a whole number.
+//! The squared error a cleanup pass leaves is summed in integers, sixteen
+//! samples at once, and so is the same whatever order it is summed in:
+//! the square of twice a sample's distance from what it decodes to, with
+//! its fraction bits, is a whole number. What a refinement pass removes
+//! comes from sums of its samples' bits and how many they are, the same
+//! whole number with no square taken.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, dispatch, f32x16, i32x16, mask32x16, u32x8, u32x16, u64x8};
+use fearless_simd::{Level, dispatch, f32x16, i32x16, mask32x16, u8x64, u32x8, u32x16, u64x8};
 
 use super::{Backward, Coder, Forward};
 use crate::tier1::ht::tables::ENCODE;
@@ -242,34 +246,6 @@ const fn residuals() -> [u16; 33] {
     table
 }
 
-/// What a column of the significance propagation pass comes to: by the
-/// samples of it to code, in the low four bits of the index; those that
-/// are not significant, in the four above; and those with the plane's
-/// bit set, in the four above those. An entry has the samples coded in
-/// its low four bits, one whose bit is set giving the sample below it a
-/// neighbour, and above them the samples found significant.
-static COLUMN: [u8; 4096] = columns();
-
-const fn columns() -> [u8; 4096] {
-    let mut table = [0u8; 4096];
-    let mut i = 0;
-    while i < 4096 {
-        let (open, set) = (i >> 4 & 15, i >> 8 & 15);
-        let mut code = i & 15 & open;
-        let (mut found, mut row) = (0, 0);
-        while row < 4 {
-            if code >> row & 1 != 0 && set >> row & 1 != 0 {
-                found |= 1 << row;
-                code |= 2 << row & open;
-            }
-            row += 1;
-        }
-        table[i] = (code | found << 4) as u8;
-        i += 1;
-    }
-    table
-}
-
 /// What these passes keep between them.
 #[derive(Debug)]
 pub(super) struct Quick {
@@ -334,31 +310,18 @@ fn square(sample: u32, shift: u32, half: u32, middle: u32) -> u64 {
     distance * distance
 }
 
-/// The sum of [`square`] over the samples of `data`, `w` to a row, or
-/// over those of them that `of` has.
+/// The sum of [`square`] over the samples of `data`, `w` to a row.
 #[inline(always)]
-fn squares<S: Simd>(
-    simd: S,
-    data: &[u32],
-    w: usize,
-    of: Option<&Rows>,
-    shift: u32,
-    half: u32,
-    middle: u32,
-) -> i128 {
+fn squares<S: Simd>(simd: S, data: &[u32], w: usize, shift: u32, half: u32, middle: u32) -> i128 {
     let zero = u32x16::splat(simd, 0);
     let low = u64x8::splat(simd, 0xFFFF_FFFF);
     // The squares' low halves and their high halves, which 4096 of them
     // do not carry out of.
     let (mut small, mut large) = (u64x8::splat(simd, 0), u64x8::splat(simd, 0));
     let mut rest = 0u128;
-    for (y, row) in data.chunks(w).enumerate() {
-        let of = of.map_or(u64::MAX, |rows| rows[y]);
-        if of == 0 {
-            continue;
-        }
+    for row in data.chunks(w) {
         let (sixteens, last) = row.as_chunks::<16>();
-        for (i, samples) in sixteens.iter().enumerate() {
+        for samples in sixteens {
             let magnitude = u32x16::from_slice(simd, samples) & u32x16::splat(simd, !NEG);
             let known = magnitude >> shift;
             let decoded = known
@@ -366,21 +329,51 @@ fn squares<S: Simd>(
                 .select((known + known + u32x16::splat(simd, middle)) << shift, zero);
             let value = magnitude + magnitude + u32x16::splat(simd, half);
             let distance = value.max(decoded) - value.min(decoded);
-            let distance = mask32x16::from_bitmask(simd, of >> (16 * i)).select(distance, zero);
             let (first, second) = simd.widening_mul_u32x16(distance, distance);
             small += (first & low) + (second & low);
             large += (first >> 32) + (second >> 32);
         }
-        for (i, &sample) in last.iter().enumerate() {
-            if of >> (16 * sixteens.len() + i) & 1 != 0 {
-                rest += u128::from(square(sample, shift, half, middle));
-            }
+        for &sample in last {
+            rest += u128::from(square(sample, shift, half, middle));
         }
     }
     let sum = (u128::from(simd.reduce_sum_u64x8(large)) << 32)
         + u128::from(simd.reduce_sum_u64x8(small))
         + rest;
     sum as i128
+}
+
+/// The sum of the bits `keep` of the samples of `data`, `w` to a row, that
+/// `of` has, and how many those are.
+#[inline(always)]
+fn sum<S: Simd>(simd: S, data: &[u32], w: usize, of: &Rows, keep: u32) -> (i128, i128) {
+    let zero = u32x16::splat(simd, 0);
+    // The lower halves of what is kept and the upper, which 256 samples
+    // to a lane do not carry out of.
+    let (mut low, mut high) = (zero, zero);
+    let (mut rest, mut count) = (0u64, 0);
+    for (row, &of) in data.chunks(w).zip(of) {
+        if of == 0 {
+            continue;
+        }
+        count += of.count_ones();
+        let (sixteens, last) = row.as_chunks::<16>();
+        for (i, samples) in sixteens.iter().enumerate() {
+            let kept = u32x16::from_slice(simd, samples) & u32x16::splat(simd, keep);
+            let kept = mask32x16::from_bitmask(simd, of >> (16 * i) & 0xFFFF).select(kept, zero);
+            low += kept & u32x16::splat(simd, 0xFFFF);
+            high += kept >> 16;
+        }
+        for (i, &sample) in last.iter().enumerate() {
+            if of >> (16 * sixteens.len() + i) & 1 != 0 {
+                rest += u64::from(sample & keep);
+            }
+        }
+    }
+    let sum = (u64::from(simd.reduce_sum_u32x16(high)) << 16)
+        + u64::from(simd.reduce_sum_u32x16(low))
+        + rest;
+    (sum.into(), count.into())
 }
 
 /// The tallies of the samples at one place of their quads, by the bit
@@ -508,8 +501,7 @@ fn tally_at(
 
 /// The squared error of the block with nothing coded, in steps squared.
 pub(super) fn before(level: Level, block: &Block<'_>) -> f64 {
-    let sum =
-        dispatch!(level, simd => squares(simd, block.data, block.w, None, 31, block.half(), 0));
+    let sum = dispatch!(level, simd => squares(simd, block.data, block.w, 31, block.half(), 0));
     block.steps(sum)
 }
 
@@ -521,7 +513,7 @@ pub(super) fn cleanup(coder: &mut Coder, level: Level, block: &Block<'_>, plane:
     coder.mel.clear();
     let (bits, left) = dispatch!(level, simd => (
         cleanup_at(simd, coder, block, shift),
-        squares(simd, block.data, block.w, None, shift, block.half(), block.middle(plane)),
+        squares(simd, block.data, block.w, shift, block.half(), block.middle(plane)),
     ));
     let Coder {
         quick, magsgn, vlc, ..
@@ -794,22 +786,60 @@ fn cleanup_at<S: Simd>(
     (magsgn.end(), vlc.end())
 }
 
-/// The bits of column `x` in the four rows of a stripe, the first row's
-/// the lowest.
-#[inline(always)]
-fn column(rows: &[u64; 4], x: u32) -> u32 {
-    let bit = |row: u64, at: u32| ((row >> x & 1) as u32) << at;
-    bit(rows[0], 0) | bit(rows[1], 1) | bit(rows[2], 2) | bit(rows[3], 3)
-}
-
 /// The stripe of `rows` that begins at row `y` of a block of `h` rows,
 /// with no bits where it has no row.
 #[inline(always)]
 fn stripe(rows: &Rows, y: usize, h: usize) -> [u64; 4] {
     let mut stripe = [0; 4];
-    let n = (h - y).min(4);
-    stripe[..n].copy_from_slice(&rows[y..y + n]);
+    for (row, word) in stripe.iter_mut().enumerate().take(h - y) {
+        *word = rows[y + row];
+    }
     stripe
+}
+
+/// The bits of the sixteen columns from column `at` of a stripe's four
+/// `rows`, column by column: a column's four together, its first row's
+/// the lowest.
+#[inline(always)]
+pub(super) fn by_column<S: Simd>(simd: S, rows: &[u64; 4], at: usize) -> u64 {
+    if cfg!(target_endian = "little") {
+        let zero = u32x16::splat(simd, 0);
+        // A column's word has a byte for each row, the first row's the
+        // lowest, and so the first in memory.
+        let mut bytes = zero;
+        for (row, bits) in rows.iter().enumerate() {
+            let of = mask32x16::from_bitmask(simd, bits >> at & 0xFFFF);
+            bytes |= of.select(u32x16::splat(simd, 0xFF << (8 * row)), zero);
+        }
+        let bytes: u8x64<S> = bytes.bitcast();
+        bytes.simd_ne(u8x64::splat(simd, 0)).to_bitmask()
+    } else {
+        by_column_plain(rows, at)
+    }
+}
+
+/// [`by_column`], a bit at a time.
+pub(super) fn by_column_plain(rows: &[u64; 4], at: usize) -> u64 {
+    let mut columns = 0;
+    for (row, bits) in rows.iter().enumerate() {
+        for x in 0..16 {
+            columns |= (bits >> (at + x) & 1) << (4 * x + row);
+        }
+    }
+    columns
+}
+
+/// The bits of `bits` at the ones of `of`, sixteen bits each, one after
+/// another from the lowest, and how many they are.
+#[inline(always)]
+fn taken(bits: u64, of: u64) -> (u32, u32) {
+    let (mut all, mut len) = (0, 0);
+    for four in (0..16).step_by(4) {
+        let pattern = (of >> four & 15) as usize;
+        all |= u32::from(EXTRACT[pattern][(bits >> four & 15) as usize]) << len;
+        len += pattern.count_ones();
+    }
+    (all, len)
 }
 
 /// Codes the HT significance propagation pass at bit-plane `plane`
@@ -825,23 +855,75 @@ pub(super) fn significance(
     let Block { data, w, h, .. } = *block;
     let shift = block.frac + plane;
     let Coder { quick, sigprop, .. } = coder;
-    let (set, negative) = dispatch!(level, simd => (
-        rows(simd, data, w, 1 << shift),
-        rows(simd, data, w, NEG),
-    ));
     let Quick {
         sigprop: raw,
         significant,
         found,
         ..
     } = quick;
+    let bits = dispatch!(level, simd => {
+        let set = rows(simd, data, w, 1 << shift);
+        let negative = rows(simd, data, w, NEG);
+        significance_at(simd, raw, significant, found, &set, &negative, (w, h), vcausal)
+    });
+    sigprop.clear();
+    stuff_forward(sigprop, raw, bits);
+    // A sample found had nothing decoded, and now has the plane's bit and
+    // nothing above it: every one decodes to the same value, twice which
+    // is `decoded`. Of a sample twice whose value is v, the squares differ
+    // by v * v - (v - decoded) * (v - decoded), which is decoded * (2 * v
+    // - decoded): the samples' values summed say what the pass removes.
+    let (magnitudes, count) = dispatch!(level, simd => sum(simd, data, w, found, !NEG));
+    let values = 2 * magnitudes + count * i128::from(block.half());
+    let decoded = i128::from(2 + block.middle(plane)) << shift;
+    block.steps(decoded * (2 * values - count * decoded))
+}
+
+/// The samples of a row to code for what is significant before a stripe
+/// is: those of `columns` that are not significant and have a neighbour
+/// that is, in their row or the rows over and under it.
+#[inline(always)]
+fn near(over: u64, here: u64, under: u64, columns: u64) -> u64 {
+    let any = over | here | under;
+    (any | any << 1 | any >> 1) & !here & columns
+}
+
+/// The significance propagation pass's bits into `raw`, of which it gives
+/// how many there are, and the samples it finds into `found`: of a block
+/// of `size`, whose samples with the plane's bit are `set` and whose
+/// negative ones `negative`.
+///
+/// The pass goes down a stripe's columns one after another, and a sample
+/// it finds gives the one below it and the three of the next column
+/// beside it a neighbour. Which samples it comes to code is worked out
+/// for the stripe's four rows as words, every column at once, over again
+/// until no more are found: each time over, what was found gives its
+/// neighbours that come after it. The bits then go out a group of four
+/// columns at a time, the group's coded samples' and after them the signs
+/// of those found, with nothing more to wait for between groups.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a block's maps of bits, each a row to a word"
+)]
+fn significance_at<S: Simd>(
+    simd: S,
+    raw: &mut Raw,
+    significant: &Rows,
+    found: &mut Rows,
+    set: &Rows,
+    negative: &Rows,
+    size: (usize, usize),
+    vcausal: bool,
+) -> usize {
+    let (w, h) = size;
     // A sample has a bit and, found, a sign.
     let mut put = raw.begin(2 * w * h);
     let columns = u64::MAX >> (64 - w);
     for y in (0..h).step_by(4) {
-        let inside = (1 << (h - y).min(4)) - 1;
+        let n = (h - y).min(4);
         let before = stripe(significant, y, h);
-        let (set, negative) = (stripe(&set, y, h), stripe(&negative, y, h));
+        let (set, negative) = (stripe(set, y, h), stripe(negative, y, h));
         // The row above, with what the pass found in it, and the row
         // below, which vertically causal contexts leave out.
         let above = if y > 0 {
@@ -855,71 +937,61 @@ pub(super) fn significance(
             0
         };
         // The samples to code for what is significant before the stripe
-        // is: the insignificant ones with a neighbour that is.
-        let near = |over: u64, here: u64, under: u64| {
-            let any = over | here | under;
-            (any | any << 1 | any >> 1) & !here & columns
-        };
-        let code = [
-            near(above, before[0], before[1]),
-            near(before[0], before[1], before[2]),
-            near(before[1], before[2], before[3]),
-            near(before[2], before[3], below),
+        // is, where the stripe has a row.
+        let mut first = [
+            near(above, before[0], before[1], columns),
+            near(before[0], before[1], before[2], columns),
+            near(before[1], before[2], before[3], columns),
+            near(before[2], before[3], below, columns),
         ];
-        let mut new = [0u64; 4];
-        // The columns that have a sample to code.
-        let mut live = code[0] | code[1] | code[2] | code[3];
-        // The samples of a column that a sample found in the column
-        // before it gave a neighbour, and which column that is.
-        let (mut given, mut to) = (0, u32::MAX);
-        // The group of four columns the pass is in, and the signs of what
-        // it found there, which follow the group's bits.
-        let (mut group, mut signs, mut count) = (0, 0, 0);
-        while live != 0 {
-            let x = live.trailing_zeros();
-            live &= live - 1;
-            if x >> 2 != group {
-                put.put(signs, count);
-                (group, signs, count) = (x >> 2, 0, 0);
-            }
-            // The column's samples that are in the block and were not
-            // significant, and of those the ones to code before any of
-            // the column is found.
-            let open = !column(&before, x) & inside;
-            let first = (column(&code, x) | if to == x { given } else { 0 }) & open;
-            let (ones, minus) = (column(&set, x), column(&negative, x));
-            let came = u32::from(COLUMN[(first | open << 4 | ones << 8) as usize]);
-            let (coded, here) = (came & 15, came >> 4);
-            let bits = EXTRACT[coded as usize][ones as usize];
-            put.put(bits.into(), coded.count_ones());
-            signs |= u32::from(EXTRACT[here as usize][minus as usize]) << count;
-            count += here.count_ones();
-            if here != 0 {
-                for (row, word) in new.iter_mut().enumerate() {
-                    *word |= u64::from(here >> row & 1) << x;
-                }
-                // So have the samples of the next column beside them.
-                if x + 1 < w as u32 {
-                    given = (here | here << 1 | here >> 1) & 15;
-                    to = x + 1;
-                    live |= 1 << to;
-                }
+        // The samples that may be coded: those of the block not yet
+        // significant.
+        let mut open = [0u64; 4];
+        for row in 0..4 {
+            if row < n {
+                open[row] = !before[row] & columns;
+            } else {
+                first[row] = 0;
             }
         }
-        put.put(signs, count);
-        let n = (h - y).min(4);
+        // The samples coded and those of them found, which have the
+        // plane's bit. A sample found gives a neighbour to the one under
+        // it and to the three beside it in the next column.
+        let mut code = first;
+        let mut new = [0u64; 4];
+        for row in 0..4 {
+            new[row] = first[row] & set[row];
+        }
+        loop {
+            let mut more = 0;
+            for row in 0..4 {
+                let over = if row > 0 { new[row - 1] } else { 0 };
+                let under = if row < 3 { new[row + 1] } else { 0 };
+                code[row] = first[row] | open[row] & ((over | new[row] | under) << 1 | over);
+                let now = code[row] & set[row];
+                more |= now ^ new[row];
+                new[row] = now;
+            }
+            if more == 0 {
+                break;
+            }
+        }
         found[y..y + n].copy_from_slice(&new[..n]);
+        let any = code[0] | code[1] | code[2] | code[3];
+        for at in (0..w).step_by(16) {
+            if (any >> at).trailing_zeros() >= 16 {
+                continue;
+            }
+            let (coded, here) = (by_column(simd, &code, at), by_column(simd, &new, at));
+            let (ones, minus) = (by_column(simd, &set, at), by_column(simd, &negative, at));
+            for group in (0..64).step_by(16) {
+                let (bits, len) = taken(ones >> group, coded >> group);
+                let (signs, more) = taken(minus >> group, here >> group);
+                put.put_wide(u64::from(bits) | u64::from(signs) << len, len + more);
+            }
+        }
     }
-    sigprop.clear();
-    let bits = put.end();
-    stuff_forward(sigprop, raw, bits);
-    // A sample found had nothing decoded, and now has the plane's bit.
-    let (half, middle) = (block.half(), block.middle(plane));
-    let removed = dispatch!(level, simd => {
-        squares(simd, data, w, Some(found), 31, half, 0)
-            - squares(simd, data, w, Some(found), shift, half, middle)
-    });
-    block.steps(removed)
+    put.end()
 }
 
 /// The bits of a number at the ones of a pattern of four bits, one after
@@ -948,6 +1020,37 @@ const fn extract() -> [[u8; 16]; 16] {
     table
 }
 
+/// The magnitude refinement pass's bits into `raw`, of which it gives how
+/// many there are: the plane's bit, which `set` has, of each sample of
+/// `significant`, in a block of `size`, down a stripe's columns one after
+/// another.
+#[inline(always)]
+fn refinement_at<S: Simd>(
+    simd: S,
+    raw: &mut Raw,
+    significant: &Rows,
+    set: &Rows,
+    size: (usize, usize),
+) -> usize {
+    let (w, h) = size;
+    let mut put = raw.begin(w * h);
+    for y in (0..h).step_by(4) {
+        let (before, set) = (stripe(significant, y, h), stripe(set, y, h));
+        let any = before[0] | before[1] | before[2] | before[3];
+        for at in (0..w).step_by(16) {
+            if (any >> at).trailing_zeros() >= 16 {
+                continue;
+            }
+            let (coded, ones) = (by_column(simd, &before, at), by_column(simd, &set, at));
+            for group in (0..64).step_by(16) {
+                let (bits, len) = taken(ones >> group, coded >> group);
+                put.put(bits, len);
+            }
+        }
+    }
+    put.end()
+}
+
 /// Codes the HT magnitude refinement pass at bit-plane `plane` (T.814
 /// 7.5) into the coder's packer, as [`Coder::refinement`] does, and gives
 /// the squared error it removes.
@@ -955,34 +1058,43 @@ pub(super) fn refinement(coder: &mut Coder, level: Level, block: &Block<'_>, pla
     let Block { data, w, h, .. } = *block;
     let shift = block.frac + plane;
     let Coder { quick, magref, .. } = coder;
-    let set = dispatch!(level, simd => rows(simd, data, w, 1 << shift));
     let Quick {
         magref: raw,
         significant,
         ..
     } = quick;
-    let mut put = raw.begin(w * h);
-    for y in (0..h).step_by(4) {
-        let (before, set) = (stripe(significant, y, h), stripe(&set, y, h));
-        let mut live = before[0] | before[1] | before[2] | before[3];
-        while live != 0 {
-            let x = live.trailing_zeros();
-            live &= live - 1;
-            let pattern = column(&before, x);
-            let bits = EXTRACT[pattern as usize][column(&set, x) as usize];
-            put.put(bits.into(), pattern.count_ones());
+    // The bits of a magnitude from the plane's down.
+    let below = (2 << shift) - 1;
+    let (bits, all, ones) = dispatch!(level, simd => {
+        let mut set = rows(simd, data, w, 1 << shift);
+        let bits = refinement_at(simd, raw, significant, &set, (w, h));
+        // The significant samples, and those of them with the plane's bit.
+        for (set, significant) in set.iter_mut().zip(&*significant) {
+            *set &= significant;
         }
-    }
+        (bits, sum(simd, data, w, significant, below), sum(simd, data, w, &set, below))
+    });
     magref.start_magref();
-    let bits = put.end();
     stuff_backward(magref, raw, bits);
     // A significant sample was known down to the plane above, and is now
-    // known down to this one.
-    let half = block.half();
-    let (over, here) = (block.middle(plane + 1), block.middle(plane));
-    let removed = dispatch!(level, simd => {
-        squares(simd, data, w, Some(significant), shift + 1, half, over)
-            - squares(simd, data, w, Some(significant), shift, half, here)
-    });
-    block.steps(removed)
+    // known down to this one. Its bits above the plane's are in what it
+    // decoded to and in what it decodes to: with twice the others and the
+    // half step as e, and the plane's bit as b, in units of the plane it
+    // lay e - 2 * over from the first and lies e - (2 * b + here) from
+    // the second. The squares of the two differ by their difference times
+    // their sum, (2 * b + here - 2 * over) * (2 * e - 2 * over - 2 * b -
+    // here): for the samples of each b, their e summed say what the pass
+    // removes.
+    let unit = 1i128 << shift;
+    let half = i128::from(block.half());
+    let (over, here) = (
+        2 * i128::from(block.middle(plane + 1)),
+        i128::from(block.middle(plane)),
+    );
+    let removed = |b: i128, (below, count): (i128, i128)| {
+        let e = 2 * below + count * half;
+        (2 * b + here - over) * unit * (2 * e - count * (over + 2 * b + here) * unit)
+    };
+    let zeros = (all.0 - ones.0, all.1 - ones.1);
+    block.steps(removed(0, zeros) + removed(1, ones))
 }
