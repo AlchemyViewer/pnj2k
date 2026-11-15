@@ -610,18 +610,41 @@ into the packers what the others put, bit for bit. A packer stuffs a bit
 after some bytes and so takes its bits a byte at a time at best: these
 passes put theirs one after another into a word and from there into
 bytes, with nothing stuffed, and stuff them into the packer when the
-pass is over, seven bytes at a time where none is one a bit follows. The
-cleanup pass makes ready a row of quads ahead of coding them: sixteen
-samples at once, each sample's exponent and the value it is coded as,
-each quad's largest exponent and the largest above it; and for the whole
-row, as words of four bits a quad, which samples are significant, which
-reach the largest exponent, and the quads' contexts. The two refinement
-passes read no sample: significance, the plane's bits and the signs are
-words of bits a row, and a pass takes each column of a stripe that has a
-sample to code from them, by table. The squared error a pass leaves is
-summed in integers, sixteen samples at once, the square of twice a
-sample's distance from what it decodes to being a whole number, so that
-it is the same whatever order it is summed in.
+pass is over, seven bytes at a time where none is one a bit follows.
+
+The cleanup pass takes a row of quads in three steps, so that none waits
+on what another keeps. It makes the row ready sixteen samples at once:
+each sample's exponent and the value it is coded as, each quad's bound
+and its residual over the predictor; and for the whole row, as words of
+four bits a quad, which samples are significant, which reach the bound
+where it lies above the predictor, and the quads' contexts. The quads
+are then coded one by one, which is a codeword looked up and a pair's
+codewords and residuals put into the VLC bit-stream together; their MEL
+symbols go into a word that the MEL coder takes when the row is done,
+and a run of quads with nothing in or around them is so many symbols of
+zero, passed over without a branch on it. Last, the bits each sample has
+in the MagSgn bit-stream, and its value below them, are made sixteen
+samples at once and put a quad at a time.
+
+The two refinement passes read no sample: significance, the plane's bits
+and the signs are words of bits a row. The significance propagation pass
+goes down a stripe's columns one after another, and a sample it finds
+gives a neighbour to the one under it and to the three beside it in the
+next column. Which samples it comes to code is worked out for the
+stripe's four rows as words, every column at once, over again until no
+more are found; the stripe's bits are then turned column by column,
+sixteen columns to a word, and put a group of four columns at a time,
+the group's coded samples' and the signs of those found. The magnitude
+refinement pass puts its bits the same way.
+
+The squared error a cleanup pass leaves is summed in integers, sixteen
+samples at once, the square of twice a sample's distance from what it
+decodes to being a whole number, so that it is the same whatever order
+it is summed in. What a refinement pass removes takes no square: every
+sample the significance propagation pass finds decodes to one value, and
+a refined sample's distances before and after differ by its plane's bit
+alone, so the samples' bits summed and how many they are give the same
+whole number.
 
 A layer takes one set of a block, so the sets above and below it are
 wasted work. Where every layer has a size, a first sweep estimates each
