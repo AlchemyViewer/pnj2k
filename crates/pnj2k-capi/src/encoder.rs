@@ -23,8 +23,9 @@ use crate::types::{
     pnj2k_image, pnj2k_pixel_format, pnj2k_source, pnj2k_status,
 };
 
-/// An encoder: the working memory encodes reuse, the allocator for the
-/// bytes it hands out, and the last call's failure.
+/// An encoder: the working memory encodes reuse, and the last call's failure.
+///
+/// It also holds the allocator for the bytes it hands out.
 ///
 /// A program makes one for each thread that encodes. It is used by one
 /// thread at a time, and may be freed on any thread.
@@ -91,8 +92,9 @@ pub unsafe extern "C" fn pnj2k_encoder_new(alloc: *const pnj2k_allocator) -> *mu
     }
 }
 
-/// Frees an encoder, and with it its message. Codestreams it made stay
-/// valid. NULL is ignored.
+/// Frees an encoder, and with it its message.
+///
+/// Codestreams it made stay valid. NULL is ignored.
 ///
 /// # Safety
 ///

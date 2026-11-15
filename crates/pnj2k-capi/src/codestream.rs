@@ -228,9 +228,10 @@ pub unsafe extern "C" fn pnj2k_codestream_extend(
     }
 }
 
-/// Fills `out` with what the codestream's main header says, and in
-/// `max_reduce` the most levels a decode of it can discard. Keeps no
-/// message.
+/// Fills `out` with what the codestream's main header says.
+///
+/// Its `max_reduce` is the most levels a decode of the codestream can
+/// discard. Keeps no message.
 ///
 /// # Safety
 ///
@@ -400,9 +401,10 @@ pub unsafe extern "C" fn pnj2k_codestream_image_info(
     }
 }
 
-/// Decodes the codestream from `data`, the data it was parsed from or a
-/// longer prefix of it, into `out`, as `pnj2k_decode` does.
-/// `params->parse` is ignored: the codestream's mode and limits hold.
+/// Decodes the codestream from `data` into `out`, as `pnj2k_decode` does.
+///
+/// `data` is the data the codestream was parsed from, or a longer prefix of
+/// it. `params->parse` is ignored: the codestream's mode and limits hold.
 ///
 /// # Safety
 ///
@@ -430,8 +432,10 @@ pub unsafe extern "C" fn pnj2k_codestream_decode(
 }
 
 /// Decodes the codestream from `data` into planes, as `pnj2k_decode_planes`
-/// does: `*out` is set to the planes, or to NULL on every failure.
-/// `params->parse` is ignored.
+/// does.
+///
+/// `*out` is set to the planes, or to NULL on every failure. `params->parse`
+/// is ignored.
 ///
 /// # Safety
 ///

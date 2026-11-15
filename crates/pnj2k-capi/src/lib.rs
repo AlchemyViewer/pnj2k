@@ -76,8 +76,10 @@ const _: () = {
     sync::<pnj2k_cancel>();
 };
 
-/// The version of the ABI this library implements: every struct's layout,
-/// and every function's, constant's and status's meaning.
+/// The version of the ABI this library implements.
+///
+/// The ABI is every struct's layout, and every function's, constant's and
+/// status's meaning.
 ///
 /// It increases with every change that would break a program built against
 /// an earlier header. Adding a function, a constant, an enumeration value,
