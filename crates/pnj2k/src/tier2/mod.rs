@@ -529,7 +529,7 @@ pub(crate) fn read(
         s,
         w,
         error: None,
-        truncated: cs.warnings().contains(&Warning::Truncated),
+        truncated: cs.truncated,
         logging: resume.is_some(),
         too_many_passes: false,
         reread: None,

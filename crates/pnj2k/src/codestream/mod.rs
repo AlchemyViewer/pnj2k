@@ -174,6 +174,10 @@ pub struct Codestream {
     pub(crate) mode: Mode,
     pub(crate) limits: Limits,
     warnings: Vec<Warning>,
+    /// Whether the data ends before the codestream does, so that a longer
+    /// prefix may hold more of it: what [`Warning::Truncated`] says, kept
+    /// apart from the warnings, of which only so many are kept.
+    pub(crate) truncated: bool,
     comments: Vec<Comment>,
     /// Each component's registration offset (CRG), or none.
     registration: Vec<(u16, u16)>,
@@ -779,6 +783,8 @@ struct Parser<'a> {
     whole: bool,
     limits: Limits,
     w: Warnings,
+    /// Whether the data ends before the codestream does.
+    truncated: bool,
     /// A JP2 file's header, and where the boxes checked against SIZ start.
     jp2: Option<(Jp2Header, jp2::Places)>,
     comments: Vec<Comment>,
@@ -832,6 +838,7 @@ impl<'a> Parser<'a> {
             whole,
             limits,
             w,
+            truncated: false,
             jp2,
             comments: Vec::new(),
             registration: None,
@@ -973,7 +980,7 @@ impl<'a> Parser<'a> {
             pos = self.tile_part(pos, &siz, &mut tiles, &mut tile_parts)?;
         }
         if !eoc {
-            self.w.push(Warning::Truncated)?;
+            self.cut_short()?;
         } else if !any_sot {
             self.w.push(Warning::NoTileParts)?;
         }
@@ -1087,6 +1094,7 @@ impl<'a> Parser<'a> {
             data_len: data.len(),
             data_digest: digest(data),
             packets: None,
+            truncated: self.truncated,
             warnings: self.w.into_vec(),
         })
     }
@@ -1335,7 +1343,7 @@ impl<'a> Parser<'a> {
         self.poc_seen = false;
         self.indices = [[0; 4]; 4];
         if sot + 12 > end {
-            self.w.push(Warning::Truncated)?;
+            self.cut_short()?;
             return Ok(end);
         }
         if u16_at(data, sot + 2) != Some(10) {
@@ -1391,7 +1399,7 @@ impl<'a> Parser<'a> {
         loop {
             if pos + 2 > limit {
                 if limit == end {
-                    self.w.push(Warning::Truncated)?;
+                    self.cut_short()?;
                 } else {
                     self.w.push(Warning::LengthMismatch { offset: sot })?;
                 }
@@ -1443,7 +1451,7 @@ impl<'a> Parser<'a> {
                     }
                     _ => {
                         if next.is_none_or(|e| e > end) && limit == end {
-                            self.w.push(Warning::Truncated)?;
+                            self.cut_short()?;
                         } else {
                             self.w.push(Warning::SegmentOverrun { code, offset: pos })?;
                         }
@@ -1489,6 +1497,13 @@ impl<'a> Parser<'a> {
             tiles[isot as usize] = taken;
         }
         Ok(next)
+    }
+
+    /// Records that the data ends before the codestream does, and warns of
+    /// it.
+    fn cut_short(&mut self) -> Result<(), Error> {
+        self.truncated = true;
+        self.w.push(Warning::Truncated)
     }
 
     /// Where a tile-part's packet data ends within the data, where its

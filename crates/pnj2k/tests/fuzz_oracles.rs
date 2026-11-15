@@ -11,7 +11,7 @@ mod region_check;
 
 use pnj2k::{
     Codestream, ComponentRef, Components, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef,
-    Layer, Markers, Mode,
+    Layer, Markers, Mode, TileParts, Warning,
 };
 
 fn check(bytes: &[u8]) {
@@ -142,4 +142,70 @@ fn a_prefix_that_ends_before_an_sop_marker_segment_is_read_again() {
         }
         assert!(cuts > 100, "{packed:?}: {cuts}");
     }
+}
+
+/// A prefix is a prefix however many warnings it gives. Only so many
+/// warnings are kept, and the one that says the data ends before the
+/// codestream does comes last: a damaged prefix can fill the list before
+/// it. Found by the extension fuzz target: the packet reader went by that
+/// warning, took such a prefix for a whole codestream, and where damage
+/// had left it to take up again at a later tile-part, of which the prefix
+/// held none, ended the tile's reading for good, so that a longer prefix
+/// read no more of the tile.
+#[test]
+fn a_prefix_with_more_warnings_than_are_kept_is_still_a_prefix() {
+    let (w, h) = (96u32, 64u32);
+    let pixels: Vec<u8> = (0..w * h * 3)
+        .map(|n| ((n * 31) ^ ((n >> 5) * 7)) as u8)
+        .collect();
+    let coded = Encoder::new(
+        EncodeParams::builder()
+            .levels(3)
+            .code_blocks(16, 16)
+            .markers(Markers::SOP)
+            .tile_parts(TileParts::Resolutions)
+            .build()
+            .unwrap(),
+    )
+    .encode(&ImageRef::new(&pixels, w, h, (w * 3) as usize, 3))
+    .unwrap();
+    let first = coded
+        .windows(4)
+        .position(|at| at == [0xFF, 0x90, 0, 10])
+        .unwrap();
+    // Tile-parts of a tile the image does not have, before its own: each
+    // is a warning of its own, and together more than are kept.
+    let mut bytes = coded[..first].to_vec();
+    for _ in 0..300 {
+        bytes.extend([0xFF, 0x90, 0, 10, 0x27, 0x0F, 0, 0, 0, 14, 0, 1, 0xFF, 0x93]);
+    }
+    bytes.extend(&coded[first..]);
+    let parts: Vec<usize> = (first + 300 * 14..bytes.len() - 4)
+        .filter(|&i| bytes[i..i + 4] == [0xFF, 0x90, 0, 10])
+        .collect();
+    assert_eq!(parts.len(), 4, "a tile-part for each resolution");
+    // The second tile-part's first packet has a header that cannot be
+    // right, so that reading takes up again at the third's.
+    let packet = (parts[1]..parts[2])
+        .find(|&i| bytes[i..i + 4] == [0xFF, 0x91, 0, 4])
+        .unwrap();
+    bytes[packet + 6..packet + 10].copy_from_slice(&[0xFF, 0x7F, 0xFF, 0x7F]);
+
+    let request = DecodeRequest::new();
+    let fresh = Codestream::parse(&bytes, Mode::Lenient).unwrap();
+    let whole = Decoder::new().decode(&fresh, &bytes, &request).unwrap();
+    // A prefix of whole tile-parts, the damaged one its last.
+    let prefix = &bytes[..parts[2]];
+    let mut extended = Codestream::parse(prefix, Mode::Lenient).unwrap();
+    assert!(!extended.warnings().contains(&Warning::Truncated));
+    extended.extend(prefix).unwrap();
+    let short = Decoder::new().decode(&extended, prefix, &request).unwrap();
+    assert_ne!(short, whole, "the later tile-parts are read");
+    extended.extend(&bytes).unwrap();
+    let image = Decoder::new().decode(&extended, &bytes, &request).unwrap();
+    assert_eq!(image, whole);
+    assert_eq!(
+        extended.reach(&bytes).unwrap(),
+        fresh.reach(&bytes).unwrap()
+    );
 }
