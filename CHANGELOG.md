@@ -157,7 +157,7 @@ modules: `decode`, what a decode gives and the executors it runs on;
   and their style (`BlockStyle`), precincts, the progression and its
   changes (`ProgressionChange`), quantisation (`Quantisation`,
   `QuantisationStyle`), each per component (`ComponentParams`); quality
-  layers by bytes, slope, PSNR or every pass (`Layer`, `Layers`); SOP,
+  layers by bytes, slope, PSNR or every pass (`Layer`); SOP,
   EPH, TLM, PLT, PLM, PPM and PPT (`Markers`); Profile 0 and Profile 1
   (`Profile`), refusing what breaks them; regions of interest by maxshift
   (`Roi`); component registration; comments written in Latin-9; and JP2
@@ -177,8 +177,9 @@ modules: `decode`, what a decode gives and the executors it runs on;
   the colour transform an estimate says codes smaller; an opt-in fill
   under transparent pixels.
 - `EncodeParams::second_life`: Second Life's upload profile as a preset,
-  with `Layers::SecondLife`, T.800's contrast sensitivity weights
-  (`Weighting::NEAR`), the quality cap and an opaque alpha dropped.
+  with its layer schedule (`EncodeParamsBuilder::rate`), T.800's contrast
+  sensitivity weights (`Weighting::NEAR`), the quality cap and an opaque
+  alpha dropped.
 - Constructors for the JP2 reader's types, which the writer takes:
   `Palette::new`, `ComponentMapping::direct` and `::palette`,
   `ChannelDefinition::new` with its kinds and associations,

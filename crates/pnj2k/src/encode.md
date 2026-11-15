@@ -16,9 +16,9 @@ builder's methods take:
   code-blocks; [`Quantisation`] and its [`QuantisationStyle`]; a region
   of interest, [`Roi`]; and [`ComponentParams`] for a component coded
   unlike the rest.
-- How bytes are spent: a [`Layer`] target for each quality layer, which
-  together make the [`Layers`] of an encode; their [`TileAllocation`]
-  among tiles; and the [`Weighting`] of error among subbands.
+- How bytes are spent: a [`Layer`] target for each quality layer; their
+  [`TileAllocation`] among tiles; and the [`Weighting`] of error among
+  subbands.
 - What the image is: [`Content`], which decides how colour, packed data
   and normal maps are treated.
 

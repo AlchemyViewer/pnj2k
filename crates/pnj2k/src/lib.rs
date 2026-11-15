@@ -48,9 +48,8 @@ pub mod encode {
     #[doc(inline)]
     pub use crate::encoder::{
         BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content,
-        EncodeParamsBuilder, HtSets, ImageRef16, Layer, Layers, Markers, Profile,
-        ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts, Tiles,
-        Weighting, resize,
+        EncodeParamsBuilder, HtSets, ImageRef16, Layer, Markers, Profile, ProgressionChange,
+        Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts, Tiles, Weighting, resize,
     };
 }
 

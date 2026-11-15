@@ -353,20 +353,13 @@ pub enum Layer {
     All,
 }
 
-/// The quality layers an encode writes.
+/// The quality layers an encode writes: what [`EncodeParamsBuilder::layers`]
+/// or [`EncodeParamsBuilder::rate`] last set.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum Layers {
+pub(crate) enum Layers {
     /// One layer per target, in order.
     Targets(Vec<Layer>),
-    /// Second Life's schedule: layers of 600 and 2000 bytes, then each four
-    /// times larger.
-    ///
-    /// They grow up to `rate` times the raw image's bytes, which is the last
-    /// lossy layer; then, when lossless, comes one more with every pass.
-    /// Where `rate`'s share is under 2000 bytes the lossy layers are 600
-    /// bytes and the share, and where it is under 600 the only lossy layer is
-    /// 600 bytes.
+    /// Second Life's schedule, as [`EncodeParamsBuilder::rate`] describes it.
     SecondLife {
         /// The last lossy layer's share of the raw image: finite and
         /// positive.
@@ -725,10 +718,11 @@ impl EncodeParams {
     /// decomposition levels at every image size. Colour content uses the
     /// irreversible colour transform, or the reversible transform when lossless.
     ///
-    /// Uses [`Layers::SecondLife`] at an eighth of the raw image size,
-    /// [`Weighting::NEAR`] and the default quality cap. Fully opaque alpha
-    /// channels are dropped. Builder methods can override the preset, but
-    /// changes may break Second Life and OpenSim viewer expectations.
+    /// Uses Second Life's layer schedule ([`EncodeParamsBuilder::rate`]) at
+    /// an eighth of the raw image size, [`Weighting::NEAR`] and the default
+    /// quality cap. Fully opaque alpha channels are dropped. Builder methods
+    /// can override the preset, but changes may break Second Life and OpenSim
+    /// viewer expectations.
     #[must_use]
     pub fn second_life() -> Self {
         Self {
@@ -929,6 +923,8 @@ impl EncodeParamsBuilder {
     }
 
     /// The quality layers, one per target, 1 to 65,535 of them.
+    ///
+    /// They take the place of a schedule [`rate`](Self::rate) set.
     #[must_use]
     pub fn layers(mut self, targets: &[Layer]) -> Self {
         self.params.layers = Layers::Targets(targets.to_vec());
@@ -938,8 +934,14 @@ impl EncodeParamsBuilder {
     /// Second Life's layer schedule, its last lossy layer `rate` times the
     /// raw image's bytes.
     ///
-    /// The preset's rate is an eighth, and the layer is at least 600 bytes.
-    /// The rate must be finite and positive.
+    /// The layers are of 600 and 2000 bytes, then each four times larger, up
+    /// to `rate`'s share of the raw image, which is the last lossy layer;
+    /// then, when lossless, comes one more with every pass. Where the share
+    /// is under 2000 bytes the lossy layers are 600 bytes and the share, and
+    /// where it is under 600 the only lossy layer is 600 bytes.
+    ///
+    /// The preset's rate is an eighth. The rate must be finite and positive.
+    /// The schedule takes the place of targets [`layers`](Self::layers) set.
     #[must_use]
     pub fn rate(mut self, rate: f64) -> Self {
         self.params.layers = Layers::SecondLife { rate };

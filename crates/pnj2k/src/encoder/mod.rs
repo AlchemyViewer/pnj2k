@@ -28,9 +28,10 @@ mod weights;
 mod write;
 
 pub use jp2::Jp2;
+use params::Layers;
 pub use params::{
     BlockStyle, ComponentParams, Content, EncodeParams, EncodeParamsBuilder, HtSets, ImageRef,
-    Layer, Layers, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
+    Layer, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
     TileAllocation, TileParts, Tiles, Weighting,
 };
 pub use source::{ComponentRef, ComponentSamples, Components, ImageRef16};
