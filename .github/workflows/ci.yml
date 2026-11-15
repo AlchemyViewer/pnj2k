@@ -151,6 +151,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - uses: actions/cache@v4
         id: openjpeg
@@ -174,6 +176,9 @@ jobs:
             -DBUILD_SHARED_LIBS=OFF -DBUILD_CODEC=OFF -DBUILD_TESTING=OFF
           cmake --build "$RUNNER_TEMP/openjpeg-build" --parallel 2
           cmake --install "$RUNNER_TEMP/openjpeg-build"
+      # The oracle's code behind its features, which the workspace's clippy
+      # run leaves out: most of it needs the reference library to build.
+      - run: cargo clippy -p pnj2k-oracle --all-targets --locked --features all -- -D warnings
       - run: cargo test -p pnj2k-oracle --release --locked --features openjpeg --lib --test encode_params --test jp2_files
 
   htj2k-differential:

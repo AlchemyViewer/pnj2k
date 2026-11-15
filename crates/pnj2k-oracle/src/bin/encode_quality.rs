@@ -83,7 +83,7 @@ fn args() -> Result<Args, String> {
                 a.discards = value()?
                     .split(',')
                     .map(|d| d.parse().map_err(|e| format!("{e}")))
-                    .collect::<Result<_, _>>()?
+                    .collect::<Result<_, _>>()?;
             }
             "--raw" => a.raw = Some(value()?.into()),
             "--no-ssimulacra2" => a.ssimulacra2 = false,
@@ -235,7 +235,6 @@ struct Worker {
     ref_decode: Option<Command>,
 }
 
-#[allow(clippy::too_many_lines)]
 fn texture(
     a: &Args,
     w: &mut Worker,
@@ -398,7 +397,7 @@ fn check(
                 match img.as_ref().and_then(|i| largest_difference(&ours, i)) {
                     Some(d) if d <= 2 => {}
                     other => {
-                        problems.push(format!("{} {name}: reference differs by {other:?}", t.file))
+                        problems.push(format!("{} {name}: reference differs by {other:?}", t.file));
                     }
                 }
             }

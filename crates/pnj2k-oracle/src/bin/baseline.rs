@@ -163,7 +163,7 @@ struct Measured {
 }
 
 fn main() -> ExitCode {
-    match options().and_then(run) {
+    match options().and_then(|options| run(&options)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("error: {message}");
@@ -257,7 +257,7 @@ fn decoders(only: Option<&[String]>) -> Result<Vec<Box<dyn Decoder>>, String> {
     Ok(list)
 }
 
-fn run(options: Options) -> Result<(), String> {
+fn run(options: &Options) -> Result<(), String> {
     if let Some(cores) = &options.pin {
         pin(cores)?;
     }
@@ -348,7 +348,7 @@ fn run(options: Options) -> Result<(), String> {
                             heap: None,
                         })
                     } else if decoder.set_threads(threads) {
-                        time(decoder, &data, discard, &options)
+                        time(decoder, &data, discard, options)
                     } else {
                         continue;
                     };
@@ -405,7 +405,7 @@ fn run(options: Options) -> Result<(), String> {
     }
     eprintln!();
 
-    print!("{}", report(&options, &names, base, &runs));
+    print!("{}", report(options, &names, base, &runs));
     if let Some(raw) = &options.raw {
         fs::write(raw, raw_rows(&names, &runs)).map_err(|e| format!("{}: {e}", raw.display()))?;
     }

@@ -5,7 +5,7 @@
 #![cfg(feature = "openjpeg")]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pnj2k_oracle::{facts, openjpeg};
 
@@ -139,7 +139,12 @@ fn pnj2k_matches_openjpeg_on_every_file() {
             .all(|p| (p.width, p.height) == (theirs[0].width, theirs[0].height));
         // Each channel of each decode, as rows of samples.
         let ours: Vec<(u32, u32, Vec<i64>)> =
-            if name.ends_with(".jp2") && one_size && eight_bit && theirs.len() <= 4 {
+            // The conformance files' names are lower case.
+            if Path::new(name).extension() == Some("jp2".as_ref())
+                && one_size
+                && eight_bit
+                && theirs.len() <= 4
+            {
                 let image = decoder
                     .decode(&cs, &data, &req)
                     .unwrap_or_else(|e| panic!("{name}: {e}"));

@@ -9,7 +9,7 @@ use crate::{Decoder, Error, Pixels, facts};
 pub struct Hayro;
 
 impl Decoder for Hayro {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "hayro-jpeg2000"
     }
 

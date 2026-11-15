@@ -20,7 +20,6 @@ const IGNORE_PCLR_CMAP_CDEF: c_uint = 0x0001;
 
 /// `opj_dparameters_t`.
 #[repr(C)]
-#[allow(dead_code)]
 struct DParameters {
     cp_reduce: u32,
     cp_layer: u32,
@@ -43,7 +42,6 @@ struct DParameters {
 
 /// `opj_image_comp_t`.
 #[repr(C)]
-#[allow(dead_code)]
 struct ImageComp {
     dx: u32,
     dy: u32,
@@ -62,7 +60,6 @@ struct ImageComp {
 
 /// `opj_image_t`.
 #[repr(C)]
-#[allow(dead_code)]
 struct Image {
     x0: u32,
     y0: u32,
@@ -106,10 +103,13 @@ unsafe extern "system" {
     fn opj_image_destroy(image: *mut Image);
 }
 
-/// The C heap calls OpenJPEG has made since the process began, where they
-/// can be counted: on Windows with the MSVC runtime, where OpenJPEG's calls
-/// resolve to this crate's counting forwarders, and without the `mimalloc`
-/// feature, which those forwarders do not link beside.
+/// The C heap calls OpenJPEG has made since the process began.
+///
+/// `None` where they cannot be counted. They can on Windows with the MSVC
+/// runtime, where OpenJPEG's calls resolve to this crate's counting
+/// forwarders, and without the `mimalloc` feature, which those forwarders
+/// do not link beside.
+#[must_use]
 pub fn heap_use() -> Option<HeapUse> {
     #[cfg(all(target_env = "msvc", not(feature = "mimalloc")))]
     return Some(crate::crt_heap::usage());
@@ -118,6 +118,7 @@ pub fn heap_use() -> Option<HeapUse> {
 }
 
 /// The linked library's version string.
+#[must_use]
 pub fn version() -> String {
     // SAFETY: opj_version returns a pointer to a static NUL-terminated string.
     unsafe { CStr::from_ptr(opj_version()) }
@@ -141,9 +142,11 @@ unsafe extern "C" {
     fn pnj2k_oracle_opj_free(data: *mut u8);
 }
 
-/// Encodes `comps` interleaved 8-bit channels of a `width` by `height`
-/// image, rows top to bottom, as an OpenJPEG-based Second Life viewer
-/// uploads it: one tile, LRCP, the colour transform on three or more
+/// Encodes an image as an OpenJPEG-based Second Life viewer uploads it.
+///
+/// The image is `comps` interleaved 8-bit channels, `width` by `height`,
+/// rows top to bottom. The viewer's settings are one tile, LRCP, the
+/// colour transform on three or more
 /// components, quality layers ending at `layer_bytes` (0 for an unbounded
 /// last layer), and fewer levels where a side is too short for OpenJPEG to
 /// take five. `weighted` sets the viewer's component weights 1, 0.3, 0.3
@@ -182,8 +185,8 @@ pub fn encode(
             layer_bytes.as_ptr(),
             layer_bytes.len() as c_int,
             c_int::from(weighted),
-            &mut out,
-            &mut len,
+            &raw mut out,
+            &raw mut len,
         )
     };
     if status == 2 {
@@ -294,11 +297,13 @@ pub fn decode_planes(data: &[u8], reduce: u32, layers: u32) -> Result<Vec<Plane>
     decode_with(data, reduce, layers, true, 0, 0, planes)
 }
 
-/// Decodes `data` with `reduce` resolution levels discarded into the
-/// codestream's components, as [`decode_planes`] does but leaving a JP2
-/// file's palette, component mapping and channel definitions unapplied;
-/// with OpenJPEG's strict mode off where `strict` is false, so that a
-/// truncated codestream decodes to what its whole packets hold.
+/// Decodes `data` into the codestream's components.
+///
+/// As [`decode_planes`] does, with `reduce` resolution levels discarded,
+/// but leaving a JP2 file's palette, component mapping and channel
+/// definitions unapplied; and with OpenJPEG's strict mode off where
+/// `strict` is false, so that a truncated codestream decodes to what its
+/// whole packets hold.
 ///
 /// # Errors
 ///
@@ -307,6 +312,10 @@ pub fn decode_components(data: &[u8], reduce: u32, strict: bool) -> Result<Vec<P
     decode_with(data, reduce, 0, strict, IGNORE_PCLR_CMAP_CDEF, 0, planes)
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "what `decode_with` takes, beside functions that can fail"
+)]
 fn planes(comps: &[ImageComp]) -> Result<Vec<Plane>, Error> {
     Ok(comps
         .iter()
@@ -335,7 +344,7 @@ pub struct OpenJpeg {
 }
 
 impl Decoder for OpenJpeg {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "OpenJPEG"
     }
 
@@ -478,7 +487,7 @@ unsafe extern "C" fn read(buffer: *mut c_void, n: usize, user: *mut c_void) -> u
     // bytes from `pos` lie inside the data.
     unsafe {
         ptr::copy_nonoverlapping(reader.data.as_ptr().add(reader.pos), buffer.cast(), count);
-    }
+    };
     reader.pos += count;
     count
 }
@@ -578,8 +587,8 @@ fn decode_with<T>(
     unsafe {
         opj_set_error_handler(codec.0, Some(collect), user);
         opj_set_warning_handler(codec.0, Some(ignore), ptr::null_mut());
-        opj_set_info_handler(codec.0, Some(ignore), ptr::null_mut());
-    }
+        opj_set_info_handler(codec.0, Some(ignore), ptr::null_mut())
+    };
 
     let mut parameters = MaybeUninit::<DParameters>::uninit();
     // SAFETY: opj_set_default_decoder_parameters writes every field.
@@ -591,7 +600,7 @@ fn decode_with<T>(
     parameters.cp_layer = layers;
     parameters.flags |= flags;
     // SAFETY: the codec is live and the parameters are valid for the call.
-    if unsafe { opj_setup_decoder(codec.0, &mut parameters) } == 0 {
+    if unsafe { opj_setup_decoder(codec.0, &raw mut parameters) } == 0 {
         return Err(failure("setup", &messages));
     }
     // SAFETY: the codec is live and set up, and no header is read yet.
@@ -614,12 +623,12 @@ fn decode_with<T>(
         opj_stream_set_read_function(stream.0, Some(read));
         opj_stream_set_skip_function(stream.0, Some(skip));
         opj_stream_set_seek_function(stream.0, Some(seek));
-    }
+    };
 
     let mut image = OwnedImage(ptr::null_mut());
     // SAFETY: the codec and stream are live; the image pointer, once set,
     // belongs to the guard.
-    if unsafe { opj_read_header(stream.0, codec.0, &mut image.0) } == 0 || image.0.is_null() {
+    if unsafe { opj_read_header(stream.0, codec.0, &raw mut image.0) } == 0 || image.0.is_null() {
         return Err(failure("header", &messages));
     }
     // SAFETY: the codec, stream and image are live.

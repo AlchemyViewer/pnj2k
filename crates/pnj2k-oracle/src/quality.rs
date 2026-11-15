@@ -128,6 +128,7 @@ pub fn ssim(a: &Image, b: &Image) -> Option<f64> {
 /// SSIMULACRA 2 of the colour channels (grey taken as colour), as sRGB; `None`
 /// for an image smaller than 8x8.
 #[cfg(feature = "quality")]
+#[must_use]
 pub fn ssimulacra2(a: &Image, b: &Image) -> Option<f64> {
     use ssimulacra2::{ColorPrimaries, Rgb, TransferCharacteristic, compute_frame_ssimulacra2};
     if a.width < 8 || a.height < 8 {

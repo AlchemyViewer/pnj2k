@@ -29,6 +29,15 @@ doctests, hence the separate `--doc` run; without nextest, `cargo test
 `crates/pnj2k/README.md`, which `ReadmeDoctests` in `lib.rs` brings in;
 the crate's rustdoc front page is `src/lib.md`.
 
+Most of `pnj2k-oracle` lies behind features the commands above leave off,
+since they need a reference library to build. With `PNJ2K_OPENJPEG_DIR`
+naming an installed OpenJPEG, lint that code too, as CI's encoder job
+does:
+
+```
+cargo clippy -p pnj2k-oracle --all-targets --features all -- -D warnings
+```
+
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs checks
 with `--locked`. Tests and clippy run on Windows, Linux x86-64 and AArch64,
 and macOS. Linux x86 also runs tests that require a 32-bit address space.

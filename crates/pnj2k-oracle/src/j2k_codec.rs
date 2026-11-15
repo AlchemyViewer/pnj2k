@@ -14,7 +14,7 @@ pub struct J2k {
 }
 
 impl Decoder for J2k {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "j2k"
     }
 

@@ -37,7 +37,7 @@ fn both(bytes: &[u8], n: usize) -> (Vec<u8>, Vec<u8>) {
 fn openjpeg_reads_a_palette_image() {
     let (w, h) = (20u32, 14u32);
     let idx: Vec<u8> = (0..w * h).map(|i| (i * 7 % 16) as u8).collect();
-    let comps = [ComponentRef::new(&idx[..], w, h, w as usize).precision(4, false)];
+    let comps = [ComponentRef::new(idx.as_slice(), w, h, w as usize).precision(4, false)];
     let values: Vec<i64> = (0..16).flat_map(|e| [e * 16, 255 - e * 9, e * 3]).collect();
     let palette = Palette::new(&[(8, false); 3], values.clone());
     let mapping = [0, 1, 2].map(|c| ComponentMapping::palette(0, c));
