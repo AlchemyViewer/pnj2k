@@ -87,6 +87,7 @@ include = [
     "pnj2k_preset",
     "pnj2k_tile_parts",
     "pnj2k_tile_allocation",
+    "pnj2k_ht_sets",
     "pnj2k_profile",
     "pnj2k_quantisation_style",
     "pnj2k_layer_kind",

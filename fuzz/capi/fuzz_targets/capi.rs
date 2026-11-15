@@ -789,7 +789,7 @@ fn codestream_params(p: &mut Pick, held: &mut Held) -> pnj2k_codestream_params {
     c.fields = if p.int(0u8..=15) == 15 {
         p.int(0..=u64::MAX)
     } else {
-        p.int(0..=(1 << 20) - 1)
+        p.int(0..=(1 << 21) - 1)
     };
     c.tile_width = p.rarely(1..=64);
     c.tile_height = p.rarely(1..=64);
@@ -897,6 +897,8 @@ fn codestream_params(p: &mut Pick, held: &mut Held) -> pnj2k_codestream_params {
         .collect();
     c.registration = plain(held, &registration);
     c.registration_count = registration.len() / 2;
+    c.ht_sets = p.rarely(1..=2);
+    c.reserved = u32::from(p.int(0u8..=31) == 31);
     c
 }
 

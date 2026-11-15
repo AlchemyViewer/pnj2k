@@ -3,7 +3,7 @@
 
 use pnj2k::{
     BlockStyle, ChannelDefinition, Colour, ComponentMapping, ComponentParams, EncodeParamsBuilder,
-    Jp2, Layer, Markers, Palette, Profile, Progression, ProgressionChange, Quantisation,
+    HtSets, Jp2, Layer, Markers, Palette, Profile, Progression, ProgressionChange, Quantisation,
     QuantisationStyle, Resolution, Roi, TileAllocation, TileParts, Tiles,
 };
 
@@ -12,13 +12,13 @@ use crate::types::{
     PNJ2K_COMP_BLOCK_STYLE, PNJ2K_COMP_CODE_BLOCKS, PNJ2K_COMP_LEVELS, PNJ2K_COMP_PRECINCTS,
     PNJ2K_COMP_QUANTISATION, PNJ2K_COMP_REVERSIBLE, PNJ2K_CS_BLOCK_STYLE, PNJ2K_CS_CODE_BLOCKS,
     PNJ2K_CS_COLOUR_TRANSFORM, PNJ2K_CS_COMMENTS, PNJ2K_CS_COMPONENTS, PNJ2K_CS_GUARD_BITS,
-    PNJ2K_CS_LAYERS, PNJ2K_CS_LEVELS, PNJ2K_CS_MARKERS, PNJ2K_CS_PRECINCTS, PNJ2K_CS_PROFILE,
-    PNJ2K_CS_PROGRESSION, PNJ2K_CS_PROGRESSION_CHANGES, PNJ2K_CS_QUANTISATION_STYLE,
-    PNJ2K_CS_REGISTRATION, PNJ2K_CS_ROI, PNJ2K_CS_STEP, PNJ2K_CS_TILE_ALLOCATION,
-    PNJ2K_CS_TILE_PARTS, PNJ2K_CS_TILES, PNJ2K_JP2_COLOURSPACE_UNKNOWN, PNJ2K_MARKER_EPH,
-    PNJ2K_MARKER_PLM, PNJ2K_MARKER_PLT, PNJ2K_MARKER_PPM, PNJ2K_MARKER_PPT, PNJ2K_MARKER_SOP,
-    PNJ2K_MARKER_TLM, pnj2k_codestream_params, pnj2k_component_params, pnj2k_jp2_params,
-    pnj2k_resolution, pnj2k_roi,
+    PNJ2K_CS_HT_SETS, PNJ2K_CS_LAYERS, PNJ2K_CS_LEVELS, PNJ2K_CS_MARKERS, PNJ2K_CS_PRECINCTS,
+    PNJ2K_CS_PROFILE, PNJ2K_CS_PROGRESSION, PNJ2K_CS_PROGRESSION_CHANGES,
+    PNJ2K_CS_QUANTISATION_STYLE, PNJ2K_CS_REGISTRATION, PNJ2K_CS_ROI, PNJ2K_CS_STEP,
+    PNJ2K_CS_TILE_ALLOCATION, PNJ2K_CS_TILE_PARTS, PNJ2K_CS_TILES, PNJ2K_JP2_COLOURSPACE_UNKNOWN,
+    PNJ2K_MARKER_EPH, PNJ2K_MARKER_PLM, PNJ2K_MARKER_PLT, PNJ2K_MARKER_PPM, PNJ2K_MARKER_PPT,
+    PNJ2K_MARKER_SOP, PNJ2K_MARKER_TLM, pnj2k_codestream_params, pnj2k_component_params,
+    pnj2k_jp2_params, pnj2k_resolution, pnj2k_roi,
 };
 
 /// The `pnj2k_progression` `v` names.
@@ -104,7 +104,7 @@ pub(crate) unsafe fn codestream(
     mut e: EncodeParamsBuilder,
     c: &pnj2k_codestream_params,
 ) -> Result<EncodeParamsBuilder, Fail> {
-    let known = (PNJ2K_CS_REGISTRATION << 1) - 1;
+    let known = (PNJ2K_CS_HT_SETS << 1) - 1;
     if c.fields & !known != 0 {
         return Err(arg(format!(
             "pnj2k_codestream_params.fields has unknown bits {:#x}",
@@ -150,6 +150,13 @@ pub(crate) unsafe fn codestream(
     }
     if has(PNJ2K_CS_BLOCK_STYLE) {
         e = e.block_style(block_style(c.block_style)?);
+    }
+    if has(PNJ2K_CS_HT_SETS) {
+        e = e.ht_sets(match c.ht_sets {
+            0 => HtSets::Single,
+            1 => HtSets::Multiple,
+            s => return Err(arg(format!("ht_sets {s} is not a pnj2k_ht_sets"))),
+        });
     }
     if has(PNJ2K_CS_PRECINCTS) {
         // SAFETY: as this function's contract.

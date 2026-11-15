@@ -301,6 +301,11 @@
 #define PNJ2K_CS_REGISTRATION (1 << 19)
 
 /**
+ * `pnj2k_codestream_params.fields`: `ht_sets` set.
+ */
+#define PNJ2K_CS_HT_SETS (1 << 20)
+
+/**
  * `pnj2k_codestream_params.block_style`: the arithmetic coder bypassed
  * for the lower bit-planes' significance and refinement passes.
  */
@@ -340,8 +345,9 @@
  * of High-Throughput JPEG 2000 (ITU-T T.814) in place of Part 1's.
  *
  * The codestream is then an HTJ2K one, and a JP2 header around it makes
- * a JPH file. It takes one quality layer, and of the other flags only
- * `PNJ2K_BLOCK_VERTICALLY_CAUSAL`.
+ * a JPH file. Of the other flags it takes only
+ * `PNJ2K_BLOCK_VERTICALLY_CAUSAL`, and over several quality layers its
+ * code-blocks are written as `pnj2k_codestream_params.ht_sets` says.
  */
 #define PNJ2K_BLOCK_HT 64
 
@@ -752,6 +758,31 @@ typedef enum pnj2k_tile_allocation {
    */
   PNJ2K_TILE_ALLOCATION_PER_TILE = 1,
 } pnj2k_tile_allocation;
+
+/**
+ * How HT code-blocks (`PNJ2K_BLOCK_HT`) are written over several quality
+ * layers, for `pnj2k_codestream_params.ht_sets`.
+ *
+ * An HT code-block's passes come in HT sets of three, a cleanup pass and
+ * two refinement passes, and each set codes the block over again
+ * (T.814 Annex B): a decoder takes one.
+ */
+typedef enum pnj2k_ht_sets {
+  /**
+   * One HT set to a code-block, whole in one layer. The last layer is
+   * as good as one layer of its size, and a layer before it holds the
+   * code-blocks most worth their bytes and nothing of the rest. Every
+   * HTJ2K decoder reads it.
+   */
+  PNJ2K_HT_SETS_SINGLE = 0,
+  /**
+   * A layer may add the refinement passes of a code-block's HT set, or
+   * send it another set: each layer is then nearer the best image for
+   * its size, and each after the first the poorer for the sets before
+   * it. Few decoders read more than one HT set of a code-block.
+   */
+  PNJ2K_HT_SETS_MULTIPLE = 1,
+} pnj2k_ht_sets;
 
 /**
  * The restrictions a codestream declares and keeps to, for
@@ -1788,6 +1819,15 @@ typedef struct pnj2k_codestream_params {
    * The pairs `registration` holds.
    */
   size_t registration_count;
+  /**
+   * A `pnj2k_ht_sets`: how HT code-blocks are written over several
+   * quality layers.
+   */
+  uint32_t ht_sets;
+  /**
+   * Zero.
+   */
+  uint32_t reserved;
 } pnj2k_codestream_params;
 
 /**

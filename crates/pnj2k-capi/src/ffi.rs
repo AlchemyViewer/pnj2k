@@ -198,7 +198,11 @@ unsafe impl Plain for pnj2k_component_params {}
 // SAFETY: raw pointers and integers.
 unsafe impl Plain for pnj2k_roi {}
 // SAFETY: raw pointers, integers and a float.
-unsafe impl Plain for pnj2k_codestream_params {}
+unsafe impl Plain for pnj2k_codestream_params {
+    fn reserved_zero(&self) -> bool {
+        self.reserved == 0
+    }
+}
 // SAFETY: integers.
 unsafe impl Plain for pnj2k_channel_mapping {}
 // SAFETY: integers.

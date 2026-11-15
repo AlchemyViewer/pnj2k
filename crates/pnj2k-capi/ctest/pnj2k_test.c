@@ -362,7 +362,9 @@ static void test_layout(void) {
     LAYOUT_FIELD(pnj2k_codestream_params, comment_count, 168);
     LAYOUT_FIELD(pnj2k_codestream_params, registration, 176);
     LAYOUT_FIELD(pnj2k_codestream_params, registration_count, 184);
-    LAYOUT_END(pnj2k_codestream_params, 192);
+    LAYOUT_FIELD(pnj2k_codestream_params, ht_sets, 192);
+    LAYOUT_FIELD(pnj2k_codestream_params, reserved, 196);
+    LAYOUT_END(pnj2k_codestream_params, 200);
 
     LAYOUT_FIELD(pnj2k_channel_mapping, struct_size, 0);
     LAYOUT_FIELD(pnj2k_channel_mapping, component, 8);

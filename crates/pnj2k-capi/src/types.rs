@@ -881,6 +881,8 @@ pub const PNJ2K_CS_COMMENTS: u64 = 1 << 18;
 /// `pnj2k_codestream_params.fields`: `registration` and
 /// `registration_count` set.
 pub const PNJ2K_CS_REGISTRATION: u64 = 1 << 19;
+/// `pnj2k_codestream_params.fields`: `ht_sets` set.
+pub const PNJ2K_CS_HT_SETS: u64 = 1 << 20;
 
 /// How a tile's packets are split into tile-parts, for
 /// `pnj2k_codestream_params.tile_parts`.
@@ -909,6 +911,27 @@ pub enum pnj2k_tile_allocation {
     PNJ2K_TILE_ALLOCATION_PER_TILE = 1,
 }
 
+/// How HT code-blocks (`PNJ2K_BLOCK_HT`) are written over several quality
+/// layers, for `pnj2k_codestream_params.ht_sets`.
+///
+/// An HT code-block's passes come in HT sets of three, a cleanup pass and
+/// two refinement passes, and each set codes the block over again
+/// (T.814 Annex B): a decoder takes one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum pnj2k_ht_sets {
+    /// One HT set to a code-block, whole in one layer. The last layer is
+    /// as good as one layer of its size, and a layer before it holds the
+    /// code-blocks most worth their bytes and nothing of the rest. Every
+    /// HTJ2K decoder reads it.
+    PNJ2K_HT_SETS_SINGLE = 0,
+    /// A layer may add the refinement passes of a code-block's HT set, or
+    /// send it another set: each layer is then nearer the best image for
+    /// its size, and each after the first the poorer for the sets before
+    /// it. Few decoders read more than one HT set of a code-block.
+    PNJ2K_HT_SETS_MULTIPLE = 1,
+}
+
 /// `pnj2k_codestream_params.block_style`: the arithmetic coder bypassed
 /// for the lower bit-planes' significance and refinement passes.
 pub const PNJ2K_BLOCK_BYPASS: u32 = 0x01;
@@ -930,8 +953,9 @@ pub const PNJ2K_BLOCK_SEGMENTATION: u32 = 0x20;
 /// of High-Throughput JPEG 2000 (ITU-T T.814) in place of Part 1's.
 ///
 /// The codestream is then an HTJ2K one, and a JP2 header around it makes
-/// a JPH file. It takes one quality layer, and of the other flags only
-/// `PNJ2K_BLOCK_VERTICALLY_CAUSAL`.
+/// a JPH file. Of the other flags it takes only
+/// `PNJ2K_BLOCK_VERTICALLY_CAUSAL`, and over several quality layers its
+/// code-blocks are written as `pnj2k_codestream_params.ht_sets` says.
 pub const PNJ2K_BLOCK_HT: u32 = 0x40;
 
 /// `pnj2k_codestream_params.markers`: a start of packet marker segment
@@ -1181,6 +1205,11 @@ pub struct pnj2k_codestream_params {
     pub registration: *const u16,
     /// The pairs `registration` holds.
     pub registration_count: usize,
+    /// A `pnj2k_ht_sets`: how HT code-blocks are written over several
+    /// quality layers.
+    pub ht_sets: u32,
+    /// Zero.
+    pub reserved: u32,
 }
 
 /// `pnj2k_jp2_params.flags`: the image header box says the colour space

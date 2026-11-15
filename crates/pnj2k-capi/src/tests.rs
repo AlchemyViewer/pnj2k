@@ -614,14 +614,14 @@ fn struct_layouts_are_the_abi() {
         struct_size: 0, rects: 8, rect_count: 16, mask: 24, mask_width: 32, mask_height: 36,
         components: 40, component_count: 48,
     });
-    layout!(pnj2k_codestream_params, size 192, min 192, {
+    layout!(pnj2k_codestream_params, size 200, min 192, {
         struct_size: 0, fields: 8, tile_width: 16, tile_height: 20, tile_x0: 24, tile_y0: 28,
         tile_parts: 32, tile_allocation: 36, levels: 40, colour_transform: 44, block_width: 48,
         block_height: 52, block_style: 56, progression: 60, quantisation_style: 64,
         guard_bits: 68, markers: 72, profile: 76, step: 80, precincts: 88, precinct_count: 96,
         progression_changes: 104, progression_change_count: 112, layers: 120, layer_count: 128,
         components: 136, component_count: 144, roi: 152, comments: 160, comment_count: 168,
-        registration: 176, registration_count: 184,
+        registration: 176, registration_count: 184, ht_sets: 192, reserved: 196,
     });
     layout!(pnj2k_channel_mapping, size 16, min 16, {
         struct_size: 0, component: 8, palette_column: 12,
@@ -2991,6 +2991,79 @@ fn codestream_params_reach_the_encoder() {
     }
 }
 
+/// How HT code-blocks are written over several layers reaches the
+/// encoder: with several sets the codestream is the one the library gives
+/// for them, and with one set, or with the member not named, the one it
+/// gives for one. A struct of the size it had before the member is read
+/// without it; a value that names neither way, and a reserved field that
+/// is set, are refused.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn ht_sets_reach_the_encoder() {
+    let (w, h) = (96u32, 80u32);
+    let px = gradient(w, h, false);
+    let src = source(&px, w, h, 3);
+    let sizes = [1500u64, 4000, 9000];
+    let layers = sizes.map(|size| pnj2k_layer {
+        struct_size: size_of::<pnj2k_layer>(),
+        kind: pnj2k_layer_kind::PNJ2K_LAYER_BYTES as u32,
+        reserved: 0,
+        value: size as f64,
+    });
+    let params = |fields: u64, sets: u32| {
+        let mut c = codestream_params();
+        c.fields = PNJ2K_CS_BLOCK_STYLE | PNJ2K_CS_LAYERS | fields;
+        c.block_style = PNJ2K_BLOCK_HT;
+        (c.layers, c.layer_count) = (layers.as_ptr(), layers.len());
+        c.ht_sets = sets;
+        c
+    };
+    let encode = |c: &pnj2k_codestream_params| {
+        let mut p = encode_params();
+        p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+        p.codestream = c;
+        encoded(&src, &p)
+    };
+    let (one, several) = (
+        pnj2k_ht_sets::PNJ2K_HT_SETS_SINGLE as u32,
+        pnj2k_ht_sets::PNJ2K_HT_SETS_MULTIPLE as u32,
+    );
+    let single = encode(&params(PNJ2K_CS_HT_SETS, one)).unwrap();
+    let multiple = encode(&params(PNJ2K_CS_HT_SETS, several)).unwrap();
+    assert_ne!(single, multiple);
+    // Not named, the member counts for nothing.
+    assert_eq!(encode(&params(0, several)).unwrap(), single);
+    // The library's own, of the same parameters.
+    let image = pnj2k::ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    for (sets, bytes) in [
+        (pnj2k::HtSets::Single, &single),
+        (pnj2k::HtSets::Multiple, &multiple),
+    ] {
+        let params = pnj2k::EncodeParams::builder()
+            .block_style(pnj2k::BlockStyle::HT)
+            .ht_sets(sets)
+            .layers(&sizes.map(pnj2k::Layer::Bytes))
+            .build()
+            .unwrap();
+        let own = pnj2k::Encoder::new(params).encode(&image).unwrap();
+        assert_eq!(&own, bytes, "{sets:?}");
+    }
+    // A program built before the member passes the size the struct had,
+    // and what lies past it is not read.
+    let mut before = params(PNJ2K_CS_HT_SETS, several);
+    before.struct_size = 192;
+    assert_eq!(encode(&before).unwrap(), single);
+    let refused = |c: &pnj2k_codestream_params, want: &str| {
+        let (s, m) = encode(c).unwrap_err();
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{want}: {m}");
+        assert!(m.contains(want), "{want}: {m}");
+    };
+    refused(&params(PNJ2K_CS_HT_SETS, 2), "pnj2k_ht_sets");
+    let mut set = params(0, 0);
+    set.reserved = 1;
+    refused(&set, "reserved");
+}
+
 /// Fields, enumerations and values past their ranges are refused, each
 /// with a message naming it.
 #[test]
@@ -3019,7 +3092,7 @@ fn codestream_and_jp2_params_out_of_range_are_refused() {
     c.fields = PNJ2K_CS_BLOCK_STYLE;
     c.block_style = 0x80;
     refused(&c, "block_style");
-    // HT code-blocks take no flag of Part 1's coder, and one layer.
+    // HT code-blocks take no flag of Part 1's coder.
     c.block_style = PNJ2K_BLOCK_HT | PNJ2K_BLOCK_BYPASS;
     refused(&c, "HT code-blocks");
     c.fields = PNJ2K_CS_MARKERS;
