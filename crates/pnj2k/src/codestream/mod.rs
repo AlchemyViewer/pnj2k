@@ -68,8 +68,8 @@ use crate::tier2::Packets;
 use crate::tile::TileParams;
 use crate::{Error, Limits, Mode, Warning, limits};
 use markers::{
-    CAP, COC, COD, COM, CPF, CRG, EOC, PLT, POC, PPM, PPT, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
-    defined_by, is_lengthless, is_main_header_segment, is_part1, is_tile_part_segment,
+    CAP, COC, COD, COM, CPF, CRG, EOC, PLT, POC, PPM, PPT, PRF, QCC, QCD, RGN, SIZ, SOC, SOD, SOT,
+    TLM, defined_by, is_lengthless, is_main_header_segment, is_part1, is_tile_part_segment,
     part2_capability, valid_in_main_header, valid_in_tile_part_header,
 };
 use params::Resolver;
@@ -179,6 +179,8 @@ pub struct Codestream {
     registration: Vec<(u16, u16)>,
     /// The corresponding profile a CPF marker segment gives (T.814 A.6).
     cpf: Option<u32>,
+    /// The profile number a PRF marker segment gives (T.800 A.5.3).
+    prf: Option<u32>,
     jp2: Option<Jp2Header>,
     /// The length of the data parsed, and its [`digest`].
     data_len: usize,
@@ -243,6 +245,7 @@ impl Codestream {
             code_block_width: 1 << cod.style.xcb,
             code_block_height: 1 << cod.style.ycb,
             profile: s.rsiz,
+            profile_number: self.prf,
             corresponding_profile: self.cpf,
             jp2: self.jp2.is_some(),
         }
@@ -804,6 +807,10 @@ struct Parser<'a> {
     cap: Option<segments::Cap>,
     /// The CPF marker segment's corresponding profile (T.814 A.6).
     cpf: Option<u32>,
+    /// The PRF marker segment's profile number (T.800 A.5.3), and the
+    /// Rsiz that says whether there may be one.
+    prf: Option<u32>,
+    rsiz: u16,
     /// Whether a COD or COC marker segment has given HT code-blocks.
     ht: bool,
 }
@@ -838,6 +845,8 @@ impl<'a> Parser<'a> {
             counts: Vec::new(),
             cap: None,
             cpf: None,
+            prf: None,
+            rsiz: 0,
             ht: false,
         })
     }
@@ -889,6 +898,7 @@ impl<'a> Parser<'a> {
             jp2::check_against(header, *places, &siz, &mut self.w)?;
         }
         let n = siz.components.len();
+        self.rsiz = siz.rsiz;
         let mut main = CodingParams::default();
 
         // The main header, up to the first SOT.
@@ -1072,6 +1082,7 @@ impl<'a> Parser<'a> {
             comments: self.comments,
             registration: self.registration.unwrap_or_default(),
             cpf: self.cpf,
+            prf: self.prf,
             jp2: self.jp2.map(|(header, _)| header),
             data_len: data.len(),
             data_digest: digest(data),
@@ -1106,6 +1117,25 @@ impl<'a> Parser<'a> {
             }
             CRG => self.registration(body, pos, n)?,
             COM => self.comment(body),
+            PRF => {
+                // Rsiz's own profile leaves no room for another's number
+                // (A.5.3), and a number that is none says nothing.
+                match segments::parse_prf(body) {
+                    _ if self.rsiz & segments::RSIZ_PRF != segments::RSIZ_PRF => {
+                        self.w
+                            .push(Warning::MisplacedMarker { code, offset: pos })?;
+                    }
+                    Some(_) if self.prf.is_some() => {
+                        self.w
+                            .push(Warning::DuplicateSegment { code, offset: pos })?;
+                    }
+                    Some(num) => self.prf = Some(num),
+                    None => {
+                        self.w
+                            .push(Warning::BadSegmentLength { code, offset: pos })?;
+                    }
+                }
+            }
             CPF => {
                 // A corresponding profile that is no number says nothing.
                 match segments::parse_cpf(body) {

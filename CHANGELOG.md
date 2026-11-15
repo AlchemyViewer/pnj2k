@@ -107,7 +107,9 @@ The first release.
   its reader test: `Jp2Header::jph`, `Colour::Parameterised`, which
   `DecodeRequest::srgb` converts for H.273's standard dynamic range code
   points, and `ChannelDefinition::APPLICATION`.
-  `Info::corresponding_profile` gives a CPF marker segment's profile.
+  `Info::corresponding_profile` gives a CPF marker segment's profile,
+  and `Info::profile_number` a PRF marker segment's: the number of a
+  profile past those Rsiz has room for, of which T.800 has named none.
   `Warning::HtNotDeclared` and `Warning::BadHtCodeBlock` report what such
   data gets wrong. An HT code-block of up to 64x64 samples and 29
   bit-planes is decoded with vector code.

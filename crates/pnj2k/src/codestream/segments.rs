@@ -337,6 +337,10 @@ pub(crate) struct Cap {
 /// A.2).
 pub(crate) const RSIZ_HT: u16 = 1 << 14;
 
+/// Rsiz's profile, its low twelve bits, where a PRF marker segment gives
+/// the profile's number instead (T.800 A.5.3).
+pub(crate) const RSIZ_PRF: u16 = 0x0FFF;
+
 /// Pcap15: the fifteenth bit of Pcap from its most significant (T.800
 /// Table A.11ter).
 const PCAP15: u32 = 1 << (32 - 15);
@@ -393,6 +397,17 @@ pub(crate) fn parse_cpf(body: &[u8]) -> Option<u32> {
         };
     }
     Some(u32::try_from(sum - 1).unwrap_or(u32::MAX))
+}
+
+/// Parses PRF (T.800 A.5.3): the profile number of a codestream whose
+/// Rsiz has no room for it, PRFnum, which is 4095 more than the number its
+/// 16-bit words hold from the least significant; the most a `u32` holds
+/// where it is more. `None` for a body that is no such number: an odd
+/// length, no word, or a last word of zero.
+pub(crate) fn parse_prf(body: &[u8]) -> Option<u32> {
+    // CPF's words hold one more than its number, and are otherwise these.
+    let held = u64::from(parse_cpf(body)?) + 1;
+    Some(u32::try_from(held + u64::from(RSIZ_PRF)).unwrap_or(u32::MAX))
 }
 
 /// Writes a CPF marker segment's body for corresponding profile `num`.
@@ -850,6 +865,22 @@ mod tests {
         // Table A.4's reserved bits change nothing either.
         assert_eq!(style(0xC5).unwrap().block_style, both);
         assert_eq!(style(0xFF).unwrap().block_style, 0xFA);
+    }
+
+    /// PRF holds 4095 less than the profile's number, in 16-bit words
+    /// from the least significant, the last of them not zero.
+    #[test]
+    fn prf_reads_the_profile_number() {
+        assert_eq!(parse_prf(&[0, 1]), Some(4096));
+        assert_eq!(parse_prf(&[0x12, 0x34]), Some(4095 + 0x1234));
+        assert_eq!(parse_prf(&[0xFF, 0xFF]), Some(4095 + 0xFFFF));
+        assert_eq!(parse_prf(&[0, 0, 0, 1]), Some(4095 + 0x1_0000));
+        assert_eq!(parse_prf(&[0xF0, 0x00, 0xFF, 0xFF]), Some(u32::MAX));
+        assert_eq!(parse_prf(&[0xF0, 0x01, 0xFF, 0xFF]), Some(u32::MAX));
+        assert_eq!(parse_prf(&[0, 0, 0, 0, 0, 1]), Some(u32::MAX));
+        for bad in [&[][..], &[1], &[0, 0], &[0, 1, 0], &[0, 1, 0, 0]] {
+            assert_eq!(parse_prf(bad), None, "{bad:?}");
+        }
     }
 
     /// CPF holds one more than the corresponding profile's number, in

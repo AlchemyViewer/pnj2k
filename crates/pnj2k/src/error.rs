@@ -169,6 +169,9 @@ pub enum Warning {
     ///   A.33, A.37 and A.39). What the segment does hold is read.
     /// - A CRG marker segment's length is not 2 + 4 * Csiz (Table A.42). Its
     ///   registration offsets are left unread.
+    /// - A PRF or CPF marker segment holds no number: an odd count of
+    ///   bytes, no 16-bit word, or a last word of zero (T.800 A.5.3, T.814
+    ///   A.6). It says nothing.
     BadSegmentLength {
         /// The marker code.
         code: u16,
@@ -191,6 +194,10 @@ pub enum Warning {
     /// A marker or marker segment appears where the standard does not allow
     /// it. A segment is skipped; an SOT or EOC marker in a tile-part header
     /// ends the header, and the tile-part has no packet data.
+    ///
+    /// Also a PRF marker segment in a codestream whose Rsiz names a
+    /// profile itself, which T.800 A.5.3 allows none: its number is left
+    /// unread.
     MisplacedMarker {
         /// The marker code.
         code: u16,
@@ -205,7 +212,8 @@ pub enum Warning {
     /// Segments sharing an index are read in file order. See T.800 A.7.
     ///
     /// And a main header's second CRG, of which T.800 A.9.1 allows one: the
-    /// first one's registration offsets stand.
+    /// first one's registration offsets stand. Likewise its second PRF or
+    /// CPF: the first one's number stands.
     DuplicateSegment {
         /// The marker code.
         code: u16,

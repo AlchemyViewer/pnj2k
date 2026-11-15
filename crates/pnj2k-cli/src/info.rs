@@ -235,6 +235,10 @@ fn text(path: &Path, f: &Facts) -> String {
         "profile",
         format_args!("{} ({})", i.profile, profile_name(i.profile)),
     );
+    if let Some(number) = i.profile_number {
+        // The number a PRF marker segment gives, past what Rsiz holds.
+        line(o, 2, "profile number", number);
+    }
     if let Some(profile) = i.corresponding_profile {
         // The Rsiz of the Part 1 codestream an HTJ2K one corresponds to.
         let name = u16::try_from(profile).map_or("another profile", profile_name);
@@ -632,6 +636,10 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
         ("x_offset", i.x_offset.into()),
         ("y_offset", i.y_offset.into()),
         ("profile", i.profile.into()),
+        (
+            "profile_number",
+            i.profile_number.map_or(Value::Null, Value::from),
+        ),
         (
             "corresponding_profile",
             i.corresponding_profile.map_or(Value::Null, Value::from),

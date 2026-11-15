@@ -279,6 +279,10 @@ pub enum HtSets {
 /// Rsiz instead, and names a profile as that of the Part 1 codestream it
 /// corresponds to, in a CPF marker segment (T.814 A.6): it keeps to the
 /// profile's restrictions all the same.
+///
+/// These are profiles Rsiz names. One whose number a PRF marker segment
+/// gives (T.800 A.5.3) is not among them, and the encoder writes no such
+/// segment: Table A.55 keeps every number for future use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Profile {

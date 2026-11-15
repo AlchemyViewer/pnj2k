@@ -2508,6 +2508,79 @@ fn rsiz_and_cap_declare_ht_code_blocks() {
     ));
 }
 
+/// A PRF marker segment gives the number of a profile Rsiz has no room
+/// for, where Rsiz's twelve bits for one are all set, and a parse and a
+/// probe report it. Where Rsiz names a profile itself the segment has no
+/// place; one that holds no number says nothing, and of two the first
+/// stands.
+#[test]
+fn prf_gives_a_profile_number_past_rsiz() {
+    let stream = |rsiz: u16, prfs: &[&[u8]]| {
+        let mut b = vec![0xFF, 0x4F];
+        let mut body = siz(8, 8, 8, 1);
+        body[..2].copy_from_slice(&rsiz.to_be_bytes());
+        seg(&mut b, SIZ, &body);
+        for prf in prfs {
+            seg(&mut b, markers::PRF, prf);
+        }
+        seg(&mut b, markers::COD, &COD);
+        seg(&mut b, markers::QCD, &QCD);
+        eoc([b, tile_part(0, &[], &[0], None)].concat())
+    };
+    let numbers = |b: &[u8]| {
+        let cs = lenient(b);
+        let probed = probe(b).unwrap();
+        assert_eq!(probed.profile_number, cs.info().profile_number);
+        (cs.info().profile_number, cs.warnings().to_vec())
+    };
+    // None without the segment, whatever Rsiz says.
+    assert_eq!(numbers(&stream(0, &[])), (None, vec![]));
+    assert_eq!(numbers(&stream(0x0FFF, &[])), (None, vec![]));
+    // 4095 more than the words hold, the least significant first.
+    assert_eq!(numbers(&stream(0x0FFF, &[&[0, 1]])), (Some(4096), vec![]));
+    assert_eq!(
+        numbers(&stream(0x0FFF, &[&[0x12, 0x34, 0, 2]])),
+        (Some(4095 + 0x2_1234), vec![])
+    );
+    // With a CAP marker segment declared in bit 14 as well.
+    assert_eq!(numbers(&stream(0x4FFF, &[&[0, 9]])).0, Some(4104));
+    let at = |b: &[u8], nth: usize| {
+        let found = b.windows(2).enumerate().filter(|(_, w)| *w == [0xFF, 0x56]);
+        found.map(|(i, _)| i).nth(nth).unwrap()
+    };
+    // Rsiz names Profile 1, or no profile: no place for the segment.
+    for rsiz in [0, 2, 0x0FFE] {
+        let b = stream(rsiz, &[&[0, 1]]);
+        let misplaced = Warning::MisplacedMarker {
+            code: markers::PRF,
+            offset: at(&b, 0),
+        };
+        assert_eq!(numbers(&b), (None, vec![misplaced]), "Rsiz {rsiz:#06X}");
+    }
+    // No number: an odd length, and a last word of zero.
+    for bad in [&[0u8, 1, 0][..], &[0, 1, 0, 0]] {
+        let b = stream(0x0FFF, &[bad]);
+        let (number, warnings) = numbers(&b);
+        assert_eq!(number, None, "{bad:?}");
+        assert!(
+            warnings.contains(&Warning::BadSegmentLength {
+                code: markers::PRF,
+                offset: at(&b, 0),
+            }),
+            "{bad:?}: {warnings:?}"
+        );
+    }
+    // The first of two stands, and the first that is a number.
+    let b = stream(0x0FFF, &[&[0, 5], &[0, 6]]);
+    let duplicate = Warning::DuplicateSegment {
+        code: markers::PRF,
+        offset: at(&b, 1),
+    };
+    assert_eq!(numbers(&b), (Some(4100), vec![duplicate]));
+    let b = stream(0x0FFF, &[&[0, 0], &[0, 6]]);
+    assert_eq!(numbers(&b).0, Some(4101));
+}
+
 /// Each capability T.801 Table A.2 gives a bit of Rsiz, 0 to 11, where
 /// bit 15 is set, with bit 14 or without.
 #[test]
