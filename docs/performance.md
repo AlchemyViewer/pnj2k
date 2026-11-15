@@ -478,33 +478,40 @@ again as Part 1's code-blocks
 and as HT ones, lossless and in one layer of an eighth of the raw
 image. The command-line tool was timed whole, reading and writing its
 files, the best of five runs of each, unpinned, with other work running.
-Measured at commit cde662a on 2026-11-14 with rustc 1.99.1, on the
+Measured at commit 60af95e on 2026-11-14 with rustc 1.99.1, on the
 machine of the decoding numbers:
 
 | Code-blocks | Encode, MP/s | Decode on one thread, MP/s | Decode on every thread, MP/s | Bytes |
 |---|---|---|---|---|
-| Part 1, lossless | 11.5 | 17.7 | 121 | 11,882,113 |
-| HT, lossless | 57.9 | 104 | 159 | 12,841,087 |
-| Part 1, an eighth | 15.9 | 40.4 | 150 | 3,932,137 |
-| HT, an eighth | 34.3 | 88.9 | 162 | 3,932,155 |
+| Part 1, lossless | 11.6 | 18.0 | 130 | 11,882,113 |
+| HT, lossless | 58.8 | 108 | 169 | 12,841,087 |
+| Part 1, an eighth | 15.9 | 41.5 | 161 | 3,932,137 |
+| HT, an eighth | 37.6 | 91.3 | 174 | 3,932,155 |
 
 Lossless, HT coded five times and decoded six times Part 1's megapixels
 per second on one thread, in 8% more bytes. At an eighth of the raw
-image it coded and decoded 2.2 times as many, though an HT set codes its
-block over again: the encoder codes one set of a block, the one its
-estimate of the block chooses, with its two refinement passes, where
-Part 1's coder stops at the pass the layer ends with. On every thread
-the decodes come nearer one another, the wavelet and the files being
-most of the time there.
+image it coded 2.4 times as many and decoded 2.2 times as many, though
+an HT set codes its block over again: the encoder codes one set of a
+block, the one its estimate of the block chooses, with its two
+refinement passes, where Part 1's coder stops at the pass the layer ends
+with. On every thread the decodes come nearer one another, the wavelet
+and the files being most of the time there.
+
+Of one of the 2048 by 2048 textures coded at an eighth in 108 ms, the
+colour transform and the wavelet are 24 ms, quantising the blocks 4.7 ms
+twice, once to estimate them and once to code them, the estimate 10 ms,
+the block coder 57 ms, and the allocation and the packets 7 ms.
 
 Before a block was coded as one set, at commit 44d9dde, the encoder
 coded each set its estimate put near the last layer's threshold, two or
 three to a block, and the textures coded at 24.4 megapixels per second
-at an eighth, the other three rows being then 1 to 3% above what they
-are here, as the machine was. Those codestreams decode 3% faster on one
-thread than the ones written now, 91.9 megapixels per second for 88.9
-with one decoder: a block coded as one set more often ends in its
-refinement passes. Before the HT coders had vector code, at commit
+at an eighth; with one set to a block, at commit cde662a, at 34.3, the
+estimate being then 24 ms of such an encode. The other three rows were
+within 2% of what they are here at both. The codestreams of one set to a
+block decode 3% slower on one thread than those of the sets near the
+threshold, 88.9 megapixels per second for 91.9 with one decoder: a
+block coded as one set more often ends in its refinement passes. Before
+the HT coders had vector code, at commit
 de1fc34, the textures coded at 21.3 and 11.2 megapixels per second as HT
 code-blocks, lossless and at an eighth, and decoded on one thread at
 32.0 and 41.3.
@@ -538,20 +545,21 @@ is one layer's, and the last 2.3 to 5 dB below.
 `encode_quality --time` over every fifth texture of the sample, as
 [Encoding speed](#encoding-speed) has it, with `+ht` for HT code-blocks:
 the Second Life preset's layers and quality cap, unpinned, with other
-work running, at commit cde662a.
+work running, at commit 60af95e.
 
 | Encoder | MP/s |
 |---|---|
-| pnj2k, Second Life preset | 20.1 |
-| the same, HT code-blocks | 29.8 |
-| the same, HT code-blocks of several sets | 18.0 |
-| pnj2k, the preset lossless | 13.1 |
-| the same, HT code-blocks | 52.6 |
+| pnj2k, Second Life preset | 20.5 |
+| the same, HT code-blocks | 32.4 |
+| the same, HT code-blocks of several sets | 18.3 |
+| pnj2k, the preset lossless | 13.6 |
+| the same, HT code-blocks | 55.5 |
 
 Before a block was coded as one set, at commit 44d9dde, the first HT row
-was 23.7, the other rows being then 3 to 4% above what they are here.
-Before the HT coders had vector code, the three HT rows were 11.0, 7.5
-and 21.2.
+was 23.7, and with one set to a block, at commit cde662a, 29.8; the
+other rows were within 2% of what they are here at the first, and 2 to
+5% below at the second, as the machine was. Before the HT coders had
+vector code, the three HT rows were 11.0, 7.5 and 21.2.
 
 These textures were JPEG 2000 codestreams, and an eighth of the raw
 image is near what most of them were. For 43 of the 77 the estimate says
