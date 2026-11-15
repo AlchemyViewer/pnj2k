@@ -40,12 +40,14 @@
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
 pub trait Executor: Sync {
-    /// How many jobs it runs at once: the threads a decode spreads over. A
-    /// decode with one thread runs on the caller's alone.
+    /// How many jobs it runs at once: the threads a decode spreads over.
+    ///
+    /// A decode with one thread runs on the caller's alone.
     fn threads(&self) -> usize;
 
-    /// Runs `job(0)` to `job(count - 1)`, each once, at once or in turn,
-    /// returning once every one has returned.
+    /// Runs `job(0)` to `job(count - 1)`, each once, at once or in turn.
+    ///
+    /// It returns once every one has returned.
     ///
     /// A decode whose executor returns with a job not run, or not run to
     /// its end, fails with [`Error::InvalidRequest`](crate::Error::InvalidRequest).

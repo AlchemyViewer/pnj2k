@@ -92,39 +92,44 @@ impl std::fmt::Debug for Exec<'_> {
 }
 
 impl<'a> DecodeRequest<'a> {
-    /// The whole image, every component, at full resolution, in the pixel
-    /// format the components suggest, on the caller's thread, the 9/7
-    /// wavelet in [fixed point](Self::fixed_point) where that holds its
-    /// samples.
+    /// A request for the whole image, every component, at full resolution.
+    ///
+    /// The pixel format is the one the components suggest, the decode runs on
+    /// the caller's thread, and the 9/7 wavelet runs in
+    /// [fixed point](Self::fixed_point) where that holds its samples.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Discards `levels` resolution levels: the image's corners are divided
-    /// by 2^`levels`, rounding up. A decode fails with
-    /// [`Error::InvalidRequest`] where `levels` passes 32 or the levels of a
-    /// tile-component it decodes ([`Codestream::min_levels`] gives the
-    /// fewest any has).
+    /// by 2^`levels`, rounding up.
+    ///
+    /// A decode fails with [`Error::InvalidRequest`] where `levels` passes 32
+    /// or the levels of a tile-component it decodes
+    /// ([`Codestream::min_levels`] gives the fewest any has).
     #[must_use]
     pub fn reduce(mut self, levels: u8) -> Self {
         self.reduce = levels;
         self
     }
 
-    /// Decodes only the components in `range`: `0..3`, `1..=1`, or `2..`
-    /// for the third to the last. Components a colour transform joins to
-    /// them are decoded as well, but not output. An empty range, or one
-    /// past the image's components, fails with [`Error::InvalidRequest`].
-    /// Naming components, even every one as `..` does, turns off a JP2
-    /// file's palette and channel mapping.
+    /// Decodes only the components in `range`.
+    ///
+    /// A range is `0..3`, `1..=1`, or `2..` for the third to the last.
+    /// Components a colour transform joins to them are decoded as well, but
+    /// not output. An empty range, or one past the image's components, fails
+    /// with [`Error::InvalidRequest`]. Naming components, even every one as
+    /// `..` does, turns off a JP2 file's palette and channel mapping.
     #[must_use]
     pub fn components(mut self, range: impl RangeBounds<u16>) -> Self {
         self.components = Some((range.start_bound().cloned(), range.end_bound().cloned()));
         self
     }
 
-    /// Sets the pixel format for [`Decoder::decode`] and [`Decoder::decode_into`].
+    /// Sets the pixel format for [`Decoder::decode`] and
+    /// [`Decoder::decode_into`].
+    ///
     /// Its channel count must match the selected components or JP2 channels.
     /// Samples are scaled to the format's depth with rounding. Signed samples
     /// are first offset to unsigned values.
@@ -152,9 +157,10 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Gives [`Decoder::decode_planes`] floating-point samples, unrounded
-    /// and unclamped, rather than integers. The irreversible wavelet then
-    /// runs in 32-bit floating point whatever
+    /// Gives [`Decoder::decode_planes`] floating-point samples, unrounded and
+    /// unclamped, rather than integers.
+    ///
+    /// The irreversible wavelet then runs in 32-bit floating point whatever
     /// [`fixed_point`](Self::fixed_point) says; components of more than 16
     /// bits give `f64` samples, their irreversible wavelet in `f64`.
     #[must_use]
@@ -163,9 +169,11 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Runs the irreversible (9/7) wavelet of components of up to 8 bits in
-    /// 16-bit fixed point, as a decode does by default, or in 32-bit
-    /// floating point where `fixed` is false.
+    /// Runs the irreversible (9/7) wavelet in 16-bit fixed point, or in
+    /// floating point.
+    ///
+    /// Fixed point is a decode's default for components of up to 8 bits.
+    /// Where `fixed` is false, their wavelet runs in 32-bit floating point.
     ///
     /// Fixed point has twice the samples per vector instruction and is
     /// the faster. Its samples lie within about a code value of the
@@ -189,6 +197,7 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// A flag that, once raised, ends the decode with [`Error::Cancelled`].
+    ///
     /// It is checked before each tile and each code-block; a decode it ends
     /// leaves the caller's buffer partly written.
     #[must_use]
@@ -197,13 +206,15 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Decodes only the rectangle of `width` by `height` pixels at `x`,
-    /// `y` of the image as decoded, after [`reduce`](Self::reduce), clipped
-    /// to the image. The output is that rectangle, the same pixels a decode
-    /// of the whole image has there. Tiles the rectangle misses are not
-    /// read, and of the others only the code-blocks and transform samples
-    /// its pixels depend on are decoded. [`Reach`], and the warnings of
-    /// packets, then cover the tiles the rectangle touches.
+    /// Decodes only a rectangle of `width` by `height` pixels at `x`, `y`.
+    ///
+    /// The rectangle is of the image as decoded, after
+    /// [`reduce`](Self::reduce), and is clipped to the image. The output is
+    /// that rectangle, the same pixels a decode of the whole image has there.
+    /// Tiles the rectangle misses are not read, and of the others only the
+    /// code-blocks and transform samples its pixels depend on are decoded.
+    /// [`Reach`], and the warnings of packets, then cover the tiles the
+    /// rectangle touches.
     ///
     /// The rectangle is in the samples of the first component asked for,
     /// which are the pixels wherever the components asked for are of one
@@ -249,13 +260,13 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Converts the image's colours to sRGB, and a greyscale image's grey
-    /// to the sRGB greyscale of T.800 Table I.10, as T.800 Annex I has a
-    /// JP2 reader interpret them and ITU-T T.803 Annex G tests: for
-    /// [`Decoder::decode`] and [`Decoder::decode_into`], whose
-    /// [`decode_planes`](Decoder::decode_planes) refuses it, since its
-    /// planes are the components. It upsamples as
-    /// [`upsample`](Self::upsample) does.
+    /// Converts the image's colours to sRGB, and grey to sRGB's greyscale.
+    ///
+    /// The greyscale is that of T.800 Table I.10, and the colours are read as
+    /// T.800 Annex I has a JP2 reader interpret them and ITU-T T.803 Annex G
+    /// tests. It is for [`Decoder::decode`] and [`Decoder::decode_into`]:
+    /// [`decode_planes`](Decoder::decode_planes) refuses it, since its planes
+    /// are the components. It upsamples as [`upsample`](Self::upsample) does.
     ///
     /// The colour space is the first colour specification box's (T.800
     /// I.3.3), applied to the channels the palette and the channel
@@ -304,6 +315,7 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// Upsamples components to the image's size at the decoded resolution.
+    ///
     /// Each pixel takes the component sample at or before its reference-grid
     /// position, clamped to the component's bounds, or, where the request
     /// [interpolates](Self::interpolate), a blend of the samples about it.
@@ -318,8 +330,10 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// Interpolates between a subsampled component's samples, rather than
-    /// repeating them, where a decode [upsamples](Self::upsample) or
-    /// converts to [sRGB](Self::srgb).
+    /// repeating them.
+    ///
+    /// It applies where a decode [upsamples](Self::upsample) or converts to
+    /// [sRGB](Self::srgb).
     ///
     /// A component's samples lie on the reference grid at their index
     /// times the subsampling (T.800 B.2). A pixel on a sample takes it,
@@ -397,7 +411,9 @@ impl<'a> DecodeRequest<'a> {
     }
 }
 
-/// Decodes codestreams one at a time and reuses working buffers between calls.
+/// Decodes codestreams one at a time and reuses working buffers between
+/// calls.
+///
 /// Buffers are released if retaining them would exceed the next decode's
 /// limits.
 ///
@@ -1091,10 +1107,12 @@ impl Decoder {
         })
     }
 
-    /// Decodes into a caller's buffer, whose width and height are the
-    /// image's ([`Codestream::decoded_shape`]). The buffer counts toward
-    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes) as
-    /// the output [`decode`](Self::decode) would allocate.
+    /// Decodes into a caller's buffer, whose width and height are the image's
+    /// ([`Codestream::decoded_shape`]).
+    ///
+    /// The buffer counts toward
+    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes) as the
+    /// output [`decode`](Self::decode) would allocate.
     ///
     /// Where the format is 8-bit and the pixels are the components, each of
     /// 8 bits, unsigned and not subsampled, with no JP2 palette or channel
@@ -1177,14 +1195,16 @@ impl Decoder {
         })
     }
 
-    /// Decodes into one plane per component, preserving each component's
-    /// size, precision and signedness without scaling to a pixel format.
-    /// Complete reversible inputs reconstruct exactly within the supported
-    /// code-block precision. For code-blocks deeper than 62 bit-planes, lower
-    /// passes are discarded in either mode without a warning. Irreversible
-    /// decoding is approximate, and by default uses an integer
-    /// approximation of the irreversible wavelet for components of up to 8
-    /// bits ([fixed point](DecodeRequest::fixed_point)).
+    /// Decodes into one plane per component, at its own size, precision and
+    /// signedness.
+    ///
+    /// Samples are not scaled to a pixel format. Complete reversible inputs
+    /// reconstruct exactly within the supported code-block precision. For
+    /// code-blocks deeper than 62 bit-planes, lower passes are discarded in
+    /// either mode without a warning. Irreversible decoding is approximate,
+    /// and by default uses an integer approximation of the irreversible
+    /// wavelet for components of up to 8 bits
+    /// ([fixed point](DecodeRequest::fixed_point)).
     ///
     /// Where the request [upsamples](DecodeRequest::upsample), every plane
     /// is at the image's size. A component subsampled so far that it holds

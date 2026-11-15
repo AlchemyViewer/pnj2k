@@ -38,49 +38,58 @@ pub struct Jp2Header {
     pub height: u32,
     /// The component count the image header box gives.
     pub components: u16,
-    /// The bits per component the image header box gives (BPC): the
-    /// components' precision less 1 in the low seven bits, with the high
-    /// bit set where they are signed, or 255 where the components differ
+    /// The bits per component the image header box gives (BPC).
+    ///
+    /// It is the components' precision less 1 in the low seven bits, with the
+    /// high bit set where they are signed, or 255 where the components differ
     /// and [`component_bits`](Self::component_bits) gives each one's.
     pub bits_per_component: u8,
     /// The compression type the image header box gives (C): 7, the only
     /// value T.800 defines.
     pub compression: u8,
-    /// Whether the image header box says the colour space is unknown
-    /// (UnkC), as in an image transcoded from a format that did not say.
-    /// The colour specification is still to be applied as if it were
-    /// right (T.800 I.5.3.1).
+    /// Whether the image header box says the colour space is unknown (UnkC).
+    ///
+    /// An image transcoded from a format that did not say its colour space is
+    /// one such. The colour specification is still to be applied as if it
+    /// were right (T.800 I.5.3.1).
     pub colourspace_unknown: bool,
     /// Whether the image header box says the file holds intellectual
     /// property rights information (IPR).
     pub intellectual_property: bool,
-    /// Each component's bits as the bits per component box gives them, in
-    /// codestream order and in the form of
-    /// [`bits_per_component`](Self::bits_per_component); empty where the
+    /// Each component's bits, as the bits per component box gives them.
+    ///
+    /// They are in codestream order and in the form of
+    /// [`bits_per_component`](Self::bits_per_component), and empty where the
     /// file has no such box.
     pub component_bits: Vec<u8>,
-    /// The grid resolution at which the image was captured, where the
-    /// file has a capture resolution box.
+    /// The grid resolution at which the image was captured.
+    ///
+    /// `None` where the file has no capture resolution box.
     pub capture_resolution: Option<Resolution>,
-    /// The grid resolution at which the image is meant to be displayed,
-    /// where the file has a default display resolution box.
+    /// The grid resolution at which the image is meant to be displayed.
+    ///
+    /// `None` where the file has no default display resolution box.
     pub display_resolution: Option<Resolution>,
     /// The colour specification boxes of methods 1 and 2, in file order.
+    ///
     /// A JP2 reader uses the first and ignores the rest (T.800 I.3.3), as
-    /// [`DecodeRequest::srgb`](crate::DecodeRequest::srgb) does: a later
-    /// box that is cut short is left out rather than failing the parse.
-    /// Boxes of other methods are ignored whole, as I.5.3.3 says, and the
-    /// precedence and approximation fields of every box are ignored.
+    /// [`DecodeRequest::srgb`](crate::DecodeRequest::srgb) does: a later box
+    /// that is cut short is left out rather than failing the parse. Boxes of
+    /// other methods are ignored whole, as I.5.3.3 says, and the precedence
+    /// and approximation fields of every box are ignored.
     pub colour: Vec<Colour>,
-    /// Whether the file is a JPH file (T.814 Annex D), whose codestream is
-    /// an HTJ2K one: its file type box names the JPH brand. Such a file's
-    /// colour specifications may also be of methods 3 and 5, and it need
-    /// hold none where it says its colour space is unknown.
+    /// Whether the file is a JPH file (T.814 Annex D), around an HTJ2K
+    /// codestream.
+    ///
+    /// Its file type box then names the JPH brand. Such a file's colour
+    /// specifications may also be of methods 3 and 5, and it need hold none
+    /// where it says its colour space is unknown.
     pub jph: bool,
     /// The palette, where the file has one.
     pub palette: Option<Palette>,
-    /// How the output channels map to components and palette columns,
-    /// where the file has a component mapping box.
+    /// How the output channels map to components and palette columns.
+    ///
+    /// Empty where the file has no component mapping box.
     pub mapping: Vec<ComponentMapping>,
     /// What each channel is, where the file has a channel definition box.
     pub channels: Vec<ChannelDefinition>,
@@ -92,12 +101,14 @@ pub struct Jp2Header {
 pub enum Colour {
     /// An enumerated colour space: 16 is sRGB, 17 greyscale, 18 sYCC.
     Enumerated(u32),
-    /// An ICC profile, its bytes as the file holds them: a restricted one
-    /// in a JP2 file (method 2), any input profile in a JPH file (method
-    /// 3, T.814 D.4.2).
+    /// An ICC profile, its bytes as the file holds them.
+    ///
+    /// A JP2 file holds a restricted one (method 2), and a JPH file any input
+    /// profile (method 3, T.814 D.4.2).
     Icc(Vec<u8>),
-    /// A JPH file's parameterised colour space (method 5, T.814 D.4.3):
-    /// the code points of Rec. ITU-T H.273.
+    /// A JPH file's parameterised colour space (method 5, T.814 D.4.3).
+    ///
+    /// Its fields are the code points of Rec. ITU-T H.273.
     Parameterised {
         /// ColourPrimaries: 1 is Rec. ITU-R BT.709's, which sRGB shares.
         primaries: u16,
@@ -119,9 +130,10 @@ impl Colour {
     pub const SYCC: Self = Self::Enumerated(18);
 }
 
-/// A capture or default display resolution box (T.800 I.5.3.7): each
-/// axis's grid resolution as a numerator, a denominator and a power of
-/// ten, (N / D) * 10^E reference grid points per metre.
+/// A capture or default display resolution box (T.800 I.5.3.7).
+///
+/// It gives each axis's grid resolution as a numerator, a denominator and a
+/// power of ten: (N / D) * 10^E reference grid points per metre.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Resolution {
@@ -140,8 +152,9 @@ pub struct Resolution {
 }
 
 impl Resolution {
-    /// A resolution of `vertical` and `horizontal`, each a numerator, a
-    /// denominator and a power of ten.
+    /// A resolution of `vertical` and `horizontal`.
+    ///
+    /// Each is a numerator, a denominator and a power of ten.
     #[must_use]
     pub fn new(vertical: (u16, u16, i8), horizontal: (u16, u16, i8)) -> Self {
         Self {
@@ -154,7 +167,8 @@ impl Resolution {
         }
     }
 
-    /// The vertical resolution in reference grid points per metre, or
+    /// The vertical resolution in reference grid points per metre.
+    ///
     /// `None` where its denominator is 0.
     #[must_use]
     pub fn vertical(&self) -> Option<f64> {
@@ -165,7 +179,8 @@ impl Resolution {
         )
     }
 
-    /// The horizontal resolution in reference grid points per metre, or
+    /// The horizontal resolution in reference grid points per metre.
+    ///
     /// `None` where its denominator is 0.
     #[must_use]
     pub fn horizontal(&self) -> Option<f64> {
@@ -200,17 +215,19 @@ pub struct Palette {
     pub entries: u16,
     /// Each column's precision and signedness.
     pub columns: Vec<(u8, bool)>,
-    /// The values, entry by entry, `entries * columns.len()` of them. Each
-    /// is read from the low bits of its bytes, as many as its column's
+    /// The values, entry by entry, `entries * columns.len()` of them.
+    ///
+    /// Each is read from the low bits of its bytes, as many as its column's
     /// precision (the bits above are ignored), and sign-extended where the
     /// column is signed, so it lies in its column's range.
     pub values: Vec<i64>,
 }
 
 impl Palette {
-    /// A palette of `columns`, each a precision of 1 to 38 bits and
-    /// whether it is signed, holding `values` entry by entry: as many
-    /// entries as `values` has whole rows of columns.
+    /// A palette of `columns`, holding `values` entry by entry.
+    ///
+    /// Each column is a precision of 1 to 38 bits and whether it is signed.
+    /// The palette has as many entries as `values` has whole rows of columns.
     #[must_use]
     pub fn new(columns: &[(u8, bool)], values: Vec<i64>) -> Self {
         let entries = values.len().checked_div(columns.len()).unwrap_or(0);
@@ -317,8 +334,9 @@ impl ChannelDefinition {
     pub const OPACITY: u16 = 1;
     /// The kind of a premultiplied opacity channel.
     pub const PREMULTIPLIED_OPACITY: u16 = 2;
-    /// The kind of a channel of a JPH file whose colour the application
-    /// defines, as its association names it (T.814 D.6.3).
+    /// The kind of a JPH file's channel whose colour the application defines.
+    ///
+    /// Its association names that colour (T.814 D.6.3).
     pub const APPLICATION: u16 = 3;
     /// The kind of a channel whose kind is not specified.
     pub const UNSPECIFIED: u16 = 65535;

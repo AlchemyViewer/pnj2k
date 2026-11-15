@@ -54,19 +54,22 @@ pub struct Jp2 {
 }
 
 impl Jp2 {
-    /// A header of the default colour specification, with channel
-    /// definitions where the image has channels past its colours
-    /// ([`Jp2::channels`]), and nothing more.
+    /// A header of the default colour specification and nothing more.
+    ///
+    /// It still gets channel definitions where the image has channels past
+    /// its colours ([`Jp2::channels`]).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The colour specification: an enumerated colour space of the three
-    /// JP2 allows ([`Colour::SRGB`], [`Colour::GREYSCALE`],
-    /// [`Colour::SYCC`]) or a restricted ICC profile (T.800 I.3.2), a
-    /// monochrome or three-component matrix-based input or display
-    /// profile.
+    /// The colour specification: an enumerated colour space or a restricted
+    /// ICC profile.
+    ///
+    /// JP2 allows three enumerated spaces ([`Colour::SRGB`],
+    /// [`Colour::GREYSCALE`], [`Colour::SYCC`]). A restricted ICC profile
+    /// (T.800 I.3.2) is a monochrome or three-component matrix-based input or
+    /// display profile.
     #[must_use]
     pub fn colour(mut self, colour: Colour) -> Self {
         self.colour = Some(colour);
@@ -74,16 +77,20 @@ impl Jp2 {
     }
 
     /// A palette, and how the image's channels come from the codestream's
-    /// components: each mapping entry one channel, a component used as it
-    /// is or indexing a column of the palette.
+    /// components.
+    ///
+    /// Each mapping entry is one channel: a component used as it is, or one
+    /// indexing a column of the palette.
     #[must_use]
     pub fn palette(mut self, palette: Palette, mapping: &[ComponentMapping]) -> Self {
         self.palette = Some((palette, mapping.to_vec()));
         self
     }
 
-    /// Sets channel definitions. If encoding drops an opaque alpha channel,
-    /// its definition is omitted. See
+    /// Sets channel definitions.
+    ///
+    /// If encoding drops an opaque alpha channel, its definition is omitted.
+    /// See
     /// [`EncodeParamsBuilder::drop_opaque_alpha`](super::EncodeParamsBuilder::drop_opaque_alpha).
     ///
     /// Undefined channels take unclaimed colours in order. Once all colours
@@ -117,8 +124,10 @@ impl Jp2 {
         self
     }
 
-    /// Whether the image header box says the colour space is not known to
-    /// be right (UnkC): the colour specification is still applied.
+    /// Whether the image header box says the colour space is unknown (UnkC).
+    ///
+    /// That is, not known to be right: a reader still applies the colour
+    /// specification.
     #[must_use]
     pub fn colourspace_unknown(mut self, unknown: bool) -> Self {
         self.colourspace_unknown = unknown;

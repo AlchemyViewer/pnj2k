@@ -49,13 +49,17 @@ pub(crate) fn held<T>(v: &Vec<T>) -> u64 {
 #[non_exhaustive]
 pub struct Limits {
     /// The widest image, in samples on the reference grid: SIZ's Xsiz less
-    /// XOsiz. A wider image is refused as SIZ is read.
+    /// XOsiz.
+    ///
+    /// A wider image is refused as SIZ is read.
     pub max_width: u32,
-    /// The tallest image, in samples on the reference grid: Ysiz less
-    /// YOsiz. A taller image is refused as SIZ is read.
+    /// The tallest image, in samples on the reference grid: Ysiz less YOsiz.
+    ///
+    /// A taller image is refused as SIZ is read.
     pub max_height: u32,
-    /// The most samples on the reference grid, width times height. An
-    /// image of more is refused as SIZ is read.
+    /// The most samples on the reference grid, width times height.
+    ///
+    /// An image of more is refused as SIZ is read.
     pub max_area: u64,
     /// The most components (Csiz).
     pub max_components: u16,
@@ -65,22 +69,27 @@ pub struct Limits {
     /// Table A.5), and a grid of more is invalid whatever this is: the
     /// limit can be lowered, and raising it admits nothing.
     pub max_tiles: u32,
-    /// The most code-blocks, and the most precincts, in one tile, checked as
-    /// a decode lays the tile out.
+    /// The most code-blocks, and the most precincts, in one tile.
+    ///
+    /// Each is checked as a decode lays the tile out.
     pub max_code_blocks: u64,
-    /// The most memory a decode may take for samples, in bytes: the output,
-    /// the working planes, the strips and lines of the inverse transform,
-    /// the code-block decoder's buffers and what the decoder keeps for each
-    /// component together.
+    /// The most memory a decode may take for samples, in bytes.
+    ///
+    /// It counts the output, the working planes, the strips and lines of the
+    /// inverse transform, the code-block decoder's buffers and what the
+    /// decoder keeps for each component, together.
     pub max_decoded_bytes: u64,
-    /// The most memory the layout of code-blocks, precincts and their tag
-    /// trees, with the contributions its packets add, may take, in bytes:
-    /// one tile's, for a decode or [`reach`](crate::Codestream::reach), and
-    /// every tile's together for a codestream that
+    /// The most memory the layout of code-blocks and precincts may take, in
+    /// bytes.
+    ///
+    /// The layout holds the code-blocks, the precincts and their tag trees,
+    /// with the contributions its packets add. The limit is on one tile's,
+    /// for a decode or [`reach`](crate::Codestream::reach), and on every
+    /// tile's together for a codestream that
     /// [`extend`](crate::Codestream::extend) has read.
     pub max_layout_bytes: u64,
-    /// The most progression volumes a tile's walk through its packets
-    /// takes from its POC marker segments.
+    /// The most progression volumes a tile's packet walk takes from its POC
+    /// marker segments.
     ///
     /// T.800 bounds the progressions of one POC segment, not of a tile,
     /// whose tile-part headers may each add a segment. The default, 9,361,

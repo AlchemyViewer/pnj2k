@@ -76,8 +76,10 @@ impl<'a> From<&'a [i64]> for ComponentSamples<'a> {
     }
 }
 
-/// One component of an image to encode: `width` by `height` samples on
-/// its own grid, `stride` samples from one row to the next.
+/// One component of an image to encode, on its own grid.
+///
+/// It is `width` by `height` samples, `stride` samples from one row to the
+/// next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ComponentRef<'a> {
     pub(crate) samples: ComponentSamples<'a>,
@@ -94,9 +96,11 @@ pub struct ComponentRef<'a> {
 }
 
 impl<'a> ComponentRef<'a> {
-    /// A component of `samples`, unsigned, of 8 bits for `u8` samples and
-    /// 16 for the others until [`precision`](Self::precision) says
-    /// otherwise, one sample per reference grid point.
+    /// A component of `samples`, unsigned, one sample per reference grid
+    /// point.
+    ///
+    /// It is of 8 bits for `u8` samples and 16 for the others, until
+    /// [`precision`](Self::precision) says otherwise.
     pub fn new(
         samples: impl Into<ComponentSamples<'a>>,
         width: u32,
@@ -122,9 +126,10 @@ impl<'a> ComponentRef<'a> {
         }
     }
 
-    /// Bits per sample, 1 to 38 (no more than the sample type holds), and
-    /// whether samples are signed: a sample lies in `0..2^bits`, or in
-    /// `-2^(bits-1)..2^(bits-1)` where signed.
+    /// Bits per sample, 1 to 38, and whether samples are signed.
+    ///
+    /// The bits are no more than the sample type holds. A sample lies in
+    /// `0..2^bits`, or in `-2^(bits-1)..2^(bits-1)` where signed.
     #[must_use]
     pub fn precision(mut self, bits: u8, signed: bool) -> Self {
         self.precision = bits;
@@ -132,8 +137,10 @@ impl<'a> ComponentRef<'a> {
         self
     }
 
-    /// The separation of the component's samples on the reference grid,
-    /// XRsiz and YRsiz: 1 to 255.
+    /// The separation of the component's samples on the reference grid, 1
+    /// to 255.
+    ///
+    /// These are XRsiz and YRsiz.
     #[must_use]
     pub fn subsampling(mut self, dx: u8, dy: u8) -> Self {
         self.dx = dx;
@@ -182,8 +189,10 @@ pub struct ImageRef16<'a> {
 }
 
 impl<'a> ImageRef16<'a> {
-    /// An image of `channels` interleaved channels, 1 to 16, of 16 bits
-    /// until [`precision`](Self::precision) says otherwise.
+    /// An image of `channels` interleaved channels, 1 to 16.
+    ///
+    /// Its samples are of 16 bits until [`precision`](Self::precision) says
+    /// otherwise.
     #[must_use]
     pub fn new(samples: &'a [u16], width: u32, height: u32, stride: usize, channels: u8) -> Self {
         Self {

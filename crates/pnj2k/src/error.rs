@@ -12,13 +12,16 @@ pub enum Error {
     #[error("not a JPEG 2000 codestream or JP2 file")]
     NotJpeg2000,
     /// The data ends before the main header does, so there is nothing to
-    /// decode. A JP2 file that ends before its codestream box, or between
-    /// boxes with none of them a codestream box, is truncated too: a prefix
-    /// of a longer file can end there.
+    /// decode.
+    ///
+    /// A JP2 file that ends before its codestream box, or between boxes with
+    /// none of them a codestream box, is truncated too: a prefix of a longer
+    /// file can end there.
     #[error("the data ends before the main header does")]
     Truncated,
-    /// A header holds a value the standard does not allow, or a JP2 file's
-    /// boxes do not fit together.
+    /// A header holds a value the standard does not allow.
+    ///
+    /// Or a JP2 file's boxes do not fit together.
     #[error("invalid {what} at byte {offset}")]
     Invalid {
         /// What is wrong.
@@ -31,19 +34,22 @@ pub enum Error {
         /// component or palette column, or a missing quantisation step.
         offset: usize,
     },
-    /// The data needs something outside Part 1, HTJ2K and their JP2 and JPH
-    /// file formats, or outside what this crate decodes: a Part 2
-    /// capability or marker segment that changes decoding, or a Motion
-    /// JPEG 2000 or JPX file that a JP2 reader cannot read.
+    /// The data needs something this crate does not decode.
+    ///
+    /// It is outside Part 1, HTJ2K and their JP2 and JPH file formats, or
+    /// outside what this crate decodes of them: a Part 2 capability or marker
+    /// segment that changes decoding, or a Motion JPEG 2000 or JPX file that
+    /// a JP2 reader cannot read.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
-    /// The image exceeds [`Limits`](crate::Limits). Parsing also limits
-    /// stored coding parameters when tile-part headers would create more
-    /// tile-component entries than there are input bytes, with at least
-    /// 65536 entries allowed. Conforming input needs no more, because every
-    /// present tile-component has a packet of at least one byte. A JP2
-    /// file's ICC profile is likewise limited to curve tables of 65,536
-    /// entries.
+    /// The image exceeds [`Limits`](crate::Limits).
+    ///
+    /// Parsing also limits stored coding parameters when tile-part headers
+    /// would create more tile-component entries than there are input bytes,
+    /// with at least 65536 entries allowed. Conforming input needs no more,
+    /// because every present tile-component has a packet of at least one
+    /// byte. A JP2 file's ICC profile is likewise limited to curve tables of
+    /// 65,536 entries.
     #[error("{what} is {value}, over the limit of {limit}")]
     LimitExceeded {
         /// Which limit.
@@ -53,26 +59,34 @@ pub enum Error {
         /// The limit.
         limit: u64,
     },
-    /// The request cannot be met: a decode's for this codestream, or an
-    /// encode's or a resize's for the image handed in, as
-    /// [`Encoder::encode`](crate::Encoder::encode) lists.
+    /// The request cannot be met.
+    ///
+    /// It is a decode's for this codestream, or an encode's or a resize's for
+    /// the image handed in, as [`Encoder::encode`](crate::Encoder::encode)
+    /// lists.
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
-    /// An encode's parameters are outside their own range, break a limit of
-    /// Part 1 or of the profile they declare, or do not fit the image: the
-    /// message names the parameter and the limit.
+    /// An encode's parameters are out of range, or do not fit the image.
+    ///
+    /// They are outside their own range, break a limit of Part 1 or of the
+    /// profile they declare, or do not fit the image. The message names the
+    /// parameter and the limit.
     #[error("invalid parameter: {0}")]
     InvalidParameter(String),
-    /// The system refused memory: for a decode's samples or working
-    /// planes, which may be more than the address space can hold, for a
-    /// tile's layout, or for an encode's or a resize's working memory.
+    /// The system refused memory.
+    ///
+    /// The memory was for a decode's samples or working planes, which may be
+    /// more than the address space can hold, for a tile's layout, or for an
+    /// encode's or a resize's working memory.
     #[error("the system refused memory")]
     OutOfMemory,
-    /// The data passed to a decode, a reach or an extend does not begin with
-    /// the data the codestream was parsed from: it is shorter, or its first
-    /// bytes, as many as were parsed, differ from them. They are compared
-    /// by a 64-bit digest of them all, so data that differs is taken for
-    /// the same only by a chance of about one in 2^64.
+    /// The data passed in does not begin with the data the codestream was
+    /// parsed from.
+    ///
+    /// The data of a decode, a reach or an extend is shorter, or its first
+    /// bytes, as many as were parsed, differ from them. They are compared by
+    /// a 64-bit digest of them all, so data that differs is taken for the
+    /// same only by a chance of about one in 2^64.
     #[error("the data is not the data the codestream was parsed from")]
     DataMismatch,
     /// Strict mode met something lenient mode would have worked around.
@@ -102,31 +116,35 @@ impl From<TryReserveError> for Error {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Warning {
-    /// The data ends before the codestream does: some tile-part, or the
-    /// EOC marker, is missing or cut short. A prefix of a file decodes to
-    /// what its whole packets give.
+    /// The data ends before the codestream does.
+    ///
+    /// Some tile-part, or the EOC marker, is missing or cut short. A prefix
+    /// of a file decodes to what its whole packets give.
     Truncated,
     /// Bytes follow the EOC marker. They are ignored.
     TrailingData {
         /// Where the EOC marker ends.
         offset: usize,
     },
-    /// A tile-part's length (Psot) runs past the end of the data. It is read
-    /// to the end, as a truncated tile-part.
+    /// A tile-part's length (Psot) runs past the end of the data.
+    ///
+    /// It is read to the end, as a truncated tile-part.
     LengthPastEnd {
         /// Where the tile-part's SOT marker starts.
         offset: usize,
     },
-    /// A tile-part's length (Psot) does not end on an SOT or EOC marker, or
-    /// is zero on a tile-part other than the last. The tile-part runs to the
-    /// next SOT or EOC marker found by searching forward.
+    /// A tile-part's length (Psot) does not end on an SOT or EOC marker.
+    ///
+    /// Or it is zero on a tile-part other than the last. The tile-part runs
+    /// to the next SOT or EOC marker found by searching forward.
     LengthMismatch {
         /// Where the tile-part's SOT marker starts.
         offset: usize,
     },
-    /// A marker segment the decoder does not know. It was skipped by its
-    /// length where that ended on a marker valid there, and otherwise by
-    /// searching forward for one.
+    /// A marker segment the decoder does not know.
+    ///
+    /// It was skipped by its length where that ended on a marker valid there,
+    /// and otherwise by searching forward for one.
     UnknownMarker {
         /// The marker code, 0xFF00 to 0xFFFF; or, where damage left no
         /// marker where one should begin (after a marker that carries no
@@ -137,9 +155,11 @@ pub enum Warning {
         /// The part of ISO/IEC 15444 that defines the code, where one does.
         defined_by: Option<&'static str>,
     },
-    /// A tile-part header's marker segment runs past the end of its
-    /// tile-part or of the data, or has a length below 2. The header, and
-    /// with it the tile-part, ends there: the tile-part has no packet data.
+    /// A tile-part header's marker segment runs past its tile-part or the
+    /// data.
+    ///
+    /// Or its length is below 2. The header, and with it the tile-part, ends
+    /// there: the tile-part has no packet data.
     SegmentOverrun {
         /// The marker code.
         code: u16,
@@ -179,12 +199,14 @@ pub enum Warning {
         offset: usize,
     },
     /// A tile-part header's marker segment holds a value the standard does
-    /// not allow. The header, and with it the tile-part, ends there: the
-    /// tile-part has no packet data. Or a POC marker segment, in a main or
-    /// tile-part header, holds a progression whose bounds T.800 Table A.32
-    /// does not allow: a start resolution past 32, an end resolution past
-    /// 33 or not past its start, an end component not past its start, or
-    /// no layer. It gives the packets its bounds cover, if any.
+    /// not allow.
+    ///
+    /// The header, and with it the tile-part, ends there: the tile-part has
+    /// no packet data. Or a POC marker segment, in a main or tile-part
+    /// header, holds a progression whose bounds T.800 Table A.32 does not
+    /// allow: a start resolution past 32, an end resolution past 33 or not
+    /// past its start, an end component not past its start, or no layer. It
+    /// gives the packets its bounds cover, if any.
     InvalidSegment {
         /// The marker code.
         code: u16,
@@ -192,8 +214,10 @@ pub enum Warning {
         offset: usize,
     },
     /// A marker or marker segment appears where the standard does not allow
-    /// it. A segment is skipped; an SOT or EOC marker in a tile-part header
-    /// ends the header, and the tile-part has no packet data.
+    /// it.
+    ///
+    /// A segment is skipped; an SOT or EOC marker in a tile-part header ends
+    /// the header, and the tile-part has no packet data.
     ///
     /// Also a PRF marker segment in a codestream whose Rsiz names a
     /// profile itself, which T.800 A.5.3 allows none: its number is left
@@ -204,8 +228,10 @@ pub enum Warning {
         /// Where the marker starts.
         offset: usize,
     },
-    /// A header repeats COD or QCD. T.800 allows only one of each per
-    /// header; the later segment takes precedence.
+    /// A header repeats COD or QCD.
+    ///
+    /// T.800 allows only one of each per header; the later segment takes
+    /// precedence.
     ///
     /// Also reports repeated TLM, PLT, PPM or PPT indices. Ztlm, Zplt, Zppm
     /// and Zppt distinguish at most 256 segments of each kind per header.
@@ -220,16 +246,19 @@ pub enum Warning {
         /// Where the second one starts.
         offset: usize,
     },
-    /// The codestream ends with its EOC marker straight after its main
-    /// header, holding no tile-part, though T.800 A.4.2 requires one. Every
-    /// tile is missing.
+    /// The codestream holds no tile-part, though T.800 A.4.2 requires one.
+    ///
+    /// Its EOC marker comes straight after its main header. Every tile is
+    /// missing.
     NoTileParts,
-    /// A tile-part's index (TPsot) is not the number of its tile's
-    /// tile-parts before it in the codestream: they are out of order, or one
-    /// is missing or repeated. Its packet data is read in the order the
-    /// codestream holds it. Or, in a codestream whole, its count of its
-    /// tile's tile-parts (TNsot) is neither 0 nor how many the codestream
-    /// holds (T.800 A.4.2); the count is not used.
+    /// A tile-part's index (TPsot) is not the number of its tile's tile-parts
+    /// before it.
+    ///
+    /// The tile-parts are out of order, or one is missing or repeated. Its
+    /// packet data is read in the order the codestream holds it. Or, in a
+    /// codestream whole, its count of its tile's tile-parts (TNsot) is
+    /// neither 0 nor how many the codestream holds (T.800 A.4.2); the count
+    /// is not used.
     TilePartOrder {
         /// Where the tile-part's SOT marker starts.
         offset: usize,
@@ -240,9 +269,10 @@ pub enum Warning {
         offset: usize,
     },
     /// A packet has invalid header values, encounters a marker, or extends
-    /// past a complete tile-part. A PPM header is damaged if packed headers
-    /// end inside it. PPT exhaustion is damage only when the codestream is
-    /// complete.
+    /// past a complete tile-part.
+    ///
+    /// A PPM header is damaged if packed headers end inside it. PPT
+    /// exhaustion is damage only when the codestream is complete.
     ///
     /// Reading stops for this tile unless SOP markers are enabled and
     /// headers are outside PPT. In that case, reading can resume at the
@@ -253,75 +283,92 @@ pub enum Warning {
         tile: u32,
     },
     /// An EPH marker the coding style promises is missing after a packet
-    /// header, and the packet is read on without it. Where the data, or
-    /// the PPT headers of a codestream the data cuts short, end where the
-    /// marker would be, that is truncation, not this.
+    /// header.
+    ///
+    /// The packet is read on without it. Where the data, or the PPT headers
+    /// of a codestream the data cuts short, end where the marker would be,
+    /// that is truncation, not this.
     MissingEph {
         /// The tile.
         tile: u32,
     },
     /// A code-block's data holds a marker (0xFF followed by a byte above
-    /// 0x8F). Its data ends there.
+    /// 0x8F).
+    ///
+    /// Its data ends there.
     MarkerInCodeBlock {
         /// The tile.
         tile: u32,
     },
     /// A code-block's packet headers give it more coding passes than its
-    /// bit-planes allow, as where its zero bit-planes are as many as its
-    /// Mb (T.800 B.10.5) or more, which leaves it none. The passes past the
-    /// last are not decoded.
+    /// bit-planes allow.
+    ///
+    /// So it is where its zero bit-planes are as many as its Mb (T.800
+    /// B.10.5) or more, which leaves it none. The passes past the last are
+    /// not decoded.
     TooManyPasses {
         /// The tile.
         tile: u32,
     },
     /// A segmentation symbol decoded wrong, so a code-block's data is
-    /// damaged. Its passes after that point are not decoded.
+    /// damaged.
+    ///
+    /// Its passes after that point are not decoded.
     BadSegmentationSymbol {
         /// The tile.
         tile: u32,
     },
-    /// An HT code-block's data is not as T.814 clause 7 has it: its
-    /// cleanup segment is too short or too long, gives an impossible
+    /// An HT code-block's data is not as T.814 clause 7 has it.
+    ///
+    /// Its cleanup segment is too short or too long, gives an impossible
     /// length for its MEL and VLC byte-streams, or runs out of bits; a
     /// magnitude is wider than the code-block's bit-planes; or the passes
-    /// that hold its first bytes do not end with a cleanup pass. T.814
-    /// gives such data no meaning, and the code-block's coefficients are
-    /// all zero.
+    /// that hold its first bytes do not end with a cleanup pass. T.814 gives
+    /// such data no meaning, and the code-block's coefficients are all zero.
     BadHtCodeBlock {
         /// The tile.
         tile: u32,
     },
-    /// The three components a colour transform joins differ in their
-    /// samples' number or place, or in wavelet, or the image has fewer than
-    /// three, so the transform was not applied to a tile.
+    /// A colour transform was not applied to a tile: its components do not
+    /// match.
+    ///
+    /// The three components it joins differ in their samples' number or
+    /// place, or in wavelet, or the image has fewer than three.
     ColourTransformSkipped {
         /// The tile.
         tile: u32,
     },
-    /// The three components a colour transform joins differ in bit depth,
-    /// which T.800 G.2 and G.3 do not allow. The transform was applied to
-    /// the tile all the same, as the encoder applied it.
+    /// The three components a colour transform joins differ in bit depth.
+    ///
+    /// T.800 G.2 and G.3 do not allow that. The transform was applied to the
+    /// tile all the same, as the encoder applied it.
     ColourTransformDepth {
         /// The tile.
         tile: u32,
     },
     /// A tile's POC marker segments give more progression volumes than
     /// [`Limits::max_progression_volumes`](crate::Limits::max_progression_volumes).
-    /// The tile's packets are read through the volumes up to the limit;
-    /// those only later volumes give are not.
+    ///
+    /// The tile's packets are read through the volumes up to the limit; those
+    /// only later volumes give are not.
     TooManyVolumes {
         /// The tile.
         tile: u32,
     },
+    /// A codestream has HT code-blocks but does not declare itself an HTJ2K
+    /// one.
+    ///
     /// A COD or COC marker segment gives HT code-blocks (T.814 A.4), but
     /// SIZ's Rsiz does not flag an HTJ2K codestream (bit 14), or no CAP
-    /// marker segment gives Part 15's capabilities, though T.814 A.2 and
-    /// A.3 require both. The code-blocks are decoded as HT code-blocks all
-    /// the same.
+    /// marker segment gives Part 15's capabilities, though T.814 A.2 and A.3
+    /// require both. The code-blocks are decoded as HT code-blocks all the
+    /// same.
     HtNotDeclared,
-    /// The codestream declares Profile 0 or Profile 1 in SIZ's Rsiz but
-    /// breaks one of the profile's restrictions (T.800 A.10, Table A.45).
-    /// It is decoded all the same.
+    /// The codestream breaks a restriction of the profile it declares (T.800
+    /// A.10, Table A.45).
+    ///
+    /// It declares Profile 0 or Profile 1 in SIZ's Rsiz. It is decoded all
+    /// the same.
     ProfileRestriction {
         /// The profile Rsiz declares, 0 or 1.
         profile: u8,
@@ -333,20 +380,22 @@ pub enum Warning {
         /// "tile-parts" or "precinct size".
         restriction: &'static str,
     },
-    /// A box a JP2 file must hold is missing (T.800 I.2.2 and I.5): the
-    /// file type box, the header box, or the header box's image header or
-    /// colour specification box. The file is read without it.
+    /// A box a JP2 file must hold is missing (T.800 I.2.2 and I.5).
+    ///
+    /// It is the file type box, the header box, or the header box's image
+    /// header or colour specification box. The file is read without it.
     MissingBox {
         /// The box's type, such as `*b"ftyp"`.
         kind: [u8; 4],
     },
-    /// A JP2 box lies where T.800 I.2.2 and I.5 do not allow it. A file
-    /// type box that does not follow the signature is read; so is a header
-    /// box after the codestream box, where none comes before it, and an
-    /// image header box that is not the first in its header box. A second
+    /// A JP2 box lies where T.800 I.2.2 and I.5 do not allow it.
+    ///
+    /// A file type box that does not follow the signature is read; so is a
+    /// header box after the codestream box, where none comes before it, and
+    /// an image header box that is not the first in its header box. A second
     /// header box, or a second image header, bits per component, palette,
-    /// component mapping, channel definition or resolution box in one
-    /// header box, is ignored.
+    /// component mapping, channel definition or resolution box in one header
+    /// box, is ignored.
     MisplacedBox {
         /// The box's type.
         kind: [u8; 4],
@@ -503,8 +552,11 @@ fn box_name(kind: &[u8; 4]) -> String {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Mode {
-    /// Decode every conforming codestream, and also work around damage and
-    /// truncation where the data allows, reporting each as a [`Warning`].
+    /// Decode every conforming codestream, and work around damage and
+    /// truncation.
+    ///
+    /// A workaround is made where the data allows, and each is reported as a
+    /// [`Warning`].
     #[default]
     Lenient,
     /// Fail with [`Error::Strict`] where lenient mode would report a

@@ -107,8 +107,10 @@ pub(crate) struct Tile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Comment {
-    /// The registration value (Rcom, T.800 Table A.44): 0 for binary data,
-    /// 1 for ISO/IEC 8859-15 (Latin-9) text; other values are reserved.
+    /// The registration value (Rcom, T.800 Table A.44).
+    ///
+    /// 0 is binary data and 1 is ISO/IEC 8859-15 (Latin-9) text; other values
+    /// are reserved.
     pub registration: u16,
     /// The comment's bytes.
     pub data: Vec<u8>,
@@ -116,6 +118,7 @@ pub struct Comment {
 
 impl Comment {
     /// Decodes Rcom 1 text as ISO/IEC 8859-15, one character per byte.
+    ///
     /// Returns `None` for other registrations. ASCII text borrows the
     /// original bytes.
     pub fn text(&self) -> Option<Cow<'_, str>> {
@@ -213,8 +216,10 @@ impl Codestream {
     }
 
     /// Parses a raw codestream or a JP2 file, refusing images larger than
-    /// `limits` allow before allocating anything they size. What else the
-    /// parse holds grows with the length of `data`.
+    /// `limits` allow.
+    ///
+    /// An image is refused before anything it sizes is allocated. What else
+    /// the parse holds grows with the length of `data`.
     ///
     /// # Errors
     ///
@@ -273,11 +278,13 @@ impl Codestream {
         &self.comments
     }
 
-    /// Each component's registration offset (CRG, T.800 A.9.1): how far
-    /// its samples lie right of and below the reference grid points they
-    /// are numbered for, in 65,536ths of the component's sample
-    /// separation, horizontal then vertical. Empty where the main header
-    /// holds no CRG marker segment, as most do not.
+    /// Each component's registration offset (CRG, T.800 A.9.1), horizontal
+    /// then vertical.
+    ///
+    /// An offset is how far the component's samples lie right of and below
+    /// the reference grid points they are numbered for, in 65,536ths of the
+    /// component's sample separation. Empty where the main header holds no
+    /// CRG marker segment, as most do not.
     ///
     /// The offsets change no sample. A decode that
     /// [interpolates](crate::DecodeRequest::interpolate) places each
@@ -305,10 +312,12 @@ impl Codestream {
         &self.limits
     }
 
-    /// The fewest decomposition levels any tile-component has, under the
-    /// precedence of T.800 A.6.1: the most a decode can discard. A tile
-    /// whose tile-part headers set none of its own, or that the data does
-    /// not reach, counts with the main header's.
+    /// The fewest decomposition levels any tile-component has: the most a
+    /// decode can discard.
+    ///
+    /// The levels are counted under the precedence of T.800 A.6.1. A tile
+    /// whose tile-part headers set none of its own, or that the data does not
+    /// reach, counts with the main header's.
     #[must_use]
     pub fn min_levels(&self) -> u8 {
         let mut levels = u8::MAX;
@@ -326,6 +335,7 @@ impl Codestream {
     }
 
     /// Extends the parsed codestream with a longer prefix of the same data.
+    ///
     /// Headers are parsed again. Packet reading resumes at each tile's first
     /// incomplete packet. Completed packets are reused unless parameters,
     /// tile-parts or packed-header placement changed, in which case the tile
@@ -363,9 +373,11 @@ impl Codestream {
         Ok(())
     }
 
-    /// How much of the codestream `data` holds, for each number of
-    /// discarded levels, without decoding: the quality layers whose packets
-    /// are wholly present. A decode of the same data reports the same.
+    /// How much of the codestream `data` holds, found without decoding.
+    ///
+    /// For each number of discarded levels, it gives the quality layers whose
+    /// packets are wholly present. A decode of the same data reports the
+    /// same.
     ///
     /// # Errors
     ///
@@ -377,8 +389,10 @@ impl Codestream {
     }
 
     /// Returns the prefix length containing each complete quality layer at
-    /// full resolution. Counts through the last packet in that layer or any
-    /// earlier layer. Scans packets once without decoding samples.
+    /// full resolution.
+    ///
+    /// Counts through the last packet in that layer or any earlier layer.
+    /// Scans packets once without decoding samples.
     ///
     /// For a whole, undamaged codestream, these are the shortest such prefixes,
     /// with an exception for PPM or PPT headers. A prefix ending before an
@@ -407,10 +421,11 @@ impl Codestream {
         crate::decoder::layer_ends(self, data)
     }
 
-    /// The pixel format, width and height that
-    /// [`Decoder::decode`](crate::Decoder::decode) gives for `req`, worked
-    /// out from the headers without decoding: the size of buffer
-    /// [`Decoder::decode_into`](crate::Decoder::decode_into) needs.
+    /// The pixel format, width and height a decode of `req` gives.
+    ///
+    /// They are worked out from the headers without decoding: what
+    /// [`Decoder::decode`](crate::Decoder::decode) gives, and the size of
+    /// buffer [`Decoder::decode_into`](crate::Decoder::decode_into) needs.
     ///
     /// # Examples
     ///

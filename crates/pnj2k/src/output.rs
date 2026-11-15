@@ -64,8 +64,10 @@ impl PixelFormat {
     }
 }
 
-/// The pixel format and size a decode into pixels gives, worked out from
-/// the headers by [`Codestream::decoded_shape`](crate::Codestream::decoded_shape).
+/// The pixel format and size a decode into pixels gives.
+///
+/// [`Codestream::decoded_shape`](crate::Codestream::decoded_shape) works it
+/// out from the headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct DecodedShape {
@@ -254,8 +256,9 @@ pub enum Samples {
     I32(Vec<i32>),
     /// Integer samples of deeper components.
     I64(Vec<i64>),
-    /// Unrounded, unclamped samples of components up to 16 bits, where the
-    /// request asked for floating point.
+    /// Unrounded, unclamped samples of components up to 16 bits.
+    ///
+    /// Given where the request asked for floating point.
     F32(Vec<f32>),
     /// Unrounded, unclamped samples of deeper components, where the request
     /// asked for floating point.
@@ -328,8 +331,10 @@ impl Plane {
         &self.samples
     }
 
-    /// Takes the sample buffer without copying it. Read the plane's size,
-    /// origin, precision and signedness before consuming it where needed.
+    /// Takes the sample buffer without copying it.
+    ///
+    /// Read the plane's size, origin, precision and signedness before
+    /// consuming it where needed.
     #[must_use]
     pub fn into_samples(self) -> Samples {
         self.samples
@@ -1104,16 +1109,19 @@ impl Default for Reach {
 }
 
 impl Reach {
-    /// Complete layers for a decode that discards `reduce` levels, or `None`
-    /// where some tile-component has fewer levels than that.
+    /// Complete layers for a decode that discards `reduce` levels.
+    ///
+    /// `None` where some tile-component has fewer levels than that.
     #[must_use]
     pub fn layers(&self, reduce: u8) -> Option<u16> {
         (reduce < self.count).then(|| self.layers[usize::from(reduce)])
     }
 
-    /// Whether every packet of every tile was wholly present: of every
-    /// tile a region touches, for the decode of a region
-    /// ([`DecodeRequest::region`](crate::DecodeRequest::region)).
+    /// Whether every packet of every tile was wholly present.
+    ///
+    /// For the decode of a region
+    /// ([`DecodeRequest::region`](crate::DecodeRequest::region)), that is
+    /// every tile the region touches.
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.complete

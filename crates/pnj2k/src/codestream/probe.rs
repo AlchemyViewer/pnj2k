@@ -33,9 +33,10 @@ pub struct Info {
     pub tile_height: u32,
     /// Number of tiles.
     pub tiles: u32,
-    /// Decomposition levels in the main header's coding style. Tiles and
-    /// components may override it; a decode may discard at most the fewest
-    /// any of them has.
+    /// Decomposition levels in the main header's coding style.
+    ///
+    /// Tiles and components may override it; a decode may discard at most the
+    /// fewest any of them has.
     pub levels: u8,
     /// Quality layers.
     pub layers: u16,
@@ -50,32 +51,40 @@ pub struct Info {
     pub code_block_width: u32,
     /// Nominal code-block height.
     pub code_block_height: u32,
-    /// The capabilities field (Rsiz, T.800 Table A.10): 0 for unrestricted
-    /// Part 1, 1 and 2 for Profiles 0 and 1, 3 to 7 for the digital cinema
-    /// and long-term storage profiles, 0x01xx to 0x09xx for the broadcast
-    /// and IMF profiles. Bit 15 flags Part 2 capabilities, listed in bits 0
-    /// to 11, and bit 14 a capabilities (CAP) marker segment. A codestream
-    /// that flags a Part 2 capability is refused.
+    /// The capabilities field (Rsiz, T.800 Table A.10).
+    ///
+    /// It is 0 for unrestricted Part 1, 1 and 2 for Profiles 0 and 1, 3 to 7
+    /// for the digital cinema and long-term storage profiles, 0x01xx to
+    /// 0x09xx for the broadcast and IMF profiles. Bit 15 flags Part 2
+    /// capabilities, listed in bits 0 to 11, and bit 14 a capabilities (CAP)
+    /// marker segment. A codestream that flags a Part 2 capability is
+    /// refused.
     pub profile: u16,
-    /// The profile's number, 4096 or more, where a PRF marker segment
-    /// gives it (T.800 A.5.3): one too large for the twelve bits
-    /// [`profile`](Self::profile) has for it, which are then all set. It
-    /// is reported and not checked: T.800 Table A.55 keeps every such
-    /// number for future use.
+    /// The profile's number, 4096 or more, where a PRF marker segment gives
+    /// it.
+    ///
+    /// Such a number (T.800 A.5.3) is too large for the twelve bits
+    /// [`profile`](Self::profile) has for it, which are then all set. It is
+    /// reported and not checked: T.800 Table A.55 keeps every such number for
+    /// future use.
     pub profile_number: Option<u32>,
-    /// For an HTJ2K codestream (bit 14 of [`profile`](Self::profile)) that
-    /// says so in a CPF marker segment (T.814 A.6), the profile of the
-    /// Part 1 codestream it corresponds to, as that codestream's Rsiz
-    /// would give it: 1 and 2 for Profiles 0 and 1. It is reported and not
-    /// checked: a parse holds a codestream to the profile its own Rsiz
-    /// declares.
+    /// The profile of the Part 1 codestream an HTJ2K codestream corresponds
+    /// to.
+    ///
+    /// An HTJ2K codestream (bit 14 of [`profile`](Self::profile)) says so in
+    /// a CPF marker segment (T.814 A.6), and the profile is as that Part 1
+    /// codestream's Rsiz would give it: 1 and 2 for Profiles 0 and 1. It is
+    /// reported and not checked: a parse holds a codestream to the profile
+    /// its own Rsiz declares.
     pub corresponding_profile: Option<u32>,
     /// Whether the data is a JP2 file rather than a raw codestream.
     pub jp2: bool,
 }
 
-/// Reads the size, components, levels and layers of a codestream or JP2
-/// file from its main header, without allocating and without decoding.
+/// Reads a codestream's or JP2 file's main header, without allocating or
+/// decoding.
+///
+/// The header gives the image's size, components, levels and layers.
 ///
 /// Only the main header is read, up to its first coding style (COD) marker
 /// segment, so a prefix holding that much is enough. Its marker segments
@@ -114,10 +123,11 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
 }
 
 /// Reads a main header as [`probe`] does, refusing an image larger than
-/// `limits` allow, as
+/// `limits` allow.
+///
 /// [`Codestream::parse_with_limits`](crate::Codestream::parse_with_limits)
-/// refuses it: a probe ahead of a parse with raised limits takes what the
-/// parse takes.
+/// refuses the same images, so a probe ahead of a parse with raised limits
+/// takes what the parse takes.
 ///
 /// # Errors
 ///

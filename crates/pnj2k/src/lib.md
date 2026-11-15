@@ -1,7 +1,9 @@
-A Rust decoder and encoder for JPEG 2000 Part 1 codestreams and JP2
-files, defined by ISO/IEC 15444-1 and ITU-T T.800, and for HTJ2K
-codestreams and JPH files, defined by ISO/IEC 15444-15 and ITU-T T.814.
-The encoder includes a preset for Second Life's texture upload profile.
+A Rust decoder and encoder for JPEG 2000 Part 1 and HTJ2K codestreams and files.
+
+Part 1 codestreams and JP2 files are defined by ISO/IEC 15444-1 and
+ITU-T T.800, HTJ2K codestreams and JPH files by ISO/IEC 15444-15 and
+ITU-T T.814. The encoder includes a preset for Second Life's texture
+upload profile.
 
 The crate root holds what a decode or an encode begins with: the
 [`Decoder`] and its [`DecodeRequest`], the [`Encoder`] with its

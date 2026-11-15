@@ -219,11 +219,13 @@ impl Target {
     )
 )]
 pub struct Report {
-    /// Each layer's size target, cumulative from the codestream's start;
+    /// Each layer's size target, cumulative from the codestream's start.
+    ///
     /// `None` for a layer of every pass.
     pub targets: Vec<Option<u64>>,
-    /// The bytes up to the end of each layer's packets; the last also counts
-    /// EOC, so it is the codestream's length.
+    /// The bytes up to the end of each layer's packets.
+    ///
+    /// The last also counts EOC, so it is the codestream's length.
     pub ends: Vec<u64>,
     /// Each layer's slope threshold.
     pub thresholds: Vec<u16>,
@@ -574,10 +576,10 @@ impl Encoder {
         result
     }
 
-    /// Encodes `image`, rows of interleaved 16-bit samples, as a
-    /// codestream: each channel one component, as
-    /// [`encode_components`](Self::encode_components) codes a planar
-    /// image's.
+    /// Encodes `image`, rows of interleaved 16-bit samples, as a codestream.
+    ///
+    /// Each channel is one component, coded as
+    /// [`encode_components`](Self::encode_components) codes a planar image's.
     ///
     /// # Errors
     ///
