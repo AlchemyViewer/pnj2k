@@ -621,6 +621,11 @@ fn the_quick_passes_code_what_the_others_code() {
             (64, 64, 3, 6),
             (64, 64, 24, 2),
             (64, 61, 12, 30),
+            // Runs of empty quads: whole rows of them, rows that end in a
+            // quad with no pair, and one of half a quad.
+            (64, 64, 14, 400),
+            (62, 64, 10, 40),
+            (63, 9, 10, 40),
             (33, 17, 12, 1),
             (5, 64, 6, 3),
             (64, 3, 20, 1),
@@ -1001,6 +1006,40 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
     let (faults, _, zeros) = decode(&over);
     assert!(faults.damaged);
     assert!(zeros.iter().all(|&(m, _)| m == 0));
+}
+
+/// A run of zeros through the MEL coder is the bytes its symbols give one
+/// at a time, whatever was coded before it and however long it is.
+#[test]
+fn a_run_of_mel_zeros_is_its_symbols() {
+    let mut rng = Rng(77);
+    for _ in 0..200 {
+        let (mut run, mut each) = (Mel::default(), Mel::default());
+        run.clear();
+        each.clear();
+        for _ in 0..rng.below(40) {
+            // Short runs and long, and none at all, with ones between.
+            let n = match rng.below(4) {
+                0 => 0,
+                1 => rng.below(4),
+                2 => rng.below(70),
+                _ => rng.below(5000),
+            } as u32;
+            run.zeros(n);
+            for _ in 0..n {
+                each.symbol(false);
+            }
+            for _ in 0..rng.below(3) {
+                run.symbol(true);
+                each.symbol(true);
+            }
+            assert_eq!(
+                (run.k, run.run, run.threshold, run.room, run.tmp),
+                (each.k, each.run, each.threshold, each.room, each.tmp)
+            );
+        }
+        assert_eq!(run.out, each.out);
+    }
 }
 
 /// What the tally of a block is, a sample at a time: each magnitude's

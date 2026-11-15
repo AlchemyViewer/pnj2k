@@ -699,6 +699,23 @@ fn cleanup_at<S: Simd>(
         north = patterns;
         let mut qx = 0;
         while qx < qw {
+            // A quad with no significant sample and none around it is a
+            // MEL symbol of zero and nothing else: it has no codeword, no
+            // residual and no magnitude. So are the pairs of a run of them,
+            // which most of a block's quads are in at a plane well above
+            // its last.
+            let empty = ((pattern | context).trailing_zeros() as usize / 4).min(qw - qx) & !1;
+            if empty > 0 {
+                mel.zeros(empty as u32);
+                let past = 4 * empty as u32;
+                // A whole row of them is every bit the words have.
+                (pattern, reaching, context) = match past {
+                    128.. => (0, 0, 0),
+                    _ => (pattern >> past, reaching >> past, context >> past),
+                };
+                qx += empty;
+                continue;
+            }
             let pair = (qw - qx).min(2);
             let mut residual = [0u32; 2];
             for (i, residual) in residual.iter_mut().enumerate().take(pair) {

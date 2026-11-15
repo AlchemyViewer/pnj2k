@@ -195,6 +195,24 @@ impl Mel {
         }
         self.threshold = 1 << MEL_E[self.k];
     }
+
+    /// Codes `n` symbols of zero, as [`symbol`](Self::symbol) does one
+    /// after another: a run of them is a bit each time it fills.
+    #[inline]
+    fn zeros(&mut self, mut n: u32) {
+        loop {
+            let room = self.threshold - self.run;
+            if n < room {
+                self.run += n;
+                return;
+            }
+            n -= room;
+            self.bit(1);
+            self.run = 0;
+            self.k = (self.k + 1).min(12);
+            self.threshold = 1 << MEL_E[self.k];
+        }
+    }
 }
 
 /// A residual's U-VLC codeword (T.814 Table 3): its prefix and the
