@@ -116,6 +116,14 @@ The first release.
 
 - HT code-blocks of up to 64x64 samples are coded with vector code, to
   the bytes the code without gives.
+- Under a size or a slope, an HT code-block of a one-tile image is coded
+  as the one HT set an estimate of it chooses, where it was coded as
+  each set a layer might take, and the image is coded again in full
+  where the allocation shows the estimate far out. An encode whose size
+  binds is faster for it and some tenths of a decibel further from its
+  image, up to 4 dB where that is near lossless. A size that takes
+  every pass codes each code-block once over several layers and under a
+  quality cap as well.
 - `BlockStyle::HT` codes HT code-blocks, HTJ2K's block coder: the
   allocation picks the HT set each code-block is written with, so layer
   targets hold as for Part 1's coder. Over several layers `HtSets` says

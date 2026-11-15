@@ -107,6 +107,11 @@ impl State {
 pub(crate) struct Done {
     pub(crate) ends: Vec<u64>,
     pub(crate) thresholds: Vec<u16>,
+    /// The threshold the last layer came to as its passes were chosen: its
+    /// own among `thresholds`, or, where HT blocks are held to the points
+    /// it leaves them, the one it came to allocated as though it were the
+    /// only layer, its own being then of whole blocks.
+    pub(crate) last: u16,
     pub(crate) plt_bytes: u64,
     pub(crate) header_bytes: u64,
 }
@@ -462,6 +467,7 @@ impl Allocator {
         self.bound = false;
         self.placeholders = !self.single && targets.len() > 1;
         self.reset(coded)?;
+        let mut alone = None;
         if let [before @ .., last] = targets
             && !before.is_empty()
             && self.single
@@ -484,7 +490,7 @@ impl Allocator {
                 .map(|t| t.layout.precincts.len())
                 .sum();
             let headers = before.len() * packets * packet;
-            self.bind(coded, *last, fixed + headers, eoc_bytes)?;
+            alone = Some(self.bind(coded, *last, fixed + headers, eoc_bytes)?);
         }
         self.packets.clear();
         let mut done = Done::default();
@@ -519,6 +525,7 @@ impl Allocator {
             done.thresholds.push(t);
             prev = t;
         }
+        done.last = alone.unwrap_or(prev);
         Ok(done)
     }
 
@@ -539,14 +546,15 @@ impl Allocator {
 
     /// Finds the points each block has after the last layer, of target
     /// `target`, allocated as though it were the only layer after `fixed`
-    /// bytes, and holds the HT blocks to them from here on.
+    /// bytes, and holds the HT blocks to them from here on. Gives the
+    /// threshold it came to.
     fn bind(
         &mut self,
         coded: &Coded,
         target: Target,
         fixed: usize,
         eoc_bytes: usize,
-    ) -> Result<(), Error> {
+    ) -> Result<u16, Error> {
         let t = match target {
             Target::All => 0,
             Target::Slope(t) => t,
@@ -569,7 +577,8 @@ impl Allocator {
             self.last.push(taken(coded.points(b), forced, t) as u8);
         }
         self.bound = true;
-        self.reset(coded)
+        self.reset(coded)?;
+        Ok(t)
     }
 
     /// Refuses layer `l`, of every pass, where some block has passes left

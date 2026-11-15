@@ -628,21 +628,60 @@ wasted work. Where every layer has a size, a first sweep estimates each
 block's sets from its magnitudes alone (`ht::sketch`): a set's bytes from
 the bit lengths of each quad's widest magnitude, and its error from the
 magnitudes each plane leaves insignificant. The estimates tell the
-threshold the last layer will come to, and each block is coded over the
-sets whose estimated slopes lie from two octaves above it to one and a
-half below.
+threshold the last layer will come to.
+
+One tile's blocks are then each coded as one set, on trust (`window`):
+the set a layer at that threshold takes of the block's estimated ones,
+or the set before it where its slope lies within three eighths of an
+octave of the threshold, which is how far an estimate's slopes run above
+those of the sets as coded. A set's two refinement passes take its block
+as far as the next set's cleanup pass would, in a few more bytes, so the
+allocation still has three cuts of each block to choose among, and the
+set before a doubtful choice loses less than the choice does where it
+was wrong. The trust costs what the estimate gets wrong, some tenths of
+a decibel against coding every set
+([performance.md](performance.md#three-textures-coded-alone)), and the
+encoder takes that for the sets it does not code.
+
+It does not take an estimate that is far out. The sets chosen then take
+more than the size, a block coded as one set has no shorter one to fall
+back to, and the allocation's threshold rises until whole blocks go, by
+several decibels where it was tried. So where the allocation comes to a
+threshold more than an octave above the one expected, the blocks are
+coded again, every set of each (`Skip::held`). The threshold is the one
+the last layer's passes were chosen at (`Done::last`): over several
+layers of one set to a block that is the last layer's as it is allocated
+first, its own after that being of whole blocks. Slope targets give the
+threshold itself, and their blocks are coded as one set with nothing to
+hold it against. The tiles of several are each estimated against a share
+of the size and allocated together, or written one by one with no second
+look, and their blocks are coded over each set whose estimated slope
+lies from two octaves above the expected threshold to one and a half
+below.
 
 Where the estimates say the size takes every pass of every block, there
 is no threshold to code near, and a layer that takes every pass takes
-each block's last set. One layer over one tile, with no quality cap, is
-then coded as an encode with no size is, each block as its last set
-alone; the allocation says whether the size did take every pass, and
-where it did not the blocks are coded again, over every set. The
-codestream is then the one no size gives. In the textures it was tried
-on that is the image coding every set gives, sample for sample, in a
-thousandth or two more bytes: a set with its refinement passes sometimes
-says in fewer bytes what the set after it says, and the allocation
-takes it where it has both.
+each block's last set. One tile is then coded as an encode with no size
+is, each block as its last set alone, or under a quality cap as the last
+set its estimate has above the cap, where the cap ends its passes; the
+allocation says whether the size did take every pass, and where it did
+not the blocks are coded again, over every set. With no cap the
+codestream is then the one no size gives, or over several layers the one
+a last layer of every pass gives. For an image that was not coded
+before, that is the image coding every set gives, sample for sample, in
+a thousandth or two more bytes: a set with its refinement passes
+sometimes says in fewer bytes what the set after it says, and the
+allocation takes it where it has both. An image decoded from a JPEG 2000
+codestream is not so. Its coefficients lie where that codestream's last
+passes left them, in the middle of what a bit-plane leaves open, and a
+set that stops at that plane decodes to them nearly exactly, in fewer
+bytes than the sets below it, which spend theirs on bits that say
+little. The last set alone, with a size that takes every pass or with no
+size at all, is then further from the image than an earlier one, and
+longer: of twenty such textures at half their raw size four came 0.5 to
+5.4 dB below what coding every set gives, and one of another sample
+gave 55.3 dB in 287,091 bytes for 67.5 dB in 171,278. The estimate's
+error is a model's, not the block's, and does not see it.
 
 Over several layers (`alloc.rs`, `HtSets`), a block is written with one
 set, whole, in one layer, unless asked otherwise: the last layer is

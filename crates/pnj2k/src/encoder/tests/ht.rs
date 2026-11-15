@@ -500,76 +500,236 @@ fn ht_blocks_a_later_layer_includes_keep_their_tag_trees() {
     }
 }
 
-/// Under a size, an HT block is coded over the few sets its estimate
-/// puts near the threshold the size will come to, rather than over every
-/// one: the encode lands on its size as coding every set does, and
-/// within a twentieth of a decibel of it.
+/// How many HT sets `encoder` coded of each code-block of its last image.
+fn sets_coded(encoder: &Encoder) -> Vec<usize> {
+    let coded = &encoder.working.coded;
+    let mut starts: Vec<usize> = coded.blocks.iter().map(|b| b.lens as usize).collect();
+    starts.sort_unstable();
+    starts.push(coded.lens.len());
+    let sets = |at: &[usize]| {
+        let values = coded.lens[at[0]..at[1]].chunks(crate::encoder::ht::SET_VALUES);
+        values.filter(|v| v[1] > 0).count()
+    };
+    starts.windows(2).map(sets).collect()
+}
+
+/// An HT encode of `px` under `builder`'s parameters, every set of its
+/// blocks coded, or those near the threshold its estimate expects, or the
+/// one set the estimate chooses: its bytes, how many sets it coded of each
+/// block, and whether it coded them again.
+fn coded(
+    builder: EncodeParamsBuilder,
+    px: &[u8],
+    w: u32,
+    h: u32,
+    sets: &str,
+) -> (Vec<u8>, Vec<usize>, u32) {
+    let image = ImageRef::new(px, w, h, (w * 3) as usize, 3);
+    let mut params = builder.block_style(BlockStyle::HT).build().unwrap();
+    params.skip_passes = sets != "every";
+    let mut encoder = Encoder::new(params);
+    encoder.working.no_trust = sets == "near";
+    let bytes = encoder.encode(&image).unwrap();
+    (bytes, sets_coded(&encoder), encoder.working.recoded)
+}
+
+/// Under a size, an HT block is coded as the one set its estimate
+/// chooses at the threshold the size is expected to come to, rather than
+/// as every one, or as each of those near the threshold: the encode lands
+/// on its size as coding every set does, and within a few tenths of a
+/// decibel of it. The lowest band's blocks alone, one to a component
+/// here, are coded as each set down to the threshold.
 #[test]
-fn coding_the_sets_near_the_threshold_costs_little() {
+fn a_block_is_coded_as_the_one_set_its_estimate_chooses() {
     let (w, h) = (768u32, 768u32);
     let px = texture(w, h, 3, 13);
-    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
     let raw = u64::from(w * h * 3);
+    let quality = |bytes: &[u8]| psnr(&decode_all(bytes, 0).0, &px);
+    let total = |sets: &[usize]| sets.iter().sum::<usize>();
     for size in [raw / 24, raw / 8, raw / 3] {
-        let encode = |skip: bool| {
-            let mut params = EncodeParams::builder()
-                .block_style(BlockStyle::HT)
-                .layers(&[Layer::Bytes(size)])
-                .build()
-                .unwrap();
-            params.skip_passes = skip;
-            let bytes = Encoder::new(params).encode(&image).unwrap();
-            assert!(bytes.len() as u64 <= size);
-            (bytes.len(), psnr(&decode_all(&bytes, 0).0, &px))
+        // In one layer, and in three written with one set to a block,
+        // whose last is allocated before the others.
+        for layers in [
+            vec![Layer::Bytes(size)],
+            vec![
+                Layer::Bytes(size / 9),
+                Layer::Bytes(size / 3),
+                Layer::Bytes(size),
+            ],
+        ] {
+            let at = format!("{size} in {} layers", layers.len());
+            let encode = |sets| coded(EncodeParams::builder().layers(&layers), &px, w, h, sets);
+            let (one, near, every) = (encode("one"), encode("near"), encode("every"));
+            assert_eq!(one.2, 0, "{at}");
+            assert!(one.1.iter().filter(|&&n| n > 1).count() <= 3, "{at}");
+            assert!(total(&one.1) < total(&near.1), "{at}");
+            assert!(total(&near.1) < total(&every.1), "{at}");
+            assert!(one.0.len() as u64 <= size, "{at}");
+            assert!(one.0.len() as f64 >= size as f64 * 0.97, "{at}");
+            assert!(quality(&one.0) > quality(&every.0) - 0.3, "{at}");
+        }
+    }
+}
+
+/// An estimate that puts the threshold well below where the allocation
+/// comes to has chosen sets that take more than the size, and a block
+/// coded as one set has no shorter one to fall back to: the blocks are
+/// coded again, every set of each, to what coding every set gives. The
+/// strokes here are a few large magnitudes among small ones, whose bytes
+/// the estimate counts least well. Over several layers the threshold is
+/// the one the last came to as its passes were chosen, before the others'.
+#[test]
+fn an_estimate_far_from_the_allocation_is_not_trusted() {
+    let (w, h) = (256u32, 256u32);
+    let mut px = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let stroke = (x / 3 + y / 5) % 11 == 0 && (x * 7 + y * 3) % 5 < 2;
+            px.extend(
+                [if stroke {
+                    255
+                } else {
+                    u32::midpoint(x, y) as u8
+                }; 3],
+            );
+        }
+    }
+    let size = u64::from(w * h * 3) / 16;
+    let quality = |bytes: &[u8]| psnr(&decode_all(bytes, 0).0, &px);
+    for layers in [
+        vec![Layer::Bytes(size)],
+        vec![
+            Layer::Bytes(size / 9),
+            Layer::Bytes(size / 3),
+            Layer::Bytes(size),
+        ],
+    ] {
+        let encode = |sets| coded(EncodeParams::builder().layers(&layers), &px, w, h, sets);
+        let (one, every) = (encode("one"), encode("every"));
+        let at = layers.len();
+        assert_eq!(one.2, 1, "{at} layers");
+        assert!(one.1.iter().filter(|&&n| n > 1).count() > 3, "{at} layers");
+        assert!(one.0.len() as u64 <= size, "{at} layers");
+        assert!(quality(&one.0) > quality(&every.0) - 0.05, "{at} layers");
+    }
+}
+
+/// Under a quality cap a block's passes end where the cap does, and a
+/// size that takes every pass left takes each block to there: the block
+/// is coded as the last set its estimate has above the cap, alone, and
+/// comes near what coding every set gives it.
+#[test]
+fn under_a_quality_cap_a_block_is_coded_as_the_set_the_cap_ends_at() {
+    let (w, h) = (512u32, 384u32);
+    let px = texture(w, h, 3, 21);
+    let size = u64::from(w * h * 3);
+    let quality = |bytes: &[u8]| psnr(&decode_all(bytes, 0).0, &px);
+    for layers in [
+        vec![Layer::Bytes(size)],
+        vec![
+            Layer::Bytes(size / 40),
+            Layer::Bytes(size / 10),
+            Layer::Bytes(size),
+        ],
+    ] {
+        let capped = || {
+            EncodeParams::builder()
+                .layers(&layers)
+                .quality_cap(Some(4.0))
         };
-        let (near, every) = (encode(true), encode(false));
-        assert!(near.0 as f64 >= size as f64 * 0.97, "{size}: {near:?}");
+        let (one, every) = (
+            coded(capped(), &px, w, h, "one"),
+            coded(capped(), &px, w, h, "every"),
+        );
+        let at = layers.len();
+        assert_eq!(one.2, 0, "{at} layers");
+        assert!(one.1.iter().filter(|&&n| n > 1).count() <= 3, "{at} layers");
+        assert!(quality(&one.0) > quality(&every.0) - 1.0, "{at} layers");
         assert!(
-            near.1 > every.1 - 0.05,
-            "{size}: {near:?} against {every:?}"
+            (one.0.len() as f64) < every.0.len() as f64 * 1.2,
+            "{at} layers"
         );
     }
 }
 
+/// The set a block is coded as on trust is the last of its estimated
+/// hull at or above the threshold, or the one before where it lies above
+/// by less than three eighths of an octave; and the first where none
+/// does and it lies near. Without trust they are those from two octaves
+/// above the threshold to an octave and a half below.
+#[test]
+fn the_sets_to_code_follow_the_threshold_expected() {
+    use crate::encoder::window;
+    // The cleanup passes of sets 0 to 4, an octave and a half apart.
+    let slopes = [40_000u16, 39_616, 39_232, 38_848, 38_464];
+    let points = || {
+        slopes
+            .iter()
+            .enumerate()
+            .map(|(set, &slope)| (3 * set as u8 + 1, slope))
+    };
+    // Well above the threshold, the last such set alone.
+    assert_eq!(window(points(), 39_000, true), Some((2, 2)));
+    assert_eq!(window(points(), 39_232 - 96, true), Some((2, 2)));
+    // Above it by less than the margin, the set before.
+    assert_eq!(window(points(), 39_232 - 95, true), Some((1, 1)));
+    assert_eq!(window(points(), 39_232, true), Some((1, 1)));
+    // The first has none before it.
+    assert_eq!(window(points(), 40_000, true), Some((0, 0)));
+    // None above: the first where it lies within an octave and a half.
+    assert_eq!(window(points(), 40_000 + 384, true), Some((0, 0)));
+    assert_eq!(window(points(), 40_000 + 385, true), None);
+    assert_eq!(window(points().take(0), 39_000, true), None);
+    // No threshold takes every point, and the last is the one chosen.
+    assert_eq!(window(points(), 1, true), Some((4, 4)));
+    // Without trust, each set near the threshold.
+    assert_eq!(window(points(), 39_000, false), Some((1, 3)));
+    assert_eq!(window(points(), 40_000 + 385, false), None);
+}
+
 /// A size that takes every pass of every block gives the codestream that
 /// no size gives, each HT block coded as its last set alone, where one
-/// layer is allocated over one tile: the image that coding every set
-/// gives. A size the estimate takes for such a one, which is not, is
-/// coded again, to what it would have been coded to at first.
+/// tile is allocated: the image that coding every set gives. A size the
+/// estimate takes for such a one, which is not, is coded again, to what
+/// it would have been coded to at first. Over several layers of one set
+/// to a block the size is the last layer's, and the codestream the one
+/// that a last layer of every pass gives.
 #[test]
 fn a_size_that_takes_every_pass_codes_each_block_once() {
     let (w, h) = (256u32, 192u32);
     let px = texture(w, h, 3, 5);
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
-    let params = |size: Option<u64>| {
-        let builder = EncodeParams::builder().block_style(BlockStyle::HT);
-        match size {
-            Some(size) => builder.layers(&[Layer::Bytes(size)]),
-            None => builder,
+    for before in [vec![], vec![Layer::Bytes(4000), Layer::Bytes(16_000)]] {
+        let params = |last: Layer| {
+            let layers: Vec<Layer> = before.iter().copied().chain([last]).collect();
+            EncodeParams::builder()
+                .block_style(BlockStyle::HT)
+                .layers(&layers)
+                .build()
+                .unwrap()
+        };
+        let whole = Encoder::new(params(Layer::All)).encode(&image).unwrap();
+        let mut again = 0;
+        for permille in [2000u64, 1010, 1000, 995, 980, 960, 930, 850] {
+            let at = format!("{permille} after {} layers", before.len());
+            let size = whole.len() as u64 * permille / 1000;
+            let mut encoder = Encoder::new(params(Layer::Bytes(size)));
+            let bytes = encoder.encode(&image).unwrap();
+            assert!(bytes.len() as u64 <= size, "{at}");
+            // The same, with no block coded as its last set alone.
+            let mut every = Encoder::new(params(Layer::Bytes(size)));
+            every.working.no_fit = true;
+            let every = every.encode(&image).unwrap();
+            if permille >= 1000 {
+                assert_eq!(encoder.working.recoded, 0, "{at}");
+                assert_eq!(bytes, whole, "{at}");
+                assert_eq!(decode_all(&bytes, 0).0, decode_all(&every, 0).0, "{at}");
+            } else {
+                assert_eq!(bytes, every, "{at}");
+                again += encoder.working.recoded;
+            }
         }
-        .build()
-        .unwrap()
-    };
-    let whole = Encoder::new(params(None)).encode(&image).unwrap();
-    let mut again = 0;
-    for permille in [2000u64, 1010, 1000, 995, 980, 960, 930, 850] {
-        let size = whole.len() as u64 * permille / 1000;
-        let mut encoder = Encoder::new(params(Some(size)));
-        let bytes = encoder.encode(&image).unwrap();
-        assert!(bytes.len() as u64 <= size, "{permille}");
-        // The same, with no block coded as its last set alone.
-        let mut every = Encoder::new(params(Some(size)));
-        every.working.no_fit = true;
-        let every = every.encode(&image).unwrap();
-        if permille >= 1000 {
-            assert_eq!(encoder.working.recoded, 0, "{permille}");
-            assert_eq!(bytes, whole, "{permille}");
-            assert_eq!(decode_all(&bytes, 0).0, decode_all(&every, 0).0);
-        } else {
-            assert_eq!(bytes, every, "{permille}");
-            again += encoder.working.recoded;
-        }
+        // Some of them the estimate took for sizes that take every pass.
+        assert!(again >= 2, "{again} after {} layers", before.len());
     }
-    // Some of them the estimate took for sizes that take every pass.
-    assert!(again >= 2, "{again}");
 }

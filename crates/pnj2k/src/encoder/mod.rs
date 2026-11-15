@@ -280,13 +280,16 @@ struct Working {
     keeps_all: bool,
     /// Whether an HT block's last HT set is the only one a layer takes.
     keeps_last: bool,
-    /// How many encodes coded their HT blocks as their last sets alone and
-    /// then again in full ([`Skip::fits`]), and whether none is to be
-    /// coded as its last set alone for a size.
+    /// How many encodes coded their HT blocks for a threshold the
+    /// allocation did not come to, and then again ([`Skip::held`]); and
+    /// whether none is to be coded as its last set alone for a size
+    /// ([`Skip::fits`]), or as one set on trust ([`Skip::trust`]).
     #[cfg(test)]
     recoded: u32,
     #[cfg(test)]
     no_fit: bool,
+    #[cfg(test)]
+    no_trust: bool,
     /// The planes of the tile being coded.
     planes: Planes,
     coded: Coded,
@@ -339,6 +342,8 @@ impl Encoder {
                 recoded: 0,
                 #[cfg(test)]
                 no_fit: false,
+                #[cfg(test)]
+                no_trust: false,
                 planes: Planes::default(),
                 coded: Coded::default(),
                 walk: Walk::default(),
@@ -746,7 +751,7 @@ impl Working {
     }
 
     /// Counts, for the tests, an encode whose HT blocks were coded again
-    /// ([`Skip::fits`]).
+    /// ([`Skip::held`]).
     #[cfg(test)]
     fn coded_again(&mut self) {
         self.recoded += 1;
@@ -785,14 +790,19 @@ impl Working {
         let budget = skip_budget(&targets, params);
         let psnr = targets.iter().any(|t| matches!(t, Target::Psnr(_)));
         let mut skip = Skip::new(&targets, params, true);
-        // One layer over one tile can be allocated, looked at, and its
-        // blocks coded again; under a quality cap a block's passes end
-        // where the cap does, not with its last set.
-        let may_fit =
-            targets.len() == 1 && self.coded.tiles.len() == 1 && params.quality_cap.is_none();
+        // One tile can be allocated, looked at, and its blocks coded
+        // again: so it can be coded as its estimate says, each block as
+        // the one set a layer is expected to take, and the threshold the
+        // allocation comes to held against the one expected. The tiles of
+        // several are each estimated against a share of the size, and
+        // allocated together.
+        let one = self.coded.tiles.len() == 1;
         #[cfg(test)]
-        let may_fit = may_fit && !self.no_fit;
+        let (may_fit, trust) = (one && !self.no_fit, one && !self.no_trust);
+        #[cfg(not(test))]
+        let (may_fit, trust) = (one, one);
         skip.may_fit = may_fit;
+        skip.trust |= trust;
         let done = loop {
             self.forecast.clear();
             self.forecast.resize(FORECAST_BUCKETS, 0);
@@ -827,15 +837,17 @@ impl Working {
             let done = self
                 .alloc
                 .run(&self.coded, &targets, params, &header, out)?;
-            // A layer that takes every pass has a threshold of none.
-            if !skip.fits || done.thresholds.last() == Some(&0) {
+            if skip.held(done.last) {
                 break done;
             }
-            // The estimate said the size takes every pass, each HT block
-            // was coded as its last set alone, and the size does not: the
-            // blocks are coded again with the sets a threshold chooses
-            // among.
+            // The estimate said the size takes every pass, and each HT
+            // block was coded as its last set alone, or it said where the
+            // threshold would come, and each was coded as the one set that
+            // chooses; and the allocation says otherwise. The blocks are
+            // coded again, every set of each: an estimate that far out is
+            // no guide to which of them a layer will take.
             skip = Skip::new(&targets, params, true);
+            skip.sets = false;
             self.coded.data.clear();
             self.coded.hull.clear();
             self.coded.lens.clear();
@@ -1298,6 +1310,9 @@ impl Working {
                 // No threshold is expected: every set of every block is
                 // estimated to fit the size.
                 skip.fits = estimated && skip.may_fit && skip.near == 0;
+                if estimated && skip.trust {
+                    skip.expected = skip.near;
+                }
                 self.sketch_at.push(self.sketches.len() as u32);
             }
             // The blocks so far, which both sweeps come to in one order.
@@ -1433,8 +1448,12 @@ impl Working {
                             }
                         };
                     }
+                    // Under a quality cap, a size expected to take every
+                    // pass takes each block's to where the cap ends them:
+                    // the last set of its estimate, whose points end there.
+                    let capped = ht && !ll && skip.fits && floor > 0;
                     // The block's HT sets as its magnitudes alone tell them.
-                    let near = ht && !ll && skip.near > 0 && skip.sets;
+                    let near = ht && !ll && skip.near > 0 && skip.sets || capped;
                     let sketch = ht && (sweep == 0 || near && !estimated);
                     if sketch {
                         if wide {
@@ -1470,18 +1489,28 @@ impl Working {
                         self.sketched.clear();
                         continue;
                     }
-                    // The sets to code: those the block's estimates put
-                    // near the threshold expected.
+                    // The sets to code: the one the block's estimate
+                    // chooses at the threshold expected, or those it puts
+                    // near it.
+                    let trust = skip.trust || capped;
+                    // No point of a block lies below the cap's floor, and
+                    // one that an estimate puts just above may.
+                    let threshold = if trust {
+                        skip.near.max(floor)
+                    } else {
+                        skip.near
+                    };
                     let sets = match near {
                         false => Some((0, u32::MAX)),
                         true if estimated => {
                             let at = self.sketch_at[visited] as usize;
                             let end = self.sketch_at[visited + 1] as usize;
-                            window(self.sketches[at..end].iter().copied(), skip.near)
+                            let points = self.sketches[at..end].iter().copied();
+                            window(points, threshold, trust)
                         }
                         true => {
                             let points = self.sketched.iter().map(|p| (p.passes, p.slope));
-                            window(points, skip.near)
+                            window(points, threshold, trust)
                         }
                     };
                     visited += 1;
@@ -1897,6 +1926,16 @@ struct Skip {
     may_fit: bool,
     /// Whether the tile was coded so.
     fits: bool,
+    /// Whether an HT block is coded as the one set its estimate chooses
+    /// at the threshold expected, rather than as each set near it
+    /// ([`window`]): where the threshold is the one slope targets give,
+    /// or where the encode can see how far from the expected one the
+    /// allocation's comes, and code the blocks again if far.
+    trust: bool,
+    /// The threshold a tile's estimate came to, where its blocks were
+    /// coded on that trust: what the allocation's is held against. 0 for
+    /// none.
+    expected: u16,
 }
 
 impl Skip {
@@ -1918,6 +1957,22 @@ impl Skip {
             image,
             may_fit: false,
             fits: false,
+            // The threshold slopes give is the one the allocation comes to.
+            trust: sets && bound > 0,
+            expected: 0,
+        }
+    }
+
+    /// Whether the last layer's `threshold`, as the allocation came to it,
+    /// is what the tile's blocks were coded for: none, where each was coded
+    /// as its last set alone, and otherwise no further above the expected
+    /// one than [`TRUST_DRIFT`], where each was coded as one set on trust.
+    fn held(&self, threshold: u16) -> bool {
+        if self.fits {
+            // A layer that takes every pass has a threshold of none.
+            threshold == 0
+        } else {
+            self.expected == 0 || threshold <= self.expected.saturating_add(TRUST_DRIFT)
         }
     }
 }
@@ -2436,24 +2491,60 @@ fn lower_bound(forecast: &[u64], budget: u64) -> u16 {
     0
 }
 
+/// How far above the threshold expected the slope of the set a block's
+/// estimate chooses must lie for it to be the one coded on trust
+/// ([`window`]), in 256ths of an octave: three eighths of one. An
+/// estimate's slopes run a fifth to a half of an octave above those of
+/// the sets as coded, so a set chosen by less is one the allocation would
+/// mostly stop before.
+const TRUST_MARGIN: u16 = 96;
+
+/// How far above the threshold expected the allocation's may come before
+/// blocks coded on trust are coded again ([`Skip::held`]): an octave.
+/// Where the estimate holds it comes within half of one either way; where
+/// the sets chosen take more than the size, each block has no shorter one
+/// to fall back to, and the threshold rises by several until whole blocks
+/// go.
+const TRUST_DRIFT: u16 = 256;
+
 /// The HT sets of a block to code, of those its estimated hull gives as
 /// `points`, the passes up to each and its slope, where the last layer's
 /// threshold is expected to be `near`: the first and the last of them.
 /// `None` where no set is worth coding.
 ///
-/// The first is the last set whose slope lies two octaves above the
-/// threshold: the threshold would have to be four times what is expected
-/// for a layer to stop before it. The last is the last whose slope lies no
-/// more than an octave and a half below: with its refinement passes, it
-/// takes the block as far as a threshold near a third of the expected one
-/// would. A block whose every set lies below that is left uncoded.
+/// On `trust`, they are one set: the last whose slope lies above the
+/// threshold, which is the one a layer at that threshold takes, or the
+/// one before it where it lies above by less than [`TRUST_MARGIN`]. With
+/// its refinement passes a set takes the block as far as the next would,
+/// in a few more bytes, so the one before a doubtful choice loses less
+/// than the choice does where it was wrong. A block with none above the
+/// threshold is coded as its first, where that lies within an octave and
+/// a half.
+///
+/// Otherwise the first is the last set whose slope lies two octaves above
+/// the threshold: the threshold would have to be four times what is
+/// expected for a layer to stop before it. The last is the last whose
+/// slope lies no more than an octave and a half below: with its
+/// refinement passes, it takes the block as far as a threshold near a
+/// third of the expected one would. A block whose every set lies below
+/// that is left uncoded.
 fn window(
     points: impl DoubleEndedIterator<Item = (u8, u16)> + Clone,
     near: u16,
+    trust: bool,
 ) -> Option<(u32, u32)> {
     let set = |passes: u8| (u32::from(passes) - 1) / 3;
     let above = near.saturating_add(2 * 256);
     let below = near.saturating_sub(256 + 128);
+    if trust {
+        let mut taken = points.clone().rev().skip_while(|&(_, slope)| slope < near);
+        let (passes, _) = match (taken.next(), taken.next()) {
+            (Some(chosen), Some(before)) if chosen.1 - near < TRUST_MARGIN => before,
+            (Some(chosen), _) => chosen,
+            (None, _) => points.clone().next().filter(|&(_, slope)| slope >= below)?,
+        };
+        return Some((set(passes), set(passes)));
+    }
     let last = points.clone().rev().find(|&(_, slope)| slope >= below)?;
     let first = points.rev().find(|&(_, slope)| slope > above);
     Some((first.map_or(0, |(passes, _)| set(passes)), set(last.0)))
