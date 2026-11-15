@@ -871,6 +871,14 @@ impl Reader<'_, '_> {
             {
                 // The data ends inside what may be an SOP marker segment.
                 return self.cut_data(start);
+            } else if !part.whole && rest.is_empty() {
+                // The data ends where the packet begins, and does not say
+                // whether an SOP marker segment begins it. A packet whose
+                // header is packed elsewhere is read as it stands, as one
+                // with none; a longer prefix may hold the marker segment,
+                // and reads again from here, or it would take the segment
+                // for a later packet's data.
+                self.reread_from(start);
             }
         }
 
