@@ -284,7 +284,7 @@ const SKETCH_EMPTY: f64 = 0.25;
 /// a value known to the plane; one not yet significant takes none, and
 /// leaves its square. A quad that holds a significant sample takes a
 /// codeword, and one that holds none next to nothing.
-pub(crate) fn sketch<M: Magnitude>(job: &Job<'_, M>, passes: &mut Vec<PassOut>) {
+pub(crate) fn sketch<M: Magnitude>(level: Level, job: &Job<'_, M>, passes: &mut Vec<PassOut>) {
     let (w, h) = (job.width, job.height);
     if job.planes == 0 || job.passes == 0 || w == 0 || h == 0 {
         return;
@@ -295,7 +295,7 @@ pub(crate) fn sketch<M: Magnitude>(job: &Job<'_, M>, passes: &mut Vec<PassOut>) 
     // widest magnitude of each bit length.
     let narrow = M::narrow(job.data).filter(|_| job.planes + job.frac <= fast::MAX_BITS);
     let (count, widest, squares, quads) = match narrow {
-        Some(data) => fast::tally(data, w, h, job.frac, job.reversible),
+        Some(data) => fast::tally(level, data, w, h, job.frac, job.reversible),
         None => tally(job),
     };
     let before: f64 = squares.iter().sum();

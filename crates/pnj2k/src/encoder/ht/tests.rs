@@ -1003,6 +1003,100 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
     assert!(zeros.iter().all(|&(m, _)| m == 0));
 }
 
+/// What the tally of a block is, a sample at a time: each magnitude's
+/// bit length above its fraction bits, the widest of its quad, and the
+/// square of twice its value.
+fn plain_tally(
+    data: &[u32],
+    w: usize,
+    h: usize,
+    frac: u32,
+    reversible: bool,
+) -> ([u32; 65], [u32; 65], [f64; 65], [u32; 65]) {
+    let half = u32::from(!reversible);
+    let (mut count, mut widest, mut quads) = ([0u32; 65], [0u32; 65], [0u32; 65]);
+    let mut sums = [0u128; 33];
+    let length = |sample: u32| (32 - ((sample & !NEG) >> frac).leading_zeros()) as usize;
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let places = [(x, y), (x, y + 1), (x + 1, y), (x + 1, y + 1)];
+            let quad: Vec<u32> = places
+                .iter()
+                .filter(|&&(x, y)| x < w && y < h)
+                .map(|&(x, y)| data[y * w + x])
+                .collect();
+            let most = quad.iter().map(|&sample| length(sample)).max().unwrap();
+            quads[most] += 1;
+            for &sample in &quad {
+                let magnitude = u128::from(sample & !NEG);
+                let value = if magnitude == 0 {
+                    0
+                } else {
+                    2 * magnitude + u128::from(half)
+                };
+                count[length(sample)] += 1;
+                widest[length(sample)] += most as u32;
+                sums[length(sample)] += value * value;
+            }
+        }
+    }
+    let mut squares = [0f64; 65];
+    for (square, sum) in squares.iter_mut().zip(sums) {
+        *square = sum as f64 * 0.5f64.powi(2 * frac as i32 + 2);
+    }
+    (count, widest, squares, quads)
+}
+
+/// The tally a block's sets are estimated from is what its plain form
+/// gives, to the last bit of each sum of squares, at every instruction
+/// set level: for blocks of every shape a code-block has, odd sides and
+/// single rows and columns among them, sparse and full, of magnitudes of
+/// every width these passes take.
+#[test]
+fn the_tally_is_its_plain_form() {
+    let mut rng = Rng(4242);
+    let shapes = [
+        (1, 1),
+        (1, 9),
+        (9, 1),
+        (2, 2),
+        (3, 5),
+        (8, 7),
+        (33, 64),
+        (64, 33),
+        (64, 64),
+        (1024, 4),
+        (4, 1024),
+        (341, 12),
+    ];
+    for level in levels() {
+        for (w, h) in shapes {
+            for bits in [1, 7, 13, 22, fast::MAX_BITS] {
+                for sparse in [1, 3, 40] {
+                    let data = block(&mut rng, w, h, bits, sparse);
+                    for (frac, reversible) in [(0, true), (6, false), (0, false)] {
+                        let at = format!("{level:?}, {w}x{h}, {bits} bits, 1 in {sparse}, {frac}");
+                        let tally = fast::tally(level, &data, w, h, frac, reversible);
+                        let plain = plain_tally(&data, w, h, frac, reversible);
+                        assert_eq!(tally.0, plain.0, "{at}");
+                        assert_eq!(tally.1, plain.1, "{at}");
+                        assert_eq!(tally.2.map(f64::to_bits), plain.2.map(f64::to_bits), "{at}");
+                        assert_eq!(tally.3, plain.3, "{at}");
+                    }
+                }
+            }
+        }
+    }
+    // The widest magnitudes there are, every sample of a block.
+    let data = vec![(1u32 << fast::MAX_BITS) - 1; 4096];
+    let tally = fast::tally(Level::new(), &data, 64, 64, 6, false);
+    let plain = plain_tally(&data, 64, 64, 6, false);
+    assert_eq!(tally.0, plain.0);
+    assert_eq!(tally.1, plain.1);
+    assert_eq!(tally.2.map(f64::to_bits), plain.2.map(f64::to_bits));
+    assert_eq!(tally.3, plain.3);
+}
+
 /// The estimate of a block's HT sets against the sets coded: the error
 /// each removes to within a twentieth, and its bytes within a factor of
 /// two, for blocks of noise, of a smooth field, of a few large magnitudes
@@ -1035,7 +1129,7 @@ fn a_sketch_is_near_what_is_coded() {
             let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
             coder.code(&job, false, EVERY, false, &mut out, &mut passes, &mut sets);
             let mut sketch = Vec::new();
-            super::sketch(&job, &mut sketch);
+            super::sketch(Level::new(), &job, &mut sketch);
             assert_eq!(sketch.len(), passes.len());
             let (mut removed, mut coded) = (0.0, 0.0);
             for set in 0..planes as usize {

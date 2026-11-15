@@ -383,6 +383,40 @@ fn squares<S: Simd>(
     sum as i128
 }
 
+/// The tallies of the samples at one place of their quads, by the bit
+/// length of each sample's magnitude: how many there are, in the upper
+/// half of each number, with the bit lengths of the widest of their quads
+/// summed in the lower; and the squares of twice their values, the lower
+/// and the upper halves of the squares summed apart. A block's 4096
+/// samples leave each sum its half.
+#[derive(Clone, Copy)]
+struct Tally {
+    counts: [u64; 64],
+    low: [u64; 64],
+    high: [u64; 64],
+}
+
+impl Tally {
+    const NONE: Self = Self {
+        counts: [0; 64],
+        low: [0; 64],
+        high: [0; 64],
+    };
+
+    /// Adds `sample`, of a magnitude `length` bits long above its fraction
+    /// bits, in a quad whose widest is `most` bits long.
+    #[inline(always)]
+    fn add(&mut self, sample: u32, length: usize, most: usize, half: u32) {
+        let magnitude = sample & !NEG;
+        let value = u64::from(2 * magnitude + half) * u64::from(magnitude != 0);
+        let square = value * value;
+        let at = length & 63;
+        self.counts[at] += 1 << 32 | most as u64;
+        self.low[at] += square & 0xFFFF_FFFF;
+        self.high[at] += square >> 32;
+    }
+}
+
 /// What [`sketch`](super::sketch) estimates a block's sets from, for
 /// magnitudes these passes take, `w` to a row with `frac` fraction bits:
 /// for the magnitudes of each bit length above the fraction bits, how
@@ -390,7 +424,28 @@ fn squares<S: Simd>(
 /// and the squares of their values in steps squared; and how many quads
 /// have a widest magnitude of each bit length. The squares are summed in
 /// integers, twice a value with its fraction bits being a whole number.
+///
+/// A sum by bit length is a place in memory that one sample after another
+/// adds to, and a sample that adds to the place the one before it did
+/// waits for it. So each of a quad's four samples adds to sums of its
+/// own, which a sample waits for a quad later, and the four are added
+/// together at the end.
 pub(super) fn tally(
+    level: Level,
+    data: &[u32],
+    w: usize,
+    h: usize,
+    frac: u32,
+    reversible: bool,
+) -> ([u32; 65], [u32; 65], [f64; 65], [u32; 65]) {
+    // No vector code: the level's instructions, which count a magnitude's
+    // bits in one.
+    dispatch!(level, _simd => tally_at(data, w, h, frac, reversible))
+}
+
+/// [`tally`], with whatever instructions it is compiled for.
+#[inline(always)]
+fn tally_at(
     data: &[u32],
     w: usize,
     h: usize,
@@ -398,39 +453,55 @@ pub(super) fn tally(
     reversible: bool,
 ) -> ([u32; 65], [u32; 65], [f64; 65], [u32; 65]) {
     let half = u32::from(!reversible);
-    let (mut count, mut widest, mut quads) = ([0u32; 65], [0u32; 65], [0u32; 65]);
-    let mut sums = [0u128; 33];
+    let length = |sample: u32| (32 - ((sample & !NEG) >> frac).leading_zeros()) as usize;
+    let mut places = [Tally::NONE; 4];
+    let mut quads = [0u32; 65];
+    // A quad of fewer than four samples, at the block's right or bottom.
+    let part = |places: &mut [Tally; 4], quads: &mut [u32; 65], samples: &[u32]| {
+        let most = samples.iter().map(|&sample| length(sample)).max();
+        let most = most.unwrap_or(0);
+        quads[most & 63] += 1;
+        for (place, &sample) in places.iter_mut().zip(samples) {
+            place.add(sample, length(sample), most, half);
+        }
+    };
     let mut rows = data[..w * h].chunks(w);
     while let Some(upper) = rows.next() {
-        let lower = rows.next().unwrap_or(&[]);
-        for x in (0..w).step_by(2) {
-            let quad = [
-                upper.get(x),
-                lower.get(x),
-                upper.get(x + 1),
-                lower.get(x + 1),
-            ];
-            let length = |sample: &u32| (32 - ((sample & !NEG) >> frac).leading_zeros()) as usize;
-            let most = quad.iter().flatten().map(|&sample| length(sample)).max();
-            let most = most.unwrap_or(0);
-            quads[most] += 1;
-            for &sample in quad.iter().flatten() {
-                let (length, magnitude) = (length(sample), sample & !NEG);
-                let value = u64::from(if magnitude == 0 {
-                    0
-                } else {
-                    2 * magnitude + half
-                });
-                count[length] += 1;
-                widest[length] += most as u32;
-                sums[length] += u128::from(value * value);
+        let (uppers, last) = upper.as_chunks::<2>();
+        let Some(lower) = rows.next() else {
+            for pair in uppers {
+                part(&mut places, &mut quads, pair);
+            }
+            if !last.is_empty() {
+                part(&mut places, &mut quads, last);
+            }
+            continue;
+        };
+        let (lowers, below) = lower.as_chunks::<2>();
+        for (u, l) in uppers.iter().zip(lowers) {
+            let samples = [u[0], l[0], u[1], l[1]];
+            let lengths = samples.map(length);
+            let most = lengths[0].max(lengths[1]).max(lengths[2].max(lengths[3]));
+            quads[most & 63] += 1;
+            for ((place, sample), length) in places.iter_mut().zip(samples).zip(lengths) {
+                place.add(sample, length, most, half);
             }
         }
+        if let ([u], [l]) = (last, below) {
+            part(&mut places, &mut quads, &[*u, *l]);
+        }
     }
-    let mut squares = [0f64; 65];
+    let (mut count, mut widest, mut squares) = ([0u32; 65], [0u32; 65], [0f64; 65]);
     let steps = 0.5f64.powi(2 * frac as i32 + 2);
-    for (square, sum) in squares.iter_mut().zip(sums) {
-        *square = sum as f64 * steps;
+    for length in 0..=32 {
+        let counts: u64 = places.iter().map(|place| place.counts[length]).sum();
+        count[length] = (counts >> 32) as u32;
+        widest[length] = counts as u32;
+        let sum: u128 = places
+            .iter()
+            .map(|place| (u128::from(place.high[length]) << 32) + u128::from(place.low[length]))
+            .sum();
+        squares[length] = sum as f64 * steps;
     }
     (count, widest, squares, quads)
 }

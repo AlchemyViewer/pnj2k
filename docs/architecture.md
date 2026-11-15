@@ -627,8 +627,10 @@ A layer takes one set of a block, so the sets above and below it are
 wasted work. Where every layer has a size, a first sweep estimates each
 block's sets from its magnitudes alone (`ht::sketch`): a set's bytes from
 the bit lengths of each quad's widest magnitude, and its error from the
-magnitudes each plane leaves insignificant. The estimates tell the
-threshold the last layer will come to.
+magnitudes each plane leaves insignificant. Both are sums by bit length
+that one sample after another adds to, and each of a quad's four samples
+adds to sums of its own, so that none waits on the sample before it. The
+estimates tell the threshold the last layer will come to.
 
 One tile's blocks are then each coded as one set, on trust (`window`):
 the set a layer at that threshold takes of the block's estimated ones,

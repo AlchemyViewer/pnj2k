@@ -1457,9 +1457,9 @@ impl Working {
                     let sketch = ht && (sweep == 0 || near && !estimated);
                     if sketch {
                         if wide {
-                            ht::sketch(&job!(&*self.wide), &mut self.passes);
+                            ht::sketch(self.level, &job!(&*self.wide), &mut self.passes);
                         } else {
-                            ht::sketch(&job!(&*self.quantised), &mut self.passes);
+                            ht::sketch(self.level, &job!(&*self.quantised), &mut self.passes);
                         }
                         self.lens.clear();
                         self.lens.extend(self.passes.iter().map(|p| p.len));
