@@ -9,13 +9,16 @@
 //! ([`Raw`]); when the pass is over they are stuffed into the packer,
 //! seven bytes at a time where none of the seven is one a bit follows.
 //!
-//! The cleanup pass makes ready a row of quads at a time, ahead of the
-//! quads, which are then coded one by one: sixteen samples at once, each
-//! sample's exponent and the value its magnitude and sign are coded as,
-//! and each quad's largest exponent and the largest above it; and for
-//! the whole row, as words of four bits a quad, which samples are
-//! significant, which reach the quad's largest exponent, and the quads'
-//! contexts.
+//! The cleanup pass takes a row of quads in three steps, so that no step
+//! waits on what another keeps. Sixteen samples at once, it makes ready
+//! each sample's exponent and the value its magnitude and sign are coded
+//! as, and each quad's bound and residual; and for the whole row, as
+//! words of four bits a quad, which samples are significant, which reach
+//! their quad's bound, and the quads' contexts. The quads are then coded
+//! one by one into the VLC bit-stream, a pair's codewords and residuals
+//! together, their MEL symbols going into a word that the MEL coder takes
+//! when the row is done. Last, the bits each sample has in the MagSgn
+//! bit-stream are made sixteen samples at once and put a quad at a time.
 //!
 //! The significance propagation and magnitude refinement passes read no
 //! sample. Which samples are significant, which have the plane's bit set
@@ -620,17 +623,20 @@ fn cleanup_at<S: Simd>(
     // The four bits the VLC byte-stream begins with, beside the suffix
     // length.
     vlc.put(15, 4);
-    let zero = u32x16::splat(simd, 0);
+    let (zero, one) = (u32x16::splat(simd, 0), u32x16::splat(simd, 1));
+    let none = u32x8::splat(simd, 0);
     // The exponents of the row of samples above a row of quads and of
     // its own lower samples, a column of none before the first and
     // zeros after the last.
     let mut lines = [[0u32; SIDE + 20]; 2];
     // The values the samples of the quads' two rows are coded as; each
-    // quad's largest exponent; and one less than the largest of the four
-    // samples above it and beside those, or 1.
+    // quad's bound, the most bits a sample of it has, and its residual,
+    // the bound less the predictor; and the samples whose top bit a
+    // quad's codeword tells, which the quads' loop leaves for their bits.
     let mut values = [[0u32; SIDE]; 2];
-    let mut mosts = [0u32; SIDE / 2];
-    let mut predictors = [0u32; SIDE / 2];
+    let mut bounds = [0u32; SIDE / 2];
+    let mut residuals = [0u32; SIDE / 2];
+    let mut tolds = [0u32; SIDE / 2];
     // The significance patterns of the row of quads above.
     let mut north = 0u128;
     *significant = [0; SIDE];
@@ -644,8 +650,9 @@ fn cleanup_at<S: Simd>(
         };
         let upper = &data[2 * qy * w..][..w];
         let lower = (2 * qy + 1 < h).then(|| &data[(2 * qy + 1) * w..][..w]);
-        // The samples that are significant, and those that have their
-        // quad's largest exponent, in the quads' upper row and its lower.
+        // The samples that are significant, and those that reach their
+        // quad's bound where it lies above the predictor, the whole EMB
+        // pattern, in the quads' upper row and its lower.
         let (mut rows, mut reach) = ([0u64; 2], [0u64; 2]);
         for i in 0..w.div_ceil(16) {
             let at = 16 * i;
@@ -659,25 +666,43 @@ fn cleanup_at<S: Simd>(
             value.store_slice(&mut values[0][at..at + 16]);
             other.store_slice(&mut values[1][at..at + 16]);
             deeper.store_slice(&mut below[at + 1..at + 17]);
-            // The largest exponent of each quad, in each of its columns.
+            // The largest exponent of each quad.
             let (left, right) = exponent.max(deeper).split();
             let (even, odd) = left.deinterleave(right);
             let most = even.max(odd);
-            most.store_slice(&mut mosts[at / 2..at / 2 + 8]);
-            let (left, right) = most.interleave(most);
-            let most = left.combine(right);
-            rows[0] |= on.to_bitmask() << at;
-            rows[1] |= under.to_bitmask() << at;
-            reach[0] |= exponent.simd_eq(most).to_bitmask() << at;
-            reach[1] |= deeper.simd_eq(most).to_bitmask() << at;
-            // The predictor (T.814 Equation 5), from the exponents of
-            // the four samples above a quad and beside those.
+            // The predictor (T.814 Equation 5): for a quad of more than
+            // one significant sample, one less than the largest exponent
+            // of the four samples above it and beside those, and 1 at
+            // least.
             let near = u32x16::from_slice(simd, &above[at..at + 16])
                 .max(u32x16::from_slice(simd, &above[at + 2..at + 18]));
             let (left, right) = near.split();
             let (even, odd) = left.deinterleave(right);
             let around = even.max(odd).max(u32x8::splat(simd, 2)) - 1;
-            around.store_slice(&mut predictors[at / 2..at / 2 + 8]);
+            let ones = on.select(one, zero) + under.select(one, zero);
+            let (left, right) = ones.split();
+            let (even, odd) = left.deinterleave(right);
+            let several = ((even + odd) >> 1).simd_ne(none);
+            let predictor = several.select(around, u32x8::splat(simd, 1));
+            let bound = most.max(predictor);
+            let residual = bound - predictor;
+            bound.store_slice(&mut bounds[at / 2..at / 2 + 8]);
+            residual.store_slice(&mut residuals[at / 2..at / 2 + 8]);
+            // Each of a quad's columns, with its largest exponent, and
+            // every bit where it has a residual.
+            let (left, right) = most.interleave(most);
+            let most = left.combine(right);
+            let over = residual
+                .simd_ne(none)
+                .select(u32x8::splat(simd, u32::MAX), none);
+            let (left, right) = over.interleave(over);
+            let over = left.combine(right);
+            rows[0] |= on.to_bitmask() << at;
+            rows[1] |= under.to_bitmask() << at;
+            let reaches = exponent.simd_eq(most).select(over, zero).simd_ne(zero);
+            reach[0] |= reaches.to_bitmask() << at;
+            let reaches = deeper.simd_eq(most).select(over, zero).simd_ne(zero);
+            reach[1] |= reaches.to_bitmask() << at;
         }
         significant[2 * qy] = rows[0];
         if lower.is_some() {
@@ -686,63 +711,123 @@ fn cleanup_at<S: Simd>(
         // A quad's samples run down its first column and then its
         // second.
         let patterns = interleave(rows[0], rows[1]);
-        let (mut pattern, mut reaching) = (patterns, interleave(reach[0], reach[1]));
-        let mut context = contexts(qy == 0, north, patterns);
+        let reaches = interleave(reach[0], reach[1]);
+        let around = contexts(qy == 0, north, patterns);
         north = patterns;
-        let mut qx = 0;
-        while qx < qw {
-            // A quad with no significant sample and none around it is a
-            // MEL symbol of zero and nothing else: it has no codeword, no
-            // residual and no magnitude. So are the pairs of a run of them,
-            // which most of a block's quads are in at a plane well above
-            // its last.
-            let empty = ((pattern | context).trailing_zeros() as usize / 4).min(qw - qx) & !1;
-            if empty > 0 {
-                mel.zeros(empty as u32);
-                let past = 4 * empty as u32;
-                // A whole row of them is every bit the words have.
-                (pattern, reaching, context) = match past {
-                    128.. => (0, 0, 0),
-                    _ => (pattern >> past, reaching >> past, context >> past),
-                };
+        // The row's MEL symbols, the first the lowest bit, and how many
+        // they are: one for a quad with nothing around it and one for a
+        // pair of the first row, 48 at most. The MEL coder takes them when
+        // the row is done, so that the quads do not wait on it.
+        let (mut symbols, mut count) = (0u64, 0u32);
+        // Sixteen quads at a time, whose four bits each are a word.
+        for from in (0..qw).step_by(16) {
+            let to = (from + 16).min(qw);
+            let mut pattern = (patterns >> (4 * from)) as u64;
+            let mut reaching = (reaches >> (4 * from)) as u64;
+            let mut context = (around >> (4 * from)) as u64;
+            let mut qx = from;
+            while qx < to {
+                // A quad with no significant sample and none around it is
+                // a MEL symbol of zero and nothing else: it has no
+                // codeword, no residual and no magnitude. So are the pairs
+                // of a run of them, which most of a block's quads are in
+                // at a plane well above its last. A run of none is passed
+                // over as any other is, with no branch taken on it.
+                let empty = ((pattern | context).trailing_zeros() as usize / 4).min(to - qx) & !1;
+                count += empty as u32;
                 qx += empty;
+                if qx >= to {
+                    break;
+                }
+                // Fewer than sixteen of them, and so not every bit the
+                // words have.
+                let past = 4 * empty as u32;
+                (pattern, reaching, context) = (pattern >> past, reaching >> past, context >> past);
+                let pair = (to - qx).min(2);
+                let mut residual = [0u32; 2];
+                // The pair's bits in the VLC bit-stream: the quads'
+                // codewords and then their residuals, 30 at most.
+                let (mut code, mut length) = (0u64, 0u32);
+                for (i, residual) in residual.iter_mut().enumerate().take(pair) {
+                    let quad = qx + i;
+                    let (rho, emb) = (pattern as u32 & 15, reaching as u32 & 15);
+                    let around = context as u32 & 7;
+                    let word = u32::from(table[(around << 8 | rho << 4 | emb) as usize]);
+                    symbols |= u64::from(around == 0 && rho != 0) << count;
+                    count += u32::from(around == 0);
+                    code |= u64::from(word & 0x7F) << length;
+                    length += word >> 8 & 7;
+                    tolds[quad] = word >> 12;
+                    *residual = residuals[quad];
+                    (pattern, reaching, context) = (pattern >> 4, reaching >> 4, context >> 4);
+                }
+                // The residuals (T.814 7.3.6): in the first row, a MEL
+                // symbol says of two that are not 0 whether both are above
+                // 2, and they are then coded from 2 up; if not, and the
+                // first is above 2, the second is 1 or 2 and takes one bit.
+                let both = qy == 0 && residual[0] > 0 && residual[1] > 0;
+                let above_two = both && residual[0] > 2 && residual[1] > 2;
+                symbols |= u64::from(above_two) << count;
+                count += u32::from(both);
+                let less = if above_two { 2 } else { 0 };
+                let [first, mut second] =
+                    residual.map(|u| u32::from(RESIDUAL[(u - less) as usize]));
+                if both && !above_two && residual[0] > 2 {
+                    // One bit and no suffix.
+                    second = (residual[1] - 1) | 1 << 3;
+                }
+                // Both quads' prefixes, then their suffixes: 16 bits at
+                // most.
+                let prefixes = [first >> 3 & 3, second >> 3 & 3];
+                let suffixes = first >> 5 & 31 | (second >> 5 & 31) << (first >> 10);
+                let bits = first & 7
+                    | (second & 7) << prefixes[0]
+                    | suffixes << (prefixes[0] + prefixes[1]);
+                code |= u64::from(bits) << length;
+                length += prefixes[0] + prefixes[1] + (first >> 10) + (second >> 10);
+                vlc.put_wide(code, length);
+                qx += 2;
+            }
+        }
+        mel.symbols(symbols, count);
+        // The bits each sample has in the MagSgn bit-stream: its quad's
+        // bound, less one where the codeword tells its top bit, and none
+        // where it is not significant. A quad's four run down its first
+        // column and then its second.
+        let mut fields = [[0u32; 16]; 4];
+        for at in (0..w).step_by(16) {
+            let (upper, under) = (rows[0] >> at & 0xFFFF, rows[1] >> at & 0xFFFF);
+            if upper | under == 0 {
                 continue;
             }
-            let pair = (qw - qx).min(2);
-            let mut residual = [0u32; 2];
-            for (i, residual) in residual.iter_mut().enumerate().take(pair) {
-                let quad = qx + i;
-                let rho = pattern as u32 & 15;
-                let most = mosts[quad];
-                let predictor = if rho & rho.wrapping_sub(1) != 0 {
-                    predictors[quad]
-                } else {
-                    1
-                };
-                let bound = most.max(predictor);
-                let u = bound - predictor;
-                // The whole EMB pattern: the samples that reach the
-                // bound, where it lies above the predictor.
-                let emb = if u > 0 { reaching as u32 & 15 } else { 0 };
-                let around = context as u32 & 7;
-                let word = u32::from(table[(around << 8 | rho << 4 | emb) as usize]);
-                if around == 0 {
-                    mel.symbol(rho != 0);
-                }
-                vlc.put(word & 0x7F, word >> 8 & 7);
-                let known = word >> 12;
-                // The bits each sample has in the MagSgn bit-stream: the
-                // bound, less one where the codeword tells its top bit,
-                // and none where it is not significant.
-                let mut samples = [(0, 0); 4];
-                for (j, sample) in samples.iter_mut().enumerate() {
-                    let on = (rho >> j & 1).wrapping_neg();
-                    let bits = (bound - (known >> j & 1)) & on;
-                    let value = values[j & 1][2 * quad + (j >> 1)];
-                    *sample = (value & ((1 << bits) - 1), bits);
-                }
-                if bound <= 14 {
-                    // The four together are 56 bits at most.
+            let first = at / 2;
+            let bound = u32x8::from_slice(simd, &bounds[first..first + 8]);
+            let (left, right) = bound.interleave(bound);
+            let bound = left.combine(right);
+            let told = u32x8::from_slice(simd, &tolds[first..first + 8]);
+            let bit = u32x8::splat(simd, 1);
+            let (left, right) = (told & bit).interleave(told >> 2 & bit);
+            let above = bound - left.combine(right);
+            let (left, right) = (told >> 1 & bit).interleave(told >> 3);
+            let below = bound - left.combine(right);
+            let above = mask32x16::from_bitmask(simd, upper).select(above, zero);
+            let below = mask32x16::from_bitmask(simd, under).select(below, zero);
+            let [uppers, unders] = &values;
+            let value = u32x16::from_slice(simd, &uppers[at..at + 16]) & ((one << above) - one);
+            let other = u32x16::from_slice(simd, &unders[at..at + 16]) & ((one << below) - one);
+            value.store_slice(&mut fields[0]);
+            above.store_slice(&mut fields[1]);
+            other.store_slice(&mut fields[2]);
+            below.store_slice(&mut fields[3]);
+            for x in (0..(w - at).min(16)).step_by(2) {
+                let samples = [
+                    (fields[0][x], fields[1][x]),
+                    (fields[2][x], fields[3][x]),
+                    (fields[0][x + 1], fields[1][x + 1]),
+                    (fields[2][x + 1], fields[3][x + 1]),
+                ];
+                let all = samples[0].1 + samples[1].1 + samples[2].1 + samples[3].1;
+                if all <= 56 {
                     let (mut bits, mut len) = (0, 0);
                     for (value, more) in samples {
                         bits |= u64::from(value) << len;
@@ -754,33 +839,7 @@ fn cleanup_at<S: Simd>(
                         magsgn.put(value, bits);
                     }
                 }
-                *residual = u;
-                (pattern, reaching, context) = (pattern >> 4, reaching >> 4, context >> 4);
             }
-            // The residuals (T.814 7.3.6): in the first row, a MEL symbol
-            // says of two that are not 0 whether both are above 2, and
-            // they are then coded from 2 up; if not, and the first is
-            // above 2, the second is 1 or 2 and takes one bit.
-            let both = qy == 0 && residual[0] > 0 && residual[1] > 0;
-            let code = |u: u32| u32::from(RESIDUAL[u as usize]);
-            let mut codes = [code(residual[0]), code(residual[1])];
-            if both {
-                let above_two = residual[0] > 2 && residual[1] > 2;
-                mel.symbol(above_two);
-                if above_two {
-                    codes = [code(residual[0] - 2), code(residual[1] - 2)];
-                } else if residual[0] > 2 {
-                    // One bit and no suffix.
-                    codes[1] = (residual[1] - 1) | 1 << 3;
-                }
-            }
-            // Both quads' prefixes, then their suffixes: 16 bits at most.
-            let [first, second] = codes;
-            let (one, other) = (first >> 3 & 3, second >> 3 & 3);
-            let suffixes = first >> 5 & 31 | (second >> 5 & 31) << (first >> 10);
-            let bits = first & 7 | (second & 7) << one | suffixes << (one + other);
-            vlc.put(bits, one + other + (first >> 10) + (second >> 10));
-            qx += 2;
         }
     }
     (magsgn.end(), vlc.end())

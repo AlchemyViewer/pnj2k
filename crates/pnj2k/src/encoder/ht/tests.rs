@@ -1043,6 +1043,42 @@ fn a_run_of_mel_zeros_is_its_symbols() {
     }
 }
 
+/// A word of symbols through the MEL coder is the bytes its symbols give
+/// one at a time, however many they are and whatever was coded before.
+#[test]
+fn a_word_of_mel_symbols_is_its_symbols() {
+    let mut rng = Rng(78);
+    for _ in 0..200 {
+        let (mut word, mut each) = (Mel::default(), Mel::default());
+        word.clear();
+        each.clear();
+        for _ in 0..rng.below(40) {
+            // No symbols, a few, and all a word holds; mostly zeros, as a
+            // row's are, or as many ones as not.
+            let n = match rng.below(4) {
+                0 => 0,
+                1 => rng.below(8),
+                2 => rng.below(65),
+                _ => 64,
+            } as u32;
+            let symbols = match rng.below(3) {
+                0 => rng.next(),
+                1 => rng.next() & rng.next() & rng.next(),
+                _ => 0,
+            };
+            word.symbols(symbols, n);
+            for i in 0..n {
+                each.symbol(symbols >> i & 1 != 0);
+            }
+            assert_eq!(
+                (word.k, word.run, word.threshold, word.room, word.tmp),
+                (each.k, each.run, each.threshold, each.room, each.tmp)
+            );
+        }
+        assert_eq!(word.out, each.out);
+    }
+}
+
 /// A stripe's bits column by column are each column's four rows together,
 /// at every instruction set level and from any column.
 #[test]

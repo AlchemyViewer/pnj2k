@@ -196,6 +196,22 @@ impl Mel {
         self.threshold = 1 << MEL_E[self.k];
     }
 
+    /// Codes the `n` symbols of `symbols`, 64 at most, the first its lowest
+    /// bit, as [`symbol`](Self::symbol) does one after another.
+    fn symbols(&mut self, mut symbols: u64, mut n: u32) {
+        loop {
+            let zeros = symbols.trailing_zeros().min(n);
+            self.zeros(zeros);
+            n -= zeros;
+            if n == 0 {
+                return;
+            }
+            self.symbol(true);
+            symbols >>= zeros + 1;
+            n -= 1;
+        }
+    }
+
     /// Codes `n` symbols of zero, as [`symbol`](Self::symbol) does one
     /// after another: a run of them is a bit each time it fills.
     #[inline]
