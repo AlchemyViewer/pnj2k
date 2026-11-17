@@ -320,11 +320,12 @@ pub enum Warning {
     },
     /// An HT code-block's data is not as T.814 clause 7 has it.
     ///
-    /// Its cleanup segment is too short or too long, gives an impossible
-    /// length for its MEL and VLC byte-streams, or runs out of bits; a
-    /// magnitude is wider than the code-block's bit-planes; or the passes
-    /// that hold its first bytes do not end with a cleanup pass. T.814 gives
-    /// such data no meaning, and the code-block's coefficients are all zero.
+    /// Its cleanup segment is too short or too long, or gives an impossible
+    /// length for its MEL and VLC byte-streams; its VLC or MagSgn
+    /// bit-stream runs out; a magnitude is wider than the code-block's
+    /// bit-planes; or the passes that hold its first bytes do not end with
+    /// a cleanup pass. T.814 gives such data no meaning, and the
+    /// code-block's coefficients are all zero.
     BadHtCodeBlock {
         /// The tile.
         tile: u32,

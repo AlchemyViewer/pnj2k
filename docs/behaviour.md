@@ -349,10 +349,13 @@ In lenient mode:
   set before it that is takes its place, and with none the code-block's
   coefficients are all zero (`Warning::BadHtCodeBlock` either way): a
   cleanup segment too short or too long, or whose last two bytes give an
-  impossible length for its MEL and VLC byte-streams; a bit-stream that
-  runs out; a magnitude wider than the code-block's bit-planes; or first
-  bytes in passes that do not end with a cleanup pass. T.814 gives such
-  data no meaning, and what part of it decoded is not kept. HT
+  impossible length for its MEL and VLC byte-streams; a VLC or MagSgn
+  bit-stream that runs out; a magnitude wider than the code-block's
+  bit-planes; or first bytes in passes that do not end with a cleanup
+  pass. T.814 gives such data no meaning, and what part of it decoded is
+  not kept. The MEL bit-stream reads ones past its bytes, and a
+  refinement segment's bit-streams zeros, as 7.1.3, 7.1.5 and 7.1.6 have
+  them, and neither is damage. HT
   code-blocks that neither Rsiz's bit 14 nor a CAP marker segment
   declares (T.814 A.2, A.3) are decoded all the same
   (`Warning::HtNotDeclared`). A CPF marker segment's corresponding

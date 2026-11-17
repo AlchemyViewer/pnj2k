@@ -516,10 +516,8 @@ impl Needs {
             // An HT code-block goes to the generic decoder where the
             // specialised one does not decode it, so it takes room in both.
             let bytes = tier1::ht::copy_room(self.bytes);
-            room.add(w, h, bytes, self.segments, false);
-            if tier1::ht::goes_fast(w, h, planes) {
-                room.add(w, h, bytes, self.segments, true);
-            }
+            let fast = tier1::ht::goes_fast(w, h, planes);
+            room.add_ht(w, h, bytes, self.segments, fast);
             return;
         }
         let fast = tier1::goes_fast(w, h, style, planes, self.one_segment);

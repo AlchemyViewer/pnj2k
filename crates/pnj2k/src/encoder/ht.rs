@@ -777,6 +777,15 @@ impl Coder {
         let suffix = mel.out.len() + vlc.out.len();
         let len = out.len();
         debug_assert!(len - from >= 2 && len - from < 65535 && (2..=4079).contains(&suffix));
+        // The second-last byte's high four bits are the VLC bit-stream's
+        // first, and never all ones: the packer begins as after a byte
+        // above 0x8F, so the bit after three ones is a stuffed 0, and a
+        // byte it shares with the MEL's is not 0xFF. So no suffix length
+        // makes a marker of the two bytes that hold it.
+        debug_assert!(
+            out[len - 2] >> 4 != 15,
+            "a VLC byte-stream that begins with four ones"
+        );
         out[len - 1] = (suffix >> 4) as u8;
         out[len - 2] = out[len - 2] & 0xF0 | (suffix & 15) as u8;
     }

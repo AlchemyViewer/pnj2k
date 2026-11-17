@@ -563,6 +563,12 @@ pub(crate) fn words(w: usize, h: usize) -> usize {
     (h.div_ceil(4) + 2) * (w + 2) + 64
 }
 
+/// The quads of two by two samples a block of `w` by `h` samples has, a
+/// word for each of which an HT code-block takes ([`Fast::lend`]).
+pub(crate) fn quads(w: usize, h: usize) -> usize {
+    w.div_ceil(2) * h.div_ceil(2)
+}
+
 /// The entries of a refinement pass's list that a group's samples are
 /// written into, which is as many as a group has samples: the list has so
 /// many from where a group's begin, checked once for the group, and each
@@ -607,7 +613,7 @@ impl Fast {
     /// Neither is cleared.
     pub(super) fn lend(&mut self, w: usize, h: usize) -> (&mut [u32], &mut [u32]) {
         grow(&mut self.mags, w * h);
-        grow(&mut self.words, w.div_ceil(2) * h.div_ceil(2));
+        grow(&mut self.words, quads(w, h));
         self.width = w;
         self.height = h;
         (&mut self.mags[..w * h], &mut self.words)

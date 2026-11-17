@@ -241,6 +241,29 @@ impl Room {
         self.segments = self.segments.max(segments);
     }
 
+    /// Takes in an HT code-block of `width` by `height` samples whose
+    /// codewords a decoder copies into `bytes` bytes, of `segments`
+    /// codeword segments. The generic decoder decodes it where the
+    /// specialised one does not, so it takes room in both where `fast`
+    /// says the specialised one takes it ([`ht::goes_fast`]): there its
+    /// rows and a word for each quad, and no list, which the HT passes do
+    /// not keep.
+    pub(crate) fn add_ht(
+        &mut self,
+        width: u32,
+        height: u32,
+        bytes: usize,
+        segments: usize,
+        fast: bool,
+    ) {
+        self.add(width, height, bytes, segments, false);
+        if fast {
+            let (w, h) = (width as usize, height as usize);
+            self.fast_mags = self.fast_mags.max(w * h);
+            self.fast_words = self.fast_words.max(fast::quads(w, h));
+        }
+    }
+
     /// Takes in a block of `width` by `height` samples whose style and
     /// codewords are not known, which may go to either decoder: room in the
     /// generic one's buffers and, where its sides allow, the specialised

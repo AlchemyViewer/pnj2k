@@ -120,7 +120,8 @@ modules: `decode`, what a decode gives and the executors it runs on;
   profile past those Rsiz has room for, of which T.800 has named none.
   `Warning::HtNotDeclared` and `Warning::BadHtCodeBlock` report what such
   data gets wrong. An HT code-block of up to 64x64 samples and 29
-  bit-planes is decoded with vector code.
+  bit-planes is decoded with vector code, where no sample of it takes
+  more than 25 bits in its cleanup pass.
 
 ### Encoder
 

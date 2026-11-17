@@ -3,7 +3,7 @@
 //! says.
 
 use super::*;
-use crate::tier1::{Block, Decoder, Faults, holds_marker};
+use crate::tier1::{Block, Decoder, Faults, Room, holds_marker, ht};
 use crate::tile::{Contribution, NONE, Orient};
 use fearless_simd::dispatch;
 
@@ -130,6 +130,7 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
     };
     let before: f64 = mags.iter().map(|&m| value(m) * value(m)).sum();
     let (mut decoder, mut generic) = (Decoder::default(), Decoder::default());
+    let mut room = Room::default();
     let mut removed = 0.0;
     let mut last_len = 0;
     for (cut, pass) in passes.iter().enumerate() {
@@ -219,6 +220,8 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
                 planes,
                 contributions: &contributions,
             };
+            let fast = ht::goes_fast(block.width, block.height, planes);
+            room.add_ht(block.width, block.height, 0, 0, fast);
             let faults = decoder.decode(&out, &block);
             assert_eq!(faults, Faults::default(), "cut {cut} of {w}x{h}");
             // The specialised decoder gives what the generic one gives.
@@ -261,6 +264,11 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
             assert!(close, "cut {cut}: {removed} of {}", before - left);
         }
     }
+
+    // The decoder's buffers hold no more than the room an HT code-block is
+    // given, which has no list of a refinement pass's samples.
+    let (held, counted) = (decoder.buffers_held(), room.buffer_bytes());
+    assert!(held <= counted, "held {held}, counted {counted}");
 
     // Coded for every pass, the block is its last set alone.
     let (mut whole, mut all, mut one) = (Vec::new(), Vec::new(), Vec::new());
@@ -852,12 +860,9 @@ fn blocks_of_more_than_62_planes_keep_the_top_62() {
     assert_eq!(decode(70, 20, 0), (8, expected(&at(12))));
     assert_eq!(decode(70, 8, 2), (8, expected(&at(0))));
     let cut = |down: u32| {
-        move |m: u64| {
-            if m >> down == 0 {
-                0
-            } else {
-                (m >> down) << 1 | 1
-            }
+        move |m: u64| match m.checked_shr(down).unwrap_or(0) {
+            0 => 0,
+            kept => kept << 1 | 1,
         }
     };
     assert_eq!(decode(70, 5, 2), (8, expected(&cut(3))));
