@@ -483,9 +483,16 @@ pub struct pnj2k_decode_params {
     /// available parallelism. Threads start for each decode unless the
     /// `parallel` feature is enabled, which retains a pool sized for the
     /// last decode.
+    ///
+    /// With `pool` set it is the most of the pool's threads the decode
+    /// spreads over, and 0 is every one of them.
     pub threads: u32,
     /// Zero.
     pub reserved: u32,
+    /// A pool from `pnj2k_pool_new` whose threads the decode spreads over,
+    /// shared with every other decode given it; NULL for the decoder's own
+    /// threads. It must stay valid until the decode returns.
+    pub pool: *const crate::pnj2k_pool,
 }
 
 /// What a codestream's main header says.

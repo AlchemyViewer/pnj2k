@@ -38,6 +38,7 @@ mod decoder;
 mod encoder;
 mod ffi;
 mod params;
+mod pool;
 mod types;
 
 // The crate's root is the C header's one namespace. Every public item of
@@ -51,6 +52,8 @@ pub use decoder::*;
 #[doc(inline)]
 pub use encoder::*;
 #[doc(inline)]
+pub use pool::*;
+#[doc(inline)]
 pub use types::*;
 
 #[cfg(test)]
@@ -59,8 +62,8 @@ mod tests;
 // What the header's thread rules rest on, checked in every build since the
 // handles cross the boundary as raw pointers, which the compiler checks
 // nothing of: decoders, encoders, planes and tokens move between threads,
-// with the warnings and reach a decoder keeps, and codestreams and planes
-// are shared.
+// with the warnings and reach a decoder keeps, and codestreams, planes and
+// pools are shared.
 const _: () = {
     const fn send<T: Send>() {}
     const fn sync<T: Sync>() {}
@@ -74,6 +77,8 @@ const _: () = {
     sync::<pnj2k::Codestream>();
     send::<pnj2k_cancel>();
     sync::<pnj2k_cancel>();
+    send::<pnj2k_pool>();
+    sync::<pnj2k_pool>();
 };
 
 /// The version of the ABI this library implements.

@@ -34,7 +34,7 @@
  *   allocator's functions and user pointer, which a decoder or encoder and
  *   what it hands out keep. Each object it makes is freed with its own
  *   _free function, which ignores NULL: decoders, encoders, codestreams,
- *   planes and cancellation tokens. Memory it hands out comes from the
+ *   planes, cancellation tokens and pools. Memory it hands out comes from the
  *   allocator of the decoder or encoder that made it, outlives that decoder
  *   or encoder, and is freed with its own function: an image's pixels with
  *   pnj2k_image_free, planes with pnj2k_planes_free, an encode's bytes with
@@ -48,7 +48,8 @@
  *   makes one for each thread. Any number of threads may decode from, ask
  *   the reach of, or query one codestream at once; extending it needs it
  *   alone. Planes are read by any number of threads at once and freed
- *   once. A cancellation token is raised or reset from any thread. Every
+ *   once. A cancellation token is raised or reset from any thread. Any
+ *   number of decoders decode on one pool at once, sharing its threads. Every
  *   object may be freed on any thread; an allocator's allocate runs on the
  *   thread of the call that allocates, and its deallocate on whichever
  *   thread frees. Neither may call a pnj2k function on the decoder, encoder
@@ -960,6 +961,16 @@ typedef struct pnj2k_encoder pnj2k_encoder;
 typedef struct pnj2k_planes pnj2k_planes;
 
 /**
+ * A pool of threads that any number of decoders decode on at once.
+ *
+ * Decodes given one pool share its threads between them, where decoders
+ * with threads of their own would each run as many as their decodes ask
+ * for. An opaque handle: any number of threads may decode on it at once,
+ * and it is freed once, on any thread, with `pnj2k_pool_free`.
+ */
+typedef struct pnj2k_pool pnj2k_pool;
+
+/**
  * What a call did: `PNJ2K_OK`, or why it failed.
  *
  * A `uint32_t` rather than an enumeration, so that a program never holds
@@ -1337,12 +1348,21 @@ typedef struct pnj2k_decode_params {
    * available parallelism. Threads start for each decode unless the
    * `parallel` feature is enabled, which retains a pool sized for the
    * last decode.
+   *
+   * With `pool` set it is the most of the pool's threads the decode
+   * spreads over, and 0 is every one of them.
    */
   uint32_t threads;
   /**
    * Zero.
    */
   uint32_t reserved;
+  /**
+   * A pool from `pnj2k_pool_new` whose threads the decode spreads over,
+   * shared with every other decode given it; NULL for the decoder's own
+   * threads. It must stay valid until the decode returns.
+   */
+  const struct pnj2k_pool *pool;
 } pnj2k_decode_params;
 
 /**
@@ -3078,6 +3098,43 @@ pnj2k_status pnj2k_resize(struct pnj2k_encoder *enc,
  * bytes not used again.
  */
 void pnj2k_buffer_free(struct pnj2k_buffer *buffer);
+
+/**
+ * Makes a pool of `threads` threads for decodes to share: as many as the
+ * machine runs at once for 0, and never more than that.
+ *
+ * A decode whose `pnj2k_decode_params.pool` names the pool spreads over
+ * the pool's threads rather than its decoder's own, so that decoders on
+ * many threads run no more threads between them than the pool has. With
+ * the crate's `parallel` feature the pool keeps its threads, and decodes
+ * that find them busy wait their turn. Without it the pool starts threads
+ * for each decode, as a decoder does, and a decode that finds them all
+ * taken runs on its caller's thread.
+ *
+ * Never NULL; running out of memory aborts. Free it with
+ * `pnj2k_pool_free`.
+ */
+struct pnj2k_pool *pnj2k_pool_new(uint32_t threads);
+
+/**
+ * The most threads a decode on `pool` spreads over; 0 for NULL.
+ *
+ * # Safety
+ *
+ * `pool` is NULL or a pool from `pnj2k_pool_new`.
+ */
+uint32_t pnj2k_pool_threads(const struct pnj2k_pool *pool);
+
+/**
+ * Frees a pool, on any thread, once no decode given it runs. NULL is
+ * ignored.
+ *
+ * # Safety
+ *
+ * `pool` is NULL or a pool from `pnj2k_pool_new` that no decode is using,
+ * not used again.
+ */
+void pnj2k_pool_free(struct pnj2k_pool *pool);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -36,7 +36,7 @@ header = '''
  *   allocator's functions and user pointer, which a decoder or encoder and
  *   what it hands out keep. Each object it makes is freed with its own
  *   _free function, which ignores NULL: decoders, encoders, codestreams,
- *   planes and cancellation tokens. Memory it hands out comes from the
+ *   planes, cancellation tokens and pools. Memory it hands out comes from the
  *   allocator of the decoder or encoder that made it, outlives that decoder
  *   or encoder, and is freed with its own function: an image's pixels with
  *   pnj2k_image_free, planes with pnj2k_planes_free, an encode's bytes with
@@ -50,7 +50,8 @@ header = '''
  *   makes one for each thread. Any number of threads may decode from, ask
  *   the reach of, or query one codestream at once; extending it needs it
  *   alone. Planes are read by any number of threads at once and freed
- *   once. A cancellation token is raised or reset from any thread. Every
+ *   once. A cancellation token is raised or reset from any thread. Any
+ *   number of decoders decode on one pool at once, sharing its threads. Every
  *   object may be freed on any thread; an allocator's allocate runs on the
  *   thread of the call that allocates, and its deallocate on whichever
  *   thread frees. Neither may call a pnj2k function on the decoder, encoder

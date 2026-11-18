@@ -179,12 +179,53 @@ and the library's tests and the C test program check them.
 | `pnj2k_encoder` | One thread at a time, as a decoder. |
 | `pnj2k_codestream` | Any number of threads may decode from, ask the reach of, or query (`_info`, `_component`, `_comment`, `_image_info`) one codestream at once. `pnj2k_codestream_extend` and `pnj2k_codestream_free` need it alone. |
 | `pnj2k_cancel` | Any thread may raise or reset a token while decodes that were given it run. |
+| `pnj2k_pool` | Any number of decoders, each on its own thread, decode on one pool at once. Freed once no decode given it runs. |
 | `pnj2k_planes` | An opaque handle: read from any number of threads, freed once, on any thread, which then runs `deallocate`. |
 | `pnj2k_image`, `pnj2k_buffer` | Plain memory: the program's to share. Freed on any thread, which then runs `deallocate`. |
 
 Objects may be freed on any thread. Returned objects can outlive the
 decoder or encoder that created them, provided their allocator remains
 valid as described below.
+
+### Sharing threads between decoders
+
+A decode spread over threads (`pnj2k_decode_params.threads`) runs them on
+its decoder's own, so a program with eight decoders that each ask for
+sixteen threads can run 128 at once. A program that decodes on several
+threads makes one pool and names it in every decode instead:
+
+```c
+pnj2k_pool *pool = pnj2k_pool_new(0);   /* as many threads as the machine runs */
+
+/* on each decoding thread, with its own decoder: */
+params.pool = pool;
+params.threads = 0;                     /* up to all of the pool's */
+status = pnj2k_decode(dec, data, len, &params, &image);
+
+pnj2k_pool_free(pool);                  /* once no decode is using it */
+```
+
+The decodes then run no more threads between them than the pool has, and
+one decode takes up the threads the others leave idle. `threads` is the
+most of the pool's threads the decode spreads over: 0 for all of them, 1
+for the caller's thread alone. Output, warnings and errors are those of a
+decode on one thread, as ever.
+
+With the crate's `parallel` feature the pool keeps its threads, a decode's
+jobs queue behind those already running on it, and the calling thread
+waits while they run. Without the feature a pool is a count of threads its
+decodes may start between them: each decode starts what is spare when it
+begins, up to what it asks for, and runs on its caller's thread alone when
+none is. The library starts no thread a program did not ask for either
+way: a decode with no pool and no `threads` runs on its caller's thread.
+
+A pool that keeps its threads is best made of as many as the machine
+runs at once, which 0 asks for: the calling threads wait, so a smaller
+pool leaves the rest of the machine idle. A decode's threads with no
+code-block to decode wait for its transform rather than take up another
+decode's work, so a program with about as many decoders at work as the
+pool has threads decodes more by giving each a `threads` of 2 to 4 than
+by letting each ask for the whole pool.
 
 ## Decoding into a buffer
 
@@ -266,6 +307,7 @@ allocated.
 | `layers` | the most quality layers | all of them |
 | `region_x`, `region_y`, `region_width`, `region_height` | a rectangle of the image as decoded, in the first component's samples (the image's pixels where the decode upsamples), clipped to the image; tiles it misses are not read | the whole image (width and height both 0) |
 | `threads` | the threads to spread the decode over, the caller's among them, giving what a decode on the caller's alone gives, and at most as many as the machine runs at once; the decoder starts them for each decode, or with the crate's `parallel` feature keeps a pool | the caller's thread alone (0 or 1) |
+| `pool` | a `pnj2k_pool` whose threads the decode spreads over, shared with every other decode given it; `threads` is then the most of them it takes, 0 for all (see [Sharing threads between decoders](#sharing-threads-between-decoders)) | the decoder's own threads (NULL) |
 
 The formats are grey, grey and alpha, RGB and RGBA, each in 8 or 16 bits per
 channel. A format takes as many components as it has channels; with none

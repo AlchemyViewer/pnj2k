@@ -172,7 +172,8 @@ static void test_layout(void) {
     LAYOUT_FIELD(pnj2k_decode_params, region_height, 60);
     LAYOUT_FIELD(pnj2k_decode_params, threads, 64);
     LAYOUT_FIELD(pnj2k_decode_params, reserved, 68);
-    LAYOUT_END(pnj2k_decode_params, 72);
+    LAYOUT_FIELD(pnj2k_decode_params, pool, 72);
+    LAYOUT_END(pnj2k_decode_params, 80);
 
     LAYOUT_FIELD(pnj2k_info, struct_size, 0);
     LAYOUT_FIELD(pnj2k_info, width, 8);
@@ -511,6 +512,26 @@ static void test_decode(const unsigned char *data, size_t len) {
     CHECK(image.width == 4 && image.height == 4 && image.stride == 4);
     CHECK(all_equal(pixels, 16, 128));
     params.threads = 0;
+
+    /* The same, on a pool's threads: all of them, then two. */
+    {
+        pnj2k_pool *pool = pnj2k_pool_new(4);
+        CHECK(pool != NULL);
+        CHECK(pnj2k_pool_threads(pool) >= 1 && pnj2k_pool_threads(pool) <= 4);
+        CHECK(pnj2k_pool_threads(NULL) == 0);
+        params.pool = pool;
+        image.stride = 0;
+        CHECK_STATUS(dec, pnj2k_decode(dec, data, len, &params, &image), PNJ2K_OK);
+        CHECK(image.width == 4 && image.height == 4 && all_equal(pixels, 16, 128));
+        params.threads = 2;
+        image.stride = 0;
+        CHECK_STATUS(dec, pnj2k_decode(dec, data, len, &params, &image), PNJ2K_OK);
+        CHECK(all_equal(pixels, 16, 128));
+        params.threads = 0;
+        params.pool = NULL;
+        pnj2k_pool_free(pool);
+        pnj2k_pool_free(NULL);
+    }
 
     /* sRGB leaves a raw codestream's grey as it is, and is refused with a
        component named. */

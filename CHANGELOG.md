@@ -220,7 +220,11 @@ modules: `decode`, what a decode gives and the executors it runs on;
   components, comments, image layout and reach; warnings and a message
   per decoder; cancellation tokens (`pnj2k_cancel_new` and the rest); a
   decode spread over `pnj2k_decode_params.threads` threads, which the
-  `parallel` feature keeps in a pool per decoder.
+  `parallel` feature keeps in a pool per decoder; and pools of threads
+  that the decoders of many threads share (`pnj2k_pool_new`,
+  `pnj2k_pool_threads`, `pnj2k_pool_free`,
+  `pnj2k_decode_params.pool`), so that decodes at once run no more
+  threads between them than one pool has.
 - The `mimalloc` feature: the library's own memory from mimalloc in
   place of the system's allocator, for programs that make a decoder for
   each image or decode on many threads at once.

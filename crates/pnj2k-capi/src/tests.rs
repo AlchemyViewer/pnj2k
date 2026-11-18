@@ -80,6 +80,7 @@ fn params() -> pnj2k_decode_params {
         region_height: 0,
         threads: 0,
         reserved: 0,
+        pool: null(),
     }
 }
 
@@ -554,10 +555,11 @@ fn struct_layouts_are_the_abi() {
         max_width: 36, max_height: 40, max_components: 44, max_tiles: 48,
         max_progression_volumes: 52, max_layout_bytes: 56,
     });
-    layout!(pnj2k_decode_params, size 72, min 72, {
+    layout!(pnj2k_decode_params, size 80, min 72, {
         struct_size: 0, parse: 8, cancel: 16, reduce: 24, first_component: 28,
         component_count: 32, format: 36, flags: 40, layers: 44, region_x: 48, region_y: 52,
         region_width: 56, region_height: 60, threads: 64, reserved: 68,
+        pool: 72,
     });
     layout!(pnj2k_info, size 80, min 80, {
         struct_size: 0, width: 8, height: 12, x_offset: 16, y_offset: 20, components: 24,
@@ -1958,6 +1960,8 @@ fn panics_are_caught_at_the_boundary() {
     hook::arm();
     assert!(pnj2k_cancel_new().is_null());
     hook::arm();
+    assert!(pnj2k_pool_new(2).is_null());
+    hook::arm();
     // SAFETY: NULL is ignored; the hook panics first anyway.
     unsafe { pnj2k_image_free(&mut owned_image()) };
 }
@@ -2149,6 +2153,186 @@ fn threads_decode_as_the_callers_thread_does() {
                 "{threads} threads, reduce {reduce}"
             );
         }
+    }
+}
+
+/// A pool, freed when dropped.
+struct Pool(*mut pnj2k_pool);
+
+impl Pool {
+    /// A pool of `threads` threads, kept where `keep` is set and the crate
+    /// has its `parallel` feature, and otherwise lent: what
+    /// `pnj2k_pool_new` makes, but on a machine of any size.
+    fn new(threads: usize, keep: bool) -> Self {
+        Self(Box::into_raw(Box::new(pnj2k_pool::new(threads, keep))))
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // SAFETY: a pool from `Box::into_raw` that no decode is using,
+        // freed once.
+        unsafe { pnj2k_pool_free(self.0) };
+    }
+}
+
+/// A gradient of `w` by `h` RGB pixels, encoded with the defaults.
+fn encoded_gradient(w: u32, h: u32) -> Vec<u8> {
+    let px = gradient(w, h, false);
+    let enc = Enc::new();
+    let mut buf = buffer();
+    // SAFETY: valid encoder, source and buffer.
+    let s = unsafe { pnj2k_encode(enc.0, &source(&px, w, h, 3), null(), &raw mut buf) };
+    assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+    let bytes = contents(&buf);
+    // SAFETY: the buffer an encode filled.
+    unsafe { pnj2k_buffer_free(&raw mut buf) };
+    bytes
+}
+
+/// The status and the `len` bytes of pixels of a decode of `bytes` as `p`
+/// asks.
+fn decode_pixels(
+    dec: &Dec,
+    bytes: &[u8],
+    p: &pnj2k_decode_params,
+    len: usize,
+) -> (pnj2k_status, Vec<u8>) {
+    let mut out = vec![0u8; len];
+    let mut img = image(&mut out);
+    // SAFETY: valid decoder, data, params and image.
+    let s = unsafe { pnj2k_decode(dec.0, bytes.as_ptr(), bytes.len(), p, &raw mut img) };
+    (s, out)
+}
+
+/// A pool is made of as many threads as it is asked for, of the machine's
+/// for 0 and never of more, and a NULL pool has none.
+#[test]
+fn a_pool_has_the_threads_it_is_asked_for() {
+    let most = std::thread::available_parallelism().map_or(1, usize::from) as u32;
+    for (asked, threads) in [(0, most), (1, 1), (2, most.min(2)), (u32::MAX, most)] {
+        let pool = Pool(pnj2k_pool_new(asked));
+        assert!(!pool.0.is_null());
+        // SAFETY: a live pool.
+        assert_eq!(unsafe { pnj2k_pool_threads(pool.0) }, threads, "{asked}");
+    }
+    // SAFETY: NULL has no threads, and freeing it does nothing.
+    unsafe {
+        assert_eq!(pnj2k_pool_threads(null()), 0);
+        pnj2k_pool_free(null_mut());
+    }
+}
+
+/// A decode on a pool gives the pixels and planes of one on the caller's
+/// thread, whatever the pool's size, however many of its threads the decode
+/// asks for, and whether the pool keeps its threads or lends them.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn a_pool_decodes_as_the_callers_thread_does() {
+    let (w, h) = (300u32, 200u32);
+    let bytes = encoded_gradient(w, h);
+    let len = (w * h * 3) as usize;
+    let dec = Dec::new();
+    let (s, alone) = decode_pixels(&dec, &bytes, &params(), len);
+    assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    let planes_of = |p: &pnj2k_decode_params| {
+        let mut planes = null_mut();
+        // SAFETY: valid decoder, data, params and out pointer; the planes
+        // are freed once.
+        unsafe {
+            let s = pnj2k_decode_planes(dec.0, bytes.as_ptr(), bytes.len(), p, &raw mut planes);
+            assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+            let mut plane = plane();
+            pnj2k_planes_get(planes, 0, &raw mut plane);
+            let n = plane.width as usize * plane.height as usize;
+            let samples = std::slice::from_raw_parts(plane.samples.cast::<i32>(), n).to_vec();
+            pnj2k_planes_free(planes);
+            samples
+        }
+    };
+    let first = planes_of(&params());
+    for keep in [true, false] {
+        for size in [1, 2, 4] {
+            let pool = Pool::new(size, keep);
+            for threads in [0, 1, 2, 3, 16] {
+                let mut p = params();
+                (p.pool, p.threads) = (pool.0.cast_const(), threads);
+                let (s, pixels) = decode_pixels(&dec, &bytes, &p, len);
+                assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+                let what = format!("a pool of {size}, kept {keep}, {threads} threads");
+                assert!(pixels == alone, "{what}");
+                assert!(planes_of(&p) == first, "{what}");
+            }
+        }
+    }
+    // A program built before the field passes a struct without it.
+    let mut p = params();
+    p.threads = 2;
+    p.struct_size = 72;
+    let (s, pixels) = decode_pixels(&dec, &bytes, &p, len);
+    assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    assert!(pixels == alone, "a struct of 72 bytes");
+}
+
+/// Decoders on more threads than a pool has all decode on it at once, each
+/// decode ending with its pixels or cancelled, none waiting on another:
+/// tokens are raised from other threads while the decodes they cancel run.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn decoders_on_many_threads_share_a_pool_of_few() {
+    const CALLERS: usize = 8;
+    let (w, h) = (300u32, 200u32);
+    let bytes = encoded_gradient(w, h);
+    let len = (w * h * 3) as usize;
+    let (s, alone) = decode_pixels(&Dec::new(), &bytes, &params(), len);
+    assert_eq!(s, PNJ2K_OK);
+    let tokens: Vec<usize> = (0..CALLERS).map(|_| pnj2k_cancel_new() as usize).collect();
+    for keep in [true, false] {
+        let pool = Pool::new(2, keep);
+        let shared = pool.0 as usize;
+        std::thread::scope(|scope| {
+            for caller in 0..CALLERS {
+                let (bytes, alone, tokens) = (&bytes, &alone, &tokens);
+                scope.spawn(move || {
+                    let dec = Dec::new();
+                    let own = tokens[caller] as *const pnj2k_cancel;
+                    let next = tokens[(caller + 1) % CALLERS] as *const pnj2k_cancel;
+                    let mut cancelled = 0;
+                    for round in 0..24u32 {
+                        let mut p = params();
+                        p.pool = shared as *const pnj2k_pool;
+                        p.cancel = own;
+                        p.threads = [0, 16, 2, 3][round as usize % 4];
+                        // SAFETY: live tokens, which any thread may raise.
+                        unsafe {
+                            match round % 6 {
+                                // Cancelled before it starts.
+                                5 => pnj2k_cancel_raise(own),
+                                // Cancels a neighbour's decode, wherever
+                                // that has got to.
+                                2 => pnj2k_cancel_raise(next),
+                                _ => {}
+                            }
+                        }
+                        let (s, pixels) = decode_pixels(&dec, bytes, &p, len);
+                        if s == PNJ2K_CANCELLED {
+                            cancelled += 1;
+                        } else {
+                            assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+                            assert!(pixels == *alone, "caller {caller}, round {round}");
+                            assert_ne!(round % 6, 5, "a token raised before its decode");
+                        }
+                        // SAFETY: a live token.
+                        unsafe { pnj2k_cancel_reset(own) };
+                    }
+                    assert!(cancelled >= 4, "caller {caller}: {cancelled} cancelled");
+                });
+            }
+        });
+    }
+    for token in tokens {
+        // SAFETY: tokens from `pnj2k_cancel_new` that no decode is using.
+        unsafe { pnj2k_cancel_free(token as *mut pnj2k_cancel) };
     }
 }
 
