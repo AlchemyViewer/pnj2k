@@ -166,44 +166,90 @@ impl Drop for Closing<'_> {
     }
 }
 
+/// How long a test gives a thread of a run to end.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// A run's pipes, their sources and what its threads work with, for
+/// threads of no scope to share.
+struct Run {
+    ahead: Ahead,
+    tile: Tile,
+    pipes: Vec<Pipe<i16>>,
+    sources: Vec<Mutex<Fake>>,
+}
+
 /// The sources' lines taken through a pipe each.
+///
+/// The output side and the helpers run on threads of no scope, and the
+/// test's own thread only waits for them, never for longer than
+/// [`PATIENCE`]: a run in which a thread waits on, for a wake-up that never
+/// comes, say, fails with what was waited for and leaves that thread
+/// behind, where a scope, or the test's thread at the pipe itself, would
+/// wait with it for good.
 fn piped(sources: Vec<Fake>, lines: Range<u32>, mode: Mode, helpers: Helpers) -> Outcome {
-    let (ahead, tile) = (Ahead::default(), Tile::default());
     let width = sources[0].line.len();
     let mut pipes: Vec<Pipe<i16>> = sources.iter().map(|_| Pipe::default()).collect();
     let mut taps: Vec<Tap<i16>> = sources.iter().map(|_| Tap::default()).collect();
     for (pipe, tap) in pipes.iter_mut().zip(&mut taps) {
         pipe.lay(tap, lines.clone(), width).unwrap();
     }
-    let sources: Vec<Mutex<Fake>> = sources.into_iter().map(Mutex::new).collect();
-    if helpers == Helpers::Before {
-        for (pipe, source) in pipes.iter().zip(&sources) {
-            help(pipe, source, &ahead, &tile, mode);
-        }
-    }
-    let mut got = Vec::new();
-    let (r, warnings) = std::thread::scope(|scope| {
-        // Dropped as the output ends, by a panic too, as a decode's are:
-        // the helpers then return, and a run that panics fails, where the
-        // scope would else wait for them.
-        let _running = ahead.start();
-        let _closing = Closing(&pipes);
-        if helpers == Helpers::Beside {
-            for (pipe, source) in pipes.iter().zip(&sources) {
-                let (ahead, tile) = (&ahead, &tile);
-                scope.spawn(move || help(pipe, source, ahead, tile, mode));
-            }
-        }
-        with_ctx(&ahead, &tile, mode, |ctx| {
-            for y in lines.clone() {
-                for ((tap, pipe), source) in taps.iter_mut().zip(&pipes).zip(&sources) {
-                    got.push(tap.line(pipe, source, &REV_I16, y, ctx)?.to_vec());
+    let run = Arc::new(Run {
+        ahead: Ahead::default(),
+        tile: Tile::default(),
+        pipes,
+        sources: sources.into_iter().map(Mutex::new).collect(),
+    });
+    let (give, outcome) = mpsc::channel();
+    let (began, beside) = mpsc::channel();
+    let output = apart({
+        let run = Arc::clone(&run);
+        move || {
+            if helpers == Helpers::Before {
+                for (pipe, source) in run.pipes.iter().zip(&run.sources) {
+                    help(pipe, source, &run.ahead, &run.tile, mode);
                 }
             }
-            Ok(())
-        })
+            // Dropped as the output ends, by a panic too, as a decode's
+            // are: the helpers then return.
+            let _running = run.ahead.start();
+            let _closing = Closing(&run.pipes);
+            if helpers == Helpers::Beside {
+                for i in 0..run.pipes.len() {
+                    let run = Arc::clone(&run);
+                    let helper = apart(move || {
+                        help(&run.pipes[i], &run.sources[i], &run.ahead, &run.tile, mode);
+                    });
+                    let _ = began.send(helper);
+                }
+            }
+            let mut got = Vec::new();
+            let (r, warnings) = with_ctx(&run.ahead, &run.tile, mode, |ctx| {
+                for y in lines {
+                    let pipes = run.pipes.iter().zip(&run.sources);
+                    for (tap, (pipe, source)) in taps.iter_mut().zip(pipes) {
+                        got.push(tap.line(pipe, source, &REV_I16, y, ctx)?.to_vec());
+                    }
+                }
+                Ok(())
+            });
+            let _ = give.send((got, r, warnings));
+        }
     });
-    (got, r, warnings)
+    let what = format!("{mode:?}, {helpers:?}");
+    let unwound = output.recv_timeout(PATIENCE).unwrap_or_else(|_| {
+        panic!("the output thread waited on for a line no thread gave: {what}")
+    });
+    assert!(!unwound, "the output thread panicked: {what}");
+    // The output thread has ended, and with it the sender of its helpers.
+    for helper in beside.try_iter() {
+        let unwound = helper
+            .recv_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("a helper waited on after the run ended: {what}"));
+        assert!(!unwound, "a helper panicked: {what}");
+    }
+    outcome
+        .try_recv()
+        .expect("an output thread that returns gives its outcome")
 }
 
 const EVERY: [Helpers; 3] = [Helpers::None, Helpers::Before, Helpers::Beside];
