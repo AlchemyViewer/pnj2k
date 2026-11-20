@@ -18,9 +18,10 @@
 //! line's horizontal synthesis is its lifting steps, the doubling of its
 //! odd samples and the interleaving of its halves under one
 //! ([`kernels::across`]), and a code-block's transfer is every row of it
-//! ([`kernels::block`]). At AVX-512 a line of the 16-bit fixed point is
-//! synthesised in one sweep, each sample read once and each result written
-//! once, with the steps between held in registers ([`sweep_fix`]).
+//! ([`kernels::block`]). At AVX-512 a line of the 9/7 is synthesised in
+//! one sweep, each sample read once and each result written once, with the
+//! steps between held in registers: in 16-bit fixed point ([`sweep_fix`])
+//! and in floating point ([`sweep_f32`]).
 //!
 //! The 16-bit fixed point multiplies with a rounding high multiply, which
 //! `fearless_simd` has no operation for. On x86 from SSSE3 on it is one
@@ -156,10 +157,121 @@ pub(crate) fn interleave_f32(
     dispatch!(level, simd => interleave(simd, out, lo, hi, lo_first));
 }
 
+/// A line of the 9/7 in floating point synthesised horizontally, the
+/// samples [`kernels::across`] gives: in one sweep ([`sweep_f32`]) at
+/// AVX-512, where the halves hold what a sweep reads ([`Across::sweep`]),
+/// which a decoder's do, and otherwise step by step
+/// ([`across_f32_steps`]). A sweep leaves the halves as they were.
+///
+/// As in 16 bits ([`across_fix`]), the narrower instruction sets take more
+/// instructions to move a register's samples along than a sweep saves: at
+/// AVX2 a decode's horizontal synthesis took 16 to 32% longer swept than
+/// step by step, so those sets keep the steps.
+pub(crate) fn across_f32(
+    level: Level,
+    lo: &mut [f32],
+    hi: &mut [f32],
+    out: &mut [f32],
+    plan: &Across,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let Some(avx512) = level.as_avx512()
+        && let Some((l, h)) = plan.sweep(N, lo.len(), hi.len(), out.len())
+    {
+        avx512.vectorize(
+            #[inline(always)]
+            || sweep_f32(avx512, lo, hi, out, l, h, plan.lo_first),
+        );
+        return;
+    }
+    across_f32_steps(level, lo, hi, out, plan);
+}
+
+/// A line's horizontal synthesis in floating point in one sweep, as
+/// [`sweep_fix`] makes one in 16-bit fixed point, [`N`] pairs of samples
+/// at a time: the four steps and the interleaving, each sample read once
+/// and each result written once. The odd samples are held at their value,
+/// so there is nothing to double back. Each step's arithmetic is that of
+/// [`kernels::irr_step_f32`], its operands in the same order.
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn sweep_f32<S: Simd>(
+    simd: S,
+    lo: &[f32],
+    hi: &[f32],
+    out: &mut [f32],
+    l: usize,
+    h: usize,
+    lo_first: bool,
+) {
+    let blocks = out.len().div_ceil(2 * N);
+    let (los, _) = lo[l + 2 - N..l + 2 + N * blocks].as_chunks::<N>();
+    let (befores, _) = hi[h + 1 - N..h + 1 + N * blocks].as_chunks::<N>();
+    let (afters, _) = hi[h + 2 - N..h + 2 + N * blocks].as_chunks::<N>();
+    let mut blocks = los.iter().zip(befores).zip(afters);
+    let zero = f32x16::splat(simd, 0.0);
+    let mut held = [zero; 3];
+    if let Some(((lo, before), after)) = blocks.next() {
+        sweep_block_f32(simd, &mut held, lo, before, after, lo_first);
+    }
+    for (o, ((lo, before), after)) in out.chunks_mut(2 * N).zip(blocks) {
+        let (low, high) = sweep_block_f32(simd, &mut held, lo, before, after, lo_first);
+        if let Ok(o) = <&mut [f32; 2 * N]>::try_from(&mut *o) {
+            low.store_slice(&mut o[..N]);
+            high.store_slice(&mut o[N..]);
+        } else {
+            // The line's last pairs, fewer than a block.
+            let mut pairs = [0f32; 2 * N];
+            low.store_slice(&mut pairs[..N]);
+            high.store_slice(&mut pairs[N..]);
+            o.copy_from_slice(&pairs[..o.len()]);
+        }
+    }
+}
+
+/// A block of a floating-point sweep ([`sweep_f32`]), as [`sweep_block`]
+/// is of a sweep in 16 bits: its pairs, as the two vectors the line takes
+/// them in, from `lo`, `before` and `after` and the block before's results
+/// in `held`, which is left with this block's.
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn sweep_block_f32<S: Simd>(
+    simd: S,
+    held: &mut [f32x16<S>; 3],
+    lo: &[f32; N],
+    before: &[f32; N],
+    after: &[f32; N],
+    lo_first: bool,
+) -> (f32x16<S>, f32x16<S>) {
+    let before = f32x16::from_slice(simd, before);
+    let odd = before + f32x16::from_slice(simd, after);
+    let a = lift(simd, DELTA, f32x16::from_slice(simd, lo), odd);
+    let even = held[0].slide::<{ N - 1 }>(a);
+    let b = lift(simd, GAMMA, before, even + a);
+    let odd = held[1].slide::<{ N - 1 }>(b);
+    let c = lift(simd, BETA, even, odd + b);
+    let even = held[2].slide::<{ N - 1 }>(c);
+    let d = lift(simd, ALPHA, odd, even + c);
+    *held = [a, b, c];
+    if lo_first {
+        even.interleave(d)
+    } else {
+        d.interleave(c)
+    }
+}
+
+/// A lifting step on the lanes `x`, `s` being the sum of the two samples
+/// each is updated from: `x - c * s`, as [`kernels::irr_step_f32`] takes it.
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn lift<S: Simd>(simd: S, c: f32, x: f32x16<S>, s: f32x16<S>) -> f32x16<S> {
+    x - f32x16::splat(simd, c) * s
+}
+
 /// A line of the 9/7 in floating point synthesised horizontally
 /// ([`kernels::across`]): its four steps and the interleaving of its
 /// halves.
-pub(crate) fn across_f32(
+pub(crate) fn across_f32_steps(
     level: Level,
     lo: &mut [f32],
     hi: &mut [f32],
@@ -670,7 +782,7 @@ pub(crate) fn across_fix(
 ) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if let Some(avx512) = level.as_avx512()
-        && let Some((l, h)) = plan.sweep(lo.len(), hi.len(), out.len())
+        && let Some((l, h)) = plan.sweep(W, lo.len(), hi.len(), out.len())
     {
         avx512.vectorize(
             #[inline(always)]

@@ -171,8 +171,9 @@ pub(crate) struct Across {
     pub(crate) lo_first: bool,
 }
 
-/// The pairs of samples a sweep of a line takes at a time
-/// ([`Across::sweep`]): the 16-bit lanes of the widest vector.
+/// The most pairs of samples a sweep of a line takes at a time
+/// ([`Across::sweep`]): the 16-bit lanes of the widest vector. A sweep of
+/// floating-point samples takes half as many, its 32-bit lanes.
 pub(crate) const SWEEP: usize = 32;
 
 impl Across {
@@ -228,13 +229,20 @@ impl Across {
     /// high-pass halves of the pair the columns start in, an even sample
     /// and the odd one after it. `None` where halves of `lo` and `hi`
     /// samples do not hold what a sweep of `out` columns reads: it takes
-    /// [`SWEEP`] pairs at a time, the first from as many before the
-    /// columns' own, and reads each whole.
-    pub(crate) fn sweep(&self, lo: usize, hi: usize, out: usize) -> Option<(usize, usize)> {
+    /// `pairs` pairs at a time, at most [`SWEEP`], the first from as many
+    /// before the columns' own, and reads each whole. Halves that hold what
+    /// a sweep of [`SWEEP`] pairs reads hold what one of fewer does.
+    pub(crate) fn sweep(
+        &self,
+        pairs: usize,
+        lo: usize,
+        hi: usize,
+        out: usize,
+    ) -> Option<(usize, usize)> {
         let l = self.lo.0.checked_sub(usize::from(!self.lo_first))?;
         let h = self.hi.0;
-        let reach = out.div_ceil(2 * SWEEP) * SWEEP + 2;
-        (l >= SWEEP - 2 && h >= SWEEP - 1 && l + reach <= lo && h + reach <= hi).then_some((l, h))
+        let reach = out.div_ceil(2 * pairs) * pairs + 2;
+        (l + 2 >= pairs && h + 1 >= pairs && l + reach <= lo && h + reach <= hi).then_some((l, h))
     }
 }
 

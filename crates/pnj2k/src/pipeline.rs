@@ -891,7 +891,12 @@ impl<T: Lane> Level<T> {
         }
         debug_assert!(
             self.across
-                .sweep(self.lo.len(), self.hi.len(), self.span().len())
+                .sweep(
+                    kernels::SWEEP,
+                    self.lo.len(),
+                    self.hi.len(),
+                    self.span().len()
+                )
                 .is_some(),
             "halves of {} samples for a sweep of {:?}",
             self.lo.len(),

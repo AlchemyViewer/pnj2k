@@ -472,7 +472,7 @@ proptest! {
             let half = PAD + (width as usize).div_ceil(2) + trail;
             let lo: Vec<i16> = (0..half).map(|_| next()).collect();
             let hi: Vec<i16> = (0..half).map(|_| next()).collect();
-            let sweep = plan.sweep(half, half, n);
+            let sweep = plan.sweep(W, half, half, n);
             prop_assert!(
                 trail == 4 || sweep.is_some(),
                 "no sweep of {} columns in halves of {}: {:?}", n, half, plan
@@ -501,6 +501,66 @@ proptest! {
                     let mut swept = vec![0i16; n];
                     dispatch!(level, simd => sweep_fix(simd, &lo, &hi, &mut swept, l, h, plan.lo_first));
                     prop_assert_eq!(&swept, &want, "swept at {:?}, {:?}", level, plan);
+                }
+            }
+        }
+    }
+
+    /// A line synthesised in one sweep in floating point is the line the
+    /// scalar kernels make step by step, bit for bit, as
+    /// `swept_lines_match_their_scalar_form` has it of the 16-bit fixed
+    /// point.
+    #[test]
+    fn swept_floating_point_lines_match_their_scalar_form(
+        (x0, width, c0, c1) in (0u32..9, 2u32..300).prop_flat_map(|(x0, width)| {
+            (Just(x0), Just(width), 0..width, 1..=width)
+        }).prop_map(|(x0, width, a, b)| {
+            let (a, b) = if a < b { (a, b) } else { (b - 1, a + 1) };
+            (x0, width, x0 + a, x0 + b)
+        }),
+        whole in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        const PAD: usize = kernels::SWEEP;
+        let (c0, c1) = if whole { (x0, x0 + width) } else { (c0, c1) };
+        let plan = Across::new((x0, x0 + width), (c0, c1), PAD);
+        let n = (c1 - c0) as usize;
+        let mut state = seed;
+        let mut next = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            f32::from((state >> 48) as i16) / 8.0
+        };
+        for trail in [kernels::SWEEP + 4, 4] {
+            let half = PAD + (width as usize).div_ceil(2) + trail;
+            let lo: Vec<f32> = (0..half).map(|_| next()).collect();
+            let hi: Vec<f32> = (0..half).map(|_| next()).collect();
+            let sweep = plan.sweep(N, half, half, n);
+            prop_assert!(
+                trail == 4 || sweep.is_some(),
+                "no sweep of {} columns in halves of {}: {:?}", n, half, plan
+            );
+            let (mut wl, mut wh, mut want) = (lo.clone(), hi.clone(), vec![0f32; n]);
+            kernels::across(
+                &mut wl,
+                &mut wh,
+                &mut want,
+                &plan,
+                4,
+                |s, x, a, b| {
+                    let c = [kernels::DELTA, kernels::GAMMA, kernels::BETA, kernels::ALPHA][s];
+                    kernels::irr_step_f32(x, a, b, c);
+                },
+                |_| {},
+                kernels::interleave,
+            );
+            for level in levels() {
+                let (mut gl, mut gh, mut got) = (lo.clone(), hi.clone(), vec![0f32; n]);
+                across_f32(level, &mut gl, &mut gh, &mut got, &plan);
+                prop_assert_eq!(bits(&got), bits(&want), "{:?}, {} after the halves, {:?}", level, trail, plan);
+                if let Some((l, h)) = sweep {
+                    let mut swept = vec![0f32; n];
+                    dispatch!(level, simd => sweep_f32(simd, &lo, &hi, &mut swept, l, h, plan.lo_first));
+                    prop_assert_eq!(bits(&swept), bits(&want), "swept at {:?}, {:?}", level, plan);
                 }
             }
         }
@@ -587,7 +647,7 @@ proptest! {
         );
         for level in levels() {
             let (mut gl, mut gh, mut got) = (lo.clone(), hi.clone(), vec![0f32; n]);
-            across_f32(level, &mut gl, &mut gh, &mut got, &plan);
+            across_f32_steps(level, &mut gl, &mut gh, &mut got, &plan);
             prop_assert_eq!(
                 (bits(&got), bits(&gl), bits(&gh)),
                 (bits(&want), bits(&wl), bits(&wh)),
