@@ -607,18 +607,27 @@ pub struct pnj2k_image {
 ///
 /// For each number of discarded levels, it gives the quality layers whose
 /// packets are wholly present for the resolutions such a decode needs.
+///
+/// A decode that discards levels reads a tile's packets only as far as the
+/// last of the resolutions it keeps, and its reach counts for its own
+/// number of discards and more alone, from `first`. `pnj2k_codestream_reach`
+/// reads every packet.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_reach {
     /// `sizeof(pnj2k_reach)`.
     pub struct_size: usize,
-    /// How many entries of `layers` mean anything: a decode can discard
-    /// fewer levels than this.
+    /// One past the last entry of `layers` that means anything: a decode
+    /// can discard fewer levels than this.
     pub levels: u32,
-    /// Whether every packet of every tile was wholly present.
+    /// Whether every packet of every tile was read and wholly present: not
+    /// for a decode that discards levels where a packet comes after the
+    /// last of the resolutions it keeps.
     pub complete: bool,
-    /// Written zero; reserved for a later field.
-    pub reserved: u8,
+    /// The first entry of `layers` that means anything: the levels the
+    /// decode discarded, or 0 from `pnj2k_codestream_reach`. Those before
+    /// it are 0.
+    pub first: u8,
     /// Complete layers for a decode that discards each number of levels.
     pub layers: [u16; PNJ2K_REACH_LEVELS],
 }

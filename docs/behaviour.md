@@ -157,7 +157,11 @@ A prefix decodes to exactly this:
   packet of the codestream was. `Codestream::reach` gives the same without
   decoding. A longer prefix of the same data never reaches less. A decode
   of a region reads only the tiles the region touches, so its reach, and
-  the warnings it gives of packets, cover those tiles alone.
+  the warnings it gives of packets, cover those tiles alone. A decode that
+  discards levels reads a tile's packets only as far as the last of the
+  resolutions it keeps: its reach counts for its own number of discards
+  and more, it is complete only where it read every packet, and it gives
+  no warning of a packet after that last.
 
 A `Warning::Truncated` is recorded wherever the data ends before the
 codestream's EOC marker.

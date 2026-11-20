@@ -1319,7 +1319,10 @@ fn flipped_rows_are_the_rows_last_first() {
             let at = format!("{name} {req:?}");
             let plain = decoder.decode(&cs, &bytes, &req).unwrap();
             if req.region.is_none() {
-                assert_eq!(plain.reach().is_complete(), !missing, "{at}");
+                // A decode that discards a level reads no packet of the
+                // highest resolution, which comes after the others'.
+                let complete = !missing && req.reduce == 0;
+                assert_eq!(plain.reach().is_complete(), complete, "{at}");
             }
             let flipped = decoder
                 .decode(&cs, &bytes, &req.clone().flip_rows(true))

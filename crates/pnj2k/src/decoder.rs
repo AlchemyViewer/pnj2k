@@ -1266,7 +1266,7 @@ impl Decoder {
             y0: origin.y0,
             flip: req.flip_rows,
         };
-        let mut reach = ReachAcc::new(cs.min_levels());
+        let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
         let mut walked = Walked::new(cs, req, &comps, area, &mut target);
         for t in 0..siz.tiles() {
             req.cancelled()?;
@@ -1368,7 +1368,7 @@ impl Decoder {
                 })
             })
             .collect::<Result<_, Error>>()?;
-        let mut reach = ReachAcc::new(cs.min_levels());
+        let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
         {
             let mut target = Target::Planes(&mut planes);
             let mut walked = Walked::new(cs, req, &comps, area, &mut target);
@@ -1520,6 +1520,7 @@ impl Decoder {
         let keep = Keep {
             resolutions: &self.keep,
             layers: req.layers.unwrap_or(u16::MAX),
+            stop: (req.reduce > 0).then_some(req.reduce),
         };
         tier2::read(
             cs,
@@ -2136,6 +2137,7 @@ pub(crate) fn read_packets(
         let keep = Keep {
             resolutions: &all,
             layers: u16::MAX,
+            stop: None,
         };
         // A resumed read goes on with what the reads before it warned of,
         // as `tier2::read` requires of its warnings.
@@ -2162,7 +2164,7 @@ pub(crate) fn read_packets(
 /// What `data` holds of every tile's packets, without decoding.
 pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
     cs.check_data(data)?;
-    let mut acc = ReachAcc::new(cs.min_levels());
+    let mut acc = ReachAcc::new(cs.min_levels(), 0);
     let kept = cs.packets_for(data);
     let mut tile = Tile::default();
     let mut scratch = tier2::Scratch::default();
@@ -2189,6 +2191,7 @@ pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
         let keep = Keep {
             resolutions: &none,
             layers: u16::MAX,
+            stop: None,
         };
         tier2::read(
             cs,
@@ -2213,7 +2216,7 @@ pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
 /// of the layers before it, ends.
 pub(crate) fn layer_ends(cs: &Codestream, data: &[u8]) -> Result<Vec<u64>, Error> {
     cs.check_data(data)?;
-    let mut acc = ReachAcc::new(cs.min_levels());
+    let mut acc = ReachAcc::new(cs.min_levels(), 0);
     let mut tile = Tile::default();
     let mut scratch = tier2::Scratch::default();
     scratch.ends = Some(Vec::new());
@@ -2230,6 +2233,7 @@ pub(crate) fn layer_ends(cs: &Codestream, data: &[u8]) -> Result<Vec<u64>, Error
         let keep = Keep {
             resolutions: &none,
             layers: u16::MAX,
+            stop: None,
         };
         tier2::read(
             cs,
@@ -3874,6 +3878,9 @@ fn ict(y: f64, cb: f64, cr: f64) -> (f64, f64, f64) {
 /// Reach over a decode's tiles.
 pub(crate) struct ReachAcc {
     layers: [u16; output::REACH_LEVELS],
+    /// The fewest discards counted: those of a decode that discards levels,
+    /// which reads no packet past the resolutions it keeps (`Keep::stop`).
+    first: u8,
     count: usize,
     complete: bool,
     /// Whether a tile has been counted. Until one is, `layers` holds no
@@ -3883,9 +3890,12 @@ pub(crate) struct ReachAcc {
 }
 
 impl ReachAcc {
-    pub(crate) fn new(levels: u8) -> Self {
+    /// The reach of a codestream whose tile-components have at least
+    /// `levels` levels, counted for `first` discards and more.
+    pub(crate) fn new(levels: u8, first: u8) -> Self {
         Self {
             layers: [u16::MAX; output::REACH_LEVELS],
+            first,
             count: (usize::from(levels) + 1).min(output::REACH_LEVELS),
             complete: true,
             counted: false,
@@ -3938,8 +3948,11 @@ impl ReachAcc {
         // a tile has been counted.
         let counted = if self.counted { self.count } else { 0 };
         layers[counted..].fill(0);
+        // Fewer discards than the first were read in part, if at all.
+        layers[..usize::from(self.first).min(counted)].fill(0);
         Reach {
             layers,
+            first: self.first,
             count: self.count as u8,
             complete: self.complete,
         }

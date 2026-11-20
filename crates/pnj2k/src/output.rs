@@ -1090,10 +1090,19 @@ pub(crate) const REACH_LEVELS: usize = 33;
 /// For each number of discarded resolution levels, it gives the quality
 /// layers whose packets were all wholly present for the resolutions such a
 /// decode needs, in the tiles a decode reads.
+///
+/// A decode that discards levels reads a tile's packets only as far as the
+/// last of the resolutions it keeps, and its reach counts for its own
+/// number of discards and more alone. [`Codestream::reach`] reads every
+/// packet.
+///
+/// [`Codestream::reach`]: crate::Codestream::reach
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reach {
     pub(crate) layers: [u16; REACH_LEVELS],
-    /// How many entries of `layers` mean anything.
+    /// The first entry of `layers` that means anything.
+    pub(crate) first: u8,
+    /// One past the last entry of `layers` that means anything.
     pub(crate) count: u8,
     pub(crate) complete: bool,
 }
@@ -1102,6 +1111,7 @@ impl Default for Reach {
     fn default() -> Self {
         Self {
             layers: [0; REACH_LEVELS],
+            first: 0,
             count: 0,
             complete: false,
         }
@@ -1111,17 +1121,21 @@ impl Default for Reach {
 impl Reach {
     /// Complete layers for a decode that discards `reduce` levels.
     ///
-    /// `None` where some tile-component has fewer levels than that.
+    /// `None` where some tile-component has fewer levels than that, and
+    /// for fewer discards than the decode that gave the reach took, whose
+    /// resolutions it did not read.
     #[must_use]
     pub fn layers(&self, reduce: u8) -> Option<u16> {
-        (reduce < self.count).then(|| self.layers[usize::from(reduce)])
+        (self.first <= reduce && reduce < self.count).then(|| self.layers[usize::from(reduce)])
     }
 
-    /// Whether every packet of every tile was wholly present.
+    /// Whether every packet of every tile was read and wholly present.
     ///
     /// For the decode of a region
     /// ([`DecodeRequest::region`](crate::DecodeRequest::region)), that is
-    /// every tile the region touches.
+    /// every tile the region touches. A decode that discards levels reads
+    /// no packet after the last of the resolutions it keeps, and where any
+    /// comes after, its reach is not complete, whatever the data holds.
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.complete

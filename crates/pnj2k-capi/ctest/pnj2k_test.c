@@ -215,7 +215,7 @@ static void test_layout(void) {
     LAYOUT_FIELD(pnj2k_reach, struct_size, 0);
     LAYOUT_FIELD(pnj2k_reach, levels, 8);
     LAYOUT_FIELD(pnj2k_reach, complete, 12);
-    LAYOUT_FIELD(pnj2k_reach, reserved, 13);
+    LAYOUT_FIELD(pnj2k_reach, first, 13);
     LAYOUT_FIELD(pnj2k_reach, layers, 14);
     LAYOUT_END(pnj2k_reach, 80);
 

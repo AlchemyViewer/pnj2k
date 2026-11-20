@@ -65,6 +65,8 @@ modules: `decode`, what a decode gives and the executors it runs on;
 - Truncated files decode once the main header is complete, using complete
   packet contributions. `Reach` reports complete layers for each number
   of discarded levels. `Codestream::reach` reports them without decoding.
+  A decode that discards levels reads packets only as far as the last it
+  needs, and its reach counts for its own number of discards and more.
   `Codestream::layer_ends` reports each layer's last packet end.
   `Codestream::extend` accepts a longer prefix and resumes packet reading,
   rereading a tile if parameters, tile-parts or packed-header placement
@@ -198,13 +200,14 @@ modules: `decode`, what a decode gives and the executors it runs on;
 
 ### C API
 
-- `pnj2k.h`, ABI 4 (`pnj2k_abi_version`, `PNJ2K_ABI_VERSION`), with the
+- `pnj2k.h`, ABI 5 (`pnj2k_abi_version`, `PNJ2K_ABI_VERSION`), with the
   structs' layouts of 64-bit targets, the only ones the library builds for.
   ABI 3 made a zeroed `pnj2k_encode_params` Part 1's defaults, rather than
   Second Life's upload profile, which `preset` set to
   `PNJ2K_PRESET_SECOND_LIFE` keeps. ABI 4 made fixed point a decode's
   default, and its flag of value 2 `PNJ2K_FLOATING_POINT` where it was
-  `PNJ2K_FIXED_POINT`.
+  `PNJ2K_FIXED_POINT`. ABI 5 gave `pnj2k_reach` its `first`, the first
+  discard a reduced decode's reach counts.
 - The decoder: `pnj2k_probe` and `pnj2k_probe_with_limits`; decoders with
   an optional allocator (`pnj2k_decoder_new`, `pnj2k_decoder_free`);
   `pnj2k_decode` and `pnj2k_decode_planes`, into a caller's buffer and

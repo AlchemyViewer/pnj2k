@@ -68,6 +68,16 @@ reader appends contributions to each code-block's list. A block closes
 once it has all passes its bit-planes allow. Precincts record both visited
 layers and layers read completely; complete layers determine `Reach`.
 
+A decode that discards levels keeps the contributions of the resolutions
+it decodes alone, but a packet's length is known only from its header, so
+every packet before the last it needs is read. That last is known before
+the walk: of each component's resolutions up to its levels less those
+discarded, every precinct's packet in every layer, the components the
+decode leaves out among them. Once the walk has given that many the read
+stops, which in LRCP passes over the last layer's higher resolutions. Its
+reach then counts for its own number of discards and more, and is not
+complete where a packet went unread. A resumable read reads every packet.
+
 `progression.rs` implements B.12 without scanning empty reference-grid
 positions. Position-driven orders merge precincts through a heap with
 one cursor per component and resolution. Other skips pass over completed

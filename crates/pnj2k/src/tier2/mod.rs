@@ -102,6 +102,13 @@ pub(crate) struct Keep<'k> {
     /// Layers kept; a contribution from a later layer closes its
     /// code-block.
     pub(crate) layers: u16,
+    /// Where a read for a decode that discards this many levels stops: at
+    /// the packet after the last of every component's resolutions up to
+    /// its levels less this many, the components the decode leaves out
+    /// among them, so that what the data holds of those resolutions is
+    /// counted whole. What comes after it is no part of such a decode.
+    /// `None` reads every packet, as a resumable read always does.
+    pub(crate) stop: Option<u8>,
 }
 
 /// One code-block's entry in a packet header.
@@ -371,6 +378,10 @@ struct Reader<'a, 'w> {
     /// While `lost`, the tile-part a longer prefix is to bring before
     /// reading can take up again.
     wait: usize,
+    /// The packets still to come of the resolutions [`Keep::stop`] names,
+    /// the walk stopping at the packet after their last; `None` where it
+    /// reads every packet.
+    left: Option<u64>,
 }
 
 /// Reads tile `t`'s packets from `data` into `tile`'s code-blocks, keeping
@@ -542,6 +553,10 @@ pub(crate) fn read(
         passed,
         counted,
         wait: 0,
+        left: keep
+            .stop
+            .filter(|_| resume.is_none())
+            .map(|reduce| packets_up_to(tile, reduce, p.layers)),
     };
     let mut walk = std::mem::take(&mut r.s.walk);
     let mut order = Order::new(
@@ -592,6 +607,31 @@ pub(crate) fn read(
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// The packets of `layers` layers of each component's resolutions up to its
+/// levels less `reduce`, of every precinct the walk visits
+/// ([`Order::visit`]): all a read that stops for a decode discarding
+/// `reduce` levels reads before it stops ([`Keep::stop`]). The walk gives
+/// no packet twice, so once it has given as many of them it has given them
+/// all; where progression changes leave some out, it never has, and the
+/// read goes on to the end.
+fn packets_up_to(t: &Tile, reduce: u8, layers: u16) -> u64 {
+    let mut packets = 0u64;
+    for tc in &t.comps {
+        let full = t.resolutions[(tc.res + u32::from(tc.levels)) as usize];
+        if full.pw == 0 || full.ph == 0 {
+            continue;
+        }
+        for r in 0..=tc.levels.saturating_sub(reduce) {
+            let rr = t.resolutions[(tc.res + u32::from(r)) as usize];
+            if rr.pw > 0 && rr.ph > 0 {
+                let precincts = t.res_precincts(&rr).len() as u64;
+                packets = packets.saturating_add(precincts.saturating_mul(u64::from(layers)));
+            }
+        }
+    }
+    packets
 }
 
 /// Appends the bytes of `ranges` that `data` holds to the scratch's packed
@@ -800,6 +840,22 @@ impl Reader<'_, '_> {
     }
 
     fn packet(&mut self, pkt: Packet, tile: &mut Tile) -> ControlFlow<()> {
+        // A read that stops for a decode discarding levels has read every
+        // packet of the resolutions it counts: nothing after is the
+        // decode's.
+        if let Some(left) = &mut self.left {
+            if *left == 0 {
+                return ControlFlow::Break(());
+            }
+            let levels = tile.comps[usize::from(pkt.comp)].levels;
+            if self
+                .keep
+                .stop
+                .is_some_and(|reduce| pkt.res <= levels.saturating_sub(reduce))
+            {
+                *left -= 1;
+            }
+        }
         #[cfg(test)]
         {
             self.s.packets += 1;
@@ -1383,6 +1439,7 @@ mod tests {
         let keep = Keep {
             resolutions: &[Some(0)],
             layers: u16::MAX,
+            stop: None,
         };
         read(
             &cs,
@@ -1519,6 +1576,7 @@ mod tests {
         let keep = Keep {
             resolutions: &resolutions,
             layers: u16::MAX,
+            stop: None,
         };
         read(cs, data, 0, rect, p, tile, &keep, &styles, w, s, resume)
     }
@@ -1543,6 +1601,68 @@ mod tests {
             read_tile(&data[..len], &mut tile, &mut w, &mut s, r).unwrap();
         }
         ((contributions(&tile), w.into_vec()), fresh(data))
+    }
+
+    /// Reads tile 0's packets from `data` for a decode that discards
+    /// `reduce` levels, stopping where such a decode does or, without
+    /// `stop`, reading on to the end; gives what it read and how many
+    /// packets.
+    fn reduced(data: &[u8], reduce: u8, stop: bool) -> (Read, usize) {
+        let cs = crate::Codestream::parse(data, crate::Mode::Lenient).unwrap();
+        let (p, rect) = (cs.tile_params(0), cs.siz.tile_rect(0));
+        let mut tile = Tile::default();
+        tile.layout(&cs, rect, p).unwrap();
+        let resolutions: Vec<_> = p
+            .comps
+            .iter()
+            .map(|c| Some(c.style.levels - reduce))
+            .collect();
+        let styles: Vec<_> = p.comps.iter().map(|c| c.style.block_style).collect();
+        let keep = Keep {
+            resolutions: &resolutions,
+            layers: u16::MAX,
+            stop: stop.then_some(reduce),
+        };
+        let mut w = Warnings::new(crate::Mode::Lenient);
+        let mut s = Scratch::default();
+        read(
+            &cs, data, 0, rect, p, &mut tile, &keep, &styles, &mut w, &mut s, None,
+        )
+        .unwrap();
+        ((contributions(&tile), w.into_vec()), s.packets)
+    }
+
+    /// A read for a decode that discards levels stops at the packet after
+    /// the last of every component's resolutions it keeps, having kept
+    /// what a read of every packet keeps. Three components, four
+    /// resolutions and three layers, one precinct each, make 36 packets:
+    /// in LRCP the read passes over the last layer's resolutions above
+    /// those kept, and in RPCL over those resolutions whole.
+    #[test]
+    fn a_reduced_read_stops_after_the_last_packet_it_keeps() {
+        use crate::encode::Layer;
+        let pixels: Vec<u8> = (0..64 * 64 * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let image = crate::ImageRef::new(&pixels, 64, 64, 64 * 3, 3);
+        let layers = [Layer::Bytes(800), Layer::Bytes(2000), Layer::All];
+        for (progression, read) in [
+            (crate::Progression::Lrcp, [36, 33, 30, 27]),
+            (crate::Progression::Rpcl, [36, 27, 18, 9]),
+        ] {
+            let params = crate::EncodeParams::builder()
+                .levels(3)
+                .layers(&layers)
+                .progression(progression)
+                .build()
+                .unwrap();
+            let data = crate::Encoder::new(params).encode(&image).unwrap();
+            for (reduce, packets) in (0u8..).zip(read) {
+                let (whole, all) = reduced(&data, reduce, false);
+                let (stopped, taken) = reduced(&data, reduce, true);
+                assert_eq!(all, 36, "{progression:?}");
+                assert_eq!(taken, packets, "{progression:?}, reduce {reduce}");
+                assert_eq!(stopped, whole, "{progression:?}, reduce {reduce}");
+            }
+        }
     }
 
     /// A code-block takes no contribution past the passes its bit-planes

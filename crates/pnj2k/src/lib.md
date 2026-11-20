@@ -107,7 +107,9 @@ into pixels, no tile requires whole-tile decoding, and there are no warnings.
 
 In lenient mode, a truncated file decodes once its main header is complete.
 The decoder uses the complete contributions available in the prefix.
-The result's [`Reach`] reports complete quality layers for each reduction level.
+The result's [`Reach`] reports complete quality layers for each reduction level
+the decode reads: a decode that discards levels reads packets only as far
+as it needs them, and counts for its own number of discards and more.
 [`Codestream::extend`] accepts a longer prefix and resumes packet reading.
 It rereads a tile if its parameters, tile-parts or packed-header placement
 change. [`Codestream::reach`] reports available layers without decoding

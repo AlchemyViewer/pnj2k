@@ -104,6 +104,14 @@ of up to 8 bits in 16-bit fixed point by default, and the flag, once
 that set it now sets nothing, and one that did not sets
 `PNJ2K_FLOATING_POINT` to keep floating point.
 
+ABI 5 changed what a decode that discards levels reports of its reach. It
+reads no packet after the last of the resolutions it keeps, so
+`pnj2k_reach.first`, once a reserved byte, gives the first entry of
+`layers` that means anything, the levels discarded, those before it being
+0; and `complete` is false where a packet went unread. A program built for
+ABI 4 that read a reduced decode's reach for fewer discards asks
+`pnj2k_codestream_reach` instead.
+
 The layouts are those of 64-bit targets, and the library builds for no
 other. Each struct's size is a multiple of 8 with no padding: what would be
 padding is a field named `reserved`. Every size and field offset is fixed,
@@ -388,8 +396,11 @@ if (2 < reach.levels && reach.layers[2] > 0) {
 }
 ```
 
-`pnj2k_decoder_reach` gives the reach of the decoder's last decode, which
-is the same.
+`pnj2k_decoder_reach` gives the reach of the decoder's last decode. A
+decode that discards levels reads a tile's packets only as far as the
+last of the resolutions it keeps: its reach counts from `first`, the
+levels it discarded, and `complete` says whether it read every packet.
+`pnj2k_codestream_reach` reads every packet.
 
 ## Planes
 

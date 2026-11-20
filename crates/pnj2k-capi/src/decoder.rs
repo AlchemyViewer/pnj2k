@@ -353,17 +353,26 @@ pub unsafe extern "C" fn pnj2k_decoder_reach(
 /// A reach as C sees it.
 pub(crate) fn reach_out(r: &Reach) -> pnj2k_reach {
     let mut layers = [0; PNJ2K_REACH_LEVELS];
+    // The entries that mean anything run from the first the reach counts,
+    // the levels a decode discarded, to the last.
+    let mut first = None;
     let mut levels = 0;
     for (i, slot) in layers.iter_mut().enumerate() {
-        let Some(l) = r.layers(i as u8) else { break };
-        *slot = l;
-        levels = i + 1;
+        match r.layers(i as u8) {
+            Some(l) => {
+                *slot = l;
+                first.get_or_insert(i);
+                levels = i + 1;
+            }
+            None if first.is_some() => break,
+            None => {}
+        }
     }
     pnj2k_reach {
         struct_size: size_of::<pnj2k_reach>(),
         levels: levels as u32,
         complete: r.is_complete(),
-        reserved: 0,
+        first: first.unwrap_or(0) as u8,
         layers,
     }
 }

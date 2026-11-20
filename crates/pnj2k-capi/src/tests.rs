@@ -128,7 +128,7 @@ fn reach() -> pnj2k_reach {
         struct_size: size_of::<pnj2k_reach>(),
         levels: 0,
         complete: false,
-        reserved: 0,
+        first: 0,
         layers: [0; PNJ2K_REACH_LEVELS],
     }
 }
@@ -571,7 +571,7 @@ fn struct_layouts_are_the_abi() {
         reserved: 44, release: 48, release_user: 56, capacity: 64,
     });
     layout!(pnj2k_reach, size 80, min 80, {
-        struct_size: 0, levels: 8, complete: 12, reserved: 13, layers: 14,
+        struct_size: 0, levels: 8, complete: 12, first: 13, layers: 14,
     });
     layout!(pnj2k_warning, size 40, min 40, {
         struct_size: 0, message: 8, offset: 16, kind: 24, code: 28, tile: 32, reserved: 36,
@@ -1621,6 +1621,28 @@ fn reach_without_and_after_a_decode() {
             (after.levels, after.complete, after.layers[0]),
             (2, true, 1)
         );
+        // A decode discarding a level reads no further than the lowest
+        // resolution's packet, and counts from the one discard.
+        let mut p = params();
+        p.reduce = 1;
+        let mut small = [0u8; 16];
+        let mut half = image(&mut small);
+        let s = pnj2k_codestream_decode(
+            dec.0,
+            cs.0,
+            data.as_ptr(),
+            data.len(),
+            &raw const p,
+            &raw mut half,
+        );
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        let mut reduced = reach();
+        assert_eq!(pnj2k_decoder_reach(dec.0, &raw mut reduced), PNJ2K_OK);
+        assert_eq!(
+            (reduced.first, reduced.levels, reduced.complete),
+            (1, 2, false)
+        );
+        assert_eq!((reduced.layers[0], reduced.layers[1]), (0, 1));
         // A failure forgets it.
         let s = pnj2k_codestream_decode(dec.0, cs.0, data.as_ptr(), 4, null(), &raw mut img);
         assert_eq!(s, PNJ2K_DATA_MISMATCH);
