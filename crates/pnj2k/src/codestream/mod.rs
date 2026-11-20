@@ -54,6 +54,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
+use fearless_simd::{Level, Simd, dispatch};
+
 pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution};
 pub(crate) use params::{CodingParams, CompList};
 pub use probe::{Info, probe, probe_with_limits};
@@ -491,23 +493,43 @@ impl Codestream {
 
 /// A 64-bit digest of `bytes`, which data that differs in any byte or in
 /// length matches by chance about once in 2^64; no defence against data
-/// made to match. It reads eight bytes at a time into four lanes, each
+/// made to match. It reads eight bytes at a time into sixteen lanes, each
 /// step a bijection of its lane (an xor, an odd multiply and an xor-shift),
-/// fast enough to take over the whole of a codestream at every decode.
+/// so that a word that differs always leaves its lane different. With so
+/// many lanes no step waits on another's multiply, and at the instruction
+/// sets with a 64-bit vector multiply a step takes eight lanes at once: fast
+/// enough to take over the whole of a codestream at every parse and decode.
+/// The lanes are integers, so every instruction set gives the same digest.
 fn digest(bytes: &[u8]) -> u64 {
-    const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let step = |h: u64, w: u64| {
-        let h = (h ^ w).wrapping_mul(K);
-        h ^ h >> 29
-    };
+    dispatch!(Level::new(), simd => digest_lanes(simd, bytes))
+}
+
+/// [`digest`], the compiler taking its lanes in the vectors of `simd`'s
+/// instruction set.
+#[inline(always)]
+fn digest_lanes<S: Simd>(_: S, bytes: &[u8]) -> u64 {
+    const LANES: usize = 16;
     let word = |w: &[u8; 8]| u64::from_le_bytes(*w);
-    let mut lanes = [
+    // The fraction of pi, as Blowfish takes it.
+    let mut lanes: [u64; LANES] = [
         0x243F_6A88_85A3_08D3,
         0x1319_8A2E_0370_7344,
         0xA409_3822_299F_31D0,
         0x082E_FA98_EC4E_6C89,
+        0x4528_21E6_38D0_1377,
+        0xBE54_66CF_34E9_0C6C,
+        0xC0AC_29B7_C97C_50DD,
+        0x3F84_D5B5_B547_0917,
+        0x9216_D5D9_8979_FB1B,
+        0xD131_0BA6_98DF_B5AC,
+        0x2FFD_72DB_D01A_DFB7,
+        0xB8E1_AFED_6A26_7E96,
+        0xBA7C_9045_F12C_7F99,
+        0x24A1_9947_B391_6CF7,
+        0x0801_F2E2_858E_FC16,
+        0x6369_20D8_7157_4E69,
     ];
-    let (blocks, tail) = bytes.as_chunks::<32>();
+    let (blocks, tail) = bytes.as_chunks::<{ 8 * LANES }>();
     for block in blocks {
         let (words, _) = block.as_chunks::<8>();
         for (lane, w) in lanes.iter_mut().zip(words) {
@@ -532,6 +554,13 @@ fn digest(bytes: &[u8]) -> u64 {
     h ^= h >> 33;
     h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
     h ^ h >> 33
+}
+
+/// A step of a lane of [`digest`], a bijection of `h` for each word `w`.
+#[inline(always)]
+fn step(h: u64, w: u64) -> u64 {
+    let h = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ h >> 29
 }
 
 /// Markers a main header's walk stops at after a marker segment it may not
