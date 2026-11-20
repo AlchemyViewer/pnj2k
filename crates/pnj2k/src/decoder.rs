@@ -183,6 +183,13 @@ impl<'a> DecodeRequest<'a> {
     /// always use floating point, as do
     /// [floating-point planes](Self::float_planes).
     ///
+    /// So does an image's alpha, the second component of two or the
+    /// fourth of four, whatever `fixed` says. Over a flat area fixed point's
+    /// error is alike from sample to sample, and it turned much of a
+    /// transparent area's 0 into 1 and of an opaque area's 255 into 254:
+    /// the values a mask's cutoff and a check for opacity decide on. That
+    /// costs a decode of RGBA pixels about 2%.
+    ///
     /// # Examples
     ///
     /// ```
@@ -1559,10 +1566,8 @@ impl Decoder {
                 let tc = &tile.comps[c];
                 let top = tile.comp_resolutions(c)[usize::from(tc.levels - req.reduce)].rect;
                 let window = top.intersect(comp_area(&cs.siz, c, req.reduce, area));
-                (
-                    path_of(&p.comps[c], cs.siz.components[c].precision, req),
-                    window,
-                )
+                let precision = cs.siz.components[c].precision;
+                (path_of(&p.comps[c], precision, alpha_at(n, c), req), window)
             } else {
                 (Path::Deep, Rect::default())
             };
@@ -2374,11 +2379,23 @@ fn area_len(rect: Rect) -> Result<usize, Error> {
     usize::try_from(rect.area()).map_err(|_| Error::OutOfMemory)
 }
 
+/// Whether component `c` of an image of `n` is its alpha: the second of
+/// two and the fourth of four, as pixels of two and four channels have it.
+fn alpha_at(n: usize, c: usize) -> bool {
+    matches!((n, c), (2, 1) | (4, 3))
+}
+
 /// How a tile-component of parameters `cp` and `precision` bits is
 /// synthesised, from the headers alone: its bit-planes are the most any
 /// subband it decodes has, the guard bits and its step's exponent less one
 /// (E.1), and the region-of-interest shift.
-fn path_of(cp: &CompParams, precision: u8, req: &DecodeRequest<'_>) -> Path {
+///
+/// An `alpha` ([`alpha_at`]) runs the 9/7 in floating point whatever the
+/// request says. Fixed point's error, under a code value but alike over a
+/// flat area, turns much of a transparent area's 0 into 1 and of an opaque
+/// area's 255 into 254, and a mask's cutoff and a check for opacity decide
+/// on just those values.
+fn path_of(cp: &CompParams, precision: u8, alpha: bool, req: &DecodeRequest<'_>) -> Path {
     let levels = cp.style.levels;
     let top = levels.saturating_sub(req.reduce);
     let planes = (0..=top)
@@ -2395,7 +2412,7 @@ fn path_of(cp: &CompParams, precision: u8, req: &DecodeRequest<'_>) -> Path {
         } else {
             Path::Deep
         }
-    } else if precision <= NARROW_PRECISION && !req.floating && !req.float_planes {
+    } else if precision <= NARROW_PRECISION && !req.floating && !req.float_planes && !alpha {
         Path::Irr16
     } else if precision <= IRR32_PRECISION {
         Path::Irr32
@@ -2688,15 +2705,27 @@ impl Parts<'_> {
     ///
     /// That is where one vector packer takes every channel, and the colour
     /// transform, where there is one, joins the first three of them and no
-    /// component besides.
+    /// component besides. An alpha in floating point after channels in
+    /// fixed point ([`path_of`]) goes with them, as [`Self::float_last`]
+    /// says.
     fn straight(&self, comps: &Range<u16>, mct: bool) -> Option<Path> {
         let (first, last) = (usize::from(comps.start), usize::from(comps.end));
         let channels = self.paths.get(first..last)?;
         let path = *channels.first()?;
         let packed = matches!(path, Path::Irr32 | Path::Irr16 | Path::Rev16);
-        let shared = channels.iter().all(|&p| p == path);
+        let fixed = &channels[..channels.len() - usize::from(self.float_last(path, last))];
+        let shared = fixed.iter().all(|&p| p == path);
         let joined = !mct || (first == 0 && channels.len() >= 3);
         (packed && shared && joined && channels.len() <= MAX_CHANNELS).then_some(path)
+    }
+
+    /// Whether the channel before `last`, of a run whose first is in
+    /// `path`, is in floating point after channels in fixed point: its line
+    /// is then made the fixed point's ([`vector::f32_as_fix`]) to be packed
+    /// with theirs, which gives the bytes it gives on its own.
+    fn float_last(&self, path: Path, last: usize) -> bool {
+        let before = last.checked_sub(1).and_then(|c| self.paths.get(c));
+        path == Path::Irr16 && before == Some(&Path::Irr32)
     }
 
     /// Pulls line `y` of each channel and writes the lines into the pixels
@@ -2742,19 +2771,40 @@ impl Parts<'_> {
             return Ok(());
         }
         let ops = self.ops16(first);
+        let fixed = channels - usize::from(self.float_last(path, last));
         let mut rows: [&[i16]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
         let mut held = [const { None }; MAX_CHANNELS];
         straight_rows(
-            &mut rows[..channels],
+            &mut rows[..fixed],
             &mut held,
-            &self.chains16[first..last],
-            slots,
+            &self.chains16[first..first + fixed],
+            &slots[..fixed],
             self.pipes16,
             self.taps16,
             ops,
             y,
             ctx,
         )?;
+        if fixed < channels {
+            let mut float: [&[f32]; 1] = [&[]];
+            let mut held = [const { None }; 1];
+            straight_rows(
+                &mut float,
+                &mut held,
+                &self.chains_f[last - 1..last],
+                &slots[fixed..],
+                self.pipes_f,
+                self.taps_f,
+                &pipeline::IRR_F32,
+                y,
+                ctx,
+            )?;
+            let line = &mut self.lines16[last - 1];
+            clear_for(line, width)?;
+            line.resize(width, 0);
+            vector::f32_as_fix(level, line, &float[0][..width]);
+            rows[fixed] = line;
+        }
         let Some(dst) = pixel_row(target, channels, rect, y) else {
             return Ok(());
         };
@@ -3343,7 +3393,14 @@ fn tile_path(
     if c >= p.comps.len() || !needs(siz, rect, joins, wanted(c), c) {
         return None;
     }
-    let own = |c: usize| path_of(&p.comps[c], siz.components[c].precision, req);
+    let own = |c: usize| {
+        path_of(
+            &p.comps[c],
+            siz.components[c].precision,
+            alpha_at(n, c),
+            req,
+        )
+    };
     if c < 3 {
         let needed = [0, 1, 2].map(|c| c < p.comps.len() && needs(siz, rect, joins, wanted(c), c));
         if transform_in(siz, p, rect, req.reduce, area, joins, &needed) == Transform::Applies {

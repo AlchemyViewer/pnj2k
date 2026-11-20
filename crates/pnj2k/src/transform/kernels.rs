@@ -404,6 +404,16 @@ pub(crate) fn f32_to_u8(v: f32) -> u8 {
     (v.round_ties_even() + 128.0).clamp(0.0, 255.0) as u8
 }
 
+/// Floating-point samples of an 8-bit component as the 16-bit fixed-point
+/// samples that [`fix_to_u8`] makes the same bytes of as [`f32_to_u8`]
+/// makes of them: a whole code value each, so that the packers of fixed
+/// point take a channel decoded in floating point among theirs.
+pub(crate) fn f32_as_fix(out: &mut [i16], v: &[f32]) {
+    for (o, &v) in out.iter_mut().zip(v) {
+        *o = (i16::from(f32_to_u8(v)) - 128) << (FIX - 8);
+    }
+}
+
 /// Floating-point samples of 8-bit components, no colour transform.
 pub(crate) fn pack_f32(out: &mut [u8], rows: &[&[f32]], width: usize) {
     let n = rows.len();

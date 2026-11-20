@@ -365,8 +365,16 @@ F.3.6.
 Components up to 8 bits use 16-bit integer 5/3 when they have at most 14
 bit-planes. Their 9/7 uses 16-bit fixed point for integer output, and
 `f32` where a request asks for floating point or for floating-point
-planes. Fixed point maps the component's range to 13 bits and holds odd
-samples at half their value during each direction's lifting steps. Deeper
+planes, and for an image's alpha, the second component of two or the
+fourth of four: over a flat area fixed point's error is alike from sample
+to sample, and it turned a transparent area's 0 into 1 and an opaque
+area's 255 into 254 often enough to cut holes in masks and to make opaque
+textures look translucent. Pixels of fixed-point colour and a
+floating-point alpha are still packed straight from the chains, the
+alpha's line first turned into fixed-point samples that pack to the bytes
+it packs to itself. Fixed point maps the component's range to 13 bits and
+holds odd samples at half their value during each direction's lifting
+steps. Deeper
 components use `i32` or `f32`.
 
 A component whose precision or bit-planes exceed these paths, including

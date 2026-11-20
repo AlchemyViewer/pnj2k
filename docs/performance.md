@@ -26,7 +26,9 @@ SSSE3 on and AArch64's `sqrdmulh`
 
 The irreversible (9/7) wavelet runs in 16-bit fixed point by default for
 components of up to 8 bits, the faster of its two forms, and in 32-bit
-floating point for deeper ones. `DecodeRequest::fixed_point(false)` runs
+floating point for deeper ones and for an image's alpha, the second
+component of two or the fourth of four, whose 0 and 255 fixed point does
+not keep. `DecodeRequest::fixed_point(false)` runs
 it in floating point for every component. Fixed point lies within about a
 code value of the floating point (about 0.12 code values RMS), which is
 outside the tightest limits of ITU-T T.803's conformance tests

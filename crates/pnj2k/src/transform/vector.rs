@@ -1261,6 +1261,36 @@ pub(crate) fn pack_fix(level: Level, out: &mut [u8], rows: &[&[i16]], width: usi
     dispatch!(level, simd => pack_fix16(simd, false, out, rows, width));
 }
 
+/// Floating-point samples of an 8-bit component as the 16-bit fixed-point
+/// samples that pack to the same bytes, as [`kernels::f32_as_fix`]: the
+/// byte [`pack`] makes of each, less the level shift, at the fixed point's
+/// scale.
+#[inline(always)]
+fn as_fix<S: Simd>(simd: S, out: &mut [i16], v: &[f32]) {
+    let len = out.len().min(v.len());
+    let (out, v) = (&mut out[..len], &v[..len]);
+    let (low, high, level) = (
+        f32x16::splat(simd, 0.0),
+        f32x16::splat(simd, 255.0),
+        f32x16::splat(simd, 128.0),
+    );
+    let (byte, shift) = (i32x16::splat(simd, 0xFF), i32x16::splat(simd, 128));
+    let (os, or) = out.as_chunks_mut::<N>();
+    let (vs, vr) = v.as_chunks::<N>();
+    for (o, v) in os.iter_mut().zip(vs) {
+        let v = f32x16::from_slice(simd, v);
+        let v = (v.round_ties_even() + level).max(low).min(high);
+        let s = ((i32x16::truncate_from(v) & byte) - shift) << (kernels::FIX - 8);
+        let (low, high) = s.split();
+        low.narrow(high).store_slice(o);
+    }
+    kernels::f32_as_fix(or, vr);
+}
+
+pub(crate) fn f32_as_fix(level: Level, out: &mut [i16], v: &[f32]) {
+    dispatch!(level, simd => as_fix(simd, out, v));
+}
+
 /// Rows of luma, the two chroma and any channel after them to interleaved
 /// bytes, as [`ict_i16`] and then [`pack_fix`] give them.
 pub(crate) fn ict_pack_fix(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {

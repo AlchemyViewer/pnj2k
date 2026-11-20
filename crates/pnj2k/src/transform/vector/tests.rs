@@ -795,3 +795,65 @@ proptest! {
         check_coloured(&floats[..channels], ict_pack_f32, kernels::ict_pack_f32)?;
     }
 }
+
+proptest! {
+    #[test]
+    fn floating_point_as_fixed_point_matches_its_scalar_form(
+        width in 0usize..70,
+        seed in proptest::collection::vec(-300.0f32..300.0, 70),
+    ) {
+        let v: Vec<f32> = (0..width).map(|x| seed[x] + 0.5 * (x % 3) as f32).collect();
+        let mut want = vec![0i16; width];
+        kernels::f32_as_fix(&mut want, &v);
+        for level in levels() {
+            let mut got = vec![0i16; width];
+            f32_as_fix(level, &mut got, &v);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+}
+
+/// A floating-point channel in fixed point packs to the bytes it packs to
+/// itself, alone and beside fixed-point channels through the colour
+/// transform, ties, samples past the range and samples no component gives
+/// included.
+#[test]
+fn floating_point_as_fixed_point_packs_as_it_did() {
+    let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3.0e38, -3.0e38];
+    let alpha: Vec<f32> = (0..80)
+        .map(|x| match x % 4 {
+            0 => odd[x / 4 % odd.len()],
+            1 => x as f32 * 4.0 - 200.0,
+            _ => x as f32 * 0.25 - 130.5,
+        })
+        .collect();
+    let colour: Vec<Vec<i16>> = (0..3)
+        .map(|c| {
+            (0..80)
+                .map(|x| ((c * 37 + x * 91) % 8000) as i16 - 4000)
+                .collect()
+        })
+        .collect();
+    for level in levels() {
+        let mut fixed = vec![0i16; alpha.len()];
+        f32_as_fix(level, &mut fixed, &alpha);
+        let (mut want, mut got) = (vec![0u8; 80], vec![0u8; 80]);
+        pack_f32(level, &mut want, &[&alpha], 80);
+        pack_fix(level, &mut got, &[&fixed], 80);
+        assert_eq!(got, want, "alone, {level:?}");
+        let rows: Vec<&[i16]> = colour.iter().map(|r| &**r).chain([&*fixed]).collect();
+        let (mut want, mut got) = (vec![0u8; 320], vec![0u8; 320]);
+        ict_pack_fix(level, &mut got, &rows, 80);
+        ict_pack_fix(level, &mut want, &rows[..3], 80);
+        let mut bytes = vec![0u8; 80];
+        pack_f32(level, &mut bytes, &[&alpha], 80);
+        let expected: Vec<u8> = want[..240]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(&bytes)
+            .flat_map(|(rgb, &a)| [rgb[0], rgb[1], rgb[2], a])
+            .collect();
+        assert_eq!(got, expected, "beside colour, {level:?}");
+    }
+}

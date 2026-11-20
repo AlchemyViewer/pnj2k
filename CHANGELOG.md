@@ -29,6 +29,10 @@ modules: `decode`, what a decode gives and the executors it runs on;
   `DecodeRequest::fixed_point(false)` asks for floating point, as do
   `PNJ2K_FLOATING_POINT` in C and `pnj2k decode --floating-point`; the
   compliance statement's claims are made with it.
+  An image's alpha, the second component of two or the fourth of four,
+  runs in floating point either way: over a flat area fixed point's error
+  is alike from sample to sample, and it turned much of a transparent
+  area's 0 into 1 and of an opaque area's 255 into 254.
 - `Codestream::decoded_shape`, giving a `DecodedShape`: the pixel format
   and size a decode gives, from the headers alone.
 - `probe_with_limits`, a probe under the `Limits` a parse is given

@@ -24,7 +24,9 @@ with. Every claim below holds with these settings:
 One of these is not a decode's default. Left to itself, a decode runs the
 9/7 wavelet of components of up to 8 bits in 16-bit fixed point, which is
 faster ([performance.md](performance.md)) and lies within about a code
-value of floating point, but exceeds T.803's tightest error limits. These
+value of floating point, but exceeds T.803's tightest error limits. An
+image's alpha, the second component of two or the fourth of four, runs in
+floating point either way. These
 claims exclude it: a decode held to them asks for floating point. The 5/3
 wavelet and components deeper than 8 bits decode the same either way. The
 JP2 claim also applies with `DecodeRequest::srgb` enabled

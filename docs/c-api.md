@@ -398,7 +398,8 @@ requested component's decoded samples at its own size, precision and
 signedness, including components deeper than 16 bits. Samples of the
 reversible wavelet are exact. The irreversible wavelet of components of up
 to 8 bits runs in 16-bit fixed point unless `PNJ2K_FLOATING_POINT` asks
-for floating point.
+for floating point, but for an image's alpha, the second component of two
+or the fourth of four, which runs in floating point either way.
 With `PNJ2K_UPSAMPLE`, every plane has the image size; with
 `PNJ2K_INTERPOLATE` as well, a sample between a component's own is a
 blend of them, not one the codestream holds.

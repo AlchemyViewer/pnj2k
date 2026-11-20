@@ -70,8 +70,8 @@ from the headers.
 samples without pixel-format scaling, at its own size, precision and signedness. This supports
 subsampled, signed and deep components that pixel formats cannot represent.
 For components of up to 8 bits a decode runs the irreversible wavelet in
-16-bit fixed point; `DecodeRequest::fixed_point(false)` asks for floating
-point.
+16-bit fixed point, but for an image's alpha, which runs in floating point;
+`DecodeRequest::fixed_point(false)` asks for floating point throughout.
 
 A decoder reuses working buffers and releases them if retaining them would
 exceed the next decode's limits. Repeated successful decodes reuse buffers
@@ -284,9 +284,9 @@ caller's pixels. The wavelet and pixel kernels run on the best instruction
 set the CPU has, found once per decoder: SSE2 to AVX-512 on x86-64, NEON
 on AArch64, simd128 on WebAssembly, and a scalar form elsewhere. Every
 level gives the same result, bit for bit. The irreversible wavelet runs in
-16-bit fixed point for components of up to 8 bits, and in 32-bit floating
-point for deeper ones. `DecodeRequest::fixed_point(false)` runs it in
-floating point throughout: slower, within about a code value of fixed
+16-bit fixed point for components of up to 8 bits but an image's alpha,
+and in 32-bit floating point for the alpha and for deeper components.
+`DecodeRequest::fixed_point(false)` runs it in floating point throughout: slower, within about a code value of fixed
 point, and what the tightest limits of ITU-T T.803 ask
 ([docs/compliance.md](../../docs/compliance.md)).
 [docs/performance.md](../../docs/performance.md) has measurements and how

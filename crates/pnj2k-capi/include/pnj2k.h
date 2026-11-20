@@ -103,7 +103,9 @@
  *
  * A decode runs it in 16-bit fixed point for them by default, which is
  * faster and within about a code value of floating point; the tightest
- * limits of ITU-T T.803 ask for floating point.
+ * limits of ITU-T T.803 ask for floating point. An image's alpha, the
+ * second component of two or the fourth of four, runs in floating point
+ * either way, so that its 0 and 255 stay 0 and 255.
  */
 #define PNJ2K_FLOATING_POINT 2
 
@@ -2874,7 +2876,8 @@ void pnj2k_image_free(struct pnj2k_image *image);
  * `PNJ2K_UPSAMPLE`. Samples of the reversible wavelet are exact, but for
  * those `PNJ2K_INTERPOLATE` makes between a component's own. The
  * irreversible wavelet of components of up to 8 bits runs in 16-bit fixed
- * point unless `PNJ2K_FLOATING_POINT` asks for floating point.
+ * point unless `PNJ2K_FLOATING_POINT` asks for floating point, but for an
+ * image's alpha, which runs in floating point.
  * `*out` is set to the planes, or to NULL on every failure; free them with
  * `pnj2k_planes_free`.
  *

@@ -1364,7 +1364,7 @@ fn a_tile_decoded_whole_flips_its_rows() {
         let cs = Codestream::parse(&bytes, Mode::Lenient).unwrap();
         let cp = &cs.main_params.comps[0];
         assert_eq!(
-            super::path_of(cp, 8, &DecodeRequest::new()),
+            super::path_of(cp, 8, false, &DecodeRequest::new()),
             super::Path::Deep
         );
         let plain = decoder.decode(&cs, &bytes, &DecodeRequest::new()).unwrap();
