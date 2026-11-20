@@ -270,31 +270,8 @@ fn pack<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[f32]], width: usi
     assert!(n <= 4, "{n} channels packed into pixels of at most 4");
     assert!(!mct || n >= 3, "{n} rows for a colour transform of three");
     let whole = width / N * N;
-    let (low, high, level) = (
-        f32x16::splat(simd, 0.0),
-        f32x16::splat(simd, 255.0),
-        f32x16::splat(simd, 128.0),
-    );
-    // A channel's low byte alone, as a cast to `u8` keeps it: whatever an
-    // instruction set's conversion makes of a NaN the clamp let through
-    // stays out of the pixel's other channels.
-    let byte = i32x16::splat(simd, 0xFF);
     for x0 in (0..whole).step_by(N) {
-        let mut channels = [low; 4];
-        for (v, row) in channels.iter_mut().zip(rows) {
-            *v = f32x16::from_slice(simd, &row[x0..x0 + N]);
-        }
-        if mct {
-            let [l, cu, cv, _] = channels;
-            let [r, g, b] = ict_lanes(simd, l, cu, cv);
-            (channels[0], channels[1], channels[2]) = (r, g, b);
-        }
-        let mut pixels = i32x16::splat(simd, 0);
-        for (c, v) in channels[..n].iter().enumerate() {
-            let v = (v.round_ties_even() + level).max(low).min(high);
-            pixels |= (i32x16::truncate_from(v) & byte) << (8 * c as u32);
-        }
-        spread(simd, &mut out[x0 * n..(x0 + N) * n], pixels, n);
+        pack_lanes(simd, mct, out, rows, x0);
     }
     let tail: [&[f32]; 4] = std::array::from_fn(|c| rows.get(c).map_or(&[][..], |r| &r[whole..]));
     let (out, tail) = (&mut out[whole * n..], &tail[..n]);
@@ -303,6 +280,61 @@ fn pack<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[f32]], width: usi
     } else {
         kernels::pack_f32(out, tail, width - whole);
     }
+}
+
+/// Sixteen pixels from `x0` on, as [`pack`] packs them.
+///
+/// Each channel is its own variable, so that all stay in registers: held
+/// in an array of the channels and taken in a loop over the rows there
+/// are, which the compiler does not know the number of, they were each
+/// written to memory and read back, and written again around the colour
+/// transform.
+#[inline(always)]
+fn pack_lanes<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[f32]], x0: usize) {
+    let n = rows.len();
+    let (mut first, mut second, mut third) = (
+        load(simd, rows, 0, x0),
+        load(simd, rows, 1, x0),
+        load(simd, rows, 2, x0),
+    );
+    if mct {
+        [first, second, third] = ict_lanes(simd, first, second, third);
+    }
+    let mut pixels = byte(simd, first);
+    if n > 1 {
+        pixels |= byte(simd, second) << 8;
+    }
+    if n > 2 {
+        pixels |= byte(simd, third) << 16;
+    }
+    if n > 3 {
+        pixels |= byte(simd, load(simd, rows, 3, x0)) << 24;
+    }
+    spread(simd, &mut out[x0 * n..(x0 + N) * n], pixels, n);
+}
+
+/// Sixteen samples of row `c` from `x0` on, or zeros where there is no
+/// such row.
+#[inline(always)]
+fn load<S: Simd>(simd: S, rows: &[&[f32]], c: usize, x0: usize) -> f32x16<S> {
+    match rows.get(c) {
+        Some(row) => f32x16::from_slice(simd, &row[x0..x0 + N]),
+        None => f32x16::splat(simd, 0.0),
+    }
+}
+
+/// Sixteen samples of an 8-bit component as bytes, each in the low byte of
+/// its lane and the rest 0: level shifted, rounded half to even and
+/// clamped, as [`kernels::pack_f32`] makes them. A lane keeps its low byte
+/// alone, as a cast to `u8` does, so that whatever an instruction set's
+/// conversion makes of a NaN the clamp let through stays out of the
+/// pixel's other channels.
+#[inline(always)]
+fn byte<S: Simd>(simd: S, v: f32x16<S>) -> i32x16<S> {
+    let v = (v.round_ties_even() + f32x16::splat(simd, 128.0))
+        .max(f32x16::splat(simd, 0.0))
+        .min(f32x16::splat(simd, 255.0));
+    i32x16::truncate_from(v) & i32x16::splat(simd, 0xFF)
 }
 
 pub(crate) fn pack_f32(level: Level, out: &mut [u8], rows: &[&[f32]], width: usize) {
