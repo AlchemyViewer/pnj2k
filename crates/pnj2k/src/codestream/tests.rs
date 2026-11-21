@@ -2740,3 +2740,72 @@ fn a_main_header_a_whole_box_cuts_short_is_invalid() {
         assert_eq!(crate::probe(open), Err(Error::Truncated), "{keep}");
     }
 }
+
+/// The search finds what a search byte by byte finds, at every instruction
+/// set the host runs: among bytes a quarter of them 0xFF, which begin
+/// markers it takes and many it does not, in and across its blocks, from
+/// starts and to ends in and past them.
+#[test]
+fn the_search_finds_the_first_marker_as_a_byte_search_does() {
+    let reference = |data: &[u8], from: usize, end: usize, accept: &dyn Fn(u16) -> bool| {
+        let end = end.min(data.len());
+        (from..end.saturating_sub(1))
+            .find(|&i| data[i] == 0xFF && accept(u16::from_be_bytes([0xFF, data[i + 1]])))
+    };
+    let best = Level::new();
+    let mut levels = vec![best];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        levels.extend(best.as_avx2().map(Level::Avx2));
+        levels.extend(best.as_sse4_2().map(Level::Sse4_2));
+        levels.extend(best.as_sse2().map(Level::Sse2));
+    };
+    levels.push(Level::baseline());
+    let mut state = 1u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 56) as u8
+    };
+    let sot_or_eoc = |c: u16| c == SOT || c == EOC;
+    let eoc = |c: u16| c == EOC;
+    let accepts: [&dyn Fn(u16) -> bool; 2] = [&sot_or_eoc, &eoc];
+    for len in [0usize, 1, 2, 63, 64, 65, 66, 127, 128, 129, 130, 200, 333] {
+        for _ in 0..12 {
+            let data: Vec<u8> = (0..len)
+                .map(|_| match next() % 8 {
+                    0 | 1 => 0xFF,
+                    2 => 0x90,
+                    3 => 0x8F,
+                    _ => next(),
+                })
+                .collect();
+            for accept in accepts {
+                for from in [
+                    0,
+                    1,
+                    7,
+                    63,
+                    64,
+                    65,
+                    128,
+                    len / 2,
+                    len.saturating_sub(1),
+                    len,
+                ] {
+                    for end in [len, len.saturating_sub(1), len / 2, 65, len + 5] {
+                        let want = reference(&data, from, end, accept);
+                        let part = &data[..end.min(len)];
+                        for &level in &levels {
+                            let got =
+                                dispatch!(level, simd => search_in(simd, part, from, &accept));
+                            assert_eq!(got, want, "{len} bytes from {from} to {end}, {level:?}");
+                        }
+                        assert_eq!(search(&data, from, end, accept), want);
+                    }
+                }
+            }
+        }
+    }
+}

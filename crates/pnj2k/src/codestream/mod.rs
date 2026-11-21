@@ -54,7 +54,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use fearless_simd::{Level, Simd, dispatch};
+use fearless_simd::prelude::*;
+use fearless_simd::{Level, dispatch, u8x64};
 
 pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution};
 pub(crate) use params::{CodingParams, CompList};
@@ -575,14 +576,51 @@ const LENGTHLESS_RUN: usize = 8;
 
 /// The first position at or after `from`, before `end`, where a marker
 /// `accept` takes begins.
+///
+/// A truncated tile-part is searched to the end of the data, every byte of
+/// a streamed prefix's packet data, at each parse. So the search compares
+/// [`SEARCH_BLOCK`] bytes at a time with 0xFF, a vector comparison or two,
+/// and asks `accept` only of the codes its 0xFF bytes begin, in order:
+/// packet data holds an 0xFF in some hundreds of bytes.
 fn search(data: &[u8], from: usize, end: usize, accept: impl Fn(u16) -> bool) -> Option<usize> {
-    let end = end.min(data.len());
-    let mut i = from;
-    while i + 1 < end {
-        if data[i] == 0xFF && accept(u16::from_be_bytes([0xFF, data[i + 1]])) {
-            return Some(i);
+    let data = &data[..end.min(data.len())];
+    dispatch!(Level::new(), simd => search_in(simd, data, from, &accept))
+}
+
+/// The bytes [`search`] compares with 0xFF at a time: one AVX-512 register.
+const SEARCH_BLOCK: usize = 64;
+
+/// [`search`] to the end of `data`, in the vectors of `simd`'s instruction
+/// set.
+#[inline(always)]
+fn search_in<S: Simd>(
+    simd: S,
+    data: &[u8],
+    from: usize,
+    accept: &impl Fn(u16) -> bool,
+) -> Option<usize> {
+    let code = |i: usize| u16::from_be_bytes([0xFF, data[i + 1]]);
+    let ff = u8x64::splat(simd, 0xFF);
+    let mut at = from;
+    // Blocks with a byte after them, which a marker that begins with a
+    // block's last byte ends with.
+    while at < data.len().saturating_sub(SEARCH_BLOCK) {
+        let block = u8x64::from_slice(simd, &data[at..at + SEARCH_BLOCK]);
+        let mut ffs = block.simd_eq(ff).to_bitmask();
+        while ffs != 0 {
+            let i = at + ffs.trailing_zeros() as usize;
+            if accept(code(i)) {
+                return Some(i);
+            }
+            ffs &= ffs - 1;
         }
-        i += 1;
+        at += SEARCH_BLOCK;
+    }
+    while at < data.len().saturating_sub(1) {
+        if data[at] == 0xFF && accept(code(at)) {
+            return Some(at);
+        }
+        at += 1;
     }
     None
 }
