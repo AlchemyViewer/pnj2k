@@ -4100,6 +4100,166 @@ fn tiles_decoded_at_once_match_one_thread() {
     );
 }
 
+thread_local! {
+    /// The group of a [`Noting`] executor's that this thread's job runs in.
+    static GROUP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// An executor of groups on threads of its own that notes the runs a
+/// decode makes: the jobs of each run, and for each run in one group that
+/// group and the group of the thread that made it.
+struct Noting {
+    threads: usize,
+    groups: usize,
+    runs: std::sync::Mutex<Vec<usize>>,
+    asked: std::sync::Mutex<Vec<(usize, Option<usize>)>>,
+}
+
+impl Noting {
+    fn new(threads: usize, groups: usize) -> Self {
+        Self {
+            threads,
+            groups,
+            runs: std::sync::Mutex::default(),
+            asked: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Runs each job on a thread of its own, in the group `group` gives it.
+    fn each(count: usize, job: &(dyn Fn(usize) + Sync), group: &(dyn Fn(usize) -> usize + Sync)) {
+        std::thread::scope(|s| {
+            for i in 0..count {
+                s.spawn(move || {
+                    GROUP.set(Some(group(i)));
+                    job(i);
+                });
+            }
+        });
+    }
+}
+
+impl crate::decode::Executor for Noting {
+    fn threads(&self) -> usize {
+        self.threads
+    }
+
+    fn groups(&self) -> usize {
+        self.groups
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        self.runs.lock().unwrap().push(count);
+        Self::each(count, job, &|i| i % self.groups);
+    }
+
+    fn run_in(&self, group: usize, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        self.asked.lock().unwrap().push((group, GROUP.get()));
+        Self::each(count, job, &|_| group);
+    }
+}
+
+/// Tiles decoded at once, each over a share of the threads, have their
+/// jobs run in the group their own job is in, on an executor of one group
+/// or several, and give what a decode on one thread gives. The tiles' jobs
+/// are as many as the groups divide, so that each group has as many tiles
+/// at a time: one more job where that leaves a tile three threads, and
+/// fewer where it does not.
+#[test]
+fn tiles_decoded_at_once_stay_in_their_jobs_group() {
+    let mut decoder = Decoder::new();
+    #[cfg(feature = "parallel")]
+    let mut on_pools = 0;
+    // An image in tiles of 100, the threads, and the jobs its tiles have
+    // on one group, two and three.
+    for (width, height, threads, jobs) in [
+        // Six tiles on eight threads: two jobs of four threads.
+        (300, 200, 8, [2, 2, 2]),
+        // Nine on sixteen: three jobs of five threads, or four of four.
+        (300, 300, 16, [3, 4, 3]),
+        // Fifteen on sixteen: five jobs of three threads. Six would have
+        // two threads each, so two groups have four jobs and three three.
+        (500, 300, 16, [5, 4, 3]),
+    ] {
+        let bytes = tiled(width, height, 3, 100, false);
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let tiles = (width / 100 * (height / 100)) as usize;
+        let req = DecodeRequest::new();
+        let pixels = decoder.decode(&cs, &bytes, &req);
+        let planes = decoder.decode_planes(&cs, &bytes, &req);
+        assert!(pixels.is_ok() && planes.is_ok());
+        for groups in 1..=3 {
+            let at = format!("{tiles} tiles, {threads} threads, {groups} groups");
+            let noting = Noting::new(threads, groups);
+            let before = at_once();
+            let threaded = req.clone().executor(&noting);
+            assert!(decoder.decode(&cs, &bytes, &threaded) == pixels, "{at}");
+            assert!(
+                decoder.decode_planes(&cs, &bytes, &threaded) == planes,
+                "{at}"
+            );
+            assert_eq!(at_once() - before, 2, "{at}");
+            // One run of each decode's tiles, and no tile's jobs among the
+            // runs that spread over every group.
+            let jobs = jobs[groups - 1];
+            assert_eq!(noting.runs.into_inner().unwrap(), [jobs, jobs], "{at}");
+            let asked = noting.asked.into_inner().unwrap();
+            assert_eq!(asked.len(), 2 * tiles, "{at}: a run for each tile");
+            for &(group, from) in &asked {
+                assert_eq!(Some(group), from, "{at}");
+            }
+            // Each group with a job has tiles.
+            for group in 0..groups.min(jobs) {
+                assert!(asked.iter().any(|&(g, _)| g == group), "{at}");
+            }
+        }
+        // On rayon's pools, a group each, which run a group's jobs on its
+        // pool alone: at once where the tiles are enough for the threads.
+        #[cfg(feature = "parallel")]
+        for sizes in [&[4, 4][..], &[8, 8], &[3, 3, 3]] {
+            let pools: Vec<rayon::ThreadPool> = sizes
+                .iter()
+                .map(|&threads| {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            let before = at_once();
+            let threaded = req.clone().executor(&pools);
+            assert!(
+                decoder.decode(&cs, &bytes, &threaded) == pixels,
+                "{sizes:?}"
+            );
+            assert!(
+                decoder.decode_planes(&cs, &bytes, &threaded) == planes,
+                "{sizes:?}"
+            );
+            on_pools += at_once() - before;
+        }
+    }
+    #[cfg(feature = "parallel")]
+    assert!(on_pools >= 8, "{on_pools} decodes at once on pools");
+}
+
+/// An executor that says nothing of groups runs the jobs of a run in one
+/// as it runs any: each once.
+#[test]
+fn a_run_in_a_group_is_a_run_where_an_executor_has_none() {
+    use crate::decode::{Executor, ScopedThreads};
+
+    let executors: [&dyn Executor; 3] = [
+        &ScopedThreads::new(3),
+        &InTurn { reverse: false },
+        &InGroups(InTurn { reverse: true }, 2),
+    ];
+    for executor in executors {
+        let ran = std::sync::Mutex::new(vec![0; 5]);
+        executor.run_in(1, 5, &|i| ran.lock().unwrap()[i] += 1);
+        assert_eq!(ran.into_inner().unwrap(), [1; 5]);
+    }
+}
+
 /// The output's split between the rows of tiles counts against the limit
 /// on decoded bytes before the tiles are decoded at once: a lock for each
 /// row and a strip of every plane for each. Here 1,000 rows of tiles of 32

@@ -278,10 +278,12 @@ list of the output's rows for each decode. An executor whose threads fall
 into groups that share a cache, as a pool held to each cache group of a
 processor does, says so (`Executor::groups`), and a decode into pixels
 then decodes the two halves of an image's rows at once, each within one
-group. With the `parallel` feature an array or a `Vec` of rayon pools is
-such an executor, a group to a pool; a decode on one hands each pool past
-the first a job from outside it. It suits one large image decoded alone; a
-program decoding many images at once gains more from a decoder per thread.
+group, and of an image of a few tiles each tile within one
+(`Executor::run_in`). With the `parallel` feature an array or a `Vec` of
+rayon pools is such an executor, a group to a pool; a decode on one hands
+each pool past the first a job from outside it. It suits one large image
+decoded alone; a program decoding many images at once gains more from a
+decoder per thread.
 
 ## Speed
 

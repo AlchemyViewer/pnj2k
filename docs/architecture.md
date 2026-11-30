@@ -481,6 +481,38 @@ as fast in two bands on sixteen threads and 1.33 on thirty-two, and
 photographs at about a bit a pixel no faster on sixteen and 1.1 to 1.2
 times on thirty-two.
 
+Tiles decoded at once keep to a group each too. A job that spreads its
+tile over a share of the threads does so from inside the job, and a run of
+the tile's jobs through `Executor::run` put them in every group in turn,
+whichever group the tile's own job was in: on two pools a 25.6 megapixel
+HT photograph in 8 or 12 tiles decoded 0.86 to 0.94 times as fast as on
+one pool. The job asks instead for the tile's jobs in its own group
+(`Executor::run_in`, through `Part` in `decoder/at_once.rs`). The pools of
+`executor.rs` run them on that group's pool alone, and an executor that
+says nothing of it runs them as it runs any. Such a tile is one group's,
+so it is decoded in one band, as on an executor of one group. The photograph
+in 8 to 16 tiles then decodes 1.36 to 1.53 times as fast as it did on
+sixteen threads with HT code-blocks and 1.18 to 1.34 times without, 1.56
+to 1.71 and 1.18 to 1.38 on thirty-two, and 1.07 to 1.6 times as fast as
+on one pool. A tile to a thread has no jobs to place.
+
+The trait could not keep a tile in a group as it stood. A run that hands
+every group the jobs and has only one group's do anything goes through the
+other pools, its jobs on their waiting threads' stacks: it read 0.68 to
+0.86 of asking the one pool, and on sixteen threads less than doing
+nothing where the code-blocks are not HT.
+
+The tiles' jobs go to the groups in turn, so they are made as many as the
+groups divide, which gives each group as many tiles at a time and so as
+many jobs as it has threads: the next such number up where that leaves a
+tile three threads, and the next down where it does not. Three jobs of
+five threads on two pools of eight gave one pool ten jobs and the other
+five, and the photograph without HT then decoded no faster than on one
+pool; four jobs of four decode it 1.07 to 1.09 times as fast. Rounding
+down instead, to two jobs of eight, took the HT photograph from 1.35 times
+one pool's speed to 1.16, a tile's transforms having little use for the
+threads past five.
+
 A band's feed uses one of its two slots on up to sixteen threads. Two
 bands of two slots hold seven rows of each subband's code-blocks where one
 band holds three, and five with a slot each, which on sixteen threads is

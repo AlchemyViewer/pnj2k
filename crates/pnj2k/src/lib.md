@@ -279,9 +279,10 @@ list of the output's rows for each decode. An executor whose threads fall
 into groups that share a cache, as a pool held to each cache group of a
 processor does, says so ([`Executor::groups`]), and a decode into pixels
 then decodes the two halves of an image's rows at once, each within one
-group. With the `parallel` feature an array or a `Vec` of rayon pools is
-such an executor, a group to a pool; a decode on one hands each pool past
-the first a job from outside it.
+group, and of an image of a few tiles each tile within one
+([`Executor::run_in`]). With the `parallel` feature an array or a `Vec` of
+rayon pools is such an executor, a group to a pool; a decode on one hands
+each pool past the first a job from outside it.
 
 ```rust
 # let grey = vec![128u8; 256 * 256];
@@ -352,6 +353,7 @@ release.
 [`EncodeParamsBuilder::reversible`]: encode::EncodeParamsBuilder::reversible
 [`Executor`]: decode::Executor
 [`Executor::groups`]: decode::Executor::groups
+[`Executor::run_in`]: decode::Executor::run_in
 [`HtSets::Multiple`]: encode::HtSets::Multiple
 [`ImageRef16`]: encode::ImageRef16
 [`Jp2`]: jp2::Jp2

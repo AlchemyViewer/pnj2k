@@ -110,7 +110,8 @@ pub trait Executor: Sync {
     /// ```
     ///
     /// An executor on pools of another kind does as those do: it gives
-    /// its groups here, and runs job `i` in group `i % groups`.
+    /// its groups here, runs job `i` in group `i % groups`, and runs the
+    /// jobs of one group in that group ([`run_in`](Self::run_in)).
     fn groups(&self) -> usize {
         1
     }
@@ -125,6 +126,24 @@ pub trait Executor: Sync {
     /// A decode whose executor returns with a job not run, or not run to
     /// its end, fails with [`Error::InvalidRequest`](crate::Error::InvalidRequest).
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync));
+
+    /// Runs `job(0)` to `job(count - 1)` as [`run`](Self::run) does, every
+    /// one on a thread of group `group`, which is under
+    /// [`groups`](Self::groups).
+    ///
+    /// A decode of an image of several tiles gives each of a few jobs
+    /// tiles to decode in turn, and where the tiles are fewer than the
+    /// threads spreads each tile over a share of them: from inside a job
+    /// it runs the tile's jobs here, in the group its own job is in, so
+    /// that what a tile's jobs pass between them stays in one cache.
+    ///
+    /// By default the jobs go to [`run`](Self::run), which is all an
+    /// executor of one group needs. An executor of several that leaves it
+    /// so has each such tile's jobs in every group.
+    fn run_in(&self, group: usize, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        let _ = group;
+        self.run(count, job);
+    }
 }
 
 /// Starts scoped threads for each set of jobs using [`std::thread::scope`].
@@ -207,7 +226,8 @@ impl Executor for rayon::ThreadPool {
 }
 
 /// Rayon pools, a group each ([`groups`](Executor::groups)): job `i` runs
-/// on pool `i % N`, the pools at once.
+/// on pool `i % N`, the pools at once, and the jobs of one group
+/// ([`run_in`](Executor::run_in)) on that group's pool alone.
 ///
 /// Hold each pool's threads to the cores of one cache group as they start
 /// ([`rayon::ThreadPoolBuilder::start_handler`]), and a decode keeps each
@@ -233,6 +253,10 @@ impl<P: Borrow<rayon::ThreadPool> + Sync, const N: usize> Executor for [P; N] {
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
         run_in_turn(self, count, job);
     }
+
+    fn run_in(&self, group: usize, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        run_on(self, group, count, job);
+    }
 }
 
 /// Rayon pools, a group each, as an array of them is, where their number
@@ -252,6 +276,10 @@ impl<P: Borrow<rayon::ThreadPool> + Sync> Executor for Vec<P> {
 
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
         run_in_turn(self, count, job);
+    }
+
+    fn run_in(&self, group: usize, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        run_on(self, group, count, job);
     }
 }
 
@@ -285,6 +313,25 @@ where
         (0..count).for_each(job);
     } else {
         run_from(pools, 0, count, job);
+    }
+}
+
+/// Runs `job(0)` to `job(count - 1)` on pool `group` alone, counted round
+/// the pools; on the caller's thread with no pool. Made from a thread of
+/// that pool, as a decode makes it, the run takes no thread of another.
+#[cfg(feature = "parallel")]
+fn run_on<P>(pools: &[P], group: usize, count: usize, job: &(dyn Fn(usize) + Sync))
+where
+    P: Borrow<rayon::ThreadPool> + Sync,
+{
+    use rayon::iter::{IntoParallelIterator, ParallelIterator};
+
+    if pools.is_empty() {
+        (0..count).for_each(job);
+    } else {
+        pools[group % pools.len()]
+            .borrow()
+            .install(|| (0..count).into_par_iter().for_each(job));
     }
 }
 

@@ -77,6 +77,16 @@ modules: `decode`, what a decode gives and the executors it runs on;
   default, is a decode as before. With the `parallel` feature an array or
   a `Vec` of rayon's pools, owned, borrowed or shared, is an executor of
   as many groups: job `i` runs on pool `i % groups`, the pools at once.
+- `Executor::run_in` runs jobs all in one of an executor's groups. A
+  decode of an image of a few tiles, which gives each of a few jobs tiles
+  to decode and spreads each tile over a share of the threads, runs a
+  tile's jobs in the group its own job is in, and makes those jobs as many
+  as the groups divide. The method goes to `run` unless an executor says
+  otherwise, and an array or a `Vec` of rayon's pools runs it on the
+  group's pool alone. On two pools held to a cache group each, a 25.6
+  megapixel photograph in 8 to 16 tiles decodes 1.2 to 1.5 times as fast
+  as it did on 16 threads and 1.2 to 1.7 times on 32, where it was slower
+  than on one pool. A tile to a thread, and one group, are as before.
 - Truncated files decode once the main header is complete, using complete
   packet contributions. `Reach` reports complete layers for each number
   of discarded levels. `Codestream::reach` reports them without decoding.

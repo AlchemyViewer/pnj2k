@@ -52,9 +52,15 @@ const TILES_PER_JOB: usize = 3;
 
 /// A share of an executor's threads: what one job's tile spreads over,
 /// where the tiles are too few to keep every thread at a tile of its own.
+///
+/// The tile's jobs run in `group`, the group of threads its own job is in
+/// ([`Executor::run_in`]), so that on an executor whose threads fall into
+/// groups that share a cache a tile stays in one. A tile is one group's,
+/// then, and is decoded as on an executor of one group.
 struct Part<'a> {
     all: &'a dyn Executor,
     threads: usize,
+    group: usize,
 }
 
 impl Executor for Part<'_> {
@@ -63,7 +69,7 @@ impl Executor for Part<'_> {
     }
 
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
-        self.all.run(count, job);
+        self.all.run_in(self.group, count, job);
     }
 }
 
@@ -348,6 +354,25 @@ impl Decoder {
             2 => return false,
             within => (groups, within),
         };
+        // A tile spread over threads stays in the group of threads its job
+        // is in, on an executor whose threads fall into groups that share
+        // a cache, and the jobs go to those groups in turn. A number of
+        // jobs the groups divide gives each group as many tiles at a time,
+        // and so as many jobs as it has threads: the next such number up,
+        // where that leaves a tile three threads, and the next down where
+        // it does not.
+        let caches = executor.0.groups().max(1);
+        let (jobs, within) = if within > 1 && jobs > caches && jobs % caches != 0 {
+            let up = jobs.next_multiple_of(caches);
+            let jobs = if threads / up >= 3 {
+                up
+            } else {
+                jobs - jobs % caches
+            };
+            (jobs, threads / jobs)
+        } else {
+            (jobs, within)
+        };
         // And no more jobs than the tiles' samples repay.
         let samples = self
             .claims
@@ -390,6 +415,7 @@ impl Decoder {
         let part = Part {
             all: executor.0,
             threads: within,
+            group: 0,
         };
         let mut alone = req.clone();
         alone.executor = (within > 1).then_some(Exec(&part));
@@ -540,7 +566,19 @@ impl Decoder {
             reach: ReachAcc::new(cs.min_levels(), req.reduce),
             warnings: Vec::new(),
         });
+        // Job `i` runs in group `i % groups` of the executor's, and so do
+        // the jobs each of its tiles is spread over.
         executor.0.run(jobs, &|i| {
+            let part = Part {
+                group: i % caches,
+                ..part
+            };
+            let mut mine = alone.clone();
+            mine.executor = (within > 1).then_some(Exec(&part));
+            let tiles = Tiles {
+                req: &mine,
+                ..tiles
+            };
             let mut decoder = lock(&beside[i]);
             let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
             // Tiles with no tile-part are not decoded here, and each tile's

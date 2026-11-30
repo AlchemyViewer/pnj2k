@@ -1,5 +1,6 @@
 //! The executors on rayon's pools a group each: which pool runs which job,
-//! that the pools run at once, and how many jobs they say they run.
+//! in turn or all in one group, that the pools run at once, and how many
+//! jobs they say they run.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -35,8 +36,19 @@ fn group_here() -> Option<usize> {
 /// Runs `count` jobs on `executor`, giving the group each ran in, by job.
 /// A job run twice, or not at all, fails the test.
 fn groups_of(executor: &dyn Executor, count: usize) -> Vec<Option<usize>> {
+    seen_by(count, |job| executor.run(count, job))
+}
+
+/// Runs `count` jobs in `group` of `executor`, giving the group each ran
+/// in, by job. A job run twice, or not at all, fails the test.
+fn groups_in(executor: &dyn Executor, group: usize, count: usize) -> Vec<Option<usize>> {
+    seen_by(count, |job| executor.run_in(group, count, job))
+}
+
+/// The group each of `count` jobs ran in, by job, as `run` ran them.
+fn seen_by(count: usize, run: impl FnOnce(&(dyn Fn(usize) + Sync))) -> Vec<Option<usize>> {
     let seen = Mutex::new(vec![Vec::new(); count]);
-    executor.run(count, &|i| seen.lock().unwrap()[i].push(group_here()));
+    run(&|i| seen.lock().unwrap()[i].push(group_here()));
     let seen = seen.into_inner().unwrap();
     seen.iter()
         .enumerate()
@@ -184,6 +196,55 @@ fn no_pool_runs_its_jobs_on_the_callers_thread() {
     assert_eq!(none.threads(), 1);
     assert_eq!(none.groups(), 1);
     assert_eq!(groups_of(&none, 3), vec![None; 3]);
+    assert_eq!(groups_in(&none, 2, 3), vec![None; 3]);
+}
+
+/// A run in a group puts every job on that group's pool, each once,
+/// however many there are for its threads and whatever thread makes the
+/// run: one of no pool, of that pool or of another. A group past the
+/// pools is counted round them.
+#[test]
+fn a_run_in_a_group_keeps_every_job_in_its_pool() {
+    for n in 1..=3 {
+        let pools = pools(&vec![2; n]);
+        for group in 0..2 * n {
+            for count in [0, 1, 5] {
+                let want = vec![Some(group % n); count];
+                let at = format!("{n} pools, group {group}, {count} jobs");
+                assert_eq!(groups_in(&pools, group, count), want, "{at}");
+                for from in 0..n {
+                    let got = pools[from].install(|| groups_in(&pools, group, count));
+                    assert_eq!(got, want, "{at}, from pool {from}");
+                }
+            }
+        }
+    }
+    let array = [pool(0, 1), pool(1, 2)];
+    assert_eq!(groups_in(&array, 1, 3), vec![Some(1); 3]);
+    assert_eq!(groups_in(&[&array[0], &array[1]], 0, 3), vec![Some(0); 3]);
+}
+
+/// Runs made in their own groups from inside the jobs of a run that takes
+/// every thread, as a decode makes them for an image of a few tiles, end,
+/// each with its jobs on its own job's pool and no other's.
+#[test]
+fn runs_in_their_jobs_groups_from_inside_a_run_end() {
+    for threads in [&[1, 1][..], &[2, 2, 2]] {
+        let pools = pools(threads);
+        let n = threads.len();
+        let outer = pools.threads();
+        let inner = Mutex::new(Vec::new());
+        pools.run(outer, &|i| {
+            assert_eq!(group_here(), Some(i % n));
+            let groups = groups_in(&pools, i % n, 3);
+            inner.lock().unwrap().push((i % n, groups));
+        });
+        let inner = inner.into_inner().unwrap();
+        assert_eq!(inner.len(), outer, "{threads:?}");
+        for (group, groups) in inner {
+            assert_eq!(groups, vec![Some(group); 3], "{threads:?}");
+        }
+    }
 }
 
 /// A run made from inside a job of another run, as a decode makes them
