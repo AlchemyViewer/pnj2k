@@ -591,7 +591,14 @@ pub(crate) fn ppm(
     for &count in parts {
         let part = &heads[next..next + count as usize];
         next += count as usize;
-        let bytes: u32 = part.iter().sum();
+        let bytes = part.iter().try_fold(0u32, |sum, &h| sum.checked_add(h));
+        let bytes = bytes.ok_or_else(|| {
+            Error::InvalidParameter(
+                "a tile-part's packet headers of 2^32 bytes or more: Nppm says no more (T.800 \
+                 A.7.4)"
+                    .to_owned(),
+            )
+        })?;
         // PPM segments split only between complete packet headers (T.800
         // A.7.4). Keep Nppm in the same segment as the first header, if any.
         let first = part.first().map_or(0, |&h| h as usize);
