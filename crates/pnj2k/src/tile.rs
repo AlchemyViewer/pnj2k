@@ -519,6 +519,9 @@ impl Tile {
             (share && crect.is_empty())
                 .then(|| (area, comp.precision, std::ptr::from_ref(cp) as usize))
         };
+        // Code-blocks and precincts are numbered in 32 bits, whatever a
+        // limit raised past them allows.
+        let most = limits.max_code_blocks.min(u64::from(u32::MAX));
         let (mut resolutions, mut bands) = (0u64, 0u64);
         for (c, cp) in p.comps.iter().enumerate() {
             if let Some(key) = empty_key(c, cp) {
@@ -573,7 +576,7 @@ impl Tile {
                 let (ppx, ppy) = cp.style.precinct(r.into());
                 let (pw, ph) = precinct_counts(rr, ppx, ppy);
                 precincts += u64::from(pw) * u64::from(ph);
-                limits::check("precincts in a tile", precincts, limits.max_code_blocks)?;
+                limits::check("precincts in a tile", precincts, most)?;
                 let subbands = subbands(levels, r);
                 precinct_bands += u64::from(pw) * u64::from(ph) * subbands.len() as u64;
                 let (xcb, ycb) = cp.style.block_size(r);
@@ -612,7 +615,7 @@ impl Tile {
                         (bx0, by0, bw, bh)
                     };
                     blocks += u64::from(bw) * u64::from(bh);
-                    limits::check("code-blocks in a tile", blocks, limits.max_code_blocks)?;
+                    limits::check("code-blocks in a tile", blocks, most)?;
                     self.bands.push(Band {
                         orient,
                         rect: band,

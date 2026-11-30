@@ -31,7 +31,7 @@ use crate::error::Warnings;
 use crate::executor::Executor;
 use crate::limits::{self, grow_exact, held};
 use crate::output::{Plane, Samples};
-use crate::tile::{component_rect, rect_at_level};
+use crate::tile::{Tile, component_rect, items, rect_at_level};
 use crate::{Error, Warning};
 
 /// The samples of the tiles a job is worth starting for: a few times what
@@ -394,9 +394,19 @@ impl Decoder {
         let mut alone = req.clone();
         alone.executor = (within > 1).then_some(Exec(&part));
         let each = line_bytes(cs, &alone).saturating_add(staged);
+        // And the output's rows are split between the rows of tiles, each
+        // behind a lock, with a strip of every plane where it is planes.
+        let rows = siz.tiles_y as usize;
+        let strips = match target {
+            Target::Planes(planes) => items::<Strip<'_>>(planes.len() as u64),
+            Target::Pixels { .. } => 0,
+        };
+        let locked = items::<Mutex<Band<'_>>>(1) + super::ahead::LOCK_BYTES;
+        let shared = (rows as u64).saturating_mul(locked.saturating_add(strips));
         let counted = self
             .counted
-            .saturating_add(each.saturating_mul(jobs as u64));
+            .saturating_add(each.saturating_mul(jobs as u64))
+            .saturating_add(shared);
         if limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes).is_err() {
             return false;
         }
@@ -406,13 +416,26 @@ impl Decoder {
         // The layouts of the jobs' tiles, and the one this decoder keeps,
         // together within the limit on one tile's.
         let share = cs.limits.max_layout_bytes / (jobs as u64 + 1);
-        for d in &mut self.beside[..jobs] {
+        // A layout kept from an earlier decode that is past the share is
+        // given up before any job lays out a tile, and so is that of a
+        // decoder no job takes.
+        let trim = |tile: &mut Tile, share: u64| {
+            if tile.layout_bytes() > share {
+                *tile = Tile::default();
+            }
+        };
+        trim(&mut self.tile, share);
+        for (i, d) in self.beside.iter_mut().enumerate() {
             let d = own(d);
-            d.share = Some((share, jobs as u64));
-            d.counted = counted;
+            if i < jobs {
+                trim(&mut d.tile, share);
+                d.share = Some((share, jobs as u64));
+                d.counted = counted;
+            } else {
+                trim(&mut d.tile, 0);
+            }
         }
 
-        let rows = siz.tiles_y as usize;
         let band = |q: usize, c: usize| row_window(cs, req, area, q as u32, c);
         let mut bands: Vec<Mutex<Band<'_>>> = Vec::new();
         if bands.try_reserve_exact(rows).is_err() {
@@ -468,6 +491,11 @@ impl Decoder {
                     return false;
                 }
                 strips.resize_with(rows, Vec::new);
+                for strips in &mut strips {
+                    if strips.try_reserve_exact(planes.len()).is_err() {
+                        return false;
+                    }
+                }
                 for (k, plane) in planes.iter_mut().enumerate() {
                     let (x0, width, top) = (plane.x0, plane.width, plane.y0);
                     let mut rest = Rows::of(&mut plane.samples);

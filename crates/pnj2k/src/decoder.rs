@@ -43,7 +43,7 @@ use crate::tile::{
 };
 use crate::transform::kernels::{self, FIX};
 use crate::transform::vector;
-use crate::transform::{BandBuf, Coef, synthesize_level};
+use crate::transform::{BandBuf, Coef, MARGIN, synthesize_level};
 use crate::{Error, Warning, limits};
 use fearless_simd::Level;
 
@@ -1009,7 +1009,18 @@ impl Decoder {
         }
         // A layout past this codestream's limit goes alone: laying a tile
         // out trims what it keeps to the limit, and the rest stays warm.
-        if self.tile.layout_bytes() > cs.limits.max_layout_bytes {
+        let kept = self.tile.layout_bytes();
+        // So do those of the decoders that decode tiles beside this one,
+        // kept from a decode at once under other limits, where they and
+        // this one's are together past it.
+        let beside = self.beside.iter_mut().map(|d| own(d).tile.layout_bytes());
+        let beside = beside.fold(0u64, u64::saturating_add);
+        if kept.saturating_add(beside) > cs.limits.max_layout_bytes {
+            for d in &mut self.beside {
+                own(d).tile = Tile::default();
+            }
+        }
+        if kept > cs.limits.max_layout_bytes {
             self.tile = Tile::default();
         }
         let counted = fresh.saturating_add(extra);
@@ -2009,7 +2020,9 @@ impl Decoder {
     /// colour transform widens them to, and the most that decoding one,
     /// widening one or making one a plane of pixels holds beside them.
     /// Decoding a component holds its subbands, which together are as many
-    /// samples as it has, the resolution below and the one being made.
+    /// samples as it has, the resolution below and the one being made, and
+    /// a line of its longer side twice: a column, and a line with the
+    /// samples the transform reflects past its ends.
     fn deep_bytes(
         &self,
         cs: &Codestream,
@@ -2030,13 +2043,21 @@ impl Decoder {
             let size = if wide(c) || (widened && c < 3) { 8 } else { 4 };
             let held = area.saturating_mul(size);
             works = works.saturating_add(held);
-            beside = beside.max(held.saturating_add(held / 2));
+            let lines = 2 * (deep_line(tile.comp_resolutions(c)[top].rect) as u64) * size;
+            beside = beside.max(held.saturating_add(held / 2).saturating_add(lines));
             if pixels || widened {
                 beside = beside.max(area.saturating_mul(4));
             }
         }
         works.saturating_add(beside)
     }
+}
+
+/// The samples of the longest line the transform of a tile-component
+/// decoded whole up to the resolution of `rect` holds: its longer side,
+/// which no lower resolution's passes, and what is reflected past its ends.
+fn deep_line(rect: Rect) -> usize {
+    rect.width().max(rect.height()) as usize + 2 * MARGIN
 }
 
 /// Decodes component `c` of the tile `ctx` holds whole, discarding `reduce`
@@ -2105,6 +2126,10 @@ fn decode_component<T: FromCoefficient>(
     let mut cur = std::mem::take(&mut bands[0][0]);
     let mut cur_rect = resolutions[0].rect;
     let (mut out, mut line, mut ext) = (Vec::new(), Vec::new(), Vec::new());
+    // The transform's lines, reserved at the longest it makes them.
+    let longest = deep_line(resolutions[usize::from(top)].rect);
+    line.try_reserve_exact(longest)?;
+    ext.try_reserve_exact(longest)?;
     let levels = resolutions[1..=usize::from(top)].iter().zip(&bands[1..]);
     for (res, coefficients) in levels {
         ctx.cancelled()?;
@@ -2160,10 +2185,17 @@ pub(crate) fn read_packets(
     let tiles = cs.siz.tiles() as usize;
     packets.tiles.resize_with(tiles, || None);
     packets.len = data.len();
+    // The limit bounds every tile's layout together: those kept from the
+    // read of a shorter prefix count from the start, each until it is read
+    // or laid out again.
     let mut scratch = tier2::Scratch::default();
+    let kept = |k: &Option<Box<TilePackets>>| k.as_deref().map_or(0, |k| k.tile.layout_bytes());
+    scratch.hold(packets.tiles.iter().map(kept));
+    let limit = cs.limits.max_layout_bytes;
     for t in 0..tiles {
         let Some(ct) = cs.tiles[t].as_deref().filter(|ct| !ct.parts.is_empty()) else {
             packets.tiles[t] = None;
+            scratch.release(t);
             continue;
         };
         let parts: Vec<(usize, usize)> = ct
@@ -2186,8 +2218,15 @@ pub(crate) fn read_packets(
         let rect = cs.siz.tile_rect(t as u32);
         let slot = &mut packets.tiles[t];
         if !slot.as_deref().is_some_and(same) {
+            // Laid out anew, in what the other tiles' layouts leave of the
+            // limit, once the layout it had is given up.
+            *slot = None;
+            let others = scratch.release(t);
             let mut fresh = Box::<TilePackets>::default();
-            fresh.tile.layout(cs, rect, p)?;
+            fresh
+                .tile
+                .layout_within(cs, rect, p, limit.saturating_sub(others))
+                .map_err(|e| tier2::across_tiles(e, others, limit))?;
             *slot = Some(fresh);
         }
         let state = slot
@@ -3578,6 +3617,13 @@ fn fused_shape(
     Some((format, out.width(), out.height()))
 }
 
+/// The bytes of a plane of `w` by `h` samples at the widest samples, or
+/// the most 64 bits say where limits raised past the defaults allow more.
+fn plane_bytes(w: u32, h: u32) -> u64 {
+    8u64.saturating_mul(u64::from(w))
+        .saturating_mul(u64::from(h))
+}
+
 /// The pixel format, width and height of a decode of `req` into pixels,
 /// worked out from the headers: what [`Decoder::decode`] gives and what
 /// [`Decoder::decode_into`] needs, where the decode succeeds.
@@ -3654,7 +3700,7 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
             .collect::<Result<_, Error>>()?;
         // Each mapped plane is counted at the widest samples.
         mapped = planes.iter().fold(0u64, |sum, &(w, h, _)| {
-            sum.saturating_add(8 * u64::from(w) * u64::from(h))
+            sum.saturating_add(plane_bytes(w, h))
         });
     }
     // Then the channel definitions' order, a channel defined as several
@@ -3668,7 +3714,7 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         for &i in &order {
             if std::mem::replace(&mut taken[i], true) {
                 let (w, h, _) = planes[i];
-                mapped = mapped.saturating_add(8 * u64::from(w) * u64::from(h));
+                mapped = mapped.saturating_add(plane_bytes(w, h));
             }
         }
         planes = order.iter().map(|&i| planes[i]).collect();
@@ -3677,7 +3723,7 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
     let (width, height) = same_size(planes.iter().map(|p| (p.0, p.1)))?;
     if let Some(c) = &conversion {
         c.check_channels(planes.len())?;
-        let samples = u64::from(width) * u64::from(height);
+        let samples = u64::from(width).saturating_mul(u64::from(height));
         mapped = mapped.saturating_add(c.bytes(samples));
     }
     // A palette, a component mapping or channel definitions make other

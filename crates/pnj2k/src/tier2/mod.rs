@@ -241,6 +241,40 @@ impl Scratch {
             + self.ends.as_ref().map_or(0, held)
             + held(&self.packed_from)
     }
+
+    /// Counts the layouts of the tiles a codestream keeps from a shorter
+    /// prefix's read, `layouts` the bytes of each by tile, so that the
+    /// limit bounds them with those of the tiles read again before them.
+    pub(crate) fn hold(&mut self, layouts: impl Iterator<Item = u64>) {
+        self.held.clear();
+        self.held.extend(layouts);
+        self.held_total = self.held.iter().fold(0, |sum, &h| sum.saturating_add(h));
+    }
+
+    /// Counts tile `t`'s layout no longer, as it is given up; gives the
+    /// bytes of the other tiles' layouts.
+    pub(crate) fn release(&mut self, t: usize) -> u64 {
+        if let Some(h) = self.held.get_mut(t) {
+            self.held_total -= std::mem::take(h);
+        }
+        self.held_total
+    }
+}
+
+/// The refusal of a tile's layout in what `others`, the bytes of the other
+/// tiles' layouts, leave of `limit`, as one of all the layouts together
+/// where the tile's alone is within the limit.
+pub(crate) fn across_tiles(e: Error, others: u64, limit: u64) -> Error {
+    match e {
+        Error::LimitExceeded { value, .. } if others > 0 && value <= limit => {
+            Error::LimitExceeded {
+                what: "layout bytes across tiles",
+                value: others.saturating_add(value),
+                limit,
+            }
+        }
+        e => e,
+    }
 }
 
 /// Where a resumable read stopped: the tile-part, byte and packed-header
@@ -450,7 +484,12 @@ pub(crate) fn read(
     if let Some(r) = resume.as_deref_mut() {
         let ppt = ct.ppt.iter().map(|(_, range)| range);
         if r.headers.is_some_and(|h| h != headers) || !r.ppt.iter().eq(ppt.take(r.ppt.len())) {
-            tile.layout(cs, rect, p)?;
+            // Again from its start, in what the other tiles' layouts leave
+            // of the limit.
+            let limit = cs.limits.max_layout_bytes;
+            let others = s.held.get(t as usize).map_or(0, |&h| s.held_total - h);
+            tile.layout_within(cs, rect, p, limit.saturating_sub(others))
+                .map_err(|e| across_tiles(e, others, limit))?;
             w.truncate(0);
             *r = Resume::default();
         }
@@ -580,8 +619,9 @@ pub(crate) fn read(
         res.ppt
             .extend(ct.ppt.iter().map(|(_, range)| range.clone()));
         if let Some(at) = r.reread {
-            // The changes made from the packet to read again on.
-            res.undo.extend_from_slice(&r.s.log);
+            // The changes made from the packet to read again on: the log
+            // itself, which the next packet read starts anew.
+            std::mem::swap(&mut res.undo, &mut r.s.log);
             res.contributions = r.contributions_before;
             res.warnings = r.warnings_before;
             res.at = at;
@@ -1067,7 +1107,10 @@ impl Reader<'_, '_> {
                                 self.error = Some(e);
                                 return ControlFlow::Break(());
                             }
-                            tile.contributions.reserve_exact(more);
+                            if let Err(e) = tile.contributions.try_reserve_exact(more) {
+                                self.error = Some(e.into());
+                                return ControlFlow::Break(());
+                            }
                             if let Some(h) = self.s.held.get_mut(t) {
                                 *h = bytes;
                                 self.s.held_total = others + bytes;

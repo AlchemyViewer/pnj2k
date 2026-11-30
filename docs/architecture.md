@@ -369,9 +369,12 @@ tiles are decoded in turn, so that every error is the one a decode on one
 thread gives: a tile that fails, a warning in strict mode, a decode
 cancelled, a tile decoded whole, or a limit that a job's share does not
 fit. Before any job starts, each job's working memory and a tile's samples
-are counted against `max_decoded_bytes`; each job's tile is laid out in an
-equal share of `max_layout_bytes`, one share left for the layout the
-decoder itself keeps.
+are counted against `max_decoded_bytes`, and with them the output's split
+between the rows of tiles: a lock for each row, and under planes a strip
+of every plane for each. Each job's tile is laid out in an equal share of
+`max_layout_bytes`, one share left for the layout the decoder itself
+keeps; a layout kept from an earlier decode that is past its share is
+given up first.
 
 `pipeline/relay.rs` takes the transform off the thread that writes the
 output. The first job writes lines out; each of the next jobs, as many as

@@ -24,7 +24,7 @@ pub(crate) trait Coef: Copy + Default + std::fmt::Debug + Send + 'static {
 
 /// Samples beyond each end that symmetric extension provides: enough for
 /// the 9/7's four lifting steps.
-const MARGIN: usize = 4;
+pub(crate) const MARGIN: usize = 4;
 
 /// Index `i` reflected into `lo..hi` (PSE_O, F.3.7); `hi - lo` at least 2.
 ///

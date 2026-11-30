@@ -3477,6 +3477,49 @@ fn tiles_decoded_at_once_match_one_thread() {
     );
 }
 
+/// The output's split between the rows of tiles counts against the limit
+/// on decoded bytes before the tiles are decoded at once: a lock for each
+/// row and a strip of every plane for each. Here 1,000 rows of tiles of 32
+/// components take over a megabyte of them beside a megabyte of planes,
+/// so under limits a megabyte apart the planes are decoded, in turn, where
+/// the split does not fit.
+#[test]
+fn the_rows_of_tiles_decoded_at_once_count_against_the_limit() {
+    use crate::encode::{ComponentRef, Components, Tiles};
+    use crate::{EncodeParams, Encoder, Limits};
+
+    let (width, height, count) = (8u32, 1000u32, 32usize);
+    let samples = busy_image(width, height, 1, 9);
+    let comps: Vec<_> = (0..count)
+        .map(|_| ComponentRef::new(&*samples, width, height, width as usize))
+        .collect();
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .levels(0)
+        .colour_transform(Some(false))
+        .tiles(Tiles::new(width, 1))
+        .build()
+        .unwrap();
+    let bytes = Encoder::new(params)
+        .encode_components(&Components::new(width, height, &comps))
+        .unwrap();
+    let threads = crate::decode::ScopedThreads::new(4);
+    let req = DecodeRequest::new().executor(&threads);
+    let mut decoder = Decoder::new();
+    // Whether a decode under `limit` succeeds, and with its tiles at once.
+    let mut decode = |limit: u64| {
+        let limits = Limits::default().max_decoded_bytes(limit);
+        let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+        let before = at_once();
+        let decoded = decoder.decode_planes(&cs, &bytes, &req).is_ok();
+        (decoded, at_once() > before)
+    };
+    assert_eq!(decode(1 << 30), (true, true));
+    let steps = (4..40).map(|k| decode(k << 18));
+    let in_turn = steps.filter(|&taken| taken == (true, false)).count();
+    assert!(in_turn >= 4, "{in_turn} limits of 256 KiB apart");
+}
+
 /// A tiled codestream whose code-blocks hold markers warns of each as a
 /// decode on one thread does, in the tiles' order, and in strict mode
 /// fails at the same one; a cancelled decode is cancelled.
