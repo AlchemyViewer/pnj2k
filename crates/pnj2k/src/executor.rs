@@ -9,7 +9,9 @@
 /// transform; the others decode code-blocks ahead of it. An image of many
 /// tiles is submitted as one set of jobs instead, each decoding whole
 /// tiles. Output does not depend on the executor, thread count or job
-/// order.
+/// order. An executor whose threads fall into groups that share a cache
+/// says so ([`groups`](Self::groups)), and a decode then keeps each half
+/// of a tile's rows to one group.
 ///
 /// Where such an image's tiles are too few for a thread each, a job
 /// submits the jobs of each tile it decodes: [`run`](Self::run) is then
@@ -52,9 +54,85 @@ pub trait Executor: Sync {
     /// A decode with one thread runs on the caller's alone.
     fn threads(&self) -> usize;
 
+    /// How many groups its threads fall into, the threads of a group
+    /// sharing a cache: 1 unless an executor says otherwise.
+    ///
+    /// The library starts no threads and pins none, so only the caller
+    /// knows which of its threads share a cache: on a processor of two
+    /// cache groups, an executor made of a pool held to each has two. A
+    /// decode on such an executor splits a tile's rows into two bands and
+    /// keeps the jobs of each in one group ([`run`](Self::run)), so that
+    /// the samples a band's jobs pass between them stay in one cache.
+    /// More groups than two get two bands, each group's jobs working for
+    /// the band of its parity.
+    ///
+    /// One group, the default, is a decode as it has always run.
+    ///
+    /// # Examples
+    ///
+    /// Two rayon pools, the threads of each held to the cores of one cache
+    /// group as they start:
+    ///
+    /// ```
+    /// # #[cfg(feature = "parallel")] {
+    /// use pnj2k::decode::Executor;
+    /// use rayon::prelude::*;
+    ///
+    /// struct TwoGroups([rayon::ThreadPool; 2]);
+    ///
+    /// impl Executor for TwoGroups {
+    ///     fn threads(&self) -> usize {
+    ///         let [even, odd] = &self.0;
+    ///         even.current_num_threads() + odd.current_num_threads()
+    ///     }
+    ///
+    ///     fn groups(&self) -> usize {
+    ///         2
+    ///     }
+    ///
+    ///     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+    ///         let [even, odd] = &self.0;
+    ///         // Job `i` in group `i % 2`. A thread of the first pool
+    ///         // starts the second, then runs the first's jobs with the
+    ///         // rest of its pool while it waits.
+    ///         even.install(|| {
+    ///             rayon::join(
+    ///                 || odd.install(|| (1..count).into_par_iter().step_by(2).for_each(job)),
+    ///                 || (0..count).into_par_iter().step_by(2).for_each(job),
+    ///             );
+    ///         });
+    ///     }
+    /// }
+    ///
+    /// /// Holds the calling thread to the cores of cache group `group`:
+    /// /// the system's own call, or a crate's.
+    /// fn pin(group: usize) {
+    ///     # let _ = group;
+    /// }
+    ///
+    /// let pool = |group| {
+    ///     rayon::ThreadPoolBuilder::new()
+    ///         // As many as the group has cores.
+    ///         .num_threads(2)
+    ///         .start_handler(move |_| pin(group))
+    ///         .build()
+    /// };
+    /// let groups = TwoGroups([pool(0)?, pool(1)?]);
+    /// let req = pnj2k::DecodeRequest::new().executor(&groups);
+    /// # let _ = req;
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    fn groups(&self) -> usize {
+        1
+    }
+
     /// Runs `job(0)` to `job(count - 1)`, each once, at once or in turn.
     ///
     /// It returns once every one has returned.
+    ///
+    /// An executor of several [`groups`](Self::groups) runs job `i` on a
+    /// thread of group `i % groups`.
     ///
     /// A decode whose executor returns with a job not run, or not run to
     /// its end, fails with [`Error::InvalidRequest`](crate::Error::InvalidRequest).

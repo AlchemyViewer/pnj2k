@@ -108,6 +108,7 @@ fn with_ctx<R>(
         cancel: None,
         level: Isa::new(),
         ahead: Some(ahead),
+        band: 0,
     });
     (r, w.into_vec())
 }
@@ -132,6 +133,7 @@ fn help(pipe: &Pipe<i16>, source: &Mutex<Fake>, ahead: &Ahead, tile: &Tile, mode
         mode,
         t1: &mut t1,
         gather: &mut gather,
+        band: 0,
     };
     pipe.help(source, &REV_I16, &mut crew);
 }

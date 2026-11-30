@@ -235,6 +235,8 @@ pub(crate) struct Crew<'a> {
     pub(crate) mode: Mode,
     pub(crate) t1: &'a mut tier1::Decoder,
     pub(crate) gather: &'a mut Vec<Contribution>,
+    /// The band of the tile's rows whose chain it fills batches from.
+    pub(crate) band: u8,
 }
 
 impl Crew<'_> {
@@ -263,6 +265,7 @@ impl Crew<'_> {
             cancel: self.shared.cancel,
             level: self.shared.level,
             ahead: Some(self.ahead),
+            band: self.band,
         };
         let mut chain = lock(chain);
         for i in 0..lines {
@@ -410,7 +413,9 @@ impl<T: Lane> Pipe<T> {
                     }
                     // No room, or the output thread fills a batch itself.
                     drop(state);
-                    let assisted = crew.ahead.assist(crew.t1, crew.gather, crew.shared);
+                    let assisted = crew
+                        .ahead
+                        .assist(crew.t1, crew.gather, crew.shared, crew.band);
                     state = lock(&self.state);
                     if assisted {
                         continue;
@@ -536,6 +541,7 @@ impl<T: Lane> Tap<T> {
                     mode: ctx.w.mode(),
                     t1: &mut *ctx.t1,
                     gather: &mut *ctx.gather,
+                    band: ctx.band,
                 };
                 crew.fill(chain, ops, &mut batch, lines, width);
                 let mut state = lock(&pipe.state);
@@ -559,7 +565,7 @@ impl<T: Lane> Tap<T> {
                         cancel: ctx.cancel,
                         level: ctx.level,
                     };
-                    ahead.assist(ctx.t1, ctx.gather, &shared)
+                    ahead.assist(ctx.t1, ctx.gather, &shared, ctx.band)
                 }
                 None => false,
             };

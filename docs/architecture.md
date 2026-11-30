@@ -307,10 +307,14 @@ Each level synthesises the columns needed by the level above, extending
 four positions on either side for lifting. Strips decode only the
 code-blocks under those columns. Sample-by-sample kernels make the result
 identical to a crop of the full decode. A window starting below the first
-line can request lower-level rows in reverse order. Those levels use
+line can request lower-level rows in reverse order. Its levels start with
 32-line rings instead of eight, reduced for short levels, to avoid lifting
-a line again after its neighbours have advanced too far. Untouched tiles
-are not read.
+a line again after its neighbours have advanced too far. Once the window's
+first line is handed out, the lines before it are needed no more and those
+after it stand as a sweep from the resolution's first line would have left
+them, so each level moves the lines it still needs into the eight-line
+ring and goes on in that, a quarter of the memory to keep in a core's
+cache. Untouched tiles are not read.
 
 `pipeline/ahead.rs` decodes blocks before synthesis on executor threads.
 Each strip has two row slots. The shared list orders rows by their
@@ -406,6 +410,66 @@ synthesising its lines with the line it was met on, and the error that
 ended it; the output thread records and fails with them as it comes to each
 line, so that their order is that of one thread however far ahead the
 batches ran.
+
+On an executor whose threads fall into groups that share a cache
+(`Executor::groups`), a tile decoded into pixels is split into two bands of
+its rows, each decoded by the jobs of one group. The library starts no
+threads and pins none, so the executor says which of its threads share a
+cache: it runs job `i` in group `i % groups`, and a decode numbers its jobs
+so that a band's share a parity. The first two jobs write the two bands'
+rows, each band's next synthesise a component each, and the rest decode
+code-blocks. A band has chains of its own, laid for its rows as a region's
+are, and pipes of its own; one decode ahead serves both. Each band's
+strips have feeds of their own, so each band has slots of its own and its
+rows are listed by their place in its own sweep. A job claims rows of its
+own band first, and the other's only when its own has none within reach,
+so most rows are decoded in the cache they are synthesised in, and no job
+is idle while either band has code-blocks to decode. A job that has
+written its band's rows goes on decoding code-blocks for the other.
+
+The bands exist for the cache. A whole decode on sixteen threads has one
+output job and three helpers however many threads it has, and on images
+whose code-blocks are cheap they set its pace. Two bands on threads free to
+run anywhere gained nothing there: with the workers' sleep gone, synthesis
+and the pack cost 39% and 71% more thread-time, their samples crossing
+from one cache group to the other. Held to a group each, a 25.6 megapixel
+HT photograph decodes 1.36 times as fast on sixteen threads and 1.66 on
+thirty-two, and photographs at about a bit a pixel 1.1 and 1.25 to 1.4;
+those whose code-blocks set the pace gain 1 to 5%. One group, which every
+executor has unless it says otherwise, is a decode in one band.
+
+Both bands need the rows of code-blocks at their edge: eight lines of a
+subband at the most, the reach of the lifting steps on either side at each
+level. The tile is split halfway down a row of the top level's
+code-blocks, so that the bands share one such row of each subband there.
+A row both need is listed once and decoded once, into a slot the lower
+band's feed keeps for it beside its others (`Ahead::twin`,
+`Ahead::take_edge`). The band below comes to it first, as its sweep
+starts, and copies it; the band above comes to it as its own sweep ends,
+and swaps it away as any row is taken. A tile is split only where its
+rows allow: every component it decodes hands out the same samples on a
+line-based path, its code-blocks are at least four lines high, so that a
+subband's shared rows are three at the most, and it has four rows of the
+top level's code-blocks or more. Other tiles, and every decode into
+planes, are decoded in one band.
+
+A band's feed uses one of its two slots on up to sixteen threads. Two
+bands of two slots hold seven rows of each subband's code-blocks where one
+band holds three, and five with a slot each, which on sixteen threads is
+no slower. With more threads the workers of a band outnumber the
+code-blocks one row ahead of each strip leaves them: on thirty-two, the
+25.6 megapixel photograph at a bit a pixel decodes in 17.0 ms with one slot
+and 14.7 ms with two.
+
+A decode on one thread comes to the first band's lines before the
+second's. So the first band's warnings are recorded before the second's,
+and the first band's error is the decode's, which then ends the second;
+the second band's error is the decode's only where the first has none, so
+the first goes on to its end. A code-block the second band's first line
+reaches that the first band has reached too warns of nothing the first
+band has not warned of already. Workers wait for work while either band's
+output job runs and return between the two where an executor runs them in
+turn.
 
 The 9/7 scaling factor K is folded into subband dequantisation and applied
 to lines entering from the level below. Each level has unit gain. The
@@ -574,6 +638,18 @@ for the tile's largest rows and blocks. A strip uses the same feed at
 every reduction, preserving allocation-free repeated decodes on a
 persistent pool regardless of which worker claims each block. Parsing
 separately allocates header tables.
+
+A decode that may split a tile into two bands also counts the second
+band's memory, over the tiles that are split: its chains, with 32-line
+rings for its first line; for each strip its row, its feed's slots and the
+rows the feed keeps for both bands, two where the code-blocks are eight
+lines high or more and three where they are four; its pipes, for half the
+threads; and what the decoder keeps for each component. The first band's
+feeds then count a band's slots, unless some tile is decoded in one band.
+A decoder that has decoded a 25.6 megapixel image of three components
+holds 26 MB after a decode in one band on sixteen threads and 44 MB after
+one in two; on thirty-two threads, where a band's feeds use both their
+slots, 27 MB and 59 MB.
 
 ## Encoding
 

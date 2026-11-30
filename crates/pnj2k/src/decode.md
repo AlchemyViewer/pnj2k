@@ -27,7 +27,10 @@ A decode runs on the caller's thread unless its request names an
 [`ScopedThreads`] is the executor the crate supplies, and the `parallel`
 feature implements the trait for rayon's thread pools. Another pool
 serves once it implements the trait: a decode's samples, warnings and
-errors are the same on any number of threads.
+errors are the same on any number of threads. An executor made of a pool
+for each cache group of a processor says how many it has
+([`Executor::groups`]), and a decode into pixels then keeps each half of an
+image's rows in one group's cache.
 
 # Examples
 

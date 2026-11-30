@@ -275,7 +275,11 @@ so the repeated decodes into a caller's buffer described above also
 allocate nothing on the pool, but for the block rayon's own queue takes
 for every 63rd job handed to a pool from outside it. An image of many tiles
 is decoded with its tiles at once, a tile to a thread, which allocates a
-list of the output's rows for each decode.
+list of the output's rows for each decode. An executor whose threads fall
+into groups that share a cache, as a pool held to each cache group of a
+processor does, says so ([`Executor::groups`]), and a decode into pixels
+then decodes the two halves of an image's rows at once, each within one
+group.
 
 ```rust
 # let grey = vec![128u8; 256 * 256];
@@ -345,6 +349,7 @@ release.
 [`EncodeParamsBuilder::quality_cap`]: encode::EncodeParamsBuilder::quality_cap
 [`EncodeParamsBuilder::reversible`]: encode::EncodeParamsBuilder::reversible
 [`Executor`]: decode::Executor
+[`Executor::groups`]: decode::Executor::groups
 [`HtSets::Multiple`]: encode::HtSets::Multiple
 [`ImageRef16`]: encode::ImageRef16
 [`Jp2`]: jp2::Jp2

@@ -449,6 +449,7 @@ impl Decoder {
                 x0,
                 y0,
                 flip,
+                ..
             } => {
                 let mut rest: &mut [u8] = out;
                 let mut at = 0;
@@ -478,6 +479,7 @@ impl Decoder {
                         x0: *x0,
                         y0: if rect.is_empty() { 0 } else { rect.y0 },
                         flip: *flip,
+                        skip: 0,
                     })));
                 }
                 // By row of tiles, the first first.
@@ -626,6 +628,7 @@ impl Decoder {
                     x0: window.x0,
                     y0: window.y0,
                     flip: false,
+                    skip: 0,
                 };
                 self.tile(
                     cs,

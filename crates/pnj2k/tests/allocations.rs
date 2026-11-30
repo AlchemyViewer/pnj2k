@@ -2,7 +2,8 @@
 //!
 //! Repeated decodes into a caller's buffer allocate nothing when lines go
 //! directly to 8-bit pixels and the request produces no warnings. This
-//! holds on one thread and with a thread pool. Every decode must stay
+//! holds on one thread, with a thread pool, and on an executor of groups,
+//! where a tile's rows are decoded in two bands. Every decode must stay
 //! within its memory limits.
 //!
 //! The global allocator counts calls and retained bytes per thread and
@@ -273,6 +274,59 @@ fn a_warm_decoder_on_a_thread_pool_allocates_nothing() {
     }
 }
 
+/// An executor of two groups, as far as a decode can tell: its jobs run
+/// as the executor within runs them. A decode on it splits the rows of a
+/// tile that has rows enough into two bands.
+struct TwoGroups<'a>(&'a dyn pnj2k::decode::Executor);
+
+impl pnj2k::decode::Executor for TwoGroups<'_> {
+    fn threads(&self) -> usize {
+        self.0.threads()
+    }
+
+    fn groups(&self) -> usize {
+        2
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        self.0.run(count, job);
+    }
+}
+
+/// And on an executor of groups, where the tiles that are tall enough are
+/// decoded in two bands, the second with chains, pipes and lines of its
+/// own: no thread allocates once the decoder and the pool are warm,
+/// whether a decode splits its tile or, reduced, does not.
+#[cfg(feature = "parallel")]
+#[test]
+fn a_warm_decoder_on_an_executor_of_groups_allocates_nothing() {
+    let _turn = turn();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let groups = TwoGroups(&pool);
+    let mut decoder = Decoder::new();
+    let mut out = Vec::new();
+    for (width, height, channels, reversible) in [
+        (512, 512, 3, false),
+        (96, 640, 3, true),
+        (64, 1024, 4, false),
+        (64, 64, 4, false),
+        (160, 600, 1, true),
+    ] {
+        let data = texture(width, height, channels, reversible, 7);
+        let (count, warned) = pool
+            .install(|| second_round_on(&mut decoder, &data, &mut out, Some(&groups)))
+            .expect("it decodes");
+        assert!(!warned, "{width}x{height}x{channels}");
+        assert_eq!(
+            count, 0,
+            "{width}x{height}x{channels}, reversible {reversible}"
+        );
+    }
+}
+
 /// The smallest value of the limit `set` sets under which `decode`
 /// succeeds, the others at their defaults: a value below it fails with
 /// `LimitExceeded`, in the parse or the decode.
@@ -404,6 +458,38 @@ fn a_reused_decoder_counts_buffers_of_previous_sample_types() {
         (&reversible, DecodeRequest::new()),
         (&irreversible, floating),
         (&irreversible, DecodeRequest::new()),
+    ]);
+}
+
+/// A decode in two bands keeps a second band's chains, pipes and feeds,
+/// which the requests after it must count, whether they split their tile
+/// or not; and a decode in one band keeps slots that one in two does not
+/// use.
+#[test]
+fn a_reused_decoder_counts_the_second_bands_buffers() {
+    let _turn = turn();
+    let lossy = texture(96, 1024, 3, false, 12);
+    let lossless = texture(96, 640, 3, true, 13);
+    let threads = pnj2k::decode::ScopedThreads::new(4);
+    let groups = TwoGroups(&threads);
+    let banded = DecodeRequest::new().executor(&groups);
+    let spread = DecodeRequest::new().executor(&threads);
+    // Each ends on one thread, whose warm decode starts none and so
+    // allocates nothing.
+    sequence_within_limits(&[
+        (&lossy, banded.clone()),
+        (&lossy, spread.clone()),
+        (&lossless, DecodeRequest::new()),
+        (&lossless, banded.clone().fixed_point(false)),
+        (&lossy, banded.clone().fixed_point(false)),
+        (&lossy, DecodeRequest::new().fixed_point(false)),
+    ]);
+    sequence_within_limits(&[
+        (&lossless, spread),
+        (&lossless, banded.clone()),
+        (&lossy, banded.clone().reduce(2)),
+        (&lossy, banded),
+        (&lossy, DecodeRequest::new()),
     ]);
 }
 
@@ -669,7 +755,30 @@ fn a_decode_holds_no_more_than_its_limit() {
     }
     let _turn = turn();
     let running = four_threads_running();
-    let decodes: [(&str, Decode); 11] = [
+    let decodes: [(&str, Decode); 14] = [
+        ("pixels in two bands on four threads", |d, cs, data| {
+            let threads = pnj2k::decode::ScopedThreads::new(4);
+            let groups = TwoGroups(&threads);
+            let req = DecodeRequest::new().executor(&groups);
+            d.decode(cs, data, &req).map(drop)
+        }),
+        (
+            "pixels in floating point in two bands on four threads",
+            |d, cs, data| {
+                let threads = pnj2k::decode::ScopedThreads::new(4);
+                let groups = TwoGroups(&threads);
+                let req = DecodeRequest::new().fixed_point(false).executor(&groups);
+                d.decode(cs, data, &req).map(drop)
+            },
+        ),
+        (
+            "a region's pixels in two bands on four threads",
+            |d, cs, data| {
+                let threads = pnj2k::decode::ScopedThreads::new(4);
+                let groups = TwoGroups(&threads);
+                d.decode(cs, data, &region(cs).executor(&groups)).map(drop)
+            },
+        ),
         ("pixels", |d, cs, data| {
             d.decode(cs, data, &DecodeRequest::new()).map(drop)
         }),
@@ -722,6 +831,8 @@ fn a_decode_holds_no_more_than_its_limit() {
         ("wide strip", texture(2048, 8, 3, false, 5)),
         ("wide lossless strip", texture(1024, 4, 1, true, 6)),
         ("tall strip", texture(8, 2048, 3, false, 7)),
+        ("tall lossy RGB", texture(96, 1100, 3, false, 10)),
+        ("tall lossless RGBA", texture(70, 640, 4, true, 11)),
         ("lossy grey", texture(128, 128, 1, false, 8)),
         ("lossy RGB of 64x64 blocks", texture(192, 128, 3, false, 9)),
         ("tiles of both wavelets", mixed_tiles()),

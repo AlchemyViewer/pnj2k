@@ -307,6 +307,10 @@ pub(crate) struct Ctx<'a> {
     pub(crate) level: Isa,
     /// Where other threads decode code-blocks ahead of the transform.
     pub(crate) ahead: Option<&'a Ahead>,
+    /// The band of the tile's rows the thread works for, whose rows it
+    /// claims first where it decodes code-blocks ahead while it waits: the
+    /// first, for a tile decoded in one band.
+    pub(crate) band: u8,
 }
 
 impl Ctx<'_> {
@@ -910,6 +914,46 @@ impl<T: Lane> Level<T> {
         &self.ring[at..at + self.width]
     }
 
+    /// Moves the lines a deep ring still needs into the slots of the usual
+    /// ring, which the level goes on with: once the first line of a window
+    /// that starts below the resolution's first has been handed out.
+    ///
+    /// That first line asks for the lines about it from the last down,
+    /// more than the usual ring holds. Once it is handed out, the lines
+    /// before it are needed no more, and the lines after it stand as a
+    /// sweep from the resolution's first line would have left them: each
+    /// has had the steps the first line's own needed of it, and none
+    /// besides. So the level goes on as that sweep would, in a ring a
+    /// quarter the size, which stays in a core's cache.
+    fn settle(&mut self) {
+        let usual = ring_slots(self.rect.height(), false);
+        if usual >= self.slots {
+            return;
+        }
+        let was = self.slots;
+        self.slots = usual;
+        let held = std::mem::replace(&mut self.held, [u32::MAX; DEEP_RING]);
+        let stage = std::mem::replace(&mut self.stage, [0; DEEP_RING]);
+        let Some(last) = held[..was].iter().copied().filter(|&y| y != u32::MAX).max() else {
+            return;
+        };
+        // The last lines loaded, as many as the usual ring holds: no two
+        // of them take one slot of it, so none is moved onto another.
+        for y in last.saturating_sub(usual as u32 - 1)..=last {
+            let from = y as usize & (was - 1);
+            if held[from] != y {
+                continue;
+            }
+            let to = self.slot(y);
+            if from != to {
+                let (at, moved) = (self.at(from), self.at(to));
+                self.ring.copy_within(at..at + self.width, moved);
+            }
+            self.held[to] = y;
+            self.stage[to] = stage[from];
+        }
+    }
+
     /// Where the line in ring slot `slot` starts in the ring.
     fn at(&self, slot: usize) -> usize {
         self.base + slot * self.stride
@@ -993,6 +1037,9 @@ pub(crate) struct Chain<T: 'static> {
     rect: Rect,
     /// The part of it a decode asks for.
     window: Rect,
+    /// Whether the levels' rings are deep for a first line yet to be
+    /// handed out ([`Level::settle`]).
+    deep: bool,
 }
 
 /// How a tile-component is decoded.
@@ -1083,6 +1130,7 @@ impl<T: Lane> Chain<T> {
             rows[r - 1] = low(needed((rect.y0, rect.y1), rows[r]));
         }
         let deep = self.window.y0 > rect.y0;
+        self.deep = deep;
         // Each level's factors for its even and odd lines in each
         // direction: the 9/7's K and 1 / K, or for a line of one sample,
         // 1 and the halving 1D_SR (F.3.6) gives it.
@@ -1188,7 +1236,14 @@ impl<T: Lane> Chain<T> {
             let row = self.strips[0].row(y, ops, ctx)?;
             return Ok(&row[at.min(row.len())..(at + len).min(row.len())]);
         }
-        let slot = pull(&mut self.levels[..n], &mut self.strips, n - 1, y, ops, ctx)?;
+        let mut slot = pull(&mut self.levels[..n], &mut self.strips, n - 1, y, ops, ctx)?;
+        if self.deep {
+            // The first line of a window that starts below the first: the
+            // rings settle into the usual ones for the lines after it.
+            self.deep = false;
+            self.levels[..n].iter_mut().for_each(Level::settle);
+            slot = self.levels[n - 1].slot(y);
+        }
         Ok(&self.levels[n - 1].line(slot)[at..at + len])
     }
 }

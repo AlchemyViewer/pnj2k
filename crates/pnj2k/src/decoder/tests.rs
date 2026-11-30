@@ -1856,6 +1856,463 @@ fn threaded_decodes_warn_and_fail_as_one_thread() {
     }
 }
 
+/// An executor whose threads fall into groups, as far as a decode can
+/// tell: its jobs run as `E` runs them.
+struct InGroups<E>(E, usize);
+
+impl<E: crate::decode::Executor> crate::decode::Executor for InGroups<E> {
+    fn threads(&self) -> usize {
+        self.0.threads()
+    }
+
+    fn groups(&self) -> usize {
+        self.1
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        self.0.run(count, job);
+    }
+}
+
+/// An executor that says it has more threads than  has: a decode then
+/// makes ready for as many, whatever its jobs run on.
+struct Of<E>(E, usize);
+
+impl<E: crate::decode::Executor> crate::decode::Executor for Of<E> {
+    fn threads(&self) -> usize {
+        self.1
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        self.0.run(count, job);
+    }
+}
+
+/// Two rayon pools, a group each: the even jobs run on the first and the
+/// odd on the second, at once.
+#[cfg(feature = "parallel")]
+struct TwoPools([rayon::ThreadPool; 2]);
+
+#[cfg(feature = "parallel")]
+impl crate::decode::Executor for TwoPools {
+    fn threads(&self) -> usize {
+        let [even, odd] = &self.0;
+        even.current_num_threads() + odd.current_num_threads()
+    }
+
+    fn groups(&self) -> usize {
+        2
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+        let [even, odd] = &self.0;
+        even.install(|| {
+            rayon::join(
+                || (0..count).into_par_iter().step_by(2).for_each(job),
+                || odd.install(|| (1..count).into_par_iter().step_by(2).for_each(job)),
+            );
+        });
+    }
+}
+
+/// The executors of two groups, and one of three, that decodes in two
+/// bands are tried on: threads of their own, jobs in turn in either
+/// order, and with the `parallel` feature a pool to a group. Some have
+/// more than sixteen threads, over which a band's feeds use every slot.
+fn grouped() -> Vec<Box<dyn crate::decode::Executor>> {
+    use crate::decode::ScopedThreads;
+
+    #[cfg_attr(
+        not(feature = "parallel"),
+        expect(unused_mut, reason = "only the `parallel` feature adds an executor")
+    )]
+    let mut all: Vec<Box<dyn crate::decode::Executor>> = vec![
+        Box::new(InGroups(ScopedThreads::new(2), 2)),
+        Box::new(InGroups(ScopedThreads::new(3), 2)),
+        Box::new(InGroups(ScopedThreads::new(8), 2)),
+        Box::new(InGroups(ScopedThreads::new(7), 3)),
+        Box::new(InGroups(InTurn { reverse: false }, 2)),
+        Box::new(InGroups(InTurn { reverse: true }, 2)),
+        Box::new(InGroups(ScopedThreads::new(18), 2)),
+        Box::new(InGroups(Of(InTurn { reverse: false }, 20), 2)),
+        Box::new(InGroups(Of(InTurn { reverse: true }, 20), 2)),
+    ];
+    #[cfg(feature = "parallel")]
+    all.push(Box::new(TwoPools([2, 3].map(|threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    }))));
+    all
+}
+
+/// Splits the tiles of the decodes made on this thread into two bands
+/// however few their rows, until dropped, and counts those split.
+struct SmallBands(u32);
+
+impl SmallBands {
+    fn new() -> Self {
+        super::TILES_IN_BANDS.set(0);
+        Self(super::LEAST_BAND_ROWS.replace(0))
+    }
+
+    /// The tiles decoded in two bands since.
+    fn split(&self) -> u32 {
+        let _ = self;
+        super::TILES_IN_BANDS.get()
+    }
+}
+
+impl Drop for SmallBands {
+    fn drop(&mut self) {
+        super::LEAST_BAND_ROWS.set(self.0);
+    }
+}
+
+/// A decode on an executor of groups, which splits each tile's rows into
+/// two bands, gives what a decode on one thread gives: pixels, warnings
+/// and reach, for both wavelets and every sample type the transform runs
+/// in, for code-blocks large and small and tiles, whole, reduced, in
+/// regions, flipped and of some channels alone, on each executor however
+/// its jobs run. Planes, which are decoded in one band, are a decode's on
+/// one thread too.
+#[test]
+fn threaded_decodes_in_two_bands_match_one_thread() {
+    use crate::{EncodeParams, Encoder, ImageRef, encode::Tiles};
+
+    let executors = grouped();
+    let small = SmallBands::new();
+    let mut decoder = Decoder::new();
+    let mut compared = 0;
+    // The code-blocks' size, the levels, and the tiles' size.
+    let codings = [
+        (64, 64, 5, None),
+        (16, 16, 3, None),
+        (4, 4, 2, None),
+        (32, 8, 4, Some((96, 80))),
+    ];
+    for (width, height, channels) in [(200, 137, 3), (97, 131, 4), (130, 70, 1)] {
+        let px = busy_image(width, height, channels, width ^ height);
+        let stride = width as usize * usize::from(channels);
+        let image = ImageRef::new(&px, width, height, stride, channels);
+        for (k, &(bw, bh, levels, tiles)) in codings.iter().enumerate() {
+            // Fixed point, a decode's default, with the 9/7; and by turns
+            // the 9/7 in floating point and the 5/3.
+            let other = [(false, false), (true, false)][k % 2];
+            for (reversible, fixed) in [(false, true), other] {
+                let mut params = EncodeParams::builder()
+                    .reversible(reversible)
+                    .code_blocks(bw, bh)
+                    .levels(levels);
+                if let Some((tw, th)) = tiles {
+                    params = params.tiles(Tiles::new(tw, th));
+                }
+                let bytes = Encoder::new(params.build().unwrap())
+                    .encode(&image)
+                    .unwrap();
+                let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+                // Whole, and by turns at half the size and at the least.
+                let top = cs.min_levels();
+                for reduce in [0, [1, top][k % 2]] {
+                    let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
+                    let shape = cs.decoded_shape(&whole).unwrap();
+                    let (w, h) = (shape.width, shape.height);
+                    let region = whole.clone().region(w / 3, h / 4, w / 2 + 1, h / 3 + 1);
+                    let mut requests = vec![
+                        whole.clone(),
+                        whole.clone().flip_rows(true),
+                        region.clone(),
+                        region.flip_rows(true),
+                        whole.clone().region(0, h / 2, w, h - h / 2),
+                        whole.clone().components(0..=0),
+                    ];
+                    if channels >= 3 {
+                        requests.push(whole.clone().components(1..u16::from(channels)));
+                    }
+                    for req in requests {
+                        let pixels = decoder.decode(&cs, &bytes, &req);
+                        assert!(pixels.is_ok(), "{pixels:?}");
+                        for ex in &executors {
+                            let threaded = req.clone().executor(ex.as_ref());
+                            assert!(
+                                decoder.decode(&cs, &bytes, &threaded) == pixels,
+                                "{width}x{height}x{channels} blocks {bw}x{bh} levels {levels} \
+                                 tiles {tiles:?} rev {reversible} fixed {fixed} reduce {reduce} \
+                                 {req:?} on {} threads: pixels",
+                                ex.threads()
+                            );
+                            compared += 1;
+                        }
+                    }
+                    let planes = decoder.decode_planes(&cs, &bytes, &whole);
+                    for ex in &executors {
+                        let threaded = whole.clone().executor(ex.as_ref());
+                        assert!(
+                            decoder.decode_planes(&cs, &bytes, &threaded) == planes,
+                            "planes on {} threads",
+                            ex.threads()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 2000, "{compared} decodes compared");
+    let split = small.split();
+    assert!(
+        split > compared,
+        "{split} tiles split in {compared} decodes"
+    );
+}
+
+/// A tile's rows are split in two where an executor has groups and the
+/// tile has rows enough of code-blocks high enough, and not otherwise:
+/// then the tile is decoded in one band, as on an executor of one group.
+#[test]
+fn tiles_are_split_into_bands_where_their_rows_allow() {
+    use crate::{EncodeParams, Encoder, ImageRef, decode::ScopedThreads};
+
+    let px = busy_image(96, 1100, 1, 3);
+    let image = ImageRef::new(&px, 96, 1100, 96, 1);
+    let groups = InGroups(ScopedThreads::new(4), 2);
+    let one = ScopedThreads::new(4);
+    let mut decoder = Decoder::new();
+    let mut split = |params: crate::encode::EncodeParamsBuilder, req: DecodeRequest<'_>| {
+        let bytes = Encoder::new(params.build().unwrap())
+            .encode(&image)
+            .unwrap();
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let want = decoder.decode(&cs, &bytes, &req);
+        super::TILES_IN_BANDS.set(0);
+        let spread = decoder.decode(&cs, &bytes, &req.clone().executor(&one));
+        assert!(spread == want, "one group");
+        assert_eq!(super::TILES_IN_BANDS.get(), 0, "one group");
+        let banded = decoder.decode(&cs, &bytes, &req.clone().executor(&groups));
+        assert!(banded == want, "two groups");
+        let pixels = super::TILES_IN_BANDS.get();
+        let planes = decoder.decode_planes(&cs, &bytes, &req);
+        let grouped = decoder.decode_planes(&cs, &bytes, &req.executor(&groups));
+        assert!(grouped == planes, "planes on two groups");
+        assert_eq!(super::TILES_IN_BANDS.get(), pixels, "planes are not split");
+        pixels
+    };
+    let plain = || EncodeParams::builder().reversible(true).levels(3);
+    // Code-blocks 64 lines high span 128 of the image: eight rows and
+    // more, where four are enough.
+    assert_eq!(split(plain(), DecodeRequest::new()), 1);
+    assert_eq!(split(plain(), DecodeRequest::new().flip_rows(true)), 1);
+    // A region of three rows of them, and the image at a quarter the
+    // size, of two.
+    let region = DecodeRequest::new().region(0, 300, 96, 400);
+    assert_eq!(split(plain(), region), 0);
+    assert_eq!(split(plain(), DecodeRequest::new().reduce(2)), 0);
+    // Tiles of four rows each, and of two.
+    let tiles = |h| plain().tiles(crate::encode::Tiles::new(96, h));
+    assert_eq!(split(tiles(512), DecodeRequest::new()), 2);
+    assert_eq!(split(tiles(256), DecodeRequest::new()), 0);
+    // Precincts that hold the code-blocks to two lines: the bands would
+    // share more rows of them than a feed keeps.
+    let low = plain().precincts(&[(15, 2)]);
+    assert_eq!(split(low, DecodeRequest::new()), 0);
+}
+
+/// A codestream whose code-blocks hold markers in one part of its data
+/// and bad segmentation symbols in another, so that the two bands meet
+/// warnings of different kinds, warns of each on an executor of groups as
+/// a decode on one thread does, in the same order, and in strict mode
+/// fails at the same one; a cancelled decode is cancelled.
+#[test]
+fn threaded_decodes_in_two_bands_warn_and_fail_as_one_thread() {
+    use crate::{EncodeParams, Encoder, ImageRef, encode::BlockStyle};
+
+    let (width, height) = (256u32, 256u32);
+    let px = busy_image(width, height, 3, 9);
+    let image = ImageRef::new(&px, width, height, width as usize * 3, 3);
+    let params = EncodeParams::second_life()
+        .into_builder()
+        .code_blocks(32, 32)
+        .block_style(BlockStyle::SEGMENTATION)
+        .build()
+        .unwrap();
+    let clean = Encoder::new(params).encode(&image).unwrap();
+    let sod = clean.windows(2).position(|p| p == [0xFF, 0x93]).unwrap() + 2;
+    let end = clean.len() - 2;
+    let executors = grouped();
+    let small = SmallBands::new();
+    let mut decoder = Decoder::new();
+    let mut warned = 0;
+    let mut kinds = 0;
+    // Markers through quarters of the packet data, every 97 bytes, and a
+    // flipped bit every 53 bytes through others: through all of it, and
+    // through each part with the other kind before it or after it.
+    let quarter = (end - sod) / 4;
+    let spans = [
+        ((0, 4), (0, 0)),
+        ((0, 4), (0, 4)),
+        ((0, 2), (2, 4)),
+        ((2, 4), (0, 2)),
+        ((1, 2), (3, 4)),
+        ((3, 4), (1, 3)),
+        ((0, 1), (1, 4)),
+        ((0, 0), (0, 4)),
+    ];
+    for ((from, to), flipped) in spans {
+        let mut bytes = clean.clone();
+        let span = sod + from * quarter + 40..(sod + to * quarter).min(end - 2);
+        for at in span.step_by(97) {
+            bytes[at] = 0xFF;
+            bytes[at + 1] = 0x95;
+        }
+        let span = sod + flipped.0 * quarter + 61..(sod + flipped.1 * quarter).min(end - 2);
+        for at in span.step_by(53) {
+            // No marker made or unmade by it.
+            if bytes[at - 1] != 0xFF && bytes[at] != 0xFF && bytes[at] != 0xEF {
+                bytes[at] ^= 0x10;
+            }
+        }
+        for mode in [Mode::Lenient, Mode::Strict] {
+            let Ok(cs) = Codestream::parse(&bytes, mode) else {
+                continue;
+            };
+            for reduce in [0, 1, 3] {
+                for flip in [false, true] {
+                    let req = DecodeRequest::new().reduce(reduce).flip_rows(flip);
+                    let want = decoder.decode(&cs, &bytes, &req);
+                    if let Ok(image) = &want {
+                        let distinct: std::collections::HashSet<_> = image
+                            .warnings()
+                            .iter()
+                            .map(std::mem::discriminant)
+                            .collect();
+                        warned += image.warnings().len();
+                        kinds = kinds.max(distinct.len());
+                    }
+                    for ex in &executors {
+                        let got = decoder.decode(&cs, &bytes, &req.clone().executor(ex.as_ref()));
+                        assert!(
+                            got == want,
+                            "{mode:?} reduce {reduce} flip {flip}, markers in quarters \
+                             {from}..{to} and flipped bits in {flipped:?}, on {} threads",
+                            ex.threads()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(warned > 0, "no warning to compare");
+    assert!(kinds >= 2, "warnings of {kinds} kind to put in order");
+    assert!(small.split() > 100, "{} tiles split", small.split());
+    let cancel = AtomicBool::new(true);
+    let cs = Codestream::parse(&clean, Mode::Lenient).unwrap();
+    for ex in &executors {
+        let req = DecodeRequest::new().cancel(&cancel).executor(ex.as_ref());
+        assert!(matches!(
+            decoder.decode(&cs, &clean, &req),
+            Err(Error::Cancelled)
+        ));
+    }
+}
+
+/// A decode in two bands that is cancelled as its second band starts lets
+/// every job go, on each executor, and the decoder decodes again once the
+/// flag is lowered. Each band has more lines than its pipes hold, so that
+/// no job has synthesised them all before the flag is raised.
+#[test]
+fn threaded_decodes_in_two_bands_stop_when_cancelled_and_decode_again() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let (width, height) = (48u32, 1400u32);
+    let px = busy_image(width, height, 3, 21);
+    let image = ImageRef::new(&px, width, height, width as usize * 3, 3);
+    let params = EncodeParams::builder().code_blocks(16, 16).build().unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let small = SmallBands::new();
+    let want = Decoder::new().decode(&cs, &bytes, &DecodeRequest::new());
+    for ex in grouped() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let mut decoder = Decoder::new();
+        decoder.ahead.transform_started = Some(Box::new({
+            let (cancel, starts) = (Arc::clone(&cancel), Arc::clone(&starts));
+            move || {
+                // The second band's output starts: the first may be at
+                // any line of its own.
+                if starts.fetch_add(1, Ordering::Relaxed) == 1 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }));
+        let req = DecodeRequest::new().cancel(&cancel).executor(ex.as_ref());
+        let got = decoder.decode(&cs, &bytes, &req);
+        assert_eq!(starts.load(Ordering::Relaxed), 2, "two bands start");
+        // In turn, the first band's rows are written before the second
+        // starts: its jobs then run to their end.
+        assert_eq!(got, Err(Error::Cancelled), "{} threads", ex.threads());
+        decoder.ahead.transform_started = None;
+        cancel.store(false, Ordering::Relaxed);
+        let again = decoder.decode(&cs, &bytes, &req);
+        assert!(again == want, "{} threads, decoded again", ex.threads());
+    }
+    assert!(small.split() > 0);
+}
+
+/// A band's output thread that panics as it starts unwinds the decode on
+/// each executor, whichever band's it is: no job of the other band waits
+/// on for it.
+#[test]
+fn threaded_decodes_in_two_bands_unwind_when_a_band_panics() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let (width, height) = (160u32, 192u32);
+    let px = busy_image(width, height, 3, 22);
+    let image = ImageRef::new(&px, width, height, width as usize * 3, 3);
+    let params = EncodeParams::builder().code_blocks(16, 16).build().unwrap();
+    let bytes = Arc::new(Encoder::new(params).encode(&image).unwrap());
+    let executors = grouped().len();
+    for which in 0..executors {
+        // The first output thread to start, or the second.
+        for at in 0..2 {
+            let (done, finished) = mpsc::channel();
+            let bytes = Arc::clone(&bytes);
+            std::thread::spawn(move || {
+                let _small = SmallBands::new();
+                let ex = grouped().swap_remove(which);
+                let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+                let starts = AtomicUsize::new(0);
+                let mut decoder = Decoder::new();
+                decoder.ahead.transform_started = Some(Box::new(move || {
+                    assert_ne!(
+                        starts.fetch_add(1, Ordering::Relaxed),
+                        at,
+                        "a band's output thread panics"
+                    );
+                }));
+                let req = DecodeRequest::new().executor(ex.as_ref());
+                let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = decoder.decode(&cs, &bytes, &req);
+                }));
+                let _ = done.send(unwound.is_err());
+            });
+            let unwound = finished
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap_or_else(|_| panic!("executor {which}, start {at}: the decode hung"));
+            assert!(unwound, "executor {which}, start {at}: the decode returned");
+        }
+    }
+}
+
 /// A decode runs the 9/7 wavelet of components of up to 8 bits in 16-bit
 /// fixed point unless it is asked for floating point: its pixels and its
 /// planes are the fixed point's, within two code values of the floating

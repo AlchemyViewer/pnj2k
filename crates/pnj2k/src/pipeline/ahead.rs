@@ -36,10 +36,23 @@
 //! ([`relay`](super::relay)). Each takes the rows of its own subbands, and
 //! those waiting for a row are woken together when one is whole.
 //!
-//! Workers wait for work only while the thread that writes the output
-//! runs, which [`Ahead::start`] marks. An executor may run jobs in
-//! sequence. Workers scheduled before that thread decode what they can and
-//! return; a transform handles the blocks left of the rows it needs.
+//! A tile may be decoded in two bands of its rows at once, each with
+//! chains and an output thread of its own, on an executor whose threads
+//! fall into groups that share a cache. Each band's strips have feeds of
+//! their own, so each band has slots of its own and its rows are listed
+//! by their place in its own sweep, and one list serves both. The two
+//! feeds of a subband are tied ([`Ahead::twin`]): the rows of code-blocks
+//! at the bands' edge, which both chains need, are listed once and
+//! decoded once, into slots kept for them beside the others, and each
+//! chain takes them from there ([`Ahead::take_edge`]). A job claims rows
+//! of its own band first, and another band's only when its own has none
+//! within reach, so that most rows are decoded in the cache they are
+//! synthesised in.
+//!
+//! Workers wait for work only while a thread that writes output runs,
+//! which [`Ahead::start`] marks. An executor may run jobs in sequence.
+//! Workers scheduled before that thread decode what they can and return; a
+//! transform handles the blocks left of the rows it needs.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +68,46 @@ use fearless_simd::Level as Isa;
 
 /// The rows of code-blocks a feed holds beside its strip's own.
 pub(crate) const SLOTS: usize = 2;
+
+/// The threads up to which a feed of a tile decoded in bands uses one
+/// slot of its [`SLOTS`]. Each band has feeds of its own, so two bands of
+/// two slots hold seven rows of a subband's code-blocks where one band
+/// holds three: each strip's, its feed's slots, and a row at the bands'
+/// edge. With a slot to a feed they hold five, and up to sixteen threads a
+/// decode is no slower for it. With more, the workers of a band outnumber
+/// the code-blocks one row ahead of each strip leaves them to claim: on
+/// thirty-two threads a 25.6 megapixel photograph at a bit a pixel decodes
+/// in 17.0 ms with one slot and 14.7 ms with two.
+const BAND_THREADS: usize = 16;
+
+/// The slots each feed uses of a tile decoded in `bands` bands of its rows
+/// over `threads` threads: [`SLOTS`], or one in a band of a decode over
+/// [`BAND_THREADS`] threads or fewer.
+pub(crate) fn slots_for(bands: u32, threads: usize) -> usize {
+    if bands > 1 && threads <= BAND_THREADS {
+        1
+    } else {
+        SLOTS
+    }
+}
+
+/// The rows of code-blocks at the edge between two bands that a feed
+/// keeps for both, at the most: each in a slot of its own after the first
+/// [`SLOTS`]. A subband's lines both bands need are eight at the most, the
+/// reach of the lifting steps on either side of the edge at each level,
+/// so its code-blocks need be only four lines high for these to do.
+pub(crate) const EDGE: usize = 3;
+
+/// The rows the list tells of for a feed: its slots' and its edge's.
+const HELD: usize = SLOTS + EDGE;
+
+/// The rows of code-blocks `1 << ycb` lines high that two bands share in a
+/// subband, at the most: those its eight lines both need lie in. A tile
+/// is decoded in bands only where each of its subbands has no more than
+/// [`EDGE`].
+pub(crate) fn edge_rows(ycb: u8) -> u64 {
+    (7 >> ycb.min(3)) + 2
+}
 
 /// A row no slot holds.
 const NONE: u32 = u32::MAX;
@@ -124,6 +177,21 @@ pub(crate) fn row_bytes(cells: u64, group: u64) -> u64 {
     let strip = size_of::<Vec<f32>>() as u64;
     cells.saturating_mul(SLOTS as u64 * (cell.saturating_add(faults)) + strip)
 }
+
+/// The bytes the rows of a feed that keeps `edge` rows for two bands take
+/// beside their samples, for rows of `cells` cells of `group` code-blocks:
+/// as [`row_bytes`], with the cells of the rows kept.
+pub(crate) fn kept_row_bytes(cells: u64, group: u64, edge: u64) -> u64 {
+    let cell = size_of::<Mutex<Cell<f32>>>() as u64 + LOCK_BYTES;
+    let faults = group.saturating_mul(size_of::<Faults>() as u64);
+    let strip = size_of::<Vec<f32>>() as u64;
+    let slots = SLOTS as u64 + edge;
+    cells.saturating_mul(slots.saturating_mul(cell.saturating_add(faults)) + strip)
+}
+
+/// The locks a tile decoded in two bands shares among its jobs beside the
+/// others: the second band's state and its result.
+pub(crate) const BAND_LOCKS: u64 = 2;
 
 /// The most a [`Mutex`] or [`Condvar`] takes beside itself: where the
 /// standard library builds them on pthreads, as on Apple's systems, each
@@ -298,10 +366,14 @@ struct Held {
     row: u32,
     /// The claims of its blocks not yet made and decoded.
     left: u32,
-    /// Whether the transform has taken it.
+    /// Whether the transform has taken it; of a row at the edge between
+    /// two bands, whether the band below has.
     taken: bool,
     /// Whether anything went wrong in a block of it.
     faulty: bool,
+    /// Of a row at the edge between two bands, whether the band below is
+    /// copying it, outside the list's lock: it is then not swapped away.
+    read: bool,
 }
 
 impl Held {
@@ -311,6 +383,7 @@ impl Held {
         left: 0,
         taken: false,
         faulty: false,
+        read: false,
     };
 
     /// Row `row`, none of its `claims` claims decoded.
@@ -320,6 +393,7 @@ impl Held {
             left: claims,
             taken: false,
             faulty: false,
+            read: false,
         }
     }
 
@@ -335,9 +409,20 @@ impl Held {
 struct State {
     /// The row below which the transform has passed.
     passed: u32,
-    slots: [Held; SLOTS],
-    /// Whether its transform waits for the row of each slot.
-    awaited: [bool; SLOTS],
+    /// Its slots, then the rows it keeps for two bands.
+    slots: [Held; HELD],
+    /// The transforms that wait for the row of each slot: two bands' may
+    /// wait for one row at their edge.
+    awaited: [u8; HELD],
+}
+
+impl State {
+    /// A feed's state before a decode: no row passed, held or awaited.
+    const UNUSED: Self = Self {
+        passed: 0,
+        slots: [Held::FREE; HELD],
+        awaited: [0; HELD],
+    };
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -373,6 +458,19 @@ pub(crate) struct Feed<T: 'static> {
     batch: u32,
     /// Its place among the feeds in use, every sample type's in turn.
     at: u32,
+    /// The slots it uses of its [`SLOTS`] ([`slots_for`]).
+    per: u32,
+    /// The band of its tile's rows its strip is of.
+    part: u8,
+    /// The feed of the same subband in the other band's chain, among its
+    /// sample type's, or [`NONE`].
+    twin: u32,
+    /// The rows of code-blocks both bands need: the last of the band
+    /// above's and the first of the band below's.
+    edge: (u32, u32),
+    /// Whether it lists those rows and keeps them, as the band below's
+    /// feed does.
+    keeps: bool,
     /// Each row's place in the list.
     places: Vec<u32>,
     /// The cells of each slot's row, one slot's after another's. The row
@@ -394,6 +492,11 @@ impl<T: Lane> Default for Feed<T> {
             cut: Cells::default(),
             batch: 1,
             at: 0,
+            per: SLOTS as u32,
+            part: 0,
+            twin: NONE,
+            edge: (0, 0),
+            keeps: false,
             places: Vec::new(),
             held: Vec::new(),
         }
@@ -413,6 +516,11 @@ struct Listed {
     /// code, and the claims it takes to be claimed whole.
     batch: u32,
     claims: u32,
+    /// The slot of its feed it takes, and its feed's band: kept with the
+    /// row, so that a look through the list for a row to claim, which is
+    /// made under the list's lock, reads nothing else of a row's feed.
+    slot: u8,
+    part: u8,
 }
 
 /// A feed in use: its sample type, its place among that type's feeds, and
@@ -425,17 +533,36 @@ struct Entry {
     /// last.
     blocks: u32,
     group: u32,
+    /// The slots its rows share, the rows it keeps in slots of their own
+    /// for two bands, and its band.
+    per: u32,
+    edge: (u32, u32),
+    part: u8,
 }
 
 impl Entry {
     /// A feed's entry, for rows of `blocks` code-blocks in cells of
-    /// `group`.
+    /// `group`: of a tile decoded in one band.
     fn new(lane: u8, feed: u32, blocks: u32, group: u32) -> Self {
         Self {
             lane,
             feed,
             blocks,
             group,
+            per: SLOTS as u32,
+            edge: (0, 0),
+            part: 0,
+        }
+    }
+
+    /// The slot row `row` takes: one of its own where the feed keeps the
+    /// row for two bands, or one it shares with other rows.
+    fn slot(self, row: u32) -> usize {
+        if row >= self.edge.0 && row < self.edge.1 {
+            SLOTS + (row - self.edge.0) as usize
+        } else {
+            // One slot or two: the rows' low bit, or none of them.
+            (row & (self.per - 1)) as usize
         }
     }
 
@@ -497,9 +624,13 @@ struct Sched {
     first: usize,
     /// Each feed in use.
     feeds: Vec<State>,
-    /// Whether the thread that writes the output is running, and whether
-    /// it has finished.
-    running: bool,
+    /// The threads that write output, a band's each: those running, those
+    /// that have ended, and how many the tile has.
+    active: u32,
+    ended: u32,
+    outputs: u32,
+    /// Whether the decode is over: every such thread ended, or one failed
+    /// whose failure is the decode's.
     done: bool,
     /// Whether a thread panicked decoding a code-block it claimed, which
     /// its row then waits for in vain.
@@ -562,6 +693,10 @@ pub(crate) struct Ahead {
     blocks: usize,
     /// The samples of the code-blocks listed that have passes to decode.
     samples: u64,
+    /// The bands of rows the tile is decoded in, and the slots each of its
+    /// feeds uses.
+    bands: u32,
+    per: u32,
 }
 
 impl Ahead {
@@ -606,9 +741,18 @@ impl Ahead {
     }
 
     /// Starts laying out a tile's decode ahead of `feeds` feeds of each
-    /// sample type, every feed idle until it is given a strip.
-    pub(crate) fn begin(&mut self, feeds: [usize; 3]) -> Result<(), Error> {
+    /// sample type, every feed idle until it is given a strip. The tile is
+    /// decoded in `bands` bands of its rows, one or two, each with an
+    /// output thread and feeds of its own, over `threads` threads.
+    pub(crate) fn begin(
+        &mut self,
+        feeds: [usize; 3],
+        bands: u32,
+        threads: usize,
+    ) -> Result<(), Error> {
         self.used = [0; 3];
+        self.bands = bands.clamp(1, 2);
+        self.per = slots_for(self.bands, threads) as u32;
         size(&mut self.feeds16, feeds[0])?;
         size(&mut self.feeds32, feeds[1])?;
         size(&mut self.feeds_f, feeds[2])?;
@@ -642,6 +786,7 @@ impl Ahead {
         let lane = usize::from(T::LANE);
         let i = index as usize;
         self.used[lane] = self.used[lane].max(i + 1);
+        let per = self.per.max(1);
         let feed = &mut T::feeds_mut(self)[i];
         let ycb = u32::from(band.ycb);
         let k = if rows.0 >= rows.1 {
@@ -667,24 +812,59 @@ impl Ahead {
         feed.cols = cols;
         feed.cut = cut;
         feed.batch = batch(&band);
-        // Room in every slot's cells for any row of the subband, made here
-        // rather than when a row is first decoded ahead, which depends on
-        // how the threads run. Cells kept from an earlier decode and not
-        // needed by this one keep what they have.
-        let count = cut.count();
-        let cells = SLOTS * count;
-        if feed.held.len() < cells {
-            feed.held.try_reserve_exact(cells - feed.held.len())?;
-            feed.held.resize_with(cells, Mutex::default);
-        }
-        for (i, cell) in feed.held[..cells].iter_mut().enumerate() {
-            let cell = cell.get_mut().unwrap_or_else(PoisonError::into_inner);
-            let c = i % count;
-            grow_exact(&mut cell.samples, cut.samples(c), T::default())?;
-            clear_for(&mut cell.faults, cut.blocks_in(c))?;
-            cell.faults.resize(cut.blocks_in(c), Faults::default());
-        }
+        feed.per = per;
+        feed.part = 0;
+        feed.twin = NONE;
+        feed.edge = (0, 0);
+        feed.keeps = false;
+        // Room in the cells of every slot it uses for any row of the
+        // subband, made here rather than when a row is first decoded
+        // ahead, which depends on how the threads run. Cells kept from an
+        // earlier decode and not needed by this one keep what they have.
+        feed.lay(0, per as usize)?;
         Ok(index)
+    }
+
+    /// Ties feeds `above` and `below` of sample type `T`, the strips of
+    /// one subband in the chains of two bands of a tile's rows, once both
+    /// are added and before the rows are listed. The rows of code-blocks
+    /// both need, the last of the band above's and the first of the band
+    /// below's, are listed once, by the feed below, whose band comes to
+    /// them first, and decoded once, into slots that feed keeps for them
+    /// beside its others ([`take_edge`](Self::take_edge)).
+    ///
+    /// Gives whether the feeds could be tied: not where they share more
+    /// rows than a feed keeps ([`EDGE`]), or rows cut into different
+    /// cells. The tile is then decoded in one band.
+    pub(crate) fn twin<T: Lane>(&mut self, above: u32, below: u32) -> Result<bool, Error> {
+        let feeds = T::feeds_mut(self);
+        let (a, b) = (above as usize, below as usize);
+        feeds[a].part = 0;
+        feeds[b].part = 1;
+        let (ra, rb) = (feeds[a].rows, feeds[b].rows);
+        let edge = (ra.0.max(rb.0), ra.1.min(rb.1));
+        if edge.0 >= edge.1 {
+            return Ok(true);
+        }
+        let rows = (edge.1 - edge.0) as usize;
+        // The last rows of the band above and the first of the band
+        // below, of the same code-blocks, cut into the same cells.
+        let fits = rows <= EDGE
+            && edge.1 == ra.1
+            && edge.0 == rb.0
+            && feeds[a].cols == feeds[b].cols
+            && feeds[a].cut == feeds[b].cut;
+        if !fits {
+            return Ok(false);
+        }
+        feeds[a].twin = below;
+        feeds[a].edge = edge;
+        let feed = &mut feeds[b];
+        feed.twin = above;
+        feed.edge = edge;
+        feed.keeps = true;
+        feed.lay(SLOTS, rows)?;
+        Ok(true)
     }
 
     /// Lists every row of code-blocks of the feeds added, in the order
@@ -725,13 +905,10 @@ impl Ahead {
         sched.next.resize(rows, 0);
         sched.first = 0;
         clear_for(&mut sched.feeds, self.index.len())?;
-        let unused = State {
-            passed: 0,
-            slots: [Held::FREE; SLOTS],
-            awaited: [false; SLOTS],
-        };
-        sched.feeds.resize(self.index.len(), unused);
-        sched.running = false;
+        sched.feeds.resize(self.index.len(), State::UNUSED);
+        sched.active = 0;
+        sched.ended = 0;
+        sched.outputs = self.bands.max(1);
         sched.done = false;
         sched.failed = false;
         sched.idle = 0;
@@ -778,6 +955,13 @@ impl Ahead {
             // Its claims by those bytes, and no smaller than its feed's.
             row.batch = claim_size(row.batch, u64::from(cols.1 - cols.0), bytes);
             row.claims = entry.claims(row.batch);
+            // A row kept for two bands holds its slot from the first.
+            let s = entry.slot(row.row);
+            row.slot = s as u8;
+            row.part = entry.part;
+            if s >= SLOTS {
+                sched.feeds[row.feed as usize].slots[s] = Held::of(row.row, row.claims);
+            }
         }
         Ok((room, contributions))
     }
@@ -844,17 +1028,19 @@ impl Ahead {
             .min(workers.saturating_add(1))
     }
 
-    /// Marks the thread that writes the output running, so that workers
-    /// wait for the work the transforms free, until the guard given is
-    /// dropped, that thread finished or unwound by a panic, which lets
-    /// them return.
+    /// Marks a thread that writes output running, a band's or the tile's
+    /// only one, so that workers wait for the work the transforms free,
+    /// until the guard given is dropped, that thread finished or unwound by
+    /// a panic. The decode is over once every such thread has ended, which
+    /// lets the workers return.
     pub(crate) fn start(&self) -> Running<'_> {
-        lock(&self.sched).running = true;
+        lock(&self.sched).active += 1;
+        let running = Running(self);
         #[cfg(test)]
         if let Some(started) = &self.transform_started {
             started();
         }
-        Running(self)
+        running
     }
 
     /// Runs `f` with worker `i`'s Tier-1 decoder and contributions, which
@@ -877,26 +1063,37 @@ impl Ahead {
         }
     }
 
-    /// Whether the transform is running: a thread may then wait for what
-    /// it frees.
+    /// Whether a thread that writes output is running: a thread may then
+    /// wait for what its transforms free.
     pub(crate) fn running(&self) -> bool {
         let sched = lock(&self.sched);
-        sched.running && !sched.done
+        sched.active > 0 && !sched.done
     }
 
-    /// Makes one claim and decodes its blocks with `t1`, for a thread with
-    /// something else to wait for; gives whether there was one to make.
+    /// Ends the decode, where the output thread whose failure is the
+    /// decode's has failed: the other band's transforms and the workers
+    /// then return.
+    pub(crate) fn end(&self) {
+        lock(&self.sched).done = true;
+        self.more.notify_all();
+        self.whole.notify_all();
+    }
+
+    /// Makes one claim and decodes its blocks with `t1`, for a thread of
+    /// band `band` with something else to wait for; gives whether there
+    /// was one to make.
     pub(crate) fn assist(
         &self,
         t1: &mut tier1::Decoder,
         gather: &mut Vec<Contribution>,
         shared: &Shared<'_>,
+        band: u8,
     ) -> bool {
         let mut sched = lock(&self.sched);
         if sched.done {
             return false;
         }
-        let Some(claim) = self.claim(&mut sched) else {
+        let Some(claim) = self.claim(&mut sched, band) else {
             return false;
         };
         self.release(sched);
@@ -914,15 +1111,17 @@ impl Ahead {
     /// none it can claim.
     #[cfg(test)]
     pub(crate) fn work(&self, i: usize, shared: &Shared<'_>) {
-        self.with_worker(i, |t1, gather| self.work_with(t1, gather, shared));
+        self.with_worker(i, |t1, gather| self.work_with(t1, gather, shared, 0));
     }
 
-    /// A worker's loop with its decoder `t1` ([`work`](Self::work)).
+    /// A worker's loop with its decoder `t1` ([`work`](Self::work)), for a
+    /// job of band `band`, whose rows it claims first.
     pub(crate) fn work_with(
         &self,
         t1: &mut tier1::Decoder,
         gather: &mut Vec<Contribution>,
         shared: &Shared<'_>,
+        band: u8,
     ) {
         // The claim whose blocks the worker last decoded, and whether
         // anything went wrong in one.
@@ -946,13 +1145,13 @@ impl Ahead {
                     if sched.done || shared.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
                         return;
                     }
-                    if let Some(claim) = self.claim(&mut sched) {
+                    if let Some(claim) = self.claim(&mut sched, band) {
                         break claim;
                     }
-                    // A worker scheduled before the transform must return
-                    // when blocked, so a sequential executor can eventually
-                    // run the transform job.
-                    if !sched.running {
+                    // A worker scheduled before the transform, or between
+                    // two bands', must return when blocked, so a sequential
+                    // executor can eventually run the transform job.
+                    if sched.active == 0 {
                         return;
                     }
                     // Until a wake-up is meant for it, or the transform
@@ -992,7 +1191,22 @@ impl Ahead {
     /// first with a claim to make, that holds a slot or can take one; rows
     /// the transform has passed are passed over. Wakes a waiting worker
     /// where the claim leaves it blocks to claim.
-    fn claim(&self, sched: &mut Sched) -> Option<Claim> {
+    ///
+    /// Of a tile decoded in bands, the claim is for a job of band `band`:
+    /// of a row of that band where one is within reach, and of the other's
+    /// where none is, so that no job is idle while either band has
+    /// code-blocks to decode.
+    fn claim(&self, sched: &mut Sched, band: u8) -> Option<Claim> {
+        if self.bands > 1
+            && let Some(claim) = self.claim_within(sched, Some(band))
+        {
+            return Some(claim);
+        }
+        self.claim_within(sched, None)
+    }
+
+    /// [`claim`](Self::claim), of a row of band `only` where it names one.
+    fn claim_within(&self, sched: &mut Sched, only: Option<u8>) -> Option<Claim> {
         let rows = self.rows.len();
         let was = sched.first;
         loop {
@@ -1000,32 +1214,45 @@ impl Ahead {
                 sched.first += 1;
             }
             // Look past rows that cannot take a slot yet, for any row that
-            // holds a slot or can take one.
-            let end = (sched.first + LOOK_AHEAD).min(rows);
+            // holds a slot or can take one: as far for each band's sweep.
+            let end = (sched.first + LOOK_AHEAD * self.bands.max(1) as usize).min(rows);
             let mut passed_over = false;
             for place in sched.first..end {
                 if self.unclaimed(sched, place) == 0 {
                     continue;
                 }
                 let Listed {
-                    feed, row, claims, ..
+                    feed,
+                    row,
+                    claims,
+                    slot,
+                    part,
+                    ..
                 } = self.rows[place];
-                let passed = sched.feeds[feed as usize].passed;
-                if row < passed {
-                    self.pass_over(sched, place);
-                    passed_over = true;
+                if only.is_some_and(|band| part != band) {
                     continue;
                 }
-                let slot = &mut sched.feeds[feed as usize].slots[row as usize % SLOTS];
-                if slot.row != row {
-                    if !slot.free(passed) {
+                // A row kept for two bands holds its slot already, and is
+                // never passed over: the other band takes it yet.
+                let s = usize::from(slot);
+                if s < SLOTS {
+                    let passed = sched.feeds[feed as usize].passed;
+                    if row < passed {
+                        self.pass_over(sched, place);
+                        passed_over = true;
                         continue;
                     }
-                    *slot = Held::of(row, claims);
-                    debug_assert_eq!(
-                        sched.next[place], 0,
-                        "a row lost its slot with blocks of it claimed"
-                    );
+                    let slot = &mut sched.feeds[feed as usize].slots[s];
+                    if slot.row != row {
+                        if !slot.free(passed) {
+                            continue;
+                        }
+                        *slot = Held::of(row, claims);
+                        debug_assert_eq!(
+                            sched.next[place], 0,
+                            "a row lost its slot with blocks of it claimed"
+                        );
+                    }
                 }
                 let claim = self.claim_of(sched, place);
                 // A waiting worker has blocks to claim where the row has
@@ -1080,7 +1307,8 @@ impl Ahead {
         let rest = self.unclaimed(sched, place);
         let Listed { feed, row, .. } = self.rows[place];
         sched.next[place] += rest;
-        let slot = &mut sched.feeds[feed as usize].slots[row as usize % SLOTS];
+        let s = usize::from(self.rows[place].slot);
+        let slot = &mut sched.feeds[feed as usize].slots[s];
         if slot.row == row {
             slot.left -= rest;
         }
@@ -1091,8 +1319,8 @@ impl Ahead {
     /// leaves whole the row it waits for. Gives whether it leaves the slot
     /// free: its row whole, and passed.
     fn finish(&self, sched: &mut Sched, claim: Claim, faulty: bool) -> bool {
+        let s = self.index[claim.feed as usize].slot(claim.row);
         let state = &mut sched.feeds[claim.feed as usize];
-        let s = claim.row as usize % SLOTS;
         let slot = &mut state.slots[s];
         debug_assert_eq!(
             slot.row, claim.row,
@@ -1103,10 +1331,11 @@ impl Ahead {
         if slot.left > 0 {
             return false;
         }
-        let freed = slot.row < state.passed;
+        // A row kept for two bands frees no slot another row waits for.
+        let freed = s < SLOTS && slot.row < state.passed;
         // Every transform waiting for a row wakes, and all but the row's
         // sleep on: they are as many as components at the most, and few.
-        if state.awaited[s] {
+        if state.awaited[s] > 0 {
             self.whole.notify_all();
         }
         freed
@@ -1156,12 +1385,12 @@ impl Ahead {
         for _ in 0..std::mem::take(&mut sched.owed) {
             self.more.notify_one();
         }
-        sched.feeds[feed].awaited[slot] = true;
+        sched.feeds[feed].awaited[slot] += 1;
         let mut sched = self
             .whole
             .wait(sched)
             .unwrap_or_else(PoisonError::into_inner);
-        sched.feeds[feed].awaited[slot] = false;
+        sched.feeds[feed].awaited[slot] -= 1;
         sched
     }
 
@@ -1210,9 +1439,13 @@ impl Ahead {
             cancel: ctx.cancel,
             level: ctx.level,
         };
+        // A row both bands need is taken from the feed that keeps it.
+        if k >= fd.edge.0 && k < fd.edge.1 {
+            return self.take_edge(fd, k, cells, ctx, &shared);
+        }
         let at = fd.at as usize;
         let place = fd.places[(k - fd.rows.0) as usize] as usize;
-        let s = k as usize % SLOTS;
+        let s = (k & (fd.per - 1)) as usize;
         let mut sched = lock(&self.sched);
         loop {
             ctx.cancelled()?;
@@ -1304,7 +1537,7 @@ impl Ahead {
                 // transform runs as far ahead of the output as its pipe
                 // is deep, and where it comes to rows the workers have
                 // not finished, a wait for each would leave it idle.
-                None => match self.claim(&mut sched) {
+                None => match self.claim(&mut sched, ctx.band) {
                     Some(other) => {
                         self.release(sched);
                         let faulty = self.decode(other, ctx.t1, ctx.gather, &shared);
@@ -1318,16 +1551,146 @@ impl Ahead {
             }
         }
     }
+
+    /// Row `k` at the edge between two bands, which `fd` or its twin keeps
+    /// for both, into the strip's `cells`, as [`take`](Self::take) gives a
+    /// row: its unclaimed blocks decoded here, its claimed ones waited
+    /// for, with a claim of another row meanwhile where there is one, and
+    /// what went wrong in its blocks reported.
+    ///
+    /// The band below comes to the row first, as its sweep starts, and
+    /// copies it, which leaves it for the band above and for itself,
+    /// should its first line ask for the row again. The band above comes
+    /// to it as its own sweep ends, and swaps it away as any row is taken;
+    /// where it comes first, it copies too. So the row is decoded once,
+    /// copied once where the bands run at once, and kept only until both
+    /// have it. Asked for again once swapped away, it is decoded by the
+    /// strip, as a row asked for again once passed is.
+    fn take_edge<T: Lane>(
+        &self,
+        fd: &Feed<T>,
+        k: u32,
+        cells: &mut [Vec<T>],
+        ctx: &mut Ctx<'_>,
+        shared: &Shared<'_>,
+    ) -> Result<bool, Error> {
+        let own = fd.at as usize;
+        let keeper = if fd.keeps {
+            fd
+        } else {
+            &T::feeds(self)[fd.twin as usize]
+        };
+        let at = keeper.at as usize;
+        let place = keeper.places[(k - keeper.rows.0) as usize] as usize;
+        let s = SLOTS + (k - keeper.edge.0) as usize;
+        let count = keeper.cut.count();
+        assert!(
+            cells.len() >= count,
+            "a strip decoded ahead holds {} cells of its row's {count}",
+            cells.len()
+        );
+        let kept = &keeper.held[s * count..][..count];
+        let mut sched = lock(&self.sched);
+        loop {
+            ctx.cancelled()?;
+            if sched.done {
+                return Err(Error::Cancelled);
+            }
+            if sched.failed {
+                drop(sched);
+                panic!("a thread decoding code-blocks ahead panicked");
+            }
+            let slot = sched.feeds[at].slots[s];
+            if slot.row != k {
+                // Swapped away: the strip decodes it, as on one thread.
+                self.release(sched);
+                return Ok(false);
+            }
+            if slot.left == 0 {
+                // The taker's own sweep is past the row, as after a take.
+                let passed = sched.feeds[own].passed;
+                sched.feeds[own].passed = passed.max(k + 1);
+                Self::rouse(&mut sched);
+                if !fd.keeps && slot.taken && !slot.read {
+                    // The band below has it, and is not reading it again:
+                    // the row leaves its slot, as from any other.
+                    for (mine, held) in cells.iter_mut().zip(kept) {
+                        let mut held = lock(held);
+                        std::mem::swap(&mut held.samples, mine);
+                        if slot.faulty {
+                            for faults in &held.faults {
+                                ctx.report(*faults)?;
+                            }
+                        }
+                    }
+                    sched.feeds[at].slots[s].row = NONE;
+                    self.release(sched);
+                    return Ok(true);
+                }
+                // Whole, and not swapped away while the band below reads
+                // it, so its cells are copied outside the list's lock.
+                sched.feeds[at].slots[s].read |= fd.keeps;
+                self.release(sched);
+                let mut reported = Ok(());
+                for (c, (mine, held)) in cells.iter_mut().zip(kept).enumerate() {
+                    let held = lock(held);
+                    let n = keeper.cut.samples(c);
+                    mine[..n].copy_from_slice(&held.samples[..n]);
+                    if slot.faulty && reported.is_ok() {
+                        reported = held.faults.iter().try_for_each(|f| ctx.report(*f));
+                    }
+                }
+                if fd.keeps {
+                    let mut sched = lock(&self.sched);
+                    let slot = &mut sched.feeds[at].slots[s];
+                    slot.read = false;
+                    slot.taken = true;
+                }
+                return reported.map(|()| true);
+            }
+            match self.claim_of(&mut sched, place) {
+                Some(claim) => {
+                    // Waiting workers have the rest of the row to claim.
+                    let rest = self.unclaimed(&sched, place);
+                    Self::wake(&mut sched, rest);
+                    self.release(sched);
+                    let faulty = keeper.decode(claim, ctx.t1, ctx.gather, shared);
+                    sched = lock(&self.sched);
+                    self.finish(&mut sched, claim, faulty);
+                }
+                None => match self.claim(&mut sched, ctx.band) {
+                    Some(other) => {
+                        self.release(sched);
+                        let faulty = self.decode(other, ctx.t1, ctx.gather, shared);
+                        sched = lock(&self.sched);
+                        if self.finish(&mut sched, other, faulty) {
+                            Self::rouse(&mut sched);
+                        }
+                    }
+                    None => sched = self.wait(sched, at, s),
+                },
+            }
+        }
+    }
 }
 
-/// The output thread running, from [`Ahead::start`]; dropped, it marks
-/// the decode ended, so that the workers return and no transform waits for
-/// a row.
+/// A thread that writes output running, from [`Ahead::start`]; dropped,
+/// it marks that thread ended, and the decode over where it was the last
+/// of them or unwinds by a panic, so that the workers return and no
+/// transform waits for a row.
 pub(crate) struct Running<'a>(&'a Ahead);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        lock(&self.0.sched).done = true;
+        let mut sched = lock(&self.0.sched);
+        sched.active -= 1;
+        sched.ended += 1;
+        if sched.ended >= sched.outputs || std::thread::panicking() {
+            sched.done = true;
+        }
+        drop(sched);
+        // The workers look again: those with no thread left to wait for
+        // return.
         self.0.more.notify_all();
         self.0.whole.notify_all();
     }
@@ -1392,12 +1755,18 @@ fn idle<T>(feeds: &mut [Feed<T>]) {
 fn enter<T>(lane: u8, feeds: &mut [Feed<T>], index: &mut Vec<Entry>) -> Result<usize, Error> {
     let mut rows = 0;
     for (f, feed) in feeds.iter_mut().enumerate() {
-        let needed = (feed.rows.1 - feed.rows.0) as usize;
+        let listed = feed.listed();
+        let needed = (listed.1 - listed.0) as usize;
         clear_for(&mut feed.places, needed)?;
         feed.at = index.len() as u32;
         let blocks = feed.cols.1 - feed.cols.0;
         let group = feed.cut.group.max(1);
-        index.push(Entry::new(lane, f as u32, blocks, group));
+        index.push(Entry {
+            per: feed.per.max(1),
+            edge: if feed.keeps { feed.edge } else { (0, 0) },
+            part: feed.part,
+            ..Entry::new(lane, f as u32, blocks, group)
+        });
         rows += needed;
     }
     Ok(rows)
@@ -1410,13 +1779,15 @@ fn rows_of<T>(feeds: &[Feed<T>], rows: &mut Vec<Listed>) {
     for feed in feeds {
         let (k0, k1) = feed.rows;
         let lines = f64::from((k1 - k0).max(1));
-        for k in k0..k1 {
+        for k in k0..feed.listed().1 {
             rows.push(Listed {
                 start: f64::from(k - k0) / lines,
                 feed: feed.at,
                 row: k,
                 batch: feed.batch,
                 claims: 0,
+                slot: feed.slot(k) as u8,
+                part: feed.part,
             });
         }
     }
@@ -1428,9 +1799,50 @@ impl<T> Feed<T> {
     fn block_style(&self) -> (Band, u32, u8, (u32, u32)) {
         (self.band, self.roi, self.style, self.cols)
     }
+
+    /// The rows it lists: those it needs, but for the rows at its band's
+    /// edge that its twin lists and keeps for both, which are its last.
+    fn listed(&self) -> (u32, u32) {
+        if self.keeps || self.edge.0 >= self.edge.1 {
+            self.rows
+        } else {
+            (self.rows.0, self.edge.0)
+        }
+    }
+
+    /// The slot row `row`, which it lists, is decoded into.
+    fn slot(&self, row: u32) -> usize {
+        if self.keeps && row >= self.edge.0 && row < self.edge.1 {
+            SLOTS + (row - self.edge.0) as usize
+        } else {
+            // One slot or two: the rows' low bit, or none of them.
+            (row & (self.per - 1)) as usize
+        }
+    }
 }
 
 impl<T: Lane> Feed<T> {
+    /// Makes room in the cells of its slots `first..first + slots` for
+    /// any row of its subband, taking only the room that needs.
+    fn lay(&mut self, first: usize, slots: usize) -> Result<(), Error> {
+        let cut = self.cut;
+        let count = cut.count();
+        let cells = (first + slots).max(SLOTS) * count;
+        if self.held.len() < cells {
+            self.held.try_reserve_exact(cells - self.held.len())?;
+            self.held.resize_with(cells, Mutex::default);
+        }
+        let laid = &mut self.held[first * count..(first + slots) * count];
+        for (i, cell) in laid.iter_mut().enumerate() {
+            let cell = cell.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let c = i % count;
+            grow_exact(&mut cell.samples, cut.samples(c), T::default())?;
+            clear_for(&mut cell.faults, cut.blocks_in(c))?;
+            cell.faults.resize(cut.blocks_in(c), Faults::default());
+        }
+        Ok(())
+    }
+
     /// Decodes the code-blocks of `claim` with `t1` into their cell of
     /// their row's slot, giving whether anything went wrong in one.
     fn decode(
@@ -1445,7 +1857,7 @@ impl<T: Lane> Feed<T> {
         let y0 = ((band.by0 + claim.row) << ycb).max(band.rect.y0);
         let cell = self.cut.of_block(claim.first);
         let (at, width) = self.cut.span(cell);
-        let held = &self.held[claim.row as usize % SLOTS * self.cut.count() + cell];
+        let held = &self.held[self.slot(claim.row) * self.cut.count() + cell];
         let in_cell = claim.first as usize - cell * self.cut.group as usize;
         let first = self.cols.0 + claim.first;
         let mut faulty = false;
