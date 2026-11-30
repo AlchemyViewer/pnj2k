@@ -684,12 +684,14 @@ fn read_header(
             RES => read_resolutions(data, b.contents.clone(), &mut h),
             COLR => {
                 // PREC and APPROX are ignored, as T.800 I.5.3.3 says readers
-                // do. A reader uses only the first box of method 1 or 2
-                // (I.3.3), so damage in a later one is ignored with it.
+                // do, but a box of a method read holds them. A reader uses
+                // only the first box of method 1 or 2 (I.3.3), so damage
+                // in a later one is ignored with it.
                 let method = r.u8();
-                let _precedence = r.u8();
-                let _approximation = r.u8();
+                let held = r.u8().and(r.u8()).is_some();
                 let colour = match method {
+                    Some(1 | 2) | None if !held => None,
+                    Some(3 | 5) if jph && !held => None,
                     Some(1) => r.u32().map(Colour::Enumerated),
                     Some(2) => Some(Colour::Icc(r.rest().to_vec())),
                     // A JPH file's own methods (T.814 Table D.1).
@@ -1265,15 +1267,18 @@ mod tests {
             read(&f, &mut lenient()).unwrap().1.colour,
             vec![Colour::Enumerated(17)]
         );
-        // The first is still read whole.
-        let f = with_header_boxes(&[boxed(b"colr", &[1, 0, 0, 0, 16])]);
-        assert!(matches!(
-            read(&f, &mut lenient()),
-            Err(Error::Invalid {
-                what: "JP2 colour specification",
-                ..
-            })
-        ));
+        // The first is still read whole: its enumerated colour space, and
+        // the two fields before a profile.
+        for cut in [&[1, 0, 0, 0, 16][..], &[2], &[2, 0]] {
+            let f = with_header_boxes(&[boxed(b"colr", cut)]);
+            assert!(matches!(
+                read(&f, &mut lenient()),
+                Err(Error::Invalid {
+                    what: "JP2 colour specification",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
