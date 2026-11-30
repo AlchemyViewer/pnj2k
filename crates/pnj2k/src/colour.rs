@@ -22,7 +22,7 @@ mod icc;
 use crate::output::{self, Plane, Samples};
 use crate::{
     Error,
-    jp2::{Colour, Jp2Header},
+    jp2::{ChannelDefinition, Colour, Jp2Header},
 };
 
 pub(crate) use icc::Curve;
@@ -139,11 +139,12 @@ fn value(plane: &Plane, i: usize) -> f64 {
 /// Maps sample `v` of a channel of `precision` bits to [0, 1] of its
 /// colour space as T.800 I.5.3.3 does: unsigned over the channel's range,
 /// signed from `zero`, the colour space's value for no light or no colour,
-/// over its positive half.
+/// over its positive half. A signed channel of one bit has no positive
+/// half, and its one step below `zero` is taken for the whole of it.
 fn normalise(v: f64, precision: u8, signed: bool, zero: f64) -> f64 {
     let p = i32::from(precision);
     if signed {
-        zero + (1.0 - zero) * v / (2f64.powi(p - 1) - 1.0)
+        zero + (1.0 - zero) * v / (2f64.powi(p - 1) - 1.0).max(1.0)
     } else {
         v / (2f64.powi(p) - 1.0)
     }
@@ -233,8 +234,20 @@ impl Conversion {
                 matrix,
                 full_range,
             } => {
-                // One channel is luma alone, whatever the matrix.
-                let grey = header.is_some_and(|h| h.components == 1 && h.palette.is_none());
+                // One colour channel is luma alone, whatever the matrix:
+                // the one colour the channel definitions name, beside an
+                // opacity channel or not, or the image's one component.
+                let named = header.and_then(|h| {
+                    let colours = h
+                        .channels
+                        .iter()
+                        .filter(|d| d.kind == ChannelDefinition::COLOUR);
+                    colours.map(|d| d.association).max()
+                });
+                let grey = match named {
+                    Some(last) => last == 1,
+                    None => header.is_some_and(|h| h.components == 1 && h.palette.is_none()),
+                };
                 let space = cicp::Cicp::new(primaries, transfer, matrix, full_range, grey)?;
                 // sRGB by its code points: BT.709's primaries, sRGB's
                 // transfer and no matrix, over the samples' whole range.
@@ -705,6 +718,32 @@ mod tests {
         };
         assert_eq!(space(3, (1, 13, 0)), Ok(Conversion::Srgb(3)));
         assert_eq!(space(1, (1, 13, 0)), Ok(Conversion::Srgb(1)));
+        // One colour channel beside an opacity channel is luma too, and
+        // three colours beside one are not.
+        let defined = |colours: u16| {
+            let mut channels: Vec<ChannelDefinition> = (0..colours)
+                .map(|c| ChannelDefinition::new(c, ChannelDefinition::COLOUR, c + 1))
+                .collect();
+            channels.push(ChannelDefinition::new(
+                colours,
+                ChannelDefinition::OPACITY,
+                0,
+            ));
+            let header = Jp2Header {
+                components: colours + 1,
+                channels,
+                colour: vec![Colour::Parameterised {
+                    primaries: 1,
+                    transfer: 13,
+                    matrix: 5,
+                    full_range: true,
+                }],
+                ..Jp2Header::default()
+            };
+            Conversion::of(Some(&header)).map(|c| c.colours())
+        };
+        assert_eq!(defined(1), Ok(1));
+        assert_eq!(defined(3), Ok(3));
         // One channel is luma, whose matrix says nothing of it.
         assert_eq!(space(1, (1, 13, 5)), Ok(Conversion::Srgb(1)));
         assert!(matches!(
@@ -761,6 +800,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A signed channel of one bit holds 0 and -1: 0 is the colour space's
+    /// value for no colour, as in any signed channel, and no sample is
+    /// not a number.
+    #[test]
+    fn a_signed_channel_of_one_bit_is_normalised() {
+        assert_eq!(normalise(0.0, 1, true, 0.5), 0.5);
+        assert_eq!(normalise(-1.0, 1, true, 0.5), 0.0);
+        assert_eq!(normalise(0.0, 1, true, 0.0), 0.0);
+        assert_eq!(normalise(127.0, 8, true, 0.5), 1.0);
     }
 
     /// The transfer characteristics come back to linear light and go out
