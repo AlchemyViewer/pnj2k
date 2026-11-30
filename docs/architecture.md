@@ -548,15 +548,23 @@ floating-point alpha are still packed straight from the chains, the
 alpha's line first turned into fixed-point samples that pack to the bytes
 it packs to itself. Fixed point maps the component's range to 13 bits and
 holds odd samples at half their value during each direction's lifting
-steps. Deeper
+steps, which keeps an image's transform within 16 bits. What a
+codestream's first bytes decode to may lie outside them: a flat area
+further than about 1.3 times the range from its middle takes the sum of
+two low-pass samples past 16 bits. Every sum and difference of that
+path saturates, the colour transform's with them, so that such an area
+keeps its end of the range rather than coming back from the other: about
+1% of the decode of a codestream's first bytes, and nothing of a whole
+file's. Deeper
 components use `i32` or `f32`.
 
 A component whose precision or bit-planes exceed these paths, including
 ROI shifts, sends the tile to `transform/mod.rs` for whole-plane synthesis.
 Each component uses `i32` or `f32` where sufficient and `i64` or `f64`
 otherwise. The whole-plane transform is also the line-based transform's
-test reference. Both use wrapping integer lifting because hostile blocks
-can produce arbitrary coefficients.
+test reference. Neither's integer lifting overflows, because hostile blocks
+can produce arbitrary coefficients: the 5/3 wraps in both, and the 16-bit
+9/7, which the line-based transform alone has, saturates.
 
 ## Output
 

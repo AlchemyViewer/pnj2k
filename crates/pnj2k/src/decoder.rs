@@ -183,6 +183,13 @@ impl<'a> DecodeRequest<'a> {
     /// always use floating point, as do
     /// [floating-point planes](Self::float_planes).
     ///
+    /// A truncated codestream may decode to samples far outside a
+    /// component's range. Fixed point holds a flat area out to about 1.3
+    /// times the range from its middle and saturates past that: the area
+    /// keeps its end of the range, as it does in floating point, and
+    /// samples beside a wide such area may lie more than a code value
+    /// from the floating point's.
+    ///
     /// So does an image's alpha, the second component of two or the
     /// fourth of four, whatever `fixed` says. Over a flat area fixed point's
     /// error is alike from sample to sample, and it turned much of a

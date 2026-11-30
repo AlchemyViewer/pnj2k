@@ -25,7 +25,9 @@ modules: `decode`, what a decode gives and the executors it runs on;
   and flipped rows. Decoding supports cancellation.
 - The 9/7 wavelet of components of up to 8 bits in 16-bit fixed point, a
   decode's default: faster than floating point and within about a code
-  value of it, though outside the tightest limits of ITU-T T.803.
+  value of it, though outside the tightest limits of ITU-T T.803. Its
+  sums saturate, so that an area a truncated codestream decodes to far
+  outside a component's range keeps its end of the range.
   `DecodeRequest::fixed_point(false)` asks for floating point, as do
   `PNJ2K_FLOATING_POINT` in C and `pnj2k decode --floating-point`; the
   compliance statement's claims are made with it.

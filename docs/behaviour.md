@@ -151,6 +151,15 @@ A prefix decodes to exactly this:
   region of interest decoded only below the region's shift, which is
   reconstructed at the bottom of its interval. A reversible coefficient
   whose bit-planes are all decoded is exact.
+- **Samples out of range.** A pass decoded past its codeword's data can
+  give a coefficient several times what the whole file gives it, and the
+  image an area far outside a component's range, which the output clamps
+  to the range's end. Floating point holds any such sample. The 9/7's
+  16-bit fixed point, a decode's default for components of up to 8 bits,
+  holds a flat area out to about 1.3 times the range from its middle and
+  saturates past that: the area keeps its end of the range, and samples
+  beside a wide one may lie further from the floating point's than the
+  usual code value.
 - **What the data held.** Every decode's result carries a `Reach`: for each
   number of discarded levels, the quality layers whose packets were all
   wholly present for the resolutions such a decode needs, and whether every

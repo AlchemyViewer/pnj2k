@@ -604,16 +604,17 @@ mod native {
 
 /// A lifting step: `x` updated from the sum of `a` and `b`, [`W`] samples
 /// at a time by `wide`, then [`N`] by `half` where as many are left, and
-/// the rest by `tail`. `wide` and `half` take a vector of `x` and the sum
-/// of the vectors of `a` and `b` over it.
+/// the rest by `tail`. `wide` and `half` take a vector of `x` and the
+/// vectors of `a` and `b` over it, which each sums as its wavelet does: the
+/// 5/3 wrapping, the 9/7 saturating.
 #[inline(always)]
 fn lift_lines<S: Simd>(
     simd: S,
     x: &mut [i16],
     a: &[i16],
     b: &[i16],
-    wide: impl Fn(i16x32<S>, i16x32<S>) -> i16x32<S>,
-    half: impl Fn(i16x16<S>, i16x16<S>) -> i16x16<S>,
+    wide: impl Fn(i16x32<S>, i16x32<S>, i16x32<S>) -> i16x32<S>,
+    half: impl Fn(i16x16<S>, i16x16<S>, i16x16<S>) -> i16x16<S>,
     tail: impl Fn(&mut [i16], &[i16], &[i16]),
 ) {
     let len = x.len().min(a.len()).min(b.len());
@@ -622,15 +623,15 @@ fn lift_lines<S: Simd>(
     let (av, a) = a.as_chunks::<W>();
     let (bv, b) = b.as_chunks::<W>();
     for ((x, a), b) in xs.iter_mut().zip(av).zip(bv) {
-        let s = i16x32::from_slice(simd, a) + i16x32::from_slice(simd, b);
-        wide(i16x32::from_slice(simd, x), s).store_slice(x);
+        let (a, b) = (i16x32::from_slice(simd, a), i16x32::from_slice(simd, b));
+        wide(i16x32::from_slice(simd, x), a, b).store_slice(x);
     }
     let (xs, x) = x.as_chunks_mut::<N>();
     let (av, a) = a.as_chunks::<N>();
     let (bv, b) = b.as_chunks::<N>();
     for ((x, a), b) in xs.iter_mut().zip(av).zip(bv) {
-        let s = i16x16::from_slice(simd, a) + i16x16::from_slice(simd, b);
-        half(i16x16::from_slice(simd, x), s).store_slice(x);
+        let (a, b) = (i16x16::from_slice(simd, a), i16x16::from_slice(simd, b));
+        half(i16x16::from_slice(simd, x), a, b).store_slice(x);
     }
     tail(x, a, b);
 }
@@ -672,9 +673,9 @@ fn rev_step<S: Simd>(simd: S, update: bool, x: &mut [i16], a: &[i16], b: &[i16])
         a,
         b,
         #[inline(always)]
-        |v: i16x32<S>, s| rev_lanes(update, v, s),
+        |v: i16x32<S>, a, b| rev_lanes(update, v, a + b),
         #[inline(always)]
-        |v: i16x16<S>, s| rev_lanes(update, v, s),
+        |v: i16x16<S>, a, b| rev_lanes(update, v, a + b),
         step,
     );
 }
@@ -867,16 +868,16 @@ fn sweep_block<S: Simd>(
     lo_first: bool,
 ) -> (i16x32<S>, i16x32<S>) {
     let before = i16x32::from_slice(simd, before);
-    let odd = before + i16x32::from_slice(simd, after);
+    let odd = before.saturating_add(i16x32::from_slice(simd, after));
     let a = fix_lanes(simd, Lift::Delta, i16x32::from_slice(simd, lo), odd);
     let even = held[0].slide::<{ W - 1 }>(a);
-    let b = fix_lanes(simd, Lift::Gamma, before, even + a);
+    let b = fix_lanes(simd, Lift::Gamma, before, even.saturating_add(a));
     let odd = held[1].slide::<{ W - 1 }>(b);
-    let c = fix_lanes(simd, Lift::Beta, even, odd + b);
+    let c = fix_lanes(simd, Lift::Beta, even, odd.saturating_add(b));
     let even = held[2].slide::<{ W - 1 }>(c);
-    let d = fix_lanes(simd, Lift::Alpha, odd, even + c);
+    let d = fix_lanes(simd, Lift::Alpha, odd, even.saturating_add(c));
     *held = [a, b, c];
-    let d = d + d;
+    let d = d.saturating_add(d);
     if lo_first {
         even.interleave(d)
     } else {
@@ -1134,27 +1135,29 @@ fn fix_step<S: Simd>(simd: S, lift: Lift, x: &mut [i16], a: &[i16], b: &[i16]) {
         a,
         b,
         #[inline(always)]
-        |v: i16x32<S>, s| fix_lanes(simd, lift, v, s),
+        |v: i16x32<S>, a, b| fix_lanes(simd, lift, v, a.saturating_add(b)),
         #[inline(always)]
-        |v: i16x16<S>, s| fix_lanes(simd, lift, v, s),
+        |v: i16x16<S>, a, b| fix_lanes(simd, lift, v, a.saturating_add(b)),
         tail,
     );
 }
 
-/// A step of the 9/7 in 16 bits on the lanes `v`, `s` being the sum of the
-/// two lines it is updated from.
+/// A step of the 9/7 in 16 bits on the lanes `v`, `s` being the saturated
+/// sum of the two lines it is updated from. What `v` becomes saturates
+/// too, as the scalar kernels' does.
 #[inline(always)]
 fn fix_lanes<S: Simd, V: Lanes<S>>(simd: S, lift: Lift, v: V, s: V) -> V {
     match lift {
-        Lift::Delta => v - s.mulhrs(simd, kernels::Q_DELTA),
-        Lift::Gamma => v - s.mulhrs(simd, kernels::Q_GAMMA),
+        Lift::Delta => v.saturating_sub(s.mulhrs(simd, kernels::Q_DELTA)),
+        Lift::Gamma => v.saturating_sub(s.mulhrs(simd, kernels::Q_GAMMA)),
         // Q_BETA stores eight times the factor. Undo that scale with the
-        // same rounding as the scalar kernel.
-        Lift::Beta => v + ((s.mulhrs(simd, kernels::Q_BETA) + 4) >> 3),
-        Lift::Alpha => v + s.mulhrs(simd, kernels::Q_ALPHA),
+        // same rounding as the scalar kernel; its product leaves room for
+        // the 4.
+        Lift::Beta => v.saturating_add((s.mulhrs(simd, kernels::Q_BETA) + 4) >> 3),
+        Lift::Alpha => v.saturating_add(s.mulhrs(simd, kernels::Q_ALPHA)),
         Lift::AlphaDouble => {
-            let v = v + s.mulhrs(simd, kernels::Q_ALPHA);
-            v + v
+            let v = v.saturating_add(s.mulhrs(simd, kernels::Q_ALPHA));
+            v.saturating_add(v)
         }
     }
 }
@@ -1190,9 +1193,9 @@ fn scale16<S: Simd>(simd: S, x: &mut [i16], f: f32) {
         simd,
         x,
         #[inline(always)]
-        |v| v + v.mulhrs(simd, q),
+        |v| v.saturating_add(v.mulhrs(simd, q)),
         #[inline(always)]
-        |v| v + v.mulhrs(simd, q),
+        |v| v.saturating_add(v.mulhrs(simd, q)),
     );
     kernels::scale_i16(rest, f);
 }
@@ -1209,9 +1212,9 @@ fn double16<S: Simd>(simd: S, x: &mut [i16]) {
         simd,
         x,
         #[inline(always)]
-        |v| v + v,
+        |v| v.saturating_add(v),
         #[inline(always)]
-        |v| v + v,
+        |v| v.saturating_add(v),
     );
     kernels::double_i16(rest);
 }
@@ -1317,9 +1320,16 @@ pub(crate) fn transfer_rev_i16(
 /// blue of luma `l` and chroma `cu` and `cv`.
 #[inline(always)]
 fn ict16_lanes<S: Simd, V: Lanes<S>>(simd: S, l: V, cu: V, cv: V) -> [V; 3] {
-    let r = l + cv + cv.mulhrs(simd, kernels::Q_CR_R);
-    let g = l - cu.mulhrs(simd, kernels::Q_CB_G) - cv.mulhrs(simd, kernels::Q_CR_G);
-    let b = l + cu + cu.mulhrs(simd, kernels::Q_CB_B);
+    let r = l
+        .saturating_add(cv)
+        .saturating_add(cv.mulhrs(simd, kernels::Q_CR_R));
+    let chroma = cu
+        .mulhrs(simd, kernels::Q_CB_G)
+        .saturating_add(cv.mulhrs(simd, kernels::Q_CR_G));
+    let g = l.saturating_sub(chroma);
+    let b = l
+        .saturating_add(cu)
+        .saturating_add(cu.mulhrs(simd, kernels::Q_CB_B));
     [r, g, b]
 }
 

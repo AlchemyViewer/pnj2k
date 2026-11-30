@@ -8,8 +8,9 @@
 //! A lifting step updates a line from the sum of two others, sample by
 //! sample: horizontally, one half of a line from the other half read at two
 //! offsets; vertically, a row from the rows above and below it. Integer
-//! kernels wrap rather than overflow, since hostile data, and the padding
-//! they may run over, can hold any value.
+//! kernels never overflow, since hostile data, and the padding they may
+//! run over, can hold any value: the 5/3's wrap, and the 16-bit 9/7's
+//! saturate.
 //!
 //! The irreversible wavelet in 16 bits works on samples with 13 fraction
 //! bits, a component's whole range spanning `1 << 13`, and multiplies with
@@ -20,6 +21,29 @@
 //! transform, noise and the highest-contrast patterns included, within the
 //! 16-bit range. A factor too small to keep its precision in Q15 is taken
 //! at 8 times its value and the product shifted back.
+//!
+//! What a decode makes of a codestream's first bytes is not an image's
+//! transform: where a code-block's data is cut, a coefficient may come out
+//! several times what the whole file gives it. A level's low-pass samples
+//! enter at K squared times their value, and a step adds two of them: a
+//! flat area further than about 1.3 times the component's range from its
+//! middle, 338 code values from 128 in 8 bits, takes that sum past 16
+//! bits. So every sum and difference of the 16-bit 9/7 and of its colour
+//! transform saturates: a sample that far out stays on its side of the
+//! range, where the output's clamp takes it, rather than coming back from
+//! the other. What saturated is not what floating point computes, so
+//! samples beside a wide area that far out may lie some code values from
+//! its own.
+//!
+//! It takes all of them. A step takes one large term from another, so a
+//! sum cut short leaves its sample further out, and further again at each
+//! level, until what a sample becomes, the scaling between levels or the
+//! colour transform passes 16 bits in its turn: with the sums alone
+//! saturating, a wide area still came back from the other end. A
+//! saturating sum is one instruction as a wrapping one is, on fewer of a
+//! processor's ports: about 1% of the decode of a codestream's first
+//! bytes, where the transform is most of the work, and nothing that
+//! shows in a whole file's.
 
 use crate::tier1::fast::NEG;
 
@@ -86,30 +110,32 @@ pub(crate) fn rev_predict_i32(x: &mut [i32], a: &[i32], b: &[i32]) {
     }
 }
 
-// 9/7 in 16-bit fixed point.
+// 9/7 in 16-bit fixed point. The sum of the two neighbours, and what a
+// sample becomes, each saturate.
 
 pub(crate) fn irr_delta_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
-        *x = x.wrapping_sub(mulhrs(a.wrapping_add(b), Q_DELTA));
+        *x = x.saturating_sub(mulhrs(a.saturating_add(b), Q_DELTA));
     }
 }
 
 pub(crate) fn irr_gamma_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
-        *x = x.wrapping_sub(mulhrs(a.wrapping_add(b), Q_GAMMA));
+        *x = x.saturating_sub(mulhrs(a.saturating_add(b), Q_GAMMA));
     }
 }
 
 pub(crate) fn irr_beta_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
-        let p = mulhrs(a.wrapping_add(b), Q_BETA);
-        *x = x.wrapping_add(p.wrapping_add(4) >> 3);
+        // A product of Q_BETA is under 27,778 in magnitude: 4 more fits.
+        let p = mulhrs(a.saturating_add(b), Q_BETA);
+        *x = x.saturating_add((p + 4) >> 3);
     }
 }
 
 pub(crate) fn irr_alpha_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
-        *x = x.wrapping_add(mulhrs(a.wrapping_add(b), Q_ALPHA));
+        *x = x.saturating_add(mulhrs(a.saturating_add(b), Q_ALPHA));
     }
 }
 
@@ -117,23 +143,23 @@ pub(crate) fn irr_alpha_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
 /// [`irr_alpha_i16`] and then [`double_i16`] leave them.
 pub(crate) fn irr_alpha_double_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
-        let v = x.wrapping_add(mulhrs(a.wrapping_add(b), Q_ALPHA));
-        *x = v.wrapping_add(v);
+        let v = x.saturating_add(mulhrs(a.saturating_add(b), Q_ALPHA));
+        *x = v.saturating_add(v);
     }
 }
 
-/// Doubles odd samples held at half their value.
+/// Doubles odd samples held at half their value, saturating.
 pub(crate) fn double_i16(x: &mut [i16]) {
     for x in x {
-        *x = x.wrapping_add(*x);
+        *x = x.saturating_add(*x);
     }
 }
 
-/// Multiplies by a factor between 1 and 2.
+/// Multiplies by a factor between 1 and 2, saturating.
 pub(crate) fn scale_i16(x: &mut [i16], f: f32) {
     let q = q15(f64::from(f) - 1.0);
     for x in x {
-        *x = x.wrapping_add(mulhrs(*x, q));
+        *x = x.saturating_add(mulhrs(*x, q));
     }
 }
 
@@ -451,14 +477,17 @@ pub(crate) fn pack_int(out: &mut [u8], rows: &[&[i16]], width: usize) {
 
 /// One pixel through the irreversible colour transform (T.800 G.3) in
 /// 16-bit fixed point: red, green and blue of luma `l` and chroma `u` and
-/// `v`.
+/// `v`, saturating.
+///
+/// Red and blue add a chroma in two parts of one sign, so a first sum
+/// that saturates is of a colour out of range whatever follows. Green's
+/// two parts may be of either sign: they are summed first and taken off
+/// the luma at once, so that neither alone carries it out of range.
 #[inline(always)]
 pub(crate) fn ict_pixel_i16(l: i16, u: i16, v: i16) -> [i16; 3] {
-    let r = l.wrapping_add(v).wrapping_add(mulhrs(v, Q_CR_R));
-    let g = l
-        .wrapping_sub(mulhrs(u, Q_CB_G))
-        .wrapping_sub(mulhrs(v, Q_CR_G));
-    let b = l.wrapping_add(u).wrapping_add(mulhrs(u, Q_CB_B));
+    let r = l.saturating_add(v).saturating_add(mulhrs(v, Q_CR_R));
+    let g = l.saturating_sub(mulhrs(u, Q_CB_G).saturating_add(mulhrs(v, Q_CR_G)));
+    let b = l.saturating_add(u).saturating_add(mulhrs(u, Q_CB_B));
     [r, g, b]
 }
 

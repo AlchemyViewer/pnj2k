@@ -99,9 +99,20 @@ fn the_colour_transform_is_formulae_g12_to_g14() {
 
 fn sums(n: usize) -> impl Strategy<Value = (Vec<i16>, Vec<i16>, Vec<i16>)> {
     // Lines within a component's range of 8-bit samples and the transform's
-    // gain, so that nothing wraps.
+    // gain, so that nothing saturates.
     let v = || proptest::collection::vec(-5000i16..5000, n);
     (v(), v(), v())
+}
+
+/// Lines of any samples 16 bits hold.
+fn any_sums(n: usize) -> impl Strategy<Value = (Vec<i16>, Vec<i16>, Vec<i16>)> {
+    let v = || proptest::collection::vec(any::<i16>(), n);
+    (v(), v(), v())
+}
+
+/// A value held to what 16 bits hold.
+fn held(v: f32) -> f32 {
+    v.clamp(-32768.0, 32767.0)
 }
 
 proptest! {
@@ -171,6 +182,67 @@ proptest! {
             prop_assert!((f32::from(r[i]) - fr[i]).abs() <= 1.0);
             prop_assert!((f32::from(g[i]) - fg[i]).abs() <= 1.5);
             prop_assert!((f32::from(b[i]) - fb[i]).abs() <= 1.0);
+        }
+    }
+
+    /// Past 16 bits a step saturates: it is the floating-point step with
+    /// the sum of the two neighbours, and then what the sample becomes,
+    /// each held to what 16 bits hold. Wrapping, the sum of two samples
+    /// past half the range came back with the other sign.
+    #[test]
+    fn fixed_point_steps_saturate_where_sixteen_bits_end((x, a, b) in any_sums(64)) {
+        type Step = fn(&mut [i16], &[i16], &[i16]);
+        let steps: [(Step, f32); 4] = [
+            (irr_delta_i16, 2.0 * DELTA),
+            (irr_gamma_i16, GAMMA / 2.0),
+            (irr_beta_i16, 2.0 * BETA),
+            (irr_alpha_i16, ALPHA / 2.0),
+        ];
+        for (step, c) in steps {
+            let mut got = x.clone();
+            step(&mut got, &a, &b);
+            for i in 0..x.len() {
+                let sum = held(f32::from(a[i]) + f32::from(b[i]));
+                let want = held(f32::from(x[i]) - c * sum);
+                prop_assert!((f32::from(got[i]) - want).abs() <= 1.5, "{} vs {}", got[i], want);
+            }
+        }
+    }
+
+    /// Scaling and doubling saturate too.
+    #[test]
+    fn scaling_and_doubling_saturate_where_sixteen_bits_end(
+        x in proptest::collection::vec(any::<i16>(), 64),
+        f in 1.0f32..2.0,
+    ) {
+        let (mut scaled, mut doubled) = (x.clone(), x.clone());
+        scale_i16(&mut scaled, f);
+        double_i16(&mut doubled);
+        for i in 0..x.len() {
+            let want = held(f32::from(x[i]) * f);
+            prop_assert!((f32::from(scaled[i]) - want).abs() <= 1.5, "{} vs {}", scaled[i], want);
+            let twice = (2 * i32::from(x[i])).clamp(-32768, 32767);
+            prop_assert_eq!(i32::from(doubled[i]), twice);
+        }
+    }
+
+    /// The colour transform saturates: each colour is the floating
+    /// point's held to 16 bits, green's two chroma parts first summed and
+    /// held to them.
+    #[test]
+    fn the_fixed_point_colour_transform_saturates_where_sixteen_bits_end(
+        (y, cb, cr) in any_sums(32)
+    ) {
+        let (mut r, mut g, mut b) = (y.clone(), cb.clone(), cr.clone());
+        ict_i16(&mut r, &mut g, &mut b);
+        for i in 0..y.len() {
+            let (l, u, v) = (f32::from(y[i]), f32::from(cb[i]), f32::from(cr[i]));
+            let red = held(l + 1.402 * v);
+            let green = held(l - held(0.344_136 * u + 0.714_136 * v));
+            let blue = held(l + 1.772 * u);
+            prop_assert!((f32::from(r[i]) - red).abs() <= 1.0, "{} vs {}", r[i], red);
+            prop_assert!((f32::from(g[i]) - green).abs() <= 2.0, "{} vs {}", g[i], green);
+            prop_assert!((f32::from(b[i]) - blue).abs() <= 1.0, "{} vs {}", b[i], blue);
         }
     }
 

@@ -2398,6 +2398,128 @@ fn a_decode_is_in_fixed_point_unless_asked_for_floating_point() {
     );
 }
 
+/// An encode of `px` with every quantisation step quadrupled: each exponent
+/// two lower under two more guard bits, which leaves each band its
+/// bit-planes. Its decode is the image four times as far from mid-grey,
+/// which no image's samples are: what a codestream's first bytes may give,
+/// where a code-block's data is cut.
+fn four_times_as_far(px: &[u8], width: u32, height: u32, channels: usize) -> Vec<u8> {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let image = ImageRef::new(px, width, height, width as usize * channels, channels as u8);
+    let params = EncodeParams::builder().reversible(false).build().unwrap();
+    let mut data = Encoder::new(params).encode(&image).unwrap();
+    let qcd = data.windows(2).position(|w| w == [0xFF, 0x5C]).unwrap();
+    let len = usize::from(u16::from_be_bytes([data[qcd + 2], data[qcd + 3]]));
+    let guard = data[qcd + 4] >> 5;
+    assert_eq!(data[qcd + 4] & 0x1F, 2, "a step for each band");
+    assert!(guard <= 5, "{guard} guard bits leave no room for two more");
+    data[qcd + 4] += 2 << 5;
+    let (steps, rest) = data[qcd + 5..qcd + 2 + len].as_chunks_mut::<2>();
+    assert!(rest.is_empty(), "half a step");
+    for [high, _] in steps {
+        // The exponent is the top five bits of the 16.
+        assert!(*high >> 3 >= 2, "an exponent of {}", *high >> 3);
+        *high -= 2 << 3;
+    }
+    data
+}
+
+/// How far from mid-grey a decode's furthest sample lies, in code values,
+/// before any clamp.
+fn furthest(decoder: &mut Decoder, cs: &Codestream, data: &[u8]) -> f32 {
+    let unclamped = DecodeRequest::new().float_planes(true);
+    let planes = decoder.decode_planes(cs, data, &unclamped).unwrap();
+    let apart = planes.planes().iter().flat_map(|p| match p.samples() {
+        Samples::F32(v) => v.iter().map(|&s| (s - 128.0).abs()),
+        other => panic!("{other:?}"),
+    });
+    apart.fold(0.0, f32::max)
+}
+
+/// The 9/7's 16-bit fixed point holds a flat area out to about 1.3 times a
+/// component's range from its middle: 338 code values from 128. Past that
+/// the sum of two neighbours passed 16 bits and wrapped, and the area came
+/// back from the other end of the range: white pixels where floating
+/// point clamps to black, in the dip a codestream's first bytes had
+/// decoded to. The kernels saturate instead. A dip a little past what
+/// fixed point holds, as that one was, decodes to the floating point's
+/// pixels within its two code values, in grey and where it is a chroma
+/// that goes too far.
+#[test]
+fn a_dip_past_what_fixed_point_holds_decodes_as_in_floating_point() {
+    let (width, height) = (96u32, 64u32);
+    // A smooth dip in mid-grey: to 96 below it, 384 once quadrupled, and
+    // to a red whose chroma is 94 above it, 377.
+    for (channels, deepest) in [(1usize, [32u8, 32, 32]), (3, [220, 30, 40])] {
+        let px: Vec<u8> = (0..width * height)
+            .flat_map(|i| {
+                let (x, y) = (f64::from(i % width) - 30.0, f64::from(i / width) - 32.0);
+                let depth = (-(x * x + y * y) / 200.0).exp();
+                (0..channels)
+                    .map(move |c| (128.0 + (f64::from(deepest[c]) - 128.0) * depth).round() as u8)
+            })
+            .collect();
+        let data = four_times_as_far(&px, width, height, channels);
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        let mut decoder = Decoder::new();
+        let reach = furthest(&mut decoder, &cs, &data);
+        assert!(
+            (345.0..410.0).contains(&reach),
+            "{channels} channels reach {reach}"
+        );
+        let fixed = decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
+        let floating = DecodeRequest::new().fixed_point(false);
+        let floating = decoder.decode(&cs, &data, &floating).unwrap();
+        let (a, b) = (fixed.as_u8().unwrap(), floating.as_u8().unwrap());
+        let apart = a.iter().zip(b).map(|(&a, &b)| a.abs_diff(b)).max();
+        assert!(
+            apart <= Some(2),
+            "{channels} channels, {apart:?} code values apart"
+        );
+    }
+}
+
+/// A wide flat area further out than fixed point holds keeps its end of
+/// the range, as floating point has it, where wrapping scattered both
+/// ends over it and over the area beside it. What saturated there is not
+/// what floating point computes, and the samples beside such an area are
+/// shaded by it; within the area the clamp takes the difference.
+#[test]
+fn an_area_far_out_of_range_keeps_its_end_in_fixed_point() {
+    let (width, height) = (96u32, 64u32);
+    // Beside mid-grey: a grey 100 below it, 400 once quadrupled, and the
+    // red of the dip above.
+    for (channels, dark) in [(1usize, [28u8, 28, 28]), (3, [220, 30, 40])] {
+        let px: Vec<u8> = (0..width * height)
+            .flat_map(|i| {
+                let left = i % width < width / 2;
+                (0..channels).map(move |c| if left { dark[c] } else { 128 })
+            })
+            .collect();
+        let data = four_times_as_far(&px, width, height, channels);
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        let mut decoder = Decoder::new();
+        let reach = furthest(&mut decoder, &cs, &data);
+        assert!(reach > 345.0, "{channels} channels reach {reach}");
+        let fixed = decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
+        let floating = DecodeRequest::new().fixed_point(false);
+        let floating = decoder.decode(&cs, &data, &floating).unwrap();
+        let (a, b) = (fixed.as_u8().unwrap(), floating.as_u8().unwrap());
+        let ends = if channels == 1 {
+            vec![0]
+        } else {
+            vec![255, 0, 0]
+        };
+        let row = width as usize * channels;
+        for (y, (a, b)) in a.chunks(row).zip(b.chunks(row)).enumerate() {
+            let (a, b) = (&a[..row / 2], &b[..row / 2]);
+            assert_eq!(b[..channels], ends[..], "{channels} channels, row {y}");
+            assert_eq!(a, b, "{channels} channels, row {y}");
+        }
+    }
+}
+
 /// A decode over threads has a job of its own synthesise each component, as
 /// far as it has the jobs. Run before the output's job, each fills the
 /// batches its pipe has room for and returns; the output's job writes
