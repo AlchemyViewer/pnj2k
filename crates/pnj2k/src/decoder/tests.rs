@@ -1777,6 +1777,35 @@ fn tiles_start_the_threads_their_blocks_repay() {
     }
 }
 
+/// A decode over threads claims a row's code-blocks by the bytes they
+/// code: a block at a time where the image is busy, and several at once
+/// where it is flat and its blocks code little or nothing. Its pixels are
+/// those of one thread.
+#[test]
+fn rows_are_claimed_by_the_bytes_they_code() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let side = 512u32;
+    // Busy above, flat below.
+    let mut px = busy_image(side, side, 1, 11);
+    px[(side * side / 2) as usize..].fill(90);
+    let image = ImageRef::new(&px, side, side, side as usize, 1);
+    let params = EncodeParams::builder().reversible(true).build().unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let req = DecodeRequest::new();
+    let alone = Decoder::new().decode(&cs, &bytes, &req);
+    let mut decoder = Decoder::new();
+    for reverse in [false, true] {
+        let turn = InTurn { reverse };
+        let spread = decoder.decode(&cs, &bytes, &req.clone().executor(&turn));
+        assert!(spread == alone, "jobs run backwards: {reverse}");
+        let sizes: Vec<u32> = decoder.ahead.claim_sizes().collect();
+        assert!(sizes.contains(&1), "no busy row: {sizes:?}");
+        assert!(sizes.iter().any(|&size| size > 1), "no flat row: {sizes:?}");
+    }
+}
+
 /// A codestream whose code-blocks hold markers warns of each as a decode on
 /// one thread does, in the same order, and in strict mode fails at the same
 /// one; a cancelled decode is cancelled however it is spread.

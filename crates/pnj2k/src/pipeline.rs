@@ -479,7 +479,8 @@ pub(crate) struct Needs {
     pub(crate) count: usize,
     /// The coding passes they hold.
     pub(crate) passes: u32,
-    bytes: usize,
+    /// The bytes they hold.
+    pub(crate) bytes: usize,
     segments: usize,
     /// Whether they are all of one codeword segment.
     one_segment: bool,

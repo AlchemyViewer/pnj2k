@@ -11,6 +11,8 @@ use crate::tile::Tile;
 /// passed.
 fn one_feed(rows: u32, cols: u32, batch: u32) -> Ahead {
     let mut ahead = Ahead::default();
+    // Its rows a cell each, so that a row is claimed from its first block.
+    let entry = Entry::new(0, 0, cols, cols);
     let mut places = Vec::new();
     for row in 0..rows {
         places.push(ahead.rows.len() as u32);
@@ -18,6 +20,8 @@ fn one_feed(rows: u32, cols: u32, batch: u32) -> Ahead {
             start: f64::from(row) / f64::from(rows),
             feed: 0,
             row,
+            batch,
+            claims: entry.claims(batch),
         });
     }
     ahead.feeds16.push(Feed {
@@ -27,8 +31,7 @@ fn one_feed(rows: u32, cols: u32, batch: u32) -> Ahead {
         places,
         ..Feed::default()
     });
-    // Its rows a cell each, so that a row is claimed from its first block.
-    ahead.index.push(Entry::new(0, 0, cols, cols, batch));
+    ahead.index.push(entry);
     let sched = ahead.sched.get_mut().unwrap();
     sched.next = vec![0; rows as usize];
     sched.feeds = vec![State {
@@ -151,6 +154,31 @@ fn small_code_blocks_are_claimed_several_at_once() {
     assert_eq!(batch(&band(6, 6, 0, 0)), MOST_CLAIMED as u32);
 }
 
+/// A row is claimed as many code-blocks at a time as code the bytes of a
+/// claim between them: one where each codes as many, several where they
+/// code few, the most a row waits for where they code nothing; and never
+/// fewer than its feed's rows are claimed at the least.
+#[test]
+fn a_row_that_codes_few_bytes_is_claimed_several_blocks_at_once() {
+    let most = MOST_CLAIMED as u32;
+    let each = |bytes: u64| claim_size(1, 30, 30 * bytes);
+    assert_eq!(each(BYTES_PER_CLAIM), 1);
+    assert_eq!(each(4 * BYTES_PER_CLAIM), 1);
+    assert_eq!(each(BYTES_PER_CLAIM / 2), 2);
+    assert_eq!(each(BYTES_PER_CLAIM / 2 + 1), 1);
+    assert_eq!(each(BYTES_PER_CLAIM / 4), 4);
+    assert_eq!(each(1), most);
+    assert_eq!(each(0), most);
+    // By the row's bytes between its blocks, however they are shared out.
+    assert_eq!(claim_size(1, 30, 10 * BYTES_PER_CLAIM), 3);
+    assert_eq!(claim_size(1, 0, 0), most);
+    // Small code-blocks, claimed several at once whatever they code.
+    assert_eq!(claim_size(4, 30, 30 * BYTES_PER_CLAIM), 4);
+    assert_eq!(claim_size(4, 30, 30 * BYTES_PER_CLAIM / 6), 6);
+    assert_eq!(claim_size(most, 30, u64::MAX), most);
+    assert_eq!(claim_size(most, u64::MAX, 1), most);
+}
+
 /// A row's claims take every one of its blocks once, each claim blocks of
 /// one cell and no more than a thread claims at once; and they go round
 /// the cells, the first claims taking the first blocks of each.
@@ -159,11 +187,12 @@ fn claims_go_round_a_rows_cells_and_take_each_block_once() {
     for blocks in 1..=70u32 {
         for group in 1..=17u32 {
             for batch in 1..=8u32 {
-                let entry = Entry::new(0, 0, blocks, group, batch);
+                let entry = Entry::new(0, 0, blocks, group);
+                let claims = entry.claims(batch);
                 let what = format!("{blocks} blocks in cells of {group}, {batch} a claim");
                 let mut claimed = vec![0u32; blocks as usize];
-                for n in 0..entry.claims {
-                    let (first, count) = entry.nth(n);
+                for n in 0..claims {
+                    let (first, count) = entry.nth(n, batch);
                     assert!((1..=batch).contains(&count), "{what}: claim {n}");
                     assert_eq!(first / group, (first + count - 1) / group, "{what}");
                     for block in first..first + count {
@@ -172,13 +201,13 @@ fn claims_go_round_a_rows_cells_and_take_each_block_once() {
                 }
                 assert!(claimed.iter().all(|&times| times == 1), "{what}");
                 let cells = blocks.div_ceil(group);
-                for n in 0..cells.min(entry.claims) {
-                    assert_eq!(entry.nth(n).0, n * group, "{what}: claim {n}");
+                for n in 0..cells.min(claims) {
+                    assert_eq!(entry.nth(n, batch).0, n * group, "{what}: claim {n}");
                 }
             }
         }
     }
-    assert_eq!(Entry::new(0, 0, 0, 8, 1).claims, 0);
+    assert_eq!(Entry::new(0, 0, 0, 8).claims(1), 0);
 }
 
 /// A subband of code-blocks `1 << xcb` samples wide over columns
@@ -461,6 +490,33 @@ fn within_seconds<F: FnOnce() + Send + 'static>(what: &str, f: F) -> std::thread
     finished
         .recv_timeout(Duration::from_secs(10))
         .unwrap_or_else(|_| panic!("{what} hung"))
+}
+
+/// The transform, asking for a row whose blocks a worker has claimed and
+/// not yet decoded, claims a block of another row rather than wait idle.
+/// Decoding it against a tile with no code-block makes it panic, which
+/// shows it claimed.
+#[test]
+fn the_transform_claims_of_another_row_while_it_waits_for_its_own() {
+    let ahead = Arc::new(one_feed(2, 1, 1));
+    let claim = ahead.claim(&mut lock(&ahead.sched)).unwrap();
+    assert_eq!((claim.row, claim.first), (0, 0));
+    let transform = within_seconds("the transform", {
+        let ahead = Arc::clone(&ahead);
+        move || {
+            let _ = with_ctx(|ctx| ahead.take::<i16>(0, 0, &mut Vec::new(), ctx));
+        }
+    });
+    assert!(
+        transform.is_err(),
+        "the transform should decode row 1's block"
+    );
+    let sched = lock(&ahead.sched);
+    assert_eq!(sched.next[1], 1, "row 1's block was not claimed");
+    assert_eq!(sched.feeds[0].slots[1].row, 1);
+    // Row 0 still waits for the worker's block.
+    assert_eq!(sched.feeds[0].slots[0].left, 1);
+    assert!(!sched.feeds[0].slots[0].taken);
 }
 
 /// A worker that panics decoding a block it claimed leaves the block

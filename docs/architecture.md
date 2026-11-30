@@ -315,9 +315,15 @@ are not read.
 `pipeline/ahead.rs` decodes blocks before synthesis on executor threads.
 Each strip has two row slots. The shared list orders rows by their
 relative positions within each subband's requested rows, approximating
-transform order. Workers claim a row's blocks a few at a time, 4096
-samples' worth, and decode them with private Tier-1 decoders. A row can
-reuse a slot after the transform takes or passes its previous row.
+transform order. Workers claim a row's blocks a few at a time and decode
+them with private Tier-1 decoders. A claim is as many of a row's blocks as
+code 768 bytes between them, eight at the most and 4096 samples' worth at
+the least. A row that codes few bytes so takes few trips to the list's
+lock: with every block of 64 by 64 a claim, sixteen threads decoding an
+image of a bit a pixel spent a tenth of their time on it. A row whose
+blocks each code as much is still claimed a block at a time, since it
+waits for a claim's blocks together. A row can reuse a slot after the
+transform takes or passes its previous row.
 
 A row decoded ahead lies in cells, each the code-block columns of 512
 samples across, eight of 64. Every cell has its own samples and its own
@@ -341,7 +347,10 @@ and sent after the list's lock is released, so that a thread does not
 wake only to wait for it.
 
 The transform swaps a ready row into its strip, decodes unclaimed blocks
-itself and waits for claimed blocks. It reports outcomes in block order,
+itself and waits for claimed blocks, decoding a claim of another row
+meanwhile where there is one: a wait for each row would leave idle a
+transform that has come to rows the workers have not finished. It reports
+outcomes in block order,
 so samples, warnings and errors match a single-threaded decode. If a row
 has been passed or its slot reused, the strip decodes it itself and workers
 skip its unclaimed blocks. Workers wait only while the output thread runs,
@@ -380,12 +389,14 @@ given up first.
 output. The first job writes lines out; each of the next jobs, as many as
 there are components, is a helper that synthesises one component, and the
 rest decode code-blocks. A helper fills batches of its chain's lines, 32768
-samples or 64 lines each, into a pipe that holds three; the output thread
+samples or 64 lines each, into a pipe that holds eight; the output thread
 takes them in order and hands each back when its lines are written. One
 thread at a time has a chain, whoever fills a batch: the helper while it is
 there, and the output thread where none has come or it has gone, so a
 decode never waits for a job its executor has not started. A thread with a
-batch to wait for decodes code-blocks meanwhile. Components past the
+batch to wait for decodes code-blocks meanwhile, a claim at a time, and the
+pipe is deep enough that the thread at its other end has batches to take,
+or room to fill, until it is back. Components past the
 helpers are synthesised by the output thread, as on one thread, and read
 where their chains hold them.
 

@@ -10,7 +10,8 @@
 //!
 //! When the transform needs a row, it takes the decoded blocks from the
 //! slot, decodes any unclaimed blocks itself, and waits for claimed blocks
-//! to finish. It reports block outcomes in order, so samples, warnings and
+//! to finish, decoding blocks it claims of other rows meanwhile where
+//! there are any. It reports block outcomes in order, so samples, warnings and
 //! errors match a single-threaded decode. If a requested row has already
 //! been passed, or a later row holds its slot, the strip decodes it itself,
 //! as on one thread, and workers skip its unclaimed blocks.
@@ -68,10 +69,18 @@ const LOOK_AHEAD: usize = 64;
 /// however small a tile's code-blocks are.
 const SAMPLES_PER_THREAD: u64 = 1 << 12;
 
-/// The samples of code-blocks a thread claims at once, where its row has
-/// them: the largest code-block's, so that the list's lock is taken no
-/// more often for small code-blocks than for large ones.
+/// The samples of code-blocks a thread claims at once at the least, where
+/// its row has them: the largest code-block's, so that the list's lock is
+/// taken no more often for small code-blocks than for large ones.
 const SAMPLES_PER_CLAIM: u64 = 1 << 12;
+
+/// The coded bytes of code-blocks a thread claims at once, where its row
+/// has them: tens of microseconds of decoding. A claim is a trip to the
+/// list's lock, which on sixteen threads takes microseconds, so the blocks
+/// of a row that codes few bytes are claimed several at once. A row whose
+/// blocks each code as many is claimed a block at a time, since a row
+/// waits for the blocks of a claim together.
+const BYTES_PER_CLAIM: u64 = 768;
 
 /// The most code-blocks a thread claims at once, which their row then
 /// waits for together.
@@ -360,7 +369,7 @@ pub(crate) struct Feed<T: 'static> {
     rows: (u32, u32),
     /// How a row is cut into cells.
     cut: Cells,
-    /// The code-blocks of a row a thread claims at once.
+    /// The code-blocks of a row a thread claims at once at the least.
     batch: u32,
     /// Its place among the feeds in use, every sample type's in turn.
     at: u32,
@@ -400,39 +409,43 @@ struct Listed {
     /// Its feed, among those in use.
     feed: u32,
     row: u32,
+    /// The code-blocks of it a thread claims at once, by the bytes they
+    /// code, and the claims it takes to be claimed whole.
+    batch: u32,
+    claims: u32,
 }
 
 /// A feed in use: its sample type, its place among that type's feeds, and
-/// how a row of its code-blocks is claimed.
+/// how a row of its code-blocks lies in cells.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     lane: u8,
     feed: u32,
-    /// The code-blocks of a row, those of each of its cells but the last,
-    /// and those a thread claims at once.
+    /// The code-blocks of a row, and those of each of its cells but the
+    /// last.
     blocks: u32,
     group: u32,
-    batch: u32,
-    /// The claims a row takes to be claimed whole.
-    claims: u32,
 }
 
 impl Entry {
     /// A feed's entry, for rows of `blocks` code-blocks in cells of
-    /// `group`, claimed `batch` at a time.
-    fn new(lane: u8, feed: u32, blocks: u32, group: u32, batch: u32) -> Self {
-        let (cells, last) = Self::cells(blocks, group);
-        let claims = match cells {
-            0 => 0,
-            _ => (cells - 1) * group.div_ceil(batch) + last.div_ceil(batch),
-        };
+    /// `group`.
+    fn new(lane: u8, feed: u32, blocks: u32, group: u32) -> Self {
         Self {
             lane,
             feed,
             blocks,
             group,
-            batch,
-            claims,
+        }
+    }
+
+    /// The claims a row takes to be claimed whole, `batch` code-blocks at
+    /// a time.
+    fn claims(self, batch: u32) -> u32 {
+        let (cells, last) = Self::cells(self.blocks, self.group);
+        match cells {
+            0 => 0,
+            _ => (cells - 1) * self.group.div_ceil(batch) + last.div_ceil(batch),
         }
     }
 
@@ -443,14 +456,15 @@ impl Entry {
         (cells, blocks - cells.saturating_sub(1) * group)
     }
 
-    /// The blocks of a row's `n`th claim: the first of them, among those
-    /// its feed needs, and their number. Claims go round the row's cells,
-    /// each taking the next blocks of its cell, so that the threads at
-    /// work on a row store into different cells where it has as many; the
-    /// last cell, with fewer blocks, drops out of the round first.
-    fn nth(self, n: u32) -> (u32, u32) {
+    /// The blocks of the `n`th claim of a row claimed `batch` code-blocks
+    /// at a time: the first of them, among those its feed needs, and their
+    /// number. Claims go round the row's cells, each taking the next
+    /// blocks of its cell, so that the threads at work on a row store into
+    /// different cells where it has as many; the last cell, with fewer
+    /// blocks, drops out of the round first.
+    fn nth(self, n: u32, batch: u32) -> (u32, u32) {
         let (cells, last) = Self::cells(self.blocks, self.group);
-        let short = last.div_ceil(self.batch);
+        let short = last.div_ceil(batch);
         let (round, cell) = if n < short * cells {
             (n / cells, n % cells)
         } else {
@@ -458,8 +472,8 @@ impl Entry {
             (short + n / (cells - 1), n % (cells - 1))
         };
         let len = if cell == cells - 1 { last } else { self.group };
-        let first = round * self.batch;
-        (cell * self.group + first, self.batch.min(len - first))
+        let first = round * batch;
+        (cell * self.group + first, batch.min(len - first))
     }
 }
 
@@ -728,7 +742,7 @@ impl Ahead {
         let mut contributions = 0;
         self.blocks = 0;
         self.samples = 0;
-        for row in &self.rows {
+        for row in &mut self.rows {
             let entry = self.index[row.feed as usize];
             let f = entry.feed as usize;
             let (band, roi, style, cols) = match entry.lane {
@@ -737,6 +751,8 @@ impl Ahead {
                 _ => self.feeds_f[f].block_style(),
             };
             self.blocks += (cols.1 - cols.0) as usize;
+            // The bytes the row's blocks are decoded from.
+            let mut bytes = 0u64;
             for col in cols.0..cols.1 {
                 let cb = &input.tile.blocks[(band.blocks + row.row * band.bw + col) as usize];
                 let mut needs = Needs::default();
@@ -756,10 +772,22 @@ impl Ahead {
                     continue;
                 }
                 self.samples += u64::from(cb.rect.width()) * u64::from(cb.rect.height());
+                bytes += needs.bytes as u64;
                 needs.room(&mut room, cb, planes, style);
             }
+            // Its claims by those bytes, and no smaller than its feed's.
+            row.batch = claim_size(row.batch, u64::from(cols.1 - cols.0), bytes);
+            row.claims = entry.claims(row.batch);
         }
         Ok((room, contributions))
+    }
+
+    #[cfg(test)]
+    /// The code-blocks claimed at once of each row listed that has any, for
+    /// tests of how a tile's rows are claimed.
+    pub(crate) fn claim_sizes(&self) -> impl Iterator<Item = u32> + '_ {
+        let listed = self.rows.iter().filter(|row| row.claims > 0);
+        listed.map(|row| row.batch)
     }
 
     /// Readies workers for `threads` threads in all, each with `room` and
@@ -979,8 +1007,9 @@ impl Ahead {
                 if self.unclaimed(sched, place) == 0 {
                     continue;
                 }
-                let Listed { feed, row, .. } = self.rows[place];
-                let entry = self.index[feed as usize];
+                let Listed {
+                    feed, row, claims, ..
+                } = self.rows[place];
                 let passed = sched.feeds[feed as usize].passed;
                 if row < passed {
                     self.pass_over(sched, place);
@@ -992,7 +1021,7 @@ impl Ahead {
                     if !slot.free(passed) {
                         continue;
                     }
-                    *slot = Held::of(row, entry.claims);
+                    *slot = Held::of(row, claims);
                     debug_assert_eq!(
                         sched.next[place], 0,
                         "a row lost its slot with blocks of it claimed"
@@ -1016,20 +1045,25 @@ impl Ahead {
 
     /// The claims left to make of the row at `place` in the list.
     fn unclaimed(&self, sched: &Sched, place: usize) -> u32 {
-        self.index[self.rows[place].feed as usize].claims - sched.next[place]
+        self.rows[place].claims - sched.next[place]
     }
 
     /// Makes the next claim of the row at `place` in the list, which holds
     /// its slot, where it has one to make.
     fn claim_of(&self, sched: &mut Sched, place: usize) -> Option<Claim> {
-        let Listed { feed, row, .. } = self.rows[place];
-        let entry = self.index[feed as usize];
+        let Listed {
+            feed,
+            row,
+            batch,
+            claims,
+            ..
+        } = self.rows[place];
         let n = sched.next[place];
-        if n >= entry.claims {
+        if n >= claims {
             return None;
         }
         sched.next[place] = n + 1;
-        let (first, count) = entry.nth(n);
+        let (first, count) = self.index[feed as usize].nth(n, batch);
         Some(Claim {
             feed,
             row,
@@ -1177,7 +1211,6 @@ impl Ahead {
             level: ctx.level,
         };
         let at = fd.at as usize;
-        let entry = self.index[at];
         let place = fd.places[(k - fd.rows.0) as usize] as usize;
         let s = k as usize % SLOTS;
         let mut sched = lock(&self.sched);
@@ -1221,7 +1254,7 @@ impl Ahead {
                     }
                 }
                 // Free, or holding an earlier row the transform went past.
-                sched.feeds[at].slots[s] = Held::of(k, entry.claims);
+                sched.feeds[at].slots[s] = Held::of(k, self.rows[place].claims);
             }
             let slot = sched.feeds[at].slots[s];
             if slot.left == 0 {
@@ -1266,7 +1299,22 @@ impl Ahead {
                         Self::rouse(&mut sched);
                     }
                 }
-                None => sched = self.wait(sched, at, s),
+                // Other threads are decoding what is left of the row. A
+                // claim of another row meanwhile, where there is one: a
+                // transform runs as far ahead of the output as its pipe
+                // is deep, and where it comes to rows the workers have
+                // not finished, a wait for each would leave it idle.
+                None => match self.claim(&mut sched) {
+                    Some(other) => {
+                        self.release(sched);
+                        let faulty = self.decode(other, ctx.t1, ctx.gather, &shared);
+                        sched = lock(&self.sched);
+                        if self.finish(&mut sched, other, faulty) {
+                            Self::rouse(&mut sched);
+                        }
+                    }
+                    None => sched = self.wait(sched, at, s),
+                },
             }
         }
     }
@@ -1298,12 +1346,26 @@ impl Drop for Failing<'_> {
     }
 }
 
-/// The code-blocks of a row of `band` a thread claims at once: as many as
-/// hold [`SAMPLES_PER_CLAIM`] samples, [`MOST_CLAIMED`] at the most.
+/// The code-blocks of a row of `band` a thread claims at once at the
+/// least, whatever they code: as many as hold [`SAMPLES_PER_CLAIM`]
+/// samples, [`MOST_CLAIMED`] at the most.
 fn batch(band: &Band) -> u32 {
     let wide = (1u64 << band.xcb).min(band.rect.width().into());
     let high = (1u64 << band.ycb).min(band.rect.height().into());
     (SAMPLES_PER_CLAIM / (wide * high).max(1)).clamp(1, MOST_CLAIMED) as u32
+}
+
+/// The code-blocks a thread claims at once of a row of `blocks`
+/// code-blocks decoded from `bytes` bytes between them: as many as code
+/// [`BYTES_PER_CLAIM`] bytes, no fewer than `least` and [`MOST_CLAIMED`]
+/// at the most. A row that codes nothing is claimed that many at a time.
+fn claim_size(least: u32, blocks: u64, bytes: u64) -> u32 {
+    let most = MOST_CLAIMED.max(least.into());
+    let coded = BYTES_PER_CLAIM
+        .saturating_mul(blocks)
+        .checked_div(bytes)
+        .unwrap_or(most);
+    coded.clamp(least.into(), most) as u32
 }
 
 /// Lengthens `feeds` to `n` where it is shorter, taking only the room that
@@ -1335,14 +1397,15 @@ fn enter<T>(lane: u8, feeds: &mut [Feed<T>], index: &mut Vec<Entry>) -> Result<u
         feed.at = index.len() as u32;
         let blocks = feed.cols.1 - feed.cols.0;
         let group = feed.cut.group.max(1);
-        index.push(Entry::new(lane, f as u32, blocks, group, feed.batch));
+        index.push(Entry::new(lane, f as u32, blocks, group));
         rows += needed;
     }
     Ok(rows)
 }
 
 /// Adds every row of `feeds` to `rows`, each by where its first line lies
-/// among its feed's rows the decode needs.
+/// among its feed's rows the decode needs, to be claimed as its feed's
+/// rows are at the least: its claims are counted with the bytes it codes.
 fn rows_of<T>(feeds: &[Feed<T>], rows: &mut Vec<Listed>) {
     for feed in feeds {
         let (k0, k1) = feed.rows;
@@ -1352,6 +1415,8 @@ fn rows_of<T>(feeds: &[Feed<T>], rows: &mut Vec<Listed>) {
                 start: f64::from(k - k0) / lines,
                 feed: feed.at,
                 row: k,
+                batch: feed.batch,
+                claims: 0,
             });
         }
     }

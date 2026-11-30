@@ -33,9 +33,13 @@ use crate::tier1;
 use crate::tile::Contribution;
 use crate::{Error, Mode, Warning};
 
-/// The batches a pipe holds: one the output thread writes out, one filled
-/// and waiting for it, and one being filled.
-pub(crate) const RING: usize = 3;
+/// The batches a pipe holds: one the output thread writes out, the rest
+/// filled and waiting for it or being filled. A thread held up at a pipe
+/// decodes a claim of code-blocks meanwhile, and the pipe is deep enough
+/// that the thread at its other end has batches to take, or room to fill,
+/// until it is back. With three, each end held the other up: on sixteen
+/// threads a helper synthesised for under half its time.
+pub(crate) const RING: usize = 8;
 
 /// The samples of a batch, where its lines have them: lines enough to be
 /// worth a hand-over, and few enough to stay in a core's cache with the
