@@ -1888,38 +1888,22 @@ impl<E: crate::decode::Executor> crate::decode::Executor for Of<E> {
     }
 }
 
-/// Two rayon pools, a group each: the even jobs run on the first and the
-/// odd on the second, at once.
+/// Rayon pools of these numbers of threads, a group each.
 #[cfg(feature = "parallel")]
-struct TwoPools([rayon::ThreadPool; 2]);
-
-#[cfg(feature = "parallel")]
-impl crate::decode::Executor for TwoPools {
-    fn threads(&self) -> usize {
-        let [even, odd] = &self.0;
-        even.current_num_threads() + odd.current_num_threads()
-    }
-
-    fn groups(&self) -> usize {
-        2
-    }
-
-    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
-        use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
-        let [even, odd] = &self.0;
-        even.install(|| {
-            rayon::join(
-                || (0..count).into_par_iter().step_by(2).for_each(job),
-                || odd.install(|| (1..count).into_par_iter().step_by(2).for_each(job)),
-            );
-        });
-    }
+fn pools<const N: usize>(threads: [usize; N]) -> [rayon::ThreadPool; N] {
+    threads.map(|threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    })
 }
 
-/// The executors of two groups, and one of three, that decodes in two
+/// The executors of two groups, and those of three, that decodes in two
 /// bands are tried on: threads of their own, jobs in turn in either
-/// order, and with the `parallel` feature a pool to a group. Some have
-/// more than sixteen threads, over which a band's feeds use every slot.
+/// order, and with the `parallel` feature rayon pools a group each, of
+/// one size and of several. Some have more than sixteen threads, over
+/// which a band's feeds use every slot.
 fn grouped() -> Vec<Box<dyn crate::decode::Executor>> {
     use crate::decode::ScopedThreads;
 
@@ -1939,12 +1923,10 @@ fn grouped() -> Vec<Box<dyn crate::decode::Executor>> {
         Box::new(InGroups(Of(InTurn { reverse: true }, 20), 2)),
     ];
     #[cfg(feature = "parallel")]
-    all.push(Box::new(TwoPools([2, 3].map(|threads| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap()
-    }))));
+    all.extend([
+        Box::new(pools([3, 3])) as Box<dyn crate::decode::Executor>,
+        Box::new(Vec::from(pools([2, 1, 2]))),
+    ]);
     all
 }
 

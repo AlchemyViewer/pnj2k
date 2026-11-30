@@ -30,7 +30,8 @@ serves once it implements the trait: a decode's samples, warnings and
 errors are the same on any number of threads. An executor made of a pool
 for each cache group of a processor says how many it has
 ([`Executor::groups`]), and a decode into pixels then keeps each half of an
-image's rows in one group's cache.
+image's rows in one group's cache. With the `parallel` feature an array or
+a `Vec` of rayon's pools is one.
 
 # Examples
 

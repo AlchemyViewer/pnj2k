@@ -72,7 +72,9 @@ modules: `decode`, what a decode gives and the executors it runs on;
   warnings and errors are still those of one thread. On a processor of two
   cache groups a 25.6 megapixel HT photograph decodes 1.36 times as fast
   on 16 threads and 1.66 times on 32. One group, the default, is a decode
-  as before.
+  as before. With the `parallel` feature an array or a `Vec` of rayon's
+  pools, owned, borrowed or shared, is an executor of as many groups: job
+  `i` runs on pool `i % groups`, the pools at once.
 - Truncated files decode once the main header is complete, using complete
   packet contributions. `Reach` reports complete layers for each number
   of discarded levels. `Codestream::reach` reports them without decoding.

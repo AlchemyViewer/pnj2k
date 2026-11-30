@@ -327,6 +327,39 @@ fn a_warm_decoder_on_an_executor_of_groups_allocates_nothing() {
     }
 }
 
+/// And on rayon pools a group each, which the `parallel` feature makes an
+/// executor of: no thread of either allocates once the decoder and the
+/// pools are warm.
+///
+/// The decodes are made from a thread of the first pool, and each hands
+/// the second a job from outside it, through the queue rayon keeps in
+/// blocks of 63. So the pools are new and the decodes fewer than that:
+/// the second pool's queue takes no block while they are counted.
+#[cfg(feature = "parallel")]
+#[test]
+fn a_warm_decoder_on_pools_a_group_each_allocates_nothing() {
+    let _turn = turn();
+    let pools = [2, 2].map(|threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    });
+    let mut decoder = Decoder::new();
+    let mut out = Vec::new();
+    for (width, height, channels, reversible) in [(512, 512, 3, false), (96, 640, 3, true)] {
+        let data = texture(width, height, channels, reversible, 7);
+        let (count, warned) = pools[0]
+            .install(|| second_round_on(&mut decoder, &data, &mut out, Some(&pools)))
+            .expect("it decodes");
+        assert!(!warned, "{width}x{height}x{channels}");
+        assert_eq!(
+            count, 0,
+            "{width}x{height}x{channels}, reversible {reversible}"
+        );
+    }
+}
+
 /// The smallest value of the limit `set` sets under which `decode`
 /// succeeds, the others at their defaults: a value below it fails with
 /// `LimitExceeded`, in the parse or the decode.

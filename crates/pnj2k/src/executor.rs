@@ -1,6 +1,10 @@
 //! Threads a decode spreads its code-blocks over: the [`Executor`] trait, an
 //! implementation on scoped threads with no dependency, and, behind the
-//! `parallel` feature, one on rayon's thread pools.
+//! `parallel` feature, those on rayon's thread pools: one pool, and
+//! several as a group each.
+
+#[cfg(feature = "parallel")]
+use std::borrow::Borrow;
 
 /// Runs jobs for [`DecodeRequest::executor`](crate::DecodeRequest::executor).
 ///
@@ -70,40 +74,12 @@ pub trait Executor: Sync {
     ///
     /// # Examples
     ///
-    /// Two rayon pools, the threads of each held to the cores of one cache
-    /// group as they start:
+    /// With the `parallel` feature an array or a `Vec` of rayon pools is an
+    /// executor of as many groups. Two pools, the threads of each held to
+    /// the cores of one cache group as they start:
     ///
     /// ```
     /// # #[cfg(feature = "parallel")] {
-    /// use pnj2k::decode::Executor;
-    /// use rayon::prelude::*;
-    ///
-    /// struct TwoGroups([rayon::ThreadPool; 2]);
-    ///
-    /// impl Executor for TwoGroups {
-    ///     fn threads(&self) -> usize {
-    ///         let [even, odd] = &self.0;
-    ///         even.current_num_threads() + odd.current_num_threads()
-    ///     }
-    ///
-    ///     fn groups(&self) -> usize {
-    ///         2
-    ///     }
-    ///
-    ///     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
-    ///         let [even, odd] = &self.0;
-    ///         // Job `i` in group `i % 2`. A thread of the first pool
-    ///         // starts the second, then runs the first's jobs with the
-    ///         // rest of its pool while it waits.
-    ///         even.install(|| {
-    ///             rayon::join(
-    ///                 || odd.install(|| (1..count).into_par_iter().step_by(2).for_each(job)),
-    ///                 || (0..count).into_par_iter().step_by(2).for_each(job),
-    ///             );
-    ///         });
-    ///     }
-    /// }
-    ///
     /// /// Holds the calling thread to the cores of cache group `group`:
     /// /// the system's own call, or a crate's.
     /// fn pin(group: usize) {
@@ -117,12 +93,21 @@ pub trait Executor: Sync {
     ///         .start_handler(move |_| pin(group))
     ///         .build()
     /// };
-    /// let groups = TwoGroups([pool(0)?, pool(1)?]);
+    /// let groups = [pool(0)?, pool(1)?];
+    ///
+    /// # let grey = vec![128u8; 64 * 64];
+    /// # let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    /// #     .encode(&pnj2k::ImageRef::new(&grey, 64, 64, 64, 1))?;
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
     /// let req = pnj2k::DecodeRequest::new().executor(&groups);
-    /// # let _ = req;
+    /// let image = pnj2k::Decoder::new().decode(&cs, &bytes, &req)?;
+    /// assert_eq!(image.width(), 64);
     /// # }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
+    ///
+    /// An executor on pools of another kind does as those do: it gives
+    /// its groups here, and runs job `i` in group `i % groups`.
     fn groups(&self) -> usize {
         1
     }
@@ -217,3 +202,118 @@ impl Executor for rayon::ThreadPool {
         self.install(|| (0..count).into_par_iter().for_each(job));
     }
 }
+
+/// Rayon pools, a group each ([`groups`](Executor::groups)): job `i` runs
+/// on pool `i % N`, the pools at once.
+///
+/// Hold each pool's threads to the cores of one cache group as they start
+/// ([`rayon::ThreadPoolBuilder::start_handler`]), and a decode keeps each
+/// half of a tile's rows in one cache. Give every pool the same number of
+/// threads: jobs go to the pools in turn, so the smallest sets how many
+/// run at once. The pools may be owned, borrowed or shared
+/// (`[&ThreadPool; N]`, `[Arc<ThreadPool>; N]`).
+///
+/// A decode hands a job to each pool past the first, whatever thread it is
+/// made on, and rayon's queue takes a block for every 63rd job a pool is
+/// handed from outside it.
+#[cfg(feature = "parallel")]
+#[cfg_attr(docsrs, doc(cfg(feature = "parallel")))]
+impl<P: Borrow<rayon::ThreadPool> + Sync, const N: usize> Executor for [P; N] {
+    fn threads(&self) -> usize {
+        at_once(self)
+    }
+
+    fn groups(&self) -> usize {
+        N.max(1)
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        run_in_turn(self, count, job);
+    }
+}
+
+/// Rayon pools, a group each, as an array of them is, where their number
+/// is found as the program runs.
+///
+/// With no pool, jobs run on the caller's thread.
+#[cfg(feature = "parallel")]
+#[cfg_attr(docsrs, doc(cfg(feature = "parallel")))]
+impl<P: Borrow<rayon::ThreadPool> + Sync> Executor for Vec<P> {
+    fn threads(&self) -> usize {
+        at_once(self)
+    }
+
+    fn groups(&self) -> usize {
+        self.len().max(1)
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        run_in_turn(self, count, job);
+    }
+}
+
+/// How many jobs `pools` run at once, taking them in turn: the most that
+/// leave no pool with more jobs than it has threads, and 1 with no pool.
+///
+/// Pool `g` of `n` takes jobs `g`, `g + n` and so on: of `n` times its
+/// threads and `g` more jobs, it takes as many as it has threads, and of
+/// one job more, one too many.
+#[cfg(feature = "parallel")]
+fn at_once<P: Borrow<rayon::ThreadPool>>(pools: &[P]) -> usize {
+    pools
+        .iter()
+        .enumerate()
+        .map(|(group, pool)| {
+            let threads = pool.borrow().current_num_threads();
+            threads.saturating_mul(pools.len()).saturating_add(group)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
+/// Runs `job(0)` to `job(count - 1)`, job `i` on pool `i % pools.len()`,
+/// the pools at once; on the caller's thread with no pool.
+#[cfg(feature = "parallel")]
+fn run_in_turn<P>(pools: &[P], count: usize, job: &(dyn Fn(usize) + Sync))
+where
+    P: Borrow<rayon::ThreadPool> + Sync,
+{
+    if pools.is_empty() {
+        (0..count).for_each(job);
+    } else {
+        run_from(pools, 0, count, job);
+    }
+}
+
+/// Runs the jobs of pool `group` and of those after it.
+///
+/// A thread of the pool starts the next, then runs its own pool's jobs
+/// with the rest of the pool while it waits for the next's. Nothing here
+/// allocates: the jobs a pool is handed stand on the stack of the thread
+/// that waits for them.
+#[cfg(feature = "parallel")]
+fn run_from<P>(pools: &[P], group: usize, count: usize, job: &(dyn Fn(usize) + Sync))
+where
+    P: Borrow<rayon::ThreadPool> + Sync,
+{
+    use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+
+    let jobs = || {
+        (group..count)
+            .into_par_iter()
+            .step_by(pools.len())
+            .for_each(job);
+    };
+    let next = group + 1;
+    pools[group].borrow().install(|| {
+        // A pool with no job is left asleep.
+        if next < pools.len() && next < count {
+            rayon::join(|| run_from(pools, next, count, job), jobs);
+        } else {
+            jobs();
+        }
+    });
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod tests;

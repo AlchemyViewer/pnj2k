@@ -427,6 +427,14 @@ so most rows are decoded in the cache they are synthesised in, and no job
 is idle while either band has code-blocks to decode. A job that has
 written its band's rows goes on decoding code-blocks for the other.
 
+With the `parallel` feature an array or a `Vec` of rayon pools is such an
+executor, a group to a pool (`executor.rs`). A thread of each pool starts
+the next, then runs its own pool's jobs with the rest of its pool while it
+waits, so the pools run at once and the jobs they are handed stand on the
+waiting threads' stacks. Jobs go to the pools in turn, so such an executor
+says it runs as many at once as leave no pool with more jobs than it has
+threads: every thread of pools of one size.
+
 The bands exist for the cache. A whole decode on sixteen threads has one
 output job and three helpers however many threads it has, and on images
 whose code-blocks are cheap they set its pace. Two bands on threads free to
