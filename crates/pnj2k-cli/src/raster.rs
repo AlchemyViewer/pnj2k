@@ -82,6 +82,19 @@ impl Input {
     }
 }
 
+/// An empty vector with room for `count` samples.
+///
+/// A count the system has no memory for is an error, where
+/// `Vec::with_capacity` would abort or panic: a reader takes the count
+/// from a file's header.
+pub(crate) fn room_for<T>(count: usize) -> Result<Vec<T>, String> {
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(count)
+        .map_err(|_| format!("no memory for {count} samples"))?;
+    Ok(samples)
+}
+
 /// The image formats `decode` writes, named by the output's extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutputFormat {
@@ -180,4 +193,23 @@ pub(crate) fn read(path: &Path, data: &[u8]) -> Result<Input, Failure> {
         Err("not a PNG, binary PGM, binary PPM or PAM file".to_owned())
     };
     image.map_err(|e| Failure::failed(path, "cannot read the image", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A count whose bytes no vector holds is an error: on a 32-bit
+    /// target, that of a PGX file past 256 MiB of 8-bit samples, each
+    /// read as an `i64`.
+    #[test]
+    fn room_no_vector_holds_is_an_error() {
+        let count = isize::MAX as usize / 8 + 1;
+        assert_eq!(
+            room_for::<i64>(count).unwrap_err(),
+            format!("no memory for {count} samples")
+        );
+        room_for::<u16>(usize::MAX).unwrap_err();
+        assert_eq!(room_for::<u16>(3).unwrap().capacity(), 3);
+    }
 }

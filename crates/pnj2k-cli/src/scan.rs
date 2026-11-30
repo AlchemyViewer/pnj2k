@@ -228,7 +228,7 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
             return;
         };
         s.count(SOT);
-        s.tile_parts += 1;
+        s.tile_parts = s.tile_parts.saturating_add(1);
         pos = next;
         // Psot counts from the SOT marker's first byte (T.800 A.4.2); a
         // length of zero runs to the end of the data.
@@ -496,6 +496,19 @@ mod tests {
         let names: Vec<String> = s.markers.iter().map(|&(m, _)| marker_name(m)).collect();
         assert_eq!(names, ["SOC", "SIZ", "COD", "QCD", "SOT", "SOD", "EOC"]);
         assert_eq!(s.tile_parts, 2);
+    }
+
+    /// The count of tile-parts stops at the most it holds, as each
+    /// marker's does.
+    #[test]
+    fn the_count_of_tile_parts_saturates() {
+        let mut s = Scan {
+            tile_parts: u32::MAX,
+            component_styles: vec![None],
+            ..Scan::default()
+        };
+        walk(&tiny_codestream(), 1, &mut s);
+        assert_eq!(s.tile_parts, u32::MAX);
     }
 
     #[test]

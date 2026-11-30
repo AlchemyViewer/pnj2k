@@ -4,7 +4,7 @@ use std::io::Cursor;
 
 use png::{BitDepth, ColorType, Transformations};
 
-use crate::raster::{Input, InputSamples, Raster, Samples};
+use crate::raster::{Input, InputSamples, Raster, Samples, room_for};
 
 /// The eight bytes every PNG file starts with.
 const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -66,13 +66,23 @@ pub(crate) fn encode(raster: &Raster<'_>) -> Result<Vec<u8>, png::EncodingError>
     Ok(out)
 }
 
+/// Reads the headers of the PNG in `data`, up to its image data.
+///
+/// An ICC profile is stepped over: nothing here reads one, and the `png`
+/// crate would inflate it, to a thousand times its chunk's bytes and as
+/// much as 64 MiB.
+fn reader(data: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>, String> {
+    let mut decoder = png::Decoder::new(Cursor::new(data));
+    decoder.set_transformations(Transformations::EXPAND);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.read_info().map_err(|e| e.to_string())
+}
+
 /// Decodes a PNG: palettes are looked up, transparency chunks become
 /// alpha and grey of fewer than 8 bits is scaled to 8. 16-bit samples are
 /// kept as they are. An animated PNG gives its first frame.
 pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
-    let mut decoder = png::Decoder::new(Cursor::new(data));
-    decoder.set_transformations(Transformations::EXPAND);
-    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let mut reader = reader(data)?;
     let info = reader.info();
     if info.width > MAX_SIDE || info.height > MAX_SIDE {
         return Err("an image wider or taller than 32,768, which the encoder refuses".to_owned());
@@ -115,15 +125,12 @@ pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
     }
     buf.truncate(frame.buffer_size());
     let samples = if wide {
-        InputSamples::U16 {
-            samples: buf
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| u16::from_be_bytes(b))
-                .collect(),
-            bits: 16,
-        }
+        // Held beside the bytes they are read from, and as many bytes
+        // again.
+        let pairs = buf.as_chunks::<2>().0;
+        let mut samples = room_for(pairs.len())?;
+        samples.extend(pairs.iter().map(|&b| u16::from_be_bytes(b)));
+        InputSamples::U16 { samples, bits: 16 }
     } else {
         InputSamples::U8(buf)
     };
@@ -246,6 +253,52 @@ mod tests {
         let pixels = image.as_u8().unwrap();
         assert_eq!(pixels.len(), samples);
         assert!(pixels.as_chunks::<3>().0.iter().all(|p| p == &[10, 20, 30]));
+    }
+
+    /// A zlib stream that inflates to `len` zero bytes, `len` a multiple of
+    /// 1024: the image data of a black image, as the `png` crate deflates it.
+    fn deflated_zeros(len: usize) -> Vec<u8> {
+        let (width, height) = (1023u32, (len / 1024) as u32);
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, width, height);
+        encoder.set_color(ColorType::Grayscale);
+        encoder.set_depth(BitDepth::Eight);
+        encoder.set_filter(png::Filter::NoFilter);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&vec![0; width as usize * height as usize])
+            .unwrap();
+        writer.finish().unwrap();
+        let (mut stream, mut pos) = (Vec::new(), SIGNATURE.len());
+        while let Some(head) = file.get(pos..pos + 8) {
+            let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            if &head[4..] == b"IDAT" {
+                stream.extend_from_slice(&file[pos + 8..pos + 8 + len]);
+            }
+            pos += 12 + len;
+        }
+        stream
+    }
+
+    /// An ICC profile is stepped over, not inflated: a megabyte of one, in
+    /// a file of a kilobyte or two, leaves nothing held, and the image is
+    /// read.
+    #[test]
+    fn an_icc_profile_is_stepped_over() {
+        let raster = Raster {
+            width: 2,
+            height: 2,
+            channels: 1,
+            samples: Samples::U8(&[1, 2, 3, 4]),
+        };
+        let mut file = encode(&raster).unwrap();
+        let mut profile = b"name\0\0".to_vec();
+        profile.extend(deflated_zeros(1 << 20));
+        // After the signature and IHDR, a chunk of 13 bytes.
+        file.splice(33..33, chunk(b"iCCP", &profile));
+        assert!(file.len() < 2048, "{}", file.len());
+        assert!(reader(&file).unwrap().info().icc_profile.is_none());
+        assert_eq!(decode(&file).unwrap().as_u8().unwrap(), [1, 2, 3, 4]);
     }
 
     #[test]

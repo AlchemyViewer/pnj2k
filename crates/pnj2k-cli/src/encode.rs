@@ -138,7 +138,7 @@ pub(crate) struct EncodeArgs {
     /// per pixel of the image), psnr:DB, slope:S or all (every pass).
     #[arg(long, value_name = "TARGETS", value_parser = parse_layers)]
     layers: Option<List<LayerArg>>,
-    /// The fewest guard bits, 1 to 7.
+    /// The fewest guard bits, 0 to 7.
     #[arg(long, value_name = "N")]
     guard_bits: Option<u8>,
     /// How the 9/7's steps are signalled: expounded or derived.

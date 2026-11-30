@@ -1192,6 +1192,42 @@ fn encode_takes_codestream_options() {
     assert_eq!(read_netpbm(&output), (70, 50, 3, pixels));
 }
 
+/// `--guard-bits` takes 0 to 7, as its help says: what a quantisation
+/// marker segment holds.
+#[test]
+fn guard_bits_run_from_0_to_7() {
+    let dir = scratch("guard-bits");
+    let (input, j2c) = (dir.join("in.pgm"), dir.join("a.j2c"));
+    write_pnm(&input, 16, 16, 1, &gradient(16, 16, 1));
+    let encode = |bits: &str| {
+        pnj2k([
+            "encode",
+            path_str(&input),
+            "-o",
+            path_str(&j2c),
+            "--guard-bits",
+            bits,
+        ])
+    };
+    for (bits, fewest) in [("0", 0.0), ("7", 7.0)] {
+        assert_exit(&encode(bits), 0);
+        let out = pnj2k(["info", "--json", path_str(&j2c)]);
+        assert_exit(&out, 0);
+        let json = json::parse(&stdout(&out));
+        let written = json.array()[0].get("quantisation").get("guard_bits").num();
+        assert!((fewest..=7.0).contains(&written), "{bits}: {written}");
+    }
+    let out = encode("8");
+    assert_exit(&out, 2);
+    assert!(
+        stderr(&out).contains("0 to 7 guard bits"),
+        "{}",
+        stderr(&out)
+    );
+    let help = stdout(&pnj2k(["encode", "--help"]));
+    assert!(help.contains("The fewest guard bits, 0 to 7"), "{help}");
+}
+
 /// A bit rate is of the image as coded: after `--resize`, its area.
 #[test]
 fn bit_rates_count_the_resized_image() {

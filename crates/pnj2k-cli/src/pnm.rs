@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use crate::raster::{Input, InputSamples, Raster, Samples};
+use crate::raster::{Input, InputSamples, Raster, Samples, room_for};
 
 /// Whether `data` starts like a binary PGM, PPM or PAM file.
 pub(crate) fn is_pnm(data: &[u8]) -> bool {
@@ -83,26 +83,31 @@ pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
             // range, which leaves it as it is where the maximum fills them.
             let bits = 32 - max.leading_zeros();
             let full = (1u32 << bits) - 1;
+            let pairs = raster.as_chunks::<2>().0;
+            let mut samples = room_for(pairs.len())?;
+            samples.extend(pairs.iter().map(|&b| {
+                let v = u32::from(u16::from_be_bytes(b)).min(max);
+                ((v * full + max / 2) / max) as u16
+            }));
             InputSamples::U16 {
-                samples: raster
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&b| {
-                        let v = u32::from(u16::from_be_bytes(b)).min(max);
-                        ((v * full + max / 2) / max) as u16
-                    })
-                    .collect(),
+                samples,
                 bits: bits as u8,
             }
         }
-        Ordering::Equal => InputSamples::U8(raster.to_vec()),
-        Ordering::Less => InputSamples::U8(
-            raster
-                .iter()
-                .map(|&v| ((u32::from(v).min(max) * 255 + max / 2) / max) as u8)
-                .collect(),
-        ),
+        Ordering::Equal => {
+            let mut samples = room_for(raster.len())?;
+            samples.extend_from_slice(raster);
+            InputSamples::U8(samples)
+        }
+        Ordering::Less => {
+            let mut samples = room_for(raster.len())?;
+            samples.extend(
+                raster
+                    .iter()
+                    .map(|&v| ((u32::from(v).min(max) * 255 + max / 2) / max) as u8),
+            );
+            InputSamples::U8(samples)
+        }
     };
     Ok(Input {
         width,
@@ -166,7 +171,7 @@ fn pam_header(data: &[u8]) -> Result<Header, String> {
         let value = value.trim();
         let parse = |v: &str| {
             v.parse::<u32>()
-                .map_err(|_| format!("a PAM {key} of {v:?}"))
+                .map_err(|_| format!("a PAM {key} of {}", quoted(v)))
         };
         match key {
             "ENDHDR" => break,
@@ -177,7 +182,7 @@ fn pam_header(data: &[u8]) -> Result<Header, String> {
             // The tuple type names what the channels are; the encoder
             // takes them as they come.
             "TUPLTYPE" => {}
-            _ => return Err(format!("an unknown PAM header line {line:?}")),
+            _ => return Err(format!("an unknown PAM header line {}", quoted(line))),
         }
     }
     let (Some(width), Some(height), Some(depth), Some(max)) = (width, height, depth, max) else {
@@ -223,8 +228,21 @@ fn number(data: &[u8], pos: usize) -> Result<(u32, usize), String> {
     let text = std::str::from_utf8(&data[pos..pos + digits]).unwrap_or_default();
     let value = text
         .parse::<u32>()
-        .map_err(|_| format!("a header number too large: {text}"))?;
+        .map_err(|_| format!("a header number too large: {}", quoted(text)))?;
     Ok((value, pos + digits))
+}
+
+/// The most characters of a header an error quotes.
+const QUOTED: usize = 40;
+
+/// `text` as an error quotes it: no more than its first [`QUOTED`]
+/// characters, since a header's number or line can be as long as the
+/// file.
+fn quoted(text: &str) -> String {
+    match text.char_indices().nth(QUOTED) {
+        Some((end, _)) => format!("{:?}...", &text[..end]),
+        None => format!("{text:?}"),
+    }
 }
 
 #[cfg(test)]
@@ -288,6 +306,26 @@ mod tests {
                 samples: vec![0, 256, 511],
                 bits: 9
             }
+        );
+    }
+
+    /// A header's number or line can be as long as the file, and an error
+    /// quotes only its start.
+    #[test]
+    fn errors_quote_the_start_of_a_long_header() {
+        let nines = "9".repeat(100_000);
+        for data in [
+            format!("P5\n{nines} 1\n255\n"),
+            format!("P7\nWIDTH {nines}\n"),
+            format!("P7\n{nines}\n"),
+        ] {
+            let error = decode(data.as_bytes()).unwrap_err();
+            assert!(error.len() < 100, "{} bytes", error.len());
+            assert!(error.contains("\"99999999"), "{error}");
+        }
+        assert_eq!(
+            decode(b"P5\n99999999999 1\n255\n").unwrap_err(),
+            "a header number too large: \"99999999999\""
         );
     }
 

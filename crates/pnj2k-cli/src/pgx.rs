@@ -6,6 +6,8 @@
 //! samples row after row, of one byte to 8 bits of depth, two to 16 and
 //! four past it.
 
+use crate::raster::room_for;
+
 /// One component read from a PGX file.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Pgx {
@@ -92,7 +94,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Pgx, String> {
     } else {
         (1i64 << depth) - 1
     };
-    let mut samples = Vec::with_capacity(count);
+    let mut samples = room_for(count)?;
     for c in body.chunks_exact(bytes) {
         let mut v = 0u64;
         for k in 0..bytes {
