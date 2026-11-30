@@ -3844,3 +3844,274 @@ fn a_buffer_of_no_capacity_releases_nothing() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert!(buf.data.is_null() && buf.capacity == 0);
 }
+
+/// Every plane's samples lie on `PNJ2K_ALIGNMENT`, as the pixels of an
+/// image and the bytes of an encode do, whichever allocator gave them: the
+/// system's, or mimalloc in its place, gives a few samples less.
+#[test]
+fn plane_samples_lie_on_the_alignment() {
+    let data = sample(3);
+    let dec = Dec::new();
+    let mut held = Vec::new();
+    let mut pl = plane();
+    for round in 0..24u32 {
+        let mut p = params();
+        // Planes of 4 to 12 bytes of `int32_t` or `float`.
+        (p.region_width, p.region_height) = (1 + round % 3, 1);
+        p.flags = if round % 2 == 0 {
+            0
+        } else {
+            PNJ2K_FLOAT_PLANES
+        };
+        let mut planes = null_mut();
+        // SAFETY: valid decoder, data, params and planes.
+        unsafe {
+            let s = pnj2k_decode_planes(
+                dec.0,
+                data.as_ptr(),
+                data.len(),
+                &raw const p,
+                &raw mut planes,
+            );
+            assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+            assert_eq!(pnj2k_planes_count(planes), 3);
+            for i in 0..3 {
+                assert_eq!(pnj2k_planes_get(planes, i, &raw mut pl), PNJ2K_OK);
+                assert_eq!((pl.width, pl.height), (p.region_width, 1));
+                assert!(
+                    pl.samples.addr().is_multiple_of(PNJ2K_ALIGNMENT),
+                    "round {round}, plane {i}: samples at {:p}",
+                    pl.samples
+                );
+                for x in 0..pl.width as usize {
+                    if p.flags == 0 {
+                        assert_eq!(*pl.samples.cast::<i32>().add(x), 128);
+                    } else {
+                        assert_eq!(*pl.samples.cast::<f32>().add(x), 128.0);
+                    }
+                }
+            }
+        };
+        // Held, so that the next decode's planes lie elsewhere.
+        held.push(planes);
+    }
+    for planes in held {
+        // SAFETY: planes from a decode, freed once.
+        unsafe { pnj2k_planes_free(planes) };
+    }
+}
+
+/// Pixels the decoder allocated go back to its allocator where the call
+/// fails once they are decoded, as where the decode fails: here an image
+/// whose `struct_size` is no longer one the library takes by the time the
+/// call writes it.
+#[test]
+fn a_decode_that_fails_once_decoded_gives_its_pixels_back() {
+    thread_local! {
+        static IMAGE: std::cell::Cell<*mut pnj2k_image> =
+            const { std::cell::Cell::new(null_mut()) };
+    }
+    /// Allocates, and spoils the image the decode is to fill.
+    unsafe extern "C" fn spoiling_alloc(
+        user: *mut c_void,
+        size: usize,
+        align: usize,
+    ) -> *mut c_void {
+        // SAFETY: the test's image, which outlives the decode.
+        unsafe { (*IMAGE.get()).struct_size = 0 };
+        // SAFETY: as `counting_alloc`'s contract.
+        unsafe { counting_alloc(user, size, align) }
+    }
+    let data = sample(1);
+    let c = Counting::default();
+    let mut a = allocator(&c);
+    a.allocate = Some(spoiling_alloc);
+    let mut img = owned_image();
+    let image = &raw mut img;
+    IMAGE.set(image);
+    // SAFETY: valid allocator, data and image.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&raw const a));
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), image);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{}", dec.error());
+        assert!((*image).pixels.is_null() && (*image).release.is_none());
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 0);
+    };
+    assert_eq!(c.allocs.load(Ordering::Relaxed), 1);
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
+}
+
+/// A struct as a program built against a later header lays it out: this
+/// library's, and a field it does not have.
+#[repr(C)]
+struct Later<T> {
+    known: T,
+    later: u64,
+}
+
+/// An image and a buffer of a later header's size are freed whatever their
+/// later fields hold: a free reads only the fields it knows, and leaves the
+/// rest as they are.
+#[test]
+fn frees_take_a_later_headers_struct_whatever_its_later_fields_hold() {
+    let data = sample(1);
+    let c = Counting::default();
+    let a = allocator(&c);
+    let mut img = Later {
+        known: pnj2k_image {
+            struct_size: size_of::<Later<pnj2k_image>>(),
+            ..owned_image()
+        },
+        later: 0,
+    };
+    let image = (&raw mut img).cast::<pnj2k_image>();
+    // SAFETY: valid allocator, data and image, of the size it gives.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&raw const a));
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), image);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(c.live.load(Ordering::Relaxed), 64);
+        (*image.cast::<Later<pnj2k_image>>()).later = 7;
+        pnj2k_image_free(image);
+    };
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
+    assert!(img.known.pixels.is_null() && img.known.release.is_none());
+    assert_eq!((img.known.capacity, img.later), (0, 7));
+
+    let px = gradient(8, 8, false);
+    let mut buf = Later {
+        known: pnj2k_buffer {
+            struct_size: size_of::<Later<pnj2k_buffer>>(),
+            ..buffer()
+        },
+        later: 0,
+    };
+    let buffer = (&raw mut buf).cast::<pnj2k_buffer>();
+    // SAFETY: valid allocator, source and buffer, of the size it gives.
+    unsafe {
+        let enc = Enc(pnj2k_encoder_new(&raw const a));
+        let s = pnj2k_encode(enc.0, &source(&px, 8, 8, 3), null(), buffer);
+        assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+        assert_ne!(c.live.load(Ordering::Relaxed), 0);
+        (*buffer.cast::<Later<pnj2k_buffer>>()).later = 7;
+        pnj2k_buffer_free(buffer);
+    };
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
+    assert!(buf.known.data.is_null() && buf.known.release.is_none());
+    assert_eq!((buf.known.capacity, buf.later), (0, 7));
+    assert_eq!(*c.mismatches.lock().unwrap(), []);
+}
+
+/// Ranges of no bytes overlap nothing, wherever they lie, and a resize to
+/// no samples is refused as one, not as an output inside its source.
+#[test]
+fn ranges_of_no_bytes_overlap_nothing() {
+    use crate::ffi::overlap;
+    let mut px = [9u8; 64];
+    let start = px.as_mut_ptr();
+    // SAFETY: inside the 64 bytes.
+    let inside = unsafe { start.add(8) };
+    assert!(overlap(inside, 8, start, 64) && overlap(start, 64, inside, 1));
+    assert!(!overlap(start, 8, inside, 8));
+    assert!(!overlap(inside, 0, start, 64) && !overlap(start, 64, inside, 0));
+
+    let enc = Enc::new();
+    let src = pnj2k_source {
+        pixels: start,
+        size: 64,
+        ..source(&[], 8, 8, 1)
+    };
+    let mut img = pnj2k_image {
+        pixels: inside,
+        size: 0,
+        ..owned_image()
+    };
+    // SAFETY: valid encoder and source; an image of no bytes.
+    let s = unsafe { pnj2k_resize(enc.0, &raw const src, 0, 4, 0, &raw mut img) };
+    assert_eq!(s, PNJ2K_INVALID_REQUEST, "{}", enc.error());
+}
+
+/// What a NULL pointer means where the header gives it a meaning: no mask
+/// and every component for a region of interest, no profile and no palette
+/// for a JP2 header, whatever the counts beside them say. A component whose
+/// buffer holds less than one sample is refused as too short, NULL or not.
+#[test]
+fn null_pointers_the_header_gives_a_meaning_are_taken() {
+    let px = gradient(16, 16, false);
+    let src = source(&px, 16, 16, 3);
+    let rects = [2u32, 2, 4, 4];
+    let roi = pnj2k_roi {
+        struct_size: size_of::<pnj2k_roi>(),
+        rects: rects.as_ptr(),
+        rect_count: 1,
+        mask: null(),
+        mask_width: 16,
+        mask_height: 16,
+        components: null(),
+        component_count: 2,
+    };
+    let mut c = codestream_params();
+    c.fields = PNJ2K_CS_ROI;
+    c.roi = &raw const roi;
+    let mut j = jp2_params();
+    (j.icc_len, j.palette_column_count, j.palette_value_count) = (4, 3, 12);
+    let mut p = encode_params();
+    p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    p.codestream = &raw const c;
+    p.jp2 = &raw const j;
+    let bytes = encoded(&src, &p).unwrap();
+    assert_eq!(bytes[4..8], *b"jP  ");
+
+    let short = pnj2k_component_source {
+        struct_size: size_of::<pnj2k_component_source>(),
+        samples: null(),
+        size: 1,
+        stride: 0,
+        sample_type: pnj2k_source_samples::PNJ2K_SOURCE_U16 as u32,
+        width: 1,
+        height: 1,
+        precision: 12,
+        is_signed: 0,
+        dx: 0,
+        dy: 0,
+        reserved: 0,
+    };
+    let image = pnj2k_components {
+        struct_size: size_of::<pnj2k_components>(),
+        width: 1,
+        height: 1,
+        x0: 0,
+        y0: 0,
+        components: &raw const short,
+        count: 1,
+    };
+    let enc = Enc::new();
+    let mut buf = buffer();
+    // SAFETY: valid encoder, image and buffer; the component's samples are
+    // too few to be read.
+    let s = unsafe { pnj2k_encode_components(enc.0, &raw const image, null(), &raw mut buf) };
+    assert_eq!(s, PNJ2K_INVALID_REQUEST, "{}", enc.error());
+    assert!(buf.data.is_null());
+}
+
+/// Guard bits run from 0 to 7: the fewest a codestream carries, which the
+/// encoder raises to what its code-blocks need.
+#[test]
+fn guard_bits_are_0_to_7() {
+    let px = gradient(16, 16, false);
+    let src = source(&px, 16, 16, 3);
+    let mut c = codestream_params();
+    c.fields = PNJ2K_CS_GUARD_BITS;
+    let mut p = encode_params();
+    p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    for bits in [0, 1, 7] {
+        c.guard_bits = bits;
+        p.codestream = &raw const c;
+        encoded(&src, &p).unwrap();
+    }
+    c.guard_bits = 8;
+    p.codestream = &raw const c;
+    let (s, m) = encoded(&src, &p).unwrap_err();
+    assert_eq!(s, PNJ2K_INVALID_REQUEST, "{m}");
+    assert!(m.contains("guard bits"), "{m}");
+}

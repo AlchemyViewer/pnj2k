@@ -7,12 +7,12 @@ use std::{ptr, slice};
 
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning,
-    decode::{Executor, ImageMut, PixelFormat, Planes, Reach, Samples, ScopedThreads},
+    decode::{Executor, ImageMut, PixelFormat, Plane, Planes, Reach, Samples, ScopedThreads},
 };
 
 use crate::ffi::{
     Allocator, Fail, Handle, Rows, Side, Unowned, arg, bytes, catch, clear_out, guard, overlap,
-    read_in, read_struct, status_text, text, with, write_out,
+    read_in, read_known, status_text, text, with, write_known, write_out,
 };
 use crate::pool::{Share, most, pnj2k_pool};
 use crate::types::{
@@ -153,19 +153,21 @@ impl Handle for pnj2k_decoder {
 /// its contract for as long as the decoder and what it allocated live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_decoder_new(alloc: *const pnj2k_allocator) -> *mut pnj2k_decoder {
-    // SAFETY: as this function's contract.
-    let made = catch(|| unsafe { Allocator::from_caller(alloc) }.ok());
-    match made {
-        Ok(Some(alloc)) => Box::into_raw(Box::new(pnj2k_decoder {
+    catch(|| {
+        // SAFETY: as this function's contract.
+        let alloc = unsafe { Allocator::from_caller(alloc) }.ok()?;
+        Some(Box::into_raw(Box::new(pnj2k_decoder {
             decoder: Decoder::new(),
             threads: Threads::default(),
             alloc,
             error: CString::default(),
             warnings: Vec::new(),
             reach: None,
-        })),
-        _ => ptr::null_mut(),
-    }
+        })))
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(ptr::null_mut())
 }
 
 /// Frees a decoder, and with it its message and warnings.
@@ -837,10 +839,6 @@ pub(crate) unsafe fn decode_image(
         )
     };
     let decoded = decoded?;
-    // The image takes the pixels from here.
-    if let Some(made) = unowned {
-        made.keep();
-    }
     d.record(decoded.warnings(), Some(decoded.reach().clone()));
     image.pixels = pixels;
     if owned {
@@ -857,7 +855,13 @@ pub(crate) unsafe fn decode_image(
         (None, ptr::null_mut())
     };
     // SAFETY: as this function's contract; `read_in` read the same struct.
-    unsafe { write_out(out, &image) }
+    unsafe { write_out(out, &image) }?;
+    // The image holds the pixels from here. Nothing after this fails, so a
+    // call that fails has given them back.
+    if let Some(made) = unowned {
+        made.keep();
+    }
+    Ok(())
 }
 
 /// Refuses an image whose pixels the decoder allocated, which a call that
@@ -932,7 +936,9 @@ pub unsafe extern "C" fn pnj2k_decode(
 /// another decode as it is, whatever that decode's row. Pixels in the
 /// caller's own buffer are left alone, and only `release` and
 /// `release_user` cleared. It needs no decoder, runs on any thread, and
-/// ignores NULL and an image whose `struct_size` it does not take.
+/// ignores NULL and an image whose `struct_size` it does not take. Fields
+/// a later header's struct holds past this library's are neither read nor
+/// written.
 ///
 /// # Safety
 ///
@@ -942,7 +948,7 @@ pub unsafe extern "C" fn pnj2k_decode(
 pub unsafe extern "C" fn pnj2k_image_free(image: *mut pnj2k_image) {
     let _ = catch(|| {
         // SAFETY: as this function's contract.
-        let Ok(mut img) = (unsafe { read_struct(image) }) else {
+        let Ok(mut img) = (unsafe { read_known(image) }) else {
             return;
         };
         if let Some(release) = img.release
@@ -970,9 +976,9 @@ pub unsafe extern "C" fn pnj2k_image_free(image: *mut pnj2k_image) {
         }
         img.release = None;
         img.release_user = ptr::null_mut();
-        // SAFETY: as this function's contract; `read_in` read the same
+        // SAFETY: as this function's contract; `read_known` read the same
         // struct.
-        let _ = unsafe { write_out(image, &img) };
+        let _ = unsafe { write_known(image, &img) };
     });
 }
 
@@ -989,8 +995,8 @@ pub struct pnj2k_planes {
     /// in `kept` or the plane is empty.
     sizes: Vec<usize>,
     alloc: Allocator,
-    /// The decode's own planes, where the samples handed out lie in them.
-    _kept: Option<Planes>,
+    /// The decode's own planes whose samples are handed out where they lie.
+    _kept: Vec<Plane>,
 }
 
 impl Drop for pnj2k_planes {
@@ -1019,77 +1025,80 @@ fn samples_of(s: &Samples) -> (pnj2k_sample_type, *const u8, usize) {
     }
 }
 
-/// Hands a decode's planes out: in place with the system allocator,
-/// copied into the caller's allocator's memory otherwise.
+/// Hands a decode's planes out, their samples on `PNJ2K_ALIGNMENT`.
+///
+/// With the system allocator a plane is handed out where it lies, where
+/// that is on the alignment: the allocator is asked only for the alignment
+/// of a sample, and gives a small plane no more. Any other plane, and
+/// every plane with the caller's allocator, is copied into memory the
+/// decoder's allocator gives.
 ///
 /// A copy is made while the plane it copies is still held, and each plane
 /// is let go once copied, so the most held at once is every plane and the
-/// largest again. That counts toward `max_decoded_bytes`, as the planes
-/// did while they were decoded: where it is more, nothing is asked of the
-/// allocator.
+/// largest of those copied again. That counts toward `max_decoded_bytes`,
+/// as the planes did while they were decoded: where it is more, nothing is
+/// asked of the allocator.
 fn planes_out(
     planes: Planes,
     alloc: Allocator,
     max_decoded_bytes: u64,
 ) -> Result<pnj2k_planes, Fail> {
-    let count = planes.planes().len();
-    let mut out = pnj2k_planes {
-        planes: Vec::with_capacity(count),
-        sizes: Vec::with_capacity(count),
-        alloc,
-        _kept: None,
-    };
-    if !alloc.custom {
-        for p in planes.planes() {
-            let (kind, src, size) = samples_of(p.samples());
-            let samples = if size == 0 { ptr::null() } else { src };
-            out.planes.push(plane_out(p, kind, samples));
-            out.sizes.push(0);
+    let in_place = |src: *const u8| !alloc.custom && src.addr().is_multiple_of(PNJ2K_ALIGNMENT);
+    let (mut held, mut copied) = (0u64, 0u64);
+    for p in planes.planes() {
+        let (_, src, size) = samples_of(p.samples());
+        held = held.saturating_add(size as u64);
+        if !in_place(src) {
+            copied = copied.max(size as u64);
         }
-        #[expect(
-            clippy::used_underscore_binding,
-            reason = "held, never read: it keeps alive the samples the planes point into"
-        )]
-        {
-            out._kept = Some(planes);
-        };
-        return Ok(out);
     }
-    let sizes = || {
-        planes
-            .planes()
-            .iter()
-            .map(|p| samples_of(p.samples()).2 as u64)
-    };
-    let held = sizes()
-        .fold(0u64, u64::saturating_add)
-        .saturating_add(sizes().max().unwrap_or(0));
-    if held > max_decoded_bytes {
+    let held = held.saturating_add(copied);
+    if copied != 0 && held > max_decoded_bytes {
         return Err(Fail::Codec(pnj2k::Error::LimitExceeded {
             what: "decoded bytes",
             value: held,
             limit: max_decoded_bytes,
         }));
     }
+    let count = planes.planes().len();
+    let mut out = pnj2k_planes {
+        planes: Vec::with_capacity(count),
+        sizes: Vec::with_capacity(count),
+        alloc,
+        _kept: Vec::new(),
+    };
+    let mut kept = Vec::with_capacity(count);
     for p in planes.into_planes() {
         let (kind, src, size) = samples_of(p.samples());
         if size == 0 {
             out.planes.push(plane_out(&p, kind, ptr::null()));
             out.sizes.push(0);
-            continue;
+        } else if in_place(src) {
+            out.planes.push(plane_out(&p, kind, src));
+            out.sizes.push(0);
+            // Moving the plane leaves its samples where they are.
+            kept.push(p);
+        } else {
+            let dst = alloc.alloc(size)?;
+            // SAFETY: `src` holds the plane's `size` bytes; the allocator
+            // gave `dst` that many; they do not overlap.
+            unsafe { ptr::copy_nonoverlapping(src, dst, size) };
+            out.planes.push(plane_out(&p, kind, dst));
+            out.sizes.push(size);
+            // The plane copied goes here, before the next is copied.
         }
-        let dst = alloc.alloc(size)?;
-        // SAFETY: `src` holds the plane's `size` bytes; the allocator
-        // gave `dst` that many; they do not overlap.
-        unsafe { ptr::copy_nonoverlapping(src, dst, size) };
-        out.planes.push(plane_out(&p, kind, dst));
-        out.sizes.push(size);
-        // The plane copied goes here, before the next is copied.
     }
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "held, never read: it keeps alive the samples the planes point into"
+    )]
+    {
+        out._kept = kept;
+    };
     Ok(out)
 }
 
-fn plane_out(p: &pnj2k::decode::Plane, kind: pnj2k_sample_type, samples: *const u8) -> pnj2k_plane {
+fn plane_out(p: &Plane, kind: pnj2k_sample_type, samples: *const u8) -> pnj2k_plane {
     let sample = match kind {
         pnj2k_sample_type::PNJ2K_SAMPLES_I32 | pnj2k_sample_type::PNJ2K_SAMPLES_F32 => 4,
         _ => 8,

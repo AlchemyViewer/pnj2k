@@ -1736,7 +1736,7 @@ typedef struct pnj2k_component_params {
    */
   uint32_t quantisation_style;
   /**
-   * The fewest guard bits, 1 to 7.
+   * The fewest guard bits, 0 to 7.
    */
   uint32_t guard_bits;
   /**
@@ -1867,7 +1867,7 @@ typedef struct pnj2k_codestream_params {
    */
   uint32_t quantisation_style;
   /**
-   * The fewest guard bits, 1 to 7.
+   * The fewest guard bits, 0 to 7.
    */
   uint32_t guard_bits;
   /**
@@ -2888,7 +2888,9 @@ pnj2k_status pnj2k_decode(struct pnj2k_decoder *dec,
  * another decode as it is, whatever that decode's row. Pixels in the
  * caller's own buffer are left alone, and only `release` and
  * `release_user` cleared. It needs no decoder, runs on any thread, and
- * ignores NULL and an image whose `struct_size` it does not take.
+ * ignores NULL and an image whose `struct_size` it does not take. Fields
+ * a later header's struct holds past this library's are neither read nor
+ * written.
  *
  * # Safety
  *
@@ -3091,6 +3093,8 @@ pnj2k_status pnj2k_resize(struct pnj2k_encoder *enc,
  * `buffer->release`, and `data`, `len`, `capacity`, `release` and
  * `release_user` are cleared. It needs no encoder, runs on any thread,
  * and ignores NULL and a buffer whose `struct_size` it does not take.
+ * Fields a later header's struct holds past this library's are neither
+ * read nor written.
  *
  * # Safety
  *

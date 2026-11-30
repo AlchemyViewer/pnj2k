@@ -13,7 +13,7 @@ use pnj2k::{
 use crate::decoder::refuse_allocated;
 use crate::ffi::{
     Allocator, Fail, Handle, Rows, Side, arg, bytes, catch, elements, overlap, read_array, read_in,
-    read_struct, with, write_out,
+    read_known, with, write_known, write_out,
 };
 use crate::params;
 use crate::types::{
@@ -79,17 +79,19 @@ fn content(v: u32) -> Result<Content, Fail> {
 /// its contract for as long as the encoder and what it allocated live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_encoder_new(alloc: *const pnj2k_allocator) -> *mut pnj2k_encoder {
-    // SAFETY: as this function's contract.
-    let made = catch(|| unsafe { Allocator::from_caller(alloc) }.ok());
-    match made {
-        Ok(Some(alloc)) => Box::into_raw(Box::new(pnj2k_encoder {
+    catch(|| {
+        // SAFETY: as this function's contract.
+        let alloc = unsafe { Allocator::from_caller(alloc) }.ok()?;
+        Some(Box::into_raw(Box::new(pnj2k_encoder {
             encoder: Encoder::new(EncodeParams::second_life()),
             bytes: Vec::new(),
             alloc,
             error: CString::default(),
-        })),
-        _ => ptr::null_mut(),
-    }
+        })))
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(ptr::null_mut())
 }
 
 /// Frees an encoder, and with it its message.
@@ -647,6 +649,8 @@ pub unsafe extern "C" fn pnj2k_resize(
 /// `buffer->release`, and `data`, `len`, `capacity`, `release` and
 /// `release_user` are cleared. It needs no encoder, runs on any thread,
 /// and ignores NULL and a buffer whose `struct_size` it does not take.
+/// Fields a later header's struct holds past this library's are neither
+/// read nor written.
 ///
 /// # Safety
 ///
@@ -656,7 +660,7 @@ pub unsafe extern "C" fn pnj2k_resize(
 pub unsafe extern "C" fn pnj2k_buffer_free(buffer: *mut pnj2k_buffer) {
     let _ = catch(|| {
         // SAFETY: as this function's contract.
-        let Ok(mut buf) = (unsafe { read_struct(buffer) }) else {
+        let Ok(mut buf) = (unsafe { read_known(buffer) }) else {
             return;
         };
         // An encode gives at least a byte, so a capacity of 0 is no
@@ -682,7 +686,8 @@ pub unsafe extern "C" fn pnj2k_buffer_free(buffer: *mut pnj2k_buffer) {
         buf.capacity = 0;
         buf.release = None;
         buf.release_user = ptr::null_mut();
-        // SAFETY: as this function's contract.
-        let _ = unsafe { write_out(buffer, &buf) };
+        // SAFETY: as this function's contract; `read_known` read the same
+        // struct.
+        let _ = unsafe { write_known(buffer, &buf) };
     });
 }

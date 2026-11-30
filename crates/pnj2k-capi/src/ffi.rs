@@ -357,20 +357,8 @@ pub(crate) unsafe fn elements<'a, T: Copy>(
 /// `struct_size`.
 pub(crate) unsafe fn read_struct<T: Plain>(ptr: *const T) -> Result<T, Fail> {
     // SAFETY: as this function's contract.
-    let size = unsafe { caller_size(ptr) }?;
+    let (value, size) = unsafe { read_shared(ptr) }?;
     let known = size_of::<T>();
-    // SAFETY: `T: Plain`, so all zeros are a value of it.
-    let mut value: T = unsafe { std::mem::zeroed() };
-    // SAFETY: the caller's struct holds `size` readable bytes and `value`
-    // holds `known`; the copy takes the fewer, and the two do not overlap.
-    // Any bytes are a value of a `Plain` struct.
-    unsafe {
-        ptr::copy_nonoverlapping(
-            ptr.cast::<u8>(),
-            (&raw mut value).cast::<u8>(),
-            size.min(known),
-        );
-    };
     if size > known {
         // SAFETY: bytes `known..size` lie inside the caller's struct.
         let tail = unsafe { slice::from_raw_parts(ptr.cast::<u8>().add(known), size - known) };
@@ -384,6 +372,43 @@ pub(crate) unsafe fn read_struct<T: Plain>(ptr: *const T) -> Result<T, Fail> {
     Ok(value)
 }
 
+/// Reads the caller's versioned struct at `ptr` as `read_struct` does,
+/// whatever its bytes past this library's version hold. A call that frees
+/// reads the struct so: the fields it needs are ones it knows, and a
+/// struct it refused would keep its memory.
+///
+/// # Safety
+///
+/// As `read_struct`.
+pub(crate) unsafe fn read_known<T: Plain>(ptr: *const T) -> Result<T, Fail> {
+    // SAFETY: as this function's contract.
+    unsafe { read_shared(ptr) }.map(|(value, _)| value)
+}
+
+/// The bytes the caller's struct at `ptr` shares with this library's
+/// version, the rest of the value zero, and the caller's `struct_size`.
+///
+/// # Safety
+///
+/// As `read_struct`.
+unsafe fn read_shared<T: Plain>(ptr: *const T) -> Result<(T, usize), Fail> {
+    // SAFETY: as this function's contract.
+    let size = unsafe { caller_size(ptr) }?;
+    // SAFETY: `T: Plain`, so all zeros are a value of it.
+    let mut value: T = unsafe { std::mem::zeroed() };
+    // SAFETY: the caller's struct holds `size` readable bytes and `value`
+    // holds `size_of::<T>()`; the copy takes the fewer, and the two do not
+    // overlap. Any bytes are a value of a `Plain` struct.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            ptr.cast::<u8>(),
+            (&raw mut value).cast::<u8>(),
+            size.min(size_of::<T>()),
+        );
+    };
+    Ok((value, size))
+}
+
 /// Writes `value` into the caller's struct at `ptr` but for its
 /// `struct_size`, which keeps the caller's value: as many bytes as the
 /// caller's struct holds, any it holds past `value` zeroed.
@@ -394,24 +419,49 @@ pub(crate) unsafe fn read_struct<T: Plain>(ptr: *const T) -> Result<T, Fail> {
 /// `struct_size`.
 pub(crate) unsafe fn write_out<T: Versioned>(ptr: *mut T, value: &T) -> Result<(), Fail> {
     // SAFETY: as this function's contract.
-    let size = unsafe { caller_size(ptr) }?;
+    let size = unsafe { write_shared(ptr, value) }?;
     let known = size_of::<T>();
-    let head = size_of::<usize>();
-    // SAFETY: the caller's struct holds `size` writable bytes and `value`
-    // holds `known`; the copy takes the fewer but the leading `size_t`, an
-    // untyped copy that may include padding, and the two do not overlap.
-    unsafe {
-        ptr::copy_nonoverlapping(
-            std::ptr::from_ref::<T>(value).cast::<u8>().add(head),
-            ptr.cast::<u8>().add(head),
-            size.min(known) - head,
-        );
-    };
     if size > known {
         // SAFETY: bytes `known..size` lie inside the caller's struct.
         unsafe { ptr::write_bytes(ptr.cast::<u8>().add(known), 0, size - known) };
     }
     Ok(())
+}
+
+/// Writes `value` into the caller's struct at `ptr` as `write_out` does,
+/// leaving any bytes the caller's holds past `value` as they are: what a
+/// call that frees writes, having read the struct with `read_known`.
+///
+/// # Safety
+///
+/// As `write_out`.
+pub(crate) unsafe fn write_known<T: Versioned>(ptr: *mut T, value: &T) -> Result<(), Fail> {
+    // SAFETY: as this function's contract.
+    unsafe { write_shared(ptr, value) }.map(drop)
+}
+
+/// Writes the bytes of `value` that the caller's struct at `ptr` shares
+/// with it, but for the leading `struct_size`, and gives that size.
+///
+/// # Safety
+///
+/// As `write_out`.
+unsafe fn write_shared<T: Versioned>(ptr: *mut T, value: &T) -> Result<usize, Fail> {
+    // SAFETY: as this function's contract.
+    let size = unsafe { caller_size(ptr) }?;
+    let head = size_of::<usize>();
+    // SAFETY: the caller's struct holds `size` writable bytes and `value`
+    // holds `size_of::<T>()`; the copy takes the fewer but the leading
+    // `size_t`, an untyped copy that may include padding, and the two do
+    // not overlap.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            std::ptr::from_ref::<T>(value).cast::<u8>().add(head),
+            ptr.cast::<u8>().add(head),
+            size.min(size_of::<T>()) - head,
+        );
+    };
+    Ok(size)
 }
 
 /// Which side of a call a buffer of pixels is on, which decides the status
@@ -499,10 +549,11 @@ impl Rows {
 }
 
 /// Whether the `a_len` bytes at `a` and the `b_len` bytes at `b` share any;
-/// ranges that would pass the end of memory end there.
+/// ranges that would pass the end of memory end there, and one of no bytes
+/// shares none, wherever it lies.
 pub(crate) fn overlap(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
     let (a, b) = (a as usize, b as usize);
-    a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
+    a_len != 0 && b_len != 0 && a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
 }
 
 /// Sets `*out` to NULL, where `out` is not NULL, so that a call that hands

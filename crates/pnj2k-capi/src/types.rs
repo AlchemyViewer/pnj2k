@@ -1199,7 +1199,7 @@ pub struct pnj2k_component_params {
     pub block_style: u32,
     /// A `pnj2k_quantisation_style`.
     pub quantisation_style: u32,
-    /// The fewest guard bits, 1 to 7.
+    /// The fewest guard bits, 0 to 7.
     pub guard_bits: u32,
     /// The base quantisation step, as a fraction of the component's range.
     pub step: f64,
@@ -1276,7 +1276,7 @@ pub struct pnj2k_codestream_params {
     pub progression: u32,
     /// A `pnj2k_quantisation_style`.
     pub quantisation_style: u32,
-    /// The fewest guard bits, 1 to 7.
+    /// The fewest guard bits, 0 to 7.
     pub guard_bits: u32,
     /// `PNJ2K_MARKER_*` flags, or'd.
     pub markers: u32,

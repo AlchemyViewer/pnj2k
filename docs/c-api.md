@@ -134,7 +134,9 @@ and the library's tests and the C test program check them.
   Missing fields in older structs take their defaults. In newer input
   structs, unknown fields at the end or in `reserved` must be zero.
   Nonzero unknown fields give `PNJ2K_INVALID_ARGUMENT`. The library zeroes
-  unknown fields in output structs.
+  unknown fields in output structs. `pnj2k_image_free` and
+  `pnj2k_buffer_free` neither read nor write unknown fields at the end, so
+  that they free what the library allocated whatever those fields hold.
 
   `struct_size` must be at least the struct's size in the first ABI that
   defined it, no greater than 4096, and a multiple of 8. Invalid sizes give
@@ -346,7 +348,7 @@ give `PNJ2K_INVALID_DATA`. `PNJ2K_SRGB` with an explicit component selection,
 or with `pnj2k_decode_planes`, gives `PNJ2K_INVALID_REQUEST`.
 ITU-T T.803 Annex G defines the JP2 reader conversion tests.
 
-The decode flags are bits 0 to 4; any other bit, an encode flag's included,
+The decode flags are bits 0 to 5; any other bit, an encode flag's included,
 gives `PNJ2K_INVALID_ARGUMENT`.
 
 ### How to parse
@@ -488,7 +490,15 @@ copied, so the planes and the largest of them again are held at once.
 That counts toward `max_decoded_bytes`: where it is more, the decode
 gives `PNJ2K_LIMIT_EXCEEDED` before it asks the allocator for a plane. A
 decode into planes from the system allocator hands out the planes it
-decoded, with no copy.
+decoded, with no copy, but for a plane whose samples do not lie on
+`PNJ2K_ALIGNMENT`: that one is copied to memory that does, and counted
+the same way. It is a plane of one or two samples: the allocators of
+64-bit Windows, glibc and macOS place every block on that alignment, and
+mimalloc every block of more than 8 bytes.
+
+Whichever allocator gave it, the memory handed to the program is aligned
+to `PNJ2K_ALIGNMENT`, 16 bytes: an image's pixels, a plane's samples and
+an encoder's codestream bytes.
 
 ```c
 static void *my_alloc(void *user, size_t size, size_t align) { ... }
@@ -665,13 +675,25 @@ it, so that 0 is a value where it is one (no levels, an origin of 0):
 | `PNJ2K_CS_PROGRESSION` | `progression` | a `pnj2k_progression` |
 | `PNJ2K_CS_PROGRESSION_CHANGES` | `progression_changes`, `progression_change_count` | POC volumes |
 | `PNJ2K_CS_LAYERS` | `layers`, `layer_count` | one `pnj2k_layer` a layer: bytes, slope, PSNR or every pass |
-| `PNJ2K_CS_QUANTISATION_STYLE`, `PNJ2K_CS_STEP`, `PNJ2K_CS_GUARD_BITS` | `quantisation_style`, `step`, `guard_bits` | expounded or derived, the base step, the fewest guard bits |
+| `PNJ2K_CS_QUANTISATION_STYLE`, `PNJ2K_CS_STEP`, `PNJ2K_CS_GUARD_BITS` | `quantisation_style`, `step`, `guard_bits` | expounded or derived, the base step, the fewest guard bits, 0 to 7 |
 | `PNJ2K_CS_MARKERS` | `markers` | `PNJ2K_MARKER_*` flags: SOP, EPH, TLM, PLT, PLM, PPM, PPT |
 | `PNJ2K_CS_PROFILE` | `profile` | Profile 0 or 1, refusing what breaks it |
 | `PNJ2K_CS_COMPONENTS` | `components`, `component_count` | `pnj2k_component_params`, each with its own `fields` |
 | `PNJ2K_CS_ROI` | `roi` | a `pnj2k_roi`: rectangles, a mask, components |
 | `PNJ2K_CS_COMMENTS` | `comments`, `comment_count` | `pnj2k_comment`s, binary or text |
 | `PNJ2K_CS_REGISTRATION` | `registration`, `registration_count` | CRG offsets |
+| `PNJ2K_CS_HT_SETS` | `ht_sets` | a `pnj2k_ht_sets`: how HT code-blocks are written over several quality layers |
+
+`PNJ2K_BLOCK_HT` in `block_style` codes the code-blocks with the block
+coder of High-Throughput JPEG 2000 (ITU-T T.814) in place of Part 1's. The
+codestream is then an HTJ2K one, and a JP2 header around it makes a JPH
+file. Of the other `PNJ2K_BLOCK_*` flags it takes only
+`PNJ2K_BLOCK_VERTICALLY_CAUSAL`. Over several quality layers its
+code-blocks are written as `ht_sets` says: `PNJ2K_HT_SETS_SINGLE`, the
+default, sends each code-block's one HT set whole in one layer, which
+every HTJ2K decoder reads; `PNJ2K_HT_SETS_MULTIPLE` lets a layer add
+refinement passes or send another set, which brings each layer nearer the
+best image for its size and which few decoders read.
 
 An array of structs (`layers`, `components`, ...) is read with the first
 struct's `struct_size` as its stride, which every struct must give. A
