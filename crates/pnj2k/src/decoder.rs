@@ -3613,6 +3613,16 @@ fn fused_shape(
     if !(first..last).all(plain) {
         return None;
     }
+    // A component its registration places between the first's samples is
+    // interpolated from its plane, which is of the area that reaches the
+    // samples about each pixel.
+    let placed = |c: u16| {
+        let (x, y) = lattices(cs, req, comps.start, c);
+        x.offset != 0 || y.offset != 0
+    };
+    if req.upsamples() && comps.clone().any(placed) {
+        return None;
+    }
     let out = comp_area(siz, usize::from(comps.start), req.reduce, area);
     Some((format, out.width(), out.height()))
 }

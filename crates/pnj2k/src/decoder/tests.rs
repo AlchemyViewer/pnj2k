@@ -2737,6 +2737,66 @@ fn interpolated_components_blend_the_samples_about_each_pixel() {
     }
 }
 
+/// Components a sample to every grid point, 8 bits each, whose lines
+/// would go straight into pixels, are interpolated all the same where
+/// their registration places them between the first's: the pixels hold
+/// what the planes do, whole and for a region, which is the size asked
+/// for.
+#[test]
+fn offset_components_at_every_point_are_interpolated_into_pixels() {
+    use crate::{
+        EncodeParams, Encoder,
+        encode::{ComponentRef, Components},
+    };
+
+    let (width, height) = (24u32, 20u32);
+    let samples: Vec<Vec<u8>> = (1..=3).map(|s| busy_image(width, height, 1, s)).collect();
+    let comps: Vec<_> = samples
+        .iter()
+        .map(|s| ComponentRef::new(&**s, width, height, width as usize))
+        .collect();
+    let offsets = [(0, 0), (1 << 15, 0), (1 << 14, 3 << 14)];
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .colour_transform(Some(false))
+        .registration(&offsets)
+        .build()
+        .unwrap();
+    let bytes = Encoder::new(params)
+        .encode_components(&Components::new(width, height, &comps))
+        .unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    assert_eq!(cs.registration(), offsets);
+    let mut decoder = Decoder::new();
+    let smooth = DecodeRequest::new().upsample(true).interpolate(true);
+    let planes = decoder.decode_planes(&cs, &bytes, &smooth).unwrap();
+    // The second and third components lie between the first's samples.
+    for (c, s) in samples.iter().enumerate() {
+        let held: Vec<i64> = s.iter().map(|&v| i64::from(v)).collect();
+        assert_eq!(integers(planes.planes()[c].samples()) == held, c == 0);
+    }
+    let image = decoder.decode(&cs, &bytes, &smooth).unwrap();
+    assert_eq!(image.as_u8().unwrap(), interleaved(planes.planes()));
+    let part = smooth.clone().region(5, 4, 9, 7);
+    let shape = cs.decoded_shape(&part).unwrap();
+    assert_eq!((shape.width, shape.height), (9, 7));
+    let image = decoder.decode(&cs, &bytes, &part).unwrap();
+    assert_eq!((image.width(), image.height()), (9, 7));
+    let row = width as usize * 3;
+    let whole = interleaved(planes.planes());
+    let want: Vec<u8> = (4..11)
+        .flat_map(|y| whole[y * row + 5 * 3..y * row + 14 * 3].iter().copied())
+        .collect();
+    assert_eq!(image.as_u8().unwrap(), want);
+    // Repeated, no sample is moved.
+    let repeat = DecodeRequest::new().upsample(true);
+    let image = decoder.decode(&cs, &bytes, &repeat).unwrap();
+    let own: Vec<u8> = (0..(width * height) as usize)
+        .flat_map(|i| samples.iter().map(move |s| s[i]))
+        .collect();
+    assert_eq!(image.as_u8().unwrap(), own);
+}
+
 /// Planes of 8-bit samples as interleaved pixels.
 fn interleaved(planes: &[crate::decode::Plane]) -> Vec<u8> {
     let channel = |p: &crate::decode::Plane| integers(p.samples());
