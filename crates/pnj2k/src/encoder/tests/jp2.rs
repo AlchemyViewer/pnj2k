@@ -100,6 +100,64 @@ fn the_colour_specification_follows_the_channels() {
     }
 }
 
+/// A JPH file, which HT code-blocks make of the file, has one opacity
+/// channel at most, of the whole image (T.814 D.6.1); a JP2 file may
+/// have more, or one of a single colour.
+#[test]
+fn a_jph_file_has_one_opacity_channel_of_the_whole_image() {
+    let (w, h) = (24u32, 20u32);
+    let px = texture(w, h, 3, 3);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let colour = ChannelDefinition::new(0, ChannelDefinition::COLOUR, 1);
+    let two = [
+        colour,
+        ChannelDefinition::new(1, ChannelDefinition::OPACITY, 0),
+        ChannelDefinition::new(2, ChannelDefinition::PREMULTIPLIED_OPACITY, 0),
+    ];
+    let of_one = [
+        colour,
+        ChannelDefinition::new(1, ChannelDefinition::OPACITY, 1),
+        ChannelDefinition::new(2, ChannelDefinition::UNSPECIFIED, 65535),
+    ];
+    for defs in [&two, &of_one] {
+        let params = |style: BlockStyle| {
+            EncodeParams::builder()
+                .reversible(true)
+                .colour_transform(Some(false))
+                .block_style(style)
+                .jp2(Jp2::new().channels(defs))
+                .build()
+                .unwrap()
+        };
+        let err = Encoder::new(params(BlockStyle::HT))
+            .encode(&image)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidParameter(ref m) if m.contains("T.814 D.6.1")),
+            "{err}"
+        );
+        let bytes = Encoder::new(params(BlockStyle::NONE))
+            .encode(&image)
+            .unwrap();
+        Codestream::parse(&bytes, Mode::Strict).unwrap();
+    }
+    // One of the whole image is a JPH file's too.
+    let one = [
+        colour,
+        ChannelDefinition::new(1, ChannelDefinition::OPACITY, 0),
+    ];
+    let px = texture(w, h, 2, 2);
+    let image = ImageRef::new(&px, w, h, (w * 2) as usize, 2);
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .block_style(BlockStyle::HT)
+        .jp2(Jp2::new().channels(&one))
+        .build()
+        .unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
+    Codestream::parse(&bytes, Mode::Strict).unwrap();
+}
+
 #[test]
 fn every_header_box_reads_back_as_written() {
     // Components of 12 and 8 bits, the second signed, on a grid off the

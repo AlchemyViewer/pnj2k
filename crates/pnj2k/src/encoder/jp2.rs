@@ -320,6 +320,21 @@ impl Jp2 {
                 )));
             }
         }
+        // A JPH file, which an HTJ2K codestream makes of it, has one
+        // opacity channel at most, of the whole image (T.814 D.6.1).
+        if siz.rsiz & RSIZ_HT != 0 {
+            let mut opacities = h.channels.iter().filter(|c| matches!(c.kind, 1 | 2));
+            let first = opacities.next();
+            if first.is_some_and(|c| c.association != ChannelDefinition::WHOLE_IMAGE)
+                || opacities.next().is_some()
+            {
+                return Err(invalid(
+                    "more than one opacity channel, or one of a single colour, in a JPH file \
+                     (T.814 D.6.1)"
+                        .to_owned(),
+                ));
+            }
+        }
         // Types 1 and 2: opacity and premultiplied opacity (Table I.16).
         let opacity = h
             .channels
