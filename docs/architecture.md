@@ -461,6 +461,26 @@ subband's shared rows are three at the most, and it has four rows of the
 top level's code-blocks or more. Other tiles, and every decode into
 planes, are decoded in one band.
 
+A tile decoded in one band on such an executor keeps its lines in one
+cache as well. Its output is the first job, and the jobs that synthesise
+its components are those of the first job's group before any other's
+(`pipe_of`): jobs `groups`, `2 * groups` and so on, where on one group
+they are jobs 1, 2 and 3. Taken in the jobs' own order, two of a colour
+image's three transforms would run in the other group and pass every line
+across: on two pools held to a cache group each, a 25.6 megapixel HT
+photograph in one band then decoded 0.81 times as fast as on one pool over
+both. With the output's job and the transforms' in one group it decodes
+1.24 times as fast as on that pool, and photographs at about a bit a pixel
+1.1 times. Where the first group has fewer jobs than there are components
+to synthesise, the other groups' jobs take the rest, so that a decode on
+few threads has as many pipes as on one group.
+
+That is most of what two groups give on sixteen threads, and the bands
+are the rest: over one band so kept, the HT photograph decodes 1.06 times
+as fast in two bands on sixteen threads and 1.33 on thirty-two, and
+photographs at about a bit a pixel no faster on sixteen and 1.1 to 1.2
+times on thirty-two.
+
 A band's feed uses one of its two slots on up to sixteen threads. Two
 bands of two slots hold seven rows of each subband's code-blocks where one
 band holds three, and five with a slot each, which on sixteen threads is

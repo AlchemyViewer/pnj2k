@@ -1927,9 +1927,10 @@ impl Decoder {
             return pull_lines(&mut parts, &mut ctx, target, comps, mct);
         };
         // The output on the first job, which takes what it needs of its
-        // state from the lock once. Each of the next jobs synthesises a
-        // component into its pipe, as far as there are pipes, and every
-        // job decodes code-blocks when it has nothing else to do.
+        // state from the lock once. Each pipe's component is synthesised
+        // into it by a job of its own, the jobs that share the output's
+        // cache before any other ([`pipe_of`]), and every job decodes
+        // code-blocks when it has nothing else to do.
         let shared = Shared {
             input: Input { data, tile, layers },
             cancel: req.cancel,
@@ -1939,11 +1940,13 @@ impl Decoder {
         let main = Mutex::new(Some((&mut parts, &mut ctx, target)));
         let result = Mutex::new(None);
         let count = ahead.threads_for(threads);
+        let groups = executor.0.groups().max(1);
         executor.0.run(count, &|i| {
             if i > 0 {
                 ahead.with_worker(i - 1, |t1, gather| {
-                    if let Some(&c) = piped.get(i - 1) {
-                        let (h, c) = (i - 1, c as usize);
+                    let h = pipe_of(i, count, groups);
+                    if let Some(&c) = piped.get(h) {
+                        let c = c as usize;
                         let mut crew = Crew {
                             ahead,
                             shared: &shared,
@@ -2956,6 +2959,26 @@ fn wide_work(cs: &Codestream, p: &TileParams, tile: &Tile, c: usize, top: u8) ->
             || max_planes(tile, c, top, i32::from(cp.roi_shift)) > REV32_PLANES
     } else {
         precision > IRR32_PRECISION
+    }
+}
+
+/// The pipe that job `i` of the `count` a tile decoded in one band runs
+/// synthesises into, on an executor of `groups` groups; a job whose pipe
+/// the decode has not laid synthesises nothing. Job 0 writes the output
+/// and has none.
+///
+/// A job runs in group `i % groups` ([`Executor::run`]), so the jobs of the
+/// output's group come first, in their order, and the lines they pipe stay
+/// in the cache the output reads them from; the other jobs follow in
+/// theirs, so that a decode on few threads has no fewer pipes for it. With
+/// one group that is job `i` into pipe `i - 1`.
+fn pipe_of(i: usize, count: usize, groups: usize) -> usize {
+    debug_assert!(0 < i && i < count && groups > 0, "a job after the first");
+    if i.is_multiple_of(groups) {
+        i / groups - 1
+    } else {
+        // After the output's group's, and the others before it.
+        (count - 1) / groups + (i - 1) - (i - 1) / groups
     }
 }
 

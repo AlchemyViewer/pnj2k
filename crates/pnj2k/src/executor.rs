@@ -68,7 +68,10 @@ pub trait Executor: Sync {
     /// keeps the jobs of each in one group ([`run`](Self::run)), so that
     /// the samples a band's jobs pass between them stay in one cache.
     /// More groups than two get two bands, each group's jobs working for
-    /// the band of its parity.
+    /// the band of its parity. A tile decoded in one band, as every tile
+    /// decoded into planes is, has the job that writes its rows and the
+    /// jobs that run its transforms in the first group, and a transform
+    /// in another only where the first has no job left for it.
     ///
     /// One group, the default, is a decode as it has always run.
     ///

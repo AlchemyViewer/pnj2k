@@ -2100,6 +2100,45 @@ fn tiles_are_split_into_bands_where_their_rows_allow() {
     assert_eq!(split(low, DecodeRequest::new()), 0);
 }
 
+/// A tile decoded in one band gives its pipes to the jobs of the output's
+/// group before any other's: every job after the first has a place of its
+/// own among the pipes, the output's group's jobs the first places in their
+/// order and the rest the places after, so that a decode has as many pipes
+/// filled as on one group. With one group, job `i` has pipe `i - 1`.
+#[test]
+fn a_tile_in_one_band_pipes_from_the_outputs_group_first() {
+    for groups in 1..=5 {
+        for count in 2..=40 {
+            let places: Vec<usize> = (1..count)
+                .map(|i| super::pipe_of(i, count, groups))
+                .collect();
+            let mut seen = places.clone();
+            seen.sort_unstable();
+            assert!(
+                seen.iter().copied().eq(0..count - 1),
+                "{count} jobs in {groups} groups: {places:?}"
+            );
+            // The jobs in their pipes' order: the output's group's, then
+            // the others, each run in the jobs' own order.
+            let mut jobs: Vec<usize> = (1..count).collect();
+            jobs.sort_by_key(|&i| places[i - 1]);
+            let own = jobs.iter().take_while(|&&i| i % groups == 0).count();
+            assert_eq!(own, (count - 1) / groups, "{count} jobs in {groups}");
+            assert!(jobs[..own].is_sorted() && jobs[own..].is_sorted());
+            assert!(jobs[own..].iter().all(|&i| i % groups != 0));
+            if groups == 1 {
+                assert!(places.iter().copied().eq(0..count - 1));
+            }
+        }
+    }
+    // Sixteen jobs on two groups: three components' pipes go to jobs 2, 4
+    // and 6, all in the output's group, and the odd jobs' places come
+    // after every even job's.
+    let pipes = |i| super::pipe_of(i, 16, 2);
+    assert_eq!([pipes(2), pipes(4), pipes(6)], [0, 1, 2]);
+    assert_eq!([pipes(1), pipes(3), pipes(15)], [7, 8, 14]);
+}
+
 /// A codestream whose code-blocks hold markers in one part of its data
 /// and bad segmentation symbols in another, so that the two bands meet
 /// warnings of different kinds, warns of each on an executor of groups as
