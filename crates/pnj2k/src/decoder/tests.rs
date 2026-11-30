@@ -1688,7 +1688,8 @@ impl crate::decode::Executor for Counting {
 
 /// A tile starts no more threads than its code-blocks repay: none past the
 /// caller's for tiles of a few small blocks, which would otherwise start
-/// them for every tile, and every one it may for a large tile.
+/// them for every tile, and every one it may for a large tile. The small
+/// tiles are too few, for the threads, to be decoded at once.
 #[test]
 fn tiles_start_the_threads_their_blocks_repay() {
     use crate::{
@@ -1696,17 +1697,16 @@ fn tiles_start_the_threads_their_blocks_repay() {
         encode::{ComponentRef, Components, Tiles},
     };
 
-    let side = 512u32;
-    let px = busy_image(side, side, 1, 7);
-    let comps = [ComponentRef::new(&*px, side, side, side as usize)];
-    for (tiles, threaded) in [(8, false), (512, true)] {
+    for (width, side, tiles, threaded) in [(24u32, 8u32, 8, false), (512, 512, 512, true)] {
+        let px = busy_image(width, side, 1, 7);
+        let comps = [ComponentRef::new(&*px, width, side, width as usize)];
         let params = EncodeParams::builder()
             .reversible(true)
             .tiles(Tiles::new(tiles, tiles))
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(side, side, &comps))
+            .encode_components(&Components::new(width, side, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let counting = Counting {
@@ -3376,5 +3376,296 @@ fn packets_of_an_empty_precinct_are_in_every_layer() {
             .unwrap();
         assert_eq!(image.as_u8().unwrap(), [sample as u8]);
         assert_eq!(image.warnings(), []);
+    }
+}
+
+/// The decodes this thread has made with their tiles at once.
+fn at_once() -> usize {
+    super::at_once::AT_ONCE.get()
+}
+
+/// A busy image of `channels` channels cut into tiles `tile` samples a
+/// side, encoded with Part 1's defaults.
+fn tiled(width: u32, height: u32, channels: u8, tile: u32, reversible: bool) -> Vec<u8> {
+    use crate::encode::Tiles;
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let px = busy_image(width, height, channels, width ^ height ^ tile);
+    let stride = width as usize * usize::from(channels);
+    let params = EncodeParams::builder()
+        .reversible(reversible)
+        .tiles(Tiles::new(tile, tile))
+        .build()
+        .unwrap();
+    Encoder::new(params)
+        .encode(&ImageRef::new(&px, width, height, stride, channels))
+        .unwrap()
+}
+
+/// An image of many tiles, spread over threads, is decoded with its tiles
+/// at once, and gives what a decode on one thread gives: pixels, planes,
+/// warnings and reach, for both wavelets and sample types, at several
+/// reductions, whole, in a region and with its rows flipped, on each
+/// executor however its jobs run.
+#[test]
+fn tiles_decoded_at_once_match_one_thread() {
+    let executors = executors();
+    let mut decoder = Decoder::new();
+    let (mut compared, mut taken) = (0, 0);
+    // The last is of few tiles: on the executors of more threads a few are
+    // decoded at a time, each spread over a share of the threads.
+    for (width, height, channels, tile) in [
+        (300, 200, 3, 64),
+        (257, 131, 4, 50),
+        (200, 180, 1, 37),
+        (300, 200, 3, 100),
+    ] {
+        for (reversible, fixed) in [(false, false), (false, true), (true, false)] {
+            let bytes = tiled(width, height, channels, tile, reversible);
+            let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+            for reduce in [0, 1, cs.min_levels()] {
+                let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
+                let shape = cs.decoded_shape(&whole).unwrap();
+                let (w, h) = (shape.width, shape.height);
+                let requests = [
+                    whole.clone(),
+                    whole.clone().flip_rows(true),
+                    // A region that misses the first tiles of each row.
+                    whole.clone().region(w / 4, h / 5, w * 2 / 3, h * 3 / 5),
+                    whole
+                        .clone()
+                        .region(w / 4, h / 5, w * 2 / 3, h * 3 / 5)
+                        .flip_rows(true),
+                    whole.clone().float_planes(true),
+                ];
+                for (i, req) in requests.into_iter().enumerate() {
+                    let pixels = decoder.decode(&cs, &bytes, &req);
+                    let planes = decoder.decode_planes(&cs, &bytes, &req);
+                    assert!(pixels.is_ok() && planes.is_ok());
+                    let before_all = at_once();
+                    for ex in &executors {
+                        let threaded = req.clone().executor(ex.as_ref());
+                        let at = format!(
+                            "{width}x{height}x{channels} in {tile}s, rev {reversible} fixed \
+                             {fixed} reduce {reduce} {req:?}"
+                        );
+                        let before = at_once();
+                        assert!(
+                            decoder.decode(&cs, &bytes, &threaded) == pixels,
+                            "{at}: pixels"
+                        );
+                        assert!(
+                            decoder.decode_planes(&cs, &bytes, &threaded) == planes,
+                            "{at}: planes"
+                        );
+                        compared += 2;
+                        taken += at_once() - before;
+                    }
+                    // The largest image's regions too, at full size.
+                    if (width, tile, reduce, i) == (300, 64, 0, 2) {
+                        assert!(at_once() > before_all, "no region with its tiles at once");
+                    }
+                }
+            }
+        }
+    }
+    // Not those of images reduced to a few samples, of regions of a few
+    // tiles, or of more threads than twice the tiles.
+    assert!(
+        taken * 3 > compared,
+        "{taken} of {compared} decodes with tiles at once"
+    );
+}
+
+/// A tiled codestream whose code-blocks hold markers warns of each as a
+/// decode on one thread does, in the tiles' order, and in strict mode
+/// fails at the same one; a cancelled decode is cancelled.
+#[test]
+fn tiles_decoded_at_once_warn_and_fail_as_one_thread() {
+    let mut bytes = tiled(300, 200, 3, 64, false);
+    // Markers through each tile-part's packets, from its SOD to the next
+    // SOT or the EOC: neither marker's bytes occur in packets.
+    let starts: Vec<usize> = (0..bytes.len() - 1)
+        .filter(|&i| bytes[i] == 0xFF && bytes[i + 1] == 0x93)
+        .collect();
+    assert!(starts.len() > 8);
+    for sod in starts {
+        let end = (sod + 2..bytes.len() - 1)
+            .find(|&i| bytes[i] == 0xFF && matches!(bytes[i + 1], 0x90 | 0xD9))
+            .unwrap();
+        for at in (sod + 30..end.saturating_sub(2)).step_by(61) {
+            bytes[at] = 0xFF;
+            bytes[at + 1] = 0x95;
+        }
+    }
+    let executors = executors();
+    let mut decoder = Decoder::new();
+    for mode in [Mode::Lenient, Mode::Strict] {
+        let Ok(cs) = Codestream::parse(&bytes, mode) else {
+            continue;
+        };
+        let req = DecodeRequest::new();
+        let want = decoder.decode(&cs, &bytes, &req);
+        if mode == Mode::Lenient {
+            let image = want.as_ref().unwrap();
+            let warned: std::collections::HashSet<u32> = image
+                .warnings()
+                .iter()
+                .filter_map(|w| match w {
+                    Warning::MarkerInCodeBlock { tile } => Some(*tile),
+                    _ => None,
+                })
+                .collect();
+            assert!(warned.len() > 2, "{} tiles warned", warned.len());
+        } else {
+            assert!(matches!(want, Err(Error::Strict(_))));
+        }
+        for ex in &executors {
+            let before = at_once();
+            let got = decoder.decode(&cs, &bytes, &req.clone().executor(ex.as_ref()));
+            assert!(got == want, "{mode:?}");
+            // A decode that fails is not one with its tiles at once: it is
+            // made again in turn, for that decode's error.
+            assert_eq!(at_once() - before, usize::from(mode == Mode::Lenient));
+        }
+    }
+    let cancel = AtomicBool::new(true);
+    let cs = Codestream::parse(&bytes, Mode::Lenient).unwrap();
+    for ex in &executors {
+        let req = DecodeRequest::new().cancel(&cancel).executor(ex.as_ref());
+        assert_eq!(decoder.decode(&cs, &bytes, &req), Err(Error::Cancelled));
+    }
+}
+
+/// Tiles decoded at once take more working memory than tiles in turn. A
+/// decode whose limit holds only the tiles in turn decodes them so, as
+/// does one whose layout limit holds one tile's layout and no more; with
+/// room for a layout to each job and one kept, the tiles go at once.
+#[test]
+fn tiles_go_in_turn_where_the_limits_hold_no_more() {
+    let bytes = tiled(300, 200, 3, 64, false);
+    let pool = crate::decode::ScopedThreads::new(4);
+    let req = DecodeRequest::new().executor(&pool);
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let want = Decoder::new().decode(&cs, &bytes, &DecodeRequest::new());
+    assert!(want.is_ok());
+    let decode = |limits: Limits| {
+        let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+        let before = at_once();
+        let got = Decoder::new().decode(&cs, &bytes, &req);
+        (got, at_once() - before)
+    };
+    assert!(
+        decode(Limits::default()) == (want.clone(), 1),
+        "the default limits"
+    );
+
+    // The least the decode over threads takes with its tiles in turn: each
+    // limit it does not fit says how much it had counted.
+    let mut least = 1;
+    let fitted = loop {
+        match decode(Limits::default().max_decoded_bytes(least)) {
+            (Err(Error::LimitExceeded { value, .. }), _) if value > least => least = value,
+            other => break other,
+        }
+    };
+    assert!(fitted == (want.clone(), 0), "in {least} bytes");
+
+    // The least layout limit the tiles decode under, one at a time.
+    let (mut low, mut high) = (0u64, 1 << 28);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if decode(Limits::default().max_layout_bytes(mid)).0.is_ok() {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    assert!(
+        decode(Limits::default().max_layout_bytes(high)) == (want.clone(), 0),
+        "a layout limit of {high}"
+    );
+    // Four jobs, and the decoder's own.
+    assert!(
+        decode(Limits::default().max_layout_bytes(5 * high)) == (want, 1),
+        "a layout limit of five times {high}"
+    );
+}
+
+/// Tiles with no tile-part are filled, not decoded, and count toward the
+/// reach as they do in turn, with the rest decoded at once.
+#[test]
+fn tiles_decoded_at_once_leave_those_with_no_tile_part() {
+    let bytes = tiled(300, 200, 3, 64, true);
+    // Cut before the last third of the tile-parts.
+    let sots: Vec<usize> = (0..bytes.len() - 1)
+        .filter(|&i| bytes[i] == 0xFF && bytes[i + 1] == 0x90)
+        .collect();
+    let cut = &bytes[..sots[sots.len() * 2 / 3]];
+    let cs = Codestream::parse(cut, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    for req in [DecodeRequest::new(), DecodeRequest::new().flip_rows(true)] {
+        let pixels = decoder.decode(&cs, cut, &req);
+        let planes = decoder.decode_planes(&cs, cut, &req);
+        assert!(!pixels.as_ref().unwrap().reach().is_complete());
+        for ex in &executors() {
+            let threaded = req.clone().executor(ex.as_ref());
+            assert!(decoder.decode(&cs, cut, &threaded) == pixels, "pixels");
+            assert!(
+                decoder.decode_planes(&cs, cut, &threaded) == planes,
+                "planes"
+            );
+        }
+    }
+    assert!(at_once() > 0);
+}
+
+/// Components of different sizes, in tiles whose rows each component has
+/// its own rows of, decode at once into planes as on one thread.
+#[test]
+fn subsampled_tiles_decoded_at_once_match_one_thread() {
+    use crate::encode::{ComponentRef, Components, Tiles};
+    use crate::{EncodeParams, Encoder};
+
+    let (width, height) = (512u32, 384u32);
+    let luma = busy_image(width, height, 1, 3);
+    let chroma = busy_image(width / 2, height / 2, 1, 5);
+    let half =
+        ComponentRef::new(&*chroma, width / 2, height / 2, width as usize / 2).subsampling(2, 2);
+    let comps = [
+        ComponentRef::new(&*luma, width, height, width as usize),
+        half,
+        half,
+    ];
+    let mut decoder = Decoder::new();
+    for tile in [48, 50] {
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .tiles(Tiles::new(tile, tile))
+            .build()
+            .unwrap();
+        let bytes = Encoder::new(params)
+            .encode_components(&Components::new(width, height, &comps))
+            .unwrap();
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        for req in [
+            DecodeRequest::new(),
+            DecodeRequest::new().reduce(1),
+            DecodeRequest::new().components(1..3),
+            DecodeRequest::new().region(140, 80, 300, 240),
+            DecodeRequest::new().upsample(true),
+        ] {
+            let planes = decoder.decode_planes(&cs, &bytes, &req);
+            assert!(planes.is_ok(), "{req:?}");
+            let before = at_once();
+            for ex in &executors() {
+                let threaded = req.clone().executor(ex.as_ref());
+                assert!(
+                    decoder.decode_planes(&cs, &bytes, &threaded) == planes,
+                    "tiles of {tile}, {req:?}"
+                );
+            }
+            assert!(at_once() > before, "tiles of {tile}, {req:?}");
+        }
     }
 }

@@ -456,6 +456,22 @@ impl Tile {
         self.lay(&cs.siz, &cs.limits, rect, p, true)
     }
 
+    /// As [`layout`](Self::layout), in no more than `bytes` bytes where
+    /// that is less than the codestream's limits allow: a tile decoded
+    /// beside others, each with a share of the limit.
+    pub(crate) fn layout_within(
+        &mut self,
+        cs: &Codestream,
+        rect: Rect,
+        p: &TileParams,
+        bytes: u64,
+    ) -> Result<(), Error> {
+        let limits = cs
+            .limits
+            .max_layout_bytes(bytes.min(cs.limits.max_layout_bytes));
+        self.lay(&cs.siz, &limits, rect, p, true)
+    }
+
     /// As [`layout`](Self::layout), for the image `siz` describes under
     /// `limits`: what an encoder lays out before it has a codestream. Each
     /// tile-component has resolutions and subbands of its own, which the

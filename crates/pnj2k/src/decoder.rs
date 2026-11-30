@@ -256,11 +256,20 @@ impl<'a> DecodeRequest<'a> {
     /// Output, warnings and errors match a single-threaded decode. Tiles
     /// that require whole-tile decoding run on the caller's thread.
     ///
+    /// An image of many tiles is decoded with its tiles at once: a tile
+    /// to each thread, or, of fewer tiles, a few tiles at a time, each
+    /// spread over a share of the threads. Each thread, or share, decodes
+    /// its tile into samples of its own and copies them into the output.
+    ///
     /// Memory charged to [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes)
     /// grows with the thread count. It includes rows decoded ahead, a few
     /// lines of a component synthesised ahead and one code-block decoder
     /// per thread, and each thread's copy of the codewords for the tile's
-    /// largest code-block.
+    /// largest code-block. Tiles decoded at once count a decode's working
+    /// memory and a tile's samples for each of them, and lay their tiles
+    /// out in equal shares of
+    /// [`Limits::max_layout_bytes`](crate::Limits::max_layout_bytes); where
+    /// either limit does not hold that, the tiles are decoded in turn.
     #[must_use]
     pub fn executor(mut self, executor: &'a dyn Executor) -> Self {
         self.executor = Some(Exec(executor));
@@ -428,7 +437,8 @@ impl<'a> DecodeRequest<'a> {
 /// the parsed codestream, data and request are unchanged, lines go directly
 /// into pixels, no tile requires whole-tile decoding, and there are no
 /// warnings. See [`decode_into`](Self::decode_into). A decode that reports
-/// warnings allocates a warning list.
+/// warnings allocates a warning list, and one over threads that takes an
+/// image's tiles at once a list of the output's rows.
 ///
 /// # Examples
 ///
@@ -487,6 +497,17 @@ pub struct Decoder {
     /// Code-blocks decoded ahead of the transform, where a decode spreads
     /// over threads.
     ahead: Ahead,
+    /// A decoder for each job of a decode that takes whole tiles at once,
+    /// the tiles such a decode takes, and the samples this decoder decodes
+    /// a tile into where it is one of those: pixels, or planes.
+    beside: Vec<Mutex<Decoder>>,
+    claims: Vec<u32>,
+    staged: Vec<u8>,
+    staged_planes: Vec<Plane>,
+    /// Set where the decoder decodes whole tiles beside others: the most
+    /// bytes its tile's layout may take, its share of the limit, and how
+    /// many decoders there are.
+    share: Option<(u64, u64)>,
     cache: Option<CachedDecode>,
 }
 
@@ -564,6 +585,11 @@ impl Default for Decoder {
             bytes: Vec::new(),
             counted: 0,
             ahead: Ahead::default(),
+            beside: Vec::new(),
+            claims: Vec::new(),
+            staged: Vec::new(),
+            staged_planes: Vec::new(),
+            share: None,
             cache: None,
         }
     }
@@ -904,6 +930,7 @@ impl Decoder {
             + lines(&self.lines_f)
             + lines(&self.bytes)
             + self.ahead.held_bytes()
+            + self.at_once_bytes()
     }
 
     fn release_cache(&mut self) {
@@ -1126,7 +1153,8 @@ impl Decoder {
     /// definitions to apply, the lines go straight into the buffer; decoding
     /// the same parsed codestream and its parsed data again with the same
     /// request then allocates nothing unless a tile is
-    /// decoded whole or the decode warns. Other decodes make planes first,
+    /// decoded whole, the decode warns, or it is spread over threads and
+    /// takes the image's tiles at once. Other decodes make planes first,
     /// and allocate them on every decode.
     ///
     /// # Errors
@@ -1268,21 +1296,17 @@ impl Decoder {
         };
         let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
         let mut walked = Walked::new(cs, req, &comps, area, &mut target);
-        for t in 0..siz.tiles() {
-            req.cancelled()?;
-            self.tile(
-                cs,
-                data,
-                t,
-                req,
-                &comps,
-                area,
-                &mut target,
-                &mut reach,
-                &mut w,
-                &mut walked,
-            )?;
-        }
+        self.tiles(
+            cs,
+            data,
+            req,
+            &comps,
+            area,
+            &mut target,
+            &mut reach,
+            &mut w,
+            &mut walked,
+        )?;
         Ok(Run {
             reach: reach.finish(),
             warnings: w.into_vec(),
@@ -1369,25 +1393,19 @@ impl Decoder {
             })
             .collect::<Result<_, Error>>()?;
         let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
-        {
-            let mut target = Target::Planes(&mut planes);
-            let mut walked = Walked::new(cs, req, &comps, area, &mut target);
-            for t in 0..siz.tiles() {
-                req.cancelled()?;
-                self.tile(
-                    cs,
-                    data,
-                    t,
-                    req,
-                    &comps,
-                    area,
-                    &mut target,
-                    &mut reach,
-                    &mut w,
-                    &mut walked,
-                )?;
-            }
-        }
+        let mut target = Target::Planes(&mut planes);
+        let mut walked = Walked::new(cs, req, &comps, area, &mut target);
+        self.tiles(
+            cs,
+            data,
+            req,
+            &comps,
+            area,
+            &mut target,
+            &mut reach,
+            &mut w,
+            &mut walked,
+        )?;
         if let (Some(out), false) = (pixels, rows) {
             planes = planes
                 .into_iter()
@@ -1403,6 +1421,35 @@ impl Decoder {
             reach: reach.finish(),
             warnings: w.into_vec(),
         })
+    }
+
+    /// Decodes every tile: at once where the decode spreads over threads
+    /// and the image has tiles enough for them, and otherwise, or where
+    /// that ends in anything but success, in turn.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a decode's inputs and running state, grouped by no other call"
+    )]
+    fn tiles(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        req: &DecodeRequest<'_>,
+        comps: &Range<u16>,
+        area: Rect,
+        target: &mut Target<'_>,
+        reach: &mut ReachAcc,
+        w: &mut Warnings,
+        walked: &mut Walked,
+    ) -> Result<(), Error> {
+        if self.tiles_at_once(cs, data, req, comps, area, target, reach, w) {
+            return Ok(());
+        }
+        for t in 0..cs.siz.tiles() {
+            req.cancelled()?;
+            self.tile(cs, data, t, req, comps, area, target, reach, w, walked)?;
+        }
+        Ok(())
     }
 
     #[expect(
@@ -1510,7 +1557,11 @@ impl Decoder {
         w: &mut Warnings,
     ) -> Result<(), Error> {
         let n = p.comps.len();
-        tile.layout(cs, rect, p)?;
+        match self.share {
+            Some((share, _)) => tile.layout_within(cs, rect, p, share),
+            None => tile.layout(cs, rect, p),
+        }?;
+        self.t2.layout_share = self.share.map(|(share, _)| share);
         clear_for(&mut self.keep, n)?;
         self.keep
             .extend((0..n).map(|c| self.needed[c].then(|| p.comps[c].style.levels - req.reduce)));
@@ -1601,6 +1652,14 @@ impl Decoder {
         };
         let deep = (0..n).any(|c| self.needed[c] && self.paths[c] == Path::Deep);
         if deep {
+            // A tile decoded whole counts its samples against the limit as
+            // it comes, which tiles decoded at once cannot each do: such a
+            // decode ends here, and its tiles are decoded in turn.
+            if self.share.is_some() {
+                return Err(Error::InvalidRequest(
+                    "a tile decoded whole is not decoded beside others",
+                ));
+            }
             return self.deep_tile(cs, data, t, p, req, comps, mct_ok, tile, target, w);
         }
         self.lines_tile(cs, data, t, p, req, comps, mct_ok, tile, target, w)
@@ -1709,7 +1768,10 @@ impl Decoder {
             // Every thread makes room for a copy of any block's codewords
             // and contributions, which on one thread grows with the input.
             let copy = room.copy_bytes() + (contributions * size_of::<Contribution>()) as u64;
-            let copies = copy.saturating_mul(threads as u64);
+            // Beside other decoders, each of which makes as much room for
+            // its own tile, as many times over.
+            let beside = self.share.map_or(1, |(_, decoders)| decoders);
+            let copies = copy.saturating_mul(threads as u64).saturating_mul(beside);
             let counted = self.counted.saturating_add(copies);
             limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)?;
             // Workers only for the threads the tile's decode starts.
@@ -3942,6 +4004,15 @@ impl ReachAcc {
         self.counted = true;
     }
 
+    /// Counts the tiles `other` has counted as well.
+    fn merge(&mut self, other: &Self) {
+        for (mine, theirs) in self.layers.iter_mut().zip(other.layers) {
+            *mine = (*mine).min(theirs);
+        }
+        self.complete &= other.complete;
+        self.counted |= other.counted;
+    }
+
     pub(crate) fn finish(self) -> Reach {
         let mut layers = self.layers;
         // Only the first `count` discards have a count, and those only once
@@ -3958,6 +4029,8 @@ impl ReachAcc {
         }
     }
 }
+
+mod at_once;
 
 #[cfg(test)]
 mod tests;

@@ -6,8 +6,15 @@
 ///
 /// A decode submits up to [`threads`](Self::threads) jobs per tile, fewer
 /// for tiles with little code-block work. One runs the inverse
-/// transform; the others decode code-blocks ahead of it. Output does not
-/// depend on the executor, thread count or job order.
+/// transform; the others decode code-blocks ahead of it. An image of many
+/// tiles is submitted as one set of jobs instead, each decoding whole
+/// tiles. Output does not depend on the executor, thread count or job
+/// order.
+///
+/// Where such an image's tiles are too few for a thread each, a job
+/// submits the jobs of each tile it decodes: [`run`](Self::run) is then
+/// called from inside a job it is running, and must not wait there for the
+/// thread that job is on.
 ///
 /// Jobs may run concurrently or in sequence. Workers wait for work only
 /// while the transform job runs. If the executor runs a worker first, that
@@ -54,11 +61,13 @@ pub trait Executor: Sync {
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync));
 }
 
-/// Starts scoped threads for each tile using [`std::thread::scope`].
+/// Starts scoped threads for each set of jobs using [`std::thread::scope`].
 ///
-/// The first job runs on the caller's thread; other jobs get their own
-/// threads. Starting threads costs allocations and tens of microseconds,
-/// so small tiles run on fewer threads, perhaps the caller's alone.
+/// A decode hands it a set of jobs for each tile, or one set for an image
+/// of many tiles. The first job runs on the caller's thread; other jobs
+/// get their own threads. Starting threads costs allocations and tens of
+/// microseconds, so small tiles run on fewer threads, perhaps the caller's
+/// alone.
 /// A persistent pool, such as rayon with the `parallel` feature, avoids
 /// this startup cost.
 ///

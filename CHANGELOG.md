@@ -60,8 +60,9 @@ modules: `decode`, what a decode gives and the executors it runs on;
 - `DecodeRequest::executor`, `Executor` and `ScopedThreads`: a decode
   spread over threads, its code-blocks decoded ahead of the transform and
   each component's transform run ahead of the output, its pixels, warnings
-  and errors those of a decode on one thread. The `parallel` feature
-  implements `Executor` for rayon's `ThreadPool`.
+  and errors those of a decode on one thread. An image of many tiles is
+  decoded with its tiles at once, a tile to a thread. The `parallel`
+  feature implements `Executor` for rayon's `ThreadPool`.
 - Truncated files decode once the main header is complete, using complete
   packet contributions. `Reach` reports complete layers for each number
   of discarded levels. `Codestream::reach` reports them without decoding.

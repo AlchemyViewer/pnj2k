@@ -213,6 +213,10 @@ pub(crate) struct Scratch {
     /// keeps every such tile, so the limit bounds them together.
     held: Vec<u64>,
     held_total: u64,
+    /// Where set, the most bytes a tile's layout may come to as its packets
+    /// are read, where that is less than the codestream's limit: a tile
+    /// decoded beside others, each with a share of the limit.
+    pub(crate) layout_share: Option<u64>,
     /// Where asked for, for each layer, the furthest byte at which a
     /// precinct's packet of that layer, read whole, ends.
     pub(crate) ends: Option<Vec<usize>>,
@@ -1038,6 +1042,7 @@ impl Reader<'_, '_> {
                                 .layout_bytes()
                                 .saturating_add(items::<Contribution>(more as u64));
                             let limit = self.cs.limits.max_layout_bytes;
+                            let limit = self.s.layout_share.map_or(limit, |s| s.min(limit));
                             // Read resumably, the tile is held beside every
                             // other a codestream keeps, which the limit
                             // bounds together as the list grows.

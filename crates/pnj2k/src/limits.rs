@@ -86,7 +86,8 @@ pub struct Limits {
     /// with the contributions its packets add. The limit is on one tile's,
     /// for a decode or [`reach`](crate::Codestream::reach), and on every
     /// tile's together for a codestream that
-    /// [`extend`](crate::Codestream::extend) has read.
+    /// [`extend`](crate::Codestream::extend) has read, and for the tiles a
+    /// decode over threads lays out at once.
     pub max_layout_bytes: u64,
     /// The most progression volumes a tile's packet walk takes from its POC
     /// marker segments.

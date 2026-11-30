@@ -348,6 +348,31 @@ skip its unclaimed blocks. Workers wait only while the output thread runs,
 which allows executors to run jobs in sequence without deadlock.
 Whole-tile decoding stays on the caller's thread.
 
+`decoder/at_once.rs` decodes an image of many tiles with its tiles at
+once. A tile of a few hundred samples a side has little to spread: over
+16 threads an image cut into tiles of 512 took 1.5 to 2.3 times as long
+as the image in one tile, and longer than over 8. Each job has a decoder
+of its own, kept between decodes, and takes whole tiles in turn. The jobs
+cannot each hold the output, so a job decodes a tile into samples of its
+own and copies them into the output's rows, which are split between the
+rows of tiles, each behind a lock. With a tile or more for each thread
+every job decodes on its thread alone, as a decode on one thread does.
+With fewer, down to three tiles a job, a job spreads each tile over its
+share of the threads, three or more, as a decode spreads a tile: tiles
+differ in what they take, and a thread with one tile idles until the
+longest ends. Fewer tiles still are decoded in turn, each over every
+thread.
+
+Each tile's warnings are kept apart and recorded in the tiles' order. A
+decode at once that ends in anything but success is put aside, and the
+tiles are decoded in turn, so that every error is the one a decode on one
+thread gives: a tile that fails, a warning in strict mode, a decode
+cancelled, a tile decoded whole, or a limit that a job's share does not
+fit. Before any job starts, each job's working memory and a tile's samples
+are counted against `max_decoded_bytes`; each job's tile is laid out in an
+equal share of `max_layout_bytes`, one share left for the layout the
+decoder itself keeps.
+
 `pipeline/relay.rs` takes the transform off the thread that writes the
 output. The first job writes lines out; each of the next jobs, as many as
 there are components, is a helper that synthesises one component, and the
