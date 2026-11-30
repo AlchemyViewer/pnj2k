@@ -175,6 +175,46 @@ fn a_region_of_interest_keeps_to_profile_0() {
     assert!(refused(Roi::new().mask(4, 4, vec![true; 16])));
 }
 
+/// An HT code-block in one layer is written with one HT set, the sets
+/// before it counted with its zero bit-planes: its packet adds three
+/// passes at most, however deep the set lies. Here a region shifts 30-bit
+/// samples' blocks past 55 bit-planes, and every one decodes exactly.
+#[test]
+fn a_deep_ht_block_in_one_layer_holds_every_bit_plane() {
+    let (w, h) = (40u32, 24u32);
+    let samples: Vec<i32> = texture(w, h, 1, 25)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| i32::from(v) << 22 | (i as i32 * 40_503) & 0x3F_FFFF)
+        .collect();
+    let comps = [ComponentRef::new(&*samples, w, h, w as usize).precision(30, false)];
+    let image = Components::new(w, h, &comps);
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .levels(1)
+        .code_blocks(8, 8)
+        .block_style(BlockStyle::HT)
+        .roi(Roi::new().rect(0, 0, 3, 3))
+        .build()
+        .unwrap();
+    let mut enc = Encoder::new(params);
+    let bytes = enc.encode_components(&image).unwrap();
+    let deepest = enc.working.coded.blocks.iter().map(|b| b.planes).max();
+    assert!(deepest >= Some(56), "{deepest:?} bit-planes");
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, &bytes, &request())
+        .unwrap();
+    let p = &planes.planes()[0];
+    for (i, &v) in samples.iter().enumerate() {
+        assert_eq!(
+            p.get(i as u32 % w, i as u32 / w),
+            i64::from(v),
+            "sample {i}"
+        );
+    }
+}
+
 #[test]
 fn a_packet_adds_at_most_164_passes_to_a_block() {
     // 30-bit samples, a region shifting the deepest blocks past 55

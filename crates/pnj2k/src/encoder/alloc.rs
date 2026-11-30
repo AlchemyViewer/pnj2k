@@ -541,7 +541,7 @@ impl Allocator {
 
     /// What [`choose`] is told of `band`'s code-blocks.
     fn sets<'a>(&'a self, band: &super::Band) -> Option<Sets<'a>> {
-        sets_of(band, self.bound.then_some(&*self.last))
+        sets_of(band, self.bound.then_some(&*self.last), self.placeholders)
     }
 
     /// Finds the points each block has after the last layer, of target
@@ -952,7 +952,7 @@ impl Allocator {
                 for x in pb.bx0..pb.bx1 {
                     let g = block_index(band, x, y);
                     let i = g - self.block_base;
-                    let sets = sets_of(band, last);
+                    let sets = sets_of(band, last, placeholders);
                     let (passes, _) = take(coded, &self.forced, g, i, t, st.sent[i].passes, sets);
                     if passes > st.sent[i].passes {
                         any = true;
@@ -1009,7 +1009,7 @@ impl Allocator {
                     let i = g - self.block_base;
                     let (lx, ly) = (x - pb.bx0, y - pb.by0);
                     let sent = st.sent[i];
-                    let sets = sets_of(band, last);
+                    let sets = sets_of(band, last, placeholders);
                     let (passes, len) = take(coded, &self.forced, g, i, t, sent.passes, sets);
                     let new = passes.saturating_sub(sent.passes);
                     if sent.passes == 0 {
@@ -1230,6 +1230,10 @@ struct Sets<'a> {
     /// Where a block is written with one HT set, the points each block of
     /// the tiles allocated has after the last layer.
     last: Option<&'a [u8]>,
+    /// Whether a block's first packet gives the sets before the one it
+    /// holds as placeholder passes, rather than counting them with its
+    /// zero bit-planes.
+    placeholders: bool,
 }
 
 impl Sets<'_> {
@@ -1262,7 +1266,7 @@ fn set_of(passes: u8) -> u32 {
 
 /// What [`choose`] is told of `band`: `None` for a band of T.800's
 /// code-blocks.
-fn sets_of<'a>(band: &super::Band, last: Option<&'a [u8]>) -> Option<Sets<'a>> {
+fn sets_of<'a>(band: &super::Band, last: Option<&'a [u8]>, placeholders: bool) -> Option<Sets<'a>> {
     (band.style & HT != 0).then(|| Sets {
         scale: if band.plain > 0.0 {
             band.weight / band.plain
@@ -1270,6 +1274,7 @@ fn sets_of<'a>(band: &super::Band, last: Option<&'a [u8]>) -> Option<Sets<'a>> {
             f64::INFINITY
         },
         last,
+        placeholders,
     })
 }
 
@@ -1286,7 +1291,9 @@ fn held(points: &[super::Point], sent: u8) -> usize {
 /// than [`MAX_NEW_PASSES`] past them.
 ///
 /// The points of an HT code-block, whose band gives `sets`, are HT sets
-/// and their refinement passes.
+/// and their refinement passes. Where the sets before the one a block
+/// holds are counted with its zero bit-planes, a packet adds three passes
+/// to it at most, whichever set that is.
 ///
 /// Written with one set, a block takes the points the last layer leaves
 /// it with or none: those points where the threshold gives it them, or
@@ -1312,7 +1319,12 @@ fn choose(
 ) -> usize {
     let points = coded.points(&coded.blocks[g]);
     let mut k = taken(points, forced[i], t);
-    while k > 0 && u32::from(points[k - 1].passes) > u32::from(sent) + MAX_NEW_PASSES {
+    let most = if sets.is_some_and(|s| !s.placeholders) {
+        u32::MAX
+    } else {
+        u32::from(sent) + MAX_NEW_PASSES
+    };
+    while k > 0 && u32::from(points[k - 1].passes) > most {
         k -= 1;
     }
     let Some(sets) = sets else {
