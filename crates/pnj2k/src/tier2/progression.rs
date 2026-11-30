@@ -15,7 +15,7 @@ use std::collections::BinaryHeap;
 use std::ops::{ControlFlow, Range};
 
 use crate::codestream::{Poc, Progression, Rect};
-use crate::tile::Tile;
+use crate::tile::{Tile, TileComp};
 
 /// A packet: one layer of one precinct of one resolution of one component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,10 +100,12 @@ pub(crate) struct Walk {
     /// one of its precincts' walks has reached: `u16::MAX` for one with no
     /// precincts.
     low: Vec<u16>,
-    /// Every resolution with precincts: its component, its level and its
-    /// index in [`Tile::resolutions`], by component and then level.
-    live: Vec<(u16, u8, u32)>,
-    /// Those a volume walks, by level and then component.
+    /// Every resolution with precincts whose walks have not all reached
+    /// the tile's layers: its level, its component and its index in
+    /// [`Tile::resolutions`], by level and then component.
+    live: Vec<(u8, u16, u32)>,
+    /// Those a volume walks, by level and then component, or by component
+    /// and then level where the volume takes each component in turn.
     pairs: Vec<(u8, u16, u32)>,
     cursors: Vec<Cursor>,
     /// The cursors by where their next precinct starts: row, column, the
@@ -126,7 +128,7 @@ impl Walk {
     /// heap entry a position-driven volume gives it.
     pub(crate) fn bytes_for(resolutions: u64) -> u64 {
         let each = size_of::<u16>()
-            + size_of::<(u16, u8, u32)>()
+            + size_of::<(u8, u16, u32)>()
             + size_of::<(u8, u16, u32)>()
             + size_of::<Cursor>()
             + size_of::<Reverse<(u64, u64, u32, u32)>>();
@@ -136,20 +138,40 @@ impl Walk {
     /// Readies [`pairs`](Self::pairs) for a volume of components `comps`,
     /// levels `res` and `layers` layers: the resolutions among them with
     /// precincts whose walks have not all reached its layers, so that a
-    /// volume takes no step for a resolution with no packet to give.
+    /// volume takes no step for a resolution with no packet to give. Each
+    /// level's are found among [`live`](Self::live) by search, so that a
+    /// volume takes none for a resolution or a component outside its own
+    /// either.
     fn select(&mut self, comps: Range<u16>, res: Range<u8>, layers: u16) {
         self.pairs.clear();
         self.pairs.reserve_exact(self.live.len());
-        let from = self.live.partition_point(|&(c, _, _)| c < comps.start);
-        for &(c, r, ri) in &self.live[from..] {
-            if c >= comps.end {
+        let mut from = 0;
+        for r in res {
+            #[cfg(test)]
+            SCANNED.with(|s| s.set(s.get() + 1));
+            let first = (r, comps.start);
+            from += self.live[from..].partition_point(|&(lr, c, _)| (lr, c) < first);
+            if from == self.live.len() {
                 break;
             }
-            if res.contains(&r) && self.low[ri as usize] < layers {
-                self.pairs.push((r, c, ri));
+            for &(lr, c, ri) in &self.live[from..] {
+                if lr != r || c >= comps.end {
+                    break;
+                }
+                #[cfg(test)]
+                SCANNED.with(|s| s.set(s.get() + 1));
+                if self.low[ri as usize] < layers {
+                    self.pairs.push((r, c, ri));
+                }
+                from += 1;
             }
         }
-        self.pairs.sort_unstable();
+    }
+
+    /// One past the last of the [`pairs`](Self::pairs) from `from` on that
+    /// `same` holds of, as it holds of the first.
+    fn run(&self, from: usize, same: impl Fn(&(u8, u16, u32)) -> bool) -> usize {
+        from + self.pairs[from..].partition_point(same)
     }
 }
 
@@ -160,9 +182,10 @@ pub(crate) struct Order<'s> {
     tile: Rect,
     layers: u16,
     progression: Progression,
-    /// The progression volumes the POC segments give, as many as the walk
-    /// takes.
+    /// The progression volumes the POC segments give, and how many of them
+    /// the walk takes.
     pocs: &'s [Poc],
+    max_volumes: usize,
     walk: &'s mut Walk,
 }
 
@@ -184,7 +207,8 @@ impl<'s> Order<'s> {
             tile,
             layers,
             progression: order,
-            pocs: &pocs[..pocs.len().min(max_volumes)],
+            pocs,
+            max_volumes,
             walk,
         }
     }
@@ -200,7 +224,8 @@ impl<'s> Order<'s> {
                 order: self.progression,
             });
         }
-        self.pocs.get(i).map(|p| Volume {
+        let p = self.pocs.get(i).filter(|_| i < self.max_volumes);
+        p.map(|p| Volume {
             layers: p.layer_end.min(self.layers),
             res: (p.res_start, p.res_end.min(max_res)),
             comps: (p.comp_start, p.comp_end.min(n)),
@@ -220,22 +245,43 @@ impl<'s> Order<'s> {
             let least = t.res_precincts(r).iter().map(|p| p.visited).min();
             self.walk.low.push(least.unwrap_or(u16::MAX));
         }
-        self.walk.live.clear();
-        self.walk.live.reserve_exact(t.resolutions.len());
-        for (c, tc) in t.comps.iter().enumerate() {
-            // A tile-component that samples none of the tile has no
-            // precincts at any resolution, its full one among them.
+        // By level and then component: each level's are counted, and then
+        // put where the levels below end.
+        let layers = self.layers;
+        let Walk { low, live, .. } = &mut *self.walk;
+        // A tile-component that samples none of the tile has no precincts
+        // at any resolution, its full one among them.
+        let sampled = |tc: &&TileComp| {
             let full = t.resolutions[(tc.res + u32::from(tc.levels)) as usize];
-            if full.pw == 0 || full.ph == 0 {
-                continue;
+            full.pw > 0 && full.ph > 0
+        };
+        let open = |low: &[u16], ri: u32| low[ri as usize] < layers;
+        let mut ends = [0u32; 1 << u8::BITS];
+        for tc in t.comps.iter().filter(sampled) {
+            for r in 0..=tc.levels {
+                ends[usize::from(r)] += u32::from(open(low, tc.res + u32::from(r)));
             }
+        }
+        let mut total = 0;
+        for end in &mut ends {
+            (*end, total) = (total, total + *end);
+        }
+        live.clear();
+        live.reserve_exact(t.resolutions.len());
+        live.resize(total as usize, (0, 0, 0));
+        for (c, tc) in t.comps.iter().enumerate().filter(|(_, tc)| sampled(tc)) {
             for r in 0..=tc.levels {
                 let ri = tc.res + u32::from(r);
-                let rr = t.resolutions[ri as usize];
-                if rr.pw > 0 && rr.ph > 0 {
-                    self.walk.live.push((c as u16, r, ri));
+                if open(low, ri) {
+                    let at = &mut ends[usize::from(r)];
+                    live[*at as usize] = (r, c as u16, ri);
+                    *at += 1;
                 }
             }
+        }
+        // No volume has a packet to give.
+        if live.is_empty() {
+            return ControlFlow::Continue(());
         }
         let max_res = t.comps.iter().map(|c| c.levels + 1).max().unwrap_or(0);
         let n = t.comps.len() as u16;
@@ -247,26 +293,44 @@ impl<'s> Order<'s> {
             if v.res.0 >= v.res.1 || v.comps.0 >= v.comps.1 || v.layers == 0 {
                 continue;
             }
-            let (comps, res) = (v.comps.0..v.comps.1, v.res.0..v.res.1);
+            // Selected once for the volume, whose levels or components
+            // are then taken in turn as runs of it: the walk of one changes
+            // nothing of what another has left.
+            self.walk
+                .select(v.comps.0..v.comps.1, v.res.0..v.res.1, v.layers);
+            let all = 0..self.walk.pairs.len();
             match v.order {
-                Progression::Lrcp => self.layered(t, v, res, &mut f)?,
+                Progression::Lrcp => self.layered(t, v, all, &mut f)?,
                 Progression::Rlcp => {
-                    for r in res {
-                        self.layered(t, v, r..r + 1, &mut f)?;
+                    let mut from = 0;
+                    while from < all.end {
+                        let r = self.walk.pairs[from].0;
+                        let to = self.walk.run(from, |p| p.0 == r);
+                        self.layered(t, v, from..to, &mut f)?;
+                        from = to;
                     }
                 }
                 Progression::Rpcl => {
-                    for r in res {
-                        self.merge(t, v, comps.clone(), r..r + 1, |c, _| c.into(), &mut f)?;
+                    let mut from = 0;
+                    while from < all.end {
+                        let r = self.walk.pairs[from].0;
+                        let to = self.walk.run(from, |p| p.0 == r);
+                        self.merge(t, v, from..to, |c, _| c.into(), &mut f)?;
+                        from = to;
                     }
                 }
                 Progression::Pcrl => {
                     let tie = |c: u16, r: u8| u32::from(c) << 8 | u32::from(r);
-                    self.merge(t, v, comps, res, tie, &mut f)?;
+                    self.merge(t, v, all, tie, &mut f)?;
                 }
                 Progression::Cprl => {
-                    for c in comps {
-                        self.merge(t, v, c..c + 1, res.clone(), |_, r| r.into(), &mut f)?;
+                    self.walk.pairs.sort_unstable_by_key(|&(r, c, _)| (c, r));
+                    let mut from = 0;
+                    while from < all.end {
+                        let c = self.walk.pairs[from].1;
+                        let to = self.walk.run(from, |p| p.1 == c);
+                        self.merge(t, v, from..to, |_, r| r.into(), &mut f)?;
+                        from = to;
                     }
                 }
             }
@@ -274,23 +338,26 @@ impl<'s> Order<'s> {
         ControlFlow::Continue(())
     }
 
-    /// Walks layers, then the resolutions in `res`, then components and
-    /// precincts in raster order. This is LRCP (T.800 B.12.1.1); RLCP
-    /// (B.12.1.2) calls it once per resolution from an outer loop. Skips
-    /// layers that every precinct has already visited.
+    /// Walks layers, then the resolutions of the run `run` of the volume's
+    /// [`pairs`](Walk::pairs), by level and then component, then precincts
+    /// in raster order. This is LRCP (T.800 B.12.1.1); RLCP (B.12.1.2)
+    /// calls it once per resolution from an outer loop. Skips layers that
+    /// every precinct has already visited.
     fn layered(
         &mut self,
         t: &mut Tile,
         v: Volume,
-        res: Range<u8>,
+        run: Range<usize>,
         f: &mut impl FnMut(&mut Tile, Packet) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.walk.select(v.comps.0..v.comps.1, res, v.layers);
         let Walk { low, pairs, .. } = &mut *self.walk;
+        let pairs = &mut pairs[run];
+        // Those of the run still to walk, kept at its front.
+        let mut left = pairs.len();
         let mut l = 0;
-        while l < v.layers && !pairs.is_empty() {
+        while l < v.layers && left > 0 {
             let mut next = u16::MAX;
-            for &(r, c, ri) in pairs.iter() {
+            for &(r, c, ri) in &pairs[..left] {
                 #[cfg(test)]
                 STEPS.with(|s| s.set(s.get() + 1));
                 let low = &mut low[ri as usize];
@@ -313,27 +380,32 @@ impl<'s> Order<'s> {
             }
             // A resolution whose precincts have all reached the volume's
             // layers takes no more steps.
-            pairs.retain(|&(_, _, ri)| low[ri as usize] < v.layers);
+            let mut kept = 0;
+            for i in 0..left {
+                if low[pairs[i].2 as usize] < v.layers {
+                    pairs[kept] = pairs[i];
+                    kept += 1;
+                }
+            }
+            left = kept;
             l = (l + 1).max(next);
         }
         ControlFlow::Continue(())
     }
 
     /// The position-driven walk of B.12.1.3 to B.12.1.5 over the
-    /// components in `comps` and resolutions in `res`: precincts by the
-    /// row, then the column, they start at on the reference grid, `tie`
-    /// ordering the components and resolutions of precincts that start
-    /// together, and each precinct's layers in turn.
+    /// resolutions of the run `run` of the volume's [`pairs`](Walk::pairs):
+    /// precincts by the row, then the column, they start at on the
+    /// reference grid, `tie` ordering the components and resolutions of
+    /// precincts that start together, and each precinct's layers in turn.
     fn merge(
         &mut self,
         t: &mut Tile,
         v: Volume,
-        comps: Range<u16>,
-        res: Range<u8>,
+        run: Range<usize>,
         tie: impl Fn(u16, u8) -> u32,
         f: &mut impl FnMut(&mut Tile, Packet) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.walk.select(comps, res, v.layers);
         let Walk {
             low,
             pairs,
@@ -341,6 +413,7 @@ impl<'s> Order<'s> {
             heap,
             ..
         } = &mut *self.walk;
+        let pairs = &pairs[run];
         cursors.clear();
         heap.clear();
         // Exactly, as `bytes_for` counts them.
@@ -350,7 +423,7 @@ impl<'s> Order<'s> {
         // Keep only the next precinct of each component-resolution in the
         // heap. Advancing its cursor preserves raster order without scanning
         // reference-grid points.
-        for &(r, c, ri) in pairs.iter() {
+        for &(r, c, ri) in pairs {
             let tc = t.comps[usize::from(c)];
             let rr = t.resolutions[ri as usize];
             let level = u32::from(tc.levels - r);
@@ -434,12 +507,15 @@ fn shl(v: u64, s: u32) -> u64 {
 thread_local! {
     /// Steps the position-driven walk has taken on this thread.
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Levels and resolutions the volumes' selections have looked at on
+    /// this thread.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tile::{Precinct, Res, TileComp, component_rect, precinct_counts, rect_at_level};
+    use crate::tile::{Precinct, Res, component_rect, precinct_counts, rect_at_level};
     use crate::{Codestream, Mode};
     use proptest::prelude::*;
 
@@ -622,6 +698,126 @@ mod tests {
         assert_eq!(packets, 1000);
         let steps = STEPS.with(std::cell::Cell::get);
         assert!(steps <= 1000 + 200, "{steps} steps");
+    }
+
+    /// The packets `g`'s tile gives, and the levels and resolutions its
+    /// volumes' selections look at for them.
+    fn scanned(g: &Geometry) -> (usize, usize) {
+        let mut t = tile_of(g);
+        let mut walk = Walk::default();
+        let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, usize::MAX, &mut walk);
+        SCANNED.with(|s| s.set(0));
+        let mut packets = 0;
+        let walked = order.visit(&mut t, |_, _| {
+            packets += 1;
+            ControlFlow::Continue(())
+        });
+        assert!(walked.is_continue());
+        (packets, SCANNED.with(std::cell::Cell::get))
+    }
+
+    /// A volume looks at the resolutions it covers once each, in every
+    /// order: those that take each level or each component in turn do not
+    /// look through the rest for each.
+    #[test]
+    fn a_volume_looks_at_each_resolution_it_covers_once() {
+        let (comps, levels, repeats) = (64, 5u8, 50);
+        let precincts = vec![(15, 15); usize::from(levels) + 1];
+        let resolutions = comps * (usize::from(levels) + 1);
+        for order in [
+            Progression::Lrcp,
+            Progression::Rlcp,
+            Progression::Rpcl,
+            Progression::Pcrl,
+            Progression::Cprl,
+        ] {
+            let g = Geometry {
+                rect: Rect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 64,
+                    y1: 64,
+                },
+                comps: vec![(1, 1, levels, precincts.clone()); comps],
+                layers: 2,
+                order,
+                pocs: vec![volume((0, 33), (0, comps as u16), 1, order); repeats],
+            };
+            let (packets, looked) = scanned(&g);
+            assert_eq!(packets, resolutions);
+            let most = repeats * (resolutions + usize::from(levels) + 1);
+            assert!(looked <= most, "{order:?}: {looked} > {most}");
+        }
+    }
+
+    /// A volume of components or resolutions the tile has no packets in
+    /// looks at none of the others'.
+    #[test]
+    fn a_volume_looks_at_no_resolution_outside_it() {
+        let (comps, repeats) = (4096u16, 200);
+        let mut all = vec![(1, 1, 5, vec![(15, 15); 6])];
+        all.extend(std::iter::repeat_n(
+            (1, 1, 0, vec![(15, 15)]),
+            usize::from(comps) - 1,
+        ));
+        for order in [
+            Progression::Lrcp,
+            Progression::Rlcp,
+            Progression::Rpcl,
+            Progression::Pcrl,
+            Progression::Cprl,
+        ] {
+            let g = Geometry {
+                rect: Rect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 64,
+                    y1: 64,
+                },
+                comps: all.clone(),
+                layers: 1,
+                order,
+                // Levels only the first component has, in the others.
+                pocs: vec![volume((1, 6), (1, comps), 1, order); repeats],
+            };
+            let (packets, looked) = scanned(&g);
+            assert_eq!(packets, 0);
+            assert!(looked <= repeats * 5, "{order:?}: {looked}");
+        }
+    }
+
+    /// A tile none of whose components has a precinct takes no step for
+    /// any volume.
+    #[test]
+    fn a_tile_with_no_precincts_takes_no_step_for_a_volume() {
+        let empty = (3, 3, 2, vec![(0, 0), (1, 1), (1, 1)]);
+        let g = Geometry {
+            rect: Rect {
+                x0: 1,
+                y0: 1,
+                x1: 2,
+                y1: 2,
+            },
+            comps: vec![empty; 4096],
+            layers: 1,
+            order: Progression::Cprl,
+            pocs: vec![volume((0, 33), (0, 4096), 1, Progression::Cprl); 200],
+        };
+        STEPS.with(|s| s.set(0));
+        assert_eq!(scanned(&g), (0, 0));
+        assert_eq!(STEPS.with(std::cell::Cell::get), 0);
+    }
+
+    /// A walk allowed none of its POC segments' volumes gives no packet,
+    /// rather than those of the tile's own progression order.
+    #[test]
+    fn a_walk_allowed_no_volume_gives_no_packet() {
+        let g = volumes(1, 0, vec![volume((0, 1), (0, 1), 2, Progression::Lrcp)]);
+        let mut t = tile_of(&g);
+        let mut walk = Walk::default();
+        let mut order = Order::new(g.rect, g.layers, g.order, &g.pocs, 0, &mut walk);
+        let walked = order.visit(&mut t, |_, _| ControlFlow::Break(()));
+        assert!(walked.is_continue());
     }
 
     /// A tile's geometry, as far as the walk reads it.
@@ -1046,6 +1242,7 @@ mod tests {
             layers: g.layers,
             progression: g.order,
             pocs: &g.pocs,
+            max_volumes: usize::MAX,
             walk: &mut Walk::default(),
         };
         let rect = g.rect;
