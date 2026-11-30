@@ -476,7 +476,7 @@ pub(crate) fn goes_fast(width: u32, height: u32, planes: u32) -> bool {
 /// of a cleanup segment, which is the longer.
 pub(crate) const fn copy_room(bytes: usize) -> usize {
     // Every byte counted as the segment that takes the most of each.
-    fast::room(bytes, bytes) - 2 * bytes
+    fast::room(bytes, bytes).saturating_sub(bytes.saturating_mul(2))
 }
 
 impl Decoder {
@@ -514,6 +514,17 @@ impl Decoder {
         // decoded (T.814 B.3).
         if passes > 1 && refinement.iter().all(|c| c.len == 0) {
             passes = 1;
+        }
+        // Segments the decoder does not take, or too long for a copy of
+        // them to be held, are left before any is copied.
+        let held = |range: &Range<usize>| {
+            let lens = blk.contributions[range.clone()].iter();
+            lens.fold(0usize, |sum, c| sum.saturating_add(c.len as usize))
+        };
+        let cleanup = held(&set.cleanup);
+        let most = if passes > 1 { held(&set.refinement) } else { 0 };
+        if !fast::takes(cleanup) || fast::room(cleanup, most) > isize::MAX as usize {
+            return None;
         }
         // Each segment's bytes, with room after them for their bit-streams
         // unstuffed.

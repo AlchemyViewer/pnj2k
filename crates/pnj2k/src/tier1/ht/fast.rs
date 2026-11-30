@@ -46,13 +46,19 @@ const PAD: usize = 16;
 /// being read, unstuffed; then the refinement segment, and as many again
 /// for each of its two; with padding after each.
 pub(super) const fn room(len: usize, refinement: usize) -> usize {
-    after(len) + 3 * (refinement + PAD)
+    after(len).saturating_add(refinement.saturating_add(PAD).saturating_mul(3))
 }
 
 /// Where the refinement segment begins in a decoder's copy of a set's
 /// segments ([`room`]), after a cleanup segment of `len` bytes.
 pub(super) const fn after(len: usize) -> usize {
-    2 * (len + PAD)
+    len.saturating_add(PAD).saturating_mul(2)
+}
+
+/// Whether the decoder takes a cleanup segment of `len` bytes: one of a
+/// length T.814 7.1.1 allows, its last two bytes and less than 65535.
+pub(super) const fn takes(len: usize) -> bool {
+    2 <= len && len < 65535
 }
 
 /// The passes that follow a set's cleanup pass.
@@ -221,7 +227,7 @@ fn decode_at<S: Simd>(
     h: usize,
     plane: u32,
 ) -> bool {
-    if !(2..65535).contains(&len) || w > SIDE || h > SIDE || d.len() < room(len, passes.len) {
+    if !takes(len) || w > SIDE || h > SIDE || d.len() < room(len, passes.len) {
         return false;
     }
     let (d, rest) = d.split_at_mut(after(len));
