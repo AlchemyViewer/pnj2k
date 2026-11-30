@@ -48,7 +48,9 @@ pub const PNJ2K_LIMIT_EXCEEDED: pnj2k_status = 5;
 /// or of more pixels than 64 times the image's and 2048 by 2048 together.
 /// Or encode parameters that ask more of the encoder than the image allows:
 /// packets, or its tiles' resolutions and subbands, past four for each of
-/// its samples and 2^20 more; tile layouts of code-blocks, precincts and
+/// its samples and 2^20 more; steps of ordering the tiles' packets, one for
+/// each progression change and each resolution of each tile, past 16 a
+/// sample and 2^24 more; tile layouts of code-blocks, precincts and
 /// tag trees past 16 bytes a sample and 64 MiB more; sizings of a
 /// code-block or a packet by its layers' allocation past 16 a sample and
 /// 2^24 more, which may be found only once the image is coded; or a region

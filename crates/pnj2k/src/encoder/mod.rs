@@ -399,7 +399,10 @@ impl Encoder {
     /// parameter's own range is [`EncodeParamsBuilder::build`]'s to check);
     /// for parameters that ask more memory or work than the image allows:
     /// packets or resolutions and subbands past four for each of its
-    /// samples and 2^20 more, tile layouts of code-blocks, precincts and
+    /// samples and 2^20 more, steps of ordering the tiles' packets, one
+    /// for each progression change and each resolution of each tile, past
+    /// 16 for each sample and 2^24 more, tile layouts of code-blocks,
+    /// precincts and
     /// tag trees past 16 bytes for each sample and 64 MiB more, sizings
     /// of a code-block or a packet by the layers' allocation past 16 for
     /// each sample and 2^24 more, or a region of interest's rectangles,
@@ -1035,6 +1038,22 @@ impl Working {
         });
         let packets = precincts.saturating_mul(layers.into());
         bound("packets", packets, HELD, plan)?;
+        // Ordering a tile's packets takes a step, for each progression
+        // change, for a resolution of the tile it covers.
+        let resolutions: u64 = plan
+            .comps
+            .iter()
+            .map(|c| u64::from(c.style.levels) + 1)
+            .sum();
+        let steps = (tp.pocs.len() as u64)
+            .saturating_mul(resolutions)
+            .saturating_mul(plan.siz.tiles().into());
+        bound(
+            "steps of the progression changes through the tiles' resolutions",
+            steps,
+            ORDERED,
+            plan,
+        )?;
         // What the layouts take is the image's to give: each tile is laid
         // out within what the tiles before it left of the allowance, and
         // refused before any of its code-blocks or precincts is made.
@@ -2034,6 +2053,13 @@ const HELD: Allowance = Allowance {
 /// search for a layer's threshold makes, every trial of the fill after
 /// it, and the sizing that writes each layer.
 const SEARCHED: Allowance = Allowance {
+    per_sample: 16,
+    base: 1 << 24,
+};
+
+/// Steps of ordering the tiles' packets, a few nanoseconds each: for every
+/// progression change, one for each resolution of each tile.
+const ORDERED: Allowance = Allowance {
     per_sample: 16,
     base: 1 << 24,
 };

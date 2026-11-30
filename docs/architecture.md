@@ -584,8 +584,10 @@ to an eighth of the raw image (and one more with no limit when lossless).
 
 Before it reads a sample, an encode lays every tile out and holds what
 its parameters ask to what the image allows (`admit` in `mod.rs`): the
-resolutions, subbands and packets held, counted from the geometry before
-any tile is laid out; the bytes of the tile layouts, each tile laid out
+resolutions, subbands and packets held, and the steps its progression
+changes take through the tiles' resolutions to order the packets, counted
+from the geometry before any tile is laid out; the bytes of the tile
+layouts, each tile laid out
 within what the tiles before it left; the fewest sizings its layers can
 take; and a region of interest's rectangles. A lossless normal map's
 estimates follow it, on the tiles it laid out. The allocator then counts

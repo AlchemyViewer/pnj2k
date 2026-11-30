@@ -73,6 +73,9 @@ more of it than the image allows, before it reads a sample:
 
 - packets, or the resolutions and subbands of its tiles, past four for
   each of the image's samples and 2^20 more;
+- steps of ordering the tiles' packets, one for each progression change
+  and each resolution of each tile, past 16 for each sample and 2^24
+  more;
 - tile layouts, the code-blocks, precincts and tag trees of every tile
   together, past 16 bytes for each sample and 64 MiB more: code-blocks of
   4 by 4 samples in precincts of 8 by 8 fit an image of any size, and

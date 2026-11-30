@@ -3,6 +3,7 @@
 //! rectangles, each held to what the image allows.
 
 use super::*;
+use crate::Progression;
 
 /// A grey image of `w` by `h`, every sample 0.
 fn blank(w: u32, h: u32) -> Vec<u8> {
@@ -243,6 +244,34 @@ fn a_regions_rectangles_are_held_to_the_image() {
     );
     let bytes = Encoder::new(region(40)).encode(&image).unwrap();
     assert_eq!(decode_all(&bytes, 0), (px, w, h));
+}
+
+/// Ordering a tile's packets takes a step for each progression change and
+/// each of the tile's resolutions. More of them than the image allows are
+/// refused before any tile is laid out: here 9,361 changes over the 2,304
+/// resolutions of 256 tiles of an image of 4,096 samples.
+#[test]
+fn progression_changes_are_held_to_the_image() {
+    let (w, h) = (64u32, 64u32);
+    let changes = |n: usize| {
+        let all = ProgressionChange::new(Progression::Rlcp, 0..9, 0..1, 1);
+        EncodeParams::builder()
+            .reversible(true)
+            .levels(8)
+            .tiles(Tiles::new(4, 4))
+            .progression_changes(&vec![all; n])
+            .build()
+            .unwrap()
+    };
+    let message = refusal(admitted(w, h, &changes(9361)));
+    assert!(
+        message.starts_with(
+            "21567744 steps of the progression changes through the tiles' resolutions for an \
+             image of 4096 samples"
+        ),
+        "{message}"
+    );
+    admitted(w, h, &changes(4)).unwrap();
 }
 
 /// Many rectangles, overlapping and repeated, are the region their union
