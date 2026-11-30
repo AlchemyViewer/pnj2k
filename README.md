@@ -176,8 +176,8 @@ textures from one viewer's cache:
   textures, pnj2k decoded 2.21 to 2.59 times as many megapixels per
   second as OpenJPEG 2.5.4 at full resolution: 2.24 to 2.59 times on
   irreversible textures and 1.90 to 2.19 times on lossless ones. Over 16
-  threads at commit d7b1dd7, on photographs of 9.2 and 25.6 megapixels,
-  it decoded 7.7 to 11.4 times as many.
+  threads at commit 79af434, on photographs of 9.2 and 25.6 megapixels,
+  it decoded 7.3 to 11.1 times as many.
 - At the same commit, over every fifth of those textures, pnj2k encoded
   1.8 to 1.9 times as many megapixels per second in Second Life's upload
   profile as OpenJPEG 2.5.4 does as an OpenJPEG-based viewer uploads.
