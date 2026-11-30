@@ -1652,7 +1652,7 @@ impl Decoder {
                 if (1..3).any(|c| depth(c) != depth(0)) {
                     w.push(Warning::ColourTransformDepth { tile: t })?;
                 }
-                widen_paths(&mut self.paths);
+                widen_paths(&cs.siz, &mut self.paths);
                 true
             }
             Transform::Skipped => {
@@ -2576,11 +2576,26 @@ fn transform_in(
     }
 }
 
-/// Gives the colour transform's three components the widest of their
-/// paths, which the transform runs them all in.
-fn widen_paths(paths: &mut [Path]) {
-    let widest = paths[..3].iter().copied().max().unwrap_or(Path::Deep);
-    paths[..3].fill(widest);
+/// The path the colour transform runs its three components in, of the
+/// paths each would take alone: the widest of them, and floating point
+/// rather than fixed point where the components differ in bit depth. Fixed
+/// point holds each at its own depth's scale, and the transform joins the
+/// samples as they are.
+fn joined_path(siz: &Siz, paths: impl Iterator<Item = Path>) -> Path {
+    let widest = paths.max().unwrap_or(Path::Deep);
+    let depth = |c: usize| siz.components[c].precision;
+    if widest == Path::Irr16 && (1..3).any(|c| depth(c) != depth(0)) {
+        Path::Irr32
+    } else {
+        widest
+    }
+}
+
+/// Gives the colour transform's three components the path the transform
+/// runs them all in.
+fn widen_paths(siz: &Siz, paths: &mut [Path]) {
+    let joined = joined_path(siz, paths[..3].iter().copied());
+    paths[..3].fill(joined);
 }
 
 /// Whether the decode needs component `c` of tile `rect`. `wanted`
@@ -3509,7 +3524,7 @@ fn tile_path(
     if c < 3 {
         let needed = [0, 1, 2].map(|c| c < p.comps.len() && needs(siz, rect, joins, wanted(c), c));
         if transform_in(siz, p, rect, req.reduce, area, joins, &needed) == Transform::Applies {
-            return (0..3).map(own).max();
+            return Some(joined_path(siz, (0..3).map(own)));
         }
     }
     Some(own(c))

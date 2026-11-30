@@ -773,6 +773,62 @@ fn a_colour_transform_over_mixed_depths_is_applied() {
     ));
 }
 
+/// The irreversible colour transform over components of different bit
+/// depths joins their samples as they are, in fixed point as in floating
+/// point: fixed point holds each component at its own depth's scale, so
+/// the three are then synthesised in floating point. Here SIZ is changed
+/// to label an RGB image's green component as 6-bit.
+#[test]
+fn an_irreversible_colour_transform_over_mixed_depths_is_the_same_in_fixed_point() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let (w, h) = (16u32, 16u32);
+    let rgb = busy_image(w, h, 3, 5);
+    let params = EncodeParams::builder()
+        .reversible(false)
+        .colour_transform(Some(true))
+        .build()
+        .unwrap();
+    let mut b = Encoder::new(params)
+        .encode(&ImageRef::new(&rgb, w, h, 3 * w as usize, 3))
+        .unwrap();
+    // SIZ's second Ssiz, three bytes before its third.
+    assert_eq!(b[45], 7);
+    b[45] = 5;
+
+    let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    let fixed = decoder
+        .decode_planes(&cs, &b, &DecodeRequest::new())
+        .unwrap();
+    assert_eq!(
+        fixed.warnings(),
+        [Warning::ColourTransformDepth { tile: 0 }]
+    );
+    let float = decoder
+        .decode_planes(&cs, &b, &DecodeRequest::new().fixed_point(false))
+        .unwrap();
+    for (c, (a, b)) in fixed.planes().iter().zip(float.planes()).enumerate() {
+        let (a, b) = (integers(a.samples()), integers(b.samples()));
+        let apart = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).max();
+        assert!(apart <= Some(1), "component {c}: {apart:?} apart");
+    }
+    // Pixels are of 8 bits, the image's deepest component scaled to them
+    // as the planes' samples are.
+    let pixels = decoder.decode(&cs, &b, &DecodeRequest::new()).unwrap();
+    let exact = decoder
+        .decode(&cs, &b, &DecodeRequest::new().fixed_point(false))
+        .unwrap();
+    let apart = pixels
+        .as_u8()
+        .unwrap()
+        .iter()
+        .zip(exact.as_u8().unwrap())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max();
+    assert!(apart <= Some(4), "{apart:?} apart");
+}
+
 /// Reversible components the colour transform joins stay joined where one
 /// takes the deep path and the others a 32-bit one: here a region of
 /// interest shifts the first component's coefficients past 30 bit-planes.
