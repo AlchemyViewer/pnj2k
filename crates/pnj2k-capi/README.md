@@ -19,8 +19,9 @@ library as `pnj2k`, with its header and a pkg-config file, use [cargo-c]:
     cargo cinstall --package pnj2k-capi --release --prefix /usr/local
 
 Two features change how the library runs and nothing of its API:
-`parallel` keeps a pool of threads for the decodes a caller spreads over
-threads, and `mimalloc` gives the library's own memory to that allocator.
+`parallel` keeps a pool of threads for the decodes and encodes a caller
+spreads over threads, and `mimalloc` gives the library's own memory to
+that allocator.
 [docs/c-api.md] says what each is for and what `mimalloc` asks of a link.
 
 ## Header

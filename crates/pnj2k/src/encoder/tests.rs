@@ -991,6 +991,7 @@ mod profiles;
 mod roi;
 mod styles;
 mod targets;
+mod threads;
 
 /// Parameters that ask for work or memory out of proportion to the image
 /// are refused before it is taken: packets past the image's samples, here

@@ -24,8 +24,9 @@ rayon = { workspace = true, optional = true }
 [features]
 # Turned on by cargo-c's builds; the API is the same without it.
 capi = []
-# Decoders, and the pools they share, keep a rayon pool for decodes spread
-# over threads, rather than starting threads for each.
+# Decoders and encoders, and the pools they share, keep a rayon pool for
+# decodes and encodes spread over threads, rather than starting threads for
+# each.
 parallel = ["pnj2k/parallel", "dep:rayon"]
 # The library's own memory comes from mimalloc rather than the system's
 # allocator: for the static or shared library, not for a Rust program that

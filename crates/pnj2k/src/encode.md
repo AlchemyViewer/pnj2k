@@ -1,4 +1,5 @@
-The parameters an encode takes, and its images beyond 8-bit pixels.
+The parameters an encode takes, its images beyond 8-bit pixels, and the
+threads it can run on.
 
 [`EncodeParams::new`](crate::EncodeParams::new) and
 [`EncodeParams::second_life`](crate::EncodeParams::second_life) are whole
@@ -38,10 +39,45 @@ planar [`ComponentRef`]s each of its own size, depth and signedness, for
 ([`EncodeParamsBuilder::resize`]) does, for a caller that wants the
 resized image itself.
 
+An encode runs on the caller's thread unless it is made through
+[`Encoder::on`](crate::Encoder::on), which names an [`Executor`] and gives
+a [`Threaded`] encoder: the encoder's own methods, spread over the
+executor's threads. The executor is the one a decode takes
+([`DecodeRequest::executor`](crate::DecodeRequest::executor)), the same
+trait under [`decode`](crate::decode): [`ScopedThreads`] is the one the
+crate supplies, and the `parallel` feature implements the trait for
+rayon's thread pools. The bytes are the same on any executor, any number
+of threads and whatever order its jobs run in, and so is an error, with
+one exception: what each thread past the first reserves counts against
+what the image allows its tile layouts, so an encode whose layouts come
+near that may be refused on many threads where it is taken on few. A
+tile's rows are read in and taken through the colour transform, its
+components are transformed and its code-blocks are quantised and coded on
+the threads, each step on as many as it has work for: a colour image of
+about a hundred pixels a side is coded on the caller's thread alone.
+Resizing, the layers' allocation and the writing of the codestream stay
+on the caller's thread.
+
 With the `unstable-measure` feature, `Report` says what the last encode
 made: each layer's target and size.
 
 # Examples
+
+A texture under Second Life's preset, encoded on four threads to the
+bytes one thread gives:
+
+```rust
+use pnj2k::encode::ScopedThreads;
+use pnj2k::{EncodeParams, Encoder, ImageRef};
+
+let pixels: Vec<u8> = (0..256 * 256 * 4).map(|i| (i * 7 % 253) as u8).collect();
+let image = ImageRef::new(&pixels, 256, 256, 256 * 4, 4);
+let mut encoder = Encoder::new(EncodeParams::second_life());
+let threads = ScopedThreads::new(4);
+let bytes = encoder.on(&threads).encode(&image)?;
+assert_eq!(bytes, encoder.encode(&image)?);
+# Ok::<(), pnj2k::Error>(())
+```
 
 Twelve-bit samples as HT code-blocks, in four tiles and two quality
 layers:

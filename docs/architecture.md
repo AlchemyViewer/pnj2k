@@ -735,6 +735,7 @@ to an eighth of the raw image (and one more with no limit when lossless).
 | Colour and wavelet | `mod.rs`, `forward.rs`, `kernels.rs`, `vector.rs` | level shifts, the forward colour transform and the forward wavelet (F.4) over each tile-component from wherever it starts on the grid, in `f32` for the 9/7 of up to 16 bits and `f64` past them, and integers for the 5/3 |
 | Regions of interest | `roi.rs` | which coefficients a region's samples need, traced back through each level, and the shift that puts them above the rest (Annex H) |
 | Tier-1 | `block.rs`, `mq.rs` | quantises each code-block and codes its passes in every style, with each pass's length and distortion, on 32- or 64-bit magnitudes |
+| Blocks in order | `blocks.rs` | stages each code-block on the caller's thread or an executor's, and commits them to the tile's lists in the one order they are coded in |
 | Weights | `weights.rs` | what a unit of error in each subband and component costs in the image |
 | Allocation and Tier-2 | `alloc.rs`, `packets.rs` | decides what each layer holds, over every tile or tile by tile, and writes the packets in the decoder's progression walk |
 | Markers | `write.rs` | the main and tile-part headers, every optional marker segment, tile-parts split where the plan says |
@@ -746,15 +747,39 @@ resolutions, subbands and packets held, and the steps its progression
 changes take through the tiles' resolutions to order the packets, counted
 from the geometry before any tile is laid out; the bytes of the tile
 layouts, each tile laid out
-within what the tiles before it left; the fewest sizings its layers can
-take; and a region of interest's rectangles. A lossless normal map's
+within what the tiles before it left, and with them what the threads of
+an encode spread over an executor will reserve; the fewest sizings its
+layers can take; and a region of interest's rectangles. A lossless normal map's
 estimates follow it, on the tiles it laid out. The allocator then counts
 every sizing of a layer against the same allowance as it runs. A region's
 rectangles are marked through a table of how many cover each sample,
 summed in one pass, so a mask costs the samples and the rectangles and
 not their product. The planes, the transform's and a resize's buffers,
 the masks and the layouts are reserved before they are filled, and fail
-with `Error::OutOfMemory` where the system refuses them.
+with `Error::OutOfMemory` where the system refuses them. So are the
+magnitudes of a tile's largest code-block, for each thread that codes
+blocks, and each thread's own working memory of the transform.
+
+Those two are counted as well (`count_threads` in `mod.rs`), for each
+thread past the first, against the allowance the tile layouts have: 16
+bytes for each sample of the image and 64 MiB. A thread that codes
+blocks counts the magnitudes of the largest code-block of any tile, 4
+bytes a sample, and 12 where a component is past 16 bits or under a
+region of interest and is quantised in 64 bits as well. A thread that
+transforms counts the transform's working memory, the most a component
+takes of it in each sample type: the component's samples again and its
+longest row's. The threads are the jobs the executor's threads give the
+tiles, the most any tile is given, since a thread keeps what it reserved
+from tile to tile; the caller's thread counts nothing, as on one thread
+before, so that no encode one thread took is refused on one thread. An
+encode whose layouts come near the allowance is refused on many threads
+where few are taken, before it reads a sample. Under the preset sixteen
+threads add 8.2 MiB to the 0.07 MiB of layouts of a megapixel texture of
+three components, of 112 MiB allowed, and 196 MiB to the 1.7 MiB of a
+photograph of 25.6 megapixels, of 1.2 GiB: fifteen threads' magnitudes
+are a quarter of a megabyte of each, the rest two threads' working
+memory. What a thread holds beyond the two is not counted: a block's
+context words and its codeword, which grow as one thread's do.
 
 Preparation resizes colour in linear light using sRGB lookup tables that
 match the formula exactly. It renormalises normal vectors and averages
@@ -813,6 +838,70 @@ threshold picks: the bit-planes above its cleanup pass as zero
 bit-planes, its cleanup segment and what the cut keeps of its refinement
 segment. An encode whose layers end in one of every pass codes the last
 set alone.
+
+An encode made through `Encoder::on` spreads each tile over an executor's
+threads in three steps, each a set of jobs of its own, and gives the
+bytes it gives on one thread. No job waits for another: each takes the
+next piece of work none has taken, so the jobs run at once, in turn or in
+any order, and one run alone does it all. A step with little to do takes
+fewer threads, or the caller's with no job made.
+
+- The rows of interleaved pixels are read in, level shifted and taken
+  through the colour transform in bands of whole rows (`samples.rs`), a
+  thread for each 2^19 samples of the tile. A row is read by the kernels
+  that read it on one thread, whole.
+- Each component is transformed by a thread of its own, where it has 2^17
+  samples, with working memory of its own: as many samples again as the
+  component has, for each thread, where one thread has one component's.
+  More threads than components gain nothing more here, and components
+  past what a cache holds gain nothing at all: the transform passes over
+  a whole plane at every level and is bound by memory there. The three
+  components of a photograph of 9 megapixels took 23 ms on the one
+  thread that had read their rows in, and 31 ms a thread each once
+  sixteen had. They are given a thread each all the same, since on the
+  caller's thread alone, once other threads have read their rows in,
+  they took 35 ms.
+- The code-blocks are quantised and coded on a thread for each 2^14
+  samples (`blocks.rs`).
+
+What a block is coded to turns on the blocks before it in two ways. Its
+codeword, hull and lengths follow theirs in the tile's lists; and where
+the last layer's size bounds the passes coded, the bound on that layer's
+threshold is raised from the hulls of the blocks so far, every sixteen
+blocks, and a block's coding stops a bit-plane after its slope falls an
+octave below the bound. So a block is *staged* and then *committed*. A
+job stages blocks, a few at a time, into buffers of its own: it quantises
+and codes each under the bound as it stands. It then hands them over, and
+whichever job holds the tile's lock commits, in the blocks' order, every
+block that those before it no longer keep waiting: appends it to the
+lists, counts its hull, raises the bound. On one thread a block is staged
+and committed at once, through the same two functions.
+
+A block staged ahead of the blocks before it may have been coded under a
+lower bound than it was due, and so past the plane where its own bound
+would have stopped it. Both block coders report the least slope they
+coded past: under any stopping slope up to it they make the same bytes,
+since they would stop nowhere sooner, and under any above it they stop
+sooner. A block is held to the bound it was due when that is known, and
+staged again only where that bound would have stopped it sooner; it is
+then first in line, under a bound that can no longer move before it is
+committed. The bound moves once in sixteen blocks, often by a sixteenth
+of an octave, and few blocks have a plane's slope in so narrow a band:
+of 42 Second Life textures and three photographs under the preset, four
+or five had any block staged again, a block in 1,000 to 4,000 over them
+all, and the one with most, a dense texture of 512 by 512, had 12 of its
+210 on two threads and 53 on sixteen. The sweep that estimates a tile's
+HT sets, and the one that counts bit-planes for a tile allocated alone,
+go through the same line with nothing to hold a block to. The first
+block to fail, in the blocks' order, gives the encode its error, as on
+one thread.
+
+Resizing and the fill under alpha, the layers' allocation and the writing
+of packets and markers stay on the caller's thread, and so do the rows of
+planar components and the sweep that measures a region of interest's
+shift. On sixteen threads the allocation is the largest part of an
+encode under the preset: its search sizes every layer some hundred
+times.
 
 A block of 32-bit magnitudes, at most 64 samples a side and 30 bits deep
 with its fraction bits, is coded by the passes of `ht/fast.rs`, which put
@@ -1037,3 +1126,14 @@ measured overhead.
   to its scalar form, a comment's text through Latin-9 and back, and every
   encode of random images to a strict decode at every discard with its
   layers where they belong.
+- Encodes spread over threads are held to the bytes of one thread: over
+  the encoder's property cases and its styles, tiles, regions and HT
+  sweeps, with every tile spread however small, on executors that run
+  their jobs at once, in turn, backwards, nested, twice over and not at
+  all; with every block staged before its bound is known, which stages
+  some again; where a job is refused its memory, by a hook and by a
+  failing allocator (`encode_oom.rs`); and under the preset's digests
+  (`second_life.rs`). The block coders are held to what they report of the
+  slopes they coded past. What the threads count is held to what they
+  come to hold, and an allowance a byte short of it refuses eight threads
+  where it takes one and two.

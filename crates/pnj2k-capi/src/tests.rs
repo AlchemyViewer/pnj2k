@@ -588,10 +588,10 @@ fn struct_layouts_are_the_abi() {
     layout!(pnj2k_component, size 24, min 24, {
         struct_size: 0, precision: 8, dx: 12, dy: 16, is_signed: 20, reserved: 21,
     });
-    layout!(pnj2k_encode_params, size 72, min 48, {
+    layout!(pnj2k_encode_params, size 80, min 48, {
         struct_size: 0, comment: 8, flags: 16, content: 20, weighting: 24,
         pixels_per_degree: 28, resize_width: 32, resize_height: 36, rate: 40, quality_cap: 44,
-        preset: 48, reserved: 52, codestream: 56, jp2: 64,
+        preset: 48, threads: 52, codestream: 56, jp2: 64, pool: 72,
     });
     layout!(pnj2k_source, size 48, min 48, {
         struct_size: 0, pixels: 8, size: 16, stride: 24, width: 32, height: 36, channels: 40,
@@ -699,17 +699,15 @@ fn reserved_fields_are_refused_set_and_written_zero() {
     };
     assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
     assert!(dec.error().contains("reserved"), "{}", dec.error());
-    // The encode parameters' four bytes after `preset`.
+    // The encode parameters' four bytes after `preset` were reserved until
+    // they were `threads`: any value there is a number of threads.
     let px = [0u8; 64];
     let src = source(&px, 8, 8, 1);
     let mut ep = encode_params();
-    ep.reserved = 1;
-    let enc = Enc::new();
-    let mut out = buffer();
-    // SAFETY: valid encoder, source, params and buffer.
-    let s = unsafe { pnj2k_encode(enc.0, &raw const src, &raw const ep, &raw mut out) };
-    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
-    assert!(enc.error().contains("reserved"), "{}", enc.error());
+    // SAFETY: bytes 52 to 56 of the struct.
+    unsafe { poke(&mut ep, 52, 1) };
+    assert_eq!(ep.threads, 1);
+    encoded(&src, &ep).unwrap();
 
     // Filled structs have their reserved bytes written zero.
     let mut i = info();
@@ -2066,9 +2064,10 @@ fn encode_params() -> pnj2k_encode_params {
         rate: 0.0,
         quality_cap: 0.0,
         preset: pnj2k_preset::PNJ2K_PRESET_SECOND_LIFE as u32,
-        reserved: 0,
+        threads: 0,
         codestream: null(),
         jp2: null(),
+        pool: null(),
     }
 }
 
@@ -2272,6 +2271,120 @@ fn a_pool_decodes_as_the_callers_thread_does() {
     let (s, pixels) = decode_pixels(&dec, &bytes, &p, len);
     assert_eq!(s, PNJ2K_OK, "{}", dec.error());
     assert!(pixels == alone, "a struct of 72 bytes");
+}
+
+/// An encode spread over threads, the encoder's own or a pool's, kept or
+/// lent, gives the bytes of one on the caller's thread: of 8-bit rows, of
+/// rows of `uint16_t` and of planar components, lossy and lossless. So
+/// does one whose struct is of the size it had before it named a pool.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn threads_encode_as_the_callers_thread_does() {
+    let (w, h) = (320u32, 256u32);
+    let px = gradient(w, h, true);
+    let deep: Vec<u16> = px.iter().map(|&v| u16::from(v) * 16 + 5).collect();
+    let rows = source(&px, w, h, 4);
+    let mut rows16 = source(&[], w, h, 4);
+    rows16.pixels = deep.as_ptr().cast();
+    rows16.size = size_of_val(&*deep);
+    rows16.bits = 12;
+    let plane = |c: usize| -> Vec<u8> { px.iter().skip(c).step_by(4).copied().collect() };
+    let planes = [plane(0), plane(1), plane(2)];
+    let sources: Vec<pnj2k_component_source> = planes
+        .iter()
+        .map(|samples| {
+            // SAFETY: integers and a pointer, each valid as zero.
+            let mut c: pnj2k_component_source = unsafe { std::mem::zeroed() };
+            c.struct_size = size_of::<pnj2k_component_source>();
+            c.samples = samples.as_ptr().cast();
+            c.size = samples.len();
+            c.stride = w as usize;
+            (c.width, c.height, c.precision) = (w, h, 8);
+            (c.dx, c.dy) = (1, 1);
+            c
+        })
+        .collect();
+    // SAFETY: integers and a pointer, each valid as zero.
+    let mut components: pnj2k_components = unsafe { std::mem::zeroed() };
+    components.struct_size = size_of::<pnj2k_components>();
+    (components.width, components.height) = (w, h);
+    components.components = sources.as_ptr();
+    components.count = sources.len();
+    let enc = Enc::new();
+    // The three kinds of image, each with the one encoder.
+    let encode = |kind: usize, p: &pnj2k_encode_params| {
+        let mut buf = buffer();
+        // SAFETY: valid encoder, image, params and buffer.
+        let s = unsafe {
+            match kind {
+                0 => pnj2k_encode(enc.0, &raw const rows, p, &raw mut buf),
+                1 => pnj2k_encode(enc.0, &raw const rows16, p, &raw mut buf),
+                _ => pnj2k_encode_components(enc.0, &raw const components, p, &raw mut buf),
+            }
+        };
+        assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+        let bytes = contents(&buf);
+        // SAFETY: the buffer the encode filled, freed once.
+        unsafe { pnj2k_buffer_free(&raw mut buf) };
+        bytes
+    };
+    for reversible in [false, true] {
+        let mut alone = encode_params();
+        if reversible {
+            alone.flags = PNJ2K_ENCODE_REVERSIBLE;
+        }
+        for kind in 0..3 {
+            let want = encode(kind, &alone);
+            let what = format!("image {kind}, reversible {reversible}");
+            for threads in [1, 2, 4, 64] {
+                let mut p = alone;
+                p.threads = threads;
+                assert!(encode(kind, &p) == want, "{what}, {threads} threads");
+            }
+            for keep in [true, false] {
+                let pool = Pool::new(3, keep);
+                for threads in [0, 1, 2, 16] {
+                    let mut p = alone;
+                    (p.pool, p.threads) = (pool.0.cast_const(), threads);
+                    let on = format!("{what}, a pool kept {keep}, {threads} threads");
+                    assert!(encode(kind, &p) == want, "{on}");
+                }
+            }
+            // A program built before the pool passes a struct without it.
+            let mut p = alone;
+            (p.threads, p.struct_size) = (3, 72);
+            assert!(encode(kind, &p) == want, "{what}, a struct of 72 bytes");
+        }
+    }
+}
+
+/// Encoders on more threads than a pool has all encode on it at once, each
+/// to the bytes of an encode alone.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn encoders_on_many_threads_share_a_pool_of_few() {
+    let (w, h) = (256u32, 256u32);
+    let px = gradient(w, h, false);
+    let src = source(&px, w, h, 3);
+    let want = encoded(&src, &encode_params()).unwrap();
+    for keep in [true, false] {
+        let pool = Pool::new(2, keep);
+        let at = pool.0 as usize;
+        std::thread::scope(|scope| {
+            for caller in 0..6 {
+                let (px, want) = (&px, &want);
+                scope.spawn(move || {
+                    let src = source(px, w, h, 3);
+                    let mut p = encode_params();
+                    p.pool = at as *const pnj2k_pool;
+                    for round in 0..4 {
+                        let got = encoded(&src, &p).unwrap();
+                        assert!(got == *want, "caller {caller}, round {round}, kept {keep}");
+                    }
+                });
+            }
+        });
+    }
 }
 
 /// Decoders on more threads than a pool has all decode on it at once, each

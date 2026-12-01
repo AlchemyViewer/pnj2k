@@ -403,6 +403,38 @@ fn decode_takes_threads_and_floating_point() {
     assert_eq!(on_one, floating);
 }
 
+/// An encode writes the same file on every core, its default, as on one
+/// thread or three: lossy and lossless, and as HT code-blocks.
+#[test]
+fn encode_takes_threads() {
+    let dir = scratch("encode-threads");
+    let input = dir.join("in.ppm");
+    let pixels: Vec<u8> = (0..384 * 320 * 3usize)
+        .map(|i| (i * 31 % 251 + i / 768 % 5) as u8)
+        .collect();
+    write_pnm(&input, 384, 320, 3, &pixels);
+    let encode = |name: &str, more: &[&str]| {
+        let output = dir.join(name);
+        let mut args = vec!["encode", path_str(&input), "-o", path_str(&output)];
+        args.extend_from_slice(more);
+        assert_exit(&pnj2k(args), 0);
+        std::fs::read(&output).unwrap()
+    };
+    for (kind, how) in [
+        ("sl", &["--second-life"][..]),
+        ("lossless", &["--second-life", "--lossless"]),
+        ("ht", &["--block-style", "ht", "--layers", "9000,all"]),
+    ] {
+        let by_default = encode(&format!("{kind}.j2c"), how);
+        for threads in ["1", "3", "64"] {
+            let mut with = how.to_vec();
+            with.extend_from_slice(&["--threads", threads]);
+            let got = encode(&format!("{kind}-{threads}.j2c"), &with);
+            assert!(got == by_default, "{kind} on {threads} threads");
+        }
+    }
+}
+
 #[test]
 fn a_truncated_file_decodes_with_a_warning() {
     let dir = scratch("truncated");
@@ -532,6 +564,8 @@ fn bad_arguments_fail_with_exit_code_2() {
         &["decode", j, "-o", png, "--threads", "0"],
         &["decode", j, "-o", png, "--threads", "many"],
         &["decode", j, "-o", png, "--fixed-point"],
+        &["encode", i, "-o", "o.j2c", "--threads", "0"],
+        &["encode", i, "-o", "o.j2c", "--threads", "many"],
         &["encode", i, "-o", "o.j2c", "--rate", "0"],
         &["encode", i, "-o", "o.j2c", "--weighting", "far"],
         &["encode", i, "-o", "o.j2c", "--content", "paint"],

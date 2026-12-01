@@ -868,8 +868,31 @@ pub struct pnj2k_encode_params {
     pub quality_cap: f32,
     /// A `pnj2k_preset`: the parameters the rest change.
     pub preset: u32,
-    /// Must be zero; reserved for a later field.
-    pub reserved: u32,
+    /// Number of encode threads, including the caller.
+    ///
+    /// Other threads read the image in, transform it and code its
+    /// code-blocks beside the caller's. The bytes are those of an encode on
+    /// the caller alone.
+    ///
+    /// What each thread past the first reserves counts against what the
+    /// image allows its tile layouts, 16 bytes a sample and 64 MiB: the
+    /// magnitudes of its largest code-block for one that codes, and the
+    /// wavelet's working memory, a component's samples again, for one that
+    /// transforms. An encode whose layouts come near that is
+    /// `PNJ2K_INVALID_REQUEST` on many threads where it is taken on few.
+    ///
+    /// 0 or 1 uses only the caller. The count is capped at the machine's
+    /// available parallelism, and an encode runs on no more threads than
+    /// its image has work for: a small one on the caller's alone. Threads
+    /// start for each encode unless the `parallel` feature is enabled,
+    /// which retains a pool sized for the last encode.
+    ///
+    /// With `pool` set it is the most of the pool's threads the encode
+    /// spreads over, and 0 is every one of them.
+    ///
+    /// The field was reserved, and zero, before it was this: a program
+    /// built then encodes on its caller's thread, as it did.
+    pub threads: u32,
     /// The codestream's parameters, past the preset's; NULL for the
     /// preset's.
     pub codestream: *const pnj2k_codestream_params,
@@ -877,6 +900,10 @@ pub struct pnj2k_encode_params {
     ///
     /// NULL for a raw codestream.
     pub jp2: *const pnj2k_jp2_params,
+    /// A pool from `pnj2k_pool_new` whose threads the encode spreads over,
+    /// shared with every decode and encode given it; NULL for the encoder's
+    /// own threads. It must stay valid until the encode returns.
+    pub pool: *const crate::pnj2k_pool,
 }
 
 /// An image to encode: rows of interleaved samples.

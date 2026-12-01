@@ -7,10 +7,12 @@ use std::ptr;
 
 use pnj2k::{
     EncodeParams, Encoder, ImageRef,
-    encode::{ComponentRef, ComponentSamples, Components, Content, ImageRef16, Weighting},
+    encode::{
+        ComponentRef, ComponentSamples, Components, Content, Executor, ImageRef16, Weighting,
+    },
 };
 
-use crate::decoder::refuse_allocated;
+use crate::decoder::{Spread, Threads, refuse_allocated};
 use crate::ffi::{
     Allocator, Fail, Handle, Rows, Side, arg, bytes, catch, elements, overlap, read_array, read_in,
     read_known, with, write_known, write_out,
@@ -32,6 +34,8 @@ use crate::types::{
 #[derive(Debug)]
 pub struct pnj2k_encoder {
     encoder: Encoder,
+    /// The threads of its own that its encodes spread over.
+    threads: Threads,
     /// The codestream an encode writes before it is copied into memory
     /// from `alloc`, kept empty between calls for its capacity.
     bytes: Vec<u8>,
@@ -46,6 +50,7 @@ impl Handle for pnj2k_encoder {
 
     fn reset(&mut self) {
         self.encoder = Encoder::new(EncodeParams::second_life());
+        self.threads = Threads::default();
         self.bytes = Vec::new();
     }
 
@@ -84,6 +89,7 @@ pub unsafe extern "C" fn pnj2k_encoder_new(alloc: *const pnj2k_allocator) -> *mu
         let alloc = unsafe { Allocator::from_caller(alloc) }.ok()?;
         Some(Box::into_raw(Box::new(pnj2k_encoder {
             encoder: Encoder::new(EncodeParams::second_life()),
+            threads: Threads::default(),
             bytes: Vec::new(),
             alloc,
             error: CString::default(),
@@ -134,19 +140,25 @@ pub unsafe extern "C" fn pnj2k_encoder_last_error(enc: *const pnj2k_encoder) -> 
 const MAX_RATE: f32 = 1.0;
 
 /// The parameters `params` describes, or Part 1's defaults where it is
-/// NULL.
+/// NULL, and the threads it asks the encode to spread over: the caller's
+/// alone where it is NULL.
 ///
 /// # Safety
 ///
-/// As `read_in`; `params->comment` is NULL or a NUL-terminated string, and
+/// As `read_in`; `params->comment` is NULL or a NUL-terminated string,
 /// `params->codestream` and `params->jp2` are NULL or point to structs as
-/// their documentation says.
-unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodeParams, Fail> {
+/// their documentation says, and `params->pool` is NULL or a pool that
+/// lives for `'a`.
+unsafe fn encode_params<'a>(
+    params: *const pnj2k_encode_params,
+) -> Result<(EncodeParams, Spread<'a>), Fail> {
     if params.is_null() {
-        return Ok(EncodeParams::new());
+        return Ok((EncodeParams::new(), Spread::new(0, None)));
     }
     // SAFETY: as this function's contract.
     let p = unsafe { read_in(params) }?;
+    // SAFETY: as this function's contract.
+    let over = Spread::new(p.threads, unsafe { p.pool.as_ref() });
     let mut e = match p.preset {
         0 => EncodeParams::builder(),
         1 => EncodeParams::second_life().into_builder(),
@@ -228,7 +240,7 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
         // SAFETY: as this function's contract.
         e = e.jp2(unsafe { params::jp2(&j) }?);
     }
-    Ok(e.build()?)
+    Ok((e.build()?, over))
 }
 
 /// Encodes `image` with `params` and writes the codestream to `out`.
@@ -236,6 +248,9 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
 /// NULL `params` selects the defaults. The encoder's allocator supplies
 /// the buffer, which `pnj2k_buffer_free` releases. Sets `data`, `len`,
 /// `capacity`, `release` and `release_user`. `enc` stores any error message.
+///
+/// The encode runs on the caller's thread, and on others beside it where
+/// `params->threads` or `params->pool` asks: to the same bytes.
 ///
 /// `out` is checked first. If both `data` and `release` are set, it still
 /// holds library-owned bytes and the call returns `PNJ2K_INVALID_ARGUMENT`.
@@ -248,8 +263,9 @@ unsafe fn encode_params(params: *const pnj2k_encode_params) -> Result<EncodePara
 /// thread is using; `image` is NULL or points to a `pnj2k_source` whose
 /// `struct_size` is set and whose `pixels` are `size` readable bytes;
 /// `params` is NULL or points to a `pnj2k_encode_params` whose
-/// `struct_size` is set and whose `comment` is NULL or NUL-terminated; `out`
-/// is NULL or points to a `pnj2k_buffer` whose `struct_size` is set.
+/// `struct_size` is set, whose `comment` is NULL or NUL-terminated and whose
+/// `pool` is NULL or a pool from `pnj2k_pool_new`; `out` is NULL or points
+/// to a `pnj2k_buffer` whose `struct_size` is set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_encode(
     enc: *mut pnj2k_encoder,
@@ -270,17 +286,23 @@ pub unsafe extern "C" fn pnj2k_encode(
                 ));
             }
             let src = read_in(image)?;
-            let params = encode_params(params)?;
+            let (params, over) = encode_params(params)?;
             let pixels = bytes(src.pixels, src.size)?;
             if matches!(src.bits, 0 | 8) {
                 let img = image_ref(&src, pixels)?;
-                return encode_with(e, params, out, |enc, bytes| enc.encode_into(&img, bytes));
+                return encode_with(e, params, over, out, |enc, on, bytes| match on {
+                    Some(on) => enc.on(on).encode_into(&img, bytes),
+                    None => enc.encode_into(&img, bytes),
+                });
             }
             // Rows of `uint16_t`, one component of `bits` a channel.
             let (samples, stride, channels) = deep_rows(&src, pixels)?;
             let img = ImageRef16::new(&samples, src.width, src.height, stride, channels)
                 .precision(src.bits as u8);
-            encode_with(e, params, out, |enc, bytes| enc.encode16_into(&img, bytes))
+            encode_with(e, params, over, out, |enc, on, bytes| match on {
+                Some(on) => enc.on(on).encode16_into(&img, bytes),
+                None => enc.encode16_into(&img, bytes),
+            })
         })
     }
 }
@@ -384,7 +406,7 @@ pub unsafe extern "C" fn pnj2k_encode_components(
                 ));
             }
             let img = read_in(image)?;
-            let params = encode_params(params)?;
+            let (params, over) = encode_params(params)?;
             let sources = read_array(img.components, img.count)?;
             if sources.is_empty() {
                 return Err(arg("pnj2k_components holds no component"));
@@ -394,8 +416,9 @@ pub unsafe extern "C" fn pnj2k_encode_components(
                 .map(|c| component_ref(c))
                 .collect::<Result<Vec<_>, Fail>>()?;
             let image = Components::new(img.width, img.height, &refs).offset(img.x0, img.y0);
-            encode_with(e, params, out, |enc, bytes| {
-                enc.encode_components_into(&image, bytes)
+            encode_with(e, params, over, out, |enc, on, bytes| match on {
+                Some(on) => enc.on(on).encode_components_into(&image, bytes),
+                None => enc.encode_components_into(&image, bytes),
             })
         })
     }
@@ -486,7 +509,8 @@ fn image_ref<'a>(src: &pnj2k_source, pixels: &'a [u8]) -> Result<ImageRef<'a>, F
 
 /// Encodes with `params` what `encode` gives the encoder, into the
 /// encoder's own buffer, then into memory from its allocator, described in
-/// `out`.
+/// `out`. `encode` is handed the executor of the threads `over` asks for,
+/// where those are more than the caller's.
 ///
 /// # Safety
 ///
@@ -494,11 +518,14 @@ fn image_ref<'a>(src: &pnj2k_source, pixels: &'a [u8]) -> Result<ImageRef<'a>, F
 unsafe fn encode_with(
     e: &mut pnj2k_encoder,
     params: EncodeParams,
+    over: Spread<'_>,
     out: *mut pnj2k_buffer,
-    encode: impl FnOnce(&mut Encoder, &mut Vec<u8>) -> Result<(), pnj2k::Error>,
+    encode: impl FnOnce(&mut Encoder, Option<&dyn Executor>, &mut Vec<u8>) -> Result<(), pnj2k::Error>,
 ) -> Result<(), Fail> {
     e.encoder.set_params(params);
-    let encoded = encode(&mut e.encoder, &mut e.bytes);
+    let mut share = None;
+    let executor = e.threads.executor(over, &mut share);
+    let encoded = encode(&mut e.encoder, executor, &mut e.bytes);
     // SAFETY: as this function's contract.
     let handed = encoded
         .map_err(Fail::from)

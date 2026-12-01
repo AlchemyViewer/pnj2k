@@ -53,7 +53,8 @@ impl pnj2k_decoder {
     }
 }
 
-/// The threads a decoder spreads its decodes over.
+/// The threads a decoder spreads its decodes over, or an encoder its
+/// encodes.
 #[derive(Debug, Default)]
 pub(crate) struct Threads {
     /// A pool of the threads the last decode spread over asked for.
@@ -112,13 +113,21 @@ impl Threads {
     }
 }
 
-/// The threads a caller asks a decode to spread over.
+/// The threads a caller asks a decode or an encode to spread over.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Spread<'a> {
     /// How many, the caller's among them; of a pool, 0 for all of its.
     threads: u32,
     /// The pool whose threads they are, rather than the decoder's own.
     pool: Option<&'a pnj2k_pool>,
+}
+
+impl<'a> Spread<'a> {
+    /// `threads` threads, the caller's among them, of `pool` where one is
+    /// given, 0 then for all of its.
+    pub(crate) fn new(threads: u32, pool: Option<&'a pnj2k_pool>) -> Self {
+        Self { threads, pool }
+    }
 }
 
 impl Handle for pnj2k_decoder {

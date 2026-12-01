@@ -268,10 +268,11 @@ static void test_layout(void) {
     LAYOUT_FIELD(pnj2k_encode_params, rate, 40);
     LAYOUT_FIELD(pnj2k_encode_params, quality_cap, 44);
     LAYOUT_FIELD(pnj2k_encode_params, preset, 48);
-    LAYOUT_FIELD(pnj2k_encode_params, reserved, 52);
+    LAYOUT_FIELD(pnj2k_encode_params, threads, 52);
     LAYOUT_FIELD(pnj2k_encode_params, codestream, 56);
     LAYOUT_FIELD(pnj2k_encode_params, jp2, 64);
-    LAYOUT_END(pnj2k_encode_params, 72);
+    LAYOUT_FIELD(pnj2k_encode_params, pool, 72);
+    LAYOUT_END(pnj2k_encode_params, 80);
 
     LAYOUT_FIELD(pnj2k_source, struct_size, 0);
     LAYOUT_FIELD(pnj2k_source, pixels, 8);
@@ -854,6 +855,32 @@ static void test_encode(void) {
     params.comment = "caf\xE9";
     CHECK(pnj2k_encode(enc, &src, &params, &out) == PNJ2K_INVALID_ARGUMENT);
     CHECK(out.data == NULL);
+
+    /* Spread over threads, the encoder's own and then a pool's, an encode
+     * gives the bytes it gives on its caller's thread. */
+    params.comment = NULL;
+    {
+        pnj2k_buffer alone, spread;
+        pnj2k_pool *pool = pnj2k_pool_new(2);
+        memset(&alone, 0, sizeof alone);
+        alone.struct_size = sizeof alone;
+        memset(&spread, 0, sizeof spread);
+        spread.struct_size = sizeof spread;
+        CHECK(pool != NULL);
+        CHECK(pnj2k_encode(enc, &src, &params, &alone) == PNJ2K_OK);
+        params.threads = 4;
+        CHECK(pnj2k_encode(enc, &src, &params, &spread) == PNJ2K_OK);
+        CHECK(spread.len == alone.len && memcmp(spread.data, alone.data, alone.len) == 0);
+        pnj2k_buffer_free(&spread);
+        params.threads = 0;
+        params.pool = pool;
+        CHECK(pnj2k_encode(enc, &src, &params, &spread) == PNJ2K_OK);
+        CHECK(spread.len == alone.len && memcmp(spread.data, alone.data, alone.len) == 0);
+        pnj2k_buffer_free(&spread);
+        params.pool = NULL;
+        pnj2k_buffer_free(&alone);
+        pnj2k_pool_free(pool);
+    }
 
     /* Half the size, in linear light. */
     memset(&image, 0, sizeof image);

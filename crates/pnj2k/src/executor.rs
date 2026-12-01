@@ -1,4 +1,4 @@
-//! Threads a decode spreads its code-blocks over: the [`Executor`] trait, an
+//! Threads a decode or an encode spreads over: the [`Executor`] trait, an
 //! implementation on scoped threads with no dependency, and, behind the
 //! `parallel` feature, those on rayon's thread pools: one pool, and
 //! several as a group each.
@@ -6,7 +6,8 @@
 #[cfg(feature = "parallel")]
 use std::borrow::Borrow;
 
-/// Runs jobs for [`DecodeRequest::executor`](crate::DecodeRequest::executor).
+/// Runs jobs for [`DecodeRequest::executor`](crate::DecodeRequest::executor)
+/// and [`Encoder::on`](crate::Encoder::on).
 ///
 /// A decode submits up to [`threads`](Self::threads) jobs per tile, fewer
 /// for tiles with little code-block work. One runs the inverse
@@ -25,6 +26,21 @@ use std::borrow::Borrow;
 /// Jobs may run concurrently or in sequence. Workers wait for work only
 /// while the transform job runs. If the executor runs a worker first, that
 /// worker decodes what it can and returns. The transform handles the rest.
+///
+/// An encode submits up to three sets of jobs per tile, one after
+/// another: to read the rows of interleaved pixels in and take them
+/// through the colour transform, to transform each component by its
+/// wavelet, and to quantise and code the code-blocks. Each set is of up to
+/// [`threads`](Self::threads) jobs, of fewer where the tile has little for
+/// them, and a small tile is encoded on the caller's thread with no job
+/// submitted. The bytes do not depend on the executor, thread count or job
+/// order; what the threads reserve counts against what the image allows
+/// its tile layouts ([`Encoder::on`](crate::Encoder::on)), by the jobs
+/// [`threads`](Self::threads) gives the tile. An encode's jobs wait for
+/// nothing: each takes what is left to
+/// do, so that any one of them, run alone, does it all. An encode takes no
+/// account of [`groups`](Self::groups), and its jobs go to
+/// [`run`](Self::run).
 ///
 /// # Examples
 ///
@@ -53,9 +69,10 @@ use std::borrow::Borrow;
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
 pub trait Executor: Sync {
-    /// How many jobs it runs at once: the threads a decode spreads over.
+    /// How many jobs it runs at once: the threads a decode or an encode
+    /// spreads over.
     ///
-    /// A decode with one thread runs on the caller's alone.
+    /// A decode or an encode with one thread runs on the caller's alone.
     fn threads(&self) -> usize;
 
     /// How many groups its threads fall into, the threads of a group
@@ -125,6 +142,8 @@ pub trait Executor: Sync {
     ///
     /// A decode whose executor returns with a job not run, or not run to
     /// its end, fails with [`Error::InvalidRequest`](crate::Error::InvalidRequest).
+    /// So does an encode whose executor returns with work left that no job
+    /// was run to do.
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync));
 
     /// Runs `job(0)` to `job(count - 1)` as [`run`](Self::run) does, every
@@ -149,15 +168,16 @@ pub trait Executor: Sync {
 /// Starts scoped threads for each set of jobs using [`std::thread::scope`].
 ///
 /// A decode hands it a set of jobs for each tile, or one set for an image
-/// of many tiles. The first job runs on the caller's thread; other jobs
-/// get their own threads. Starting threads costs allocations and tens of
-/// microseconds, so small tiles run on fewer threads, perhaps the caller's
-/// alone.
+/// of many tiles, and an encode up to three sets for each tile. The first
+/// job runs on the caller's thread; other jobs get their own threads.
+/// Starting threads costs allocations and tens of microseconds, so small
+/// tiles run on fewer threads, perhaps the caller's alone.
 /// A persistent pool, such as rayon with the `parallel` feature, avoids
 /// this startup cost.
 ///
 /// A job whose thread the system refuses to start runs on the caller's
-/// thread instead, so a decode short of threads is slower, never failed.
+/// thread instead, so a decode or an encode short of threads is slower,
+/// never failed.
 ///
 /// # Examples
 ///
@@ -181,7 +201,8 @@ impl ScopedThreads {
         }
     }
 
-    /// How many threads a decode spreads over, the caller's among them.
+    /// How many threads a decode or an encode spreads over, the caller's
+    /// among them.
     #[must_use]
     pub fn threads(&self) -> usize {
         self.threads

@@ -13,8 +13,9 @@ The crate root holds what a decode or an encode begins with: `Decoder`,
 `Info`, `Component`, `Comment`, `Progression`, `probe`, `Error`,
 `Warning`, `Mode` and `Limits`. The other items named below are in three
 modules: `decode`, what a decode gives and the executors it runs on;
-`encode`, an encode's parameters and its images beyond 8-bit pixels; and
-`jp2`, the metadata of JP2 and JPH files as read and as written.
+`encode`, an encode's parameters, its images beyond 8-bit pixels and the
+same executors; and `jp2`, the metadata of JP2 and JPH files as read and
+as written.
 
 ### Decoder
 
@@ -158,6 +159,27 @@ modules: `decode`, what a decode gives and the executors it runs on;
 
 ### Encoder
 
+- `Encoder::on` spreads an encode over the threads of an `Executor`, the
+  ones a decode takes, which `encode` names as `decode` does, with
+  `ScopedThreads`. It gives a `Threaded` encoder with the encoder's own
+  methods, whose bytes are those of an encode on one thread:
+  on any executor, any number of threads and whatever order its jobs run
+  in. A tile's rows are read in and taken through the colour transform,
+  its components are transformed and its code-blocks are quantised and
+  coded on the threads, each step on as many as it has work for; a
+  resize, the layers' allocation and the writing of the codestream stay
+  on the caller's thread, and a colour image of about a hundred pixels a
+  side is encoded there whole. Textures of a megapixel under Second
+  Life's profile encode 2.8, 3.8 to 4.0 and 4.3 to 4.7 times as fast on
+  4, 8 and 16 threads, and lossless 3.1, 4.6 to 4.7 and 5.6 to 5.9
+  times, the more on threads kept in a pool: on sixteen, two fifths of
+  what is left is the layers' allocation. A thread that is refused its
+  memory fails the encode with `Error::OutOfMemory`. What each thread
+  past the first reserves, the magnitudes of the largest code-block and
+  the wavelet's working memory, counts against what the image allows its
+  tile layouts, so an encode whose layouts come near that is refused on
+  many threads where it is taken on few, and one thread counts what it
+  did: sixteen add 8 MiB to a megapixel texture's count, of 112 MiB.
 - HT code-blocks of up to 64x64 samples are coded with vector code, to
   the bytes the code without gives.
 - Under a size or a slope, an HT code-block of a one-tile image is coded
@@ -201,8 +223,8 @@ modules: `decode`, what a decode gives and the executors it runs on;
   out of proportion to the image, before a sample is read: packets, tile
   layouts, the sizings the layers' allocation takes, counted as it runs,
   and a region's rectangles. Memory the system refuses for an encode's
-  planes, transform, resize, region masks and tile layouts is
-  `Error::OutOfMemory`.
+  planes, transform, resize, region masks, tile layouts and the
+  magnitudes of its largest code-block is `Error::OutOfMemory`.
 - Quality layer byte targets count codestream headers and packet data.
   Required headers, empty packets or earlier layers can exceed a target;
   JP2 boxes are additional. Passes are cut at exact lengths and allocated
@@ -287,6 +309,14 @@ modules: `decode`, what a decode gives and the executors it runs on;
 - `PNJ2K_BLOCK_HT` codes HT code-blocks, written over several layers as
   `pnj2k_codestream_params.ht_sets` says: one HT set to a code-block or
   several (`pnj2k_ht_sets`).
+- An encode spread over `pnj2k_encode_params.threads` threads, which the
+  `parallel` feature keeps in a pool per encoder, or over a pool's that
+  it shares with decodes and other encodes (`pnj2k_encode_params.pool`),
+  to the bytes of an encode on the caller's thread. `threads` takes the
+  four bytes that were reserved and zero, and `pool` is at the struct's
+  end, so the ABI is 6 still: a program built before them encodes on its
+  caller's thread as it did. An encode that its threads' working memory
+  takes past what its image allows is `PNJ2K_INVALID_REQUEST`.
 
 ### Command-line tool
 
@@ -307,6 +337,7 @@ modules: `decode`, what a decode gives and the executors it runs on;
 - `pnj2k encode`, from PNG, PGM, PPM or PAM images of 8 or 16 bits per
   sample, or PGX components, to codestreams or JP2 files, with Part 1's
   defaults or Second Life's upload profile (`--second-life`) and every
-  encoder parameter.
+  encoder parameter, on every core unless `--threads` says otherwise, to
+  the same file on any number.
 - Exit code 1 for a file that could not be read, parsed, decoded, encoded
   or written, and 2 for a usage error.

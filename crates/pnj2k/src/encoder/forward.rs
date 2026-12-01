@@ -227,36 +227,68 @@ impl Forward {
     }
 }
 
-impl<T: Lifting> Scratch<T> {
-    /// Makes room for what `levels` levels of tile-component `rect` take:
-    /// the halves of the longest row, with their reflected samples, and
-    /// the halves' rows of the largest column pass, so that no level's
-    /// resize allocates.
-    fn reserve(&mut self, rect: Rect, levels: u8) -> Result<(), Error> {
-        let (mut lo, mut hi, mut rows_lo, mut rows_hi) = (0, 0, 0, 0);
-        for j in 0..levels {
-            let r = rect_at_level(rect, u32::from(j));
-            let (rw, rh) = (r.width() as usize, r.height() as usize);
-            if rw == 0 || rh == 0 {
-                break;
-            }
-            if rw >= 2 {
-                let (nl, nh) = halves(rw, r.x0 % 2 == 1);
-                lo = lo.max(nl + 2);
-                hi = hi.max(nh + 2);
-            }
-            if rh >= 2 {
-                let (nl, nh) = halves(rh, r.y0 % 2 == 1);
-                rows_lo = rows_lo.max(nl * rw);
-                rows_hi = rows_hi.max(nh * rw);
-            }
+/// The samples of working memory `levels` levels of tile-component `rect`
+/// take: the halves of the longest row, with their reflected samples, and
+/// the halves' rows of the largest column pass.
+fn needs(rect: Rect, levels: u8) -> [usize; 4] {
+    let (mut lo, mut hi, mut rows_lo, mut rows_hi) = (0, 0, 0, 0);
+    for j in 0..levels {
+        let r = rect_at_level(rect, u32::from(j));
+        let (rw, rh) = (r.width() as usize, r.height() as usize);
+        if rw == 0 || rh == 0 {
+            break;
         }
+        if rw >= 2 {
+            let (nl, nh) = halves(rw, r.x0 % 2 == 1);
+            lo = lo.max(nl + 2);
+            hi = hi.max(nh + 2);
+        }
+        if rh >= 2 {
+            let (nl, nh) = halves(rh, r.y0 % 2 == 1);
+            rows_lo = rows_lo.max(nl * rw);
+            rows_hi = rows_hi.max(nh * rw);
+        }
+    }
+    [lo, hi, rows_lo, rows_hi]
+}
+
+/// The samples of working memory the transform of tile-component `rect`
+/// by `levels` levels reserves: as many again as the component has, and
+/// its longest row's. What an encode counts for a thread that transforms
+/// ([`Forward::run`] reserves the same).
+pub(crate) fn working_samples(rect: Rect, levels: u8) -> u64 {
+    needs(rect, levels).iter().map(|&n| n as u64).sum()
+}
+
+impl<T: Lifting> Scratch<T> {
+    /// Makes room for what `levels` levels of tile-component `rect` take
+    /// ([`needs`]), so that no level's resize allocates.
+    fn reserve(&mut self, rect: Rect, levels: u8) -> Result<(), Error> {
+        let [lo, hi, rows_lo, rows_hi] = needs(rect, levels);
         let room = |v: &mut Vec<T>, n: usize| v.try_reserve(n.saturating_sub(v.len()));
         room(&mut self.lo, lo)?;
         room(&mut self.hi, hi)?;
         room(&mut self.rows_lo, rows_lo)?;
         room(&mut self.rows_hi, rows_hi)?;
         Ok(())
+    }
+
+    /// The bytes it holds, for the tests.
+    #[cfg(test)]
+    fn held(&self) -> u64 {
+        let all = self.lo.capacity()
+            + self.hi.capacity()
+            + self.rows_lo.capacity()
+            + self.rows_hi.capacity();
+        (all * size_of::<T>()) as u64
+    }
+}
+
+impl Forward {
+    /// The bytes of working memory it holds, for the tests.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> u64 {
+        self.f.held() + self.i.held() + self.w.held() + self.d.held() + self.l.held()
     }
 }
 

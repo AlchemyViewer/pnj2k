@@ -172,11 +172,7 @@ unsafe impl Plain for pnj2k_image {
     }
 }
 // SAFETY: raw pointers, integers and floats.
-unsafe impl Plain for pnj2k_encode_params {
-    fn reserved_zero(&self) -> bool {
-        self.reserved == 0
-    }
-}
+unsafe impl Plain for pnj2k_encode_params {}
 // SAFETY: a raw pointer and integers.
 unsafe impl Plain for pnj2k_source {}
 // SAFETY: a raw pointer and integers.

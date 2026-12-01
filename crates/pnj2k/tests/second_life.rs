@@ -9,10 +9,13 @@
 //!
 //! With `PNJ2K_SECOND_LIFE_RECORD` set, the test prints the table instead
 //! of checking it.
+//!
+//! An encode spread over threads is held to the same table: the bytes do
+//! not turn on where an encode runs.
 
 use pnj2k::{
     EncodeParams, Encoder, ImageRef,
-    encode::{Content, EncodeParamsBuilder, Weighting},
+    encode::{Content, EncodeParamsBuilder, Executor, ScopedThreads, Weighting},
 };
 
 /// What a generated image's last channel holds, when it has 2 or 4.
@@ -277,6 +280,25 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 #[test]
 fn second_life_codestreams_are_unchanged() {
+    unchanged(None);
+}
+
+/// Spread over threads, the preset's codestreams are the same bytes: on
+/// threads started for each encode, three and then as many as sixteen, the
+/// larger images coded on them and the small ones on the caller's.
+#[test]
+fn second_life_codestreams_are_unchanged_on_threads() {
+    if std::env::var_os("PNJ2K_SECOND_LIFE_RECORD").is_some() {
+        return;
+    }
+    unchanged(Some(&ScopedThreads::new(3)));
+    unchanged(Some(&ScopedThreads::new(16)));
+}
+
+/// Encodes every case, on `executor`'s threads where one is given, and
+/// holds each to its digest, or prints the table where it is being
+/// recorded.
+fn unchanged(executor: Option<&dyn Executor>) {
     let record = std::env::var_os("PNJ2K_SECOND_LIFE_RECORD").is_some();
     let mut wrong = Vec::new();
     let cases = cases();
@@ -292,9 +314,12 @@ fn second_life_codestreams_are_unchanged() {
             (c.w * u32::from(c.channels)) as usize,
             c.channels,
         );
-        let bytes = Encoder::new(c.params.clone())
-            .encode(&img)
-            .unwrap_or_else(|e| panic!("{}: {e}", c.name));
+        let mut encoder = Encoder::new(c.params.clone());
+        let bytes = match executor {
+            Some(executor) => encoder.on(executor).encode(&img),
+            None => encoder.encode(&img),
+        }
+        .unwrap_or_else(|e| panic!("{}: {e}", c.name));
         let got = (bytes.len(), fnv1a(&bytes));
         if record {
             println!("    ({:?}, {}, {:#018x}),", c.name, got.0, got.1);

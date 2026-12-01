@@ -2,14 +2,15 @@
 //! JP2 file, with Part 1's defaults or Second Life's upload profile.
 
 use std::fmt::Write as _;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use pnj2k::{
     Codestream, EncodeParams, Encoder, ImageRef, Mode, Progression,
     encode::{
         BlockStyle, ComponentRef, ComponentSamples, Components, Content, HtSets, ImageRef16, Layer,
-        Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation,
-        TileParts, Tiles, Weighting,
+        Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, ScopedThreads,
+        TileAllocation, TileParts, Tiles, Weighting,
     },
     jp2::{Colour, Jp2},
 };
@@ -202,6 +203,10 @@ pub(crate) struct EncodeArgs {
     /// FILE.
     #[arg(long, value_name = "FILE")]
     icc: Option<PathBuf>,
+    /// Encode on N threads. By default, as many as the machine runs at
+    /// once; the file is the same on any number.
+    #[arg(long, value_name = "N")]
+    threads: Option<NonZeroUsize>,
 }
 
 /// What the image holds.
@@ -783,6 +788,13 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
     let source = read_source(args)?;
     let (x0, y0) = args.origin.unwrap_or((0, 0));
     let mut encoder = Encoder::new(EncodeParams::new());
+    // On every core unless told, as a decode is: the encoder takes no
+    // more of them than the image has work for.
+    let threads = args
+        .threads
+        .or_else(|| std::thread::available_parallelism().ok())
+        .map_or(1, NonZeroUsize::get);
+    let executor = ScopedThreads::new(threads);
     let (bytes, read) = match &source {
         Source::Raster(path, image) => {
             // Bit rates are of the image as coded, so after any resize.
@@ -790,6 +802,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             let area = u64::from(w) * u64::from(h);
             encoder.set_params(params(args, path, area, jp2)?);
             let n = usize::from(image.channels);
+            let mut encoder = encoder.on(&executor);
             let encoded = match &image.samples {
                 InputSamples::U8(px) => encoder.encode(
                     &ImageRef::new(
@@ -866,6 +879,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             }
             let first = &args.component[0];
             let encoded = encoder
+                .on(&executor)
                 .encode_components(&Components::new(w, h, &refs).offset(x0, y0))
                 .map_err(|e| Failure::codec(first, "cannot encode", &e))?;
             let read = format!(

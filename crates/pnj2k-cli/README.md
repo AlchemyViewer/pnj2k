@@ -215,6 +215,12 @@ What the image is and how it is weighed:
   ISO/IEC 8859-15 (Latin-9) as its registration says: at most 65,531
   characters, each one Latin-9 has, or the encode fails as a usage error.
   Repeat it for more comments.
+- `--threads N` encodes on N threads. By default an encode takes as many
+  as the machine runs at once, and no more of them than the image has work
+  for; the file is the same, byte for byte, on any number. What the
+  threads keep counts against what the image allows its parameters, so
+  code-blocks or precincts of a few samples that one thread takes may be
+  refused on many: the message says so, and `--threads 1` takes them.
 
 How it is coded:
 

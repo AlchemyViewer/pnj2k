@@ -1,4 +1,5 @@
-//! Pools of threads that decoders share, and a decode's share of one.
+//! Pools of threads that decoders and encoders share, and a decode's or
+//! an encode's share of one.
 
 use std::ptr;
 use std::sync::OnceLock;
@@ -16,12 +17,14 @@ pub(crate) fn most() -> usize {
     *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
-/// A pool of threads that any number of decoders decode on at once.
+/// A pool of threads that any number of decoders decode on at once, and
+/// encoders encode on.
 ///
-/// Decodes given one pool share its threads between them, where decoders
-/// with threads of their own would each run as many as their decodes ask
-/// for. An opaque handle: any number of threads may decode on it at once,
-/// and it is freed once, on any thread, with `pnj2k_pool_free`.
+/// Decodes and encodes given one pool share its threads between them, where
+/// decoders and encoders with threads of their own would each run as many
+/// as their calls ask for. An opaque handle: any number of threads may
+/// decode and encode on it at once, and it is freed once, on any thread,
+/// with `pnj2k_pool_free`.
 #[derive(Debug)]
 pub struct pnj2k_pool {
     /// The most threads a decode on the pool spreads over.
@@ -155,15 +158,16 @@ impl Executor for Share<'_> {
     }
 }
 
-/// Makes a pool of `threads` threads for decodes to share: as many as the
-/// machine runs at once for 0, and never more than that.
+/// Makes a pool of `threads` threads for decodes and encodes to share: as
+/// many as the machine runs at once for 0, and never more than that.
 ///
-/// A decode whose `pnj2k_decode_params.pool` names the pool spreads over
-/// the pool's threads rather than its decoder's own, so that decoders on
-/// many threads run no more threads between them than the pool has. With
-/// the crate's `parallel` feature the pool keeps its threads, and decodes
-/// that find them busy wait their turn. Without it the pool starts threads
-/// for each decode, as a decoder does, and a decode that finds them all
+/// A decode whose `pnj2k_decode_params.pool` names the pool, or an encode
+/// whose `pnj2k_encode_params.pool` does, spreads over the pool's threads
+/// rather than its decoder's or encoder's own, so that decoders and
+/// encoders on many threads run no more threads between them than the pool
+/// has. With the crate's `parallel` feature the pool keeps its threads, and
+/// calls that find them busy wait their turn. Without it the pool starts
+/// threads for each call, as a decoder does, and a call that finds them all
 /// taken runs on its caller's thread.
 ///
 /// Never NULL; running out of memory aborts. Free it with
@@ -181,7 +185,8 @@ pub extern "C" fn pnj2k_pool_new(threads: u32) -> *mut pnj2k_pool {
     .unwrap_or(ptr::null_mut())
 }
 
-/// The most threads a decode on `pool` spreads over; 0 for NULL.
+/// The most threads a decode or an encode on `pool` spreads over; 0 for
+/// NULL.
 ///
 /// # Safety
 ///
@@ -192,13 +197,13 @@ pub unsafe extern "C" fn pnj2k_pool_threads(pool: *const pnj2k_pool) -> u32 {
     unsafe { pool.as_ref() }.map_or(0, |p| u32::try_from(p.threads).unwrap_or(u32::MAX))
 }
 
-/// Frees a pool, on any thread, once no decode given it runs. NULL is
-/// ignored.
+/// Frees a pool, on any thread, once no decode or encode given it runs.
+/// NULL is ignored.
 ///
 /// # Safety
 ///
-/// `pool` is NULL or a pool from `pnj2k_pool_new` that no decode is using,
-/// not used again.
+/// `pool` is NULL or a pool from `pnj2k_pool_new` that no decode or encode
+/// is using, not used again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_pool_free(pool: *mut pnj2k_pool) {
     if !pool.is_null() {

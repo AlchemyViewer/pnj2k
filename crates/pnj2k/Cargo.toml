@@ -18,7 +18,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 # What an encode made, and switches for measuring the encoder: for the
 # repository's own tools, outside semantic versioning.
 unstable-measure = []
-# An Executor on rayon's thread pools, for decodes spread over threads.
+# An Executor on rayon's thread pools, for decodes and encodes spread over
+# threads.
 parallel = ["dep:rayon"]
 
 [dependencies]

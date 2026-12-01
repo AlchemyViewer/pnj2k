@@ -1452,3 +1452,90 @@ fn sets_outside_the_window_are_not_coded() {
         }
     }
 }
+
+/// The least slope an HT block's coding went on past is the highest stop
+/// that codes it the same, as it is for a block of the arithmetic coder:
+/// under any stop up to it the bytes, the cuts and the sets' values are
+/// those it has, and under any above it coding stops at a set before.
+#[test]
+fn a_stop_up_to_the_least_slope_past_codes_the_sets_the_same() {
+    let mut rng = Rng(23);
+    let mut stops = 0;
+    for round in 0..60 {
+        let (w, h) = (1 + rng.below(40) as usize, 1 + rng.below(40) as usize);
+        let bits = 2 + rng.below(12) as u32;
+        let sparse = 1 + rng.below(3);
+        let data = block(&mut rng, w, h, bits, sparse);
+        let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+        let planes = 32 - or.leading_zeros();
+        if planes == 0 {
+            continue;
+        }
+        let within = match round % 3 {
+            0 => EVERY,
+            1 => Sets {
+                first: 1,
+                last: u32::MAX,
+                refined: true,
+            },
+            _ => Sets {
+                first: 0,
+                last: planes / 2,
+                refined: round % 2 == 0,
+            },
+        };
+        let code = |stop: f64| {
+            let job = Job {
+                stop,
+                weight: 0.25,
+                ..job(&data, w, h, planes)
+            };
+            let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+            let least = Coder::default().code(
+                &job,
+                false,
+                within,
+                round % 2 == 0,
+                &mut out,
+                &mut passes,
+                &mut sets,
+            );
+            let passes: Vec<(u32, u64)> =
+                passes.iter().map(|p| (p.len, p.gain.to_bits())).collect();
+            (out, passes, sets, least)
+        };
+        let (mut stop, mut was) = (0.0, code(0.0));
+        for step in 0..6 {
+            if !was.3.is_finite() {
+                let any = code(1e12);
+                assert_eq!((&any.0, &any.1, &any.2), (&was.0, &was.1, &was.2));
+                break;
+            }
+            // At the least slope, just under it, then past it.
+            let f = [1.0, 0.75, 1.5, 0.999, 1.001, 4.0][step];
+            let next = (was.3 * f).max(stop);
+            let now = code(next);
+            if next <= was.3 {
+                assert_eq!(
+                    (&now.0, &now.1, &now.2),
+                    (&was.0, &was.1, &was.2),
+                    "round {round}: stop {stop} to {next}, least {}",
+                    was.3
+                );
+                assert_eq!(now.3.to_bits(), was.3.to_bits());
+            } else {
+                assert!(
+                    now.1.len() < was.1.len(),
+                    "round {round}: stop {stop} to {next} past the least slope {} codes {} cuts \
+                     of {}",
+                    was.3,
+                    now.1.len(),
+                    was.1.len()
+                );
+                stops += 1;
+            }
+            (stop, was) = (next, now);
+        }
+    }
+    assert!(stops > 50, "{stops} stops");
+}

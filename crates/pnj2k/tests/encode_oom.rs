@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pnj2k::{
     EncodeParams, Encoder, Error, ImageRef,
-    encode::{Content, Roi, resize},
+    encode::{Content, Roi, ScopedThreads, resize},
 };
 
 struct Failing;
@@ -75,6 +75,9 @@ const HEIGHT: u32 = 89;
 const PIXELS: usize = WIDTH as usize * HEIGHT as usize;
 /// The size a resize makes of the image.
 const RESIZED: (u32, u32) = (61, 131);
+/// An image whose components have the samples a thread is given one to
+/// transform for: 2^17 and a few more.
+const LARGER: (u32, u32) = (449, 293);
 
 /// The parameters of a case's encode, and the bytes of the allocation it
 /// fails; `None` for a case of [`resize`].
@@ -120,6 +123,25 @@ fn case(name: &str) -> (Option<EncodeParams>, usize) {
             lossless.levels(0).code_blocks(4, 4),
             WIDTH.div_ceil(4) as usize * HEIGHT.div_ceil(4) as usize * 4 * 44,
         ),
+        // The magnitudes of the largest code-block, 173 by 4 samples:
+        // those of the caller's thread, and those of the first of three
+        // threads to ask for its own, in an encode spread over them. They
+        // are what an encode counts, against what its image allows, for
+        // each thread past the first that codes code-blocks.
+        "block" | "worker" => (
+            lossless.levels(0).code_blocks(1024, 4),
+            WIDTH as usize * 4 * size_of::<u32>(),
+        ),
+        // The transform's working memory of the first of three threads to
+        // ask for its own, in an encode of a larger image that gives each
+        // a component to transform: the low-pass rows of the first
+        // level's column pass, as `columns` has them. An encode counts a
+        // thread's working memory, this allocation and three with it, for
+        // each thread past the first that transforms.
+        "worker_columns" => (
+            lossless,
+            LARGER.1.div_ceil(2) as usize * LARGER.0 as usize * size_of::<i16>(),
+        ),
         "resize" | "resize_linear" => {
             let size = if name == "resize" {
                 PIXELS * 4
@@ -133,7 +155,7 @@ fn case(name: &str) -> (Option<EncodeParams>, usize) {
     (Some(params.build().unwrap()), size)
 }
 
-const CASES: [&str; 11] = [
+const CASES: [&str; 14] = [
     "packed",
     "dropped",
     "linear",
@@ -143,6 +165,9 @@ const CASES: [&str; 11] = [
     "mask",
     "counts",
     "layout",
+    "block",
+    "worker",
+    "worker_columns",
     "resize",
     "resize_linear",
 ];
@@ -180,14 +205,19 @@ fn encode_allocation_failure_child() {
     let (params, size) = case(&name);
     // Four channels, the alpha opaque where the case drops it.
     let opaque = name == "dropped";
-    let pixels: Vec<u8> = (0..PIXELS)
+    let (width, height) = if name == "worker_columns" {
+        LARGER
+    } else {
+        (WIDTH, HEIGHT)
+    };
+    let pixels: Vec<u8> = (0..(width * height) as usize)
         .flat_map(|i| {
             let v = (i * 7 % 251) as u8;
             let alpha = if opaque { 255 } else { (i % 256) as u8 };
             [v, v.wrapping_mul(3), v.wrapping_add(90), alpha]
         })
         .collect();
-    let image = ImageRef::new(&pixels, WIDTH, HEIGHT, WIDTH as usize * 4, 4);
+    let image = ImageRef::new(&pixels, width, height, width as usize * 4, 4);
     // Runs `f` with the first allocation of the case's size refused.
     let failing = |f: &mut dyn FnMut() -> Result<Vec<u8>, Error>| {
         FAILED.store(false, Ordering::Relaxed);
@@ -211,10 +241,18 @@ fn encode_allocation_failure_child() {
     // An encoder that has encoded nothing: one that has keeps the buffers
     // the failure is of.
     let mut encoder = Encoder::new(params);
-    failing(&mut || encoder.encode(&image));
+    // Spread over three threads, where the case is a thread's own memory:
+    // whichever of them is refused it, the encode fails with that.
+    let threads = name.starts_with("worker").then(|| ScopedThreads::new(3));
+    let mut encode = || match &threads {
+        Some(threads) => encoder.on(threads).encode(&image),
+        None => encoder.encode(&image),
+    };
+    failing(&mut encode);
+    assert_eq!(encode().unwrap(), expected, "{name}: after the failure");
     assert_eq!(
         encoder.encode(&image).unwrap(),
         expected,
-        "{name}: after the failure"
+        "{name}: on the caller's thread after it"
     );
 }

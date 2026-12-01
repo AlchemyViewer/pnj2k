@@ -29,8 +29,80 @@ fn admitted(w: u32, h: u32, params: &EncodeParams) -> Result<(), Error> {
     let raw = u64::from(w) * u64::from(h);
     Encoder::new(params.clone())
         .working
-        .admit(raw, params, &plan)
+        .admit(raw, params, &plan, None)
         .map(|_| ())
+}
+
+/// What an encode of an image of `w` by `h` and `n` 8-bit components
+/// counts before it reads a sample, spread over `threads` threads: the
+/// bytes of its tiles' layouts, and those its threads past the first
+/// reserve.
+fn counted(w: u32, h: u32, n: usize, params: &EncodeParams, threads: usize) -> (u64, u64) {
+    let shape = Shape {
+        x0: 0,
+        y0: 0,
+        x1: w,
+        y1: h,
+        comps: vec![
+            Component {
+                precision: 8,
+                signed: false,
+                dx: 1,
+                dy: 1,
+            };
+            n
+        ],
+    };
+    let plan = Plan::new(params, &shape, None).unwrap();
+    let raw = u64::from(w) * u64::from(h) * n as u64;
+    let executor = crate::encode::ScopedThreads::new(threads);
+    let mut encoder = Encoder::new(params.clone());
+    encoder
+        .working
+        .admit(raw, params, &plan, Some(&executor))
+        .unwrap();
+    encoder.working.counted
+}
+
+/// What sixteen threads add to the count of a megapixel texture and of a
+/// photograph of 25.6 megapixels, under Second Life's preset: fifteen
+/// threads' magnitudes of a code-block, a quarter of a megabyte, and two
+/// or three threads' working memory of the transform, a component's
+/// samples again each. On one thread, and for an image too small to
+/// spread, nothing.
+#[test]
+fn threads_count_what_they_reserve_of_a_texture_and_a_photograph() {
+    let lossy = EncodeParams::second_life();
+    let lossless = lossy
+        .clone()
+        .into_builder()
+        .reversible(true)
+        .build()
+        .unwrap();
+    let magnitudes = 15 * 64 * 64 * 4;
+    // A component's samples and the halves of its longest row, each with
+    // a reflected sample at either end.
+    let working =
+        |w: u32, h: u32, bytes: u64| (u64::from(w) * u64::from(h) + u64::from(w) + 4) * bytes;
+    for (w, h, n) in [(1024, 1024, 3), (1024, 1024, 4), (6400, 4000, 3)] {
+        let transformers = n as u64 - 1;
+        let (laid, threads) = counted(w, h, n, &lossy, 16);
+        let floats = magnitudes + transformers * working(w, h, 4);
+        assert_eq!(threads, floats, "{w}x{h}x{n}");
+        // The same layouts on any number of threads, a small part of what
+        // the image allows.
+        assert_eq!(counted(w, h, n, &lossy, 1), (laid, 0));
+        let allowed = 16 * u64::from(w) * u64::from(h) * n as u64 + (1 << 26);
+        assert!(laid + threads < allowed);
+        eprintln!(
+            "{w}x{h}x{n}: {laid} bytes of layouts, {threads} of sixteen threads, {allowed} allowed"
+        );
+        // In 16-bit integers, lossless.
+        let (_, threads) = counted(w, h, n, &lossless, 16);
+        let integers = magnitudes + transformers * working(w, h, 2);
+        assert_eq!(threads, integers, "{w}x{h}x{n}, lossless");
+    }
+    assert_eq!(counted(64, 64, 3, &lossy, 16).1, 0);
 }
 
 /// The message of the parameter `result` was refused for.

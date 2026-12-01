@@ -10,9 +10,9 @@
 use pnj2k::{
     EncodeParams, Encoder, ImageRef, Progression,
     encode::{
-        BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, Layer,
-        Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, TileAllocation,
-        TileParts, Tiles,
+        BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, Executor,
+        Layer, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
+        TileAllocation, TileParts, Tiles,
     },
 };
 use proptest::prelude::*;
@@ -87,7 +87,16 @@ impl Case {
 
     /// Encodes the case.
     pub(crate) fn encode(&self) -> Result<Vec<u8>, pnj2k::Error> {
-        let mut enc = Encoder::new(self.params.clone());
+        self.encode_with(&mut Encoder::new(self.params.clone()), None)
+    }
+
+    /// Encodes the case with `enc`, an encoder of its parameters, spread
+    /// over `executor`'s threads where one is given.
+    pub(crate) fn encode_with(
+        &self,
+        enc: &mut Encoder,
+        executor: Option<&dyn Executor>,
+    ) -> Result<Vec<u8>, pnj2k::Error> {
         match &self.input {
             Input::Interleaved {
                 w,
@@ -96,13 +105,12 @@ impl Case {
                 seed,
             } => {
                 let px = image(*w, *h, *channels, *seed);
-                enc.encode(&ImageRef::new(
-                    &px,
-                    *w,
-                    *h,
-                    (*w * u32::from(*channels)) as usize,
-                    *channels,
-                ))
+                let image =
+                    ImageRef::new(&px, *w, *h, (*w * u32::from(*channels)) as usize, *channels);
+                match executor {
+                    Some(executor) => enc.on(executor).encode(&image),
+                    None => enc.encode(&image),
+                }
             }
             Input::Planar(p) => {
                 // Each component in the narrowest type its samples fit.
@@ -117,7 +125,11 @@ impl Case {
                             .subsampling(c.dx, c.dy)
                     })
                     .collect();
-                enc.encode_components(&Components::new(p.width, p.height, &refs).offset(p.x0, p.y0))
+                let image = Components::new(p.width, p.height, &refs).offset(p.x0, p.y0);
+                match executor {
+                    Some(executor) => enc.on(executor).encode_components(&image),
+                    None => enc.encode_components(&image),
+                }
             }
         }
     }

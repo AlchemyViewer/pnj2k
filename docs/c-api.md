@@ -121,6 +121,12 @@ weighting changed as well: it is applied at half strength, whichever
 `weighting` is set, and alpha's error counts one and a half times
 colour's, so the profile's codestreams are not those of ABI 5.
 
+Within ABI 6, `pnj2k_encode_params` gained `threads`, in the four bytes
+that were `reserved` and had to be zero, and `pool`, at its end. A program
+built against the header before them passes zero and a struct of 72
+bytes, and encodes on its caller's thread as it did; one that named the
+field writes `threads` where it wrote `reserved`.
+
 The layouts are those of 64-bit targets, and the library builds for no
 other. Each struct's size is a multiple of 8 with no padding: what would be
 padding is a field named `reserved`. Every size and field offset is fixed,
@@ -187,10 +193,10 @@ and the library's tests and the C test program check them.
 | Object | Rule |
 |---|---|
 | `pnj2k_decoder` | One thread at a time. A program makes one for each thread that decodes; it keeps its working memory between decodes. |
-| `pnj2k_encoder` | One thread at a time, as a decoder. |
+| `pnj2k_encoder` | One thread at a time, as a decoder; it keeps its working memory between encodes, a block coder for each thread an encode of its has spread over among it. |
 | `pnj2k_codestream` | Any number of threads may decode from, ask the reach of, or query (`_info`, `_component`, `_comment`, `_image_info`) one codestream at once. `pnj2k_codestream_extend` and `pnj2k_codestream_free` need it alone. |
 | `pnj2k_cancel` | Any thread may raise or reset a token while decodes that were given it run. |
-| `pnj2k_pool` | Any number of decoders, each on its own thread, decode on one pool at once. Freed once no decode given it runs. |
+| `pnj2k_pool` | Any number of decoders and encoders, each on its own thread, decode and encode on one pool at once. Freed once no decode or encode given it runs. |
 | `pnj2k_planes` | An opaque handle: read from any number of threads, freed once, on any thread, which then runs `deallocate`. |
 | `pnj2k_image`, `pnj2k_buffer` | Plain memory: the program's to share. Freed on any thread, which then runs `deallocate`. |
 
@@ -237,6 +243,27 @@ code-block to decode wait for its transform rather than take up another
 decode's work, so a program with about as many decoders at work as the
 pool has threads decodes more by giving each a `threads` of 2 to 4 than
 by letting each ask for the whole pool.
+
+An encode spreads over threads as a decode does, and takes the same pools:
+`pnj2k_encode_params.threads` asks for threads of the encoder's own, and
+`pnj2k_encode_params.pool` names a pool to share, with decodes as well as
+other encodes. The bytes are those of an encode on the caller's thread,
+whatever the threads. An encode's threads read the image in, transform it
+and code its code-blocks; its layers are laid out and its codestream
+written on the caller's thread, and an image with little to code, a colour
+one of about a hundred pixels a side, is encoded on the caller's thread
+alone. Its threads wait for nothing, so encodes that share a pool give
+each other nothing to wait for either.
+
+What an encode's threads past the first reserve counts against what the
+image allows its tile layouts, 16 bytes a sample and 64 MiB: the
+magnitudes of its largest code-block for each thread that codes, and the
+wavelet's working memory, a component's samples again, for each that
+transforms. Sixteen threads add 8 MiB to the 0.1 MiB a megapixel texture
+lays out, of 112 MiB. An encode whose layouts come near the allowance,
+which takes code-blocks or precincts of a few samples, is
+`PNJ2K_INVALID_REQUEST` on many threads where it is taken on few; on one
+thread an encode counts what it counted before `threads` was a field.
 
 ## Decoding into a buffer
 
@@ -663,8 +690,10 @@ the preset's:
 | `rate` | Second Life's layer schedule, its last lossy layer this fraction of the raw image, above 0 and at most 1, and at least 600 bytes; 0 for the preset's layers |
 | `quality_cap` | estimated mean squared error per sample at which to stop adding passes, in 8-bit code values, above 0; 0 for no cap, the default of either preset; the cap is colour's, and an image's alpha (the second component of two or the fourth of four) takes passes up to each layer's size |
 | `preset` | `PNJ2K_PRESET_PART1` or `PNJ2K_PRESET_SECOND_LIFE` |
+| `threads` | the threads to spread the encode over, the caller's among them, giving the bytes an encode on the caller's alone gives, and at most as many as the machine runs at once; the encoder starts them for each encode, or with the `parallel` feature keeps them in a pool; what those past the first reserve counts against what the image allows; 0 or 1 for the caller's alone |
 | `codestream` | a `pnj2k_codestream_params`, or NULL for the preset's |
 | `jp2` | a `pnj2k_jp2_params` to write a JP2 file, or NULL for a raw codestream |
+| `pool` | a `pnj2k_pool` whose threads the encode spreads over, shared with every decode and encode given it; `threads` is then the most of them it takes, 0 for all (see [Sharing threads between decoders](#sharing-threads-between-decoders)); NULL for the encoder's own |
 
 The encode flags are bits 16 to 20, apart from the decode flags: an encode
 refuses `PNJ2K_FLIP_ROWS`, and a decode `PNJ2K_ENCODE_FLIP_ROWS`, with

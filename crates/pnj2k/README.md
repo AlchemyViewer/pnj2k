@@ -26,7 +26,8 @@ is in the `decode` module, what an encode takes besides in `encode`, and
 the metadata of JP2 and JPH files in `jp2`.
 
 Rust 1.89 or later is required. The `parallel` feature implements
-`decode::Executor` for rayon thread pools. `unstable-measure` exposes measurement
+`Executor`, which a decode or an encode spreads over threads on, for rayon
+thread pools. `unstable-measure` exposes measurement
 hooks used by this repository's tools and is outside semantic versioning.
 
 ## Decoding
@@ -291,6 +292,21 @@ rayon pools is such an executor, a group to a pool; a decode on one hands
 each pool past the first a job from outside it. It suits one large image
 decoded alone; a program decoding many images at once gains more from a
 decoder per thread.
+
+One encode can spread over threads as well (`Encoder::on`), on the same
+executors: `encoder.on(&threads).encode(&image)` gives the bytes
+`encoder.encode(&image)` gives, on any executor, any number of threads
+and whatever order its jobs run in. A tile's rows are read in and taken
+through the colour transform, its components are transformed, and its
+code-blocks are quantised and coded on the threads, each step on as many
+as it has work for and a small image on the caller's alone; resizing, the
+layers' allocation and the writing of the codestream stay on the caller's
+thread. The encoder keeps a block coder for each thread it has coded on,
+and the wavelet's working memory for each it has transformed on.
+What the threads past the first reserve of those counts against what
+the image allows its tile layouts, 16 bytes a sample and 64 MiB: an encode
+whose layouts come near that is refused on many threads where it is
+taken on few, and an encode on one thread counts what it always did.
 
 ## Speed
 

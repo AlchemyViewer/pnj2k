@@ -290,6 +290,18 @@ group, and of an image of a few tiles each tile within one
 rayon pools is such an executor, a group to a pool; a decode on one hands
 each pool past the first a job from outside it.
 
+One encode can spread over threads as well ([`Encoder::on`]), on the same
+executors: `encoder.on(&threads).encode(&image)` gives the bytes
+`encoder.encode(&image)` gives, on any executor, any number of threads
+and whatever order its jobs run in. A tile's rows are read in and taken
+through the colour transform, its components are transformed, and its
+code-blocks are quantised and coded on the threads, each step on as many
+as it has work for and a small image on the caller's alone; resizing, the
+layers' allocation and the writing of the codestream stay on the caller's
+thread. What the threads past the first reserve counts against what the
+image allows its tile layouts, so an encode whose layouts come near that
+may be refused on many threads where it is taken on few.
+
 ```rust
 # let grey = vec![128u8; 256 * 256];
 # let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
@@ -359,6 +371,7 @@ release.
 [`EncodeParamsBuilder::weighting_strength`]: encode::EncodeParamsBuilder::weighting_strength
 [`EncodeParamsBuilder::alpha_weight`]: encode::EncodeParamsBuilder::alpha_weight
 [`EncodeParamsBuilder::reversible`]: encode::EncodeParamsBuilder::reversible
+[`Encoder::on`]: Encoder::on
 [`Executor`]: decode::Executor
 [`Executor::groups`]: decode::Executor::groups
 [`Executor::run_in`]: decode::Executor::run_in

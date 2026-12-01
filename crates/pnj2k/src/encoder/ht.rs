@@ -472,6 +472,11 @@ impl Coder {
     /// A cut that takes as many bytes as a later one is no cut to make: it
     /// is given the bytes of the cut before it and no gain, which the next
     /// carries.
+    ///
+    /// Gives the least slope of a set that the job's `stop` let coding go
+    /// on past, infinity where there was none: with any `stop` up to it
+    /// the block is coded the same, as
+    /// [`block::Coder::code`](super::block::Coder::code) says of its own.
     #[expect(
         clippy::too_many_arguments,
         reason = "a block, which of its sets to code, and the three lists they go onto"
@@ -485,11 +490,13 @@ impl Coder {
         out: &mut Vec<u8>,
         passes: &mut Vec<PassOut>,
         sets: &mut Vec<u32>,
-    ) {
+    ) -> f64 {
         let (w, h) = (job.width, job.height);
         if job.planes == 0 || job.passes == 0 || w == 0 || h == 0 {
-            return;
+            return f64::INFINITY;
         }
+        // The least slope of a set that coding went on past.
+        let mut past = f64::INFINITY;
         let start = out.len();
         let first_set = sets.len();
         sets.resize(first_set + SET_VALUES * job.planes as usize, 0);
@@ -550,10 +557,16 @@ impl Coder {
             // the allocation will keep, the planes below remove less still.
             let gain = (removed - last_cleanup.1) * job.weight;
             let bytes = f64::from(cleanup.saturating_sub(last_cleanup.0).max(1));
-            let stop = set > 0 && job.stop > 0.0 && gain > 0.0 && gain / bytes < job.stop;
+            let slope = gain / bytes;
+            let stop = set > 0 && job.stop > 0.0 && gain > 0.0 && slope < job.stop;
             last_cleanup = (cleanup, removed);
             if plane == 0 || stop || set >= last && !refined {
                 break;
+            }
+            // A set whose slope would have stopped coding here, had the
+            // job's `stop` been above it.
+            if set > 0 && gain > 0.0 {
+                past = past.min(slope);
             }
             let found = match &quick {
                 Some((level, block)) => fast::significance(self, *level, block, plane - 1, vcausal),
@@ -600,6 +613,7 @@ impl Coder {
                 });
             }
         }
+        past
     }
 
     /// Codes the HT cleanup pass at bit-plane `plane` onto `out` (T.814

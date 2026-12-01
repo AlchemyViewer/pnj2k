@@ -11,6 +11,7 @@
 
 mod alloc;
 mod block;
+mod blocks;
 mod forward;
 mod ht;
 mod jp2;
@@ -37,16 +38,19 @@ pub use params::{
 pub use source::{ComponentRef, ComponentSamples, Components, ImageRef16};
 
 use std::ops::ControlFlow;
+use std::sync::Mutex;
 
 use fearless_simd::Level;
 
 use crate::codestream::{Rect, block_style};
+use crate::executor::Executor;
 use crate::tier2::{Packet, Walk};
 use crate::tile::{
     Orient, Tile, TileParams, component_rect, items, precinct_counts, rect_at_level, subbands,
 };
 use crate::{Component, Error, Limits};
-use block::{Coder, Job, PassOut};
+use block::PassOut;
+use blocks::{Crew, Lane, Mode, Sink, Sweep};
 use forward::{Forward, band_scale};
 use plan::{Plan, Shape};
 use samples::{Planes, Source};
@@ -275,10 +279,12 @@ impl std::fmt::Debug for Encoder {
 #[derive(Debug)]
 struct Working {
     level: Level,
-    forward: Forward,
-    coder: Coder,
-    /// The coder of HT code-blocks.
-    ht: ht::Coder,
+    /// The forward transform's working memory, one for each thread an
+    /// encode has transformed components on.
+    forwards: Vec<Mutex<Forward>>,
+    /// The coders of code-blocks and their buffers, a set for each thread
+    /// an encode has spread over.
+    crew: Crew,
     /// Whether the encode keeps every pass: its one layer has no target.
     keeps_all: bool,
     /// Whether an HT block's last HT set is the only one a layer takes.
@@ -297,11 +303,6 @@ struct Working {
     planes: Planes,
     coded: Coded,
     walk: Walk,
-    passes: Vec<PassOut>,
-    lens: Vec<u32>,
-    quantised: Vec<u32>,
-    /// A deep code-block's magnitudes, the sign in bit 63.
-    wide: Vec<u64>,
     /// For each component a region of interest applies to, the current
     /// tile's mask of the coefficients it needs.
     roi_masks: Vec<Vec<bool>>,
@@ -313,17 +314,23 @@ struct Working {
     /// the last layer's threshold.
     forecast: Vec<u64>,
     /// The same of a tile's HT code-blocks as their sets are estimated,
-    /// before any is coded; the hull of one block's estimates; and every
-    /// block's, the passes and the slope of each point, with where each
-    /// block's begin, in the order the blocks are coded.
+    /// before any is coded; and every block's estimated hull, the passes
+    /// and the slope of each point, with where each block's begin, in the
+    /// order the blocks are coded.
     estimate: Vec<u64>,
-    sketched: Vec<Point>,
     sketches: Vec<(u8, u16)>,
     sketch_at: Vec<u32>,
     /// The codestream of a second try, where an encode makes two.
     spare: Vec<u8>,
     /// What the last encode made.
     report: Report,
+    /// For the tests: the most bytes the tiles' layouts and the threads'
+    /// working memory may come to, in place of what the image allows; and
+    /// what the last encode counted of each.
+    #[cfg(test)]
+    most_laid: Option<u64>,
+    #[cfg(test)]
+    counted: (u64, u64),
 }
 
 impl Encoder {
@@ -336,9 +343,8 @@ impl Encoder {
             prepared: prepare::Prepared::default(),
             working: Working {
                 level: Level::new(),
-                forward: Forward::default(),
-                coder: Coder::default(),
-                ht: ht::Coder::default(),
+                forwards: Vec::new(),
+                crew: Crew::default(),
                 keeps_all: false,
                 keeps_last: false,
                 #[cfg(test)]
@@ -350,20 +356,19 @@ impl Encoder {
                 planes: Planes::default(),
                 coded: Coded::default(),
                 walk: Walk::default(),
-                passes: Vec::new(),
-                lens: Vec::new(),
-                quantised: Vec::new(),
-                wide: Vec::new(),
                 roi_masks: Vec::new(),
                 roi_counts: Vec::new(),
                 alloc: alloc::Allocator::default(),
                 forecast: Vec::new(),
                 estimate: Vec::new(),
-                sketched: Vec::new(),
                 sketches: Vec::new(),
                 sketch_at: Vec::new(),
                 spare: Vec::new(),
                 report: Report::default(),
+                #[cfg(test)]
+                most_laid: None,
+                #[cfg(test)]
+                counted: (0, 0),
             },
         }
     }
@@ -403,7 +408,9 @@ impl Encoder {
     /// for each progression change and each resolution of each tile, past
     /// 16 for each sample and 2^24 more, tile layouts of code-blocks,
     /// precincts and
-    /// tag trees past 16 bytes for each sample and 64 MiB more, sizings
+    /// tag trees, with what the threads of an encode spread over an
+    /// executor reserve ([`on`](Self::on)), past 16 bytes for each sample
+    /// and 64 MiB more, sizings
     /// of a code-block or a packet by the layers' allocation past 16 for
     /// each sample and 2^24 more, or a region of interest's rectangles,
     /// over the tile-components it applies to, past as many;
@@ -413,7 +420,8 @@ impl Encoder {
     /// [`Error::OutOfMemory`] where the system refuses the memory of the
     /// encoder's working planes, which for the largest images are more
     /// than a 32-bit address space holds, of its transform or a resize,
-    /// of a region of interest's masks or of its tiles' layouts.
+    /// of a region of interest's masks, of its tiles' layouts or of the
+    /// magnitudes of a tile's largest code-block.
     pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_into(image, &mut out)?;
@@ -427,6 +435,17 @@ impl Encoder {
     ///
     /// As [`encode`](Self::encode), leaving `out` empty.
     pub fn encode_into(&mut self, image: &ImageRef<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.interleaved(image, None, out)
+    }
+
+    /// [`encode_into`](Self::encode_into), spread over `executor`'s threads
+    /// where one is given.
+    fn interleaved(
+        &mut self,
+        image: &ImageRef<'_>,
+        executor: Option<&dyn Executor>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         let Self {
             params,
             prepared,
@@ -465,7 +484,7 @@ impl Encoder {
                     * u64::from(prepared.raw_channels);
                 let dropped = prepared.channels < prepared.raw_channels;
                 let src = Source::Interleaved(prepared);
-                working.encode_source(src, &shape, raw, dropped, params, out)
+                working.encode_source(src, &shape, raw, dropped, params, executor, out)
             })
         });
         if result.is_err() {
@@ -536,6 +555,17 @@ impl Encoder {
         image: &Components<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
+        self.planar(image, None, out)
+    }
+
+    /// [`encode_components_into`](Self::encode_components_into), spread
+    /// over `executor`'s threads where one is given.
+    fn planar(
+        &mut self,
+        image: &Components<'_>,
+        executor: Option<&dyn Executor>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         let Self {
             params, working, ..
         } = self;
@@ -572,7 +602,7 @@ impl Encoder {
                 })
                 .sum();
             let src = Source::Planar(image, params.flip_rows);
-            working.encode_source(src, &shape, raw, false, params, out)
+            working.encode_source(src, &shape, raw, false, params, executor, out)
         });
         if result.is_err() {
             out.clear();
@@ -616,10 +646,79 @@ impl Encoder {
         image: &ImageRef16<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
+        self.sixteen(image, None, out)
+    }
+
+    /// [`encode16_into`](Self::encode16_into), spread over `executor`'s
+    /// threads where one is given.
+    fn sixteen(
+        &mut self,
+        image: &ImageRef16<'_>,
+        executor: Option<&dyn Executor>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         let (width, height, x0, y0) = image.area();
         let (channels, n) = image.components().inspect_err(|_| out.clear())?;
         let planar = Components::new(width, height, &channels[..n]).offset(x0, y0);
-        self.encode_components_into(&planar, out)
+        self.planar(&planar, executor, out)
+    }
+
+    /// The encoder with its encodes spread over `executor`'s threads.
+    ///
+    /// What it gives encodes as the encoder does, to the same bytes: an
+    /// encode is the same on any executor, any number of threads and
+    /// whatever order its jobs run in. The library starts no thread of its
+    /// own; the executor is the caller's, as a decode's is
+    /// ([`DecodeRequest::executor`](crate::DecodeRequest::executor)):
+    /// [`ScopedThreads`](crate::encode::ScopedThreads), which starts
+    /// threads for each encode, a rayon pool with the `parallel` feature,
+    /// or any [`Executor`].
+    ///
+    /// Each tile is spread in three steps, each over as many of the
+    /// executor's threads as it has work for and on the caller's alone
+    /// where it has little: the rows of interleaved pixels are read in and
+    /// taken through the colour transform, each component is transformed
+    /// by its wavelet, and the code-blocks are quantised and coded. What
+    /// comes before and after stays on the caller's thread: a resize or a
+    /// fill under alpha, the layers' allocation and the writing of the
+    /// codestream.
+    ///
+    /// The encoder keeps a block coder and its buffers for each thread it
+    /// has coded on, and the wavelet's working memory, as many samples
+    /// again as a component has, for each thread it has transformed on.
+    /// What the threads past the first reserve of those counts against
+    /// what the image allows its tile layouts
+    /// ([`encode`](Self::encode)'s 16 bytes a sample and 64 MiB): the
+    /// magnitudes of the largest code-block, 4 bytes a sample or 12 under
+    /// a region of interest or past 16 bits, for each thread that codes,
+    /// and the wavelet's working memory for each that transforms. So an
+    /// encode whose layouts come near that allowance may be refused on
+    /// many threads where it is taken on few, with
+    /// [`Error::InvalidParameter`]; an encode on one thread counts what it
+    /// counted before there were threads. Under Second Life's preset
+    /// sixteen threads add 8 MiB to a megapixel texture's 0.1 MiB of
+    /// layouts, of 112 MiB allowed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pnj2k::encode::ScopedThreads;
+    /// use pnj2k::{EncodeParams, Encoder, ImageRef};
+    ///
+    /// let pixels: Vec<u8> = (0..512 * 512 * 3).map(|i| (i % 251) as u8).collect();
+    /// let image = ImageRef::new(&pixels, 512, 512, 512 * 3, 3);
+    /// let mut encoder = Encoder::new(EncodeParams::second_life());
+    /// let threads = ScopedThreads::new(4);
+    /// let bytes = encoder.on(&threads).encode(&image)?;
+    /// assert_eq!(bytes, encoder.encode(&image)?);
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    #[must_use]
+    pub fn on<'a>(&'a mut self, executor: &'a dyn Executor) -> Threaded<'a> {
+        Threaded {
+            encoder: self,
+            executor,
+        }
     }
 
     /// What the last encode made. Outside semantic versioning, as
@@ -632,9 +731,114 @@ impl Encoder {
     }
 }
 
+/// An [`Encoder`] with its encodes spread over an executor's threads:
+/// what [`Encoder::on`] gives.
+///
+/// Each method is the encoder's own of the same name, and gives the same
+/// bytes or the same error, but for an encode that its threads' working
+/// memory takes past what its image allows, which is refused.
+pub struct Threaded<'a> {
+    encoder: &'a mut Encoder,
+    executor: &'a dyn Executor,
+}
+
+impl std::fmt::Debug for Threaded<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Threaded")
+            .field("encoder", &self.encoder)
+            .field("threads", &self.executor.threads())
+            .finish()
+    }
+}
+
+impl Threaded<'_> {
+    /// Encodes `image` as a codestream, as [`Encoder::encode`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Encoder::encode`]; and [`Error::InvalidParameter`] where
+    /// what the threads reserve, counted with the tile layouts, passes
+    /// what the image allows those ([`Encoder::on`]),
+    /// [`Error::OutOfMemory`] where the system refuses a thread the
+    /// memory it reserves, or [`Error::InvalidRequest`] where the executor
+    /// returns with a job not run to its end.
+    pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.encode_into(image, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes `image` into `out`, as [`Encoder::encode_into`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode`](Self::encode), leaving `out` empty.
+    pub fn encode_into(&mut self, image: &ImageRef<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.encoder.interleaved(image, Some(self.executor), out)
+    }
+
+    /// Encodes the planar image `image` as a codestream, as
+    /// [`Encoder::encode_components`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Encoder::encode_components`], and as [`encode`](Self::encode)
+    /// adds.
+    pub fn encode_components(&mut self, image: &Components<'_>) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.encode_components_into(image, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes the planar image `image` into `out`, as
+    /// [`Encoder::encode_components_into`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_components`](Self::encode_components), leaving `out`
+    /// empty.
+    pub fn encode_components_into(
+        &mut self,
+        image: &Components<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.encoder.planar(image, Some(self.executor), out)
+    }
+
+    /// Encodes `image`, rows of interleaved 16-bit samples, as a
+    /// codestream, as [`Encoder::encode16`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Encoder::encode16`], and as [`encode`](Self::encode) adds.
+    pub fn encode16(&mut self, image: &ImageRef16<'_>) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.encode16_into(image, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes `image` into `out`, as [`Encoder::encode16_into`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode16`](Self::encode16), leaving `out` empty.
+    pub fn encode16_into(
+        &mut self,
+        image: &ImageRef16<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.encoder.sixteen(image, Some(self.executor), out)
+    }
+}
+
 impl Working {
     /// Encodes `src`, of `shape` and `raw` bytes as handed in, an opaque
-    /// alpha channel of it dropped where `dropped`.
+    /// alpha channel of it dropped where `dropped`, spread over
+    /// `executor`'s threads where one is given.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an image as either kind of encode hands it in, and where the encode runs"
+    )]
     fn encode_source(
         &mut self,
         src: Source<'_>,
@@ -642,6 +846,7 @@ impl Working {
         raw: u64,
         dropped: bool,
         params: &EncodeParams,
+        executor: Option<&dyn Executor>,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         // What the parameters say of an alpha dropped for being opaque they
@@ -666,9 +871,9 @@ impl Working {
             && plan.comps[0].style.reversible
             && Plan::new(params, shape, Some(true)).is_ok()
         {
-            self.encode_normal_map(src, shape, raw, params, out)?;
+            self.encode_normal_map(src, shape, raw, params, executor, out)?;
         } else {
-            self.code(src, raw, params, &plan, false, out)?;
+            self.code(src, raw, params, &plan, false, executor, out)?;
         }
         if let Some(mut boxes) = boxes {
             jp2::codestream_box(&mut boxes, out.len() as u64);
@@ -689,6 +894,7 @@ impl Working {
         shape: &Shape,
         raw: u64,
         params: &EncodeParams,
+        executor: Option<&dyn Executor>,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         let on = Plan::new(params, shape, Some(true))?;
@@ -700,19 +906,19 @@ impl Working {
             // What the parameters ask of the image is refused before
             // either estimate reads and transforms it: the plans differ
             // in the colour transform alone, and are laid out alike.
-            self.admit(raw, params, &on)?;
-            let bits_off = self.estimate(src, &off)?;
-            let bits_on = self.estimate(src, &on)?;
+            self.admit(raw, params, &on, executor)?;
+            let bits_off = self.estimate(src, &off, executor)?;
+            let bits_on = self.estimate(src, &on, executor)?;
             if bits_on.abs_diff(bits_off) as f64 > RCT_MARGIN * bits_on.min(bits_off) as f64 {
                 if bits_on > bits_off {
-                    return self.code(src, raw, params, &off, false, out);
+                    return self.code(src, raw, params, &off, false, executor, out);
                 }
                 both = false;
             }
             // One tile's planes still hold the last estimate's.
-            self.code(src, raw, params, &on, one_tile, out)
+            self.code(src, raw, params, &on, one_tile, executor, out)
         } else {
-            self.code(src, raw, params, &on, false, out)
+            self.code(src, raw, params, &on, false, executor, out)
         };
         match coded_on {
             Ok(()) if !both => return Ok(()),
@@ -722,7 +928,7 @@ impl Working {
             // components themselves may not need: the image codes as it
             // is, as with the transform turned off.
             Err(Error::InvalidParameter(_)) => {
-                return self.code(src, raw, params, &off, false, out);
+                return self.code(src, raw, params, &off, false, executor, out);
             }
             Err(e) => return Err(e),
         }
@@ -730,7 +936,7 @@ impl Working {
         let mut spare = std::mem::take(&mut self.spare);
         // Where it has too much coded data for a tile-part, the transform
         // stays on.
-        let coded_off = self.code(src, raw, params, &off, false, &mut spare);
+        let coded_off = self.code(src, raw, params, &off, false, executor, &mut spare);
         if coded_off.is_ok() && spare.len() < out.len() {
             out.clear();
             out.extend_from_slice(&spare);
@@ -741,17 +947,36 @@ impl Working {
         Ok(())
     }
 
+    /// Reads the tile whose tile-components are `rects` from `src` into
+    /// the planes, level shifted and through the colour transform, and
+    /// transforms each plane by its wavelet: both over `executor`'s
+    /// threads where one is given.
+    fn transform(
+        &mut self,
+        src: Source<'_>,
+        plan: &Plan,
+        rects: &[Rect],
+        executor: Option<&dyn Executor>,
+    ) -> Result<(), Error> {
+        self.planes.fill(self.level, src, plan, rects, executor)?;
+        self.planes
+            .transform(self.level, &mut self.forwards, plan, rects, executor)
+    }
+
     /// Transforms every tile of `src` under `plan` and estimates the bits
     /// of its first three components, leaving the last tile's planes. The
     /// tiles are those [`admit`](Self::admit) laid out, for a plan of
     /// `plan`'s geometry.
-    fn estimate(&mut self, src: Source<'_>, plan: &Plan) -> Result<u64, Error> {
+    fn estimate(
+        &mut self,
+        src: Source<'_>,
+        plan: &Plan,
+        executor: Option<&dyn Executor>,
+    ) -> Result<u64, Error> {
         let mut bits = 0;
         for t in 0..self.coded.tiles.len() {
             let rects = comp_rects(&self.coded.tiles[t].layout);
-            self.planes.fill(self.level, src, plan, &rects)?;
-            self.planes
-                .transform(self.level, &mut self.forward, plan, &rects)?;
+            self.transform(src, plan, &rects, executor)?;
             bits += self.planes.rct_estimate(plan.comps[0].kind);
         }
         Ok(bits)
@@ -767,6 +992,10 @@ impl Working {
     /// Transforms and codes every tile of `src` under `plan`, lays out the
     /// layers and writes the codestream into `out`. Where `transformed`,
     /// the image is one tile and the planes already hold it transformed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an encode's image and parameters, and where it runs"
+    )]
     fn code(
         &mut self,
         src: Source<'_>,
@@ -774,16 +1003,17 @@ impl Working {
         params: &EncodeParams,
         plan: &Plan,
         transformed: bool,
+        executor: Option<&dyn Executor>,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let targets = self.admit(raw, params, plan)?;
+        let targets = self.admit(raw, params, plan, executor)?;
         let layers = targets.len() as u16;
         // Every pass is kept where the one layer takes every pass; and an
         // HT block written with one HT set takes the set the last layer
         // leaves it, the last of them where that layer takes every pass.
         self.keeps_all = targets == [Target::All];
         self.keeps_last = params.ht_sets == HtSets::Single && targets.last() == Some(&Target::All);
-        self.roi_shifts(src, params, plan)?;
+        self.roi_shifts(src, params, plan, executor)?;
         // The last layer's budget bounds what any layer can take; a last
         // layer of every pass takes everything. Below 64 KB the budget is
         // left alone: skipping saves little there, and the fill after each
@@ -792,7 +1022,7 @@ impl Working {
         // slope, taken over its passes, is no guide to the slopes of the
         // passes at the cap.
         if params.allocation == TileAllocation::PerTile && self.coded.tiles.len() > 1 {
-            return self.code_per_tile(src, params, plan, &targets, out);
+            return self.code_per_tile(src, params, plan, &targets, executor, out);
         }
         let budget = skip_budget(&targets, params);
         let psnr = targets.iter().any(|t| matches!(t, Target::Psnr(_)));
@@ -816,9 +1046,7 @@ impl Working {
             for t in 0..self.coded.tiles.len() {
                 let rects = comp_rects(&self.coded.tiles[t].layout);
                 if !transformed || params.roi.is_some() {
-                    self.planes.fill(self.level, src, plan, &rects)?;
-                    self.planes
-                        .transform(self.level, &mut self.forward, plan, &rects)?;
+                    self.transform(src, plan, &rects, executor)?;
                 }
                 self.roi_masks(params, plan, &rects)?;
                 self.code_tile(
@@ -830,6 +1058,7 @@ impl Working {
                     &mut skip,
                     true,
                     psnr,
+                    executor,
                 )?;
             }
             self.set_guard_bits(plan)?;
@@ -885,6 +1114,7 @@ impl Working {
         params: &EncodeParams,
         plan: &Plan,
         targets: &[Target],
+        executor: Option<&dyn Executor>,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         let tiles = self.coded.tiles.len();
@@ -892,11 +1122,11 @@ impl Working {
         let mut skip = Skip::default();
         for t in 0..tiles {
             let rects = comp_rects(&self.coded.tiles[t].layout);
-            self.planes.fill(self.level, src, plan, &rects)?;
-            self.planes
-                .transform(self.level, &mut self.forward, plan, &rects)?;
+            self.transform(src, plan, &rects, executor)?;
             self.roi_masks(params, plan, &rects)?;
-            self.code_tile(plan, t, &rects, None, None, &mut skip, false, false)?;
+            self.code_tile(
+                plan, t, &rects, None, None, &mut skip, false, false, executor,
+            )?;
         }
         self.set_guard_bits(plan)?;
         let layers = targets.len() as u16;
@@ -936,9 +1166,7 @@ impl Working {
             self.forecast.resize(FORECAST_BUCKETS, 0);
             let mut skip = Skip::new(&tile_targets, params, false);
             let rects = comp_rects(&self.coded.tiles[t].layout);
-            self.planes.fill(self.level, src, plan, &rects)?;
-            self.planes
-                .transform(self.level, &mut self.forward, plan, &rects)?;
+            self.transform(src, plan, &rects, executor)?;
             self.roi_masks(params, plan, &rects)?;
             self.code_tile(
                 plan,
@@ -949,6 +1177,7 @@ impl Working {
                 &mut skip,
                 true,
                 psnr,
+                executor,
             )?;
             let at = out.len() as u64;
             let (done, parts) = self.alloc.run_tile(&self.coded, t, &tile_targets, 0, out)?;
@@ -994,7 +1223,7 @@ impl Working {
     /// Lays out every tile as the decoder will, and every band and
     /// code-block in it with their steps and weights, and orders each
     /// tile's packets and splits them into tile-parts.
-    fn layout(&mut self, params: &EncodeParams, plan: &Plan, layers: u16) -> Result<(), Error> {
+    fn layout(&mut self, params: &EncodeParams, plan: &Plan, layers: u16) -> Result<u64, Error> {
         let tp = plan.tile_params(layers);
         let coded = &mut self.coded;
         coded.tiles.clear();
@@ -1057,7 +1286,8 @@ impl Working {
         // What the layouts take is the image's to give: each tile is laid
         // out within what the tiles before it left of the allowance, and
         // refused before any of its code-blocks or precincts is made.
-        let (samples, most) = allowed(LAID, plan);
+        let (samples, most) = self.laid_allowed(plan);
+        let coded = &mut self.coded;
         let over = |bytes: u64| {
             Error::InvalidParameter(format!(
                 "{bytes} bytes of tile layouts for an image of {samples} samples: at most {most} \
@@ -1180,21 +1410,100 @@ impl Working {
         }
         coded.blocks.try_reserve_exact(blocks)?;
         coded.blocks.resize(blocks, Block::default());
+        Ok(laid)
+    }
+
+    /// The image's samples and the most bytes its tiles' layouts, with
+    /// what the threads of an encode spread over them reserve, may come
+    /// to ([`LAID`]).
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "the tests set, on it, a switch that changes the answer"
+        )
+    )]
+    fn laid_allowed(&self, plan: &Plan) -> (u64, u64) {
+        let (samples, most) = allowed(LAID, plan);
+        #[cfg(test)]
+        let most = self.most_laid.unwrap_or(most);
+        (samples, most)
+    }
+
+    /// Keeps what an encode counted, for the tests.
+    #[cfg(test)]
+    fn note_counted(&mut self, laid: u64, reserved: u64) {
+        self.counted = (laid, reserved);
+    }
+
+    /// Holds what the threads of an encode spread over `executor` reserve
+    /// to what the image allows, with the `laid` bytes of its tiles'
+    /// layouts: for each thread past the first that codes code-blocks,
+    /// the magnitudes of the largest ([`blocks::magnitudes`]), and for
+    /// each past the first that transforms a component, the transform's
+    /// working memory ([`samples::working_bytes`]). The threads are those
+    /// the tiles are given jobs for, the most any tile is, since a thread
+    /// keeps what it reserved from tile to tile.
+    ///
+    /// On one thread nothing is added to what the layouts count, so that
+    /// an encode that was taken on one thread is taken on one thread.
+    fn count_threads(
+        &mut self,
+        params: &EncodeParams,
+        plan: &Plan,
+        laid: u64,
+        executor: Option<&dyn Executor>,
+    ) -> Result<(), Error> {
+        let mut reserved = 0u64;
+        let (mut coders, mut transformers) = (1, 1);
+        if executor.is_some() {
+            let wide = plan.comps.iter().enumerate().any(|(c, comp)| {
+                comp.kind.wide() || params.roi.as_ref().is_some_and(|r| r.takes(c as u16))
+            });
+            let mut largest = 0;
+            let mut working = [0u64; 5];
+            for tile in &self.coded.tiles {
+                let (blocks, samples, most) = blocks::work(tile);
+                coders = coders.max(self.crew.jobs(blocks, samples, executor));
+                largest = largest.max(most);
+                let rects = comp_rects(&tile.layout);
+                transformers = transformers.max(self.planes.transform_jobs(plan, &rects, executor));
+                samples::working_bytes(plan, &rects, &mut working);
+            }
+            let each: u64 = working.iter().sum();
+            reserved = (coders as u64 - 1)
+                .saturating_mul(blocks::magnitudes(largest, wide))
+                .saturating_add((transformers as u64 - 1).saturating_mul(each));
+        }
+        #[cfg(test)]
+        self.note_counted(laid, reserved);
+        let (samples, most) = self.laid_allowed(plan);
+        if reserved > 0 && laid.saturating_add(reserved) > most {
+            return Err(Error::InvalidParameter(format!(
+                "{laid} bytes of tile layouts and {reserved} of working memory for {} threads, \
+                 for an image of {samples} samples: at most {most} together (fewer threads, or \
+                 code-blocks or precincts less small)",
+                coders.max(transformers)
+            )));
+        }
         Ok(())
     }
 
     /// Lays `plan` out for `params` and refuses what the parameters ask
-    /// that the image does not allow: everything an encode refuses of them
-    /// before it reads a sample. Gives the layers' targets.
+    /// that the image does not allow, the working memory of `executor`'s
+    /// threads among it: everything an encode refuses of them before it
+    /// reads a sample. Gives the layers' targets.
     fn admit(
         &mut self,
         raw: u64,
         params: &EncodeParams,
         plan: &Plan,
+        executor: Option<&dyn Executor>,
     ) -> Result<Vec<Target>, Error> {
         let targets = targets(raw, params, plan);
         let layers = targets.len() as u16;
-        self.layout(params, plan, layers)?;
+        let laid = self.layout(params, plan, layers)?;
+        self.count_threads(params, plan, laid, executor)?;
         // Each layer's packets are sized at least once, to be written, and
         // those of a layer with a size to meet at least three times: by
         // its search, by the fill after it and to be written. Each sizing
@@ -1291,9 +1600,14 @@ impl Working {
         skip: &mut Skip,
         code: bool,
         psnr: bool,
+        executor: Option<&dyn Executor>,
     ) -> Result<(), Error> {
         let tile = &self.coded.tiles[t];
-        let mut order = Vec::new();
+        // The tile's bands in the order their blocks are coded, with what
+        // the blocks of each share.
+        let mut lanes = Vec::new();
+        let mut blocks = 0;
+        let mut every_ht = true;
         for r in 0..plan.resolutions() {
             for tc in &tile.layout.comps {
                 if r > tc.levels {
@@ -1301,10 +1615,42 @@ impl Working {
                 }
                 let res = tile.layout.resolutions[tc.res as usize + usize::from(r)];
                 let first = tile.bands + res.bands as usize;
-                order.extend(first..first + usize::from(res.band_count));
+                for band in &self.coded.bands[first..first + usize::from(res.band_count)] {
+                    every_ht &= band.style & block_style::HT != 0;
+                    let count = (band.bw * band.bh) as usize;
+                    if count == 0 {
+                        continue;
+                    }
+                    let c = usize::from(band.comp);
+                    let comp = &plan.comps[c];
+                    let irreversible = !comp.style.reversible;
+                    // The cap holds the image's plain error, so a band
+                    // weighted down has its floor lowered with its slopes.
+                    // Alpha has no floor: the cap is where an error in
+                    // colour stops being seen, and alpha is not looked at
+                    // but tested and blended by, down to its exact 0s and
+                    // 255s.
+                    let alpha = prepare::alpha_channel(plan.comps.len()) == Some(c);
+                    let floor = cap
+                        .filter(|_| irreversible && !alpha)
+                        .map_or(0, |mse| alloc::visually_lossless(mse * band.visual));
+                    // As roi_shifts measures the coefficients outside a
+                    // region, so that its shift lifts the region's above
+                    // them.
+                    let m64 =
+                        band_multiplier(band, comp, rects[c], plan.siz.components[c].precision);
+                    lanes.push(Lane {
+                        band: *band,
+                        first: blocks,
+                        irreversible,
+                        frac: if irreversible { kernels::FRAC } else { 0 },
+                        floor,
+                        m64,
+                    });
+                    blocks += count;
+                }
             }
         }
-        let tile_blocks = tile.blocks;
         // The bytes the tile may take of the last layer's, for the sweep
         // that estimates: its share by samples where the size is the
         // image's.
@@ -1314,9 +1660,6 @@ impl Working {
         } else {
             1.0
         };
-        let every_ht = order
-            .iter()
-            .all(|&bi| self.coded.bands[bi].style & block_style::HT != 0);
         let sweeps = match skip.size {
             Some(_) if code && skip.sets && every_ht => 0..2,
             _ => 1..2,
@@ -1326,9 +1669,45 @@ impl Working {
         self.sketches.clear();
         self.sketch_at.clear();
         let estimated = sweeps.start == 0;
+        // The sweep that estimates, which reads no estimate.
+        let estimating = Sweep {
+            level: self.level,
+            mode: Mode::Sketch,
+            plan,
+            planes: &self.planes,
+            rects,
+            tile,
+            lanes: &lanes,
+            blocks,
+            roi: &self.coded.roi,
+            roi_masks: &self.roi_masks,
+            wide: lanes.iter().any(|l| {
+                let c = usize::from(l.band.comp);
+                plan.comps[c].kind.wide() || self.coded.roi[c] > 0
+            }),
+            psnr,
+            keeps_all: self.keeps_all,
+            keeps_last: self.keeps_last,
+            layers: self.coded.layers,
+            near: skip.near,
+            sets: skip.sets,
+            fits: skip.fits,
+            trust: skip.trust,
+            estimated,
+            sketches: &[],
+            sketch_at: &[],
+        };
         for sweep in sweeps {
-            if sweep == 1
-                && let Some(size) = skip.size
+            if sweep == 0 {
+                let mut sink = Sink::Sketch {
+                    estimate: &mut self.estimate,
+                    sketches: &mut self.sketches,
+                    sketch_at: &mut self.sketch_at,
+                };
+                self.crew.run(&estimating, &mut sink, executor)?;
+                continue;
+            }
+            if let Some(size) = skip.size
                 && skip.near == 0
             {
                 skip.near = lower_bound(&self.estimate, (size as f64 * share) as u64);
@@ -1340,303 +1719,32 @@ impl Working {
                 }
                 self.sketch_at.push(self.sketches.len() as u32);
             }
-            // The blocks so far, which both sweeps come to in one order.
-            let mut visited = 0;
-            for &bi in &order {
-                let band = self.coded.bands[bi];
-                let c = usize::from(band.comp);
-                let comp = &plan.comps[c];
-                let irreversible = !comp.style.reversible;
-                let frac = if irreversible { kernels::FRAC } else { 0 };
-                let crect = rects[c];
-                let w = crect.width() as usize;
-                // The cap holds the image's plain error, so a band weighted
-                // down has its floor lowered with its slopes. Alpha has no
-                // floor: the cap is where an error in colour stops being
-                // seen, and alpha is not looked at but tested and blended
-                // by, down to its exact 0s and 255s.
-                let alpha = prepare::alpha_channel(plan.comps.len()) == Some(c);
-                let floor = cap
-                    .filter(|_| irreversible && !alpha)
-                    .map_or(0, |mse| alloc::visually_lossless(mse * band.visual));
-                // As roi_shifts measures the coefficients outside a region, so
-                // that its shift lifts the region's above them.
-                let m64 = band_multiplier(&band, comp, crect, plan.siz.components[c].precision);
-                let m = m64 as f32;
-                for k in 0..(band.bw * band.bh) as usize {
-                    let index = band.blocks as usize + k;
-                    let rect = self.coded.tiles[t].layout.blocks[index - tile_blocks].rect;
-                    let x0 = band.px + (rect.x0 - band.rect.x0) as usize;
-                    let y0 = band.py + (rect.y0 - band.rect.y0) as usize;
-                    let (cw, ch) = (rect.width() as usize, rect.height() as usize);
-                    // Magnitudes in 32 bits where they fit, the sign in bit 31;
-                    // where a deep component's may not, or one reached the sign
-                    // bit, in 64.
-                    let shift = u32::from(self.coded.roi[c]);
-                    let mut wide = comp.kind.wide() || shift > 0;
-                    let mut planes = 0;
-                    let mut depth = 0;
-                    if !wide {
-                        self.quantised.resize(cw * ch, 0);
-                        let mut or = 0;
-                        for y in 0..ch {
-                            let src = (y0 + y) * w + x0;
-                            let out = &mut self.quantised[y * cw..(y + 1) * cw];
-                            or |= self.planes.quantise(self.level, comp.kind, c, src, out, m);
-                        }
-                        wide = or & block::NEG != 0;
-                        planes = (32 - or.leading_zeros()).saturating_sub(frac);
-                        depth = planes;
-                    }
-                    if wide {
-                        self.wide.resize(cw * ch, 0);
-                        let mut or = 0;
-                        for y in 0..ch {
-                            let src = (y0 + y) * w + x0;
-                            let out = &mut self.wide[y * cw..(y + 1) * cw];
-                            or |= self.planes.quantise_wide(comp.kind, c, src, out, m64);
-                        }
-                        if or & kernels::NEG_64 != 0 {
-                            return Err(Error::InvalidParameter(format!(
-                                "component {c}'s coefficients past 63 bits at its quantisation step"
-                            )));
-                        }
-                        planes = (64 - or.leading_zeros()).saturating_sub(frac);
-                        depth = planes;
-                        if shift > 0 {
-                            // The region's coefficients' bit-planes shifted
-                            // above every other's, their fraction bits left
-                            // below plane 0, so that one less than a step stays
-                            // insignificant rather than passing for background.
-                            let mask = &self.roi_masks[c];
-                            let fraction = (1u64 << frac) - 1;
-                            let mut or = 0;
-                            for y in 0..ch {
-                                let at = (y0 + y) * w + x0;
-                                for (v, &inside) in self.wide[y * cw..(y + 1) * cw]
-                                    .iter_mut()
-                                    .zip(&mask[at..at + cw])
-                                {
-                                    let mag = *v & !kernels::NEG_64;
-                                    if inside && mag >> frac != 0 {
-                                        // Shifted, they fit 63 bits with their
-                                        // fraction, and the bit-planes coded
-                                        // the 62 a decoder holds (MAX_PLANES).
-                                        let bits = 64 - mag.leading_zeros() + shift;
-                                        if bits > 63 || bits - frac > crate::tier1::MAX_PLANES {
-                                            return Err(Error::InvalidParameter(format!(
-                                                "component {c}'s region of interest shift of {shift}: its \
-                                             coefficients pass 62 bit-planes"
-                                            )));
-                                        }
-                                        let shifted =
-                                            (mag >> frac) << shift << frac | mag & fraction;
-                                        *v = *v & kernels::NEG_64 | shifted;
-                                    }
-                                    or |= *v & !kernels::NEG_64;
-                                }
-                            }
-                            planes = (64 - or.leading_zeros()).saturating_sub(frac);
-                        }
-                    }
-                    if !code {
-                        self.coded.blocks[index].planes = planes as u8;
-                        self.coded.blocks[index].depth = depth as u8;
-                        continue;
-                    }
-                    let data = self.coded.data.len();
-                    self.passes.clear();
-                    // Each pass's length is kept where passes end codeword
-                    // segments of their own.
-                    let segments = band.style & (block_style::BYPASS | block_style::TERMALL) != 0;
-                    let ht = band.style & block_style::HT != 0;
-                    let ll = band.orient == Orient::Ll;
-                    // An octave below the bound, or two below where the
-                    // threshold is only expected.
-                    let stop = match (ll, skip.bound, skip.near) {
-                        (true, ..) | (_, 0, 0) => 0.0,
-                        (_, bound, 0) => slope_of(bound) / 2.0,
-                        (_, 0, near) => slope_of(near) / 4.0,
-                        (_, bound, near) => (slope_of(bound) / 2.0).max(slope_of(near) / 4.0),
-                    };
-                    // The job over 32-bit or 64-bit magnitudes alike.
-                    macro_rules! job {
-                        ($data:expr) => {
-                            Job {
-                                data: $data,
-                                width: cw,
-                                height: ch,
-                                orient: band.orient,
-                                planes,
-                                passes: if planes == 0 { 0 } else { 3 * planes - 2 },
-                                reversible: !irreversible,
-                                frac,
-                                stop,
-                                weight: band.weight,
-                                style: band.style,
-                            }
-                        };
-                    }
-                    // Under a quality cap, a size expected to take every
-                    // pass takes each block's to where the cap ends them:
-                    // the last set of its estimate, whose points end there.
-                    let capped = ht && !ll && skip.fits && floor > 0;
-                    // The block's HT sets as its magnitudes alone tell them.
-                    let near = ht && !ll && skip.near > 0 && skip.sets || capped;
-                    let sketch = ht && (sweep == 0 || near && !estimated);
-                    if sketch {
-                        if wide {
-                            ht::sketch(self.level, &job!(&*self.wide), &mut self.passes);
-                        } else {
-                            ht::sketch(self.level, &job!(&*self.quantised), &mut self.passes);
-                        }
-                        self.lens.clear();
-                        self.lens.extend(self.passes.iter().map(|p| p.len));
-                        self.sketched.clear();
-                        let weights = (band.weight, band.plain);
-                        let sketched = &mut self.sketched;
-                        hull_points(
-                            &self.passes,
-                            &self.lens,
-                            weights,
-                            !irreversible,
-                            floor,
-                            sketched,
-                        );
-                        self.passes.clear();
-                    }
-                    if sweep == 0 {
-                        let mut last = 0;
-                        for p in &self.sketched {
-                            let bucket = (usize::from(p.slope) * FORECAST_BUCKETS) >> 16;
-                            self.estimate[bucket] += u64::from(p.len - last);
-                            last = p.len;
-                        }
-                        self.sketch_at.push(self.sketches.len() as u32);
-                        self.sketches
-                            .extend(self.sketched.iter().map(|p| (p.passes, p.slope)));
-                        self.sketched.clear();
-                        continue;
-                    }
-                    // The sets to code: the one the block's estimate
-                    // chooses at the threshold expected, or those it puts
-                    // near it.
-                    let trust = skip.trust || capped;
-                    // No point of a block lies below the cap's floor, and
-                    // one that an estimate puts just above may.
-                    let threshold = if trust {
-                        skip.near.max(floor)
-                    } else {
-                        skip.near
-                    };
-                    let sets = match near {
-                        false => Some(ht::Sets::EVERY),
-                        true if estimated => {
-                            let at = self.sketch_at[visited] as usize;
-                            let end = self.sketch_at[visited + 1] as usize;
-                            let points = self.sketches[at..end].iter().copied();
-                            window(points, threshold, trust)
-                        }
-                        true => {
-                            let points = self.sketched.iter().map(|p| (p.passes, p.slope));
-                            window(points, threshold, trust)
-                        }
-                    };
-                    visited += 1;
-                    let (data_out, passes) = (&mut self.coded.data, &mut self.passes);
-                    let lens = self.coded.lens.len() as u32;
-                    if let Some(within) = sets
-                        && ht
-                    {
-                        // Where every pass is kept, the block's last HT set is
-                        // the one written. An HT block keeps each set's place
-                        // and lengths where another keeps its passes' lengths.
-                        let whole = (self.keeps_all || self.keeps_last || skip.fits) && floor == 0;
-                        let layered = self.coded.layers > 1;
-                        let sets = &mut self.coded.lens;
-                        if wide {
-                            let job = job!(&*self.wide);
-                            self.ht
-                                .code(&job, whole, within, layered, data_out, passes, sets);
-                        } else {
-                            let job = job!(&*self.quantised);
-                            self.ht
-                                .code(&job, whole, within, layered, data_out, passes, sets);
-                        }
-                    } else if ht {
-                        // No set of it is near the threshold: no layer is
-                        // expected to take the block.
-                    } else if wide {
-                        self.coder
-                            .code(self.level, &job!(&*self.wide), data_out, passes);
-                    } else {
-                        self.coder
-                            .code(self.level, &job!(&*self.quantised), data_out, passes);
-                    }
-                    self.lens.clear();
-                    self.lens.extend(self.passes.iter().map(|p| p.len));
-                    if segments && !ht {
-                        self.coded.lens.extend_from_slice(&self.lens);
-                    }
-                    let hull = self.coded.hull.len() as u32;
-                    hull_points(
-                        &self.passes,
-                        &self.lens,
-                        (band.weight, band.plain),
-                        !irreversible,
-                        floor,
-                        &mut self.coded.hull,
-                    );
-                    let initial = if psnr {
-                        // Each coefficient at the middle of what its fraction
-                        // bits leave, in steps.
-                        let half = if irreversible { 0.5 } else { 0.0 };
-                        let unit = f64::from(frac).exp2();
-                        let sq = |m: f64| {
-                            if m == 0.0 {
-                                0.0
-                            } else {
-                                ((m + half) / unit).powi(2)
-                            }
-                        };
-                        let sum: f64 = if wide {
-                            self.wide
-                                .iter()
-                                .map(|&v| sq((v & !kernels::NEG_64) as f64))
-                                .sum()
-                        } else {
-                            self.quantised
-                                .iter()
-                                .map(|&v| sq(f64::from(v & !block::NEG)))
-                                .sum()
-                        };
-                        (sum * band.plain) as f32
-                    } else {
-                        0.0
-                    };
-                    self.coded.blocks[index] = Block {
-                        planes: planes as u8,
-                        depth: depth as u8,
-                        data,
-                        hull,
-                        points: (self.coded.hull.len() as u32 - hull) as u8,
-                        initial,
-                        lens,
-                    };
-                    if let Some(budget) = budget {
-                        let mut last = 0;
-                        for p in &self.coded.hull[hull as usize..] {
-                            let bucket = (usize::from(p.slope) * FORECAST_BUCKETS) >> 16;
-                            self.forecast[bucket] += u64::from(p.len - last);
-                            last = p.len;
-                        }
-                        skip.since += 1;
-                        if skip.since >= 16 {
-                            skip.since = 0;
-                            skip.bound = skip.bound.max(lower_bound(&self.forecast, budget));
-                        }
-                    }
+            let sweep = Sweep {
+                mode: if code { Mode::Code } else { Mode::Count },
+                near: skip.near,
+                fits: skip.fits,
+                trust: skip.trust,
+                sketches: &self.sketches,
+                sketch_at: &self.sketch_at,
+                ..estimating
+            };
+            let mut sink = if code {
+                Sink::Code {
+                    blocks: &mut self.coded.blocks,
+                    data: &mut self.coded.data,
+                    hull: &mut self.coded.hull,
+                    lens: &mut self.coded.lens,
+                    forecast: &mut self.forecast,
+                    budget,
+                    bound: skip.bound,
+                    since: skip.since,
                 }
+            } else {
+                Sink::Count(&mut self.coded.blocks)
+            };
+            self.crew.run(&sweep, &mut sink, executor)?;
+            if code {
+                (skip.bound, skip.since) = sink.bound();
             }
         }
         // The next tile's blocks tell their own.
@@ -1746,6 +1854,7 @@ impl Working {
         src: Source<'_>,
         params: &EncodeParams,
         plan: &Plan,
+        executor: Option<&dyn Executor>,
     ) -> Result<(), Error> {
         let n = plan.comps.len();
         self.coded.roi = vec![0; n];
@@ -1756,9 +1865,7 @@ impl Working {
         let mut held = vec![false; n];
         for t in 0..self.coded.tiles.len() {
             let rects = comp_rects(&self.coded.tiles[t].layout);
-            self.planes.fill(self.level, src, plan, &rects)?;
-            self.planes
-                .transform(self.level, &mut self.forward, plan, &rects)?;
+            self.transform(src, plan, &rects, executor)?;
             self.roi_masks(params, plan, &rects)?;
             for (h, mask) in held.iter_mut().zip(&self.roi_masks) {
                 *h |= mask.contains(&true);
@@ -1785,11 +1892,12 @@ impl Working {
                     let x0 = band.px + (rect.x0 - band.rect.x0) as usize;
                     let y0 = band.py + (rect.y0 - band.rect.y0) as usize;
                     let (cw, ch) = (rect.width() as usize, rect.height() as usize);
-                    self.wide.resize(cw * ch, 0);
+                    let wide = &mut self.crew.first().wide;
+                    wide.resize(cw * ch, 0);
                     let mut or = 0;
                     for y in 0..ch {
                         let at = (y0 + y) * w + x0;
-                        let out = &mut self.wide[y * cw..(y + 1) * cw];
+                        let out = &mut wide[y * cw..(y + 1) * cw];
                         self.planes.quantise_wide(comp.kind, c, at, out, m64);
                         for (v, &inside) in out.iter().zip(&self.roi_masks[c][at..at + cw]) {
                             if !inside {
@@ -2072,7 +2180,11 @@ const ORDERED: Allowance = Allowance {
 
 /// Bytes of every tile's layout, held at once: its code-blocks, precincts,
 /// precinct bands and tag trees as the decoder lays them out, and the
-/// encoder's own entry for each code-block.
+/// encoder's own entry for each code-block. And with them, where an encode
+/// is spread over threads, what each thread past the first reserves
+/// ([`Working::count_threads`]): so the allowance holds what an encode
+/// keeps beside its samples on any number of threads, and an encode on
+/// one thread counts what it always did.
 const LAID: Allowance = Allowance {
     per_sample: 16,
     base: 1 << 26,

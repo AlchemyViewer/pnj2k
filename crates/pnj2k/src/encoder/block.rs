@@ -389,20 +389,28 @@ impl Coder {
     /// Codes `job` onto the end of `out`, one [`PassOut`] per pass onto
     /// `passes`, at instruction set level `level`, leaving only the bytes
     /// its last pass needs.
+    ///
+    /// Gives the least slope of a bit-plane that the job's `stop` let
+    /// coding go on past, infinity where there was none: with any `stop`
+    /// up to it the block is coded to the same bytes and passes, since
+    /// coding would stop nowhere sooner, and where it stopped it stops
+    /// still. An encode spread over threads codes a block before the bound
+    /// on the last layer's threshold is known for it, and by this tells
+    /// whether the bound it came to would have coded the block otherwise.
     pub(crate) fn code<M: Magnitude>(
         &mut self,
         level: Level,
         job: &Job<'_, M>,
         out: &mut Vec<u8>,
         passes: &mut Vec<PassOut>,
-    ) {
+    ) -> f64 {
         let (w, h) = (job.width, job.height);
         debug_assert!(
             w <= MAX_BLOCK_SIDE && h <= MAX_BLOCK_SIDE && w * h <= MAX_BLOCK_AREA,
             "a code-block of {w}x{h}, larger than Part 1 has"
         );
         if job.planes == 0 || job.passes == 0 || w == 0 || h == 0 {
-            return;
+            return f64::INFINITY;
         }
         let stripes = h.div_ceil(4);
         let stride = w + 2;
@@ -448,7 +456,7 @@ impl Coder {
             vcausal: job.style & block_style::VCAUSAL != 0,
             acc: Acc::default(),
         };
-        dispatch!(level, simd => b.passes(simd, out, passes, job));
+        dispatch!(level, simd => b.passes(simd, out, passes, job))
     }
 }
 
@@ -601,13 +609,15 @@ impl<M: Magnitude> Block<'_, M> {
         out: &mut Vec<u8>,
         passes: &mut Vec<PassOut>,
         job: &Job<'_, M>,
-    ) {
+    ) -> f64 {
         let mut cx = INITIAL_CX;
         let start = out.len();
         // The distortion removed and the bytes output at the last plane's
         // end.
         let (mut plane_gain, mut plane_bytes) = (0.0, 0usize);
         let mut gain = 0.0;
+        // The least slope of a plane that coding went on past.
+        let mut least = f64::INFINITY;
         let style = job.style;
         let raw = |k: u32| style & block_style::BYPASS != 0 && k >= 10 && !k.is_multiple_of(3);
         let reset = style & block_style::RESET != 0;
@@ -670,15 +680,22 @@ impl<M: Magnitude> Block<'_, M> {
                     passes.push(PassOut { len: 0, gain: g });
                     self.snaps.push(mq.snapshot(out));
                     k += 1;
-                    if matches!(kind, Kind::Cleanup) && job.stop > 0.0 {
+                    if matches!(kind, Kind::Cleanup) {
                         // A plane done: the bytes it took, as near as the
                         // output so far says, and what it removed.
                         let bytes = out.len() - start;
                         let slope =
                             (gain - plane_gain) * job.weight / (bytes - plane_bytes).max(1) as f64;
-                        if k > 1 && slope > 0.0 && slope < job.stop {
-                            stopped = true;
-                            break;
+                        if k > 1 && slope > 0.0 {
+                            if slope < job.stop {
+                                stopped = true;
+                                break;
+                            }
+                            // The last plane's slope stops nothing: no
+                            // pass follows it.
+                            if k < job.passes {
+                                least = least.min(slope);
+                            }
                         }
                         (plane_gain, plane_bytes) = (gain, bytes);
                     }
@@ -702,6 +719,7 @@ impl<M: Magnitude> Block<'_, M> {
                 p.len = at + len;
             }
         }
+        least
     }
 
     /// Codes a significance propagation or refinement pass in raw bits.

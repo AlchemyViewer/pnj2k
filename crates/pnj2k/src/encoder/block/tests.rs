@@ -427,3 +427,80 @@ fn specialised_round_trip(w: usize, h: usize, data: &[u32]) {
         }
     }
 }
+
+/// A block coded under `stop`: its bytes, each pass's length and gain, and
+/// the least slope its coding went on past.
+fn stopped(job: &Job<'_>, stop: f64) -> (Vec<u8>, Vec<(u32, u64)>, f64) {
+    let (mut out, mut passes) = (Vec::new(), Vec::new());
+    let job = Job {
+        data: job.data,
+        stop,
+        ..*job
+    };
+    let least = Coder::default().code(Level::new(), &job, &mut out, &mut passes);
+    let passes = passes.iter().map(|p| (p.len, p.gain.to_bits())).collect();
+    (out, passes, least)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    /// The least slope a block's coding went on past is the highest stop
+    /// that codes it the same: under any stop up to it the bytes, lengths
+    /// and gains are those it has, and under any above it coding stops
+    /// sooner. An encode spread over threads holds a block coded before
+    /// its stop was known by this.
+    #[test]
+    fn a_stop_up_to_the_least_slope_past_codes_a_block_the_same(
+        (w, h, orient, data) in block(),
+        reversible: bool,
+        style in 0u8..64,
+        weight in 0.01f64..100.0,
+        factors in proptest::collection::vec(0.0f64..3.0, 1..8),
+    ) {
+        let p = planes(&data, 0);
+        prop_assume!(p > 0);
+        let job = Job {
+            data: &data,
+            width: w,
+            height: h,
+            orient,
+            planes: p,
+            passes: 3 * p - 2,
+            reversible,
+            frac: 0,
+            stop: 0.0,
+            weight,
+            style,
+        };
+        // From every pass coded, each stop a factor of the least slope the
+        // last went on past: at or below it, or above, where coding stops
+        // sooner and there is a new least to go from.
+        let (mut stop, mut was) = (0.0, stopped(&job, 0.0));
+        for f in factors {
+            if !was.2.is_finite() {
+                // Nowhere to stop: every stop codes it so.
+                let any = stopped(&job, f * 1e12);
+                prop_assert_eq!(&any.0, &was.0);
+                prop_assert_eq!(&any.1, &was.1);
+                break;
+            }
+            // A factor of the least slope, or of the stop where that is
+            // not below it.
+            let next = (was.2 * f.max(0.5)).max(stop);
+            let now = stopped(&job, next);
+            if next <= was.2 {
+                prop_assert_eq!(&now.0, &was.0, "stop {} to {}, least {}", stop, next, was.2);
+                prop_assert_eq!(&now.1, &was.1);
+                prop_assert_eq!(now.2.to_bits(), was.2.to_bits());
+            } else {
+                prop_assert!(
+                    now.1.len() < was.1.len(),
+                    "stop {} to {} past the least slope {} codes {} passes of {}",
+                    stop, next, was.2, now.1.len(), was.1.len()
+                );
+            }
+            (stop, was) = (next, now);
+        }
+    }
+}

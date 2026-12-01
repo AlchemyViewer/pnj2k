@@ -2,6 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+// The encoder's unit tests take the cases its integration tests draw, which
+// name the crate as a program that depends on it does.
+#[cfg(test)]
+extern crate self as pnj2k;
+
 mod codestream;
 mod colour;
 mod decoder;
@@ -49,8 +54,11 @@ pub mod encode {
     pub use crate::encoder::{
         BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content,
         EncodeParamsBuilder, HtSets, ImageRef16, Layer, Markers, Profile, ProgressionChange,
-        Quantisation, QuantisationStyle, Roi, TileAllocation, TileParts, Tiles, Weighting, resize,
+        Quantisation, QuantisationStyle, Roi, Threaded, TileAllocation, TileParts, Tiles,
+        Weighting, resize,
     };
+    #[doc(inline)]
+    pub use crate::executor::{Executor, ScopedThreads};
 }
 
 pub mod jp2 {
