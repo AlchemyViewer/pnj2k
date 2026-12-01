@@ -54,7 +54,7 @@ const REFINED: u32 = 1 << 14;
 const NEG: u32 = 1 << 15;
 
 pub(crate) const CTX_SIGN: usize = 9;
-const CTX_MAG: usize = 14;
+pub(crate) const CTX_MAG: usize = 14;
 pub(crate) const CTX_RUN: usize = 17;
 pub(crate) const CTX_UNIFORM: usize = 18;
 

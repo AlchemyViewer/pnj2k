@@ -818,27 +818,33 @@ energy gain. The step is fine enough for layer truncation to determine the
 rate. Six fraction bits support distortion estimates; ORing magnitudes
 gives the block's bit-plane count.
 
-Tier-1 shares the context words' windows and signs, and the tables, with
-the specialised decoder, and keeps per-row refinement and visit bits in
-the words too. A pass of the arithmetic encoder takes 16 of them at a
-time and makes, in vectors, a map of the samples it is to code, a bit a
-sample in the order of the scan, and goes from one set bit to the next;
-a significance propagation pass adds to the map the samples that one
-coded in those 16 columns gives a significant neighbour. The encoder's
-contexts hold Qe beside their state as the decoder's do, and a decision
-is coded with no branch on the symbol, on the exchange of the
-sub-intervals or on renormalisation: the one branch is on whether the
-shift fills the byte in hand. Each kind of pass is a function of its own,
-with the encoder's registers in a local, and with them what the pass
-reads of the block and its distortion sums: a store through the words
-could otherwise change any of those. A cleanup pass finds first, from the
-words and the samples' own bits, the columns that have nothing
-significant in or around them and no bit of the plane: each codes one
-run-length decision of 0, and as many of a run of them as cannot
-renormalise are one step of the arithmetic encoder. MQ register snapshots
-after each pass determine the shortest byte prefix that decodes all
-passes through that point, including the decoder's synthetic 1 bits
-beyond the prefix.
+Tier-1 keeps a block as the specialised decoder does, in maps of 64
+bits, a word for each 16 columns of a stripe in the order a pass scans
+them: the samples significant, their signs, those refined, those the
+plane's significance propagation pass visited, the plane's bits and the
+samples the block has. The samples are put in the order of the scan once
+a block. A pass lists its decisions, a byte each, before the arithmetic
+encoder codes them. For each word, which of its 64 samples the pass
+codes, and the context each is coded in, are worked out in the maps all
+at once: a zero coding context from the counts of a sample's significant
+neighbours, a sign context from the four nearest and their signs, each
+neighbour as the pass leaves it where it comes before the sample and as
+the pass found it after. They are made bytes in a vector, and the bytes
+of the samples coded are closed up onto the list by a compress. Which
+samples a significance propagation pass makes significant is a fixed
+point over the word; a cleanup pass makes significant every sample it
+codes with its bit set. The encoder's contexts hold Qe beside their
+state as the decoder's do, and a decision is coded with no branch on the
+symbol, on the exchange of the sub-intervals or on renormalisation: the
+one branch is on whether the shift fills the byte in hand. Each kind of
+pass is a function of its own, with the encoder's registers in a local.
+A cleanup pass's columns with nothing significant in or around them and
+no bit of the plane each code one run-length decision of 0: the list
+holds a run of them as one byte, and as many of a run's decisions as
+cannot renormalise are one step of the arithmetic encoder. MQ register
+snapshots after each pass determine the shortest byte prefix that
+decodes all passes through that point, including the decoder's
+synthetic 1 bits beyond the prefix.
 
 An HT code-block (`ht.rs`, T.814 Annex F) is coded as an HT set for each
 bit-plane it could be cut at: the cleanup pass down to that plane, and the

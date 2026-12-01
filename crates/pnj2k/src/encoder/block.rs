@@ -12,31 +12,39 @@
 //! Predictable termination retains the full termination pattern from D.4.2
 //! (MQ) or D.6 (raw).
 //!
-//! The encoder shares the context words' windows and signs, and the
-//! tables, with [`crate::tier1::fast`], and keeps each stripe row's
-//! refinement and visit flags in a word's top bits. It uses padding instead
-//! of edge tests and takes a stripe's words 16 at a time to find work. It
-//! encodes the sample bits where the decoder would read decisions.
+//! The coder keeps a block as maps of 64 bits, as the specialised decoder
+//! does ([`crate::tier1::fast`]): a word for each 16 columns of a stripe,
+//! with bit `4x + r` for row `r` of column `x`, in the order a pass scans
+//! them from bit 0. There are maps of the samples significant, of their
+//! signs, of those refined, of those the plane's significance propagation
+//! pass visited, of the plane's bits and of the samples the block has. A
+//! padding word either side of each stripe and a padding stripe above and
+//! below stand for the samples beyond the block's edges. The samples are
+//! taken into the order of the scan once a block, so that a plane's bits
+//! are four compares of 16 lanes to a word.
 //!
-//! A pass of the arithmetic encoder makes of each 16 words a map of the
-//! samples it is to code, a bit a sample in the order of the scan, and goes
-//! from one set bit to the next, where a loop over a column's four rows
-//! asks each in turn whether it has work. What a pass reads of the block it
-//! holds in locals, and its distortion sums too. The words are a slice the
-//! block borrows, and a store through them may, for all the optimiser
-//! knows, change any of the block's own fields: held in the block, each is
-//! read again after every sample marked significant, and the sums are added
-//! in memory.
+//! A pass makes a list of its decisions, a byte each, and the arithmetic
+//! encoder then codes the list. The list takes no branch on a sample: for a
+//! word, which samples the pass codes and the context each is coded in are
+//! worked out in the maps for all 64 at once, as bytes in a vector, and the
+//! bytes of the samples coded are closed up onto the list by a compress.
+//! The arithmetic encoder, coding a decision a byte, then runs on its own,
+//! where finding the next sample had kept the encoder waiting.
 //!
-//! A cleanup pass takes a run of columns together where each has nothing
-//! significant in or around it and no bit of the plane in its four samples.
-//! Such a column codes one run-length decision, a 0, and changes nothing
-//! else, and the vectors that find a stripe's work find these too, from
-//! the samples' own bits. As many of a run's decisions as cannot
-//! renormalise are one step of the arithmetic encoder
-//! ([`MqEncoder::encode_zeros`]). In a photograph they were three
-//! quarters of a cleanup pass's columns, and a quarter of all an encode's
-//! decisions.
+//! A sample's context is that of its neighbours as they are when it is
+//! coded: those before it in the scan as the pass leaves them, those after
+//! it as the pass found them. In a significance propagation pass, which of
+//! a word's samples become significant is found as a fixed point: those
+//! with their bit set and a significant neighbour as the pass reaches the
+//! word, then those with their bit set beside one of them and before it,
+//! over again. Every sample a cleanup pass codes with its bit set becomes
+//! significant, and a column is coded in run-length mode where all four of
+//! its samples are coded and nothing around it is significant, which
+//! counts the column before it as the pass leaves it. Such a column with no
+//! bit of the plane codes one decision, a 0, and changes nothing; the list
+//! holds a run of them as a byte, and as many of a run's decisions as
+//! cannot renormalise are one step of the arithmetic encoder
+//! ([`MqEncoder::encode_zeros`]).
 //!
 //! Distortion uses midpoint reconstruction, E.1 with r = 1/2. The squared
 //! terms cancel when computing a pass's error reduction. The result is
@@ -48,152 +56,453 @@
 //! the midpoint of the remaining interval. Reversible coefficients have
 //! no fraction bits and reconstruct exactly at the last plane.
 
-use std::hint::select_unpredictable;
-use std::ops::BitOr;
-
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, dispatch, mask32x16, u32x16};
+use fearless_simd::{Level, dispatch, mask8x16, mask8x64, mask32x16, u8x16, u8x64, u32x16};
 
 use super::mq::{self, MqEncoder, RawEncoder, Snapshot};
 use crate::codestream::block_style;
-use crate::tier1::fast::{Cx, INITIAL_CX, NEIGHBOURS, SC, ZC, sig};
-use crate::tier1::{CTX_RUN, CTX_SIGN, CTX_UNIFORM};
+use crate::tier1::fast::{Cx, INITIAL_CX};
+use crate::tier1::{CTX_MAG, CTX_RUN, CTX_SIGN, CTX_UNIFORM};
 use crate::tier2::segment_end;
 use crate::tile::Orient;
 
 /// The sign bit of a quantised coefficient of 32 bits.
 pub(crate) const NEG: u32 = 1 << 31;
 
-/// The bit of a column's word saying its sample in row `r` of the stripe
-/// has been refined.
-const fn refined(r: u32) -> u32 {
-    1 << (24 + r)
-}
+/// The columns of a stripe that a word of a map holds.
+const GROUP: usize = 16;
 
-/// The bit of a column's word saying a pass of this plane has visited its
-/// sample in row `r` of the stripe.
-const fn visited(r: u32) -> u32 {
-    1 << (28 + r)
-}
+/// The first row of each column in a word of a map, and the last.
+const TOP: u64 = 0x1111_1111_1111_1111;
+const BOTTOM: u64 = 0x8888_8888_8888_8888;
 
-const SIG_ANY: u32 = sig(0) | sig(1) | sig(2) | sig(3);
-const VISITED_ALL: u32 = 0xF << 28;
+/// The maps a block is kept in.
+const MAPS: usize = 6;
 
-/// What `row` gives for each of a stripe's four rows, in one.
-///
-/// `row` is a closure marked `#[inline(always)]`, as is everything between
-/// a dispatch and a vector operation. A closure bound with `let` cannot be
-/// marked, and a function passed by its name is called through a shim that
-/// is not: where the optimiser leaves either out of line, it is compiled
-/// without the instruction set, and every vector operation in it is a call.
+/// The words a map has room for, a power of two: the most a block of Part 1
+/// takes is 774, a word to each of 256 stripes of a block four samples
+/// wide, with the padding. Maps are indexed through [`at`], which can then
+/// be past no map's end.
+const MAP: usize = 1024;
+
+/// The bytes a list has room for, a power of two: more than a pass of a
+/// block of 4096 samples lists, and [`SLACK`] more. Lists are indexed
+/// through a mask too.
+const LIST: usize = 1 << 14;
+
+/// A list's bytes: room for [`LIST`] and a compress's store past it.
+const ROOM: usize = LIST + 16;
+
+/// The contexts a pass codes in: the 19 of Table D.9, with room to take a
+/// decision's context from its byte on a list with no bounds check.
+const CONTEXTS: usize = 32;
+
+/// The contexts at the start of a block, and after a reset.
+const INITIAL: [Cx; CONTEXTS] = {
+    let mut cx = [Cx::of(0); CONTEXTS];
+    let mut i = 0;
+    while i < INITIAL_CX.len() {
+        cx[i] = INITIAL_CX[i];
+        i += 1;
+    }
+    cx
+};
+
+/// The byte on a list that stands for a run of quiet columns, each a
+/// decision of 0 in the run-length context, with their count less one in
+/// its low seven bits. Any other byte is a decision: its context times two,
+/// and its symbol.
+const RUN: u8 = 0x80;
+
+/// The bytes a list may take past a pass's decisions: a compress stores
+/// 16 bytes where it closes up as few as none.
+const SLACK: usize = 64;
+
+/// Word `k` of a map.
 #[inline(always)]
-fn rows<T: BitOr<Output = T>>(row: impl Fn(u32) -> T) -> T {
-    row(0) | row(1) | row(2) | row(3)
+const fn at(k: usize) -> usize {
+    k & (MAP - 1)
 }
 
-/// Which of 16 columns' words show work for significance propagation: a
-/// row neither significant nor visited, with a significant neighbour.
+/// Byte `n` of a list, which a compress may store 16 bytes from.
 #[inline(always)]
-fn propagates<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
-    let zero = u32x16::splat(simd, 0);
-    rows(
-        #[inline(always)]
-        |r| {
-            let free = (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(zero);
-            free & (v & u32x16::splat(simd, NEIGHBOURS << (3 * r))).simd_ne(zero)
-        },
-    )
+const fn on(n: usize) -> usize {
+    n & (LIST - 1)
 }
 
-/// Which of 16 columns' words show work for refinement: a row significant
-/// before this plane.
+/// In each sample's place, the sample above it: `m`'s, and in the first
+/// row, the last row of `up`, the word above.
 #[inline(always)]
-fn refines<S: Simd>(simd: S, v: u32x16<S>) -> mask32x16<S> {
-    rows(
-        #[inline(always)]
-        |r| (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(u32x16::splat(simd, sig(r))),
-    )
+const fn north(m: u64, up: u64) -> u64 {
+    (m << 1 & !TOP) | (up >> 3 & TOP)
 }
 
-/// A bit of each of 16 columns as the first of the column's four in a map
-/// of their samples: bit `x` to bit `4 * x`.
-///
-/// A map has a bit a sample in the order a pass scans them, bit `4 * x + r`
-/// for row `r` of column `x`, so that its lowest set bit is the next sample
-/// to code.
+/// In each sample's place, the sample below it: `m`'s, and in the last
+/// row, the first row of `down`, the word below.
 #[inline(always)]
-fn spread(x: u64) -> u64 {
-    let x = (x | x << 24) & 0x0000_00FF_0000_00FF;
-    let x = (x | x << 12) & 0x000F_000F_000F_000F;
-    let x = (x | x << 6) & 0x0303_0303_0303_0303;
-    (x | x << 3) & 0x1111_1111_1111_1111
+const fn south(m: u64, down: u64) -> u64 {
+    (m >> 1 & !BOTTOM) | (down << 3 & BOTTOM)
 }
 
-/// Sets the flags a map has for each of `words`' columns: a column's four
-/// bits of `map` as the four flags from `first`, the flag of row 0.
+/// In each sample's place, the sample before it in its row: `m`'s, and in
+/// the first column, the last column of `before`, the word before.
 #[inline(always)]
-fn flag(words: &mut [u32], map: u64, first: u32) {
-    for (c, word) in words.iter_mut().enumerate() {
-        *word |= ((map >> (4 * c)) as u32 & 0xF) * first;
+const fn west(m: u64, before: u64) -> u64 {
+    m << 4 | before >> 60
+}
+
+/// In each sample's place, the sample after it in its row: `m`'s, and in
+/// the last column, the first column of `after`, the word after.
+#[inline(always)]
+const fn east(m: u64, after: u64) -> u64 {
+    m >> 4 | after << 60
+}
+
+/// The samples of a word that come after one of `m`'s in the scan and
+/// border it: the one below it, and the next column's three beside it.
+#[inline(always)]
+const fn later(m: u64) -> u64 {
+    (m << 1 & !TOP) | (m << 3 & !BOTTOM) | m << 4 | (m << 5 & !TOP)
+}
+
+/// The samples of a word with a sample of `m` in or above or below them,
+/// those of `up` and `down`, the words above and below, included.
+#[inline(always)]
+const fn upright(m: u64, up: u64, down: u64) -> u64 {
+    m | north(m, up) | south(m, down)
+}
+
+/// The columns of a word with anything in `m`, at their first row.
+#[inline(always)]
+const fn columns(m: u64) -> u64 {
+    (m | m >> 1 | m >> 2 | m >> 3) & TOP
+}
+
+/// The words of a map around a word: above and below it, before and after
+/// it, and those to either side of the words above and below.
+#[derive(Clone, Copy)]
+struct Near {
+    up: u64,
+    down: u64,
+    before: u64,
+    after: u64,
+    up_before: u64,
+    up_after: u64,
+    down_before: u64,
+    down_after: u64,
+}
+
+impl Near {
+    /// The words around word `k` of `map`, whose stripes are `pitch` words
+    /// apart; with none below where `causal`, for a vertically causal
+    /// block's significance, which takes no account of the stripe below
+    /// (D.7).
+    #[inline(always)]
+    fn of(map: &[u64; MAP], k: usize, pitch: usize, causal: bool) -> Self {
+        let (down, down_before, down_after) = if causal {
+            (0, 0, 0)
+        } else {
+            (
+                map[at(k + pitch)],
+                map[at(k + pitch - 1)],
+                map[at(k + pitch + 1)],
+            )
+        };
+        Self {
+            up: map[at(k - pitch)],
+            down,
+            before: map[at(k - 1)],
+            after: map[at(k + 1)],
+            up_before: map[at(k - pitch - 1)],
+            up_after: map[at(k - pitch + 1)],
+            down_before,
+            down_after,
+        }
+    }
+
+    /// The samples of a word with a significant neighbour, the word's own
+    /// significant samples being `own` and those around it as in `self`.
+    #[inline(always)]
+    const fn neighbours(&self, own: u64) -> u64 {
+        let here = upright(own, self.up, self.down);
+        let before = upright(self.before, self.up_before, self.down_before);
+        let after = upright(self.after, self.up_after, self.down_after);
+        north(own, self.up) | south(own, self.down) | west(here, before) | east(here, after)
+    }
+
+    /// The rows above and below the word's stripe, a flag a column at its
+    /// first row; and those of the words before and after it.
+    #[inline(always)]
+    const fn rims(&self) -> (u64, u64, u64) {
+        (
+            (self.up >> 3 & TOP) | (self.down & TOP),
+            (self.up_before >> 3 & TOP) | (self.down_before & TOP),
+            (self.up_after >> 3 & TOP) | (self.down_after & TOP),
+        )
     }
 }
 
-/// The samples that a sample of row `r` becoming significant gives a
-/// significant neighbour, of those a pass has yet to reach in its 16
-/// columns: the one under it and those beside it in the next column, in a
-/// map, from the first bit of its own column.
-///
-/// The samples it gives one in the stripe below are in that stripe's words
-/// by the time they are read.
-const GAINS: [u64; 4] = [0x32, 0x74, 0xE8, 0xC0];
-
-/// Marks row `r` of the column at word `i` significant, with sign `neg`.
-///
-/// `f` is the column's own word as its caller holds it; the windows of the
-/// words around it are marked in `words`. There is no branch on the row,
-/// which a pass going from sample to sample cannot predict: a row with no
-/// neighbour in another stripe ORs nothing into the stripe below.
-#[inline(always)]
-fn set_significant(
-    words: &mut [u32],
-    stride: usize,
-    vcausal: bool,
-    f: &mut u32,
-    i: usize,
-    r: u32,
-    neg: u32,
-) {
-    *f |= sig(r) | neg << (19 + r);
-    words[i - 1] |= 1 << (3 * r + 5);
-    words[i + 1] |= 1 << (3 * r + 3);
-    // The stripe above sees a first row and the stripe below a last one.
-    // Under vertically causal contexts the stripe above takes the stripe
-    // below as insignificant (D.7), in every context.
-    let first = r == 0;
-    let seen = u32::from((first && !vcausal) || r == 3);
-    let j = select_unpredictable(first, i - stride, i + stride);
-    let low = select_unpredictable(first, 15u32, 0);
-    let sign = select_unpredictable(first, 23u32, 18);
-    let far = &mut words[j - 1..j + 2];
-    far[0] |= seen << (low + 2);
-    far[1] |= seen << (low + 1) | (neg & seen) << sign;
-    far[2] |= seen << low;
+/// The significance each sample of a word sees in its eight neighbours, a
+/// map each.
+#[derive(Clone, Copy)]
+struct Around {
+    n: u64,
+    s: u64,
+    w: u64,
+    e: u64,
+    nw: u64,
+    ne: u64,
+    sw: u64,
+    se: u64,
 }
 
-/// The sign table's entry for row `r` of a column whose word is `f`,
-/// between the words `west` and `east`: the context in its low three bits,
-/// and above them whether the sign is coded flipped.
+impl Around {
+    /// What each sample of a word sees around it when it is coded: the
+    /// word's samples before it as `seen` has them and those after as
+    /// `own` does, and the words around it as `near` has them.
+    #[inline(always)]
+    const fn of(seen: u64, own: u64, near: &Near) -> Self {
+        Self {
+            n: north(seen, near.up),
+            s: south(own, near.down),
+            w: west(seen, near.before),
+            e: east(own, near.after),
+            nw: west(north(seen, near.up), north(near.before, near.up_before)),
+            ne: east(north(own, near.up), north(near.after, near.up_after)),
+            sw: west(south(seen, near.down), south(near.before, near.down_before)),
+            se: east(south(own, near.down), south(near.after, near.down_after)),
+        }
+    }
+
+    /// The zero coding context (Table D.1) of each sample, as four maps of
+    /// the context's bits from the lowest, for a band of orientation
+    /// `orient`: 0 for LL and LH, 1 for HL, 2 for HH.
+    #[inline(always)]
+    const fn zero_contexts(&self, orient: u8) -> [u64; 4] {
+        // HL takes the vertical neighbours where LL and LH take the
+        // horizontal ones.
+        let (h0, h1, v0, v1) = if orient == 1 {
+            (self.n, self.s, self.w, self.e)
+        } else {
+            (self.w, self.e, self.n, self.s)
+        };
+        // Two horizontal neighbours, or one; the same of the vertical.
+        let (h2, h1) = (h0 & h1, h0 ^ h1);
+        let (v2, v1) = (v0 & v1, v0 ^ v1);
+        // The diagonal ones, d = d0 + 2u with u from 0 to 2: u is 1 where
+        // `u1` and 2 where `u2`.
+        let (a1, a2) = (self.nw ^ self.ne, self.nw & self.ne);
+        let (b1, b2) = (self.sw ^ self.se, self.sw & self.se);
+        let d0 = a1 ^ b1;
+        let u1 = a2 ^ b2 ^ (a1 & b1);
+        let u2 = a2 & b2;
+        let d_1 = self.nw | self.ne | self.sw | self.se;
+        let d_2 = u1 | u2;
+        if orient == 2 {
+            let hv_1 = h2 | h1 | v2 | v1;
+            let hv_2 = h2 | v2 | (h1 & v1);
+            let d_3 = u2 | (u1 & d0);
+            let (d2, d1, none) = (u1 & !d0, !d_2 & d0, !d_1);
+            [
+                !d_3 & ((d2 & hv_1) | (d1 & (hv_2 | !hv_1)) | (none & hv_1 & !hv_2)),
+                !d_3 & (d2 | (d1 & !hv_1) | (none & hv_2)),
+                !d_3 & (d2 | (d1 & hv_1)),
+                d_3,
+            ]
+        } else {
+            let v_1 = v2 | v1;
+            [
+                !h2 & ((h1 & (v_1 | !d_1)) | (!h1 & !v2 & (v1 | (!d_2 & d_1)))),
+                !h2 & ((h1 & (v_1 | d_1)) | (!h1 & !v2 & (v1 | d_2))),
+                !h2 & (h1 | v2),
+                h2,
+            ]
+        }
+    }
+
+    /// The sign context (Table D.3) of each sample, from its four nearest
+    /// neighbours' significance and their signs `signs` (above, below,
+    /// before and after it): three maps of the context's offset from the
+    /// first sign context from its lowest bit, and a map of the samples
+    /// whose sign is coded flipped.
+    #[inline(always)]
+    const fn sign_contexts(&self, signs: [u64; 4]) -> ([u64; 3], u64) {
+        let [n, s, w, e] = signs;
+        let (np, nm) = (self.n & !n, self.n & n);
+        let (sp, sm) = (self.s & !s, self.s & s);
+        let (wp, wm) = (self.w & !w, self.w & w);
+        let (ep, em) = (self.e & !e, self.e & e);
+        // Where each sum, clamped to one, is 1 and where it is -1.
+        let (hp, hm) = ((wp & !em) | (ep & !wm), (wm & !ep) | (em & !wp));
+        let (vp, vm) = ((np & !sm) | (sp & !nm), (nm & !sp) | (sm & !np));
+        // A negative horizontal sum, or none and a negative vertical one,
+        // is taken as its opposite, the sign then flipped.
+        let flip = hm | (!hp & vm);
+        let h = hp | hm;
+        let (up, down) = ((flip & vm) | (!flip & vp), (flip & vp) | (!flip & vm));
+        ([(h & !up & !down) | (!h & up), h & !up, h & up], flip)
+    }
+}
+
+/// The signs of the four nearest neighbours of each sample of word `k` of
+/// the map of signs `neg`: above, below, before and after it.
 #[inline(always)]
-fn sign_entry(f: u32, west: u32, east: u32, r: u32) -> u32 {
-    let index = (f >> (3 * r + 1) & 1)
-        | (f >> (18 + r) & 1) << 1
-        | (f >> (3 * r + 7) & 1) << 2
-        | (f >> (20 + r) & 1) << 3
-        | (f >> (3 * r + 3) & 1) << 4
-        | (west >> (19 + r) & 1) << 5
-        | (f >> (3 * r + 5) & 1) << 6
-        | (east >> (19 + r) & 1) << 7;
-    u32::from(SC[index as usize])
+fn signs(neg: &[u64; MAP], k: usize, pitch: usize) -> [u64; 4] {
+    let own = neg[at(k)];
+    [
+        north(own, neg[at(k - pitch)]),
+        south(own, neg[at(k + pitch)]),
+        west(own, neg[at(k - 1)]),
+        east(own, neg[at(k + 1)]),
+    ]
+}
+
+/// The bits of `a` and `b` one after the other, `a`'s first, as the zips
+/// of two vectors lie: those of the first 32 samples, and of the last.
+#[inline(always)]
+fn interleave<S: Simd>(simd: S, a: u64, b: u64) -> (u64, u64) {
+    let (one, none) = (u8x64::splat(simd, 1), u8x64::splat(simd, 0));
+    let a = mask8x64::from_bitmask(simd, a).select(one, none);
+    let b = mask8x64::from_bitmask(simd, b).select(one, none);
+    (
+        simd.zip_low_u8x64(a, b).simd_ne(none).to_bitmask(),
+        simd.zip_high_u8x64(a, b).simd_ne(none).to_bitmask(),
+    )
+}
+
+/// A byte for each of a word's 64 samples: `base`, plus each map's weight
+/// where the map has the sample.
+#[inline(always)]
+fn bytes<S: Simd, const N: usize>(simd: S, base: u8, maps: [(u64, u8); N]) -> u8x64<S> {
+    let zero = u8x64::splat(simd, 0);
+    let mut v = u8x64::splat(simd, base);
+    for (map, weight) in maps {
+        v += mask8x64::from_bitmask(simd, map).select(u8x64::splat(simd, weight), zero);
+    }
+    v
+}
+
+/// Puts the bytes of `v` that `chosen` names, a bit each, onto `list` from
+/// `n`, in order, and moves `n` past them; `list` has 16 bytes of room
+/// beyond them.
+#[inline(always)]
+fn put<S: Simd>(simd: S, list: &mut [u8; ROOM], n: &mut usize, v: u8x64<S>, chosen: u64) {
+    let (low, high) = v.split();
+    let (a, b) = low.split();
+    let (c, d) = high.split();
+    put16(simd, list, n, a, chosen);
+    put16(simd, list, n, b, chosen >> 16);
+    put16(simd, list, n, c, chosen >> 32);
+    put16(simd, list, n, d, chosen >> 48);
+}
+
+/// [`put`] of 16 bytes, by the low 16 bits of `chosen`.
+#[inline(always)]
+fn put16<S: Simd>(simd: S, list: &mut [u8; ROOM], n: &mut usize, v: u8x16<S>, chosen: u64) {
+    let chosen = chosen & 0xFFFF;
+    let i = on(*n);
+    v.compress(mask8x16::from_bitmask(simd, chosen))
+        .store_slice(&mut list[i..i + 16]);
+    *n += chosen.count_ones() as usize;
+}
+
+/// Puts `quiet` columns on `list` from `n`, as bytes of [`RUN`], and moves
+/// `n` past them.
+#[inline(always)]
+fn flush(list: &mut [u8; ROOM], n: &mut usize, quiet: &mut u32) {
+    while *quiet > 0 {
+        let take = (*quiet).min(128);
+        list[on(*n)] = RUN | (take - 1) as u8;
+        *n += 1;
+        *quiet -= take;
+    }
+}
+
+/// Codes a list of decisions, none a run.
+#[inline(always)]
+fn code(mq: &mut MqEncoder, out: &mut Vec<u8>, cx: &mut [Cx; CONTEXTS], list: &[u8]) {
+    for &d in list {
+        mq.encode(
+            out,
+            &mut cx[usize::from(d >> 1) & (CONTEXTS - 1)],
+            u32::from(d & 1),
+        );
+    }
+}
+
+/// Codes a list of decisions and runs of quiet columns.
+#[inline(always)]
+fn code_runs(mq: &mut MqEncoder, out: &mut Vec<u8>, cx: &mut [Cx; CONTEXTS], list: &[u8]) {
+    for &d in list {
+        if d & RUN != 0 {
+            mq.encode_zeros(out, &mut cx[CTX_RUN], u32::from(d & !RUN) + 1);
+        } else {
+            mq.encode(
+                out,
+                &mut cx[usize::from(d >> 1) & (CONTEXTS - 1)],
+                u32::from(d & 1),
+            );
+        }
+    }
+}
+
+/// The place in its word of the last sample `rest` has, which it then
+/// has no more.
+///
+/// A sum takes its samples in any order, and so from the last, by lzcnt:
+/// tzcnt on a Zen 5 waits for the register it writes, which in a loop over
+/// a word's samples holds what the previous sample's load made of it.
+#[inline(always)]
+fn last(rest: &mut u64) -> usize {
+    let lz = rest.leading_zeros();
+    *rest &= !(1 << 63 >> lz);
+    (63 - lz) as usize
+}
+
+/// The sum of the figures `t` of the samples `of` names among a word's
+/// samples `word`, at the plane of bit `shift`, a sample at a time: for
+/// 64-bit magnitudes, whose deep blocks are few.
+#[inline(always)]
+fn sum<M: Magnitude>(word: &[M], of: u64, shift: u32, half: u32) -> M::Wide {
+    let mut t = M::Wide::default();
+    let mut rest = of;
+    while rest != 0 {
+        t += word[last(&mut rest) & 63].t(shift, half);
+    }
+    t
+}
+
+/// The sum of a vector's lanes.
+#[inline(always)]
+fn total<S: Simd>(v: u32x16<S>) -> u64 {
+    let (a, b) = v.split();
+    let (c, d) = (a + b).split();
+    (c + d).as_array().iter().map(|&x| u64::from(x)).sum()
+}
+
+/// Puts on `list` from `n` the decisions of the samples `of` of a word, in
+/// order, and moves `n` past them: each sample's byte of `zero`, and where
+/// it is among `new`, its byte of the sign bytes after it. `pairs` are the
+/// bytes of `zero` and of the sign bytes lane by lane, in two vectors,
+/// made where any sample is among `new`.
+#[inline(always)]
+fn entries<S: Simd>(
+    simd: S,
+    list: &mut [u8; ROOM],
+    n: &mut usize,
+    zero: u8x64<S>,
+    pairs: (u8x64<S>, u8x64<S>),
+    of: u64,
+    new: u64,
+) {
+    let new = new & of;
+    if new == 0 {
+        put(simd, list, n, zero, of);
+    } else {
+        let (low, high) = interleave(simd, of, new);
+        put(simd, list, n, pairs.0, low);
+        put(simd, list, n, pairs.1, high);
+    }
 }
 
 /// A quantised coefficient: its magnitude, with its sign in the top bit,
@@ -201,8 +510,6 @@ fn sign_entry(f: u32, west: u32, east: u32, r: u32) -> u32 {
 pub(crate) trait Magnitude: Copy + Default + 'static {
     /// The sums of the figures of a pass's decisions.
     type Wide: Copy + Default + std::ops::AddAssign + Figures;
-    /// Bit `shift` of the magnitude.
-    fn bit(self, shift: u32) -> u32;
     /// 1 where the coefficient is negative.
     fn sign(self) -> u32;
     /// The magnitude, without the sign.
@@ -211,28 +518,24 @@ pub(crate) trait Magnitude: Copy + Default + 'static {
     fn t(self, shift: u32, half: u32) -> Self::Wide;
     /// The magnitudes as 32-bit ones, where they are.
     fn narrow(data: &[Self]) -> Option<&[u32]>;
-    /// The columns with bit `shift` clear in each of four rows.
-    ///
-    /// The rows are of `w` samples and the first starts at `data[m]`; the
-    /// columns are those of `of`, a bit each from the lowest, among the
-    /// `n` from there, at most 16. Bits outside `of` are meaningless.
-    fn clear<S: Simd>(
+    /// Bit `shift` of each of the 64 samples of a word, in the order of the
+    /// scan: a map.
+    fn bits<S: Simd>(simd: S, word: &[Self], shift: u32) -> u64;
+    /// The sums of the figures `t` of the samples each of `of` names among
+    /// a word's 64 samples, at the plane of bit `shift`.
+    fn sums<S: Simd, const N: usize>(
         simd: S,
-        data: &[Self],
-        m: usize,
-        w: usize,
+        word: &[Self],
         shift: u32,
-        of: u64,
-        n: usize,
-    ) -> u64;
+        half: u32,
+        of: [u64; N],
+    ) -> [Self::Wide; N];
+    /// The buffer of `scan` that holds magnitudes of this width.
+    fn buffer(scan: &mut Scan) -> &mut Vec<Self>;
 }
 
 impl Magnitude for u32 {
     type Wide = u64;
-    #[inline(always)]
-    fn bit(self, shift: u32) -> u32 {
-        self >> shift & 1
-    }
     #[inline(always)]
     fn sign(self) -> u32 {
         self >> 31
@@ -250,43 +553,60 @@ impl Magnitude for u32 {
     fn narrow(data: &[u32]) -> Option<&[u32]> {
         Some(data)
     }
-    /// Sixteen columns at once, whichever are asked for.
+    /// Sixteen samples at a time.
     #[inline(always)]
-    fn clear<S: Simd>(
+    fn bits<S: Simd>(simd: S, word: &[u32], shift: u32) -> u64 {
+        let (bit, zero) = (u32x16::splat(simd, 1 << shift), u32x16::splat(simd, 0));
+        let mut map = 0;
+        for q in 0..4 {
+            let v = u32x16::from_slice(simd, &word[16 * q..16 * q + 16]);
+            map |= (v & bit).simd_ne(zero).to_bitmask() << (16 * q);
+        }
+        map
+    }
+    /// Sixteen samples at a time, a figure in 32 bits: it is at most
+    /// twice 2^31 - 1, plus 1. A lane's sums are kept in two halves of 16
+    /// bits, which four figures cannot carry out of.
+    #[inline(always)]
+    fn sums<S: Simd, const N: usize>(
         simd: S,
-        data: &[u32],
-        m: usize,
-        w: usize,
+        word: &[u32],
         shift: u32,
-        _: u64,
-        n: usize,
-    ) -> u64 {
-        // A row's 16 samples; short of 16 columns, those there are, since
-        // the block's last row has nothing after it.
-        let any = rows(
-            #[inline(always)]
-            |r| {
-                let at = m + r as usize * w;
-                if n == 16 {
-                    u32x16::from_slice(simd, &data[at..at + 16])
-                } else {
-                    let mut part = [0u32; 16];
-                    part[..n].copy_from_slice(&data[at..at + n]);
-                    u32x16::from_slice(simd, &part)
-                }
-            },
+        half: u32,
+        of: [u64; N],
+    ) -> [u64; N] {
+        let below = u32x16::splat(simd, (2u32 << shift) - 1);
+        let (half, low, zero) = (
+            u32x16::splat(simd, half),
+            u32x16::splat(simd, 0xFFFF),
+            u32x16::splat(simd, 0),
         );
-        let bit = any & u32x16::splat(simd, 1 << shift);
-        bit.simd_eq(u32x16::splat(simd, 0)).to_bitmask()
+        let (mut lows, mut highs) = ([zero; N], [zero; N]);
+        for q in 0..4 {
+            let v = u32x16::from_slice(simd, &word[16 * q..16 * q + 16]) & below;
+            let t = v + v + half;
+            for i in 0..N {
+                let chosen = mask32x16::from_bitmask(simd, of[i] >> (16 * q)).select(t, zero);
+                lows[i] += chosen & low;
+                highs[i] += chosen >> 16;
+            }
+        }
+        // Not by `array::from_fn`, whose closure the optimiser may leave
+        // out of line, compiled without the instruction set.
+        let mut sums = [0; N];
+        for i in 0..N {
+            sums[i] = total(lows[i]) + (total(highs[i]) << 16);
+        }
+        sums
+    }
+    #[inline(always)]
+    fn buffer(scan: &mut Scan) -> &mut Vec<u32> {
+        &mut scan.narrow
     }
 }
 
 impl Magnitude for u64 {
     type Wide = u128;
-    #[inline(always)]
-    fn bit(self, shift: u32) -> u32 {
-        (self >> shift & 1) as u32
-    }
     #[inline(always)]
     fn sign(self) -> u32 {
         (self >> 63) as u32
@@ -304,27 +624,38 @@ impl Magnitude for u64 {
     fn narrow(_: &[u64]) -> Option<&[u32]> {
         None
     }
-    /// A column at a time, and only those asked for: the deep blocks these
-    /// are for are few.
+    /// A sample at a time: the deep blocks these are for are few.
     #[inline(always)]
-    fn clear<S: Simd>(
-        _: S,
-        data: &[u64],
-        m: usize,
-        w: usize,
-        shift: u32,
-        of: u64,
-        _: usize,
-    ) -> u64 {
-        let (mut rest, mut found) = (of, 0);
-        while rest != 0 {
-            let x = rest.trailing_zeros() as usize;
-            rest &= rest - 1;
-            let any = data[m + x] | data[m + w + x] | data[m + 2 * w + x] | data[m + 3 * w + x];
-            found |= u64::from(any >> shift & 1 == 0) << x;
+    fn bits<S: Simd>(_: S, word: &[u64], shift: u32) -> u64 {
+        let mut map = 0;
+        for (p, &v) in word.iter().enumerate() {
+            map |= (v >> shift & 1) << (p & 63);
         }
-        found
+        map
     }
+    #[inline(always)]
+    fn sums<S: Simd, const N: usize>(
+        _: S,
+        word: &[u64],
+        shift: u32,
+        half: u32,
+        of: [u64; N],
+    ) -> [u128; N] {
+        of.map(|m| sum(word, m, shift, half))
+    }
+    #[inline(always)]
+    fn buffer(scan: &mut Scan) -> &mut Vec<u64> {
+        &mut scan.wide
+    }
+}
+
+/// The samples of a block in the order of the scan, 64 to a word of a
+/// map, the words of each stripe in turn: as 32-bit magnitudes, or 64-bit
+/// ones.
+#[derive(Debug, Default)]
+pub(crate) struct Scan {
+    narrow: Vec<u32>,
+    wide: Vec<u64>,
 }
 
 /// What the sums of a pass's figures give: the squared error it removed.
@@ -379,7 +710,11 @@ pub(crate) struct Job<'a, M = u32> {
 /// A code-block coder, holding its buffers between blocks.
 #[derive(Debug, Default)]
 pub(crate) struct Coder {
-    words: Vec<u32>,
+    /// The block's maps, one after another.
+    maps: Vec<u64>,
+    scan: Scan,
+    /// A pass's decisions.
+    list: Vec<u8>,
     snaps: Vec<Snapshot>,
     marks: Vec<u32>,
     lens: Vec<u32>,
@@ -413,42 +748,87 @@ impl Coder {
             return f64::INFINITY;
         }
         let stripes = h.div_ceil(4);
-        let stride = w + 2;
-        self.words.clear();
-        // A padding stripe above and below, a padding column either side,
-        // and spare words for the 16-word loads in `columns` that run past
-        // the last row's end.
-        self.words.resize((stripes + 2) * stride + 64, 0);
-        let short = h % 4;
-        // Row r's visit flag is bit 28 + r: these are rows `short` to 3.
-        let outside = if short == 0 {
-            0
-        } else {
-            VISITED_ALL & !((1 << (28 + short)) - 1)
-        };
-        // Mark unused rows in the final stripe visited so every coding pass
-        // skips them without a separate height check.
-        if outside != 0 {
-            let row = stripes * stride + 1;
-            self.words[row..row + w].fill(outside);
+        let groups = w.div_ceil(GROUP);
+        // A padding word either side of each stripe, and a padding stripe
+        // above and below.
+        let pitch = groups + 2;
+        let size = (stripes + 2) * pitch;
+        debug_assert!(
+            size <= MAP,
+            "a code-block of {w}x{h} takes maps of {size} words"
+        );
+        if self.maps.len() < MAPS * MAP {
+            self.maps.resize(MAPS * MAP, 0);
         }
-        // LL and LH share zero coding contexts (Table D.1).
-        let zc = match job.orient {
-            Orient::Ll | Orient::Lh => &ZC[0],
-            Orient::Hl => &ZC[1],
-            Orient::Hh => &ZC[2],
-        };
+        for map in self.maps.as_chunks_mut::<MAP>().0 {
+            map[..size].fill(0);
+        }
+        let room = "room for the maps";
+        let (sig, rest) = self.maps.split_first_chunk_mut::<MAP>().expect(room);
+        let (neg, rest) = rest.split_first_chunk_mut::<MAP>().expect(room);
+        let (inside, rest) = rest.split_first_chunk_mut::<MAP>().expect(room);
+        let (refined, rest) = rest.split_first_chunk_mut::<MAP>().expect(room);
+        let (visited, rest) = rest.split_first_chunk_mut::<MAP>().expect(room);
+        let bits = rest.first_chunk_mut::<MAP>().expect(room);
+        let scan = M::buffer(&mut self.scan);
+        scan.clear();
+        scan.resize(64 * stripes * groups, M::default());
+        let data = &job.data[..w * h];
+        for s in 0..stripes {
+            let rows = (h - 4 * s).min(4);
+            for g in 0..groups {
+                let x0 = g * GROUP;
+                let n = (w - x0).min(GROUP);
+                let i = s * groups + g;
+                let word = &mut scan[64 * i..64 * i + 64];
+                let mut signs = 0;
+                for r in 0..rows {
+                    let row = &data[(4 * s + r) * w + x0..][..n];
+                    for (x, &v) in row.iter().enumerate() {
+                        let p = (4 * x + r) & 63;
+                        word[p] = v;
+                        signs |= u64::from(v.sign()) << p;
+                    }
+                }
+                let k = at((s + 1) * pitch + g + 1);
+                neg[k] = signs;
+                inside[k] = (u64::MAX >> (64 - 4 * n)) & (TOP * ((1 << rows) - 1));
+            }
+        }
+        // The most decisions a pass has: two a sample, and four more for a
+        // column in run-length mode with a bit of the plane.
+        debug_assert!(
+            3 * w * h + SLACK <= LIST,
+            "a list for a code-block of {w}x{h}"
+        );
+        if self.list.len() < ROOM {
+            self.list.resize(ROOM, 0);
+        }
         let mut b = Block {
-            words: &mut self.words,
+            sig,
+            neg,
+            inside,
+            refined,
+            visited,
+            bits,
+            size,
+            scan,
+            list: self
+                .list
+                .first_chunk_mut::<ROOM>()
+                .expect("room for a list"),
             snaps: &mut self.snaps,
             marks: &mut self.marks,
             lens: &mut self.lens,
-            data: &job.data[..w * h],
-            w,
-            stride,
+            groups,
+            pitch,
             stripes,
-            outside,
-            zc,
+            // LL and LH share zero coding contexts (Table D.1).
+            orient: match job.orient {
+                Orient::Ll | Orient::Lh => 0,
+                Orient::Hl => 1,
+                Orient::Hh => 2,
+            },
             plane: 0,
             shift: 0,
             frac: job.frac,
@@ -527,39 +907,6 @@ impl Acc<u64> {
     }
 }
 
-/// Visits active stripe columns left to right, scanning 64 at a time
-/// with `$work`. Calls `$body` with column `$x`. If the body makes a sample
-/// significant, it returns true so the next column is visited even if the
-/// initial scan found no work there.
-///
-/// `$work` is a function's name, called here from a closure marked
-/// `#[inline(always)]` (see [`rows`]).
-macro_rules! each_column {
-    ($blk:ident, $simd:ident, $row:expr, $work:path, |$x:ident| $body:expr) => {{
-        let mut c0 = 0;
-        while c0 < $blk.w {
-            let n = ($blk.w - c0).min(64);
-            let all = u64::MAX >> (64 - n);
-            let found = $blk.columns(
-                $simd,
-                $row + c0,
-                n,
-                #[inline(always)]
-                |simd, v| $work(simd, v),
-            );
-            let mut rest = found & all;
-            while rest != 0 {
-                let at = rest.trailing_zeros() as usize;
-                rest &= rest - 1;
-                let $x = c0 + at;
-                let changed: bool = $body;
-                rest |= u64::from(changed) << at << 1 & all;
-            }
-            c0 += 64;
-        }
-    }};
-}
-
 /// One pass's place in the plane order.
 #[derive(Clone, Copy)]
 enum Kind {
@@ -579,16 +926,31 @@ fn pass(k: u32, planes: u32) -> (Kind, u32) {
 }
 
 struct Block<'b, M: Magnitude> {
-    words: &'b mut [u32],
+    /// The maps, `pitch` words a stripe (see [`Coder::code`]): the samples
+    /// significant, the signs, the samples the block has, those refined,
+    /// those the plane's significance propagation pass visited, and the
+    /// plane's bits.
+    sig: &'b mut [u64; MAP],
+    neg: &'b [u64; MAP],
+    inside: &'b [u64; MAP],
+    refined: &'b mut [u64; MAP],
+    visited: &'b mut [u64; MAP],
+    bits: &'b mut [u64; MAP],
+    /// The words of the maps in use.
+    size: usize,
+    /// The samples in the order of the scan.
+    scan: &'b [M],
+    list: &'b mut [u8; ROOM],
     snaps: &'b mut Vec<Snapshot>,
     marks: &'b mut Vec<u32>,
     lens: &'b mut Vec<u32>,
-    data: &'b [M],
-    w: usize,
-    stride: usize,
+    /// The words of a stripe, and with its padding.
+    groups: usize,
+    pitch: usize,
     stripes: usize,
-    outside: u32,
-    zc: &'static [u8; 512],
+    /// The band's orientation, for its zero coding contexts (see
+    /// [`Around::zero_contexts`]).
+    orient: u8,
     plane: u32,
     /// The bit of a magnitude the plane is: the plane, past the fraction
     /// bits.
@@ -610,7 +972,7 @@ impl<M: Magnitude> Block<'_, M> {
         passes: &mut Vec<PassOut>,
         job: &Job<'_, M>,
     ) -> f64 {
-        let mut cx = INITIAL_CX;
+        let mut cx = INITIAL;
         let start = out.len();
         // The distortion removed and the bytes output at the last plane's
         // end.
@@ -637,12 +999,11 @@ impl<M: Magnitude> Block<'_, M> {
                     // Contexts reset at every pass boundary, raw passes'
                     // included.
                     if reset {
-                        cx = INITIAL_CX;
+                        cx = INITIAL;
                     }
                     self.acc = Acc::default();
                     let (kind, plane) = pass(k, job.planes);
-                    self.plane = plane;
-                    self.shift = plane + self.frac;
+                    self.at_plane(simd, k, kind, plane);
                     self.raw_pass(simd, kind, &mut bits, out);
                     let g = self.acc.gain(plane, self.frac, job.reversible);
                     gain += g;
@@ -661,12 +1022,11 @@ impl<M: Magnitude> Block<'_, M> {
                 self.snaps.clear();
                 while k < end {
                     if reset && k > 0 {
-                        cx = INITIAL_CX;
+                        cx = INITIAL;
                     }
                     self.acc = Acc::default();
                     let (kind, plane) = pass(k, job.planes);
-                    self.plane = plane;
-                    self.shift = plane + self.frac;
+                    self.at_plane(simd, k, kind, plane);
                     self.pass(simd, kind, &mut mq, out, &mut cx);
                     if segmark && matches!(kind, Kind::Cleanup) {
                         // The segmentation symbol, 1010, in the uniform
@@ -722,28 +1082,37 @@ impl<M: Magnitude> Block<'_, M> {
         least
     }
 
+    /// Takes the plane of pass `k` of kind `kind`, and the plane's bits
+    /// where the pass is its first: a significance propagation pass, or the
+    /// cleanup pass of the first plane.
+    #[inline(always)]
+    fn at_plane<S: Simd>(&mut self, simd: S, k: u32, kind: Kind, plane: u32) {
+        let first = k == 0 || matches!(kind, Kind::Significance);
+        self.plane = plane;
+        self.shift = plane + self.frac;
+        if !first {
+            return;
+        }
+        let (groups, pitch, shift) = (self.groups, self.pitch, self.shift);
+        for s in 0..self.stripes {
+            for g in 0..groups {
+                let i = s * groups + g;
+                self.bits[at((s + 1) * pitch + g + 1)] =
+                    M::bits(simd, &self.scan[64 * i..64 * i + 64], shift);
+            }
+        }
+    }
+
     /// Codes a significance propagation or refinement pass in raw bits.
     #[inline(always)]
     fn raw_pass<S: Simd>(&mut self, simd: S, kind: Kind, bits: &mut RawEncoder, out: &mut Vec<u8>) {
-        match kind {
-            Kind::Significance => {
-                for s in 0..self.stripes {
-                    let row = (s + 1) * self.stride + 1;
-                    each_column!(self, simd, row, propagates, |x| {
-                        self.significance_raw(bits, out, s, row + x, x)
-                    });
-                }
-            }
-            Kind::Refinement => {
-                for s in 0..self.stripes {
-                    let row = (s + 1) * self.stride + 1;
-                    each_column!(self, simd, row, refines, |x| {
-                        self.refinement_raw(bits, out, s, row + x, x);
-                        false
-                    });
-                }
-            }
+        let n = match kind {
+            Kind::Significance => self.significance_list::<S, true>(simd),
+            Kind::Refinement => self.refinement_list::<S, true>(simd),
             Kind::Cleanup => unreachable!("a cleanup pass is never raw"),
+        };
+        for &d in &self.list[..n] {
+            bits.put(out, u32::from(d & 1));
         }
     }
 
@@ -760,7 +1129,7 @@ impl<M: Magnitude> Block<'_, M> {
         kind: Kind,
         mq: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [Cx; 19],
+        cx: &mut [Cx; CONTEXTS],
     ) {
         match kind {
             Kind::Significance => self.significance_pass(simd, mq, out, cx),
@@ -776,94 +1145,17 @@ impl<M: Magnitude> Block<'_, M> {
         simd: S,
         enc: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [Cx; 19],
+        cx: &mut [Cx; CONTEXTS],
     ) {
         simd.vectorize(
             #[inline(always)]
             || {
+                let n = self.significance_list::<S, false>(simd);
                 let mut held = *enc;
-                self.significance_groups(simd, &mut held, out, cx);
+                code(&mut held, out, cx, &self.list[..n]);
                 *enc = held;
             },
         );
-    }
-
-    /// The significance propagation of every stripe, 16 columns at a time.
-    ///
-    /// The samples of a group to code are a map (see [`spread`]): those
-    /// neither significant nor visited that have a significant neighbour as
-    /// the group is reached, and those a sample coded before them in the
-    /// group gives one ([`GAINS`]). The next group's words are read after
-    /// this one's samples are coded, and tell of what those gave it.
-    #[inline(always)]
-    fn significance_groups<S: Simd>(
-        &mut self,
-        simd: S,
-        mq: &mut MqEncoder,
-        out: &mut Vec<u8>,
-        cx: &mut [Cx; 19],
-    ) {
-        let (w, stride, stripes) = (self.w, self.stride, self.stripes);
-        let (shift, half, vcausal) = (self.shift, self.half, self.vcausal);
-        let (zc, data) = (self.zc, self.data);
-        let words = &mut *self.words;
-        let (mut sig_n, mut sig_t) = (0u64, M::Wide::default());
-        let zero = u32x16::splat(simd, 0);
-        for s in 0..stripes {
-            let row = (s + 1) * stride + 1;
-            let top = 4 * s * w;
-            let mut x0 = 0;
-            while x0 < w {
-                let n = (w - x0).min(16);
-                let base = row + x0;
-                let v = u32x16::from_slice(simd, &words[base..base + 16]);
-                // The samples neither significant nor visited, and those of
-                // them with a significant neighbour.
-                let (mut free, mut rest) = (0u64, 0u64);
-                for r in 0..4u32 {
-                    let unseen = (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(zero);
-                    let near = (v & u32x16::splat(simd, NEIGHBOURS << (3 * r))).simd_ne(zero);
-                    free |= spread(unseen.to_bitmask()) << r;
-                    rest |= spread((unseen & near).to_bitmask()) << r;
-                }
-                // Short of 16 columns, the words after the stripe's last
-                // are not its samples.
-                let inside = u64::MAX >> (64 - 4 * n);
-                free &= inside;
-                rest &= inside;
-                let mut coded = rest;
-                while rest != 0 {
-                    let p = rest.trailing_zeros();
-                    rest &= rest - 1;
-                    let (x, r) = ((p >> 2) as usize, p & 3);
-                    let i = base + x;
-                    let mut f = words[i];
-                    let ctx = zc[(f >> (3 * r) & 0x1FF) as usize];
-                    let sample = data[top + x0 + x + r as usize * w];
-                    let bit = sample.bit(shift);
-                    mq.encode(out, &mut cx[usize::from(ctx)], bit);
-                    if bit != 0 {
-                        let neg = sample.sign();
-                        let t = sign_entry(f, words[i - 1], words[i + 1], r);
-                        mq.encode(out, &mut cx[CTX_SIGN + (t & 7) as usize], neg ^ (t >> 3));
-                        sig_n += 1;
-                        sig_t += sample.t(shift, half);
-                        set_significant(words, stride, vcausal, &mut f, i, r, neg);
-                        words[i] = f;
-                        let gained = GAINS[r as usize] << (p & !3) & free & !coded;
-                        rest |= gained;
-                        coded |= gained;
-                    }
-                }
-                // Every sample coded is visited.
-                if coded != 0 {
-                    flag(&mut words[base..base + n], coded, visited(0));
-                }
-                x0 += 16;
-            }
-        }
-        self.acc.sig_n += sig_n;
-        self.acc.sig_t += sig_t;
     }
 
     /// A magnitude refinement pass of the arithmetic encoder.
@@ -873,83 +1165,17 @@ impl<M: Magnitude> Block<'_, M> {
         simd: S,
         enc: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [Cx; 19],
+        cx: &mut [Cx; CONTEXTS],
     ) {
         simd.vectorize(
             #[inline(always)]
             || {
+                let n = self.refinement_list::<S, false>(simd);
                 let mut held = *enc;
-                self.refinement_groups(simd, &mut held, out, cx);
+                code(&mut held, out, cx, &self.list[..n]);
                 *enc = held;
             },
         );
-    }
-
-    /// The magnitude refinement of every stripe, 16 columns at a time.
-    ///
-    /// The samples of a group to refine, those significant before this
-    /// plane, are a map (see [`spread`]). No decision of the pass changes
-    /// what another reads, so the map is whole from the start, and its
-    /// samples' flags are set together after them.
-    #[inline(always)]
-    fn refinement_groups<S: Simd>(
-        &mut self,
-        simd: S,
-        mq: &mut MqEncoder,
-        out: &mut Vec<u8>,
-        cx: &mut [Cx; 19],
-    ) {
-        let (w, stride, stripes) = (self.w, self.stride, self.stripes);
-        let (shift, half) = (self.shift, self.half);
-        let data = self.data;
-        let words = &mut *self.words;
-        let none = M::Wide::default();
-        let (mut all_n, mut one_n) = (0u64, 0u64);
-        let (mut one_t, mut zero_t) = (none, none);
-        for s in 0..stripes {
-            let row = (s + 1) * stride + 1;
-            let top = 4 * s * w;
-            let mut x0 = 0;
-            while x0 < w {
-                let n = (w - x0).min(16);
-                let base = row + x0;
-                let v = u32x16::from_slice(simd, &words[base..base + 16]);
-                let mut rest = 0u64;
-                for r in 0..4u32 {
-                    let old = (v & u32x16::splat(simd, sig(r) | visited(r)))
-                        .simd_eq(u32x16::splat(simd, sig(r)));
-                    rest |= spread(old.to_bitmask()) << r;
-                }
-                rest &= u64::MAX >> (64 - 4 * n);
-                let refining = rest;
-                all_n += u64::from(refining.count_ones());
-                while rest != 0 {
-                    let p = rest.trailing_zeros();
-                    rest &= rest - 1;
-                    let (x, r) = ((p >> 2) as usize, p & 3);
-                    let f = words[base + x];
-                    let first = 14 + usize::from(f >> (3 * r) & NEIGHBOURS != 0);
-                    let ctx = select_unpredictable(f & refined(r) != 0, 16, first);
-                    let sample = data[top + x0 + x + r as usize * w];
-                    let bit = sample.bit(shift);
-                    mq.encode(out, &mut cx[ctx], bit);
-                    // No branch on the bit: it is as often one as the other.
-                    let one = bit != 0;
-                    let t = sample.t(shift, half);
-                    one_n += u64::from(one);
-                    one_t += select_unpredictable(one, t, none);
-                    zero_t += select_unpredictable(one, none, t);
-                }
-                if refining != 0 {
-                    flag(&mut words[base..base + n], refining, refined(0));
-                }
-                x0 += 16;
-            }
-        }
-        self.acc.one_n += one_n;
-        self.acc.one_t += one_t;
-        self.acc.zero_n += all_n - one_n;
-        self.acc.zero_t += zero_t;
     }
 
     /// A cleanup pass.
@@ -959,310 +1185,285 @@ impl<M: Magnitude> Block<'_, M> {
         simd: S,
         enc: &mut MqEncoder,
         out: &mut Vec<u8>,
-        cx: &mut [Cx; 19],
+        cx: &mut [Cx; CONTEXTS],
     ) {
         simd.vectorize(
             #[inline(always)]
             || {
+                let n = self.cleanup_list(simd);
                 let mut held = *enc;
-                let mq = &mut held;
-                for s in 0..self.stripes {
-                    let row = (s + 1) * self.stride + 1;
-                    self.cleanup_stripe(simd, mq, out, cx, s);
-                    // Cleanup is the plane's last pass: the stripe's visit
-                    // flags clear for the next plane, save those marking
-                    // rows outside the block.
-                    let keep = if s + 1 == self.stripes {
-                        !VISITED_ALL | self.outside
-                    } else {
-                        !VISITED_ALL
-                    };
-                    for f in &mut self.words[row..row + self.w] {
-                        *f &= keep;
-                    }
-                }
+                code_runs(&mut held, out, cx, &self.list[..n]);
                 *enc = held;
             },
         );
     }
 
-    /// Which of the `n` columns, at most 64, from `row` have work by
-    /// `work`, a bit each. `work` is a closure marked `#[inline(always)]`
-    /// (see [`rows`]).
-    #[inline(always)]
-    fn columns<S: Simd>(
-        &self,
-        simd: S,
-        row: usize,
-        n: usize,
-        work: impl Fn(S, u32x16<S>) -> mask32x16<S>,
-    ) -> u64 {
-        let mut found = 0;
-        let mut x = 0;
-        while x < n {
-            let v = u32x16::from_slice(simd, &self.words[row + x..row + x + 16]);
-            found |= work(simd, v).to_bitmask() << x;
-            x += 16;
-        }
-        found
-    }
-
-    /// The cleanup of stripe `s`.
+    /// Lists the decisions of a significance propagation pass from the
+    /// list's start, giving how many: for each sample coded its bit in its
+    /// zero coding context, and where the bit is set its sign. Marks the
+    /// samples it makes significant so, and those it codes visited.
     ///
-    /// The stripe's quiet columns are found 64 at a time ([`Self::quiet`]),
-    /// and the samples to code 16 columns at a time, as a map (see
-    /// [`spread`]): those neither significant nor visited. Nothing a
-    /// decision of the pass does adds a sample to them or takes one away.
+    /// A word's samples coded are those neither significant nor visited
+    /// with a significant neighbour when the pass comes to them: those with
+    /// one as the pass reaches the word, and those beside and after one
+    /// that the pass makes significant. Where `RAW`, a byte of the list
+    /// holds the bit to write: the sample's bit, then its sign.
     #[inline(always)]
-    fn cleanup_stripe<S: Simd>(
-        &mut self,
-        simd: S,
-        mq: &mut MqEncoder,
-        out: &mut Vec<u8>,
-        cx: &mut [Cx; 19],
-        s: usize,
-    ) {
-        let (w, stride) = (self.w, self.stride);
-        let (shift, half, vcausal) = (self.shift, self.half, self.vcausal);
-        let (zc, data) = (self.zc, self.data);
+    fn significance_list<S: Simd, const RAW: bool>(&mut self, simd: S) -> usize {
+        let (groups, pitch, stripes) = (self.groups, self.pitch, self.stripes);
+        let (shift, half, vcausal, orient) = (self.shift, self.half, self.vcausal, self.orient);
+        let (inside, neg, bits, scan) = (self.inside, self.neg, &*self.bits, self.scan);
+        let (sig, visited, list) = (&mut *self.sig, &mut *self.visited, &mut *self.list);
         let (mut sig_n, mut sig_t) = (0u64, M::Wide::default());
-        let zero = u32x16::splat(simd, 0);
-        let row = (s + 1) * stride + 1;
-        let top = 4 * s * w;
-        let mut c0 = 0;
-        while c0 < w {
-            let n64 = (w - c0).min(64);
-            let quiet = self.quiet(simd, s, row, c0, n64);
-            let words = &mut *self.words;
-            // The first of the 64 columns that no run has taken.
-            let mut from = 0;
-            let mut g = 0;
-            while g < n64 {
-                let n = (n64 - g).min(16);
-                if from >= g + n {
-                    g += 16;
+        let mut n = 0;
+        for s in 0..stripes {
+            for g in 0..groups {
+                let k = at((s + 1) * pitch + g + 1);
+                let own = sig[k];
+                let free = inside[k] & !own;
+                if free == 0 {
                     continue;
                 }
-                let base = row + c0 + g;
-                let v = u32x16::from_slice(simd, &words[base..base + 16]);
-                let mut rest = 0u64;
-                for r in 0..4u32 {
-                    let unseen = (v & u32x16::splat(simd, sig(r) | visited(r))).simd_eq(zero);
-                    rest |= spread(unseen.to_bitmask()) << r;
+                let near = Near::of(sig, k, pitch, vcausal);
+                // The samples with a significant neighbour as the pass
+                // reaches the word.
+                let before = near.neighbours(own);
+                if free & before == 0 {
+                    continue;
                 }
-                // Short of 16 columns, the words after the stripe's last
-                // are not its samples; nor are the columns a run took.
-                rest &= u64::MAX >> (64 - 4 * n);
-                rest &= u64::MAX << (4 * from.saturating_sub(g));
-                while rest != 0 {
-                    let p = rest.trailing_zeros();
-                    let (x, r) = ((p >> 2) as usize, p & 3);
-                    let i = base + x;
-                    let m = top + c0 + g + x;
-                    let mut f = words[i];
-                    if f == 0 {
-                        // Nothing significant in or around the column, so
-                        // none of its samples is coded yet and this is its
-                        // first: run-length mode.
-                        debug_assert!(r == 0, "an empty column met at row {r}");
-                        // The quiet columns from this one on. Coding a
-                        // column changes, of the columns after it in its
-                        // stripe, only the next, and a quiet column changes
-                        // none: so the first of a run is looked at again,
-                        // here, and the rest are as they were.
-                        let run = (quiet >> (g + x)).trailing_ones();
-                        if run > 1 {
-                            mq.encode_zeros(out, &mut cx[CTX_RUN], run);
-                            from = g + x + run as usize;
-                            rest &= u64::MAX.checked_shl(p + 4 * run).unwrap_or(0);
-                            continue;
-                        }
-                        rest &= !(0xF << p);
-                        let bits = data[m].bit(shift)
-                            | data[m + w].bit(shift) << 1
-                            | data[m + 2 * w].bit(shift) << 2
-                            | data[m + 3 * w].bit(shift) << 3;
-                        if bits == 0 {
-                            mq.encode(out, &mut cx[CTX_RUN], 0);
-                            continue;
-                        }
-                        mq.encode(out, &mut cx[CTX_RUN], 1);
-                        let first = bits.trailing_zeros();
-                        mq.encode(out, &mut cx[CTX_UNIFORM], first >> 1);
-                        mq.encode(out, &mut cx[CTX_UNIFORM], first & 1);
-                        let sample = data[m + first as usize * w];
-                        let neg = sample.sign();
-                        // No neighbour is significant: the first sign
-                        // context, no flip.
-                        mq.encode(out, &mut cx[CTX_SIGN], neg);
-                        sig_n += 1;
-                        sig_t += sample.t(shift, half);
-                        set_significant(words, stride, vcausal, &mut f, i, first, neg);
-                        words[i] = f;
-                        // The rows under it are zero coded.
-                        rest |= (0xE << first & 0xF) << p;
-                        continue;
+                // Of those with their bit set, those the pass makes
+                // significant: each with a significant neighbour before it.
+                let set = free & bits[k];
+                // Two steps before the loop, which ends after them in most
+                // words, so that the branch out of it is foretold.
+                let mut new = set & before;
+                new = set & (before | later(new));
+                new = set & (before | later(new));
+                loop {
+                    let more = set & (before | later(new));
+                    if more == new {
+                        break;
                     }
-                    rest &= rest - 1;
-                    let ctx = zc[(f >> (3 * r) & 0x1FF) as usize];
-                    let sample = data[m + r as usize * w];
-                    let bit = sample.bit(shift);
-                    mq.encode(out, &mut cx[usize::from(ctx)], bit);
-                    if bit != 0 {
-                        let neg = sample.sign();
-                        let t = sign_entry(f, words[i - 1], words[i + 1], r);
-                        mq.encode(out, &mut cx[CTX_SIGN + (t & 7) as usize], neg ^ (t >> 3));
-                        sig_n += 1;
-                        sig_t += sample.t(shift, half);
-                        set_significant(words, stride, vcausal, &mut f, i, r, neg);
-                        words[i] = f;
-                    }
+                    new = more;
                 }
-                g += 16;
+                let coded = free & (before | later(new));
+                let seen = own | new;
+                let around = Around::of(seen, own, &near);
+                let zero = if RAW {
+                    bytes(simd, 0, [(bits[k], 1)])
+                } else {
+                    let z = around.zero_contexts(orient);
+                    bytes(
+                        simd,
+                        0,
+                        [(bits[k], 1), (z[0], 2), (z[1], 4), (z[2], 8), (z[3], 16)],
+                    )
+                };
+                if new == 0 {
+                    put(simd, list, &mut n, zero, coded);
+                } else {
+                    let sign = if RAW {
+                        bytes(simd, 0, [(neg[k], 1)])
+                    } else {
+                        let (q, flip) = around.sign_contexts(signs(neg, k, pitch));
+                        bytes(
+                            simd,
+                            (CTX_SIGN << 1) as u8,
+                            [(neg[k] ^ flip, 1), (q[0], 2), (q[1], 4), (q[2], 8)],
+                        )
+                    };
+                    // A sample's sign follows its bit.
+                    let (first, last) = interleave(simd, coded, new);
+                    put(simd, list, &mut n, simd.zip_low_u8x64(zero, sign), first);
+                    put(simd, list, &mut n, simd.zip_high_u8x64(zero, sign), last);
+                    let i = s * groups + g;
+                    sig_n += u64::from(new.count_ones());
+                    sig_t += M::sums(simd, &scan[64 * i..64 * i + 64], shift, half, [new])[0];
+                    sig[k] = seen;
+                }
+                visited[k] = coded;
             }
-            c0 += 64;
         }
         self.acc.sig_n += sig_n;
         self.acc.sig_t += sig_t;
+        n
     }
 
-    /// The quiet columns among `n`, at most 64, of a stripe: a bit each.
-    ///
-    /// The columns are those from column `c0` of stripe `s`, whose words
-    /// start at `row`.
-    ///
-    /// A quiet column has nothing significant in or around it, so that it
-    /// is coded in run-length mode, and no bit of the plane in its four
-    /// samples, so that its run-length decision is a 0 and nothing of it
-    /// changes. A last stripe short of four rows has none: its words mark
-    /// the rows outside the block.
+    /// Lists the decisions of a magnitude refinement pass from the list's
+    /// start, giving how many: the bit of each sample significant before
+    /// the plane, in the context its neighbours and its refinements before
+    /// give it. Where `RAW`, a byte of the list holds the bit to write.
     #[inline(always)]
-    fn quiet<S: Simd>(&self, simd: S, s: usize, row: usize, c0: usize, n: usize) -> u64 {
-        let zero = u32x16::splat(simd, 0);
-        let mut quiet = 0;
-        let mut x = 0;
-        while x < n {
-            let at = row + c0 + x;
-            let v = u32x16::from_slice(simd, &self.words[at..at + 16]);
-            // The words past the block's last column are empty too, and
-            // have no samples.
-            let columns = (n - x).min(16);
-            let empty = v.simd_eq(zero).to_bitmask() & ((1 << columns) - 1);
-            if empty != 0 {
-                let m = 4 * s * self.w + c0 + x;
-                let clear = M::clear(simd, self.data, m, self.w, self.shift, empty, columns);
-                quiet |= (empty & clear) << x;
-            }
-            x += 16;
-        }
-        quiet
-    }
-
-    /// The sample of row `R` of the column whose top sample is `m`.
-    #[inline(always)]
-    fn sample<const R: u32>(&self, m: usize) -> M {
-        self.data[m + R as usize * self.w]
-    }
-
-    /// Twice the magnitude below the plane above, with its fraction bits
-    /// and the half bit.
-    #[inline(always)]
-    fn t(&self, v: M) -> M::Wide {
-        v.t(self.shift, self.half)
-    }
-
-    /// Counts a refinement whose bit is `bit`, of a coefficient whose
-    /// figure is `t`, with no branch on the bit: it is as often one as the
-    /// other.
-    #[inline(always)]
-    fn count_refined(&mut self, bit: u32, t: M::Wide) {
-        let one = bit != 0;
+    fn refinement_list<S: Simd, const RAW: bool>(&mut self, simd: S) -> usize {
+        let (groups, pitch, stripes) = (self.groups, self.pitch, self.stripes);
+        let (shift, half, vcausal) = (self.shift, self.half, self.vcausal);
+        let (sig, visited, bits, scan) = (&*self.sig, &*self.visited, &*self.bits, self.scan);
+        let (refined, list) = (&mut *self.refined, &mut *self.list);
         let none = M::Wide::default();
-        self.acc.one_n += u64::from(one);
-        self.acc.one_t += select_unpredictable(one, t, none);
-        self.acc.zero_n += u64::from(!one);
-        self.acc.zero_t += select_unpredictable(one, none, t);
-    }
-
-    #[inline(always)]
-    fn significance_raw(
-        &mut self,
-        bits: &mut RawEncoder,
-        out: &mut Vec<u8>,
-        s: usize,
-        i: usize,
-        x: usize,
-    ) -> bool {
-        let was = self.words[i];
-        let mut f = was;
-        let m = 4 * s * self.w + x;
-        self.significance_raw_row::<0>(bits, out, &mut f, i, m);
-        self.significance_raw_row::<1>(bits, out, &mut f, i, m);
-        self.significance_raw_row::<2>(bits, out, &mut f, i, m);
-        self.significance_raw_row::<3>(bits, out, &mut f, i, m);
-        self.words[i] = f;
-        (f ^ was) & SIG_ANY != 0
-    }
-
-    /// Significance propagation of row `R` in raw bits: its bit, and its
-    /// sign where the bit is set.
-    #[inline(always)]
-    fn significance_raw_row<const R: u32>(
-        &mut self,
-        bits: &mut RawEncoder,
-        out: &mut Vec<u8>,
-        f: &mut u32,
-        i: usize,
-        m: usize,
-    ) {
-        if *f & (sig(R) | visited(R)) == 0 && *f >> (3 * R) & NEIGHBOURS != 0 {
-            let v = self.sample::<R>(m);
-            let bit = v.bit(self.shift);
-            bits.put(out, bit);
-            if bit != 0 {
-                let neg = v.sign();
-                bits.put(out, neg);
-                self.acc.sig_n += 1;
-                self.acc.sig_t += self.t(v);
-                set_significant(self.words, self.stride, self.vcausal, f, i, R, neg);
+        let (mut all_n, mut one_n) = (0u64, 0u64);
+        let (mut one_t, mut zero_t) = (none, none);
+        let mut n = 0;
+        for s in 0..stripes {
+            for g in 0..groups {
+                let k = at((s + 1) * pitch + g + 1);
+                let own = sig[k];
+                // Significant before the plane, so not visited by its
+                // significance propagation pass.
+                let old = own & !visited[k];
+                if old == 0 {
+                    continue;
+                }
+                let byte = if RAW {
+                    bytes(simd, 0, [(bits[k], 1)])
+                } else {
+                    // The first refinement's context tells whether a
+                    // neighbour is significant (Table D.4); a later one's
+                    // is the third.
+                    let any = Near::of(sig, k, pitch, vcausal).neighbours(own);
+                    let again = refined[k];
+                    bytes(
+                        simd,
+                        (CTX_MAG << 1) as u8,
+                        [(bits[k], 1), (any & !again, 2), (again, 4)],
+                    )
+                };
+                put(simd, list, &mut n, byte, old);
+                refined[k] |= old;
+                all_n += u64::from(old.count_ones());
+                one_n += u64::from((old & bits[k]).count_ones());
+                let word = &scan[64 * (s * groups + g)..][..64];
+                let [one, zero] = M::sums(simd, word, shift, half, [old & bits[k], old & !bits[k]]);
+                one_t += one;
+                zero_t += zero;
             }
-            *f |= visited(R);
         }
+        self.acc.one_n += one_n;
+        self.acc.one_t += one_t;
+        self.acc.zero_n += all_n - one_n;
+        self.acc.zero_t += zero_t;
+        n
     }
 
+    /// Lists the decisions of a cleanup pass from the list's start, giving
+    /// how many, and marks the samples it makes significant so. Cleanup is
+    /// the plane's last pass, and the visits it leaves are none.
+    ///
+    /// A column whose four samples are coded, with nothing around it
+    /// significant when the pass comes to it, is coded in run-length mode:
+    /// where none of its samples has its bit set, a decision of 0 in the
+    /// run-length context, put on the list with those of the quiet columns
+    /// after it as a run; otherwise a decision of 1, the first sample with
+    /// its bit set in two uniform decisions and its sign in the first sign
+    /// context, and the samples after it as in any other column. Another
+    /// column's samples coded each take their bit in their zero coding
+    /// context and, where it is set, their sign.
     #[inline(always)]
-    fn refinement_raw(
-        &mut self,
-        bits: &mut RawEncoder,
-        out: &mut Vec<u8>,
-        s: usize,
-        i: usize,
-        x: usize,
-    ) {
-        let mut f = self.words[i];
-        let m = 4 * s * self.w + x;
-        self.refinement_raw_row::<0>(bits, out, &mut f, m);
-        self.refinement_raw_row::<1>(bits, out, &mut f, m);
-        self.refinement_raw_row::<2>(bits, out, &mut f, m);
-        self.refinement_raw_row::<3>(bits, out, &mut f, m);
-        self.words[i] = f;
-    }
-
-    #[inline(always)]
-    fn refinement_raw_row<const R: u32>(
-        &mut self,
-        bits: &mut RawEncoder,
-        out: &mut Vec<u8>,
-        f: &mut u32,
-        m: usize,
-    ) {
-        if *f & (sig(R) | visited(R)) == sig(R) {
-            let v = self.sample::<R>(m);
-            let bit = v.bit(self.shift);
-            bits.put(out, bit);
-            self.count_refined(bit, self.t(v));
-            *f |= refined(R);
+    fn cleanup_list<S: Simd>(&mut self, simd: S) -> usize {
+        let (groups, pitch, stripes) = (self.groups, self.pitch, self.stripes);
+        let (shift, half, vcausal, orient) = (self.shift, self.half, self.vcausal, self.orient);
+        let (inside, neg, bits, scan) = (self.inside, self.neg, &*self.bits, self.scan);
+        let (sig, visited, list) = (&mut *self.sig, &mut *self.visited, &mut *self.list);
+        let (mut sig_n, mut sig_t) = (0u64, M::Wide::default());
+        let mut n = 0;
+        // The quiet columns met and not yet on the list.
+        let mut quiet = 0u32;
+        for s in 0..stripes {
+            for g in 0..groups {
+                let k = at((s + 1) * pitch + g + 1);
+                let own = sig[k];
+                let coded = inside[k] & !own & !visited[k];
+                if coded == 0 {
+                    continue;
+                }
+                let near = Near::of(sig, k, pitch, vcausal);
+                // Each sample coded with its bit set becomes significant.
+                let new = coded & bits[k];
+                let seen = own | new;
+                // The columns in run-length mode: all four samples coded,
+                // and nothing significant in the rows above and below them
+                // or in the columns either side, the one before as the pass
+                // leaves it. Those with no bit of the plane are quiet.
+                let (rim, rim_before, rim_after) = near.rims();
+                let window = west(columns(seen) | rim, columns(near.before) | rim_before)
+                    | rim
+                    | east(columns(own) | rim, columns(near.after) | rim_after);
+                let runs = coded & coded >> 1 & coded >> 2 & coded >> 3 & TOP & !window;
+                let ones = runs & columns(new);
+                if runs & !ones == columns(coded) {
+                    quiet += (runs & !ones).count_ones();
+                    continue;
+                }
+                let around = Around::of(seen, own, &near);
+                let z = around.zero_contexts(orient);
+                let zero = bytes(
+                    simd,
+                    0,
+                    [(bits[k], 1), (z[0], 2), (z[1], 4), (z[2], 8), (z[3], 16)],
+                );
+                let pairs = if new == 0 {
+                    (zero, zero)
+                } else {
+                    let (q, flip) = around.sign_contexts(signs(neg, k, pitch));
+                    let sign = bytes(
+                        simd,
+                        (CTX_SIGN << 1) as u8,
+                        [(neg[k] ^ flip, 1), (q[0], 2), (q[1], 4), (q[2], 8)],
+                    );
+                    (
+                        simd.zip_low_u8x64(zero, sign),
+                        simd.zip_high_u8x64(zero, sign),
+                    )
+                };
+                // The samples not yet listed, and the columns in run-length
+                // mode, which break their entries: a quiet one adds to the
+                // run, and one with a bit of the plane codes it first.
+                let mut rest = coded;
+                let mut breaks = runs;
+                while breaks != 0 {
+                    let c = breaks.trailing_zeros();
+                    breaks &= breaks - 1;
+                    let column = 0xF << c;
+                    let before = rest & ((1 << c) - 1);
+                    if before != 0 {
+                        flush(list, &mut n, &mut quiet);
+                        entries(simd, list, &mut n, zero, pairs, before, new);
+                    }
+                    rest &= !(column | ((1 << c) - 1));
+                    if ones & 1 << c == 0 {
+                        quiet += 1;
+                        continue;
+                    }
+                    flush(list, &mut n, &mut quiet);
+                    let first = (new >> c & 0xF).trailing_zeros();
+                    list[on(n)] = (CTX_RUN << 1 | 1) as u8;
+                    list[on(n + 1)] = (CTX_UNIFORM << 1) as u8 | (first >> 1) as u8;
+                    list[on(n + 2)] = (CTX_UNIFORM << 1) as u8 | (first & 1) as u8;
+                    // No neighbour is significant: the first sign context,
+                    // no flip.
+                    list[on(n + 3)] = (CTX_SIGN << 1) as u8 | (neg[k] >> (c + first) & 1) as u8;
+                    n += 4;
+                    let after = coded & column & u64::MAX << (c + first) << 1;
+                    if after != 0 {
+                        entries(simd, list, &mut n, zero, pairs, after, new);
+                    }
+                }
+                if rest != 0 {
+                    flush(list, &mut n, &mut quiet);
+                    entries(simd, list, &mut n, zero, pairs, rest, new);
+                }
+                if new != 0 {
+                    let i = s * groups + g;
+                    sig_n += u64::from(new.count_ones());
+                    sig_t += M::sums(simd, &scan[64 * i..64 * i + 64], shift, half, [new])[0];
+                    sig[k] = seen;
+                }
+            }
         }
+        flush(list, &mut n, &mut quiet);
+        visited[..self.size].fill(0);
+        self.acc.sig_n += sig_n;
+        self.acc.sig_t += sig_t;
+        n
     }
 }
 

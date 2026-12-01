@@ -504,3 +504,60 @@ proptest! {
         }
     }
 }
+
+/// The zero coding contexts worked out in maps are those of Table D.1, as
+/// the decoder's tables have them, for every neighbourhood of a sample and
+/// every orientation.
+#[test]
+fn zero_contexts_are_the_tables() {
+    use crate::tier1::fast::ZC;
+    for orient in 0..3u8 {
+        for (window, &want) in ZC[usize::from(orient)].iter().enumerate() {
+            // The sample itself is in the window's middle bit.
+            if window & 0x10 != 0 {
+                continue;
+            }
+            let at = |b: usize| (window >> b & 1) as u64;
+            let around = Around {
+                nw: at(0),
+                n: at(1),
+                ne: at(2),
+                w: at(3),
+                e: at(5),
+                sw: at(6),
+                s: at(7),
+                se: at(8),
+            };
+            let z = around.zero_contexts(orient);
+            let context = z
+                .iter()
+                .enumerate()
+                .fold(0, |c, (i, &m)| c | ((m & 1) as u8) << i);
+            assert_eq!(context, want, "orientation {orient}, window {window:#011b}");
+        }
+    }
+}
+
+/// The sign contexts and flips worked out in maps are those of Table D.3,
+/// for every significance and sign of a sample's four nearest neighbours.
+#[test]
+fn sign_contexts_are_the_table() {
+    use crate::tier1::fast::SC;
+    for (index, &want) in SC.iter().enumerate() {
+        // North, south, west and east, each its significance then its sign.
+        let at = |b: usize| (index >> b & 1) as u64;
+        let around = Around {
+            n: at(0),
+            s: at(2),
+            w: at(4),
+            e: at(6),
+            nw: 0,
+            ne: 0,
+            sw: 0,
+            se: 0,
+        };
+        let (q, flip) = around.sign_contexts([at(1), at(3), at(5), at(7)]);
+        let entry = (q[0] & 1) | (q[1] & 1) << 1 | (q[2] & 1) << 2 | (flip & 1) << 3;
+        assert_eq!(entry as u8, want, "index {index:#010b}");
+    }
+}
