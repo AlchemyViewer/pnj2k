@@ -2807,6 +2807,330 @@ fn only_failures_old_buffers_cause_are_retried() {
     assert!(!decoder.retry_without_cache(&failed));
 }
 
+/// A decoder keeps a decode's working-memory estimate for the next decode
+/// of the same headers with the same request, and what it keeps is what it
+/// would work out again.
+mod kept_estimates {
+    use std::fmt::Debug;
+
+    use super::{InGroups, SmallBands, busy_image};
+    use crate::decode::{Decoded, Image, ImageMut, PixelFormat, Planes, ScopedThreads};
+    use crate::decoder::ESTIMATES_MADE;
+    use crate::{
+        Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Limits, Mode,
+    };
+
+    /// A Second Life texture of `width` by `height` busy pixels of
+    /// `channels` channels, told apart from another of its size by `seed`.
+    fn texture(width: u32, height: u32, channels: u8, seed: u32) -> Vec<u8> {
+        let pixels = busy_image(width, height, channels, seed);
+        let stride = width as usize * usize::from(channels);
+        Encoder::new(EncodeParams::second_life())
+            .encode(&ImageRef::new(&pixels, width, height, stride, channels))
+            .unwrap()
+    }
+
+    fn parse(data: &[u8]) -> Codestream {
+        Codestream::parse(data, Mode::Lenient).unwrap()
+    }
+
+    /// A decode of `data`, parsed as `cs`, into an image.
+    fn image<'a>(
+        cs: &'a Codestream,
+        data: &'a [u8],
+        req: &'a DecodeRequest<'a>,
+    ) -> impl Fn(&mut Decoder) -> Result<Image, Error> + 'a {
+        move |d| d.decode(cs, data, req)
+    }
+
+    /// A decode of `data`, parsed as `cs`, into a buffer of the size and
+    /// format it gives, and the buffer.
+    fn buffer<'a>(
+        cs: &'a Codestream,
+        data: &'a [u8],
+        req: &'a DecodeRequest<'a>,
+    ) -> impl Fn(&mut Decoder) -> (Result<Decoded, Error>, Vec<u8>) + 'a {
+        move |d| {
+            let shape = cs.decoded_shape(req).unwrap();
+            let stride = shape.width as usize * shape.format.channels();
+            let mut buf = vec![0u8; stride * shape.height as usize];
+            let out = ImageMut::new(&mut buf, shape.width, shape.height, stride);
+            (d.decode_into(cs, data, req, out), buf)
+        }
+    }
+
+    /// A decode of `data`, parsed as `cs`, into planes.
+    fn planes<'a>(
+        cs: &'a Codestream,
+        data: &'a [u8],
+        req: &'a DecodeRequest<'a>,
+    ) -> impl Fn(&mut Decoder) -> Result<Planes, Error> + 'a {
+        move |d| d.decode_planes(cs, data, req)
+    }
+
+    /// Runs `decode` on `decoder`, checks that it gives what it gives on a
+    /// fresh decoder, and gives whether `decoder` took the estimate it
+    /// kept rather than work one out.
+    fn kept<T: PartialEq + Debug>(
+        decoder: &mut Decoder,
+        decode: impl Fn(&mut Decoder) -> T,
+    ) -> bool {
+        let before = ESTIMATES_MADE.get();
+        let got = decode(decoder);
+        let kept = ESTIMATES_MADE.get() == before;
+        assert_eq!(got, decode(&mut Decoder::new()));
+        kept
+    }
+
+    /// Decodes of the same data, of prefixes of it parsed alone, of a
+    /// prefix's parse with longer data, and of another texture whose main
+    /// header is the same take the estimate kept; decodes of other headers
+    /// or another request work one out. Each gives what it gives on a
+    /// fresh decoder, into an image, into a buffer and into planes.
+    #[test]
+    fn a_kept_estimate_decodes_as_a_fresh_decoder() {
+        let a = texture(64, 64, 4, 1);
+        let like_a = texture(64, 64, 4, 2);
+        let b = texture(48, 32, 3, 3);
+        assert_ne!(a, like_a);
+        let (cs, like, other) = (parse(&a), parse(&like_a), parse(&b));
+        let end = cs.estimate_end().expect("a texture's estimate is kept");
+        assert_eq!(like.estimate_end(), Some(end));
+        assert_eq!(a[..end], like_a[..end], "the textures' main headers differ");
+        assert_ne!(other.estimate_end().map(|end| &b[..end]), Some(&a[..end]));
+
+        let whole = DecodeRequest::new();
+        let mut decoder = Decoder::new();
+        assert!(!kept(&mut decoder, image(&cs, &a, &whole)));
+        assert!(kept(&mut decoder, image(&cs, &a, &whole)));
+        // Prefixes, each parsed alone, and then decoded with longer data.
+        for len in [a.len() / 4, a.len() / 2, a.len() - 1] {
+            let prefix = parse(&a[..len]);
+            assert_eq!(prefix.estimate_end(), Some(end));
+            assert!(kept(&mut decoder, image(&prefix, &a[..len], &whole)));
+            assert!(kept(&mut decoder, image(&prefix, &a, &whole)));
+        }
+        // Another texture of the same main header, and one of another.
+        assert!(kept(&mut decoder, image(&like, &like_a, &whole)));
+        assert!(!kept(&mut decoder, image(&other, &b, &whole)));
+        assert!(kept(&mut decoder, image(&other, &b, &whole)));
+
+        // Every other request works its own out, and keeps it.
+        let two = ScopedThreads::new(2);
+        let three = ScopedThreads::new(3);
+        let grouped = InGroups(ScopedThreads::new(3), 2);
+        let requests = [
+            DecodeRequest::new().reduce(1),
+            DecodeRequest::new().reduce(2),
+            DecodeRequest::new().region(3, 5, 40, 17),
+            DecodeRequest::new().region(3, 5, 40, 17).reduce(1),
+            DecodeRequest::new().components(0..3),
+            DecodeRequest::new().components(3..4),
+            DecodeRequest::new().fixed_point(false),
+            DecodeRequest::new().format(PixelFormat::Rgba16),
+            DecodeRequest::new().upsample(true),
+            DecodeRequest::new().executor(&two),
+            DecodeRequest::new().executor(&three),
+            // As many threads, in groups: the decode may split a tile.
+            DecodeRequest::new().executor(&grouped),
+            DecodeRequest::new().executor(&grouped).reduce(1),
+        ];
+        for req in &requests {
+            assert!(!kept(&mut decoder, image(&cs, &a, req)), "{req:?}");
+            assert!(kept(&mut decoder, image(&cs, &a, req)), "{req:?}");
+        }
+        // Tiles split however few their rows, which the estimate counts.
+        let small = SmallBands::new();
+        let split = DecodeRequest::new().executor(&grouped);
+        assert!(!kept(&mut decoder, image(&cs, &a, &split)));
+        assert!(kept(&mut decoder, image(&cs, &a, &split)));
+        assert!(small.split() > 0);
+        drop(small);
+
+        // Into a buffer, as into an image of the decoder's own.
+        let threaded = &requests[9];
+        assert!(!kept(&mut decoder, image(&cs, &a, &whole)));
+        assert!(kept(&mut decoder, buffer(&cs, &a, &whole)));
+        assert!(!kept(&mut decoder, buffer(&cs, &a, threaded)));
+        assert!(kept(&mut decoder, buffer(&cs, &a, threaded)));
+        // Planes count no pixels, and work their own out.
+        for req in [&whole, &requests[0], threaded] {
+            assert!(!kept(&mut decoder, planes(&cs, &a, req)), "{req:?}");
+            assert!(kept(&mut decoder, planes(&cs, &a, req)), "{req:?}");
+        }
+        assert!(!kept(&mut decoder, image(&cs, &a, &whole)));
+    }
+
+    /// The estimate a decoder keeps is made for the codestream's mode and
+    /// limits, and is forgotten where a decode fails: one of the same
+    /// bytes parsed otherwise works its own out, and so does one after a
+    /// decode of data that is not the data parsed.
+    #[test]
+    fn a_kept_estimate_is_of_one_mode_and_limits() {
+        let a = texture(32, 32, 3, 4);
+        let req = DecodeRequest::new();
+        let lenient = parse(&a);
+        let strict = Codestream::parse(&a, Mode::Strict).unwrap();
+        let limits = Limits::default().max_decoded_bytes(1 << 24);
+        let limited = Codestream::parse_with_limits(&a, Mode::Lenient, limits).unwrap();
+        let mut decoder = Decoder::new();
+        assert!(!kept(&mut decoder, image(&lenient, &a, &req)));
+        assert!(!kept(&mut decoder, image(&strict, &a, &req)));
+        assert!(kept(&mut decoder, image(&strict, &a, &req)));
+        assert!(!kept(&mut decoder, image(&limited, &a, &req)));
+        assert!(kept(&mut decoder, image(&limited, &a, &req)));
+        // Data whose main header differs from the data parsed fails, and
+        // the estimate made for its bytes, which is the parse's, is not
+        // kept for a decode of its own parse.
+        let end = limited.estimate_end().unwrap();
+        let qcd = a[..end].windows(2).position(|w| w == [0xFF, 0x5C]).unwrap();
+        let mut changed = a.clone();
+        // The exponent of the first subband's step.
+        changed[qcd + 5] ^= 1 << 3;
+        let failed = decoder.decode(&limited, &changed, &req);
+        assert_eq!(failed, Err(Error::DataMismatch));
+        assert!(decoder.estimate.made.is_none());
+        let own = Codestream::parse_with_limits(&changed, Mode::Lenient, limits).unwrap();
+        assert!(!kept(&mut decoder, image(&own, &changed, &req)));
+        assert!(kept(&mut decoder, image(&own, &changed, &req)));
+    }
+
+    /// The codestream of `data` parsed under a limit of `limit` decoded
+    /// bytes.
+    fn under(data: &[u8], limit: u64) -> Codestream {
+        let limits = Limits::default().max_decoded_bytes(limit);
+        Codestream::parse_with_limits(data, Mode::Lenient, limits).unwrap()
+    }
+
+    /// Whether `e` is a refusal for passing the limit on decoded bytes.
+    fn over(e: &Error) -> bool {
+        matches!(e, Error::LimitExceeded { what, .. } if *what == "decoded bytes")
+    }
+
+    /// The least limit under which `passes` says a decode passes, from
+    /// `lo` up.
+    fn least(mut lo: u64, passes: impl Fn(u64) -> bool) -> u64 {
+        let mut hi = 1u64 << 30;
+        assert!(passes(hi));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if passes(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+
+    /// A limit just under what a decode needs refuses it on a kept
+    /// estimate as on a fresh decoder, and the limit it needs passes it on
+    /// either. On one thread a decode is refused before it decodes, so no
+    /// decode of the same headers and request passes a limit that refuses
+    /// another: the estimate is kept as such a decode keeps it. The decode
+    /// that passes, whose budget lets the kept storage go, keeps the
+    /// estimate it took for the next, and the one refused forgets it.
+    #[test]
+    fn a_kept_estimate_meets_the_limit_as_a_fresh_one() {
+        let a = texture(64, 64, 4, 5);
+        let req = DecodeRequest::new();
+        let needed = least(0, |limit| {
+            Decoder::new().decode(&under(&a, limit), &a, &req).is_ok()
+        });
+        for limit in [needed - 1, needed] {
+            let cs = under(&a, limit);
+            let fresh = Decoder::new().decode(&cs, &a, &req);
+            assert_eq!(fresh.is_ok(), limit == needed);
+            assert!(fresh.as_ref().err().is_none_or(over), "{fresh:?}");
+            let mut decoder = Decoder::new();
+            let (_, made) = decoder.estimated_line_bytes(&cs, &a, &req, true);
+            decoder.keep_estimate(&a, made);
+            let before = ESTIMATES_MADE.get();
+            assert_eq!(decoder.decode(&cs, &a, &req), fresh, "under {limit}");
+            assert_eq!(ESTIMATES_MADE.get(), before, "the estimate was not kept");
+            assert_eq!(decoder.estimate.made.is_some(), fresh.is_ok());
+            if fresh.is_ok() {
+                assert!(kept(&mut decoder, image(&cs, &a, &req)));
+            }
+        }
+    }
+
+    /// Spread over threads, each thread counts a copy of the largest
+    /// code-block's codewords as it decodes, and a prefix holds fewer of
+    /// them: its decode passes limits that refuse the whole texture's. The
+    /// whole texture's decode then takes the estimate the prefix's kept,
+    /// and is refused or passed as on a decoder that decoded the prefix and
+    /// forgot its estimate. Limits about the least each decode needs alone
+    /// are tried: a decode past its budget in old buffers may pass where
+    /// one under it fails.
+    #[test]
+    fn a_kept_estimate_meets_a_later_limit_as_one_worked_out() {
+        let a = texture(64, 64, 4, 5);
+        let prefix = &a[..a.len() / 4];
+        let threads = ScopedThreads::new(2);
+        let req = DecodeRequest::new().executor(&threads);
+        let alone = |data: &[u8], limit: u64| {
+            Decoder::new()
+                .decode(&under(data, limit), data, &req)
+                .is_ok()
+        };
+        let short = least(0, |limit| alone(prefix, limit));
+        let whole = least(0, |limit| alone(&a, limit));
+        // The whole texture's decode after the prefix's, and whether it
+        // took the prefix's estimate.
+        let after_prefix = |limit: u64, forget: bool| {
+            let mut decoder = Decoder::new();
+            decoder.decode(&under(prefix, limit), prefix, &req).unwrap();
+            if forget {
+                decoder.estimate.made = None;
+            }
+            let before = ESTIMATES_MADE.get();
+            let image = decoder.decode(&under(&a, limit), &a, &req);
+            (image, ESTIMATES_MADE.get() == before)
+        };
+        let (mut refused, mut passed) = (false, false);
+        for limit in [short, short + 1, whole - 1, whole, 1 << 30] {
+            if !alone(prefix, limit) {
+                continue;
+            }
+            let (image, kept) = after_prefix(limit, false);
+            assert_eq!(image, after_prefix(limit, true).0, "under {limit}");
+            match &image {
+                Ok(_) => passed = true,
+                Err(e) => {
+                    assert!(over(e), "{e:?}");
+                    refused |= kept;
+                }
+            }
+        }
+        assert!(refused, "no decode on a kept estimate was refused");
+        assert!(passed);
+    }
+
+    /// A decode allocates nothing for the estimate it keeps once the
+    /// storage for the longest header has grown: another texture's header
+    /// is taken into the same storage.
+    #[test]
+    fn a_kept_estimate_reuses_its_storage() {
+        let a = texture(64, 64, 4, 6);
+        let b = texture(32, 16, 1, 7);
+        let (cs, other) = (parse(&a), parse(&b));
+        let req = DecodeRequest::new();
+        let mut decoder = Decoder::new();
+        decoder.decode(&cs, &a, &req).unwrap();
+        decoder.decode(&other, &b, &req).unwrap();
+        let header = decoder.estimate.header.as_ptr();
+        let capacity = decoder.estimate.header.capacity();
+        for _ in 0..3 {
+            decoder.decode(&cs, &a, &req).unwrap();
+            decoder.decode(&other, &b, &req).unwrap();
+        }
+        assert_eq!(decoder.estimate.header.as_ptr(), header);
+        assert_eq!(decoder.estimate.header.capacity(), capacity);
+        assert_eq!(decoder.estimate.header, b[..other.estimate_end().unwrap()]);
+    }
+}
+
 /// Cancellation while a worker holds an unfinished block releases every
 /// job, and the same decoder can decode again once the flag is lowered.
 #[test]

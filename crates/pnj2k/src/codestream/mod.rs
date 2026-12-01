@@ -199,6 +199,9 @@ pub struct Codestream {
     /// The profile number a PRF marker segment gives (T.800 A.5.3).
     prf: Option<u32>,
     jp2: Option<Jp2Header>,
+    /// Where the main header ends: at its first SOT or EOC marker, or at
+    /// the end of the data.
+    main_end: usize,
     /// The length of the data parsed, and its [`digest`].
     data_len: usize,
     data_digest: u64,
@@ -486,6 +489,44 @@ impl Codestream {
             .and_then(|t| t.as_deref())
             .and_then(|t| t.own.as_ref())
             .unwrap_or(&self.main_params)
+    }
+
+    /// How many of the data's first bytes give, with the mode and the
+    /// limits, everything a decode's working-memory estimate reads of the
+    /// codestream, so that a decoder may keep the estimate for data that
+    /// begins with the same bytes: those through the main header, a JP2
+    /// file's boxes before it included. They give the image, the
+    /// registration offsets and the main header's coding parameters, and
+    /// the estimate reads no more where
+    ///
+    /// - the image has one tile, and the data holds a tile-part of it;
+    /// - no tile-part header changes the tile's coding parameters, so that
+    ///   they are the main header's; and
+    /// - the parse warned of nothing but data that ends before the
+    ///   codestream does or goes on past its end, tile-parts out of order,
+    ///   and what the profile and HT declarations promise. So it read the
+    ///   main header from its own bytes alone: every marker segment ends
+    ///   where its length says and holds what its marker allows, and the
+    ///   header ends where an SOT marker begins. A warning that says
+    ///   otherwise comes before any of those, so that it is among the
+    ///   warnings kept.
+    ///
+    /// `None` otherwise, where a decoder works the estimate out each time.
+    pub(crate) fn estimate_end(&self) -> Option<usize> {
+        let plain = |w: &Warning| {
+            matches!(
+                w,
+                Warning::Truncated
+                    | Warning::LengthPastEnd { .. }
+                    | Warning::TrailingData { .. }
+                    | Warning::TilePartOrder { .. }
+                    | Warning::ProfileRestriction { .. }
+                    | Warning::HtNotDeclared
+            )
+        };
+        let tile = self.tiles.first()?.as_deref()?;
+        let one = self.siz.tiles() == 1 && !tile.parts.is_empty() && tile.own.is_none();
+        (one && self.warnings.iter().all(plain)).then_some(self.main_end)
     }
 
     /// Checks that `data` begins with the data the codestream was parsed
@@ -1041,6 +1082,7 @@ impl<'a> Parser<'a> {
             }
         }
         pos = header.pos;
+        let main_end = pos;
         let Some(cod) = main.cod else {
             return Err(Error::Invalid {
                 what: "main header without COD",
@@ -1199,6 +1241,7 @@ impl<'a> Parser<'a> {
             cpf: self.cpf,
             prf: self.prf,
             jp2: self.jp2.map(|(header, _)| header),
+            main_end,
             data_len: data.len(),
             data_digest: digest(data),
             packets: None,

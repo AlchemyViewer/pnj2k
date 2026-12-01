@@ -44,7 +44,7 @@ use crate::tile::{
 use crate::transform::kernels::{self, FIX};
 use crate::transform::vector;
 use crate::transform::{BandBuf, Coef, MARGIN, synthesize_level};
-use crate::{Error, Warning, limits};
+use crate::{Error, Limits, Mode, Warning, limits};
 use fearless_simd::Level;
 
 /// What to decode, and into what.
@@ -518,6 +518,7 @@ pub struct Decoder {
     /// tile is decoded in two.
     lower: Lower,
     cache: Option<CachedDecode>,
+    estimate: Estimate,
 }
 
 /// What the second band of a tile's rows has of its own where the tile is
@@ -591,6 +592,81 @@ struct CachedDecode {
     extra: u64,
 }
 
+/// The working memory a decode counted beside its output ([`line_bytes`]),
+/// kept for the next decode of the same headers with the same request: of
+/// the same data, of a longer prefix of it, or of other data whose main
+/// header is the same to the byte. The headers are told the same by their
+/// bytes, never by a digest of them: data is untrusted, and data made to
+/// match a digest would have a decode count another's working memory
+/// against the limit.
+#[derive(Default)]
+struct Estimate {
+    /// The data's first bytes, as many as [`Codestream::estimate_end`]
+    /// gives, that the estimate was made for. It keeps its storage across
+    /// decodes, so that taking another's bytes allocates nothing once it
+    /// has grown, and counts as storage kept from earlier decodes.
+    header: Vec<u8>,
+    /// What else the estimate was made for, and the estimate; `None` where
+    /// there is none to take, as after a decode that failed.
+    made: Option<(EstimateKey, u64)>,
+}
+
+/// An estimate a decode worked out or took, and what a decoder keeps it
+/// for once the decode has passed its budget: how many of the data's first
+/// bytes, and the rest of its key.
+struct Made {
+    key: EstimateKey,
+    end: usize,
+    bytes: u64,
+    /// Whether the decode took it from those the decoder kept, which then
+    /// keeps it still unless the budget let the decoder's storage go.
+    taken: bool,
+}
+
+/// The longest main header, a JP2 file's boxes before it included, whose
+/// estimate a decoder keeps. A texture's is a few hundred bytes. One of
+/// many more holds packet headers or an ICC profile, which a decoder would
+/// copy, keep and compare at every decode to save a few microseconds of a
+/// decode that takes far longer.
+const ESTIMATE_HEADER_BYTES: usize = 4096;
+
+/// What a decode's working-memory estimate reads beside the data's first
+/// bytes: the mode and limits the codestream was parsed with, and all that
+/// [`line_bytes`] reads of the request.
+#[derive(PartialEq, Eq)]
+struct EstimateKey {
+    mode: Mode,
+    limits: Limits,
+    /// The request's sizing inputs and whether the decode writes pixels.
+    request: CachedRequest,
+    /// Whether the decode may split a tile's rows into two bands
+    /// ([`may_band`]), which the executor's groups decide beside its
+    /// threads.
+    banded: bool,
+    /// The rows of code-blocks a tile needs to be split into two bands
+    /// ([`band_rows`]), which a test may change.
+    rows: u32,
+}
+
+impl EstimateKey {
+    fn new(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> Self {
+        Self {
+            mode: cs.mode,
+            limits: cs.limits,
+            request: CachedRequest::new(req, pixels),
+            banded: may_band(req, pixels),
+            rows: band_rows(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The working-memory estimates the decoders on this thread have
+    /// worked out rather than kept, for tests of when they keep one.
+    pub(crate) static ESTIMATES_MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl Default for Decoder {
     fn default() -> Self {
         let level = Level::new();
@@ -629,6 +705,7 @@ impl Default for Decoder {
             share: None,
             lower: Lower::default(),
             cache: None,
+            estimate: Estimate::default(),
         }
     }
 }
@@ -986,6 +1063,7 @@ impl Decoder {
             + lines(&self.lower.bytes)
             + held(&self.lower.windows)
             + held(&self.lower.above)
+            + held(&self.estimate.header)
     }
 
     fn release_cache(&mut self) {
@@ -1020,7 +1098,9 @@ impl Decoder {
 
     /// Runs a decode, again without old buffers where
     /// [`retry_without_cache`](Self::retry_without_cache) says, and
-    /// forgets the budget of one that fails.
+    /// forgets the budget and the estimate of one that fails: the estimate
+    /// of a decode whose data is not the data parsed was kept for bytes it
+    /// was not made from.
     fn cached<T>(
         &mut self,
         mut run: impl FnMut(&mut Self) -> Result<T, Error>,
@@ -1031,8 +1111,97 @@ impl Decoder {
         }
         if result.is_err() {
             self.cache = None;
+            self.estimate.made = None;
         }
         result
+    }
+
+    /// The working memory a decode of `req` counts beside its output
+    /// ([`line_bytes`]), where it writes `pixels`: the estimate kept from
+    /// an earlier decode of the same first bytes of the data
+    /// ([`Codestream::estimate_end`]), mode, limits and request, or else
+    /// one worked out; with what [`keep_estimate`](Self::keep_estimate)
+    /// keeps it for where it may be kept.
+    fn estimated_line_bytes(
+        &self,
+        cs: &Codestream,
+        data: &[u8],
+        req: &DecodeRequest<'_>,
+        pixels: bool,
+    ) -> (u64, Option<Made>) {
+        let end = cs
+            .estimate_end()
+            .filter(|&end| end <= ESTIMATE_HEADER_BYTES);
+        let Some(header) = end.and_then(|end| data.get(..end)) else {
+            return (line_bytes(cs, req, pixels), None);
+        };
+        let key = EstimateKey::new(cs, req, pixels);
+        let end = header.len();
+        let kept = &self.estimate;
+        if let Some((made, bytes)) = &kept.made
+            && *made == key
+            && kept.header == header
+        {
+            debug_assert_eq!(
+                *bytes,
+                line_bytes(cs, req, pixels),
+                "the estimate kept for these headers is not theirs"
+            );
+            let bytes = *bytes;
+            let taken = true;
+            return (
+                bytes,
+                Some(Made {
+                    key,
+                    end,
+                    bytes,
+                    taken,
+                }),
+            );
+        }
+        #[cfg(test)]
+        ESTIMATES_MADE.set(ESTIMATES_MADE.get() + 1);
+        let bytes = line_bytes(cs, req, pixels);
+        let taken = false;
+        (
+            bytes,
+            Some(Made {
+                key,
+                end,
+                bytes,
+                taken,
+            }),
+        )
+    }
+
+    /// Keeps the estimate a decode of `data` worked out or took, `made`,
+    /// in place of any kept before, once the decode has passed its budget:
+    /// the copy of the data's first bytes is then storage the decodes after
+    /// it count ([`held_bytes`](Self::held_bytes)), not working memory of
+    /// the decode that makes it, whose budget did not count it. One taken
+    /// is kept still, unless the budget let the decoder's storage go, the
+    /// estimate with it: it is then kept again, so that the next decode of
+    /// the same headers takes it, as it takes the buffers that grow again.
+    fn keep_estimate(&mut self, data: &[u8], made: Option<Made>) {
+        let Some(Made {
+            key,
+            end,
+            bytes,
+            taken,
+        }) = made
+        else {
+            return;
+        };
+        let kept = &mut self.estimate;
+        if taken && kept.made.is_some() {
+            return;
+        }
+        kept.made = None;
+        kept.header.clear();
+        if kept.header.try_reserve(end).is_ok() {
+            kept.header.extend_from_slice(&data[..end]);
+            kept.made = Some((key, bytes));
+        }
     }
 
     /// A changed request may need every old buffer beside its new ones.
@@ -1134,8 +1303,10 @@ impl Decoder {
         let shape = shape(cs, req)?;
         let len = shape.samples()?;
         if shape.fused {
-            let counted = shape.bytes().saturating_add(line_bytes(cs, req));
+            let (lines, made) = self.estimated_line_bytes(cs, data, req, true);
+            let counted = shape.bytes().saturating_add(lines);
             let counted = self.budget(cs, data, req, true, counted)?;
+            self.keep_estimate(data, made);
             let mut pixels = output::filled(len, 0)?;
             let stride = shape.width as usize * shape.format.channels();
             let run = self.run_pixels(cs, data, req, &mut pixels, stride, shape.height, counted)?;
@@ -1252,8 +1423,10 @@ impl Decoder {
         out.check(shape.format)?;
         // The caller's buffer counts as the output decode would allocate.
         if shape.fused {
-            let counted = shape.bytes().saturating_add(line_bytes(cs, req));
+            let (lines, made) = self.estimated_line_bytes(cs, data, req, true);
+            let counted = shape.bytes().saturating_add(lines);
             let counted = self.budget(cs, data, req, true, counted)?;
+            self.keep_estimate(data, made);
             let SamplesMut::U8(buf) = &mut out.samples else {
                 unreachable!("an 8-bit format's buffer was checked to hold bytes");
             };
@@ -1429,11 +1602,9 @@ impl Decoder {
             };
             bytes = bytes.saturating_add(held);
         }
-        bytes = bytes
-            .saturating_add(chain_bytes(cs, req, false))
-            .saturating_add(tier1_bytes(cs, req).saturating_mul(req.threads() as u64))
-            .saturating_add(state_bytes(cs));
-        let bytes = self.budget(cs, data, req, false, bytes)?;
+        let (lines, made) = self.estimated_line_bytes(cs, data, req, false);
+        let bytes = self.budget(cs, data, req, false, bytes.saturating_add(lines))?;
+        self.keep_estimate(data, made);
         self.counted = bytes;
         let mut planes: Vec<Plane> = planes
             .into_iter()
@@ -3961,19 +4132,20 @@ impl Shape {
     }
 }
 
-/// The working memory a decode into 8-bit pixels counts beside the pixels:
-/// its chains ([`chain_bytes`]), its code-block decoders ([`tier1_bytes`]),
-/// one per thread, and what it keeps for each component ([`state_bytes`]).
-fn line_bytes(cs: &Codestream, req: &DecodeRequest<'_>) -> u64 {
+/// The working memory a decode counts beside its output, where it writes
+/// 8-bit `pixels` or else planes: its chains ([`chain_bytes`]), its
+/// code-block decoders ([`tier1_bytes`]), one per thread, and what it keeps
+/// for each component ([`state_bytes`]).
+fn line_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
     let decoders = tier1_bytes(cs, req).saturating_mul(req.threads() as u64);
     // What a second band of rows keeps for each component, where the
     // decode may split a tile into two.
-    let second = if may_band(req, true) {
+    let second = if may_band(req, pixels) {
         state_bytes(cs)
     } else {
         0
     };
-    chain_bytes(cs, req, true)
+    chain_bytes(cs, req, pixels)
         .saturating_add(decoders)
         .saturating_add(state_bytes(cs))
         .saturating_add(second)

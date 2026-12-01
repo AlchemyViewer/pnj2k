@@ -419,7 +419,7 @@ impl Decoder {
         };
         let mut alone = req.clone();
         alone.executor = (within > 1).then_some(Exec(&part));
-        let each = line_bytes(cs, &alone).saturating_add(staged);
+        let each = line_bytes(cs, &alone, true).saturating_add(staged);
         // And the output's rows are split between the rows of tiles, each
         // behind a lock, with a strip of every plane where it is planes.
         let rows = siz.tiles_y as usize;
