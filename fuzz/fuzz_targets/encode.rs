@@ -59,7 +59,7 @@ fn second_life(input: &[u8]) {
         .flip_rows(f & 128 != 0)
         .comment("fuzz");
     if g & 4 != 0 {
-        params = params.quality_cap(None);
+        params = params.quality_cap(Some(0.5));
     }
     if let Some((rw, rh)) = resize {
         params = params.resize(rw, rh);

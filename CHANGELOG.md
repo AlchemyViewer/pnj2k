@@ -206,14 +206,18 @@ modules: `decode`, what a decode gives and the executors it runs on;
 - Quality layer byte targets count codestream headers and packet data.
   Required headers, empty packets or earlier layers can exceed a target;
   JP2 boxes are additional. Passes are cut at exact lengths and allocated
-  by weighted distortion over every tile, or tile by tile; a quality cap;
+  by weighted distortion over every tile, or tile by tile; a quality cap
+  for a caller to set (`EncodeParamsBuilder::quality_cap`), which no
+  preset has, and which is colour's and leaves an image's alpha, the
+  second component of two or the fourth of four, its passes up to each
+  layer's target;
   data maps coded without the colour transform; lossless normal maps with
   the colour transform an estimate says codes smaller; an opt-in fill
   under transparent pixels.
 - `EncodeParams::second_life`: Second Life's upload profile as a preset,
-  with its layer schedule (`EncodeParamsBuilder::rate`), T.800's contrast
-  sensitivity weights (`Weighting::NEAR`), the quality cap and an opaque
-  alpha dropped.
+  with its layer schedule (`EncodeParamsBuilder::rate`), each layer
+  filled to its size, T.800's contrast sensitivity weights
+  (`Weighting::NEAR`) and an opaque alpha dropped.
 - Constructors for the JP2 reader's types, which the writer takes:
   `Palette::new`, `ComponentMapping::direct` and `::palette`,
   `ChannelDefinition::new` with its kinds and associations,
@@ -227,14 +231,16 @@ modules: `decode`, what a decode gives and the executors it runs on;
 
 ### C API
 
-- `pnj2k.h`, ABI 5 (`pnj2k_abi_version`, `PNJ2K_ABI_VERSION`), with the
+- `pnj2k.h`, ABI 6 (`pnj2k_abi_version`, `PNJ2K_ABI_VERSION`), with the
   structs' layouts of 64-bit targets, the only ones the library builds for.
   ABI 3 made a zeroed `pnj2k_encode_params` Part 1's defaults, rather than
   Second Life's upload profile, which `preset` set to
   `PNJ2K_PRESET_SECOND_LIFE` keeps. ABI 4 made fixed point a decode's
   default, and its flag of value 2 `PNJ2K_FLOATING_POINT` where it was
   `PNJ2K_FIXED_POINT`. ABI 5 gave `pnj2k_reach` its `first`, the first
-  discard a reduced decode's reach counts.
+  discard a reduced decode's reach counts. ABI 6 made a `quality_cap` of 0
+  no cap under Second Life's upload profile too, where it was the
+  profile's cap.
 - The decoder: `pnj2k_probe` and `pnj2k_probe_with_limits`; decoders with
   an optional allocator (`pnj2k_decoder_new`, `pnj2k_decoder_free`);
   `pnj2k_decode` and `pnj2k_decode_planes`, into a caller's buffer and

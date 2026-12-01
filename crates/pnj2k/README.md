@@ -238,11 +238,14 @@ fn main() -> Result<(), pnj2k::Error> {
   the passes that remove the most weighted squared error for their bytes.
   For lossy colour, the preset's weighting (`Weighting::NEAR`) uses T.800's
   contrast sensitivity weights for texels seen close up.
-- A quality cap stops adding passes once the error, estimated from each
-  pass's rate-distortion slope, reaches a mean squared error of 0.5 per
-  sample, so that smooth textures come out smaller than their last layer
-  allows. Measured errors land within about a factor of two of the
-  estimate. `EncodeParamsBuilder::quality_cap` changes or removes the cap.
+- Every layer is filled to its target: no preset has a quality cap.
+  `EncodeParamsBuilder::quality_cap` sets one, which stops adding passes
+  once the error, estimated from each pass's rate-distortion slope,
+  reaches the mean squared error given, so that smooth textures come out
+  smaller than their last layer allows and further from their source.
+  Measured errors land within about a factor of two of the estimate. An
+  image's alpha is left out of a cap, and takes passes up to each layer's
+  target: a mask's cutoff turns on its exact values.
 - `EncodeParamsBuilder::reversible` codes losslessly, with an unbounded last
   layer; the quality cap does not apply.
 - `Content` says what a texture holds: colour goes through the colour

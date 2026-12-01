@@ -24,6 +24,10 @@ fn texture(w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
     out
 }
 
+/// The quality cap the tests set: a mean squared error of half a code
+/// value squared, about 51 dB.
+const CAP: f64 = 0.5;
+
 /// A request for a decode in floating point: these tests measure the
 /// encoder, through the decoder that adds the least of its own.
 fn request() -> DecodeRequest<'static> {
@@ -178,15 +182,17 @@ fn quality_rises_with_rate_to_the_steps_limit() {
 
 #[test]
 fn skipping_passes_leaves_every_layer_as_it_was() {
-    // Small images, which the quality cap ends but skipping must not
-    // touch, and one large enough for the last layer's budget to bound
-    // what is skipped.
-    for (w, h, n, seed) in [
-        (64u32, 64u32, 3u8, 1u32),
-        (64, 64, 4, 2),
-        (128, 128, 3, 3),
-        (96, 48, 1, 4),
-        (512, 512, 3, 5),
+    // Small images, which skipping must not touch, with a quality cap to
+    // end them and without, and one large enough for the last layer's
+    // budget to bound what is skipped.
+    for (w, h, n, seed, cap) in [
+        (64u32, 64u32, 3u8, 1u32, Some(CAP)),
+        (64, 64, 4, 2, Some(CAP)),
+        (64, 64, 4, 2, None),
+        (128, 128, 3, 3, Some(CAP)),
+        (96, 48, 1, 4, None),
+        (512, 512, 3, 5, Some(CAP)),
+        (512, 512, 3, 5, None),
     ] {
         let mut px = texture(w, h, n, seed);
         if n == 4 {
@@ -195,6 +201,7 @@ fn skipping_passes_leaves_every_layer_as_it_was() {
         let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
         let layers = |skip: bool| {
             let mut params = EncodeParams::second_life();
+            params.quality_cap = cap;
             params.skip_passes = skip;
             let mut enc = Encoder::new(params);
             let bytes = enc.encode(&image).unwrap();
@@ -218,7 +225,7 @@ fn skipping_passes_leaves_every_layer_as_it_was() {
         for (l, (a, b)) in skipped.iter().zip(&every).enumerate() {
             assert!(
                 (a - b).abs() < 0.1,
-                "{w}x{h}x{n} layer {l}: {a} dB skipping, {b} dB coding every pass"
+                "{w}x{h}x{n}, cap {cap:?}, layer {l}: {a} dB skipping, {b} dB coding every pass"
             );
         }
     }
@@ -235,6 +242,7 @@ fn the_quality_cap_holds_the_image_error_whatever_the_weighting() {
             .into_builder()
             .weighting(weighting)
             .rate(2.0)
+            .quality_cap(Some(CAP))
             .build()
             .unwrap();
         let bytes = Encoder::new(params).encode(&image).unwrap();
@@ -256,6 +264,185 @@ fn the_quality_cap_holds_the_image_error_whatever_the_weighting() {
             len.abs_diff(plain_len) * 100 < plain_len,
             "{weighting:?}: {len} bytes against {plain_len}"
         );
+    }
+}
+
+/// No set of parameters has a quality cap unless a caller sets one: the
+/// Second Life preset fills its layers as Part 1's defaults do, and a cap
+/// set on it ends them sooner.
+#[test]
+fn no_preset_has_a_quality_cap() {
+    assert_eq!(EncodeParams::new().quality_cap, None);
+    assert_eq!(EncodeParams::second_life().quality_cap, None);
+    // A last layer twice the raw image, which only a cap ends early.
+    let (w, h, n) = (128u32, 128u32, 3u8);
+    let px = texture(w, h, n, 9);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, n);
+    let preset = || EncodeParams::second_life().into_builder().rate(2.0);
+    let encode = |params: EncodeParamsBuilder| {
+        let bytes = Encoder::new(params.build().unwrap())
+            .encode(&image)
+            .unwrap();
+        (psnr(&decode_all(&bytes, 0).0, &px), bytes)
+    };
+    let (plain, bytes) = encode(preset());
+    assert!(bytes == encode(preset().quality_cap(None)).1);
+    let (capped, shorter) = encode(preset().quality_cap(Some(CAP)));
+    assert!(shorter.len() < bytes.len() && capped < plain);
+}
+
+/// Each component of a codestream as it decodes, apart from the others
+/// where no colour transform joins them.
+fn components(bytes: &[u8]) -> Vec<crate::decode::Plane> {
+    let cs = Codestream::parse(bytes, Mode::Strict).expect("parses");
+    Decoder::new()
+        .decode_planes(&cs, bytes, &request())
+        .expect("decodes")
+        .into_planes()
+}
+
+/// The quality cap is colour's. An image's alpha, the second component of
+/// two or the fourth of four, has every pass a layer's size leaves it room
+/// for, as with no cap; a last component that is no alpha is capped with
+/// the rest.
+#[test]
+fn the_quality_cap_leaves_alpha_out() {
+    // A last layer twice the raw image: the cap, not the size, ends the
+    // colour, and nothing ends the alpha.
+    let (w, h) = (128u32, 128u32);
+    for n in 1..=5u8 {
+        let px = texture(w, h, n, 11 + u32::from(n));
+        let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
+        let encode = |cap| {
+            let params = EncodeParams::second_life()
+                .into_builder()
+                .rate(2.0)
+                .quality_cap(cap)
+                .build()
+                .unwrap();
+            Encoder::new(params).encode(&image).unwrap()
+        };
+        let (capped, free) = (encode(Some(CAP)), encode(None));
+        assert!(capped.len() < free.len(), "{n} components");
+        let (capped, free) = (components(&capped), components(&free));
+        assert_eq!(capped.len(), usize::from(n));
+        let alpha = match n {
+            2 => Some(1),
+            4 => Some(3),
+            _ => None,
+        };
+        for (c, (capped, free)) in capped.iter().zip(&free).enumerate() {
+            assert_eq!(
+                capped == free,
+                alpha == Some(c),
+                "component {c} of {n}: as with no cap only where it is the alpha"
+            );
+        }
+    }
+}
+
+/// Under a size that binds as well, for either kind of code-block: one
+/// past where the cap would end the alpha's samples, and short of their
+/// every pass. Where the colour codes to nothing the cap has nothing to
+/// end, and the codestream is the one no cap gives, byte for byte.
+#[test]
+fn alpha_under_the_quality_cap_fills_each_layer_as_with_none() {
+    let (w, h) = (128u32, 128u32);
+    let cap = Some(CAP);
+    for (n, style, size) in [
+        (2u8, BlockStyle::NONE, 9216u32),
+        (4, BlockStyle::NONE, 9216),
+        (2, BlockStyle::HT, 11_264),
+        (4, BlockStyle::HT, 11_264),
+    ] {
+        let at = format!("{n} components, {style:?}");
+        let preset = |rate: f64| {
+            EncodeParams::second_life()
+                .into_builder()
+                .block_style(style)
+                .rate(rate)
+        };
+        // The alpha's samples as a grey image, which the cap does end.
+        let grey: Vec<u8> = texture(w, h, 4, 23)
+            .into_iter()
+            .skip(3)
+            .step_by(4)
+            .collect();
+        // Colour at the middle of its range is zero once level shifted.
+        let mut px = vec![128; grey.len() * usize::from(n)];
+        for (p, &a) in px.chunks_exact_mut(usize::from(n)).zip(&grey) {
+            p[usize::from(n) - 1] = a;
+        }
+        let alone = |cap| {
+            let image = ImageRef::new(&grey, w, h, w as usize, 1);
+            let params = preset(2.0).quality_cap(cap).build().unwrap();
+            Encoder::new(params).encode(&image).unwrap().len() as u32
+        };
+        let (ended, every) = (alone(cap), alone(None));
+        assert!(ended * 21 < size * 20 && size * 21 < every * 20, "{at}");
+
+        let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
+        let rate = f64::from(size) / f64::from(w * h * u32::from(n));
+        let encode = |cap| {
+            let params = preset(rate).quality_cap(cap).build().unwrap();
+            let mut encoder = Encoder::new(params);
+            let bytes = encoder.encode(&image).unwrap();
+            let report = &encoder.working.report;
+            assert_eq!(report.targets.last(), Some(&Some(u64::from(size))), "{at}");
+            bytes
+        };
+        let (capped, free) = (encode(cap), encode(None));
+        // The size is what ends the alpha, not the cap.
+        let len = capped.len() as u32;
+        assert!(len <= size && len * 100 >= size * 98, "{at}: {len}");
+        assert!(capped == free, "{at}");
+    }
+}
+
+/// The alpha is told by the components coded, whatever the image was handed
+/// in as: planar components and 16-bit samples have theirs left out of the
+/// cap too.
+#[test]
+fn the_quality_cap_leaves_the_alpha_of_planar_and_deep_images_out() {
+    let (w, h) = (96u32, 64u32);
+    let px = texture(w, h, 2, 31);
+    let grey: Vec<u16> = px.iter().step_by(2).map(|&v| u16::from(v) << 4).collect();
+    let alpha: Vec<u16> = px
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|&v| u16::from(v) << 4)
+        .collect();
+    let params = |cap| EncodeParams::builder().quality_cap(cap).build().unwrap();
+    let cap = Some(CAP);
+    // Two planes of 12 bits.
+    let planar = |cap| {
+        let comps = [
+            ComponentRef::new(grey.as_slice(), w, h, w as usize).precision(12, false),
+            ComponentRef::new(alpha.as_slice(), w, h, w as usize).precision(12, false),
+        ];
+        Encoder::new(params(cap))
+            .encode_components(&Components::new(w, h, &comps))
+            .unwrap()
+    };
+    // The same samples interleaved.
+    let both: Vec<u16> = grey
+        .iter()
+        .zip(&alpha)
+        .flat_map(|(&g, &a)| [g, a])
+        .collect();
+    let deep = |cap| {
+        let image = ImageRef16::new(&both, w, h, (w * 2) as usize, 2).precision(12);
+        Encoder::new(params(cap)).encode16(&image).unwrap()
+    };
+    for (name, capped, free) in [
+        ("planar", planar(cap), planar(None)),
+        ("16-bit", deep(cap), deep(None)),
+    ] {
+        assert!(capped.len() < free.len(), "{name}");
+        let (capped, free) = (components(&capped), components(&free));
+        assert!(capped[0] != free[0], "{name}: the grey is capped");
+        assert!(capped[1] == free[1], "{name}: the alpha is not");
     }
 }
 

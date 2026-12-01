@@ -86,7 +86,7 @@
  * a status, or a field in a struct's `reserved` bytes or at its end, which
  * `struct_size` tells apart, does not.
  */
-#define PNJ2K_ABI_VERSION 5
+#define PNJ2K_ABI_VERSION 6
 
 /**
  * `pnj2k_decode_params.flags`: writes the last row first, as images
@@ -206,6 +206,9 @@
 /**
  * `pnj2k_encode_params.flags`: no quality cap; every layer filled to its
  * size.
+ *
+ * That is the default of either preset since ABI 6, so the flag changes
+ * only an encode whose `quality_cap` is set, which it has ignored.
  */
 #define PNJ2K_ENCODE_NO_QUALITY_CAP (1 << 20)
 
@@ -2185,11 +2188,14 @@ typedef struct pnj2k_encode_params {
   /**
    * The mean squared error per sample past which no more passes are added.
    *
-   * It is in 8-bit code values, above 0; 0 for the default, so that a
-   * zeroed struct takes it. A cap of 0 would add every pass, which
-   * `PNJ2K_ENCODE_NO_QUALITY_CAP` asks for. Any other value is
-   * `PNJ2K_INVALID_ARGUMENT`. Ignored under `PNJ2K_ENCODE_NO_QUALITY_CAP`
-   * and when lossless.
+   * The cap is colour's: an image's alpha, the second component of two or
+   * the fourth of four, takes passes up to each layer's size as with no
+   * cap.
+   *
+   * It is in 8-bit code values, above 0; 0 for no cap, the default of
+   * either preset, so that a zeroed struct fills every layer to its size.
+   * Any other value is `PNJ2K_INVALID_ARGUMENT`. Ignored under
+   * `PNJ2K_ENCODE_NO_QUALITY_CAP` and when lossless.
    */
   float quality_cap;
   /**

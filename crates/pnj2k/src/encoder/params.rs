@@ -719,17 +719,17 @@ impl EncodeParams {
     /// irreversible colour transform, or the reversible transform when lossless.
     ///
     /// Uses Second Life's layer schedule ([`EncodeParamsBuilder::rate`]) at
-    /// an eighth of the raw image size, [`Weighting::NEAR`] and the default
-    /// quality cap. Fully opaque alpha channels are dropped. Builder methods
-    /// can override the preset, but changes may break Second Life and OpenSim
-    /// viewer expectations.
+    /// an eighth of the raw image size and [`Weighting::NEAR`]. Every layer
+    /// is filled to its target: the preset has no
+    /// [quality cap](EncodeParamsBuilder::quality_cap). Fully opaque alpha
+    /// channels are dropped. Builder methods can override the preset, but
+    /// changes may break Second Life and OpenSim viewer expectations.
     #[must_use]
     pub fn second_life() -> Self {
         Self {
             layers: Layers::SecondLife { rate: 1.0 / 8.0 },
             weighting: Weighting::NEAR,
             drop_opaque_alpha: true,
-            quality_cap: Some(DEFAULT_QUALITY_CAP),
             ..Self::new()
         }
     }
@@ -1112,11 +1112,26 @@ impl EncodeParamsBuilder {
     /// The error is in 8-bit code values, and the encoder stops there
     /// regardless of remaining layer space. The estimate uses rate-distortion
     /// slopes. Measured errors fall within about a factor of two of the
-    /// estimate.
+    /// estimate: a cap of 0.5, half a code value squared, aims at about
+    /// 51 dB, and 49 to 52 dB were measured.
+    ///
+    /// No set of parameters has a cap unless this sets one. An image
+    /// whose layers a cap ends is shorter than its targets allow and
+    /// further from its source than an encode that fills them, so a cap
+    /// is for a caller that would rather have the bytes.
+    ///
+    /// The cap is colour's, under every set of parameters. An image's
+    /// alpha is left out of it: the second component of two or the fourth
+    /// of four, whatever the [`Content`] and however the image is handed
+    /// in. Its passes are added up to each layer's target, as with no cap.
+    /// The cap is where an error stops being seen, and alpha is not looked
+    /// at: a mask's cutoff and a test for opacity turn on its exact 0s and
+    /// 255s, of which a capped alpha lost more. An image with an alpha
+    /// that varies so comes out longer than the cap alone would leave it.
     ///
     /// The cap uses unweighted image error, independent of [`Weighting`].
-    /// `None`, the default for [`EncodeParams::new`], fills layers to their
-    /// targets. The Second Life preset sets a cap by default.
+    /// `None`, the default of [`EncodeParams::new`] and of the Second Life
+    /// preset, fills layers to their targets.
     /// The value must be finite and non-negative. Lossless encoding ignores it.
     #[must_use]
     pub fn quality_cap(mut self, mse: Option<f64>) -> Self {
@@ -1381,10 +1396,6 @@ impl EncodeParams {
         p
     }
 }
-
-/// The Second Life preset's quality cap: a mean squared error of half a
-/// code value squared, aiming at about 51 dB (49 to 52 dB measured).
-pub(crate) const DEFAULT_QUALITY_CAP: f64 = 0.5;
 
 /// An image to encode: rows of interleaved 8-bit samples.
 ///

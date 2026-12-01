@@ -112,6 +112,12 @@ reads no packet after the last of the resolutions it keeps, so
 ABI 4 that read a reduced decode's reach for fewer discards asks
 `pnj2k_codestream_reach` instead.
 
+ABI 6 changed what a `quality_cap` of 0 means under
+`PNJ2K_PRESET_SECOND_LIFE`: no cap, every layer filled to its size, where
+it was the profile's own cap of 0.5. A program built for ABI 5 that wants
+that cap sets `quality_cap` to 0.5; one that set
+`PNJ2K_ENCODE_NO_QUALITY_CAP` gets what it got.
+
 The layouts are those of 64-bit targets, and the library builds for no
 other. Each struct's size is a multiple of 8 with no padding: what would be
 padding is a field named `reserved`. Every size and field offset is fixed,
@@ -623,7 +629,8 @@ Set `preset` to `PNJ2K_PRESET_SECOND_LIFE` for the upload profile used by
 Second Life and OpenSim viewers. It uses one tile, LRCP, 64x64 code-blocks
 and 5 decomposition levels at every image size. Quality-layer targets are
 600 and 2000 bytes, then four times larger up to an eighth of the raw image.
-The preset enables error weighting and the quality cap.
+The preset enables error weighting. It has no quality cap: each layer is
+filled to its size.
 
 For an RGBA image with alpha 255 everywhere, the preset writes three
 components. Layer targets still use the original four-channel image size.
@@ -643,12 +650,12 @@ the preset's:
 | Field | Does |
 |---|---|
 | `comment` | a comment marker segment's text, NUL-terminated UTF-8, written in ISO/IEC 8859-15 (Latin-9) as its registration says; NULL for none |
-| `flags` | `PNJ2K_ENCODE_REVERSIBLE` (lossless: the 5/3 wavelet, the reversible colour transform, every pass), `PNJ2K_ENCODE_FLIP_ROWS`, `PNJ2K_ENCODE_PACKET_LENGTHS` (PLT, added to the codestream's markers), `PNJ2K_ENCODE_FILL_TRANSPARENT` (fill the colour under alpha 0 from its neighbours), `PNJ2K_ENCODE_NO_QUALITY_CAP` |
+| `flags` | `PNJ2K_ENCODE_REVERSIBLE` (lossless: the 5/3 wavelet, the reversible colour transform, every pass), `PNJ2K_ENCODE_FLIP_ROWS`, `PNJ2K_ENCODE_PACKET_LENGTHS` (PLT, added to the codestream's markers), `PNJ2K_ENCODE_FILL_TRANSPARENT` (fill the colour under alpha 0 from its neighbours), `PNJ2K_ENCODE_NO_QUALITY_CAP` (the default; it makes a `quality_cap` that is set ignored) |
 | `content` | `PNJ2K_CONTENT_COLOUR`; `PNJ2K_CONTENT_DATA` for packed maps (no colour transform, equal weights); `PNJ2K_CONTENT_NORMAL` for normal maps (renormalised when resized; lossless with a colour transform selected by estimated encoded size) |
 | `weighting` | `PNJ2K_WEIGHTING_DEFAULT` (the preset's), `_OFF`, `_CHROMA`, or `_DISTANCE` with `pixels_per_degree` above 0 |
 | `resize_width`, `resize_height` | resize first: colour in linear light, normals renormalised |
 | `rate` | Second Life's layer schedule, its last lossy layer this fraction of the raw image, above 0 and at most 1, and at least 600 bytes; 0 for the preset's layers |
-| `quality_cap` | estimated mean squared error per sample at which to stop adding passes, in 8-bit code values, above 0; 0 uses the preset's cap, which is absent for Part 1 |
+| `quality_cap` | estimated mean squared error per sample at which to stop adding passes, in 8-bit code values, above 0; 0 for no cap, the default of either preset; the cap is colour's, and an image's alpha (the second component of two or the fourth of four) takes passes up to each layer's size |
 | `preset` | `PNJ2K_PRESET_PART1` or `PNJ2K_PRESET_SECOND_LIFE` |
 | `codestream` | a `pnj2k_codestream_params`, or NULL for the preset's |
 | `jp2` | a `pnj2k_jp2_params` to write a JP2 file, or NULL for a raw codestream |

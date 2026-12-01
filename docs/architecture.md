@@ -963,8 +963,15 @@ between layers. It sizes the main and tile-part headers, length-marker
 segments and packet headers exactly, including empty packets, by running
 the tag trees and length codes as written. A bounded fill then tries each
 block's next hull point, steepest first, retaining points that fit.
-The quality cap ends hulls at the slope corresponding to the image's
-unweighted error target, scaled for comparison with weighted slopes.
+A quality cap, which a caller sets and no preset has, ends hulls at the
+slope corresponding to the image's unweighted error target, scaled for
+comparison with weighted slopes.
+An alpha's hulls it leaves whole, under any parameters: the second
+component of two or the fourth of four (`prepare::alpha_channel`), by the
+components coded, so an alpha dropped for being opaque leaves none. The
+cap is where an error in colour stops being seen, and alpha is tested and
+blended by rather than looked at, so its passes are added up to each
+layer's size as with no cap.
 
 Error weights combine the quantisation step squared, wavelet synthesis
 energy, inverse colour-transform column energy and visual weight.

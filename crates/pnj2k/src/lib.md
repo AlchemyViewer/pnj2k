@@ -249,10 +249,13 @@ assert_eq!(cs.info().components, 3);
 
 Layer sizes follow the byte-target rules above. For lossy colour, the
 preset uses T.800's contrast-sensitivity weights for close viewing through
-[`Weighting::NEAR`]. [`EncodeParamsBuilder::quality_cap`] stops adding passes at
-an estimated mean squared error of 0.5 per sample in 8-bit code values.
-Measured errors fall within about a factor of two of this estimate.
-Smooth textures can therefore use fewer bytes than the final layer target.
+[`Weighting::NEAR`]. Every layer is filled to its target: no preset has a
+quality cap. [`EncodeParamsBuilder::quality_cap`] sets one, which stops
+adding passes at an estimated mean squared error per sample in 8-bit code
+values, so that smooth textures use fewer bytes than the final layer
+target and come out further from their source. Measured errors fall
+within about a factor of two of the estimate. A cap is colour's: an alpha
+that is kept takes passes up to each layer's target.
 
 [`EncodeParamsBuilder::reversible`] enables lossless coding, for which the cap does
 not apply. [`Content`] selects colour, packed data or normal-map treatment.

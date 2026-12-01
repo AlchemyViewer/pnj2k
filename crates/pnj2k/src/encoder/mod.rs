@@ -1273,8 +1273,10 @@ impl Working {
     ///
     /// For irreversible blocks, quality `cap`, an unweighted mean squared
     /// error, sets the hull's minimum slope. The cap is scaled by the band's
-    /// visual weight so it compares against the weighted slopes. If `code`
-    /// is false, only quantisation and bit-plane counting run.
+    /// visual weight so it compares against the weighted slopes. The blocks
+    /// of an alpha ([`prepare::alpha_channel`]) have no minimum: their
+    /// hulls run to their last pass, as with no cap. If `code` is false,
+    /// only quantisation and bit-plane counting run.
     #[expect(
         clippy::too_many_arguments,
         reason = "an encode's inputs and running state, grouped by no other call"
@@ -1349,9 +1351,13 @@ impl Working {
                 let crect = rects[c];
                 let w = crect.width() as usize;
                 // The cap holds the image's plain error, so a band weighted
-                // down has its floor lowered with its slopes.
+                // down has its floor lowered with its slopes. Alpha has no
+                // floor: the cap is where an error in colour stops being
+                // seen, and alpha is not looked at but tested and blended
+                // by, down to its exact 0s and 255s.
+                let alpha = prepare::alpha_channel(plan.comps.len()) == Some(c);
                 let floor = cap
-                    .filter(|_| irreversible)
+                    .filter(|_| irreversible && !alpha)
                     .map_or(0, |mse| alloc::visually_lossless(mse * band.visual));
                 // As roi_shifts measures the coefficients outside a region, so
                 // that its shift lifts the region's above them.

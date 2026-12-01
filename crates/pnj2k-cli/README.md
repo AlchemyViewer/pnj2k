@@ -151,8 +151,8 @@ the 9/7 wavelet (the 5/3 with `--lossless`), 64x64 code-blocks, the colour
 transform where the first three components allow it, LRCP, and one quality
 layer of every pass. `--second-life` takes Second Life's upload profile
 instead: quality layers of 600 and 2000 bytes, then four times larger up to
-an eighth of the raw image, contrast sensitivity weighting, the quality
-cap, and an alpha channel that is opaque everywhere dropped.
+an eighth of the raw image, contrast sensitivity weighting, and an alpha
+channel that is opaque everywhere dropped.
 
 It prints what it read, what it wrote, and where each layer ends, found by
 parsing the file written: `end` is the length of the shortest prefix that
@@ -190,9 +190,12 @@ What the image is and how it is weighed:
   times the raw image's bytes, above 0 and at most 1. The preset's is
   0.125.
 - `--quality-cap MSE` stops adding passes at an estimated mean squared
-  error of MSE per sample, in 8-bit code values. `--no-quality-cap` fills
-  layers up to their byte targets, as Part 1 defaults do. Lossless encodes
-  include every pass regardless of the cap.
+  error of MSE per sample, in 8-bit code values. Without it layers are
+  filled up to their byte targets, with `--second-life` as without;
+  `--no-quality-cap` asks for that by name, and is taken for the scripts
+  that pass it. Lossless encodes include every pass regardless of the
+  cap. So does an image's alpha, the second channel of two or the fourth
+  of four, as far as each layer's byte target allows: the cap is colour's.
 - `--resize WxH` resizes an 8-bit image before coding: colour averaged in
   linear light, normal maps renormalised, data averaged as it is.
 - `--fill-transparent` fills the colour of fully transparent pixels of an

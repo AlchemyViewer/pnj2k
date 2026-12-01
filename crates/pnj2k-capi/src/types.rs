@@ -801,6 +801,9 @@ pub const PNJ2K_ENCODE_FILL_TRANSPARENT: u32 = 1 << 19;
 
 /// `pnj2k_encode_params.flags`: no quality cap; every layer filled to its
 /// size.
+///
+/// That is the default of either preset since ABI 6, so the flag changes
+/// only an encode whose `quality_cap` is set, which it has ignored.
 pub const PNJ2K_ENCODE_NO_QUALITY_CAP: u32 = 1 << 20;
 
 /// How to encode.
@@ -849,11 +852,14 @@ pub struct pnj2k_encode_params {
     pub rate: f32,
     /// The mean squared error per sample past which no more passes are added.
     ///
-    /// It is in 8-bit code values, above 0; 0 for the default, so that a
-    /// zeroed struct takes it. A cap of 0 would add every pass, which
-    /// `PNJ2K_ENCODE_NO_QUALITY_CAP` asks for. Any other value is
-    /// `PNJ2K_INVALID_ARGUMENT`. Ignored under `PNJ2K_ENCODE_NO_QUALITY_CAP`
-    /// and when lossless.
+    /// The cap is colour's: an image's alpha, the second component of two or
+    /// the fourth of four, takes passes up to each layer's size as with no
+    /// cap.
+    ///
+    /// It is in 8-bit code values, above 0; 0 for no cap, the default of
+    /// either preset, so that a zeroed struct fills every layer to its size.
+    /// Any other value is `PNJ2K_INVALID_ARGUMENT`. Ignored under
+    /// `PNJ2K_ENCODE_NO_QUALITY_CAP` and when lossless.
     pub quality_cap: f32,
     /// A `pnj2k_preset`: the parameters the rest change.
     pub preset: u32,

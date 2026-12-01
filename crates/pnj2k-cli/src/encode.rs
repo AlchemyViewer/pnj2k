@@ -43,7 +43,7 @@ pub(crate) struct EncodeArgs {
     /// Start from Second Life's upload profile rather than Part 1's
     /// defaults: one tile, 5 levels, layers of 600 and 2000 bytes and four
     /// times larger up to an eighth of the raw image, contrast sensitivity
-    /// weighting, the quality cap, and an opaque alpha channel dropped.
+    /// weighting, and an opaque alpha channel dropped.
     #[arg(long)]
     second_life: bool,
     /// Code losslessly: the 5/3 wavelet, the reversible colour transform,
@@ -65,12 +65,12 @@ pub(crate) struct EncodeArgs {
     /// distance=N (contrast sensitivity at N texels per degree).
     #[arg(long, value_name = "WEIGHTING", value_parser = parse_weighting)]
     weighting: Option<Weighting>,
-    /// Fill every layer to its size, rather than stopping where
-    /// differences stop being visible, as --second-life does.
+    /// Fill every layer to its size, which is the default with
+    /// --second-life as without: taken for the scripts that pass it.
     #[arg(long, conflicts_with = "quality_cap")]
     no_quality_cap: bool,
     /// Stop adding passes once the mean squared error per sample, in 8-bit
-    /// code values, falls to MSE.
+    /// code values, falls to MSE. An image's alpha is left out.
     #[arg(long, value_name = "MSE", value_parser = parse_quality_cap)]
     quality_cap: Option<f64>,
     /// Resize the image to W by H before coding (8-bit images only).

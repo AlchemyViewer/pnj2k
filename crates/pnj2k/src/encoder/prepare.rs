@@ -38,7 +38,7 @@ impl Prepared {
         self.height = image.height;
         self.channels = image.channels;
         self.raw_channels = image.channels;
-        if let Some(alpha) = alpha_channel(self.channels) {
+        if let Some(alpha) = alpha_channel(usize::from(self.channels)) {
             if params.drop_opaque_alpha && self.opaque(alpha) {
                 self.drop_channel(alpha)?;
             } else if params.fill_transparent {
@@ -240,8 +240,9 @@ fn kind(content: Content, channels: u8, c: usize) -> Kind {
 }
 
 /// The alpha channel of an image of `channels` channels, where it has one
-/// the encoder knows: grey and alpha, or RGBA.
-fn alpha_channel(channels: u8) -> Option<usize> {
+/// the encoder knows: grey and alpha, or RGBA. Of an image's components
+/// too, whatever it was handed in as: the quality cap leaves that one out.
+pub(crate) fn alpha_channel(channels: usize) -> Option<usize> {
     match channels {
         2 => Some(1),
         4 => Some(3),
