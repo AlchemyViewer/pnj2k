@@ -1222,6 +1222,117 @@ fn threaded_decodes_match_one_thread() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Where a codestream's first SOT marker starts, the end of its main
+/// header, or of a JP2 file's boxes and main header.
+fn first_tile_part(data: &[u8]) -> usize {
+    data.windows(2)
+        .position(|w| w == [0xFF, 0x90])
+        .unwrap_or(data.len())
+}
+
+/// How far apart `data` decodes into planes in 16-bit fixed point, which a
+/// request leaves the 9/7 of components of up to 8 bits in, and in
+/// floating point; `None` where it does not decode.
+fn fixed_from_floating(
+    decoder: &mut Decoder,
+    cs: &Codestream,
+    data: &[u8],
+    reduce: u8,
+) -> Option<u32> {
+    let fixed = DecodeRequest::new().reduce(reduce);
+    let floating = fixed.clone().fixed_point(false);
+    let a = decoder.decode_planes(cs, data, &fixed).ok()?;
+    let b = decoder.decode_planes(cs, data, &floating).ok()?;
+    let mut most = 0;
+    for (a, b) in a.planes().iter().zip(b.planes()) {
+        // The components fixed point decodes are of up to 8 bits.
+        let (Some(a), Some(b)) = (a.as_i32(), b.as_i32()) else {
+            continue;
+        };
+        let apart = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b));
+        most = most.max(apart.max().unwrap_or(0));
+    }
+    Some(most)
+}
+
+/// The prefixes of the conformance files that fixed point decodes are
+/// within 2 code values of what they decode to in floating point, as the
+/// whole files are. A file whose whole decode is the same either way has
+/// no component for fixed point, and is passed over.
+///
+/// A prefix may decode to an area far outside a component's range, which
+/// fixed point holds less of than floating point, and once wrapped on. No
+/// prefix of these files reaches that far, so this holds the two paths
+/// together on cut codestreams and no more; `pnj2k-oracle`'s
+/// `tests/truncation.rs` does it on a sample of textures, among which one
+/// in 532 did.
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
+fn prefixes_decode_alike_in_fixed_and_floating_point() {
+    let dir = data_dir().join("input").join("conformance");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| [".j2k", ".j2c", ".jp2"].iter().any(|ext| n.ends_with(ext)))
+        .collect();
+    names.sort();
+    let mut decoder = Decoder::new();
+    let mut failures = Vec::new();
+    let (mut files, mut compared) = (0, 0);
+    for name in &names {
+        let data = fs::read(dir.join(name)).unwrap();
+        let Ok(whole) = Codestream::parse(&data, Mode::Lenient) else {
+            continue;
+        };
+        match fixed_from_floating(&mut decoder, &whole, &data, 0) {
+            None | Some(0) => continue,
+            Some(most) if most > 2 => failures.push(format!("{name}: {most} apart")),
+            Some(_) => {}
+        }
+        files += 1;
+        // Every 64 bytes of the first 4096 after the main header, and nine
+        // lengths over the rest.
+        let start = first_tile_part(&data);
+        let near = (start..data.len().min(start + 4096)).step_by(64);
+        let far = (1..10).map(|k| start + (data.len() - start) * k / 10);
+        for len in near.chain(far) {
+            let prefix = &data[..len];
+            let Ok(cs) = Codestream::parse(prefix, Mode::Lenient) else {
+                continue;
+            };
+            // A cut codestream costs its whole size to transform, so the
+            // larger images are decoded from where a megapixel is left.
+            let most_levels = cs.min_levels();
+            let small = |reduce: &u8| {
+                let (w, h) = reduced_size(&cs, *reduce);
+                u64::from(w) * u64::from(h) <= 1 << 20
+            };
+            let from = (0..=most_levels).find(small).unwrap_or(most_levels);
+            for reduce in from..=most_levels.min(from + 2) {
+                let Some(most) = fixed_from_floating(&mut decoder, &cs, prefix, reduce) else {
+                    continue;
+                };
+                compared += 1;
+                if most > 2 {
+                    failures.push(format!(
+                        "{name} at {len} bytes, discard {reduce}: {most} apart"
+                    ));
+                }
+            }
+        }
+    }
+    eprintln!("{compared} prefixes of {files} files compared");
+    assert!(files >= 5, "{files} files for fixed point");
+    assert!(
+        failures.is_empty(),
+        "{}",
+        failures.join(
+            "
+"
+        )
+    );
+}
+
 #[test]
 fn pgx_headers_take_either_byte_order_and_sign() {
     let dir = std::env::temp_dir().join(format!("pnj2k-pgx-{}", std::process::id()));

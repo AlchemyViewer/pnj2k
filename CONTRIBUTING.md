@@ -201,7 +201,7 @@ The tests that read them:
 
 | Test | Needs | Checks |
 |---|---|---|
-| `pnj2k` `tests/conformance.rs` | `PNJ2K_CONFORMANCE` | The 15444-4 Profile 0 and 1 codestreams against their reference images, within ITU-T T.803's peak and mean squared error limits, in lenient and strict mode |
+| `pnj2k` `tests/conformance.rs` | `PNJ2K_CONFORMANCE` | The 15444-4 Profile 0 and 1 codestreams against their reference images, within ITU-T T.803's peak and mean squared error limits, in lenient and strict mode; and the prefixes of the files fixed point decodes, in fixed point within 2 code values of floating point |
 | `pnj2k` `tests/conformance.rs` | `PNJ2K_HTJ2K_CONFORMANCE` | The 40 HTJ2K codestreams, of HT code-blocks alone and of both kinds, against the same reference images, within T.803's class 1h limits in lenient and strict mode, and each set's most precise within class 0h |
 | `pnj2k` `tests/jp2_reader.rs` | `PNJ2K_HTJ2K_CONFORMANCE` | ITU-T T.803 G.5: the 20 JPH files parsed in strict mode and decoded; those of the first nine transcoded without loss converted to sRGB against the JP2 files' reference images within Table G.1's peak error, and the tenth's components against theirs exactly |
 | `pnj2k` `tests/jp2_reader.rs` | `PNJ2K_CONFORMANCE` | ITU-T T.803 Annex G: the nine JP2 files decoded to sRGB against their reference images within Table G.1's peak error, in lenient and strict mode, and regions of an upsampled decode against the whole |
@@ -211,7 +211,7 @@ The tests that read them:
 | `pnj2k-oracle` `tests/openjph.rs` | `PNJ2K_OPENJPH_DIR` | pnj2k against OpenJPH on HTJ2K codestreams, each way: what pnj2k encodes with HT code-blocks decoded by both, and what OpenJPH encodes decoded by both; reversible codestreams bit for bit, irreversible ones within 2 |
 | `pnj2k-oracle` `tests/corpus.rs` | `PNJ2K_CORPUS`, and the `openjpeg` feature or `PNJ2K_REF_DECODE` | pnj2k against OpenJPEG and against the resilience reference at every discard: reversible codestreams bit for bit, irreversible ones within 2 |
 | `pnj2k` `tests/allocations.rs` | `PNJ2K_CORPUS` for one test | A warm decoder decodes into a caller's buffer with no allocation |
-| `pnj2k-oracle` `tests/truncation.rs` | `PNJ2K_CORPUS`, and `PNJ2K_REF_DECODE` for one test | Every prefix decodes, reach never falls, damaged copies decode, every prefix decodes as the resilience reference decodes it, and a codestream extended prefix by prefix decodes each as one parsed afresh does |
+| `pnj2k-oracle` `tests/truncation.rs` | `PNJ2K_CORPUS`, and `PNJ2K_REF_DECODE` for one test | Every prefix decodes, reach never falls, damaged copies decode, every prefix decodes as the resilience reference decodes it, a codestream extended prefix by prefix decodes each as one parsed afresh does, and every prefix, with one every 32 bytes of a texture's first 4096, decodes in fixed point within 2 code values of the floating point the others decode in |
 | `pnj2k-oracle` `tests/second_life.rs` | `PNJ2K_CORPUS` | Every fifth texture, decoded and encoded again with the Second Life preset and some of its levers, gives the codestreams whose digests `second-life-digests.tsv` beside the sample holds; `PNJ2K_SECOND_LIFE_RECORD` writes that file, only ever from the preset as verified in world |
 
 `pnj2k`'s `tests/encode_params.rs` encodes valid combinations of the

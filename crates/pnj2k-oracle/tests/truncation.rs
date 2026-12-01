@@ -3,12 +3,17 @@
 //! not fall as data grows, and recovery must match or exceed the resilience
 //! reference. Extending a codestream must decode each prefix like a fresh
 //! parse. Damage accepted in lenient mode must not fail decoding.
+//!
+//! These decode in floating point, which a reference is nearest to. One
+//! test holds 16-bit fixed point, a decode's default, to floating point on
+//! every prefix, and on the first bytes of a texture at many more lengths.
 
 mod common;
 
 use std::fs;
 
 use common::{Sample, corpus, decode, decode_with_reach, mse, parallel};
+use pnj2k::decode::Samples;
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
 use pnj2k_oracle::Pixels;
 
@@ -89,6 +94,171 @@ fn every_prefix_decodes_and_reach_never_falls() {
         failures
     });
     let failures: Vec<String> = results.into_iter().flatten().collect();
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The bytes after a texture's main header that [`first_lengths`] cuts at
+/// every [`STEP`] of: a viewer's first fetches end among them.
+const FIRST: usize = 4096;
+const STEP: usize = 32;
+
+/// The lengths of [`prefix_lengths`] and one every [`STEP`] bytes over the
+/// [`FIRST`] after the main header.
+fn first_lengths(data: &[u8]) -> Vec<usize> {
+    let start = main_header_end(data);
+    let mut lengths = prefix_lengths(data);
+    lengths.extend((start..data.len().min(start + FIRST)).step_by(STEP));
+    lengths.sort_unstable();
+    lengths.dedup();
+    lengths
+}
+
+/// How far apart two decodes' samples lie.
+#[derive(Default)]
+struct Apart {
+    /// The greatest difference between two samples.
+    most: u64,
+    /// The samples further apart than is allowed.
+    over: usize,
+}
+
+impl Apart {
+    fn add(&mut self, a: i64, b: i64, allowed: u64) {
+        let d = a.abs_diff(b);
+        self.most = self.most.max(d);
+        self.over += usize::from(d > allowed);
+    }
+}
+
+/// How far apart `data` decodes in 16-bit fixed point, which a request
+/// leaves it in, and in floating point: as pixels, the form a viewer
+/// takes, or as planes where there are more components than a pixel has.
+fn fixed_and_floating(
+    decoder: &mut Decoder,
+    cs: &Codestream,
+    data: &[u8],
+    reduce: u8,
+    allowed: u64,
+) -> Result<Apart, pnj2k::Error> {
+    let fixed = DecodeRequest::new().reduce(reduce);
+    let floating = DecodeRequest::new().reduce(reduce).fixed_point(false);
+    let mut apart = Apart::default();
+    match decoder.decode(cs, data, &fixed) {
+        Ok(a) => {
+            let b = decoder.decode(cs, data, &floating)?;
+            if let (Some(a), Some(b)) = (a.as_u8(), b.as_u8()) {
+                for (&a, &b) in a.iter().zip(b) {
+                    apart.add(i64::from(a), i64::from(b), allowed);
+                }
+            } else if let (Some(a), Some(b)) = (a.as_u16(), b.as_u16()) {
+                for (&a, &b) in a.iter().zip(b) {
+                    apart.add(i64::from(a), i64::from(b), allowed);
+                }
+            }
+        }
+        Err(pnj2k::Error::InvalidRequest(_)) => {
+            let a = decoder.decode_planes(cs, data, &fixed)?;
+            let b = decoder.decode_planes(cs, data, &floating)?;
+            for (a, b) in a.planes().iter().zip(b.planes()) {
+                for y in 0..a.height() {
+                    for x in 0..a.width() {
+                        apart.add(a.get(x, y), b.get(x, y), allowed);
+                    }
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(apart)
+}
+
+/// How far past its component's range the furthest sample of a decode in
+/// floating point lies, in code values.
+fn past_the_range(decoder: &mut Decoder, cs: &Codestream, data: &[u8], reduce: u8) -> f64 {
+    let req = DecodeRequest::new().reduce(reduce).float_planes(true);
+    let Ok(planes) = decoder.decode_planes(cs, data, &req) else {
+        return f64::NAN;
+    };
+    let furthest = planes.planes().iter().map(|p| {
+        let span = f64::from(p.precision()).exp2();
+        let low = if p.signed() { -span / 2.0 } else { 0.0 };
+        let past = |s: f64| (low - s).max(s - (low + span - 1.0));
+        match p.samples() {
+            Samples::F32(v) => v.iter().map(|&s| past(f64::from(s))).fold(0.0, f64::max),
+            Samples::F64(v) => v.iter().map(|&s| past(s)).fold(0.0, f64::max),
+            _ => 0.0,
+        }
+    });
+    furthest.fold(0.0, f64::max)
+}
+
+/// Each prefix decoded in 16-bit fixed point, a decode's default for
+/// components of up to 8 bits, and in floating point, which the other
+/// tests of this file decode in. They must agree as decodes of whole files
+/// do: within 2 code values for irreversible textures, bit for bit for
+/// reversible ones, which no request decodes in either.
+///
+/// What a prefix decodes to may lie far outside a component's range, as no
+/// whole file's does, and fixed point holds less of that than floating
+/// point. A flat area further than 338 code values from the middle of 8
+/// bits, 210 past either end, once came back from the other end of the
+/// range: in one texture of 532, cut within its first kilobyte. So besides
+/// the lengths of [`prefix_lengths`], which reach that kilobyte once, a
+/// texture is cut every [`STEP`] bytes of its first [`FIRST`].
+///
+/// Fixed point saturates there now, and what saturated is not what
+/// floating point computes: the samples beside a wide area that far out
+/// may lie further than 2 from floating point's (docs/behaviour.md). A
+/// failure says how far past the range floating point's samples reach, to
+/// tell that from a defect.
+#[test]
+#[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
+fn every_prefix_decodes_alike_in_fixed_and_floating_point() {
+    let samples = corpus();
+    let results = parallel(&samples, |s| {
+        let data = fs::read(&s.path).unwrap();
+        let mut decoder = Decoder::new();
+        let allowed = if s.reversible { 0 } else { 2 };
+        let mut failures = Vec::new();
+        let mut decodes = 0usize;
+        for len in first_lengths(&data) {
+            let prefix = &data[..len];
+            let cs = match Codestream::parse(prefix, Mode::Lenient) {
+                Ok(cs) => cs,
+                Err(e) => {
+                    failures.push(format!("{} cut at {len}: {e}", s.name));
+                    continue;
+                }
+            };
+            for reduce in 0..=s.levels.min(5) {
+                decodes += 1;
+                match fixed_and_floating(&mut decoder, &cs, prefix, reduce, allowed) {
+                    Ok(apart) if apart.over == 0 => {}
+                    Ok(apart) => failures.push(format!(
+                        "{} at {len} bytes, discard {reduce}: fixed and floating point are {} \
+                         apart, {} samples over {allowed}; floating point reaches {:.0} past the \
+                         range",
+                        s.name,
+                        apart.most,
+                        apart.over,
+                        past_the_range(&mut decoder, &cs, prefix, reduce)
+                    )),
+                    Err(e) => {
+                        failures.push(format!("{} cut at {len}, discard {reduce}: {e}", s.name));
+                    }
+                }
+            }
+        }
+        (failures, decodes)
+    });
+    let decodes: usize = results.iter().map(|r| r.1).sum();
+    eprintln!("{decodes} prefixes decoded in fixed and in floating point");
+    let failures: Vec<String> = results.into_iter().flat_map(|r| r.0).collect();
     assert!(
         failures.is_empty(),
         "{} failures:\n{}",
