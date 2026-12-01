@@ -160,6 +160,17 @@ as written.
 
 ### Encoder
 
+- A layer's search for its threshold sizes the layer four or five times
+  where it took some seventeen: after its empty packets and every pass,
+  it tries the threshold an estimate gives, the codeword bytes of the
+  hull points above it, from every block's points sorted once, and what
+  the last exact size came to beyond its own estimate. It stops within
+  the same tolerance, at a threshold that may differ from the one the
+  search before stopped at: of the Second Life preset's 319 cases one
+  changes, and of 532 cache textures 22 change in a layer, their PSNR by
+  -0.007 to +0.26 dB. The allocation takes 0.52 to 0.70 of the time, and
+  an encode on sixteen threads 0.87 to 0.96 for megapixel textures and
+  photographs.
 - The layers' allocation sizes again only the packets that could have
   changed since a precinct was last sized: a T.800 code-block takes the
   same points over every threshold between two slopes of its hull, and a

@@ -1088,9 +1088,18 @@ segments and packet headers exactly, including empty packets, by running
 the tag trees and length codes as written. A bounded fill then tries each
 block's next hull point, steepest first, retaining points that fit.
 
-A search sizes its layer some 17 times, and the fill up to 64 more, so a
-texture's layers are sized about 160 times under the preset and a
-photograph's 200 to 290.
+A search sizes its layer four or five times: its empty packets, every
+pass, which it takes where that fits, and then the threshold an estimate
+gives. The estimate is the codeword bytes of the hull points whose slopes
+lie above the threshold, from one sorted list of every block's points,
+less the bytes the blocks have from the layers before, and what the last
+exact size came to beyond its own estimate, its packet headers mostly.
+Those change little near a layer's threshold, so the second or third try
+is mostly the threshold itself; where the tries stall, the search
+interpolates on log bytes and bisects in turn. It stops within its
+tolerance, or at the lowest threshold that fits. The fill sizes the layer
+up to 64 more times, so a texture's layers are sized about 80 times under
+the preset and a photograph's 100 to 180.
 Most of a sizing's packets come out as they did at the sizing before. A
 packet is a function of what its blocks take, the layer, its precinct's
 earlier packets and the points the fill forced on its blocks, and a T.800
@@ -1104,11 +1113,8 @@ trial sizes its block's precinct again, and puts back what was kept
 where the point is not kept. A precinct of HT code-blocks, whose sets
 are chosen by their error as well as their slope, is sized every time.
 A sizing that reuses packets is counted against the allocation's steps
-as one that sizes every packet, and the search goes through the same
-thresholds, so every encode's bytes and every refusal are as they were.
-Bracketing the threshold from the hulls' bytes first would size fewer
-layers, but it would move where a search stops within its tolerance,
-and so the bytes.
+as one that sizes every packet, so the bytes and every refusal are as
+they would be without the reuse.
 A quality cap, which a caller sets and no preset has, ends hulls at the
 slope corresponding to the image's unweighted error target, scaled for
 comparison with weighted slopes.

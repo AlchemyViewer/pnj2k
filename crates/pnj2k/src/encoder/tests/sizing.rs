@@ -114,6 +114,47 @@ fn sizing_again_only_where_packets_change_changes_nothing() {
     }
 }
 
+/// A search that sizes its layer between the ends stops at a threshold
+/// whose layer fits its room, and where it leaves more of the room than
+/// its tolerance, at the lowest such threshold: the one below it was sized
+/// and does not fit.
+#[test]
+fn a_search_stops_where_its_layer_fits() {
+    let sl = || EncodeParams::second_life().into_builder();
+    let new = EncodeParams::builder;
+    let sizes = [Layer::Bytes(1500), Layer::Bytes(6000), Layer::Bytes(30_000)];
+    let sets: Vec<(&str, u8, EncodeParamsBuilder)> = vec![
+        ("the preset", 3, sl()),
+        ("the preset with alpha", 4, sl()),
+        ("the preset lossless", 3, sl().reversible(true)),
+        ("sizes", 3, new().layers(&sizes)),
+        (
+            "HT, one set",
+            3,
+            new().block_style(BlockStyle::HT).layers(&sizes),
+        ),
+    ];
+    let mut searches = 0;
+    for (name, channels, params) in sets {
+        let params = params.build().unwrap();
+        for (w, h, seed) in [(256u32, 192u32, 3u32), (203, 137, 8)] {
+            let px = texture(w, h, channels, seed);
+            let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
+            let mut encoder = Encoder::new(params.clone());
+            encoder
+                .encode(&image)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            for s in &encoder.working.alloc.searched {
+                let at = format!("{name}, {w}x{h}: {s:?}");
+                assert!(s.s_hi <= s.room && s.s_lo > s.room, "{at}");
+                assert!(s.room - s.s_hi <= s.slack || s.hi - s.lo == 1, "{at}");
+                searches += 1;
+            }
+        }
+    }
+    assert!(searches >= 20, "{searches} searches");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 256,

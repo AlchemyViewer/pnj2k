@@ -219,14 +219,39 @@ pub(crate) struct Allocator {
     /// What each block of the packet being sized takes, in the order its
     /// header gives them.
     takes: Vec<(u8, u32)>,
+    /// Every hull point of the tiles allocated, steepest first, with the
+    /// codeword bytes it adds to its block and those of the points before
+    /// it summed: what a search estimates a layer's bytes from.
+    steps: Vec<(u16, u64)>,
     /// Whether, for the tests, every sizing sizes every packet.
     #[cfg(test)]
     pub(crate) uncached: bool,
+    /// For the tests, how each search that sized its layer between the
+    /// ends ended.
+    #[cfg(test)]
+    pub(crate) searched: Vec<Searched>,
+}
+
+/// How a search ended: its room and the bytes it may leave of it, and the
+/// thresholds either side of where it stopped, with their layers' sizes.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Searched {
+    pub(crate) room: i64,
+    pub(crate) slack: i64,
+    pub(crate) lo: u16,
+    pub(crate) s_lo: i64,
+    pub(crate) hi: u16,
+    pub(crate) s_hi: i64,
 }
 
 /// The fraction of a layer's bytes above its headers that a search may
 /// leave unused.
 const TOLERANCE: f64 = 0.002;
+
+/// The tries of a search taken at the threshold its estimate gives, before
+/// it interpolates and bisects.
+const ESTIMATES: u32 = 4;
 
 impl Allocator {
     /// Allocates `coded`'s passes to layers of `targets` over every tile at
@@ -515,6 +540,8 @@ impl Allocator {
         self.bound = false;
         self.placeholders = !self.single && targets.len() > 1;
         self.reset(coded)?;
+        // The search's estimate, made when a layer first has a size to meet.
+        self.steps.clear();
         let mut alone = None;
         if let [before @ .., last] = targets
             && !before.is_empty()
@@ -721,6 +748,15 @@ impl Allocator {
 
     /// The threshold for layer `l` whose packets take the most bytes no
     /// more than `room`, to within [`TOLERANCE`], no higher than `prev`.
+    ///
+    /// Each try sizes the layer exactly. The first few are at the threshold
+    /// an estimate gives: the codeword bytes of the hull points above the
+    /// threshold ([`above`](Self::above)), less those the blocks have from
+    /// the layers before, and what the last size came to beyond its own
+    /// estimate, its packet headers mostly. A layer's header bytes change
+    /// little near its threshold, so the second or third try is mostly
+    /// within the tolerance. Where they are not, the search interpolates on
+    /// log bytes and bisects in turn.
     fn search(&mut self, coded: &Coded, l: u16, prev: u16, room: i64) -> Result<u16, Error> {
         let size = |s: &mut Self, t: u16| s.layer(coded, l, t, false).map(|n| n as i64);
         // With no new passes the layer is its empty packets: where even they
@@ -729,49 +765,101 @@ impl Allocator {
         if empty > room {
             return Ok(prev);
         }
+        // Every pass, where it fits, whatever the tolerance.
         let all = size(self, 0)?;
         if all <= room {
             return Ok(0);
         }
-        // hi fits, lo does not: find the lowest threshold that fits.
+        if self.steps.is_empty() {
+            self.sort_steps(coded)?;
+        }
+        let had: u64 = self.committed.sent.iter().map(|s| u64::from(s.len)).sum();
+        let estimate = |s: &Self, t: u16| s.above(t).saturating_sub(had) as i64;
+        // hi fits, lo does not.
         let (mut lo, mut hi) = (0, prev);
         let (mut s_lo, mut s_hi) = (all, empty);
+        let mut over = empty - estimate(self, prev);
         let slack = ((room - empty).max(0) as f64 * TOLERANCE) as i64;
-        let mut stalls = 0;
-        while hi - lo > 1 {
+        let mut tries = 0;
+        loop {
             if room - s_hi <= slack {
                 break;
             }
-            // Interpolate on log bytes over the bytes above the empty
-            // packets; bisect when that stalls.
-            let guess = if stalls < 2 && s_lo > s_hi {
+            if hi - lo <= 1 {
+                break;
+            }
+            let guess = if tries < ESTIMATES {
+                self.lowest((room - over).max(0) as u64 + had)
+            } else if tries % 2 == 0 && s_lo > s_hi {
                 let f = |s: i64| ((s - empty).max(1) as f64).ln();
                 let (a, b, r) = (f(s_lo), f(s_hi), f(room));
                 let x = f64::from(lo) + (a - r) / (a - b) * f64::from(hi - lo);
-                (x.round() as u16).clamp(lo + 1, hi - 1)
+                x.round() as u16
             } else {
                 lo + (hi - lo) / 2
             };
+            let guess = guess.clamp(lo + 1, hi - 1);
+            tries += 1;
             let s = size(self, guess)?;
+            over = s - estimate(self, guess);
             if s <= room {
-                stalls = if hi - guess < (hi - lo) / 4 {
-                    stalls + 1
-                } else {
-                    0
-                };
                 hi = guess;
                 s_hi = s;
             } else {
-                stalls = if guess - lo < (hi - lo) / 4 {
-                    stalls + 1
-                } else {
-                    0
-                };
                 lo = guess;
                 s_lo = s;
             }
         }
+        #[cfg(test)]
+        self.searched.push(Searched {
+            room,
+            slack,
+            lo,
+            s_lo,
+            hi,
+            s_hi,
+        });
         Ok(hi)
+    }
+
+    /// Lists every hull point of the span's blocks in `steps`, as the
+    /// codeword bytes it adds to its block, steepest first, the bytes
+    /// summed from the first.
+    fn sort_steps(&mut self, coded: &Coded) -> Result<(), Error> {
+        let blocks = &coded.blocks[self.block_base..self.block_base + self.forced.len()];
+        let points = blocks.iter().map(|b| usize::from(b.points)).sum();
+        self.steps.clear();
+        self.steps.try_reserve_exact(points)?;
+        for b in blocks {
+            let mut was = 0;
+            for p in coded.points(b) {
+                self.steps.push((p.slope, u64::from(p.len - was)));
+                was = p.len;
+            }
+        }
+        self.steps.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+        let mut sum = 0;
+        for s in &mut self.steps {
+            sum += s.1;
+            s.1 = sum;
+        }
+        Ok(())
+    }
+
+    /// The codeword bytes of the span's hull points whose slopes lie above
+    /// `t`, from each block's first byte.
+    fn above(&self, t: u16) -> u64 {
+        match self.steps.partition_point(|s| s.0 > t) {
+            0 => 0,
+            k => self.steps[k - 1].1,
+        }
+    }
+
+    /// The lowest threshold at which the hull points above it come to no
+    /// more than `bytes` ([`above`](Self::above)).
+    fn lowest(&self, bytes: u64) -> u16 {
+        let k = self.steps.partition_point(|s| s.1 <= bytes);
+        self.steps.get(k).map_or(0, |s| s.0)
     }
 
     /// Fills what the threshold left of layer `l`'s room: each block's next

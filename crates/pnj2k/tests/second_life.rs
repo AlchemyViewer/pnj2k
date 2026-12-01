@@ -347,7 +347,9 @@ fn unchanged(executor: Option<&dyn Executor>) {
 /// for 114 lossy cases recorded again since. The preset lost its quality
 /// cap, and a cap a caller sets left alpha out; then its weighting went to
 /// half strength, with alpha's error counted one and a half times
-/// colour's.
+/// colour's. Then the layers' search came to try the thresholds an
+/// estimate from the hulls gives, and for one of those cases, 200x137 with
+/// a size, it stops at another threshold within its tolerance.
 #[expect(
     clippy::unreadable_literal,
     reason = "a digest is compared whole, never read by its digits"
@@ -659,7 +661,7 @@ const DIGESTS: &[(&str, usize, u64)] = &[
     ("200x137 c4 plt", 13699, 0x2dfc893d71bc7d49),
     ("200x137 c4 plt lossless", 59910, 0x4324fca5778b263c),
     ("200x137 c4 comment", 13699, 0x0bf63f70fe914a4c),
-    ("200x137 c4 comment bytes", 13699, 0x0064c9ac99054487),
+    ("200x137 c4 comment bytes", 13699, 0xc10190d578ec6cc7),
     ("200x137 c4 flipped", 13699, 0xb6a22dbfcb7826db),
     ("200x137 c4 no cap", 13699, 0xd116b28a65c734a4),
     ("200x137 c4 cap 2", 13700, 0x88047a01eb852f66),
