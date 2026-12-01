@@ -3113,6 +3113,8 @@ fn pull_lines(
     comps: &Range<u16>,
     mct: bool,
 ) -> Result<(), Error> {
+    let mut held = Held::new();
+    let held = &mut held;
     let rect_of = |parts: &Parts<'_>, c: usize| parts.rect(c);
     match target {
         Target::Pixels { .. } => {
@@ -3128,11 +3130,11 @@ fn pull_lines(
             let straight = parts.straight(comps, mct);
             for y in rect.y0..rect.y1 {
                 if let Some(path) = straight {
-                    parts.pixels_straight(path, target, comps, mct, y, ctx)?;
+                    parts.pixels_straight(path, target, comps, mct, y, ctx, held)?;
                     continue;
                 }
                 for c in first..last {
-                    parts.pull(c, y, ctx)?;
+                    parts.pull(c, y, ctx, held)?;
                 }
                 if mct {
                     parts.colour();
@@ -3146,7 +3148,7 @@ fn pull_lines(
                 let rect = rect_of(parts, 0);
                 for y in rect.y0..rect.y1 {
                     for c in 0..3 {
-                        parts.pull(c, y, ctx)?;
+                        parts.pull(c, y, ctx, held)?;
                     }
                     parts.colour();
                     for c in 0..3 {
@@ -3163,7 +3165,7 @@ fn pull_lines(
                 }
                 let rect = rect_of(parts, c);
                 for y in rect.y0..rect.y1 {
-                    parts.pull(c, y, ctx)?;
+                    parts.pull(c, y, ctx, held)?;
                     parts.plane_line(target, c - usize::from(comps.start), c, rect, y);
                 }
             }
@@ -3375,6 +3377,27 @@ struct Parts<'d> {
     windows: &'d [Rect],
 }
 
+/// The chains of the components whose lines no pipe gives, each locked once
+/// for every line of a tile the output takes rather than once a line: while
+/// a tile is decoded only the output's job reads such a chain. Those of the
+/// first [`MAX_CHANNELS`] components, or channels; any past them are locked
+/// a line at a time.
+struct Held<'d> {
+    i16: [Option<MutexGuard<'d, Chain<i16>>>; MAX_CHANNELS],
+    i32: [Option<MutexGuard<'d, Chain<i32>>>; MAX_CHANNELS],
+    f32: [Option<MutexGuard<'d, Chain<f32>>>; MAX_CHANNELS],
+}
+
+impl Held<'_> {
+    fn new() -> Self {
+        Self {
+            i16: [const { None }; MAX_CHANNELS],
+            i32: [const { None }; MAX_CHANNELS],
+            f32: [const { None }; MAX_CHANNELS],
+        }
+    }
+}
+
 fn copy_line<T: Lane>(dst: &mut Vec<T>, src: &[T]) -> Result<(), Error> {
     clear_for(dst, src.len())?;
     dst.extend_from_slice(src);
@@ -3382,25 +3405,32 @@ fn copy_line<T: Lane>(dst: &mut Vec<T>, src: &[T]) -> Result<(), Error> {
 }
 
 /// Copies line `y` of a component into `out`: from its pipe's tap, where
-/// a job of its own synthesises it, or from its chain.
-fn pull_line<T: Lane>(
-    chain: &Mutex<Chain<T>>,
+/// a job of its own synthesises it, or from its chain, through the lock
+/// `held` keeps on it ([`Held`]) where there is one.
+fn pull_line<'d, T: Lane>(
+    chain: &'d Mutex<Chain<T>>,
+    held: Option<&mut Option<MutexGuard<'d, Chain<T>>>>,
     piped: Option<(&Pipe<T>, &mut Tap<T>)>,
     ops: &Ops<T>,
     y: u32,
     ctx: &mut Ctx<'_>,
     out: &mut Vec<T>,
 ) -> Result<(), Error> {
-    match piped {
-        Some((pipe, tap)) => copy_line(out, tap.line(pipe, chain, ops, y, ctx)?),
-        None => copy_line(out, lock(chain).line(y, ops, ctx)?),
+    match (piped, held) {
+        (Some((pipe, tap)), _) => copy_line(out, tap.line(pipe, chain, ops, y, ctx)?),
+        (None, Some(held)) => copy_line(
+            out,
+            held.get_or_insert_with(|| lock(chain)).line(y, ops, ctx)?,
+        ),
+        (None, None) => copy_line(out, lock(chain).line(y, ops, ctx)?),
     }
 }
 
 /// Line `y` of each of `chains`, a channel's each, where the channel's
 /// chain holds it or its pipe's tap does: `slots` gives each channel's
 /// pipe, which rise with the channels. `held` keeps the chains read in
-/// place for as long as the lines are.
+/// place for as long as the lines are, and from one line to the next
+/// ([`Held`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "a line's sources for each channel, grouped by no other call"
@@ -3420,7 +3450,7 @@ fn straight_rows<'h, 'g: 'h, T: Lane>(
     let channels = rows.iter_mut().zip(held).zip(chains.iter().zip(slots));
     for ((row, held), (chain, &slot)) in channels {
         *row = if slot == NO_PIPE {
-            held.insert(lock(chain)).line(y, ops, ctx)?
+            held.get_or_insert_with(|| lock(chain)).line(y, ops, ctx)?
         } else {
             let h = slot as usize;
             let (_, tap) = taps
@@ -3457,7 +3487,7 @@ fn pixel_row<'t>(
     Some(&mut out[start..start + rect.width() as usize * channels])
 }
 
-impl Parts<'_> {
+impl<'d> Parts<'d> {
     fn rect(&self, c: usize) -> Rect {
         self.windows[c]
     }
@@ -3471,24 +3501,34 @@ impl Parts<'_> {
     }
 
     /// Pulls line `y` of component `c` into its line buffer.
-    fn pull(&mut self, c: usize, y: u32, ctx: &mut Ctx<'_>) -> Result<(), Error> {
+    fn pull(
+        &mut self,
+        c: usize,
+        y: u32,
+        ctx: &mut Ctx<'_>,
+        held: &mut Held<'d>,
+    ) -> Result<(), Error> {
         let h = self.slots[c] as usize;
         let piped = self.slots[c] != NO_PIPE;
+        let (chains16, chains32, chains_f) = (self.chains16, self.chains32, self.chains_f);
         match self.paths[c] {
             Path::Rev16 | Path::Irr16 => {
                 let ops = self.ops16(c);
                 let piped = piped.then(|| (&self.pipes16[h], &mut self.taps16[h]));
-                pull_line(&self.chains16[c], piped, ops, y, ctx, &mut self.lines16[c])?;
+                let held = held.i16.get_mut(c);
+                pull_line(&chains16[c], held, piped, ops, y, ctx, &mut self.lines16[c])?;
             }
             Path::Rev32 => {
                 let ops = &pipeline::REV_I32;
                 let piped = piped.then(|| (&self.pipes32[h], &mut self.taps32[h]));
-                pull_line(&self.chains32[c], piped, ops, y, ctx, &mut self.lines32[c])?;
+                let held = held.i32.get_mut(c);
+                pull_line(&chains32[c], held, piped, ops, y, ctx, &mut self.lines32[c])?;
             }
             Path::Irr32 => {
                 let ops = &pipeline::IRR_F32;
                 let piped = piped.then(|| (&self.pipes_f[h], &mut self.taps_f[h]));
-                pull_line(&self.chains_f[c], piped, ops, y, ctx, &mut self.lines_f[c])?;
+                let held = held.f32.get_mut(c);
+                pull_line(&chains_f[c], held, piped, ops, y, ctx, &mut self.lines_f[c])?;
             }
             Path::Deep => {}
         }
@@ -3553,6 +3593,10 @@ impl Parts<'_> {
     /// Pulls line `y` of each channel and writes the lines into the pixels
     /// from where their chains hold them, through the colour transform
     /// where `mct`, along the `path` that [`straight`](Self::straight) gave.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a line's request and the locks kept for the tile's lines"
+    )]
     fn pixels_straight(
         &mut self,
         path: Path,
@@ -3561,6 +3605,7 @@ impl Parts<'_> {
         mct: bool,
         y: u32,
         ctx: &mut Ctx<'_>,
+        held: &mut Held<'d>,
     ) -> Result<(), Error> {
         let (first, last) = (usize::from(comps.start), usize::from(comps.end));
         let channels = last - first;
@@ -3568,13 +3613,14 @@ impl Parts<'_> {
         let width = rect.width() as usize;
         let level = self.level;
         let slots = &self.slots[first..last];
+        // The locks kept by channel: a tile's lines all take the same.
+        let (chains16, chains_f) = (self.chains16, self.chains_f);
         if path == Path::Irr32 {
             let mut rows: [&[f32]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
-            let mut held = [const { None }; MAX_CHANNELS];
             straight_rows(
                 &mut rows[..channels],
-                &mut held,
-                &self.chains_f[first..last],
+                &mut held.f32[..channels],
+                &chains_f[first..last],
                 slots,
                 self.pipes_f,
                 self.taps_f,
@@ -3595,11 +3641,10 @@ impl Parts<'_> {
         let ops = self.ops16(first);
         let fixed = channels - usize::from(self.float_last(path, last));
         let mut rows: [&[i16]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
-        let mut held = [const { None }; MAX_CHANNELS];
         straight_rows(
             &mut rows[..fixed],
-            &mut held,
-            &self.chains16[first..first + fixed],
+            &mut held.i16[..fixed],
+            &chains16[first..first + fixed],
             &slots[..fixed],
             self.pipes16,
             self.taps16,
@@ -3609,11 +3654,10 @@ impl Parts<'_> {
         )?;
         if fixed < channels {
             let mut float: [&[f32]; 1] = [&[]];
-            let mut held = [const { None }; 1];
             straight_rows(
                 &mut float,
-                &mut held,
-                &self.chains_f[last - 1..last],
+                &mut held.f32[fixed..=fixed],
+                &chains_f[last - 1..last],
                 &slots[fixed..],
                 self.pipes_f,
                 self.taps_f,
@@ -4078,15 +4122,24 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
         // Decoded ahead: the cells each strip's row is cut into, the
         // code-blocks in one and the samples of the largest; the line a
         // chain of no level gathers; and the most levels any tile gives
-        // the component.
-        let mut cells = [[(0u64, 0u64, 0u64); 1 + 3 * 32]; 3];
+        // the component. Only a decode over threads decodes ahead.
+        #[expect(
+            clippy::unnecessary_lazy_evaluations,
+            reason = "`then_some` would zero them where nothing reads them"
+        )]
+        let mut cells = ahead.then(|| [[(0u64, 0u64, 0u64); 1 + 3 * 32]; 3]);
         let mut gathered = [0u64; 3];
         let mut most_levels = [None::<u8>; 3];
         // The second band's, over the tiles split in two: its strips'
         // cells with the rows each feed keeps for both bands, its levels'
         // rings and half-lines, its lines; and whether some tile of the
-        // sample type is decoded in one band.
-        let mut cells2 = [[(0u64, 0u64, 0u64, 0u64); 1 + 3 * 32]; 3];
+        // sample type is decoded in one band. Only a decode over threads
+        // splits a tile so.
+        #[expect(
+            clippy::unnecessary_lazy_evaluations,
+            reason = "`then_some` would zero them where nothing reads them"
+        )]
+        let mut cells2 = banded.then(|| [[(0u64, 0u64, 0u64, 0u64); 1 + 3 * 32]; 3]);
         let mut rings2 = [[0u64; 32]; 3];
         let mut halves2 = [[0u64; 32]; 3];
         let mut lines2 = [0u64; 3];
@@ -4135,6 +4188,9 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
                     let high = rows.min(band.height().into());
                     let samples = high * u64::from(band.width());
                     strips[lane][s.index] = strips[lane][s.index].max(samples);
+                    let Some(cells) = &mut cells else {
+                        continue;
+                    };
                     let (across, _) = block_grid(cp, r, band);
                     let (count, group, wide) = ahead::cell_grid(across, xcb, band.width().into());
                     let most = &mut cells[lane][s.index];
@@ -4143,7 +4199,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
                         most.1.max(group),
                         most.2.max(wide * high),
                     );
-                    if two {
+                    if let (true, Some(cells2)) = (two, &mut cells2) {
                         let most = &mut cells2[lane][s.index];
                         *most = (
                             most.0.max(count),
@@ -4180,7 +4236,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
             } else {
                 band_slots
             };
-            let rows = if ahead {
+            let rows = if let Some(cells) = &cells {
                 let row = |&(count, _, most): &(u64, u64, u64)| count.saturating_mul(most);
                 let held = cells[lane].iter().map(row).fold(0u64, u64::saturating_add);
                 held.saturating_mul(1 + slots as u64)
@@ -4197,7 +4253,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
             if let Some(top) = tops[lane] {
                 total = total.saturating_add(pipeline::chain_struct_bytes(top));
             }
-            if let (true, Some(levels)) = (ahead, most_levels[lane]) {
+            if let (Some(cells), Some(levels)) = (&cells, most_levels[lane]) {
                 // Its feeds, one per strip at every level, and what each
                 // feed's rows take beside their samples.
                 let rows = cells[lane]
@@ -4213,7 +4269,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
             // in cells, its feed's slots and the rows the feed keeps for
             // both bands; its rings, half-lines and line; its levels and
             // strips; and its feeds with what their rows take.
-            let Some(levels) = most_levels2[lane] else {
+            let (Some(levels), Some(cells2)) = (most_levels2[lane], &cells2) else {
                 continue;
             };
             let row = |&(count, _, most, edge): &(u64, u64, u64, u64)| {

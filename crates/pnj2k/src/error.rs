@@ -568,6 +568,11 @@ pub enum Mode {
 /// The most distinct warnings a parse or decode records.
 pub(crate) const MAX_WARNINGS: usize = 256;
 
+/// The warnings [`Warnings`] tells apart by looking through those it has,
+/// before it keeps a set of them: a parse or decode usually records one or
+/// two, and a set costs an allocation and a hash for each.
+const LISTED: usize = 16;
+
 /// Collects warnings, failing at the first in strict mode. It records each
 /// distinct warning once, in the order met, and no more than
 /// [`MAX_WARNINGS`] of them.
@@ -575,7 +580,8 @@ pub(crate) const MAX_WARNINGS: usize = 256;
 pub(crate) struct Warnings {
     mode: Mode,
     list: Vec<Warning>,
-    /// The warnings in `list`.
+    /// The warnings in `list`, once it holds [`LISTED`] or more; empty
+    /// while it holds fewer.
     seen: HashSet<Warning>,
 }
 
@@ -598,7 +604,18 @@ impl Warnings {
     }
 
     fn record(&mut self, warning: Warning) {
-        if self.list.len() < MAX_WARNINGS && self.seen.insert(warning.clone()) {
+        let n = self.list.len();
+        if n >= MAX_WARNINGS {
+            return;
+        }
+        if n < LISTED {
+            if !self.list.contains(&warning) {
+                self.list.push(warning);
+                if self.list.len() == LISTED {
+                    self.seen.extend(self.list.iter().cloned());
+                }
+            }
+        } else if self.seen.insert(warning.clone()) {
             self.list.push(warning);
         }
     }
@@ -619,7 +636,13 @@ impl Warnings {
 
     /// Drops the warnings recorded after the first `len`.
     pub(crate) fn truncate(&mut self, len: usize) {
-        if len < self.list.len() {
+        if len >= self.list.len() {
+            return;
+        }
+        if len < LISTED {
+            self.seen.clear();
+            self.list.truncate(len);
+        } else {
             for w in self.list.drain(len..) {
                 self.seen.remove(&w);
             }
@@ -673,6 +696,32 @@ mod tests {
         let list = w.into_vec();
         assert_eq!(list[..MAX_WARNINGS - 1], many[..MAX_WARNINGS - 1]);
         assert_eq!(list[MAX_WARNINGS - 1], many[MAX_WARNINGS + 5]);
+    }
+
+    proptest::proptest! {
+        /// Whether it looks through its list or keeps a set, and across
+        /// the change between them both ways, it records what a list kept
+        /// without repeats does.
+        #[test]
+        fn warnings_are_those_of_a_list_without_repeats(
+            ops in proptest::collection::vec((proptest::bool::weighted(0.85), 0usize..3 * LISTED), 0..300),
+        ) {
+            let mut w = Warnings::new(Mode::Lenient);
+            let mut model: Vec<Warning> = Vec::new();
+            for (push, n) in ops {
+                if push {
+                    let x = Warning::BadTileIndex { offset: n };
+                    w.push(x.clone()).unwrap();
+                    if model.len() < MAX_WARNINGS && !model.contains(&x) {
+                        model.push(x);
+                    }
+                } else {
+                    w.truncate(n);
+                    model.truncate(n);
+                }
+                proptest::prop_assert_eq!(w.since(0), &*model);
+            }
+        }
     }
 
     #[test]
