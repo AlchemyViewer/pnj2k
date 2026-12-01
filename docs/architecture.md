@@ -59,6 +59,14 @@ layout counts its bytes before it allocates them, against
 `Limits::max_layout_bytes` and the code-block and precinct counts against
 `max_code_blocks`, and allocates each array to its exact size.
 
+A decoder's layout keeps its code-blocks, precincts and tag trees with
+copies of the tile-components, resolutions and subbands they were made
+for (`Made`). A later tile of the same geometry under the same limits
+takes them again, their packet state reset, rather than making them anew:
+a viewer re-decoding a texture from a longer prefix lays it out once. The
+copies count against `max_layout_bytes`, and the kept arrays go first
+where they leave no room for a different layout.
+
 ## Tier-2
 
 `tier2::read` walks a tile's packets in progression order across tile-parts.

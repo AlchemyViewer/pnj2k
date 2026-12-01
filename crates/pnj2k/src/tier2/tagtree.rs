@@ -30,6 +30,12 @@ impl TagTrees {
         self.nodes.clear();
     }
 
+    /// Every tree as [`add`](Self::add) made it: each node's value unknown,
+    /// with no bound proved.
+    pub(crate) fn reset(&mut self) {
+        self.nodes.fill((u32::MAX, 0));
+    }
+
     /// The levels and nodes of a tree over `width` by `height` leaves, as
     /// [`add`](Self::add) makes it.
     pub(crate) fn size(width: u32, height: u32) -> (u64, u64) {

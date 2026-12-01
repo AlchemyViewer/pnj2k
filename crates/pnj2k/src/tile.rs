@@ -127,6 +127,24 @@ pub(crate) struct Tile {
     /// The first resolution of each kind of tile-component that samples
     /// none of the tile, by what lays it out, which every one alike shares.
     empty: HashMap<EmptyComp, u32>,
+    /// What the code-blocks, precincts and tag trees were made for.
+    made: Made,
+}
+
+/// What a decoder's layout made its tile's code-blocks, precincts and tag
+/// trees for: the tile-components, resolutions and subbands, and the
+/// limits they were checked under. A layout that comes to the same, as the
+/// textures a viewer streams do texture after texture, takes them again,
+/// each reset as it was made, rather than making them anew ([`Tile::lay`]).
+#[derive(Clone, Debug, Default)]
+struct Made {
+    /// Whether the code-blocks, precincts and tag trees are those made for
+    /// the rest.
+    valid: bool,
+    comps: Vec<TileComp>,
+    resolutions: Vec<Res>,
+    bands: Vec<Band>,
+    limits: Option<Limits>,
 }
 
 /// What lays out a tile-component that samples none of the tile: its area
@@ -134,7 +152,7 @@ pub(crate) struct Tile {
 type EmptyComp = ((u32, u32, u32, u32), u8, usize);
 
 /// A tile-component: one component's part of the tile.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TileComp {
     /// Its decomposition levels, NL.
     pub(crate) levels: u8,
@@ -523,14 +541,12 @@ impl Tile {
         p: &TileParams,
         share: bool,
     ) -> Result<(), Error> {
+        // The code-blocks, precincts and tag trees stay until it is known
+        // whether this layout takes them again.
         self.comps.clear();
         self.resolutions.clear();
         self.bands.clear();
-        self.precincts.clear();
-        self.precinct_bands.clear();
-        self.blocks.clear();
         self.contributions.clear();
-        self.tags.clear();
         self.broken.clear();
         self.empty.clear();
         let limit = limits.max_layout_bytes;
@@ -564,16 +580,33 @@ impl Tile {
         // With the lists a walk over the tile's packets keeps for each
         // resolution, which the limit counts beside the tile's own storage.
         let walk = Walk::bytes_for(resolutions);
+        // A decoder's layout keeps a copy of them too ([`Made`]).
+        let copies = if share { 2 } else { 1 };
         let headers = items::<TileComp>(p.comps.len() as u64)
             .saturating_add(items::<Res>(resolutions))
-            .saturating_add(walk)
-            .saturating_add(items::<Band>(bands));
+            .saturating_add(items::<Band>(bands))
+            .saturating_mul(copies)
+            .saturating_add(walk);
         check(headers.saturating_add(empty_bytes(self.empty.len() as u64)))?;
-        self.make_room(limit, |tile| {
+        let extra = |tile: &Self| {
+            let made = if share {
+                growth(&tile.made.comps, p.comps.len() as u64)
+                    .saturating_add(growth(&tile.made.resolutions, resolutions))
+                    .saturating_add(growth(&tile.made.bands, bands))
+            } else {
+                0
+            };
             walk.saturating_add(growth(&tile.comps, p.comps.len() as u64))
                 .saturating_add(growth(&tile.resolutions, resolutions))
                 .saturating_add(growth(&tile.bands, bands))
-        })?;
+                .saturating_add(made)
+        };
+        // What is kept to be taken again goes first where it leaves no
+        // room for the new layout's headers.
+        if self.layout_bytes().saturating_add(extra(self)) > limit {
+            self.unmake();
+        }
+        self.make_room(limit, extra)?;
         let mut bytes = headers.saturating_add(empty_bytes(self.empty.capacity() as u64));
         self.comps.try_reserve_exact(p.comps.len())?;
         self.resolutions.try_reserve_exact(resolutions as usize)?;
@@ -664,6 +697,14 @@ impl Tile {
             .saturating_add(items::<Precinct>(precincts))
             .saturating_add(items::<PrecinctBand>(precinct_bands));
         check(bytes)?;
+        // Of the same geometry under the same limits, every check after
+        // this passed when they were made, and the code-blocks, precincts
+        // and tag trees come out as they did: their state is reset.
+        if share && self.made_for(limits) {
+            self.made_again();
+            return Ok(());
+        }
+        self.unmake();
         // Each precinct-band's two tag trees, sized as they will be made.
         let (mut levels, mut nodes) = (0u64, 0u64);
         for res in &self.resolutions {
@@ -738,7 +779,101 @@ impl Tile {
                 }
             }
         }
+        if share {
+            self.made_now(limits);
+        }
         Ok(())
+    }
+
+    /// Whether the code-blocks, precincts and tag trees were made for the
+    /// tile-components, resolutions and subbands just laid, of which the
+    /// quantisation may differ, under `limits`.
+    fn made_for(&self, limits: &Limits) -> bool {
+        let made = &self.made;
+        let same_res = |a: &Res, b: &Res| {
+            (a.rect, a.ppx, a.ppy, a.pw, a.ph, a.bands, a.band_count)
+                == (b.rect, b.ppx, b.ppy, b.pw, b.ph, b.bands, b.band_count)
+        };
+        let same_band = |a: &Band, b: &Band| {
+            (a.orient, a.rect, a.xcb, a.ycb, a.bx0, a.by0, a.bw, a.bh)
+                == (b.orient, b.rect, b.xcb, b.ycb, b.bx0, b.by0, b.bw, b.bh)
+        };
+        made.valid
+            && made.limits.as_ref() == Some(limits)
+            && made.comps == self.comps
+            && made.resolutions.len() == self.resolutions.len()
+            && made.bands.len() == self.bands.len()
+            && self
+                .resolutions
+                .iter()
+                .zip(&made.resolutions)
+                .all(|(a, b)| same_res(a, b))
+            && self
+                .bands
+                .iter()
+                .zip(&made.bands)
+                .all(|(a, b)| same_band(a, b))
+    }
+
+    /// Takes the code-blocks, precincts and tag trees made for this layout
+    /// again ([`made_for`](Self::made_for)), each as it was made.
+    fn made_again(&mut self) {
+        for (res, made) in self.resolutions.iter_mut().zip(&self.made.resolutions) {
+            res.precincts = made.precincts;
+        }
+        for (band, made) in self.bands.iter_mut().zip(&self.made.bands) {
+            band.blocks = made.blocks;
+        }
+        for cb in &mut self.blocks {
+            *cb = CodeBlock {
+                rect: cb.rect,
+                ..CodeBlock::default()
+            };
+        }
+        for p in &mut self.precincts {
+            p.complete = 0;
+            p.visited = 0;
+        }
+        self.tags.reset();
+    }
+
+    /// Lets the code-blocks, precincts and tag trees go, and what they were
+    /// made for, keeping their storage.
+    fn unmake(&mut self) {
+        self.made.valid = false;
+        self.made.comps.clear();
+        self.made.resolutions.clear();
+        self.made.bands.clear();
+        self.precincts.clear();
+        self.precinct_bands.clear();
+        self.blocks.clear();
+        self.tags.clear();
+    }
+
+    /// Notes what the code-blocks, precincts and tag trees were just made
+    /// for, under `limits`.
+    ///
+    /// The copies take no more than they hold, as the limits counted them:
+    /// where the system refuses that, the layout is not taken again.
+    fn made_now(&mut self, limits: &Limits) {
+        let made = &mut self.made;
+        made.comps.clear();
+        made.resolutions.clear();
+        made.bands.clear();
+        let room = made.comps.try_reserve_exact(self.comps.len()).is_ok()
+            && made
+                .resolutions
+                .try_reserve_exact(self.resolutions.len())
+                .is_ok()
+            && made.bands.try_reserve_exact(self.bands.len()).is_ok();
+        if !room {
+            return;
+        }
+        made.comps.extend_from_slice(&self.comps);
+        made.resolutions.extend_from_slice(&self.resolutions);
+        made.bands.extend_from_slice(&self.bands);
+        made.limits = Some(*limits);
+        made.valid = true;
     }
 
     fn precinct(&mut self, res: &Res, r: usize, i: u32, j: u32) {
@@ -789,6 +924,9 @@ impl Tile {
         self.broken.shrink_to_fit();
         self.tags.shrink_to_fit();
         self.empty.shrink_to_fit();
+        self.made.comps.shrink_to_fit();
+        self.made.resolutions.shrink_to_fit();
+        self.made.bands.shrink_to_fit();
     }
 
     /// The bytes the layout holds, including its contributions.
@@ -803,6 +941,9 @@ impl Tile {
             + held(&self.precinct_bands)
             + held(&self.blocks)
             + held(&self.contributions)
+            + held(&self.made.comps)
+            + held(&self.made.resolutions)
+            + held(&self.made.bands)
             + held(&self.broken)
             + self.tags.bytes()
             + empty_bytes(self.empty.capacity() as u64)
@@ -925,6 +1066,90 @@ mod tests {
                 tile.layout_bytes()
             );
         }
+    }
+
+    /// A decoder's layout of the geometry and limits its code-blocks,
+    /// precincts and tag trees were made for takes them again, each as a
+    /// fresh layout makes it whatever a read of packets left in them; of
+    /// other geometry or limits it makes them anew.
+    #[test]
+    fn a_layout_taken_again_is_as_a_fresh_one() {
+        use crate::{EncodeParams, Encoder, ImageRef, Mode};
+
+        let encode = |w: u32, h: u32| {
+            let pixels: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
+            Encoder::new(EncodeParams::second_life())
+                .encode(&ImageRef::new(&pixels, w, h, (w * 3) as usize, 3))
+                .unwrap()
+        };
+        let (a, b) = (encode(96, 80), encode(80, 96));
+        let a = Codestream::parse(&a, Mode::Strict).unwrap();
+        let b = Codestream::parse(&b, Mode::Strict).unwrap();
+        let lay = |tile: &mut Tile, cs: &Codestream, limits: &Limits| {
+            tile.lay(
+                &cs.siz,
+                limits,
+                cs.siz.tile_rect(0),
+                cs.tile_params(0),
+                true,
+            )
+            .unwrap();
+        };
+        let state = |t: &Tile| {
+            format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                t.comps,
+                t.resolutions,
+                t.bands,
+                t.blocks,
+                t.precincts,
+                t.precinct_bands,
+                t.tags,
+                t.contributions,
+                t.broken
+            )
+        };
+        // What a read of the tile's packets leaves in its layout.
+        let read = |t: &mut Tile| {
+            for cb in &mut t.blocks {
+                (cb.included, cb.lblock, cb.zero_planes, cb.closed) = (true, 9, 4, true);
+                (cb.signalled, cb.passes, cb.segment_passes) = (5, 7, 2);
+                (cb.kind, cb.first, cb.last) = (Kind::Ht, 3, 4);
+            }
+            for p in &mut t.precincts {
+                (p.complete, p.visited) = (2, 3);
+            }
+            t.tags.restore(0, (5, 1));
+            t.contributions.push(Contribution::default());
+            t.set_broken(0, true);
+        };
+        let limits = Limits::default();
+        for (first, then) in [(&a, &a), (&b, &a), (&a, &b)] {
+            let mut fresh = Tile::default();
+            lay(&mut fresh, then, &limits);
+            let mut tile = Tile::default();
+            lay(&mut tile, first, &limits);
+            read(&mut tile);
+            lay(&mut tile, then, &limits);
+            assert!(tile.made.valid);
+            assert_eq!(state(&tile), state(&fresh));
+        }
+        // Taken again, not made anew: a code-block's area, which a layout
+        // taken again keeps, stays as it was left.
+        let mut tile = Tile::default();
+        lay(&mut tile, &a, &limits);
+        tile.blocks[0].rect.x1 += 1;
+        lay(&mut tile, &a, &limits);
+        assert_ne!(tile.blocks[0].rect, {
+            let mut fresh = Tile::default();
+            lay(&mut fresh, &a, &limits);
+            fresh.blocks[0].rect
+        });
+        // Under other limits, made anew.
+        lay(&mut tile, &a, &limits.max_layout_bytes(1 << 30));
+        let mut fresh = Tile::default();
+        lay(&mut fresh, &a, &limits);
+        assert_eq!(state(&tile), state(&fresh));
     }
 
     #[test]
