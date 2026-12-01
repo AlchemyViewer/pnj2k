@@ -243,6 +243,7 @@ test draws, which its twin passes over:
 |---|---|---|
 | RPCL or PCRL where components' separations are not powers of two apart | steps through positions by the smallest precinct step, passing over some precincts' packets | B.12.1.3 visits every position |
 | PPM holding the packet headers of tile-parts of several tiles that take turns | takes the headers tile by tile | A.7.4 gives the kth to the kth tile-part in the codestream |
+| PPT segments in more than one tile-part header of a tile | keeps a tile's segments by their index through all its tile-parts, and refuses the second header's 0 ("Zppt 0 already read") | A.7.5 counts Zppt among the segments of its own header, as T.804's JJ2000 writes and reads it |
 | A tile-part with no bytes after SOD, its packets' headers packed elsewhere and every packet empty | fails the tile | Part 1 allows it |
 | A tile holding no sample of a component | fails the tile | Part 1 allows it: B.3's bounds may be empty |
 | A region of interest over code-blocks coded with bypass | codes passes without the arithmetic coder from the block's planes less the shift | D.6 counts from the first plane coded |

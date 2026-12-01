@@ -242,6 +242,12 @@ impl Markers {
     /// Every packet header in the main header (PPM).
     pub const PPM: Self = Self(0x20);
     /// Each tile-part's packet headers in its own header (PPT).
+    ///
+    /// The segments of each tile-part header are indexed from 0 (Zppt,
+    /// T.800 A.7.5). OpenJPEG 2.5.4 takes the index as one through the
+    /// whole tile, and refuses a tile whose headers are packed in more than
+    /// one of its tile-parts; it reads them where a tile has one tile-part
+    /// ([`TileParts::One`]).
     pub const PPT: Self = Self(0x40);
 
     /// Whether every marker of `other` is asked for.

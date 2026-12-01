@@ -339,8 +339,6 @@ impl Allocator {
         let mut headers = 0;
         let mut psots = Vec::with_capacity(order.len());
         let mut packed = Vec::new();
-        // Each tile's PPT segments so far.
-        let mut ppt_index = vec![0usize; span.len()];
         for (i, &(t, k)) in order.iter().enumerate() {
             let tile = &coded.tiles[t];
             self.part_lens(coded, t, k, &mut lens, &mut heads, false);
@@ -357,10 +355,7 @@ impl Allocator {
                     packed.extend_from_slice(&self.packets[at..at + h as usize]);
                 }
             }
-            let index = &mut ppt_index[t - span.start];
-            let ppt = m
-                .contains(Markers::PPT)
-                .then_some((&*packed, &*heads, index));
+            let ppt = m.contains(Markers::PPT).then_some((&*packed, &*heads));
             let at = out.len();
             write::tile_header(
                 out,

@@ -224,7 +224,10 @@ as written.
   changes (`ProgressionChange`), quantisation (`Quantisation`,
   `QuantisationStyle`), each per component (`ComponentParams`); quality
   layers by bytes, slope, PSNR or every pass (`Layer`); SOP,
-  EPH, TLM, PLT, PLM, PPM and PPT (`Markers`); Profile 0 and Profile 1
+  EPH, TLM, PLT, PLM, PPM and PPT (`Markers`), a tile-part header's PPT
+  segments indexed from 0 as T.800 A.7.5 has them, which OpenJPEG 2.5.4
+  does not read once a tile has more than one tile-part; Profile 0 and
+  Profile 1
   (`Profile`), refusing what breaks them; regions of interest by maxshift
   (`Roi`); component registration; comments written in Latin-9; and JP2
   files (`Jp2`, `EncodeParamsBuilder::jp2`), their headers built from the JP2

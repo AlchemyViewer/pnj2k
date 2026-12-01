@@ -54,6 +54,11 @@ proptest! {
         // Nor does it take a tile-part with no bytes after SOD, as packed
         // packet headers leave one whose packets are all empty.
         prop_assume!(!has_empty_tile_part(&bytes));
+        // And it takes a PPT segment's index as one through its tile, where
+        // T.800 A.7.5 counts it among the segments of its own tile-part
+        // header, so it refuses the 0 a tile's second such header begins
+        // with.
+        prop_assume!(!ppt_parts(&bytes).iter().any(|(_, at)| at.len() > 1));
         // Nor a code-block of more than 30 bit-planes with the region of
         // interest's shift.
         prop_assume!(shifted_planes(&bytes) <= 30);
@@ -99,6 +104,121 @@ proptest! {
                 }
             }
         }
+    }
+}
+
+/// Each tile's tile-part headers that hold PPT segments: where the index
+/// (Zppt) of each segment lies, one list a header, in the order of the
+/// tile-parts.
+fn ppt_parts(bytes: &[u8]) -> Vec<(u16, Vec<Vec<usize>>)> {
+    let mut tiles: Vec<(u16, Vec<Vec<usize>>)> = Vec::new();
+    let mut at = 2;
+    while bytes[at..at + 2] != [0xFF, 0x90] {
+        at += 2 + usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+    }
+    while bytes[at..at + 2] == [0xFF, 0x90] {
+        let tile = u16::from_be_bytes([bytes[at + 4], bytes[at + 5]]);
+        let psot = u32::from_be_bytes([bytes[at + 6], bytes[at + 7], bytes[at + 8], bytes[at + 9]])
+            as usize;
+        let mut found = Vec::new();
+        let mut m = at + 12;
+        while bytes[m..m + 2] != [0xFF, 0x93] {
+            if bytes[m..m + 2] == [0xFF, 0x61] {
+                found.push(m + 4);
+            }
+            m += 2 + usize::from(u16::from_be_bytes([bytes[m + 2], bytes[m + 3]]));
+        }
+        if !found.is_empty() {
+            match tiles.iter_mut().find(|(t, _)| *t == tile) {
+                Some((_, parts)) => parts.push(found),
+                None => tiles.push((tile, vec![found])),
+            }
+        }
+        at += psot;
+    }
+    tiles
+}
+
+/// What the encoder's PPT segments cost with OpenJPEG, held to what
+/// OpenJPEG 2.5.4 does: Zppt counts a segment among those of its own
+/// tile-part header (T.800 A.7.5), which the reference software of T.804
+/// writes and reads, and OpenJPEG keeps a tile's segments by their index
+/// through all its tile-parts ("Zppt 0 already read"). So it decodes a
+/// tile of one tile-part as written, and one of several only with the
+/// indices counted on through the tile, which is no other change to the
+/// codestream: the packets, the headers and their order are what it reads.
+#[test]
+fn openjpeg_reads_ppt_indices_through_a_tile() {
+    use pnj2k::encode::{Layer, Markers, TileParts, Tiles};
+    use pnj2k::{EncodeParams, Encoder, ImageRef, Progression};
+
+    let (w, h) = (96u32, 80u32);
+    let px: Vec<u8> = (0..w * h)
+        .map(|i| ((i * 13 + i / w * 41 + i % 37 * 7) & 255) as u8)
+        .collect();
+    let image = ImageRef::new(&px, w, h, w as usize, 1);
+    let want: Vec<i32> = px.iter().map(|&v| i32::from(v)).collect();
+    let ours = |bytes: &[u8]| {
+        let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
+        let planes = Decoder::new()
+            .decode_planes(&cs, bytes, &DecodeRequest::new())
+            .unwrap();
+        planes.planes()[0].as_i32().unwrap().to_vec()
+    };
+    for (tiles, parts) in [
+        (None, TileParts::One),
+        (None, TileParts::Resolutions),
+        (Some(Tiles::new(48, 40)), TileParts::Resolutions),
+    ] {
+        let mut params = EncodeParams::builder()
+            .reversible(true)
+            .levels(2)
+            .layers(&[Layer::Bytes(900), Layer::All])
+            .progression(Progression::Rlcp)
+            .tile_parts(parts)
+            .markers(Markers::PPT);
+        if let Some(tiles) = tiles {
+            params = params.tiles(tiles);
+        }
+        let bytes = Encoder::new(params.build().unwrap())
+            .encode(&image)
+            .unwrap();
+        let at = format!("{tiles:?}, {parts:?}");
+        assert_eq!(ours(&bytes), want, "{at}");
+        let packed = ppt_parts(&bytes);
+        let several = packed.iter().any(|(_, parts)| parts.len() > 1);
+        assert_eq!(several, parts != TileParts::One, "{at}");
+        // As written: each header's indices from 0.
+        for (_, parts) in &packed {
+            for header in parts {
+                assert!(
+                    header
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &z)| usize::from(bytes[z]) == i),
+                    "{at}"
+                );
+            }
+        }
+        match openjpeg::decode_planes(&bytes, 0, 0) {
+            Ok(theirs) => {
+                assert!(!several, "{at}: OpenJPEG now reads Zppt within a header");
+                assert_eq!(theirs[0].samples, want, "{at}");
+            }
+            Err(e) => assert!(several, "{at}: {}", e.0),
+        }
+        // Counted through the tile, OpenJPEG reads the same codestream, and
+        // so does this decoder.
+        let mut through = bytes.clone();
+        for (_, parts) in &packed {
+            for (i, &z) in parts.iter().flatten().enumerate() {
+                through[z] = i as u8;
+            }
+        }
+        assert_eq!(ours(&through), want, "{at}");
+        let theirs = openjpeg::decode_planes(&through, 0, 0)
+            .unwrap_or_else(|e| panic!("{at}, indices through the tile: {}", e.0));
+        assert_eq!(theirs[0].samples, want, "{at}");
     }
 }
 

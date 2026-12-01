@@ -511,3 +511,53 @@ fn plt_lengths_are_the_packets_of_their_tile_part() {
         assert!(a.0.iter().zip(&b.0).all(|(a, b)| a > b), "tile {t}");
     }
 }
+
+/// Zppt counts a PPT segment among those of its own tile-part header
+/// (T.800 A.7.5), so every header's first is 0, whichever of its tile's
+/// tile-parts it is. The decoder orders a tile's packed headers by their
+/// tile-parts and then by the index, so it also reads one counted through
+/// the tile, as earlier versions of this encoder wrote them.
+#[test]
+fn ppt_indices_begin_again_in_each_tile_part_header() {
+    let (w, h) = (96u32, 80u32);
+    let px = texture(w, h, 1, 13);
+    let image = ImageRef::new(&px, w, h, w as usize, 1);
+    for tiles in [None, Some(Tiles::new(48, 40))] {
+        let mut params = EncodeParams::builder()
+            .reversible(true)
+            .levels(2)
+            .layers(&[Layer::Bytes(900), Layer::All])
+            .progression(Progression::Rlcp)
+            .tile_parts(TileParts::Resolutions)
+            .markers(Markers::PPT);
+        if let Some(tiles) = tiles {
+            params = params.tiles(tiles);
+        }
+        let bytes = Encoder::new(params.build().unwrap())
+            .encode(&image)
+            .unwrap();
+        let at = format!("tiles {tiles:?}");
+        // Every tile-part header holds its one PPT segment, indexed 0;
+        // where each index byte lies, and its tile.
+        let mut sot = main_header_end(&bytes);
+        let mut indices = Vec::new();
+        let parts = tile_parts(&bytes);
+        assert_eq!(parts.len(), 3 * tiles.map_or(1, |_| 4), "{at}");
+        for &(tile, part, _, psot) in &parts {
+            let (ppt, _) = tile_part_segments(&bytes, sot, 0xFF61);
+            assert_eq!(ppt.len(), 1, "{at}: tile {tile} part {part}");
+            assert_eq!(ppt[0][0], 0, "{at}: tile {tile} part {part}");
+            indices.push((ppt[0].as_ptr() as usize - bytes.as_ptr() as usize, part));
+            sot += psot as usize;
+        }
+        assert_eq!(decode_in(&bytes, 0, Mode::Strict).0, px, "{at}");
+        // Counted through the tile instead: each tile-part's index its
+        // own number, in order within every header all the same.
+        let mut through = bytes.clone();
+        for &(i, part) in &indices {
+            through[i] = part;
+        }
+        assert_ne!(through, bytes);
+        assert_eq!(decode_in(&through, 0, Mode::Strict).0, px, "{at}");
+    }
+}

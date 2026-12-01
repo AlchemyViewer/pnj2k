@@ -421,15 +421,15 @@ pub(crate) fn ppt_len(heads: &[u32]) -> usize {
 
 /// SOT for tile `tile`'s tile-part `part` of `parts`, of `body` bytes of
 /// packets; PPT, where given, holding its packets' headers, `packed`, each
-/// `heads` long, indexed on from the tile's PPT segments so far, `index`;
-/// PLT where given; and SOD. Or, writing nothing, an error where the
-/// tile-part is longer than SOT's length (Psot) can say, or the tile's
-/// headers need more PPT segments than their index counts, or its packet
-/// lengths more PLT segments than theirs (Zplt, one byte: T.800 A.7.3).
+/// `heads` long, indexed from 0 in this header (Zppt: T.800 A.7.5); PLT
+/// where given; and SOD. Or, writing nothing, an error where the tile-part
+/// is longer than SOT's length (Psot) can say, or its packet headers need
+/// more PPT segments than their index counts, or its packet lengths more
+/// PLT segments than theirs (Zplt, one byte: T.800 A.7.3).
 pub(crate) fn tile_header(
     out: &mut Vec<u8>,
     (tile, part, parts): (u16, u8, u8),
-    ppt: Option<(&[u8], &[u32], &mut usize)>,
+    ppt: Option<(&[u8], &[u32])>,
     plt: Option<&[u32]>,
     body: usize,
 ) -> Result<(), Error> {
@@ -442,11 +442,20 @@ pub(crate) fn tile_header(
         ));
     }
     let mut segs = Vec::new();
-    if let Some((packed, heads, index)) = ppt {
-        // Indexed through the tile, which OpenJPEG asks of them, and which
-        // orders them within each header too, as T.800 A.7.5 has it.
-        let what = "PPT segments in a tile";
-        *index = split(&mut segs, 0xFF61, packed, heads, *index, what)?;
+    if let Some((packed, heads)) = ppt {
+        // Zppt counts a segment among those of its own tile-part header
+        // (T.800 A.7.5), so each header's begin again at 0, as its PLT
+        // segments do. T.804's JJ2000 writes them so and reads no other:
+        // it holds a header's segments in as many places as the header
+        // has. OpenJPEG 2.5.4 instead takes the index as one through the
+        // whole tile, and refuses the second header's 0.
+        split(
+            &mut segs,
+            0xFF61,
+            packed,
+            heads,
+            "PPT segments in a tile-part header",
+        )?;
     }
     let psot = (tile_header_len(plt) + segs.len())
         .checked_add(body)
@@ -494,23 +503,21 @@ fn push_length(seg: &mut Vec<u8>, l: u32) {
 }
 
 /// `packed`, packet headers each `heads` long, as segments of `code`, each
-/// ending with a whole header and indexed from `first`, giving the index
-/// after the last; or an error, naming `what`, past 256 of them or for a
-/// header longer than one holds.
+/// ending with a whole header and indexed from 0; or an error, naming
+/// `what`, past 256 of them or for a header longer than one holds.
 fn split(
     out: &mut Vec<u8>,
     code: u16,
     packed: &[u8],
     heads: &[u32],
-    first: usize,
     what: &str,
-) -> Result<usize, Error> {
+) -> Result<(), Error> {
     // No packet, no segment: one of its index alone would be shorter than
-    // Table A.39 allows, and it would take an index from those that follow.
+    // Table A.39 allows.
     if heads.is_empty() {
-        return Ok(first);
+        return Ok(());
     }
-    let mut index = first;
+    let mut index = 0usize;
     let mut body = vec![index as u8];
     let mut at = 0;
     for &h in heads {
@@ -535,7 +542,7 @@ fn split(
         )));
     }
     marker(out, code, &body);
-    Ok(index + 1)
+    Ok(())
 }
 
 /// PLM segments holding the packet lengths of every tile-part, `parts` in
@@ -731,19 +738,19 @@ mod tests {
         ] {
             let at = format!("{} headers, the first {}", heads.len(), heads[0]);
             let packed = packed(&heads);
-            let mut index = 3;
             let mut out = Vec::new();
-            let ppt = Some((&*packed, &*heads, &mut index));
-            tile_header(&mut out, (0, 0, 1), ppt, None, 0).unwrap();
+            // The second tile-part of its tile: its segments are indexed
+            // from 0 all the same (Zppt, T.800 A.7.5).
+            let ppt = Some((&*packed, &*heads));
+            tile_header(&mut out, (0, 1, 2), ppt, None, 0).unwrap();
             assert_eq!(out.len(), tile_header_len(None) + ppt_len(&heads), "{at}");
             let segs = segments(&out, 0xFF61);
-            assert_eq!(index, 3 + segs.len(), "{at}");
-            // Indexed on from the index given, together the headers, and
-            // each ending with a whole one.
+            // Indexed from 0, together the headers, and each ending with a
+            // whole one.
             let ends = ends(&heads);
             let mut joined = Vec::new();
             for (i, (z, body)) in segs.iter().enumerate() {
-                assert_eq!(usize::from(*z), 3 + i, "{at}");
+                assert_eq!(usize::from(*z), i, "{at}");
                 joined.extend_from_slice(body);
                 assert!(ends.contains(&joined.len()), "{at}: segment {i}");
             }
@@ -754,24 +761,32 @@ mod tests {
     #[test]
     fn ppt_segments_past_their_index_or_a_header_past_one_are_refused() {
         let s = SEGMENT as u32;
-        let two = [s, s];
-        let packed = packed(&two);
-        // Indexed from 254, the two segments take the last two indices.
+        // Headers that each fill a segment: a tile-part header holds 256
+        // of them, the last indexed 255, and not one more.
+        let fills = vec![s; 257];
+        let packed = vec![0u8; 257 * SEGMENT];
         let mut out = Vec::new();
-        assert_eq!(split(&mut out, 0xFF61, &packed, &two, 254, "PPT"), Ok(256));
-        assert_eq!(segments(&out, 0xFF61).len(), 2);
-        let refused = |r: Result<usize, Error>, want: &str| match r {
+        let most = &packed[..256 * SEGMENT];
+        assert_eq!(split(&mut out, 0xFF61, most, &fills[..256], "PPT"), Ok(()));
+        let segs = segments(&out, 0xFF61);
+        assert_eq!(segs.len(), 256);
+        assert!(
+            segs.iter()
+                .enumerate()
+                .all(|(i, (z, _))| usize::from(*z) == i)
+        );
+        let refused = |r: Result<(), Error>, want: &str| match r {
             Err(Error::InvalidParameter(m)) => assert!(m.contains(want), "{m}"),
             other => panic!("{other:?}"),
         };
         refused(
-            split(&mut Vec::new(), 0xFF61, &packed, &two, 255, "PPT"),
+            split(&mut Vec::new(), 0xFF61, &packed, &fills, "PPT"),
             "257 PPT: at most 256",
         );
         let long = [s + 1];
         let packed = self::packed(&long);
         refused(
-            split(&mut Vec::new(), 0xFF61, &packed, &long, 0, "PPT"),
+            split(&mut Vec::new(), 0xFF61, &packed, &long, "PPT"),
             "a packet header of 65533 bytes",
         );
     }
