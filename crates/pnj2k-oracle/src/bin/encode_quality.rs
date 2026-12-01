@@ -21,7 +21,8 @@
 //! last repeated), and any of those joined with `+plt`, `+nocap`,
 //! `+noskip` (every pass coded), `+bypass` (selective arithmetic coding
 //! bypass), `+ht` (HT code-blocks, one HT set each), `+htsets` (with it,
-//! several), `+lossless`, `+data` or `+normal` (the content);
+//! several), `+strength<s>` (the weighting's strength), `+alpha<w>`
+//! (alpha's weight), `+lossless`, `+data` or `+normal` (the content);
 //! `openjpeg` (no weights), `openjpeg-w` (the viewer's component weights);
 //! `ref`. `--sizes` writes each pnj2k encode's header and packet length
 //! bytes and each layer's end.
@@ -164,6 +165,12 @@ fn pnj2k_params(name: &str) -> Option<EncodeParams> {
             "ht" => p = p.block_style(pnj2k::encode::BlockStyle::HT),
             "htsets" => p = p.ht_sets(pnj2k::encode::HtSets::Multiple),
             "off" => p = p.weighting(Weighting::Off),
+            s if s.starts_with("strength") => {
+                p = p.weighting_strength(s["strength".len()..].parse().ok()?);
+            }
+            a if a.starts_with("alpha") => {
+                p = p.alpha_weight(a["alpha".len()..].parse().ok()?);
+            }
             "lossless" => p = p.reversible(true),
             "data" => p = p.content(Content::Data),
             "normal" => p = p.content(Content::Normal),

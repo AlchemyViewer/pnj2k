@@ -65,6 +65,14 @@ pub(crate) struct EncodeArgs {
     /// distance=N (contrast sensitivity at N texels per degree).
     #[arg(long, value_name = "WEIGHTING", value_parser = parse_weighting)]
     weighting: Option<Weighting>,
+    /// How strongly the weighting is applied, 0 to 1: the power each
+    /// weight is raised to. 1 by default, 0.5 with --second-life.
+    #[arg(long, value_name = "STRENGTH", value_parser = parse_strength)]
+    weighting_strength: Option<f64>,
+    /// How many times alpha's error counts against colour's, 1/64 to 64:
+    /// 1 by default, 1.5 with --second-life.
+    #[arg(long, value_name = "WEIGHT", value_parser = parse_alpha_weight)]
+    alpha_weight: Option<f64>,
     /// Fill every layer to its size, which is the default with
     /// --second-life as without: taken for the scripts that pass it.
     #[arg(long, conflicts_with = "quality_cap")]
@@ -268,6 +276,22 @@ fn parse_rate(s: &str) -> Result<f64, String> {
     match s.parse::<f64>() {
         Ok(r) if r > 0.0 && r <= 1.0 => Ok(r),
         _ => Err("the rate is a number above 0 and at most 1".to_owned()),
+    }
+}
+
+/// Parses a weighting's strength: 0 to 1.
+fn parse_strength(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if (0.0..=1.0).contains(&v) => Ok(v),
+        _ => Err("the weighting's strength is a number from 0 to 1".to_owned()),
+    }
+}
+
+/// Parses alpha's weight: 1/64 to 64.
+fn parse_alpha_weight(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if (1.0 / 64.0..=64.0).contains(&v) => Ok(v),
+        _ => Err("alpha's weight is a number from 1/64 to 64".to_owned()),
     }
 }
 
@@ -574,6 +598,12 @@ fn params(args: &EncodeArgs, path: &Path, area: u64, jp2: bool) -> Result<Encode
     }
     if let Some(weighting) = args.weighting {
         p = p.weighting(weighting);
+    }
+    if let Some(strength) = args.weighting_strength {
+        p = p.weighting_strength(strength);
+    }
+    if let Some(weight) = args.alpha_weight {
+        p = p.alpha_weight(weight);
     }
     if args.no_quality_cap {
         p = p.quality_cap(None);
@@ -937,6 +967,14 @@ mod tests {
         parse_weighting("distance=-1").unwrap_err();
         parse_weighting("far").unwrap_err();
         parse_quality_cap("NaN").unwrap_err();
+        assert_eq!(parse_strength("0.5"), Ok(0.5));
+        for bad in ["-0.1", "1.5", "NaN", "half"] {
+            parse_strength(bad).unwrap_err();
+        }
+        assert_eq!(parse_alpha_weight("1.5"), Ok(1.5));
+        for bad in ["0", "65", "inf", "NaN"] {
+            parse_alpha_weight(bad).unwrap_err();
+        }
     }
 
     #[test]

@@ -761,7 +761,12 @@ pub enum pnj2k_content {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum pnj2k_weighting {
-    /// The library's default.
+    /// The preset's: none for Part 1's, and for Second Life's upload
+    /// profile `PNJ2K_WEIGHTING_DISTANCE` for texels seen close up.
+    ///
+    /// The profile applies whichever weighting is set at half strength,
+    /// each weight's square root, and counts alpha's error one and a half
+    /// times colour's; Part 1's applies it whole and counts them alike.
     PNJ2K_WEIGHTING_DEFAULT = 0,
     /// Plain squared error in the image.
     PNJ2K_WEIGHTING_OFF = 1,

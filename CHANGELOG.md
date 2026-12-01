@@ -217,7 +217,10 @@ modules: `decode`, what a decode gives and the executors it runs on;
 - `EncodeParams::second_life`: Second Life's upload profile as a preset,
   with its layer schedule (`EncodeParamsBuilder::rate`), each layer
   filled to its size, T.800's contrast sensitivity weights
-  (`Weighting::NEAR`) and an opaque alpha dropped.
+  (`Weighting::NEAR`) at half strength
+  (`EncodeParamsBuilder::weighting_strength`), alpha's error counted one
+  and a half times colour's (`EncodeParamsBuilder::alpha_weight`) and an
+  opaque alpha dropped.
 - Constructors for the JP2 reader's types, which the writer takes:
   `Palette::new`, `ComponentMapping::direct` and `::palette`,
   `ChannelDefinition::new` with its kinds and associations,
@@ -240,7 +243,8 @@ modules: `decode`, what a decode gives and the executors it runs on;
   `PNJ2K_FIXED_POINT`. ABI 5 gave `pnj2k_reach` its `first`, the first
   discard a reduced decode's reach counts. ABI 6 made a `quality_cap` of 0
   no cap under Second Life's upload profile too, where it was the
-  profile's cap.
+  profile's cap, and with it the profile's weighting went to half
+  strength with alpha weighted 1.5.
 - The decoder: `pnj2k_probe` and `pnj2k_probe_with_limits`; decoders with
   an optional allocator (`pnj2k_decoder_new`, `pnj2k_decoder_free`);
   `pnj2k_decode` and `pnj2k_decode_planes`, into a caller's buffer and

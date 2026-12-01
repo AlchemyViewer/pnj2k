@@ -151,8 +151,9 @@ the 9/7 wavelet (the 5/3 with `--lossless`), 64x64 code-blocks, the colour
 transform where the first three components allow it, LRCP, and one quality
 layer of every pass. `--second-life` takes Second Life's upload profile
 instead: quality layers of 600 and 2000 bytes, then four times larger up to
-an eighth of the raw image, contrast sensitivity weighting, and an alpha
-channel that is opaque everywhere dropped.
+an eighth of the raw image, contrast sensitivity weighting at half
+strength with alpha weighted 1.5, and an alpha channel that is opaque
+everywhere dropped.
 
 It prints what it read, what it wrote, and where each layer ends, found by
 parsing the file written: `end` is the length of the shortest prefix that
@@ -186,6 +187,14 @@ What the image is and how it is weighed:
   texels seen close up; `chroma` weights chroma down; `off`, the default
   otherwise, weights nothing; `distance=N` weights by contrast sensitivity
   at N texels per degree of view.
+- `--weighting-strength F` says how strongly the weighting is applied,
+  from 0 to 1: the power each weight is raised to. It is 1 unless given,
+  and 0.5 with `--second-life`, which a `--weighting` given with it keeps.
+  Weaker weights give a texture PSNR at full size and take from how its
+  smaller sizes look.
+- `--alpha-weight F` says how many times alpha's error counts against
+  colour's, from 1/64 to 64, for an image whose second channel of two or
+  fourth of four is kept: 1 unless given, and 1.5 with `--second-life`.
 - `--rate F` takes Second Life's layer schedule, its last lossy layer F
   times the raw image's bytes, above 0 and at most 1. The preset's is
   0.125.

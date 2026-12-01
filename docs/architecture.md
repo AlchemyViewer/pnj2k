@@ -982,6 +982,21 @@ J.25. Visual weights apply to distortion rather than quantisation steps,
 as J.11.2 describes. All weights use an 8-bit code-value scale so different
 component precisions share one allocation.
 
+A weighting is applied at a strength, the power each weight is raised to
+(`at_strength` in `mod.rs`), and alpha has a weight of its own in every
+band. The preset takes half strength, which is T.800's weight on a band's
+squared error where full strength is that weight squared, and weighs
+alpha 1.5. The weights buy how a texture's smaller sizes look with its
+PSNR at full size, all the way from none to full: at full strength the
+preset's colour fell under an OpenJPEG-based viewer's uploads in PSNR at
+128,000 and 512,000 bytes, with none it fell under in SSIMULACRA 2 from
+32,000 to 512,000, and at a half it is over in both at every layer's
+size. Alpha at 1 was 0.3 to 1.0 dB under in the prefixes a viewer fetches
+first; 1.5 brings it level, out of what the weaker weights give colour.
+Alpha's exact 0s and 255s in a prefix follow no weight. The square root
+is taken exactly, so that the preset's codestreams do not turn on a
+platform's `pow`.
+
 The encoder reuses the decoder's `Tile` geometry and progression walk.
 PLM, PLT, PPM, PPT and packed-header overhead are initially estimated,
 then measured after allocation. Allocation repeats until layers fit the

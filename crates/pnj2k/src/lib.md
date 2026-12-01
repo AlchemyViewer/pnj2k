@@ -249,7 +249,10 @@ assert_eq!(cs.info().components, 3);
 
 Layer sizes follow the byte-target rules above. For lossy colour, the
 preset uses T.800's contrast-sensitivity weights for close viewing through
-[`Weighting::NEAR`]. Every layer is filled to its target: no preset has a
+[`Weighting::NEAR`], at half strength
+([`EncodeParamsBuilder::weighting_strength`]), and counts alpha's error one
+and a half times colour's ([`EncodeParamsBuilder::alpha_weight`]). Every
+layer is filled to its target: no preset has a
 quality cap. [`EncodeParamsBuilder::quality_cap`] sets one, which stops
 adding passes at an estimated mean squared error per sample in 8-bit code
 values, so that smooth textures use fewer bytes than the final layer
@@ -353,6 +356,8 @@ release.
 [`EncodeParamsBuilder::build`]: encode::EncodeParamsBuilder::build
 [`EncodeParamsBuilder::jp2`]: encode::EncodeParamsBuilder::jp2
 [`EncodeParamsBuilder::quality_cap`]: encode::EncodeParamsBuilder::quality_cap
+[`EncodeParamsBuilder::weighting_strength`]: encode::EncodeParamsBuilder::weighting_strength
+[`EncodeParamsBuilder::alpha_weight`]: encode::EncodeParamsBuilder::alpha_weight
 [`EncodeParamsBuilder::reversible`]: encode::EncodeParamsBuilder::reversible
 [`Executor`]: decode::Executor
 [`Executor::groups`]: decode::Executor::groups

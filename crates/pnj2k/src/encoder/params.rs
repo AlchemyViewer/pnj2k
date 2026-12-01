@@ -32,8 +32,11 @@ pub enum Content {
 ///
 /// The weights are by subband and component. Lossy colour content only:
 /// data, normal maps and lossless encodes are unweighted; alpha is never
-/// weighted, nor are three colours or more that the colour transform does
-/// not join, which are neither luminance nor chroma.
+/// weighted by these, nor are three colours or more that the colour
+/// transform does not join, which are neither luminance nor chroma.
+/// [`EncodeParamsBuilder::weighting_strength`] says how strongly the
+/// weights are applied, and [`EncodeParamsBuilder::alpha_weight`] gives
+/// alpha a weight of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub enum Weighting {
@@ -60,11 +63,12 @@ pub enum Weighting {
 
 impl Weighting {
     /// [`Distance`](Self::Distance) at T.800's nearest table, 1000 samples:
-    /// texels seen close up, [`EncodeParams::second_life`]'s.
+    /// texels seen close up, [`EncodeParams::second_life`]'s, which applies
+    /// it at [half strength](EncodeParamsBuilder::weighting_strength).
     ///
-    /// It costs a texture next to nothing at full size and helps its smaller
-    /// mips, which is how a texture is mostly seen; the farther tables give
-    /// up more of the full size.
+    /// It helps a texture's smaller mips, which is how a texture is mostly
+    /// seen, at some cost to its full size; the farther tables give up more
+    /// of the full size.
     pub const NEAR: Self = Self::Distance(17.453_293);
 }
 
@@ -650,6 +654,8 @@ pub struct EncodeParams {
     pub(crate) comments: Vec<(u16, Result<Vec<u8>, char>)>,
     pub(crate) content: Content,
     pub(crate) weighting: Weighting,
+    pub(crate) weighting_strength: f64,
+    pub(crate) alpha_weight: f64,
     pub(crate) flip_rows: bool,
     pub(crate) drop_opaque_alpha: bool,
     pub(crate) fill_transparent: bool,
@@ -701,6 +707,8 @@ impl EncodeParams {
             comments: Vec::new(),
             content: Content::Colour,
             weighting: Weighting::Off,
+            weighting_strength: 1.0,
+            alpha_weight: 1.0,
             flip_rows: false,
             drop_opaque_alpha: false,
             fill_transparent: false,
@@ -719,16 +727,26 @@ impl EncodeParams {
     /// irreversible colour transform, or the reversible transform when lossless.
     ///
     /// Uses Second Life's layer schedule ([`EncodeParamsBuilder::rate`]) at
-    /// an eighth of the raw image size and [`Weighting::NEAR`]. Every layer
-    /// is filled to its target: the preset has no
-    /// [quality cap](EncodeParamsBuilder::quality_cap). Fully opaque alpha
-    /// channels are dropped. Builder methods can override the preset, but
-    /// changes may break Second Life and OpenSim viewer expectations.
+    /// an eighth of the raw image size. Every layer is filled to its
+    /// target: the preset has no
+    /// [quality cap](EncodeParamsBuilder::quality_cap).
+    ///
+    /// Weights colour by [`Weighting::NEAR`] at
+    /// [half strength](EncodeParamsBuilder::weighting_strength) and
+    /// [alpha](EncodeParamsBuilder::alpha_weight) by 1.5: of the weightings
+    /// measured, the one whose layers score at or above an OpenJPEG-based
+    /// viewer's uploads in the PSNR of colour and of alpha and in
+    /// SSIMULACRA 2, at full size and at the sizes a viewer shows a
+    /// prefix at. Fully opaque alpha channels are dropped. Builder methods
+    /// can override the preset, but changes may break Second Life and
+    /// OpenSim viewer expectations.
     #[must_use]
     pub fn second_life() -> Self {
         Self {
             layers: Layers::SecondLife { rate: 1.0 / 8.0 },
             weighting: Weighting::NEAR,
+            weighting_strength: 0.5,
+            alpha_weight: 1.5,
             drop_opaque_alpha: true,
             ..Self::new()
         }
@@ -1050,9 +1068,53 @@ impl EncodeParamsBuilder {
     }
 
     /// How errors are weighted.
+    ///
+    /// The [strength](Self::weighting_strength) stays as it is: a weighting
+    /// set on the Second Life preset is applied at the preset's half.
     #[must_use]
     pub fn weighting(mut self, weighting: Weighting) -> Self {
         self.params.weighting = weighting;
+        self
+    }
+
+    /// How strongly the [`Weighting`] is applied, from 0 to 1: the power
+    /// each of its weights is raised to.
+    ///
+    /// 1, the default of [`EncodeParams::new`], applies the weights as they
+    /// are; 0 applies none, as [`Weighting::Off`] does. At 0.5, the Second
+    /// Life preset's, a band's squared error is weighted by T.800's
+    /// contrast sensitivity weight itself, where
+    /// [`Weighting::Distance`] at full strength weights it by that
+    /// weight's square.
+    ///
+    /// The weights buy a texture's look at its smaller sizes with its
+    /// PSNR. On Second Life textures, each quarter weaker gave colour 0.05
+    /// to 0.2 dB of PSNR at full size and took 0.1 to 0.9 of SSIMULACRA 2,
+    /// from 8,000 to 512,000 bytes; at full strength the PSNR of colour
+    /// fell under that of an OpenJPEG-based viewer's uploads at the larger
+    /// layers, and with no weights SSIMULACRA 2 did.
+    #[must_use]
+    pub fn weighting_strength(mut self, strength: f64) -> Self {
+        self.params.weighting_strength = strength;
+        self
+    }
+
+    /// How many times alpha's squared error counts against colour's when
+    /// each layer's passes are chosen, from 1/64 to 64.
+    ///
+    /// 1, the default of [`EncodeParams::new`], counts them alike. The
+    /// Second Life preset takes 1.5, which gives alpha a larger share of a
+    /// layer, and most of all of the first layers a viewer fetches: there
+    /// alpha's PSNR was 0.3 to 1.0 dB under that of an OpenJPEG-based
+    /// viewer's uploads at 1, and level with it or above at 1.5, for 0.2
+    /// to 0.8 dB of colour's.
+    ///
+    /// The alpha is the second component of two or the fourth of four, as
+    /// for [`quality_cap`](Self::quality_cap). Lossy colour content only:
+    /// data, normal maps and lossless encodes weigh every component alike.
+    #[must_use]
+    pub fn alpha_weight(mut self, weight: f64) -> Self {
+        self.params.alpha_weight = weight;
         self
     }
 
@@ -1289,6 +1351,18 @@ impl EncodeParams {
             && !(mse.is_finite() && mse >= 0.0)
         {
             return bad(format!("a quality cap of {mse}: finite and not negative"));
+        }
+        if !(0.0..=1.0).contains(&self.weighting_strength) {
+            return bad(format!(
+                "a weighting strength of {}: 0 to 1",
+                self.weighting_strength
+            ));
+        }
+        if !(1.0 / 64.0..=64.0).contains(&self.alpha_weight) {
+            return bad(format!(
+                "an alpha weight of {}: 1/64 to 64",
+                self.alpha_weight
+            ));
         }
         for (i, (_, c)) in self.comments.iter().enumerate() {
             match c {

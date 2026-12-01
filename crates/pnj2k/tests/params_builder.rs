@@ -70,6 +70,8 @@ fn a_parameter_out_of_its_range_is_refused_by_the_build() {
             b().markers(Markers::PPM | Markers::PPT),
         ),
         ("a quality cap of -1", b().quality_cap(Some(-1.0))),
+        ("a weighting strength of 2", b().weighting_strength(2.0)),
+        ("an alpha weight of 0", b().alpha_weight(0.0)),
         ("comment 1", b().comment("fine").comment("\u{65e5}\u{672c}")),
         (
             "mask of 3 values for 2x2",

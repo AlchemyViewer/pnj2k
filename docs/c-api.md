@@ -116,7 +116,10 @@ ABI 6 changed what a `quality_cap` of 0 means under
 `PNJ2K_PRESET_SECOND_LIFE`: no cap, every layer filled to its size, where
 it was the profile's own cap of 0.5. A program built for ABI 5 that wants
 that cap sets `quality_cap` to 0.5; one that set
-`PNJ2K_ENCODE_NO_QUALITY_CAP` gets what it got.
+`PNJ2K_ENCODE_NO_QUALITY_CAP` gets what it got. With it the profile's
+weighting changed as well: it is applied at half strength, whichever
+`weighting` is set, and alpha's error counts one and a half times
+colour's, so the profile's codestreams are not those of ABI 5.
 
 The layouts are those of 64-bit targets, and the library builds for no
 other. Each struct's size is a multiple of 8 with no padding: what would be
@@ -629,8 +632,11 @@ Set `preset` to `PNJ2K_PRESET_SECOND_LIFE` for the upload profile used by
 Second Life and OpenSim viewers. It uses one tile, LRCP, 64x64 code-blocks
 and 5 decomposition levels at every image size. Quality-layer targets are
 600 and 2000 bytes, then four times larger up to an eighth of the raw image.
-The preset enables error weighting. It has no quality cap: each layer is
-filled to its size.
+The preset weights error by contrast sensitivity for texels seen close
+up, at half strength (each weight's square root), and counts alpha's
+error one and a half times colour's. A `weighting` set with it is applied
+at that half strength too; neither the strength nor alpha's weight has a
+field. It has no quality cap: each layer is filled to its size.
 
 For an RGBA image with alpha 255 everywhere, the preset writes three
 components. Layer targets still use the original four-channel image size.

@@ -2373,14 +2373,19 @@ fn colour_weight(mct: bool, irreversible: bool, c: usize) -> f64 {
 /// [`Weighting::Distance`] squares Annex J's contrast-sensitivity weights.
 /// It uses Table J.25 for colour-transform components and Table J.24 for
 /// greyscale. [`Weighting::Chroma`] uses [`CHROMA_WEIGHTS`] for chroma and
-/// 1 for luminance. Explicit `EncodeParamsBuilder::chroma_weights` replace either
-/// weighting: chroma bands take them and every other band takes 1.
+/// 1 for luminance. Either is applied at the parameters' strength
+/// ([`at_strength`]). Explicit `EncodeParamsBuilder::chroma_weights`
+/// replace either weighting, as they are: chroma bands take them and every
+/// other band takes 1.
 ///
 /// Data, normal maps, reversible components and LL bands have weight 1.
-/// Alpha also has weight 1, since its edges remain visible at every distance.
-/// So have the colours of an image of `n` components, three or more, that
-/// the colour transform does not join: they are neither luminance nor
-/// chroma, and Annex J has no table for them.
+/// No table weighs alpha, since its edges remain visible at every
+/// distance: an image's alpha ([`prepare::alpha_channel`]) has the
+/// parameters' alpha weight in every band, LL too, and any other component
+/// past the colours has 1. So have the colours of an image of `n`
+/// components, three or more, that the colour transform does not join:
+/// they are neither luminance nor chroma, and Annex J has no table for
+/// them.
 fn visual_weight(
     params: &EncodeParams,
     mct: bool,
@@ -2395,12 +2400,13 @@ fn visual_weight(
     let colours = if n >= 3 { 3 } else { 1 };
     let alpha = c >= colours;
     let untransformed = colours == 3 && !mct;
-    if reversible
-        || params.content != Content::Colour
-        || orient == Orient::Ll
-        || alpha
-        || untransformed
-    {
+    if reversible || params.content != Content::Colour {
+        return 1.0;
+    }
+    if prepare::alpha_channel(n) == Some(c) {
+        return params.alpha_weight;
+    }
+    if orient == Orient::Ll || alpha || untransformed {
         return 1.0;
     }
     let chroma = mct && (c == 1 || c == 2);
@@ -2411,8 +2417,11 @@ fn visual_weight(
             1.0
         };
     }
+    let strength = params.weighting_strength;
     match params.weighting {
-        Weighting::Chroma if chroma => CHROMA_WEIGHTS[usize::from(level.clamp(1, 5)) - 1],
+        Weighting::Chroma if chroma => {
+            at_strength(CHROMA_WEIGHTS[usize::from(level.clamp(1, 5)) - 1], strength)
+        }
         Weighting::Off | Weighting::Chroma => 1.0,
         Weighting::Distance(ppd) => {
             let table = if mct {
@@ -2421,8 +2430,26 @@ fn visual_weight(
                 &weights::ONE_COMPONENT
             };
             let a = table.weight(level, orient, f64::from(ppd));
-            a * a
+            at_strength(a * a, strength)
         }
+    }
+}
+
+/// A squared-error `weight` at `strength`, the power it is raised to: the
+/// weight itself at 1, its square root at a half, and 1 at 0. The two
+/// strengths a preset has are exact, so that its codestreams do not turn
+/// on a platform's `pow`.
+#[expect(
+    clippy::float_cmp,
+    reason = "the strengths a preset has are those two values, exactly"
+)]
+fn at_strength(weight: f64, strength: f64) -> f64 {
+    if strength == 1.0 {
+        weight
+    } else if strength == 0.5 {
+        weight.sqrt()
+    } else {
+        weight.powf(strength)
     }
 }
 

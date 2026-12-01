@@ -237,7 +237,11 @@ fn main() -> Result<(), pnj2k::Error> {
 - Each pass is cut at the fewest bytes that decode it, and each layer takes
   the passes that remove the most weighted squared error for their bytes.
   For lossy colour, the preset's weighting (`Weighting::NEAR`) uses T.800's
-  contrast sensitivity weights for texels seen close up.
+  contrast sensitivity weights for texels seen close up, at half strength
+  (`EncodeParamsBuilder::weighting_strength`), and counts alpha's error
+  one and a half times colour's (`EncodeParamsBuilder::alpha_weight`): the
+  weighting whose layers scored at or above an OpenJPEG-based viewer's
+  uploads in PSNR and SSIMULACRA 2 at the sizes a viewer shows.
 - Every layer is filled to its target: no preset has a quality cap.
   `EncodeParamsBuilder::quality_cap` sets one, which stops adding passes
   once the error, estimated from each pass's rate-distortion slope,

@@ -1156,3 +1156,175 @@ fn untransformed_colours_are_weighted_alike() {
     assert!(weight(false, 2, 0) < 1.0);
     assert_eq!(weight(false, 2, 1).to_bits(), one);
 }
+
+/// A weighting is applied at the parameters' strength, each weight to that
+/// power: the contrast sensitivity weight itself at a half, where full
+/// strength has its square, and exactly so; nothing at none. Alpha has
+/// the parameters' weight in every band, where it is the image's alpha
+/// and the content is colour coded lossily.
+#[test]
+fn weights_follow_the_strength_and_alpha_has_its_own() {
+    let params = |weighting, strength: f64, alpha: f64| {
+        EncodeParams::builder()
+            .weighting(weighting)
+            .weighting_strength(strength)
+            .alpha_weight(alpha)
+            .build()
+            .unwrap()
+    };
+    let near = |strength| params(Weighting::NEAR, strength, 1.0);
+    let (full, half, quarter, none) = (near(1.0), near(0.5), near(0.25), near(0.0));
+    let Weighting::Distance(ppd) = Weighting::NEAR else {
+        unreachable!("NEAR is a distance");
+    };
+    for (level, orient) in [
+        (1u8, Orient::Hh),
+        (1, Orient::Hl),
+        (3, Orient::Lh),
+        (5, Orient::Hh),
+    ] {
+        for c in 0..3 {
+            let at = |p: &EncodeParams| visual_weight(p, true, 4, false, c, level, orient);
+            let w = weights::COLOUR[c].weight(level, orient, f64::from(ppd));
+            assert_eq!(at(&full).to_bits(), (w * w).to_bits());
+            assert_eq!(at(&half).to_bits(), w.to_bits());
+            assert_eq!(at(&none).to_bits(), 1f64.to_bits());
+            assert!(at(&half) <= at(&quarter) && at(&quarter) <= 1.0);
+            assert_eq!(at(&quarter) < 1.0, w < 1.0, "level {level} {orient:?}");
+        }
+        // Chroma's own weights likewise, and luminance none.
+        let chroma = params(Weighting::Chroma, 0.5, 1.0);
+        let w = CHROMA_WEIGHTS[usize::from(level) - 1];
+        let at = |c| visual_weight(&chroma, true, 3, false, c, level, orient);
+        assert_eq!(at(1).to_bits(), w.sqrt().to_bits());
+        assert_eq!(at(0).to_bits(), 1f64.to_bits());
+    }
+    // Alpha: the second component of two and the fourth of four, in every
+    // band, whatever the weighting and its strength.
+    let weighted = params(Weighting::NEAR, 0.5, 1.5);
+    let lossy = |p: &EncodeParams, n, c, orient| visual_weight(p, n >= 3, n, false, c, 2, orient);
+    for orient in [Orient::Ll, Orient::Hl, Orient::Hh] {
+        assert_eq!(lossy(&weighted, 2, 1, orient), 1.5);
+        assert_eq!(lossy(&weighted, 4, 3, orient), 1.5);
+        assert_eq!(lossy(&params(Weighting::Off, 1.0, 3.0), 4, 3, orient), 3.0);
+        // Five components have no alpha, and a lossless one no weights.
+        assert_eq!(lossy(&weighted, 5, 3, orient), 1.0);
+        assert_eq!(lossy(&weighted, 5, 4, orient), 1.0);
+        assert_eq!(visual_weight(&weighted, true, 4, true, 3, 2, orient), 1.0);
+        for content in [Content::Data, Content::Normal] {
+            let mut other = weighted.clone();
+            other.content = content;
+            assert_eq!(lossy(&other, 4, 3, orient), 1.0, "{content:?}");
+        }
+    }
+    // The presets: Part 1's weighs nothing, and applies what is set whole.
+    let (part1, preset) = (EncodeParams::new(), EncodeParams::second_life());
+    assert_eq!((part1.weighting_strength, part1.alpha_weight), (1.0, 1.0));
+    assert_eq!((preset.weighting_strength, preset.alpha_weight), (0.5, 1.5));
+}
+
+/// Each component's mean squared error against `px` in the decode of
+/// `bytes` cut at `end`.
+fn prefix_errors(bytes: &[u8], end: u64, px: &[u8], n: usize) -> Vec<f64> {
+    let prefix = &bytes[..end as usize];
+    let cs = Codestream::parse(prefix, Mode::Lenient).expect("parses");
+    let planes = Decoder::new()
+        .decode_planes(&cs, prefix, &request())
+        .expect("decodes")
+        .into_planes();
+    planes
+        .iter()
+        .enumerate()
+        .map(|(c, plane)| {
+            let (w, h) = (plane.width(), plane.height());
+            let mut sum = 0.0;
+            for y in 0..h {
+                for x in 0..w {
+                    let want = f64::from(px[((y * w + x) as usize) * n + c]);
+                    sum += (plane.get(x, y) as f64 - want).powi(2);
+                }
+            }
+            sum / f64::from(w * h)
+        })
+        .collect()
+}
+
+/// At no strength a weighting is no weighting, byte for byte, and the
+/// preset's half is neither that nor the weighting whole.
+#[test]
+fn a_weighting_at_no_strength_is_none() {
+    let (w, h, n) = (128u32, 128u32, 3u8);
+    let px = texture(w, h, n, 17);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, n);
+    let preset = || EncodeParams::second_life().into_builder();
+    let encode = |params: EncodeParamsBuilder| {
+        Encoder::new(params.build().unwrap())
+            .encode(&image)
+            .unwrap()
+    };
+    let (half, whole) = (encode(preset()), encode(preset().weighting_strength(1.0)));
+    let off = encode(preset().weighting(Weighting::Off));
+    assert!(encode(preset().weighting_strength(0.0)) == off);
+    assert!(half != off && half != whole && whole != off);
+    // Part 1's parameters apply a weighting whole unless told otherwise.
+    let part1 = |strength: Option<f64>| {
+        let params = EncodeParams::builder()
+            .layers(&[Layer::Bytes(4000)])
+            .weighting(Weighting::NEAR);
+        encode(match strength {
+            Some(s) => params.weighting_strength(s),
+            None => params,
+        })
+    };
+    assert!(part1(None) == part1(Some(1.0)) && part1(None) != part1(Some(0.5)));
+}
+
+/// Alpha's weight moves a layer's bytes between alpha and colour: with
+/// the preset's 1.5 a prefix holds alpha closer to its source, and colour
+/// further from it, than with alpha counted as colour is, in layers of
+/// the same sizes.
+#[test]
+fn alphas_weight_takes_a_prefix_from_colour_for_alpha() {
+    let (w, h) = (128u32, 128u32);
+    for n in [2u8, 4] {
+        let px = texture(w, h, n, 29 + u32::from(n));
+        let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
+        let encode = |weight: Option<f64>| {
+            let params = EncodeParams::second_life().into_builder();
+            let params = match weight {
+                Some(weight) => params.alpha_weight(weight),
+                None => params,
+            };
+            let mut encoder = Encoder::new(params.build().unwrap());
+            let bytes = encoder.encode(&image).unwrap();
+            (bytes, encoder.working.report.clone())
+        };
+        let ((preset, report), (level, level_report)) = (encode(None), encode(Some(1.0)));
+        assert!(encode(Some(1.5)).0 == preset, "{n}: the preset's is 1.5");
+        assert_eq!(report.targets, level_report.targets);
+        let alpha = usize::from(n) - 1;
+        // The 2,000-byte layer and the one after it.
+        for l in [1, 2] {
+            let with = prefix_errors(&preset, report.ends[l], &px, usize::from(n));
+            let without = prefix_errors(&level, level_report.ends[l], &px, usize::from(n));
+            assert!(with[alpha] < without[alpha], "{n}, layer {l}: alpha");
+            let colour = |e: &[f64]| e[..alpha].iter().sum::<f64>();
+            assert!(colour(&with) > colour(&without), "{n}, layer {l}: colour");
+        }
+    }
+}
+
+#[test]
+fn a_strength_or_an_alpha_weight_out_of_range_is_refused() {
+    let preset = || EncodeParams::second_life().into_builder();
+    for strength in [-0.25, 1.25, f64::NAN, f64::INFINITY] {
+        assert!(refused(preset().weighting_strength(strength)), "{strength}");
+    }
+    for weight in [0.0, 0.01, 65.0, -1.5, f64::NAN, f64::INFINITY] {
+        assert!(refused(preset().alpha_weight(weight)), "{weight}");
+    }
+    for (strength, weight) in [(0.0, 1.0 / 64.0), (1.0, 64.0), (0.5, 1.5)] {
+        let params = preset().weighting_strength(strength).alpha_weight(weight);
+        assert!(params.build().is_ok(), "{strength} and {weight}");
+    }
+}
