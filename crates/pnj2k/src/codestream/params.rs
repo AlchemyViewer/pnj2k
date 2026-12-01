@@ -6,8 +6,9 @@
 //! set neither COD nor QCD, components they do not name use the main
 //! header's parameters. Quantisation data is shared instead of copied.
 
+use std::cell::OnceCell;
 use std::ops::Index;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use super::segments::{Cod, CodingStyle, Poc, Quant};
 use crate::tile::{CompParams, TileParams};
@@ -69,6 +70,17 @@ fn union(lists: &[&[u16]]) -> Vec<u16> {
     all.sort_unstable();
     all.dedup();
     all
+}
+
+/// `list` shared, the empty list of a header without POC among every
+/// other's: made once, not for every parse.
+fn pocs(list: &[Poc]) -> Arc<[Poc]> {
+    static NONE: LazyLock<Arc<[Poc]>> = LazyLock::new(|| Arc::from([]));
+    if list.is_empty() {
+        Arc::clone(&NONE)
+    } else {
+        Arc::from(list)
+    }
 }
 
 fn keys<T>(list: &[(u16, T)]) -> Vec<u16> {
@@ -159,7 +171,12 @@ pub(crate) struct Resolver<'a> {
     main: &'a CodingParams,
     cod: &'a Cod,
     qcd: &'a Arc<Quant>,
-    main_comps: Arc<CompList>,
+    /// The main header's list where it names a component; where it names
+    /// none, `plain` shared, once a tile's list refers to it.
+    main_comps: OnceCell<Arc<CompList>>,
+    /// The list of a main header that names no component, which gives
+    /// every one the same parameters.
+    plain: CompList,
     main_pocs: Arc<[Poc]>,
     /// How many of the main header's components have each number of
     /// decomposition levels.
@@ -192,42 +209,59 @@ impl<'a> Resolver<'a> {
         };
         let mut levels = [0; 33];
         levels[usize::from(rest.style.levels)] = components as u32;
-        // As though the main header named no component, until its list is
-        // made.
         let mut r = Self {
             components,
             main,
             cod,
             qcd,
-            main_comps: Arc::new(CompList {
+            main_comps: OnceCell::new(),
+            plain: CompList {
                 len: components,
                 named: Vec::new(),
                 others: Others::Same(rest.clone()),
                 min_levels: rest.style.levels,
-            }),
-            main_pocs: Arc::from(main.poc.as_slice()),
+            },
+            main_pocs: pocs(&main.poc),
             main_levels: levels,
             main_qcc_rgn: union(&[&keys(&main.qcc), &rgn]),
             main_coc_rgn: union(&[&keys(&main.coc), &rgn]),
             main_rgn: rgn,
         };
         let named = union(&[&keys(&main.coc), &keys(&main.qcc), &keys(&main.rgn)]);
-        let comps = r.list(&named, None, Others::Same(rest));
-        for (_, p) in &comps.named {
-            r.main_levels[usize::from(cod.style.levels)] -= 1;
-            r.main_levels[usize::from(p.style.levels)] += 1;
+        if !named.is_empty() {
+            let comps = r.list(&named, None, Others::Same(rest));
+            for (_, p) in &comps.named {
+                r.main_levels[usize::from(cod.style.levels)] -= 1;
+                r.main_levels[usize::from(p.style.levels)] += 1;
+            }
+            r.main_comps = OnceCell::from(Arc::new(comps));
         }
-        r.main_comps = Arc::new(comps);
         r
     }
 
-    /// The parameters of a tile whose tile-part headers change none.
+    /// The main header's list.
+    fn main_list(&self) -> &CompList {
+        self.main_comps.get().map_or(&self.plain, |list| list)
+    }
+
+    /// The main header's list, shared.
+    fn shared(&self) -> Arc<CompList> {
+        Arc::clone(self.main_comps.get_or_init(|| Arc::new(self.plain.clone())))
+    }
+
+    /// The parameters of a tile whose tile-part headers change none: the
+    /// main header's list itself where it names no component, and so
+    /// gives every one the same.
     pub(crate) fn main_params(&self) -> TileParams {
-        let comps = CompList {
-            len: self.components,
-            named: Vec::new(),
-            others: Others::Main(Arc::clone(&self.main_comps)),
-            min_levels: self.main_comps.min_levels,
+        let comps = if self.main_list().named.is_empty() {
+            self.plain.clone()
+        } else {
+            CompList {
+                len: self.components,
+                named: Vec::new(),
+                others: Others::Main(self.shared()),
+                min_levels: self.main_list().min_levels,
+            }
         };
         self.params(None, comps, Arc::clone(&self.main_pocs))
     }
@@ -259,7 +293,7 @@ impl<'a> Resolver<'a> {
             (true, true) => Some(&self.main_rgn),
         };
         let comps = match main {
-            None => self.list(&own, Some(tile), Others::Main(Arc::clone(&self.main_comps))),
+            None => self.list(&own, Some(tile), Others::Main(self.shared())),
             Some(main) => {
                 let rest = self.rest(Some(tile));
                 self.list(&union(&[main, &own]), Some(tile), Others::Same(rest))
@@ -268,7 +302,7 @@ impl<'a> Resolver<'a> {
         let pocs = if tile.poc.is_empty() {
             Arc::clone(&self.main_pocs)
         } else {
-            Arc::from(tile.poc.as_slice())
+            pocs(&tile.poc)
         };
         self.params(Some(tile), comps, pocs)
     }

@@ -13,6 +13,7 @@ mod decoder;
 mod encoder;
 mod error;
 mod executor;
+mod few;
 mod latin9;
 mod limits;
 mod output;

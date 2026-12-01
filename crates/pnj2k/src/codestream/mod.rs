@@ -53,6 +53,7 @@ mod segments;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, dispatch, u8x64};
@@ -66,6 +67,7 @@ pub(crate) use segments::{
 pub use segments::{Component, Progression};
 
 use crate::error::Warnings;
+use crate::few::Few;
 use crate::output::Reach;
 use crate::tier2::Packets;
 use crate::tile::TileParams;
@@ -96,12 +98,16 @@ pub(crate) struct Tile {
     pub(crate) params: CodingParams,
     /// Its tile-parts, as indices into [`Codestream::tile_parts`], in the
     /// order the codestream holds them.
-    pub(crate) parts: Vec<u32>,
+    pub(crate) parts: Few<u32>,
     /// PPT marker segments' packet headers, in the order of their
     /// tile-parts and, within a tile-part, of their index (Zppt).
     pub(crate) ppt: Vec<(u8, Range<usize>)>,
     /// How many of its tile-parts the codestream has held so far.
     pub(crate) parts_met: u32,
+    /// The first of its tile-parts that counts its tile-parts (TNsot not
+    /// 0): the count, and where its SOT marker starts. Any later one is in
+    /// the parser's `counts`.
+    count: Option<(u8, usize)>,
     /// Its coding parameters, where its tile-part headers change any.
     pub(crate) own: Option<TileParams>,
 }
@@ -165,26 +171,27 @@ impl Comment {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Codestream {
-    /// Shared by clones, replaced whenever headers or cached packets change.
-    cache_identity: Arc<()>,
+    /// Shared by clones, replaced whenever headers or cached packets change
+    /// ([`new_identity`]).
+    cache_identity: u64,
     pub(crate) siz: Siz,
     /// The main header's COD marker segment, which every main header holds.
     cod: Cod,
     /// The coding parameters of a tile whose tile-part headers change none.
     pub(crate) main_params: TileParams,
-    pub(crate) tiles: Vec<Option<Box<Tile>>>,
-    pub(crate) tile_parts: Vec<TilePart>,
+    pub(crate) tiles: Few<Option<Box<Tile>>>,
+    pub(crate) tile_parts: Few<TilePart>,
     /// Whether the main header holds PPM marker segments, which then hold
     /// every packet header.
     pub(crate) ppm: bool,
     pub(crate) mode: Mode,
     pub(crate) limits: Limits,
-    warnings: Vec<Warning>,
+    warnings: Few<Warning>,
     /// Whether the data ends before the codestream does, so that a longer
     /// prefix may hold more of it: what [`Warning::Truncated`] says, kept
     /// apart from the warnings, of which only so many are kept.
     pub(crate) truncated: bool,
-    comments: Vec<Comment>,
+    comments: Few<Comment>,
     /// Each component's registration offset (CRG), or none.
     registration: Vec<(u16, u16)>,
     /// The corresponding profile a CPF marker segment gives (T.814 A.6).
@@ -201,8 +208,8 @@ pub struct Codestream {
 
 impl Codestream {
     /// Identifies exactly the immutable data parsed, not a longer prefix.
-    pub(crate) fn cache_identity(&self, len: usize) -> Option<std::sync::Weak<()>> {
-        (len == self.data_len).then(|| Arc::downgrade(&self.cache_identity))
+    pub(crate) fn cache_identity(&self, len: usize) -> Option<u64> {
+        (len == self.data_len).then_some(self.cache_identity)
     }
 
     /// Parses a raw codestream or a JP2 file, with the default [`Limits`].
@@ -368,7 +375,7 @@ impl Codestream {
     pub fn extend(&mut self, data: &[u8]) -> Result<(), Error> {
         self.check_data(data)?;
         let mut next = Self::parse_with_limits(data, self.mode, self.limits)?;
-        self.cache_identity = Arc::new(());
+        self.cache_identity = new_identity();
         let mut packets = self.packets.take().map(|p| *p).unwrap_or_default();
         crate::decoder::read_packets(&next, data, self, &mut packets)?;
         next.packets = Some(Box::new(packets));
@@ -490,6 +497,14 @@ impl Codestream {
             _ => Err(Error::DataMismatch),
         }
     }
+}
+
+/// A cache identity no other parse or extension has had: one of 2^64,
+/// which a process making a billion a second would not use up in five
+/// hundred years.
+fn new_identity() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A 64-bit digest of `bytes`, which data that differs in any byte or in
@@ -869,12 +884,13 @@ struct Parser<'a> {
     truncated: bool,
     /// A JP2 file's header, and where the boxes checked against SIZ start.
     jp2: Option<(Jp2Header, jp2::Places)>,
-    comments: Vec<Comment>,
+    comments: Few<Comment>,
     /// The main header's CRG marker segment, once read.
     registration: Option<Vec<(u16, u16)>>,
     ppm: Vec<(u8, Range<usize>)>,
-    /// Every SOT marker met, in order: the tile-part it made, as an index
-    /// into the tile-parts, or `None` where none was made.
+    /// Every SOT marker met, in order, where the main header holds PPM
+    /// marker segments: the tile-part it made, as an index into the
+    /// tile-parts, or `None` where none was made.
     sots: Vec<Option<u32>>,
     /// Whether the header being read has held a POC marker segment.
     poc_seen: bool,
@@ -888,8 +904,9 @@ struct Parser<'a> {
     later_seen: bool,
     /// Whether the tile-parts have kept that order.
     parts_in_order: bool,
-    /// Each tile-part that counts its tile's tile-parts (TNsot not 0): the
-    /// tile, the count, and where its SOT marker starts.
+    /// Each tile-part that counts its tile's tile-parts (TNsot not 0) after
+    /// the first of its tile to ([`Tile`]'s `count`): the tile, the count,
+    /// and where its SOT marker starts.
     counts: Vec<(u32, u8, usize)>,
     /// The main header's CAP marker segment, once read.
     cap: Option<segments::Cap>,
@@ -922,7 +939,7 @@ impl<'a> Parser<'a> {
             w,
             truncated: false,
             jp2,
-            comments: Vec::new(),
+            comments: Few::default(),
             registration: None,
             ppm: Vec::new(),
             sots: Vec::new(),
@@ -1038,9 +1055,9 @@ impl<'a> Parser<'a> {
         };
         main.finish();
 
-        let mut tiles: Vec<Option<Box<Tile>>> = Vec::new();
+        let mut tiles: Few<Option<Box<Tile>>> = Few::default();
         tiles.resize_with(siz.tiles() as usize, || None);
-        let mut tile_parts = Vec::new();
+        let mut tile_parts = Few::default();
         let mut eoc = false;
         let mut any_sot = false;
         // The main header ends on an SOT or EOC marker or with the data, and
@@ -1069,11 +1086,20 @@ impl<'a> Parser<'a> {
         // A count of a tile's tile-parts is how many the codestream holds
         // (T.800 A.4.2), which only a whole one shows.
         if eoc {
-            for &(t, count, sot) in &self.counts {
-                let met = tiles[t as usize].as_ref().map_or(0, |t| t.parts_met);
-                if met != u32::from(count) {
-                    self.w.push(Warning::TilePartOrder { offset: sot })?;
-                }
+            let met = |t: u32| tiles[t as usize].as_ref().map_or(0, |t| t.parts_met);
+            let firsts = tiles.iter().flatten().filter_map(|t| {
+                let (count, sot) = t.count?;
+                (t.parts_met != u32::from(count)).then_some(sot)
+            });
+            let rest = self
+                .counts
+                .iter()
+                .filter_map(|&(t, count, sot)| (met(t) != u32::from(count)).then_some(sot));
+            // Warned of in the order of their SOT markers.
+            let mut wrong: Vec<usize> = firsts.chain(rest).collect();
+            wrong.sort_unstable();
+            for sot in wrong {
+                self.w.push(Warning::TilePartOrder { offset: sot })?;
             }
         }
 
@@ -1159,7 +1185,7 @@ impl<'a> Parser<'a> {
         )?;
 
         Ok(Codestream {
-            cache_identity: Arc::new(()),
+            cache_identity: new_identity(),
             main_params,
             siz,
             cod,
@@ -1177,7 +1203,7 @@ impl<'a> Parser<'a> {
             data_digest: digest(data),
             packets: None,
             truncated: self.truncated,
-            warnings: self.w.into_vec(),
+            warnings: self.w.into_few(),
         })
     }
 
@@ -1417,11 +1443,13 @@ impl<'a> Parser<'a> {
         sot: usize,
         siz: &Siz,
         tiles: &mut [Option<Box<Tile>>],
-        tile_parts: &mut Vec<TilePart>,
+        tile_parts: &mut Few<TilePart>,
     ) -> Result<usize, Error> {
         let data = self.data;
         let end = self.end;
-        self.sots.push(None);
+        if !self.ppm.is_empty() {
+            self.sots.push(None);
+        }
         self.poc_seen = false;
         self.indices = [[0; 4]; 4];
         if sot + 12 > end {
@@ -1471,8 +1499,13 @@ impl<'a> Parser<'a> {
                 self.w.push(Warning::TilePartOrder { offset: sot })?;
             }
             tile.parts_met = tile.parts_met.saturating_add(1);
-            if data[sot + 11] != 0 {
-                self.counts.push((isot, data[sot + 11], sot));
+            let count = data[sot + 11];
+            if count != 0 {
+                if tile.count.is_none() {
+                    tile.count = Some((count, sot));
+                } else {
+                    self.counts.push((isot, count, sot));
+                }
             }
         }
         let mut sod = None;

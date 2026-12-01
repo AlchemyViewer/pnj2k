@@ -22,7 +22,7 @@
 
 use std::ops::{Bound, Range, RangeBounds};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::codestream::{Codestream, Rect, Siz};
 use crate::colour::Conversion;
@@ -585,7 +585,7 @@ impl CachedRequest {
 }
 
 struct CachedDecode {
-    stream: Option<Weak<()>>,
+    stream: Option<u64>,
     request: CachedRequest,
     /// Older buffers charged beside this request's working-memory estimate.
     extra: u64,
@@ -1050,10 +1050,7 @@ impl Decoder {
         let stream = cs.cache_identity(data.len());
         let request = CachedRequest::new(req, pixels);
         let mut extra = match (&self.cache, &stream) {
-            (Some(old), Some(stream))
-                if old.stream.as_ref().is_some_and(|s| s.ptr_eq(stream))
-                    && old.request == request =>
-            {
+            (Some(old), Some(stream)) if old.stream == Some(*stream) && old.request == request => {
                 old.extra
             }
             _ => self.held_bytes(),

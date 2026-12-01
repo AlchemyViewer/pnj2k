@@ -4,6 +4,8 @@
 use std::collections::{HashSet, TryReserveError};
 use std::fmt;
 
+use crate::few::Few;
+
 /// Why a call failed: a parse, decode, encode or resize.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -579,7 +581,7 @@ const LISTED: usize = 16;
 #[derive(Debug)]
 pub(crate) struct Warnings {
     mode: Mode,
-    list: Vec<Warning>,
+    list: Few<Warning>,
     /// The warnings in `list`, once it holds [`LISTED`] or more; empty
     /// while it holds fewer.
     seen: HashSet<Warning>,
@@ -589,7 +591,7 @@ impl Warnings {
     pub(crate) fn new(mode: Mode) -> Self {
         Self {
             mode,
-            list: Vec::new(),
+            list: Few::default(),
             seen: HashSet::new(),
         }
     }
@@ -641,15 +643,20 @@ impl Warnings {
         }
         if len < LISTED {
             self.seen.clear();
-            self.list.truncate(len);
         } else {
-            for w in self.list.drain(len..) {
-                self.seen.remove(&w);
+            for w in &self.list[len..] {
+                self.seen.remove(w);
             }
         }
+        self.list.truncate(len);
     }
 
     pub(crate) fn into_vec(self) -> Vec<Warning> {
+        self.list.into_vec()
+    }
+
+    /// The warnings, the first held in place.
+    pub(crate) fn into_few(self) -> Few<Warning> {
         self.list
     }
 
