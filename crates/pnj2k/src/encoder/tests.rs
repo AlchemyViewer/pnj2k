@@ -286,7 +286,10 @@ fn no_preset_has_a_quality_cap() {
         (psnr(&decode_all(&bytes, 0).0, &px), bytes)
     };
     let (plain, bytes) = encode(preset());
-    assert!(bytes == encode(preset().quality_cap(None)).1);
+    assert!(
+        bytes == encode(preset().quality_cap(None)).1,
+        "no cap asked for"
+    );
     let (capped, shorter) = encode(preset().quality_cap(Some(CAP)));
     assert!(shorter.len() < bytes.len() && capped < plain);
 }
@@ -1271,7 +1274,10 @@ fn a_weighting_at_no_strength_is_none() {
     };
     let (half, whole) = (encode(preset()), encode(preset().weighting_strength(1.0)));
     let off = encode(preset().weighting(Weighting::Off));
-    assert!(encode(preset().weighting_strength(0.0)) == off);
+    assert!(
+        encode(preset().weighting_strength(0.0)) == off,
+        "at no strength"
+    );
     assert!(half != off && half != whole && whole != off);
     // Part 1's parameters apply a weighting whole unless told otherwise.
     let part1 = |strength: Option<f64>| {

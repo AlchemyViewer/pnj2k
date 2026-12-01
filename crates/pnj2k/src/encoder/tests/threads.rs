@@ -480,7 +480,7 @@ fn an_executor_that_runs_no_job_is_refused() {
         "{refused:?}"
     );
     assert_eq!(idle.0.load(Ordering::Relaxed), 1);
-    assert!(encoder.encode(&image).unwrap() == want);
+    assert!(encoder.encode(&image).unwrap() == want, "on one thread");
 }
 
 /// What the threads past the first reserve counts against what the image
@@ -505,7 +505,10 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
     assert_eq!(alone, 0, "one thread counts its layouts alone");
 
     let eight = ScopedThreads::new(8);
-    assert!(encoder.on(&eight).encode(&image).unwrap() == want);
+    assert!(
+        encoder.on(&eight).encode(&image).unwrap() == want,
+        "on eight threads"
+    );
     // The magnitudes of a block of 64 by 64, in 32 bits; and of the
     // transform's working memory, a component's samples again and the
     // halves of its longest row with a reflected sample at each end, in
@@ -535,14 +538,23 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
         refused.contains("working memory for 8 threads"),
         "{refused}"
     );
-    assert!(encoder.encode(&image).unwrap() == want);
+    assert!(
+        encoder.encode(&image).unwrap() == want,
+        "on one thread, after eight were refused"
+    );
     let two = ScopedThreads::new(2);
-    assert!(encoder.on(&two).encode(&image).unwrap() == want);
+    assert!(
+        encoder.on(&two).encode(&image).unwrap() == want,
+        "on two threads"
+    );
     assert_eq!(encoder.working.counted, (laid, magnitudes + working));
     // The two together.
     encoder.working.most_laid = Some(laid + reserved);
-    assert!(encoder.on(&eight).encode(&image).unwrap() == want);
-    assert!(encoder.encode(&image).unwrap() == want);
+    assert!(
+        encoder.on(&eight).encode(&image).unwrap() == want,
+        "on eight threads, within the allowance"
+    );
+    assert!(encoder.encode(&image).unwrap() == want, "on one thread");
     // Layouts past the allowance by themselves are refused as they were,
     // on any number of threads.
     encoder.working.most_laid = Some(laid - 1);
@@ -574,7 +586,10 @@ fn threads_count_the_wide_magnitudes_of_a_region_of_interest() {
     let want = encoder.encode(&image).unwrap();
     assert_eq!(encoder.working.counted.1, 0);
     let five = ScopedThreads::new(5);
-    assert!(encoder.on(&five).encode(&image).unwrap() == want);
+    assert!(
+        encoder.on(&five).encode(&image).unwrap() == want,
+        "on five threads"
+    );
     let magnitudes = 64 * 64 * (4 + 8);
     let working = (u64::from(w * h) + 2 * (u64::from(w) / 2 + 2)) * 4;
     assert_eq!(encoder.working.counted.1, 4 * magnitudes + 2 * working);
@@ -624,7 +639,10 @@ fn a_small_tile_stays_on_the_callers_thread() {
             jobs: AtomicUsize::new(0),
         };
         let mut encoder = Encoder::new(params);
-        assert!(encoder.on(&counting).encode(&image).unwrap() == want);
+        assert!(
+            encoder.on(&counting).encode(&image).unwrap() == want,
+            "{w}x{h}, {channels} channels"
+        );
         let samples = u64::from(w) * u64::from(h) * u64::from(channels);
         let (runs, jobs) = (
             counting.runs.load(Ordering::Relaxed),
