@@ -59,6 +59,21 @@ use tables::DECODE;
 /// byte-streams take together, Scup (T.814 7.1.1).
 const MAX_SUFFIX: usize = 4079;
 
+/// The bytes the MEL and VLC byte-streams take together at the end of the
+/// HT cleanup segment `d`, Scup, which its last two bytes give; or `None`
+/// where they give a length no HT cleanup segment has, or `d` is of a
+/// length none is (T.814 7.1.1: 2 <= Scup <= min(Lcup, 4079)).
+pub(crate) fn suffix_len(d: &[u8]) -> Option<usize> {
+    let len = d.len();
+    if !(2..65535).contains(&len) {
+        return None;
+    }
+    let suffix = 16 * usize::from(d[len - 1]) + usize::from(d[len - 2] & 15);
+    (2..=len.min(MAX_SUFFIX))
+        .contains(&suffix)
+        .then_some(suffix)
+}
+
 /// Where a sample's magnitude exponent waits in its flags, above the bits
 /// the passes use, while a cleanup pass below the planes kept is decoded.
 const EXPONENT: u32 = 16;
@@ -653,13 +668,9 @@ impl Decoder {
     /// coefficients are left part written.
     fn ht_cleanup(&mut self, d: &mut [u8], plane: u32, neighbours: bool, cut: u32) -> bool {
         let len = d.len();
-        if !(2..65535).contains(&len) {
+        let Some(suffix) = suffix_len(d) else {
             return false;
-        }
-        let suffix = 16 * usize::from(d[len - 1]) + usize::from(d[len - 2] & 15);
-        if suffix < 2 || suffix > len.min(MAX_SUFFIX) {
-            return false;
-        }
+        };
         let prefix = len - suffix;
         // The suffix length's bits read as ones (T.814 7.1.1, modDcup).
         d[len - 1] = 0xFF;

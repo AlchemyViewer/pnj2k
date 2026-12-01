@@ -124,6 +124,9 @@ struct Entry {
     /// The most coding passes the code-block's bit-planes allow (T.800
     /// D.1): its data past them is never decoded.
     max_passes: u32,
+    /// Whether its first pair holds the code-block's first bytes, in a
+    /// length that left it of [either](Kind::Either) kind.
+    either: bool,
 }
 
 /// How to handle a packet while resynchronising after damage.
@@ -1059,6 +1062,19 @@ impl Reader<'_, '_> {
                     }
                     let range = self.pos..self.pos + len;
                     self.pos += len;
+                    // The first bytes of a code-block left of either kind
+                    // would be an HT code-block's first cleanup segment,
+                    // whose last two bytes give a length within it (T.814
+                    // 7.1.1). Where they give no such length the bytes are
+                    // of T.800's passes, and the code-block is told for
+                    // one of T.800's here, before a later packet's lengths
+                    // are read as either kind's.
+                    if entry.either
+                        && k == 0
+                        && crate::tier1::ht::suffix_len(&self.data[range.clone()]).is_none()
+                    {
+                        tile.blocks[bi].kind = Kind::Part1;
+                    }
                     let cb = tile.blocks[bi];
                     if !kept || cb.closed {
                         continue;
@@ -1289,7 +1305,23 @@ impl Reader<'_, '_> {
                             && passes > after
                             && (!mixed || len > 1 && lblock > 3 && len >> (n - 1) == 0);
                         let (take, len) = if ht {
-                            kind = Kind::Ht;
+                            // A.4 asks that much of an HT code-block and
+                            // nothing of T.800's, whose length may be
+                            // written in more bits than it needs and so
+                            // pass for one. Where the cleanup pass is the
+                            // packet's last, the two readings are of the
+                            // same bits, passes and bytes, and the bytes
+                            // are left to tell (A.4's NOTE). Where passes
+                            // follow it, an HT code-block's lie in a
+                            // segment of their own and the readings part
+                            // here, in the header's bits: it is read as
+                            // the HT code-block its length says, as
+                            // T.804's decoder reads it.
+                            kind = if mixed && first == passes {
+                                Kind::Either
+                            } else {
+                                Kind::Ht
+                            };
                             (first, len)
                         } else {
                             let more = passes.ilog2() - first.ilog2();
@@ -1314,11 +1346,21 @@ impl Reader<'_, '_> {
                     }
                     // The segments after: an HT code-block's lie by its
                     // passes' places, T.800's by the style's flags.
-                    let segments = if kind == Kind::Ht {
+                    let segments = if kind.lies_as_ht() {
                         block_style::HT
                     } else {
                         style & !(block_style::HT | block_style::MIXED)
                     };
+                    // A code-block of either kind stays one while a
+                    // packet's passes are an HT code-block's in one
+                    // segment, as T.800's are: past that the two readings
+                    // are of different bits, and it is the HT code-block
+                    // it was read as.
+                    if kind == Kind::Either
+                        && left > segment_end(segments, done).saturating_sub(done).max(1)
+                    {
+                        kind = Kind::Ht;
+                    }
                     while left > 0 {
                         let take = left
                             .min(segment_end(segments, done).saturating_sub(done))
@@ -1341,6 +1383,7 @@ impl Reader<'_, '_> {
                     if logging {
                         self.s.log.push(Change::Block(index, cb));
                     }
+                    let either = kind == Kind::Either && cb.kind != Kind::Either;
                     let cb = &mut tile.blocks[index as usize];
                     cb.included = true;
                     cb.lblock = lblock as u8;
@@ -1352,6 +1395,7 @@ impl Reader<'_, '_> {
                         lens,
                         count: self.s.lens.len() as u32 - lens,
                         max_passes,
+                        either,
                     });
                 }
                 by = if live { by + 1 } else { covered.max(by + 1) };
@@ -1373,7 +1417,7 @@ fn add(
     let cb = &mut tile.blocks[block as usize];
     let start = cb.passes;
     let mixed = style & block_style::MIXED != 0;
-    let new_segment = if style & block_style::HT != 0 && (!mixed || cb.kind == Kind::Ht) {
+    let new_segment = if style & block_style::HT != 0 && (!mixed || cb.kind.lies_as_ht()) {
         // An HT code-block's passes begin a segment but for a refinement
         // pass, which goes on that of the significance propagation pass
         // before it (T.814 B.2). Placeholder passes hold no bytes, and
@@ -2735,12 +2779,29 @@ mod tests {
     /// in a length of more than three bits that begins with a 0. Any other
     /// is of T.800's passes, the packet's in one length, as are the
     /// segments after it; an HT code-block's lie as its passes do.
+    ///
+    /// T.800's code-block may have such a length too. Where the cleanup
+    /// pass is the packet's last, the header reads the same for both, and
+    /// the bytes tell: an HT cleanup segment's last two give a length
+    /// within it (T.814 7.1.1), and bytes that give none are T.800's.
+    /// Bytes that do leave the code-block of either kind while every
+    /// packet's passes are an HT code-block's in one segment; once a
+    /// packet's are in two it is the HT code-block it was read as.
     #[test]
     fn a_segment_of_bytes_tells_a_mixed_code_blocks_kind() {
+        // A packet: its header's bits after those that include the block,
+        // each a value and how many bits hold it, and its body.
+        type Packet<'a> = (&'a [(u32, u32)], Vec<u8>);
         let mixed = block_style::HT | block_style::MIXED;
-        // Each packet's header bits after those that include the block,
-        // and its body's bytes.
-        let read_as = |style: u8, packets: &[(&[(u32, u32)], usize)]| {
+        // Bytes an HT cleanup segment may be, their last two giving a
+        // length of 2, and bytes none is, giving one of 273.
+        let cleanup = |n: usize| {
+            let mut bytes = vec![0u8; n];
+            bytes[n - 2] = 2;
+            bytes
+        };
+        let other = |n: usize| vec![0x11u8; n];
+        let read_as = |style: u8, packets: &[Packet<'_>]| {
             let mut b = header(1, 0, packets.len() as u16, style);
             let mut body = Vec::new();
             for (i, (bits, bytes)) in packets.iter().enumerate() {
@@ -2753,7 +2814,7 @@ mod tests {
                     h.bits(v, n);
                 }
                 body.extend(h.finish());
-                body.extend(std::iter::repeat_n(0x11, *bytes));
+                body.extend_from_slice(bytes);
             }
             tile_part(&mut b, 0, 1, &[], &body, 0);
             b.extend_from_slice(&[0xFF, 0xD9]);
@@ -2766,23 +2827,74 @@ mod tests {
                 .collect();
             (given(&tile, &cb), begins, cb.kind, cb.lblock)
         };
-        let read = |packets: &[(&[(u32, u32)], usize)]| read_as(mixed, packets);
+        let read = |packets: &[Packet<'_>]| read_as(mixed, packets);
         // One pass, a length of four bits that begins with a 0: an HT
         // cleanup pass. Its two refinement passes share a segment, in a
-        // length of five bits.
+        // length of five bits. T.800's passes read the same, one length a
+        // packet.
         assert_eq!(
             read(&[
-                (&[(0, 1), (0b10, 2), (5, 4)], 5),
-                (&[(0b10, 2), (0, 1), (3, 5)], 3)
+                (&[(0, 1), (0b10, 2), (5, 4)], cleanup(5)),
+                (&[(0b10, 2), (0, 1), (3, 5)], other(3))
             ]),
-            (vec![(5, 1, 0), (3, 2, 1)], vec![true, true], Kind::Ht, 4)
+            (
+                vec![(5, 1, 0), (3, 2, 1)],
+                vec![true, true],
+                Kind::Either,
+                4
+            )
+        );
+        // The same lengths over bytes no cleanup segment ends with: of
+        // T.800's passes, the two after them on their segment.
+        assert_eq!(
+            read(&[
+                (&[(0, 1), (0b10, 2), (5, 4)], other(5)),
+                (&[(0b10, 2), (0, 1), (3, 5)], other(3))
+            ]),
+            (
+                vec![(5, 1, 0), (3, 2, 1)],
+                vec![true, false],
+                Kind::Part1,
+                4
+            )
+        );
+        // Three passes after it are an HT code-block's in two segments,
+        // the refinement passes' and the next cleanup pass's: five bits
+        // and four, where T.800's three are in five.
+        assert_eq!(
+            read(&[
+                (&[(0, 1), (0b10, 2), (5, 4)], cleanup(5)),
+                (&[(0b1100, 4), (0, 1), (3, 5), (2, 4)], other(5))
+            ]),
+            (
+                vec![(5, 1, 0), (3, 2, 1), (2, 1, 1)],
+                vec![true, true, true],
+                Kind::Ht,
+                4
+            )
+        );
+        // And T.800's three, read as such where the first bytes told it
+        // for one of T.800's: one length of five bits, of 9 bytes here,
+        // which an HT code-block's two lengths would have read as 4 and
+        // as many as the next four bits said.
+        assert_eq!(
+            read(&[
+                (&[(0, 1), (0b10, 2), (5, 4)], other(5)),
+                (&[(0b1100, 4), (0, 1), (9, 5)], other(9))
+            ]),
+            (
+                vec![(5, 1, 0), (9, 3, 1)],
+                vec![true, false],
+                Kind::Part1,
+                4
+            )
         );
         // A length of three bits is no HT code-block's: T.800's passes,
         // and the two after them go on their segment.
         assert_eq!(
             read(&[
-                (&[(0, 1), (0, 1), (5, 3)], 5),
-                (&[(0b10, 2), (0, 1), (6, 4)], 6)
+                (&[(0, 1), (0, 1), (5, 3)], cleanup(5)),
+                (&[(0b10, 2), (0, 1), (6, 4)], other(6))
             ]),
             (
                 vec![(5, 1, 0), (6, 2, 1)],
@@ -2792,30 +2904,32 @@ mod tests {
             )
         );
         // Where every code-block is an HT one (Table A.3), the same bits
-        // are a cleanup pass's.
+        // are a cleanup pass's, whatever the bytes.
         assert_eq!(
-            read_as(block_style::HT, &[(&[(0, 1), (0, 1), (5, 3)], 5)]),
+            read_as(block_style::HT, &[(&[(0, 1), (0, 1), (5, 3)], other(5))]),
             (vec![(5, 1, 0)], vec![true], Kind::Ht, 3)
         );
         // Nor is a length that begins with a 1, here four passes' in six
         // bits, or one of a single byte.
         assert_eq!(
-            read(&[(&[(0b1101, 4), (0b10, 2), (37, 6)], 37)]),
+            read(&[(&[(0b1101, 4), (0b10, 2), (37, 6)], cleanup(37))]),
             (vec![(37, 4, 0)], vec![true], Kind::Part1, 4)
         );
         assert_eq!(
-            read(&[(&[(0, 1), (0b10, 2), (1, 4)], 1)]),
+            read(&[(&[(0, 1), (0b10, 2), (1, 4)], other(1))]),
             (vec![(1, 1, 0)], vec![true], Kind::Part1, 4)
         );
         // Three passes: an HT code-block's are a cleanup pass in four bits
         // and two refinement passes in five, and T.800's all three in
-        // five, the first four of them those the HT reading took.
+        // five, the first four of them those the HT reading took. The two
+        // readings part in the header's bits, and it is read as the HT
+        // code-block its length says, whatever its bytes.
         assert_eq!(
-            read(&[(&[(0b1100, 4), (0b10, 2), (5, 4), (3, 5)], 8)]),
+            read(&[(&[(0b1100, 4), (0b10, 2), (5, 4), (3, 5)], other(8))]),
             (vec![(5, 1, 0), (3, 2, 0)], vec![true, true], Kind::Ht, 4)
         );
         assert_eq!(
-            read(&[(&[(0b1100, 4), (0b10, 2), (0b10101, 5)], 21)]),
+            read(&[(&[(0b1100, 4), (0b10, 2), (0b10101, 5)], other(21))]),
             (vec![(21, 3, 0)], vec![true], Kind::Part1, 4)
         );
         // Passes of no bytes tell nothing, and are counted as T.800's
@@ -2823,15 +2937,32 @@ mod tests {
         // cleanup pass, or T.800's passes that go on their segment.
         assert_eq!(
             read(&[
-                (&[(0b10, 2), (0, 1), (0, 4)], 0),
-                (&[(0b10, 2), (0b10, 2), (6, 5)], 6)
+                (&[(0b10, 2), (0, 1), (0, 4)], Vec::new()),
+                (&[(0b10, 2), (0b10, 2), (6, 5)], cleanup(6))
             ]),
-            (vec![(0, 2, 0), (6, 2, 1)], vec![true, false], Kind::Ht, 4)
+            (
+                vec![(0, 2, 0), (6, 2, 1)],
+                vec![true, false],
+                Kind::Either,
+                4
+            )
         );
         assert_eq!(
             read(&[
-                (&[(0b10, 2), (0, 1), (0, 4)], 0),
-                (&[(0b10, 2), (0, 1), (6, 4)], 6)
+                (&[(0b10, 2), (0, 1), (0, 4)], Vec::new()),
+                (&[(0b10, 2), (0b10, 2), (6, 5)], other(6))
+            ]),
+            (
+                vec![(0, 2, 0), (6, 2, 1)],
+                vec![true, false],
+                Kind::Part1,
+                4
+            )
+        );
+        assert_eq!(
+            read(&[
+                (&[(0b10, 2), (0, 1), (0, 4)], Vec::new()),
+                (&[(0b10, 2), (0, 1), (6, 4)], cleanup(6))
             ]),
             (
                 vec![(0, 2, 0), (6, 2, 1)],

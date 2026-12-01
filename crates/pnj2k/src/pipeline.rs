@@ -40,7 +40,7 @@ use crate::codestream::{Rect, block_style};
 use crate::error::Warnings;
 use crate::limits::grow_exact;
 use crate::tier1::{self, Block, Faults};
-use crate::tile::{Band, CodeBlock, Contribution, Orient, Tile};
+use crate::tile::{Band, CodeBlock, Contribution, Kind, Orient, Tile, part1_style};
 use crate::transform::kernels::{self, Across, FIX, K};
 use crate::transform::{reflect, vector};
 use crate::{Error, Warning};
@@ -498,9 +498,15 @@ pub(crate) fn decode_block(
 
 /// Decodes code-block `cb` of `band`, of `planes` bit-planes, from the
 /// contributions `gather` holds of it.
+///
+/// One that may be of [either](Kind::Either) kind is decoded as an HT
+/// code-block, and where its bytes are not one's, as T.800's passes in one
+/// codeword segment: what T.814 A.4's NOTE tells the two apart by. Its
+/// headers read the same either way, so the second decode is of the same
+/// passes and bytes.
 fn decode_gathered(
     t1: &mut tier1::Decoder,
-    gather: &[Contribution],
+    gather: &mut [Contribution],
     input: &Input<'_>,
     band: &Band,
     cb: &CodeBlock,
@@ -518,7 +524,43 @@ fn decode_gathered(
     let faults = t1.decode(input.data, &blk);
     #[cfg(test)]
     BLOCKS_DECODED.with(|n| n.set(n.get() + 1));
+    if cb.kind == Kind::Either && faults.damaged {
+        return decode_as_part1(t1, gather, input, band, cb, planes, style);
+    }
     faults
+}
+
+/// Decodes again, as T.800's passes, a code-block of [either](Kind::Either)
+/// kind whose bytes did not decode as an HT code-block.
+///
+/// T.800's passes of such a tile-component are never terminated between
+/// (T.814 A.4): one codeword segment, whatever the HT reading began. Such
+/// code-blocks are few, and this is kept out of every other's way: the
+/// generic decoder takes it, which decodes every style and size, so that
+/// [`decode_gathered`] calls the decoder it calls for every block once.
+#[cold]
+#[inline(never)]
+fn decode_as_part1(
+    t1: &mut tier1::Decoder,
+    gather: &mut [Contribution],
+    input: &Input<'_>,
+    band: &Band,
+    cb: &CodeBlock,
+    planes: u32,
+    style: u8,
+) -> Faults {
+    for c in gather.iter_mut().skip(1) {
+        c.new_segment = false;
+    }
+    let blk = Block {
+        width: cb.rect.width(),
+        height: cb.rect.height(),
+        orient: band.orient,
+        style: part1_style(style),
+        planes,
+        contributions: gather,
+    };
+    t1.decode_generic(input.data, &blk)
 }
 
 /// The bit-planes code-block `cb` of `band` codes under a region-of-interest
@@ -587,6 +629,12 @@ impl Needs {
             let bytes = tier1::ht::copy_room(self.bytes);
             let fast = tier1::ht::goes_fast(w, h, planes);
             room.add_ht(w, h, bytes, self.segments, fast);
+            // One that may be of either kind is decoded again as T.800's
+            // passes, in one segment and by the generic decoder, where its
+            // bytes are no HT code-block's.
+            if cb.kind == Kind::Either {
+                room.add(w, h, self.bytes, 1, false);
+            }
             return;
         }
         let fast = tier1::goes_fast(w, h, style, planes, self.one_segment);

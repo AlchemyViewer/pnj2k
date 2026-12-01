@@ -224,7 +224,11 @@ pub(crate) const NONE: u32 = u32::MAX;
 /// An HT code-block's passes before its first HT cleanup pass are
 /// placeholders, which hold no bytes (T.814 B.1), so until a segment holds
 /// some there is nothing to tell. In a tile-component of both kinds of
-/// code-block the same segment tells which this one is.
+/// code-block the same segment tells which this one is, as far as a packet
+/// header can: T.814 A.4 has an HT code-block's first length begin with a
+/// 0, in more than three bits, and asks nothing of the lengths of T.800's
+/// code-blocks, which may be written so too. Its NOTE leaves the rest to
+/// the bytes: what fails as an HT code-block may be one of T.800's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// No segment of it has held bytes. Of T.800's code-blocks alone,
@@ -235,6 +239,28 @@ pub(crate) enum Kind {
     Ht,
     /// It was one of T.800's passes, in a tile-component of both kinds.
     Part1,
+    /// Its lengths are an HT code-block's, in a tile-component of both
+    /// kinds, and every packet's so far read the same as T.800's passes in
+    /// one segment: the same bits, passes and bytes. Its first bytes end
+    /// as an HT cleanup segment does, or it was told for one of T.800's as
+    /// they were read. It is read on and decoded as an HT code-block, and
+    /// as one of T.800's where its bytes do not decode as one.
+    Either,
+}
+
+impl Kind {
+    /// Whether a code-block's segments lie as an HT code-block's do
+    /// (T.814 B.2).
+    pub(crate) fn lies_as_ht(self) -> bool {
+        matches!(self, Self::Ht | Self::Either)
+    }
+}
+
+/// The flags T.800's code-blocks are decoded under in a tile-component of
+/// code-block style `style` that holds both kinds (T.814 Table A.4).
+pub(crate) fn part1_style(style: u8) -> u8 {
+    use crate::codestream::block_style::{HT, MIXED};
+    style & !(HT | MIXED)
 }
 
 impl CodeBlock {
@@ -242,13 +268,14 @@ impl CodeBlock {
     /// tile-component's `style`: where that allows both kinds of
     /// code-block (T.814 Table A.4), the flags of its own kind. One no
     /// segment of bytes has told the kind of holds none, as an HT
-    /// code-block of placeholder passes does.
+    /// code-block of placeholder passes does; one that may be of
+    /// [either](Kind::Either) kind is an HT code-block first.
     pub(crate) fn style(&self, style: u8) -> u8 {
         use crate::codestream::block_style::{HT, MIXED, VCAUSAL};
         if style & MIXED == 0 {
             style
         } else if self.kind == Kind::Part1 {
-            style & !(HT | MIXED)
+            part1_style(style)
         } else {
             style & (HT | VCAUSAL)
         }

@@ -382,6 +382,30 @@ In lenient mode:
   bytes before it count as Part 1's, and a code-block that no segment of
   bytes tells the kind of decodes to zeros, as an HT code-block of
   placeholder passes does.
+
+  A.4 asks that length of an HT code-block and nothing of Part 1's, whose
+  length may be written in more bits than it needs (T.800 B.10.7.1) and
+  so read as an HT code-block's; its NOTE has the bytes tell them apart.
+  Where such a length's passes end with what would be the cleanup pass,
+  the packet's header reads the same either way, and the bytes are looked
+  at as the packet is read: an HT cleanup segment's last two give a length
+  within it (T.814 7.1.1), and bytes that give none are Part 1's passes,
+  read and decoded as such from there on.
+
+  Bytes that do give one are decoded as an HT code-block, and where that
+  fails (the damage listed above), as Part 1's passes in one segment, with
+  no warning. Such a code-block's later packets are read as an HT
+  code-block's, which misreads Part 1's where one holds passes an HT
+  code-block has in two segments; and bytes of Part 1's that also decode
+  as an HT code-block are taken for one. T.814 gives no way to tell
+  either.
+
+  Where passes follow what would be the cleanup pass, in the packet of
+  the first bytes, the two readings are of different header bits there,
+  and the code-block is read as the HT code-block its length says, as
+  T.804's decoder reads it: Part 1's written so, with more bits than its
+  length needs and its first bytes in passes that do not end a bit-plane,
+  is misread. One written in the fewest bits never is.
 - **Colour transforms.** Where the three components a colour transform
   joins differ in their samples, in number or in place on the reference
   grid, or in wavelet, or the image has fewer than three, the transform is
