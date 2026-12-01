@@ -106,6 +106,10 @@ pub(crate) struct Ops<T: 'static> {
     /// already, into the line: the steps, the odd samples restored, and
     /// the halves interleaved ([`kernels::across`]).
     pub(crate) across: fn(Isa, &mut [T], &mut [T], &mut [T], &Across),
+    /// Synthesises lines horizontally as `across` does each, in one call:
+    /// line `i`'s halves at samples `i * half..(i + 1) * half` of the two
+    /// buffers, the lines end to end in the output ([`Level`] held whole).
+    pub(crate) across_lines: AcrossLines<T>,
     /// Dequantises a sample of the generic decoder: its magnitude at twice
     /// its value, its sign, and the factor, as `transfer` does.
     pub(crate) sample: fn(u64, bool, f32) -> T,
@@ -119,6 +123,10 @@ pub(crate) struct Ops<T: 'static> {
 
 /// A lifting step: a line updated from the sum of two others.
 pub(crate) type Step<T> = fn(Isa, &mut [T], &[T], &[T]);
+
+/// Lines synthesised horizontally at once ([`Ops::across_lines`]): their
+/// halves, the samples of each line's, and the lines.
+pub(crate) type AcrossLines<T> = fn(Isa, &mut [T], &mut [T], usize, &mut [T], &Across);
 
 fn sample_rev_i16(m: u64, neg: bool, _: f32) -> i16 {
     let v = (m >> 1).min(i16::MAX as u64) as i16;
@@ -147,6 +155,7 @@ pub(crate) static REV_I16: Ops<i16> = Ops {
     scale: |_, _, _| {},
     transfer: vector::transfer_rev_i16,
     across: vector::across_rev_i16,
+    across_lines: vector::across_rev_i16_lines,
     sample: sample_rev_i16,
     lone: halve_i16,
     odd_half: false,
@@ -179,6 +188,25 @@ pub(crate) static REV_I32: Ops<i32> = Ops {
             kernels::interleave,
         );
     },
+    across_lines: |_, lo, hi, half, out, plan| {
+        let len = out.len() / (lo.len() / half);
+        let lines = lo.chunks_exact_mut(half).zip(hi.chunks_exact_mut(half));
+        for ((lo, hi), out) in lines.zip(out.chunks_exact_mut(len)) {
+            kernels::across(
+                lo,
+                hi,
+                out,
+                plan,
+                2,
+                |s, x, a, b| match s {
+                    0 => kernels::rev_update_i32(x, a, b),
+                    _ => kernels::rev_predict_i32(x, a, b),
+                },
+                |_| {},
+                kernels::interleave,
+            );
+        }
+    },
     sample: sample_rev_i32,
     lone: halve_i32,
     odd_half: false,
@@ -195,6 +223,7 @@ pub(crate) static IRR_I16: Ops<i16> = Ops {
     scale: vector::scale_i16,
     transfer: vector::transfer_i16,
     across: vector::across_fix,
+    across_lines: vector::across_fix_lines,
     sample: kernels::dequantise_i16,
     lone: same,
     odd_half: true,
@@ -211,6 +240,7 @@ pub(crate) static IRR_F32: Ops<f32> = Ops {
     scale: vector::scale_f32,
     transfer: vector::transfer_f32,
     across: vector::across_f32,
+    across_lines: vector::across_f32_lines,
     sample: kernels::dequantise_f32,
     lone: same,
     odd_half: false,
@@ -222,6 +252,18 @@ thread_local! {
     /// Code-blocks Tier-1 has decoded on this thread, for tests of what a
     /// decode skips.
     pub(crate) static BLOCKS_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether chains laid out on this thread keep a ring at every level,
+    /// for tests that compare levels held whole with rings.
+    pub(crate) static RING_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether chains keep a ring at every level ([`RING_ONLY`]): never outside
+/// tests.
+fn ring_only() -> bool {
+    #[cfg(test)]
+    return RING_ONLY.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 /// Samples reserved before each half-line: at least [`MARGIN`], and what
@@ -244,6 +286,19 @@ const RING: usize = 8;
 /// whatever order lines are asked for; a line lifted again would take
 /// neighbours already past the step it needs.
 const DEEP_RING: usize = 32;
+
+/// The most samples of a level synthesised whole: every line held at once,
+/// rather than a ring of [`RING`] lines brought through the lifting steps one
+/// at a time, which on short lines costs more in calls and bookkeeping than
+/// the arithmetic does.
+const WHOLE: u64 = 128 * 128;
+
+/// Whether a level synthesising `rect` may hold every line ([`WHOLE`]); not
+/// for a window that starts below the resolution's first line, which asks
+/// for lines from the last down ([`DEEP_RING`]).
+fn may_hold_whole(rect: Rect, deep: bool) -> bool {
+    !deep && rect.area() <= WHOLE
+}
 
 /// Returns the ring size for a level of `height` lines. Uses [`RING`], or
 /// [`DEEP_RING`] when a window starts below the first line. The size is
@@ -284,11 +339,20 @@ pub(crate) fn chain_struct_bytes(levels: u8) -> u64 {
 
 /// The samples a level synthesising the resolution `rect` holds in its
 /// ring, `deep` where the decode asks for a window, and in each of the two
-/// halves it lifts a line in; its samples are of `size` bytes.
+/// halves it lifts a line in; its samples are of `size` bytes. A level small
+/// enough to hold every line ([`WHOLE`]) is counted at the most of the ring
+/// and every line, and with each line's halves beside its own, whatever
+/// `deep` says: a decode's budget knows its region, not where each level's
+/// window starts ([`may_hold_whole`]).
 pub(crate) fn level_samples(rect: Rect, deep: bool, size: usize) -> (u64, u64) {
-    let w = u64::from(rect.width());
-    let ring = ring_slots(rect.height(), deep) as u64 * ring_stride(w, size) + ring_lead(size);
-    (ring, PAD as u64 + w.div_ceil(2) + TRAIL as u64)
+    let (w, h) = (u64::from(rect.width()), u64::from(rect.height()));
+    let mut ring = ring_slots(rect.height(), deep) as u64 * ring_stride(w, size);
+    let mut half = PAD as u64 + w.div_ceil(2) + TRAIL as u64;
+    if may_hold_whole(rect, false) {
+        ring = ring.max(h * w);
+        half *= 1 + h;
+    }
+    (ring + ring_lead(size), half)
 }
 
 /// What decoding a tile-component's code-blocks needs, a strip at a time
@@ -825,6 +889,12 @@ struct Level<T> {
     stage: [u8; DEEP_RING],
     lo: Vec<T>,
     hi: Vec<T>,
+    /// Held whole, every line's halves, [`line_half`](Self::line_half)
+    /// samples each, in the order of the lines' slots.
+    lo_lines: Vec<T>,
+    hi_lines: Vec<T>,
+    /// The samples of each line's halves in `lo_lines` and `hi_lines`.
+    line_half: usize,
     /// The factor lines from the level below take as they enter.
     below_factor: f32,
     /// The columns a decode needs of this level's lines; only they are
@@ -835,6 +905,14 @@ struct Level<T> {
     margins: [[(usize, usize); 2 * MARGIN as usize]; 2],
     /// Where a line's steps run in the halves.
     across: Across,
+    /// Whether the level holds every line, each a line's width after the
+    /// last, the even lines first and then the odd ([`WHOLE`]), and is
+    /// synthesised whole the first time a line of it is asked for.
+    whole: bool,
+    /// The even lines of a level held whole.
+    evens: usize,
+    /// Whether a level held whole has been synthesised.
+    done: bool,
 }
 
 impl<T: Lane> Level<T> {
@@ -844,13 +922,25 @@ impl<T: Lane> Level<T> {
         below_factor: f32,
         cols: (u32, u32),
         slots: usize,
+        whole: bool,
     ) -> Result<(), Error> {
         self.rect = rect;
         self.cols = cols;
-        self.slots = slots;
         self.width = rect.width() as usize;
+        self.whole = whole;
+        self.done = false;
         let size = size_of::<T>();
-        self.stride = ring_stride(self.width as u64, size) as usize;
+        // Held whole, the lines lie end to end, so that a lifting step runs
+        // over all it updates at once.
+        if whole {
+            self.slots = rect.height() as usize;
+            self.stride = self.width;
+            self.evens = (rect.y1.div_ceil(2) - rect.y0.div_ceil(2)) as usize;
+        } else {
+            self.slots = slots;
+            self.stride = ring_stride(self.width as u64, size) as usize;
+        }
+        let slots = self.slots;
         let lead = ring_lead(size) as usize;
         grow_exact(&mut self.ring, slots * self.stride + lead, T::default())?;
         // The samples to the next cache line from where the ring's memory
@@ -859,6 +949,11 @@ impl<T: Lane> Level<T> {
         let half = PAD + self.width.div_ceil(2) + TRAIL;
         grow_exact(&mut self.lo, half, T::default())?;
         grow_exact(&mut self.hi, half, T::default())?;
+        self.line_half = half;
+        if self.by_lines() {
+            grow_exact(&mut self.lo_lines, slots * half, T::default())?;
+            grow_exact(&mut self.hi_lines, slots * half, T::default())?;
+        }
         self.held = [u32::MAX; DEEP_RING];
         self.stage = [0; DEEP_RING];
         self.below_factor = below_factor;
@@ -959,8 +1054,23 @@ impl<T: Lane> Level<T> {
         self.base + slot * self.stride
     }
 
+    /// Whether a level held whole is synthesised horizontally all its lines
+    /// at once: those of two samples and more, two lines and more.
+    fn by_lines(&self) -> bool {
+        self.whole && self.width >= 2 && self.rect.height() >= 2
+    }
+
     /// The ring slot line `y` takes; the ring's lines are a power of two.
+    /// Held whole, the slot of each line: the even lines first, then the odd.
     fn slot(&self, y: u32) -> usize {
+        if self.whole {
+            let half = (y / 2) as usize;
+            return if y.is_multiple_of(2) {
+                half - self.rect.y0.div_ceil(2) as usize
+            } else {
+                self.evens + half - (self.rect.y0 / 2) as usize
+            };
+        }
         y as usize & (self.slots - 1)
     }
 
@@ -988,6 +1098,48 @@ impl<T: Lane> Level<T> {
         } else {
             ops.steps.len() as u8 - u8::from(y.is_multiple_of(2))
         }
+    }
+
+    /// Synthesises every line of a level held whole horizontally from the
+    /// halves gathered for it, as [`horizontal`](Self::horizontal) does one:
+    /// the even lines' low-pass halves scaled where they came from the level
+    /// below (`from_below`), each line's margins, then every line at once.
+    fn horizontal_lines(&mut self, from_below: bool, ops: &Ops<T>, level: Isa) {
+        let half = self.line_half;
+        let lines = self.rect.height() as usize;
+        #[expect(
+            clippy::float_cmp,
+            reason = "a level with nothing to scale by is given exactly 1.0"
+        )]
+        if from_below && self.below_factor != 1.0 && self.evens > 0 {
+            // Each even line's whole half: the samples [`load`] scales, and
+            // spare samples past the margins, which no result depends on.
+            (ops.scale)(
+                level,
+                &mut self.lo_lines[..self.evens * half],
+                self.below_factor,
+            );
+        }
+        for (lo, hi) in self.lo_lines[..lines * half]
+            .chunks_exact_mut(half)
+            .zip(self.hi_lines[..lines * half].chunks_exact_mut(half))
+        {
+            for &(to, from) in &self.margins[0] {
+                lo[to] = lo[from];
+            }
+            for &(to, from) in &self.margins[1] {
+                hi[to] = hi[from];
+            }
+        }
+        let out = &mut self.ring[self.base..self.base + lines * self.width];
+        (ops.across_lines)(
+            level,
+            &mut self.lo_lines[..lines * half],
+            &mut self.hi_lines[..lines * half],
+            half,
+            out,
+            &self.across,
+        );
     }
 
     /// Synthesises a line horizontally from its low-pass half `lo` and
@@ -1086,7 +1238,13 @@ impl<T: Lane> Chain<T> {
             + self
                 .levels
                 .iter()
-                .map(|l| held(&l.ring) + held(&l.lo) + held(&l.hi))
+                .map(|l| {
+                    held(&l.ring)
+                        + held(&l.lo)
+                        + held(&l.hi)
+                        + held(&l.lo_lines)
+                        + held(&l.hi_lines)
+                })
                 .sum::<u64>()
             + self
                 .strips
@@ -1179,7 +1337,12 @@ impl<T: Lane> Chain<T> {
             }
             let below = if r == 1 { 1.0 } else { he * ve };
             let slots = ring_slots(level.rect.height(), deep);
-            self.levels[r - 1].setup(level.rect, below as f32, cols[r], slots)?;
+            // Small and needed whole, the level holds every line.
+            let whole = may_hold_whole(rect, deep)
+                && !ring_only()
+                && rows[r] == (rect.y0, rect.y1)
+                && cols[r] == (rect.x0, rect.x1);
+            self.levels[r - 1].setup(level.rect, below as f32, cols[r], slots, whole)?;
         }
         Ok(())
     }
@@ -1257,8 +1420,132 @@ fn pull<T: Lane>(
     ops: &Ops<T>,
     ctx: &mut Ctx<'_>,
 ) -> Result<usize, Error> {
+    if levels[j].whole {
+        if !levels[j].done {
+            synthesise_whole(levels, strips, j, ops, ctx)?;
+        }
+        return Ok(levels[j].slot(y));
+    }
     let stage = levels[j].last_stage(y, ops);
     ensure(levels, strips, j, i64::from(y), stage, ops, ctx)
+}
+
+/// Synthesises level `j`, which holds every line, whole: each line loaded
+/// and synthesised horizontally, then each lifting step over every line it
+/// updates. This is what [`ensure`] gives each line, the steps taken in
+/// another order: a step reads only lines no step between changes.
+fn synthesise_whole<T: Lane>(
+    levels: &mut [Level<T>],
+    strips: &mut [Strip<T>],
+    j: usize,
+    ops: &Ops<T>,
+    ctx: &mut Ctx<'_>,
+) -> Result<(), Error> {
+    let rect = levels[j].rect;
+    if levels[j].by_lines() {
+        for y in rect.y0..rect.y1 {
+            gather(levels, strips, j, y, ops, ctx)?;
+        }
+        levels[j].horizontal_lines(j > 0, ops, ctx.level);
+    } else {
+        for y in rect.y0..rect.y1 {
+            load(levels, strips, j, y, ops, ctx)?;
+        }
+    }
+    let lv = &mut levels[j];
+    lift_whole(lv, ops, ctx.level);
+    lv.done = true;
+    Ok(())
+}
+
+/// Gathers the halves of line `y` of level `j`, held whole, from the level
+/// below or the subbands into its slot's halves, as [`load`] gathers them
+/// into the level's.
+fn gather<T: Lane>(
+    levels: &mut [Level<T>],
+    strips: &mut [Strip<T>],
+    j: usize,
+    y: u32,
+    ops: &Ops<T>,
+    ctx: &mut Ctx<'_>,
+) -> Result<(), Error> {
+    let (below, rest) = levels.split_at_mut(j);
+    let lv = &mut rest[0];
+    let at = lv.slot(y) * lv.line_half;
+    let v = y / 2;
+    let (lw, hw) = lv.halves();
+    let lo = at + PAD + lw.start..at + PAD + lw.end;
+    let hi = at + PAD + hw.start..at + PAD + hw.end;
+    let (strips_low, own) = strips.split_at_mut(1 + 3 * j);
+    if y.is_multiple_of(2) {
+        if j == 0 {
+            strips_low[0].copy(v, lw, &mut lv.lo_lines[lo], ops, ctx)?;
+        } else {
+            let s = pull(below, strips_low, j - 1, v, ops, ctx)?;
+            lv.lo_lines[lo].copy_from_slice(&below[j - 1].line(s)[lw]);
+        }
+        own[0].copy(v, hw, &mut lv.hi_lines[hi], ops, ctx)?;
+    } else {
+        own[1].copy(v, lw, &mut lv.lo_lines[lo], ops, ctx)?;
+        own[2].copy(v, hw, &mut lv.hi_lines[hi], ops, ctx)?;
+    }
+    Ok(())
+}
+
+/// The lifting steps of a level held whole, each over the lines it
+/// updates at once ([`ensure`]'s steps for every line). A line of one
+/// parity is updated from the lines either side of it, of the other
+/// parity, reflected into the level at its first and last lines.
+fn lift_whole<T: Lane>(lv: &mut Level<T>, ops: &Ops<T>, level: Isa) {
+    let (y0, y1) = (lv.rect.y0, lv.rect.y1);
+    if y1 - y0 < 2 || lv.width == 0 {
+        return;
+    }
+    let w = lv.width;
+    let evens = lv.evens;
+    let odds = (y1 - y0) as usize - evens;
+    let lines = &mut lv.ring[lv.base..lv.base + (evens + odds) * w];
+    let (even, odd) = lines.split_at_mut(evens * w);
+    for (s, step) in ops.steps.iter().enumerate() {
+        // The first and third steps update the even lines, the second and
+        // fourth the odd.
+        let (updated, from) = if s % 2 == 0 {
+            (&mut *even, &*odd)
+        } else {
+            (&mut *odd, &*even)
+        };
+        let (n, m) = (updated.len() / w, from.len() / w);
+        // The lines either side of updated line k are lines k - 1 and k of
+        // the other parity where the updated lines start the level, else k
+        // and k + 1; reflected, the first and last are taken twice.
+        let first = y0.is_multiple_of(2) == (s % 2 == 0);
+        let (before, after) = if first { (-1, 0) } else { (0, 1) };
+        let at = |i: isize| i.clamp(0, m as isize - 1) as usize * w;
+        // Those whose neighbours are both inside the level, at once.
+        let lo = usize::from(first);
+        let hi = n.min((m as isize - after) as usize).max(lo);
+        if hi > lo {
+            let a = at(lo as isize + before);
+            let b = at(lo as isize + after);
+            let len = (hi - lo) * w;
+            step(
+                level,
+                &mut updated[lo * w..hi * w],
+                &from[a..a + len],
+                &from[b..b + len],
+            );
+        }
+        // The rest one at a time.
+        for k in (0..lo).chain(hi..n) {
+            let (a, b) = (at(k as isize + before), at(k as isize + after));
+            step(
+                level,
+                &mut updated[k * w..(k + 1) * w],
+                &from[a..a + w],
+                &from[b..b + w],
+            );
+        }
+    }
 }
 
 /// Brings line `y` of level `j`, reflected into the level, to `stage`
@@ -1343,8 +1630,10 @@ fn load<T: Lane>(
     let (below, rest) = levels.split_at_mut(j);
     let lv = &mut rest[0];
     let slot = lv.slot(y);
-    lv.held[slot] = y;
-    lv.stage[slot] = 0;
+    if !lv.whole {
+        lv.held[slot] = y;
+        lv.stage[slot] = 0;
+    }
     let v = y / 2;
     // The samples of each half the level's columns need.
     let (lw, hw) = lv.halves();

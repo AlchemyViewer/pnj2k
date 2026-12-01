@@ -302,6 +302,18 @@ neighbours advance to the previous stage. A `Chain` owns all strips and
 levels for a tile-component and returns lines in order at the requested
 resolution. Higher resolutions are not decoded or constructed.
 
+A level of at most 128 by 128 samples, every line and column of which the
+decode needs, holds every line instead of a ring: the even lines and then
+the odd, each a line's width after the last. The first line asked of it
+synthesises the level whole. Every line's halves are gathered, then
+synthesised horizontally under one dispatch, then each lifting step runs
+under one dispatch over every line it updates, the first and last lines
+taking their reflected neighbours one at a time. Its samples are the
+ring's: each step reads only lines that no step between changes. On short
+lines the calls and bookkeeping of lifting a line at a time cost more than
+the arithmetic, so small textures and the low resolutions of a streamed
+texture's first steps decode in less time.
+
 For `DecodeRequest::region`, the chain returns only the window's lines.
 Each level synthesises the columns needed by the level above, extending
 four positions on either side for lifting. Strips decode only the
@@ -679,7 +691,9 @@ Before allocating samples, `max_decoded_bytes` accounts for:
 - Output pixels or planes, including caller-supplied buffers, working
   planes and plane lists.
 - One transform chain per component and sample type. Each strip holds a
-  row of code-blocks; each level holds its ring and half-lines. Capacities
+  row of code-blocks; each level holds its ring and half-lines, and a
+  level small enough to be held whole every line and each line's halves.
+  Capacities
   follow the largest tile that needs that component and sample type, using
   each tile's own dimensions and levels. Header-only path selection matches
   actual decoding, with colour-transform components using the widest of

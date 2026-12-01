@@ -270,6 +270,86 @@ proptest! {
     }
 }
 
+/// The lines a chain laid out for `setup` with `ops` gives from `value`'s
+/// subbands, its levels holding a ring each where `ring`, else as their
+/// size allows.
+fn lines_of<T: Lane>(
+    tile: &Tile,
+    setup: &Setup<'_>,
+    ops: &Ops<T>,
+    fixed: bool,
+    ring: bool,
+    value: &impl Fn(usize, usize) -> T,
+) -> Vec<Vec<T>> {
+    RING_ONLY.with(|r| r.set(ring));
+    let mut c = Chain::default();
+    let laid = c.setup(setup, ops, fixed);
+    RING_ONLY.with(|r| r.set(false));
+    laid.unwrap();
+    // Each way is the one asked for: no level whole in a ring, and over
+    // the whole resolution every level whole, none past 48 a side.
+    let levels = &c.levels[..c.level_count];
+    if ring {
+        assert!(
+            levels.iter().all(|l| !l.whole),
+            "a level held whole in a ring"
+        );
+    } else if c.window == c.rect {
+        assert!(
+            levels.iter().all(|l| l.whole),
+            "a small level not held whole"
+        );
+    }
+    fill(&mut c, 0.5, |k, i, _| value(k, i));
+    let mut lines = Vec::new();
+    run(tile, &mut c, ops, |_, line| lines.push(line.to_vec()));
+    lines
+}
+
+/// Whether levels held whole and rings give the same lines from the same
+/// subbands, in a window of the case's resolution.
+fn whole_matches_ring<T: Lane + PartialEq>(
+    tile: &Tile,
+    setup: &Setup<'_>,
+    ops: &Ops<T>,
+    fixed: bool,
+    value: impl Fn(usize, usize) -> T,
+) -> bool {
+    lines_of(tile, setup, ops, fixed, true, &value)
+        == lines_of(tile, setup, ops, fixed, false, &value)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    /// A level held whole gives the samples a ring of lines gives, in every
+    /// sample type, over the whole resolution and over a window that cuts
+    /// its right and bottom off, where levels held whole and rings meet.
+    #[test]
+    fn levels_held_whole_give_the_rings_lines(case in cases(), cut in 0u32..4) {
+        for reversible in [true, false] {
+            let tile = layout(&case, reversible);
+            let top = case.levels - case.reduce;
+            let full = tile.comp_resolutions(0)[usize::from(top)].rect;
+            let window = Rect {
+                x1: full.x1.saturating_sub(cut).max(full.x0 + 1).min(full.x1),
+                y1: full.y1.saturating_sub(cut / 2).max(full.y0 + 1).min(full.y1),
+                ..full
+            };
+            let setup = Setup { tile: &tile, comp: 0, top, window, precision: 8, roi: 0, style: 0 };
+            let (bands, _) = reference::<i32>(&tile, usize::from(top), case.seed, 300, |v| v);
+            let v = |k: usize, i: usize| bands[k][i];
+            if reversible {
+                prop_assert!(whole_matches_ring(&tile, &setup, &REV_I16, false, |k, i| v(k, i) as i16), "{case:?}");
+                prop_assert!(whole_matches_ring(&tile, &setup, &REV_I32, false, v), "{case:?}");
+            } else {
+                prop_assert!(whole_matches_ring(&tile, &setup, &IRR_I16, true, |k, i| (v(k, i) * 40) as i16), "{case:?}");
+                prop_assert!(whole_matches_ring(&tile, &setup, &IRR_F32, false, |k, i| v(k, i) as f32), "{case:?}");
+            }
+        }
+    }
+}
+
 /// An 8-bit image, centred on zero, over a case's area: noise, or a smooth
 /// picture with a full-contrast checkerboard in one corner.
 fn picture(case: &Case, noise: bool) -> Vec<f64> {
