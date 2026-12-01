@@ -781,13 +781,19 @@ gives the block's bit-plane count.
 
 Tier-1 shares the context words' windows and signs, and the tables, with
 the specialised decoder, and keeps per-row refinement and visit bits in
-the words too, scanning 16 of them at a time for columns with work. Its
+the words too. A pass of the arithmetic encoder takes 16 of them at a
+time and makes, in vectors, a map of the samples it is to code, a bit a
+sample in the order of the scan, and goes from one set bit to the next;
+a significance propagation pass adds to the map the samples that one
+coded in those 16 columns gives a significant neighbour. The encoder's
 contexts hold Qe beside their state as the decoder's do, and a decision
 is coded with no branch on the symbol, on the exchange of the
 sub-intervals or on renormalisation: the one branch is on whether the
 shift fills the byte in hand. Each kind of pass is a function of its own,
-with the encoder's registers in a local. A cleanup pass finds, with the
-same vectors and the samples' own bits, the columns that have nothing
+with the encoder's registers in a local, and with them what the pass
+reads of the block and its distortion sums: a store through the words
+could otherwise change any of those. A cleanup pass finds first, from the
+words and the samples' own bits, the columns that have nothing
 significant in or around them and no bit of the plane: each codes one
 run-length decision of 0, and as many of a run of them as cannot
 renormalise are one step of the arithmetic encoder. MQ register snapshots
