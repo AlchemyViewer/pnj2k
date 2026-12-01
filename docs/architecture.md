@@ -899,9 +899,9 @@ one thread.
 Resizing and the fill under alpha, the layers' allocation and the writing
 of packets and markers stay on the caller's thread, and so do the rows of
 planar components and the sweep that measures a region of interest's
-shift. On sixteen threads the allocation is the largest part of an
-encode under the preset: its search sizes every layer some hundred
-times.
+shift. On sixteen threads the allocation is a fifth to a third of an
+encode under the preset; the code-blocks are two fifths to a half of a
+texture's, and the wavelet half of a photograph's.
 
 A block of 32-bit magnitudes, at most 64 samples a side and 30 bits deep
 with its fraction bits, is coded by the passes of `ht/fast.rs`, which put
@@ -1058,6 +1058,28 @@ between layers. It sizes the main and tile-part headers, length-marker
 segments and packet headers exactly, including empty packets, by running
 the tag trees and length codes as written. A bounded fill then tries each
 block's next hull point, steepest first, retaining points that fit.
+
+A search sizes its layer some 17 times, and the fill up to 64 more, so a
+texture's layers are sized about 160 times under the preset and a
+photograph's 200 to 290.
+Most of a sizing's packets come out as they did at the sizing before. A
+packet is a function of what its blocks take, the layer, its precinct's
+earlier packets and the points the fill forced on its blocks, and a T.800
+code-block takes the same points at every threshold between two slopes
+of its hull. So each precinct keeps what its packet came to the last two
+times it was sized, each with the thresholds over which none of its
+blocks takes otherwise, and a trial sizing within those takes the bytes
+kept and sizes nothing of that precinct. Of the blocks a trial sizing
+goes through, a fifth to a third are in precincts sized again. A fill's
+trial sizes its block's precinct again, and puts back what was kept
+where the point is not kept. A precinct of HT code-blocks, whose sets
+are chosen by their error as well as their slope, is sized every time.
+A sizing that reuses packets is counted against the allocation's steps
+as one that sizes every packet, and the search goes through the same
+thresholds, so every encode's bytes and every refusal are as they were.
+Bracketing the threshold from the hulls' bytes first would size fewer
+layers, but it would move where a search stops within its tolerance,
+and so the bytes.
 A quality cap, which a caller sets and no preset has, ends hulls at the
 slope corresponding to the image's unweighted error target, scaled for
 comparison with weighted slopes.

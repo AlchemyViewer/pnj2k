@@ -50,8 +50,24 @@
 //! layers. They are written in the order the progression gives once every
 //! layer is decided.
 //!
+//! A search sizes its layer at one threshold after another, and the fill
+//! at one threshold with one more point to a block each time, and most of
+//! a layer's packets come out of either the same as at the sizing before.
+//! A packet is a function of what its blocks take, the layer, the packets
+//! of its precinct's earlier layers and the points forced on its blocks,
+//! and a T.800 code-block takes the same over every threshold between two
+//! slopes of its hull. So each precinct keeps what its packet came to the
+//! last two times it was sized, the two ends a search closes in from, each
+//! with the thresholds over which none of its blocks takes otherwise
+//! ([`Sized`]), and a sizing within them takes the bytes it kept: no
+//! packet is sized again whose bytes could differ, and none is taken whose
+//! bytes could not. A precinct of HT code-blocks, whose
+//! choice of points turns on the threshold in other ways too, is sized
+//! every time.
+//!
 //! Every sizing of a layer takes a step for each code-block and each
-//! packet of the tiles allocated, and the allocator counts them: a search
+//! packet of the tiles allocated, however few of its packets it sizes
+//! again, and the allocator counts them: a search
 //! sizes its layer a few times to some tens, the fill up to 64 times
 //! more, and an allocation is made again where the packets' lengths and
 //! packed headers outgrow what was allowed for them. Steps past what the
@@ -99,6 +115,29 @@ impl State {
         self.sent.clone_from(&other.sent);
         self.inclusion.clone_from(&other.inclusion);
         self.zero_planes.clone_from(&other.zero_planes);
+    }
+}
+
+/// What a precinct's packet came to when last sized, and over which
+/// thresholds its blocks take what they took then.
+#[derive(Clone, Copy, Debug, Default)]
+struct Sized {
+    /// The committed state it was sized from ([`Allocator::era`]): 0 for
+    /// none.
+    era: u64,
+    layer: u16,
+    /// The thresholds `lo..hi` over which every block of the precinct takes
+    /// the points it took; empty for a precinct of HT code-blocks.
+    lo: u32,
+    hi: u32,
+    bytes: usize,
+}
+
+impl Sized {
+    /// Whether a sizing of layer `layer` at threshold `t` from the state of
+    /// `era` gives this packet's bytes.
+    fn holds(&self, era: u64, layer: u16, t: u16) -> bool {
+        self.era == era && self.layer == layer && (self.lo..self.hi).contains(&u32::from(t))
     }
 }
 
@@ -169,6 +208,20 @@ pub(crate) struct Allocator {
     /// The steps one sizing of a layer takes: the code-blocks and the
     /// packets of the tiles being allocated.
     sized: u64,
+    /// For each precinct of the tiles allocated, in the order a sizing
+    /// goes through them, what its packet came to the last two times it
+    /// was sized, the later first; the precinct of each of their blocks;
+    /// and the committed state the packets are sized from, counted up each
+    /// time it changes, from 1.
+    sizes: Vec<[Sized; 2]>,
+    precinct_of: Vec<u32>,
+    era: u64,
+    /// What each block of the packet being sized takes, in the order its
+    /// header gives them.
+    takes: Vec<(u8, u32)>,
+    /// Whether, for the tests, every sizing sizes every packet.
+    #[cfg(test)]
+    pub(crate) uncached: bool,
 }
 
 /// The fraction of a layer's bytes above its headers that a search may
@@ -650,6 +703,12 @@ impl Allocator {
         (lo, passes)
     }
 
+    /// The steps the last allocation took, for the tests.
+    #[cfg(test)]
+    pub(crate) fn work(&self) -> u64 {
+        self.work
+    }
+
     /// Counts `steps` of the allocation, refusing the encode once it has
     /// taken more than the image allows.
     fn spend(&mut self, steps: u64) -> Result<(), Error> {
@@ -775,6 +834,11 @@ impl Allocator {
             }
             let before = self.forced[i];
             self.forced[i] = k as u8;
+            // The block's precinct is sized again for it; where it is not
+            // kept, its packet is what it was.
+            let at = self.precinct_of[i] as usize;
+            let was = self.sizes[at];
+            self.sizes[at] = [Sized::default(); 2];
             // Adding passes can also grow packet headers. Measure the whole
             // layer before keeping a candidate that passed the payload-only
             // size check.
@@ -789,6 +853,7 @@ impl Allocator {
                 used = size;
             } else {
                 self.forced[i] = before;
+                self.sizes[at] = was;
             }
             tries += 1;
             // Each trial rebuilds packet headers. Bound that work even when
@@ -815,6 +880,15 @@ impl Allocator {
         self.spend(self.sized)?;
         self.block_base = first.blocks;
         self.tree_base = first.precinct_bands;
+        // What was sized is of another state, or another span.
+        self.era += 1;
+        self.sizes.clear();
+        self.sizes.try_reserve_exact(packets as usize)?;
+        self.sizes.resize(packets as usize, [Sized::default(); 2]);
+        self.precinct_of.clear();
+        self.precinct_of.try_reserve_exact(end - first.blocks)?;
+        self.precinct_of.resize(end - first.blocks, 0);
+        let mut at = 0u32;
         self.forced.clear();
         self.forced.try_reserve_exact(end - first.blocks)?;
         self.forced.resize(end - first.blocks, 0);
@@ -845,6 +919,7 @@ impl Allocator {
                         for y in 0..h {
                             for x in 0..w {
                                 let i = block_index(band, pb.bx0 + x, pb.by0 + y);
+                                self.precinct_of[i - first.blocks] = at;
                                 let b = &coded.blocks[i];
                                 if b.planes == 0 {
                                     continue;
@@ -876,41 +951,108 @@ impl Allocator {
                         }
                         st.zero_planes.push(zp);
                     }
+                    at += 1;
                 }
             }
         }
+        // The trial state is of the committed state's shape from here on,
+        // each precinct's part of it made the committed state's again
+        // before that precinct is sized ([`restore`](Self::restore)).
+        self.trial.copy_from(&self.committed);
         Ok(())
     }
 
     /// The bytes of layer `l`'s packets at threshold `t`. Where `commit`,
     /// the packets are written and the state moves on; otherwise a copy of
-    /// it is used and thrown away. Each call is a sizing of the layer, and
-    /// counts against what the image allows.
+    /// it is used and thrown away, and a precinct whose packet's bytes
+    /// hold from when it was last sized ([`Sized`]) is not sized again.
+    /// Each call is a sizing of the layer, and counts against what the
+    /// image allows as one that sized every packet.
     fn layer(&mut self, coded: &Coded, l: u16, t: u16, commit: bool) -> Result<usize, Error> {
         self.spend(self.sized)?;
-        let mut st = std::mem::take(&mut self.trial);
-        if commit {
-            std::mem::swap(&mut st, &mut self.committed);
-        } else {
-            st.copy_from(&self.committed);
-        }
         let mut bytes = 0;
+        if commit {
+            let mut st = std::mem::take(&mut self.committed);
+            for tile in &coded.tiles[self.span.clone()] {
+                for res in &tile.layout.resolutions {
+                    for p in res.precincts..res.precincts + res.pw * res.ph {
+                        bytes += self.packet(coded, tile, &mut st, res, p, l, t, true).0;
+                    }
+                }
+            }
+            self.committed = st;
+            // What the trial sizings kept is of the state before.
+            self.era += 1;
+            return Ok(bytes);
+        }
+        #[cfg(test)]
+        let uncached = self.uncached;
+        #[cfg(not(test))]
+        let uncached = false;
+        let mut st = std::mem::take(&mut self.trial);
+        let mut at = 0;
         for tile in &coded.tiles[self.span.clone()] {
             for res in &tile.layout.resolutions {
                 for p in res.precincts..res.precincts + res.pw * res.ph {
-                    bytes += self.packet(coded, tile, &mut st, res, p, l, t, commit);
+                    let [later, earlier] = self.sizes[at];
+                    if !uncached && later.holds(self.era, l, t) {
+                        bytes += later.bytes;
+                    } else if !uncached && earlier.holds(self.era, l, t) {
+                        bytes += earlier.bytes;
+                        self.sizes[at] = [earlier, later];
+                    } else {
+                        self.restore(coded, tile, &mut st, res, p);
+                        let (n, lo, hi) = self.packet(coded, tile, &mut st, res, p, l, t, false);
+                        let now = Sized {
+                            era: self.era,
+                            layer: l,
+                            lo,
+                            hi,
+                            bytes: n,
+                        };
+                        self.sizes[at] = [now, later];
+                        bytes += n;
+                    }
+                    at += 1;
                 }
             }
-        }
-        if commit {
-            std::mem::swap(&mut st, &mut self.committed);
         }
         self.trial = st;
         Ok(bytes)
     }
 
+    /// Makes precinct `p` of resolution `res` of `tile` in `st` what it is
+    /// in the committed state: its precinct bands' trees and its blocks'
+    /// states, which are all a sizing of its packet reads and changes.
+    fn restore(
+        &self,
+        coded: &Coded,
+        tile: &super::TileCoded,
+        st: &mut State,
+        res: &crate::tile::Res,
+        p: u32,
+    ) {
+        let lay = &tile.layout;
+        let precinct = lay.precincts[p as usize];
+        for b in 0..usize::from(res.band_count) {
+            let pb = lay.precinct_bands[precinct.bands as usize + b];
+            let tree = tile.precinct_bands + precinct.bands as usize + b - self.tree_base;
+            st.inclusion[tree].clone_from(&self.committed.inclusion[tree]);
+            st.zero_planes[tree].clone_from(&self.committed.zero_planes[tree]);
+            let band = &coded.bands[tile.bands + res.bands as usize + b];
+            for y in pb.by0..pb.by1 {
+                for x in pb.bx0..pb.bx1 {
+                    let i = block_index(band, x, y) - self.block_base;
+                    st.sent[i] = self.committed.sent[i];
+                }
+            }
+        }
+    }
+
     /// Writes (or sizes) the packet of layer `l` of precinct `p` of
-    /// resolution `res` of `tile` at threshold `t`, giving its bytes.
+    /// resolution `res` of `tile` at threshold `t`, giving its bytes and
+    /// the thresholds `lo..hi` over which its blocks take what they take
+    /// at `t`, empty where one of them is an HT code-block.
     #[expect(
         clippy::too_many_arguments,
         reason = "a packet's place (resolution, precinct, layer, tile) beside the allocation's state"
@@ -925,7 +1067,7 @@ impl Allocator {
         l: u16,
         t: u16,
         commit: bool,
-    ) -> usize {
+    ) -> (usize, u32, u32) {
         let lay = &tile.layout;
         let precinct = lay.precincts[p as usize];
         let last = self.bound.then_some(&*self.last);
@@ -946,14 +1088,47 @@ impl Allocator {
         // any leaf is coded: a node holds its leaves' least (B.10.2), so
         // coding one block reads values its neighbours set.
         let mut any = false;
+        // The thresholds over which each block takes what it takes at `t`:
+        // a T.800 code-block takes the points whose slopes lie above the
+        // threshold, the forced and the most a packet adds aside, which
+        // depend on the points alone; so from its first point's slope at
+        // or below `t` to its last's above. An HT code-block's choice turns
+        // on its sets' error as well, and the packet holds for `t` alone.
+        let (mut lo, mut hi) = (0u32, 1u32 << 16);
+        let takes = &mut self.takes;
+        takes.clear();
         for b in 0..usize::from(res.band_count) {
             let (pb, tree, band) = band_of(b);
+            let sets = sets_of(band, last, placeholders);
+            if sets.is_some() {
+                (lo, hi) = (0, 0);
+            }
             for y in pb.by0..pb.by1 {
                 for x in pb.bx0..pb.bx1 {
                     let g = block_index(band, x, y);
                     let i = g - self.block_base;
-                    let sets = sets_of(band, last, placeholders);
-                    let (passes, _) = take(coded, &self.forced, g, i, t, st.sent[i].passes, sets);
+                    let sent = st.sent[i].passes;
+                    let taken = if sets.is_some() {
+                        take(coded, &self.forced, g, i, t, sent, sets)
+                    } else {
+                        // As `take` takes a T.800 code-block's points, from
+                        // the points above the threshold found once.
+                        let points = coded.points(&coded.blocks[g]);
+                        let above = points.iter().take_while(|q| q.slope > t).count();
+                        if let Some(q) = above.checked_sub(1).map(|k| points[k]) {
+                            hi = hi.min(u32::from(q.slope));
+                        }
+                        if let Some(q) = points.get(above) {
+                            lo = lo.max(u32::from(q.slope));
+                        }
+                        let most = u32::from(sent) + MAX_NEW_PASSES;
+                        match within(points, above.max(usize::from(self.forced[i])), most) {
+                            0 => (0, 0),
+                            k => (points[k - 1].passes, points[k - 1].len),
+                        }
+                    };
+                    takes.push(taken);
+                    let (passes, _) = taken;
                     if passes > st.sent[i].passes {
                         any = true;
                         if st.sent[i].passes == 0 {
@@ -997,10 +1172,14 @@ impl Allocator {
                 self.packets.extend_from_slice(&bits.out);
                 self.packets.extend_from_slice(eph);
             }
-            return n + sop - packed(self.markers, n);
+            return (n + sop - packed(self.markers, n), lo, hi);
         }
         bits.put(1);
         let mut body = 0usize;
+        // The blocks in the order of the loop above, which took their
+        // points from the states this one reads: each block's own is
+        // changed only after its header bits.
+        let mut taken = self.takes.iter();
         for b in 0..usize::from(res.band_count) {
             let (pb, tree, band) = band_of(b);
             for y in pb.by0..pb.by1 {
@@ -1009,8 +1188,7 @@ impl Allocator {
                     let i = g - self.block_base;
                     let (lx, ly) = (x - pb.bx0, y - pb.by0);
                     let sent = st.sent[i];
-                    let sets = sets_of(band, last, placeholders);
-                    let (passes, len) = take(coded, &self.forced, g, i, t, sent.passes, sets);
+                    let (passes, len) = *taken.next().expect("a take for every block");
                     let new = passes.saturating_sub(sent.passes);
                     if sent.passes == 0 {
                         st.inclusion[tree].encode(bits, lx, ly, u32::from(l) + 1);
@@ -1162,7 +1340,7 @@ impl Allocator {
                 self.packets.extend_from_slice(&coded.data[a..b]);
             }
         }
-        n + sop - packed(self.markers, head)
+        (n + sop - packed(self.markers, head), lo, hi)
     }
 }
 
@@ -1318,15 +1496,12 @@ fn choose(
     sets: Option<Sets<'_>>,
 ) -> usize {
     let points = coded.points(&coded.blocks[g]);
-    let mut k = taken(points, forced[i], t);
     let most = if sets.is_some_and(|s| !s.placeholders) {
         u32::MAX
     } else {
         u32::from(sent) + MAX_NEW_PASSES
     };
-    while k > 0 && u32::from(points[k - 1].passes) > most {
-        k -= 1;
-    }
+    let mut k = within(points, taken(points, forced[i], t), most);
     let Some(sets) = sets else {
         return k;
     };
@@ -1358,6 +1533,15 @@ fn choose(
         {
             break;
         }
+        k -= 1;
+    }
+    k
+}
+
+/// The first `k` points of `points`, less those past `most` passes from
+/// the block's first.
+fn within(points: &[super::Point], mut k: usize, most: u32) -> usize {
+    while k > 0 && u32::from(points[k - 1].passes) > most {
         k -= 1;
     }
     k

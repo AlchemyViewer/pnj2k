@@ -989,9 +989,15 @@ mod jp2;
 mod precision;
 mod profiles;
 mod roi;
+mod sizing;
 mod styles;
 mod targets;
 mod threads;
+
+// The cases the integration tests draw, which the threaded encodes and the
+// layers' sizing are held to as well.
+#[path = "../../tests/encode_cases/mod.rs"]
+mod encode_cases;
 
 /// Parameters that ask for work or memory out of proportion to the image
 /// are refused before it is taken: packets past the image's samples, here

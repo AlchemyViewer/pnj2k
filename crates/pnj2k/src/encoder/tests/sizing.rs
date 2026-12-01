@@ -1,0 +1,139 @@
+//! A layer sized again only where its packets could have changed gives
+//! what sizing every packet every time gives: the same bytes, and the same
+//! steps counted against what the image allows, under every kind of
+//! layer target, marker, precinct and code-block style.
+
+use super::*;
+
+/// Encodes `image` with `params` sizing every packet every time, and as
+/// an encode does: the bytes and the allocation's steps of each, or the
+/// error.
+fn both(params: &EncodeParams, image: &ImageRef<'_>) -> [Result<(Vec<u8>, u64), Error>; 2] {
+    [true, false].map(|uncached| {
+        let mut encoder = Encoder::new(params.clone());
+        encoder.working.alloc.uncached = uncached;
+        let bytes = encoder.encode(image)?;
+        Ok((bytes, encoder.working.alloc.work()))
+    })
+}
+
+/// Over parameters that reach every path of the allocation, the bytes and
+/// the steps are those of sizing every packet: layers by size, slope,
+/// PSNR and every pass; tiles together and one by one; precincts of a few
+/// code-blocks, which make many packets; the markers that put packet
+/// lengths and headers out of the packets, which allocate again; HT
+/// code-blocks with one set and with several; and the preset.
+#[test]
+fn sizing_again_only_where_packets_change_changes_nothing() {
+    let sl = || EncodeParams::second_life().into_builder();
+    let new = EncodeParams::builder;
+    let sizes = [Layer::Bytes(1500), Layer::Bytes(6000), Layer::Bytes(30_000)];
+    let mixed = [
+        Layer::Bytes(2000),
+        Layer::Slope(0.5),
+        Layer::Psnr(36.0),
+        Layer::Bytes(40_000),
+        Layer::All,
+    ];
+    let sets: Vec<(&str, u8, EncodeParamsBuilder)> = vec![
+        ("the preset", 3, sl()),
+        ("the preset with alpha", 4, sl()),
+        ("the preset lossless", 3, sl().reversible(true)),
+        ("sizes", 3, new().layers(&sizes)),
+        (
+            "sizes, slopes, PSNR and all",
+            3,
+            new().reversible(true).layers(&mixed),
+        ),
+        (
+            "small precincts",
+            3,
+            new().layers(&sizes).precincts(&[(5, 5), (4, 4)]),
+        ),
+        (
+            "PLT, PPT, SOP and EPH",
+            3,
+            sl().markers(Markers::PLT | Markers::PPT | Markers::SOP | Markers::EPH),
+        ),
+        (
+            "tiles, PPM and PLM",
+            3,
+            sl().tiles(Tiles::new(96, 64))
+                .markers(Markers::PPM | Markers::PLM | Markers::TLM),
+        ),
+        (
+            "tiles one by one",
+            3,
+            new()
+                .layers(&sizes)
+                .tiles(Tiles::new(128, 96))
+                .tile_allocation(TileAllocation::PerTile),
+        ),
+        (
+            "HT, one set",
+            3,
+            new().block_style(BlockStyle::HT).layers(&sizes),
+        ),
+        (
+            "HT, sets added",
+            3,
+            new()
+                .block_style(BlockStyle::HT)
+                .ht_sets(HtSets::Multiple)
+                .layers(&sizes),
+        ),
+        (
+            "every style",
+            1,
+            new()
+                .layers(&sizes)
+                .block_style(BlockStyle::from_bits(0x3F).unwrap())
+                .code_blocks(16, 16),
+        ),
+        (
+            "a region of interest",
+            3,
+            sl().roi(Roi::new().rect(40, 30, 90, 70)),
+        ),
+    ];
+    for (name, channels, params) in sets {
+        let params = params.build().unwrap();
+        for (w, h, seed) in [(256u32, 192u32, 3u32), (203, 137, 8)] {
+            let px = texture(w, h, channels, seed);
+            let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
+            let [every, cached] = both(&params, &image);
+            let (bytes, work) = every.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(
+                cached.as_ref().is_ok_and(|c| c.0 == bytes),
+                "{name}, {w}x{h}: {} bytes against {}",
+                cached.as_ref().map_or(0, |c| c.0.len()),
+                bytes.len()
+            );
+            assert_eq!(cached.unwrap().1, work, "{name}, {w}x{h}: steps");
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        max_global_rejects: 1 << 16,
+        ..ProptestConfig::default()
+    })]
+
+    /// Any valid combination of parameters encodes, its packets sized
+    /// again only where they could have changed, to what it encodes to
+    /// with every packet sized every time, or fails with the same error.
+    #[test]
+    fn any_parameters_size_as_every_packet_sized(c in encode_cases::case()) {
+        let encode = |uncached: bool| {
+            let mut encoder = Encoder::new(c.params.clone());
+            encoder.working.alloc.uncached = uncached;
+            let bytes = c.encode_with(&mut encoder, None);
+            (bytes, encoder.working.alloc.work())
+        };
+        let (every, cached) = (encode(true), encode(false));
+        prop_assert!(every.0 == cached.0, "{:?}", cached.0.map(|b| b.len()));
+        prop_assert_eq!(every.1, cached.1);
+    }
+}

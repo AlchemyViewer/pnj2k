@@ -7,9 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::encode::ScopedThreads;
 
-#[path = "../../../tests/encode_cases/mod.rs"]
-mod encode_cases;
-
 /// Runs every job on the caller's thread in turn, in the order given or
 /// backwards.
 struct InTurn {

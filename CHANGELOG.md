@@ -159,6 +159,16 @@ as written.
 
 ### Encoder
 
+- The layers' allocation sizes again only the packets that could have
+  changed since a precinct was last sized: a T.800 code-block takes the
+  same points over every threshold between two slopes of its hull, and a
+  precinct keeps its packet's bytes with the thresholds that hold them.
+  The search goes through the thresholds it went through, so no byte of
+  an encode changes. The allocation is 2.4 to 2.5 times as fast for a
+  megapixel texture under Second Life's preset, lossy and lossless, and
+  2.7 to 3.4 times for a photograph; an encode on sixteen threads takes
+  0.74 to 0.75 of the time for the texture and 0.60 to 0.67 for the
+  photographs, and on one thread 0.85 to 0.96.
 - `Encoder::on` spreads an encode over the threads of an `Executor`, the
   ones a decode takes, which `encode` names as `decode` does, with
   `ScopedThreads`. It gives a `Threaded` encoder with the encoder's own

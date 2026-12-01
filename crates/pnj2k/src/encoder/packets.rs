@@ -136,10 +136,20 @@ impl BitWriter {
         }
     }
 
-    /// `n` bits of `v`, most significant first.
-    pub(crate) fn bits(&mut self, v: u32, n: u32) {
-        for i in (0..n).rev() {
-            self.put(v >> i & 1);
+    /// `n` bits of `v`, most significant first: as [`put`](Self::put)
+    /// puts them one by one, as many at once as the byte in hand takes.
+    pub(crate) fn bits(&mut self, v: u32, mut n: u32) {
+        while n > 0 {
+            let k = (self.cap - self.n).min(n);
+            n -= k;
+            self.cur = self.cur << k | (v >> n) & ((1 << k) - 1);
+            self.n += k;
+            if self.n == self.cap {
+                self.out.push(self.cur as u8);
+                self.cap = if self.cur == 0xFF { 7 } else { 8 };
+                self.cur = 0;
+                self.n = 0;
+            }
         }
     }
 
@@ -216,6 +226,25 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// Bits put many at a time are the bits put one by one.
+        #[test]
+        fn bits_at_once_are_bits_one_by_one(
+            runs in proptest::collection::vec((any::<u32>(), 0u32..=32), 0..40),
+        ) {
+            let (mut at_once, mut one_by_one) = (BitWriter::default(), BitWriter::default());
+            at_once.clear();
+            one_by_one.clear();
+            for &(v, n) in &runs {
+                at_once.bits(v, n);
+                for i in (0..n).rev() {
+                    one_by_one.put(v >> i & 1);
+                }
+            }
+            at_once.finish();
+            one_by_one.finish();
+            prop_assert_eq!(at_once.out, one_by_one.out);
         }
 
         #[test]
