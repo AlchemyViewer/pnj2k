@@ -15,12 +15,23 @@
 //! The irreversible wavelet in 16 bits works on samples with 13 fraction
 //! bits, a component's whole range spanning `1 << 13`, and multiplies with
 //! rounding high multiplies (`(a * b + (1 << 14)) >> 15`, the arithmetic of
-//! x86's `pmulhrsw`). In each direction the odd samples are held at
-//! half their value through the steps and doubled after the last, which
-//! keeps every factor below 1 and every intermediate of an image's
-//! transform, noise and the highest-contrast patterns included, within the
-//! 16-bit range. A factor too small to keep its precision in Q15 is taken
-//! at 8 times its value and the product shifted back.
+//! x86's `pmulhrsw`). Across a line the odd samples are held at half their
+//! value through the steps and doubled after the last, which keeps every
+//! factor below 1 and every intermediate of an image's transform, noise
+//! and the patterns that take each furthest included, within the 16-bit
+//! range. Down the columns every sample is at its own value, which fits
+//! there: the last step, whose factor is past 1, adds its neighbours' sum
+//! and the sum's product by the rest. A factor too small to keep its
+//! precision in Q15 is taken at 8 times its value and the product shifted
+//! back.
+//!
+//! A sample held at half its value is rounded at twice the step. Held so
+//! down the columns too, a high-pass row went through the steps across it
+//! at half, and its own high-pass samples entered at a quarter: most of
+//! what a decode's samples lay from floating point's came from there. The
+//! third step's two neighbours are the largest samples a transform holds,
+//! and their sum alone may pass 16 bits, so that step takes each one's
+//! product and sums those.
 //!
 //! What a decode makes of a codestream's first bytes is not an image's
 //! transform: where a code-block's data is cut, a coefficient may come out
@@ -61,10 +72,26 @@ pub(crate) const DELTA: f32 = 0.443_506_87;
 
 /// The lifting factors in Q15, for odd samples held at half their value:
 /// 2 delta, gamma / 2, -2 beta at 8 times its value, and -alpha / 2.
+///
+/// Beta's and alpha's are each one above the nearest. A flat area comes
+/// through a direction's steps at 1 - 4 beta gamma times its value in the
+/// even samples and at 2 alpha times that less 2 gamma in the odd ones,
+/// which is 1 / K for both, and gamma / 2 at its nearest is 3 parts in
+/// 100,000 high: with the nearest of the others the odd samples came out
+/// a part in 10,000 low at each level, a twelfth of a code value over six
+/// levels for an area at either end of the range. With these every sample
+/// of a level is within a part in 100,000.
 pub(crate) const Q_DELTA: i16 = 29066;
 pub(crate) const Q_GAMMA: i16 = 14466;
-pub(crate) const Q_BETA: i16 = 27777;
-pub(crate) const Q_ALPHA: i16 = 25987;
+pub(crate) const Q_BETA: i16 = 27778;
+pub(crate) const Q_ALPHA: i16 = 25988;
+
+/// The lifting factors in Q15, for samples all at their value: delta,
+/// gamma, -beta at 8 times its value, and -alpha less 1.
+pub(crate) const Q_DELTA_WHOLE: i16 = 14533;
+pub(crate) const Q_GAMMA_WHOLE: i16 = 28931;
+pub(crate) const Q_BETA_WHOLE: i16 = 13888;
+pub(crate) const Q_ALPHA_WHOLE: i16 = 19206;
 
 /// The irreversible colour transform's factors in Q15: each factor below 1
 /// as is, and each above 1 less 1.
@@ -125,11 +152,29 @@ pub(crate) fn irr_gamma_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     }
 }
 
+/// The third step's term at 8 times its value: each neighbour's product by
+/// the factor `q`, summed. Not their sum's product: the neighbours are the
+/// largest samples a transform holds, and two of them may pass 16 bits
+/// where no other step's two do.
+#[inline(always)]
+fn beta_term(a: i16, b: i16, q: i16) -> i16 {
+    mulhrs(a, q).saturating_add(mulhrs(b, q))
+}
+
+/// A sample with the third step's term, `term` at 8 times its value,
+/// rounded to the sample's last bit. A term halfway between two samples
+/// goes up where the sample is odd and down where it is even: one term in
+/// eight is halfway, and all of them going up lifted a level's samples by
+/// a sixteenth of that bit, and a decode's by more at each level, which
+/// the last step spreads to the odd samples three times over.
+#[inline(always)]
+fn add_beta(x: i16, term: i16) -> i16 {
+    x.saturating_add(term.saturating_add(3 + (x & 1)) >> 3)
+}
+
 pub(crate) fn irr_beta_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
-        // A product of Q_BETA is under 27,778 in magnitude: 4 more fits.
-        let p = mulhrs(a.saturating_add(b), Q_BETA);
-        *x = x.saturating_add((p + 4) >> 3);
+        *x = add_beta(*x, beta_term(a, b, Q_BETA));
     }
 }
 
@@ -139,12 +184,32 @@ pub(crate) fn irr_alpha_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     }
 }
 
-/// The last step with the odd samples it makes doubled back, as
-/// [`irr_alpha_i16`] and then [`double_i16`] leave them.
-pub(crate) fn irr_alpha_double_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+// The same steps on samples all at their value, as the columns hold
+// them.
+
+pub(crate) fn irr_delta_whole_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
-        let v = x.saturating_add(mulhrs(a.saturating_add(b), Q_ALPHA));
-        *x = v.saturating_add(v);
+        *x = x.saturating_sub(mulhrs(a.saturating_add(b), Q_DELTA_WHOLE));
+    }
+}
+
+pub(crate) fn irr_gamma_whole_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = x.saturating_sub(mulhrs(a.saturating_add(b), Q_GAMMA_WHOLE));
+    }
+}
+
+pub(crate) fn irr_beta_whole_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        *x = add_beta(*x, beta_term(a, b, Q_BETA_WHOLE));
+    }
+}
+
+/// The last step: the neighbours' sum, and its product by -alpha less 1.
+pub(crate) fn irr_alpha_whole_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
+    for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
+        let s = a.saturating_add(b);
+        *x = x.saturating_add(mulhrs(s, Q_ALPHA_WHOLE)).saturating_add(s);
     }
 }
 

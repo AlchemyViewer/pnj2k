@@ -14,14 +14,49 @@ fn rounding_high_multiplies_round_to_nearest() {
 #[test]
 fn the_q15_factors_are_the_lifting_parameters() {
     let close = |q: i16, scale: f64, f: f64| (f64::from(q) / 32768.0 / scale - f).abs() < 2e-5;
+    // Each within a step of Q15, and all but two the nearest.
+    let near = |q: i16, f: f64| (f64::from(q) - f * 32768.0).abs();
     assert!(close(Q_DELTA, 1.0, 2.0 * f64::from(DELTA)));
     assert!(close(Q_GAMMA, 1.0, f64::from(GAMMA) / 2.0));
     assert!(close(Q_BETA, 8.0, -2.0 * f64::from(BETA)));
-    assert!(close(Q_ALPHA, 1.0, -f64::from(ALPHA) / 2.0));
+    assert!(near(Q_ALPHA, -f64::from(ALPHA) / 2.0) < 1.0);
+    assert!(near(Q_BETA, -16.0 * f64::from(BETA)) < 1.5);
+    assert!(close(Q_DELTA_WHOLE, 1.0, f64::from(DELTA)));
+    assert!(close(Q_GAMMA_WHOLE, 1.0, f64::from(GAMMA)));
+    assert!(close(Q_BETA_WHOLE, 8.0, -f64::from(BETA)));
+    assert!(close(Q_ALPHA_WHOLE, 1.0, -f64::from(ALPHA) - 1.0));
     assert!(close(Q_CR_R, 1.0, 0.402));
     assert!(close(Q_CB_B, 1.0, 0.772));
     assert!(close(Q_CB_G, 1.0, 0.344_136));
     assert!(close(Q_CR_G, 1.0, 0.714_136));
+}
+
+/// A flat area comes through a direction's steps at 1 / K times its value
+/// (it enters at K times it): at 1 - 4 beta gamma times it in the even
+/// samples, and at 2 alpha times that less 2 gamma in the odd ones. The
+/// factors as 16 bits hold them keep both within 2 parts in 100,000, and
+/// with the scaling between levels every sample of a level within one.
+#[test]
+fn the_q15_factors_keep_a_flat_areas_value() {
+    let q = |v: i16| f64::from(v) / 32768.0;
+    let gains = |gamma: f64, beta: f64, alpha: f64| {
+        let even = 1.0 - 4.0 * beta * gamma;
+        [even * K, (2.0 * alpha * even - 2.0 * gamma) * K]
+    };
+    let across = gains(2.0 * q(Q_GAMMA), q(Q_BETA) / 16.0, 2.0 * q(Q_ALPHA));
+    let down = gains(
+        q(Q_GAMMA_WHOLE),
+        q(Q_BETA_WHOLE) / 8.0,
+        1.0 + q(Q_ALPHA_WHOLE),
+    );
+    let between = (1.0 + q(q15(K * K - 1.0))) / (K * K);
+    for h in across {
+        assert!((h - 1.0).abs() < 2e-5, "across {h}");
+        for v in down {
+            assert!((v - 1.0).abs() < 2e-5, "down {v}");
+            assert!((h * v * between - 1.0).abs() < 1e-5, "{}", h * v * between);
+        }
+    }
 }
 
 #[test]
@@ -115,19 +150,29 @@ fn held(v: f32) -> f32 {
     v.clamp(-32768.0, 32767.0)
 }
 
+type Step = fn(&mut [i16], &[i16], &[i16]);
+
+/// The 9/7's steps in 16 bits, each with the factor it takes its
+/// neighbours' sum by, and whether it is the third: those across a line,
+/// its odd samples at half their value, and those down the columns.
+const FIXED_STEPS: [(Step, f32, bool); 8] = [
+    (irr_delta_i16, 2.0 * DELTA, false),
+    (irr_gamma_i16, GAMMA / 2.0, false),
+    (irr_beta_i16, 2.0 * BETA, true),
+    (irr_alpha_i16, ALPHA / 2.0, false),
+    (irr_delta_whole_i16, DELTA, false),
+    (irr_gamma_whole_i16, GAMMA, false),
+    (irr_beta_whole_i16, BETA, true),
+    (irr_alpha_whole_i16, ALPHA, false),
+];
+
 proptest! {
-    /// Each 16-bit step is its floating-point step within its rounding,
-    /// the odd samples at half their value.
+    /// Each 16-bit step is its floating-point step within its rounding:
+    /// across a line with the odd samples at half their value, and down
+    /// the columns with every sample at its own.
     #[test]
     fn fixed_point_steps_follow_the_floating_point_ones((x, a, b) in sums(64)) {
-        type Step = fn(&mut [i16], &[i16], &[i16]);
-        let steps: [(Step, f32); 4] = [
-            (irr_delta_i16, 2.0 * DELTA),
-            (irr_gamma_i16, GAMMA / 2.0),
-            (irr_beta_i16, 2.0 * BETA),
-            (irr_alpha_i16, ALPHA / 2.0),
-        ];
-        for (step, c) in steps {
+        for (step, c, _) in FIXED_STEPS {
             let mut got = x.clone();
             step(&mut got, &a, &b);
             for i in 0..x.len() {
@@ -137,20 +182,28 @@ proptest! {
         }
     }
 
-    /// The last step that doubles its samples back leaves what the step
-    /// and then the doubling leave, whatever the samples.
+    /// The third step rounds its term to the nearest sample, and a term
+    /// halfway between two up for an odd sample and down for an even one:
+    /// over samples of both kinds the step adds nothing but its term.
     #[test]
-    fn the_last_step_doubled_is_the_step_and_the_doubling(
-        x in proptest::collection::vec(any::<i16>(), 40),
-        a in proptest::collection::vec(any::<i16>(), 40),
-        b in proptest::collection::vec(any::<i16>(), 40),
-    ) {
-        let mut want = x.clone();
-        irr_alpha_i16(&mut want, &a, &b);
-        double_i16(&mut want);
-        let mut got = x.clone();
-        irr_alpha_double_i16(&mut got, &a, &b);
-        prop_assert_eq!(got, want);
+    fn the_third_step_rounds_halves_either_way(k in -400i16..400, x in -2000i16..2000) {
+        // Two neighbours whose products sum to a term of 8k + 4, halfway:
+        // 16 times the neighbour is a product of 16 * Q / 32768, exactly.
+        for (step, q) in [
+            (irr_beta_i16 as Step, Q_BETA),
+            (irr_beta_whole_i16 as Step, Q_BETA_WHOLE),
+        ] {
+            let halfway = (-3000i16..3000).find(|&a| {
+                let term = i32::from(mulhrs(a, q)) + i32::from(mulhrs(a + 1, q));
+                term == 8 * i32::from(k) + 4
+            });
+            let Some(a) = halfway else { continue };
+            let (mut even, mut odd) = ([2 * x], [2 * x + 1]);
+            step(&mut even, &[a], &[a + 1]);
+            step(&mut odd, &[a], &[a + 1]);
+            prop_assert_eq!(even[0], 2 * x + k);
+            prop_assert_eq!(odd[0], 2 * x + 1 + k + 1);
+        }
     }
 
     #[test]
@@ -188,22 +241,17 @@ proptest! {
     /// Past 16 bits a step saturates: it is the floating-point step with
     /// the sum of the two neighbours, and then what the sample becomes,
     /// each held to what 16 bits hold. Wrapping, the sum of two samples
-    /// past half the range came back with the other sign.
+    /// past half the range came back with the other sign. The third step
+    /// sums no neighbours: its term, at 8 times its value, is what is held.
     #[test]
     fn fixed_point_steps_saturate_where_sixteen_bits_end((x, a, b) in any_sums(64)) {
-        type Step = fn(&mut [i16], &[i16], &[i16]);
-        let steps: [(Step, f32); 4] = [
-            (irr_delta_i16, 2.0 * DELTA),
-            (irr_gamma_i16, GAMMA / 2.0),
-            (irr_beta_i16, 2.0 * BETA),
-            (irr_alpha_i16, ALPHA / 2.0),
-        ];
-        for (step, c) in steps {
+        for (step, c, third) in FIXED_STEPS {
             let mut got = x.clone();
             step(&mut got, &a, &b);
             for i in 0..x.len() {
-                let sum = held(f32::from(a[i]) + f32::from(b[i]));
-                let want = held(f32::from(x[i]) - c * sum);
+                let sum = f32::from(a[i]) + f32::from(b[i]);
+                let term = if third { held(8.0 * c * sum) / 8.0 } else { c * held(sum) };
+                let want = held(f32::from(x[i]) - term);
                 prop_assert!((f32::from(got[i]) - want).abs() <= 1.5, "{} vs {}", got[i], want);
             }
         }

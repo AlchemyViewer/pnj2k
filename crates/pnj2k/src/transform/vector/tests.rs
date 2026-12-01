@@ -727,12 +727,15 @@ proptest! {
     ) {
         type Step = fn(Level, &mut [i16], &[i16], &[i16]);
         type Scalar = fn(&mut [i16], &[i16], &[i16]);
-        let steps: [(Step, Scalar); 5] = [
+        let steps: [(Step, Scalar); 8] = [
             (delta_i16, kernels::irr_delta_i16),
             (gamma_i16, kernels::irr_gamma_i16),
             (beta_i16, kernels::irr_beta_i16),
             (alpha_i16, kernels::irr_alpha_i16),
-            (alpha_double_i16, kernels::irr_alpha_double_i16),
+            (delta_whole_i16, kernels::irr_delta_whole_i16),
+            (gamma_whole_i16, kernels::irr_gamma_whole_i16),
+            (beta_whole_i16, kernels::irr_beta_whole_i16),
+            (alpha_whole_i16, kernels::irr_alpha_whole_i16),
         ];
         for (kernel, scalar) in steps {
             let mut want = x.clone();

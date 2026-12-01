@@ -559,8 +559,9 @@ textures look translucent. Pixels of fixed-point colour and a
 floating-point alpha are still packed straight from the chains, the
 alpha's line first turned into fixed-point samples that pack to the bytes
 it packs to itself. Fixed point maps the component's range to 13 bits and
-holds odd samples at half their value during each direction's lifting
-steps, which keeps an image's transform within 16 bits. What a
+holds a line's odd samples at half their value during the lifting steps
+across it, and every sample at its own down the columns, which keeps an
+image's transform within 16 bits. What a
 codestream's first bytes decode to may lie outside them: a flat area
 further than about 1.3 times the range from its middle takes the sum of
 two low-pass samples past 16 bits. Every sum and difference of that

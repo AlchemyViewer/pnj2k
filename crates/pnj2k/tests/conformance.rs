@@ -9,6 +9,15 @@
 //! component 0 at reduced resolution, converted as its Annex B.2.3 has a
 //! decoder's output converted.
 //!
+//! T.803 (02/2024) allows `p0_05` and `p1_03` more mean squared error at
+//! class 1, so that a 16-bit fixed-point inverse transform should pass,
+//! and changes no other limit here: what meets 2021's meets its own. Its
+//! two codestreams of 12 bits for classes 1HF and 1HFh (C.2.3) are not in
+//! the set fetched, and nothing here decodes them.
+//!
+//! Class 1 is held in floating point and in the 16-bit fixed point a
+//! decode runs the 9/7 of components of up to 8 bits in by default.
+//!
 //! The HTJ2K codestreams T.803 derives from them (its BSETs, C.2.1.1 and
 //! C.2.2.1) are held to the same references and limits, each with what
 //! Tables C.1bis and C.4bis add for the passes its transcoding dropped.
@@ -435,7 +444,7 @@ fn compare(plane: &Plane, reference: &Pgx) -> Result<(i64, f64), String> {
     Ok((peak, sum / f64::from(plane.width() * plane.height())))
 }
 
-fn run(mode: Mode) -> Vec<String> {
+fn run(mode: Mode, fixed: bool) -> Vec<String> {
     let dir = data_dir();
     let mut failures = Vec::new();
     let mut decoder = Decoder::new();
@@ -446,7 +455,7 @@ fn run(mode: Mode) -> Vec<String> {
         let data = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let planes = Codestream::parse(&data, mode).and_then(|cs| {
             let req = DecodeRequest::new()
-                .fixed_point(false)
+                .fixed_point(fixed)
                 .reduce(case.reduce)
                 .components(0..case.limits.len() as u16);
             decoder.decode_planes(&cs, &data, &req)
@@ -479,15 +488,37 @@ fn run(mode: Mode) -> Vec<String> {
 #[test]
 #[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
 fn profile_0_and_1_streams_decode_within_t803_limits() {
-    let failures = run(Mode::Lenient);
+    let failures = run(Mode::Lenient, false);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
 #[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
 fn profile_0_and_1_streams_decode_in_strict_mode() {
-    let failures = run(Mode::Strict);
+    let failures = run(Mode::Strict, false);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A decode left to its default, the 9/7 of components of up to 8 bits in
+/// 16-bit fixed point, meets the class 1 limits too, T.803 (06/2021)'s and
+/// so the later edition's: those of the Part 1 streams and of the HTJ2K
+/// streams transcoded from them.
+///
+/// `p0_05` and `p1_03` are quantised finely enough that their limits are
+/// near what any decoder's rounding costs. Floating point is at a mean
+/// squared error of 0.229 in `p0_05`'s component 2 and of 0.194 and 0.180
+/// in `p1_03`'s components 1 and 2, against limits of 0.269, 0.210 and
+/// 0.200; fixed point is at 0.229, 0.199 and 0.187, and at a peak of 1
+/// where the last allows no more.
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE and PNJ2K_HTJ2K_CONFORMANCE"]
+fn the_default_fixed_point_decodes_within_t803_limits() {
+    for mode in [Mode::Lenient, Mode::Strict] {
+        let failures = run(mode, true);
+        assert!(failures.is_empty(), "{mode:?}:\n{}", failures.join("\n"));
+        let failures = run_ht(mode, true);
+        assert!(failures.is_empty(), "{mode:?}:\n{}", failures.join("\n"));
+    }
 }
 
 /// Converts component 0 at `reduce` to T.803 B.2.3 class 0 output.
@@ -774,7 +805,7 @@ impl HtCase {
 
 /// Every HT test codestream at class 1h: each component the Part 1 stream
 /// it derives from is compared in, against that stream's reference.
-fn run_ht(mode: Mode) -> Vec<String> {
+fn run_ht(mode: Mode, fixed: bool) -> Vec<String> {
     let dir = htj2k_dir();
     let mut failures = Vec::new();
     let mut decoder = Decoder::new();
@@ -787,7 +818,7 @@ fn run_ht(mode: Mode) -> Vec<String> {
         let data = ht.read();
         let planes = Codestream::parse(&data, mode).and_then(|cs| {
             let req = DecodeRequest::new()
-                .fixed_point(false)
+                .fixed_point(fixed)
                 .reduce(case.reduce)
                 .components(0..case.limits.len() as u16);
             decoder.decode_planes(&cs, &data, &req)
@@ -873,7 +904,7 @@ fn run_ht_class_0(mode: Mode) -> Vec<String> {
 #[ignore = "needs the HTJ2K conformance data: set PNJ2K_HTJ2K_CONFORMANCE"]
 fn htj2k_streams_decode_within_t803_limits() {
     for mode in [Mode::Lenient, Mode::Strict] {
-        let failures = run_ht(mode);
+        let failures = run_ht(mode, false);
         assert!(failures.is_empty(), "{mode:?}:\n{}", failures.join("\n"));
     }
 }
@@ -885,6 +916,148 @@ fn htj2k_class_0_references_match_at_reduced_resolution() {
         let failures = run_ht_class_0(mode);
         assert!(failures.is_empty(), "{mode:?}:\n{}", failures.join("\n"));
     }
+}
+
+/// The HT test codestreams whose transcoding dropped no pass, those
+/// Tables C.1bis and C.4bis allow no error beyond the Part 1 stream's,
+/// decode to the very samples the Part 1 stream decodes to: every
+/// component, in fixed and in floating point, the mixed ones among them.
+///
+/// The limits of [`run_ht`] would let such a stream differ from its Part 1
+/// stream by as much as that stream may differ from its reference. The
+/// coefficients are the same, so nothing past the code-blocks' decoding
+/// differs, and neither do the samples.
+fn run_ht_identity(mode: Mode) -> (usize, Vec<String>) {
+    let dir = data_dir();
+    let mut failures = Vec::new();
+    let mut decoder = Decoder::new();
+    let mut compared = 0;
+    for ht in HT_CASES.iter().filter(|ht| ht.extra.is_empty()) {
+        let case = CASES
+            .iter()
+            .find(|c| c.name == ht.base)
+            .expect("a Part 1 case");
+        let name = ht.name();
+        let path = dir
+            .join("input/conformance")
+            .join(format!("{}.j2k", ht.base));
+        let part1 = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let transcoded = ht.read();
+        for fixed in [true, false] {
+            let req = DecodeRequest::new().fixed_point(fixed).reduce(case.reduce);
+            let mut decode = |data: &[u8]| {
+                Codestream::parse(data, mode).and_then(|cs| decoder.decode_planes(&cs, data, &req))
+            };
+            match (decode(&part1), decode(&transcoded)) {
+                (Ok(a), Ok(b)) => {
+                    if a.planes() != b.planes() {
+                        failures.push(format!("{name}, fixed point {fixed}: differs"));
+                    }
+                }
+                (a, b) => failures.push(format!(
+                    "{name}, fixed point {fixed}: {:?}, {:?}",
+                    a.err(),
+                    b.err()
+                )),
+            }
+        }
+        compared += 1;
+    }
+    (compared, failures)
+}
+
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE and PNJ2K_HTJ2K_CONFORMANCE"]
+fn htj2k_streams_that_dropped_nothing_decode_as_their_part_1_streams() {
+    for mode in [Mode::Lenient, Mode::Strict] {
+        let (compared, failures) = run_ht_identity(mode);
+        assert_eq!(compared, 25, "{mode:?}");
+        assert!(failures.is_empty(), "{mode:?}:\n{}", failures.join("\n"));
+    }
+}
+
+/// What a codestream's CAP marker segment declares of Part 15 (T.814 A.3):
+/// Ccap15, where Pcap flags the part.
+fn ccap15(data: &[u8]) -> Option<u16> {
+    let mut pos = 2;
+    while pos + 4 <= data.len() {
+        let marker = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let len = usize::from(u16::from_be_bytes([data[pos + 2], data[pos + 3]]));
+        let body = &data[pos + 4..pos + 2 + len];
+        match marker {
+            0xFF50 => {
+                let pcap = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                // A Ccap for each part Pcap flags, from its most
+                // significant bit, Part 1's: Part 15's is the fifteenth.
+                let flag = 1u32 << (32 - 15);
+                let before = (pcap & !(2 * flag - 1)).count_ones() as usize;
+                let at = 4 + 2 * before;
+                return (pcap & flag != 0).then(|| u16::from_be_bytes([body[at], body[at + 1]]));
+            }
+            0xFF90 => break,
+            _ => {}
+        }
+        pos += 2 + len;
+    }
+    None
+}
+
+/// How far the HT test codestreams reach, by what their CAP marker
+/// segments declare (T.814 A.3, clause 8): the suite is T.803's evidence
+/// for no more than this.
+///
+/// - None may hold more than one HT set in a code-block (MULTIHT, bit 13).
+///   A decoder takes one set of a code-block and reads past the others;
+///   that reading is tested on what this crate's encoder writes
+///   (`HtSets::Multiple`, `src/encoder/tests/ht.rs`) and nowhere else.
+/// - None is of the HTDECLARED set alone (bits 14 and 15): 37 hold HT
+///   code-blocks only and 3 may hold both kinds in a tile-component. A
+///   codestream whose tile-components are each of one kind, some of HT
+///   code-blocks and some of T.800's, is in none of them.
+/// - The magnitude bound B they declare (bits 0 to 4), the MAGB each is
+///   named for, is at most 18 bits, of the 74 the field can say and the 62
+///   a code-block decodes here.
+///
+/// Region-of-interest marker segments, tile-components that differ in
+/// their coding and irreversible transforms are all among them.
+#[test]
+#[ignore = "needs the HTJ2K conformance data: set PNJ2K_HTJ2K_CONFORMANCE"]
+fn htj2k_streams_declare_how_far_they_reach() {
+    let (mut only, mut declared, mut mixed) = (0, 0, 0);
+    let (mut multi, mut rgn, mut heterogeneous, mut irreversible) = (0, 0, 0, 0);
+    let mut bound = 0;
+    for ht in &HT_CASES {
+        let data = ht.read();
+        let ccap = ccap15(&data).unwrap_or_else(|| panic!("{}: no Ccap15", ht.name()));
+        match ccap >> 14 {
+            0 => only += 1,
+            2 => declared += 1,
+            3 => mixed += 1,
+            _ => panic!("{}: Ccap15 {ccap:#06x}", ht.name()),
+        }
+        assert_eq!(ccap >> 14 == 3, ht.mixed, "{}", ht.name());
+        multi += usize::from(ccap >> 13 & 1);
+        rgn += usize::from(ccap >> 12 & 1);
+        heterogeneous += usize::from(ccap >> 11 & 1);
+        irreversible += usize::from(ccap >> 5 & 1);
+        // Bits 0 to 4, p, give B (A.3.7).
+        let b = match u32::from(ccap & 0x1F) {
+            0 => 8,
+            p @ 1..20 => p + 8,
+            p @ 20..31 => 4 * (p - 19) + 27,
+            _ => 74,
+        };
+        assert_eq!(b, u32::from(ht.magb), "{}", ht.name());
+        bound = bound.max(b);
+    }
+    assert_eq!((only, declared, mixed), (37, 0, 3));
+    assert_eq!(multi, 0);
+    assert_eq!(bound, 18);
+    println!(
+        "RGN {rgn}, HETEROGENEOUS {heterogeneous}, HTIRV {irreversible} of {}",
+        HT_CASES.len()
+    );
+    assert!(rgn > 0 && heterogeneous > 0 && irreversible > 0);
 }
 
 /// The BSETs hold no stream but those of [`HT_CASES`], and those of mixed

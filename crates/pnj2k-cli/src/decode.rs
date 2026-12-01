@@ -43,8 +43,8 @@ pub(crate) struct DecodeArgs {
     strict: bool,
     /// Run the irreversible (9/7) wavelet in 32-bit floating point for
     /// components of up to 8 bits, rather than 16-bit fixed point: slower,
-    /// within about a code value of it, and what the tightest limits of
-    /// ITU-T T.803 ask. An image's alpha runs in floating point either way
+    /// and within about a code value of it. An image's alpha runs in
+    /// floating point either way
     #[arg(long)]
     floating_point: bool,
     /// Decode on N threads. By default, as many as the machine runs at

@@ -177,11 +177,10 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// Fixed point has twice the samples per vector instruction and is
     /// the faster. Its samples lie within about a code value of the
-    /// floating point's, an error of about 0.12 code values RMS, which is
-    /// outside the tightest limits ITU-T T.803 sets for conformance: a
-    /// decode held to those asks for floating point. Deeper components
-    /// always use floating point, as do
-    /// [floating-point planes](Self::float_planes).
+    /// floating point's, about 0.1 code values RMS with no shift in the
+    /// mean, and within the limits ITU-T T.803 sets its class 1 test
+    /// codestreams, as floating point's are. Deeper components always use
+    /// floating point, as do [floating-point planes](Self::float_planes).
     ///
     /// A truncated codestream may decode to samples far outside a
     /// component's range. Fixed point holds a flat area out to about 1.3
@@ -200,7 +199,7 @@ impl<'a> DecodeRequest<'a> {
     /// # Examples
     ///
     /// ```
-    /// // The 9/7 wavelet in floating point, as T.803's limits ask.
+    /// // The 9/7 wavelet in floating point.
     /// let req = pnj2k::DecodeRequest::new().fixed_point(false);
     /// # let _ = req;
     /// ```

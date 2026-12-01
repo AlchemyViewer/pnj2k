@@ -424,6 +424,14 @@ fn analyse(tile: &Tile, image: &[f64]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
 }
 
 fn fixed_point_matches(case: &Case, tile: &Tile, image: &[f64]) {
+    for (y, g, w) in fixed_point_lines(case, tile, image) {
+        assert!((g - w).abs() <= 1.0, "row {y}: {g} vs {w} in {case:?}");
+    }
+}
+
+/// An image's samples as the 16-bit fixed point synthesises them from its
+/// forward 9/7, in code values, each with its row and the sample it was.
+fn fixed_point_lines(case: &Case, tile: &Tile, image: &[f64]) -> Vec<(u32, f64, f64)> {
     let (bands, lows) = analyse(tile, image);
     let top = usize::from(case.levels - case.reduce);
     let rect = tile.comp_resolutions(0)[top].rect;
@@ -444,13 +452,132 @@ fn fixed_point_matches(case: &Case, tile: &Tile, image: &[f64]) {
         (bands[k][i] * fold * unit).round() as i16
     });
     let want = &lows[top];
+    let mut samples = Vec::new();
     run(tile, &mut c, &IRR_I16, |y, line| {
         let row = &want[(y - rect.y0) as usize * width..][..width];
         for (g, w) in line.iter().zip(row) {
-            let g = f64::from(*g) / unit;
-            assert!((g - w).abs() <= 1.0, "row {y}: {g} vs {w} in {case:?}");
+            samples.push((y, f64::from(*g) / unit, *w));
         }
     });
+    samples
+}
+
+/// The signs of the samples that take each of the forward 9/7's values
+/// furthest from zero, over a period of 32 samples: the values a line's
+/// odd samples hold after the first step and after the third, its even
+/// ones after the second and after the fourth, and the sums of two
+/// neighbours of each that the synthesis takes. A value is a sum of the
+/// samples by fixed factors, so the samples at one end of their range or
+/// the other, by each factor's sign, take it as far as samples can.
+fn furthest() -> Vec<Vec<f64>> {
+    use crate::transform::kernels as k;
+    const N: usize = 32;
+    let [alpha, beta, gamma, delta] = [k::ALPHA, k::BETA, k::GAMMA, k::DELTA].map(f64::from);
+    // The four stages of each sample of a period.
+    let stages = |x: &[f64]| -> [Vec<f64>; 4] {
+        let at = |v: &[f64], i: usize| v[i % (N / 2)];
+        let (e, o): (Vec<f64>, Vec<f64>) = (0..N / 2).map(|i| (x[2 * i], x[2 * i + 1])).unzip();
+        let d1: Vec<f64> = (0..N / 2)
+            .map(|i| o[i] + alpha * (e[i] + at(&e, i + 1)))
+            .collect();
+        let s1: Vec<f64> = (0..N / 2)
+            .map(|i| e[i] + beta * (at(&d1, i + N / 2 - 1) + d1[i]))
+            .collect();
+        let d2: Vec<f64> = (0..N / 2)
+            .map(|i| d1[i] + gamma * (s1[i] + at(&s1, i + 1)))
+            .collect();
+        let s2: Vec<f64> = (0..N / 2)
+            .map(|i| s1[i] + delta * (at(&d2, i + N / 2 - 1) + d2[i]))
+            .collect();
+        [d1, s1, d2, s2]
+    };
+    let mut patterns = Vec::new();
+    for stage in 0..4 {
+        for neighbours in [false, true] {
+            // What each sample alone adds to the value, or to two of them.
+            let pattern = (0..N)
+                .map(|j| {
+                    let mut x = [0.0; N];
+                    x[j] = 1.0;
+                    let v = &stages(&x)[stage];
+                    let sum = v[4] + if neighbours { v[5] } else { 0.0 };
+                    if sum < 0.0 { -1.0 } else { 1.0 }
+                })
+                .collect();
+            patterns.push(pattern);
+        }
+    }
+    patterns
+}
+
+/// The images that take the transform's values furthest are those whose
+/// rows take one of a line's values furthest and whose columns another's:
+/// the 16-bit fixed point gives each back within a code value, so none of
+/// its sums or samples has left 16 bits, at one level or at several, the
+/// pattern as it is or at twice its size for the level below.
+#[test]
+fn the_images_that_reach_furthest_stay_within_sixteen_bits() {
+    let patterns = furthest();
+    for (levels, size) in [(1, 1), (2, 1), (2, 2), (4, 1)] {
+        let case = Case {
+            x0: 0,
+            y0: 0,
+            w: 64,
+            h: 64,
+            levels,
+            reduce: 0,
+            seed: 1,
+        };
+        let tile = layout(&case, false);
+        for down in &patterns {
+            for across in &patterns {
+                let image: Vec<f64> = (0..64)
+                    .flat_map(|y| (0..64).map(move |x| (x, y)))
+                    .map(|(x, y): (usize, usize)| {
+                        let sign = down[y / size % 32] * across[x / size % 32];
+                        if sign > 0.0 { 127.0 } else { -128.0 }
+                    })
+                    .collect();
+                fixed_point_matches(&case, &tile, &image);
+            }
+        }
+    }
+}
+
+/// Fixed point's samples lie about floating point's: over an image of
+/// noise, dark, mid-grey or light, their mean is the image's within a
+/// hundredth of a code value, and they are within a tenth of one RMS.
+///
+/// A flat area comes through each level at its own value only where the
+/// steps' factors, as 16 bits hold them, multiply out to it, and a step
+/// that rounds a half the same way every time moves every sample a little
+/// the same way: either leaves the mean of a dark or a light image several
+/// hundredths of a code value out after five levels.
+#[test]
+fn fixed_point_keeps_an_images_mean() {
+    for (base, seed) in [(-110.0, 3u64), (0.0, 5), (110.0, 7)] {
+        let case = Case {
+            x0: 0,
+            y0: 0,
+            w: 160,
+            h: 160,
+            levels: 5,
+            reduce: 0,
+            seed,
+        };
+        let tile = layout(&case, false);
+        let mut rng = Rng(seed);
+        let image: Vec<f64> = (0..160 * 160)
+            .map(|_| base + f64::from(rng.next(17)))
+            .collect();
+        let lines = fixed_point_lines(&case, &tile, &image);
+        let n = lines.len() as f64;
+        let mean = lines.iter().map(|(_, g, w)| g - w).sum::<f64>() / n;
+        let square = lines.iter().map(|(_, g, w)| (g - w) * (g - w)).sum::<f64>() / n;
+        println!("base {base}: mean {mean:+.4}, RMS {:.4}", square.sqrt());
+        assert!(mean.abs() < 0.01, "base {base}: mean {mean}");
+        assert!(square.sqrt() < 0.1, "base {base}: RMS {}", square.sqrt());
+    }
 }
 
 #[test]

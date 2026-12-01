@@ -24,10 +24,12 @@ with. Every claim below holds with these settings:
 One of these is not a decode's default. Left to itself, a decode runs the
 9/7 wavelet of components of up to 8 bits in 16-bit fixed point, which is
 faster ([performance.md](performance.md)) and lies within about a code
-value of floating point, but exceeds T.803's tightest error limits. An
+value of floating point. The Cclass 1 and Cclass 1h claims hold with it
+too ([below](#the-default-in-fixed-point)). The others were tested in
+floating point alone: the Cclass 0 test converts floating-point planes,
+which fixed point does not give. An
 image's alpha, the second component of two or the fourth of four, runs in
-floating point either way. These
-claims exclude it: a decode held to them asks for floating point. The 5/3
+floating point either way. The 5/3
 wavelet and components deeper than 8 bits decode the same either way. The
 JP2 claim also applies with `DecodeRequest::srgb` enabled
 ([JP2 files](#jp2-files)).
@@ -75,6 +77,35 @@ The default `Limits` and decoder support cover Annex A's parameters for
 these classes: W, H, C, Ncb, Ncomp, Lbody, M, P, B, TL, L, progressions,
 tile-parts and precincts. The Cclass 2 table below gives the bounds.
 The tests establish coverage only for combinations present in the suite.
+
+T.803 (02/2024) allows `p0_05` and `p1_03` more mean squared error at
+Cclass 1 than these limits and changes no other of them, so the claims
+hold under it too. It adds Cclass 1HF and 1HFh with two codestreams of
+12 bits (C.2.3), which the set fetched does not hold: no claim is made
+for them.
+
+### The default, in fixed point
+
+The settings above ask for floating point. Left at its default of 16-bit
+fixed point, a decode meets the Cclass 1 limits of the 23 codestreams
+too, and the Cclass 1h limits of the 40 HTJ2K ones, in lenient and in
+strict mode (`the_default_fixed_point_decodes_within_t803_limits`).
+
+`p0_05` and `p1_03` leave the least room: both are quantised finely
+enough that their limits lie near what a decoder's own rounding costs.
+Peak error and mean squared error, where either arithmetic is nearest
+its limit:
+
+| Component | Floating point | Fixed point | Limit, 06/2021 | Limit, 02/2024 |
+|---|---|---|---|---|
+| `p0_05` 2 | 1, 0.229 | 1, 0.229 | 2, 0.269 | 2, 0.317 |
+| `p1_03` 1 | 1, 0.194 | 1, 0.199 | 2, 0.210 | 2, 0.280 |
+| `p1_03` 2 | 1, 0.180 | 1, 0.187 | 1, 0.200 | 1, 0.267 |
+
+Fixed point's samples lie 0.06 to 0.1 code values RMS from floating
+point's in a component, and up to 0.17 in the red and blue an
+irreversible colour transform makes of three; their mean is floating
+point's ([architecture.md](architecture.md)).
 
 ## Cclass 2
 
@@ -164,8 +195,22 @@ transcoded from, in lenient and in strict mode:
 T.803 gives DS1-HM no codestreams of its own: a decoder that claims it
 is tested on DS1-HT's and DS0-HM's (E.1).
 
-The codestreams whose transcoding lost nothing decode to the samples the
-Part 1 streams decode to, the mixed ones among them.
+The 25 codestreams whose transcoding dropped no pass decode to the
+samples the Part 1 streams decode to, the mixed ones among them, in
+fixed and in floating point
+(`htj2k_streams_that_dropped_nothing_decode_as_their_part_1_streams`).
+
+The suite reaches as far as its codestreams' CAP marker segments declare
+(T.814 A.3), which `htj2k_streams_declare_how_far_they_reach` holds: 37
+of HT code-blocks alone and 3 that may hold both kinds in a
+tile-component, none of the HTDECLARED set alone; none that may hold
+more than one HT set in a code-block (MULTIHT); and a magnitude bound B
+of at most 18 bits. Past that the evidence is this crate's own: what its
+encoder writes with several HT sets to a code-block decodes as it was
+coded (`crates/pnj2k/src/encoder/tests/ht.rs`), and
+`crates/pnj2k/tests/mixed_blocks.rs` holds Part 1 code-blocks whose
+lengths read as an HT code-block's, in one layer and in two
+([behaviour.md](behaviour.md)).
 
 The codestreams are the JPEG committee's, at
 <https://gitlab.com/wg1/htj2k-codestreams>; `cargo xtask testdata`

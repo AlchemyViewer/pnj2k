@@ -103,10 +103,9 @@
  * It applies to components of up to 8 bits.
  *
  * A decode runs it in 16-bit fixed point for them by default, which is
- * faster and within about a code value of floating point; the tightest
- * limits of ITU-T T.803 ask for floating point. An image's alpha, the
- * second component of two or the fourth of four, runs in floating point
- * either way, so that its 0 and 255 stay 0 and 255.
+ * faster and within about a code value of floating point. An image's
+ * alpha, the second component of two or the fourth of four, runs in
+ * floating point either way, so that its 0 and 255 stay 0 and 255.
  */
 #define PNJ2K_FLOATING_POINT 2
 

@@ -93,8 +93,7 @@ impl Lane for f32 {
 pub(crate) struct Ops<T: 'static> {
     /// The lifting steps down the columns, in order: even rows are
     /// updated by the first and third, odd ones by the second and fourth.
-    /// Where odd samples are held at half their value through the steps,
-    /// the last brings them back.
+    /// Every row is at its own value through them.
     pub(crate) steps: &'static [Step<T>],
     /// Multiplies a line by a factor between 1 and 2.
     pub(crate) scale: fn(Isa, &mut [T], f32),
@@ -115,7 +114,8 @@ pub(crate) struct Ops<T: 'static> {
     pub(crate) sample: fn(u64, bool, f32) -> T,
     /// Synthesis of a line of one odd-indexed sample (1D_SR, F.3.6).
     pub(crate) lone: fn(T) -> T,
-    /// Whether odd samples are held at half their value through the steps.
+    /// Whether a line's odd samples are held at half their value through
+    /// the steps across it.
     pub(crate) odd_half: bool,
     /// Whether this is the reversible wavelet.
     pub(crate) reversible: bool,
@@ -215,10 +215,10 @@ pub(crate) static REV_I32: Ops<i32> = Ops {
 
 pub(crate) static IRR_I16: Ops<i16> = Ops {
     steps: &[
-        vector::delta_i16,
-        vector::gamma_i16,
-        vector::beta_i16,
-        vector::alpha_double_i16,
+        vector::delta_whole_i16,
+        vector::gamma_whole_i16,
+        vector::beta_whole_i16,
+        vector::alpha_whole_i16,
     ],
     scale: vector::scale_i16,
     transfer: vector::transfer_i16,
@@ -1345,9 +1345,11 @@ impl<T: Lane> Chain<T> {
             if ops.reversible {
                 return (1.0, 1.0, 1.0, 1.0);
             }
-            let dim = |n: u32| if n >= 2 { (K, half / K) } else { (1.0, 0.5) };
-            let (he, ho) = dim(r.width());
-            let (ve, vo) = dim(r.height());
+            // A line's odd samples enter at half where the steps across
+            // it hold them so; the columns' at their own value.
+            let dim = |n: u32, odd: f64| if n >= 2 { (K, odd / K) } else { (1.0, 0.5) };
+            let (he, ho) = dim(r.width(), half);
+            let (ve, vo) = dim(r.height(), 1.0);
             (he, ho, ve, vo)
         };
         // Magnitudes are at twice their value; 16-bit samples carry the

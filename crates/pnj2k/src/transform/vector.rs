@@ -1011,14 +1011,20 @@ fn sweep_block<S: Simd>(
     lo_first: bool,
 ) -> (i16x32<S>, i16x32<S>) {
     let before = i16x32::from_slice(simd, before);
-    let odd = before.saturating_add(i16x32::from_slice(simd, after));
-    let a = fix_lanes(simd, Lift::Delta, i16x32::from_slice(simd, lo), odd);
+    let after = i16x32::from_slice(simd, after);
+    let a = fix_lanes(
+        simd,
+        Lift::Delta,
+        i16x32::from_slice(simd, lo),
+        before,
+        after,
+    );
     let even = held[0].slide::<{ W - 1 }>(a);
-    let b = fix_lanes(simd, Lift::Gamma, before, even.saturating_add(a));
+    let b = fix_lanes(simd, Lift::Gamma, before, even, a);
     let odd = held[1].slide::<{ W - 1 }>(b);
-    let c = fix_lanes(simd, Lift::Beta, even, odd.saturating_add(b));
+    let c = fix_lanes(simd, Lift::Beta, even, odd, b);
     let even = held[2].slide::<{ W - 1 }>(c);
-    let d = fix_lanes(simd, Lift::Alpha, odd, even.saturating_add(c));
+    let d = fix_lanes(simd, Lift::Alpha, odd, even, c);
     *held = [a, b, c];
     let d = d.saturating_add(d);
     if lo_first {
@@ -1258,9 +1264,12 @@ enum Lift {
     Gamma,
     Beta,
     Alpha,
-    /// The last step and the doubling of the odd samples it makes, as
-    /// [`kernels::irr_alpha_double_i16`].
-    AlphaDouble,
+    /// The steps on samples all at their value, as
+    /// [`kernels::irr_delta_whole_i16`] and its siblings do them.
+    DeltaWhole,
+    GammaWhole,
+    BetaWhole,
+    AlphaWhole,
 }
 
 #[inline(always)]
@@ -1270,7 +1279,10 @@ fn fix_step<S: Simd>(simd: S, lift: Lift, x: &mut [i16], a: &[i16], b: &[i16]) {
         Lift::Gamma => kernels::irr_gamma_i16(x, a, b),
         Lift::Beta => kernels::irr_beta_i16(x, a, b),
         Lift::Alpha => kernels::irr_alpha_i16(x, a, b),
-        Lift::AlphaDouble => kernels::irr_alpha_double_i16(x, a, b),
+        Lift::DeltaWhole => kernels::irr_delta_whole_i16(x, a, b),
+        Lift::GammaWhole => kernels::irr_gamma_whole_i16(x, a, b),
+        Lift::BetaWhole => kernels::irr_beta_whole_i16(x, a, b),
+        Lift::AlphaWhole => kernels::irr_alpha_whole_i16(x, a, b),
     };
     lift_lines(
         simd,
@@ -1278,41 +1290,53 @@ fn fix_step<S: Simd>(simd: S, lift: Lift, x: &mut [i16], a: &[i16], b: &[i16]) {
         a,
         b,
         #[inline(always)]
-        |v: i16x32<S>, a, b| fix_lanes(simd, lift, v, a.saturating_add(b)),
+        |v: i16x32<S>, a, b| fix_lanes(simd, lift, v, a, b),
         #[inline(always)]
-        |v: i16x16<S>, a, b| fix_lanes(simd, lift, v, a.saturating_add(b)),
+        |v: i16x16<S>, a, b| fix_lanes(simd, lift, v, a, b),
         tail,
     );
 }
 
-/// A step of the 9/7 in 16 bits on the lanes `v`, `s` being the saturated
-/// sum of the two lines it is updated from. What `v` becomes saturates
-/// too, as the scalar kernels' does.
+/// A step of the 9/7 in 16 bits on the lanes `v`, updated from the two
+/// lines `a` and `b`. Their sum saturates, and so does what `v` becomes,
+/// as the scalar kernels' do.
 #[inline(always)]
-fn fix_lanes<S: Simd, V: Lanes<S>>(simd: S, lift: Lift, v: V, s: V) -> V {
+fn fix_lanes<S: Simd, V: Lanes<S>>(simd: S, lift: Lift, v: V, a: V, b: V) -> V {
+    let sum = || a.saturating_add(b);
+    // The third step's term at 8 times its value, each line's product
+    // summed, and rounded by the sample's last bit: as the scalar kernels
+    // take it.
+    let beta = |q: i16| {
+        let term = a.mulhrs(simd, q).saturating_add(b.mulhrs(simd, q));
+        v.saturating_add(term.saturating_add((v & 1) + 3) >> 3)
+    };
     match lift {
-        Lift::Delta => v.saturating_sub(s.mulhrs(simd, kernels::Q_DELTA)),
-        Lift::Gamma => v.saturating_sub(s.mulhrs(simd, kernels::Q_GAMMA)),
-        // Q_BETA stores eight times the factor. Undo that scale with the
-        // same rounding as the scalar kernel; its product leaves room for
-        // the 4.
-        Lift::Beta => v.saturating_add((s.mulhrs(simd, kernels::Q_BETA) + 4) >> 3),
-        Lift::Alpha => v.saturating_add(s.mulhrs(simd, kernels::Q_ALPHA)),
-        Lift::AlphaDouble => {
-            let v = v.saturating_add(s.mulhrs(simd, kernels::Q_ALPHA));
-            v.saturating_add(v)
+        Lift::Delta => v.saturating_sub(sum().mulhrs(simd, kernels::Q_DELTA)),
+        Lift::Gamma => v.saturating_sub(sum().mulhrs(simd, kernels::Q_GAMMA)),
+        Lift::Beta => beta(kernels::Q_BETA),
+        Lift::Alpha => v.saturating_add(sum().mulhrs(simd, kernels::Q_ALPHA)),
+        Lift::DeltaWhole => v.saturating_sub(sum().mulhrs(simd, kernels::Q_DELTA_WHOLE)),
+        Lift::GammaWhole => v.saturating_sub(sum().mulhrs(simd, kernels::Q_GAMMA_WHOLE)),
+        Lift::BetaWhole => beta(kernels::Q_BETA_WHOLE),
+        Lift::AlphaWhole => {
+            let s = sum();
+            v.saturating_add(s.mulhrs(simd, kernels::Q_ALPHA_WHOLE))
+                .saturating_add(s)
         }
     }
 }
 
+#[cfg(test)]
 pub(crate) fn delta_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
     dispatch!(level, simd => fix_step(simd, Lift::Delta, x, a, b));
 }
 
+#[cfg(test)]
 pub(crate) fn gamma_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
     dispatch!(level, simd => fix_step(simd, Lift::Gamma, x, a, b));
 }
 
+#[cfg(test)]
 pub(crate) fn beta_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
     dispatch!(level, simd => fix_step(simd, Lift::Beta, x, a, b));
 }
@@ -1322,10 +1346,22 @@ pub(crate) fn alpha_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
     dispatch!(level, simd => fix_step(simd, Lift::Alpha, x, a, b));
 }
 
-/// The last step down the columns, with the odd samples it makes doubled
-/// back in the same pass ([`kernels::irr_alpha_double_i16`]).
-pub(crate) fn alpha_double_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
-    dispatch!(level, simd => fix_step(simd, Lift::AlphaDouble, x, a, b));
+// The steps down the columns, whose samples are all at their value.
+
+pub(crate) fn delta_whole_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
+    dispatch!(level, simd => fix_step(simd, Lift::DeltaWhole, x, a, b));
+}
+
+pub(crate) fn gamma_whole_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
+    dispatch!(level, simd => fix_step(simd, Lift::GammaWhole, x, a, b));
+}
+
+pub(crate) fn beta_whole_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
+    dispatch!(level, simd => fix_step(simd, Lift::BetaWhole, x, a, b));
+}
+
+pub(crate) fn alpha_whole_i16(level: Level, x: &mut [i16], a: &[i16], b: &[i16]) {
+    dispatch!(level, simd => fix_step(simd, Lift::AlphaWhole, x, a, b));
 }
 
 /// Multiplies by a factor between 1 and 2, as [`kernels::scale_i16`].
