@@ -2,6 +2,7 @@
 
 use crate::codestream::ChannelDefinition;
 use crate::codestream::Rect;
+use crate::few::Few;
 use crate::{Error, Warning, jp2::Jp2Header};
 
 /// An interleaved pixel format.
@@ -213,7 +214,10 @@ impl<'a> ImageMut<'a> {
 pub struct Decoded {
     pub(crate) format: PixelFormat,
     pub(crate) reach: Reach,
-    pub(crate) warnings: Vec<Warning>,
+    /// Held in place while there are no more than two, as a prefix's
+    /// truncation and its tile-part's claimed length are: a decode into a
+    /// caller's buffer then allocates nothing to report them.
+    pub(crate) warnings: Few<Warning>,
 }
 
 impl Decoded {

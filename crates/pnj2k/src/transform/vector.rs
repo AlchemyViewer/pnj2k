@@ -33,7 +33,7 @@
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, dispatch, f32x16, i16x16, i16x32, i32x8, i32x16, u8x16, u8x64, u32x16};
 
-use super::kernels::{self, ALPHA, Across, BETA, DELTA, GAMMA};
+use super::kernels::{self, ALPHA, Across, BETA, DELTA, GAMMA, Groups};
 use crate::tier1::fast::NEG;
 
 const N: usize = 16;
@@ -209,6 +209,109 @@ pub(crate) fn lift_f32(
             _ => step(simd, ALPHA, x, a, b),
         },
     ));
+}
+
+/// A level's lines synthesised horizontally in floating point from halves
+/// that lie in groups, as [`across_groups`] synthesises lines of 16-bit
+/// samples: their halves `plan.group` samples each, as many as the line has,
+/// so that a vector of [`N`] lanes holds whole lines, and the steps'
+/// arithmetic that of [`kernels::irr_step_f32`], which [`across_f32_tight`]
+/// takes from halves extended at their margins.
+pub(crate) fn across_f32_groups(
+    level: Level,
+    lo: &[f32],
+    hi: &[f32],
+    out: &mut [f32],
+    plan: &Groups,
+) {
+    dispatch!(level, simd => groups_f32(simd, lo, hi, out, plan));
+}
+
+/// Each lane's index, of a vector of 32-bit lanes.
+const LANES32: [i32; N] = {
+    let mut lanes = [0; N];
+    let mut j = 0;
+    while j < N {
+        lanes[j] = j as i32;
+        j += 1;
+    }
+    lanes
+};
+
+#[inline(always)]
+fn groups_f32<S: Simd>(simd: S, lo: &[f32], hi: &[f32], out: &mut [f32], plan: &Groups) {
+    let g = plan.group;
+    let fits = g.is_power_of_two()
+        && g <= N
+        && plan.lo == g
+        && plan.hi == g
+        && out.len() == plan.lines * 2 * g;
+    debug_assert!(
+        fits,
+        "{} samples of lines in groups of {N}: {plan:?}",
+        out.len()
+    );
+    if !fits {
+        return;
+    }
+    // Each lane's place in its group, and where its group starts.
+    let lane = i32x16::from_slice(simd, &LANES32);
+    let place = lane & (g as i32 - 1);
+    let start = lane - place;
+    // A step reads the sample of the other half at its own place and the
+    // one before it or after it ([`across_groups`]): the low-pass half's
+    // the one before where a line starts with a low-pass sample, else the
+    // one after, and the high-pass half's the other. Here each half has a
+    // group's samples, so only the second takes a swizzle, of each lane's
+    // four bytes, `4k` to `4k + 3`, kept within the group.
+    let off = if plan.lo_first { -1 } else { 1 };
+    let (zero, end) = (i32x16::splat(simd, 0), i32x16::splat(simd, g as i32 - 1));
+    let lo_k = (place + off).max(zero).min(end);
+    let hi_k = (place - off).max(zero).min(end);
+    let lo_from = ((start + lo_k) * 0x0404_0404 + 0x0302_0100).to_bytes();
+    let hi_from = ((start + hi_k) * 0x0404_0404 + 0x0302_0100).to_bytes();
+    let steps = [
+        f32x16::splat(simd, DELTA),
+        f32x16::splat(simd, GAMMA),
+        f32x16::splat(simd, BETA),
+        f32x16::splat(simd, ALPHA),
+    ];
+    for (c, rows) in out.chunks_mut(2 * N).enumerate() {
+        let at = c * N;
+        let (Some(l), Some(h)) = (lo.get(at..at + N), hi.get(at..at + N)) else {
+            debug_assert!(
+                false,
+                "halves of {} and {} for {plan:?}",
+                lo.len(),
+                hi.len()
+            );
+            return;
+        };
+        let (mut l, mut h) = (f32x16::from_slice(simd, l), f32x16::from_slice(simd, h));
+        for (s, &cv) in steps.iter().enumerate() {
+            // The two samples' sum, which takes them in either order.
+            if s % 2 == 0 {
+                l -= cv * (h.swizzle_dyn(lo_from) + h);
+            } else {
+                h -= cv * (l.swizzle_dyn(hi_from) + l);
+            }
+        }
+        let (x, y) = if plan.lo_first {
+            l.interleave(h)
+        } else {
+            h.interleave(l)
+        };
+        if rows.len() == 2 * N {
+            x.store_slice(&mut rows[..N]);
+            y.store_slice(&mut rows[N..]);
+        } else {
+            let mut whole = [0f32; 2 * N];
+            x.store_slice(&mut whole[..N]);
+            y.store_slice(&mut whole[N..]);
+            let len = rows.len();
+            rows.copy_from_slice(&whole[..len]);
+        }
+    }
 }
 
 /// A level's lines synthesised horizontally at once in floating point, each
@@ -955,6 +1058,231 @@ pub(crate) fn across_fix_tight(
         #[inline(always)]
         |out, lo, hi, lens, first| interleave16_row(simd, out, lo, hi, lens, first),
     ));
+}
+
+/// The wavelet of a level's lines synthesised in groups ([`across_groups`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wavelet {
+    /// The 9/7 in 16-bit fixed point, odd samples held at half their value
+    /// through the steps and doubled after them ([`fix_lanes`]).
+    Fix,
+    /// The 5/3 in 16 bits ([`rev_lanes`]).
+    Rev,
+}
+
+/// A level's lines of the 9/7 in 16-bit fixed point synthesised
+/// horizontally in groups ([`across_groups`]), as [`across_fix_tight`]
+/// synthesises them from halves extended at their margins.
+pub(crate) fn across_fix_groups(
+    level: Level,
+    lo: &[i16],
+    hi: &[i16],
+    out: &mut [i16],
+    plan: &Groups,
+) {
+    dispatch!(level, simd => groups16(simd, Wavelet::Fix, lo, hi, out, plan));
+}
+
+/// A level's lines of the 5/3 in 16 bits synthesised horizontally in groups
+/// ([`across_groups`]), as [`across_rev_i16_tight`] synthesises them from
+/// halves extended at their margins.
+pub(crate) fn across_rev_i16_groups(
+    level: Level,
+    lo: &[i16],
+    hi: &[i16],
+    out: &mut [i16],
+    plan: &Groups,
+) {
+    dispatch!(level, simd => groups16(simd, Wavelet::Rev, lo, hi, out, plan));
+}
+
+/// [`across_groups`] in the widest vector the instruction set has: one
+/// AVX-512 register, else 16 lanes.
+#[inline(always)]
+fn groups16<S: Simd>(
+    simd: S,
+    wavelet: Wavelet,
+    lo: &[i16],
+    hi: &[i16],
+    out: &mut [i16],
+    plan: &Groups,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if simd.level().as_avx512().is_some() {
+        across_groups::<S, i16x32<S>>(simd, wavelet, lo, hi, out, plan);
+        return;
+    }
+    across_groups::<S, i16x16<S>>(simd, wavelet, lo, hi, out, plan);
+}
+
+/// A swizzle's bytes that take for each lane, `place` in a group that
+/// starts at lane `start`, the lane of its group `off` places from its
+/// own, kept within the group's first `len`: a lane's two bytes, `2k` and
+/// `2k + 1`, in each of its own. `None` where each of the group's first
+/// `own` lanes would take itself, which is where the other half has as
+/// many samples as this one and more and `off` is 0.
+#[inline(always)]
+fn neighbours<S: Simd, V: Lanes<S>>(
+    simd: S,
+    place: V,
+    start: V,
+    off: i16,
+    (own, len): (usize, usize),
+) -> Option<<V as Bytes>::Bytes> {
+    if off == 0 && own <= len {
+        return None;
+    }
+    let k = (place + V::splat(simd, off))
+        .max(V::splat(simd, 0))
+        .min(V::splat(simd, len as i16 - 1));
+    Some(((start + k) * V::splat(simd, 514) + V::splat(simd, 256)).to_bytes())
+}
+
+/// The lanes of `v` that `from` swizzles each lane's from
+/// ([`neighbours`]), or `v` itself.
+#[inline(always)]
+fn take<S: Simd, V: Lanes<S>>(v: V, from: Option<<V as Bytes>::Bytes>) -> V {
+    match from {
+        Some(from) => v.swizzle_dyn(from),
+        None => v,
+    }
+}
+
+/// Step `s` of `wavelet` on the lanes `v` from the lanes `a` and `b` either
+/// side of each ([`fix_lanes`], [`rev_lanes`]).
+#[inline(always)]
+fn group_step<S: Simd, V: Lanes<S>>(simd: S, wavelet: Wavelet, s: usize, v: V, a: V, b: V) -> V {
+    match (wavelet, s) {
+        (Wavelet::Fix, 0) => fix_lanes(simd, Lift::Delta, v, a, b),
+        (Wavelet::Fix, 1) => fix_lanes(simd, Lift::Gamma, v, a, b),
+        (Wavelet::Fix, 2) => fix_lanes(simd, Lift::Beta, v, a, b),
+        (Wavelet::Fix, _) => fix_lanes(simd, Lift::Alpha, v, a, b),
+        (Wavelet::Rev, s) => rev_lanes(s == 0, v, a + b),
+    }
+}
+
+/// Each lane's index, of the widest vector of 16-bit lanes.
+const LANES: [i16; W] = {
+    let mut lanes = [0; W];
+    let mut j = 0;
+    while j < W {
+        lanes[j] = j as i16;
+        j += 1;
+    }
+    lanes
+};
+
+/// A level's lines of 16-bit samples synthesised horizontally, a vector of
+/// lines at a time: their halves lie as `plan` says ([`Groups`]), a group
+/// of a vector's lanes each, and the vector's lines are lifted together,
+/// the odd samples restored and the halves interleaved in registers, then
+/// stored a vector of the rows `out` holds at a time, `2 * plan.group`
+/// samples a row.
+///
+/// A step updates each sample of a half from the two samples of the other
+/// half either side of it, which a swizzle takes from their group. Past
+/// either end of a line, the symmetric extension (F.3.7) gives the sample
+/// of the other half at that end: of a line of two samples and more, the
+/// position one past an end reflects to the one before it. The extension
+/// of [`kernels::across_tight`] keeps its margins at the samples they
+/// reflect, step by step, for each step makes a margin's sample from the
+/// reflections of what it makes the sample from, in the other order, which
+/// the steps' sums do not depend on: so the lines come to the same samples
+/// with no margin to fill, and no lane spent on one. The lanes past a
+/// half's samples are of no line, and land only where the row runs on past
+/// the line's.
+///
+/// On short lines that leaves a few instructions a line, where the steps
+/// over lines extended at their margins spent most of theirs on the
+/// margins, on lanes between the lines' and on interleaving each line
+/// alone.
+#[inline(always)]
+fn across_groups<S: Simd, V: Lanes<S>>(
+    simd: S,
+    wavelet: Wavelet,
+    lo: &[i16],
+    hi: &[i16],
+    out: &mut [i16],
+    plan: &Groups,
+) {
+    let (n, g) = (V::LEN, plan.group);
+    let fits = g.is_power_of_two()
+        && g <= n
+        && (1..=g).contains(&plan.lo)
+        && (1..=g).contains(&plan.hi)
+        && out.len() == plan.lines * 2 * g;
+    debug_assert!(
+        fits,
+        "{} samples of lines in groups of {n}: {plan:?}",
+        out.len()
+    );
+    if !fits {
+        return;
+    }
+    // Each lane's place in its group, and where its group starts.
+    let lane = V::from_slice(simd, &LANES[..n]);
+    let place = lane & (g as i16 - 1);
+    let start = lane - place;
+    // The low-pass half's steps read the high-pass samples before and at a
+    // sample's place where a line starts with a low-pass sample, else at
+    // and after it; the high-pass half's the other way about.
+    let (lo_off, hi_off) = if plan.lo_first { (-1, 0) } else { (0, -1) };
+    let (lo_len, hi_len) = (plan.lo, plan.hi);
+    let lo_from = [
+        neighbours(simd, place, start, lo_off, (lo_len, hi_len)),
+        neighbours(simd, place, start, lo_off + 1, (lo_len, hi_len)),
+    ];
+    let hi_from = [
+        neighbours(simd, place, start, hi_off, (hi_len, lo_len)),
+        neighbours(simd, place, start, hi_off + 1, (hi_len, lo_len)),
+    ];
+    let steps = match wavelet {
+        Wavelet::Fix => 4,
+        Wavelet::Rev => 2,
+    };
+    // A vector of each half holds `n / g` lines, which make `2 * n`
+    // samples of rows.
+    for (c, rows) in out.chunks_mut(2 * n).enumerate() {
+        let at = c * n;
+        let (Some(l), Some(h)) = (lo.get(at..at + n), hi.get(at..at + n)) else {
+            debug_assert!(
+                false,
+                "halves of {} and {} for {plan:?}",
+                lo.len(),
+                hi.len()
+            );
+            return;
+        };
+        let (mut l, mut h) = (V::from_slice(simd, l), V::from_slice(simd, h));
+        for s in 0..steps {
+            if s % 2 == 0 {
+                let [a, b] = lo_from;
+                l = group_step(simd, wavelet, s, l, take(h, a), take(h, b));
+            } else {
+                let [a, b] = hi_from;
+                h = group_step(simd, wavelet, s, h, take(l, a), take(l, b));
+            }
+        }
+        if wavelet == Wavelet::Fix {
+            h = h.saturating_add(h);
+        }
+        let (x, y) = if plan.lo_first {
+            l.interleave(h)
+        } else {
+            h.interleave(l)
+        };
+        if rows.len() == 2 * n {
+            x.store_slice(&mut rows[..n]);
+            y.store_slice(&mut rows[n..]);
+        } else {
+            // The last lines, fewer than a vector holds.
+            let mut whole = [0i16; 2 * W];
+            x.store_slice(&mut whole[..n]);
+            y.store_slice(&mut whole[n..2 * n]);
+            let len = rows.len();
+            rows.copy_from_slice(&whole[..len]);
+        }
+    }
 }
 
 /// A line of the 5/3 in 16 bits synthesised horizontally
@@ -1745,15 +2073,23 @@ pub(crate) fn pack_fix(level: Level, out: &mut [u8], rows: &[&[i16]], width: usi
 #[inline(always)]
 fn as_fix<S: Simd>(simd: S, out: &mut [i16], v: &[f32]) {
     let len = out.len().min(v.len());
-    let (out, v) = (&mut out[..len], &v[..len]);
+    let whole = len / N * N;
+    let (out, rest) = out[..len].split_at_mut(whole);
+    as_fix_whole(simd, out, &v[..whole]);
+    kernels::f32_as_fix(rest, &v[whole..len]);
+}
+
+/// [`as_fix`] of the whole vectors of [`N`] samples `out` and `v` hold.
+#[inline(always)]
+fn as_fix_whole<S: Simd>(simd: S, out: &mut [i16], v: &[f32]) {
     let (low, high, level) = (
         f32x16::splat(simd, 0.0),
         f32x16::splat(simd, 255.0),
         f32x16::splat(simd, 128.0),
     );
     let (byte, shift) = (i32x16::splat(simd, 0xFF), i32x16::splat(simd, 128));
-    let (os, or) = out.as_chunks_mut::<N>();
-    let (vs, vr) = v.as_chunks::<N>();
+    let (os, _) = out.as_chunks_mut::<N>();
+    let (vs, _) = v.as_chunks::<N>();
     for (o, v) in os.iter_mut().zip(vs) {
         let v = f32x16::from_slice(simd, v);
         let v = (v.round_ties_even() + level).max(low).min(high);
@@ -1761,7 +2097,6 @@ fn as_fix<S: Simd>(simd: S, out: &mut [i16], v: &[f32]) {
         let (low, high) = s.split();
         low.narrow(high).store_slice(o);
     }
-    kernels::f32_as_fix(or, vr);
 }
 
 pub(crate) fn f32_as_fix(level: Level, out: &mut [i16], v: &[f32]) {
@@ -1817,6 +2152,123 @@ fn pack_fix_alpha16<S: Simd>(
 /// bytes, as [`ict_i16`] and then [`pack_fix`] give them.
 pub(crate) fn ict_pack_fix(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {
     dispatch!(level, simd => pack_fix16(simd, true, out, rows, width));
+}
+
+/// How [`pack_level`] packs each line of 16-bit samples into pixels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Packer {
+    /// Fixed point, as [`pack_fix`] packs it, or [`ict_pack_fix`] through
+    /// the colour transform.
+    Fix,
+    /// Fixed point and a last channel in floating point, as
+    /// [`pack_fix_alpha`] packs it.
+    FixAlpha,
+    /// Integers, as [`pack_i16`] packs it, or [`rct_pack_i16`] through the
+    /// colour transform.
+    Int,
+}
+
+/// The lines of a level held whole in each channel, as the level lays
+/// them out: its even lines one after another and then its odd lines,
+/// `width` samples each, of which a vector of [`N`] lanes takes a whole
+/// number; the lines of `lines` from `y0`, of which `evens` are even.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Level16<'r> {
+    /// The lines of each channel in fixed point or integers, the first
+    /// [`fixed`](Self::fixed).
+    pub(crate) rows: [&'r [i16]; 4],
+    pub(crate) fixed: usize,
+    /// The lines of a last channel in floating point, after those, for
+    /// [`Packer::FixAlpha`].
+    pub(crate) alpha: &'r [f32],
+    pub(crate) width: usize,
+    pub(crate) y0: u32,
+    pub(crate) lines: usize,
+    pub(crate) evens: usize,
+}
+
+/// The widest line [`pack_level`] packs.
+pub(crate) const LEVEL_WIDTH: usize = 128;
+
+/// The lines of a level held whole packed into pixels under one dispatch,
+/// each as `packer` packs a line alone, through the colour transform where
+/// `mct`: the lines of `level` from line `from` on, line `y`'s bytes at
+/// `first + (y - from) * step` of `out`.
+///
+/// Packing a short line costs more in getting to its packer than in packing
+/// it: the dispatch, the vectors of constants it loads and the checks for
+/// its tail. Here they come once for all the lines, which are read in the
+/// order they lie and are of whole vectors, with no tail.
+pub(crate) fn pack_level(
+    level: Level,
+    (packer, mct): (Packer, bool),
+    out: &mut [u8],
+    (first, step): (usize, isize),
+    lines: &Level16<'_>,
+    from: u32,
+) {
+    let place = (first, step);
+    dispatch!(level, simd => match lines.fixed + usize::from(packer == Packer::FixAlpha) {
+        1 => level16::<_, 1>(simd, (packer, mct), out, place, lines, from),
+        2 => level16::<_, 2>(simd, (packer, mct), out, place, lines, from),
+        3 => level16::<_, 3>(simd, (packer, mct), out, place, lines, from),
+        _ => level16::<_, 4>(simd, (packer, mct), out, place, lines, from),
+    });
+}
+
+#[inline(always)]
+fn level16<S: Simd, const C: usize>(
+    simd: S,
+    (packer, mct): (Packer, bool),
+    out: &mut [u8],
+    (first, step): (usize, isize),
+    lines: &Level16<'_>,
+    from: u32,
+) {
+    let (width, y0) = (lines.width, lines.y0);
+    let alpha = packer == Packer::FixAlpha;
+    let fixed = C - usize::from(alpha);
+    let fits = width.is_multiple_of(N) && width <= LEVEL_WIDTH && lines.fixed == fixed;
+    assert!(
+        fits,
+        "lines of {width} pixels packed by whole vectors: {lines:?}"
+    );
+    // A last channel in floating point, made fixed point, is one of the
+    // three the colour transform takes where there are three, as
+    // [`pack_fix_alpha`] takes it.
+    assert!(!mct || C >= 3, "{C} rows for a colour transform of three");
+    let mut last = [0i16; LEVEL_WIDTH];
+    // Line `y` of the level lies at its place among the lines of its
+    // parity, the even lines first.
+    let (even0, odd0) = (y0.div_ceil(2), y0 / 2);
+    for i in 0..lines.lines {
+        let y = if i < lines.evens {
+            2 * (even0 + i as u32)
+        } else {
+            2 * (odd0 + (i - lines.evens) as u32) + 1
+        };
+        if y < from {
+            continue;
+        }
+        let start = first.wrapping_add_signed(step * (y - from) as isize);
+        let out = &mut out[start..start + width * C];
+        let at = i * width;
+        let mut rows: [&[i16]; C] = [&[]; C];
+        for (r, channel) in rows.iter_mut().zip(&lines.rows[..fixed]) {
+            *r = &channel[at..at + width];
+        }
+        if alpha {
+            as_fix_whole(simd, &mut last[..width], &lines.alpha[at..at + width]);
+            rows[C - 1] = &last[..width];
+        }
+        for x0 in (0..width).step_by(N) {
+            if packer == Packer::Int {
+                pack16_lanes::<S, i16x16<S>>(simd, mct, out, &rows, x0);
+            } else {
+                pack_fix_lanes::<S, i16x16<S>>(simd, mct, out, &rows, x0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

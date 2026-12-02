@@ -98,6 +98,17 @@ impl<T> Few<T> {
     }
 }
 
+/// The items of a vector, held in it.
+impl<T> From<Vec<T>> for Few<T> {
+    fn from(all: Vec<T>) -> Self {
+        Self {
+            one: None,
+            two: None,
+            all,
+        }
+    }
+}
+
 impl<T> Deref for Few<T> {
     type Target = [T];
 

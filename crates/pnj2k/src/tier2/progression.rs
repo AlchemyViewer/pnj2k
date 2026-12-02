@@ -262,7 +262,11 @@ impl<'s> Order<'s> {
             full.pw > 0 && full.ph > 0
         };
         let open = |low: &[u16], ri: u32| low[ri as usize] < layers;
-        let mut ends = [0u32; 1 << u8::BITS];
+        // A tile-component has at most 32 levels (T.800 Table A.15), as
+        // the parse and the encoder's parameters hold it to: zeroing a
+        // count for every level a byte could name takes longer than the
+        // counting.
+        let mut ends = [0u32; 33];
         for tc in t.comps.iter().filter(sampled) {
             for r in 0..=tc.levels {
                 ends[usize::from(r)] += u32::from(open(low, tc.res + u32::from(r)));

@@ -2775,6 +2775,51 @@ fn chains_are_taken_again_for_layouts_that_lie_alike() {
     }
 }
 
+/// A viewer's stream of textures of five geometries, three and four
+/// components of three sizes but one: the decoder keeps a layout of each
+/// beside its tile's, so that once each has been decoded, each takes its
+/// own again, the first among them, which four others followed; and each
+/// decodes as on a fresh decoder.
+#[test]
+fn layouts_are_kept_for_five_geometries() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let encode = |w: u32, h: u32, channels: u8| {
+        let pixels = busy_image(w, h, channels, w + h);
+        let stride = w as usize * usize::from(channels);
+        Encoder::new(EncodeParams::second_life())
+            .encode(&ImageRef::new(&pixels, w, h, stride, channels))
+            .unwrap()
+    };
+    let stream = [
+        encode(32, 32, 3),
+        encode(32, 32, 4),
+        encode(48, 32, 3),
+        encode(48, 32, 4),
+        encode(32, 48, 3),
+    ];
+    let parsed: Vec<_> = stream
+        .iter()
+        .map(|d| Codestream::parse(d, Mode::Strict).unwrap())
+        .collect();
+    let req = DecodeRequest::new();
+    let mut decoder = Decoder::new();
+    let mut made = Vec::new();
+    for (d, cs) in stream.iter().zip(&parsed) {
+        decoder.decode(cs, d, &req).unwrap();
+        made.push(decoder.tile.generation());
+    }
+    for (i, (d, cs)) in stream.iter().zip(&parsed).enumerate() {
+        let image = decoder.decode(cs, d, &req).unwrap();
+        assert_eq!(image, Decoder::new().decode(cs, d, &req).unwrap());
+        assert_eq!(
+            decoder.tile.generation(),
+            made[i],
+            "texture {i} made its layout anew"
+        );
+    }
+}
+
 /// A chain of no level, which hands a region of the lowest resolution out,
 /// is set up anew for a texture whose region there is the same but whose
 /// lowest resolution is wider: its subband does not lie as the one the
@@ -3040,8 +3085,10 @@ mod kept_estimates {
         assert!(small.split() > 0);
         drop(small);
 
-        // Into a buffer, as into an image of the decoder's own.
-        let threaded = &requests[9];
+        // Into a buffer, as into an image of the decoder's own: a request
+        // no decode made before works its own out.
+        let fresh = DecodeRequest::new().executor(&two).reduce(1);
+        let threaded = &fresh;
         assert!(!kept(&mut decoder, image(&cs, &a, &whole)));
         assert!(kept(&mut decoder, buffer(&cs, &a, &whole)));
         assert!(!kept(&mut decoder, buffer(&cs, &a, threaded)));
@@ -3051,7 +3098,9 @@ mod kept_estimates {
             assert!(!kept(&mut decoder, planes(&cs, &a, req)), "{req:?}");
             assert!(kept(&mut decoder, planes(&cs, &a, req)), "{req:?}");
         }
-        assert!(!kept(&mut decoder, image(&cs, &a, &whole)));
+        // The pixels' shape is among the last eight kept, four decodes
+        // of planes after it.
+        assert!(kept(&mut decoder, image(&cs, &a, &whole)));
     }
 
     /// Textures of one shape whose main headers differ in their
@@ -3093,6 +3142,28 @@ mod kept_estimates {
         let reduced = DecodeRequest::new().reduce(1);
         assert!(!kept(&mut decoder, image(&cb, &b, &reduced)));
         assert!(kept(&mut decoder, image(&ca, &a, &reduced)));
+    }
+
+    /// A viewer's stream of textures of eight shapes, three and four
+    /// components of four sizes: once each has been decoded, each takes the
+    /// estimate kept for its shape, the first among them, which seven others
+    /// followed.
+    #[test]
+    fn estimates_are_kept_for_eight_shapes() {
+        let sizes = [(32, 32), (48, 32), (32, 48), (40, 40)];
+        let stream: Vec<_> = sizes
+            .iter()
+            .flat_map(|&(w, h)| [3, 4].map(|channels| texture(w, h, channels, w + h)))
+            .collect();
+        let parsed: Vec<_> = stream.iter().map(|d| parse(d)).collect();
+        let req = DecodeRequest::new().reduce(1);
+        let mut decoder = Decoder::new();
+        for (cs, data) in parsed.iter().zip(&stream) {
+            assert!(!kept(&mut decoder, image(cs, data, &req)));
+        }
+        for (i, (cs, data)) in parsed.iter().zip(&stream).enumerate() {
+            assert!(kept(&mut decoder, image(cs, data, &req)), "texture {i}");
+        }
     }
 
     /// `data` with its first component's quantisation given again in its
@@ -5329,6 +5400,63 @@ mod lines_together {
                         alone.as_ref().map(|d| d.warnings().to_vec()),
                     );
                 }
+            }
+        }
+
+        /// The lines of levels held whole, written into the pixels at once
+        /// once the first has synthesised them, give the pixels, reach and
+        /// warnings, and the error, of each line pulled and written alone:
+        /// resolutions whose lines are 16 to 128 samples, the widths written
+        /// at once, of one to four components and an alpha in floating
+        /// point, both wavelets, rows written last first, whole and cut
+        /// short, in fixed and floating point.
+        #[test]
+        fn lines_of_levels_held_whole_decode_as_each_alone(
+            sixteens in 1u32..=8,
+            reduce in 0u8..=2,
+            height in 2u32..120,
+            channels in 1u8..=4,
+            reversible in any::<bool>(),
+            seed in any::<u32>(),
+            cut in 0.3f64..1.0,
+            flip in any::<bool>(),
+        ) {
+            let width = (16 * sixteens) << reduce;
+            let px = busy_image(width, height, channels, seed);
+            let stride = width as usize * usize::from(channels);
+            let image = ImageRef::new(&px, width, height, stride, channels);
+            let Ok(params) = EncodeParams::second_life()
+                .into_builder()
+                .reversible(reversible)
+                .levels(reduce + 2)
+                .code_blocks(16, 16)
+                .build()
+            else {
+                return Ok(());
+            };
+            let Ok(mut bytes) = Encoder::new(params).encode(&image) else {
+                return Ok(());
+            };
+            bytes.truncate(((bytes.len() as f64 * cut) as usize).max(1));
+            let Ok(cs) = Codestream::parse(&bytes, Mode::Lenient) else {
+                return Ok(());
+            };
+            let mut decoder = Decoder::new();
+            for fixed in [true, false] {
+                let req = DecodeRequest::new()
+                    .reduce(reduce)
+                    .fixed_point(fixed)
+                    .flip_rows(flip);
+                LINES_ALONE.with(|s| s.set(true));
+                let alone = decoder.decode(&cs, &bytes, &req);
+                LINES_ALONE.with(|s| s.set(false));
+                let together = decoder.decode(&cs, &bytes, &req);
+                prop_assert!(
+                    together == alone,
+                    "fixed {fixed}: {:?} against {:?}",
+                    together.as_ref().map(|d| d.warnings().to_vec()),
+                    alone.as_ref().map(|d| d.warnings().to_vec()),
+                );
             }
         }
     }

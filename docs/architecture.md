@@ -67,6 +67,16 @@ layout counts its bytes before it allocates them, against
 `Limits::max_layout_bytes` and the code-block and precinct counts against
 `max_code_blocks`, and allocates each array to its exact size.
 
+A decoder's layout made anew lays out the first tile-component of each
+kind in full and copies it for the others of that kind (`Template`): those
+of the same sample separations, precision and coding parameters lie on the
+same grid and come to the same subbands' steps, so each of their
+resolutions, subbands, code-blocks, precincts, precinct-bands and tag trees
+is the template's but for where it names its children. A texture's three
+or four components are of one kind. A copy passes every count's limit
+where its totals do, as the counts only grow; where they do not, it is laid
+out in full, which fails where it should.
+
 A decoder's layout keeps its code-blocks, precincts and tag trees with
 copies of the tile-components, resolutions and subbands they were made
 for (`Made`). A later tile of the same geometry under the same limits
@@ -78,19 +88,21 @@ includes few of its thousands. The
 copies count against `max_layout_bytes`, and the kept arrays go first
 where they leave no room for a different layout.
 
-Beside its tile's layout a decoder keeps up to three layouts of other
+Beside its tile's layout a decoder keeps up to four layouts of other
 geometries, each of at most 64 KiB (`Decoder::lay_kept`), so that a viewer
 streaming textures of a few kinds, such as small textures of three and
-four components, lossy and lossless, makes each kind's code-blocks,
-precincts and tag trees once. They count as storage the decoder keeps.
-A layout of the same geometry keeps its generation (`Tile::generation`)
-and its tile-components, resolutions and subbands, laying out only their
-quantisation anew (`Tile::restep`). A component's chain set up for it is
+four components in a few sizes, lossy and lossless, makes each kind's
+code-blocks, precincts and tag trees once. They count as storage the
+decoder keeps. A layout of the same geometry keeps its generation
+(`Tile::generation`) and its tile-components, resolutions and subbands,
+laying out only their quantisation anew (`Tile::restep`), a
+tile-component of the same precision, parameters and levels as the one
+before it taking that one's steps. A component's chain set up for it is
 taken again, its strips taking the new subbands' steps (`Chain::restep`);
 so is one set up for another layout whose subbands and levels lie alike
 (`Chain::lies_as`), or for the other of the 5/3 and the 9/7 in 16 bits,
 whose factors it takes. The working-memory estimate is kept for the last
-four shapes of codestream, compared value by value, among them those of a
+eight shapes of codestream, compared value by value, among them those of a
 tile whose tile-part headers give its parameters, as well as for the last
 main header to the byte.
 
@@ -367,6 +379,20 @@ ring's: each step reads only lines that no step between changes. On short
 lines the calls and bookkeeping of lifting a line at a time cost more than
 the arithmetic, so small textures and the low resolutions of a streamed
 texture's first steps decode in less time.
+
+Such a level of lines of at most 32 samples lays each line's halves in a
+group of 8 or 16 samples, half its row's stride, with no margin
+(`Level::grouped`; of floating-point samples, lines of 16 or 32 alone,
+whose halves fill their groups). A vector then holds whole lines' halves,
+two or four of them, and their horizontal synthesis runs in registers:
+each step takes the other half's samples either side of a sample by a
+swizzle within each group, where the one past a line's end is the one at
+that end, as the symmetric extension reflects it; then the odd samples
+are restored, the halves interleaved and the rows stored, a vector of
+them at a time. The extension's margins, which each step keeps at the
+samples they reflect, are not filled, and no lane is spent on them or on
+samples between the lines: on such lines filling margins, stepping over
+them and interleaving each line alone had been most of the work.
 
 For `DecodeRequest::region`, the chain returns only the window's lines.
 Each level synthesises the columns needed by the level above, extending
@@ -659,6 +685,14 @@ as for channels on different paths, for one channel
 decoded without the others its colour transform joins, and for planes,
 the lines are copied out of the chains and the transform runs on the
 copies in place.
+
+Where every channel's chain hands out the lines of a level held whole,
+of whole vectors and up to 128 samples, the first line synthesises them
+and the rest go into the pixels under one call (`vector::pack_level`), in
+the order the level lays them out, even lines then odd: on such short
+lines the packer's call, its constants and the checks for a line's tail,
+with each chain's check of where it stands, cost more than packing the
+line.
 
 Where every channel's chain has no level of synthesis, as where a decode
 keeps a texture's lowest subband alone, a strip's row of code-blocks holds

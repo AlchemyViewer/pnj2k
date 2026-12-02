@@ -388,6 +388,26 @@ pub(crate) fn across<T>(
     );
 }
 
+/// How the lines of a level held whole lie for their horizontal synthesis
+/// in groups ([`vector::across_fix_groups`](super::vector::across_fix_groups)):
+/// each line's halves at the start of a group of `group` samples, the
+/// halves of line `i` at `i * group` of their buffers, with no margin, and
+/// each line synthesised into `2 * group` samples of its row, the first
+/// `lo + hi` its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Groups {
+    /// The samples from one line's half to the next: 8 or 16.
+    pub(crate) group: usize,
+    /// The lines.
+    pub(crate) lines: usize,
+    /// The samples of each line's low-pass half, and of its high-pass half,
+    /// at least one each.
+    pub(crate) lo: usize,
+    pub(crate) hi: usize,
+    /// Whether a line's first sample is a low-pass sample.
+    pub(crate) lo_first: bool,
+}
+
 /// The samples a step over a level's lines, held whole, runs on to where
 /// its halves have room: the narrower vector's lanes ([`across_tight`]).
 pub(crate) const WHOLE_RUN: usize = 16;
@@ -489,13 +509,15 @@ pub(crate) fn lift_lines<T>(
     if w == 0 {
         return;
     }
+    // The lines of each parity, worked out once: a division for each step
+    // costs about what a step over a small level's lines does.
+    let (evens, odds) = (even.len() / w, odd.len() / w);
     for s in 0..steps {
-        let (updated, from) = if s % 2 == 0 {
-            (&mut *even, &*odd)
+        let (updated, from, n, m) = if s % 2 == 0 {
+            (&mut *even, &*odd, evens, odds)
         } else {
-            (&mut *odd, &*even)
+            (&mut *odd, &*even, odds, evens)
         };
-        let (n, m) = (updated.len() / w, from.len() / w);
         if n == 0 || m == 0 {
             continue;
         }

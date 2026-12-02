@@ -586,6 +586,125 @@ pub(crate) fn component_rect(tile: Rect, dx: u32, dy: u32) -> Rect {
     }
 }
 
+/// What lays a tile-component out: its component's sample separations
+/// and precision, and its coding parameters, by address.
+type TemplateKey = (u32, u32, u8, usize);
+
+/// What lays out tile-component `c` of the image `siz`, whose parameters
+/// are `cp`.
+fn key_of(siz: &Siz, c: usize, cp: &CompParams) -> TemplateKey {
+    let comp = siz.components[c];
+    (
+        comp.dx.into(),
+        comp.dy.into(),
+        comp.precision,
+        std::ptr::from_ref(cp).addr(),
+    )
+}
+
+/// A tile-component a layout made anew lays out in full, for a later one
+/// of the same [`TemplateKey`] to copy ([`Tile::lay`]): one of the same
+/// sample separations under the same parameters lies on the same grid,
+/// and one of the same precision too comes to the same subbands' bit-planes
+/// and steps, so that each of its resolutions, subbands, code-blocks,
+/// precincts, precinct-bands and tag trees is the template's but for where
+/// it names its children.
+#[derive(Clone, Copy, Default)]
+struct Template {
+    comp: usize,
+    key: TemplateKey,
+    /// Its first resolution and subband.
+    res: u32,
+    bands: u32,
+    /// The precincts, precinct-bands and code-blocks it counts, and the
+    /// levels and nodes of its tag trees.
+    precincts: u64,
+    precinct_bands: u64,
+    blocks: u64,
+    tree_levels: u64,
+    tree_nodes: u64,
+    /// Its first code-block, precinct, precinct-band and tag tree, once
+    /// made.
+    first_block: u32,
+    first_precinct: u32,
+    first_pb: u32,
+    first_tree: u32,
+}
+
+/// The templates a layout keeps: as many kinds of tile-component as an
+/// image of colour, opacity and another plane may have.
+const TEMPLATES: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// Whether layouts on this thread lay every tile-component out in
+    /// full, for tests that compare the copies of templates with it.
+    static IN_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a layout lays every tile-component out in full, copying none
+/// ([`Template`]): in tests that ask for it.
+fn in_full() -> bool {
+    #[cfg(test)]
+    return IN_FULL.get();
+    #[cfg(not(test))]
+    false
+}
+
+/// The tile-components a layout made anew lays out in full for others to
+/// copy, at most [`TEMPLATES`] of them, the first of each key.
+#[derive(Default)]
+struct Templates([Option<Template>; TEMPLATES]);
+
+/// How a layout lays out a tile-component that has resolutions of its own.
+enum Role {
+    /// In full, for no other to copy.
+    Alone,
+    /// In full, as the template in this slot, for others to copy.
+    Template(usize),
+    /// As a copy of this template.
+    Copy(Template),
+}
+
+impl Templates {
+    /// The template of key `key`, where there is one.
+    fn like(&self, key: TemplateKey) -> Option<Template> {
+        self.0.iter().flatten().find(|t| t.key == key).copied()
+    }
+
+    /// Keeps `t`, where there is room.
+    fn add(&mut self, t: Template) {
+        if let Some(slot) = self.0.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(t);
+        }
+    }
+
+    /// Changes the template in slot `k`.
+    fn set(&mut self, k: usize, f: impl FnOnce(&mut Template)) {
+        if let Some(t) = &mut self.0[k] {
+            f(t);
+        }
+    }
+
+    /// How tile-component `c` of the image `siz`, under parameters `p`, is
+    /// laid out, as its subbands were: a copy of the template of its key,
+    /// that template, or alone.
+    fn role(&self, siz: &Siz, p: &TileParams, c: usize) -> Role {
+        if self.0[0].is_none() {
+            return Role::Alone;
+        }
+        let key = key_of(siz, c, &p.comps[c]);
+        for (k, t) in self.0.iter().enumerate() {
+            match t {
+                Some(t) if t.key == key && t.comp == c => return Role::Template(k),
+                Some(t) if t.key == key => return Role::Copy(*t),
+                _ => {}
+            }
+        }
+        Role::Alone
+    }
+}
+
 impl Tile {
     /// Lays out tile `rect`'s code-blocks and precincts, refusing more of
     /// either than the limits allow, or a layout of more bytes than they
@@ -779,6 +898,8 @@ impl Tile {
         let mut blocks = 0u64;
         let mut precincts = 0u64;
         let mut precinct_bands = 0u64;
+        // The tile-components laid out in full for others like them to copy.
+        let mut templates = Templates::default();
         for (c, cp) in p.comps.iter().enumerate() {
             let comp = siz.components[c];
             let (dx, dy) = (u32::from(comp.dx), u32::from(comp.dy));
@@ -796,6 +917,33 @@ impl Tile {
             if res != laid {
                 continue;
             }
+            // One that samples the tile, laid out as an earlier one is, is
+            // a copy of it: where every count stays within its limit, as
+            // each would as it grew, its resolutions and subbands are the
+            // template's, each naming its own first subband. Otherwise it
+            // is laid out in full, which fails where it should.
+            let key = (share && !crect.is_empty() && !in_full()).then(|| key_of(siz, c, cp));
+            let found = key.and_then(|key| templates.like(key));
+            if let Some(t) = found
+                && precincts + t.precincts <= most
+                && blocks + t.blocks <= most
+            {
+                let first = self.bands.len() as u32;
+                for i in 0..=usize::from(levels) {
+                    let mut res = self.resolutions[t.res as usize + i];
+                    res.bands = res.bands - t.bands + first;
+                    self.resolutions.push(res);
+                }
+                let from = t.bands as usize;
+                self.bands
+                    .extend_from_within(from..from + 1 + 3 * usize::from(levels));
+                precincts += t.precincts;
+                precinct_bands += t.precinct_bands;
+                blocks += t.blocks;
+                continue;
+            }
+            let first_band = self.bands.len() as u32;
+            let before = (precincts, precinct_bands, blocks);
             for r in 0..=levels {
                 let rr = rect_at_level(crect, u32::from(levels - r));
                 let (ppx, ppy) = cp.style.precinct(r.into());
@@ -849,6 +997,18 @@ impl Tile {
                     });
                 }
             }
+            if let (Some(key), None) = (key, found) {
+                templates.add(Template {
+                    comp: c,
+                    key,
+                    res: laid,
+                    bands: first_band,
+                    precincts: precincts - before.0,
+                    precinct_bands: precinct_bands - before.1,
+                    blocks: blocks - before.2,
+                    ..Template::default()
+                });
+            }
         }
         bytes = bytes
             .saturating_add(items::<CodeBlock>(blocks))
@@ -867,21 +1027,45 @@ impl Tile {
         // come to.
         self.generation = new_generation();
         self.unmake();
-        // Each precinct-band's two tag trees, sized as they will be made.
+        // Each precinct-band's two tag trees, sized as they will be made,
+        // resolution by resolution; a copy's are its template's.
         let (mut levels, mut nodes) = (0u64, 0u64);
-        for res in &self.resolutions {
-            let r = usize::from(res.band_count > 1);
-            for j in 0..res.ph {
-                for i in 0..res.pw {
-                    for band in self.res_bands(res) {
-                        let (bx0, by0, bx1, by1) = precinct_band(res, band, r, i, j);
-                        let (l, n) = TagTrees::size(bx1 - bx0, by1 - by0);
-                        levels += 2 * l;
-                        nodes += 2 * n;
-                    }
+        let trees = |levels, nodes| TagTrees::bytes_for(2 * precinct_bands, levels, nodes);
+        let mut next = 0;
+        for c in 0..self.comps.len() {
+            let tc = self.comps[c];
+            if tc.res < next {
+                continue;
+            }
+            next = tc.res + u32::from(tc.levels) + 1;
+            let role = templates.role(siz, p, c);
+            if let Role::Copy(t) = role {
+                let (l, n) = (levels + t.tree_levels, nodes + t.tree_nodes);
+                // Every count on the way was less.
+                if check(bytes.saturating_add(trees(l, n))).is_ok() {
+                    (levels, nodes) = (l, n);
+                    continue;
                 }
             }
-            check(bytes.saturating_add(TagTrees::bytes_for(2 * precinct_bands, levels, nodes)))?;
+            let before = (levels, nodes);
+            for res in &self.resolutions[tc.res as usize..next as usize] {
+                let r = usize::from(res.band_count > 1);
+                for j in 0..res.ph {
+                    for i in 0..res.pw {
+                        for band in self.res_bands(res) {
+                            let (bx0, by0, bx1, by1) = precinct_band(res, band, r, i, j);
+                            let (l, n) = TagTrees::size(bx1 - bx0, by1 - by0);
+                            levels += 2 * l;
+                            nodes += 2 * n;
+                        }
+                    }
+                }
+                check(bytes.saturating_add(trees(levels, nodes)))?;
+            }
+            if let Role::Template(k) = role {
+                let (l, n) = (levels - before.0, nodes - before.1);
+                templates.set(k, |t| (t.tree_levels, t.tree_nodes) = (l, n));
+            }
         }
         // Make the code-blocks and precincts only once every count has
         // passed its limit. Each old array can be larger than the new
@@ -903,30 +1087,8 @@ impl Tile {
             room(levels)?,
             room(nodes)?,
         )?;
-        for band in &mut self.bands {
-            band.blocks = self.blocks.len() as u32;
-            let (rect, xcb, ycb) = (band.rect, band.xcb, band.ycb);
-            for j in 0..band.bh {
-                let by = band.by0 + j;
-                let y0 = (by << ycb).max(rect.y0);
-                let y1 = ((u64::from(by) + 1) << ycb).min(rect.y1.into()) as u32;
-                // A row at a time, of a length known, with no test of the
-                // room for each: a layout of a large texture makes
-                // thousands.
-                let row = (band.bx0..band.bx0 + band.bw).map(|bx| CodeBlock {
-                    rect: Rect {
-                        x0: (bx << xcb).max(rect.x0),
-                        y0,
-                        x1: ((u64::from(bx) + 1) << xcb).min(rect.x1.into()) as u32,
-                        y1,
-                    },
-                    ..CodeBlock::default()
-                });
-                self.blocks.extend(row);
-            }
-        }
-        // Each resolution once: those a tile-component shares with an
-        // earlier one lie before the next to lay.
+        // Each tile-component's subbands' code-blocks, in the subbands'
+        // order: a copy's are its template's.
         let mut next = 0;
         for c in 0..self.comps.len() {
             let tc = self.comps[c];
@@ -934,6 +1096,71 @@ impl Tile {
                 continue;
             }
             next = tc.res + u32::from(tc.levels) + 1;
+            let first = self.resolutions[tc.res as usize].bands as usize;
+            let count = 1 + 3 * usize::from(tc.levels);
+            let role = templates.role(siz, p, c);
+            if let Role::Copy(t) = role {
+                let made = self.blocks.len() as u32;
+                let from = t.first_block as usize;
+                self.blocks
+                    .extend_from_within(from..from + t.blocks as usize);
+                for i in 0..count {
+                    let blocks = self.bands[t.bands as usize + i].blocks;
+                    self.bands[first + i].blocks = blocks - t.first_block + made;
+                }
+                continue;
+            }
+            if let Role::Template(k) = role {
+                let made = self.blocks.len() as u32;
+                templates.set(k, |t| t.first_block = made);
+            }
+            for band in &mut self.bands[first..first + count] {
+                band.blocks = self.blocks.len() as u32;
+                let (rect, xcb, ycb) = (band.rect, band.xcb, band.ycb);
+                for j in 0..band.bh {
+                    let by = band.by0 + j;
+                    let y0 = (by << ycb).max(rect.y0);
+                    let y1 = ((u64::from(by) + 1) << ycb).min(rect.y1.into()) as u32;
+                    // A row at a time, of a length known, with no test of
+                    // the room for each: a layout of a large texture makes
+                    // thousands.
+                    let row = (band.bx0..band.bx0 + band.bw).map(|bx| CodeBlock {
+                        rect: Rect {
+                            x0: (bx << xcb).max(rect.x0),
+                            y0,
+                            x1: ((u64::from(bx) + 1) << xcb).min(rect.x1.into()) as u32,
+                            y1,
+                        },
+                        ..CodeBlock::default()
+                    });
+                    self.blocks.extend(row);
+                }
+            }
+        }
+        // Each resolution once: those a tile-component shares with an
+        // earlier one lie before the next to lay.
+        // A copy's precincts, precinct-bands and tag trees are its
+        // template's, each naming its own.
+        let mut next = 0;
+        for c in 0..self.comps.len() {
+            let tc = self.comps[c];
+            if tc.res < next {
+                continue;
+            }
+            next = tc.res + u32::from(tc.levels) + 1;
+            let role = templates.role(siz, p, c);
+            if let Role::Copy(t) = role {
+                self.copy_precincts(&t, tc);
+                continue;
+            }
+            if let Role::Template(k) = role {
+                let made = (
+                    self.precincts.len() as u32,
+                    self.precinct_bands.len() as u32,
+                    self.tags.count(),
+                );
+                templates.set(k, |t| (t.first_precinct, t.first_pb, t.first_tree) = made);
+            }
             for r in 0..=usize::from(tc.levels) {
                 let ri = tc.res as usize + r;
                 self.resolutions[ri].precincts = self.precincts.len() as u32;
@@ -1011,21 +1238,39 @@ impl Tile {
     fn restep(&mut self, siz: &Siz, p: &TileParams) -> Result<(u64, u64, u64, bool), Error> {
         let (mut blocks, mut precincts, mut precinct_bands) = (0u64, 0u64, 0u64);
         let mut stepped = false;
+        // The last tile-component whose steps were worked out, by what
+        // they are worked out from, and its first subband: one after it of
+        // the same precision, parameters and levels comes to the same,
+        // subband by subband.
+        let mut like: Option<((i32, usize, u8), usize)> = None;
         for (c, cp) in p.comps.iter().enumerate() {
             let precision = i32::from(siz.components[c].precision);
             let tc = self.comps[c];
+            let key = (precision, std::ptr::from_ref(cp).addr(), tc.levels);
+            let first = self.resolutions[tc.res as usize].bands as usize;
+            let from = like.filter(|&(k, _)| k == key).map(|(_, from)| from);
             for r in 0..=tc.levels {
                 let res = self.resolutions[tc.res as usize + usize::from(r)];
                 let count = u64::from(res.pw) * u64::from(res.ph);
                 precincts += count;
                 precinct_bands += count * u64::from(res.band_count);
                 for (k, s) in subbands(tc.levels, r).enumerate() {
-                    let (mb, step) = quantised(cp, precision, s.index, s.level, s.orient)?;
-                    let band = &mut self.bands[res.bands as usize + k];
+                    let at = res.bands as usize + k;
+                    let (mb, step) = match from {
+                        Some(from) => {
+                            let band = &self.bands[from + at - first];
+                            (band.mb, band.step)
+                        }
+                        None => quantised(cp, precision, s.index, s.level, s.orient)?,
+                    };
+                    let band = &mut self.bands[at];
                     blocks += u64::from(band.bw) * u64::from(band.bh);
                     stepped |= band.mb != mb || band.step.to_bits() != step.to_bits();
                     (band.mb, band.step) = (mb, step);
                 }
+            }
+            if from.is_none() {
+                like = Some((key, first));
             }
         }
         Ok((blocks, precincts, precinct_bands, stepped))
@@ -1184,6 +1429,33 @@ impl Tile {
         made.bands.extend_from_slice(&self.bands);
         made.limits = Some(*limits);
         made.valid = true;
+    }
+
+    /// Makes the precincts, precinct-bands and tag trees of tile-component
+    /// `tc`, a copy of template `t`, as copies of the template's, each
+    /// naming its own.
+    fn copy_precincts(&mut self, t: &Template, tc: TileComp) {
+        let made = self.precincts.len() as u32;
+        let made_pb = self.precinct_bands.len() as u32;
+        let made_tree = self.tags.count();
+        let (from, from_res) = (t.first_precinct, t.res as usize);
+        for r in 0..=usize::from(tc.levels) {
+            let precincts = self.resolutions[from_res + r].precincts;
+            self.resolutions[tc.res as usize + r].precincts = precincts - from + made;
+        }
+        let precincts = from as usize..from as usize + t.precincts as usize;
+        self.precincts.extend_from_within(precincts);
+        for p in &mut self.precincts[made as usize..] {
+            p.bands = p.bands - t.first_pb + made_pb;
+        }
+        let bands = t.first_pb as usize..t.first_pb as usize + t.precinct_bands as usize;
+        self.precinct_bands.extend_from_within(bands);
+        for pb in &mut self.precinct_bands[made_pb as usize..] {
+            pb.inclusion = pb.inclusion - t.first_tree + made_tree;
+            pb.zero_planes = pb.zero_planes - t.first_tree + made_tree;
+        }
+        let trees = 2 * t.precinct_bands as u32;
+        self.tags.copy(t.first_tree..t.first_tree + trees);
     }
 
     fn precinct(&mut self, res: &Res, r: usize, i: u32, j: u32) {
@@ -1839,5 +2111,135 @@ mod tests {
         let mb = |r: usize| -> Vec<i32> { steps(&tile, r).iter().map(|s| s.2).collect() };
         assert_eq!(mb(0), [8]);
         assert_eq!(mb(1), [9, 11, 10]);
+    }
+
+    /// A codestream of SIZ's eight sizes, components of the precisions
+    /// and subsampling `comps` gives as Ssiz, XRsiz and YRsiz, the COD and
+    /// QCD bodies, and COC bodies for the components they name; with one
+    /// tile-part of no packets.
+    fn parsed_with(
+        sizes: [u32; 8],
+        comps: &[(u8, u8, u8)],
+        cod: &[u8],
+        qcd: &[u8],
+        cocs: &[Vec<u8>],
+    ) -> Codestream {
+        let mut b = vec![0xFF, 0x4F];
+        let mut siz = vec![0, 0];
+        for v in sizes {
+            siz.extend_from_slice(&v.to_be_bytes());
+        }
+        siz.extend_from_slice(&(comps.len() as u16).to_be_bytes());
+        for &(ssiz, dx, dy) in comps {
+            siz.extend_from_slice(&[ssiz, dx, dy]);
+        }
+        segment(&mut b, 0xFF51, &siz);
+        segment(&mut b, 0xFF52, cod);
+        segment(&mut b, 0xFF5C, qcd);
+        for coc in cocs {
+            segment(&mut b, 0xFF53, coc);
+        }
+        b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 14, 0, 1, 0xFF, 0x93]);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        Codestream::parse(&b, crate::Mode::Lenient).unwrap()
+    }
+
+    /// The arrays a layout holds, as text.
+    fn arrays(t: &Tile) -> String {
+        format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            t.comps, t.resolutions, t.bands, t.blocks, t.precincts, t.precinct_bands, t.tags
+        )
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(1024))]
+
+        /// A layout made anew lays out each tile-component like an earlier
+        /// one, of the same sample separations, precision and parameters,
+        /// as a copy of it ([`Template`]), and comes to what laying every
+        /// one out in full comes to: the same arrays and bytes, or the same
+        /// error where a limit stops it, laid into a fresh tile or one that
+        /// held another layout.
+        #[test]
+        fn copies_of_tile_components_lay_out_as_in_full(
+            origin in (0u32..24, 0u32..24),
+            size in (1u32..90, 1u32..90),
+            tile in (1u32..70, 1u32..70),
+            tile_origin in (0u32..24, 0u32..24),
+            comps in proptest::collection::vec((0u8..2, 1u8..3, 1u8..3), 1..7),
+            levels in 0u8..5,
+            block in (0u8..4, 0u8..4),
+            precincts in proptest::option::of(proptest::collection::vec((1u8..8, 1u8..8), 6)),
+            own in proptest::option::of((0usize..6, 0u8..4)),
+            limits in (0u64..4, 0u64..4),
+            t in 0u32..4,
+            first in 0usize..4,
+        ) {
+            let (x0, y0) = origin;
+            let (tx0, ty0) = (tile_origin.0.min(x0), tile_origin.1.min(y0));
+            // A tile reaches past the image's origin.
+            let (tw, th) = (tile.0.max(x0 - tx0 + 1), tile.1.max(y0 - ty0 + 1));
+            let sizes = [x0 + size.0, y0 + size.1, x0, y0, tw, th, tx0, ty0];
+            let comps: Vec<_> = comps.iter().map(|&(p, dx, dy)| ([7, 9, 11][usize::from(p)], dx, dy)).collect();
+            let style = |levels: u8| {
+                let mut s = vec![levels, block.0, block.1, 0, 1];
+                if let Some(pp) = &precincts {
+                    s.extend(pp[..=usize::from(levels)].iter().map(|&(x, y)| x | y << 4));
+                }
+                s
+            };
+            let scod = u8::from(precincts.is_some());
+            let mut cod = vec![scod, 0, 0, 1, 0];
+            cod.extend(style(levels));
+            let mut qcd = vec![0x40];
+            qcd.extend((0..=3 * usize::from(levels)).map(|i| ((8 + i % 3) as u8) << 3));
+            // A component of its own parameters, where there is one.
+            let cocs: Vec<Vec<u8>> = own
+                .filter(|&(c, _)| c < comps.len())
+                .map(|(c, l)| {
+                    let mut coc = vec![c as u8, scod];
+                    coc.extend(style(l.min(levels)));
+                    vec![coc]
+                })
+                .unwrap_or_default();
+            let cs = parsed_with(sizes, &comps, &cod, &qcd, &cocs);
+            let t = t % cs.siz.tiles();
+            let rect = cs.siz.tile_rect(t);
+            let p = cs.tile_params(t);
+            let limits = Limits::default()
+                .max_code_blocks([1, 7, 40, 1 << 24][limits.0 as usize])
+                .max_layout_bytes([600, 4000, 20000, 1 << 28][limits.1 as usize]);
+            // Another layout to lay out into, under the same limits: none, a
+            // smaller one, a larger, or one of the same geometry quantised
+            // otherwise, whose subbands are stepped anew.
+            let requantised: Vec<u8> = qcd.iter().enumerate().map(|(i, &b)| if i == 0 { b } else { b + 8 }).collect();
+            let other = [
+                None,
+                Some(([8, 8, 0, 0, 8, 8, 0, 0], qcd.clone())),
+                Some(([300, 200, 0, 0, 300, 200, 0, 0], qcd.clone())),
+                Some((sizes, requantised)),
+            ][first].clone();
+            let lay = |in_full: bool, before: bool| {
+                IN_FULL.set(in_full);
+                let mut tile = Tile::default();
+                if let (Some((sizes, qcd)), true) = (&other, before) {
+                    let cs = parsed_with(*sizes, &comps, &cod, qcd, &cocs);
+                    let t = t % cs.siz.tiles();
+                    let _ = tile.lay(&cs.siz, &limits, cs.siz.tile_rect(t), cs.tile_params(t), true);
+                }
+                let laid = tile.lay(&cs.siz, &limits, rect, p, true);
+                IN_FULL.set(false);
+                (format!("{laid:?}"), arrays(&tile), tile.layout_bytes())
+            };
+            let copied = lay(false, true);
+            proptest::prop_assert_eq!(&copied, &lay(true, true));
+            // Laid out where another was, it is as a fresh layout is.
+            let fresh = lay(true, false);
+            if fresh.0 == "Ok(())" {
+                proptest::prop_assert_eq!(&copied.0, &fresh.0);
+                proptest::prop_assert_eq!(&copied.1, &fresh.1);
+            }
+        }
     }
 }

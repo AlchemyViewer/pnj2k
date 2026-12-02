@@ -155,6 +155,11 @@ impl CompList {
 impl Index<usize> for CompList {
     type Output = CompParams;
 
+    /// Inlined, with the list that names no component taken first: every
+    /// component of most images shares its parameters, and a decode looks
+    /// them up for every subband it lays out and every code-block a packet
+    /// header includes.
+    #[inline]
     fn index(&self, index: usize) -> &CompParams {
         let c = index;
         assert!(
@@ -162,6 +167,9 @@ impl Index<usize> for CompList {
             "component {c} of a tile of {} components",
             self.len
         );
+        if let (true, Others::Same(p)) = (self.named.is_empty(), &self.others) {
+            return p;
+        }
         let found = self.named.binary_search_by_key(&c, |e| usize::from(e.0));
         match (found, &self.others) {
             (Ok(i), _) => &self.named[i].1,

@@ -168,6 +168,40 @@ impl TagTrees {
         Ok(self.nodes[leaf as usize].0 < threshold)
     }
 
+    /// How many trees there are: the index the next added takes.
+    pub(crate) fn count(&self) -> u32 {
+        self.trees.len() as u32
+    }
+
+    /// Adds a copy of each of the trees `trees`, in order, each as
+    /// [`add`](Self::add) makes it: of the same widths, its nodes' values
+    /// unknown with no bound proved. The trees are those added last, before
+    /// any of them was decoded, and each tree's levels and nodes follow the
+    /// last's, as [`add`](Self::add) lays them.
+    pub(crate) fn copy(&mut self, trees: std::ops::Range<u32>) {
+        if trees.is_empty() {
+            return;
+        }
+        let (first, _) = self.trees[trees.start as usize];
+        let (last, count) = self.trees[trees.end as usize - 1];
+        let levels = first as usize..(last + count) as usize;
+        // Every tree ends at its root, a level of one node.
+        let nodes =
+            self.levels[levels.start].1 as usize..self.levels[levels.end - 1].1 as usize + 1;
+        let (to_level, to_node) = (self.levels.len(), self.nodes.len());
+        let made = self.trees.len();
+        self.trees
+            .extend_from_within(trees.start as usize..trees.end as usize);
+        for t in &mut self.trees[made..] {
+            t.0 = t.0 - first + to_level as u32;
+        }
+        self.levels.extend_from_within(levels.clone());
+        for l in &mut self.levels[to_level..] {
+            l.1 = l.1 - nodes.start as u32 + to_node as u32;
+        }
+        self.nodes.resize(to_node + nodes.len(), (u32::MAX, 0));
+    }
+
     /// Decodes whether leaf `(x, y)` of tree `tree` is below `threshold`, as
     /// [`decode`](Self::decode) does, or, where a node on its path is
     /// proved at or above it ([`proved_above`](Self::proved_above)), gives

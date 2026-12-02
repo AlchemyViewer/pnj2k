@@ -28,6 +28,7 @@ use crate::codestream::{Codestream, CodingStyle, Component, Rect, Siz};
 use crate::colour::Conversion;
 use crate::error::Warnings;
 use crate::executor::Executor;
+use crate::few::Few;
 use crate::limits::clear_for;
 use crate::output::{
     self, Decoded, DecodedShape, Image, ImageMut, Lattice, PixelFormat, Pixels, Plane, Planes,
@@ -35,7 +36,7 @@ use crate::output::{
 };
 use crate::pipeline::ahead::{self, Ahead, Shared};
 use crate::pipeline::relay::{self, Crew, Pipe, Tap};
-use crate::pipeline::{self, Chain, Ctx, Input, Lane, Lines, Ops, Setup};
+use crate::pipeline::{self, Chain, Ctx, HeldRows, Input, Lane, Lines, Ops, Setup};
 use crate::tier1;
 use crate::tier2::{self, Keep, Packets, TilePackets};
 use crate::tile::{
@@ -441,10 +442,10 @@ impl<'a> DecodeRequest<'a> {
 ///
 /// Repeated successful decodes into a caller's buffer allocate nothing if
 /// the parsed codestream, data and request are unchanged, lines go directly
-/// into pixels, no tile requires whole-tile decoding, and there are no
-/// warnings. See [`decode_into`](Self::decode_into). A decode that reports
-/// warnings allocates a warning list, and one over threads that takes an
-/// image's tiles at once a list of the output's rows.
+/// into pixels, no tile requires whole-tile decoding, and there are no more
+/// than two warnings. See [`decode_into`](Self::decode_into). A decode that
+/// reports more allocates a warning list, and one over threads that takes
+/// an image's tiles at once a list of the output's rows.
 ///
 /// # Examples
 ///
@@ -626,7 +627,7 @@ struct Estimate {
 }
 
 /// The shapes of codestream whose estimates a decoder keeps.
-const SHAPES: usize = 4;
+const SHAPES: usize = 8;
 
 impl Default for Estimate {
     fn default() -> Self {
@@ -650,10 +651,18 @@ impl Estimate {
 
     /// Keeps `bytes` as `shape`'s estimate, the latest: in slot `at`, where
     /// it was taken from that slot and is there still, else in the least
-    /// recent's.
+    /// recent's. Between a decode taking it and keeping it nothing changes
+    /// the slots but letting the decoder's storage go, which empties them
+    /// all: a slot that holds a shape still holds that one.
     fn keep_shape(&mut self, shape: &EstimateShape, bytes: u64, at: Option<usize>) {
         let slot = match at {
-            Some(i) if self.shapes[i].as_ref().is_some_and(|(s, _)| s == shape) => i,
+            Some(i) if self.shapes[i].is_some() => {
+                debug_assert!(
+                    self.shapes[i].as_ref().is_some_and(|(s, _)| s == shape),
+                    "the slot an estimate was taken from holds another shape"
+                );
+                i
+            }
             _ => {
                 let i = usize::from(self.recent[SHAPES - 1]);
                 self.shapes[i] = Some((*shape, bytes));
@@ -676,14 +685,18 @@ impl Estimate {
 /// region-of-interest shift and the samples it is synthesised in, which
 /// are all its quantisation is read for ([`path_of`]), under the tile's
 /// parameters, the main header's or its own; whether the colour transform
-/// is on; and the image and its tile. Compared in that order, which tells
-/// the kinds of texture a viewer streams apart at their first component.
+/// is on; and the image and its tile. Compared field by field in the order
+/// they are declared: how many components there are and the image and its
+/// tile first, in which the kinds of texture a viewer streams differ, and
+/// which take a few words, and each component's coding style last, which
+/// they share and which takes some tens of bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct EstimateShape {
-    comps: [Option<(Component, CodingStyle, u8, Path)>; MAX_CHANNELS],
-    mct: bool,
+    count: usize,
     grid: [u32; 10],
+    mct: bool,
     key: EstimateKey,
+    comps: [Option<(Component, CodingStyle, u8, Path)>; MAX_CHANNELS],
 }
 
 impl EstimateShape {
@@ -715,10 +728,11 @@ impl EstimateShape {
             siz.tiles_y,
         ];
         Some(Self {
-            key,
+            count: n,
             grid,
-            comps,
             mct: p.mct,
+            key,
+            comps,
         })
     }
 }
@@ -785,7 +799,7 @@ thread_local! {
 }
 
 /// The layouts a decoder keeps beside its tile's ([`Decoder::lay_kept`]).
-const KEPT_LAYOUTS: usize = 3;
+const KEPT_LAYOUTS: usize = 4;
 
 /// The most bytes a layout kept beside a decoder's tile's takes
 /// ([`Tile::layout_bytes`]): those of textures up to 512 by 512.
@@ -1128,7 +1142,7 @@ const MAX_CHANNELS: usize = 4;
 /// What a decode's tiles reached and warned of.
 struct Run {
     reach: Reach,
-    warnings: Vec<Warning>,
+    warnings: Few<Warning>,
 }
 
 impl Decoder {
@@ -1487,7 +1501,7 @@ impl Decoder {
                 format: shape.format,
                 pixels: Pixels::U8(pixels),
                 reach: run.reach,
-                warnings: run.warnings,
+                warnings: run.warnings.into_vec(),
             });
         }
         let extra = shape.bytes().saturating_add(shape.mapped);
@@ -1615,7 +1629,7 @@ impl Decoder {
             return Ok(Decoded {
                 format: shape.format,
                 reach: run.reach,
-                warnings: run.warnings,
+                warnings: run.warnings.into(),
             });
         }
         run.planes = image_channels(cs, req, std::mem::take(&mut run.planes))?;
@@ -1633,7 +1647,7 @@ impl Decoder {
         Ok(Decoded {
             format,
             reach: run.reach,
-            warnings: run.warnings,
+            warnings: run.warnings.into(),
         })
     }
 
@@ -1717,7 +1731,7 @@ impl Decoder {
         )?;
         Ok(Run {
             reach: reach.finish(),
-            warnings: w.into_vec(),
+            warnings: w.into_few(),
         })
     }
 
@@ -3515,6 +3529,14 @@ fn pull_lines(
             }
             for y in rect.y0..rect.y1 {
                 if let Some(path) = straight {
+                    // The first line synthesises each channel; where every
+                    // channel's level holds its lines whole, those after it
+                    // go out from where they lie, with nothing to work out.
+                    if y == rect.y0 + 1
+                        && parts.pixels_held(path, target, comps, mct, y, rect.y1, held)
+                    {
+                        break;
+                    }
                     parts.pixels_straight(path, target, comps, mct, y, ctx, held)?;
                     continue;
                 }
@@ -3973,6 +3995,16 @@ fn pixel_lines<'t>(
     Some((&mut **out, at))
 }
 
+/// Whether a channel's lines held whole, `rows`, are the lines of `rect`,
+/// laid out as [`vector::Level16`] reads them, and as every channel's
+/// before it: rows of their own samples, of which as many are even as
+/// `evens` holds, which takes the first channel's.
+fn laid_alike<T>(rows: &HeldRows<'_, T>, rect: Rect, evens: &mut Option<usize>) -> bool {
+    let width = rect.width() as usize;
+    let own = rows.lines == (rect.y0..rect.y1) && rows.width == width && rows.stride == width;
+    own && *evens.get_or_insert(rows.evens) == rows.evens
+}
+
 /// The bytes of line `y` of `rect` in a target of pixels, `channels` to a
 /// pixel, or `None` for a target of planes.
 fn pixel_row<'t>(
@@ -4193,6 +4225,78 @@ impl<'d> Parts<'d> {
             (_, false) => vector::pack_i16(level, dst, rows, width),
         }
         Ok(())
+    }
+
+    /// Writes lines `y` to `end`, the last, of each channel into the
+    /// pixels, as [`pixels_straight`](Self::pixels_straight) writes each,
+    /// where every channel's chain holds them in a level held whole and
+    /// synthesised and no pipe gives them ([`Chain::held_rows`]), of whole
+    /// vectors ([`vector::pack_level`]); gives whether it wrote them. The
+    /// lines are read where they lie through the locks `held` keeps, which a
+    /// line before them took: they need no code-block decoded, and no check
+    /// of where a chain stands, which for each line of each channel, with
+    /// the packer's own costs for each line, cost more than packing the line.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a run of lines' request and the locks kept for the tile's lines"
+    )]
+    fn pixels_held(
+        &mut self,
+        path: Path,
+        target: &mut Target<'_>,
+        comps: &Range<u16>,
+        mct: bool,
+        y: u32,
+        end: u32,
+        held: &Held<'d>,
+    ) -> bool {
+        let (first, last) = (usize::from(comps.start), usize::from(comps.end));
+        let channels = last - first;
+        let piped = self.slots[first..last].iter().any(|&s| s != NO_PIPE);
+        let rect = self.rect(first);
+        let width = rect.width() as usize;
+        let packed = width.is_multiple_of(16) && width <= vector::LEVEL_WIDTH;
+        let lines = y < end && end == rect.y1 && !pipeline::lines_alone();
+        if path == Path::Irr32 || piped || !packed || !lines {
+            return false;
+        }
+        let fixed = channels - usize::from(self.float_last(path, last));
+        // Each channel's lines as its level lays them out, every channel's
+        // alike: rows of whole vectors, one after another.
+        let mut evens = None;
+        let mut lines = vector::Level16 {
+            rows: [&[]; MAX_CHANNELS],
+            fixed,
+            alpha: &[],
+            width,
+            y0: rect.y0,
+            lines: rect.height() as usize,
+            evens: 0,
+        };
+        for (r, chain) in lines.rows.iter_mut().zip(&held.i16[..fixed]) {
+            match chain.as_ref().and_then(|c| c.held_rows()) {
+                Some(rows) if laid_alike(&rows, rect, &mut evens) => *r = rows.samples,
+                _ => return false,
+            }
+        }
+        if fixed < channels {
+            match held.f32[fixed].as_ref().and_then(|c| c.held_rows()) {
+                Some(rows) if laid_alike(&rows, rect, &mut evens) => lines.alpha = rows.samples,
+                _ => return false,
+            }
+        }
+        lines.evens = evens.unwrap_or(0);
+        let Some((out, at)) = pixel_lines(target, channels, rect, y, end - y) else {
+            return false;
+        };
+        let packer = match path {
+            Path::Irr16 if fixed < channels => vector::Packer::FixAlpha,
+            Path::Irr16 => vector::Packer::Fix,
+            _ => vector::Packer::Int,
+        };
+        let place = (at.first, at.step);
+        vector::pack_level(self.level, (packer, mct), out, place, &lines, y);
+        true
     }
 
     /// Whether every channel of `comps` comes from a chain of no level

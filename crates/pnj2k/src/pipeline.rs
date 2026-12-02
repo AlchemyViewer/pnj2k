@@ -41,7 +41,7 @@ use crate::error::Warnings;
 use crate::limits::grow_exact;
 use crate::tier1::{self, Block, Faults};
 use crate::tile::{Band, CodeBlock, Contribution, Kind, Orient, Tile, part1_style};
-use crate::transform::kernels::{self, Across, FIX, K};
+use crate::transform::kernels::{self, Across, FIX, Groups, K};
 use crate::transform::{reflect, vector};
 use crate::{Error, Warning};
 use ahead::{Ahead, Cells, Feed};
@@ -116,6 +116,10 @@ pub(crate) struct Ops<T: 'static> {
     /// whole), each step over every line at once
     /// ([`kernels::across_tight`]).
     pub(crate) across_tight: AcrossTight<T>,
+    /// Synthesises a short level's lines held whole horizontally as
+    /// `across_tight` does, from halves that lie in groups with no margin
+    /// ([`kernels::Groups`]), where the sample type has such a kernel.
+    pub(crate) across_groups: Option<AcrossGroups<T>>,
     /// Dequantises a sample of the generic decoder: its magnitude at twice
     /// its value, its sign, and the factor, as `transfer` does.
     pub(crate) sample: fn(u64, bool, f32) -> T,
@@ -139,6 +143,11 @@ pub(crate) type LiftLines<T> = fn(Isa, &mut [T], &mut [T], usize, bool);
 /// halves, the samples from one line's to the next, and the lines, with the
 /// samples from one to the next.
 pub(crate) type AcrossTight<T> = fn(Isa, &mut [T], &mut [T], usize, &mut [T], usize, &Across);
+
+/// Lines synthesised horizontally at once from halves that lie in groups
+/// ([`Ops::across_groups`]): the halves, the lines' rows one after another,
+/// and how the halves lie.
+pub(crate) type AcrossGroups<T> = fn(Isa, &[T], &[T], &mut [T], &Groups);
 
 fn sample_rev_i16(m: u64, neg: bool, _: f32) -> i16 {
     let v = (m >> 1).min(i16::MAX as u64) as i16;
@@ -169,6 +178,7 @@ pub(crate) static REV_I16: Ops<i16> = Ops {
     transfer: vector::transfer_rev_i16,
     across: vector::across_rev_i16,
     across_tight: vector::across_rev_i16_tight,
+    across_groups: Some(vector::across_rev_i16_groups),
     sample: sample_rev_i16,
     lone: halve_i16,
     odd_half: false,
@@ -227,6 +237,7 @@ pub(crate) static REV_I32: Ops<i32> = Ops {
             },
         );
     },
+    across_groups: None,
     sample: sample_rev_i32,
     lone: halve_i32,
     odd_half: false,
@@ -245,6 +256,7 @@ pub(crate) static IRR_I16: Ops<i16> = Ops {
     transfer: vector::transfer_i16,
     across: vector::across_fix,
     across_tight: vector::across_fix_tight,
+    across_groups: Some(vector::across_fix_groups),
     sample: kernels::dequantise_i16,
     lone: same,
     odd_half: true,
@@ -263,6 +275,7 @@ pub(crate) static IRR_F32: Ops<f32> = Ops {
     transfer: vector::transfer_f32,
     across: vector::across_f32,
     across_tight: vector::across_f32_tight,
+    across_groups: Some(vector::across_f32_groups),
     sample: kernels::dequantise_f32,
     lone: same,
     odd_half: false,
@@ -286,7 +299,8 @@ thread_local! {
     pub(crate) static CHAINS_SET_UP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Whether decodes on this thread write each line of pixels alone, for
     /// tests that compare that with the lines of chains of no level written
-    /// a row of code-blocks at a time ([`Chain::lines`]).
+    /// a row of code-blocks at a time ([`Chain::lines`]), and those of
+    /// levels held whole written at once ([`Chain::held_rows`]).
     pub(crate) static LINES_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -858,12 +872,20 @@ fn store_decoded<T: Lane>(
 ) {
     if roi == 0 && t1.fast_used() {
         let first = oy * stride + ox;
+        // Rows with nothing between them, as a block as wide as its band
+        // lies in a level's halves in groups, go as one: on a block of 8
+        // or 16 samples a row, a row at a time costs most of the transfer.
+        let (stride, width) = if stride == bw {
+            (bw * bh, bw * bh)
+        } else {
+            (stride, bw)
+        };
         (ops.transfer)(
             level,
             &mut samples[first..],
             stride,
             t1.fast_rows(),
-            bw,
+            width,
             factor,
         );
     } else {
@@ -1188,10 +1210,11 @@ struct Level<T> {
     lo_lines: Vec<T>,
     hi_lines: Vec<T>,
     /// The samples of each line's halves in `lo_lines` and `hi_lines`: its
-    /// margins and its own, a few to spare ([`TIGHT`]).
+    /// margins and its own, a few to spare ([`TIGHT`]); in groups, its own
+    /// and those to the group's end ([`grouped`](Self::grouped)).
     line_half: usize,
     /// Where a half's first sample lies in its buffer: [`MARGIN`] in a
-    /// level's lines held whole, else [`PAD`].
+    /// level's lines held whole, none in groups, else [`PAD`].
     pad: usize,
     /// The factor lines from the level below take as they enter.
     below_factor: f32,
@@ -1224,16 +1247,34 @@ struct Level<T> {
     /// level of the chain is held whole and synthesised by lines, and no
     /// code-block is decoded ahead.
     direct: bool,
+    /// Whether a level synthesised whole by lines holds each line's halves
+    /// in a group of [`line_half`](Self::line_half) samples with no margin,
+    /// half its row's stride, and is synthesised across by
+    /// [`Ops::across_groups`]: lines of at most [`GROUPED`] samples of a
+    /// sample type with such a kernel, and of samples wider than 16 bits,
+    /// lines of 16 or 32, whose halves fill their groups.
+    grouped: bool,
 }
 
+/// The most samples of a line of a level synthesised whole whose halves lie
+/// in groups ([`Level::grouped`]): two groups of 16, a vector of 16 lanes
+/// each, so that a vector of the widest instruction set's 16-bit lanes
+/// holds two lines.
+const GROUPED: usize = 32;
+
 impl<T: Lane> Level<T> {
+    /// Lays the level out for the resolution `rect`, whose lines from the
+    /// level below take `below_factor`, of which a decode needs the columns
+    /// `cols`: a ring of `slots` lines, or where `whole` every line; in
+    /// groups ([`grouped`](Self::grouped)) where `groups`, which says the
+    /// sample type's kernels synthesise lines so.
     fn setup(
         &mut self,
         rect: Rect,
         below_factor: f32,
         cols: (u32, u32),
         slots: usize,
-        whole: bool,
+        (whole, groups): (bool, bool),
     ) -> Result<(), Error> {
         self.rect = rect;
         self.cols = cols;
@@ -1241,6 +1282,10 @@ impl<T: Lane> Level<T> {
         self.whole = whole;
         self.done = false;
         let size = size_of::<T>();
+        // Of wider samples, whose lines lie a line's own apart with nothing
+        // between ([`whole_stride`]), only lines that fill both groups.
+        let fills = size == 2 || self.width.is_multiple_of(16);
+        self.grouped = groups && self.by_lines() && self.width <= GROUPED && fills;
         // Held whole, the lines lie end to end, so that a lifting step runs
         // over all it updates at once.
         if whole {
@@ -1265,11 +1310,21 @@ impl<T: Lane> Level<T> {
         // apart, every step run over them all at once; otherwise each line's
         // in a buffer of its own, with room for a sweep.
         if self.by_lines() {
-            self.pad = MARGIN as usize;
-            let half = MARGIN as usize + self.width.div_ceil(2) + TIGHT;
+            // In groups, each line's halves fill half its row's stride, 8 or
+            // 16 samples, from the group's first.
+            let (pad, half) = if self.grouped {
+                (0, self.stride / 2)
+            } else {
+                (
+                    MARGIN as usize,
+                    MARGIN as usize + self.width.div_ceil(2) + TIGHT,
+                )
+            };
+            self.pad = pad;
             self.line_half = half;
             // Room for the steps to run on to whole vectors past the last
-            // line's samples ([`kernels::across_tight`]).
+            // line's samples ([`kernels::across_tight`]), and in groups for a
+            // vector of lines past the last line's group.
             let room = slots * half + 2 * kernels::WHOLE_RUN;
             grow_exact(&mut self.lo_lines, room, T::default())?;
             grow_exact(&mut self.hi_lines, room, T::default())?;
@@ -1302,6 +1357,13 @@ impl<T: Lane> Level<T> {
     fn plan(&mut self) {
         let pad = self.pad;
         self.margins = [[(pad, pad); 2 * MARGIN as usize]; 2];
+        if self.grouped {
+            // Synthesised in groups, the lines have no margin, and their
+            // kernel works out its samples from the resolution alone.
+            self.kept = [0; 2];
+            self.across = Across::default();
+            return;
+        }
         self.across = Across::new((self.rect.x0, self.rect.x1), self.cols, pad);
         let n = self.width;
         if n < 2 {
@@ -1487,6 +1549,20 @@ impl<T: Lane> Level<T> {
                 &mut self.lo_lines[..self.evens * half],
                 self.below_factor,
             );
+        }
+        if let Some(across) = ops.across_groups.filter(|_| self.grouped) {
+            let (x0, x1) = (self.rect.x0, self.rect.x1);
+            let lo = (x1.div_ceil(2) - x0.div_ceil(2)) as usize;
+            let plan = Groups {
+                group: half,
+                lines,
+                lo,
+                hi: self.width - lo,
+                lo_first: x0.is_multiple_of(2),
+            };
+            let out = &mut self.ring[self.base..self.base + lines * self.stride];
+            across(level, &self.lo_lines, &self.hi_lines, out, &plan);
+            return;
         }
         // Each margin sample down every line at once: the lines are alike,
         // and each takes the same moves in the same order as one at a time.
@@ -1822,7 +1898,8 @@ impl<T: Lane> Chain<T> {
                 && !ring_only()
                 && rows[r] == (rect.y0, rect.y1)
                 && cols[r] == (rect.x0, rect.x1);
-            self.levels[r - 1].setup(level.rect, below as f32, cols[r], slots, whole)?;
+            let groups = ops.across_groups.is_some();
+            self.levels[r - 1].setup(level.rect, below as f32, cols[r], slots, (whole, groups))?;
         }
         let levels = &mut self.levels[..top];
         let direct = !strips_only() && levels.iter().all(Level::by_lines);
@@ -1941,6 +2018,24 @@ impl<T: Lane> Chain<T> {
         Some(&lv.line(lv.slot(y))[at..at + len])
     }
 
+    /// The lines handed out, where the level that hands them out holds
+    /// every line, has synthesised them and hands out all of each, as
+    /// [`held_line`](Self::held_line) reads each, laid out as the level
+    /// lays them out ([`HeldRows`]): ready, with nothing left to work out.
+    pub(crate) fn held_rows(&self) -> Option<HeldRows<'_, T>> {
+        let lv = self.levels[..self.level_count]
+            .last()
+            .filter(|lv| lv.whole && lv.done && self.window == lv.rect)?;
+        let lines = lv.slots;
+        Some(HeldRows {
+            samples: &lv.ring[lv.base..lv.base + lines * lv.stride],
+            stride: lv.stride,
+            width: lv.width,
+            lines: lv.rect.y0..lv.rect.y1,
+            evens: lv.evens,
+        })
+    }
+
     /// Gives each strip in use a feed in `ahead`, strip `k` feed
     /// `first + k`, its code-blocks to be decoded ahead of the transform
     /// with `ops`, and the cells its rows then lie in.
@@ -2037,6 +2132,20 @@ impl<T: Lane> Chain<T> {
             count,
         })
     }
+}
+
+/// The lines a chain hands out from a level that holds every line and has
+/// synthesised them ([`Chain::held_rows`]), as the level lays them out: the
+/// even lines of `lines` one after another, `stride` samples apart, and
+/// then the odd lines, the first `evens` even; `width` samples of each are
+/// the line's.
+#[derive(Debug)]
+pub(crate) struct HeldRows<'a, T> {
+    pub(crate) samples: &'a [T],
+    pub(crate) stride: usize,
+    pub(crate) width: usize,
+    pub(crate) lines: Range<u32>,
+    pub(crate) evens: usize,
 }
 
 /// Lines a chain hands out where they lie ([`Chain::lines`]), from a line
@@ -2246,10 +2355,38 @@ fn fill_direct<T: Lane>(
         for v in first..y1.div_ceil(2) {
             let at = (v - first) as usize * half + lv.pad;
             let line = below.line(below.slot(v));
-            lv.lo_lines[at + lw.start..at + lw.end].copy_from_slice(&line[lw.clone()]);
+            copy_short(
+                &mut lv.lo_lines[at + lw.start..at + lw.end],
+                &line[lw.clone()],
+            );
         }
     }
     Ok(())
+}
+
+/// Copies `src` into `dst`, of its length: a fixed number of samples at a
+/// time where the lines are as short as a small level's, 8, 16 or 32 of
+/// them, whose copy a call to copy any length costs more than.
+#[inline]
+fn copy_short<T: Copy>(dst: &mut [T], src: &[T]) {
+    fn fixed<T: Copy, const N: usize>(dst: &mut [T], src: &[T]) -> bool {
+        match (<&mut [T; N]>::try_from(dst), <&[T; N]>::try_from(src)) {
+            (Ok(dst), Ok(src)) => {
+                *dst = *src;
+                true
+            }
+            _ => false,
+        }
+    }
+    let done = match dst.len() {
+        8 => fixed::<T, 8>(dst, src),
+        16 => fixed::<T, 16>(dst, src),
+        32 => fixed::<T, 32>(dst, src),
+        _ => false,
+    };
+    if !done {
+        dst.copy_from_slice(src);
+    }
 }
 
 /// The lifting steps of a level held whole, each over the lines it

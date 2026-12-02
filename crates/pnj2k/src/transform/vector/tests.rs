@@ -958,3 +958,226 @@ proptest! {
         }
     }
 }
+
+/// The halves `lo` and `hi` of a line of `n` samples from position `x0`,
+/// each extended at every margin place as the symmetric extension reflects
+/// it, and the plan of the line's synthesis across.
+fn extended<T: Copy + Default>(lo: &[T], hi: &[T], x0: u32, n: u32) -> ([Vec<T>; 2], Across) {
+    const PAD: usize = 8;
+    let x1 = x0 + n;
+    let (lo_first, ends) = (x0.is_multiple_of(2), (i64::from(x0), i64::from(x1)));
+    let firsts = if lo_first { [x0, x0 + 1] } else { [x0 + 1, x0] };
+    let mut halves = [lo, hi].map(|h| {
+        let mut v = vec![T::default(); PAD + h.len() + PAD];
+        v[PAD..PAD + h.len()].copy_from_slice(h);
+        v
+    });
+    for (half, first) in halves.iter_mut().zip(firsts) {
+        let len = half.len() - 2 * PAD;
+        for i in (-4..0).chain(len as i64..len as i64 + 4) {
+            let p = crate::transform::reflect(i64::from(first) + 2 * i, ends.0, ends.1);
+            let from = PAD + ((p - i64::from(first)) / 2) as usize;
+            half[(PAD as i64 + i) as usize] = half[from];
+        }
+    }
+    (halves, Across::new((x0, x1), (x0, x1), PAD))
+}
+
+/// A line of `n` samples from position `x0`, synthesised horizontally from
+/// its halves `lo` and `hi` extended at every margin place as the symmetric
+/// extension reflects it ([`extended`]), by the scalar kernels of the 9/7
+/// in fixed point (`fix`) or the 5/3.
+fn extended_line(lo: &[i16], hi: &[i16], x0: u32, n: u32, fix: bool) -> Vec<i16> {
+    let ([mut l, mut h], plan) = extended(lo, hi, x0, n);
+    let mut out = vec![0i16; n as usize];
+    if fix {
+        kernels::across(
+            &mut l,
+            &mut h,
+            &mut out,
+            &plan,
+            4,
+            |s, x, a, b| match s {
+                0 => kernels::irr_delta_i16(x, a, b),
+                1 => kernels::irr_gamma_i16(x, a, b),
+                2 => kernels::irr_beta_i16(x, a, b),
+                _ => kernels::irr_alpha_i16(x, a, b),
+            },
+            kernels::double_i16,
+            kernels::interleave,
+        );
+    } else {
+        kernels::across(
+            &mut l,
+            &mut h,
+            &mut out,
+            &plan,
+            2,
+            |s, x, a, b| match s {
+                0 => kernels::rev_update_i16(x, a, b),
+                _ => kernels::rev_predict_i16(x, a, b),
+            },
+            |_| {},
+            kernels::interleave,
+        );
+    }
+    out
+}
+
+proptest! {
+    /// Lines whose halves lie in groups, synthesised a vector of them at a
+    /// time with no margin, are each line extended at its margins and
+    /// synthesised alone: of every length that lies so, starting on either
+    /// parity, of any count of lines, and with samples in the lanes of no
+    /// line.
+    #[test]
+    fn lines_in_groups_match_lines_extended_at_their_margins(
+        n in 2u32..=32,
+        x0 in 0u32..4,
+        lines in 1usize..12,
+        fix in any::<bool>(),
+        samples in shorts(2 * (11 * 16 + 32)),
+    ) {
+        let group = if n <= 16 { 8 } else { 16 };
+        let lo_len = ((x0 + n).div_ceil(2) - x0.div_ceil(2)) as usize;
+        let hi_len = n as usize - lo_len;
+        let room = lines * group + 32;
+        let (lo, hi) = samples.split_at(room);
+        let hi = &hi[..room];
+        let lo_first = x0.is_multiple_of(2);
+        let plan = Groups { group, lines, lo: lo_len, hi: hi_len, lo_first };
+        let mut want = vec![0i16; lines * 2 * group];
+        for (i, row) in want.chunks_exact_mut(2 * group).enumerate() {
+            let at = i * group;
+            let line = extended_line(&lo[at..at + lo_len], &hi[at..at + hi_len], x0, n, fix);
+            row[..n as usize].copy_from_slice(&line);
+        }
+        for level in levels() {
+            let mut got = vec![0i16; lines * 2 * group];
+            if fix {
+                across_fix_groups(level, lo, hi, &mut got, &plan);
+            } else {
+                across_rev_i16_groups(level, lo, hi, &mut got, &plan);
+            }
+            let rows = got.chunks_exact(2 * group).zip(want.chunks_exact(2 * group));
+            for (i, (g, w)) in rows.enumerate() {
+                prop_assert_eq!(&g[..n as usize], &w[..n as usize], "line {} at {:?}", i, level);
+            }
+        }
+    }
+
+    /// Lines of floating-point samples whose halves fill their groups,
+    /// synthesised a vector of them at a time with no margin, are each line
+    /// extended at its margins and synthesised alone, to the bit.
+    #[test]
+    fn floating_point_lines_in_groups_match_lines_extended_at_their_margins(
+        wide in any::<bool>(),
+        x0 in 0u32..4,
+        lines in 1usize..12,
+        samples in floats(2 * (11 * 16 + 16)),
+    ) {
+        let (n, group) = if wide { (32, 16) } else { (16, 8) };
+        // Room for a vector of lines past the last line's group.
+        let room = lines * group + 16;
+        let (lo, hi) = samples.split_at(room);
+        let hi = &hi[..room];
+        let plan = Groups { group, lines, lo: group, hi: group, lo_first: x0.is_multiple_of(2) };
+        let mut want = vec![0f32; lines * n as usize];
+        for (i, row) in want.chunks_exact_mut(n as usize).enumerate() {
+            let at = i * group;
+            let ([mut l, mut h], across) = extended(&lo[at..at + group], &hi[at..at + group], x0, n);
+            kernels::across(
+                &mut l,
+                &mut h,
+                row,
+                &across,
+                4,
+                |s, x, a, b| kernels::irr_step_f32(x, a, b, [DELTA, GAMMA, BETA, ALPHA][s]),
+                |_| {},
+                kernels::interleave,
+            );
+        }
+        for level in levels() {
+            let mut got = vec![0f32; lines * n as usize];
+            across_f32_groups(level, lo, hi, &mut got, &plan);
+            prop_assert_eq!(bits(&got), bits(&want), "{:?}", level);
+        }
+    }
+
+    /// A level's lines packed under one call give each line's bytes as
+    /// its packer gives them alone: of integers, of fixed point, and of
+    /// fixed point and a last channel in floating point, which the colour
+    /// transform takes as one of its three where there are three; even
+    /// lines then odd, from a line on, rows written last first.
+    #[test]
+    fn a_level_packed_at_once_packs_as_each_line(
+        channels in 1usize..=4,
+        kind in 0usize..3,
+        mct in any::<bool>(),
+        sixteens in 1usize..=8,
+        (y0, count) in (0u32..4, 1usize..9),
+        skip in 0usize..3,
+        flip in any::<bool>(),
+        samples in rows(-6000i16..6000, 8 * 128),
+        alpha in proptest::collection::vec(-300.0f32..300.0, 8 * 128),
+    ) {
+        let packer = [Packer::Int, Packer::Fix, Packer::FixAlpha][kind];
+        let mct = mct && channels >= 3;
+        let width = 16 * sixteens;
+        let fixed = channels - usize::from(packer == Packer::FixAlpha);
+        let lines = y0..y0 + count as u32;
+        let evens = lines.clone().filter(|y| y.is_multiple_of(2)).count();
+        // The slot of line `y`: the even lines first, then the odd.
+        let slot = |y: u32| {
+            if y.is_multiple_of(2) {
+                (y / 2 - y0.div_ceil(2)) as usize
+            } else {
+                evens + (y / 2 - y0 / 2) as usize
+            }
+        };
+        let from = (y0 + skip as u32).min(lines.end - 1);
+        let row = width * channels;
+        let written = (lines.end - from) as usize;
+        let (first, step) = if flip {
+            ((written - 1) * row, -(row as isize))
+        } else {
+            (0, row as isize)
+        };
+        let alpha = &alpha[..count * width];
+        let mut want = vec![0u8; written * row];
+        let best = Level::new();
+        for y in from..lines.end {
+            let at = slot(y) * width;
+            let rows: Vec<&[i16]> = samples[..fixed].iter().map(|r| &r[at..at + width]).collect();
+            let start = first.wrapping_add_signed(step * (y - from) as isize);
+            let out = &mut want[start..start + row];
+            match (packer, mct) {
+                (Packer::Int, false) => pack_i16(best, out, &rows, width),
+                (Packer::Int, true) => rct_pack_i16(best, out, &rows, width),
+                (Packer::Fix, false) => pack_fix(best, out, &rows, width),
+                (Packer::Fix, true) => ict_pack_fix(best, out, &rows, width),
+                (Packer::FixAlpha, _) => {
+                    pack_fix_alpha(best, mct, out, &rows, &alpha[at..at + width], width);
+                }
+            }
+        }
+        let mut level_rows: [&[i16]; 4] = [&[]; 4];
+        for (r, s) in level_rows.iter_mut().zip(&samples[..fixed]) {
+            *r = &s[..count * width];
+        }
+        let held = Level16 {
+            rows: level_rows,
+            fixed,
+            alpha: if packer == Packer::FixAlpha { alpha } else { &[] },
+            width,
+            y0,
+            lines: count,
+            evens,
+        };
+        for level in levels() {
+            let mut got = vec![0u8; written * row];
+            pack_level(level, (packer, mct), &mut got, (first, step), &held, from);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+}
