@@ -1442,7 +1442,9 @@ pub struct pnj2k_jp2_params {
     pub flags: u32,
     /// An enumerated colour space: 16 sRGB, 17 greyscale or 18 sYCC.
     ///
-    /// 0 for the default, or for `icc`.
+    /// 0 for the default, or for `icc`. The default and each of these take
+    /// colour channels of unsigned values alone (T.800 Table I.10): a signed
+    /// one is `PNJ2K_INVALID_REQUEST` unless `icc` is given.
     pub enumerated: u32,
     /// A restricted ICC profile's bytes, in place of `enumerated`; NULL for
     /// none.

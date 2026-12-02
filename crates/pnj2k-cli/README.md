@@ -264,7 +264,9 @@ How it is coded:
 - `--crg X,Y[;X,Y...]` writes component registration offsets.
 - `--jp2` writes a JP2 file whatever the extension; `--colour
   srgb|grey|sycc` or `--icc FILE` sets its colour space, by default sRGB
-  for three components or more and greyscale for fewer.
+  for three components or more and greyscale for fewer. The enumerated
+  spaces take unsigned colour channels alone (T.800 Table I.10), so
+  signed colour components need `--icc`.
 - `--component FILE`, repeated, reads PGX components in place of an image,
   one a component in order; one smaller than the largest is subsampled to
   fit it.

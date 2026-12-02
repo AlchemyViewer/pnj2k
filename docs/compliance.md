@@ -291,6 +291,7 @@ leaves the image as it is, and otherwise refuses the parameters with
 | An empty comment | writes no COM marker segment for it | T.800 Table A.43: Lcom is 5 to 65,535, so a segment holds Rcom and at least a byte of comment |
 | A region of interest whose shift passes 37, where any component's code-blocks are HT ones | refuses it | T.814 A.5: SPrgn is at most 37 in an HTJ2K codestream, whatever its profile |
 | RPCL or PCRL, as the progression or in a progression change, over an image a component of which is sampled other than a power of two apart on either axis | refuses it | T.800 B.12.1.3 ("must") and B.12.1.4 ("shall"): XRsiz and YRsiz are powers of two for each component |
+| A JP2 file in an enumerated colour space, sRGB, greyscale or sYCC, by default or asked for, of a colour channel of signed values, a component's or a palette column's | refuses it | T.800 Table I.10: each "shall be used with channels carrying unsigned values only" |
 | HT code-blocks under Profile 0 or 1 written with one HT set (`HtSets::Single`), or in one layer | writes each code-block's own zero bit-planes and the bit-planes above its set as placeholder passes, as with several sets over several layers, rather than counting them with its zero bit-planes | T.814 A.6 and 8.8: a codestream with a CPF marker segment holds in each packet the passes the Part 1 codestream of the profile does |
 
 ### What OpenJPEG misreads

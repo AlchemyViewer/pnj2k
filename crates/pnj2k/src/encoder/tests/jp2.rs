@@ -238,7 +238,9 @@ fn every_header_box_reads_back_as_written() {
 #[test]
 fn a_palette_image_decodes_through_its_palette() {
     // Indices of 3 bits into eight entries of an 8-bit, a 12-bit signed
-    // and a 1-bit column.
+    // and a 1-bit column: red and blue the first, green the third, and
+    // the signed one a fourth channel, of no colour, since sRGB takes
+    // unsigned channels alone (T.800 Table I.10).
     let (w, h) = (16u32, 12u32);
     let idx: Vec<u8> = (0..w * h).map(|i| (i * 5 % 8) as u8).collect();
     let comps = [ComponentRef::new(&*idx, w, h, w as usize).precision(3, false)];
@@ -249,8 +251,9 @@ fn a_palette_image_decodes_through_its_palette() {
     let palette = Palette::new(&columns, values.clone());
     let mapping = [
         ComponentMapping::palette(0, 0),
-        ComponentMapping::palette(0, 1),
         ComponentMapping::palette(0, 2),
+        ComponentMapping::palette(0, 0),
+        ComponentMapping::palette(0, 1),
     ];
     let params = EncodeParams::builder()
         .reversible(true)
@@ -270,18 +273,19 @@ fn a_palette_image_decodes_through_its_palette() {
     assert_eq!(bytes[pclr + 6..pclr + 10], [0x00, 0x08, 0x00, 0x00]);
     assert_eq!(got.colour, [Colour::SRGB]);
     assert_eq!(got.bits_per_component, 2);
+    assert_eq!(got.channels[3].kind, ChannelDefinition::UNSPECIFIED);
     // The channels are the palette's columns, looked up.
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let img = Decoder::new()
-        .decode(&cs, &bytes, &request().format(PixelFormat::Rgb16))
+        .decode(&cs, &bytes, &request().format(PixelFormat::Rgba16))
         .unwrap();
     let px = img.as_u16().unwrap();
     for (i, &e) in idx.iter().enumerate() {
         let e = usize::from(e);
-        // An 8-bit column is scaled to 16 bits; the signed one is offset
-        // to unsigned and scaled.
+        // An 8-bit column is scaled to 16 bits.
         let want0 = (values[3 * e] * 65535 + 127) / 255;
-        assert_eq!(i64::from(px[3 * i]), want0, "pixel {i}");
+        assert_eq!(i64::from(px[4 * i]), want0, "pixel {i}");
+        assert_eq!(px[4 * i + 2], px[4 * i], "pixel {i}");
     }
 }
 
@@ -549,6 +553,82 @@ fn headers_t800_does_not_allow_are_refused() {
         1,
         Jp2::new().display_resolution(Resolution::new((1, 0, 0), (1, 1, 0))),
     );
+}
+
+/// Encodes `comps` into a JP2 file with `jp2`'s header, or gives the
+/// encoder's refusal.
+fn jp2_of(comps: &[ComponentRef<'_>], jp2: Jp2) -> Result<Vec<u8>, Error> {
+    let (w, h) = (comps[0].width, comps[0].height);
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .colour_transform(Some(false))
+        .jp2(jp2)
+        .build()
+        .unwrap();
+    Encoder::new(params).encode_components(&Components::new(w, h, comps))
+}
+
+/// Holds `r` to a refusal whose message names `clause`.
+fn refused_by(r: Result<Vec<u8>, Error>, clause: &str) {
+    match r {
+        Err(Error::InvalidParameter(m)) => assert!(m.contains(clause), "{m}"),
+        Ok(_) => panic!("written, where {clause} refuses it"),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// sRGB, greyscale and sYCC "shall be used with channels carrying unsigned
+/// values only" (T.800 Table I.10): a colour channel of signed values, a
+/// component's or a palette column's, given those spaces by default or
+/// named, is refused. A signed channel of no colour is taken, and so is a
+/// signed colour under an ICC profile, which I.5.3.3 discourages and does
+/// not forbid.
+#[test]
+fn enumerated_colour_spaces_take_unsigned_channels_alone() {
+    let (w, h) = (8u32, 8u32);
+    let plain: Vec<u8> = texture(w, h, 1, 2);
+    let signed: Vec<i32> = (0..w * h).map(|i| (i * 11 % 256) as i32 - 128).collect();
+    let u = || ComponentRef::new(&*plain, w, h, w as usize);
+    let s = || ComponentRef::new(&*signed, w, h, w as usize).precision(8, true);
+    let clause = "T.800 Table I.10";
+    // Grey by default, sRGB by default and named, and sYCC.
+    refused_by(jp2_of(&[s()], Jp2::new()), clause);
+    refused_by(jp2_of(&[u(), s(), u()], Jp2::new()), clause);
+    refused_by(
+        jp2_of(&[s(), u(), u()], Jp2::new().colour(Colour::SRGB)),
+        clause,
+    );
+    refused_by(
+        jp2_of(&[u(), u(), s()], Jp2::new().colour(Colour::SYCC)),
+        clause,
+    );
+    // A signed channel defined as a colour, out of the components' order.
+    let defs = [
+        ChannelDefinition::new(0, ChannelDefinition::UNSPECIFIED, 65535),
+        ChannelDefinition::new(1, ChannelDefinition::COLOUR, 1),
+    ];
+    refused_by(jp2_of(&[u(), s()], Jp2::new().channels(&defs)), clause);
+    // A signed palette column as a colour.
+    let idx: Vec<u8> = (0..w * h).map(|i| (i % 2) as u8).collect();
+    let index = || ComponentRef::new(&*idx, w, h, w as usize).precision(1, false);
+    let palette = Palette::new(&[(8, false), (8, true)], vec![0, -128, 255, 127]);
+    let through = |k: u8| ComponentMapping::palette(0, k);
+    let mapping = [through(0), through(1), through(0)];
+    refused_by(
+        jp2_of(&[index()], Jp2::new().palette(palette.clone(), &mapping)),
+        clause,
+    );
+    // Signed, but of no colour: a component, and a palette column.
+    let bytes = jp2_of(&[u(), s()], Jp2::new()).unwrap();
+    assert_eq!(
+        header_of(&bytes).channels[1].kind,
+        ChannelDefinition::UNSPECIFIED
+    );
+    let mapping = [through(0), through(0), through(0), through(1)];
+    jp2_of(&[index()], Jp2::new().palette(palette, &mapping)).unwrap();
+    // Under an ICC profile.
+    let grey = Colour::Icc(icc(b"mntr", true));
+    jp2_of(&[s()], Jp2::new().colour(grey)).unwrap();
 }
 
 /// The header box of `bytes`, which follows the signature and file type

@@ -907,7 +907,9 @@ fn a_decode_of_many_components_holds_no_more_than_its_limit() {
 /// A conversion to sRGB counts the planes it makes and the tables of its
 /// channels' values: here from sYCC, from matrix and grey ICC profiles,
 /// with tables of 8, 12 and 16-bit channels, and from signed greyscale,
-/// whose channel alone is made again.
+/// whose channel alone is made again. The JP2 writer refuses signed
+/// greyscale (T.800 Table I.10), but a reader still meets it, so that file
+/// is put together here.
 #[test]
 fn an_srgb_decode_holds_no_more_than_its_limit() {
     let _turn = turn();
@@ -946,7 +948,7 @@ fn an_srgb_decode_holds_no_more_than_its_limit() {
             "a grey profile",
             planar(1, 8, false, Colour::Icc(icc(true))),
         ),
-        ("signed greyscale", planar(1, 8, true, Colour::GREYSCALE)),
+        ("signed greyscale", signed_greyscale()),
     ];
     let running = four_threads_running();
     for (name, data) in &streams {
@@ -1048,6 +1050,41 @@ fn subsampled(bits: u8, offsets: &[(u16, u16)]) -> Vec<u8> {
 /// A JP2 file of `channels` components of 96 by 64 of `bits` bits, signed
 /// where `signed`, in the colour space `colour`, with no colour transform.
 fn planar(channels: u8, bits: u8, signed: bool, colour: Colour) -> Vec<u8> {
+    planar_in(channels, bits, signed, Some(colour))
+}
+
+/// A JP2 file of one signed 8-bit component of 96 by 64 in greyscale: its
+/// signature, file type, header of an image header box and a colour
+/// specification of EnumCS 17, and the codestream box, as the JP2 writer
+/// wrote them before T.800 Table I.10 held its enumerated colour spaces to
+/// unsigned channels.
+fn signed_greyscale() -> Vec<u8> {
+    let cs = planar_in(1, 8, true, None);
+    let boxed = |kind: &[u8; 4], body: &[u8]| {
+        let mut b = (8 + body.len() as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(body);
+        b
+    };
+    // HEIGHT, WIDTH, NC, BPC of 8 bits signed, C, UnkC and IPR (Table I.5).
+    let mut ihdr = [64u32.to_be_bytes(), 96u32.to_be_bytes()].concat();
+    ihdr.extend_from_slice(&[0, 1, 0x87, 7, 0, 0]);
+    // METH 1, PREC, APPROX and EnumCS 17 (Table I.11).
+    let colr = [1, 0, 0, 0, 0, 0, 17];
+    [
+        boxed(b"jP  ", &[0x0D, 0x0A, 0x87, 0x0A]),
+        boxed(b"ftyp", &[*b"jp2 ", [0; 4], *b"jp2 "].concat()),
+        boxed(
+            b"jp2h",
+            &[boxed(b"ihdr", &ihdr), boxed(b"colr", &colr)].concat(),
+        ),
+        boxed(b"jp2c", &cs),
+    ]
+    .concat()
+}
+
+/// As [`planar`], or the codestream alone where `colour` is `None`.
+fn planar_in(channels: u8, bits: u8, signed: bool, colour: Option<Colour>) -> Vec<u8> {
     let (w, h) = (96u32, 64u32);
     let pixels = picture(w, h, channels, u64::from(bits));
     let offset = if signed { 1 << (bits - 1) } else { 0 };
@@ -1061,12 +1098,11 @@ fn planar(channels: u8, bits: u8, signed: bool, colour: Colour) -> Vec<u8> {
         .iter()
         .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(bits, signed))
         .collect();
-    let params = EncodeParams::builder()
-        .colour_transform(Some(false))
-        .jp2(Jp2::new().colour(colour))
-        .build()
-        .unwrap();
-    Encoder::new(params)
+    let mut params = EncodeParams::builder().colour_transform(Some(false));
+    if let Some(colour) = colour {
+        params = params.jp2(Jp2::new().colour(colour));
+    }
+    Encoder::new(params.build().unwrap())
         .encode_components(&Components::new(w, h, &comps))
         .unwrap()
 }

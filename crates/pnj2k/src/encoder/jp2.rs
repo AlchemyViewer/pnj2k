@@ -18,7 +18,9 @@ use crate::{
 /// depths also get a bits-per-component box. An explicit colour specification
 /// is used as given. Otherwise, the default is sRGB for at least three
 /// colour channels and greyscale for fewer. Opacity channels do not count
-/// toward that choice. An image of more channels than its colour space has
+/// toward that choice. An enumerated colour space takes colour channels of
+/// unsigned values alone (T.800 Table I.10): an encode refuses a signed
+/// one under it, which an ICC profile takes. An image of more channels than its colour space has
 /// colours gets a channel definition box, whether or not definitions are
 /// supplied ([`Jp2::channels`]). Optional palette and resolution metadata
 /// are written when supplied.
@@ -67,7 +69,8 @@ impl Jp2 {
     /// ICC profile.
     ///
     /// JP2 allows three enumerated spaces ([`Colour::SRGB`],
-    /// [`Colour::GREYSCALE`], [`Colour::SYCC`]). A restricted ICC profile
+    /// [`Colour::GREYSCALE`], [`Colour::SYCC`]), each of unsigned colour
+    /// channels alone (T.800 Table I.10). A restricted ICC profile
     /// (T.800 I.3.2) is a monochrome or three-component matrix-based input or
     /// display profile.
     #[must_use]
@@ -366,6 +369,39 @@ impl Jp2 {
             }
         }
         complete_channels(&mut h.channels, channels, colours)?;
+        // Whether channel `i` carries signed values: its palette column's,
+        // or its component's (T.800 I.5.3.3's BPCi).
+        let signed = |i: usize| match &self.palette {
+            Some((palette, mapping)) => {
+                let m = mapping[i];
+                m.palette_column
+                    .map_or(comps[usize::from(m.component)].signed, |k| {
+                        palette.columns[usize::from(k)].1
+                    })
+            }
+            None => comps[i].signed,
+        };
+        // The colour channels: those defined so, or with no definition the
+        // first of the channels, a colour each.
+        let colour_channels: Vec<usize> = if h.channels.is_empty() {
+            (0..colours).collect()
+        } else {
+            h.channels
+                .iter()
+                .filter(|c| c.kind == ChannelDefinition::COLOUR)
+                .map(|c| usize::from(c.channel))
+                .collect()
+        };
+        // Each of JP2's enumerated colour spaces "shall be used with
+        // channels carrying unsigned values only" (T.800 Table I.10).
+        if let Colour::Enumerated(space) = h.colour[0]
+            && let Some(&i) = colour_channels.iter().find(|&&i| signed(i))
+        {
+            return Err(invalid(format!(
+                "colour channel {i} of signed values in enumerated colour space {space}: it takes \
+                 unsigned channels alone (T.800 Table I.10)"
+            )));
+        }
         // T.800 I.5.3.6 forbids a channel definition box that only restates
         // the implicit colour order and describes no other channels.
         if channels == colours

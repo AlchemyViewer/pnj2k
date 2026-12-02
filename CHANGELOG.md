@@ -250,7 +250,8 @@ as written.
   written in Latin-9, an empty one writing no segment, since a COM
   marker segment holds at least a byte (T.800 Table A.43); and JP2
   files (`Jp2`, `EncodeParamsBuilder::jp2`), their headers built from the JP2
-  reader's types. Parameters outside Part 1's limits are refused with
+  reader's types, an enumerated colour space over signed colour channels
+  refused (T.800 Table I.10). Parameters outside Part 1's limits are refused with
   `Error::InvalidParameter`, and so are parameters that ask memory or work
   out of proportion to the image, before a sample is read: packets, tile
   layouts, the sizings the layers' allocation takes, counted as it runs,
