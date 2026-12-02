@@ -427,6 +427,9 @@ pub enum Warning {
     /// - Channel definitions name a missing channel, omit a channel or
     ///   colour, or assign the same type and association to distinct
     ///   channels without an unspecified field. See I.5.3.6.
+    /// - The first colour specification gives sRGB, greyscale or sYCC, and
+    ///   a colour channel carries signed values, which none of them takes
+    ///   (Table I.10). The colour specification box is named.
     /// - A JP2 header box after the codestream box cannot be read. The
     ///   decoder ignores it.
     ///

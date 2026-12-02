@@ -435,8 +435,11 @@ In lenient mode:
   height, width or component count is not that of SIZ's image (I.5.3.1),
   a component mapping box with a mapping type Table I.14 reserves (MTYP
   past 1), read as direct use, or that names a component the codestream
-  does not have or a column the palette does not have (I.5.3.5), and a
-  channel definition box that I.5.3.6 does not allow, are
+  does not have or a column the palette does not have (I.5.3.5), a
+  channel definition box that I.5.3.6 does not allow, and a first colour
+  specification box of sRGB, greyscale or sYCC over a colour channel of
+  signed values, a component's or a palette column's, which Table I.10
+  gives none of them, are
   `Warning::InvalidBox`, naming the box's type and where it starts. A
   decode into pixels, which applies the mapping, refuses a mapping that
   names what the file does not have with `Error::Invalid`; a decode of

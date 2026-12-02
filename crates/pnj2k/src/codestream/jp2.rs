@@ -521,6 +521,8 @@ pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Places {
     ihdr: Option<usize>,
+    /// The colour specification box a reader uses, the first it reads.
+    colr: Option<usize>,
     cmap: Option<usize>,
     cdef: Option<usize>,
     /// Whether the codestream box ends where its own length says, within
@@ -711,7 +713,12 @@ fn read_header(
                     None => None,
                 };
                 match colour {
-                    Some(c) => h.colour.push(c),
+                    Some(c) => {
+                        if h.colour.is_empty() {
+                            places.colr = Some(pos);
+                        }
+                        h.colour.push(c);
+                    }
                     None if h.colour.is_empty() => {
                         return Err(invalid("JP2 colour specification"));
                     }
@@ -803,7 +810,46 @@ pub(crate) fn check_against(
     {
         w.push(Warning::InvalidBox { kind: CDEF, offset })?;
     }
+    // sRGB, greyscale and sYCC are each "used with channels carrying
+    // unsigned values only" (T.800 Table I.10): their colour channels, the
+    // channels defined so or with no definitions the first, a colour each.
+    let colours = colours(h);
+    let colour_channels: Vec<usize> = if h.channels.is_empty() {
+        (0..colours).collect()
+    } else {
+        h.channels
+            .iter()
+            .filter(|d| d.kind == ChannelDefinition::COLOUR)
+            .map(|d| usize::from(d.channel))
+            .collect()
+    };
+    if let Some(offset) = places.colr
+        && matches!(h.colour.first(), Some(Colour::Enumerated(16..=18)))
+        && colour_channels
+            .iter()
+            .any(|&i| signed_channel(h, siz, i) == Some(true))
+    {
+        w.push(Warning::InvalidBox { kind: COLR, offset })?;
+    }
     Ok(())
+}
+
+/// Whether channel `i` of the file `h` heads, of a codestream of `siz`,
+/// carries signed values: its palette column's, where the component
+/// mapping looks it up in one, or its component's (T.800 I.5.3.3's BPCi).
+/// `None` for a channel the file does not have.
+fn signed_channel(h: &Jp2Header, siz: &Siz, i: usize) -> Option<bool> {
+    let components = &siz.components;
+    match h.mapped(components.len()) {
+        Some(mut channels) => {
+            let channel = channels.nth(i)?.ok()?;
+            match channel.column {
+                Some((_, _, signed)) => Some(signed),
+                None => components.get(channel.component).map(|c| c.signed),
+            }
+        }
+        None => components.get(i).map(|c| c.signed),
+    }
 }
 
 /// The colours of the colour space `h` gives, where the decoder knows it.
@@ -1903,6 +1949,86 @@ mod tests {
             .map(|c| (c.precision - 1) | u8::from(c.signed) << 7)
             .collect();
         assert_eq!(depths, h.component_bits);
+    }
+
+    /// A lossless codestream of one 8 by 8 component of `precision` bits,
+    /// signed where `signed`, of `samples`.
+    fn component(samples: &[i32], precision: u8, signed: bool) -> Vec<u8> {
+        let comps =
+            [crate::encode::ComponentRef::new(samples, 8, 8, 8).precision(precision, signed)];
+        let params = crate::EncodeParams::builder()
+            .reversible(true)
+            .build()
+            .unwrap();
+        crate::Encoder::new(params)
+            .encode_components(&crate::encode::Components::new(8, 8, &comps))
+            .unwrap()
+    }
+
+    /// The warnings of a lenient parse of `f`, and whether a strict one
+    /// refuses it.
+    fn warned(f: &[u8]) -> (Vec<Warning>, bool) {
+        let cs = crate::Codestream::parse(f, Mode::Lenient).unwrap();
+        let strict = crate::Codestream::parse(f, Mode::Strict);
+        (cs.warnings().to_vec(), strict.is_err())
+    }
+
+    /// sRGB, greyscale and sYCC "shall be used with channels carrying
+    /// unsigned values only" (T.800 Table I.10): a file whose first
+    /// colour specification names one over a colour channel of signed
+    /// values, a component's or a palette column's, is warned of
+    /// (`InvalidBox`, of the colour specification box), and refused in
+    /// strict mode. A signed channel of no colour is not.
+    #[test]
+    fn enumerated_colour_spaces_take_unsigned_channels_alone() {
+        let values: Vec<i32> = (0..64).map(|i| i * 3 - 96).collect();
+        let signed = component(&values, 8, true);
+        let header = [0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 0x87, 7, 0, 0];
+        let f = jp2(
+            &[boxed(b"ihdr", &header), boxed(b"colr", &GREYSCALE)],
+            &signed,
+        );
+        let colr = f.windows(4).position(|w| w == b"colr").unwrap() - 4;
+        let invalid = Warning::InvalidBox {
+            kind: *b"colr",
+            offset: colr,
+        };
+        assert_eq!(warned(&f), (vec![invalid.clone()], true));
+        // A signed palette column as grey, and as a channel of no colour.
+        let index = component(&(0..64).map(|i| i % 2).collect::<Vec<_>>(), 1, false);
+        let one_bit = [0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 0, 7, 0, 0];
+        // Two entries of an unsigned and a signed 8-bit column.
+        let pclr = boxed(b"pclr", &[0, 2, 2, 7, 0x87, 0, 0x80, 255, 0x7F]);
+        let cmap = |columns: &[u8]| {
+            let b: Vec<u8> = columns.iter().flat_map(|&c| [0, 0, 1, c]).collect();
+            boxed(b"cmap", &b)
+        };
+        let grey = boxed(b"colr", &GREYSCALE);
+        let f = jp2(
+            &[
+                boxed(b"ihdr", &one_bit),
+                grey.clone(),
+                pclr.clone(),
+                cmap(&[1]),
+            ],
+            &index,
+        );
+        let (got, refused) = warned(&f);
+        assert!(
+            refused && matches!(got[..], [Warning::InvalidBox { kind, .. }] if kind == *b"colr"),
+            "{got:?}"
+        );
+        let f = jp2(
+            &[
+                boxed(b"ihdr", &one_bit),
+                grey,
+                pclr,
+                cmap(&[0, 1]),
+                cdef(&[(0, 0, 1), (1, 65535, 65535)]),
+            ],
+            &index,
+        );
+        strict(&f);
     }
 
     /// An HTJ2K codestream of `px`, as [`lossless`] makes one.

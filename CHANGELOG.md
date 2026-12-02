@@ -134,9 +134,11 @@ as written.
   `PNJ2K_WARNING_MISPLACED_BOX` in C), and a header box after the
   codestream box is read. An image header box whose size or component
   count is not SIZ's, a component mapping box of a reserved type or that
-  names a component or palette column the file does not have, and a
-  channel definition box that T.800 I.5.3.6 does not allow, are warned of
-  too (`Warning::InvalidBox`; `PNJ2K_WARNING_INVALID_BOX` in C).
+  names a component or palette column the file does not have, a channel
+  definition box that T.800 I.5.3.6 does not allow, and a colour
+  specification of sRGB, greyscale or sYCC over signed colour channels
+  (Table I.10), are warned of too (`Warning::InvalidBox`;
+  `PNJ2K_WARNING_INVALID_BOX` in C).
 - Vector kernels for SSE2 to AVX-512, NEON and WebAssembly simd128 through
   `fearless_simd`, chosen at run time, each giving what its scalar form
   gives bit for bit.

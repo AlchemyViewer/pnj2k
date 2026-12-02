@@ -682,8 +682,11 @@ typedef enum pnj2k_warning_kind {
    * does not have, which a decode into pixels refuses with
    * `PNJ2K_INVALID_DATA`; or a channel definition box that names a channel
    * the image does not have, leaves one out, gives a colour no channel, or
-   * gives two channels one type and association. The codestream's size is
-   * used, and a definition of a channel the image lacks is ignored.
+   * gives two channels one type and association; or a colour
+   * specification box of sRGB, greyscale or sYCC over a colour channel of
+   * signed values, which none of them takes (T.800 Table I.10). The
+   * codestream's size is used, and a definition of a channel the image
+   * lacks is ignored.
    */
   PNJ2K_WARNING_INVALID_BOX = 20,
   /**
