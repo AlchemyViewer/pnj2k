@@ -168,6 +168,57 @@ impl TagTrees {
         Ok(self.nodes[leaf as usize].0 < threshold)
     }
 
+    /// Decodes whether leaf `(x, y)` of tree `tree` is below `threshold`, as
+    /// [`decode`](Self::decode) does, or, where a node on its path is
+    /// proved at or above it ([`proved_above`](Self::proved_above)), gives
+    /// that node's level as `Err` and reads and changes nothing.
+    ///
+    /// A tree of one node, its leaf its root, as every precinct of one
+    /// code-block in a subband has, is decoded where it is found.
+    pub(crate) fn include(
+        &mut self,
+        tree: u32,
+        bits: &mut Bits<'_>,
+        x: u32,
+        y: u32,
+        threshold: u32,
+        log: &mut impl FnMut(u32, Node),
+    ) -> Result<Result<bool, u32>, Bad> {
+        let (first, count) = self.trees[tree as usize];
+        if count != 1 {
+            if let Some(level) = self.proved_above(tree, x, y, threshold) {
+                return Ok(Err(level));
+            }
+            return self.decode(tree, bits, x, y, threshold, log).map(Ok);
+        }
+        let (w, start) = self.levels[first as usize];
+        let index = start + y * w + x;
+        let node = &mut self.nodes[index as usize];
+        let before = *node;
+        // The root inherits no bound.
+        let mut low = node.1;
+        if low >= threshold {
+            return Ok(Err(0));
+        }
+        let mut result = Ok(());
+        while low < threshold && low < node.0 {
+            match bits.bit() {
+                Ok(1) => node.0 = low,
+                Ok(_) => low += 1,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        node.1 = low;
+        if *node != before {
+            log(index, before);
+        }
+        result?;
+        Ok(Ok(node.0 < threshold))
+    }
+
     /// Finds a node on leaf `(x, y)`'s root-to-leaf path whose lower bound
     /// proves the leaf is not below `threshold`. Returns its level (0 for
     /// a leaf), or `None` if the stored state cannot prove this bound
@@ -320,6 +371,45 @@ mod tests {
             for y in 0..h {
                 for x in 0..w {
                     proptest::prop_assert_eq!(trees.value(tree, x, y), Some(values[(y * w + x) as usize]));
+                }
+            }
+        }
+
+        /// Inclusion read at once gives what a search for a proved node and
+        /// then a decode gave, leaf after leaf and threshold after
+        /// threshold: the same answers, bits, changes and logs, and the
+        /// same failure where the bits run out, of trees of one node too.
+        #[test]
+        fn include_is_proved_above_then_decode(
+            (w, h, values) in proptest::prop_oneof![grid(), (1u32..2, 1u32..2, proptest::collection::vec(0u32..5, 1))],
+            cut in 0usize..64,
+        ) {
+            let bytes = pack(&encode(&values, w, h, 6));
+            let bytes = &bytes[..cut.min(bytes.len())];
+            let mut trees = TagTrees::default();
+            trees.add(3, 2);
+            let tree = trees.add(w, h);
+            let mut both = trees.clone();
+            let (mut got_bits, mut want_bits) = (Bits::new(bytes), Bits::new(bytes));
+            let (mut got_log, mut want_log) = (Vec::new(), Vec::new());
+            'all: for t in 1..=6 {
+                for y in 0..h {
+                    for x in 0..w {
+                        let got = trees.include(tree, &mut got_bits, x, y, t, &mut |i, n| got_log.push((i, n)));
+                        let want = match both.proved_above(tree, x, y, t) {
+                            Some(level) => Ok(Err(level)),
+                            None => both
+                                .decode(tree, &mut want_bits, x, y, t, &mut |i, n| want_log.push((i, n)))
+                                .map(Ok),
+                        };
+                        proptest::prop_assert_eq!(got, want);
+                        proptest::prop_assert_eq!(&trees.nodes, &both.nodes);
+                        proptest::prop_assert_eq!(&got_log, &want_log);
+                        proptest::prop_assert_eq!(got_bits.consumed(), want_bits.consumed());
+                        if got.is_err() {
+                            break 'all;
+                        }
+                    }
                 }
             }
         }

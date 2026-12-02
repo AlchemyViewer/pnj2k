@@ -606,9 +606,9 @@ struct CachedDecode {
 /// Beside it, the estimates of the last few [`EstimateShape`]s of codestream: a
 /// viewer streams textures whose main headers differ in their
 /// quantisation, which the estimate reads only as it chooses each
-/// component's samples, and a shape is all that the estimate reads, each
+/// component's samples, or whose tile-part headers give the tile
+/// parameters of its own, and a shape is all that the estimate reads, each
 /// value compared as it is.
-#[derive(Default)]
 struct Estimate {
     /// The data's first bytes, as many as [`Codestream::estimate_end`]
     /// gives, that the estimate was made for. It keeps its storage across
@@ -618,59 +618,82 @@ struct Estimate {
     /// What else the estimate was made for, and the estimate; `None` where
     /// there is none to take, as after a decode that failed.
     made: Option<(EstimateKey, u64)>,
-    /// The estimates of the last shapes, the latest first.
+    /// The estimates of the last shapes, each in a slot of its own.
     shapes: [Option<(EstimateShape, u64)>; SHAPES],
+    /// The slots of `shapes`, the latest kept or taken first: an estimate
+    /// is kept in the least recent's, and none is moved.
+    recent: [u8; SHAPES],
 }
 
 /// The shapes of codestream whose estimates a decoder keeps.
 const SHAPES: usize = 4;
 
-impl Estimate {
-    /// The estimate kept for `shape`.
-    fn shaped(&self, shape: &EstimateShape) -> Option<u64> {
-        self.shapes
-            .iter()
-            .flatten()
-            .find(|(s, _)| s == shape)
-            .map(|&(_, bytes)| bytes)
-    }
-
-    /// Keeps `bytes` as `shape`'s estimate, the latest.
-    fn keep_shape(&mut self, shape: &EstimateShape, bytes: u64) {
-        let at = self
-            .shapes
-            .iter()
-            .position(|e| e.as_ref().is_some_and(|(s, _)| s == shape))
-            .unwrap_or(SHAPES - 1);
-        self.shapes[..=at].rotate_right(1);
-        self.shapes[0] = Some((*shape, bytes));
+impl Default for Estimate {
+    fn default() -> Self {
+        Self {
+            header: Vec::new(),
+            made: None,
+            shapes: Default::default(),
+            recent: std::array::from_fn(|i| i as u8),
+        }
     }
 }
 
-/// All that [`line_bytes`] reads of a codestream of one tile, with no
-/// parameters of its own, of at most [`MAX_CHANNELS`] components
-/// ([`Codestream::estimate_end`]), beside the request's [`EstimateKey`]:
-/// the image and its tile, and each component, its coding style, its
+impl Estimate {
+    /// The slot of the estimate kept for `shape`, and the estimate.
+    fn shaped(&self, shape: &EstimateShape) -> Option<(usize, u64)> {
+        self.shapes.iter().enumerate().find_map(|(i, e)| match e {
+            Some((s, bytes)) if s == shape => Some((i, *bytes)),
+            _ => None,
+        })
+    }
+
+    /// Keeps `bytes` as `shape`'s estimate, the latest: in slot `at`, where
+    /// it was taken from that slot and is there still, else in the least
+    /// recent's.
+    fn keep_shape(&mut self, shape: &EstimateShape, bytes: u64, at: Option<usize>) {
+        let slot = match at {
+            Some(i) if self.shapes[i].as_ref().is_some_and(|(s, _)| s == shape) => i,
+            _ => {
+                let i = usize::from(self.recent[SHAPES - 1]);
+                self.shapes[i] = Some((*shape, bytes));
+                i
+            }
+        };
+        let k = self
+            .recent
+            .iter()
+            .position(|&r| usize::from(r) == slot)
+            .unwrap_or(SHAPES - 1);
+        self.recent[..=k].rotate_right(1);
+        self.recent[0] = slot as u8;
+    }
+}
+
+/// All that [`line_bytes`] reads of a codestream of one tile, which has a
+/// tile-part, of at most [`MAX_CHANNELS`] components, beside the request's
+/// [`EstimateKey`]: each component, its coding style, its
 /// region-of-interest shift and the samples it is synthesised in, which
-/// are all its quantisation is read for ([`path_of`]); and whether the
-/// colour transform is on.
+/// are all its quantisation is read for ([`path_of`]), under the tile's
+/// parameters, the main header's or its own; whether the colour transform
+/// is on; and the image and its tile. Compared in that order, which tells
+/// the kinds of texture a viewer streams apart at their first component.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct EstimateShape {
-    key: EstimateKey,
-    grid: [u32; 10],
     comps: [Option<(Component, CodingStyle, u8, Path)>; MAX_CHANNELS],
     mct: bool,
+    grid: [u32; 10],
+    key: EstimateKey,
 }
 
 impl EstimateShape {
     /// `cs`'s shape for a decode of `req` whose key is `key`, where it has
-    /// one ([`Codestream::estimate_end`] has a tile alone, with no
-    /// parameters of its own).
+    /// one: a tile alone, with a tile-part.
     fn of(cs: &Codestream, req: &DecodeRequest<'_>, key: EstimateKey) -> Option<Self> {
         let siz = &cs.siz;
         let n = siz.components.len();
         let p = cs.tile_params(0);
-        if n > MAX_CHANNELS || p.comps.len() != n {
+        if siz.tiles() != 1 || !has_parts(cs, 0) || n > MAX_CHANNELS || p.comps.len() != n {
             return None;
         }
         let mut comps = [None; MAX_CHANNELS];
@@ -705,13 +728,16 @@ impl EstimateShape {
 /// bytes, and the rest of its key.
 struct Made {
     key: EstimateKey,
-    end: usize,
+    /// The data's first bytes that give the estimate, where they do.
+    end: Option<usize>,
     bytes: u64,
     /// Whether the decode took it from those the decoder kept, which then
     /// keeps it still unless the budget let the decoder's storage go.
     taken: bool,
-    /// The codestream's shape, where it has one.
+    /// The codestream's shape, where it has one, and the slot the decode
+    /// took its estimate from ([`Estimate::shaped`]), where it took one.
     shape: Option<EstimateShape>,
+    slot: Option<usize>,
 }
 
 /// The longest main header, a JP2 file's boxes before it included, whose
@@ -895,7 +921,13 @@ impl FromCoefficient for f64 {
 }
 
 fn ceil_div(v: u32, d: u64) -> u32 {
-    u64::from(v).div_ceil(d) as u32
+    // Most components are not subsampled, so that `d` is 2 to the levels
+    // discarded: a shift, where a division takes tens of cycles.
+    if d.is_power_of_two() {
+        ((u64::from(v) + d - 1) >> d.trailing_zeros()) as u32
+    } else {
+        u64::from(v).div_ceil(d) as u32
+    }
 }
 
 /// The area a request decodes on the reference grid: the image's, or
@@ -1109,17 +1141,18 @@ impl Decoder {
     /// Storage kept from earlier decodes, including inactive sample types,
     /// beside the tile layout, which
     /// [`max_layout_bytes`](crate::Limits::max_layout_bytes) bounds instead.
-    fn held_bytes(&self) -> u64 {
+    fn held_bytes(&mut self) -> u64 {
         use limits::held;
         fn lines<T>(v: &Vec<Vec<T>>) -> u64 {
             held(v) + v.iter().map(held).sum::<u64>()
         }
         // Each chain's lock counts as `state_bytes` counts it, whether or
-        // not a decode has taken it yet: taking it here may allocate it.
-        fn chains<T: Lane>(v: &Vec<Mutex<Chain<T>>>) -> u64 {
+        // not a decode has taken it yet. The decoder holds them all, and
+        // reads each chain without taking its lock.
+        fn chains<T: Lane>(v: &mut Vec<Mutex<Chain<T>>>) -> u64 {
             held(v)
-                + v.iter()
-                    .map(|c| lock(c).held_bytes() + ahead::LOCK_BYTES)
+                + v.iter_mut()
+                    .map(|c| own(c).held_bytes() + ahead::LOCK_BYTES)
                     .sum::<u64>()
         }
         fn pipes<T: Lane>(pipes: &Vec<Pipe<T>>, taps: &Vec<Tap<T>>) -> u64 {
@@ -1134,9 +1167,9 @@ impl Decoder {
             + held(&self.paths)
             + held(&self.windows)
             + held(&self.gather)
-            + chains(&self.chains16)
-            + chains(&self.chains32)
-            + chains(&self.chains_f)
+            + chains(&mut self.chains16)
+            + chains(&mut self.chains32)
+            + chains(&mut self.chains_f)
             + held(&self.slots)
             + held(&self.piped)
             + pipes(&self.pipes16, &self.taps16)
@@ -1148,9 +1181,9 @@ impl Decoder {
             + lines(&self.bytes)
             + self.ahead.held_bytes()
             + self.at_once_bytes()
-            + chains(&self.lower.chains16)
-            + chains(&self.lower.chains32)
-            + chains(&self.lower.chains_f)
+            + chains(&mut self.lower.chains16)
+            + chains(&mut self.lower.chains32)
+            + chains(&mut self.lower.chains_f)
             + held(&self.lower.slots)
             + held(&self.lower.piped)
             + pipes(&self.lower.pipes16, &self.lower.taps16)
@@ -1221,9 +1254,10 @@ impl Decoder {
     /// The working memory a decode of `req` counts beside its output
     /// ([`line_bytes`]), where it writes `pixels`: the estimate kept from
     /// an earlier decode of the same first bytes of the data
-    /// ([`Codestream::estimate_end`]), mode, limits and request, or else
-    /// one worked out; with what [`keep_estimate`](Self::keep_estimate)
-    /// keeps it for where it may be kept.
+    /// ([`Codestream::estimate_end`]), mode, limits and request, or of the
+    /// same shape of codestream ([`EstimateShape`]), or else one worked out;
+    /// with what [`keep_estimate`](Self::keep_estimate) keeps it for where
+    /// it may be kept.
     fn estimated_line_bytes(
         &self,
         cs: &Codestream,
@@ -1234,13 +1268,12 @@ impl Decoder {
         let end = cs
             .estimate_end()
             .filter(|&end| end <= ESTIMATE_HEADER_BYTES);
-        let Some(header) = end.and_then(|end| data.get(..end)) else {
-            return (line_bytes(cs, req, pixels), None);
-        };
+        let header = end.and_then(|end| data.get(..end));
+        let end = header.map(<[u8]>::len);
         let key = EstimateKey::new(cs, req, pixels);
-        let end = header.len();
         let kept = &self.estimate;
-        if let Some((made, bytes)) = &kept.made
+        if let Some(header) = header
+            && let Some((made, bytes)) = &kept.made
             && *made == key
             && kept.header == header
         {
@@ -1259,12 +1292,16 @@ impl Decoder {
                     bytes,
                     taken,
                     shape: None,
+                    slot: None,
                 }),
             );
         }
         let shape = EstimateShape::of(cs, req, key);
+        if shape.is_none() && end.is_none() {
+            return (line_bytes(cs, req, pixels), None);
+        }
         let taken = false;
-        if let Some(bytes) = shape.as_ref().and_then(|s| kept.shaped(s)) {
+        if let Some((slot, bytes)) = shape.as_ref().and_then(|s| kept.shaped(s)) {
             debug_assert_eq!(
                 bytes,
                 line_bytes(cs, req, pixels),
@@ -1278,6 +1315,7 @@ impl Decoder {
                     bytes,
                     taken,
                     shape,
+                    slot: Some(slot),
                 }),
             );
         }
@@ -1292,6 +1330,7 @@ impl Decoder {
                 bytes,
                 taken,
                 shape,
+                slot: None,
             }),
         )
     }
@@ -1311,14 +1350,20 @@ impl Decoder {
             bytes,
             taken,
             ref shape,
+            slot,
         }) = made
         else {
             return;
         };
         let kept = &mut self.estimate;
         if let Some(shape) = shape {
-            kept.keep_shape(shape, bytes);
+            kept.keep_shape(shape, bytes, slot);
         }
+        // Of a codestream whose first bytes give no estimate, the estimate
+        // kept for another's stays.
+        let Some(end) = end else {
+            return;
+        };
         if taken && kept.made.is_some() {
             return;
         }
@@ -3536,15 +3581,16 @@ fn alpha_at(n: usize, c: usize) -> bool {
 /// area's 255 into 254, and a mask's cutoff and a check for opacity decide
 /// on just those values.
 fn path_of(cp: &CompParams, precision: u8, alpha: bool, req: &DecodeRequest<'_>) -> Path {
-    let levels = cp.style.levels;
-    let top = levels.saturating_sub(req.reduce);
-    let planes = (0..=top)
-        .flat_map(|r| subbands(levels, r))
-        .filter_map(|s| cp.quant.step(s.index, s.level, levels))
-        .map(|(eps, _)| cp.quant.mb(eps) + i32::from(cp.roi_shift))
-        .max()
-        .unwrap_or(0);
     if cp.style.reversible {
+        // The bit-planes, which decide the 5/3's samples alone.
+        let levels = cp.style.levels;
+        let top = levels.saturating_sub(req.reduce);
+        let planes = (0..=top)
+            .flat_map(|r| subbands(levels, r))
+            .filter_map(|s| cp.quant.step(s.index, s.level, levels))
+            .map(|(eps, _)| cp.quant.mb(eps) + i32::from(cp.roi_shift))
+            .max()
+            .unwrap_or(0);
         if precision <= NARROW_PRECISION && planes <= REV16_PLANES {
             Path::Rev16
         } else if precision <= REV32_PRECISION && planes <= REV32_PLANES {
@@ -3594,7 +3640,8 @@ fn transform_in(
         return Transform::Absent;
     }
     // The components' wavelets, not their paths: the deep path runs both.
-    let same_wavelet = (1..3).all(|c| p.comps[c].style.reversible == p.comps[0].style.reversible);
+    let reversible = p.comps[0].style.reversible;
+    let same_wavelet = (1..3).all(|c| p.comps[c].style.reversible == reversible);
     let top = |c: usize| {
         let comp = siz.components[c];
         rect_at_level(
@@ -3602,8 +3649,14 @@ fn transform_in(
             reduce.into(),
         )
     };
-    let window = |c: usize| top(c).intersect(comp_area(siz, c, reduce, area));
-    let same_samples = (1..3).all(|c| top(c) == top(0) && window(c) == window(0));
+    // Each component's resolution decoded and its samples there that the
+    // decode gives, the first's worked out once.
+    let laid = |c: usize| {
+        let top = top(c);
+        (top, top.intersect(comp_area(siz, c, reduce, area)))
+    };
+    let first = laid(0);
+    let same_samples = (1..3).all(|c| laid(c) == first);
     if same_wavelet && same_samples {
         Transform::Applies
     } else {

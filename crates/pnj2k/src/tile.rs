@@ -131,13 +131,14 @@ pub(crate) struct Tile {
     made: Made,
     /// Which layout the tile-components, resolutions and subbands are: a
     /// number no other layout of any tile has had, kept where a layout is
-    /// taken again whole ([`Tile::laid_again`]) or of the same geometry
+    /// taken again whole ([`Tile::again_for`]) or of the same geometry
     /// ([`Tile::made_again`]), so that what is worked out from them may be
     /// kept with it ([`Tile::generation`]).
     generation: u64,
     /// Which laying out of them it is, renewed but where the layout is
-    /// taken again whole: their quantisation may differ from the last's of
-    /// the same generation ([`Tile::bands_laid`]).
+    /// taken again whole or its subbands' quantisation comes out as it was:
+    /// their quantisation may differ from the last's of the same generation
+    /// ([`Tile::bands_laid`]).
     bands_laid: u64,
 }
 
@@ -165,10 +166,37 @@ struct Made {
     /// tile-components, resolutions and subbands the layout holds were laid
     /// for, where they are those the code-blocks, precincts and tag trees
     /// were made for: laid for them again, the layout comes to all it holds,
-    /// and takes it again before working anything out ([`Tile::laid_again`]).
+    /// and takes it again before working anything out ([`Tile::again_for`]).
     rect: Rect,
     components: Vec<crate::Component>,
     params: Option<TileParams>,
+}
+
+/// What laying a tile out again comes to beside the layout a tile holds
+/// ([`Tile::again_for`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Again {
+    /// All the layout holds, laid for the same tile, components, parameters
+    /// and limits.
+    Whole,
+    /// Its tile-components, resolutions and subbands but for their
+    /// quantisation.
+    Geometry,
+    /// Another layout, or the tile holds none it notes what it was laid
+    /// for.
+    Not,
+}
+
+/// Whether tile parameters `q` and `p` lay a tile out alike, but for its
+/// subbands' quantisation: each tile-component's levels, code-block size
+/// and precincts are the same ([`Tile::again_for`]).
+fn same_geometry(q: &TileParams, p: &TileParams) -> bool {
+    let shape = |s: &CodingStyle| (s.levels, s.xcb, s.ycb, s.precincts);
+    q.comps.len() == p.comps.len()
+        && q.comps
+            .iter()
+            .zip(p.comps.iter())
+            .all(|(a, b)| shape(&a.style) == shape(&b.style))
 }
 
 /// What lays out a tile-component that samples none of the tile: its area
@@ -431,7 +459,10 @@ pub(crate) fn band_rect(tc: Rect, nb: u32, orient: Orient) -> Rect {
         }
         let d = 1i64 << nb;
         let off = i64::from(ob) << (nb - 1);
-        (i64::from(v) - off + d - 1).div_euclid(d).max(0) as u32
+        // Floored division by 2^nb is an arithmetic shift, which takes a
+        // cycle where a division takes tens: a layout takes four for each
+        // subband.
+        ((i64::from(v) - off + d - 1) >> nb).max(0) as u32
     };
     Rect {
         x0: edge(tc.x0, xob),
@@ -439,6 +470,39 @@ pub(crate) fn band_rect(tc: Rect, nb: u32, orient: Orient) -> Rect {
         x1: edge(tc.x1, xob),
         y1: edge(tc.y1, yob),
     }
+}
+
+/// 2 to the power `k`, as `f64::exp2` gives it: exactly, built from its
+/// bits where it is a normal number, which a library's `exp2` takes a call
+/// and a few tens of cycles to come to, for each subband of each layout.
+pub(crate) fn pow2(k: i32) -> f64 {
+    if (-1022..=1023).contains(&k) {
+        f64::from_bits(((k + 1023) as u64) << 52)
+    } else {
+        f64::from(k).exp2()
+    }
+}
+
+/// The magnitude bit-planes Mb (T.800 E-2) and the quantisation step
+/// (E-3) of subband `index` of orientation `orient` at level `level` of a
+/// tile-component of parameters `cp`, whose samples are of `precision`
+/// bits.
+fn quantised(
+    cp: &CompParams,
+    precision: i32,
+    index: usize,
+    level: u8,
+    orient: Orient,
+) -> Result<(i32, f64), Error> {
+    let levels = cp.style.levels;
+    let (eps, mant) = cp.quant.step(index, level, levels).ok_or(Error::Invalid {
+        what: "quantisation for fewer subbands than the tile-component has",
+        offset: 0,
+    })?;
+    let mb = cp.quant.mb(eps);
+    let rb = precision + orient.gain_bits();
+    let step = pow2(rb - eps) * (1.0 + f64::from(mant) / 2048.0);
+    Ok((mb, step))
 }
 
 /// The precincts across and down a resolution of area `rr` whose
@@ -500,6 +564,11 @@ fn precinct_band(res: &Res, band: &Band, r: usize, i: u32, j: u32) -> (u32, u32,
 
 /// A tile-component's area on its own grid.
 pub(crate) fn component_rect(tile: Rect, dx: u32, dy: u32) -> Rect {
+    // Most components are not subsampled: no division, which takes tens of
+    // cycles, and a decode comes to each component's area many times.
+    if (dx, dy) == (1, 1) {
+        return tile;
+    }
     Rect {
         x0: tile.x0.div_ceil(dx),
         y0: tile.y0.div_ceil(dy),
@@ -565,18 +634,34 @@ impl Tile {
         p: &TileParams,
         share: bool,
     ) -> Result<(), Error> {
-        if share && self.laid_again(siz, limits, rect, p) {
+        let again = if share {
+            self.again_for(siz, limits, rect, p)
+        } else {
+            Again::Not
+        };
+        if again == Again::Whole {
+            self.contributions.clear();
+            self.broken.clear();
+            self.reset_made();
             return Ok(());
         }
         // Laid anew, its subbands are another laying out's, whatever their
-        // quantisation comes to.
-        self.bands_laid = new_generation();
+        // quantisation comes to, unless they are kept as they were.
+        let laid = std::mem::replace(&mut self.bands_laid, new_generation());
         // The code-blocks, precincts and tag trees stay until it is known
         // whether this layout takes them again.
         self.made.params = None;
-        self.comps.clear();
-        self.resolutions.clear();
-        self.bands.clear();
+        // Of the geometry it was last laid for, the tile-components,
+        // resolutions and subbands are kept, and the subbands' quantisation
+        // alone laid anew ([`restep`](Self::restep)): where none samples
+        // none of the tile, so that none shares another's, as they share by
+        // their parameters' place.
+        let mut kept = again == Again::Geometry && self.empty.is_empty();
+        if !kept {
+            self.comps.clear();
+            self.resolutions.clear();
+            self.bands.clear();
+        }
         self.contributions.clear();
         self.broken.clear();
         self.empty.clear();
@@ -646,10 +731,39 @@ impl Tile {
         // What is kept to be taken again goes first where it leaves no
         // room for the new layout's headers.
         if self.layout_bytes().saturating_add(extra(self)) > limit {
+            if kept {
+                kept = false;
+                self.comps.clear();
+                self.resolutions.clear();
+                self.bands.clear();
+            }
             self.unmake();
         }
         self.make_room(limit, extra)?;
         let mut bytes = headers.saturating_add(empty_bytes(self.empty.capacity() as u64));
+        if kept {
+            // Every count passed its limit as the code-blocks, precincts and
+            // tag trees were made, under the same limits; the bytes, which
+            // count the parameters' copy too, are checked again.
+            let (blocks, precincts, precinct_bands, stepped) = self.restep(siz, p)?;
+            if !stepped {
+                // Every subband's bit-planes and step are as they were: what
+                // was worked out from them is kept with them.
+                self.bands_laid = laid;
+            }
+            bytes = bytes
+                .saturating_add(items::<CodeBlock>(blocks))
+                .saturating_add(items::<Precinct>(precincts))
+                .saturating_add(items::<PrecinctBand>(precinct_bands));
+            check(bytes)?;
+            debug_assert!(
+                self.made_for(limits),
+                "a layout kept is not of the geometry made"
+            );
+            self.reset_made();
+            self.laid_for(siz, rect, p);
+            return Ok(());
+        }
         self.comps.try_reserve_exact(p.comps.len())?;
         self.resolutions.try_reserve_exact(resolutions as usize)?;
         self.bands.try_reserve_exact(bands as usize)?;
@@ -699,14 +813,7 @@ impl Tile {
                 } in subbands
                 {
                     let band = band_rect(crect, level.into(), orient);
-                    let (eps, mant) =
-                        cp.quant.step(index, level, levels).ok_or(Error::Invalid {
-                            what: "quantisation for fewer subbands than the tile-component has",
-                            offset: 0,
-                        })?;
-                    let mb = cp.quant.mb(eps);
-                    let rb = precision + orient.gain_bits();
-                    let step = (f64::from(rb - eps)).exp2() * (1.0 + f64::from(mant) / 2048.0);
+                    let (mb, step) = quantised(cp, precision, index, level, orient)?;
                     let (bx0, by0, bw, bh) = if band.is_empty() {
                         (0, 0, 0, 0)
                     } else {
@@ -789,20 +896,24 @@ impl Tile {
         )?;
         for band in &mut self.bands {
             band.blocks = self.blocks.len() as u32;
+            let (rect, xcb, ycb) = (band.rect, band.xcb, band.ycb);
             for j in 0..band.bh {
-                for i in 0..band.bw {
-                    let (bx, by) = (band.bx0 + i, band.by0 + j);
-                    let cell = Rect {
-                        x0: (bx << band.xcb).max(band.rect.x0),
-                        y0: (by << band.ycb).max(band.rect.y0),
-                        x1: ((u64::from(bx) + 1) << band.xcb).min(band.rect.x1.into()) as u32,
-                        y1: ((u64::from(by) + 1) << band.ycb).min(band.rect.y1.into()) as u32,
-                    };
-                    self.blocks.push(CodeBlock {
-                        rect: cell,
-                        ..CodeBlock::default()
-                    });
-                }
+                let by = band.by0 + j;
+                let y0 = (by << ycb).max(rect.y0);
+                let y1 = ((u64::from(by) + 1) << ycb).min(rect.y1.into()) as u32;
+                // A row at a time, of a length known, with no test of the
+                // room for each: a layout of a large texture makes
+                // thousands.
+                let row = (band.bx0..band.bx0 + band.bw).map(|bx| CodeBlock {
+                    rect: Rect {
+                        x0: (bx << xcb).max(rect.x0),
+                        y0,
+                        x1: ((u64::from(bx) + 1) << xcb).min(rect.x1.into()) as u32,
+                        y1,
+                    },
+                    ..CodeBlock::default()
+                });
+                self.blocks.extend(row);
             }
         }
         // Each resolution once: those a tile-component shares with an
@@ -832,49 +943,29 @@ impl Tile {
         Ok(())
     }
 
-    /// Whether the layout holds what laying out the tile `rect` of the image
-    /// `siz` describes, its coding parameters `p`, under `limits` would make,
-    /// all of it laid for them before ([`Made::params`]): it is then taken
-    /// again, its code-blocks, precincts and tag trees reset as they were
-    /// made, and nothing worked out anew.
-    fn laid_again(&mut self, siz: &Siz, limits: &Limits, rect: Rect, p: &TileParams) -> bool {
-        let same = self.lays_again(siz, limits, rect, p);
-        if same {
-            self.contributions.clear();
-            self.broken.clear();
-            self.reset_made();
+    /// What laying out tile `rect` of the image `siz`, its coding parameters
+    /// `p`, under `limits` comes to beside the layout the tile holds, laid
+    /// for the tile, components and parameters it notes ([`Made::params`]):
+    /// all of it, which is then taken again, its code-blocks, precincts and
+    /// tag trees reset as they were made, and nothing worked out anew; or
+    /// its tile-components, resolutions and subbands, so that it takes its
+    /// code-blocks, precincts and tag trees again
+    /// ([`made_again`](Self::made_again)), where the parameters differ in
+    /// nothing but what leaves each tile-component's levels, code-block
+    /// size and precincts as they are, such as their quantisation, as one
+    /// texture's do from another's of its kind.
+    fn again_for(&self, siz: &Siz, limits: &Limits, rect: Rect, p: &TileParams) -> Again {
+        match self.laid_for_as(siz, limits, rect) {
+            Some(q) if q == p => Again::Whole,
+            Some(q) if same_geometry(q, p) => Again::Geometry,
+            _ => Again::Not,
         }
-        same
-    }
-
-    /// Whether laying out tile `rect` of the image `siz`, its coding
-    /// parameters `p`, under `limits` would take this layout again whole
-    /// ([`laid_again`](Self::laid_again)), changing nothing.
-    pub(crate) fn lays_again(
-        &self,
-        siz: &Siz,
-        limits: &Limits,
-        rect: Rect,
-        p: &TileParams,
-    ) -> bool {
-        let made = &self.made;
-        // The cheap tests first: a decoder that meets textures of other
-        // sizes or depths turns them away before the parameters.
-        made.valid
-            && made.rect == rect
-            && made.components[..] == siz.components[..]
-            && made.limits.as_ref() == Some(limits)
-            && made.params.as_ref() == Some(p)
     }
 
     /// Whether laying out tile `rect` of the image `siz`, its coding
     /// parameters `p`, under `limits` would lay out this layout's
-    /// tile-components, resolutions and subbands, so that it takes its
-    /// code-blocks, precincts and tag trees again
-    /// ([`made_again`](Self::made_again)): the parameters may differ in
-    /// anything but each tile-component's levels, code-block size and
-    /// precincts, such as their quantisation, as one texture's do from
-    /// another's of its kind.
+    /// tile-components, resolutions and subbands, whatever their
+    /// quantisation ([`again_for`](Self::again_for)).
     pub(crate) fn lays_out_as(
         &self,
         siz: &Siz,
@@ -882,20 +973,53 @@ impl Tile {
         rect: Rect,
         p: &TileParams,
     ) -> bool {
+        self.laid_for_as(siz, limits, rect)
+            .is_some_and(|q| same_geometry(q, p))
+    }
+
+    /// The parameters the layout was laid for ([`Made::params`]), where it
+    /// was laid for tile `rect` of an image of the components `siz`
+    /// describes, under `limits`, as its code-blocks, precincts and tag
+    /// trees were made.
+    fn laid_for_as(&self, siz: &Siz, limits: &Limits, rect: Rect) -> Option<&TileParams> {
         let made = &self.made;
-        let Some(q) = &made.params else {
-            return false;
-        };
-        let shape = |s: &CodingStyle| (s.levels, s.xcb, s.ycb, s.precincts);
-        made.valid
+        // The cheap tests first: a decoder that meets textures of other
+        // sizes or depths turns them away before the parameters.
+        let same = made.valid
             && made.rect == rect
             && made.components[..] == siz.components[..]
-            && made.limits.as_ref() == Some(limits)
-            && q.comps.len() == p.comps.len()
-            && q.comps
-                .iter()
-                .zip(p.comps.iter())
-                .all(|(a, b)| shape(&a.style) == shape(&b.style))
+            && made.limits.as_ref() == Some(limits);
+        made.params.as_ref().filter(|_| same)
+    }
+
+    /// Lays out the subbands' quantisation anew from the parameters `p` of
+    /// a tile of the image `siz`, the tile-components, resolutions and
+    /// subbands being those of their geometry ([`Again::Geometry`]), as a
+    /// layout made anew comes to it: each subband's bit-planes and step,
+    /// failing where [`lay`](Self::lay) fails for a step the parameters do
+    /// not give. Gives the code-blocks, precincts and precinct-bands the
+    /// layout counts, and whether any subband's bit-planes or step changed.
+    fn restep(&mut self, siz: &Siz, p: &TileParams) -> Result<(u64, u64, u64, bool), Error> {
+        let (mut blocks, mut precincts, mut precinct_bands) = (0u64, 0u64, 0u64);
+        let mut stepped = false;
+        for (c, cp) in p.comps.iter().enumerate() {
+            let precision = i32::from(siz.components[c].precision);
+            let tc = self.comps[c];
+            for r in 0..=tc.levels {
+                let res = self.resolutions[tc.res as usize + usize::from(r)];
+                let count = u64::from(res.pw) * u64::from(res.ph);
+                precincts += count;
+                precinct_bands += count * u64::from(res.band_count);
+                for (k, s) in subbands(tc.levels, r).enumerate() {
+                    let (mb, step) = quantised(cp, precision, s.index, s.level, s.orient)?;
+                    let band = &mut self.bands[res.bands as usize + k];
+                    blocks += u64::from(band.bw) * u64::from(band.bh);
+                    stepped |= band.mb != mb || band.step.to_bits() != step.to_bits();
+                    (band.mb, band.step) = (mb, step);
+                }
+            }
+        }
+        Ok((blocks, precincts, precinct_bands, stepped))
     }
 
     /// Whether the layout can be taken again whole: it was laid for a tile,
@@ -905,8 +1029,9 @@ impl Tile {
     }
 
     /// Which laying out of the tile-components, resolutions and subbands the
-    /// layout holds: the same number where it was taken again whole, and
-    /// where they were laid out anew one no layout of any tile has had.
+    /// layout holds: the same number where it was taken again whole, or of
+    /// its geometry with every subband's bit-planes and step as they were,
+    /// and where they were laid out anew one no layout of any tile has had.
     pub(crate) fn bands_laid(&self) -> u64 {
         self.bands_laid
     }
@@ -922,7 +1047,7 @@ impl Tile {
 
     /// Notes the tile, components and parameters the layout was just laid
     /// for, where its code-blocks, precincts and tag trees are those made
-    /// for it ([`laid_again`](Self::laid_again)). Where the system refuses
+    /// for it ([`again_for`](Self::again_for)). Where the system refuses
     /// the room for the components, the layout is not taken again whole.
     fn laid_for(&mut self, siz: &Siz, rect: Rect, p: &TileParams) {
         let made = &mut self.made;
@@ -1065,14 +1190,12 @@ impl Tile {
     /// allocations. Discards unused capacity only where keeping it would
     /// exceed the limit, preserving the layout already built.
     fn make_room(&mut self, limit: u64, extra: impl Fn(&Self) -> u64) -> Result<(), Error> {
-        if self.layout_bytes().saturating_add(extra(self)) > limit {
+        let mut bytes = self.layout_bytes().saturating_add(extra(self));
+        if bytes > limit {
             self.shrink_to_fit();
+            bytes = self.layout_bytes().saturating_add(extra(self));
         }
-        limits::check(
-            "layout bytes in a tile",
-            self.layout_bytes().saturating_add(extra(self)),
-            limit,
-        )
+        limits::check("layout bytes in a tile", bytes, limit)
     }
 
     /// Releases unused capacity without changing the layout or packet state.
@@ -1391,6 +1514,37 @@ mod tests {
         assert!(!band_rect(four, 3, Orient::Hh).is_empty());
     }
 
+    /// Two to a whole power is what `f64::exp2` gives, bit for bit, over
+    /// every exponent a subband's step can have and far past them.
+    #[test]
+    fn powers_of_two_are_exp2s() {
+        for k in -1100..=1100 {
+            assert_eq!(pow2(k).to_bits(), f64::from(k).exp2().to_bits(), "2^{k}");
+        }
+    }
+
+    /// A subband's area is the floored division of T.800 B.5 where its
+    /// edges lie before the origin too.
+    #[test]
+    fn subband_edges_divide_as_floors() {
+        for v in [0u32, 1, 2, 3, 5, 31, 32, 33, 1000, u32::MAX] {
+            for nb in 0..=32u32 {
+                for orient in [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh] {
+                    let tc = rect(v, v, v, v);
+                    let (xob, _) = orient.offsets();
+                    let want = if nb == 0 {
+                        v
+                    } else {
+                        let d = 1i64 << nb;
+                        let off = i64::from(xob) << (nb - 1);
+                        (i64::from(v) - off + d - 1).div_euclid(d).max(0) as u32
+                    };
+                    assert_eq!(band_rect(tc, nb, orient).x0, want, "{v} at {nb} {orient:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn rects_at_coarser_levels_round_up() {
         let r = Rect {
@@ -1621,6 +1775,35 @@ mod tests {
                 (Orient::Hh, 2.015_625, 10),
             ]
         );
+    }
+
+    /// A layout laid again for parameters of its geometry keeps its
+    /// code-blocks, and its subbands' laying out where their bit-planes and
+    /// steps come out as they were, so that what was worked out from them
+    /// is kept; where they differ, they are laid out anew, as a fresh
+    /// layout lays them.
+    #[test]
+    fn subbands_laid_again_alike_keep_their_laying_out() {
+        let cod = |layers: u8| [0, 0, 0, layers, 0, 1, 4, 4, 0, 1];
+        let qcd = [0x40, 8 << 3, 9 << 3, 9 << 3, 10 << 3];
+        let other = [0x40, 8 << 3, 9 << 3, 10 << 3, 10 << 3];
+        let sizes = [16, 16, 0, 0, 16, 16, 0, 0];
+        let one = parsed(sizes, &[(1, 1)], &cod(1), &qcd);
+        let two = parsed(sizes, &[(1, 1)], &cod(2), &qcd);
+        let stepped = parsed(sizes, &[(1, 1)], &cod(2), &other);
+        let lay = |tile: &mut Tile, cs: &Codestream| {
+            tile.layout(cs, cs.siz.tile_rect(0), cs.tile_params(0))
+                .unwrap();
+        };
+        let mut tile = Tile::default();
+        lay(&mut tile, &one);
+        let (generation, bands) = (tile.generation(), tile.bands_laid());
+        lay(&mut tile, &two);
+        assert_eq!((tile.generation(), tile.bands_laid()), (generation, bands));
+        lay(&mut tile, &stepped);
+        assert_eq!(tile.generation(), generation);
+        assert_ne!(tile.bands_laid(), bands);
+        assert_eq!(steps(&tile, 1), steps(&laid(&stepped, 0), 1));
     }
 
     /// With no quantisation, Mb is each subband's exponent and the guard

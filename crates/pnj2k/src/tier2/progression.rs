@@ -150,7 +150,13 @@ impl Walk {
             #[cfg(test)]
             SCANNED.with(|s| s.set(s.get() + 1));
             let first = (r, comps.start);
-            from += self.live[from..].partition_point(|&(lr, c, _)| (lr, c) < first);
+            // Searched for only where the next lies before it: a volume of
+            // every component finds each level's first where the level
+            // before ended.
+            let ahead = &self.live[from..];
+            if ahead.first().is_some_and(|&(lr, c, _)| (lr, c) < first) {
+                from += ahead.partition_point(|&(lr, c, _)| (lr, c) < first);
+            }
             if from == self.live.len() {
                 break;
             }
@@ -241,10 +247,10 @@ impl<'s> Order<'s> {
     ) -> ControlFlow<()> {
         self.walk.low.clear();
         self.walk.low.reserve_exact(t.resolutions.len());
-        for r in &t.resolutions {
+        self.walk.low.extend(t.resolutions.iter().map(|r| {
             let least = t.res_precincts(r).iter().map(|p| p.visited).min();
-            self.walk.low.push(least.unwrap_or(u16::MAX));
-        }
+            least.unwrap_or(u16::MAX)
+        }));
         // By level and then component: each level's are counted, and then
         // put where the levels below end.
         let layers = self.layers;
@@ -262,8 +268,10 @@ impl<'s> Order<'s> {
                 ends[usize::from(r)] += u32::from(open(low, tc.res + u32::from(r)));
             }
         }
+        // Only the levels some component has are counted, and summed.
+        let counted = t.comps.iter().map(|tc| usize::from(tc.levels) + 1).max();
         let mut total = 0;
-        for end in &mut ends {
+        for end in &mut ends[..counted.unwrap_or(0)] {
             (*end, total) = (total, total + *end);
         }
         live.clear();

@@ -2710,6 +2710,99 @@ fn every_kept_chain_counts_its_lock() {
     );
 }
 
+/// A viewer's stream of textures of three and four components, each
+/// quantised its own way or not at all: the decoder keeps a layout of
+/// each number of components, and a chain set up for a component of one
+/// is taken again for another's whose subbands lie alike, with the steps of
+/// the texture decoded and the factors of its wavelet. Each decodes as on
+/// a fresh decoder, and no chain is set up anew but for a component, or a
+/// path, no texture before took.
+#[test]
+fn chains_are_taken_again_for_layouts_that_lie_alike() {
+    use crate::encoder::Quantisation;
+    use crate::pipeline::CHAINS_SET_UP;
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    // No step for the 5/3.
+    let encode = |channels: u8, seed: u32, step: Option<f64>| {
+        let pixels = busy_image(32, 32, channels, seed);
+        let params = EncodeParams::second_life().into_builder();
+        let params = match step {
+            Some(step) => params.quantisation(Quantisation::new().step(step)),
+            None => params.reversible(true),
+        };
+        let stride = 32 * usize::from(channels);
+        Encoder::new(params.build().unwrap())
+            .encode(&ImageRef::new(&pixels, 32, 32, stride, channels))
+            .unwrap()
+    };
+    // The 5/3 first, whose levels take no factor from the level below,
+    // where the 9/7's take K squared.
+    let stream = [
+        encode(3, 5, None),
+        encode(4, 2, Some(1.0 / 128.0)),
+        encode(3, 3, Some(1.0 / 64.0)),
+        encode(4, 4, Some(1.0 / 32.0)),
+        encode(3, 1, Some(1.0 / 256.0)),
+        encode(3, 5, None),
+        encode(4, 6, None),
+        encode(4, 2, Some(1.0 / 128.0)),
+    ];
+    let parsed: Vec<_> = stream
+        .iter()
+        .map(|d| Codestream::parse(d, Mode::Strict).unwrap())
+        .collect();
+    let req = DecodeRequest::new();
+    let fresh: Vec<_> = stream
+        .iter()
+        .zip(&parsed)
+        .map(|(d, cs)| Decoder::new().decode(cs, d, &req).unwrap())
+        .collect();
+    let mut decoder = Decoder::new();
+    for (i, (d, cs)) in stream.iter().zip(&parsed).enumerate() {
+        let before = CHAINS_SET_UP.get();
+        assert_eq!(
+            decoder.decode(cs, d, &req).unwrap(),
+            fresh[i],
+            "texture {i}"
+        );
+        let set_up = CHAINS_SET_UP.get() - before;
+        // The first of three components sets each up; the first of four
+        // the fourth's, its alpha, which the 9/7 takes in floating point
+        // and the 5/3 in 16 bits.
+        let expected = [3, 1, 0, 0, 0, 0, 1, 0][i];
+        assert_eq!(set_up, expected, "chains set up for texture {i}");
+    }
+}
+
+/// A chain of no level, which hands a region of the lowest resolution out,
+/// is set up anew for a texture whose region there is the same but whose
+/// lowest resolution is wider: its subband does not lie as the one the
+/// chain took.
+#[test]
+fn a_chain_is_set_up_anew_for_subbands_that_lie_otherwise() {
+    use crate::pipeline::CHAINS_SET_UP;
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let encode = |width: u32| {
+        let pixels = busy_image(width, 16, 1, width);
+        let params = EncodeParams::builder().levels(2).build().unwrap();
+        Encoder::new(params)
+            .encode(&ImageRef::new(&pixels, width, 16, width as usize, 1))
+            .unwrap()
+    };
+    let (narrow, wide) = (encode(16), encode(24));
+    let req = DecodeRequest::new().reduce(2).region(0, 0, 4, 4);
+    let mut decoder = Decoder::new();
+    for data in [&narrow, &wide, &narrow] {
+        let cs = Codestream::parse(data, Mode::Strict).unwrap();
+        let expected = Decoder::new().decode(&cs, data, &req).unwrap();
+        let before = CHAINS_SET_UP.get();
+        assert_eq!(decoder.decode(&cs, data, &req).unwrap(), expected);
+        assert_eq!(CHAINS_SET_UP.get() - before, 1);
+    }
+}
+
 /// A fresh layout that exceeds its limit cannot be repaired by throwing
 /// away an earlier decode's storage and repeating the same decode.
 #[test]
@@ -3000,6 +3093,69 @@ mod kept_estimates {
         let reduced = DecodeRequest::new().reduce(1);
         assert!(!kept(&mut decoder, image(&cb, &b, &reduced)));
         assert!(kept(&mut decoder, image(&ca, &a, &reduced)));
+    }
+
+    /// `data` with its first component's quantisation given again in its
+    /// tile-part header, as a QCC marker segment of the main header's
+    /// QCD body: the same parameters, but the tile's own.
+    fn own_quantisation(data: &[u8]) -> Vec<u8> {
+        let at = |code: [u8; 2]| data.windows(2).position(|w| w == code).unwrap();
+        let qcd = at([0xFF, 0x5C]);
+        let len = usize::from(u16::from_be_bytes([data[qcd + 2], data[qcd + 3]]));
+        let mut body = vec![0];
+        body.extend_from_slice(&data[qcd + 4..qcd + 2 + len]);
+        let mut qcc = Vec::new();
+        super::segment(&mut qcc, 0xFF5D, &body);
+        let sot = at([0xFF, 0x90]);
+        let mut out = data[..sot + 12].to_vec();
+        let psot = u32::from_be_bytes(out[sot + 6..sot + 10].try_into().unwrap());
+        if psot != 0 {
+            let longer = psot + qcc.len() as u32;
+            out[sot + 6..sot + 10].copy_from_slice(&longer.to_be_bytes());
+        }
+        out.extend_from_slice(&qcc);
+        out.extend_from_slice(&data[sot + 12..]);
+        out
+    }
+
+    /// Textures of one tile whose tile-part headers give its parameters,
+    /// which their first bytes then do not, take the estimate kept for
+    /// their shape, and it is what each would work out; the estimate kept
+    /// for another's first bytes stays.
+    #[test]
+    fn an_estimate_is_kept_for_the_shape_of_a_tile_of_its_own_parameters() {
+        use crate::encoder::Quantisation;
+        let stepped = |step: f64, seed: u32| {
+            let pixels = busy_image(32, 32, 3, seed);
+            let params = EncodeParams::second_life()
+                .into_builder()
+                .quantisation(Quantisation::new().step(step))
+                .build()
+                .unwrap();
+            let data = Encoder::new(params)
+                .encode(&ImageRef::new(&pixels, 32, 32, 96, 3))
+                .unwrap();
+            own_quantisation(&data)
+        };
+        let (a, b) = (stepped(1.0 / 256.0, 5), stepped(1.0 / 64.0, 6));
+        let (ca, cb) = (parse(&a), parse(&b));
+        assert_eq!(
+            ca.estimate_end(),
+            None,
+            "the tile's parameters are not its own"
+        );
+        assert_eq!(cb.estimate_end(), None);
+        let other = texture(32, 32, 4, 7);
+        let co = parse(&other);
+        let whole = DecodeRequest::new();
+        let mut decoder = Decoder::new();
+        assert!(!kept(&mut decoder, image(&co, &other, &whole)));
+        assert!(!kept(&mut decoder, image(&ca, &a, &whole)));
+        assert!(kept(&mut decoder, image(&cb, &b, &whole)));
+        assert!(kept(&mut decoder, image(&ca, &a, &whole)));
+        assert!(decoder.estimate.made.is_some());
+        assert_eq!(decoder.estimate.header, other[..co.estimate_end().unwrap()]);
+        assert!(kept(&mut decoder, image(&co, &other, &whole)));
     }
 
     /// The estimate a decoder keeps is made for the codestream's mode and
@@ -5065,6 +5221,41 @@ mod into_whole_levels {
                 }
             }
         }
+    }
+
+    /// A flat texture's code-blocks, which code nothing and are left
+    /// undecoded, are zeros where a busy texture of its size decoded before
+    /// it left its samples: decoded straight into the levels and through
+    /// strips, in fixed and floating point, it decodes as on a decoder of
+    /// its own.
+    #[test]
+    fn undecoded_code_blocks_are_zeros_where_another_textures_samples_were() {
+        let (width, height, channels) = (32, 32, 3);
+        let stride = width as usize * usize::from(channels);
+        let encode = |px: &[u8]| {
+            let image = ImageRef::new(px, width, height, stride, channels);
+            Encoder::new(EncodeParams::second_life())
+                .encode(&image)
+                .unwrap()
+        };
+        let busy = encode(&busy_image(width, height, channels, 7));
+        let flat = encode(&vec![128; stride * height as usize]);
+        for strips in [false, true] {
+            STRIPS_ONLY.with(|s| s.set(strips));
+            for fixed in [true, false] {
+                let req = DecodeRequest::new().fixed_point(fixed);
+                let decode = |decoder: &mut Decoder, bytes: &[u8]| {
+                    let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
+                    decoder.decode(&cs, bytes, &req).unwrap()
+                };
+                let want = decode(&mut Decoder::new(), &flat);
+                let mut decoder = Decoder::new();
+                decode(&mut decoder, &busy);
+                let got = decode(&mut decoder, &flat);
+                assert!(got == want, "strips {strips}, fixed {fixed}");
+            }
+        }
+        STRIPS_ONLY.with(|s| s.set(false));
     }
 }
 

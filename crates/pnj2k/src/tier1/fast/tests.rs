@@ -146,6 +146,38 @@ proptest! {
         check_block(width, height, planes, orient, passes, &bytes)?;
     }
 
+    /// Blocks of a few groups, whose passes run in place, of one group,
+    /// whose refinements of a few samples are taken a sample at a time
+    /// rather than from a list, and of one sample, decoded with no maps,
+    /// decode to what the generic decoder gives: on bytes that are any,
+    /// mostly zero or thick with 0xFF.
+    #[test]
+    fn small_blocks_match_the_generic_decoder(
+        width in 1u32..=16,
+        height in 1u32..=16,
+        planes in 1u32..=MAX_PLANES,
+        orient in 0usize..4,
+        passes in 0u32..90,
+        bytes in proptest::collection::vec(
+            prop_oneof![3 => any::<u8>(), 2 => Just(0u8), 1 => Just(0xFFu8)],
+            0..200,
+        ),
+    ) {
+        check_block(width, height, planes, orient, passes, &bytes)?;
+    }
+
+    /// A block of one sample, decoded with no maps, decodes to what the
+    /// generic decoder gives, on bytes that end at markers as often as not.
+    #[test]
+    fn lone_samples_match_the_generic_decoder(
+        planes in 1u32..=MAX_PLANES,
+        orient in 0usize..4,
+        passes in 0u32..90,
+        bytes in proptest::collection::vec(prop_oneof![1 => Just(0xFFu8), 4 => any::<u8>()], 0..40),
+    ) {
+        check_block(1, 1, planes, orient, passes, &bytes)?;
+    }
+
     #[test]
     fn marker_search_finds_what_a_pairwise_scan_finds(
         bytes in proptest::collection::vec(prop_oneof![1 => Just(0xFFu8), 1 => any::<u8>()], 0..100)
@@ -682,6 +714,23 @@ proptest! {
     ) {
         let (contributions, data) = bypass_block(passes, &segments, &[]);
         check_bypass(width, height, planes, orient, block_style::BYPASS, &contributions, &data)?;
+    }
+
+    /// A block of one sample coded with bypass, whose raw refinements the
+    /// arithmetic ones after them follow in their later context.
+    #[test]
+    fn lone_bypass_samples_match_the_generic_decoder(
+        planes in 1u32..=MAX_PLANES,
+        orient in 0usize..4,
+        passes in 0u32..90,
+        segments in proptest::collection::vec(
+            proptest::collection::vec(prop_oneof![1 => Just(0xFFu8), 4 => any::<u8>()], 0..12),
+            1..30,
+        ),
+        split in proptest::collection::vec(any::<bool>(), 30),
+    ) {
+        let (contributions, data) = bypass_block(passes, &segments, &split);
+        check_bypass(1, 1, planes, orient, block_style::BYPASS, &contributions, &data)?;
     }
 }
 

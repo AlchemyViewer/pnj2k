@@ -10,6 +10,13 @@ pub(crate) enum Bad {
     Invalid,
 }
 
+/// Whether none of the eight bytes of `word` is 0xFF: none of the bytes of
+/// its complement is zero.
+fn no_ff(word: u64) -> bool {
+    let ones = !word;
+    ones.wrapping_sub(0x0101_0101_0101_0101) & !ones & 0x8080_8080_8080_8080 == 0
+}
+
 /// Reads a packet header's bits from a byte slice.
 ///
 /// The bits are taken from a 64-bit buffer that holds those of the next
@@ -29,16 +36,31 @@ pub(crate) struct Bits<'a> {
     buf: u64,
     /// How many bits of `buf` are unread.
     count: u32,
+    /// Whether every byte taken has given eight bits, none following
+    /// 0xFF: the bytes none of whose bits has been read are then the
+    /// whole bytes the unread bits make, and [`consumed`](Self::consumed)
+    /// counts them without stepping back through the data.
+    plain: bool,
 }
 
 impl<'a> Bits<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self {
+        let mut bits = Self {
             data,
             pos: 0,
             buf: 0,
             count: 0,
+            plain: true,
+        };
+        // Filled at once, as a first refill would fill it, where the first
+        // eight bytes hold no 0xFF: most headers then need no refill.
+        if let Some(&first) = data.first_chunk::<8>() {
+            let word = u64::from_be_bytes(first);
+            if no_ff(word) {
+                (bits.buf, bits.count, bits.pos) = (word, 64, 8);
+            }
         }
+        bits
     }
 
     /// The bits byte `i` holds: seven after 0xFF, whose stuffed MSB is no
@@ -56,13 +78,34 @@ impl<'a> Bits<'a> {
     #[cold]
     #[inline(never)]
     fn refill(&mut self) {
+        if self.count > 56 {
+            return;
+        }
+        // Where the next eight bytes, and the byte before them, hold no
+        // 0xFF, each byte gives eight bits: as many whole bytes as there
+        // is room for are taken at once.
+        if let Some(&next) = self.data[self.pos..].first_chunk::<8>() {
+            let word = u64::from_be_bytes(next);
+            let before = self.pos.checked_sub(1).map_or(0, |i| self.data[i]);
+            if before != 0xFF && no_ff(word) {
+                // The bits past the last whole byte there is room for.
+                let past = (64 - self.count) % 8;
+                self.buf |= (word >> self.count) >> past << past;
+                self.pos += ((64 - self.count) / 8) as usize;
+                self.count = 64 - past;
+                return;
+            }
+        }
         while self.count <= 56 {
             let Some(&byte) = self.data.get(self.pos) else {
                 return;
             };
             let width = self.width(self.pos);
-            if width == 7 && byte >= 0x80 {
-                return;
+            if width == 7 {
+                if byte >= 0x80 {
+                    return;
+                }
+                self.plain = false;
             }
             let payload = u64::from(byte) & ((1 << width) - 1);
             self.buf |= payload << (64 - self.count - width);
@@ -85,6 +128,9 @@ impl<'a> Bits<'a> {
     /// The buffer's unread bits are the rest of such a byte, if any, and
     /// the bytes after it whole.
     pub(crate) fn consumed(&self) -> usize {
+        if self.plain {
+            return self.pos - (self.count / 8) as usize;
+        }
         let (mut unread, mut at) = (self.count, self.pos);
         while unread > 0 {
             let width = self.width(at - 1);
@@ -373,6 +419,42 @@ mod tests {
         )
     }
 
+    /// Bytes in which 0xFF is rare, so that runs of eight without it,
+    /// which a refill takes at once, are common.
+    fn plain_bytes() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+        use proptest::prelude::*;
+        proptest::collection::vec(
+            prop_oneof![1 => Just(0xFFu8), 1 => Just(0x80), 30 => any::<u8>()],
+            0..40,
+        )
+    }
+
+    /// Reads `ops` from `data` with both readers, as
+    /// [`the_reader_reads_as_one_bit_after_another_did`] asks.
+    fn same_reads(data: &[u8], ops: &[Op]) -> Result<(), proptest::test_runner::TestCaseError> {
+        let (mut got, mut want) = (Bits::new(data), Reference::new(data));
+        for &op in ops {
+            let (g, w) = match op {
+                Op::Bit => (got.bit(), want.bit()),
+                Op::Bits(n) => (got.bits(n), want.bits(n)),
+                Op::Passes => (got.passes(), want.passes()),
+                Op::Align => (got.align().map(|()| 0), want.align().map(|()| 0)),
+            };
+            proptest::prop_assert_eq!(g, w, "{:?} of {:02X?}", op, data);
+            if g.is_err() {
+                break;
+            }
+            proptest::prop_assert_eq!(
+                got.consumed(),
+                want.consumed(),
+                "after {:?} of {:02X?}",
+                op,
+                data
+            );
+        }
+        Ok(())
+    }
+
     proptest::proptest! {
         /// The buffered reader gives what the reader a bit at a time gave,
         /// read for read: each value, each failure and which, and the
@@ -380,20 +462,13 @@ mod tests {
         /// heavy in 0xFF and in what may follow it.
         #[test]
         fn the_reader_reads_as_one_bit_after_another_did(data in header_bytes(), ops in ops()) {
-            let (mut got, mut want) = (Bits::new(&data), Reference::new(&data));
-            for op in ops {
-                let (g, w) = match op {
-                    Op::Bit => (got.bit(), want.bit()),
-                    Op::Bits(n) => (got.bits(n), want.bits(n)),
-                    Op::Passes => (got.passes(), want.passes()),
-                    Op::Align => (got.align().map(|()| 0), want.align().map(|()| 0)),
-                };
-                proptest::prop_assert_eq!(g, w, "{:?} of {:02X?}", op, data);
-                if g.is_err() {
-                    break;
-                }
-                proptest::prop_assert_eq!(got.consumed(), want.consumed(), "after {:?} of {:02X?}", op, data);
-            }
+            same_reads(&data, &ops)?;
+        }
+
+        /// And so it does where most bytes are taken eight at a time.
+        #[test]
+        fn bytes_taken_eight_at_a_time_read_as_one_bit_after_another(data in plain_bytes(), ops in ops()) {
+            same_reads(&data, &ops)?;
         }
     }
 }

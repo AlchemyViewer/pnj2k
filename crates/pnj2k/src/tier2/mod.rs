@@ -129,6 +129,20 @@ struct Entry {
     either: bool,
 }
 
+/// A code-block a packet header includes, and its leaf in its precinct's
+/// zero bit-plane tree.
+#[derive(Clone, Copy, Debug)]
+struct Included {
+    /// The code-block's index in [`Tile::blocks`].
+    block: u32,
+    /// The tree, and the leaf's column and row in it.
+    tree: u32,
+    x: u32,
+    y: u32,
+    /// Its subband's magnitude bit-planes, Mb (T.800 E.1.1.1).
+    mb: i32,
+}
+
 /// How to handle a packet while resynchronising after damage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Resync {
@@ -908,12 +922,16 @@ impl Reader<'_, '_> {
             self.s.packets += 1;
         };
         self.forget();
-        let mut before = tile.precincts[pkt.index as usize];
-        before.visited -= 1;
-        self.note(Change::Precinct(pkt.index, before));
-        if self.reread.is_none() {
-            self.contributions_before = tile.contributions.len();
-            self.warnings_before = self.w.len();
+        // What a longer prefix that reads this packet again puts back; a
+        // read that is not resumable keeps none of it.
+        if self.logging {
+            let mut before = tile.precincts[pkt.index as usize];
+            before.visited -= 1;
+            self.s.log.push(Change::Precinct(pkt.index, before));
+            if self.reread.is_none() {
+                self.contributions_before = tile.contributions.len();
+                self.warnings_before = self.w.len();
+            }
         }
         let seq = self.seq;
         self.seq += 1;
@@ -1192,14 +1210,43 @@ impl Reader<'_, '_> {
             return Ok(false);
         }
         let logging = self.logging;
-        let roi = i32::from(self.params.comps[usize::from(pkt.comp)].roi_shift);
         let precinct = tile.precincts[pkt.index as usize];
-        let res = &tile.resolutions
-            [tile.comps[usize::from(pkt.comp)].res as usize + usize::from(pkt.res)];
+        let res =
+            tile.resolutions[tile.comps[usize::from(pkt.comp)].res as usize + usize::from(pkt.res)];
         let threshold = u32::from(pkt.layer) + 1;
         for b in 0..u32::from(res.band_count) {
             let pb = tile.precinct_bands[(precinct.bands + b) as usize];
-            let band = tile.bands[(res.bands + b) as usize];
+            let band = &tile.bands[(res.bands + b) as usize];
+            let (blocks, bx0, by0, bw, mb) = (band.blocks, band.bx0, band.by0, band.bw, band.mb);
+            if pb.bx1.wrapping_sub(pb.bx0) == 1 && pb.by1.wrapping_sub(pb.by0) == 1 {
+                // One code-block, as every subband of a small image has in
+                // its precinct: its trees are of one node, and nothing is
+                // passed over but the block itself.
+                let index = blocks + (pb.by0 - by0) * bw + (pb.bx0 - bx0);
+                let included = if tile.blocks[index as usize].included {
+                    bits.bit()? == 1
+                } else {
+                    let log = &mut self.s.log;
+                    let mut note = |i, n| {
+                        if logging {
+                            log.push(Change::Node(i, n));
+                        }
+                    };
+                    let tags = &mut tile.tags;
+                    tags.include(pb.inclusion, bits, 0, 0, threshold, &mut note)? == Ok(true)
+                };
+                if included {
+                    let at = Included {
+                        block: index,
+                        tree: pb.zero_planes,
+                        x: 0,
+                        y: 0,
+                        mb,
+                    };
+                    self.entry(bits, tile, pkt.comp, at, style)?;
+                }
+                continue;
+            }
             // The blocks in raster order, past those under an inclusion
             // node already proved at or above the threshold: none of them
             // is included, and decoding them would read no bit. A node gets
@@ -1217,33 +1264,9 @@ impl Reader<'_, '_> {
                     let bx = next;
                     next += 1;
                     let lx = bx - pb.bx0;
-                    let index = band.blocks + (by - band.by0) * band.bw + (bx - band.bx0);
-                    let cb = tile.blocks[index as usize];
-                    if !cb.included
-                        && let Some(level) = tile.tags.proved_above(pb.inclusion, lx, ly, threshold)
-                    {
-                        let end = ((lx >> level) + 1) << level;
-                        next = pb.bx0 + end.min(pb.bx1 - pb.bx0);
-                        covered = covered.min(pb.by0 + (((ly >> level) + 1) << level));
-                        continue;
-                    }
-                    live = true;
-                    let included = if cb.included {
+                    let index = blocks + (by - by0) * bw + (bx - bx0);
+                    let included = if tile.blocks[index as usize].included {
                         bits.bit()? == 1
-                    } else {
-                        let log = &mut self.s.log;
-                        tile.tags
-                            .decode(pb.inclusion, bits, lx, ly, threshold, &mut |i, n| {
-                                if logging {
-                                    log.push(Change::Node(i, n));
-                                }
-                            })?
-                    };
-                    if !included {
-                        continue;
-                    }
-                    let zero_planes = if cb.included {
-                        None
                     } else {
                         let log = &mut self.s.log;
                         let mut note = |i, n| {
@@ -1251,157 +1274,198 @@ impl Reader<'_, '_> {
                                 log.push(Change::Node(i, n));
                             }
                         };
-                        // The whole value at once (T.800 B.10.5): the same
-                        // bits as raising the threshold one at a time.
                         let tags = &mut tile.tags;
-                        if !tags.decode(pb.zero_planes, bits, lx, ly, 255, &mut note)? {
-                            return Err(Bad::Invalid);
-                        }
-                        tags.value(pb.zero_planes, lx, ly)
-                    };
-                    let passes = bits.passes()?;
-                    let mut lblock = u32::from(cb.lblock);
-                    while bits.bit()? == 1 {
-                        lblock += 1;
-                        if lblock > 32 {
-                            return Err(Bad::Invalid);
-                        }
-                    }
-                    let lens = self.s.lens.len() as u32;
-                    let mut done = cb.signalled;
-                    let mut left = passes;
-                    let mixed = style & block_style::MIXED != 0;
-                    let mut kind = cb.kind;
-                    if style & block_style::HT != 0 && kind == Kind::Unknown {
-                        // No HT cleanup pass has come yet: the passes
-                        // before the first are placeholders, three to a
-                        // bit-plane skipped, that hold no bytes, and the
-                        // packet that brings the first brings no second
-                        // (T.814 B.1, B.3). So the cleanup pass, if it is
-                        // here, is the last of these passes that lies where
-                        // one can, and ends a codeword segment of the
-                        // placeholders before it and itself. A length of
-                        // zero there says it is not here: the passes are
-                        // all placeholders, one segment of them, whose
-                        // length is zero in its remaining bits too.
-                        let after = (done + passes - 1) % 3;
-                        let first = if passes > after {
-                            passes - after
-                        } else {
-                            passes
-                        };
-                        let n = lblock + first.ilog2();
-                        if n > 32 {
-                            return Err(Bad::Invalid);
-                        }
-                        let len = bits.bits(n)?;
-                        // Where the tile-component's code-blocks are of
-                        // either kind, an HT code-block's first segment of
-                        // bytes holds more than one, in a length of more
-                        // than three bits that begins with a 0 (T.814
-                        // A.4), and what is not one is a segment of
-                        // T.800's passes: the packet's, in one length.
-                        let ht = len != 0
-                            && passes > after
-                            && (!mixed || len > 1 && lblock > 3 && len >> (n - 1) == 0);
-                        let (take, len) = if ht {
-                            // A.4 asks that much of an HT code-block and
-                            // nothing of T.800's, whose length may be
-                            // written in more bits than it needs and so
-                            // pass for one. Where the cleanup pass is the
-                            // packet's last, the two readings are of the
-                            // same bits, passes and bytes, and the bytes
-                            // are left to tell (A.4's NOTE). Where passes
-                            // follow it, an HT code-block's lie in a
-                            // segment of their own and the readings part
-                            // here, in the header's bits: it is read as
-                            // the HT code-block its length says, as
-                            // T.804's decoder reads it.
-                            kind = if mixed && first == passes {
-                                Kind::Either
-                            } else {
-                                Kind::Ht
-                            };
-                            (first, len)
-                        } else {
-                            let more = passes.ilog2() - first.ilog2();
-                            if n + more > 32 {
-                                return Err(Bad::Invalid);
+                        match tags.include(pb.inclusion, bits, lx, ly, threshold, &mut note)? {
+                            Ok(included) => included,
+                            Err(level) => {
+                                let end = ((lx >> level) + 1) << level;
+                                next = pb.bx0 + end.min(pb.bx1 - pb.bx0);
+                                covered = covered.min(pb.by0 + (((ly >> level) + 1) << level));
+                                continue;
                             }
-                            let rest = if more > 0 { bits.bits(more)? } else { 0 };
-                            let len = len << more | rest;
-                            if len != 0 {
-                                // Bytes in passes of which none is a
-                                // cleanup pass, or none can be.
-                                if !mixed {
-                                    return Err(Bad::Invalid);
-                                }
-                                kind = Kind::Part1;
-                            }
-                            (passes, len)
-                        };
-                        self.s.lens.push((take, len));
-                        done = done.saturating_add(take);
-                        left -= take;
-                    }
-                    // The segments after: an HT code-block's lie by its
-                    // passes' places, T.800's by the style's flags.
-                    let segments = if kind.lies_as_ht() {
-                        block_style::HT
-                    } else {
-                        style & !(block_style::HT | block_style::MIXED)
-                    };
-                    // A code-block of either kind stays one while a
-                    // packet's passes are an HT code-block's in one
-                    // segment, as T.800's are: past that the two readings
-                    // are of different bits, and it is the HT code-block
-                    // it was read as.
-                    if kind == Kind::Either
-                        && left > segment_end(segments, done).saturating_sub(done).max(1)
-                    {
-                        kind = Kind::Ht;
-                    }
-                    while left > 0 {
-                        let take = left
-                            .min(segment_end(segments, done).saturating_sub(done))
-                            .max(1);
-                        let n = lblock + take.ilog2();
-                        if n > 32 {
-                            return Err(Bad::Invalid);
                         }
-                        self.s.lens.push((take, bits.bits(n)?));
-                        done = done.saturating_add(take);
-                        left -= take;
+                    };
+                    live = true;
+                    if included {
+                        let at = Included {
+                            block: index,
+                            tree: pb.zero_planes,
+                            x: lx,
+                            y: ly,
+                            mb,
+                        };
+                        self.entry(bits, tile, pkt.comp, at, style)?;
                     }
-                    // Mb plus the ROI shift, less the zero bit-planes, are
-                    // coded; each takes three passes but the first, one.
-                    // Zero bit-planes that reach them leave none.
-                    let zero = zero_planes.unwrap_or(u32::from(cb.zero_planes));
-                    let planes = band.mb + roi - zero as i32;
-                    let max_passes = if planes > 0 { 3 * planes as u32 - 2 } else { 0 };
-                    self.too_many_passes |= done > max_passes;
-                    if logging {
-                        self.s.log.push(Change::Block(index, cb));
-                    }
-                    let either = kind == Kind::Either && cb.kind != Kind::Either;
-                    let cb = &mut tile.blocks[index as usize];
-                    cb.included = true;
-                    cb.lblock = lblock as u8;
-                    cb.zero_planes = zero as u8;
-                    cb.kind = kind;
-                    cb.signalled = done;
-                    self.s.entries.push(Entry {
-                        block: index,
-                        lens,
-                        count: self.s.lens.len() as u32 - lens,
-                        max_passes,
-                        either,
-                    });
                 }
                 by = if live { by + 1 } else { covered.max(by + 1) };
             }
         }
         Ok(true)
+    }
+
+    /// Reads the entry of a code-block a packet header includes, after its
+    /// inclusion: its zero bit-planes where this is its first, its coding
+    /// passes and their lengths (T.800 B.10.5 to B.10.7). Its state
+    /// changes only once the whole entry has been read.
+    #[inline(never)]
+    fn entry(
+        &mut self,
+        bits: &mut Bits<'_>,
+        tile: &mut Tile,
+        comp: u16,
+        at: Included,
+        style: u8,
+    ) -> Result<(), Bad> {
+        let logging = self.logging;
+        let (index, lx, ly) = (at.block, at.x, at.y);
+        let cb = tile.blocks[index as usize];
+        let zero_planes = if cb.included {
+            None
+        } else {
+            let log = &mut self.s.log;
+            let mut note = |i, n| {
+                if logging {
+                    log.push(Change::Node(i, n));
+                }
+            };
+            // The whole value at once (T.800 B.10.5): the same bits as raising
+            // the threshold one at a time.
+            let tags = &mut tile.tags;
+            if !tags.decode(at.tree, bits, lx, ly, 255, &mut note)? {
+                return Err(Bad::Invalid);
+            }
+            tags.value(at.tree, lx, ly)
+        };
+        let passes = bits.passes()?;
+        let mut lblock = u32::from(cb.lblock);
+        while bits.bit()? == 1 {
+            lblock += 1;
+            if lblock > 32 {
+                return Err(Bad::Invalid);
+            }
+        }
+        let lens = self.s.lens.len() as u32;
+        let mut done = cb.signalled;
+        let mut left = passes;
+        let mixed = style & block_style::MIXED != 0;
+        let mut kind = cb.kind;
+        if style & block_style::HT != 0 && kind == Kind::Unknown {
+            // No HT cleanup pass has come yet: the passes before the first are
+            // placeholders, three to a bit-plane skipped, that hold no bytes,
+            // and the packet that brings the first brings no second (T.814 B.1,
+            // B.3). So the cleanup pass, if it is here, is the last of these
+            // passes that lies where one can, and ends a codeword segment of
+            // the placeholders before it and itself. A length of zero there
+            // says it is not here: the passes are all placeholders, one segment
+            // of them, whose length is zero in its remaining bits too.
+            let after = (done + passes - 1) % 3;
+            let first = if passes > after {
+                passes - after
+            } else {
+                passes
+            };
+            let n = lblock + first.ilog2();
+            if n > 32 {
+                return Err(Bad::Invalid);
+            }
+            let len = bits.bits(n)?;
+            // Where the tile-component's code-blocks are of either kind, an HT
+            // code-block's first segment of bytes holds more than one, in a
+            // length of more than three bits that begins with a 0 (T.814 A.4),
+            // and what is not one is a segment of T.800's passes: the packet's,
+            // in one length.
+            let ht = len != 0
+                && passes > after
+                && (!mixed || len > 1 && lblock > 3 && len >> (n - 1) == 0);
+            let (take, len) = if ht {
+                // A.4 asks that much of an HT code-block and nothing of
+                // T.800's, whose length may be written in more bits than it
+                // needs and so pass for one. Where the cleanup pass is the
+                // packet's last, the two readings are of the same bits, passes
+                // and bytes, and the bytes are left to tell (A.4's NOTE). Where
+                // passes follow it, an HT code-block's lie in a segment of
+                // their own and the readings part here, in the header's bits:
+                // it is read as the HT code-block its length says, as T.804's
+                // decoder reads it.
+                kind = if mixed && first == passes {
+                    Kind::Either
+                } else {
+                    Kind::Ht
+                };
+                (first, len)
+            } else {
+                let more = passes.ilog2() - first.ilog2();
+                if n + more > 32 {
+                    return Err(Bad::Invalid);
+                }
+                let rest = if more > 0 { bits.bits(more)? } else { 0 };
+                let len = len << more | rest;
+                if len != 0 {
+                    // Bytes in passes of which none is a cleanup pass, or none
+                    // can be.
+                    if !mixed {
+                        return Err(Bad::Invalid);
+                    }
+                    kind = Kind::Part1;
+                }
+                (passes, len)
+            };
+            self.s.lens.push((take, len));
+            done = done.saturating_add(take);
+            left -= take;
+        }
+        // The segments after: an HT code-block's lie by its passes' places,
+        // T.800's by the style's flags.
+        let segments = if kind.lies_as_ht() {
+            block_style::HT
+        } else {
+            style & !(block_style::HT | block_style::MIXED)
+        };
+        // A code-block of either kind stays one while a packet's passes are an
+        // HT code-block's in one segment, as T.800's are: past that the two
+        // readings are of different bits, and it is the HT code-block it was
+        // read as.
+        if kind == Kind::Either && left > segment_end(segments, done).saturating_sub(done).max(1) {
+            kind = Kind::Ht;
+        }
+        while left > 0 {
+            let take = left
+                .min(segment_end(segments, done).saturating_sub(done))
+                .max(1);
+            let n = lblock + take.ilog2();
+            if n > 32 {
+                return Err(Bad::Invalid);
+            }
+            self.s.lens.push((take, bits.bits(n)?));
+            done = done.saturating_add(take);
+            left -= take;
+        }
+        // Mb plus the ROI shift, less the zero bit-planes, are coded; each
+        // takes three passes but the first, one. Zero bit-planes that reach
+        // them leave none.
+        let zero = zero_planes.unwrap_or(u32::from(cb.zero_planes));
+        let roi = i32::from(self.params.comps[usize::from(comp)].roi_shift);
+        let planes = at.mb + roi - zero as i32;
+        let max_passes = if planes > 0 { 3 * planes as u32 - 2 } else { 0 };
+        self.too_many_passes |= done > max_passes;
+        if logging {
+            self.s.log.push(Change::Block(index, cb));
+        }
+        let either = kind == Kind::Either && cb.kind != Kind::Either;
+        let cb = &mut tile.blocks[index as usize];
+        cb.included = true;
+        cb.lblock = lblock as u8;
+        cb.zero_planes = zero as u8;
+        cb.kind = kind;
+        cb.signalled = done;
+        self.s.entries.push(Entry {
+            block: index,
+            lens,
+            count: self.s.lens.len() as u32 - lens,
+            max_passes,
+            either,
+        });
+        Ok(())
     }
 }
 

@@ -700,40 +700,44 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
-    /// Storage retained between decodes, including workers no longer used.
-    pub(crate) fn held_bytes(&self) -> u64 {
+    /// Storage retained between decodes, including workers no longer used:
+    /// read with no lock taken, the caller holding them all.
+    pub(crate) fn held_bytes(&mut self) -> u64 {
         use crate::limits::held;
-        fn feeds<T>(feeds: &Vec<Feed<T>>) -> u64 {
+        fn own<T>(m: &mut Mutex<T>) -> &mut T {
+            m.get_mut().unwrap_or_else(PoisonError::into_inner)
+        }
+        fn feeds<T>(feeds: &mut Vec<Feed<T>>) -> u64 {
             held(feeds)
                 + feeds
-                    .iter()
+                    .iter_mut()
                     .map(|f| {
                         held(&f.places)
                             + held(&f.held)
                             + f.held
-                                .iter()
+                                .iter_mut()
                                 .map(|cell| {
-                                    let cell = lock(cell);
+                                    let cell = own(cell);
                                     held(&cell.samples) + held(&cell.faults) + LOCK_BYTES
                                 })
                                 .sum::<u64>()
                     })
                     .sum::<u64>()
         }
-        let sched = lock(&self.sched);
-        feeds(&self.feeds16)
-            + feeds(&self.feeds32)
-            + feeds(&self.feeds_f)
+        let sched = own(&mut self.sched);
+        let scheduled = held(&sched.next) + held(&sched.feeds);
+        feeds(&mut self.feeds16)
+            + feeds(&mut self.feeds32)
+            + feeds(&mut self.feeds_f)
             + held(&self.index)
             + held(&self.rows)
-            + held(&sched.next)
-            + held(&sched.feeds)
+            + scheduled
             + held(&self.workers)
             + self
                 .workers
-                .iter()
+                .iter_mut()
                 .map(|w| {
-                    let w = lock(w);
+                    let w = own(w);
                     w.t1.held_bytes() + held(&w.gather) + LOCK_BYTES
                 })
                 .sum::<u64>()

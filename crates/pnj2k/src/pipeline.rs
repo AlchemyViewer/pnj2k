@@ -281,6 +281,9 @@ thread_local! {
     /// from strips, for tests that compare that with code-blocks decoded
     /// straight into them ([`Level::direct`]).
     pub(crate) static STRIPS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Chains set up anew on this thread rather than taken again, for
+    /// tests of which are taken again.
+    pub(crate) static CHAINS_SET_UP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether chains keep a ring at every level ([`RING_ONLY`]): never outside
@@ -446,6 +449,11 @@ impl Ctx<'_> {
     /// decode takes, or no bit-plane, is left undecoded, its coefficients
     /// all zero. Its coefficients are then read with
     /// [`coefficient`](Self::coefficient).
+    ///
+    /// Most of a small texture's code-blocks have no pass, and are left
+    /// undecoded here, in the caller: only a block with passes goes on to
+    /// [`decode_passes`](Self::decode_passes).
+    #[inline]
     pub(crate) fn decode_block(
         &mut self,
         band: &Band,
@@ -454,6 +462,24 @@ impl Ctx<'_> {
         style: u8,
     ) -> Result<bool, Error> {
         self.cancelled()?;
+        let Some(planes) = block_planes(band, cb, roi) else {
+            return Ok(false);
+        };
+        if cb.passes == 0 {
+            return Ok(false);
+        }
+        self.decode_passes(band, cb, planes, style)
+    }
+
+    /// Decodes code-block `cb` of `band`, of `planes` bit-planes and with
+    /// passes, as [`decode_block`](Self::decode_block) does.
+    fn decode_passes(
+        &mut self,
+        band: &Band,
+        cb: &CodeBlock,
+        planes: u32,
+        style: u8,
+    ) -> Result<bool, Error> {
         let input = Input {
             data: self.data,
             tile: self.tile,
@@ -465,12 +491,6 @@ impl Ctx<'_> {
         // already succeeded; where workers made room for every block, the
         // reservation finds it already there.
         self.gather.clear();
-        let Some(planes) = block_planes(band, cb, roi) else {
-            return Ok(false);
-        };
-        if cb.passes == 0 {
-            return Ok(false);
-        }
         let mut needs = Needs::default();
         for c in taken(&input, cb) {
             self.gather.try_reserve(1)?;
@@ -750,11 +770,13 @@ fn undrop(m: u64, dropped: u32, roi: u32) -> u64 {
 /// A code-block's samples, `bw` by `bh` at column `ox` and row `oy` of
 /// `samples`, rows `stride` apart: the coefficients `t1` decoded,
 /// dequantised by `factor` and shifted back down by `roi`, or zeros where
-/// it was left undecoded.
+/// it was left undecoded, as most of a small texture's blocks are, here
+/// in the caller.
 #[expect(
     clippy::too_many_arguments,
     reason = "a code-block's destination and dequantisation, read once from the tile"
 )]
+#[inline]
 fn store_block<T: Lane>(
     samples: &mut [T],
     stride: usize,
@@ -766,12 +788,62 @@ fn store_block<T: Lane>(
     ops: &Ops<T>,
     level: Isa,
 ) {
-    if !decoded {
+    if decoded {
+        store_decoded(
+            samples,
+            stride,
+            (ox, oy, bw, bh),
+            t1,
+            roi,
+            factor,
+            ops,
+            level,
+        );
+    } else if bw == stride {
+        // The rows lie one after another.
+        zero_whole(samples, stride, (ox, oy, bw, bh));
+    } else {
         for y in oy..oy + bh {
             let row = y * stride + ox;
             samples[row..row + bw].fill(T::default());
         }
-    } else if roi == 0 && t1.fast_used() {
+    }
+}
+
+/// Zeros the samples of a code-block left undecoded, `bw` by `bh` at column
+/// `ox` and row `oy` of `samples`, rows `stride` apart, together with what
+/// lies between its rows: the caller's word that none of that is another
+/// block's, nor read before it is written again. Most of a small
+/// texture's code-blocks are left undecoded, and a fill for each of their
+/// rows took as long as the rest of such a block.
+#[inline]
+fn zero_whole<T: Lane>(
+    samples: &mut [T],
+    stride: usize,
+    (ox, oy, bw, bh): (usize, usize, usize, usize),
+) {
+    if bh > 0 {
+        let first = oy * stride + ox;
+        samples[first..first + (bh - 1) * stride + bw].fill(T::default());
+    }
+}
+
+/// [`store_block`] of a block decoded.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a code-block's destination and dequantisation, read once from the tile"
+)]
+fn store_decoded<T: Lane>(
+    samples: &mut [T],
+    stride: usize,
+    (ox, oy, bw, bh): (usize, usize, usize, usize),
+    t1: &tier1::Decoder,
+    roi: u32,
+    factor: f32,
+    ops: &Ops<T>,
+    level: Isa,
+) {
+    if roi == 0 && t1.fast_used() {
         let first = oy * stride + ox;
         (ops.transfer)(
             level,
@@ -951,6 +1023,13 @@ impl<T: Lane> Strip<T> {
                 let oy = (cb.rect.y0 - band.rect.y0) as usize;
                 let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
                 let decoded = ctx.decode_block(&band, cb, self.roi, self.style)?;
+                if !decoded && bw == self.width {
+                    // Between the rows of a block as wide as the subband lie
+                    // only the margins and spare samples of the lines'
+                    // halves.
+                    zero_whole(into, stride, (ox, oy, bw, bh));
+                    continue;
+                }
                 store_block(
                     into,
                     stride,
@@ -971,6 +1050,12 @@ impl<T: Lane> Strip<T> {
     #[inline]
     fn holds(&self, v: u32) -> bool {
         (self.y0..self.y1).contains(&v)
+    }
+
+    /// The first subband row from `v` on that the strip does not hold.
+    #[inline]
+    fn unheld_from(&self, v: u32) -> u32 {
+        if self.holds(v) { self.y1 } else { v }
     }
 
     /// Notes that the strip holds row `k` of code-blocks: its subband rows.
@@ -1477,56 +1562,51 @@ fn level_factors<T>(ops: &Ops<T>, r: &Rect) -> (f64, f64, f64, f64) {
         return (1.0, 1.0, 1.0, 1.0);
     }
     // A line's odd samples enter at half where the steps across it hold
-    // them so; the columns' at their own value.
-    let half = if ops.odd_half { 0.5 } else { 1.0 };
-    let dim = |n: u32, odd: f64| if n >= 2 { (K, odd / K) } else { (1.0, 0.5) };
-    let (he, ho) = dim(r.width(), half);
-    let (ve, vo) = dim(r.height(), 1.0);
+    // them so; the columns' at their own value. Each quotient is of
+    // constants, worked out as the code is compiled.
+    let odd = if ops.odd_half { 0.5 / K } else { 1.0 / K };
+    let dim = |n: u32, odd: f64| if n >= 2 { (K, odd) } else { (1.0, 0.5) };
+    let (he, ho) = dim(r.width(), odd);
+    let (ve, vo) = dim(r.height(), 1.0 / K);
     (he, ho, ve, vo)
 }
 
-/// The unit of a chain set up for `s` ([`band_factor`]): magnitudes are
-/// at twice their value, and 16-bit samples carry the fixed point's
-/// fraction bits for the component's range.
+/// The unit of a chain set up for `s`, which every subband's factor takes
+/// beside its step and its level's factors: magnitudes are at twice their
+/// value, and 16-bit samples carry the fixed point's fraction bits for the
+/// component's range.
 fn unit(s: &Setup<'_>, fixed: bool) -> f64 {
     if fixed {
-        (f64::from(FIX) - f64::from(s.precision)).exp2() / 2.0
+        crate::tile::pow2(FIX as i32 - i32::from(s.precision)) / 2.0
     } else {
         0.5
     }
 }
 
-/// The factor subband `band` of resolution `r` takes its magnitudes into
-/// the samples of a chain set up for `s` by, the chain's top level being
-/// `top` where `r` is 0 and `r` otherwise: its step, the chain's `unit`
-/// and the level's factors for the band's lines, the lowest resolution's
-/// those of the first level.
-fn band_factor<T>(
-    s: &Setup<'_>,
-    ops: &Ops<T>,
-    unit: f64,
-    top: usize,
-    r: usize,
-    band: &Band,
-) -> f64 {
-    let res = s.tile.comp_resolutions(s.comp);
-    let f = if r == 0 {
-        if top >= 1 {
-            let (he, _, ve, _) = level_factors(ops, &res[1].rect);
+/// The factor the lowest resolution's subband takes its magnitudes into
+/// the samples of a chain by, its step aside: the first level's factors
+/// for even lines, or 1 in a chain of no level. `first` is the first
+/// level's resolution, where the chain has one.
+fn lowest_factor<T>(ops: &Ops<T>, first: Option<&Rect>) -> f64 {
+    match first {
+        Some(r) => {
+            let (he, _, ve, _) = level_factors(ops, r);
             he * ve
-        } else {
-            1.0
         }
-    } else {
-        let (he, ho, ve, vo) = level_factors(ops, &res[r].rect);
-        match band.orient {
-            Orient::Hl => ho * ve,
-            Orient::Lh => he * vo,
-            Orient::Hh => ho * vo,
-            Orient::Ll => 1.0,
-        }
-    };
-    band.step * unit * f
+        None => 1.0,
+    }
+}
+
+/// The factor a subband of orientation `orient` above the lowest
+/// resolution takes its magnitudes into the samples of a chain by, its
+/// step aside, of its level's factors `f` ([`level_factors`]).
+fn oriented_factor((he, ho, ve, vo): (f64, f64, f64, f64), orient: Orient) -> f64 {
+    match orient {
+        Orient::Hl => ho * ve,
+        Orient::Lh => he * vo,
+        Orient::Hh => ho * vo,
+        Orient::Ll => 1.0,
+    }
 }
 
 /// How a tile-component is decoded.
@@ -1602,14 +1682,39 @@ impl<T: Lane> Chain<T> {
             style: s.style,
             forced: (ring_only(), strips_only()),
         };
-        if self.set_for == Some(set_for) && self.levels[..self.level_count].iter().all(|l| l.whole)
+        if let Some(was) = self.set_for
+            && self.levels[..self.level_count].iter().all(|l| l.whole)
         {
-            self.again();
-            if self.stepped != s.tile.bands_laid() {
-                self.restep(s, ops, fixed);
+            if was == set_for {
+                self.again();
+                if self.stepped != s.tile.bands_laid() {
+                    self.restep(s, ops, fixed);
+                }
+                return Ok(());
             }
-            return Ok(());
+            // Another layout's tile-component, whose subbands and levels lie
+            // as those it was set up for, comes to all the chain came to
+            // but the subbands' steps and code-blocks: the next texture of
+            // a viewer's stream, of a kind whose layout the decoder keeps
+            // beside another's ([`Tile::generation`]). So does one of the
+            // other wavelet in the same samples, but for the factors the
+            // wavelet gives the subbands and levels: the next texture of
+            // the other of the 5/3 and the 9/7, both in 16 bits.
+            let alike = SetFor {
+                generation: was.generation,
+                ops: was.ops,
+                fixed: was.fixed,
+                ..set_for
+            } == was;
+            if alike && (was.generation == set_for.generation || self.lies_as(s)) {
+                self.again();
+                self.restep(s, ops, fixed);
+                self.set_for = Some(set_for);
+                return Ok(());
+            }
         }
+        #[cfg(test)]
+        CHAINS_SET_UP.set(CHAINS_SET_UP.get() + 1);
         self.set_for = None;
         let res = s.tile.comp_resolutions(s.comp);
         let top = usize::from(s.top);
@@ -1648,10 +1753,12 @@ impl<T: Lane> Chain<T> {
         let roi = u32::from(s.roi);
         let unit = unit(s, fixed);
         let bands = s.tile.res_bands(&res[0]);
-        let ll = band_factor(s, ops, unit, top, 0, &bands[0]);
+        let first = (top >= 1).then(|| &res[1].rect);
+        let ll = bands[0].step * unit * lowest_factor(ops, first);
         self.strips[0].setup(bands[0], roi, s.style, ll, [cols[0], rows[0]]);
         for (r, level) in res.iter().enumerate().take(top + 1).skip(1) {
-            let (he, _, ve, _) = level_factors(ops, &level.rect);
+            let factors = level_factors(ops, &level.rect);
+            let (he, _, ve, _) = factors;
             let bands = s.tile.res_bands(level);
             let rect = level.rect;
             let n = needed((rect.x0, rect.x1), cols[r]);
@@ -1663,7 +1770,7 @@ impl<T: Lane> Chain<T> {
                     Orient::Hh => [high(n), high(v)],
                     Orient::Ll => [low(n), low(v)],
                 };
-                let factor = band_factor(s, ops, unit, r, r, band);
+                let factor = band.step * unit * oriented_factor(factors, band.orient);
                 self.strips[1 + 3 * (r - 1) + b].setup(*band, roi, s.style, factor, span);
             }
             let below = if r == 1 { 1.0 } else { he * ve };
@@ -1685,23 +1792,65 @@ impl<T: Lane> Chain<T> {
         Ok(())
     }
 
-    /// Takes the subbands of a layout of the same geometry as the one the
-    /// chain was set up for ([`Tile::generation`]) into its strips, with the
-    /// factors their steps give, as [`setup`](Self::setup) takes them: the
-    /// layout's quantisation alone may differ.
+    /// Takes the subbands of a layout whose subbands and levels lie as
+    /// those the chain was set up for ([`lies_as`](Self::lies_as)) into its
+    /// strips, with the factors their steps give, and gives its levels the
+    /// factors of `ops` and `fixed`, as [`setup`](Self::setup) takes them:
+    /// the layout's quantisation and the place of its code-blocks, and the
+    /// wavelet, alone may differ.
     fn restep(&mut self, s: &Setup<'_>, ops: &Ops<T>, fixed: bool) {
         let res = s.tile.comp_resolutions(s.comp);
         let top = usize::from(s.top);
         let unit = unit(s, fixed);
         let bands = s.tile.res_bands(&res[0]);
-        self.strips[0].restep(bands[0], band_factor(s, ops, unit, top, 0, &bands[0]));
+        let first = (top >= 1).then(|| &res[1].rect);
+        let ll = bands[0].step * unit * lowest_factor(ops, first);
+        self.strips[0].restep(bands[0], ll);
         for (r, level) in res.iter().enumerate().take(top + 1).skip(1) {
-            for (b, band) in s.tile.res_bands(level).iter().enumerate() {
-                let factor = band_factor(s, ops, unit, r, r, band);
-                self.strips[1 + 3 * (r - 1) + b].restep(*band, factor);
+            let factors = level_factors(ops, &level.rect);
+            let (he, _, ve, _) = factors;
+            let below = if r == 1 { 1.0 } else { he * ve };
+            self.levels[r - 1].below_factor = below as f32;
+            let strips = &mut self.strips[1 + 3 * (r - 1)..];
+            for (strip, band) in strips.iter_mut().zip(s.tile.res_bands(level)) {
+                strip.restep(
+                    *band,
+                    band.step * unit * oriented_factor(factors, band.orient),
+                );
             }
         }
         self.stepped = s.tile.bands_laid();
+    }
+
+    /// Whether the subbands and levels of the tile-component of `s` lie as
+    /// those the chain was set up for, of the same resolution handed out:
+    /// each level's resolution, and each subband's orientation, area and
+    /// code-block grid, are all that the set-up reads of them beside the
+    /// steps and the code-blocks' place, which [`restep`](Self::restep)
+    /// takes.
+    fn lies_as(&self, s: &Setup<'_>) -> bool {
+        let lies = |a: &Band, b: &Band| {
+            (a.orient, a.rect, a.xcb, a.ycb, a.bx0, a.by0, a.bw, a.bh)
+                == (b.orient, b.rect, b.xcb, b.ycb, b.bx0, b.by0, b.bw, b.bh)
+        };
+        let res = s.tile.comp_resolutions(s.comp);
+        let top = usize::from(s.top);
+        if top != self.level_count || res.get(top).is_none_or(|r| r.rect != self.rect) {
+            return false;
+        }
+        let lowest = s.tile.res_bands(&res[0]);
+        if lowest.len() != 1 || !lies(&lowest[0], &self.strips[0].band) {
+            return false;
+        }
+        for (l, (level, lv)) in res[1..=top].iter().zip(&self.levels).enumerate() {
+            let bands = s.tile.res_bands(level);
+            let strips = &self.strips[1 + 3 * l..];
+            let alike = bands.iter().zip(strips).all(|(b, t)| lies(b, &t.band));
+            if level.rect != lv.rect || bands.len() != 3 || !alike {
+                return false;
+            }
+        }
+        true
     }
 
     /// Lays the chain out again as it was last laid out, every level held
@@ -1924,7 +2073,8 @@ fn fill_direct<T: Lane>(
     let (hi_even, hi_odd) = lv.hi_lines.split_at_mut(split);
     let (strips_low, own) = strips.split_at_mut(1 + 3 * j);
     let mut below_done = j == 0;
-    for y in y0..y1 {
+    let mut y = y0;
+    while y < y1 {
         let v = y / 2;
         // A strip is called on only where the line comes to a row of
         // code-blocks it does not hold.
@@ -1948,13 +2098,29 @@ fn fill_direct<T: Lane>(
                 own[2].fill(v, hi_odd, place, ops, ctx)?;
             }
         }
+        // The lines up to the next that comes to a row a strip does not
+        // hold, or to the level below, call on nothing and are passed by:
+        // a small level's strips each hold all their rows from the first.
+        let (even, odd) = (v + 1, y.div_ceil(2));
+        let mut next_even = own[0].unheld_from(even);
+        if j == 0 {
+            next_even = next_even.min(strips_low[0].unheld_from(even));
+        } else if !below_done {
+            next_even = even;
+        }
+        let next_odd = own[1].unheld_from(odd).min(own[2].unheld_from(odd));
+        let next = (2 * u64::from(next_even)).min(2 * u64::from(next_odd) + 1);
+        y = next.min(u64::from(y1)) as u32;
     }
     if j > 0 {
         let below = &below[j - 1];
         let (lw, _) = lv.halves();
-        for y in (y0..y1).filter(|y| y.is_multiple_of(2)) {
-            let at = lv.slot(y) * half + lv.pad;
-            let line = below.line(below.slot(y / 2));
+        // Line `v` of the level below is even line `2v`, whose halves come
+        // `v` less the first's after the first's.
+        let first = y0.div_ceil(2);
+        for v in first..y1.div_ceil(2) {
+            let at = (v - first) as usize * half + lv.pad;
+            let line = below.line(below.slot(v));
             lv.lo_lines[at + lw.start..at + lw.end].copy_from_slice(&line[lw.clone()]);
         }
     }

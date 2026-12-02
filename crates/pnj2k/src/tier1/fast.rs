@@ -64,7 +64,8 @@
 //! that holds the decision, its context and its sample and nothing else,
 //! where a pass taken a group at a time finds each sample, and mispredicts
 //! as each group's samples run out. Elsewhere the pass takes a group at a
-//! time.
+//! time, as it does where a block of one group has a few samples to take
+//! ([`FEW`]), too few to pay for the list.
 //!
 //! A cleanup pass takes a run of columns with nothing significant in or
 //! around them together. Each codes one run-length decision, and while
@@ -86,6 +87,11 @@
 //! the same samples and read sign bits without prediction.
 //! See T.800 D.6 and Table D.9.
 //!
+//! A block of one sample, of which a small texture's lowest resolutions
+//! have many, is decoded with no maps or context words at all ([`lone`]):
+//! with no neighbour in the block, each of its decisions has a context
+//! known before it.
+//!
 //! Magnitudes are stored doubled, with the half bit from the last decoded
 //! plane and the sign in the top bit, as in the generic decoder. Only the
 //! block's own area is cleared before decoding.
@@ -97,7 +103,7 @@ use fearless_simd::{Level, dispatch, mask32x16, u8x16, u8x32, u16x8, u16x16, u32
 
 use super::mq::Raw;
 use super::{
-    CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING, grow, holds_marker, passes_level,
+    CTX_MAG, CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING, grow, holds_marker, passes_level,
 };
 use crate::Error;
 use crate::tile::Orient;
@@ -658,6 +664,20 @@ impl Fast {
         if passes > max_passes {
             faults.too_many_passes = true;
         }
+        let zc = match orient {
+            Orient::Ll | Orient::Lh => &ZC[0],
+            Orient::Hl => &ZC[1],
+            Orient::Hh => &ZC[2],
+        };
+        if w == 1 && h == 1 {
+            let (m, marker) = dispatch!(
+                passes_level(level),
+                _ => lone(zc, data, segments, planes, max_passes, bypass)
+            );
+            self.mags[0] = m;
+            faults.marker = marker;
+            return faults;
+        }
         let stripes = h.div_ceil(4);
         let stride = w + 2;
         self.words.clear();
@@ -676,11 +696,6 @@ impl Fast {
             0xF & !(0xF >> short)
         };
         let last = BOTTOM * rows;
-        let zc = match orient {
-            Orient::Ll | Orient::Lh => &ZC[0],
-            Orient::Hl => &ZC[1],
-            Orient::Hh => &ZC[2],
-        };
         let mut b = Block {
             words: &mut self.words,
             mags: &mut self.mags[..w * h],
@@ -738,6 +753,104 @@ fn pass(k: u32, planes: u32) -> (Kind, u32) {
     (kind, planes - 1 - k.div_ceil(3))
 }
 
+/// Decodes the passes of a block of one sample as [`Block::passes`]
+/// decodes any block's, giving the sample's magnitude, with its sign, and
+/// whether a segment it began holds a marker. `zc` is the subband's zero
+/// coding contexts.
+///
+/// The lowest resolutions of a small texture have many such blocks, each
+/// of a few decisions over many passes, and the maps and context words a
+/// [`Block`] sets up and works each pass through cost more than those
+/// decisions: a lone sample needs none of them. No sample around it lies
+/// in the block, so none is ever significant. Significance propagation
+/// codes nothing. Cleanup codes the sample until it is significant, in the
+/// zero coding context of no significant neighbour and its sign in the
+/// first sign context, unflipped, never in run-length mode, which takes
+/// four rows. Refinement codes it in its first context and, once it has
+/// been refined, its third.
+#[inline(always)]
+fn lone(
+    zc: &[u8; 512],
+    data: &[u8],
+    segments: &[Segment],
+    planes: u32,
+    limit: u32,
+    bypass: bool,
+) -> (u32, bool) {
+    let raw = |k: u32| bypass && k >= 10 && !k.is_multiple_of(3);
+    let alone = usize::from(zc[0]);
+    let sign = u32::from(SC[0]);
+    let mut cx = INITIAL_CX;
+    let mut k = 0u32;
+    let mut marker = false;
+    // The sample's magnitude and sign, as a block's are held: not zero once
+    // it is significant.
+    let mut m = 0u32;
+    let mut refined = false;
+    for seg in segments {
+        let bytes = &data[seg.start..seg.end];
+        let own = &bytes[..bytes.len() - 2];
+        let end = k.saturating_add(seg.passes);
+        let mut stopped = false;
+        if raw(k) {
+            let mut bits = Raw::new(bytes);
+            while k < end {
+                if k >= limit || !raw(k) {
+                    stopped = true;
+                    break;
+                }
+                let (kind, plane) = pass(k, planes);
+                if matches!(kind, Kind::Refinement) && m != 0 {
+                    m = m.wrapping_add(bits.bit() << (plane + 1)) - (1 << plane);
+                    refined = true;
+                }
+                k += 1;
+            }
+            marker |= holds_marker(own);
+        } else {
+            let (mut mq, mut d) = Mq::new(bytes);
+            while k < end {
+                if k >= limit || raw(k) {
+                    stopped = true;
+                    break;
+                }
+                let (kind, plane) = pass(k, planes);
+                match kind {
+                    Kind::Significance => {}
+                    Kind::Refinement => {
+                        if m != 0 {
+                            let ctx = if refined { CTX_MAG + 2 } else { CTX_MAG };
+                            let bit = mq.decode(&mut d, &mut cx[ctx]);
+                            m = m.wrapping_add(bit << (plane + 1)) - (1 << plane);
+                            refined = true;
+                        }
+                    }
+                    Kind::Cleanup => {
+                        if m == 0 && mq.decode(&mut d, &mut cx[alone]) != 0 {
+                            let neg = mq.decode(&mut d, &mut cx[CTX_SIGN + (sign & 7) as usize])
+                                ^ (sign >> 3);
+                            m = 3 << plane | neg << 31;
+                        }
+                    }
+                }
+                k += 1;
+            }
+            let unread = holds_marker(&own[mq.examined().min(own.len())..]);
+            debug_assert_eq!(
+                unread,
+                holds_marker(own),
+                "a marker before byte {} of a segment the arithmetic decoder read",
+                mq.examined()
+            );
+            marker |= unread;
+        }
+        if stopped {
+            break;
+        }
+    }
+    (m, marker)
+}
+
 /// Columns a pass takes together: a bit for each of their samples in one
 /// word of a map, in the order a pass visits them from the top bit down.
 /// Column `x`'s row `r` is the word's sample `4x + r`.
@@ -749,6 +862,11 @@ pub(crate) const GROUP: usize = 16;
 /// decisions, and a call to it and the list its refinement makes at the
 /// machine's best cost as much as they do. 16 by 16 samples and smaller.
 const IN_PLACE: usize = 4;
+
+/// The most samples a refinement pass of a block of one group takes a
+/// sample at a time rather than from a list: making the list costs more
+/// than so few decisions.
+const FEW: u32 = 4;
 
 /// A stripe's groups in a map, with one of padding before and after.
 pub(crate) const PITCH: usize = MAX_SIDE as usize / GROUP + 2;
@@ -1254,7 +1372,19 @@ impl Block<'_> {
                 self.mag = 3 << plane;
                 self.significance_body(mq, reg, cx);
             }
-            Kind::Refinement => self.refinement_body(simd, true, plane, mq, reg, cx),
+            Kind::Refinement => {
+                let k = group(0, 0);
+                if self.stripes == 1
+                    && self.w <= GROUP
+                    && (self.sig[k] & !self.coded[k]).count_ones() <= FEW
+                {
+                    let mut d = *reg;
+                    self.refinement(mq, &mut d, cx, plane, 0, 0);
+                    *reg = d;
+                } else {
+                    self.refinement_body(simd, true, plane, mq, reg, cx);
+                }
+            }
             Kind::Cleanup => {
                 self.mag = 3 << plane;
                 self.cleanup_body(simd, mq, reg, cx);

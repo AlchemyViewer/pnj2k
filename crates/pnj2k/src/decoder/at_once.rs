@@ -263,7 +263,7 @@ struct Tiles<'a, 'b> {
 impl Decoder {
     /// The bytes held for decoding tiles at once: the decoders of the jobs
     /// and the samples each decodes a tile into.
-    pub(super) fn at_once_bytes(&self) -> u64 {
+    pub(super) fn at_once_bytes(&mut self) -> u64 {
         let staged = |planes: &Vec<Plane>| {
             held(planes)
                 + planes
@@ -279,8 +279,8 @@ impl Decoder {
         held(&self.beside)
             + self
                 .beside
-                .iter()
-                .map(|d| lock(d).held_bytes() + super::ahead::LOCK_BYTES)
+                .iter_mut()
+                .map(|d| own(d).held_bytes() + super::ahead::LOCK_BYTES)
                 .sum::<u64>()
             + held(&self.claims)
             + held(&self.staged)
