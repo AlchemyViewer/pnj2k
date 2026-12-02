@@ -5259,6 +5259,81 @@ mod into_whole_levels {
     }
 }
 
+mod lines_together {
+    use proptest::prelude::*;
+
+    use super::busy_image;
+    use crate::pipeline::LINES_ALONE;
+    use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// The lines of chains of no level, written a row of code-blocks
+        /// at a time and joined into one where they follow one another,
+        /// give the pixels, reach and warnings, and the error, of each line
+        /// pulled and written alone: one to four components and an alpha in
+        /// floating point, both wavelets, code-blocks of 4 to 64 a side,
+        /// rows written last first and a region, whole and cut short, at
+        /// every reduction, in fixed and floating point.
+        #[test]
+        fn lines_packed_together_decode_as_each_alone(
+            width in 1u32..200,
+            height in 1u32..200,
+            channels in 1u8..=4,
+            reversible in any::<bool>(),
+            levels in 0u8..=5,
+            blocks in 2u32..=6,
+            seed in any::<u32>(),
+            cut in 0.3f64..1.0,
+            flip in any::<bool>(),
+            region in any::<bool>(),
+        ) {
+            let px = busy_image(width, height, channels, seed);
+            let stride = width as usize * usize::from(channels);
+            let image = ImageRef::new(&px, width, height, stride, channels);
+            let Ok(params) = EncodeParams::second_life()
+                .into_builder()
+                .reversible(reversible)
+                .levels(levels)
+                .code_blocks(1 << blocks, 1 << blocks)
+                .build()
+            else {
+                return Ok(());
+            };
+            let Ok(mut bytes) = Encoder::new(params).encode(&image) else {
+                return Ok(());
+            };
+            bytes.truncate(((bytes.len() as f64 * cut) as usize).max(1));
+            let Ok(cs) = Codestream::parse(&bytes, Mode::Lenient) else {
+                return Ok(());
+            };
+            let mut decoder = Decoder::new();
+            for reduce in 0..=levels {
+                for fixed in [true, false] {
+                    let mut req = DecodeRequest::new()
+                        .reduce(reduce)
+                        .fixed_point(fixed)
+                        .flip_rows(flip);
+                    if region {
+                        req = req.region(width / 3, height / 4, width / 2 + 1, height / 2 + 1);
+                    }
+                    LINES_ALONE.with(|s| s.set(true));
+                    let alone = decoder.decode(&cs, &bytes, &req);
+                    LINES_ALONE.with(|s| s.set(false));
+                    let together = decoder.decode(&cs, &bytes, &req);
+                    prop_assert!(
+                        together == alone,
+                        "reduce {reduce}, fixed {fixed}: {:?} against {:?}",
+                        together.as_ref().map(|d| d.warnings().to_vec()),
+                        alone.as_ref().map(|d| d.warnings().to_vec()),
+                    );
+                }
+            }
+        }
+    }
+}
+
 mod counted_chains {
     use proptest::prelude::*;
 

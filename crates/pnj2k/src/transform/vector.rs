@@ -1768,6 +1768,51 @@ pub(crate) fn f32_as_fix(level: Level, out: &mut [i16], v: &[f32]) {
     dispatch!(level, simd => as_fix(simd, out, v));
 }
 
+/// The samples of a line [`pack_fix_alpha`] makes the fixed point's at a
+/// time: whole vectors of either width, in a buffer of its own.
+const PART: usize = 256;
+
+/// Rows of 16-bit fixed-point samples and a last channel in floating point,
+/// `alpha`, to interleaved bytes, as [`f32_as_fix`] and then [`pack_fix`]
+/// give them, or [`ict_pack_fix`] where `mct`: the last channel is made
+/// the fixed point's a part of the line at a time, under the one dispatch,
+/// and each part packed with the others' from there. Each pixel is packed
+/// alone, so the parts give the bytes the whole line gives.
+pub(crate) fn pack_fix_alpha(
+    level: Level,
+    mct: bool,
+    out: &mut [u8],
+    rows: &[&[i16]],
+    alpha: &[f32],
+    width: usize,
+) {
+    dispatch!(level, simd => pack_fix_alpha16(simd, mct, out, rows, alpha, width));
+}
+
+#[inline(always)]
+fn pack_fix_alpha16<S: Simd>(
+    simd: S,
+    mct: bool,
+    out: &mut [u8],
+    rows: &[&[i16]],
+    alpha: &[f32],
+    width: usize,
+) {
+    let n = rows.len() + 1;
+    assert!(n <= 4, "{n} channels packed into pixels of at most 4");
+    let mut last = [0i16; PART];
+    for x0 in (0..width).step_by(PART) {
+        let len = PART.min(width - x0);
+        as_fix(simd, &mut last[..len], &alpha[x0..x0 + len]);
+        let mut part: [&[i16]; 4] = [&[]; 4];
+        for (p, r) in part.iter_mut().zip(rows) {
+            *p = &r[x0..x0 + len];
+        }
+        part[n - 1] = &last[..len];
+        pack_fix16(simd, mct, &mut out[x0 * n..(x0 + len) * n], &part[..n], len);
+    }
+}
+
 /// Rows of luma, the two chroma and any channel after them to interleaved
 /// bytes, as [`ict_i16`] and then [`pack_fix`] give them.
 pub(crate) fn ict_pack_fix(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {

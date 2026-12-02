@@ -284,6 +284,19 @@ thread_local! {
     /// Chains set up anew on this thread rather than taken again, for
     /// tests of which are taken again.
     pub(crate) static CHAINS_SET_UP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether decodes on this thread write each line of pixels alone, for
+    /// tests that compare that with the lines of chains of no level written
+    /// a row of code-blocks at a time ([`Chain::lines`]).
+    pub(crate) static LINES_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether decodes write each line of pixels alone ([`LINES_ALONE`]): never
+/// outside tests.
+pub(crate) fn lines_alone() -> bool {
+    #[cfg(test)]
+    return LINES_ALONE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 /// Whether chains keep a ring at every level ([`RING_ONLY`]): never outside
@@ -965,14 +978,43 @@ impl<T: Lane> Strip<T> {
             return Ok(&[]);
         }
         let i = self.reach(v, ops, ctx)?;
+        Ok(self.row_at(i))
+    }
+
+    /// Subband row `v` whole, as [`row`](Self::row) gives it, and the rows
+    /// after it the strip holds decoded here, which lie `stride` samples
+    /// apart: the rows from `v`'s first sample to the last's last, the
+    /// stride and how many rows there are. A row decoded ahead, gathered
+    /// into a line of its own, comes alone.
+    fn rows_from(
+        &mut self,
+        v: u32,
+        ops: &Ops<T>,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(&[T], usize, u32), Error> {
+        if self.width == 0 {
+            return Ok((&[], 0, 1));
+        }
+        let i = self.reach(v, ops, ctx)?;
+        if self.celled || !(self.y0..self.y1).contains(&v) {
+            return Ok((self.row_at(i), 0, 1));
+        }
+        let count = self.y1 - v;
+        let start = i * self.stride;
+        let end = start + (count as usize - 1) * self.stride + self.width;
+        Ok((&self.samples[start..end], self.stride, count))
+    }
+
+    /// Row `i` of the row of code-blocks held, whole.
+    fn row_at(&mut self, i: usize) -> &[T] {
         if !self.celled {
-            return Ok(&self.samples[i * self.stride..i * self.stride + self.width]);
+            return &self.samples[i * self.stride..i * self.stride + self.width];
         }
         let cols = self.cut.cols();
         let line = &mut self.samples[..self.width];
         self.cut
             .gather(&self.cells, i, cols.clone(), &mut line[cols]);
-        Ok(line)
+        line
     }
 
     /// Copies columns `cols` of subband row `v`, counted from the subband's
@@ -1959,6 +2001,89 @@ impl<T: Lane> Chain<T> {
             slot = self.levels[n - 1].slot(y);
         }
         Ok(&self.levels[n - 1].line(slot)[at..at + len])
+    }
+
+    /// The levels of synthesis in use.
+    pub(crate) fn levels(&self) -> usize {
+        self.level_count
+    }
+
+    /// Line `y` of the part of the resolution handed out, as
+    /// [`line`](Self::line) gives it, and of a chain of no level the lines
+    /// after it of the row of code-blocks its strip holds, which lie where
+    /// they are read, ready. Lines must be asked for in order, as of
+    /// [`line`](Self::line), and the lines given stay as they are until the
+    /// chain is next asked for one.
+    pub(crate) fn lines(
+        &mut self,
+        y: u32,
+        ops: &Ops<T>,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<Lines<'_, T>, Error> {
+        if self.level_count > 0 {
+            return Ok(Lines::one(self.line(y, ops, ctx)?));
+        }
+        // As `line` cuts a strip's row.
+        let at = (self.window.x0 - self.rect.x0) as usize;
+        let len = self.window.width() as usize;
+        let strip = &mut self.strips[0];
+        let width = strip.width;
+        let (rows, stride, count) = strip.rows_from(y, ops, ctx)?;
+        Ok(Lines {
+            rows,
+            stride,
+            at: at.min(width),
+            end: (at + len).min(width),
+            count,
+        })
+    }
+}
+
+/// Lines a chain hands out where they lie ([`Chain::lines`]), from a line
+/// on: `count` of them, columns `at` to `end` of rows `stride` samples
+/// apart, the first row at the start of `rows`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Lines<'a, T> {
+    rows: &'a [T],
+    stride: usize,
+    at: usize,
+    end: usize,
+    count: u32,
+}
+
+impl<'a, T> Lines<'a, T> {
+    /// `line` alone.
+    pub(crate) fn one(line: &'a [T]) -> Self {
+        Self {
+            rows: line,
+            stride: 0,
+            at: 0,
+            end: line.len(),
+            count: 1,
+        }
+    }
+
+    /// How many lines there are.
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// The first `count` lines as one, where each of `width` samples
+    /// follows the one before with nothing between: a chain of no level's
+    /// rows of a whole subband.
+    pub(crate) fn joined(&self, count: u32, width: usize) -> Option<&'a [T]> {
+        let whole = self.at == 0 && self.end == width;
+        let next = self.stride == width || count == 1;
+        (whole && next && count <= self.count)
+            .then(|| self.rows.get(..count as usize * width))
+            .flatten()
+    }
+
+    /// Line `k` after the first, of the [`count`](Self::count).
+    #[inline]
+    pub(crate) fn line(&self, k: usize) -> &'a [T] {
+        let start = k * self.stride;
+        &self.rows[start + self.at..start + self.end]
     }
 }
 

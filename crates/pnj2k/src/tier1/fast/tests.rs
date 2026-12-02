@@ -439,14 +439,22 @@ proptest! {
                 refined,
             };
             let listed = dispatch!(passes_level(level), simd => b.listed(simd, small));
-            let Some(n) = listed else {
+            let Some(listed) = listed else {
                 prop_assert!(!lists(passes_level(level)), "no list at {:?}", level);
                 continue;
             };
+            let n = listed.n;
             prop_assert_eq!(b.refined, after, "the samples refined, at {:?}", level);
             let got: Vec<u16> = list[1..=n].iter().rev().copied().collect();
             prop_assert_eq!(&got, &want, "{} by {} at {:?}", w, h, level);
             prop_assert_eq!(context(list[0]), 14, "the entry read past the last, at {:?}", level);
+            let taking = |c: usize| want.iter().filter(|&&e| context(e) == c).count() as u32;
+            prop_assert_eq!(
+                (listed.near, listed.later),
+                (taking(15), taking(16)),
+                "the entries in contexts 15 and 16, at {:?}",
+                level
+            );
         }
     }
 
@@ -816,5 +824,165 @@ fn a_significant_sample_reaches_the_samples_after_it() {
             }
         }
         assert_eq!(GAINS[r as usize], want, "row {r}");
+    }
+}
+
+/// A block of `w` by `h` samples, its coefficients in the plane below
+/// `plane`, over the buffers given, with nothing significant.
+fn block_over<'b>(
+    words: &'b mut [u32],
+    mags: &'b mut [u32],
+    list: &'b mut [u16],
+    (w, h): (usize, usize),
+    zc: &'static [u8; 512],
+    plane: u32,
+) -> Block<'b> {
+    let short = h % 4;
+    let rows = if short == 0 {
+        0xF
+    } else {
+        0xF & !(0xF >> short)
+    };
+    Block {
+        words,
+        mags,
+        list,
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        best: Level::new(),
+        w,
+        stride: w + 2,
+        stripes: h.div_ceil(4),
+        last: BOTTOM * rows,
+        zc,
+        mag: 3 << plane,
+        sig: [0; MAP],
+        coded: [0; MAP],
+        refined: [0; MAP],
+    }
+}
+
+/// What a pass leaves of the arithmetic decoder: its contexts, its
+/// registers, how far it has read and whether it has met a marker.
+fn left(mq: &Mq<'_>, d: Reg, cx: [Cx; 19]) -> ([Cx; 19], u64, u64, usize, bool) {
+    (cx, d.a, d.c, mq.examined(), mq.marker)
+}
+
+proptest! {
+    /// A refinement pass taken a run of one context at a time decodes as
+    /// one taken an entry at a time: the same decisions in the same
+    /// contexts, leaving the same magnitudes, contexts and registers, on
+    /// lists whose contexts repeat at length and change often.
+    #[test]
+    fn a_refinement_by_runs_decodes_as_one_entry_at_a_time(
+        bytes in proptest::collection::vec(any::<u8>(), 0..300),
+        runs in proptest::collection::vec((0u16..3, prop_oneof![1usize..4, 1usize..300]), 0..40),
+        states in proptest::array::uniform3(0u8..94),
+        plane in 0u32..MAX_PLANES - 1,
+        seed in any::<u32>(),
+    ) {
+        let data = with_sentinel(bytes);
+        let (w, h) = (64, 64);
+        let mut list = vec![0u16; entries(w, h)];
+        let (mut n, mut place) = (0, seed);
+        'fill: for &(context, len) in &runs {
+            for _ in 0..len {
+                if n == w * h {
+                    break 'fill;
+                }
+                place = place.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                n += 1;
+                list[n] = (place >> 20) as u16 & PLACE | context << CONTEXT;
+            }
+        }
+        let mut cx = INITIAL_CX;
+        for (c, &state) in cx[14..17].iter_mut().zip(&states) {
+            *c = Cx::of(state);
+        }
+        let mut got = Vec::new();
+        for by_runs in [false, true] {
+            // Magnitudes no plane's refinements take below zero, though a
+            // sample may be listed more than once.
+            let mut mags = vec![1u32 << 30; w * h];
+            let mut list = list.clone();
+            let (mut mq, mut d) = Mq::new(&data);
+            let mut cx = cx;
+            let mut b = block_over(&mut [], &mut mags, &mut list, (w, h), &ZC[0], plane);
+            if by_runs {
+                b.refine_runs(&mut mq, &mut d, &mut cx, plane, n);
+            } else {
+                b.refine(&mut mq, &mut d, &mut cx, plane, n);
+            }
+            got.push((mags, left(&mq, d, cx)));
+        }
+        prop_assert_eq!(&got[0], &got[1]);
+    }
+
+    /// A significance propagation pass taken a column at a time decodes as
+    /// one taken a sample at a time, group by group: the same decisions in
+    /// the same contexts, leaving the same words, magnitudes, maps,
+    /// contexts and registers, whatever the block's size, the samples
+    /// significant, the words and the bytes.
+    #[test]
+    fn a_significance_pass_by_columns_decodes_as_one_by_samples(
+        w in 1usize..=64,
+        h in 1usize..=64,
+        dense in 0u64..=256,
+        orient in 0usize..3,
+        seed in any::<u64>(),
+        bytes in proptest::collection::vec(any::<u8>(), 0..300),
+    ) {
+        let data = with_sentinel(bytes);
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let stride = w + 2;
+        let mut start = vec![0u32; words(w, h)];
+        for s in 0..h.div_ceil(4) {
+            for c in 0..w {
+                start[(s + 1) * stride + 1 + c] = next() as u32;
+            }
+        }
+        let mut sig = [0u64; MAP];
+        for word in &mut sig {
+            for p in 0..64 {
+                if next() & 0xFF < dense {
+                    *word |= sample(p);
+                }
+            }
+        }
+        let mut got = Vec::new();
+        for by_columns in [false, true] {
+            let (mut words, mut mags) = (start.clone(), vec![0u32; w * h]);
+            let (mut mq, mut d) = Mq::new(&data);
+            let mut cx = INITIAL_CX;
+            let mut counts = Vec::new();
+            let mut b = block_over(&mut words, &mut mags, &mut [], (w, h), &ZC[orient], 7);
+            for s in 0..b.stripes {
+                for x0 in (0..w).step_by(GROUP) {
+                    let k = group(s, x0);
+                    b.sig[k] = sig[k] & b.inside(s, x0);
+                }
+            }
+            {
+                let mut by = Arithmetic { mq: &mut mq, d: &mut d, cx: &mut cx };
+                for s in 0..b.stripes {
+                    for x0 in (0..w).step_by(GROUP) {
+                        let c = if by_columns {
+                            b.spread(&mut by, s, x0)
+                        } else {
+                            b.significance(&mut by, s, x0)
+                        };
+                        counts.push((c.coded, c.made));
+                    }
+                }
+            }
+            let maps = (b.sig, b.coded);
+            got.push((words, mags, maps, counts, left(&mq, d, cx)));
+        }
+        prop_assert_eq!(&got[0], &got[1]);
     }
 }

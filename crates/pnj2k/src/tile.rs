@@ -350,6 +350,15 @@ impl CodeBlock {
             style & (HT | VCAUSAL)
         }
     }
+
+    /// Whether it is as a layout makes it: of its place alone.
+    fn as_made(&self) -> bool {
+        *self
+            == Self {
+                rect: self.rect,
+                ..Self::default()
+            }
+    }
 }
 
 /// A code-block: its area in its subband, its Tier-2 state and the
@@ -359,7 +368,7 @@ impl CodeBlock {
 /// between packets: every pass a header gives it, its contributions hold,
 /// so that the codeword segments its headers count from `signalled` begin
 /// where its contributions do.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CodeBlock {
     pub(crate) rect: Rect,
     /// Whether a packet has included it.
@@ -1110,13 +1119,26 @@ impl Tile {
     }
 
     /// Resets the code-blocks, precincts and tag trees as they were made.
+    ///
+    /// Of the code-blocks, only those a packet has included: Tier-2
+    /// changes a code-block only as a packet includes it, and then its
+    /// contributions and its closing, and puts back no more than it
+    /// changed, so one never included is as it was made. A large
+    /// texture's prefix includes few of its thousands, and reading a flag
+    /// takes less than writing a block.
     fn reset_made(&mut self) {
         for cb in &mut self.blocks {
-            *cb = CodeBlock {
-                rect: cb.rect,
-                ..CodeBlock::default()
-            };
+            if cb.included {
+                *cb = CodeBlock {
+                    rect: cb.rect,
+                    ..CodeBlock::default()
+                };
+            }
         }
+        debug_assert!(
+            self.blocks.iter().all(CodeBlock::as_made),
+            "a code-block never included has changed"
+        );
         for p in &mut self.precincts {
             p.complete = 0;
             p.visited = 0;

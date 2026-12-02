@@ -920,3 +920,41 @@ fn floating_point_as_fixed_point_packs_as_it_did() {
         assert_eq!(got, expected, "beside colour, {level:?}");
     }
 }
+
+proptest! {
+    /// A last channel in floating point packed a part of the line at a
+    /// time, through the colour transform and not, gives the bytes of the
+    /// fixed point's samples made of the whole line and packed with the
+    /// others': on lines of several parts and a part's tail.
+    #[test]
+    fn a_floating_point_channel_packed_in_parts_packs_as_its_line(
+        channels in 1usize..=4,
+        mct in any::<bool>(),
+        width in prop_oneof![0usize..70, 200usize..800],
+        fixed in rows(-6000i16..6000, 800),
+        alpha in proptest::collection::vec(-300.0f32..300.0, 800),
+    ) {
+        let mct = mct && channels >= 3;
+        let alpha: Vec<f32> = alpha[..width]
+            .iter()
+            .enumerate()
+            .map(|(x, &v)| v + 0.5 * (x % 3) as f32)
+            .collect();
+        let rows: Vec<&[i16]> = fixed[..channels - 1].iter().map(|r| &r[..width]).collect();
+        let mut last = vec![0i16; width];
+        kernels::f32_as_fix(&mut last, &alpha);
+        let mut all = rows.clone();
+        all.push(&last);
+        let mut want = vec![0u8; width * channels];
+        if mct {
+            kernels::ict_pack_fix(&mut want, &all, width);
+        } else {
+            kernels::pack_fix(&mut want, &all, width);
+        }
+        for level in levels() {
+            let mut got = vec![0u8; width * channels];
+            pack_fix_alpha(level, mct, &mut got, &rows, &alpha, width);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+}

@@ -71,7 +71,10 @@ A decoder's layout keeps its code-blocks, precincts and tag trees with
 copies of the tile-components, resolutions and subbands they were made
 for (`Made`). A later tile of the same geometry under the same limits
 takes them again, their packet state reset, rather than making them anew:
-a viewer re-decoding a texture from a longer prefix lays it out once. The
+a viewer re-decoding a texture from a longer prefix lays it out once. Of
+the code-blocks, only those a packet included are reset: Tier-2 changes a
+code-block only as a packet includes it, and a prefix of a large texture
+includes few of its thousands. The
 copies count against `max_layout_bytes`, and the kept arrays go first
 where they leave no room for a different layout.
 
@@ -244,7 +247,21 @@ samples' bits to the eight places around each; a sample made significant
 adds the ones it reaches. Refinement takes the samples significant before
 the plane. Cleanup takes the rest a column at a time, with fixed shifts
 for each of the four rows, since a column it visits has most of its rows
-to code.
+to code. It holds the column's word and the words either side in
+registers while it codes the column and writes them back as it leaves: a
+sample made significant marks the words either side, the compiler stores
+some of those marks a byte at a time, and the next row's sign context,
+reading such a word back whole, could not take it from the store and
+would wait for the store to finish. Its zero coding contexts, which read
+only the significance of the samples around, come from a copy of the
+column's word without the signs decoded in it, so that a row's context
+does not wait on the sign decision before it. Significance propagation
+also takes a column at a time, with fixed shifts, where significance
+spreads through the block, as in a dense block's first planes: while three
+in four of the samples it has coded have become significant, each decision
+is all but certain and so are the rows it leaves to code. Elsewhere it
+takes a sample at a time, its row a variable, since a branch on each row
+would mispredict with the decision before it.
 
 MQ registers remain local to each pass. The decoder reads up to six bytes
 ahead. Bytes that can carry into 0xFF wait until C.3's BYTEIN would consume
@@ -280,10 +297,15 @@ entries as the group has samples, so no store of them is checked on its
 own. The decisions run over the list in one loop that holds a decision,
 its context and its sample, where a pass taken a group at a time finds
 each sample as it goes and mispredicts where each group's samples run
-out. A vector's lanes run from a map word's lowest bit, which is its
-group's last sample, so the list is written from the pass's last sample
-to its first and read backwards. Where the instruction set has neither a
-compress nor such a shuffle, the pass takes a group at a time.
+out. Where all but one in sixteen entries take one context, as a dense
+block's do once refined, the loop takes a run of one context at a time,
+handing the context on in a register with no context read or stored
+between decisions; where contexts change often, the end of each run would
+mispredict, and the one loop is kept. A vector's lanes run from a map
+word's lowest bit, which is its group's last sample, so the list is
+written from the pass's last sample to its first and read backwards.
+Where the instruction set has neither a compress nor such a shuffle, the
+pass takes a group at a time.
 
 A cleanup pass takes a run of columns with nothing significant in or around
 them together. Each codes one run-length decision; while those are certain
@@ -637,6 +659,14 @@ as for channels on different paths, for one channel
 decoded without the others its colour transform joins, and for planes,
 the lines are copied out of the chains and the transform runs on the
 copies in place.
+
+Where every channel's chain has no level of synthesis, as where a decode
+keeps a texture's lowest subband alone, a strip's row of code-blocks holds
+the lines that follow the first it gives, decoded and ready, and they go
+into the pixels together (`Chain::lines`): where each channel's lines and
+the pixels' rows follow one another with nothing between, as one line,
+with one packer's call for the row of code-blocks where it took one for
+each line.
 
 Upsampling brings each subsampled component's plane to the image's
 dimensions a row of pixels at a time (the `Upsampled` rows of
