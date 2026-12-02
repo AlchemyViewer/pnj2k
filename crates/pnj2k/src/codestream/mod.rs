@@ -209,6 +209,175 @@ pub struct Codestream {
     data_digest: u64,
     /// Every tile's packets as read by [`extend`](Self::extend).
     pub(crate) packets: Option<Box<Packets>>,
+    /// What [`parse_again`](Self::parse_again) keeps from one parse to the
+    /// next.
+    again: Kept,
+}
+
+/// What [`Codestream::parse_again`] keeps from one parse to the next: none
+/// until it has run, and none in a clone.
+#[derive(Default)]
+struct Kept(Option<Box<Again>>);
+
+impl Clone for Kept {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// Not shown: storage, and a main header the codestream holds already.
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kept")
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The main headers [`Codestream::parse_again`] has taken again on this
+    /// thread, for tests of when it does.
+    pub(crate) static HEADERS_TAKEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The longest main header, and the four bytes after it, that
+/// [`Codestream::parse_again`] keeps to take again. A texture's is a few
+/// hundred bytes. One of many more holds packet headers or long comments,
+/// whose parse takes far longer than comparing them would save.
+const AGAIN_HEADER_BYTES: usize = 4096;
+
+/// The tiles and comments whose storage [`Codestream::parse_again`] keeps
+/// for the next parse: a texture's one, and another's, as many as a [`Few`]
+/// holds in place.
+const SPARE_ITEMS: usize = 2;
+
+/// The most components whose storage [`Codestream::parse_again`] keeps for
+/// the next parse: a texture's four or five, and more.
+const SPARE_COMPONENTS: usize = 16;
+
+/// The most bytes of a comment whose storage [`Codestream::parse_again`]
+/// keeps for the next parse: a texture's encoder and asset names, and more.
+const SPARE_COMMENT_BYTES: usize = 256;
+
+/// What [`Codestream::parse_again`] keeps of the parse before it.
+#[derive(Default)]
+struct Again {
+    /// The parse it was kept for ([`Codestream::cache_identity`]): a parse
+    /// in any other way, as [`extend`](Codestream::extend) makes, is not
+    /// taken for it.
+    identity: u64,
+    /// The first bytes of the data parsed, through the length field of the
+    /// SOT marker segment that ends the main header, where the main header
+    /// can be taken again ([`takes`](Self::takes)); empty otherwise. It
+    /// keeps its storage from parse to parse.
+    bytes: Vec<u8>,
+    /// The main header, where `bytes` holds it.
+    head: Head,
+    /// Storage of earlier parses for the next to fill.
+    spare: Spare,
+}
+
+/// Storage of earlier parses, emptied, for the next to fill
+/// ([`Codestream::parse_again`]): as much as a texture's parse takes.
+#[derive(Default)]
+struct Spare {
+    tiles: Few<Box<Tile>>,
+    components: Vec<Component>,
+    comments: Few<Vec<u8>>,
+}
+
+impl Spare {
+    /// Keeps the storage of `tiles`, emptied, where fewer than
+    /// [`SPARE_ITEMS`] are kept.
+    fn keep_tiles(&mut self, tiles: &mut [Option<Box<Tile>>]) {
+        for t in tiles.iter_mut() {
+            if self.tiles.len() == SPARE_ITEMS {
+                break;
+            }
+            if let Some(mut t) = t.take() {
+                *t = Tile::default();
+                self.tiles.push(t);
+            }
+        }
+    }
+
+    /// Keeps the storage of `cs`'s tiles, components and comments, which a
+    /// parse is about to replace, where it is a texture's.
+    fn keep(&mut self, cs: &mut Codestream) {
+        self.keep_tiles(&mut cs.tiles);
+        if cs.siz.components.capacity() <= SPARE_COMPONENTS {
+            self.components = std::mem::take(&mut cs.siz.components);
+            self.components.clear();
+        }
+        for comment in cs.comments.iter_mut() {
+            if self.comments.len() == SPARE_ITEMS {
+                break;
+            }
+            if comment.data.capacity() <= SPARE_COMMENT_BYTES {
+                let mut bytes = std::mem::take(&mut comment.data);
+                bytes.clear();
+                self.comments.push(bytes);
+            }
+        }
+    }
+}
+
+/// What the walk past a main header reads of it beside the codestream's own
+/// fields, as it stands once the main header is read.
+#[derive(Default)]
+struct Head {
+    /// Its coding parameters, as its segments give them, finished.
+    params: CodingParams,
+    /// Its CAP marker segment.
+    cap: Option<segments::Cap>,
+    /// Whether its COD or COC marker segments give HT code-blocks.
+    ht: bool,
+    /// How many of the codestream's comments it holds.
+    comments: usize,
+    /// Whether it begins the data, a raw codestream, holds no PPM marker
+    /// segment, and the parse warned of nothing before its end.
+    plain: bool,
+}
+
+impl Again {
+    /// Whether a parse of `data` in place of `cs`, the parse this was kept
+    /// for, may take its main header again, walking only what follows it
+    /// ([`Parser::past`]): where `data` begins with the bytes kept.
+    ///
+    /// Those are the main header's, of a raw codestream, and the four after
+    /// it, kept only where the parse warned of nothing before the main
+    /// header's end and the header holds no PPM marker segment
+    /// ([`keep`](Self::keep)). The parse then read the main header from
+    /// its own bytes: each marker segment ended where its length says, on
+    /// a marker that may follow it or where a search for the next such
+    /// marker from its body found it, and the header ended where an SOT or
+    /// EOC marker begins. So its walk read no byte past the length field of
+    /// the SOT marker segment, which tells whether the last segment ends on
+    /// it, and checked against the end of the data no position past that
+    /// field, which data at least as long passes alike. Data that begins
+    /// with the same bytes, parsed in the same mode under the same limits,
+    /// has the same main header, read to the same marker segments and
+    /// parameters, warning of nothing.
+    fn takes(&self, cs: &Codestream, data: &[u8]) -> bool {
+        self.identity == cs.cache_identity
+            && !self.bytes.is_empty()
+            && data.starts_with(&self.bytes)
+    }
+
+    /// Keeps the main header of `cs`, just parsed from `data`, where it can
+    /// be taken again ([`takes`](Self::takes)), with what the walk past it
+    /// read of it, which the parse left in `head`.
+    fn keep(&mut self, cs: &Codestream, data: &[u8]) {
+        self.identity = cs.cache_identity;
+        self.bytes.clear();
+        let through = cs.main_end + 4;
+        if self.head.plain
+            && through <= data.len()
+            && through <= AGAIN_HEADER_BYTES
+            && self.bytes.try_reserve(through).is_ok()
+        {
+            self.bytes.extend_from_slice(&data[..through]);
+        }
+    }
 }
 
 impl Codestream {
@@ -240,7 +409,7 @@ impl Codestream {
     ///
     /// As [`parse`](Self::parse).
     pub fn parse_with_limits(data: &[u8], mode: Mode, limits: Limits) -> Result<Self, Error> {
-        Parser::new(data, mode, limits)?.run()
+        Parser::new(data, mode, limits)?.run(None)
     }
 
     /// A summary of the main header.
@@ -384,6 +553,114 @@ impl Codestream {
         let mut packets = self.packets.take().map(|p| *p).unwrap_or_default();
         crate::decoder::read_packets(&next, data, self, &mut packets)?;
         next.packets = Some(Box::new(packets));
+        *self = next;
+        Ok(())
+    }
+
+    /// Parses `data` in place of the data parsed, with the mode and limits
+    /// the codestream was parsed with: it is then what
+    /// [`parse_with_limits`](Self::parse_with_limits) gives with them, made
+    /// with what can be taken again of this parse. A program that decodes
+    /// one texture after another, as a viewer does, keeps one codestream
+    /// for them all.
+    ///
+    /// Where `data` begins with the main header this method parsed last,
+    /// and the four bytes after it, and that parse read the main header
+    /// from its own bytes, warning of nothing, the main header is taken
+    /// again and only what follows it is parsed: so it is for the longer
+    /// prefixes of a texture as they arrive, and for textures that share
+    /// their main header. The bytes themselves are compared, never a
+    /// digest of them. As after any parse, decodes are handed `data` or a
+    /// longer prefix of it, and nothing a decoder keeps for one parse is
+    /// taken for another.
+    ///
+    /// Beside the parse, the codestream keeps those bytes, up to 4 KiB, and
+    /// the storage of a tile or two for the next parse.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// // Two 8x8 textures, encoded as Second Life uploads them.
+    /// let texture = |level: u8| {
+    ///     pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    ///         .encode(&pnj2k::ImageRef::new(&[level; 64], 8, 8, 8, 1))
+    /// };
+    /// let textures = [texture(64)?, texture(192)?];
+    ///
+    /// // One codestream and one decoder for every texture.
+    /// let mut cs = pnj2k::Codestream::parse(&textures[0], pnj2k::Mode::Lenient)?;
+    /// let mut decoder = pnj2k::Decoder::new();
+    /// for data in &textures {
+    ///     cs.parse_again(data)?;
+    ///     let image = decoder.decode(&cs, data, &pnj2k::DecodeRequest::new())?;
+    ///     assert_eq!((image.width(), image.height()), (8, 8));
+    /// }
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`parse`](Self::parse). The codestream is then left as it was.
+    pub fn parse_again(&mut self, data: &[u8]) -> Result<(), Error> {
+        let mut again = self.again.0.take().unwrap_or_default();
+        let parsed = if again.takes(self, data) {
+            #[cfg(test)]
+            HEADERS_TAKEN.set(HEADERS_TAKEN.get() + 1);
+            self.parse_past_main_header(data, &mut again)
+        } else {
+            self.parse_whole(data, &mut again)
+        };
+        self.again.0 = Some(again);
+        parsed
+    }
+
+    /// Parses `data`, whose main header is the one `again` kept
+    /// ([`Again::takes`]), past that header alone, as
+    /// [`parse_again`](Self::parse_again) does; changes nothing where that
+    /// fails.
+    fn parse_past_main_header(&mut self, data: &[u8], again: &mut Again) -> Result<(), Error> {
+        let Some(qcd) = &again.head.params.qcd else {
+            unreachable!("a main header kept holds QCD")
+        };
+        let spare = std::mem::take(&mut again.spare);
+        let mut parser = Parser::past(data, self, &again.head, spare);
+        let main = Main {
+            siz: &self.siz,
+            params: &again.head.params,
+            cod: &self.cod,
+            qcd,
+            end: self.main_end,
+        };
+        let rest = parser.rest(&main, Some(&self.main_params));
+        again.spare = std::mem::take(&mut parser.spare);
+        let rest = rest?;
+        again.spare.keep_tiles(&mut self.tiles);
+        self.tiles = rest.tiles;
+        self.tile_parts = rest.tile_parts;
+        self.truncated = parser.truncated;
+        self.warnings = parser.w.into_few();
+        self.comments.truncate(again.head.comments);
+        for comment in parser.comments.into_vec() {
+            self.comments.push(comment);
+        }
+        self.data_len = data.len();
+        self.data_digest = digest(data);
+        self.packets = None;
+        self.cache_identity = new_identity();
+        again.identity = self.cache_identity;
+        Ok(())
+    }
+
+    /// Parses `data` whole in place of the data parsed, as
+    /// [`parse_again`](Self::parse_again) does, keeping its main header in
+    /// `again` where it can be taken again; changes nothing where that
+    /// fails.
+    fn parse_whole(&mut self, data: &[u8], again: &mut Again) -> Result<(), Error> {
+        let mut parser = Parser::new(data, self.mode, self.limits)?;
+        parser.spare = std::mem::take(&mut again.spare);
+        let next = parser.run(Some(&mut again.head))?;
+        again.spare.keep(self);
+        again.keep(&next, data);
         *self = next;
         Ok(())
     }
@@ -915,6 +1192,27 @@ pub(crate) fn unextendable(e: Error, whole: bool, start: usize) -> Error {
     }
 }
 
+/// A main header, as the walk past it reads it.
+struct Main<'h> {
+    siz: &'h Siz,
+    /// Its coding parameters, finished, with the COD and QCD it holds.
+    params: &'h CodingParams,
+    cod: &'h Cod,
+    qcd: &'h Arc<Quant>,
+    /// Where it ends: at its first SOT or EOC marker, or at the end of the
+    /// data.
+    end: usize,
+}
+
+/// What the walk past a main header gives.
+struct Rest {
+    tiles: Few<Option<Box<Tile>>>,
+    tile_parts: Few<TilePart>,
+    /// The coding parameters of a tile whose tile-part headers change none,
+    /// where the walk worked them out.
+    main_params: Option<TileParams>,
+}
+
 struct Parser<'a> {
     data: &'a [u8],
     start: usize,
@@ -962,6 +1260,9 @@ struct Parser<'a> {
     rsiz: u16,
     /// Whether a COD or COC marker segment has given HT code-blocks.
     ht: bool,
+    /// Storage of earlier parses for the parse to take before it allocates
+    /// any ([`Codestream::parse_again`]).
+    spare: Spare,
 }
 
 impl<'a> Parser<'a> {
@@ -998,19 +1299,110 @@ impl<'a> Parser<'a> {
             prf: None,
             rsiz: 0,
             ht: false,
+            spare: Spare::default(),
         })
+    }
+
+    /// A parser of `data`, a raw codestream whose main header `cs` parsed
+    /// and `head` kept, where it ends: as a parse of `data` would be once
+    /// it has read that main header, which warned of nothing
+    /// ([`Again::takes`]). It holds the comments met after it alone.
+    fn past(data: &'a [u8], cs: &Codestream, head: &Head, spare: Spare) -> Self {
+        Self {
+            data,
+            start: 0,
+            end: data.len(),
+            whole: false,
+            limits: cs.limits,
+            w: Warnings::new(cs.mode),
+            truncated: false,
+            jp2: None,
+            comments: Few::default(),
+            registration: None,
+            ppm: Vec::new(),
+            sots: Vec::new(),
+            poc_seen: false,
+            indices: [[0; 4]; 4],
+            next_first: 0,
+            later_seen: false,
+            parts_in_order: true,
+            counts: Vec::new(),
+            cap: head.cap,
+            cpf: cs.cpf,
+            prf: cs.prf,
+            rsiz: cs.siz.rsiz,
+            ht: head.ht,
+            spare,
+        }
     }
 
     fn code(&self, pos: usize) -> Option<u16> {
         u16_at(self.data, pos).filter(|_| pos + 2 <= self.end)
     }
 
-    fn run(self) -> Result<Codestream, Error> {
+    /// Parses the data, setting `keep`, where it is given, to what the walk
+    /// past the main header read of it ([`Head`]) once the parse is done.
+    fn run(self, keep: Option<&mut Head>) -> Result<Codestream, Error> {
         let (whole, start) = (self.whole, self.start);
-        self.walk().map_err(|e| unextendable(e, whole, start))
+        self.walk(keep).map_err(|e| unextendable(e, whole, start))
     }
 
-    fn walk(mut self) -> Result<Codestream, Error> {
+    fn walk(mut self, keep: Option<&mut Head>) -> Result<Codestream, Error> {
+        let data = self.data;
+        let (siz, params, cod, qcd, main_end) = self.main_header()?;
+        // What the walk past the main header reads of it beside the
+        // codestream's own fields, as it stands before that walk.
+        let (cap, ht, comments) = (self.cap, self.ht, self.comments.len());
+        let plain = self.jp2.is_none() && self.w.len() == 0 && self.ppm.is_empty();
+        let main = Main {
+            siz: &siz,
+            params: &params,
+            cod: &cod,
+            qcd: &qcd,
+            end: main_end,
+        };
+        let rest = self.rest(&main, None)?;
+        let Some(main_params) = rest.main_params else {
+            unreachable!("a walk that keeps no parameters works the main header's out")
+        };
+        if let Some(head) = keep {
+            *head = Head {
+                params,
+                cap,
+                ht,
+                comments,
+                plain,
+            };
+        }
+        Ok(Codestream {
+            cache_identity: new_identity(),
+            main_params,
+            siz,
+            cod,
+            tiles: rest.tiles,
+            tile_parts: rest.tile_parts,
+            ppm: !self.ppm.is_empty(),
+            mode: self.w.mode(),
+            limits: self.limits,
+            comments: self.comments,
+            registration: self.registration.unwrap_or_default(),
+            cpf: self.cpf,
+            prf: self.prf,
+            jp2: self.jp2.map(|(header, _)| header),
+            main_end,
+            data_len: data.len(),
+            data_digest: digest(data),
+            packets: None,
+            truncated: self.truncated,
+            warnings: self.w.into_few(),
+            again: Kept::default(),
+        })
+    }
+
+    /// Reads the main header, from SOC to its end: its SIZ marker segment,
+    /// its coding parameters, finished, with the COD and QCD it must hold,
+    /// and where it ends.
+    fn main_header(&mut self) -> Result<(Siz, CodingParams, Cod, Arc<Quant>, usize), Error> {
         let data = self.data;
         let end = self.end;
         match self.code(self.start) {
@@ -1018,7 +1410,7 @@ impl<'a> Parser<'a> {
             None => return Err(Error::Truncated),
             Some(_) => return Err(Error::NotJpeg2000),
         }
-        let mut pos = self.start + 2;
+        let pos = self.start + 2;
         match self.code(pos) {
             Some(SIZ) => {}
             None => return Err(Error::Truncated),
@@ -1037,7 +1429,8 @@ impl<'a> Parser<'a> {
                 offset: pos,
             })?;
         }
-        let (siz, extra) = segments::parse_siz(body, pos, &self.limits)?;
+        let components = std::mem::take(&mut self.spare.components);
+        let (siz, extra) = segments::parse_siz(body, pos, &self.limits, components)?;
         if extra {
             self.w.push(Warning::BadSegmentLength {
                 code: SIZ,
@@ -1084,8 +1477,7 @@ impl<'a> Parser<'a> {
                 Marker::Out => return Err(Error::Truncated),
             }
         }
-        pos = header.pos;
-        let main_end = pos;
+        let main_end = header.pos;
         let Some(cod) = main.cod else {
             return Err(Error::Invalid {
                 what: "main header without COD",
@@ -1099,7 +1491,19 @@ impl<'a> Parser<'a> {
             });
         };
         main.finish();
+        Ok((siz, main, cod, qcd, main_end))
+    }
 
+    /// Walks the tile-parts after the main header `main`, works out each
+    /// tile's coding parameters, and warns of what the profile and HT
+    /// declarations promise that the codestream breaks. The parameters of a
+    /// tile whose tile-part headers change none are `main_params` where
+    /// they are kept, and are worked out otherwise.
+    fn rest(&mut self, main: &Main<'_>, main_params: Option<&TileParams>) -> Result<Rest, Error> {
+        let data = self.data;
+        let end = self.end;
+        let siz = main.siz;
+        let mut pos = main.end;
         let mut tiles: Few<Option<Box<Tile>>> = Few::default();
         tiles.resize_with(siz.tiles() as usize, || None);
         let mut tile_parts = Few::default();
@@ -1121,7 +1525,7 @@ impl<'a> Parser<'a> {
                 "the walk between tile-parts stopped at byte {pos} on a marker that is neither SOT nor EOC"
             );
             any_sot = true;
-            pos = self.tile_part(pos, &siz, &mut tiles, &mut tile_parts)?;
+            pos = self.tile_part(pos, siz, &mut tiles, &mut tile_parts)?;
         }
         if !eoc {
             self.cut_short()?;
@@ -1185,13 +1589,16 @@ impl<'a> Parser<'a> {
         // or QCD leaves them part of what the main header gives. Data that
         // would have a parse hold more of them than it has bytes is refused
         // before any is made: a conforming codestream has a packet, of at
-        // least a byte, for every component of every tile it holds.
-        let resolver = Resolver::new(n, &main, &cod, &qcd);
+        // least a byte, for every component of every tile it holds. Where
+        // the main header's parameters are kept, the resolver is made only
+        // for tiles that have their own.
+        let resolver = (main_params.is_none() || tiles.iter().flatten().any(|t| t.params.any()))
+            .then(|| Resolver::new(siz.components.len(), main.params, main.cod, main.qcd));
         let mut cost = 0u64;
         for t in tiles.iter_mut().flatten() {
             t.params.finish();
-            if t.params.any() {
-                cost += resolver.cost(&t.params) as u64;
+            if let Some(r) = resolver.as_ref().filter(|_| t.params.any()) {
+                cost += r.cost(&t.params) as u64;
             }
         }
         let budget = data.len().max(1 << 16) as u64;
@@ -1204,11 +1611,17 @@ impl<'a> Parser<'a> {
             let header =
                 |at: usize| parts.partition_point(|&i| tile_parts[i as usize].data_start <= at);
             ppt.sort_by_key(|(z, r)| (header(r.start), *z));
-            if t.params.any() {
-                t.own = Some(resolver.tile_params(&t.params));
+            if let Some(r) = resolver.as_ref().filter(|_| t.params.any()) {
+                t.own = Some(r.tile_params(&t.params));
             }
         }
-        let main_params = resolver.main_params();
+        let made = match (main_params, &resolver) {
+            (None, Some(r)) => Some(r.main_params()),
+            _ => None,
+        };
+        let Some(kept) = main_params.or(made.as_ref()) else {
+            unreachable!("the main header's parameters are kept or a resolver works them out")
+        };
         // HT code-blocks are declared twice over (T.814 A.2, A.3): by bit 14
         // of Rsiz, and by a CAP marker segment that gives Part 15's
         // capabilities.
@@ -1218,9 +1631,9 @@ impl<'a> Parser<'a> {
             self.w.push(Warning::HtNotDeclared)?;
         }
         let parsed = profile::Parsed {
-            siz: &siz,
-            main: &main,
-            main_params: &main_params,
+            siz,
+            main: main.params,
+            main_params: kept,
             tiles: &tiles,
             ppm: !self.ppm.is_empty(),
             parts_in_order: self.parts_in_order,
@@ -1229,28 +1642,10 @@ impl<'a> Parser<'a> {
         if self.ht || siz.rsiz & segments::RSIZ_HT != 0 {
             profile::check_ht(&parsed, &mut self.w)?;
         }
-
-        Ok(Codestream {
-            cache_identity: new_identity(),
-            main_params,
-            siz,
-            cod,
+        Ok(Rest {
             tiles,
             tile_parts,
-            ppm: !self.ppm.is_empty(),
-            mode: self.w.mode(),
-            limits: self.limits,
-            comments: self.comments,
-            registration: self.registration.unwrap_or_default(),
-            cpf: self.cpf,
-            prf: self.prf,
-            jp2: self.jp2.map(|(header, _)| header),
-            main_end,
-            data_len: data.len(),
-            data_digest: digest(data),
-            packets: None,
-            truncated: self.truncated,
-            warnings: self.w.into_few(),
+            main_params: made,
         })
     }
 
@@ -1476,9 +1871,16 @@ impl<'a> Parser<'a> {
 
     fn comment(&mut self, body: &[u8]) {
         if body.len() >= 2 {
+            let data = match self.spare.comments.pop() {
+                Some(mut data) => {
+                    data.extend_from_slice(&body[2..]);
+                    data
+                }
+                None => body[2..].to_vec(),
+            };
             self.comments.push(Comment {
                 registration: u16::from_be_bytes([body[0], body[1]]),
-                data: body[2..].to_vec(),
+                data,
             });
         }
     }
@@ -1538,7 +1940,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let tile = taken.get_or_insert_with(Box::default);
+        let tile = taken.get_or_insert_with(|| self.spare.tiles.pop().unwrap_or_default());
         if known {
             // A tile's tile-parts are indexed in the order they come.
             let index = u32::from(data[sot + 10]);

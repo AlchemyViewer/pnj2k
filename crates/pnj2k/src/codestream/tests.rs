@@ -2809,3 +2809,309 @@ fn the_search_finds_the_first_marker_as_a_byte_search_does() {
         }
     }
 }
+
+/// What `cs` holds, shown, but for its cache identity, of which every
+/// parse has its own.
+fn shown(cs: &Codestream) -> String {
+    let all = format!("{cs:?}");
+    let field = "cache_identity: ";
+    let at = all.find(field).expect("a codestream shows its identity") + field.len();
+    let digits = all[at..]
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(all.len() - at);
+    format!("{}{}", &all[..at], &all[at + digits..])
+}
+
+/// Parses `inputs` in turn, in each mode, each in place of the one before
+/// ([`Codestream::parse_again`]), and checks that every parse gives what a
+/// parse of its own gives, and every one that fails its error, leaving the
+/// codestream as it was. Gives how many main headers were taken again in
+/// each mode, lenient first.
+fn parse_each_again(inputs: &[&[u8]]) -> [u32; 2] {
+    [Mode::Lenient, Mode::Strict].map(|mode| {
+        let taken = HEADERS_TAKEN.get();
+        let mut cs = Codestream::parse(&tiny_codestream(), mode).unwrap();
+        for (i, data) in inputs.iter().enumerate() {
+            let before = format!("{cs:?}");
+            match (Codestream::parse(data, mode), cs.parse_again(data)) {
+                (Ok(anew), Ok(())) => {
+                    assert_eq!(shown(&cs), shown(&anew), "input {i}, {mode:?}");
+                }
+                (Err(e), Err(again)) => {
+                    assert_eq!(again, e, "input {i}, {mode:?}");
+                    assert_eq!(format!("{cs:?}"), before, "input {i}, {mode:?}");
+                }
+                (anew, again) => panic!(
+                    "input {i}, {mode:?}: {:?} parsed anew, {again:?} again",
+                    anew.map(|_| ())
+                ),
+            }
+        }
+        HEADERS_TAKEN.get() - taken
+    })
+}
+
+/// Where a texture's main header ends, and the four bytes after it.
+fn past_main_header(data: &[u8]) -> usize {
+    data.windows(2).position(|w| w == [0xFF, 0x90]).unwrap() + 4
+}
+
+/// A parse in place of another gives what a parse of its own gives, of
+/// textures whose main headers are the same and of others, whole, cut
+/// short and damaged, and of data that is no codestream. A main header
+/// the same, to the byte, as the one parsed before, and the four bytes
+/// after it, is taken again; one that differs in a byte is not.
+#[test]
+fn a_parse_again_gives_what_a_parse_gives() {
+    let (a, b) = (texture(0), texture(200));
+    let end = past_main_header(&a);
+    assert_eq!(a[..end], b[..end], "the main headers differ");
+    let n = a.len().min(b.len());
+    let (half, quarter) = (end.midpoint(n), (3 * end + n) / 4);
+    // The tile index, the tile-part's length and a byte of packet data
+    // changed, past the main header.
+    let past = |at: usize, byte: u8| {
+        let mut d = b.clone();
+        d[at] = byte;
+        d
+    };
+    let (index, length, packet) = (past(end + 1, 1), past(end + 5, 9), past(b.len() - 9, 0));
+    // A byte of the main header, and the length field of the SOT marker
+    // segment that ends it, changed.
+    let (header, sot) = (past(end - 20, b'#'), past(end - 1, 11));
+    let tiny = tiny_codestream();
+    let inputs: [&[u8]; 18] = [
+        &a,
+        &b,
+        &a[..half],
+        &b[..quarter],
+        &a[..end],
+        &a[..end - 1],
+        &tiny,
+        &b,
+        &index,
+        &length,
+        &packet,
+        &header,
+        &b,
+        &sot,
+        b"GIF89a",
+        &b,
+        &a[..=end],
+        &a,
+    ];
+    // Taken again: b after a, the prefixes as long as the main header and
+    // the four bytes after it or longer, the inputs damaged past those,
+    // and a at the end, its prefix before it. In strict mode, where the
+    // parse of sot fails, changing nothing, also b after it.
+    assert_eq!(parse_each_again(&inputs), [9, 10]);
+}
+
+/// So for codestreams whose tile-parts set coding parameters of their
+/// own, or hold PPT marker segments, of several tiles; and none is taken
+/// again where the parse warned of anything in the main header, it holds
+/// PPM marker segments or it lies in a JP2 file.
+#[test]
+fn a_parse_again_of_odd_codestreams_gives_what_a_parse_gives() {
+    let mut cod = COD;
+    cod[5] = 0;
+    let mut own = Vec::new();
+    seg(&mut own, markers::COD, &cod);
+    seg(&mut own, markers::QCD, &[0x20, 8 << 3]);
+    let mut ppt = Vec::new();
+    seg(&mut ppt, PPT, &[1, 0x22]);
+    seg(&mut ppt, PPT, &[0, 0x11]);
+    let tiles = |first: &[u8], second: &[u8]| {
+        eoc([
+            main_header(2),
+            tile_part(0, first, &[0], None),
+            tile_part(1, second, &[0], None),
+        ]
+        .concat())
+    };
+    let (plain, owning, packed) = (tiles(&[], &[]), tiles(&own, &[]), tiles(&ppt, &own));
+    let warned = distinct_warnings(2);
+    let mut ppm = main_header(2);
+    seg(&mut ppm, PPM, &[0, 0, 0, 0, 1, 0xAA, 0, 0, 0, 1, 0xBB]);
+    let ppm = eoc([
+        ppm,
+        tile_part(0, &[], &[1], None),
+        tile_part(1, &[], &[2], None),
+    ]
+    .concat());
+    let tiny = tiny_codestream();
+    let file = jp2_file(&[
+        file_type(),
+        header(&[jp2_box(b"ihdr", &IHDR), jp2_box(b"colr", &GREY)]),
+        jp2_box(b"jp2c", &tiny),
+    ]);
+    let inputs: [&[u8]; 14] = [
+        &plain, &owning, &packed, &plain, &owning, &warned, &warned, &ppm, &ppm, &file, &file,
+        &tiny, &file, &tiny,
+    ];
+    // Taken again in either mode: owning, packed, plain and owning after
+    // plain.
+    assert_eq!(parse_each_again(&inputs), [4, 4]);
+}
+
+/// The length of the SOT marker segment after the main header is compared
+/// with the rest: it tells whether the last segment ends on that marker,
+/// and where it does not, a search of the segment's body for one may find
+/// another, as in this comment's bytes.
+#[test]
+fn the_length_after_the_main_header_is_compared_too() {
+    let mut b = main_header(1);
+    seg(&mut b, COM, &[0, 0, b'a', 0xFF, 0x52, 0, 12, b'z']);
+    let b = eoc([b, tile_part(0, &[], &[0], None)].concat());
+    let mut other = b.clone();
+    other[past_main_header(&b) - 1] = 11;
+    assert_eq!(lenient(&b).warnings(), []);
+    // The other's comment ends where the search finds a COD marker in it.
+    let read = Codestream::parse(&other, Mode::Lenient).map(|cs| cs.warnings().first().cloned());
+    assert!(
+        matches!(
+            read,
+            Err(_) | Ok(Some(Warning::BadSegmentLength { code: COM, .. }))
+        ),
+        "{read:?}"
+    );
+    assert_eq!(parse_each_again(&[&b, &other]), [0, 0]);
+}
+
+/// A parse again has an identity of its own, even of the same data, so
+/// that nothing a decoder keeps for one parse is taken for another; and
+/// it reads no packets that extend read for the parse before.
+#[test]
+fn a_parse_again_is_a_parse_of_its_own() {
+    let a = texture(0);
+    let half = &a[..a.len() / 2];
+    let mut cs = lenient(half);
+    cs.extend(&a).unwrap();
+    assert!(cs.packets_for(&a).is_some());
+    let taken = HEADERS_TAKEN.get();
+    for data in [&*a, half, half, &a] {
+        let before = cs.cache_identity(cs.data_len);
+        cs.parse_again(data).unwrap();
+        assert!(cs.packets.is_none());
+        assert_ne!(cs.cache_identity(data.len()), before);
+        assert_eq!(cs.cache_identity(data.len() + 1), None);
+    }
+    assert_eq!(HEADERS_TAKEN.get() - taken, 3);
+    // A clone keeps nothing for parses again, and an extension takes the
+    // codestream's main header for no parse again.
+    let mut clone = cs.clone();
+    clone.parse_again(&a).unwrap();
+    cs.extend(&a).unwrap();
+    cs.parse_again(&a).unwrap();
+    assert_eq!(HEADERS_TAKEN.get() - taken, 3);
+    cs.parse_again(&a).unwrap();
+    assert_eq!(HEADERS_TAKEN.get() - taken, 4);
+}
+
+/// A codestream parsed again for each input decodes as a parse of each
+/// does, through one decoder for all: of textures whose main headers are
+/// the same and others, whole and cut short, at two discards. Another
+/// texture's data cut to the same length is not taken for the data parsed.
+#[test]
+fn a_parse_again_decodes_as_a_parse_does() {
+    let (a, b) = (texture(0), texture(200));
+    let grey = vec![77u8; 40 * 24];
+    let other = crate::Encoder::new(crate::EncodeParams::second_life())
+        .encode(&crate::ImageRef::new(&grey, 40, 24, 40, 1))
+        .unwrap();
+    let end = past_main_header(&a);
+    let n = a.len().min(b.len());
+    let (half, quarter) = (end.midpoint(n), (3 * end + n) / 4);
+    let inputs: [&[u8]; 10] = [
+        &a,
+        &b,
+        &a[..half],
+        &b[..half],
+        &other,
+        &b,
+        &a,
+        &b[..quarter],
+        &other[..=past_main_header(&other)],
+        &b,
+    ];
+    let mut cs = lenient(&a);
+    let (mut again, mut anew) = (crate::Decoder::new(), crate::Decoder::new());
+    let taken = HEADERS_TAKEN.get();
+    for (i, data) in inputs.iter().enumerate() {
+        cs.parse_again(data).unwrap();
+        let parsed = lenient(data);
+        for reduce in [0, 1] {
+            let req = crate::DecodeRequest::new().reduce(reduce);
+            assert_eq!(
+                again.decode(&cs, data, &req),
+                anew.decode(&parsed, data, &req),
+                "input {i}, discard {reduce}"
+            );
+        }
+    }
+    assert_eq!(HEADERS_TAKEN.get() - taken, 5);
+    cs.parse_again(&b[..half]).unwrap();
+    let req = crate::DecodeRequest::new();
+    assert_eq!(
+        again.decode(&cs, &a[..half], &req),
+        Err(Error::DataMismatch)
+    );
+    assert_eq!(cs.reach(&a[..half]).err(), Some(Error::DataMismatch));
+}
+
+/// A parse that fails leaves the codestream as it was, decoding the data
+/// it parsed before, and takes its main header again after.
+#[test]
+fn a_parse_again_that_fails_changes_nothing() {
+    let a = texture(0);
+    let end = past_main_header(&a);
+    let mut cs = Codestream::parse(&a, Mode::Strict).unwrap();
+    cs.parse_again(&a).unwrap();
+    let before = format!("{cs:?}");
+    let image = crate::Decoder::new().decode(&cs, &a, &crate::DecodeRequest::new());
+    let taken = HEADERS_TAKEN.get();
+    for data in [&a[..end + 40], &a[..end - 2], b"\xFF\x4F\xFF\x51"] {
+        assert!(cs.parse_again(data).is_err());
+        assert_eq!(format!("{cs:?}"), before);
+    }
+    assert_eq!(
+        crate::Decoder::new().decode(&cs, &a, &crate::DecodeRequest::new()),
+        image
+    );
+    cs.parse_again(&a).unwrap();
+    assert_eq!(HEADERS_TAKEN.get() - taken, 2);
+}
+
+proptest::proptest! {
+    /// Parses again of damaged and cut textures, and of the tiny
+    /// codestream, in any order, give what parses of their own give.
+    #[test]
+    fn parses_again_of_damaged_samples_give_what_parses_give(
+        edits in proptest::collection::vec(
+            (
+                0usize..3,
+                proptest::collection::vec((0usize..1200, proptest::num::u8::ANY), 0..3),
+                proptest::option::of(0usize..900),
+            ),
+            1..7,
+        ),
+    ) {
+        static SAMPLES: std::sync::LazyLock<[Vec<u8>; 3]> =
+            std::sync::LazyLock::new(|| [tiny_codestream(), texture(0), texture(200)]);
+        let inputs: Vec<Vec<u8>> = edits
+            .into_iter()
+            .map(|(sample, flips, cut)| {
+                let mut s = SAMPLES[sample].clone();
+                for (i, v) in flips {
+                    if let Some(b) = s.get_mut(i) {
+                        *b = v;
+                    }
+                }
+                s.truncate(cut.unwrap_or(s.len()).max(1));
+                s
+            })
+            .collect();
+        let inputs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+        parse_each_again(&inputs);
+    }
+}

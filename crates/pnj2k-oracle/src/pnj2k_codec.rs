@@ -44,21 +44,25 @@ fn spread(threads: usize) -> Option<Spread> {
 
 /// pnj2k as a [`Decoder`].
 ///
-/// One decoder and its output buffers are kept between decodes, as an
-/// application decoding texture after texture keeps them. Five components
-/// are decoded as Second Life's viewer decodes its bakes, the first four as
-/// RGBA and the fifth on its own, both into buffers. Asked for more than
-/// one thread, it keeps what [`EXECUTOR`] names between decodes too.
+/// One decoder, one codestream parsed again for each texture
+/// ([`Codestream::parse_again`]) and its output buffers are kept between
+/// decodes, as an application decoding texture after texture keeps them.
+/// Five components are decoded as Second Life's viewer decodes its bakes,
+/// the first four as RGBA and the fifth on its own, both into buffers.
+/// Asked for more than one thread, it keeps what [`EXECUTOR`] names
+/// between decodes too.
 #[derive(Debug, Default)]
 pub struct Pnj2k {
     decoder: pnj2k::Decoder,
+    codestream: Option<Codestream>,
     pixels: Vec<u8>,
     rgba: Vec<u8>,
     fifth: Vec<u8>,
     /// Whether the 9/7 wavelet runs in floating point, not the fixed
     /// point a decode runs it in by default.
     floating: bool,
-    /// Whether each decode starts from a new decoder and new buffers.
+    /// Whether each decode starts from a new decoder, a new parse and new
+    /// buffers.
     fresh: bool,
     /// What decodes over more than one thread run on.
     spread: Option<Spread>,
@@ -84,9 +88,9 @@ impl Pnj2k {
         }
     }
 
-    /// pnj2k with a decoder and buffers made anew for each decode, as a
-    /// program that keeps neither between decodes has them, named
-    /// `pnj2k-fresh`: every decode allocates what the others keep.
+    /// pnj2k with a decoder, a parse and buffers made anew for each decode,
+    /// as a program that keeps none of them between decodes has them,
+    /// named `pnj2k-fresh`: every decode allocates what the others keep.
     #[must_use]
     pub fn fresh() -> Self {
         Self {
@@ -99,9 +103,16 @@ impl Pnj2k {
     fn decode_kept(&mut self, data: &[u8], reduce: u8) -> Result<(u32, u32, u32), Error> {
         if self.fresh {
             self.decoder = pnj2k::Decoder::new();
+            self.codestream = None;
             (self.pixels, self.rgba, self.fifth) = (Vec::new(), Vec::new(), Vec::new());
         }
-        let cs = Codestream::parse(data, Mode::Lenient).map_err(error)?;
+        match &mut self.codestream {
+            Some(cs) => cs.parse_again(data).map_err(error)?,
+            None => self.codestream = Some(Codestream::parse(data, Mode::Lenient).map_err(error)?),
+        }
+        let Some(cs) = &self.codestream else {
+            unreachable!("parsed just now")
+        };
         let mut req = DecodeRequest::new()
             .reduce(reduce)
             .fixed_point(!self.floating);
@@ -122,7 +133,7 @@ impl Pnj2k {
             }
             let out = ImageMut::new(&mut self.pixels[..len], w, h, w as usize * n);
             self.decoder
-                .decode_into(&cs, data, &req.format(format), out)
+                .decode_into(cs, data, &req.format(format), out)
                 .map_err(error)?;
             return Ok((w, h, n as u32));
         }
@@ -139,12 +150,12 @@ impl Pnj2k {
             let out = ImageMut::new(&mut self.rgba[..area * 4], w, h, w as usize * 4);
             let rgba = req.clone().components(0..4).format(PixelFormat::Rgba8);
             self.decoder
-                .decode_into(&cs, data, &rgba, out)
+                .decode_into(cs, data, &rgba, out)
                 .map_err(error)?;
             let out = ImageMut::new(&mut self.fifth[..area], w, h, w as usize);
             let fifth = req.components(4..5).format(PixelFormat::Gray8);
             self.decoder
-                .decode_into(&cs, data, &fifth, out)
+                .decode_into(cs, data, &fifth, out)
                 .map_err(error)?;
             let (pixels, _) = self.pixels[..area * 5].as_chunks_mut::<5>();
             let (rgba, _) = self.rgba[..area * 4].as_chunks::<4>();
@@ -155,7 +166,7 @@ impl Pnj2k {
             return Ok((w, h, 5));
         }
         // Other shapes: every plane, interleaved here.
-        let planes = self.decoder.decode_planes(&cs, data, &req).map_err(error)?;
+        let planes = self.decoder.decode_planes(cs, data, &req).map_err(error)?;
         let planes = planes.planes();
         let (w, h) = (planes[0].width(), planes[0].height());
         if planes.iter().any(|p| (p.width(), p.height()) != (w, h)) {
@@ -229,6 +240,18 @@ mod tests {
         assert_eq!(fresh.decode(&bytes, 1).unwrap().width, 48);
         fresh.decode_quietly(&bytes, 0).unwrap();
         assert_eq!(fresh.decode(&bytes, 0).unwrap(), want);
+        // The kept codestream, parsed again, takes nothing of one texture
+        // or prefix for another.
+        let grey = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+            .encode(&pnj2k::ImageRef::new(&rgb[..40 * 24], 40, 24, 40, 1))
+            .unwrap();
+        let prefix = &bytes[..bytes.len() / 2];
+        for data in [&*grey, prefix, &bytes, prefix, &grey] {
+            assert_eq!(
+                kept.decode(data, 0).unwrap(),
+                fresh.decode(data, 0).unwrap()
+            );
+        }
     }
 
     #[test]

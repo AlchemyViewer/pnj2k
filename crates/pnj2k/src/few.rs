@@ -1,5 +1,6 @@
 //! A list that holds its first two items in place.
 
+use std::fmt;
 use std::ops::{Deref, DerefMut};
 
 /// A list that holds its first two items in place, and storage of its own
@@ -8,7 +9,7 @@ use std::ops::{Deref, DerefMut};
 /// its comment, or the two warnings of a prefix of it, that its tile-part
 /// claims more bytes than the data holds and that the data ends before the
 /// codestream does.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Few<T> {
     /// The item while there is one and no more.
     one: Option<T>,
@@ -42,6 +43,18 @@ impl<T> Few<T> {
         } else {
             self.all.push(item);
         }
+    }
+
+    /// Takes the last item off.
+    pub(crate) fn pop(&mut self) -> Option<T> {
+        if let Some(a) = self.one.take() {
+            return Some(a);
+        }
+        if let Some([a, b]) = self.two.take() {
+            self.one = Some(a);
+            return Some(b);
+        }
+        self.all.pop()
     }
 
     /// Keeps the first `len` items.
@@ -118,6 +131,13 @@ impl<'a, T> IntoIterator for &'a Few<T> {
     }
 }
 
+/// Shown as the list of its items, wherever it holds them.
+impl<T: fmt::Debug> fmt::Debug for Few<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
 /// Lists of the same items are equal wherever they hold them.
 impl<T: PartialEq> PartialEq for Few<T> {
     fn eq(&self, other: &Self) -> bool {
@@ -140,11 +160,11 @@ mod tests {
     use super::Few;
 
     proptest! {
-        /// Pushes, truncations and resizes leave the items a vector's
-        /// would.
+        /// Pushes, pops, truncations and resizes leave the items a
+        /// vector's would, and it shows them as a vector does.
         #[test]
         fn a_few_holds_what_a_vector_holds(
-            ops in prop::collection::vec((0u8..3, 0u8..8), 0..24),
+            ops in prop::collection::vec((0u8..4, 0u8..8), 0..24),
             cut in 0usize..4,
         ) {
             let (mut few, mut vec) = (Few::default(), Vec::new());
@@ -159,6 +179,7 @@ mod tests {
                         few.truncate(len);
                         vec.truncate(len);
                     }
+                    2 => prop_assert_eq!(few.pop(), vec.pop()),
                     _ => {
                         let len = usize::from(n % 5);
                         few.resize_with(len, || n);
@@ -166,6 +187,7 @@ mod tests {
                     }
                 }
                 prop_assert_eq!(&*few, &*vec);
+                prop_assert_eq!(format!("{few:?}"), format!("{vec:?}"));
             }
             prop_assert_eq!(few.into_vec(), vec);
         }

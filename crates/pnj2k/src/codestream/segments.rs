@@ -274,8 +274,22 @@ pub(crate) fn check_siz<'a>(
 
 /// Parses SIZ, and says whether its body holds bytes past its last
 /// component's fields.
-pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<(Siz, bool), Error> {
+///
+/// The components are put in `components`, emptied, whose storage a parse
+/// may have kept from an earlier one.
+pub(crate) fn parse_siz(
+    body: &[u8],
+    offset: usize,
+    lim: &Limits,
+    mut components: Vec<Component>,
+) -> Result<(Siz, bool), Error> {
     let f = check_siz(body, offset, lim)?;
+    if components.capacity() == 0 {
+        components = f.components().collect();
+    } else {
+        components.clear();
+        components.extend(f.components());
+    }
     let siz = Siz {
         rsiz: f.rsiz,
         x1: f.x1,
@@ -288,7 +302,7 @@ pub(crate) fn parse_siz(body: &[u8], offset: usize, lim: &Limits) -> Result<(Siz
         ty0: f.ty0,
         tiles_x: f.tiles_x,
         tiles_y: f.tiles_y,
-        components: f.components().collect(),
+        components,
     };
     Ok((siz, f.extra))
 }
@@ -781,7 +795,7 @@ mod tests {
     #[test]
     fn siz_reads_the_image_and_its_components() {
         let body = siz_body(640, 480, &[(7, 1, 1), (0x8B, 2, 2)]);
-        let (siz, extra) = parse_siz(&body, 0, &Limits::default()).unwrap();
+        let (siz, extra) = parse_siz(&body, 0, &Limits::default(), Vec::new()).unwrap();
         assert!(!extra);
         assert_eq!((siz.x1, siz.y1, siz.tiles()), (640, 480, 1));
         assert_eq!(
@@ -800,7 +814,7 @@ mod tests {
         let body = siz_body(5000, 10, &[(7, 1, 1)]);
         let lim = Limits::default().max_width(4096);
         assert!(matches!(
-            parse_siz(&body, 0, &lim),
+            parse_siz(&body, 0, &lim, Vec::new()),
             Err(Error::LimitExceeded {
                 what: "image width",
                 ..
@@ -808,20 +822,43 @@ mod tests {
         ));
         let mut short = siz_body(16, 16, &[(7, 1, 1), (7, 1, 1)]);
         short.truncate(short.len() - 1);
-        parse_siz(&short, 0, &Limits::default()).unwrap_err();
+        parse_siz(&short, 0, &Limits::default(), Vec::new()).unwrap_err();
     }
 
     #[test]
     fn siz_refuses_impossible_values() {
-        parse_siz(&siz_body(16, 16, &[(38, 1, 1)]), 0, &Limits::default()).unwrap_err();
-        parse_siz(&siz_body(16, 16, &[(7, 0, 1)]), 0, &Limits::default()).unwrap_err();
-        parse_siz(&siz_body(0, 16, &[(7, 1, 1)]), 0, &Limits::default()).unwrap_err();
+        parse_siz(
+            &siz_body(16, 16, &[(38, 1, 1)]),
+            0,
+            &Limits::default(),
+            Vec::new(),
+        )
+        .unwrap_err();
+        parse_siz(
+            &siz_body(16, 16, &[(7, 0, 1)]),
+            0,
+            &Limits::default(),
+            Vec::new(),
+        )
+        .unwrap_err();
+        parse_siz(
+            &siz_body(0, 16, &[(7, 1, 1)]),
+            0,
+            &Limits::default(),
+            Vec::new(),
+        )
+        .unwrap_err();
     }
 
     #[test]
     fn tile_rects_clip_to_the_image() {
-        let (mut siz, _) =
-            parse_siz(&siz_body(100, 50, &[(7, 1, 1)]), 0, &Limits::default()).unwrap();
+        let (mut siz, _) = parse_siz(
+            &siz_body(100, 50, &[(7, 1, 1)]),
+            0,
+            &Limits::default(),
+            Vec::new(),
+        )
+        .unwrap();
         siz.tw = 64;
         siz.th = 32;
         siz.tiles_x = 2;

@@ -182,6 +182,15 @@ the tile is read again from the start. A decode or `reach` given exactly
 the extended data uses those retained packets. Results match parsing
 that prefix afresh.
 
+`Codestream::parse_again` parses other data, or the same, in place of a
+parse, in its mode and under its limits, and gives what a parse of that
+data gives; one that fails leaves the codestream as it was. Where the data
+begins with the main header it parsed last, byte for byte, and the four
+bytes after it, and that parse warned of nothing in the main header, the
+main header is taken again and only the tile-parts are walked. Every parse
+again has a cache identity of its own, so no decoder takes what it kept for
+one parse for another.
+
 ### Quality as bytes arrive
 
 Adding bytes adds whole packets, and a code-block never decodes fewer

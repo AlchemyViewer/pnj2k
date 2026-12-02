@@ -238,6 +238,46 @@ fn a_warm_decoder_allocates_nothing() {
     }
 }
 
+/// One codestream parsed again for each texture, of textures whose main
+/// headers are the same, and decoded into a caller's buffer, allocates
+/// nothing once warm: the main header is taken again and the tile's
+/// storage kept. Nor do the longer prefixes of a texture as they arrive.
+#[test]
+fn a_warm_parse_again_allocates_nothing() {
+    let _turn = turn();
+    let textures = [texture(64, 48, 3, false, 1), texture(64, 48, 3, false, 2)];
+    // The main header and the SOT marker segment's length after it.
+    let end = |d: &[u8]| d.windows(2).position(|w| w == [0xFF, 0x90]).unwrap() + 4;
+    let [a, b] = &textures;
+    assert_eq!(a[..end(a)], b[..end(b)], "the main headers differ");
+    let mut cs = Codestream::parse(b, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    let mut out = vec![0; 64 * 48 * 3];
+    let req = DecodeRequest::new().format(PixelFormat::from_channels(3, 8).unwrap());
+    for round in 0..2 {
+        let before = allocations();
+        for data in [a, b, a, b] {
+            cs.parse_again(data).unwrap();
+            let image = ImageMut::new(&mut out, 64, 48, 64 * 3);
+            let decoded = decoder.decode_into(&cs, data, &req, image).unwrap();
+            assert_eq!(decoded.warnings(), []);
+        }
+        if round == 1 {
+            assert_eq!(allocations() - before, 0, "parses and decodes");
+        }
+    }
+    let prefixes = [end(a), end(a).midpoint(a.len()), a.len() - 1, a.len()];
+    for round in 0..2 {
+        let before = allocations();
+        for len in prefixes {
+            cs.parse_again(&a[..len]).unwrap();
+        }
+        if round == 1 {
+            assert_eq!(allocations() - before, 0, "parses of prefixes");
+        }
+    }
+}
+
 /// And spread over a rayon pool's threads, which it keeps: no thread
 /// allocates once the decoder and the pool are warm.
 ///

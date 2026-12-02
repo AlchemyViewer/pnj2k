@@ -47,6 +47,14 @@ placement change, it rereads that tile from the start. It caches the packets
 in the codestream. Decodes and reach queries using exactly that data reuse
 the cache.
 
+`Codestream::parse_again` parses other data in place of a parse, reusing
+the storage of its tiles. It keeps a raw codestream's main header and the
+four bytes after it, up to 4 KiB, where the parse warned of nothing before
+the header's end. Such a header was read from its own bytes, so data that
+begins with them has the same header: a later parse compares them and walks
+only the tile-parts, keeping the parsed main header and its tile
+parameters.
+
 ## Layout
 
 `Tile::layout` lays a tile out (Annex B): each tile-component's

@@ -99,7 +99,9 @@ as written.
   `Codestream::layer_ends` reports each layer's last packet end.
   `Codestream::extend` accepts a longer prefix and resumes packet reading,
   rereading a tile if parameters, tile-parts or packed-header placement
-  change.
+  change. `Codestream::parse_again` parses other data in place of a parse,
+  taking the main header again where the data begins with the same bytes,
+  so that a viewer keeps one codestream for every texture it decodes.
 - Code-blocks of any depth: one of more than 62 bit-planes, which only a
   large region-of-interest shift gives, decodes its 62 most significant
   planes and drops the passes of the rest, as T.803 A.1.6 allows.
