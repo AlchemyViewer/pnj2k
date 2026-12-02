@@ -4941,3 +4941,86 @@ fn subsampled_tiles_decoded_at_once_match_one_thread() {
         }
     }
 }
+
+mod into_whole_levels {
+    use proptest::prelude::*;
+
+    use super::busy_image;
+    use crate::encode::Roi;
+    use crate::pipeline::STRIPS_ONLY;
+    use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// Code-blocks decoded straight into levels held whole give the
+        /// pixels, reach and warnings, and the error, of code-blocks
+        /// decoded into strips and gathered from them: for both wavelets,
+        /// one to four components, code-blocks of 4 to 64 a side, with a
+        /// region of interest and without, whole and cut short, with
+        /// markers through the packet data, at every reduction, in fixed
+        /// and floating point, leniently and strictly.
+        #[test]
+        fn code_blocks_decoded_into_whole_levels_decode_as_through_strips(
+            width in 1u32..140,
+            height in 1u32..140,
+            channels in 1u8..=4,
+            reversible in any::<bool>(),
+            levels in 0u8..=5,
+            blocks in 2u32..=6,
+            roi in any::<bool>(),
+            seed in any::<u32>(),
+            cut in 0.3f64..1.0,
+            marked in any::<bool>(),
+        ) {
+            let px = busy_image(width, height, channels, seed);
+            let stride = width as usize * usize::from(channels);
+            let image = ImageRef::new(&px, width, height, stride, channels);
+            let mut params = EncodeParams::second_life()
+                .into_builder()
+                .reversible(reversible)
+                .levels(levels)
+                .code_blocks(1 << blocks, 1 << blocks);
+            if roi {
+                params = params.roi(Roi::new().rect(0, 0, width / 2 + 1, height / 2 + 1));
+            }
+            let Ok(params) = params.build() else {
+                return Ok(());
+            };
+            let Ok(mut bytes) = Encoder::new(params).encode(&image) else {
+                return Ok(());
+            };
+            if marked
+                && let Some(sod) = bytes.windows(2).position(|p| p == [0xFF, 0x93])
+            {
+                let end = bytes.len() - 2;
+                for at in (sod + 12..end.saturating_sub(2)).step_by(41) {
+                    bytes[at] = 0xFF;
+                    bytes[at + 1] = 0x95;
+                }
+            }
+            bytes.truncate(((bytes.len() as f64 * cut) as usize).max(1));
+            let mut decoder = Decoder::new();
+            for mode in [Mode::Lenient, Mode::Strict] {
+                let Ok(cs) = Codestream::parse(&bytes, mode) else {
+                    continue;
+                };
+                for reduce in 0..=levels {
+                    for fixed in [true, false] {
+                        let req = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
+                        STRIPS_ONLY.with(|s| s.set(true));
+                        let strips = decoder.decode(&cs, &bytes, &req);
+                        STRIPS_ONLY.with(|s| s.set(false));
+                        let direct = decoder.decode(&cs, &bytes, &req);
+                        prop_assert!(
+                            direct == strips,
+                            "{mode:?}, reduce {reduce}, fixed {fixed}: {:?} against {:?}",
+                            direct.as_ref().map(|d| d.warnings().to_vec()),
+                            strips.as_ref().map(|d| d.warnings().to_vec()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -145,6 +145,14 @@ struct Made {
     resolutions: Vec<Res>,
     bands: Vec<Band>,
     limits: Option<Limits>,
+    /// The tile, its image's components and its coding parameters the
+    /// tile-components, resolutions and subbands the layout holds were laid
+    /// for, where they are those the code-blocks, precincts and tag trees
+    /// were made for: laid for them again, the layout comes to all it holds,
+    /// and takes it again before working anything out ([`Tile::laid_again`]).
+    rect: Rect,
+    components: Vec<crate::Component>,
+    params: Option<TileParams>,
 }
 
 /// What lays out a tile-component that samples none of the tile: its area
@@ -541,8 +549,12 @@ impl Tile {
         p: &TileParams,
         share: bool,
     ) -> Result<(), Error> {
+        if share && self.laid_again(siz, limits, rect, p) {
+            return Ok(());
+        }
         // The code-blocks, precincts and tag trees stay until it is known
         // whether this layout takes them again.
+        self.made.params = None;
         self.comps.clear();
         self.resolutions.clear();
         self.bands.clear();
@@ -582,17 +594,28 @@ impl Tile {
         let walk = Walk::bytes_for(resolutions);
         // A decoder's layout keeps a copy of them too ([`Made`]).
         let copies = if share { 2 } else { 1 };
+        // And of the image's components and the tile's parameters, which
+        // tell whether a later layout takes it all again ([`Made::params`]).
+        let inputs = if share {
+            items::<crate::Component>(siz.components.len() as u64)
+                .saturating_add(p.comps.copy_bytes())
+        } else {
+            0
+        };
         let headers = items::<TileComp>(p.comps.len() as u64)
             .saturating_add(items::<Res>(resolutions))
             .saturating_add(items::<Band>(bands))
             .saturating_mul(copies)
-            .saturating_add(walk);
+            .saturating_add(walk)
+            .saturating_add(inputs);
         check(headers.saturating_add(empty_bytes(self.empty.len() as u64)))?;
         let extra = |tile: &Self| {
             let made = if share {
                 growth(&tile.made.comps, p.comps.len() as u64)
                     .saturating_add(growth(&tile.made.resolutions, resolutions))
                     .saturating_add(growth(&tile.made.bands, bands))
+                    .saturating_add(growth(&tile.made.components, siz.components.len() as u64))
+                    .saturating_add(p.comps.copy_bytes())
             } else {
                 0
             };
@@ -702,6 +725,7 @@ impl Tile {
         // and tag trees come out as they did: their state is reset.
         if share && self.made_for(limits) {
             self.made_again();
+            self.laid_for(siz, rect, p);
             return Ok(());
         }
         self.unmake();
@@ -781,8 +805,53 @@ impl Tile {
         }
         if share {
             self.made_now(limits);
+            self.laid_for(siz, rect, p);
         }
         Ok(())
+    }
+
+    /// Whether the layout holds what laying out the tile `rect` of the image
+    /// `siz` describes, its coding parameters `p`, under `limits` would make,
+    /// all of it laid for them before ([`Made::params`]): it is then taken
+    /// again, its code-blocks, precincts and tag trees reset as they were
+    /// made, and nothing worked out anew.
+    fn laid_again(&mut self, siz: &Siz, limits: &Limits, rect: Rect, p: &TileParams) -> bool {
+        let made = &self.made;
+        // The cheap tests first: a decoder that meets textures of other
+        // sizes or depths turns them away before the parameters.
+        let same = made.valid
+            && made.rect == rect
+            && made.components[..] == siz.components[..]
+            && made.limits.as_ref() == Some(limits)
+            && made.params.as_ref() == Some(p);
+        if same {
+            self.contributions.clear();
+            self.broken.clear();
+            self.reset_made();
+        }
+        same
+    }
+
+    /// Notes the tile, components and parameters the layout was just laid
+    /// for, where its code-blocks, precincts and tag trees are those made
+    /// for it ([`laid_again`](Self::laid_again)). Where the system refuses
+    /// the room for the components, the layout is not taken again whole.
+    fn laid_for(&mut self, siz: &Siz, rect: Rect, p: &TileParams) {
+        let made = &mut self.made;
+        if !made.valid {
+            return;
+        }
+        made.components.clear();
+        if made
+            .components
+            .try_reserve_exact(siz.components.len())
+            .is_err()
+        {
+            return;
+        }
+        made.components.extend_from_slice(&siz.components);
+        made.rect = rect;
+        made.params = Some(p.clone());
     }
 
     /// Whether the code-blocks, precincts and tag trees were made for the
@@ -824,6 +893,11 @@ impl Tile {
         for (band, made) in self.bands.iter_mut().zip(&self.made.bands) {
             band.blocks = made.blocks;
         }
+        self.reset_made();
+    }
+
+    /// Resets the code-blocks, precincts and tag trees as they were made.
+    fn reset_made(&mut self) {
         for cb in &mut self.blocks {
             *cb = CodeBlock {
                 rect: cb.rect,
@@ -841,6 +915,7 @@ impl Tile {
     /// made for, keeping their storage.
     fn unmake(&mut self) {
         self.made.valid = false;
+        self.made.params = None;
         self.made.comps.clear();
         self.made.resolutions.clear();
         self.made.bands.clear();
@@ -927,6 +1002,7 @@ impl Tile {
         self.made.comps.shrink_to_fit();
         self.made.resolutions.shrink_to_fit();
         self.made.bands.shrink_to_fit();
+        self.made.components.shrink_to_fit();
     }
 
     /// The bytes the layout holds, including its contributions.
@@ -944,6 +1020,12 @@ impl Tile {
             + held(&self.made.comps)
             + held(&self.made.resolutions)
             + held(&self.made.bands)
+            + held(&self.made.components)
+            + self
+                .made
+                .params
+                .as_ref()
+                .map_or(0, |p| p.comps.copy_bytes())
             + held(&self.broken)
             + self.tags.bytes()
             + empty_bytes(self.empty.capacity() as u64)
@@ -1076,15 +1158,27 @@ mod tests {
     fn a_layout_taken_again_is_as_a_fresh_one() {
         use crate::{EncodeParams, Encoder, ImageRef, Mode};
 
-        let encode = |w: u32, h: u32| {
+        let encode = |w: u32, h: u32, reversible: bool| {
             let pixels: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
-            Encoder::new(EncodeParams::second_life())
+            let params = EncodeParams::second_life()
+                .into_builder()
+                .reversible(reversible)
+                .build()
+                .unwrap();
+            Encoder::new(params)
                 .encode(&ImageRef::new(&pixels, w, h, (w * 3) as usize, 3))
                 .unwrap()
         };
-        let (a, b) = (encode(96, 80), encode(80, 96));
+        // Two tiles of other sizes, and one of the first's size quantised
+        // otherwise, whose subbands' steps differ.
+        let (a, b, q) = (
+            encode(96, 80, false),
+            encode(80, 96, false),
+            encode(96, 80, true),
+        );
         let a = Codestream::parse(&a, Mode::Strict).unwrap();
         let b = Codestream::parse(&b, Mode::Strict).unwrap();
+        let q = Codestream::parse(&q, Mode::Strict).unwrap();
         let lay = |tile: &mut Tile, cs: &Codestream, limits: &Limits| {
             tile.lay(
                 &cs.siz,
@@ -1124,7 +1218,7 @@ mod tests {
             t.set_broken(0, true);
         };
         let limits = Limits::default();
-        for (first, then) in [(&a, &a), (&b, &a), (&a, &b)] {
+        for (first, then) in [(&a, &a), (&b, &a), (&a, &b), (&a, &q), (&q, &a)] {
             let mut fresh = Tile::default();
             lay(&mut fresh, then, &limits);
             let mut tile = Tile::default();

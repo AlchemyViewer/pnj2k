@@ -388,6 +388,69 @@ pub(crate) fn across<T>(
     );
 }
 
+/// Synthesises lines horizontally from their halves, extended already, as
+/// [`across`] does each line: `lo` and `hi` hold the lines' halves `stride`
+/// samples apart, each laid out as `plan` says, and `out` the lines one after
+/// another. Each step runs once over every line, from the first line's first
+/// sample the step updates to the last line's last, the samples between the
+/// lines' included: those a step makes there are of no line, and no later step
+/// reads them, for each step reads only the samples the step before it made
+/// (positions within four, then three, two and one of the columns), and the
+/// first only those the extension filled. On short lines a call for each step
+/// of each line costs many times the arithmetic.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a level's halves, their stride and plan, and the three kernels of its sample type"
+)]
+pub(crate) fn across_tight<T>(
+    lo: &mut [T],
+    hi: &mut [T],
+    stride: usize,
+    out: &mut [T],
+    plan: &Across,
+    steps: usize,
+    step: impl Fn(usize, &mut [T], &[T], &[T]),
+    restore: impl Fn(&mut [T]),
+    interleave: impl Fn(&mut [T], &[T], &[T], bool),
+) {
+    let lines = lo.len() / stride;
+    if lines == 0 || out.is_empty() {
+        return;
+    }
+    let span = (lines - 1) * stride;
+    for (s, &(xs, os, len)) in plan.steps[..steps].iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        let (x, other) = if s % 2 == 0 {
+            (&mut *lo, &*hi)
+        } else {
+            (&mut *hi, &*lo)
+        };
+        let n = span + len;
+        step(
+            s,
+            &mut x[xs..xs + n],
+            &other[os..os + n],
+            &other[os + 1..os + 1 + n],
+        );
+    }
+    let (lo_at, lo_len) = plan.lo;
+    let (hi_at, hi_len) = plan.hi;
+    restore(&mut hi[hi_at..hi_at + span + hi_len]);
+    let width = out.len() / lines;
+    for (i, out) in out.chunks_exact_mut(width).enumerate() {
+        let at = i * stride;
+        interleave(
+            out,
+            &lo[at + lo_at..at + lo_at + lo_len],
+            &hi[at + hi_at..at + hi_at + hi_len],
+            plan.lo_first,
+        );
+    }
+}
+
 /// Interleaves `lo` and `hi` into `out`, `lo`'s first sample first when
 /// `lo_first`, `out.len()` samples in all.
 pub(crate) fn interleave<T: Copy>(out: &mut [T], lo: &[T], hi: &[T], lo_first: bool) {

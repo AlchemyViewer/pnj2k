@@ -109,6 +109,12 @@ enum Others {
 }
 
 impl CompList {
+    /// The bytes a copy of the list holds of its own: the parameters of the
+    /// components it names, the rest shared.
+    pub(crate) fn copy_bytes(&self) -> u64 {
+        (self.named.len() * size_of::<(u16, CompParams)>()) as u64
+    }
+
     /// The number of components.
     pub(crate) fn len(&self) -> usize {
         self.len

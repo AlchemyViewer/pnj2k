@@ -181,6 +181,10 @@ fn run<T: Lane>(tile: &Tile, c: &mut Chain<T>, ops: &Ops<T>, mut each: impl FnMu
 /// Fills a chain's strips with whole subbands: `value(band, i, fold)` gives
 /// sample `i` of band `band`, `fold` the factor the chain folded in.
 fn fill<T: Lane>(c: &mut Chain<T>, unit: f64, value: impl Fn(usize, usize, f64) -> T) {
+    // The levels take their halves from the strips filled here.
+    for lv in &mut c.levels[..c.level_count] {
+        lv.direct = false;
+    }
     let count = 1 + 3 * c.level_count;
     for (k, s) in c.strips[..count].iter_mut().enumerate() {
         let fold = if s.band.step == 0.0 {

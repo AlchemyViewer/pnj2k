@@ -186,58 +186,36 @@ pub(crate) fn across_f32(
     }
     across_f32_steps(level, lo, hi, out, plan);
 }
-
-/// The lines of a level synthesised horizontally at once, each as
-/// [`across_f32`] synthesises a line, in one dispatch: line `i`'s halves are
-/// `lo` and `hi`'s samples `i * half..(i + 1) * half`, and it goes to
-/// `out`'s next `out.len() / lines` samples, the lines as many as `lo`
-/// holds.
-pub(crate) fn across_f32_lines(
+/// A level's lines synthesised horizontally at once in floating point, each
+/// as [`across_f32`] synthesises a line ([`kernels::across_tight`]): their
+/// halves `stride` samples apart in `lo` and `hi`, the lines one after
+/// another in `out`.
+pub(crate) fn across_f32_tight(
     level: Level,
     lo: &mut [f32],
     hi: &mut [f32],
-    half: usize,
+    stride: usize,
     out: &mut [f32],
     plan: &Across,
 ) {
-    let len = out.len() / (lo.len() / half);
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if let Some(avx512) = level.as_avx512()
-        && let Some((l, h)) = plan.sweep(N, half, half, len)
-    {
-        avx512.vectorize(
-            #[inline(always)]
-            || {
-                let lines = lo.chunks_exact(half).zip(hi.chunks_exact(half));
-                for ((lo, hi), out) in lines.zip(out.chunks_exact_mut(len)) {
-                    sweep_f32(avx512, lo, hi, out, l, h, plan.lo_first);
-                }
-            },
-        );
-        return;
-    }
-    dispatch!(level, simd => {
-        let lines = lo.chunks_exact_mut(half).zip(hi.chunks_exact_mut(half));
-        for ((lo, hi), out) in lines.zip(out.chunks_exact_mut(len)) {
-            kernels::across(
-                lo,
-                hi,
-                out,
-                plan,
-                4,
-                #[inline(always)]
-                |s, x, a, b| match s {
-                    0 => step(simd, DELTA, x, a, b),
-                    1 => step(simd, GAMMA, x, a, b),
-                    2 => step(simd, BETA, x, a, b),
-                    _ => step(simd, ALPHA, x, a, b),
-                },
-                |_| {},
-                #[inline(always)]
-                |out, lo, hi, lo_first| interleave(simd, out, lo, hi, lo_first),
-            );
-        }
-    });
+    dispatch!(level, simd => kernels::across_tight(
+        lo,
+        hi,
+        stride,
+        out,
+        plan,
+        4,
+        #[inline(always)]
+        |s, x, a, b| match s {
+            0 => step(simd, DELTA, x, a, b),
+            1 => step(simd, GAMMA, x, a, b),
+            2 => step(simd, BETA, x, a, b),
+            _ => step(simd, ALPHA, x, a, b),
+        },
+        |_| {},
+        #[inline(always)]
+        |out, lo, hi, lo_first| interleave(simd, out, lo, hi, lo_first),
+    ));
 }
 
 /// A line's horizontal synthesis in floating point in one sweep, as
@@ -790,6 +768,68 @@ pub(crate) fn interleave_i16(
     dispatch!(level, simd => interleave16(simd, out, lo, hi, lo_first));
 }
 
+/// A level's lines of the 5/3 in 16 bits synthesised horizontally at once
+/// ([`kernels::across_tight`]): their halves `stride` samples apart in `lo`
+/// and `hi`, the lines one after another in `out`.
+pub(crate) fn across_rev_i16_tight(
+    level: Level,
+    lo: &mut [i16],
+    hi: &mut [i16],
+    stride: usize,
+    out: &mut [i16],
+    plan: &Across,
+) {
+    dispatch!(level, simd => kernels::across_tight(
+        lo,
+        hi,
+        stride,
+        out,
+        plan,
+        2,
+        #[inline(always)]
+        |s, x, a, b| match s {
+            0 => rev_step(simd, true, x, a, b),
+            _ => rev_step(simd, false, x, a, b),
+        },
+        |_| {},
+        #[inline(always)]
+        |out, lo, hi, lo_first| interleave16(simd, out, lo, hi, lo_first),
+    ));
+}
+
+/// A level's lines of the 9/7 in 16-bit fixed point synthesised
+/// horizontally at once, each as [`across_fix`] synthesises a line
+/// ([`kernels::across_tight`]): their halves `stride` samples apart in `lo`
+/// and `hi`, the lines one after another in `out`.
+pub(crate) fn across_fix_tight(
+    level: Level,
+    lo: &mut [i16],
+    hi: &mut [i16],
+    stride: usize,
+    out: &mut [i16],
+    plan: &Across,
+) {
+    dispatch!(level, simd => kernels::across_tight(
+        lo,
+        hi,
+        stride,
+        out,
+        plan,
+        4,
+        #[inline(always)]
+        |s, x, a, b| match s {
+            0 => fix_step(simd, Lift::Delta, x, a, b),
+            1 => fix_step(simd, Lift::Gamma, x, a, b),
+            2 => fix_step(simd, Lift::Beta, x, a, b),
+            _ => fix_step(simd, Lift::Alpha, x, a, b),
+        },
+        #[inline(always)]
+        |x| double16(simd, x),
+        #[inline(always)]
+        |out, lo, hi, lo_first| interleave16(simd, out, lo, hi, lo_first),
+    ));
+}
+
 /// A line of the 5/3 in 16 bits synthesised horizontally
 /// ([`kernels::across`]): its two steps and the interleaving of its halves.
 pub(crate) fn across_rev_i16(
@@ -815,43 +855,6 @@ pub(crate) fn across_rev_i16(
         |out, lo, hi, lo_first| interleave16(simd, out, lo, hi, lo_first),
     ));
 }
-
-/// The lines of a level synthesised horizontally at once, each as
-/// [`across_rev_i16`] synthesises a line, in one dispatch: line `i`'s halves are
-/// `lo` and `hi`'s samples `i * half..(i + 1) * half`, and it goes to
-/// `out`'s next `out.len() / lines` samples, the lines as many as `lo`
-/// holds.
-pub(crate) fn across_rev_i16_lines(
-    level: Level,
-    lo: &mut [i16],
-    hi: &mut [i16],
-    half: usize,
-    out: &mut [i16],
-    plan: &Across,
-) {
-    let len = out.len() / (lo.len() / half);
-    dispatch!(level, simd => {
-        let lines = lo.chunks_exact_mut(half).zip(hi.chunks_exact_mut(half));
-        for ((lo, hi), out) in lines.zip(out.chunks_exact_mut(len)) {
-            kernels::across(
-                lo,
-                hi,
-                out,
-                plan,
-                2,
-                #[inline(always)]
-                |s, x, a, b| match s {
-                    0 => rev_step(simd, true, x, a, b),
-                    _ => rev_step(simd, false, x, a, b),
-                },
-                |_| {},
-                #[inline(always)]
-                |out, lo, hi, lo_first| interleave16(simd, out, lo, hi, lo_first),
-            );
-        }
-    });
-}
-
 /// A line of the 9/7 in 16-bit fixed point synthesised horizontally, the
 /// samples [`kernels::across`] gives: in one sweep ([`sweep_fix`]) at
 /// AVX-512, where the halves hold what a sweep reads ([`Across::sweep`]),
@@ -882,61 +885,6 @@ pub(crate) fn across_fix(
     }
     across_fix_steps(level, lo, hi, out, plan);
 }
-
-/// The lines of a level synthesised horizontally at once, each as
-/// [`across_fix`] synthesises a line, in one dispatch: line `i`'s halves are
-/// `lo` and `hi`'s samples `i * half..(i + 1) * half`, and it goes to
-/// `out`'s next `out.len() / lines` samples, the lines as many as `lo`
-/// holds.
-pub(crate) fn across_fix_lines(
-    level: Level,
-    lo: &mut [i16],
-    hi: &mut [i16],
-    half: usize,
-    out: &mut [i16],
-    plan: &Across,
-) {
-    let len = out.len() / (lo.len() / half);
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if let Some(avx512) = level.as_avx512()
-        && let Some((l, h)) = plan.sweep(W, half, half, len)
-    {
-        avx512.vectorize(
-            #[inline(always)]
-            || {
-                let lines = lo.chunks_exact(half).zip(hi.chunks_exact(half));
-                for ((lo, hi), out) in lines.zip(out.chunks_exact_mut(len)) {
-                    sweep_fix(avx512, lo, hi, out, l, h, plan.lo_first);
-                }
-            },
-        );
-        return;
-    }
-    dispatch!(level, simd => {
-        let lines = lo.chunks_exact_mut(half).zip(hi.chunks_exact_mut(half));
-        for ((lo, hi), out) in lines.zip(out.chunks_exact_mut(len)) {
-            kernels::across(
-                lo,
-                hi,
-                out,
-                plan,
-                4,
-                #[inline(always)]
-                |s, x, a, b| match s {
-                    0 => fix_step(simd, Lift::Delta, x, a, b),
-                    1 => fix_step(simd, Lift::Gamma, x, a, b),
-                    2 => fix_step(simd, Lift::Beta, x, a, b),
-                    _ => fix_step(simd, Lift::Alpha, x, a, b),
-                },
-                #[inline(always)]
-                |x| double16(simd, x),
-                #[inline(always)]
-                |out, lo, hi, lo_first| interleave16(simd, out, lo, hi, lo_first),
-            );
-        }
-    });
-}
-
 /// A line's horizontal synthesis in one sweep: the four steps, the odd
 /// samples doubled back and the interleaving, [`W`] pairs of samples at a
 /// time, each sample read once and each result written once.
