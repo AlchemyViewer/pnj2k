@@ -244,9 +244,9 @@ as written.
   Profile 1
   (`Profile`), refusing what breaks them; regions of interest by maxshift
   (`Roi`), their shift held to 37 in an HTJ2K codestream as T.814 A.5
-  has it, whatever its profile; component registration; comments written in Latin-9, an
-  empty one writing no segment, since a COM marker segment holds at
-  least a byte (T.800 Table A.43); and JP2
+  has it, whatever its profile; component registration; comments
+  written in Latin-9, an empty one writing no segment, since a COM
+  marker segment holds at least a byte (T.800 Table A.43); and JP2
   files (`Jp2`, `EncodeParamsBuilder::jp2`), their headers built from the JP2
   reader's types. Parameters outside Part 1's limits are refused with
   `Error::InvalidParameter`, and so are parameters that ask memory or work
@@ -257,8 +257,10 @@ as written.
   magnitudes of its largest code-block is `Error::OutOfMemory`.
 - Quality layer byte targets count codestream headers and packet data.
   Required headers, empty packets or earlier layers can exceed a target;
-  JP2 boxes are additional. Passes are cut at exact lengths and allocated
-  by weighted distortion over every tile, or tile by tile; a quality cap
+  JP2 boxes are additional. Passes are cut at exact lengths, those of
+  the arithmetic coder never ending with 0xFF (T.800 D.4.2), and
+  allocated by weighted distortion over every tile, or tile by tile; a
+  quality cap
   for a caller to set (`EncodeParamsBuilder::quality_cap`), which no
   preset has, and which is colour's and leaves an image's alpha, the
   second component of two or the fourth of four, its passes up to each

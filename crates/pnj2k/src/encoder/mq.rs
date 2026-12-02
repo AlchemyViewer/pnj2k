@@ -310,7 +310,10 @@ pub(crate) fn raw_lengths(segment: &[u8], marks: &[u32], lens: &mut Vec<u32>) {
 /// carry into the byte after an 0xFF lands in its stuffed bit, which the 1
 /// bits after a prefix ending at the 0xFF do not reach. Trailing 0xFF
 /// bytes, and 0xFF 0x7F pairs, never count: the 1 bits they hold are what
-/// the decoder reads anyway.
+/// the decoder reads anyway. The search starts eight bytes below the byte
+/// held, and a run of such bytes may reach further down than that, so
+/// what it finds is cut back past them ([`trim_ones`]): a terminated
+/// segment never ends with 0xFF (T.800 D.4.2).
 pub(crate) fn pass_lengths(codeword: &[u8], snaps: &[Snapshot], lens: &mut Vec<u32>) {
     lens.clear();
     // Each byte's least significant bit, as a power of two below one: a
@@ -337,9 +340,27 @@ pub(crate) fn pass_lengths(codeword: &[u8], snaps: &[Snapshot], lens: &mut Vec<u
                 break;
             }
         }
+        let len = trim_ones(codeword, len, prev);
         lens.push(len as u32);
         prev = len;
     }
+}
+
+/// `len` less the bytes at its end, down to `floor`, that hold 1 bits
+/// alone: 0xFF, and 0x7F after it, whose top bit is the stuffed 0. A
+/// decoder reads 1 bits past a prefix (T.800 D.4.1), so a prefix without
+/// them decodes all it did with them. `floor` is the last pass's length,
+/// itself trimmed, so the length is no less than it and ends with no
+/// 0xFF.
+fn trim_ones(cw: &[u8], mut len: usize, floor: usize) -> usize {
+    while len > floor {
+        match cw[len - 1] {
+            0xFF => len -= 1,
+            0x7F if len - 1 > floor && cw[len - 2] == 0xFF => len -= 2,
+            _ => break,
+        }
+    }
+    len
 }
 
 /// Whether the first `len` bytes of `cw`, followed by 1 bits, decode every
@@ -460,6 +481,46 @@ mod tests {
                     assert_eq!(dec.decode(&mut cx[label]), bit, "decision {i}");
                 }
             }
+        }
+    }
+
+    /// Decisions that each take the upper sub-interval leave the top of the
+    /// interval where it was, so the codeword runs on in 1 bits: 0xFF, and
+    /// 0x7F after it. A pass that ends far into the run needs no byte of
+    /// it, since a decoder reads 1 bits past a prefix (D.4.1), and is given
+    /// a length that never ends with 0xFF, which a terminated segment does
+    /// not send (D.4.2), however far below the byte the encoder held the
+    /// run begins.
+    #[test]
+    fn a_run_of_ones_leaves_no_length_ending_with_ff() {
+        let mut out = Vec::new();
+        let mut enc = MqEncoder::new(&out);
+        // The uniform context, which keeps its state.
+        let mut cx = Cx::of(46 << 1);
+        let (mut symbols, mut snaps, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..800 {
+            let upper = enc.a - cx.qe() >= cx.qe();
+            let d = cx.mps() ^ u32::from(!upper);
+            enc.encode(&mut out, &mut cx, d);
+            symbols.push((2, d == 1));
+            if i % 7 == 6 {
+                snaps.push(enc.snapshot(&out));
+                ends.push(i + 1);
+            }
+        }
+        enc.flush(&mut out);
+        let ones = out.windows(2).filter(|w| w == &[0xFF, 0x7F]).count();
+        assert!(
+            ones > 40,
+            "{ones} pairs of 0xFF 0x7F in {} bytes",
+            out.len()
+        );
+        let mut lens = Vec::new();
+        pass_lengths(&out, &snaps, &mut lens);
+        for (k, (&len, &end)) in lens.iter().zip(&ends).enumerate() {
+            let len = len as usize;
+            assert!(len == 0 || out[len - 1] != 0xFF, "pass {k} of {len} bytes");
+            assert!(decodes(&out[..len], &symbols[..end]), "pass {k} at {len}");
         }
     }
 
