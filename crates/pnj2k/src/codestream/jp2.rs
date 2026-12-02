@@ -874,7 +874,8 @@ fn colours(h: &Jp2Header) -> usize {
 /// Checks channel definitions against T.800 I.5.3.6: every channel index
 /// must exist, every channel must be defined, and every colour must have
 /// an associated colour channel. Distinct channels cannot share a type
-/// and association unless either field is unspecified.
+/// and association unless either field is unspecified, and no colour has
+/// two opacity channels, of either kind, its own or the whole image's.
 ///
 /// A JPH file's channels may share them (T.814 D.6.2), as the channels of
 /// one colour of a Bayer pattern do, but it has one opacity channel at
@@ -920,8 +921,37 @@ fn channels_allowed(
         pairs
             .windows(2)
             .all(|w| (w[0].0, w[0].1) != (w[1].0, w[1].1) || w[0].2 == w[1].2)
+            && one_opacity(defs)
     };
     defined.iter().all(|&d| d) && (1..=colours).all(colour) && apart
+}
+
+/// Whether each colour of channel definitions `defs` has "either exactly
+/// one opacity channel, exactly one pre-multiplied opacity channel, or
+/// neither" (T.800 I.5.3.6). One of the whole image goes with every
+/// colour (Table I.17), and a channel described for several colours, or
+/// twice alike, is one channel.
+fn one_opacity(defs: &[ChannelDefinition]) -> bool {
+    let opacity = [
+        ChannelDefinition::OPACITY,
+        ChannelDefinition::PREMULTIPLIED_OPACITY,
+    ];
+    let opacities: Vec<&ChannelDefinition> =
+        defs.iter().filter(|d| opacity.contains(&d.kind)).collect();
+    opacities
+        .iter()
+        .map(|d| d.association)
+        .filter(|&a| a != ChannelDefinition::NO_ASSOCIATION)
+        .all(|a| {
+            let mut with: Vec<u16> = opacities
+                .iter()
+                .filter(|d| d.association == ChannelDefinition::WHOLE_IMAGE || d.association == a)
+                .map(|d| d.channel)
+                .collect();
+            with.sort_unstable();
+            with.dedup();
+            with.len() <= 1
+        })
 }
 
 /// Reads a resolution box's capture and display resolution boxes. They
@@ -2110,6 +2140,44 @@ mod tests {
             "{got:?}"
         );
         strict(&through(false));
+    }
+
+    /// "There shall be either exactly one opacity channel, exactly one
+    /// pre-multiplied opacity channel, or neither associated with a single
+    /// colour channel in an image" (T.800 I.5.3.6): an RGB file of two
+    /// opacity channels for one colour, its own or the whole image's, is
+    /// warned of (`InvalidBox`, of the channel definition box) and refused
+    /// in strict mode. Each colour may have its own, and one channel may be
+    /// the opacity of several.
+    #[test]
+    fn a_colour_has_one_opacity_channel_at_most() {
+        let cs = lossless(&samples(5), 8, 5);
+        let colours = [(0, 0, 1), (1, 0, 2), (2, 0, 3)];
+        let file = |extra: &[(u16, u16, u16)]| {
+            let defs = [&colours[..], extra].concat();
+            jp2(&[ihdr(5), boxed(b"colr", &SRGB), cdef(&defs)], &cs)
+        };
+        for extra in [
+            &[(3, 1, 0), (4, 2, 0)][..],
+            &[(3, 1, 1), (4, 2, 1)],
+            &[(3, 2, 3), (4, 1, 0)],
+            &[(3, 1, 0), (4, 1, 2)],
+        ] {
+            let f = file(extra);
+            let invalid = Warning::InvalidBox {
+                kind: *b"cdef",
+                offset: f.windows(4).position(|w| w == b"cdef").unwrap() - 4,
+            };
+            assert_eq!(warned(&f), (vec![invalid], true), "{extra:?}");
+        }
+        for extra in [
+            &[(3, 1, 1), (4, 2, 2)][..],
+            &[(3, 1, 3), (4, 1, 2)],
+            &[(3, 1, 1), (3, 1, 2), (4, 2, 3)],
+            &[(3, 2, 0), (4, 65535, 65535)],
+        ] {
+            strict(&file(extra));
+        }
     }
 
     /// An HTJ2K codestream of `px`, as [`lossless`] makes one.

@@ -448,7 +448,9 @@ In lenient mode:
   planes, or of components named, does not apply it. A channel definition box must name only the image's
   channels, and each of them; give each colour of the colour space a
   channel, where the decoder knows the colour space; and give no two
-  channels one type and association, but where either is unspecified.
+  channels one type and association, but where either is unspecified;
+  nor a colour two opacity channels of either kind, its own or the whole
+  image's, which goes with every colour (Table I.17).
   The image is decoded as SIZ gives it, the definitions are read as they
   are, and a definition of a channel the image lacks is ignored.
 

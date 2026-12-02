@@ -137,8 +137,8 @@ as written.
   names a component or palette column the file does not have, a channel
   definition box that T.800 I.5.3.6 does not allow, and a colour
   specification of sRGB, greyscale or sYCC over signed colour channels
-  (Table I.10), or channel definitions of signed opacity (Table I.16),
-  are warned of too (`Warning::InvalidBox`;
+  (Table I.10), or channel definitions of signed opacity (Table I.16) or
+  of two opacity channels for one colour (I.5.3.6), are warned of too (`Warning::InvalidBox`;
   `PNJ2K_WARNING_INVALID_BOX` in C).
 - Vector kernels for SSE2 to AVX-512, NEON and WebAssembly simd128 through
   `fearless_simd`, chosen at run time, each giving what its scalar form
