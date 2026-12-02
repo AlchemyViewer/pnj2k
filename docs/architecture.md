@@ -1051,7 +1051,12 @@ a precinct's tag tree needs. Asked for several sets, a later layer adds
 the refinement passes a block's set lacks or sends another set whole,
 after passes of no bytes for those between, and a block's first packet
 gives the sets its own skips as placeholder passes, since its tag tree
-cannot wait to learn them.
+cannot wait to learn them. Under a profile it does so whatever the
+sets: the codestream names the profile in CPF, which makes it one a
+Part 1 codestream of the profile transcodes to (T.814 A.6, 8.8), each
+packet holding the passes of the Part 1 packet, so a block's zero
+bit-planes are its own and the passes above its set are there, as
+placeholders.
 
 `write.rs` declares the codestream: bit 14 of Rsiz, a CAP marker segment
 whose Ccap15 says which of T.814 clause 8's sets it is in and bounds its

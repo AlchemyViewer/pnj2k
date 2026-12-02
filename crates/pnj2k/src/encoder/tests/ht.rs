@@ -390,8 +390,10 @@ fn ht_layers_meet_their_psnr() {
 
 /// HT code-blocks under a profile: Rsiz says Part 15 alone, and a CPF
 /// marker segment after CAP names the profile as that of the Part 1
-/// codestream this one corresponds to (T.814 A.6). The profile's
-/// restrictions hold all the same.
+/// codestream this one corresponds to (T.814 A.6), whose passes its
+/// packets hold, placeholders among them
+/// (`a_cpf_codestream_gives_its_part_1_codestreams_zero_bit_planes`). The
+/// profile's restrictions hold all the same.
 #[test]
 fn ht_under_a_profile_names_it_in_cpf() {
     let (w, h) = (128u32, 128u32);
@@ -440,6 +442,133 @@ fn ht_under_a_profile_names_it_in_cpf() {
         let params = b.profile(Profile::Zero).build().unwrap();
         let refused = Encoder::new(params).encode(&image).unwrap_err();
         assert!(matches!(refused, crate::Error::InvalidParameter(_)));
+    }
+}
+
+/// Bits of a packet header, most significant first: a byte after 0xFF
+/// holds seven, under a stuffed 0 (T.800 B.10.1).
+struct HeaderBits<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    left: u32,
+}
+
+impl HeaderBits<'_> {
+    fn bit(&mut self) -> u32 {
+        if self.left == 0 {
+            self.left = if self.bytes[self.at] == 0xFF { 7 } else { 8 };
+            self.at += 1;
+        }
+        self.left -= 1;
+        u32::from(self.bytes[self.at] >> self.left & 1)
+    }
+
+    fn bits(&mut self, n: u32) -> u32 {
+        (0..n).fold(0, |v, _| v << 1 | self.bit())
+    }
+
+    /// The number of coding passes (Table B.4).
+    fn passes(&mut self) -> u32 {
+        if self.bit() == 0 {
+            return 1;
+        }
+        if self.bit() == 0 {
+            return 2;
+        }
+        match self.bits(2) {
+            3 => match self.bits(5) {
+                31 => 37 + self.bits(7),
+                v => 6 + v,
+            },
+            v => 3 + v,
+        }
+    }
+}
+
+/// The zero bit-planes and coding passes that the first packet to include
+/// it gives the one code-block of `bytes`: a codestream of one tile-part,
+/// one component, resolution, precinct and code-block, and packet headers
+/// in the packets, with no SOP or EPH.
+fn first_block(bytes: &[u8]) -> (u32, u32) {
+    let mut at = 2;
+    while bytes[at..at + 2] != [0xFF, 0x90] {
+        at += 2 + usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+    }
+    assert_eq!(bytes[at + 12..at + 14], [0xFF, 0x93], "SOD after SOT");
+    at += 14;
+    // The inclusion tag tree's one node, and the least its value may be.
+    let mut least = 0;
+    for layer in 0.. {
+        let mut b = HeaderBits {
+            bytes: &bytes[at..],
+            at: 0,
+            left: 8,
+        };
+        if b.bit() == 0 {
+            // An empty packet: its header is a byte.
+            at += 1;
+            continue;
+        }
+        while least <= layer {
+            if b.bit() == 1 {
+                let mut zero = 0;
+                while b.bit() == 0 {
+                    zero += 1;
+                }
+                return (zero, b.passes());
+            }
+            least += 1;
+        }
+        panic!("packet {layer} holds no code-block");
+    }
+    unreachable!()
+}
+
+/// An HTJ2K codestream that names a corresponding profile in CPF is one a
+/// Part 1 codestream of that profile transcodes to (T.814 A.6), each of
+/// whose packets holds the passes the Part 1 codestream's does (8.8). So
+/// a code-block's zero bit-planes are its own, as its Part 1 code-block's
+/// are, and its first packet holds the passes above its HT set as
+/// placeholders (B.1), whether it is written with one set or several, in
+/// one layer or more.
+#[test]
+fn a_cpf_codestream_gives_its_part_1_codestreams_zero_bit_planes() {
+    let (w, h) = (32u32, 32u32);
+    let px = texture(w, h, 1, 8);
+    let image = ImageRef::new(&px, w, h, w as usize, 1);
+    for profile in [Profile::Zero, Profile::One] {
+        let encode = |style: BlockStyle, sets: HtSets, layers: &[Layer]| {
+            let params = EncodeParams::builder()
+                .reversible(true)
+                .levels(0)
+                .code_blocks(32, 32)
+                .block_style(style)
+                .ht_sets(sets)
+                .layers(layers)
+                .profile(profile)
+                .build()
+                .unwrap();
+            Encoder::new(params).encode(&image).unwrap()
+        };
+        let all = [Layer::All];
+        let (zero, passes) = first_block(&encode(BlockStyle::NONE, HtSets::Single, &all));
+        assert!(passes > 3, "{passes} passes of Part 1");
+        for sets in [HtSets::Single, HtSets::Multiple] {
+            for layers in [&all[..], &[Layer::Bytes(300), Layer::All]] {
+                let at = format!("{profile:?}, {sets:?}, {layers:?}");
+                let bytes = encode(BlockStyle::HT, sets, layers);
+                assert!(segment(&bytes, [0xFF, 0x59]).is_some(), "{at}: CPF");
+                let (z, n) = first_block(&bytes);
+                assert_eq!(z, zero, "{at}: zero bit-planes");
+                // In one layer of every pass the set lies at the foot of
+                // the block, past every plane but its last or two.
+                if layers.len() == 1 {
+                    assert!(n + 2 >= passes && n <= passes, "{at}: {n} passes");
+                }
+                let (out, ..) = decode_all(&bytes, 0);
+                assert_eq!(out, px, "{at}");
+            }
+        }
     }
 }
 

@@ -1061,7 +1061,10 @@ pub enum pnj2k_ht_sets {
     ///
     /// The last layer is as good as one layer of its size, and a layer before
     /// it holds the code-blocks most worth their bytes and nothing of the
-    /// rest. Every HTJ2K decoder reads it.
+    /// rest. Every HTJ2K decoder reads it, but for one under Profile 0 or 1,
+    /// whose code-blocks' first packets give the bit-planes above their sets
+    /// as placeholder passes (T.814 8.8), which OpenJPEG 2.5.4 does not
+    /// read.
     PNJ2K_HT_SETS_SINGLE = 0,
     /// A layer may add refinement passes to a code-block's HT set, or send
     /// another set.

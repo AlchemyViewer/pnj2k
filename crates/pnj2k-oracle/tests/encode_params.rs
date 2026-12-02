@@ -44,6 +44,11 @@ proptest! {
         // holds more passes than a set's three: the cases write one set to
         // a code-block, however many their layers.)
         prop_assume!(!c.ht_roi);
+        // Nor one whose first packet holds placeholder passes before its
+        // HT set, as one under a profile does, the codestream naming it in
+        // CPF (T.814 B.1, 8.8): it takes them for passes of the set, and
+        // fails the block ("segment too long").
+        prop_assume!(!c.ht_cpf);
         let bytes = c.encode_valid()?;
         // Nor does it take a tile-part with no bytes after SOD, as packed
         // packet headers leave one whose packets are all empty.

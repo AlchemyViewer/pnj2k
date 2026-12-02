@@ -218,7 +218,9 @@ as written.
   how: each code-block's one set whole in one layer, which every decoder
   reads, or sets added layer by layer. The codestream is declared an
   HTJ2K one, names a profile it is given as the one it corresponds to
-  (CPF), and a JP2 header around it makes a JPH file.
+  (CPF), whose packets then hold the passes of the Part 1 codestream's,
+  a code-block's bit-planes above its HT set as placeholder passes, as
+  T.814 8.8 has them; and a JP2 header around it makes a JPH file.
 
 - `Encoder` and `EncodeParams`: an encoder for every parameter Part 1
   lets an encoder choose, from interleaved 8-bit pixels (`ImageRef`,

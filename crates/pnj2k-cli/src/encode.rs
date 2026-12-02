@@ -184,7 +184,8 @@ pub(crate) struct EncodeArgs {
     #[arg(long)]
     ppt: bool,
     /// Declare Profile 0 or 1, and refuse what breaks it. An HTJ2K
-    /// codestream names it as the profile it corresponds to (CPF).
+    /// codestream names it as the profile it corresponds to (CPF), its
+    /// bit-planes above each HT set written as placeholder passes.
     #[arg(long, value_name = "N", value_parser = parse_profile)]
     profile: Option<Profile>,
     /// Component registration offsets (CRG), in 65,536ths of a sample:

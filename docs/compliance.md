@@ -291,6 +291,7 @@ leaves the image as it is, and otherwise refuses the parameters with
 | An empty comment | writes no COM marker segment for it | T.800 Table A.43: Lcom is 5 to 65,535, so a segment holds Rcom and at least a byte of comment |
 | A region of interest whose shift passes 37, where any component's code-blocks are HT ones | refuses it | T.814 A.5: SPrgn is at most 37 in an HTJ2K codestream, whatever its profile |
 | RPCL or PCRL, as the progression or in a progression change, over an image a component of which is sampled other than a power of two apart on either axis | refuses it | T.800 B.12.1.3 ("must") and B.12.1.4 ("shall"): XRsiz and YRsiz are powers of two for each component |
+| HT code-blocks under Profile 0 or 1 written with one HT set (`HtSets::Single`), or in one layer | writes each code-block's own zero bit-planes and the bit-planes above its set as placeholder passes, as with several sets over several layers, rather than counting them with its zero bit-planes | T.814 A.6 and 8.8: a codestream with a CPF marker segment holds in each packet the passes the Part 1 codestream of the profile does |
 
 ### What OpenJPEG misreads
 
@@ -307,12 +308,14 @@ test draws, which its twin passes over:
 | Code-blocks of more than 30 bit-planes with the region of interest's shift | refuses them | Part 1 bounds the shift at 255 (37 in Profiles 0 and 1) |
 | Samples of more than 16 bits | holds them in 32 bits, its 9/7 in `f32` | Part 1 takes up to 38 bits |
 | HT code-blocks a region of interest shifts | refuses them | T.814 A.5 allows a shift of up to 37 |
+| HT code-blocks under Profile 0 or 1, whose first packets hold placeholder passes before their HT sets | takes them for passes of the set and fails the block ("segment too long") | T.814 B.1 puts placeholder passes before a block's first set, and 8.8 has a codestream with CPF give them |
 
 Of an HT code-block, OpenJPEG reads one HT set, from one packet: it
 refuses a code-block of more passes than a set's three, and takes a
 refinement pass that a later packet brings for more of the cleanup
 segment. The cases write each code-block's one HT set whole in one layer
-(`HtSets::Single`), which it reads; OpenJPH reads one quality layer, and
+(`HtSets::Single`), which it reads where no profile adds placeholder
+passes before it; OpenJPH reads one quality layer, and
 the HTJ2K reference software one set of a code-block. A codestream of
 several sets to a code-block (`HtSets::Multiple`) has been decoded by
 pnj2k alone.
