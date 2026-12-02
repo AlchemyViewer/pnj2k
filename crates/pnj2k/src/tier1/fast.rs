@@ -743,6 +743,13 @@ fn pass(k: u32, planes: u32) -> (Kind, u32) {
 /// Column `x`'s row `r` is the word's sample `4x + r`.
 pub(crate) const GROUP: usize = 16;
 
+/// The most groups a block runs its passes in place in
+/// ([`Block::pass_here`]): a pass of a block of a few groups, as the low
+/// resolutions of a small texture or of a prefix have, makes few
+/// decisions, and a call to it and the list its refinement makes at the
+/// machine's best cost as much as they do. 16 by 16 samples and smaller.
+const IN_PLACE: usize = 4;
+
 /// A stripe's groups in a map, with one of padding before and after.
 pub(crate) const PITCH: usize = MAX_SIDE as usize / GROUP + 2;
 
@@ -1142,12 +1149,17 @@ impl Block<'_> {
                 marker |= holds_marker(own);
             } else {
                 let (mut mq, mut d) = Mq::new(bytes);
+                let small = self.stripes * self.w.div_ceil(GROUP) <= IN_PLACE;
                 while k < end {
                     if k >= limit || raw(k) {
                         stopped = true;
                         break;
                     }
-                    self.pass(simd, k, planes, &mut mq, &mut d, &mut cx);
+                    if small {
+                        self.pass_here(simd, k, planes, &mut mq, &mut d, &mut cx);
+                    } else {
+                        self.pass(simd, k, planes, &mut mq, &mut d, &mut cx);
+                    }
                     k += 1;
                 }
                 let unread = holds_marker(&own[mq.examined().min(own.len())..]);
@@ -1222,6 +1234,34 @@ impl Block<'_> {
         }
     }
 
+    /// Decodes pass `k` as [`pass`](Self::pass) does, in the function the
+    /// passes loop is in, for a block of at most [`IN_PLACE`] groups: each
+    /// kind's body is inlined here rather than called, and the refinement
+    /// list made at the passes' level.
+    #[inline(always)]
+    fn pass_here<S: Simd>(
+        &mut self,
+        simd: S,
+        k: u32,
+        planes: u32,
+        mq: &mut Mq<'_>,
+        reg: &mut Reg,
+        cx: &mut [Cx; 19],
+    ) {
+        let (kind, plane) = pass(k, planes);
+        match kind {
+            Kind::Significance => {
+                self.mag = 3 << plane;
+                self.significance_body(mq, reg, cx);
+            }
+            Kind::Refinement => self.refinement_body(simd, true, plane, mq, reg, cx),
+            Kind::Cleanup => {
+                self.mag = 3 << plane;
+                self.cleanup_body(simd, mq, reg, cx);
+            }
+        }
+    }
+
     /// A significance propagation pass of the arithmetic decoder.
     #[inline(never)]
     fn significance_pass<S: Simd>(
@@ -1233,17 +1273,21 @@ impl Block<'_> {
     ) {
         simd.vectorize(
             #[inline(always)]
-            || {
-                let mut d = *reg;
-                let mut by = Arithmetic { mq, d: &mut d, cx };
-                for s in 0..self.stripes {
-                    for x in (0..self.w).step_by(GROUP) {
-                        self.significance(&mut by, s, x);
-                    }
-                }
-                *reg = d;
-            },
+            || self.significance_body(mq, reg, cx),
         );
+    }
+
+    /// The body of [`significance_pass`](Self::significance_pass).
+    #[inline(always)]
+    fn significance_body(&mut self, mq: &mut Mq<'_>, reg: &mut Reg, cx: &mut [Cx; 19]) {
+        let mut d = *reg;
+        let mut by = Arithmetic { mq, d: &mut d, cx };
+        for s in 0..self.stripes {
+            for x in (0..self.w).step_by(GROUP) {
+                self.significance(&mut by, s, x);
+            }
+        }
+        *reg = d;
     }
 
     /// A magnitude refinement pass of the arithmetic decoder, in plane
@@ -1260,20 +1304,33 @@ impl Block<'_> {
     ) {
         simd.vectorize(
             #[inline(always)]
-            || {
-                let mut d = *reg;
-                if let Some(n) = self.listed(simd) {
-                    self.refine(mq, &mut d, cx, plane, n);
-                } else {
-                    for s in 0..self.stripes {
-                        for x in (0..self.w).step_by(GROUP) {
-                            self.refinement(mq, &mut d, cx, plane, s, x);
-                        }
-                    }
-                }
-                *reg = d;
-            },
+            || self.refinement_body(simd, false, plane, mq, reg, cx),
         );
+    }
+
+    /// The body of [`refinement_pass`](Self::refinement_pass); a `small`
+    /// block's list made at the passes' level, in place.
+    #[inline(always)]
+    fn refinement_body<S: Simd>(
+        &mut self,
+        simd: S,
+        small: bool,
+        plane: u32,
+        mq: &mut Mq<'_>,
+        reg: &mut Reg,
+        cx: &mut [Cx; 19],
+    ) {
+        let mut d = *reg;
+        if let Some(n) = self.listed(simd, small) {
+            self.refine(mq, &mut d, cx, plane, n);
+        } else {
+            for s in 0..self.stripes {
+                for x in (0..self.w).step_by(GROUP) {
+                    self.refinement(mq, &mut d, cx, plane, s, x);
+                }
+            }
+        }
+        *reg = d;
     }
 
     /// Lists the samples a refinement pass takes, giving how many, and
@@ -1286,15 +1343,17 @@ impl Block<'_> {
     /// from a map word's lowest bit, which is its group's last sample, so
     /// closing a group's entries up leaves them last to first, and the
     /// groups are taken last to first to match. The first entry is one
-    /// more for the pass to read past its last sample, and not use.
+    /// more for the pass to read past its last sample, and not use. A
+    /// `small` block's list is made at the passes' level: a call to the
+    /// machine's best costs more than its few groups' list.
     #[inline(always)]
-    fn listed<S: Simd>(&mut self, simd: S) -> Option<usize> {
+    fn listed<S: Simd>(&mut self, simd: S, small: bool) -> Option<usize> {
         if !lists(simd.level()) {
             return None;
         }
         self.list[0] = 0;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if let Some(avx512) = self.best.as_avx512() {
+        if !small && let Some(avx512) = self.best.as_avx512() {
             return Some(self.list_at(avx512));
         }
         Some(self.list_by_table(simd))
@@ -1465,29 +1524,38 @@ impl Block<'_> {
     ) {
         simd.vectorize(
             #[inline(always)]
-            || {
-                let mut d = *reg;
-                // The block's columns.
-                let all = u64::MAX >> (64 - self.w);
-                for s in 0..self.stripes {
-                    // The columns empty as the stripe starts. Decoding a
-                    // column changes, of the columns after it in its
-                    // stripe, only the next, so a run of them ahead of the
-                    // column being decoded is as it was.
-                    let empty = self.empty(simd, s) & all;
-                    // The first column no run has taken: a run from the
-                    // stripe's first column is taken before any group is
-                    // looked at, and a group it took whole is passed by.
-                    let mut from = d.run(cx[CTX_RUN], empty.trailing_ones());
-                    for x in (0..self.w).step_by(GROUP) {
-                        if from < x + GROUP {
-                            from = self.cleanup(mq, &mut d, cx, s, x, empty, from);
-                        }
-                    }
-                }
-                *reg = d;
-            },
+            || self.cleanup_body(simd, mq, reg, cx),
         );
+    }
+
+    /// The body of [`cleanup_pass`](Self::cleanup_pass).
+    #[inline(always)]
+    fn cleanup_body<S: Simd>(
+        &mut self,
+        simd: S,
+        mq: &mut Mq<'_>,
+        reg: &mut Reg,
+        cx: &mut [Cx; 19],
+    ) {
+        let mut d = *reg;
+        // The block's columns.
+        let all = u64::MAX >> (64 - self.w);
+        for s in 0..self.stripes {
+            // The columns empty as the stripe starts. Decoding a column
+            // changes, of the columns after it in its stripe, only the next,
+            // so a run of them ahead of the column being decoded is as it was.
+            let empty = self.empty(simd, s) & all;
+            // The first column no run has taken: a run from the stripe's
+            // first column is taken before any group is looked at, and a
+            // group it took whole is passed by.
+            let mut from = d.run(cx[CTX_RUN], empty.trailing_ones());
+            for x in (0..self.w).step_by(GROUP) {
+                if from < x + GROUP {
+                    from = self.cleanup(mq, &mut d, cx, s, x, empty, from);
+                }
+            }
+        }
+        *reg = d;
     }
 
     /// The columns of stripe `s` whose words are empty, from its words 16

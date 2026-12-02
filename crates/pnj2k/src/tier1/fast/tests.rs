@@ -388,7 +388,7 @@ proptest! {
             }
         }
         let after: [u64; MAP] = std::array::from_fn(|k| refined[k] | (sig[k] & !coded[k]));
-        for level in levels() {
+        for (level, small) in levels().into_iter().flat_map(|l| [(l, false), (l, true)]) {
             let mut list = vec![0xFFFFu16; entries(w, h)];
             let mut b = Block {
                 words: &mut [],
@@ -406,7 +406,7 @@ proptest! {
                 coded,
                 refined,
             };
-            let listed = dispatch!(passes_level(level), simd => b.listed(simd));
+            let listed = dispatch!(passes_level(level), simd => b.listed(simd, small));
             let Some(n) = listed else {
                 prop_assert!(!lists(passes_level(level)), "no list at {:?}", level);
                 continue;
