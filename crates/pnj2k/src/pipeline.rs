@@ -221,7 +221,10 @@ pub(crate) static REV_I32: Ops<i32> = Ops {
                 _ => kernels::rev_predict_i32(x, a, b),
             },
             |_| {},
-            kernels::interleave,
+            |out, lo, hi, (l, h), first| {
+                let width = l + h;
+                kernels::interleave(&mut out[..width], &lo[..l], &hi[..h], first);
+            },
         );
     },
     sample: sample_rev_i32,
@@ -1351,15 +1354,21 @@ impl<T: Lane> Level<T> {
                 self.below_factor,
             );
         }
-        for (lo, hi) in self.lo_lines[..lines * half]
-            .chunks_exact_mut(half)
-            .zip(self.hi_lines[..lines * half].chunks_exact_mut(half))
+        // Each margin sample down every line at once: the lines are alike,
+        // and each takes the same moves in the same order as one at a time.
+        let halves = [
+            &mut self.lo_lines[..lines * half],
+            &mut self.hi_lines[..lines * half],
+        ];
+        for (lines, (margins, &kept)) in halves.into_iter().zip(self.margins.iter().zip(&self.kept))
         {
-            for &(to, from) in &self.margins[0][..self.kept[0]] {
-                lo[to] = lo[from];
-            }
-            for &(to, from) in &self.margins[1][..self.kept[1]] {
-                hi[to] = hi[from];
+            for &(to, from) in &margins[..kept] {
+                debug_assert!(to.max(from) < half, "a margin past its half");
+                if to.max(from) < half {
+                    for line in lines.chunks_exact_mut(half) {
+                        line[to] = line[from];
+                    }
+                }
             }
         }
         let out = &mut self.ring[self.base..self.base + lines * self.stride];

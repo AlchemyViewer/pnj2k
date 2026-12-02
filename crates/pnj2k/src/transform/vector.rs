@@ -241,7 +241,9 @@ pub(crate) fn across_f32_tight(
         },
         |_| {},
         #[inline(always)]
-        |out, lo, hi, lo_first| interleave(simd, out, lo, hi, lo_first),
+        |out, lo, hi, (l, h), first| {
+            interleave(simd, &mut out[..l + h], &lo[..l], &hi[..h], first);
+        },
     ));
 }
 
@@ -784,6 +786,54 @@ fn interleave16<S: Simd>(simd: S, out: &mut [i16], lo: &[i16], hi: &[i16], lo_fi
     kernels::interleave(&mut out[2 * whole..], lo, hi, lo_first);
 }
 
+/// A line's halves interleaved into its row `out` of a level of 16-bit
+/// samples held whole, as [`interleave16`] interleaves them: `lo` and
+/// `hi` hold the halves from their first samples on, `l` and `h` of them
+/// the line's. Where the row runs on to a whole vector past the line and
+/// the halves hold whole vectors past the line's, as a level held whole
+/// lays them out, the line is written a whole vector at a time, with no
+/// sample moved alone: the samples it writes past the line's lie between
+/// the lines, never read as a line's.
+#[inline(always)]
+fn interleave16_row<S: Simd>(
+    simd: S,
+    out: &mut [i16],
+    lo: &[i16],
+    hi: &[i16],
+    (l, h): (usize, usize),
+    lo_first: bool,
+) {
+    let width = l + h;
+    let pairs = width.div_ceil(2);
+    let reach = pairs.next_multiple_of(N);
+    if out.len() < width.next_multiple_of(N) || lo.len() < reach || hi.len() < reach {
+        interleave16(simd, &mut out[..width], &lo[..l], &hi[..h], lo_first);
+        return;
+    }
+    let (first, second) = if lo_first { (lo, hi) } else { (hi, lo) };
+    let mut k = 0;
+    while pairs - k >= W {
+        let f = i16x32::from_slice(simd, &first[k..k + W]);
+        let s = i16x32::from_slice(simd, &second[k..k + W]);
+        let (low, high) = f.interleave(s);
+        low.store_slice(&mut out[2 * k..2 * k + W]);
+        high.store_slice(&mut out[2 * k + W..2 * k + 2 * W]);
+        k += W;
+    }
+    while k < pairs {
+        let f = i16x16::from_slice(simd, &first[k..k + N]);
+        let s = i16x16::from_slice(simd, &second[k..k + N]);
+        let (low, high) = f.interleave(s);
+        low.store_slice(&mut out[2 * k..2 * k + N]);
+        // The second vector's pairs, where the line has any: the row runs
+        // on to the whole vector either store ends at.
+        if pairs - k > N / 2 {
+            high.store_slice(&mut out[2 * k + N..2 * k + 2 * N]);
+        }
+        k += N;
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn interleave_i16(
     level: Level,
@@ -868,7 +918,7 @@ pub(crate) fn across_rev_i16_tight(
         },
         |_| {},
         #[inline(always)]
-        |out, lo, hi, lo_first| interleave16(simd, out, lo, hi, lo_first),
+        |out, lo, hi, lens, first| interleave16_row(simd, out, lo, hi, lens, first),
     ));
 }
 
@@ -903,7 +953,7 @@ pub(crate) fn across_fix_tight(
         #[inline(always)]
         |x| double16(simd, x),
         #[inline(always)]
-        |out, lo, hi, lo_first| interleave16(simd, out, lo, hi, lo_first),
+        |out, lo, hi, lens, first| interleave16_row(simd, out, lo, hi, lens, first),
     ));
 }
 

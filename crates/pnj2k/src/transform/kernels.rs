@@ -395,13 +395,17 @@ pub(crate) const WHOLE_RUN: usize = 16;
 /// Synthesises lines horizontally from their halves, extended already, as
 /// [`across`] does each line: `lo` and `hi` hold the lines' halves `stride`
 /// samples apart, each laid out as `plan` says, and `out` the lines
-/// `out_stride` samples apart, the plan's columns of each. Each step runs once over every line, from the first line's first
-/// sample the step updates to the last line's last, the samples between the
-/// lines' included: those a step makes there are of no line, and no later step
+/// `out_stride` samples apart, the plan's columns of each. `interleave`
+/// takes a line's row, its halves from their first samples to the end of
+/// the buffers, and how many samples of each are the line's.
+///
+/// Each step runs once over every line, from the first line's first sample
+/// the step updates to the last line's last, the samples between the lines'
+/// included: those a step makes there are of no line, and no later step
 /// reads them, for each step reads only the samples the step before it made
 /// (positions within four, then three, two and one of the columns), and the
-/// first only those the extension filled. On short lines a call for each step
-/// of each line costs many times the arithmetic.
+/// first only those the extension filled. On short lines a call for each
+/// step of each line costs many times the arithmetic.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -417,7 +421,7 @@ pub(crate) fn across_tight<T>(
     steps: usize,
     step: impl Fn(usize, &mut [T], &[T], &[T]),
     restore: impl Fn(&mut [T]),
-    interleave: impl Fn(&mut [T], &[T], &[T], bool),
+    interleave: impl Fn(&mut [T], &[T], &[T], (usize, usize), bool),
 ) {
     let (lo_at, lo_len) = plan.lo;
     let (hi_at, hi_len) = plan.hi;
@@ -451,12 +455,15 @@ pub(crate) fn across_tight<T>(
     }
     let m = whole(span + hi_len, hi.len() - hi_at);
     restore(&mut hi[hi_at..hi_at + m]);
+    // Each line's row whole, and its halves from their first samples on:
+    // a line of 16-bit samples is interleaved a whole vector at a time.
     for (i, out) in out.chunks_exact_mut(out_stride).enumerate() {
         let at = i * stride;
         interleave(
-            &mut out[..width],
-            &lo[at + lo_at..at + lo_at + lo_len],
-            &hi[at + hi_at..at + hi_at + hi_len],
+            out,
+            &lo[at + lo_at..],
+            &hi[at + hi_at..],
+            (lo_len, hi_len),
             plan.lo_first,
         );
     }
