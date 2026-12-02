@@ -1917,6 +1917,9 @@ impl Working {
             Profile::Zero => Some("Profile 0"),
             Profile::One => Some("Profile 1"),
         };
+        // An HTJ2K codestream holds SPrgn to 37 whatever its profile (T.814
+        // A.5), whichever of its components' code-blocks are HT ones.
+        let ht = plan.siz.rsiz & crate::codestream::RSIZ_HT != 0;
         for (c, m) in most.into_iter().enumerate() {
             let m = if held[c] && m > 0 { m + 1 } else { 0 };
             match name {
@@ -1924,6 +1927,12 @@ impl Working {
                     return Err(Error::InvalidParameter(format!(
                         "{name}: component {c}'s region of interest shift of {m}, past 37 \
                          (T.800 Table A.45)"
+                    )));
+                }
+                None if ht && m > 37 => {
+                    return Err(Error::InvalidParameter(format!(
+                        "component {c}'s region of interest shift of {m} in an HTJ2K codestream, \
+                         past 37 (T.814 A.5)"
                     )));
                 }
                 None if m > 255 => {

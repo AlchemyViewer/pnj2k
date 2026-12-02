@@ -241,7 +241,8 @@ as written.
   does not read once a tile has more than one tile-part; Profile 0 and
   Profile 1
   (`Profile`), refusing what breaks them; regions of interest by maxshift
-  (`Roi`); component registration; comments written in Latin-9, an
+  (`Roi`), their shift held to 37 in an HTJ2K codestream as T.814 A.5
+  has it, whatever its profile; component registration; comments written in Latin-9, an
   empty one writing no segment, since a COM marker segment holds at
   least a byte (T.800 Table A.43); and JP2
   files (`Jp2`, `EncodeParamsBuilder::jp2`), their headers built from the JP2

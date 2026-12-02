@@ -138,7 +138,8 @@ impl Case {
     /// layout or transformed coefficients, and fails on other errors.
     /// Rejections include too many tile-parts, coefficients needing more
     /// bit-planes than Part 1 permits, or an ROI shift exceeding 62 planes,
-    /// a profile limit or the passes available in an all-pass layer.
+    /// a profile limit, the 37 an HTJ2K codestream allows or the passes
+    /// available in an all-pass layer.
     pub(crate) fn encode_valid(&self) -> Result<Vec<u8>, TestCaseError> {
         match self.encode() {
             Ok(bytes) => Ok(bytes),
@@ -148,6 +149,7 @@ impl Case {
                     || m.contains("Nplm counts 255")
                     || m.contains("coefficients pass 62 bit-planes")
                     || m.contains("takes every pass only with more layers")
+                    || m.contains("T.814 A.5")
                     || m.starts_with("Profile") =>
             {
                 Err(TestCaseError::reject(m))

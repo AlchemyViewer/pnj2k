@@ -289,6 +289,7 @@ leaves the image as it is, and otherwise refuses the parameters with
 | Parameters | The encoder | Clause |
 |---|---|---|
 | An empty comment | writes no COM marker segment for it | T.800 Table A.43: Lcom is 5 to 65,535, so a segment holds Rcom and at least a byte of comment |
+| A region of interest whose shift passes 37, where any component's code-blocks are HT ones | refuses it | T.814 A.5: SPrgn is at most 37 in an HTJ2K codestream, whatever its profile |
 
 ### What OpenJPEG misreads
 

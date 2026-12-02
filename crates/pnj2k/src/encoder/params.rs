@@ -558,6 +558,11 @@ impl ComponentParams {
 /// magnitude bits lie above the background's. This places them earlier in
 /// each code-block's coding passes; layer allocation still decides which
 /// passes from each block are included.
+///
+/// The shift is one more than the background's bit-planes. An encode
+/// refuses one past the 255 RGN carries, or past 37 under Profile 0 or 1
+/// (T.800 Table A.45) or where any component's code-blocks are HT ones
+/// (T.814 A.5).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Roi {
     pub(crate) rects: Vec<(u32, u32, u32, u32)>,

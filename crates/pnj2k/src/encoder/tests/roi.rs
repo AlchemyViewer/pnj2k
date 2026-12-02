@@ -175,6 +175,74 @@ fn a_region_of_interest_keeps_to_profile_0() {
     assert!(refused(Roi::new().mask(4, 4, vec![true; 16])));
 }
 
+/// An HTJ2K codestream holds SPrgn to 37 whatever its profile (T.814
+/// A.5), where Part 1's own allows 255: a shift past 37 is refused once
+/// any component's code-blocks are HT ones, the region's among them or
+/// not. Here signed 38-bit samples, with no decomposition level, are
+/// their own coefficients: a background of 37 bit-planes takes a shift of
+/// 38, and one of 36 a shift of 37.
+#[test]
+fn an_htj2k_codestream_holds_the_shift_to_37() {
+    let (w, h) = (16u32, 16u32);
+    let samples = |top: u32| -> Vec<i64> {
+        (0..i64::from(w * h))
+            .map(|i| {
+                let (x, y) = (i % i64::from(w), i / i64::from(w));
+                if x < 4 && y < 4 {
+                    // The region's: small, so that shifted they fit.
+                    i % 200 - 100
+                } else {
+                    let big = (1i64 << top) - 1 - i;
+                    if i % 2 == 0 { big } else { -big }
+                }
+            })
+            .collect()
+    };
+    let grey: Vec<u8> = texture(w, h, 1, 26);
+    let encode = |top: u32, style: BlockStyle, other: Option<BlockStyle>| {
+        let deep = samples(top);
+        let mut comps = vec![ComponentRef::new(&*deep, w, h, w as usize).precision(38, true)];
+        let mut b = EncodeParams::builder()
+            .reversible(true)
+            .levels(0)
+            .colour_transform(Some(false))
+            .block_style(style)
+            .roi(Roi::new().rect(0, 0, 4, 4).components(&[0]));
+        if let Some(other) = other {
+            comps.push(ComponentRef::new(&*grey, w, h, w as usize));
+            b = b.component(1, ComponentParams::new().block_style(other));
+        }
+        let bytes =
+            Encoder::new(b.build().unwrap()).encode_components(&Components::new(w, h, &comps));
+        bytes.map(|bytes| (bytes, deep))
+    };
+    let at_37 = |r: Result<(Vec<u8>, Vec<i64>), Error>| match r {
+        Err(Error::InvalidParameter(m)) => assert!(m.contains("T.814 A.5"), "{m}"),
+        Ok(_) => panic!("a shift of 38 in an HTJ2K codestream"),
+        Err(e) => panic!("{e}"),
+    };
+    // HT code-blocks alone, and HT ones in another component than the
+    // region's.
+    at_37(encode(37, BlockStyle::HT, None));
+    at_37(encode(37, BlockStyle::NONE, Some(BlockStyle::HT)));
+    // Part 1's code-blocks alone take the shift of 38.
+    let (bytes, _) = encode(37, BlockStyle::NONE, Some(BlockStyle::NONE)).unwrap();
+    assert_eq!(rgn(&bytes), [(0, 38)]);
+    // A shift of 37 is taken, and decodes exactly.
+    for other in [None, Some(BlockStyle::NONE)] {
+        let (bytes, deep) = encode(36, BlockStyle::HT, other).unwrap();
+        assert_eq!(rgn(&bytes), [(0, 37)], "{other:?}");
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let planes = Decoder::new()
+            .decode_planes(&cs, &bytes, &request())
+            .unwrap();
+        let p = &planes.planes()[0];
+        for (i, &v) in deep.iter().enumerate() {
+            assert_eq!(p.get(i as u32 % w, i as u32 / w), v, "sample {i}");
+        }
+    }
+}
+
 /// An HT code-block in one layer is written with one HT set, the sets
 /// before it counted with its zero bit-planes: its packet adds three
 /// passes at most, however deep the set lies. Here a region shifts 30-bit
