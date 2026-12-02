@@ -186,6 +186,31 @@ pub(crate) fn across_f32(
     }
     across_f32_steps(level, lo, hi, out, plan);
 }
+/// A level's lines held whole lifted down the columns in floating point
+/// ([`kernels::lift_lines`]), under one dispatch.
+pub(crate) fn lift_f32(
+    level: Level,
+    even: &mut [f32],
+    odd: &mut [f32],
+    w: usize,
+    even_first: bool,
+) {
+    dispatch!(level, simd => kernels::lift_lines(
+        even,
+        odd,
+        w,
+        even_first,
+        4,
+        #[inline(always)]
+        |s, x, a, b| match s {
+            0 => step(simd, DELTA, x, a, b),
+            1 => step(simd, GAMMA, x, a, b),
+            2 => step(simd, BETA, x, a, b),
+            _ => step(simd, ALPHA, x, a, b),
+        },
+    ));
+}
+
 /// A level's lines synthesised horizontally at once in floating point, each
 /// as [`across_f32`] synthesises a line ([`kernels::across_tight`]): their
 /// halves `stride` samples apart in `lo` and `hi`, the lines one after
@@ -196,6 +221,7 @@ pub(crate) fn across_f32_tight(
     hi: &mut [f32],
     stride: usize,
     out: &mut [f32],
+    out_stride: usize,
     plan: &Across,
 ) {
     dispatch!(level, simd => kernels::across_tight(
@@ -203,6 +229,7 @@ pub(crate) fn across_f32_tight(
         hi,
         stride,
         out,
+        out_stride,
         plan,
         4,
         #[inline(always)]
@@ -768,6 +795,52 @@ pub(crate) fn interleave_i16(
     dispatch!(level, simd => interleave16(simd, out, lo, hi, lo_first));
 }
 
+/// A level's lines of the 5/3 in 16 bits held whole lifted down the
+/// columns ([`kernels::lift_lines`]), under one dispatch.
+pub(crate) fn lift_rev_i16(
+    level: Level,
+    even: &mut [i16],
+    odd: &mut [i16],
+    w: usize,
+    even_first: bool,
+) {
+    dispatch!(level, simd => kernels::lift_lines(
+        even,
+        odd,
+        w,
+        even_first,
+        2,
+        #[inline(always)]
+        |s, x, a, b| rev_step(simd, s == 0, x, a, b),
+    ));
+}
+
+/// A level's lines of the 9/7 in 16-bit fixed point held whole lifted down
+/// the columns, every sample at its own value ([`kernels::lift_lines`]),
+/// under one dispatch.
+pub(crate) fn lift_fix(
+    level: Level,
+    even: &mut [i16],
+    odd: &mut [i16],
+    w: usize,
+    even_first: bool,
+) {
+    dispatch!(level, simd => kernels::lift_lines(
+        even,
+        odd,
+        w,
+        even_first,
+        4,
+        #[inline(always)]
+        |s, x, a, b| match s {
+            0 => fix_step(simd, Lift::DeltaWhole, x, a, b),
+            1 => fix_step(simd, Lift::GammaWhole, x, a, b),
+            2 => fix_step(simd, Lift::BetaWhole, x, a, b),
+            _ => fix_step(simd, Lift::AlphaWhole, x, a, b),
+        },
+    ));
+}
+
 /// A level's lines of the 5/3 in 16 bits synthesised horizontally at once
 /// ([`kernels::across_tight`]): their halves `stride` samples apart in `lo`
 /// and `hi`, the lines one after another in `out`.
@@ -777,6 +850,7 @@ pub(crate) fn across_rev_i16_tight(
     hi: &mut [i16],
     stride: usize,
     out: &mut [i16],
+    out_stride: usize,
     plan: &Across,
 ) {
     dispatch!(level, simd => kernels::across_tight(
@@ -784,6 +858,7 @@ pub(crate) fn across_rev_i16_tight(
         hi,
         stride,
         out,
+        out_stride,
         plan,
         2,
         #[inline(always)]
@@ -807,6 +882,7 @@ pub(crate) fn across_fix_tight(
     hi: &mut [i16],
     stride: usize,
     out: &mut [i16],
+    out_stride: usize,
     plan: &Across,
 ) {
     dispatch!(level, simd => kernels::across_tight(
@@ -814,6 +890,7 @@ pub(crate) fn across_fix_tight(
         hi,
         stride,
         out,
+        out_stride,
         plan,
         4,
         #[inline(always)]

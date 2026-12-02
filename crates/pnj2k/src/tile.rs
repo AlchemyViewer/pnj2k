@@ -129,6 +129,17 @@ pub(crate) struct Tile {
     empty: HashMap<EmptyComp, u32>,
     /// What the code-blocks, precincts and tag trees were made for.
     made: Made,
+    /// Which layout the tile-components, resolutions and subbands are: a
+    /// number no other layout of any tile has had, kept where a layout is
+    /// taken again whole ([`Tile::laid_again`]), so that what is worked out
+    /// from them may be kept with it ([`Tile::generation`]).
+    generation: u64,
+}
+
+/// A layout's [`generation`](Tile::generation) no other has had.
+fn new_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What a decoder's layout made its tile's code-blocks, precincts and tag
@@ -552,6 +563,9 @@ impl Tile {
         if share && self.laid_again(siz, limits, rect, p) {
             return Ok(());
         }
+        // Laid out anew, its resolutions and subbands are another layout's,
+        // whatever they come to.
+        self.generation = new_generation();
         // The code-blocks, precincts and tag trees stay until it is known
         // whether this layout takes them again.
         self.made.params = None;
@@ -830,6 +844,13 @@ impl Tile {
             self.reset_made();
         }
         same
+    }
+
+    /// Which layout the tile-components, resolutions and subbands are: the
+    /// same number where a layout was taken again whole, and where they are
+    /// laid out anew one no layout of any tile has had.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Notes the tile, components and parameters the layout was just laid

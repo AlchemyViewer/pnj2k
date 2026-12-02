@@ -388,10 +388,14 @@ pub(crate) fn across<T>(
     );
 }
 
+/// The samples a step over a level's lines, held whole, runs on to where
+/// its halves have room: the narrower vector's lanes ([`across_tight`]).
+pub(crate) const WHOLE_RUN: usize = 16;
+
 /// Synthesises lines horizontally from their halves, extended already, as
 /// [`across`] does each line: `lo` and `hi` hold the lines' halves `stride`
-/// samples apart, each laid out as `plan` says, and `out` the lines one after
-/// another. Each step runs once over every line, from the first line's first
+/// samples apart, each laid out as `plan` says, and `out` the lines
+/// `out_stride` samples apart, the plan's columns of each. Each step runs once over every line, from the first line's first
 /// sample the step updates to the last line's last, the samples between the
 /// lines' included: those a step makes there are of no line, and no later step
 /// reads them, for each step reads only the samples the step before it made
@@ -408,17 +412,26 @@ pub(crate) fn across_tight<T>(
     hi: &mut [T],
     stride: usize,
     out: &mut [T],
+    out_stride: usize,
     plan: &Across,
     steps: usize,
     step: impl Fn(usize, &mut [T], &[T], &[T]),
     restore: impl Fn(&mut [T]),
     interleave: impl Fn(&mut [T], &[T], &[T], bool),
 ) {
-    let lines = lo.len() / stride;
-    if lines == 0 || out.is_empty() {
+    let (lo_at, lo_len) = plan.lo;
+    let (hi_at, hi_len) = plan.hi;
+    let width = lo_len + hi_len;
+    if width == 0 || out_stride < width || out.len() < out_stride {
         return;
     }
+    let lines = out.len() / out_stride;
     let span = (lines - 1) * stride;
+    // A step's samples, run on to whole vectors where the halves have room
+    // past the last line's: what it makes past them, as between the lines,
+    // no later step reads, and the vectors' kernels then leave no samples
+    // to take one at a time.
+    let whole = |n: usize, room: usize| n.next_multiple_of(WHOLE_RUN).min(room).max(n);
     for (s, &(xs, os, len)) in plan.steps[..steps].iter().enumerate() {
         if len == 0 {
             continue;
@@ -428,7 +441,7 @@ pub(crate) fn across_tight<T>(
         } else {
             (&mut *hi, &*lo)
         };
-        let n = span + len;
+        let n = whole(span + len, (x.len() - xs).min(other.len() - os - 1));
         step(
             s,
             &mut x[xs..xs + n],
@@ -436,18 +449,77 @@ pub(crate) fn across_tight<T>(
             &other[os + 1..os + 1 + n],
         );
     }
-    let (lo_at, lo_len) = plan.lo;
-    let (hi_at, hi_len) = plan.hi;
-    restore(&mut hi[hi_at..hi_at + span + hi_len]);
-    let width = out.len() / lines;
-    for (i, out) in out.chunks_exact_mut(width).enumerate() {
+    let m = whole(span + hi_len, hi.len() - hi_at);
+    restore(&mut hi[hi_at..hi_at + m]);
+    for (i, out) in out.chunks_exact_mut(out_stride).enumerate() {
         let at = i * stride;
         interleave(
-            out,
+            &mut out[..width],
             &lo[at + lo_at..at + lo_at + lo_len],
             &hi[at + hi_at..at + hi_at + hi_len],
             plan.lo_first,
         );
+    }
+}
+
+/// The lifting steps down the columns of a level's lines, held whole:
+/// `even` holds its even lines and `odd` its odd lines, `w` samples each,
+/// the level's first line even where `even_first`. The first and third of
+/// `steps` steps update the even lines, the second and fourth the odd; a
+/// line is updated from the lines either side of it, of the other parity,
+/// reflected into the level at its first and last lines. The lines whose
+/// neighbours both lie inside the level are updated in one call to `step`,
+/// the rest one at a time.
+#[inline(always)]
+pub(crate) fn lift_lines<T>(
+    even: &mut [T],
+    odd: &mut [T],
+    w: usize,
+    even_first: bool,
+    steps: usize,
+    step: impl Fn(usize, &mut [T], &[T], &[T]),
+) {
+    if w == 0 {
+        return;
+    }
+    for s in 0..steps {
+        let (updated, from) = if s % 2 == 0 {
+            (&mut *even, &*odd)
+        } else {
+            (&mut *odd, &*even)
+        };
+        let (n, m) = (updated.len() / w, from.len() / w);
+        if n == 0 || m == 0 {
+            continue;
+        }
+        // The lines either side of updated line k are lines k - 1 and k of
+        // the other parity where the updated lines start the level, else k
+        // and k + 1; reflected, the first and last are taken twice.
+        let first = even_first == (s % 2 == 0);
+        let (before, after) = if first { (-1, 0) } else { (0, 1) };
+        let at = |i: isize| i.clamp(0, m as isize - 1) as usize * w;
+        let lo = usize::from(first);
+        let hi = n.min((m as isize - after) as usize).max(lo);
+        if hi > lo {
+            let a = at(lo as isize + before);
+            let b = at(lo as isize + after);
+            let len = (hi - lo) * w;
+            step(
+                s,
+                &mut updated[lo * w..hi * w],
+                &from[a..a + len],
+                &from[b..b + len],
+            );
+        }
+        for k in (0..lo).chain(hi..n) {
+            let (a, b) = (at(k as isize + before), at(k as isize + after));
+            step(
+                s,
+                &mut updated[k * w..(k + 1) * w],
+                &from[a..a + w],
+                &from[b..b + w],
+            );
+        }
     }
 }
 

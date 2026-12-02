@@ -3617,7 +3617,14 @@ fn straight_rows<'h, 'g: 'h, T: Lane>(
     let channels = rows.iter_mut().zip(held).zip(chains.iter().zip(slots));
     for ((row, held), (chain, &slot)) in channels {
         *row = if slot == NO_PIPE {
-            held.get_or_insert_with(|| lock(chain)).line(y, ops, ctx)?
+            let chain = held.get_or_insert_with(|| lock(chain));
+            // A line of a level held whole, once synthesised, is read where
+            // it lies.
+            if chain.holds_line(y) {
+                chain.held_line(y).unwrap_or_default()
+            } else {
+                chain.line(y, ops, ctx)?
+            }
         } else {
             let h = slot as usize;
             let (_, tap) = taps
