@@ -430,6 +430,9 @@ pub enum Warning {
     /// - The first colour specification gives sRGB, greyscale or sYCC, and
     ///   a colour channel carries signed values, which none of them takes
     ///   (Table I.10). The colour specification box is named.
+    /// - The channel definitions make a channel of signed values opacity or
+    ///   premultiplied opacity, which Table I.16 has come of unsigned
+    ///   components alone.
     /// - A JP2 header box after the codestream box cannot be read. The
     ///   decoder ignores it.
     ///

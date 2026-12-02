@@ -831,6 +831,20 @@ pub(crate) fn check_against(
     {
         w.push(Warning::InvalidBox { kind: COLR, offset })?;
     }
+    // "All opacity channels shall be mapped from unsigned components"
+    // (T.800 Table I.16), premultiplied ones among them.
+    let opacity = [
+        ChannelDefinition::OPACITY,
+        ChannelDefinition::PREMULTIPLIED_OPACITY,
+    ];
+    if let Some(offset) = places.cdef
+        && h.channels.iter().any(|d| {
+            opacity.contains(&d.kind)
+                && signed_channel(h, siz, usize::from(d.channel)) == Some(true)
+        })
+    {
+        w.push(Warning::InvalidBox { kind: CDEF, offset })?;
+    }
     Ok(())
 }
 
@@ -2029,6 +2043,73 @@ mod tests {
             &index,
         );
         strict(&f);
+    }
+
+    /// "All opacity channels shall be mapped from unsigned components"
+    /// (T.800 Table I.16): a file whose channel definitions make a signed
+    /// component, or a signed palette column, opacity or premultiplied
+    /// opacity is warned of (`InvalidBox`, of the channel definition box),
+    /// and refused in strict mode. Unsigned opacity is not.
+    #[test]
+    fn opacity_comes_of_unsigned_components_alone() {
+        let grey: Vec<i32> = (0..64).map(|i| i * 3).collect();
+        let codestream = |signed: bool| {
+            let offset = if signed { 96 } else { 0 };
+            let alpha: Vec<i32> = (0..64).map(|i| i * 3 - offset).collect();
+            let comps = [
+                crate::encode::ComponentRef::new(&*grey, 8, 8, 8).precision(8, false),
+                crate::encode::ComponentRef::new(&*alpha, 8, 8, 8).precision(8, signed),
+            ];
+            let params = crate::EncodeParams::builder()
+                .reversible(true)
+                .build()
+                .unwrap();
+            crate::Encoder::new(params)
+                .encode_components(&crate::encode::Components::new(8, 8, &comps))
+                .unwrap()
+        };
+        let file = |signed: bool, kind: u16, association: u16| {
+            let mut boxes = if signed {
+                vec![
+                    boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, 2, 0xFF, 7, 0, 0]),
+                    boxed(b"bpcc", &[0x07, 0x87]),
+                ]
+            } else {
+                vec![ihdr(2)]
+            };
+            boxes.push(boxed(b"colr", &GREYSCALE));
+            boxes.push(cdef(&[(0, 0, 1), (1, kind, association)]));
+            jp2(&boxes, &codestream(signed))
+        };
+        let cdef_at = |f: &[u8]| f.windows(4).position(|w| w == b"cdef").unwrap() - 4;
+        for kind in [1, 2] {
+            for association in [0, 1] {
+                let f = file(true, kind, association);
+                let invalid = Warning::InvalidBox {
+                    kind: *b"cdef",
+                    offset: cdef_at(&f),
+                };
+                assert_eq!(warned(&f), (vec![invalid], true), "{kind}, {association}");
+                strict(&file(false, kind, association));
+            }
+        }
+        // Through a palette, an unsigned and a signed 8-bit column.
+        let index = component(&(0..64).map(|i| i % 2).collect::<Vec<_>>(), 1, false);
+        let one_bit = [0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 0, 7, 0, 0];
+        let through = |signed: bool| {
+            let b = if signed { 0x87 } else { 7 };
+            let pclr = boxed(b"pclr", &[0, 2, 2, 7, b, 0, 0, 255, 0x7F]);
+            let cmap = boxed(b"cmap", &[0, 0, 1, 0, 0, 0, 1, 1]);
+            let defs = cdef(&[(0, 0, 1), (1, 1, 0)]);
+            let grey = boxed(b"colr", &GREYSCALE);
+            jp2(&[boxed(b"ihdr", &one_bit), grey, pclr, cmap, defs], &index)
+        };
+        let (got, refused) = warned(&through(true));
+        assert!(
+            refused && matches!(got[..], [Warning::InvalidBox { kind, .. }] if kind == *b"cdef"),
+            "{got:?}"
+        );
+        strict(&through(false));
     }
 
     /// An HTJ2K codestream of `px`, as [`lossless`] makes one.

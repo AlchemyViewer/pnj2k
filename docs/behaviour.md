@@ -436,7 +436,9 @@ In lenient mode:
   a component mapping box with a mapping type Table I.14 reserves (MTYP
   past 1), read as direct use, or that names a component the codestream
   does not have or a column the palette does not have (I.5.3.5), a
-  channel definition box that I.5.3.6 does not allow, and a first colour
+  channel definition box that I.5.3.6 does not allow or that makes a
+  channel of signed values opacity, which Table I.16 has come of
+  unsigned components alone, and a first colour
   specification box of sRGB, greyscale or sYCC over a colour channel of
   signed values, a component's or a palette column's, which Table I.10
   gives none of them, are
