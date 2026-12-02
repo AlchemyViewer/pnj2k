@@ -628,6 +628,42 @@ fn a_comment_latin_9_cannot_hold_is_refused() {
     assert_eq!(comment_of(&bytes), (1, &[0xA4u8][..]));
 }
 
+/// Lcom is 5 to 65,535 (T.800 Table A.43): a COM marker segment holds
+/// Rcom and at least a byte of comment, so an empty comment, however it
+/// is given, has no segment to be written in and writes none. The
+/// codestream is the one with no such comment, and parses strictly. A
+/// byte is enough for a segment.
+#[test]
+fn an_empty_comment_writes_no_segment() {
+    let px = texture(8, 8, 1, 1);
+    let image = ImageRef::new(&px, 8, 8, 8, 1);
+    let encode = |b: EncodeParamsBuilder| Encoder::new(b.build().unwrap()).encode(&image).unwrap();
+    let b = || EncodeParams::second_life().into_builder();
+    let strict = |bytes: &[u8]| {
+        let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
+        assert_eq!(cs.warnings(), &[] as &[crate::Warning]);
+        cs.comments().len()
+    };
+    let none = encode(b());
+    for empty in [
+        b().comment(""),
+        b().comment_bytes(&[]),
+        b().binary_comment(&[]),
+        b().comment("").binary_comment(&[]),
+    ] {
+        let bytes = encode(empty);
+        assert!(bytes == none);
+        assert_eq!(strict(&bytes), 0);
+    }
+    let one = encode(b().comment("a"));
+    let bytes = encode(b().binary_comment(&[]).comment("a").comment(""));
+    assert!(bytes == one);
+    assert_eq!(strict(&bytes), 1);
+    let bytes = encode(b().binary_comment(&[0]));
+    assert_eq!(comment_of(&bytes), (0, &[0u8][..]));
+    assert_eq!(strict(&bytes), 1);
+}
+
 #[test]
 fn a_comment_reads_back_as_it_was_written() {
     let px = texture(8, 8, 1, 1);

@@ -213,8 +213,9 @@ What the image is and how it is weighed:
   an opaque use of the texture would show.
 - `--comment TEXT` carries TEXT in a comment marker segment, written in
   ISO/IEC 8859-15 (Latin-9) as its registration says: at most 65,531
-  characters, each one Latin-9 has, or the encode fails as a usage error.
-  Repeat it for more comments.
+  characters, each one Latin-9 has, or the encode fails as a usage error;
+  empty TEXT writes no segment, since none holds it. Repeat it for more
+  comments.
 - `--threads N` encodes on N threads. By default an encode takes as many
   as the machine runs at once, and no more of them than the image has work
   for; the file is the same, byte for byte, on any number. What the

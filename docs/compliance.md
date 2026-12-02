@@ -279,6 +279,17 @@ preset. Validation uses the following tests and decoders:
   in the resilience reference (CONTRIBUTING.md); it runs where such a
   sample is at hand, not in CI.
 
+### Parameters the standards leave no codestream for
+
+Some parameters a caller can set have no codestream or file the
+standards allow as asked. The encoder writes what they allow where that
+leaves the image as it is, and otherwise refuses the parameters with
+`Error::InvalidParameter`, its message naming the clause:
+
+| Parameters | The encoder | Clause |
+|---|---|---|
+| An empty comment | writes no COM marker segment for it | T.800 Table A.43: Lcom is 5 to 65,535, so a segment holds Rcom and at least a byte of comment |
+
 ### What OpenJPEG misreads
 
 OpenJPEG 2.5.4 misreads or refuses some valid codestreams the property

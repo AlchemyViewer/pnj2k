@@ -2541,7 +2541,8 @@ fn encodes_decode_back() {
 
 /// A comment is UTF-8 text, written in Latin-9 as its registration says:
 /// text Latin-9 cannot hold is an invalid request, and bytes that are not
-/// UTF-8 an invalid argument.
+/// UTF-8 an invalid argument. Empty text writes no segment, since none
+/// holds it (T.800 Table A.43).
 #[test]
 fn a_comment_is_utf8_written_in_latin_9() {
     let (w, h) = (8u32, 8u32);
@@ -2569,6 +2570,12 @@ fn a_comment_is_utf8_written_in_latin_9() {
     unsafe { pnj2k_buffer_free(&raw mut buf) };
     assert_eq!(encode(c"\xE6\x97\xA5", &mut buf), PNJ2K_INVALID_REQUEST);
     assert!(enc.error().contains("8859-15"), "{}", enc.error());
+    assert_eq!(encode(c"", &mut buf), PNJ2K_OK, "{}", enc.error());
+    let empty = Cs::parse(&dec, &contents(&buf));
+    // SAFETY: a valid codestream.
+    assert_eq!(unsafe { pnj2k_codestream_comment_count(empty.0) }, 0);
+    // SAFETY: the buffer an encode filled.
+    unsafe { pnj2k_buffer_free(&raw mut buf) };
     assert_eq!(encode(c"caf\xE9", &mut buf), PNJ2K_INVALID_ARGUMENT);
     assert!(enc.error().contains("UTF-8"), "{}", enc.error());
     assert!(buf.data.is_null());

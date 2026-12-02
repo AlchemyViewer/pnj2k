@@ -1035,6 +1035,8 @@ impl EncodeParamsBuilder {
     ///
     /// It is registered as Latin-9 text. An encode refuses text with a
     /// character Latin-9 does not have, or of more than 65,531 bytes in it.
+    /// Empty text writes no segment: a COM marker segment holds at least a
+    /// byte of comment (T.800 Table A.43).
     #[must_use]
     pub fn comment(mut self, text: &str) -> Self {
         self.params.comments.push((
@@ -1050,7 +1052,8 @@ impl EncodeParamsBuilder {
     /// own bytes.
     ///
     /// It is registered as text (ISO/IEC 8859-15), whatever its bytes are. An
-    /// encode refuses more than 65,531 bytes.
+    /// encode refuses more than 65,531 bytes, and writes none of no bytes
+    /// (T.800 Table A.43).
     #[must_use]
     pub fn comment_bytes(mut self, text: &[u8]) -> Self {
         self.params.comments.push((1, Ok(text.to_vec())));
@@ -1059,7 +1062,8 @@ impl EncodeParamsBuilder {
 
     /// Adds a comment (COM) marker segment of binary data (registration 0).
     ///
-    /// An encode refuses more than 65,531 bytes.
+    /// An encode refuses more than 65,531 bytes, and writes none of no
+    /// bytes (T.800 Table A.43).
     #[must_use]
     pub fn binary_comment(mut self, data: &[u8]) -> Self {
         self.params.comments.push((0, Ok(data.to_vec())));
@@ -1399,11 +1403,13 @@ impl EncodeParams {
     }
 
     /// The comments' registrations and bytes, once [`check`](Self::check)
-    /// has passed.
+    /// has passed, but for empty ones: Lcom is 5 to 65,535 (T.800 Table
+    /// A.43), so a COM marker segment holds Rcom and at least a byte of
+    /// comment, and an empty comment has none to be written in.
     pub(crate) fn comment_list(&self) -> impl Iterator<Item = (u16, &[u8])> + '_ {
         self.comments
             .iter()
-            .filter_map(|(r, c)| c.as_deref().ok().map(|c| (*r, c)))
+            .filter_map(|(r, c)| c.as_deref().ok().filter(|c| !c.is_empty()).map(|c| (*r, c)))
     }
 }
 
@@ -1441,7 +1447,8 @@ fn check_quantisation(who: &str, q: &Quantisation) -> Result<(), Error> {
     Ok(())
 }
 
-/// The longest comment a COM marker segment holds.
+/// The longest comment a COM marker segment holds: Lcom, at most 65,535,
+/// counts itself and Rcom.
 const MAX_COMMENT: usize = 65535 - 4;
 
 /// The progression changes one POC marker segment holds (T.800 Table

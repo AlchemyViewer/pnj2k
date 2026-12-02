@@ -830,7 +830,8 @@ pub struct pnj2k_encode_params {
     /// It is written in ISO/IEC 8859-15 (Latin-9), as its registration says:
     /// text with a character Latin-9 does not have, or of more than 65,531
     /// characters, is `PNJ2K_INVALID_REQUEST`, and bytes that are not UTF-8
-    /// are `PNJ2K_INVALID_ARGUMENT`.
+    /// are `PNJ2K_INVALID_ARGUMENT`. Empty text writes no segment, since none
+    /// holds it (T.800 Table A.43).
     pub comment: *const c_char,
     /// `PNJ2K_ENCODE_REVERSIBLE`, `PNJ2K_ENCODE_FLIP_ROWS`,
     /// `PNJ2K_ENCODE_PACKET_LENGTHS`, `PNJ2K_ENCODE_FILL_TRANSPARENT` and
@@ -1347,7 +1348,7 @@ pub struct pnj2k_codestream_params {
     ///
     /// Each `pnj2k_comment`'s `data` and `len` are its bytes, and its
     /// `registration` is 0 for binary data or 1 for UTF-8 text, written in
-    /// ISO/IEC 8859-15.
+    /// ISO/IEC 8859-15. One of no bytes writes no segment.
     pub comments: *const pnj2k_comment,
     /// The comments `comments` holds.
     pub comment_count: usize,
