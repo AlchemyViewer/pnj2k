@@ -107,6 +107,10 @@ impl Jp2 {
     /// If the definitions only restate the implicit colour order and there
     /// are no other channels, the channel definition box is omitted, as
     /// I.5.3.6 requires.
+    ///
+    /// An opacity channel, premultiplied or not, is of unsigned values, a
+    /// component's or a palette column's: an encode refuses a signed one
+    /// (T.800 Table I.16).
     #[must_use]
     pub fn channels(mut self, channels: &[ChannelDefinition]) -> Self {
         self.channels = channels.to_vec();
@@ -400,6 +404,23 @@ impl Jp2 {
             return Err(invalid(format!(
                 "colour channel {i} of signed values in enumerated colour space {space}: it takes \
                  unsigned channels alone (T.800 Table I.10)"
+            )));
+        }
+        // "All opacity channels shall be mapped from unsigned components"
+        // (T.800 Table I.16), premultiplied ones among them.
+        let opacity = [
+            ChannelDefinition::OPACITY,
+            ChannelDefinition::PREMULTIPLIED_OPACITY,
+        ];
+        if let Some(c) = h
+            .channels
+            .iter()
+            .find(|c| opacity.contains(&c.kind) && signed(usize::from(c.channel)))
+        {
+            return Err(invalid(format!(
+                "opacity channel {} of signed values: opacity comes of unsigned components \
+                 alone (T.800 Table I.16)",
+                c.channel
             )));
         }
         // T.800 I.5.3.6 forbids a channel definition box that only restates

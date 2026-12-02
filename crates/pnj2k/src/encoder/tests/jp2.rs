@@ -631,6 +631,48 @@ fn enumerated_colour_spaces_take_unsigned_channels_alone() {
     jp2_of(&[s()], Jp2::new().colour(grey)).unwrap();
 }
 
+/// "All opacity channels shall be mapped from unsigned components" (T.800
+/// Table I.16): an opacity or premultiplied opacity channel of signed
+/// values, a component's or a palette column's, is refused, whatever its
+/// association; an unsigned one is taken.
+#[test]
+fn opacity_comes_of_unsigned_components_alone() {
+    let (w, h) = (8u32, 8u32);
+    let plain: Vec<u8> = texture(w, h, 1, 3);
+    let signed: Vec<i32> = (0..w * h).map(|i| (i * 13 % 256) as i32 - 128).collect();
+    let u = || ComponentRef::new(&*plain, w, h, w as usize);
+    let s = || ComponentRef::new(&*signed, w, h, w as usize).precision(8, true);
+    let clause = "T.800 Table I.16";
+    let def = |kind: u16, association: u16| [ChannelDefinition::new(1, kind, association)];
+    let (opacity, premultiplied) = (
+        ChannelDefinition::OPACITY,
+        ChannelDefinition::PREMULTIPLIED_OPACITY,
+    );
+    for kind in [opacity, premultiplied] {
+        for association in [0, 1] {
+            let defs = def(kind, association);
+            refused_by(jp2_of(&[u(), s()], Jp2::new().channels(&defs)), clause);
+            let bytes = jp2_of(&[u(), u()], Jp2::new().channels(&defs)).unwrap();
+            assert_eq!(header_of(&bytes).channels[1], defs[0]);
+        }
+    }
+    // Through a palette: the column's sign is the channel's.
+    let idx: Vec<u8> = (0..w * h).map(|i| (i % 2) as u8).collect();
+    let index = || ComponentRef::new(&*idx, w, h, w as usize).precision(1, false);
+    let mapping = [
+        ComponentMapping::palette(0, 0),
+        ComponentMapping::palette(0, 1),
+    ];
+    let palette = |signed: bool| Palette::new(&[(8, false), (8, signed)], vec![0, 0, 255, 127]);
+    let jp2 = |signed: bool| {
+        Jp2::new()
+            .palette(palette(signed), &mapping)
+            .channels(&def(opacity, 0))
+    };
+    refused_by(jp2_of(&[index()], jp2(true)), clause);
+    jp2_of(&[index()], jp2(false)).unwrap();
+}
+
 /// The header box of `bytes`, which follows the signature and file type
 /// boxes, and the type of the box after it.
 fn header_box(bytes: &[u8]) -> (&[u8], &[u8]) {
