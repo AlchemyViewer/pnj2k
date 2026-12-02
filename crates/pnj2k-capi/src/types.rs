@@ -1399,7 +1399,8 @@ pub struct pnj2k_channel_definition {
     ///
     /// An opacity channel of either kind comes of an unsigned component or
     /// palette column: a signed one is `PNJ2K_INVALID_REQUEST` (T.800 Table
-    /// I.16).
+    /// I.16), and so is a second for one colour, its own or the whole
+    /// image's (I.5.3.6).
     pub kind: u32,
     /// The colour it is associated with, 1-based; 0 the whole image,
     /// 65535 none.

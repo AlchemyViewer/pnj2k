@@ -102,22 +102,22 @@ fn the_colour_specification_follows_the_channels() {
 
 /// A JPH file, which HT code-blocks make of the file, has one opacity
 /// channel at most, of the whole image (T.814 D.6.1); a JP2 file may
-/// have more, or one of a single colour.
+/// have more, each of its own colours (T.800 I.5.3.6), or one of a single
+/// colour.
 #[test]
 fn a_jph_file_has_one_opacity_channel_of_the_whole_image() {
     let (w, h) = (24u32, 20u32);
-    let px = texture(w, h, 3, 3);
-    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
-    let colour = ChannelDefinition::new(0, ChannelDefinition::COLOUR, 1);
+    let px = texture(w, h, 5, 3);
+    let image = ImageRef::new(&px, w, h, (w * 5) as usize, 5);
+    // Red, green and blue, then opacity of red and premultiplied opacity
+    // of green, or opacity of red and a channel of no type.
     let two = [
-        colour,
-        ChannelDefinition::new(1, ChannelDefinition::OPACITY, 0),
-        ChannelDefinition::new(2, ChannelDefinition::PREMULTIPLIED_OPACITY, 0),
+        ChannelDefinition::new(3, ChannelDefinition::OPACITY, 1),
+        ChannelDefinition::new(4, ChannelDefinition::PREMULTIPLIED_OPACITY, 2),
     ];
     let of_one = [
-        colour,
-        ChannelDefinition::new(1, ChannelDefinition::OPACITY, 1),
-        ChannelDefinition::new(2, ChannelDefinition::UNSPECIFIED, 65535),
+        ChannelDefinition::new(3, ChannelDefinition::OPACITY, 1),
+        ChannelDefinition::new(4, ChannelDefinition::UNSPECIFIED, 65535),
     ];
     for defs in [&two, &of_one] {
         let params = |style: BlockStyle| {
@@ -143,7 +143,7 @@ fn a_jph_file_has_one_opacity_channel_of_the_whole_image() {
     }
     // One of the whole image is a JPH file's too.
     let one = [
-        colour,
+        ChannelDefinition::new(0, ChannelDefinition::COLOUR, 1),
         ChannelDefinition::new(1, ChannelDefinition::OPACITY, 0),
     ];
     let px = texture(w, h, 2, 2);
@@ -671,6 +671,48 @@ fn opacity_comes_of_unsigned_components_alone() {
     };
     refused_by(jp2_of(&[index()], jp2(true)), clause);
     jp2_of(&[index()], jp2(false)).unwrap();
+}
+
+/// "There shall be either exactly one opacity channel, exactly one
+/// pre-multiplied opacity channel, or neither associated with a single
+/// colour channel in an image" (T.800 I.5.3.6): one of the whole image
+/// is associated with every colour, so a colour may not have two, of
+/// either kind, its own or the image's. Each colour may have its own.
+#[test]
+fn a_colour_has_one_opacity_channel_at_most() {
+    let (w, h) = (8u32, 8u32);
+    let plain: Vec<u8> = texture(w, h, 1, 4);
+    let u = || ComponentRef::new(&*plain, w, h, w as usize);
+    let rgb_and_two = || [u(), u(), u(), u(), u()];
+    let (opacity, premultiplied) = (
+        ChannelDefinition::OPACITY,
+        ChannelDefinition::PREMULTIPLIED_OPACITY,
+    );
+    let defs = |a: (u16, u16), b: (u16, u16)| {
+        [
+            ChannelDefinition::new(3, a.0, a.1),
+            ChannelDefinition::new(4, b.0, b.1),
+        ]
+    };
+    for (a, b) in [
+        // Both of the whole image, of a colour, or one of each.
+        ((opacity, 0), (premultiplied, 0)),
+        ((opacity, 1), (premultiplied, 1)),
+        ((premultiplied, 3), (opacity, 0)),
+        ((opacity, 0), (opacity, 2)),
+    ] {
+        let jp2 = Jp2::new().channels(&defs(a, b));
+        refused_by(jp2_of(&rgb_and_two(), jp2), "T.800 I.5.3.6");
+    }
+    for (a, b) in [
+        ((opacity, 1), (premultiplied, 2)),
+        ((opacity, 3), (opacity, 2)),
+        ((premultiplied, 0), (ChannelDefinition::UNSPECIFIED, 65535)),
+    ] {
+        let jp2 = Jp2::new().channels(&defs(a, b));
+        let bytes = jp2_of(&rgb_and_two(), jp2).unwrap();
+        assert_eq!(header_of(&bytes).channels[3..], defs(a, b));
+    }
 }
 
 /// The header box of `bytes`, which follows the signature and file type

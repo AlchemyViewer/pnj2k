@@ -110,7 +110,8 @@ impl Jp2 {
     ///
     /// An opacity channel, premultiplied or not, is of unsigned values, a
     /// component's or a palette column's: an encode refuses a signed one
-    /// (T.800 Table I.16).
+    /// (T.800 Table I.16). A colour has one at most, its own or the whole
+    /// image's, which goes with every colour (I.5.3.6).
     #[must_use]
     pub fn channels(mut self, channels: &[ChannelDefinition]) -> Self {
         self.channels = channels.to_vec();
@@ -422,6 +423,26 @@ impl Jp2 {
                  alone (T.800 Table I.16)",
                 c.channel
             )));
+        }
+        // "There shall be either exactly one opacity channel, exactly one
+        // pre-multiplied opacity channel, or neither associated with a
+        // single colour channel" (T.800 I.5.3.6): one of the whole image
+        // goes with every colour.
+        for k in 1..=colours {
+            let n = h
+                .channels
+                .iter()
+                .filter(|c| {
+                    opacity.contains(&c.kind)
+                        && (c.association == ChannelDefinition::WHOLE_IMAGE
+                            || usize::from(c.association) == k)
+                })
+                .count();
+            if n > 1 {
+                return Err(invalid(format!(
+                    "{n} opacity channels with colour {k}, its own or the whole image's: one at                      most, opacity or premultiplied opacity (T.800 I.5.3.6)"
+                )));
+            }
         }
         // T.800 I.5.3.6 forbids a channel definition box that only restates
         // the implicit colour order and describes no other channels.
