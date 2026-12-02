@@ -1,5 +1,6 @@
 //! Checks Profile 0 and Profile 1 restrictions after parsing. See SIZ's
-//! Rsiz field in T.800 A.10 and Table A.45.
+//! Rsiz field in T.800 A.10 and Table A.45. And the restrictions T.814
+//! Annex A places on an HTJ2K codestream that a parse can see.
 //!
 //! Each broken restriction produces one warning named after its table row.
 //! Checks use the original header segments and, when needed, tile geometry.
@@ -76,6 +77,18 @@ pub(super) fn check(p: &Parsed<'_>, w: &mut Warnings) -> Result<(), Error> {
         w.push(Warning::ProfileRestriction {
             profile,
             restriction,
+        })?;
+    }
+    Ok(())
+}
+
+/// Warns of each restriction T.814 Annex A places on an HTJ2K codestream
+/// that `p`, one, breaks, once: an RGN marker segment's shift past 37
+/// (A.5), where Part 1 allows 255.
+pub(super) fn check_ht(p: &Parsed<'_>, w: &mut Warnings) -> Result<(), Error> {
+    if shift_over_37(p) {
+        w.push(Warning::HtRestriction {
+            restriction: "RGN marker segment",
         })?;
     }
     Ok(())

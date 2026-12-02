@@ -40,7 +40,9 @@
 //! - A codestream that declares Profile 0 or Profile 1 in Rsiz but breaks
 //!   one of the profile's restrictions (Table A.45) is warned of
 //!   ([`Warning::ProfileRestriction`]), once for each it breaks, and
-//!   decoded all the same.
+//!   decoded all the same. So is an HTJ2K codestream that breaks a
+//!   restriction of T.814 Annex A a parse can see, an RGN shift past 37
+//!   ([`Warning::HtRestriction`]).
 
 pub(crate) mod jp2;
 mod markers;
@@ -521,6 +523,7 @@ impl Codestream {
                     | Warning::TrailingData { .. }
                     | Warning::TilePartOrder { .. }
                     | Warning::ProfileRestriction { .. }
+                    | Warning::HtRestriction { .. }
                     | Warning::HtNotDeclared
             )
         };
@@ -1214,17 +1217,18 @@ impl<'a> Parser<'a> {
         if self.ht && !declared {
             self.w.push(Warning::HtNotDeclared)?;
         }
-        profile::check(
-            &profile::Parsed {
-                siz: &siz,
-                main: &main,
-                main_params: &main_params,
-                tiles: &tiles,
-                ppm: !self.ppm.is_empty(),
-                parts_in_order: self.parts_in_order,
-            },
-            &mut self.w,
-        )?;
+        let parsed = profile::Parsed {
+            siz: &siz,
+            main: &main,
+            main_params: &main_params,
+            tiles: &tiles,
+            ppm: !self.ppm.is_empty(),
+            parts_in_order: self.parts_in_order,
+        };
+        profile::check(&parsed, &mut self.w)?;
+        if self.ht || siz.rsiz & segments::RSIZ_HT != 0 {
+            profile::check_ht(&parsed, &mut self.w)?;
+        }
 
         Ok(Codestream {
             cache_identity: new_identity(),

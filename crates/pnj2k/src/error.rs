@@ -383,6 +383,17 @@ pub enum Warning {
         /// "tile-parts" or "precinct size".
         restriction: &'static str,
     },
+    /// The codestream breaks a restriction T.814 Annex A places on an HTJ2K
+    /// codestream.
+    ///
+    /// It is one: SIZ's Rsiz declares it (bit 14), or a COD or COC marker
+    /// segment gives HT code-blocks. It is decoded all the same.
+    HtRestriction {
+        /// The restriction broken, named by the marker segment Annex A
+        /// restricts: "RGN marker segment", whose shift (SPrgn) is at most
+        /// 37 (A.5).
+        restriction: &'static str,
+    },
     /// A box a JP2 file must hold is missing (T.800 I.2.2 and I.5).
     ///
     /// It is the file type box, the header box, or the header box's image
@@ -525,6 +536,10 @@ impl fmt::Display for Warning {
             } => write!(
                 f,
                 "the codestream breaks Profile {profile}'s restriction on {restriction} (T.800 Table A.45)"
+            ),
+            Warning::HtRestriction { restriction } => write!(
+                f,
+                "the HTJ2K codestream breaks the restriction on its {restriction} (T.814 Annex A)"
             ),
             Warning::MissingBox { kind } => {
                 write!(f, "the JP2 file has no '{}' box", box_name(kind))

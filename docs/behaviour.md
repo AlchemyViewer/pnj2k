@@ -371,7 +371,10 @@ In lenient mode:
   them, and neither is damage. HT
   code-blocks that neither Rsiz's bit 14 nor a CAP marker segment
   declares (T.814 A.2, A.3) are decoded all the same
-  (`Warning::HtNotDeclared`). A CPF marker segment's corresponding
+  (`Warning::HtNotDeclared`), and so is an HTJ2K codestream whose RGN
+  marker segment gives a shift past 37, which T.814 A.5 does not allow
+  where Part 1 allows 255 (`Warning::HtRestriction`, which names the
+  segment). A CPF marker segment's corresponding
   profile is reported (`Info::corresponding_profile`) and the codestream
   not held to it.
 - **Tile-components of both kinds of code-block** (code-block style bits

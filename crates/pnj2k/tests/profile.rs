@@ -538,6 +538,57 @@ fn a_codestream_that_breaks_its_profile_decodes_leniently() {
     assert_eq!(image.warnings(), [want]);
 }
 
+/// An HTJ2K codestream holds an RGN marker segment's shift to 37 whatever
+/// its profile (T.814 A.5), where Part 1 allows 255: a shift of 38, in the
+/// main header or a tile-part header, is warned of and fails a strict
+/// parse, and decodes leniently; one of 37 parses strictly, as does a
+/// shift of 38 in the same codestream of Part 1.
+#[test]
+fn an_htj2k_codestream_holds_the_rgn_shift_to_37() {
+    // Rsiz's bit 14, a CAP marker segment giving Part 15's capabilities
+    // (Pcap15, and a Ccap15 of 0), and HT code-blocks.
+    let ht = Stream {
+        style: 0x40,
+        main: vec![(0xFF50, vec![0, 2, 0, 0, 0, 0])],
+        ..Stream::new(1 << 14)
+    };
+    let rgn = |shift: u8| (0xFF5E, vec![0, 0, shift]);
+    let with = |s: &Stream, shift: u8, in_main: bool| {
+        let mut s = s.clone();
+        if in_main {
+            s.main.push(rgn(shift));
+        } else {
+            s.tile_header.push(rgn(shift));
+        }
+        s
+    };
+    let want = Warning::HtRestriction {
+        restriction: "RGN marker segment",
+    };
+    for in_main in [true, false] {
+        let s = with(&ht, 38, in_main);
+        assert_eq!(
+            broken(&s),
+            std::slice::from_ref(&want),
+            "in the main header: {in_main}"
+        );
+        let data = s.bytes();
+        assert_eq!(
+            Codestream::parse(&data, Mode::Strict).err(),
+            Some(Error::Strict(want.clone()))
+        );
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let image = Decoder::new()
+            .decode(&cs, &data, &DecodeRequest::new())
+            .unwrap();
+        assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
+        assert_eq!(image.warnings(), std::slice::from_ref(&want));
+        for s in [with(&ht, 37, in_main), with(&Stream::new(0), 38, in_main)] {
+            Codestream::parse(&s.bytes(), Mode::Strict).unwrap();
+        }
+    }
+}
+
 /// Each row of Table A.45 at the edge of what it allows, and what a
 /// profile does not restrict: these keep their profile, and parse in
 /// strict mode.
