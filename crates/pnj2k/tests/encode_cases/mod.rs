@@ -27,9 +27,6 @@ pub(crate) struct Case {
     pub(crate) lossless: bool,
     /// The tile grid's size and origin, where one is set.
     pub(crate) grid: Option<(u32, u32, u32, u32)>,
-    /// Whether a position-driven progression (RPCL or PCRL) orders some
-    /// of the packets.
-    pub(crate) by_position: bool,
     /// Whether PPM holds the packet headers of tile-parts of several tiles
     /// that take turns in the codestream.
     pub(crate) ppm_interleaved: bool,
@@ -139,7 +136,8 @@ impl Case {
     /// Rejections include too many tile-parts, coefficients needing more
     /// bit-planes than Part 1 permits, or an ROI shift exceeding 62 planes,
     /// a profile limit, the 37 an HTJ2K codestream allows or the passes
-    /// available in an all-pass layer.
+    /// available in an all-pass layer, and a position-driven progression
+    /// over sample separations that are not powers of two.
     pub(crate) fn encode_valid(&self) -> Result<Vec<u8>, TestCaseError> {
         match self.encode() {
             Ok(bytes) => Ok(bytes),
@@ -150,6 +148,7 @@ impl Case {
                     || m.contains("coefficients pass 62 bit-planes")
                     || m.contains("takes every pass only with more layers")
                     || m.contains("T.814 A.5")
+                    || m.contains("T.800 B.12.1.3")
                     || m.starts_with("Profile") =>
             {
                 Err(TestCaseError::reject(m))
@@ -190,17 +189,6 @@ impl Case {
         match &self.input {
             Input::Planar(p) => p.comps.iter().map(|c| c.precision).max().unwrap_or(8),
             Input::Interleaved { .. } => 8,
-        }
-    }
-
-    /// Whether the components' sample separations differ.
-    pub(crate) fn mixed_separations(&self) -> bool {
-        match &self.input {
-            Input::Planar(p) => p
-                .comps
-                .iter()
-                .any(|c| (c.dx, c.dy) != (p.comps[0].dx, p.comps[0].dy)),
-            Input::Interleaved { .. } => false,
         }
     }
 
@@ -547,10 +535,6 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                         .collect();
                     p = p.registration(&offsets);
                 }
-                let position =
-                    |o: usize| matches!(ORDERS[o], Progression::Rpcl | Progression::Pcrl);
-                let by_position =
-                    poc.map_or(position(order), |(_, a, b)| position(a) || position(b));
                 // Two volumes, split at a resolution, cover every packet.
                 if let Some((split, a, b)) = poc {
                     let n = u16::from(channels);
@@ -609,7 +593,6 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                     params: p.build().unwrap(),
                     lossless,
                     grid,
-                    by_position,
                     ppm_interleaved: markers.contains(Markers::PPM)
                         && grid.is_some()
                         && PARTS[parts] != TileParts::One,

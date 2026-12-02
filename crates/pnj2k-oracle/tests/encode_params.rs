@@ -26,16 +26,10 @@ proptest! {
 
     #[test]
     fn openjpeg_decodes_what_pnj2k_encodes(c in case()) {
-        // OpenJPEG fails a tile that holds no sample of a component. And it
-        // steps through a position-driven progression's positions by the
-        // smallest precinct step, which passes over the precincts of a
-        // component whose separation is not a power of two times the
-        // others' (T.800 B.12.1.3 visits every position), so it reads such
-        // packets in another order.
+        // OpenJPEG fails a tile that holds no sample of a component.
         prop_assume!(!c.has_empty_tile_component());
         // OpenJPEG holds samples in 32 bits, and its 9/7 is in `f32`.
         prop_assume!(c.deepest() <= 16);
-        prop_assume!(!(c.by_position && c.mixed_separations()));
         // And it takes PPM's headers tile by tile, where T.800 A.7.4 gives
         // the kth of them to the kth tile-part in the codestream, so it
         // misreads them once tile-parts of several tiles take turns.

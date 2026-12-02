@@ -223,6 +223,74 @@ fn planar_round_trip(
         .collect()
 }
 
+/// T.800 B.12.1.3 has XRsiz and YRsiz powers of two for each component
+/// to use RPCL ("must"), and B.12.1.4 to use PCRL ("shall"): an image a
+/// component of which is sampled otherwise is refused them, whether COD
+/// or a progression change orders its packets so, and even where every
+/// component is sampled alike. The other progressions take it, as RPCL
+/// and PCRL take separations that are powers of two, and a COD of RPCL
+/// that progression changes override orders no packet.
+#[test]
+fn rpcl_and_pcrl_take_sample_separations_that_are_powers_of_two() {
+    let (width, height) = (24u32, 18u32);
+    let a: Vec<u8> = texture(width, height, 1, 27);
+    let round_trip = |sep: (u8, u8), only: bool, b: EncodeParamsBuilder| {
+        let (w1, h1) = (
+            width.div_ceil(u32::from(sep.0)),
+            height.div_ceil(u32::from(sep.1)),
+        );
+        let s: Vec<u8> = (0..w1 * h1).map(|i| (i * 37 % 256) as u8).collect();
+        let second = ComponentRef::new(&*s, w1, h1, w1 as usize).subsampling(sep.0, sep.1);
+        let comps = if only {
+            vec![second]
+        } else {
+            vec![
+                ComponentRef::new(&*a, width, height, width as usize),
+                second,
+            ]
+        };
+        let image = Components::new(width, height, &comps);
+        let params = b.reversible(true).levels(2).build().unwrap();
+        let got = Encoder::new(params.clone())
+            .encode_components(&image)
+            .map(|_| planar_round_trip(params, &comps, image));
+        got.map(|got| {
+            let want = s.iter().map(|&v| i64::from(v)).collect::<Vec<_>>();
+            assert_eq!(got[comps.len() - 1], want, "{sep:?}");
+        })
+    };
+    let refused = |r: Result<(), Error>| match r {
+        Err(Error::InvalidParameter(m)) => assert!(m.contains("T.800 B.12.1.3"), "{m}"),
+        other => panic!("{other:?}"),
+    };
+    let order = |p: Progression| EncodeParams::builder().progression(p);
+    let changes = |p: Progression, q: Progression| {
+        EncodeParams::builder().progression_changes(&[
+            ProgressionChange::new(p, 0..1, 0..2, 1),
+            ProgressionChange::new(q, 1..33, 0..2, 1),
+        ])
+    };
+    for sep in [(3, 1), (1, 3), (6, 2)] {
+        for p in [Progression::Rpcl, Progression::Pcrl] {
+            refused(round_trip(sep, false, order(p)));
+            refused(round_trip(sep, true, order(p)));
+            refused(round_trip(sep, false, changes(Progression::Lrcp, p)));
+        }
+        for p in [Progression::Lrcp, Progression::Rlcp, Progression::Cprl] {
+            round_trip(sep, false, order(p)).unwrap();
+        }
+        let overridden =
+            changes(Progression::Lrcp, Progression::Cprl).progression(Progression::Rpcl);
+        round_trip(sep, false, overridden).unwrap();
+    }
+    for sep in [(2, 1), (1, 4), (2, 2)] {
+        for p in [Progression::Rpcl, Progression::Pcrl] {
+            round_trip(sep, false, order(p)).unwrap();
+            round_trip(sep, false, changes(Progression::Lrcp, p)).unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_planar_image_off_the_origin_round_trips_losslessly() {
     // 12-bit unsigned and 10-bit signed components on a grid from (3, 5),

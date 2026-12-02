@@ -937,6 +937,10 @@ impl EncodeParamsBuilder {
     }
 
     /// The progression order.
+    ///
+    /// RPCL and PCRL take components sampled a power of two apart on each
+    /// axis: an encode refuses them over any other separation (T.800
+    /// B.12.1.3, B.12.1.4).
     #[must_use]
     pub fn progression(mut self, progression: Progression) -> Self {
         self.params.progression = progression;
@@ -945,6 +949,9 @@ impl EncodeParamsBuilder {
 
     /// Progression order changes (POC), in place of the progression order;
     /// none by default.
+    ///
+    /// A change to RPCL or PCRL is refused as the progression order is,
+    /// over separations that are not powers of two.
     #[must_use]
     pub fn progression_changes(mut self, changes: &[ProgressionChange]) -> Self {
         self.params.progression_changes = changes.to_vec();

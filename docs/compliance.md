@@ -290,6 +290,7 @@ leaves the image as it is, and otherwise refuses the parameters with
 |---|---|---|
 | An empty comment | writes no COM marker segment for it | T.800 Table A.43: Lcom is 5 to 65,535, so a segment holds Rcom and at least a byte of comment |
 | A region of interest whose shift passes 37, where any component's code-blocks are HT ones | refuses it | T.814 A.5: SPrgn is at most 37 in an HTJ2K codestream, whatever its profile |
+| RPCL or PCRL, as the progression or in a progression change, over an image a component of which is sampled other than a power of two apart on either axis | refuses it | T.800 B.12.1.3 ("must") and B.12.1.4 ("shall"): XRsiz and YRsiz are powers of two for each component |
 
 ### What OpenJPEG misreads
 
@@ -298,7 +299,6 @@ test draws, which its twin passes over:
 
 | Codestream | OpenJPEG | T.800 |
 |---|---|---|
-| RPCL or PCRL where components' separations are not powers of two apart | steps through positions by the smallest precinct step, passing over some precincts' packets | B.12.1.3 visits every position |
 | PPM holding the packet headers of tile-parts of several tiles that take turns | takes the headers tile by tile | A.7.4 gives the kth to the kth tile-part in the codestream |
 | PPT segments in more than one tile-part header of a tile | keeps a tile's segments by their index through all its tile-parts, and refuses the second header's 0 ("Zppt 0 already read") | A.7.5 counts Zppt among the segments of its own header, as T.804's JJ2000 writes and reads it |
 | A tile-part with no bytes after SOD, its packets' headers packed elsewhere and every packet empty | fails the tile | Part 1 allows it |

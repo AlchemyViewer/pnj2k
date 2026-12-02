@@ -110,6 +110,7 @@ impl Plan {
                 )));
             }
         }
+        check_positions(params, shape)?;
         let comps: Vec<CompPlan> = (0..n).map(|c| comp_plan(params, c as u16)).collect();
         for (c, comp) in comps.iter().enumerate() {
             // The last precinct size given repeats: past the lowest
@@ -298,6 +299,47 @@ impl Plan {
             .max()
             .unwrap_or(1)
     }
+}
+
+/// Refuses a progression driven by position, RPCL or PCRL, over an image
+/// a component of which is sampled other than a power of two apart on
+/// either axis: T.800 B.12.1.3 has XRsiz and YRsiz powers of two for each
+/// component to use RPCL ("must"), and B.12.1.4 to use PCRL ("shall").
+/// The progressions packets are ordered by are the progression changes',
+/// where there are any, which take the place of COD's (B.12.3), and
+/// COD's otherwise. Every component of the image is held to it, those a
+/// change's volume leaves out among them, as the clauses' "each
+/// component" reads.
+fn check_positions(params: &EncodeParams, shape: &Shape) -> Result<(), Error> {
+    let name = |p: Progression| match p {
+        Progression::Rpcl => Some("RPCL"),
+        Progression::Pcrl => Some("PCRL"),
+        _ => None,
+    };
+    let used = if params.progression_changes.is_empty() {
+        name(params.progression)
+    } else {
+        params
+            .progression_changes
+            .iter()
+            .find_map(|pc| name(pc.progression))
+    };
+    let Some(name) = used else {
+        return Ok(());
+    };
+    let odd = shape
+        .comps
+        .iter()
+        .enumerate()
+        .find(|(_, c)| !c.dx.is_power_of_two() || !c.dy.is_power_of_two());
+    if let Some((c, comp)) = odd {
+        return Err(invalid(format!(
+            "{name} over component {c} sampled every {}x{}: RPCL and PCRL take sample \
+             separations that are powers of two (T.800 B.12.1.3, B.12.1.4)",
+            comp.dx, comp.dy
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses a Profile 0 tile some resolution of which, of at most 128x128,

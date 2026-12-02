@@ -233,7 +233,9 @@ as written.
   tiles (`Tiles`) and tile-parts (`TileParts`, `TileAllocation`),
   decomposition levels, the wavelet and the colour transform, code-blocks
   and their style (`BlockStyle`), precincts, the progression and its
-  changes (`ProgressionChange`), quantisation (`Quantisation`,
+  changes (`ProgressionChange`), RPCL and PCRL over sample separations
+  that are powers of two alone, as T.800 B.12.1.3 and B.12.1.4 have
+  them, quantisation (`Quantisation`,
   `QuantisationStyle`), each per component (`ComponentParams`); quality
   layers by bytes, slope, PSNR or every pass (`Layer`); SOP,
   EPH, TLM, PLT, PLM, PPM and PPT (`Markers`), a tile-part header's PPT
