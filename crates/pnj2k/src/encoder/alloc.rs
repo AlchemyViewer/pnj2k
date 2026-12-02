@@ -34,12 +34,7 @@
 //! block its precinct will, and with one set to a block, which the last
 //! layer's allocation tells before any packet is written. With several
 //! sets over several layers a block's first set is not known until its
-//! layer, and its packet gives placeholder passes. So does a codestream
-//! that names a corresponding profile (CPF), however its sets are
-//! written: it must be one a Part 1 codestream transcodes to (T.814 A.6,
-//! 8.8), whose packets hold the passes the Part 1 packets do, so its
-//! zero bit-planes are a block's own and the passes above its set are
-//! there, as placeholders.
+//! layer, and its packet gives placeholder passes.
 //!
 //! For a byte target, the threshold search counts the main and tile-part
 //! headers and every packet, including empty packets. Packet headers are
@@ -80,7 +75,7 @@
 
 use super::ht::SET_VALUES;
 use super::packets::{BitWriter, TagTree, UNKNOWN, bit_len};
-use super::params::{EncodeParams, HtSets, Markers, Profile};
+use super::params::{EncodeParams, HtSets, Markers};
 use super::write::{self, Header};
 use super::{Coded, Target, log_slope, slope_of};
 use crate::Error;
@@ -200,9 +195,6 @@ pub(crate) struct Allocator {
     /// Whether an HT block's first packet gives the sets before the one
     /// it writes as placeholder passes rather than as zero bit-planes.
     placeholders: bool,
-    /// Whether the codestream names a corresponding profile (CPF), which
-    /// holds its HT blocks to placeholder passes.
-    corresponding: bool,
     candidates: Vec<(u16, u32)>,
     /// The tiles being allocated, and their first block and precinct band:
     /// block states and trees are kept for them alone.
@@ -297,7 +289,6 @@ impl Allocator {
         self.work = 0;
         self.markers = params.markers;
         self.single = params.ht_sets == HtSets::Single;
-        self.corresponding = params.profile != Profile::Unrestricted;
         self.plm.clear();
         self.ppm.clear();
         self.ppm_heads.clear();
@@ -547,12 +538,7 @@ impl Allocator {
     ) -> Result<Done, Error> {
         self.span = span;
         self.bound = false;
-        // A codestream that names a corresponding profile is one a Part 1
-        // codestream of it transcodes to (T.814 A.6), whose packets hold
-        // the passes the Part 1 packets do (8.8): a block's first packet
-        // holds the passes above its set too, as placeholders, and its
-        // zero bit-planes are the block's own.
-        self.placeholders = self.corresponding || (!self.single && targets.len() > 1);
+        self.placeholders = !self.single && targets.len() > 1;
         self.reset(coded)?;
         // The search's estimate, made when a layer first has a size to meet.
         self.steps.clear();

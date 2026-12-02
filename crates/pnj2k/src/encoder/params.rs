@@ -289,8 +289,7 @@ pub enum HtSets {
     /// size; a layer before it holds the code-blocks most worth their bytes,
     /// as they will be, and nothing of the rest. Every HTJ2K decoder reads
     /// it: OpenJPEG and the reference software read an HT code-block from one
-    /// packet. Under a [`Profile`], the packet gives the bit-planes above
-    /// the set as placeholder passes, which OpenJPEG 2.5.4 does not read.
+    /// packet.
     #[default]
     Single,
     /// A layer may add refinement passes to a code-block's HT set, or send
@@ -313,10 +312,7 @@ pub enum HtSets {
 /// A codestream of HT code-blocks ([`BlockStyle::HT`]) declares Part 15 in
 /// Rsiz instead, and names a profile as that of the Part 1 codestream it
 /// corresponds to, in a CPF marker segment (T.814 A.6): it keeps to the
-/// profile's restrictions all the same. Each of its packets holds the
-/// passes that codestream's does (T.814 8.8), so a code-block's first
-/// packet gives the bit-planes above its HT set as placeholder passes
-/// (T.814 B.1), however [`HtSets`] has its sets written.
+/// profile's restrictions all the same.
 ///
 /// These are profiles Rsiz names. One whose number a PRF marker segment
 /// gives (T.800 A.5.3) is not among them, and the encoder writes no such

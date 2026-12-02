@@ -35,10 +35,6 @@ pub(crate) struct Case {
     pub(crate) bypass_roi: bool,
     /// Whether a region of interest shifts HT code-blocks.
     pub(crate) ht_roi: bool,
-    /// Whether HT code-blocks are written under a profile, which the
-    /// codestream names in CPF, so that a block's first packet gives the
-    /// bit-planes above its HT set as placeholder passes (T.814 8.8).
-    pub(crate) ht_cpf: bool,
 }
 
 /// The image a case encodes.
@@ -592,7 +588,6 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                 }
                 let bypass_roi = roi.is_some() && style & BlockStyle::BYPASS.bits() != 0;
                 let ht_roi = ht && roi.is_some();
-                let ht_cpf = ht && profile != Profile::Unrestricted;
                 Case {
                     input,
                     params: p.build().unwrap(),
@@ -603,7 +598,6 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                         && PARTS[parts] != TileParts::One,
                     bypass_roi,
                     ht_roi,
-                    ht_cpf,
                 }
             },
         )

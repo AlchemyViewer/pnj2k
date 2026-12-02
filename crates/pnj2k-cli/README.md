@@ -239,8 +239,8 @@ How it is coded:
   block coder, alone or with `vcausal`.
 - `--ht-sets single|multiple` says how HT code-blocks go into several
   layers: each code-block's one HT set whole in one layer, which every
-  decoder reads, but for OpenJPEG under `--profile`, and which leaves the
-  last layer as good as one layer of its size (the default); or a layer may add to a code-block or send it
+  decoder reads and which leaves the last layer as good as one layer of
+  its size (the default); or a layer may add to a code-block or send it
   another set, which brings each layer nearer the best for its size and
   makes the codestream larger, and which few decoders read.
 - `--precincts WxH[,WxH...]` sets power-of-two precinct sizes. List them
@@ -259,8 +259,7 @@ How it is coded:
   `--ppm` and `--ppt` write the optional marker segments.
 - `--profile 0|1` declares Profile 0 or 1, refusing what breaks it. An
   HTJ2K codestream names it as the profile it corresponds to, in a CPF
-  marker segment, and its packets hold that profile's Part 1 passes, a
-  code-block's bit-planes above its HT set as placeholder passes.
+  marker segment.
 - `--crg X,Y[;X,Y...]` writes component registration offsets.
 - `--jp2` writes a JP2 file whatever the extension; `--colour
   srgb|grey|sycc` or `--icc FILE` sets its colour space, by default sRGB
