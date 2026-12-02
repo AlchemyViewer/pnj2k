@@ -24,7 +24,7 @@ use std::ops::{Bound, Range, RangeBounds};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::codestream::{Codestream, Rect, Siz};
+use crate::codestream::{Codestream, CodingStyle, Component, Rect, Siz};
 use crate::colour::Conversion;
 use crate::error::Warnings;
 use crate::executor::Executor;
@@ -466,6 +466,9 @@ pub struct Decoder {
     level: Level,
     t1: tier1::Decoder,
     tile: Tile,
+    /// Layouts of other tiles kept beside `tile`, the latest first
+    /// ([`Decoder::lay_kept`]).
+    layouts: Vec<Tile>,
     t2: tier2::Scratch,
     keep: Vec<Option<u8>>,
     styles: Vec<u8>,
@@ -550,7 +553,7 @@ struct Lower {
 }
 
 /// Sizing inputs for a decode that can reuse the previous memory budget.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CachedRequest {
     reduce: u8,
     components: Option<(Bound<u16>, Bound<u16>)>,
@@ -599,6 +602,12 @@ struct CachedDecode {
 /// bytes, never by a digest of them: data is untrusted, and data made to
 /// match a digest would have a decode count another's working memory
 /// against the limit.
+///
+/// Beside it, the estimates of the last few [`EstimateShape`]s of codestream: a
+/// viewer streams textures whose main headers differ in their
+/// quantisation, which the estimate reads only as it chooses each
+/// component's samples, and a shape is all that the estimate reads, each
+/// value compared as it is.
 #[derive(Default)]
 struct Estimate {
     /// The data's first bytes, as many as [`Codestream::estimate_end`]
@@ -609,6 +618,86 @@ struct Estimate {
     /// What else the estimate was made for, and the estimate; `None` where
     /// there is none to take, as after a decode that failed.
     made: Option<(EstimateKey, u64)>,
+    /// The estimates of the last shapes, the latest first.
+    shapes: [Option<(EstimateShape, u64)>; SHAPES],
+}
+
+/// The shapes of codestream whose estimates a decoder keeps.
+const SHAPES: usize = 4;
+
+impl Estimate {
+    /// The estimate kept for `shape`.
+    fn shaped(&self, shape: &EstimateShape) -> Option<u64> {
+        self.shapes
+            .iter()
+            .flatten()
+            .find(|(s, _)| s == shape)
+            .map(|&(_, bytes)| bytes)
+    }
+
+    /// Keeps `bytes` as `shape`'s estimate, the latest.
+    fn keep_shape(&mut self, shape: &EstimateShape, bytes: u64) {
+        let at = self
+            .shapes
+            .iter()
+            .position(|e| e.as_ref().is_some_and(|(s, _)| s == shape))
+            .unwrap_or(SHAPES - 1);
+        self.shapes[..=at].rotate_right(1);
+        self.shapes[0] = Some((*shape, bytes));
+    }
+}
+
+/// All that [`line_bytes`] reads of a codestream of one tile, with no
+/// parameters of its own, of at most [`MAX_CHANNELS`] components
+/// ([`Codestream::estimate_end`]), beside the request's [`EstimateKey`]:
+/// the image and its tile, and each component, its coding style, its
+/// region-of-interest shift and the samples it is synthesised in, which
+/// are all its quantisation is read for ([`path_of`]); and whether the
+/// colour transform is on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EstimateShape {
+    key: EstimateKey,
+    grid: [u32; 10],
+    comps: [Option<(Component, CodingStyle, u8, Path)>; MAX_CHANNELS],
+    mct: bool,
+}
+
+impl EstimateShape {
+    /// `cs`'s shape for a decode of `req` whose key is `key`, where it has
+    /// one ([`Codestream::estimate_end`] has a tile alone, with no
+    /// parameters of its own).
+    fn of(cs: &Codestream, req: &DecodeRequest<'_>, key: EstimateKey) -> Option<Self> {
+        let siz = &cs.siz;
+        let n = siz.components.len();
+        let p = cs.tile_params(0);
+        if n > MAX_CHANNELS || p.comps.len() != n {
+            return None;
+        }
+        let mut comps = [None; MAX_CHANNELS];
+        for (c, slot) in comps.iter_mut().enumerate().take(n) {
+            let (cp, comp) = (&p.comps[c], siz.components[c]);
+            let path = path_of(cp, comp.precision, alpha_at(n, c), req);
+            *slot = Some((comp, cp.style, cp.roi_shift, path));
+        }
+        let grid = [
+            siz.x0,
+            siz.y0,
+            siz.x1,
+            siz.y1,
+            siz.tx0,
+            siz.ty0,
+            siz.tw,
+            siz.th,
+            siz.tiles_x,
+            siz.tiles_y,
+        ];
+        Some(Self {
+            key,
+            grid,
+            comps,
+            mct: p.mct,
+        })
+    }
 }
 
 /// An estimate a decode worked out or took, and what a decoder keeps it
@@ -621,6 +710,8 @@ struct Made {
     /// Whether the decode took it from those the decoder kept, which then
     /// keeps it still unless the budget let the decoder's storage go.
     taken: bool,
+    /// The codestream's shape, where it has one.
+    shape: Option<EstimateShape>,
 }
 
 /// The longest main header, a JP2 file's boxes before it included, whose
@@ -633,7 +724,7 @@ const ESTIMATE_HEADER_BYTES: usize = 4096;
 /// What a decode's working-memory estimate reads beside the data's first
 /// bytes: the mode and limits the codestream was parsed with, and all that
 /// [`line_bytes`] reads of the request.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct EstimateKey {
     mode: Mode,
     limits: Limits,
@@ -666,6 +757,13 @@ thread_local! {
     /// worked out rather than kept, for tests of when they keep one.
     pub(crate) static ESTIMATES_MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
+
+/// The layouts a decoder keeps beside its tile's ([`Decoder::lay_kept`]).
+const KEPT_LAYOUTS: usize = 3;
+
+/// The most bytes a layout kept beside a decoder's tile's takes
+/// ([`Tile::layout_bytes`]): those of textures up to 512 by 512.
+const KEPT_LAYOUT_BYTES: u64 = 64 << 10;
 
 impl Default for Decoder {
     fn default() -> Self {
@@ -706,6 +804,7 @@ impl Default for Decoder {
             lower: Lower::default(),
             cache: None,
             estimate: Estimate::default(),
+            layouts: Vec::new(),
         }
     }
 }
@@ -1064,6 +1163,8 @@ impl Decoder {
             + held(&self.lower.windows)
             + held(&self.lower.above)
             + held(&self.estimate.header)
+            + held(&self.layouts)
+            + self.layouts.iter().map(Tile::layout_bytes).sum::<u64>()
     }
 
     fn release_cache(&mut self) {
@@ -1112,6 +1213,7 @@ impl Decoder {
         if result.is_err() {
             self.cache = None;
             self.estimate.made = None;
+            self.estimate.shapes = Default::default();
         }
         result
     }
@@ -1156,13 +1258,32 @@ impl Decoder {
                     end,
                     bytes,
                     taken,
+                    shape: None,
+                }),
+            );
+        }
+        let shape = EstimateShape::of(cs, req, key);
+        let taken = false;
+        if let Some(bytes) = shape.as_ref().and_then(|s| kept.shaped(s)) {
+            debug_assert_eq!(
+                bytes,
+                line_bytes(cs, req, pixels),
+                "the estimate kept for this shape is not this codestream's"
+            );
+            return (
+                bytes,
+                Some(Made {
+                    key,
+                    end,
+                    bytes,
+                    taken,
+                    shape,
                 }),
             );
         }
         #[cfg(test)]
         ESTIMATES_MADE.set(ESTIMATES_MADE.get() + 1);
         let bytes = line_bytes(cs, req, pixels);
-        let taken = false;
         (
             bytes,
             Some(Made {
@@ -1170,6 +1291,7 @@ impl Decoder {
                 end,
                 bytes,
                 taken,
+                shape,
             }),
         )
     }
@@ -1182,17 +1304,21 @@ impl Decoder {
     /// is kept still, unless the budget let the decoder's storage go, the
     /// estimate with it: it is then kept again, so that the next decode of
     /// the same headers takes it, as it takes the buffers that grow again.
-    fn keep_estimate(&mut self, data: &[u8], made: Option<Made>) {
-        let Some(Made {
+    fn keep_estimate(&mut self, data: &[u8], made: Option<&Made>) {
+        let Some(&Made {
             key,
             end,
             bytes,
             taken,
+            ref shape,
         }) = made
         else {
             return;
         };
         let kept = &mut self.estimate;
+        if let Some(shape) = shape {
+            kept.keep_shape(shape, bytes);
+        }
         if taken && kept.made.is_some() {
             return;
         }
@@ -1306,7 +1432,7 @@ impl Decoder {
             let (lines, made) = self.estimated_line_bytes(cs, data, req, true);
             let counted = shape.bytes().saturating_add(lines);
             let counted = self.budget(cs, data, req, true, counted)?;
-            self.keep_estimate(data, made);
+            self.keep_estimate(data, made.as_ref());
             let mut pixels = output::filled(len, 0)?;
             let stride = shape.width as usize * shape.format.channels();
             let run = self.run_pixels(cs, data, req, &mut pixels, stride, shape.height, counted)?;
@@ -1426,7 +1552,7 @@ impl Decoder {
             let (lines, made) = self.estimated_line_bytes(cs, data, req, true);
             let counted = shape.bytes().saturating_add(lines);
             let counted = self.budget(cs, data, req, true, counted)?;
-            self.keep_estimate(data, made);
+            self.keep_estimate(data, made.as_ref());
             let SamplesMut::U8(buf) = &mut out.samples else {
                 unreachable!("an 8-bit format's buffer was checked to hold bytes");
             };
@@ -1604,7 +1730,7 @@ impl Decoder {
         }
         let (lines, made) = self.estimated_line_bytes(cs, data, req, false);
         let bytes = self.budget(cs, data, req, false, bytes.saturating_add(lines))?;
-        self.keep_estimate(data, made);
+        self.keep_estimate(data, made.as_ref());
         self.counted = bytes;
         let mut planes: Vec<Plane> = planes
             .into_iter()
@@ -1775,6 +1901,39 @@ impl Decoder {
         result
     }
 
+    /// Puts in `tile` a layout kept of the shape tile `rect` and its
+    /// parameters `p` lay out ([`Tile::lays_out_as`]), where `tile` holds
+    /// another and one of the [`KEPT_LAYOUTS`] kept beside it is that: a
+    /// viewer streaming textures of a few kinds, such as small textures of
+    /// three and four components, then makes each kind's code-blocks,
+    /// precincts and tag trees once. Where none is, `tile`'s layout is
+    /// kept, if it is small ([`KEPT_LAYOUT_BYTES`]), and the least recent
+    /// kept one's storage laid into.
+    fn lay_kept(&mut self, cs: &Codestream, rect: Rect, p: &TileParams, tile: &mut Tile) {
+        let again = |t: &Tile| t.lays_out_as(&cs.siz, &cs.limits, rect, p);
+        if again(tile) {
+            return;
+        }
+        if let Some(i) = self.layouts.iter().position(again) {
+            std::mem::swap(tile, &mut self.layouts[i]);
+            self.layouts[..=i].rotate_right(1);
+            return;
+        }
+        if !tile.can_lay_again()
+            || tile.layout_bytes() > KEPT_LAYOUT_BYTES
+            || self.layouts.try_reserve_exact(KEPT_LAYOUTS).is_err()
+        {
+            return;
+        }
+        let spare = if self.layouts.len() == KEPT_LAYOUTS {
+            self.layouts.pop().unwrap_or_default()
+        } else {
+            Tile::default()
+        };
+        let kept = std::mem::replace(tile, spare);
+        self.layouts.insert(0, kept);
+    }
+
     /// Lays a tile out and reads the packets a decode keeps into it.
     #[expect(
         clippy::too_many_arguments,
@@ -1792,9 +1951,11 @@ impl Decoder {
         w: &mut Warnings,
     ) -> Result<(), Error> {
         let n = p.comps.len();
-        match self.share {
-            Some((share, _)) => tile.layout_within(cs, rect, p, share),
-            None => tile.layout(cs, rect, p),
+        if let Some((share, _)) = self.share {
+            tile.layout_within(cs, rect, p, share)
+        } else {
+            self.lay_kept(cs, rect, p, tile);
+            tile.layout(cs, rect, p)
         }?;
         self.t2.layout_share = self.share.map(|(share, _)| share);
         clear_for(&mut self.keep, n)?;

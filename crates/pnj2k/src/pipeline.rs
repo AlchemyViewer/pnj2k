@@ -842,6 +842,13 @@ impl<T: Lane> Strip<T> {
         self.unheld();
     }
 
+    /// Takes `band`, of the subband [`setup`](Self::setup) took, its
+    /// quantisation alone differing, and the factor its step gives.
+    fn restep(&mut self, band: Band, factor: f64) {
+        self.band = band;
+        self.factor = factor as f32;
+    }
+
     /// Holds no row of code-blocks, and has no feed: as a decode starts.
     fn unheld(&mut self) {
         self.y0 = self.band.rect.y0;
@@ -1437,6 +1444,9 @@ pub(crate) struct Chain<T: 'static> {
     deep: bool,
     /// What the chain was last laid out for ([`SetFor`]).
     set_for: Option<SetFor>,
+    /// The laying out of the layout's subbands whose steps the strips took
+    /// ([`Tile::bands_laid`]).
+    stepped: u64,
 }
 
 /// What a chain is laid out for: the tile's layout ([`Tile::generation`]),
@@ -1457,6 +1467,66 @@ struct SetFor {
     roi: u8,
     style: u8,
     forced: (bool, bool),
+}
+
+/// A level's factors for its even and odd lines in each direction: the
+/// 9/7's K and 1 / K, or for a line of one sample, 1 and the halving 1D_SR
+/// (F.3.6) gives it; horizontal even and odd, then vertical.
+fn level_factors<T>(ops: &Ops<T>, r: &Rect) -> (f64, f64, f64, f64) {
+    if ops.reversible {
+        return (1.0, 1.0, 1.0, 1.0);
+    }
+    // A line's odd samples enter at half where the steps across it hold
+    // them so; the columns' at their own value.
+    let half = if ops.odd_half { 0.5 } else { 1.0 };
+    let dim = |n: u32, odd: f64| if n >= 2 { (K, odd / K) } else { (1.0, 0.5) };
+    let (he, ho) = dim(r.width(), half);
+    let (ve, vo) = dim(r.height(), 1.0);
+    (he, ho, ve, vo)
+}
+
+/// The unit of a chain set up for `s` ([`band_factor`]): magnitudes are
+/// at twice their value, and 16-bit samples carry the fixed point's
+/// fraction bits for the component's range.
+fn unit(s: &Setup<'_>, fixed: bool) -> f64 {
+    if fixed {
+        (f64::from(FIX) - f64::from(s.precision)).exp2() / 2.0
+    } else {
+        0.5
+    }
+}
+
+/// The factor subband `band` of resolution `r` takes its magnitudes into
+/// the samples of a chain set up for `s` by, the chain's top level being
+/// `top` where `r` is 0 and `r` otherwise: its step, the chain's `unit`
+/// and the level's factors for the band's lines, the lowest resolution's
+/// those of the first level.
+fn band_factor<T>(
+    s: &Setup<'_>,
+    ops: &Ops<T>,
+    unit: f64,
+    top: usize,
+    r: usize,
+    band: &Band,
+) -> f64 {
+    let res = s.tile.comp_resolutions(s.comp);
+    let f = if r == 0 {
+        if top >= 1 {
+            let (he, _, ve, _) = level_factors(ops, &res[1].rect);
+            he * ve
+        } else {
+            1.0
+        }
+    } else {
+        let (he, ho, ve, vo) = level_factors(ops, &res[r].rect);
+        match band.orient {
+            Orient::Hl => ho * ve,
+            Orient::Lh => he * vo,
+            Orient::Hh => ho * vo,
+            Orient::Ll => 1.0,
+        }
+    };
+    band.step * unit * f
 }
 
 /// How a tile-component is decoded.
@@ -1535,6 +1605,9 @@ impl<T: Lane> Chain<T> {
         if self.set_for == Some(set_for) && self.levels[..self.level_count].iter().all(|l| l.whole)
         {
             self.again();
+            if self.stepped != s.tile.bands_laid() {
+                self.restep(s, ops, fixed);
+            }
             return Ok(());
         }
         self.set_for = None;
@@ -1572,52 +1645,25 @@ impl<T: Lane> Chain<T> {
         }
         let deep = self.window.y0 > rect.y0;
         self.deep = deep;
-        // Each level's factors for its even and odd lines in each
-        // direction: the 9/7's K and 1 / K, or for a line of one sample,
-        // 1 and the halving 1D_SR (F.3.6) gives it.
-        let half = if ops.odd_half { 0.5 } else { 1.0 };
-        let factors = |r: &Rect| -> (f64, f64, f64, f64) {
-            if ops.reversible {
-                return (1.0, 1.0, 1.0, 1.0);
-            }
-            // A line's odd samples enter at half where the steps across
-            // it hold them so; the columns' at their own value.
-            let dim = |n: u32, odd: f64| if n >= 2 { (K, odd / K) } else { (1.0, 0.5) };
-            let (he, ho) = dim(r.width(), half);
-            let (ve, vo) = dim(r.height(), 1.0);
-            (he, ho, ve, vo)
-        };
-        // Magnitudes are at twice their value; 16-bit samples carry the
-        // fixed point's fraction bits for the component's range.
-        let unit = if fixed {
-            (f64::from(FIX) - f64::from(s.precision)).exp2() / 2.0
-        } else {
-            0.5
-        };
         let roi = u32::from(s.roi);
+        let unit = unit(s, fixed);
         let bands = s.tile.res_bands(&res[0]);
-        let ll_factor = if top >= 1 {
-            let (he, _, ve, _) = factors(&res[1].rect);
-            he * ve
-        } else {
-            1.0
-        };
-        let ll = bands[0].step * unit * ll_factor;
+        let ll = band_factor(s, ops, unit, top, 0, &bands[0]);
         self.strips[0].setup(bands[0], roi, s.style, ll, [cols[0], rows[0]]);
         for (r, level) in res.iter().enumerate().take(top + 1).skip(1) {
-            let (he, ho, ve, vo) = factors(&level.rect);
+            let (he, _, ve, _) = level_factors(ops, &level.rect);
             let bands = s.tile.res_bands(level);
             let rect = level.rect;
             let n = needed((rect.x0, rect.x1), cols[r]);
             let v = needed((rect.y0, rect.y1), rows[r]);
             for (b, band) in bands.iter().enumerate() {
-                let (f, span) = match band.orient {
-                    Orient::Hl => (ho * ve, [high(n), low(v)]),
-                    Orient::Lh => (he * vo, [low(n), high(v)]),
-                    Orient::Hh => (ho * vo, [high(n), high(v)]),
-                    Orient::Ll => (1.0, [low(n), low(v)]),
+                let span = match band.orient {
+                    Orient::Hl => [high(n), low(v)],
+                    Orient::Lh => [low(n), high(v)],
+                    Orient::Hh => [high(n), high(v)],
+                    Orient::Ll => [low(n), low(v)],
                 };
-                let factor = band.step * unit * f;
+                let factor = band_factor(s, ops, unit, r, r, band);
                 self.strips[1 + 3 * (r - 1) + b].setup(*band, roi, s.style, factor, span);
             }
             let below = if r == 1 { 1.0 } else { he * ve };
@@ -1635,7 +1681,27 @@ impl<T: Lane> Chain<T> {
             lv.direct = direct;
         }
         self.set_for = Some(set_for);
+        self.stepped = s.tile.bands_laid();
         Ok(())
+    }
+
+    /// Takes the subbands of a layout of the same geometry as the one the
+    /// chain was set up for ([`Tile::generation`]) into its strips, with the
+    /// factors their steps give, as [`setup`](Self::setup) takes them: the
+    /// layout's quantisation alone may differ.
+    fn restep(&mut self, s: &Setup<'_>, ops: &Ops<T>, fixed: bool) {
+        let res = s.tile.comp_resolutions(s.comp);
+        let top = usize::from(s.top);
+        let unit = unit(s, fixed);
+        let bands = s.tile.res_bands(&res[0]);
+        self.strips[0].restep(bands[0], band_factor(s, ops, unit, top, 0, &bands[0]));
+        for (r, level) in res.iter().enumerate().take(top + 1).skip(1) {
+            for (b, band) in s.tile.res_bands(level).iter().enumerate() {
+                let factor = band_factor(s, ops, unit, r, r, band);
+                self.strips[1 + 3 * (r - 1) + b].restep(*band, factor);
+            }
+        }
+        self.stepped = s.tile.bands_laid();
     }
 
     /// Lays the chain out again as it was last laid out, every level held

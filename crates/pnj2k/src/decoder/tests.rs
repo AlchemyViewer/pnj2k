@@ -2961,6 +2961,47 @@ mod kept_estimates {
         assert!(!kept(&mut decoder, image(&cs, &a, &whole)));
     }
 
+    /// Textures of one shape whose main headers differ in their
+    /// quantisation, as a viewer streams them, take the estimate kept for
+    /// the shape, among the shapes of others decoded between, and it is
+    /// what each would work out; a texture of another shape, or a decode of
+    /// another request, works its own out.
+    #[test]
+    fn an_estimate_is_kept_for_textures_of_one_shape() {
+        use crate::encoder::Quantisation;
+        let stepped = |step: f64, seed: u32| {
+            let pixels = busy_image(32, 32, 3, seed);
+            let params = EncodeParams::second_life()
+                .into_builder()
+                .quantisation(Quantisation::new().step(step))
+                .build()
+                .unwrap();
+            Encoder::new(params)
+                .encode(&ImageRef::new(&pixels, 32, 32, 96, 3))
+                .unwrap()
+        };
+        let (a, b) = (stepped(1.0 / 256.0, 5), stepped(1.0 / 64.0, 6));
+        let (ca, cb) = (parse(&a), parse(&b));
+        let (ea, eb) = (ca.estimate_end().unwrap(), cb.estimate_end().unwrap());
+        assert_ne!(a[..ea], b[..eb], "the textures' main headers are the same");
+        let others = [texture(32, 32, 4, 7), texture(48, 32, 3, 8)];
+        let others = others.map(|o| (parse(&o), o));
+        let whole = DecodeRequest::new();
+        let mut decoder = Decoder::new();
+        assert!(!kept(&mut decoder, image(&ca, &a, &whole)));
+        for (cs, data) in &others {
+            assert!(!kept(&mut decoder, image(cs, data, &whole)));
+        }
+        assert!(kept(&mut decoder, image(&cb, &b, &whole)));
+        assert!(kept(&mut decoder, image(&ca, &a, &whole)));
+        for (cs, data) in &others {
+            assert!(kept(&mut decoder, image(cs, data, &whole)));
+        }
+        let reduced = DecodeRequest::new().reduce(1);
+        assert!(!kept(&mut decoder, image(&cb, &b, &reduced)));
+        assert!(kept(&mut decoder, image(&ca, &a, &reduced)));
+    }
+
     /// The estimate a decoder keeps is made for the codestream's mode and
     /// limits, and is forgotten where a decode fails: one of the same
     /// bytes parsed otherwise works its own out, and so does one after a
@@ -3044,7 +3085,7 @@ mod kept_estimates {
             assert!(fresh.as_ref().err().is_none_or(over), "{fresh:?}");
             let mut decoder = Decoder::new();
             let (_, made) = decoder.estimated_line_bytes(&cs, &a, &req, true);
-            decoder.keep_estimate(&a, made);
+            decoder.keep_estimate(&a, made.as_ref());
             let before = ESTIMATES_MADE.get();
             assert_eq!(decoder.decode(&cs, &a, &req), fresh, "under {limit}");
             assert_eq!(ESTIMATES_MADE.get(), before, "the estimate was not kept");
@@ -3062,11 +3103,13 @@ mod kept_estimates {
     /// and is refused or passed as on a decoder that decoded the prefix and
     /// forgot its estimate. Limits about the least each decode needs alone
     /// are tried: a decode past its budget in old buffers may pass where
-    /// one under it fails.
+    /// one under it fails. The prefix is a sixteenth of the texture, so
+    /// that the two need limits far enough apart for the decode on a kept
+    /// estimate to be refused, whatever the bytes a decoder's state takes.
     #[test]
     fn a_kept_estimate_meets_a_later_limit_as_one_worked_out() {
         let a = texture(64, 64, 4, 5);
-        let prefix = &a[..a.len() / 4];
+        let prefix = &a[..a.len() / 16];
         let threads = ScopedThreads::new(2);
         let req = DecodeRequest::new().executor(&threads);
         let alone = |data: &[u8], limit: u64| {

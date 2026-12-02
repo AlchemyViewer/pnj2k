@@ -67,6 +67,17 @@ a viewer re-decoding a texture from a longer prefix lays it out once. The
 copies count against `max_layout_bytes`, and the kept arrays go first
 where they leave no room for a different layout.
 
+Beside its tile's layout a decoder keeps up to three layouts of other
+geometries, each of at most 64 KiB (`Decoder::lay_kept`), so that a viewer
+streaming textures of a few kinds, such as small textures of three and
+four components, lossy and lossless, makes each kind's code-blocks,
+precincts and tag trees once. They count as storage the decoder keeps.
+A layout of the same geometry keeps its generation (`Tile::generation`),
+so that a component's chain set up for it is taken again, its strips
+taking the new subbands' steps (`Chain::restep`); and the working-memory
+estimate is kept for the last four shapes of codestream, compared value by
+value, as well as for the last main header to the byte.
+
 ## Tier-2
 
 `tier2::read` walks a tile's packets in progression order across tile-parts.

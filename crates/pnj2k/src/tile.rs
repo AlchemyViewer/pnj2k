@@ -131,9 +131,14 @@ pub(crate) struct Tile {
     made: Made,
     /// Which layout the tile-components, resolutions and subbands are: a
     /// number no other layout of any tile has had, kept where a layout is
-    /// taken again whole ([`Tile::laid_again`]), so that what is worked out
-    /// from them may be kept with it ([`Tile::generation`]).
+    /// taken again whole ([`Tile::laid_again`]) or of the same geometry
+    /// ([`Tile::made_again`]), so that what is worked out from them may be
+    /// kept with it ([`Tile::generation`]).
     generation: u64,
+    /// Which laying out of them it is, renewed but where the layout is
+    /// taken again whole: their quantisation may differ from the last's of
+    /// the same generation ([`Tile::bands_laid`]).
+    bands_laid: u64,
 }
 
 /// A layout's [`generation`](Tile::generation) no other has had.
@@ -563,9 +568,9 @@ impl Tile {
         if share && self.laid_again(siz, limits, rect, p) {
             return Ok(());
         }
-        // Laid out anew, its resolutions and subbands are another layout's,
-        // whatever they come to.
-        self.generation = new_generation();
+        // Laid anew, its subbands are another laying out's, whatever their
+        // quantisation comes to.
+        self.bands_laid = new_generation();
         // The code-blocks, precincts and tag trees stay until it is known
         // whether this layout takes them again.
         self.made.params = None;
@@ -742,6 +747,9 @@ impl Tile {
             self.laid_for(siz, rect, p);
             return Ok(());
         }
+        // Made anew, its code-blocks are another layout's, whatever they
+        // come to.
+        self.generation = new_generation();
         self.unmake();
         // Each precinct-band's two tag trees, sized as they will be made.
         let (mut levels, mut nodes) = (0u64, 0u64);
@@ -830,14 +838,7 @@ impl Tile {
     /// again, its code-blocks, precincts and tag trees reset as they were
     /// made, and nothing worked out anew.
     fn laid_again(&mut self, siz: &Siz, limits: &Limits, rect: Rect, p: &TileParams) -> bool {
-        let made = &self.made;
-        // The cheap tests first: a decoder that meets textures of other
-        // sizes or depths turns them away before the parameters.
-        let same = made.valid
-            && made.rect == rect
-            && made.components[..] == siz.components[..]
-            && made.limits.as_ref() == Some(limits)
-            && made.params.as_ref() == Some(p);
+        let same = self.lays_again(siz, limits, rect, p);
         if same {
             self.contributions.clear();
             self.broken.clear();
@@ -846,9 +847,75 @@ impl Tile {
         same
     }
 
+    /// Whether laying out tile `rect` of the image `siz`, its coding
+    /// parameters `p`, under `limits` would take this layout again whole
+    /// ([`laid_again`](Self::laid_again)), changing nothing.
+    pub(crate) fn lays_again(
+        &self,
+        siz: &Siz,
+        limits: &Limits,
+        rect: Rect,
+        p: &TileParams,
+    ) -> bool {
+        let made = &self.made;
+        // The cheap tests first: a decoder that meets textures of other
+        // sizes or depths turns them away before the parameters.
+        made.valid
+            && made.rect == rect
+            && made.components[..] == siz.components[..]
+            && made.limits.as_ref() == Some(limits)
+            && made.params.as_ref() == Some(p)
+    }
+
+    /// Whether laying out tile `rect` of the image `siz`, its coding
+    /// parameters `p`, under `limits` would lay out this layout's
+    /// tile-components, resolutions and subbands, so that it takes its
+    /// code-blocks, precincts and tag trees again
+    /// ([`made_again`](Self::made_again)): the parameters may differ in
+    /// anything but each tile-component's levels, code-block size and
+    /// precincts, such as their quantisation, as one texture's do from
+    /// another's of its kind.
+    pub(crate) fn lays_out_as(
+        &self,
+        siz: &Siz,
+        limits: &Limits,
+        rect: Rect,
+        p: &TileParams,
+    ) -> bool {
+        let made = &self.made;
+        let Some(q) = &made.params else {
+            return false;
+        };
+        let shape = |s: &CodingStyle| (s.levels, s.xcb, s.ycb, s.precincts);
+        made.valid
+            && made.rect == rect
+            && made.components[..] == siz.components[..]
+            && made.limits.as_ref() == Some(limits)
+            && q.comps.len() == p.comps.len()
+            && q.comps
+                .iter()
+                .zip(p.comps.iter())
+                .all(|(a, b)| shape(&a.style) == shape(&b.style))
+    }
+
+    /// Whether the layout can be taken again whole: it was laid for a tile,
+    /// components and parameters it notes ([`laid_for`](Self::laid_for)).
+    pub(crate) fn can_lay_again(&self) -> bool {
+        self.made.valid && self.made.params.is_some()
+    }
+
+    /// Which laying out of the tile-components, resolutions and subbands the
+    /// layout holds: the same number where it was taken again whole, and
+    /// where they were laid out anew one no layout of any tile has had.
+    pub(crate) fn bands_laid(&self) -> u64 {
+        self.bands_laid
+    }
+
     /// Which layout the tile-components, resolutions and subbands are: the
-    /// same number where a layout was taken again whole, and where they are
-    /// laid out anew one no layout of any tile has had.
+    /// same number where a layout was taken again, whole or with its
+    /// subbands' quantisation alone laid anew
+    /// ([`made_again`](Self::made_again)), and where its code-blocks are
+    /// made anew one no layout of any tile has had.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
