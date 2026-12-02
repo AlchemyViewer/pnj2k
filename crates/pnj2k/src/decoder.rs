@@ -3223,8 +3223,11 @@ fn band_line(
     // The samples every component hands out, and the lines of them a row
     // of the first component's top code-blocks spans.
     let mut shared = None;
+    // The colour transform's path, kept from one of its components to the
+    // next.
+    let mut joined = Joined::default();
     for c in (0..n).filter(|&c| needs(siz, rect, joins, wanted(c), c)) {
-        if tile_path(cs, t, p, req, area, &wanted, c)? == Path::Deep {
+        if tile_path(cs, t, p, req, area, &wanted, c, &mut joined)? == Path::Deep {
             return None;
         }
         let comp = siz.components[c];
@@ -4282,41 +4285,53 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
     let banded = may_band(req, pixels) && (0..siz.tiles()).any(|t| has_parts(cs, t) && split(t));
     // The slots each feed of a tile split in two uses.
     let band_slots = ahead::slots_for(2, req.threads());
+    // The colour transform's path, kept from one of its components to the
+    // next in a tile.
+    let mut joined = Joined::default();
     let mut total = 0u64;
     // The widest line any component hands out in each sample type.
     let mut handed = [0u64; 3];
+    // Per sample type: each strip's samples, and each level's ring and
+    // half-line. A component's tiles fill them as far as their levels
+    // reach, and its count takes them back to zero for the next, so that
+    // a decode zeroes them once and reads no more than its levels fill:
+    // sixteen strips of the 97 for a texture of five levels.
+    let mut strips = [[0u64; 1 + 3 * 32]; 3];
+    let mut rings = [[0u64; 32]; 3];
+    let mut halves = [[0u64; 32]; 3];
+    // Decoded ahead: the cells each strip's row is cut into, the
+    // code-blocks in one and the samples of the largest. Only a decode
+    // over threads decodes ahead.
+    #[expect(
+        clippy::unnecessary_lazy_evaluations,
+        reason = "`then_some` would zero them where nothing reads them"
+    )]
+    let mut cells = ahead.then(|| [[(0u64, 0u64, 0u64); 1 + 3 * 32]; 3]);
+    // The second band's, over the tiles split in two: its strips' cells
+    // with the rows each feed keeps for both bands, and its levels' rings
+    // and half-lines. Only a decode over threads splits a tile so.
+    #[expect(
+        clippy::unnecessary_lazy_evaluations,
+        reason = "`then_some` would zero them where nothing reads them"
+    )]
+    let mut band2 = banded.then(|| {
+        (
+            [[(0u64, 0u64, 0u64, 0u64); 1 + 3 * 32]; 3],
+            [[0u64; 32]; 3],
+            [[0u64; 32]; 3],
+        )
+    });
     for c in (usize::from(comps.start)..usize::from(comps.end)).chain(partners.clone()) {
         let comp = siz.components[c];
-        // Per sample type: each strip's samples, each level's ring and
-        // half-line, and the widest line handed out.
-        let mut strips = [[0u64; 1 + 3 * 32]; 3];
-        let mut rings = [[0u64; 32]; 3];
-        let mut halves = [[0u64; 32]; 3];
+        // Per sample type: the widest line handed out and the levels
+        // synthesised; decoded ahead, the line a chain of no level
+        // gathers and the most levels any tile gives the component.
         let mut lines = [0u64; 3];
         let mut tops = [None::<u8>; 3];
-        // Decoded ahead: the cells each strip's row is cut into, the
-        // code-blocks in one and the samples of the largest; the line a
-        // chain of no level gathers; and the most levels any tile gives
-        // the component. Only a decode over threads decodes ahead.
-        #[expect(
-            clippy::unnecessary_lazy_evaluations,
-            reason = "`then_some` would zero them where nothing reads them"
-        )]
-        let mut cells = ahead.then(|| [[(0u64, 0u64, 0u64); 1 + 3 * 32]; 3]);
         let mut gathered = [0u64; 3];
         let mut most_levels = [None::<u8>; 3];
-        // The second band's, over the tiles split in two: its strips'
-        // cells with the rows each feed keeps for both bands, its levels'
-        // rings and half-lines, its lines; and whether some tile of the
-        // sample type is decoded in one band. Only a decode over threads
-        // splits a tile so.
-        #[expect(
-            clippy::unnecessary_lazy_evaluations,
-            reason = "`then_some` would zero them where nothing reads them"
-        )]
-        let mut cells2 = banded.then(|| [[(0u64, 0u64, 0u64, 0u64); 1 + 3 * 32]; 3]);
-        let mut rings2 = [[0u64; 32]; 3];
-        let mut halves2 = [[0u64; 32]; 3];
+        // The second band's, over the tiles split in two; and whether
+        // some tile of the sample type is decoded in one band.
         let mut lines2 = [0u64; 3];
         let mut gathered2 = [0u64; 3];
         let mut tops2 = [None::<u8>; 3];
@@ -4324,7 +4339,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
         let mut whole = [false; 3];
         for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
             let p = cs.tile_params(t);
-            let Some(path) = tile_path(cs, t, p, req, area, &wanted, c) else {
+            let Some(path) = tile_path(cs, t, p, req, area, &wanted, c, &mut joined) else {
                 continue;
             };
             let two = banded && split(t);
@@ -4350,7 +4365,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
                     let j = usize::from(r) - 1;
                     rings[lane][j] = rings[lane][j].max(ring);
                     halves[lane][j] = halves[lane][j].max(half);
-                    if two {
+                    if let (true, Some((_, rings2, halves2))) = (two, &mut band2) {
                         let (ring, half) = pipeline::level_samples(rect, true, size);
                         rings2[lane][j] = rings2[lane][j].max(ring);
                         halves2[lane][j] = halves2[lane][j].max(half);
@@ -4374,7 +4389,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
                         most.1.max(group),
                         most.2.max(wide * high),
                     );
-                    if let (true, Some(cells2)) = (two, &mut cells2) {
+                    if let (true, Some((cells2, _, _))) = (two, &mut band2) {
                         let most = &mut cells2[lane][s.index];
                         *most = (
                             most.0.max(count),
@@ -4403,72 +4418,91 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
         }
         let mut widest = 0;
         for lane in 0..3 {
+            // A sample type none of the component's tiles take counts
+            // nothing. Of one they take, the strips and levels they reach
+            // are taken, each left zero for the next component.
+            let Some(top) = tops[lane] else {
+                continue;
+            };
+            let reach = 1 + 3 * usize::from(top);
+            let strip_samples = taken(&mut strips[lane][..reach]).sum::<u64>();
             // Decoded ahead, a strip's row lies in cells, as each of its
             // feed's slots' does: the slots of a tile decoded in one band,
-            // or where every tile is split in two, those of a band.
+            // or where every tile is split in two, those of a band. Beside
+            // the samples of its cells, what its feed's rows take.
             let slots = if whole[lane] {
                 ahead::SLOTS
             } else {
                 band_slots
             };
-            let rows = if let Some(cells) = &cells {
-                let row = |&(count, _, most): &(u64, u64, u64)| count.saturating_mul(most);
-                let held = cells[lane].iter().map(row).fold(0u64, u64::saturating_add);
-                held.saturating_mul(1 + slots as u64)
-                    .saturating_add(gathered[lane])
-            } else {
-                strips[lane].iter().sum::<u64>()
+            let in_cells = cells.as_mut().map(|cells| {
+                taken(&mut cells[lane][..reach]).fold(
+                    (0u64, 0u64),
+                    |(held, bytes), (count, group, most)| {
+                        (
+                            held.saturating_add(count.saturating_mul(most)),
+                            bytes.saturating_add(ahead::row_bytes(count, group)),
+                        )
+                    },
+                )
+            });
+            let rows = match in_cells {
+                Some((held, _)) => held
+                    .saturating_mul(1 + slots as u64)
+                    .saturating_add(gathered[lane]),
+                None => strip_samples,
             };
             let samples = rows
-                + rings[lane].iter().sum::<u64>()
-                + 2 * halves[lane].iter().sum::<u64>()
+                + taken(&mut rings[lane][..usize::from(top)]).sum::<u64>()
+                + 2 * taken(&mut halves[lane][..usize::from(top)]).sum::<u64>()
                 + lines[lane];
             let size = if lane == 0 { 2 } else { 4 };
-            total = total.saturating_add(samples.saturating_mul(size));
-            if let Some(top) = tops[lane] {
-                total = total.saturating_add(pipeline::chain_struct_bytes(top));
-            }
-            if let (Some(cells), Some(levels)) = (&cells, most_levels[lane]) {
+            total = total
+                .saturating_add(samples.saturating_mul(size))
+                .saturating_add(pipeline::chain_struct_bytes(top));
+            if let (Some((_, bytes)), Some(levels)) = (in_cells, most_levels[lane]) {
                 // Its feeds, one per strip at every level, and what each
                 // feed's rows take beside their samples.
-                let rows = cells[lane]
-                    .iter()
-                    .map(|&(count, group, _)| ahead::row_bytes(count, group));
                 total = total
                     .saturating_add(ahead::feed_bytes(1 + 3 * u64::from(levels)))
-                    .saturating_add(rows.fold(0u64, u64::saturating_add));
+                    .saturating_add(bytes);
             }
             widest = widest.max(lines[lane]);
             handed[lane] = handed[lane].max(lines[lane]);
             // The second band's chain of the sample type: each strip's row
             // in cells, its feed's slots and the rows the feed keeps for
             // both bands; its rings, half-lines and line; its levels and
-            // strips; and its feeds with what their rows take.
-            let (Some(levels), Some(cells2)) = (most_levels2[lane], &cells2) else {
+            // strips; and its feeds with what their rows take. Its strips
+            // and levels too are taken as far as its tiles reach.
+            let (Some(top), Some(levels), Some((cells2, rings2, halves2))) =
+                (tops2[lane], most_levels2[lane], &mut band2)
+            else {
                 continue;
             };
-            let row = |&(count, _, most, edge): &(u64, u64, u64, u64)| {
+            let reach = 1 + 3 * usize::from(top);
+            let row = |count: u64, most: u64, edge: u64| {
                 count
                     .saturating_mul(most)
                     .saturating_mul(1 + band_slots as u64 + edge)
             };
-            let samples = cells2[lane]
-                .iter()
-                .map(row)
-                .fold(gathered2[lane], u64::saturating_add)
-                + rings2[lane].iter().sum::<u64>()
-                + 2 * halves2[lane].iter().sum::<u64>()
+            let (held, kept) = taken(&mut cells2[lane][..reach]).fold(
+                (gathered2[lane], 0u64),
+                |(held, kept), (count, group, most, edge)| {
+                    (
+                        held.saturating_add(row(count, most, edge)),
+                        kept.saturating_add(ahead::kept_row_bytes(count, group, edge)),
+                    )
+                },
+            );
+            let samples = held
+                + taken(&mut rings2[lane][..usize::from(top)]).sum::<u64>()
+                + 2 * taken(&mut halves2[lane][..usize::from(top)]).sum::<u64>()
                 + lines2[lane];
-            total = total.saturating_add(samples.saturating_mul(size));
-            if let Some(top) = tops2[lane] {
-                total = total.saturating_add(pipeline::chain_struct_bytes(top));
-            }
-            let kept = cells2[lane]
-                .iter()
-                .map(|&(count, group, _, edge)| ahead::kept_row_bytes(count, group, edge));
             total = total
+                .saturating_add(samples.saturating_mul(size))
+                .saturating_add(pipeline::chain_struct_bytes(top))
                 .saturating_add(ahead::feed_bytes(1 + 3 * u64::from(levels)))
-                .saturating_add(kept.fold(0u64, u64::saturating_add));
+                .saturating_add(kept);
         }
         // The pixels a line of the component makes, in each band.
         total = total.saturating_add(widest);
@@ -4500,7 +4534,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
             let mut rows = 0u64;
             let range = usize::from(comps.start)..usize::from(comps.end);
             for c in range.chain(partners.clone()) {
-                match tile_path(cs, t, p, req, area, &wanted, c) {
+                match tile_path(cs, t, p, req, area, &wanted, c, &mut joined) {
                     None | Some(Path::Deep) => continue,
                     Some(_) => {}
                 }
@@ -4532,11 +4566,23 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
     total
 }
 
+/// Each of `values`, leaving it zero.
+fn taken<T: Default>(values: &mut [T]) -> impl Iterator<Item = T> + '_ {
+    values.iter_mut().map(std::mem::take)
+}
+
 /// The path component `c` of tile `t`, of parameters `p`, takes in a
 /// decode of `req` over `area`, where `wanted` says which components it
 /// asks for, as [`Decoder::tile_body`] resolves it: its own, or the widest
 /// of the three the colour transform joins; `None` where the decode does
-/// not need it.
+/// not need it. The three each take that path, so `joined` keeps it for
+/// the next of them asked for in the same tile: it is worked out once a
+/// tile, where each of the three would otherwise work out all three's own
+/// paths and whether the transform applies.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a tile-component, the decode that asks for it, and what is kept between them"
+)]
 fn tile_path(
     cs: &Codestream,
     t: u32,
@@ -4545,6 +4591,7 @@ fn tile_path(
     area: Rect,
     wanted: &dyn Fn(usize) -> bool,
     c: usize,
+    joined: &mut Joined,
 ) -> Option<Path> {
     let siz = &cs.siz;
     let n = siz.components.len();
@@ -4562,12 +4609,38 @@ fn tile_path(
         )
     };
     if c < 3 {
-        let needed = [0, 1, 2].map(|c| c < p.comps.len() && needs(siz, rect, joins, wanted(c), c));
-        if transform_in(siz, p, rect, req.reduce, area, joins, &needed) == Transform::Applies {
-            return Some(joined_path(siz, (0..3).map(own)));
+        let path = joined.of(t, || {
+            let needed =
+                [0, 1, 2].map(|c| c < p.comps.len() && needs(siz, rect, joins, wanted(c), c));
+            let transform = transform_in(siz, p, rect, req.reduce, area, joins, &needed);
+            (transform == Transform::Applies).then(|| joined_path(siz, (0..3).map(own)))
+        });
+        if path.is_some() {
+            return path;
         }
     }
     Some(own(c))
+}
+
+/// The path the colour transform runs its three components in, in the
+/// tile [`tile_path`] last resolved it for, or `None` where it does not
+/// apply there. It depends on the request, so it is kept for one request
+/// alone.
+#[derive(Default)]
+struct Joined(Option<(u32, Option<Path>)>);
+
+impl Joined {
+    /// Tile `t`'s, from `resolve` where another tile's is kept.
+    fn of(&mut self, t: u32, resolve: impl FnOnce() -> Option<Path>) -> Option<Path> {
+        if let Some((kept, path)) = self.0
+            && kept == t
+        {
+            return path;
+        }
+        let path = resolve();
+        self.0 = Some((t, path));
+        path
+    }
 }
 
 /// The code-blocks across and down the subband `band` of resolution `r`

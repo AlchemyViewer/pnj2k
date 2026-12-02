@@ -5024,3 +5024,652 @@ mod into_whole_levels {
         }
     }
 }
+
+mod counted_chains {
+    use proptest::prelude::*;
+
+    use super::{InGroups, InTurn, Of, SmallBands, busy_image};
+    use crate::codestream::Rect;
+    use crate::decode::Executor;
+    use crate::decoder::{
+        Path, Transform, alpha_at, band_line, block_grid, chain_bytes, has_parts, joined_path,
+        may_band, needs, path_of, requested, transform_in,
+    };
+    use crate::encode::{ComponentParams, ComponentRef, Components, Roi, Tiles};
+    use crate::pipeline::{self, ahead, relay};
+    use crate::tile::{TileParams, band_rect, component_rect, rect_at_level, subbands};
+    use crate::{Codestream, DecodeRequest, EncodeParams, Encoder, Mode};
+
+    /// [`chain_bytes`] as it was when it zeroed each component's strips
+    /// and levels for every sample type and resolved the colour
+    /// transform's path for each of its three components: what it counts
+    /// is to stay the same.
+    fn chain_bytes_reference(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
+        let Ok((comps, area)) = requested(cs, req) else {
+            return 0;
+        };
+        let siz = &cs.siz;
+        let n = siz.components.len();
+        let deep = req.region.is_some();
+        let wanted = |c: usize| (usize::from(comps.start)..usize::from(comps.end)).contains(&c);
+        // The components asked for, and those the colour transform joins.
+        let partners = (0..3.min(n)).filter(|&c| !wanted(c));
+        let ahead = req.threads() > 1;
+        // The tiles whose rows are split into two bands.
+        let split =
+            |t: u32| band_line(cs, t, cs.tile_params(t), req, &comps, area, pixels).is_some();
+        let banded =
+            may_band(req, pixels) && (0..siz.tiles()).any(|t| has_parts(cs, t) && split(t));
+        // The slots each feed of a tile split in two uses.
+        let band_slots = ahead::slots_for(2, req.threads());
+        let mut total = 0u64;
+        // The widest line any component hands out in each sample type.
+        let mut handed = [0u64; 3];
+        for c in (usize::from(comps.start)..usize::from(comps.end)).chain(partners.clone()) {
+            let comp = siz.components[c];
+            // Per sample type: each strip's samples, each level's ring and
+            // half-line, and the widest line handed out.
+            let mut strips = [[0u64; 1 + 3 * 32]; 3];
+            let mut rings = [[0u64; 32]; 3];
+            let mut halves = [[0u64; 32]; 3];
+            let mut lines = [0u64; 3];
+            let mut tops = [None::<u8>; 3];
+            // Decoded ahead: the cells each strip's row is cut into, the
+            // code-blocks in one and the samples of the largest; the line a
+            // chain of no level gathers; and the most levels any tile gives
+            // the component. Only a decode over threads decodes ahead.
+            #[expect(
+                clippy::unnecessary_lazy_evaluations,
+                reason = "`then_some` would zero them where nothing reads them"
+            )]
+            let mut cells = ahead.then(|| [[(0u64, 0u64, 0u64); 1 + 3 * 32]; 3]);
+            let mut gathered = [0u64; 3];
+            let mut most_levels = [None::<u8>; 3];
+            // The second band's, over the tiles split in two: its strips'
+            // cells with the rows each feed keeps for both bands, its levels'
+            // rings and half-lines, its lines; and whether some tile of the
+            // sample type is decoded in one band. Only a decode over threads
+            // splits a tile so.
+            #[expect(
+                clippy::unnecessary_lazy_evaluations,
+                reason = "`then_some` would zero them where nothing reads them"
+            )]
+            let mut cells2 = banded.then(|| [[(0u64, 0u64, 0u64, 0u64); 1 + 3 * 32]; 3]);
+            let mut rings2 = [[0u64; 32]; 3];
+            let mut halves2 = [[0u64; 32]; 3];
+            let mut lines2 = [0u64; 3];
+            let mut gathered2 = [0u64; 3];
+            let mut tops2 = [None::<u8>; 3];
+            let mut most_levels2 = [None::<u8>; 3];
+            let mut whole = [false; 3];
+            for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
+                let p = cs.tile_params(t);
+                let Some(path) = tile_path_reference(cs, t, p, req, area, &wanted, c) else {
+                    continue;
+                };
+                let two = banded && split(t);
+                let cp = &p.comps[c];
+                let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
+                let lane = match path {
+                    Path::Rev16 | Path::Irr16 => 0,
+                    Path::Rev32 => 1,
+                    Path::Irr32 => 2,
+                    Path::Deep => continue,
+                };
+                let levels = cp.style.levels;
+                let Some(top) = levels.checked_sub(req.reduce) else {
+                    continue;
+                };
+                let rows = 1u64 << cp.style.ycb;
+                whole[lane] |= !two;
+                for r in 0..=top {
+                    if r > 0 {
+                        let size = if lane == 0 { 2 } else { 4 };
+                        let rect = rect_at_level(tc, (levels - r).into());
+                        let (ring, half) = pipeline::level_samples(rect, deep, size);
+                        let j = usize::from(r) - 1;
+                        rings[lane][j] = rings[lane][j].max(ring);
+                        halves[lane][j] = halves[lane][j].max(half);
+                        if two {
+                            let (ring, half) = pipeline::level_samples(rect, true, size);
+                            rings2[lane][j] = rings2[lane][j].max(ring);
+                            halves2[lane][j] = halves2[lane][j].max(half);
+                        }
+                    }
+                    // One strip a subband, in the order of T.800 F.3.1.
+                    let (xcb, ycb) = cp.style.block_size(r);
+                    for s in subbands(levels, r) {
+                        let band = band_rect(tc, s.level.into(), s.orient);
+                        let high = rows.min(band.height().into());
+                        let samples = high * u64::from(band.width());
+                        strips[lane][s.index] = strips[lane][s.index].max(samples);
+                        let Some(cells) = &mut cells else {
+                            continue;
+                        };
+                        let (across, _) = block_grid(cp, r, band);
+                        let (count, group, wide) =
+                            ahead::cell_grid(across, xcb, band.width().into());
+                        let most = &mut cells[lane][s.index];
+                        *most = (
+                            most.0.max(count),
+                            most.1.max(group),
+                            most.2.max(wide * high),
+                        );
+                        if let (true, Some(cells2)) = (two, &mut cells2) {
+                            let most = &mut cells2[lane][s.index];
+                            *most = (
+                                most.0.max(count),
+                                most.1.max(group),
+                                most.2.max(wide * high),
+                                most.3.max(ahead::edge_rows(ycb)),
+                            );
+                        }
+                    }
+                }
+                let width = rect_at_level(tc, (levels - top).into()).width();
+                lines[lane] = lines[lane].max(width.into());
+                if top == 0 {
+                    gathered[lane] = gathered[lane].max(width.into());
+                }
+                tops[lane] = tops[lane].max(Some(top));
+                most_levels[lane] = most_levels[lane].max(Some(levels));
+                if two {
+                    lines2[lane] = lines2[lane].max(width.into());
+                    if top == 0 {
+                        gathered2[lane] = gathered2[lane].max(width.into());
+                    }
+                    tops2[lane] = tops2[lane].max(Some(top));
+                    most_levels2[lane] = most_levels2[lane].max(Some(levels));
+                }
+            }
+            let mut widest = 0;
+            for lane in 0..3 {
+                // Decoded ahead, a strip's row lies in cells, as each of its
+                // feed's slots' does: the slots of a tile decoded in one band,
+                // or where every tile is split in two, those of a band.
+                let slots = if whole[lane] {
+                    ahead::SLOTS
+                } else {
+                    band_slots
+                };
+                let rows = if let Some(cells) = &cells {
+                    let row = |&(count, _, most): &(u64, u64, u64)| count.saturating_mul(most);
+                    let held = cells[lane].iter().map(row).fold(0u64, u64::saturating_add);
+                    held.saturating_mul(1 + slots as u64)
+                        .saturating_add(gathered[lane])
+                } else {
+                    strips[lane].iter().sum::<u64>()
+                };
+                let samples = rows
+                    + rings[lane].iter().sum::<u64>()
+                    + 2 * halves[lane].iter().sum::<u64>()
+                    + lines[lane];
+                let size = if lane == 0 { 2 } else { 4 };
+                total = total.saturating_add(samples.saturating_mul(size));
+                if let Some(top) = tops[lane] {
+                    total = total.saturating_add(pipeline::chain_struct_bytes(top));
+                }
+                if let (Some(cells), Some(levels)) = (&cells, most_levels[lane]) {
+                    // Its feeds, one per strip at every level, and what each
+                    // feed's rows take beside their samples.
+                    let rows = cells[lane]
+                        .iter()
+                        .map(|&(count, group, _)| ahead::row_bytes(count, group));
+                    total = total
+                        .saturating_add(ahead::feed_bytes(1 + 3 * u64::from(levels)))
+                        .saturating_add(rows.fold(0u64, u64::saturating_add));
+                }
+                widest = widest.max(lines[lane]);
+                handed[lane] = handed[lane].max(lines[lane]);
+                // The second band's chain of the sample type: each strip's row
+                // in cells, its feed's slots and the rows the feed keeps for
+                // both bands; its rings, half-lines and line; its levels and
+                // strips; and its feeds with what their rows take.
+                let (Some(levels), Some(cells2)) = (most_levels2[lane], &cells2) else {
+                    continue;
+                };
+                let row = |&(count, _, most, edge): &(u64, u64, u64, u64)| {
+                    count
+                        .saturating_mul(most)
+                        .saturating_mul(1 + band_slots as u64 + edge)
+                };
+                let samples = cells2[lane]
+                    .iter()
+                    .map(row)
+                    .fold(gathered2[lane], u64::saturating_add)
+                    + rings2[lane].iter().sum::<u64>()
+                    + 2 * halves2[lane].iter().sum::<u64>()
+                    + lines2[lane];
+                total = total.saturating_add(samples.saturating_mul(size));
+                if let Some(top) = tops2[lane] {
+                    total = total.saturating_add(pipeline::chain_struct_bytes(top));
+                }
+                let kept = cells2[lane]
+                    .iter()
+                    .map(|&(count, group, _, edge)| ahead::kept_row_bytes(count, group, edge));
+                total = total
+                    .saturating_add(ahead::feed_bytes(1 + 3 * u64::from(levels)))
+                    .saturating_add(kept.fold(0u64, u64::saturating_add));
+            }
+            // The pixels a line of the component makes, in each band.
+            total = total.saturating_add(widest);
+            if most_levels2.iter().any(Option::is_some) {
+                total = total.saturating_add(widest);
+            }
+        }
+        if ahead {
+            // The pipes of the jobs that synthesise a component each: as many
+            // as the jobs beside the output's, each counted in every sample
+            // type at the widest line a component hands out in it, with the
+            // component each is for.
+            // Split in two, the second band's jobs have pipes of their own:
+            // half the jobs' at the most, the first band's being counted
+            // among those of a tile decoded in one band.
+            let second = if banded { req.threads() as u64 / 2 } else { 0 };
+            let helpers = (req.threads() as u64)
+                .saturating_sub(1)
+                .saturating_add(second);
+            let pipes = relay::pipe_bytes(handed[0], 2)
+                .saturating_add(relay::pipe_bytes(handed[1], 4))
+                .saturating_add(relay::pipe_bytes(handed[2], 4))
+                .saturating_add(size_of::<u32>() as u64);
+            total = total.saturating_add(helpers.saturating_mul(pipes));
+            // The list of rows of code-blocks: the most any tile lists.
+            let mut most = 0u64;
+            for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
+                let p = cs.tile_params(t);
+                let mut rows = 0u64;
+                let range = usize::from(comps.start)..usize::from(comps.end);
+                for c in range.chain(partners.clone()) {
+                    match tile_path_reference(cs, t, p, req, area, &wanted, c) {
+                        None | Some(Path::Deep) => continue,
+                        Some(_) => {}
+                    }
+                    let cp = &p.comps[c];
+                    let comp = siz.components[c];
+                    let Some(top) = cp.style.levels.checked_sub(req.reduce) else {
+                        continue;
+                    };
+                    let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
+                    for r in 0..=top {
+                        for s in subbands(cp.style.levels, r) {
+                            let band = band_rect(tc, s.level.into(), s.orient);
+                            let (_, down) = block_grid(cp, r, band);
+                            rows += down;
+                        }
+                    }
+                }
+                most = most.max(rows);
+            }
+            // Split in two, a tile lists each band's rows, which are the
+            // tile's and no more: a row both bands need is listed once.
+            total = total
+                .saturating_add(ahead::list_bytes(most))
+                .saturating_add(ahead::worker_bytes(req.threads()));
+            if banded {
+                total = total.saturating_add(ahead::BAND_LOCKS * ahead::LOCK_BYTES);
+            }
+        }
+        total
+    }
+
+    /// The path of a tile-component as [`chain_bytes_reference`] resolved
+    /// it: the colour transform's three each resolve the path it runs
+    /// them in.
+    fn tile_path_reference(
+        cs: &Codestream,
+        t: u32,
+        p: &TileParams,
+        req: &DecodeRequest<'_>,
+        area: Rect,
+        wanted: &dyn Fn(usize) -> bool,
+        c: usize,
+    ) -> Option<Path> {
+        let siz = &cs.siz;
+        let n = siz.components.len();
+        let rect = siz.tile_rect(t);
+        let joins = p.mct && n >= 3 && (0..3).any(wanted);
+        if c >= p.comps.len() || !needs(siz, rect, joins, wanted(c), c) {
+            return None;
+        }
+        let own = |c: usize| {
+            path_of(
+                &p.comps[c],
+                siz.components[c].precision,
+                alpha_at(n, c),
+                req,
+            )
+        };
+        if c < 3 {
+            let needed =
+                [0, 1, 2].map(|c| c < p.comps.len() && needs(siz, rect, joins, wanted(c), c));
+            if transform_in(siz, p, rect, req.reduce, area, joins, &needed) == Transform::Applies {
+                return Some(joined_path(siz, (0..3).map(own)));
+            }
+        }
+        Some(own(c))
+    }
+
+    /// A marker segment that sets a coding parameter, put into the first
+    /// tile-part header of tile `tile`: by `kind`, a COC or a COD that sets
+    /// the levels, the code-blocks' size and the wavelet, and the COD the
+    /// colour transform by `value`'s low bit; an RGN that shifts by
+    /// `value`; or a QCD or QCC that sets guard bits and steps by `value`.
+    #[derive(Clone, Debug)]
+    struct Spliced {
+        tile: u16,
+        kind: u8,
+        comp: u8,
+        levels: u8,
+        blocks: (u8, u8),
+        reversible: bool,
+        value: u8,
+    }
+
+    impl Spliced {
+        /// The segment's marker code and body, in an image of `n`
+        /// components.
+        fn segment(&self, n: u8) -> (u16, Vec<u8>) {
+            let c = self.comp % n;
+            let (xcb, ycb) = (self.blocks.0 - 2, self.blocks.1 - 2);
+            let wavelet = u8::from(self.reversible);
+            let guard = (self.value % 8) << 5;
+            match self.kind {
+                0 => (0xFF53, vec![c, 0, self.levels, xcb, ycb, 0, wavelet]),
+                1 => (0xFF5E, vec![c, 0, self.value % 40]),
+                2 => {
+                    let mct = self.value & 1;
+                    let body = vec![0, 0, 0, 1, mct, self.levels, xcb, ycb, 0, wavelet];
+                    (0xFF52, body)
+                }
+                3 => {
+                    let step = (u16::from(self.value % 24) + 6) << 11 | u16::from(self.value) << 3;
+                    let [high, low] = step.to_be_bytes();
+                    (0xFF5C, vec![guard | 1, high, low])
+                }
+                _ => {
+                    let mut body = vec![c, guard];
+                    body.extend((0..19u8).map(|b| (6 + self.value.wrapping_add(b) % 20) << 3));
+                    (0xFF5D, body)
+                }
+            }
+        }
+    }
+
+    fn spliced() -> impl Strategy<Value = Spliced> {
+        (
+            0u16..4,
+            0u8..5,
+            0u8..4,
+            0u8..=8,
+            (2u8..=6, 2u8..=6),
+            any::<bool>(),
+            any::<u8>(),
+        )
+            .prop_map(
+                |(tile, kind, comp, levels, blocks, reversible, value)| Spliced {
+                    tile,
+                    kind,
+                    comp,
+                    levels,
+                    blocks,
+                    reversible,
+                    value,
+                },
+            )
+    }
+
+    /// `data` with each segment put after the SOT of the first tile-part
+    /// of the tile it is for, the tile-part's length grown by it; `None`
+    /// where the codestream's tile-parts cannot be followed.
+    fn spliced_into(data: &[u8], segments: &[(u16, (u16, Vec<u8>))]) -> Option<Vec<u8>> {
+        let word = |at: usize| Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?));
+        // The main header's segments, after SOC, up to the first SOT.
+        let mut at = 2;
+        while word(at)? != 0xFF90 {
+            at += 2 + usize::from(word(at + 2)?);
+        }
+        let mut out = data[..at].to_vec();
+        while word(at) == Some(0xFF90) {
+            let sot = data.get(at..at + 12)?;
+            let tile = u16::from_be_bytes([sot[4], sot[5]]);
+            let length = u32::from_be_bytes([sot[6], sot[7], sot[8], sot[9]]) as usize;
+            let end = if length == 0 { data.len() } else { at + length };
+            let mut added = Vec::new();
+            if sot[10] == 0 {
+                for (_, (code, body)) in segments.iter().filter(|s| s.0 == tile) {
+                    added.extend_from_slice(&code.to_be_bytes());
+                    added.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
+                    added.extend_from_slice(body);
+                }
+            }
+            let mut sot = sot.to_vec();
+            if length != 0 {
+                sot[6..10].copy_from_slice(&((length + added.len()) as u32).to_be_bytes());
+            }
+            out.extend_from_slice(&sot);
+            out.extend_from_slice(&added);
+            out.extend_from_slice(data.get(at + 12..end)?);
+            at = end;
+        }
+        out.extend_from_slice(&data[at..]);
+        Some(out)
+    }
+
+    /// A request, as a case draws it: the levels it discards; the first
+    /// component it asks for and how many after it; a region, in
+    /// hundredths of the decoded size from its corner and of what is left
+    /// after it; fixed point, floating planes and upsampling; the executor
+    /// it spreads over, by its place in [`executors`] after none; and
+    /// whether tiles are split in two however few their rows.
+    #[derive(Clone, Debug)]
+    struct Ask {
+        reduce: u8,
+        comps: Option<(u16, u16)>,
+        region: Option<(u32, u32, u32, u32)>,
+        fixed: bool,
+        float_planes: bool,
+        upsample: bool,
+        executor: usize,
+        small_bands: bool,
+    }
+
+    fn ask() -> impl Strategy<Value = Ask> {
+        (
+            0u8..=8,
+            prop::option::of((0u16..4, 0u16..4)),
+            prop::option::of((0u32..100, 0u32..100, 1u32..=100, 1u32..=100)),
+            (any::<bool>(), any::<bool>(), any::<bool>()),
+            prop_oneof![1 => Just(0usize), 2 => 1usize..=9],
+            any::<bool>(),
+        )
+            .prop_map(
+                |(
+                    reduce,
+                    comps,
+                    region,
+                    (fixed, float_planes, upsample),
+                    executor,
+                    small_bands,
+                )| {
+                    Ask {
+                        reduce,
+                        comps,
+                        region,
+                        fixed,
+                        float_planes,
+                        upsample,
+                        executor,
+                        small_bands,
+                    }
+                },
+            )
+    }
+
+    /// The executors a request may spread over: threads of one group and
+    /// threads in groups, some past the sixteen up to which a feed of a
+    /// tile split in two uses one slot. None runs a job.
+    fn executors() -> Vec<Box<dyn Executor>> {
+        let turn = || InTurn { reverse: false };
+        vec![
+            Box::new(Of(turn(), 2)),
+            Box::new(Of(turn(), 3)),
+            Box::new(Of(turn(), 8)),
+            Box::new(Of(turn(), 20)),
+            Box::new(InGroups(Of(turn(), 2), 2)),
+            Box::new(InGroups(Of(turn(), 3), 2)),
+            Box::new(InGroups(Of(turn(), 7), 3)),
+            Box::new(InGroups(Of(turn(), 16), 2)),
+            Box::new(InGroups(Of(turn(), 20), 2)),
+        ]
+    }
+
+    /// The samples a component `d` apart holds of `width` grid points from
+    /// `x0` (T.800 B.2).
+    fn span(x0: u32, width: u32, d: u8) -> u32 {
+        (x0 + width).div_ceil(d.into()) - x0.div_ceil(d.into())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// A decode's chains count the bytes the reference counts: for
+        /// images of one to four components of 8 and 12 bits, subsampled
+        /// or not, of 1 to 300 samples a side, whole or in tiles, a
+        /// component's levels and wavelet its own, with a region of
+        /// interest or none, some cut short of their later tiles, and some
+        /// whose tile-part headers change a tile's coding parameters; and
+        /// for requests at every reduction and past it, of some components,
+        /// in regions, in fixed and floating point, of floating planes,
+        /// upsampled, on one thread, on threads and on threads in groups,
+        /// with tiles split in two however few their rows, into pixels and
+        /// into planes.
+        #[test]
+        fn chains_count_the_bytes_the_reference_counts(
+            (width, height) in (
+                prop_oneof![1u32..=48, 1u32..=300],
+                prop_oneof![1u32..=48, 1u32..=300],
+            ),
+            offset in prop::option::of((0u32..40, 0u32..40)),
+            (channels, wide, sub) in (
+                prop_oneof![1 => 1u8..=2, 3 => 3u8..=4],
+                prop_oneof![3 => Just(0u8), 1 => any::<u8>()],
+                prop::option::weighted(0.25, (1u8..=3, 1u8..=3)),
+            ),
+            (reversible, levels, blocks) in (any::<bool>(), 0u8..=6, (2u8..=6, 2u8..=6)),
+            tiles in prop::option::weighted(0.6, (8u32..=96, 8u32..=96, 0u32..8, 0u32..8)),
+            own in prop::option::weighted(0.3, (0u16..4, 0u8..=6, any::<bool>())),
+            (roi, second_life, seed) in (any::<bool>(), any::<bool>(), any::<u32>()),
+            cut in prop::option::of(0.2f64..1.0),
+            splices in prop::collection::vec(spliced(), 0..6),
+            asks in prop::collection::vec(ask(), 8..16),
+        ) {
+            let (x0, y0) = offset.unwrap_or((0, 0));
+            let n = usize::from(channels);
+            // Each component's separation, its samples of 8 bits, and of
+            // 12 bits in 16 where `wide` says so.
+            let apart = |c: usize| if c == 0 { (1, 1) } else { sub.unwrap_or((1, 1)) };
+            let size = |c: usize| {
+                let (dx, dy) = apart(c);
+                (span(x0, width, dx), span(y0, height, dy))
+            };
+            let narrow: Vec<Vec<u8>> = (0..n)
+                .map(|c| {
+                    let (w, h) = size(c);
+                    busy_image(w, h, 1, seed ^ c as u32)
+                })
+                .collect();
+            let deep: Vec<Vec<u16>> = narrow
+                .iter()
+                .map(|s| s.iter().map(|&v| u16::from(v) << 4).collect())
+                .collect();
+            let comps: Vec<ComponentRef<'_>> = (0..n)
+                .map(|c| {
+                    let (w, h) = size(c);
+                    let (dx, dy) = apart(c);
+                    let comp = if wide >> c & 1 != 0 {
+                        ComponentRef::new(&*deep[c], w, h, w as usize).precision(12, false)
+                    } else {
+                        ComponentRef::new(&*narrow[c], w, h, w as usize)
+                    };
+                    comp.subsampling(dx, dy)
+                })
+                .collect();
+            let preset = if second_life {
+                EncodeParams::second_life().into_builder()
+            } else {
+                EncodeParams::builder()
+            };
+            let mut params = preset
+                .reversible(reversible)
+                .levels(levels)
+                .code_blocks(1 << blocks.0, 1 << blocks.1);
+            if let Some((tw, th, back_x, back_y)) = tiles {
+                // The grid's origin at or before the image's, its first
+                // tile reaching into the image.
+                let tx = x0 - back_x.min(x0).min(tw - 1);
+                let ty = y0 - back_y.min(y0).min(th - 1);
+                params = params.tiles(Tiles::new(tw, th).offset(tx, ty));
+            }
+            if let Some((c, levels, reversible)) = own {
+                let own = ComponentParams::new().levels(levels).reversible(reversible);
+                params = params.component(c % u16::from(channels), own);
+            }
+            if roi {
+                params = params.roi(Roi::new().rect(x0, y0, width / 2 + 1, height / 2 + 1));
+            }
+            let Ok(params) = params.build() else {
+                return Ok(());
+            };
+            let image = Components::new(width, height, &comps).offset(x0, y0);
+            let Ok(mut bytes) = Encoder::new(params).encode_components(&image) else {
+                return Ok(());
+            };
+            let segments: Vec<_> = splices.iter().map(|s| (s.tile, s.segment(channels))).collect();
+            if let Some(with) = spliced_into(&bytes, &segments) {
+                bytes = with;
+            }
+            if let Some(cut) = cut {
+                bytes.truncate(((bytes.len() as f64 * cut) as usize).max(2));
+            }
+            let Ok(cs) = Codestream::parse(&bytes, Mode::Lenient) else {
+                return Ok(());
+            };
+            let executors = executors();
+            for ask in &asks {
+                let mut req = DecodeRequest::new()
+                    .reduce(ask.reduce)
+                    .fixed_point(ask.fixed)
+                    .float_planes(ask.float_planes)
+                    .upsample(ask.upsample);
+                if let Some((first, more)) = ask.comps {
+                    let first = first % u16::from(channels);
+                    let last = first + more % (u16::from(channels) - first);
+                    req = req.components(first..=last);
+                }
+                if let Some(i) = ask.executor.checked_sub(1) {
+                    req = req.executor(executors[i].as_ref());
+                }
+                if let Some((x, y, w, h)) = ask.region
+                    && let Ok(shape) = cs.decoded_shape(&req)
+                {
+                    let (x, y) = (shape.width * x / 100, shape.height * y / 100);
+                    let w = (shape.width.saturating_sub(x) * w).div_ceil(100).max(1);
+                    let h = (shape.height.saturating_sub(y) * h).div_ceil(100).max(1);
+                    req = req.region(x, y, w, h);
+                }
+                let small = ask.small_bands.then(SmallBands::new);
+                for pixels in [false, true] {
+                    prop_assert_eq!(
+                        chain_bytes(&cs, &req, pixels),
+                        chain_bytes_reference(&cs, &req, pixels),
+                        "{:?}, pixels {}",
+                        ask,
+                        pixels
+                    );
+                }
+                drop(small);
+            }
+        }
+    }
+}
