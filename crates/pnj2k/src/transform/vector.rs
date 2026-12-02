@@ -1478,30 +1478,87 @@ pub(crate) fn double_i16(level: Level, x: &mut [i16]) {
     dispatch!(level, simd => double16(simd, x));
 }
 
+/// 16 of Tier-1's magnitudes, the sign in the top bit, times `f`, rounded
+/// and saturated, as [`kernels::transfer_irr_i16`] takes each.
+#[inline(always)]
+fn irr16<S: Simd>(simd: S, m: u32x16<S>, f: f32) -> i16x16<S> {
+    let fv = f32x16::splat(simd, f);
+    let top = f32x16::splat(simd, 32767.0);
+    let magnitude = u32x16::splat(simd, !NEG);
+    let sign = u32x16::splat(simd, NEG);
+    let zero = i32x16::splat(simd, 0);
+    let whole: i32x16<S> = (m & magnitude).bitcast();
+    let v = (f32x16::float_from(whole) * fv).round_ties_even().min(top);
+    let v = i32x16::truncate_from(v);
+    let negative = (m & sign).simd_ne(u32x16::splat(simd, 0));
+    let v = negative.select(zero - v, v);
+    let (low, high) = v.split();
+    low.narrow(high)
+}
+
 /// Tier-1's magnitudes, the sign in the top bit, times `f`, rounded and
 /// saturated, as [`kernels::transfer_irr_i16`].
 #[inline(always)]
 fn transfer16<S: Simd>(simd: S, out: &mut [i16], mags: &[u32], f: f32) {
     let len = out.len().min(mags.len());
     let (out, mags) = (&mut out[..len], &mags[..len]);
-    let fv = f32x16::splat(simd, f);
-    let top = f32x16::splat(simd, 32767.0);
-    let magnitude = u32x16::splat(simd, !NEG);
-    let sign = u32x16::splat(simd, NEG);
-    let zero = i32x16::splat(simd, 0);
     let (os, or) = out.as_chunks_mut::<N>();
     let (ms, mr) = mags.as_chunks::<N>();
     for (o, m) in os.iter_mut().zip(ms) {
-        let m = u32x16::from_slice(simd, m);
-        let whole: i32x16<S> = (m & magnitude).bitcast();
-        let v = (f32x16::float_from(whole) * fv).round_ties_even().min(top);
-        let v = i32x16::truncate_from(v);
-        let negative = (m & sign).simd_ne(u32x16::splat(simd, 0));
-        let v = negative.select(zero - v, v);
-        let (low, high) = v.split();
-        low.narrow(high).store_slice(o);
+        irr16(simd, u32x16::from_slice(simd, m), f).store_slice(o);
     }
     kernels::transfer_irr_i16(or, mr, f);
+}
+
+/// A code-block's rows of 16-bit samples from Tier-1, as
+/// [`kernels::block`] gives each to `row`. A row narrower than a vector
+/// would be taken a sample at a time; where the rows are 8 or 4 samples
+/// wide, the magnitudes of 2 or 4 of them, which lie one after the other,
+/// are taken as one vector by `vector` and each row stored whole from it.
+/// The rows left over are given to `row`.
+#[inline(always)]
+fn block16<S: Simd>(
+    simd: S,
+    out: &mut [i16],
+    stride: usize,
+    mags: &[u32],
+    width: usize,
+    vector: impl Fn(u32x16<S>) -> i16x16<S>,
+    row: impl Fn(&mut [i16], &[u32]),
+) {
+    let done = match width {
+        8 => rows_by_vector::<S, 8>(simd, out, stride, mags, &vector),
+        4 => rows_by_vector::<S, 4>(simd, out, stride, mags, &vector),
+        _ => 0,
+    };
+    let at = (done * stride).min(out.len());
+    let from = (done * width).min(mags.len());
+    kernels::block(&mut out[at..], stride, &mags[from..], width, row);
+}
+
+/// The rows of `W` samples a vector's 16 magnitudes hold, as many vectors
+/// as the block's magnitudes fill: each row stored whole, `stride` samples
+/// after the one before. Gives how many rows it stored.
+#[inline(always)]
+fn rows_by_vector<S: Simd, const W: usize>(
+    simd: S,
+    out: &mut [i16],
+    stride: usize,
+    mags: &[u32],
+    vector: &impl Fn(u32x16<S>) -> i16x16<S>,
+) -> usize {
+    let per = N / W;
+    let (chunks, _) = mags.as_chunks::<N>();
+    for (k, m) in chunks.iter().enumerate() {
+        let mut samples = [0i16; N];
+        vector(u32x16::from_slice(simd, m)).store_slice(&mut samples);
+        let (rows, _) = samples.as_chunks::<W>();
+        for (r, row) in rows.iter().enumerate() {
+            let at = (k * per + r) * stride;
+            out[at..at + W].copy_from_slice(row);
+        }
+    }
+    chunks.len() * per
 }
 
 /// A code-block's rows from Tier-1 ([`kernels::block`]), each as
@@ -1514,14 +1571,33 @@ pub(crate) fn transfer_i16(
     width: usize,
     f: f32,
 ) {
-    dispatch!(level, simd => kernels::block(
+    dispatch!(level, simd => block16(
+        simd,
         out,
         stride,
         mags,
         width,
         #[inline(always)]
+        |m| irr16(simd, m, f),
+        #[inline(always)]
         |o, m| transfer16(simd, o, m, f),
     ));
+}
+
+/// 16 of Tier-1's magnitudes, the sign in the top bit, with the half bit
+/// dropped and saturated, as [`kernels::transfer_rev_i16`] takes each.
+#[inline(always)]
+fn rev16<S: Simd>(simd: S, m: u32x16<S>) -> i16x16<S> {
+    let magnitude = u32x16::splat(simd, !NEG);
+    let top = i32x16::splat(simd, i32::from(i16::MAX));
+    let whole: i32x16<S> = ((m & magnitude) >> 1).bitcast();
+    let v = whole.min(top);
+    // Every bit set where the sign is: `(v ^ s) - s` is then `-v`.
+    let signed: i32x16<S> = m.bitcast();
+    let s = signed >> 31;
+    let v = (v ^ s) - s;
+    let (low, high) = v.split();
+    low.narrow(high)
 }
 
 /// Tier-1's magnitudes, the sign in the top bit, with the half bit dropped
@@ -1530,20 +1606,10 @@ pub(crate) fn transfer_i16(
 fn transfer_rev16<S: Simd>(simd: S, out: &mut [i16], mags: &[u32]) {
     let len = out.len().min(mags.len());
     let (out, mags) = (&mut out[..len], &mags[..len]);
-    let magnitude = u32x16::splat(simd, !NEG);
-    let top = i32x16::splat(simd, i32::from(i16::MAX));
     let (os, or) = out.as_chunks_mut::<N>();
     let (ms, mr) = mags.as_chunks::<N>();
     for (o, m) in os.iter_mut().zip(ms) {
-        let m = u32x16::from_slice(simd, m);
-        let whole: i32x16<S> = ((m & magnitude) >> 1).bitcast();
-        let v = whole.min(top);
-        // Every bit set where the sign is: `(v ^ s) - s` is then `-v`.
-        let signed: i32x16<S> = m.bitcast();
-        let s = signed >> 31;
-        let v = (v ^ s) - s;
-        let (low, high) = v.split();
-        low.narrow(high).store_slice(o);
+        rev16(simd, u32x16::from_slice(simd, m)).store_slice(o);
     }
     kernels::transfer_rev_i16(or, mr, 0.0);
 }
@@ -1559,11 +1625,14 @@ pub(crate) fn transfer_rev_i16(
     width: usize,
     _: f32,
 ) {
-    dispatch!(level, simd => kernels::block(
+    dispatch!(level, simd => block16(
+        simd,
         out,
         stride,
         mags,
         width,
+        #[inline(always)]
+        |m| rev16(simd, m),
         #[inline(always)]
         |o, m| transfer_rev16(simd, o, m),
     ));

@@ -696,9 +696,9 @@ proptest! {
     #[test]
     fn the_reversible_transfer_matches_its_scalar_form(
         width in 1usize..70,
-        rows in 1usize..4,
+        rows in 1usize..6,
         gap in 0usize..7,
-        seed in proptest::collection::vec((any::<u32>(), 0u32..3), 280),
+        seed in proptest::collection::vec((any::<u32>(), 0u32..3), 350),
     ) {
         let stride = width + gap;
         let mags: Vec<u32> = (0..width * rows)
