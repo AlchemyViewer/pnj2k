@@ -26,6 +26,8 @@
 pub(crate) mod fast;
 pub(crate) mod ht;
 pub(crate) mod mq;
+#[cfg(test)]
+pub(crate) mod reference;
 
 use crate::Error;
 use crate::codestream::block_style;

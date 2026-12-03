@@ -1423,11 +1423,14 @@ many.
 
 - Unit tests sit beside their modules, property tests among them:
   Tier-1's specialised decoder against the generic one and its MQ decoder
-  against the reference; both HT decoders against a decoder written from
-  T.814 clause 7 alone (`tier1/ht/reference.rs`), on the encoder's sets
-  and on random and changed segments; the progression walk against
-  B.12's loops; the
-  line-based transform against the whole-plane one over random
+  against the reference; both Tier-1 decoders against a code-block
+  encoder written from T.800 Annexes C and D alone (`tier1/reference.rs`),
+  which shares none of their tables or schedule, over every code-block
+  style, cut after every pass; both HT decoders against a decoder written
+  from T.814 clause 7 alone (`tier1/ht/reference.rs`), on the encoder's
+  sets and on random and changed segments; the progression walk against
+  B.12's loops; the line-based transform against the whole-plane one over
+  random
   geometries, and the 16-bit fixed point against images of noise and
   full-contrast patterns; every vector kernel against its scalar form at
   every level the host runs; tag trees and resumable Tier-2 reading;

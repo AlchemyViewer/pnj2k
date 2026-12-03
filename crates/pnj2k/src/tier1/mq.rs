@@ -222,9 +222,13 @@ impl<'a> Raw<'a> {
 
 #[cfg(test)]
 pub(crate) mod encoder {
-    //! The MQ encoder (T.800 Annex C.2), for tests.
+    //! The MQ encoder (T.800 Annex C.2), for tests. Its probability states
+    //! are Table C.2 as [`spec`](super::spec) transcribes it, not the
+    //! decoders' tables, so that a test of a decoder against it does not
+    //! take a mistake in those for the standard.
 
-    use super::{Context, STATES};
+    use super::Context;
+    use super::spec::TABLE_C2;
 
     pub(crate) struct MqEncoder {
         a: u32,
@@ -299,7 +303,7 @@ pub(crate) mod encoder {
         }
 
         pub(crate) fn encode(&mut self, cx: &mut Context, d: u32) {
-            let (qe, nmps, nlps, switch) = STATES[usize::from(cx.state)];
+            let (qe, nmps, nlps, switch) = TABLE_C2[usize::from(cx.state)];
             if d == u32::from(cx.mps) {
                 self.a -= qe;
                 if self.a & 0x8000 == 0 {
@@ -320,7 +324,7 @@ pub(crate) mod encoder {
                 } else {
                     self.a = qe;
                 }
-                if switch {
+                if switch == 1 {
                     cx.mps ^= 1;
                 }
                 cx.state = nlps;
@@ -339,6 +343,24 @@ pub(crate) mod encoder {
             self.byte_out();
             self.c <<= self.ct;
             self.byte_out();
+            if self.b != 0xFF {
+                self.push();
+            }
+            self.out
+        }
+
+        /// Terminates as predictable termination has it (D.4.2) and gives
+        /// the codeword: the bits of the code register that the decoder
+        /// needs pushed out through the byte buffer, and the buffer pushed
+        /// out unless it holds 0xFF, which the decoder supplies itself.
+        pub(crate) fn finish_predictable(mut self) -> Vec<u8> {
+            let mut k = 12 - self.ct as i32;
+            while k > 0 {
+                self.c <<= self.ct;
+                self.ct = 0;
+                self.byte_out();
+                k -= self.ct as i32;
+            }
             if self.b != 0xFF {
                 self.push();
             }
@@ -527,6 +549,28 @@ mod tests {
                 enc.encode(&mut cx[k], u32::from(d));
             }
             let data = with_sentinel(enc.finish());
+            let mut dec = Mq::new(&data);
+            let mut cx = init;
+            for &(k, d) in &symbols {
+                prop_assert_eq!(dec.decode(&mut cx[k]), u32::from(d));
+            }
+        }
+
+        /// And what it wrote under predictable termination (D.4.2), which
+        /// never ends with 0xFF: the decoder feeds one in its place.
+        #[test]
+        fn decodes_what_predictable_termination_wrote(
+            symbols in proptest::collection::vec((0usize..4, proptest::bool::weighted(0.3)), 0..400)
+        ) {
+            let init = [Context::new(0), Context::new(3), Context::new(46), Context::new(4)];
+            let mut enc = MqEncoder::new();
+            let mut cx = init;
+            for &(k, d) in &symbols {
+                enc.encode(&mut cx[k], u32::from(d));
+            }
+            let bytes = enc.finish_predictable();
+            prop_assert!(bytes.last() != Some(&0xFF));
+            let data = with_sentinel(bytes);
             let mut dec = Mq::new(&data);
             let mut cx = init;
             for &(k, d) in &symbols {

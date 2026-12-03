@@ -81,6 +81,13 @@ The default `Limits` and decoder support cover Annex A's parameters for
 these classes: W, H, C, Ncb, Ncomp, Lbody, M, P, B, TL, L, progressions,
 tile-parts and precincts. The Cclass 2 table below gives the bounds.
 The tests establish coverage only for combinations present in the suite.
+Its streams hold code-block styles 0x00, 0x04, 0x05, 0x0A, 0x10, 0x19,
+0x20, 0x28 and 0x34, and not selective arithmetic coding bypass alone or
+with predictable termination, which pnj2k decodes with its specialised
+decoder. The unit tests hold both Tier-1 decoders, over all 64 styles, to
+a code-block encoder written from T.800 Annexes C and D alone
+(`tier1/reference.rs`), which shares none of their tables or pass
+schedule.
 
 T.803 (02/2024) allows `p0_05` and `p1_03` more mean squared error at
 Cclass 1 than these limits and changes no other of them, so the claims

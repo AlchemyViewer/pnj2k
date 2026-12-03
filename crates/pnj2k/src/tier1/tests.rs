@@ -1,5 +1,6 @@
 use super::mq::encoder::MqEncoder;
 use super::mq::spec;
+use super::reference::{self, Coefficients, ORIENTS, Rng};
 use super::*;
 use std::ops::RangeInclusive;
 
@@ -545,6 +546,217 @@ fn predictable_termination_takes_the_specialised_decoder() {
         d.decode(&[0x12, 0x34, 0x56], &block(style));
         assert_eq!(d.fast_used(), fast, "style {style:#x}");
     }
+}
+
+/// Codes `blocks` blocks with the reference encoder ([`reference`]), each
+/// of a size `size` gives, a style `style` gives, any orientation and up to
+/// `planes` bit-planes, usually of every pass and otherwise of fewer, as an
+/// encoder that stops early codes; and decodes each, through the decoder
+/// that takes it and through the generic one, after each pass of a block
+/// of up to 40 and a sample of a longer one's, its segments split between
+/// layers at random. One decoder decodes most blocks, after every other
+/// block, and a new one the rest. Every decode gives the coefficients the
+/// reference holds after the same passes, and no fault.
+fn sweep(
+    seed: u64,
+    blocks: u32,
+    size: impl Fn(&mut Rng) -> (usize, usize),
+    planes: u32,
+    style: impl Fn(&mut Rng) -> u8,
+) {
+    let mut rng = Rng(seed);
+    let mut shared = Decoder::default();
+    let mut failures = Vec::new();
+    for block in 0..blocks {
+        let (w, h) = size(&mut rng);
+        let style = style(&mut rng);
+        let orient = rng.pick(&ORIENTS);
+        let planes = 1 + rng.below(u64::from(planes)) as u32;
+        let c = Coefficients::random(&mut rng, w, h, orient, planes);
+        let total = 3 * planes - 2;
+        let passes = if rng.below(3) == 0 {
+            1 + rng.below(u64::from(total)) as u32
+        } else {
+            total
+        };
+        let coded = reference::encode(&c, style, passes);
+        let at = format!(
+            "block {block}: {w}x{h} {orient:?}, style {style:#04x}, {planes} planes, {passes} passes"
+        );
+        for n in reference::cuts(&mut rng, passes) {
+            let (data, contributions) = reference::contributions(&coded, n, Some(&mut rng));
+            let blk = Block {
+                width: w as u32,
+                height: h as u32,
+                orient,
+                style,
+                planes,
+                contributions: &contributions,
+            };
+            let want = coded.after(n, planes, w * h);
+            let mut fresh = Decoder::default();
+            let mut failed = false;
+            for generic in [false, true] {
+                let d = if rng.below(4) == 0 {
+                    &mut fresh
+                } else {
+                    &mut shared
+                };
+                let faults = if generic {
+                    d.decode_generic(&data, &blk)
+                } else {
+                    d.decode(&data, &blk)
+                };
+                let name = match (generic, d.fast_used()) {
+                    (true, _) => "generic",
+                    (false, true) => "routed to the specialised decoder",
+                    (false, false) => "routed to the generic decoder",
+                };
+                if let Some(e) = reference::differs(d, faults, &c, &want) {
+                    failures.push(format!("{at}, cut after {n}, {name}: {e}"));
+                    failed = true;
+                }
+            }
+            if failed {
+                break;
+            }
+        }
+        if failures.len() >= 20 {
+            break;
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Any style: Table A.19's six flags, each set or not.
+fn any_style(rng: &mut Rng) -> u8 {
+    rng.below(64) as u8
+}
+
+/// Blocks of up to 16 by 16 samples and 12 bit-planes, under every style,
+/// decode to what the reference coded, cut after every pass.
+#[test]
+fn small_blocks_of_every_style_decode_as_coded() {
+    let side = |r: &mut Rng| 1 + r.below(16) as usize;
+    sweep(
+        0x1234_5678_9ABC_DEF1,
+        300,
+        |r| (side(r), side(r)),
+        12,
+        any_style,
+    );
+}
+
+/// So do blocks of the sizes the specialised decoder takes: up to 64 on a
+/// side, one to eight columns or 64 rows often.
+#[test]
+fn blocks_of_the_specialised_decoders_sizes_decode_as_coded() {
+    let side = |r: &mut Rng| match r.below(4) {
+        0 => 1 + r.below(8) as usize,
+        1 => 64,
+        _ => 1 + r.below(64) as usize,
+    };
+    sweep(
+        0x0F0F_1234_5555_AAAA,
+        60,
+        |r| (side(r), side(r)),
+        16,
+        any_style,
+    );
+}
+
+/// And blocks of up to 64 bit-planes, of which the generic decoder decodes
+/// the 62 most significant ([`MAX_PLANES`]).
+#[test]
+fn deep_blocks_decode_as_coded() {
+    let side = |r: &mut Rng| 1 + r.below(12) as usize;
+    sweep(
+        0xDEAD_BEEF_0BAD_F00D,
+        40,
+        |r| (side(r), side(r)),
+        64,
+        any_style,
+    );
+}
+
+/// And long, wide and large blocks, past the specialised decoder's sides.
+#[test]
+fn long_and_wide_blocks_decode_as_coded() {
+    sweep(0x7777_1111_3333_9999, 12, long_or_wide, 10, any_style);
+}
+
+/// And blocks of the styles the specialised decoder takes, to its 29
+/// bit-planes, often of the widths its passes for narrow blocks take apart.
+#[test]
+fn blocks_of_the_specialised_decoders_styles_decode_as_coded() {
+    sweep(0x5151_A5A5_0123_4567, 100, narrow_or_any, 29, fast_style);
+}
+
+fn narrow_or_any(r: &mut Rng) -> (usize, usize) {
+    let side = |r: &mut Rng| match r.below(6) {
+        0 => r.pick(&[1, 2, 3, 4, 5, 8]),
+        1 => 64,
+        2 => 1 + r.below(16) as usize,
+        _ => 1 + r.below(64) as usize,
+    };
+    (side(r), side(r))
+}
+
+/// No codeword segment the reference writes ends with 0xFF, under any
+/// style: not an arithmetic one, flushed (C.2.9) or terminated predictably
+/// (D.4.2), nor a raw one (D.6), whose padding alternates from 0 under
+/// predictable termination.
+#[test]
+fn no_segment_of_the_references_ends_with_ff() {
+    let mut rng = Rng(0x00FF_00FF_1234_4321);
+    for _ in 0..200 {
+        let style = any_style(&mut rng);
+        let planes = 1 + rng.below(16) as u32;
+        let (w, h) = (1 + rng.below(9) as usize, 1 + rng.below(9) as usize);
+        let orient = rng.pick(&ORIENTS);
+        let c = Coefficients::random(&mut rng, w, h, orient, planes);
+        let coded = reference::encode(&c, style, 3 * planes - 2);
+        for seg in &coded.segments {
+            assert_ne!(seg.bytes.last(), Some(&0xFF), "style {style:#04x}: {seg:?}");
+        }
+    }
+}
+
+fn long_or_wide(r: &mut Rng) -> (usize, usize) {
+    match r.below(6) {
+        0 => (1024, 4),
+        1 => (4, 1024),
+        2 => (128, 32),
+        3 => (32, 128),
+        4 => (1 + r.below(256) as usize, 1 + r.below(16) as usize),
+        _ => (1 + r.below(16) as usize, 1 + r.below(256) as usize),
+    }
+}
+
+/// The sweeps above at length: some 11,000 blocks. Minutes in a debug
+/// build; under a minute in release.
+#[test]
+#[ignore = "a long sweep: run in release with --run-ignored all"]
+fn every_style_and_shape_decodes_as_coded_at_length() {
+    let side = |r: &mut Rng| 1 + r.below(16) as usize;
+    sweep(1, 3000, |r| (side(r), side(r)), 12, any_style);
+    let side = |r: &mut Rng| match r.below(4) {
+        0 => 1 + r.below(8) as usize,
+        1 => 64,
+        _ => 1 + r.below(64) as usize,
+    };
+    sweep(2, 1500, |r| (side(r), side(r)), 16, any_style);
+    let side = |r: &mut Rng| 1 + r.below(12) as usize;
+    sweep(3, 600, |r| (side(r), side(r)), 64, any_style);
+    sweep(4, 200, long_or_wide, 10, any_style);
+    sweep(5, 6000, narrow_or_any, 29, fast_style);
+}
+
+/// A style the specialised decoder takes: none, predictable termination,
+/// selective arithmetic coding bypass, or both.
+fn fast_style(rng: &mut Rng) -> u8 {
+    let (b, e) = (block_style::BYPASS, block_style::ERTERM);
+    rng.pick(&[0, e, b, b | e])
 }
 
 /// The specialised decoder's passes run at AVX2 on a machine with as much
