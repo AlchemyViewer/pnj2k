@@ -298,8 +298,11 @@ pub enum Warning {
     /// before it.
     ///
     /// The tile-parts are out of order, or one is missing or repeated; or
-    /// the index is 255, past the 254 T.800 Table A.5 allows. Its packet
-    /// data is read in the order the codestream holds it. Or, in a
+    /// the index is 255, past the 254 T.800 Table A.5 allows. Where the
+    /// indices of the tile's tile-parts the data holds are 0 to one less
+    /// than their number, each once, the tile's packet data is read in the
+    /// order of those indices, as T.800 has the tile-parts appear;
+    /// otherwise in the order the codestream holds it. Or, in a
     /// codestream whole, its count of its tile's tile-parts (TNsot) is
     /// neither 0 nor how many the codestream holds (T.800 A.4.2); the count
     /// is not used.

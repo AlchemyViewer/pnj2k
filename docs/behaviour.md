@@ -303,10 +303,18 @@ In lenient mode:
 - **Tile-parts.** A tile-part naming a tile the image does not have is
   skipped (`Warning::BadTileIndex`). A tile-part whose index (TPsot) is not
   the number of its tile's tile-parts before it, or is 255, past the 254
-  Table A.5 allows, is read where the codestream holds it
-  (`Warning::TilePartOrder`), as is one whose count of its tile's
-  tile-parts (TNsot) is neither 0 nor, in a codestream whole, how many it
-  holds. A codestream whose EOC follows its main header, with no tile-part
+  Table A.5 allows, is warned of (`Warning::TilePartOrder`). Where the
+  indices of a tile's tile-parts the data holds are 0 to one less than
+  their number, each once, its tile-parts are read in the order of those
+  indices, as Table A.5 has them appear, so that tile-parts shuffled whole
+  decode as they were encoded: their packet headers too, in the packets,
+  in PPT marker segments, or in PPM ones, whose series of headers follow
+  the tile-parts in the order the codestream holds them (A.7.4).
+  Otherwise, where an index is missing or repeated, or a prefix holds only
+  some, they are read where the codestream holds them. A tile-part whose
+  count of its tile's tile-parts (TNsot) is neither 0 nor, in a codestream
+  whole, how many it holds is warned of the same way, and the count is not
+  used. A codestream whose EOC follows its main header, with no tile-part
   at all, decodes every tile as missing (`Warning::NoTileParts`).
 - **The end of the codestream.** A missing EOC marker is truncation. Bytes
   after EOC are ignored (`Warning::TrailingData`).

@@ -105,6 +105,8 @@ pub(crate) struct TilePart {
     pub(crate) claimed_end: usize,
     /// The packet headers PPM gives this tile-part, as ranges of the data.
     pub(crate) ppm: Vec<Range<usize>>,
+    /// Its index among its tile's tile-parts (TPsot).
+    index: u8,
 }
 
 /// What a tile's tile-part headers say.
@@ -112,19 +114,55 @@ pub(crate) struct TilePart {
 pub(crate) struct Tile {
     pub(crate) params: CodingParams,
     /// Its tile-parts, as indices into [`Codestream::tile_parts`], in the
-    /// order the codestream holds them.
+    /// order the codestream holds them; or, where they come out of order
+    /// and the tile's tile-parts the codestream holds have the indices
+    /// (TPsot) 0 to one less than their number, each once, in the order of
+    /// those indices ([`Parser::rest`]).
     pub(crate) parts: Few<u32>,
     /// PPT marker segments' packet headers, in the order of their
     /// tile-parts and, within a tile-part, of their index (Zppt).
     pub(crate) ppt: Vec<(u8, Range<usize>)>,
     /// How many of its tile-parts the codestream has held so far.
     pub(crate) parts_met: u32,
+    /// The index (TPsot) of each of its tile-parts the codestream has held
+    /// so far, in the order it holds them, once one has come out of order:
+    /// empty while each has come in order. No more than 256 are noted,
+    /// which is as many as there are indices.
+    order: Vec<u8>,
     /// The first of its tile-parts that counts its tile-parts (TNsot not
     /// 0): the count, and where its SOT marker starts. Any later one is in
     /// the parser's `counts`.
     count: Option<(u8, usize)>,
     /// Its coding parameters, where its tile-part headers change any.
     pub(crate) own: Option<TileParams>,
+}
+
+impl Tile {
+    /// Notes `index`, the index (TPsot) of the tile-part of the tile the
+    /// codestream holds next, which comes out of order or after one that
+    /// did: those before the first that did came in order, 0, 1, 2 and on.
+    #[cold]
+    fn note_index(&mut self, index: u8) {
+        if self.order.is_empty() {
+            let before = self.parts_met as usize;
+            self.order.extend((0..=u8::MAX).take(before));
+        }
+        if self.order.len() < 256 {
+            self.order.push(index);
+        }
+    }
+
+    /// Whether the tile's tile-parts the codestream has held have the
+    /// indices 0 to one less than their number, each once, though they
+    /// came out of order ([`note_index`](Self::note_index)).
+    fn indexed_once(&mut self) -> bool {
+        let order = &mut self.order;
+        if order.is_empty() || order.len() != self.parts_met as usize {
+            return false;
+        }
+        order.sort_unstable();
+        order.iter().enumerate().all(|(i, &x)| usize::from(x) == i)
+    }
 }
 
 /// A comment (COM) marker segment.
@@ -1781,13 +1819,30 @@ impl<'a> Parser<'a> {
         let budget = data.len().max(1 << 16) as u64;
         limits::check("tile-component coding parameters", cost, budget)?;
         for t in tiles.iter_mut().flatten() {
+            // The tile-parts of a tile appear in the order of their index
+            // (T.800 Table A.5). Where they come out of order, which strict
+            // mode has refused, and their indices are 0 to one less than
+            // their number, each once, the packets are read in the order
+            // of the indices; otherwise in the order the codestream holds
+            // them.
+            let by_index = t.indexed_once();
             // Zppt orders the PPT segments of one header (T.800 A.7.5), and
-            // headers follow one another. A segment lies in the header of
-            // the first tile-part whose packet data starts after it.
+            // headers follow one another, in the order their tile-parts are
+            // read. A segment lies in the header of the first tile-part,
+            // in the codestream, whose packet data starts after it.
             let Tile { ppt, parts, .. } = &mut **t;
-            let header =
-                |at: usize| parts.partition_point(|&i| tile_parts[i as usize].data_start <= at);
+            let header = |at: usize| {
+                let h = parts.partition_point(|&i| tile_parts[i as usize].data_start <= at);
+                match (by_index, parts.get(h)) {
+                    (false, _) => h,
+                    (true, Some(&i)) => usize::from(tile_parts[i as usize].index),
+                    (true, None) => usize::MAX,
+                }
+            };
             ppt.sort_by_key(|(z, r)| (header(r.start), *z));
+            if by_index {
+                parts.sort_unstable_by_key(|&i| tile_parts[i as usize].index);
+            }
             if let Some(r) = resolver.as_ref().filter(|_| t.params.any()) {
                 t.own = Some(r.tile_params(&t.params));
             }
@@ -2155,9 +2210,13 @@ impl<'a> Parser<'a> {
         if known {
             // A tile's tile-parts are indexed in the order they come, from
             // 0 to 254 (T.800 Table A.5).
-            let index = u32::from(data[sot + 10]);
-            if index != tile.parts_met || index == 255 {
+            let index = data[sot + 10];
+            let out_of_order = u32::from(index) != tile.parts_met || index == 255;
+            if out_of_order {
                 self.w.push(Warning::TilePartOrder { offset: sot })?;
+            }
+            if out_of_order || !tile.order.is_empty() {
+                tile.note_index(index);
             }
             tile.parts_met = tile.parts_met.saturating_add(1);
             let count = data[sot + 11];
@@ -2279,6 +2338,7 @@ impl<'a> Parser<'a> {
                     data_start: start.min(data_end),
                     claimed_end,
                     ppm: Vec::new(),
+                    index: data[sot + 10],
                 });
             }
             tiles[isot as usize] = taken;

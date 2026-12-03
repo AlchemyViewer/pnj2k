@@ -1664,6 +1664,156 @@ fn tile_parts_out_of_order_are_reported() {
     ));
 }
 
+/// A tile-part's tile and bytes.
+type Part<'a> = (u16, &'a [u8]);
+
+/// A codestream's main header, its tile-parts in the order it holds them,
+/// and what follows the last.
+fn tile_parts_of(b: &[u8]) -> (&[u8], Vec<Part<'_>>, &[u8]) {
+    let at = |i: usize| usize::from(u16::from_be_bytes([b[i], b[i + 1]]));
+    let mut first = 2;
+    while b[first..first + 2] != [0xFF, 0x90] {
+        first += 2 + at(first + 2);
+    }
+    let mut parts = Vec::new();
+    let mut end = first;
+    while b[end..end + 2] == [0xFF, 0x90] {
+        let len = u32::from_be_bytes(b[end + 6..end + 10].try_into().unwrap()) as usize;
+        parts.push((
+            u16::from_be_bytes([b[end + 4], b[end + 5]]),
+            &b[end..end + len],
+        ));
+        end += len;
+    }
+    (&b[..first], parts, &b[end..])
+}
+
+/// `main`, a main header, with the series of packet headers its PPM marker
+/// segment holds, one for each tile-part (T.800 A.7.4), put in `order`:
+/// series `i` where the order names `i`. The same where it holds no PPM.
+fn ppm_in_order(main: &[u8], order: &[usize]) -> Vec<u8> {
+    let mut out = main[..2].to_vec();
+    let mut at = 2;
+    while at < main.len() {
+        let code = u16::from_be_bytes([main[at], main[at + 1]]);
+        let end = at + 2 + usize::from(u16::from_be_bytes([main[at + 2], main[at + 3]]));
+        if code == PPM {
+            let body = &main[at + 4..end];
+            let mut series = Vec::new();
+            let mut p = 1;
+            while p < body.len() {
+                let n = u32::from_be_bytes(body[p..p + 4].try_into().unwrap()) as usize;
+                series.push(&body[p..p + 4 + n]);
+                p += 4 + n;
+            }
+            assert_eq!(p, body.len(), "a PPM segment of whole series");
+            let reordered: Vec<u8> = order.iter().flat_map(|&i| series[i].to_vec()).collect();
+            seg(&mut out, PPM, &[&body[..1], &reordered].concat());
+        } else {
+            out.extend_from_slice(&main[at..end]);
+        }
+        at = end;
+    }
+    out
+}
+
+/// A tile's tile-parts come in the order of their index (TPsot, T.800
+/// Table A.5), which strict mode holds a codestream to. Lenient mode
+/// reads those of a tile that come out of order in the order of their
+/// index where the tile's indices are 0 to one less than their number,
+/// each once: a codestream whose tiles' tile-parts were each reversed
+/// decodes as it was encoded, its packet headers in the packets, in PPT
+/// marker segments or in a PPM one, whose Nppm follow the tile-parts in
+/// the codestream's order. Where an index is missing or repeated, or a
+/// prefix holds only some, they are read in the codestream's order, and a
+/// longer prefix, extended to, reads the tile anew.
+#[test]
+fn tile_parts_out_of_order_are_read_in_the_order_of_their_index() {
+    use crate::encode::{Markers, TileParts, Tiles};
+    let (width, height) = (48u32, 40u32);
+    let px: Vec<u8> = (0..width * height).map(|i| (i * 37 % 251) as u8).collect();
+    let image = crate::ImageRef::new(&px, width, height, width as usize, 1);
+    let samples = |cs: &Codestream, data: &[u8]| {
+        let req = crate::DecodeRequest::new();
+        let decoded = crate::Decoder::new().decode(cs, data, &req).unwrap();
+        decoded.as_u8().unwrap().to_vec()
+    };
+    // Where tile 0's tile-parts' packet data starts, in the order they are
+    // read.
+    let starts = |cs: &Codestream| -> Vec<usize> {
+        let tile = cs.tiles[0].as_deref().unwrap();
+        let start = |&i: &u32| cs.tile_parts[i as usize].data_start;
+        tile.parts.iter().map(start).collect()
+    };
+    for markers in [Markers::NONE, Markers::PPT, Markers::PPM] {
+        let params = crate::EncodeParams::builder()
+            .tiles(Tiles::new(32, 32))
+            .tile_parts(TileParts::Resolutions)
+            .levels(2)
+            .reversible(true)
+            .markers(markers)
+            .build()
+            .unwrap();
+        let b = crate::Encoder::new(params).encode(&image).unwrap();
+        let want = samples(&strict(&b), &b);
+        let (main, parts, tail) = tile_parts_of(&b);
+        let assemble = |order: &[usize]| {
+            let mut out = ppm_in_order(main, order);
+            for &i in order {
+                out.extend_from_slice(parts[i].1);
+            }
+            out.extend_from_slice(tail);
+            out
+        };
+        // Tile 0's tile-parts in the order of their index, and the others.
+        let first: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].0 == 0).collect();
+        let others: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].0 != 0).collect();
+        assert_eq!((first.len(), parts.len()), (3, 12), "{markers:?}");
+
+        // Each tile's own reversed, the tiles in turn.
+        let mut order: Vec<usize> = (0..parts.len()).collect();
+        order.sort_by_key(|&i| (parts[i].0, std::cmp::Reverse(i)));
+        let reversed = assemble(&order);
+        let cs = lenient(&reversed);
+        assert!(
+            cs.warnings()
+                .iter()
+                .all(|w| matches!(w, Warning::TilePartOrder { .. })),
+            "{markers:?}: {:?}",
+            cs.warnings()
+        );
+        assert!(starts(&cs).is_sorted_by(|a, b| a > b), "{markers:?}");
+        assert_eq!(samples(&cs, &reversed), want, "{markers:?}");
+        assert!(matches!(
+            Codestream::parse(&reversed, Mode::Strict),
+            Err(Error::Strict(Warning::TilePartOrder { .. }))
+        ));
+
+        // A prefix that holds two of tile 0's three, of indices 2 and 1,
+        // reads them as the codestream holds them; extended to the whole,
+        // the tile is read anew in the order of the indices.
+        let cut = ppm_in_order(main, &order).len() + parts[first[2]].1.len();
+        let cut = cut + parts[first[1]].1.len() + 5;
+        let mut cs = lenient(&reversed[..cut]);
+        assert_eq!(starts(&cs).len(), 2, "{markers:?}");
+        assert!(starts(&cs).is_sorted(), "{markers:?}");
+        cs.extend(&reversed).unwrap();
+        assert!(starts(&cs).is_sorted_by(|a, b| a > b), "{markers:?}");
+        assert_eq!(samples(&cs, &reversed), want, "{markers:?}");
+
+        // Tile 0's index 1 missing, and its index 0 repeated.
+        for tile_0 in [
+            vec![first[2], first[0]],
+            vec![first[2], first[1], first[0], first[0]],
+        ] {
+            let order = [tile_0.clone(), others.clone()].concat();
+            let cs = lenient(&assemble(&order));
+            assert_eq!(starts(&cs).len(), tile_0.len(), "{markers:?} {tile_0:?}");
+            assert!(starts(&cs).is_sorted(), "{markers:?} {tile_0:?}");
+        }
+    }
+}
+
 /// TPsot is 0 to 254 (T.800 Table A.5), so that a tile has at most 255
 /// tile-parts: a 256th, of index 255, is reported though it comes in
 /// order.

@@ -207,6 +207,14 @@ as written.
 - A tile-part index (TPsot) of 255, past the 254 T.800 Table A.5 allows,
   is warned of as one out of order is (`Warning::TilePartOrder`), which
   strict mode fails on.
+- Lenient mode reads a tile whose tile-parts come out of order in the
+  order of their indices (TPsot) where those of the tile-parts the data
+  holds are 0 to one less than their number, each once, as T.800 Table
+  A.5 has the tile-parts appear, and warns of it
+  (`Warning::TilePartOrder`), which strict mode fails on. A tile whose
+  tile-parts were shuffled whole decodes as it was encoded, where it was
+  read in the order the codestream holds it and garbled; a tile with an
+  index missing or repeated still is.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or
