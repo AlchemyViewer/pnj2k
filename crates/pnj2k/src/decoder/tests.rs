@@ -711,6 +711,58 @@ fn a_colour_transform_over_components_in_different_places_is_skipped() {
     }
 }
 
+/// The colour transform joins three components of one separation on the
+/// reference grid (T.800 G.2, G.3): where one is sampled every second
+/// column or row, the transform is not applied, with a warning, which
+/// strict mode fails on, even in an image a sample wide or high, where the
+/// three's samples are as many and lie alike. Such a transform was once
+/// applied with no warning, and skipped in a larger image.
+#[test]
+fn a_colour_transform_over_components_of_other_separations_is_skipped() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .colour_transform(Some(true))
+        .levels(0)
+        .build()
+        .unwrap();
+    let skipped = Warning::ColourTransformSkipped { tile: 0 };
+    for (w, h) in [(1u32, 1u32), (1, 5), (3, 1), (4, 4)] {
+        let rgb = busy_image(w, h, 3, w + h);
+        let mut b = Encoder::new(params.clone())
+            .encode(&ImageRef::new(&rgb, w, h, 3 * w as usize, 3))
+            .unwrap();
+        // The second component's XRsiz, or its YRsiz where the image is a
+        // sample high: after SOC, SIZ's marker and length, Rsiz, the eight
+        // grid values, Csiz, the first component and its Ssiz.
+        let at = if h == 1 { 47 } else { 46 };
+        assert_eq!(b[at], 1);
+        b[at] = 2;
+        let cs = Codestream::parse(&b, Mode::Strict).unwrap();
+        let strict = Decoder::new().decode_planes(&cs, &b, &DecodeRequest::new());
+        assert_eq!(
+            strict.err(),
+            Some(Error::Strict(skipped.clone())),
+            "{w}x{h}"
+        );
+        // Leniently, each component as it is coded: as with no transform.
+        let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+        let planes = Decoder::new()
+            .decode_planes(&cs, &b, &DecodeRequest::new())
+            .unwrap();
+        assert_eq!(planes.warnings(), std::slice::from_ref(&skipped));
+        let cod = b.windows(2).position(|m| m == [0xFF, 0x52]).unwrap();
+        assert_eq!(b[cod + 8], 1, "COD's colour transform");
+        b[cod + 8] = 0;
+        let cs = Codestream::parse(&b, Mode::Strict).unwrap();
+        let plain = Decoder::new()
+            .decode_planes(&cs, &b, &DecodeRequest::new())
+            .unwrap();
+        assert!(plain.planes() == planes.planes(), "{w}x{h}");
+    }
+}
+
 /// The colour transform joins three components: in an image of fewer, a
 /// COD that asks for it is warned of, and nothing is joined.
 #[test]
@@ -5834,7 +5886,6 @@ mod counted_chains {
     use proptest::prelude::*;
 
     use super::{InGroups, InTurn, Of, SmallBands, busy_image};
-    use crate::codestream::Rect;
     use crate::decode::Executor;
     use crate::decoder::{
         Path, Transform, alpha_at, band_line, block_grid, chain_bytes, has_parts, joined_path,
@@ -5909,7 +5960,7 @@ mod counted_chains {
             let mut whole = [false; 3];
             for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
                 let p = cs.tile_params(t);
-                let Some(path) = tile_path_reference(cs, t, p, req, area, &wanted, c) else {
+                let Some(path) = tile_path_reference(cs, t, p, req, &wanted, c) else {
                     continue;
                 };
                 let two = banded && split(t);
@@ -6086,7 +6137,7 @@ mod counted_chains {
                 let mut rows = 0u64;
                 let range = usize::from(comps.start)..usize::from(comps.end);
                 for c in range.chain(partners.clone()) {
-                    match tile_path_reference(cs, t, p, req, area, &wanted, c) {
+                    match tile_path_reference(cs, t, p, req, &wanted, c) {
                         None | Some(Path::Deep) => continue,
                         Some(_) => {}
                     }
@@ -6126,7 +6177,6 @@ mod counted_chains {
         t: u32,
         p: &TileParams,
         req: &DecodeRequest<'_>,
-        area: Rect,
         wanted: &dyn Fn(usize) -> bool,
         c: usize,
     ) -> Option<Path> {
@@ -6149,7 +6199,7 @@ mod counted_chains {
         if c < 3 {
             let needed =
                 [0, 1, 2].map(|c| c < p.comps.len() && needs(siz, rect, joins, wanted(c), c));
-            if transform_in(siz, p, rect, req.reduce, area, joins, &needed) == Transform::Applies {
+            if transform_in(siz, p, joins, &needed) == Transform::Applies {
                 return Some(joined_path(siz, (0..3).map(own)));
             }
         }

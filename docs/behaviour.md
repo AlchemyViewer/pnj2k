@@ -528,11 +528,14 @@ In lenient mode:
   length needs and its first bytes in passes that do not end a bit-plane,
   is misread. One written in the fewest bits never is.
 - **Colour transforms.** Where the three components a colour transform
-  joins differ in their samples, in number or in place on the reference
-  grid, or in wavelet, or the image has fewer than three, the transform is
-  not applied to that tile (`Warning::ColourTransformSkipped`). Where they
-  differ in bit depth alone, which G.2 and G.3 do not allow either, it is
-  applied, as the encoder applied it (`Warning::ColourTransformDepth`).
+  joins differ in their separation on the reference grid (XRsiz, YRsiz),
+  which G.2 and G.3 do not allow, or in wavelet, or the image has fewer
+  than three, the transform is not applied to that tile
+  (`Warning::ColourTransformSkipped`): even where their samples are as
+  many and lie alike, as in a tile or an image a sample wide or high.
+  Where they differ in bit depth alone, which G.2 and G.3 do not allow
+  either, it is applied, as the encoder applied it
+  (`Warning::ColourTransformDepth`).
 
 ### JP2 boxes
 

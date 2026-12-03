@@ -2148,15 +2148,7 @@ impl Decoder {
             self.paths.push(path);
             self.windows.push(window);
         }
-        let mct_ok = match transform_in(
-            &cs.siz,
-            p,
-            cs.siz.tile_rect(t),
-            req.reduce,
-            area,
-            joins,
-            &self.needed,
-        ) {
+        let mct_ok = match transform_in(&cs.siz, p, joins, &self.needed) {
             Transform::Applies => {
                 // Of one bit depth too, which the transform needs not.
                 let depth = |c: usize| cs.siz.components[c].precision;
@@ -3530,7 +3522,7 @@ fn band_line(
     // next.
     let mut joined = Joined::default();
     for c in (0..n).filter(|&c| needs(siz, rect, joins, wanted(c), c)) {
-        if tile_path(cs, t, p, req, area, &wanted, c, &mut joined)? == Path::Deep {
+        if tile_path(cs, t, p, req, &wanted, c, &mut joined)? == Path::Deep {
             return None;
         }
         let comp = siz.components[c];
@@ -3775,49 +3767,30 @@ enum Transform {
     /// It joins the first three.
     Applies,
     /// It would join them, but they differ in their wavelets or their
-    /// samples.
+    /// separation on the reference grid.
     Skipped,
 }
 
-/// What the colour transform of the tile at `rect` on the reference grid,
-/// of parameters `p`, does in a decode discarding `reduce` levels over
-/// `area`, where `joins` says the tile transforms a component the decode
-/// asks for and `needed` which components it decodes. The three must share
-/// their wavelet and their samples: as many, at the same places on each
-/// component's grid, so that one rectangle lays out all three. From the
-/// headers alone, so that the budget of a decode resolves the paths its
-/// tiles take as they do.
-fn transform_in(
-    siz: &Siz,
-    p: &TileParams,
-    rect: Rect,
-    reduce: u8,
-    area: Rect,
-    joins: bool,
-    needed: &[bool],
-) -> Transform {
+/// What the colour transform of a tile of parameters `p` does in a decode,
+/// where `joins` says the tile transforms a component the decode asks for
+/// and `needed` which components it decodes. The three must share their
+/// wavelet and, as T.800 G.2 and G.3 require, their separation on the
+/// reference grid (XRsiz and YRsiz). Components of one separation have the
+/// same samples in every tile, region and resolution, so that one rectangle
+/// lays out all three. Components of others may happen to have them too,
+/// where a tile or the image is a sample or so across, and the transform is
+/// not applied there either. From the headers alone, so that the budget of
+/// a decode resolves the paths its tiles take as they do.
+fn transform_in(siz: &Siz, p: &TileParams, joins: bool, needed: &[bool]) -> Transform {
     if !(joins && needed.len() >= 3 && needed[..3].iter().all(|&b| b)) {
         return Transform::Absent;
     }
     // The components' wavelets, not their paths: the deep path runs both.
     let reversible = p.comps[0].style.reversible;
     let same_wavelet = (1..3).all(|c| p.comps[c].style.reversible == reversible);
-    let top = |c: usize| {
-        let comp = siz.components[c];
-        rect_at_level(
-            component_rect(rect, comp.dx.into(), comp.dy.into()),
-            reduce.into(),
-        )
-    };
-    // Each component's resolution decoded and its samples there that the
-    // decode gives, the first's worked out once.
-    let laid = |c: usize| {
-        let top = top(c);
-        (top, top.intersect(comp_area(siz, c, reduce, area)))
-    };
-    let first = laid(0);
-    let same_samples = (1..3).all(|c| laid(c) == first);
-    if same_wavelet && same_samples {
+    let separation = |c: usize| (siz.components[c].dx, siz.components[c].dy);
+    let same_separation = (1..3).all(|c| separation(c) == separation(0));
+    if same_wavelet && same_separation {
         Transform::Applies
     } else {
         Transform::Skipped
@@ -5110,7 +5083,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
         let mut whole = [false; 3];
         for t in (0..siz.tiles()).filter(|&t| has_parts(cs, t)) {
             let p = cs.tile_params(t);
-            let Some(path) = tile_path(cs, t, p, req, area, &wanted, c, &mut joined) else {
+            let Some(path) = tile_path(cs, t, p, req, &wanted, c, &mut joined) else {
                 continue;
             };
             let two = banded && split(t);
@@ -5305,7 +5278,7 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
             let mut rows = 0u64;
             let range = usize::from(comps.start)..usize::from(comps.end);
             for c in range.chain(partners.clone()) {
-                match tile_path(cs, t, p, req, area, &wanted, c, &mut joined) {
+                match tile_path(cs, t, p, req, &wanted, c, &mut joined) {
                     None | Some(Path::Deep) => continue,
                     Some(_) => {}
                 }
@@ -5343,23 +5316,18 @@ fn taken<T: Default>(values: &mut [T]) -> impl Iterator<Item = T> + '_ {
 }
 
 /// The path component `c` of tile `t`, of parameters `p`, takes in a
-/// decode of `req` over `area`, where `wanted` says which components it
-/// asks for, as [`Decoder::tile_body`] resolves it: its own, or the widest
-/// of the three the colour transform joins; `None` where the decode does
-/// not need it. The three each take that path, so `joined` keeps it for
-/// the next of them asked for in the same tile: it is worked out once a
-/// tile, where each of the three would otherwise work out all three's own
-/// paths and whether the transform applies.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a tile-component, the decode that asks for it, and what is kept between them"
-)]
+/// decode of `req`, where `wanted` says which components it asks for, as
+/// [`Decoder::tile_body`] resolves it: its own, or the widest of the three
+/// the colour transform joins; `None` where the decode does not need it.
+/// The three each take that path, so `joined` keeps it for the next of them
+/// asked for in the same tile: it is worked out once a tile, where each of
+/// the three would otherwise work out all three's own paths and whether the
+/// transform applies.
 fn tile_path(
     cs: &Codestream,
     t: u32,
     p: &TileParams,
     req: &DecodeRequest<'_>,
-    area: Rect,
     wanted: &dyn Fn(usize) -> bool,
     c: usize,
     joined: &mut Joined,
@@ -5384,7 +5352,7 @@ fn tile_path(
         let path = joined.of(t, || {
             let needed =
                 [0, 1, 2].map(|c| c < p.comps.len() && needs(siz, rect, joins, wanted(c), c));
-            let transform = transform_in(siz, p, rect, req.reduce, area, joins, &needed);
+            let transform = transform_in(siz, p, joins, &needed);
             (transform == Transform::Applies).then(|| joined_path(siz, (0..3).map(own)))
         });
         if path.is_some() {

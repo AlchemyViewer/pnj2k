@@ -137,6 +137,12 @@ as written.
 - A codestream that declares Profile 0 or Profile 1 is held to the
   profile's restrictions (T.800 Table A.45): each one it breaks is a
   `Warning::ProfileRestriction`, which strict mode fails on.
+- A colour transform over three components that differ in their
+  separation on the reference grid, which T.800 G.2 and G.3 do not
+  allow, or in wavelet, is not applied to a tile
+  (`Warning::ColourTransformSkipped`), even where their samples happen
+  to coincide; one over components of different bit depths is applied
+  (`Warning::ColourTransformDepth`). Strict mode fails on either.
 - `Mode::Lenient`, which works around truncation and damage and reports
   each workaround as a `Warning` (at most 256 distinct ones per parse or
   decode), and `Mode::Strict`, which fails at the first.

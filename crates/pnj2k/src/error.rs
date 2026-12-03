@@ -390,8 +390,9 @@ pub enum Warning {
     /// A colour transform was not applied to a tile: its components do not
     /// match.
     ///
-    /// The three components it joins differ in their samples' number or
-    /// place, or in wavelet, or the image has fewer than three.
+    /// The three components it joins differ in their separation on the
+    /// reference grid (XRsiz or YRsiz), which T.800 G.2 and G.3 do not
+    /// allow, or in wavelet, or the image has fewer than three.
     ColourTransformSkipped {
         /// The tile.
         tile: u32,
