@@ -209,14 +209,15 @@ const TABLE_PRECISION: u8 = 16;
 
 impl Conversion {
     /// The conversion a decode of the image `header` describes, or of a
-    /// raw codestream where there is none, applies.
+    /// raw codestream where there is none, applies, of a codestream of
+    /// `components` components.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for an enumerated colour space T.800 Table
     /// I.10 does not define, or an ICC profile outside I.3.2's restricted
     /// set; [`Error::Invalid`] for a profile that cannot be read.
-    pub(crate) fn of(header: Option<&Jp2Header>) -> Result<Self, Error> {
+    pub(crate) fn of(header: Option<&Jp2Header>, components: usize) -> Result<Self, Error> {
         let Some(colour) = header.and_then(|h| h.colour.first()) else {
             return Ok(Self::Unspecified);
         };
@@ -236,7 +237,11 @@ impl Conversion {
             } => {
                 // One colour channel is luma alone, whatever the matrix:
                 // the one colour the channel definitions name, beside an
-                // opacity channel or not, or the image's one component.
+                // opacity channel or not, or the image's one channel, as
+                // the codestream and the component mapping make them. The
+                // image header's component count is not read: where it
+                // differs from the codestream's, a reader goes by the
+                // codestream (T.800 I.5.3.1).
                 let named = header.and_then(|h| {
                     let colours = h
                         .channels
@@ -246,7 +251,7 @@ impl Conversion {
                 });
                 let grey = match named {
                     Some(last) => last == 1,
-                    None => header.is_some_and(|h| h.components == 1 && h.palette.is_none()),
+                    None => header.is_some_and(|h| h.channel_count(components) == 1),
                 };
                 let space = cicp::Cicp::new(primaries, transfer, matrix, full_range, grey)?;
                 // sRGB by its code points: BT.709's primaries, sRGB's
@@ -654,23 +659,23 @@ mod tests {
             colour,
             ..Jp2Header::default()
         };
-        assert_eq!(Conversion::of(None), Ok(Conversion::Unspecified));
+        assert_eq!(Conversion::of(None, 3), Ok(Conversion::Unspecified));
         assert_eq!(
-            Conversion::of(Some(&header(vec![]))),
+            Conversion::of(Some(&header(vec![])), 3),
             Ok(Conversion::Unspecified)
         );
         let sycc = header(vec![Colour::Enumerated(18), Colour::Enumerated(16)]);
-        assert_eq!(Conversion::of(Some(&sycc)), Ok(Conversion::Sycc));
+        assert_eq!(Conversion::of(Some(&sycc), 3), Ok(Conversion::Sycc));
         let grey = header(vec![Colour::Enumerated(17), Colour::Icc(vec![1, 2])]);
-        assert_eq!(Conversion::of(Some(&grey)), Ok(Conversion::Srgb(1)));
+        assert_eq!(Conversion::of(Some(&grey), 1), Ok(Conversion::Srgb(1)));
         let romm = header(vec![Colour::Enumerated(21)]);
         assert!(matches!(
-            Conversion::of(Some(&romm)),
+            Conversion::of(Some(&romm), 3),
             Err(Error::Unsupported(_))
         ));
         let broken = header(vec![Colour::Icc(vec![0; 8]), Colour::Enumerated(16)]);
         assert!(matches!(
-            Conversion::of(Some(&broken)),
+            Conversion::of(Some(&broken), 3),
             Err(Error::Invalid { .. })
         ));
     }
@@ -693,7 +698,7 @@ mod tests {
             }],
             ..Jp2Header::default()
         };
-        let conversion = Conversion::of(Some(&header)).unwrap();
+        let conversion = Conversion::of(Some(&header), 3).unwrap();
         let mut planes = channels.map(|c| plane(c, 8, false)).to_vec();
         conversion.convert(&mut planes, 8).unwrap();
         planes.iter().map(samples).collect()
@@ -714,7 +719,7 @@ mod tests {
                 }],
                 ..Jp2Header::default()
             };
-            Conversion::of(Some(&header))
+            Conversion::of(Some(&header), usize::from(components))
         };
         assert_eq!(space(3, (1, 13, 0)), Ok(Conversion::Srgb(3)));
         assert_eq!(space(1, (1, 13, 0)), Ok(Conversion::Srgb(1)));
@@ -740,7 +745,7 @@ mod tests {
                 }],
                 ..Jp2Header::default()
             };
-            Conversion::of(Some(&header)).map(|c| c.colours())
+            Conversion::of(Some(&header), usize::from(colours + 1)).map(|c| c.colours())
         };
         assert_eq!(defined(1), Ok(1));
         assert_eq!(defined(3), Ok(3));

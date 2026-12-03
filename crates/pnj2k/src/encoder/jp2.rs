@@ -420,7 +420,7 @@ impl Jp2 {
                 h.channels.push(def);
             }
         }
-        let conversion = Conversion::of(Some(&h)).map_err(|e| match e {
+        let conversion = Conversion::of(Some(&h), n).map_err(|e| match e {
             Error::Unsupported(what) => invalid(format!("a JP2 colour specification of {what}")),
             _ => invalid("a JP2 ICC profile that cannot be read (T.800 I.3.2)".to_owned()),
         })?;

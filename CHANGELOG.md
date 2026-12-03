@@ -236,7 +236,10 @@ as written.
   set skips, as T.803's codestreams have it. JPH files are read, T.803's
   within its reader test: `Jp2Header::jph`, `Colour::Parameterised`, which
   `DecodeRequest::srgb` converts for H.273's standard dynamic range code
-  points, and `ChannelDefinition::APPLICATION`.
+  points, as luma alone where the channel definitions name one colour or
+  the image has one channel, counted from the codestream and its
+  component mapping rather than the image header, and
+  `ChannelDefinition::APPLICATION`.
   `Info::corresponding_profile` gives a CPF marker segment's profile,
   and `Info::profile_number` a PRF marker segment's: the number of a
   profile past those Rsiz has room for, of which T.800 has named none.

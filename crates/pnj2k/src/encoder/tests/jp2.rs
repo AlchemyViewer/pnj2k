@@ -187,7 +187,7 @@ fn a_parameterised_grey_needs_only_its_opacity_defined() {
     assert!(alone == encode(&[grey, opacity]));
     let header = header_of(&alone);
     assert_eq!(header.channels, [grey, opacity]);
-    let conversion = crate::colour::Conversion::of(Some(&header)).unwrap();
+    let conversion = crate::colour::Conversion::of(Some(&header), 2).unwrap();
     assert_eq!(conversion.colours(), 1);
 }
 

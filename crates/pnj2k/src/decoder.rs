@@ -5411,7 +5411,7 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
                 "sRGB converts the image's channels, which naming components turns off",
             ));
         }
-        Some(Conversion::of(cs.jp2_header())?)
+        Some(Conversion::of(cs.jp2_header(), cs.siz.components.len())?)
     } else {
         None
     };

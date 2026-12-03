@@ -240,6 +240,13 @@ impl Palette {
 }
 
 impl Jp2Header {
+    /// How many channels the image has, of a codestream of `components`
+    /// components: as many as the component mapping makes where a palette
+    /// maps them (T.800 I.5.3.5), else the components.
+    pub(crate) fn channel_count(&self, components: usize) -> usize {
+        self.mapped(components).map_or(components, Iterator::count)
+    }
+
     /// The channels the component mapping makes where a palette maps them
     /// (T.800 I.5.3.5), of a codestream of `components` components, in
     /// order; `None` where the components are the channels.
@@ -853,16 +860,16 @@ pub(crate) fn check_against(
     {
         w.push(Warning::InvalidBox { kind: CMAP, offset })?;
     }
-    let channels = h.mapped(components).map_or(components, Iterator::count);
+    let channels = h.channel_count(components);
+    let colours = colours(h, components);
     if let Some(offset) = places.cdef
-        && !channels_allowed(&h.channels, channels, colours(h), h.jph)
+        && !channels_allowed(&h.channels, channels, colours, h.jph)
     {
         w.push(Warning::InvalidBox { kind: CDEF, offset })?;
     }
     // sRGB, greyscale and sYCC are each "used with channels carrying
     // unsigned values only" (T.800 Table I.10): their colour channels, the
     // channels defined so or with no definitions the first, a colour each.
-    let colours = colours(h);
     let colour_channels: Vec<usize> = if h.channels.is_empty() {
         (0..colours).collect()
     } else {
@@ -915,9 +922,10 @@ fn signed_channel(h: &Jp2Header, siz: &Siz, i: usize) -> Option<bool> {
     }
 }
 
-/// The colours of the colour space `h` gives, where the decoder knows it.
-fn colours(h: &Jp2Header) -> usize {
-    crate::colour::Conversion::of(Some(h)).map_or(0, |c| c.colours())
+/// The colours of the colour space `h` gives, over a codestream of
+/// `components` components, where the decoder knows it.
+fn colours(h: &Jp2Header, components: usize) -> usize {
+    crate::colour::Conversion::of(Some(h), components).map_or(0, |c| c.colours())
 }
 
 /// Checks channel definitions against T.800 I.5.3.6: every channel index
@@ -2475,7 +2483,7 @@ mod tests {
         assert_eq!(colours(&f), std::slice::from_ref(&parameterised));
         let header = strict(&f).jp2_header().cloned();
         assert_eq!(
-            crate::colour::Conversion::of(header.as_ref()).unwrap(),
+            crate::colour::Conversion::of(header.as_ref(), 3).unwrap(),
             crate::colour::Conversion::Srgb(3)
         );
         let profile = boxed(b"colr", &[3, 0, 0, 9, 8, 7]);
@@ -2511,6 +2519,53 @@ mod tests {
             };
             assert_eq!(w.into_vec(), expected, "{brand:?}");
         }
+    }
+
+    /// A parameterised colour space over one channel is luma alone, the
+    /// channel counted as the codestream and the component mapping make
+    /// it: an image header of another component count, or none, which a
+    /// reader passes over for the codestream's (T.800 I.5.3.1), and a
+    /// palette of one column, convert to grey.
+    #[test]
+    fn a_parameterised_colour_space_of_one_channel_is_grey() {
+        use crate::decode::PixelFormat;
+        let px = samples(1);
+        let cs = lossless_ht(&px, 8, 1);
+        // BT.709's primaries, sRGB's transfer, no matrix, full range.
+        let colr = boxed(b"colr", &[5, 0, 0, 0, 1, 0, 13, 0, 0, 0x80]);
+        let file = |header: &[Vec<u8>]| {
+            file_of(&[
+                boxed(b"ftyp", b"jph \0\0\0\0jph "),
+                header_box(header),
+                boxed(b"jp2c", &cs),
+            ])
+        };
+        let srgb = |f: &[u8]| {
+            let parsed = crate::Codestream::parse(f, Mode::Lenient).unwrap();
+            let req = crate::DecodeRequest::new().srgb(true);
+            let img = crate::Decoder::new().decode(&parsed, f, &req).unwrap();
+            assert_eq!(parsed.decoded_shape(&req).unwrap().format, img.format());
+            (img.format(), img.as_u8().unwrap().to_vec())
+        };
+        let grey = (PixelFormat::Gray8, px.clone());
+        for header in [
+            vec![ihdr(1), colr.clone()],
+            vec![ihdr(3), colr.clone()],
+            vec![colr.clone()],
+        ] {
+            assert_eq!(srgb(&file(&header)), grey);
+        }
+        // Each sample through a palette of one column, its value inverted.
+        let mut pclr = vec![1, 0, 1, 7];
+        pclr.extend((0..=255u8).rev());
+        let mapped = file(&[
+            ihdr(1),
+            colr,
+            boxed(b"pclr", &pclr),
+            boxed(b"cmap", &[0, 0, 1, 0]),
+        ]);
+        let inverted = px.iter().map(|&v| 255 - v).collect();
+        assert_eq!(srgb(&mapped), (PixelFormat::Gray8, inverted));
     }
 
     /// A JPH file's channels may share a colour, and name colours of the

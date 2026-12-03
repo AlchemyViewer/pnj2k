@@ -627,8 +627,13 @@ In lenient mode:
   65,536 entries. A profile whose size, tag table or tags do not fit its
   bytes, or whose tags do not hold what their types need, is
   `Error::Invalid`, as are fewer channels than the colour space has
-  colours. A decode that does not ask for sRGB reads no profile. A JPH
-  file may give a colour several channels (T.814 D.6.2): a decode asked
+  colours. A JPH file's parameterised colour space is luma alone where
+  the channel definitions name one colour, or, naming none, where the
+  image has one channel, as the codestream and its component mapping
+  make the channels: the image header's component count, which may
+  disagree, is not read. A decode that does not ask for sRGB reads no
+  profile. A JPH file may give a colour several channels (T.814 D.6.2):
+  a decode asked
   for sRGB takes the first of them by channel number and leaves the
   others out, so that none is read as another colour or given as
   opacity, and one that is not gives them all.
