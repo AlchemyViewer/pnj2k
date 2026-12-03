@@ -131,8 +131,9 @@ pub(crate) struct EncodeArgs {
     /// its size and the codestream larger.
     #[arg(long, value_name = "SETS", value_parser = parse_ht_sets)]
     ht_sets: Option<HtSets>,
-    /// Precinct sizes, powers of two, from the highest resolution down,
-    /// the last repeated: WxH[,WxH...].
+    /// Precinct sizes, powers of two, listed from the highest resolution
+    /// down: WxH[,WxH...]. The last is the lowest resolution's; with fewer
+    /// sizes than resolutions, the first repeats for the higher ones.
     #[arg(long, value_name = "SIZES", value_parser = parse_precincts)]
     precincts: Option<List<(u8, u8)>>,
     /// The progression order: lrcp, rlcp, rpcl, pcrl or cprl.
@@ -407,8 +408,10 @@ fn parse_block_style(s: &str) -> Result<BlockStyle, String> {
     })
 }
 
-/// Parses precinct sizes, powers of two, from the highest resolution down,
-/// into exponents from the lowest up.
+/// Parses precinct sizes, powers of two, listed from the highest resolution
+/// down, into exponents from the lowest up: the last size listed is the
+/// lowest resolution's, and the encoder repeats the first for resolutions
+/// above those listed.
 fn parse_precincts(s: &str) -> Result<List<(u8, u8)>, String> {
     let exponent = |v: u32| v.is_power_of_two().then(|| v.trailing_zeros() as u8);
     let mut out = s

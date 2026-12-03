@@ -1259,6 +1259,15 @@ fn encode_takes_codestream_options() {
     assert_eq!(f.get("progression").str(), "RPCL");
     assert_eq!(f.get("layers").num(), 2.0);
     assert_eq!(f.get("comments").array().len(), 2);
+    // The last size listed is the lowest resolution's, and the first
+    // repeats for those above the list, as the help says.
+    let precincts: Vec<Vec<f64>> = f
+        .get("precincts")
+        .array()
+        .iter()
+        .map(|p| p.array().iter().map(json::Value::num).collect())
+        .collect();
+    assert_eq!(precincts, [[32.0, 32.0], [64.0, 64.0], [64.0, 64.0]]);
     let text = stdout(&pnj2k(["info", path_str(&j2c)]));
     for want in ["SOP", "EPH", "TLM", "PLT", "RGN", "6 of 32x32", "16x32"] {
         assert!(text.contains(want), "{want} missing from:\n{text}");

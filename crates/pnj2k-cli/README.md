@@ -247,8 +247,11 @@ How it is coded:
   another set, which brings each layer nearer the best for its size and
   makes the codestream larger, and which few decoders read.
 - `--precincts WxH[,WxH...]` sets power-of-two precinct sizes. List them
-  from highest resolution to lowest. If fewer sizes than resolutions are
-  given, the first size repeats for the remaining higher resolutions.
+  from highest resolution to lowest: the last size is the lowest
+  resolution's. If fewer sizes than resolutions are given, the first size
+  repeats for the remaining higher resolutions, so that with five levels
+  `--precincts 64x64,32x32` gives the lowest resolution 32x32 and the five
+  above it 64x64.
 - `--progression lrcp|rlcp|rpcl|pcrl|cprl` sets the progression order, and
   `--poc RS,CS,LYE,RE,CE,ORDER[;...]` progression order changes.
 - `--layers` sets the quality layers, comma-separated: byte counts,
