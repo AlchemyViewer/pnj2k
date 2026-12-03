@@ -291,16 +291,20 @@ impl Scratch {
 
 /// The refusal of a tile's layout in what `others`, the bytes of the other
 /// tiles' layouts, leave of `limit`, as one of all the layouts together
-/// where the tile's alone is within the limit.
+/// where the tile's alone is within the limit. Any other refusal, such as
+/// one of the tile's precincts or code-blocks past their limit, is the
+/// tile's alone, whatever the other tiles hold.
 pub(crate) fn across_tiles(e: Error, others: u64, limit: u64) -> Error {
     match e {
-        Error::LimitExceeded { value, .. } if others > 0 && value <= limit => {
-            Error::LimitExceeded {
-                what: "layout bytes across tiles",
-                value: others.saturating_add(value),
-                limit,
-            }
-        }
+        Error::LimitExceeded {
+            what: "layout bytes in a tile",
+            value,
+            ..
+        } if others > 0 && value <= limit => Error::LimitExceeded {
+            what: "layout bytes across tiles",
+            value: others.saturating_add(value),
+            limit,
+        },
         e => e,
     }
 }

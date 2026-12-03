@@ -180,6 +180,59 @@ fn extended_tiles_hold_no_more_layout_than_the_limit() {
     assert!(held < 256 * MB, "{} MB", held / MB);
 }
 
+/// Two tiles 8 samples square of one component, no levels and precincts
+/// one sample square, so code-blocks too, in an image whose origin cuts
+/// the first tile to half the second: 32 precincts and 64. Each tile has
+/// one empty tile-part.
+fn halved_first_tile() -> Vec<u8> {
+    let mut b = vec![0xFF, 0x4F];
+    let mut s = vec![0, 0];
+    for v in [16u32, 8, 4, 0, 8, 8, 0, 0] {
+        s.extend_from_slice(&v.to_be_bytes());
+    }
+    s.extend_from_slice(&[0, 1, 7, 1, 1]);
+    segment(&mut b, 0xFF51, &s);
+    segment(&mut b, 0xFF52, &[1, 0, 0, 1, 0, 0, 4, 4, 0, 1, 0x00]);
+    segment(&mut b, 0xFF5C, &[0x40, 8 << 3]);
+    empty_tile_part(&mut b, 0);
+    empty_tile_part(&mut b, 1);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+/// An extend refuses a tile past the limit on its precincts or code-blocks
+/// as a read of the tile alone does, whatever layouts of other tiles the
+/// codestream holds beside it: only a layout past what they leave of the
+/// limit on layout bytes is refused as theirs together. Found by the
+/// extension fuzz target: the extend gave the count as layout bytes across
+/// tiles, the other tiles' bytes added to it, and so gave one value
+/// extended at once and another extended from a shorter prefix.
+#[test]
+fn a_tile_past_the_count_limit_is_refused_as_such_beside_others() {
+    let data = halved_first_tile();
+    let limits = Limits::default().max_code_blocks(48);
+    let parse = |data: &[u8]| Codestream::parse_with_limits(data, Mode::Lenient, limits);
+    let cs = parse(&data).unwrap();
+    // A reach lays each tile out alone.
+    let alone = cs.reach(&data).unwrap_err();
+    assert!(
+        matches!(
+            alone,
+            Error::LimitExceeded {
+                what: "precincts in a tile",
+                ..
+            }
+        ),
+        "{alone:?}"
+    );
+    assert_eq!(cs.clone().extend(&data), Err(alone.clone()));
+    // Extended from a prefix that holds the first tile alone.
+    let first = data.len() - 2 - 14;
+    let mut extended = parse(&data[..first]).unwrap();
+    extended.extend(&data[..first]).unwrap();
+    assert_eq!(extended.extend(&data), Err(alone));
+}
+
 /// Packet header bits as bytes, a zero bit stuffed after every 0xFF byte
 /// (T.800 B.10.1).
 fn stuffed(bits: &[u8]) -> Vec<u8> {

@@ -58,7 +58,9 @@ volumes are not read. Strict mode fails on the warning.
 
 `max_layout_bytes` counts one tile for decoding or `reach`. For `extend`,
 it counts all retained tile layouts together. Packet contributions count
-as their lists grow.
+as their lists grow. The limit on a tile's code-blocks and precincts is
+the tile's alone there too: `extend` refuses a tile past it as a decode
+does, whatever other tiles it holds.
 
 `max_decoded_bytes` counts the output or caller-supplied buffer, working
 planes, inverse-transform strips and lines, and code-block flags and
