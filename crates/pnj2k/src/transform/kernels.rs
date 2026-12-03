@@ -62,6 +62,7 @@ use crate::tier1::fast::NEG;
 pub(crate) const FIX: u32 = 13;
 
 pub(crate) use super::K;
+use super::{ICT_CB_B, ICT_CB_G, ICT_CR_G, ICT_CR_R};
 
 // The 9/7 lifting parameters in `f32`: the nearest `f32` to each of the
 // parent module's, but beta, one ulp larger in magnitude.
@@ -93,12 +94,20 @@ pub(crate) const Q_GAMMA_WHOLE: i16 = 28931;
 pub(crate) const Q_BETA_WHOLE: i16 = 13888;
 pub(crate) const Q_ALPHA_WHOLE: i16 = 19206;
 
-/// The irreversible colour transform's factors in Q15: each factor below 1
-/// as is, and each above 1 less 1.
+/// The irreversible colour transform's factors ([`ICT_CR_R`] and its
+/// siblings) in Q15, each the nearest: each factor below 1 as is, and each
+/// above 1 less 1.
 pub(crate) const Q_CR_R: i16 = 13173; // 1.402 - 1
 pub(crate) const Q_CB_B: i16 = 25297; // 1.772 - 1
 pub(crate) const Q_CB_G: i16 = 11277; // 0.344136
 pub(crate) const Q_CR_G: i16 = 23401; // 0.714136
+
+/// The irreversible colour transform's factors in `f32`, the nearest to
+/// each.
+pub(crate) const CR_R: f32 = ICT_CR_R as f32;
+pub(crate) const CB_G: f32 = ICT_CB_G as f32;
+pub(crate) const CR_G: f32 = ICT_CR_G as f32;
+pub(crate) const CB_B: f32 = ICT_CB_B as f32;
 
 /// A rounding high multiply.
 #[inline(always)]
@@ -844,10 +853,18 @@ pub(crate) fn rct_i64(y: &mut [i64], cb: &mut [i64], cr: &mut [i64]) {
 /// floating point: red, green and blue of luma `l` and chroma `u` and `v`.
 #[inline(always)]
 pub(crate) fn ict_pixel_f32(l: f32, u: f32, v: f32) -> [f32; 3] {
+    [l + CR_R * v, l - CB_G * u - CR_G * v, l + CB_B * u]
+}
+
+/// One pixel through the irreversible colour transform (T.800 G.3) in
+/// `f64`, for tiles decoded whole: red, green and blue of luma `l` and
+/// chroma `u` and `v`.
+#[inline(always)]
+pub(crate) fn ict_pixel_f64(l: f64, u: f64, v: f64) -> [f64; 3] {
     [
-        l + 1.402 * v,
-        l - 0.344_136 * u - 0.714_136 * v,
-        l + 1.772 * u,
+        l + ICT_CR_R * v,
+        l - ICT_CB_G * u - ICT_CR_G * v,
+        l + ICT_CB_B * u,
     ]
 }
 

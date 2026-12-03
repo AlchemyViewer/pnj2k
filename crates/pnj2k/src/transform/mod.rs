@@ -121,6 +121,17 @@ const DELTA: f64 = 0.443_506_852_043_971;
 /// The 9/7's scaling factor (Table F.4).
 pub(crate) const K: f64 = 1.230_174_104_914_001;
 
+// The inverse irreversible colour transform's factors (T.800 Formulae G-12
+// to G-14): red is luma and 1.402 times Cr, green luma less 0.344136
+// times Cb and 0.714136 times Cr, blue luma and 1.772 times Cb. Every form
+// of the transform takes them from here: `f64` for tiles decoded whole,
+// [`kernels`]' and [`vector`]'s `f32`, and the 16-bit fixed point's Q15,
+// which tests hold to them.
+pub(crate) const ICT_CR_R: f64 = 1.402;
+pub(crate) const ICT_CB_G: f64 = 0.344_136;
+pub(crate) const ICT_CR_G: f64 = 0.714_136;
+pub(crate) const ICT_CB_B: f64 = 1.772;
+
 macro_rules! irreversible {
     // `$narrow` takes a constant, an f64, to `$t`.
     ($t:ty, $narrow:expr) => {

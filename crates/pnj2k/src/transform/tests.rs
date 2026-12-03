@@ -265,6 +265,67 @@ fn the_lifting_parameters_are_table_f4s() {
     assert_eq!(K.to_string(), "1.230174104914001");
 }
 
+/// The inverse irreversible colour transform's factors, digit for digit
+/// (Formulae G-12 to G-14).
+#[test]
+fn the_colour_transforms_factors_are_formulae_g12_to_g14s() {
+    assert_eq!(ICT_CR_R.to_string(), "1.402");
+    assert_eq!(ICT_CB_G.to_string(), "0.344136");
+    assert_eq!(ICT_CR_G.to_string(), "0.714136");
+    assert_eq!(ICT_CB_B.to_string(), "1.772");
+}
+
+/// A tile of components past 16 bits is decoded whole, its colour
+/// transform in `f64` ([`kernels::ict_pixel_f64`]): an image of three
+/// 20-bit components coded with the 9/7 and the irreversible colour
+/// transform at a fine step decodes to within a code value of each
+/// sample, the encoder's forward transform (T.800 G.3.1) undone.
+#[test]
+fn a_tile_decoded_whole_takes_the_colour_transform_back() {
+    use crate::decode::Samples;
+    use crate::encode::{ComponentRef, Components, Quantisation};
+    use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Mode};
+
+    let (w, h) = (24u32, 20u32);
+    let samples: Vec<Vec<i32>> = (0..3i32)
+        .map(|c| {
+            (0..w * h)
+                .map(|i| (i as i32 * 7_919 + c * 104_729 + (i as i32 / 7) * 3_571) % (1 << 20))
+                .collect()
+        })
+        .collect();
+    let comps: Vec<ComponentRef<'_>> = samples
+        .iter()
+        .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(20, false))
+        .collect();
+    let params = EncodeParams::builder()
+        .reversible(false)
+        .levels(2)
+        .colour_transform(Some(true))
+        .quantisation(Quantisation::new().step(2f64.powi(-26)))
+        .build()
+        .unwrap();
+    let bytes = Encoder::new(params)
+        .encode_components(&Components::new(w, h, &comps))
+        .unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, &bytes, &DecodeRequest::new().float_planes(true))
+        .unwrap();
+    assert_eq!(planes.warnings(), []);
+    for (c, (p, want)) in planes.planes().iter().zip(&samples).enumerate() {
+        let Samples::F64(got) = p.samples() else {
+            panic!("component {c} not decoded whole: {:?}", p.samples());
+        };
+        let worst = got
+            .iter()
+            .zip(want)
+            .map(|(&g, &s)| (g - f64::from(s)).abs())
+            .fold(0.0, f64::max);
+        assert!(worst < 1.0, "component {c}: {worst}");
+    }
+}
+
 /// The 9-7 synthesis filters' impulse responses (Table J.2), from the
 /// centre tap outwards.
 pub(crate) const SYNTHESIS_LOW: [f64; 4] = [

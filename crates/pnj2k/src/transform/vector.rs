@@ -467,9 +467,9 @@ pub(crate) fn across_f32_steps(
 fn ict_lanes<S: Simd>(simd: S, l: f32x16<S>, cu: f32x16<S>, cv: f32x16<S>) -> [f32x16<S>; 3] {
     let k = |v: f32| f32x16::splat(simd, v);
     [
-        l + k(1.402) * cv,
-        l - k(0.344_136) * cu - k(0.714_136) * cv,
-        l + k(1.772) * cu,
+        l + k(kernels::CR_R) * cv,
+        l - k(kernels::CB_G) * cu - k(kernels::CR_G) * cv,
+        l + k(kernels::CB_B) * cu,
     ]
 }
 

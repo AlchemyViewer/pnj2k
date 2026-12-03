@@ -5824,13 +5824,13 @@ fn colour_transform(work: &mut [Option<(Work, Rect)>]) -> Result<(), Error> {
         (Work::I64(y), Work::I64(u), Work::I64(v)) => kernels::rct_i64(y, u, v),
         (Work::F32(y), Work::F32(u), Work::F32(v)) => {
             for ((y, u), v) in y.iter_mut().zip(u.iter_mut()).zip(v.iter_mut()) {
-                let (r, g, b) = ict(f64::from(*y), f64::from(*u), f64::from(*v));
+                let [r, g, b] = kernels::ict_pixel_f64(f64::from(*y), f64::from(*u), f64::from(*v));
                 (*y, *u, *v) = (r as f32, g as f32, b as f32);
             }
         }
         (Work::F64(y), Work::F64(u), Work::F64(v)) => {
             for ((y, u), v) in y.iter_mut().zip(u.iter_mut()).zip(v.iter_mut()) {
-                (*y, *u, *v) = ict(*y, *u, *v);
+                [*y, *u, *v] = kernels::ict_pixel_f64(*y, *u, *v);
             }
         }
         _ => {}
@@ -5853,14 +5853,6 @@ fn widen(w: &mut Work, int: bool, float: bool) -> Result<(), Error> {
         _ => {}
     }
     Ok(())
-}
-
-fn ict(y: f64, cb: f64, cr: f64) -> (f64, f64, f64) {
-    (
-        y + 1.402 * cr,
-        y - 0.344_136 * cb - 0.714_136 * cr,
-        y + 1.772 * cb,
-    )
 }
 
 /// Reach over a decode's tiles.
