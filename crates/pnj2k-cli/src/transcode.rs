@@ -9,7 +9,7 @@ use pnj2k::decode::{Planes, Samples};
 use pnj2k::transcode::{Layers, ScopedThreads, TranscodeParams, Transcoder};
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
 
-use crate::failure::{Failure, println, read_file, write_file};
+use crate::failure::{Failure, print_warnings, println, read_file, write_file};
 
 /// Which quality layers the output has.
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -43,7 +43,7 @@ pub(crate) struct TranscodeArgs {
     #[arg(long, value_name = "B")]
     magnitude_bound: Option<u8>,
     /// Decode the input and the output, and check that they give the same
-    /// samples.
+    /// components and samples.
     #[arg(long)]
     check: bool,
     /// Transcode on N threads. By default, as many as the machine runs at
@@ -57,6 +57,10 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
     let data = read_file(&args.input)?;
     let cs = Codestream::parse(&data, Mode::Lenient)
         .map_err(|e| Failure::codec(&args.input, "cannot parse", &e))?;
+    // What the parse worked around, as a decode prints it: a prefix's end
+    // among it, of which the transcoder keeps the layers held whole, and
+    // anything else, which it refuses.
+    print_warnings(&args.input, cs.warnings());
     let layers = match args.layers {
         LayersArg::One => Layers::One,
         LayersArg::Kept => Layers::Kept,
@@ -113,12 +117,7 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
             .map_err(|e| Failure::codec(&args.output, "cannot parse", &e))?;
         let after = planes(&ht, &out, report.layers)
             .map_err(|e| Failure::codec(&args.output, "cannot decode", &e))?;
-        let same = before
-            .planes()
-            .iter()
-            .zip(after.planes())
-            .all(|(a, b)| same_samples(a.samples(), b.samples()));
-        if same {
+        if same_planes(&before, &after) {
             println("check: the output decodes to the input's samples")?;
         } else if report.passes_dropped > 0 {
             println("check: the samples differ where passes were dropped")?;
@@ -139,6 +138,16 @@ fn planes(cs: &Codestream, data: &[u8], layers: u16) -> Result<Planes, pnj2k::Er
     Decoder::new().decode_planes(cs, data, &req)
 }
 
+/// Whether two decodes give as many planes, each with the same samples,
+/// bit for bit.
+fn same_planes(a: &Planes, b: &Planes) -> bool {
+    a.planes().len() == b.planes().len()
+        && a.planes()
+            .iter()
+            .zip(b.planes())
+            .all(|(a, b)| same_samples(a.samples(), b.samples()))
+}
+
 /// Whether two planes hold the same samples, bit for bit.
 fn same_samples(a: &Samples, b: &Samples) -> bool {
     match (a, b) {
@@ -151,5 +160,33 @@ fn same_samples(a: &Samples, b: &Samples) -> bool {
         (Samples::I32(a), Samples::I32(b)) => a == b,
         (Samples::I64(a), Samples::I64(b)) => a == b,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A decode of fewer planes is not the same as one of more, whose first
+    /// planes it matches.
+    #[test]
+    fn planes_compare_by_count_too() {
+        let pixels: Vec<u8> = (0..24 * 16 * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let image = pnj2k::ImageRef::new(&pixels, 24, 16, 24 * 3, 3);
+        let data = pnj2k::Encoder::new(pnj2k::EncodeParams::new())
+            .encode(&image)
+            .unwrap();
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        let all = planes(&cs, &data, 1).unwrap();
+        let req = DecodeRequest::new().float_planes(true).components(0..1);
+        let first = Decoder::new().decode_planes(&cs, &data, &req).unwrap();
+        assert_eq!((all.planes().len(), first.planes().len()), (3, 1));
+        assert!(same_samples(
+            all.planes()[0].samples(),
+            first.planes()[0].samples()
+        ));
+        assert!(same_planes(&all, &all));
+        assert!(!same_planes(&all, &first));
+        assert!(!same_planes(&first, &all));
     }
 }

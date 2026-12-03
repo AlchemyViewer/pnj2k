@@ -301,7 +301,9 @@ was written goes to standard output.
     check: the output decodes to the input's samples
 
 A prefix of a codestream, as a viewer holds of a texture still arriving,
-is transcoded to the quality layers it holds whole.
+is transcoded to the quality layers it holds whole. What the input's
+parse worked around goes to standard error as a warning, as `decode`
+prints it: a prefix's end among it.
 
 Options:
 
@@ -320,8 +322,9 @@ Options:
   74) that a decoder claims (T.814 8.7.3, T.803's MMAGB), dropping as few
   of each code-block's last passes as that takes; the output then decodes
   close to the input, and says how many passes went.
-- `--check` decodes the input and the output and fails if their samples
-  differ, unless passes were dropped.
+- `--check` decodes the input and the output and fails if they differ in
+  their count of components or in any sample, unless passes were
+  dropped.
 - `--threads N` transcodes on N threads. By default a transcode takes as
   many as the machine runs at once, and no more than the code-blocks have
   work for; the output is the same on any number.

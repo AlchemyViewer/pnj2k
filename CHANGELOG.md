@@ -498,8 +498,9 @@ as written.
 
 - `pnj2k transcode`, from a Part 1 codestream or a prefix of one to an
   HTJ2K codestream, with `--layers one|kept|exact`, `--magnitude-bound`,
-  `--check`, which decodes both and compares their samples, and
-  `--threads`, every core by default.
+  `--check`, which decodes both and compares their components and
+  samples, and `--threads`, every core by default. It prints the
+  warnings of the input's parse, as `decode` does.
 
 - `pnj2k encode` codes HT code-blocks with `--block-style ht`, or for an
   output named `.jhc` (an HTJ2K codestream) or `.jph` (a JPH file), over

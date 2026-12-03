@@ -477,6 +477,57 @@ fn transcode_takes_threads() {
     }
 }
 
+/// A transcode prints what the parse of its input worked around, as a
+/// decode does: a prefix's end, of which it keeps the layers held whole.
+#[test]
+fn a_truncated_file_transcodes_with_a_warning() {
+    let dir = scratch("transcode-truncated");
+    let (input, j2c, cut) = (dir.join("in.ppm"), dir.join("a.j2c"), dir.join("cut.j2c"));
+    let pixels: Vec<u8> = (0..128 * 128 * 3usize)
+        .map(|i| (i * 31 % 251 + i / 384 % 5) as u8)
+        .collect();
+    write_pnm(&input, 128, 128, 3, &pixels);
+    assert_exit(
+        &pnj2k([
+            "encode",
+            path_str(&input),
+            "-o",
+            path_str(&j2c),
+            "--layers",
+            "2000,all",
+        ]),
+        0,
+    );
+    let bytes = std::fs::read(&j2c).unwrap();
+    assert!(bytes.len() > 8000, "{}", bytes.len());
+    // The first layer's 2000 bytes whole, the second's cut.
+    std::fs::write(&cut, &bytes[..bytes.len() * 3 / 4]).unwrap();
+    let output = dir.join("cut.jhc");
+    let out = pnj2k([
+        "transcode",
+        path_str(&cut),
+        "-o",
+        path_str(&output),
+        "--check",
+    ]);
+    assert_exit(&out, 0);
+    assert!(stderr(&out).contains("warning: "), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("the input holds whole"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("check: the output decodes"),
+        "{}",
+        stdout(&out)
+    );
+    // The whole file parses with nothing to work around.
+    let out = pnj2k(["transcode", path_str(&j2c), "-o", path_str(&output)]);
+    assert_exit(&out, 0);
+    assert_eq!(stderr(&out), "");
+}
+
 #[test]
 fn a_truncated_file_decodes_with_a_warning() {
     let dir = scratch("truncated");
