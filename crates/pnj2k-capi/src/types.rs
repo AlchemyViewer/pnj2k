@@ -1328,14 +1328,15 @@ pub struct pnj2k_roi {
     pub rects: *const u32,
     /// The rectangles `rects` holds.
     pub rect_count: usize,
-    /// A mask over the image's area, row after row, non-zero inside; NULL
-    /// for none.
+    /// A mask over the image's area, row after row, non-zero inside; NULL,
+    /// with `mask_width` and `mask_height` 0, for none.
     pub mask: *const u8,
     /// The mask's width, the image's.
     pub mask_width: u32,
     /// The mask's height, the image's.
     pub mask_height: u32,
-    /// The components the region applies to; NULL for every one.
+    /// The components the region applies to; NULL, with `component_count`
+    /// 0, for every one.
     pub components: *const u16,
     /// The components `components` holds.
     pub component_count: usize,
@@ -1406,7 +1407,8 @@ pub struct pnj2k_codestream_params {
     pub components: *const pnj2k_component_params,
     /// The components `components` holds.
     pub component_count: usize,
-    /// A region of interest; NULL for none.
+    /// A region of interest, where `fields` holds `PNJ2K_CS_ROI`, which a
+    /// NULL `roi` fails with `PNJ2K_INVALID_ARGUMENT`.
     pub roi: *const pnj2k_roi,
     /// Comments, written after `pnj2k_encode_params.comment`.
     ///
@@ -1512,13 +1514,13 @@ pub struct pnj2k_jp2_params {
     /// colour channels of unsigned values alone (T.800 Table I.10): a signed
     /// one is `PNJ2K_INVALID_REQUEST` unless `icc` is given.
     pub enumerated: u32,
-    /// A restricted ICC profile's bytes, in place of `enumerated`; NULL for
-    /// none.
+    /// A restricted ICC profile's bytes, in place of `enumerated`; NULL,
+    /// with `icc_len` 0, for none.
     pub icc: *const u8,
     /// The bytes `icc` holds.
     pub icc_len: usize,
-    /// The palette's columns, as the palette box writes them; NULL for no
-    /// palette.
+    /// The palette's columns, as the palette box writes them; NULL, with
+    /// `palette_column_count` and `palette_value_count` 0, for no palette.
     ///
     /// Each is a precision less 1 in the low seven bits, with the high bit
     /// set where signed.

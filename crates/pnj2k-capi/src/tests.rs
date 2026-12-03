@@ -3791,6 +3791,66 @@ fn codestream_and_jp2_params_out_of_range_are_refused() {
     assert_eq!(s, PNJ2K_INVALID_REQUEST, "{m}");
 }
 
+/// A NULL pointer whose count, size or field bit says it holds something
+/// is refused, as everywhere else, rather than read as none: an encode
+/// would lose the palette, mask, components, region or profile asked for.
+#[test]
+fn a_null_pointer_with_a_count_is_refused() {
+    let px = gradient(16, 16, false);
+    let src = source(&px, 16, 16, 3);
+    let refused = |c: Option<&pnj2k_codestream_params>, j: Option<&pnj2k_jp2_params>, want| {
+        let mut p = encode_params();
+        p.codestream = c.map_or(null(), ptr::from_ref);
+        p.jp2 = j.map_or(null(), ptr::from_ref);
+        let (s, m) = encoded(&src, &p).unwrap_err();
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{want}: {m}");
+        assert!(m.contains(want), "{want}: {m}");
+    };
+    // A region of interest named and not given.
+    let mut c = codestream_params();
+    c.fields = PNJ2K_CS_ROI;
+    refused(Some(&c), None, "pnj2k_roi pointer is NULL");
+    // A mask of a size, and components of a count, with no values.
+    let rect = [0u32, 0, 8, 8];
+    let roi = |f: fn(&mut pnj2k_roi)| {
+        let mut r = pnj2k_roi {
+            struct_size: size_of::<pnj2k_roi>(),
+            rects: rect.as_ptr(),
+            rect_count: 1,
+            mask: null(),
+            mask_width: 0,
+            mask_height: 0,
+            components: null(),
+            component_count: 0,
+        };
+        f(&mut r);
+        r
+    };
+    let masked = roi(|r| (r.mask_width, r.mask_height) = (16, 16));
+    c.roi = &raw const masked;
+    refused(Some(&c), None, "mask is NULL");
+    let some = roi(|r| r.component_count = 1);
+    c.roi = &raw const some;
+    refused(Some(&c), None, "components is NULL");
+    // The same region with neither encodes.
+    let plain = roi(|_| {});
+    c.roi = &raw const plain;
+    let mut p = encode_params();
+    p.codestream = &raw const c;
+    encoded(&src, &p).unwrap();
+    // A palette's columns or values, and an ICC profile's bytes, counted
+    // and not given.
+    let mut j = jp2_params();
+    j.palette_column_count = 1;
+    refused(None, Some(&j), "palette_columns is NULL");
+    let mut j = jp2_params();
+    j.palette_value_count = 3;
+    refused(None, Some(&j), "palette_values without palette_columns");
+    let mut j = jp2_params();
+    j.icc_len = 4;
+    refused(None, Some(&j), "icc is NULL");
+}
+
 /// A JP2 header's palette, mapping, channel definitions and resolutions
 /// read back as given.
 #[test]
@@ -4477,10 +4537,11 @@ fn ranges_of_no_bytes_overlap_nothing() {
     assert_eq!(s, PNJ2K_INVALID_REQUEST, "{}", enc.error());
 }
 
-/// What a NULL pointer means where the header gives it a meaning: no mask
-/// and every component for a region of interest, no profile and no palette
-/// for a JP2 header, whatever the counts beside them say. A component whose
-/// buffer holds less than one sample is refused as too short, NULL or not.
+/// What a NULL pointer means where the header gives it a meaning, its
+/// counts 0: no mask and every component for a region of interest, no
+/// profile and no palette for a JP2 header. With a count it is refused
+/// (`a_null_pointer_with_a_count_is_refused`). A component whose buffer
+/// holds less than one sample is refused as too short, NULL or not.
 #[test]
 fn null_pointers_the_header_gives_a_meaning_are_taken() {
     let px = gradient(16, 16, false);
@@ -4491,16 +4552,15 @@ fn null_pointers_the_header_gives_a_meaning_are_taken() {
         rects: rects.as_ptr(),
         rect_count: 1,
         mask: null(),
-        mask_width: 16,
-        mask_height: 16,
+        mask_width: 0,
+        mask_height: 0,
         components: null(),
-        component_count: 2,
+        component_count: 0,
     };
     let mut c = codestream_params();
     c.fields = PNJ2K_CS_ROI;
     c.roi = &raw const roi;
-    let mut j = jp2_params();
-    (j.icc_len, j.palette_column_count, j.palette_value_count) = (4, 3, 12);
+    let j = jp2_params();
     let mut p = encode_params();
     p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
     p.codestream = &raw const c;

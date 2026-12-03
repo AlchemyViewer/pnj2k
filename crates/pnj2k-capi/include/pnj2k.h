@@ -1866,8 +1866,8 @@ typedef struct pnj2k_roi {
    */
   size_t rect_count;
   /**
-   * A mask over the image's area, row after row, non-zero inside; NULL
-   * for none.
+   * A mask over the image's area, row after row, non-zero inside; NULL,
+   * with `mask_width` and `mask_height` 0, for none.
    */
   const uint8_t *mask;
   /**
@@ -1879,7 +1879,8 @@ typedef struct pnj2k_roi {
    */
   uint32_t mask_height;
   /**
-   * The components the region applies to; NULL for every one.
+   * The components the region applies to; NULL, with `component_count`
+   * 0, for every one.
    */
   const uint16_t *components;
   /**
@@ -2008,7 +2009,8 @@ typedef struct pnj2k_codestream_params {
    */
   size_t component_count;
   /**
-   * A region of interest; NULL for none.
+   * A region of interest, where `fields` holds `PNJ2K_CS_ROI`, which a
+   * NULL `roi` fails with `PNJ2K_INVALID_ARGUMENT`.
    */
   const struct pnj2k_roi *roi;
   /**
@@ -2158,8 +2160,8 @@ typedef struct pnj2k_jp2_params {
    */
   uint32_t enumerated;
   /**
-   * A restricted ICC profile's bytes, in place of `enumerated`; NULL for
-   * none.
+   * A restricted ICC profile's bytes, in place of `enumerated`; NULL,
+   * with `icc_len` 0, for none.
    */
   const uint8_t *icc;
   /**
@@ -2167,8 +2169,8 @@ typedef struct pnj2k_jp2_params {
    */
   size_t icc_len;
   /**
-   * The palette's columns, as the palette box writes them; NULL for no
-   * palette.
+   * The palette's columns, as the palette box writes them; NULL, with
+   * `palette_column_count` and `palette_value_count` 0, for no palette.
    *
    * Each is a precision less 1 in the low seven bits, with the high bit
    * set where signed.

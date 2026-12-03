@@ -175,9 +175,11 @@ and the library's tests and the C test program check them.
   against what it describes, with checked arithmetic: a stride shorter than
   a row, or a buffer smaller than its rows, is refused, and so is a stride
   whose rows would run past any buffer (`PNJ2K_INVALID_ARGUMENT`), so that
-  nothing is read or written outside a buffer whatever the numbers. Functions
-  that free ignore NULL. A pointer that is not NULL must be valid: the
-  library cannot tell.
+  nothing is read or written outside a buffer whatever the numbers. A
+  pointer that may be NULL for none, or for a default, is refused NULL
+  where its count or size is not 0, or where a `fields` bit names it.
+  Functions that free ignore NULL. A pointer that is not NULL must be
+  valid: the library cannot tell.
 - No panic crosses the C API boundary. An internal panic is a bug and
   returns `PNJ2K_INTERNAL`. It resets the affected decoder or encoder,
   which can then be reused. A caller-supplied allocator may return NULL,

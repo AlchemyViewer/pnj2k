@@ -257,8 +257,8 @@ pub(crate) unsafe fn codestream(
             e = e.component(narrow(p.component, "component")?, params);
         }
     }
-    if has(PNJ2K_CS_ROI) && !c.roi.is_null() {
-        // SAFETY: as this function's contract.
+    if has(PNJ2K_CS_ROI) {
+        // SAFETY: as this function's contract; a NULL `roi` is refused.
         let r = unsafe { read_in(c.roi) }?;
         // SAFETY: as this function's contract.
         e = e.roi(unsafe { roi(&r) }?);
@@ -337,8 +337,8 @@ unsafe fn component(p: &pnj2k_component_params) -> Result<ComponentParams, Fail>
 ///
 /// # Safety
 ///
-/// Each of `r`'s pointers is NULL where its count is 0, and otherwise
-/// points to the values its documentation says.
+/// Each of `r`'s pointers is NULL or points to the values its
+/// documentation says. A NULL one whose count or size is not 0 is refused.
 unsafe fn roi(r: &pnj2k_roi) -> Result<Roi, Fail> {
     let mut roi = Roi::new();
     let n = r
@@ -349,7 +349,7 @@ unsafe fn roi(r: &pnj2k_roi) -> Result<Roi, Fail> {
     for q in unsafe { elements(r.rects, n, "rects") }?.chunks(4) {
         roi = roi.rect(q[0], q[1], q[2], q[3]);
     }
-    if !r.mask.is_null() {
+    if !r.mask.is_null() || r.mask_width != 0 || r.mask_height != 0 {
         let n = (r.mask_width as usize)
             .checked_mul(r.mask_height as usize)
             .ok_or_else(|| arg("the mask is larger than any buffer"))?;
@@ -361,7 +361,7 @@ unsafe fn roi(r: &pnj2k_roi) -> Result<Roi, Fail> {
             mask.iter().map(|&b| b != 0).collect(),
         );
     }
-    if !r.components.is_null() {
+    if !r.components.is_null() || r.component_count != 0 {
         // SAFETY: as this function's contract.
         roi = roi.components(unsafe { elements(r.components, r.component_count, "components") }?);
     }
@@ -372,8 +372,8 @@ unsafe fn roi(r: &pnj2k_roi) -> Result<Roi, Fail> {
 ///
 /// # Safety
 ///
-/// Each of `j`'s pointers is NULL where its count is 0, and otherwise
-/// points to the values or structs its documentation says.
+/// Each of `j`'s pointers is NULL or points to the values or structs its
+/// documentation says. A NULL one whose count is not 0 is refused.
 pub(crate) unsafe fn jp2(j: &pnj2k_jp2_params) -> Result<Jp2, Fail> {
     if j.flags & !PNJ2K_JP2_COLOURSPACE_UNKNOWN != 0 {
         return Err(arg(format!(
@@ -382,18 +382,19 @@ pub(crate) unsafe fn jp2(j: &pnj2k_jp2_params) -> Result<Jp2, Fail> {
         )));
     }
     let mut out = Jp2::new().colourspace_unknown(j.flags & PNJ2K_JP2_COLOURSPACE_UNKNOWN != 0);
-    if !j.icc.is_null() {
+    if !j.icc.is_null() || j.icc_len != 0 {
+        // SAFETY: as this function's contract.
+        let icc = unsafe { elements(j.icc, j.icc_len, "icc") }?;
         if j.enumerated != 0 {
             return Err(arg("both an enumerated colour space and an ICC profile"));
         }
-        // SAFETY: as this function's contract.
-        out = out.colour(Colour::Icc(unsafe { bytes(j.icc, j.icc_len) }?.to_vec()));
+        out = out.colour(Colour::Icc(icc.to_vec()));
     } else if j.enumerated != 0 {
         out = out.colour(Colour::Enumerated(j.enumerated));
     }
     // SAFETY: as this function's contract.
     let mapping = unsafe { read_array(j.mapping, j.mapping_count) }?;
-    if !j.palette_columns.is_null() {
+    if !j.palette_columns.is_null() || j.palette_column_count != 0 {
         // SAFETY: as this function's contract.
         let columns: Vec<(u8, bool)> =
             unsafe { elements(j.palette_columns, j.palette_column_count, "palette_columns") }?
@@ -415,6 +416,8 @@ pub(crate) unsafe fn jp2(j: &pnj2k_jp2_params) -> Result<Jp2, Fail> {
             })
             .collect::<Result<Vec<_>, Fail>>()?;
         out = out.palette(Palette::new(&columns, values.to_vec()), &mapping);
+    } else if j.palette_value_count != 0 {
+        return Err(arg("palette_values without palette_columns"));
     } else if !mapping.is_empty() {
         return Err(arg("a component mapping without a palette"));
     }
