@@ -277,7 +277,7 @@ impl Transcoder {
     ///   and a PLM marker segment the transcoded packets' lengths outgrow.
     /// - [`Error::Strict`] for anything a lenient decode would work around:
     ///   a transcode copies only what it can read whole.
-    /// - [`Error::Truncated`] for a prefix that holds no layer whole.
+    /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole.
     /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74.
     /// - [`Error::LimitExceeded`] and [`Error::OutOfMemory`] as a decode
     ///   gives them.
@@ -338,7 +338,11 @@ impl Transcoder {
         let held = if cs.truncated {
             match cs.reach(data)?.layers(0) {
                 Some(n) if n > 0 => n,
-                _ => return Err(Error::Truncated),
+                _ => {
+                    return Err(Error::InvalidRequest(
+                        "a transcode of a prefix that holds no quality layer whole",
+                    ));
+                }
             }
         } else {
             u16::MAX

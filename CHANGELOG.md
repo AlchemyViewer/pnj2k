@@ -399,7 +399,9 @@ as written.
   magnitude bound, dropping as few passes as that takes, as T.803's HTJ2K
   codestreams were made; `TranscodeReport` says what was written and
   dropped.
-- A prefix of a codestream gives the layers it holds whole.
+- A prefix of a codestream gives the layers it holds whole; one that
+  holds none whole is refused as an `Error::InvalidRequest`, which says
+  so.
 - `Transcoder::on` spreads a transcode over the threads of an `Executor`,
   which `transcode` names as `decode` and `encode` do, with
   `ScopedThreads`. It gives a `Threaded` transcoder with the

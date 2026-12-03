@@ -657,12 +657,23 @@ fn a_prefix_gives_its_whole_layers() {
         let held = &bytes[..ends[1] as usize];
         assert!(planes(&ht, written) == planes(held, 2), "{form:?}");
     }
-    // A prefix that holds no layer whole gives nothing.
+    // A prefix that holds no layer whole gives nothing, and says so: its
+    // main header is whole.
     let short = &bytes[..ends[0] as usize - 1];
-    assert!(matches!(
-        transcode(short, TranscodeParams::new()),
-        Err(Error::Truncated)
-    ));
+    for form in FORMS {
+        let e = transcode(short, TranscodeParams::new().layers(form)).unwrap_err();
+        assert_eq!(
+            e,
+            Error::InvalidRequest("a transcode of a prefix that holds no quality layer whole"),
+            "{form:?}"
+        );
+    }
+    // A prefix that ends in the main header is a parse's to refuse.
+    let main_end = segment_at(&bytes, 2, 0xFF90);
+    assert_eq!(
+        Codestream::parse(&bytes[..main_end - 1], Mode::Lenient).unwrap_err(),
+        Error::Truncated
+    );
 }
 
 #[test]
