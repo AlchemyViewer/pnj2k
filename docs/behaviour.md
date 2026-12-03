@@ -414,8 +414,10 @@ In lenient mode:
 
 ### Packets
 
-- **Packet headers.** Invalid header values include 255 or more zero
-  bit-planes for a code-block and a length requiring more than 32 bits.
+- **Packet headers.** Invalid header values include zero bit-planes for
+  a code-block past 292, the most any code-block codes (Mb is at most 37
+  and a region-of-interest shift at most 255, Annex H), and a length
+  requiring more than 32 bits.
   A header also fails if the byte after 0xFF has its most significant bit
   set, violating B.10.1's bit-stuffing rule. References beyond a complete
   tile-part that a later tile-part of the tile follows, and PPM headers
@@ -474,7 +476,8 @@ In lenient mode:
   layers decoded is looked at for one, whether or not its passes are
   decoded. A code-block's headers that give it more
   passes than its bit-planes allow, as where its zero bit-planes reach its
-  Mb (B.10.5) and leave it none, are warned of once read whole, and the
+  Mb and region-of-interest shift together (B.10.5, Annex H) and leave it
+  none, are warned of once read whole, and the
   passes past the last are neither kept nor decoded
   (`Warning::TooManyPasses`). A wrong segmentation symbol ends the
   code-block's decoding at that bit-plane

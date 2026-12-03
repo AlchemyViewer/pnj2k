@@ -409,6 +409,12 @@ impl TilePackets {
 /// as the parse holds it to.
 const MOST_LEVELS: usize = 32;
 
+/// The most bit-planes a code-block codes: its subband's Mb, at most 37
+/// (T.800 E-2, of 3 guard bits and a 5-bit exponent), and a region of
+/// interest's shift, at most 255 (Table A.26, Annex H). Zero bit-planes
+/// as many leave it none.
+const MOST_PLANES: u32 = 37 + 255;
+
 /// Where reads for decodes that discard levels stop ([`Keep::stop`]), as a
 /// resumable read, which reads every packet, finds them. Such a read for
 /// `r` discards stops at the first packet the walk gives once it has given
@@ -1567,9 +1573,11 @@ impl Reader<'_, '_> {
                 }
             };
             // The whole value at once (T.800 B.10.5): the same bits as raising
-            // the threshold one at a time.
+            // the threshold one at a time. A value up to the most bit-planes
+            // a code-block codes is read whole, one that leaves it none
+            // among them; past those, the header cannot be read on.
             let tags = &mut tile.tags;
-            if !tags.decode(at.tree, bits, lx, ly, 255, &mut note)? {
+            if !tags.decode(at.tree, bits, lx, ly, MOST_PLANES + 1, &mut note)? {
                 return Err(Bad::Invalid);
             }
             tags.value(at.tree, lx, ly)
@@ -1693,7 +1701,7 @@ impl Reader<'_, '_> {
         let cb = &mut tile.blocks[index as usize];
         cb.included = true;
         cb.lblock = lblock as u8;
-        cb.zero_planes = zero as u8;
+        cb.zero_planes = zero as u16;
         cb.kind = kind;
         cb.signalled = done;
         self.s.entries.push(Entry {
@@ -2109,6 +2117,44 @@ mod tests {
                 &[]
             };
             assert_eq!(warnings, expected, "{zero}");
+        }
+    }
+
+    /// An RGN shift of 255, which T.800 Table A.26 allows outside Profiles
+    /// 0 and 1, has a code-block code Mb + 255 bit-planes, 264 here (Annex
+    /// H), so that its zero bit-planes (B.10.5) run past 255. They are read
+    /// whole, and the tile read on; only as many as 264 or more, which
+    /// leave no plane, give its pass no contribution, and are warned of.
+    #[test]
+    fn zero_bit_planes_run_past_255_under_a_region_shift() {
+        use crate::{Codestream, DecodeRequest, Decoder, Mode};
+        for zero in [254u16, 255, 262, 263, 264, 292] {
+            let mut b = header(1, 0, 1, 0);
+            segment(&mut b, 0xFF5E, &[0, 0, 255]);
+            let mut h = HeaderBits::default();
+            // Non-empty, the block included, its zero bit-planes, then one
+            // pass, no length-bits increment, and no bytes.
+            h.bits(1, 1).bits(1, 1);
+            for _ in 0..zero {
+                h.bits(0, 1);
+            }
+            h.bits(1, 1).bits(0, 1).bits(0, 1).bits(0, 3);
+            tile_part(&mut b, 0, 1, &[], &h.finish(), 0);
+            b.extend_from_slice(&[0xFF, 0xD9]);
+            let (tile, warnings) = fresh_tile(&b);
+            let cb = tile.blocks[0];
+            let planes = zero < 9 + 255;
+            assert_eq!((cb.included, cb.zero_planes), (true, zero));
+            assert_eq!(cb.passes, u32::from(planes), "{zero}");
+            let expected: &[Warning] = if planes {
+                &[]
+            } else {
+                &[Warning::TooManyPasses { tile: 0 }]
+            };
+            assert_eq!(warnings, expected, "{zero}");
+            let cs = Codestream::parse(&b, Mode::Strict).unwrap();
+            let decoded = Decoder::new().decode_planes(&cs, &b, &DecodeRequest::new());
+            assert_eq!(decoded.is_ok(), planes, "{zero}");
         }
     }
 

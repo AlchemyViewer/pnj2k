@@ -399,8 +399,9 @@ pub(crate) struct CodeBlock {
     /// Its length bits, Lblock (T.800 B.10.7.1).
     pub(crate) lblock: u8,
     /// Its missing most significant bit-planes (T.800 B.10.5), from the
-    /// packet that first included it.
-    pub(crate) zero_planes: u8,
+    /// packet that first included it: up to Mb and a region-of-interest
+    /// shift together, 37 and 255 at most (Table A.26, Annex H).
+    pub(crate) zero_planes: u16,
     /// Whether it takes no further contribution: one was missing, or came
     /// from a layer not kept, or it holds every pass its bit-planes allow.
     pub(crate) closed: bool,

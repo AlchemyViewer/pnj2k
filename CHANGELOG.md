@@ -132,7 +132,10 @@ as written.
   codestream for every texture it decodes.
 - Code-blocks of any depth: one of more than 62 bit-planes, which only a
   large region-of-interest shift gives, decodes its 62 most significant
-  planes and drops the passes of the rest, as T.803 A.1.6 allows.
+  planes and drops the passes of the rest, as T.803 A.1.6 allows. A
+  packet header's zero bit-planes are read as far as Mb and the shift
+  together, 292 at most: past 255 too, as a shift of 219 to 255 (T.800
+  Table A.26) gives them, the tile read on after them.
 - A tile-component too deep for the line-based transforms (over 16 bits
   under the 9/7, or 26 bits or 30 bit-planes under the 5/3) is decoded
   whole, with the other two where the colour transform joins it to them,
