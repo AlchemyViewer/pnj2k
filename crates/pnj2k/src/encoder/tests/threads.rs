@@ -425,6 +425,29 @@ fn a_job_that_fails_fails_the_encode_and_leaves_the_encoder_to_encode() {
     }
 }
 
+/// A job refused the room to hand its blocks over fails the encode with
+/// that error, though the job that took the blocks before them hands its
+/// own over after: it commits its blocks and none of the refused run's,
+/// and the encoder then encodes as before.
+#[test]
+fn a_run_refused_room_fails_the_encode_with_the_runs_before_it_handed_over() {
+    let (w, h) = (160u32, 96u32);
+    let px = texture(w, h, 3, 21);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let params = EncodeParams::second_life();
+    let want = Encoder::new(params.clone()).encode(&image).unwrap();
+    for threads in [2, 3, 8] {
+        let ex = ScopedThreads::new(threads);
+        let mut encoder = spreading(&params, false);
+        encoder.working.crew.refuse = true;
+        let failed = encoder.on(&ex).encode(&image);
+        assert_eq!(failed, Err(Error::OutOfMemory), "{threads} threads");
+        encoder.working.crew.refuse = false;
+        let got = encoder.on(&ex).encode(&image).unwrap();
+        assert!(got == want, "{threads} threads");
+    }
+}
+
 /// Coefficients too deep to code are refused with the error of the first
 /// block, in the order one thread codes them, that holds them: the same
 /// component named, whichever job came to one first.

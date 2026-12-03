@@ -683,6 +683,12 @@ pub(super) struct Crew {
     /// have stopped sooner is then staged again.
     #[cfg(test)]
     pub(super) stale: bool,
+    /// Whether, for the tests, the first run a job hands over that does
+    /// not begin the sweep is refused the room for it, as the system may
+    /// refuse it, and the job that took the sweep's first block hands its
+    /// own over only after that.
+    #[cfg(test)]
+    pub(super) refuse: bool,
     /// How many blocks the sweeps staged again, for the tests.
     #[cfg(test)]
     pub(super) staged_again: usize,
@@ -702,6 +708,8 @@ impl Default for Crew {
             every: false,
             #[cfg(test)]
             stale: false,
+            #[cfg(test)]
+            refuse: false,
             #[cfg(test)]
             staged_again: 0,
         }
@@ -797,6 +805,10 @@ impl Crew {
             fail_at: self.fail_at,
             #[cfg(test)]
             stale: self.stale.then_some(bound),
+            #[cfg(test)]
+            refuse: self.refuse,
+            #[cfg(test)]
+            refused: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             staged_again: AtomicUsize::new(0),
         };
@@ -913,6 +925,12 @@ struct Shared<'a, 'b> {
     /// it ([`Crew::stale`]).
     #[cfg(test)]
     stale: Option<u16>,
+    /// Whether a run is to be refused the room to be handed over
+    /// ([`Crew::refuse`]), and whether one was.
+    #[cfg(test)]
+    refuse: bool,
+    #[cfg(test)]
+    refused: std::sync::atomic::AtomicBool,
     /// How many blocks were staged again.
     #[cfg(test)]
     staged_again: AtomicUsize,
@@ -984,6 +1002,8 @@ impl Shared<'_, '_> {
                     return;
                 }
             }
+            #[cfg(test)]
+            self.hold(from);
             if let Err(e) = self.hand_over(w) {
                 self.fail(from, e);
                 return;
@@ -1010,12 +1030,51 @@ impl Shared<'_, '_> {
         Some(p as usize)
     }
 
+    /// Holds, for the tests, the run that begins the sweep until another
+    /// job's run has been refused the room to be handed over, or no block
+    /// is left to take ([`Crew::refuse`]).
+    #[cfg(test)]
+    fn hold(&self, from: usize) {
+        if self.refuse && from == 0 {
+            while !self.refused.load(Ordering::Relaxed)
+                && self.next.load(Ordering::Relaxed) < self.sweep.blocks
+            {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Refuses, for the tests, the room to hand over the first run that
+    /// does not begin the sweep ([`Crew::refuse`]).
+    #[cfg(test)]
+    fn refuse(&self, records: &[Record]) -> Result<(), Error> {
+        let first = records.first().is_some_and(|r| r.position == 0);
+        if self.refuse && !first && !self.refused.swap(true, Ordering::Relaxed) {
+            return Err(Error::OutOfMemory);
+        }
+        Ok(())
+    }
+
     /// Hands `w`'s run to the line and commits every block that the
     /// blocks before it no longer keep waiting.
     fn hand_over(&self, w: &mut Worker) -> Result<(), Error> {
         let near = self.sweep.near;
         let mut guard = lock(&self.line);
         let line = &mut *guard;
+        // Room for each of the run's records, in the window or among the
+        // blocks to stage again, before the line changes: a run refused it
+        // part of the way would leave blocks in the window that the run's
+        // count of those waiting does not hold, which a job committing
+        // them after would take below none.
+        let records = &w.run.records;
+        #[cfg(test)]
+        self.refuse(records)?;
+        line.again.try_reserve(records.len())?;
+        if let Some(last) = records.iter().map(|r| r.position as usize).max() {
+            let ahead = last + 1 - line.done;
+            line.window
+                .try_reserve(ahead.saturating_sub(line.window.len()))?;
+        }
         // The run goes into a place of the line's, and the worker takes
         // the empty run that was there.
         let at = if let Some(at) = line.free.pop() {
@@ -1036,9 +1095,9 @@ impl Shared<'_, '_> {
         for (i, r) in line.held[at as usize].records.iter().enumerate() {
             let p = r.position as usize;
             // Staged with a bound below the one it is due, which would
-            // have stopped it sooner: staged again, with that one.
+            // have stopped it sooner: staged again, with that one. There
+            // is room for it and for the window's entries, made above.
             if p < settled && stop(r.ll, bound, near) > r.least {
-                line.again.try_reserve(1)?;
                 line.again.push(r.position);
                 self.again.fetch_add(1, Ordering::Relaxed);
                 #[cfg(test)]
@@ -1047,7 +1106,6 @@ impl Shared<'_, '_> {
             }
             let ahead = p - line.done;
             if line.window.len() <= ahead {
-                line.window.try_reserve(ahead + 1 - line.window.len())?;
                 line.window.resize(ahead + 1, None);
             }
             line.window[ahead] = Some((at, i as u32));
