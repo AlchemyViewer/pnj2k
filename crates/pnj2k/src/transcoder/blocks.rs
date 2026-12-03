@@ -157,7 +157,8 @@ impl Worker {
     fn new(level: fearless_simd::Level) -> Self {
         Self {
             t1: tier1::Decoder::new(level),
-            coder: Coder::at(Some(level)),
+            // A transcode reads no error: it codes every pass a set has.
+            coder: Coder::at(Some(level)).unmeasured(),
             scratch: block::Scratch::default(),
             lists: Lists::default(),
             done: Vec::new(),

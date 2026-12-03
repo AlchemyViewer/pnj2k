@@ -700,11 +700,19 @@ fn the_quick_passes_code_what_the_others_code() {
 /// a few bits and of all the bits they take, coded with every kind of
 /// window of sets. A block of wide magnitudes makes quads of more than 56
 /// bits in the MagSgn bit-stream; a smooth one long runs of quads alike.
+/// A coder that measures no error codes the same bytes, every cut with a
+/// gain of 0 and no slope past.
 #[test]
 fn random_blocks_are_coded_as_the_others_code_them() {
     let mut rng = Rng(0x5EED);
     let mut quick: Vec<Coder> = levels().into_iter().map(|l| Coder::at(Some(l))).collect();
     let mut slow = Coder::at(None);
+    let mut unmeasured: Vec<Coder> = levels()
+        .into_iter()
+        .map(Some)
+        .chain([None])
+        .map(|l| Coder::at(l).unmeasured())
+        .collect();
     for round in 0..400u32 {
         let (w, h) = match round % 4 {
             0 => (64, 64),
@@ -781,7 +789,7 @@ fn random_blocks_are_coded_as_the_others_code_them() {
         };
         let code = |coder: &mut Coder| {
             let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
-            coder.code(
+            let past = coder.code(
                 &job,
                 whole,
                 within,
@@ -790,16 +798,16 @@ fn random_blocks_are_coded_as_the_others_code_them() {
                 &mut passes,
                 &mut sets,
             );
-            (out, passes, sets)
+            (out, passes, sets, past)
         };
-        let (out, passes, sets) = code(&mut slow);
+        let (out, passes, sets, _) = code(&mut slow);
         let total: f64 = passes.iter().map(|pass| pass.gain).sum();
         for coder in &mut quick {
             let at = format!(
                 "round {round}: {w}x{h} of {bits} bits and {frac} at {:?}",
                 coder.level
             );
-            let (o, p, s) = code(coder);
+            let (o, p, s, _) = code(coder);
             assert_eq!(o, out, "{at}");
             assert_eq!(s, sets, "{at}");
             assert_eq!(p.len(), passes.len(), "{at}");
@@ -808,6 +816,23 @@ fn random_blocks_are_coded_as_the_others_code_them() {
                 let near = (a.gain - b.gain).abs() <= 1e-9 * total.max(1.0);
                 assert!(near, "{at}: {} for {}", a.gain, b.gain);
             }
+        }
+        for coder in &mut unmeasured {
+            let at = format!(
+                "round {round}: {w}x{h} of {bits} bits and {frac} unmeasured at {:?}",
+                coder.level
+            );
+            let (o, p, s, past) = code(coder);
+            assert_eq!(o, out, "{at}");
+            assert_eq!(s, sets, "{at}");
+            let lens: Vec<u32> = passes.iter().map(|pass| pass.len).collect();
+            assert_eq!(
+                p.iter().map(|pass| pass.len).collect::<Vec<_>>(),
+                lens,
+                "{at}"
+            );
+            assert!(p.iter().all(|pass| pass.gain == 0.0), "{at}");
+            assert_eq!(past, f64::INFINITY, "{at}");
         }
     }
 }

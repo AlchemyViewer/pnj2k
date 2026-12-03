@@ -324,6 +324,8 @@ pub(crate) struct Coder {
     /// The instruction set level the passes of [`fast`] run at, for the
     /// blocks they take, or none where no block is to go to them.
     level: Option<Level>,
+    /// Whether [`code`](Self::code) measures the error each cut removes.
+    measured: bool,
     quick: fast::Quick,
     magsgn: Forward,
     mel: Mel,
@@ -477,6 +479,7 @@ impl Coder {
     pub(crate) fn at(level: Option<Level>) -> Self {
         Self {
             level,
+            measured: true,
             quick: fast::Quick::default(),
             magsgn: Forward::default(),
             mel: Mel::default(),
@@ -487,6 +490,17 @@ impl Coder {
             patterns: Default::default(),
             state: Vec::new(),
             cuts: Vec::new(),
+        }
+    }
+
+    /// The coder, for a caller that reads of what it codes only the bytes
+    /// and the sets' values, as a transcode does: it measures no error, so
+    /// that every cut's gain is 0 and no slope stops it, but codes the
+    /// same bytes.
+    pub(crate) fn unmeasured(self) -> Self {
+        Self {
+            measured: false,
+            ..self
         }
     }
 
@@ -509,11 +523,38 @@ impl Coder {
     /// on past, infinity where there was none: with any `stop` up to it
     /// the block is coded the same, as
     /// [`block::Coder::code`](super::block::Coder::code) says of its own.
+    /// A coder made [`unmeasured`](Self::unmeasured) gives every cut a gain
+    /// of 0, and infinity.
     #[expect(
         clippy::too_many_arguments,
         reason = "a block, which of its sets to code, and the three lists they go onto"
     )]
     pub(crate) fn code<M: Magnitude>(
+        &mut self,
+        job: &Job<'_, M>,
+        whole: bool,
+        within: Sets,
+        layered: bool,
+        out: &mut Vec<u8>,
+        passes: &mut Vec<PassOut>,
+        sets: &mut Vec<u32>,
+    ) -> f64 {
+        // Each its own code, so that the encoder's keeps the sums it
+        // needs and no test of whether to make them.
+        if self.measured {
+            self.code_as::<M, true>(job, whole, within, layered, out, passes, sets)
+        } else {
+            self.code_as::<M, false>(job, whole, within, layered, out, passes, sets)
+        }
+    }
+
+    /// [`code`](Self::code), measuring the error each cut removes where
+    /// `MEASURED` says.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a block, which of its sets to code, and the three lists they go onto"
+    )]
+    fn code_as<M: Magnitude, const MEASURED: bool>(
         &mut self,
         job: &Job<'_, M>,
         whole: bool,
@@ -553,6 +594,7 @@ impl Coder {
         // sum it as they read the samples for the first cleanup pass.
         let mut before: Option<f64> = match &quick {
             Some(_) => None,
+            None if !MEASURED => Some(0.0),
             None => Some(
                 job.data
                     .iter()
@@ -576,7 +618,8 @@ impl Coder {
             let at = (out.len() - start) as u32;
             let left = match &quick {
                 Some((level, block)) => {
-                    let (left, whole) = fast::cleanup(self, *level, block, plane, before.is_none());
+                    let (left, whole) =
+                        fast::cleanup::<MEASURED>(self, *level, block, plane, before.is_none());
                     before = before.or(whole);
                     self.finish_cleanup(out);
                     left
@@ -584,7 +627,11 @@ impl Coder {
                 None => self.cleanup(job, plane, out),
             };
             let cleanup = out.len() as u32 - start as u32 - at;
-            let removed = before.expect("the error before the first cleanup pass") - left;
+            let removed = if MEASURED {
+                before.expect("the error before the first cleanup pass") - left
+            } else {
+                0.0
+            };
             self.cuts.push((cleanup, removed));
             let values = &mut sets[first_set + SET_VALUES * set as usize..][..SET_VALUES];
             values[0] = at;
@@ -605,14 +652,26 @@ impl Coder {
                 past = past.min(slope);
             }
             let found = match &quick {
-                Some((level, block)) => fast::significance(self, *level, block, plane - 1, vcausal),
+                Some((level, block)) => {
+                    fast::significance::<MEASURED>(self, *level, block, plane - 1, vcausal)
+                }
+                None if !MEASURED => {
+                    self.significance(job, plane - 1, vcausal);
+                    0.0
+                }
                 None => self.significance(job, plane - 1, vcausal),
             };
             let alone = self.sigprop_alone(out, layered);
             values[2] = alone;
             self.cuts.push((cleanup + alone, removed + found));
             let refined = match &quick {
-                Some((level, block)) => fast::refinement(self, *level, block, plane - 1),
+                Some((level, block)) => {
+                    fast::refinement::<MEASURED>(self, *level, block, plane - 1)
+                }
+                None if !MEASURED => {
+                    self.refinement(job, plane - 1);
+                    0.0
+                }
                 None => self.refinement(job, plane - 1),
             };
             let both = self.both_refinements(out);

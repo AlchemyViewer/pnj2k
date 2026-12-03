@@ -537,8 +537,8 @@ fn tally_at(
 /// coder's packers, as [`Coder::cleanup`] does but for ending them, and
 /// gives the squared error left after it; and, where `before` asks for
 /// it, the squared error of the block with nothing coded. Both are in
-/// steps squared.
-pub(super) fn cleanup(
+/// steps squared, and 0 unless `MEASURED`.
+pub(super) fn cleanup<const MEASURED: bool>(
     coder: &mut Coder,
     level: Level,
     block: &Block<'_>,
@@ -547,9 +547,9 @@ pub(super) fn cleanup(
 ) -> (f64, Option<f64>) {
     coder.mel.clear();
     let (magsgn_bits, vlc_bits, left, whole) =
-        dispatch!(level, simd => cleanup_at(simd, coder, block, plane, before));
+        dispatch!(level, simd => cleanup_at::<_, MEASURED>(simd, coder, block, plane, before));
     // The sums as a pass of their own makes them.
-    if cfg!(debug_assertions) {
+    if MEASURED && cfg!(debug_assertions) {
         let (data, w, half) = (block.data, block.w, block.half());
         let (shift, middle) = (block.frac + plane, block.middle(plane));
         let sums = dispatch!(level, simd => (
@@ -681,11 +681,12 @@ fn ready<S: Simd>(simd: S, sample: u32x16<S>, shift: u32) -> (mask32x16<S>, u32x
 
 /// The cleanup pass at bit-plane `plane`: its bits into the coder's raw
 /// MagSgn and VLC bit-streams, of which it gives how many each has, and
-/// its symbols into the MEL coder; and the sum of the [`square`] of each
-/// sample, the error it leaves, which it takes as it reads them, and
-/// where `before` asks for it the same sum with nothing decoded.
+/// its symbols into the MEL coder; and, where `MEASURED`, the sum of the
+/// [`square`] of each sample, the error it leaves, which it takes as it
+/// reads them, and where `before` asks for it the same sum with nothing
+/// decoded.
 #[inline(always)]
-fn cleanup_at<S: Simd>(
+fn cleanup_at<S: Simd, const MEASURED: bool>(
     simd: S,
     coder: &mut Coder,
     block: &Block<'_>,
@@ -750,17 +751,21 @@ fn cleanup_at<S: Simd>(
         for i in 0..w.div_ceil(16) {
             let at = 16 * i;
             let samples = sixteen(simd, &upper[at..]);
-            squares.add(simd, samples, shift, half, middle);
-            if before {
-                whole.add(simd, samples, 31, half, 0);
+            if MEASURED {
+                squares.add(simd, samples, shift, half, middle);
+                if before {
+                    whole.add(simd, samples, 31, half, 0);
+                }
             }
             let (on, exponent, value) = ready(simd, samples, shift);
             let (under, deeper, other) = match lower {
                 Some(row) => {
                     let samples = sixteen(simd, &row[at..]);
-                    squares.add(simd, samples, shift, half, middle);
-                    if before {
-                        whole.add(simd, samples, 31, half, 0);
+                    if MEASURED {
+                        squares.add(simd, samples, shift, half, middle);
+                        if before {
+                            whole.add(simd, samples, 31, half, 0);
+                        }
                     }
                     ready(simd, samples, shift)
                 }
@@ -1032,8 +1037,16 @@ fn cleanup_at<S: Simd>(
     // A row's sixteens past its last sample are zeros, each of which is
     // half a step from what it decodes to.
     let past = (h * (16 * w.div_ceil(16) - w)) as u128 * u128::from(half);
-    let left = squares.total(simd) - past;
-    let whole = if before { whole.total(simd) - past } else { 0 };
+    let left = if MEASURED {
+        squares.total(simd) - past
+    } else {
+        0
+    };
+    let whole = if MEASURED && before {
+        whole.total(simd) - past
+    } else {
+        0
+    };
     (magsgn.end(), vlc.end(), left as i128, whole as i128)
 }
 
@@ -1095,8 +1108,8 @@ fn taken(bits: u64, of: u64) -> (u32, u32) {
 
 /// Codes the HT significance propagation pass at bit-plane `plane`
 /// (T.814 7.4) into the coder's packer, as [`Coder::significance`] does,
-/// and gives the squared error it removes.
-pub(super) fn significance(
+/// and gives the squared error it removes, 0 unless `MEASURED`.
+pub(super) fn significance<const MEASURED: bool>(
     coder: &mut Coder,
     level: Level,
     block: &Block<'_>,
@@ -1119,6 +1132,9 @@ pub(super) fn significance(
     });
     sigprop.clear();
     stuff_forward(sigprop, raw, bits);
+    if !MEASURED {
+        return 0.0;
+    }
     // A sample found had nothing decoded, and now has the plane's bit and
     // nothing above it: every one decodes to the same value, twice which
     // is `decoded`. Of a sample twice whose value is v, the squares differ
@@ -1304,8 +1320,13 @@ fn refinement_at<S: Simd>(
 
 /// Codes the HT magnitude refinement pass at bit-plane `plane` (T.814
 /// 7.5) into the coder's packer, as [`Coder::refinement`] does, and gives
-/// the squared error it removes.
-pub(super) fn refinement(coder: &mut Coder, level: Level, block: &Block<'_>, plane: u32) -> f64 {
+/// the squared error it removes, 0 unless `MEASURED`.
+pub(super) fn refinement<const MEASURED: bool>(
+    coder: &mut Coder,
+    level: Level,
+    block: &Block<'_>,
+    plane: u32,
+) -> f64 {
     let Block { data, w, h, .. } = *block;
     let shift = block.frac + plane;
     let Coder { quick, magref, .. } = coder;
@@ -1319,14 +1340,22 @@ pub(super) fn refinement(coder: &mut Coder, level: Level, block: &Block<'_>, pla
     let (bits, all, ones) = dispatch!(level, simd => {
         let mut set = rows(simd, data, w, 1 << shift);
         let bits = refinement_at(simd, raw, significant, &set, (w, h));
-        // The significant samples, and those of them with the plane's bit.
-        for (set, significant) in set.iter_mut().zip(&*significant) {
-            *set &= significant;
+        if MEASURED {
+            // The significant samples, and those of them with the plane's
+            // bit.
+            for (set, significant) in set.iter_mut().zip(&*significant) {
+                *set &= significant;
+            }
+            (bits, sum(simd, data, w, significant, below), sum(simd, data, w, &set, below))
+        } else {
+            (bits, (0, 0), (0, 0))
         }
-        (bits, sum(simd, data, w, significant, below), sum(simd, data, w, &set, below))
     });
     magref.start_magref();
     stuff_backward(magref, raw, bits);
+    if !MEASURED {
+        return 0.0;
+    }
     // A significant sample was known down to the plane above, and is now
     // known down to this one. Its bits above the plane's are in what it
     // decoded to and in what it decodes to: with twice the others and the
