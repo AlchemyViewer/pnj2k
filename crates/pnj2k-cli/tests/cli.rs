@@ -477,6 +477,48 @@ fn transcode_takes_threads() {
     }
 }
 
+/// A JP2 file transcodes to a JPH file, and a codestream to a codestream:
+/// an output named for the other kind is refused.
+#[test]
+fn a_jp2_file_transcodes_to_a_jph_file() {
+    let dir = scratch("transcode-jp2");
+    let (input, jp2, j2c) = (dir.join("in.ppm"), dir.join("a.jp2"), dir.join("a.j2c"));
+    write_pnm(&input, 96, 64, 3, &gradient(96, 64, 3));
+    for out in [&jp2, &j2c] {
+        assert_exit(&pnj2k(["encode", path_str(&input), "-o", path_str(out)]), 0);
+    }
+    let jph = dir.join("a.jph");
+    let out = pnj2k([
+        "transcode",
+        path_str(&jp2),
+        "-o",
+        path_str(&jph),
+        "--layers",
+        "kept",
+        "--check",
+    ]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("check: the output decodes"),
+        "{}",
+        stdout(&out)
+    );
+    let bytes = std::fs::read(&jph).unwrap();
+    assert_eq!(&bytes[..12], b"\x00\x00\x00\x0cjP  \r\n\x87\n");
+    assert_eq!(&bytes[16..20], b"ftyp");
+    assert_eq!(&bytes[20..24], b"jph ");
+    let out = pnj2k(["info", path_str(&jph)]);
+    assert_exit(&out, 0);
+    assert!(stdout(&out).contains("JPH"), "{}", stdout(&out));
+    // The other kind of file, by name, is refused before any is written.
+    for (from, to) in [(&jp2, "b.jhc"), (&jp2, "b.jp2"), (&j2c, "b.jph")] {
+        let to = dir.join(to);
+        let out = pnj2k(["transcode", path_str(from), "-o", path_str(&to)]);
+        assert_exit(&out, 2);
+        assert!(!to.exists(), "{}", to.display());
+    }
+}
+
 /// A transcode prints what the parse of its input worked around, as a
 /// decode does: a prefix's end, of which it keeps the layers held whole.
 #[test]

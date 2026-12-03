@@ -4,7 +4,8 @@
 inspects codestreams and JP2 files, decodes them to PNG or Netpbm images,
 and encodes PNG, Netpbm or PGX input as codestreams or JP2 files.
 Encoding starts with Part 1 defaults or the Second Life upload preset. It
-also transcodes Part 1 codestreams to HTJ2K without decoding to pixels.
+also transcodes Part 1 codestreams to HTJ2K, and JP2 files to JPH files,
+without decoding to pixels.
 
 ## Installing
 
@@ -289,8 +290,8 @@ what breaks a declared profile) are usage errors, the message naming them.
 
 ### `pnj2k transcode <input> -o <output>`
 
-Transcodes a Part 1 codestream to an HTJ2K codestream without decoding to
-pixels. Each code-block's passes are decoded to the quantised values
+Transcodes a Part 1 codestream to an HTJ2K codestream, or a JP2 file to a
+JPH file (ITU-T T.814 Annex D), without decoding to pixels. Each code-block's passes are decoded to the quantised values
 they give and coded again with the HT block coder; the wavelet, the
 quantisation, the tiles and the progression stay as they were, so the
 output decodes to the samples the input decodes to. A line saying what
@@ -299,6 +300,13 @@ was written goes to standard output.
     $ pnj2k transcode texture.j2c -o texture.jhc --check
     393089 bytes to 427313 (108.7%), 1 layer, magnitude bound 8 (T.814 8.7.3), in 25.3 ms
     check: the output decodes to the input's samples
+
+A JPH file's header says what the JP2 file's does: its first colour
+specification, the one a JP2 reader uses, its palette, channel
+definitions and resolutions. Boxes outside the header box, as XML and
+UUID boxes, are not carried. An output named for the other kind of file
+than the input makes (`.jhc`, `.j2c` or `.j2k` for a JP2 file's, `.jph`
+or `.jp2` for a codestream's) is a usage error.
 
 A prefix of a codestream, as a viewer holds of a texture still arriving,
 is transcoded to the quality layers it holds whole. What the input's
@@ -329,8 +337,10 @@ Options:
   many as the machine runs at once, and no more than the code-blocks have
   work for; the output is the same on any number.
 
-An HTJ2K input, a JP2 file, damaged data and a region-of-interest shift
-past 37 bit-planes, which HTJ2K does not allow, are refused.
+An HTJ2K input or JPH file, damaged data, a region-of-interest shift
+past 37 bit-planes, which HTJ2K does not allow, and a JP2 file of more
+than one opacity channel, or of one of a single colour, which a JPH file
+cannot hold, are refused.
 
 ## Image formats
 

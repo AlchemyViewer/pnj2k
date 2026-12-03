@@ -42,6 +42,14 @@ dropping as few of each block's last passes as that takes. The
 A prefix of a codestream, as a viewer holds of a texture still arriving,
 gives the layers it holds whole.
 
+A JP2 file gives a JPH file (T.814 Annex D): its codestream transcoded,
+in a file of the JPH brand whose header box says what the input's does,
+written by the JP2 file writer ([`Jp2`](crate::jp2::Jp2)). Its first
+colour specification, the one a JP2 reader uses, is kept; boxes outside
+the header box, as XML and UUID boxes, are not. A JPH file has one
+opacity channel at most, of the whole image (T.814 D.6.1): a JP2 file of
+more is refused.
+
 A transcode runs on the caller's thread, or spread over the threads of
 an [`Executor`] the caller gives it ([`Transcoder::on`]): each code-block
 is decoded and coded again on its own, so the output is the same on any

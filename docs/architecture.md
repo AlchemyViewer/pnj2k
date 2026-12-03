@@ -1309,6 +1309,7 @@ the headers and packets that say so.
 | Recode | `transcoder/block.rs`, `tier1/`, `encoder/ht.rs` | each code-block's passes decoded and the HT sets the output's layers take of them coded |
 | Packets | `transcoder/packets.rs` | each packet the input had, its header written again, in the tile-part that held it |
 | Markers | `transcoder/markers.rs` | the input's headers with Rsiz, CAP, CPF, the code-block style, the layer count and every length written again |
+| File | `transcoder.rs`, `encoder/jp2.rs` | for a JP2 file, a JPH file: the JP2 file writer's boxes for the input's header, then the codestream box |
 
 Part 1's pass `i` of a code-block, counted from the first after its zero
 bit-planes, is a cleanup pass where `i % 3 == 0`, a significance

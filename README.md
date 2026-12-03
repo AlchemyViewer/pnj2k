@@ -119,7 +119,7 @@ installs `pnj2k`, which describes JPEG 2000 files (`pnj2k info`), decodes
 them to PNG or Netpbm images (`pnj2k decode`), encodes PNG, Netpbm or
 PGX images as codestreams or JP2 files (`pnj2k encode`, with
 `--second-life` for the upload profile), and transcodes Part 1
-codestreams to HTJ2K (`pnj2k transcode`).
+codestreams to HTJ2K and JP2 files to JPH files (`pnj2k transcode`).
 [crates/pnj2k-cli/README.md](crates/pnj2k-cli/README.md) documents each
 command, its options, exit codes and JSON output.
 
@@ -144,7 +144,8 @@ command, its options, exit codes and JSON output.
   or keeps the input's layers and packets as T.814 8.8 transcodes, or
   keeps every layer exact in more HT sets; it holds the output to a
   decoder's magnitude bound where asked, as T.803's HTJ2K codestreams
-  were made; and a prefix gives the layers it holds whole.
+  were made; a prefix gives the layers it holds whole; and a JP2 file
+  gives a JPH file of the same header.
 - Decodes truncated files once the main header is complete. Results report
   the complete quality layers at each resolution. A parsed codestream can
   accept a longer prefix and resume packet reading.

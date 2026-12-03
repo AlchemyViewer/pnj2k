@@ -2,12 +2,14 @@
 //! input.
 
 use super::{Layers, TranscodeParams, TranscodeReport, Transcoder, blocks};
+use crate::codestream::jp2;
 use crate::decode::Samples;
-use crate::encode::ImageRef16;
 use crate::encode::{
     BlockStyle, Layer, Markers, Profile, ProgressionChange, Roi, TileParts, Tiles,
 };
+use crate::encode::{ComponentRef, Components, ImageRef16};
 use crate::executor::{Executor, ScopedThreads};
+use crate::jp2::Jp2Header;
 use crate::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Limits, Mode,
     Progression,
@@ -1098,4 +1100,158 @@ fn a_tile_cut_short_as_b11_allows_transcodes_exactly() {
         cut.extend_from_slice(&[0xFF, 0xD9]);
         assert_exact(&cut, &format!("cut at {percent}%"));
     }
+}
+
+/// The boxes of a JP2 or JPH file at the top level: each type and its
+/// contents.
+fn top_boxes(bytes: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut boxes = Vec::new();
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let kind: [u8; 4] = bytes[at + 4..at + 8].try_into().unwrap();
+        boxes.push((kind, &bytes[at + 8..at + len]));
+        at += len;
+    }
+    assert_eq!(at, bytes.len());
+    boxes
+}
+
+/// A JP2 file transcodes to a JPH file (T.814 Annex D): the JPH brand, a
+/// header saying what the input's does, and the codestream the input's
+/// transcodes to, in every form, a prefix's too, on threads too, and onto
+/// what the output already holds.
+#[test]
+fn a_jp2_file_transcodes_to_a_jph_file() {
+    use crate::jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2, Palette, Resolution};
+
+    let rgba = |jp2: Jp2| {
+        let params = EncodeParams::builder()
+            .layers(&[Layer::Bytes(1500), Layer::Bytes(4000), Layer::All])
+            .jp2(jp2)
+            .build()
+            .unwrap();
+        let px: Vec<u8> = texture(64, 48, 4, 7)
+            .chunks(4)
+            .enumerate()
+            .flat_map(|(i, p)| [p[0], p[1], p[2], (i * 3 % 251) as u8])
+            .collect();
+        Encoder::new(params)
+            .encode(&ImageRef::new(&px, 64, 48, 64 * 4, 4))
+            .unwrap()
+    };
+    // Colours in another order than the components', opacity of the whole
+    // image, resolutions, and an unknown colour space.
+    let defs = [
+        ChannelDefinition::new(0, ChannelDefinition::COLOUR, 3),
+        ChannelDefinition::new(1, ChannelDefinition::COLOUR, 2),
+        ChannelDefinition::new(2, ChannelDefinition::COLOUR, 1),
+        ChannelDefinition::new(3, ChannelDefinition::OPACITY, 0),
+    ];
+    let jp2 = Jp2::new()
+        .colour(Colour::SYCC)
+        .channels(&defs)
+        .capture_resolution(Resolution::new((3, 2, 4), (11, 2, -2)))
+        .display_resolution(Resolution::new((72, 1, 0), (96, 1, 0)))
+        .colourspace_unknown(true);
+    // A palette of three columns over one component.
+    let idx: Vec<u8> = (0..40 * 24).map(|i| (i * 5 % 8) as u8).collect();
+    let values: Vec<i64> = (0..8).flat_map(|e| [e * 30, 255 - e * 20, e * 7]).collect();
+    let palette = Palette::new(&[(8, false); 3], values);
+    let mapping = [0, 1, 2].map(|k| ComponentMapping::palette(0, k));
+    let indexed = Encoder::new(
+        EncodeParams::builder()
+            .reversible(true)
+            .jp2(Jp2::new().palette(palette, &mapping))
+            .build()
+            .unwrap(),
+    )
+    .encode_components(&Components::new(
+        40,
+        24,
+        &[ComponentRef::new(&*idx, 40, 24, 40).precision(3, false)],
+    ))
+    .unwrap();
+    let files = [("RGBA", rgba(jp2)), ("palette", indexed)];
+    for (what, bytes) in &files {
+        let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
+        assert!(cs.warnings().is_empty(), "{what}: {:?}", cs.warnings());
+        let input = cs.jp2_header().unwrap().clone();
+        assert!(!input.jph);
+        let layers = layers_of(bytes);
+        for form in FORMS {
+            let params = TranscodeParams::new().layers(form);
+            let (jph, _) = transcode(bytes, params).unwrap();
+            let ht = Codestream::parse(&jph, Mode::Strict).unwrap();
+            assert!(ht.warnings().is_empty(), "{what}: {:?}", ht.warnings());
+            assert_eq!(ht.info().profile, 0x4000, "{what}");
+            // What the header says is the input's, in a JPH file.
+            let header = ht.jp2_header().unwrap();
+            let want = Jp2Header {
+                jph: true,
+                ..input.clone()
+            };
+            assert_eq!(*header, want, "{what}");
+            let boxes = top_boxes(&jph);
+            let kinds: Vec<&[u8; 4]> = boxes.iter().map(|(k, _)| k).collect();
+            assert_eq!(kinds, [b"jP  ", b"ftyp", b"jp2h", b"jp2c"], "{what}");
+            assert_eq!(boxes[1].1, b"jph \0\0\0\0jph ", "{what}");
+            // The codestream is the input's codestream transcoded.
+            let (code, _) = jp2::find_codestream_box(bytes).unwrap();
+            let (alone, _) = transcode(&bytes[code], params).unwrap();
+            assert!(boxes[3].1 == alone, "{what}, {form:?}");
+            let written = if form == Layers::One { 1 } else { layers };
+            assert!(
+                planes(&jph, written) == planes(bytes, layers),
+                "{what}, {form:?}"
+            );
+            // On threads, and onto what the output holds.
+            let mut out = b"before".to_vec();
+            Transcoder::new(params)
+                .on(&ScopedThreads::new(3))
+                .transcode_into(&cs, bytes, &mut out)
+                .unwrap();
+            assert!(
+                out[..6] == *b"before" && out[6..] == jph,
+                "{what}, {form:?}"
+            );
+        }
+    }
+    // A prefix gives the layers it holds whole, in a whole JPH file.
+    let bytes = &files[0].1;
+    let cs = Codestream::parse(bytes, Mode::Lenient).unwrap();
+    let ends = cs.layer_ends(bytes).unwrap();
+    let prefix = &bytes[..usize::midpoint(ends[1] as usize, ends[2] as usize)];
+    let (jph, report) = transcode(prefix, TranscodeParams::new().layers(Layers::Kept)).unwrap();
+    assert_eq!(report.layers_held, 2);
+    let ht = Codestream::parse(&jph, Mode::Strict).unwrap();
+    assert!(ht.warnings().is_empty(), "{:?}", ht.warnings());
+    assert!(
+        planes(&jph, 2) == planes(&bytes[..ends[1] as usize], 2),
+        "the two layers held"
+    );
+
+    // Opacity of one colour, which a JP2 file may hold and a JPH file may
+    // not (T.814 D.6.1).
+    let mut one = defs;
+    one[3] = ChannelDefinition::new(3, ChannelDefinition::OPACITY, 1);
+    let bytes = rgba(Jp2::new().channels(&one));
+    Codestream::parse(&bytes, Mode::Strict).unwrap();
+    assert!(matches!(
+        transcode(&bytes, TranscodeParams::new()),
+        Err(Error::Unsupported(_))
+    ));
+    // A JPH file holds an HTJ2K codestream already.
+    let ht = EncodeParams::builder()
+        .block_style(BlockStyle::HT)
+        .jp2(Jp2::new())
+        .build()
+        .unwrap();
+    let bytes = encode(ht, 32, 32, 3, 1);
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    assert!(cs.jp2_header().unwrap().jph);
+    assert!(matches!(
+        transcode(&bytes, TranscodeParams::new()),
+        Err(Error::Unsupported(_))
+    ));
 }

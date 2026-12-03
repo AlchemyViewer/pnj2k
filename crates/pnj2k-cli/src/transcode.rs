@@ -1,8 +1,8 @@
-//! `pnj2k transcode`: a Part 1 codestream to an HTJ2K one, without decoding
-//! to pixels.
+//! `pnj2k transcode`: a Part 1 codestream to an HTJ2K one, or a JP2 file
+//! to a JPH file, without decoding to pixels.
 
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pnj2k::decode::{Planes, Samples};
@@ -28,11 +28,12 @@ enum LayersArg {
 /// Arguments of `pnj2k transcode`.
 #[derive(clap::Args)]
 pub(crate) struct TranscodeArgs {
-    /// The Part 1 codestream: a whole one, or a prefix, of which the
-    /// layers it holds whole are kept.
+    /// The Part 1 codestream or JP2 file: a whole one, or a prefix, of
+    /// which the layers it holds whole are kept.
     #[arg(value_name = "INPUT")]
     input: PathBuf,
-    /// The HTJ2K codestream to write.
+    /// The HTJ2K codestream (.jhc) to write, or the JPH file (.jph) of a
+    /// JP2 file's.
     #[arg(short, long, value_name = "OUTPUT")]
     output: PathBuf,
     /// Which quality layers to write.
@@ -61,6 +62,7 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
     // among it, of which the transcoder keeps the layers held whole, and
     // anything else, which it refuses.
     print_warnings(&args.input, cs.warnings());
+    check_extension(&args.output, cs.jp2_header().is_some())?;
     let layers = match args.layers {
         LayersArg::One => Layers::One,
         LayersArg::Kept => Layers::Kept,
@@ -128,6 +130,31 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
                 "the output does not decode to the input's samples",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Fails where the output's extension names another kind of file than the
+/// transcode writes: a JPH file for a JP2 file (`jp2`), else an HTJ2K
+/// codestream. Any other extension, or none, is the caller's choice.
+fn check_extension(output: &Path, jp2: bool) -> Result<(), Failure> {
+    let ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let codestream = matches!(ext.as_deref(), Some("j2c" | "j2k" | "jhc" | "jpc"));
+    let file = matches!(ext.as_deref(), Some("jp2" | "jph" | "jpx" | "jpf"));
+    if jp2 && (codestream || file && ext.as_deref() != Some("jph")) {
+        return Err(Failure::usage(format!(
+            "{}: a JP2 file transcodes to a JPH file; name it .jph",
+            output.display()
+        )));
+    }
+    if !jp2 && file {
+        return Err(Failure::usage(format!(
+            "{}: a codestream transcodes to an HTJ2K codestream; name it .jhc",
+            output.display()
+        )));
     }
     Ok(())
 }

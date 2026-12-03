@@ -120,11 +120,12 @@ fn segments(
 }
 
 /// Finds the main header's segments and each tile-part whose header the
-/// data holds whole, into `scan`, whose lists it takes again. A parse has
-/// checked the headers: what is found here is where they lie.
-pub(super) fn scan(d: &[u8], scan: &mut Scan) -> Result<(), Error> {
+/// data holds whole, of the codestream that starts at `start` and runs to
+/// the end of `d` at most, into `scan`, whose lists it takes again. A
+/// parse has checked the headers: what is found here is where they lie.
+pub(super) fn scan(d: &[u8], start: usize, scan: &mut Scan) -> Result<(), Error> {
     scan.main.clear();
-    let mut pos = segments(d, 0, &[SOT, EOC], &mut scan.main)?.ok_or(Error::Truncated)?;
+    let mut pos = segments(d, start, &[SOT, EOC], &mut scan.main)?.ok_or(Error::Truncated)?;
     let mut n = 0;
     while u16_at(d, pos) == Some(SOT) {
         let (Some(tile), Some(psot), Some(&counted)) =

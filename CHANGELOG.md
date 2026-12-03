@@ -399,6 +399,12 @@ as written.
   magnitude bound, dropping as few passes as that takes, as T.803's HTJ2K
   codestreams were made; `TranscodeReport` says what was written and
   dropped.
+- A JP2 file transcodes to a JPH file (T.814 Annex D): the JP2 file
+  writer's boxes for the header the input's header box gives, under the
+  JPH brand, its first colour specification kept, then the codestream.
+  Boxes outside the header box are not carried. A JP2 file of more than
+  one opacity channel, or of one of a single colour, is refused, as a
+  JPH file cannot hold it (D.6.1), and so is a JPH file.
 - A prefix of a codestream gives the layers it holds whole; one that
   holds none whole is refused as an `Error::InvalidRequest`, which says
   so.
@@ -497,7 +503,8 @@ as written.
 ### Command-line tool
 
 - `pnj2k transcode`, from a Part 1 codestream or a prefix of one to an
-  HTJ2K codestream, with `--layers one|kept|exact`, `--magnitude-bound`,
+  HTJ2K codestream, or from a JP2 file to a JPH file, an output named
+  for the other kind refused, with `--layers one|kept|exact`, `--magnitude-bound`,
   `--check`, which decodes both and compares their components and
   samples, and `--threads`, every core by default. It prints the
   warnings of the input's parse, as `decode` does.

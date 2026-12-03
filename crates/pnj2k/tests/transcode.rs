@@ -1,6 +1,7 @@
 //! Transcodes of the ISO/IEC 15444-4 Profile 0 and Profile 1 codestreams to
 //! HTJ2K, each decoded against its input; the JPEG committee's own
-//! transcodings of them (T.803's BSETs) made again; and an OpenJPEG
+//! transcodings of them (T.803's BSETs), and its JPH files of T.803's JP2
+//! files, made again; and an OpenJPEG
 //! nonregression stream whose layers end inside codeword segments cut
 //! short.
 //!
@@ -175,6 +176,90 @@ fn the_committees_transcodings_are_made_again() {
             .layers;
         if !same(&planes(&ours, layers), &planes(&theirs, layers)) {
             failures.push(format!("{base} at B {magb}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// T.803's JP2 files and the magnitude bounds the committee's JPH files of
+/// them were made at (G.5; `testfiles_jph/transcode_*` made them with a
+/// transcoder and a box merger that copied each JP2 file's header).
+const JPH_FILES: [(usize, &[u8]); 9] = [
+    (1, &[11, 12]),
+    (2, &[11, 12]),
+    (3, &[11, 12]),
+    (4, &[11, 12]),
+    (5, &[11, 12]),
+    (6, &[11, 15]),
+    (7, &[11, 15, 19]),
+    (8, &[11]),
+    (9, &[11, 12]),
+];
+
+/// Each of T.803's JP2 files transcodes to a JPH file (T.814 Annex D)
+/// whose header says what the JP2 file's does and that decodes to its
+/// samples; and at each magnitude bound the committee made a JPH file of
+/// it at, to the samples the committee's decodes to, with the same colour
+/// specification, palette and channels.
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE and PNJ2K_HTJ2K_CONFORMANCE"]
+fn the_committees_jph_files_are_made_again() {
+    let dir = std::env::var_os("PNJ2K_CONFORMANCE")
+        .map(PathBuf::from)
+        .expect("set PNJ2K_CONFORMANCE to the directory `cargo xtask conformance` fetches into");
+    let theirs_dir = std::env::var_os("PNJ2K_HTJ2K_CONFORMANCE")
+        .map(PathBuf::from)
+        .expect("set PNJ2K_HTJ2K_CONFORMANCE to a clone of the committee's HTJ2K codestreams");
+    let mut failures = Vec::new();
+    for (n, bounds) in JPH_FILES {
+        let path = dir.join(format!("input/conformance/file{n}.jp2"));
+        let jp2 = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let cs = Codestream::parse(&jp2, Mode::Strict).unwrap();
+        let input = cs.jp2_header().unwrap().clone();
+        let layers = cs.info().layers;
+        let ours = transcode(&jp2, TranscodeParams::new().layers(Layers::Kept));
+        let ht = Codestream::parse(&ours, Mode::Strict).unwrap();
+        assert!(ht.warnings().is_empty(), "file{n}: {:?}", ht.warnings());
+        let header = ht.jp2_header().unwrap();
+        assert!(header.jph, "file{n}");
+        // The colour specification a JP2 reader uses, the first, is kept.
+        let mut want = input.clone();
+        want.jph = true;
+        want.colour.truncate(1);
+        assert_eq!(*header, want, "file{n}");
+        if !same(&planes(&ours, layers), &planes(&jp2, layers)) {
+            failures.push(format!("file{n}"));
+        }
+        for &b in bounds {
+            let ours = transcode(
+                &jp2,
+                TranscodeParams::new()
+                    .layers(Layers::Kept)
+                    .magnitude_bound(Some(b)),
+            );
+            let path = theirs_dir.join(format!("testfiles_jph/file{n}_b{b}.jph"));
+            let theirs = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let theirs_cs = Codestream::parse(&theirs, Mode::Strict).unwrap();
+            let (a, t) = (
+                Codestream::parse(&ours, Mode::Strict).unwrap(),
+                theirs_cs.jp2_header().unwrap().clone(),
+            );
+            let a = a.jp2_header().unwrap();
+            let sorted = |h: &pnj2k::jp2::Jp2Header| {
+                let mut c = h.channels.clone();
+                c.sort_by_key(|d| d.channel);
+                c
+            };
+            assert_eq!(a.colour, t.colour, "file{n} at B {b}");
+            assert_eq!(
+                (&a.palette, &a.mapping, sorted(a)),
+                (&t.palette, &t.mapping, sorted(&t)),
+                "file{n} at B {b}"
+            );
+            let layers = theirs_cs.info().layers;
+            if !same(&planes(&ours, layers), &planes(&theirs, layers)) {
+                failures.push(format!("file{n} at B {b}"));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

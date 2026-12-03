@@ -1,7 +1,8 @@
 //! `pnj2k`, the command-line tool for the pnj2k JPEG 2000 codec: it
 //! describes JPEG 2000 files, decodes them to PNG or PNM, encodes PNG,
 //! PNM or PGX images as codestreams or JP2 files, from Part 1's defaults or
-//! Second Life's upload profile, and transcodes Part 1 codestreams to HTJ2K.
+//! Second Life's upload profile, and transcodes Part 1 codestreams to HTJ2K
+//! and JP2 files to JPH files.
 
 #![forbid(unsafe_code)]
 
@@ -40,8 +41,9 @@ enum Command {
     /// Encode a PNG, PGM, PPM, PAM or PGX image as a JPEG 2000 codestream
     /// or JP2 file.
     Encode(Box<encode::EncodeArgs>),
-    /// Transcode a Part 1 codestream to an HTJ2K one, without decoding to
-    /// pixels: the output decodes to the same samples.
+    /// Transcode a Part 1 codestream to an HTJ2K one, or a JP2 file to a
+    /// JPH file, without decoding to pixels: the output decodes to the same
+    /// samples.
     Transcode(transcode::TranscodeArgs),
 }
 

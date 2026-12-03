@@ -349,9 +349,21 @@ declares its own codestreams' B by the stricter count. With that reading
 BSETs of HT code-blocks alone again from its Part 1 stream at its MAGB,
 dropping the passes it dropped, and decodes it to the samples the
 committee's codestream decodes to. T.803's 2024 attachment adds the JPH
-versions of its JP2 files and the committee's scripts that made them;
-the 18 codestreams of those transcode alike too, code-block for
-code-block, though no test here reads that attachment.
+versions of its JP2 files and the committee's scripts that made them: a
+transcoder at each MAGB, then a box merger that wraps the codestream in
+the JP2 file's header boxes. The transcoder takes a JP2 file and writes
+a JPH file (T.814 Annex D) through the JP2 file writer: the JPH brand,
+and the header the input's header box gives, its first colour
+specification, the one a JP2 reader uses (T.800 I.5.3.3), kept, as the
+committee's files keep it. `the_committees_jph_files_are_made_again`
+transcodes each of the nine JP2 files to a JPH file whose header is the
+input's and which decodes to its samples, and makes the 18 JPH files
+again at their MAGB: each decodes to the samples the committee's does,
+with the same colour specification, palette and channels. The
+committee's files say UnkC 1 where the JP2 files say 0; pnj2k keeps the
+input's. Boxes outside the header box (the XML boxes of two of the
+files, which the committee's keep) are not carried, and T.814 D.6.1's
+single opacity channel of the whole image refuses a JP2 file of more.
 
 Readers of the output, beside pnj2k: the `j2k` crate (0.14) decodes the
 subbands of every transcode of the Profile 0 and 1 streams to the

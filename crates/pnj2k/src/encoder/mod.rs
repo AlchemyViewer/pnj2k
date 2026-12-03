@@ -14,7 +14,7 @@ pub(crate) mod block;
 mod blocks;
 mod forward;
 pub(crate) mod ht;
-mod jp2;
+pub(crate) mod jp2;
 mod kernels;
 mod mq;
 pub(crate) mod packets;

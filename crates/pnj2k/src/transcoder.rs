@@ -11,9 +11,11 @@ mod packets;
 #[cfg(test)]
 mod tests;
 
-use crate::codestream::{Codestream, block_style};
+use crate::codestream::{Codestream, RSIZ_HT, block_style, jp2};
+use crate::encoder::{self, Jp2};
 use crate::error::Warnings;
 use crate::executor::Executor;
+use crate::jp2::{ChannelDefinition, Jp2Header};
 use crate::tier2::{self, Keep};
 use crate::tile::Tile;
 use crate::{Error, Mode, Warning};
@@ -127,6 +129,52 @@ pub struct TranscodeReport {
     /// The MAGB parameter B that CAP gives (T.814 8.7.3): the least that
     /// holds every HT cleanup pass written.
     pub magnitude_bound: u8,
+}
+
+/// The boxes of the JPH file a transcode of the JP2 file `cs`, of header
+/// `h`, writes before its codestream box: the JP2 file writer's
+/// ([`Jp2`](crate::jp2::Jp2)), for the output's SIZ, which names HTJ2K and
+/// so the JPH brand (T.814 D.3), from what the input's header box says.
+/// That is its colour specification, the first, which a JP2 reader uses
+/// (T.800 I.5.3.3), its palette and component mapping, its channel
+/// definitions, its resolutions and whether its colour space is unknown;
+/// the image header and bits per component box follow from SIZ, which
+/// they matched. A JPH file has one opacity channel at most, of the whole
+/// image (T.814 D.6.1): a JP2 file of more, or of one of a single colour,
+/// is refused.
+fn jph_boxes(cs: &Codestream, h: &Jp2Header) -> Result<Vec<u8>, Error> {
+    let opacity = [
+        ChannelDefinition::OPACITY,
+        ChannelDefinition::PREMULTIPLIED_OPACITY,
+    ];
+    let mut opacities = h.channels.iter().filter(|c| opacity.contains(&c.kind));
+    let first = opacities.next();
+    if first.is_some_and(|c| c.association != ChannelDefinition::WHOLE_IMAGE)
+        || opacities.next().is_some()
+    {
+        return Err(Error::Unsupported(
+            "a JP2 file of opacity channels a JPH file cannot hold: more than one, or one of a              single colour (T.814 D.6.1)",
+        ));
+    }
+    let mut file = Jp2::new()
+        .channels(&h.channels)
+        .colourspace_unknown(h.colourspace_unknown);
+    if let Some(colour) = h.colour.first() {
+        file = file.colour(colour.clone());
+    }
+    if let Some(palette) = &h.palette {
+        file = file.palette(palette.clone(), &h.mapping);
+    }
+    if let Some(r) = h.capture_resolution {
+        file = file.capture_resolution(r);
+    }
+    if let Some(r) = h.display_resolution {
+        file = file.display_resolution(r);
+    }
+    let mut siz = cs.siz.clone();
+    // As the output's Rsiz is written: Part 15's bit, a Part 2 flag kept.
+    siz.rsiz = (siz.rsiz & 0x8000) | RSIZ_HT;
+    file.boxes(&siz, false)
 }
 
 /// Why a codestream with an RGN marker segment of SPrgn past T.814 A.5's 37
@@ -255,7 +303,7 @@ impl Transcoder {
     }
 
     /// Transcodes the Part 1 codestream `cs`, parsed from `data`, to an
-    /// HTJ2K one.
+    /// HTJ2K one; a JP2 file to a JPH file.
     ///
     /// # Errors
     ///
@@ -271,20 +319,37 @@ impl Transcoder {
     ///
     /// A prefix of a codestream gives the layers it holds whole.
     ///
+    /// A JP2 file, or a prefix of one, gives a JPH file (T.814 Annex D):
+    /// its codestream transcoded, after the boxes the JP2 file writer
+    /// ([`Jp2`](crate::jp2::Jp2)) writes for the header the input's header
+    /// box gives. That is the JPH brand in the file type box, and the
+    /// image header, bits per component, colour specification, palette,
+    /// component mapping, channel definition and resolution boxes, which
+    /// say what the input's do. Of several colour specifications the first
+    /// is kept, the one a JP2 reader uses (T.800 I.5.3.3). Boxes outside
+    /// the header box, as XML, UUID and IPR boxes, are not carried.
+    ///
     /// # Errors
     ///
     /// - [`Error::DataMismatch`] where `data` is not what `cs` was parsed
     ///   from.
-    /// - [`Error::Unsupported`] for a JP2 file, an HTJ2K codestream, one
+    /// - [`Error::Unsupported`] for an HTJ2K codestream or a JPH file, one
     ///   with a CAP marker segment, an RGN marker segment whose
     ///   region-of-interest shift passes T.814 A.5's 37, one that tiles of
     ///   their own override among them, a code-block of more bit-planes
-    ///   than the decoder holds,
-    ///   and a PLM marker segment the transcoded packets' lengths outgrow.
+    ///   than the decoder holds, a PLM marker segment the transcoded
+    ///   packets' lengths outgrow, and a JP2 file of more than one opacity
+    ///   channel or of one of a single colour, which a JPH file cannot
+    ///   hold (T.814 D.6.1).
     /// - [`Error::Strict`] for anything a lenient decode would work around:
     ///   a transcode copies only what it can read whole.
     /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole.
-    /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74.
+    /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74,
+    ///   and for a JP2 file whose header the JP2 file writer does not
+    ///   write, as [`EncodeParamsBuilder::jp2`] says, the message saying
+    ///   why.
+    ///
+    /// [`EncodeParamsBuilder::jp2`]: crate::encode::EncodeParamsBuilder::jp2
     /// - [`Error::LimitExceeded`] and [`Error::OutOfMemory`] as a decode
     ///   gives them.
     pub fn transcode_into(
@@ -306,9 +371,20 @@ impl Transcoder {
         executor: Option<&dyn Executor>,
     ) -> Result<TranscodeReport, Error> {
         cs.check_data(data)?;
-        if cs.jp2_header().is_some() {
-            return Err(Error::Unsupported("a JP2 file: transcode its codestream"));
-        }
+        // A JP2 file's codestream is its first codestream box's contents,
+        // which the codestream's offsets point into, and it becomes a JPH
+        // file of the same header (T.814 Annex D), whose boxes are made
+        // before anything is transcoded, so that one a JPH file cannot hold
+        // is refused first.
+        let (code, boxes) = match cs.jp2_header() {
+            None => (0..data.len(), None),
+            Some(h) if h.jph => {
+                return Err(Error::Unsupported(
+                    "a JPH file, whose codestream is an HTJ2K one",
+                ));
+            }
+            Some(h) => (jp2::find_codestream_box(data)?.0, Some(jph_boxes(cs, h)?)),
+        };
         // A prefix is truncated, and a tile-part it cuts runs past it;
         // anything else a parse worked around is refused.
         let cut = |w: &Warning| {
@@ -334,7 +410,7 @@ impl Transcoder {
                 )));
             }
         };
-        markers::scan(data, &mut self.scan)?;
+        markers::scan(&data[..code.end], code.start, &mut self.scan)?;
         let scan = &self.scan;
         if markers::has_cap(scan) {
             return Err(Error::Unsupported(
@@ -582,7 +658,14 @@ impl Transcoder {
         };
         out.try_reserve(data.len() + data.len() / 4 + 1024)
             .map_err(|_| Error::OutOfMemory)?;
+        let start = out.len();
         markers::write(data, scan, &self.parts, &header, &mut self.marks, out)?;
+        // A JPH file's boxes, then its codestream box, before the
+        // codestream.
+        if let Some(mut boxes) = boxes {
+            encoder::jp2::codestream_box(&mut boxes, (out.len() - start) as u64);
+            out.splice(start..start, boxes);
+        }
         Ok(report)
     }
 }
@@ -610,7 +693,8 @@ impl std::fmt::Debug for Threaded<'_> {
 
 impl Threaded<'_> {
     /// Transcodes the Part 1 codestream `cs`, parsed from `data`, to an
-    /// HTJ2K one, as [`Transcoder::transcode`] does.
+    /// HTJ2K one, or a JP2 file to a JPH file, as [`Transcoder::transcode`]
+    /// does.
     ///
     /// # Errors
     ///
