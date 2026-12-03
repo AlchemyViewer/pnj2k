@@ -36,6 +36,29 @@ pub(crate) struct TileParams {
     pub(crate) comps: CompList,
 }
 
+impl TileParams {
+    /// The bytes a copy keeps ([`CompList::kept_bytes`]), with the
+    /// progression volumes it shares.
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        let pocs = 2 * size_of::<usize>() + self.pocs.len() * size_of::<Poc>();
+        self.comps.kept_bytes().saturating_add(pocs as u64)
+    }
+
+    /// A copy, unless the system refuses the room for it
+    /// ([`CompList::try_clone`]).
+    pub(crate) fn try_clone(&self) -> Result<Self, std::collections::TryReserveError> {
+        Ok(Self {
+            progression: self.progression,
+            layers: self.layers,
+            mct: self.mct,
+            sop: self.sop,
+            eph: self.eph,
+            pocs: Arc::clone(&self.pocs),
+            comps: self.comps.try_clone()?,
+        })
+    }
+}
+
 /// One tile-component's coding parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompParams {
@@ -826,11 +849,11 @@ impl Tile {
         let walk = Walk::bytes_for(resolutions);
         // A decoder's layout keeps a copy of them too ([`Made`]).
         let copies = if share { 2 } else { 1 };
-        // And of the image's components and the tile's parameters, which
-        // tell whether a later layout takes it all again ([`Made::params`]).
+        // And of the image's components and the tile's parameters, with
+        // what they keep of the codestream, which tell whether a later
+        // layout takes it all again ([`Made::params`]).
         let inputs = if share {
-            items::<crate::Component>(siz.components.len() as u64)
-                .saturating_add(p.comps.copy_bytes())
+            items::<crate::Component>(siz.components.len() as u64).saturating_add(p.kept_bytes())
         } else {
             0
         };
@@ -849,7 +872,7 @@ impl Tile {
                     .saturating_add(growth(&tile.made.resolutions, resolutions))
                     .saturating_add(growth(&tile.made.bands, bands))
                     .saturating_add(growth(&tile.made.components, siz.components.len() as u64))
-                    .saturating_add(p.comps.copy_bytes())
+                    .saturating_add(p.kept_bytes())
             } else {
                 0
             }
@@ -1308,7 +1331,8 @@ impl Tile {
     /// Notes the tile, components and parameters the layout was just laid
     /// for, where its code-blocks, precincts and tag trees are those made
     /// for it ([`again_for`](Self::again_for)). Where the system refuses
-    /// the room for the components, the layout is not taken again whole.
+    /// the room for the components or the parameters, the layout is not
+    /// taken again whole.
     fn laid_for(&mut self, siz: &Siz, rect: Rect, p: &TileParams) {
         let made = &mut self.made;
         if !made.valid {
@@ -1324,7 +1348,7 @@ impl Tile {
         }
         made.components.extend_from_slice(&siz.components);
         made.rect = rect;
-        made.params = Some(p.clone());
+        made.params = p.try_clone().ok();
     }
 
     /// Whether the code-blocks, precincts and tag trees were made for the
@@ -1533,11 +1557,7 @@ impl Tile {
             + held(&self.made.resolutions)
             + held(&self.made.bands)
             + held(&self.made.components)
-            + self
-                .made
-                .params
-                .as_ref()
-                .map_or(0, |p| p.comps.copy_bytes())
+            + self.made.params.as_ref().map_or(0, TileParams::kept_bytes)
             + held(&self.broken)
             + self.tags.bytes()
             + empty_bytes(self.empty.capacity() as u64)
@@ -1718,6 +1738,52 @@ mod tests {
         assert_eq!(tile.made.components.len(), 4096);
         lay_under(&mut tile, &one, limit).unwrap();
         assert_eq!(tile.made.components.len(), 1);
+    }
+
+    /// The parameters a decoder's layout keeps, to tell whether a later
+    /// layout takes it again, count what they keep of the codestream, which
+    /// may be gone: the main header's list a tile's refers to, and each
+    /// quantisation once, however many components take it.
+    #[test]
+    fn kept_parameters_count_what_they_keep_of_the_codestream() {
+        let levels = 3u8;
+        let steps = |shift: usize| {
+            (0..=3 * usize::from(levels)).map(move |i| ((8 + (i + shift) % 3) as u8) << 3)
+        };
+        let qcd: Vec<u8> = std::iter::once(0x40).chain(steps(0)).collect();
+        let cod = [0, 0, 0, 1, 0, levels, 2, 2, 0, 1];
+        let comps = vec![(7, 1, 1); 16];
+        let sizes = [32, 32, 0, 0, 32, 32, 0, 0];
+        // Components 1 to 15 quantised each by a QCC of its own, or each of
+        // a level fewer by a COC and quantised as the rest.
+        let qccs: Vec<(u16, Vec<u8>)> = (1..16u8)
+            .map(|c| (0xFF5D, [c, 0x40].into_iter().chain(steps(1)).collect()))
+            .collect();
+        let cocs: Vec<(u16, Vec<u8>)> = (1..16u8)
+            .map(|c| (0xFF53, vec![c, 0, levels - 1, 2, 2, 0, 1]))
+            .collect();
+        let own = parsed_with_segments(sizes, &comps, &cod, &qcd, &qccs);
+        let alike = parsed_with_segments(sizes, &comps, &cod, &qcd, &cocs);
+        let quant = ((3 * usize::from(levels) + 1) * size_of::<(u8, u16)>()) as u64;
+        let named = (15 * size_of::<(u16, CompParams)>()) as u64;
+        let (own_bytes, alike_bytes) = (
+            own.tile_params(0).kept_bytes(),
+            alike.tile_params(0).kept_bytes(),
+        );
+        // Each component's list entry, and the steps of sixteen
+        // quantisations against those of one, with a few words for the
+        // structures that hold them.
+        assert!(own_bytes >= named + 16 * quant, "{own_bytes}");
+        assert!(alike_bytes >= named + quant, "{alike_bytes}");
+        assert!(alike_bytes < named + 2 * quant + 256, "{alike_bytes}");
+        // The layout counts them while it keeps them.
+        for cs in [&own, &alike] {
+            let mut tile = Tile::default();
+            lay_under(&mut tile, cs, 1 << 30).unwrap();
+            let held = tile.layout_bytes();
+            let kept = tile.made.params.take().expect("kept").kept_bytes();
+            assert_eq!(held - tile.layout_bytes(), kept);
+        }
     }
 
     /// A layout made anew in a tile that keeps spare storage, as a decode's
@@ -2219,6 +2285,19 @@ mod tests {
         qcd: &[u8],
         cocs: &[Vec<u8>],
     ) -> Codestream {
+        let cocs: Vec<(u16, Vec<u8>)> = cocs.iter().map(|c| (0xFF53, c.clone())).collect();
+        parsed_with_segments(sizes, comps, cod, qcd, &cocs)
+    }
+
+    /// As [`parsed_with`], with the main header's other marker segments
+    /// `segments`, each a marker and its body.
+    fn parsed_with_segments(
+        sizes: [u32; 8],
+        comps: &[(u8, u8, u8)],
+        cod: &[u8],
+        qcd: &[u8],
+        segments: &[(u16, Vec<u8>)],
+    ) -> Codestream {
         let mut b = vec![0xFF, 0x4F];
         let mut siz = vec![0, 0];
         for v in sizes {
@@ -2231,8 +2310,8 @@ mod tests {
         segment(&mut b, 0xFF51, &siz);
         segment(&mut b, 0xFF52, cod);
         segment(&mut b, 0xFF5C, qcd);
-        for coc in cocs {
-            segment(&mut b, 0xFF53, coc);
+        for (marker, body) in segments {
+            segment(&mut b, *marker, body);
         }
         b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 14, 0, 1, 0xFF, 0x93]);
         b.extend_from_slice(&[0xFF, 0xD9]);

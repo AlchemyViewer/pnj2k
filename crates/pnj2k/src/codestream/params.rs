@@ -108,11 +108,59 @@ enum Others {
     Main(Arc<CompList>),
 }
 
+/// The bytes an `Arc` of `T` holds beside `T`'s own: its counts.
+const ARC_COUNTS: usize = 2 * size_of::<usize>();
+
+/// The bytes a shared quantisation holds.
+fn quant_bytes(q: &Quant) -> u64 {
+    (ARC_COUNTS + size_of::<Quant>() + q.steps.capacity() * size_of::<(u8, u16)>()) as u64
+}
+
 impl CompList {
-    /// The bytes a copy of the list holds of its own: the parameters of the
-    /// components it names, the rest shared.
-    pub(crate) fn copy_bytes(&self) -> u64 {
-        (self.named.len() * size_of::<(u16, CompParams)>()) as u64
+    /// The bytes a copy of the list keeps: the parameters of the components
+    /// it names, which it holds of its own, and what it shares with the
+    /// codestream and keeps once that is gone, each once: the main
+    /// header's list that a tile's refers to, and the quantisations, of
+    /// which those the components alike take are one.
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        let own = (self.named.len() * size_of::<(u16, CompParams)>()) as u64;
+        let rest = &self.rest().quant;
+        let mut last = rest;
+        let mut quants = 0u64;
+        for (_, p) in &self.named {
+            if !Arc::ptr_eq(&p.quant, rest) && !Arc::ptr_eq(&p.quant, last) {
+                quants = quants.saturating_add(quant_bytes(&p.quant));
+            }
+            last = &p.quant;
+        }
+        let others = match &self.others {
+            Others::Same(p) => quant_bytes(&p.quant),
+            Others::Main(main) => (ARC_COUNTS + size_of::<CompList>()) as u64 + main.kept_bytes(),
+        };
+        own.saturating_add(quants).saturating_add(others)
+    }
+
+    /// The parameters of the components it does not name: its own, or
+    /// those the main header's list gives them.
+    fn rest(&self) -> &CompParams {
+        match &self.others {
+            Others::Same(p) => p,
+            Others::Main(main) => main.rest(),
+        }
+    }
+
+    /// A copy of the list, unless the system refuses the room for the
+    /// parameters of the components it names. The rest are shared.
+    pub(crate) fn try_clone(&self) -> Result<Self, std::collections::TryReserveError> {
+        let mut named = Vec::new();
+        named.try_reserve_exact(self.named.len())?;
+        named.extend(self.named.iter().cloned());
+        Ok(Self {
+            len: self.len,
+            named,
+            others: self.others.clone(),
+            min_levels: self.min_levels,
+        })
     }
 
     /// The number of components.
