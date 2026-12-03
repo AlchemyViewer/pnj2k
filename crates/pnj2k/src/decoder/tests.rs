@@ -4026,11 +4026,15 @@ fn a_component_mapping_past_the_file_is_refused_where_it_applies() {
         }
         b
     };
+    // Grey, then a channel of no type, which T.800 I.5.3.6 has the file
+    // define.
+    let cdef = vec![0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 255, 255, 255, 255];
     let file = |entries| {
         let boxes = [
             (b"colr", colr.clone()),
             (b"pclr", pclr.clone()),
             (b"cmap", cmap(entries)),
+            (b"cdef", cdef.clone()),
         ];
         jp2_file(&cs, 1, &boxes)
     };

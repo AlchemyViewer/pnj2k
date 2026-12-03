@@ -601,6 +601,18 @@ In lenient mode:
   file's profile of method 3 may be of any class. A transform by lookup
   tables in a restricted profile is not refused by a parse, only by an
   sRGB decode, which does not convert by it.
+- **Channels.** Where the decoder knows the colour space's colours, an
+  image of channels past them without a channel definition box is
+  `Warning::MissingBox`, and a box that only restates its colours in
+  their order, which I.5.3.6 has no file hold, `Warning::InvalidBox`. So
+  is a box of a type Table I.16 reserves (all but 0 to 2 and 65535, and
+  in a JPH file 3, T.814 Table D.4), of an association past the colours
+  (Tables I.17 and I.18; a JPH channel of type 3 names an application's
+  own colour), of no description or of bytes past its N (Table I.19), or
+  of a colour channel in a JPH file without a colour specification
+  (T.814 D.2); and a component mapping box that gives direct use a
+  palette column other than 0, or ends with part of an entry, which is
+  not read (I.5.3.5). The channels are decoded as before.
 
 ## Refused in either mode
 

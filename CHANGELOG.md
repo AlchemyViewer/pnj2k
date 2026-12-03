@@ -231,7 +231,13 @@ as written.
   (I.5.3.3), with bytes after its enumerated space or H.273 code points,
   or, in strict mode, of a restricted ICC profile outside Table I.9's
   classes; and colour specification boxes apart from one another
-  (`Warning::MisplacedBox`, I.5.3).
+  (`Warning::MisplacedBox`, I.5.3). Channel definitions are held to
+  Tables I.16 to I.19 too: a type reserved, an association past the
+  colours, a box that only restates the colours in order or that holds
+  bytes past its descriptions, a JPH file's colour channel without a
+  colour specification (T.814 D.2), and channels past the colours
+  without the box (`Warning::MissingBox`); and a component mapping box
+  to whole entries of PCOL 0 for direct use (I.5.3.5).
 - Vector kernels for SSE2 to AVX-512, NEON and WebAssembly simd128 through
   `fearless_simd`, chosen at run time, each giving what its scalar form
   gives bit for bit.

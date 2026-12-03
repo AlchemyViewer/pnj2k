@@ -793,19 +793,22 @@ fn read_header(
             PCLR => h.palette = Some(read_palette(&mut r).ok_or(invalid("JP2 palette"))?),
             CMAP => {
                 places.cmap = Some(pos);
-                let mut reserved = false;
+                // Whole entries of four bytes, the number of channels "determined
+                // by the length of the box" (I.5.3.5); a tail is not read.
+                let mut bad = !r.remaining().is_multiple_of(4);
                 while r.remaining() >= 4 {
                     let component = r.u16().unwrap_or(0);
                     let kind = r.u8().unwrap_or(0);
                     let column = r.u8().unwrap_or(0);
-                    // Table I.14 reserves mapping types past 1.
-                    reserved |= kind > 1;
+                    // Table I.14 reserves mapping types past 1, and PCOL
+                    // "shall be 0" where MTYP is 0 (I.5.3.5).
+                    bad |= kind > 1 || kind == 0 && column != 0;
                     h.mapping.push(ComponentMapping {
                         component,
                         palette_column: (kind == 1).then_some(column),
                     });
                 }
-                if reserved {
+                if bad {
                     w.push(Warning::InvalidBox {
                         kind: CMAP,
                         offset: pos,
@@ -827,10 +830,30 @@ fn read_header(
                         association,
                     });
                 }
+                // N is 1 to 65535, and the box holds its N descriptions
+                // alone (Table I.19).
+                if n == 0 || r.remaining() != 0 {
+                    w.push(Warning::InvalidBox {
+                        kind: CDEF,
+                        offset: pos,
+                    })?;
+                }
             }
             _ => {}
         }
         pos = b.contents.end;
+    }
+    // "If the JP2 Header box does not contain a Colour Specification box
+    // ... no Typi field shall be equal to 0" (T.814 D.2): a JPH file's
+    // colour channels need a colour space.
+    if let Some(offset) = places.cdef
+        && jph
+        && !colour_box
+        && h.channels
+            .iter()
+            .any(|d| d.kind == ChannelDefinition::COLOUR)
+    {
+        w.push(Warning::InvalidBox { kind: CDEF, offset })?;
     }
     if !seen[0] {
         w.push(Warning::MissingBox { kind: IHDR })?;
@@ -920,10 +943,27 @@ pub(crate) fn check_against(
     }
     let channels = h.channel_count(components);
     let colours = colours(h, components);
-    if let Some(offset) = places.cdef
-        && !channels_allowed(&h.channels, channels, colours, h.jph)
-    {
-        w.push(Warning::InvalidBox { kind: CDEF, offset })?;
+    // "If the codestream contains only colour channels and those channels
+    // are ordered in the same order as the associated colours ... then
+    // this box shall not exist. If there are any auxiliary channels ...
+    // the Channel Definition box ... shall be found" (I.5.3.6), where the
+    // decoder knows the colours.
+    let in_order = |d: &ChannelDefinition| {
+        d.kind == ChannelDefinition::COLOUR
+            && usize::from(d.association) == usize::from(d.channel) + 1
+    };
+    let restated = channels == colours && h.channels.iter().all(in_order);
+    match places.cdef {
+        Some(offset)
+            if !channels_allowed(&h.channels, channels, colours, h.jph)
+                || colours > 0 && restated =>
+        {
+            w.push(Warning::InvalidBox { kind: CDEF, offset })?;
+        }
+        None if colours > 0 && channels > colours => {
+            w.push(Warning::MissingBox { kind: CDEF })?;
+        }
+        _ => {}
     }
     // sRGB, greyscale and sYCC are each "used with channels carrying
     // unsigned values only" (T.800 Table I.10): their colour channels, the
@@ -991,6 +1031,9 @@ fn colours(h: &Jp2Header, components: usize) -> usize {
 /// an associated colour channel. Distinct channels cannot share a type
 /// and association unless either field is unspecified, and no colour has
 /// two opacity channels, of either kind, its own or the whole image's.
+/// Every type is one Table I.16 defines, and every association past the
+/// whole image names a colour of the colour space, where its `colours`
+/// are known (not 0).
 ///
 /// A JPH file's channels may share them (T.814 D.6.2), as the channels of
 /// one colour of a Bayer pattern do, but it has one opacity channel at
@@ -1038,7 +1081,23 @@ fn channels_allowed(
             .all(|w| (w[0].0, w[0].1) != (w[1].0, w[1].1) || w[0].2 == w[1].2)
             && one_opacity(defs)
     };
-    defined.iter().all(|&d| d) && (1..=colours).all(colour) && apart
+    // Types 0 to 2 and 65535, Table I.16 reserving the others, and in a
+    // JPH file 3 too (T.814 Table D.4); associations of the colour space's
+    // colours, where the decoder knows them (Tables I.17 and I.18), but a
+    // JPH channel's of an application's own colour (D.6.3).
+    let known = |d: &ChannelDefinition| {
+        let application = jph && d.kind == ChannelDefinition::APPLICATION;
+        let kind = matches!(d.kind, 0..=2 | ChannelDefinition::UNSPECIFIED) || application;
+        let association = application
+            || colours == 0
+            || matches!(
+                d.association,
+                ChannelDefinition::WHOLE_IMAGE | ChannelDefinition::NO_ASSOCIATION
+            )
+            || usize::from(d.association) <= colours;
+        kind && association
+    };
+    defined.iter().all(|&d| d) && (1..=colours).all(colour) && apart && defs.iter().all(known)
 }
 
 /// Whether each colour of channel definitions `defs` has "either exactly
@@ -2559,6 +2618,92 @@ mod tests {
         ] {
             strict(&file(extra));
         }
+    }
+
+    /// T.800 I.5.3.6: a file of auxiliary channels holds a channel
+    /// definition box, and one of its colours alone in their order holds
+    /// none; Table I.16 reserves types past 2 but 65535, which T.814 Table
+    /// D.4 gives a JPH file 3 of; Tables I.17 and I.18 have an association
+    /// name a colour of the colour space; Table I.19 has the box hold N
+    /// descriptions, N at least 1, and no more. A JPH file without a colour
+    /// specification has no colour channel (T.814 D.2). I.5.3.5 has a
+    /// component mapping box hold whole entries, and PCOL 0 where MTYP is
+    /// 0. A file that breaks one is warned of (`MissingBox` of the channel
+    /// definition box where it lacks one, `InvalidBox` naming the box
+    /// otherwise), and refused in strict mode; its decode is as before.
+    #[test]
+    fn channel_definitions_and_mappings_are_held_to_tables_i14_to_i19() {
+        let rgba = lossless(&samples(4), 8, 4);
+        let rgb = lossless(&samples(3), 8, 3);
+        let colr = |space: u8| boxed(b"colr", &[1, 0, 0, 0, 0, 0, space]);
+        let invalid = |f: &[u8], kind: &[u8; 4]| Warning::InvalidBox {
+            kind: *kind,
+            offset: f.windows(4).position(|w| w == kind).unwrap() - 4,
+        };
+        let missing = Warning::MissingBox { kind: CDEF };
+        // sRGB over four components, and greyscale over three.
+        for (boxes, cs) in [
+            (vec![ihdr(4), colr(16)], &rgba),
+            (vec![ihdr(3), colr(17)], &rgb),
+        ] {
+            let f = jp2(&boxes, cs);
+            assert_eq!(warned(&f), (vec![missing.clone()], true));
+        }
+        let colours = [(0, 0, 1), (1, 0, 2), (2, 0, 3)];
+        // Types 3 and 7; colour 4 of three; opacity of colour 9.
+        for last in [(3, 3, 1), (3, 7, 0), (3, 0, 4), (3, 1, 9)] {
+            let defs = [&colours[..], &[last]].concat();
+            let f = jp2(&[ihdr(4), colr(16), cdef(&defs)], &rgba);
+            assert_eq!(warned(&f), (vec![invalid(&f, b"cdef")], true), "{last:?}");
+        }
+        // The three colours in order, which need no box.
+        let f = jp2(&[ihdr(3), colr(16), cdef(&colours)], &rgb);
+        assert_eq!(warned(&f), (vec![invalid(&f, b"cdef")], true));
+        // Bytes after the descriptions; none.
+        let defs = [&colours[..], &[(3, 1, 0)]].concat();
+        let mut tail = cdef(&defs);
+        tail.extend_from_slice(&[0, 9, 0, 9]);
+        tail[3] += 4;
+        let mut empty = cdef(&[]);
+        empty.extend_from_slice(&cdef(&defs)[10..]);
+        empty[3] = empty.len() as u8;
+        for b in [tail, empty] {
+            let f = jp2(&[ihdr(4), colr(16), b], &rgba);
+            assert_eq!(warned(&f), (vec![invalid(&f, b"cdef")], true));
+        }
+        strict(&jp2(&[ihdr(4), colr(16), cdef(&defs)], &rgba));
+        // A JPH file without a colour specification, its colour space
+        // unknown: colour channels, and an application's own.
+        let unknown = boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, 4, 7, 7, 1, 0]);
+        let ht = lossless_ht(&samples(4), 8, 4);
+        let jph = |defs: &[(u16, u16, u16)]| {
+            file_of(&[
+                boxed(b"ftyp", b"jph \0\0\0\0jph "),
+                header_box(&[unknown.clone(), cdef(defs)]),
+                boxed(b"jp2c", &ht),
+            ])
+        };
+        let f = jph(&[(0, 0, 1), (1, 0, 2), (2, 0, 3), (3, 1, 0)]);
+        assert_eq!(warned(&f), (vec![invalid(&f, b"cdef")], true));
+        strict(&jph(&[(0, 3, 1), (1, 3, 2), (2, 3, 700), (3, 1, 0)]));
+        // A palette's mapping: PCOL 5 for direct use, and two bytes over.
+        let index = lossless(&samples(1), 8, 1);
+        let pclr = boxed(b"pclr", &[0, 2, 3, 7, 7, 7, 10, 20, 30, 40, 50, 60]);
+        let entries = [0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2];
+        let mut pcol = entries.to_vec();
+        pcol[10..].copy_from_slice(&[0, 5]);
+        let over = [&entries[..], &[9, 9]].concat();
+        for cmap in [pcol, over] {
+            let f = jp2(
+                &[ihdr(1), colr(16), pclr.clone(), boxed(b"cmap", &cmap)],
+                &index,
+            );
+            assert_eq!(warned(&f), (vec![invalid(&f, b"cmap")], true));
+        }
+        strict(&jp2(
+            &[ihdr(1), colr(16), pclr, boxed(b"cmap", &entries)],
+            &index,
+        ));
     }
 
     /// An HTJ2K codestream of `px`, as [`lossless`] makes one.

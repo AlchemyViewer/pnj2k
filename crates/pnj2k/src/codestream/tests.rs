@@ -878,13 +878,21 @@ fn jp2_boxes_that_disagree_with_the_codestream_are_warned_of() {
         .decode(&parsed, &f, &crate::DecodeRequest::new())
         .unwrap();
     assert_eq!((image.width(), image.height()), (8, 8));
+    // One within the image that restates its one colour, which I.5.3.6
+    // has no file hold, is warned of too.
     let within = jp2_box(b"cdef", &[0, 1, 0, 0, 0, 0, 0, 1]);
     let f = jp2_file(&[
         file_type(),
-        header(&[ihdr, colr, within]),
+        header(&[ihdr.clone(), colr.clone(), within]),
         jp2_box(b"jp2c", &cs),
     ]);
-    Codestream::parse(&f, Mode::Strict).unwrap();
+    assert_eq!(
+        jp2_warning(&f),
+        Warning::InvalidBox {
+            kind: *b"cdef",
+            offset: at + ihdr.len() + colr.len()
+        }
+    );
 }
 
 /// A channel definition box names each of the image's channels, gives

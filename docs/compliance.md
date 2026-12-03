@@ -500,14 +500,14 @@ preset. Validation uses the following tests and decoders:
   header and bits per component boxes to SIZ, field by field (T.800
   I.5.3.1, I.5.3.2); a palette and a component mapping to each other and
   to the components (I.5.3.4, I.5.3.5); the channel definitions to the
-  channels (I.5.3.6); an enumerated colour space, and opacity, to
+  channels, and their types and associations to Tables I.16 to I.18
+  (I.5.3.6); an enumerated colour space, and opacity, to
   unsigned channels (Tables I.10 and I.16); and the colour specification
   to its method, enumerated space, layout and, for a restricted ICC
   profile, class and tags (I.3.3, I.5.3.3, Table I.9). The headers read
   back through pnj2k's JP2 reader as written: colour specifications
   enumerated and ICC, palettes, component mappings, channel definitions,
   resolutions and bits per component. Strict mode does not check the
-  channel types and associations against Tables I.16 and I.18, or the
   file type box's compatibility list (I.5.2), so the round trip tests
   the writer's choices there only by reading them back.
   `pnj2k-oracle`'s `jp2_files` has OpenJPEG read a palette image and

@@ -469,7 +469,9 @@ pub enum Warning {
     /// where it holds a palette box (I.5.3.4), whose palette is then
     /// ignored, or its bits per component box where it holds an image
     /// header box and the codestream's components differ in depth or sign
-    /// (I.5.3.1). The file is read without it.
+    /// (I.5.3.1), or its channel definition box where the image has
+    /// channels past the colours of a colour space the decoder knows
+    /// (I.5.3.6). The file is read without it.
     MissingBox {
         /// The box's type, such as `*b"ftyp"`.
         kind: [u8; 4],
@@ -499,8 +501,10 @@ pub enum Warning {
     /// - The bits per component box gives other bits than SIZ, or not one
     ///   for each component, or lies in the header of components all
     ///   alike, where I.5.3.2 has it not found. The decoder uses SIZ.
-    /// - The component mapping uses a reserved type above 1. The decoder
-    ///   treats it as direct use. See Table I.14.
+    /// - The component mapping uses a reserved type above 1, which the
+    ///   decoder treats as direct use (Table I.14), or a palette column
+    ///   other than 0 for direct use, or ends with a part of an entry,
+    ///   which is not read (I.5.3.5).
     /// - A component mapping box lies in a header box without a palette
     ///   box, which I.5.3.5 does not allow. The decoder ignores it.
     /// - The mapping names a missing component or palette column. Pixel
@@ -508,8 +512,14 @@ pub enum Warning {
     /// - Channel definitions name a missing channel, omit a channel or
     ///   colour, assign the same type and association to distinct
     ///   channels without an unspecified field, or give a colour two
-    ///   opacity channels, of either kind, its own or the whole image's.
-    ///   See I.5.3.6.
+    ///   opacity channels, of either kind, its own or the whole image's;
+    ///   give a type Table I.16 reserves (of which T.814 Table D.4 gives a
+    ///   JPH file 3), or associate a channel with a colour the colour
+    ///   space lacks, where the decoder knows it (Tables I.17 and I.18);
+    ///   only restate the colours in their order, where the box "shall not
+    ///   exist"; hold no description, or bytes past them (Table I.19); or,
+    ///   in a JPH file without a colour specification, describe a colour
+    ///   channel (T.814 D.2). See I.5.3.6.
     /// - The first colour specification gives sRGB, greyscale or sYCC, and
     ///   a colour channel carries signed values, which none of them takes
     ///   (Table I.10). The colour specification box is named.
