@@ -1,7 +1,7 @@
 //! `pnj2k decode`: a JPEG 2000 file to PNG, PGM, PPM or PAM.
 
 use std::ffi::OsString;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -26,9 +26,10 @@ pub(crate) struct DecodeArgs {
     /// up.
     #[arg(long, value_name = "N", default_value_t = 0)]
     reduce: u8,
-    /// Decode at most N quality layers.
+    /// Decode at most N quality layers, N at least 1; by default, all of
+    /// them.
     #[arg(long, value_name = "N")]
-    layers: Option<u16>,
+    layers: Option<NonZeroU16>,
     /// Decode only components A to B, B excluded (0..3 is components 0, 1
     /// and 2), or component A alone.
     #[arg(long, value_name = "A..B", value_parser = parse_components)]
@@ -124,7 +125,7 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<(), Failure> {
         req = req.executor(&executor);
     }
     if let Some(layers) = args.layers {
-        req = req.layers(layers);
+        req = req.layers(layers.get());
     }
     if let Some(range) = &args.components {
         req = req.components(range.clone());

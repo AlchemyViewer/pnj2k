@@ -606,6 +606,8 @@ fn bad_arguments_fail_with_exit_code_2() {
         &["decode", j, "-o", png, "--threads", "0"],
         &["decode", j, "-o", png, "--threads", "many"],
         &["decode", j, "-o", png, "--fixed-point"],
+        // 0 is every layer in C and none in Rust: neither is taken.
+        &["decode", j, "-o", png, "--layers", "0"],
         &["encode", i, "-o", "o.j2c", "--threads", "0"],
         &["encode", i, "-o", "o.j2c", "--threads", "many"],
         &["encode", i, "-o", "o.j2c", "--rate", "0"],

@@ -1416,6 +1416,8 @@ typedef struct pnj2k_decode_params {
   uint32_t flags;
   /**
    * The most quality layers to decode; 0 for all.
+   *
+   * Not as Rust's `DecodeRequest::layers`, where 0 decodes none.
    */
   uint32_t layers;
   /**

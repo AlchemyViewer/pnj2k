@@ -152,6 +152,10 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// Decodes at most `layers` quality layers.
+    ///
+    /// 0 decodes none: every coefficient is zero, as where a codestream
+    /// holds no packet data, and each sample is its component's middle
+    /// value. Leave it unset for every layer.
     #[must_use]
     pub fn layers(mut self, layers: u16) -> Self {
         self.layers = Some(layers);

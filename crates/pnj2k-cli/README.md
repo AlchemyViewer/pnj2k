@@ -95,7 +95,9 @@ Options:
 
 - `--reduce N` discards N resolution levels: each side is halved N times,
   rounding up.
-- `--layers N` decodes at most N quality layers.
+- `--layers N` decodes at most N quality layers, N at least 1; by
+  default, all of them. `--layers 0` is a usage error: 0 means every layer
+  to the C API and none to the library's `DecodeRequest::layers`.
 - `--components A..B` decodes components A to B, B excluded, so `0..3` is
   components 0, 1 and 2; `--components A` decodes component A alone.
 - `--format 8` or `--format 16` sets the bits per sample of the output. By

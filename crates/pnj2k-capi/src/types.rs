@@ -535,6 +535,8 @@ pub struct pnj2k_decode_params {
     /// Any other bit, an encode flag's included, is `PNJ2K_INVALID_ARGUMENT`.
     pub flags: u32,
     /// The most quality layers to decode; 0 for all.
+    ///
+    /// Not as Rust's `DecodeRequest::layers`, where 0 decodes none.
     pub layers: u32,
     /// The left column of the rectangle to decode.
     ///

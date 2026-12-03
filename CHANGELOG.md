@@ -498,10 +498,11 @@ as written.
   bits, flags, colour specifications and resolutions among it) and reach,
   as text or JSON, with optional layer ends.
 - `pnj2k decode`, to PNG, PGM, PPM, PNM or PAM at 8 or 16 bits per sample,
-  with a reduction, a layer count, a component range, strict mode,
-  floating point (`--floating-point`), conversion to sRGB (`--srgb`) and
-  upsampling (`--upsample`), on every core unless `--threads` says
-  otherwise.
+  with a reduction, a layer count (at least 1: 0, which is every layer to
+  the C API and none to `DecodeRequest::layers`, is a usage error), a
+  component range, strict mode, floating point (`--floating-point`),
+  conversion to sRGB (`--srgb`) and upsampling (`--upsample`), on every
+  core unless `--threads` says otherwise.
 - `pnj2k encode`, from PNG, PGM, PPM or PAM images of 8 or 16 bits per
   sample, or PGX components, to codestreams or JP2 files, with Part 1's
   defaults or Second Life's upload profile (`--second-life`) and every
