@@ -690,18 +690,20 @@ fn jp2_boxes_that_disagree_with_the_codestream_are_warned_of() {
             }
         );
     }
-    // A component mapping of a reserved type, read as direct use.
+    // A component mapping of a reserved type, read as direct use, beside
+    // a palette of one 8-bit entry.
+    let pclr = jp2_box(b"pclr", &[0, 1, 1, 7, 0]);
     let reserved = jp2_box(b"cmap", &[0, 0, 2, 0]);
     let f = jp2_file(&[
         file_type(),
-        header(&[ihdr.clone(), colr.clone(), reserved]),
+        header(&[ihdr.clone(), colr.clone(), pclr.clone(), reserved]),
         jp2_box(b"jp2c", &cs),
     ]);
     assert_eq!(
         jp2_warning(&f),
         Warning::InvalidBox {
             kind: *b"cmap",
-            offset: at + ihdr.len() + colr.len()
+            offset: at + ihdr.len() + colr.len() + pclr.len()
         }
     );
     assert_eq!(

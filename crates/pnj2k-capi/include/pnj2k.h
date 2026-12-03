@@ -680,7 +680,8 @@ typedef enum pnj2k_warning_kind {
    * not SIZ's; a component mapping box with a reserved mapping type, read
    * as direct use, or that names a component or palette column the file
    * does not have, which a decode into pixels refuses with
-   * `PNJ2K_INVALID_DATA`; or a channel definition box that names a channel
+   * `PNJ2K_INVALID_DATA`, or in a header box with no palette box, which
+   * is ignored; or a channel definition box that names a channel
    * the image does not have, leaves one out, gives a colour no channel, or
    * gives two channels one type and association or a colour two opacity
    * channels (I.5.3.6), or makes a channel of

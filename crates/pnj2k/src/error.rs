@@ -413,7 +413,9 @@ pub enum Warning {
     /// A box a JP2 file must hold is missing (T.800 I.2.2 and I.5).
     ///
     /// It is the file type box, the header box, or the header box's image
-    /// header or colour specification box. The file is read without it.
+    /// header or colour specification box, or its component mapping box
+    /// where it holds a palette box (I.5.3.4), whose palette is then
+    /// ignored. The file is read without it.
     MissingBox {
         /// The box's type, such as `*b"ftyp"`.
         kind: [u8; 4],
@@ -438,6 +440,8 @@ pub enum Warning {
     ///   The decoder uses SIZ. See T.800 I.5.3.1.
     /// - The component mapping uses a reserved type above 1. The decoder
     ///   treats it as direct use. See Table I.14.
+    /// - A component mapping box lies in a header box without a palette
+    ///   box, which I.5.3.5 does not allow. The decoder ignores it.
     /// - The mapping names a missing component or palette column. Pixel
     ///   decoding returns [`Error::Invalid`] when applying that mapping.
     /// - Channel definitions name a missing channel, omit a channel or

@@ -147,10 +147,11 @@ as written.
   file's palette and channel definitions. Boxes a JP2 file lacks or holds
   out of place are warned of (`Warning::MissingBox`,
   `Warning::MisplacedBox`; `PNJ2K_WARNING_MISSING_BOX` and
-  `PNJ2K_WARNING_MISPLACED_BOX` in C), and a header box after the
-  codestream box is read. An image header box whose size or component
-  count is not SIZ's, a component mapping box of a reserved type or that
-  names a component or palette column the file does not have, a channel
+  `PNJ2K_WARNING_MISPLACED_BOX` in C), a palette box without a component
+  mapping box among them, and a header box after the codestream box is
+  read. An image header box whose size or component count is not SIZ's,
+  a component mapping box of a reserved type, without a palette box, or
+  that names a component or palette column the file does not have, a channel
   definition box that T.800 I.5.3.6 does not allow, and a colour
   specification of sRGB, greyscale or sYCC over signed colour channels
   (Table I.10), or channel definitions of signed opacity (Table I.16) or

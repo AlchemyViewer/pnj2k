@@ -775,6 +775,16 @@ fn read_header(
     if !(colour_box || jph && h.colourspace_unknown) {
         w.push(Warning::MissingBox { kind: COLR })?;
     }
+    // A palette box and a component mapping box come together, or neither
+    // comes (I.5.3.4, I.5.3.5). Either alone is ignored.
+    if h.palette.is_some() && places.cmap.is_none() {
+        w.push(Warning::MissingBox { kind: CMAP })?;
+    }
+    if let Some(offset) = places.cmap
+        && h.palette.is_none()
+    {
+        w.push(Warning::InvalidBox { kind: CMAP, offset })?;
+    }
     Ok((h, places))
 }
 
@@ -1668,6 +1678,52 @@ mod tests {
             let c = colours[usize::from(src[0])];
             assert_eq!(got, [c[0], c[1], c[2], src[1]], "pixel {i}");
         }
+    }
+
+    /// "If the JP2 Header box contains a Palette box, then it shall also
+    /// contain a Component Mapping box. If the JP2 Header box does not
+    /// contain a Palette box, then it shall not contain a Component
+    /// Mapping box" (T.800 I.5.3.4, I.5.3.5). A palette alone is warned of
+    /// as a missing component mapping box (`MissingBox`), and a component
+    /// mapping alone as invalid (`InvalidBox`, of that box), and strict
+    /// mode refuses each; leniently the box alone is ignored, and the
+    /// components are the channels.
+    #[test]
+    fn a_palette_and_a_component_mapping_come_together() {
+        let decoded = |f: &[u8]| {
+            let cs = crate::Codestream::parse(f, Mode::Lenient).unwrap();
+            let img = crate::Decoder::new()
+                .decode(&cs, f, &crate::DecodeRequest::new())
+                .unwrap();
+            (img.format(), img.as_u8().unwrap().to_vec())
+        };
+        let px = samples(1);
+        let cs = lossless(&px, 8, 1);
+        // Two entries of three 8-bit columns.
+        let pclr = boxed(b"pclr", &[0, 2, 3, 7, 7, 7, 10, 20, 30, 40, 50, 60]);
+        let cmap = boxed(b"cmap", &[0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2]);
+        let grey = boxed(b"colr", &GREYSCALE);
+        let f = jp2(&[ihdr(1), grey.clone(), pclr.clone()], &cs);
+        let missing = Warning::MissingBox { kind: CMAP };
+        assert_eq!(warned(&f), (vec![missing], true));
+        assert_eq!(decoded(&f), (crate::decode::PixelFormat::Gray8, px));
+        // Together, in either order, they parse strictly.
+        let srgb = boxed(b"colr", &SRGB);
+        for boxes in [[pclr.clone(), cmap.clone()], [cmap, pclr]] {
+            let f = jp2(&[&[ihdr(1), srgb.clone()][..], &boxes].concat(), &cs);
+            strict(&f);
+        }
+        // A mapping alone, which would reverse three components.
+        let px = samples(3);
+        let cs = lossless(&px, 8, 3);
+        let reverse = boxed(b"cmap", &[0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let f = jp2(&[ihdr(3), srgb, reverse], &cs);
+        let invalid = Warning::InvalidBox {
+            kind: CMAP,
+            offset: f.windows(4).position(|w| w == b"cmap").unwrap() - 4,
+        };
+        assert_eq!(warned(&f), (vec![invalid], true));
+        assert_eq!(decoded(&f), (crate::decode::PixelFormat::Rgb8, px));
     }
 
     /// T.800 I.5.2: a reader reads a file whatever its minor version, and

@@ -436,8 +436,10 @@ In lenient mode:
 ### JP2 boxes
 
 - **Missing boxes.** A file with no file type box, no header box, or a
-  header box without an image header box or a colour specification box
-  is read without it (`Warning::MissingBox`, naming the box's type).
+  header box without an image header box or a colour specification box,
+  or with a palette box but no component mapping box (I.5.3.4), is read
+  without it, the palette ignored (`Warning::MissingBox`, naming the
+  box's type).
 - **Boxes out of place.** A file type box that does not follow the
   signature, a header box after the codestream box where none comes
   before it, and an image header box that is not its header box's first
@@ -452,7 +454,9 @@ In lenient mode:
   height, width or component count is not that of SIZ's image (I.5.3.1),
   a component mapping box with a mapping type Table I.14 reserves (MTYP
   past 1), read as direct use, or that names a component the codestream
-  does not have or a column the palette does not have (I.5.3.5), a
+  does not have or a column the palette does not have (I.5.3.5), or in a
+  header box with no palette box, which I.5.3.5 does not allow and
+  which is ignored, a
   channel definition box that I.5.3.6 does not allow or that makes a
   channel of signed values opacity, which Table I.16 has come of
   unsigned components alone, and a first colour
