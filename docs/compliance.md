@@ -348,7 +348,14 @@ holds them. They split long series at different places: the encoder's
 PLT segments hold 65,000 bytes of lengths at most and its PLM never
 splits a tile-part's lengths, while the transcoder's fill each segment
 and may carry a tile-part's lengths on into the next, which A.7.2
-allows.
+allows. The HT packets are the transcoder's own too, beside the
+encoder's: `one_layer_packets_are_the_ht_encoders` holds a one-layer
+transcode of a lossless Part 1 encode to the HT encode of the same image
+and parameters, tile-part for tile-part, byte for byte, over five
+levels, small code-blocks with precincts and tiles, and SOP and EPH with
+vertically causal contexts. Packets of several HT sets, which the
+encoder sizes by its own allocation, are held to the decoder alone, as
+every transcode test decodes them.
 
 T.814 8.8 lets a transcoding drop the fewest passes that keep its HT
 cleanup magnitudes within the bound CAP declares, which is how T.803's

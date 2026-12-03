@@ -1146,6 +1146,56 @@ fn what_a_transcode_writes_counts_against_the_decoded_bytes_limit() {
     assert!(compared >= 15, "{compared}");
 }
 
+/// The transcoder's HT packets are the encoder's: a lossless Part 1
+/// encode of one layer, transcoded to one layer, holds in every tile-part
+/// the bytes an HT encode of the same image and parameters holds, the
+/// code-blocks' HT sets coded from the same magnitudes, and each packet
+/// header's inclusion, zero bit-planes, passes, Lblock and lengths written
+/// alike (T.800 B.10, T.814 B.2 and B.3).
+#[test]
+fn one_layer_packets_are_the_ht_encoders() {
+    let cases = [
+        (
+            "five levels",
+            EncodeParams::builder().reversible(true),
+            BlockStyle::default(),
+            (96, 80, 3),
+        ),
+        (
+            "small blocks, precincts and tiles",
+            EncodeParams::builder()
+                .reversible(true)
+                .levels(2)
+                .code_blocks(16, 8)
+                .precincts(&[(5, 5), (4, 4), (4, 3)])
+                .tiles(Tiles::new(48, 40)),
+            BlockStyle::default(),
+            (100, 72, 1),
+        ),
+        (
+            "SOP, EPH and vertically causal contexts",
+            EncodeParams::builder()
+                .reversible(true)
+                .levels(3)
+                .markers(Markers::SOP | Markers::EPH),
+            BlockStyle::VERTICALLY_CAUSAL,
+            (64, 64, 4),
+        ),
+    ];
+    for (what, params, style, (w, h, channels)) in cases {
+        let part1 = params.clone().block_style(style).build().unwrap();
+        let part1 = encode(part1, w, h, channels, 9);
+        let ht = params.block_style(style | BlockStyle::HT).build().unwrap();
+        let ht = encode(ht, w, h, channels, 9);
+        let (ours, _) = transcode(&part1, TranscodeParams::new()).unwrap();
+        let (ours, theirs) = (take_apart(&ours), take_apart(&ht));
+        assert_eq!(ours.parts.len(), theirs.parts.len(), "{what}");
+        for (i, (a, b)) in ours.parts.iter().zip(&theirs.parts).enumerate() {
+            assert!(a.body == b.body, "{what}: tile-part {i}");
+        }
+    }
+}
+
 /// Where marker segment `code` starts, walking the segments from `from`,
 /// each by its length.
 fn segment_at(bytes: &[u8], mut from: usize, code: u16) -> usize {
