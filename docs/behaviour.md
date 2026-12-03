@@ -114,9 +114,14 @@ each code-block.
 
 A codestream cut anywhere after its main header decodes, in lenient mode,
 to the best image its whole packets give. The main header must be whole:
-data that ends inside it is `Error::Truncated`. It may end anywhere after
-that, even before the first tile-part, which decodes to an image of every
-component's mid-level (zero coefficients). A JP2 file that ends before its
+data that ends inside it is `Error::Truncated`, whatever the segment it
+ends in holds. Packed packet headers, registration offsets, quantisation
+steps and comments hold byte pairs that read as markers, so a segment
+whose length runs past the data is taken for one the data cuts short,
+and its bytes are not searched for the next marker (below). The data may
+end anywhere after the main header, even before the first tile-part,
+which decodes to an image of every component's mid-level (zero
+coefficients). A JP2 file that ends before its
 codestream box, or between boxes with none of them a codestream box, is
 `Error::Truncated` too, since a longer file could go on. A main header
 that ends where a whole codestream box does is not truncated: no longer
@@ -312,12 +317,17 @@ In lenient mode:
 - **Marker segment lengths.** In a main header, a segment whose length ends
   neither on a marker nor at the end of the data is taken to run to the
   next valid marker found by searching forward; where there is none, the
-  main header ends with the data. In a tile-part header, a length that ends
-  on bytes that are not a marker is searched past the same way. An SOT
-  segment whose length is not 10 is skipped to the next SOT or EOC marker.
-  A segment whose length counts bytes past its last field (SIZ longer than
-  38 + 3 Csiz, or bytes after a COD, COC, QCD, QCC, RGN or POC segment's
-  fields) has them ignored. Each is `Warning::BadSegmentLength`.
+  main header ends with the data. A length that runs past the end of the
+  data is wrong, and searched past the same way, only where the codestream
+  ends with the data: in a codestream box that is whole, or with an EOC
+  marker on which the last tile-part's length (Psot) lands, or before
+  which it is 0. Elsewhere the data may be a prefix, and is
+  `Error::Truncated` (Truncation, above). In a tile-part header, a length
+  that ends on bytes that are not a marker is searched past the same way.
+  An SOT segment whose length is not 10 is skipped to the next SOT or EOC
+  marker. A segment whose length counts bytes past its last field (SIZ
+  longer than 38 + 3 Csiz, or bytes after a COD, COC, QCD, QCC, RGN or POC
+  segment's fields) has them ignored. Each is `Warning::BadSegmentLength`.
 - **Damaged tile-part headers.** A tile-part header segment that runs past
   its tile-part or the data, or has a length below 2
   (`Warning::SegmentOverrun`), or holds a value T.800 does not allow, such

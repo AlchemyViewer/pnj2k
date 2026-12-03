@@ -148,6 +148,15 @@ as written.
   it spanned are read as tile-parts, where they were taken for its packet
   data without a word. An SOP marker segment's packet number that makes
   an SOT or EOC code with the byte after it no longer ends a tile-part.
+- A prefix that ends inside a main header marker segment is
+  `Error::Truncated`, as `Codestream::parse` says, whatever byte pairs
+  that read as markers the segment holds. Packed packet headers,
+  registration offsets, quantisation steps and comments hold them, and
+  such a prefix was read as a segment of wrong length, parsing with a
+  garbled main header or failing with `Error::Invalid`. A length that
+  runs past the data is taken for a wrong one only where the codestream
+  ends with the data: in a codestream box that is whole, or with an EOC
+  marker on which the last tile-part's length lands.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or

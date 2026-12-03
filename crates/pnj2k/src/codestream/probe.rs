@@ -140,13 +140,20 @@ pub fn probe_with_limits(data: &[u8], limits: Limits) -> Result<Info, Error> {
         start_of_codestream(data)?;
         (0, data.len(), false, false)
     };
-    main_header_info(&data[..end], start, jp2, &limits)
+    main_header_info(&data[..end], start, jp2, whole, &limits)
         .map_err(|e| super::unextendable(e, whole, start))
 }
 
 /// What the main header of the codestream at `start`, which `data` ends
-/// with, says of it.
-fn main_header_info(data: &[u8], start: usize, jp2: bool, limits: &Limits) -> Result<Info, Error> {
+/// with, says of it; the data ends where the codestream box does where
+/// `whole`.
+fn main_header_info(
+    data: &[u8],
+    start: usize,
+    jp2: bool,
+    whole: bool,
+    limits: &Limits,
+) -> Result<Info, Error> {
     match u16_at(data, start) {
         Some(SOC) => {}
         None => return Err(Error::Truncated),
@@ -163,7 +170,7 @@ fn main_header_info(data: &[u8], start: usize, jp2: bool, limits: &Limits) -> Re
             });
         }
     }
-    let mut header = MainHeader::new(data, data.len(), pos);
+    let mut header = MainHeader::new(data, data.len(), pos, whole);
     let (body, _) = header.segment()?;
     let siz = check_siz(body, pos, limits)?;
     let (mut components, mut precision, mut signed, mut subsampled) = (0, 0, false, false);

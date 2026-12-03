@@ -23,7 +23,12 @@
 //!   marker in a tile-part header ends that header instead.
 //! - A main header segment whose length ends neither on a marker nor at the
 //!   end of the data runs to the next marker valid there, found by
-//!   searching forward ([`Warning::BadSegmentLength`]).
+//!   searching forward ([`Warning::BadSegmentLength`]). One whose length
+//!   runs past the end of the data is a prefix cut short
+//!   ([`Error::Truncated`]), whatever byte pairs that look like markers it
+//!   holds, unless the codestream ends with the data: in a codestream box
+//!   that is whole, or with an EOC marker on which the last tile-part's
+//!   length lands. Only there is such a length wrong, and searched past.
 //! - A tile-part whose length (Psot) runs past the data is read to the end,
 //!   as a truncated tile-part. One whose length lands neither on an SOT nor
 //!   on an EOC marker, or is zero before the last tile-part, ends at the
@@ -1048,6 +1053,12 @@ fn skip_unexpected(
 struct MainHeader<'a> {
     data: &'a [u8],
     end: usize,
+    /// Whether the codestream lies in a codestream box that is whole, and
+    /// so ends at `end`: a marker segment that runs past it has a wrong
+    /// length. Otherwise the data may be a prefix that ends inside the
+    /// segment, which a longer one holds the rest of, unless it ends as a
+    /// codestream does ([`ends_whole`](Self::ends_whole)).
+    whole: bool,
     /// Where the next marker starts.
     pos: usize,
 }
@@ -1072,8 +1083,15 @@ enum Marker<'a> {
 }
 
 impl<'a> MainHeader<'a> {
-    fn new(data: &'a [u8], end: usize, pos: usize) -> Self {
-        Self { data, end, pos }
+    /// The walk of the main header that starts at `pos` and ends by
+    /// `end`, the end of a codestream box that is whole where `whole`.
+    fn new(data: &'a [u8], end: usize, pos: usize, whole: bool) -> Self {
+        Self {
+            data,
+            end,
+            whole,
+            pos,
+        }
     }
 
     fn code(&self, pos: usize) -> Option<u16> {
@@ -1115,6 +1133,11 @@ impl<'a> MainHeader<'a> {
             if let Some(capability) = part2_capability(code) {
                 return Err(Error::Unsupported(capability));
             }
+            // A prefix that ends inside the segment, or its length, holds
+            // too little to tell where it ends.
+            if code >= 0xFF00 && self.runs_past(pos) && !self.ends_whole(pos) {
+                return Err(Error::Truncated);
+            }
             self.pos = skip_unexpected(self.data, pos, self.end, code, met_in_main_header);
             return Ok(Marker::Unexpected { code, pos });
         }
@@ -1130,9 +1153,17 @@ impl<'a> MainHeader<'a> {
     /// length is kept; if it ends on bytes that are not a marker, nothing
     /// after it is read, and the main header ends with the data.
     ///
+    /// A length that runs past the end of the data is wrong only where the
+    /// codestream ends with the data ([`ends_whole`](Self::ends_whole)).
+    /// Otherwise the data may be a prefix that ends inside the segment, and
+    /// its bytes are not searched: packed packet headers, registration
+    /// offsets, quantisation steps and comments hold byte pairs a marker
+    /// begins with.
+    ///
     /// # Errors
     ///
-    /// [`Error::Truncated`] where the segment runs past the data, and
+    /// [`Error::Truncated`] where the segment runs past the data that may
+    /// be a prefix, or past the data and any marker after it, and
     /// [`Error::Invalid`] for a length under 2.
     fn segment(&mut self) -> Result<(&'a [u8], bool), Error> {
         let pos = self.pos;
@@ -1147,6 +1178,9 @@ impl<'a> MainHeader<'a> {
         }
         let mut next = pos + 2 + usize::from(len);
         let mut bad_length = false;
+        if next > self.end && !self.ends_whole(pos) {
+            return Err(Error::Truncated);
+        }
         if next > self.end || !self.lands(next) {
             match search(self.data, pos + 4, self.end, valid_in_main_header) {
                 // The length was right, and the damage lies after it.
@@ -1173,7 +1207,7 @@ impl<'a> MainHeader<'a> {
             // one ends.
             let mut from = pos + 4;
             while let Some(f) = search(self.data, from, next, valid_in_main_header) {
-                if self.lands(f) {
+                if self.lands_where(f, false) {
                     bad_length = true;
                     next = f;
                     break;
@@ -1194,7 +1228,17 @@ impl<'a> MainHeader<'a> {
     /// 0xFF3F), lands only where the marker after it would; past
     /// [`LENGTHLESS_RUN`] of them, it does not, so that a long run costs
     /// each segment that ends in it a bounded look.
-    fn lands(&self, mut at: usize) -> bool {
+    ///
+    /// A marker segment there whose length runs past the data lands where
+    /// the data may be a prefix, which a longer one holds the rest of, and
+    /// is read in turn; not in a codestream box that is whole.
+    fn lands(&self, at: usize) -> bool {
+        self.lands_where(at, !self.whole)
+    }
+
+    /// [`lands`](Self::lands), a marker segment at `at` whose length runs
+    /// past the data landing where `cut`.
+    fn lands_where(&self, mut at: usize, cut: bool) -> bool {
         let (data, end) = (self.data, self.end);
         let Some(mut code) = self.code(at) else {
             return true;
@@ -1231,8 +1275,45 @@ impl<'a> MainHeader<'a> {
         };
         let after = at + 2 + usize::from(len);
         len >= 2
-            && after <= end
-            && (after + 2 > end || u16_at(data, after).is_some_and(|c| c >= 0xFF30))
+            && if after > end {
+                cut
+            } else {
+                after + 2 > end || u16_at(data, after).is_some_and(|c| c >= 0xFF30)
+            }
+    }
+
+    /// Whether the codestream ends with the data, so that a marker segment
+    /// at `pos` that runs past the data has a wrong length: it lies in a
+    /// codestream box that is whole, or the data ends with an EOC marker
+    /// on which the length (Psot) of the last tile-part, after the segment,
+    /// lands, or is 0. Packet data holds no SOT marker (but in an SOP
+    /// marker segment's packet number), so the last tile-part's begins at
+    /// the last SOT code before EOC. A prefix that ends inside a segment
+    /// holds no tile-part, but by chance.
+    fn ends_whole(&self, pos: usize) -> bool {
+        if self.whole {
+            return true;
+        }
+        let (data, end) = (self.data, self.end);
+        let Some(eoc) = end.checked_sub(2).filter(|&e| u16_at(data, e) == Some(EOC)) else {
+            return false;
+        };
+        let last = (pos + 4..eoc.saturating_sub(1))
+            .rev()
+            .find(|&i| data[i] == 0xFF && data[i + 1] == 0x90 && !in_packet_number(data, i));
+        last.is_some_and(|sot| {
+            sot + 12 <= eoc
+                && u16_at(data, sot + 2) == Some(10)
+                && u32_at(data, sot + 6).is_some_and(|psot| psot == 0 || psot as usize == eoc - sot)
+        })
+    }
+
+    /// Whether the marker segment at `pos` runs past the data, or the data
+    /// ends inside its length.
+    fn runs_past(&self, pos: usize) -> bool {
+        u16_at(self.data, pos + 2)
+            .filter(|_| pos + 4 <= self.end)
+            .is_none_or(|len| pos + 2 + usize::from(len) > self.end)
     }
 }
 
@@ -1484,7 +1565,7 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        let mut header = MainHeader::new(data, end, pos);
+        let mut header = MainHeader::new(data, end, pos, self.whole);
         let (body, bad_length) = header.segment()?;
         if bad_length {
             self.w.push(Warning::BadSegmentLength {

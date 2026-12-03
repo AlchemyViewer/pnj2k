@@ -1088,6 +1088,146 @@ fn a_main_header_segment_with_a_wrong_length_ends_at_the_next_marker() {
     }
 }
 
+/// A main header segment whose length runs past the end of the data is
+/// wrong only where the codestream ends with the data: in a codestream box
+/// that is whole, or with an EOC marker the last tile-part's length lands
+/// on. Data that ends otherwise may be a prefix cut inside the segment,
+/// with an EOC code in it too.
+#[test]
+fn a_length_past_the_data_is_wrong_only_where_the_codestream_ends() {
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+    seg(&mut b, markers::COD, &COD);
+    // A comment holding six bytes, whose length counts 256 more.
+    b.extend_from_slice(&[0xFF, 0x64, 0x01, 0x06, 0, 1, b'h', b'i']);
+    seg(&mut b, markers::QCD, &QCD);
+    let b = [b, tile_part(0, &[], &[0, 0], None)].concat();
+    let wrong = |cs: Codestream| {
+        let w = cs.warnings();
+        assert!(
+            matches!(w[0], Warning::BadSegmentLength { code: COM, .. }),
+            "{w:?}"
+        );
+        assert_eq!(cs.tile_parts.len(), 1);
+    };
+    wrong(lenient(&eoc(b.clone())));
+    assert_eq!(lenient_err(&b), Error::Truncated);
+    assert_eq!(probe(&b).unwrap().width, 8);
+    // A tile-part of length 0 runs to EOC.
+    let mut zero = eoc(b.clone());
+    let sot = zero.len() - 2 - 16;
+    zero[sot + 6..sot + 10].fill(0);
+    wrong(lenient(&zero));
+    // A tile-part whose length does not land on EOC: no SOT before it,
+    // but a code in a comment.
+    let mut early = eoc(b.clone());
+    early[sot + 9] -= 1;
+    assert_eq!(lenient_err(&early), Error::Truncated);
+    // A prefix that ends inside the comment, after an SOT code and an EOC
+    // code it holds.
+    let com = 2 + 43 + 14;
+    let cut = [&b[..com + 8], &[0xFF, 0x90, 0, 10, 0xFF, 0xD9]].concat();
+    assert_eq!(lenient_err(&cut), Error::Truncated);
+    let file = jp2_file(&[
+        file_type(),
+        header(&[jp2_box(b"ihdr", &IHDR), jp2_box(b"colr", &GREY)]),
+        jp2_box(b"jp2c", &b),
+    ]);
+    wrong(lenient(&file));
+    assert_eq!(lenient_err(&file[..file.len() - 1]), Error::Truncated);
+}
+
+/// A codestream whose main header segments hold byte pairs a marker
+/// begins with, as T.803's do: expounded quantisation steps (0xFF57), a
+/// registration offset of 0xFF90 (`p0_03`), a binary comment of markers'
+/// codes, EOC's among them (`p0_03`), and packed packet headers (`p1_03`,
+/// `ds1_ht_03_b12`), bit-stuffed so that 0xFF is followed by 0x00 to
+/// 0x7F. And where its SOT marker starts.
+fn marker_like_main_header() -> (Vec<u8>, usize) {
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+    // The 9/7, one level.
+    seg(&mut b, markers::COD, &[0, 0, 0, 1, 0, 1, 4, 4, 0, 0]);
+    // Expounded, one guard bit; the steps' bytes hold 0xFF 0x57.
+    let mut qcd = vec![0x22];
+    for (e, m) in [(8u16, 0x0FFu16), (10, 0x7A0), (10, 0x100), (11, 0x200)] {
+        qcd.extend_from_slice(&(e << 11 | m).to_be_bytes());
+    }
+    seg(&mut b, markers::QCD, &qcd);
+    seg(&mut b, CRG, &[0xFF, 0x90, 0x7F, 0x2E]);
+    let mut com = vec![0, 0];
+    com.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 0]);
+    com.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 14, 0, 1]);
+    com.extend_from_slice(&[0xFF, 0x64, 0, 5, 0, 1, b'x', 0xFF, 0xD9, b'y']);
+    seg(&mut b, COM, &com);
+    let headers = [0xFF, 0x5F, 0, 0x2A, 0xFF, 0x52, 0xFF, 0x64, 0x13];
+    let mut ppm = vec![0];
+    ppm.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+    ppm.extend_from_slice(&headers);
+    seg(&mut b, PPM, &ppm);
+    let sot = b.len();
+    (eoc([b, tile_part(0, &[], &[0x55; 6], None)].concat()), sot)
+}
+
+/// Where each marker of the main header `header`, from SIZ, starts; and
+/// where the header ends.
+fn segment_starts(header: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut pos = 2;
+    while pos + 4 <= header.len() {
+        starts.push(pos);
+        pos += 2 + usize::from(u16::from_be_bytes([header[pos + 2], header[pos + 3]]));
+    }
+    starts.push(header.len());
+    starts
+}
+
+/// A prefix that ends inside a main header segment is truncated in either
+/// mode, whatever byte pairs a marker begins with the segment holds: a
+/// longer prefix holds the rest of it. So is one that ends inside the
+/// length of the segment after it. A probe of one is truncated before COD
+/// ends and reads what the whole codestream's does after.
+#[test]
+fn a_prefix_ending_inside_a_main_header_segment_is_truncated() {
+    let (b, sot) = marker_like_main_header();
+    let whole = strict(&b);
+    assert_eq!(whole.registration(), [(0xFF90, 0x7F2E)]);
+    let info = probe(&b).unwrap();
+    let cod_end = 2 + 43 + 14;
+    let starts = segment_starts(&b[..sot]);
+    for cut in 0..sot {
+        // Where the data ends between segments, or inside a marker.
+        if starts.iter().any(|&s| cut == s || cut == s + 1) {
+            continue;
+        }
+        for mode in [Mode::Lenient, Mode::Strict] {
+            assert_eq!(
+                Codestream::parse(&b[..cut], mode).map(|cs| cs.warnings().to_vec()),
+                Err(Error::Truncated),
+                "cut at {cut} in {mode:?}"
+            );
+        }
+        let want = if cut < cod_end {
+            Err(Error::Truncated)
+        } else {
+            Ok(info)
+        };
+        assert_eq!(probe(&b[..cut]), want, "probe cut at {cut}");
+    }
+    // An unknown segment the data cuts short is truncated too.
+    let mut b = main_header(1);
+    let at = b.len();
+    seg(&mut b, 0xFF67, &[0xFF, 0x52, 0, 12, 0xFF, 0x90, 0, 10]);
+    let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+    assert!(matches!(
+        lenient(&b).warnings(),
+        [Warning::UnknownMarker { code: 0xFF67, .. }]
+    ));
+    for cut in at + 2..at + 12 {
+        assert_eq!(lenient_err(&b[..cut]), Error::Truncated, "cut at {cut}");
+    }
+}
+
 #[test]
 fn a_wrong_sot_length_is_a_bad_segment_length() {
     let mut s = tiny_codestream();
