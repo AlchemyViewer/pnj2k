@@ -76,7 +76,8 @@ fn content(v: u32) -> Result<Content, Fail> {
 /// copy of it, so `*alloc` itself need not outlive the call.
 ///
 /// Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
-/// function NULL). Free the encoder with `pnj2k_encoder_free`.
+/// function NULL), or after an internal error, a panic caught at the
+/// boundary. Free the encoder with `pnj2k_encoder_free`.
 ///
 /// # Safety
 ///

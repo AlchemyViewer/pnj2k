@@ -103,9 +103,19 @@
  * It applies to components of up to 8 bits.
  *
  * A decode runs it in 16-bit fixed point for them by default, which is
- * faster and within about a code value of floating point. An image's
- * alpha, the second component of two or the fourth of four, runs in
- * floating point either way, so that its 0 and 255 stay 0 and 255.
+ * faster and within about a code value of floating point. These run in
+ * floating point either way:
+ *
+ * - an image's alpha, the second component of two or the fourth of four,
+ *   so that its 0 and 255 stay 0 and 255;
+ * - a component the decode synthesises no level of, its lowest resolution
+ *   alone, where `reduce` discards all its levels;
+ * - every component of an image of 32 by 32 pixels or fewer at the
+ *   resolution decoded (a region of a larger image keeps fixed point);
+ * - planes of `PNJ2K_FLOAT_PLANES`.
+ *
+ * Floating point decodes the second and third no slower, and fixed point
+ * put up to three of their samples in a hundred a code value from it.
  */
 #define PNJ2K_FLOATING_POINT 2
 
@@ -2839,7 +2849,8 @@ pnj2k_status pnj2k_codestream_decode_planes(struct pnj2k_decoder *dec,
  * `*alloc` itself need not outlive the call.
  *
  * Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
- * function NULL). Free the decoder with `pnj2k_decoder_free`.
+ * function NULL), or after an internal error, a panic caught at the
+ * boundary. Free the decoder with `pnj2k_decoder_free`.
  *
  * # Safety
  *
@@ -2928,8 +2939,8 @@ pnj2k_status pnj2k_decoder_reach(const struct pnj2k_decoder *dec, struct pnj2k_r
 /**
  * Makes a cancellation token, lowered.
  *
- * Never NULL; running out of memory aborts. Free it with
- * `pnj2k_cancel_free`.
+ * NULL only after an internal error, a panic caught at the boundary;
+ * running out of memory aborts. Free it with `pnj2k_cancel_free`.
  */
 struct pnj2k_cancel *pnj2k_cancel_new(void);
 
@@ -3042,8 +3053,10 @@ void pnj2k_image_free(struct pnj2k_image *image);
  * `PNJ2K_UPSAMPLE`. Samples of the reversible wavelet are exact, but for
  * those `PNJ2K_INTERPOLATE` makes between a component's own. The
  * irreversible wavelet of components of up to 8 bits runs in 16-bit fixed
- * point unless `PNJ2K_FLOATING_POINT` asks for floating point, but for an
- * image's alpha, which runs in floating point.
+ * point unless `PNJ2K_FLOATING_POINT` asks for floating point, but for
+ * those that flag's description names, an image's alpha, a component with
+ * no level synthesised and an image of 32 by 32 pixels or fewer among
+ * them, which run in floating point either way.
  * `*out` is set to the planes, or to NULL on every failure; free them with
  * `pnj2k_planes_free`.
  *
@@ -3102,7 +3115,8 @@ void pnj2k_planes_free(struct pnj2k_planes *planes);
  * copy of it, so `*alloc` itself need not outlive the call.
  *
  * Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
- * function NULL). Free the encoder with `pnj2k_encoder_free`.
+ * function NULL), or after an internal error, a panic caught at the
+ * boundary. Free the encoder with `pnj2k_encoder_free`.
  *
  * # Safety
  *
@@ -3255,8 +3269,8 @@ void pnj2k_buffer_free(struct pnj2k_buffer *buffer);
  * threads for each call, as a decoder does, and a call that finds them all
  * taken runs on its caller's thread.
  *
- * Never NULL; running out of memory aborts. Free it with
- * `pnj2k_pool_free`.
+ * NULL only after an internal error, a panic caught at the boundary;
+ * running out of memory aborts. Free it with `pnj2k_pool_free`.
  */
 struct pnj2k_pool *pnj2k_pool_new(uint32_t threads);
 

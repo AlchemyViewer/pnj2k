@@ -170,8 +170,8 @@ impl Executor for Share<'_> {
 /// threads for each call, as a decoder does, and a call that finds them all
 /// taken runs on its caller's thread.
 ///
-/// Never NULL; running out of memory aborts. Free it with
-/// `pnj2k_pool_free`.
+/// NULL only after an internal error, a panic caught at the boundary;
+/// running out of memory aborts. Free it with `pnj2k_pool_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pnj2k_pool_new(threads: u32) -> *mut pnj2k_pool {
     catch(|| {

@@ -154,7 +154,8 @@ impl Handle for pnj2k_decoder {
 /// `*alloc` itself need not outlive the call.
 ///
 /// Returns NULL where `alloc` is malformed (a wrong `struct_size`, either
-/// function NULL). Free the decoder with `pnj2k_decoder_free`.
+/// function NULL), or after an internal error, a panic caught at the
+/// boundary. Free the decoder with `pnj2k_decoder_free`.
 ///
 /// # Safety
 ///
@@ -442,8 +443,8 @@ pub struct pnj2k_cancel {
 
 /// Makes a cancellation token, lowered.
 ///
-/// Never NULL; running out of memory aborts. Free it with
-/// `pnj2k_cancel_free`.
+/// NULL only after an internal error, a panic caught at the boundary;
+/// running out of memory aborts. Free it with `pnj2k_cancel_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pnj2k_cancel_new() -> *mut pnj2k_cancel {
     catch(|| Box::into_raw(Box::<pnj2k_cancel>::default())).unwrap_or(ptr::null_mut())
@@ -1191,8 +1192,10 @@ pub(crate) unsafe fn decode_planes(
 /// `PNJ2K_UPSAMPLE`. Samples of the reversible wavelet are exact, but for
 /// those `PNJ2K_INTERPOLATE` makes between a component's own. The
 /// irreversible wavelet of components of up to 8 bits runs in 16-bit fixed
-/// point unless `PNJ2K_FLOATING_POINT` asks for floating point, but for an
-/// image's alpha, which runs in floating point.
+/// point unless `PNJ2K_FLOATING_POINT` asks for floating point, but for
+/// those that flag's description names, an image's alpha, a component with
+/// no level synthesised and an image of 32 by 32 pixels or fewer among
+/// them, which run in floating point either way.
 /// `*out` is set to the planes, or to NULL on every failure; free them with
 /// `pnj2k_planes_free`.
 ///

@@ -342,9 +342,19 @@ pub const PNJ2K_FLIP_ROWS: u32 = 1;
 /// It applies to components of up to 8 bits.
 ///
 /// A decode runs it in 16-bit fixed point for them by default, which is
-/// faster and within about a code value of floating point. An image's
-/// alpha, the second component of two or the fourth of four, runs in
-/// floating point either way, so that its 0 and 255 stay 0 and 255.
+/// faster and within about a code value of floating point. These run in
+/// floating point either way:
+///
+/// - an image's alpha, the second component of two or the fourth of four,
+///   so that its 0 and 255 stay 0 and 255;
+/// - a component the decode synthesises no level of, its lowest resolution
+///   alone, where `reduce` discards all its levels;
+/// - every component of an image of 32 by 32 pixels or fewer at the
+///   resolution decoded (a region of a larger image keeps fixed point);
+/// - planes of `PNJ2K_FLOAT_PLANES`.
+///
+/// Floating point decodes the second and third no slower, and fixed point
+/// put up to three of their samples in a hundred a code value from it.
 pub const PNJ2K_FLOATING_POINT: u32 = 2;
 
 /// `pnj2k_decode_params.flags`: gives planes floating-point samples,

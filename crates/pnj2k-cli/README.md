@@ -108,7 +108,9 @@ Options:
   fixed point a decode runs it in by default: slower, within about a code
   value of it, and what the tightest limits of ITU-T T.803 ask. An image's
   alpha, the second component of two or the fourth of four, runs in
-  floating point either way.
+  floating point either way, as do a component no level of which is
+  synthesised (its lowest resolution alone, where `--reduce` discards all
+  its levels) and an image of 32 by 32 pixels or fewer as decoded.
 - `--threads N` decodes on N threads. By default a decode takes as many as
   the machine runs at once; the image is the same on any number.
 - `--srgb` converts a JP2 file's colours to sRGB, and its grey to sRGB's
