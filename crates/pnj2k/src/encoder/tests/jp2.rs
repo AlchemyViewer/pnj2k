@@ -362,6 +362,74 @@ fn an_alpha_channel_dropped_takes_its_definition_with_it() {
     assert_eq!(header_of(&bytes).channels, defs);
 }
 
+/// An opaque alpha dropped from an image of a palette takes with it each
+/// channel the component mapping makes of it as it is, and their
+/// definitions, later channels taking their numbers: the file is the
+/// palette's colours alone. One the mapping looks up in the palette is
+/// refused, its samples being indices.
+#[test]
+fn an_alpha_dropped_takes_the_channels_a_mapping_makes_of_it() {
+    let (w, h) = (16u32, 16u32);
+    let px: Vec<u8> = (0..w * h).flat_map(|i| [(i % 4) as u8, 255]).collect();
+    let image = ImageRef::new(&px, w, h, (w * 2) as usize, 2);
+    let values: Vec<i64> = (0..4)
+        .flat_map(|e| [e * 60, 255 - e * 60, e * 20])
+        .collect();
+    let palette = Palette::new(&[(8, false); 3], values.clone());
+    let (pal, direct) = (ComponentMapping::palette, ComponentMapping::direct);
+    let def = ChannelDefinition::new;
+    let opacity = ChannelDefinition::OPACITY;
+    let encode = |drop: bool, mapping: &[ComponentMapping], defs: &[ChannelDefinition]| {
+        let jp2 = Jp2::new().palette(palette.clone(), mapping).channels(defs);
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .drop_opaque_alpha(drop)
+            .jp2(jp2)
+            .build()
+            .unwrap();
+        Encoder::new(params).encode(&image)
+    };
+    // Red, green and blue of the palette and then the alpha; and the alpha
+    // first, then blue, green and red.
+    let cases = [
+        (
+            [pal(0, 0), pal(0, 1), pal(0, 2), direct(1)],
+            vec![def(3, opacity, 0)],
+            vec![],
+        ),
+        (
+            [direct(1), pal(0, 2), pal(0, 1), pal(0, 0)],
+            vec![def(0, opacity, 0), def(1, 0, 3), def(2, 0, 2), def(3, 0, 1)],
+            vec![def(0, 0, 3), def(1, 0, 2), def(2, 0, 1)],
+        ),
+    ];
+    for (mapping, defs, kept) in cases {
+        for drop in [true, false] {
+            let bytes = encode(drop, &mapping, &defs).unwrap();
+            let got = header_of(&bytes);
+            let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+            let img = Decoder::new().decode(&cs, &bytes, &request()).unwrap();
+            let n = if drop { 3 } else { 4 };
+            assert_eq!(img.format().channels(), n, "{mapping:?}, {drop}");
+            for (i, p) in img.as_u8().unwrap().chunks(n).enumerate() {
+                let e = i % 4 * 3;
+                let want = [values[e], values[e + 1], values[e + 2], 255];
+                assert!(p.iter().zip(want).all(|(&p, w)| i64::from(p) == w));
+            }
+            if drop {
+                assert_eq!(got.components, 1);
+                let left: Vec<_> = mapping.into_iter().filter(|m| m.component == 0).collect();
+                assert_eq!(got.mapping, left);
+                assert_eq!(got.channels, kept);
+            }
+        }
+    }
+    // The alpha as indices of the palette's third column.
+    let mapping = [pal(0, 0), pal(0, 1), pal(1, 2)];
+    refused_by(encode(true, &mapping, &[]), "drop_opaque_alpha");
+    encode(false, &mapping, &[]).unwrap();
+}
+
 /// An image of channels past its colours holds a channel definition box
 /// listing every channel (T.800 I.5.3.6), with or without a definition
 /// given: the colours in order, then channels of unspecified type and no

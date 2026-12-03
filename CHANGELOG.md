@@ -348,7 +348,11 @@ as written.
   files (`Jp2`, `EncodeParamsBuilder::jp2`), their headers built from the JP2
   reader's types, an enumerated colour space over signed colour channels
   refused (T.800 Table I.10), and an opacity channel of signed values
-  (Table I.16), or a second for one colour (I.5.3.6). Parameters outside Part 1's limits are refused with
+  (Table I.16), or a second for one colour (I.5.3.6). An opaque alpha
+  dropped (`EncodeParamsBuilder::drop_opaque_alpha`) takes with it the
+  channels a palette's component mapping makes of it as it is, and their
+  channel definitions; one the mapping looks up in the palette is
+  refused. Parameters outside Part 1's limits are refused with
   `Error::InvalidParameter`, and so are parameters that ask memory or work
   out of proportion to the image, before a sample is read: packets, tile
   layouts, the sizings the layers' allocation takes, counted as it runs,

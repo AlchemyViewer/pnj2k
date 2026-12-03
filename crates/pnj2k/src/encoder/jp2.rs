@@ -84,6 +84,14 @@ impl Jp2 {
     ///
     /// Each mapping entry is one channel: a component used as it is, or one
     /// indexing a column of the palette.
+    ///
+    /// Where the encode drops an opaque alpha
+    /// ([`drop_opaque_alpha`](super::EncodeParamsBuilder::drop_opaque_alpha)),
+    /// the channels the mapping takes from it as it is are left out with
+    /// it, and their definitions ([`Jp2::channels`]), each later channel
+    /// taking the number of the one before it. An alpha the mapping looks
+    /// up in the palette is a column of indices, which a file without it
+    /// cannot give: the encode is refused.
     #[must_use]
     pub fn palette(mut self, palette: Palette, mapping: &[ComponentMapping]) -> Self {
         self.palette = Some((palette, mapping.to_vec()));
@@ -92,8 +100,9 @@ impl Jp2 {
 
     /// Sets channel definitions.
     ///
-    /// If encoding drops an opaque alpha channel, its definition is omitted.
-    /// See
+    /// If encoding drops an opaque alpha channel, its definition is omitted,
+    /// and so are those of the channels a palette's mapping takes from it
+    /// ([`Jp2::palette`]), later channels taking their numbers. See
     /// [`EncodeParamsBuilder::drop_opaque_alpha`](super::EncodeParamsBuilder::drop_opaque_alpha).
     ///
     /// Undefined channels take unclaimed colours in order. Once all colours
@@ -294,24 +303,62 @@ impl Jp2 {
             display_resolution: self.display,
             ..Jp2Header::default()
         };
+        // An opaque alpha is dropped from the end: it was component `n`. The
+        // channels it made go with it, itself or each channel the mapping
+        // takes from it as it is, and so do their definitions, the later
+        // channels taking their numbers.
+        let mut gone = Vec::new();
+        let mut mapping = self.palette.as_ref().map(|(_, m)| m.clone());
+        if dropped {
+            match &mut mapping {
+                Some(m) => {
+                    if let Some(column) = m
+                        .iter()
+                        .filter(|e| usize::from(e.component) == n)
+                        .find_map(|e| e.palette_column)
+                    {
+                        return Err(invalid(format!(
+                            "an opaque alpha dropped (drop_opaque_alpha) that the component \
+                             mapping looks up in palette column {column}: its samples are \
+                             indices of the palette, which a file without it cannot give \
+                             (T.800 I.5.3.5)"
+                        )));
+                    }
+                    let mut i = 0;
+                    m.retain(|e| {
+                        let kept = usize::from(e.component) != n;
+                        if !kept {
+                            gone.push(i);
+                        }
+                        i += 1;
+                        kept
+                    });
+                }
+                None => gone.push(n),
+            }
+        }
         // The image's channels: the mapping's where a palette makes them,
         // else the components.
-        let channels = match &self.palette {
-            Some((palette, mapping)) => {
-                check_palette(palette, mapping, n)?;
+        let channels = match (&self.palette, mapping) {
+            (Some((palette, _)), Some(mapping)) => {
+                check_palette(palette, &mapping, n)?;
                 h.palette = Some(palette.clone());
-                h.mapping.clone_from(mapping);
-                mapping.len()
+                h.mapping = mapping;
+                h.mapping.len()
             }
-            None => n,
+            _ => n,
         };
-        // An opaque alpha is dropped from the end, so its definition is the
-        // one numbered one past the channels left.
         h.channels = self
             .channels
             .iter()
-            .filter(|c| !(dropped && usize::from(c.channel) == channels))
-            .copied()
+            .filter(|c| !gone.contains(&usize::from(c.channel)))
+            .map(|&c| {
+                let before = gone.iter().filter(|&&g| g < usize::from(c.channel)).count();
+                ChannelDefinition {
+                    channel: c.channel - before as u16,
+                    ..c
+                }
+            })
             .collect();
         let mut seen = vec![false; channels];
         for c in &h.channels {
@@ -394,15 +441,13 @@ impl Jp2 {
         complete_channels(&mut h.channels, channels, colours)?;
         // Whether channel `i` carries signed values: its palette column's,
         // or its component's (T.800 I.5.3.3's BPCi).
-        let signed = |i: usize| match &self.palette {
-            Some((palette, mapping)) => {
-                let m = mapping[i];
-                m.palette_column
-                    .map_or(comps[usize::from(m.component)].signed, |k| {
-                        palette.columns[usize::from(k)].1
-                    })
-            }
-            None => comps[i].signed,
+        let signed = |i: usize| match (&h.palette, h.mapping.get(i)) {
+            (Some(palette), Some(m)) => m
+                .palette_column
+                .map_or(comps[usize::from(m.component)].signed, |k| {
+                    palette.columns[usize::from(k)].1
+                }),
+            _ => comps[i].signed,
         };
         // The colour channels: those defined so, or with no definition the
         // first of the channels, a colour each.
