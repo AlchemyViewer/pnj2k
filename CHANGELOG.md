@@ -131,17 +131,17 @@ as written.
   decode), and `Mode::Strict`, which fails at the first.
 - A PPM or PPT marker segment that does not end with a completed packet
   header, as T.800 A.7.4 and A.7.5 have each one do, is read across all
-  the same and warned of (`Warning::PackedHeaderSplit`; in C,
-  `PNJ2K_WARNING_OTHER`, its message naming it), which strict mode fails
+  the same and warned of (`Warning::PackedHeaderSplit`;
+  `PNJ2K_WARNING_PACKED_HEADER_SPLIT` in C), which strict mode fails
   on: one that ends inside a packet header, or between one and its EPH
   marker, as a decode reads the packet; one that ends inside a
   tile-part's Nppm as the codestream is parsed.
 - A tile whose packets follow RPCL or PCRL over a component sampled
   other than a power of two apart, which T.800 B.12.1.3 and B.12.1.4 do
   not allow, is read in the order B.12 gives all the same and warned of
-  as a decode reads it (`Warning::ProgressionSampling`; in C,
-  `PNJ2K_WARNING_OTHER`, its message naming it), which strict mode
-  fails on.
+  as a decode reads it (`Warning::ProgressionSampling`;
+  `PNJ2K_WARNING_PROGRESSION_SAMPLING` in C), which strict mode fails
+  on.
 - A second COC, QCC or RGN marker segment for one component in one
   header, of which T.800 A.6.2, A.6.5 and A.6.3 allow one, is warned of
   as a second COD or QCD is (`Warning::DuplicateSegment`), which strict
@@ -441,6 +441,11 @@ as written.
   `pnj2k_pool_threads`, `pnj2k_pool_free`,
   `pnj2k_decode_params.pool`), so that decodes at once run no more
   threads between them than one pool has.
+- `pnj2k_warning_kind` has a kind for every `Warning`, with the marker
+  code or box type, offset and tile the warning carries in
+  `pnj2k_warning`; `PNJ2K_WARNING_OTHER` is for a warning the library
+  has no kind for, and a program reads a kind past those its header
+  names as it.
 - The `mimalloc` feature: the library's own memory from mimalloc in
   place of the system's allocator, for programs that make a decoder for
   each image or decode on many threads at once.

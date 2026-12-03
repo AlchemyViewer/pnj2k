@@ -280,17 +280,22 @@ pub unsafe extern "C" fn pnj2k_decoder_warning(
 }
 
 /// A warning's kind, marker code, offset and tile.
-fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
+pub(crate) fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
     use pnj2k_warning_kind::{
-        PNJ2K_WARNING_BAD_PACKET_HEADER, PNJ2K_WARNING_BAD_SEGMENT_LENGTH,
-        PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL, PNJ2K_WARNING_BAD_TILE_INDEX,
-        PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH, PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED,
-        PNJ2K_WARNING_INVALID_BOX, PNJ2K_WARNING_LENGTH_MISMATCH, PNJ2K_WARNING_LENGTH_PAST_END,
-        PNJ2K_WARNING_MARKER_IN_CODE_BLOCK, PNJ2K_WARNING_MISPLACED_BOX,
-        PNJ2K_WARNING_MISPLACED_MARKER, PNJ2K_WARNING_MISSING_BOX, PNJ2K_WARNING_MISSING_EPH,
-        PNJ2K_WARNING_OTHER, PNJ2K_WARNING_PROFILE_RESTRICTION, PNJ2K_WARNING_SEGMENT_OVERRUN,
-        PNJ2K_WARNING_TOO_MANY_PASSES, PNJ2K_WARNING_TOO_MANY_VOLUMES, PNJ2K_WARNING_TRAILING_DATA,
-        PNJ2K_WARNING_TRUNCATED, PNJ2K_WARNING_UNKNOWN_MARKER,
+        PNJ2K_WARNING_BAD_HT_CODE_BLOCK, PNJ2K_WARNING_BAD_PACKET_HEADER,
+        PNJ2K_WARNING_BAD_SEGMENT_LENGTH, PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL,
+        PNJ2K_WARNING_BAD_TILE_INDEX, PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH,
+        PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED, PNJ2K_WARNING_DUPLICATE_SEGMENT,
+        PNJ2K_WARNING_HT_NOT_DECLARED, PNJ2K_WARNING_HT_RESTRICTION, PNJ2K_WARNING_INVALID_BOX,
+        PNJ2K_WARNING_INVALID_SEGMENT, PNJ2K_WARNING_LENGTH_MISMATCH,
+        PNJ2K_WARNING_LENGTH_PAST_END, PNJ2K_WARNING_MARKER_IN_CODE_BLOCK,
+        PNJ2K_WARNING_MISPLACED_BOX, PNJ2K_WARNING_MISPLACED_MARKER, PNJ2K_WARNING_MISSING_BOX,
+        PNJ2K_WARNING_MISSING_EPH, PNJ2K_WARNING_NO_TILE_PARTS, PNJ2K_WARNING_OTHER,
+        PNJ2K_WARNING_PACKED_HEADER_SPLIT, PNJ2K_WARNING_PROFILE_RESTRICTION,
+        PNJ2K_WARNING_PROGRESSION_SAMPLING, PNJ2K_WARNING_SEGMENT_OVERRUN,
+        PNJ2K_WARNING_TILE_PART_ORDER, PNJ2K_WARNING_TOO_MANY_PASSES,
+        PNJ2K_WARNING_TOO_MANY_VOLUMES, PNJ2K_WARNING_TRAILING_DATA, PNJ2K_WARNING_TRUNCATED,
+        PNJ2K_WARNING_UNKNOWN_MARKER,
     };
     let at = |offset: &usize| *offset as u64;
     match w {
@@ -310,12 +315,29 @@ fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
             at(offset),
             0,
         ),
+        Warning::InvalidSegment { code, offset } => {
+            (PNJ2K_WARNING_INVALID_SEGMENT, (*code).into(), at(offset), 0)
+        }
+        Warning::PackedHeaderSplit { code, offset } => (
+            PNJ2K_WARNING_PACKED_HEADER_SPLIT,
+            (*code).into(),
+            at(offset),
+            0,
+        ),
         Warning::MisplacedMarker { code, offset } => (
             PNJ2K_WARNING_MISPLACED_MARKER,
             (*code).into(),
             at(offset),
             0,
         ),
+        Warning::DuplicateSegment { code, offset } => (
+            PNJ2K_WARNING_DUPLICATE_SEGMENT,
+            (*code).into(),
+            at(offset),
+            0,
+        ),
+        Warning::NoTileParts => (PNJ2K_WARNING_NO_TILE_PARTS, 0, 0, 0),
+        Warning::TilePartOrder { offset } => (PNJ2K_WARNING_TILE_PART_ORDER, 0, at(offset), 0),
         Warning::BadTileIndex { offset } => (PNJ2K_WARNING_BAD_TILE_INDEX, 0, at(offset), 0),
         Warning::BadPacketHeader { tile } => (PNJ2K_WARNING_BAD_PACKET_HEADER, 0, 0, *tile),
         Warning::MissingEph { tile } => (PNJ2K_WARNING_MISSING_EPH, 0, 0, *tile),
@@ -324,6 +346,7 @@ fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
         Warning::BadSegmentationSymbol { tile } => {
             (PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL, 0, 0, *tile)
         }
+        Warning::BadHtCodeBlock { tile } => (PNJ2K_WARNING_BAD_HT_CODE_BLOCK, 0, 0, *tile),
         Warning::ColourTransformSkipped { tile } => {
             (PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED, 0, 0, *tile)
         }
@@ -331,7 +354,10 @@ fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
             (PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH, 0, 0, *tile)
         }
         Warning::TooManyVolumes { tile } => (PNJ2K_WARNING_TOO_MANY_VOLUMES, 0, 0, *tile),
+        Warning::ProgressionSampling { tile } => (PNJ2K_WARNING_PROGRESSION_SAMPLING, 0, 0, *tile),
+        Warning::HtNotDeclared => (PNJ2K_WARNING_HT_NOT_DECLARED, 0, 0, 0),
         Warning::ProfileRestriction { .. } => (PNJ2K_WARNING_PROFILE_RESTRICTION, 0, 0, 0),
+        Warning::HtRestriction { .. } => (PNJ2K_WARNING_HT_RESTRICTION, 0, 0, 0),
         Warning::MissingBox { kind } => {
             (PNJ2K_WARNING_MISSING_BOX, u32::from_be_bytes(*kind), 0, 0)
         }
@@ -347,9 +373,9 @@ fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
             at(offset),
             0,
         ),
-        // InvalidSegment, DuplicateSegment, NoTileParts and TilePartOrder
-        // have no C kind, nor do variants added later: the message names
-        // each.
+        // A variant added to the library before it is given a C kind here
+        // (`tests::every_warning_has_a_kind_of_its_own` fails until it is):
+        // the message names it.
         _ => (PNJ2K_WARNING_OTHER, 0, 0, 0),
     }
 }

@@ -184,7 +184,10 @@ pub enum pnj2k_sample_type {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum pnj2k_warning_kind {
-    /// A kind this header does not know; the message describes it.
+    /// A kind this library has no value for; the message describes it.
+    ///
+    /// A library newer than the header may give a value past the last the
+    /// header names: a program reads it as this.
     PNJ2K_WARNING_OTHER = 0,
     /// The data ends before the codestream does.
     ///
@@ -274,6 +277,57 @@ pub enum pnj2k_warning_kind {
     ///
     /// T.800 does not allow that; it is applied all the same.
     PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH = 21,
+    /// The marker segment `code` at `offset` holds a value the standard
+    /// does not allow.
+    ///
+    /// In a tile-part header, the header ends there, and the tile-part has
+    /// no packet data. A POC marker segment whose bounds T.800 Table A.32
+    /// does not allow gives the packets its bounds cover, if any.
+    PNJ2K_WARNING_INVALID_SEGMENT = 22,
+    /// The PPM or PPT marker segment `code` at `offset` does not end with a
+    /// completed packet header (T.800 A.7.4, A.7.5).
+    ///
+    /// The header is read across the segment's end all the same.
+    PNJ2K_WARNING_PACKED_HEADER_SPLIT = 23,
+    /// A second marker segment `code`, at `offset`, in a header that allows
+    /// one.
+    ///
+    /// A second COD or QCD, a second COC, QCC or RGN for one component, a
+    /// repeated TLM, PLT, PPM or PPT index, or a main header's second CRG,
+    /// PRF or CPF. The later COD, QCD, COC, QCC or RGN takes precedence; the
+    /// first CRG, PRF or CPF stands.
+    PNJ2K_WARNING_DUPLICATE_SEGMENT = 24,
+    /// The codestream holds no tile-part, though T.800 A.4.2 requires one.
+    ///
+    /// Every tile is missing.
+    PNJ2K_WARNING_NO_TILE_PARTS = 25,
+    /// The tile-part at `offset` is out of order, or miscounts its tile's
+    /// tile-parts.
+    ///
+    /// Its index (TPsot) is not the number of its tile's tile-parts before
+    /// it, or its count of them (TNsot) is neither 0 nor how many the
+    /// codestream holds. Its packet data is read in the order the codestream
+    /// holds it.
+    PNJ2K_WARNING_TILE_PART_ORDER = 26,
+    /// An HT code-block's data in `tile` is not as T.814 clause 7 has it.
+    ///
+    /// Data T.814 gives no meaning decodes to zero coefficients; data that
+    /// breaks a rule but stays decodable is decoded all the same.
+    PNJ2K_WARNING_BAD_HT_CODE_BLOCK = 27,
+    /// The codestream has HT code-blocks but does not declare itself an
+    /// HTJ2K one, in SIZ's Rsiz and a CAP marker segment (T.814 A.2, A.3).
+    ///
+    /// They are decoded as HT code-blocks all the same.
+    PNJ2K_WARNING_HT_NOT_DECLARED = 28,
+    /// The HTJ2K codestream breaks a restriction of T.814 Annex A.
+    ///
+    /// The message names the restriction. It is decoded all the same.
+    PNJ2K_WARNING_HT_RESTRICTION = 29,
+    /// `tile`'s packets follow RPCL or PCRL over a component whose samples
+    /// are not a power of two apart (T.800 B.12.1.3, B.12.1.4).
+    ///
+    /// They are read in the order B.12's loops give all the same.
+    PNJ2K_WARNING_PROGRESSION_SAMPLING = 30,
 }
 
 /// `pnj2k_decode_params.flags`: writes the last row first, as images

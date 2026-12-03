@@ -1591,6 +1591,329 @@ fn invalid_box_warnings_have_a_kind() {
     }
 }
 
+/// A second COD marker segment and a tile-part whose TPsot is 1 where 0
+/// is due reach C with their kinds, the marker code and the offsets.
+#[test]
+fn segment_and_tile_part_warnings_keep_their_fields() {
+    let mut data = sample(1);
+    let cod = data.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+    let segment = data[cod..cod + 14].to_vec();
+    data.splice(cod + 14..cod + 14, segment);
+    let sot = data.windows(2).position(|w| w == [0xFF, 0x90]).unwrap();
+    data[sot + 10] = 1;
+    let dec = Dec::new();
+    let mut buf = [0u8; 64];
+    let mut img = image(&mut buf);
+    let mut w = warning();
+    // SAFETY: valid decoder, data, image and warning.
+    unsafe {
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &raw mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 2);
+        assert_eq!(pnj2k_decoder_warning(dec.0, 0, &raw mut w), PNJ2K_OK);
+        let kind = pnj2k_warning_kind::PNJ2K_WARNING_DUPLICATE_SEGMENT;
+        assert_eq!(w.kind, kind as u32);
+        assert_eq!((w.code, w.offset), (0xFF52, cod as u64 + 14));
+        assert_eq!(pnj2k_decoder_warning(dec.0, 1, &raw mut w), PNJ2K_OK);
+        let kind = pnj2k_warning_kind::PNJ2K_WARNING_TILE_PART_ORDER;
+        assert_eq!(w.kind, kind as u32);
+        assert_eq!((w.code, w.offset), (0, sot as u64));
+    }
+}
+
+/// The variants of `pnj2k::Warning`, by name, as `error.rs` declares them:
+/// the lines between `pub enum Warning {` and its closing brace that a
+/// variant's name begins, four spaces in.
+fn warning_variants() -> Vec<String> {
+    let source = include_str!("../../pnj2k/src/error.rs");
+    let body = source
+        .split_once("pub enum Warning {")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .expect("error.rs declares pub enum Warning")
+        .0;
+    body.lines()
+        .filter_map(|line| line.strip_prefix("    "))
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
+        .map(|rest| {
+            rest.chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect()
+        })
+        .collect()
+}
+
+/// Every warning the library has reaches C with a kind of its own, and
+/// with the marker code or box type, offset and tile it carries, never as
+/// `PNJ2K_WARNING_OTHER`. A variant added to `pnj2k::Warning` fails this
+/// until it is given a kind here and in `warning_fields`.
+#[test]
+fn every_warning_has_a_kind_of_its_own() {
+    use pnj2k::Warning as W;
+    use pnj2k_warning_kind::{
+        PNJ2K_WARNING_BAD_HT_CODE_BLOCK, PNJ2K_WARNING_BAD_PACKET_HEADER,
+        PNJ2K_WARNING_BAD_SEGMENT_LENGTH, PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL,
+        PNJ2K_WARNING_BAD_TILE_INDEX, PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH,
+        PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED, PNJ2K_WARNING_DUPLICATE_SEGMENT,
+        PNJ2K_WARNING_HT_NOT_DECLARED, PNJ2K_WARNING_HT_RESTRICTION, PNJ2K_WARNING_INVALID_BOX,
+        PNJ2K_WARNING_INVALID_SEGMENT, PNJ2K_WARNING_LENGTH_MISMATCH,
+        PNJ2K_WARNING_LENGTH_PAST_END, PNJ2K_WARNING_MARKER_IN_CODE_BLOCK,
+        PNJ2K_WARNING_MISPLACED_BOX, PNJ2K_WARNING_MISPLACED_MARKER, PNJ2K_WARNING_MISSING_BOX,
+        PNJ2K_WARNING_MISSING_EPH, PNJ2K_WARNING_NO_TILE_PARTS, PNJ2K_WARNING_OTHER,
+        PNJ2K_WARNING_PACKED_HEADER_SPLIT, PNJ2K_WARNING_PROFILE_RESTRICTION,
+        PNJ2K_WARNING_PROGRESSION_SAMPLING, PNJ2K_WARNING_SEGMENT_OVERRUN,
+        PNJ2K_WARNING_TILE_PART_ORDER, PNJ2K_WARNING_TOO_MANY_PASSES,
+        PNJ2K_WARNING_TOO_MANY_VOLUMES, PNJ2K_WARNING_TRAILING_DATA, PNJ2K_WARNING_TRUNCATED,
+        PNJ2K_WARNING_UNKNOWN_MARKER,
+    };
+    let all = [
+        (W::Truncated, PNJ2K_WARNING_TRUNCATED, 0, 0, 0),
+        (
+            W::TrailingData { offset: 1 },
+            PNJ2K_WARNING_TRAILING_DATA,
+            0,
+            1,
+            0,
+        ),
+        (
+            W::LengthPastEnd { offset: 2 },
+            PNJ2K_WARNING_LENGTH_PAST_END,
+            0,
+            2,
+            0,
+        ),
+        (
+            W::LengthMismatch { offset: 3 },
+            PNJ2K_WARNING_LENGTH_MISMATCH,
+            0,
+            3,
+            0,
+        ),
+        (
+            W::UnknownMarker {
+                code: 0xFF30,
+                offset: 4,
+                defined_by: None,
+            },
+            PNJ2K_WARNING_UNKNOWN_MARKER,
+            0xFF30,
+            4,
+            0,
+        ),
+        (
+            W::SegmentOverrun {
+                code: 0xFF55,
+                offset: 5,
+            },
+            PNJ2K_WARNING_SEGMENT_OVERRUN,
+            0xFF55,
+            5,
+            0,
+        ),
+        (
+            W::BadSegmentLength {
+                code: 0xFF5C,
+                offset: 6,
+            },
+            PNJ2K_WARNING_BAD_SEGMENT_LENGTH,
+            0xFF5C,
+            6,
+            0,
+        ),
+        (
+            W::InvalidSegment {
+                code: 0xFF5F,
+                offset: 7,
+            },
+            PNJ2K_WARNING_INVALID_SEGMENT,
+            0xFF5F,
+            7,
+            0,
+        ),
+        (
+            W::PackedHeaderSplit {
+                code: 0xFF60,
+                offset: 8,
+            },
+            PNJ2K_WARNING_PACKED_HEADER_SPLIT,
+            0xFF60,
+            8,
+            0,
+        ),
+        (
+            W::MisplacedMarker {
+                code: 0xFF51,
+                offset: 9,
+            },
+            PNJ2K_WARNING_MISPLACED_MARKER,
+            0xFF51,
+            9,
+            0,
+        ),
+        (
+            W::DuplicateSegment {
+                code: 0xFF52,
+                offset: 10,
+            },
+            PNJ2K_WARNING_DUPLICATE_SEGMENT,
+            0xFF52,
+            10,
+            0,
+        ),
+        (W::NoTileParts, PNJ2K_WARNING_NO_TILE_PARTS, 0, 0, 0),
+        (
+            W::TilePartOrder { offset: 11 },
+            PNJ2K_WARNING_TILE_PART_ORDER,
+            0,
+            11,
+            0,
+        ),
+        (
+            W::BadTileIndex { offset: 12 },
+            PNJ2K_WARNING_BAD_TILE_INDEX,
+            0,
+            12,
+            0,
+        ),
+        (
+            W::BadPacketHeader { tile: 13 },
+            PNJ2K_WARNING_BAD_PACKET_HEADER,
+            0,
+            0,
+            13,
+        ),
+        (
+            W::MissingEph { tile: 14 },
+            PNJ2K_WARNING_MISSING_EPH,
+            0,
+            0,
+            14,
+        ),
+        (
+            W::MarkerInCodeBlock { tile: 15 },
+            PNJ2K_WARNING_MARKER_IN_CODE_BLOCK,
+            0,
+            0,
+            15,
+        ),
+        (
+            W::TooManyPasses { tile: 16 },
+            PNJ2K_WARNING_TOO_MANY_PASSES,
+            0,
+            0,
+            16,
+        ),
+        (
+            W::BadSegmentationSymbol { tile: 17 },
+            PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL,
+            0,
+            0,
+            17,
+        ),
+        (
+            W::BadHtCodeBlock { tile: 18 },
+            PNJ2K_WARNING_BAD_HT_CODE_BLOCK,
+            0,
+            0,
+            18,
+        ),
+        (
+            W::ColourTransformSkipped { tile: 19 },
+            PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED,
+            0,
+            0,
+            19,
+        ),
+        (
+            W::ColourTransformDepth { tile: 20 },
+            PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH,
+            0,
+            0,
+            20,
+        ),
+        (
+            W::TooManyVolumes { tile: 21 },
+            PNJ2K_WARNING_TOO_MANY_VOLUMES,
+            0,
+            0,
+            21,
+        ),
+        (
+            W::ProgressionSampling { tile: 22 },
+            PNJ2K_WARNING_PROGRESSION_SAMPLING,
+            0,
+            0,
+            22,
+        ),
+        (W::HtNotDeclared, PNJ2K_WARNING_HT_NOT_DECLARED, 0, 0, 0),
+        (
+            W::ProfileRestriction {
+                profile: 1,
+                restriction: "tiles",
+            },
+            PNJ2K_WARNING_PROFILE_RESTRICTION,
+            0,
+            0,
+            0,
+        ),
+        (
+            W::HtRestriction {
+                restriction: "RGN marker segment",
+            },
+            PNJ2K_WARNING_HT_RESTRICTION,
+            0,
+            0,
+            0,
+        ),
+        (
+            W::MissingBox { kind: *b"ftyp" },
+            PNJ2K_WARNING_MISSING_BOX,
+            u32::from_be_bytes(*b"ftyp"),
+            0,
+            0,
+        ),
+        (
+            W::MisplacedBox {
+                kind: *b"jp2h",
+                offset: 23,
+            },
+            PNJ2K_WARNING_MISPLACED_BOX,
+            u32::from_be_bytes(*b"jp2h"),
+            23,
+            0,
+        ),
+        (
+            W::InvalidBox {
+                kind: *b"ihdr",
+                offset: 24,
+            },
+            PNJ2K_WARNING_INVALID_BOX,
+            u32::from_be_bytes(*b"ihdr"),
+            24,
+            0,
+        ),
+    ];
+    let mut named: Vec<String> = all
+        .iter()
+        .map(|(w, ..)| {
+            format!("{w:?}")
+                .chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect()
+        })
+        .collect();
+    named.sort();
+    let mut declared = warning_variants();
+    declared.sort();
+    assert_eq!(named, declared, "a Warning variant without a C kind here");
+    let mut kinds = std::collections::HashSet::new();
+    for (w, kind, code, offset, tile) in &all {
+        let fields = crate::decoder::warning_fields(w);
+        assert_eq!(fields, (*kind, *code, *offset, *tile), "{w:?}");
+        assert_ne!(*kind, PNJ2K_WARNING_OTHER, "{w:?}");
+        assert!(kinds.insert(*kind), "{w:?} shares {kind:?}");
+    }
+}
+
 #[test]
 fn reach_without_and_after_a_decode() {
     let data = sample(1);

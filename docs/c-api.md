@@ -579,6 +579,9 @@ the kind has them. The kinds for JP2 boxes (`PNJ2K_WARNING_MISSING_BOX`,
 `PNJ2K_WARNING_MISPLACED_BOX`, `PNJ2K_WARNING_INVALID_BOX`) give the box's
 type in `code`, its four bytes as a big-endian number. A file cut short warns
 `PNJ2K_WARNING_TRUNCATED` and decodes to what its whole packets give.
+Each warning the library gives has a kind of its own. A library newer
+than the header may give a kind past the last the header names, which a
+program reads as `PNJ2K_WARNING_OTHER`: the message describes it.
 Messages last until the next parse, extend, reach, image info or decode on
 the decoder, or its free.
 
