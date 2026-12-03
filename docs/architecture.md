@@ -1361,9 +1361,11 @@ input's PPT segments lay (A.7.5 lets them lie in an earlier tile-part's
 header, and one tile pack its headers while another does not). PPM, PPT,
 PLT and PLM are written again from the new headers and lengths, each
 segment ending on a whole header or length (A.7). SIZ says
-Part 15, CAP follows it, and CPF names the input's profile where the
-output is its T.814 8.8 transcoding, `Kept` or `Exact`. QCD, QCC, RGN,
-CRG, COM and the rest are copied.
+Part 15 and no profile, CAP follows it, and CPF names the input's
+profile where the output is its T.814 8.8 transcoding, `Kept` or
+`Exact`: Rsiz's, or where Rsiz says 4095 the PRF marker segment's, which
+goes, as T.800 A.5.3 allows PRF only under an Rsiz of 4095. A CPF the
+input carried goes too. QCD, QCC, RGN, CRG, COM and the rest are copied.
 
 Ccap15's magnitude bound (T.814 A.3.7) is the least B that holds every
 cleanup pass written, a pass held, as T.803's transcodings count it, by

@@ -454,7 +454,8 @@ pub(super) fn write(
                 out.extend_from_slice(bytes);
                 let rsiz = u16::from_be_bytes([out[at + 4], out[at + 5]]);
                 // Part 15 in Rsiz, a Part 2 flag kept; the Part 1
-                // profile, where one is named, goes to CPF.
+                // profile, where one is named, goes to CPF (T.814 A.6),
+                // as in T.803's HTJ2K codestreams.
                 out[at + 4..at + 6].copy_from_slice(&((rsiz & 0x8000) | 0x4000).to_be_bytes());
                 put_segment(out, CAP, &cap_body(h.ccap15));
                 if let Some(num) = h.cpf {
@@ -475,7 +476,12 @@ pub(super) fn write(
                 }
                 put_series(out, PPM, &s.units)?;
             }
-            TLM | PLM | PPM => {}
+            // Written once, above, from what the output holds. PRF names a
+            // profile of Part 1 alone, where Rsiz says 4095 (Table A.10),
+            // and Rsiz no longer does, so A.5.3 forbids it: its number goes
+            // to CPF. A CPF the input carried would be a second (T.814 A.6
+            // allows one) and need not name the output.
+            TLM | PLM | PPM | PRF | CPF => {}
             _ => out.extend_from_slice(bytes),
         }
     }

@@ -533,6 +533,55 @@ fn the_markers_say_what_the_output_is() {
     );
 }
 
+/// A profile a PRF marker segment names, under an Rsiz of 4095, goes to
+/// CPF as Rsiz's own do: the output's Rsiz names none, so it carries no
+/// PRF (T.800 A.5.3), and its CPF follows CAP (T.814 A.6). A CPF the input
+/// carried goes too. Each output parses strictly.
+#[test]
+fn a_profile_in_prf_goes_to_cpf() {
+    let params = EncodeParams::builder()
+        .layers(&[Layer::Bytes(800), Layer::Bytes(3000)])
+        .build()
+        .unwrap();
+    let mut a = take_apart(&encode(params, 64, 64, 3, 1));
+    assert_eq!(marker_of(&a.main[1]), 0xFF51);
+    a.main[1][4..6].copy_from_slice(&0x0FFFu16.to_be_bytes());
+    // PRFnum 4096: Pprf1 1. And a CPF of Profile 1.
+    a.main.insert(2, vec![0xFF, 0x56, 0, 4, 0, 1]);
+    let with_prf = put_together(&a);
+    a.main.insert(3, vec![0xFF, 0x59, 0, 4, 0, 3]);
+    let with_cpf = put_together(&a);
+    for (what, bytes) in [("PRF", &with_prf), ("PRF and CPF", &with_cpf)] {
+        let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
+        assert!(cs.warnings().is_empty(), "{what}: {:?}", cs.warnings());
+        assert_exact(bytes, what);
+        for form in FORMS {
+            let (ht, _) = transcode(bytes, TranscodeParams::new().layers(form)).unwrap();
+            let out = take_apart(&ht);
+            let markers: Vec<u16> = out.main.iter().map(|s| marker_of(s)).collect();
+            let siz = segment(&ht, 0xFF51).unwrap();
+            assert_eq!(u16::from_be_bytes([siz[0], siz[1]]), 0x4000, "{what}");
+            if form == Layers::One {
+                assert_eq!(markers[..4], [0xFF4F, 0xFF51, 0xFF50, 0xFF52]);
+            } else {
+                assert_eq!(
+                    markers[..5],
+                    [0xFF4F, 0xFF51, 0xFF50, 0xFF59, 0xFF52],
+                    "{what}, {form:?}"
+                );
+                // CPFnum 4096: Pcpf1 4097.
+                assert_eq!(segment(&ht, 0xFF59), Some(&[0x10, 0x01][..]));
+            }
+            assert!(!markers.contains(&0xFF56), "{what}, {form:?}");
+            assert_eq!(
+                markers.iter().filter(|&&m| m == 0xFF59).count(),
+                usize::from(form != Layers::One),
+                "{what}, {form:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn what_cannot_be_transcoded_is_refused() {
     let ht = EncodeParams::builder()

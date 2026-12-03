@@ -287,6 +287,17 @@ that keep it in the packets that held it, as T.803's BSETs, which carry
 CPF, count them. `Layers::One`, one layer, is not in CPF_N and writes no
 CPF.
 
+The output's Rsiz names no profile, as in T.803's BSETs (Rsiz 0x4000, CPF
+naming Profile 0 or 1): CPFnum is the profile the input's Rsiz names, or
+where Rsiz says 4095 its PRF marker segment's PRFnum (T.814 A.6). That
+PRF goes: T.800 Table A.10 gives Rsiz 4095 and PRF to profiles that use
+Part 1 alone, and A.5.3 forbids PRF where Rsiz names no such profile.
+CPF so follows SIZ and CAP, as A.6 places it, and is the codestream's
+one CPF, the input's own, where it has one, going.
+`a_profile_in_prf_goes_to_cpf` holds an input of Rsiz 4095 and a PRF
+segment, and one with a CPF segment besides, to an output that parses
+strictly in every form.
+
 Packet headers stay where each tile of the input has them: inline, in
 PPM, or in PPT. T.800 A.7.5 lets a tile's PPT segments lie in the header
 of the tile-part that holds their packets or of an earlier one of the
