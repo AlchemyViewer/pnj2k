@@ -841,8 +841,10 @@ impl Tile {
             .saturating_add(walk)
             .saturating_add(inputs);
         check(headers.saturating_add(empty_bytes(self.empty.len() as u64)))?;
-        let extra = |tile: &Self| {
-            let made = if share {
+        // What a decoder's copies of the layout and of its inputs grow by,
+        // made once the layout is ([`Made`]).
+        let made = |tile: &Self| {
+            if share {
                 growth(&tile.made.comps, p.comps.len() as u64)
                     .saturating_add(growth(&tile.made.resolutions, resolutions))
                     .saturating_add(growth(&tile.made.bands, bands))
@@ -850,11 +852,13 @@ impl Tile {
                     .saturating_add(p.comps.copy_bytes())
             } else {
                 0
-            };
+            }
+        };
+        let extra = |tile: &Self| {
             walk.saturating_add(growth(&tile.comps, p.comps.len() as u64))
                 .saturating_add(growth(&tile.resolutions, resolutions))
                 .saturating_add(growth(&tile.bands, bands))
-                .saturating_add(made)
+                .saturating_add(made(tile))
         };
         // What is kept to be taken again goes first where it leaves no
         // room for the new layout's headers.
@@ -1069,12 +1073,14 @@ impl Tile {
         }
         // Make the code-blocks and precincts only once every count has
         // passed its limit. Each old array can be larger than the new
-        // layout needs, so their capacities must also fit together.
+        // layout needs, so their capacities must also fit together, with
+        // the copies made after them.
         self.make_room(limit, |tile| {
             walk.saturating_add(growth(&tile.blocks, blocks))
                 .saturating_add(growth(&tile.precincts, precincts))
                 .saturating_add(growth(&tile.precinct_bands, precinct_bands))
                 .saturating_add(tile.tags.growth(2 * precinct_bands, levels, nodes))
+                .saturating_add(made(tile))
         })?;
         // A count past the address space is memory no system has.
         let room = |n: u64| usize::try_from(n).map_err(|_| Error::OutOfMemory);
@@ -1712,6 +1718,36 @@ mod tests {
         assert_eq!(tile.made.components.len(), 4096);
         lay_under(&mut tile, &one, limit).unwrap();
         assert_eq!(tile.made.components.len(), 1);
+    }
+
+    /// A layout made anew in a tile that keeps spare storage, as a decode's
+    /// contributions leave it, holds no more than the limit beside the
+    /// walk under any limit it passes: the copies a decoder's layout makes
+    /// of itself count with the code-blocks and precincts made before them.
+    #[test]
+    fn a_layout_made_anew_fits_the_limit_with_its_copies() {
+        let (small, large) = (square(8, 1, 0, 4), square(64, 3, 4, 0));
+        for spare in [256, 1024] {
+            let kept = || {
+                let mut tile = Tile::default();
+                lay_under(&mut tile, &small, 1 << 40).unwrap();
+                tile.contributions.reserve_exact(spare);
+                tile
+            };
+            let least = least_limit(|limit| lay_under(&mut kept(), &large, limit).is_ok());
+            let room = items::<Contribution>(spare as u64);
+            for limit in (least..least + room + 16_384).step_by(32) {
+                let mut tile = kept();
+                if lay_under(&mut tile, &large, limit).is_ok() {
+                    let walk = Walk::bytes_for(tile.resolutions.len() as u64);
+                    assert!(
+                        tile.layout_bytes() + walk <= limit,
+                        "{spare} spare: {} laid out and {walk} walked under {limit}",
+                        tile.layout_bytes()
+                    );
+                }
+            }
+        }
     }
 
     /// A decoder's layout of the geometry and limits its code-blocks,
