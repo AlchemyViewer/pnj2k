@@ -1148,9 +1148,10 @@ impl Working {
         Ok(())
     }
 
-    /// Codes and writes one tile at a time, each tile meeting its area's
-    /// share of each byte target alone, so that only one tile's samples and
-    /// codewords are held. The main header's quantisation needs every
+    /// Codes and writes one tile at a time, each tile meeting alone its
+    /// area's share of what each byte target leaves after the tiles before
+    /// it, so that only one tile's samples and codewords are held. The
+    /// main header's quantisation needs every
     /// tile's bit-planes before any tile is written, so each tile is
     /// transformed twice: once to count its code-blocks' bit-planes, and
     /// once to code it.
@@ -1189,24 +1190,49 @@ impl Working {
         let tlm_at = write::main_header(out, &header, &self.coded, true);
         let main = out.len() as u64;
         let area = |t: usize| plan.tile_rect(t as u32).area();
-        let total: u64 = (0..tiles).map(area).sum();
+        // What the tiles not yet written take at the least, and their area.
+        let least: Vec<(u64, u64)> = (0..tiles)
+            .map(|t| self.alloc.least(&self.coded, t))
+            .collect();
+        let (mut fixed, mut per_layer) = least
+            .iter()
+            .fold((0, 0), |(f, p), &(tf, tp)| (f + tf, p + tp));
+        let mut left: u64 = (0..tiles).map(area).sum();
+        let last = targets.len() - 1;
         let mut ends = vec![main; targets.len()];
         let mut thresholds = vec![0; targets.len()];
         let (mut plt_bytes, mut header_bytes) = (0, 0);
         let mut psots = Vec::new();
         for t in 0..tiles {
-            // The tile's share of what each byte target leaves past the
-            // main header and EOC.
-            let share = area(t) as f64 / total as f64;
+            // What each byte target leaves the tiles from this one on: past
+            // the main header, the PLM and PPM segments the tiles before
+            // add to it and the bytes they took, and the end of codestream
+            // marker after the last layer. The tile takes the least it can,
+            // and its area's share of what that leaves past the least the
+            // tiles after it can take: so a tile whose headers and empty
+            // packets come to more than its area's share, as a small or an
+            // edge tile's may, has them, and one that takes less than it
+            // was given leaves the rest to the tiles after it.
+            let share = area(t) as f64 / left as f64;
+            left -= area(t);
+            let before = self.alloc.main_bytes() as u64;
+            let (own, own_layer) = least[t];
             let tile_targets: Vec<Target> = targets
                 .iter()
-                .map(|target| match *target {
+                .enumerate()
+                .map(|(l, target)| match *target {
                     Target::Bytes(b) => {
-                        Target::Bytes((b.saturating_sub(main + 2) as f64 * share) as u64)
+                        let eoc = if l == last { 2 } else { 0 };
+                        let room = b.saturating_sub(ends[l] + before + eoc);
+                        let layers = l as u64 + 1;
+                        let spare = room.saturating_sub(fixed + layers * per_layer);
+                        Target::Bytes(own + layers * own_layer + (spare as f64 * share) as u64)
                     }
                     other => other,
                 })
                 .collect();
+            fixed -= own;
+            per_layer -= own_layer;
             let budget = skip_budget(&tile_targets, params);
             self.forecast.clear();
             if budget.is_some() {

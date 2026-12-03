@@ -199,6 +199,58 @@ fn a_tile_by_tile_encode_gives_each_tile_its_share() {
     assert!(psnr(&out, &px) > 30.0);
 }
 
+/// A tile whose headers and empty packets take more than its area's share
+/// of a size, as a small tile's or an edge tile's may, takes what it must,
+/// and the tiles after it share what that leaves: every layer of a size
+/// ends within it, as when every tile is allocated together, where much
+/// smaller layers fit. With PLM and PPM, whose segments the main header
+/// gains as each tile is written, as well.
+#[test]
+fn a_tile_by_tile_encode_takes_what_a_tile_overspends_from_the_rest() {
+    // An image, its tiles, the markers and the sizes.
+    let none = Markers::NONE;
+    let cases = [
+        ((520, 260, 3), (256, 256), none, &[5000][..]),
+        ((500, 90, 4), (124, 9), none, &[3000]),
+        ((500, 90, 4), (124, 9), none, &[2400, 4500, 9000]),
+        (
+            (300, 200, 3),
+            (64, 64),
+            Markers::PLM | Markers::PPM,
+            &[4000, 9000],
+        ),
+        (
+            (300, 200, 3),
+            (64, 64),
+            Markers::PLT | Markers::SOP,
+            &[3500],
+        ),
+    ];
+    for ((w, h, n), (tw, th), markers, sizes) in cases {
+        let px = texture(w, h, n, 21);
+        let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
+        let layers: Vec<Layer> = sizes.iter().map(|&b| Layer::Bytes(b)).collect();
+        let params = EncodeParams::builder()
+            .tiles(Tiles::new(tw, th))
+            .tile_allocation(TileAllocation::PerTile)
+            .markers(markers)
+            .layers(&layers)
+            .build()
+            .unwrap();
+        let mut enc = Encoder::new(params);
+        let bytes = enc.encode(&image).unwrap();
+        let ends = enc.working.report.ends.clone();
+        let at = format!("{w}x{h}x{n} in {tw}x{th} tiles, {sizes:?}: {ends:?}");
+        assert_eq!(*ends.last().unwrap(), bytes.len() as u64, "{at}");
+        for (&end, &size) in ends.iter().zip(sizes) {
+            assert!(end <= size, "{at}");
+        }
+        let last = *sizes.last().unwrap();
+        assert!(bytes.len() as f64 >= last as f64 * 0.97, "{at}");
+        Codestream::parse(&bytes, Mode::Strict).unwrap();
+    }
+}
+
 /// A planar image's components, and their samples as decoded back.
 fn planar_round_trip(
     params: EncodeParams,

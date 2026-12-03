@@ -133,9 +133,13 @@ pub enum TileAllocation {
     Global,
     /// Each tile on its own, so that only one tile is held at a time.
     ///
-    /// A tile takes its area's share of each byte target and meets each slope
-    /// or PSNR target alone. Only its samples and codewords are held while it
-    /// is coded.
+    /// Of each byte target, a tile takes the least its headers and empty
+    /// packets take and its area's share of what the target leaves past the
+    /// tiles before it and the least of those after it: a small tile whose
+    /// headers come to more than its area's share has them, and a tile that
+    /// takes less than it was given leaves the rest to the tiles after it.
+    /// It meets each slope or PSNR target alone. Only its samples and
+    /// codewords are held while it is coded.
     PerTile,
 }
 

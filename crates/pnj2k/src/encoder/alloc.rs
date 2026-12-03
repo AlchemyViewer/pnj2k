@@ -177,9 +177,11 @@ pub(crate) struct Allocator {
     slots: Vec<(usize, u32, u32)>,
     /// The markers asked for.
     markers: Markers,
-    /// For PLM, each tile-part's packet lengths; for PPM, every packet
-    /// header in the order written, and each tile-part's bytes of them.
+    /// For PLM, each tile-part's packet lengths, and the bytes they take
+    /// with each tile-part's Nplm; for PPM, every packet header in the
+    /// order written, and each tile-part's bytes of them.
     plm: Vec<Vec<u32>>,
+    plm_bytes: usize,
     ppm: Vec<u8>,
     ppm_heads: Vec<u32>,
     ppm_parts: Vec<u32>,
@@ -302,6 +304,7 @@ impl Allocator {
         self.markers = params.markers;
         self.single = params.ht_sets == HtSets::Single;
         self.plm.clear();
+        self.plm_bytes = 0;
         self.ppm.clear();
         self.ppm_heads.clear();
         self.ppm_parts.clear();
@@ -336,6 +339,52 @@ impl Allocator {
         let n = segs.len();
         out.splice(main..main, segs);
         Ok(n)
+    }
+
+    /// The most bytes [`finish_main`](Self::finish_main) adds to the main
+    /// header for the tile-parts written so far, as
+    /// [`out_of_band`](Self::out_of_band) counts them.
+    pub(crate) fn main_bytes(&self) -> usize {
+        let plm = self.plm_bytes;
+        let ppm = 4 * self.ppm_parts.len() + self.ppm.len();
+        plm + segments(plm) + ppm + segments(ppm)
+    }
+
+    /// The least bytes tile `t` takes through each layer, as its
+    /// allocation alone ([`run_tile`](Self::run_tile)) counts them where
+    /// it takes no pass: those before its first packet, which every
+    /// layer's end counts, and those each layer adds. The first are its
+    /// tile-part headers and what describes its packets outside them
+    /// ([`out_of_band`](Self::out_of_band)); the second, an empty packet
+    /// for each of its precincts, a byte of header with its markers.
+    pub(crate) fn least(&self, coded: &Coded, t: usize) -> (u64, u64) {
+        let m = self.markers;
+        let tile = &coded.tiles[t];
+        let (parts, packets) = (tile.parts.len(), tile.packets.len());
+        let sop = if m.contains(Markers::SOP) { 6 } else { 0 };
+        let eph = if m.contains(Markers::EPH) { 2 } else { 0 };
+        let packed = m.contains(Markers::PPT) || m.contains(Markers::PPM);
+        let head = 1 + eph;
+        // Each packet's length in the tile-part, which takes a byte of
+        // PLT or PLM.
+        let body = sop + if packed { 0 } else { head };
+        let mut fixed = parts * write::tile_header_len(None);
+        if m.contains(Markers::PLT) {
+            fixed += packets * write::plt_bytes(body as u32) + 5 * parts;
+        }
+        if m.contains(Markers::PPT) {
+            fixed += packets * head + 5 * parts;
+        }
+        if m.contains(Markers::PLM) {
+            let plm = parts + packets * write::plt_bytes(body as u32);
+            fixed += plm + segments(plm);
+        }
+        if m.contains(Markers::PPM) {
+            let ppm = 4 * parts + packets * head;
+            fixed += ppm + segments(ppm);
+        }
+        let layer = tile.layout.precincts.len() * body;
+        (fixed as u64, layer as u64)
     }
 
     /// Allocates the passes of the tiles in `span`, `before` bytes into the
@@ -423,6 +472,7 @@ impl Allocator {
                 out.extend_from_slice(&self.packets[at + skip as usize..at + n as usize]);
             }
             if m.contains(Markers::PLM) {
+                self.plm_bytes += 1 + lens.iter().map(|&l| write::plt_bytes(l)).sum::<usize>();
                 self.plm.push(lens.clone());
             }
             if m.contains(Markers::PPM) {
@@ -472,10 +522,6 @@ impl Allocator {
                 ppm += 4;
             }
         }
-        // Each main header segment adds its marker, length and index; as
-        // many as the bytes need, and one more for where a packet's do not
-        // split.
-        let segments = |n: usize| if n == 0 { 0 } else { (n / 60_000 + 2) * 5 };
         let ppm_heads = if m.contains(Markers::PPM) {
             self.headers_total(coded, order, ones)
         } else {
@@ -1513,6 +1559,13 @@ impl Allocator {
         }
         (n + sop - packed(self.markers, head), lo, hi)
     }
+}
+
+/// The bytes the main header segments that hold `n` bytes of PLM or of PPM
+/// add: each its marker, length and index, as many as the bytes need, and
+/// one more for where a packet's do not split.
+fn segments(n: usize) -> usize {
+    if n == 0 { 0 } else { (n / 60_000 + 2) * 5 }
 }
 
 /// `n` bytes as a packet's length or its header's, or the most 32 bits say

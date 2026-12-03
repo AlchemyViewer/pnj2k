@@ -303,7 +303,10 @@ as written.
   `EncodeParams::new` gives Part 1's usual parameters, and
   `EncodeParams::builder` an `EncodeParamsBuilder` that sets on top of
   them, its `build` checking each against its range:
-  tiles (`Tiles`) and tile-parts (`TileParts`, `TileAllocation`),
+  tiles (`Tiles`) and tile-parts (`TileParts`), the layers' bytes shared
+  over every tile at once or tile by tile (`TileAllocation`), each tile
+  then given the least it takes and its area's share of what a size
+  leaves after the tiles before it and the least of those after it,
   decomposition levels, the wavelet and the colour transform, code-blocks
   and their style (`BlockStyle`), precincts, the progression and its
   changes (`ProgressionChange`), RPCL and PCRL over sample separations
