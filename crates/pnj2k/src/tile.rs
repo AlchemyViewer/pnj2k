@@ -1396,6 +1396,7 @@ impl Tile {
     fn unmake(&mut self) {
         self.made.valid = false;
         self.made.params = None;
+        self.made.components.clear();
         self.made.comps.clear();
         self.made.resolutions.clear();
         self.made.bands.clear();
@@ -1653,6 +1654,64 @@ mod tests {
                 tile.layout_bytes()
             );
         }
+    }
+
+    /// A codestream of one tile `size` samples square, of `components`
+    /// 8-bit components alike, of `levels` decomposition levels and
+    /// code-blocks of `block` + 2 bits a side.
+    fn square(size: u32, components: usize, levels: u8, block: u8) -> Codestream {
+        let comps = vec![(7, 1, 1); components];
+        let cod = [0, 0, 0, 1, 0, levels, block, block, 0, 1];
+        let mut qcd = vec![0x40];
+        qcd.extend((0..=3 * usize::from(levels)).map(|i| ((8 + i % 3) as u8) << 3));
+        parsed_with(
+            [size, size, 0, 0, size, size, 0, 0],
+            &comps,
+            &cod,
+            &qcd,
+            &[],
+        )
+    }
+
+    /// Lays `cs`'s tile out into `tile`, as a decoder does, in no more
+    /// than `limit` bytes.
+    fn lay_under(tile: &mut Tile, cs: &Codestream, limit: u64) -> Result<(), Error> {
+        let limits = Limits::default().max_layout_bytes(limit);
+        tile.lay(
+            &cs.siz,
+            &limits,
+            cs.siz.tile_rect(0),
+            cs.tile_params(0),
+            true,
+        )
+    }
+
+    /// The least limit under which a layout `fits`.
+    fn least_limit(fits: impl Fn(u64) -> bool) -> u64 {
+        let (mut low, mut high) = (0u64, 1 << 30);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if fits(mid) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        low
+    }
+
+    /// A tile that held the layout of an image of many components lays
+    /// out one of fewer under the least limit a fresh tile takes: the
+    /// components the earlier layout was made for go with it.
+    #[test]
+    fn a_layout_of_fewer_components_fits_where_a_fresh_one_does() {
+        let (many, one) = (square(64, 4096, 2, 2), square(64, 1, 2, 2));
+        let limit = least_limit(|limit| lay_under(&mut Tile::default(), &one, limit).is_ok());
+        let mut tile = Tile::default();
+        lay_under(&mut tile, &many, 1 << 40).unwrap();
+        assert_eq!(tile.made.components.len(), 4096);
+        lay_under(&mut tile, &one, limit).unwrap();
+        assert_eq!(tile.made.components.len(), 1);
     }
 
     /// A decoder's layout of the geometry and limits its code-blocks,
