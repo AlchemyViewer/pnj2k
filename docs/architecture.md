@@ -123,7 +123,12 @@ discarded, every precinct's packet in every layer, the components the
 decode leaves out among them. Once the walk has given that many the read
 stops, which in LRCP passes over the last layer's higher resolutions. Its
 reach then counts for its own number of discards and more, and is not
-complete where a packet went unread. A resumable read reads every packet.
+complete where a packet went unread. A resumable read reads every packet,
+and notes for each number of discards where such a read would stop: how
+many warnings came before the first packet past the last it needs, once
+the walk gives one. A decode from an extended codestream's packets takes
+those warnings alone, and counts the tile not complete where there was
+such a packet, as its own read would have.
 
 `progression.rs` implements B.12 without scanning empty reference-grid
 positions. Position-driven orders merge precincts through a heap with

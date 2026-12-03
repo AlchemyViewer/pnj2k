@@ -332,6 +332,11 @@ pub(crate) struct Resume {
     /// segments before those, reads the tile again from its start.
     headers: Option<Headers>,
     ppt: Vec<std::ops::Range<usize>>,
+    /// For each number of discarded levels from one up, where a read for a
+    /// decode that discards that many stops ([`Keep::stop`]), once the
+    /// reads so far have given the first packet past the last it counts:
+    /// how many warnings came before that packet.
+    stops: [Option<u32>; MOST_LEVELS],
 }
 
 impl Resume {
@@ -378,6 +383,112 @@ pub(crate) struct TilePackets {
     /// The start and claimed end of each tile-part read, to tell whether a
     /// longer prefix still holds the same tile-parts.
     pub(crate) parts: Vec<(usize, usize)>,
+}
+
+impl TilePackets {
+    /// Where a read for a decode that discards `reduce` levels, which stops
+    /// at the first packet past the last of the resolutions it counts
+    /// ([`Keep::stop`]), stops in these packets: how many of their warnings
+    /// came before it. `None` where the reads so far gave no packet past
+    /// it, so that such a read reads all they read.
+    pub(crate) fn stop(&self, reduce: u8) -> Option<usize> {
+        // A read for more discards than any tile-component has levels
+        // counts resolution 0 alone, as one for that many does.
+        let top = self.tile.comps.iter().map(|c| c.levels).max().unwrap_or(0);
+        let r = usize::from(reduce.min(top));
+        let at = self.resume.stops.get(r.checked_sub(1)?)?;
+        at.map(|w| w as usize)
+    }
+}
+
+/// The most decomposition levels a tile-component has (T.800 Table A.15),
+/// as the parse holds it to.
+const MOST_LEVELS: usize = 32;
+
+/// Where reads for decodes that discard levels stop ([`Keep::stop`]), as a
+/// resumable read, which reads every packet, finds them. Such a read for
+/// `r` discards stops at the first packet the walk gives once it has given
+/// every packet of each component's resolutions up to its levels less `r`:
+/// it warns of what came before that packet alone, and none from there on
+/// is read whole.
+#[derive(Clone, Copy, Debug)]
+struct Stops {
+    /// The tile-components' most levels.
+    top: usize,
+    /// For each number of discards `d`, the packets the walk has still to
+    /// give that reads for up to `d` discards count and reads for more do
+    /// not: of each component, those of its resolution at its levels less
+    /// `d`; and at `top`, those of resolution 0, which every read counts.
+    left: [u64; MOST_LEVELS + 1],
+    /// The most discards whose reads count packets still to come, or 0.
+    open: usize,
+    /// The fewest discards whose reads have been found to stop, as have all
+    /// those for more; `top + 1` where none has.
+    found: usize,
+    /// For each number of discards from 1 up, where its read stops: the
+    /// warnings before the first packet past the last it counts.
+    at: [Option<u32>; MOST_LEVELS],
+}
+
+impl Stops {
+    /// Counts the packets of `layers` layers that `tile`'s walk has still
+    /// to give, and drops from `at` where the reads that count some of them
+    /// stop: whatever was found past their packets has been undone. `None`
+    /// where no tile-component has levels to discard.
+    fn new(tile: &Tile, layers: u16, at: &mut [Option<u32>; MOST_LEVELS]) -> Option<Self> {
+        let top = tile.comps.iter().map(|c| usize::from(c.levels)).max()?;
+        if top == 0 || top > MOST_LEVELS {
+            return None;
+        }
+        let mut left = [0u64; MOST_LEVELS + 1];
+        for (c, tc) in tile.comps.iter().enumerate() {
+            for (r, rr) in tile.comp_resolutions(c).iter().enumerate() {
+                let d = if r == 0 {
+                    top
+                } else {
+                    usize::from(tc.levels).saturating_sub(r)
+                };
+                for p in tile.res_precincts(rr) {
+                    left[d] += u64::from(layers.saturating_sub(p.visited));
+                }
+            }
+        }
+        let open = (1..=top).rev().find(|&d| left[d] > 0).unwrap_or(0);
+        at[..open].fill(None);
+        let found = (1..=top)
+            .rev()
+            .take_while(|&r| at[r - 1].is_some())
+            .last()
+            .unwrap_or(top + 1);
+        Some(Self {
+            top,
+            left,
+            open,
+            found,
+            at: *at,
+        })
+    }
+
+    /// Counts a packet the walk gives, of resolution `res` of a
+    /// tile-component of `levels` levels, with `warned` warnings recorded
+    /// before it: it lies past the last packet that the reads for more
+    /// discards than [`open`](Self::open) count.
+    fn given(&mut self, res: u8, levels: u8, warned: usize) {
+        if self.open + 1 < self.found {
+            let warned = u32::try_from(warned).unwrap_or(u32::MAX);
+            self.at[self.open..self.found - 1].fill(Some(warned));
+            self.found = self.open + 1;
+        }
+        let d = if res == 0 {
+            self.top
+        } else {
+            usize::from(levels.saturating_sub(res))
+        };
+        self.left[d] = self.left[d].saturating_sub(1);
+        while self.open > 0 && self.left[self.open] == 0 {
+            self.open -= 1;
+        }
+    }
 }
 
 /// Reads one tile's packets as its walk gives them.
@@ -449,6 +560,9 @@ struct Reader<'a, 'w> {
     /// the walk stopping at the packet after their last; `None` where it
     /// reads every packet.
     left: Option<u64>,
+    /// Where a resumable read finds that reads for decodes discarding
+    /// levels stop.
+    stops: Option<&'w mut Stops>,
 }
 
 /// Reads tile `t`'s packets from `data` into `tile`'s code-blocks, keeping
@@ -510,6 +624,7 @@ pub(crate) fn read(
         packed_pos: 0,
     };
     let (mut lost, mut passed, mut counted) = (false, 0, None);
+    let mut stops = None;
     if let Some(r) = resume.as_deref_mut() {
         let ppt = ct.ppt.iter().map(|(_, range)| range);
         if r.headers.is_some_and(|h| h != headers) || !r.ppt.iter().eq(ppt.take(r.ppt.len())) {
@@ -536,6 +651,7 @@ pub(crate) fn read(
         }
         r.undo(tile);
         w.truncate(r.warnings);
+        stops = Stops::new(tile, p.layers, &mut r.stops);
         (lost, passed) = (r.lost, r.passed);
         // The bytes a longer prefix adds to the last tile-part passed over
         // are passed over too.
@@ -641,6 +757,7 @@ pub(crate) fn read(
             .stop
             .filter(|_| resume.is_none())
             .map(|reduce| packets_up_to(tile, reduce, p.layers)),
+        stops: stops.as_mut(),
     };
     let mut walk = std::mem::take(&mut r.s.walk);
     let mut order = Order::new(
@@ -654,6 +771,9 @@ pub(crate) fn read(
     let walked = order.visit(tile, |tile, pkt| r.packet(pkt, tile));
     r.s.walk = walk;
     if let Some(res) = resume {
+        if let Some(stops) = &r.stops {
+            res.stops = stops.at;
+        }
         res.undo.clear();
         res.headers = Some(headers);
         res.ppt.clear();
@@ -1023,6 +1143,10 @@ impl Reader<'_, '_> {
             if self.reread.is_none() {
                 self.contributions_before = tile.contributions.len();
                 self.warnings_before = self.w.len();
+            }
+            if let Some(stops) = self.stops.as_deref_mut() {
+                let levels = tile.comps[usize::from(pkt.comp)].levels;
+                stops.given(pkt.res, levels, self.w.len());
             }
         }
         let seq = self.seq;

@@ -529,7 +529,9 @@ impl Codestream {
     /// incomplete packet. Completed packets are reused unless parameters,
     /// tile-parts or packed-header placement changed, in which case the tile
     /// is read again from its start. Decodes and [`reach`](Self::reach) with
-    /// exactly `data` reuse the cached packets.
+    /// exactly `data` reuse the cached packets, and give what they give for
+    /// `data` parsed afresh: samples, reach and warnings alike, whatever the
+    /// decode discards.
     ///
     /// # Examples
     ///

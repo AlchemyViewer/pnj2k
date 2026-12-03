@@ -182,7 +182,10 @@ its headers again. Packet reading resumes at each tile's first incomplete
 packet. If parameters, tile-parts or packed-header placement change,
 the tile is read again from the start. A decode or `reach` given exactly
 the extended data uses those retained packets. Results match parsing
-that prefix afresh.
+that prefix afresh: the retained packets were read for every
+resolution, and a decode that discards levels takes the warnings of
+those before the last packet it keeps alone, and is not complete where a
+packet comes after that last.
 
 `Codestream::parse_again` parses other data, or the same, in place of a
 parse, in its mode and under its limits, and gives what a parse of that

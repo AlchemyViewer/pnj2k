@@ -1971,8 +1971,15 @@ impl Decoder {
             .packets_for(data)
             .and_then(|p| p.tiles.get(t as usize))
             .and_then(|t| t.as_deref());
+        let mut stopped = false;
         let own = if let Some(k) = kept {
-            w.extend_from(&k.warnings);
+            // Read for every resolution: a decode that discards levels
+            // reads no further than the last packet of those it keeps
+            // (`Keep::stop`), and warns and reaches as such a read would.
+            let stop = k.stop(req.reduce);
+            stopped = stop.is_some();
+            let warned = stop.map_or(k.warnings.len(), |before| before.min(k.warnings.len()));
+            w.extend_from(&k.warnings[..warned]);
             None
         } else {
             let mut tile = std::mem::take(&mut self.tile);
@@ -1989,6 +1996,10 @@ impl Decoder {
             (None, None) => unreachable!("a tile is kept or read"),
         };
         reach.add(tile, p.layers);
+        if stopped {
+            // Packets came after the last such a read gives.
+            reach.cut_short();
+        }
         let result = if self.needed.contains(&true) {
             self.tile_body(cs, data, t, p, req, comps, area, joins, tile, target, w)
         } else {
@@ -5908,6 +5919,13 @@ impl ReachAcc {
         let whole = tile.precincts.iter().all(|p| p.complete >= layers);
         self.complete &= whole;
         self.counted = true;
+    }
+
+    /// Counts the tile last added as not read whole, whatever its packets
+    /// hold: a decode that discards levels stopped reading it before
+    /// packets that came after the last of the resolutions it keeps.
+    pub(crate) fn cut_short(&mut self) {
+        self.complete = false;
     }
 
     /// Counts the tiles `other` has counted as well.

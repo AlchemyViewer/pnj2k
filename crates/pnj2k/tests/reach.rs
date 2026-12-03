@@ -1,7 +1,9 @@
 //! What a decode and a codestream report of the layers their data held.
 
 use pnj2k::{
-    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode, encode::Layer,
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode, Progression,
+    decode::Image,
+    encode::{Layer, Markers, Tiles},
 };
 
 /// A codestream of 65 535 layers, the most there can be (T.800 Table A.14),
@@ -33,10 +35,11 @@ fn the_most_layers_there_can_be_are_all_reached() {
 }
 
 /// A decode that discards levels reads packets only as far as the last it
-/// needs. Its pixels are those of a decode of packets read whole (an
-/// extended codestream's), its reach counts for its own number of discards
-/// and more as the codestream's does, and with three layers in LRCP the
-/// last layer's higher resolutions come after, so it is not complete.
+/// needs. Its reach counts for its own number of discards and more as the
+/// codestream's does, and with three layers in LRCP the last layer's higher
+/// resolutions come after, so it is not complete. A decode of packets read
+/// whole (an extended codestream's) gives the same pixels and the same
+/// reach.
 #[test]
 fn a_reduced_decode_reaches_its_own_discards() {
     let pixels: Vec<u8> = (0..64 * 64 * 3).map(|i| (i * 7 % 251) as u8).collect();
@@ -66,6 +69,7 @@ fn a_reduced_decode_reaches_its_own_discards() {
             assert_eq!(reach.layers(r), want, "reduce {reduce}, layers({r})");
         }
         assert_eq!(reach.is_complete(), reduce == 0, "reduce {reduce}");
+        assert_eq!(kept.reach(), reach, "reduce {reduce}");
     }
 }
 
@@ -119,4 +123,108 @@ fn a_tile_cut_short_as_b11_allows_decodes_as_its_prefix() {
         let reach = cs.reach(&cut).unwrap();
         assert_eq!(reach, prefix.reach(&bytes[..end]).unwrap(), "{percent}%");
     }
+}
+
+/// A codestream extended over growing prefixes decodes each as a parse of
+/// that prefix does: the same samples, reach and warnings, whatever levels,
+/// components, layers or region the decode asks for. A decode that
+/// discards levels reads a tile's packets only as far as the last of the
+/// resolutions it keeps. An extended codestream's packets were read for
+/// every resolution, and its decodes once took the warnings of the packets
+/// after that point too, and counted the tile whole where the data was.
+#[test]
+fn an_extended_codestream_decodes_as_a_parse_of_its_prefix() {
+    let (w, h) = (64u32, 48u32);
+    let pixels: Vec<u8> = (0..w * h * 3)
+        .map(|n| ((n * 31) ^ ((n >> 5) * 7)) as u8)
+        .collect();
+    let requests = [
+        DecodeRequest::new().reduce(1),
+        DecodeRequest::new().reduce(2),
+        DecodeRequest::new().reduce(3),
+        DecodeRequest::new().reduce(1).components(1..2),
+        DecodeRequest::new().reduce(2).layers(1),
+        // The right-hand tiles, at half size.
+        DecodeRequest::new().reduce(1).region(20, 4, 8, 16),
+    ];
+    // Reduced decodes that read less of the data than a whole one: that
+    // warned of less, and that were not complete where it was.
+    let (mut fewer_warnings, mut cut_short) = (0, 0);
+    for (progression, markers) in [
+        (Progression::Lrcp, Markers::SOP | Markers::EPH),
+        (Progression::Rlcp, Markers::SOP),
+        (
+            Progression::Rpcl,
+            Markers::PPT | Markers::SOP | Markers::EPH,
+        ),
+        (Progression::Pcrl, Markers::PPM | Markers::SOP),
+        (Progression::Cprl, Markers::NONE),
+    ] {
+        let bytes = Encoder::new(
+            EncodeParams::builder()
+                .levels(3)
+                .code_blocks(16, 16)
+                .tiles(Tiles::new(32, 32))
+                .progression(progression)
+                .markers(markers)
+                .layers(&[Layer::Bytes(700), Layer::Bytes(1800), Layer::All])
+                .build()
+                .unwrap(),
+        )
+        .encode(&ImageRef::new(&pixels, w, h, (w * 3) as usize, 3))
+        .unwrap();
+        // Whole, and damaged where the last tile's highest resolutions lie.
+        let mut streams = vec![bytes.clone()];
+        for back in [12, 60] {
+            let mut damaged = bytes.clone();
+            let at = damaged.len() - back;
+            damaged[at..at + 6].fill(0xFF);
+            streams.push(damaged);
+        }
+        for data in &streams {
+            let mut extended: Option<Codestream> = None;
+            let mut decoder = Decoder::new();
+            let step = data.len() / 12;
+            for cut in (step..data.len()).step_by(step).chain([data.len()]) {
+                let prefix = &data[..cut];
+                let Ok(fresh) = Codestream::parse(prefix, Mode::Lenient) else {
+                    continue;
+                };
+                let extended = extended.get_or_insert_with(|| fresh.clone());
+                extended.extend(prefix).unwrap();
+                let at = format!(
+                    "{progression:?}, {markers:?}, {cut} of {} bytes",
+                    data.len()
+                );
+                assert_eq!(
+                    extended.reach(prefix).unwrap(),
+                    fresh.reach(prefix).unwrap(),
+                    "{at}"
+                );
+                let mut same = |req: &DecodeRequest<'_>| {
+                    let image = decoder.decode(&fresh, prefix, req).unwrap();
+                    let again = decoder.decode(extended, prefix, req).unwrap();
+                    let report = |i: &Image| (i.reach().clone(), i.warnings().to_vec());
+                    assert_eq!(report(&again), report(&image), "{at}, {req:?}");
+                    assert!(again == image, "{at}, {req:?}: the samples differ");
+                    image
+                };
+                let whole = same(&DecodeRequest::new());
+                for req in &requests {
+                    let image = same(req);
+                    fewer_warnings += usize::from(image.warnings().len() < whole.warnings().len());
+                    cut_short +=
+                        usize::from(whole.reach().is_complete() && !image.reach().is_complete());
+                }
+            }
+        }
+    }
+    assert!(
+        fewer_warnings > 0,
+        "no damage lay past a reduced decode's packets"
+    );
+    assert!(
+        cut_short > 0,
+        "no reduced decode stopped before the data's end"
+    );
 }
