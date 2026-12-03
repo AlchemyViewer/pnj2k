@@ -317,7 +317,8 @@ small tile on the caller's alone; reading the packet headers and writing
 the packets and marker segments stay on the caller's thread. What the
 threads past the first reserve, a code-block decoder's buffers and the
 largest code-block's magnitudes, counts against the codestream's
-`Limits::max_decoded_bytes`, as a decode's code-block decoders do.
+`Limits::max_decoded_bytes`, as a decode's code-block decoders do, and
+so does what a transcode writes, on any number of threads alike.
 
 ## Speed
 

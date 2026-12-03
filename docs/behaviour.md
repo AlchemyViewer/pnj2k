@@ -73,6 +73,15 @@ synthesised ahead for each thread past the first, a copy of the largest
 tile code-block's codewords per thread, and shared locks at their largest
 platform size.
 
+A transcode counts what it writes against `max_decoded_bytes`, apart
+from what its threads reserve: the HT bytes of a tile's code-blocks, with
+the packets of the tiles before it, as each block is transcoded; the
+tile's packets beside those bytes; and the output beside the packets it
+is made of. A codestream of many layers makes `Layers::Exact` several
+times its size, which this bounds. A transcode spread over threads stops
+them past the limit and finds again on the caller's thread the block one
+thread stops at, so that its error is one thread's.
+
 Other parse storage grows with input length. Tile-component coding
 parameters have an entry budget of `max(input_bytes, 65536)`. A parse
 exceeding that budget fails with `Error::LimitExceeded` before allocating

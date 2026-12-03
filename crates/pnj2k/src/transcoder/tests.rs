@@ -1042,7 +1042,8 @@ fn threads_fail_as_one_thread_does() {
 }
 
 /// What the threads past the first reserve counts against the
-/// codestream's limit on decoded bytes; one thread counts nothing there.
+/// codestream's limit on decoded bytes; one thread reserves nothing there,
+/// and counts only what it writes.
 #[test]
 fn threads_count_against_the_decoded_bytes_limit() {
     let bytes = encode(EncodeParams::second_life(), 256, 256, 3, 12);
@@ -1060,12 +1061,89 @@ fn threads_count_against_the_decoded_bytes_limit() {
     };
     let (on, off) = at(reserved);
     assert_eq!(on.unwrap(), off.unwrap());
+    let threads_over = |r: &Result<Vec<u8>, Error>| matches!(r, Err(Error::LimitExceeded { what, .. }) if *what != blocks::WRITTEN);
     let (on, off) = at(reserved - 1);
-    assert!(matches!(on, Err(Error::LimitExceeded { .. })), "{on:?}");
+    assert!(threads_over(&on), "{on:?}");
     off.unwrap();
     let (on, off) = at(0);
-    assert!(matches!(on, Err(Error::LimitExceeded { .. })), "{on:?}");
-    off.unwrap();
+    assert!(threads_over(&on), "{on:?}");
+    assert!(
+        matches!(
+            off,
+            Err(Error::LimitExceeded {
+                what: blocks::WRITTEN,
+                ..
+            })
+        ),
+        "{off:?}"
+    );
+}
+
+/// What a transcode writes, its code-blocks' HT bytes and the packets made
+/// of them, then the output beside those, counts against the codestream's
+/// limit on decoded bytes: the least limit that takes a transcode gives
+/// its bytes, one less refuses it, and on threads every limit gives what
+/// one thread gives, error for error, where their reservation fits.
+#[test]
+fn what_a_transcode_writes_counts_against_the_decoded_bytes_limit() {
+    let params = EncodeParams::builder()
+        .layers(&[Layer::Bytes(4000), Layer::Bytes(15_000), Layer::All])
+        .tiles(Tiles::new(100, 160))
+        .code_blocks(32, 32)
+        .build()
+        .unwrap();
+    let bytes = encode(params, 200, 160, 3, 17);
+    let threads = ScopedThreads::new(2);
+    let reserved = blocks::thread_bytes((32, 32), false);
+    let mut compared = 0;
+    for form in FORMS {
+        let tp = TranscodeParams::new().layers(form);
+        let at = |limit: u64, executor: Option<&dyn Executor>| {
+            let limits = Limits::new().max_decoded_bytes(limit);
+            let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+            let mut transcoder = Transcoder::new(tp);
+            transcoder.crew.every = true;
+            match executor {
+                Some(e) => transcoder.on(e).transcode(&cs, &bytes),
+                None => transcoder.transcode(&cs, &bytes),
+            }
+        };
+        let (want, _) = transcode(&bytes, tp).unwrap();
+        // The least limit a transcode on one thread takes.
+        let (mut lo, mut hi) = (0, 4 * want.len() as u64);
+        assert_eq!(at(hi, None).unwrap(), want);
+        while lo + 1 < hi {
+            let mid = u64::midpoint(lo, hi);
+            if at(mid, None).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let least = hi;
+        // The output, and the packets it is made of beside it.
+        assert!(least > want.len() as u64 * 3 / 2, "{form:?}: {least}");
+        assert_eq!(at(least, None).unwrap(), want, "{form:?}");
+        match at(least - 1, None) {
+            Err(Error::LimitExceeded { value, limit, .. }) => {
+                assert_eq!((value, limit), (least, least - 1), "{form:?}");
+            }
+            other => panic!("{form:?}: {other:?}"),
+        }
+        // Limits that stop the code-blocks of the first tile, of the
+        // second, its packets, and the output.
+        for limit in [least / 8, least / 4, least / 3, least / 2, least - 1, least] {
+            if limit >= reserved {
+                assert_eq!(
+                    at(limit, Some(&threads)),
+                    at(limit, None),
+                    "{form:?} at {limit}"
+                );
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared >= 15, "{compared}");
 }
 
 /// Where marker segment `code` starts, walking the segments from `from`,

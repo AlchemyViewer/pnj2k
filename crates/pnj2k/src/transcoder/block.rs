@@ -105,6 +105,25 @@ impl Lists {
         self.pieces.clear();
         self.contribs.clear();
     }
+
+    /// The bytes the lists hold: what a transcode counts against its limit
+    /// for the code-blocks transcoded.
+    pub(super) fn bytes(&self) -> u64 {
+        (self.arena.len()
+            + self.pieces.len() * size_of::<Piece>()
+            + self.contribs.len() * size_of::<Contrib>()) as u64
+    }
+}
+
+/// The most bytes the HT block coder writes for one set of a block of
+/// `samples` samples and `planes` bit-planes, with room to spare: an HT
+/// set codes each sample's magnitude bits and sign in MagSgn, a share of
+/// its quad's VLC and MEL codes of under seven bits, and a bit each of
+/// SigProp and MagRef, every byte of them stuffed to seven bits at the
+/// least (T.814 7.3, 7.4, 7.5): (planes + 11) / 7 bytes a sample, which
+/// this doubles, and a few for each segment's end.
+fn set_bytes(samples: usize, planes: u32) -> usize {
+    samples * (planes as usize + 16) / 4 + 64
 }
 
 /// A code-block's working memory, kept from block to block.
@@ -274,6 +293,15 @@ pub(super) fn transcode(
         prev = Some(t);
     }
     stats.sets = s.sets.len() as u32;
+    // What the lists take for the block, reserved where the system may
+    // refuse it: each set's bytes before it is coded, below; a
+    // contribution to each layer; and its segments, three to a set taken
+    // and two to a set skipped between, a placeholder or the rest of a
+    // refinement segment more to each contribution.
+    coded.contribs.try_reserve(s.m.len())?;
+    coded
+        .pieces
+        .try_reserve(3 * s.m.len() + 3 * (last_set as usize + 1))?;
     // The sets before the first are bit-planes skipped: counted with the
     // zero bit-planes but for the placeholder passes that keep the block in
     // the packet that first held it, as T.803's HTJ2K codestreams have it.
@@ -295,6 +323,8 @@ pub(super) fn transcode(
                 decoded = set.upto;
             }
             let refined = set.refined > 0;
+            let samples = (blk.width * blk.height) as usize;
+            coded.arena.try_reserve(set_bytes(samples, blk.planes))?;
             let bytes = code_set(blk, coder, s, &mut coded.arena, set.k, refined, set.split)?;
             s.coded_sets.push((set.k, bytes));
         }

@@ -257,6 +257,14 @@ impl Units {
         self.ends.clear();
     }
 
+    /// Reserves room for `units` more units of `bytes` bytes together, where
+    /// the system may refuse it.
+    fn reserve(&mut self, bytes: usize, units: usize) -> Result<(), Error> {
+        self.bytes.try_reserve(bytes)?;
+        self.ends.try_reserve(units)?;
+        Ok(())
+    }
+
     /// Ends the unit whose bytes were put since the last ended.
     fn end(&mut self) {
         self.ends.push(self.bytes.len());
@@ -291,6 +299,8 @@ fn put_series(out: &mut Vec<u8>, marker: u16, units: &Units) -> Result<(), Error
                 "a packet header longer than a marker segment holds",
             ));
         }
+        // The unit, and a segment's marker, length and index before it.
+        out.try_reserve(u.len() + 5)?;
         if held + u.len() > MOST {
             end_segment(out, at);
             index = index.checked_add(1).ok_or(Error::Unsupported(
@@ -382,18 +392,20 @@ pub(super) struct Scratch {
     /// Each tile's tile-parts in the output, by tile.
     counts: Vec<u32>,
     units: Units,
+    /// The output's main header.
+    main: Vec<u8>,
 }
 
-/// Writes the output: the input's headers with the changes `h` and `parts`
-/// call for, each tile-part's packets, and EOC.
-pub(super) fn write(
+/// Makes the output's headers, with the changes `h` and `parts` call for,
+/// into `s`: the length of the output that [`put`] then writes, or
+/// [`Error::OutOfMemory`] where the system refuses the headers' memory.
+pub(super) fn prepare(
     d: &[u8],
     scan: &Scan,
     parts: &[PartOut],
     h: &Header,
     s: &mut Scratch,
-    out: &mut Vec<u8>,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     // Each output tile-part's header, its index in its tile, and its
     // length.
     s.headers.clear();
@@ -401,17 +413,23 @@ pub(super) fn write(
     s.psots.clear();
     s.tparts.clear();
     s.counts.clear();
+    s.header_ends.try_reserve(parts.len())?;
+    s.psots.try_reserve(parts.len())?;
+    s.tparts.try_reserve(parts.len())?;
     let main_ppm = scan.main_has(PPM);
     for p in parts {
         let input = &scan.parts[p.part];
         let tile = usize::from(input.tile);
         if s.counts.len() <= tile {
+            s.counts.try_reserve(tile + 1 - s.counts.len())?;
             s.counts.resize(tile + 1, 0);
         }
         s.tparts.push(s.counts[tile] as u8);
         s.counts[tile] += 1;
         let start = s.headers.len();
         let mut plt = false;
+        let copied = input.header.iter().map(|seg| seg.at.len()).sum();
+        s.headers.try_reserve(copied)?;
         for seg in &input.header {
             let bytes = &d[seg.at.clone()];
             match seg.marker {
@@ -424,6 +442,7 @@ pub(super) fn write(
         }
         if plt {
             s.units.clear();
+            s.units.reserve(5 * p.lens.len(), p.lens.len())?;
             for &l in &p.lens {
                 length_bytes(l, &mut s.units.bytes);
                 s.units.end();
@@ -435,7 +454,9 @@ pub(super) fn write(
         // PPT segments lay: A.7.5 lets them lie in that tile-part's header
         // or an earlier one of the tile.
         if !main_ppm && !p.head_lens.is_empty() {
-            header_units(&p.heads, &p.head_lens, None, &mut s.units);
+            s.units.clear();
+            s.units.reserve(p.heads.len(), p.head_lens.len())?;
+            append_header_units(&p.heads, &p.head_lens, None, &mut s.units);
             put_series(&mut s.headers, PPT, &s.units)?;
         }
         let psot = 12 + s.headers.len() - start + 2 + p.body.len();
@@ -446,6 +467,10 @@ pub(super) fn write(
         s.header_ends.push(s.headers.len());
     }
 
+    // The main header.
+    let out = &mut s.main;
+    out.clear();
+    out.try_reserve(scan.main.iter().map(|seg| seg.at.len()).sum::<usize>() + 64)?;
     let (mut tlm, mut plm, mut ppm) = (false, false, false);
     for seg in &scan.main {
         let bytes = &d[seg.at.clone()];
@@ -471,6 +496,9 @@ pub(super) fn write(
             PLM if !std::mem::replace(&mut plm, true) => write_plm(out, parts, &mut s.units)?,
             PPM if !std::mem::replace(&mut ppm, true) => {
                 s.units.clear();
+                let heads = parts.iter().map(|p| p.heads.len() + 4).sum();
+                let units = parts.iter().map(|p| p.head_lens.len().max(1)).sum();
+                s.units.reserve(heads, units)?;
                 for p in parts {
                     let nppm = p.heads.len();
                     append_header_units(&p.heads, &p.head_lens, Some(nppm), &mut s.units);
@@ -486,6 +514,15 @@ pub(super) fn write(
             _ => out.extend_from_slice(bytes),
         }
     }
+    let parts_bytes: usize = s.psots.iter().map(|&p| p as usize).sum();
+    Ok(s.main.len() + parts_bytes + 2)
+}
+
+/// Writes the output [`prepare`] made the headers of into `s`: its main
+/// header, each tile-part's header and packets, and EOC, in the room
+/// `prepare` said it takes, which `out` must have.
+pub(super) fn put(d: &[u8], scan: &Scan, parts: &[PartOut], s: &Scratch, out: &mut Vec<u8>) {
+    out.extend_from_slice(&s.main);
     let mut start = 0;
     for (i, p) in parts.iter().enumerate() {
         let input = &scan.parts[p.part];
@@ -503,14 +540,6 @@ pub(super) fn write(
         out.extend_from_slice(&p.body);
     }
     out.extend_from_slice(&EOC.to_be_bytes());
-    Ok(())
-}
-
-/// A tile-part's packet headers as the units of a PPT series, each whole,
-/// into `units`.
-fn header_units(heads: &[u8], lens: &[u32], nppm: Option<usize>, units: &mut Units) {
-    units.clear();
-    append_header_units(heads, lens, nppm, units);
 }
 
 /// A tile-part's packet headers as units of a PPM or PPT series, each
@@ -548,6 +577,7 @@ fn write_tlm(
         _ => 2,
     };
     let per = ((65_535 - 4) / (usize::from(st) + 4)).max(1);
+    out.try_reserve(parts.len() * (usize::from(st) + 4) + 6 * (parts.len() / per + 1))?;
     let mut first = 0;
     while first < parts.len() {
         let z = u8::try_from(first / per)
@@ -575,6 +605,9 @@ fn write_tlm(
 /// cannot be listed, and A.7.2 then forbids PLM.
 fn write_plm(out: &mut Vec<u8>, parts: &[PartOut], units: &mut Units) -> Result<(), Error> {
     units.clear();
+    let bytes = parts.iter().map(|p| 1 + 5 * p.lens.len()).sum();
+    let count = parts.iter().map(|p| p.lens.len().max(1)).sum();
+    units.reserve(bytes, count)?;
     for p in parts {
         // Each length a unit, the first with Nplm before it, which counts
         // the bytes of them all; Nplm alone where the part has none.

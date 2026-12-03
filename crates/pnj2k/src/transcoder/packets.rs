@@ -4,6 +4,7 @@
 use super::block::{Lists, Out};
 use super::blocks::Worker;
 use super::markers::PartOut;
+use crate::Error;
 use crate::encoder::packets::{BitWriter, TagTree, UNKNOWN};
 use crate::tier2::Packet;
 use crate::tile::{Band, Tile};
@@ -87,7 +88,9 @@ fn block_index(band: &Band, x: u32, y: u32) -> usize {
 /// their headers into the tile-part's packed headers where `packed`, else
 /// before their bodies; an SOP marker segment before each where `sop`,
 /// numbering the packets written, and EPH after each header where `eph`.
-/// Packets of layers from `layers` on are left out.
+/// Packets of layers from `layers` on are left out. Gives the bytes the
+/// tile-parts took, or [`Error::OutOfMemory`] where the system refuses
+/// them.
 #[expect(
     clippy::too_many_arguments,
     reason = "a tile's packets, where they go, and how they are marked"
@@ -104,7 +107,8 @@ pub(super) fn write(
     sop: bool,
     eph: bool,
     packed: bool,
-) {
+) -> Result<u64, Error> {
+    let mut added = 0u64;
     let bands = tile.precinct_bands.len();
     trees.pairs.truncate(bands);
     trees.pairs.resize_with(bands, Default::default);
@@ -206,6 +210,8 @@ pub(super) fn write(
                             lblock += 1;
                         }
                         bits.put(0);
+                        let bytes: u32 = pieces.iter().map(|p| p.len).sum();
+                        body.try_reserve(bytes as usize)?;
                         for p in pieces {
                             bits.bits(p.len, lblock + p.passes.ilog2());
                             body.extend_from_slice(
@@ -222,6 +228,14 @@ pub(super) fn write(
             bits.out.extend_from_slice(&[0xFF, 0x92]);
         }
         let out = &mut parts[part];
+        // SOP's six bytes, the header and the body.
+        let bytes = 6 + bits.out.len() + body.len();
+        out.body.try_reserve(bytes)?;
+        out.lens.try_reserve(1)?;
+        if packed {
+            out.heads.try_reserve(bits.out.len())?;
+            out.head_lens.try_reserve(1)?;
+        }
         let mut len = body.len();
         if sop {
             // Nsop numbers a tile's packets from 0 (A.8.1).
@@ -240,8 +254,10 @@ pub(super) fn write(
         }
         out.body.extend_from_slice(&body);
         out.lens.push(len as u32);
+        added += (len + if packed { bits.out.len() } else { 0 }) as u64;
     }
     trees.bits = bits;
     trees.body = body;
     trees.blanks.retain(|b| b.used);
+    Ok(added)
 }

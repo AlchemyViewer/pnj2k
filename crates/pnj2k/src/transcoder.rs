@@ -11,6 +11,8 @@ mod packets;
 #[cfg(test)]
 mod tests;
 
+use std::sync::atomic::AtomicU64;
+
 use crate::codestream::{Codestream, RSIZ_HT, block_style, jp2};
 use crate::encoder::{self, Jp2};
 use crate::error::Warnings;
@@ -18,7 +20,7 @@ use crate::executor::Executor;
 use crate::jp2::{ChannelDefinition, Jp2Header};
 use crate::tier2::{self, Keep};
 use crate::tile::Tile;
-use crate::{Error, Mode, Warning};
+use crate::{Error, Mode, Warning, limits};
 
 /// Which quality layers a transcode writes, and how a code-block's passes
 /// lie over them.
@@ -275,7 +277,9 @@ impl Transcoder {
     /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes), as
     /// a decode's code-block decoders do: a transcode is refused on many
     /// threads only where that limit is below a few hundred kilobytes a
-    /// thread, and a transcode on one thread counts nothing against it.
+    /// thread, and a transcode on one thread reserves nothing against it.
+    /// What a transcode writes counts against the limit on its own, alike
+    /// on any number of threads ([`transcode_into`](Transcoder::transcode_into)).
     ///
     /// # Examples
     ///
@@ -350,8 +354,16 @@ impl Transcoder {
     ///   why.
     ///
     /// [`EncodeParamsBuilder::jp2`]: crate::encode::EncodeParamsBuilder::jp2
-    /// - [`Error::LimitExceeded`] and [`Error::OutOfMemory`] as a decode
-    ///   gives them.
+    /// - [`Error::LimitExceeded`] as a decode gives it, and where what the
+    ///   transcode writes passes the codestream's
+    ///   [`max_decoded_bytes`](crate::Limits::max_decoded_bytes): the HT
+    ///   bytes of a tile's code-blocks with the packets of the tiles before
+    ///   it, counted block by block, the tile's packets beside those bytes,
+    ///   and then the output beside the packets it is made of. A
+    ///   codestream of many layers takes [`Layers::Exact`] to several times
+    ///   its bytes, which this bounds.
+    /// - [`Error::OutOfMemory`] as a decode gives it, and where the system
+    ///   refuses the memory of what the transcode writes.
     pub fn transcode_into(
         &mut self,
         cs: &Codestream,
@@ -473,6 +485,11 @@ impl Transcoder {
         // irreversible.
         let mut tally = blocks::Tally::default();
         let mut irreversible = false;
+        // What the transcode writes, the packets of the tiles done and the
+        // HT bytes of the tile being transcoded, and then the output, held
+        // to the limit on decoded bytes.
+        let limit = cs.limits.max_decoded_bytes;
+        let mut written = 0u64;
         let mut next = 0;
         while next < self.by_tile.len() {
             // The tile's tile-parts, in the order the data holds them.
@@ -578,14 +595,13 @@ impl Transcoder {
                 out_layers,
                 bound,
                 t,
+                written,
+                limit,
+                held: AtomicU64::new(0),
             };
-            self.crew.run(
-                &sweep,
-                &mut self.outs,
-                &mut tally,
-                executor,
-                cs.limits.max_decoded_bytes,
-            )?;
+            self.crew
+                .run(&sweep, &mut self.outs, &mut tally, executor, limit)?;
+            let held = sweep.held.into_inner();
 
             // The tile's packets, into the tile-parts that held them; their
             // headers packed where the input's were read packed, in PPM or
@@ -595,7 +611,7 @@ impl Transcoder {
                 || cs.tiles[t as usize]
                     .as_deref()
                     .is_some_and(|ct| !ct.ppt.is_empty());
-            packets::write(
+            written += packets::write(
                 &self.tile,
                 &mut self.outs,
                 self.crew.workers(),
@@ -607,7 +623,9 @@ impl Transcoder {
                 p.sop,
                 p.eph,
                 packed,
-            );
+            )?;
+            // The packets, beside the HT bytes they were made of.
+            limits::check(blocks::WRITTEN, written.saturating_add(held), limit)?;
         }
 
         // CAP's Ccap15 (T.814 Table A.2): every code-block HT (bits 15
@@ -656,14 +674,16 @@ impl Transcoder {
             held,
             wide: cs.siz.components.len() > 256,
         };
-        out.try_reserve(data.len() + data.len() / 4 + 1024)
-            .map_err(|_| Error::OutOfMemory)?;
+        // The output, beside the packets it is made of; and a JPH file's
+        // boxes, then its codestream box, before the codestream.
+        let len = markers::prepare(data, scan, &self.parts, &header, &mut self.marks)?;
+        let size = len + boxes.as_ref().map_or(0, |b| b.len() + 16);
+        limits::check(blocks::WRITTEN, written.saturating_add(size as u64), limit)?;
+        out.try_reserve(size)?;
         let start = out.len();
-        markers::write(data, scan, &self.parts, &header, &mut self.marks, out)?;
-        // A JPH file's boxes, then its codestream box, before the
-        // codestream.
+        markers::put(data, scan, &self.parts, &self.marks, out);
         if let Some(mut boxes) = boxes {
-            encoder::jp2::codestream_box(&mut boxes, (out.len() - start) as u64);
+            encoder::jp2::codestream_box(&mut boxes, len as u64);
             out.splice(start..start, boxes);
         }
         Ok(report)

@@ -426,7 +426,14 @@ as written.
   on 16 started for each transcode. What each thread past the first
   reserves, a code-block decoder's buffers and the largest code-block's
   magnitudes, counts against `Limits::max_decoded_bytes`, as a decode's
-  code-block decoders do; one thread counts nothing.
+  code-block decoders do; one thread reserves nothing.
+- What a transcode writes counts against `Limits::max_decoded_bytes`: a
+  tile's HT code-block bytes with the packets of the tiles before it,
+  block by block, then the tile's packets beside those bytes, and then the
+  output beside the packets: `Error::LimitExceeded`, the same on any number
+  of threads, past it. That memory is reserved where the system may refuse
+  it, `Error::OutOfMemory`, and the transcoder transcodes again after
+  either.
 
 ### C API
 

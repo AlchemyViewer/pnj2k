@@ -7,7 +7,7 @@
 //! which worker took it or when, so the packets written from the lists are
 //! the same on any number of threads.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::Layers;
@@ -72,7 +72,18 @@ pub(super) struct Sweep<'a> {
     pub(super) bound: Option<u8>,
     /// The tile, for what a fault is reported against.
     pub(super) t: u32,
+    /// What the transcode has written before the tile, and the most it may
+    /// write with the tile's code-blocks' HT bytes
+    /// ([`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes)).
+    pub(super) written: u64,
+    pub(super) limit: u64,
+    /// What the tile's code-blocks' lists hold, as they are transcoded.
+    pub(super) held: AtomicU64,
 }
+
+/// What the transcode's limit counts of what it writes: the bytes of the
+/// HT code-blocks and the packets made of them, and then the output.
+pub(super) const WRITTEN: &str = "bytes of HT code-blocks and packets a transcode writes";
 
 /// What the code-blocks transcoded came to, for the report and CAP.
 #[derive(Clone, Debug, Default)]
@@ -244,7 +255,11 @@ impl Crew {
     /// # Errors
     ///
     /// The error of the first block, in the sweep's order, that fails, as
-    /// one thread gives it. [`Error::LimitExceeded`] where what the
+    /// one thread gives it, or [`Error::LimitExceeded`] at the first that
+    /// takes what the transcode writes past the sweep's limit, whichever
+    /// comes first: threads that pass that limit stop, and the caller's
+    /// thread finds which again from the start, so that the error is one
+    /// thread's on any number. [`Error::LimitExceeded`] where what the
     /// threads reserve passes `limit`. [`Error::OutOfMemory`] where the
     /// system refuses a worker. [`Error::InvalidRequest`] for an executor
     /// that returns with a job not run to its end.
@@ -278,15 +293,7 @@ impl Crew {
             w.fail_at.clone_from(&self.fail_at);
         }
         if jobs < 2 {
-            let w = &mut workers[0];
-            // On the caller's thread each block goes straight to its place.
-            for (_, lane, bi) in sweep.places(0, sweep.blocks) {
-                if let Some(o) = sweep.stage(w, lane, bi)? {
-                    outs[bi] = o;
-                }
-            }
-            tally.take(&mut w.tally);
-            return Ok(());
+            return sweep.one(&mut workers[0], outs, tally);
         }
         let executor = executor.expect("more jobs than one only on an executor");
         let shared = Shared {
@@ -295,6 +302,7 @@ impl Crew {
             halt: AtomicUsize::new(usize::MAX),
             failed: Mutex::new(None),
             at_once: (sweep.blocks / (jobs * TAKES_PER_THREAD)).clamp(1, MOST_AT_ONCE),
+            over: AtomicBool::new(false),
         };
         let cells: Vec<Mutex<&mut Worker>> = workers.iter_mut().map(Mutex::new).collect();
         executor.run(jobs, &|i| {
@@ -306,6 +314,17 @@ impl Crew {
             }
         });
         drop(cells);
+        // Past the limit, the threads stop wherever they were; where one
+        // thread would stop, and with what error, the caller's finds again
+        // from the start, the threads' lists let go.
+        if shared.over.into_inner() {
+            for w in workers.iter_mut() {
+                w.clear();
+                w.lists = Lists::default();
+            }
+            sweep.held.store(0, Ordering::Relaxed);
+            return sweep.one(&mut workers[0], outs, tally);
+        }
         let failed = shared
             .failed
             .into_inner()
@@ -351,6 +370,36 @@ pub(super) fn thread_bytes((width, height): (u32, u32), wide: bool) -> u64 {
 }
 
 impl Sweep<'_> {
+    /// Transcodes every block on the caller's thread, with `w`, each
+    /// straight to its place in `outs`, counting what it came to in
+    /// `tally`; and fails at the first block that fails, or that takes
+    /// what the transcode writes past its limit.
+    fn one(&self, w: &mut Worker, outs: &mut [Out], tally: &mut Tally) -> Result<(), Error> {
+        for (_, lane, bi) in self.places(0, self.blocks) {
+            let before = w.lists.bytes();
+            if let Some(o) = self.stage(w, lane, bi)? {
+                outs[bi] = o;
+            }
+            if let Some(total) = self.count(w.lists.bytes() - before) {
+                return Err(Error::LimitExceeded {
+                    what: WRITTEN,
+                    value: total,
+                    limit: self.limit,
+                });
+            }
+        }
+        tally.take(&mut w.tally);
+        Ok(())
+    }
+
+    /// Counts `grown` more bytes in the tile's lists: what the transcode
+    /// has then written, where that passes its limit.
+    fn count(&self, grown: u64) -> Option<u64> {
+        let held = self.held.fetch_add(grown, Ordering::Relaxed) + grown;
+        let total = self.written.saturating_add(held);
+        (total > self.limit).then_some(total)
+    }
+
     /// The samples of the sweep's blocks; the width and height of a block
     /// as large as any, each side the most any has; and whether any
     /// block's magnitudes may take 64 bits.
@@ -457,6 +506,9 @@ struct Shared<'a> {
     failed: Mutex<Option<(usize, Error)>>,
     /// The blocks a job takes at once.
     at_once: usize,
+    /// Whether what the transcode writes has passed its limit, which stops
+    /// every job.
+    over: AtomicBool,
 }
 
 impl Shared<'_> {
@@ -474,9 +526,10 @@ impl Shared<'_> {
             for (p, lane, bi) in self.sweep.places(from, to) {
                 // The blocks before a failure are transcoded, so that the
                 // first of the sweep to fail is found, as on one thread.
-                if p >= self.halt.load(Ordering::Relaxed) {
+                if p >= self.halt.load(Ordering::Relaxed) || self.over.load(Ordering::Relaxed) {
                     return;
                 }
+                let before = w.lists.bytes();
                 match self.sweep.stage(w, lane, bi) {
                     Ok(Some(o)) => w.done.push((bi as u32, o)),
                     Ok(None) => {}
@@ -484,6 +537,10 @@ impl Shared<'_> {
                         self.fail(p, e);
                         return;
                     }
+                }
+                if self.sweep.count(w.lists.bytes() - before).is_some() {
+                    self.over.store(true, Ordering::Relaxed);
+                    return;
                 }
             }
         }
@@ -531,6 +588,9 @@ mod tests {
             out_layers: 1,
             bound: None,
             t: 0,
+            written: 0,
+            limit: u64::MAX,
+            held: AtomicU64::new(0),
         };
         let all: Vec<(usize, usize)> = sweep.places(0, 12).map(|(p, _, bi)| (p, bi)).collect();
         let want = [100, 101, 102, 200, 201, 202, 203, 204, 205, 206, 300, 301];
@@ -558,6 +618,9 @@ mod tests {
             out_layers: 1,
             bound: None,
             t: 0,
+            written: 0,
+            limit: u64::MAX,
+            held: AtomicU64::new(0),
         };
         let shared = Shared {
             sweep: &sweep,
@@ -565,6 +628,7 @@ mod tests {
             halt: AtomicUsize::new(usize::MAX),
             failed: Mutex::new(None),
             at_once: 1,
+            over: AtomicBool::new(false),
         };
         for p in [40, 7, 20] {
             shared.fail(p, failure(p));
