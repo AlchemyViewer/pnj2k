@@ -439,7 +439,9 @@ In lenient mode:
   header box without an image header box or a colour specification box,
   or with a palette box but no component mapping box (I.5.3.4), is read
   without it, the palette ignored (`Warning::MissingBox`, naming the
-  box's type).
+  box's type). So is a header box with an image header box but no bits
+  per component box where the codestream's components differ in depth or
+  sign (I.5.3.1), the components read as SIZ gives them.
 - **Boxes out of place.** A file type box that does not follow the
   signature, a header box after the codestream box where none comes
   before it, and an image header box that is not its header box's first
@@ -451,7 +453,11 @@ In lenient mode:
   file holds nowhere else, and damage there ends the search, not the
   parse.
 - **Boxes that disagree with the codestream.** An image header box whose
-  height, width or component count is not that of SIZ's image (I.5.3.1),
+  height, width, component count or bits per component (BPC) is not that
+  of SIZ's image, or that is not 22 bytes long, or whose compression type
+  is not 7 or whose UnkC or IPR is past 1 (I.5.3.1, Table I.5), a bits
+  per component box whose bits are not SIZ's, one for each component, or
+  whose components are all alike, where I.5.3.2 has the box not found,
   a component mapping box with a mapping type Table I.14 reserves (MTYP
   past 1), read as direct use, or that names a component the codestream
   does not have or a column the palette does not have (I.5.3.5), or in a

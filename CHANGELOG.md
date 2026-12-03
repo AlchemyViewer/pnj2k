@@ -148,8 +148,12 @@ as written.
   out of place are warned of (`Warning::MissingBox`,
   `Warning::MisplacedBox`; `PNJ2K_WARNING_MISSING_BOX` and
   `PNJ2K_WARNING_MISPLACED_BOX` in C), a palette box without a component
-  mapping box among them, and a header box after the codestream box is
-  read. An image header box whose size or component count is not SIZ's,
+  mapping box and components of differing bits without a bits per
+  component box among them, and a header box after the codestream box is
+  read. An image header box whose size, component count or bits per
+  component is not SIZ's, or whose length, compression type, UnkC or IPR
+  T.800 I.5.3.1 does not allow, a bits per component box whose bits are
+  not SIZ's or whose components are all alike (I.5.3.2),
   a component mapping box of a reserved type, without a palette box, or
   that names a component or palette column the file does not have, a channel
   definition box that T.800 I.5.3.6 does not allow, and a colour

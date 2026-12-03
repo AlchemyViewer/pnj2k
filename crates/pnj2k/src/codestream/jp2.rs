@@ -515,12 +515,18 @@ pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
     find_codestream_box(data).map(|(contents, _)| contents)
 }
 
-/// Where the image header, component mapping and channel definition boxes
-/// a header was read from start, for [`check_against`] once the
-/// codestream's SIZ is read; and whether the codestream box is whole.
+/// Where the image header, bits per component, component mapping and
+/// channel definition boxes a header was read from start, for
+/// [`check_against`] once the codestream's SIZ is read; and whether the
+/// codestream box is whole.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Places {
     ihdr: Option<usize>,
+    /// Whether the image header box is the 22 bytes I.5.3.1 gives it, with
+    /// C 7 and UnkC and IPR each 0 or 1 (Table I.5): its fields that
+    /// [`check_against`] has no SIZ field to compare with.
+    ihdr_fields: bool,
+    bpcc: Option<usize>,
     /// The colour specification box a reader uses, the first it reads.
     colr: Option<usize>,
     cmap: Option<usize>,
@@ -677,12 +683,19 @@ fn read_header(
                 h.width = r.u32().ok_or(invalid("JP2 image header"))?;
                 h.components = r.u16().ok_or(invalid("JP2 image header"))?;
                 // The fields after NC are read where the box holds them.
-                h.bits_per_component = r.u8().unwrap_or(0);
-                h.compression = r.u8().unwrap_or(0);
-                h.colourspace_unknown = r.u8().is_some_and(|v| v != 0);
-                h.intellectual_property = r.u8().is_some_and(|v| v != 0);
+                let [bpc, c, unknown, ipr] = [r.u8(), r.u8(), r.u8(), r.u8()];
+                h.bits_per_component = bpc.unwrap_or(0);
+                h.compression = c.unwrap_or(0);
+                h.colourspace_unknown = unknown.is_some_and(|v| v != 0);
+                h.intellectual_property = ipr.is_some_and(|v| v != 0);
+                let flag = |v: Option<u8>| v.is_some_and(|v| v <= 1);
+                places.ihdr_fields =
+                    b.contents.end - pos == 22 && c == Some(7) && flag(unknown) && flag(ipr);
             }
-            BPCC => h.component_bits = r.rest().to_vec(),
+            BPCC => {
+                places.bpcc = Some(pos);
+                h.component_bits = r.rest().to_vec();
+            }
             RES => read_resolutions(data, b.contents.clone(), &mut h),
             COLR => {
                 // PREC and APPROX are ignored, as T.800 I.5.3.3 says readers
@@ -791,10 +804,12 @@ fn read_header(
 /// Checks header `h` against the codestream's `siz` and records mismatches
 /// in `w`. `places` supplies the box offsets.
 ///
-/// Checks image dimensions and component count against SIZ, component and
+/// Checks the image header's dimensions, component count and bits per
+/// component, and the bits per component box, against SIZ, component and
 /// palette indices in the component mapping, and channel definitions. See
-/// T.800 I.5.3.1, I.5.3.5 and I.5.3.6. Channel indices refer to palette-mapped
-/// channels when a palette applies, or directly to components otherwise.
+/// T.800 I.5.3.1, I.5.3.2, I.5.3.5 and I.5.3.6. Channel indices refer to
+/// palette-mapped channels when a palette applies, or directly to
+/// components otherwise.
 pub(crate) fn check_against(
     h: &Jp2Header,
     places: Places,
@@ -803,10 +818,34 @@ pub(crate) fn check_against(
 ) -> Result<(), Error> {
     let size = (siz.x1.saturating_sub(siz.x0), siz.y1.saturating_sub(siz.y0));
     let components = siz.components.len();
+    // Each component's bits as BPC and BPCi give them: its precision less
+    // 1, and its sign in the high bit. BPC is the components' bits where
+    // they are all alike, and 255 where they differ, a bits per component
+    // box then giving each one's (I.5.3.1); the box is found only then
+    // (I.5.3.2).
+    let depths = || {
+        siz.components
+            .iter()
+            .map(|c| (c.precision - 1) | u8::from(c.signed) << 7)
+    };
+    let alike = depths().all(|b| Some(b) == depths().next());
+    let bpc = depths().next().filter(|_| alike).unwrap_or(255);
     if let Some(offset) = places.ihdr
-        && ((h.width, h.height) != size || usize::from(h.components) != components)
+        && ((h.width, h.height) != size
+            || usize::from(h.components) != components
+            || h.bits_per_component != bpc
+            || !places.ihdr_fields)
     {
         w.push(Warning::InvalidBox { kind: IHDR, offset })?;
+    }
+    match places.bpcc {
+        Some(offset) if alike || !h.component_bits.iter().copied().eq(depths()) => {
+            w.push(Warning::InvalidBox { kind: BPCC, offset })?;
+        }
+        None if !alike && places.ihdr.is_some() => {
+            w.push(Warning::MissingBox { kind: BPCC })?;
+        }
+        _ => {}
     }
     if let Some(offset) = places.cmap
         && h.mapped(components)
@@ -2049,6 +2088,139 @@ mod tests {
             .map(|c| (c.precision - 1) | u8::from(c.signed) << 7)
             .collect();
         assert_eq!(depths, h.component_bits);
+    }
+
+    /// The image header box is 22 bytes, its header counted; its BPC is
+    /// SIZ's depth and sign where every component has the same, C is 7,
+    /// and UnkC and IPR are 0 or 1 (T.800 I.5.3.1, Table I.5). One that
+    /// departs from any is warned of (`InvalidBox`, of the image header
+    /// box), and refused in strict mode; leniently the image decodes as
+    /// SIZ gives it.
+    #[test]
+    fn the_image_header_holds_the_fields_and_bits_i_5_3_1_gives_it() {
+        let px = samples(1);
+        let cs = lossless(&px, 8, 1);
+        let with = |ihdr: Vec<u8>| jp2(&[ihdr, boxed(b"colr", &GREYSCALE)], &cs);
+        let fields = |bpc, c, unknown, ipr| {
+            boxed(
+                b"ihdr",
+                &[0, 0, 0, 8, 0, 0, 0, 8, 0, 1, bpc, c, unknown, ipr],
+            )
+        };
+        strict(&with(fields(7, 7, 0, 0)));
+        strict(&with(fields(7, 7, 1, 0)));
+        let long = [&ihdr(1)[8..], &[0]].concat();
+        for (ihdr, name) in [
+            (fields(11, 7, 0, 0), "BPC of 12 bits"),
+            (fields(0x87, 7, 0, 0), "BPC signed"),
+            (fields(255, 7, 0, 0), "BPC 255 of alike components"),
+            (fields(7, 0, 0, 0), "C 0"),
+            (fields(7, 7, 5, 0), "UnkC 5"),
+            (fields(7, 7, 0, 9), "IPR 9"),
+            (
+                boxed(b"ihdr", &ihdr(1)[8..18]),
+                "HEIGHT, WIDTH and NC alone",
+            ),
+            (boxed(b"ihdr", &long), "a byte after IPR"),
+            (xl_boxed(b"ihdr", &ihdr(1)[8..]), "an extended length"),
+        ] {
+            let f = with(ihdr);
+            let invalid = Warning::InvalidBox {
+                kind: IHDR,
+                offset: SIGNATURE.len() + 20 + 8,
+            };
+            assert_eq!(warned(&f), (vec![invalid], true), "{name}");
+            let cs = crate::Codestream::parse(&f, Mode::Lenient).unwrap();
+            let req = crate::DecodeRequest::new();
+            let img = crate::Decoder::new().decode(&cs, &f, &req).unwrap();
+            assert_eq!(img.as_u8().unwrap(), px, "{name}");
+        }
+    }
+
+    /// Where the components differ in depth or sign, the image header's
+    /// BPC is 255 and a bits per component box gives SIZ's bits for each
+    /// component (T.800 I.5.3.1, I.5.3.2); where they do not, the box is
+    /// not found. A header without the box is warned of (`MissingBox`), a
+    /// box that departs from SIZ, or of components all alike, is
+    /// (`InvalidBox`, of the box), as is a BPC other than 255 (of the
+    /// image header box), and strict mode refuses each.
+    #[test]
+    fn a_bits_per_component_box_gives_sizs_bits() {
+        let deep: Vec<u16> = (0..64).map(|i| i * 61 % 4096).collect();
+        let signed: Vec<i32> = (0..64).map(|i| i * 3 - 96).collect();
+        let comps = [
+            crate::encode::ComponentRef::new(&*deep, 8, 8, 8).precision(12, false),
+            crate::encode::ComponentRef::new(&*signed, 8, 8, 8).precision(8, true),
+        ];
+        let params = crate::EncodeParams::builder()
+            .reversible(true)
+            .build()
+            .unwrap();
+        let mixed = crate::Encoder::new(params)
+            .encode_components(&crate::encode::Components::new(8, 8, &comps))
+            .unwrap();
+        let ihdr_of =
+            |nc: u8, bpc: u8| boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, nc, bpc, 7, 0, 0]);
+        let file = |bpc: u8, bpcc: Option<&[u8]>| {
+            let mut boxes = vec![ihdr_of(2, bpc)];
+            boxes.extend(bpcc.map(|b| boxed(b"bpcc", b)));
+            boxes.push(boxed(b"colr", &GREYSCALE));
+            boxes.push(cdef(&[(0, 0, 1), (1, 65535, 65535)]));
+            jp2(&boxes, &mixed)
+        };
+        let ihdr_at = SIGNATURE.len() + 20 + 8;
+        let bpcc_at = ihdr_at + 22;
+        let bad_ihdr = Warning::InvalidBox {
+            kind: IHDR,
+            offset: ihdr_at,
+        };
+        let bad_bpcc = Warning::InvalidBox {
+            kind: BPCC,
+            offset: bpcc_at,
+        };
+        strict(&file(255, Some(&[0x0B, 0x87])));
+        for (f, want, name) in [
+            (
+                file(255, None),
+                vec![Warning::MissingBox { kind: BPCC }],
+                "no box",
+            ),
+            (
+                file(0x0B, Some(&[0x0B, 0x87])),
+                vec![bad_ihdr.clone()],
+                "BPC of the first",
+            ),
+            (
+                file(255, Some(&[0x0B, 0x07])),
+                vec![bad_bpcc.clone()],
+                "a sign",
+            ),
+            (
+                file(255, Some(&[0x0B, 0x88])),
+                vec![bad_bpcc.clone()],
+                "a depth",
+            ),
+            (
+                file(255, Some(&[0x0B])),
+                vec![bad_bpcc.clone()],
+                "one too few",
+            ),
+            (
+                file(255, Some(&[0x0B, 0x87, 0x07])),
+                vec![bad_bpcc.clone()],
+                "one too many",
+            ),
+        ] {
+            assert_eq!(warned(&f), (want, true), "{name}");
+        }
+        // One 8-bit component: a box of its bits is not found, nor BPC 255.
+        let cs = lossless(&samples(1), 8, 1);
+        let grey = boxed(b"colr", &GREYSCALE);
+        let bpcc = boxed(b"bpcc", &[0x07]);
+        let f = jp2(&[ihdr_of(1, 7), bpcc.clone(), grey.clone()], &cs);
+        assert_eq!(warned(&f), (vec![bad_bpcc.clone()], true));
+        let f = jp2(&[ihdr_of(1, 255), bpcc, grey], &cs);
+        assert_eq!(warned(&f), (vec![bad_ihdr, bad_bpcc], true));
     }
 
     /// A lossless codestream of one 8 by 8 component of `precision` bits,

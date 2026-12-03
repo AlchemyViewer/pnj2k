@@ -390,13 +390,25 @@ preset. Validation uses the following tests and decoders:
   count, lossless ones exactly; `pnj2k-oracle`'s twin decodes the same
   encodes in OpenJPEG, the 5/3 bit for bit and the 9/7 within 2 of an
   8-bit range, but for the cases below.
-- JP2 files the encoder writes parse in strict mode, which holds every
-  box to its place and to the codestream, their headers reading back
+- JP2 files the encoder writes parse in strict mode. That holds the
+  file type, header and image header boxes to their places, and the
+  header box to one image header, bits per component, palette, component
+  mapping, channel definition and resolution box at most; the image
+  header and bits per component boxes to SIZ, field by field (T.800
+  I.5.3.1, I.5.3.2); a palette and a component mapping to each other and
+  to the components (I.5.3.4, I.5.3.5); the channel definitions to the
+  channels (I.5.3.6); and an enumerated colour space, and opacity, to
+  unsigned channels (Tables I.10 and I.16). The headers read back
   through pnj2k's JP2 reader as written: colour specifications
   enumerated and ICC, palettes, component mappings, channel definitions,
-  resolutions and bits per component. `pnj2k-oracle`'s `jp2_files` has
-  OpenJPEG read a palette image and channel definitions that reorder the
-  colours, to the channels pnj2k's reader gives.
+  resolutions and bits per component. Strict mode does not check a
+  colour specification's method and enumerated space (I.5.3.3), the
+  channel types and associations against Tables I.16 and I.18, or the
+  file type box's compatibility list (I.5.2), so the round trip tests
+  the writer's choices there only by reading them back.
+  `pnj2k-oracle`'s `jp2_files` has OpenJPEG read a palette image and
+  channel definitions that reorder the colours, to the channels pnj2k's
+  reader gives.
 - `pnj2k-oracle`'s `encode_quality --check` decodes each encode of a
   sample of Second Life textures in pnj2k's strict mode, in OpenJPEG and
   in the resilience reference (CONTRIBUTING.md); it runs where such a

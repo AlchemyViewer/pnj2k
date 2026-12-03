@@ -415,7 +415,9 @@ pub enum Warning {
     /// It is the file type box, the header box, or the header box's image
     /// header or colour specification box, or its component mapping box
     /// where it holds a palette box (I.5.3.4), whose palette is then
-    /// ignored. The file is read without it.
+    /// ignored, or its bits per component box where it holds an image
+    /// header box and the codestream's components differ in depth or sign
+    /// (I.5.3.1). The file is read without it.
     MissingBox {
         /// The box's type, such as `*b"ftyp"`.
         kind: [u8; 4],
@@ -436,8 +438,13 @@ pub enum Warning {
     },
     /// A JP2 box disagrees with the codestream or has invalid channel metadata.
     ///
-    /// - Image header dimensions or component count differ from SIZ.
-    ///   The decoder uses SIZ. See T.800 I.5.3.1.
+    /// - Image header dimensions, component count or bits per component
+    ///   (BPC) differ from SIZ, or the box is not 22 bytes long, or its
+    ///   compression type is not 7 or its UnkC or IPR is past 1. The
+    ///   decoder uses SIZ. See T.800 I.5.3.1 and Table I.5.
+    /// - The bits per component box gives other bits than SIZ, or not one
+    ///   for each component, or lies in the header of components all
+    ///   alike, where I.5.3.2 has it not found. The decoder uses SIZ.
     /// - The component mapping uses a reserved type above 1. The decoder
     ///   treats it as direct use. See Table I.14.
     /// - A component mapping box lies in a header box without a palette
