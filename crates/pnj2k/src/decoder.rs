@@ -316,6 +316,12 @@ impl<'a> DecodeRequest<'a> {
     ///   channels of a raw codestream or of a JP2 file with no colour
     ///   specification.
     ///
+    /// A JPH file may give a colour several channels (T.814 D.6.2), as a
+    /// Bayer pattern's two greens. The conversion takes the first of them
+    /// by channel number and leaves the others out of the image, so that
+    /// none is read as another colour or given as opacity; a decode that
+    /// does not convert gives them all, the colours in their order.
+    ///
     /// Samples are mapped to the colour space as T.800 I.5.3.3 maps them:
     /// unsigned ones over their range, signed ones (which T.800 discourages)
     /// from the space's zero over their positive half, the rest clipped.
@@ -4733,14 +4739,15 @@ fn round_shift(v: i32, shift: u32) -> i32 {
 }
 
 /// The image's channels: the planes as decoded, or for a JP2 file with a
-/// palette or channel definitions (T.800 I.5.3), its channels.
+/// palette or channel definitions (T.800 I.5.3), its channels, one of each
+/// colour where the request converts them to sRGB.
 fn image_channels(
     cs: &Codestream,
     req: &DecodeRequest<'_>,
     planes: Vec<Plane>,
 ) -> Result<Vec<Plane>, Error> {
     match cs.jp2_header() {
-        Some(h) if req.components.is_none() => output::jp2_channels(h, planes),
+        Some(h) if req.components.is_none() => output::jp2_channels(h, planes, req.srgb),
         _ => Ok(planes),
     }
 }
@@ -5555,12 +5562,13 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         });
     }
     // Then the channel definitions' order, a channel defined as several
-    // colours taken for each, each copy counted at the widest samples.
+    // colours taken for each, each copy counted at the widest samples, and
+    // for sRGB one channel of each colour.
     if let Some(header) = cs.jp2_header()
         && req.components.is_none()
         && !header.channels.is_empty()
     {
-        let order = output::channel_order(&header.channels, planes.len())?;
+        let order = output::channel_order(&header.channels, planes.len(), req.srgb)?;
         let mut taken = vec![false; planes.len()];
         for &i in &order {
             if std::mem::replace(&mut taken[i], true) {

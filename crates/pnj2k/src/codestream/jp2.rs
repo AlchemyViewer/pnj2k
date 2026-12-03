@@ -2316,6 +2316,67 @@ mod tests {
         assert!(!channels_allowed(&named, 3, 0, true));
     }
 
+    /// A JPH file whose colour has two channels, as a Bayer pattern's
+    /// greens (T.814 D.6.2), parses strictly. A conversion to sRGB takes
+    /// the first channel of each colour, by channel number, and leaves the
+    /// others out, so that none is read as the next colour or given as
+    /// opacity; a decode that does not convert gives every channel, the
+    /// colours in their order.
+    #[test]
+    fn an_srgb_decode_takes_one_channel_of_each_colour() {
+        use crate::decode::PixelFormat;
+        // A file of 8 by 8 pixels `px` and channel definitions `defs`.
+        let file = |colr: u8, defs: &[(u16, u16, u16)], px: &[u8]| {
+            let channels = (px.len() / 64) as u8;
+            let mut boxes = vec![ihdr(channels), boxed(b"colr", &[1, 0, 0, 0, 0, 0, colr])];
+            boxes.extend((!defs.is_empty()).then(|| cdef(defs)));
+            file_of(&[
+                boxed(b"ftyp", b"jph \0\0\0\0jph "),
+                header_box(&boxes),
+                boxed(b"jp2c", &lossless_ht(px, 8, channels)),
+            ])
+        };
+        let decode = |f: &[u8], srgb: bool| {
+            let cs = strict(f);
+            let req = crate::DecodeRequest::new().srgb(srgb);
+            let img = crate::Decoder::new().decode(&cs, f, &req).unwrap();
+            assert_eq!(cs.decoded_shape(&req).unwrap().format, img.format());
+            (img.format(), img.as_u8().unwrap().to_vec())
+        };
+        let px = samples(5);
+        let take = |n: usize, channels: &[usize]| -> Vec<u8> {
+            px.chunks(n)
+                .flat_map(|p| channels.iter().map(|&c| p[c]))
+                .collect()
+        };
+        // Red, green twice and blue; the definitions in either order.
+        let four = take(5, &[0, 1, 2, 3]);
+        for defs in [
+            &[(0, 0, 1), (1, 0, 2), (2, 0, 2), (3, 0, 3)][..],
+            &[(3, 0, 3), (2, 0, 2), (0, 0, 1), (1, 0, 2)],
+        ] {
+            let f = file(16, defs, &four);
+            let want = (PixelFormat::Rgb8, take(5, &[0, 1, 3]));
+            assert_eq!(decode(&f, true), want, "{defs:?}");
+            assert_eq!(decode(&f, false), (PixelFormat::Rgba8, four.clone()));
+        }
+        // With the whole image's opacity after them.
+        let f = file(
+            16,
+            &[(0, 0, 1), (1, 0, 2), (2, 0, 2), (3, 0, 3), (4, 1, 0)],
+            &px,
+        );
+        assert_eq!(
+            decode(&f, true),
+            (PixelFormat::Rgba8, take(5, &[0, 1, 3, 4]))
+        );
+        // sYCC is converted from the first Cb channel and from Cr, as the
+        // file of those three channels alone is.
+        let f = file(18, &[(0, 0, 1), (1, 0, 2), (2, 0, 2), (3, 0, 3)], &four);
+        let alone = file(18, &[], &take(5, &[0, 1, 3]));
+        assert_eq!(decode(&f, true), decode(&alone, true));
+    }
+
     /// An HTJ2K codestream is written into a JPH file, whose brand and
     /// compatibility list name JPH alone (T.814 D.3), and a parameterised
     /// colour specification is written as method 5.

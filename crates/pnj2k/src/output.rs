@@ -1149,8 +1149,13 @@ impl Reach {
 /// A JP2 file's channels from its codestream's planes (T.800 I.5.3): the
 /// component mapping, looking palette columns up where it says to, then
 /// the channel definitions' order, colour channels by their association
-/// and the rest after them.
-pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plane>, Error> {
+/// and the rest after them; one channel of each colour where
+/// `one_per_colour`, as [`channel_order`] says.
+pub(crate) fn jp2_channels(
+    h: &Jp2Header,
+    planes: Vec<Plane>,
+    one_per_colour: bool,
+) -> Result<Vec<Plane>, Error> {
     let mapped = match (&h.palette, h.mapped(planes.len())) {
         (Some(palette), Some(mapped)) => {
             let columns = palette.columns.len();
@@ -1199,9 +1204,10 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
     if h.channels.is_empty() {
         return Ok(mapped);
     }
-    let order = channel_order(&h.channels, mapped.len())?;
+    let order = channel_order(&h.channels, mapped.len(), one_per_colour)?;
     // How many more times each channel is taken: it is cloned until its
-    // last, which takes the plane itself.
+    // last, which takes the plane itself. A channel the order leaves out
+    // is dropped.
     let mut left = vec![0usize; mapped.len()];
     for &i in &order {
         left[i] += 1;
@@ -1235,7 +1241,17 @@ pub(crate) fn jp2_channels(h: &Jp2Header, planes: Vec<Plane>) -> Result<Vec<Plan
 /// defined as several colours (I.5.3.6 lets a channel have several
 /// descriptions) is taken once for each, so that a grey channel
 /// associated with red, green and blue gives all three.
-pub(crate) fn channel_order(defs: &[ChannelDefinition], n: usize) -> Result<Vec<usize>, Error> {
+///
+/// A JPH file may give a colour several channels (T.814 D.6.2), as a
+/// Bayer pattern's two greens. Where `one_per_colour`, for a conversion to
+/// sRGB, which reads a channel of each colour, each colour takes the first
+/// of its channels by channel number and its others are left out: kept,
+/// they would be read as the next colour, or given as opacity.
+pub(crate) fn channel_order(
+    defs: &[ChannelDefinition],
+    n: usize,
+    one_per_colour: bool,
+) -> Result<Vec<usize>, Error> {
     let mut colours: Vec<(u16, usize)> = Vec::new();
     colours.try_reserve_exact(defs.len())?;
     colours.extend(
@@ -1248,13 +1264,16 @@ pub(crate) fn channel_order(defs: &[ChannelDefinition], n: usize) -> Result<Vec<
             })
             .map(|d| (d.association, usize::from(d.channel))),
     );
-    // By association, ties in file order; a definition given twice counts
-    // once.
+    // By association, ties by channel number; a definition given twice
+    // counts once.
     colours.sort_unstable();
     colours.dedup();
     let mut coloured = vec![false; n];
     for &(_, i) in &colours {
         coloured[i] = true;
+    }
+    if one_per_colour {
+        colours.dedup_by_key(|&mut (association, _)| association);
     }
     let mut order = Vec::new();
     order.try_reserve_exact(colours.len() + n)?;
@@ -1678,7 +1697,7 @@ mod tests {
                 .collect(),
             ..Jp2Header::default()
         };
-        let out = jp2_channels(&h, vec![plane(&[1, 0, 7])]).unwrap();
+        let out = jp2_channels(&h, vec![plane(&[1, 0, 7])], false).unwrap();
         let rows: Vec<Vec<i64>> = out
             .iter()
             .map(|p| (0..3).map(|x| p.get(x, 0)).collect())
@@ -1711,7 +1730,7 @@ mod tests {
             ],
             ..Jp2Header::default()
         };
-        let out = jp2_channels(&h, vec![plane(&[7]), plane(&[255])]).unwrap();
+        let out = jp2_channels(&h, vec![plane(&[7]), plane(&[255])], false).unwrap();
         let got: Vec<i64> = out.iter().map(|p| p.get(0, 0)).collect();
         assert_eq!(got, [7, 7, 7, 255]);
     }
@@ -1734,7 +1753,7 @@ mod tests {
             ],
             ..Jp2Header::default()
         };
-        let out = jp2_channels(&h, vec![plane(&[255]), plane(&[9])]).unwrap();
+        let out = jp2_channels(&h, vec![plane(&[255]), plane(&[9])], false).unwrap();
         assert_eq!((out[0].get(0, 0), out[1].get(0, 0)), (9, 255));
     }
 

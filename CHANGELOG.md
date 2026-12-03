@@ -56,6 +56,8 @@ as written.
   to D65, and sRGB. Monochrome profiles map grey to luminance, then apply
   the sRGB curve. Calculations use `f64`, with one rounding to the output
   depth. Opacity is unchanged. The first colour specification box is used.
+  Of a colour a JPH file gives several channels (T.814 D.6.2), the first
+  is converted and the others are left out.
 - `DecodeRequest::upsample`: subsampled components upsampled to the
   image's size, so that `decode` and `decode_into` take them; implied by
   `srgb`. Each pixel repeats the sample at or before it, which is what
