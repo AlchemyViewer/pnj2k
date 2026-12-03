@@ -148,6 +148,20 @@ pub(crate) struct TileCoded {
     pub(crate) parts: Vec<u32>,
 }
 
+impl TileCoded {
+    /// Its layout, packets and tile-parts, for the next encode's tile in
+    /// its place to lay out and fill again in the storage they hold, rather
+    /// than allocate its own: a small texture's encode laid out a dozen
+    /// lists a tile anew, every encode.
+    fn lend(&mut self) -> (Tile, Vec<Packet>, Vec<u32>) {
+        (
+            std::mem::take(&mut self.layout),
+            std::mem::take(&mut self.packets),
+            std::mem::take(&mut self.parts),
+        )
+    }
+}
+
 /// Every code-block of an image, coded.
 #[derive(Debug, Default)]
 pub(crate) struct Coded {
@@ -320,6 +334,11 @@ struct Working {
     estimate: Vec<u64>,
     sketches: Vec<(u8, u16)>,
     sketch_at: Vec<u32>,
+    /// The bands of the tile being coded that have code-blocks, a lane
+    /// each, as [`Working::code_tile`] lists them.
+    lanes: Vec<Lane>,
+    /// What [`Working::set_guard_bits`] works the guard bits out in.
+    guards: Guards,
     /// The codestream of a second try, where an encode makes two.
     spare: Vec<u8>,
     /// What the last encode made.
@@ -331,6 +350,18 @@ struct Working {
     most_laid: Option<u64>,
     #[cfg(test)]
     counted: (u64, u64),
+}
+
+/// The lists [`Working::set_guard_bits`] works in, kept from encode to
+/// encode as the bands they are worked out from are: each component's
+/// group, where each component's bands start in `most`, the most
+/// bit-planes of each band of a group, and each group's guard bits.
+#[derive(Debug, Default)]
+struct Guards {
+    group: Vec<usize>,
+    at: Vec<usize>,
+    most: Vec<u8>,
+    guard: Vec<u8>,
 }
 
 impl Encoder {
@@ -363,6 +394,8 @@ impl Encoder {
                 estimate: Vec::new(),
                 sketches: Vec::new(),
                 sketch_at: Vec::new(),
+                lanes: Vec::new(),
+                guards: Guards::default(),
                 spare: Vec::new(),
                 report: Report::default(),
                 #[cfg(test)]
@@ -1041,8 +1074,12 @@ impl Working {
         skip.may_fit = may_fit;
         skip.trust |= trust;
         let done = loop {
+            // Only a budget reads the forecast: 32 KiB to zero is a
+            // fifth of a microsecond, of a small texture's sixty.
             self.forecast.clear();
-            self.forecast.resize(FORECAST_BUCKETS, 0);
+            if budget.is_some() {
+                self.forecast.resize(FORECAST_BUCKETS, 0);
+            }
             for t in 0..self.coded.tiles.len() {
                 let rects = comp_rects(&self.coded.tiles[t].layout);
                 if !transformed || params.roi.is_some() {
@@ -1163,7 +1200,9 @@ impl Working {
                 .collect();
             let budget = skip_budget(&tile_targets, params);
             self.forecast.clear();
-            self.forecast.resize(FORECAST_BUCKETS, 0);
+            if budget.is_some() {
+                self.forecast.resize(FORECAST_BUCKETS, 0);
+            }
             let mut skip = Skip::new(&tile_targets, params, false);
             let rects = comp_rects(&self.coded.tiles[t].layout);
             self.transform(src, plan, &rects, executor)?;
@@ -1226,7 +1265,9 @@ impl Working {
     fn layout(&mut self, params: &EncodeParams, plan: &Plan, layers: u16) -> Result<u64, Error> {
         let tp = plan.tile_params(layers);
         let coded = &mut self.coded;
-        coded.tiles.clear();
+        // The last encode's tiles lend their storage to this one's, place
+        // by place ([`TileCoded::lend`]); any past this one's go.
+        coded.tiles.truncate(plan.siz.tiles() as usize);
         coded.bands.clear();
         coded.blocks.clear();
         coded.hull.clear();
@@ -1281,7 +1322,11 @@ impl Working {
         let (mut blocks, mut precinct_bands, mut slots) = (0usize, 0usize, 0usize);
         for t in 0..plan.siz.tiles() {
             let rect = plan.tile_rect(t);
-            let mut layout = Tile::default();
+            let (mut layout, packets, parts) = coded
+                .tiles
+                .get_mut(t as usize)
+                .map(TileCoded::lend)
+                .unwrap_or_default();
             let limits = layout_limits(most.saturating_sub(laid));
             layout
                 .layout_with(&plan.siz, &limits, rect, &tp)
@@ -1289,6 +1334,12 @@ impl Working {
                     Error::LimitExceeded { value, .. } => over(laid.saturating_add(value)),
                     e => e,
                 })?;
+            // A layout keeps no more than one made anew would, which makes
+            // each of its lists no longer than it holds, so that it counts
+            // as one made anew does: room the last encode's left past that
+            // goes. Laying out a tile of the same geometry again, as a
+            // texture of the size of the last does, it holds none.
+            layout.shrink_to_fit();
             plan::check_precincts(params.profile, &layout)?;
             // With the encoder's own entry for each of its code-blocks.
             laid = laid
@@ -1297,8 +1348,8 @@ impl Working {
             if laid > most {
                 return Err(over(laid));
             }
-            let packets = walk(&mut self.walk, &mut layout, rect, &tp)?;
-            let parts = tile_parts(&packets, params.tile_parts, t)?;
+            let packets = walk(&mut self.walk, &mut layout, rect, &tp, packets)?;
+            let parts = tile_parts(&packets, params.tile_parts, t, parts)?;
             let first_band = coded.bands.len();
             for (c, comp) in plan.comps.iter().enumerate() {
                 let tc = layout.comps[c];
@@ -1375,13 +1426,11 @@ impl Working {
                     }
                 }
             }
-            coded
-                .samples
-                .push(comp_rects(&layout).iter().map(Rect::area).sum());
+            coded.samples.push(comp_areas(&layout).sum());
             let tile_blocks = layout.blocks.len();
             let tile_precinct_bands = layout.precinct_bands.len();
             let tile_slots = usize::from(layers) * layout.precincts.len();
-            coded.tiles.push(TileCoded {
+            let tile = TileCoded {
                 layout,
                 bands: first_band,
                 blocks,
@@ -1389,7 +1438,11 @@ impl Working {
                 slots,
                 packets,
                 parts,
-            });
+            };
+            match coded.tiles.get_mut(t as usize) {
+                Some(place) => *place = tile,
+                None => coded.tiles.push(tile),
+            }
             blocks += tile_blocks;
             precinct_bands += tile_precinct_bands;
             slots += tile_slots;
@@ -1590,8 +1643,9 @@ impl Working {
     ) -> Result<(), Error> {
         let tile = &self.coded.tiles[t];
         // The tile's bands in the order their blocks are coded, with what
-        // the blocks of each share.
-        let mut lanes = Vec::new();
+        // the blocks of each share: in the list the last tile's were.
+        let mut lanes = std::mem::take(&mut self.lanes);
+        lanes.clear();
         let mut blocks = 0;
         let mut every_ht = true;
         for r in 0..plan.resolutions() {
@@ -1650,11 +1704,16 @@ impl Working {
             Some(_) if code && skip.sets && every_ht => 0..2,
             _ => 1..2,
         };
+        let estimated = sweeps.start == 0;
+        // Only the sweep that estimates fills the estimate, and nothing
+        // reads one it did not: an estimate of nothing comes to no
+        // threshold.
         self.estimate.clear();
-        self.estimate.resize(FORECAST_BUCKETS, 0);
+        if estimated {
+            self.estimate.resize(FORECAST_BUCKETS, 0);
+        }
         self.sketches.clear();
         self.sketch_at.clear();
-        let estimated = sweeps.start == 0;
         // The sweep that estimates, which reads no estimate.
         let estimating = Sweep {
             level: self.level,
@@ -1696,7 +1755,11 @@ impl Working {
             if let Some(size) = skip.size
                 && skip.near == 0
             {
-                skip.near = lower_bound(&self.estimate, (size as f64 * share) as u64);
+                skip.near = if estimated {
+                    lower_bound(&self.estimate, (size as f64 * share) as u64)
+                } else {
+                    0
+                };
                 // No threshold is expected: every set of every block is
                 // estimated to fit the size.
                 skip.fits = estimated && skip.may_fit && skip.near == 0;
@@ -1733,6 +1796,7 @@ impl Working {
                 (skip.bound, skip.since) = sink.bound();
             }
         }
+        self.lanes = lanes;
         // The next tile's blocks tell their own.
         if skip.size.is_some() {
             skip.near = 0;
@@ -1747,38 +1811,53 @@ impl Working {
     /// of them, and their guard bits the most any of their bands needs,
     /// with at least the minimum their parameters ask for.
     fn set_guard_bits(&mut self, plan: &Plan) -> Result<(), Error> {
-        let coded = &mut self.coded;
+        let Self { coded, guards, .. } = self;
+        let Guards {
+            group,
+            at,
+            most,
+            guard,
+        } = guards;
         let n = plan.comps.len();
+        let bands = |c: usize| 3 * usize::from(plan.comps[c].style.levels) + 1;
         // Each component's group: the first component it would share a
         // quantisation marker segment with.
-        let group: Vec<usize> = (0..n)
-            .map(|c| (0..c).find(|&d| same_quantisation(plan, c, d)).unwrap_or(c))
-            .collect();
-        let mut most: Vec<Vec<u8>> = (0..n)
-            .map(|c| vec![0; 3 * usize::from(plan.comps[c].style.levels) + 1])
-            .collect();
+        group.clear();
+        group.extend((0..n).map(|c| (0..c).find(|&d| same_quantisation(plan, c, d)).unwrap_or(c)));
+        // The most bit-planes of each band of each group, a component's
+        // from `at[c]` in `most`.
+        at.clear();
+        most.clear();
+        for c in 0..n {
+            at.push(most.len());
+            most.resize(most.len() + bands(c), 0);
+        }
         for t in 0..coded.tiles.len() {
             for (c, &g) in group.iter().enumerate() {
-                let (start, bands) = coded.comp_bands(t, c);
-                for (k, band) in bands.iter().enumerate() {
+                let (_, laid) = coded.comp_bands(t, c);
+                for (k, band) in laid.iter().enumerate() {
                     let first = band.blocks as usize;
                     let planes = coded.blocks[first..first + (band.bw * band.bh) as usize]
                         .iter()
                         .map(|b| b.depth)
                         .max()
                         .unwrap_or(0);
-                    let m = &mut most[g][k];
+                    let m = &mut most[at[g] + k];
                     *m = (*m).max(planes);
-                    let _ = start;
                 }
             }
         }
-        let mut guard: Vec<u8> = (0..n).map(|c| plan.comps[c].quant.guard_bits).collect();
+        guard.clear();
+        guard.extend((0..n).map(|c| plan.comps[c].quant.guard_bits));
         // A reversible band's exponent holds at most 31: past it, the guard
         // bits take the rest.
         for (c, &g) in group.iter().enumerate() {
             if g == c && plan.comps[c].style.reversible {
-                let most = most[g].iter().copied().max().unwrap_or(0);
+                let most = most[at[g]..at[g] + bands(g)]
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
                 guard[g] = guard[g].max((most + 1).saturating_sub(31));
             }
         }
@@ -1789,7 +1868,7 @@ impl Working {
                     (s, b.len())
                 };
                 for (k, band) in coded.bands[start..start + len].iter_mut().enumerate() {
-                    let planes = most[g][k];
+                    let planes = most[at[g] + k];
                     if plan.comps[c].style.reversible {
                         // Mb = G + eps - 1 holds the planes, whatever the
                         // guard bits.
@@ -1811,7 +1890,8 @@ impl Working {
                 }
             }
         }
-        coded.guard_bits = group.iter().map(|&g| guard[g]).collect();
+        coded.guard_bits.clear();
+        coded.guard_bits.extend(group.iter().map(|&g| guard[g]));
         if let Some(c) = (0..n).find(|&c| coded.guard_bits[c] > 7) {
             return Err(Error::InvalidParameter(format!(
                 "component {c}'s code-blocks need {} guard bits, past the 7 QCD carries: more \
@@ -1843,7 +1923,8 @@ impl Working {
         executor: Option<&dyn Executor>,
     ) -> Result<(), Error> {
         let n = plan.comps.len();
-        self.coded.roi = vec![0; n];
+        self.coded.roi.clear();
+        self.coded.roi.resize(n, 0);
         if params.roi.is_none() {
             return Ok(());
         }
@@ -1978,11 +2059,15 @@ fn band_multiplier(band: &Band, comp: &plan::CompPlan, crect: Rect, precision: u
     if comp.style.reversible {
         return 1.0;
     }
-    let regions: Vec<Rect> = (0..=comp.style.levels)
-        .map(|j| rect_at_level(crect, u32::from(j)))
-        .collect();
+    // On the stack: every band of every tile asks, and a component has at
+    // most 32 levels (T.800 Table A.15), as its parameters hold it to.
+    let mut regions = [Rect::default(); 33];
+    let levels = usize::from(comp.style.levels);
+    for (j, r) in regions[..=levels].iter_mut().enumerate() {
+        *r = rect_at_level(crect, j as u32);
+    }
     let (xh, yh) = band.orient.offsets();
-    let scale = band_scale(&regions, band.level, xh == 1, yh == 1);
+    let scale = band_scale(&regions[..=levels], band.level, xh == 1, yh == 1);
     let delta = step_size(band.eps, band.mant, band.orient, precision);
     scale / delta * f64::from(1u32 << kernels::FRAC)
 }
@@ -1999,16 +2084,23 @@ fn same_quantisation(plan: &Plan, c: usize, d: usize) -> bool {
         && pa.precision == pb.precision
 }
 
-/// Walks tile `layout`'s packets in the order its parameters give,
-/// refusing progression changes that leave any packet out.
+/// Walks tile `layout`'s packets in the order its parameters give, into
+/// `packets`, whatever it held before; refusing progression changes that
+/// leave any packet out.
 fn walk(
     walk: &mut Walk,
     layout: &mut Tile,
     rect: Rect,
     tp: &TileParams,
+    mut packets: Vec<Packet>,
 ) -> Result<Vec<Packet>, Error> {
-    let mut packets = Vec::new();
-    packets.try_reserve_exact(usize::from(tp.layers) * layout.precincts.len())?;
+    let count = usize::from(tp.layers) * layout.precincts.len();
+    packets.clear();
+    // Held as a list made for them alone would be.
+    if packets.capacity() > count {
+        packets.shrink_to(count);
+    }
+    packets.try_reserve_exact(count)?;
     let mut order =
         crate::tier2::Order::new(rect, tp.layers, tp.progression, &tp.pocs, usize::MAX, walk);
     let _ = order.visit(layout, |_, p| {
@@ -2075,16 +2167,13 @@ impl Skip {
     fn new(targets: &[Target], params: &EncodeParams, image: bool) -> Self {
         let bound = slope_bound(targets, params);
         let sets = params.skip_passes && (targets.len() == 1 || params.ht_sets == HtSets::Single);
-        let sizes = targets.iter().map(|t| t.bytes());
         Self {
             bound,
             since: 0,
             // The least slope of the targets is the last layer's own.
             near: if sets { bound } else { 0 },
             sets,
-            size: sizes
-                .collect::<Option<Vec<u64>>>()
-                .and_then(|s| s.into_iter().max()),
+            size: largest_size(targets),
             image,
             may_fit: false,
             fits: false,
@@ -2130,14 +2219,18 @@ fn slope_bound(targets: &[Target], params: &EncodeParams) -> u16 {
 /// it took, so a later layer smaller than an earlier one bounds nothing,
 /// and a layer of every pass, a PSNR or a slope may take more than any size.
 fn skip_budget(targets: &[Target], params: &EncodeParams) -> Option<u64> {
-    let sizes = targets
+    largest_size(targets).filter(|&b| params.skip_passes && b >= MIN_SKIP_BUDGET)
+}
+
+/// The largest of `targets`' sizes, where every one is a size; none where
+/// one is not, or there are none.
+fn largest_size(targets: &[Target]) -> Option<u64> {
+    targets
         .iter()
-        .map(|t| t.bytes())
-        .collect::<Option<Vec<u64>>>()?;
-    sizes
-        .into_iter()
-        .max()
-        .filter(|&b| params.skip_passes && b >= MIN_SKIP_BUDGET)
+        .try_fold(None, |most: Option<u64>, t| {
+            Some(most.max(Some(t.bytes()?)))
+        })
+        .flatten()
 }
 
 /// What an encode may ask that grows with its parameters rather than its
@@ -2261,11 +2354,28 @@ fn comp_rects(layout: &Tile) -> Vec<Rect> {
         .collect()
 }
 
+/// The samples of each tile-component of a laid out tile, as
+/// [`comp_rects`] has their areas.
+fn comp_areas(layout: &Tile) -> impl Iterator<Item = u64> + '_ {
+    layout.comps.iter().map(|tc| {
+        layout.resolutions[tc.res as usize + usize::from(tc.levels)]
+            .rect
+            .area()
+    })
+}
+
 /// Where tile `t`'s tile-parts start among its `packets`: a new one
 /// wherever the packet order moves to another resolution, layer or
-/// component, as `mode` asks; refusing more than 255.
-fn tile_parts(packets: &[Packet], mode: TileParts, t: u32) -> Result<Vec<u32>, Error> {
-    let mut parts = vec![0];
+/// component, as `mode` asks; refusing more than 255. Into `parts`, whatever
+/// it held before: at most 255 of them, a kilobyte.
+fn tile_parts(
+    packets: &[Packet],
+    mode: TileParts,
+    t: u32,
+    mut parts: Vec<u32>,
+) -> Result<Vec<u32>, Error> {
+    parts.clear();
+    parts.push(0);
     for (i, w) in packets.windows(2).enumerate() {
         let new = match mode {
             TileParts::One => false,
@@ -2761,6 +2871,10 @@ pub(crate) fn log_slope(slope: f64) -> u16 {
     }
 }
 
+/// The points [`hull_points`] works with on the stack: those of a block of
+/// up to 63 passes, 22 bit-planes, which 8-bit samples come nowhere near.
+const HULL_ON_STACK: usize = 64;
+
 /// Builds a code-block's distortion-rate hull from its coded passes.
 /// See Taubman and Marcellin, section 8.2. Appends points with strictly
 /// decreasing slopes above `floor` to `out`. The first weight scales the
@@ -2780,8 +2894,18 @@ fn hull_points(
 ) {
     let start = out.len();
     // (passes, bytes, distortion removed) of the points so far, the origin
-    // first.
-    let mut pts: Vec<(u8, u32, f64)> = vec![(0, 0, 0.0)];
+    // first: the first `n` of `pts`. A point is kept for at most each pass
+    // and the origin, and every code-block asks, so a block of as many
+    // passes as most have keeps them on the stack.
+    let mut stack = [(0u8, 0u32, 0.0f64); HULL_ON_STACK];
+    let mut heap = Vec::new();
+    let pts: &mut [(u8, u32, f64)] = if passes.len() < HULL_ON_STACK {
+        &mut stack
+    } else {
+        heap.resize(passes.len() + 1, (0, 0, 0.0));
+        &mut heap
+    };
+    let mut n = 1;
     // Only error removed in no bytes is infinitely steep; no error removed
     // in no bytes is flat.
     let slope = |a: (u8, u32, f64), b: (u8, u32, f64)| {
@@ -2798,28 +2922,32 @@ fn hull_points(
     for (k, (p, &len)) in passes.iter().zip(lens).enumerate() {
         d += p.gain * weight;
         let new = (k as u8 + 1, len, d);
-        if d <= pts.last().expect("the origin").2 {
+        if d <= pts[n - 1].2 {
             continue;
         }
-        while pts.len() >= 2 {
-            let (a, b) = (pts[pts.len() - 2], pts[pts.len() - 1]);
+        while n >= 2 {
+            let (a, b) = (pts[n - 2], pts[n - 1]);
             if slope(b, new) >= slope(a, b) {
-                pts.pop();
+                n -= 1;
             } else {
                 break;
             }
         }
-        pts.push(new);
+        pts[n] = new;
+        n += 1;
     }
     let total = passes.len() as u8;
-    if reversible && total > 0 && pts.last().is_some_and(|p| p.0 != total) {
+    // The last pass ended no point, so there is room for one more.
+    if reversible && total > 0 && pts[n - 1].0 != total {
         let len = lens.last().copied().unwrap_or(0);
-        let kept = pts.len();
-        match pts.last_mut() {
-            Some(last) if kept > 1 && last.1 == len => last.0 = total,
-            _ => pts.push((total, len, d)),
+        if n > 1 && pts[n - 1].1 == len {
+            pts[n - 1].0 = total;
+        } else {
+            pts[n] = (total, len, d);
+            n += 1;
         }
     }
+    let pts = &pts[..n];
     // Slopes as 16-bit logs; a point whose log does not fall below the
     // last kept one's replaces it.
     for i in 1..pts.len() {

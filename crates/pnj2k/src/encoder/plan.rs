@@ -3,7 +3,7 @@
 //! decoder's own types, so that the encoder lays out its tiles and orders
 //! its packets as a decoder will read them.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use super::params::{
     BlockStyle, Content, EncodeParams, MAX_WIDE_PROGRESSION_CHANGES, Markers, Profile,
@@ -262,26 +262,45 @@ impl Plan {
     /// matters only for its count of subbands: the encoder lays tiles out
     /// for their geometry and keeps its own steps.
     pub(crate) fn tile_params(&self, layers: u16) -> TileParams {
+        // No progression change, made once rather than for every encode.
+        static NONE: LazyLock<Arc<[Poc]>> = LazyLock::new(|| Arc::from([]));
+        // A component of as many levels as the one before shares its
+        // quantisation, which is alike: an image's components mostly are,
+        // and every encode lays its tiles out.
+        let mut last: Option<Arc<Quant>> = None;
         let comps = self
             .comps
             .iter()
-            .map(|c| CompParams {
-                style: c.style,
-                quant: Arc::new(Quant {
-                    style: 2,
-                    guard_bits: 1,
-                    steps: vec![(8, 0); 3 * usize::from(c.style.levels) + 1],
-                }),
-                roi_shift: 0,
+            .map(|c| {
+                let count = 3 * usize::from(c.style.levels) + 1;
+                let quant = match &last {
+                    Some(q) if q.steps.len() == count => Arc::clone(q),
+                    _ => Arc::new(Quant {
+                        style: 2,
+                        guard_bits: 1,
+                        steps: vec![(8, 0); count],
+                    }),
+                };
+                last = Some(Arc::clone(&quant));
+                CompParams {
+                    style: c.style,
+                    quant,
+                    roi_shift: 0,
+                }
             })
             .collect();
+        let pocs = if self.pocs.is_empty() {
+            Arc::clone(&NONE)
+        } else {
+            Arc::from(self.pocs.as_slice())
+        };
         TileParams {
             progression: self.progression,
             layers,
             mct: self.mct,
             sop: self.sop,
             eph: self.eph,
-            pocs: Arc::from(self.pocs.as_slice()),
+            pocs,
             comps: CompList::from_params(comps),
         }
     }

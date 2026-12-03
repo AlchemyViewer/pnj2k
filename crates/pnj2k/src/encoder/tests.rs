@@ -508,6 +508,189 @@ fn only_a_pass_that_removes_error_in_no_bytes_has_the_highest_slope() {
     }
 }
 
+/// The hull [`hull_points`] builds, as a plain model: its points kept in a
+/// list that grows as it needs.
+fn hull_model(
+    passes: &[PassOut],
+    lens: &[u32],
+    (weight, plain): (f64, f64),
+    reversible: bool,
+    floor: u16,
+) -> Vec<(u8, u32, u16, u32)> {
+    let mut pts: Vec<(u8, u32, f64)> = vec![(0, 0, 0.0)];
+    let slope = |a: (u8, u32, f64), b: (u8, u32, f64)| {
+        let gain = b.2 - a.2;
+        if b.1 != a.1 {
+            gain / f64::from(b.1 - a.1)
+        } else if gain > 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    };
+    let mut d = 0.0;
+    for (k, (p, &len)) in passes.iter().zip(lens).enumerate() {
+        d += p.gain * weight;
+        let new = (k as u8 + 1, len, d);
+        if d <= pts.last().unwrap().2 {
+            continue;
+        }
+        while pts.len() >= 2
+            && slope(pts[pts.len() - 1], new) >= slope(pts[pts.len() - 2], pts[pts.len() - 1])
+        {
+            pts.pop();
+        }
+        pts.push(new);
+    }
+    let total = passes.len() as u8;
+    if reversible && total > 0 && pts.last().unwrap().0 != total {
+        let len = lens.last().copied().unwrap_or(0);
+        let kept = pts.len();
+        let last = pts.last_mut().unwrap();
+        if kept > 1 && last.1 == len {
+            last.0 = total;
+        } else {
+            pts.push((total, len, d));
+        }
+    }
+    let mut out: Vec<(u8, u32, u16, u32)> = Vec::new();
+    for i in 1..pts.len() {
+        let s = log_slope(slope(pts[i - 1], pts[i]));
+        if s <= floor {
+            break;
+        }
+        while out.last().is_some_and(|q| q.2 <= s) {
+            out.pop();
+        }
+        let removed = (pts[i].2 / weight * plain) as f32;
+        out.push((pts[i].0, pts[i].1, s, removed.to_bits()));
+    }
+    out
+}
+
+/// Blocks of every number of passes, either side of those whose points
+/// lie on the stack, with gains and lengths of every kind (passes that
+/// remove nothing, add error, or cost no bytes), make the hull the plain
+/// model makes, bit for bit.
+#[test]
+fn hulls_of_any_length_are_the_plain_models() {
+    let mut s = 0x2545_f491u32;
+    let mut next = |m: u32| {
+        s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (s >> 8) % m
+    };
+    for count in 0..=140usize {
+        for trial in 0..12 {
+            let passes: Vec<PassOut> = (0..count)
+                .map(|_| PassOut {
+                    gain: match next(8) {
+                        0 => 0.0,
+                        1 => -(f64::from(next(100)) / 7.0),
+                        _ => f64::from(next(10_000)) / 3.0,
+                    },
+                    ..PassOut::default()
+                })
+                .collect();
+            let mut len = 0u32;
+            let lens: Vec<u32> = (0..count)
+                .map(|_| {
+                    len += if next(4) == 0 { 0 } else { next(300) };
+                    len
+                })
+                .collect();
+            let weight = (f64::from(next(1000)) + 1.0) / 250.0;
+            let plain = (f64::from(next(1000)) + 1.0) / 900.0;
+            let floor = if trial % 3 == 0 {
+                0
+            } else {
+                log_slope(f64::from(next(64)) / 16.0)
+            };
+            for reversible in [false, true] {
+                let mut out = vec![Point {
+                    passes: 9,
+                    len: 9,
+                    slope: 9,
+                    removed: 9.0,
+                }];
+                hull_points(&passes, &lens, (weight, plain), reversible, floor, &mut out);
+                let got: Vec<(u8, u32, u16, u32)> = out[1..]
+                    .iter()
+                    .map(|p| (p.passes, p.len, p.slope, p.removed.to_bits()))
+                    .collect();
+                let want = hull_model(&passes, &lens, (weight, plain), reversible, floor);
+                assert_eq!(got, want, "{count} passes, trial {trial}, {reversible}");
+                assert_eq!(out[0].passes, 9, "the points before it are kept");
+            }
+        }
+    }
+}
+
+/// The largest size of the layers' targets is had only where every
+/// target is a size.
+#[test]
+fn the_largest_size_is_had_where_every_target_is_one() {
+    use Target::{All, Bytes, Psnr, Slope};
+    assert_eq!(largest_size(&[]), None);
+    assert_eq!(largest_size(&[Bytes(600)]), Some(600));
+    assert_eq!(
+        largest_size(&[Bytes(600), Bytes(9000), Bytes(2000)]),
+        Some(9000)
+    );
+    for last in [All, Slope(30_000), Psnr(40.0)] {
+        assert_eq!(largest_size(&[Bytes(600), Bytes(2000), last]), None);
+        assert_eq!(largest_size(&[last, Bytes(600)]), None);
+    }
+}
+
+/// An encoder whose tiles were laid out for other images lays out each
+/// image's in their storage, and codes it to the bytes, and counts its
+/// layouts as, a new encoder does: more tiles and fewer, larger and
+/// smaller, and after an encode refused part of the way through its tiles.
+#[test]
+fn tiles_laid_out_again_are_as_tiles_laid_out_anew() {
+    let images: Vec<(u32, u32, u8)> = vec![
+        (300, 200, 4),
+        (40, 24, 3),
+        (130, 70, 3),
+        (300, 200, 4),
+        (17, 9, 1),
+        (64, 64, 3),
+    ];
+    for tiled in [false, true] {
+        let mut builder = EncodeParams::second_life().into_builder();
+        if tiled {
+            builder = builder.tiles(Tiles::new(64, 64));
+        }
+        let params = builder.build().unwrap();
+        let mut used = Encoder::new(params.clone());
+        for (i, &(w, h, n)) in images.iter().enumerate() {
+            let px = texture(w, h, n, i as u32);
+            let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
+            let mut fresh = Encoder::new(params.clone());
+            let want = fresh.encode(&image).unwrap();
+            let got = used.encode(&image).unwrap();
+            let what = format!("{w}x{h}x{n}, tiled {tiled}");
+            assert!(got == want, "{what}");
+            assert_eq!(used.working.counted, fresh.working.counted, "{what}");
+            let held = |e: &Encoder| -> Vec<u64> {
+                e.working
+                    .coded
+                    .tiles
+                    .iter()
+                    .map(|t| t.layout.layout_bytes())
+                    .collect()
+            };
+            assert_eq!(held(&used), held(&fresh), "{what}");
+            // Refused with the layouts of half its tiles laid, which lent
+            // their storage, the next image is coded as before.
+            let (laid, _) = fresh.working.counted;
+            used.working.most_laid = Some(laid / 2);
+            assert!(used.encode(&image).is_err(), "{what}");
+            used.working.most_laid = None;
+        }
+    }
+}
+
 /// A flat 100, raised by `d` at one sample per code-block of the finest HH
 /// band, which the 5/3 leaves as that band's only coefficient.
 fn dots(side: u32, d: u8) -> Vec<u8> {
