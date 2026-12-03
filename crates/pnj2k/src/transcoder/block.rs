@@ -1,0 +1,488 @@
+//! One code-block of a transcode: its Part 1 passes decoded to quantised
+//! magnitudes, and the HT sets the output's layers take of them coded.
+//!
+//! Part 1's pass `i`, counted from the first after the zero bit-planes, is
+//! a cleanup pass where `i % 3 == 0`, a significance propagation pass
+//! where `i % 3 == 1` and a refinement pass where `i % 3 == 2`. HT set `k`
+//! is the cleanup pass at `3k` and the SigProp and MagRef passes of the
+//! plane below at `3k + 1` and `3k + 2` (T.814 Annex B), numbered as
+//! Part 1's are. A cleanup pass at a plane codes every bit down to it,
+//! which Part 1's passes up to its cleanup pass there had decoded; SigProp
+//! visits the samples Part 1's significance pass visits (T.814 7.4) and
+//! MagRef those its refinement pass refines. So the block's magnitudes
+//! decoded to its last pass give every set up to it, and a decode of the
+//! passes up to a set gives the block Part 1's passes up to the same place
+//! gave.
+
+use std::ops::Range;
+
+use super::Layers;
+use crate::encoder::block::{Job, PassOut};
+use crate::encoder::ht::{Coder, SET_VALUES, Sets};
+use crate::encoder::packets::UNKNOWN;
+use crate::tier1::{self, Faults};
+use crate::tile::{Contribution, Orient};
+use crate::{Error, Warning};
+
+/// A code-block to transcode.
+pub(super) struct BlockIn {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) orient: Orient,
+    /// Its tile-component's Part 1 code-block style.
+    pub(super) style: u8,
+    /// Mb plus the region-of-interest shift, less its zero bit-planes.
+    pub(super) planes: u32,
+    pub(super) zero_planes: u32,
+    pub(super) reversible: bool,
+    /// Its tile, for what a fault is reported against.
+    pub(super) tile: u32,
+}
+
+/// The bytes of a codeword segment in a tile's arena.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Piece {
+    pub(super) passes: u32,
+    pub(super) start: u32,
+    pub(super) len: u32,
+}
+
+/// A code-block's contribution to one layer's packet: its passes and its
+/// codeword segments.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Contrib {
+    pub(super) layer: u16,
+    pub(super) passes: u32,
+    pub(super) pieces: Range<u32>,
+}
+
+/// What a code-block becomes.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Out {
+    /// Its zero bit-planes as written.
+    pub(super) zero_planes: u32,
+    /// The first layer it contributes to, or [`UNKNOWN`].
+    pub(super) first: u32,
+    pub(super) contribs: Range<u32>,
+    /// While its packets are written: its next contribution and its Lblock.
+    pub(super) next: u32,
+    pub(super) lblock: u32,
+}
+
+impl Out {
+    pub(super) fn empty() -> Self {
+        Self {
+            first: UNKNOWN,
+            lblock: 3,
+            ..Self::default()
+        }
+    }
+}
+
+/// A tile's code-blocks as transcoded: their HT bytes, codeword segments,
+/// contributions, and what each block became.
+#[derive(Debug, Default)]
+pub(super) struct Coded {
+    pub(super) arena: Vec<u8>,
+    pub(super) pieces: Vec<Piece>,
+    pub(super) contribs: Vec<Contrib>,
+    pub(super) outs: Vec<Out>,
+}
+
+impl Coded {
+    pub(super) fn clear(&mut self, blocks: usize) {
+        self.arena.clear();
+        self.pieces.clear();
+        self.contribs.clear();
+        self.outs.clear();
+        self.outs.resize(blocks, Out::empty());
+    }
+}
+
+/// A code-block's working memory, kept from block to block.
+#[derive(Debug, Default)]
+pub(super) struct Scratch {
+    pub(super) contributions: Vec<Contribution>,
+    /// Part 1's passes after each output layer, cumulative.
+    pub(super) passes: Vec<u32>,
+    m: Vec<u32>,
+    targets: Vec<Option<(u32, u32)>>,
+    sets: Vec<(u32, u32, bool)>,
+    coded_sets: Vec<(u32, SetBytes)>,
+    data32: Vec<u32>,
+    data64: Vec<u64>,
+    passes_out: Vec<PassOut>,
+    set_values: Vec<u32>,
+}
+
+/// What a code-block's transcode came to, for the report and the bound.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Stats {
+    pub(super) passes_dropped: u32,
+    pub(super) sets: u32,
+    /// The bit-planes from its subband's Mb, with the region-of-interest
+    /// shift, down to its last HT cleanup pass (S_blk + 1, T.814 B.3), or
+    /// 0 where it has none.
+    pub(super) cleanup_planes: u32,
+}
+
+/// The bit-planes from a subband's Mb an HT cleanup pass may reach under
+/// MAGB parameter `b` (T.814 8.7.3) as T.803's transcodings count them:
+/// `b` for a reversible subband, and `b` and its decomposition level `level`
+/// for an irreversible one, 31 at most below a `b` of 32.
+pub(super) fn bound_planes(b: u32, reversible: bool, level: u32) -> u32 {
+    if b > 31 || reversible {
+        b
+    } else {
+        (b + level).min(31)
+    }
+}
+
+/// The bytes of one HT set of a block in the arena: each (start, length).
+#[derive(Clone, Copy, Debug, Default)]
+struct SetBytes {
+    cleanup: (u32, u32),
+    sigprop: (u32, u32),
+    both: (u32, u32),
+    magref: (u32, u32),
+}
+
+fn fault(faults: Faults, tile: u32) -> Option<Warning> {
+    if faults.marker {
+        Some(Warning::MarkerInCodeBlock { tile })
+    } else if faults.too_many_passes {
+        Some(Warning::TooManyPasses { tile })
+    } else if faults.segmentation {
+        Some(Warning::BadSegmentationSymbol { tile })
+    } else if faults.damaged {
+        Some(Warning::BadHtCodeBlock { tile })
+    } else {
+        None
+    }
+}
+
+/// Transcodes a code-block whose contributions `scratch.contributions`
+/// holds and whose Part 1 passes after each output layer
+/// `scratch.passes` holds, onto `coded`'s lists: what the block becomes and
+/// what that came to. `bound` is the bit-planes its last cleanup pass may
+/// lie below its subband's Mb, where a magnitude bound is asked for.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a block, the data, the form, and the coders and lists it works with"
+)]
+pub(super) fn transcode(
+    blk: &BlockIn,
+    data: &[u8],
+    layers: Layers,
+    bound: Option<u32>,
+    t1: &mut tier1::Decoder,
+    coder: &mut Coder,
+    s: &mut Scratch,
+    coded: &mut Coded,
+) -> Result<(Out, Stats), Error> {
+    let total = s.passes.last().copied().unwrap_or(0);
+    if total == 0 {
+        return Ok((Out::empty(), Stats::default()));
+    }
+    let mut stats = Stats::default();
+    if total > 3 * blk.planes - 2 {
+        return Err(Error::Strict(Warning::TooManyPasses { tile: blk.tile }));
+    }
+    decode(blk, data, t1, s)?;
+
+    // The passes kept: as few dropped as the bound takes. A cleanup pass
+    // at set k lies zero_planes + k + 1 bit-planes below Mb.
+    let mut keep = total;
+    if let Some(bits) = bound {
+        let last = (total - 1) / 3;
+        if blk.zero_planes + last + 1 > bits {
+            keep = match bits.checked_sub(blk.zero_planes + 1) {
+                Some(k) => total.min(3 * k + 3),
+                None => 0,
+            };
+            stats.passes_dropped = total - keep;
+        }
+    }
+    if keep == 0 {
+        return Ok((Out::empty(), stats));
+    }
+    let last_set = (keep - 1) / 3;
+    stats.cleanup_planes = blk.zero_planes + last_set + 1;
+
+    // What a decode of the layers up to each holds of the block: its HT
+    // set and how many of that set's refinement passes, or nothing yet.
+    s.m.clear();
+    s.m.extend(s.passes.iter().map(|&n| n.min(keep)));
+    s.targets.clear();
+    for &m in &s.m {
+        s.targets.push(match layers {
+            Layers::Exact => (m > 0).then(|| ((m - 1) / 3, (m - 1) % 3)),
+            _ => (m > 3 * last_set).then(|| (last_set, m - 3 * last_set - 1)),
+        });
+    }
+    // The sets to code, each with the most refinement passes a layer takes
+    // of it, and whether one layer takes its SigProp pass and a later its
+    // MagRef pass.
+    s.sets.clear();
+    let mut prev: Option<(u32, u32)> = None;
+    for &t in s.targets.iter().flatten() {
+        match s.sets.last_mut() {
+            Some(set) if set.0 == t.0 => {
+                if prev == Some((t.0, 1)) && t.1 == 2 {
+                    set.2 = true;
+                }
+                set.1 = set.1.max(t.1);
+            }
+            _ => s.sets.push((t.0, t.1, false)),
+        }
+        prev = Some(t);
+    }
+    stats.sets = s.sets.len() as u32;
+    // The sets before the first are bit-planes skipped: counted with the
+    // zero bit-planes but for the placeholder passes that keep the block in
+    // the packet that first held it, as T.803's HTJ2K codestreams have it.
+    let first = s.m.iter().copied().find(|&m| m > 0).unwrap_or(1);
+    let base = s.sets[0].0.min((first - 1) / 3);
+    s.coded_sets.clear();
+    for i in 0..s.sets.len() {
+        let (k, r, split) = s.sets[i];
+        let bytes = code_set(blk, coder, s, &mut coded.arena, k, r > 0, split)?;
+        s.coded_sets.push((k, bytes));
+    }
+
+    // Each layer's contribution, as codeword segments (T.814 B.3): a
+    // segment ends at a cleanup pass, at a MagRef pass, or with the
+    // contribution.
+    let bytes_of = |k: u32| {
+        s.coded_sets
+            .iter()
+            .find(|c| c.0 == k)
+            .map(|c| c.1)
+            .unwrap_or_default()
+    };
+    let piece = |passes: u32, (start, len): (u32, u32)| Piece { passes, start, len };
+    let contribs_start = coded.contribs.len() as u32;
+    let mut out_first = UNKNOWN;
+    let (mut prev_t, mut prev_m) = (None, 0u32);
+    for (l, (&m, &t)) in s.m.iter().zip(&s.targets).enumerate() {
+        let cur_m = m.saturating_sub(3 * base);
+        if cur_m == prev_m {
+            continue;
+        }
+        let start = coded.pieces.len() as u32;
+        let pieces = &mut coded.pieces;
+        let whole_set = |pieces: &mut Vec<Piece>, k: u32, r: u32, before: u32| {
+            let b = bytes_of(k);
+            pieces.push(piece(before + 1, b.cleanup));
+            match r {
+                0 => {}
+                1 => pieces.push(piece(1, b.sigprop)),
+                _ => pieces.push(piece(2, b.both)),
+            }
+        };
+        match (prev_t, t) {
+            // Placeholder passes alone (T.814 B.3 NOTE 4).
+            (None, None) => pieces.push(piece(cur_m - prev_m, (0, 0))),
+            // The block's first set, after the placeholder passes left.
+            (None, Some((k, r))) => whole_set(pieces, k, r, 3 * (k - base) - prev_m),
+            // More refinement passes of the set it has.
+            (Some((k0, r0)), Some((k, r))) if k == k0 => {
+                let b = bytes_of(k);
+                pieces.push(match (r0, r) {
+                    (0, 1) => piece(1, b.sigprop),
+                    (0, _) => piece(2, b.both),
+                    _ => piece(1, b.magref),
+                });
+            }
+            // Another set, whole: what is left of the last set's
+            // refinement segment and the sets between, all of no bytes
+            // (T.814 B.3 NOTE 2), then the set.
+            (Some((k0, r0)), Some((k, r))) => {
+                if r0 < 2 {
+                    pieces.push(piece(2 - r0, (0, 0)));
+                }
+                for _ in k0 + 1..k {
+                    pieces.push(piece(1, (0, 0)));
+                    pieces.push(piece(2, (0, 0)));
+                }
+                whole_set(pieces, k, r, 0);
+            }
+            (Some(_), None) => unreachable!("a layer holds what the layers before it hold"),
+        }
+        let end = coded.pieces.len() as u32;
+        let passes = coded.pieces[start as usize..]
+            .iter()
+            .map(|p| p.passes)
+            .sum();
+        debug_assert_eq!(passes, cur_m - prev_m);
+        if out_first == UNKNOWN {
+            out_first = l as u32;
+        }
+        coded.contribs.push(Contrib {
+            layer: l as u16,
+            passes,
+            pieces: start..end,
+        });
+        (prev_t, prev_m) = (t, cur_m);
+    }
+    Ok((
+        Out {
+            zero_planes: blk.zero_planes + base,
+            first: out_first,
+            contribs: contribs_start..coded.contribs.len() as u32,
+            next: contribs_start,
+            lblock: 3,
+        },
+        stats,
+    ))
+}
+
+/// Decodes the block's passes and keeps each coefficient's magnitude bits,
+/// as far as they were decoded, in the HT coder's input: the decoder holds
+/// a magnitude doubled with the half bit of its last plane decoded set,
+/// which `m & (m - 1)` clears, and the sign goes in the top bit.
+fn decode(
+    blk: &BlockIn,
+    data: &[u8],
+    t1: &mut tier1::Decoder,
+    s: &mut Scratch,
+) -> Result<(), Error> {
+    let (w, h) = (blk.width as usize, blk.height as usize);
+    let tb = tier1::Block {
+        width: blk.width,
+        height: blk.height,
+        orient: blk.orient,
+        style: blk.style,
+        planes: blk.planes,
+        contributions: &s.contributions,
+    };
+    let bytes: usize = s.contributions.iter().map(|c| c.len as usize).sum();
+    let segments = s.contributions.iter().filter(|c| c.new_segment).count();
+    let mut room = tier1::Room::default();
+    room.add(
+        blk.width,
+        blk.height,
+        bytes,
+        segments.max(1),
+        tier1::Decoder::fits_fast(&tb),
+    );
+    t1.reserve(&room)?;
+    let faults = t1.decode(data, &tb);
+    if let Some(w) = fault(faults, blk.tile) {
+        return Err(Error::Strict(w));
+    }
+    if t1.dropped_planes() > 0 {
+        return Err(Error::Unsupported(
+            "a code-block of more bit-planes than the decoder holds",
+        ));
+    }
+    if blk.planes <= 31 {
+        s.data32.clear();
+        if t1.fast_used() {
+            const NEG: u32 = 1 << 31;
+            s.data32.extend(t1.fast_rows().iter().map(|&v| {
+                let m = v & !NEG;
+                (m & m.wrapping_sub(1)) >> 1 | v & NEG
+            }));
+        } else {
+            for y in 0..h {
+                for x in 0..w {
+                    let (m, neg) = t1.coefficient(x, y);
+                    let q = (m & m.wrapping_sub(1)) >> 1;
+                    s.data32.push(q as u32 | u32::from(neg && q != 0) << 31);
+                }
+            }
+        }
+    } else {
+        s.data64.clear();
+        for y in 0..h {
+            for x in 0..w {
+                let (m, neg) = t1.coefficient(x, y);
+                let q = (m & m.wrapping_sub(1)) >> 1;
+                s.data64.push(q | u64::from(neg && q != 0) << 63);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Codes HT set `k` of the block onto `arena`, with its refinement passes
+/// where `refined` says, the MagRef pass's bytes apart as well where
+/// `split` says.
+fn code_set(
+    blk: &BlockIn,
+    coder: &mut Coder,
+    s: &mut Scratch,
+    arena: &mut Vec<u8>,
+    k: u32,
+    refined: bool,
+    split: bool,
+) -> Result<SetBytes, Error> {
+    let start = u32::try_from(arena.len())
+        .map_err(|_| Error::Unsupported("a tile of more than 4 GiB of code-block bytes"))?;
+    s.passes_out.clear();
+    s.set_values.clear();
+    let within = Sets {
+        first: k,
+        last: k,
+        refined,
+    };
+    let (width, height) = (blk.width as usize, blk.height as usize);
+    // Errors and stopping slopes are the encoder's allocation's: a
+    // transcode codes every pass the set has.
+    if blk.planes <= 31 {
+        let job = Job {
+            data: &s.data32,
+            width,
+            height,
+            orient: blk.orient,
+            planes: blk.planes,
+            passes: 3 * blk.planes - 2,
+            reversible: blk.reversible,
+            frac: 0,
+            stop: 0.0,
+            weight: 1.0,
+            style: blk.style,
+        };
+        coder.code(
+            &job,
+            false,
+            within,
+            split,
+            arena,
+            &mut s.passes_out,
+            &mut s.set_values,
+        );
+    } else {
+        let job = Job {
+            data: &s.data64,
+            width,
+            height,
+            orient: blk.orient,
+            planes: blk.planes,
+            passes: 3 * blk.planes - 2,
+            reversible: blk.reversible,
+            frac: 0,
+            stop: 0.0,
+            weight: 1.0,
+            style: blk.style,
+        };
+        coder.code(
+            &job,
+            false,
+            within,
+            split,
+            arena,
+            &mut s.passes_out,
+            &mut s.set_values,
+        );
+    }
+    let v = &s.set_values[SET_VALUES * k as usize..][..SET_VALUES];
+    let at = start + v[0];
+    Ok(SetBytes {
+        cleanup: (at, v[1]),
+        sigprop: (at + v[1], v[2]),
+        both: (at + v[1] + v[2], v[3]),
+        magref: (at + v[1] + v[2] + v[3], v[4]),
+    })
+}

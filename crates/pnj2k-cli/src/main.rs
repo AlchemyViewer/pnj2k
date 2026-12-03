@@ -1,7 +1,7 @@
 //! `pnj2k`, the command-line tool for the pnj2k JPEG 2000 codec: it
-//! describes JPEG 2000 files, decodes them to PNG or PNM, and encodes PNG,
+//! describes JPEG 2000 files, decodes them to PNG or PNM, encodes PNG,
 //! PNM or PGX images as codestreams or JP2 files, from Part 1's defaults or
-//! Second Life's upload profile.
+//! Second Life's upload profile, and transcodes Part 1 codestreams to HTJ2K.
 
 use std::process::ExitCode;
 
@@ -18,6 +18,7 @@ mod pngfile;
 mod pnm;
 mod raster;
 mod scan;
+mod transcode;
 
 /// Inspect, decode and encode JPEG 2000 codestreams and JP2 files.
 #[derive(Parser)]
@@ -37,6 +38,9 @@ enum Command {
     /// Encode a PNG, PGM, PPM, PAM or PGX image as a JPEG 2000 codestream
     /// or JP2 file.
     Encode(Box<encode::EncodeArgs>),
+    /// Transcode a Part 1 codestream to an HTJ2K one, without decoding to
+    /// pixels: the output decodes to the same samples.
+    Transcode(transcode::TranscodeArgs),
 }
 
 fn main() -> ExitCode {
@@ -45,6 +49,7 @@ fn main() -> ExitCode {
         Command::Info(args) => info::run(args),
         Command::Decode(args) => decode::run(args),
         Command::Encode(args) => encode::run(args),
+        Command::Transcode(args) => transcode::run(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

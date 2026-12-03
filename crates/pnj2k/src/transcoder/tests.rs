@@ -1,0 +1,359 @@
+//! Transcodes of codestreams the encoder makes, each decoded against its
+//! input.
+
+use super::{Layers, TranscodeParams, TranscodeReport, Transcoder};
+use crate::decode::Samples;
+use crate::encode::ImageRef16;
+use crate::encode::{
+    BlockStyle, Layer, Markers, Profile, ProgressionChange, Roi, TileParts, Tiles,
+};
+use crate::{
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode, Progression,
+};
+
+const FORMS: [Layers; 3] = [Layers::One, Layers::Kept, Layers::Exact];
+
+/// A noisy gradient with edges, as the encoder's tests draw.
+fn texture(w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
+    let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    let mut out = Vec::with_capacity((w * h * u32::from(channels)) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..u32::from(channels) {
+                s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let noise = (s >> 24) as i32 % 9 - 4;
+                let (x, y, c) = (x as i32, y as i32, c as i32);
+                let span = (w.max(h) / 4 + 1) as i32;
+                let grad = (x * (40 + 30 * c) + y * (70 - 20 * c)).abs() / span;
+                let edge = if (x / 7 + y / 11 + c) % 3 == 0 { 60 } else { 0 };
+                out.push((40 + (grad % 150) + edge + noise).clamp(0, 255) as u8);
+            }
+        }
+    }
+    out
+}
+
+fn encode(params: EncodeParams, w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
+    let px = texture(w, h, channels, seed);
+    let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
+    Encoder::new(params).encode(&image).unwrap()
+}
+
+fn transcode(data: &[u8], params: TranscodeParams) -> Result<(Vec<u8>, TranscodeReport), Error> {
+    let cs = Codestream::parse(data, Mode::Lenient)?;
+    let mut out = Vec::new();
+    let report = Transcoder::new(params).transcode_into(&cs, data, &mut out)?;
+    Ok((out, report))
+}
+
+/// Every component's samples, unrounded, of a decode of `layers` layers:
+/// of a prefix too.
+fn planes(data: &[u8], layers: u16) -> Vec<Vec<u64>> {
+    let cs = Codestream::parse(data, Mode::Lenient).unwrap();
+    let req = DecodeRequest::new().layers(layers).float_planes(true);
+    let planes = Decoder::new().decode_planes(&cs, data, &req).unwrap();
+    planes
+        .planes()
+        .iter()
+        .map(|p| match p.samples() {
+            Samples::F32(v) => v.iter().map(|x| u64::from(x.to_bits())).collect(),
+            Samples::F64(v) => v.iter().map(|x| x.to_bits()).collect(),
+            Samples::I32(v) => v.iter().map(|&x| x as u64).collect(),
+            Samples::I64(v) => v.iter().map(|&x| x as u64).collect(),
+        })
+        .collect()
+}
+
+fn layers_of(data: &[u8]) -> u16 {
+    Codestream::parse(data, Mode::Lenient)
+        .unwrap()
+        .info()
+        .layers
+}
+
+/// Transcodes `data` in every form and checks each decodes to its samples:
+/// at full quality, and for [`Layers::Exact`] at every layer count.
+fn assert_exact(data: &[u8], what: &str) {
+    let layers = layers_of(data);
+    let full = planes(data, layers);
+    for form in FORMS {
+        let (ht, report) = transcode(data, TranscodeParams::new().layers(form))
+            .unwrap_or_else(|e| panic!("{what}, {form:?}: {e}"));
+        let cs = Codestream::parse(&ht, Mode::Strict)
+            .unwrap_or_else(|e| panic!("{what}, {form:?}: {e}"));
+        assert!(
+            cs.warnings().is_empty(),
+            "{what}, {form:?}: {:?}",
+            cs.warnings()
+        );
+        let written = if form == Layers::One { 1 } else { layers };
+        assert_eq!(cs.info().layers, written, "{what}, {form:?}");
+        assert_eq!(
+            (report.layers, report.layers_held),
+            (written, layers),
+            "{what}"
+        );
+        assert!(
+            planes(&ht, written) == full,
+            "{what}, {form:?}: full decode differs"
+        );
+        if form == Layers::Exact {
+            for l in 1..layers {
+                assert!(
+                    planes(&ht, l) == planes(data, l),
+                    "{what}: {l} of {layers} layers differ"
+                );
+            }
+        }
+    }
+}
+
+/// The body of the main header's first marker segment `marker`.
+fn segment(bytes: &[u8], marker: u16) -> Option<&[u8]> {
+    let mut at = 2;
+    while at + 4 <= bytes.len() {
+        let m = u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+        if m == 0xFF90 {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+        if m == marker {
+            return Some(&bytes[at + 4..at + 2 + len]);
+        }
+        at += 2 + len;
+    }
+    None
+}
+
+fn ccap15(bytes: &[u8]) -> u16 {
+    let cap = segment(bytes, 0xFF50).expect("a CAP marker segment");
+    u16::from_be_bytes([cap[4], cap[5]])
+}
+
+#[test]
+fn every_code_block_style_transcodes_exactly() {
+    let flags = [
+        BlockStyle::NONE,
+        BlockStyle::BYPASS,
+        BlockStyle::RESET,
+        BlockStyle::TERMINATE_ALL,
+        BlockStyle::VERTICALLY_CAUSAL,
+        BlockStyle::PREDICTABLE,
+        BlockStyle::SEGMENTATION,
+    ];
+    let all = flags.iter().fold(BlockStyle::NONE, |a, &f| a | f);
+    for style in flags.into_iter().chain([all]) {
+        let lossless = EncodeParams::builder()
+            .reversible(true)
+            .block_style(style)
+            .build()
+            .unwrap();
+        assert_exact(
+            &encode(lossless, 80, 72, 3, 1),
+            &format!("{style:?}, lossless"),
+        );
+        let lossy = EncodeParams::builder()
+            .block_style(style)
+            .layers(&[Layer::Bytes(1500), Layer::Bytes(5000), Layer::Bytes(15_000)])
+            .build()
+            .unwrap();
+        let bytes = encode(lossy, 80, 72, 3, 2);
+        assert_exact(&bytes, &format!("{style:?}, three layers"));
+        // VCAUSAL is the one flag an HT code-block takes.
+        let (ht, _) = transcode(&bytes, TranscodeParams::new()).unwrap();
+        let cod = segment(&ht, 0xFF52).unwrap();
+        assert_eq!(cod[8], 0x40 | (style.bits() & 0x08), "{style:?}");
+    }
+}
+
+#[test]
+fn the_second_life_preset_transcodes_exactly() {
+    for (w, h, channels) in [(64, 64, 3), (128, 64, 4), (16, 256, 1), (256, 256, 3)] {
+        let bytes = encode(EncodeParams::second_life(), w, h, channels, w + h);
+        assert_exact(&bytes, &format!("{w}x{h}x{channels}"));
+    }
+}
+
+#[test]
+fn tiles_tile_parts_and_marker_segments_are_kept() {
+    let base = || {
+        EncodeParams::builder()
+            .tiles(Tiles::new(48, 40).offset(0, 0))
+            .layers(&[Layer::Bytes(2000), Layer::Bytes(6000), Layer::Bytes(20_000)])
+            .precincts(&[(5, 5), (6, 6), (6, 6), (7, 7), (7, 7), (7, 7)])
+    };
+    let cases = [
+        (
+            "inline headers, SOP, EPH, TLM, PLT, tile-parts by layer",
+            base()
+                .tile_parts(TileParts::Layers)
+                .markers(Markers::SOP | Markers::EPH | Markers::TLM | Markers::PLT),
+        ),
+        (
+            "PPM and PLM",
+            base()
+                .tile_parts(TileParts::Resolutions)
+                .markers(Markers::PPM | Markers::PLM | Markers::EPH),
+        ),
+        (
+            "PPT, tile-parts by component",
+            base()
+                .tile_parts(TileParts::Components)
+                .markers(Markers::PPT | Markers::SOP),
+        ),
+        (
+            "progression changes",
+            base().progression(Progression::Rpcl).progression_changes(&[
+                ProgressionChange::new(Progression::Lrcp, 0..2, 0..3, 2),
+                ProgressionChange::new(Progression::Pcrl, 0..6, 0..3, 3),
+            ]),
+        ),
+    ];
+    for (what, params) in cases {
+        let bytes = encode(params.build().unwrap(), 100, 90, 3, 7);
+        assert_exact(&bytes, what);
+    }
+}
+
+#[test]
+fn a_region_of_interest_transcodes_exactly() {
+    let params = EncodeParams::builder()
+        .roi(Roi::new().rect(10, 12, 30, 20))
+        .layers(&[Layer::Bytes(1500), Layer::Bytes(4000)])
+        .build()
+        .unwrap();
+    let bytes = encode(params, 80, 72, 3, 3);
+    assert!(segment(&bytes, 0xFF5E).is_some(), "an RGN marker segment");
+    assert_exact(&bytes, "ROI");
+    let (ht, _) = transcode(&bytes, TranscodeParams::new()).unwrap();
+    assert_ne!(ccap15(&ht) & 1 << 12, 0, "Ccap15 says RGN");
+}
+
+/// Twelve-bit samples take more bit-planes than a bound of 8 allows: the
+/// last passes go, as few as hold each cleanup pass to it, and CAP says 8.
+#[test]
+fn a_magnitude_bound_drops_the_fewest_passes() {
+    let (w, h) = (64u32, 48u32);
+    let px: Vec<u16> = texture(w, h, 1, 5)
+        .iter()
+        .map(|&v| u16::from(v) << 4 | 9)
+        .collect();
+    let image = ImageRef16::new(&px, w, h, w as usize, 1).precision(12);
+    let params = EncodeParams::builder().reversible(true).build().unwrap();
+    let bytes = Encoder::new(params).encode16(&image).unwrap();
+    let (free, report) = transcode(&bytes, TranscodeParams::new()).unwrap();
+    assert_eq!((report.passes_dropped, report.code_blocks_dropping), (0, 0));
+    assert_eq!(planes(&free, 1), planes(&bytes, 1));
+    assert_eq!(ccap15(&free) & 31, u16::from(report.magnitude_bound - 8));
+
+    let (bounded, report) =
+        transcode(&bytes, TranscodeParams::new().magnitude_bound(Some(8))).unwrap();
+    assert!(report.passes_dropped > 0 && report.code_blocks_dropping > 0);
+    assert_eq!(report.magnitude_bound, 8);
+    assert_eq!(ccap15(&bounded) & 31, 0);
+    assert_ne!(planes(&bounded, 1), planes(&bytes, 1));
+    // A bound past what the blocks need drops nothing.
+    let (_, report) = transcode(&bytes, TranscodeParams::new().magnitude_bound(Some(74))).unwrap();
+    assert_eq!(report.passes_dropped, 0);
+    // B of 28 to 30 is taken down to 27, which Ccap15 can say.
+    let (_, report) = transcode(&bytes, TranscodeParams::new().magnitude_bound(Some(30))).unwrap();
+    assert!(report.magnitude_bound <= 27);
+    assert!(matches!(
+        transcode(&bytes, TranscodeParams::new().magnitude_bound(Some(7))),
+        Err(Error::InvalidParameter(_))
+    ));
+}
+
+/// A prefix gives the layers it holds whole, as a decode of it does.
+#[test]
+fn a_prefix_gives_its_whole_layers() {
+    let bytes = encode(EncodeParams::second_life(), 128, 128, 3, 11);
+    let cs = Codestream::parse(&bytes, Mode::Lenient).unwrap();
+    let ends = cs.layer_ends(&bytes).unwrap();
+    assert!(ends.len() >= 3, "{ends:?}");
+    // Ending inside the third layer's packets.
+    let prefix = &bytes[..usize::midpoint(ends[1] as usize, ends[2] as usize)];
+    for form in FORMS {
+        let (ht, report) = transcode(prefix, TranscodeParams::new().layers(form)).unwrap();
+        assert_eq!(report.layers_held, 2, "{form:?}");
+        let written = if form == Layers::One { 1 } else { 2 };
+        assert_eq!(layers_of(&ht), written, "{form:?}");
+        let held = &bytes[..ends[1] as usize];
+        assert!(planes(&ht, written) == planes(held, 2), "{form:?}");
+    }
+    // A prefix that holds no layer whole gives nothing.
+    let short = &bytes[..ends[0] as usize - 1];
+    assert!(matches!(
+        transcode(short, TranscodeParams::new()),
+        Err(Error::Truncated)
+    ));
+}
+
+#[test]
+fn the_markers_say_what_the_output_is() {
+    let params = EncodeParams::builder()
+        .profile(Profile::Zero)
+        .layers(&[Layer::Bytes(800), Layer::Bytes(3000), Layer::Bytes(12_000)])
+        .build()
+        .unwrap();
+    let bytes = encode(params, 96, 80, 3, 13);
+    for form in FORMS {
+        let (ht, report) = transcode(&bytes, TranscodeParams::new().layers(form)).unwrap();
+        let siz = segment(&ht, 0xFF51).unwrap();
+        assert_eq!(u16::from_be_bytes([siz[0], siz[1]]), 0x4000, "{form:?}");
+        let cap = ccap15(&ht);
+        assert_eq!(cap & 0xC000, 0, "HTONLY");
+        assert_ne!(cap & 1 << 5, 0, "irreversible");
+        assert_eq!(cap & 1 << 13 != 0, report.extra_ht_sets > 0, "{form:?}");
+        // CPF names Profile 0 (CPFnum 1, so Pcpf 2) where the packets are
+        // the input's.
+        let cpf = segment(&ht, 0xFF59);
+        match form {
+            Layers::One => assert!(cpf.is_none()),
+            _ => assert_eq!(cpf, Some(&[0, 2][..]), "{form:?}"),
+        }
+    }
+    let (_, report) = transcode(&bytes, TranscodeParams::new().layers(Layers::Exact)).unwrap();
+    assert!(
+        report.extra_ht_sets > 0,
+        "three layers take a block past its set"
+    );
+}
+
+#[test]
+fn what_cannot_be_transcoded_is_refused() {
+    let ht = EncodeParams::builder()
+        .block_style(BlockStyle::HT)
+        .build()
+        .unwrap();
+    let bytes = encode(ht, 32, 32, 1, 1);
+    assert!(matches!(
+        transcode(&bytes, TranscodeParams::new()),
+        Err(Error::Unsupported(_))
+    ));
+    // Data other than what the codestream was parsed from.
+    let part1 = encode(EncodeParams::new(), 32, 32, 1, 2);
+    let other = encode(EncodeParams::new(), 32, 32, 1, 3);
+    let cs = Codestream::parse(&part1, Mode::Strict).unwrap();
+    assert!(matches!(
+        Transcoder::new(TranscodeParams::new()).transcode(&cs, &other),
+        Err(Error::DataMismatch)
+    ));
+}
+
+/// A transcoder kept from one codestream to the next gives what a new one
+/// gives.
+#[test]
+fn a_transcoder_is_kept_between_codestreams() {
+    let mut transcoder = Transcoder::new(TranscodeParams::new().layers(Layers::Exact));
+    for (i, (w, h)) in [(64, 64), (200, 120), (16, 16), (64, 64)]
+        .into_iter()
+        .enumerate()
+    {
+        let bytes = encode(EncodeParams::second_life(), w, h, 3, i as u32);
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let kept = transcoder.transcode(&cs, &bytes).unwrap();
+        let (fresh, _) = transcode(&bytes, TranscodeParams::new().layers(Layers::Exact)).unwrap();
+        assert_eq!(kept, fresh, "{w}x{h}");
+    }
+}

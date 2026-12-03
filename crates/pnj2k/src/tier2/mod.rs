@@ -243,6 +243,10 @@ pub(crate) struct Scratch {
     /// Packets the reader has been asked to read.
     #[cfg(test)]
     packets: usize,
+    /// Where set, each packet whose header was read, in the order read,
+    /// with the index among the tile's tile-parts of the one it was read
+    /// from: what a transcode writes again, packet for packet.
+    pub(crate) record: Option<Vec<(Packet, u32)>>,
 }
 
 impl Scratch {
@@ -257,6 +261,7 @@ impl Scratch {
             + held(&self.held)
             + self.ends.as_ref().map_or(0, held)
             + held(&self.packed_from)
+            + self.record.as_ref().map_or(0, held)
     }
 
     /// Counts the layouts of the tiles a codestream keeps from a shorter
@@ -1081,6 +1086,9 @@ impl Reader<'_, '_> {
             Err(Bad::Short) => return cut(self).unwrap_or_else(|| self.damage(tile, pkt, start)),
             Err(Bad::Invalid) => return self.damage(tile, pkt, start),
         };
+        if let Some(rec) = self.s.record.as_mut() {
+            rec.push((pkt, self.part as u32));
+        }
         let taken = consumed + if eph == Eph::Found { 2 } else { 0 };
         match self.headers {
             Headers::Inline => self.pos += taken,

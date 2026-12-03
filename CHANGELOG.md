@@ -11,11 +11,11 @@ The first release.
 The crate root holds what a decode or an encode begins with: `Decoder`,
 `DecodeRequest`, `Encoder`, `EncodeParams`, `ImageRef`, `Codestream`,
 `Info`, `Component`, `Comment`, `Progression`, `probe`, `Error`,
-`Warning`, `Mode` and `Limits`. The other items named below are in three
+`Warning`, `Mode` and `Limits`. The other items named below are in four
 modules: `decode`, what a decode gives and the executors it runs on;
 `encode`, an encode's parameters, its images beyond 8-bit pixels and the
-same executors; and `jp2`, the metadata of JP2 and JPH files as read and
-as written.
+same executors; `transcode`, the transcoder from Part 1 to HTJ2K; and
+`jp2`, the metadata of JP2 and JPH files as read and as written.
 
 ### Decoder
 
@@ -306,6 +306,26 @@ as written.
   `EncodeParamsBuilder::pass_skipping` and `EncodeParamsBuilder::bypass`, for the
   repository's measurement tools.
 
+### Transcoder
+
+- `Transcoder` and `TranscodeParams` transcode a Part 1 codestream to an
+  HTJ2K one without decoding to pixels: each code-block's passes are
+  decoded to their quantised values and coded again with the HT block
+  coder, and the output decodes to the input's samples. The wavelet,
+  quantisation, region of interest, tiles, tile-parts, precincts,
+  progression and its changes, and every marker segment but those that
+  say how code-blocks are coded, how many layers there are and how long
+  packets are, stay as they were.
+- `Layers` says which quality layers to write: one (`One`, the default);
+  the input's layers and packets, one HT set to a code-block, as T.814
+  8.8 transcodes (`Kept`); or the input's layers, each decoding as the
+  input's does, in more HT sets (`Exact`).
+- `TranscodeParams::magnitude_bound` holds the output to a decoder's
+  magnitude bound, dropping as few passes as that takes, as T.803's HTJ2K
+  codestreams were made; `TranscodeReport` says what was written and
+  dropped.
+- A prefix of a codestream gives the layers it holds whole.
+
 ### C API
 
 - `pnj2k.h`, ABI 6 (`pnj2k_abi_version`, `PNJ2K_ABI_VERSION`), with the
@@ -371,6 +391,10 @@ as written.
   takes past what its image allows is `PNJ2K_INVALID_REQUEST`.
 
 ### Command-line tool
+
+- `pnj2k transcode`, from a Part 1 codestream or a prefix of one to an
+  HTJ2K codestream, with `--layers one|kept|exact`, `--magnitude-bound`
+  and `--check`, which decodes both and compares their samples.
 
 - `pnj2k encode` codes HT code-blocks with `--block-style ht`, or for an
   output named `.jhc` (an HTJ2K codestream) or `.jph` (a JPH file), over

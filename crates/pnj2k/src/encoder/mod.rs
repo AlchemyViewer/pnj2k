@@ -10,14 +10,14 @@
 //! both use the same code-block geometry and packet order.
 
 mod alloc;
-mod block;
+pub(crate) mod block;
 mod blocks;
 mod forward;
-mod ht;
+pub(crate) mod ht;
 mod jp2;
 mod kernels;
 mod mq;
-mod packets;
+pub(crate) mod packets;
 mod params;
 mod plan;
 mod prepare;

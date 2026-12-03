@@ -21,6 +21,7 @@ mod pipeline;
 mod tier1;
 mod tier2;
 mod tile;
+mod transcoder;
 mod transform;
 
 #[doc(inline)]
@@ -60,6 +61,13 @@ pub mod encode {
     };
     #[doc(inline)]
     pub use crate::executor::{Executor, ScopedThreads};
+}
+
+pub mod transcode {
+    #![doc = include_str!("transcode.md")]
+
+    #[doc(inline)]
+    pub use crate::transcoder::{Layers, TranscodeParams, TranscodeReport, Transcoder};
 }
 
 pub mod jp2 {

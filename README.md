@@ -116,9 +116,10 @@ threads, allocators, warnings, cancellation and the encoder.
     cargo install --path crates/pnj2k-cli
 
 installs `pnj2k`, which describes JPEG 2000 files (`pnj2k info`), decodes
-them to PNG or Netpbm images (`pnj2k decode`), and encodes PNG, Netpbm or
+them to PNG or Netpbm images (`pnj2k decode`), encodes PNG, Netpbm or
 PGX images as codestreams or JP2 files (`pnj2k encode`, with
-`--second-life` for the upload profile).
+`--second-life` for the upload profile), and transcodes Part 1
+codestreams to HTJ2K (`pnj2k transcode`).
 [crates/pnj2k-cli/README.md](crates/pnj2k-cli/README.md) documents each
 command, its options, exit codes and JSON output.
 
@@ -136,6 +137,14 @@ command, its options, exit codes and JSON output.
   code-blocks at an eighth of the raw image and five to six times
   lossless, where it takes 8% more bytes
   ([docs/performance.md](docs/performance.md#ht-code-blocks)).
+- Transcodes Part 1 codestreams to HTJ2K without decoding to pixels
+  (`transcode`): each code-block's passes are decoded to their quantised
+  values and coded again with the HT block coder, so the output decodes to
+  the input's samples, several times as fast. It writes one quality layer,
+  or keeps the input's layers and packets as T.814 8.8 transcodes, or
+  keeps every layer exact in more HT sets; it holds the output to a
+  decoder's magnitude bound where asked, as T.803's HTJ2K codestreams
+  were made; and a prefix gives the layers it holds whole.
 - Decodes truncated files once the main header is complete. Results report
   the complete quality layers at each resolution. A parsed codestream can
   accept a longer prefix and resume packet reading.

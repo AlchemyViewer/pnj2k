@@ -1,0 +1,60 @@
+Transcoding a Part 1 codestream to HTJ2K, without decoding to pixels.
+
+A [`Transcoder`] decodes each code-block's coding passes to the quantised
+magnitudes they give, and codes the same magnitudes again with the HT
+block coder of ITU-T T.814 | ISO/IEC 15444-15. Nothing else changes:
+
+- the wavelet, the quantisation and the region of interest;
+- tiles, tile-parts, precincts and the progression, with its changes;
+- every marker segment but those that say how blocks are coded, how many
+  layers there are, and how long packets and tile-parts are.
+
+A decoder reconstructs the same samples from the output as from the
+input, and decodes HT code-blocks several times as fast.
+
+[`TranscodeParams`] says which quality layers to write ([`Layers`]):
+
+- **[`Layers::One`]**, the default, writes one layer. It has the fewest
+  packets; where the input puts layers first in its progression, the
+  output is in the order of its resolutions.
+- **[`Layers::Kept`]** keeps the input's layers and packets, the
+  transcoding T.814 8.8 defines. A code-block takes one HT set, at its
+  last cleanup pass, so a decode of fewer layers than the input has
+  lacks every block whose last cleanup pass lies in a later layer.
+- **[`Layers::Exact`]** keeps them too, and every layer decodes to what
+  the input's does. A block takes another HT set wherever a layer moves it
+  past the one it has, so a codestream of many layers takes several times
+  the bytes.
+
+A decoder that claims a magnitude bound (T.814 8.7.3, T.803's MMAGB)
+below what a codestream needs refuses it.
+[`TranscodeParams::magnitude_bound`] holds the output to such a bound,
+dropping as few of each block's last passes as that takes. The
+[`TranscodeReport`] counts what was dropped.
+
+A prefix of a codestream, as a viewer holds of a texture still arriving,
+gives the layers it holds whole.
+
+# Examples
+
+```rust
+use pnj2k::transcode::{Layers, TranscodeParams, Transcoder};
+use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
+
+// A Part 1 codestream of Second Life's upload profile.
+let pixels: Vec<u8> = (0..64 * 64 * 3).map(|i| (i * 7 % 251) as u8).collect();
+let part1 = Encoder::new(EncodeParams::second_life())
+    .encode(&ImageRef::new(&pixels, 64, 64, 64 * 3, 3))?;
+
+let cs = Codestream::parse(&part1, Mode::Strict)?;
+let mut transcoder = Transcoder::new(TranscodeParams::new().layers(Layers::Kept));
+let ht = transcoder.transcode(&cs, &part1)?;
+
+// The same pixels, from HT code-blocks.
+let mut decoder = Decoder::new();
+let before = decoder.decode(&cs, &part1, &DecodeRequest::new())?;
+let ht_cs = Codestream::parse(&ht, Mode::Strict)?;
+let after = decoder.decode(&ht_cs, &ht, &DecodeRequest::new())?;
+assert_eq!(before.pixels(), after.pixels());
+# Ok::<(), pnj2k::Error>(())
+```

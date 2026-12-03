@@ -3,7 +3,8 @@
 `pnj2k` is the command-line tool for the [pnj2k] JPEG 2000 codec. It
 inspects codestreams and JP2 files, decodes them to PNG or Netpbm images,
 and encodes PNG, Netpbm or PGX input as codestreams or JP2 files.
-Encoding starts with Part 1 defaults or the Second Life upload preset.
+Encoding starts with Part 1 defaults or the Second Life upload preset. It
+also transcodes Part 1 codestreams to HTJ2K without decoding to pixels.
 
 ## Installing
 
@@ -272,6 +273,45 @@ How it is coded:
 
 Parameters the encoder refuses (levels past 32, a layer list of no layers,
 what breaks a declared profile) are usage errors, the message naming them.
+
+### `pnj2k transcode <input> -o <output>`
+
+Transcodes a Part 1 codestream to an HTJ2K codestream without decoding to
+pixels. Each code-block's passes are decoded to the quantised values
+they give and coded again with the HT block coder; the wavelet, the
+quantisation, the tiles and the progression stay as they were, so the
+output decodes to the samples the input decodes to. A line saying what
+was written goes to standard output.
+
+    $ pnj2k transcode texture.j2c -o texture.jhc --check
+    393089 bytes to 427313 (108.7%), 1 layer, magnitude bound 8 (T.814 8.7.3), in 25.3 ms
+    check: the output decodes to the input's samples
+
+A prefix of a codestream, as a viewer holds of a texture still arriving,
+is transcoded to the quality layers it holds whole.
+
+Options:
+
+- `--layers one|kept|exact` says which quality layers to write.
+  - `one`, the default, writes one: each code-block's passes go in its
+    precinct's first packet.
+  - `kept` keeps the input's layers and packets, one HT set to a
+    code-block, as ITU-T T.814 8.8 transcodes, naming the input's profile
+    in a CPF marker segment. A decode of fewer layers than the input has
+    lacks every code-block whose last cleanup pass lies in a later layer.
+  - `exact` keeps them too, each layer decoding to what the input's does,
+    in as many HT sets to a code-block as its layers take: several times
+    the bytes for a codestream of many layers. Some decoders read one HT
+    set of a code-block only.
+- `--magnitude-bound B` holds the output to the magnitude bound B (8 to
+  74) that a decoder claims (T.814 8.7.3, T.803's MMAGB), dropping as few
+  of each code-block's last passes as that takes; the output then decodes
+  close to the input, and says how many passes went.
+- `--check` decodes the input and the output and fails if their samples
+  differ, unless passes were dropped.
+
+An HTJ2K input, a JP2 file, damaged data and a region-of-interest shift
+past 37 bit-planes, which HTJ2K does not allow, are refused.
 
 ## Image formats
 

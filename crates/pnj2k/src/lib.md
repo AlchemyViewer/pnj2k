@@ -9,8 +9,9 @@ The crate root holds what a decode or an encode begins with: the
 [`Decoder`] and its [`DecodeRequest`], the [`Encoder`] with its
 [`EncodeParams`] and [`ImageRef`], a parsed [`Codestream`], and the
 [`Error`], [`Warning`]s, [`Mode`] and [`Limits`] they share. What a decode
-gives is in [`decode`], what an encode takes besides in [`encode`], and
-the metadata of JP2 and JPH files in [`jp2`].
+gives is in [`decode`], what an encode takes besides in [`encode`], the
+transcoder from Part 1 to HTJ2K in [`transcode`], and the metadata of JP2
+and JPH files in [`jp2`].
 
 Version 0.1.0 is a beta. The API may change in 0.2. The `parallel` feature
 implements [`Executor`] for rayon thread pools. `unstable-measure` exposes

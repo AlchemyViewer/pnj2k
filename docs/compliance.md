@@ -271,6 +271,47 @@ A decoder takes one HT set of a code-block (T.814 7.1.1), and pnj2k takes
 the last that has a cleanup pass within the layers decoded: of a
 codestream that holds several, the most precise.
 
+### Transcoding from Part 1
+
+The transcoder (`transcode`) writes a Part 1 codestream as an HTJ2K one
+whose code-blocks hold the quantised values the input's passes decode
+to. Its output decodes, in pnj2k, to the input's samples bit for bit:
+`tests/transcode.rs` holds every Profile 0 and Profile 1 stream to that
+in all three forms of `Layers`, and in `Layers::Exact` at every layer
+count too. With `Layers::Kept` and `Layers::Exact` the output is in the
+set CPF_N of T.814 8.8, named in a CPF marker segment: each packet holds
+the input's passes, and a code-block's last HT cleanup pass is the
+input's last cleanup pass. The bit-planes above a code-block's first HT
+set are counted with its zero bit-planes but for the placeholder passes
+that keep it in the packets that held it, as T.803's BSETs, which carry
+CPF, count them. `Layers::One`, one layer, is not in CPF_N and writes no
+CPF.
+
+T.814 8.8 lets a transcoding drop the fewest passes that keep its HT
+cleanup magnitudes within the bound CAP declares, which is how T.803's
+BSETs hold several values of MAGB. Its magnitudes are bounded here as
+those codestreams bound them: by the bit-planes from a subband's Mb down
+to a cleanup pass, S_blk + 1, within B for the reversible wavelet and
+within B and the subband's decomposition level, 31 at most, for the
+irreversible. 8.7.3 as printed gives the irreversible one fewer, and
+bounds the magnitudes' values rather than their bit-planes; the encoder
+declares its own codestreams' B by the stricter count. With that reading
+`the_committees_transcodings_are_made_again` makes each of the 37
+BSETs of HT code-blocks alone again from its Part 1 stream at its MAGB,
+dropping the passes it dropped, and decodes it to the samples the
+committee's codestream decodes to. T.803's 2024 attachment adds the JPH
+versions of its JP2 files and the committee's scripts that made them;
+the 18 codestreams of those transcode alike too, code-block for
+code-block, though no test here reads that attachment.
+
+Readers of the output, beside pnj2k: the `j2k` crate (0.14) decodes the
+subbands of every transcode of the Profile 0 and 1 streams to the
+input's, but p0_06's, where it decodes the committee's HTJ2K
+transcoding no better; OpenHTJ2K reads one HT set of a code-block, and
+`Layers::Exact` of several is past it; OpenJPH reads codestreams of one
+quality layer, which `Layers::One` writes. OpenJPEG is not held to HTJ2K
+output here.
+
 JPH files (T.814 Annex D) are read as JP2 files are, with the JPH brand,
 colour specifications of methods 3 and 5, a header with no colour
 specification where its colour space is unknown, and JPH's channel

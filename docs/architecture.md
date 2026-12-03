@@ -1284,6 +1284,91 @@ PLM, PLT, PPM, PPT and packed-header overhead are initially estimated,
 then measured after allocation. Allocation repeats until layers fit the
 measured overhead.
 
+## Transcoding
+
+`transcoder/` writes a Part 1 codestream again as an HTJ2K one (T.814),
+without the wavelet: what changes is how each code-block is coded, and
+the headers and packets that say so.
+
+| Stage | Module | Does |
+|---|---|---|
+| Find | `transcoder/markers.rs` | the main header's marker segments and every tile-part whose header the data holds, where they lie |
+| Read | `tile.rs`, `tier2/` | each tile laid out and its packets read as a decode reads them, every layer the data holds whole kept; `tier2::Scratch::record` notes each packet in the order read, with the tile-part it came from |
+| Recode | `transcoder/block.rs`, `tier1/`, `encoder/ht.rs` | each code-block's passes decoded and the HT sets the output's layers take of them coded |
+| Packets | `transcoder/packets.rs` | each packet the input had, its header written again, in the tile-part that held it |
+| Markers | `transcoder/markers.rs` | the input's headers with Rsiz, CAP, CPF, the code-block style, the layer count and every length written again |
+
+Part 1's pass `i` of a code-block, counted from the first after its zero
+bit-planes, is a cleanup pass where `i % 3 == 0`, a significance
+propagation pass where it is 1 and a refinement pass where it is 2. HT
+set `k` is the cleanup pass at `3k` and the SigProp and MagRef passes of
+the plane below at `3k + 1` and `3k + 2`, numbered alike (T.814 Annex B).
+An HT cleanup pass at a plane codes every bit down to it, which is what
+Part 1's passes up to its own cleanup pass there decoded. HT SigProp
+visits the samples Part 1's significance propagation pass visits: those
+not yet significant with a significant neighbour, a sample made
+significant earlier in the stripe scan counting, and the next stripe
+left out under vertically causal contexts, which the HT code-block style
+keeps (T.814 7.4). MagRef refines the samples the refinement pass
+refines. A decode of an HT set up to pass `3k + r` so gives each
+coefficient the bits, and the place in its interval, that Part 1's
+passes up to the same place gave. So each code-block is decoded once, to
+its last pass, by the decoder's Tier-1, whatever its style. Its
+magnitudes are held doubled, with the half bit of the last plane decoded
+set; `m & (m - 1)` clears that bit, and `>> 1` leaves the bits decoded.
+The encoder's HT coder then codes from them each set the output needs
+(`ht::Coder::code` with `Sets` naming one), with no fraction bits. Bypass,
+context reset, termination, predictable termination and segmentation
+symbols say only how Part 1's passes were read, and go.
+
+Three forms place a code-block's passes over the layers (`Layers`):
+
+- `One` puts them all in its precinct's first packet, as one set at the
+  block's last cleanup pass, and drops the packets of later layers. COD
+  and each POC then say one layer.
+- `Kept` keeps every packet with the passes it held, the block taking
+  one set at its last cleanup pass (T.814 8.8). The passes of a layer
+  before that set are placeholder passes, which hold no bytes. Every
+  whole set of them before the block's first packet is counted with its
+  zero bit-planes instead, but for the one to three passes that keep the
+  block in the packets that held it, as T.803's HTJ2K codestreams have
+  them.
+- `Exact` keeps every packet too, and gives each layer the set and
+  refinement passes its own truncation point lies in: a layer that takes
+  a block past the set it has sends another, whole. The passes between
+  are an empty refinement segment and empty sets (T.814 B.3 NOTE 2),
+  which a decoder skips to the last set with a cleanup pass.
+
+A contribution's codeword segments end where T.814 B.2 ends them: at a
+cleanup pass, which takes the placeholder passes before it into its
+segment, at a MagRef pass, and with the contribution. A set whose SigProp
+pass one layer takes and whose MagRef pass a later one takes is coded with
+its MagRef bytes apart (`layered`), so that the second segment follows
+the first.
+
+Each packet header is written again from the blocks' contributions: the
+tag trees, made with every leaf known since every layer is known, the
+pass counts, Lblock and a length for each segment (B.10). SOP numbers the
+packets written. Headers go where the input's went, inline or into the
+PPM or PPT segments, which, like PLT and PLM, are written again from the
+new lengths, each ending on a whole header or length (A.7). SIZ says
+Part 15, CAP follows it, and CPF names the input's profile where the
+output is its T.814 8.8 transcoding, `Kept` or `Exact`. QCD, QCC, RGN,
+CRG, COM and the rest are copied.
+
+Ccap15's magnitude bound (T.814 A.3.7) is the least B that holds every
+cleanup pass written, a pass held, as T.803's transcodings count it, by
+the bit-planes from its subband's Mb down to it, S_blk + 1: B of them for
+the reversible wavelet, and B and the subband's decomposition level, 31
+at most, for the irreversible (8.7.3 as printed reads one fewer). Where a
+bound is asked for, a block drops its passes past the last cleanup pass
+within it, and the SigProp and MagRef passes after that cleanup pass
+stay (T.814 8.8).
+
+A prefix gives the layers `Codestream::reach` finds whole at full size:
+the read keeps them, the packets of later layers go, and COD says as
+many.
+
 ## Tests
 
 - Unit tests sit beside their modules, property tests among them:
@@ -1301,8 +1386,15 @@ measured overhead.
   counts a warm decoder's allocations and holds each decode's peak memory
   to its limit; `parse_memory.rs` and `layout_memory.rs`, which hold the
   memory a parse and a tile's layout take to what the data and the limits
-  allow; and `threads.rs`, which checks at compile time which types are
+  allow; `transcode.rs`, which transcodes each Part 1 stream in every
+  form and makes T.803's HTJ2K transcodings again at their magnitude
+  bounds; and `threads.rs`, which checks at compile time which types are
   `Send` and `Sync`.
+- The transcoder's unit tests transcode the encoder's codestreams of every
+  code-block style, tiling, tile-part split, packed header, progression
+  change, region of interest and 12-bit depth, and their prefixes, and
+  decode each against its input: at full quality in every form, and at
+  every layer count where every layer is kept exact.
 - `pnj2k-oracle/tests/` compares decodes of a corpus of real textures with
   OpenJPEG's and the resilience reference's, at every discard and at every
   prefix, decodes damaged copies, and checks that an extended codestream

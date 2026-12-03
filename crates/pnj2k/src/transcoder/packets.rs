@@ -1,0 +1,173 @@
+//! A transcode's packets (T.800 B.9, B.10): each the input's, its header
+//! written again for what its code-blocks now hold.
+
+use super::block::Coded;
+use super::markers::PartOut;
+use crate::encoder::packets::{BitWriter, TagTree, UNKNOWN};
+use crate::tier2::Packet;
+use crate::tile::{Band, Tile};
+
+/// A precinct band's inclusion and zero bit-plane trees, made at its first
+/// packet with every leaf known: the transcode knows each block's first
+/// layer and zero bit-planes before it writes a packet.
+#[derive(Debug, Default)]
+pub(super) struct Trees(Vec<Option<(TagTree, TagTree)>>);
+
+fn block_index(band: &Band, x: u32, y: u32) -> usize {
+    (band.blocks + (y - band.by0) * band.bw + (x - band.bx0)) as usize
+}
+
+/// Writes the tile's packets that `packets` lists, in its order, each into
+/// the output tile-part `parts[at[i]]` where the input's tile-part `i` of
+/// the tile held it: their headers into the tile-part's packed headers
+/// where `packed`, else before their bodies; an SOP marker segment before
+/// each where `sop`, numbering the packets written, and EPH after each
+/// header where `eph`. Packets of layers from `layers` on are left out.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a tile's packets, where they go, and how they are marked"
+)]
+pub(super) fn write(
+    tile: &Tile,
+    coded: &mut Coded,
+    trees: &mut Trees,
+    packets: &[(Packet, u32)],
+    layers: u16,
+    at: &[Option<usize>],
+    parts: &mut [PartOut],
+    sop: bool,
+    eph: bool,
+    packed: bool,
+) {
+    trees.0.clear();
+    trees.0.resize_with(tile.precinct_bands.len(), || None);
+    let mut bits = BitWriter::default();
+    let mut body: Vec<u8> = Vec::new();
+    let mut seq = 0usize;
+    for &(pkt, part) in packets {
+        if pkt.layer >= layers {
+            continue;
+        }
+        let Some(part) = at.get(part as usize).copied().flatten() else {
+            continue;
+        };
+        let tc = tile.comps[usize::from(pkt.comp)];
+        let res = tile.resolutions[(tc.res + u32::from(pkt.res)) as usize];
+        let prec = tile.precincts[pkt.index as usize];
+        let layer = u32::from(pkt.layer);
+        bits.clear();
+        body.clear();
+        let here = |coded: &Coded, i: usize| {
+            let o = &coded.outs[i];
+            o.next < o.contribs.end && u32::from(coded.contribs[o.next as usize].layer) == layer
+        };
+        // Whether any block of the precinct contributes to the layer.
+        let mut any = false;
+        for b in 0..u32::from(res.band_count) {
+            let pbi = (prec.bands + b) as usize;
+            let pb = tile.precinct_bands[pbi];
+            let band = tile.bands[(res.bands + b) as usize];
+            if trees.0[pbi].is_none() {
+                let (pw, ph) = (pb.bx1 - pb.bx0, pb.by1 - pb.by0);
+                let mut inclusion = TagTree::new(pw, ph, UNKNOWN);
+                let mut zero_planes = TagTree::new(pw, ph, UNKNOWN);
+                for y in pb.by0..pb.by1 {
+                    for x in pb.bx0..pb.bx1 {
+                        let o = &coded.outs[block_index(&band, x, y)];
+                        if o.first != UNKNOWN {
+                            inclusion.lower(x - pb.bx0, y - pb.by0, o.first);
+                            zero_planes.lower(x - pb.bx0, y - pb.by0, o.zero_planes);
+                        }
+                    }
+                }
+                trees.0[pbi] = Some((inclusion, zero_planes));
+            }
+            for y in pb.by0..pb.by1 {
+                for x in pb.bx0..pb.bx1 {
+                    any |= here(coded, block_index(&band, x, y));
+                }
+            }
+        }
+        // The header's first bit says whether the packet is empty (B.10.3).
+        bits.put(u32::from(any));
+        if any {
+            for b in 0..u32::from(res.band_count) {
+                let pbi = (prec.bands + b) as usize;
+                let pb = tile.precinct_bands[pbi];
+                let band = tile.bands[(res.bands + b) as usize];
+                let (inclusion, zero_planes) = trees.0[pbi].as_mut().expect("made above");
+                for y in pb.by0..pb.by1 {
+                    for x in pb.bx0..pb.bx1 {
+                        let (lx, ly) = (x - pb.bx0, y - pb.by0);
+                        let i = block_index(&band, x, y);
+                        let contributes = here(coded, i);
+                        let o = &mut coded.outs[i];
+                        if o.first == UNKNOWN || o.first >= layer {
+                            // Not included before: its inclusion, and on
+                            // its first, its zero bit-planes (B.10.4,
+                            // B.10.5).
+                            inclusion.encode(&mut bits, lx, ly, layer + 1);
+                            if !contributes {
+                                continue;
+                            }
+                            zero_planes.encode(&mut bits, lx, ly, u32::MAX);
+                        } else {
+                            bits.put(u32::from(contributes));
+                            if !contributes {
+                                continue;
+                            }
+                        }
+                        let c = &coded.contribs[o.next as usize];
+                        o.next += 1;
+                        bits.passes(c.passes);
+                        // Each segment's length takes Lblock and
+                        // floor(log2 passes) bits (B.10.7.2): one Lblock
+                        // serves them all, raised once before the first
+                        // until each fits.
+                        let pieces = &coded.pieces[c.pieces.start as usize..c.pieces.end as usize];
+                        let bit_len = |v: u32| 32 - v.leading_zeros();
+                        let mut lblock = o.lblock;
+                        while pieces
+                            .iter()
+                            .any(|p| lblock + p.passes.ilog2() < bit_len(p.len))
+                        {
+                            bits.put(1);
+                            lblock += 1;
+                        }
+                        bits.put(0);
+                        for p in pieces {
+                            bits.bits(p.len, lblock + p.passes.ilog2());
+                            body.extend_from_slice(
+                                &coded.arena[p.start as usize..(p.start + p.len) as usize],
+                            );
+                        }
+                        o.lblock = lblock;
+                    }
+                }
+            }
+        }
+        bits.finish();
+        if eph {
+            bits.out.extend_from_slice(&[0xFF, 0x92]);
+        }
+        let out = &mut parts[part];
+        let mut len = body.len();
+        if sop {
+            // Nsop numbers a tile's packets from 0 (A.8.1).
+            out.body.extend_from_slice(&[0xFF, 0x91, 0x00, 0x04]);
+            out.body
+                .extend_from_slice(&((seq % 65_536) as u16).to_be_bytes());
+            len += 6;
+        }
+        seq += 1;
+        if packed {
+            out.heads.extend_from_slice(&bits.out);
+            out.head_lens.push(bits.out.len() as u32);
+        } else {
+            out.body.extend_from_slice(&bits.out);
+            len += bits.out.len();
+        }
+        out.body.extend_from_slice(&body);
+        out.lens.push(len as u32);
+    }
+}

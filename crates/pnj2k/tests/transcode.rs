@@ -1,0 +1,170 @@
+//! Transcodes of the ISO/IEC 15444-4 Profile 0 and Profile 1 codestreams to
+//! HTJ2K, each decoded against its input; and the JPEG committee's own
+//! transcodings of them (T.803's BSETs) made again.
+//!
+//! `PNJ2K_CONFORMANCE` names the directory `cargo xtask conformance`
+//! fetches into, and `PNJ2K_HTJ2K_CONFORMANCE` a clone of
+//! <https://gitlab.com/wg1/htj2k-codestreams>, as for `conformance.rs`.
+
+use std::fs;
+use std::path::PathBuf;
+
+use pnj2k::decode::{Planes, Samples};
+use pnj2k::transcode::{Layers, TranscodeParams, Transcoder};
+use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
+
+/// The Part 1 streams: every one T.803 has for Profiles 0 and 1.
+const STREAMS: [&str; 23] = [
+    "p0_01", "p0_02", "p0_03", "p0_04", "p0_05", "p0_06", "p0_07", "p0_08", "p0_09", "p0_10",
+    "p0_11", "p0_12", "p0_13", "p0_14", "p0_15", "p0_16", "p1_01", "p1_02", "p1_03", "p1_04",
+    "p1_05", "p1_06", "p1_07",
+];
+
+/// The committee's transcodings of HT code-blocks alone, by stream and the
+/// magnitude bound each was made at.
+const BSETS: [(&str, u8); 37] = [
+    ("p0_01", 11),
+    ("p0_02", 11),
+    ("p0_02", 12),
+    ("p0_03", 11),
+    ("p0_03", 14),
+    ("p0_04", 11),
+    ("p0_04", 12),
+    ("p0_05", 11),
+    ("p0_05", 12),
+    ("p0_06", 11),
+    ("p0_06", 15),
+    ("p0_06", 18),
+    ("p0_07", 11),
+    ("p0_07", 15),
+    ("p0_07", 16),
+    ("p0_08", 11),
+    ("p0_08", 15),
+    ("p0_08", 16),
+    ("p0_09", 11),
+    ("p0_10", 11),
+    ("p0_11", 10),
+    ("p0_12", 11),
+    ("p0_13", 11),
+    ("p0_14", 11),
+    ("p0_15", 11),
+    ("p0_15", 14),
+    ("p0_16", 11),
+    ("p1_01", 11),
+    ("p1_01", 12),
+    ("p1_02", 11),
+    ("p1_02", 12),
+    ("p1_03", 11),
+    ("p1_03", 12),
+    ("p1_04", 9),
+    ("p1_05", 11),
+    ("p1_06", 11),
+    ("p1_07", 11),
+];
+
+fn part1(name: &str) -> Vec<u8> {
+    let dir = std::env::var_os("PNJ2K_CONFORMANCE")
+        .map(PathBuf::from)
+        .expect("set PNJ2K_CONFORMANCE to the directory `cargo xtask conformance` fetches into");
+    let path = dir.join("input/conformance").join(format!("{name}.j2k"));
+    fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn committee(base: &str, magb: u8) -> Vec<u8> {
+    let dir = std::env::var_os("PNJ2K_HTJ2K_CONFORMANCE")
+        .map(PathBuf::from)
+        .expect("set PNJ2K_HTJ2K_CONFORMANCE to a clone of the committee's HTJ2K codestreams");
+    let (profile, number) = (&base[1..2], &base[3..]);
+    let path = dir
+        .join(format!("htj2k_bsets_profile{profile}"))
+        .join(format!("{base}_bset"))
+        .join(format!("ds{profile}_ht_{number}_b{magb}.j2k"));
+    fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// Every component of a decode of `layers` layers, unrounded.
+fn planes(data: &[u8], layers: u16) -> Planes {
+    let cs = Codestream::parse(data, Mode::Strict).unwrap();
+    let req = DecodeRequest::new().layers(layers).float_planes(true);
+    Decoder::new().decode_planes(&cs, data, &req).unwrap()
+}
+
+/// Whether two decodes give the same samples, bit for bit.
+fn same(a: &Planes, b: &Planes) -> bool {
+    let bits = |s: &Samples| -> Vec<u64> {
+        match s {
+            Samples::F32(v) => v.iter().map(|x| u64::from(x.to_bits())).collect(),
+            Samples::F64(v) => v.iter().map(|x| x.to_bits()).collect(),
+            Samples::I32(v) => v.iter().map(|&x| x as u64).collect(),
+            Samples::I64(v) => v.iter().map(|&x| x as u64).collect(),
+            _ => Vec::new(),
+        }
+    };
+    a.planes().len() == b.planes().len()
+        && a.planes()
+            .iter()
+            .zip(b.planes())
+            .all(|(x, y)| bits(x.samples()) == bits(y.samples()))
+}
+
+fn transcode(data: &[u8], params: TranscodeParams) -> Vec<u8> {
+    let cs = Codestream::parse(data, Mode::Strict).unwrap();
+    Transcoder::new(params).transcode(&cs, data).unwrap()
+}
+
+/// Every Part 1 stream, in every form, decodes to its input's samples; the
+/// layers of [`Layers::Exact`] each to the input's same layers.
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE"]
+fn every_part_1_stream_transcodes_exactly() {
+    let mut failures = Vec::new();
+    for name in STREAMS {
+        let data = part1(name);
+        let layers = Codestream::parse(&data, Mode::Strict)
+            .unwrap()
+            .info()
+            .layers;
+        let full = planes(&data, layers);
+        for form in [Layers::One, Layers::Kept, Layers::Exact] {
+            let ht = transcode(&data, TranscodeParams::new().layers(form));
+            let written = if form == Layers::One { 1 } else { layers };
+            if !same(&planes(&ht, written), &full) {
+                failures.push(format!("{name}, {form:?}"));
+            }
+            if form == Layers::Exact {
+                for l in 1..layers {
+                    if !same(&planes(&ht, l), &planes(&data, l)) {
+                        failures.push(format!("{name}, {form:?}, {l} layers"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Each of the committee's transcodings is made again from its Part 1
+/// stream at its magnitude bound, dropping the passes it dropped: the two
+/// decode alike.
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE and PNJ2K_HTJ2K_CONFORMANCE"]
+fn the_committees_transcodings_are_made_again() {
+    let mut failures = Vec::new();
+    for (base, magb) in BSETS {
+        let ours = transcode(
+            &part1(base),
+            TranscodeParams::new()
+                .layers(Layers::Kept)
+                .magnitude_bound(Some(magb)),
+        );
+        let theirs = committee(base, magb);
+        let layers = Codestream::parse(&theirs, Mode::Strict)
+            .unwrap()
+            .info()
+            .layers;
+        if !same(&planes(&ours, layers), &planes(&theirs, layers)) {
+            failures.push(format!("{base} at B {magb}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
