@@ -205,8 +205,9 @@ pub enum Warning {
     ///   its headers, and bytes left over are ignored. The offset is that
     ///   of the last PPM segment, by Zppm.
     /// - It is below the least its segment can have: a COM of less than 5,
-    ///   a TLM of less than 6, a PLT or a PPT of less than 4 (Tables A.43,
-    ///   A.33, A.37 and A.39). What the segment does hold is read.
+    ///   a TLM of less than 6, a PLM, a PLT or a PPT of less than 4 (Tables
+    ///   A.43, A.33, A.35, A.37 and A.39). What the segment does hold is
+    ///   read.
     /// - A CRG marker segment's length is not 2 + 4 * Csiz (Table A.42). Its
     ///   registration offsets are left unread.
     /// - A PRF or CPF marker segment holds no number: an odd count of
@@ -274,9 +275,10 @@ pub enum Warning {
     /// A.6.3 allow one per component: as for COD and QCD, the later
     /// segment's values take precedence for that component.
     ///
-    /// Also reports repeated TLM, PLT, PPM or PPT indices. Ztlm, Zplt, Zppm
-    /// and Zppt distinguish at most 256 segments of each kind per header.
-    /// Segments sharing an index are read in file order. See T.800 A.7.
+    /// Also reports repeated TLM, PLM, PLT, PPM or PPT indices. Ztlm, Zplm,
+    /// Zplt, Zppm and Zppt distinguish at most 256 segments of each kind per
+    /// header. Segments sharing an index are read in file order. See T.800
+    /// A.7.
     ///
     /// And a main header's second CRG, of which T.800 A.9.1 allows one: the
     /// first one's registration offsets stand. Likewise its second PRF or

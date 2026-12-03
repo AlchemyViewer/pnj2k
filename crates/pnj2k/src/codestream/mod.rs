@@ -88,7 +88,7 @@ use crate::tier2::Packets;
 use crate::tile::TileParams;
 use crate::{Error, Limits, Mode, Warning, limits};
 use markers::{
-    CAP, COC, COD, COM, CPF, CRG, EOC, PLT, POC, PRF, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
+    CAP, COC, COD, COM, CPF, CRG, EOC, PLM, PLT, POC, PRF, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
     defined_by, is_lengthless, is_main_header_segment, is_part1, is_tile_part_segment,
     part2_capability, valid_in_main_header, valid_in_tile_part_header,
 };
@@ -1392,9 +1392,10 @@ struct Parser<'a> {
     /// The COC, QCC and RGN marker segments the header being read has
     /// held: the code, the component it names, and where it starts.
     named: Vec<(u16, u16, usize)>,
-    /// The indices the header being read has given its TLM, PLT, PPM and
-    /// PPT marker segments (Ztlm, Zplt, Zppm, Zppt), a bit for each.
-    indices: [[u64; 4]; 4],
+    /// The indices the header being read has given its TLM, PLT, PPM, PPT
+    /// and PLM marker segments (Ztlm, Zplt, Zppm, Zppt, Zplm), a bit for
+    /// each.
+    indices: [[u64; 4]; 5],
     /// The tile whose tile-part with TPsot 0 should come next where the
     /// tile-parts keep Profile 0's order, and whether one with a later
     /// TPsot has come.
@@ -1461,7 +1462,7 @@ impl<'a> Parser<'a> {
             sots: Vec::new(),
             poc_seen: false,
             named: Vec::new(),
-            indices: [[0; 4]; 4],
+            indices: [[0; 4]; 5],
             next_first: 0,
             later_seen: false,
             parts_in_order: true,
@@ -1838,7 +1839,7 @@ impl<'a> Parser<'a> {
                 self.index(code, z, pos)?;
                 self.ppm.push((z, pos + 5..pos + 4 + body.len()));
             }
-            TLM => {
+            TLM | PLM => {
                 if let Some(&z) = body.first() {
                     self.index(code, z, pos)?;
                 }
@@ -1926,8 +1927,8 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Warns of a COM, TLM, PLT or PPT marker segment at `pos` shorter than
-    /// any Annex A allows: the fields it must have and one entry after
+    /// Warns of a COM, TLM, PLM, PLT or PPT marker segment at `pos` shorter
+    /// than any Annex A allows: the fields it must have and one entry after
     /// them. What it does hold is still read. The other segments' parsers
     /// refuse a short one themselves.
     fn check_shortest(&mut self, code: u16, body: &[u8], pos: usize) -> Result<(), Error> {
@@ -1937,9 +1938,10 @@ impl<'a> Parser<'a> {
             COM => 3,
             // Ltlm is at least 6: Ztlm, Stlm and a 16-bit Ptlm (Table A.33).
             TLM => 4,
-            // Lplt and Lppt are at least 4: the index and a byte (Tables
+            // Lplm, Lplt and Lppt are at least 4: the index and a byte, an
+            // Nplm or the first of the lengths or headers (Tables A.35,
             // A.37 and A.39).
-            PLT | PPT => 2,
+            PLM | PLT | PPT => 2,
             _ => 0,
         };
         if body.len() < shortest {
@@ -1949,15 +1951,16 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Notes index `z` of the TLM, PLT, PPM or PPT marker segment at `pos`,
-    /// warning where the header has given it to one already: no more than
-    /// 256 can be numbered apart (T.800 A.7).
+    /// Notes index `z` of the TLM, PLM, PLT, PPM or PPT marker segment at
+    /// `pos`, warning where the header has given it to one already: no more
+    /// than 256 can be numbered apart (T.800 A.7).
     fn index(&mut self, code: u16, z: u8, pos: usize) -> Result<(), Error> {
         let kind = match code {
             TLM => 0,
             PLT => 1,
             PPM => 2,
-            _ => 3,
+            PPT => 3,
+            _ => 4,
         };
         let (word, bit) = (usize::from(z / 64), 1u64 << (z % 64));
         let seen = &mut self.indices[kind][word];
@@ -2102,7 +2105,7 @@ impl<'a> Parser<'a> {
         }
         self.poc_seen = false;
         self.named.clear();
-        self.indices = [[0; 4]; 4];
+        self.indices = [[0; 4]; 5];
         if sot + 12 > end {
             self.cut_short()?;
             return Ok(end);

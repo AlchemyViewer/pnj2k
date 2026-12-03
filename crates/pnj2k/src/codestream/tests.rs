@@ -1561,13 +1561,19 @@ fn a_second_coc_qcc_or_rgn_for_a_component_is_reported() {
     }
 }
 
-/// TLM, PLT, PPM and PPT number their segments in a header apart: an index
-/// given twice in one header is reported, and once in each of two is not.
+/// TLM, PLM, PLT, PPM and PPT number their segments in a header apart: an
+/// index given twice in one header is reported, and once in each of two is
+/// not.
 #[test]
 fn an_index_given_twice_in_a_header_is_reported() {
     // The first PPM holds the one tile-part's Nppm, so the second holds its
-    // index alone; a TLM is no shorter than its index, Stlm and one length.
-    let again: [(u16, &[u8]); 2] = [(markers::TLM, &[3, 0, 0, 0]), (PPM, &[3])];
+    // index alone; a TLM is no shorter than its index, Stlm and one length,
+    // and a PLM than its index and a byte.
+    let again: [(u16, &[u8]); 3] = [
+        (markers::TLM, &[3, 0, 0, 0]),
+        (markers::PLM, &[3, 0]),
+        (PPM, &[3]),
+    ];
     for (code, second) in again {
         let mut b = main_header(1);
         seg(&mut b, code, &[3, 0, 0, 0, 0]);
@@ -1580,6 +1586,11 @@ fn an_index_given_twice_in_a_header_is_reported() {
             "{code:04X}"
         );
         Codestream::parse(&b, Mode::Strict).unwrap_err();
+        // Another index for the second.
+        let mut b = main_header(1);
+        seg(&mut b, code, &[3, 0, 0, 0, 0]);
+        seg(&mut b, code, &[&[4], &second[1..]].concat());
+        strict(&eoc([b, tile_part(0, &[], &[0, 0], None)].concat()));
     }
     for code in [PLT, PPT] {
         let mut header = Vec::new();
@@ -3121,15 +3132,17 @@ fn a_sec_marker_segment_is_unknown_and_names_part_8() {
     }
 }
 
-/// A COM, TLM, PLT or PPT marker segment shorter than any Annex A allows
-/// (Tables A.43, A.33, A.37 and A.39) is warned of, and fails a strict
-/// parse. A comment that has its registration still reads, empty.
+/// A COM, TLM, PLM, PLT or PPT marker segment shorter than any Annex A
+/// allows (Tables A.43, A.33, A.35, A.37 and A.39) is warned of, and fails
+/// a strict parse. A comment that has its registration still reads, empty.
 #[test]
 fn segments_below_their_least_length_are_warned_of() {
-    let cases: [(u16, &[u8], bool); 5] = [
+    let cases: [(u16, &[u8], bool); 7] = [
         (markers::COM, &[], true),
         (markers::COM, &[0, 1], true),
         (markers::TLM, &[], true),
+        (markers::PLM, &[], true),
+        (markers::PLM, &[0], true),
         (markers::PLT, &[], false),
         (markers::PPT, &[0], false),
     ];
@@ -3159,6 +3172,8 @@ fn segments_below_their_least_length_are_warned_of() {
     let least = [(markers::COM, &[0, 1, b'a'][..])];
     let main = [BOTH[0], BOTH[1], least[0]];
     assert_eq!(strict(&codestream(1, &main, &[])).comments().len(), 1);
+    let main = [BOTH[0], BOTH[1], (markers::PLM, &[0, 0][..])];
+    strict(&codestream(1, &main, &[]));
     let least = [(markers::PLT, &[0, 1][..])];
     strict(&codestream(1, &BOTH, &least));
 }

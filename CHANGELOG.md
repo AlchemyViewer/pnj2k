@@ -193,6 +193,11 @@ as written.
   ends between main header segments, before the SOT marker that ends the
   main header, which parsed without the segments a longer one holds: a
   COC there changed `min_levels()` from one prefix to the next.
+- A PLM marker segment is held to T.800 A.7.2 as TLM, PLT, PPM and PPT
+  segments are: one whose index (Zplm) one before it in the main header
+  has (`Warning::DuplicateSegment`), or of a length (Lplm) under 4, which
+  Table A.35 does not allow (`Warning::BadSegmentLength`), is warned of,
+  and strict mode fails on it.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or
