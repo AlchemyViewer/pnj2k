@@ -1166,7 +1166,9 @@ enum Kind {
 /// before, which the next plane's slope is counted from, and the least
 /// slope of a plane that coding went on past.
 struct Planes {
-    /// The distortion the passes to the last plane's end removed.
+    /// The distortion the passes since the last plane's end removed:
+    /// summed apart from the planes before, so that a low plane's few
+    /// units are not lost against a high plane's 2^60.
     gain: f64,
     /// The last plane's cleanup pass, by its index among the block's
     /// passes: `usize::MAX` before the first.
@@ -1179,11 +1181,10 @@ struct Planes {
 
 impl Planes {
     /// Ends the bit-plane whose cleanup pass is pass `k - 1`, the passes to
-    /// it having removed `gain` in `bytes` from the block's start, `passes`
-    /// holding the lengths of those before `open`, whose codeword segments
-    /// are cut to what they keep. Gives whether coding stops there
-    /// ([`Job::stop`]), and lowers `least` to its slope where coding goes on
-    /// past it.
+    /// it taking `bytes` from the block's start, `passes` holding the
+    /// lengths of those before `open`, whose codeword segments are cut to
+    /// what they keep. Gives whether coding stops there ([`Job::stop`]),
+    /// and lowers `least` to its slope where coding goes on past it.
     ///
     /// The plane before is counted from what its segment keeps once that
     /// is cut, as `bytes` then is: a segment cut back after its flush can
@@ -1194,7 +1195,6 @@ impl Planes {
         &mut self,
         job: &Job<'_, M>,
         k: u32,
-        gain: f64,
         bytes: usize,
         passes: &[PassOut],
         open: usize,
@@ -1204,8 +1204,8 @@ impl Planes {
         } else {
             self.bytes
         };
-        let slope = (gain - self.gain) * job.weight / (bytes - before).max(1) as f64;
-        (self.gain, self.pass, self.bytes) = (gain, k as usize - 1, bytes);
+        let slope = self.gain * job.weight / (bytes - before).max(1) as f64;
+        (self.gain, self.pass, self.bytes) = (0.0, k as usize - 1, bytes);
         if k > 1 && slope > 0.0 {
             if slope < job.stop {
                 return true;
@@ -1284,7 +1284,6 @@ impl<M: Magnitude> Block<'_, M> {
             bytes: 0,
             least: f64::INFINITY,
         };
-        let mut gain = 0.0;
         let style = job.style;
         let raw = |k: u32| style & block_style::BYPASS != 0 && k >= 10 && !k.is_multiple_of(3);
         let reset = style & block_style::RESET != 0;
@@ -1311,7 +1310,7 @@ impl<M: Magnitude> Block<'_, M> {
                     self.at_plane(simd, k, kind, plane);
                     self.raw_pass(simd, kind, &mut bits, out);
                     let g = self.acc.gain(plane, self.frac, job.reversible);
-                    gain += g;
+                    planes.gain += g;
                     passes.push(PassOut { len: 0, gain: g });
                     self.marks.push(bits.mark(out));
                     k += 1;
@@ -1341,7 +1340,7 @@ impl<M: Magnitude> Block<'_, M> {
                         }
                     }
                     let g = self.acc.gain(plane, self.frac, job.reversible);
-                    gain += g;
+                    planes.gain += g;
                     passes.push(PassOut { len: 0, gain: g });
                     self.snaps.push(mq.snapshot(out));
                     k += 1;
@@ -1351,7 +1350,7 @@ impl<M: Magnitude> Block<'_, M> {
                     // cut to what it keeps, below.
                     if matches!(kind, Kind::Cleanup) && k < end {
                         let bytes = out.len() - start;
-                        if planes.end(job, k, gain, bytes, passes, first) {
+                        if planes.end(job, k, bytes, passes, first) {
                             stopped = true;
                             break;
                         }
@@ -1381,7 +1380,7 @@ impl<M: Magnitude> Block<'_, M> {
             // and the next plane's then fewer.
             if !stopped && matches!(pass(k - 1, job.planes).0, Kind::Cleanup) {
                 let bytes = out.len() - start;
-                stopped = planes.end(job, k, gain, bytes, passes, passes.len());
+                stopped = planes.end(job, k, bytes, passes, passes.len());
             }
         }
         planes.least

@@ -517,9 +517,11 @@ fn hull_model(
     reversible: bool,
     floor: u16,
 ) -> Vec<(u8, u32, u16, u32)> {
+    // Each point with the error its segment, from the point before,
+    // removes.
     let mut pts: Vec<(u8, u32, f64)> = vec![(0, 0, 0.0)];
     let slope = |a: (u8, u32, f64), b: (u8, u32, f64)| {
-        let gain = b.2 - a.2;
+        let gain = b.2;
         if b.1 != a.1 {
             gain / f64::from(b.1 - a.1)
         } else if gain > 0.0 {
@@ -531,14 +533,15 @@ fn hull_model(
     let mut d = 0.0;
     for (k, (p, &len)) in passes.iter().zip(lens).enumerate() {
         d += p.gain * weight;
-        let new = (k as u8 + 1, len, d);
-        if d <= pts.last().unwrap().2 {
+        if d <= 0.0 {
             continue;
         }
+        let mut new = (k as u8 + 1, len, d);
+        d = 0.0;
         while pts.len() >= 2
             && slope(pts[pts.len() - 1], new) >= slope(pts[pts.len() - 2], pts[pts.len() - 1])
         {
-            pts.pop();
+            new.2 += pts.pop().unwrap().2;
         }
         pts.push(new);
     }
@@ -554,6 +557,7 @@ fn hull_model(
         }
     }
     let mut out: Vec<(u8, u32, u16, u32)> = Vec::new();
+    let mut removed = 0.0;
     for i in 1..pts.len() {
         let s = log_slope(slope(pts[i - 1], pts[i]));
         if s <= floor {
@@ -562,10 +566,40 @@ fn hull_model(
         while out.last().is_some_and(|q| q.2 <= s) {
             out.pop();
         }
-        let removed = (pts[i].2 / weight * plain) as f32;
-        out.push((pts[i].0, pts[i].1, s, removed.to_bits()));
+        removed += pts[i].2;
+        out.push((
+            pts[i].0,
+            pts[i].1,
+            s,
+            ((removed / weight * plain) as f32).to_bits(),
+        ));
     }
     out
+}
+
+/// A block of many bit-planes keeps a point for each pass that removes
+/// error, however far below the first pass's gain it lies: gains that fall
+/// by four a pass over 40 passes span 2^80, and a running total of them in
+/// an `f64` stops moving past 2^53 of the first. Each segment's slope is
+/// its own gain over its bytes.
+#[test]
+fn a_low_planes_gain_is_not_lost_against_a_high_one() {
+    let gains: Vec<f64> = (0..40).rev().map(|k| 4f64.powi(k)).collect();
+    let lens: Vec<u32> = (1..=40).map(|k| 10 * k).collect();
+    for reversible in [false, true] {
+        let got = hull(&gains, &lens, reversible);
+        let want: Vec<(u8, u32, u16)> = (0..40)
+            .map(|k| (k as u8 + 1, lens[k], log_slope(gains[k] / 10.0)))
+            .collect();
+        assert_eq!(got, want, "reversible {reversible}");
+    }
+    // A pass that adds error, then two that remove it, far down.
+    let mut gains: Vec<f64> = (0..30).rev().map(|k| 4f64.powi(k + 10)).collect();
+    gains.extend([-3.0, 2.0, 2.0]);
+    let lens: Vec<u32> = (1..=33).map(|k| 10 * k).collect();
+    let got = hull(&gains, &lens, false);
+    assert_eq!(got.len(), 31, "{got:?}");
+    assert_eq!(got[30], (33, 330, log_slope(1.0 / 30.0)));
 }
 
 /// Blocks of every number of passes, either side of those whose points

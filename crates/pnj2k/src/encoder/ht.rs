@@ -340,7 +340,8 @@ pub(crate) struct Coder {
     patterns: [Vec<u8>; 2],
     /// What the passes found of each sample, a sample around the block.
     state: Vec<u8>,
-    /// Each cut's bytes and the squared error removed up to it.
+    /// Each cut's bytes and the squared error it removes beyond the cut
+    /// before.
     cuts: Vec<(u32, f64)>,
 }
 
@@ -386,9 +387,13 @@ pub(crate) fn sketch<M: Magnitude>(level: Level, job: &Job<'_, M>, passes: &mut 
         Some(data) => fast::tally(level, data, w, h, job.frac, job.reversible),
         None => tally(job),
     };
-    let before: f64 = squares.iter().sum();
+    // The least error a set so far leaves, the block's whole error before
+    // the first: each set's gain is a difference of errors left, which a
+    // difference from the whole error would lose in a block of many
+    // planes, as `Coder::code` has it.
+    let mut least: f64 = squares.iter().sum();
     let all = (w.div_ceil(2) * h.div_ceil(2)) as f64;
-    let (mut last_bytes, mut last_removed) = (0u32, 0.0);
+    let mut last_bytes = 0u32;
     for set in 0..job.planes {
         let plane = (job.planes - 1 - set) as usize;
         let (mut significant, mut magnitude_bits, mut held, mut left) = (0u32, 0u64, 0u32, 0.0);
@@ -414,12 +419,11 @@ pub(crate) fn sketch<M: Magnitude>(level: Level, job: &Job<'_, M>, passes: &mut 
             + SKETCH_QUAD * f64::from(held)
             + SKETCH_EMPTY * (all - f64::from(held));
         let bytes = ((bits / 8.0).ceil().max(0.0) as u32 + 2).max(last_bytes);
-        let removed = (before - left).max(last_removed);
         passes.push(PassOut {
             len: bytes,
-            gain: removed - last_removed,
+            gain: (least - left).max(0.0),
         });
-        (last_bytes, last_removed) = (bytes, removed);
+        (last_bytes, least) = (bytes, least.min(left));
         if plane > 0 {
             passes.extend(
                 [PassOut {
@@ -608,7 +612,16 @@ impl Coder {
             last,
             refined,
         } = within;
-        let mut last_cleanup = (0u32, 0.0);
+        // Each cut's bytes and the error it removes beyond the cut before,
+        // a difference of the errors left, not of the errors removed: those
+        // are differences from the block's whole error, which in a block of
+        // many planes is past 2^53 of a low plane's gain.
+        //
+        // The error left after the last set's refinement passes, and the
+        // bytes and error left after the last cleanup pass: none before the
+        // first set, which counts from the block's whole error.
+        let mut rest = None;
+        let mut last_cleanup = (0u32, None);
         for set in 0..job.planes {
             let plane = job.planes - 1 - set;
             if plane > 0 && (whole || set < first) {
@@ -627,22 +640,26 @@ impl Coder {
                 None => self.cleanup(job, plane, out),
             };
             let cleanup = out.len() as u32 - start as u32 - at;
-            let removed = if MEASURED {
-                before.expect("the error before the first cleanup pass") - left
+            let (cut, removed) = if MEASURED {
+                let whole = before.expect("the error before the first cleanup pass");
+                (
+                    rest.unwrap_or(whole) - left,
+                    last_cleanup.1.unwrap_or(whole) - left,
+                )
             } else {
-                0.0
+                (0.0, 0.0)
             };
-            self.cuts.push((cleanup, removed));
+            self.cuts.push((cleanup, cut));
             let values = &mut sets[first_set + SET_VALUES * set as usize..][..SET_VALUES];
             values[0] = at;
             values[1] = cleanup;
             // Where a plane's passes remove less error for their bytes than
             // the allocation will keep, the planes below remove less still.
-            let gain = (removed - last_cleanup.1) * job.weight;
+            let gain = removed * job.weight;
             let bytes = f64::from(cleanup.saturating_sub(last_cleanup.0).max(1));
             let slope = gain / bytes;
             let stop = set > 0 && job.stop > 0.0 && gain > 0.0 && slope < job.stop;
-            last_cleanup = (cleanup, removed);
+            last_cleanup = (cleanup, Some(left));
             if plane == 0 || stop || set >= last && !refined {
                 break;
             }
@@ -663,7 +680,7 @@ impl Coder {
             };
             let alone = self.sigprop_alone(out, layered);
             values[2] = alone;
-            self.cuts.push((cleanup + alone, removed + found));
+            self.cuts.push((cleanup + alone, found));
             let refined = match &quick {
                 Some((level, block)) => {
                     fast::refinement::<MEASURED>(self, *level, block, plane - 1)
@@ -679,7 +696,8 @@ impl Coder {
             if layered {
                 values[4] = self.magref_alone(out);
             }
-            self.cuts.push((cleanup + both, removed + found + refined));
+            self.cuts.push((cleanup + both, refined));
+            rest = Some(left - found - refined);
             if set >= last {
                 break;
             }
@@ -693,17 +711,16 @@ impl Coder {
                 keep[i] = true;
             }
         }
-        let mut last = (0u32, 0.0);
-        for (i, &(len, removed)) in self.cuts.iter().enumerate() {
+        // A cut not made gives its gain to the next.
+        let (mut last, mut carried) = (0u32, 0.0);
+        for (i, &(len, gain)) in self.cuts.iter().enumerate() {
+            carried += gain;
             if keep[i] {
-                passes.push(PassOut {
-                    len,
-                    gain: removed - last.1,
-                });
-                last = (len, removed);
+                passes.push(PassOut { len, gain: carried });
+                (last, carried) = (len, 0.0);
             } else {
                 passes.push(PassOut {
-                    len: last.0,
+                    len: last,
                     gain: 0.0,
                 });
             }

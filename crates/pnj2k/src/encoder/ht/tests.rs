@@ -1681,3 +1681,71 @@ fn a_stop_up_to_the_least_slope_past_codes_the_sets_the_same() {
     }
     assert!(stops > 50, "{stops} stops");
 }
+
+/// A block whose error spans more than 2^53 keeps the error its low sets
+/// remove: each cut's gain is a difference of the errors left, not of the
+/// errors removed from the block's whole error, which a coefficient of
+/// 2^40 puts past 2^80, where a low set's few hundred units no longer move
+/// an `f64`.
+#[test]
+fn a_low_sets_gain_is_not_lost_against_a_high_one() {
+    let mut rng = Rng(23);
+    let (w, h) = (16usize, 16usize);
+    let mut data: Vec<u64> = (0..w * h)
+        .map(|_| rng.below(32) | rng.below(2) << 63)
+        .collect();
+    data[0] = (1 << 40) + 12_345;
+    let planes = 41;
+    let job = Job {
+        data: &data,
+        width: w,
+        height: h,
+        orient: Orient::Ll,
+        planes,
+        passes: 3 * planes - 2,
+        reversible: true,
+        frac: 0,
+        stop: 0.0,
+        weight: 1.0,
+        style: block_style::HT,
+    };
+    let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+    Coder::default().code(&job, false, EVERY, false, &mut out, &mut passes, &mut sets);
+    // The error left with every coefficient decoded to plane `p`, in whole
+    // numbers: reversible, its middle a whole number above plane 0.
+    let left = |p: u32| -> u128 {
+        data.iter()
+            .map(|&m| {
+                let m = u128::from(m & !(1 << 63));
+                if m >> p == 0 {
+                    m * m
+                } else if p == 0 {
+                    0
+                } else {
+                    let r = (m & ((1 << p) - 1)).abs_diff(1 << (p - 1));
+                    r * r
+                }
+            })
+            .sum()
+    };
+    // The cleanup passes of the low sets that are cuts made, longer than
+    // the cut before each: the cuts between two carry their gains no
+    // further than the second, so theirs sum to the error the second
+    // leaves less than the first.
+    let made: Vec<u32> = (0..8u32)
+        .rev()
+        .filter(|&p| {
+            let c = 3 * (planes - 1 - p) as usize;
+            passes[c].len > passes[c - 1].len
+        })
+        .collect();
+    assert!(made.len() >= 5, "{made:?}");
+    for pair in made.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let (from, to) = (3 * (planes - 1 - a) as usize, 3 * (planes - 1 - b) as usize);
+        let got: f64 = passes[from + 1..=to].iter().map(|c| c.gain).sum();
+        let want = (left(a) - left(b)) as f64;
+        assert_eq!(got, want, "planes {a} to {b}");
+        assert!(got > 0.0, "planes {a} to {b}");
+    }
+}

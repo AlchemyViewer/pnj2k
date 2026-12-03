@@ -299,7 +299,11 @@ as written.
   bit-plane's bytes counted from what its codeword segments keep once
   cut, so that under termination on every pass a code-block is coded as
   far as without it, and
-  allocated by weighted distortion over every tile, or tile by tile; a
+  allocated by weighted distortion over every tile, or tile by tile,
+  each step of a code-block's hull weighing the error its own passes
+  remove, so that a pass of a code-block of many bit-planes, a deep
+  component at a fine step or a region of interest's, keeps its place
+  however far below the first pass's its gain lies; a
   quality cap
   for a caller to set (`EncodeParamsBuilder::quality_cap`), which no
   preset has, and which is colour's and leaves an image's alpha, the

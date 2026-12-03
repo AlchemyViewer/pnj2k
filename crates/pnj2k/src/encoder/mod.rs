@@ -2884,6 +2884,12 @@ const HULL_ON_STACK: usize = 64;
 /// includes every pass. Trailing passes that add neither error reduction
 /// nor bytes extend the last point. Trailing passes that add bytes get
 /// their own point at the lowest slope.
+///
+/// Each segment of the hull, from one point to the next, sums the error
+/// its own passes remove, and its slope is that sum over its bytes. A
+/// difference of the error removed to each end would lose a low plane's
+/// gain in a block of many planes: the gains fall by four a plane, and
+/// past 2^53 of the first a pass's gain no longer moves an `f64` total.
 fn hull_points(
     passes: &[PassOut],
     lens: &[u32],
@@ -2893,10 +2899,10 @@ fn hull_points(
     out: &mut Vec<Point>,
 ) {
     let start = out.len();
-    // (passes, bytes, distortion removed) of the points so far, the origin
-    // first: the first `n` of `pts`. A point is kept for at most each pass
-    // and the origin, and every code-block asks, so a block of as many
-    // passes as most have keeps them on the stack.
+    // (passes, bytes, distortion its segment removes) of the points so
+    // far, the origin first: the first `n` of `pts`. A point is kept for
+    // at most each pass and the origin, and every code-block asks, so a
+    // block of as many passes as most have keeps them on the stack.
     let mut stack = [(0u8, 0u32, 0.0f64); HULL_ON_STACK];
     let mut heap = Vec::new();
     let pts: &mut [(u8, u32, f64)] = if passes.len() < HULL_ON_STACK {
@@ -2906,28 +2912,33 @@ fn hull_points(
         &mut heap
     };
     let mut n = 1;
-    // Only error removed in no bytes is infinitely steep; no error removed
-    // in no bytes is flat.
-    let slope = |a: (u8, u32, f64), b: (u8, u32, f64)| {
-        let gain = b.2 - a.2;
-        if b.1 != a.1 {
-            gain / f64::from(b.1 - a.1)
-        } else if gain > 0.0 {
+    // The slope of the segment that ends at `b` and starts `bytes` from
+    // the block's start. Only error removed in no bytes is infinitely
+    // steep; no error removed in no bytes is flat.
+    let slope = |bytes: u32, b: (u8, u32, f64)| {
+        if b.1 != bytes {
+            b.2 / f64::from(b.1 - bytes)
+        } else if b.2 > 0.0 {
             f64::INFINITY
         } else {
             0.0
         }
     };
+    // The error the passes since the last point remove.
     let mut d = 0.0;
     for (k, (p, &len)) in passes.iter().zip(lens).enumerate() {
         d += p.gain * weight;
-        let new = (k as u8 + 1, len, d);
-        if d <= pts[n - 1].2 {
+        if d <= 0.0 {
             continue;
         }
+        let mut new = (k as u8 + 1, len, d);
+        d = 0.0;
         while n >= 2 {
             let (a, b) = (pts[n - 2], pts[n - 1]);
-            if slope(b, new) >= slope(a, b) {
+            if slope(b.1, new) >= slope(a.1, b) {
+                // The point is under the hull: its segment joins the new
+                // point's.
+                new.2 += b.2;
                 n -= 1;
             } else {
                 break;
@@ -2949,20 +2960,23 @@ fn hull_points(
     }
     let pts = &pts[..n];
     // Slopes as 16-bit logs; a point whose log does not fall below the
-    // last kept one's replaces it.
+    // last kept one's replaces it. What the passes to each point remove
+    // sums the segments to it.
+    let mut removed = 0.0;
     for i in 1..pts.len() {
-        let s = log_slope(slope(pts[i - 1], pts[i]));
+        let s = log_slope(slope(pts[i - 1].1, pts[i]));
         if s <= floor {
             break;
         }
         while out.len() > start && out.last().is_some_and(|q: &Point| q.slope <= s) {
             out.pop();
         }
+        removed += pts[i].2;
         out.push(Point {
             passes: pts[i].0,
             len: pts[i].1,
             slope: s,
-            removed: (pts[i].2 / weight * plain) as f32,
+            removed: (removed / weight * plain) as f32,
         });
     }
 }
