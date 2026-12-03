@@ -217,6 +217,217 @@ fn tiles_tile_parts_and_marker_segments_are_kept() {
     }
 }
 
+/// A codestream taken apart: the main header's marker segments, SOC's
+/// marker first, and each tile-part.
+struct Apart {
+    main: Vec<Vec<u8>>,
+    parts: Vec<PartBytes>,
+}
+
+/// A tile-part: its tile, its header's marker segments and its bytes
+/// after SOD.
+#[derive(Clone)]
+struct PartBytes {
+    tile: u16,
+    header: Vec<Vec<u8>>,
+    body: Vec<u8>,
+}
+
+fn marker_of(seg: &[u8]) -> u16 {
+    u16::from_be_bytes([seg[0], seg[1]])
+}
+
+/// The marker segments from `at` up to a marker of `stop`, and where it
+/// lies.
+fn segments_to(bytes: &[u8], mut at: usize, stop: u16) -> (Vec<Vec<u8>>, usize) {
+    let mut segs = Vec::new();
+    while marker_of(&bytes[at..]) != stop {
+        let len = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+        segs.push(bytes[at..at + 2 + len].to_vec());
+        at += 2 + len;
+    }
+    (segs, at)
+}
+
+fn take_apart(bytes: &[u8]) -> Apart {
+    let (mut main, mut at) = segments_to(bytes, 2, 0xFF90);
+    main.insert(0, bytes[..2].to_vec());
+    let mut parts = Vec::new();
+    while marker_of(&bytes[at..]) == 0xFF90 {
+        let tile = u16::from_be_bytes([bytes[at + 4], bytes[at + 5]]);
+        let psot = u32::from_be_bytes(bytes[at + 6..at + 10].try_into().unwrap()) as usize;
+        let (header, sod) = segments_to(bytes, at + 12, 0xFF93);
+        parts.push(PartBytes {
+            tile,
+            header,
+            body: bytes[sod + 2..at + psot].to_vec(),
+        });
+        at += psot;
+    }
+    assert_eq!(&bytes[at..], [0xFF, 0xD9]);
+    Apart { main, parts }
+}
+
+/// The codestream again, each tile-part numbered in its tile in the order
+/// they come, each tile's count given, and its PPT segments numbered in
+/// each header.
+fn put_together(a: &Apart) -> Vec<u8> {
+    let mut out: Vec<u8> = a.main.concat();
+    let count = |t: u16| a.parts.iter().filter(|p| p.tile == t).count() as u8;
+    let mut seen = Vec::new();
+    for p in &a.parts {
+        let index = seen.iter().filter(|&&t| t == p.tile).count() as u8;
+        seen.push(p.tile);
+        let mut header = Vec::new();
+        let mut zppt = 0;
+        for seg in &p.header {
+            let at = header.len();
+            header.extend_from_slice(seg);
+            if marker_of(seg) == 0xFF61 {
+                header[at + 4] = zppt;
+                zppt += 1;
+            }
+        }
+        let psot = (12 + header.len() + 2 + p.body.len()) as u32;
+        out.extend_from_slice(&[0xFF, 0x90, 0, 10]);
+        out.extend_from_slice(&p.tile.to_be_bytes());
+        out.extend_from_slice(&psot.to_be_bytes());
+        out.extend_from_slice(&[index, count(p.tile)]);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&[0xFF, 0x93]);
+        out.extend_from_slice(&p.body);
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
+/// Puts tile-parts in the order of their index in their tile, then of
+/// their tile, so that tiles take turns; and the PPM entries, one to a
+/// tile-part, in that order.
+fn take_turns(a: &mut Apart) {
+    let mut seen = Vec::new();
+    let mut order: Vec<(usize, u16, usize)> = Vec::new();
+    for (i, p) in a.parts.iter().enumerate() {
+        order.push((seen.iter().filter(|&&t| t == p.tile).count(), p.tile, i));
+        seen.push(p.tile);
+    }
+    order.sort_unstable();
+    let ppm: Vec<u8> = a
+        .main
+        .iter()
+        .filter(|s| marker_of(s) == 0xFF60)
+        .flat_map(|s| s[5..].to_vec())
+        .collect();
+    if !ppm.is_empty() {
+        let mut entries = Vec::new();
+        let mut at = 0;
+        while at < ppm.len() {
+            let n = u32::from_be_bytes(ppm[at..at + 4].try_into().unwrap()) as usize;
+            entries.push(ppm[at..at + 4 + n].to_vec());
+            at += 4 + n;
+        }
+        assert_eq!(entries.len(), a.parts.len());
+        let first = a.main.iter().position(|s| marker_of(s) == 0xFF60).unwrap();
+        a.main.retain(|s| marker_of(s) != 0xFF60);
+        for (z, &(_, _, i)) in order.iter().enumerate() {
+            let mut seg = vec![0xFF, 0x60];
+            seg.extend_from_slice(&(entries[i].len() as u16 + 3).to_be_bytes());
+            seg.push(z as u8);
+            seg.extend_from_slice(&entries[i]);
+            a.main.insert(first + z, seg);
+        }
+    }
+    a.parts = order.iter().map(|&(_, _, i)| a.parts[i].clone()).collect();
+}
+
+/// Packet headers may lie in the PPT segments of a tile-part before the
+/// one that holds their packets, and one tile may pack them while another
+/// does not (T.800 A.7.5); tiles' tile-parts may take turns, and PPM lists
+/// them in the codestream's order (A.7.4). Each transcodes exactly, its
+/// headers written where they belong.
+#[test]
+fn packet_headers_transcode_wherever_they_lie() {
+    let params = |markers| {
+        EncodeParams::builder()
+            .tiles(Tiles::new(48, 40).offset(0, 0))
+            .reversible(true)
+            .layers(&[Layer::Psnr(30.0), Layer::Psnr(40.0), Layer::All])
+            .tile_parts(TileParts::Layers)
+            .markers(markers)
+            .build()
+            .unwrap()
+    };
+    let packed = encode(params(Markers::PPT), 100, 90, 3, 17);
+    let inline = encode(params(Markers::NONE), 100, 90, 3, 17);
+    let ppm = encode(params(Markers::PPM), 100, 90, 3, 17);
+    let samples = planes(&packed, 3);
+    let ppt = take_apart(&packed);
+    // Placed where they are, the headers make the same layers.
+    assert!(
+        planes(&inline, 2) == planes(&packed, 2),
+        "the headers' place changes the layers"
+    );
+
+    // Tile 0's headers in PPT, the others' in their packets.
+    let mut mixed = take_apart(&inline);
+    assert_eq!(mixed.main, ppt.main);
+    for (m, p) in mixed.parts.iter_mut().zip(&ppt.parts) {
+        if p.tile == 0 {
+            *m = p.clone();
+        }
+    }
+    // Each tile's PPT segments in its first tile-part's header.
+    let mut first = take_apart(&packed);
+    let mut lead: Vec<Option<usize>> = Vec::new();
+    for i in 0..first.parts.len() {
+        let t = usize::from(first.parts[i].tile);
+        lead.resize(lead.len().max(t + 1), None);
+        let Some(j) = lead[t] else {
+            lead[t] = Some(i);
+            continue;
+        };
+        let moved: Vec<Vec<u8>> = first.parts[i]
+            .header
+            .extract_if(.., |s| marker_of(s) == 0xFF61)
+            .collect();
+        first.parts[j].header.extend(moved);
+    }
+    // Each tile's last tile-part's PPT segments in the header before.
+    let mut ahead = take_apart(&packed);
+    for i in 1..ahead.parts.len() {
+        let tile = ahead.parts[i].tile;
+        let last = ahead.parts[i + 1..].iter().all(|p| p.tile != tile);
+        if last && ahead.parts[i - 1].tile == tile {
+            let moved: Vec<Vec<u8>> = ahead.parts[i]
+                .header
+                .extract_if(.., |s| marker_of(s) == 0xFF61)
+                .collect();
+            ahead.parts[i - 1].header.extend(moved);
+        }
+    }
+    let mut turns = take_apart(&packed);
+    take_turns(&mut turns);
+    let mut ppm_turns = take_apart(&ppm);
+    take_turns(&mut ppm_turns);
+    let mut mixed_turns = take_apart(&put_together(&mixed));
+    take_turns(&mut mixed_turns);
+
+    for (what, input) in [
+        ("PPT in tile 0 alone", &mixed),
+        ("PPT in each tile's first tile-part", &first),
+        ("PPT a tile-part ahead", &ahead),
+        ("PPT, tiles taking turns", &turns),
+        ("PPM, tiles taking turns", &ppm_turns),
+        ("PPT in tile 0 alone, tiles taking turns", &mixed_turns),
+    ] {
+        let bytes = put_together(input);
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        assert!(cs.warnings().is_empty(), "{what}: {:?}", cs.warnings());
+        assert!(planes(&bytes, 3) == samples, "{what}: the input");
+        assert_exact(&bytes, what);
+    }
+}
+
 #[test]
 fn a_region_of_interest_transcodes_exactly() {
     let params = EncodeParams::builder()

@@ -330,7 +330,6 @@ impl Transcoder {
             u16::MAX
         };
         let layers = self.params.layers;
-        let packed = markers::packed(scan);
 
         // Each tile-part of the output: every one whose header the data
         // holds, in its order, each in the buffers of the last
@@ -484,7 +483,14 @@ impl Transcoder {
                 cs.limits.max_decoded_bytes,
             )?;
 
-            // The tile's packets, into the tile-parts that held them.
+            // The tile's packets, into the tile-parts that held them; their
+            // headers packed where the input's were read packed, in PPM or
+            // in the tile's PPT segments, which T.800 A.7.5 lets one tile
+            // have and another not.
+            let packed = !cs.ppm.is_empty()
+                || cs.tiles[t as usize]
+                    .as_deref()
+                    .is_some_and(|ct| !ct.ppt.is_empty());
             packets::write(
                 &self.tile,
                 &mut self.outs,

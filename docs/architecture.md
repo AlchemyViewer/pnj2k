@@ -1354,9 +1354,13 @@ the first.
 Each packet header is written again from the blocks' contributions: the
 tag trees, made with every leaf known since every layer is known, the
 pass counts, Lblock and a length for each segment (B.10). SOP numbers the
-packets written. Headers go where the input's went, inline or into the
-PPM or PPT segments, which, like PLT and PLM, are written again from the
-new lengths, each ending on a whole header or length (A.7). SIZ says
+packets written. Headers go where each tile's went in the input: inline,
+into PPM, or, for a tile whose input packs them in PPT, into a PPT series
+in the header of each tile-part that holds their packets, wherever the
+input's PPT segments lay (A.7.5 lets them lie in an earlier tile-part's
+header, and one tile pack its headers while another does not). PPM, PPT,
+PLT and PLM are written again from the new headers and lengths, each
+segment ending on a whole header or length (A.7). SIZ says
 Part 15, CAP follows it, and CPF names the input's profile where the
 output is its T.814 8.8 transcoding, `Kept` or `Exact`. QCD, QCC, RGN,
 CRG, COM and the rest are copied.

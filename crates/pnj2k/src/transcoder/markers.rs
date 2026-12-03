@@ -400,6 +400,7 @@ pub(super) fn write(
     s.psots.clear();
     s.tparts.clear();
     s.counts.clear();
+    let main_ppm = scan.main_has(PPM);
     for p in parts {
         let input = &scan.parts[p.part];
         let tile = usize::from(input.tile);
@@ -409,14 +410,14 @@ pub(super) fn write(
         s.tparts.push(s.counts[tile] as u8);
         s.counts[tile] += 1;
         let start = s.headers.len();
-        let (mut plt, mut ppt) = (false, false);
+        let mut plt = false;
         for seg in &input.header {
             let bytes = &d[seg.at.clone()];
             match seg.marker {
                 COD | COC => put_coding_style(&mut s.headers, bytes, seg.marker, h),
                 POC => put_poc(&mut s.headers, bytes, h),
                 PLT => plt = true,
-                PPT => ppt = true,
+                PPT => {}
                 _ => s.headers.extend_from_slice(bytes),
             }
         }
@@ -428,7 +429,11 @@ pub(super) fn write(
             }
             put_series(&mut s.headers, PLT, &s.units)?;
         }
-        if ppt {
+        // Packed headers not in PPM go in a PPT series in the header of
+        // the tile-part that holds their packets, wherever the input's
+        // PPT segments lay: A.7.5 lets them lie in that tile-part's header
+        // or an earlier one of the tile.
+        if !main_ppm && !p.head_lens.is_empty() {
             header_units(&p.heads, &p.head_lens, None, &mut s.units);
             put_series(&mut s.headers, PPT, &s.units)?;
         }
@@ -598,11 +603,6 @@ pub(super) fn has_rgn(scan: &Scan) -> bool {
 /// capabilities of other parts, which a transcode does not merge.
 pub(super) fn has_cap(scan: &Scan) -> bool {
     scan.main_has(CAP)
-}
-
-/// Whether packet headers are packed in PPM or PPT.
-pub(super) fn packed(scan: &Scan) -> bool {
-    scan.main_has(PPM) || scan.any_part_has(PPT)
 }
 
 #[cfg(test)]

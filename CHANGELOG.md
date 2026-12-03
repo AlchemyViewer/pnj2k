@@ -332,7 +332,10 @@ as written.
   quantisation, region of interest, tiles, tile-parts, precincts,
   progression and its changes, and every marker segment but those that
   say how code-blocks are coded, how many layers there are and how long
-  packets are, stay as they were.
+  packets are, stay as they were. Packet headers stay inline or packed
+  in PPM or PPT as each tile of the input has them, a tile's PPT
+  segments going to the header of each tile-part that holds its packets,
+  wherever T.800 A.7.5 let the input's lie.
 - `Layers` says which quality layers to write: one (`One`, the default);
   the input's layers and packets, one HT set to a code-block, as T.814
   8.8 transcodes (`Kept`); or the input's layers, each decoding as the

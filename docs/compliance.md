@@ -287,6 +287,18 @@ that keep it in the packets that held it, as T.803's BSETs, which carry
 CPF, count them. `Layers::One`, one layer, is not in CPF_N and writes no
 CPF.
 
+Packet headers stay where each tile of the input has them: inline, in
+PPM, or in PPT. T.800 A.7.5 lets a tile's PPT segments lie in the header
+of the tile-part that holds their packets or of an earlier one of the
+tile, and lets one tile pack its headers while another does not; the
+output writes a tile's packed headers in a PPT segment in the header of
+each tile-part that holds their packets, which A.7.5 allows wherever the
+input's lay. `packet_headers_transcode_wherever_they_lie` transcodes a
+tile packing its headers beside tiles that do not, every PPT segment of a
+tile in its first tile-part, a tile-part's in the one before, and tiles'
+tile-parts taking turns under PPT and under PPM, each exactly in every
+form.
+
 T.814 8.8 lets a transcoding drop the fewest passes that keep its HT
 cleanup magnitudes within the bound CAP declares, which is how T.803's
 BSETs hold several values of MAGB. Its magnitudes are bounded here as

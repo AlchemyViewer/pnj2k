@@ -7,7 +7,10 @@ block coder of ITU-T T.814 | ISO/IEC 15444-15. Nothing else changes:
 - the wavelet, the quantisation and the region of interest;
 - tiles, tile-parts, precincts and the progression, with its changes;
 - every marker segment but those that say how blocks are coded, how many
-  layers there are, and how long packets and tile-parts are.
+  layers there are, and how long packets and tile-parts are, and those
+  that hold packet headers: a tile's headers stay inline or packed as the
+  input has them, and those packed in PPT go to the header of the
+  tile-part that holds their packets.
 
 A decoder reconstructs the same samples from the output as from the
 input, and decodes HT code-blocks several times as fast.
