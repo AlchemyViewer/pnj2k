@@ -702,6 +702,46 @@ fn narrow_or_any(r: &mut Rng) -> (usize, usize) {
     (side(r), side(r))
 }
 
+/// Table D.9's schedule as the reference reads it, against the two pnj2k
+/// keeps: under every style, of a block of every count of passes, each
+/// codeword segment the reference makes ends where
+/// [`segment_end`](crate::tier2::segment_end) says, which Tier-2 reads
+/// segments' lengths by and the encoder ends segments at, and its passes
+/// are raw where [`raw_pass`] says, which both decoders take raw passes
+/// by. The sweeps above hold the rest of the decoders' schedule, [`pass`],
+/// to the reference's, and the encoder's round trip holds its own.
+#[test]
+fn segments_end_where_table_d9_ends_them() {
+    use crate::tier2::segment_end;
+    for style in 0..0x40u8 {
+        for planes in 1..=8u32 {
+            let c = Coefficients {
+                width: 1,
+                height: 1,
+                orient: Orient::Ll,
+                planes,
+                magnitudes: vec![1 << (planes - 1)],
+                negative: vec![false],
+            };
+            for passes in 1..=3 * planes - 2 {
+                let coded = reference::encode(&c, style, passes);
+                let mut next = 0;
+                for seg in &coded.segments {
+                    let at = format!("style {style:#04x}, {passes} passes: {seg:?}");
+                    let end = segment_end(style, seg.first).min(passes);
+                    assert_eq!((seg.first, seg.first + seg.passes), (next, end), "{at}");
+                    let bypass = style & block_style::BYPASS != 0;
+                    for k in seg.first..end {
+                        assert_eq!(raw_pass(bypass, k), seg.raw, "{at}: pass {k}");
+                    }
+                    next = end;
+                }
+                assert_eq!(next, passes, "style {style:#04x}");
+            }
+        }
+    }
+}
+
 /// No codeword segment the reference writes ends with 0xFF, under any
 /// style: not an arithmetic one, flushed (C.2.9) or terminated predictably
 /// (D.4.2), nor a raw one (D.6), whose padding alternates from 0 under

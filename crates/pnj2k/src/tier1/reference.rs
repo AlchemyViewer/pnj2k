@@ -122,6 +122,8 @@ pub(crate) struct Segment {
     /// Its first pass, counted from 0.
     pub(crate) first: u32,
     pub(crate) passes: u32,
+    /// Whether its passes are raw (D.6).
+    pub(crate) raw: bool,
 }
 
 /// A code-block's codewords and what a decoder holds of it after each
@@ -543,6 +545,7 @@ pub(crate) fn encode(c: &Coefficients, style: u8, passes: u32) -> Coded {
             || bypass && (k == 9 || k >= 10 && !significance);
         if ends && let Some((engine, first)) = open.take() {
             segments.push(Segment {
+                raw: matches!(engine, Engine::Raw(_)),
                 bytes: engine.finish(predictable),
                 first,
                 passes: k + 1 - first,

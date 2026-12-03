@@ -379,24 +379,38 @@ pub(crate) fn holds_marker(bytes: &[u8]) -> bool {
     bytes[base..].windows(2).any(is_marker)
 }
 
-/// One pass's place in the plane order.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pass {
+/// One pass's place in the plane order: the first is a cleanup, then each
+/// plane has a significance propagation, a refinement and a cleanup.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
     Significance,
     Refinement,
     Cleanup,
 }
 
-fn pass_kind(k: u32) -> Pass {
-    if k == 0 {
-        Pass::Cleanup
-    } else {
-        match (k - 1) % 3 {
-            0 => Pass::Significance,
-            1 => Pass::Refinement,
-            _ => Pass::Cleanup,
-        }
-    }
+/// Pass `k`'s kind and plane, for a block of `planes` bit-planes.
+///
+/// This and [`raw_pass`] are the schedule both decoders take a block's
+/// passes by, as [`segment_end`](crate::tier2::segment_end) is the one
+/// Tier-2 and the encoder end its codeword segments by. The tests hold
+/// each to a reference written from T.800 alone.
+#[inline(always)]
+pub(crate) fn pass(k: u32, planes: u32) -> (Kind, u32) {
+    let kind = match k % 3 {
+        1 => Kind::Significance,
+        2 => Kind::Refinement,
+        _ => Kind::Cleanup,
+    };
+    (kind, planes - 1 - k.div_ceil(3))
+}
+
+/// Whether pass `k` is raw, under selective arithmetic coding bypass where
+/// `bypass`: from the eleventh pass, the fourth plane's significance
+/// propagation after the first cleanup, every pass but a cleanup (T.800
+/// D.6, Table D.9).
+#[inline(always)]
+pub(crate) const fn raw_pass(bypass: bool, k: u32) -> bool {
+    bypass && k >= 10 && !k.is_multiple_of(3)
 }
 
 enum Coder<'a> {
@@ -577,7 +591,7 @@ impl Decoder {
             }
             buf.extend_from_slice(&[0xFF, 0xFF]);
             let bypass = blk.style & block_style::BYPASS != 0;
-            let raw = |k: u32| bypass && k >= 10 && pass_kind(k) != Pass::Cleanup;
+            let raw = |k: u32| raw_pass(bypass, k);
             let mut coder = if raw(k) {
                 Coder::Raw(Raw::new(&buf))
             } else {
@@ -588,19 +602,19 @@ impl Decoder {
                 if k >= max_passes {
                     break 'segments;
                 }
-                let plane = planes - 1 - k.div_ceil(3);
-                match (pass_kind(k), &mut coder, raw(k)) {
-                    (Pass::Significance, Coder::Mq(mq), false) => {
+                let (kind, plane) = pass(k, planes);
+                match (kind, &mut coder, raw(k)) {
+                    (Kind::Significance, Coder::Mq(mq), false) => {
                         self.significance(plane, orient, vcausal, mq, &mut cx);
                     }
-                    (Pass::Significance, Coder::Raw(raw), true) => {
+                    (Kind::Significance, Coder::Raw(raw), true) => {
                         self.significance_raw(plane, vcausal, raw);
                     }
-                    (Pass::Refinement, Coder::Mq(mq), false) => {
+                    (Kind::Refinement, Coder::Mq(mq), false) => {
                         self.refinement(plane, vcausal, mq, &mut cx);
                     }
-                    (Pass::Refinement, Coder::Raw(raw), true) => self.refinement_raw(plane, raw),
-                    (Pass::Cleanup, Coder::Mq(mq), false) => {
+                    (Kind::Refinement, Coder::Raw(raw), true) => self.refinement_raw(plane, raw),
+                    (Kind::Cleanup, Coder::Mq(mq), false) => {
                         self.cleanup(plane, orient, vcausal, mq, &mut cx);
                         if blk.style & block_style::SEGMARK != 0 {
                             let u = &mut cx[CTX_UNIFORM];

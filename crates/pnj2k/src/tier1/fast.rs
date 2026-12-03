@@ -135,7 +135,8 @@ use fearless_simd::{Level, dispatch, mask32x16, u8x16, u8x32, u16x8, u16x16, u32
 
 use super::mq::Raw;
 use super::{
-    CTX_MAG, CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, ZERO_CODING, grow, holds_marker, passes_level,
+    CTX_MAG, CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, Kind, ZERO_CODING, grow, holds_marker, pass,
+    passes_level, raw_pass,
 };
 use crate::Error;
 use crate::tile::Orient;
@@ -797,26 +798,6 @@ impl Fast {
     }
 }
 
-/// One pass's place in the plane order: the first is a cleanup, then each
-/// plane has a significance propagation, a refinement and a cleanup.
-#[derive(Clone, Copy)]
-enum Kind {
-    Significance,
-    Refinement,
-    Cleanup,
-}
-
-/// Pass `k`'s kind and plane, for a block of `planes` bit-planes.
-#[inline(always)]
-fn pass(k: u32, planes: u32) -> (Kind, u32) {
-    let kind = match k % 3 {
-        1 => Kind::Significance,
-        2 => Kind::Refinement,
-        _ => Kind::Cleanup,
-    };
-    (kind, planes - 1 - k.div_ceil(3))
-}
-
 /// Decodes the passes of a block of one sample as [`Block::passes`]
 /// decodes any block's, giving the sample's magnitude, with its sign, and
 /// whether a segment it began holds a marker. `zc` is the subband's zero
@@ -841,7 +822,7 @@ fn lone(
     limit: u32,
     bypass: bool,
 ) -> (u32, bool) {
-    let raw = |k: u32| bypass && k >= 10 && !k.is_multiple_of(3);
+    let raw = |k: u32| raw_pass(bypass, k);
     let alone = usize::from(zc[0]);
     let sign = u32::from(SC[0]);
     let mut cx = INITIAL_CX;
@@ -1643,7 +1624,7 @@ impl Block<'_> {
         limit: u32,
         bypass: bool,
     ) -> bool {
-        let raw = |k: u32| bypass && k >= 10 && !k.is_multiple_of(3);
+        let raw = |k: u32| raw_pass(bypass, k);
         let mut cx = INITIAL_CX;
         let mut k = 0u32;
         let mut marker = false;
