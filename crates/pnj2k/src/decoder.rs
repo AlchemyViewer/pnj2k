@@ -446,6 +446,11 @@ impl<'a> DecodeRequest<'a> {
         self.executor.map_or(1, |e| e.0.threads().max(1))
     }
 
+    /// The groups that share a cache which those threads fall into.
+    fn groups(&self) -> usize {
+        self.executor.map_or(1, |e| e.0.groups().max(1))
+    }
+
     fn cancelled(&self) -> Result<(), Error> {
         if self.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             Err(Error::Cancelled)
@@ -574,7 +579,8 @@ struct Lower {
     above: Vec<Rect>,
 }
 
-/// Sizing inputs for a decode that can reuse the previous memory budget.
+/// Sizing inputs for a decode that can reuse the previous memory budget:
+/// all that decides the buffers it allocates, beside the codestream.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CachedRequest {
     reduce: u8,
@@ -585,6 +591,13 @@ struct CachedRequest {
     fixed_point: bool,
     region: Option<(u32, u32, u32, u32)>,
     threads: usize,
+    /// The groups the executor's threads fall into, which decide beside
+    /// them whether a decode may split a tile's rows into two bands
+    /// ([`may_band`]), and how many of its jobs work for each.
+    groups: usize,
+    /// The rows of code-blocks a tile needs to be split into two bands
+    /// ([`band_rows`]), which a test may change.
+    rows: u32,
     srgb: bool,
     upsample: bool,
     interpolate: bool,
@@ -602,6 +615,8 @@ impl CachedRequest {
             fixed_point: !req.floating,
             region: req.region,
             threads: req.threads(),
+            groups: req.groups(),
+            rows: band_rows(),
             srgb: req.srgb,
             upsample: req.upsample,
             interpolate: req.interpolate,
@@ -792,13 +807,6 @@ struct EstimateKey {
     limits: Limits,
     /// The request's sizing inputs and whether the decode writes pixels.
     request: CachedRequest,
-    /// Whether the decode may split a tile's rows into two bands
-    /// ([`may_band`]), which the executor's groups decide beside its
-    /// threads.
-    banded: bool,
-    /// The rows of code-blocks a tile needs to be split into two bands
-    /// ([`band_rows`]), which a test may change.
-    rows: u32,
 }
 
 impl EstimateKey {
@@ -807,8 +815,6 @@ impl EstimateKey {
             mode: cs.mode,
             limits: cs.limits,
             request: CachedRequest::new(req, pixels),
-            banded: may_band(req, pixels),
-            rows: band_rows(),
         }
     }
 }
@@ -3483,7 +3489,7 @@ fn band_rows() -> u32 {
 /// whose threads fall into groups that share a cache
 /// ([`Executor::groups`]).
 fn may_band(req: &DecodeRequest<'_>, pixels: bool) -> bool {
-    pixels && req.threads() >= 2 && req.executor.is_some_and(|e| e.0.groups() >= 2)
+    pixels && req.threads() >= 2 && req.groups() >= 2
 }
 
 /// The line of tile `t`'s components at which a decode of `req` over `area`

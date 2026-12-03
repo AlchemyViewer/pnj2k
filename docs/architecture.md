@@ -831,16 +831,17 @@ level the host runs.
 
 A `Decoder` retains tile layout, Tier-2 scratch, Tier-1 buffers, transform
 strips and rings, half-lines and output lines. Before a changed request,
-it adds retained storage to the new memory estimate and releases retained
+one whose executor has other threads or groups among them, it adds
+retained storage to the new memory estimate and releases retained
 buffers if the total exceeds the limits.
 
 Repeated successful decodes reuse buffers when the parsed `Codestream`,
 input data and request are unchanged. Writing into a caller's buffer then
 allocates nothing if lines go directly into 8-bit pixels, no
-tile-component is decoded whole and there are no warnings. `allocations` checks this with a
-counting allocator. It also checks peak memory against the sample and
-layout limits, with the measured worker-thread running cost allowed for
-parallel decodes.
+tile-component is decoded whole and there are no warnings.
+`allocations` checks this with a counting allocator. It also checks peak
+memory against the sample and layout limits, with the measured
+worker-thread running cost allowed for parallel decodes.
 
 Tile layouts count retained capacity before growing and trim unused
 storage when needed for `max_layout_bytes`. Contributions count as their

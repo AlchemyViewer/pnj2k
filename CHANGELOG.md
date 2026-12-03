@@ -185,7 +185,9 @@ as written.
   precincts per tile, the bytes of a tile's layout (`max_layout_bytes`,
   every tile's together for an extended codestream, which refuses a tile
   past the code-block or precinct limit as a decode does), the bytes of
-  samples a decode holds, and the progression volumes a tile's walk takes
+  samples a decode holds (with what the decoder keeps from earlier
+  decodes, unless it repeats the last decode on an executor of as many
+  threads and groups), and the progression volumes a tile's walk takes
   from its POC segments (`max_progression_volumes`), past which a decode
   warns (`Warning::TooManyVolumes`) rather than fails; in the C API,
   `pnj2k_parse_params.max_progression_volumes`, where its reserved field

@@ -105,7 +105,8 @@ A decoder reuses working buffers between decodes. Before a changed
 decode, it releases retained buffers if keeping them alongside the new
 decode's memory budget would exceed the current codestream's limits.
 Consecutive successful decodes of the same parsed codestream and its
-parsed data with the same request keep reusing those buffers.
+parsed data with the same request, on an executor of as many threads and
+groups, keep reusing those buffers.
 
 The limits bound a decode's memory, and its time only through it. A
 decode decodes every coding pass the packet headers give a code-block,

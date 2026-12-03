@@ -2174,6 +2174,51 @@ impl Drop for SmallBands {
     }
 }
 
+/// A decode on an executor whose threads fall into other groups than the
+/// last decode's is not the same decode again: its budget counts all the
+/// decoder keeps, a second band's chains, pipes and lines among it,
+/// rather than the last decode's charge. A decode in one band after one
+/// in two once took that charge, which counted nothing of the second
+/// band's, though its buffers were still held.
+#[test]
+fn a_decode_on_other_groups_counts_what_the_decoder_keeps() {
+    use crate::decode::ScopedThreads;
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let small = SmallBands::new();
+    let (w, h) = (128u32, 96u32);
+    let px = busy_image(w, h, 3, 11);
+    let bytes = Encoder::new(EncodeParams::second_life())
+        .encode(&ImageRef::new(&px, w, h, 3 * w as usize, 3))
+        .unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let two = InGroups(ScopedThreads::new(4), 2);
+    let one = ScopedThreads::new(4);
+    for (first, then) in [
+        (
+            &two as &dyn crate::decode::Executor,
+            &one as &dyn crate::decode::Executor,
+        ),
+        (&one, &two),
+    ] {
+        let mut decoder = Decoder::new();
+        let req = DecodeRequest::new().executor(first);
+        decoder.decode(&cs, &bytes, &req).unwrap();
+        let held = decoder.held_bytes();
+        let req = DecodeRequest::new().executor(then);
+        decoder.decode(&cs, &bytes, &req).unwrap();
+        let charged = decoder.cache.as_ref().map(|c| c.extra);
+        assert_eq!(
+            charged,
+            Some(held),
+            "{} groups after {}",
+            then.groups(),
+            first.groups()
+        );
+    }
+    assert_eq!(small.split(), 2, "a decode in two bands each time");
+}
+
 /// A decode on an executor of groups, which splits each tile's rows into
 /// two bands, gives what a decode on one thread gives: pixels, warnings
 /// and reach, for both wavelets and every sample type the transform runs
