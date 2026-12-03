@@ -297,8 +297,9 @@ pub enum Warning {
     /// A tile-part's index (TPsot) is not the number of its tile's tile-parts
     /// before it.
     ///
-    /// The tile-parts are out of order, or one is missing or repeated. Its
-    /// packet data is read in the order the codestream holds it. Or, in a
+    /// The tile-parts are out of order, or one is missing or repeated; or
+    /// the index is 255, past the 254 T.800 Table A.5 allows. Its packet
+    /// data is read in the order the codestream holds it. Or, in a
     /// codestream whole, its count of its tile's tile-parts (TNsot) is
     /// neither 0 nor how many the codestream holds (T.800 A.4.2); the count
     /// is not used.

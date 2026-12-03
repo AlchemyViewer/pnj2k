@@ -204,6 +204,9 @@ as written.
   that a segment whose body held bytes that read as a marker, such as
   registration offsets of 0xFF90, ended there, losing it and what came
   after it.
+- A tile-part index (TPsot) of 255, past the 254 T.800 Table A.5 allows,
+  is warned of as one out of order is (`Warning::TilePartOrder`), which
+  strict mode fails on.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or

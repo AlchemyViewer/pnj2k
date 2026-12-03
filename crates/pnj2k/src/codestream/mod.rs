@@ -2153,9 +2153,10 @@ impl<'a> Parser<'a> {
         };
         let tile = taken.get_or_insert_with(|| self.spare.tiles.pop().unwrap_or_default());
         if known {
-            // A tile's tile-parts are indexed in the order they come.
+            // A tile's tile-parts are indexed in the order they come, from
+            // 0 to 254 (T.800 Table A.5).
             let index = u32::from(data[sot + 10]);
-            if index != tile.parts_met {
+            if index != tile.parts_met || index == 255 {
                 self.w.push(Warning::TilePartOrder { offset: sot })?;
             }
             tile.parts_met = tile.parts_met.saturating_add(1);

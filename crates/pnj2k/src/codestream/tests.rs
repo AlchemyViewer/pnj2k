@@ -1664,6 +1664,27 @@ fn tile_parts_out_of_order_are_reported() {
     ));
 }
 
+/// TPsot is 0 to 254 (T.800 Table A.5), so that a tile has at most 255
+/// tile-parts: a 256th, of index 255, is reported though it comes in
+/// order.
+#[test]
+fn a_tile_part_index_of_255_is_reported() {
+    let part = |index: u8| part_index(tile_part(0, &[], &[], None), index);
+    let parts = |n: u8| -> Vec<u8> { (0..n).map(part).collect::<Vec<_>>().concat() };
+    let most = eoc([main_header(1), parts(255)].concat());
+    assert_eq!(strict(&most).tile_parts.len(), 255);
+    let past = eoc([main_header(1), parts(255), part(255)].concat());
+    let at = main_header(1).len() + parts(255).len();
+    assert_eq!(
+        lenient(&past).warnings(),
+        [Warning::TilePartOrder { offset: at }]
+    );
+    assert_eq!(
+        Codestream::parse(&past, Mode::Strict).unwrap_err(),
+        Error::Strict(Warning::TilePartOrder { offset: at })
+    );
+}
+
 /// A tile-part may count its tile's tile-parts (TNsot), as many as the
 /// codestream holds, or not (0): a count of any other is reported once the
 /// codestream is whole.
