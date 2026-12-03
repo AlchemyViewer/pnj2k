@@ -671,7 +671,7 @@ to sample, and it turned a transparent area's 0 into 1 and an opaque
 area's 255 into 254 often enough to cut holes in masks and to make opaque
 textures look translucent. A component whose decode synthesises no level,
 its lowest resolution alone, also takes `f32`, as does every component of
-a decode to an image of 16 by 16 pixels or fewer (`SMALL_IMAGE`, judged
+a decode to an image of 32 by 32 pixels or fewer (`SMALL_IMAGE`, judged
 from the headers on the whole image, so a small region or tile of a large
 one keeps fixed point): the first goes from dequantisation to the output
 with nothing between and the second has little to synthesise, where

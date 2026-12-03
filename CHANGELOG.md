@@ -38,7 +38,7 @@ same executors; `transcode`, the transcoder from Part 1 to HTJ2K; and
   is alike from sample to sample, and it turned much of a transparent
   area's 0 into 1 and of an opaque area's 255 into 254. So do a
   component a decode synthesises no level of, its lowest resolution
-  alone, and a decode to an image of 16 by 16 pixels or fewer, which
+  alone, and a decode to an image of 32 by 32 pixels or fewer, which
   floating point decodes no slower: fixed point put up to three of their
   samples in a hundred a code value from floating point's.
 - `Codestream::decoded_shape`, giving a `DecodedShape`: the pixel format

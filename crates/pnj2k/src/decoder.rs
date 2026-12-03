@@ -199,7 +199,7 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// So does a component a decode synthesises no level of, its lowest
     /// resolution alone, where [`reduce`](Self::reduce) discards all its
-    /// levels, and a decode to an image of 16 by 16 pixels or fewer. The
+    /// levels, and a decode to an image of 32 by 32 pixels or fewer. The
     /// one goes from dequantisation to the output with nothing between and
     /// the other has little to synthesise, which is no faster in fixed
     /// point, and fixed point holds each sample to a 32nd of a code value:
@@ -3640,11 +3640,12 @@ fn alpha_at(n: usize, c: usize) -> bool {
 }
 
 /// The most pixels the image at the resolution decoded has where the 9/7
-/// runs in floating point whatever the request says ([`path_of`]): 16 by
-/// 16. A decode of one level from a texture's first bytes to that measured
-/// as fast in floating point as in fixed point, and one to 32 by 32 up to
-/// 2% slower.
-const SMALL_IMAGE: u64 = 256;
+/// runs in floating point whatever the request says ([`path_of`]): 32 by
+/// 32. With small levels synthesised and packed at once in floating point
+/// as in fixed point, decodes to that measured as fast in either, a
+/// texture of 32 by 32 among them, and decodes to 64 by 64 2 to 6% slower
+/// in floating point.
+const SMALL_IMAGE: u64 = 1024;
 
 /// Whether the image at the resolution a decode discarding `reduce` levels
 /// gives has at most [`SMALL_IMAGE`] pixels. From the headers alone, as

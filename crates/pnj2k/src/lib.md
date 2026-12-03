@@ -75,7 +75,7 @@ For components of up to 8 bits a decode runs the irreversible wavelet in
 16-bit fixed point, the approximation [`DecodeRequest::fixed_point`]
 documents, unless that asks for floating point; an image's alpha, a
 component of which a decode synthesises no level, and a decode to an
-image of 16 by 16 pixels or fewer run in floating point either way.
+image of 32 by 32 pixels or fewer run in floating point either way.
 
 ```rust
 let grey = vec![128u8; 8 * 8];

@@ -29,7 +29,7 @@ components of up to 8 bits, the faster of its two forms, and in 32-bit
 floating point for deeper ones and for an image's alpha, the second
 component of two or the fourth of four, whose 0 and 255 fixed point does
 not keep, and for a component whose decode synthesises no level, its
-lowest resolution alone, and a decode to an image of 16 by 16 pixels or
+lowest resolution alone, and a decode to an image of 32 by 32 pixels or
 fewer, which floating point decodes no slower and rounds as it should.
 `DecodeRequest::fixed_point(false)` runs
 it in floating point for every component. Fixed point lies within about a

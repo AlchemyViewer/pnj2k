@@ -2521,7 +2521,7 @@ fn an_area_far_out_of_range_keeps_its_end_in_fixed_point() {
 }
 
 /// A decode of the lowest resolution alone synthesises nothing, and one to
-/// an image of 16 by 16 pixels or fewer little: both run in floating point,
+/// an image of 32 by 32 pixels or fewer little: both run in floating point,
 /// which costs them nothing, and give floating point's bytes, where fixed
 /// point, holding each sample to a 32nd of a code value, put up to three
 /// in a hundred a code value from them. A decode that synthesises a level
@@ -2555,12 +2555,12 @@ fn the_lowest_resolution_and_small_images_decode_in_floating_point() {
         Encoder::new(params).encode(&image).unwrap()
     };
     // The paths for each number of levels discarded, from none: the lowest
-    // resolution of 128 pixels in two levels is 32 by 32, more than small;
-    // 64 pixels in three levels give 16 by 16 discarding two, one level
-    // synthesised.
+    // resolution of 256 pixels in two levels is 64 by 64, more than small;
+    // 128 pixels in three levels give 64 by 64 discarding one, more than
+    // small, and 32 by 32 discarding two, one level synthesised.
     let cases: [(u32, u8, &[Path]); 2] = [
-        (128, 2, &[Irr16, Irr16, Irr32]),
-        (64, 3, &[Irr16, Irr16, Irr32, Irr32]),
+        (256, 2, &[Irr16, Irr16, Irr32]),
+        (128, 3, &[Irr16, Irr16, Irr32, Irr32]),
     ];
     let mut decoder = Decoder::new();
     for (side, levels, paths) in cases {
@@ -2786,17 +2786,18 @@ fn chains_are_taken_again_for_layouts_that_lie_alike() {
     use crate::pipeline::CHAINS_SET_UP;
     use crate::{EncodeParams, Encoder, ImageRef};
 
-    // No step for the 5/3.
+    // No step for the 5/3. Of 64 pixels a side, so that the 9/7 is in
+    // fixed point: an image of 32 by 32 or fewer is in floating point.
     let encode = |channels: u8, seed: u32, step: Option<f64>| {
-        let pixels = busy_image(32, 32, channels, seed);
+        let pixels = busy_image(64, 64, channels, seed);
         let params = EncodeParams::second_life().into_builder();
         let params = match step {
             Some(step) => params.quantisation(Quantisation::new().step(step)),
             None => params.reversible(true),
         };
-        let stride = 32 * usize::from(channels);
+        let stride = 64 * usize::from(channels);
         Encoder::new(params.build().unwrap())
-            .encode(&ImageRef::new(&pixels, 32, 32, stride, channels))
+            .encode(&ImageRef::new(&pixels, 64, 64, stride, channels))
             .unwrap()
     };
     // The 5/3 first, whose levels take no factor from the level below,
