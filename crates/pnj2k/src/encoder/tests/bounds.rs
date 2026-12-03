@@ -67,8 +67,8 @@ fn counted(w: u32, h: u32, n: usize, params: &EncodeParams, threads: usize) -> (
 /// What sixteen threads add to the count of a megapixel texture and of a
 /// photograph of 25.6 megapixels, under Second Life's preset: fifteen
 /// threads' magnitudes of a code-block, a quarter of a megabyte, and two
-/// or three threads' working memory of the transform, about half a
-/// component's samples again each. On one thread, and for an image too
+/// or three threads' working memory of the transform, about a quarter of
+/// a component's samples again each. On one thread, and for an image too
 /// small to spread, nothing.
 #[test]
 fn threads_count_what_they_reserve_of_a_texture_and_a_photograph() {
@@ -80,12 +80,13 @@ fn threads_count_what_they_reserve_of_a_texture_and_a_photograph() {
         .build()
         .unwrap();
     let magnitudes = 15 * 64 * 64 * 4;
-    // A component's high-pass rows, a ring of eight rows a vector longer
+    // The high-pass rows that may wait for their places, a quarter of a
+    // component's rows and two more, a ring of eight rows a vector longer
     // than its own, and the halves of its longest row, each with a
     // reflected sample at either end.
     let working = |w: u32, h: u32, bytes: u64| {
         let (w, h) = (u64::from(w), u64::from(h));
-        (w * (h / 2) + 8 * (w + 16) + w + 4) * bytes
+        (w * (h / 4 + 2) + 8 * (w + 16) + w + 4) * bytes
     };
     for (w, h, n) in [(1024, 1024, 3), (1024, 1024, 4), (6400, 4000, 3)] {
         let transformers = n as u64 - 1;

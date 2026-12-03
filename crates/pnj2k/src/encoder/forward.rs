@@ -21,11 +21,12 @@
 //! the transform once made, read the whole level from memory four times
 //! over at the 9/7. A row done down its column is transformed along it at
 //! once: a low-pass row into its place in the plane, whose own row the ring
-//! has taken already, and a high-pass row into working memory, since its
-//! place below has still to be read, from which those are copied down when
-//! the level ends. Each sample has the same steps on the same operands as
-//! a pass for each step gives it, so the coefficients are the same to the
-//! bit; the vector kernels take them in the scalar kernels' order.
+//! has taken already, and a high-pass row, whose place below has still to
+//! be read, into a ring of rows that wait, from which each is copied down
+//! as its place comes into the ring of rows lifted. Each sample has the
+//! same steps on the same operands as a pass for each step gives it, so
+//! the coefficients are the same to the bit; the vector kernels take them
+//! in the scalar kernels' order.
 
 use super::kernels;
 use crate::Error;
@@ -229,8 +230,9 @@ impl Lifting for i64 {
 
 /// The working memory of the forward transform in one sample type: each
 /// half of a row with a reflected sample before and after, the ring of
-/// rows a level is lifted down its columns in, and a level's high-pass rows
-/// until the rows they go to have been read.
+/// rows a level is lifted down its columns in, and the ring of a level's
+/// high-pass rows that wait for the rows they go to to be read
+/// ([`waiting`]).
 #[derive(Debug, Default)]
 pub(crate) struct Scratch<T> {
     lo: Vec<T>,
@@ -254,9 +256,9 @@ impl Forward {
     /// through `levels` decomposition levels. Floating-point types use the
     /// 9/7 wavelet; integer types use the 5/3 wavelet.
     ///
-    /// The working memory, about half as many samples again as the largest
-    /// level transformed holds, is reserved before any sample is changed:
-    /// [`Error::OutOfMemory`] where the system refuses it.
+    /// The working memory, about a quarter as many samples again as the
+    /// largest level transformed holds, is reserved before any sample is
+    /// changed: [`Error::OutOfMemory`] where the system refuses it.
     pub(crate) fn run<T: Lifting>(
         &mut self,
         level: Level,
@@ -301,7 +303,8 @@ fn stride(rw: usize) -> usize {
 
 /// The samples of working memory `levels` levels of tile-component `rect`
 /// take: the halves of the longest row, with their reflected samples, the
-/// ring of the widest level, and the high-pass rows of the largest.
+/// ring of the widest level, and the most high-pass rows of a level that
+/// wait ([`waiting`]).
 fn needs(rect: Rect, levels: u8) -> [usize; 4] {
     let (mut lo, mut hi, mut ring, mut rows_hi) = (0, 0, 0, 0);
     for j in 0..levels {
@@ -317,18 +320,18 @@ fn needs(rect: Rect, levels: u8) -> [usize; 4] {
             hi = hi.max(nh + 2);
         }
         if rh >= 2 {
-            let (_, nh) = halves(rh, r.y0 % 2 == 1);
-            rows_hi = rows_hi.max(nh * rw);
+            let (nl, nh) = halves(rh, r.y0 % 2 == 1);
+            rows_hi = rows_hi.max(waiting(nl, nh) * rw);
         }
     }
     [lo, hi, ring, rows_hi]
 }
 
 /// The samples of working memory the transform of tile-component `rect`
-/// by `levels` levels reserves: about half as many again as the component
-/// has, a ring of its rows and its longest row's halves. What an encode
-/// counts for a thread that transforms ([`Forward::run`] reserves the
-/// same).
+/// by `levels` levels reserves: about a quarter as many again as the
+/// component has, two rings of its rows and its longest row's halves.
+/// What an encode counts for a thread that transforms ([`Forward::run`]
+/// reserves the same).
 pub(crate) fn working_samples(rect: Rect, levels: u8) -> u64 {
     needs(rect, levels).iter().map(|&n| n as u64).sum()
 }
@@ -375,6 +378,19 @@ fn grown<T: Copy + Default>(v: &mut Vec<T>, n: usize) -> &mut [T] {
     &mut v[..n]
 }
 
+/// The places for the high-pass rows of a level of `nl` low-pass and `nh`
+/// high-pass rows that wait for the rows they go to to come into the ring
+/// ([`decompose`]), with room to spare. High-pass row `j` is done at turn
+/// `2j - o + steps`, `o` 1 where the level's first row is high-pass, and
+/// its place, plane row `nl + j`, comes in at turn `nl + j`, when it goes
+/// down before the turn's rows are done: the rows waiting at turn `n` are
+/// those from `n - nl + 1` to `(n + o - steps) / 2`, never more than
+/// `nl / 2`, and row `j + waiting`, which takes row `j`'s place here, is
+/// done at a turn after row `j` went down.
+fn waiting(nl: usize, nh: usize) -> usize {
+    (nl / 2 + 2).min(nh)
+}
+
 /// The low-pass and high-pass sample counts of a line of `n` samples whose
 /// first lies on an odd place where `odd`.
 fn halves(n: usize, odd: bool) -> (usize, usize) {
@@ -400,7 +416,9 @@ fn halves(n: usize, odd: bool) -> (usize, usize) {
 /// and is read by the steps of the turn after, which is why the ring
 /// keeps rows `n - 5` to `n`. A low-pass row `m` goes to plane row `m / 2`,
 /// which came into the ring at turn `m / 2` and whose own row is done with
-/// by turn `m + steps`.
+/// by turn `m + steps`. High-pass row `j` goes to plane row `nl + j`, at
+/// once where that came into the ring already, and otherwise once it does,
+/// waiting until then in a ring of its own ([`waiting`]).
 #[inline(always)]
 fn decompose<S: Simd, T: Lifting>(
     simd: S,
@@ -435,7 +453,8 @@ fn decompose<S: Simd, T: Lifting>(
         return;
     }
     let (nl, nh) = halves(rh, odd_y);
-    let rows_hi = grown(rows_hi, nh * rw);
+    let waiting = waiting(nl, nh);
+    let rows_hi = grown(rows_hi, waiting * rw);
     let steps = T::STEPS.len();
     let o = usize::from(odd_y);
     let at = |m: usize| (m % RING) * stride;
@@ -466,6 +485,15 @@ fn decompose<S: Simd, T: Lifting>(
                 }
             }
         }
+        // Plane row n came into the ring at this turn: the high-pass row
+        // that goes there goes down, where it waits.
+        if let Some(j) = n.checked_sub(nl)
+            && j < nh
+            && 2 * j + steps < n + o
+        {
+            let k = j % waiting;
+            plane[line(n)].copy_from_slice(&rows_hi[k * rw..(k + 1) * rw]);
+        }
         if turn {
             if let Some(m) = n.checked_sub(steps)
                 && m < rh
@@ -478,12 +506,15 @@ fn decompose<S: Simd, T: Lifting>(
             {
                 let j = m / 2;
                 let row = &ring[at(m)..at(m) + rw];
-                across(simd, lo, hi, row, &mut rows_hi[j * rw..(j + 1) * rw], odd_x);
+                let to = if nl + j <= n {
+                    &mut plane[line(nl + j)]
+                } else {
+                    let k = j % waiting;
+                    &mut rows_hi[k * rw..(k + 1) * rw]
+                };
+                across(simd, lo, hi, row, to, odd_x);
             }
         }
-    }
-    for (j, row) in rows_hi.chunks_exact(rw).enumerate() {
-        plane[line(nl + j)].copy_from_slice(row);
     }
 }
 
