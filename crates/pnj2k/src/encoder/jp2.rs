@@ -458,7 +458,8 @@ impl Jp2 {
                 .count();
             if n > 1 {
                 return Err(invalid(format!(
-                    "{n} opacity channels with colour {k}, its own or the whole image's: one at                      most, opacity or premultiplied opacity (T.800 I.5.3.6)"
+                    "{n} opacity channels with colour {k}, its own or the whole image's: one at \
+                     most, opacity or premultiplied opacity (T.800 I.5.3.6)"
                 )));
             }
         }

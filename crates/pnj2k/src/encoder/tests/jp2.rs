@@ -448,7 +448,9 @@ fn headers_t800_does_not_allow_are_refused() {
     let refused = |px: &[u8], n: u8, jp2: Jp2| {
         let image = ImageRef::new(px, w, h, (w * u32::from(n)) as usize, n);
         match Encoder::new(EncodeParams::builder().jp2(jp2).build().unwrap()).encode(&image) {
-            Err(Error::InvalidParameter(m)) => assert!(m.starts_with("JP2: "), "{m}"),
+            Err(Error::InvalidParameter(m)) => {
+                assert!(m.starts_with("JP2: ") && !m.contains("  "), "{m}");
+            }
             other => panic!("{other:?}"),
         }
     };
@@ -601,10 +603,11 @@ fn jp2_of(comps: &[ComponentRef<'_>], jp2: Jp2) -> Result<Vec<u8>, Error> {
     Encoder::new(params).encode_components(&Components::new(w, h, comps))
 }
 
-/// Holds `r` to a refusal whose message names `clause`.
+/// Holds `r` to a refusal whose message names `clause`, its words one
+/// space apart.
 fn refused_by(r: Result<Vec<u8>, Error>, clause: &str) {
     match r {
-        Err(Error::InvalidParameter(m)) => assert!(m.contains(clause), "{m}"),
+        Err(Error::InvalidParameter(m)) => assert!(m.contains(clause) && !m.contains("  "), "{m}"),
         Ok(_) => panic!("written, where {clause} refuses it"),
         Err(e) => panic!("{e}"),
     }
