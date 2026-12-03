@@ -287,9 +287,12 @@ pub enum Warning {
         offset: usize,
     },
     /// A packet has invalid header values, encounters a marker, or extends
-    /// past a complete tile-part.
+    /// past a complete tile-part that a later tile-part of its tile
+    /// follows.
     ///
-    /// A PPM header is damaged if packed headers end inside it. PPT
+    /// The tile's last packet may be cut short by the end of its last
+    /// tile-part, as its length gives it: T.800 B.11 allows that, and it is
+    /// not this. A PPM header is damaged if packed headers end inside it. PPT
     /// exhaustion is damage only when the codestream is complete.
     ///
     /// Reading stops for this tile unless SOP markers are enabled and

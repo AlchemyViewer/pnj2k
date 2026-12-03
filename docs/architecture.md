@@ -160,9 +160,12 @@ back to the first incomplete packet and retries it, skipping completed
 packets.
 
 Damage normally stops that tile for all longer prefixes. SOP markers can
-permit recovery at a later tile-part. Changed header placement, newly
-inserted PPT segments or changed coding parameters instead require a fresh
-read from the tile's start. `Codestream::extend` uses resumable reads while
+permit recovery at a later tile-part. A packet that the data of its
+tile's last tile-part, whole, ends inside is no damage: B.11 lets the
+tile's last packet be cut short, and the tile's reading ends there, or,
+while the codestream is cut short, a longer prefix retries it. Changed
+header placement, newly inserted PPT segments or changed coding
+parameters instead require a fresh read from the tile's start. `Codestream::extend` uses resumable reads while
 retaining every layer and resolution in `Packets`.
 
 ## Tier-1

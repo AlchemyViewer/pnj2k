@@ -19,14 +19,20 @@
 //!   PPT, headers and bodies can continue in later tile-parts; exhausting
 //!   either while the codestream is truncated also leaves the packet
 //!   incomplete.
+//! - So does the data of a tile's last tile-part, whole, ending inside a
+//!   packet: T.800 B.11 lets the tile's last packet be cut short, its
+//!   tile-part's length saying where. In a codestream whole that ends the
+//!   tile's reading; while the codestream is truncated, a longer prefix
+//!   may bring a later tile-part of the tile, and reads the packet again.
 //! - Only contributions whose bytes are all present are retained. The
 //!   first incomplete contribution and every later contribution to that
 //!   block are dropped, as are passes beyond the block's bit-plane limit.
-//! - Invalid header values or bodies extending beyond a complete tile-part
-//!   are treated as damage and stop the tile's reading. If SOP markers are
-//!   enabled and headers are not in PPT, reading can resume at a later
-//!   tile-part's first SOP. Precincts with missing earlier packets remain
-//!   unreadable because their packet-header state is no longer known.
+//! - Invalid header values, or bodies extending beyond a complete
+//!   tile-part a later one of the tile follows, are treated as damage and
+//!   stop the tile's reading. If SOP markers are enabled and headers are
+//!   not in PPT, reading can resume at a later tile-part's first SOP.
+//!   Precincts with missing earlier packets remain unreadable because
+//!   their packet-header state is no longer known.
 //!
 //! Resumable reading logs each packet's changes until the packet is
 //! complete. Once an incomplete packet is found, its changes and all later
@@ -419,7 +425,8 @@ struct Reader<'a, 'w> {
     /// has given before, which an SOP marker segment's Nsop counts modulo
     /// 65536 (T.800 A.8.1).
     seq: u64,
-    /// Whether damage ended the tile's reading, for every longer prefix too.
+    /// Whether damage, or the end of the tile's data inside its last packet
+    /// (T.800 B.11), ended the tile's reading, for every longer prefix too.
     ended: bool,
     /// Whether damage left reading to take up again at a later tile-part's
     /// SOP marker segment.
@@ -815,6 +822,35 @@ impl Reader<'_, '_> {
         ControlFlow::Continue(())
     }
 
+    /// The data of tile-part `part` ends inside the packet that began at
+    /// `start`: truncation, or `None` where it is damage.
+    ///
+    /// Where the data ends before the tile-part does, a longer prefix holds
+    /// more of it. Where the tile-part is whole and the last of its tile,
+    /// T.800 B.11 lets its last packet be cut short, its length saying
+    /// where: that ends the tile's reading. While the data ends before the
+    /// codestream does, a longer prefix may yet bring a later tile-part of
+    /// the tile, and reads the packet again. A tile-part a later one
+    /// follows holds whole packets.
+    ///
+    /// Reached only where a packet runs past its data, and kept out of the
+    /// reader's way: inlined, it slowed the reading of headers of many
+    /// small packets by about 2%.
+    #[cold]
+    #[inline(never)]
+    fn cut_tile(&mut self, start: At, part: Part) -> Option<ControlFlow<()>> {
+        let last = self.part + 1 == self.s.parts.len();
+        if !part.whole || last && self.truncated {
+            Some(self.cut_data(start))
+        } else if last {
+            self.end_part();
+            self.ended = true;
+            Some(ControlFlow::Break(()))
+        } else {
+            None
+        }
+    }
+
     /// The packed headers end inside the header of the packet that began
     /// at `start`, where a later tile-part's PPT segment may hold the rest
     /// of it: a longer prefix reads it again.
@@ -1032,10 +1068,13 @@ impl Reader<'_, '_> {
             let rest = &data[self.pos..part.end];
             if rest.starts_with(&SOP) && fits(self.pos, 6, part.end) {
                 self.pos += 6;
-            } else if !part.whole && !rest.is_empty() && rest.len() < 6 && marker_prefix(rest, SOP)
+            } else if !rest.is_empty()
+                && rest.len() < 6
+                && marker_prefix(rest, SOP)
+                && let Some(flow) = self.cut_tile(start, part)
             {
                 // The data ends inside what may be an SOP marker segment.
-                return self.cut_data(start);
+                return flow;
             } else if !part.whole && rest.is_empty() {
                 // The data ends where the packet begins, and does not say
                 // whether an SOP marker segment begins it. A packet whose
@@ -1074,10 +1113,10 @@ impl Reader<'_, '_> {
         };
         self.s.packed = packed;
         // Where the data, or the packed headers, end inside a packet that a
-        // longer prefix may hold whole, that is truncation; otherwise the
-        // packet is damaged.
+        // longer prefix may hold whole, or the data where its tile's does,
+        // that is truncation; otherwise the packet is damaged.
         let cut = |r: &mut Self| match r.headers {
-            Headers::Inline if !part.whole => Some(r.cut_data(start)),
+            Headers::Inline => r.cut_tile(start, part),
             Headers::PerTile if r.truncated => Some(r.cut_headers(start)),
             _ => None,
         };
@@ -1209,10 +1248,19 @@ impl Reader<'_, '_> {
             // The bodies run past the data the tile-part holds: where the
             // data's end cut it short, or where, under PPT, they lie in a
             // later tile-part a longer prefix may bring, that is
-            // truncation.
+            // truncation; and so it is where the packet began in the data
+            // and the tile's data ends inside it. Bodies wholly past the
+            // data, their header packed elsewhere, are not of a packet the
+            // data's end cuts: B.11 drops such a packet whole, its header
+            // too.
             let later = self.headers == Headers::PerTile && start.pos >= part.end;
             if !part.whole || later && self.truncated {
                 return self.cut_data(start);
+            }
+            if start.pos < part.end
+                && let Some(flow) = self.cut_tile(start, part)
+            {
+                return flow;
             }
             return self.damage(tile, pkt, start);
         }
@@ -2507,6 +2555,100 @@ mod tests {
         let (tile, warnings) = fresh_tile(&b);
         assert_eq!(passes(&tile), [0]);
         assert_eq!(warnings, [Warning::BadPacketHeader { tile: 0 }]);
+    }
+
+    /// Two layers of one code-block, each of one pass of four bytes, in
+    /// one tile-part whose length says its data ends `cut` bytes into the
+    /// second packet; `scod` 0x02 begins each packet with an SOP marker
+    /// segment and 0x04 ends each header with an EPH marker. Gives the
+    /// codestream, with EOC, and where its tile-part ends.
+    fn cut_in_the_second_packet(scod: u8, cut: usize) -> (Vec<u8>, usize) {
+        let sop_used = scod & 0x02 != 0;
+        let eph: &[u8] = if scod & 0x04 != 0 { &EPH } else { &[] };
+        let mark = |n| if sop_used { sop(n) } else { vec![] };
+        let first = [mark(0), vec![0xE4], eph.to_vec(), vec![0x11; 4]].concat();
+        // The second layer's header: one more pass, of four bytes.
+        let second = [mark(1), vec![0xC8], eph.to_vec(), vec![0x22; 4]].concat();
+        let mut b = header(1, scod, 2, 0);
+        tile_part(
+            &mut b,
+            0,
+            1,
+            &[],
+            &[first, second[..cut].to_vec()].concat(),
+            0,
+        );
+        let end = b.len();
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        (b, end)
+    }
+
+    /// T.800 B.11 lets a tile's last packet be cut short, the tile-part's
+    /// length saying where: the data of the tile's last tile-part, whole,
+    /// may end inside a packet's SOP marker segment, header, EPH marker or
+    /// bodies. That is truncation, not damage. The packets before it are
+    /// read, nothing of the cut one is kept, and nothing is warned of, in
+    /// the codestream whole as in a prefix of it.
+    #[test]
+    fn a_tile_cut_short_as_b11_allows_is_truncation() {
+        // A header of two bytes: the block's two more passes, of eight.
+        let mut h = HeaderBits::default();
+        h.bits(1, 1).bits(1, 1).bits(0b10, 2).bits(0, 1).bits(8, 4);
+        let long = h.finish();
+        assert_eq!(long.len(), 2);
+        for (scod, cut) in [
+            // In the bodies, or where they begin.
+            (0, 3),
+            (0, 1),
+            // Inside the EPH marker, or where it begins.
+            (0x04, 2),
+            (0x04, 1),
+            // Inside the SOP marker segment.
+            (0x02, 1),
+            (0x02, 3),
+            (0x02, 5),
+            (0x06, 6),
+        ] {
+            let (b, end) = cut_in_the_second_packet(scod, cut);
+            let what = format!("SPcod {scod:#04x}, {cut} bytes of the second packet");
+            let (contributions, warnings) = fresh(&b);
+            assert_eq!(contributions.len(), 1, "{what}");
+            assert_eq!(warnings, [], "{what}");
+            assert_eq!(fresh(&b[..end]), (contributions, warnings), "{what}");
+            let (resumed, fresh) = resumed_and_fresh(&b, &[end - 1, end]);
+            assert_eq!(resumed, fresh, "{what}");
+        }
+        // Inside a header.
+        let mut b = header(1, 0, 2, 0);
+        tile_part(
+            &mut b,
+            0,
+            1,
+            &[],
+            &[packet(0x11), long[..1].to_vec()].concat(),
+            0,
+        );
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let (contributions, warnings) = fresh(&b);
+        assert_eq!((contributions.len(), warnings), (1, vec![]));
+    }
+
+    /// A packet cut short where a later tile-part of its tile follows is
+    /// damage: B.11 lets only the tile's last packet be cut short. While
+    /// the data ends before that tile-part, the packet may yet be the last,
+    /// and a longer prefix that brings the tile-part reads it again.
+    #[test]
+    fn a_packet_cut_short_before_a_later_tile_part_is_damage() {
+        let mut b = header(1, 0, 2, 0);
+        tile_part(&mut b, 0, 2, &[], &packet(0x11)[..3], 0);
+        let cut = b.len();
+        tile_part(&mut b, 1, 2, &[], &[0xC8, 0x22, 0x22, 0x22, 0x22], 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let damage = vec![Warning::BadPacketHeader { tile: 0 }];
+        assert_eq!(fresh(&b), (vec![], damage));
+        assert_eq!(fresh(&b[..cut]), (vec![], vec![]));
+        let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
+        assert_eq!(resumed, fresh);
     }
 
     /// A POC marker segment of `volumes`, each every resolution and

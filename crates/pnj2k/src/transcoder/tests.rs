@@ -569,3 +569,37 @@ fn threads_count_against_the_decoded_bytes_limit() {
     assert!(matches!(on, Err(Error::LimitExceeded { .. })), "{on:?}");
     off.unwrap();
 }
+
+/// Where marker segment `code` starts, walking the segments from `from`,
+/// each by its length.
+fn segment_at(bytes: &[u8], mut from: usize, code: u16) -> usize {
+    while u16::from_be_bytes([bytes[from], bytes[from + 1]]) != code {
+        from += 2 + usize::from(u16::from_be_bytes([bytes[from + 2], bytes[from + 3]]));
+    }
+    from
+}
+
+/// A tile whose last packet its tile-part's length cuts short, as T.800
+/// B.11 allows, is no damage: it transcodes, in every form, to what it
+/// decodes to.
+#[test]
+fn a_tile_cut_short_as_b11_allows_transcodes_exactly() {
+    let params = EncodeParams::builder()
+        .levels(2)
+        .code_blocks(16, 16)
+        .layers(&[Layer::Bytes(600), Layer::Bytes(1500), Layer::All])
+        .build()
+        .unwrap();
+    let bytes = encode(params, 64, 64, 1, 3);
+    let sot = segment_at(&bytes, 2, 0xFF90);
+    let data = segment_at(&bytes, sot, 0xFF93) + 2;
+    let eoc = bytes.len() - 2;
+    for percent in [10, 50, 95] {
+        let end = data + (eoc - data) * percent / 100;
+        let mut cut = bytes[..end].to_vec();
+        let psot = u32::try_from(end - sot).unwrap();
+        cut[sot + 6..sot + 10].copy_from_slice(&psot.to_be_bytes());
+        cut.extend_from_slice(&[0xFF, 0xD9]);
+        assert_exact(&cut, &format!("cut at {percent}%"));
+    }
+}

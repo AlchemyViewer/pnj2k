@@ -134,7 +134,9 @@ A prefix decodes to exactly this:
   codestream is cut short are treated the same way, since a later
   tile-part may hold the rest. A last tile-part of length 0, which runs to
   EOC (A.4.2), stays open until a longer prefix shows its EOC or the next
-  SOT.
+  SOT. A tile's last packet that its last tile-part's length cuts short,
+  as T.800 B.11 allows, is read the same way in a codestream whole, with
+  no warning at all (**A tile cut short (B.11)** under Packets, below).
 - **Packet bodies.** Each code-block takes the contributions whose bytes are
   wholly present and decodes the passes their headers counted. A
   contribution cut short is dropped whole, with every later contribution to
@@ -333,7 +335,8 @@ In lenient mode:
   bit-planes for a code-block and a length requiring more than 32 bits.
   A header also fails if the byte after 0xFF has its most significant bit
   set, violating B.10.1's bit-stuffing rule. References beyond a complete
-  tile-part and PPM headers ending mid-packet are damage too.
+  tile-part that a later tile-part of the tile follows, and PPM headers
+  ending mid-packet, are damage too.
   Each records `Warning::BadPacketHeader` and stops reading that tile's
   later packets, whose state depends on the damaged header.
   If SOP is enabled and headers are not packed in PPT, reading can resume
@@ -341,6 +344,22 @@ In lenient mode:
   modulo 65,536, as A.8.1 specifies. Only precincts that lost no earlier
   packets can resume. A jump is rejected if the skipped bytes could not
   hold that many packets.
+- **A tile cut short (B.11).** T.800 B.11 lets whole packets be dropped
+  from the end of a tile, and its last packet be cut short, its
+  tile-part's length (Psot) saying where. Where the data of a tile's last
+  tile-part, as its length gives it, ends inside a packet's SOP marker
+  segment, header, EPH marker or bodies, that packet is the tile's last:
+  the cut is not damage, nothing is warned of for it, and strict mode
+  accepts it. As for a prefix, the packets before it are read, and of the
+  cut packet only the contributions whose bytes are all present; its
+  precinct's layer is not whole, so the decode's reach counts the layers
+  before it and is not complete. While the data ends before the
+  codestream does, the last tile-part it holds of a tile may yet be
+  followed by another, and a longer prefix that brings one reads the cut
+  packet again, as damage. A packet whose header PPM or PPT holds is cut
+  short only where it begins in the data, with its SOP marker segment or
+  bodies; B.11 drops one that lies wholly past the data whole, its header
+  too (see **Packed headers**).
 - **EPH markers.** A missing EPH marker that the coding style promises is
   read past (`Warning::MissingEph`). Where the data ends where the marker
   would be, that is truncation instead. SOP marker segments are optional,

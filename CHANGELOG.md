@@ -99,8 +99,11 @@ as written.
   as it did on 16 threads and 1.2 to 1.7 times on 32, where it was slower
   than on one pool. A tile to a thread, and one group, are as before.
 - Truncated files decode once the main header is complete, using complete
-  packet contributions. `Reach` reports complete layers for each number
-  of discarded levels. `Codestream::reach` reports them without decoding.
+  packet contributions. So does a tile whose last packet its last
+  tile-part's length (Psot) cuts short, as T.800 B.11 allows: that is
+  not damage, and strict mode decodes it with no warning. `Reach`
+  reports complete layers for each number of discarded levels.
+  `Codestream::reach` reports them without decoding.
   A decode that discards levels reads packets only as far as the last it
   needs, and its reach counts for its own number of discards and more.
   `Codestream::layer_ends` reports each layer's last packet end.
