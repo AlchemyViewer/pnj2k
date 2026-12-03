@@ -168,7 +168,8 @@ as written.
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or
   for a tile's layout, `DataMismatch`
-  and `Cancelled`.
+  and `Cancelled`. `Invalid`'s message names the byte where the fault
+  lies, and none for a fault of no one byte (its `offset` of 0).
 - `Limits` on the image's size, components and tiles, the code-blocks and
   precincts per tile, the bytes of a tile's layout (`max_layout_bytes`,
   every tile's together for an extended codestream, which refuses a tile

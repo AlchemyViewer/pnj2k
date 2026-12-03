@@ -24,7 +24,7 @@ pub enum Error {
     /// A header holds a value the standard does not allow.
     ///
     /// Or a JP2 file's boxes do not fit together.
-    #[error("invalid {what} at byte {offset}")]
+    #[error("invalid {what}{}", AtByte(*offset))]
     Invalid {
         /// What is wrong.
         what: &'static str,
@@ -34,6 +34,8 @@ pub enum Error {
         /// errors without one offending segment use zero, including a
         /// missing codestream box, a component mapping naming a missing
         /// component or palette column, or a missing quantisation step.
+        ///
+        /// The message names the byte where this is not zero.
         offset: usize,
     },
     /// The data needs something this crate does not decode.
@@ -97,6 +99,19 @@ pub enum Error {
     /// The request's cancellation flag was raised.
     #[error("cancelled")]
     Cancelled,
+}
+
+/// Where [`Error::Invalid`] lies, in its message: " at byte" and the
+/// offset, or nothing where the offset is zero, which stands for no byte.
+struct AtByte(usize);
+
+impl fmt::Display for AtByte {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            0 => Ok(()),
+            offset => write!(f, " at byte {offset}"),
+        }
+    }
 }
 
 impl From<TryReserveError> for Error {
@@ -820,6 +835,22 @@ mod tests {
                 proptest::prop_assert_eq!(w.since(0), &*model);
             }
         }
+    }
+
+    #[test]
+    fn an_invalid_error_names_a_byte_only_where_it_has_one() {
+        let at = |offset| {
+            Error::Invalid {
+                what: "JP2 file without a codestream box",
+                offset,
+            }
+            .to_string()
+        };
+        assert_eq!(at(0), "invalid JP2 file without a codestream box");
+        assert_eq!(
+            at(85),
+            "invalid JP2 file without a codestream box at byte 85"
+        );
     }
 
     #[test]
