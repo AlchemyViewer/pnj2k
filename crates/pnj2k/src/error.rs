@@ -216,6 +216,8 @@ pub enum Warning {
     /// - A PRF or CPF marker segment holds no number: an odd count of
     ///   bytes, no 16-bit word, or a last word of zero (T.800 A.5.3, T.814
     ///   A.6). It says nothing.
+    /// - In strict mode alone, an SOP marker segment's length (Lsop) is
+    ///   not 4 (T.800 Table A.40). Lenient mode reads it as its six bytes.
     BadSegmentLength {
         /// The marker code.
         code: u16,
@@ -233,6 +235,10 @@ pub enum Warning {
     /// gives the packets its bounds cover, if any. Or SIZ's Rsiz sets bit
     /// 14, which says the main header holds a CAP marker segment (T.800
     /// A.5.2, Table A.10), and it holds none; nothing else changes.
+    ///
+    /// In strict mode alone, also an SOP marker segment whose packet number
+    /// (Nsop) is not its packet's, counted from 0 in its tile modulo 65,536
+    /// (T.800 A.8.1). Lenient mode reads past it.
     InvalidSegment {
         /// The marker code.
         code: u16,

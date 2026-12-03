@@ -52,7 +52,7 @@ pub(crate) use tagtree::TagTrees;
 use crate::codestream::{Codestream, PPM, PPT, Rect, block_style};
 use crate::error::Warnings;
 use crate::tile::{CodeBlock, Contribution, Kind, NONE, Precinct, Tile, TileParams, items};
-use crate::{Error, Warning, limits};
+use crate::{Error, Mode, Warning, limits};
 use bits::Bad;
 pub(crate) use progression::{Order, Packet, Walk};
 use tagtree::Node;
@@ -734,6 +734,7 @@ pub(crate) fn read(
     ) {
         w.push(Warning::ProgressionSampling { tile: t })?;
     }
+    let strict = w.mode() == Mode::Strict;
     let mut r = Reader {
         cs,
         data,
@@ -778,7 +779,13 @@ pub(crate) fn read(
         max_volumes,
         &mut walk,
     );
-    let walked = order.visit(tile, |tile, pkt| r.packet(pkt, tile));
+    // Strict mode's checks are a reader of their own, so that lenient
+    // mode's reads none of their code.
+    let walked = if strict {
+        order.visit(tile, |tile, pkt| r.packet::<true>(pkt, tile))
+    } else {
+        order.visit(tile, |tile, pkt| r.packet::<false>(pkt, tile))
+    };
     r.s.walk = walk;
     if let Some(res) = resume {
         if let Some(stops) = &r.stops {
@@ -1012,6 +1019,31 @@ impl Reader<'_, '_> {
         self.cut_tile(start, part)
     }
 
+    /// Strict mode's warning of the SOP marker segment at the reader where
+    /// its length (Lsop) is not 4 (T.800 Table A.40), or its packet number
+    /// (Nsop) not that of the packet numbered `seq` in its tile, modulo
+    /// 65,536 (A.8.1).
+    fn check_sop(&mut self, seq: u64) -> ControlFlow<()> {
+        let at = self.pos;
+        let segment = &self.data[at..at + 6];
+        let number = u16::from_be_bytes([segment[4], segment[5]]);
+        if segment[2..4] != [0, 4] {
+            let offset = at;
+            self.warn(Warning::BadSegmentLength {
+                code: 0xFF91,
+                offset,
+            })?;
+        }
+        if u64::from(number) != seq % 65536 {
+            let offset = at;
+            self.warn(Warning::InvalidSegment {
+                code: 0xFF91,
+                offset,
+            })?;
+        }
+        ControlFlow::Continue(())
+    }
+
     /// The packed headers end inside the header of the packet that began
     /// at `start`, where a later tile-part's PPT segment may hold the rest
     /// of it: a longer prefix reads it again.
@@ -1141,7 +1173,9 @@ impl Reader<'_, '_> {
         }
     }
 
-    fn packet(&mut self, pkt: Packet, tile: &mut Tile) -> ControlFlow<()> {
+    /// Reads the packet `pkt` of `tile`; with `STRICT`, holds it to rules
+    /// lenient mode reads past.
+    fn packet<const STRICT: bool>(&mut self, pkt: Packet, tile: &mut Tile) -> ControlFlow<()> {
         // A read that stops for a decode discarding levels has read every
         // packet of the resolutions it counts: nothing after is the
         // decode's.
@@ -1232,6 +1266,9 @@ impl Reader<'_, '_> {
         if self.sop {
             let rest = &data[self.pos..part.end];
             if rest.starts_with(&SOP) && fits(self.pos, 6, part.end) {
+                if STRICT {
+                    self.check_sop(seq)?;
+                }
                 self.pos += 6;
             } else if !rest.is_empty() && rest.len() < 6 && marker_prefix(rest, SOP) {
                 // The data ends inside what may be an SOP marker segment.
@@ -1972,7 +2009,6 @@ mod tests {
         s: &mut Scratch,
         resume: Option<&mut Resume>,
     ) -> Result<(), Error> {
-        use crate::Mode;
         let cs = Codestream::parse(data, Mode::Lenient).unwrap();
         read_parsed(&cs, data, tile, w, s, resume)
     }
@@ -2797,6 +2833,58 @@ mod tests {
         tile_part(&mut b, 1, 2, &[], &[mark(2), packet(0x2A)].concat(), 0);
         b.extend_from_slice(&[0xFF, 0xD9]);
         b
+    }
+
+    /// Reads tile 0's packets from `data` afresh in `mode`.
+    fn read_in(data: &[u8], mode: Mode) -> Result<(Tile, Vec<Warning>), Error> {
+        let cs = Codestream::parse(data, Mode::Lenient).unwrap();
+        let mut tile = Tile::default();
+        let mut w = Warnings::new(mode);
+        read_parsed(&cs, data, &mut tile, &mut w, &mut Scratch::default(), None)?;
+        Ok((tile, w.into_vec()))
+    }
+
+    /// An SOP marker segment's length is 4 (T.800 Table A.40), and its
+    /// packet number counts the tile's packets from 0, modulo 65,536
+    /// (A.8.1). Strict mode refuses either broken; lenient mode reads past
+    /// them, as before, with no warning.
+    #[test]
+    fn strict_mode_holds_sop_segments_to_their_length_and_number() {
+        let good = three_components(true, &packet(0x11));
+        let (tile, warnings) = read_in(&good, Mode::Strict).unwrap();
+        assert_eq!((passes(&tile), warnings), (vec![1, 1, 1], vec![]));
+        // The second packet's SOP marker segment.
+        let at = good.len() - 2 - 11 - (12 + 2) - 11;
+        assert_eq!(good[at..at + 6], sop(1));
+        let mut number = good.clone();
+        number[at + 5] = 7;
+        let mut length = good.clone();
+        length[at + 3] = 5;
+        for (data, want) in [
+            (
+                number,
+                Warning::InvalidSegment {
+                    code: 0xFF91,
+                    offset: at,
+                },
+            ),
+            (
+                length,
+                Warning::BadSegmentLength {
+                    code: 0xFF91,
+                    offset: at,
+                },
+            ),
+        ] {
+            let lenient = read_in(&data, Mode::Lenient).unwrap();
+            assert_eq!(
+                (passes(&lenient.0), lenient.1),
+                (vec![1, 1, 1], vec![]),
+                "{want}"
+            );
+            let strict = read_in(&data, Mode::Strict).map(|_| ());
+            assert_eq!(strict, Err(Error::Strict(want.clone())), "{want}");
+        }
     }
 
     /// Damage ends the tile where packets carry no SOP marker segments:

@@ -455,7 +455,11 @@ In lenient mode:
 - **EPH markers.** A missing EPH marker that the coding style promises is
   read past (`Warning::MissingEph`). Where the data ends where the marker
   would be, that is truncation instead. SOP marker segments are optional,
-  and read where present.
+  and read where present. Strict mode holds each to its length, 4
+  (Table A.40, `Warning::BadSegmentLength`), and to its packet's number,
+  counted from 0 in the tile modulo 65,536 (A.8.1,
+  `Warning::InvalidSegment`); lenient mode reads past either, and takes
+  the number only to take up reading again after damage.
 - **Packed headers.** PPM holds one Nppm for each SOT marker the
   codestream holds, in order (A.7.4), whether or not the parse kept that
   tile-part, and a tile-part with Nppm 0 holds no packets. PPM segments

@@ -179,6 +179,9 @@ as written.
   as a decode reads it (`Warning::ProgressionSampling`;
   `PNJ2K_WARNING_PROGRESSION_SAMPLING` in C), which strict mode fails
   on.
+- Strict mode holds an SOP marker segment to its length, 4 (T.800
+  Table A.40, `Warning::BadSegmentLength`), and to its packet's number
+  (A.8.1, `Warning::InvalidSegment`); lenient mode reads past either.
 - A second COC, QCC or RGN marker segment for one component in one
   header, of which T.800 A.6.2, A.6.5 and A.6.3 allow one, is warned of
   as a second COD or QCD is (`Warning::DuplicateSegment`), which strict
@@ -186,7 +189,8 @@ as written.
 - A raw codeword segment of selective arithmetic coding bypass that ends
   with 0xFF, which T.800 D.6 forbids, is decoded as it would be without
   that byte and warned of (`Warning::BadTermination`; in C,
-  `PNJ2K_WARNING_BAD_TERMINATION`), which strict mode fails on. Predictable termination's rules (D.4.2) are not checked.
+  `PNJ2K_WARNING_BAD_TERMINATION`), which strict mode fails on.
+  Predictable termination's rules (D.4.2) are not checked.
 - A tile-part whose length (Psot) lands on a later SOT or EOC marker past
   another, which packet data cannot hold, ends at the first
   (`Warning::LengthMismatch`), which strict mode fails on: the tile-parts
