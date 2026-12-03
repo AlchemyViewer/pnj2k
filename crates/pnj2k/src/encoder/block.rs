@@ -686,6 +686,10 @@ pub(crate) trait Magnitude: Copy + Default + 'static {
     fn t(self, shift: u32, half: u32) -> Self::Wide;
     /// The magnitudes as 32-bit ones, where they are.
     fn narrow(data: &[Self]) -> Option<&[u32]>;
+    /// Takes the 64 samples of a word, the first 16 of four rows `w` apart
+    /// from the start of `rows`, into `word` in the order of the scan, and
+    /// gives their signs: a map.
+    fn take<S: Simd>(simd: S, rows: &[Self], w: usize, word: &mut [Self]) -> u64;
     /// Bit `shift` of each of the 64 samples of a word, in the order of the
     /// scan: a map.
     fn bits<S: Simd>(simd: S, word: &[Self], shift: u32) -> u64;
@@ -720,6 +724,39 @@ impl Magnitude for u32 {
     #[inline(always)]
     fn narrow(data: &[u32]) -> Option<&[u32]> {
         Some(data)
+    }
+    /// By vectors: the rows' samples interleaved in pairs of rows, and the
+    /// pairs interleaved, give each column's four samples one after
+    /// another.
+    #[inline(always)]
+    fn take<S: Simd>(simd: S, rows: &[u32], w: usize, word: &mut [u32]) -> u64 {
+        // Not by closures, which the optimiser may leave out of line,
+        // compiled without the instruction set.
+        let r0 = u32x16::from_slice(simd, &rows[..16]);
+        let r1 = u32x16::from_slice(simd, &rows[w..w + 16]);
+        let r2 = u32x16::from_slice(simd, &rows[2 * w..2 * w + 16]);
+        let r3 = u32x16::from_slice(simd, &rows[3 * w..3 * w + 16]);
+        let (a, b) = simd.interleave_u32x16(r0, r1);
+        let (c, d) = simd.interleave_u32x16(r2, r3);
+        let (a, b) = (
+            u64x8::from_bytes(a.to_bytes()),
+            u64x8::from_bytes(b.to_bytes()),
+        );
+        let (c, d) = (
+            u64x8::from_bytes(c.to_bytes()),
+            u64x8::from_bytes(d.to_bytes()),
+        );
+        let (first, second) = simd.interleave_u64x8(a, c);
+        let (third, fourth) = simd.interleave_u64x8(b, d);
+        let quarters = [first, second, third, fourth];
+        let neg = u32x16::splat(simd, NEG);
+        let mut signs = 0;
+        for (q, quarter) in quarters.into_iter().enumerate() {
+            let v = u32x16::from_bytes(quarter.to_bytes());
+            v.store_slice(&mut word[16 * q..16 * q + 16]);
+            signs |= v.simd_ge(neg).to_bitmask() << (16 * q);
+        }
+        signs
     }
     /// Sixteen samples at a time.
     #[inline(always)]
@@ -791,6 +828,19 @@ impl Magnitude for u64 {
     #[inline(always)]
     fn narrow(_: &[u64]) -> Option<&[u32]> {
         None
+    }
+    /// A sample at a time: the deep blocks these are for are few.
+    #[inline(always)]
+    fn take<S: Simd>(_: S, rows: &[u64], w: usize, word: &mut [u64]) -> u64 {
+        let mut signs = 0;
+        for r in 0..4 {
+            for (x, &v) in rows[r * w..r * w + 16].iter().enumerate() {
+                let p = (4 * x + r) & 63;
+                word[p] = v;
+                signs |= u64::from(v.sign()) << p;
+            }
+        }
+        signs
     }
     /// A sample at a time: the deep blocks these are for are few.
     #[inline(always)]
@@ -939,30 +989,13 @@ impl Coder {
         let (visited, rest) = rest.split_first_chunk_mut::<MAP>().expect(room);
         let bits = rest.first_chunk_mut::<MAP>().expect(room);
         let scan = M::buffer(&mut self.scan);
-        scan.clear();
-        scan.resize(64 * stripes * groups, M::default());
-        let data = &job.data[..w * h];
-        for s in 0..stripes {
-            let rows = (h - 4 * s).min(4);
-            for g in 0..groups {
-                let x0 = g * GROUP;
-                let n = (w - x0).min(GROUP);
-                let i = s * groups + g;
-                let word = &mut scan[64 * i..64 * i + 64];
-                let mut signs = 0;
-                for r in 0..rows {
-                    let row = &data[(4 * s + r) * w + x0..][..n];
-                    for (x, &v) in row.iter().enumerate() {
-                        let p = (4 * x + r) & 63;
-                        word[p] = v;
-                        signs |= u64::from(v.sign()) << p;
-                    }
-                }
-                let k = at((s + 1) * pitch + g + 1);
-                neg[k] = signs;
-                inside[k] = (u64::MAX >> (64 - 4 * n)) & (TOP * ((1 << rows) - 1));
-            }
+        let words = stripes * groups;
+        if scan.len() < 64 * words {
+            scan.resize(64 * words, M::default());
         }
+        let scan = &mut scan[..64 * words];
+        let data = &job.data[..w * h];
+        dispatch!(level, simd => take(simd, data, w, h, scan, neg, inside));
         // The most bytes a pass lists: two a sample, the first decisions of
         // a column in run-length mode among them, and a byte for a run of
         // quiet columns, whose samples list none.
@@ -1006,6 +1039,51 @@ impl Coder {
             acc: Acc::default(),
         };
         dispatch!(level, simd => b.passes(simd, out, passes, job))
+    }
+}
+
+/// Takes the samples of a block `w` by `h`, `data`, into the order of the
+/// scan, `scan`, and the signs and the samples the block has into their
+/// maps: a word of four whole rows of 16 by vectors, and a word at the
+/// block's edge a sample at a time, the places it lacks samples for 0.
+#[inline(always)]
+fn take<S: Simd, M: Magnitude>(
+    simd: S,
+    data: &[M],
+    w: usize,
+    h: usize,
+    scan: &mut [M],
+    neg: &mut [u64; MAP],
+    inside: &mut [u64; MAP],
+) {
+    let (stripes, groups) = (h.div_ceil(4), w.div_ceil(GROUP));
+    let pitch = groups + 2;
+    for s in 0..stripes {
+        let rows = (h - 4 * s).min(4);
+        for g in 0..groups {
+            let x0 = g * GROUP;
+            let n = (w - x0).min(GROUP);
+            let i = s * groups + g;
+            let word = &mut scan[64 * i..64 * i + 64];
+            let signs = if rows == 4 && n == GROUP {
+                M::take(simd, &data[4 * s * w + x0..], w, word)
+            } else {
+                word.fill(M::default());
+                let mut signs = 0;
+                for r in 0..rows {
+                    let row = &data[(4 * s + r) * w + x0..][..n];
+                    for (x, &v) in row.iter().enumerate() {
+                        let p = (4 * x + r) & 63;
+                        word[p] = v;
+                        signs |= u64::from(v.sign()) << p;
+                    }
+                }
+                signs
+            };
+            let k = at((s + 1) * pitch + g + 1);
+            neg[k] = signs;
+            inside[k] = (u64::MAX >> (64 - 4 * n)) & (TOP * ((1 << rows) - 1));
+        }
     }
 }
 

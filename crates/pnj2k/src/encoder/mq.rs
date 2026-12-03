@@ -337,34 +337,125 @@ pub(crate) fn raw_lengths(segment: &[u8], marks: &[u32], lens: &mut Vec<u32>) {
 /// segment never ends with 0xFF (T.800 D.4.2).
 pub(crate) fn pass_lengths(codeword: &[u8], snaps: &[Snapshot], lens: &mut Vec<u32>) {
     lens.clear();
-    // Each byte's least significant bit, as a power of two below one: a
-    // byte after 0xFF holds 7 bits, its top bit the stuffed one.
-    let mut pos = Vec::with_capacity(codeword.len());
-    let mut p = 8u32;
-    for &byte in codeword {
-        pos.push(p);
-        p += if byte == 0xFF { 7 } else { 8 };
-    }
+    // Byte `at`'s least significant bit, as a power of two below one,
+    // `2^-p`: a byte after 0xFF holds 7 bits, its top bit the stuffed one.
+    // The passes' bytes in hand only move on, and so does this.
+    let (mut at, mut p) = (0usize, 8u32);
     let mut prev = 0usize;
     for s in snaps {
         let n = s.out as usize;
-        let lo = if s.started {
-            prev.max(n.saturating_sub(8))
+        let (lo, hi) = if s.started {
+            (prev.max(n.saturating_sub(8)), (n + 9).min(codeword.len()))
         } else {
-            prev
+            (prev, 9.min(codeword.len()))
         };
-        let hi = (if s.started { n + 9 } else { 9 }).min(codeword.len());
         let mut len = codeword.len();
-        for l in lo..=hi {
-            if fits(codeword, &pos, s, l) {
+        if lo <= hi {
+            // The bits of the bytes the lengths tried and the byte in hand
+            // take: from the one before the byte nine below it.
+            let base = if s.started { n.saturating_sub(9) } else { 0 };
+            let skipped = &codeword[at..base];
+            let ones: usize = skipped.iter().map(|&b| usize::from(b == 0xFF)).sum();
+            p += 8 * skipped.len() as u32 - ones as u32;
+            at = base;
+            let mut pos = [0; WINDOW];
+            let mut q = p;
+            for (slot, &byte) in pos.iter_mut().zip(&codeword[base..]) {
+                *slot = q;
+                q += if byte == 0xFF { 7 } else { 8 };
+            }
+            if let Some(l) = first_fit(codeword, &pos, base, s, lo, hi) {
                 len = l;
-                break;
             }
         }
         let len = trim_ones(codeword, len, prev);
         lens.push(len as u32);
         prev = len;
     }
+}
+
+/// The bytes whose bits [`first_fit`] takes: from nine below the byte in
+/// hand to eight above it.
+const WINDOW: usize = 18;
+
+/// The least length from `lo` up to `hi` whose bytes of `cw`, followed by
+/// 1 bits, decode every pass up to the one whose registers were `s`, if
+/// any; `pos` has the least significant bit of each byte from `base`, as a
+/// power of two below one. Only lengths within eight bytes of the byte the
+/// encoder held are asked about, which keeps every term inside 128 bits.
+///
+/// Above the bytes already output, the encoder held the interval
+/// [B x 2^f + C, B x 2^f + C + A), in units of the byte in hand's least
+/// significant bit, 2^-(pn + f), with which the register C's bit (27 - ct)
+/// lines up. A length fits where the room from its value, the 1 bits after
+/// it included, up to the top is at least 0 and less than A. For lengths
+/// up to the byte in hand, the bytes from the length to it count toward
+/// the top, and a length one more takes one of them away. For lengths past
+/// it, the bytes from it to the length count against the value, all in
+/// units of the last one's least significant bit, which scales the room
+/// and A alike, and a length one more adds one.
+#[expect(
+    clippy::needless_range_loop,
+    reason = "a length indexes the window of bits as well as the codeword"
+)]
+fn first_fit(
+    cw: &[u8],
+    pos: &[u32; WINDOW],
+    base: usize,
+    s: &Snapshot,
+    lo: usize,
+    hi: usize,
+) -> Option<usize> {
+    let bit = |i: usize| pos[i - base];
+    // The byte in hand: index n, least significant bit at 2^-pn. Before the
+    // first byte, the encoder holds a byte before the codeword's, at 2^0,
+    // and no byte of the codeword counts toward the top.
+    let (n, pn) = if s.started {
+        let n = s.out as usize;
+        let pn = if n == 0 {
+            8
+        } else {
+            bit(n - 1) + if cw[n - 1] == 0xFF { 7 } else { 8 }
+        };
+        (n, pn)
+    } else {
+        (0, 0)
+    };
+    let f = 27 - s.ct;
+    let z = pn + f;
+    let top = (i128::from(s.b) << f) + i128::from(s.c) + i128::from(s.a);
+    let width = i128::from(s.a);
+    if lo <= n.min(hi) {
+        // The bytes from the length up to the one in hand, toward the top.
+        let mut held: i128 = (lo..n).map(|i| i128::from(cw[i]) << (z - bit(i))).sum();
+        for len in lo..=n.min(hi) {
+            let last = if len == 0 { 0 } else { bit(len - 1) };
+            let room = top + held - (1i128 << (z - last));
+            if (0..width).contains(&room) {
+                return Some(len);
+            }
+            if len < n {
+                held -= i128::from(cw[len]) << (z - bit(len));
+            }
+        }
+    }
+    let from = lo.max(n + 1);
+    if from <= hi {
+        let y = z.max(bit(hi - 1));
+        let (top, width) = (top << (y - z), width << (y - z));
+        // The bytes from the one in hand up to the length, against it.
+        let mut value: i128 = (n..from).map(|i| i128::from(cw[i]) << (y - bit(i))).sum();
+        for len in from..=hi {
+            let room = top - value - (1i128 << (y - bit(len - 1)));
+            if (0..width).contains(&room) {
+                return Some(len);
+            }
+            if len < hi {
+                value += i128::from(cw[len]) << (y - bit(len));
+            }
+        }
+    }
+    None
 }
 
 /// `len` less the bytes at its end, down to `floor`, that hold 1 bits
@@ -384,55 +475,90 @@ fn trim_ones(cw: &[u8], mut len: usize, floor: usize) -> usize {
     len
 }
 
-/// Whether the first `len` bytes of `cw`, followed by 1 bits, decode every
-/// pass up to the one whose registers were `s`. Only lengths within eight
-/// bytes of the byte the encoder held are asked about, which keeps every
-/// term inside 128 bits.
-fn fits(cw: &[u8], pos: &[u32], s: &Snapshot, len: usize) -> bool {
-    // The byte in hand: index n, least significant bit at 2^-pn. Before the
-    // first byte, the encoder holds a byte before the codeword's, at 2^0.
-    let (n, pn) = if s.started {
-        let n = s.out as usize;
-        let pn = if n == 0 {
-            8
-        } else {
-            pos[n - 1] + if cw[n - 1] == 0xFF { 7 } else { 8 }
-        };
-        (n as isize, pn)
-    } else {
-        (-1, 0)
-    };
-    // The register C's bit (27 - ct) lines up with the byte in hand's least
-    // significant bit, so the interval, above the bytes already output, is
-    // [B x 2^f + C, B x 2^f + C + A) in units of 2^-(pn + f).
-    let f = 27 - s.ct;
-    let top = (u128::from(s.b) << f) + u128::from(s.c) + u128::from(s.a);
-    let last = if len == 0 { 0 } else { pos[len - 1] };
-    // Everything in units of 2^-z.
-    let z = (pn + f).max(last);
-    let at = |i: usize| -> i128 { i128::from(cw[i]) << (z - pos[i]) };
-    let start = (n.max(0) as usize).min(len);
-    // Room = top - value: the bytes from `start` up to the one in hand count
-    // toward the top, those from `start` up to `len` against the value.
-    let mut room: i128 = (top << (z - pn - f)) as i128;
-    if n >= 0 {
-        for i in start..n as usize {
-            room += at(i);
-        }
-    }
-    for i in start..len {
-        room -= at(i);
-    }
-    room -= 1i128 << (z - last);
-    let width = (i128::from(s.a)) << (z - pn - f);
-    (0..width).contains(&room)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tier1::mq::{Context, Mq};
     use proptest::prelude::*;
+
+    /// Whether the first `len` bytes of `cw`, followed by 1 bits, decode every
+    /// pass up to the one whose registers were `s`. Only lengths within eight
+    /// bytes of the byte the encoder held are asked about, which keeps every
+    /// term inside 128 bits.
+    fn fits(cw: &[u8], pos: &[u32], s: &Snapshot, len: usize) -> bool {
+        // The byte in hand: index n, least significant bit at 2^-pn. Before the
+        // first byte, the encoder holds a byte before the codeword's, at 2^0.
+        let (n, pn) = if s.started {
+            let n = s.out as usize;
+            let pn = if n == 0 {
+                8
+            } else {
+                pos[n - 1] + if cw[n - 1] == 0xFF { 7 } else { 8 }
+            };
+            (n as isize, pn)
+        } else {
+            (-1, 0)
+        };
+        // The register C's bit (27 - ct) lines up with the byte in hand's least
+        // significant bit, so the interval, above the bytes already output, is
+        // [B x 2^f + C, B x 2^f + C + A) in units of 2^-(pn + f).
+        let f = 27 - s.ct;
+        let top = (u128::from(s.b) << f) + u128::from(s.c) + u128::from(s.a);
+        let last = if len == 0 { 0 } else { pos[len - 1] };
+        // Everything in units of 2^-z.
+        let z = (pn + f).max(last);
+        let at = |i: usize| -> i128 { i128::from(cw[i]) << (z - pos[i]) };
+        let start = (n.max(0) as usize).min(len);
+        // Room = top - value: the bytes from `start` up to the one in hand count
+        // toward the top, those from `start` up to `len` against the value.
+        let mut room: i128 = (top << (z - pn - f)) as i128;
+        if n >= 0 {
+            for i in start..n as usize {
+                room += at(i);
+            }
+        }
+        for i in start..len {
+            room -= at(i);
+        }
+        room -= 1i128 << (z - last);
+        let width = (i128::from(s.a)) << (z - pn - f);
+        (0..width).contains(&room)
+    }
+
+    /// The lengths [`pass_lengths`] finds, as it found them before it
+    /// counted the bits of a window of bytes and took the room of each
+    /// length from the last: every length from the least asked about
+    /// through [`fits`] in turn.
+    fn pass_lengths_plain(codeword: &[u8], snaps: &[Snapshot]) -> Vec<u32> {
+        let mut lens = Vec::new();
+        let mut pos = Vec::with_capacity(codeword.len());
+        let mut p = 8u32;
+        for &byte in codeword {
+            pos.push(p);
+            p += if byte == 0xFF { 7 } else { 8 };
+        }
+        let mut prev = 0usize;
+        for s in snaps {
+            let n = s.out as usize;
+            let lo = if s.started {
+                prev.max(n.saturating_sub(8))
+            } else {
+                prev
+            };
+            let hi = (if s.started { n + 9 } else { 9 }).min(codeword.len());
+            let mut len = codeword.len();
+            for l in lo..=hi {
+                if fits(codeword, &pos, s, l) {
+                    len = l;
+                    break;
+                }
+            }
+            let len = trim_ones(codeword, len, prev);
+            lens.push(len as u32);
+            prev = len;
+        }
+        lens
+    }
 
     /// Encodes `symbols` in contexts, a snapshot after each run of
     /// `run` symbols, giving the codeword and the snapshots.
@@ -565,6 +691,39 @@ mod tests {
     }
 
     proptest! {
+        /// The lengths found from a window of bytes are those the plain
+        /// search finds, for passes of every length and codewords with
+        /// runs of 0xFF and 0x7F in them: some of the symbols are chosen to
+        /// take the upper sub-interval, which leaves the codeword running
+        /// on in 1 bits.
+        #[test]
+        fn pass_lengths_are_the_plain_search(
+            symbols in proptest::collection::vec((0usize..4, proptest::bool::weighted(0.3)), 1..3000),
+            run in 1usize..120,
+            upper in 0usize..5,
+        ) {
+            let mut out = Vec::new();
+            let mut enc = MqEncoder::new(&out);
+            let mut cx = [0u8, 3 << 1, 46 << 1, 4 << 1].map(Cx::of);
+            let mut snaps = Vec::new();
+            for (i, &(k, d)) in symbols.iter().enumerate() {
+                let d = if i % 4 < upper {
+                    let c = &cx[k];
+                    c.mps() ^ u32::from(enc.a - c.qe() < c.qe())
+                } else {
+                    u32::from(d)
+                };
+                enc.encode(&mut out, &mut cx[k], d);
+                if (i + 1) % run == 0 || i + 1 == symbols.len() {
+                    snaps.push(enc.snapshot(&out));
+                }
+            }
+            enc.flush(&mut out);
+            let mut lens = Vec::new();
+            pass_lengths(&out, &snaps, &mut lens);
+            prop_assert_eq!(lens, pass_lengths_plain(&out, &snaps));
+        }
+
         #[test]
         fn each_pass_decodes_from_its_length_and_no_shorter(
             symbols in proptest::collection::vec((0usize..4, proptest::bool::weighted(0.3)), 1..2000),

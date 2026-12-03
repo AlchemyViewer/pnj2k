@@ -678,6 +678,62 @@ proptest! {
     }
 }
 
+/// A plain model of the samples of a block in the order of the scan: for
+/// each word, its 64 samples and the map of their signs.
+fn scan_plain<M: Magnitude>(data: &[M], w: usize, h: usize) -> Vec<(Vec<M>, u64)> {
+    let mut words = Vec::new();
+    for s in 0..h.div_ceil(4) {
+        for g in 0..w.div_ceil(GROUP) {
+            let (mut word, mut signs) = (vec![M::default(); 64], 0);
+            for r in 0..4 {
+                for x in 0..GROUP {
+                    let (y, x0) = (4 * s + r, GROUP * g + x);
+                    if y < h && x0 < w {
+                        word[4 * x + r] = data[y * w + x0];
+                        signs |= u64::from(data[y * w + x0].sign()) << (4 * x + r);
+                    }
+                }
+            }
+            words.push((word, signs));
+        }
+    }
+    words
+}
+
+/// Takes `data` into the order of the scan at every level, into a buffer
+/// that holds what a block before left there, and checks it against
+/// [`scan_plain`].
+fn takes_as_plain<M: Magnitude + std::fmt::Debug + PartialEq>(
+    data: &[M],
+    w: usize,
+    h: usize,
+    stale: M,
+) {
+    let want = scan_plain(data, w, h);
+    let (stripes, groups) = (h.div_ceil(4), w.div_ceil(GROUP));
+    let pitch = groups + 2;
+    for level in levels() {
+        let mut scan = vec![stale; 64 * stripes * groups];
+        let (mut neg, mut inside) = ([0; MAP], [0; MAP]);
+        dispatch!(level, simd => take(simd, data, w, h, &mut scan, &mut neg, &mut inside));
+        for (i, (word, signs)) in want.iter().enumerate() {
+            let (s, g) = (i / groups, i % groups);
+            let k = at((s + 1) * pitch + g + 1);
+            assert_eq!(
+                &scan[64 * i..64 * i + 64],
+                word.as_slice(),
+                "{w}x{h} word {i} at {level:?}"
+            );
+            assert_eq!(neg[k], *signs, "{w}x{h} word {i} at {level:?}");
+            let has = (0..64).fold(0, |m, p| {
+                let (x, y) = (GROUP * g + p / 4, 4 * s + p % 4);
+                m | u64::from(x < w && y < h) << p
+            });
+            assert_eq!(inside[k], has, "{w}x{h} word {i} at {level:?}");
+        }
+    }
+}
+
 /// A small xorshift generator for the tests below.
 struct Rng(u64);
 
@@ -687,6 +743,28 @@ impl Rng {
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
+    }
+}
+
+/// A block's samples go into the order of the scan as a plain loop puts
+/// them, in whole words and part ones, in 32 bits and in 64.
+#[test]
+fn samples_take_the_order_of_the_scan() {
+    let mut rng = Rng(99);
+    for (w, h) in [
+        (64, 64),
+        (16, 4),
+        (48, 9),
+        (37, 23),
+        (1, 1),
+        (5, 70),
+        (1024, 4),
+        (4, 1024),
+    ] {
+        let narrow: Vec<u32> = (0..w * h).map(|_| rng.next() as u32).collect();
+        takes_as_plain(&narrow, w, h, 0xDEAD_BEEF);
+        let wide: Vec<u64> = (0..w * h).map(|_| rng.next()).collect();
+        takes_as_plain(&wide, w, h, 0xDEAD_BEEF);
     }
 }
 
