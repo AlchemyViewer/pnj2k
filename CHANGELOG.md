@@ -128,6 +128,12 @@ as written.
   on: one that ends inside a packet header, or between one and its EPH
   marker, as a decode reads the packet; one that ends inside a
   tile-part's Nppm as the codestream is parsed.
+- A tile whose packets follow RPCL or PCRL over a component sampled
+  other than a power of two apart, which T.800 B.12.1.3 and B.12.1.4 do
+  not allow, is read in the order B.12 gives all the same and warned of
+  as a decode reads it (`Warning::ProgressionSampling`; in C,
+  `PNJ2K_WARNING_OTHER`, its message naming it), which strict mode
+  fails on.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or

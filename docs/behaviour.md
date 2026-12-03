@@ -313,6 +313,16 @@ In lenient mode:
   its start, an end component not past its start, or no layer) gives the
   packets its bounds cover in the tile, if any, in a main or tile-part
   header alike (`Warning::InvalidSegment`).
+- **RPCL and PCRL over other sampling.** B.12.1.3 and B.12.1.4 have
+  XRsiz and YRsiz powers of two for each component of an RPCL or PCRL
+  progression. A tile whose packets follow either order over a
+  component sampled otherwise apart, on either axis, is read in the
+  order B.12's loops give all the same, and warned of as a decode sets
+  out to read its packets (`Warning::ProgressionSampling`, which names
+  the tile). The order is the coding style's where no POC gives the tile
+  volumes, and otherwise each volume's over the components it covers,
+  as far as the volumes the walk takes. CPRL, which B.12.1.5 does not
+  restrict, is not warned of.
 
 ### Profiles
 

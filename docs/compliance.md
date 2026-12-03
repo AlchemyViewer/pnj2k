@@ -365,6 +365,21 @@ cut in both modes; and `a_ppm_segment_ending_inside_an_nppm_is_reported`,
 in `crates/pnj2k/src/codestream/tests.rs`, cuts two tile-parts' PPM
 series after each of its bytes and parses each in both modes.
 
+## Position orders in strict mode
+
+T.800 B.12.1.3 has XRsiz and YRsiz powers of two for each component of
+an RPCL progression ("must"), and B.12.1.4 of a PCRL one ("shall").
+The encoder refuses other parameters (below), and a decode warns of a
+tile whose packets follow either order over a component sampled
+otherwise (`Warning::ProgressionSampling`), so strict mode refuses it:
+the coding style's order where no POC gives the tile volumes, and each
+volume's order over the components it covers otherwise. CPRL, which
+B.12.1.5 leaves unrestricted, is not warned of.
+`position_orders_need_sampling_by_powers_of_two`, in
+`crates/pnj2k/src/tier2/mod.rs`, decodes each order over a component
+sampled 3 or 6 apart, and under POC volumes over one component or both,
+in both modes.
+
 ## Encoder
 
 The informative Annex D defines encoder compliance by successful decoding

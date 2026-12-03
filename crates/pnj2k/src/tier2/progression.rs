@@ -14,8 +14,35 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::{ControlFlow, Range};
 
-use crate::codestream::{Poc, Progression, Rect};
+use crate::codestream::{Component, Poc, Progression, Rect};
 use crate::tile::{Tile, TileComp};
+
+/// Whether a progression a tile's packets follow is RPCL or PCRL over a
+/// component whose samples are not a power of two apart on either axis
+/// (XRsiz, YRsiz), which T.800 B.12.1.3 ("must") and B.12.1.4 ("shall")
+/// do not allow. The progressions are `order` over every component where
+/// `pocs` gives no volume, and otherwise the order of each of the first
+/// `max_volumes` volumes, those a walk takes, over the components it
+/// covers: a POC sets the coding style's order aside (A.6.6).
+pub(crate) fn position_order_off_powers_of_two(
+    components: &[Component],
+    order: Progression,
+    pocs: &[Poc],
+    max_volumes: usize,
+) -> bool {
+    let position = |order| matches!(order, Progression::Rpcl | Progression::Pcrl);
+    let off = |c: &Component| !c.dx.is_power_of_two() || !c.dy.is_power_of_two();
+    if pocs.is_empty() {
+        return position(order) && components.iter().any(off);
+    }
+    pocs.iter().take(max_volumes).any(|v| {
+        let end = usize::from(v.comp_end).min(components.len());
+        position(v.progression)
+            && components
+                .get(usize::from(v.comp_start)..end)
+                .is_some_and(|covered| covered.iter().any(off))
+    })
+}
 
 /// A packet: one layer of one precinct of one resolution of one component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

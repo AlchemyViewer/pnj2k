@@ -377,6 +377,18 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
+    /// A tile's packets follow RPCL or PCRL over a component whose samples
+    /// are not a power of two apart on either axis (XRsiz or YRsiz).
+    ///
+    /// T.800 B.12.1.3 and B.12.1.4 have both powers of two for each
+    /// component of either order. The order is the coding style's where
+    /// no POC gives the tile volumes, and otherwise a volume's over the
+    /// components it covers. The packets are read in the order B.12's loops
+    /// give all the same.
+    ProgressionSampling {
+        /// The tile.
+        tile: u32,
+    },
     /// A codestream has HT code-blocks but does not declare itself an HTJ2K
     /// one.
     ///
@@ -572,6 +584,10 @@ impl fmt::Display for Warning {
             Warning::TooManyVolumes { tile } => {
                 write!(f, "more progression volumes than the limit in tile {tile}")
             }
+            Warning::ProgressionSampling { tile } => write!(
+                f,
+                "RPCL or PCRL over a component not sampled a power of two apart in tile {tile} (T.800 B.12.1.3, B.12.1.4)"
+            ),
             Warning::ProfileRestriction {
                 profile,
                 restriction,

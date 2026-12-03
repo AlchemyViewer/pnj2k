@@ -596,6 +596,18 @@ pub(crate) fn read(
     if p.pocs.len() > max_volumes {
         w.push(Warning::TooManyVolumes { tile: t })?;
     }
+    // RPCL and PCRL step through the reference grid by each component's
+    // sample separations, which they hold to powers of two (B.12.1.3,
+    // B.12.1.4); the walk follows B.12's loops whatever they are.
+    let components = &cs.siz.components;
+    if progression::position_order_off_powers_of_two(
+        components,
+        p.progression,
+        &p.pocs,
+        max_volumes,
+    ) {
+        w.push(Warning::ProgressionSampling { tile: t })?;
+    }
     let mut r = Reader {
         cs,
         data,
@@ -2736,6 +2748,82 @@ mod tests {
         let strict = read_with(&build(3), Mode::Strict, 3);
         assert_eq!(strict, Err(Error::Strict(past)));
         read_with(&build(3), Mode::Strict, 4).unwrap();
+    }
+
+    /// A 16x8 image of two components, the second sampled `dx` apart
+    /// across and `dy` down, in one layer with no levels, its COD giving
+    /// progression `order` and a POC, where `volumes` names any, those
+    /// volumes: each its first component, the component it ends before and
+    /// its order. Every packet is empty.
+    fn sampled(dx: u8, dy: u8, order: u8, volumes: &[(u8, u8, u8)]) -> Vec<u8> {
+        let mut b = vec![0xFF, 0x4F];
+        let mut siz = vec![0, 0];
+        for v in [16u32, 8, 0, 0, 16, 8, 0, 0] {
+            siz.extend_from_slice(&v.to_be_bytes());
+        }
+        siz.extend_from_slice(&[0, 2, 7, 1, 1, 7, dx, dy]);
+        segment(&mut b, 0xFF51, &siz);
+        segment(&mut b, 0xFF52, &[0, order, 0, 1, 0, 0, 4, 4, 0, 1]);
+        segment(&mut b, 0xFF5C, &[0x40, 8 << 3]);
+        if !volumes.is_empty() {
+            let mut body = Vec::new();
+            for &(first, end, order) in volumes {
+                body.extend_from_slice(&[0, first, 0, 1, 33, end, order]);
+            }
+            segment(&mut b, 0xFF5F, &body);
+        }
+        tile_part(&mut b, 0, 1, &[], &[0, 0], 0);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        b
+    }
+
+    /// T.800 B.12.1.3 has XRsiz and YRsiz powers of two for each component
+    /// RPCL orders ("must"), and B.12.1.4 for PCRL ("shall"): a tile whose
+    /// packets follow either over a component sampled otherwise is warned
+    /// of, which fails strict mode, and read all the same. The order is
+    /// COD's where no POC gives volumes, and otherwise each volume's over
+    /// its components. CPRL (B.12.1.5) has no such rule.
+    #[test]
+    fn position_orders_need_sampling_by_powers_of_two() {
+        use crate::{Codestream, DecodeRequest, Decoder, Mode};
+        let (lrcp, rlcp, rpcl, pcrl, cprl) = (0, 1, 2, 3, 4);
+        let warned = Warning::ProgressionSampling { tile: 0 };
+        for (dx, dy, order, volumes, warns) in [
+            (3, 1, rpcl, &[][..], true),
+            (1, 3, rpcl, &[], true),
+            (3, 1, pcrl, &[], true),
+            (6, 1, pcrl, &[], true),
+            (3, 3, cprl, &[], false),
+            (3, 3, lrcp, &[], false),
+            (3, 3, rlcp, &[], false),
+            (2, 4, rpcl, &[], false),
+            (2, 4, pcrl, &[], false),
+            // A volume over the second component, or both.
+            (3, 1, lrcp, &[(0, 1, lrcp), (1, 2, pcrl)], true),
+            (3, 1, lrcp, &[(0, 2, rpcl)], true),
+            // A CEpoc of 0 is 256, past the last component.
+            (3, 1, lrcp, &[(0, 0, rpcl)], true),
+            // Over the first alone, or under a POC that sets COD's aside.
+            (3, 1, lrcp, &[(0, 1, rpcl), (1, 2, cprl)], false),
+            (3, 1, rpcl, &[(0, 2, lrcp)], false),
+        ] {
+            let b = sampled(dx, dy, order, volumes);
+            let what = format!("{dx}x{dy}, order {order}, volumes {volumes:?}");
+            let decode = |mode| {
+                let cs = Codestream::parse(&b, mode).unwrap();
+                assert_eq!(cs.warnings(), [], "{what}");
+                Decoder::new().decode_planes(&cs, &b, &DecodeRequest::new())
+            };
+            let lenient = decode(Mode::Lenient).unwrap();
+            let strict = decode(Mode::Strict);
+            if warns {
+                assert_eq!(lenient.warnings(), std::slice::from_ref(&warned), "{what}");
+                assert_eq!(strict.err(), Some(Error::Strict(warned.clone())), "{what}");
+            } else {
+                assert_eq!(lenient.warnings(), [], "{what}");
+                assert_eq!(strict.unwrap().warnings(), [], "{what}");
+            }
+        }
     }
 
     /// PPT's headers run through the tile: where they run out before its
