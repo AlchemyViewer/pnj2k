@@ -452,6 +452,15 @@ In lenient mode:
   short only where it begins in the data, with its SOP marker segment or
   bodies; B.11 drops one that lies wholly past the data whole, its header
   too (see **Packed headers**).
+- **Packet data left over.** A tile's tile-parts hold its packets
+  (B.11). Once a codestream whole has given a tile's packets, or every
+  one its data and packed headers hold, the bytes of its tile-parts'
+  data that no packet takes are ignored and warned of, at the first
+  (`Warning::TrailingPacketData`): bytes after a tile-part's last packet
+  that its length counts, and the data of a tile-part whose packets'
+  headers PPM or PPT does not hold. A decode that discards levels warns
+  of them only where it reads to the tile's last packet, and none does
+  for a tile whose walk takes fewer volumes than its POC segments give.
 - **EPH markers.** A missing EPH marker that the coding style promises is
   read past (`Warning::MissingEph`). Where the data ends where the marker
   would be, that is truncation instead. SOP marker segments are optional,

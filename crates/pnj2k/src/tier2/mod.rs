@@ -341,6 +341,13 @@ pub(crate) struct Resume {
     /// reads so far have given the first packet past the last it counts:
     /// how many warnings came before that packet.
     stops: [Option<u32>; MOST_LEVELS],
+    /// The first byte of tile-part data the reads so far left behind them
+    /// unread ([`Reader::unread`]).
+    unread: Option<usize>,
+    /// Where the walk ended, a tile-part and a byte in its data, where the
+    /// reads so far gave every packet with no damage: what a tile-part
+    /// holds past it is no packet's.
+    walked: Option<(usize, usize)>,
 }
 
 impl Resume {
@@ -573,6 +580,13 @@ struct Reader<'a, 'w> {
     /// Where a resumable read finds that reads for decodes discarding
     /// levels stop.
     stops: Option<&'w mut Stops>,
+    /// Whether the walk stopped at a packet of which the tile's data and
+    /// packed headers hold nothing: in a codestream whole, the packets
+    /// left are dropped (T.800 B.11).
+    drained: bool,
+    /// The first byte of a tile-part's data that a move to the next left
+    /// unread, its packed headers (PPM) run out first.
+    unread: Option<usize>,
 }
 
 /// Reads tile `t`'s packets from `data` into `tile`'s code-blocks, keeping
@@ -634,6 +648,7 @@ pub(crate) fn read(
         packed_pos: 0,
     };
     let (mut lost, mut passed, mut counted) = (false, 0, None);
+    let mut unread = None;
     let mut stops = None;
     if let Some(r) = resume.as_deref_mut() {
         let ppt = ct.ppt.iter().map(|(_, range)| range);
@@ -657,9 +672,19 @@ pub(crate) fn read(
         let limit = cs.limits.max_layout_bytes;
         limits::check("layout bytes across tiles", s.held_total, limit)?;
         if r.done {
+            // Once the codestream is whole, the data its tile-parts hold
+            // past a walk that gave every packet of a prefix, which a read
+            // of it whole warns of.
+            if let Some((part, pos)) = r.walked.filter(|_| !cs.truncated)
+                && let Some(offset) = trailing_at(&s.parts, part, pos, r.unread)
+            {
+                w.push(Warning::TrailingPacketData { offset })?;
+                r.warnings = w.len();
+            }
             return Ok(());
         }
         r.undo(tile);
+        unread = r.unread;
         w.truncate(r.warnings);
         stops = Stops::new(tile, p.layers, &mut r.stops);
         (lost, passed) = (r.lost, r.passed);
@@ -719,7 +744,8 @@ pub(crate) fn read(
     }
     // The walk takes no more volumes than the limit allows.
     let max_volumes = usize::try_from(cs.limits.max_progression_volumes).unwrap_or(usize::MAX);
-    if p.pocs.len() > max_volumes {
+    let limited = p.pocs.len() > max_volumes;
+    if limited {
         w.push(Warning::TooManyVolumes { tile: t })?;
     }
     // RPCL and PCRL step through the reference grid by each component's
@@ -769,6 +795,8 @@ pub(crate) fn read(
             .filter(|_| resume.is_none())
             .map(|reduce| packets_up_to(tile, reduce, p.layers)),
         stops: stops.as_mut(),
+        drained: false,
+        unread,
     };
     let mut walk = std::mem::take(&mut r.s.walk);
     let mut order = Order::new(
@@ -787,12 +815,19 @@ pub(crate) fn read(
         order.visit(tile, |tile, pkt| r.packet::<false>(pkt, tile))
     };
     r.s.walk = walk;
+    // A walk that takes fewer volumes than the tile's POCs give leaves
+    // their packets' data unread.
+    if (walked.is_continue() || r.drained) && !limited {
+        r.trailing();
+    }
     if let Some(res) = resume {
         if let Some(stops) = &r.stops {
             res.stops = stops.at;
         }
         res.undo.clear();
         res.headers = Some(headers);
+        res.unread = r.unread;
+        res.walked = None;
         res.ppt.clear();
         res.ppt
             .extend(ct.ppt.iter().map(|(_, range)| range.clone()));
@@ -809,6 +844,9 @@ pub(crate) fn read(
             res.contributions = tile.contributions.len();
             res.warnings = r.w.len();
             res.done = walked.is_continue() || r.ended;
+            if walked.is_continue() && !r.ended && !r.lost && !limited {
+                res.walked = Some((r.part, r.pos));
+            }
             res.lost = r.lost;
             res.passed = r.passed;
             res.counted = r.counted;
@@ -867,6 +905,18 @@ fn gather(data: &[u8], ranges: &[std::ops::Range<usize>], s: &mut Scratch) {
     }
 }
 
+/// The first byte of tile-part data that no packet holds, of a tile whose
+/// tile-parts' data `parts` holds, its reading ended at byte `pos` of
+/// tile-part `part` having left `unread` unread before: the rest of that
+/// tile-part's data, or the first of a later one's.
+fn trailing_at(parts: &[Part], part: usize, pos: usize, unread: Option<usize>) -> Option<usize> {
+    let here = parts.get(part).filter(|p| pos < p.end).map(|_| pos);
+    let later = parts
+        .get(part + 1..)
+        .and_then(|p| p.iter().find(|p| p.start < p.end));
+    unread.or(here).or(later.map(|p| p.start))
+}
+
 /// Where in the data the packed headers' byte before `pos` lies, plus one:
 /// the end in the data of packed headers read up to `pos`.
 fn packed_end(from: &[(usize, usize)], pos: usize) -> usize {
@@ -891,6 +941,20 @@ impl Reader<'_, '_> {
     fn note(&mut self, change: Change) {
         if self.logging {
             self.s.log.push(change);
+        }
+    }
+
+    /// Warns of the tile's tile-part data that no packet holds, once its
+    /// reading has given every packet, or every one its data and packed
+    /// headers hold, of a codestream whole: a tile's tile-parts hold its
+    /// packets (T.800 B.11). Damage, which ends or loses the tile's
+    /// reading, is warned of instead.
+    fn trailing(&mut self) {
+        if self.truncated || self.ended || self.lost || self.error.is_some() {
+            return;
+        }
+        if let Some(offset) = trailing_at(&self.s.parts, self.part, self.pos, self.unread) {
+            let _ = self.warn(Warning::TrailingPacketData { offset });
         }
     }
 
@@ -1240,11 +1304,16 @@ impl Reader<'_, '_> {
             if !exhausted {
                 break;
             }
+            // Its PPM headers run out before its data.
+            if self.pos < end && self.unread.is_none() {
+                self.unread = Some(self.pos);
+            }
             if !self.next_part() {
                 // Nothing left: a longer prefix may bring more of this
                 // tile-part, or a tile-part after.
                 let more = !self.s.parts[self.part].whole;
                 let at = more.then(|| self.at());
+                self.drained = true;
                 return self.give_back(tile, pkt, at);
             }
         }
@@ -1253,6 +1322,7 @@ impl Reader<'_, '_> {
             // from this one.
             let more = self.headers == Headers::PerTile && self.truncated;
             let at = more.then(|| self.at());
+            self.drained = true;
             return self.give_back(tile, pkt, at);
         }
         let start = self.at();
@@ -2884,6 +2954,65 @@ mod tests {
             );
             let strict = read_in(&data, Mode::Strict).map(|_| ());
             assert_eq!(strict, Err(Error::Strict(want.clone())), "{want}");
+        }
+    }
+
+    /// A tile's tile-parts hold its packets (T.800 B.11): bytes past the
+    /// last a codestream whole holds of them are no packet's, and warned
+    /// of where the first lies, read over in lenient mode and refused in
+    /// strict. Here four bytes after the tile's last packet, its
+    /// tile-part's length counting them; a tile-part after the one whose
+    /// PPT segment holds every header, its bodies with none; and a
+    /// tile-part with more data than its PPM headers take. A prefix that
+    /// ends there may yet bring the packets, and is not warned of; reading
+    /// resumed from it once the codestream is whole warns as afresh.
+    #[test]
+    fn bytes_past_a_tiles_packets_are_warned_of() {
+        let junk = [0x12, 0x34, 0x56, 0x78];
+        let mut after = header(1, 0, 1, 0);
+        tile_part(
+            &mut after,
+            0,
+            1,
+            &[],
+            &[packet(0x11), junk.to_vec()].concat(),
+            0,
+        );
+        let first = after.len() - 4;
+        after.extend_from_slice(&[0xFF, 0xD9]);
+        // The headers of both layers in the first tile-part's PPT, its
+        // bodies in the second's data, and none for the third.
+        let mut ppt = main_header(1, 0);
+        let mut segment_ppt = Vec::new();
+        segment(&mut segment_ppt, 0xFF61, &[0, 0xE4, 0x00]);
+        tile_part(&mut ppt, 0, 3, &segment_ppt, &[], 0);
+        tile_part(&mut ppt, 1, 3, &[], &[0x11; 4], 0);
+        tile_part(&mut ppt, 2, 3, &[], &junk, 0);
+        let second = ppt.len() - 4;
+        ppt.extend_from_slice(&[0xFF, 0xD9]);
+        // One header, of four bytes, for a tile-part of eight.
+        let mut ppm = ppm_header(&[&[0xE4]]);
+        tile_part(&mut ppm, 0, 1, &[], &[[0x11; 4], junk].concat(), 0);
+        let third = ppm.len() - 4;
+        ppm.extend_from_slice(&[0xFF, 0xD9]);
+        for (data, offset) in [(after, first), (ppt, second), (ppm, third)] {
+            let want = Warning::TrailingPacketData { offset };
+            let (tile, warnings) = read_in(&data, Mode::Lenient).unwrap();
+            assert_eq!(tile.contributions.len(), 1, "{want}");
+            assert_eq!(warnings, std::slice::from_ref(&want));
+            let strict = read_in(&data, Mode::Strict).map(|_| ());
+            assert_eq!(strict, Err(Error::Strict(want.clone())));
+            // Cut before EOC, the codestream may hold more of the tile.
+            let cut = &data[..data.len() - 2];
+            assert_eq!(
+                read_in(cut, Mode::Strict).map(|(_, w)| w),
+                Ok(vec![]),
+                "{want}"
+            );
+            // Read resumably from that prefix on, as afresh.
+            let (resumed, fresh) = resumed_and_fresh(&data, &[cut.len()]);
+            assert_eq!(fresh.1, std::slice::from_ref(&want));
+            assert_eq!(resumed, fresh, "{want}");
         }
     }
 

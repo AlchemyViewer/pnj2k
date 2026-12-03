@@ -346,6 +346,20 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
+    /// A tile-part's packet data holds bytes that no packet of its tile
+    /// takes.
+    ///
+    /// A tile's tile-parts hold its packets (T.800 B.11): these bytes follow
+    /// the last packet a tile-part holds, or fill a later tile-part whose
+    /// packets' headers PPM or PPT does not hold. They are ignored. It is
+    /// found as a decode reads the tile's packets, once the codestream is
+    /// whole, and names the first such byte. A tile whose walk takes fewer
+    /// progression volumes than its POC marker segments give
+    /// ([`Warning::TooManyVolumes`]) is not looked at.
+    TrailingPacketData {
+        /// Where the first of them is.
+        offset: usize,
+    },
     /// An EPH marker the coding style promises is missing after a packet
     /// header.
     ///
@@ -663,6 +677,10 @@ impl fmt::Display for Warning {
             Warning::BadPacketHeader { tile } => {
                 write!(f, "a damaged packet header in tile {tile}")
             }
+            Warning::TrailingPacketData { offset } => write!(
+                f,
+                "tile-part data that no packet takes at byte {offset} (T.800 B.11)"
+            ),
             Warning::MissingEph { tile } => write!(f, "a missing EPH marker in tile {tile}"),
             Warning::MarkerInCodeBlock { tile } => {
                 write!(f, "a marker inside code-block data in tile {tile}")
