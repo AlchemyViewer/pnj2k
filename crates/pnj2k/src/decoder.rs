@@ -504,29 +504,9 @@ pub struct Decoder {
     /// Each component's samples of the tile that a decode gives.
     windows: Vec<Rect>,
     gather: Vec<Contribution>,
-    /// A chain for each component and sample type, each behind a lock: a
-    /// decode over threads has a job of its own synthesise a component,
-    /// and the output thread take the chain up where that job is not
-    /// there.
-    chains16: Vec<Mutex<Chain<i16>>>,
-    chains32: Vec<Mutex<Chain<i32>>>,
-    chains_f: Vec<Mutex<Chain<f32>>>,
-    /// The pipe each component's lines come through, or [`NO_PIPE`], and
-    /// each pipe's component.
-    slots: Vec<u32>,
-    piped: Vec<u32>,
-    /// The pipes of a decode over threads, for each sample type, and the
-    /// output thread's end of each.
-    pipes16: Vec<Pipe<i16>>,
-    pipes32: Vec<Pipe<i32>>,
-    pipes_f: Vec<Pipe<f32>>,
-    taps16: Vec<Tap<i16>>,
-    taps32: Vec<Tap<i32>>,
-    taps_f: Vec<Tap<f32>>,
-    lines16: Vec<Vec<i16>>,
-    lines32: Vec<Vec<i32>>,
-    lines_f: Vec<Vec<f32>>,
-    bytes: Vec<Vec<u8>>,
+    /// What a tile decoded line by line is decoded with: the first band of
+    /// its rows, or all of them.
+    first: BandState,
     /// The bytes the decode under way has counted against the limit
     /// before any tile is decoded whole.
     counted: u64,
@@ -551,28 +531,241 @@ pub struct Decoder {
     estimate: Estimate,
 }
 
-/// What the second band of a tile's rows has of its own where the tile is
-/// decoded in two, as the decoder has for the first, or for a tile decoded
-/// in one: a chain for each component and sample type, the pipes and taps
-/// of the jobs that synthesise its components, and its lines. Beside
-/// them, the samples each band's chains hand out.
+/// What a band of a tile's rows is decoded line by line with, the decoder's
+/// first for a tile decoded in one band and the second's too for one
+/// decoded in two ([`Lower`]).
 #[derive(Default)]
-struct Lower {
+struct BandState {
+    /// A chain for each component and sample type, each behind a lock: a
+    /// decode over threads has a job of its own synthesise a component,
+    /// and the output thread take the chain up where that job is not
+    /// there.
     chains16: Vec<Mutex<Chain<i16>>>,
     chains32: Vec<Mutex<Chain<i32>>>,
     chains_f: Vec<Mutex<Chain<f32>>>,
+    /// The pipe each component's lines come through, or [`NO_PIPE`], and
+    /// each pipe's component.
     slots: Vec<u32>,
     piped: Vec<u32>,
+    /// The pipes of a decode over threads, for each sample type, and the
+    /// output thread's end of each.
     pipes16: Vec<Pipe<i16>>,
     pipes32: Vec<Pipe<i32>>,
     pipes_f: Vec<Pipe<f32>>,
     taps16: Vec<Tap<i16>>,
     taps32: Vec<Tap<i32>>,
     taps_f: Vec<Tap<f32>>,
+    /// Each component's line handed out, of each sample type, and the
+    /// bytes of each channel of a line of pixels.
     lines16: Vec<Vec<i16>>,
     lines32: Vec<Vec<i32>>,
     lines_f: Vec<Vec<f32>>,
     bytes: Vec<Vec<u8>>,
+}
+
+impl BandState {
+    /// Storage kept from earlier decodes. Each chain's lock counts as
+    /// `state_bytes` counts it, whether or not a decode has taken it yet.
+    fn held_bytes(&mut self) -> u64 {
+        use limits::held;
+        fn lines<T>(v: &Vec<Vec<T>>) -> u64 {
+            held(v) + v.iter().map(held).sum::<u64>()
+        }
+        // The band's owner holds the chains, and reads each without taking
+        // its lock.
+        fn chains<T: Lane>(v: &mut Vec<Mutex<Chain<T>>>) -> u64 {
+            held(v)
+                + v.iter_mut()
+                    .map(|c| own(c).held_bytes() + ahead::LOCK_BYTES)
+                    .sum::<u64>()
+        }
+        fn pipes<T: Lane>(pipes: &Vec<Pipe<T>>, taps: &Vec<Tap<T>>) -> u64 {
+            let each = pipes.iter().zip(taps).map(|(p, t)| p.held_bytes(t));
+            held(pipes) + held(taps) + each.sum::<u64>()
+        }
+        chains(&mut self.chains16)
+            + chains(&mut self.chains32)
+            + chains(&mut self.chains_f)
+            + held(&self.slots)
+            + held(&self.piped)
+            + pipes(&self.pipes16, &self.taps16)
+            + pipes(&self.pipes32, &self.taps32)
+            + pipes(&self.pipes_f, &self.taps_f)
+            + lines(&self.lines16)
+            + lines(&self.lines32)
+            + lines(&self.lines_f)
+            + lines(&self.bytes)
+    }
+
+    /// Makes ready for a tile of `n` components: a chain and a line of
+    /// each sample type for each, no component's lines coming through a
+    /// pipe until one is laid for it, and a line of bytes for each channel.
+    fn ready(&mut self, n: usize) -> Result<(), Error> {
+        grow(&mut self.chains16, n, Mutex::default)?;
+        grow(&mut self.chains32, n, Mutex::default)?;
+        grow(&mut self.chains_f, n, Mutex::default)?;
+        clear_for(&mut self.slots, n)?;
+        self.slots.resize(n, NO_PIPE);
+        self.piped.clear();
+        grow(&mut self.lines16, n, Vec::new)?;
+        grow(&mut self.lines32, n, Vec::new)?;
+        grow(&mut self.lines_f, n, Vec::new)?;
+        grow(&mut self.bytes, MAX_CHANNELS, Vec::new)
+    }
+
+    /// Lays component `c`'s chain of `path` out for `s`, giving the samples
+    /// it hands out.
+    fn lay(&mut self, c: usize, path: Path, s: &Setup<'_>) -> Result<Rect, Error> {
+        match path {
+            Path::Rev16 => lay_chain(&mut self.chains16[c], s, &pipeline::REV_I16, false),
+            Path::Irr16 => lay_chain(&mut self.chains16[c], s, &pipeline::IRR_I16, true),
+            Path::Rev32 => lay_chain(&mut self.chains32[c], s, &pipeline::REV_I32, false),
+            Path::Irr32 => lay_chain(&mut self.chains_f[c], s, &pipeline::IRR_F32, false),
+            Path::Deep => unreachable!("deep tile-components are decoded whole"),
+        }
+    }
+
+    /// Gives the strips of component `c`'s chain of `path` feeds in
+    /// `ahead`, from feed `first` of its sample type on ([`Chain::feed`]).
+    fn feed(&mut self, c: usize, path: Path, ahead: &mut Ahead, first: u32) -> Result<(), Error> {
+        match path {
+            Path::Rev16 => own(&mut self.chains16[c]).feed(ahead, &pipeline::REV_I16, first),
+            Path::Irr16 => own(&mut self.chains16[c]).feed(ahead, &pipeline::IRR_I16, first),
+            Path::Rev32 => own(&mut self.chains32[c]).feed(ahead, &pipeline::REV_I32, first),
+            Path::Irr32 => own(&mut self.chains_f[c]).feed(ahead, &pipeline::IRR_F32, first),
+            Path::Deep => unreachable!("deep tile-components are decoded whole"),
+        }
+    }
+
+    /// Lays `count` pipes for the jobs that synthesise a component each:
+    /// for the first of `comps`, in order, with lines to give, each of
+    /// `paths` handing out `windows`.
+    fn lay_pipes(
+        &mut self,
+        count: usize,
+        comps: impl Iterator<Item = usize>,
+        paths: &[Path],
+        windows: &[Rect],
+    ) -> Result<(), Error> {
+        clear_for(&mut self.piped, count)?;
+        grow(&mut self.pipes16, count, Pipe::default)?;
+        grow(&mut self.pipes32, count, Pipe::default)?;
+        grow(&mut self.pipes_f, count, Pipe::default)?;
+        grow(&mut self.taps16, count, Tap::default)?;
+        grow(&mut self.taps32, count, Tap::default)?;
+        grow(&mut self.taps_f, count, Tap::default)?;
+        for c in comps {
+            let h = self.piped.len();
+            if h == count {
+                break;
+            }
+            let window = windows[c];
+            if window.is_empty() {
+                continue;
+            }
+            let lines = window.y0..window.y1;
+            let width = window.width() as usize;
+            match paths[c] {
+                Path::Rev16 | Path::Irr16 => self.pipes16[h].lay(&mut self.taps16[h], lines, width),
+                Path::Rev32 => self.pipes32[h].lay(&mut self.taps32[h], lines, width),
+                Path::Irr32 => self.pipes_f[h].lay(&mut self.taps_f[h], lines, width),
+                Path::Deep => unreachable!("deep tile-components are decoded whole"),
+            }?;
+            self.slots[c] = h as u32;
+            self.piped.push(c as u32);
+        }
+        Ok(())
+    }
+
+    /// The band as the jobs of a tile's decode take it: what the output's
+    /// job pulls the band's lines through, each component of `paths`
+    /// handing out `windows`, and what each job that synthesises a
+    /// component reads.
+    fn split<'d>(
+        &'d mut self,
+        level: Level,
+        paths: &'d [Path],
+        windows: &'d [Rect],
+    ) -> (Parts<'d>, Helpers<'d>) {
+        let helpers = Helpers {
+            chains16: &self.chains16,
+            chains32: &self.chains32,
+            chains_f: &self.chains_f,
+            pipes16: &self.pipes16,
+            pipes32: &self.pipes32,
+            pipes_f: &self.pipes_f,
+            piped: &self.piped,
+        };
+        let parts = Parts {
+            level,
+            chains16: helpers.chains16,
+            chains32: helpers.chains32,
+            chains_f: helpers.chains_f,
+            slots: &self.slots,
+            pipes16: helpers.pipes16,
+            pipes32: helpers.pipes32,
+            pipes_f: helpers.pipes_f,
+            taps16: &mut self.taps16,
+            taps32: &mut self.taps32,
+            taps_f: &mut self.taps_f,
+            lines16: &mut self.lines16,
+            lines32: &mut self.lines32,
+            lines_f: &mut self.lines_f,
+            bytes: &mut self.bytes,
+            paths,
+            windows,
+        };
+        (parts, helpers)
+    }
+}
+
+/// What the jobs that synthesise a band's components read: its chains,
+/// its pipes and each pipe's component.
+#[derive(Clone, Copy)]
+struct Helpers<'d> {
+    chains16: &'d [Mutex<Chain<i16>>],
+    chains32: &'d [Mutex<Chain<i32>>],
+    chains_f: &'d [Mutex<Chain<f32>>],
+    pipes16: &'d [Pipe<i16>],
+    pipes32: &'d [Pipe<i32>],
+    pipes_f: &'d [Pipe<f32>],
+    piped: &'d [u32],
+}
+
+impl Helpers<'_> {
+    /// Synthesises into pipe `h` the component of `paths` it was laid for,
+    /// where it was laid for one.
+    fn help(&self, h: usize, paths: &[Path], crew: &mut Crew<'_>) {
+        let Some(&c) = self.piped.get(h) else {
+            return;
+        };
+        let c = c as usize;
+        match paths[c] {
+            Path::Rev16 => self.pipes16[h].help(&self.chains16[c], &pipeline::REV_I16, crew),
+            Path::Irr16 => self.pipes16[h].help(&self.chains16[c], &pipeline::IRR_I16, crew),
+            Path::Rev32 => self.pipes32[h].help(&self.chains32[c], &pipeline::REV_I32, crew),
+            Path::Irr32 => self.pipes_f[h].help(&self.chains_f[c], &pipeline::IRR_F32, crew),
+            Path::Deep => {}
+        }
+    }
+
+    /// The pipes laid, which end when it is dropped ([`Closing`]).
+    fn closing(&self) -> Closing<'_> {
+        let laid = self.piped.len();
+        Closing {
+            pipes16: &self.pipes16[..laid],
+            pipes32: &self.pipes32[..laid],
+            pipes_f: &self.pipes_f[..laid],
+        }
+    }
+}
+
+/// What the second band of a tile's rows has of its own where the tile is
+/// decoded in two, as the decoder has for the first, and the samples each
+/// band's chains hand out.
+#[derive(Default)]
+struct Lower {
+    band: BandState,
     /// The samples each component's chain hands out: the second band's,
     /// and the first band's above them.
     windows: Vec<Rect>,
@@ -847,21 +1040,7 @@ impl Default for Decoder {
             paths: Vec::new(),
             windows: Vec::new(),
             gather: Vec::new(),
-            chains16: Vec::new(),
-            chains32: Vec::new(),
-            chains_f: Vec::new(),
-            slots: Vec::new(),
-            piped: Vec::new(),
-            pipes16: Vec::new(),
-            pipes32: Vec::new(),
-            pipes_f: Vec::new(),
-            taps16: Vec::new(),
-            taps32: Vec::new(),
-            taps_f: Vec::new(),
-            lines16: Vec::new(),
-            lines32: Vec::new(),
-            lines_f: Vec::new(),
-            bytes: Vec::new(),
+            first: BandState::default(),
             counted: 0,
             ahead: Ahead::default(),
             beside: Vec::new(),
@@ -899,6 +1078,20 @@ enum Path {
     Irr32,
     /// The whole tile-component at once, in `i32`, `i64`, `f32` or `f64`.
     Deep,
+}
+
+impl Path {
+    /// The sample type a line-based path synthesises in, as a decode
+    /// ahead counts them ([`Lane::LANE`]): 0 for `i16`, 1 for `i32` and 2
+    /// for `f32`; `None` for a tile-component decoded whole.
+    fn lane(self) -> Option<usize> {
+        match self {
+            Path::Rev16 | Path::Irr16 => Some(0),
+            Path::Rev32 => Some(1),
+            Path::Irr32 => Some(2),
+            Path::Deep => None,
+        }
+    }
 }
 
 /// Where a decode's lines go.
@@ -1185,22 +1378,6 @@ impl Decoder {
     /// [`max_layout_bytes`](crate::Limits::max_layout_bytes) bounds instead.
     fn held_bytes(&mut self) -> u64 {
         use limits::held;
-        fn lines<T>(v: &Vec<Vec<T>>) -> u64 {
-            held(v) + v.iter().map(held).sum::<u64>()
-        }
-        // Each chain's lock counts as `state_bytes` counts it, whether or
-        // not a decode has taken it yet. The decoder holds them all, and
-        // reads each chain without taking its lock.
-        fn chains<T: Lane>(v: &mut Vec<Mutex<Chain<T>>>) -> u64 {
-            held(v)
-                + v.iter_mut()
-                    .map(|c| own(c).held_bytes() + ahead::LOCK_BYTES)
-                    .sum::<u64>()
-        }
-        fn pipes<T: Lane>(pipes: &Vec<Pipe<T>>, taps: &Vec<Tap<T>>) -> u64 {
-            let each = pipes.iter().zip(taps).map(|(p, t)| p.held_bytes(t));
-            held(pipes) + held(taps) + each.sum::<u64>()
-        }
         self.t1.held_bytes()
             + self.t2.held_bytes()
             + held(&self.keep)
@@ -1209,32 +1386,10 @@ impl Decoder {
             + held(&self.paths)
             + held(&self.windows)
             + held(&self.gather)
-            + chains(&mut self.chains16)
-            + chains(&mut self.chains32)
-            + chains(&mut self.chains_f)
-            + held(&self.slots)
-            + held(&self.piped)
-            + pipes(&self.pipes16, &self.taps16)
-            + pipes(&self.pipes32, &self.taps32)
-            + pipes(&self.pipes_f, &self.taps_f)
-            + lines(&self.lines16)
-            + lines(&self.lines32)
-            + lines(&self.lines_f)
-            + lines(&self.bytes)
+            + self.first.held_bytes()
             + self.ahead.held_bytes()
             + self.at_once_bytes()
-            + chains(&mut self.lower.chains16)
-            + chains(&mut self.lower.chains32)
-            + chains(&mut self.lower.chains_f)
-            + held(&self.lower.slots)
-            + held(&self.lower.piped)
-            + pipes(&self.lower.pipes16, &self.lower.taps16)
-            + pipes(&self.lower.pipes32, &self.lower.taps32)
-            + pipes(&self.lower.pipes_f, &self.lower.taps_f)
-            + lines(&self.lower.lines16)
-            + lines(&self.lower.lines32)
-            + lines(&self.lower.lines_f)
-            + lines(&self.lower.bytes)
+            + self.lower.band.held_bytes()
             + held(&self.lower.windows)
             + held(&self.lower.above)
             + held(&self.estimate.header)
@@ -2219,77 +2374,35 @@ impl Decoder {
     ) -> Result<(), Error> {
         let n = p.comps.len();
         let lined = |c: usize| self.needed[c] && self.paths[c] != Path::Deep;
-        grow(&mut self.chains16, n, Mutex::default)?;
-        grow(&mut self.chains32, n, Mutex::default)?;
-        grow(&mut self.chains_f, n, Mutex::default)?;
-        // No component's lines come through a pipe until a decode over
-        // threads lays one for it.
-        clear_for(&mut self.slots, n)?;
-        self.slots.resize(n, NO_PIPE);
-        self.piped.clear();
-        grow(&mut self.lines16, n, Vec::new)?;
-        grow(&mut self.lines32, n, Vec::new)?;
-        grow(&mut self.lines_f, n, Vec::new)?;
-        grow(&mut self.bytes, MAX_CHANNELS, Vec::new)?;
+        self.first.ready(n)?;
         for c in (0..n).filter(|&c| lined(c)) {
-            let tc = tile.comps[c];
-            let cp = &p.comps[c];
-            let s = Setup {
-                tile,
-                comp: c,
-                top: tc.levels - req.reduce,
-                window: self.windows[c],
-                precision: cs.siz.components[c].precision,
-                roi: cp.roi_shift,
-                style: cp.style.block_style,
-            };
+            let s = setup(cs, p, tile, req.reduce, c, self.windows[c]);
             // The part of the resolution the chain hands out, as it lays
             // itself out for.
-            let window = match self.paths[c] {
-                Path::Rev16 => lay_chain(&mut self.chains16[c], &s, &pipeline::REV_I16, false),
-                Path::Irr16 => lay_chain(&mut self.chains16[c], &s, &pipeline::IRR_I16, true),
-                Path::Rev32 => lay_chain(&mut self.chains32[c], &s, &pipeline::REV_I32, false),
-                Path::Irr32 => lay_chain(&mut self.chains_f[c], &s, &pipeline::IRR_F32, false),
-                Path::Deep => unreachable!("deep tile-components are decoded whole"),
-            }?;
-            self.windows[c] = window;
+            self.windows[c] = self.first.lay(c, self.paths[c], &s)?;
         }
         // Spread over threads, every strip's code-blocks are listed to be
         // decoded ahead.
         let threads = req.threads();
         if threads > 1 {
-            let lane = |path| match path {
-                Path::Rev16 | Path::Irr16 => 0,
-                Path::Rev32 => 1,
-                _ => 2,
-            };
             let mut feeds = [0; 3];
             for c in (0..n).filter(|&c| lined(c)) {
-                feeds[lane(self.paths[c])] += 1 + 3 * usize::from(tile.comps[c].levels);
+                let Some(l) = self.paths[c].lane() else {
+                    continue;
+                };
+                feeds[l] += 1 + 3 * usize::from(tile.comps[c].levels);
             }
             self.ahead.begin(feeds, 1, threads)?;
             // Each component's strips take feeds from where those of every
             // strip of the components before it on its sample type end.
             let mut first = [0u32; 3];
             for c in (0..n).filter(|&c| lined(c)) {
-                let strips = 1 + 3 * u32::from(tile.comps[c].levels);
-                let ahead = &mut self.ahead;
-                match self.paths[c] {
-                    Path::Rev16 => {
-                        own(&mut self.chains16[c]).feed(ahead, &pipeline::REV_I16, first[0])
-                    }
-                    Path::Irr16 => {
-                        own(&mut self.chains16[c]).feed(ahead, &pipeline::IRR_I16, first[0])
-                    }
-                    Path::Rev32 => {
-                        own(&mut self.chains32[c]).feed(ahead, &pipeline::REV_I32, first[1])
-                    }
-                    Path::Irr32 => {
-                        own(&mut self.chains_f[c]).feed(ahead, &pipeline::IRR_F32, first[2])
-                    }
-                    Path::Deep => unreachable!("deep tile-components are decoded whole"),
-                }?;
-                first[lane(self.paths[c])] += strips;
+                let path = self.paths[c];
+                let Some(l) = path.lane() else {
+                    continue;
+                };
+                self.first.feed(c, path, &mut self.ahead, first[l])?;
+                first[l] += 1 + 3 * u32::from(tile.comps[c].levels);
             }
             let input = Input {
                 data,
@@ -2297,15 +2410,7 @@ impl Decoder {
                 layers: req.layers.unwrap_or(u16::MAX),
             };
             let (room, contributions) = self.ahead.plan(&input)?;
-            // Every thread makes room for a copy of any block's codewords
-            // and contributions, which on one thread grows with the input.
-            let copy = room.copy_bytes() + (contributions * size_of::<Contribution>()) as u64;
-            // Beside other decoders, each of which makes as much room for
-            // its own tile, as many times over.
-            let beside = self.share.map_or(1, |(_, decoders)| decoders);
-            let copies = copy.saturating_mul(threads as u64).saturating_mul(beside);
-            let counted = self.counted.saturating_add(copies);
-            limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)?;
+            self.check_copies(cs, &room, contributions, threads)?;
             // Workers only for the threads the tile's decode starts.
             let started = self.ahead.threads_for(threads);
             self.ahead
@@ -2318,35 +2423,9 @@ impl Decoder {
             // many as the jobs beside the output's, the first components
             // with lines to give.
             let helpers = started.saturating_sub(1);
-            clear_for(&mut self.piped, helpers)?;
-            grow(&mut self.pipes16, helpers, Pipe::default)?;
-            grow(&mut self.pipes32, helpers, Pipe::default)?;
-            grow(&mut self.pipes_f, helpers, Pipe::default)?;
-            grow(&mut self.taps16, helpers, Tap::default)?;
-            grow(&mut self.taps32, helpers, Tap::default)?;
-            grow(&mut self.taps_f, helpers, Tap::default)?;
-            for c in (0..n).filter(|&c| lined(c)) {
-                let h = self.piped.len();
-                if h == helpers {
-                    break;
-                }
-                let window = self.windows[c];
-                if window.is_empty() {
-                    continue;
-                }
-                let lines = window.y0..window.y1;
-                let width = window.width() as usize;
-                match self.paths[c] {
-                    Path::Rev16 | Path::Irr16 => {
-                        self.pipes16[h].lay(&mut self.taps16[h], lines, width)
-                    }
-                    Path::Rev32 => self.pipes32[h].lay(&mut self.taps32[h], lines, width),
-                    Path::Irr32 => self.pipes_f[h].lay(&mut self.taps_f[h], lines, width),
-                    Path::Deep => unreachable!("deep tile-components are decoded whole"),
-                }?;
-                self.slots[c] = h as u32;
-                self.piped.push(c as u32);
-            }
+            let piped = (0..n).filter(|&c| lined(c));
+            self.first
+                .lay_pipes(helpers, piped, &self.paths, &self.windows)?;
         }
         let ahead = (threads > 1).then_some(&self.ahead);
         let layers = req.layers.unwrap_or(u16::MAX);
@@ -2363,28 +2442,8 @@ impl Decoder {
             ahead,
             band: 0,
         };
-        let (chains16, chains32, chains_f) = (&*self.chains16, &*self.chains32, &*self.chains_f);
-        let (pipes16, pipes32, pipes_f) = (&*self.pipes16, &*self.pipes32, &*self.pipes_f);
-        let (paths, piped) = (&*self.paths, &*self.piped);
-        let mut parts = Parts {
-            level: self.level,
-            chains16,
-            chains32,
-            chains_f,
-            slots: &self.slots,
-            pipes16,
-            pipes32,
-            pipes_f,
-            taps16: &mut self.taps16,
-            taps32: &mut self.taps32,
-            taps_f: &mut self.taps_f,
-            lines16: &mut self.lines16,
-            lines32: &mut self.lines32,
-            lines_f: &mut self.lines_f,
-            bytes: &mut self.bytes,
-            paths,
-            windows: &self.windows,
-        };
+        let paths = &*self.paths;
+        let (mut parts, helpers) = self.first.split(self.level, paths, &self.windows);
         let (Some(ahead), Some(executor)) = (ahead, req.executor) else {
             return pull_lines(&mut parts, &mut ctx, target, comps, mct);
         };
@@ -2406,34 +2465,16 @@ impl Decoder {
         executor.0.run(count, &|i| {
             if i > 0 {
                 ahead.with_worker(i - 1, |t1, gather| {
-                    let h = pipe_of(i, count, groups);
-                    if let Some(&c) = piped.get(h) {
-                        let c = c as usize;
-                        let mut crew = Crew {
-                            ahead,
-                            shared: &shared,
-                            tile_index: t,
-                            mode,
-                            t1: &mut *t1,
-                            gather: &mut *gather,
-                            band: 0,
-                        };
-                        match paths[c] {
-                            Path::Rev16 => {
-                                pipes16[h].help(&chains16[c], &pipeline::REV_I16, &mut crew);
-                            }
-                            Path::Irr16 => {
-                                pipes16[h].help(&chains16[c], &pipeline::IRR_I16, &mut crew);
-                            }
-                            Path::Rev32 => {
-                                pipes32[h].help(&chains32[c], &pipeline::REV_I32, &mut crew);
-                            }
-                            Path::Irr32 => {
-                                pipes_f[h].help(&chains_f[c], &pipeline::IRR_F32, &mut crew);
-                            }
-                            Path::Deep => {}
-                        }
-                    }
+                    let mut crew = Crew {
+                        ahead,
+                        shared: &shared,
+                        tile_index: t,
+                        mode,
+                        t1: &mut *t1,
+                        gather: &mut *gather,
+                        band: 0,
+                    };
+                    helpers.help(pipe_of(i, count, groups), paths, &mut crew);
                     ahead.work_with(t1, gather, &shared, 0);
                 });
                 return;
@@ -2443,11 +2484,7 @@ impl Decoder {
                 // Finished when dropped, however the output ends, so that
                 // no worker and no helper waits on after it.
                 let _running = ahead.start();
-                let _closing = Closing {
-                    pipes16: &pipes16[..piped.len()],
-                    pipes32: &pipes32[..piped.len()],
-                    pipes_f: &pipes_f[..piped.len()],
-                };
+                let _closing = helpers.closing();
                 let r = pull_lines(parts, ctx, target, comps, mct);
                 *result.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
             }
@@ -2460,6 +2497,25 @@ impl Decoder {
             .unwrap_or(Err(Error::InvalidRequest(
                 "the executor did not run the transform's job to its end",
             )))
+    }
+
+    /// Checks against the limit the room each of a tile's `threads` makes
+    /// for a copy of any of its code-blocks' codewords and contributions,
+    /// `room` and `contributions` as [`Ahead::plan`] gives them, which on
+    /// one thread grows with the input: as many times over as there are
+    /// decoders beside this one, each making as much for its own tile.
+    fn check_copies(
+        &self,
+        cs: &Codestream,
+        room: &tier1::Room,
+        contributions: usize,
+        threads: usize,
+    ) -> Result<(), Error> {
+        let copy = room.copy_bytes() + (contributions * size_of::<Contribution>()) as u64;
+        let beside = self.share.map_or(1, |(_, decoders)| decoders);
+        let copies = copy.saturating_mul(threads as u64).saturating_mul(beside);
+        let counted = self.counted.saturating_add(copies);
+        limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)
     }
 
     /// Decodes a tile line by line as two bands of its rows at once, above
@@ -2510,130 +2566,65 @@ impl Decoder {
             return Ok(false);
         };
         let n = p.comps.len();
-        grow(&mut self.chains16, n, Mutex::default)?;
-        grow(&mut self.chains32, n, Mutex::default)?;
-        grow(&mut self.chains_f, n, Mutex::default)?;
-        grow(&mut self.lower.chains16, n, Mutex::default)?;
-        grow(&mut self.lower.chains32, n, Mutex::default)?;
-        grow(&mut self.lower.chains_f, n, Mutex::default)?;
-        for (slots, piped) in [
-            (&mut self.slots, &mut self.piped),
-            (&mut self.lower.slots, &mut self.lower.piped),
-        ] {
-            clear_for(slots, n)?;
-            slots.resize(n, NO_PIPE);
-            piped.clear();
-        }
-        grow(&mut self.lines16, n, Vec::new)?;
-        grow(&mut self.lines32, n, Vec::new)?;
-        grow(&mut self.lines_f, n, Vec::new)?;
-        grow(&mut self.bytes, MAX_CHANNELS, Vec::new)?;
-        grow(&mut self.lower.lines16, n, Vec::new)?;
-        grow(&mut self.lower.lines32, n, Vec::new)?;
-        grow(&mut self.lower.lines_f, n, Vec::new)?;
-        grow(&mut self.lower.bytes, MAX_CHANNELS, Vec::new)?;
+        let lined = |c: usize| self.needed[c] && self.paths[c] != Path::Deep;
+        self.first.ready(n)?;
+        self.lower.band.ready(n)?;
         for windows in [&mut self.lower.above, &mut self.lower.windows] {
             clear_for(windows, n)?;
             windows.resize(n, Rect::default());
         }
         // Each band's chains, laid for its rows of the samples the tile's
         // decode gives.
-        for c in (0..n).filter(|&c| self.needed[c]) {
-            let tc = tile.comps[c];
-            let cp = &p.comps[c];
+        for c in (0..n).filter(|&c| lined(c)) {
             let whole = self.windows[c];
-            let rows = [Rect { y1: mid, ..whole }, Rect { y0: mid, ..whole }];
-            for (band, window) in rows.into_iter().enumerate() {
-                let s = Setup {
-                    tile,
-                    comp: c,
-                    top: tc.levels - req.reduce,
-                    window,
-                    precision: cs.siz.components[c].precision,
-                    roi: cp.roi_shift,
-                    style: cp.style.block_style,
-                };
-                let (c16, c32, cf) = if band == 0 {
-                    (
-                        &mut self.chains16[c],
-                        &mut self.chains32[c],
-                        &mut self.chains_f[c],
-                    )
-                } else {
-                    (
-                        &mut self.lower.chains16[c],
-                        &mut self.lower.chains32[c],
-                        &mut self.lower.chains_f[c],
-                    )
-                };
-                let laid = match self.paths[c] {
-                    Path::Rev16 => lay_chain(c16, &s, &pipeline::REV_I16, false),
-                    Path::Irr16 => lay_chain(c16, &s, &pipeline::IRR_I16, true),
-                    Path::Rev32 => lay_chain(c32, &s, &pipeline::REV_I32, false),
-                    Path::Irr32 => lay_chain(cf, &s, &pipeline::IRR_F32, false),
-                    Path::Deep => unreachable!("deep tile-components are decoded whole"),
-                }?;
-                if band == 0 {
-                    self.lower.above[c] = laid;
-                } else {
-                    self.lower.windows[c] = laid;
-                }
-            }
+            let path = self.paths[c];
+            let above = setup(cs, p, tile, req.reduce, c, Rect { y1: mid, ..whole });
+            self.lower.above[c] = self.first.lay(c, path, &above)?;
+            let below = setup(cs, p, tile, req.reduce, c, Rect { y0: mid, ..whole });
+            self.lower.windows[c] = self.lower.band.lay(c, path, &below)?;
         }
         // One decode ahead: every strip of both bands' chains has a feed,
         // the first band's then the second's, and the two feeds of a
         // subband are tied, so that the rows of code-blocks at the bands'
         // edge are decoded once.
         let threads = req.threads();
-        let lane = |path| match path {
-            Path::Rev16 | Path::Irr16 => 0,
-            Path::Rev32 => 1,
-            _ => 2,
-        };
         let mut feeds = [0; 3];
-        for c in (0..n).filter(|&c| self.needed[c]) {
-            feeds[lane(self.paths[c])] += 2 * (1 + 3 * usize::from(tile.comps[c].levels));
+        for c in (0..n).filter(|&c| lined(c)) {
+            let Some(l) = self.paths[c].lane() else {
+                continue;
+            };
+            feeds[l] += 2 * (1 + 3 * usize::from(tile.comps[c].levels));
         }
         self.ahead.begin(feeds, 2, threads)?;
         // Where the second band's feeds start, in each sample type.
         let half = feeds.map(|f| (f / 2) as u32);
         for band in 0..2 {
             let mut first = if band == 0 { [0u32; 3] } else { half };
-            for c in (0..n).filter(|&c| self.needed[c]) {
-                let strips = 1 + 3 * u32::from(tile.comps[c].levels);
-                let ahead = &mut self.ahead;
-                let l = lane(self.paths[c]);
-                let (c16, c32, cf) = if band == 0 {
-                    (
-                        &mut self.chains16[c],
-                        &mut self.chains32[c],
-                        &mut self.chains_f[c],
-                    )
-                } else {
-                    (
-                        &mut self.lower.chains16[c],
-                        &mut self.lower.chains32[c],
-                        &mut self.lower.chains_f[c],
-                    )
+            let state = if band == 0 {
+                &mut self.first
+            } else {
+                &mut self.lower.band
+            };
+            for c in (0..n).filter(|&c| lined(c)) {
+                let path = self.paths[c];
+                let Some(l) = path.lane() else {
+                    continue;
                 };
-                match self.paths[c] {
-                    Path::Rev16 => own(c16).feed(ahead, &pipeline::REV_I16, first[l]),
-                    Path::Irr16 => own(c16).feed(ahead, &pipeline::IRR_I16, first[l]),
-                    Path::Rev32 => own(c32).feed(ahead, &pipeline::REV_I32, first[l]),
-                    Path::Irr32 => own(cf).feed(ahead, &pipeline::IRR_F32, first[l]),
-                    Path::Deep => unreachable!("deep tile-components are decoded whole"),
-                }?;
-                first[l] += strips;
+                state.feed(c, path, &mut self.ahead, first[l])?;
+                first[l] += 1 + 3 * u32::from(tile.comps[c].levels);
             }
         }
         let mut first = [0u32; 3];
-        for c in (0..n).filter(|&c| self.needed[c]) {
-            let l = lane(self.paths[c]);
+        for c in (0..n).filter(|&c| lined(c)) {
+            let path = self.paths[c];
+            let Some(l) = path.lane() else {
+                continue;
+            };
             // The strips in use: the lowest resolution's, and three for
             // each level the decode keeps.
             let used = 1 + 3 * u32::from(tile.comps[c].levels - req.reduce);
             for strip in first[l]..first[l] + used {
-                let tied = match self.paths[c] {
+                let tied = match path {
                     Path::Rev16 | Path::Irr16 => self.ahead.twin::<i16>(strip, half[l] + strip),
                     Path::Rev32 => self.ahead.twin::<i32>(strip, half[l] + strip),
                     _ => self.ahead.twin::<f32>(strip, half[l] + strip),
@@ -2647,12 +2638,7 @@ impl Decoder {
         let layers = req.layers.unwrap_or(u16::MAX);
         let input = Input { data, tile, layers };
         let (room, contributions) = self.ahead.plan(&input)?;
-        // Every thread makes room for a copy of any block's codewords
-        // and contributions, which on one thread grows with the input.
-        let copy = room.copy_bytes() + (contributions * size_of::<Contribution>()) as u64;
-        let copies = copy.saturating_mul(threads as u64);
-        let counted = self.counted.saturating_add(copies);
-        limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)?;
+        self.check_copies(cs, &room, contributions, threads)?;
         // Workers for the threads the tile's decode starts: a job for
         // each band's rows at the least, however little there is to
         // decode ahead.
@@ -2670,64 +2656,13 @@ impl Decoder {
         let groups = executor.0.groups().max(2);
         let band_of = move |i: usize| (i % groups) % 2;
         let helpers = |band: usize| (2..started).filter(|&i| band_of(i) == band).count();
-        let counts = [helpers(0), helpers(1)];
-        clear_for(&mut self.piped, counts[0])?;
-        grow(&mut self.pipes16, counts[0], Pipe::default)?;
-        grow(&mut self.pipes32, counts[0], Pipe::default)?;
-        grow(&mut self.pipes_f, counts[0], Pipe::default)?;
-        grow(&mut self.taps16, counts[0], Tap::default)?;
-        grow(&mut self.taps32, counts[0], Tap::default)?;
-        grow(&mut self.taps_f, counts[0], Tap::default)?;
-        for c in (0..n).filter(|&c| self.needed[c]) {
-            let h = self.piped.len();
-            if h == counts[0] {
-                break;
-            }
-            let window = self.lower.above[c];
-            if window.is_empty() {
-                continue;
-            }
-            let lines = window.y0..window.y1;
-            let width = window.width() as usize;
-            match self.paths[c] {
-                Path::Rev16 | Path::Irr16 => self.pipes16[h].lay(&mut self.taps16[h], lines, width),
-                Path::Rev32 => self.pipes32[h].lay(&mut self.taps32[h], lines, width),
-                Path::Irr32 => self.pipes_f[h].lay(&mut self.taps_f[h], lines, width),
-                Path::Deep => unreachable!("deep tile-components are decoded whole"),
-            }?;
-            self.slots[c] = h as u32;
-            self.piped.push(c as u32);
-        }
+        let piped = (0..n).filter(|&c| lined(c));
+        self.first
+            .lay_pipes(helpers(0), piped.clone(), &self.paths, &self.lower.above)?;
         let lower = &mut self.lower;
-        clear_for(&mut lower.piped, counts[1])?;
-        grow(&mut lower.pipes16, counts[1], Pipe::default)?;
-        grow(&mut lower.pipes32, counts[1], Pipe::default)?;
-        grow(&mut lower.pipes_f, counts[1], Pipe::default)?;
-        grow(&mut lower.taps16, counts[1], Tap::default)?;
-        grow(&mut lower.taps32, counts[1], Tap::default)?;
-        grow(&mut lower.taps_f, counts[1], Tap::default)?;
-        for c in (0..n).filter(|&c| self.needed[c]) {
-            let h = lower.piped.len();
-            if h == counts[1] {
-                break;
-            }
-            let window = lower.windows[c];
-            if window.is_empty() {
-                continue;
-            }
-            let lines = window.y0..window.y1;
-            let width = window.width() as usize;
-            match self.paths[c] {
-                Path::Rev16 | Path::Irr16 => {
-                    lower.pipes16[h].lay(&mut lower.taps16[h], lines, width)
-                }
-                Path::Rev32 => lower.pipes32[h].lay(&mut lower.taps32[h], lines, width),
-                Path::Irr32 => lower.pipes_f[h].lay(&mut lower.taps_f[h], lines, width),
-                Path::Deep => unreachable!("deep tile-components are decoded whole"),
-            }?;
-            lower.slots[c] = h as u32;
-            lower.piped.push(c as u32);
-        }
+        lower
+            .band
+            .lay_pipes(helpers(1), piped, &self.paths, &lower.windows)?;
         let ahead = &self.ahead;
         let level = self.level;
         let cancel = req.cancel;
@@ -2745,51 +2680,8 @@ impl Decoder {
             band: 0,
         };
         let paths = &*self.paths;
-        let (chains16, chains32, chains_f) = (&*self.chains16, &*self.chains32, &*self.chains_f);
-        let (pipes16, pipes32, pipes_f) = (&*self.pipes16, &*self.pipes32, &*self.pipes_f);
-        let piped = &*self.piped;
-        let (low16, low32, low_f) = (&*lower.chains16, &*lower.chains32, &*lower.chains_f);
-        let (low_pipes16, low_pipes32, low_pipes_f) =
-            (&*lower.pipes16, &*lower.pipes32, &*lower.pipes_f);
-        let low_piped = &*lower.piped;
-        let mut above = Parts {
-            level,
-            chains16,
-            chains32,
-            chains_f,
-            slots: &self.slots,
-            pipes16,
-            pipes32,
-            pipes_f,
-            taps16: &mut self.taps16,
-            taps32: &mut self.taps32,
-            taps_f: &mut self.taps_f,
-            lines16: &mut self.lines16,
-            lines32: &mut self.lines32,
-            lines_f: &mut self.lines_f,
-            bytes: &mut self.bytes,
-            paths,
-            windows: &lower.above,
-        };
-        let mut below = Parts {
-            level,
-            chains16: low16,
-            chains32: low32,
-            chains_f: low_f,
-            slots: &lower.slots,
-            pipes16: low_pipes16,
-            pipes32: low_pipes32,
-            pipes_f: low_pipes_f,
-            taps16: &mut lower.taps16,
-            taps32: &mut lower.taps32,
-            taps_f: &mut lower.taps_f,
-            lines16: &mut lower.lines16,
-            lines32: &mut lower.lines32,
-            lines_f: &mut lower.lines_f,
-            bytes: &mut lower.bytes,
-            paths,
-            windows: &lower.windows,
-        };
+        let (mut above, help0) = self.first.split(level, paths, &lower.above);
+        let (mut below, help1) = lower.band.split(level, paths, &lower.windows);
         // The pixels, each band's rows of them: flipped, the first band's
         // are the last.
         let Target::Pixels {
@@ -2851,11 +2743,7 @@ impl Decoder {
                     // no worker and no helper of the band waits on after
                     // it.
                     let _running = ahead.start();
-                    let _closing = Closing {
-                        pipes16: &pipes16[..piped.len()],
-                        pipes32: &pipes32[..piped.len()],
-                        pipes_f: &pipes_f[..piped.len()],
-                    };
+                    let _closing = help0.closing();
                     let r = pull_lines(parts, ctx, target, comps, mct);
                     if r.is_err() {
                         // The first band's error is the decode's: the
@@ -2893,11 +2781,7 @@ impl Decoder {
                         // where the first band has none, so the first goes
                         // on to its end.
                         let _running = ahead.start();
-                        let _closing = Closing {
-                            pipes16: &low_pipes16[..low_piped.len()],
-                            pipes32: &low_pipes32[..low_piped.len()],
-                            pipes_f: &low_pipes_f[..low_piped.len()],
-                        };
+                        let _closing = help1.closing();
                         pull_lines(parts, &mut ctx, target, comps, mct)
                     };
                     *result1.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
@@ -2908,40 +2792,17 @@ impl Decoder {
                 // first synthesise a component each.
                 let band = band_of(i);
                 let h = (2..i).filter(|&j| band_of(j) == band).count();
-                let (piped, c16, c32, cf, p16, p32, pf) = if band == 0 {
-                    (
-                        piped, chains16, chains32, chains_f, pipes16, pipes32, pipes_f,
-                    )
-                } else {
-                    (
-                        low_piped,
-                        low16,
-                        low32,
-                        low_f,
-                        low_pipes16,
-                        low_pipes32,
-                        low_pipes_f,
-                    )
+                let mut crew = Crew {
+                    ahead,
+                    shared: &shared,
+                    tile_index: t,
+                    mode,
+                    t1: &mut *t1,
+                    gather: &mut *gather,
+                    band: band as u8,
                 };
-                if let Some(&c) = piped.get(h) {
-                    let c = c as usize;
-                    let mut crew = Crew {
-                        ahead,
-                        shared: &shared,
-                        tile_index: t,
-                        mode,
-                        t1: &mut *t1,
-                        gather: &mut *gather,
-                        band: band as u8,
-                    };
-                    match paths[c] {
-                        Path::Rev16 => p16[h].help(&c16[c], &pipeline::REV_I16, &mut crew),
-                        Path::Irr16 => p16[h].help(&c16[c], &pipeline::IRR_I16, &mut crew),
-                        Path::Rev32 => p32[h].help(&c32[c], &pipeline::REV_I32, &mut crew),
-                        Path::Irr32 => pf[h].help(&cf[c], &pipeline::IRR_F32, &mut crew),
-                        Path::Deep => {}
-                    }
-                }
+                let helpers = if band == 0 { help0 } else { help1 };
+                helpers.help(h, paths, &mut crew);
                 ahead.work_with(t1, gather, &shared, band as u8);
             });
         });
@@ -3839,6 +3700,29 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What `m` holds, of which the caller has the only hold.
 fn own<T>(m: &mut Mutex<T>) -> &mut T {
     m.get_mut().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a chain of component `c` of `tile`, of parameters `p`, is laid out
+/// for in a decode discarding `reduce` levels: to hand out `window` of the
+/// resolution decoded.
+fn setup<'t>(
+    cs: &Codestream,
+    p: &TileParams,
+    tile: &'t Tile,
+    reduce: u8,
+    c: usize,
+    window: Rect,
+) -> Setup<'t> {
+    let cp = &p.comps[c];
+    Setup {
+        tile,
+        comp: c,
+        top: tile.comps[c].levels - reduce,
+        window,
+        precision: cs.siz.components[c].precision,
+        roi: cp.roi_shift,
+        style: cp.style.block_style,
+    }
 }
 
 /// Lays `chain` out for the tile-component of `s`, giving the samples it

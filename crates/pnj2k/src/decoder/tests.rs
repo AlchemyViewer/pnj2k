@@ -2271,6 +2271,56 @@ fn a_decode_on_other_groups_counts_what_the_decoder_keeps() {
     assert_eq!(small.split(), 2, "a decode in two bands each time");
 }
 
+/// A tile decoded beside other decoders' tiles counts the room each of
+/// its threads makes for a copy of a code-block's codewords as many times
+/// over as there are decoders, each making as much for its own tile: in
+/// one band of rows or in two. The decode in two bands once counted its
+/// own room alone, which mattered nowhere only because the decodes beside
+/// others run on executors of one group.
+#[test]
+fn a_tile_beside_others_counts_their_copies_in_one_band_or_two() {
+    use crate::decode::{Executor, ScopedThreads};
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let small = SmallBands::new();
+    let (w, h) = (128u32, 96u32);
+    let px = busy_image(w, h, 3, 12);
+    let bytes = Encoder::new(EncodeParams::second_life())
+        .encode(&ImageRef::new(&px, w, h, 3 * w as usize, 3))
+        .unwrap();
+    let two = InGroups(ScopedThreads::new(4), 2);
+    let one = ScopedThreads::new(4);
+    for executor in [&two as &dyn Executor, &one] {
+        let req = DecodeRequest::new().executor(executor);
+        // A decode under `limit` as one of `decoders` side by side.
+        let decode = |limit: u64, decoders: u64| {
+            let limits = Limits::default().max_decoded_bytes(limit);
+            let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+            let mut decoder = Decoder::new();
+            decoder.share = Some((u64::MAX, decoders));
+            decoder.decode(&cs, &bytes, &req)
+        };
+        // The least limit it passes alone.
+        let (mut lo, mut hi) = (0u64, 1 << 30);
+        decode(hi, 1).unwrap();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if decode(mid, 1).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let beside = decode(lo, 4).err();
+        assert!(
+            matches!(&beside, Some(Error::LimitExceeded { what, .. }) if *what == "decoded bytes"),
+            "{} groups: {beside:?}",
+            executor.groups()
+        );
+    }
+    assert!(small.split() > 0, "a decode in two bands");
+}
+
 /// A decode on an executor of groups, which splits each tile's rows into
 /// two bands, gives what a decode on one thread gives: pixels, warnings
 /// and reach, for both wavelets and every sample type the transform runs
@@ -3053,11 +3103,13 @@ fn every_kept_chain_counts_its_lock() {
 
     let mut decoder = Decoder::new();
     let base = decoder.held_bytes();
-    decoder.chains16.resize_with(2, Mutex::default);
-    decoder.chains32.resize_with(3, Mutex::default);
-    decoder.chains_f.resize_with(4, Mutex::default);
-    let vectors = held(&decoder.chains16) + held(&decoder.chains32) + held(&decoder.chains_f);
-    assert_eq!(super::lock(&decoder.chains16[0]).held_bytes(), 0);
+    decoder.first.chains16.resize_with(2, Mutex::default);
+    decoder.first.chains32.resize_with(3, Mutex::default);
+    decoder.first.chains_f.resize_with(4, Mutex::default);
+    let vectors = held(&decoder.first.chains16)
+        + held(&decoder.first.chains32)
+        + held(&decoder.first.chains_f);
+    assert_eq!(super::lock(&decoder.first.chains16[0]).held_bytes(), 0);
     assert_eq!(
         decoder.held_bytes(),
         base + vectors + 9 * LOCK_BYTES,
@@ -3073,17 +3125,19 @@ fn every_kept_chain_counts_its_lock() {
     let mut decoder = Decoder::new();
     decoder.decode(&cs, &data, &req).unwrap();
     for len in [
-        decoder.chains16.len(),
-        decoder.chains32.len(),
-        decoder.chains_f.len(),
+        decoder.first.chains16.len(),
+        decoder.first.chains32.len(),
+        decoder.first.chains_f.len(),
     ] {
         assert_eq!(len, usize::from(n));
     }
     let total = decoder.held_bytes();
-    let vectors = held(&decoder.chains16) + held(&decoder.chains32) + held(&decoder.chains_f);
-    decoder.chains16 = Vec::new();
-    decoder.chains32 = Vec::new();
-    decoder.chains_f = Vec::new();
+    let vectors = held(&decoder.first.chains16)
+        + held(&decoder.first.chains32)
+        + held(&decoder.first.chains_f);
+    decoder.first.chains16 = Vec::new();
+    decoder.first.chains32 = Vec::new();
+    decoder.first.chains_f = Vec::new();
     let chains = total - decoder.held_bytes();
     assert!(
         chains >= vectors + 3 * u64::from(n) * LOCK_BYTES,

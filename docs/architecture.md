@@ -877,8 +877,10 @@ decoder per thread, and a pipe's batches for each thread past the first,
 at the widest line a component hands out. A strip's row and its slots'
 count cell by cell, at the most cells and the largest cell any tile gives
 the strip, which is the row's samples or a little over. Tile layout
-charges each thread's copy of the largest block's codewords; on one
-thread, those copies grow with input. Cells and worker buffers are sized
+charges each thread's copy of the largest block's codewords, as many
+times over as there are decoders where tiles are decoded at once, a tile
+in one band of rows or in two; on one thread, those copies grow with
+input. Cells and worker buffers are sized
 for the tile's largest rows and blocks. A strip uses the same feed at
 every reduction, preserving allocation-free repeated decodes on a
 persistent pool regardless of which worker claims each block. Parsing
