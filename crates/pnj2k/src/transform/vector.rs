@@ -768,8 +768,8 @@ mod native {
 /// A lifting step: `x` updated from the sum of `a` and `b`, [`W`] samples
 /// at a time by `wide`, then [`N`] by `half` where as many are left, and
 /// the rest by `tail`. `wide` and `half` take a vector of `x` and the
-/// vectors of `a` and `b` over it, which each sums as its wavelet does: the
-/// 5/3 wrapping, the 9/7 saturating.
+/// vectors of `a` and `b` over it, which each takes as its wavelet does:
+/// the 5/3 halving their sum worked out whole, the 9/7 saturating it.
 #[inline(always)]
 fn lift_lines<S: Simd>(
     simd: S,
@@ -820,7 +820,8 @@ fn each<S: Simd>(
 }
 
 /// The 5/3's steps in 16 bits: the update `x -= (a + b + 2) >> 2` of even
-/// samples, or the prediction `x += (a + b) >> 1` of odd ones, wrapping.
+/// samples, or the prediction `x += (a + b) >> 1` of odd ones, the term
+/// worked out whole and `x` saturating, as the scalar kernels do.
 #[inline(always)]
 fn rev_step<S: Simd>(simd: S, update: bool, x: &mut [i16], a: &[i16], b: &[i16]) {
     let step = |x: &mut [i16], a: &[i16], b: &[i16]| {
@@ -836,21 +837,29 @@ fn rev_step<S: Simd>(simd: S, update: bool, x: &mut [i16], a: &[i16], b: &[i16])
         a,
         b,
         #[inline(always)]
-        |v: i16x32<S>, a, b| rev_lanes(update, v, a + b),
+        |v: i16x32<S>, a, b| rev_lanes(update, v, a, b),
         #[inline(always)]
-        |v: i16x16<S>, a, b| rev_lanes(update, v, a + b),
+        |v: i16x16<S>, a, b| rev_lanes(update, v, a, b),
         step,
     );
 }
 
-/// A step of the 5/3 on the lanes `v`, `s` being the sum of the two lines
-/// it is updated from.
+/// `floor((a + b) / 2)` of each lane, as [`kernels::half_sum`].
 #[inline(always)]
-fn rev_lanes<S: Simd, V: Lanes<S>>(update: bool, v: V, s: V) -> V {
+fn half_sum<S: Simd, V: Lanes<S>>(a: V, b: V) -> V {
+    (a & b) + ((a ^ b) >> 1)
+}
+
+/// A step of the 5/3 on the lanes `v`, updated from the two lines `a` and
+/// `b`, as [`kernels::rev_update_i16`] and [`kernels::rev_predict_i16`]
+/// take each.
+#[inline(always)]
+fn rev_lanes<S: Simd, V: Lanes<S>>(update: bool, v: V, a: V, b: V) -> V {
+    let h = half_sum(a, b);
     if update {
-        v - ((s + 2) >> 2)
+        v.saturating_sub(h - (h >> 1))
     } else {
-        v + (s >> 1)
+        v.saturating_add(h)
     }
 }
 
@@ -1157,7 +1166,7 @@ fn group_step<S: Simd, V: Lanes<S>>(simd: S, wavelet: Wavelet, s: usize, v: V, a
         (Wavelet::Fix, 1) => fix_lanes(simd, Lift::Gamma, v, a, b),
         (Wavelet::Fix, 2) => fix_lanes(simd, Lift::Beta, v, a, b),
         (Wavelet::Fix, _) => fix_lanes(simd, Lift::Alpha, v, a, b),
-        (Wavelet::Rev, s) => rev_lanes(s == 0, v, a + b),
+        (Wavelet::Rev, s) => rev_lanes(s == 0, v, a, b),
     }
 }
 
@@ -1469,11 +1478,11 @@ pub(crate) fn across_fix_steps(
 
 /// Sixteen pixels through the reversible colour transform, as
 /// [`kernels::rct_pixel_i16`] takes one: red, green and blue of luma `l`
-/// and chroma `cu` and `cv`.
+/// and chroma `cu` and `cv`, saturating.
 #[inline(always)]
 fn rct_lanes<S: Simd, V: Lanes<S>>(l: V, cu: V, cv: V) -> [V; 3] {
-    let g = l - ((cu + cv) >> 2);
-    [cv + g, g, cu + g]
+    let g = l.saturating_sub(half_sum(cu, cv) >> 1);
+    [cv.saturating_add(g), g, cu.saturating_add(g)]
 }
 
 /// The reversible colour transform in place.

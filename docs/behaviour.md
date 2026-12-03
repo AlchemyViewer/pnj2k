@@ -180,7 +180,15 @@ A prefix decodes to exactly this:
   holds a flat area out to about 1.3 times the range from its middle and
   saturates past that: the area keeps its end of the range, and samples
   beside a wide one may lie further from the floating point's than the
-  usual code value.
+  usual code value. The 5/3 in 16-bit integers, which components of up to
+  8 bits whose subbands have at most 14 bit-planes take, saturates too:
+  an image's coefficients of that many planes never take it past 16 bits,
+  but a codestream's can, by up to two and a half times, at a single
+  step. Each step's term is worked out whole and what a sample becomes
+  stops at the end of 16 bits, so that the output clamps such a sample to
+  the end of the range the 32-bit path takes it to; a step whose result
+  fits 16 bits gives the 32-bit path's samples, so a lossless decode is
+  exact as before.
 - **What the data held.** Every decode's result carries a `Reach`: for each
   number of discarded levels, the quality layers whose packets were all
   wholly present for the resolutions such a decode needs, and whether every

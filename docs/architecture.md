@@ -671,7 +671,17 @@ one-sample case applies 1D_SR's halving through the same mechanism. See
 F.3.6.
 
 Components up to 8 bits use 16-bit integer 5/3 when they have at most 14
-bit-planes. Their 9/7 uses 16-bit fixed point for integer output, and
+bit-planes. Coefficients of that many planes keep an image's transform
+within 16 bits, but not every codestream's: one step can take a sample to
+about 2.5 times 2^14. Each step therefore works out its term without the
+sum of its two neighbours, which may pass 16 bits (`floor((a + b) / 2)`
+as `(a & b) + ((a ^ b) >> 1)`, the update's term as that halved and
+rounded up), and saturates what the sample becomes; the reversible colour
+transform takes its chroma's quarter sum the same way and saturates green,
+red and blue. Where a step's result fits 16 bits that is the 32-bit
+path's; where it does not, the sample stops at the end it passed, as the
+output's clamp would take the 32-bit path's. Their 9/7 uses 16-bit fixed
+point for integer output, and
 `f32` where a request asks for floating point or for floating-point
 planes, and for an image's alpha, the second component of two or the
 fourth of four: over a flat area fixed point's error is alike from sample
@@ -707,8 +717,9 @@ ROI shifts, sends the tile to `transform/mod.rs` for whole-plane synthesis.
 Each component uses `i32` or `f32` where sufficient and `i64` or `f64`
 otherwise. The whole-plane transform is also the line-based transform's
 test reference. Neither's integer lifting overflows, because hostile blocks
-can produce arbitrary coefficients: the 5/3 wraps in both, and the 16-bit
-9/7, which the line-based transform alone has, saturates.
+can produce arbitrary coefficients: the 5/3 in 32 and 64 bits wraps in
+both, and the 16-bit 5/3 and 9/7, which the line-based transform alone
+has, saturate.
 
 ## Output
 

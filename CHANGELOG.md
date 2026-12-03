@@ -42,6 +42,12 @@ as written.
   alone, and a decode to an image of 32 by 32 pixels or fewer, which
   floating point decodes no slower: fixed point put up to three of their
   samples in a hundred a code value from floating point's.
+- The 5/3 wavelet and reversible colour transform in 16-bit integers,
+  which components of up to 8 bits with at most 14 bit-planes take,
+  saturate: coefficients a codestream gives that no image does can take a
+  step past 16 bits, and such a sample then clamps to the end of the
+  range the 32-bit path takes it to. A decode whose steps fit 16 bits,
+  every lossless decode of an image, is exact as before.
 - `Codestream::decoded_shape`, giving a `DecodedShape`: the pixel format
   and size a decode gives, from the headers alone.
 - `probe_with_limits`, a probe under the `Limits` a parse is given

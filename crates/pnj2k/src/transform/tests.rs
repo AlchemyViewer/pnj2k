@@ -76,9 +76,9 @@ proptest! {
     }
 }
 
-/// The whole-plane 5/3 wraps as the line-based kernels do, rather than
-/// overflowing, on samples at the ends of its type's range, as hostile
-/// code-blocks give it.
+/// The whole-plane 5/3 wraps as the line-based kernels in 32 bits do,
+/// rather than overflowing, on samples at the ends of its type's range, as
+/// hostile code-blocks give it.
 #[test]
 fn the_53_wraps_at_the_ends_of_its_range() {
     macro_rules! check {
@@ -521,4 +521,192 @@ fn the_53_reconstructs_annex_js_worked_example() {
     assert_eq!(reconstruct::<i32>(&J4_53), source);
     let wide: Vec<i64> = source.iter().map(|&v| i64::from(v)).collect();
     assert_eq!(reconstruct::<i64>(&J4_53), wide);
+}
+
+/// Packet header bits (T.800 B.10), with a zero stuffed after every 0xFF
+/// byte.
+#[derive(Default)]
+struct Bits {
+    bytes: Vec<u8>,
+    cur: u8,
+    n: u8,
+}
+
+impl Bits {
+    fn capacity(&self) -> u8 {
+        if self.bytes.last() == Some(&0xFF) {
+            7
+        } else {
+            8
+        }
+    }
+
+    fn bits(&mut self, v: u32, n: u32) {
+        for i in (0..n).rev() {
+            self.cur = self.cur << 1 | (v >> i & 1) as u8;
+            self.n += 1;
+            if self.n == self.capacity() {
+                self.bytes.push(self.cur);
+                (self.cur, self.n) = (0, 0);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.n > 0 {
+            let cap = self.capacity();
+            self.bytes.push(self.cur << (cap - self.n));
+        }
+        if self.bytes.last() == Some(&0xFF) {
+            self.bytes.push(0);
+        }
+        self.bytes
+    }
+}
+
+/// The packet of a precinct holding one code-block of one coefficient,
+/// `value`, of a band of `mb` bit-planes (T.800 B.10, D): its header, then
+/// the code-block's data, all its passes in one codeword segment. The
+/// first cleanup pass makes the coefficient significant at its top bit and
+/// each refinement pass after it gives one bit more. An empty packet where
+/// `value` is 0.
+fn one_coefficient_packet(value: i16, mb: u32) -> Vec<u8> {
+    use crate::tier1::mq::{Context, encoder::MqEncoder};
+
+    let mut header = Bits::default();
+    let magnitude = u32::from(value.unsigned_abs());
+    if magnitude == 0 {
+        header.bits(0, 1);
+        return header.finish();
+    }
+    let planes = 32 - magnitude.leading_zeros();
+    let mut mq = MqEncoder::new();
+    // The zero-coding, sign, first and later refinement contexts of a
+    // sample with no significant neighbours, at their first states.
+    let (mut zc, mut sign, mut first, mut later) = (
+        Context::new(4),
+        Context::new(0),
+        Context::new(0),
+        Context::new(0),
+    );
+    mq.encode(&mut zc, 1);
+    mq.encode(&mut sign, u32::from(value < 0));
+    for plane in (0..planes - 1).rev() {
+        let cx = if plane == planes - 2 {
+            &mut first
+        } else {
+            &mut later
+        };
+        mq.encode(cx, magnitude >> plane & 1);
+    }
+    let body = mq.finish();
+    let passes = 3 * planes - 2;
+    // Not empty; included in this layer; the zero bit-planes; the passes
+    // (Table B.4); the length, Lblock 3 plus as many bits as it needs.
+    header.bits(0b11, 2);
+    header.bits(1, mb - planes + 1);
+    match passes {
+        1 => header.bits(0, 1),
+        2 => header.bits(0b10, 2),
+        3..=5 => header.bits(0b1100 | (passes - 3), 4),
+        6..=36 => header.bits(0b1_1110_0000 | (passes - 6), 9),
+        _ => header.bits(0xFF80 | (passes - 37), 16),
+    }
+    let len = body.len() as u32;
+    let base = 3 + passes.ilog2();
+    let extra = (32 - len.leading_zeros()).saturating_sub(base);
+    header.bits((1 << extra) - 1, extra);
+    header.bits(0, 1);
+    header.bits(len, base + extra);
+    let mut packet = header.finish();
+    packet.extend_from_slice(&body);
+    packet
+}
+
+/// A 2 by 1 image of 8-bit unsigned components, reversible with one
+/// decomposition level, each component's low-pass and high-pass
+/// coefficients those `coefficients` gives it, every band of 14 bit-planes
+/// (one guard bit, exponent 14): the most the 16-bit 5/3 takes.
+fn two_samples(coefficients: &[(i16, i16)], mct: bool) -> Vec<u8> {
+    let segment = |out: &mut Vec<u8>, code: u16, body: &[u8]| {
+        out.extend_from_slice(&code.to_be_bytes());
+        out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(body);
+    };
+    let n = coefficients.len() as u16;
+    let mut b = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [2u32, 1, 0, 0, 2, 1, 0, 0] {
+        siz.extend_from_slice(&v.to_be_bytes());
+    }
+    siz.extend_from_slice(&n.to_be_bytes());
+    for _ in 0..n {
+        siz.extend_from_slice(&[7, 1, 1]);
+    }
+    segment(&mut b, 0xFF51, &siz);
+    // LRCP, one layer, the colour transform or none; one level, 64 by 64
+    // code-blocks, no style, the 5/3.
+    segment(&mut b, 0xFF52, &[0, 0, 0, 1, u8::from(mct), 1, 4, 4, 0, 1]);
+    segment(
+        &mut b,
+        0xFF5C,
+        &[1 << 5, 14 << 3, 14 << 3, 14 << 3, 14 << 3],
+    );
+    // The low-pass band's packets, then the first level's, whose HL band
+    // alone has samples (the image is one row high).
+    let mut data = Vec::new();
+    for r in 0..2 {
+        for &(low, high) in coefficients {
+            data.extend(one_coefficient_packet(if r == 0 { low } else { high }, 14));
+        }
+    }
+    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
+    b.extend_from_slice(&((12 + 2 + data.len()) as u32).to_be_bytes());
+    b.extend_from_slice(&[0, 1, 0xFF, 0x93]);
+    b.extend_from_slice(&data);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+/// A codestream may give the 16-bit 5/3 coefficients whose synthesis
+/// passes 16 bits, which no image's does. Low-pass 16383 and high-pass
+/// -16383, each of 14 bit-planes, make the even sample 16383 + 8191 =
+/// 24574 (Formula F-5) and the odd one -16383 + (24574 + 24574) / 2 =
+/// 8191 (Formula F-6), whose sum of two samples passes 16 bits: both clamp
+/// to 255, as the 32-bit path takes them, where a wrapping sum took the odd
+/// sample to -24577 and 0. Through the reversible colour transform (G-6 to
+/// G-8), with no luma, green is -(24574 + 24574) / 4 = -12287 at the first
+/// pixel and -4095 at the second, and red and blue 12287 and 4096: each
+/// pixel is 255, 0, 255, where a wrapping sum made the first white.
+#[test]
+fn a_16_bit_53_synthesis_past_16_bits_clamps_as_wider_samples_do() {
+    use crate::decode::Samples;
+    use crate::{Codestream, DecodeRequest, Decoder, Mode};
+
+    for (coefficients, mct, want) in [
+        (&[(16383i16, -16383i16)][..], false, &[255u8, 255][..]),
+        (
+            &[(0, 0), (16383, -16383), (16383, -16383)][..],
+            true,
+            &[255, 0, 255, 255, 0, 255][..],
+        ),
+    ] {
+        let data = two_samples(coefficients, mct);
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        let mut decoder = Decoder::new();
+        let image = decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
+        assert_eq!(image.as_u8(), Some(want), "pixels, colour transform {mct}");
+        assert!(image.warnings().is_empty(), "{:?}", image.warnings());
+        let planes = decoder
+            .decode_planes(&cs, &data, &DecodeRequest::new())
+            .unwrap();
+        let channels = coefficients.len();
+        for (c, p) in planes.planes().iter().enumerate() {
+            let Samples::I32(got) = p.samples() else {
+                panic!("{:?}", p.samples());
+            };
+            let want: Vec<i32> = (0..2).map(|x| i32::from(want[x * channels + c])).collect();
+            assert_eq!(got, &want, "component {c}, colour transform {mct}");
+        }
+    }
 }

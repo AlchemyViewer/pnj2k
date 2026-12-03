@@ -9,8 +9,8 @@
 //! sample: horizontally, one half of a line from the other half read at two
 //! offsets; vertically, a row from the rows above and below it. Integer
 //! kernels never overflow, since hostile data, and the padding they may
-//! run over, can hold any value: the 5/3's wrap, and the 16-bit 9/7's
-//! saturate.
+//! run over, can hold any value: the 5/3's in 32 and 64 bits wrap, and
+//! those in 16 bits, the 9/7's and the 5/3's, saturate.
 //!
 //! The irreversible wavelet in 16 bits works on samples with 13 fraction
 //! bits, a component's whole range spanning `1 << 13`, and multiplies with
@@ -112,16 +112,41 @@ pub(crate) fn q15(f: f64) -> i16 {
 }
 
 // 5/3 in integers (T.800 F.3.8.1).
+//
+// In 16 bits, a step's term is worked out whole and what the sample
+// becomes saturates. The 16-bit 5/3 takes components of up to 8 bits whose
+// coefficients have up to 14 bit-planes, and an image's never pass 16 bits
+// at any step; but a codestream can give any coefficients of that many
+// planes, and one step on them can reach two and a half times 2^14. A sum
+// of two samples that wrapped there came back from the other end, so that
+// a sample the 32-bit path takes to 255 came out 0: saturated, it stays at
+// the end of the range it lies past, as the output's clamp takes it, and
+// any step whose result fits 16 bits gives the 32-bit path's.
+
+/// `floor((a + b) / 2)`, which no pair of 16-bit samples takes past 16
+/// bits, worked out without their sum, which may pass.
+#[inline(always)]
+pub(crate) fn half_sum(a: i16, b: i16) -> i16 {
+    (a & b) + ((a ^ b) >> 1)
+}
+
+/// The update step's term, `floor((a + b + 2) / 4)` (Formula F-5): half of
+/// [`half_sum`] rounded up, which is the same.
+#[inline(always)]
+pub(crate) fn update_term(a: i16, b: i16) -> i16 {
+    let h = half_sum(a, b);
+    h - (h >> 1)
+}
 
 pub(crate) fn rev_update_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
-        *x = x.wrapping_sub(a.wrapping_add(b).wrapping_add(2) >> 2);
+        *x = x.saturating_sub(update_term(a, b));
     }
 }
 
 pub(crate) fn rev_predict_i16(x: &mut [i16], a: &[i16], b: &[i16]) {
     for ((x, &a), &b) in x.iter_mut().zip(a).zip(b) {
-        *x = x.wrapping_add(a.wrapping_add(b) >> 1);
+        *x = x.saturating_add(half_sum(a, b));
     }
 }
 
@@ -729,11 +754,14 @@ pub(crate) fn ict_i16(y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
 }
 
 /// One pixel through the reversible colour transform (T.800 G.2) in 16
-/// bits: red, green and blue of luma `l` and chroma `u` and `v`.
+/// bits: red, green and blue of luma `l` and chroma `u` and `v`,
+/// saturating as the 5/3's steps in 16 bits do. The chroma's quarter sum
+/// is worked out whole (`floor((u + v) / 4)` is [`half_sum`] halved), and
+/// green, then red and blue from it, saturate.
 #[inline(always)]
 pub(crate) fn rct_pixel_i16(l: i16, u: i16, v: i16) -> [i16; 3] {
-    let g = l.wrapping_sub(u.wrapping_add(v) >> 2);
-    [v.wrapping_add(g), g, u.wrapping_add(g)]
+    let g = l.saturating_sub(half_sum(u, v) >> 1);
+    [v.saturating_add(g), g, u.saturating_add(g)]
 }
 
 /// The reversible colour transform (T.800 G.2) on 16-bit rows in place.

@@ -114,6 +114,51 @@ fn the_reversible_colour_transform_is_formulae_g6_to_g8() {
     check!(rct_i64);
 }
 
+fn clamp16(v: i32) -> i16 {
+    v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+proptest! {
+    /// A 16-bit 5/3 step gives what Formulae F-5 and F-6 give in wider
+    /// integers, saturated at the ends of 16 bits: any samples, those that
+    /// no image gives included, whose sums pass 16 bits.
+    #[test]
+    fn the_16_bit_reversible_steps_saturate(x in any::<i16>(), a in any::<i16>(), b in any::<i16>()) {
+        let (wx, wa, wb) = (i32::from(x), i32::from(a), i32::from(b));
+        let mut even = [x];
+        rev_update_i16(&mut even, &[a], &[b]);
+        prop_assert_eq!(even[0], clamp16(wx - (wa + wb + 2).div_euclid(4)));
+        let mut odd = [x];
+        rev_predict_i16(&mut odd, &[a], &[b]);
+        prop_assert_eq!(odd[0], clamp16(wx + (wa + wb).div_euclid(2)));
+        prop_assert_eq!(i32::from(half_sum(a, b)), (wa + wb).div_euclid(2));
+    }
+
+    /// The 16-bit reversible colour transform gives Formulae G-6 to G-8 in
+    /// wider integers wherever their results fit 16 bits, and otherwise
+    /// green saturated, and red and blue from it saturated.
+    #[test]
+    fn the_16_bit_reversible_colour_transform_saturates(
+        l in any::<i16>(),
+        u in any::<i16>(),
+        v in any::<i16>(),
+    ) {
+        let (wl, wu, wv) = (i32::from(l), i32::from(u), i32::from(v));
+        let g = wl - (wu + wv).div_euclid(4);
+        let exact = [wv + g, g, wu + g];
+        let got = rct_pixel_i16(l, u, v);
+        if exact.iter().all(|&s| s == i32::from(clamp16(s))) {
+            prop_assert_eq!(got.map(i32::from), exact);
+        }
+        let g = clamp16(g);
+        let want = [clamp16(wv + i32::from(g)), g, clamp16(wu + i32::from(g))];
+        prop_assert_eq!(got, want);
+        let (mut y0, mut y1, mut y2) = ([l], [u], [v]);
+        rct_i16(&mut y0, &mut y1, &mut y2);
+        prop_assert_eq!([y0[0], y1[0], y2[0]], want);
+    }
+}
+
 /// The inverse irreversible transform (Formulae G-12 to G-14) of
 /// (100, -20, 30): 142.06, 85.4584 and 64.56; the fixed-point form on the
 /// same samples with five fraction bits.
