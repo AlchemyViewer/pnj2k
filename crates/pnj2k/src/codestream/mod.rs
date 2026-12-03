@@ -1244,6 +1244,9 @@ struct Parser<'a> {
     sots: Vec<Option<u32>>,
     /// Whether the header being read has held a POC marker segment.
     poc_seen: bool,
+    /// The COC, QCC and RGN marker segments the header being read has
+    /// held: the code, the component it names, and where it starts.
+    named: Vec<(u16, u16, usize)>,
     /// The indices the header being read has given its TLM, PLT, PPM and
     /// PPT marker segments (Ztlm, Zplt, Zppm, Zppt), a bit for each.
     indices: [[u64; 4]; 4],
@@ -1297,6 +1300,7 @@ impl<'a> Parser<'a> {
             ppm: Vec::new(),
             sots: Vec::new(),
             poc_seen: false,
+            named: Vec::new(),
             indices: [[0; 4]; 4],
             next_first: 0,
             later_seen: false,
@@ -1330,6 +1334,7 @@ impl<'a> Parser<'a> {
             ppm: Vec::new(),
             sots: Vec::new(),
             poc_seen: false,
+            named: Vec::new(),
             indices: [[0; 4]; 4],
             next_first: 0,
             later_seen: false,
@@ -1485,6 +1490,7 @@ impl<'a> Parser<'a> {
                 Marker::Out => return Err(Error::Truncated),
             }
         }
+        self.repeated_components()?;
         let main_end = header.pos;
         let Some(cod) = main.cod else {
             return Err(Error::Invalid {
@@ -1833,6 +1839,8 @@ impl<'a> Parser<'a> {
         }
         // A header holds one COD and one QCD at most (T.800 A.6.1, A.6.4).
         // Check for a repeat before parsing replaces the previous segment.
+        // A repeated COC, QCC or RGN for one component is found once the
+        // header is read (repeated_components).
         let twice = match code {
             COD => p.cod.is_some(),
             QCD => p.qcd.is_some(),
@@ -1849,6 +1857,7 @@ impl<'a> Parser<'a> {
                 let (c, s, extra) = segments::parse_coc(body, pos, n)?;
                 self.ht |= s.block_style & block_style::HT != 0;
                 p.coc.push((c, s));
+                self.named.push((code, c, pos));
                 extra
             }
             QCD => {
@@ -1859,11 +1868,13 @@ impl<'a> Parser<'a> {
             QCC => {
                 let (c, q, extra) = segments::parse_qcc(body, pos, n)?;
                 p.qcc.push((c, Arc::new(q)));
+                self.named.push((code, c, pos));
                 extra
             }
             RGN => {
                 let (c, s, extra) = segments::parse_rgn(body, pos, n)?;
                 p.rgn.push((c, s));
+                self.named.push((code, c, pos));
                 extra
             }
             _ => {
@@ -1883,6 +1894,32 @@ impl<'a> Parser<'a> {
             self.w
                 .push(Warning::BadSegmentLength { code, offset: pos })?;
         }
+        Ok(())
+    }
+
+    /// Warns of each COC, QCC or RGN marker segment of the header just read
+    /// that names a component one before it in the header names, in the
+    /// order the header holds them: T.800 A.6.2, A.6.5 and A.6.3 allow one
+    /// of each per component in a header. The later is used
+    /// ([`CodingParams::finish`]), as a second COD or QCD is.
+    ///
+    /// The segments are sorted, not compared pair by pair, so that a header
+    /// of many takes time in proportion to them.
+    fn repeated_components(&mut self) -> Result<(), Error> {
+        if self.named.len() > 1 {
+            self.named.sort_unstable();
+            let mut twice: Vec<(usize, u16)> = self
+                .named
+                .windows(2)
+                .filter(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1))
+                .map(|w| (w[1].2, w[1].0))
+                .collect();
+            twice.sort_unstable();
+            for (offset, code) in twice {
+                self.w.push(Warning::DuplicateSegment { code, offset })?;
+            }
+        }
+        self.named.clear();
         Ok(())
     }
 
@@ -1917,6 +1954,7 @@ impl<'a> Parser<'a> {
             self.sots.push(None);
         }
         self.poc_seen = false;
+        self.named.clear();
         self.indices = [[0; 4]; 4];
         if sot + 12 > end {
             self.cut_short()?;
@@ -2060,6 +2098,7 @@ impl<'a> Parser<'a> {
             }
             pos = skip_unexpected(data, pos, limit, code, valid_in_tile_part_header);
         }
+        self.repeated_components()?;
 
         let from = sod.unwrap_or(pos);
         let (data_end, claimed_end, next) = self.tile_part_end(sot, from, claimed)?;

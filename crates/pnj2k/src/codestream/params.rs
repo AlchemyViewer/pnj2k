@@ -40,7 +40,10 @@ impl CodingParams {
     }
 
     /// Sorts the per-component lists by component, keeping the later of two
-    /// segments that name the same one.
+    /// segments that name the same one, as the later of two COD or QCD
+    /// segments is kept. T.800 A.6.2, A.6.3 and A.6.5 allow a header one of
+    /// each per component, and a parse warns of a second
+    /// ([`Warning::DuplicateSegment`](crate::Warning::DuplicateSegment)).
     pub(crate) fn finish(&mut self) {
         last_per_component(&mut self.coc);
         last_per_component(&mut self.qcc);

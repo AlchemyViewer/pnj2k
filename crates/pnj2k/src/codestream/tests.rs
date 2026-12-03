@@ -1126,6 +1126,99 @@ fn a_second_cod_or_qcd_in_a_header_is_reported() {
     }
 }
 
+/// A header holds one COC, one QCC and one RGN at most for each component
+/// (T.800 A.6.2, A.6.5, A.6.3): a second for one component is reported,
+/// in the main header or a tile-part header, and the later one is used.
+/// One for each of two components, or for one component in each of two
+/// headers, is not reported.
+#[test]
+fn a_second_coc_qcc_or_rgn_for_a_component_is_reported() {
+    // Each pair is told apart by levels, guard bits or shift.
+    let quant = |guard: u8| vec![0, guard << 5, 8 << 3, 9 << 3, 9 << 3, 10 << 3];
+    let pairs = [
+        (
+            markers::COC,
+            vec![0, 0, 1, 4, 4, 0, 1],
+            vec![0, 0, 0, 4, 4, 0, 1],
+        ),
+        (markers::QCC, quant(2), quant(3)),
+        (markers::RGN, vec![0, 0, 5], vec![0, 0, 6]),
+    ];
+    // Component 0's levels, guard bits and shift.
+    let taken = |cs: &Codestream| {
+        let c = &cs.tile_params(0).comps[0];
+        (c.style.levels, c.quant.guard_bits, c.roi_shift)
+    };
+    for (code, first, second) in &pairs {
+        let (code, first, second) = (*code, first.as_slice(), second.as_slice());
+        let later = match code {
+            markers::COC => (0, 1, 0),
+            markers::QCC => (1, 3, 0),
+            _ => (1, 1, 6),
+        };
+        // In the main header.
+        let mut b = main_header(1);
+        seg(&mut b, code, first);
+        let at = b.len();
+        seg(&mut b, code, second);
+        let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+        let cs = lenient(&b);
+        assert_eq!(
+            cs.warnings(),
+            [Warning::DuplicateSegment { code, offset: at }],
+            "{code:04X}"
+        );
+        assert_eq!(taken(&cs), later, "{code:04X}");
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(Warning::DuplicateSegment { code, offset: at })
+        );
+
+        // In a tile-part header, a third for the same component too.
+        let mut header = Vec::new();
+        seg(&mut header, code, first);
+        let at = main_header(1).len() + 12 + header.len();
+        seg(&mut header, code, first);
+        let third = main_header(1).len() + 12 + header.len();
+        seg(&mut header, code, second);
+        let b = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
+        let cs = lenient(&b);
+        assert_eq!(
+            cs.warnings(),
+            [
+                Warning::DuplicateSegment { code, offset: at },
+                Warning::DuplicateSegment {
+                    code,
+                    offset: third
+                }
+            ],
+            "{code:04X}"
+        );
+        assert_eq!(taken(&cs), later, "{code:04X}");
+        Codestream::parse(&b, Mode::Strict).unwrap_err();
+
+        // One in the main header and one in the tile-part header.
+        let mut b = main_header(1);
+        seg(&mut b, code, first);
+        let mut header = Vec::new();
+        seg(&mut header, code, second);
+        let b = eoc([b, tile_part(0, &header, &[0, 0], None)].concat());
+        let cs = strict(&b);
+        assert_eq!(taken(&cs), later, "{code:04X}");
+
+        // One for each of two components.
+        let mut other = second.to_vec();
+        other[0] = 1;
+        let mut b = vec![0xFF, 0x4F];
+        seg(&mut b, SIZ, &siz(8, 8, 8, 2));
+        seg(&mut b, markers::COD, &COD);
+        seg(&mut b, markers::QCD, &QCD);
+        seg(&mut b, code, first);
+        seg(&mut b, code, &other);
+        strict(&eoc([b, tile_part(0, &[], &[0, 0], None)].concat()));
+    }
+}
+
 /// TLM, PLT, PPM and PPT number their segments in a header apart: an index
 /// given twice in one header is reported, and once in each of two is not.
 #[test]

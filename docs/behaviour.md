@@ -292,7 +292,10 @@ In lenient mode:
   allows one). An SOT or EOC marker in a tile-part header ends that header,
   and the tile-part has no packet data.
 - **Repeated segments.** A second COD or QCD in one header is used in place
-  of the first (`Warning::DuplicateSegment`). The same warning marks a TLM,
+  of the first (`Warning::DuplicateSegment`). So is a second COC, QCC or
+  RGN for one component in one header, of which A.6.2, A.6.5 and A.6.3
+  allow one per component: the later one gives that component's values,
+  as a later COD or QCD gives the header's. The same warning marks a TLM,
   PLT, PPM or PPT segment whose index (Ztlm, Zplt, Zppm or Zppt) one before
   it in the header has: A.7 numbers each kind's segments in a header
   apart, which no more than 256 can be. Packed headers of one index are

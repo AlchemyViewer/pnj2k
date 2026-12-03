@@ -138,6 +138,10 @@ as written.
   as a decode reads it (`Warning::ProgressionSampling`; in C,
   `PNJ2K_WARNING_OTHER`, its message naming it), which strict mode
   fails on.
+- A second COC, QCC or RGN marker segment for one component in one
+  header, of which T.800 A.6.2, A.6.5 and A.6.3 allow one, is warned of
+  as a second COD or QCD is (`Warning::DuplicateSegment`), which strict
+  mode fails on; lenient mode takes the later one's values.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or

@@ -251,6 +251,11 @@ pub enum Warning {
     /// T.800 allows only one of each per header; the later segment takes
     /// precedence.
     ///
+    /// Also a COC, QCC or RGN marker segment that names a component one
+    /// before it in the same header names, of which T.800 A.6.2, A.6.5 and
+    /// A.6.3 allow one per component: as for COD and QCD, the later
+    /// segment's values take precedence for that component.
+    ///
     /// Also reports repeated TLM, PLT, PPM or PPT indices. Ztlm, Zplt, Zppm
     /// and Zppt distinguish at most 256 segments of each kind per header.
     /// Segments sharing an index are read in file order. See T.800 A.7.
