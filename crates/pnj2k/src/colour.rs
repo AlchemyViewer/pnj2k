@@ -27,6 +27,12 @@ use crate::{
 
 pub(crate) use icc::Curve;
 
+/// Profiles made for tests, for the files tests make of them.
+#[cfg(test)]
+pub(crate) mod test_profiles {
+    pub(crate) use super::icc::tests::{gamma, profile, tag_data, xyz};
+}
+
 /// How an image's colour channels convert to sRGB.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Conversion {

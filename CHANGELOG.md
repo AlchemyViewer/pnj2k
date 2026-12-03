@@ -60,8 +60,12 @@ as written.
   restricted ICC profiles read by the crate. Three-component matrix-based
   input and display profiles convert through XYZ D50, Bradford adaptation
   to D65, and sRGB. Monochrome profiles map grey to luminance, then apply
-  the sRGB curve. Calculations use `f64`, with one rounding to the output
-  depth. Opacity is unchanged. The first colour specification box is used.
+  the sRGB curve. A profile that also holds a transform by lookup tables
+  for rendering intent 0 (A2B0, B2A0, D2B0 or B2D0), which colour
+  management would use instead, is `Error::Unsupported`, a JPH file's
+  of any class among them. Calculations use `f64`, with one rounding to
+  the output depth. Opacity is unchanged. The first colour specification
+  box is used.
   Of a colour a JPH file gives several channels (T.814 D.6.2), the first
   is converted and the others are left out.
 - `DecodeRequest::upsample`: subsampled components upsampled to the

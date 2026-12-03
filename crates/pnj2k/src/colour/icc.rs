@@ -6,7 +6,10 @@
 //! what such a profile's transform to the profile connection space needs
 //! is read: the header's class, colour space and connection space, and the
 //! grey or the red, green and blue tone reproduction curves and colorants.
-//! Every offset and length is checked against the profile's bytes.
+//! Every offset and length is checked against the profile's bytes. A
+//! profile that also holds a transform by lookup tables for rendering
+//! intent 0, which colour management would use in their place, is refused
+//! rather than converted otherwise than it would be.
 
 use crate::Error;
 
@@ -99,6 +102,20 @@ const UNRESTRICTED: Error = Error::Unsupported(
     "ICC profiles other than the monochrome and three-component matrix-based input and display profiles of T.800 I.3.2",
 );
 
+/// The tags of a transform by lookup tables for rendering intent 0, each
+/// way: from the device to the connection space (AToB0, and DToB0 in
+/// floating point) and back. ISO 15076-1 has colour management use them
+/// in place of a profile's curves and matrix, which are all a restricted
+/// profile's transform is (T.800 I.3.2, J.8).
+const TABLES: [&[u8; 4]; 4] = [b"A2B0", b"B2A0", b"D2B0", b"B2D0"];
+
+/// What a profile of a transform by lookup tables fails with: converted
+/// by its curves and matrix alone, it would not give what colour
+/// management gives.
+const TABLED: Error = Error::Unsupported(
+    "ICC profiles of a lookup-table transform (an A2B0, B2A0, D2B0 or B2D0 tag), which colour management uses in place of the curves and matrix",
+);
+
 fn u16_at(p: &[u8], at: usize) -> Option<u16> {
     let b = p.get(at..at.checked_add(2)?)?;
     Some(u16::from_be_bytes([b[0], b[1]]))
@@ -120,8 +137,9 @@ fn fixed_at(p: &[u8], at: usize) -> Option<f64> {
 ///
 /// [`Error::Invalid`] where the profile's header, tag table or tags do not
 /// fit its bytes or hold what their types need; [`Error::Unsupported`]
-/// for a profile of another class, colour space or connection space, or
-/// without the tags its class needs; [`Error::LimitExceeded`] for a curve
+/// for a profile of another class, colour space or connection space,
+/// without the tags its class needs, or with a transform by lookup tables
+/// beside them ([`TABLES`]); [`Error::LimitExceeded`] for a curve
 /// table of more than 65,536 entries; [`Error::OutOfMemory`] if a curve
 /// table cannot be allocated.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
@@ -139,6 +157,13 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
     let count = u32_at(p, 128).ok_or_else(invalid)? as usize;
     if count > (size - 132) / 12 {
         return Err(invalid());
+    }
+    let (table, _) = p[132..132 + 12 * count].as_chunks::<12>();
+    if table
+        .iter()
+        .any(|t| TABLES.iter().any(|sig| t.starts_with(*sig)))
+    {
+        return Err(TABLED);
     }
     // The first tag of each signature, as its data.
     let tag = |sig: &[u8; 4]| -> Result<Option<&[u8]>, Error> {
@@ -381,6 +406,38 @@ pub(crate) mod tests {
             ],
         );
         assert_eq!(parse(&p), Err(UNRESTRICTED));
+    }
+
+    /// A profile of a transform by lookup tables for rendering intent 0,
+    /// either way, beside its curves and matrix, is refused: colour
+    /// management would convert by the tables. Tables of other intents
+    /// leave intent 0 to the curves and matrix.
+    #[test]
+    fn profiles_of_lookup_tables_are_refused() {
+        let lut = || tag_data(b"mAB ", &[3, 3, 0, 0, 0, 0, 0, 0]);
+        let matrix = |extra: &[u8; 4]| {
+            profile(
+                b"mntr",
+                b"RGB ",
+                &[
+                    (b"rXYZ", xyz(0.4361, 0.2225, 0.0139)),
+                    (b"gXYZ", xyz(0.3851, 0.7169, 0.0971)),
+                    (b"bXYZ", xyz(0.1431, 0.0606, 0.7141)),
+                    (b"rTRC", gamma(2.2)),
+                    (b"gTRC", gamma(2.2)),
+                    (b"bTRC", gamma(2.2)),
+                    (extra, lut()),
+                ],
+            )
+        };
+        for sig in TABLES {
+            assert_eq!(parse(&matrix(sig)), Err(TABLED), "{sig:?}");
+            let grey = profile(b"scnr", b"GRAY", &[(sig, lut()), (b"kTRC", gamma(1.8))]);
+            assert_eq!(parse(&grey), Err(TABLED), "{sig:?}");
+        }
+        for sig in [b"A2B1", b"B2A2", b"desc"] {
+            assert!(matches!(parse(&matrix(sig)), Ok(Profile::Matrix { .. })));
+        }
     }
 
     #[test]

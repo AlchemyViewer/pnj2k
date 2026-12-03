@@ -2568,6 +2568,61 @@ mod tests {
         assert_eq!(srgb(&mapped), (PixelFormat::Gray8, inverted));
     }
 
+    /// An ICC profile that holds a transform by lookup tables for
+    /// rendering intent 0 beside its curves and matrix, a JPH file's of any
+    /// class (method 3, T.814 D.4.2) or a JP2 file's restricted one
+    /// (method 2), is not converted to sRGB (`Unsupported`): colour
+    /// management would convert by the tables. A decode that does not
+    /// convert reads no profile.
+    #[test]
+    fn an_icc_profile_of_lookup_tables_is_not_converted() {
+        use crate::colour::test_profiles::{gamma, profile, tag_data, xyz};
+        let px = samples(3);
+        let profile = |table: Option<&[u8; 4]>| {
+            let mut tags = vec![
+                (b"rXYZ", xyz(0.4361, 0.2225, 0.0139)),
+                (b"gXYZ", xyz(0.3851, 0.7169, 0.0971)),
+                (b"bXYZ", xyz(0.1431, 0.0606, 0.7141)),
+                (b"rTRC", gamma(1.0)),
+                (b"gTRC", gamma(1.0)),
+                (b"bTRC", gamma(1.0)),
+            ];
+            tags.extend(table.map(|t| (t, tag_data(b"mAB ", &[3, 3, 0, 0]))));
+            profile(b"scnr", b"RGB ", &tags)
+        };
+        for (brand, method, cs) in [
+            (b"jph ", 3, lossless_ht(&px, 8, 3)),
+            (b"jp2 ", 2, lossless(&px, 8, 3)),
+        ] {
+            for table in [None, Some(b"A2B0"), Some(b"B2A0")] {
+                let colr = [&[method, 0, 0][..], &profile(table)].concat();
+                let f = file_of(&[
+                    boxed(b"ftyp", &[&brand[..], &[0; 4], brand].concat()),
+                    header_box(&[ihdr(3), boxed(b"colr", &colr)]),
+                    boxed(b"jp2c", &cs),
+                ]);
+                let parsed = strict(&f);
+                let decode = |req: &crate::DecodeRequest<'_>| {
+                    crate::Decoder::new().decode(&parsed, &f, req).map(|_| ())
+                };
+                let srgb = crate::DecodeRequest::new().srgb(true);
+                let got = (decode(&srgb), parsed.decoded_shape(&srgb).map(|_| ()));
+                if table.is_some() {
+                    assert!(
+                        matches!(
+                            got,
+                            (Err(Error::Unsupported(_)), Err(Error::Unsupported(_)))
+                        ),
+                        "{brand:?} {table:?}: {got:?}"
+                    );
+                } else {
+                    assert_eq!(got, (Ok(()), Ok(())));
+                }
+                decode(&crate::DecodeRequest::new()).unwrap();
+            }
+        }
+    }
+
     /// A JPH file's channels may share a colour, and name colours of the
     /// application's own, but only one is an opacity channel, of the
     /// whole image (T.814 D.6).

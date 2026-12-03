@@ -334,10 +334,13 @@ impl<'a> DecodeRequest<'a> {
     /// The arithmetic is in `f64` and each pixel is rounded once, to the
     /// depth of the request's format or, without one, to 16 bits where a
     /// channel is deeper than 8 and to 8 otherwise. The decode fails with
-    /// [`Error::Unsupported`] for another enumerated space or an ICC
-    /// profile outside the restricted set, [`Error::Invalid`] for a profile
-    /// that cannot be read or fewer channels than the space has colours,
-    /// and [`Error::InvalidRequest`] where the request names
+    /// [`Error::Unsupported`] for another enumerated space, an ICC profile
+    /// outside the restricted set, or one that also holds a transform by
+    /// lookup tables for rendering intent 0 (an A2B0, B2A0, D2B0 or B2D0
+    /// tag), which colour management would take in place of its curves and
+    /// matrix, a JPH file's of any class among them; [`Error::Invalid`]
+    /// for a profile that cannot be read or fewer channels than the space
+    /// has colours, and [`Error::InvalidRequest`] where the request names
     /// [`components`](Self::components), which turns the channels off.
     ///
     /// # Examples

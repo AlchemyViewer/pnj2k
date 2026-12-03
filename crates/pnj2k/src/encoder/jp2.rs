@@ -72,7 +72,10 @@ impl Jp2 {
     /// [`Colour::GREYSCALE`], [`Colour::SYCC`]), each of unsigned colour
     /// channels alone (T.800 Table I.10). A restricted ICC profile
     /// (T.800 I.3.2) is a monochrome or three-component matrix-based input or
-    /// display profile.
+    /// display profile, whose curves and matrix are its transform: one that
+    /// also holds a transform by lookup tables for rendering intent 0 (an
+    /// A2B0, B2A0, D2B0 or B2D0 tag), which colour management would take
+    /// instead, is refused.
     #[must_use]
     pub fn colour(mut self, colour: Colour) -> Self {
         self.colour = Some(colour);

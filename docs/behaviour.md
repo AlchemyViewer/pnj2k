@@ -624,7 +624,11 @@ In lenient mode:
   sYCC (16 to 18), or an ICC profile other than a monochrome or
   three-component matrix-based input or display profile with an XYZ
   connection space, is `Error::Unsupported`; so is a curve of more than
-  65,536 entries. A profile whose size, tag table or tags do not fit its
+  65,536 entries, and a profile, a JPH file's of any class (method 3) or
+  a restricted one, that holds a transform by lookup tables for
+  rendering intent 0 (an A2B0, B2A0, D2B0 or B2D0 tag) beside its curves
+  and matrix: ISO 15076-1 has colour management take the tables, which
+  pnj2k does not read. A profile whose size, tag table or tags do not fit its
   bytes, or whose tags do not hold what their types need, is
   `Error::Invalid`, as are fewer channels than the colour space has
   colours. A JPH file's parameterised colour space is luma alone where
