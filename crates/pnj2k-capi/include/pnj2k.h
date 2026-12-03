@@ -801,6 +801,13 @@ typedef enum pnj2k_warning_kind {
    * Its passes are decoded as they would be without that byte.
    */
   PNJ2K_WARNING_BAD_TERMINATION = 31,
+  /**
+   * A tile-part's packet data holds bytes, from `offset`, that no packet
+   * of its tile takes (T.800 B.11).
+   *
+   * They are ignored.
+   */
+  PNJ2K_WARNING_TRAILING_PACKET_DATA = 32,
 } pnj2k_warning_kind;
 
 /**

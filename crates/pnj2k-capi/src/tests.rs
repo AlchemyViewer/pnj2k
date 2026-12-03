@@ -1742,7 +1742,7 @@ fn every_warning_has_a_kind_of_its_own() {
         PNJ2K_WARNING_PROFILE_RESTRICTION, PNJ2K_WARNING_PROGRESSION_SAMPLING,
         PNJ2K_WARNING_SEGMENT_OVERRUN, PNJ2K_WARNING_TILE_PART_ORDER,
         PNJ2K_WARNING_TOO_MANY_PASSES, PNJ2K_WARNING_TOO_MANY_VOLUMES, PNJ2K_WARNING_TRAILING_DATA,
-        PNJ2K_WARNING_TRUNCATED, PNJ2K_WARNING_UNKNOWN_MARKER,
+        PNJ2K_WARNING_TRAILING_PACKET_DATA, PNJ2K_WARNING_TRUNCATED, PNJ2K_WARNING_UNKNOWN_MARKER,
     };
     let all = [
         (W::Truncated, PNJ2K_WARNING_TRUNCATED, 0, 0, 0),
@@ -1929,6 +1929,13 @@ fn every_warning_has_a_kind_of_its_own() {
             0,
             0,
             23,
+        ),
+        (
+            W::TrailingPacketData { offset: 24 },
+            PNJ2K_WARNING_TRAILING_PACKET_DATA,
+            0,
+            24,
+            0,
         ),
         (W::HtNotDeclared, PNJ2K_WARNING_HT_NOT_DECLARED, 0, 0, 0),
         (

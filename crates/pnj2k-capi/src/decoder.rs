@@ -296,12 +296,15 @@ pub(crate) fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32)
         PNJ2K_WARNING_PROFILE_RESTRICTION, PNJ2K_WARNING_PROGRESSION_SAMPLING,
         PNJ2K_WARNING_SEGMENT_OVERRUN, PNJ2K_WARNING_TILE_PART_ORDER,
         PNJ2K_WARNING_TOO_MANY_PASSES, PNJ2K_WARNING_TOO_MANY_VOLUMES, PNJ2K_WARNING_TRAILING_DATA,
-        PNJ2K_WARNING_TRUNCATED, PNJ2K_WARNING_UNKNOWN_MARKER,
+        PNJ2K_WARNING_TRAILING_PACKET_DATA, PNJ2K_WARNING_TRUNCATED, PNJ2K_WARNING_UNKNOWN_MARKER,
     };
     let at = |offset: &usize| *offset as u64;
     match w {
         Warning::Truncated => (PNJ2K_WARNING_TRUNCATED, 0, 0, 0),
         Warning::TrailingData { offset } => (PNJ2K_WARNING_TRAILING_DATA, 0, at(offset), 0),
+        Warning::TrailingPacketData { offset } => {
+            (PNJ2K_WARNING_TRAILING_PACKET_DATA, 0, at(offset), 0)
+        }
         Warning::LengthPastEnd { offset } => (PNJ2K_WARNING_LENGTH_PAST_END, 0, at(offset), 0),
         Warning::LengthMismatch { offset } => (PNJ2K_WARNING_LENGTH_MISMATCH, 0, at(offset), 0),
         Warning::UnknownMarker { code, offset, .. } => {

@@ -184,10 +184,10 @@ as written.
   (A.8.1, `Warning::InvalidSegment`); lenient mode reads past either.
 - Bytes of a tile-part's data that no packet of its tile takes, in a
   codestream whole, are warned of (`Warning::TrailingPacketData`; in C,
-  `PNJ2K_WARNING_OTHER`, its message naming it), which strict mode fails
-  on: bytes after a tile's last packet that its tile-part's length
-  counts, and data of a tile-part whose packets' headers PPM or PPT does
-  not hold (T.800 B.11). They are ignored.
+  `PNJ2K_WARNING_TRAILING_PACKET_DATA`), which strict mode fails on:
+  bytes after a tile's last packet that its tile-part's length counts,
+  and data of a tile-part whose packets' headers PPM or PPT does not
+  hold (T.800 B.11). They are ignored.
 - A second COC, QCC or RGN marker segment for one component in one
   header, of which T.800 A.6.2, A.6.5 and A.6.3 allow one, is warned of
   as a second COD or QCD is (`Warning::DuplicateSegment`), which strict
