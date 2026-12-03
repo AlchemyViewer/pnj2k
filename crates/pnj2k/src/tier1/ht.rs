@@ -163,6 +163,31 @@ struct Set {
     outside: bool,
 }
 
+impl Set {
+    /// The passes of the set a decoder decodes, Z_blk (T.814 B.3), where
+    /// its cleanup pass codes bit-plane `plane` of the block's
+    /// `contributions`: the cleanup pass, and the refinement passes after
+    /// it where their segment holds bytes and a bit-plane lies below for
+    /// them to code. Gives too whether the headers gave refinement passes
+    /// where none does.
+    fn passes(&self, contributions: &[Contribution], plane: u32) -> (u32, bool) {
+        if self.refinement_passes == 0 {
+            return (1, false);
+        }
+        // The refinement passes code the plane below, which is none.
+        if plane == 0 {
+            return (1, true);
+        }
+        // The passes of a refinement segment that holds nothing are not
+        // decoded.
+        let refinement = &contributions[self.refinement.clone()];
+        if refinement.iter().all(|c| c.len == 0) {
+            return (1, false);
+        }
+        (1 + self.refinement_passes.min(2), false)
+    }
+}
+
 /// Finds the HT set to decode among a code-block's contributions: the
 /// last of those before set `below` whose cleanup segment holds bytes, or
 /// none where there is none.
@@ -674,19 +699,12 @@ impl Decoder {
         }
         let set = find_set(blk.contributions, u32::MAX).ok()??;
         let plane = (blk.planes.checked_sub(1)?).checked_sub(set.index)?;
-        let mut faults = Faults::default();
-        let mut passes = 1 + set.refinement_passes.min(2);
-        // The refinement passes code the plane below, which is none.
-        if passes > 1 && plane == 0 {
-            faults.too_many_passes = true;
-            passes = 1;
-        }
+        let (passes, too_many_passes) = set.passes(blk.contributions, plane);
+        let mut faults = Faults {
+            too_many_passes,
+            ..Faults::default()
+        };
         let refinement = &blk.contributions[set.refinement.clone()];
-        // The passes of a refinement segment that holds nothing are not
-        // decoded (T.814 B.3).
-        if passes > 1 && refinement.iter().all(|c| c.len == 0) {
-            passes = 1;
-        }
         // Segments the decoder does not take, or too long for a copy of
         // them to be held, are left before any is copied.
         let held = |range: &Range<usize>| {
@@ -784,12 +802,10 @@ impl Decoder {
                 Some(kept) => (kept, 0),
                 None => (0, dropped - plane),
             };
-            let mut passes = 1 + set.refinement_passes.min(2);
-            if passes > 1 && plane == 0 {
-                faults.too_many_passes = true;
-            }
-            // The refinement passes code the plane below, which is none
-            // or one not kept.
+            let (mut passes, too_many_passes) = set.passes(blk.contributions, plane);
+            faults.too_many_passes |= too_many_passes;
+            // The refinement passes code the plane below, which is one not
+            // kept.
             if kept == 0 {
                 passes = 1;
             }
@@ -802,11 +818,6 @@ impl Decoder {
             let cleanup = buf.len();
             for c in &blk.contributions[set.refinement] {
                 buf.extend_from_slice(&data[c.range()]);
-            }
-            // The passes of a refinement segment that holds nothing are
-            // not decoded (T.814 B.3).
-            if buf.len() == cleanup {
-                passes = 1;
             }
             let (cup, refinement) = buf.split_at_mut(cleanup);
             faults.marker |= holds_marker(cup) || holds_marker(refinement);

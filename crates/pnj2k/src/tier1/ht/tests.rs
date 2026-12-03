@@ -297,6 +297,32 @@ fn a_cleanup_magnitude_may_reach_into_the_zero_bit_planes() {
     }
 }
 
+/// Z_blk (T.814 B.3), which both decoders take from [`Set::passes`]: the
+/// cleanup pass alone where the set has no refinement passes or their
+/// segment holds no bytes, or where the cleanup pass codes the block's
+/// last bit-plane, which leaves none below for them, and the headers gave
+/// too many; otherwise it and one or both refinement passes.
+#[test]
+fn z_blk_counts_the_passes_whose_segments_hold_bytes() {
+    let passes = |given: &[(u32, u16, bool)], plane: u32| {
+        let given = contributions(given);
+        let set = find_set(&given, u32::MAX).unwrap().unwrap();
+        set.passes(&given, plane)
+    };
+    for (given, z_blk) in [
+        (&[(9, 1, true)][..], 1),
+        (&[(9, 1, true), (4, 1, true)], 2),
+        (&[(9, 1, true), (4, 2, true)], 3),
+        (&[(9, 1, true), (4, 1, true), (3, 1, false)], 3),
+        (&[(9, 1, true), (0, 1, true), (3, 1, false)], 3),
+        (&[(9, 1, true), (0, 2, true)], 1),
+        (&[(9, 1, true), (0, 1, true), (0, 1, false)], 1),
+    ] {
+        assert_eq!(passes(given, 5), (z_blk, false), "{given:?}");
+        assert_eq!(passes(given, 0), (1, given.len() > 1), "{given:?}");
+    }
+}
+
 /// The suffix lengths T.814 7.1.1 allows an HT cleanup segment, which both
 /// decoders and Tier-2 take from [`suffix_len`]: 2 <= Scup <= min(Lcup,
 /// 4079), of a segment of 2 <= Lcup < 65535 bytes.
