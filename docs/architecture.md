@@ -713,9 +713,11 @@ file's. Deeper
 components use `i32` or `f32`.
 
 A component whose precision or bit-planes exceed these paths, including
-ROI shifts, sends the tile to `transform/mod.rs` for whole-plane synthesis.
-Each component uses `i32` or `f32` where sufficient and `i64` or `f64`
-otherwise. The whole-plane transform is also the line-based transform's
+ROI shifts, goes to `transform/mod.rs` for whole-plane synthesis, with
+the other two where the colour transform joins it to them. Each uses
+`i32` or `f32` where sufficient and `i64` or `f64` otherwise. The tile's
+other components stay on the line-based paths, so that a component
+decodes to the same samples whatever else a decode asks for. The whole-plane transform is also the line-based transform's
 test reference. Neither's integer lifting overflows, because hostile blocks
 can produce arbitrary coefficients: the 5/3 in 32 and 64 bits wraps in
 both, and the 16-bit 5/3 and 9/7, which the line-based transform alone
@@ -834,8 +836,8 @@ buffers if the total exceeds the limits.
 
 Repeated successful decodes reuse buffers when the parsed `Codestream`,
 input data and request are unchanged. Writing into a caller's buffer then
-allocates nothing if lines go directly into 8-bit pixels, no tile is
-decoded whole and there are no warnings. `allocations` checks this with a
+allocates nothing if lines go directly into 8-bit pixels, no
+tile-component is decoded whole and there are no warnings. `allocations` checks this with a
 counting allocator. It also checks peak memory against the sample and
 layout limits, with the measured worker-thread running cost allowed for
 parallel decodes.

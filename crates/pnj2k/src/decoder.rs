@@ -14,9 +14,11 @@
 //! integer output. Fixed point maps the component's range to 13 bits. Other
 //! line-based paths use `i32` and `f32`.
 //!
-//! A tile is decoded whole if any component exceeds those types' precision
-//! or bit-plane range, including any ROI shift. Each component then uses
-//! `i32` or `f32` where sufficient, and `i64` or `f64` otherwise.
+//! A tile-component that exceeds those types' precision or bit-plane range,
+//! including any ROI shift, is decoded whole, in `i32` or `f32` where
+//! sufficient and `i64` or `f64` otherwise; so are the other two where the
+//! colour transform joins it to them. The tile's other components are
+//! decoded line by line, as they are where a decode asks for them alone.
 //!
 //! [`pipeline`]: crate::pipeline
 
@@ -1604,7 +1606,7 @@ impl Decoder {
     /// 8 bits, unsigned and not subsampled, with no JP2 palette or channel
     /// definitions to apply, the lines go straight into the buffer; decoding
     /// the same parsed codestream and its parsed data again with the same
-    /// request then allocates nothing unless a tile is
+    /// request then allocates nothing unless a tile-component is
     /// decoded whole, the decode warns, or it is spread over threads and
     /// takes the image's tiles at once. Other decodes make planes first,
     /// and allocate them on every decode.
@@ -2166,15 +2168,25 @@ impl Decoder {
         };
         let deep = (0..n).any(|c| self.needed[c] && self.paths[c] == Path::Deep);
         if deep {
-            // A tile decoded whole counts its samples against the limit as
-            // it comes, which tiles decoded at once cannot each do: such a
-            // decode ends here, and its tiles are decoded in turn.
+            // A tile-component decoded whole counts its samples against the
+            // limit as it comes, which tiles decoded at once cannot each do:
+            // such a decode ends here, and its tiles are decoded in turn.
             if self.share.is_some() {
                 return Err(Error::InvalidRequest(
                     "a tile decoded whole is not decoded beside others",
                 ));
             }
-            return self.deep_tile(cs, data, t, p, req, comps, mct_ok, tile, target, w);
+            // The components too deep for the line-based paths whole, the
+            // colour transform's three together where it joins them, and
+            // the rest line by line, as each is decoded where it is asked
+            // for alone.
+            let whole = mct_ok && self.paths[0] == Path::Deep;
+            self.deep_tile(cs, data, t, p, req, comps, whole, tile, target, w)?;
+            if (0..n).all(|c| !self.needed[c] || self.paths[c] == Path::Deep) {
+                return Ok(());
+            }
+            let mct = mct_ok && !whole;
+            return self.lines_tile(cs, data, t, p, req, comps, mct, tile, target, w);
         }
         // Two bands of its rows at once, where its executor's threads
         // fall into groups; else, or where its rows cannot be split,
@@ -2188,7 +2200,8 @@ impl Decoder {
         self.lines_tile(cs, data, t, p, req, comps, mct_ok, tile, target, w)
     }
 
-    /// Decodes a tile line by line.
+    /// Decodes a tile line by line: the components it needs that are not
+    /// decoded whole.
     #[expect(
         clippy::too_many_arguments,
         reason = "a decode's inputs and running state, grouped by no other call"
@@ -2207,6 +2220,7 @@ impl Decoder {
         w: &mut Warnings,
     ) -> Result<(), Error> {
         let n = p.comps.len();
+        let lined = |c: usize| self.needed[c] && self.paths[c] != Path::Deep;
         grow(&mut self.chains16, n, Mutex::default)?;
         grow(&mut self.chains32, n, Mutex::default)?;
         grow(&mut self.chains_f, n, Mutex::default)?;
@@ -2219,10 +2233,7 @@ impl Decoder {
         grow(&mut self.lines32, n, Vec::new)?;
         grow(&mut self.lines_f, n, Vec::new)?;
         grow(&mut self.bytes, MAX_CHANNELS, Vec::new)?;
-        for c in 0..n {
-            if !self.needed[c] {
-                continue;
-            }
+        for c in (0..n).filter(|&c| lined(c)) {
             let tc = tile.comps[c];
             let cp = &p.comps[c];
             let s = Setup {
@@ -2241,7 +2252,7 @@ impl Decoder {
                 Path::Irr16 => lay_chain(&mut self.chains16[c], &s, &pipeline::IRR_I16, true),
                 Path::Rev32 => lay_chain(&mut self.chains32[c], &s, &pipeline::REV_I32, false),
                 Path::Irr32 => lay_chain(&mut self.chains_f[c], &s, &pipeline::IRR_F32, false),
-                Path::Deep => unreachable!("deep tiles are decoded whole"),
+                Path::Deep => unreachable!("deep tile-components are decoded whole"),
             }?;
             self.windows[c] = window;
         }
@@ -2255,14 +2266,14 @@ impl Decoder {
                 _ => 2,
             };
             let mut feeds = [0; 3];
-            for c in (0..n).filter(|&c| self.needed[c]) {
+            for c in (0..n).filter(|&c| lined(c)) {
                 feeds[lane(self.paths[c])] += 1 + 3 * usize::from(tile.comps[c].levels);
             }
             self.ahead.begin(feeds, 1, threads)?;
             // Each component's strips take feeds from where those of every
             // strip of the components before it on its sample type end.
             let mut first = [0u32; 3];
-            for c in (0..n).filter(|&c| self.needed[c]) {
+            for c in (0..n).filter(|&c| lined(c)) {
                 let strips = 1 + 3 * u32::from(tile.comps[c].levels);
                 let ahead = &mut self.ahead;
                 match self.paths[c] {
@@ -2278,7 +2289,7 @@ impl Decoder {
                     Path::Irr32 => {
                         own(&mut self.chains_f[c]).feed(ahead, &pipeline::IRR_F32, first[2])
                     }
-                    Path::Deep => unreachable!("deep tiles are decoded whole"),
+                    Path::Deep => unreachable!("deep tile-components are decoded whole"),
                 }?;
                 first[lane(self.paths[c])] += strips;
             }
@@ -2316,7 +2327,7 @@ impl Decoder {
             grow(&mut self.taps16, helpers, Tap::default)?;
             grow(&mut self.taps32, helpers, Tap::default)?;
             grow(&mut self.taps_f, helpers, Tap::default)?;
-            for c in (0..n).filter(|&c| self.needed[c]) {
+            for c in (0..n).filter(|&c| lined(c)) {
                 let h = self.piped.len();
                 if h == helpers {
                     break;
@@ -2333,7 +2344,7 @@ impl Decoder {
                     }
                     Path::Rev32 => self.pipes32[h].lay(&mut self.taps32[h], lines, width),
                     Path::Irr32 => self.pipes_f[h].lay(&mut self.taps_f[h], lines, width),
-                    Path::Deep => unreachable!("deep tiles are decoded whole"),
+                    Path::Deep => unreachable!("deep tile-components are decoded whole"),
                 }?;
                 self.slots[c] = h as u32;
                 self.piped.push(c as u32);
@@ -2562,7 +2573,7 @@ impl Decoder {
                     Path::Irr16 => lay_chain(c16, &s, &pipeline::IRR_I16, true),
                     Path::Rev32 => lay_chain(c32, &s, &pipeline::REV_I32, false),
                     Path::Irr32 => lay_chain(cf, &s, &pipeline::IRR_F32, false),
-                    Path::Deep => unreachable!("deep tiles are decoded whole"),
+                    Path::Deep => unreachable!("deep tile-components are decoded whole"),
                 }?;
                 if band == 0 {
                     self.lower.above[c] = laid;
@@ -2612,7 +2623,7 @@ impl Decoder {
                     Path::Irr16 => own(c16).feed(ahead, &pipeline::IRR_I16, first[l]),
                     Path::Rev32 => own(c32).feed(ahead, &pipeline::REV_I32, first[l]),
                     Path::Irr32 => own(cf).feed(ahead, &pipeline::IRR_F32, first[l]),
-                    Path::Deep => unreachable!("deep tiles are decoded whole"),
+                    Path::Deep => unreachable!("deep tile-components are decoded whole"),
                 }?;
                 first[l] += strips;
             }
@@ -2684,7 +2695,7 @@ impl Decoder {
                 Path::Rev16 | Path::Irr16 => self.pipes16[h].lay(&mut self.taps16[h], lines, width),
                 Path::Rev32 => self.pipes32[h].lay(&mut self.taps32[h], lines, width),
                 Path::Irr32 => self.pipes_f[h].lay(&mut self.taps_f[h], lines, width),
-                Path::Deep => unreachable!("deep tiles are decoded whole"),
+                Path::Deep => unreachable!("deep tile-components are decoded whole"),
             }?;
             self.slots[c] = h as u32;
             self.piped.push(c as u32);
@@ -2714,7 +2725,7 @@ impl Decoder {
                 }
                 Path::Rev32 => lower.pipes32[h].lay(&mut lower.taps32[h], lines, width),
                 Path::Irr32 => lower.pipes_f[h].lay(&mut lower.taps_f[h], lines, width),
-                Path::Deep => unreachable!("deep tiles are decoded whole"),
+                Path::Deep => unreachable!("deep tile-components are decoded whole"),
             }?;
             lower.slots[c] = h as u32;
             lower.piped.push(c as u32);
@@ -2961,8 +2972,9 @@ impl Decoder {
         Ok(true)
     }
 
-    /// Decodes a tile whole, for components the line-based paths cannot
-    /// hold.
+    /// Decodes whole the components of a tile that the line-based paths
+    /// cannot hold: those it needs whose path is [`Path::Deep`], through
+    /// the colour transform where `mct`.
     #[expect(
         clippy::too_many_arguments,
         reason = "a decode's inputs and running state, grouped by no other call"
@@ -3002,7 +3014,7 @@ impl Decoder {
             band: 0,
         };
         for (c, slot) in work.iter_mut().enumerate() {
-            if self.needed[c] {
+            if self.needed[c] && self.paths[c] == Path::Deep {
                 *slot = Some(component(&mut ctx, cs, p, c, req.reduce)?);
             }
         }
@@ -3041,14 +3053,15 @@ impl Decoder {
         Ok(())
     }
 
-    /// The most memory decoding a tile whole takes beside what the decode
-    /// has counted: every needed component's samples, at the width the
-    /// colour transform widens them to, and the most that decoding one,
-    /// widening one or making one a plane of pixels holds beside them.
-    /// Decoding a component holds its subbands, which together are as many
-    /// samples as it has, the resolution below and the one being made, and
-    /// a line of its longer side twice: a column, and a line with the
-    /// samples the transform reflects past its ends.
+    /// The most memory decoding a tile's components whole takes beside
+    /// what the decode has counted: the samples of every needed component
+    /// decoded whole, at the width the colour transform widens them to, and
+    /// the most that decoding one, widening one or making one a plane of
+    /// pixels holds beside them. Decoding a component holds its subbands,
+    /// which together are as many samples as it has, the resolution below
+    /// and the one being made, and a line of its longer side twice: a
+    /// column, and a line with the samples the transform reflects past its
+    /// ends.
     fn deep_bytes(
         &self,
         cs: &Codestream,
@@ -3058,7 +3071,7 @@ impl Decoder {
         mct: bool,
         pixels: bool,
     ) -> u64 {
-        let needed = |c: usize| self.needed[c];
+        let needed = |c: usize| self.needed[c] && self.paths[c] == Path::Deep;
         let wide = |c: usize| wide_work(cs, p, tile, c, tile.comps[c].levels - reduce);
         let widened = mct && (0..3).any(wide);
         let mut works = 0u64;
@@ -3630,7 +3643,7 @@ fn pull_lines(
                 }
             }
             for c in usize::from(comps.start).max(groups)..usize::from(comps.end) {
-                // Not needed: it samples none of the tile.
+                // Not decoded line by line: decoded whole, or not needed.
                 if parts.paths[c] == Path::Deep {
                     continue;
                 }
@@ -4636,7 +4649,8 @@ impl<'d> Parts<'d> {
         }
         // Mixed paths: each channel to bytes, then interleaved. Only 8-bit
         // unsigned components go straight into pixels, so the inverse DC
-        // level shift is 128 (T.800 G.1.2).
+        // level shift is 128 (T.800 G.1.2). A channel decoded whole is
+        // written into the pixels on its own, and left as it is here.
         for k in 0..channels {
             let c = first + k;
             let bytes = &mut self.bytes[k];
@@ -4657,12 +4671,24 @@ impl<'d> Parts<'d> {
                         .iter()
                         .map(|&v| v.saturating_add(128).clamp(0, 255) as u8),
                 ),
-                _ => bytes.extend(
+                Path::Irr32 => bytes.extend(
                     self.lines_f[c][..width]
                         .iter()
                         .map(|&v| kernels::f32_to_u8(v)),
                 ),
+                Path::Deep => {}
             }
+        }
+        if (first..first + channels).any(|c| self.paths[c] == Path::Deep) {
+            for (k, bytes) in self.bytes[..channels].iter().enumerate() {
+                if self.paths[first + k] == Path::Deep {
+                    continue;
+                }
+                for (px, &v) in dst.chunks_exact_mut(channels).zip(bytes) {
+                    px[k] = v;
+                }
+            }
+            return Ok(());
         }
         for (x, px) in dst.chunks_exact_mut(channels).enumerate() {
             for (k, v) in px.iter_mut().enumerate() {

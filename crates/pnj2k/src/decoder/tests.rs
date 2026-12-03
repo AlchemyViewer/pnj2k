@@ -895,6 +895,162 @@ fn a_colour_transform_joins_reversible_components_on_any_path() {
     }
 }
 
+/// Noise of `precision` bits over a gradient, `width` by `height`.
+fn noise(width: u32, height: u32, precision: u8, seed: u32) -> Vec<i32> {
+    let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    let top = 1i64 << precision;
+    (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let ramp = (i64::from(x) * 3 + i64::from(y) * 5) * (top / 512).max(1);
+            ((ramp + i64::from(state >> 24) * (top / 1024).max(1)) % top) as i32
+        })
+        .collect()
+}
+
+/// A component decodes to the same samples whatever else a decode asks
+/// for. One too deep for the line-based paths is decoded whole, and the
+/// components beside it line by line, as they are when asked for alone;
+/// the colour transform's three take one path between them. Here a 20-bit
+/// component lies beside components of 8 to 16 bits, irreversible in fixed
+/// and in floating point and reversible, after the transform's three and
+/// among them. A tile with one such component was once decoded whole, and
+/// the others' samples came out up to a code value from their own.
+#[test]
+fn a_component_decodes_alike_beside_one_decoded_whole() {
+    use crate::{
+        EncodeParams, Encoder,
+        encode::{ComponentRef, Components},
+    };
+
+    let executors = executors();
+    let (w, h) = (96u32, 80u32);
+    let cases: [(&[u8], bool); 5] = [
+        (&[8, 20], false),
+        (&[12, 20], false),
+        (&[16, 20], false),
+        (&[8, 8, 8, 20], true),
+        (&[20, 20, 20, 8], true),
+    ];
+    for (reversible, fixed) in [(false, true), (false, false), (true, true)] {
+        for (depths, mct) in cases {
+            let samples: Vec<Vec<i32>> = (0u32..)
+                .zip(depths)
+                .map(|(c, &p)| noise(w, h, p, c + 1))
+                .collect();
+            let comps: Vec<ComponentRef<'_>> = samples
+                .iter()
+                .zip(depths)
+                .map(|(s, &p)| ComponentRef::new(&**s, w, h, w as usize).precision(p, false))
+                .collect();
+            let params = EncodeParams::builder()
+                .reversible(reversible)
+                .levels(3)
+                .code_blocks(32, 32)
+                .colour_transform(Some(mct))
+                .build()
+                .unwrap();
+            let bytes = Encoder::new(params)
+                .encode_components(&Components::new(w, h, &comps))
+                .unwrap();
+            let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+            let req = DecodeRequest::new().fixed_point(fixed);
+            let all = Decoder::new().decode_planes(&cs, &bytes, &req).unwrap();
+            for executor in &executors {
+                let spread = req.clone().executor(&**executor);
+                let spread = Decoder::new().decode_planes(&cs, &bytes, &spread).unwrap();
+                assert!(spread.planes() == all.planes(), "{depths:?} over threads");
+            }
+            let n = depths.len() as u16;
+            let asked: Vec<std::ops::RangeInclusive<u16>> = if mct {
+                vec![0..=2, 3..=3]
+            } else {
+                (0..n).map(|c| c..=c).collect()
+            };
+            for range in asked {
+                let alone = req.clone().components(range.clone());
+                let part = Decoder::new().decode_planes(&cs, &bytes, &alone).unwrap();
+                for (plane, c) in part.planes().iter().zip(range) {
+                    assert!(
+                        plane.samples() == all.planes()[usize::from(c)].samples(),
+                        "{depths:?}, reversible {reversible}, fixed {fixed}: component {c} \
+                         differs alone"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// So it does in pixels: an 8-bit component of the 5/3 whose region of
+/// interest shifts it past 30 bit-planes is decoded whole, into its channel
+/// of the pixels, and 8-bit components of the 9/7 beside it go line by
+/// line into their own in fixed point, as they do alone. The shift is put
+/// in after encoding, over an image coded without one: every coefficient
+/// lies above it, as in a region, and comes back down by it to its own
+/// value, so that the 5/3 component decodes as it does with no shift.
+#[test]
+fn a_channel_decodes_alike_beside_one_decoded_whole() {
+    use crate::{
+        EncodeParams, Encoder, ImageRef,
+        encode::{ComponentParams, Content, Layer},
+    };
+
+    let (w, h) = (96u32, 80u32);
+    let px = busy_image(w, h, 3, 9);
+    let params = EncodeParams::builder()
+        .reversible(false)
+        .content(Content::Data)
+        .colour_transform(Some(false))
+        .levels(3)
+        .layers(&[Layer::Psnr(36.0)])
+        .component(0, ComponentParams::new().reversible(true))
+        .build()
+        .unwrap();
+    let plain = Encoder::new(params)
+        .encode(&ImageRef::new(&px, w, h, 3 * w as usize, 3))
+        .unwrap();
+    // RGN for component 0, maxshift (Srgn 0), SPrgn 30, before the first
+    // tile-part.
+    let mut bytes = plain.clone();
+    let sot = bytes.windows(2).position(|m| m == [0xFF, 0x90]).unwrap();
+    bytes.splice(sot..sot, [0xFF, 0x5E, 0, 5, 0, 0, 30]);
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let path = |c: usize| {
+        let cp = &cs.main_params.comps[c];
+        super::path_of(cp, 8, false, &DecodeRequest::new(), false)
+    };
+    assert_eq!((path(0), path(1)), (super::Path::Deep, super::Path::Irr16));
+
+    let mut decoder = Decoder::new();
+    let both = decoder.decode(&cs, &bytes, &DecodeRequest::new()).unwrap();
+    assert_eq!(both.warnings(), []);
+    let both = both.as_u8().unwrap();
+    for executor in executors() {
+        let spread = DecodeRequest::new().executor(&*executor);
+        let spread = decoder.decode(&cs, &bytes, &spread).unwrap();
+        assert!(spread.as_u8() == Some(both), "over threads");
+    }
+    let channel = |k: usize| -> Vec<u8> { both.iter().skip(k).step_by(3).copied().collect() };
+    let unshifted = Codestream::parse(&plain, Mode::Strict).unwrap();
+    let shifted = [
+        (0u16, &unshifted, &plain),
+        (1, &cs, &bytes),
+        (2, &cs, &bytes),
+    ];
+    for (c, cs, data) in shifted {
+        let alone = DecodeRequest::new().components(c..=c);
+        let alone = decoder.decode(cs, data, &alone).unwrap();
+        assert!(
+            alone.as_u8() == Some(&*channel(usize::from(c))),
+            "channel {c} differs alone"
+        );
+    }
+}
+
 /// A region of interest's coefficients come back down by its shift (T.800
 /// H.1) and are reconstructed as every other coefficient is, at the middle
 /// of the interval their decoded bits leave (E.1.1.2, r = 1/2). So a whole

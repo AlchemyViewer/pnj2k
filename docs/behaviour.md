@@ -94,8 +94,8 @@ more tiles). A decode of it at a reduced resolution
 (`DecodeRequest::reduce`) or of a region (`DecodeRequest::region`) then
 holds samples for what it gives, and the transform's few lines across it,
 not for the whole image; each tile it reads is still laid out whole,
-within `max_code_blocks` and `max_layout_bytes`, and a tile too deep for
-the line-based transform is decoded whole.
+within `max_code_blocks` and `max_layout_bytes`, and a tile-component too
+deep for the line-based transform is decoded whole.
 
 A decode reserves its output and working planes, and each tile's layout,
 before it fills them. Where the system refuses that memory, the decode
