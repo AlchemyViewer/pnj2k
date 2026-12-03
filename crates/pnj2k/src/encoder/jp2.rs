@@ -355,6 +355,24 @@ impl Jp2 {
             Colour::GREYSCALE
         });
         h.colour = vec![colour];
+        // A parameterised colour space is luma alone where the definitions
+        // name one colour ([`Conversion::of`]). Definitions that name none,
+        // and leave one channel undefined beside channels of opacity, leave
+        // it the one colour that completing them makes it
+        // ([`complete_channels`]): it is named so before the colour space
+        // is read from them, as a reader reads them once written.
+        let parameterised = matches!(h.colour[0], Colour::Parameterised { .. });
+        let colour_named = h
+            .channels
+            .iter()
+            .any(|c| c.kind == ChannelDefinition::COLOUR);
+        if parameterised && !h.channels.is_empty() && !colour_named && opacity + 1 == channels {
+            let defined = |i: usize| h.channels.iter().any(|c| usize::from(c.channel) == i);
+            if let Some(lone) = (0..channels).find(|&i| !defined(i)) {
+                let def = ChannelDefinition::new(lone as u16, ChannelDefinition::COLOUR, 1);
+                h.channels.push(def);
+            }
+        }
         let conversion = Conversion::of(Some(&h)).map_err(|e| match e {
             Error::Unsupported(what) => invalid(format!("a JP2 colour specification of {what}")),
             _ => invalid("a JP2 ICC profile that cannot be read (T.800 I.3.2)".to_owned()),

@@ -158,6 +158,39 @@ fn a_jph_file_has_one_opacity_channel_of_the_whole_image() {
     Codestream::parse(&bytes, Mode::Strict).unwrap();
 }
 
+/// A JPH file of grey and opacity whose colour is parameterised needs only
+/// its opacity channel defined: the other is its one colour, luma, as
+/// where both are defined, and the files are the same.
+#[test]
+fn a_parameterised_grey_needs_only_its_opacity_defined() {
+    let (w, h) = (24u32, 20u32);
+    let px = texture(w, h, 2, 2);
+    let image = ImageRef::new(&px, w, h, (w * 2) as usize, 2);
+    let colour = Colour::Parameterised {
+        primaries: 1,
+        transfer: 13,
+        matrix: 0,
+        full_range: true,
+    };
+    let encode = |defs: &[ChannelDefinition]| {
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .block_style(BlockStyle::HT)
+            .jp2(Jp2::new().colour(colour.clone()).channels(defs))
+            .build()
+            .unwrap();
+        Encoder::new(params).encode(&image).unwrap()
+    };
+    let grey = ChannelDefinition::new(0, ChannelDefinition::COLOUR, 1);
+    let opacity = ChannelDefinition::new(1, ChannelDefinition::OPACITY, 0);
+    let alone = encode(&[opacity]);
+    assert!(alone == encode(&[grey, opacity]));
+    let header = header_of(&alone);
+    assert_eq!(header.channels, [grey, opacity]);
+    let conversion = crate::colour::Conversion::of(Some(&header)).unwrap();
+    assert_eq!(conversion.colours(), 1);
+}
+
 #[test]
 fn every_header_box_reads_back_as_written() {
     // Components of 12 and 8 bits, the second signed, on a grid off the
