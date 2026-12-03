@@ -754,15 +754,24 @@ pub(crate) fn coefficient(t1: &tier1::Decoder, x: usize, y: usize, roi: u32) -> 
         return (undrop(m, dropped, roi), neg);
     }
     // A coefficient of the region, at least 2^roi, comes back down by the
-    // shift (H.1). Its half bit marks the last plane decoded, and where
-    // decoding went below plane `roi` it falls below the shift and is
-    // dropped: such a coefficient is reconstructed at the bottom of its
-    // interval rather than the middle, the decoder's choice of r that
-    // E.1.1.2 leaves it.
+    // shift (H.1). Its half bit marks the last plane decoded.
     if roi > 0 && roi < 63 && m >> (roi + 1) != 0 {
-        m >>= roi;
+        m = region_down(m, roi);
     }
     (m, neg)
+}
+
+/// The magnitude `m` of a coefficient of a region of interest, at twice its
+/// value, brought down by the shift `down` (T.800 H.1), `m >> down` not
+/// zero. Its half bit marks the last plane decoded. Where decoding went
+/// below the shift, every plane of the coefficient's own is decoded (H.1
+/// takes Nb as Mb), and the half bit, below the shift, becomes bit 0: such
+/// a coefficient is reconstructed at the middle of its interval, as every
+/// other is (E.1.1.2, r = 1/2), not at its bottom. A reversible one drops
+/// bit 0 and is exact.
+#[inline]
+fn region_down(m: u64, down: u32) -> u64 {
+    m >> down | u64::from(m.trailing_zeros() < down)
 }
 
 /// The magnitude `m` of a coefficient of a block that held it `dropped`
@@ -781,7 +790,8 @@ fn undrop(m: u64, dropped: u32, roi: u32) -> u64 {
             None => m != 0,
         };
     let (m, up) = match (region, roi.checked_sub(dropped)) {
-        (true, Some(down)) => return m.checked_shr(down).unwrap_or(0),
+        // At least 2^(down + 1), so `down` is under 63.
+        (true, Some(down)) => return region_down(m, down),
         (true, None) => (m, dropped - roi),
         (false, _) => (m, dropped),
     };

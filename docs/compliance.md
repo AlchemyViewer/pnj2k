@@ -525,3 +525,15 @@ That can classify a coefficient outside the ROI as inside it when its top
 bit-plane is set. T.800 H.1 allows a shift equal to the number of bit-planes
 used outside the ROI. pnj2k writes one extra plane of shift, which remains
 valid under H.1 and avoids OpenJPEG's misclassification.
+
+OpenJPEG also brings a region's doubled magnitudes down by the shift,
+which drops their half bit, so it reconstructs a coefficient of the
+region at the bottom of its interval (r = 0). pnj2k takes the middle
+(r = 1/2), as for every other coefficient; T.800 E.1.1.2 leaves r to the
+decoder. The property test's twin holds an irreversible component of a
+case with a region to OpenJPEG's decode and size alone; reversible ones
+still match bit for bit. On T.803's p0_06, whose region has coarse steps,
+pnj2k's decode is the nearer of the two to the class 1 reference image
+(a mean squared error of 2,515 against OpenJPEG's 2,646 on the region's
+component), and the oracle's conformance comparison checks that in place
+of the samples.

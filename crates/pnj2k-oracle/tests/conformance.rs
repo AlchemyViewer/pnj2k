@@ -30,6 +30,16 @@ const REDUCED_REFUSALS: [(&str, u32, &str); 4] = [
     ("p1_06.j2k", 3, "Failed to decode tile 6/16"),
 ];
 
+/// Irreversible channels with a region of interest, and their class 1
+/// reference images (T.803). OpenJPEG 2.5.4 brings a region's doubled
+/// magnitudes down by the shift and so reconstructs its coefficients at
+/// the bottom of their interval (r = 0), where pnj2k takes the middle, as
+/// for every other coefficient (T.800 E.1.1.2 leaves r to the decoder).
+/// p0_06's steps are coarse, and the two decodes lie hundreds apart. Such a
+/// channel is held to its reference instead: pnj2k's mean squared error
+/// against it is no more than OpenJPEG's.
+const REGIONS: [(&str, usize, &str); 1] = [("p0_06.j2k", 0, "c1p0_06_0.pgx")];
+
 fn codestreams() -> Vec<(String, Vec<u8>)> {
     let dir = std::env::var_os("PNJ2K_CONFORMANCE")
         .map(PathBuf::from)
@@ -97,9 +107,10 @@ fn openjpeg_heap_calls_are_counted() {
 
 /// pnj2k and OpenJPEG on every codestream and JP2 file in the conformance
 /// directory, the Profile 0 and 1 streams OpenJPEG refuses aside: reversible
-/// ones bit for bit, irreversible ones within 2. JP2 files are compared as
-/// their channels, palettes and channel definitions applied, where those
-/// are all 8-bit and one size.
+/// ones bit for bit, irreversible ones within 2, and a region's channels
+/// ([`REGIONS`]) against their reference. JP2 files are compared as their
+/// channels, palettes and channel definitions applied, where those are all
+/// 8-bit and one size.
 #[test]
 #[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
 fn pnj2k_matches_openjpeg_on_every_file() {
@@ -186,6 +197,26 @@ fn pnj2k_matches_openjpeg_on_every_file() {
                 failures.push(format!("{name} channel {c}: size differs"));
                 continue;
             }
+            if let Some(&(.., file)) = REGIONS.iter().find(|r| (r.0, r.1) == (name.as_str(), c)) {
+                let reference = read_pgx(&dir.join("../../baseline/conformance").join(file));
+                assert_eq!(reference.len(), a.len(), "{file}");
+                let mse = |s: &mut dyn Iterator<Item = i64>| {
+                    s.zip(&reference)
+                        .map(|(x, &y)| ((x - y) as f64).powi(2))
+                        .sum::<f64>()
+                        / reference.len() as f64
+                };
+                let (ours, openjpeg) = (
+                    mse(&mut a.iter().copied()),
+                    mse(&mut b.samples.iter().map(|&s| i64::from(s))),
+                );
+                if ours > openjpeg {
+                    failures.push(format!(
+                        "{name} channel {c}: MSE {ours:.1} against {file}, OpenJPEG's {openjpeg:.1}"
+                    ));
+                }
+                continue;
+            }
             let max = a
                 .iter()
                 .zip(&b.samples)
@@ -205,4 +236,47 @@ fn pnj2k_matches_openjpeg_on_every_file() {
 "
         )
     );
+}
+
+/// The samples of a PGX image (T.803's reference format), row after row:
+/// a header `PG ML|LM [+|-]depth width height`, then each sample in 1, 2
+/// or 4 bytes as the depth needs.
+fn read_pgx(path: &Path) -> Vec<i64> {
+    let file = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let end = file.iter().position(|&b| b == b'\n').expect("a PGX header");
+    let header = std::str::from_utf8(&file[..end]).expect("a PGX header");
+    let fields: Vec<&str> = header.split_whitespace().collect();
+    assert_eq!(fields.first(), Some(&"PG"), "{}", path.display());
+    let big_endian = fields[1] == "ML";
+    // The sign may stand alone or be joined to the depth.
+    let rest = fields[2..].join(" ");
+    let signed = rest.starts_with('-');
+    let numbers: Vec<u32> = rest
+        .trim_start_matches(['+', '-'])
+        .split_whitespace()
+        .map(|f| f.parse().expect("a PGX number"))
+        .collect();
+    let (depth, width, height) = (numbers[0], numbers[1], numbers[2]);
+    let bytes = match depth {
+        0..=8 => 1,
+        9..=16 => 2,
+        _ => 4,
+    };
+    file[end + 1..]
+        .chunks_exact(bytes)
+        .take(width as usize * height as usize)
+        .map(|c| {
+            let v = if big_endian {
+                c.iter().fold(0u64, |v, &b| v << 8 | u64::from(b))
+            } else {
+                c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b))
+            };
+            let bits = 8 * bytes as u32;
+            if signed && v >> (bits - 1) & 1 == 1 {
+                v as i64 - (1i64 << bits)
+            } else {
+                v as i64
+            }
+        })
+        .collect()
 }

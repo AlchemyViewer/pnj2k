@@ -572,7 +572,9 @@ fn deep_reversible_samples_decode_exactly() {
 /// and drops the passes of the rest (T.803 A.1.6), with no warning: a
 /// coefficient of the region comes out whole, and one of the background as
 /// truncating its bits to the planes decoded leaves it. Reversible blocks
-/// go to a tile decoded whole, irreversible ones to the line-based path.
+/// go to a tile decoded whole, irreversible ones to the line-based path,
+/// where a coefficient of the region lies at the middle of its last
+/// plane's interval (E.1.1.2, r = 1/2), as floating-point planes show.
 #[test]
 fn deep_code_blocks_decode_their_most_significant_planes() {
     for reversible in [true, false] {
@@ -602,6 +604,24 @@ fn deep_code_blocks_decode_their_most_significant_planes() {
                     format!("reversible {reversible}, shift {shift}, {sample} region {region}");
                 assert_eq!(got, truncated(sample, region, dropped), "{at}");
                 assert!(planes.warnings().is_empty(), "{at}");
+                if !reversible {
+                    let req = DecodeRequest::new().float_planes(true);
+                    let planes = Decoder::new().decode_planes(&cs, &data, &req).unwrap();
+                    let got = match planes.planes()[0].samples() {
+                        Samples::F32(v) => f64::from(v[0]),
+                        Samples::F64(v) => v[0],
+                        other => panic!("{other:?}"),
+                    };
+                    // The step is 1, and a coefficient of the background
+                    // keeps its planes' midpoint, a whole number.
+                    let coefficient = f64::from(sample) - 128.0;
+                    let want = if region && coefficient != 0.0 {
+                        128.0 + coefficient + 0.5 * coefficient.signum()
+                    } else {
+                        truncated(sample, region, dropped) as f64
+                    };
+                    assert_eq!(got, want, "{at}, floating point");
+                }
             }
         }
     }
@@ -872,6 +892,51 @@ fn a_colour_transform_joins_reversible_components_on_any_path() {
             .collect();
         let want: Vec<i64> = want.iter().map(|&v| i64::from(v)).collect();
         assert_eq!(got, want);
+    }
+}
+
+/// A region of interest's coefficients come back down by its shift (T.800
+/// H.1) and are reconstructed as every other coefficient is, at the middle
+/// of the interval their decoded bits leave (E.1.1.2, r = 1/2). So a whole
+/// decode of an image coded with a region gives the samples of the same
+/// image coded without one, in fixed and in floating point, from Part 1
+/// and from HT code-blocks. The half bit of a coefficient decoded past the
+/// shift once fell below it, and the region came out at the bottom of its
+/// intervals, with about twice the error of the rest of the image.
+#[test]
+fn a_region_of_interest_is_reconstructed_as_the_rest() {
+    use crate::{
+        EncodeParams, Encoder, ImageRef,
+        encode::{BlockStyle, Roi},
+    };
+
+    let (w, h) = (96u32, 80u32);
+    let px: Vec<u8> = (0..w * h * 3)
+        .map(|i| ((i * 37) ^ (i / 3 * 11) ^ (i / (3 * w) * 5)) as u8)
+        .collect();
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    for (name, style) in [("Part 1", BlockStyle::NONE), ("HT", BlockStyle::HT)] {
+        let encode = |roi: Option<Roi>| {
+            let mut b = EncodeParams::builder().block_style(style);
+            if let Some(roi) = roi {
+                b = b.roi(roi);
+            }
+            Encoder::new(b.build().unwrap()).encode(&image).unwrap()
+        };
+        let plain = encode(None);
+        let region = encode(Some(Roi::new().rect(24, 16, 40, 32)));
+        assert_ne!(plain, region, "{name}: no region was coded");
+        for fixed in [true, false] {
+            let req = DecodeRequest::new().fixed_point(fixed);
+            let decode = |bytes: &[u8]| {
+                let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
+                Decoder::new().decode(&cs, bytes, &req).unwrap()
+            };
+            let (a, b) = (decode(&plain), decode(&region));
+            let (a, b) = (a.as_u8().unwrap(), b.as_u8().unwrap());
+            let differ = a.iter().zip(b).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "{name}, fixed point {fixed}: samples differ");
+        }
     }
 }
 

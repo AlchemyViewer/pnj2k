@@ -160,10 +160,9 @@ A prefix decodes to exactly this:
   C), where the whole file would hold the next contribution's bytes.
 - **Reconstruction at the midpoint.** A coefficient whose bit-planes are not
   all decoded is reconstructed at the middle of the interval its decoded
-  bits leave (E.1, with r = 1/2). The exception is a coefficient of a
-  region of interest decoded only below the region's shift, which is
-  reconstructed at the bottom of its interval. A reversible coefficient
-  whose bit-planes are all decoded is exact.
+  bits leave (E.1, with r = 1/2), a coefficient of a region of interest
+  too, once its shift is taken off (H.1). A reversible coefficient whose
+  bit-planes are all decoded is exact.
 - **Samples out of range.** A pass decoded past its codeword's data can
   give a coefficient several times what the whole file gives it, and the
   image an area far outside a component's range, which the output clamps

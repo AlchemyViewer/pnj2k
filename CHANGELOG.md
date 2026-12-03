@@ -119,6 +119,10 @@ as written.
 - Code-blocks of any depth: one of more than 62 bit-planes, which only a
   large region-of-interest shift gives, decodes its 62 most significant
   planes and drops the passes of the rest, as T.803 A.1.6 allows.
+- A coefficient of a region of interest is reconstructed at the middle
+  of the interval its decoded bits leave once its shift is taken off
+  (T.800 H.1, E.1.1.2 with r = 1/2), as every other is, so that a whole
+  decode gives the region the samples it would have without one.
 - A codestream that declares Profile 0 or Profile 1 is held to the
   profile's restrictions (T.800 Table A.45): each one it breaks is a
   `Warning::ProfileRestriction`, which strict mode fails on.

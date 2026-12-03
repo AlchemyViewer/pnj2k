@@ -35,6 +35,8 @@ pub(crate) struct Case {
     pub(crate) bypass_roi: bool,
     /// Whether a region of interest shifts HT code-blocks.
     pub(crate) ht_roi: bool,
+    /// Whether a region of interest is coded.
+    pub(crate) roi: bool,
 }
 
 /// The image a case encodes.
@@ -598,6 +600,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                         && PARTS[parts] != TileParts::One,
                     bypass_roi,
                     ht_roi,
+                    roi: roi.is_some(),
                 }
             },
         )
