@@ -166,6 +166,25 @@ proptest! {
         check_block(width, height, planes, orient, passes, &bytes)?;
     }
 
+    /// Narrow blocks, whose stripes share a map's words ([`Narrow`]),
+    /// decode to what the generic decoder gives: of every width to
+    /// [`NARROW`], whole words of stripes and part ones, many planes, on
+    /// bytes that are any, mostly zero or thick with 0xFF.
+    #[test]
+    fn narrow_blocks_match_the_generic_decoder(
+        width in 1u32..=NARROW as u32,
+        height in 1u32..=64,
+        planes in 1u32..=MAX_PLANES,
+        orient in 0usize..4,
+        passes in 0u32..90,
+        bytes in proptest::collection::vec(
+            prop_oneof![3 => any::<u8>(), 2 => Just(0u8), 1 => Just(0xFFu8)],
+            0..500,
+        ),
+    ) {
+        check_block(width, height, planes, orient, passes, &bytes)?;
+    }
+
     /// A block of one sample, decoded with no maps, decodes to what the
     /// generic decoder gives, on bytes that end at markers as often as not.
     #[test]
@@ -184,6 +203,45 @@ proptest! {
     ) {
         let want = bytes.windows(2).any(|p| p[0] == 0xFF && p[1] > 0x8F);
         prop_assert_eq!(holds_marker(&bytes), want);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    /// Blocks of one to four columns, those of one, two and four taking
+    /// passes of their own (`column`), decode to what the generic decoder
+    /// gives: of any height, orientation and depth, on bytes that are any,
+    /// mostly zero or thick with 0xFF, cut at any pass. A column of 64
+    /// rows, whose last row is a word's last bit, comes up often.
+    #[test]
+    fn blocks_of_a_few_columns_match_the_generic_decoder(
+        width in 1u32..=column::NARROW as u32,
+        height in prop_oneof![3 => 1u32..=64, 1 => Just(64u32)],
+        planes in 1u32..=MAX_PLANES,
+        orient in 0usize..4,
+        passes in 0u32..90,
+        bytes in proptest::collection::vec(
+            prop_oneof![3 => any::<u8>(), 2 => Just(0u8), 1 => Just(0xFFu8)],
+            0..400,
+        ),
+    ) {
+        check_block(width, height, planes, orient, passes, &bytes)?;
+    }
+
+    /// And on bytes mostly zero, whose decisions leave most samples
+    /// insignificant through many planes: long runs of stripes and columns
+    /// with nothing significant around them, in the run-length mode.
+    #[test]
+    fn sparse_narrow_blocks_match_the_generic_decoder(
+        width in 1u32..=column::NARROW as u32,
+        height in prop_oneof![3 => 1u32..=64, 1 => Just(64u32)],
+        planes in 1u32..=16,
+        orient in 0usize..4,
+        passes in 0u32..48,
+        bytes in proptest::collection::vec(prop_oneof![9 => Just(0u8), 1 => any::<u8>()], 0..300),
+    ) {
+        check_block(width, height, planes, orient, passes, &bytes)?;
     }
 }
 
@@ -347,6 +405,30 @@ fn check_block(
     Ok(())
 }
 
+/// The rows of a block `h` samples tall that its last stripe has, in each
+/// column of a group.
+fn last_rows(h: usize) -> u64 {
+    match h % 4 {
+        0 => 0xF,
+        short => 0xF & !(0xF >> short),
+    }
+}
+
+/// The map word and the bit of the sample in row `r` of column `x` of
+/// stripe `s`, in a block whose stripes lie as `narrow` has them.
+fn place(narrow: Narrow, s: usize, x: usize, r: usize) -> (usize, u64) {
+    if narrow.n == 0 {
+        (
+            group(s, x - x % GROUP),
+            sample((4 * (x % GROUP) + r) as u32),
+        )
+    } else {
+        let per = stripes_per_word(narrow.l);
+        let column = ((s % per) << narrow.l) + x;
+        (1 + s / per, sample((4 * column + r) as u32))
+    }
+}
+
 /// What a sample is to a refinement pass in the test of its list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refining {
@@ -370,7 +452,11 @@ proptest! {
     /// the block.
     #[test]
     fn a_refinement_list_is_the_passs_samples_in_order(
-        (w, h, kinds) in (1usize..=64, 1usize..=64, 0u8..=255).prop_flat_map(|(w, h, dense)| {
+        (w, h, kinds) in (
+            prop_oneof![1usize..=64, 1usize..=NARROW],
+            1usize..=64,
+            0u8..=255,
+        ).prop_flat_map(|(w, h, dense)| {
             let kind = (any::<u8>(), 0u8..3).prop_map(move |(v, k)| {
                 if v > dense {
                     Refining::Not
@@ -382,6 +468,7 @@ proptest! {
         }),
     ) {
         let stripes = h.div_ceil(4);
+        let narrow = Narrow::of(w, stripes, last_rows(h));
         let kind = |x: i64, y: i64| {
             if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
                 Refining::Not
@@ -396,8 +483,7 @@ proptest! {
                 for r in 0..4 {
                     let y = 4 * s + r;
                     let (xi, yi) = (x as i64, y as i64);
-                    let k = group(s, x - x % GROUP);
-                    let bit = sample((4 * (x % GROUP) + r) as u32);
+                    let (k, bit) = place(narrow, s, x, r);
                     let own = kind(xi, yi);
                     if own != Refining::Not {
                         sig[k] |= bit;
@@ -438,7 +524,11 @@ proptest! {
                 coded,
                 refined,
             };
-            let listed = dispatch!(passes_level(level), simd => b.listed(simd, small));
+            let listed = if narrow.n != 0 {
+                dispatch!(passes_level(level), simd => b.listed_narrow(simd, narrow))
+            } else {
+                dispatch!(passes_level(level), simd => b.listed(simd, small))
+            };
             let Some(listed) = listed else {
                 prop_assert!(!lists(passes_level(level)), "no list at {:?}", level);
                 continue;
@@ -537,7 +627,18 @@ fn refinements_whose_contexts_repeat_and_change_match_the_generic_decoder() {
             ((seed >> 16) % 255) as u8
         })
         .collect();
-    for (width, height) in [(64, 64), (37, 23), (16, 4), (1, 9)] {
+    for (width, height) in [
+        (64, 64),
+        (37, 23),
+        (16, 4),
+        (1, 9),
+        (1, 64),
+        (2, 32),
+        (3, 61),
+        (4, 64),
+        (6, 18),
+        (8, 64),
+    ] {
         for orient in 0..4 {
             check_block(width, height, 10, orient, 28, &bytes).unwrap();
         }
@@ -724,6 +825,21 @@ proptest! {
         check_bypass(width, height, planes, orient, block_style::BYPASS, &contributions, &data)?;
     }
 
+    /// And narrow ones, whose stripes share a map's words ([`Narrow`]).
+    #[test]
+    fn narrow_bypass_blocks_match_the_generic_decoder(
+        width in 1u32..=NARROW as u32,
+        height in 1u32..=64,
+        planes in 1u32..=MAX_PLANES,
+        orient in 0usize..4,
+        passes in 0u32..90,
+        segments in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..120), 1..30),
+        split in proptest::collection::vec(any::<bool>(), 30),
+    ) {
+        let (contributions, data) = bypass_block(passes, &segments, &split);
+        check_bypass(width, height, planes, orient, block_style::BYPASS, &contributions, &data)?;
+    }
+
     /// A block of one sample coded with bypass, whose raw refinements the
     /// arithmetic ones after them follow in their later context.
     #[test]
@@ -824,6 +940,81 @@ fn a_significant_sample_reaches_the_samples_after_it() {
             }
         }
         assert_eq!(GAINS[r as usize], want, "row {r}");
+    }
+}
+
+proptest! {
+    /// In a narrow block's words ([`Narrow`]), the samples a significance
+    /// propagation pass looks at are those that are significant or beside a
+    /// significant one, and those a refinement finds a neighbour for are
+    /// those beside one, across the stripes and words around them; and the
+    /// words hold the block's samples and no others.
+    #[test]
+    fn samples_around_significant_ones_come_from_the_narrow_maps(
+        w in 1usize..=NARROW,
+        h in 5usize..=64,
+        at in proptest::collection::vec((0usize..NARROW, 0usize..64), 0..40),
+    ) {
+        let at: Vec<_> = at.into_iter().filter(|&(x, y)| x < w && y < h).collect();
+        let stripes = h.div_ceil(4);
+        let narrow = Narrow::of(w, stripes, last_rows(h));
+        prop_assert!(narrow.n != 0);
+        let mut map = [0u64; MAP];
+        for &(x, y) in &at {
+            let (k, bit) = place(narrow, y / 4, x, y % 4);
+            map[k] |= bit;
+        }
+        let mut inside = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let (k, bit) = place(narrow, y / 4, x, y % 4);
+                prop_assert!(narrow.inside(k) & bit != 0, "({}, {}) inside", x, y);
+                inside += 1;
+                let own = at.contains(&(x, y));
+                let near = at
+                    .iter()
+                    .any(|&(u, v)| (u, v) != (x, y) && u.abs_diff(x) <= 1 && v.abs_diff(y) <= 1);
+                prop_assert_eq!(narrow.around(&map, k) & bit != 0, own || near, "({}, {})", x, y);
+                prop_assert_eq!(narrow.near(&map, k) & bit != 0, near, "({}, {})", x, y);
+            }
+        }
+        let held: u32 = (1..=narrow.n).map(|k| narrow.inside(k).count_ones()).sum();
+        prop_assert_eq!(held, inside);
+    }
+}
+
+/// In a narrow block's words, a sample made significant gives a significant
+/// neighbour to the samples around it that a pass comes to after it in its
+/// word: below it, beside it in the next column of its stripe and, from its
+/// last row, in the stripe below.
+#[test]
+fn a_significant_sample_reaches_the_samples_after_it_in_narrow_words() {
+    for l in 0..4 {
+        let w = 1usize << l;
+        let narrow = Narrow::of(w, 16, 0xF);
+        let samples =
+            (0..16).flat_map(|s| (0..w).flat_map(move |x| (0..4).map(move |r| (s, x, r))));
+        for (s, x, r) in samples {
+            let (k, bit) = place(narrow, s, x, r);
+            let mut want = 0;
+            for (dx, dy) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (dx, dy))) {
+                let (u, v) = (x as i64 + dx, (4 * s + r) as i64 + dy);
+                if (dx, dy) == (0, 0) || !(0..w as i64).contains(&u) || !(0..64).contains(&v) {
+                    continue;
+                }
+                let (u, v) = (u as usize, v as usize);
+                let (there, at) = place(narrow, v / 4, u, v % 4);
+                if (v / 4, u, v % 4) > (s, x, r) && there == k {
+                    want |= at;
+                }
+            }
+            assert_eq!(
+                narrow.gains(bit.leading_zeros()),
+                want,
+                "{w} wide: ({x}, {})",
+                4 * s + r
+            );
+        }
     }
 }
 
@@ -984,5 +1175,18 @@ proptest! {
             got.push((words, mags, maps, counts, left(&mq, d, cx)));
         }
         prop_assert_eq!(&got[0], &got[1]);
+    }
+}
+
+/// Blocks of one, two and four columns 64 high, the last of whose rows is
+/// the last bit of a column's word: zero bytes leave samples significant
+/// throughout, so that the second last row's context reads the last row
+/// significant (found by the sparse proptest above, as a block of one).
+#[test]
+fn a_column_64_high_reads_its_last_row() {
+    for width in [1, 2, 4] {
+        for passes in 1..=5 {
+            check_block(width, 64, 3, 0, passes, &[0; 15]).unwrap();
+        }
     }
 }

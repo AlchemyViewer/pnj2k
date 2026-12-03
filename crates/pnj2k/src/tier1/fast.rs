@@ -18,6 +18,13 @@
 //! samples a pass codes in those columns are the set bits of one word,
 //! taken from the highest, with no test of the samples between.
 //!
+//! A block of at most [`NARROW`] columns and more than one stripe, other
+//! than those the column passes take (below), lays its stripes one after
+//! another in a word ([`Narrow`]), in the same order: a stripe a word, a
+//! pass of a block eight columns wide would look at a word for every 32
+//! samples. Its refinement passes take a word at a time unless they have
+//! many samples, the list costing more than a few.
+//!
 //! The order runs from the top bit so that the next sample is a count of
 //! leading zeros. From the bottom it would be a count of trailing zeros,
 //! and on some CPUs (a Zen 5 is one) `tzcnt` waits for whatever last wrote
@@ -109,9 +116,17 @@
 //! with no neighbour in the block, each of its decisions has a context
 //! known before it.
 //!
+//! A block of one, two or four columns without bypass, of which the high
+//! resolutions of a narrow texture have many, is decoded with a word for
+//! each of its columns ([`column`](mod@column)): a group of 16 columns,
+//! with its maps and its stripes' context words set up and worked through
+//! each pass, costs more than such a block's few decisions.
+//!
 //! Magnitudes are stored doubled, with the half bit from the last decoded
 //! plane and the sign in the top bit, as in the generic decoder. Only the
 //! block's own area is cleared before decoding.
+
+mod column;
 
 use std::hint::select_unpredictable;
 
@@ -695,6 +710,27 @@ impl Fast {
             faults.marker = marker;
             return faults;
         }
+        if matches!(w, 1 | 2 | 4) && !bypass {
+            // These passes keep their words on the stack. The buffer of
+            // context words grows as the group path grows it all the same,
+            // so that what the decoder holds is what it would hold.
+            grow(&mut self.words, words(w, h));
+            let by_column = match orient {
+                Orient::Ll | Orient::Lh => &column::ZC[0],
+                Orient::Hl => &column::ZC[1],
+                Orient::Hh => &column::ZC[2],
+            };
+            let mags = &mut self.mags[..w * h];
+            faults.marker = dispatch!(
+                passes_level(level),
+                _ => match w {
+                    1 => column::one(by_column, mags, h, data, segments, planes, max_passes),
+                    2 => column::few::<2>(zc, mags, h, data, segments, planes, max_passes),
+                    _ => column::few::<4>(zc, mags, h, data, segments, planes, max_passes),
+                }
+            );
+            return faults;
+        }
         let stripes = h.div_ceil(4);
         let stride = w + 2;
         self.words.clear();
@@ -729,10 +765,21 @@ impl Fast {
             coded: [0; MAP],
             refined: [0; MAP],
         };
-        faults.marker = dispatch!(
-            passes_level(level),
-            simd => b.passes(simd, data, segments, planes, max_passes, bypass)
-        );
+        // A narrow block's passes are compiled apart from any other's, so
+        // that those of every other block are compiled as they were, with
+        // none of the narrow ones' code among them.
+        let narrow = Narrow::of(w, stripes, rows);
+        faults.marker = if narrow.n != 0 {
+            dispatch!(
+                passes_level(level),
+                simd => b.passes::<_, true>(simd, narrow, data, segments, planes, max_passes, bypass)
+            )
+        } else {
+            dispatch!(
+                passes_level(level),
+                simd => b.passes::<_, false>(simd, narrow, data, segments, planes, max_passes, bypass)
+            )
+        };
         faults
     }
 
@@ -955,6 +1002,245 @@ pub(crate) const GAINS: [u64; 4] = [0x4C << 56, 0x2E << 56, 0x17 << 56, 0x03 << 
 #[inline(always)]
 pub(crate) const fn group(s: usize, x0: usize) -> usize {
     (s + 1) * PITCH + x0 / GROUP + 1
+}
+
+/// The widest block whose stripes share a map's words ([`Narrow`]).
+pub(crate) const NARROW: usize = 8;
+
+/// The most samples a refinement pass of a narrow block ([`Narrow`]) takes
+/// a word at a time rather than from a list: a list of a word of a few
+/// samples costs more than taking them in turn, and one of many, as the
+/// later planes of a block of four or eight columns have, less.
+const NARROW_LIST: u32 = 40;
+
+/// How the stripes of a narrow block, of at most [`NARROW`] columns, lie
+/// in a map's words: a word holds as many stripes, one after another, as
+/// fit in its 16 columns, each stripe taking the columns of its width
+/// rounded up to a power of two (`1 << l`).
+///
+/// A word of a block 16 columns or wider holds a stripe's 16 columns, and
+/// a pass looks at a word for every 16 columns of every stripe. A block of
+/// one or two columns would use one or two of each word's columns, and a
+/// pass pay for a word every stripe, for four or eight samples. Laid out
+/// one after another, the stripes are still in the order a pass visits
+/// their samples, a word's from its top bit down; a pass of a 1 by 64 or
+/// a 2 by 32 block looks at one word, and of a 4 by 64 block at four.
+///
+/// A sample's neighbours above and below in its stripe, and to either side
+/// of it, are a bit and a column away in the word, as in a wide block's,
+/// with no column beside a stripe's first or last. Those in the stripes
+/// above and below its own are a stripe's columns away, less three rows,
+/// in its word or the words either side. The maps hold the words from
+/// their second, with one of padding before and after. The context words
+/// and the magnitudes lie as any block's do.
+#[derive(Clone, Copy, Debug, Default)]
+struct Narrow {
+    /// The base-2 logarithm of the columns a stripe takes.
+    l: u32,
+    /// The words the block's stripes take, from a map's second; none for a
+    /// block laid out a stripe's 16 columns a word.
+    n: usize,
+    /// From the last row of a stripe's column to the first of the column
+    /// below it, in bits of a word: four rows for each of a stripe's
+    /// columns, less three.
+    cross: u32,
+    /// Each stripe's first column, and its last.
+    firsts: u64,
+    lasts: u64,
+    /// The block's samples in each word but the last, and in the last.
+    inside: u64,
+    last: u64,
+}
+
+/// For each width of a stripe in a word, a power of two from one column to
+/// [`NARROW`], the first column of each of a word's stripes.
+const FIRSTS: [u64; 4] = {
+    let mut t = [0; 4];
+    let mut l = 0;
+    while l < 4 {
+        let mut j = 0;
+        while j < GROUP {
+            t[l] |= COLUMN >> (4 * j);
+            j += 1 << l;
+        }
+        l += 1;
+    }
+    t
+};
+
+/// The stripes a word holds in [`Narrow`]'s layout, of `1 << l` columns
+/// each.
+const fn stripes_per_word(l: u32) -> usize {
+    GROUP >> l
+}
+
+/// For each width of a stripe in a word, as [`FIRSTS`], and each sample
+/// of a stripe's first (`4x + r`, column `x` and row `r`), the samples it
+/// gives a significant neighbour by becoming significant that a pass has
+/// yet to come to, the stripe's first sample at the top bit: the one below
+/// it in its column, those beside it in the next column of its stripe and,
+/// from its last row, the first row's of its column and the columns either
+/// side in the stripe below. Shifted right by a stripe's samples for each
+/// stripe before, they are those of a sample of that stripe, the next
+/// stripe's falling off the word after its last.
+const NARROW_GAINS: [[u64; 4 * NARROW]; 4] = {
+    let mut t = [[0; 4 * NARROW]; 4];
+    let mut l = 0;
+    while l < 4 {
+        let w = 1u32 << l;
+        let mut x = 0;
+        while x < w {
+            let mut r = 0;
+            while r < 4 {
+                let mut gains = 0;
+                if r < 3 {
+                    gains |= sample(4 * x + r + 1);
+                }
+                if x + 1 < w {
+                    let mut below = if r == 0 { 0 } else { r - 1 };
+                    while below <= r + 1 && below < 4 {
+                        gains |= sample(4 * (x + 1) + below);
+                        below += 1;
+                    }
+                }
+                if r == 3 {
+                    let mut beside = if x == 0 { 0 } else { x - 1 };
+                    while beside <= x + 1 && beside < w {
+                        gains |= sample(4 * w + 4 * beside);
+                        beside += 1;
+                    }
+                }
+                t[l][(4 * x + r) as usize] = gains;
+                r += 1;
+            }
+            x += 1;
+        }
+        l += 1;
+    }
+    t
+};
+
+/// For each width of a narrow block ([`Narrow`]), the samples of its
+/// columns in each of a word's stripes.
+const NARROW_INSIDE: [u64; NARROW + 1] = {
+    let mut t = [0; NARROW + 1];
+    let mut w = 1;
+    while w <= NARROW {
+        let span = 4 * w.next_power_of_two();
+        let mut at = 0;
+        while at < 4 * GROUP {
+            t[w] |= (u64::MAX << (64 - 4 * w)) >> at;
+            at += span;
+        }
+        w += 1;
+    }
+    t
+};
+
+/// For each width of a stripe in a word, as [`FIRSTS`], the row each bit
+/// of a word stands for among those of the word's stripes, and its column
+/// in its stripe, from the lowest bit: bit `b` is sample `63 - b`.
+const NARROW_ROWS: [[u16; 64]; 4] = narrow_places(true);
+const NARROW_COLUMNS: [[u16; 64]; 4] = narrow_places(false);
+
+const fn narrow_places(rows: bool) -> [[u16; 64]; 4] {
+    let mut t = [[0; 64]; 4];
+    let mut l = 0;
+    while l < 4 {
+        let mut b = 0;
+        while b < 64 {
+            let (j, r) = ((63 - b) >> 2, (63 - b) & 3);
+            t[l][b] = if rows {
+                (4 * (j >> l) + r) as u16
+            } else {
+                (j & ((1 << l) - 1)) as u16
+            };
+            b += 1;
+        }
+        l += 1;
+    }
+    t
+}
+
+impl Narrow {
+    /// The layout of a block `w` columns wide, of `stripes` stripes, whose
+    /// last stripe's rows in the block are `rows` in each column (as a
+    /// group's first column has them), if it is narrow and of more than
+    /// one stripe; and otherwise none, its words left to the layout of 16
+    /// columns of a stripe a word.
+    fn of(w: usize, stripes: usize, rows: u64) -> Self {
+        if w > NARROW || stripes < 2 {
+            return Self::default();
+        }
+        let l = w.next_power_of_two().trailing_zeros();
+        let per = stripes_per_word(l);
+        let n = stripes.div_ceil(per);
+        let span = 4 << l;
+        let inside = NARROW_INSIDE[w];
+        // The stripes of the last word, its last among them perhaps of
+        // fewer than four rows.
+        let k = stripes - (n - 1) * per;
+        let taken = u64::MAX << (64 - span * k);
+        let partial = (u64::MAX >> (span * (k - 1))) & taken & !(BOTTOM * rows);
+        Self {
+            l,
+            n,
+            cross: span as u32 - 3,
+            firsts: FIRSTS[l as usize],
+            lasts: FIRSTS[l as usize] >> (4 * ((1 << l) - 1)),
+            inside,
+            last: inside & taken & !partial,
+        }
+    }
+
+    /// The block's samples in word `k` of a map.
+    #[inline(always)]
+    fn inside(self, k: usize) -> u64 {
+        if k == self.n { self.last } else { self.inside }
+    }
+
+    /// The samples of word `k` of the map `map` with a significant sample
+    /// above or below them, the stripes above and below theirs included.
+    #[inline(always)]
+    fn vertical(self, map: &[u64; MAP], k: usize) -> u64 {
+        let own = map[k];
+        let cross = self.cross;
+        // A sample tells the one after it in its column and the one before
+        // it; a stripe's last row tells the first row of the stripe below,
+        // as its first row tells the last row of the stripe above, which
+        // may lie in the word before or after.
+        (own >> 1 & !TOP)
+            | (own << 1 & !BOTTOM)
+            | ((own >> cross | map[k - 1] << (64 - cross)) & TOP)
+            | ((own << cross | map[k + 1] >> (64 - cross)) & BOTTOM)
+    }
+
+    /// The samples of word `k` of the map of significant samples `sig`
+    /// that are significant or have a significant sample among the eight
+    /// around them.
+    #[inline(always)]
+    fn around(self, sig: &[u64; MAP], k: usize) -> u64 {
+        let column = sig[k] | self.vertical(sig, k);
+        column | (column >> 4 & !self.firsts) | (column << 4 & !self.lasts)
+    }
+
+    /// The samples of word `k` of the map of significant samples `sig`
+    /// with a significant sample among the eight around them, whatever
+    /// they are themselves.
+    #[inline(always)]
+    fn near(self, sig: &[u64; MAP], k: usize) -> u64 {
+        let upright = self.vertical(sig, k);
+        let column = sig[k] | upright;
+        upright | (column >> 4 & !self.firsts) | (column << 4 & !self.lasts)
+    }
+
+    /// The samples a sample `q` of a word gives a significant neighbour by
+    /// becoming significant that a pass has yet to come to in the word.
+    #[inline(always)]
+    fn gains(self, q: u32) -> u64 {
+        let span = 4 << self.l;
+        NARROW_GAINS[self.l as usize][(q & (span - 1)) as usize] >> (q & !(span - 1))
+    }
 }
 
 /// The samples of the group at word `k` of the map of significant samples
@@ -1339,10 +1625,18 @@ impl Block<'_> {
     /// byte before it, and reads none past a marker ([`Mq::refill`]), so
     /// the search of its segment starts at the last byte it read: a few
     /// bytes, where the passes took the segment to its end.
+    ///
+    /// `SHARED` says whether the block is narrow, its stripes sharing the
+    /// maps' words as `nw` lays them out ([`Narrow`]).
     #[inline(always)]
-    fn passes<S: Simd>(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a narrow block's layout, held apart from the block so that a wide block's passes find its maps where they were"
+    )]
+    fn passes<S: Simd, const SHARED: bool>(
         &mut self,
         simd: S,
+        nw: Narrow,
         data: &[u8],
         segments: &[Segment],
         planes: u32,
@@ -1367,7 +1661,7 @@ impl Block<'_> {
                         stopped = true;
                         break;
                     }
-                    self.raw_pass(k, planes, &mut bits);
+                    self.raw_pass::<SHARED>(nw, k, planes, &mut bits);
                     k += 1;
                 }
                 marker |= holds_marker(own);
@@ -1379,7 +1673,9 @@ impl Block<'_> {
                         stopped = true;
                         break;
                     }
-                    if small {
+                    if SHARED {
+                        self.pass_narrow(simd, nw, k, planes, &mut mq, &mut d, &mut cx);
+                    } else if small {
                         self.pass_here(simd, k, planes, &mut mq, &mut d, &mut cx);
                     } else {
                         self.pass(simd, k, planes, &mut mq, &mut d, &mut cx);
@@ -1403,10 +1699,30 @@ impl Block<'_> {
     }
 
     /// Decodes pass `k` of a block of `planes` bit-planes, a significance
-    /// propagation or refinement pass of raw bits.
+    /// propagation or refinement pass of raw bits, of a narrow block laid
+    /// out as `nw` says ([`Narrow`]) where `SHARED`.
     #[inline(always)]
-    fn raw_pass(&mut self, k: u32, planes: u32, bits: &mut Raw<'_>) {
+    fn raw_pass<const SHARED: bool>(
+        &mut self,
+        nw: Narrow,
+        k: u32,
+        planes: u32,
+        bits: &mut Raw<'_>,
+    ) {
         let (kind, plane) = pass(k, planes);
+        if SHARED {
+            for word in 1..=nw.n {
+                match kind {
+                    Kind::Significance => {
+                        self.mag = 3 << plane;
+                        self.significance_narrow(bits, nw, word);
+                    }
+                    Kind::Refinement => self.raw_refinement_narrow(bits, nw, plane, word),
+                    Kind::Cleanup => debug_assert!(false, "pass {k} is a cleanup"),
+                }
+            }
+            return;
+        }
         match kind {
             Kind::Significance => {
                 self.mag = 3 << plane;
@@ -1496,6 +1812,76 @@ impl Block<'_> {
                 self.cleanup_body(simd, mq, reg, cx);
             }
         }
+    }
+
+    /// Decodes pass `k` of a narrow block laid out as `nw` says
+    /// ([`Narrow`]) as [`pass_here`](Self::pass_here) does, a word of
+    /// several stripes at a time, in the function the passes loop is in.
+    ///
+    /// A refinement pass takes a word at a time
+    /// ([`refinement_narrow`](Self::refinement_narrow)) unless it has more
+    /// than [`NARROW_LIST`] samples to take, and those from a list: the
+    /// list of a word of a few samples costs more than its decisions.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass's registers, which the caller keeps in locals for the optimiser, and the block's layout"
+    )]
+    fn pass_narrow<S: Simd>(
+        &mut self,
+        simd: S,
+        nw: Narrow,
+        k: u32,
+        planes: u32,
+        mq: &mut Mq<'_>,
+        reg: &mut Reg,
+        cx: &mut [Cx; 19],
+    ) {
+        let (kind, plane) = pass(k, planes);
+        let mut d = *reg;
+        let words = nw.n;
+        // Most narrow blocks take one word, which each pass takes at a
+        // place known as it is compiled.
+        match kind {
+            Kind::Significance => {
+                self.mag = 3 << plane;
+                let mut by = Arithmetic { mq, d: &mut d, cx };
+                if words == 1 {
+                    self.significance_narrow(&mut by, nw, 1);
+                } else {
+                    for word in 1..=words {
+                        self.significance_narrow(&mut by, nw, word);
+                    }
+                }
+            }
+            Kind::Refinement => {
+                let taken: u32 = (1..=words)
+                    .map(|k| (self.sig[k] & !self.coded[k]).count_ones())
+                    .sum();
+                if taken > NARROW_LIST
+                    && let Some(listed) = self.listed_narrow(simd, nw)
+                {
+                    self.refine(mq, &mut d, cx, plane, listed.n);
+                } else if words == 1 {
+                    self.refinement_narrow(mq, &mut d, cx, nw, plane, 1);
+                } else {
+                    for word in 1..=words {
+                        self.refinement_narrow(mq, &mut d, cx, nw, plane, word);
+                    }
+                }
+            }
+            Kind::Cleanup => {
+                self.mag = 3 << plane;
+                if words == 1 {
+                    self.cleanup_narrow(mq, &mut d, cx, nw, 1);
+                } else {
+                    for word in 1..=words {
+                        self.cleanup_narrow(mq, &mut d, cx, nw, word);
+                    }
+                }
+            }
+        }
+        *reg = d;
     }
 
     /// A significance propagation pass of the arithmetic decoder.
@@ -1748,6 +2134,65 @@ impl Block<'_> {
                 }
                 at += to;
             }
+        }
+        listed.n = at - 1;
+        listed
+    }
+
+    /// The list of the refinement pass of a narrow block laid out as `nw`
+    /// says ([`Narrow`]), as [`listed`](Self::listed) gives a list, made
+    /// at the passes' level.
+    #[inline(always)]
+    fn listed_narrow<S: Simd>(&mut self, simd: S, nw: Narrow) -> Option<Listed> {
+        if !lists(simd.level()) {
+            return None;
+        }
+        self.list[0] = 0;
+        Some(self.list_narrow(simd, nw))
+    }
+
+    /// The list of a narrow block ([`Narrow`]) as
+    /// [`list_by_table`](Self::list_by_table) makes it, a word of several
+    /// stripes at a time, the words last to first: the places of a word's
+    /// samples from its first come from tables of their rows and columns.
+    #[inline(always)]
+    fn list_narrow<S: Simd>(&mut self, simd: S, nw: Narrow) -> Listed {
+        let (rows, columns) = (&NARROW_ROWS[nw.l as usize], &NARROW_COLUMNS[nw.l as usize]);
+        let width = u16x16::splat(simd, self.w as u16);
+        let places = [0, 16, 32, 48].map(|b| {
+            u16x16::from_slice(simd, &rows[b..b + 16]) * width
+                + u16x16::from_slice(simd, &columns[b..b + 16])
+        });
+        // The samples of a word's stripes.
+        let samples = 4 * stripes_per_word(nw.l) * self.w;
+        let mut at = 1;
+        let mut listed = Listed::default();
+        for k in (1..=nw.n).rev() {
+            let taken = self.sig[k] & !self.coded[k];
+            if taken == 0 {
+                continue;
+            }
+            let again = self.refined[k];
+            self.refined[k] = again | taken;
+            let nears = nw.near(&self.sig, k) & !again;
+            listed.count(taken, again, nears);
+            let first = u16x16::splat(simd, ((k - 1) * samples) as u16);
+            let maps = [nears, again, nears, again];
+            let held = u64x4::from_slice(simd, &maps).to_bytes();
+            // Eight entries are stored after as many as the eights before
+            // them kept, which is inside the word's room.
+            let room = &mut self.list[at..at + ROOM];
+            let mut to = 0;
+            for (q, places) in places.into_iter().enumerate() {
+                let entries = (places + first) | contexts16(simd, held, q);
+                let (low, high) = entries.split();
+                let chosen = taken >> (16 * q) & 0xFFFF;
+                close(simd, low, chosen).store_slice(&mut room[to..to + 8]);
+                to += (chosen & 0xFF).count_ones() as usize;
+                close(simd, high, chosen >> 8).store_slice(&mut room[to..to + 8]);
+                to += (chosen >> 8).count_ones() as usize;
+            }
+            at += to;
         }
         listed.n = at - 1;
         listed
@@ -2286,6 +2731,230 @@ impl Block<'_> {
         self.mags[m + R as usize * self.w] = self.mag | neg << 31;
         self.became(c, i, R, neg);
         sample(R)
+    }
+
+    /// The context word and the first magnitude of the first column of
+    /// word `k` of the maps of a narrow block laid out as `nw` says
+    /// ([`Narrow`]).
+    #[inline(always)]
+    fn narrow_origin(&self, nw: Narrow, k: usize) -> (usize, usize) {
+        let s = (k - 1) * stripes_per_word(nw.l);
+        ((s + 1) * self.stride + 1, 4 * s * self.w)
+    }
+
+    /// The context word and the first magnitude of column `j` of a word of
+    /// a narrow block's maps whose first column's are `base` and `top`.
+    #[inline(always)]
+    fn narrow_column(&self, nw: Narrow, base: usize, top: usize, j: u32) -> (usize, usize) {
+        let l = nw.l;
+        let (s, x) = ((j >> l) as usize, (j & ((1 << l) - 1)) as usize);
+        (base + s * self.stride + x, top + 4 * s * self.w + x)
+    }
+
+    /// Significance propagation of word `k` of a narrow block's maps, as
+    /// [`significance`](Self::significance) decodes a group: a sample made
+    /// significant adds those it gives a significant neighbour that the
+    /// pass has yet to reach in the word, in the stripe below its own too.
+    #[inline(always)]
+    fn significance_narrow(&mut self, by: &mut impl Decisions, nw: Narrow, k: usize) {
+        let (base, top) = self.narrow_origin(nw, k);
+        let sig = self.sig[k];
+        let free = !sig & nw.inside(k);
+        let mut rest = nw.around(&self.sig, k) & free;
+        let mut coded = rest;
+        let mut new = 0;
+        while rest != 0 {
+            let p = rest.leading_zeros();
+            rest &= !sample(p);
+            let r = p & 3;
+            let (i, m) = self.narrow_column(nw, base, top, p >> 2);
+            let mut f = self.words[i];
+            let ctx = self.zc[(f >> (3 * r) & 0x1FF) as usize];
+            if by.significant(ctx) != 0 {
+                let neg = by.negative(self.sign(f, i, r));
+                self.mags[m + r as usize * self.w] = self.mag | neg << 31;
+                self.set_significant(&mut f, i, r, neg);
+                self.words[i] = f;
+                new |= sample(p);
+                // A sample ahead of the pass is as free as it was when the
+                // word began.
+                let gained = nw.gains(p) & free;
+                rest |= gained;
+                coded |= gained;
+            }
+        }
+        self.sig[k] = sig | new;
+        self.coded[k] = coded;
+    }
+
+    /// Magnitude refinement of word `k` of a narrow block's maps, in plane
+    /// `plane`, as [`refinement`](Self::refinement) decodes a group.
+    #[inline(always)]
+    fn refinement_narrow(
+        &mut self,
+        mq: &mut Mq<'_>,
+        d: &mut Reg,
+        cx: &mut [Cx; 19],
+        nw: Narrow,
+        plane: u32,
+        k: usize,
+    ) {
+        let (base, top) = self.narrow_origin(nw, k);
+        let mut rest = self.sig[k] & !self.coded[k];
+        let again = self.refined[k];
+        self.refined[k] = again | rest;
+        if rest == 0 {
+            return;
+        }
+        let (l, stride, w) = (nw.l, self.stride, self.w);
+        let words = &*self.words;
+        // The context word of the word's sample `p`, and its magnitude.
+        let at = move |p: u32| {
+            let j = p >> 2;
+            let (s, x) = ((j >> l) as usize, (j & ((1 << l) - 1)) as usize);
+            (
+                base + s * stride + x,
+                top + (4 * s + (p & 3) as usize) * w + x,
+            )
+        };
+        // The refinement context of the word's sample `p`: 14 for a first
+        // refinement with no significant neighbour, 15 with one, and 16 for
+        // a later refinement.
+        let context = |p: u32| {
+            let f = words[at(p).0];
+            let first = 14 + usize::from(f >> (3 * (p & 3)) & NEIGHBOURS != 0);
+            if again & sample(p) != 0 { 16 } else { first }
+        };
+        let mut p = rest.leading_zeros();
+        rest &= !sample(p);
+        let mut ctx = context(p);
+        let mut was = cx[ctx];
+        loop {
+            // The sample after this one, 64 where this is the last: the
+            // word's first is then read in its place, and not used.
+            let after = rest.leading_zeros();
+            let read = after & 63;
+            rest &= !sample(read);
+            let next = context(read);
+            let stored = cx[next];
+            let (bit, now) = mq.decide(d, was);
+            cx[ctx] = now;
+            let m = at(p).1;
+            self.mags[m] = self.mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
+            if after == u64::BITS {
+                break;
+            }
+            was = select_unpredictable(next == ctx, now, stored);
+            p = after;
+            ctx = next;
+        }
+    }
+
+    /// [`refinement_narrow`](Self::refinement_narrow) from raw bits, which
+    /// take no context.
+    #[inline(always)]
+    fn raw_refinement_narrow(&mut self, bits: &mut Raw<'_>, nw: Narrow, plane: u32, k: usize) {
+        let (base, top) = self.narrow_origin(nw, k);
+        let mut rest = self.sig[k] & !self.coded[k];
+        self.refined[k] |= rest;
+        while rest != 0 {
+            let p = rest.leading_zeros();
+            rest &= !sample(p);
+            let (_, m) = self.narrow_column(nw, base, top, p >> 2);
+            let m = m + (p & 3) as usize * self.w;
+            self.mags[m] = self.mags[m].wrapping_add(bits.bit() << (plane + 1)) - (1 << plane);
+        }
+    }
+
+    /// Cleanup of word `k` of a narrow block's maps, as
+    /// [`cleanup`](Self::cleanup) decodes a group.
+    ///
+    /// A column whose word is empty as the pass reaches it is coded in
+    /// run-length mode, and with it as many of the empty columns after it
+    /// in its stripe as the run-length context makes certain. Those are as
+    /// they were when the stripe began: decoding a column changes, of the
+    /// columns after it in its stripe, only the next, and this one is
+    /// empty.
+    #[inline(always)]
+    fn cleanup_narrow(
+        &mut self,
+        mq: &mut Mq<'_>,
+        d: &mut Reg,
+        cx: &mut [Cx; 19],
+        nw: Narrow,
+        k: usize,
+    ) {
+        let (base, top) = self.narrow_origin(nw, k);
+        let mut rest = !(self.sig[k] | self.coded[k]) & nw.inside(k);
+        let mut new = 0;
+        while rest != 0 {
+            // The column's first row.
+            let p = rest.leading_zeros() & !3;
+            let (i, m) = self.narrow_column(nw, base, top, p >> 2);
+            let f = self.words[i];
+            let mut c;
+            if f == 0 {
+                // The empty columns from this one to its stripe's last in
+                // the block.
+                let x = (p >> 2 & ((1 << nw.l) - 1)) as usize;
+                let mut run = 1;
+                while x + run < self.w && self.words[i + run] == 0 {
+                    run += 1;
+                }
+                let n = d.run(cx[CTX_RUN], run as u32);
+                if n != 0 {
+                    rest &= u64::MAX.checked_shr(p + 4 * n as u32).unwrap_or(0);
+                    continue;
+                }
+                rest &= !(COLUMN >> p);
+                if mq.decode(d, &mut cx[CTX_RUN]) == 0 {
+                    continue;
+                }
+                let u = &mut cx[CTX_UNIFORM];
+                let r = mq.decode(d, u) << 1;
+                let r = r | mq.decode(d, u);
+                // Every neighbour is insignificant: the first sign context,
+                // no flip.
+                let neg = mq.decode(d, &mut cx[CTX_SIGN]);
+                self.mags[m + r as usize * self.w] = self.mag | neg << 31;
+                c = self.column(i, f);
+                self.became(&mut c, i, r, neg);
+                new |= sample(p + r);
+                // The rows after the first significant one are coded as in
+                // any column.
+                if r < 1 {
+                    new |= self.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
+                }
+                if r < 2 {
+                    new |= self.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
+                }
+                if r < 3 {
+                    new |= self.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
+                }
+            } else {
+                // The column's rows to code, as a word's first column.
+                let rows = rest << p;
+                rest &= !(COLUMN >> p);
+                c = self.column(i, f);
+                if rows & sample(0) != 0 {
+                    new |= self.zero_code::<0>(mq, d, cx, &mut c, i, m) >> p;
+                }
+                if rows & sample(1) != 0 {
+                    new |= self.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
+                }
+                if rows & sample(2) != 0 {
+                    new |= self.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
+                }
+                if rows & sample(3) != 0 {
+                    new |= self.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
+                }
+            }
+            let words = &mut self.words[i - 1..i + 2];
+            words[0] = c.west;
+            words[1] = c.own;
+            words[2] = c.east;
+        }
+        self.sig[k] |= new;
     }
 }
 

@@ -185,6 +185,16 @@ termination and selective arithmetic coding bypass. Without bypass, the
 block must have one codeword segment. This covers every block in the
 Second Life corpus.
 
+Its passes find the samples to code from maps of a bit a sample, a word
+holding 16 columns of a stripe. A block of at most eight columns and more
+than one stripe, as the subbands of a strip texture a few samples wide
+have, and of a width the column passes below do not take, lays its
+stripes one after another in a word instead (`Narrow`): an 8 by 64
+block's samples fill eight words, where a stripe a word would take 16,
+and a pass pays for each word it looks at. Such a block's passes are compiled apart from
+any other's and run in place; its refinements are taken a word at a time,
+from a list only where a pass has many.
+
 HT code-blocks go to `tier1/ht.rs` (T.814 clause 7), which decodes one HT
 set, the last that has a cleanup pass, into the generic decoder's
 magnitudes and flags; where that set's cleanup segment does not decode,
@@ -323,6 +333,29 @@ A cleanup pass takes a run of columns with nothing significant in or around
 them together. Each codes one run-length decision; while those are certain
 to be the more probable symbol with no renormalisation, each only takes Qe
 from the registers, so the decoder takes that many times Qe in one step.
+
+Blocks one, two or four samples wide, without bypass, take passes of
+their own instead (`tier1/fast/column.rs`). A narrow texture's high resolutions
+are made of them (a 16 px wide texture's subbands are 8, 4, 2 and 1
+samples wide), and a group of 16 columns holding one to four of theirs
+costs each pass its set-up and its stripes' groups for a few decisions.
+There a word of a bit for each row holds each column of the significant
+samples, row `y` at bit `63 - y`, so that the samples with a significant
+neighbour, or with none, are a few shifts of a column's word and the words
+either side, for a whole column at once. A block one column wide is
+visited in the order of its rows: each map is a single word, a pass finds
+every sample it codes in it by counts of leading zeros, and a sample's
+contexts come from the bits either side of its own. A wider block's pass
+takes its samples from words that hold the block in the order a pass
+visits it, a stripe's columns in turn, each column's four rows a nibble,
+made from the column words a map at a time; it goes from sample to sample
+by a count of leading zeros whatever column and stripe the next lies in,
+where a loop over a stripe's columns would mispredict as each ran out.
+A sample made significant adds the samples it gives a significant
+neighbour that the pass has yet to reach, and in a cleanup pass takes the
+run-length mode from the columns it reaches, by a pattern for its column
+and row. Its samples' contexts come from a context word for each stripe's
+column laid out as the group path's.
 
 Under bypass, the MQ decoder restarts at each arithmetic segment. Raw
 significance-propagation and refinement passes take the same samples but

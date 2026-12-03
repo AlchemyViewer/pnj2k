@@ -181,6 +181,79 @@ proptest! {
     }
 }
 
+/// A block one to four columns wide and up to 64 high, of quantised
+/// coefficients mostly small with a few large, and many zero or, in
+/// sparse blocks, nearly all.
+fn narrow_block() -> impl Strategy<Value = (usize, usize, Orient, Vec<u32>)> {
+    (1usize..=4, 1usize..=64, 0usize..4, any::<bool>()).prop_flat_map(|(w, h, o, sparse)| {
+        let orient = [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh][o];
+        let zero = if sparse { 40 } else { 4 };
+        let sample = prop_oneof![
+            zero => Just(0u32),
+            3 => 0u32..8,
+            2 => 0u32..(1 << 12),
+        ]
+        .prop_flat_map(|m| (Just(m), any::<bool>()))
+        .prop_map(|(m, neg)| if neg && m != 0 { m | NEG } else { m });
+        (
+            Just(w),
+            Just(h),
+            Just(orient),
+            proptest::collection::vec(sample, w * h),
+        )
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// Coded narrow blocks, whose passes the specialised decoder takes with
+    /// a word for each column, decode there as in the generic decoder from
+    /// the bytes each pass needs and from the whole codeword, and from all
+    /// of their passes to the coefficients coded: their decisions are an
+    /// encoder's, as random bytes' are not, and significance spreads as it
+    /// does through an image's coefficients.
+    #[test]
+    fn narrow_blocks_decode_in_the_specialised_decoder((w, h, orient, data) in narrow_block()) {
+        let p = planes(&data, 0);
+        prop_assume!(p > 0);
+        let total = 3 * p - 2;
+        let mut out = Vec::new();
+        let mut passes = Vec::new();
+        let job = Job { data: &data, width: w, height: h, orient, planes: p, passes: total, reversible: true, frac: 0, stop: 0.0, weight: 1.0, style: 0 };
+        Coder::default().code(Level::new(), &job, &mut out, &mut passes);
+        let lens: Vec<u32> = passes.iter().map(|p| p.len).collect();
+        let (mut generic, mut fast) = (Decoder::default(), Decoder::default());
+        for k in 1..=total as usize {
+            for whole in [false, true] {
+                let contributions = contributions(&lens, k, 0, whole);
+                let blk = DecBlock {
+                    width: w as u32,
+                    height: h as u32,
+                    orient,
+                    style: 0,
+                    planes: p,
+                    contributions: &contributions,
+                };
+                let want = generic.decode_generic(&out, &blk);
+                let got = fast.decode(&out, &blk);
+                prop_assert!(fast.fast_used());
+                prop_assert_eq!(got, want, "pass {}", k);
+                for y in 0..h {
+                    for x in 0..w {
+                        let (m, neg) = generic.coefficient(x, y);
+                        prop_assert_eq!(fast.coefficient(x, y), (m, neg && m != 0), "({}, {}) pass {}", x, y, k);
+                        if k == total as usize {
+                            let v = data[y * w + x];
+                            prop_assert_eq!(m >> 1, u64::from(v & !NEG), "({}, {})", x, y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A block of 64-bit magnitudes with signs past 32 bit-planes: mostly
 /// zero, some small, a few at the block's depth.
 fn deep_block() -> impl Strategy<Value = (usize, usize, Orient, u32, Vec<u64>)> {
