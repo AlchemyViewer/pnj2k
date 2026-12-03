@@ -197,6 +197,15 @@ impl<'a> DecodeRequest<'a> {
     /// the values a mask's cutoff and a check for opacity decide on. That
     /// costs a decode of RGBA pixels about 2%.
     ///
+    /// So does a component a decode synthesises no level of, its lowest
+    /// resolution alone, where [`reduce`](Self::reduce) discards all its
+    /// levels, and a decode to an image of 16 by 16 pixels or fewer. The
+    /// one goes from dequantisation to the output with nothing between and
+    /// the other has little to synthesise, which is no faster in fixed
+    /// point, and fixed point holds each sample to a 32nd of a code value:
+    /// up to three in a hundred came out a code value from floating
+    /// point's.
+    ///
     /// # Examples
     ///
     /// ```
@@ -710,9 +719,10 @@ impl EstimateShape {
             return None;
         }
         let mut comps = [None; MAX_CHANNELS];
+        let small = small_image(siz, req.reduce);
         for (c, slot) in comps.iter_mut().enumerate().take(n) {
             let (cp, comp) = (&p.comps[c], siz.components[c]);
-            let path = path_of(cp, comp.precision, alpha_at(n, c), req);
+            let path = path_of(cp, comp.precision, alpha_at(n, c), req, small);
             *slot = Some((comp, cp.style, cp.roi_shift, path));
         }
         let grid = [
@@ -2074,7 +2084,11 @@ impl Decoder {
                 let top = tile.comp_resolutions(c)[usize::from(tc.levels - req.reduce)].rect;
                 let window = top.intersect(comp_area(&cs.siz, c, req.reduce, area));
                 let precision = cs.siz.components[c].precision;
-                (path_of(&p.comps[c], precision, alpha_at(n, c), req), window)
+                let small = small_image(&cs.siz, req.reduce);
+                (
+                    path_of(&p.comps[c], precision, alpha_at(n, c), req, small),
+                    window,
+                )
             } else {
                 (Path::Deep, Rect::default())
             };
@@ -3601,6 +3615,27 @@ fn alpha_at(n: usize, c: usize) -> bool {
     matches!((n, c), (2, 1) | (4, 3))
 }
 
+/// The most pixels the image at the resolution decoded has where the 9/7
+/// runs in floating point whatever the request says ([`path_of`]): 16 by
+/// 16. A decode of one level from a texture's first bytes to that measured
+/// as fast in floating point as in fixed point, and one to 32 by 32 up to
+/// 2% slower.
+const SMALL_IMAGE: u64 = 256;
+
+/// Whether the image at the resolution a decode discarding `reduce` levels
+/// gives has at most [`SMALL_IMAGE`] pixels. From the headers alone, as
+/// [`path_of`] is, and of the whole image: a small region of a large
+/// image, or a small tile of one, keeps fixed point.
+fn small_image(siz: &Siz, reduce: u8) -> bool {
+    let image = Rect {
+        x0: siz.x0,
+        y0: siz.y0,
+        x1: siz.x1,
+        y1: siz.y1,
+    };
+    rect_at_level(image, reduce.into()).area() <= SMALL_IMAGE
+}
+
 /// How a tile-component of parameters `cp` and `precision` bits is
 /// synthesised, from the headers alone: its bit-planes are the most any
 /// subband it decodes has, the guard bits and its step's exponent less one
@@ -3611,7 +3646,25 @@ fn alpha_at(n: usize, c: usize) -> bool {
 /// flat area, turns much of a transparent area's 0 into 1 and of an opaque
 /// area's 255 into 254, and a mask's cutoff and a check for opacity decide
 /// on just those values.
-fn path_of(cp: &CompParams, precision: u8, alpha: bool, req: &DecodeRequest<'_>) -> Path {
+///
+/// So does a component a decode synthesises no level of, its lowest
+/// resolution alone, and every component of an image that is `small` at
+/// the resolution decoded ([`small_image`]). The first goes from
+/// dequantisation to the output with nothing between and the second has
+/// little to synthesise, and floating point measured no slower for
+/// either. Fixed point holds each sample to a 32nd of a code value, and
+/// one that lands on a half has lost which side of it floating point's
+/// lies: it rounds to the other side about half the time. That put up to
+/// three samples in a hundred a code value from floating point's, most of
+/// them such halves, and a decode of a texture's first bytes up to 1.8 dB
+/// further than floating point's and OpenJPEG's from the whole file's.
+fn path_of(
+    cp: &CompParams,
+    precision: u8,
+    alpha: bool,
+    req: &DecodeRequest<'_>,
+    small: bool,
+) -> Path {
     if cp.style.reversible {
         // The bit-planes, which decide the 5/3's samples alone.
         let levels = cp.style.levels;
@@ -3629,7 +3682,13 @@ fn path_of(cp: &CompParams, precision: u8, alpha: bool, req: &DecodeRequest<'_>)
         } else {
             Path::Deep
         }
-    } else if precision <= NARROW_PRECISION && !req.floating && !req.float_planes && !alpha {
+    } else if precision <= NARROW_PRECISION
+        && !req.floating
+        && !req.float_planes
+        && !alpha
+        && cp.style.levels > req.reduce
+        && !small
+    {
         Path::Irr16
     } else if precision <= IRR32_PRECISION {
         Path::Irr32
@@ -5195,6 +5254,7 @@ fn tile_path(
             siz.components[c].precision,
             alpha_at(n, c),
             req,
+            small_image(siz, req.reduce),
         )
     };
     if c < 3 {

@@ -1423,7 +1423,7 @@ fn a_tile_decoded_whole_flips_its_rows() {
         let cs = Codestream::parse(&bytes, Mode::Lenient).unwrap();
         let cp = &cs.main_params.comps[0];
         assert_eq!(
-            super::path_of(cp, 8, false, &DecodeRequest::new()),
+            super::path_of(cp, 8, false, &DecodeRequest::new(), false),
             super::Path::Deep
         );
         let plain = decoder.decode(&cs, &bytes, &DecodeRequest::new()).unwrap();
@@ -2516,6 +2516,69 @@ fn an_area_far_out_of_range_keeps_its_end_in_fixed_point() {
             let (a, b) = (&a[..row / 2], &b[..row / 2]);
             assert_eq!(b[..channels], ends[..], "{channels} channels, row {y}");
             assert_eq!(a, b, "{channels} channels, row {y}");
+        }
+    }
+}
+
+/// A decode of the lowest resolution alone synthesises nothing, and one to
+/// an image of 16 by 16 pixels or fewer little: both run in floating point,
+/// which costs them nothing, and give floating point's bytes, where fixed
+/// point, holding each sample to a 32nd of a code value, put up to three
+/// in a hundred a code value from them. A decode that synthesises a level
+/// of a larger image keeps fixed point.
+#[test]
+fn the_lowest_resolution_and_small_images_decode_in_floating_point() {
+    use super::Path::{self, Irr16, Irr32};
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    // A square of `side` pixels in `levels` levels: gradients in each
+    // channel with noise over them, so that every resolution holds a
+    // spread of values in luma and in both chroma.
+    let encode = |side: u32, levels: u8| {
+        let mut seed = 0x2545_F491u32;
+        let px: Vec<u8> = (0..side * side)
+            .flat_map(|i| {
+                let (x, y) = (i % side, i / side);
+                let base = [x + y, 2 * x, 255u32.saturating_sub(2 * y)];
+                base.map(|b| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (b + (seed >> 28)).min(255) as u8
+                })
+            })
+            .collect();
+        let image = ImageRef::new(&px, side, side, side as usize * 3, 3);
+        let params = EncodeParams::builder()
+            .reversible(false)
+            .levels(levels)
+            .build()
+            .unwrap();
+        Encoder::new(params).encode(&image).unwrap()
+    };
+    // The paths for each number of levels discarded, from none: the lowest
+    // resolution of 128 pixels in two levels is 32 by 32, more than small;
+    // 64 pixels in three levels give 16 by 16 discarding two, one level
+    // synthesised.
+    let cases: [(u32, u8, &[Path]); 2] = [
+        (128, 2, &[Irr16, Irr16, Irr32]),
+        (64, 3, &[Irr16, Irr16, Irr32, Irr32]),
+    ];
+    let mut decoder = Decoder::new();
+    for (side, levels, paths) in cases {
+        let data = encode(side, levels);
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        let cp = &cs.main_params.comps[0];
+        for (reduce, &want) in (0..=levels).zip(paths) {
+            let req = DecodeRequest::new().reduce(reduce);
+            let small = super::small_image(&cs.siz, reduce);
+            let path = super::path_of(cp, 8, false, &req, small);
+            assert_eq!(path, want, "{side} pixels, reduce {reduce}");
+            if path == Irr32 {
+                let fixed = decoder.decode(&cs, &data, &req).unwrap();
+                let floating = req.fixed_point(false);
+                let floating = decoder.decode(&cs, &data, &floating).unwrap();
+                let (a, b) = (fixed.as_u8().unwrap(), floating.as_u8().unwrap());
+                assert_eq!(a, b, "{side} pixels, reduce {reduce}");
+            }
         }
     }
 }
@@ -5470,7 +5533,7 @@ mod counted_chains {
     use crate::decode::Executor;
     use crate::decoder::{
         Path, Transform, alpha_at, band_line, block_grid, chain_bytes, has_parts, joined_path,
-        may_band, needs, path_of, requested, transform_in,
+        may_band, needs, path_of, requested, small_image, transform_in,
     };
     use crate::encode::{ComponentParams, ComponentRef, Components, Roi, Tiles};
     use crate::pipeline::{self, ahead, relay};
@@ -5775,6 +5838,7 @@ mod counted_chains {
                 siz.components[c].precision,
                 alpha_at(n, c),
                 req,
+                small_image(siz, req.reduce),
             )
         };
         if c < 3 {

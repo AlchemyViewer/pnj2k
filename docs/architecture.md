@@ -668,7 +668,16 @@ planes, and for an image's alpha, the second component of two or the
 fourth of four: over a flat area fixed point's error is alike from sample
 to sample, and it turned a transparent area's 0 into 1 and an opaque
 area's 255 into 254 often enough to cut holes in masks and to make opaque
-textures look translucent. Pixels of fixed-point colour and a
+textures look translucent. A component whose decode synthesises no level,
+its lowest resolution alone, also takes `f32`, as does every component of
+a decode to an image of 16 by 16 pixels or fewer (`SMALL_IMAGE`, judged
+from the headers on the whole image, so a small region or tile of a large
+one keeps fixed point): the first goes from dequantisation to the output
+with nothing between and the second has little to synthesise, where
+`f32` measured no slower, and fixed point's rounding of each sample to a
+32nd of a code value put up to three in a hundred a code value from
+floating point's, most of them samples that landed on a half. Pixels of
+fixed-point colour and a
 floating-point alpha are still packed straight from the chains, the
 alpha's line first turned into fixed-point samples that pack to the bytes
 it packs to itself. Fixed point maps the component's range to 13 bits and

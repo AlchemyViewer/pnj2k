@@ -29,7 +29,9 @@ too ([below](#the-default-in-fixed-point)). The others were tested in
 floating point alone: the Cclass 0 test converts floating-point planes,
 which fixed point does not give. An
 image's alpha, the second component of two or the fourth of four, runs in
-floating point either way. The 5/3
+floating point either way, as do a component whose decode synthesises
+no level, its lowest resolution alone, and a decode to an image of 16 by
+16 pixels or fewer. The 5/3
 wavelet and components deeper than 8 bits decode the same either way. The
 JP2 claim also applies with `DecodeRequest::srgb` enabled
 ([JP2 files](#jp2-files)).

@@ -36,7 +36,11 @@ as written.
   An image's alpha, the second component of two or the fourth of four,
   runs in floating point either way: over a flat area fixed point's error
   is alike from sample to sample, and it turned much of a transparent
-  area's 0 into 1 and of an opaque area's 255 into 254.
+  area's 0 into 1 and of an opaque area's 255 into 254. So do a
+  component a decode synthesises no level of, its lowest resolution
+  alone, and a decode to an image of 16 by 16 pixels or fewer, which
+  floating point decodes no slower: fixed point put up to three of their
+  samples in a hundred a code value from floating point's.
 - `Codestream::decoded_shape`, giving a `DecodedShape`: the pixel format
   and size a decode gives, from the headers alone.
 - `probe_with_limits`, a probe under the `Limits` a parse is given
