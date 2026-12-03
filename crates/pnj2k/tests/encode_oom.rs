@@ -106,16 +106,17 @@ fn case(name: &str) -> (Option<EncodeParams>, usize) {
             lossless.resize(RESIZED.0, RESIZED.1),
             RESIZED.0 as usize * RESIZED.1 as usize * 4,
         ),
-        // The forward transform's rows of a column pass: the low-pass
-        // half of the first level's, in the 5/3's 16-bit integers.
+        // The forward transform's high-pass rows of a column pass, which
+        // wait for the rows they go to to be read: the first level's, in
+        // the 5/3's 16-bit integers.
         "columns" => (
             lossless,
-            HEIGHT.div_ceil(2) as usize * WIDTH as usize * size_of::<i16>(),
+            (HEIGHT / 2) as usize * WIDTH as usize * size_of::<i16>(),
         ),
         // The same in the 9/7's floats.
         "columns_float" => (
             EncodeParams::builder(),
-            HEIGHT.div_ceil(2) as usize * WIDTH as usize * size_of::<f32>(),
+            (HEIGHT / 2) as usize * WIDTH as usize * size_of::<f32>(),
         ),
         // A region of interest's mask of a component, and the counts of
         // the rectangles that cover each of its samples.
@@ -141,13 +142,13 @@ fn case(name: &str) -> (Option<EncodeParams>, usize) {
         ),
         // The transform's working memory of the first of three threads to
         // ask for its own, in an encode of a larger image that gives each
-        // a component to transform: the low-pass rows of the first
+        // a component to transform: the high-pass rows of the first
         // level's column pass, as `columns` has them. An encode counts a
         // thread's working memory, this allocation and three with it, for
         // each thread past the first that transforms.
         "worker_columns" => (
             lossless,
-            LARGER.1.div_ceil(2) as usize * LARGER.0 as usize * size_of::<i16>(),
+            (LARGER.1 / 2) as usize * LARGER.0 as usize * size_of::<i16>(),
         ),
         "resize" | "resize_linear" => {
             let size = if name == "resize" {

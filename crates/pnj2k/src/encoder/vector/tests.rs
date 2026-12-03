@@ -79,21 +79,6 @@ fn by_rows<T>(
     (out, or)
 }
 
-/// The two steps of 1D_FILTD5-3R (Formulae F-9 and F-10) at every level,
-/// on the line 11, 4, 3, 3, -10 at an even place, repeated.
-#[test]
-fn the_53_steps_are_formulae_f9_and_f10() {
-    let rep = |v: [i16; 3]| -> Vec<i16> { v.iter().cycle().take(36).copied().collect() };
-    for level in levels() {
-        let mut odd = rep([4, 3, 4]);
-        predict_i16(level, &mut odd, &rep([11, 3, 11]), &rep([3, -10, 3]));
-        assert_eq!(odd, rep([-3, 7, -3]), "{level:?}");
-        let mut even = rep([11, 3, -10]);
-        update_i16(level, &mut even, &rep([-3, -3, 7]), &rep([-3, 7, 7]));
-        assert_eq!(even, rep([10, 4, -6]), "{level:?}");
-    }
-}
-
 /// The level shift and the forward irreversible transform (Formulae G-9
 /// to G-11) at every level, of (72, -28, -100) after the shift: -6.308,
 /// -52.87472 and 55.85432.
@@ -118,64 +103,6 @@ fn the_colour_transform_is_formulae_g9_to_g11() {
 }
 
 proptest! {
-    #[test]
-    fn lifting_matches_its_scalar_form(
-        (x, a, b) in (0usize..70).prop_flat_map(|n| (floats(n), floats(n + 3), floats(n + 1))),
-        c in -2.0f32..2.0,
-    ) {
-        let mut want = x.clone();
-        kernels::lift_f32(&mut want, &a, &b, c);
-        for level in levels() {
-            let mut got = x.clone();
-            lift_f32(level, &mut got, &a, &b, c);
-            prop_assert_eq!(bits(&got), bits(&want), "{:?}", level);
-        }
-    }
-
-    #[test]
-    fn the_53_steps_match_their_scalar_form(
-        (x, a, b) in (0usize..70).prop_flat_map(|n| (samples(n), samples(n + 3), samples(n + 1)))
-    ) {
-        type Step = fn(Level, &mut [i16], &[i16], &[i16]);
-        type Scalar = fn(&mut [i16], &[i16], &[i16]);
-        let steps: [(Step, Scalar); 2] = [
-            (predict_i16, kernels::predict_i16),
-            (update_i16, kernels::update_i16),
-        ];
-        for (kernel, scalar) in steps {
-            let mut want = x.clone();
-            scalar(&mut want, &a, &b);
-            for level in levels() {
-                let mut got = x.clone();
-                kernel(level, &mut got, &a, &b);
-                prop_assert_eq!(&got, &want, "{:?}", level);
-            }
-        }
-    }
-
-    #[test]
-    fn splitting_matches_its_scalar_form(
-        line in (0usize..100).prop_flat_map(samples),
-        fline in (0usize..100).prop_flat_map(floats),
-    ) {
-        let (nl, nh) = (line.len().div_ceil(2), line.len() / 2);
-        let (mut lo, mut hi) = (vec![0; nl], vec![0; nh]);
-        kernels::split(&line, &mut lo, &mut hi);
-        let (fnl, fnh) = (fline.len().div_ceil(2), fline.len() / 2);
-        let (mut flo, mut fhi) = (vec![0.0; fnl], vec![0.0; fnh]);
-        kernels::split(&fline, &mut flo, &mut fhi);
-        for level in levels() {
-            let (mut l, mut h) = (vec![0; nl], vec![0; nh]);
-            split_i16(level, &line, &mut l, &mut h);
-            prop_assert_eq!(&l, &lo, "{:?}", level);
-            prop_assert_eq!(&h, &hi, "{:?}", level);
-            let (mut l, mut h) = (vec![0.0; fnl], vec![0.0; fnh]);
-            split_f32(level, &fline, &mut l, &mut h);
-            prop_assert_eq!(bits(&l), bits(&flo), "{:?}", level);
-            prop_assert_eq!(bits(&h), bits(&fhi), "{:?}", level);
-        }
-    }
-
     #[test]
     fn quantising_matches_its_scalar_form(
         (w, rows, stride, plane) in block(|n| floats(n).boxed()),

@@ -533,11 +533,12 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
         "on eight threads"
     );
     // The magnitudes of a block of 64 by 64, in 32 bits; and of the
-    // transform's working memory, a component's samples again and the
+    // transform's working memory, a component's high-pass rows, a ring of
+    // eight rows of 432 samples each (416 and a vector more), and the
     // halves of its longest row with a reflected sample at each end, in
     // floats.
     let magnitudes = 64 * 64 * 4;
-    let working = (u64::from(w * h) + 2 * (u64::from(w) / 2 + 2)) * 4;
+    let working = (u64::from(w * h / 2) + 8 * 432 + 2 * (u64::from(w) / 2 + 2)) * 4;
     let reserved = 7 * magnitudes + 2 * working;
     assert_eq!(encoder.working.counted, (laid, reserved));
     // Each thread holds what was counted for it, and the first as much.
@@ -614,7 +615,7 @@ fn threads_count_the_wide_magnitudes_of_a_region_of_interest() {
         "on five threads"
     );
     let magnitudes = 64 * 64 * (4 + 8);
-    let working = (u64::from(w * h) + 2 * (u64::from(w) / 2 + 2)) * 4;
+    let working = (u64::from(w * h / 2) + 8 * 432 + 2 * (u64::from(w) / 2 + 2)) * 4;
     assert_eq!(encoder.working.counted.1, 4 * magnitudes + 2 * working);
     // The caller's thread measured the region's shift with its own, which
     // grew as they were needed; the others reserved theirs.
