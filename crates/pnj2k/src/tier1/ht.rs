@@ -71,13 +71,20 @@ use tables::DECODE;
 /// byte-streams take together, Scup (T.814 7.1.1).
 const MAX_SUFFIX: usize = 4079;
 
+/// Whether an HT cleanup segment may be `len` bytes long, Lcup (T.814
+/// 7.1.1: 2 <= Lcup < 65535).
+const fn cleanup_length(len: usize) -> bool {
+    2 <= len && len < 65535
+}
+
 /// The bytes the MEL and VLC byte-streams take together at the end of the
 /// HT cleanup segment `d`, Scup, which its last two bytes give; or `None`
 /// where they give a length no HT cleanup segment has, or `d` is of a
-/// length none is (T.814 7.1.1: 2 <= Scup <= min(Lcup, 4079)).
+/// length none is (T.814 7.1.1: 2 <= Scup <= min(Lcup, 4079)). Both
+/// decoders, and Tier-2 telling a code-block's kind, take it from here.
 pub(crate) fn suffix_len(d: &[u8]) -> Option<usize> {
     let len = d.len();
-    if !(2..65535).contains(&len) {
+    if !cleanup_length(len) {
         return None;
     }
     let suffix = 16 * usize::from(d[len - 1]) + usize::from(d[len - 2] & 15);
@@ -688,7 +695,7 @@ impl Decoder {
         };
         let cleanup = held(&set.cleanup);
         let most = held(&set.refinement);
-        if !fast::takes(cleanup) || fast::room(cleanup, most) > isize::MAX as usize {
+        if !cleanup_length(cleanup) || fast::room(cleanup, most) > isize::MAX as usize {
             return None;
         }
         let mut buf = std::mem::take(&mut self.buf);

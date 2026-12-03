@@ -296,3 +296,37 @@ fn a_cleanup_magnitude_may_reach_into_the_zero_bit_planes() {
         assert_eq!(fast, plane + 13 <= 30, "a block of {block} bit-planes");
     }
 }
+
+/// The suffix lengths T.814 7.1.1 allows an HT cleanup segment, which both
+/// decoders and Tier-2 take from [`suffix_len`]: 2 <= Scup <= min(Lcup,
+/// 4079), of a segment of 2 <= Lcup < 65535 bytes.
+#[test]
+fn suffix_lengths_are_those_t814_allows() {
+    // A segment of `len` bytes whose last two give `suffix`.
+    let segment = |len: usize, suffix: usize| {
+        let mut d = vec![0x55; len];
+        d[len - 1] = (suffix >> 4) as u8;
+        d[len - 2] = 0x50 | (suffix & 15) as u8;
+        d
+    };
+    assert_eq!(suffix_len(&[]), None);
+    assert_eq!(suffix_len(&[0x22]), None);
+    for (len, suffix, allowed) in [
+        (2, 1, false),
+        (2, 2, true),
+        (2, 3, false),
+        (100, 100, true),
+        (100, 101, false),
+        (5000, 4079, true),
+        (5000, 4080, false),
+        (65534, 300, true),
+        (65535, 300, false),
+    ] {
+        let found = suffix_len(&segment(len, suffix));
+        assert_eq!(
+            found,
+            allowed.then_some(suffix),
+            "Lcup {len}, Scup {suffix}"
+        );
+    }
+}

@@ -32,7 +32,7 @@ use fearless_simd::prelude::*;
 use fearless_simd::{Level, dispatch, f32x8, i32x8, u8x16, u8x64, u32x4, u32x8, u32x16};
 
 use super::tables::DECODE;
-use super::{MAX_SUFFIX, Mel};
+use super::{Mel, suffix_len};
 
 mod passes;
 
@@ -53,12 +53,6 @@ pub(super) const fn room(len: usize, refinement: usize) -> usize {
 /// segments ([`room`]), after a cleanup segment of `len` bytes.
 pub(super) const fn after(len: usize) -> usize {
     len.saturating_add(PAD).saturating_mul(2)
-}
-
-/// Whether the decoder takes a cleanup segment of `len` bytes: one of a
-/// length T.814 7.1.1 allows, its last two bytes and less than 65535.
-pub(super) const fn takes(len: usize) -> bool {
-    2 <= len && len < 65535
 }
 
 /// The passes that follow a set's cleanup pass.
@@ -231,16 +225,12 @@ fn decode_at<S: Simd>(
     h: usize,
     plane: u32,
 ) -> Option<bool> {
-    if !takes(len) || w > SIDE || h > SIDE || d.len() < room(len, passes.len) {
+    if w > SIDE || h > SIDE || d.len() < room(len, passes.len) {
         return None;
     }
     let (d, rest) = d.split_at_mut(after(len));
     let (d, unstuffed) = d.split_at_mut(len + PAD);
-    let suffix = 16 * usize::from(d[len - 1]) + usize::from(d[len - 2] & 15);
-    if suffix < 2 || suffix > len.min(MAX_SUFFIX) {
-        return None;
-    }
-    let prefix = len - suffix;
+    let prefix = len - suffix_len(&d[..len])?;
     // The suffix length's bits read as ones (T.814 7.1.1, modDcup).
     d[len - 1] = 0xFF;
     d[len - 2] |= 15;
