@@ -225,7 +225,13 @@ as written.
   specification of sRGB, greyscale or sYCC over signed colour channels
   (Table I.10), or channel definitions of signed opacity (Table I.16) or
   of two opacity channels for one colour (I.5.3.6), are warned of too (`Warning::InvalidBox`;
-  `PNJ2K_WARNING_INVALID_BOX` in C).
+  `PNJ2K_WARNING_INVALID_BOX` in C). So is a first colour specification
+  box of a method neither T.800 nor, in a JPH file, T.814 defines
+  (I.3.3), of an enumerated space other than sRGB, greyscale and sYCC
+  (I.5.3.3), with bytes after its enumerated space or H.273 code points,
+  or, in strict mode, of a restricted ICC profile outside Table I.9's
+  classes; and colour specification boxes apart from one another
+  (`Warning::MisplacedBox`, I.5.3).
 - Vector kernels for SSE2 to AVX-512, NEON and WebAssembly simd128 through
   `fearless_simd`, chosen at run time, each giving what its scalar form
   gives bit for bit.

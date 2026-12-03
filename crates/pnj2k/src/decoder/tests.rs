@@ -4196,20 +4196,20 @@ fn srgb_applies_a_monochrome_profile() {
         let want = crate::colour::encode_srgb(linear) * 255.0;
         assert_eq!(f64::from(got), want.round(), "{v}");
     }
-    // A printer profile.
+    // A printer profile, which strict mode refuses (T.800 Table I.9).
     let mut printer = colr.clone();
     printer[3 + 12..3 + 16].copy_from_slice(b"prtr");
     let f = jp2_file(&cs, 1, &[(b"colr", printer)]);
-    let parsed = Codestream::parse(&f, Mode::Strict).unwrap();
+    let parsed = Codestream::parse(&f, Mode::Lenient).unwrap();
     let req = DecodeRequest::new().srgb(true);
     assert!(matches!(
         parsed.decoded_shape(&req),
         Err(Error::Unsupported(_))
     ));
     decoder.decode(&parsed, &f, &DecodeRequest::new()).unwrap();
-    // A profile cut short.
+    // A profile cut short, which strict mode refuses too.
     let f = jp2_file(&cs, 1, &[(b"colr", colr[..100].to_vec())]);
-    let parsed = Codestream::parse(&f, Mode::Strict).unwrap();
+    let parsed = Codestream::parse(&f, Mode::Lenient).unwrap();
     assert!(matches!(
         decoder.decode(&parsed, &f, &req),
         Err(Error::Invalid {

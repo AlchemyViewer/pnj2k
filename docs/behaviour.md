@@ -548,9 +548,11 @@ In lenient mode:
   sign (I.5.3.1), the components read as SIZ gives them.
 - **Boxes out of place.** A file type box that does not follow the
   signature, a header box after the codestream box where none comes
-  before it, and an image header box that is not its header box's first
-  are read where they lie. A second header box, and a second image
-  header, bits per component, palette, component mapping, channel
+  before it, an image header box that is not its header box's first, and
+  a colour specification box that another box parts from those before it
+  (I.5.3 has them contiguous) are read where they lie. A second header
+  box, and a second image header, bits per component, palette, component
+  mapping, channel
   definition or resolution box in one header box, are ignored. Each is
   `Warning::MisplacedBox`, naming the box's type and where it starts.
   Boxes after the codestream box are read only to find a header box the
@@ -584,6 +586,21 @@ In lenient mode:
   image's, which goes with every colour (Table I.17).
   The image is decoded as SIZ gives it, the definitions are read as they
   are, and a definition of a channel the image lacks is ignored.
+- **Colour specifications.** The first colour specification box is held
+  to what I.3.3 has the first method be, "one of the methods as defined
+  and restricted in this Recommendation": a box of a method neither
+  T.800 (1 and 2) nor, in a JPH file, T.814 (3 and 5) defines, of an
+  enumerated space other than sRGB, greyscale and sYCC (16 to 18,
+  I.5.3.3), or with bytes after its enumerated space (Table I.9) or its
+  H.273 code points (T.814 Table D.3), is `Warning::InvalidBox`, naming
+  the box. A lenient parse reads the first box of a method it knows, as
+  before. A strict parse also reads a restricted ICC profile (method 2),
+  and refuses one of a class Table I.9 does not allow, without the tags
+  its class needs, or that cannot be read; a lenient parse, whose decode
+  does not depend on it, leaves the profile to an sRGB decode. A JPH
+  file's profile of method 3 may be of any class. A transform by lookup
+  tables in a restricted profile is not refused by a parse, only by an
+  sRGB decode, which does not convert by it.
 
 ## Refused in either mode
 

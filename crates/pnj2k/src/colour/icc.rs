@@ -143,6 +143,26 @@ fn fixed_at(p: &[u8], at: usize) -> Option<f64> {
 /// table of more than 65,536 entries; [`Error::OutOfMemory`] if a curve
 /// table cannot be allocated.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
+    read(bytes, true)
+}
+
+/// Whether `bytes` is a profile of T.800 I.3.2's restricted set, as
+/// Table I.9 has a JP2 file's method 2 give one: of a class, colour space
+/// and connection space it allows, with the tags its class needs, each
+/// readable. A transform by lookup tables beside them, which
+/// [`parse`] refuses to convert by them, is no fault of the profile's
+/// (ISO 15076-1 lets such a profile hold one), and nor is a curve table
+/// past [`MAX_TABLE`].
+pub(crate) fn restricted(bytes: &[u8]) -> bool {
+    !matches!(
+        read(bytes, false),
+        Err(Error::Invalid { .. } | Error::Unsupported(_))
+    )
+}
+
+/// Reads a restricted profile, refusing one of a transform by lookup
+/// tables where `tables_refused`.
+fn read(bytes: &[u8], tables_refused: bool) -> Result<Profile, Error> {
     let size = u32_at(bytes, 0).ok_or_else(invalid)? as usize;
     if size < 132 || size > bytes.len() {
         return Err(invalid());
@@ -159,9 +179,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
         return Err(invalid());
     }
     let (table, _) = p[132..132 + 12 * count].as_chunks::<12>();
-    if table
-        .iter()
-        .any(|t| TABLES.iter().any(|sig| t.starts_with(*sig)))
+    if tables_refused
+        && table
+            .iter()
+            .any(|t| TABLES.iter().any(|sig| t.starts_with(*sig)))
     {
         return Err(TABLED);
     }

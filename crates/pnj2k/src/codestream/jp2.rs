@@ -10,7 +10,7 @@ use std::ops::Range;
 use super::reader::Reader;
 use super::segments::Siz;
 use crate::error::Warnings;
-use crate::{Error, Warning};
+use crate::{Error, Mode, Warning};
 
 /// The first twelve bytes of every JP2 file: its signature box.
 pub(crate) const SIGNATURE: &[u8; 12] = b"\x00\x00\x00\x0cjP  \r\n\x87\n";
@@ -662,6 +662,10 @@ fn read_header(
     let mut places = Places::default();
     let mut seen = [false; ONCE.len()];
     let mut colour_box = false;
+    // Whether a box other than a colour specification box has followed
+    // one, and where the first holds a restricted ICC profile (method 2).
+    let mut colours_ended = false;
+    let mut restricted = None;
     let mut pos = range.start;
     while let Some(b) = read_box(data, pos, range.end, true)? {
         let invalid = |what| Error::Invalid { what, offset: pos };
@@ -669,6 +673,13 @@ fn read_header(
             kind: b.kind,
             offset: pos,
         };
+        // "All Colour Specification boxes shall be contiguous within the
+        // JP2 Header box" (I.5.3).
+        if b.kind == COLR && colours_ended {
+            w.push(misplaced.clone())?;
+        }
+        colours_ended |= colour_box && b.kind != COLR;
+        let first_colour = b.kind == COLR && !colour_box;
         if let Some(i) = ONCE.iter().position(|&k| k == b.kind) {
             if seen[i] {
                 w.push(misplaced)?;
@@ -711,6 +722,18 @@ fn read_header(
                 // in a later one is ignored with it.
                 let method = r.u8();
                 let held = r.u8().and(r.u8()).is_some();
+                // "The first method found in the file ... shall be one of
+                // the methods as defined and restricted in this
+                // Recommendation" (I.3.3): 1 or 2 (Table I.9), and in a
+                // JPH file 3 or 5 too (T.814 Table D.1). A reader passes
+                // over a box of another, as I.5.3.3 has it.
+                let known = matches!(method, Some(1 | 2)) || jph && matches!(method, Some(3 | 5));
+                if first_colour && method.is_some() && !known {
+                    w.push(Warning::InvalidBox {
+                        kind: COLR,
+                        offset: pos,
+                    })?;
+                }
                 let colour = match method {
                     Some(1 | 2) | None if !held => None,
                     Some(3 | 5) if jph && !held => None,
@@ -736,6 +759,28 @@ fn read_header(
                     Some(c) => {
                         if h.colour.is_empty() {
                             places.colr = Some(pos);
+                        }
+                        // The first box as its method restricts it: an
+                        // enumerated space of Table I.10's three
+                        // (I.5.3.3), EnumCS the box's last field (Table
+                        // I.9), and H.273's code points VIDFRNG's byte
+                        // last (T.814 Table D.3). A restricted profile's
+                        // class is checked once the box is read.
+                        let restricted_as_laid_out = match c {
+                            Colour::Enumerated(space) => {
+                                (16..=18).contains(&space) && r.remaining() == 0
+                            }
+                            Colour::Parameterised { .. } => r.remaining() == 0,
+                            Colour::Icc(_) => true,
+                        };
+                        if first_colour && !restricted_as_laid_out {
+                            w.push(Warning::InvalidBox {
+                                kind: COLR,
+                                offset: pos,
+                            })?;
+                        }
+                        if first_colour && method == Some(2) {
+                            restricted = Some(pos);
                         }
                         h.colour.push(c);
                     }
@@ -794,6 +839,19 @@ fn read_header(
     // one (T.814 D.2).
     if !(colour_box || jph && h.colourspace_unknown) {
         w.push(Warning::MissingBox { kind: COLR })?;
+    }
+    // A restricted profile "shall conform to either the Monochrome Input,
+    // the Three-Component Matrix-Based Input profile class, the
+    // Monochrome Display or the Three-Component Matrix-Based Display class
+    // and contain all the required tags specified therein" (Table I.9).
+    // Reading the profile takes its curves' tables, which a lenient parse,
+    // whose decode does not depend on it, leaves to an sRGB decode.
+    if w.mode() == Mode::Strict
+        && let Some(offset) = restricted
+        && let Some(Colour::Icc(profile)) = h.colour.first()
+        && !crate::colour::restricted_profile(profile)
+    {
+        w.push(Warning::InvalidBox { kind: COLR, offset })?;
     }
     // A palette box and a component mapping box come together, or neither
     // comes (I.5.3.4, I.5.3.5). Either alone is ignored.
@@ -1084,7 +1142,6 @@ fn read_palette(r: &mut Reader<'_>) -> Option<Palette> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Mode;
 
     fn lenient() -> Warnings {
         Warnings::new(Mode::Lenient)
@@ -1889,8 +1946,8 @@ mod tests {
     }
 
     /// T.800 I.5.3.3: a reader ignores a colour specification box of a
-    /// method other than 1 and 2 whole, and the precedence and
-    /// approximation of the others.
+    /// method other than 1 and 2 whole, after the first, and the
+    /// precedence and approximation of every box.
     #[test]
     fn colour_specifications_of_other_methods_are_ignored_strictly() {
         let px = samples(3);
@@ -1898,14 +1955,102 @@ mod tests {
         let f = jp2(
             &[
                 ihdr(3),
+                boxed(b"colr", &[1, 0x80, 0xFF, 0, 0, 0, 16]),
                 boxed(b"colr", &[3, 0, 0, 0, 0, 0, 17, 9, 9]),
                 boxed(b"colr", &[0xFF, 0, 0]),
-                boxed(b"colr", &[1, 0x80, 0xFF, 0, 0, 0, 16]),
+                boxed(b"colr", &[1, 0, 0, 0, 0, 0, 12, 0]),
             ],
             &cs,
         );
-        assert_eq!(strict(&f).jp2_header().unwrap().colour, [Colour::SRGB]);
+        assert_eq!(
+            strict(&f).jp2_header().unwrap().colour,
+            [Colour::SRGB, Colour::Enumerated(12)]
+        );
         assert_eq!(pixels(&f, crate::decode::PixelFormat::Rgb8), px);
+    }
+
+    /// "The first method found in the file ... shall be one of the
+    /// methods as defined and restricted in this Recommendation" (T.800
+    /// I.3.3): of methods 1 and 2 (Table I.9), and in a JPH file 3 and 5
+    /// (T.814 Table D.1); an enumerated space of sRGB, greyscale or sYCC
+    /// (I.5.3.3), EnumCS the box's last field (Table I.9); a profile of
+    /// the restricted classes (Table I.9). And "All Colour Specification
+    /// boxes shall be contiguous" (I.5.3). A file that breaks one is
+    /// warned of (`InvalidBox`, or `MisplacedBox` for a box apart from the
+    /// others) and refused in strict mode; a lenient parse reads the first
+    /// box of a method it knows.
+    #[test]
+    fn the_first_colour_specification_is_one_this_format_restricts() {
+        use crate::colour::test_profiles::{gamma, profile, tag_data};
+        let grey = lossless(&samples(1), 8, 1);
+        let at = |f: &[u8], n: usize| {
+            let mut found = f.windows(4).enumerate().filter(|(_, w)| *w == b"colr");
+            found.nth(n).unwrap().0 - 4
+        };
+        let invalid = |offset| Warning::InvalidBox { kind: COLR, offset };
+        let colr = |meth: u8, rest: &[u8]| boxed(b"colr", &[&[meth, 0, 0][..], rest].concat());
+        let enumerated = |space: u8| colr(1, &[0, 0, 0, space]);
+        // Method 3 before greyscale; greyscale's EnumCS then two bytes;
+        // CMYK; a profile of an output device.
+        let printer = profile(b"prtr", b"GRAY", &[(b"kTRC", gamma(1.8))]);
+        for (boxes, want) in [
+            (vec![colr(3, &[1, 2, 3]), enumerated(17)], Colour::GREYSCALE),
+            (vec![colr(1, &[0, 0, 0, 17, 0, 0])], Colour::GREYSCALE),
+            (vec![enumerated(12)], Colour::Enumerated(12)),
+        ] {
+            let f = jp2(&[&[ihdr(1)][..], &boxes].concat(), &grey);
+            assert_eq!(warned(&f), (vec![invalid(at(&f, 0))], true), "{want:?}");
+            let (_, h, _) = read(&f, &mut lenient()).unwrap();
+            assert_eq!(h.colour.first(), Some(&want));
+        }
+        // A profile's class is read in strict mode alone.
+        let f = jp2(&[ihdr(1), colr(2, &printer)], &grey);
+        assert_eq!(warned(&f), (vec![], true));
+        assert_eq!(
+            crate::Codestream::parse(&f, Mode::Strict).err(),
+            Some(Error::Strict(invalid(at(&f, 0))))
+        );
+        // A restricted profile is, a transform by lookup tables beside its
+        // curve among its tags.
+        let monitor = |tags: &[(&[u8; 4], Vec<u8>)]| profile(b"mntr", b"GRAY", tags);
+        let table = tag_data(b"mAB ", &[1, 1, 0, 0]);
+        for p in [
+            monitor(&[(b"kTRC", gamma(1.8))]),
+            monitor(&[(b"kTRC", gamma(1.8)), (b"A2B0", table)]),
+        ] {
+            strict(&jp2(&[ihdr(1), colr(2, &p)], &grey));
+        }
+        // Colour specifications apart.
+        let resolution = boxed(b"res ", &boxed(b"resd", &[0, 1, 0, 1, 0, 1, 0, 1, 0, 0]));
+        let f = jp2(
+            &[ihdr(1), enumerated(17), resolution, enumerated(17)],
+            &grey,
+        );
+        let apart = Warning::MisplacedBox {
+            kind: COLR,
+            offset: at(&f, 1),
+        };
+        assert_eq!(warned(&f), (vec![apart], true));
+        // A JPH file's: a method of none of the four, and H.273's code
+        // points then a byte; any profile of method 3.
+        let ht = lossless_ht(&samples(1), 8, 1);
+        let jph = |boxes: &[Vec<u8>]| {
+            file_of(&[
+                boxed(b"ftyp", b"jph \0\0\0\0jph "),
+                header_box(&[&[ihdr(1)][..], boxes].concat()),
+                boxed(b"jp2c", &ht),
+            ])
+        };
+        let code_points = [0, 1, 0, 13, 0, 0, 0x80];
+        for boxes in [
+            vec![colr(4, &[1]), enumerated(17)],
+            vec![colr(5, &[&code_points[..], &[0]].concat())],
+        ] {
+            let f = jph(&boxes);
+            assert_eq!(warned(&f), (vec![invalid(at(&f, 0))], true));
+        }
+        strict(&jph(&[colr(5, &code_points)]));
+        strict(&jph(&[colr(3, &printer)]));
     }
 
     /// T.800 Table I.10: 16 is sRGB, 17 greyscale and 18 sYCC, in the four

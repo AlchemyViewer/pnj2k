@@ -26,6 +26,7 @@ use crate::{
 };
 
 pub(crate) use icc::Curve;
+pub(crate) use icc::restricted as restricted_profile;
 
 /// Profiles made for tests, for the files tests make of them.
 #[cfg(test)]

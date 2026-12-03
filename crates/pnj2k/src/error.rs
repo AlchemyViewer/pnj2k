@@ -477,8 +477,10 @@ pub enum Warning {
     /// A JP2 box lies where T.800 I.2.2 and I.5 do not allow it.
     ///
     /// A file type box that does not follow the signature is read; so is a
-    /// header box after the codestream box, where none comes before it, and
-    /// an image header box that is not the first in its header box. A second
+    /// header box after the codestream box, where none comes before it, an
+    /// image header box that is not the first in its header box, and a
+    /// colour specification box that another box parts from the colour
+    /// specification boxes before it (I.5.3 has them contiguous). A second
     /// header box, or a second image header, bits per component, palette,
     /// component mapping, channel definition or resolution box in one header
     /// box, is ignored.
@@ -511,6 +513,14 @@ pub enum Warning {
     /// - The first colour specification gives sRGB, greyscale or sYCC, and
     ///   a colour channel carries signed values, which none of them takes
     ///   (Table I.10). The colour specification box is named.
+    /// - The first colour specification box is of a method neither T.800
+    ///   nor, in a JPH file, T.814 defines (I.3.3; T.814 Table D.1), of an
+    ///   enumerated space other than sRGB, greyscale and sYCC (I.5.3.3),
+    ///   or holds bytes after its enumerated space or its H.273 code
+    ///   points; or, read in strict mode alone, gives a restricted ICC
+    ///   profile (method 2) of a class Table I.9 does not allow, without
+    ///   the tags its class needs, or that cannot be read. The decoder
+    ///   reads the first box of a method it knows.
     /// - The channel definitions make a channel of signed values opacity or
     ///   premultiplied opacity, which Table I.16 has come of unsigned
     ///   components alone.
