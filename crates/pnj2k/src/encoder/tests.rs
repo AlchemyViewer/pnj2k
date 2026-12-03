@@ -1156,6 +1156,88 @@ fn bypass_encodes_decode_at_every_layer() {
     }
 }
 
+/// Under TERMALL each pass ends a codeword segment, cut after its flush to
+/// the bytes it keeps, which can be fewer than the output held before the
+/// flush. A plane's bytes are counted from what the segments keep, so the
+/// count never falls below the plane before's: the encode neither
+/// overflows nor stops a block's coding at a slope of nothing, and every
+/// target decodes as it does without TERMALL.
+#[test]
+fn terminated_passes_count_a_planes_bytes_from_what_segments_keep() {
+    // Cells of 0 and 255, three samples flipped: the least image found to
+    // take a count backwards under the defaults.
+    let (w, h) = (224usize, 64usize);
+    let mut px: Vec<u8> = (0..w * h)
+        .map(|i| {
+            if (i % w / 3 + i / w / 5) % 2 == 1 {
+                255
+            } else {
+                0
+            }
+        })
+        .collect();
+    for (x, y) in [(144, 11), (217, 14), (183, 56)] {
+        px[y * w + x] ^= 255;
+    }
+    let image = ImageRef::new(&px, w as u32, h as u32, w, 1);
+    let params = EncodeParams::builder()
+        .levels(1)
+        .code_blocks(512, 8)
+        .block_style(BlockStyle::TERMINATE_ALL)
+        .build()
+        .unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
+    decode_all(&bytes, 0);
+
+    // Alternating extremes in colour, under each kind of target.
+    let (w, h, n) = (18u32, 137u32, 3u8);
+    let px: Vec<u8> = (0..w * h * u32::from(n))
+        .map(|i| {
+            let p = i / u32::from(n);
+            if (p % w + p / w) % 2 == 0 { 0 } else { 255 }
+        })
+        .collect();
+    let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
+    let encode = |style: BlockStyle, reversible: bool, layers: &[Layer]| {
+        let params = EncodeParams::builder()
+            .reversible(reversible)
+            .levels(4)
+            .block_style(style)
+            .layers(layers)
+            .build()
+            .unwrap();
+        let bytes = Encoder::new(params).encode(&image).unwrap();
+        decode_all(&bytes, 0).0
+    };
+    for style in [
+        BlockStyle::TERMINATE_ALL,
+        BlockStyle::TERMINATE_ALL | BlockStyle::BYPASS,
+    ] {
+        for (reversible, layers) in [
+            (true, &[Layer::Slope(0.01)][..]),
+            (true, &[Layer::Slope(0.0001)]),
+            (true, &[Layer::Slope(1.0), Layer::All]),
+            (true, &[Layer::All]),
+            (false, &[Layer::Slope(0.01)]),
+            (false, &[Layer::Bytes(2000)]),
+        ] {
+            let at = format!(
+                "style {:#x} reversible {reversible} {layers:?}",
+                style.bits()
+            );
+            let (got, want) = (
+                encode(style, reversible, layers),
+                encode(BlockStyle::NONE, reversible, layers),
+            );
+            let (a, b) = (psnr(&got, &px), psnr(&want, &px));
+            assert!(a >= b - 1.0, "{at}: {a} dB, {b} without TERMALL");
+            if reversible && b.is_infinite() {
+                assert_eq!(got, px, "{at}: lossless as without TERMALL");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_layer_its_empty_packets_overshoot_takes_nothing() {
     // An eighth of the raw image 11 bytes past the 2000-byte layer: thirty

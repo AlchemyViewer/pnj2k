@@ -295,7 +295,10 @@ as written.
 - Quality layer byte targets count codestream headers and packet data.
   Required headers, empty packets or earlier layers can exceed a target;
   JP2 boxes are additional. Passes are cut at exact lengths, those of
-  the arithmetic coder never ending with 0xFF (T.800 D.4.2), and
+  the arithmetic coder never ending with 0xFF (T.800 D.4.2), a
+  bit-plane's bytes counted from what its codeword segments keep once
+  cut, so that under termination on every pass a code-block is coded as
+  far as without it, and
   allocated by weighted distortion over every tile, or tile by tile; a
   quality cap
   for a caller to set (`EncodeParamsBuilder::quality_cap`), which no

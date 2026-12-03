@@ -1162,6 +1162,63 @@ enum Kind {
     Cleanup,
 }
 
+/// Where a block's coding stands at the end of a bit-plane: the plane
+/// before, which the next plane's slope is counted from, and the least
+/// slope of a plane that coding went on past.
+struct Planes {
+    /// The distortion the passes to the last plane's end removed.
+    gain: f64,
+    /// The last plane's cleanup pass, by its index among the block's
+    /// passes: `usize::MAX` before the first.
+    pass: usize,
+    /// The bytes from the block's start the output held at the last
+    /// plane's end, which count while its codeword segment is open.
+    bytes: usize,
+    least: f64,
+}
+
+impl Planes {
+    /// Ends the bit-plane whose cleanup pass is pass `k - 1`, the passes to
+    /// it having removed `gain` in `bytes` from the block's start, `passes`
+    /// holding the lengths of those before `open`, whose codeword segments
+    /// are cut to what they keep. Gives whether coding stops there
+    /// ([`Job::stop`]), and lowers `least` to its slope where coding goes on
+    /// past it.
+    ///
+    /// The plane before is counted from what its segment keeps once that
+    /// is cut, as `bytes` then is: a segment cut back after its flush can
+    /// keep fewer bytes than the output held at the plane's end (D.4.2),
+    /// and the next plane's count would fall below that.
+    #[inline(always)]
+    fn end<M>(
+        &mut self,
+        job: &Job<'_, M>,
+        k: u32,
+        gain: f64,
+        bytes: usize,
+        passes: &[PassOut],
+        open: usize,
+    ) -> bool {
+        let before = if self.pass < open {
+            passes[self.pass].len as usize
+        } else {
+            self.bytes
+        };
+        let slope = (gain - self.gain) * job.weight / (bytes - before).max(1) as f64;
+        (self.gain, self.pass, self.bytes) = (gain, k as usize - 1, bytes);
+        if k > 1 && slope > 0.0 {
+            if slope < job.stop {
+                return true;
+            }
+            // The last plane's slope stops nothing: no pass follows it.
+            if k < job.passes {
+                self.least = self.least.min(slope);
+            }
+        }
+        false
+    }
+}
+
 #[inline(always)]
 fn pass(k: u32, planes: u32) -> (Kind, u32) {
     let kind = match k % 3 {
@@ -1221,12 +1278,13 @@ impl<M: Magnitude> Block<'_, M> {
     ) -> f64 {
         let mut cx = INITIAL;
         let start = out.len();
-        // The distortion removed and the bytes output at the last plane's
-        // end.
-        let (mut plane_gain, mut plane_bytes) = (0.0, 0usize);
+        let mut planes = Planes {
+            gain: 0.0,
+            pass: usize::MAX,
+            bytes: 0,
+            least: f64::INFINITY,
+        };
         let mut gain = 0.0;
-        // The least slope of a plane that coding went on past.
-        let mut least = f64::INFINITY;
         let style = job.style;
         let raw = |k: u32| style & block_style::BYPASS != 0 && k >= 10 && !k.is_multiple_of(3);
         let reset = style & block_style::RESET != 0;
@@ -1287,24 +1345,16 @@ impl<M: Magnitude> Block<'_, M> {
                     passes.push(PassOut { len: 0, gain: g });
                     self.snaps.push(mq.snapshot(out));
                     k += 1;
-                    if matches!(kind, Kind::Cleanup) {
-                        // A plane done: the bytes it took, as near as the
-                        // output so far says, and what it removed.
+                    // A plane done with more of its segment to come: the
+                    // bytes it took as near as the output so far says. One
+                    // that ends its segment is weighed once the segment is
+                    // cut to what it keeps, below.
+                    if matches!(kind, Kind::Cleanup) && k < end {
                         let bytes = out.len() - start;
-                        let slope =
-                            (gain - plane_gain) * job.weight / (bytes - plane_bytes).max(1) as f64;
-                        if k > 1 && slope > 0.0 {
-                            if slope < job.stop {
-                                stopped = true;
-                                break;
-                            }
-                            // The last plane's slope stops nothing: no
-                            // pass follows it.
-                            if k < job.passes {
-                                least = least.min(slope);
-                            }
+                        if planes.end(job, k, gain, bytes, passes, first) {
+                            stopped = true;
+                            break;
                         }
-                        (plane_gain, plane_bytes) = (gain, bytes);
                     }
                 }
                 if predictable {
@@ -1325,8 +1375,16 @@ impl<M: Magnitude> Block<'_, M> {
             for (p, &len) in passes[first..].iter_mut().zip(self.lens.iter()) {
                 p.len = at + len;
             }
+            // A plane whose cleanup pass ends the segment, as every pass
+            // does under TERMALL: the bytes it took are those the segment
+            // keeps. Those the output held before the flush may be more,
+            // and the next plane's then fewer.
+            if !stopped && matches!(pass(k - 1, job.planes).0, Kind::Cleanup) {
+                let bytes = out.len() - start;
+                stopped = planes.end(job, k, gain, bytes, passes, passes.len());
+            }
         }
-        least
+        planes.least
     }
 
     /// Takes the plane of pass `k` of kind `kind`, and the plane's bits
