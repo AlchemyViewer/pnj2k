@@ -399,8 +399,12 @@ In lenient mode:
   are damage once the codestream is whole, and truncation while it is cut
   short.
 - **Code-block data.** A marker (0xFF followed by a byte above 0x8F) inside
-  a code-block's data ends that code-block's data there
-  (`Warning::MarkerInCodeBlock`). A code-block's headers that give it more
+  a code-block's data of Part 1's passes ends that code-block's data
+  there; inside an HT code-block's, whose bit-streams are read from both
+  ends of a segment, it is read as data, and the segment decoded whole
+  (`Warning::MarkerInCodeBlock` either way). Every HT segment of the
+  layers decoded is looked at for one, whether or not its passes are
+  decoded. A code-block's headers that give it more
   passes than its bit-planes allow, as where its zero bit-planes reach its
   Mb (B.10.5) and leave it none, are warned of once read whole, and the
   passes past the last are neither kept nor decoded
@@ -419,7 +423,18 @@ In lenient mode:
   pass. T.814 gives such data no meaning, and what part of it decoded is
   not kept. The MEL bit-stream reads ones past its bytes, and a
   refinement segment's bit-streams zeros, as 7.1.3, 7.1.5 and 7.1.6 have
-  them, and neither is damage. HT
+  them, and neither is damage. A set that breaks a rule of T.814 that
+  leaves it decodable is decoded all the same, and warned of
+  (`Warning::BadHtCodeBlock`): a refinement segment of 2047 bytes or
+  more, or that ends with 0xFF, and a cleanup segment with 0xFF at byte
+  Pcup-1 (7.1.1); a byte after one of 0xFF, with its stuffed bit set,
+  that the MagSgn or SigProp bit-stream reads bits from (7.1.2, 7.1.5),
+  where bytes past the last it reads, such as padding of 0xFF and 0x80
+  to 0x8F, are no fault; and a refinement segment that holds bytes in a
+  set whose cleanup segment holds none (B.3), which is not decoded. The
+  sets that the set decoded supersedes, which a decode of fewer layers
+  takes, are held to 7.1.1's rules too, impossible lengths among them,
+  and warned of so. HT
   code-blocks that neither Rsiz's bit 14 nor a CAP marker segment
   declares (T.814 A.2, A.3) are decoded all the same
   (`Warning::HtNotDeclared`), and so is an HTJ2K codestream whose RGN

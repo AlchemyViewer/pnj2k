@@ -269,7 +269,11 @@ them.
 
 A decoder takes one HT set of a code-block (T.814 7.1.1), and pnj2k takes
 the last that has a cleanup pass within the layers decoded: of a
-codestream that holds several, the most precise.
+codestream that holds several, the most precise. Strict mode holds every
+HT segment of those layers, of the set taken and of those it supersedes,
+to the rules 7.1.1 and B.3 give a segment, and the MagSgn and SigProp
+bytes it reads to the stuffing of 7.1.2 and 7.1.5
+([behaviour.md](behaviour.md)).
 
 ### Transcoding from Part 1
 

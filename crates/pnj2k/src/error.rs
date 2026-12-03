@@ -316,7 +316,9 @@ pub enum Warning {
     /// A code-block's data holds a marker (0xFF followed by a byte above
     /// 0x8F).
     ///
-    /// Its data ends there.
+    /// Data of Part 1's passes ends there. An HT code-block's segment is
+    /// decoded whole, the marker read as data; each of its segments is
+    /// looked at, whether or not its passes are decoded.
     MarkerInCodeBlock {
         /// The tile.
         tile: u32,
@@ -347,6 +349,15 @@ pub enum Warning {
     /// bit-planes; or the passes that hold its first bytes do not end with
     /// a cleanup pass. T.814 gives such data no meaning, and the
     /// code-block's coefficients are all zero.
+    ///
+    /// Or it breaks a rule of T.814 that leaves it decodable, and is
+    /// decoded all the same: a refinement segment of 2047 bytes or more,
+    /// or that ends with 0xFF, or a cleanup segment with 0xFF at byte
+    /// Pcup-1 (7.1.1); a byte after one of 0xFF, with its stuffed bit set,
+    /// that the MagSgn or SigProp bit-stream reads bits from (7.1.2,
+    /// 7.1.5); or a refinement segment that holds bytes in an HT set whose
+    /// cleanup segment holds none (B.3). An HT set that the one decoded
+    /// supersedes is held to 7.1.1's rules too.
     BadHtCodeBlock {
         /// The tile.
         tile: u32,

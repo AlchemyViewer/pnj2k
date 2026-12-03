@@ -193,8 +193,11 @@ as written.
   and `Info::profile_number` a PRF marker segment's: the number of a
   profile past those Rsiz has room for, of which T.800 has named none.
   `Warning::HtNotDeclared` and `Warning::BadHtCodeBlock` report what such
-  data gets wrong, and `Warning::HtRestriction` an RGN shift past the 37
-  T.814 A.5 allows an HTJ2K codestream, which strict mode fails on. An
+  data gets wrong, the latter also HT segments that break a rule of
+  T.814 7.1.1, 7.1.2, 7.1.5 or B.3 that leaves them decodable, in the HT
+  set decoded or in one it supersedes, which are decoded all the same,
+  and `Warning::HtRestriction` an RGN shift past the 37 T.814 A.5 allows
+  an HTJ2K codestream; strict mode fails on each. An
   HT code-block of up to 64x64 samples and 29 bit-planes is decoded with
   vector code, where no sample of it takes more than 25 bits in its
   cleanup pass.

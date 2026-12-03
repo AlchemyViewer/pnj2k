@@ -74,6 +74,50 @@ pub(crate) fn suffix_len(d: &[u8]) -> Option<usize> {
         .then_some(suffix)
 }
 
+/// The most bytes an HT refinement segment has (T.814 7.1.1: Lref <
+/// 2047).
+const MAX_REFINEMENT: usize = 2046;
+
+/// Whether the HT cleanup segment `d` breaks the rule of T.814 7.1.1 that
+/// leaves one decodable: where its suffix leaves the MagSgn byte-stream
+/// bytes, the last of them, byte Pcup-1, is not 0xFF, which an encoder
+/// drops and a decoder puts back.
+fn cleanup_irregular(d: &[u8]) -> bool {
+    suffix_len(d).is_some_and(|suffix| suffix < d.len() && d[d.len() - suffix - 1] == 0xFF)
+}
+
+/// Whether the HT refinement segment `d` breaks a rule of T.814 7.1.1,
+/// none of which keeps it from being decoded: it is shorter than 2047
+/// bytes, and its last byte is not 0xFF.
+fn refinement_irregular(d: &[u8]) -> bool {
+    d.len() > MAX_REFINEMENT || d.last() == Some(&0xFF)
+}
+
+/// The first byte of the MagSgn or SigProp byte-stream `d` that follows
+/// one of 0xFF and has its top bit set. That bit is stuffed, and a
+/// decoder that takes the byte for its bits finds an error there (T.814
+/// 7.1.2, 7.1.5); one it takes no bits from, such as padding after the
+/// last it reads, is no error.
+fn first_unstuffed(d: &[u8]) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let unstuffed = |p: &[u8]| p[0] == 0xFF && p[1] > 0x7F;
+    let (chunks, _) = d.as_chunks::<8>();
+    let mut base = 0;
+    // Eight bytes at a time, looking closer only where one is 0xFF.
+    for chunk in chunks {
+        let v = !u64::from_le_bytes(*chunk);
+        if v.wrapping_sub(ONES) & !v & (ONES << 7) != 0 {
+            let end = (base + 9).min(d.len());
+            if let Some(i) = d[base..end].windows(2).position(unstuffed) {
+                return Some(base + i + 1);
+            }
+        }
+        base += 8;
+    }
+    let i = d[base..].windows(2).position(unstuffed)?;
+    Some(base + i + 1)
+}
+
 /// Where a sample's magnitude exponent waits in its flags, above the bits
 /// the passes use, while a cleanup pass below the planes kept is decoded.
 const EXPONENT: u32 = 16;
@@ -94,6 +138,10 @@ struct Set {
     /// Those that hold its refinement segment, and the passes they hold.
     refinement: Range<usize>,
     refinement_passes: u32,
+    /// Whether contributions before set `below` but outside this one hold
+    /// bytes: those of sets it supersedes, or a refinement segment of a set
+    /// whose cleanup segment holds none ([`outside_faults`]).
+    outside: bool,
 }
 
 /// Finds the HT set to decode among a code-block's contributions: the
@@ -112,6 +160,7 @@ struct Set {
 /// pass can lie.
 fn find_set(contributions: &[Contribution], below: u32) -> Result<Option<Set>, ()> {
     let mut set: Option<Set> = None;
+    let mut outside = false;
     let mut started = false;
     // Passes before the segment.
     let mut before = 0u32;
@@ -141,6 +190,7 @@ fn find_set(contributions: &[Contribution], below: u32) -> Result<Option<Set>, (
                     cleanup: i..j,
                     refinement: j..j,
                     refinement_passes: 0,
+                    outside: false,
                 });
             }
         } else if before.is_multiple_of(3) {
@@ -150,11 +200,14 @@ fn find_set(contributions: &[Contribution], below: u32) -> Result<Option<Set>, (
                 if before / 3 >= below {
                     break;
                 }
+                // It supersedes the set before it.
+                outside = true;
                 set = Some(Set {
                     index: before / 3,
                     cleanup: i..j,
                     refinement: j..j,
                     refinement_passes: 0,
+                    outside: false,
                 });
             }
         } else if let Some(s) = &mut set
@@ -165,11 +218,81 @@ fn find_set(contributions: &[Contribution], below: u32) -> Result<Option<Set>, (
             }
             s.refinement.end = j;
             s.refinement_passes += passes;
+        } else {
+            // A refinement segment of a set of no cleanup bytes, which
+            // should hold none either (T.814 B.3).
+            outside |= holds_bytes;
         }
         before = end;
         i = j;
     }
+    if let Some(s) = &mut set {
+        s.outside = outside;
+    }
     Ok(set)
+}
+
+/// Adds to `faults` what T.814's rules for an HT code-block's segments
+/// find in its `contributions` outside the `taken` ones, the set a decoder
+/// takes, the last: the sets before it, which it supersedes and a decode
+/// of fewer layers takes, and the refinement segments of sets after it,
+/// of no cleanup bytes ([`Set::outside`]). A marker in any of them is one
+/// in the block's data (7.1.1). A refinement segment that holds bytes
+/// where its set's cleanup segment holds none (B.3), a cleanup segment of
+/// an impossible length or with 0xFF at byte Pcup-1, and a refinement
+/// segment of 2047 bytes or more or that ends with 0xFF (7.1.1), are
+/// irregular. The segments are read as [`find_set`] reads them, and `buf`
+/// holds each one's bytes in turn.
+#[cold]
+fn outside_faults(
+    faults: &mut Faults,
+    buf: &mut Vec<u8>,
+    data: &[u8],
+    contributions: &[Contribution],
+    taken: &Range<usize>,
+) {
+    // The last set so far whose cleanup segment holds bytes.
+    let mut last = None;
+    // Passes before the segment.
+    let mut before = 0u32;
+    let mut i = 0;
+    while i < contributions.len() {
+        let mut j = i + 1;
+        while j < contributions.len() && !contributions[j].new_segment {
+            j += 1;
+        }
+        let segment = &contributions[i..j];
+        let passes = segment
+            .iter()
+            .fold(0u32, |n, c| n.saturating_add(c.passes.into()));
+        let end = before.saturating_add(passes);
+        if segment.iter().any(|c| c.len > 0) {
+            // The first segment that holds bytes ends with a cleanup pass,
+            // and from there one in a cleanup pass's place is one.
+            let cleanup = last.is_none() || before.is_multiple_of(3);
+            if last.is_none() {
+                last = Some(end.saturating_sub(1) / 3);
+            } else if cleanup {
+                last = Some(before / 3);
+            } else if last != Some(before / 3) {
+                faults.irregular = true;
+            }
+            if !taken.contains(&i) {
+                buf.clear();
+                for c in segment {
+                    buf.extend_from_slice(&data[c.range()]);
+                }
+                faults.marker |= holds_marker(buf);
+                faults.irregular |= if cleanup {
+                    suffix_len(buf).is_none() || cleanup_irregular(buf)
+                } else {
+                    refinement_irregular(buf)
+                };
+            }
+        }
+        before = end;
+        i = j;
+    }
 }
 
 /// A bit-stream read forwards, each byte's lowest bit first, where the
@@ -260,6 +383,21 @@ impl<'a> Forward<'a> {
             let low = self.take(32);
             low | self.take(n - 32) << 32
         }
+    }
+
+    /// Whether any bit of byte `at` of the data was read: whether the
+    /// bits taken from it and the bytes after it are more than those not
+    /// yet read.
+    fn took(&self, at: usize) -> bool {
+        let byte = |k: usize| match self.data.get(k) {
+            Some(&b) => b,
+            None if self.ones && k == self.data.len() => 0xFF,
+            None => 0,
+        };
+        let taken: u32 = (at..self.pos)
+            .map(|k| if k > 0 && byte(k - 1) == 0xFF { 7 } else { 8 })
+            .sum();
+        taken > self.bits
     }
 }
 
@@ -537,26 +675,32 @@ impl Decoder {
             lens.fold(0usize, |sum, c| sum.saturating_add(c.len as usize))
         };
         let cleanup = held(&set.cleanup);
-        let most = if passes > 1 { held(&set.refinement) } else { 0 };
+        let most = held(&set.refinement);
         if !fast::takes(cleanup) || fast::room(cleanup, most) > isize::MAX as usize {
             return None;
         }
-        // Each segment's bytes, with room after them for their bit-streams
-        // unstuffed.
         let mut buf = std::mem::take(&mut self.buf);
+        if set.outside {
+            let taken = set.cleanup.start..set.refinement.end;
+            outside_faults(&mut faults, &mut buf, data, blk.contributions, &taken);
+        }
+        // Each segment's bytes, with room after them for their bit-streams
+        // unstuffed. The refinement segment's are held to T.814's rules
+        // whether or not its passes are decoded.
         buf.clear();
         for c in &blk.contributions[set.cleanup] {
             buf.extend_from_slice(&data[c.range()]);
         }
         let len = buf.len();
-        faults.marker = holds_marker(&buf);
+        faults.marker |= holds_marker(&buf);
         buf.resize(fast::after(len), 0);
         let start = buf.len();
-        if passes > 1 {
+        if !refinement.is_empty() {
             for c in refinement {
                 buf.extend_from_slice(&data[c.range()]);
             }
             faults.marker |= holds_marker(&buf[start..]);
+            faults.irregular |= refinement_irregular(&buf[start..]);
         }
         let after = fast::Refinement {
             len: buf.len() - start,
@@ -568,7 +712,8 @@ impl Decoder {
         let (rows, quads) = self.fast.lend(w, h);
         let decoded = fast::decode(self.level, rows, quads, &mut buf, len, &after, w, h, plane);
         self.buf = buf;
-        decoded.then_some(faults)
+        faults.irregular |= decoded?;
+        Some(faults)
     }
 
     /// The generic HT decoder: every size and depth, every set where the
@@ -604,6 +749,10 @@ impl Decoder {
                     break;
                 }
             };
+            if below == u32::MAX && set.outside {
+                let taken = set.cleanup.start..set.refinement.end;
+                outside_faults(&mut faults, &mut buf, data, blk.contributions, &taken);
+            }
             below = set.index;
             // The cleanup pass's bit-plane, counted from the lowest: Part
             // 1's cleanup pass of the same place among the passes codes it.
@@ -625,27 +774,29 @@ impl Decoder {
             if kept == 0 {
                 passes = 1;
             }
+            // The refinement segment's bytes are held to T.814's rules
+            // whether or not its passes are decoded.
             buf.clear();
             for c in &blk.contributions[set.cleanup] {
                 buf.extend_from_slice(&data[c.range()]);
             }
             let cleanup = buf.len();
-            if passes > 1 {
-                for c in &blk.contributions[set.refinement] {
-                    buf.extend_from_slice(&data[c.range()]);
-                }
-                // The passes of a refinement segment that holds nothing
-                // are not decoded (T.814 B.3).
-                if buf.len() == cleanup {
-                    passes = 1;
-                }
+            for c in &blk.contributions[set.refinement] {
+                buf.extend_from_slice(&data[c.range()]);
+            }
+            // The passes of a refinement segment that holds nothing are
+            // not decoded (T.814 B.3).
+            if buf.len() == cleanup {
+                passes = 1;
             }
             let (cup, refinement) = buf.split_at_mut(cleanup);
             faults.marker |= holds_marker(cup) || holds_marker(refinement);
-            if self.ht_cleanup(cup, kept, passes > 1, cut) {
+            faults.irregular |= refinement_irregular(refinement);
+            if let Some(irregular) = self.ht_cleanup(cup, kept, passes > 1, cut) {
+                faults.irregular |= irregular;
                 if passes > 1 {
                     let vcausal = blk.style & block_style::VCAUSAL != 0;
-                    self.ht_significance(refinement, kept - 1, vcausal);
+                    faults.irregular |= self.ht_significance(refinement, kept - 1, vcausal);
                 }
                 if passes > 2 {
                     self.ht_refinement(refinement, kept - 1);
@@ -664,14 +815,17 @@ impl Decoder {
     /// each significant sample's neighbours of it where `neighbours` says
     /// passes follow that ask. The pass's bit-plane is `plane` of those
     /// the block keeps, or lies `cut` planes below the lowest of them.
-    /// Gives whether the segment decoded: where it did not, the
-    /// coefficients are left part written.
-    fn ht_cleanup(&mut self, d: &mut [u8], plane: u32, neighbours: bool, cut: u32) -> bool {
+    /// Gives whether the segment decoded, and where it did, whether it
+    /// breaks a rule of T.814 that leaves it decodable: 0xFF at byte
+    /// Pcup-1 (7.1.1), or a byte whose stuffed bit is set that the MagSgn
+    /// bit-stream takes bits from ([`first_unstuffed`]). Where it did not,
+    /// the coefficients are left part written.
+    fn ht_cleanup(&mut self, d: &mut [u8], plane: u32, neighbours: bool, cut: u32) -> Option<bool> {
         let len = d.len();
-        let Some(suffix) = suffix_len(d) else {
-            return false;
-        };
+        let suffix = suffix_len(d)?;
         let prefix = len - suffix;
+        let dropped = prefix > 0 && d[prefix - 1] == 0xFF;
+        let unstuffed = first_unstuffed(&d[..prefix]);
         // The suffix length's bits read as ones (T.814 7.1.1, modDcup).
         d[len - 1] = 0xFF;
         d[len - 2] |= 15;
@@ -754,11 +908,17 @@ impl Decoder {
                 qx += 2;
             }
         }
+        let decoded = |magsgn: &Forward<'_>| {
+            (!magsgn.overrun).then(|| dropped || unstuffed.is_some_and(|at| magsgn.took(at)))
+        };
         if vlc.overrun {
-            return false;
+            return None;
         }
         if cut > 0 {
-            return self.ht_wide_magnitudes(&mut magsgn, cut) && !magsgn.overrun;
+            return self
+                .ht_wide_magnitudes(&mut magsgn, cut)
+                .then(|| decoded(&magsgn))
+                .flatten();
         }
 
         // The second sweep: the samples' magnitudes and signs.
@@ -792,7 +952,7 @@ impl Decoder {
                 };
                 let bound = predictor + residual;
                 if bound > 63 {
-                    return false;
+                    return None;
                 }
                 for j in 0..4 {
                     if rho >> j & 1 == 0 {
@@ -808,7 +968,7 @@ impl Decoder {
                     // its sign.
                     let double = (v | 1) + 2;
                     if x >= w || y >= h || double.leading_zeros() <= plane {
-                        return false;
+                        return None;
                     }
                     self.mags[y * w + x] = double << plane;
                     let negative = v & 1 != 0;
@@ -821,7 +981,7 @@ impl Decoder {
                 }
             }
         }
-        !magsgn.overrun
+        decoded(&magsgn)
     }
 
     /// The cleanup pass's second sweep where the pass lies `cut` planes
@@ -894,8 +1054,10 @@ impl Decoder {
     /// Decodes the HT significance propagation pass (T.814 7.4) at
     /// bit-plane `plane` from the refinement segment `d`: Part 1's pass
     /// under bypass, but that the signs of a group of four columns follow
-    /// the group's significance bits.
-    fn ht_significance(&mut self, d: &[u8], plane: u32, vcausal: bool) {
+    /// the group's significance bits. Gives whether it took bits from a
+    /// byte whose stuffed bit is set ([`first_unstuffed`]).
+    fn ht_significance(&mut self, d: &[u8], plane: u32, vcausal: bool) -> bool {
+        let unstuffed = first_unstuffed(d);
         let mut bits = Forward::sigprop(d);
         let (w, h) = (self.width, self.height);
         let mag = 3u64 << plane;
@@ -926,6 +1088,7 @@ impl Decoder {
                 }
             }
         }
+        unstuffed.is_some_and(|at| bits.took(at))
     }
 
     /// Decodes the HT magnitude refinement pass (T.814 7.5) at bit-plane

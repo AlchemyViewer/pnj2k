@@ -54,7 +54,9 @@ const fn deposit() -> [[u8; 16]; 16] {
 /// Decodes the passes `after` a cleanup pass, which code bit-plane
 /// `plane`, into `rows`, the `w` by `h` samples that pass left. Their
 /// segment begins `d`, and room for its two bit-streams unstuffed follows
-/// it ([`room`](super::room)).
+/// it ([`room`](super::room)). Gives whether the SigProp bit-stream took
+/// bits from a byte after one of 0xFF whose stuffed bit is set (T.814
+/// 7.1.5).
 #[inline(always)]
 pub(super) fn refine<S: Simd>(
     simd: S,
@@ -64,15 +66,15 @@ pub(super) fn refine<S: Simd>(
     w: usize,
     h: usize,
     plane: u32,
-) {
+) -> bool {
     let (segment, rest) = d.split_at_mut(after.len + PAD);
     let (forwards, backwards) = rest.split_at_mut(after.len + PAD);
     let segment = &segment[..after.len];
     let significant = significant(simd, rows, w);
     let (mut found, mut negative, mut refined) = ([0; SIDE], [0; SIDE], [0; SIDE]);
-    let (limit, _) = unstuff_forward(segment, false, forwards);
+    let (limit, _, unstuffed) = unstuff_forward(segment, false, forwards);
     let bits = Bits::new(forwards, limit);
-    significance(
+    let used = significance(
         bits,
         &significant,
         &mut found,
@@ -81,6 +83,7 @@ pub(super) fn refine<S: Simd>(
         h,
         after.vcausal,
     );
+    let irregular = used > unstuffed;
     // Without a magnitude refinement pass, no sample is refined.
     let mut refining = [0; SIDE];
     if after.passes > 1 {
@@ -89,6 +92,7 @@ pub(super) fn refine<S: Simd>(
         refining = significant;
     }
     apply(simd, rows, w, plane, &refining, &refined, &found, &negative);
+    irregular
 }
 
 /// The samples of `rows`, `w` to a row, that are significant.
@@ -121,7 +125,7 @@ fn column(rows: &[u64; 4], x: u32) -> u32 {
 /// but that the signs of a group of four columns follow the group's
 /// significance bits. Of the `w` by `h` samples, `significant` are so
 /// before the pass; those it finds significant go to `found`, and those
-/// of them that are negative to `negative`.
+/// of them that are negative to `negative`. Gives the bits it read.
 #[inline(always)]
 fn significance(
     mut bits: Bits<'_>,
@@ -131,7 +135,7 @@ fn significance(
     w: usize,
     h: usize,
     vcausal: bool,
-) {
+) -> usize {
     let columns = u64::MAX >> (64 - w);
     // The signs of the samples found in a group of four columns, in the
     // order they were found: `finds` has a bit for each, four to a column.
@@ -220,6 +224,7 @@ fn significance(
         found[y..y + rows].copy_from_slice(&new[..rows]);
         negative[y..y + rows].copy_from_slice(&signed[..rows]);
     }
+    bits.read()
 }
 
 /// The magnitude refinement pass (T.814 7.5): a bit for each of the

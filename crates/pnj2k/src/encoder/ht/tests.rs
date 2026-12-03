@@ -425,6 +425,250 @@ fn damaged_segments_decode_to_zeros() {
     assert!(decode(&marked, 1, 1).0.marker);
 }
 
+/// Segments that break a rule T.814 gives them, where they decode all the
+/// same, decode as they would without it, and are reported, by both
+/// decoders alike: a refinement segment of 2047 bytes, or that ends with
+/// 0xFF; a cleanup segment with 0xFF at byte Pcup-1 (7.1.1); a byte the
+/// MagSgn or SigProp bit-stream reads bits from after one of 0xFF, with
+/// its stuffed bit set (7.1.2, 7.1.5); and a refinement segment of bytes
+/// in a set whose cleanup segment holds none (B.3). So are a set that a
+/// later one supersedes, which a decode of fewer layers takes, that holds
+/// a marker or breaks a rule of 7.1.1, and a marker in a refinement
+/// segment that is not decoded. Padding after the MagSgn bits read, of
+/// 0xFF and bytes of 0x80 to 0x8F as T.814 F.4 suggests, is none of them.
+#[test]
+fn segments_that_break_a_rule_decode_and_are_reported() {
+    let mut rng = Rng(99);
+    let (w, h) = (16, 12);
+    let data = block(&mut rng, w, h, 12, 1);
+    let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+    let planes = 32 - or.leading_zeros();
+    let (mut out, mut coded, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+    Coder::default().code(
+        &job(&data, w, h, planes),
+        false,
+        EVERY,
+        true,
+        &mut out,
+        &mut coded,
+        &mut sets,
+    );
+    let (mut decoder, mut generic) = (Decoder::default(), Decoder::default());
+    // The faults and coefficients both decoders give.
+    let mut decode = |bytes: &[u8], contributions: &[Contribution]| {
+        let block = Block {
+            width: w as u32,
+            height: h as u32,
+            orient: Orient::Ll,
+            style: block_style::HT,
+            planes,
+            contributions,
+        };
+        let faults = decoder.decode(bytes, &block);
+        assert_eq!(generic.decode_ht_generic(bytes, &block), faults);
+        let got = coefficients(&decoder, w, h);
+        assert_eq!(coefficients(&generic, w, h), got);
+        (faults, got)
+    };
+    let irregular = Faults {
+        irregular: true,
+        ..Faults::default()
+    };
+
+    // A set three planes up: its cleanup segment, and its refinement
+    // segment of the significance propagation pass alone or of both.
+    let s = planes as usize - 4;
+    let v = &sets[SET_VALUES * s..][..SET_VALUES];
+    let at = |from: u32, len: u32| out[from as usize..][..len as usize].to_vec();
+    let cleanup = at(v[0], v[1]);
+    let (sigprop, both) = (at(v[0] + v[1], v[2]), at(v[0] + v[1] + v[2], v[3]));
+    let passes = 3 * s as u16 + 1;
+    let set = |cleanup: &[u8], refinement: &[u8], refinements: u16| {
+        let given = vec![
+            contribution(0, cleanup.len() as u32, passes),
+            contribution(cleanup.len(), refinement.len() as u32, refinements),
+        ];
+        ([cleanup, refinement].concat(), given)
+    };
+    let (bytes, given) = set(&cleanup, &sigprop, 1);
+    let (faults, plain) = decode(&bytes, &given);
+    assert_eq!(faults, Faults::default());
+
+    // A refinement segment of 2046 bytes and of 2047, its significance
+    // propagation pass reading zeros past its bits as past its end.
+    for (len, faults) in [(2046, Faults::default()), (2047, irregular)] {
+        let mut long = sigprop.clone();
+        long.resize(len, 0);
+        let (bytes, given) = set(&cleanup, &long, 1);
+        assert_eq!(decode(&bytes, &given), (faults, plain.clone()), "{len}");
+    }
+    // One that ends with 0xFF, past the bits its pass reads.
+    let ended = [sigprop.as_slice(), &[0xFF]].concat();
+    let (bytes, given) = set(&cleanup, &ended, 1);
+    assert_eq!(decode(&bytes, &given), (irregular, plain.clone()));
+
+    // 0xFF at byte Pcup-1, which the decoder puts after the MagSgn bytes
+    // itself; and padding there, which the MagSgn bit-stream does not
+    // read.
+    let len = cleanup.len();
+    let prefix = len - 16 * usize::from(cleanup[len - 1]) - usize::from(cleanup[len - 2] & 15);
+    let mut dropped = cleanup.clone();
+    dropped.insert(prefix, 0xFF);
+    let (bytes, given) = set(&dropped, &sigprop, 1);
+    let marker = cleanup[prefix] > 0x8F;
+    let faults = Faults {
+        marker,
+        ..irregular
+    };
+    assert_eq!(decode(&bytes, &given), (faults, plain.clone()));
+    let mut padded = cleanup.clone();
+    padded.splice(prefix..prefix, [0xFF, 0x80, 0xFF, 0x8F]);
+    let (bytes, given) = set(&padded, &sigprop, 1);
+    assert_eq!(decode(&bytes, &given), (Faults::default(), plain.clone()));
+
+    // A byte after one of 0xFF that the significance propagation pass
+    // reads bits from: its top bit is stuffed, and dropped, set or not.
+    let mut read = Vec::new();
+    for (second, faults) in [(0x05, Faults::default()), (0x85, irregular)] {
+        let mut stuffed = sigprop.clone();
+        stuffed[..2].copy_from_slice(&[0xFF, second]);
+        let (bytes, given) = set(&cleanup, &stuffed, 1);
+        let (got, coefficients) = decode(&bytes, &given);
+        assert_eq!(got, faults, "{second:#04x}");
+        read.push(coefficients);
+    }
+    assert_eq!(read[0], read[1]);
+
+    // A set of no cleanup bytes after this one, whose refinement segment
+    // holds three.
+    let (bytes, given) = set(&cleanup, &both, 2);
+    let (faults, refined) = decode(&bytes, &given);
+    assert_eq!(faults, Faults::default());
+    let end = bytes.len();
+    let stray = [bytes.as_slice(), &[0x12, 0x34, 0x56]].concat();
+    let mut given = given;
+    given.extend([contribution(end, 0, 1), contribution(end, 3, 2)]);
+    assert_eq!(decode(&stray, &given), (irregular, refined));
+
+    // The set superseded by the block's last, two sets of no bytes
+    // between them: the last decodes as it does alone.
+    let last = &sets[SET_VALUES * (planes as usize - 1)..][..SET_VALUES];
+    let latest = at(last[0], last[1]);
+    let superseded = |cleanup: &[u8], refinement: &[u8]| {
+        let given = vec![
+            contribution(0, cleanup.len() as u32, passes),
+            contribution(cleanup.len(), refinement.len() as u32, 2),
+            contribution(0, 0, 1),
+            contribution(0, 0, 2),
+            contribution(0, 0, 1),
+            contribution(0, 0, 2),
+            contribution(cleanup.len() + refinement.len(), latest.len() as u32, 1),
+        ];
+        ([cleanup, refinement, &latest].concat(), given)
+    };
+    let alone = [contribution(
+        0,
+        latest.len() as u32,
+        3 * (planes as u16 - 1) + 1,
+    )];
+    let (faults, last_alone) = decode(&latest, &alone);
+    assert_eq!(faults, Faults::default());
+    let (bytes, given) = superseded(&cleanup, &both);
+    assert_eq!(
+        decode(&bytes, &given),
+        (Faults::default(), last_alone.clone())
+    );
+    let mut marked = cleanup.clone();
+    marked[1..3].copy_from_slice(&[0xFF, 0x90]);
+    let (bytes, given) = superseded(&marked, &both);
+    let marker = Faults {
+        marker: true,
+        ..Faults::default()
+    };
+    assert_eq!(decode(&bytes, &given), (marker, last_alone.clone()));
+    let ended = [both.as_slice(), &[0xFF]].concat();
+    let (bytes, given) = superseded(&cleanup, &ended);
+    assert_eq!(decode(&bytes, &given), (irregular, last_alone.clone()));
+    let (bytes, given) = superseded(&dropped, &both);
+    let faults = Faults {
+        marker: cleanup[prefix] > 0x8F,
+        ..irregular
+    };
+    assert_eq!(decode(&bytes, &given), (faults, last_alone.clone()));
+    let mut impossible = cleanup.clone();
+    impossible[len - 1] = 0xFF;
+    let (bytes, given) = superseded(&impossible, &both);
+    assert_eq!(decode(&bytes, &given), (irregular, last_alone.clone()));
+
+    // A refinement segment after the cleanup pass of the block's last
+    // bit-plane, which has none below it to refine: not decoded, and its
+    // marker reported.
+    let after = [latest.as_slice(), &[0xFF, 0x90, 0x00]].concat();
+    let given = [alone[0], contribution(latest.len(), 3, 2)];
+    let faults = Faults {
+        marker: true,
+        too_many_passes: true,
+        ..Faults::default()
+    };
+    assert_eq!(decode(&after, &given), (faults, last_alone));
+}
+
+/// A byte the MagSgn bit-stream reads bits from, after one of 0xFF, with
+/// its stuffed bit set: the block decodes as it does with the bit clear,
+/// by both decoders, and is reported (T.814 7.1.2).
+#[test]
+fn a_stuffed_bit_set_in_the_magsgn_bit_stream_is_reported() {
+    let (w, h) = (64, 64);
+    let found = (1..200).find_map(|seed| {
+        let data = block(&mut Rng(seed), w, h, 20, 1);
+        let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+        let planes = 32 - or.leading_zeros();
+        let (mut out, mut coded, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+        Coder::default().code(
+            &job(&data, w, h, planes),
+            true,
+            EVERY,
+            false,
+            &mut out,
+            &mut coded,
+            &mut sets,
+        );
+        let len = out.len();
+        let prefix = len - 16 * usize::from(out[len - 1]) - usize::from(out[len - 2] & 15);
+        // A byte of the first ones after 0xFF, which leaves no marker
+        // with its top bit set.
+        let at = (1..prefix - 1).find(|&i| out[i - 1] == 0xFF && out[i] <= 0x0F)?;
+        Some((out, planes, at))
+    });
+    let (out, planes, at) = found.expect("a block with 0xFF among its MagSgn bytes");
+    let (mut decoder, mut generic) = (Decoder::default(), Decoder::default());
+    let mut decode = |bytes: &[u8]| {
+        let contributions = [contribution(0, bytes.len() as u32, 3 * planes as u16 - 2)];
+        let block = Block {
+            width: w as u32,
+            height: h as u32,
+            orient: Orient::Ll,
+            style: block_style::HT,
+            planes,
+            contributions: &contributions,
+        };
+        let faults = decoder.decode(bytes, &block);
+        assert_eq!(generic.decode_ht_generic(bytes, &block), faults);
+        let got = coefficients(&decoder, w, h);
+        assert_eq!(coefficients(&generic, w, h), got);
+        (faults, got)
+    };
+    let (faults, plain) = decode(&out);
+    assert_eq!(faults, Faults::default());
+    let mut stuffed = out.clone();
+    stuffed[at] |= 0x80;
+    let irregular = Faults {
+        irregular: true,
+        ..Faults::default()
+    };
+    assert_eq!(decode(&stuffed), (irregular, plain));
+}
+
 /// Every instruction set level the host can run, best first.
 fn levels() -> Vec<Level> {
     let best = Level::new();
@@ -935,11 +1179,16 @@ fn a_damaged_set_gives_way_to_the_one_before() {
         ..Faults::default()
     };
     assert_eq!(decode(&bad, &given), (damaged, earlier));
-    // With the earlier set's damaged too, nothing is left.
+    // With the earlier set's damaged too, nothing is left; and that set,
+    // which the last supersedes, breaks a rule of T.814 7.1.1 as well.
     let end = (v[0] + v[1]) as usize;
     bad[end - 1] = 0xFF;
     let (faults, zeros) = decode(&bad, &given);
-    assert_eq!(faults, damaged);
+    let irregular = Faults {
+        irregular: true,
+        ..damaged
+    };
+    assert_eq!(faults, irregular);
     assert!(zeros.iter().all(|&(m, _)| m == 0));
 }
 

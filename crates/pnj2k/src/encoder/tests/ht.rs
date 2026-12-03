@@ -781,3 +781,55 @@ fn a_size_that_takes_every_pass_codes_each_block_once() {
         assert!(again >= 2, "{again} after {} layers", before.len());
     }
 }
+
+/// A byte of an HT code-block's MagSgn bit-stream after one of 0xFF with
+/// its stuffed bit set breaks T.814 7.1.2: strict mode refuses the
+/// codestream, and a lenient decode warns of it and gives the image, the
+/// bit dropped as a stuffed bit is.
+#[test]
+fn a_stuffed_bit_set_in_an_ht_block_fails_strict_mode() {
+    let (w, h) = (64u32, 64u32);
+    let found = (1..100u32).find_map(|seed| {
+        let mut s = seed;
+        let px: Vec<u8> = (0..w * h)
+            .map(|_| {
+                s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (s >> 16) as u8
+            })
+            .collect();
+        let image = ImageRef::new(&px, w, h, w as usize, 1);
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .levels(0)
+            .code_blocks(64, 64)
+            .block_style(BlockStyle::HT)
+            .build()
+            .unwrap();
+        let bytes = Encoder::new(params).encode(&image).unwrap();
+        // The one code-block's cleanup segment ends at EOC, and its MagSgn
+        // bytes where its suffix begins: the last 500 of them lie past the
+        // headers. A byte after 0xFF of the first sixteen values leaves no
+        // marker with its top bit set.
+        let end = bytes.len() - 2;
+        let prefix = end - 16 * usize::from(bytes[end - 1]) - usize::from(bytes[end - 2] & 15);
+        let at = (prefix - 500..prefix - 1).find(|&i| bytes[i - 1] == 0xFF && bytes[i] <= 0x0F)?;
+        Some((px, bytes, at))
+    });
+    let (px, bytes, at) = found.expect("an image of 0xFF among its MagSgn bytes");
+    let decode = |bytes: &[u8], mode| {
+        let cs = Codestream::parse(bytes, mode)?;
+        Decoder::new().decode(&cs, bytes, &DecodeRequest::new())
+    };
+    let image = decode(&bytes, Mode::Strict).unwrap();
+    assert_eq!(image.as_u8().unwrap(), px);
+    let mut stuffed = bytes.clone();
+    stuffed[at] |= 0x80;
+    let warning = Warning::BadHtCodeBlock { tile: 0 };
+    assert_eq!(
+        decode(&stuffed, Mode::Strict).err(),
+        Some(crate::Error::Strict(warning.clone()))
+    );
+    let image = decode(&stuffed, Mode::Lenient).unwrap();
+    assert_eq!(image.warnings(), [warning]);
+    assert_eq!(image.as_u8().unwrap(), px);
+}

@@ -149,6 +149,10 @@ pub(crate) struct Faults {
     /// An HT code-block's segments were not as T.814 has them, and its
     /// coefficients are all zero.
     pub(crate) damaged: bool,
+    /// An HT code-block's segments broke a rule of T.814 that leaves them
+    /// decodable (7.1.1, 7.1.2, 7.1.5, B.3), and were decoded all the
+    /// same.
+    pub(crate) irregular: bool,
 }
 
 /// A code-block to decode.

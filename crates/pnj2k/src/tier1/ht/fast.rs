@@ -191,8 +191,12 @@ const fn residuals() -> [u32; 320] {
 /// cleanup segment `d[..len]` and the `passes` after it, whose segment
 /// lies where [`after`] says, in the bytes [`room`] counts. The
 /// samples go to `rows`, the block's `w` by `h` row after row, with
-/// `quads` to hold a word for each quad. Gives whether it did: where it
-/// did not, the rows hold nothing of use.
+/// `quads` to hold a word for each quad. Gives whether it did, and where
+/// it did, whether the set breaks a rule of T.814 that leaves it
+/// decodable: 0xFF at the cleanup segment's byte Pcup-1 (7.1.1), or a
+/// byte after one of 0xFF whose stuffed bit is set that the MagSgn or
+/// SigProp bit-stream takes bits from (7.1.2, 7.1.5). Where it did not,
+/// the rows hold nothing of use.
 #[expect(
     clippy::too_many_arguments,
     reason = "a block's buffers, its segments and its shape, from one caller"
@@ -207,7 +211,7 @@ pub(super) fn decode(
     w: usize,
     h: usize,
     plane: u32,
-) -> bool {
+) -> Option<bool> {
     dispatch!(level, simd => decode_at(simd, rows, quads, d, len, passes, w, h, plane))
 }
 
@@ -226,15 +230,15 @@ fn decode_at<S: Simd>(
     w: usize,
     h: usize,
     plane: u32,
-) -> bool {
+) -> Option<bool> {
     if !takes(len) || w > SIDE || h > SIDE || d.len() < room(len, passes.len) {
-        return false;
+        return None;
     }
     let (d, rest) = d.split_at_mut(after(len));
     let (d, unstuffed) = d.split_at_mut(len + PAD);
     let suffix = 16 * usize::from(d[len - 1]) + usize::from(d[len - 2] & 15);
     if suffix < 2 || suffix > len.min(MAX_SUFFIX) {
-        return false;
+        return None;
     }
     let prefix = len - suffix;
     // The suffix length's bits read as ones (T.814 7.1.1, modDcup).
@@ -260,28 +264,29 @@ fn decode_at<S: Simd>(
     };
     let mut mel = Mel::new(&d[..len], prefix);
     if first_sweep(codewords, &mut mel, quads, qw).is_none_or(|used| used > bits) {
-        return false;
+        return None;
     }
     // A significant sample outside the block: in the second column of
     // the last quads of a block of odd width, and in the lower row of
     // those of one of odd height.
     let outside = |quad: &u32, samples: u32| quad >> PATTERN & samples != 0;
     if w % 2 == 1 && quads.chunks(qw).any(|row| outside(&row[qw - 1], 0b1100)) {
-        return false;
+        return None;
     }
     if h % 2 == 1 && quads[(qh - 1) * qw..].iter().any(|q| outside(q, 0b1010)) {
-        return false;
+        return None;
     }
     // The MagSgn bit-stream (T.814 7.1.2), where the VLC bit-stream was.
-    let (limit, bits) = unstuff_forward(&d[..prefix], true, unstuffed);
-    if second_sweep(simd, rows, quads, unstuffed, limit, w, h, plane).is_none_or(|used| used > bits)
-    {
-        return false;
-    }
+    let (limit, bits, unstuffed_at) = unstuff_forward(&d[..prefix], true, unstuffed);
+    let used = second_sweep(simd, rows, quads, unstuffed, limit, w, h, plane)
+        .filter(|&used| used <= bits)?;
+    // A byte of 0xFF last before the suffix, which an encoder drops (T.814
+    // 7.1.1), or a stuffed bit set in a byte the bit-stream was read from.
+    let mut irregular = prefix > 0 && d[prefix - 1] == 0xFF || used > unstuffed_at;
     if passes.passes > 0 {
-        passes::refine(simd, rows, rest, passes, w, h, plane - 1);
+        irregular |= passes::refine(simd, rows, rest, passes, w, h, plane - 1);
     }
-    true
+    Some(irregular)
 }
 
 /// Unstuffs a bit-stream read backwards from the end of `bytes`, the VLC
@@ -350,13 +355,16 @@ fn unstuff_backward(
 /// byte's bits from its lowest, the byte after one of 0xFF giving seven;
 /// then, where `ones` says so, the byte of 0xFF that an encoder may have
 /// dropped from the end of the MagSgn bit-stream. Gives the bytes the
-/// bits take, past which [`PAD`] bytes are zeros, and how many bits there
-/// are.
-fn unstuff_forward(bytes: &[u8], ones: bool, out: &mut [u8]) -> (usize, usize) {
+/// bits take, past which [`PAD`] bytes are zeros, how many bits there
+/// are, and the bit the first byte after one of 0xFF whose stuffed bit is
+/// set begins at, or `usize::MAX`: a reader that reads past it reads that
+/// byte, which T.814 takes for an error.
+fn unstuff_forward(bytes: &[u8], ones: bool, out: &mut [u8]) -> (usize, usize, usize) {
     const ONES: u64 = 0x0101_0101_0101_0101;
     // The bits not yet written, fewer than eight, from the lowest.
     let (mut hold, mut held) = (0u64, 0u32);
     let (mut at, mut total) = (0usize, 0usize);
+    let mut unstuffed = usize::MAX;
     let mut after_ff = false;
     let mut rest = bytes;
     while let Some((&byte, after)) = rest.split_first() {
@@ -373,6 +381,9 @@ fn unstuff_forward(bytes: &[u8], ones: bool, out: &mut [u8]) -> (usize, usize) {
             }
         }
         let n = if after_ff { 7 } else { 8 };
+        if after_ff && byte > 0x7F {
+            unstuffed = unstuffed.min(total);
+        }
         hold |= u64::from(byte & (0xFF >> (8 - n))) << held;
         held += n;
         total += n as usize;
@@ -398,7 +409,7 @@ fn unstuff_forward(bytes: &[u8], ones: bool, out: &mut [u8]) -> (usize, usize) {
         held = held.saturating_sub(8);
     }
     out[at..at + PAD].fill(0);
-    (at, total)
+    (at, total, unstuffed)
 }
 
 /// A bit-stream unstuffed ([`unstuff_forward`], [`unstuff_backward`]),

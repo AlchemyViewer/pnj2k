@@ -628,7 +628,8 @@ typedef enum pnj2k_warning_kind {
    */
   PNJ2K_WARNING_MISSING_EPH = 11,
   /**
-   * A code-block's data in `tile` holds a marker; its data ends there.
+   * A code-block's data in `tile` holds a marker; data of Part 1's
+   * passes ends there, and an HT code-block's segment is read whole.
    */
   PNJ2K_WARNING_MARKER_IN_CODE_BLOCK = 12,
   /**
