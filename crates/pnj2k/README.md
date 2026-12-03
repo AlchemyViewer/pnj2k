@@ -26,8 +26,8 @@ is in the `decode` module, what an encode takes besides in `encode`, and
 the metadata of JP2 and JPH files in `jp2`.
 
 Rust 1.89 or later is required. The `parallel` feature implements
-`Executor`, which a decode or an encode spreads over threads on, for rayon
-thread pools. `unstable-measure` exposes measurement
+`Executor`, which a decode, an encode or a transcode spreads over threads
+on, for rayon thread pools. `unstable-measure` exposes measurement
 hooks used by this repository's tools and is outside semantic versioning.
 
 ## Decoding
@@ -267,8 +267,8 @@ fn main() -> Result<(), pnj2k::Error> {
 ## Threads
 
 A parsed `Codestream` is `Send` and `Sync`: one parse serves decodes on any
-number of threads at once. A `Decoder` or an `Encoder` is `Send` and is
-used by one thread at a time, so make one per thread. Requests,
+number of threads at once. A `Decoder`, an `Encoder` or a `Transcoder` is
+`Send` and is used by one thread at a time, so make one per thread. Requests,
 parameters, results, errors and warnings are all `Send` and `Sync`.
 `tests/threads.rs` checks this as it compiles.
 
@@ -307,6 +307,17 @@ What the threads past the first reserve of those counts against what
 the image allows its tile layouts, 16 bytes a sample and 64 MiB: an encode
 whose layouts come near that is refused on many threads where it is
 taken on few, and an encode on one thread counts what it always did.
+
+So can one transcode (`Transcoder::on`):
+`transcoder.on(&threads).transcode(&cs, &data)` gives the bytes
+`transcoder.transcode(&cs, &data)` gives, on any executor, any number of
+threads and whatever order its jobs run in. Each tile's code-blocks are
+decoded and coded again on as many threads as they have work for, a
+small tile on the caller's alone; reading the packet headers and writing
+the packets and marker segments stay on the caller's thread. What the
+threads past the first reserve, a code-block decoder's buffers and the
+largest code-block's magnitudes, counts against the codestream's
+`Limits::max_decoded_bytes`, as a decode's code-block decoders do.
 
 ## Speed
 

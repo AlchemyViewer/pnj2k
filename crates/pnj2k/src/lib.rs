@@ -67,7 +67,9 @@ pub mod transcode {
     #![doc = include_str!("transcode.md")]
 
     #[doc(inline)]
-    pub use crate::transcoder::{Layers, TranscodeParams, TranscodeReport, Transcoder};
+    pub use crate::executor::{Executor, ScopedThreads};
+    #[doc(inline)]
+    pub use crate::transcoder::{Layers, Threaded, TranscodeParams, TranscodeReport, Transcoder};
 }
 
 pub mod jp2 {

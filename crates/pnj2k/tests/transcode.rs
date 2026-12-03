@@ -10,7 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use pnj2k::decode::{Planes, Samples};
-use pnj2k::transcode::{Layers, TranscodeParams, Transcoder};
+use pnj2k::transcode::{Layers, ScopedThreads, TranscodeParams, Transcoder};
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
 
 /// The Part 1 streams: every one T.803 has for Profiles 0 and 1.
@@ -113,7 +113,8 @@ fn transcode(data: &[u8], params: TranscodeParams) -> Vec<u8> {
 }
 
 /// Every Part 1 stream, in every form, decodes to its input's samples; the
-/// layers of [`Layers::Exact`] each to the input's same layers.
+/// layers of [`Layers::Exact`] each to the input's same layers. Spread over
+/// threads, each transcodes to one thread's bytes.
 #[test]
 #[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE"]
 fn every_part_1_stream_transcodes_exactly() {
@@ -127,6 +128,14 @@ fn every_part_1_stream_transcodes_exactly() {
         let full = planes(&data, layers);
         for form in [Layers::One, Layers::Kept, Layers::Exact] {
             let ht = transcode(&data, TranscodeParams::new().layers(form));
+            let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+            let threaded = Transcoder::new(TranscodeParams::new().layers(form))
+                .on(&ScopedThreads::new(4))
+                .transcode(&cs, &data)
+                .unwrap();
+            if threaded != ht {
+                failures.push(format!("{name}, {form:?}, on threads"));
+            }
             let written = if form == Layers::One { 1 } else { layers };
             if !same(&planes(&ht, written), &full) {
                 failures.push(format!("{name}, {form:?}"));

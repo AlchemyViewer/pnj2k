@@ -1,7 +1,8 @@
 //! A transcode's packets (T.800 B.9, B.10): each the input's, its header
 //! written again for what its code-blocks now hold.
 
-use super::block::Coded;
+use super::block::{Lists, Out};
+use super::blocks::Worker;
 use super::markers::PartOut;
 use crate::encoder::packets::{BitWriter, TagTree, UNKNOWN};
 use crate::tier2::Packet;
@@ -13,23 +14,31 @@ use crate::tile::{Band, Tile};
 #[derive(Debug, Default)]
 pub(super) struct Trees(Vec<Option<(TagTree, TagTree)>>);
 
+/// The lists that hold block `o`'s contributions.
+fn lists<'w>(workers: &'w [Worker], o: &Out) -> &'w Lists {
+    &workers[o.list as usize].lists
+}
+
 fn block_index(band: &Band, x: u32, y: u32) -> usize {
     (band.blocks + (y - band.by0) * band.bw + (x - band.bx0)) as usize
 }
 
 /// Writes the tile's packets that `packets` lists, in its order, each into
 /// the output tile-part `parts[at[i]]` where the input's tile-part `i` of
-/// the tile held it: their headers into the tile-part's packed headers
-/// where `packed`, else before their bodies; an SOP marker segment before
-/// each where `sop`, numbering the packets written, and EPH after each
-/// header where `eph`. Packets of layers from `layers` on are left out.
+/// the tile held it, from what each code-block became (`outs`, by its
+/// index in the tile) and the lists of the workers that transcoded them:
+/// their headers into the tile-part's packed headers where `packed`, else
+/// before their bodies; an SOP marker segment before each where `sop`,
+/// numbering the packets written, and EPH after each header where `eph`.
+/// Packets of layers from `layers` on are left out.
 #[expect(
     clippy::too_many_arguments,
     reason = "a tile's packets, where they go, and how they are marked"
 )]
 pub(super) fn write(
     tile: &Tile,
-    coded: &mut Coded,
+    outs: &mut [Out],
+    workers: &[Worker],
     trees: &mut Trees,
     packets: &[(Packet, u32)],
     layers: u16,
@@ -57,9 +66,10 @@ pub(super) fn write(
         let layer = u32::from(pkt.layer);
         bits.clear();
         body.clear();
-        let here = |coded: &Coded, i: usize| {
-            let o = &coded.outs[i];
-            o.next < o.contribs.end && u32::from(coded.contribs[o.next as usize].layer) == layer
+        let here = |outs: &[Out], i: usize| {
+            let o = &outs[i];
+            o.next < o.contribs.end
+                && u32::from(lists(workers, o).contribs[o.next as usize].layer) == layer
         };
         // Whether any block of the precinct contributes to the layer.
         let mut any = false;
@@ -73,7 +83,7 @@ pub(super) fn write(
                 let mut zero_planes = TagTree::new(pw, ph, UNKNOWN);
                 for y in pb.by0..pb.by1 {
                     for x in pb.bx0..pb.bx1 {
-                        let o = &coded.outs[block_index(&band, x, y)];
+                        let o = &outs[block_index(&band, x, y)];
                         if o.first != UNKNOWN {
                             inclusion.lower(x - pb.bx0, y - pb.by0, o.first);
                             zero_planes.lower(x - pb.bx0, y - pb.by0, o.zero_planes);
@@ -84,7 +94,7 @@ pub(super) fn write(
             }
             for y in pb.by0..pb.by1 {
                 for x in pb.bx0..pb.bx1 {
-                    any |= here(coded, block_index(&band, x, y));
+                    any |= here(outs, block_index(&band, x, y));
                 }
             }
         }
@@ -100,8 +110,8 @@ pub(super) fn write(
                     for x in pb.bx0..pb.bx1 {
                         let (lx, ly) = (x - pb.bx0, y - pb.by0);
                         let i = block_index(&band, x, y);
-                        let contributes = here(coded, i);
-                        let o = &mut coded.outs[i];
+                        let contributes = here(outs, i);
+                        let o = &mut outs[i];
                         if o.first == UNKNOWN || o.first >= layer {
                             // Not included before: its inclusion, and on
                             // its first, its zero bit-planes (B.10.4,
@@ -117,14 +127,15 @@ pub(super) fn write(
                                 continue;
                             }
                         }
-                        let c = &coded.contribs[o.next as usize];
+                        let l = lists(workers, o);
+                        let c = &l.contribs[o.next as usize];
                         o.next += 1;
                         bits.passes(c.passes);
                         // Each segment's length takes Lblock and
                         // floor(log2 passes) bits (B.10.7.2): one Lblock
                         // serves them all, raised once before the first
                         // until each fits.
-                        let pieces = &coded.pieces[c.pieces.start as usize..c.pieces.end as usize];
+                        let pieces = &l.pieces[c.pieces.start as usize..c.pieces.end as usize];
                         let bit_len = |v: u32| 32 - v.leading_zeros();
                         let mut lblock = o.lblock;
                         while pieces
@@ -138,7 +149,7 @@ pub(super) fn write(
                         for p in pieces {
                             bits.bits(p.len, lblock + p.passes.ilog2());
                             body.extend_from_slice(
-                                &coded.arena[p.start as usize..(p.start + p.len) as usize],
+                                &l.arena[p.start as usize..(p.start + p.len) as usize],
                             );
                         }
                         o.lblock = lblock;

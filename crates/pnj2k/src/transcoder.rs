@@ -5,15 +5,15 @@
 //! changed ([`markers`]). See [`crate::transcode`].
 
 mod block;
+mod blocks;
 mod markers;
 mod packets;
 #[cfg(test)]
 mod tests;
 
 use crate::codestream::{Codestream, block_style};
-use crate::encoder::ht::Coder;
 use crate::error::Warnings;
-use crate::tier1;
+use crate::executor::Executor;
 use crate::tier2::{self, Keep};
 use crate::tile::Tile;
 use crate::{Error, Mode, Warning};
@@ -135,12 +135,14 @@ const MAGNITUDE_BOUNDS: [u8; 32] = {
 #[derive(Debug)]
 pub struct Transcoder {
     params: TranscodeParams,
-    t1: tier1::Decoder,
-    coder: Coder,
     tile: Tile,
     t2: tier2::Scratch,
-    block: block::Scratch,
-    coded: block::Coded,
+    /// The code-block coders of each thread it has transcoded on.
+    crew: blocks::Crew,
+    /// The tile's subbands that have code-blocks, and what each block
+    /// became.
+    lanes: Vec<blocks::Lane>,
+    outs: Vec<block::Out>,
     trees: packets::Trees,
     parts: Vec<markers::PartOut>,
 }
@@ -149,17 +151,69 @@ impl Transcoder {
     /// A transcoder that writes what `params` says.
     #[must_use]
     pub fn new(params: TranscodeParams) -> Self {
-        let level = fearless_simd::Level::new();
         Self {
             params,
-            t1: tier1::Decoder::new(level),
-            coder: Coder::at(Some(level)),
             tile: Tile::default(),
             t2: tier2::Scratch::default(),
-            block: block::Scratch::default(),
-            coded: block::Coded::default(),
+            crew: blocks::Crew::new(fearless_simd::Level::new()),
+            lanes: Vec::new(),
+            outs: Vec::new(),
             trees: packets::Trees::default(),
             parts: Vec::new(),
+        }
+    }
+
+    /// The transcoder with its transcodes spread over `executor`'s
+    /// threads.
+    ///
+    /// What it gives transcodes as the transcoder does, to the same bytes:
+    /// a transcode is the same on any executor, any number of threads and
+    /// whatever order its jobs run in. The library starts no thread of its
+    /// own; the executor is the caller's, as an encode's is
+    /// ([`Encoder::on`](crate::Encoder::on)):
+    /// [`ScopedThreads`](crate::transcode::ScopedThreads), which starts
+    /// threads for each transcode, a rayon pool with the `parallel`
+    /// feature, or any [`Executor`].
+    ///
+    /// Each tile's code-blocks are decoded and coded again over as many of
+    /// the executor's threads as they have work for, and on the caller's
+    /// alone where they have little: a tile of fewer than about 32,000
+    /// samples. What comes before and after stays on the caller's thread:
+    /// reading the packet headers, and writing the packets and marker
+    /// segments.
+    ///
+    /// The transcoder keeps a code-block decoder, an HT block coder and
+    /// their buffers for each thread it has transcoded on. What the
+    /// threads past the first reserve of those, a code-block decoder's
+    /// buffers and the magnitudes of the largest code-block, counts
+    /// against the codestream's
+    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes), as
+    /// a decode's code-block decoders do: a transcode is refused on many
+    /// threads only where that limit is below a few hundred kilobytes a
+    /// thread, and a transcode on one thread counts nothing against it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pnj2k::transcode::{ScopedThreads, TranscodeParams, Transcoder};
+    /// use pnj2k::{Codestream, EncodeParams, Encoder, ImageRef, Mode};
+    ///
+    /// let pixels: Vec<u8> = (0..256 * 256 * 3).map(|i| (i % 251) as u8).collect();
+    /// let part1 = Encoder::new(EncodeParams::second_life())
+    ///     .encode(&ImageRef::new(&pixels, 256, 256, 256 * 3, 3))?;
+    /// let cs = Codestream::parse(&part1, Mode::Strict)?;
+    ///
+    /// let mut transcoder = Transcoder::new(TranscodeParams::new());
+    /// let threads = ScopedThreads::new(4);
+    /// let ht = transcoder.on(&threads).transcode(&cs, &part1)?;
+    /// assert_eq!(ht, transcoder.transcode(&cs, &part1)?);
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    #[must_use]
+    pub fn on<'a>(&'a mut self, executor: &'a dyn Executor) -> Threaded<'a> {
+        Threaded {
+            transcoder: self,
+            executor,
         }
     }
 
@@ -199,6 +253,18 @@ impl Transcoder {
         cs: &Codestream,
         data: &[u8],
         out: &mut Vec<u8>,
+    ) -> Result<TranscodeReport, Error> {
+        self.run(cs, data, out, None)
+    }
+
+    /// Transcodes `cs` onto the end of `out`, its code-blocks spread over
+    /// `executor`'s threads where one is given.
+    fn run(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        out: &mut Vec<u8>,
+        executor: Option<&dyn Executor>,
     ) -> Result<TranscodeReport, Error> {
         cs.check_data(data)?;
         if cs.jp2_header().is_some() {
@@ -266,11 +332,12 @@ impl Transcoder {
             },
             ..TranscodeReport::default()
         };
-        // The widest cleanup pass of each kind of subband, by bit-planes
-        // below Mb, for CAP's bound; whether any block takes two sets; and
-        // whether any HT tile-component is irreversible.
-        let mut widest: Vec<(u32, bool, u32)> = Vec::new();
-        let (mut multi, mut irreversible) = (false, false);
+        // What the blocks came to: among it the widest cleanup pass of
+        // each kind of subband, for CAP's bound, and whether any block
+        // takes two sets; and whether any HT tile-component is
+        // irreversible.
+        let mut tally = blocks::Tally::default();
+        let mut irreversible = false;
         for t in 0..cs.siz.tiles() {
             let mine: Vec<usize> = (0..scan.parts.len())
                 .filter(|&i| u32::from(scan.parts[i].tile) == t)
@@ -323,13 +390,15 @@ impl Transcoder {
                 return Err(Error::Strict(w));
             }
 
-            // Each code-block, transcoded.
+            // Each code-block, transcoded: the tile's subbands in the order
+            // it lays them out, each with what its blocks share.
             let out_layers = match layers {
                 Layers::One => 1,
                 _ => tile_held,
             };
-            self.coded.clear(self.tile.blocks.len());
             let tile = &self.tile;
+            self.lanes.clear();
+            let mut first = 0;
             for (c, tc) in tile.comps.iter().enumerate() {
                 let cp = &p.comps[c];
                 for r in 0..=tc.levels {
@@ -337,81 +406,48 @@ impl Transcoder {
                     let level = u32::from(if r == 0 { tc.levels } else { tc.levels - r + 1 });
                     for b in 0..u32::from(res.band_count) {
                         let band = tile.bands[(res.bands + b) as usize];
-                        for i in 0..band.bw * band.bh {
-                            let bi = (band.blocks + i) as usize;
-                            let cb = tile.blocks[bi];
-                            let s = &mut self.block;
-                            s.contributions.clear();
-                            s.contributions
-                                .extend(tile.block_contributions(&cb).copied());
-                            if s.contributions.is_empty() {
-                                continue;
-                            }
-                            s.passes.clear();
-                            s.passes.resize(usize::from(out_layers), 0);
-                            for ct in &s.contributions {
-                                let l = match layers {
-                                    Layers::One => 0,
-                                    _ => usize::from(ct.layer),
-                                };
-                                if let Some(n) = s.passes.get_mut(l) {
-                                    *n += u32::from(ct.passes);
-                                }
-                            }
-                            for l in 1..s.passes.len() {
-                                s.passes[l] += s.passes[l - 1];
-                            }
-                            let planes =
-                                band.mb + i32::from(cp.roi_shift) - i32::from(cb.zero_planes);
-                            let Ok(planes @ 1..) = u32::try_from(planes) else {
-                                return Err(Error::Strict(Warning::TooManyPasses { tile: t }));
-                            };
-                            let blk = block::BlockIn {
-                                width: cb.rect.width(),
-                                height: cb.rect.height(),
-                                orient: band.orient,
-                                style: cp.style.block_style,
-                                planes,
-                                zero_planes: u32::from(cb.zero_planes),
-                                reversible: cp.style.reversible,
-                                tile: t,
-                            };
-                            let bits = bound.map(|b| {
-                                block::bound_planes(u32::from(b), cp.style.reversible, level)
-                            });
-                            let (o, stats) = block::transcode(
-                                &blk,
-                                data,
-                                layers,
-                                bits,
-                                &mut self.t1,
-                                &mut self.coder,
-                                s,
-                                &mut self.coded,
-                            )?;
-                            self.coded.outs[bi] = o;
-                            report.code_blocks += 1;
-                            report.passes_dropped += u64::from(stats.passes_dropped);
-                            report.code_blocks_dropping += u64::from(stats.passes_dropped > 0);
-                            report.extra_ht_sets += u64::from(stats.sets.saturating_sub(1));
-                            multi |= stats.sets > 1;
-                            if stats.cleanup_planes > 0 {
-                                let kind = (cp.style.reversible, level);
-                                match widest.iter_mut().find(|e| (e.1, e.2) == kind) {
-                                    Some(e) => e.0 = e.0.max(stats.cleanup_planes),
-                                    None => widest.push((stats.cleanup_planes, kind.0, kind.1)),
-                                }
-                            }
+                        let count = (band.bw * band.bh) as usize;
+                        if count == 0 {
+                            continue;
                         }
+                        self.lanes.push(blocks::Lane {
+                            band,
+                            first,
+                            style: cp.style.block_style,
+                            reversible: cp.style.reversible,
+                            roi_shift: cp.roi_shift,
+                            level,
+                        });
+                        first += count;
                     }
                 }
             }
+            self.outs.clear();
+            self.outs.resize(tile.blocks.len(), block::Out::empty());
+            let sweep = blocks::Sweep {
+                tile,
+                lanes: &self.lanes,
+                blocks: first,
+                data,
+                layers,
+                out_layers,
+                bound,
+                t,
+            };
+            self.crew.run(
+                &sweep,
+                &mut self.outs,
+                &mut tally,
+                executor,
+                cs.limits.max_decoded_bytes,
+            )?;
 
             // The tile's packets, into the tile-parts that held them.
             let at: Vec<Option<usize>> = mine.iter().map(|&i| Some(i)).collect();
             packets::write(
                 &self.tile,
-                &mut self.coded,
+                &mut self.outs,
+                self.crew.workers(),
                 &mut self.trees,
                 &recorded,
                 out_layers,
@@ -430,14 +466,18 @@ impl Transcoder {
         let p = MAGNITUDE_BOUNDS
             .iter()
             .position(|&b| {
-                widest.iter().all(|&(planes, rev, level)| {
+                tally.widest.iter().all(|&(planes, rev, level)| {
                     planes <= block::bound_planes(b.into(), rev, level)
                 })
             })
             .unwrap_or(31);
         report.magnitude_bound = MAGNITUDE_BOUNDS[p];
+        report.code_blocks = tally.code_blocks;
+        report.passes_dropped = tally.passes_dropped;
+        report.code_blocks_dropping = tally.code_blocks_dropping;
+        report.extra_ht_sets = tally.extra_ht_sets;
         let mut ccap15 = p as u16;
-        if multi {
+        if tally.multi {
             ccap15 |= 1 << 13;
         }
         if markers::has_rgn(&scan) {
@@ -468,5 +508,61 @@ impl Transcoder {
             .map_err(|_| Error::OutOfMemory)?;
         markers::write(data, &scan, &self.parts, &header, out)?;
         Ok(report)
+    }
+}
+
+/// A [`Transcoder`] with its transcodes spread over an executor's threads:
+/// what [`Transcoder::on`] gives.
+///
+/// Each method is the transcoder's own of the same name, and gives the
+/// same bytes or the same error, but for a transcode whose threads'
+/// working memory passes what the codestream's limits allow, which is
+/// refused.
+pub struct Threaded<'a> {
+    transcoder: &'a mut Transcoder,
+    executor: &'a dyn Executor,
+}
+
+impl std::fmt::Debug for Threaded<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Threaded")
+            .field("transcoder", &self.transcoder)
+            .field("threads", &self.executor.threads())
+            .finish()
+    }
+}
+
+impl Threaded<'_> {
+    /// Transcodes the Part 1 codestream `cs`, parsed from `data`, to an
+    /// HTJ2K one, as [`Transcoder::transcode`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`transcode_into`](Self::transcode_into).
+    pub fn transcode(&mut self, cs: &Codestream, data: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.transcode_into(cs, data, &mut out)?;
+        Ok(out)
+    }
+
+    /// Transcodes the Part 1 codestream `cs`, parsed from `data`, onto the
+    /// end of `out`, as [`Transcoder::transcode_into`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transcoder::transcode_into`]; and [`Error::LimitExceeded`]
+    /// where what the threads reserve passes the codestream's
+    /// [`max_decoded_bytes`](crate::Limits::max_decoded_bytes)
+    /// ([`Transcoder::on`]), [`Error::OutOfMemory`] where the system
+    /// refuses a thread the memory it reserves, or
+    /// [`Error::InvalidRequest`] where the executor returns with a job not
+    /// run to its end.
+    pub fn transcode_into(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<TranscodeReport, Error> {
+        self.transcoder.run(cs, data, out, Some(self.executor))
     }
 }

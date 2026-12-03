@@ -1,14 +1,16 @@
 //! Transcodes of codestreams the encoder makes, each decoded against its
 //! input.
 
-use super::{Layers, TranscodeParams, TranscodeReport, Transcoder};
+use super::{Layers, TranscodeParams, TranscodeReport, Transcoder, blocks};
 use crate::decode::Samples;
 use crate::encode::ImageRef16;
 use crate::encode::{
     BlockStyle, Layer, Markers, Profile, ProgressionChange, Roi, TileParts, Tiles,
 };
+use crate::executor::{Executor, ScopedThreads};
 use crate::{
-    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode, Progression,
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Limits, Mode,
+    Progression,
 };
 
 const FORMS: [Layers; 3] = [Layers::One, Layers::Kept, Layers::Exact];
@@ -356,4 +358,214 @@ fn a_transcoder_is_kept_between_codestreams() {
         let (fresh, _) = transcode(&bytes, TranscodeParams::new().layers(Layers::Exact)).unwrap();
         assert_eq!(kept, fresh, "{w}x{h}");
     }
+}
+
+/// Runs a set of jobs on the caller's thread, the last first.
+struct Backwards(usize);
+
+impl Executor for Backwards {
+    fn threads(&self) -> usize {
+        self.0
+    }
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        (0..count).rev().for_each(job);
+    }
+}
+
+/// Runs the first job of a set alone, and each job twice where `twice`.
+struct Some1 {
+    threads: usize,
+    twice: bool,
+}
+
+impl Executor for Some1 {
+    fn threads(&self) -> usize {
+        self.threads
+    }
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        if self.twice {
+            (0..count).chain(0..count).for_each(job);
+        } else if count > 0 {
+            job(0);
+        }
+    }
+}
+
+/// Runs no job of a set.
+struct Idle;
+
+impl Executor for Idle {
+    fn threads(&self) -> usize {
+        4
+    }
+    fn run(&self, _: usize, _: &(dyn Fn(usize) + Sync)) {}
+}
+
+/// Transcodes `data` as `params` says, its blocks spread over every
+/// thread `executor` has, however few they are.
+fn on_every(
+    data: &[u8],
+    params: TranscodeParams,
+    executor: &dyn Executor,
+) -> Result<(Vec<u8>, TranscodeReport), Error> {
+    let cs = Codestream::parse(data, Mode::Lenient)?;
+    let mut transcoder = Transcoder::new(params);
+    transcoder.crew.every = true;
+    let mut out = Vec::new();
+    let report = transcoder
+        .on(executor)
+        .transcode_into(&cs, data, &mut out)?;
+    Ok((out, report))
+}
+
+/// A transcode spread over threads writes one thread's bytes and report,
+/// in every form, on any number of threads and whatever order its jobs run
+/// in, or where one job runs them all.
+#[test]
+fn threads_transcode_to_one_threads_bytes() {
+    let three_layers = EncodeParams::builder()
+        .layers(&[Layer::Bytes(1500), Layer::Bytes(5000), Layer::Bytes(15_000)])
+        .tiles(Tiles::new(64, 48))
+        .build()
+        .unwrap();
+    let inputs = [
+        (
+            "the preset",
+            encode(EncodeParams::second_life(), 96, 80, 4, 21),
+        ),
+        (
+            "three layers in tiles",
+            encode(three_layers, 100, 90, 3, 22),
+        ),
+    ];
+    let threads = [2, 3, 16];
+    for (what, data) in &inputs {
+        for form in FORMS {
+            let params = TranscodeParams::new().layers(form);
+            let one = transcode(data, params).unwrap();
+            for &n in &threads {
+                let executors: [(&str, &dyn Executor); 4] = [
+                    ("scoped", &ScopedThreads::new(n)),
+                    ("backwards", &Backwards(n)),
+                    (
+                        "first alone",
+                        &Some1 {
+                            threads: n,
+                            twice: false,
+                        },
+                    ),
+                    (
+                        "each twice",
+                        &Some1 {
+                            threads: n,
+                            twice: true,
+                        },
+                    ),
+                ];
+                for (how, executor) in executors {
+                    let threaded = on_every(data, params, executor).unwrap();
+                    assert!(threaded == one, "{what}, {form:?}, {n} threads, {how}");
+                }
+            }
+        }
+    }
+    // Under a magnitude bound, which drops passes.
+    let (w, h) = (64u32, 48u32);
+    let px: Vec<u16> = texture(w, h, 1, 5)
+        .iter()
+        .map(|&v| u16::from(v) << 4 | 9)
+        .collect();
+    let image = ImageRef16::new(&px, w, h, w as usize, 1).precision(12);
+    let params = EncodeParams::builder().reversible(true).build().unwrap();
+    let bytes = Encoder::new(params).encode16(&image).unwrap();
+    let bound = TranscodeParams::new().magnitude_bound(Some(8));
+    let one = transcode(&bytes, bound).unwrap();
+    assert!(one.1.passes_dropped > 0);
+    assert_eq!(
+        on_every(&bytes, bound, &ScopedThreads::new(4)).unwrap(),
+        one
+    );
+}
+
+/// A texture large enough spreads over threads by itself, and a
+/// transcoder kept from one transcode to the next, on threads and off,
+/// gives what a new one gives.
+#[test]
+fn a_transcoder_is_kept_on_threads_and_off() {
+    let threads = ScopedThreads::new(4);
+    let mut transcoder = Transcoder::new(TranscodeParams::new().layers(Layers::Kept));
+    for (i, (w, h)) in [(256, 256), (64, 64), (320, 200), (256, 256)]
+        .into_iter()
+        .enumerate()
+    {
+        let bytes = encode(EncodeParams::second_life(), w, h, 3, 30 + i as u32);
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let (fresh, _) = transcode(&bytes, TranscodeParams::new().layers(Layers::Kept)).unwrap();
+        let on = transcoder.on(&threads).transcode(&cs, &bytes).unwrap();
+        assert_eq!(on, fresh, "{w}x{h} on threads");
+        let off = transcoder.transcode(&cs, &bytes).unwrap();
+        assert_eq!(off, fresh, "{w}x{h}");
+    }
+}
+
+/// A transcode on threads fails with the error of the first block, in the
+/// tile's order, that fails, as one thread does; and one whose executor
+/// leaves its jobs unrun fails rather than write what it lacks.
+#[test]
+fn threads_fail_as_one_thread_does() {
+    let bytes = encode(EncodeParams::second_life(), 128, 128, 3, 9);
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let fail = |at: &[usize], executor: Option<&dyn Executor>| {
+        let mut transcoder = Transcoder::new(TranscodeParams::new());
+        transcoder.crew.every = true;
+        transcoder.crew.fail_at = at.to_vec();
+        match executor {
+            Some(e) => transcoder.on(e).transcode(&cs, &bytes),
+            None => transcoder.transcode(&cs, &bytes),
+        }
+    };
+    let first = format!("{:?}", blocks::failure(7));
+    for at in [&[7, 40][..], &[40, 7], &[7]] {
+        let one = fail(at, None).unwrap_err();
+        assert_eq!(format!("{one:?}"), first);
+        for n in [2, 4, 16] {
+            for executor in [&ScopedThreads::new(n) as &dyn Executor, &Backwards(n)] {
+                let e = fail(at, Some(executor)).unwrap_err();
+                assert_eq!(format!("{e:?}"), first, "{at:?} on {n} threads");
+            }
+        }
+    }
+    let mut transcoder = Transcoder::new(TranscodeParams::new());
+    transcoder.crew.every = true;
+    assert!(matches!(
+        transcoder.on(&Idle).transcode(&cs, &bytes),
+        Err(Error::InvalidRequest(_))
+    ));
+}
+
+/// What the threads past the first reserve counts against the
+/// codestream's limit on decoded bytes; one thread counts nothing there.
+#[test]
+fn threads_count_against_the_decoded_bytes_limit() {
+    let bytes = encode(EncodeParams::second_life(), 256, 256, 3, 12);
+    let threads = ScopedThreads::new(4);
+    // Three threads past the first, each with room for a 64 by 64 block.
+    let reserved = 3 * blocks::thread_bytes((64, 64), false);
+    let at = |limit: u64| {
+        let limits = Limits::new().max_decoded_bytes(limit);
+        let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+        let mut transcoder = Transcoder::new(TranscodeParams::new());
+        (
+            transcoder.on(&threads).transcode(&cs, &bytes),
+            transcoder.transcode(&cs, &bytes),
+        )
+    };
+    let (on, off) = at(reserved);
+    assert_eq!(on.unwrap(), off.unwrap());
+    let (on, off) = at(reserved - 1);
+    assert!(matches!(on, Err(Error::LimitExceeded { .. })), "{on:?}");
+    off.unwrap();
+    let (on, off) = at(0);
+    assert!(matches!(on, Err(Error::LimitExceeded { .. })), "{on:?}");
+    off.unwrap();
 }

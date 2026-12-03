@@ -35,6 +35,11 @@ dropping as few of each block's last passes as that takes. The
 A prefix of a codestream, as a viewer holds of a texture still arriving,
 gives the layers it holds whole.
 
+A transcode runs on the caller's thread, or spread over the threads of
+an [`Executor`] the caller gives it ([`Transcoder::on`]): each code-block
+is decoded and coded again on its own, so the output is the same on any
+number of threads.
+
 # Examples
 
 ```rust

@@ -14,8 +14,9 @@ The crate root holds what a decode or an encode begins with: `Decoder`,
 `Warning`, `Mode` and `Limits`. The other items named below are in four
 modules: `decode`, what a decode gives and the executors it runs on;
 `encode`, an encode's parameters, its images beyond 8-bit pixels and the
-same executors; `transcode`, the transcoder from Part 1 to HTJ2K; and
-`jp2`, the metadata of JP2 and JPH files as read and as written.
+same executors; `transcode`, the transcoder from Part 1 to HTJ2K and the
+same executors; and `jp2`, the metadata of JP2 and JPH files as read and
+as written.
 
 ### Decoder
 
@@ -325,6 +326,21 @@ same executors; `transcode`, the transcoder from Part 1 to HTJ2K; and
   codestreams were made; `TranscodeReport` says what was written and
   dropped.
 - A prefix of a codestream gives the layers it holds whole.
+- `Transcoder::on` spreads a transcode over the threads of an `Executor`,
+  which `transcode` names as `decode` and `encode` do, with
+  `ScopedThreads`. It gives a `Threaded` transcoder with the
+  transcoder's own methods, whose bytes are those of a transcode on one
+  thread: on any executor, any number of threads and whatever order its
+  jobs run in. Each tile's code-blocks are decoded and coded again on as
+  many threads as they have work for, and a tile of fewer than about
+  32,000 samples on the caller's alone; reading the packet headers and
+  writing the packets and marker segments stay on the caller's thread.
+  Textures of 1024 and 2048 a side transcode 3.8, 7.0 and 10.6 to 11.1
+  times as fast on 4, 8 and 16 threads kept in a pool, and 9.7 to 10.9
+  on 16 started for each transcode. What each thread past the first
+  reserves, a code-block decoder's buffers and the largest code-block's
+  magnitudes, counts against `Limits::max_decoded_bytes`, as a decode's
+  code-block decoders do; one thread counts nothing.
 
 ### C API
 
@@ -393,8 +409,9 @@ same executors; `transcode`, the transcoder from Part 1 to HTJ2K; and
 ### Command-line tool
 
 - `pnj2k transcode`, from a Part 1 codestream or a prefix of one to an
-  HTJ2K codestream, with `--layers one|kept|exact`, `--magnitude-bound`
-  and `--check`, which decodes both and compares their samples.
+  HTJ2K codestream, with `--layers one|kept|exact`, `--magnitude-bound`,
+  `--check`, which decodes both and compares their samples, and
+  `--threads`, every core by default.
 
 - `pnj2k encode` codes HT code-blocks with `--block-style ht`, or for an
   output named `.jhc` (an HTJ2K codestream) or `.jph` (a JPH file), over

@@ -309,6 +309,9 @@ Options:
   close to the input, and says how many passes went.
 - `--check` decodes the input and the output and fails if their samples
   differ, unless passes were dropped.
+- `--threads N` transcodes on N threads. By default a transcode takes as
+  many as the machine runs at once, and no more than the code-blocks have
+  work for; the output is the same on any number.
 
 An HTJ2K input, a JP2 file, damaged data and a region-of-interest shift
 past 37 bit-planes, which HTJ2K does not allow, are refused.

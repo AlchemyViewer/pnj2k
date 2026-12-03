@@ -6,8 +6,9 @@
 #[cfg(feature = "parallel")]
 use std::borrow::Borrow;
 
-/// Runs jobs for [`DecodeRequest::executor`](crate::DecodeRequest::executor)
-/// and [`Encoder::on`](crate::Encoder::on).
+/// Runs jobs for [`DecodeRequest::executor`](crate::DecodeRequest::executor),
+/// [`Encoder::on`](crate::Encoder::on) and
+/// [`Transcoder::on`](crate::transcode::Transcoder::on).
 ///
 /// A decode submits up to [`threads`](Self::threads) jobs per tile, fewer
 /// for tiles with little code-block work. One runs the inverse
@@ -41,6 +42,13 @@ use std::borrow::Borrow;
 /// do, so that any one of them, run alone, does it all. An encode takes no
 /// account of [`groups`](Self::groups), and its jobs go to
 /// [`run`](Self::run).
+///
+/// A transcode submits one set of jobs per tile, to decode its code-blocks
+/// and code them again, of up to [`threads`](Self::threads) jobs, fewer
+/// where the tile has little for them, and none where it has least. As an
+/// encode's, its jobs wait for nothing, take no account of
+/// [`groups`](Self::groups) and go to [`run`](Self::run); its bytes do not
+/// depend on the executor, thread count or job order.
 ///
 /// # Examples
 ///
@@ -168,16 +176,17 @@ pub trait Executor: Sync {
 /// Starts scoped threads for each set of jobs using [`std::thread::scope`].
 ///
 /// A decode hands it a set of jobs for each tile, or one set for an image
-/// of many tiles, and an encode up to three sets for each tile. The first
-/// job runs on the caller's thread; other jobs get their own threads.
+/// of many tiles, an encode up to three sets for each tile, and a
+/// transcode one for each tile. The first job runs on the caller's
+/// thread; other jobs get their own threads.
 /// Starting threads costs allocations and tens of microseconds, so small
 /// tiles run on fewer threads, perhaps the caller's alone.
 /// A persistent pool, such as rayon with the `parallel` feature, avoids
 /// this startup cost.
 ///
 /// A job whose thread the system refuses to start runs on the caller's
-/// thread instead, so a decode or an encode short of threads is slower,
-/// never failed.
+/// thread instead, so a decode, an encode or a transcode short of threads
+/// is slower, never failed.
 ///
 /// # Examples
 ///

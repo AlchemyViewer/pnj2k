@@ -32,6 +32,8 @@ const _: () = {
     send_sync::<pnj2k::decode::ScopedThreads>();
     // An encoder spread over an executor goes with the encoder.
     send::<pnj2k::encode::Threaded<'static>>();
+    send::<pnj2k::transcode::Transcoder>();
+    send::<pnj2k::transcode::Threaded<'static>>();
 
     // What a call gives.
     send_sync::<pnj2k::Info>();

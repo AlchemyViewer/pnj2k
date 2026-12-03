@@ -435,6 +435,48 @@ fn encode_takes_threads() {
     }
 }
 
+/// A transcode writes the same file on every core, its default, as on one
+/// thread or three, in each form, and the output decodes to the input's
+/// samples.
+#[test]
+fn transcode_takes_threads() {
+    let dir = scratch("transcode-threads");
+    let (input, j2c) = (dir.join("in.ppm"), dir.join("in.j2c"));
+    let pixels: Vec<u8> = (0..384 * 320 * 3usize)
+        .map(|i| (i * 31 % 251 + i / 768 % 5) as u8)
+        .collect();
+    write_pnm(&input, 384, 320, 3, &pixels);
+    assert_exit(
+        &pnj2k([
+            "encode",
+            path_str(&input),
+            "-o",
+            path_str(&j2c),
+            "--second-life",
+        ]),
+        0,
+    );
+    let transcode = |name: &str, more: &[&str]| {
+        let output = dir.join(name);
+        let mut args = vec!["transcode", path_str(&j2c), "-o", path_str(&output)];
+        args.extend_from_slice(more);
+        let out = pnj2k(args);
+        assert_exit(&out, 0);
+        (std::fs::read(&output).unwrap(), stdout(&out))
+    };
+    for form in ["one", "kept", "exact"] {
+        let (by_default, said) = transcode(&format!("{form}.jhc"), &["--layers", form, "--check"]);
+        assert!(said.contains("check: the output decodes"), "{said}");
+        for threads in ["1", "3", "64"] {
+            let (got, _) = transcode(
+                &format!("{form}-{threads}.jhc"),
+                &["--layers", form, "--threads", threads],
+            );
+            assert!(got == by_default, "{form} on {threads} threads");
+        }
+    }
+}
+
 #[test]
 fn a_truncated_file_decodes_with_a_warning() {
     let dir = scratch("truncated");

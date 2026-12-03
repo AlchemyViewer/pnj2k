@@ -1,11 +1,12 @@
 //! `pnj2k transcode`: a Part 1 codestream to an HTJ2K one, without decoding
 //! to pixels.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use pnj2k::decode::{Planes, Samples};
-use pnj2k::transcode::{Layers, TranscodeParams, Transcoder};
+use pnj2k::transcode::{Layers, ScopedThreads, TranscodeParams, Transcoder};
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
 
 use crate::failure::{Failure, println, read_file, write_file};
@@ -45,6 +46,10 @@ pub(crate) struct TranscodeArgs {
     /// samples.
     #[arg(long)]
     check: bool,
+    /// Transcode on N threads. By default, as many as the machine runs at
+    /// once; the output is the same on any number.
+    #[arg(long, value_name = "N")]
+    threads: Option<NonZeroUsize>,
 }
 
 /// Runs `pnj2k transcode`.
@@ -60,9 +65,17 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
     let params = TranscodeParams::new()
         .layers(layers)
         .magnitude_bound(args.magnitude_bound);
+    // On every core unless told, as a decode and an encode are: the
+    // transcoder takes no more of them than the code-blocks have work for.
+    let threads = args
+        .threads
+        .or_else(|| std::thread::available_parallelism().ok())
+        .map_or(1, NonZeroUsize::get);
+    let executor = ScopedThreads::new(threads);
     let mut out = Vec::new();
     let start = Instant::now();
     let report = Transcoder::new(params)
+        .on(&executor)
         .transcode_into(&cs, &data, &mut out)
         .map_err(|e| Failure::codec(&args.input, "cannot transcode", &e))?;
     let elapsed = start.elapsed();

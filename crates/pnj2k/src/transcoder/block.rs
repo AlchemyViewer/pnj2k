@@ -63,6 +63,9 @@ pub(super) struct Out {
     pub(super) zero_planes: u32,
     /// The first layer it contributes to, or [`UNKNOWN`].
     pub(super) first: u32,
+    /// Its contributions in the [`Lists`] of worker `list`, the one that
+    /// transcoded it.
+    pub(super) list: u32,
     pub(super) contribs: Range<u32>,
     /// While its packets are written: its next contribution and its Lblock.
     pub(super) next: u32,
@@ -79,23 +82,21 @@ impl Out {
     }
 }
 
-/// A tile's code-blocks as transcoded: their HT bytes, codeword segments,
-/// contributions, and what each block became.
+/// Code-blocks of a tile as one worker transcoded them: their HT bytes,
+/// codeword segments and contributions, which each block's [`Out`] points
+/// into.
 #[derive(Debug, Default)]
-pub(super) struct Coded {
+pub(super) struct Lists {
     pub(super) arena: Vec<u8>,
     pub(super) pieces: Vec<Piece>,
     pub(super) contribs: Vec<Contrib>,
-    pub(super) outs: Vec<Out>,
 }
 
-impl Coded {
-    pub(super) fn clear(&mut self, blocks: usize) {
+impl Lists {
+    pub(super) fn clear(&mut self) {
         self.arena.clear();
         self.pieces.clear();
         self.contribs.clear();
-        self.outs.clear();
-        self.outs.resize(blocks, Out::empty());
     }
 }
 
@@ -163,9 +164,9 @@ fn fault(faults: Faults, tile: u32) -> Option<Warning> {
 
 /// Transcodes a code-block whose contributions `scratch.contributions`
 /// holds and whose Part 1 passes after each output layer
-/// `scratch.passes` holds, onto `coded`'s lists: what the block becomes and
-/// what that came to. `bound` is the bit-planes its last cleanup pass may
-/// lie below its subband's Mb, where a magnitude bound is asked for.
+/// `scratch.passes` holds, onto `coded`: what the block becomes and what
+/// that came to. `bound` is the bit-planes its last cleanup pass may lie
+/// below its subband's Mb, where a magnitude bound is asked for.
 #[expect(
     clippy::too_many_arguments,
     reason = "a block, the data, the form, and the coders and lists it works with"
@@ -178,7 +179,7 @@ pub(super) fn transcode(
     t1: &mut tier1::Decoder,
     coder: &mut Coder,
     s: &mut Scratch,
-    coded: &mut Coded,
+    coded: &mut Lists,
 ) -> Result<(Out, Stats), Error> {
     let total = s.passes.last().copied().unwrap_or(0);
     if total == 0 {
@@ -329,6 +330,7 @@ pub(super) fn transcode(
         Out {
             zero_planes: blk.zero_planes + base,
             first: out_first,
+            list: 0,
             contribs: contribs_start..coded.contribs.len() as u32,
             next: contribs_start,
             lblock: 3,
