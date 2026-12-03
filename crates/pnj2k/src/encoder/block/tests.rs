@@ -634,3 +634,112 @@ fn sign_contexts_are_the_table() {
         assert_eq!(entry as u8, want, "index {index:#010b}");
     }
 }
+
+/// Every instruction set level the host can run, best first.
+fn levels() -> Vec<Level> {
+    let best = Level::new();
+    let mut all = vec![best];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        all.extend(best.as_avx512().map(Level::Avx512));
+        all.extend(best.as_avx2().map(Level::Avx2));
+        all.extend(best.as_sse4_2().map(Level::Sse4_2));
+        all.extend(best.as_sse2().map(Level::Sse2));
+    };
+    all.push(Level::baseline());
+    all
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// A block codes to the same bytes, pass lengths and gains at every
+    /// instruction set level, whether its lists are closed up by a compress
+    /// or by shuffles.
+    #[test]
+    fn every_level_codes_a_block_the_same(
+        (w, h, orient, data) in block(),
+        reversible: bool,
+        style in 0u8..64,
+    ) {
+        let p = planes(&data, 0);
+        prop_assume!(p > 0);
+        let job = Job { data: &data, width: w, height: h, orient, planes: p, passes: 3 * p - 2, reversible, frac: 0, stop: 0.0, weight: 1.0, style };
+        let code = |level: Level| {
+            let (mut out, mut passes) = (Vec::new(), Vec::new());
+            Coder::default().code(level, &job, &mut out, &mut passes);
+            let passes: Vec<(u32, u64)> = passes.iter().map(|p| (p.len, p.gain.to_bits())).collect();
+            (out, passes)
+        };
+        let want = code(Level::baseline());
+        for level in levels() {
+            prop_assert_eq!(&code(level), &want, "{:?}", level);
+        }
+    }
+}
+
+/// A small xorshift generator for the tests below.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+/// The counts of runs of quiet columns, and the first sample of each
+/// column, are what plain loops over the columns make of them; and the run
+/// bytes made from the counts carry them in each column's first row, with
+/// those joined to one column's count, and a run of one as its decision.
+#[test]
+fn spans_and_firsts_are_their_plain_forms() {
+    let mut rng = Rng(7);
+    for round in 0..4000 {
+        let m = match round % 3 {
+            0 => rng.next(),
+            1 => rng.next() & rng.next(),
+            _ => rng.next() & rng.next() & rng.next(),
+        };
+        // Fewer than all 16 columns.
+        let c = columns(m) & !(1 << (4 * (round % 16)));
+        let spans = spans(c);
+        let mut run = 0;
+        for x in 0..16 {
+            run = if c >> (4 * x) & 1 != 0 { run + 1 } else { 0 };
+            assert_eq!(spans >> (4 * x) & 0xF, run, "{c:x} column {x}");
+        }
+        let first = lowest(m);
+        for x in 0..16 {
+            let nibble = m >> (4 * x) & 0xF;
+            let want = if nibble == 0 {
+                0
+            } else {
+                1 << nibble.trailing_zeros()
+            };
+            assert_eq!(first >> (4 * x) & 0xF, want, "{m:x} column {x}");
+            assert_eq!(spread(c) >> (4 * x) & 0xF, 0xF * (c >> (4 * x) & 1));
+        }
+        // Up to as many quiet columns met before the word as join its
+        // first run, joined to one column's.
+        let lead = 1u64 << (4 * (rng.next() % 16));
+        let joined = if round % 3 == 0 { 0 } else { round % 50 };
+        for level in levels() {
+            let bytes = dispatch!(level, simd => run_bytes(simd, spans, lead, joined).to_array());
+            for x in 0..16 {
+                let count =
+                    (spans >> (4 * x) & 0xF) as u32 + if lead == 1 << (4 * x) { joined } else { 0 };
+                let want = if count == 1 {
+                    (CTX_RUN << 1) as u8
+                } else {
+                    RUN | count.wrapping_sub(1) as u8
+                };
+                if count != 0 {
+                    assert_eq!(bytes[4 * x], want, "{spans:x} column {x} at {level:?}");
+                }
+            }
+        }
+    }
+}

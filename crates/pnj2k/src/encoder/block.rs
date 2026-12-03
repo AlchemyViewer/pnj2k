@@ -44,7 +44,12 @@
 //! bit of the plane codes one decision, a 0, and changes nothing; the list
 //! holds a run of them as a byte, and as many of a run's decisions as
 //! cannot renormalise are one step of the arithmetic encoder
-//! ([`MqEncoder::encode_zeros`]).
+//! ([`MqEncoder::encode_zeros`]). A cleanup pass lists a word by one
+//! compress too: a run of quiet columns takes its byte in the place of the
+//! first row of its last column, and a column in run-length mode with a
+//! bit of the plane takes its first decisions in the places of its first
+//! row and of its first sample with the bit, which the samples between
+//! them leave free.
 //!
 //! Distortion uses midpoint reconstruction, E.1 with r = 1/2. The squared
 //! terms cancel when computing a pass's error reduction. The result is
@@ -57,7 +62,7 @@
 //! no fraction bits and reconstruct exactly at the last plane.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, dispatch, mask8x16, mask8x64, mask32x16, u8x16, u8x64, u32x16};
+use fearless_simd::{Level, dispatch, mask8x16, mask8x64, mask32x16, u8x16, u8x64, u32x16, u64x8};
 
 use super::mq::{self, MqEncoder, RawEncoder, Snapshot};
 use crate::codestream::block_style;
@@ -110,9 +115,56 @@ const INITIAL: [Cx; CONTEXTS] = {
 
 /// The byte on a list that stands for a run of quiet columns, each a
 /// decision of 0 in the run-length context, with their count less one in
-/// its low seven bits. Any other byte is a decision: its context times two,
-/// and its symbol.
+/// its low six bits; with [`ONE`] as well, the first decisions of a column
+/// in run-length mode whose first row has a bit of the plane. Any other
+/// byte is a decision: its context times two, and its symbol.
 const RUN: u8 = 0x80;
+
+/// With [`RUN`], the byte that stands for a decision of 1 in the
+/// run-length context and the first row, 0, in two decisions in the
+/// uniform context: the first decisions of a column in run-length mode
+/// whose first row has a bit of the plane, which leaves no place for them
+/// a byte each before that sample's sign.
+const ONE: u8 = 0x40;
+
+/// The most quiet columns a byte of [`RUN`] stands for.
+const MOST_QUIET: u32 = 64;
+
+/// For each sample of a word, the byte it takes in its zero coding place
+/// where it is its column's first with a bit of the plane, the column in
+/// run-length mode: [`ONE`] in the first row, and in the others the second
+/// uniform decision, the row's low bit, the first row's places having
+/// taken the decision of 1 and the first uniform one.
+const HEADERS: [u8; 64] = {
+    let mut h = [0; 64];
+    let mut p = 0;
+    while p < 64 {
+        h[p] = if p.is_multiple_of(4) {
+            RUN | ONE
+        } else {
+            (CTX_UNIFORM << 1) as u8 | (p & 1) as u8
+        };
+        p += 1;
+    }
+    h
+};
+
+/// For each sample of a word, the byte of a map word that holds its
+/// column's four bits: where a vector holds the map word in each eight of
+/// its bytes, the byte of its 16 that a shuffle within them takes.
+const NIBBLE_BYTES: [u8; 64] = {
+    let mut b = [0; 64];
+    let mut p = 0;
+    while p < 64 {
+        b[p] = (p / 8) as u8;
+        p += 1;
+    }
+    b
+};
+
+/// The first rows of the columns of a word whose four bits lie high in
+/// their byte of a map word: the odd ones.
+const ODD_COLUMNS: u64 = 0x1010_1010_1010_1010;
 
 /// The bytes a list may take past a pass's decisions: a compress stores
 /// 16 bytes where it closes up as few as none.
@@ -176,6 +228,56 @@ const fn upright(m: u64, up: u64, down: u64) -> u64 {
 #[inline(always)]
 const fn columns(m: u64) -> u64 {
     (m | m >> 1 | m >> 2 | m >> 3) & TOP
+}
+
+/// The four samples of each column `c` has at its first row.
+#[inline(always)]
+const fn spread(c: u64) -> u64 {
+    c | c << 1 | c << 2 | c << 3
+}
+
+/// The first sample of each column that `m` has a sample of.
+#[inline(always)]
+const fn lowest(m: u64) -> u64 {
+    m & !((m << 1 & !TOP) | (m << 2 & !(TOP | TOP << 1)) | (m << 3 & BOTTOM))
+}
+
+/// For each column of a word, how many columns of `c` end at it one after
+/// another, in the column's four bits: `c` has a column at its first row,
+/// and fewer than all 16.
+#[inline(always)]
+const fn spans(c: u64) -> u64 {
+    // Counts of up to `w` columns, `w` doubling from 1, and the columns
+    // that end `w` of `c` in a row: there a count takes the count `w`
+    // columns before it too.
+    let (mut count, mut full) = (c, c);
+    let mut shift = 4;
+    while shift < 64 {
+        count += count << shift & spread(full);
+        full &= full << shift;
+        shift *= 2;
+    }
+    count
+}
+
+/// For each column of a word, in its first row, the byte for the run of
+/// quiet columns that `spans` counts ending there, with `joined` columns
+/// more in the column of `lead`: a byte of [`RUN`], or for a run of one,
+/// the decision itself. The other bytes are not meaningful.
+#[inline(always)]
+fn run_bytes<S: Simd>(simd: S, spans: u64, lead: u64, joined: u32) -> u8x64<S> {
+    let held = u64x8::splat(simd, spans).to_bytes();
+    let bytes = simd.swizzle_dyn_within_blocks_u8x64(held, u8x64::from_slice(simd, &NIBBLE_BYTES));
+    let counts = mask8x64::from_bitmask(simd, ODD_COLUMNS).select(bytes >> 4, bytes)
+        & u8x64::splat(simd, 0xF);
+    let counts = counts
+        + mask8x64::from_bitmask(simd, lead)
+            .select(u8x64::splat(simd, joined as u8), u8x64::splat(simd, 0));
+    let one = counts.simd_eq(u8x64::splat(simd, 1));
+    one.select(
+        u8x64::splat(simd, (CTX_RUN << 1) as u8),
+        counts + u8x64::splat(simd, RUN - 1),
+    )
 }
 
 /// The words of a map around a word: above and below it, before and after
@@ -406,13 +508,17 @@ fn put16<S: Simd>(simd: S, list: &mut [u8; ROOM], n: &mut usize, v: u8x16<S>, ch
     *n += chosen.count_ones() as usize;
 }
 
-/// Puts `quiet` columns on `list` from `n`, as bytes of [`RUN`], and moves
-/// `n` past them.
+/// Puts `quiet` columns on `list` from `n`, as bytes of [`RUN`] or, for
+/// one alone, its decision, and moves `n` past them.
 #[inline(always)]
 fn flush(list: &mut [u8; ROOM], n: &mut usize, quiet: &mut u32) {
     while *quiet > 0 {
-        let take = (*quiet).min(128);
-        list[on(*n)] = RUN | (take - 1) as u8;
+        let take = (*quiet).min(MOST_QUIET);
+        list[on(*n)] = if take == 1 {
+            (CTX_RUN << 1) as u8
+        } else {
+            RUN | (take - 1) as u8
+        };
         *n += 1;
         *quiet -= take;
     }
@@ -430,12 +536,31 @@ fn code(mq: &mut MqEncoder, out: &mut Vec<u8>, cx: &mut [Cx; CONTEXTS], list: &[
     }
 }
 
-/// Codes a list of decisions and runs of quiet columns.
+/// Codes the first decisions of a column in run-length mode whose first
+/// row has a bit of the plane ([`ONE`]): a 1 in the run-length context,
+/// and that row, 0, in two uniform decisions. Out of line, and by value:
+/// such columns are few, and a call that took the encoder's address would
+/// keep its registers in memory through the whole loop that codes a list.
+#[inline(never)]
+fn first_row(mut mq: MqEncoder, out: &mut Vec<u8>, cx: &mut [Cx; CONTEXTS]) -> MqEncoder {
+    mq.encode(out, &mut cx[CTX_RUN], 1);
+    mq.encode(out, &mut cx[CTX_UNIFORM], 0);
+    mq.encode(out, &mut cx[CTX_UNIFORM], 0);
+    mq
+}
+
+/// Codes a list of decisions, runs of quiet columns, and the first
+/// decisions of columns in run-length mode whose first row has a bit of
+/// the plane.
 #[inline(always)]
 fn code_runs(mq: &mut MqEncoder, out: &mut Vec<u8>, cx: &mut [Cx; CONTEXTS], list: &[u8]) {
     for &d in list {
         if d & RUN != 0 {
-            mq.encode_zeros(out, &mut cx[CTX_RUN], u32::from(d & !RUN) + 1);
+            if d & ONE == 0 {
+                mq.encode_zeros(out, &mut cx[CTX_RUN], u32::from(d & !RUN) + 1);
+            } else {
+                *mq = first_row(*mq, out, cx);
+            }
         } else {
             mq.encode(
                 out,
@@ -795,8 +920,9 @@ impl Coder {
                 inside[k] = (u64::MAX >> (64 - 4 * n)) & (TOP * ((1 << rows) - 1));
             }
         }
-        // The most decisions a pass has: two a sample, and four more for a
-        // column in run-length mode with a bit of the plane.
+        // The most bytes a pass lists: two a sample, the first decisions of
+        // a column in run-length mode among them, and a byte for a run of
+        // quiet columns, whose samples list none.
         debug_assert!(
             3 * w * h + SLACK <= LIST,
             "a list for a code-block of {w}x{h}"
@@ -1393,6 +1519,36 @@ impl<M: Magnitude> Block<'_, M> {
                     quiet += (runs & !ones).count_ones();
                     continue;
                 }
+                // The word's entries, listed by one compress, a sample's
+                // zero coding byte and then its sign byte. A quiet column's
+                // samples have none: a run of quiet columns takes one byte,
+                // in the zero coding place of its last column's first row,
+                // and a run that ends the word is left to join those after
+                // it. A column in run-length mode with a bit of the plane
+                // codes its first decisions in the places of its first row
+                // and of its first sample with the bit, `first`: the
+                // decision of 1 and the first uniform one in the first
+                // row's, the second uniform one and the sign in the
+                // sample's; where the sample is the first row, a byte of
+                // `ONE` for the first three. The samples between have no
+                // entries, and those after the sample theirs.
+                let quiet_columns = runs & !ones;
+                let spans = spans(quiet_columns);
+                let ends = quiet_columns & !(quiet_columns >> 4) & !(1 << 60);
+                let first = lowest(new & spread(ones));
+                // The first rows of columns whose first sample with the bit
+                // is below it.
+                let heads = ones & !first;
+                let skipped = spread(quiet_columns) | ((first - ones) & !ones);
+                let listed = (coded & !skipped) | ends;
+                let signed = new | heads;
+                // The quiet columns met before the word join its first run
+                // where nothing of the word comes before the run, and its
+                // byte has room for them.
+                let lead = ends & ends.wrapping_neg();
+                let joins = lead != 0 && listed & (lead - 1) == 0 && quiet <= MOST_QUIET - 15;
+                let joined = if joins { quiet } else { 0 };
+                quiet -= joined;
                 let around = Around::of(seen, own, &near);
                 let z = around.zero_contexts(orient);
                 let zero = bytes(
@@ -1400,57 +1556,36 @@ impl<M: Magnitude> Block<'_, M> {
                     0,
                     [(bits[k], 1), (z[0], 2), (z[1], 4), (z[2], 8), (z[3], 16)],
                 );
+                let zero = mask8x64::from_bitmask(simd, first)
+                    .select(u8x64::from_slice(simd, &HEADERS), zero);
+                let zero = mask8x64::from_bitmask(simd, heads)
+                    .select(u8x64::splat(simd, (CTX_RUN << 1 | 1) as u8), zero);
+                let quiet_bytes = run_bytes(simd, spans, lead, joined);
+                let zero = mask8x64::from_bitmask(simd, ends).select(quiet_bytes, zero);
+                // The first uniform decision: whether the sample is in the
+                // third row or the fourth.
+                let high = (first >> 2 | first >> 3) & TOP;
                 let pairs = if new == 0 {
                     (zero, zero)
                 } else {
+                    // No neighbour of a first sample is significant: its sign
+                    // takes the first sign context, unflipped, as these give.
                     let (q, flip) = around.sign_contexts(signs(neg, k, pitch));
                     let sign = bytes(
                         simd,
                         (CTX_SIGN << 1) as u8,
                         [(neg[k] ^ flip, 1), (q[0], 2), (q[1], 4), (q[2], 8)],
                     );
+                    let uniform = bytes(simd, (CTX_UNIFORM << 1) as u8, [(high, 1)]);
+                    let sign = mask8x64::from_bitmask(simd, heads).select(uniform, sign);
                     (
                         simd.zip_low_u8x64(zero, sign),
                         simd.zip_high_u8x64(zero, sign),
                     )
                 };
-                // The samples not yet listed, and the columns in run-length
-                // mode, which break their entries: a quiet one adds to the
-                // run, and one with a bit of the plane codes it first.
-                let mut rest = coded;
-                let mut breaks = runs;
-                while breaks != 0 {
-                    let c = breaks.trailing_zeros();
-                    breaks &= breaks - 1;
-                    let column = 0xF << c;
-                    let before = rest & ((1 << c) - 1);
-                    if before != 0 {
-                        flush(list, &mut n, &mut quiet);
-                        entries(simd, list, &mut n, zero, pairs, before, new);
-                    }
-                    rest &= !(column | ((1 << c) - 1));
-                    if ones & 1 << c == 0 {
-                        quiet += 1;
-                        continue;
-                    }
-                    flush(list, &mut n, &mut quiet);
-                    let first = (new >> c & 0xF).trailing_zeros();
-                    list[on(n)] = (CTX_RUN << 1 | 1) as u8;
-                    list[on(n + 1)] = (CTX_UNIFORM << 1) as u8 | (first >> 1) as u8;
-                    list[on(n + 2)] = (CTX_UNIFORM << 1) as u8 | (first & 1) as u8;
-                    // No neighbour is significant: the first sign context,
-                    // no flip.
-                    list[on(n + 3)] = (CTX_SIGN << 1) as u8 | (neg[k] >> (c + first) & 1) as u8;
-                    n += 4;
-                    let after = coded & column & u64::MAX << (c + first) << 1;
-                    if after != 0 {
-                        entries(simd, list, &mut n, zero, pairs, after, new);
-                    }
-                }
-                if rest != 0 {
-                    flush(list, &mut n, &mut quiet);
-                    entries(simd, list, &mut n, zero, pairs, rest, new);
-                }
+                flush(list, &mut n, &mut quiet);
+                entries(simd, list, &mut n, zero, pairs, listed, signed);
+                quiet += (spans >> 60) as u32;
                 if new != 0 {
                     let i = s * groups + g;
                     sig_n += u64::from(new.count_ones());

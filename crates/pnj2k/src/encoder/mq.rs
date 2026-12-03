@@ -14,6 +14,24 @@ use std::hint::select_unpredictable;
 
 use crate::tier1::fast::Cx;
 
+/// For each context state, 2^32 over its Qe, rounded up: the room above
+/// 0x8000 that `A` has, less than 2^15, times this, over 2^32, is the
+/// room over Qe rounded down, exactly, for any Qe below 2^17. 0 for an
+/// index past the states, which has no Qe and takes no decisions
+/// together.
+static PER_QE: [u64; 256] = {
+    let mut per = [0; 256];
+    let mut state = 0;
+    while state < 256 {
+        let qe = Cx::of(state as u8).qe() as u64;
+        if qe != 0 {
+            per[state] = (1u64 << 32).div_ceil(qe);
+        }
+        state += 1;
+    }
+    per
+};
+
 /// The encoder's registers at the end of a coding pass.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Snapshot {
@@ -118,9 +136,12 @@ impl MqEncoder {
         while n > 0 {
             if cx.mps() == 0 {
                 let qe = cx.qe();
-                // No state has a Qe of 0; an index past the states takes
-                // none together.
-                let k = (self.a - 0x8000).checked_div(qe).unwrap_or(0).min(n);
+                // How many Qe the room above 0x8000 holds, by a
+                // multiplication rather than a division, which keeps the
+                // next decision waiting several times as long.
+                let room = u64::from(self.a - 0x8000);
+                let k = ((room * PER_QE[usize::from(cx.state())]) >> 32) as u32;
+                let k = k.min(n);
                 self.a -= k * qe;
                 self.c += k * qe;
                 n -= k;
@@ -521,6 +542,25 @@ mod tests {
             let len = len as usize;
             assert!(len == 0 || out[len - 1] != 0xFF, "pass {k} of {len} bytes");
             assert!(decodes(&out[..len], &symbols[..end]), "pass {k} at {len}");
+        }
+    }
+
+    /// The room `A` has above 0x8000 over each state's Qe, by the
+    /// multiplication [`MqEncoder::encode_zeros`] takes it by, is the
+    /// quotient, for every room there may be; and none for an index past
+    /// the states.
+    #[test]
+    fn rooms_over_qe_are_the_quotients() {
+        for state in 0..=255u8 {
+            let qe = Cx::of(state).qe();
+            for room in 0..0x8000u32 {
+                let k = ((u64::from(room) * PER_QE[usize::from(state)]) >> 32) as u32;
+                assert_eq!(
+                    k,
+                    room.checked_div(qe).unwrap_or(0),
+                    "state {state}, room {room}"
+                );
+            }
         }
     }
 
