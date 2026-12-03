@@ -5,8 +5,14 @@
 //!
 //! It runs only on data the library has parsed, reads every byte through a
 //! bounds check, steps over the codes 0xFF30 to 0xFF3F, which carry no
-//! segment (T.800 A.1.3), and stops where a length leads nowhere: the
-//! library's warnings say what is wrong there.
+//! segment (T.800 A.1.3), and follows the lengths the headers give. It
+//! stops where they lead to no marker, and says at which byte
+//! ([`Scan::stopped`]): the library reads on past such damage, searching
+//! for the next marker, and its warnings say how, so the walk's counts are
+//! of what lies before that byte. A tile-part header segment that runs past
+//! its tile-part ends the header there, as the library ends it; one that
+//! cannot be read ends the walk's reading of the header; either way the
+//! walk goes on at the next tile-part, as the library does.
 
 use std::ops::Range;
 
@@ -77,6 +83,10 @@ pub(crate) struct Scan {
     pub(crate) sop: bool,
     /// Whether any coding style puts EPH markers after packet headers.
     pub(crate) eph: bool,
+    /// Where the walk stopped with data left, a byte of the file: the
+    /// lengths led there to bytes that are not a marker it can read on
+    /// from. `None` where it reached the EOC marker or the end of the data.
+    pub(crate) stopped: Option<usize>,
 }
 
 impl Scan {
@@ -172,29 +182,34 @@ pub(crate) fn scan(data: &[u8], components: usize) -> Scan {
         ..Scan::default()
     };
     if let Some(range) = codestream_range(data)
-        && let Some(d) = data.get(range)
+        && let Some(d) = data.get(range.clone())
+        && let Err(at) = walk(d, components, &mut s)
     {
-        walk(d, components, &mut s);
+        s.stopped = Some(range.start + at);
     }
     s
 }
 
-fn walk(d: &[u8], components: usize, s: &mut Scan) {
+/// Walks the codestream `d` into `s`, failing with where it stopped with
+/// data left: where a length, or a tile-part's, leads to bytes that are not
+/// a marker, or a marker segment's length is below 2. Data that runs out
+/// ends the walk without failing.
+fn walk(d: &[u8], components: usize, s: &mut Scan) -> Result<(), usize> {
     if u16_at(d, 0) != Some(SOC) {
-        return;
+        return Err(0);
     }
     s.count(SOC);
     let mut pos = 2;
     // The main header, up to the first tile-part.
     loop {
         let Some(marker) = u16_at(d, pos) else {
-            return;
+            return Ok(());
         };
         match marker {
             SOT => break,
             EOC => {
                 s.count(EOC);
-                return;
+                return Ok(());
             }
             _ if lengthless(marker) => {
                 s.count(marker);
@@ -204,7 +219,7 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
             _ => {}
         }
         let Some((body, next)) = segment(d, pos) else {
-            return;
+            return if runs_out(d, pos) { Ok(()) } else { Err(pos) };
         };
         s.count(marker);
         s.main_segment(marker, body, components);
@@ -217,16 +232,16 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
             Some(SOT) => {}
             Some(EOC) => {
                 s.count(EOC);
-                return;
+                return Ok(());
             }
-            _ => return,
+            // The data ends where the next tile-part would begin.
+            None => return Ok(()),
+            Some(_) => return Err(pos),
         }
         let Some((body, next)) = segment(d, pos) else {
-            return;
+            return if runs_out(d, pos) { Ok(()) } else { Err(pos) };
         };
-        let Some(psot) = u32_at(body, 2) else {
-            return;
-        };
+        let psot = u32_at(body, 2).ok_or(pos)?;
         s.count(SOT);
         s.tile_parts = s.tile_parts.saturating_add(1);
         pos = next;
@@ -234,10 +249,10 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
         // length of zero runs to the end of the data.
         let end = match psot {
             0 => d.len(),
-            p => match usize::try_from(p).ok().and_then(|p| sot.checked_add(p)) {
-                Some(end) => end,
-                None => return,
-            },
+            p => usize::try_from(p)
+                .ok()
+                .and_then(|p| sot.checked_add(p))
+                .ok_or(sot)?,
         };
         // The tile-part's header, no further than the tile-part: a header
         // that runs past its length ends there, as the library ends it, so
@@ -246,7 +261,7 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
         // before it.
         while pos < end {
             let Some(marker) = u16_at(d, pos) else {
-                return;
+                return Ok(());
             };
             if marker == SOD {
                 s.count(SOD);
@@ -257,12 +272,9 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
                 pos += 2;
                 continue;
             }
-            let Some((body, next)) = segment(d, pos) else {
-                return;
-            };
-            if next > end {
+            let Some((body, next)) = segment(d, pos).filter(|&(_, next)| next <= end) else {
                 break;
-            }
+            };
             s.count(marker);
             if marker == COD {
                 let _ = s.cod_segment(body);
@@ -274,10 +286,17 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
             if d.ends_with(&EOC.to_be_bytes()) {
                 s.count(EOC);
             }
-            return;
+            return Ok(());
         }
         pos = end;
     }
+}
+
+/// Whether the marker segment at `pos` runs past the end of the data, as
+/// one cut short does: its length leads past `d`, or `d` ends inside it.
+fn runs_out(d: &[u8], pos: usize) -> bool {
+    u16_at(d, pos).is_some_and(|marker| marker >= 0xFF01)
+        && u16_at(d, pos + 2).is_none_or(|len| len >= 2 && pos + 2 + usize::from(len) > d.len())
 }
 
 /// Whether `marker` is one of the codes 0xFF30 to 0xFF3F, which carry no
@@ -507,8 +526,37 @@ mod tests {
             component_styles: vec![None],
             ..Scan::default()
         };
-        walk(&tiny_codestream(), 1, &mut s);
+        walk(&tiny_codestream(), 1, &mut s).unwrap();
         assert_eq!(s.tile_parts, u32::MAX);
+    }
+
+    /// A tile-part length that leads to no marker stops the walk there,
+    /// and the scan says where, in the file's bytes; a codestream cut short
+    /// does not stop it.
+    #[test]
+    fn a_walk_says_where_it_stopped() {
+        let base = tiny_codestream();
+        let sot = base.len() - 18;
+        let mut d = base.clone();
+        // A tile-part whose length is three bytes too long, ending inside
+        // the SOT marker segment of a tile-part after it.
+        d[sot + 9] += 3;
+        d.splice(
+            base.len() - 2..base.len() - 2,
+            base[sot..base.len() - 2].to_vec(),
+        );
+        let s = scan(&d, 1);
+        assert_eq!((s.tile_parts, s.stopped), (1, Some(sot + 19)));
+        // In a JP2 file, at the same byte of its codestream box's contents.
+        let mut jp2 = JP2_SIGNATURE.to_vec();
+        jp2.extend_from_slice(&((d.len() + 8) as u32).to_be_bytes());
+        jp2.extend_from_slice(b"jp2c");
+        jp2.extend_from_slice(&d);
+        assert_eq!(scan(&jp2, 1).stopped, Some(12 + 8 + sot + 19));
+        for n in sot..=base.len() {
+            assert_eq!(scan(&base[..n], 1).stopped, None, "{n} bytes");
+        }
+        assert_eq!(scan(&base, 1).stopped, None);
     }
 
     #[test]

@@ -74,6 +74,12 @@ Warnings are those the parse reports, about the headers and the
 tile-parts. Damage inside packets shows only when the file is decoded,
 except that `--strict` fails a file whose packet headers are damaged.
 
+The tile-parts and the markers are found by following the lengths the
+headers give. Where a length leads to bytes that are not a marker, the
+parse searches on for the next and warns, but this walk stops there: the
+`tiles` and `markers` lines then count what lies before that byte, and
+say which it is ("in 1 tile-part up to byte 1101").
+
 The code-block style flags are named `bypass` (selective arithmetic coding
 bypass), `reset` (context reset on each pass), `termall` (termination on
 each pass), `vcausal` (vertically causal context), `pterm` (predictable
@@ -394,6 +400,7 @@ these members, in this order:
 | `quantisation` | object or null | `style` (`"none"`, `"derived"` or `"expounded"`) and `guard_bits`. |
 | `sop`, `eph` | boolean | Whether packets carry SOP markers before them and EPH markers after their headers. |
 | `markers` | array | Per marker the headers hold, in the order each first appears: `name` (such as `"SIZ"`, or `"0xFF59"` for one without a name here) and `count`. |
+| `markers_stopped` | number or null | Where the walk that finds the tile-parts and markers stopped, a byte at which the lengths lead to no marker; `null` where it read to the end. The tile-parts and markers counted are those before it. |
 | `comments` | array | Per comment: `registration` (0 binary, 1 text), `length` in bytes, and `text`, or `null` where it is not text. |
 | `jp2` | object or null | JP2 header metadata, described below. `null` for raw codestreams. |
 | `reach` | object | `complete`, whether every packet was wholly present, and `layers`, per number of discarded levels from 0, the layers wholly present. |

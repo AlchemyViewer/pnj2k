@@ -498,7 +498,10 @@ as written.
 - `pnj2k info`, describing JPEG 2000 files: the container, image,
   components, tiles, coding style, markers, comments, JP2 header (its
   bits, flags, colour specifications and resolutions among it) and reach,
-  as text or JSON, with optional layer ends.
+  as text or JSON, with optional layer ends. Where the lengths the
+  headers give lead to no marker, which the parse works around, the
+  tile-parts and markers it counts by them are those up to that byte, and
+  it says which (`markers_stopped` in JSON).
 - `pnj2k decode`, to PNG, PGM, PPM, PNM or PAM at 8 or 16 bits per sample,
   with a reduction, a layer count (at least 1: 0, which is every layer to
   the C API and none to `DecodeRequest::layers`, is a usage error), a
