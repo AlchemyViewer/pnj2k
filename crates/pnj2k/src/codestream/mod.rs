@@ -1432,14 +1432,29 @@ impl<'a> Parser<'a> {
             (0..data.len(), None, false)
         };
         Ok(Self {
-            data,
             start: range.start,
             end: range.end,
             whole,
+            jp2,
+            ..Self::fresh(data, w, limits, Spare::default())
+        })
+    }
+
+    /// A parser of `data`, a raw codestream, that has read nothing of it,
+    /// recording warnings in `w` and taking storage from `spare`: what
+    /// [`new`](Self::new) and [`past`](Self::past) make theirs from, so
+    /// that a field of a parser is set alike in both but for what they say
+    /// of it.
+    fn fresh(data: &'a [u8], w: Warnings, limits: Limits, spare: Spare) -> Self {
+        Self {
+            data,
+            start: 0,
+            end: data.len(),
+            whole: false,
             limits,
             w,
             truncated: false,
-            jp2,
+            jp2: None,
             comments: Few::default(),
             registration: None,
             ppm: Vec::new(),
@@ -1456,42 +1471,27 @@ impl<'a> Parser<'a> {
             prf: None,
             rsiz: 0,
             ht: false,
-            spare: Spare::default(),
-        })
+            spare,
+        }
     }
 
     /// A parser of `data`, a raw codestream whose main header `cs` parsed
     /// and `head` kept, where it ends: as a parse of `data` would be once
     /// it has read that main header, which warned of nothing
-    /// ([`Again::takes`]). It holds the comments met after it alone.
+    /// ([`Again::takes`]). It holds the comments met after it alone, and
+    /// what the walk past the main header reads of it.
+    ///
+    /// It sets those fields one by one on a fresh parser, which times as
+    /// listing every field did: made by a struct update, it took a parse
+    /// again of a small texture about a tenth longer.
     fn past(data: &'a [u8], cs: &Codestream, head: &Head, spare: Spare) -> Self {
-        Self {
-            data,
-            start: 0,
-            end: data.len(),
-            whole: false,
-            limits: cs.limits,
-            w: Warnings::new(cs.mode),
-            truncated: false,
-            jp2: None,
-            comments: Few::default(),
-            registration: None,
-            ppm: Vec::new(),
-            sots: Vec::new(),
-            poc_seen: false,
-            named: Vec::new(),
-            indices: [[0; 4]; 4],
-            next_first: 0,
-            later_seen: false,
-            parts_in_order: true,
-            counts: Vec::new(),
-            cap: head.cap,
-            cpf: cs.cpf,
-            prf: cs.prf,
-            rsiz: cs.siz.rsiz,
-            ht: head.ht,
-            spare,
-        }
+        let mut p = Self::fresh(data, Warnings::new(cs.mode), cs.limits, spare);
+        p.cap = head.cap;
+        p.cpf = cs.cpf;
+        p.prf = cs.prf;
+        p.rsiz = cs.siz.rsiz;
+        p.ht = head.ht;
+        p
     }
 
     fn code(&self, pos: usize) -> Option<u16> {
