@@ -61,9 +61,9 @@
 //! with the thresholds over which none of its blocks takes otherwise
 //! ([`Sized`]), and a sizing within them takes the bytes it kept: no
 //! packet is sized again whose bytes could differ, and none is taken whose
-//! bytes could not. A precinct of HT code-blocks, whose
-//! choice of points turns on the threshold in other ways too, is sized
-//! every time.
+//! bytes could not. An HT code-block's choice of points turns on the
+//! threshold in other ways too, and holds over the thresholds those leave
+//! ([`choose_over`]).
 //!
 //! Every sizing of a layer takes a step for each code-block and each
 //! packet of the tiles allocated, however few of its packets it sizes
@@ -127,7 +127,7 @@ struct Sized {
     era: u64,
     layer: u16,
     /// The thresholds `lo..hi` over which every block of the precinct takes
-    /// the points it took; empty for a precinct of HT code-blocks.
+    /// the points it took.
     lo: u32,
     hi: u32,
     bytes: usize,
@@ -191,6 +191,10 @@ pub(crate) struct Allocator {
     /// known: an HT block takes those, in one layer, or none.
     single: bool,
     last: Vec<u8>,
+    /// For each HT block of those, the least threshold from 1 at which
+    /// the error its points remove, over all their bytes, is not worth
+    /// them ([`Sets::worth`]), or 2^16 where none is.
+    flips: Vec<u32>,
     bound: bool,
     /// Whether an HT block's first packet gives the sets before the one
     /// it writes as placeholder passes rather than as zero bit-planes.
@@ -616,7 +620,14 @@ impl Allocator {
 
     /// What [`choose`] is told of `band`'s code-blocks.
     fn sets<'a>(&'a self, band: &super::Band) -> Option<Sets<'a>> {
-        sets_of(band, self.bound.then_some(&*self.last), self.placeholders)
+        sets_of(band, self.bound_to(), self.placeholders)
+    }
+
+    /// The points each block has after the last layer, and the thresholds
+    /// below which an HT block takes them, once the blocks are held to
+    /// them.
+    fn bound_to(&self) -> Option<(&[u8], &[u32])> {
+        self.bound.then_some((&*self.last, &*self.flips))
     }
 
     /// Finds the points each block has after the last layer, of target
@@ -650,6 +661,24 @@ impl Allocator {
         self.last.try_reserve_exact(blocks.len())?;
         for (b, &forced) in blocks.iter().zip(&self.forced) {
             self.last.push(taken(coded.points(b), forced, t) as u8);
+        }
+        // Where an HT block's points are worth their bytes, found once
+        // rather than at each sizing.
+        self.flips.clear();
+        self.flips.try_reserve_exact(blocks.len())?;
+        self.flips.resize(blocks.len(), 0);
+        for band in self.bands(coded) {
+            let Some(sets) = sets_of(band, None, false) else {
+                continue;
+            };
+            let from = band.blocks as usize;
+            for g in from..from + (band.bw * band.bh) as usize {
+                let i = g - self.block_base;
+                let points = coded.points(&coded.blocks[g]);
+                if let Some(p) = points[..usize::from(self.last[i]).min(points.len())].last() {
+                    self.flips[i] = sets.flip(p.removed, p.len);
+                }
+            }
         }
         self.bound = true;
         self.reset(coded)?;
@@ -1135,7 +1164,7 @@ impl Allocator {
     /// Writes (or sizes) the packet of layer `l` of precinct `p` of
     /// resolution `res` of `tile` at threshold `t`, giving its bytes and
     /// the thresholds `lo..hi` over which its blocks take what they take
-    /// at `t`, empty where one of them is an HT code-block.
+    /// at `t`.
     #[expect(
         clippy::too_many_arguments,
         reason = "a packet's place (resolution, precinct, layer, tile) beside the allocation's state"
@@ -1153,7 +1182,7 @@ impl Allocator {
     ) -> (usize, u32, u32) {
         let lay = &tile.layout;
         let precinct = lay.precincts[p as usize];
-        let last = self.bound.then_some(&*self.last);
+        let last = self.bound.then_some((&*self.last, &*self.flips));
         let placeholders = self.placeholders;
         let bits = &mut self.bits;
         let spans = &mut self.spans;
@@ -1171,32 +1200,28 @@ impl Allocator {
         // any leaf is coded: a node holds its leaves' least (B.10.2), so
         // coding one block reads values its neighbours set.
         let mut any = false;
-        // The thresholds over which each block takes what it takes at `t`:
-        // a T.800 code-block takes the points whose slopes lie above the
-        // threshold, the forced and the most a packet adds aside, which
-        // depend on the points alone; so from its first point's slope at
-        // or below `t` to its last's above. An HT code-block's choice turns
-        // on its sets' error as well, and the packet holds for `t` alone.
+        // The thresholds over which every block takes what it takes at
+        // `t` ([`choose_over`]).
         let (mut lo, mut hi) = (0u32, 1u32 << 16);
         let takes = &mut self.takes;
         takes.clear();
         for b in 0..usize::from(res.band_count) {
             let (pb, tree, band) = band_of(b);
             let sets = sets_of(band, last, placeholders);
-            if sets.is_some() {
-                (lo, hi) = (0, 0);
-            }
             for y in pb.by0..pb.by1 {
                 for x in pb.bx0..pb.bx1 {
                     let g = block_index(band, x, y);
                     let i = g - self.block_base;
                     let sent = st.sent[i].passes;
-                    let taken = if sets.is_some() {
-                        take(coded, &self.forced, g, i, t, sent, sets)
+                    let points = coded.points(&coded.blocks[g]);
+                    let k = if sets.is_some() {
+                        let (k, from, to) = choose_over(points, self.forced[i], i, t, sent, sets);
+                        (lo, hi) = (lo.max(from), hi.min(to));
+                        k
                     } else {
-                        // As `take` takes a T.800 code-block's points, from
-                        // the points above the threshold found once.
-                        let points = coded.points(&coded.blocks[g]);
+                        // As `choose_over` takes a T.800 code-block's
+                        // points, from the points above the threshold found
+                        // once.
                         let above = points.iter().take_while(|q| q.slope > t).count();
                         if let Some(q) = above.checked_sub(1).map(|k| points[k]) {
                             hi = hi.min(u32::from(q.slope));
@@ -1205,10 +1230,11 @@ impl Allocator {
                             lo = lo.max(u32::from(q.slope));
                         }
                         let most = u32::from(sent) + MAX_NEW_PASSES;
-                        match within(points, above.max(usize::from(self.forced[i])), most) {
-                            0 => (0, 0),
-                            k => (points[k - 1].passes, points[k - 1].len),
-                        }
+                        within(points, above.max(usize::from(self.forced[i])), most)
+                    };
+                    let taken = match k {
+                        0 => (0, 0),
+                        k => (points[k - 1].passes, points[k - 1].len),
                     };
                     takes.push(taken);
                     let (passes, _) = taken;
@@ -1489,8 +1515,10 @@ struct Sets<'a> {
     /// slope.
     scale: f64,
     /// Where a block is written with one HT set, the points each block of
-    /// the tiles allocated has after the last layer.
-    last: Option<&'a [u8]>,
+    /// the tiles allocated has after the last layer, and the threshold
+    /// below which an HT block's are worth their bytes
+    /// ([`flip`](Self::flip)).
+    last: Option<(&'a [u8], &'a [u32])>,
     /// Whether a block's first packet gives the sets before the one it
     /// holds as placeholder passes, rather than counting them with its
     /// zero bit-planes.
@@ -1503,7 +1531,7 @@ impl Sets<'_> {
     /// with one HT set, those the last layer leaves it with and no fewer.
     /// None, the least past the most, where that layer leaves it nothing.
     fn range(&self, points: &[super::Point], i: usize) -> (usize, usize) {
-        let Some(last) = self.last else {
+        let Some((last, _)) = self.last else {
             return (1, points.len());
         };
         match usize::from(last[i]).min(points.len()) {
@@ -1517,6 +1545,33 @@ impl Sets<'_> {
     fn worth(&self, removed: f32, len: u32, t: u16) -> bool {
         t == 0 || f64::from(removed) * self.scale / f64::from(len.max(1)) > slope_of(t)
     }
+
+    /// The least threshold from 1 at which the error `removed` that `len`
+    /// bytes remove is not worth them, or 2^16 where it is at every one:
+    /// [`worth`](Self::worth) at `t` is `t < flip`. A threshold's slope
+    /// grows with it, each a 256th of an octave above the one below,
+    /// which no rounding of a power of two comes near; so it is worth them
+    /// below one threshold and not from it on.
+    fn flip(&self, removed: f32, len: u32) -> u32 {
+        let worth = f64::from(removed) * self.scale / f64::from(len.max(1));
+        let above = |t: u32| worth > slope_of(t as u16);
+        if !above(1) {
+            return 1;
+        }
+        if above(u32::from(u16::MAX)) {
+            return 1 << 16;
+        }
+        // Where the slope's log puts it, then a threshold at a time to
+        // the first that is not worth them, whose one below is.
+        let mut t = (worth.log2() * 256.0 + 32768.0).ceil().clamp(2.0, 65535.0) as u32;
+        while !above(t - 1) {
+            t -= 1;
+        }
+        while above(t) {
+            t += 1;
+        }
+        t
+    }
 }
 
 /// The HT set a point of `passes` passes lies in: its cleanup pass, or a
@@ -1527,7 +1582,11 @@ fn set_of(passes: u8) -> u32 {
 
 /// What [`choose`] is told of `band`: `None` for a band of T.800's
 /// code-blocks.
-fn sets_of<'a>(band: &super::Band, last: Option<&'a [u8]>, placeholders: bool) -> Option<Sets<'a>> {
+fn sets_of<'a>(
+    band: &super::Band,
+    last: Option<(&'a [u8], &'a [u32])>,
+    placeholders: bool,
+) -> Option<Sets<'a>> {
     (band.style & HT != 0).then(|| Sets {
         scale: if band.plain > 0.0 {
             band.weight / band.plain
@@ -1579,36 +1638,66 @@ fn choose(
     sets: Option<Sets<'_>>,
 ) -> usize {
     let points = coded.points(&coded.blocks[g]);
+    choose_over(points, forced[i], i, t, sent, sets).0
+}
+
+/// What [`choose`] chooses of block `i`'s `points`, its forced points
+/// `forced`, and the thresholds `lo..hi` over which it chooses as many.
+///
+/// A T.800 code-block takes the points whose slopes lie above the
+/// threshold, the forced and the most a packet adds aside, which depend
+/// on the points alone: so as many from its first point's slope at or
+/// below `t` to its last's above. So does an HT code-block that has been
+/// sent nothing, or that takes the points the last layer leaves it with,
+/// or more, by those slopes; one that takes them only where they are worth
+/// their bytes takes as many on that side of where they cease to be
+/// ([`Sets::flip`]) as well. One that has been sent a set, whose choice
+/// weighs each set's error against the threshold, is given `t` alone.
+#[inline]
+fn choose_over(
+    points: &[super::Point],
+    forced: u8,
+    i: usize,
+    t: u16,
+    sent: u8,
+    sets: Option<Sets<'_>>,
+) -> (usize, u32, u32) {
     let most = if sets.is_some_and(|s| !s.placeholders) {
         u32::MAX
     } else {
         u32::from(sent) + MAX_NEW_PASSES
     };
-    let mut k = within(points, taken(points, forced[i], t), most);
+    let above = points.iter().take_while(|q| q.slope > t).count();
+    let hi = above
+        .checked_sub(1)
+        .map_or(1 << 16, |k| u32::from(points[k].slope));
+    let lo = points.get(above).map_or(0, |q| u32::from(q.slope));
+    let mut k = within(points, above.max(usize::from(forced)), most);
     let Some(sets) = sets else {
-        return k;
+        return (k, lo, hi);
     };
-    if sets.last.is_some() {
+    if let Some((_, flips)) = sets.last {
         let (first, end) = sets.range(points, i);
         let k = k.min(end);
         if k >= first || sent > 0 || end == 0 {
-            return k;
+            return (k, lo, hi);
         }
-        let p = points[first - 1];
-        return if sets.worth(p.removed, p.len, t) {
-            first
+        // Whether the points are worth their bytes ([`Sets::worth`]).
+        let flip = flips[i];
+        return if u32::from(t) < flip {
+            (first, lo, hi.min(flip))
         } else {
-            0
+            (0, lo.max(flip), hi)
         };
     }
     if sent == 0 {
-        return k;
+        return (k, lo, hi);
     }
     let had = points
         .iter()
         .find(|q| q.passes == sent)
         .map_or(0.0, |q| q.removed);
-    while k > usize::from(forced[i]) {
+    while k > usize::from(forced) {
         let p = points[k - 1];
         if p.passes <= sent
             || set_of(p.passes) == set_of(sent)
@@ -1618,7 +1707,7 @@ fn choose(
         }
         k -= 1;
     }
-    k
+    (k, u32::from(t), u32::from(t) + 1)
 }
 
 /// The first `k` points of `points`, less those past `most` passes from
@@ -1630,28 +1719,88 @@ fn within(points: &[super::Point], mut k: usize, most: u32) -> usize {
     k
 }
 
-/// The passes and bytes block `g` takes at threshold `t`, as [`choose`]
-/// chooses its points.
-fn take(
-    coded: &Coded,
-    forced: &[u8],
-    g: usize,
-    i: usize,
-    t: u16,
-    sent: u8,
-    sets: Option<Sets<'_>>,
-) -> (u8, u32) {
-    let points = coded.points(&coded.blocks[g]);
-    match choose(coded, forced, g, i, t, sent, sets) {
-        0 => (0, 0),
-        k => (points[k - 1].passes, points[k - 1].len),
-    }
-}
-
 /// The threshold below which passes add nothing visible: the slope, in
 /// squared error per byte, at which a coder spends its bytes when its mean
 /// squared error per sample is `mse` (16 ln 2 times the error, from the
 /// high-rate slope of 6 dB per bit).
 pub(crate) fn visually_lossless(mse: f64) -> u16 {
     log_slope(16.0 * std::f64::consts::LN_2 * mse)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Each threshold's slope lies above the one below it, which is what
+    /// lets [`Sets::flip`] stand for [`Sets::worth`] at every threshold.
+    #[test]
+    fn slopes_grow_with_their_thresholds() {
+        for t in 1..=u16::MAX {
+            assert!(slope_of(t) > slope_of(t - 1), "{t}");
+        }
+    }
+
+    /// Whether [`Sets::worth`] holds below the threshold [`Sets::flip`]
+    /// finds and at none from it on, every threshold tried.
+    fn turns_at_flip(removed: f32, scale: f64, len: u32) -> Result<(), TestCaseError> {
+        let sets = Sets {
+            scale,
+            last: None,
+            placeholders: false,
+        };
+        let flip = sets.flip(removed, len);
+        prop_assert!((1..=1 << 16).contains(&flip), "{flip}");
+        for t in 0..=u16::MAX {
+            prop_assert_eq!(
+                sets.worth(removed, len, t),
+                u32::from(t) < flip,
+                "{} over {} bytes at {}, threshold {}, flip {}",
+                removed,
+                len,
+                scale,
+                t,
+                flip
+            );
+        }
+        Ok(())
+    }
+
+    /// For errors and scales of every kind: none, negative, not a number,
+    /// infinite, and past either end of the thresholds' slopes.
+    #[test]
+    fn worth_turns_where_flip_says() {
+        let removed = [
+            0.0,
+            -1.0,
+            1e-30,
+            0.5,
+            3.0,
+            1e6,
+            3e38,
+            f32::NAN,
+            f32::INFINITY,
+        ];
+        let scales = [0.0, 1e-12, 0.25, 1.0, 7.5, 1e12, f64::INFINITY];
+        for &r in &removed {
+            for &scale in &scales {
+                for len in [0, 1, 7, 1000, u32::MAX] {
+                    turns_at_flip(r, scale, len).unwrap();
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn worth_turns_where_flip_says_anywhere(
+            removed in 0f32..1e9,
+            scale in 1e-6f64..1e6,
+            len in 1u32..1 << 20,
+        ) {
+            turns_at_flip(removed, scale, len)?;
+        }
+    }
 }
