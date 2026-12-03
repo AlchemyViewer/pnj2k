@@ -215,6 +215,22 @@ pub enum Warning {
         /// Where the marker starts.
         offset: usize,
     },
+    /// A PPM or PPT marker segment does not end with a completed packet
+    /// header, as T.800 A.7.4 and A.7.5 have each one do.
+    ///
+    /// It ends inside a packet header, or between one and its EPH marker,
+    /// which B.10 keeps together with its header; or, a PPM segment, inside
+    /// a tile-part's Nppm, of which A.7.4 lets the next segment carry on
+    /// only the packet headers. The header or Nppm is read across the
+    /// segment's end all the same. A packet header's is found as the
+    /// packets are read, so in those a decode reads; an Nppm's as the
+    /// codestream is parsed.
+    PackedHeaderSplit {
+        /// The marker code: PPM (0xFF60) or PPT (0xFF61).
+        code: u16,
+        /// Where the segment starts.
+        offset: usize,
+    },
     /// A marker or marker segment appears where the standard does not allow
     /// it.
     ///
@@ -483,6 +499,10 @@ impl fmt::Display for Warning {
             Warning::InvalidSegment { code, offset } => write!(
                 f,
                 "the marker segment 0x{code:04X} at byte {offset} holds a value the standard does not allow"
+            ),
+            Warning::PackedHeaderSplit { code, offset } => write!(
+                f,
+                "the marker segment 0x{code:04X} at byte {offset} does not end with a completed packet header (T.800 A.7.4, A.7.5)"
             ),
             Warning::MisplacedMarker { code, offset } => write!(
                 f,

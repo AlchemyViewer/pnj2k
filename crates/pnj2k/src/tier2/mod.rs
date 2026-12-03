@@ -43,7 +43,7 @@ use std::ops::ControlFlow;
 pub(crate) use bits::Bits;
 pub(crate) use tagtree::TagTrees;
 
-use crate::codestream::{Codestream, Rect, block_style};
+use crate::codestream::{Codestream, PPM, PPT, Rect, block_style};
 use crate::error::Warnings;
 use crate::tile::{CodeBlock, Contribution, Kind, NONE, Precinct, Tile, TileParams, items};
 use crate::{Error, Warning, limits};
@@ -485,7 +485,7 @@ pub(crate) fn read(
             whole: end == tp.claimed_end,
         });
     }
-    let headers = if cs.ppm {
+    let headers = if !cs.ppm.is_empty() {
         Headers::PerPart
     } else if !ct.ppt.is_empty() {
         Headers::PerTile
@@ -819,6 +819,45 @@ impl Reader<'_, '_> {
         ControlFlow::Continue(())
     }
 
+    /// Warns of each PPM or PPT marker segment that ends inside the packed
+    /// headers from `start` to `end`, a packet header with its EPH marker.
+    /// Every segment of either series ends with a completed packet header
+    /// (T.800 A.7.4, A.7.5), and an EPH marker goes together with its
+    /// header (B.10).
+    fn warn_of_cut_segments(&mut self, start: usize, end: usize) -> ControlFlow<()> {
+        // The runs gathered each lie in one segment, and every run after
+        // the first begins one: a segment ends where each of those begins.
+        let mut next = self.s.packed_from.partition_point(|&(at, _)| at <= start);
+        while let Some(&(at, _)) = self.s.packed_from.get(next)
+            && at < end
+        {
+            if let Some(warning) = self.cut_segment(next - 1, start) {
+                self.warn(warning)?;
+            }
+            next += 1;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// The warning of the segment that holds run `run` of the packed
+    /// headers, from `start` on, where its end cuts a packet header.
+    fn cut_segment(&self, run: usize, start: usize) -> Option<Warning> {
+        let (at, pos) = self.s.packed_from[run];
+        let byte = pos + start.saturating_sub(at);
+        let (code, segment) = if self.headers == Headers::PerPart {
+            (PPM, self.cs.ppm.iter().find(|r| r.contains(&byte))?)
+        } else {
+            let ct = self.cs.tiles[self.tile as usize].as_deref()?;
+            let mut ppt = ct.ppt.iter().map(|(_, r)| r);
+            (PPT, ppt.find(|r| r.contains(&byte))?)
+        };
+        // Its packet headers follow the marker, its length and its index.
+        Some(Warning::PackedHeaderSplit {
+            code,
+            offset: segment.start - 5,
+        })
+    }
+
     /// Marks precinct `p` as one whose later headers cannot be read.
     fn break_precinct(&mut self, tile: &mut Tile, p: u32) {
         if !tile.is_broken(p) {
@@ -1051,6 +1090,9 @@ impl Reader<'_, '_> {
             && let Some(flow) = cut(self)
         {
             return flow;
+        }
+        if self.headers != Headers::Inline {
+            self.warn_of_cut_segments(start.packed_pos, self.packed_pos)?;
         }
         if matches!(eph, Eph::Cut | Eph::Missing) {
             self.warn(Warning::MissingEph { tile: self.tile })?;
@@ -2088,6 +2130,7 @@ mod tests {
         // then the second layer's, empty.
         let mut ppt = Vec::new();
         segment(&mut ppt, 0xFF61, &[0, 0xE9]);
+        let first = b.len() + 12;
         tile_part(&mut b, 0, 2, &ppt, &[0x11, 0x22, 0x33, 0x44], 0);
         let cut = b.len();
         let mut ppt = Vec::new();
@@ -2096,7 +2139,12 @@ mod tests {
         b.extend_from_slice(&[0xFF, 0xD9]);
         let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
         assert_eq!(fresh.0.len(), 1);
-        assert_eq!(fresh.1, []);
+        // The first segment ends inside the header (T.800 A.7.5).
+        let split = Warning::PackedHeaderSplit {
+            code: 0xFF61,
+            offset: first,
+        };
+        assert_eq!(fresh.1, [split]);
         assert_eq!(resumed, fresh);
     }
 
@@ -2165,6 +2213,7 @@ mod tests {
         let mut b = main_header(1, 0x04);
         let mut ppt = Vec::new();
         segment(&mut ppt, 0xFF61, &[0, 0xE4]);
+        let first = b.len() + 12;
         tile_part(&mut b, 0, 2, &ppt, &[0x81, 0x42, 0x24, 0x18], 0);
         let cut = b.len();
         let mut ppt = Vec::new();
@@ -2174,8 +2223,123 @@ mod tests {
         assert_eq!(fresh(&b[..cut]), (vec![], vec![]));
         let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
         assert_eq!(fresh.0.len(), 2);
-        assert_eq!(fresh.1, []);
+        // The EPH marker goes together with its header (T.800 B.10), which
+        // the first segment does not end with.
+        let split = Warning::PackedHeaderSplit {
+            code: 0xFF61,
+            offset: first,
+        };
+        assert_eq!(fresh.1, [split]);
         assert_eq!(resumed, fresh);
+    }
+
+    /// The packed headers of a tile-part of two layers: the first layer's
+    /// header, two bytes, one pass of four bytes with its length a bit
+    /// longer than the default; the second layer's, empty; each followed
+    /// by an EPH marker where `eph`. They lie in PPM marker segments where
+    /// `ppm`, and otherwise in the tile-part's PPT segments, a segment
+    /// ending after each of `cuts` bytes of them. Gives the data and where
+    /// each segment starts.
+    fn packed_in_segments(ppm: bool, eph: bool, cuts: &[usize]) -> (Vec<u8>, Vec<usize>) {
+        let eph_marker: &[u8] = if eph { &EPH } else { &[] };
+        let headers = [&[0xE9, 0x00], eph_marker, &[0x00], eph_marker].concat();
+        let mut b = main_header(1, if eph { 0x04 } else { 0 });
+        let (code, at) = if ppm {
+            (0xFF60, b.len())
+        } else {
+            (0xFF61, b.len() + 12)
+        };
+        let (mut segments, mut starts) = (Vec::new(), Vec::new());
+        let mut from = 0;
+        for (z, &to) in cuts.iter().chain([&headers.len()]).enumerate() {
+            let mut body = vec![z as u8];
+            if ppm && z == 0 {
+                body.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+            }
+            body.extend_from_slice(&headers[from..to]);
+            starts.push(at + segments.len());
+            segment(&mut segments, code, &body);
+            from = to;
+        }
+        let body = [0x11, 0x22, 0x33, 0x44];
+        if ppm {
+            b.extend_from_slice(&segments);
+            tile_part(&mut b, 0, 1, &[], &body, 0);
+        } else {
+            tile_part(&mut b, 0, 1, &segments, &body, 0);
+        }
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        (b, starts)
+    }
+
+    /// Every PPM or PPT marker segment ends with a completed packet header
+    /// (T.800 A.7.4, A.7.5), its EPH marker with it (B.10): each that ends
+    /// inside one is warned of, by where it starts, and the header is read
+    /// across its end all the same. Segments that end between headers
+    /// warn of nothing.
+    #[test]
+    fn packed_segments_end_with_whole_headers() {
+        for ppm in [true, false] {
+            for (eph, cuts, cut) in [
+                (false, &[][..], &[][..]),
+                // Between the headers.
+                (false, &[2], &[]),
+                (true, &[4], &[]),
+                // Inside the first header, or between it and its EPH
+                // marker, or inside that.
+                (false, &[1], &[0]),
+                (true, &[1], &[0]),
+                (true, &[2], &[0]),
+                (true, &[3], &[0]),
+                // A segment of the header's middle alone ends inside it
+                // too; the one after ends where the header does.
+                (true, &[1, 3], &[0, 1]),
+                (true, &[1, 4, 5], &[0, 2]),
+            ] {
+                let (b, starts) = packed_in_segments(ppm, eph, cuts);
+                let code = if ppm { 0xFF60 } else { 0xFF61 };
+                let warnings: Vec<_> = cut
+                    .iter()
+                    .map(|&i: &usize| Warning::PackedHeaderSplit {
+                        code,
+                        offset: starts[i],
+                    })
+                    .collect();
+                let what = format!("PPM {ppm}, EPH {eph}, cut after {cuts:?}");
+                let body = b.len() - 6;
+                assert_eq!(fresh(&b), (vec![(body, 4, 1, 0)], warnings), "{what}");
+            }
+        }
+    }
+
+    /// Strict mode fails on a packed segment that ends inside a packet
+    /// header, as a decode reads it, though the codestream's headers parse;
+    /// lenient mode decodes it as it would the headers whole.
+    #[test]
+    fn a_packed_segment_cut_inside_a_header_fails_strict_mode() {
+        use crate::{Codestream, DecodeRequest, Decoder, Error, Mode};
+        for ppm in [true, false] {
+            let (whole, _) = packed_in_segments(ppm, true, &[]);
+            let (split, starts) = packed_in_segments(ppm, true, &[2]);
+            let want = Warning::PackedHeaderSplit {
+                code: if ppm { 0xFF60 } else { 0xFF61 },
+                offset: starts[0],
+            };
+            let decode = |data: &[u8], mode| {
+                let cs = Codestream::parse(data, mode)?;
+                assert_eq!(cs.warnings(), []);
+                Decoder::new().decode(&cs, data, &DecodeRequest::new())
+            };
+            assert_eq!(
+                decode(&split, Mode::Strict).err(),
+                Some(Error::Strict(want.clone())),
+                "PPM {ppm}"
+            );
+            let lenient = decode(&split, Mode::Lenient).unwrap();
+            assert_eq!(lenient.warnings(), [want], "PPM {ppm}");
+            let image = decode(&whole, Mode::Strict).unwrap();
+            assert_eq!(lenient.as_u8(), image.as_u8(), "PPM {ppm}");
+        }
     }
 
     /// An SOP marker segment the data cuts short is truncation: the packet

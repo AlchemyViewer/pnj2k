@@ -350,7 +350,15 @@ In lenient mode:
   tile-part, and a tile-part with Nppm 0 holds no packets. PPM segments
   that end before the last of those Nppm's bytes, or, in a codestream
   whole, hold bytes past them, are `Warning::BadSegmentLength`; each
-  tile-part takes what they hold of its headers. A tile's PPT
+  tile-part takes what they hold of its headers. A.7.4 and A.7.5 end
+  each PPM and PPT segment with a completed packet header, and B.10
+  keeps an EPH marker with its header. A segment that ends inside a
+  header, or between one and its EPH marker, or a PPM segment that ends
+  inside a tile-part's Nppm, is read across all the same
+  (`Warning::PackedHeaderSplit`, which names the segment). An Nppm's
+  split is found as the codestream is parsed, a header's as packets are
+  read, so for those a decode reads. A PPM segment may end between a
+  tile-part's Nppm and its first header. A tile's PPT
   segments are read in the order of the tile-parts whose headers hold
   them, then by Zppt within each header (A.7.5). Packed headers that end
   inside a packet's header, or PPT bodies past the last tile-part's data,

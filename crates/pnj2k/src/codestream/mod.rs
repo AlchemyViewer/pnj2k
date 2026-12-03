@@ -43,6 +43,9 @@
 //!   decoded all the same. So is an HTJ2K codestream that breaks a
 //!   restriction of T.814 Annex A a parse can see, an RGN shift past 37
 //!   ([`Warning::HtRestriction`]).
+//! - A PPM marker segment that ends inside a tile-part's Nppm, which A.7.4
+//!   does not allow, is read across ([`Warning::PackedHeaderSplit`]); one
+//!   that ends inside a packet header is found as the packets are read.
 
 pub(crate) mod jp2;
 mod markers;
@@ -61,6 +64,7 @@ use fearless_simd::prelude::*;
 use fearless_simd::{Level, dispatch, u8x64};
 
 pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution};
+pub(crate) use markers::{PPM, PPT};
 pub(crate) use params::{CodingParams, CompList};
 pub use probe::{Info, probe, probe_with_limits};
 pub(crate) use segments::{
@@ -75,8 +79,8 @@ use crate::tier2::Packets;
 use crate::tile::TileParams;
 use crate::{Error, Limits, Mode, Warning, limits};
 use markers::{
-    CAP, COC, COD, COM, CPF, CRG, EOC, PLT, POC, PPM, PPT, PRF, QCC, QCD, RGN, SIZ, SOC, SOD, SOT,
-    TLM, defined_by, is_lengthless, is_main_header_segment, is_part1, is_tile_part_segment,
+    CAP, COC, COD, COM, CPF, CRG, EOC, PLT, POC, PRF, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
+    defined_by, is_lengthless, is_main_header_segment, is_part1, is_tile_part_segment,
     part2_capability, valid_in_main_header, valid_in_tile_part_header,
 };
 use params::Resolver;
@@ -183,9 +187,10 @@ pub struct Codestream {
     pub(crate) main_params: TileParams,
     pub(crate) tiles: Few<Option<Box<Tile>>>,
     pub(crate) tile_parts: Few<TilePart>,
-    /// Whether the main header holds PPM marker segments, which then hold
-    /// every packet header.
-    pub(crate) ppm: bool,
+    /// The main header's PPM marker segments, which then hold every packet
+    /// header: where each one's packet headers lie in the data, in the
+    /// order of their index (Zppm). None where it holds none.
+    pub(crate) ppm: Vec<Range<usize>>,
     pub(crate) mode: Mode,
     pub(crate) limits: Limits,
     warnings: Few<Warning>,
@@ -783,12 +788,12 @@ impl Codestream {
     ///   they are the main header's; and
     /// - the parse warned of nothing but data that ends before the
     ///   codestream does or goes on past its end, tile-parts out of order,
-    ///   and what the profile and HT declarations promise. So it read the
-    ///   main header from its own bytes alone: every marker segment ends
-    ///   where its length says and holds what its marker allows, and the
-    ///   header ends where an SOT marker begins. A warning that says
-    ///   otherwise comes before any of those, so that it is among the
-    ///   warnings kept.
+    ///   what the profile and HT declarations promise, and an Nppm a PPM
+    ///   segment's end splits. So it read the main header from its own
+    ///   bytes alone: every marker segment ends where its length says and
+    ///   holds what its marker allows, and the header ends where an SOT
+    ///   marker begins. A warning that says otherwise comes before any of
+    ///   those, so that it is among the warnings kept.
     ///
     /// `None` otherwise, where a decoder works the estimate out each time.
     pub(crate) fn estimate_end(&self) -> Option<usize> {
@@ -802,6 +807,7 @@ impl Codestream {
                     | Warning::ProfileRestriction { .. }
                     | Warning::HtRestriction { .. }
                     | Warning::HtNotDeclared
+                    | Warning::PackedHeaderSplit { .. }
             )
         };
         let tile = self.tiles.first()?.as_deref()?;
@@ -1381,7 +1387,7 @@ impl<'a> Parser<'a> {
             cod,
             tiles: rest.tiles,
             tile_parts: rest.tile_parts,
-            ppm: !self.ppm.is_empty(),
+            ppm: self.ppm.into_iter().map(|(_, r)| r).collect(),
             mode: self.w.mode(),
             limits: self.limits,
             comments: self.comments,
@@ -1566,10 +1572,19 @@ impl<'a> Parser<'a> {
             // codestream whole none more.
             let mut short = false;
             for &made in &self.sots {
-                let Some(n) = cursor.u32() else {
+                let Some((n, split)) = cursor.u32() else {
                     short = true;
                     break;
                 };
+                // A segment that ends inside an Nppm does not end with a
+                // completed packet header; the next carries on only the
+                // packet headers (A.7.4).
+                if let Some(start) = split {
+                    self.w.push(Warning::PackedHeaderSplit {
+                        code: PPM,
+                        offset: start - 5,
+                    })?;
+                }
                 let chunk = cursor.take(n as usize);
                 short |= chunk.iter().map(ExactSizeIterator::len).sum::<usize>() < n as usize;
                 if let Some(i) = made {
@@ -2179,12 +2194,18 @@ impl<'a> Chunks<'a> {
         }
     }
 
-    fn u32(&mut self) -> Option<u32> {
+    /// The next four bytes as a big-endian number, and, where a range ends
+    /// among them, where the range their first lies in starts.
+    fn u32(&mut self) -> Option<(u32, Option<usize>)> {
         let mut v = 0u32;
+        let mut first = None;
         for _ in 0..4 {
             v = v << 8 | u32::from(self.byte()?);
+            // The range the byte came from.
+            first.get_or_insert(self.index);
         }
-        Some(v)
+        let split = first.filter(|&i| i != self.index);
+        Some((v, split.map(|i| self.ranges[i].start)))
     }
 
     /// Whether no byte remains.

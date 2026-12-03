@@ -376,6 +376,44 @@ fn ppm_bytes_past_or_short_of_the_nppm_are_reported() {
     assert_eq!(lenient(cut).warnings(), [Warning::Truncated]);
 }
 
+/// Every PPM segment ends with a completed packet header (T.800 A.7.4),
+/// and the next carries on only a tile-part's packet headers: a segment
+/// that ends inside an Nppm is reported, by where it starts, and the Nppm
+/// read across its end. One that ends before or after an Nppm is not.
+/// Each tile-part takes the same headers wherever the series is cut.
+#[test]
+fn a_ppm_segment_ending_inside_an_nppm_is_reported() {
+    // Each tile-part's Nppm and its one byte of packet headers.
+    let series = [0, 0, 0, 1, 0xAA, 0, 0, 0, 1, 0xBB];
+    for cut in 1..series.len() {
+        let mut b = main_header(2);
+        let at = b.len();
+        seg(&mut b, PPM, &[&[0], &series[..cut]].concat());
+        seg(&mut b, PPM, &[&[1], &series[cut..]].concat());
+        let parts = [tile_part(0, &[], &[1], None), tile_part(1, &[], &[2], None)];
+        let b = eoc([b, parts.concat()].concat());
+        let cs = lenient(&b);
+        let split = Warning::PackedHeaderSplit {
+            code: PPM,
+            offset: at,
+        };
+        let inside = matches!(cut, 1..=3 | 6..=8);
+        let expected: &[Warning] = if inside {
+            std::slice::from_ref(&split)
+        } else {
+            &[]
+        };
+        assert_eq!(cs.warnings(), expected, "cut after {cut}");
+        let bytes = |tp: &TilePart| -> Vec<u8> {
+            tp.ppm.iter().flat_map(|r| b[r.clone()].to_vec()).collect()
+        };
+        assert_eq!(bytes(&cs.tile_parts[0]), [0xAA], "cut after {cut}");
+        assert_eq!(bytes(&cs.tile_parts[1]), [0xBB], "cut after {cut}");
+        let strict = Codestream::parse(&b, Mode::Strict).err();
+        assert_eq!(strict, inside.then_some(Error::Strict(split)), "{cut}");
+    }
+}
+
 #[test]
 fn ppt_segments_are_ordered_by_index() {
     let mut header = Vec::new();
@@ -2112,7 +2150,7 @@ fn main_header_segments_in_a_tile_part_header_are_misplaced() {
         let want = Warning::MisplacedMarker { code, offset: at };
         let cs = lenient(&b);
         assert_eq!(cs.warnings(), std::slice::from_ref(&want), "{code:04X}");
-        assert!(!cs.ppm && cs.tile_parts[0].ppm.is_empty());
+        assert!(cs.ppm.is_empty() && cs.tile_parts[0].ppm.is_empty());
         assert_eq!(cs.tile_parts.len(), 1);
         assert_eq!(
             Codestream::parse(&b, Mode::Strict).unwrap_err(),
@@ -2351,7 +2389,12 @@ fn ppm_and_ppt_together_are_refused() {
         }
     );
     // Either alone is allowed.
-    assert!(strict(&codestream(1, &[BOTH[0], BOTH[1], ppm], &[])).ppm);
+    assert_eq!(
+        strict(&codestream(1, &[BOTH[0], BOTH[1], ppm], &[]))
+            .ppm
+            .len(),
+        1
+    );
     let cs = strict(&codestream(1, &BOTH, &[ppt]));
     assert_eq!(cs.tiles[0].as_ref().unwrap().ppt.len(), 1);
 }

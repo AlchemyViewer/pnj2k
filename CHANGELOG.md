@@ -115,6 +115,13 @@ as written.
 - `Mode::Lenient`, which works around truncation and damage and reports
   each workaround as a `Warning` (at most 256 distinct ones per parse or
   decode), and `Mode::Strict`, which fails at the first.
+- A PPM or PPT marker segment that does not end with a completed packet
+  header, as T.800 A.7.4 and A.7.5 have each one do, is read across all
+  the same and warned of (`Warning::PackedHeaderSplit`; in C,
+  `PNJ2K_WARNING_OTHER`, its message naming it), which strict mode fails
+  on: one that ends inside a packet header, or between one and its EPH
+  marker, as a decode reads the packet; one that ends inside a
+  tile-part's Nppm as the codestream is parsed.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or

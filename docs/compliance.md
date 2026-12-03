@@ -292,6 +292,38 @@ codestreams and JPH file, to OpenJPEG 2.5.4's samples; pnj2k and OpenJPH
 `tests/openjph.rs`); and the HTJ2K reference software decodes pnj2k's
 lossless encodes of several layers to the image.
 
+## Packed headers in strict mode
+
+T.800 A.7.4 and A.7.5 end every PPM and PPT marker segment with a
+completed packet header, A.7.4 letting the next segment carry on only a
+tile-part's packet headers, and B.10 keeps an EPH marker together with
+its header. Strict mode holds a codestream to that
+(`Warning::PackedHeaderSplit`, naming the segment), and lenient mode
+reads across the segment's end and warns. A PPM segment that ends inside
+a tile-part's Nppm fails the parse. A segment that ends inside a packet
+header, or between one and its EPH marker, fails the decode that reads
+the packet: it is found as packets are read, so a decode that stops
+short of the packet, or reads other tiles, does not look at its header.
+A PPM segment that ends between a tile-part's Nppm and its first header
+is read as it stands.
+
+The suite's codestreams of packed headers keep the rule, and pass in
+strict mode as the tables above say. Of those in several segments,
+`p1_05` holds its headers in 225 PPM segments, `p1_06` in a PPT segment
+in each of its 16 tile-parts' headers, and `ds1_ht_05_b11` in two PPM
+segments, the first, of 65,533 bytes (Lppm), ending between two
+headers; `p1_02`, `p1_03`, `ds1_ht_02_b11` and `_b12` and
+`ds1_ht_03_b11` and `_b12` hold theirs in one segment each.
+
+`packed_segments_end_with_whole_headers`, in
+`crates/pnj2k/src/tier2/mod.rs`, cuts the same two headers, under PPM and
+under PPT, inside the first, between it and its EPH marker, inside the
+marker, and between the headers;
+`a_packed_segment_cut_inside_a_header_fails_strict_mode` decodes such a
+cut in both modes; and `a_ppm_segment_ending_inside_an_nppm_is_reported`,
+in `crates/pnj2k/src/codestream/tests.rs`, cuts two tile-parts' PPM
+series after each of its bytes and parses each in both modes.
+
 ## Encoder
 
 The informative Annex D defines encoder compliance by successful decoding
