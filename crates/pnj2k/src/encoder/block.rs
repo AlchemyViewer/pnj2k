@@ -27,8 +27,9 @@
 //! encoder then codes the list. The list takes no branch on a sample: for a
 //! word, which samples the pass codes and the context each is coded in are
 //! worked out in the maps for all 64 at once, as bytes in a vector, and the
-//! bytes of the samples coded are closed up onto the list by a compress.
-//! The arithmetic encoder, coding a decision a byte, then runs on its own,
+//! bytes of the samples coded are closed up onto the list by a compress,
+//! or where the instruction set has none, by shuffles from a table. The
+//! arithmetic encoder, coding a decision a byte, then runs on its own,
 //! where finding the next sample had kept the encoder waiting.
 //!
 //! A sample's context is that of its neighbours as they are when it is
@@ -62,7 +63,7 @@
 //! no fraction bits and reconstruct exactly at the last plane.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, dispatch, mask8x16, mask8x64, mask32x16, u8x16, u8x64, u32x16, u64x8};
+use fearless_simd::{Level, dispatch, mask8x64, mask32x16, u8x16, u8x64, u32x16, u64x8};
 
 use super::mq::{self, MqEncoder, RawEncoder, Snapshot};
 use crate::codestream::block_style;
@@ -95,8 +96,9 @@ const MAP: usize = 1024;
 /// through a mask too.
 const LIST: usize = 1 << 14;
 
-/// A list's bytes: room for [`LIST`] and a compress's store past it.
-const ROOM: usize = LIST + 16;
+/// A list's bytes: room for [`LIST`] and a compress's store of 64 bytes
+/// past it.
+const ROOM: usize = LIST + 64;
 
 /// The contexts a pass codes in: the 19 of Table D.9, with room to take a
 /// decision's context from its byte on a list with no bounds check.
@@ -167,7 +169,7 @@ const NIBBLE_BYTES: [u8; 64] = {
 const ODD_COLUMNS: u64 = 0x1010_1010_1010_1010;
 
 /// The bytes a list may take past a pass's decisions: a compress stores
-/// 16 bytes where it closes up as few as none.
+/// 64 bytes where it closes up as few as none.
 const SLACK: usize = 64;
 
 /// Word `k` of a map.
@@ -485,10 +487,20 @@ fn bytes<S: Simd, const N: usize>(simd: S, base: u8, maps: [(u64, u8); N]) -> u8
 }
 
 /// Puts the bytes of `v` that `chosen` names, a bit each, onto `list` from
-/// `n`, in order, and moves `n` past them; `list` has 16 bytes of room
-/// beyond them.
+/// `n`, in order, and moves `n` past them; `list` has 64 bytes of room
+/// beyond them. Where the instruction set has a compress of 64 bytes, by
+/// one, which costs less than four of 16; otherwise 16 at a time
+/// ([`put16`]).
 #[inline(always)]
 fn put<S: Simd>(simd: S, list: &mut [u8; ROOM], n: &mut usize, v: u8x64<S>, chosen: u64) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if simd.level().as_avx512().is_some() {
+        let i = on(*n);
+        v.compress(mask8x64::from_bitmask(simd, chosen))
+            .store_slice(&mut list[i..i + 64]);
+        *n += chosen.count_ones() as usize;
+        return;
+    }
     let (low, high) = v.split();
     let (a, b) = low.split();
     let (c, d) = high.split();
@@ -498,15 +510,46 @@ fn put<S: Simd>(simd: S, list: &mut [u8; ROOM], n: &mut usize, v: u8x64<S>, chos
     put16(simd, list, n, d, chosen >> 48);
 }
 
-/// [`put`] of 16 bytes, by the low 16 bits of `chosen`.
+/// [`put`] of 16 bytes, by the low 16 bits of `chosen`, for instruction
+/// sets without a compress: eight bytes at a time by a shuffle from
+/// [`CLOSE`], each stored whole after those before it. A compress made of
+/// shuffles costs about twice as much, with a shuffle more to splice its
+/// halves and the bits of its mask put in a vector and taken back out.
 #[inline(always)]
 fn put16<S: Simd>(simd: S, list: &mut [u8; ROOM], n: &mut usize, v: u8x16<S>, chosen: u64) {
     let chosen = chosen & 0xFFFF;
+    let (low, high) = ((chosen & 0xFF) as usize, (chosen >> 8) as usize);
     let i = on(*n);
-    v.compress(mask8x16::from_bitmask(simd, chosen))
+    let places = u8x16::from_slice(simd, &CLOSE[8 * low..8 * low + 16]);
+    simd.swizzle_dyn_u8x16(v, places)
         .store_slice(&mut list[i..i + 16]);
-    *n += chosen.count_ones() as usize;
+    *n += low.count_ones() as usize;
+    let i = on(*n);
+    let places = u8x16::from_slice(simd, &CLOSE[8 * high..8 * high + 16]) + u8x16::splat(simd, 8);
+    simd.swizzle_dyn_u8x16(v, places)
+        .store_slice(&mut list[i..i + 16]);
+    *n += high.count_ones() as usize;
 }
+
+/// For each eight bits, the places of the lanes of eight that they name,
+/// one after another from the first: eight bytes each, and eight more for
+/// a load of 16 from the last.
+static CLOSE: [u8; 8 * 256 + 8] = {
+    let mut close = [0; 8 * 256 + 8];
+    let mut chosen = 0;
+    while chosen < 256 {
+        let (mut lane, mut to) = (0, 0);
+        while lane < 8 {
+            if chosen >> lane & 1 != 0 {
+                close[8 * chosen + to] = lane as u8;
+                to += 1;
+            }
+            lane += 1;
+        }
+        chosen += 1;
+    }
+    close
+};
 
 /// Puts `quiet` columns on `list` from `n`, as bytes of [`RUN`] or, for
 /// one alone, its decision, and moves `n` past them.
