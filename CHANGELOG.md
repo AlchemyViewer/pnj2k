@@ -402,6 +402,10 @@ as written.
 - A prefix of a codestream gives the layers it holds whole; one that
   holds none whole is refused as an `Error::InvalidRequest`, which says
   so.
+- A codestream with an RGN marker segment whose shift passes T.814
+  A.5's 37 is refused, the output copying every RGN segment: one in a
+  main header that every tile overrides with a shift within it among
+  them.
 - `Transcoder::on` spreads a transcode over the threads of an `Executor`,
   which `transcode` names as `decode` and `encode` do, with
   `ScopedThreads`. It gives a `Threaded` transcoder with the

@@ -605,6 +605,21 @@ pub(super) fn has_rgn(scan: &Scan) -> bool {
     scan.main_has(RGN) || scan.any_part_has(RGN)
 }
 
+/// The largest region-of-interest shift (SPrgn) of any RGN marker segment
+/// in the data, each of which the output copies, or 0 where there is none.
+/// SPrgn is a segment's last byte (T.800 A.6.3); a parse has checked its
+/// length.
+pub(super) fn widest_rgn(d: &[u8], scan: &Scan) -> u8 {
+    let parts = scan.parts.iter().flat_map(|p| &p.header);
+    scan.main
+        .iter()
+        .chain(parts)
+        .filter(|s| s.marker == RGN)
+        .map(|s| d[s.at.end - 1])
+        .max()
+        .unwrap_or(0)
+}
+
 /// Whether the main header holds a CAP marker segment: the input declares
 /// capabilities of other parts, which a transcode does not merge.
 pub(super) fn has_cap(scan: &Scan) -> bool {

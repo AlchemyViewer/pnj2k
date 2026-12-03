@@ -129,6 +129,10 @@ pub struct TranscodeReport {
     pub magnitude_bound: u8,
 }
 
+/// Why a codestream with an RGN marker segment of SPrgn past T.814 A.5's 37
+/// is refused.
+const ROI_PAST_37: &str = "a region-of-interest shift past 37, which HTJ2K does not allow";
+
 /// The values of B that Ccap15's low five bits can give (T.814 A.3.7).
 const MAGNITUDE_BOUNDS: [u8; 32] = {
     let mut b = [0; 32];
@@ -272,8 +276,10 @@ impl Transcoder {
     /// - [`Error::DataMismatch`] where `data` is not what `cs` was parsed
     ///   from.
     /// - [`Error::Unsupported`] for a JP2 file, an HTJ2K codestream, one
-    ///   with a CAP marker segment, a region-of-interest shift past T.814
-    ///   A.5's 37, a code-block of more bit-planes than the decoder holds,
+    ///   with a CAP marker segment, an RGN marker segment whose
+    ///   region-of-interest shift passes T.814 A.5's 37, one that tiles of
+    ///   their own override among them, a code-block of more bit-planes
+    ///   than the decoder holds,
     ///   and a PLM marker segment the transcoded packets' lengths outgrow.
     /// - [`Error::Strict`] for anything a lenient decode would work around:
     ///   a transcode copies only what it can read whole.
@@ -334,6 +340,12 @@ impl Transcoder {
             return Err(Error::Unsupported(
                 "a CAP marker segment: capabilities of other parts",
             ));
+        }
+        // Every RGN segment is copied, so each is held to T.814 A.5's 37,
+        // one a tile's own overrides among them; a tile's shift is checked
+        // again below, as the codestream gives it.
+        if markers::widest_rgn(data, scan) > 37 {
+            return Err(Error::Unsupported(ROI_PAST_37));
         }
         let held = if cs.truncated {
             match cs.reach(data)?.layers(0) {
@@ -408,9 +420,7 @@ impl Transcoder {
                 return Err(Error::Unsupported("an HTJ2K codestream"));
             }
             if p.comps.iter().any(|c| c.roi_shift > 37) {
-                return Err(Error::Unsupported(
-                    "a region-of-interest shift past 37, which HTJ2K does not allow",
-                ));
+                return Err(Error::Unsupported(ROI_PAST_37));
             }
             irreversible |= p.comps.iter().any(|c| !c.style.reversible);
             let rect = cs.siz.tile_rect(t);

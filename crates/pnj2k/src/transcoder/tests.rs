@@ -605,6 +605,68 @@ fn a_region_of_interest_transcodes_exactly() {
     assert_ne!(ccap15(&ht) & 1 << 12, 0, "Ccap15 says RGN");
 }
 
+/// T.814 A.5 holds every RGN marker segment to a shift of 37, and the
+/// output copies each: a main header's past it is refused though every
+/// tile overrides it with a shift of its own within it.
+#[test]
+fn an_rgn_past_37_is_refused_where_tiles_override_it() {
+    let params = EncodeParams::builder()
+        .roi(Roi::new().rect(10, 12, 30, 20))
+        .tiles(Tiles::new(48, 40))
+        .build()
+        .unwrap();
+    let bytes = encode(params, 80, 72, 3, 3);
+    let mut a = take_apart(&bytes);
+    let rgns: Vec<Vec<u8>> = a
+        .main
+        .iter()
+        .filter(|s| marker_of(s) == 0xFF5E)
+        .cloned()
+        .collect();
+    assert!(!rgns.is_empty(), "an RGN marker segment");
+    assert!(rgns.iter().all(|s| s[s.len() - 1] <= 37));
+    // Each tile's first tile-part takes the main header's segments, and
+    // the main header's shifts go past 37.
+    let mut seen = Vec::new();
+    for p in &mut a.parts {
+        if !seen.contains(&p.tile) {
+            seen.push(p.tile);
+            p.header.splice(0..0, rgns.iter().cloned());
+        }
+    }
+    assert_eq!(seen.len(), 4);
+    for s in &mut a.main {
+        if marker_of(s) == 0xFF5E {
+            *s.last_mut().unwrap() = 40;
+        }
+    }
+    let overridden = put_together(&a);
+    let cs = Codestream::parse(&overridden, Mode::Strict).unwrap();
+    assert!(cs.warnings().is_empty(), "{:?}", cs.warnings());
+    assert!(
+        planes(&overridden, 1) == planes(&bytes, 1),
+        "the tiles' shifts decode as the main header's did"
+    );
+    for form in FORMS {
+        let e = transcode(&overridden, TranscodeParams::new().layers(form)).unwrap_err();
+        assert!(matches!(e, Error::Unsupported(_)), "{form:?}: {e:?}");
+    }
+    // A tile-part's segment past 37 is refused as well.
+    let mut a = take_apart(&bytes);
+    a.parts[0].header.splice(0..0, rgns.iter().cloned());
+    for s in &mut a.parts[0].header {
+        if marker_of(s) == 0xFF5E {
+            *s.last_mut().unwrap() = 38;
+        }
+    }
+    let past = put_together(&a);
+    Codestream::parse(&past, Mode::Strict).unwrap();
+    assert!(matches!(
+        transcode(&past, TranscodeParams::new()),
+        Err(Error::Unsupported(_))
+    ));
+}
+
 /// Twelve-bit samples take more bit-planes than a bound of 8 allows: the
 /// last passes go, as few as hold each cleanup pass to it, and CAP says 8.
 #[test]
