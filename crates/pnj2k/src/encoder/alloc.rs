@@ -81,7 +81,7 @@ use super::params::{EncodeParams, HtSets, Markers};
 use super::write::{self, Header};
 use super::{Coded, Target, log_slope, slope_of};
 use crate::Error;
-use crate::codestream::block_style::HT;
+use crate::codestream::block_style::{BYPASS, HT, TERMALL};
 use crate::tier2::segment_end;
 use std::ops::Range;
 
@@ -1415,109 +1415,21 @@ impl Allocator {
                             continue;
                         }
                     }
-                    let mut new = u32::from(new);
-                    let mut bytes = len.wrapping_sub(sent.len);
-                    let data = coded.blocks[g].data;
-                    // The contribution's codeword segments: where passes
-                    // end segments of their own (B.10.7.2), each it reaches
-                    // into has a length of its own, else it has one.
-                    pieces.clear();
-                    let terminated = crate::codestream::block_style::BYPASS
-                        | crate::codestream::block_style::TERMALL;
-                    if band.style & HT != 0 {
-                        // The HT set the point lies in: its cleanup pass, a
-                        // segment of its own, and the refinement passes
-                        // kept of it, which share one (T.814 B.2).
-                        let place = |passes: u8| {
-                            let cut = u32::from(passes) - 1;
-                            (cut / 3, cut % 3)
-                        };
-                        let (set, refinements) = place(passes);
-                        let at = coded.blocks[g].lens as usize + SET_VALUES * set as usize;
-                        let v = &coded.lens[at..at + SET_VALUES];
-                        let cleanup = data + v[0] as usize;
-                        // The set's refinement segment: of both passes, which
-                        // follows that of the first alone, or of the first.
-                        let (both, alone) = ((v[1] + v[2], v[3]), (v[1], v[2]));
-                        let mut piece = |passes: u32, (from, size): (u32, u32)| {
-                            let from = cleanup + from as usize;
-                            pieces.push((passes, size));
-                            if commit {
-                                spans.push((from, from + size as usize));
-                            }
-                        };
-                        let whole = |piece: &mut dyn FnMut(u32, (u32, u32)), before: u32| {
-                            piece(before + 1, (0, v[1]));
-                            match refinements {
-                                0 => {}
-                                1 => piece(1, alone),
-                                _ => piece(2, both),
-                            }
-                        };
-                        if sent.passes == 0 {
-                            // The block's first contribution. The sets
-                            // before it are bit-planes skipped: counted
-                            // with the zero bit-planes, or placeholder
-                            // passes, which go with the cleanup pass in
-                            // its segment.
-                            let before = if placeholders { 3 * set } else { 0 };
-                            whole(&mut piece, before);
-                            new = before + 1 + refinements;
-                        } else {
-                            let (was, had) = place(sent.passes);
-                            if was == set {
-                                // The refinement passes the set lacks. The
-                                // second, after the first in an earlier
-                                // packet, is a codeword segment of its own
-                                // bytes, which follow the segment of both.
-                                match had {
-                                    0 if refinements == 1 => piece(1, alone),
-                                    0 => piece(2, both),
-                                    _ => piece(1, (both.0 + both.1, v[4])),
-                                }
-                            } else {
-                                // Another set, whole: after what is left of
-                                // the last set's refinement segment, and
-                                // the sets between, all of no bytes (B.3).
-                                drop(piece);
-                                if had < 2 {
-                                    pieces.push((2 - had, 0));
-                                }
-                                for _ in was + 1..set {
-                                    pieces.extend([(1, 0), (2, 0)]);
-                                }
-                                let mut piece = |passes: u32, (from, size): (u32, u32)| {
-                                    let from = cleanup + from as usize;
-                                    pieces.push((passes, size));
-                                    if commit {
-                                        spans.push((from, from + size as usize));
-                                    }
-                                };
-                                whole(&mut piece, 0);
-                            }
-                        }
-                        bytes = pieces.iter().map(|p| p.1).sum();
-                    } else if band.style & terminated != 0 {
-                        let lens = &coded.lens[coded.blocks[g].lens as usize..];
-                        let (mut done, mut at) = (u32::from(sent.passes), sent.len);
-                        while done < u32::from(passes) {
-                            let end = segment_end(band.style, done);
-                            let take = (u32::from(passes) - done).min(end - done);
-                            done += take;
-                            let to = lens[done as usize - 1];
-                            pieces.push((take, to - at));
-                            at = to;
-                        }
-                        assert_eq!(
-                            at, len,
-                            "a block's codeword segments end at byte {at} of the {len} its passes take"
-                        );
+                    let block = &coded.blocks[g];
+                    let lens = if band.style & (HT | SEGMENTED) == 0 {
+                        &[]
                     } else {
-                        pieces.push((new, bytes));
-                    }
-                    if commit && band.style & HT == 0 {
-                        spans.push((data + sent.len as usize, data + len as usize));
-                    }
+                        &coded.lens[block.lens as usize..]
+                    };
+                    let (new, bytes) = codeword_segments(
+                        band.style,
+                        placeholders,
+                        lens,
+                        (sent.passes, sent.len),
+                        (passes, len),
+                        pieces,
+                        commit.then_some((&mut *spans, block.data)),
+                    );
                     bits.passes(new);
                     // Each length takes Lblock + floor(log2 passes) bits
                     // (B-19). One Lblock serves every segment, raised once
@@ -1713,6 +1625,124 @@ fn sets_of<'a>(
     })
 }
 
+/// The code-block styles whose passes end codeword segments of their own
+/// (T.800 Table D.9).
+const SEGMENTED: u8 = BYPASS | TERMALL;
+
+/// The codeword segments a code-block's contribution to a packet reaches
+/// into, onto `pieces`, each as the passes the contribution adds to it and
+/// their bytes, a length in the packet's header for each (T.800 B.10.7.2);
+/// and, where `spans` gives a list and where the block's codeword starts in
+/// [`Coded::data`], the codeword bytes the packet's body takes, onto the
+/// list. Gives the passes the header counts and the bytes the body takes.
+///
+/// The block, of code-block style `style`, was sent `sent` passes of `had`
+/// bytes, and takes `passes` passes of `len` bytes, each from its
+/// codeword's first byte as its hull's points count them. `lens` is the
+/// block's in [`Coded::lens`]: for an HT block each of its sets'
+/// [`SET_VALUES`], and for a block of a [`SEGMENTED`] style each pass's
+/// length.
+///
+/// A T.800 contribution is one segment, or where passes end segments of
+/// their own, a piece of each it reaches into, as [`segment_end`] splits
+/// them. An HT contribution writes the set its last pass lies in: its
+/// cleanup pass, a segment of its own, and the refinement passes kept of
+/// it, which share one (T.814 B.2), the second of them a segment of its
+/// own where the first was sent before. A block's first contribution
+/// counts the sets before its own with its zero bit-planes, or gives them
+/// as `placeholders`, passes that go with the cleanup pass in its segment
+/// (T.814 B.3). A later one that writes another set first ends the last
+/// set's refinement segment and gives the sets between, in segments of no
+/// bytes.
+fn codeword_segments(
+    style: u8,
+    placeholders: bool,
+    lens: &[u32],
+    (sent, had): (u8, u32),
+    (passes, len): (u8, u32),
+    pieces: &mut Vec<(u32, u32)>,
+    mut spans: Option<(&mut Vec<(usize, usize)>, usize)>,
+) -> (u32, u32) {
+    pieces.clear();
+    if style & HT == 0 {
+        if style & SEGMENTED == 0 {
+            pieces.push((u32::from(passes - sent), len - had));
+        } else {
+            let (mut done, mut at) = (u32::from(sent), had);
+            while done < u32::from(passes) {
+                let end = segment_end(style, done);
+                let take = (u32::from(passes) - done).min(end - done);
+                done += take;
+                let to = lens[done as usize - 1];
+                pieces.push((take, to - at));
+                at = to;
+            }
+            assert_eq!(
+                at, len,
+                "a block's codeword segments end at byte {at} of the {len} its passes take"
+            );
+        }
+        if let Some((spans, data)) = spans {
+            spans.push((data + had as usize, data + len as usize));
+        }
+        return (u32::from(passes - sent), len - had);
+    }
+    // The set a point lies in, and the refinement passes it keeps of it.
+    let place = |passes: u8| {
+        let cut = u32::from(passes) - 1;
+        (cut / 3, cut % 3)
+    };
+    let (set, refinements) = place(passes);
+    let v = &lens[SET_VALUES * set as usize..][..SET_VALUES];
+    // The set's segments, as their bytes from its cleanup segment's start:
+    // the cleanup segment; the refinement segment of the first refinement
+    // pass alone, then that of both, then that of the second alone.
+    let cleanup = (0, v[1]);
+    let (alone, both) = ((v[1], v[2]), (v[1] + v[2], v[3]));
+    let second = (both.0 + both.1, v[4]);
+    let mut piece = |pieces: &mut Vec<(u32, u32)>, n: u32, (from, size): (u32, u32)| {
+        pieces.push((n, size));
+        if let Some((spans, data)) = &mut spans {
+            let from = *data + (v[0] + from) as usize;
+            spans.push((from, from + size as usize));
+        }
+    };
+    // Where the contribution writes the set whole, the passes before its
+    // cleanup pass in that pass's segment.
+    let whole = if sent == 0 {
+        Some(if placeholders { 3 * set } else { 0 })
+    } else {
+        let (was, kept) = place(sent);
+        if was == set {
+            match kept {
+                0 if refinements == 1 => piece(pieces, 1, alone),
+                0 => piece(pieces, 2, both),
+                _ => piece(pieces, 1, second),
+            }
+            None
+        } else {
+            if kept < 2 {
+                pieces.push((2 - kept, 0));
+            }
+            for _ in was + 1..set {
+                pieces.extend([(1, 0), (2, 0)]);
+            }
+            Some(0)
+        }
+    };
+    if let Some(before) = whole {
+        piece(pieces, before + 1, cleanup);
+        match refinements {
+            0 => {}
+            1 => piece(pieces, 1, alone),
+            _ => piece(pieces, 2, both),
+        }
+    }
+    pieces
+        .iter()
+        .fold((0, 0), |(n, bytes), &(p, b)| (n + p, bytes + b))
+}
+
 /// How many points of `points` a block that was sent `sent` passes holds.
 fn held(points: &[super::Point], sent: u8) -> usize {
     points
@@ -1902,6 +1932,179 @@ mod tests {
                 for len in [0, 1, 7, 1000, u32::MAX] {
                     turns_at_flip(r, scale, len).unwrap();
                 }
+            }
+        }
+    }
+
+    /// Whether each of `pieces` lies within one codeword segment, as
+    /// [`segment_end`] gives them for passes counted from `from`, and ends
+    /// where its segment does or at the contribution's end, `to`.
+    fn split_as_segments(style: u8, from: u32, to: u32, pieces: &[(u32, u32)]) -> bool {
+        let mut q = from;
+        for &(n, _) in pieces {
+            let end = segment_end(style, q);
+            if n == 0 || (q..q + n).any(|p| segment_end(style, p) != end) {
+                return false;
+            }
+            q += n;
+            if q != end.min(to) {
+                return false;
+            }
+        }
+        q == to
+    }
+
+    /// A T.800 code-block's contribution is one codeword segment, or where
+    /// its passes end segments of their own, a piece of each segment it
+    /// reaches into as the decoder splits them, each of the bytes its
+    /// passes take, the body taking the codeword bytes between the two
+    /// ends: from every pass sent to every later one, under every style.
+    #[test]
+    fn a_contribution_is_split_as_its_codeword_segments() {
+        // Each pass's length from the codeword's start, 3 to 9 bytes a pass.
+        let lens: Vec<u32> = (1..=40u32)
+            .scan(0, |at, p| {
+                *at += 3 + p * 5 % 7;
+                Some(*at)
+            })
+            .collect();
+        let (mut pieces, mut spans) = (Vec::new(), Vec::new());
+        for style in [0, BYPASS, TERMALL, BYPASS | TERMALL] {
+            for sent in 0..40u8 {
+                for passes in sent + 1..=40 {
+                    let at = |p: u8| if p == 0 { 0 } else { lens[usize::from(p) - 1] };
+                    let (had, len) = (at(sent), at(passes));
+                    spans.clear();
+                    let taken = codeword_segments(
+                        style,
+                        false,
+                        if style == 0 { &[] } else { &lens },
+                        (sent, had),
+                        (passes, len),
+                        &mut pieces,
+                        Some((&mut spans, 1000)),
+                    );
+                    let whole = (u32::from(passes - sent), len - had);
+                    let place = format!("style {style:#x}, {sent} to {passes}: {pieces:?}");
+                    assert_eq!(taken, whole, "{place}");
+                    if style == 0 {
+                        assert_eq!(pieces, [whole], "{place}");
+                    } else {
+                        let from = u32::from(sent);
+                        assert!(
+                            split_as_segments(style, from, u32::from(passes), &pieces),
+                            "{place}"
+                        );
+                        let mut p = sent;
+                        for &(n, bytes) in &pieces {
+                            assert_eq!(bytes, at(p + n as u8) - at(p), "{place}");
+                            p += n as u8;
+                        }
+                    }
+                    assert_eq!(
+                        spans,
+                        [(1000 + had as usize, 1000 + len as usize)],
+                        "{place}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An HT code-block's contribution, after every contribution that
+    /// could come before it: the passes the header counts are those of the
+    /// sets it gives placeholder passes for and of what it adds, split as
+    /// the decoder splits them from the block's first cleanup pass on
+    /// (T.814 B.2), the passes of sets not written in segments of no bytes
+    /// (B.3); and the body takes, of the set written alone, as many bytes
+    /// as the segments say.
+    #[test]
+    fn an_ht_contribution_is_split_as_its_codeword_segments() {
+        let sets = 5u32;
+        // Each set's values: where it starts, then its cleanup segment's
+        // bytes, its refinement segments' of the first pass alone, of both,
+        // and of the second alone, which follow one another.
+        let mut lens = Vec::new();
+        let mut at = 0;
+        for s in 0..sets {
+            let v = [at, 20 + s, 3 + s, 7 + 2 * s, 5 + s];
+            at += v[1] + v[2] + v[3] + v[4];
+            lens.extend(v);
+        }
+        let set = |p: u8| (u32::from(p) - 1) / 3;
+        let range = |s: u32| {
+            let v = &lens[SET_VALUES * s as usize..][..SET_VALUES];
+            v[0] as usize..(v[0] + v[1] + v[2] + v[3] + v[4]) as usize
+        };
+        let most = 3 * sets as u8 - 2;
+        let (mut pieces, mut spans) = (Vec::new(), Vec::new());
+        // A contribution after the first, from `sent` passes to `passes`,
+        // whose first was of set `first`.
+        let mut check = |first: u32, sent: u8, passes: u8, placeholders: bool| {
+            spans.clear();
+            let (new, bytes) = codeword_segments(
+                HT,
+                placeholders,
+                &lens,
+                (sent, 0),
+                (passes, 0),
+                &mut pieces,
+                Some((&mut spans, 0)),
+            );
+            let place = format!("{sent} to {passes}, placeholders {placeholders}: {pieces:?}");
+            let sum = pieces.iter().fold((0, 0), |(n, b), &(p, l)| (n + p, b + l));
+            assert_eq!((new, bytes), sum, "{place}");
+            // Passes from the first cleanup pass the block was sent.
+            let skipped = if sent == 0 && placeholders {
+                3 * set(passes)
+            } else {
+                0
+            };
+            let from = if sent == 0 {
+                0
+            } else {
+                u32::from(sent) - 3 * first
+            };
+            let to = u32::from(passes) - 3 * first;
+            assert_eq!(new, to - from + skipped, "{place}");
+            let mut split = pieces.clone();
+            split[0].0 -= skipped;
+            assert!(split_as_segments(HT, from, to, &split), "{place}");
+            // The passes of sets not written are of no bytes. Those of the
+            // one written take its segments: the cleanup pass its own, the
+            // first refinement pass the one it has alone, both the one
+            // they share, and the second after the first the one it has
+            // alone; and the body holds those bytes.
+            let written = 3 * set(passes) - 3 * first;
+            let own = range(set(passes));
+            let v = &lens[SET_VALUES * set(passes) as usize..][..SET_VALUES];
+            let mut q = from;
+            let mut held = spans.iter();
+            for &(n, b) in &split {
+                if q < written {
+                    assert_eq!(b, 0, "{place}");
+                } else {
+                    let (a, z) = match (q % 3, n) {
+                        (0, 1) => (0, v[1]),
+                        (1, 1) => (v[1], v[1] + v[2]),
+                        (1, 2) => (v[1] + v[2], v[1] + v[2] + v[3]),
+                        (2, 1) => (v[1] + v[2] + v[3], v[1] + v[2] + v[3] + v[4]),
+                        other => panic!("{place}: {other:?} at {q}"),
+                    };
+                    let span = held.next().expect("a span for each segment written");
+                    let at = |x: u32| own.start + x as usize;
+                    assert_eq!((*span, b), ((at(a), at(z)), z - a), "{place}");
+                }
+                q += n;
+            }
+            assert!(held.next().is_none(), "{place}");
+        };
+        for first in 1..=most {
+            for placeholders in [false, true] {
+                check(set(first), 0, first, placeholders);
+            }
+            for passes in first + 1..=most {
+                check(set(first), first, passes, false);
             }
         }
     }
