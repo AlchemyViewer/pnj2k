@@ -1454,6 +1454,11 @@ struct Parser<'a> {
     counts: Vec<(u32, u8, usize)>,
     /// The main header's CAP marker segment, once read.
     cap: Option<segments::Cap>,
+    /// The latest place, in the order T.800 A.5.2, A.5.3 and T.814 A.6 put
+    /// them after SIZ, of the main header segments read so far: 0 for
+    /// none, then CAP, PRF and CPF, and 4 for any other Part 1 defines
+    /// ([`check_placement`](Self::check_placement)).
+    placed: u8,
     /// The CPF marker segment's corresponding profile (T.814 A.6).
     cpf: Option<u32>,
     /// The PRF marker segment's profile number (T.800 A.5.3), and the
@@ -1513,6 +1518,7 @@ impl<'a> Parser<'a> {
             parts_in_order: true,
             counts: Vec::new(),
             cap: None,
+            placed: 0,
             cpf: None,
             prf: None,
             rsiz: 0,
@@ -1862,6 +1868,13 @@ impl<'a> Parser<'a> {
             siz.rsiz & segments::RSIZ_HT != 0 && self.cap.is_some_and(|cap| cap.ccap15.is_some());
         if self.ht && !declared {
             self.w.push(Warning::HtNotDeclared)?;
+        } else if siz.rsiz & segments::RSIZ_HT != 0 && self.cap.is_none() {
+            // Bit 14 says the main header holds a CAP marker segment (T.800
+            // A.5.2, Table A.10).
+            self.w.push(Warning::InvalidSegment {
+                code: SIZ,
+                offset: self.start + 2,
+            })?;
         }
         let parsed = profile::Parsed {
             siz,
@@ -1890,6 +1903,7 @@ impl<'a> Parser<'a> {
         n: usize,
         main: &mut CodingParams,
     ) -> Result<(), Error> {
+        self.check_placement(code, pos)?;
         self.check_shortest(code, body, pos)?;
         match code {
             COD | COC | QCD | QCC | RGN | POC => self.coding_segment(code, body, pos, n, main)?,
@@ -1956,6 +1970,26 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Warns of a CAP, PRF or CPF marker segment at `pos` that comes after
+    /// a main header segment it should come before: CAP after SIZ and
+    /// before any other segment Part 1 defines (T.800 A.5.2), PRF after it
+    /// and before any other (A.5.3), and CPF after both and before any
+    /// other (T.814 A.6). It is read all the same.
+    fn check_placement(&mut self, code: u16, pos: usize) -> Result<(), Error> {
+        let place = match code {
+            CAP => 1,
+            PRF => 2,
+            CPF => 3,
+            _ => 4,
+        };
+        if place < self.placed {
+            self.w
+                .push(Warning::MisplacedMarker { code, offset: pos })?;
+        }
+        self.placed = self.placed.max(place);
         Ok(())
     }
 

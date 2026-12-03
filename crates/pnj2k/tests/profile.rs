@@ -22,7 +22,8 @@ struct Stream {
     style: u8,
     /// Each resolution's precinct size, where they are not maximal.
     precincts: Option<Vec<u8>>,
-    /// Marker segments the main header holds besides SIZ, COD and QCD.
+    /// Marker segments the main header holds besides SIZ, COD and QCD:
+    /// CAP, PRF and CPF before COD, the others after QCD.
     main: Vec<(u16, Vec<u8>)>,
     /// Marker segments tile 0's tile-part header holds.
     tile_header: Vec<(u16, Vec<u8>)>,
@@ -71,6 +72,12 @@ impl Stream {
             siz.extend_from_slice(&[7, dx, dy]);
         }
         segment(&mut b, 0xFF51, &siz);
+        // CAP, PRF and CPF come straight after SIZ (T.800 A.5.2, A.5.3,
+        // T.814 A.6), the others after COD and QCD.
+        let first = |code: u16| matches!(code, 0xFF50 | 0xFF56 | 0xFF59);
+        for (code, body) in self.main.iter().filter(|(c, _)| first(*c)) {
+            segment(&mut b, *code, body);
+        }
         let mut cod = vec![
             u8::from(self.precincts.is_some()),
             0,
@@ -90,7 +97,7 @@ impl Stream {
             .chain(std::iter::repeat_n(9 << 3, bands))
             .collect();
         segment(&mut b, 0xFF5C, &qcd);
-        for (code, body) in &self.main {
+        for (code, body) in self.main.iter().filter(|(c, _)| !first(*c)) {
             segment(&mut b, *code, body);
         }
         let tiles_x = (u64::from(x1 - tx0)).div_ceil(u64::from(tw)) as u16;

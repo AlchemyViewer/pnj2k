@@ -342,7 +342,14 @@ In lenient mode:
   QCC or RGN in a tile-part other than its tile's first, a main header
   segment in a tile-part header, or a second POC in one header (A.6.6
   allows one). An SOT or EOC marker in a tile-part header ends that header,
-  and the tile-part has no packet data.
+  and the tile-part has no packet data. A CAP, PRF or CPF marker segment
+  after a main header segment it should come before is warned of the same
+  way but read: CAP straight after SIZ (A.5.2), then PRF (A.5.3), then
+  CPF (T.814 A.6), before any other segment Part 1 defines. So is a
+  codestream whose Rsiz sets bit 14, which says the main header holds a
+  CAP marker segment (A.5.2), and which holds none
+  (`Warning::InvalidSegment`, naming SIZ), where HT code-blocks do not
+  make it `Warning::HtNotDeclared`.
 - **Repeated segments.** A second COD or QCD in one header is used in place
   of the first (`Warning::DuplicateSegment`). So is a second COC, QCC or
   RGN for one component in one header, of which A.6.2, A.6.5 and A.6.3

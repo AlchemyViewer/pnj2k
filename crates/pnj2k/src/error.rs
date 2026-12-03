@@ -230,7 +230,9 @@ pub enum Warning {
     /// header, holds a progression whose bounds T.800 Table A.32 does not
     /// allow: a start resolution past 32, an end resolution past 33 or not
     /// past its start, an end component not past its start, or no layer. It
-    /// gives the packets its bounds cover, if any.
+    /// gives the packets its bounds cover, if any. Or SIZ's Rsiz sets bit
+    /// 14, which says the main header holds a CAP marker segment (T.800
+    /// A.5.2, Table A.10), and it holds none; nothing else changes.
     InvalidSegment {
         /// The marker code.
         code: u16,
@@ -261,7 +263,10 @@ pub enum Warning {
     ///
     /// Also a PRF marker segment in a codestream whose Rsiz names a
     /// profile itself, which T.800 A.5.3 allows none: its number is left
-    /// unread.
+    /// unread. And a CAP, PRF or CPF marker segment after a main header
+    /// segment it should come before: CAP straight after SIZ (T.800 A.5.2),
+    /// then PRF (A.5.3), then CPF (T.814 A.6), before any other segment
+    /// Part 1 defines. It is read all the same.
     MisplacedMarker {
         /// The marker code.
         code: u16,

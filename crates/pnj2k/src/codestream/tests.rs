@@ -3299,6 +3299,84 @@ fn prf_gives_a_profile_number_past_rsiz() {
     assert_eq!(numbers(&b).0, Some(4101));
 }
 
+/// CAP comes straight after SIZ, PRF after it and CPF after both, before
+/// any other marker segment Part 1 defines (T.800 A.5.2, A.5.3, T.814
+/// A.6). One that comes after a segment it should come before is warned
+/// of and read all the same, and strict mode refuses it. Rsiz's bit 14
+/// says the main header holds a CAP (A.5.2, Table A.10): one that holds
+/// none is warned of.
+#[test]
+fn cap_prf_and_cpf_come_first_in_their_order() {
+    let cap: (u16, &[u8]) = (markers::CAP, &segments::cap_body(0));
+    let prf: (u16, &[u8]) = (markers::PRF, &[0, 9]);
+    let cpf: (u16, &[u8]) = (markers::CPF, &[0, 2]);
+    let com: (u16, &[u8]) = (COM, &[0, 1, b'h', b'i']);
+    // HT code-blocks of the 5/3, as Ccap15 0 declares them.
+    let cod: (u16, &[u8]) = (markers::COD, &[0, 0, 0, 1, 0, 1, 4, 4, 0x40, 1]);
+    let qcd: (u16, &[u8]) = (markers::QCD, &QCD);
+    let stream = |rsiz: u16, main: &[(u16, &[u8])]| {
+        let mut body = siz(8, 8, 8, 1);
+        body[..2].copy_from_slice(&rsiz.to_be_bytes());
+        codestream_of(&body, main, &[])
+    };
+    let at = |b: &[u8], code: u16| {
+        let marker = code.to_be_bytes();
+        b.windows(2).position(|w| w == marker).unwrap()
+    };
+    for main in [
+        &[cap, cod, qcd][..],
+        &[cap, prf, cod, qcd],
+        &[cap, cpf, cod, qcd],
+        &[cap, prf, cpf, com, cod, qcd],
+    ] {
+        let cs = strict(&stream(0x4FFF, main));
+        let info = cs.info();
+        let given = |segment: (u16, &[u8])| main.contains(&segment);
+        assert_eq!(info.profile_number.is_some(), given(prf), "{main:?}");
+        assert_eq!(info.corresponding_profile.is_some(), given(cpf), "{main:?}");
+    }
+    for (main, late) in [
+        (&[cod, cap, qcd][..], markers::CAP),
+        (&[com, cap, cod, qcd], markers::CAP),
+        (&[prf, cap, cod, qcd], markers::CAP),
+        (&[cpf, cap, cod, qcd], markers::CAP),
+        (&[cap, cpf, prf, cod, qcd], markers::PRF),
+        (&[cap, cod, prf, qcd], markers::PRF),
+        (&[cap, prf, qcd, cpf, cod], markers::CPF),
+    ] {
+        let b = stream(0x4FFF, main);
+        let misplaced = Warning::MisplacedMarker {
+            code: late,
+            offset: at(&b, late),
+        };
+        let cs = lenient(&b);
+        assert_eq!(cs.warnings(), std::slice::from_ref(&misplaced), "{main:?}");
+        // Read all the same: the HT code-blocks declared, the numbers
+        // given.
+        let info = cs.info();
+        assert_eq!(info.profile_number, main.contains(&prf).then_some(4104));
+        assert_eq!(info.corresponding_profile, main.contains(&cpf).then_some(1));
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(misplaced),
+            "{main:?}"
+        );
+    }
+    // Bit 14 with no CAP, and Part 1's code-blocks.
+    let b = stream(0x4000, &BOTH);
+    let missing = Warning::InvalidSegment {
+        code: SIZ,
+        offset: 2,
+    };
+    assert_eq!(lenient(&b).warnings(), std::slice::from_ref(&missing));
+    assert_eq!(
+        Codestream::parse(&b, Mode::Strict).unwrap_err(),
+        Error::Strict(missing)
+    );
+    // A CAP without bit 14, which may say nothing of it.
+    strict(&stream(0, &[cap, BOTH[0], BOTH[1]]));
+}
+
 /// Each capability T.801 Table A.2 gives a bit of Rsiz, 0 to 11, where
 /// bit 15 is set, with bit 14 or without.
 #[test]

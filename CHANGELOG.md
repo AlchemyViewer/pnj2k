@@ -222,6 +222,13 @@ as written.
   Part 11's; strict mode refuses it. Such a codestream was refused with
   `Error::Unsupported` in either mode. One whose SIZ flags a Part 2
   capability still is.
+- A CAP, PRF or CPF marker segment after a main header segment it should
+  come before (T.800 A.5.2, A.5.3, T.814 A.6: CAP straight after SIZ,
+  then PRF, then CPF, before any other) is warned of
+  (`Warning::MisplacedMarker`) and read all the same, and so is a
+  codestream whose Rsiz sets bit 14, which says it holds a CAP marker
+  segment, and holds none (`Warning::InvalidSegment`, naming SIZ); strict
+  mode fails on either.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or
