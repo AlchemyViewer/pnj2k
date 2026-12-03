@@ -518,6 +518,32 @@ and `sec_and_jpwl_marker_segments_are_unknown_and_name_their_parts`, in
 `crates/pnj2k/src/codestream/tests.rs`, put each code in a main header
 and in a tile-part header, and parse and decode each in both modes.
 
+## Packet data in strict mode
+
+Strict mode holds an SOP marker segment to Table A.40's length, 4
+(`Warning::BadSegmentLength`), and to its packet's number, counted from
+0 in the tile modulo 65,536 (A.8.1, `Warning::InvalidSegment`); lenient
+mode reads past either. Both modes warn of tile-part data that no
+packet of a codestream whole takes (B.11, `Warning::TrailingPacketData`):
+bytes after a tile-part's last packet that its length counts, and the
+data of a tile-part whose packets' headers PPM or PPT does not hold.
+Among the OpenJPEG data, `issue726.j2k`, written by OpenJPEG 1.2.0,
+holds such bytes and fails strict mode. B.10.7's "must not end in a
+0xFF", of the bytes a packet gives a code-block, is a "must", and is not
+held: OpenJPEG 1.x wrote such bytes (`j2k32.j2k` and the `orb-blue10`
+files), which decode as they stand.
+`strict_mode_holds_sop_segments_to_their_length_and_number` and
+`bytes_past_a_tiles_packets_are_warned_of`, in
+`crates/pnj2k/src/tier2/mod.rs`, read each case in both modes.
+
+Part 1 lets a code-block's zero bit-planes run to Mb and a region of
+interest's shift together, past 255 where the shift passes 218, and a
+length be written in any number of bits (B.10.7.1 NOTE 2): pnj2k reads
+zero bit-planes up to 292, the most any code-block codes, and lengths of
+any number of bits up to Lblock 65,535, those above the last 32 zero
+(`zero_bit_planes_run_past_255_under_a_region_shift`,
+`lengths_may_take_more_than_32_bits`).
+
 ## Encoder
 
 The informative Annex D defines encoder compliance by successful decoding
