@@ -328,6 +328,16 @@ impl<'a> DecodeRequest<'a> {
     ///   through its curves, and matrix, to XYZ under D50, whence the
     ///   linear Bradford adaptation to D65 and IEC 61966-2-1's matrix and
     ///   curve give sRGB (J.8.3).
+    /// - A JPH file's parameterised colour space (method 5, T.814 D.4.3)
+    ///   converts as Rec. ITU-T H.273's code points say, over the whole
+    ///   range or video's narrow one: ColourPrimaries 1, 4 to 9, 11, 12 and
+    ///   22, their white adapted to D65 by Bradford's method;
+    ///   TransferCharacteristics 1, 4 to 8, 11 and 13 to 15, undone to
+    ///   linear light, whence sRGB's curve; MatrixCoefficients 0, 1, 4 to
+    ///   7, 9 and 12. One channel, the one colour the channel definitions
+    ///   name or the image's one channel, is luma alone. sRGB by its code
+    ///   points (primaries 1 and transfer 13 over the whole range, of
+    ///   matrix 0 or one channel) is left as it is.
     /// - sRGB (16) and greyscale (17) are left as they are, as are the
     ///   channels of a raw codestream or of a JP2 file with no colour
     ///   specification.
@@ -344,8 +354,10 @@ impl<'a> DecodeRequest<'a> {
     /// The arithmetic is in `f64` and each pixel is rounded once, to the
     /// depth of the request's format or, without one, to 16 bits where a
     /// channel is deeper than 8 and to 8 otherwise. The decode fails with
-    /// [`Error::Unsupported`] for another enumerated space, an ICC profile
-    /// outside the restricted set, or one that also holds a transform by
+    /// [`Error::Unsupported`] for another enumerated space, other H.273
+    /// code points (high dynamic range and logarithmic transfers, constant
+    /// luminance, and those H.273 leaves unspecified or reserved), an ICC
+    /// profile outside the restricted set, or one that also holds a transform by
     /// lookup tables for rendering intent 0 (an A2B0, B2A0, D2B0 or B2D0
     /// tag), which colour management would take in place of its curves and
     /// matrix, a JPH file's of any class among them; [`Error::Invalid`]

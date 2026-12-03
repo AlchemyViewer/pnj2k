@@ -1,9 +1,10 @@
 //! JP2 boxes around a codestream. See T.800 Annex I.
 //!
-//! The decoder checks the file type box after the signature, if present,
-//! for the JP2 brand or compatibility with it. It reads colour and channel
-//! metadata from the header box and decodes the first contiguous codestream
-//! box. It skips other boxes.
+//! The decoder checks the first file type box, wherever it lies (one that
+//! does not follow the signature is warned of), for the JP2 or JPH brand,
+//! as its own or among those it is compatible with. It reads colour and
+//! channel metadata from the header box and decodes the first contiguous
+//! codestream box. It skips other boxes.
 
 use std::ops::Range;
 
@@ -72,7 +73,9 @@ pub struct Jp2Header {
     ///
     /// `None` where the file has no default display resolution box.
     pub display_resolution: Option<Resolution>,
-    /// The colour specification boxes of methods 1 and 2, in file order.
+    /// The colour specification boxes of the methods the reader knows, in
+    /// file order: 1 and 2, and in a JPH file 3 and 5 too (T.814 Table
+    /// D.1).
     ///
     /// A JP2 reader uses the first and ignores the rest (T.800 I.3.3), as
     /// [`DecodeRequest::srgb`](crate::DecodeRequest::srgb) does: a later box
@@ -106,7 +109,10 @@ pub enum Colour {
     /// An ICC profile, its bytes as the file holds them.
     ///
     /// A JP2 file holds a restricted one (method 2), and a JPH file any input
-    /// profile (method 3, T.814 D.4.2).
+    /// profile (method 3, T.814 D.4.2). The two are not told apart: a
+    /// profile is written as method 2 ([`Jp2::colour`](crate::jp2::Jp2::colour)),
+    /// and an encode refuses one outside the restricted set, a JPH file's
+    /// of another class among them.
     Icc(Vec<u8>),
     /// A JPH file's parameterised colour space (method 5, T.814 D.4.3).
     ///

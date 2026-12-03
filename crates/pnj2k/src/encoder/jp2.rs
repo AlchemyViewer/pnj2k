@@ -67,8 +67,9 @@ impl Jp2 {
         Self::default()
     }
 
-    /// The colour specification: an enumerated colour space or a restricted
-    /// ICC profile.
+    /// The colour specification: an enumerated colour space, a restricted
+    /// ICC profile, or in a JPH file, which an encode of HT code-blocks
+    /// writes, H.273's code points ([`Colour::Parameterised`], method 5).
     ///
     /// JP2 allows three enumerated spaces ([`Colour::SRGB`],
     /// [`Colour::GREYSCALE`], [`Colour::SYCC`]), each of unsigned colour
@@ -77,7 +78,9 @@ impl Jp2 {
     /// display profile, whose curves and matrix are its transform: one that
     /// also holds a transform by lookup tables for rendering intent 0 (an
     /// A2B0, B2A0, D2B0 or B2D0 tag), which colour management would take
-    /// instead, is refused.
+    /// instead, is refused. A profile is written as method 2, a JPH file's
+    /// too: one a JPH file read gave by method 3 is written so where it is
+    /// a restricted one, and refused where it is not.
     #[must_use]
     pub fn colour(mut self, colour: Colour) -> Self {
         self.colour = Some(colour);
