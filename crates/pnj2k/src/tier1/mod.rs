@@ -167,8 +167,21 @@ pub(crate) struct Block<'a> {
     /// bit-planes the packet header gave.
     pub(crate) planes: u32,
     /// Its contributions, in order: each that begins a codeword segment
-    /// says so.
+    /// says so. A segment holds no more passes than T.800 Tables D.8 and
+    /// D.9 give it ([`segment_end`](crate::tier2::segment_end)), as Tier-2
+    /// begins them, so that none holds both raw and arithmetic passes: a
+    /// decoder stops at the first pass of such a segment that its first
+    /// pass's coder does not code, which a debug build refuses.
     pub(crate) contributions: &'a [Contribution],
+}
+
+/// What a debug build says of pass `k`, where a block's segment holds it
+/// and passes of the other coder before it, against [`Block`]'s contract.
+#[cold]
+fn mixed(k: u32) -> String {
+    format!(
+        "pass {k} is in a codeword segment of raw and arithmetic passes, which T.800 Table D.9 ends before it"
+    )
 }
 
 /// A block's codeword segments: runs of contributions, each beginning
@@ -626,8 +639,12 @@ impl Decoder {
                         }
                     }
                     // A segment whose passes would need both coders cannot
-                    // be decoded past the first that needs the other.
-                    _ => break 'segments,
+                    // be decoded past the first that needs the other. No
+                    // block's contributions make one (see `Block`).
+                    _ => {
+                        debug_assert!(false, "{}", mixed(k));
+                        break 'segments;
+                    }
                 }
                 if blk.style & block_style::RESET != 0 {
                     cx = INITIAL;

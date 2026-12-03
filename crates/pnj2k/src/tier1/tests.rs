@@ -402,10 +402,46 @@ fn a_block_without_passes_is_zero() {
     assert_eq!(d.coefficient(4, 2), (0, false));
 }
 
+/// The contributions of `chunks`, each a count of passes and its bytes, as
+/// Tier-2 gives them under `style`: each beginning a codeword segment, or
+/// going on with the one before where T.800 Tables D.8 and D.9 have that
+/// one go on, and split where a segment ends inside it, its bytes all in
+/// its first piece.
+fn as_tier2_gives(style: u8, chunks: &[(u32, Vec<u8>)]) -> (Vec<u8>, Vec<Contribution>) {
+    use crate::tier2::segment_end;
+    let mut data = Vec::new();
+    let mut out = Vec::new();
+    // The next pass, and the first of the segment it would go on.
+    let (mut k, mut first) = (0, 0);
+    for (passes, bytes) in chunks {
+        let (mut start, mut len) = (data.len(), bytes.len());
+        data.extend_from_slice(bytes);
+        let mut left = *passes;
+        while left > 0 {
+            let new_segment = k == 0 || segment_end(style, first) <= k;
+            if new_segment {
+                first = k;
+            }
+            let take = left.min(segment_end(style, first) - k);
+            out.push(Contribution {
+                start,
+                len: len as u32,
+                passes: take as u16,
+                new_segment,
+                ..Contribution::default()
+            });
+            (start, len) = (start + len, 0);
+            (k, left) = (k + take, left - take);
+        }
+    }
+    (data, out)
+}
+
 proptest::proptest! {
-    /// Any bytes, under any code-block style, at any size and depth, decode
-    /// without panicking or reading outside the data, a block of more
-    /// bit-planes than [`MAX_PLANES`] to the planes it decodes.
+    /// Any bytes, under any code-block style, at any size and depth, in
+    /// contributions of any passes as Tier-2 gives them, decode without
+    /// panicking or reading outside the data, a block of more bit-planes
+    /// than [`MAX_PLANES`] to the planes it decodes.
     #[test]
     fn any_data_decodes_under_every_style(
         style in 0u8..0x40,
@@ -418,19 +454,7 @@ proptest::proptest! {
             0..6,
         ),
     ) {
-        let mut data = Vec::new();
-        let mut contributions = Vec::new();
-        for (passes, bytes) in chunks {
-            let start = data.len();
-            data.extend_from_slice(&bytes);
-            contributions.push(Contribution {
-                start,
-                len: bytes.len() as u32,
-                passes: passes as u16,
-                new_segment: true,
-                ..Contribution::default()
-            });
-        }
+        let (data, contributions) = as_tier2_gives(style, &chunks);
         let orient = [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh][orient];
         let mut d = Decoder::default();
         d.decode(&data, &Block { width, height, orient, style, planes, contributions: &contributions });
@@ -441,6 +465,52 @@ proptest::proptest! {
                 let (m, _) = d.coefficient(x, y);
                 proptest::prop_assert!(m < 1u64 << (decoded + 1));
             }
+        }
+    }
+}
+
+/// A codeword segment of raw and arithmetic passes, which Tier-2 never
+/// gives (see [`Block`]), stops a decoder at its first pass of the other
+/// coder, and a debug build refuses it: in the generic decoder, and in both
+/// of the specialised decoder's ways that take bypass, a block of groups
+/// and a lone sample.
+#[test]
+#[cfg(debug_assertions)]
+fn a_segment_of_raw_and_arithmetic_passes_fails_a_debug_build() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let data = [0x55u8; 64];
+    let piece = |start: usize, passes: u16| Contribution {
+        start,
+        len: 32,
+        passes,
+        new_segment: true,
+        ..Contribution::default()
+    };
+    // Passes 0 to 11 in one segment, of which 10 and 11 are raw; and the
+    // raw pair 10 and 11 with the cleanup 12 after them.
+    let arithmetic_first = [piece(0, 12)];
+    let raw_first = [piece(0, 10), piece(32, 3)];
+    for contributions in [&arithmetic_first[..], &raw_first[..]] {
+        for (side, generic) in [(8, true), (8, false), (1, false)] {
+            let blk = Block {
+                width: side,
+                height: side,
+                orient: Orient::Ll,
+                style: block_style::BYPASS,
+                planes: 8,
+                contributions,
+            };
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                let mut d = Decoder::default();
+                if generic {
+                    d.decode_generic(&data, &blk)
+                } else {
+                    d.decode(&data, &blk)
+                }
+            }));
+            let at = format!("{side}x{side}, generic {generic}, {contributions:?}");
+            let message = caught.expect_err(&at).downcast::<String>().unwrap();
+            assert!(message.contains("raw and arithmetic"), "{at}: {message}");
         }
     }
 }
@@ -612,6 +682,7 @@ fn sweep(
                     (false, true) => "routed to the specialised decoder",
                     (false, false) => "routed to the generic decoder",
                 };
+                let faults = (faults, Faults::default());
                 if let Some(e) = reference::differs(d, faults, &c, &want) {
                     failures.push(format!("{at}, cut after {n}, {name}: {e}"));
                     failed = true;

@@ -595,16 +595,16 @@ pub(crate) fn contributions(
 }
 
 /// Where the coefficients `decoder` holds of its last block differ from
-/// `want` ([`Coded::after`]), or its faults from none: the first sample that
-/// differs, or the faults.
+/// `want` ([`Coded::after`]), or its `faults` from those wanted: the faults,
+/// or the first sample that differs.
 pub(crate) fn differs(
     decoder: &Decoder,
-    faults: Faults,
+    (faults, wanted): (Faults, Faults),
     c: &Coefficients,
     want: &[u128],
 ) -> Option<String> {
-    if faults != Faults::default() {
-        return Some(format!("faults {faults:?}"));
+    if faults != wanted {
+        return Some(format!("faults {faults:?}, not {wanted:?}"));
     }
     let dropped = c.planes - c.planes.min(super::MAX_PLANES);
     if decoder.dropped_planes() != dropped {

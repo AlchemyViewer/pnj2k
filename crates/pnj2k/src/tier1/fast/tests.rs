@@ -858,6 +858,113 @@ proptest! {
     }
 }
 
+/// Shapes that each of this decoder's ways takes: a sample alone
+/// ([`lone`]); one, two and four columns, which without bypass take the
+/// column passes ([`column`]); narrow blocks of several stripes
+/// ([`Narrow`]); blocks of a few groups, whose passes run in place
+/// ([`IN_PLACE`]); and wider ones, a group at a time.
+const WAYS: [(usize, usize); 22] = [
+    (1, 1),
+    (1, 3),
+    (1, 4),
+    (1, 17),
+    (1, 64),
+    (2, 1),
+    (2, 9),
+    (2, 64),
+    (4, 2),
+    (4, 23),
+    (4, 64),
+    (3, 9),
+    (5, 64),
+    (8, 33),
+    (6, 5),
+    (9, 4),
+    (16, 16),
+    (13, 7),
+    (32, 8),
+    (17, 20),
+    (37, 23),
+    (64, 64),
+];
+
+/// Blocks the reference coded ([`reference`]) in each style this decoder
+/// takes and of each shape its ways take ([`WAYS`]) decode, at every level
+/// the host runs, to the coefficients the reference holds, cut after each
+/// pass (some of a large block's), their segments split between layers.
+/// Every way searches the segments it begins for a marker alike: with one
+/// put after a segment's bytes, each gives the same coefficients, the
+/// decoder reading the marker as it reads the 0xFF 0xFF it puts there
+/// itself (T.800 D.4.1), and a marker fault, as the generic decoder does.
+#[test]
+fn every_way_decodes_what_the_reference_coded() {
+    use crate::tier1::reference::{self, Coefficients, ORIENTS, Rng};
+    let (b, e) = (block_style::BYPASS, block_style::ERTERM);
+    let mut rng = Rng(0x7E57_F0A1_1A75_0001);
+    let mut decoders: Vec<Decoder> = levels().into_iter().map(Decoder::new).collect();
+    let mut failures = Vec::new();
+    for (w, h) in WAYS {
+        for style in [0, e, b, b | e] {
+            // Bypass codes raw passes from the eleventh, the fourth plane.
+            let least = if style & b != 0 { 5 } else { 1 };
+            let planes = least + rng.below(14 - u64::from(least)) as u32;
+            let orient = rng.pick(&ORIENTS);
+            let c = Coefficients::random(&mut rng, w, h, orient, planes);
+            let passes = 3 * planes - 2;
+            let coded = reference::encode(&c, style, passes);
+            let cuts = if w * h > 256 {
+                let mut v: Vec<u32> = (0..6)
+                    .map(|_| rng.below(u64::from(passes)))
+                    .map(|n| n as u32 + 1)
+                    .collect();
+                v.extend([10, 11, 12, passes].into_iter().filter(|&n| n <= passes));
+                v
+            } else {
+                (0..=passes).collect()
+            };
+            for n in cuts {
+                // A marker after the bytes of a segment among the first n
+                // passes', as often as not.
+                let mut marked = coded.clone();
+                let segments = coded.segments.iter().filter(|s| s.first < n).count();
+                let marker = segments > 0 && rng.below(2) == 0;
+                if marker {
+                    let s = rng.below(segments as u64) as usize;
+                    let code = 0x90 + rng.below(0x70) as u8;
+                    marked.segments[s].bytes.extend([0xFF, code]);
+                }
+                let (data, contributions) = reference::contributions(&marked, n, Some(&mut rng));
+                let blk = GenericBlock {
+                    width: w as u32,
+                    height: h as u32,
+                    orient,
+                    style,
+                    planes,
+                    contributions: &contributions,
+                };
+                let want = coded.after(n, planes, w * h);
+                let wanted = Faults {
+                    marker,
+                    ..Faults::default()
+                };
+                for d in &mut decoders {
+                    let faults = d.decode(&data, &blk);
+                    let at = format!(
+                        "{w}x{h} {orient:?}, style {style:#04x}, {planes} planes, cut after {n}, at {:?}",
+                        d.level
+                    );
+                    if !d.fast_used() {
+                        failures.push(format!("{at}: not decoded here"));
+                    } else if let Some(e) = reference::differs(d, (faults, wanted), &c, &want) {
+                        failures.push(format!("{at}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A map with the samples `at` of a 64 by 64 block set, each as its column
 /// and row in the block.
 fn map_of(at: &[(usize, usize)]) -> [u64; MAP] {

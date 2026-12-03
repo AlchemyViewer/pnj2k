@@ -135,8 +135,8 @@ use fearless_simd::{Level, dispatch, mask32x16, u8x16, u8x32, u16x8, u16x16, u32
 
 use super::mq::Raw;
 use super::{
-    CTX_MAG, CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, Kind, ZERO_CODING, grow, holds_marker, pass,
-    passes_level, raw_pass,
+    CTX_MAG, CTX_RUN, CTX_SIGN, CTX_UNIFORM, Faults, Kind, ZERO_CODING, grow, holds_marker, mixed,
+    pass, passes_level, raw_pass,
 };
 use crate::Error;
 use crate::tile::Orient;
@@ -841,6 +841,7 @@ fn lone(
             let mut bits = Raw::new(bytes);
             while k < end {
                 if k >= limit || !raw(k) {
+                    debug_assert!(k >= limit, "{}", mixed(k));
                     stopped = true;
                     break;
                 }
@@ -856,6 +857,7 @@ fn lone(
             let (mut mq, mut d) = Mq::new(bytes);
             while k < end {
                 if k >= limit || raw(k) {
+                    debug_assert!(k >= limit, "{}", mixed(k));
                     stopped = true;
                     break;
                 }
@@ -1639,6 +1641,7 @@ impl Block<'_> {
                 let mut bits = Raw::new(bytes);
                 while k < end {
                     if k >= limit || !raw(k) {
+                        debug_assert!(k >= limit, "{}", mixed(k));
                         stopped = true;
                         break;
                     }
@@ -1651,6 +1654,7 @@ impl Block<'_> {
                 let small = self.stripes * self.w.div_ceil(GROUP) <= IN_PLACE;
                 while k < end {
                     if k >= limit || raw(k) {
+                        debug_assert!(k >= limit, "{}", mixed(k));
                         stopped = true;
                         break;
                     }
