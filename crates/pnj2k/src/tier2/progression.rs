@@ -1275,29 +1275,36 @@ mod tests {
 
     /// The order as B.12.1 writes it: the position-driven orders loop over
     /// every position of the reference grid where some precinct may start.
+    /// Its volumes are B.12.2's, read from the POCs here: each from layer
+    /// 0 to LYEpoc - 1, resolution RSpoc to REpoc - 1 and component CSpoc
+    /// to CEpoc - 1, of those the tile has; or, without a POC, the coding
+    /// style's over the whole tile. A resolution a component lacks is
+    /// passed over by the loops below.
     fn literal(g: &Geometry, t: &mut Tile, mut f: impl FnMut(Packet)) {
-        let order = Order {
-            tile: g.rect,
-            layers: g.layers,
-            progression: g.order,
-            pocs: &g.pocs,
-            max_volumes: usize::MAX,
-            walk: &mut Walk::default(),
-        };
         let rect = g.rect;
-        let max_res = t.comps.iter().map(|c| c.levels + 1).max().unwrap_or(0);
-        let mut i = 0;
-        while let Some(v) = order.volume(i, t.comps.len() as u16, max_res) {
-            i += 1;
-            if v.res.0 >= v.res.1 || v.comps.0 >= v.comps.1 || v.layers == 0 {
-                continue;
-            }
-            let (comps, res) = (v.comps.0..v.comps.1, v.res.0..v.res.1);
-            let mut at =
-                |t: &mut Tile, x, y, c, r| literal_at(t, rect, x, y, c, r, v.layers, &mut f);
-            match v.order {
+        let n = t.comps.len() as u16;
+        let most = t.comps.iter().map(|c| c.levels + 1).max().unwrap_or(0);
+        let whole = Poc {
+            res_start: 0,
+            comp_start: 0,
+            layer_end: g.layers,
+            res_end: most,
+            comp_end: n,
+            progression: g.order,
+        };
+        let volumes = if g.pocs.is_empty() {
+            std::slice::from_ref(&whole)
+        } else {
+            g.pocs.as_slice()
+        };
+        for v in volumes {
+            let layers = v.layer_end.min(g.layers);
+            let comps = v.comp_start..v.comp_end.min(n);
+            let res = v.res_start..v.res_end.min(most);
+            let mut at = |t: &mut Tile, x, y, c, r| literal_at(t, rect, x, y, c, r, layers, &mut f);
+            match v.progression {
                 Progression::Lrcp => {
-                    for l in 0..v.layers {
+                    for l in 0..layers {
                         for r in res.clone() {
                             for c in comps.clone() {
                                 literal_precincts(t, l, r, c, &mut f);
@@ -1307,7 +1314,7 @@ mod tests {
                 }
                 Progression::Rlcp => {
                     for r in res {
-                        for l in 0..v.layers {
+                        for l in 0..layers {
                             for c in comps.clone() {
                                 literal_precincts(t, l, r, c, &mut f);
                             }
