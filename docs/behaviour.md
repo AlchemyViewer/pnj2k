@@ -153,7 +153,11 @@ A prefix decodes to exactly this:
   warning but `Warning::Truncated`. A longer prefix reads it again from
   its start. Under PPT, packed headers or bodies that end while the
   codestream is cut short are treated the same way, since a later
-  tile-part may hold the rest. A last tile-part of length 0, which runs to
+  tile-part may hold the rest. A packet whose header PPM or PPT holds
+  needs of the data its bodies alone: where the data ends before its
+  SOP marker segment, or inside it, it is read as one with none (A.8.1
+  makes the segment optional), so that an empty one is whole there and
+  the reach does not fall as the prefix grows into the segment. A last tile-part of length 0, which runs to
   EOC (A.4.2), stays open until a longer prefix shows its EOC or the next
   SOT. A tile's last packet that its last tile-part's length cuts short,
   as T.800 B.11 allows, is read the same way in a codestream whole, with

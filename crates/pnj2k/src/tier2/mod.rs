@@ -993,6 +993,25 @@ impl Reader<'_, '_> {
         }
     }
 
+    /// The data of tile-part `part` ends inside what may be the SOP marker
+    /// segment of the packet that began at `start`: truncation, damage
+    /// (`None`), or, where the packet's header is packed elsewhere and the
+    /// data ends before the tile-part does, nothing yet. An SOP marker
+    /// segment holds nothing such a packet needs (T.800 A.8.1), so it is
+    /// read as one the data ends before, as where the data ends where the
+    /// packet begins: its header is read, an empty one is whole, and bodies
+    /// are cut short. A longer prefix reads it again from its start.
+    #[cold]
+    #[inline(never)]
+    fn cut_sop(&mut self, start: At, part: Part) -> Option<ControlFlow<()>> {
+        if self.headers != Headers::Inline && !part.whole {
+            self.pos = part.end;
+            self.reread_from(start);
+            return None;
+        }
+        self.cut_tile(start, part)
+    }
+
     /// The packed headers end inside the header of the packet that began
     /// at `start`, where a later tile-part's PPT segment may hold the rest
     /// of it: a longer prefix reads it again.
@@ -1214,13 +1233,11 @@ impl Reader<'_, '_> {
             let rest = &data[self.pos..part.end];
             if rest.starts_with(&SOP) && fits(self.pos, 6, part.end) {
                 self.pos += 6;
-            } else if !rest.is_empty()
-                && rest.len() < 6
-                && marker_prefix(rest, SOP)
-                && let Some(flow) = self.cut_tile(start, part)
-            {
+            } else if !rest.is_empty() && rest.len() < 6 && marker_prefix(rest, SOP) {
                 // The data ends inside what may be an SOP marker segment.
-                return flow;
+                if let Some(flow) = self.cut_sop(start, part) {
+                    return flow;
+                }
             } else if !part.whole && rest.is_empty() {
                 // The data ends where the packet begins, and does not say
                 // whether an SOP marker segment begins it. A packet whose
@@ -2598,6 +2615,59 @@ mod tests {
         let (resumed, fresh) = resumed_and_fresh(&b, &prefixes);
         assert_eq!(fresh.0.len(), 1);
         assert_eq!(resumed, fresh);
+    }
+
+    /// The data of a packet whose header PPM or PPT holds is its SOP
+    /// marker segment, if any, and its bodies (T.800 A.8.1): an empty one
+    /// needs none of it. A prefix that ends inside such a packet's SOP
+    /// marker segment holds the packet as one that ends before it does,
+    /// and reach does not fall as the prefix grows into the segment. Here
+    /// three layers: four bytes, an empty packet, then two bytes.
+    #[test]
+    fn an_empty_packet_with_its_header_packed_needs_no_sop() {
+        let headers: [&[u8]; 3] = [&[0xE4], &[0x00], &[0xC4]];
+        for ppm in [false, true] {
+            let mut b = if ppm {
+                let mut b = header(1, 0x02, 3, 0);
+                let mut body = vec![0, 0, 0, 0, 3];
+                body.extend(headers.concat());
+                segment(&mut b, 0xFF60, &body);
+                b
+            } else {
+                header(1, 0x02, 3, 0)
+            };
+            let mut ppt = Vec::new();
+            if !ppm {
+                segment(
+                    &mut ppt,
+                    0xFF61,
+                    &[[0].as_slice(), &headers.concat()].concat(),
+                );
+            }
+            let data = [sop(0), vec![0x11; 4], sop(1), sop(2), vec![0x22; 2]].concat();
+            tile_part(&mut b, 0, 1, &ppt, &data, 0);
+            let start = b.len() - data.len();
+            b.extend_from_slice(&[0xFF, 0xD9]);
+            // Layers read whole of each prefix, from the end of the first
+            // packet to the last's.
+            let layers = |len: usize| {
+                let (tile, warnings) = fresh_tile(&b[..len]);
+                assert_eq!(warnings, [], "PPM {ppm}, {len} bytes");
+                tile.precincts[0].complete
+            };
+            let first = start + 10;
+            for len in first..start + 16 {
+                assert_eq!(layers(len), 2, "PPM {ppm}, {len} bytes");
+            }
+            for len in start + 16..b.len() - 2 {
+                assert_eq!(layers(len), 2, "PPM {ppm}, {len} bytes");
+            }
+            assert_eq!(layers(b.len()), 3, "PPM {ppm}");
+            let prefixes: Vec<usize> = (first..b.len()).collect();
+            let (resumed, fresh) = resumed_and_fresh(&b, &prefixes);
+            assert_eq!(fresh.0.len(), 2, "PPM {ppm}");
+            assert_eq!(resumed, fresh, "PPM {ppm}");
+        }
     }
 
     /// A tile-part whose length is 0 runs to EOC (T.800 A.4.2): a prefix

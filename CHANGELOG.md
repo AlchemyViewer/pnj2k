@@ -117,7 +117,10 @@ as written.
   tile-part's length (Psot) cuts short, as T.800 B.11 allows: that is
   not damage, and strict mode decodes it with no warning. `Reach`
   reports complete layers for each number of discarded levels.
-  `Codestream::reach` reports them without decoding.
+  `Codestream::reach` reports them without decoding. A packet whose
+  header PPM or PPT holds needs of a prefix its bodies alone: one the
+  prefix ends before or inside its SOP marker segment is read as one
+  with none, so that reach does not fall as the prefix grows into it.
   A decode that discards levels reads packets only as far as the last it
   needs, and its reach counts for its own number of discards and more.
   `Codestream::layer_ends` reports each layer's last packet end.
