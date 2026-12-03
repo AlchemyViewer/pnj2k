@@ -493,7 +493,11 @@ preset. Validation uses the following tests and decoders:
   count, lossless ones exactly; `pnj2k-oracle`'s twin decodes the same
   encodes in OpenJPEG, the 5/3 bit for bit and the 9/7 within 2 of an
   8-bit range, but for the cases below.
-- JP2 files the encoder writes parse in strict mode. That holds the
+- JP2 files the encoder writes parse in strict mode: the writer reads
+  each header box it writes back as a strict parse does, and refuses one
+  the reader would refuse, so that the two hold a header to the reader's
+  rules (in a debug build it also holds the header read to the one
+  asked for). That holds the
   file type, header and image header boxes to their places, and the
   header box to one image header, bits per component, palette, component
   mapping, channel definition and resolution box at most; the image

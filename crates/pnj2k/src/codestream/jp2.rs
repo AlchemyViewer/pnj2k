@@ -242,6 +242,21 @@ impl Palette {
 }
 
 impl Jp2Header {
+    /// The palette the component mapping looks channels up in: a palette
+    /// box with a component mapping box, as T.800 I.5.3.4 and I.5.3.5 have
+    /// them come. Either alone is ignored.
+    fn mapping_palette(&self) -> Option<&Palette> {
+        self.palette.as_ref().filter(|_| !self.mapping.is_empty())
+    }
+
+    /// Whether the image's channels are other than its components as
+    /// decoded, in their order: a palette maps them, or channel
+    /// definitions say what each is (T.800 I.5.3.4 to I.5.3.6). Every
+    /// decode that asks goes by this one rule, as the mapping does.
+    pub(crate) fn remaps(&self) -> bool {
+        self.mapping_palette().is_some() || !self.channels.is_empty()
+    }
+
     /// How many channels the image has, of a codestream of `components`
     /// components: as many as the component mapping makes where a palette
     /// maps them (T.800 I.5.3.5), else the components.
@@ -259,7 +274,7 @@ impl Jp2Header {
         &self,
         components: usize,
     ) -> Option<impl Iterator<Item = Result<MappedChannel, Error>> + '_> {
-        let palette = self.palette.as_ref().filter(|_| !self.mapping.is_empty())?;
+        let palette = self.mapping_palette()?;
         // The header keeps no box's offset, so no segment is named.
         let bad = |what| Error::Invalid { what, offset: 0 };
         Some(self.mapping.iter().map(move |m| {
@@ -642,6 +657,18 @@ pub(crate) fn read(
         pos = b.contents.end;
     }
     Err(no_codestream(whole))
+}
+
+/// Reads the contents `jp2h` of a header box a writer made, of a JPH file
+/// where `jph`, around a codestream of `siz`, as a strict parse reads
+/// a file's: the header it reads, or the warning strict mode fails on.
+/// The writer holds what it writes to the reader's rules this way, so
+/// that the two hold a header to one set of them.
+pub(crate) fn read_written(jp2h: &[u8], jph: bool, siz: &Siz) -> Result<Jp2Header, Error> {
+    let mut w = Warnings::new(Mode::Strict);
+    let (h, places) = read_header(jp2h, 0..jp2h.len(), jph, false, &mut w)?;
+    check_against(&h, places, siz, &mut w)?;
+    Ok(h)
 }
 
 /// The header of a file whose codestream box `cs` comes before any header
@@ -2227,6 +2254,57 @@ mod tests {
             let (got, first) = (crate::probe(&f).unwrap(), crate::probe(&plain).unwrap());
             assert_eq!(got, first);
         }
+    }
+
+    /// `Jp2Header::remaps`, by which a decode asks whether its channels
+    /// are its components' planes as they come, holds exactly where the
+    /// component mapping makes channels through a palette (`mapped`) or
+    /// channel definitions say what each is; a palette box or a component
+    /// mapping box alone, which is ignored, makes none.
+    #[test]
+    fn a_header_remaps_where_a_palette_maps_or_definitions_order() {
+        let palette = Some(Palette::new(&[(8, false)], vec![0, 255]));
+        let mapping = vec![ComponentMapping::palette(0, 0)];
+        let defs = vec![ChannelDefinition::new(0, ChannelDefinition::COLOUR, 1)];
+        for bits in 0..8 {
+            let h = Jp2Header {
+                palette: palette.clone().filter(|_| bits & 1 != 0),
+                mapping: if bits & 2 != 0 {
+                    mapping.clone()
+                } else {
+                    vec![]
+                },
+                channels: if bits & 4 != 0 { defs.clone() } else { vec![] },
+                ..Jp2Header::default()
+            };
+            let mapped = h.mapped(1).is_some();
+            assert_eq!(mapped, bits & 3 == 3, "{bits}");
+            assert_eq!(h.remaps(), mapped || bits & 4 != 0, "{bits}");
+        }
+    }
+
+    /// The writer reads the header box it wrote back as a strict parse
+    /// reads a file's (`read_written`): a header the reader refuses in
+    /// strict mode is refused, and one it reads is given.
+    #[test]
+    fn a_header_box_written_is_read_back_strictly() {
+        let px = samples(3);
+        let cs = lossless(&px, 8, 3);
+        let siz = crate::Codestream::parse(&cs, Mode::Strict).unwrap().siz;
+        let colours = [(0, 0, 1), (1, 0, 2), (2, 0, 3)];
+        let contents = |boxes: &[Vec<u8>]| boxes.concat();
+        let good = contents(&[ihdr(3), boxed(b"colr", &SRGB)]);
+        let h = read_written(&good, false, &siz).unwrap();
+        assert_eq!((h.width, h.colour.as_slice()), (8, &[Colour::SRGB][..]));
+        let restated = contents(&[ihdr(3), boxed(b"colr", &SRGB), cdef(&colours)]);
+        let at = ihdr(3).len() + SRGB.len() + 8;
+        assert_eq!(
+            read_written(&restated, false, &siz),
+            Err(Error::Strict(Warning::InvalidBox {
+                kind: CDEF,
+                offset: at
+            }))
+        );
     }
 
     /// T.800 I.4: "If a box of length 0 is contained within another box

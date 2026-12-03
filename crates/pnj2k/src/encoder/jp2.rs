@@ -23,7 +23,9 @@ use crate::{
 /// one under it, which an ICC profile takes. An image of more channels than its colour space has
 /// colours gets a channel definition box, whether or not definitions are
 /// supplied ([`Jp2::channels`]). Optional palette and resolution metadata
-/// are written when supplied.
+/// are written when supplied. The header box written is read back as a
+/// strict parse reads it, and an encode is refused where that parse would
+/// fail.
 ///
 /// # Examples
 ///
@@ -176,6 +178,7 @@ impl Jp2 {
             b.extend_from_slice(&0u32.to_be_bytes());
             b.extend_from_slice(brand);
         });
+        let header_at = out.len();
         write_box(&mut out, b"jp2h", |b| {
             write_box(b, b"ihdr", |b| {
                 b.extend_from_slice(&h.height.to_be_bytes());
@@ -278,6 +281,16 @@ impl Jp2 {
                 });
             }
         });
+        // The header box read back as a strict parse reads it: a header
+        // the reader would refuse in strict mode is refused here, and one
+        // it reads is the one asked for.
+        match crate::codestream::jp2::read_written(&out[header_at + 8..], jph, siz) {
+            Ok(read) => debug_assert_eq!(read, h, "a JP2 header reads back as written"),
+            Err(Error::Strict(w)) => {
+                return Err(invalid(format!("a header a strict reader refuses, as {w}")));
+            }
+            Err(e) => return Err(invalid(format!("a header that cannot be read back: {e}"))),
+        }
         Ok(out)
     }
 
@@ -304,6 +317,7 @@ impl Jp2 {
             },
             capture_resolution: self.capture,
             display_resolution: self.display,
+            jph: siz.rsiz & RSIZ_HT != 0,
             ..Jp2Header::default()
         };
         // An opaque alpha is dropped from the end: it was component `n`. The

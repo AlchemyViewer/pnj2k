@@ -5326,10 +5326,11 @@ fn fused_shape(
     conversion: Option<&Conversion>,
 ) -> Option<(PixelFormat, u32, u32)> {
     // Naming components turns the JP2 component mapping off, as
-    // `image_channels` does.
+    // `image_channels` does; a palette's mapping or channel definitions
+    // make the channels of the components' planes.
     if let Some(h) = cs.jp2_header()
         && req.components.is_none()
-        && (h.palette.is_some() || !h.channels.is_empty())
+        && h.remaps()
     {
         return None;
     }
@@ -5493,12 +5494,12 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         let samples = u64::from(width).saturating_mul(u64::from(height));
         mapped = mapped.saturating_add(c.bytes(samples));
     }
-    // A palette, a component mapping or channel definitions make other
-    // planes of the components', and a conversion reads whole planes.
-    let remade = cs.jp2_header().is_some_and(|h| {
-        req.components.is_none()
-            && (h.palette.is_some() || !h.mapping.is_empty() || !h.channels.is_empty())
-    });
+    // A palette's mapping or channel definitions make other planes of the
+    // components' (Jp2Header::remaps), and a conversion reads whole
+    // planes.
+    let remade = cs
+        .jp2_header()
+        .is_some_and(|h| req.components.is_none() && h.remaps());
     let rows = pixels.is_some()
         && conversion.is_none()
         && !remade

@@ -373,7 +373,9 @@ as written.
   files (`Jp2`, `EncodeParamsBuilder::jp2`), their headers built from the JP2
   reader's types, an enumerated colour space over signed colour channels
   refused (T.800 Table I.10), and an opacity channel of signed values
-  (Table I.16), or a second for one colour (I.5.3.6). An opaque alpha
+  (Table I.16), or a second for one colour (I.5.3.6). Each header box is
+  read back as a strict parse reads it, and refused where that parse
+  would fail. An opaque alpha
   dropped (`EncodeParamsBuilder::drop_opaque_alpha`) takes with it the
   channels a palette's component mapping makes of it as it is, and their
   channel definitions; one the mapping looks up in the palette is
