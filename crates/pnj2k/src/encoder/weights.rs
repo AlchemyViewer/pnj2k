@@ -2,6 +2,9 @@
 //! the synthesis energy gains of the wavelet's bands, the inverse colour
 //! transform's column energies, and the visual weights.
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use crate::tile::Orient;
 use crate::transform::Coef;
 
@@ -100,11 +103,31 @@ pub(crate) struct Gains {
     high: Vec<f64>,
 }
 
+/// The most decomposition levels Part 1 allows (COD's SPcod, Table A.15).
+const MOST_LEVELS: usize = 32;
+
 impl Gains {
     pub(crate) fn new(levels: u8, irreversible: bool) -> Self {
         let low = energies(levels.max(1), false, irreversible);
         let high = energies(levels.max(1), true, irreversible);
         Self { low, high }
+    }
+
+    /// The gains of `levels` levels of the 9/7 (`irreversible`) or the 5/3,
+    /// as [`new`](Self::new) works them out, bit for bit: the first time
+    /// any encode asks for them, and kept for the rest. They depend on
+    /// nothing else, and synthesising their impulses took a sixth of a
+    /// small texture's encode. Kept up to Part 1's 32 levels, so at most
+    /// 66 sets of 32 values each way; more, which the parameters refuse,
+    /// are worked out each time.
+    pub(crate) fn of(levels: u8, irreversible: bool) -> Cow<'static, Self> {
+        static MADE: [[OnceLock<Gains>; MOST_LEVELS + 1]; 2] =
+            [const { [const { OnceLock::new() }; MOST_LEVELS + 1] }; 2];
+        let levels = levels.max(1);
+        match MADE[usize::from(irreversible)].get(usize::from(levels)) {
+            Some(cell) => Cow::Borrowed(cell.get_or_init(|| Self::new(levels, irreversible))),
+            None => Cow::Owned(Self::new(levels, irreversible)),
+        }
     }
 
     /// The gain of the band `orient` at decomposition level `level` (from
@@ -318,6 +341,33 @@ mod tests {
                         let err = (have / want - 1.0).abs();
                         assert!(err < 1e-12, "level {level}: {have} against {want}");
                     }
+                }
+            }
+        }
+    }
+
+    /// The gains kept are those worked out anew, bit for bit, for every
+    /// number of levels and either wavelet; they are worked out once, and
+    /// past Part 1's levels each time.
+    #[test]
+    fn kept_gains_are_those_worked_out() {
+        let bits =
+            |g: &Gains| -> Vec<u64> { g.low.iter().chain(&g.high).map(|v| v.to_bits()).collect() };
+        for irreversible in [false, true] {
+            for levels in 0..=33u8 {
+                let kept = Gains::of(levels, irreversible);
+                assert_eq!(
+                    bits(&kept),
+                    bits(&Gains::new(levels, irreversible)),
+                    "{levels}"
+                );
+                let again = Gains::of(levels, irreversible);
+                match (&kept, &again) {
+                    (Cow::Borrowed(a), Cow::Borrowed(b)) => {
+                        assert!(std::ptr::eq(*a, *b), "{levels} levels kept once");
+                    }
+                    (Cow::Owned(_), Cow::Owned(_)) => assert!(levels > 32),
+                    _ => panic!("{levels} levels kept by one call and not the other"),
                 }
             }
         }

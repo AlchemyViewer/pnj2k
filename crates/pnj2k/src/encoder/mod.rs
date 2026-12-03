@@ -1234,23 +1234,6 @@ impl Working {
         coded.lens.clear();
         coded.layers = layers;
         coded.samples.clear();
-        // Made once for each number of levels and wavelet, which are all
-        // the gains depend on.
-        let mut made: Vec<((u8, bool), Gains)> = Vec::new();
-        let gains: Vec<Gains> = plan
-            .comps
-            .iter()
-            .map(|c| {
-                let key = (c.style.levels, !c.style.reversible);
-                if let Some((_, g)) = made.iter().find(|(k, _)| *k == key) {
-                    g.clone()
-                } else {
-                    let g = Gains::new(key.0, key.1);
-                    made.push((key, g.clone()));
-                    g
-                }
-            })
-            .collect();
         // Every tile's layout is held at once: each tile-component's
         // resolutions and subbands.
         let per_tile: u64 = plan
@@ -1323,6 +1306,9 @@ impl Working {
                 let levels = comp.style.levels;
                 let precision = plan.siz.components[c].precision;
                 let colour = colour_weight(plan.mct, !comp.style.reversible, c);
+                // Worked out once for each number of levels and wavelet,
+                // which are all they depend on.
+                let gains = Gains::of(levels, !comp.style.reversible);
                 // Errors in an 8-bit range's code values, whatever the
                 // precision, so that every component is weighed alike;
                 // and against the component's peak, for PSNR targets.
@@ -1343,14 +1329,14 @@ impl Working {
                         let low = rect_at_level(crect, u32::from(level));
                         let px = if xh == 1 { low.width() as usize } else { 0 };
                         let py = if yh == 1 { low.height() as usize } else { 0 };
-                        let gain = gains[c].band(level, orient);
+                        let gain = gains.band(level, orient);
                         let base = comp.quant.step * f64::from(precision).exp2();
                         let (eps, mant, delta) = if comp.style.reversible {
                             (0, 0, 1.0)
                         } else if comp.quant.style == QuantisationStyle::Derived {
                             // The LL band's step, signalled; the others
                             // derived from it by their level (E.1.1.2).
-                            let (eps0, mant0) = derived_step(base, &gains[c], levels, precision);
+                            let (eps0, mant0) = derived_step(base, &gains, levels, precision);
                             let eps = eps0 + level - levels;
                             (eps, mant0, step_size(eps, mant0, orient, precision))
                         } else {
