@@ -49,6 +49,36 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|f| f.to_bits()).collect()
 }
 
+/// A code-block's place in a plane: its width, its rows, the plane's
+/// stride, and the plane's samples from the block's first on.
+fn block<T: std::fmt::Debug>(
+    sample: impl Fn(usize) -> BoxedStrategy<Vec<T>>,
+) -> impl Strategy<Value = (usize, usize, usize, Vec<T>)> {
+    (0usize..70, 1usize..5, 0usize..5).prop_flat_map(move |(w, rows, pad)| {
+        let stride = w + pad;
+        (
+            Just(w),
+            Just(rows),
+            Just(stride),
+            sample((rows - 1) * stride + w),
+        )
+    })
+}
+
+/// A block quantised a row at a time by `row`, the scalar form.
+fn by_rows<T>(
+    plane: &[T],
+    (w, rows, stride): (usize, usize, usize),
+    row: impl Fn(&mut [u32], &[T]) -> u32,
+) -> (Vec<u32>, u32) {
+    let mut out = vec![0; w * rows];
+    let mut or = 0;
+    for (y, o) in out.chunks_exact_mut(w.max(1)).enumerate() {
+        or |= row(o, &plane[y * stride..y * stride + w]);
+    }
+    (out, or)
+}
+
 /// The two steps of 1D_FILTD5-3R (Formulae F-9 and F-10) at every level,
 /// on the line 11, 4, 3, 3, -10 at an even place, repeated.
 #[test]
@@ -147,12 +177,26 @@ proptest! {
     }
 
     #[test]
-    fn quantising_matches_its_scalar_form(row in (0usize..70).prop_flat_map(floats), m in 0.01f32..300.0) {
-        let mut want = vec![0; row.len()];
-        let or = kernels::quantise_f32(&mut want, &row, m);
+    fn quantising_matches_its_scalar_form(
+        (w, rows, stride, plane) in block(|n| floats(n).boxed()),
+        m in 0.01f32..300.0,
+    ) {
+        let (want, or) = by_rows(&plane, (w, rows, stride), |o, r| kernels::quantise_f32(o, r, m));
         for level in levels() {
-            let mut got = vec![0; row.len()];
-            prop_assert_eq!(quantise_f32(level, &mut got, &row, m), or, "{:?}", level);
+            let mut got = vec![0; w * rows];
+            prop_assert_eq!(quantise_f32(level, &mut got, w, &plane, stride, m), or, "{:?}", level);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+
+    #[test]
+    fn reversible_quantising_matches_its_scalar_form(
+        (w, rows, stride, plane) in block(|n| samples(n).boxed()),
+    ) {
+        let (want, or) = by_rows(&plane, (w, rows, stride), kernels::quantise_i16);
+        for level in levels() {
+            let mut got = vec![0; w * rows];
+            prop_assert_eq!(quantise_i16(level, &mut got, w, &plane, stride), or, "{:?}", level);
             prop_assert_eq!(&got, &want, "{:?}", level);
         }
     }
@@ -161,17 +205,17 @@ proptest! {
     /// the code-block to 64 bits; one that wrapped would be coded wrong.
     #[test]
     fn quantising_saturates_as_its_scalar_form(
-        row in (0usize..70).prop_flat_map(far_floats),
+        (w, rows, stride, plane) in block(|n| far_floats(n).boxed()),
         m in prop_oneof![Just(1.0f32), 0.01f32..300.0],
     ) {
-        let mut want = vec![0; row.len()];
-        let or = kernels::quantise_f32(&mut want, &row, m);
-        if row.iter().any(|v| v.abs() * m >= 2_147_483_648.0) {
+        let (want, or) = by_rows(&plane, (w, rows, stride), |o, r| kernels::quantise_f32(o, r, m));
+        let inside = (0..rows).flat_map(|y| &plane[y * stride..y * stride + w]);
+        if inside.clone().any(|v| v.abs() * m >= 2_147_483_648.0) {
             prop_assert_ne!(or & 1 << 31, 0);
         }
         for level in levels() {
-            let mut got = vec![0; row.len()];
-            prop_assert_eq!(quantise_f32(level, &mut got, &row, m), or, "{:?}", level);
+            let mut got = vec![0; w * rows];
+            prop_assert_eq!(quantise_f32(level, &mut got, w, &plane, stride, m), or, "{:?}", level);
             prop_assert_eq!(&got, &want, "{:?}", level);
         }
     }

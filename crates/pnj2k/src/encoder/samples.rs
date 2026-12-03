@@ -566,22 +566,39 @@ impl Planes {
         executor.map_or(1, |e| e.threads().min(worth)).max(1)
     }
 
-    /// Quantises row `src..src + out.len()` of component `c`'s plane into
-    /// `out`, by `m` for the 9/7, giving the magnitudes' OR.
+    /// Quantises a code-block of component `c`'s plane into `out`, rows of
+    /// `width` samples, by `m` for the 9/7, giving the magnitudes' OR: its
+    /// first row from sample `src` on, the next `stride` after it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a code-block's place in its plane and its quantisation, grouped by no other call"
+    )]
     pub(crate) fn quantise(
         &self,
         level: Level,
         kind: Kind,
         c: usize,
         src: usize,
+        stride: usize,
+        width: usize,
         out: &mut [u32],
         m: f32,
     ) -> u32 {
-        let n = out.len();
+        let end = match out.len().checked_div(width) {
+            None | Some(0) => src,
+            Some(rows) => src + (rows - 1) * stride + width,
+        };
         match kind {
-            Kind::F32 => vector::quantise_f32(level, out, &self.f[c][src..src + n], m),
-            Kind::I16 => kernels::quantise_i16(out, &self.i[c][src..src + n]),
-            Kind::I32 => kernels::quantise_i32(out, &self.w[c][src..src + n]),
+            Kind::F32 => vector::quantise_f32(level, out, width, &self.f[c][src..end], stride, m),
+            Kind::I16 => vector::quantise_i16(level, out, width, &self.i[c][src..end], stride),
+            Kind::I32 => {
+                let mut or = 0;
+                for (y, out) in out.chunks_exact_mut(width.max(1)).enumerate() {
+                    let at = src + y * stride;
+                    or |= kernels::quantise_i32(out, &self.w[c][at..at + width]);
+                }
+                or
+            }
             Kind::F64 | Kind::I64 => unreachable!("deep components are quantised wide"),
         }
     }

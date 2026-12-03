@@ -110,34 +110,101 @@ pub(crate) fn split_i16(level: Level, line: &[i16], lo: &mut [i16], hi: &mut [i1
     dispatch!(level, simd => split16(simd, line, lo, hi));
 }
 
+/// The OR of a vector's lanes.
 #[inline(always)]
-fn quantise<S: Simd>(simd: S, out: &mut [u32], row: &[f32], m: f32) -> u32 {
-    let len = out.len().min(row.len());
-    let (out, row) = (&mut out[..len], &row[..len]);
+fn or_lanes<S: Simd>(or: u32x16<S>) -> u32 {
+    let mut lanes = [0u32; N];
+    or.store_slice(&mut lanes);
+    lanes.iter().fold(0, |a, &b| a | b)
+}
+
+#[inline(always)]
+fn quantise<S: Simd>(
+    simd: S,
+    out: &mut [u32],
+    width: usize,
+    plane: &[f32],
+    stride: usize,
+    m: f32,
+) -> u32 {
     let mv = f32x16::splat(simd, m);
     let zero = f32x16::splat(simd, 0.0);
     let (sign, none) = (u32x16::splat(simd, 1 << 31), u32x16::splat(simd, 0));
     let mut or = none;
-    let (os, orest) = out.as_chunks_mut::<N>();
-    let (rs, rrest) = row.as_chunks::<N>();
-    for (o, r) in os.iter_mut().zip(rs) {
-        let v = f32x16::from_slice(simd, r);
-        // The precise form saturates as `as u32` does, so a magnitude of
-        // 2^32 or more keeps its top bit and the block goes to 64 bits;
-        // on x86 the plain form wraps it, to 0 at 2^32.
-        let q = u32x16::truncate_from_precise(v.abs() * mv);
-        or |= q;
-        let negative = v.simd_lt(zero) & q.simd_ne(none);
-        negative.select(q | sign, q).store_slice(o);
+    let mut rest = 0;
+    for (y, out) in out.chunks_exact_mut(width.max(1)).enumerate() {
+        let row = &plane[y * stride..y * stride + width];
+        let (os, orest) = out.as_chunks_mut::<N>();
+        let (rs, rrest) = row.as_chunks::<N>();
+        for (o, r) in os.iter_mut().zip(rs) {
+            let v = f32x16::from_slice(simd, r);
+            // The precise form saturates as `as u32` does, so a magnitude
+            // of 2^32 or more keeps its top bit and the block goes to 64
+            // bits; on x86 the plain form wraps it, to 0 at 2^32.
+            let q = u32x16::truncate_from_precise(v.abs() * mv);
+            or |= q;
+            let negative = v.simd_lt(zero) & q.simd_ne(none);
+            negative.select(q | sign, q).store_slice(o);
+        }
+        rest |= kernels::quantise_f32(orest, rrest, m);
     }
-    let mut lanes = [0u32; N];
-    or.store_slice(&mut lanes);
-    lanes.iter().fold(0, |a, &b| a | b) | kernels::quantise_f32(orest, rrest, m)
+    or_lanes(or) | rest
 }
 
-/// Quantises a row, as [`kernels::quantise_f32`].
-pub(crate) fn quantise_f32(level: Level, out: &mut [u32], row: &[f32], m: f32) -> u32 {
-    dispatch!(level, simd => quantise(simd, out, row, m))
+/// Quantises a code-block's rows, as [`kernels::quantise_f32`] does each,
+/// giving the magnitudes' OR: `out` holds rows of `width` samples, read
+/// from `plane`'s rows `stride` apart from its first sample on.
+pub(crate) fn quantise_f32(
+    level: Level,
+    out: &mut [u32],
+    width: usize,
+    plane: &[f32],
+    stride: usize,
+    m: f32,
+) -> u32 {
+    dispatch!(level, simd => quantise(simd, out, width, plane, stride, m))
+}
+
+#[inline(always)]
+fn quantise_ints<S: Simd>(
+    simd: S,
+    out: &mut [u32],
+    width: usize,
+    plane: &[i16],
+    stride: usize,
+) -> u32 {
+    let sign = i32x16::splat(simd, i32::MIN);
+    let mut or = u32x16::splat(simd, 0);
+    let mut rest = 0;
+    for (y, out) in out.chunks_exact_mut(width.max(1)).enumerate() {
+        let row = &plane[y * stride..y * stride + width];
+        let (os, orest) = out.as_chunks_mut::<N>();
+        let (rs, rrest) = row.as_chunks::<N>();
+        for (o, r) in os.iter_mut().zip(rs) {
+            let (low, high) = simd.widen_i16x16(i16x16::from_slice(simd, r));
+            let v = low.combine(high);
+            // An `i16`'s magnitude, -2^15's too, fits 31 bits; a negative
+            // sample's is never 0, so its sign bit is the mark.
+            let q: u32x16<S> = v.abs().bitcast();
+            let negative: u32x16<S> = (v & sign).bitcast();
+            or |= q;
+            (q | negative).store_slice(o);
+        }
+        rest |= kernels::quantise_i16(orest, rrest);
+    }
+    or_lanes(or) | rest
+}
+
+/// The reversible path's quantisation of a code-block's rows, as
+/// [`kernels::quantise_i16`] does each, laid out as [`quantise_f32`]'s.
+pub(crate) fn quantise_i16(
+    level: Level,
+    out: &mut [u32],
+    width: usize,
+    plane: &[i16],
+    stride: usize,
+) -> u32 {
+    dispatch!(level, simd => quantise_ints(simd, out, width, plane, stride))
 }
 
 // The input stage: sixteen pixels at a time, one to each 32-bit lane, of

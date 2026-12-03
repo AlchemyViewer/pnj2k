@@ -414,12 +414,11 @@ impl Sweep<'_> {
         if !wide {
             w.quantised.resize(cw * ch, 0);
             let m = lane.m64 as f32;
-            let mut or = 0;
-            for y in 0..ch {
-                let src = (y0 + y) * width + x0;
-                let out = &mut w.quantised[y * cw..(y + 1) * cw];
-                or |= self.planes.quantise(self.level, comp.kind, c, src, out, m);
-            }
+            let src = y0 * width + x0;
+            let out = &mut w.quantised[..cw * ch];
+            let or = self
+                .planes
+                .quantise(self.level, comp.kind, c, src, width, cw, out, m);
             wide = or & block::NEG != 0;
             planes = (32 - or.leading_zeros()).saturating_sub(frac);
             depth = planes;
