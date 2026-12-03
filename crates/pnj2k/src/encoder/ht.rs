@@ -196,6 +196,21 @@ impl Mel {
         self.threshold = 1 << MEL_E[self.k];
     }
 
+    /// The low `len` bits of `value`, fewer than 32, the highest first, as
+    /// [`bit`](Self::bit) takes them one after another: a byte at a time.
+    #[inline]
+    fn bits(&mut self, value: u32, mut len: u32) {
+        while len >= self.room {
+            len -= self.room;
+            let byte = self.tmp << self.room | value >> len & ((1 << self.room) - 1);
+            self.out.push(byte as u8);
+            self.room = if byte == 0xFF { 7 } else { 8 };
+            self.tmp = 0;
+        }
+        self.tmp = self.tmp << len | value & ((1 << len) - 1);
+        self.room -= len;
+    }
+
     /// Codes the `n` symbols of `symbols`, 64 at most, the first its lowest
     /// bit, as [`symbol`](Self::symbol) does one after another.
     fn symbols(&mut self, mut symbols: u64, mut n: u32) {
@@ -206,14 +221,21 @@ impl Mel {
             if n == 0 {
                 return;
             }
-            self.symbol(true);
-            symbols >>= zeros + 1;
+            // A one: a bit of zero and the run so far, which is shorter
+            // than its threshold, in the threshold's bits.
+            let e = MEL_E[self.k];
+            self.bits(self.run, e + 1);
+            self.run = 0;
+            self.k = self.k.saturating_sub(1);
+            self.threshold = 1 << MEL_E[self.k];
+            symbols = symbols.checked_shr(zeros + 1).unwrap_or(0);
             n -= 1;
         }
     }
 
     /// Codes `n` symbols of zero, as [`symbol`](Self::symbol) does one
-    /// after another: a run of them is a bit each time it fills.
+    /// after another: a run of them is a bit of one each time it fills,
+    /// and once the threshold is at its highest each time 32 more do.
     #[inline]
     fn zeros(&mut self, mut n: u32) {
         loop {
@@ -223,9 +245,19 @@ impl Mel {
                 return;
             }
             n -= room;
-            self.bit(1);
             self.run = 0;
-            self.k = (self.k + 1).min(12);
+            if self.k == 12 {
+                let mut ones = 1 + n / 32;
+                self.run = n % 32;
+                while ones > 0 {
+                    let take = ones.min(24);
+                    self.bits((1 << take) - 1, take);
+                    ones -= take;
+                }
+                return;
+            }
+            self.bit(1);
+            self.k += 1;
             self.threshold = 1 << MEL_E[self.k];
         }
     }
@@ -517,13 +549,16 @@ impl Coder {
                 };
                 (level, block)
             });
-        let before: f64 = match &quick {
-            Some((level, block)) => fast::before(*level, block),
-            None => job
-                .data
-                .iter()
-                .map(|m| error(m.magnitude(), u32::MAX - frac, frac, reversible))
-                .sum(),
+        // The error of the block with nothing coded: the passes of `fast`
+        // sum it as they read the samples for the first cleanup pass.
+        let mut before: Option<f64> = match &quick {
+            Some(_) => None,
+            None => Some(
+                job.data
+                    .iter()
+                    .map(|m| error(m.magnitude(), u32::MAX - frac, frac, reversible))
+                    .sum(),
+            ),
         };
         self.cuts.clear();
         let Sets {
@@ -541,14 +576,15 @@ impl Coder {
             let at = (out.len() - start) as u32;
             let left = match &quick {
                 Some((level, block)) => {
-                    let left = fast::cleanup(self, *level, block, plane);
+                    let (left, whole) = fast::cleanup(self, *level, block, plane, before.is_none());
+                    before = before.or(whole);
                     self.finish_cleanup(out);
                     left
                 }
                 None => self.cleanup(job, plane, out),
             };
             let cleanup = out.len() as u32 - start as u32 - at;
-            let removed = before - left;
+            let removed = before.expect("the error before the first cleanup pass") - left;
             self.cuts.push((cleanup, removed));
             let values = &mut sets[first_set + SET_VALUES * set as usize..][..SET_VALUES];
             values[0] = at;

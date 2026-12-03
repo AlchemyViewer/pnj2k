@@ -695,6 +695,123 @@ fn the_quick_passes_code_what_the_others_code() {
     }
 }
 
+/// The same over many random blocks: of every size up to the side the
+/// quick passes take, of magnitudes noisy and smooth, sparse and dense, of
+/// a few bits and of all the bits they take, coded with every kind of
+/// window of sets. A block of wide magnitudes makes quads of more than 56
+/// bits in the MagSgn bit-stream; a smooth one long runs of quads alike.
+#[test]
+fn random_blocks_are_coded_as_the_others_code_them() {
+    let mut rng = Rng(0x5EED);
+    let mut quick: Vec<Coder> = levels().into_iter().map(|l| Coder::at(Some(l))).collect();
+    let mut slow = Coder::at(None);
+    for round in 0..400u32 {
+        let (w, h) = match round % 4 {
+            0 => (64, 64),
+            1 => (1 + rng.below(64) as usize, 1 + rng.below(64) as usize),
+            2 => (1 + rng.below(16) as usize, 1 + rng.below(64) as usize),
+            _ => (16 + rng.below(49) as usize, 1 + rng.below(8) as usize),
+        };
+        let frac = [0, 0, 3, 6][rng.below(4) as usize];
+        let bits = 1 + rng.below(u64::from(fast::MAX_BITS - frac)) as u32 + frac;
+        let data: Vec<u32> = match round % 3 {
+            0 => {
+                let sparse = 1 + rng.below(40);
+                block(&mut rng, w, h, bits, sparse)
+            }
+            1 => {
+                // A smooth field with a little noise, its magnitudes near
+                // one another.
+                let (fx, fy) = (rng.below(100) as f64 / 300.0, rng.below(100) as f64 / 300.0);
+                let scale = f64::from((1u32 << bits) - 1);
+                (0..w * h)
+                    .map(|i| {
+                        let (x, y) = ((i % w) as f64, (i / w) as f64);
+                        let v = ((x * fx).sin() * (y * fy).cos()).abs() * scale;
+                        let v = (v as u32).saturating_add(rng.below(3) as u32);
+                        v.min((1 << bits) - 1) | (rng.below(2) as u32) << 31
+                    })
+                    .collect()
+            }
+            _ => {
+                // Every magnitude of the same few bits, or zero.
+                let m = (rng.next() as u32) & ((1 << bits) - 1);
+                (0..w * h)
+                    .map(|_| match rng.below(3) {
+                        0 => 0,
+                        _ => m | (rng.below(2) as u32) << 31,
+                    })
+                    .collect()
+            }
+        };
+        let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+        let planes = (32 - or.leading_zeros()).saturating_sub(frac);
+        if planes == 0 {
+            continue;
+        }
+        let style = block_style::HT
+            | if rng.below(2) == 0 {
+                block_style::VCAUSAL
+            } else {
+                0
+            };
+        let job = Job {
+            data: &data,
+            width: w,
+            height: h,
+            orient: Orient::Hh,
+            planes,
+            passes: 3 * planes - 2,
+            reversible: frac == 0 && rng.below(2) == 0,
+            frac,
+            stop: 0.0,
+            weight: 1.0,
+            style,
+        };
+        let first = rng.below(u64::from(planes) + 1) as u32;
+        let within = Sets {
+            first,
+            last: first + rng.below(4) as u32,
+            refined: rng.below(2) == 0,
+        };
+        let (whole, layered) = match rng.below(3) {
+            0 => (true, false),
+            1 => (false, true),
+            _ => (false, false),
+        };
+        let code = |coder: &mut Coder| {
+            let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+            coder.code(
+                &job,
+                whole,
+                within,
+                layered,
+                &mut out,
+                &mut passes,
+                &mut sets,
+            );
+            (out, passes, sets)
+        };
+        let (out, passes, sets) = code(&mut slow);
+        let total: f64 = passes.iter().map(|pass| pass.gain).sum();
+        for coder in &mut quick {
+            let at = format!(
+                "round {round}: {w}x{h} of {bits} bits and {frac} at {:?}",
+                coder.level
+            );
+            let (o, p, s) = code(coder);
+            assert_eq!(o, out, "{at}");
+            assert_eq!(s, sets, "{at}");
+            assert_eq!(p.len(), passes.len(), "{at}");
+            for (a, b) in p.iter().zip(&passes) {
+                assert_eq!(a.len, b.len, "{at}");
+                let near = (a.gain - b.gain).abs() <= 1e-9 * total.max(1.0);
+                assert!(near, "{at}: {} for {}", a.gain, b.gain);
+            }
+        }
+    }
+}
+
 /// A job that codes `data`, 32-bit magnitudes of `planes` bit-planes.
 fn job(data: &[u32], w: usize, h: usize, planes: u32) -> Job<'_> {
     Job {

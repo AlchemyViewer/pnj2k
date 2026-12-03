@@ -15,10 +15,12 @@
 //! as, and each quad's bound and residual; and for the whole row, as
 //! words of four bits a quad, which samples are significant, which reach
 //! their quad's bound, and the quads' contexts. The quads are then coded
-//! one by one into the VLC bit-stream, a pair's codewords and residuals
-//! together, their MEL symbols going into a word that the MEL coder takes
-//! when the row is done. Last, the bits each sample has in the MagSgn
-//! bit-stream are made sixteen samples at once and put a quad at a time.
+//! into the VLC bit-stream, a pair's codewords and residuals together,
+//! their MEL symbols going into a word that the MEL coder takes when the
+//! row is done: below the first row, where a pair's residuals take no MEL
+//! symbol, sixteen quads at once but for a lookup each; in the first, one
+//! by one. Last, the bits each sample has in the MagSgn bit-stream are
+//! made sixteen samples at once and put two quads, or one, at a time.
 //!
 //! The significance propagation and magnitude refinement passes read no
 //! sample. Which samples are significant, which have the plane's bit set
@@ -28,15 +30,18 @@
 //! turned column by column, sixteen columns to a word, and go out a group
 //! of four columns at a time.
 //!
-//! The squared error a cleanup pass leaves is summed in integers, sixteen
-//! samples at once, and so is the same whatever order it is summed in:
-//! the square of twice a sample's distance from what it decodes to, with
-//! its fraction bits, is a whole number. What a refinement pass removes
+//! The squared error a cleanup pass leaves, and for a block's first the
+//! error with nothing coded, is summed in integers as the pass reads the
+//! samples, sixteen at once, and so is the same whatever order it is
+//! summed in: the square of twice a sample's distance from what it
+//! decodes to, with its fraction bits, is a whole number. What a refinement pass removes
 //! comes from sums of its samples' bits and how many they are, the same
 //! whole number with no square taken.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, dispatch, f32x16, i32x16, mask32x16, u8x64, u32x8, u32x16, u64x8};
+use fearless_simd::{
+    Level, dispatch, f32x16, i32x16, mask32x16, u8x64, u32x4, u32x8, u32x16, u64x8,
+};
 
 use super::{Backward, Coder, Forward};
 use crate::tier1::ht::tables::ENCODE;
@@ -316,34 +321,60 @@ fn square(sample: u32, shift: u32, half: u32, middle: u32) -> u64 {
 /// The sum of [`square`] over the samples of `data`, `w` to a row.
 #[inline(always)]
 fn squares<S: Simd>(simd: S, data: &[u32], w: usize, shift: u32, half: u32, middle: u32) -> i128 {
-    let zero = u32x16::splat(simd, 0);
-    let low = u64x8::splat(simd, 0xFFFF_FFFF);
-    // The squares' low halves and their high halves, which 4096 of them
-    // do not carry out of.
-    let (mut small, mut large) = (u64x8::splat(simd, 0), u64x8::splat(simd, 0));
+    let mut sums = Squares::new(simd);
     let mut rest = 0u128;
     for row in data.chunks(w) {
         let (sixteens, last) = row.as_chunks::<16>();
         for samples in sixteens {
-            let magnitude = u32x16::from_slice(simd, samples) & u32x16::splat(simd, !NEG);
-            let known = magnitude >> shift;
-            let decoded = known
-                .simd_ne(zero)
-                .select((known + known + u32x16::splat(simd, middle)) << shift, zero);
-            let value = magnitude + magnitude + u32x16::splat(simd, half);
-            let distance = value.max(decoded) - value.min(decoded);
-            let (first, second) = simd.widening_mul_u32x16(distance, distance);
-            small += (first & low) + (second & low);
-            large += (first >> 32) + (second >> 32);
+            sums.add(simd, u32x16::from_slice(simd, samples), shift, half, middle);
         }
         for &sample in last {
             rest += u128::from(square(sample, shift, half, middle));
         }
     }
-    let sum = (u128::from(simd.reduce_sum_u64x8(large)) << 32)
-        + u128::from(simd.reduce_sum_u64x8(small))
-        + rest;
-    sum as i128
+    (sums.total(simd) + rest) as i128
+}
+
+/// Sums of [`square`] over sixteen samples at a time: of the squares' low
+/// halves and of their high halves, which 4096 of them do not carry out
+/// of.
+struct Squares<S: Simd> {
+    small: u64x8<S>,
+    large: u64x8<S>,
+}
+
+impl<S: Simd> Squares<S> {
+    #[inline(always)]
+    fn new(simd: S) -> Self {
+        Self {
+            small: u64x8::splat(simd, 0),
+            large: u64x8::splat(simd, 0),
+        }
+    }
+
+    /// Adds the squares of `samples`, as [`square`] gives them.
+    #[inline(always)]
+    fn add(&mut self, simd: S, samples: u32x16<S>, shift: u32, half: u32, middle: u32) {
+        let zero = u32x16::splat(simd, 0);
+        let low = u64x8::splat(simd, 0xFFFF_FFFF);
+        let magnitude = samples & u32x16::splat(simd, !NEG);
+        let known = magnitude >> shift;
+        let decoded = known
+            .simd_ne(zero)
+            .select((known + known + u32x16::splat(simd, middle)) << shift, zero);
+        let value = magnitude + magnitude + u32x16::splat(simd, half);
+        let distance = value.max(decoded) - value.min(decoded);
+        let (first, second) = simd.widening_mul_u32x16(distance, distance);
+        self.small += (first & low) + (second & low);
+        self.large += (first >> 32) + (second >> 32);
+    }
+
+    /// The squares added, all summed.
+    #[inline(always)]
+    fn total(&self, simd: S) -> u128 {
+        (u128::from(simd.reduce_sum_u64x8(self.large)) << 32)
+            + u128::from(simd.reduce_sum_u64x8(self.small))
+    }
 }
 
 /// The sum of the bits `keep` of the samples of `data`, `w` to a row, that
@@ -502,32 +533,42 @@ fn tally_at(
     (count, widest, squares, quads)
 }
 
-/// The squared error of the block with nothing coded, in steps squared.
-pub(super) fn before(level: Level, block: &Block<'_>) -> f64 {
-    let sum = dispatch!(level, simd => squares(simd, block.data, block.w, 31, block.half(), 0));
-    block.steps(sum)
-}
-
 /// Codes the HT cleanup pass at bit-plane `plane` (T.814 F.3) into the
 /// coder's packers, as [`Coder::cleanup`] does but for ending them, and
-/// gives the squared error left after it.
-pub(super) fn cleanup(coder: &mut Coder, level: Level, block: &Block<'_>, plane: u32) -> f64 {
-    let shift = block.frac + plane;
+/// gives the squared error left after it; and, where `before` asks for
+/// it, the squared error of the block with nothing coded. Both are in
+/// steps squared.
+pub(super) fn cleanup(
+    coder: &mut Coder,
+    level: Level,
+    block: &Block<'_>,
+    plane: u32,
+    before: bool,
+) -> (f64, Option<f64>) {
     coder.mel.clear();
-    let (bits, left) = dispatch!(level, simd => (
-        cleanup_at(simd, coder, block, shift),
-        squares(simd, block.data, block.w, shift, block.half(), block.middle(plane)),
-    ));
+    let (magsgn_bits, vlc_bits, left, whole) =
+        dispatch!(level, simd => cleanup_at(simd, coder, block, plane, before));
+    // The sums as a pass of their own makes them.
+    if cfg!(debug_assertions) {
+        let (data, w, half) = (block.data, block.w, block.half());
+        let (shift, middle) = (block.frac + plane, block.middle(plane));
+        let sums = dispatch!(level, simd => (
+            squares(simd, data, w, shift, half, middle),
+            squares(simd, data, w, 31, half, 0),
+        ));
+        assert_eq!(left, sums.0, "the error a cleanup pass leaves");
+        assert!(!before || whole == sums.1, "the error of the block");
+    }
     let Coder {
         quick, magsgn, vlc, ..
     } = coder;
     magsgn.clear();
-    stuff_forward(magsgn, &quick.magsgn, bits.0);
+    stuff_forward(magsgn, &quick.magsgn, magsgn_bits);
     // The VLC byte-stream's first four bits are the raw bits' first.
     vlc.start_vlc();
     (vlc.tmp, vlc.bits) = (0, 0);
-    stuff_backward(vlc, &quick.vlc, bits.1);
-    block.steps(left)
+    stuff_backward(vlc, &quick.vlc, vlc_bits);
+    (block.steps(left), before.then(|| block.steps(whole)))
 }
 
 /// The bits of `even` in the even places of a word and those of `odd`
@@ -576,6 +617,47 @@ fn sixteen<S: Simd>(simd: S, row: &[u32]) -> u32x16<S> {
     }
 }
 
+/// The four bits of each of the sixteen quads of `word`, the first the
+/// lowest, a lane each.
+#[inline(always)]
+fn nibbles<S: Simd>(simd: S, word: u64) -> u32x16<S> {
+    const SHIFTS: [u32; 16] = [0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28];
+    let halves = u32x8::splat(simd, word as u32).combine(u32x8::splat(simd, (word >> 32) as u32));
+    (halves >> u32x16::from_slice(simd, &SHIFTS)) & u32x16::splat(simd, 15)
+}
+
+/// The U-VLC codewords (T.814 Table 3) of pairs of residuals below 33,
+/// the first of each pair in `first` and the second in `second`, as a
+/// row of quads below the first codes them: both prefixes and then both
+/// suffixes, as bits and how many there are.
+#[inline(always)]
+fn residual_pairs<S: Simd>(simd: S, first: u32x8<S>, second: u32x8<S>) -> (u32x8<S>, u32x8<S>) {
+    let (a, b) = (uvlc_parts(simd, first), uvlc_parts(simd, second));
+    let prefixes = a[1] + b[1];
+    let bits = a[0] | b[0] << a[1] | a[2] << prefixes | b[2] << (prefixes + a[3]);
+    (bits, prefixes + a[3] + b[3])
+}
+
+/// Of residuals below 33, their U-VLC codewords' prefixes, the prefixes'
+/// bits, their suffixes and the suffixes' bits, as [`RESIDUAL`] has them.
+#[inline(always)]
+fn uvlc_parts<S: Simd>(simd: S, u: u32x8<S>) -> [u32x8<S>; 4] {
+    let (zero, one) = (u32x8::splat(simd, 0), u32x8::splat(simd, 1));
+    let (three, four, five) = (
+        u32x8::splat(simd, 3),
+        u32x8::splat(simd, 4),
+        u32x8::splat(simd, 5),
+    );
+    // 1 and 2 are their own prefixes; 3 and 4 a prefix of 4 and a bit of
+    // suffix, and the rest no prefix bits set and five of suffix.
+    let some = u.simd_ge(three);
+    let long = u.simd_ge(five);
+    let prefix = some.select(long.select(zero, four), u);
+    let suffix = some.select(u - long.select(five, three), zero);
+    let suffix_bits = some.select(long.select(five, one), zero);
+    [prefix, u.min(three), suffix, suffix_bits]
+}
+
 /// Of samples whose magnitudes are coded down to bit `shift`: which are
 /// significant, their exponents, and the values they are coded as.
 #[inline(always)]
@@ -597,18 +679,24 @@ fn ready<S: Simd>(simd: S, sample: u32x16<S>, shift: u32) -> (mask32x16<S>, u32x
     (on, exponent, twice - one - one + (sample >> 31))
 }
 
-/// The cleanup pass's bits into the coder's raw MagSgn and VLC
-/// bit-streams, of which it gives how many each has, and its symbols
-/// into the MEL coder.
+/// The cleanup pass at bit-plane `plane`: its bits into the coder's raw
+/// MagSgn and VLC bit-streams, of which it gives how many each has, and
+/// its symbols into the MEL coder; and the sum of the [`square`] of each
+/// sample, the error it leaves, which it takes as it reads them, and
+/// where `before` asks for it the same sum with nothing decoded.
 #[inline(always)]
 fn cleanup_at<S: Simd>(
     simd: S,
     coder: &mut Coder,
     block: &Block<'_>,
-    shift: u32,
-) -> (usize, usize) {
+    plane: u32,
+    before: bool,
+) -> (usize, usize, i128, i128) {
     let Block { data, w, h, .. } = *block;
     let (qw, qh) = (w.div_ceil(2), h.div_ceil(2));
+    let shift = block.frac + plane;
+    let (half, middle) = (block.half(), block.middle(plane));
+    let (mut squares, mut whole) = (Squares::new(simd), Squares::new(simd));
     let Coder { quick, mel, .. } = coder;
     let Quick {
         magsgn,
@@ -637,6 +725,11 @@ fn cleanup_at<S: Simd>(
     let mut bounds = [0u32; SIDE / 2];
     let mut residuals = [0u32; SIDE / 2];
     let mut tolds = [0u32; SIDE / 2];
+    // Below the first row, for sixteen quads, what each quad's codeword is
+    // looked up by and what is looked up; and for each pair of them the
+    // bits it puts in the VLC bit-stream and how many.
+    let (mut indices, mut words) = ([0u32; 16], [0u32; 16]);
+    let mut codes = [[0u32; 8]; 2];
     // The significance patterns of the row of quads above.
     let mut north = 0u128;
     *significant = [0; SIDE];
@@ -656,9 +749,21 @@ fn cleanup_at<S: Simd>(
         let (mut rows, mut reach) = ([0u64; 2], [0u64; 2]);
         for i in 0..w.div_ceil(16) {
             let at = 16 * i;
-            let (on, exponent, value) = ready(simd, sixteen(simd, &upper[at..]), shift);
+            let samples = sixteen(simd, &upper[at..]);
+            squares.add(simd, samples, shift, half, middle);
+            if before {
+                whole.add(simd, samples, 31, half, 0);
+            }
+            let (on, exponent, value) = ready(simd, samples, shift);
             let (under, deeper, other) = match lower {
-                Some(row) => ready(simd, sixteen(simd, &row[at..]), shift),
+                Some(row) => {
+                    let samples = sixteen(simd, &row[at..]);
+                    squares.add(simd, samples, shift, half, middle);
+                    if before {
+                        whole.add(simd, samples, 31, half, 0);
+                    }
+                    ready(simd, samples, shift)
+                }
                 None => (zero.simd_ne(zero), zero, zero),
             };
             // Sixteen of each, which past a row's last sample are of no
@@ -725,6 +830,52 @@ fn cleanup_at<S: Simd>(
             let mut pattern = (patterns >> (4 * from)) as u64;
             let mut reaching = (reaches >> (4 * from)) as u64;
             let mut context = (around >> (4 * from)) as u64;
+            if qy > 0 {
+                // Below the first row a pair's residuals take no MEL
+                // symbol and their codewords depend on nothing else: what
+                // the quads' codewords are looked up by, their symbols,
+                // and each pair's codewords and residuals together are
+                // made sixteen quads at once, but for the lookups, one a
+                // quad; and a pair's bits then take a put.
+                let n = to - from;
+                if (pattern | context) & (u64::MAX >> (64 - 4 * n)) == 0 {
+                    count += n as u32;
+                    continue;
+                }
+                let quads = mask32x16::from_bitmask(simd, (1 << n) - 1);
+                let rho = nibbles(simd, pattern);
+                let context = nibbles(simd, context);
+                let index = (context << 8) | (rho << 4) | nibbles(simd, reaching);
+                quads.select(index, zero).store_slice(&mut indices);
+                let quiet = (quads & context.simd_eq(zero)).to_bitmask();
+                let (bits, more) = taken(rho.simd_ne(zero).to_bitmask(), quiet);
+                symbols |= u64::from(bits) << count;
+                count += more;
+                // The lookups alone one by one; past the last quad, of
+                // none.
+                for (word, &index) in words.iter_mut().zip(&indices) {
+                    *word = u32::from(table[index as usize]);
+                }
+                let word = u32x16::from_slice(simd, &words);
+                (word >> 12).store_slice(&mut tolds[from..from + 16]);
+                let (left, right) = (word & u32x16::splat(simd, 0x7F)).split();
+                let (first_code, second_code) = left.deinterleave(right);
+                let (left, right) = ((word >> 8) & u32x16::splat(simd, 7)).split();
+                let (first_bits, second_bits) = left.deinterleave(right);
+                let (left, right) = u32x16::from_slice(simd, &residuals[from..from + 16]).split();
+                let (first, second) = left.deinterleave(right);
+                let (bits, lengths) = residual_pairs(simd, first, second);
+                // A pair's two codewords and then its residuals', 30 bits
+                // at most.
+                let both = first_bits + second_bits;
+                let code = first_code | second_code << first_bits | bits << both;
+                code.store_slice(&mut codes[0]);
+                (both + lengths).store_slice(&mut codes[1]);
+                for pair in 0..n.div_ceil(2) {
+                    vlc.put(codes[0][pair], codes[1][pair]);
+                }
+                continue;
+            }
             let mut qx = from;
             while qx < to {
                 // A quad with no significant sample and none around it is
@@ -795,6 +946,7 @@ fn cleanup_at<S: Simd>(
         // where it is not significant. A quad's four run down its first
         // column and then its second.
         let mut fields = [[0u32; 16]; 4];
+        let (mut quads, mut counts) = ([0u64; 8], [0u32; 8]);
         for at in (0..w).step_by(16) {
             let (upper, under) = (rows[0] >> at & 0xFFFF, rows[1] >> at & 0xFFFF);
             if upper | under == 0 {
@@ -815,6 +967,41 @@ fn cleanup_at<S: Simd>(
             let [uppers, unders] = &values;
             let value = u32x16::from_slice(simd, &uppers[at..at + 16]) & ((one << above) - one);
             let other = u32x16::from_slice(simd, &unders[at..at + 16]) & ((one << below) - one);
+            // Each quad's four together, where they come to 56 bits at
+            // most, as a quad's samples of a block well above its last
+            // plane do: a column's two, and then the quad's two columns.
+            let (left, right) = (above + below).split();
+            let (firsts, seconds) = left.deinterleave(right);
+            let lengths = firsts + seconds;
+            if lengths.simd_le(u32x8::splat(simd, 56)).all_true() {
+                let (value, other, above) = (value.widen(), other.widen(), above.widen());
+                let columns = (value.0 | other.0 << above.0, value.1 | other.1 << above.1);
+                let (first, second) = columns.0.deinterleave(columns.1);
+                let (low, high) = firsts.widen();
+                let quad = first | second << low.combine(high);
+                let n = (w - at).min(16).div_ceil(2);
+                // Two quads together where those come to 56 bits as well.
+                let (left, right) = lengths.split();
+                let (firsts, seconds) = left.deinterleave(right);
+                let both = firsts + seconds;
+                if both.simd_le(u32x4::splat(simd, 56)).all_true() {
+                    let (left, right) = quad.split();
+                    let (first, second) = left.deinterleave(right);
+                    let (low, high) = firsts.widen();
+                    (first | second << low.combine(high)).store_slice(&mut quads[..4]);
+                    both.store_slice(&mut counts[..4]);
+                    for q in 0..n.div_ceil(2) {
+                        magsgn.put_wide(quads[q], counts[q]);
+                    }
+                } else {
+                    quad.store_slice(&mut quads);
+                    lengths.store_slice(&mut counts);
+                    for q in 0..n {
+                        magsgn.put_wide(quads[q], counts[q]);
+                    }
+                }
+                continue;
+            }
             value.store_slice(&mut fields[0]);
             above.store_slice(&mut fields[1]);
             other.store_slice(&mut fields[2]);
@@ -842,7 +1029,12 @@ fn cleanup_at<S: Simd>(
             }
         }
     }
-    (magsgn.end(), vlc.end())
+    // A row's sixteens past its last sample are zeros, each of which is
+    // half a step from what it decodes to.
+    let past = (h * (16 * w.div_ceil(16) - w)) as u128 * u128::from(half);
+    let left = squares.total(simd) - past;
+    let whole = if before { whole.total(simd) - past } else { 0 };
+    (magsgn.end(), vlc.end(), left as i128, whole as i128)
 }
 
 /// The stripe of `rows` that begins at row `y` of a block of `h` rows,
