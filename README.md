@@ -224,10 +224,11 @@ textures from one viewer's cache:
 
 ## Safety
 
-The codec crate forbids `unsafe` code. The C API is the only shipped crate
-that uses it, with a safety comment for each block. No input should cause
-a panic or out-of-bounds access. Fuzz targets check parsing, decoding,
-extension, colour conversion and encoding against that requirement.
+The codec crate and the command-line tool forbid `unsafe` code. The C API
+is the only shipped crate that uses it, with a safety comment for each
+block. No input should cause a panic or out-of-bounds access. Fuzz targets
+check parsing, decoding, extension, colour conversion and encoding against
+that requirement.
 
 `Limits` bound allocations driven by headers and the number of progression
 volumes read per tile. [SECURITY.md](SECURITY.md) defines security bugs and

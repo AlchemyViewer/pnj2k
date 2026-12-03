@@ -3,6 +3,8 @@
 //! PNM or PGX images as codestreams or JP2 files, from Part 1's defaults or
 //! Second Life's upload profile, and transcodes Part 1 codestreams to HTJ2K.
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};

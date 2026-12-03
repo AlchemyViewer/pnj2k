@@ -99,11 +99,11 @@ semantic versioning and may change without a compatibility guarantee.
 
 ## Unsafe code
 
-The codec crate forbids `unsafe` code (`#![forbid(unsafe_code)]`). Among
-the shipped crates, `unsafe` appears only in the C API. Outside them it
-appears in development code: the counting allocators of `pnj2k`'s
-integration tests, and the OpenJPEG bindings, heap counting and core
-pinning of `pnj2k-oracle`.
+The codec crate and the command-line tool forbid `unsafe` code
+(`#![forbid(unsafe_code)]`). Among the shipped crates, `unsafe` appears
+only in the C API. Outside them it appears in development code: the
+counting allocators of `pnj2k`'s integration tests, and the OpenJPEG
+bindings, heap counting and core pinning of `pnj2k-oracle`.
 
 - Every `unsafe` block has a `// SAFETY:` comment saying why its invariant
   holds (`clippy::undocumented_unsafe_blocks`).

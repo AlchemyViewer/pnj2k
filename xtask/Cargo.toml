@@ -10,7 +10,6 @@ publish = false
 [dependencies]
 cbindgen.workspace = true
 cc.workspace = true
-pnj2k.workspace = true
 
 [lints]
 workspace = true
