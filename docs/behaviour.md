@@ -330,7 +330,13 @@ In lenient mode:
   that point or on the end of the data or its tile-part; otherwise the
   decoder searches forward from it for the next valid marker
   (`Warning::UnknownMarker`). The warning names the part of ISO/IEC 15444
-  that defines the code, where one does.
+  that defines the code, where one does. Part 2's marker segments (T.801
+  Table A.19) are among them: present only where Rsiz flags the Part 2
+  capability each carries, which is refused (below), they are segments
+  Part 1 does not specify, which A.1 has a decoder discard by their length,
+  as it does Part 8's and Part 11's. A decode then gives what the
+  codestream gives without them, which is not what a Part 2 decoder gives
+  where they change decoding.
 - **Misplaced markers.** A marker segment Part 1 assigns, where T.800 does
   not allow it, is skipped (`Warning::MisplacedMarker`): a COD, COC, QCD,
   QCC or RGN in a tile-part other than its tile's first, a main header
@@ -657,15 +663,14 @@ In lenient mode:
   sizes, decomposition levels, progression orders, component indices
   (`Error::Invalid`). PPM and PPT marker segments in the same codestream
   (`Error::Invalid`).
-- **Part 2 and later.** Part 2 marker segments (T.801 Table A.19), in a
-  main or tile-part header, all but RLT, an index of precinct lengths that
-  changes nothing decoded and is skipped as an unknown marker; a SIZ whose
-  Rsiz sets bit 15 with any of the capability bits 0 to 11; Part 2 values
-  in Part 1's own segments (wavelet kernels, array-based component
-  transforms, quantisation and region-of-interest styles); Part 15's
-  code-block style bit 7 without its bit 6; a CAP marker segment that
-  flags a part other than Part 15
-  (`Error::Unsupported`, naming what the data needs).
+- **Part 2 and later.** A SIZ whose Rsiz sets bit 15 with any of the
+  capability bits 0 to 11; Part 2 values in Part 1's own segments
+  (wavelet kernels, array-based component transforms, quantisation and
+  region-of-interest styles); Part 15's code-block style bit 7 without
+  its bit 6; a CAP marker segment that flags a part other than Part 15
+  (`Error::Unsupported`, naming what the data needs). Part 2's marker
+  segments in a codestream that flags none of its capabilities are
+  skipped (Unknown markers, above), and strict mode refuses them.
 - **Other file formats.** A JP2 file's file type box must name JP2 as its
   brand or in its compatibility list (I.5.2), or JPH, which makes it a JPH
   file (T.814 D.3). Motion JPEG 2000 files, JPX files that are not JP2

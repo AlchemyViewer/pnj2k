@@ -99,14 +99,8 @@ fn peak<R>(f: impl FnOnce() -> R) -> (R, u64) {
 const EXPECTED: &[(&str, &str, &[&str])] = &[
     (
         "unsupported",
-        "Part 2: other wavelet kernels, coding style options and component \
-         transforms",
-        &[
-            "edf_c2_20.jp2",
-            "issue400.jp2",
-            "issue495.jp2",
-            "issue820.jp2",
-        ],
+        "Part 2: other wavelet kernels and coding style options",
+        &["edf_c2_20.jp2", "issue400.jp2", "issue495.jp2"],
     ),
     (
         "over a limit",
@@ -124,12 +118,15 @@ const EXPECTED: &[(&str, &str, &[&str])] = &[
     ),
     (
         "truncated",
-        "the data ends before the main header does",
+        "the data ends before the main header does; in issue820.jp2, after \
+         Part 2 marker segments its SIZ flags no capability for, which are \
+         skipped",
         &[
             "edf_c2_1673169.jp2",
             "edf_c2_1674177.jp2",
             "issue362-2866.jp2",
             "issue362-2894.jp2",
+            "issue820.jp2",
         ],
     ),
     (

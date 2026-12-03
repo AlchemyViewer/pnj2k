@@ -498,6 +498,26 @@ B.12.1.5 leaves unrestricted, is not warned of.
 sampled 3 or 6 apart, and under POC volumes over one component or both,
 in both modes.
 
+## Marker segments of other parts
+
+T.800 A.1: "When a marker segment that is not specified in this
+Recommendation | International Standard appears in a codestream, the
+decoder shall use the length parameter to discard the marker segment."
+Part 2's marker segments (T.801 Table A.19) are each "present only if"
+the capability it carries is flagged in Rsiz (T.801 A.2.1), and a
+codestream whose Rsiz flags a Part 2 capability is refused in either
+mode (`Error::Unsupported`). In any other, such a segment is one Part 1
+does not specify, its code reserved by T.800 Table A.1, as Part 8's SEC
+(T.807) and Part 11's JPWL segments (T.810) are. Lenient mode discards
+each by its length, as A.1 asks, and warns of it
+(`Warning::UnknownMarker`, naming its part): the codestream decodes as
+it does without the segment, which is not what a decoder of that part
+gives where the segment changes decoding. Strict mode refuses it.
+`part_2_segments_are_skipped_by_their_length_where_rsiz_flags_no_part_2`
+and `sec_and_jpwl_marker_segments_are_unknown_and_name_their_parts`, in
+`crates/pnj2k/src/codestream/tests.rs`, put each code in a main header
+and in a tile-part header, and parse and decode each in both modes.
+
 ## Encoder
 
 The informative Annex D defines encoder compliance by successful decoding

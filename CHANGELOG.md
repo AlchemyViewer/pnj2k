@@ -215,6 +215,13 @@ as written.
   tile-parts were shuffled whole decodes as it was encoded, where it was
   read in the order the codestream holds it and garbled; a tile with an
   index missing or repeated still is.
+- Lenient mode discards a Part 2 marker segment (T.801 Table A.19) by its
+  length, as T.800 A.1 has a decoder discard a segment it does not
+  specify, where SIZ flags no Part 2 capability, and warns of it
+  (`Warning::UnknownMarker`, naming Part 2), as it does Part 8's and
+  Part 11's; strict mode refuses it. Such a codestream was refused with
+  `Error::Unsupported` in either mode. One whose SIZ flags a Part 2
+  capability still is.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or

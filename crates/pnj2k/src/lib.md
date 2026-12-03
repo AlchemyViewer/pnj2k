@@ -318,10 +318,12 @@ assert_eq!(image.width(), 256);
 
 # Known limits
 
-- Part 2 marker segments and capabilities, and JPEG 2000
-  files whose file type box lists neither JP2 nor JPH (Motion JPEG 2000,
-  JPX files that are not JP2 compatible) are refused with
-  [`Error::Unsupported`], which names what the data needs.
+- Part 2 capabilities, and JPEG 2000 files whose file type box lists
+  neither JP2 nor JPH (Motion JPEG 2000, JPX files that are not JP2
+  compatible) are refused with [`Error::Unsupported`], which names what the data
+  needs. A Part 2 marker segment in a codestream that flags no Part 2
+  capability is one Part 1 does not specify: it is skipped by its length,
+  with a warning, as T.800 A.1 asks, and strict mode refuses it.
 - An HT code-block's passes come in sets that each code it over again, so
   quality layers cost HTJ2K what they do not cost Part 1. An encode
   writes each code-block's one HT set whole in one layer, which every

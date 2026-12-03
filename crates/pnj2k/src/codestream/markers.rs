@@ -73,22 +73,6 @@ pub(crate) fn defined_by(code: u16) -> Option<&'static str> {
     }
 }
 
-/// The Part 2 capability a marker segment of T.801 Table A.19 carries,
-/// where decoding the codestream needs it: every one but RLT, an index of
-/// precinct lengths.
-pub(crate) fn part2_capability(code: u16) -> Option<&'static str> {
-    Some(match code {
-        0xFF70 => "variable DC offsets (Part 2)",
-        0xFF71 => "visual masking (Part 2)",
-        0xFF72 | 0xFF73 => "arbitrary decomposition styles (Part 2)",
-        0xFF74 | 0xFF75 | 0xFF77 | 0xFF78 => "multiple component transformations (Part 2)",
-        0xFF76 => "non-linear point transformations (Part 2)",
-        0xFF79 => "arbitrary transformation kernels (Part 2)",
-        0xFF5A | 0xFF5B => "precinct-dependent quantisation (Part 2)",
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,9 +92,9 @@ mod tests {
         assert!(valid_in_main_header(SOT) && valid_in_tile_part_header(SOD));
         assert!(!is_part1(0xFF74) && defined_by(0xFF74) == Some("Part 2"));
         assert_eq!(defined_by(0xFF67), Some("Part 11"));
-        for code in [0xFF5A, 0xFF5B, 0xFF70, 0xFF71, 0xFF79] {
-            assert!(part2_capability(code).is_some() && defined_by(code) == Some("Part 2"));
+        for code in [0xFF5A, 0xFF5B, 0xFF70, 0xFF71, 0xFF79, 0xFF94] {
+            assert!(!is_part1(code) && defined_by(code) == Some("Part 2"));
         }
-        assert!(part2_capability(0xFF94).is_none() && defined_by(0xFF94) == Some("Part 2"));
+        assert_eq!(defined_by(0xFF65), Some("Part 8"));
     }
 }

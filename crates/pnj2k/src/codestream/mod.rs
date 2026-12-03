@@ -11,10 +11,13 @@
 //!
 //! - Codes 0xFF30 to 0xFF3F carry no segment and are skipped, as A.1.3
 //!   requires, with no warning, however many come in a row.
-//! - Part 2's marker segments (T.801 Table A.19) fail the parse with
-//!   [`Error::Unsupported`] in either mode, all but RLT, which changes
-//!   nothing decoded; so do Part 2 capabilities flagged in SIZ.
-//! - In a main or tile-part header, another code Part 1 does not assign
+//! - Part 2 capabilities flagged in SIZ fail the parse with
+//!   [`Error::Unsupported`] in either mode. Part 2's marker segments
+//!   (T.801 Table A.19) are present only where SIZ flags the capability
+//!   each carries, so that elsewhere they are segments Part 1 does not
+//!   specify, which a decoder discards by their length (A.1); so are
+//!   Part 8's and Part 11's.
+//! - In a main or tile-part header, a code Part 1 does not assign
 //!   ([`Warning::UnknownMarker`]) or a marker segment Part 1 assigns that
 //!   the header may not hold ([`Warning::MisplacedMarker`]) is skipped: by
 //!   its length where that lands exactly on a marker valid at that point,
@@ -90,7 +93,7 @@ use crate::{Error, Limits, Mode, Warning, limits};
 use markers::{
     CAP, COC, COD, COM, CPF, CRG, EOC, PLM, PLT, POC, PRF, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
     defined_by, is_lengthless, is_main_header_segment, is_part1, is_tile_part_segment,
-    part2_capability, valid_in_main_header, valid_in_tile_part_header,
+    valid_in_main_header, valid_in_tile_part_header,
 };
 use params::Resolver;
 use reader::{u16_at, u32_at};
@@ -1154,8 +1157,9 @@ impl<'a> MainHeader<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] for a Part 2 marker segment decoding needs,
-    /// and as [`MainHeader::segment`] for a marker segment.
+    /// As [`MainHeader::segment`] for a marker segment, and
+    /// [`Error::Truncated`] where the data ends inside another or its
+    /// length.
     fn next(&mut self) -> Result<Marker<'a>, Error> {
         loop {
             let pos = self.pos;
@@ -1181,9 +1185,6 @@ impl<'a> MainHeader<'a> {
                     body,
                     bad_length,
                 });
-            }
-            if let Some(capability) = part2_capability(code) {
-                return Err(Error::Unsupported(capability));
             }
             // A prefix that ends inside the segment, or its length, holds
             // too little to tell where it ends.
@@ -2293,9 +2294,6 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-            }
-            if let Some(capability) = part2_capability(code) {
-                return Err(Error::Unsupported(capability));
             }
             if let (Some((last, offset)), true) = (last.take(), code < 0xFF00) {
                 // The last segment's length ends on bytes that are not a

@@ -202,10 +202,12 @@ textures from one viewer's cache:
 
 ## Known limits
 
-- Part 2 capabilities and marker segments, and file types without JP2
-  or JPH compatibility are unsupported. Errors identify the
-  unsupported feature. This includes Motion JPEG 2000 and incompatible JPX
-  files. JPIP is outside the project's scope.
+- Part 2 capabilities, and file types without JP2 or JPH compatibility
+  are unsupported. Errors identify the unsupported feature. This includes
+  Motion JPEG 2000 and incompatible JPX files. A Part 2 marker segment in
+  a codestream that flags no Part 2 capability is skipped by its length,
+  with a warning, as T.800 A.1 asks, and strict mode refuses it. JPIP is
+  outside the project's scope.
 - Blocks deeper than 62 bit-planes decode their 62 most significant planes
   and discard lower passes. Such depths require a large ROI shift. T.803
   A.1.6 permits partial decoding beyond the compliance class's guarantee,

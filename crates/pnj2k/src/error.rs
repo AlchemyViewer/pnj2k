@@ -41,9 +41,9 @@ pub enum Error {
     /// The data needs something this crate does not decode.
     ///
     /// It is outside Part 1, HTJ2K and their JP2 and JPH file formats, or
-    /// outside what this crate decodes of them: a Part 2 capability or marker
-    /// segment that changes decoding, or a Motion JPEG 2000 or JPX file that
-    /// a JP2 reader cannot read.
+    /// outside what this crate decodes of them: a Part 2 capability SIZ
+    /// flags, or a Part 2 value in a Part 1 marker segment, or a Motion JPEG
+    /// 2000 or JPX file that a JP2 reader cannot read.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
     /// The image exceeds [`Limits`](crate::Limits).
@@ -164,7 +164,10 @@ pub enum Warning {
     /// A marker segment the decoder does not know.
     ///
     /// It was skipped by its length where that ended on a marker valid there,
-    /// and otherwise by searching forward for one.
+    /// and otherwise by searching forward for one. A marker segment of Part 2
+    /// (T.801 Table A.19), Part 8 or Part 11 is one, in a codestream whose
+    /// SIZ flags no Part 2 capability: T.800 A.1 has a decoder discard a
+    /// segment it does not specify by its length.
     UnknownMarker {
         /// The marker code, 0xFF00 to 0xFFFF; or, where damage left no
         /// marker where one should begin (after a marker that carries no

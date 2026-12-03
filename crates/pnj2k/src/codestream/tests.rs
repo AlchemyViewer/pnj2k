@@ -2058,52 +2058,69 @@ fn a_probe_reports_the_first_cod_where_a_parse_takes_the_later() {
     assert_eq!(probe(&b).unwrap().layers, 1);
 }
 
+/// T.801's marker segments (Table A.19) are present only where Rsiz flags
+/// the Part 2 capability each carries, and a codestream that flags one is
+/// refused. Where Rsiz flags none, as a Part 1 codestream's does, such a
+/// segment is one this Recommendation does not specify, which a decoder
+/// discards by its length (T.800 A.1): lenient mode skips it with a
+/// warning that names Part 2, in a main or tile-part header, and decodes
+/// the codestream as it would without it; strict mode refuses it, and a
+/// probe reads past it.
 #[test]
-fn part_2_segments_that_change_decoding_are_refused() {
-    let cases = [
-        (0xFF70, "variable DC offsets (Part 2)"),
-        (0xFF71, "visual masking (Part 2)"),
-        (0xFF72, "arbitrary decomposition styles (Part 2)"),
-        (0xFF73, "arbitrary decomposition styles (Part 2)"),
-        (0xFF74, "multiple component transformations (Part 2)"),
-        (0xFF75, "multiple component transformations (Part 2)"),
-        (0xFF76, "non-linear point transformations (Part 2)"),
-        (0xFF77, "multiple component transformations (Part 2)"),
-        (0xFF78, "multiple component transformations (Part 2)"),
-        (0xFF79, "arbitrary transformation kernels (Part 2)"),
-        (0xFF5A, "precinct-dependent quantisation (Part 2)"),
-        (0xFF5B, "precinct-dependent quantisation (Part 2)"),
+fn part_2_segments_are_skipped_by_their_length_where_rsiz_flags_no_part_2() {
+    let codes = [
+        0xFF70, 0xFF71, 0xFF72, 0xFF73, 0xFF74, 0xFF75, 0xFF76, 0xFF77, 0xFF78, 0xFF79, 0xFF5A,
+        0xFF5B, 0xFF94,
     ];
-    for (code, what) in cases {
-        let refused = Error::Unsupported(what);
-        // Before the main header's COD, so that a probe meets it too.
-        let mut b = vec![0xFF, 0x4F];
-        seg(&mut b, SIZ, &siz(8, 8, 8, 1));
-        seg(&mut b, code, &[0, 0, 0]);
-        seg(&mut b, markers::COD, &COD);
-        seg(&mut b, markers::QCD, &QCD);
-        let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
-        assert_eq!(lenient_err(&b), refused, "{code:04X}");
-        assert_eq!(probe(&b), Err(refused.clone()), "{code:04X}");
+    let plain = tiny_codestream();
+    let grey = |b: &[u8], cs: &Codestream| {
+        let image = crate::Decoder::new()
+            .decode(cs, b, &crate::DecodeRequest::new())
+            .unwrap();
+        image.as_u8().unwrap().to_vec()
+    };
+    let want = grey(&plain, &lenient(&plain));
+    for code in codes {
+        // Before the main header's COD, so that a probe meets it too, and
+        // in a tile-part header; with Rsiz 0, and with bit 15 alone, which
+        // flags no capability.
+        let mut main = vec![0xFF, 0x4F];
+        seg(&mut main, SIZ, &siz(8, 8, 8, 1));
+        let in_main = main.len();
+        seg(&mut main, code, &[0, 0, 0]);
+        seg(&mut main, markers::COD, &COD);
+        seg(&mut main, markers::QCD, &QCD);
+        let main = eoc([main, tile_part(0, &[], &[0, 0], None)].concat());
         let mut header = Vec::new();
         seg(&mut header, code, &[0, 0, 0]);
-        let b = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
-        assert_eq!(lenient_err(&b), refused, "{code:04X} in a tile-part header");
+        let in_tile = main_header(1).len() + 12;
+        let tile = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
+        for (mut b, at) in [(main, in_main), (tile, in_tile)] {
+            for rsiz in [0u16, 0x8000] {
+                b[6..8].copy_from_slice(&rsiz.to_be_bytes());
+                let skipped = Warning::UnknownMarker {
+                    code,
+                    offset: at,
+                    defined_by: Some("Part 2"),
+                };
+                let cs = lenient(&b);
+                let warned = std::slice::from_ref(&skipped);
+                assert_eq!(cs.warnings(), warned, "{code:04X} at {at}");
+                assert_eq!(grey(&b, &cs), want, "{code:04X} at {at}");
+                assert_eq!(
+                    Codestream::parse(&b, Mode::Strict).unwrap_err(),
+                    Error::Strict(skipped),
+                    "{code:04X} at {at}"
+                );
+                assert_eq!(probe(&b).unwrap().width, 8, "{code:04X} at {at}");
+            }
+            // An Rsiz that flags the capability is refused, in either mode.
+            b[6..8].copy_from_slice(&0x8100u16.to_be_bytes());
+            let flagged = Error::Unsupported("multiple component transformations (Part 2)");
+            assert_eq!(refused(&b), flagged, "{code:04X} at {at}");
+        }
     }
-    // RLT, an index of precinct lengths, changes nothing decoded.
-    let mut header = Vec::new();
-    seg(&mut header, 0xFF94, &[0, 0, 0]);
-    let b = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
-    assert_eq!(
-        lenient(&b).warnings(),
-        [Warning::UnknownMarker {
-            code: 0xFF94,
-            offset: main_header(1).len() + 12,
-            defined_by: Some("Part 2")
-        }]
-    );
 }
-
 #[test]
 fn part_2_capabilities_in_rsiz_are_refused() {
     let with_rsiz = |rsiz: u16| {
@@ -3312,30 +3329,40 @@ fn every_part_2_capability_in_rsiz_is_refused() {
     }
 }
 
-/// T.807's SEC marker segment (0xFF65) is no part of Part 1: it is
-/// skipped with a warning that names its part, and strict mode refuses it.
+/// T.807's SEC marker segment (0xFF65) and T.810's JPWL ones (0xFF66 to
+/// 0xFF69) are no part of Part 1, as Part 2's are not: each is skipped by
+/// its length with a warning that names its part, and strict mode
+/// refuses it.
 #[test]
-fn a_sec_marker_segment_is_unknown_and_names_part_8() {
-    let sec: (u16, &[u8]) = (0xFF65, &[0, 0, 0, 0]);
-    for (b, at) in [
-        (
-            codestream(1, &[BOTH[0], BOTH[1], sec], &[]),
-            main_header(1).len(),
-        ),
-        (codestream(1, &BOTH, &[sec]), main_header(1).len() + 12),
+fn sec_and_jpwl_marker_segments_are_unknown_and_name_their_parts() {
+    for (code, part) in [
+        (0xFF65, "Part 8"),
+        (0xFF66, "Part 11"),
+        (0xFF67, "Part 11"),
+        (0xFF68, "Part 11"),
+        (0xFF69, "Part 11"),
     ] {
-        let want = Warning::UnknownMarker {
-            code: 0xFF65,
-            offset: at,
-            defined_by: Some("Part 8"),
-        };
-        let cs = lenient(&b);
-        assert_eq!(cs.warnings(), std::slice::from_ref(&want));
-        assert_eq!(cs.tile_parts.len(), 1);
-        assert_eq!(
-            Codestream::parse(&b, Mode::Strict).unwrap_err(),
-            Error::Strict(want)
-        );
+        let unknown: (u16, &[u8]) = (code, &[0, 0, 0, 0]);
+        for (b, at) in [
+            (
+                codestream(1, &[BOTH[0], BOTH[1], unknown], &[]),
+                main_header(1).len(),
+            ),
+            (codestream(1, &BOTH, &[unknown]), main_header(1).len() + 12),
+        ] {
+            let want = Warning::UnknownMarker {
+                code,
+                offset: at,
+                defined_by: Some(part),
+            };
+            let cs = lenient(&b);
+            assert_eq!(cs.warnings(), std::slice::from_ref(&want));
+            assert_eq!(cs.tile_parts.len(), 1);
+            assert_eq!(
+                Codestream::parse(&b, Mode::Strict).unwrap_err(),
+                Error::Strict(want)
+            );
+        }
     }
 }
 
