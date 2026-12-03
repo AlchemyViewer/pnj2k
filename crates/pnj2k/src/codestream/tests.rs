@@ -233,6 +233,150 @@ fn a_length_that_misses_the_next_marker_is_searched_past() {
     assert!(matches!(cs.warnings(), [Warning::LengthMismatch { .. }]));
 }
 
+/// A length that lands on a later SOT or EOC marker but spans another
+/// tile-part's SOT, which packet data cannot hold, ends the tile-part at
+/// that SOT: the tile-parts it spans are read, not taken for its packet
+/// data.
+#[test]
+fn a_length_spanning_tile_parts_ends_at_the_first_sot() {
+    let at = main_header(3).len();
+    let first = tile_part(0, &[], &[1, 2, 3, 4], None);
+    let second = tile_part(1, &[], &[5, 6], None);
+    let third = tile_part(2, &[], &[7], None);
+    // Landing on the third tile-part's SOT, on EOC, and on the end of data
+    // that holds no EOC.
+    let over_second = first.len() + second.len();
+    let over_both = over_second + third.len();
+    for (psot, with_eoc) in [(over_second, true), (over_both, true), (over_both, false)] {
+        let mut first = first.clone();
+        first[6..10].copy_from_slice(&(psot as u32).to_be_bytes());
+        let mut b = [main_header(3), first, second.clone(), third.clone()].concat();
+        if with_eoc {
+            b = eoc(b);
+        }
+        let cs = lenient(&b);
+        let mismatch = Warning::LengthMismatch { offset: at };
+        let mut want = vec![mismatch.clone()];
+        if !with_eoc {
+            want.push(Warning::Truncated);
+        }
+        assert_eq!(cs.warnings(), want, "{psot}");
+        assert_eq!(cs.tile_parts.len(), 3, "{psot}");
+        assert_eq!(
+            cs.tile_parts[0].claimed_end - cs.tile_parts[0].data_start,
+            4
+        );
+        for t in 0..3 {
+            assert_eq!(cs.tiles[t].as_ref().unwrap().parts, [t as u32]);
+        }
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(mismatch)
+        );
+    }
+    // Spanning EOC, landing on the end of the data after it.
+    let mut first = first.clone();
+    let psot = first.len() + 2 + 4;
+    first[6..10].copy_from_slice(&(psot as u32).to_be_bytes());
+    let mut b = eoc([main_header(3), first].concat());
+    b.extend_from_slice(b"heap");
+    assert_eq!(
+        lenient(&b).warnings(),
+        [
+            Warning::LengthMismatch { offset: at },
+            Warning::TrailingData {
+                offset: b.len() - 4
+            }
+        ]
+    );
+}
+
+/// In an image of one tile, a length that spans the tile's own tile-parts
+/// ends the tile-part at the first SOT in it too: the tile-part it lands
+/// on is not the next by its index, or its EOC comes before the tile's
+/// count of tile-parts is met. Only where the index and count say no
+/// tile-part is missing, which a spanned one makes wrong as well, does
+/// lenient mode take the length unsearched; strict mode searches it and
+/// fails.
+#[test]
+fn a_length_spanning_a_tiles_own_tile_parts_ends_at_the_first_sot() {
+    let at = main_header(1).len();
+    let part = |index: u8, count: u8, psot: Option<u32>| {
+        let mut tp = part_index(tile_part(0, &[], &[1, 2, 3], psot), index);
+        tp[11] = count;
+        tp
+    };
+    let len = part(0, 0, None).len() as u32;
+    // Three tile-parts counted or not, the first's length landing on the
+    // third's SOT or on EOC.
+    for (count, over) in [(0, 2), (3, 2), (0, 3), (3, 3)] {
+        let parts = [
+            part(0, count, Some(over * len)),
+            part(1, count, None),
+            part(2, count, None),
+        ];
+        let b = eoc([main_header(1), parts.concat()].concat());
+        let cs = lenient(&b);
+        assert_eq!(
+            cs.warnings(),
+            [Warning::LengthMismatch { offset: at }],
+            "{count} {over}"
+        );
+        assert_eq!(cs.tiles[0].as_ref().unwrap().parts, [0, 1, 2]);
+        Codestream::parse(&b, Mode::Strict).unwrap_err();
+    }
+    // Two tile-parts each counting one, the first's length landing on EOC:
+    // the count is as wrong as the length.
+    let b = eoc([main_header(1), part(0, 1, Some(2 * len)), part(1, 1, None)].concat());
+    let cs = lenient(&b);
+    assert_eq!(cs.warnings(), []);
+    assert_eq!(cs.tiles[0].as_ref().unwrap().parts, [0]);
+    assert_eq!(
+        Codestream::parse(&b, Mode::Strict).unwrap_err(),
+        Error::Strict(Warning::LengthMismatch { offset: at })
+    );
+    // Tile-parts that follow on are taken as they are, in either mode.
+    let b = eoc([main_header(1), part(0, 2, None), part(1, 2, None)].concat());
+    assert_eq!(strict(&b).tiles[0].as_ref().unwrap().parts, [0, 1]);
+}
+
+/// An SOP marker segment's packet number (Nsop, T.800 A.8.1) may hold an
+/// 0xFF before a byte that makes an SOT or EOC code, its own or the packet
+/// body's first: no tile-part ends there, whether its length is searched,
+/// is zero, or runs past the data.
+#[test]
+fn an_sop_packet_number_ends_no_tile_part() {
+    // Packet 255 before a body of 0x90, and packet 0xFFD9.
+    let payload = [
+        0xFF, 0x91, 0, 4, 0, 0xFF, 0x90, 1, 0xFF, 0x91, 0, 4, 0xFF, 0xD9, 2,
+    ];
+    let parts = |last: Option<u32>| {
+        let first = tile_part(0, &[], &payload, None);
+        [main_header(2), first, tile_part(1, &[], &payload, last)].concat()
+    };
+    for last in [None, Some(0)] {
+        let b = eoc(parts(last));
+        let cs = strict(&b);
+        assert_eq!(cs.warnings(), []);
+        for tp in &cs.tile_parts {
+            assert_eq!(tp.claimed_end - tp.data_start, payload.len());
+        }
+    }
+    let b = parts(None);
+    let cut = &b[..b.len() - 1];
+    let cs = lenient(cut);
+    assert_eq!(
+        cs.warnings(),
+        [
+            Warning::LengthPastEnd {
+                offset: main_header(2).len() + 14 + payload.len()
+            },
+            Warning::Truncated
+        ]
+    );
+    assert_eq!(cs.tile_parts.len(), 2);
+}
+
 #[test]
 fn zero_lengths_run_to_the_next_tile_part_or_eoc() {
     let first = tile_part(0, &[], &[1, 2, 3], Some(0));
@@ -2882,7 +3026,10 @@ fn a_main_header_a_whole_box_cuts_short_is_invalid() {
 /// The search finds what a search byte by byte finds, at every instruction
 /// set the host runs: among bytes a quarter of them 0xFF, which begin
 /// markers it takes and many it does not, in and across its blocks, from
-/// starts and to ends in and past them.
+/// starts and to ends in and past them. So does the search for SOT and
+/// EOC alone, which compares the byte after each 0xFF in its vectors; and
+/// the search for where a tile-part ends, which passes over the packet
+/// numbers of SOP marker segments.
 #[test]
 fn the_search_finds_the_first_marker_as_a_byte_search_does() {
     let reference = |data: &[u8], from: usize, end: usize, accept: &dyn Fn(u16) -> bool| {
@@ -2909,16 +3056,30 @@ fn the_search_finds_the_first_marker_as_a_byte_search_does() {
     let sot_or_eoc = |c: u16| c == SOT || c == EOC;
     let eoc = |c: u16| c == EOC;
     let accepts: [&dyn Fn(u16) -> bool; 2] = [&sot_or_eoc, &eoc];
-    for len in [0usize, 1, 2, 63, 64, 65, 66, 127, 128, 129, 130, 200, 333] {
+    for len in [
+        0usize, 1, 2, 63, 64, 65, 66, 127, 128, 129, 130, 200, 333, 600,
+    ] {
         for _ in 0..12 {
-            let data: Vec<u8> = (0..len)
+            let mut data: Vec<u8> = (0..len)
                 .map(|_| match next() % 8 {
                     0 | 1 => 0xFF,
                     2 => 0x90,
                     3 => 0x8F,
+                    4 => 0xD9,
                     _ => next(),
                 })
                 .collect();
+            // SOP marker segments whose packet numbers make an SOT or EOC
+            // code, in either byte, with the byte after them.
+            for sop in [
+                &[0xFF, 0x91, 0, 4, 0xFF, 0x90][..],
+                &[0xFF, 0x91, 0, 4, 0, 0xFF, 0xD9],
+            ] {
+                if len > sop.len() {
+                    let at = usize::from(next()) * (len - sop.len()) / 256;
+                    data[at..at + sop.len()].copy_from_slice(sop);
+                }
+            }
             for accept in accepts {
                 for from in [
                     0,
@@ -2929,6 +3090,8 @@ fn the_search_finds_the_first_marker_as_a_byte_search_does() {
                     65,
                     128,
                     len / 2,
+                    len.saturating_sub(65),
+                    len.saturating_sub(2),
                     len.saturating_sub(1),
                     len,
                 ] {
@@ -2936,11 +3099,26 @@ fn the_search_finds_the_first_marker_as_a_byte_search_does() {
                         let want = reference(&data, from, end, accept);
                         let part = &data[..end.min(len)];
                         for &level in &levels {
-                            let got =
-                                dispatch!(level, simd => search_in(simd, part, from, &accept));
+                            let got = dispatch!(level, simd => search_in::<_, false>(simd, part, from, &accept));
+                            assert_eq!(got, want, "{len} bytes from {from} to {end}, {level:?}");
+                            let got = dispatch!(level, simd => search_in::<_, true>(simd, part, from, &accept));
                             assert_eq!(got, want, "{len} bytes from {from} to {end}, {level:?}");
                         }
                         assert_eq!(search(&data, from, end, accept), want);
+                        if accept(SOT) {
+                            // Past SOP marker segments' packet numbers.
+                            let end = end.min(len);
+                            let sop = |at: Option<usize>| {
+                                at.is_some_and(|at| data[at..at + 4] == [0xFF, 0x91, 0, 4])
+                            };
+                            let want = (from..end.saturating_sub(1)).find(|&i| {
+                                reference(&data, i, end, accept) == Some(i)
+                                    && !sop(i.checked_sub(4))
+                                    && !sop(i.checked_sub(5))
+                            });
+                            assert_eq!(find_sot_or_eoc::<false>(&data, from, end), want);
+                            assert_eq!(find_sot_or_eoc::<true>(&data, from, end), want);
+                        }
                     }
                 }
             }

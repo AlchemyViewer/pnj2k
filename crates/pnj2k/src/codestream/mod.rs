@@ -28,7 +28,9 @@
 //!   as a truncated tile-part. One whose length lands neither on an SOT nor
 //!   on an EOC marker, or is zero before the last tile-part, ends at the
 //!   next SOT or EOC marker found by searching forward; packet data cannot
-//!   hold either.
+//!   hold either, but for an SOP marker segment's packet number, which the
+//!   search passes over. So does one whose length lands on one but spans
+//!   another, and with it the tile-parts after it.
 //! - A tile-part header segment that runs past the end of its tile-part,
 //!   has a length below 2, or holds a value the standard does not allow
 //!   ends that header, and the tile-part has no packet data.
@@ -928,16 +930,56 @@ const LENGTHLESS_RUN: usize = 8;
 /// packet data holds an 0xFF in some hundreds of bytes.
 fn search(data: &[u8], from: usize, end: usize, accept: impl Fn(u16) -> bool) -> Option<usize> {
     let data = &data[..end.min(data.len())];
-    dispatch!(Level::new(), simd => search_in(simd, data, from, &accept))
+    dispatch!(Level::new(), simd => search_in::<_, false>(simd, data, from, &accept))
+}
+
+/// The first position at or after `from`, before `end`, where an SOT or
+/// EOC marker begins in packet data: where a tile-part may end.
+///
+/// Packet data holds neither marker: no packet header (T.800 B.10.1) or
+/// code-block segment (D.4, D.6) holds an 0xFF before a byte past 0x8F.
+/// Only an SOP marker segment's packet number (Nsop, A.8.1), two bytes
+/// that may take any value, can hold one before such a byte, the packet
+/// number's own or the next packet's first; such a place is passed over.
+///
+/// Where `FILTER`, each block's bytes are compared with the codes' second
+/// bytes too, in the same vectors, and only the 0xFF bytes such a byte
+/// follows leave the vector loop: packet data holds none, and the search
+/// runs through it without the branch at each 0xFF that [`search`]
+/// mispredicts. Through megabytes, more than a core's own caches hold,
+/// that makes it about three times as fast, for the search of a whole
+/// tile-part that checks its length spans no other. Through less the
+/// comparisons cost more than the branch, so a truncated tile-part's
+/// search to the end of the data, which a streamed prefix's parse makes,
+/// is [`search`]'s.
+fn find_sot_or_eoc<const FILTER: bool>(data: &[u8], from: usize, end: usize) -> Option<usize> {
+    let data = &data[..end.min(data.len())];
+    let accept = |c: u16| c == SOT || c == EOC;
+    let mut at =
+        dispatch!(Level::new(), simd => search_in::<_, FILTER>(simd, data, from, &accept))?;
+    while in_packet_number(data, at) {
+        at = dispatch!(Level::new(), simd => search_in::<_, FILTER>(simd, data, at + 1, &accept))?;
+    }
+    Some(at)
+}
+
+/// Whether the byte at `at` is one of the two of an SOP marker segment's
+/// packet number (Nsop, T.800 A.8.1), which an SOP marker and a length of
+/// 4 come before. Packet data holds no other 0xFF before 0x91.
+fn in_packet_number(data: &[u8], at: usize) -> bool {
+    const SOP_START: [u8; 4] = [0xFF, 0x91, 0, 4];
+    let starts = |from: Option<usize>| from.is_some_and(|f| data[f..f + 4] == SOP_START);
+    starts(at.checked_sub(4)) || starts(at.checked_sub(5))
 }
 
 /// The bytes [`search`] compares with 0xFF at a time: one AVX-512 register.
 const SEARCH_BLOCK: usize = 64;
 
 /// [`search`] to the end of `data`, in the vectors of `simd`'s instruction
-/// set.
+/// set; where `ENDS`, for SOT and EOC alone ([`find_sot_or_eoc`]), which
+/// `accept` must take no more than.
 #[inline(always)]
-fn search_in<S: Simd>(
+fn search_in<S: Simd, const ENDS: bool>(
     simd: S,
     data: &[u8],
     from: usize,
@@ -945,12 +987,20 @@ fn search_in<S: Simd>(
 ) -> Option<usize> {
     let code = |i: usize| u16::from_be_bytes([0xFF, data[i + 1]]);
     let ff = u8x64::splat(simd, 0xFF);
+    let (sot, eoc) = (u8x64::splat(simd, 0x90), u8x64::splat(simd, 0xD9));
     let mut at = from;
     // Blocks with a byte after them, which a marker that begins with a
     // block's last byte ends with.
     while at < data.len().saturating_sub(SEARCH_BLOCK) {
         let block = u8x64::from_slice(simd, &data[at..at + SEARCH_BLOCK]);
         let mut ffs = block.simd_eq(ff).to_bitmask();
+        if ENDS {
+            // The 0xFF bytes the second byte of an SOT or EOC marker
+            // follows in the block, and its last, whose next byte is the
+            // next block's.
+            let seconds = (block.simd_eq(sot) | block.simd_eq(eoc)).to_bitmask();
+            ffs &= seconds >> 1 | 1 << (SEARCH_BLOCK - 1);
+        }
         while ffs != 0 {
             let i = at + ffs.trailing_zeros() as usize;
             if accept(code(i)) {
@@ -1965,7 +2015,7 @@ impl<'a> Parser<'a> {
                 code: SOT,
                 offset: sot,
             })?;
-            return Ok(search(data, sot + 2, end, |c| c == SOT || c == EOC).unwrap_or(end));
+            return Ok(find_sot_or_eoc::<false>(data, sot + 2, end).unwrap_or(end));
         }
         let isot = u32::from(u16_at(data, sot + 4).unwrap_or(0));
         let psot = u32_at(data, sot + 6).unwrap_or(0) as usize;
@@ -2101,7 +2151,17 @@ impl<'a> Parser<'a> {
         self.repeated_components()?;
 
         let from = sod.unwrap_or(pos);
-        let (data_end, claimed_end, next) = self.tile_part_end(sot, from, claimed)?;
+        // Where the codestream's one tile's tile-parts follow on, by their
+        // index and count, from this one to where its length lands, no
+        // tile-part lies hidden in it but by damage to those as well:
+        // another would be the tile's, and come between. Lenient mode
+        // spares that tile-part the search for one; strict mode, which
+        // fails on such damage, searches every tile-part.
+        let follows = self.w.mode() == Mode::Lenient
+            && known
+            && siz.tiles() == 1
+            && claimed.is_some_and(|e| self.follows_on(e, isot, tile));
+        let (data_end, claimed_end, next) = self.tile_part_end(sot, from, claimed, follows)?;
         if known {
             if let Some(start) = sod {
                 tile.parts.push(tile_parts.len() as u32);
@@ -2119,6 +2179,25 @@ impl<'a> Parser<'a> {
         Ok(next)
     }
 
+    /// Whether `at` is where the tile-part of `tile`, numbered `isot`, that
+    /// follows the last one met begins, by its index (TPsot), or where an
+    /// EOC marker begins once the tile has met as many tile-parts as it
+    /// counts (TNsot).
+    fn follows_on(&self, at: usize, isot: u32, tile: &Tile) -> bool {
+        match self.code(at) {
+            Some(SOT) => {
+                at + 12 <= self.end
+                    && u16_at(self.data, at + 2) == Some(10)
+                    && u16_at(self.data, at + 4).map(u32::from) == Some(isot)
+                    && u32::from(self.data[at + 10]) == tile.parts_met
+            }
+            Some(EOC) => tile
+                .count
+                .is_some_and(|(count, _)| u32::from(count) == tile.parts_met),
+            _ => false,
+        }
+    }
+
     /// Records that the data ends before the codestream does, and warns of
     /// it.
     fn cut_short(&mut self) -> Result<(), Error> {
@@ -2127,21 +2206,37 @@ impl<'a> Parser<'a> {
     }
 
     /// Where a tile-part's packet data ends within the data, where its
-    /// length says it ends, and where the next marker starts.
+    /// length says it ends, and where the next marker starts. Where it
+    /// `follows` on to the marker its length lands on, its packet data is
+    /// not searched for one.
     fn tile_part_end(
         &mut self,
         sot: usize,
         from: usize,
         claimed: Option<usize>,
+        follows: bool,
     ) -> Result<(usize, usize, usize), Error> {
         let data = self.data;
         let end = self.end;
         let lands = |e: usize| e + 2 > end || matches!(self.code(e), Some(SOT | EOC));
-        match claimed {
-            Some(e) if e >= from && e <= end && lands(e) => return Ok((e, e, e)),
-            _ => {}
+        if let Some(e) = claimed.filter(|&e| e >= from && e <= end && lands(e)) {
+            // Packet data holds neither marker, so one inside the length
+            // ends the tile-part there: the length spans the tile-parts
+            // after it.
+            let inside = if follows {
+                None
+            } else {
+                find_sot_or_eoc::<true>(data, from, e)
+            };
+            return match inside {
+                None => Ok((e, e, e)),
+                Some(f) => {
+                    self.w.push(Warning::LengthMismatch { offset: sot })?;
+                    Ok((f, f, f))
+                }
+            };
         }
-        let found = search(data, from, end, |c| c == SOT || c == EOC);
+        let found = find_sot_or_eoc::<false>(data, from, end);
         match (claimed, found) {
             (Some(e), None) if e > end => {
                 self.w.push(Warning::LengthPastEnd { offset: sot })?;

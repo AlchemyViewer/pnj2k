@@ -263,8 +263,17 @@ In lenient mode:
   that ends on neither an SOT nor an EOC marker, or a length of zero on a
   tile-part other than the last, ends the tile-part at the next SOT or EOC
   marker found by searching forward from its packet data
-  (`Warning::LengthMismatch`); packet data can hold neither marker. A zero
-  length on the last tile-part runs to EOC, as A.4.2 allows.
+  (`Warning::LengthMismatch`); packet data can hold neither marker, but
+  for the code an SOP marker segment's packet number (Nsop) and the byte
+  after it may make, which the search passes over. So does a length that
+  ends on one of them but holds another, which would take the tile-parts
+  it spans for packet data. In an image of one tile, lenient mode takes a
+  length that lands where the tile's next tile-part by its index (TPsot)
+  begins, or on EOC once the tile has as many tile-parts as it counts
+  (TNsot), without searching the bytes it spans: a tile-part hidden in
+  them would make the index or the count wrong as well. Strict mode
+  searches every tile-part. A zero length on the last tile-part runs to
+  EOC, as A.4.2 allows.
 - **Tile-parts.** A tile-part naming a tile the image does not have is
   skipped (`Warning::BadTileIndex`). A tile-part whose index (TPsot) is not
   the number of its tile's tile-parts before it is read where the

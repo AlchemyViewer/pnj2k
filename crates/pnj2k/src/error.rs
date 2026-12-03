@@ -137,8 +137,10 @@ pub enum Warning {
     },
     /// A tile-part's length (Psot) does not end on an SOT or EOC marker.
     ///
-    /// Or it is zero on a tile-part other than the last. The tile-part runs
-    /// to the next SOT or EOC marker found by searching forward.
+    /// Or it is zero on a tile-part other than the last, or it ends on one
+    /// of those markers past another in the tile-part's packet data, which
+    /// can hold neither (it spans the tile-parts after it). The tile-part
+    /// runs to the next SOT or EOC marker found by searching forward.
     LengthMismatch {
         /// Where the tile-part's SOT marker starts.
         offset: usize,

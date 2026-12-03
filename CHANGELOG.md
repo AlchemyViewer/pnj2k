@@ -142,6 +142,12 @@ as written.
   header, of which T.800 A.6.2, A.6.5 and A.6.3 allow one, is warned of
   as a second COD or QCD is (`Warning::DuplicateSegment`), which strict
   mode fails on; lenient mode takes the later one's values.
+- A tile-part whose length (Psot) lands on a later SOT or EOC marker past
+  another, which packet data cannot hold, ends at the first
+  (`Warning::LengthMismatch`), which strict mode fails on: the tile-parts
+  it spanned are read as tile-parts, where they were taken for its packet
+  data without a word. An SOP marker segment's packet number that makes
+  an SOT or EOC code with the byte after it no longer ends a tile-part.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or
