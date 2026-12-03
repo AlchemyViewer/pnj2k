@@ -176,17 +176,48 @@ proptest! {
         }
     }
 
+    /// Rows of 1 to 6 channels, of any width, read in as the scalar
+    /// forms read them: each channel to `f32` and to integers, and the
+    /// first three through each colour transform.
     #[test]
-    fn the_colour_transform_matches_its_scalar_form(px in proptest::collection::vec(any::<u8>(), 0..200)) {
-        let n = px.len() / 4;
-        let (mut y, mut cb, mut cr) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-        kernels::ict_from_u8(&mut y, &mut cb, &mut cr, &px, 4);
-        for level in levels() {
-            let (mut y2, mut cb2, mut cr2) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-            ict_from_u8(level, &mut y2, &mut cb2, &mut cr2, &px, 4);
-            prop_assert_eq!(bits(&y2), bits(&y));
-            prop_assert_eq!(bits(&cb2), bits(&cb));
-            prop_assert_eq!(bits(&cr2), bits(&cr));
+    fn reading_pixels_in_matches_its_scalar_form(
+        (n, px) in (1usize..7, 0usize..90).prop_flat_map(|(n, w)| {
+            (Just(n), proptest::collection::vec(any::<u8>(), n * w))
+        }),
+    ) {
+        let w = px.len() / n;
+        for c in 0..n {
+            let mut want = vec![0.0; w];
+            kernels::f32_from_u8(&mut want, &px, n, c);
+            let mut ints = vec![0; w];
+            kernels::int_from_u8(&mut ints, &px, n, c);
+            for level in levels() {
+                let mut got = vec![0.0; w];
+                f32_from_u8(level, &mut got, &px, n, c);
+                prop_assert_eq!(bits(&got), bits(&want), "{} {} {:?}", n, c, level);
+                let mut got = vec![0; w];
+                int_from_u8(level, &mut got, &px, n, c);
+                prop_assert_eq!(&got, &ints, "{} {} {:?}", n, c, level);
+            }
+        }
+        if n >= 3 {
+            let (mut y, mut cb, mut cr) = (vec![0.0; w], vec![0.0; w], vec![0.0; w]);
+            kernels::ict_from_u8(&mut y, &mut cb, &mut cr, &px, n);
+            let (mut l, mut u, mut v) = (vec![0; w], vec![0; w], vec![0; w]);
+            kernels::rct_from_u8(&mut l, &mut u, &mut v, &px, n);
+            for level in levels() {
+                let (mut y2, mut cb2, mut cr2) = (vec![0.0; w], vec![0.0; w], vec![0.0; w]);
+                ict_from_u8(level, &mut y2, &mut cb2, &mut cr2, &px, n);
+                prop_assert_eq!(bits(&y2), bits(&y), "{} {:?}", n, level);
+                prop_assert_eq!(bits(&cb2), bits(&cb), "{} {:?}", n, level);
+                prop_assert_eq!(bits(&cr2), bits(&cr), "{} {:?}", n, level);
+                let (mut l2, mut u2, mut v2) = (vec![0; w], vec![0; w], vec![0; w]);
+                rct_from_u8(level, &mut l2, &mut u2, &mut v2, &px, n);
+                prop_assert_eq!(&l2, &l, "{} {:?}", n, level);
+                prop_assert_eq!(&u2, &u, "{} {:?}", n, level);
+                prop_assert_eq!(&v2, &v, "{} {:?}", n, level);
+            }
         }
     }
+
 }

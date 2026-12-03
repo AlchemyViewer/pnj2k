@@ -690,7 +690,8 @@ fn fill_rows(
                     px,
                     n,
                 ),
-                [Rows::I(l), Rows::I(cb), Rows::I(cr), ..] => kernels::rct_from_u8(
+                [Rows::I(l), Rows::I(cb), Rows::I(cr), ..] => vector::rct_from_u8(
+                    level,
                     &mut l[row.clone()],
                     &mut cb[row.clone()],
                     &mut cr[row.clone()],
@@ -703,8 +704,8 @@ fn fill_rows(
         let plain = if mct { 3 } else { 0 };
         for (c, plane) in planes.iter_mut().enumerate().skip(plain) {
             match plane {
-                Rows::F(p) => kernels::f32_from_u8(&mut p[row.clone()], px, n, c),
-                Rows::I(p) => kernels::int_from_u8(&mut p[row.clone()], px, n, c),
+                Rows::F(p) => vector::f32_from_u8(level, &mut p[row.clone()], px, n, c),
+                Rows::I(p) => vector::int_from_u8(level, &mut p[row.clone()], px, n, c),
                 Rows::W(p) => {
                     for (o, q) in p[row.clone()].iter_mut().zip(px.chunks_exact(n)) {
                         *o = i32::from(q[c]) - 128;
