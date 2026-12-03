@@ -251,6 +251,10 @@ thread_local! {
     /// The main headers [`Codestream::parse_again`] has taken again on this
     /// thread, for tests of when it does.
     pub(crate) static HEADERS_TAKEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Set, makes the next packet read on this thread panic once it has
+    /// begun ([`crate::decoder::read_packets`]), for tests of what a panic
+    /// inside [`Codestream::extend`] leaves, as the C API promises it.
+    pub(crate) static PANIC_IN_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The longest main header, and the four bytes after it, that
@@ -565,6 +569,10 @@ impl Codestream {
     pub fn extend(&mut self, data: &[u8]) -> Result<(), Error> {
         self.check_data(data)?;
         let mut next = Self::parse_with_limits(data, self.mode, self.limits)?;
+        // Until the read ends, `self` keeps its headers, with a new
+        // identity and no packets: so a failure, or a panic that the C API
+        // catches, leaves a codestream whose decodes read its packets again
+        // (`tests::a_panic_inside_extend_keeps_the_headers_it_had`).
         self.cache_identity = new_identity();
         let mut packets = self.packets.take().map(|p| *p).unwrap_or_default();
         crate::decoder::read_packets(&next, data, self, &mut packets)?;

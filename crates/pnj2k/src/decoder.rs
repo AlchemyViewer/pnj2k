@@ -3211,6 +3211,11 @@ pub(crate) fn read_packets(
     let tiles = cs.siz.tiles() as usize;
     packets.tiles.resize_with(tiles, || None);
     packets.len = data.len();
+    #[cfg(test)]
+    assert!(
+        !crate::codestream::PANIC_IN_READ.replace(false),
+        "the test's panic inside a packet read"
+    );
     // The limit bounds every tile's layout together: those kept from the
     // read of a shorter prefix count from the start, each until it is read
     // or laid out again.

@@ -150,6 +150,8 @@ impl Executor for Share<'_> {
     }
 
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        #[cfg(test)]
+        crate::tests::hook::fire_inside();
         match &self.0 {
             #[cfg(feature = "parallel")]
             Shared::Kept { pool, .. } => Executor::run(*pool, count, job),

@@ -9,12 +9,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::*;
 
 /// A switch that makes the next entry point on this thread panic inside
-/// its guard.
+/// its guard; and one that makes the next decode on a pool panic in the
+/// middle of its work.
 pub(crate) mod hook {
     use std::cell::Cell;
 
     thread_local! {
         static ARMED: Cell<bool> = const { Cell::new(false) };
+        static INSIDE: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) fn arm() {
@@ -23,6 +25,20 @@ pub(crate) mod hook {
 
     pub(crate) fn fire() {
         assert!(!ARMED.replace(false), "the test hook's panic");
+    }
+
+    /// Makes the next decode on this thread that spreads over a pool's
+    /// threads panic where the library hands the pool its first jobs, its
+    /// work begun.
+    pub(crate) fn arm_inside() {
+        INSIDE.set(true);
+    }
+
+    pub(crate) fn fire_inside() {
+        assert!(
+            !INSIDE.replace(false),
+            "the test hook's panic inside a decode"
+        );
     }
 }
 
@@ -2348,6 +2364,72 @@ fn panics_are_caught_at_the_boundary() {
     hook::arm();
     // SAFETY: NULL is ignored; the hook panics first anyway.
     unsafe { pnj2k_image_free(&mut owned_image()) };
+}
+
+/// A panic in the middle of a decode's work, once the library has begun
+/// it and hands its pool jobs, is caught at the boundary: the decoder is
+/// reset, and it, the codestream and the pool decode again as they did,
+/// and the codestream extends. (`codestream::tests::
+/// a_panic_inside_extend_keeps_the_headers_it_had` panics inside an
+/// extension's work, which runs on no pool.)
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn a_panic_inside_a_decode_leaves_what_it_ran_on_usable() {
+    let (w, h) = (96u32, 64u32);
+    let px = gradient(w, h, false);
+    let enc = Enc::new();
+    let mut buf = buffer();
+    // SAFETY: valid encoder, source and buffer.
+    let s = unsafe { pnj2k_encode(enc.0, &source(&px, w, h, 3), null(), &raw mut buf) };
+    assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+    let bytes = contents(&buf);
+    // SAFETY: the buffer an encode filled, freed once.
+    unsafe { pnj2k_buffer_free(&raw mut buf) };
+    let half = &bytes[..bytes.len() / 2];
+    let pool = Pool::new(2, false);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, half);
+    let mut p = params();
+    p.pool = pool.0;
+    let decode = |data: &[u8]| {
+        let mut out = vec![0u8; (w * h * 3) as usize];
+        let mut img = image(&mut out);
+        // SAFETY: valid decoder, codestream, data, params and image.
+        let s = unsafe {
+            pnj2k_codestream_decode(
+                dec.0,
+                cs.0,
+                data.as_ptr(),
+                data.len(),
+                &raw const p,
+                &raw mut img,
+            )
+        };
+        (s, out)
+    };
+    let (s, before) = decode(half);
+    assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    hook::arm_inside();
+    assert_eq!(decode(half).0, PNJ2K_INTERNAL);
+    assert!(dec.error().contains("inside a decode"), "{}", dec.error());
+    assert_eq!(decode(half), (PNJ2K_OK, before));
+    // SAFETY: valid decoder, codestream and data.
+    let s = unsafe { pnj2k_codestream_extend(dec.0, cs.0, bytes.as_ptr(), bytes.len()) };
+    assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    let fresh = Dec::new();
+    let mut whole = vec![0u8; (w * h * 3) as usize];
+    // SAFETY: valid decoder, data and image.
+    let s = unsafe {
+        pnj2k_decode(
+            fresh.0,
+            bytes.as_ptr(),
+            bytes.len(),
+            null(),
+            &mut image(&mut whole),
+        )
+    };
+    assert_eq!(s, PNJ2K_OK, "{}", fresh.error());
+    assert_eq!(decode(&bytes), (PNJ2K_OK, whole));
 }
 
 /// A planes copy into the caller's allocator that fails part way gives

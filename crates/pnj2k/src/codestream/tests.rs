@@ -3484,6 +3484,36 @@ fn the_length_after_the_main_header_is_compared_too() {
     assert_eq!(parse_each_again(&[&b, &other]), [0, 0]);
 }
 
+/// A panic inside an extension's packet read, which the C API catches,
+/// leaves the codestream the headers it had, with a new identity and no
+/// packets, so that a decode reads them again and gives what it gave; and
+/// it extends again as it would have.
+#[test]
+fn a_panic_inside_extend_keeps_the_headers_it_had() {
+    let a = texture(0);
+    let half = &a[..a.len() / 2];
+    let mut cs = lenient(half);
+    cs.extend(half).unwrap();
+    assert!(cs.packets_for(half).is_some());
+    let mut decoder = crate::Decoder::new();
+    let req = crate::DecodeRequest::new();
+    let image = decoder.decode(&cs, half, &req).unwrap();
+    let identity = cs.cache_identity(half.len());
+    PANIC_IN_READ.set(true);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cs.extend(&a)));
+    assert!(caught.is_err(), "{caught:?}");
+    assert!(!PANIC_IN_READ.get());
+    assert_eq!((cs.data_len, cs.info()), (half.len(), lenient(half).info()));
+    assert!(cs.packets.is_none());
+    assert_ne!(cs.cache_identity(half.len()), identity);
+    assert_eq!(decoder.decode(&cs, half, &req).unwrap(), image);
+    cs.extend(&a).unwrap();
+    let whole = crate::Decoder::new()
+        .decode(&lenient(&a), &a, &req)
+        .unwrap();
+    assert_eq!(decoder.decode(&cs, &a, &req).unwrap(), whole);
+}
+
 /// A parse again has an identity of its own, even of the same data, so
 /// that nothing a decoder keeps for one parse is taken for another; and
 /// it reads no packets that extend read for the parse before.
