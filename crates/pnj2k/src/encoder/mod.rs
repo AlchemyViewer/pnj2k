@@ -111,6 +111,12 @@ pub(crate) struct Block {
     /// Its first point in [`Coded::hull`], and how many it has.
     pub(crate) hull: u32,
     pub(crate) points: u8,
+    /// The passes a layer of every pass sends of it: every pass it was
+    /// coded with, where it is reversible. Where it is not, those to its
+    /// hull's last point, the last pass that removes error, or under a
+    /// quality cap the last above the cap: the passes after it remove none
+    /// or add it, and no layer takes them.
+    pub(crate) all: u8,
     /// The image's squared error it holds before any pass, as
     /// [`Point::removed`] measures it, where a layer has a PSNR target.
     pub(crate) initial: f32,
@@ -209,7 +215,9 @@ pub(crate) enum Target {
     Slope(u16),
     /// Peak signal to noise ratio, in decibels.
     Psnr(f64),
-    /// Every pass.
+    /// Every pass: of a reversible code-block, every pass coded, and of an
+    /// irreversible one every pass to the last that removes error
+    /// ([`Block::all`]).
     All,
 }
 
@@ -2883,7 +2891,9 @@ const HULL_ON_STACK: usize = 64;
 /// A reversible block's last pass always ends a point, so threshold zero
 /// includes every pass. Trailing passes that add neither error reduction
 /// nor bytes extend the last point. Trailing passes that add bytes get
-/// their own point at the lowest slope.
+/// their own point at the lowest slope. An irreversible block's hull ends
+/// at the last pass that removes error: those after it remove none or add
+/// it, so no threshold takes them, zero included.
 ///
 /// Each segment of the hull, from one point to the next, sums the error
 /// its own passes remove, and its slope is that sum over its bytes. A

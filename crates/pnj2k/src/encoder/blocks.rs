@@ -229,6 +229,7 @@ impl Sink<'_> {
                     data: data.len(),
                     hull: hull.len() as u32,
                     points: r.points,
+                    all: r.all,
                     initial: r.initial,
                     lens: lens.len() as u32,
                 };
@@ -290,6 +291,8 @@ struct Record {
     /// The points of its hull, or of its estimated hull, from `hull`.
     points: u8,
     hull: usize,
+    /// The passes a layer of every pass sends ([`Block::all`]).
+    all: u8,
     /// Its codeword.
     data: usize,
     len: usize,
@@ -492,6 +495,7 @@ impl Sweep<'_> {
             ll,
             points: 0,
             hull: run.hull.len(),
+            all: 0,
             data: run.data.len(),
             len: 0,
             lens: run.lens.len(),
@@ -624,6 +628,14 @@ impl Sweep<'_> {
             floor,
             &mut run.hull,
         );
+        // A layer of every pass sends a reversible block's every pass, and
+        // an irreversible one's to the last that removes error, or that
+        // the quality cap leaves: its hull's last point.
+        record.all = if irreversible {
+            run.hull[record.hull..].last().map_or(0, |p| p.passes)
+        } else {
+            passes.len() as u8
+        };
         if self.psnr {
             // Each coefficient at the middle of what its fraction bits
             // leave, in steps.

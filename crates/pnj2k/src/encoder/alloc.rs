@@ -692,10 +692,18 @@ impl Allocator {
 
     /// Refuses layer `l`, of every pass, where some block has passes left
     /// out: more than its layers to `l` add at [`MAX_NEW_PASSES`] each.
+    /// A block's passes are those a layer of every pass sends
+    /// ([`Block::all`](super::Block::all)): of a reversible block, every
+    /// pass it was coded with, which its hull ends at.
     fn check_every_pass(&self, coded: &Coded, l: usize) -> Result<(), Error> {
         let blocks = &coded.blocks[self.block_base..self.block_base + self.forced.len()];
         for (b, sent) in blocks.iter().zip(&self.committed.sent) {
-            let all = coded.points(b).last().map_or(0, |p| p.passes);
+            let all = b.all;
+            debug_assert_eq!(
+                coded.points(b).last().map_or(0, |p| p.passes),
+                all,
+                "a block's hull ends at the passes a layer of every pass sends"
+            );
             if sent.passes < all {
                 return Err(Error::InvalidParameter(format!(
                     "a code-block of {all} coding passes, more than layers 0 to {l} add at \

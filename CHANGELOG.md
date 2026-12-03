@@ -272,7 +272,8 @@ as written.
   that are powers of two alone, as T.800 B.12.1.3 and B.12.1.4 have
   them, quantisation (`Quantisation`,
   `QuantisationStyle`), each per component (`ComponentParams`); quality
-  layers by bytes, slope, PSNR or every pass (`Layer`); SOP,
+  layers by bytes, slope, PSNR or every pass (`Layer`), of a 9/7
+  code-block every pass to the last that removes error; SOP,
   EPH, TLM, PLT, PLM, PPM and PPT (`Markers`), a tile-part header's PPT
   segments indexed from 0 as T.800 A.7.5 has them, which OpenJPEG 2.5.4
   does not read once a tile has more than one tile-part; Profile 0 and

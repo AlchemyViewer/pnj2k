@@ -1272,6 +1272,125 @@ fn terminated_passes_count_a_planes_bytes_from_what_segments_keep() {
     }
 }
 
+/// For each code-block of tile 0 of `bytes` that a packet includes, the
+/// passes its packets hold and the passes its bit-planes give it, as Mb,
+/// the region of interest's shift and its zero bit-planes count them.
+fn passes_held(bytes: &[u8]) -> Vec<(u32, u32)> {
+    let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
+    let (p, rect) = (cs.tile_params(0), cs.siz.tile_rect(0));
+    let mut tile = crate::tile::Tile::default();
+    tile.layout(&cs, rect, p).unwrap();
+    let resolutions: Vec<_> = p.comps.iter().map(|c| Some(c.style.levels)).collect();
+    let styles: Vec<_> = p.comps.iter().map(|c| c.style.block_style).collect();
+    let keep = crate::tier2::Keep {
+        resolutions: &resolutions,
+        layers: u16::MAX,
+        stop: None,
+    };
+    let mut warnings = crate::error::Warnings::new(Mode::Strict);
+    let mut scratch = crate::tier2::Scratch::default();
+    crate::tier2::read(
+        &cs,
+        bytes,
+        0,
+        rect,
+        p,
+        &mut tile,
+        &keep,
+        &styles,
+        &mut warnings,
+        &mut scratch,
+        None,
+    )
+    .unwrap();
+    let mut held = Vec::new();
+    for (c, tc) in tile.comps.iter().enumerate() {
+        let shift = i32::from(p.comps[c].roi_shift);
+        for r in 0..=u32::from(tc.levels) {
+            let res = tile.resolutions[(tc.res + r) as usize];
+            for band in &tile.bands[res.bands as usize..][..usize::from(res.band_count)] {
+                let blocks = &tile.blocks[band.blocks as usize..][..(band.bw * band.bh) as usize];
+                for b in blocks.iter().filter(|b| b.included) {
+                    let planes = band.mb + shift - i32::from(b.zero_planes);
+                    held.push((b.passes, (3 * planes - 2) as u32));
+                }
+            }
+        }
+    }
+    held
+}
+
+/// A layer of every pass sends a reversible code-block's every pass, the
+/// count the allocation holds it to being that of the passes coded, not
+/// its hull's: over one layer and after a size, with BYPASS, with HT
+/// code-blocks, and with a region of interest, whose shifted coefficients'
+/// gains lie far above the background's. A 9/7 encode with the region at
+/// a fine step takes every background pass that removes error, and
+/// decodes to the image.
+#[test]
+fn a_layer_of_every_pass_sends_every_pass_coded() {
+    let (w, h) = (64u32, 64u32);
+    let px = texture(w, h, 3, 4);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let grey = texture(w, h, 1, 4);
+    let deep: Vec<u16> = grey
+        .iter()
+        .map(|&v| u16::from(v) << 8 | u16::from(v))
+        .collect();
+    let comps = [ComponentRef::new(deep.as_slice(), w, h, w as usize).precision(16, false)];
+    let components = Components::new(w, h, &comps);
+    let roi = || Roi::new().rect(10, 10, 20, 20);
+    let rev = || EncodeParams::builder().reversible(true);
+    let cases: Vec<(&str, EncodeParamsBuilder, bool)> = vec![
+        ("5/3", rev(), false),
+        ("5/3 bypass", rev().block_style(BlockStyle::BYPASS), false),
+        (
+            "5/3 after a size",
+            rev().layers(&[Layer::Bytes(4000), Layer::All]),
+            false,
+        ),
+        ("5/3 HT", rev().block_style(BlockStyle::HT), false),
+        ("5/3 region", rev().levels(3).roi(roi()), false),
+        ("5/3 region 16-bit", rev().levels(3).roi(roi()), true),
+    ];
+    for (at, params, wide) in cases {
+        let mut enc = Encoder::new(params.build().unwrap());
+        let bytes = if wide {
+            enc.encode_components(&components).unwrap()
+        } else {
+            enc.encode(&image).unwrap()
+        };
+        let held = passes_held(&bytes);
+        assert!(!held.is_empty(), "{at}");
+        let short = held.iter().filter(|(h, all)| h != all).count();
+        assert_eq!(short, 0, "{at}: {short} of {} blocks", held.len());
+    }
+    // The region at 2^-20, 16-bit: the background lost 72 of 65535 RMS
+    // when its passes' gains were lost against the region's.
+    let params = EncodeParams::builder()
+        .reversible(false)
+        .levels(3)
+        .quantisation(Quantisation::new().step(2f64.powi(-20)).guard_bits(2))
+        .roi(roi())
+        .build()
+        .unwrap();
+    let bytes = Encoder::new(params).encode_components(&components).unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let planes = Decoder::new()
+        .decode_planes(&cs, &bytes, &request())
+        .unwrap();
+    let plane = &planes.planes()[0];
+    let mut se = 0.0;
+    for y in 0..h {
+        for x in 0..w {
+            let d = plane.get(x, y) as f64 - f64::from(deep[(y * w + x) as usize]);
+            se += d * d;
+        }
+    }
+    let rmse = (se / f64::from(w * h)).sqrt();
+    assert!(rmse < 0.5, "the region at 2^-20: RMSE {rmse}");
+}
+
 #[test]
 fn a_layer_its_empty_packets_overshoot_takes_nothing() {
     // An eighth of the raw image 11 bytes past the 2000-byte layer: thirty

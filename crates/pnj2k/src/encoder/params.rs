@@ -360,6 +360,11 @@ pub enum Layer {
     /// estimated from the error each pass removes.
     Psnr(f64),
     /// Every pass: lossless where the wavelet is reversible.
+    ///
+    /// With the 9/7, each code-block's passes up to the last that removes
+    /// error: the passes after it, which as the encoder measures them
+    /// remove none or add it, are left out, as no other target takes them
+    /// either.
     All,
 }
 
