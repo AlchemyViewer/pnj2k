@@ -3462,6 +3462,44 @@ mod kept_estimates {
         assert_eq!(decoder.estimate.header.capacity(), capacity);
         assert_eq!(decoder.estimate.header, b[..other.estimate_end().unwrap()]);
     }
+
+    /// Data that is not the data parsed is refused with
+    /// [`Error::DataMismatch`] by a decoder that kept an estimate for the
+    /// headers the data begins with, into pixels or into a buffer, before
+    /// the estimate is taken, and the decoder then decodes as before. The
+    /// codestream is another texture's whose headers are as long, of
+    /// another size.
+    #[test]
+    fn data_not_parsed_is_refused_before_a_kept_estimate_is_taken() {
+        let encode = |size: u32| {
+            let pixels = busy_image(size, size, 3, size);
+            let params = EncodeParams::second_life()
+                .into_builder()
+                .levels(5)
+                .build()
+                .unwrap();
+            let stride = (size * 3) as usize;
+            Encoder::new(params)
+                .encode(&ImageRef::new(&pixels, size, size, stride, 3))
+                .unwrap()
+        };
+        let (a, b) = (encode(256), encode(512));
+        let (cs, other) = (parse(&a), parse(&b));
+        assert!(cs.estimate_end().is_some());
+        assert_eq!(cs.estimate_end(), other.estimate_end());
+        let req = DecodeRequest::new();
+        let mut decoder = Decoder::new();
+        let want = decoder.decode(&cs, &a, &req).unwrap();
+        assert!(decoder.estimate.made.is_some());
+        let refused = decoder.decode(&other, &a, &req).map(|_| ());
+        assert_eq!(refused, Err(Error::DataMismatch));
+        decoder.decode(&cs, &a, &req).unwrap();
+        let mut buf = vec![0u8; 512 * 512 * 3];
+        let out = ImageMut::new(&mut buf, 512, 512, 512 * 3);
+        let refused = decoder.decode_into(&other, &a, &req, out).map(|_| ());
+        assert_eq!(refused, Err(Error::DataMismatch));
+        assert_eq!(decoder.decode(&cs, &a, &req).unwrap(), want);
+    }
 }
 
 /// Cancellation while a worker holds an unfinished block releases every

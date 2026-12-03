@@ -1498,13 +1498,26 @@ impl Decoder {
         let shape = shape(cs, req)?;
         let len = shape.samples()?;
         if shape.fused {
+            // The data is checked before the estimate is taken: one kept
+            // for the headers it begins with is theirs only where it is
+            // the data parsed.
+            let started = start(cs, data, req)?;
             let (lines, made) = self.estimated_line_bytes(cs, data, req, true);
             let counted = shape.bytes().saturating_add(lines);
             let counted = self.budget(cs, data, req, true, counted)?;
             self.keep_estimate(data, made.as_ref());
             let mut pixels = output::filled(len, 0)?;
             let stride = shape.width as usize * shape.format.channels();
-            let run = self.run_pixels(cs, data, req, &mut pixels, stride, shape.height, counted)?;
+            let run = self.run_pixels(
+                cs,
+                data,
+                req,
+                started,
+                &mut pixels,
+                stride,
+                shape.height,
+                counted,
+            )?;
             return Ok(Image {
                 width: shape.width,
                 height: shape.height,
@@ -1618,6 +1631,8 @@ impl Decoder {
         out.check(shape.format)?;
         // The caller's buffer counts as the output decode would allocate.
         if shape.fused {
+            // As in decode_image, the data is checked first.
+            let started = start(cs, data, req)?;
             let (lines, made) = self.estimated_line_bytes(cs, data, req, true);
             let counted = shape.bytes().saturating_add(lines);
             let counted = self.budget(cs, data, req, true, counted)?;
@@ -1625,7 +1640,16 @@ impl Decoder {
             let SamplesMut::U8(buf) = &mut out.samples else {
                 unreachable!("an 8-bit format's buffer was checked to hold bytes");
             };
-            let run = self.run_pixels(cs, data, req, buf, out.stride, shape.height, counted)?;
+            let run = self.run_pixels(
+                cs,
+                data,
+                req,
+                started,
+                buf,
+                out.stride,
+                shape.height,
+                counted,
+            )?;
             return Ok(Decoded {
                 format: shape.format,
                 reach: run.reach,
@@ -1697,8 +1721,8 @@ impl Decoder {
         self.cached(|d| d.run_planes(cs, data, req, 0, false))
     }
 
-    /// Decodes into 8-bit pixels, `counted` bytes having been counted
-    /// against the limit for the output and the lines.
+    /// Decodes into 8-bit pixels from what [`start`] gave, `counted` bytes
+    /// having been counted against the limit for the output and the lines.
     #[expect(
         clippy::too_many_arguments,
         reason = "a decode's inputs and running state, grouped by no other call"
@@ -1708,12 +1732,12 @@ impl Decoder {
         cs: &Codestream,
         data: &[u8],
         req: &DecodeRequest<'_>,
+        (comps, area, mut w): (Range<u16>, Rect, Warnings),
         out: &mut [u8],
         stride: usize,
         height: u32,
         counted: u64,
     ) -> Result<Run, Error> {
-        let (comps, area, mut w) = start(cs, data, req)?;
         let siz = &cs.siz;
         self.counted = counted;
         let origin = comp_area(siz, usize::from(comps.start), req.reduce, area);
