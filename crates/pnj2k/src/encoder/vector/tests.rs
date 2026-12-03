@@ -264,4 +264,29 @@ proptest! {
         }
     }
 
+    /// Rows of 1 to 5 channels whose last is opaque but, it may be, at one
+    /// pixel, where it is as often all but opaque: as the scalar form finds
+    /// them.
+    #[test]
+    fn the_opaque_check_matches_its_scalar_form(
+        (n, mut px, at, alpha) in (1usize..6, 0usize..150).prop_flat_map(|(n, w)| {
+            (
+                Just(n),
+                proptest::collection::vec(any::<u8>(), n * w),
+                0..w.max(1) + 1,
+                prop_oneof![Just(u8::MAX - 1), any::<u8>()],
+            )
+        }),
+    ) {
+        for a in px.iter_mut().skip(n - 1).step_by(n) {
+            *a = u8::MAX;
+        }
+        if let Some(a) = px.get_mut(at * n + n - 1) {
+            *a = alpha;
+        }
+        let want = kernels::opaque(&px, n);
+        for level in levels() {
+            prop_assert_eq!(opaque(level, &px, n), want, "{} {:?}", n, level);
+        }
+    }
 }

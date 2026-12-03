@@ -485,7 +485,7 @@ impl Encoder {
             working,
         } = self;
         let result = check(image).and_then(|()| {
-            prepared.run(image, params).and_then(|()| {
+            prepared.run(working.level, image, params).and_then(|()| {
                 // The far corner of the image as coded, after any resize.
                 let far = |x0: u32, side: u32| x0.checked_add(side).filter(|&x| x < u32::MAX);
                 let (Some(x1), Some(y1)) = (
@@ -516,7 +516,7 @@ impl Encoder {
                     * u64::from(prepared.raw_height)
                     * u64::from(prepared.raw_channels);
                 let dropped = prepared.channels < prepared.raw_channels;
-                let src = Source::Interleaved(prepared);
+                let src = Source::Interleaved(prepared.pixels(image));
                 working.encode_source(src, &shape, raw, dropped, params, executor, out)
             })
         });

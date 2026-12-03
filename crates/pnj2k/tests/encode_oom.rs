@@ -85,10 +85,17 @@ fn case(name: &str) -> (Option<EncodeParams>, usize) {
     let lossless = EncodeParams::builder().reversible(true);
     let region = || Roi::new().rect(20, 10, 40, 30).rect(100, 50, 30, 20);
     let (params, size) = match name {
-        // The image packed top to bottom.
-        "packed" => (lossless, PIXELS * 4),
-        // The image without the alpha it holds, opaque everywhere.
-        "dropped" => (lossless.drop_opaque_alpha(true), PIXELS * 3),
+        // The image packed top to bottom, to fill under its alpha: an
+        // encode that changes nothing reads the caller's rows.
+        "packed" => (lossless.fill_transparent(true), PIXELS * 4),
+        // The image without the alpha it holds, opaque everywhere, to
+        // resize: an encode that does not resize reads past the alpha.
+        "dropped" => (
+            lossless
+                .drop_opaque_alpha(true)
+                .resize(RESIZED.0, RESIZED.1),
+            PIXELS * 3,
+        ),
         // The image resized: a float for each sample of the image, then
         // the samples of the size asked for.
         "linear" => (

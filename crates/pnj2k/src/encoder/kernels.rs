@@ -145,6 +145,15 @@ pub(crate) fn rct_from_u8(
     }
 }
 
+/// Whether every pixel of a row of `channels` interleaved 8-bit channels
+/// has its last, its alpha, at 255.
+pub(crate) fn opaque(row: &[u8], channels: usize) -> bool {
+    row.iter()
+        .skip(channels - 1)
+        .step_by(channels)
+        .all(|&a| a == u8::MAX)
+}
+
 /// Quantises a band's row into a code-block's row: magnitudes times `m`,
 /// rounded down, the sign in the top bit; giving the OR of the magnitudes.
 /// `m` carries the [`FRAC`] fraction bits.

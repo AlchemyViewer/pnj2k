@@ -412,5 +412,38 @@ pub(crate) fn int_from_u8(level: Level, out: &mut [i16], px: &[u8], channels: us
     }
 }
 
+/// All ones but on the last of each `n` bytes.
+const fn colour(n: usize) -> [u8; 64] {
+    let mut bytes = [u8::MAX; 64];
+    let mut i = n - 1;
+    while i < 64 {
+        bytes[i] = 0;
+        i += n;
+    }
+    bytes
+}
+
+#[inline(always)]
+fn opaque_row<S: Simd, const C: usize>(simd: S, row: &[u8]) -> bool {
+    // Sixty-four bytes hold whole pixels of two or four channels.
+    let (chunks, rest) = row.as_chunks::<64>();
+    let mut all = u8x64::splat(simd, u8::MAX);
+    for chunk in chunks {
+        all &= u8x64::from_slice(simd, chunk);
+    }
+    let colour = u8x64::from_slice(simd, &const { colour(C) });
+    (all | colour).reduce_min() == u8::MAX && kernels::opaque(rest, C)
+}
+
+/// Whether a row of pixels has its alpha at 255 throughout, as
+/// [`kernels::opaque`].
+pub(crate) fn opaque(level: Level, row: &[u8], channels: usize) -> bool {
+    match channels {
+        2 => dispatch!(level, simd => opaque_row::<_, 2>(simd, row)),
+        4 => dispatch!(level, simd => opaque_row::<_, 4>(simd, row)),
+        _ => kernels::opaque(row, channels),
+    }
+}
+
 #[cfg(test)]
 mod tests;

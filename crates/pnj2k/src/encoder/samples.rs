@@ -10,7 +10,7 @@ use fearless_simd::Level;
 
 use super::forward::Forward;
 use super::plan::Plan;
-use super::prepare::Prepared;
+use super::prepare::Pixels;
 use super::source::Components;
 use super::{kernels, vector};
 use crate::Error;
@@ -30,7 +30,7 @@ const ICT_64: [[f64; 3]; 3] = [
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Source<'a> {
     /// Interleaved 8-bit pixels, made ready to code.
-    Interleaved(&'a Prepared),
+    Interleaved(Pixels<'a>),
     /// Planar components; rows bottom to top where `flip`.
     Planar(&'a Components<'a>, bool),
 }
@@ -247,7 +247,9 @@ impl Planes {
             }
         }
         match src {
-            Source::Interleaved(img) => self.fill_interleaved(level, img, plan, rects[0], executor),
+            Source::Interleaved(img) => {
+                self.fill_interleaved(level, &img, plan, rects[0], executor)
+            }
             Source::Planar(image, flip) => self.fill_planar(image, flip, plan, rects),
         }
     }
@@ -280,7 +282,7 @@ impl Planes {
     fn fill_interleaved(
         &mut self,
         level: Level,
-        img: &Prepared,
+        img: &Pixels<'_>,
         plan: &Plan,
         r: Rect,
         executor: Option<&dyn Executor>,
@@ -677,14 +679,13 @@ impl Planes {
 /// reference grid; the pixels start at the image's origin there.
 fn fill_rows(
     level: Level,
-    img: &Prepared,
+    img: &Pixels<'_>,
     plan: &Plan,
     r: Rect,
     first: usize,
     planes: &mut [Rows<'_>],
 ) {
-    let n = usize::from(img.channels);
-    let w = img.width as usize;
+    let n = usize::from(img.step);
     let (ox, oy) = (plan.siz.x0, plan.siz.y0);
     let (x0, x1) = ((r.x0 - ox) as usize, (r.x1 - ox) as usize);
     let tw = x1 - x0;
@@ -692,7 +693,7 @@ fn fill_rows(
     let mct = plan.mct;
     for ty in 0..rows {
         let y = (r.y0 - oy) as usize + first + ty;
-        let px = &img.samples[(y * w + x0) * n..(y * w + x1) * n];
+        let px = img.row(y, x0, x1);
         let row = ty * tw..(ty + 1) * tw;
         if mct {
             // Interleaved input is 8-bit, where `Kind::of` gives the

@@ -1,18 +1,73 @@
-//! An image made ready to code: its rows packed top to bottom, an alpha
+//! An image made ready to code: its rows read top to bottom, an alpha
 //! channel that is opaque everywhere dropped, the colour under fully
 //! transparent pixels filled where asked, and the image resized where asked.
+//! The caller's rows are read as they are unless a fill or a resize
+//! changes them.
 
 use std::sync::OnceLock;
 
+use fearless_simd::Level;
+
 use super::params::{Content, EncodeParams, ImageRef};
+use super::vector;
 use crate::Error;
 use crate::limits::clear_for;
 use crate::output::filled;
 
-/// Packed rows of interleaved 8-bit samples, top to bottom.
+/// Rows of interleaved 8-bit pixels as an encode reads them, top to
+/// bottom.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pixels<'a> {
+    samples: &'a [u8],
+    /// Samples from a row's first to the next's.
+    stride: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// Samples from a pixel's first to the next's: the channels coded,
+    /// and any left out after them.
+    pub(crate) step: u8,
+    /// Whether the rows lie bottom to top in `samples`.
+    flip: bool,
+}
+
+impl<'a> Pixels<'a> {
+    /// The rows of `image`, bottom to top where `flip`.
+    fn of(image: &ImageRef<'a>, flip: bool) -> Self {
+        Self {
+            samples: image.samples,
+            stride: image.stride,
+            width: image.width,
+            height: image.height,
+            step: image.channels,
+            flip,
+        }
+    }
+
+    /// The samples of pixels `x0..x1` of row `y`.
+    pub(crate) fn row(&self, y: usize, x0: usize, x1: usize) -> &'a [u8] {
+        let y = if self.flip {
+            self.height as usize - 1 - y
+        } else {
+            y
+        };
+        let (at, n) = (y * self.stride, usize::from(self.step));
+        &self.samples[at + x0 * n..at + x1 * n]
+    }
+
+    /// Each row's samples, top to bottom.
+    fn rows(&self) -> impl Iterator<Item = &'a [u8]> {
+        let w = self.width as usize;
+        (0..self.height as usize).map(move |y| self.row(y, 0, w))
+    }
+}
+
+/// An image made ready to code: the caller's rows as they are, where they
+/// are to be coded as they are or with their last channel left out, or
+/// packed rows of interleaved 8-bit samples, top to bottom, made from
+/// them.
 #[derive(Debug, Default)]
 pub(crate) struct Prepared {
-    pub(crate) samples: Vec<u8>,
+    samples: Vec<u8>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) channels: u8,
@@ -21,35 +76,50 @@ pub(crate) struct Prepared {
     pub(crate) raw_channels: u8,
     pub(crate) raw_width: u32,
     pub(crate) raw_height: u32,
+    /// Whether `samples` holds the image to code, and else whether the
+    /// caller's rows are read bottom to top.
+    copied: bool,
+    flip: bool,
     scratch: Vec<u8>,
 }
 
 impl Prepared {
-    pub(crate) fn run(&mut self, image: &ImageRef<'_>, params: &EncodeParams) -> Result<(), Error> {
+    pub(crate) fn run(
+        &mut self,
+        level: Level,
+        image: &ImageRef<'_>,
+        params: &EncodeParams,
+    ) -> Result<(), Error> {
         let (w, h) = (image.width as usize, image.height as usize);
         let n = usize::from(image.channels);
-        clear_for(&mut self.samples, w * h * n)?;
-        for y in 0..h {
-            let src = if params.flip_rows { h - 1 - y } else { y };
-            let row = &image.samples[src * image.stride..src * image.stride + w * n];
-            self.samples.extend_from_slice(row);
-        }
+        let rows = Pixels::of(image, params.flip_rows);
         self.width = image.width;
         self.height = image.height;
         self.channels = image.channels;
         self.raw_channels = image.channels;
-        if let Some(alpha) = alpha_channel(usize::from(self.channels)) {
-            if params.drop_opaque_alpha && self.opaque(alpha) {
-                self.drop_channel(alpha)?;
+        self.copied = false;
+        self.flip = params.flip_rows;
+        if let Some(alpha) = alpha_channel(n) {
+            if params.drop_opaque_alpha && rows.rows().all(|row| vector::opaque(level, row, n)) {
+                // The alpha is the last channel: it is left out where the
+                // pixels are read, with no copy made without it.
+                self.channels -= 1;
             } else if params.fill_transparent {
                 // Smooth where it is coded lossily; flat costs a lossless
                 // encode less.
+                self.copy(&rows)?;
                 fill_transparent(&mut self.samples, w, h, n, alpha, !params.reversible)?;
             }
         }
         if let Some((tw, th)) = params.size {
             super::check_resize((self.width, self.height), (tw, th), self.channels)?;
             if (tw, th) != (self.width, self.height) {
+                if !self.copied {
+                    self.copy(&rows)?;
+                    if self.channels < self.raw_channels {
+                        self.drop_last()?;
+                    }
+                }
                 self.resize(tw, th, params.content)?;
             }
         }
@@ -58,29 +128,43 @@ impl Prepared {
         Ok(())
     }
 
-    fn opaque(&self, alpha: usize) -> bool {
-        let n = usize::from(self.channels);
-        self.samples
-            .iter()
-            .skip(alpha)
-            .step_by(n)
-            .all(|&a| a == 255)
+    /// The pixels to code of `image`, which [`run`](Self::run) was given.
+    pub(crate) fn pixels<'a>(&'a self, image: &ImageRef<'a>) -> Pixels<'a> {
+        if self.copied {
+            let n = self.channels;
+            return Pixels {
+                samples: &self.samples,
+                stride: self.width as usize * usize::from(n),
+                width: self.width,
+                height: self.height,
+                step: n,
+                flip: false,
+            };
+        }
+        Pixels::of(image, self.flip)
     }
 
-    fn drop_channel(&mut self, c: usize) -> Result<(), Error> {
-        let n = usize::from(self.channels);
+    /// Packs `rows` into `samples`, all their channels.
+    fn copy(&mut self, rows: &Pixels<'_>) -> Result<(), Error> {
+        let row = rows.width as usize * usize::from(rows.step);
+        clear_for(&mut self.samples, row * rows.height as usize)?;
+        for row in rows.rows() {
+            self.samples.extend_from_slice(row);
+        }
+        self.copied = true;
+        Ok(())
+    }
+
+    /// Leaves the last channel out of `samples`, whose pixels have a
+    /// channel more than `channels`.
+    fn drop_last(&mut self) -> Result<(), Error> {
+        let n = usize::from(self.channels) + 1;
         let mut out = std::mem::take(&mut self.scratch);
         clear_for(&mut out, self.samples.len() / n * (n - 1))?;
         for px in self.samples.chunks_exact(n) {
-            out.extend(
-                px.iter()
-                    .enumerate()
-                    .filter(|&(i, _)| i != c)
-                    .map(|(_, &v)| v),
-            );
+            out.extend_from_slice(&px[..n - 1]);
         }
         self.scratch = std::mem::replace(&mut self.samples, out);
-        self.channels -= 1;
         Ok(())
     }
 
@@ -485,14 +569,106 @@ fn taps(fine: usize, coarse: usize, smooth: bool) -> Vec<(usize, usize, f32)> {
 mod tests {
     use super::*;
 
+    /// Every instruction set level the host can run, best first.
+    fn levels() -> Vec<Level> {
+        let best = Level::new();
+        let mut all = vec![best];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            all.extend(best.as_avx512().map(Level::Avx512));
+            all.extend(best.as_avx2().map(Level::Avx2));
+            all.extend(best.as_sse4_2().map(Level::Sse4_2));
+            all.extend(best.as_sse2().map(Level::Sse2));
+        };
+        all.push(Level::baseline());
+        all
+    }
+
+    /// The samples an encode of `image` codes, row after row.
+    fn coded(p: &Prepared, image: &ImageRef<'_>) -> Vec<u8> {
+        let px = p.pixels(image);
+        let (n, step) = (usize::from(p.channels), usize::from(px.step));
+        (0..px.height as usize)
+            .flat_map(|y| px.row(y, 0, px.width as usize).chunks_exact(step))
+            .flat_map(|p| p[..n].iter().copied())
+            .collect()
+    }
+
     #[test]
     fn an_opaque_alpha_is_dropped() {
         let px: Vec<u8> = (0..4 * 4).flat_map(|i| [i as u8, 2, 3, 255]).collect();
         let image = ImageRef::new(&px, 4, 4, 16, 4);
         let mut p = Prepared::default();
-        p.run(&image, &EncodeParams::second_life()).unwrap();
+        p.run(Level::new(), &image, &EncodeParams::second_life())
+            .unwrap();
         assert_eq!(p.channels, 3);
-        assert_eq!(&p.samples[..6], &[0, 2, 3, 1, 2, 3]);
+        assert_eq!(&coded(&p, &image)[..6], &[0, 2, 3, 1, 2, 3]);
+    }
+
+    /// Rows padded past their pixels, flipped, of two and four channels,
+    /// an alpha that is opaque but at one pixel, which may lie in a
+    /// vector's span or past it, and kept or dropped as an encode asks, at
+    /// every instruction set level: as packing the rows and dropping by
+    /// hand gives.
+    #[test]
+    fn an_alpha_is_dropped_where_every_pixel_is_opaque() {
+        for n in [2usize, 4] {
+            let (w, h, stride) = (37usize, 3usize, 37 * n + 5);
+            for clear in [None, Some(0), Some(15), Some(16 * 4), Some(w * h - 1)] {
+                let mut px: Vec<u8> = (0..stride * h).map(|i| (i * 7) as u8).collect();
+                for y in 0..h {
+                    for x in 0..w {
+                        px[y * stride + x * n + n - 1] = 255;
+                    }
+                }
+                if let Some(at) = clear {
+                    px[at / w * stride + at % w * n + n - 1] = 254;
+                }
+                let image = ImageRef::new(&px, w as u32, h as u32, stride, n as u8);
+                for (drop, flip) in [(true, true), (true, false), (false, true)] {
+                    let params = EncodeParams::second_life()
+                        .into_builder()
+                        .drop_opaque_alpha(drop)
+                        .flip_rows(flip)
+                        .build()
+                        .unwrap();
+                    let kept = if drop && clear.is_none() { n - 1 } else { n };
+                    let want: Vec<u8> = (0..h)
+                        .flat_map(|y| {
+                            let y = if flip { h - 1 - y } else { y };
+                            px[y * stride..y * stride + w * n].chunks_exact(n)
+                        })
+                        .flat_map(|p| p[..kept].iter().copied())
+                        .collect();
+                    for level in levels() {
+                        let mut p = Prepared::default();
+                        p.run(level, &image, &params).unwrap();
+                        assert_eq!(usize::from(p.channels), kept);
+                        assert_eq!(coded(&p, &image), want, "{n} {clear:?} {flip} {level:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A dropped alpha is left out of the image a resize works on.
+    #[test]
+    fn a_dropped_alpha_is_not_resized() {
+        let px: Vec<u8> = (0..4 * 2).flat_map(|i| [i as u8 * 30, 0, 9, 255]).collect();
+        let image = ImageRef::new(&px, 4, 2, 16, 4);
+        let params = EncodeParams::second_life()
+            .into_builder()
+            .content(Content::Data)
+            .resize(2, 2)
+            .build()
+            .unwrap();
+        let mut p = Prepared::default();
+        p.run(Level::new(), &image, &params).unwrap();
+        assert_eq!(p.channels, 3);
+        assert_eq!(
+            coded(&p, &image),
+            [15, 0, 9, 75, 0, 9, 135, 0, 9, 195, 0, 9]
+        );
     }
 
     #[test]
@@ -501,6 +677,7 @@ mod tests {
         let image = ImageRef::new(&px, 1, 4, 1, 1);
         let mut p = Prepared::default();
         p.run(
+            Level::new(),
             &image,
             &EncodeParams::second_life()
                 .into_builder()
@@ -509,7 +686,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(p.samples, [4, 3, 2, 1]);
+        assert_eq!(coded(&p, &image), [4, 3, 2, 1]);
     }
 
     #[test]
@@ -525,6 +702,7 @@ mod tests {
         let image = ImageRef::new(&px, 8, 8, 32, 4);
         let mut p = Prepared::default();
         p.run(
+            Level::new(),
             &image,
             &EncodeParams::second_life()
                 .into_builder()
@@ -533,9 +711,9 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(&p.samples[..4], &[200, 10, 10, 0]);
+        assert_eq!(&coded(&p, &image)[..4], &[200, 10, 10, 0]);
         assert_eq!(
-            &p.samples[(3 * 8 + 3) * 4..(3 * 8 + 3) * 4 + 4],
+            &coded(&p, &image)[(3 * 8 + 3) * 4..(3 * 8 + 3) * 4 + 4],
             &[200, 10, 10, 255]
         );
     }
@@ -610,6 +788,7 @@ mod tests {
         let image = ImageRef::new(&px, 4, 2, 12, 3);
         let mut p = Prepared::default();
         p.run(
+            Level::new(),
             &image,
             &EncodeParams::second_life()
                 .into_builder()
@@ -621,9 +800,9 @@ mod tests {
         assert_eq!((p.width, p.height), (2, 1));
         // Half of linear light is sRGB 188, not 128.
         assert!(
-            p.samples.iter().all(|&v| (186..=190).contains(&v)),
+            coded(&p, &image).iter().all(|&v| (186..=190).contains(&v)),
             "{:?}",
-            p.samples
+            coded(&p, &image)
         );
     }
 
@@ -634,6 +813,7 @@ mod tests {
         let mut prepared = Prepared::default();
         prepared
             .run(
+                Level::new(),
                 &image,
                 &EncodeParams::builder()
                     .content(Content::Data)
@@ -642,7 +822,7 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-        assert_eq!(prepared.samples, [10, 20, 40, 50, 50, 60, 80, 90]);
+        assert_eq!(coded(&prepared, &image), [10, 20, 40, 50, 50, 60, 80, 90]);
     }
 
     #[test]
@@ -677,9 +857,8 @@ mod tests {
             .resize(1, 1)
             .build()
             .unwrap();
-        p.run(&image, &params).unwrap();
-        let v: Vec<f32> = p
-            .samples
+        p.run(Level::new(), &image, &params).unwrap();
+        let v: Vec<f32> = coded(&p, &image)
             .iter()
             .map(|&s| f32::from(s) / 127.5 - 1.0)
             .collect();
