@@ -408,8 +408,10 @@ pub const PNJ2K_REACH_LEVELS: usize = 33;
 
 /// Allocates `size` bytes aligned to `align`, a power of two, or returns NULL.
 ///
-/// `size` is never 0. It runs on the thread of the call that allocates,
-/// and must not unwind. It must not call a pnj2k function on the decoder or
+/// `size` is never 0. Memory off `align` is given back to the matching
+/// free function, and the call that asked for it fails with
+/// `PNJ2K_INVALID_ARGUMENT`. It runs on the thread of the call that
+/// allocates, and must not unwind. It must not call a pnj2k function on the decoder or
 /// encoder whose call it runs in.
 pub type pnj2k_alloc_fn =
     Option<unsafe extern "C" fn(user: *mut c_void, size: usize, align: usize) -> *mut c_void>;

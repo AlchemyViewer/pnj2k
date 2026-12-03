@@ -1244,6 +1244,69 @@ fn a_failed_owned_decode_gives_its_memory_back() {
     }
 }
 
+/// Gives `counting_alloc`'s memory a byte on, off `PNJ2K_ALIGNMENT`, as an
+/// allocator that breaks its contract might.
+unsafe extern "C" fn misaligned_alloc(user: *mut c_void, size: usize, align: usize) -> *mut c_void {
+    // SAFETY: as `counting_alloc`'s contract; a byte more is asked for.
+    let p = unsafe { counting_alloc(user, size + 1, align) };
+    // SAFETY: inside the allocation, which holds a byte more.
+    unsafe { p.cast::<u8>().add(1) }.cast()
+}
+
+/// Gives back what `misaligned_alloc` gave.
+unsafe extern "C" fn misaligned_free(
+    user: *mut c_void,
+    ptr: *mut c_void,
+    size: usize,
+    align: usize,
+) {
+    // SAFETY: `misaligned_alloc` gave `ptr` a byte into its allocation.
+    let p = unsafe { ptr.cast::<u8>().sub(1) };
+    // SAFETY: as `counting_free`'s contract.
+    unsafe { counting_free(user, p.cast(), size + 1, align) };
+}
+
+/// Memory a caller's allocator returns off `PNJ2K_ALIGNMENT` is given back
+/// to it and the call refused, before the library forms a slice of
+/// 16-bit samples there, or hands it out as aligned.
+#[test]
+fn memory_off_the_alignment_is_given_back_and_refused() {
+    let data = sample(1);
+    let c = Counting::default();
+    let mut a = allocator(&c);
+    a.allocate = Some(misaligned_alloc);
+    a.deallocate = Some(misaligned_free);
+    // SAFETY: valid allocator, data, image, planes, source, params and
+    // buffer.
+    unsafe {
+        let dec = Dec(pnj2k_decoder_new(&raw const a));
+        let mut img = owned_image();
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), null(), &raw mut img);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{}", dec.error());
+        assert!(dec.error().contains("aligned"), "{}", dec.error());
+        assert!(img.pixels.is_null());
+        // 16-bit pixels, which the decode writes as `u16`s.
+        let mut p = params();
+        p.format = pnj2k_pixel_format::PNJ2K_FORMAT_GRAY16 as u32;
+        let s = pnj2k_decode(dec.0, data.as_ptr(), data.len(), &raw const p, &raw mut img);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{}", dec.error());
+        assert!(img.pixels.is_null());
+        let mut planes = null_mut();
+        let s = pnj2k_decode_planes(dec.0, data.as_ptr(), data.len(), null(), &raw mut planes);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{}", dec.error());
+        assert!(planes.is_null());
+        let enc = Enc(pnj2k_encoder_new(&raw const a));
+        let px = gradient(8, 8, false);
+        let mut buf = buffer();
+        let s = pnj2k_encode(enc.0, &source(&px, 8, 8, 3), null(), &raw mut buf);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{}", enc.error());
+        assert!(buf.data.is_null());
+        assert_eq!(c.allocs.load(Ordering::Relaxed), 4);
+        assert_eq!(c.frees.load(Ordering::Relaxed), 4);
+        assert_eq!(c.live.load(Ordering::Relaxed), 0);
+    }
+}
+
 #[test]
 fn cancellation_tokens_cancel_until_reset() {
     let data = sample(1);

@@ -467,7 +467,9 @@ as written.
   and encode flags bits 16 and up; an image or buffer still holding the
   library's memory is refused until freed; every stride and size is
   checked, and a NULL pointer refused where its count or size is not 0
-  or a `fields` bit names it; no panic crosses the boundary. `pnj2k_version` gives the
+  or a `fields` bit names it; memory a caller's allocator returns off
+  `PNJ2K_ALIGNMENT` is given back and refused; no panic crosses the
+  boundary. `pnj2k_version` gives the
   library's version.
 - `PNJ2K_BLOCK_HT` codes HT code-blocks, written over several layers as
   `pnj2k_codestream_params.ht_sets` says: one HT set to a code-block or

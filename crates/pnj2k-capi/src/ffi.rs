@@ -629,6 +629,10 @@ impl Allocator {
     }
 
     /// `size` bytes, not 0, aligned to `PNJ2K_ALIGNMENT`.
+    ///
+    /// Memory an allocator returns off the alignment, against its contract,
+    /// is given back and refused, before anything forms a slice of wider
+    /// values there or hands it out as aligned.
     pub(crate) fn alloc(&self, size: usize) -> Result<*mut u8, Fail> {
         debug_assert!(
             size > 0,
@@ -638,10 +642,17 @@ impl Allocator {
         // power-of-two alignment, and returns NULL or that much memory.
         let p = unsafe { (self.alloc)(self.user, size, PNJ2K_ALIGNMENT) };
         if p.is_null() {
-            Err(Fail::OutOfMemory(size))
-        } else {
-            Ok(p.cast())
+            return Err(Fail::OutOfMemory(size));
         }
+        if !p.addr().is_multiple_of(PNJ2K_ALIGNMENT) {
+            // SAFETY: `alloc` returned `p` for `size` bytes just now, and it
+            // is not used again.
+            unsafe { self.free(p.cast(), size) };
+            return Err(arg(format!(
+                "the allocator returned memory not aligned to {PNJ2K_ALIGNMENT}"
+            )));
+        }
+        Ok(p.cast())
     }
 
     /// Frees what `alloc` returned for `size` bytes.

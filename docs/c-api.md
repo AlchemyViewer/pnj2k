@@ -557,8 +557,9 @@ pnj2k_decoder *dec = pnj2k_decoder_new(&alloc);
 
 `allocate` returns NULL or `size` bytes aligned to `align`
 (`PNJ2K_ALIGNMENT`, 16); `size` is never 0, and a NULL ends the call with
-`PNJ2K_OUT_OF_MEMORY`. `deallocate` is given back the size and alignment it
-was asked for. `allocate` runs on the calling thread; `deallocate` on
+`PNJ2K_OUT_OF_MEMORY`. Memory off the alignment is given back to
+`deallocate` and ends the call with `PNJ2K_INVALID_ARGUMENT`. `deallocate`
+is given back the size and alignment it was asked for. `allocate` runs on the calling thread; `deallocate` on
 whichever thread frees. Neither may unwind, neither may call a pnj2k
 function on the decoder, encoder or planes whose call it runs in, and both
 must work for as long as anything they allocated lives. The decoder or encoder keeps a copy of
