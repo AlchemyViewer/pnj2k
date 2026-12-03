@@ -48,6 +48,20 @@ pub enum Layers {
     /// has sends another, whole (T.814 Annex B). Named in a CPF marker
     /// segment.
     ///
+    /// Each set is coded from a decode of the input's layers up to the
+    /// last that takes it. A decoder of fewer layers reads a codeword
+    /// segment that a layer ends inside from fewer bytes, the 1 bits fed
+    /// past its end standing in for the next layer's (T.800 D.4.1), and
+    /// where an encoder cut the segment short there (D.4.3 leaves the
+    /// length to it) it decodes the last symbols before the cut otherwise.
+    /// So a code-block is decoded again for each layer that ends inside a
+    /// segment later layers bring more bytes of and takes a set of its
+    /// own. A layer that ends within a bit-plane's passes, whose set a
+    /// later layer goes on refining, takes that set as the later layer
+    /// decodes it: where a short cut makes the two read it otherwise, no
+    /// one set decodes as both, and the later one, and the full quality,
+    /// are kept.
+    ///
     /// Each set codes the block over again, so a codestream of many layers
     /// takes several times the bytes. Some decoders read one HT set of a
     /// code-block only.

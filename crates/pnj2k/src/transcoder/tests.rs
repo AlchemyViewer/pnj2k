@@ -428,6 +428,169 @@ fn packet_headers_transcode_wherever_they_lie() {
     }
 }
 
+/// The one code-block of a codestream of one layer: its zero bit-planes,
+/// its passes and its codeword.
+struct OneBlock {
+    zero_planes: u32,
+    passes: u32,
+    codeword: Vec<u8>,
+}
+
+/// Reads the one packet of a codestream of one tile-part, one layer and one
+/// code-block (B.10).
+fn one_block(a: &Apart) -> OneBlock {
+    let body = &a.parts[0].body;
+    // The header's bits, a zero bit stuffed after each 0xFF left out
+    // (B.10.1), each with the byte it lies in.
+    let mut bits = Vec::new();
+    for (i, &b) in body.iter().enumerate() {
+        let n = if i > 0 && body[i - 1] == 0xFF { 7 } else { 8 };
+        bits.extend((0..n).rev().map(|k| (u32::from(b >> k & 1), i)));
+    }
+    let mut at = 0;
+    let mut read = |n: u32| {
+        let v = bits[at..at + n as usize]
+            .iter()
+            .fold(0, |v, &(b, _)| v << 1 | b);
+        at += n as usize;
+        v
+    };
+    // Not empty; included in layer 0, a tree of one node; its zero
+    // bit-planes; its passes (Table B.4); Lblock; the length.
+    assert_eq!(read(2), 0b11);
+    let mut zero_planes = 0;
+    while read(1) == 0 {
+        zero_planes += 1;
+    }
+    let passes = match read(1) {
+        0 => 1,
+        _ => match read(1) {
+            0 => 2,
+            _ => match read(2) {
+                3 => match read(5) {
+                    31 => 37 + read(7),
+                    v => 6 + v,
+                },
+                v => 3 + v,
+            },
+        },
+    };
+    let mut lblock = 3;
+    while read(1) == 1 {
+        lblock += 1;
+    }
+    let len = read(lblock + passes.ilog2()) as usize;
+    let mut end = bits[at - 1].1 + 1;
+    if body[end - 1] == 0xFF {
+        end += 1;
+    }
+    assert_eq!(end + len, body.len(), "one packet");
+    OneBlock {
+        zero_planes,
+        passes,
+        codeword: body[end..].to_vec(),
+    }
+}
+
+/// The codestream `a`, of one code-block `blk`, in two layers: its first
+/// `p0` passes in the first, with the first `l0` bytes of its codeword, and
+/// its passes up to `p1` in the second, with the rest of its bytes.
+fn two_layers(a: &Apart, blk: &OneBlock, p0: u32, l0: usize, p1: u32) -> Vec<u8> {
+    use crate::encoder::packets::{BitWriter, TagTree, UNKNOWN};
+    let mut a = Apart {
+        main: a.main.clone(),
+        parts: a.parts.clone(),
+    };
+    let cod = a.main.iter_mut().find(|s| marker_of(s) == 0xFF52).unwrap();
+    cod[6..8].copy_from_slice(&2u16.to_be_bytes());
+    let mut body = Vec::new();
+    let mut inclusion = TagTree::new(1, 1, UNKNOWN);
+    let mut zero = TagTree::new(1, 1, UNKNOWN);
+    inclusion.lower(0, 0, 0);
+    zero.lower(0, 0, blk.zero_planes);
+    let mut lblock = 3;
+    let layers = [(p0, &blk.codeword[..l0]), (p1 - p0, &blk.codeword[l0..])];
+    for (layer, (passes, bytes)) in layers.into_iter().enumerate() {
+        let mut bits = BitWriter::default();
+        bits.clear();
+        bits.put(1);
+        if layer == 0 {
+            inclusion.encode(&mut bits, 0, 0, 1);
+            zero.encode(&mut bits, 0, 0, u32::MAX);
+        } else {
+            bits.put(1);
+        }
+        bits.passes(passes);
+        let len = bytes.len() as u32;
+        while lblock + passes.ilog2() < 32 - len.leading_zeros() {
+            bits.put(1);
+            lblock += 1;
+        }
+        bits.put(0);
+        bits.bits(len, lblock + passes.ilog2());
+        bits.finish();
+        body.extend_from_slice(&bits.out);
+        body.extend_from_slice(bytes);
+    }
+    a.parts[0].body = body;
+    put_together(&a)
+}
+
+/// A Part 1 encoder may end a layer inside a codeword segment where a
+/// decoder of that layer alone reads the segment's last symbols otherwise
+/// than it does with the next layer's bytes after them (T.800 D.4.3 leaves
+/// the length of a pass not terminated to the encoder). Each layer of Exact
+/// still decodes as the input's does: its set is coded from a decode of its
+/// own layers.
+#[test]
+fn exact_layers_decode_as_the_input_where_a_segment_is_cut_short() {
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .levels(0)
+        .code_blocks(32, 32)
+        .build()
+        .unwrap();
+    let a = take_apart(&encode(params, 32, 32, 1, 5));
+    let blk = one_block(&a);
+    let all = blk.passes;
+    let n = blk.codeword.len();
+    // A cut of the first `p0` passes that a decode of the first layer
+    // reads otherwise than a decode of both: the most bytes that do.
+    let short = |p0: u32, p1: u32| {
+        let whole = planes(&two_layers(&a, &blk, p0, n, p1), 1);
+        (1..n)
+            .rev()
+            .map(|l0| (l0, two_layers(&a, &blk, p0, l0, p1)))
+            .find(|(_, bytes)| planes(bytes, 1) != whole)
+            .unwrap_or_else(|| panic!("no cut of {p0} passes decodes otherwise"))
+    };
+    // A first layer that ends after a refinement pass, so that its HT set
+    // is one no later layer refines; the second, every pass after it.
+    for p0 in [6, 9, 12] {
+        assert!(p0 + 3 < all, "{p0} of {all} passes");
+        let (l0, bytes) = short(p0, all);
+        assert_exact(&bytes, &format!("{p0} passes in {l0} of {n} bytes"));
+    }
+    // A first layer that ends after a cleanup pass, and a second that
+    // takes the refinement passes of the plane below and no more: the HT
+    // set both take cannot decode as each does, and is coded as the second
+    // decodes it, so that the full quality is the input's.
+    let (p0, p1) = (7, 9);
+    let (_, bytes) = short(p0, p1);
+    let full = planes(&bytes, 2);
+    for form in FORMS {
+        let (ht, _) = transcode(&bytes, TranscodeParams::new().layers(form)).unwrap();
+        let written = if form == Layers::One { 1 } else { 2 };
+        assert!(planes(&ht, written) == full, "{form:?}");
+    }
+    let (ht, _) = transcode(&bytes, TranscodeParams::new().layers(Layers::Exact)).unwrap();
+    let whole = planes(&two_layers(&a, &blk, p0, n, p1), 1);
+    assert!(
+        planes(&ht, 1) == whole,
+        "the first layer as the second reads it"
+    );
+}
+
 #[test]
 fn a_region_of_interest_transcodes_exactly() {
     let params = EncodeParams::builder()

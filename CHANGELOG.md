@@ -341,7 +341,11 @@ as written.
 - `Layers` says which quality layers to write: one (`One`, the default);
   the input's layers and packets, one HT set to a code-block, as T.814
   8.8 transcodes (`Kept`); or the input's layers, each decoding as the
-  input's does, in more HT sets (`Exact`).
+  input's does, in more HT sets (`Exact`), each coded from a decode of the
+  layers up to the last that takes it, as a decoder of those layers reads
+  a codeword segment its encoder cut short. A layer that ends within a
+  bit-plane whose set a later layer refines takes it as the later layer
+  decodes it, where a segment cut short there makes the two differ.
 - `TranscodeParams::magnitude_bound` holds the output to a decoder's
   magnitude bound, dropping as few passes as that takes, as T.803's HTJ2K
   codestreams were made; `TranscodeReport` says what was written and

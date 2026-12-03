@@ -9,10 +9,17 @@
 //! Part 1's are. A cleanup pass at a plane codes every bit down to it,
 //! which Part 1's passes up to its cleanup pass there had decoded; SigProp
 //! visits the samples Part 1's significance pass visits (T.814 7.4) and
-//! MagRef those its refinement pass refines. So the block's magnitudes
-//! decoded to its last pass give every set up to it, and a decode of the
-//! passes up to a set gives the block Part 1's passes up to the same place
-//! gave.
+//! MagRef those its refinement pass refines. So a decode of the passes up
+//! to a set gives the block what Part 1's passes up to the same place gave.
+//!
+//! The block's magnitudes decoded to its last pass give every set up to
+//! it as the whole codestream decodes it. A decoder of fewer layers reads
+//! the same passes from fewer bytes: where those end inside a codeword
+//! segment that later layers bring more of, it reads the last symbols
+//! before them from the 1 bits fed past the segment's end (T.800 D.4.1),
+//! and an encoder that cut the segment short there (D.4.3 leaves the
+//! length to it) has them decode otherwise. So [`Layers::Exact`] codes each
+//! set from a decode of the layers up to the last that takes it.
 
 use std::ops::Range;
 
@@ -108,7 +115,7 @@ pub(super) struct Scratch {
     pub(super) passes: Vec<u32>,
     m: Vec<u32>,
     targets: Vec<Option<(u32, u32)>>,
-    sets: Vec<(u32, u32, bool)>,
+    sets: Vec<Set>,
     coded_sets: Vec<(u32, SetBytes)>,
     data32: Vec<u32>,
     data64: Vec<u64>,
@@ -137,6 +144,18 @@ pub(super) fn bound_planes(b: u32, reversible: bool, level: u32) -> u32 {
     } else {
         (b + level).min(31)
     }
+}
+
+/// An HT set of a block to code: set `k`, with as many refinement passes
+/// as a layer takes of it (`refined`), its MagRef pass's bytes apart where
+/// one layer takes its SigProp pass and a later its MagRef pass (`split`),
+/// coded from a decode of the block's first `upto` contributions.
+#[derive(Clone, Copy, Debug)]
+struct Set {
+    k: u32,
+    refined: u32,
+    split: bool,
+    upto: usize,
 }
 
 /// The bytes of one HT set of a block in the arena: each (start, length).
@@ -189,7 +208,8 @@ pub(super) fn transcode(
     if total > 3 * blk.planes - 2 {
         return Err(Error::Strict(Warning::TooManyPasses { tile: blk.tile }));
     }
-    decode(blk, data, t1, s)?;
+    let all = s.contributions.len();
+    decode(blk, data, t1, s, all, true)?;
 
     // The passes kept: as few dropped as the bound takes. A cleanup pass
     // at set k lies zero_planes + k + 1 bit-planes below Mb.
@@ -222,19 +242,34 @@ pub(super) fn transcode(
         });
     }
     // The sets to code, each with the most refinement passes a layer takes
-    // of it, and whether one layer takes its SigProp pass and a later its
-    // MagRef pass.
+    // of it, whether one layer takes its SigProp pass and a later its
+    // MagRef pass, and the contributions of the last layer that takes it:
+    // Exact codes each layer's set from what a decode of the layers up to
+    // it gives.
     s.sets.clear();
     let mut prev: Option<(u32, u32)> = None;
-    for &t in s.targets.iter().flatten() {
+    for (l, &t) in s.targets.iter().enumerate() {
+        let Some(t) = t else {
+            continue;
+        };
+        let upto = match layers {
+            Layers::Exact => cut(&s.contributions, l),
+            _ => all,
+        };
         match s.sets.last_mut() {
-            Some(set) if set.0 == t.0 => {
+            Some(set) if set.k == t.0 => {
                 if prev == Some((t.0, 1)) && t.1 == 2 {
-                    set.2 = true;
+                    set.split = true;
                 }
-                set.1 = set.1.max(t.1);
+                set.refined = set.refined.max(t.1);
+                set.upto = upto;
             }
-            _ => s.sets.push((t.0, t.1, false)),
+            _ => s.sets.push(Set {
+                k: t.0,
+                refined: t.1,
+                split: false,
+                upto,
+            }),
         }
         prev = Some(t);
     }
@@ -243,12 +278,26 @@ pub(super) fn transcode(
     // zero bit-planes but for the placeholder passes that keep the block in
     // the packet that first held it, as T.803's HTJ2K codestreams have it.
     let first = s.m.iter().copied().find(|&m| m > 0).unwrap_or(1);
-    let base = s.sets[0].0.min((first - 1) / 3);
+    let base = s.sets[0].k.min((first - 1) / 3);
+    // The sets the decode of every contribution gives, then each of the
+    // rest from a decode of its layers', the fewest contributions first,
+    // whose faults are a later layer's to give.
     s.coded_sets.clear();
-    for i in 0..s.sets.len() {
-        let (k, r, split) = s.sets[i];
-        let bytes = code_set(blk, coder, s, &mut coded.arena, k, r > 0, split)?;
-        s.coded_sets.push((k, bytes));
+    let mut decoded = all;
+    for whole in [true, false] {
+        for i in 0..s.sets.len() {
+            let set = s.sets[i];
+            if (set.upto == all) != whole {
+                continue;
+            }
+            if set.upto != decoded {
+                decode(blk, data, t1, s, set.upto, false)?;
+                decoded = set.upto;
+            }
+            let refined = set.refined > 0;
+            let bytes = code_set(blk, coder, s, &mut coded.arena, set.k, refined, set.split)?;
+            s.coded_sets.push((set.k, bytes));
+        }
     }
 
     // Each layer's contribution, as codeword segments (T.814 B.3): a
@@ -339,27 +388,55 @@ pub(super) fn transcode(
     ))
 }
 
-/// Decodes the block's passes and keeps each coefficient's magnitude bits,
-/// as far as they were decoded, in the HT coder's input: the decoder holds
-/// a magnitude doubled with the half bit of its last plane decoded set,
-/// which `m & (m - 1)` clears, and the sign goes in the top bit.
+/// The block's contributions that a decode of its layers up to `l` reads,
+/// where that decode may give otherwise than one of them all: the layers
+/// end inside a codeword segment that later layers bring more bytes of,
+/// whose last symbols before the cut the decoder may read from the 1 bits
+/// it feeds past a segment's end in one and from those bytes in the other
+/// (T.800 C.3.4, D.4.1, D.4.3). Where they end a segment, or what follows
+/// in it holds no bytes, every contribution, which decodes their passes
+/// alike.
+fn cut(contributions: &[Contribution], l: usize) -> usize {
+    let n = contributions.partition_point(|c| usize::from(c.layer) <= l);
+    // The rest of the segment the layers end in.
+    let rest = &contributions[n..];
+    let same = rest
+        .iter()
+        .position(|c| c.new_segment)
+        .unwrap_or(rest.len());
+    if rest[..same].iter().all(|c| c.len == 0) {
+        contributions.len()
+    } else {
+        n
+    }
+}
+
+/// Decodes the block's first `upto` contributions and keeps each
+/// coefficient's magnitude bits, as far as they were decoded, in the HT
+/// coder's input: the decoder holds a magnitude doubled with the half bit of
+/// its last plane decoded set, which `m & (m - 1)` clears, and the sign goes
+/// in the top bit. Faults are refused where `check` says, and otherwise
+/// decoded through as a lenient decode does.
 fn decode(
     blk: &BlockIn,
     data: &[u8],
     t1: &mut tier1::Decoder,
     s: &mut Scratch,
+    upto: usize,
+    check: bool,
 ) -> Result<(), Error> {
     let (w, h) = (blk.width as usize, blk.height as usize);
+    let contributions = &s.contributions[..upto];
     let tb = tier1::Block {
         width: blk.width,
         height: blk.height,
         orient: blk.orient,
         style: blk.style,
         planes: blk.planes,
-        contributions: &s.contributions,
+        contributions,
     };
-    let bytes: usize = s.contributions.iter().map(|c| c.len as usize).sum();
-    let segments = s.contributions.iter().filter(|c| c.new_segment).count();
+    let bytes: usize = contributions.iter().map(|c| c.len as usize).sum();
+    let segments = contributions.iter().filter(|c| c.new_segment).count();
     let mut room = tier1::Room::default();
     room.add(
         blk.width,
@@ -370,7 +447,7 @@ fn decode(
     );
     t1.reserve(&room)?;
     let faults = t1.decode(data, &tb);
-    if let Some(w) = fault(faults, blk.tile) {
+    if let Some(w) = fault(faults, blk.tile).filter(|_| check) {
         return Err(Error::Strict(w));
     }
     if t1.dropped_planes() > 0 {

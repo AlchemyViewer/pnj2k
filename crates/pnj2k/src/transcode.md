@@ -27,7 +27,11 @@ input, and decodes HT code-blocks several times as fast.
 - **[`Layers::Exact`]** keeps them too, and every layer decodes to what
   the input's does. A block takes another HT set wherever a layer moves it
   past the one it has, so a codestream of many layers takes several times
-  the bytes.
+  the bytes. Each set is coded from a decode of the layers up to the last
+  that takes it, which reads a codeword segment its encoder cut short at
+  a layer's end as a decoder of those layers does; a layer that ends
+  within a bit-plane whose set a later layer refines takes the set as the
+  later layer decodes it, where such a cut makes the two differ.
 
 A decoder that claims a magnitude bound (T.814 8.7.3, T.803's MMAGB)
 below what a codestream needs refuses it.

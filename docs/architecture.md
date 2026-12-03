@@ -1317,8 +1317,13 @@ left out under vertically causal contexts, which the HT code-block style
 keeps (T.814 7.4). MagRef refines the samples the refinement pass
 refines. A decode of an HT set up to pass `3k + r` so gives each
 coefficient the bits, and the place in its interval, that Part 1's
-passes up to the same place gave. So each code-block is decoded once, to
-its last pass, by the decoder's Tier-1, whatever its style. Its
+passes up to the same place gave. So each code-block is decoded to its
+last pass by the decoder's Tier-1, whatever its style, and under `Exact`
+again to each layer that ends inside a codeword segment later layers
+bring more bytes of and takes a set of its own: a decoder of that layer
+reads the segment's last symbols before the cut from the 1 bits fed past
+its end (D.4.1), and where an encoder cut it short (D.4.3 leaves the
+length to it) decodes them otherwise than a decoder of every layer. Its
 magnitudes are held doubled, with the half bit of the last plane decoded
 set; `m & (m - 1)` clears that bit, and `>> 1` leaves the bits decoded.
 The encoder's HT coder then codes from them each set the output needs
@@ -1342,7 +1347,12 @@ Three forms place a code-block's passes over the layers (`Layers`):
   refinement passes its own truncation point lies in: a layer that takes
   a block past the set it has sends another, whole. The passes between
   are an empty refinement segment and empty sets (T.814 B.3 NOTE 2),
-  which a decoder skips to the last set with a cleanup pass.
+  which a decoder skips to the last set with a cleanup pass. Each set is
+  coded from a decode of the layers up to the last that takes it. A layer
+  that ends within a bit-plane's passes, whose set a later layer refines,
+  so takes the set as the later decodes it: where a short cut makes the
+  two read it otherwise, no one set decodes as both, every pass staying
+  in its packet.
 
 A contribution's codeword segments end where T.814 B.2 ends them: at a
 cleanup pass, which takes the placeholder passes before it into its

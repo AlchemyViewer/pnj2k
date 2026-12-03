@@ -1,6 +1,8 @@
 //! Transcodes of the ISO/IEC 15444-4 Profile 0 and Profile 1 codestreams to
-//! HTJ2K, each decoded against its input; and the JPEG committee's own
-//! transcodings of them (T.803's BSETs) made again.
+//! HTJ2K, each decoded against its input; the JPEG committee's own
+//! transcodings of them (T.803's BSETs) made again; and an OpenJPEG
+//! nonregression stream whose layers end inside codeword segments cut
+//! short.
 //!
 //! `PNJ2K_CONFORMANCE` names the directory `cargo xtask conformance`
 //! fetches into, and `PNJ2K_HTJ2K_CONFORMANCE` a clone of
@@ -176,4 +178,21 @@ fn the_committees_transcodings_are_made_again() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// OpenJPEG 1.x cut its passes short at the ends of layers, so that a
+/// decoder of the first layer of `Bretagne2.j2k` reads some code-blocks'
+/// last symbols otherwise than a decoder of all three does: `Layers::Exact`
+/// gives the first layer as the first decodes, and the full quality.
+#[test]
+#[ignore = "needs OpenJPEG's test data: set PNJ2K_CONFORMANCE"]
+fn layers_cut_short_transcode_as_they_decode() {
+    let dir = std::env::var_os("PNJ2K_CONFORMANCE")
+        .map(PathBuf::from)
+        .expect("set PNJ2K_CONFORMANCE to the directory `cargo xtask conformance` fetches into");
+    let path = dir.join("input/nonregression/Bretagne2.j2k");
+    let data = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let ht = transcode(&data, TranscodeParams::new().layers(Layers::Exact));
+    assert!(same(&planes(&ht, 1), &planes(&data, 1)), "one layer");
+    assert!(same(&planes(&ht, 3), &planes(&data, 3)), "three layers");
 }
