@@ -47,11 +47,19 @@ impl Clone for TagTree {
 impl TagTree {
     /// A tree over `width` by `height` leaves, every value `value`.
     pub(crate) fn new(width: u32, height: u32, value: u32) -> Self {
-        let mut levels = Vec::new();
+        let mut tree = Self::default();
+        tree.reset(width, height, value);
+        tree
+    }
+
+    /// Makes this tree one over `width` by `height` leaves, every value
+    /// `value`, in the buffers it has.
+    pub(crate) fn reset(&mut self, width: u32, height: u32, value: u32) {
+        self.levels.clear();
         let (mut w, mut h) = (width.max(1), height.max(1));
         let mut count = 0;
         loop {
-            levels.push((w, count));
+            self.levels.push((w, count));
             count += w * h;
             if w == 1 && h == 1 {
                 break;
@@ -64,10 +72,8 @@ impl TagTree {
             low: 0,
             known: false,
         };
-        Self {
-            levels,
-            nodes: vec![node; count as usize],
-        }
+        self.nodes.clear();
+        self.nodes.resize(count as usize, node);
     }
 
     /// Lowers leaf `(x, y)` to `value` and every node above it with it,
@@ -102,7 +108,96 @@ impl TagTree {
                 }
             }
             node.low = low;
+            // A node not known by the threshold has said all the path
+            // below it says: its children's bounds reach the threshold as
+            // they are passed through, each time from the root, and their
+            // own bounds are only ever read on that way.
+            if !node.known {
+                return;
+            }
         }
+    }
+
+    /// Codes leaf `(x, y)` as [`encode`](Self::encode) does, the next of
+    /// leaves coded in turn at one `threshold` with nothing else done to
+    /// the tree between them, `path` where the last left the path to it.
+    ///
+    /// Coding a node again leaves it as it was and codes nothing: its
+    /// bound is where the last coding left it, which its parent's never
+    /// passes, and it is known or the bound is at the threshold. So the
+    /// path is taken up below the nodes this leaf shares with the last,
+    /// and where the last stopped at one of those, so does this.
+    pub(crate) fn encode_next(
+        &mut self,
+        bits: &mut BitWriter,
+        x: u32,
+        y: u32,
+        threshold: u32,
+        path: &mut TreePath,
+    ) {
+        let levels = self.levels.len();
+        if levels > path.lows.len() {
+            path.last = None;
+            self.encode(bits, x, y, threshold);
+            return;
+        }
+        // The levels from `level` up hold this leaf's nodes the last one
+        // shared, and the bound the node at `level` left its children.
+        let (mut level, mut low) = match path.last {
+            Some((px, py)) => {
+                let shared = (32 - ((x ^ px) | (y ^ py)).leading_zeros()) as usize;
+                if path.stop > shared || shared == 0 {
+                    return;
+                }
+                (shared, path.lows[shared])
+            }
+            None => (levels, 0),
+        };
+        path.last = Some((x, y));
+        path.stop = 0;
+        while level > 0 {
+            level -= 1;
+            let (w, start) = self.levels[level];
+            let i = (start + (y >> level) * w + (x >> level)) as usize;
+            let node = &mut self.nodes[i];
+            if low > node.low {
+                node.low = low;
+            } else {
+                low = node.low;
+            }
+            while low < threshold && !node.known {
+                if node.value == low {
+                    bits.put(1);
+                    node.known = true;
+                } else {
+                    bits.put(0);
+                    low += 1;
+                }
+            }
+            node.low = low;
+            path.lows[level] = low;
+            if !node.known {
+                path.stop = level + 1;
+                return;
+            }
+        }
+    }
+}
+
+/// Where the last leaf a tree coded in turn left the path to it
+/// ([`TagTree::encode_next`]): the leaf, the bound each of its nodes left
+/// its children, and one past the level it stopped at, 0 for none.
+#[derive(Debug, Default)]
+pub(crate) struct TreePath {
+    last: Option<(u32, u32)>,
+    lows: [u32; 32],
+    stop: usize,
+}
+
+impl TreePath {
+    /// Ready for a tree's first leaf.
+    pub(crate) fn clear(&mut self) {
+        self.last = None;
     }
 }
 
@@ -225,6 +320,68 @@ mod tests {
                         prop_assert_eq!(below, values[(y * w + x) as usize] < t);
                     }
                 }
+            }
+        }
+
+        /// Leaves coded in turn from where the last left the path are
+        /// coded as from the root, whichever of them are coded, at each
+        /// threshold of a run of them, with leaves lowered between.
+        #[test]
+        fn leaves_in_turn_code_as_from_the_root(
+            (w, h, rounds) in (1u32..20, 1u32..12).prop_flat_map(|(w, h)| {
+                let n = (w * h) as usize;
+                let round = (
+                    proptest::collection::vec(0u32..8, n),
+                    proptest::collection::vec(any::<bool>(), n),
+                    0u32..10,
+                );
+                (Just(w), Just(h), proptest::collection::vec(round, 1..5))
+            }),
+        ) {
+            let (mut root, mut turn) = (TagTree::new(w, h, UNKNOWN), TagTree::new(w, h, UNKNOWN));
+            let (mut a, mut b) = (BitWriter::default(), BitWriter::default());
+            a.clear();
+            b.clear();
+            let mut path = TreePath::default();
+            for (lowered, coded, threshold) in &rounds {
+                for y in 0..h {
+                    for x in 0..w {
+                        let v = lowered[(y * w + x) as usize];
+                        root.lower(x, y, v);
+                        turn.lower(x, y, v);
+                    }
+                }
+                path.clear();
+                for y in 0..h {
+                    for x in 0..w {
+                        if coded[(y * w + x) as usize] {
+                            root.encode(&mut a, x, y, *threshold);
+                            turn.encode_next(&mut b, x, y, *threshold, &mut path);
+                        }
+                    }
+                }
+            }
+            a.finish();
+            b.finish();
+            prop_assert_eq!(a.out, b.out);
+        }
+
+        /// A tree made again in the buffers of another is the tree made
+        /// anew.
+        #[test]
+        fn a_tree_reset_is_a_tree_made(
+            (w, h) in (1u32..40, 1u32..40),
+            (w0, h0) in (1u32..40, 1u32..40),
+            value in 0u32..9,
+        ) {
+            let mut tree = TagTree::new(w0, h0, 3);
+            tree.lower(0, 0, 1);
+            tree.reset(w, h, value);
+            let made = TagTree::new(w, h, value);
+            prop_assert_eq!(&tree.levels, &made.levels);
+            prop_assert_eq!(tree.nodes.len(), made.nodes.len());
+            for (a, b) in tree.nodes.iter().zip(&made.nodes) {
+                prop_assert_eq!((a.value, a.low, a.known), (b.value, b.low, b.known));
             }
         }
 
