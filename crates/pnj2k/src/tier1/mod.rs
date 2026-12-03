@@ -6,7 +6,9 @@
 //! first plane by cleanup alone. Every code-block style is handled:
 //! selective arithmetic coding bypass, context reset, termination on every
 //! pass, vertically causal contexts, predictable termination (decoded
-//! without checking its termination pattern) and segmentation symbols.
+//! without checking its termination pattern) and segmentation symbols. A
+//! raw segment of bypass that ends with 0xFF, which T.800 D.6 forbids, is
+//! decoded all the same and reported ([`Faults::termination`]).
 //!
 //! Blocks of at most 64x64 samples and 29 bit-planes use the specialised
 //! decoder ([`fast`]) if their only possible style flags are predictable
@@ -31,6 +33,7 @@ pub(crate) mod reference;
 
 use crate::Error;
 use crate::codestream::block_style;
+use crate::tier2::segment_end;
 use crate::tile::{Contribution, Orient};
 use mq::{Context, Mq, Raw};
 
@@ -148,6 +151,10 @@ pub(crate) struct Faults {
     pub(crate) too_many_passes: bool,
     /// A segmentation symbol was wrong.
     pub(crate) segmentation: bool,
+    /// A raw segment ended with 0xFF where it holds its last pass, which
+    /// T.800 D.6 forbids, and was decoded all the same
+    /// ([`raw_ends_with_ff`]).
+    pub(crate) termination: bool,
     /// An HT code-block's segments were not as T.814 has them, and its
     /// coefficients are all zero.
     pub(crate) damaged: bool,
@@ -168,7 +175,7 @@ pub(crate) struct Block<'a> {
     pub(crate) planes: u32,
     /// Its contributions, in order: each that begins a codeword segment
     /// says so. A segment holds no more passes than T.800 Tables D.8 and
-    /// D.9 give it ([`segment_end`](crate::tier2::segment_end)), as Tier-2
+    /// D.9 give it ([`segment_end`]), as Tier-2
     /// begins them, so that none holds both raw and arithmetic passes: a
     /// decoder stops at the first pass of such a segment that its first
     /// pass's coder does not code, which a debug build refuses.
@@ -202,10 +209,43 @@ fn segments(contributions: &[Contribution]) -> impl Iterator<Item = &[Contributi
     })
 }
 
+/// Whether a raw segment of `blk`'s, of selective arithmetic coding bypass,
+/// ends with 0xFF where it holds its last pass as T.800 Table D.9 ends it,
+/// which D.6 forbids. A segment cut short of that pass, as a decode of
+/// fewer layers cuts one, may end anywhere. Both decoders look, outside
+/// their passes: the byte changes no decision, the decoder supplying 0xFF
+/// past a segment's end all the same (D.4.1). A block without bypass is
+/// passed over before the call.
+#[inline]
+fn raw_ends_with_ff(data: &[u8], blk: &Block<'_>) -> bool {
+    blk.style & block_style::BYPASS != 0 && raw_segment_ends_with_ff(data, blk)
+}
+
+/// [`raw_ends_with_ff`] of a block coded with bypass: a walk over its
+/// segments.
+#[inline(never)]
+fn raw_segment_ends_with_ff(data: &[u8], blk: &Block<'_>) -> bool {
+    let mut k = 0u32;
+    for seg in segments(blk.contributions) {
+        let passes = seg
+            .iter()
+            .fold(0u32, |n, c| n.saturating_add(u32::from(c.passes)));
+        let whole = k.saturating_add(passes) >= segment_end(blk.style, k);
+        if raw_pass(true, k) && whole {
+            let last = seg.iter().rev().find_map(|c| data[c.range()].last());
+            if last == Some(&0xFF) {
+                return true;
+            }
+        }
+        k = k.saturating_add(passes);
+    }
+    false
+}
+
 /// Whether the specialised decoder supports this block's size, depth and
 /// style. Only BYPASS and ERTERM may be set; ERTERM does not change symbol
-/// decoding, and this decoder does not validate its termination pattern
-/// (T.800 D.4.2). Without BYPASS, `one_segment` must also be true.
+/// decoding, and neither decoder checks the termination pattern it
+/// promises (T.800 D.4.2). Without BYPASS, `one_segment` must also be true.
 pub(crate) fn goes_fast(
     width: u32,
     height: u32,
@@ -404,7 +444,7 @@ pub(crate) enum Kind {
 /// Pass `k`'s kind and plane, for a block of `planes` bit-planes.
 ///
 /// This and [`raw_pass`] are the schedule both decoders take a block's
-/// passes by, as [`segment_end`](crate::tier2::segment_end) is the one
+/// passes by, as [`segment_end`] is the one
 /// Tier-2 and the encoder end its codeword segments by. The tests hold
 /// each to a reference written from T.800 alone.
 #[inline(always)]
@@ -552,7 +592,8 @@ impl Decoder {
             planes: blk.planes,
             bypass: blk.style & block_style::BYPASS != 0,
         };
-        let faults = self.fast.decode(self.level, &job);
+        let mut faults = self.fast.decode(self.level, &job);
+        faults.termination = raw_ends_with_ff(data, blk);
         self.buf = buf;
         self.segments = segments;
         faults
@@ -572,7 +613,10 @@ impl Decoder {
         grow(&mut self.flags, self.stride * (h + 2));
         self.mags.clear();
         grow(&mut self.mags, w * h);
-        let mut faults = Faults::default();
+        let mut faults = Faults {
+            termination: raw_ends_with_ff(data, blk),
+            ..Faults::default()
+        };
         let total: u32 = blk.contributions.iter().map(|c| u32::from(c.passes)).sum();
         if blk.planes == 0 || total == 0 || w == 0 || h == 0 {
             return faults;

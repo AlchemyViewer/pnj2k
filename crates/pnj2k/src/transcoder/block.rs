@@ -193,6 +193,8 @@ fn fault(faults: Faults, tile: u32) -> Option<Warning> {
         Some(Warning::TooManyPasses { tile })
     } else if faults.segmentation {
         Some(Warning::BadSegmentationSymbol { tile })
+    } else if faults.termination {
+        Some(Warning::BadTermination { tile })
     } else if faults.damaged {
         Some(Warning::BadHtCodeBlock { tile })
     } else {

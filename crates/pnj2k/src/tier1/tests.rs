@@ -408,7 +408,6 @@ fn a_block_without_passes_is_zero() {
 /// one go on, and split where a segment ends inside it, its bytes all in
 /// its first piece.
 fn as_tier2_gives(style: u8, chunks: &[(u32, Vec<u8>)]) -> (Vec<u8>, Vec<Contribution>) {
-    use crate::tier2::segment_end;
     let mut data = Vec::new();
     let mut out = Vec::new();
     // The next pass, and the first of the segment it would go on.
@@ -783,7 +782,6 @@ fn narrow_or_any(r: &mut Rng) -> (usize, usize) {
 /// to the reference's, and the encoder's round trip holds its own.
 #[test]
 fn segments_end_where_table_d9_ends_them() {
-    use crate::tier2::segment_end;
     for style in 0..0x40u8 {
         for planes in 1..=8u32 {
             let c = Coefficients {
@@ -811,6 +809,74 @@ fn segments_end_where_table_d9_ends_them() {
             }
         }
     }
+}
+
+/// A raw segment's last byte is not 0xFF (T.800 D.6). Blocks the
+/// reference coded under bypass, alone, with predictable termination, with
+/// termination on every pass or with both, with 0xFF put after one raw
+/// segment's bytes, decode after every pass through the decoder that takes
+/// them and through the generic one to the reference's coefficients, as
+/// without the byte, for which the 0xFF a decoder supplies past a
+/// segment's end stands in (D.4.1). The fault is [`Faults::termination`],
+/// where the cut leaves the segment its last pass as Table D.9 ends it,
+/// and none where it does not.
+#[test]
+fn a_raw_segment_ending_with_ff_is_a_fault() {
+    let (b, e, t) = (
+        block_style::BYPASS,
+        block_style::ERTERM,
+        block_style::TERMALL,
+    );
+    let mut rng = Rng(0xFF00_D6D6_0000_0001);
+    let mut decoder = Decoder::default();
+    let mut failures = Vec::new();
+    for style in [b, b | e, b | t, b | e | t] {
+        for _ in 0..25 {
+            let (w, h) = (1 + rng.below(20) as usize, 1 + rng.below(20) as usize);
+            // Raw passes begin at the eleventh, in the fourth plane.
+            let planes = 5 + rng.below(8) as u32;
+            let orient = rng.pick(&ORIENTS);
+            let c = Coefficients::random(&mut rng, w, h, orient, planes);
+            let passes = 3 * planes - 2;
+            let mut coded = reference::encode(&c, style, passes);
+            let raw: Vec<usize> = (0..coded.segments.len())
+                .filter(|&s| coded.segments[s].raw)
+                .collect();
+            let s = rng.pick(&raw);
+            coded.segments[s].bytes.push(0xFF);
+            let end = coded.segments[s].first + coded.segments[s].passes;
+            let at =
+                format!("{w}x{h} {orient:?}, style {style:#04x}, {planes} planes, segment {s}");
+            for n in 0..=passes {
+                let (data, contributions) = reference::contributions(&coded, n, Some(&mut rng));
+                let blk = Block {
+                    width: w as u32,
+                    height: h as u32,
+                    orient,
+                    style,
+                    planes,
+                    contributions: &contributions,
+                };
+                let want = coded.after(n, planes, w * h);
+                let wanted = Faults {
+                    termination: n >= end,
+                    ..Faults::default()
+                };
+                for generic in [false, true] {
+                    let faults = if generic {
+                        decoder.decode_generic(&data, &blk)
+                    } else {
+                        decoder.decode(&data, &blk)
+                    };
+                    let faults = (faults, wanted);
+                    if let Some(e) = reference::differs(&decoder, faults, &c, &want) {
+                        failures.push(format!("{at}, cut after {n}, generic {generic}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// No codeword segment the reference writes ends with 0xFF, under any

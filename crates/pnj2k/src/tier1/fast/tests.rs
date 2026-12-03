@@ -930,7 +930,9 @@ fn every_way_decodes_what_the_reference_coded() {
                 let marker = segments > 0 && rng.below(2) == 0;
                 if marker {
                     let s = rng.below(segments as u64) as usize;
-                    let code = 0x90 + rng.below(0x70) as u8;
+                    // Not 0xFF, which would end a raw segment as
+                    // T.800 D.6 forbids.
+                    let code = 0x90 + rng.below(0x6F) as u8;
                     marked.segments[s].bytes.extend([0xFF, code]);
                 }
                 let (data, contributions) = reference::contributions(&marked, n, Some(&mut rng));

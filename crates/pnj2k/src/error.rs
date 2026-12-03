@@ -364,6 +364,18 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
+    /// A code-block's codeword segment does not end as T.800 has it end.
+    ///
+    /// A raw segment of selective arithmetic coding bypass ends with 0xFF,
+    /// which D.6 forbids: one that holds its last pass as Table D.9 ends
+    /// it, the refinement pass, or under termination on every pass its
+    /// one. Its passes are decoded as they would be without that byte,
+    /// for which the 0xFF bytes a decoder supplies past a segment's end
+    /// (D.4.1) stand in.
+    BadTermination {
+        /// The tile.
+        tile: u32,
+    },
     /// An HT code-block's data is not as T.814 clause 7 has it.
     ///
     /// Its cleanup segment is too short or too long, or gives an impossible
@@ -637,6 +649,10 @@ impl fmt::Display for Warning {
             Warning::BadSegmentationSymbol { tile } => {
                 write!(f, "a wrong segmentation symbol in tile {tile}")
             }
+            Warning::BadTermination { tile } => write!(
+                f,
+                "a raw code-block segment ending with 0xFF in tile {tile} (T.800 D.6)"
+            ),
             Warning::HtNotDeclared => {
                 f.write_str("HT code-blocks that neither SIZ nor a CAP marker segment declares")
             }

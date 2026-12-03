@@ -5100,6 +5100,44 @@ fn selective_bypass_joins_the_other_styles() {
     }
 }
 
+/// The last byte of a raw segment is not 0xFF (T.800 D.6): either of
+/// [`bypassed`]'s raw segments, each its significance propagation and
+/// refinement passes' bits, with 0xFF after it decodes to the same samples,
+/// the 0xFF unread, and is warned of, which a strict decode refuses.
+#[test]
+fn a_raw_segment_ending_with_ff_fails_strict_mode() {
+    let wrong = Warning::BadTermination { tile: 0 };
+    for segment in [1, 3] {
+        let mut segments = code_passes(&bypassed_column(false), 0x01);
+        segments[segment].1.push(0xFF);
+        let data = Single {
+            width: 1,
+            height: 3,
+            ssiz: 7,
+            layers: 1,
+            levels: 0,
+            style: 0x01,
+            qcd: &[1 << 5, 8 << 3],
+            rgn: None,
+        }
+        .codestream(&first_packet(2, &segments));
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let planes = Decoder::new()
+            .decode_planes(&cs, &data, &DecodeRequest::new())
+            .unwrap();
+        assert_eq!(integers(planes.planes()[0].samples()), [94, 127, 131]);
+        let warnings = planes.warnings();
+        assert_eq!(warnings, std::slice::from_ref(&wrong), "segment {segment}");
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        let strict = Decoder::new().decode_planes(&cs, &data, &DecodeRequest::new());
+        assert_eq!(
+            strict.err(),
+            Some(Error::Strict(wrong.clone())),
+            "segment {segment}"
+        );
+    }
+}
+
 /// A coefficient under a region-of-interest shift s belongs to the region
 /// where one of its first Mb bits is set, and is then those Mb bits; one
 /// with none set is of the background, and is the bits after its first s

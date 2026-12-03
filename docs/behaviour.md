@@ -454,7 +454,14 @@ In lenient mode:
   passes past the last are neither kept nor decoded
   (`Warning::TooManyPasses`). A wrong segmentation symbol ends the
   code-block's decoding at that bit-plane
-  (`Warning::BadSegmentationSymbol`).
+  (`Warning::BadSegmentationSymbol`). A raw segment of selective
+  arithmetic coding bypass that holds its last pass as Table D.9 ends it,
+  its refinement pass or under termination on every pass its one, and
+  ends with 0xFF, which D.6 forbids, is decoded as it would be without
+  that byte, which the 0xFF a decoder supplies past a segment's end
+  (D.4.1) stands in for, and warned of (`Warning::BadTermination`).
+  Predictable termination's rules (D.4.2, and D.6's padding under it)
+  are not checked.
 - **HT code-blocks.** A decoder takes one HT set of a code-block (T.814
   7.1.1), the last that has a cleanup pass within the layers decoded.
   Where that set's cleanup segment is not as clause 7 has it, the last

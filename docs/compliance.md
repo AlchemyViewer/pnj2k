@@ -462,6 +462,27 @@ cut in both modes; and `a_ppm_segment_ending_inside_an_nppm_is_reported`,
 in `crates/pnj2k/src/codestream/tests.rs`, cuts two tile-parts' PPM
 series after each of its bytes and parses each in both modes.
 
+## Code-block termination in strict mode
+
+T.800 D.6 has the last byte of a raw codeword segment, which selective
+arithmetic coding bypass codes, be other than 0xFF. Strict mode holds
+every raw segment that holds its last pass as Table D.9 ends it, its
+refinement pass or under termination on every pass its one, to that
+(`Warning::BadTermination`), and lenient mode decodes such a segment as
+it would without the byte and warns; one that a decode's layers cut
+short of its last pass is not held to it. Neither mode checks that a
+code-block coded under predictable termination ends each segment as
+D.4.2's procedure leaves an arithmetic one, or pads a raw one with the
+alternating bits D.6 gives it under that flag: a check needs each
+decoder's state at the end of every segment, which the specialised
+decoder's passes keep in registers.
+`a_raw_segment_ending_with_ff_is_a_fault`, in
+`crates/pnj2k/src/tier1/tests.rs`, puts 0xFF after a raw segment of
+blocks the reference encoder coded and decodes them after every pass,
+and `a_raw_segment_ending_with_ff_fails_strict_mode`, in
+`crates/pnj2k/src/decoder/tests.rs`, decodes such a codestream in both
+modes.
+
 ## Position orders in strict mode
 
 T.800 B.12.1.3 has XRsiz and YRsiz powers of two for each component of

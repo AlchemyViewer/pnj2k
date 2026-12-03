@@ -171,6 +171,11 @@ as written.
   header, of which T.800 A.6.2, A.6.5 and A.6.3 allow one, is warned of
   as a second COD or QCD is (`Warning::DuplicateSegment`), which strict
   mode fails on; lenient mode takes the later one's values.
+- A raw codeword segment of selective arithmetic coding bypass that ends
+  with 0xFF, which T.800 D.6 forbids, is decoded as it would be without
+  that byte and warned of (`Warning::BadTermination`; in C,
+  `PNJ2K_WARNING_OTHER`, its message naming it), which strict mode fails
+  on. Predictable termination's rules (D.4.2) are not checked.
 - A tile-part whose length (Psot) lands on a later SOT or EOC marker past
   another, which packet data cannot hold, ends at the first
   (`Warning::LengthMismatch`), which strict mode fails on: the tile-parts
