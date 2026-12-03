@@ -11,9 +11,10 @@
 //!
 //! T.803 (02/2024) allows `p0_05` and `p1_03` more mean squared error at
 //! class 1, so that a 16-bit fixed-point inverse transform should pass,
-//! and changes no other limit here: what meets 2021's meets its own. Its
-//! two codestreams of 12 bits for classes 1HF and 1HFh (C.2.3) are not in
-//! the set fetched, and nothing here decodes them.
+//! and changes no other limit here: what meets 2021's meets its own. It
+//! adds classes 1HF and 1HFh (C.2.5): a Part 1 and an HTJ2K codestream of
+//! 12 bits, held to Table C.8's limits. They are in the HTJ2K repository
+//! below, which `PNJ2K_HTJ2K_CONFORMANCE` names.
 //!
 //! Class 1 is held in floating point and in the 16-bit fixed point a
 //! decode runs the 9/7 of components of up to 8 bits in by default.
@@ -1002,6 +1003,16 @@ fn ccap15(data: &[u8]) -> Option<u16> {
     None
 }
 
+/// The magnitude bound B that Ccap15's bits 0 to 4, p, give (T.814 A.3.7).
+fn magnitude_bound(ccap: u16) -> u32 {
+    match u32::from(ccap & 0x1F) {
+        0 => 8,
+        p @ 1..20 => p + 8,
+        p @ 20..31 => 4 * (p - 19) + 27,
+        _ => 74,
+    }
+}
+
 /// How far the HT test codestreams reach, by what their CAP marker
 /// segments declare (T.814 A.3, clause 8): the suite is T.803's evidence
 /// for no more than this.
@@ -1040,13 +1051,7 @@ fn htj2k_streams_declare_how_far_they_reach() {
         rgn += usize::from(ccap >> 12 & 1);
         heterogeneous += usize::from(ccap >> 11 & 1);
         irreversible += usize::from(ccap >> 5 & 1);
-        // Bits 0 to 4, p, give B (A.3.7).
-        let b = match u32::from(ccap & 0x1F) {
-            0 => 8,
-            p @ 1..20 => p + 8,
-            p @ 20..31 => 4 * (p - 19) + 27,
-            _ => 74,
-        };
+        let b = magnitude_bound(ccap);
         assert_eq!(b, u32::from(ht.magb), "{}", ht.name());
         bound = bound.max(b);
     }
@@ -1111,6 +1116,209 @@ fn main_header_block_styles(data: &[u8]) -> Vec<u8> {
         pos += 2 + len;
     }
     styles
+}
+
+/// A codestream of T.803 (02/2024)'s HiFi class (C.2.5), whether it is
+/// the HTJ2K one, and the peak and mean squared error limits Table C.8
+/// gives each of its components.
+struct HiFiCase {
+    name: &'static str,
+    ht: bool,
+    limits: [(i64, f64); 3],
+}
+
+/// Class 1HF's Part 1 codestream and class 1HFh's HTJ2K one, held to the
+/// same three reference images. Each is of three 12-bit components, 128
+/// by 128, through the 9/7 and the irreversible colour transform, and is
+/// quantised so finely that its sub-bands reach 20 bit-planes, so that a
+/// decoder whose inverse transforms run in 16-bit fixed point would owe
+/// much of its error to them (A.2).
+const HIFI_CASES: [HiFiCase; 2] = [
+    HiFiCase {
+        name: "hifi_p1_02",
+        ht: false,
+        limits: [(43, 80.0), (33, 62.0), (38, 72.0)],
+    },
+    HiFiCase {
+        name: "hifi_ht1_02",
+        ht: true,
+        limits: [(47, 82.0), (36, 65.0), (42, 86.0)],
+    },
+];
+
+/// Where the HiFi class is: the HTJ2K repository holds it, at the commit
+/// `cargo xtask testdata` fetches, as does the `files` directory of
+/// T.803's 2024 electronic attachment, which can be named in its place.
+/// C.2.5.1 puts the codestreams in `codestreams_profile1`; both hold them
+/// in `codestreams_hifi`.
+fn hifi_dir() -> PathBuf {
+    let dir = htj2k_dir();
+    assert!(
+        dir.join("codestreams_hifi").is_dir(),
+        "{}: no codestreams_hifi; `cargo xtask testdata` fetches T.803's HiFi class there",
+        dir.display()
+    );
+    dir
+}
+
+impl HiFiCase {
+    fn read(&self, dir: &Path) -> Vec<u8> {
+        let path = dir
+            .join("codestreams_hifi")
+            .join(format!("{}.j2k", self.name));
+        fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// The reference image of component `c`, `hifi_##-c.pgx` for a
+    /// codestream numbered `##`.
+    fn reference(&self, dir: &Path, c: usize) -> Pgx {
+        let number = &self.name[self.name.len() - 2..];
+        read_pgx(
+            &dir.join("reference_class1HF_profile1")
+                .join(format!("hifi_{number}-{c}.pgx")),
+        )
+    }
+}
+
+/// Each HiFi codestream decoded as a request leaves it, and in floating
+/// point, every component against its reference: the errors, a line for
+/// each decode, and the failures.
+///
+/// A request's default runs the 9/7 in 16-bit fixed point only for
+/// components of up to 8 bits; these, of 12, take 32-bit floating point
+/// either way, so the two decodes are the same samples, and are held to
+/// being so.
+fn run_hifi(mode: Mode) -> (Vec<String>, Vec<String>) {
+    let dir = hifi_dir();
+    let (mut measured, mut failures) = (Vec::new(), Vec::new());
+    let mut decoder = Decoder::new();
+    for case in &HIFI_CASES {
+        let data = case.read(&dir);
+        let by_default = DecodeRequest::new().components(0..3);
+        let floating = by_default.clone().fixed_point(false);
+        let mut decode = |req: &DecodeRequest<'_>| {
+            Codestream::parse(&data, mode).and_then(|cs| decoder.decode_planes(&cs, &data, req))
+        };
+        let (by_default, floating) = match (decode(&by_default), decode(&floating)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (a, b) => {
+                failures.push(format!("{}: {:?}, {:?}", case.name, a.err(), b.err()));
+                continue;
+            }
+        };
+        if by_default.planes() != floating.planes() {
+            failures.push(format!(
+                "{}: the default decode is not floating point's",
+                case.name
+            ));
+        }
+        for (how, planes) in [
+            ("by default", &by_default),
+            ("in floating point", &floating),
+        ] {
+            let mut errors = Vec::new();
+            for (c, &(peak_limit, mse_limit)) in case.limits.iter().enumerate() {
+                let reference = case.reference(&dir, c);
+                assert_eq!(reference.depth, 12, "{} component {c}", case.name);
+                match compare(&planes.planes()[c], &reference) {
+                    Ok((peak, mse)) => {
+                        errors.push(format!(
+                            "{c}: peak {peak} of {peak_limit}, MSE {mse:.3} of {mse_limit}"
+                        ));
+                        if peak > peak_limit || mse > mse_limit {
+                            failures.push(format!(
+                                "{} {how} component {c}: peak {peak} (limit {peak_limit}), MSE {mse:.4} (limit {mse_limit})",
+                                case.name
+                            ));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{} {how} component {c}: {e}", case.name)),
+                }
+            }
+            measured.push(format!("{} {how}: {}", case.name, errors.join("; ")));
+        }
+    }
+    (measured, failures)
+}
+
+/// Classes 1HF and 1HFh at Table C.8's limits, in lenient and in strict
+/// mode, decoded as a request leaves it and in floating point.
+#[test]
+#[ignore = "needs the HTJ2K conformance data: set PNJ2K_HTJ2K_CONFORMANCE"]
+fn hifi_streams_decode_within_t803_limits() {
+    for mode in [Mode::Lenient, Mode::Strict] {
+        let (measured, failures) = run_hifi(mode);
+        eprintln!("{mode:?}:\n{}", measured.join("\n"));
+        assert!(failures.is_empty(), "{mode:?}:\n{}", failures.join("\n"));
+    }
+}
+
+/// The most bit-planes, G + ε - 1 (T.800 E.1), that a codestream's main
+/// header quantises a sub-band of any component to: its QCD and QCC
+/// marker segments' (A.6.4, A.6.5).
+fn most_bit_planes(data: &[u8]) -> u32 {
+    let mut most = 0;
+    let mut components = 0;
+    let mut pos = 2;
+    while pos + 4 <= data.len() {
+        let marker = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let len = usize::from(u16::from_be_bytes([data[pos + 2], data[pos + 3]]));
+        let body = &data[pos + 4..pos + 2 + len];
+        let quantisation = match marker {
+            0xFF51 => {
+                components = u16::from_be_bytes([body[34], body[35]]);
+                None
+            }
+            0xFF5C => Some(body),
+            0xFF5D => Some(&body[if components < 257 { 1 } else { 2 }..]),
+            0xFF90 => break,
+            _ => None,
+        };
+        if let Some(q) = quantisation {
+            let (guard, style) = (u32::from(q[0] >> 5), q[0] & 0x1F);
+            // An exponent in a byte's top five bits without quantisation,
+            // and in a 16-bit field's with it.
+            let exponents: Vec<u32> = if style == 0 {
+                q[1..].iter().map(|&b| u32::from(b >> 3)).collect()
+            } else {
+                let (fields, _) = q[1..].as_chunks::<2>();
+                fields
+                    .iter()
+                    .map(|&[high, _]| u32::from(high >> 3))
+                    .collect()
+            };
+            for e in exponents {
+                most = most.max((guard + e).saturating_sub(1));
+            }
+        }
+        pos += 2 + len;
+    }
+    most
+}
+
+/// What the HiFi codestreams hold that classes 1HF and 1HFh are for: both
+/// quantise sub-bands to 20 bit-planes, past the 15 Cclass 1 guarantees to
+/// decode (A.1.6), where Table A.3 raises M to 20. The Part 1 one declares
+/// nothing of Part 15, and the HTJ2K one HT code-blocks alone, which makes
+/// it of DS1-HT, and a magnitude bound B within the class's MMAGB of 20.
+#[test]
+#[ignore = "needs the HTJ2K conformance data: set PNJ2K_HTJ2K_CONFORMANCE"]
+fn hifi_streams_reach_past_class_1() {
+    let dir = hifi_dir();
+    for case in &HIFI_CASES {
+        let data = case.read(&dir);
+        assert_eq!(most_bit_planes(&data), 20, "{}", case.name);
+        match ccap15(&data) {
+            None => assert!(!case.ht, "{}: no Ccap15", case.name),
+            Some(ccap) => {
+                assert!(case.ht, "{}: Ccap15 {ccap:#06x}", case.name);
+                assert_eq!(ccap >> 14, 0, "{}: Ccap15 {ccap:#06x}", case.name);
+                let b = magnitude_bound(ccap);
+                println!("{}: B {b}", case.name);
+                assert!(b <= 20, "{}: B {b}", case.name);
+            }
+        }
+    }
 }
 
 #[test]

@@ -25,7 +25,12 @@
 //!   HTJ2K codestreams are held to as the conformance codestreams are;
 //! - the JPH files of `testfiles_jph`, with the reference images of the
 //!   tenth and those of the JP2 files the others were made from;
+//! - the two codestreams of T.803 (02/2024)'s HiFi class, of Part 1 and
+//!   of HTJ2K, and its reference images;
 //! - the notices that travel with them.
+//!
+//! The `files` directory of T.803's 2024 electronic attachment holds the
+//! same files, and can be named in place of this checkout.
 //!
 //! None of it is ever committed: the conformance notices allow those
 //! files to be used for conformance testing only, and the nonregression
@@ -92,6 +97,8 @@ const SOURCES: [Source; 2] = [
             "/testfiles_jph/*.jph",
             "/reference_jph/",
             "/reference_jp2/",
+            "/codestreams_hifi/*.j2k",
+            "/reference_class1HF_profile1/",
         ],
         directory: "htj2k-codestreams",
         argument: "--htj2k-dir",

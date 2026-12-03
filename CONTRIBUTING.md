@@ -188,7 +188,7 @@ so any codec whose command line fits the template can stand in.
 | Variable | Holds | Made by |
 |---|---|---|
 | `PNJ2K_CONFORMANCE` | OpenJPEG's test data at a pinned commit: its conformance directories, the JPEG 2000 files of `input/nonregression`, and the header dumps of `baseline/nonregression` | `cargo xtask testdata` |
-| `PNJ2K_HTJ2K_CONFORMANCE` | ITU-T T.803's HTJ2K test codestreams and JPH files at a pinned commit, with the reference images they are held to | `cargo xtask testdata` |
+| `PNJ2K_HTJ2K_CONFORMANCE` | ITU-T T.803's HTJ2K test codestreams, JPH files and HiFi class at a pinned commit, with the reference images they are held to; the `files` directory of T.803's 2024 electronic attachment holds the same | `cargo xtask testdata` |
 | `PNJ2K_OPENJPH_DIR` | A directory holding OpenJPH's `ojph_compress` and `ojph_expand` (0.33.0 was used) | your OpenJPH build |
 | `PNJ2K_CORPUS` | A sample of real-world codestreams with a `manifest.tsv` | you; see [Measuring](#measuring) |
 | `PNJ2K_OPENJPEG_DIR` | An installed OpenJPEG 2.5.4 tree with `include/openjpeg-2.5` and `lib/` (a vcpkg triplet's installed directory, say), for `pnj2k-oracle`'s `openjpeg` feature; outside MSVC, a `lib/` without the static library links the shared one | your OpenJPEG build |
@@ -202,7 +202,7 @@ The tests that read them:
 | Test | Needs | Checks |
 |---|---|---|
 | `pnj2k` `tests/conformance.rs` | `PNJ2K_CONFORMANCE` | The 15444-4 Profile 0 and 1 codestreams against their reference images, within ITU-T T.803's peak and mean squared error limits, in lenient and strict mode; and the prefixes of the files fixed point decodes, in fixed point within 2 code values of floating point |
-| `pnj2k` `tests/conformance.rs` | `PNJ2K_HTJ2K_CONFORMANCE` | The 40 HTJ2K codestreams, of HT code-blocks alone and of both kinds, against the same reference images, within T.803's class 1h limits in lenient and strict mode, and each set's most precise within class 0h |
+| `pnj2k` `tests/conformance.rs` | `PNJ2K_HTJ2K_CONFORMANCE` | The 40 HTJ2K codestreams, of HT code-blocks alone and of both kinds, against the same reference images, within T.803's class 1h limits in lenient and strict mode, and each set's most precise within class 0h; and T.803 (02/2024)'s HiFi class, its Part 1 and HTJ2K codestreams of 12 bits within Table C.8's limits, by default and in floating point |
 | `pnj2k` `tests/jp2_reader.rs` | `PNJ2K_HTJ2K_CONFORMANCE` | ITU-T T.803 G.5: the 20 JPH files parsed in strict mode and decoded; those of the first nine transcoded without loss converted to sRGB against the JP2 files' reference images within Table G.1's peak error, and the tenth's components against theirs exactly |
 | `pnj2k` `tests/jp2_reader.rs` | `PNJ2K_CONFORMANCE` | ITU-T T.803 Annex G: the nine JP2 files decoded to sRGB against their reference images within Table G.1's peak error, in lenient and strict mode, and regions of an upsampled decode against the whole |
 | `pnj2k` `tests/nonregression.rs` | `PNJ2K_CONFORMANCE` | Every nonregression file probed, parsed in both modes, decoded at several discards into pixels and planes, reached and extended over prefixes, with no panic, within the default limits and a time bound; which files decode, pinned; their headers read as OpenJPEG's dumps read them; two JP2 files' departures from Annex I refused in strict mode; and `kodak_2layers_lrcp.j2c`'s packet header with a 1 where a 0 bit is stuffed taken for damage |

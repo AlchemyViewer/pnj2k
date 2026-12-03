@@ -162,9 +162,10 @@ command, its options, exit codes and JSON output.
 [docs/compliance.md](docs/compliance.md) records the supported compliance
 points and their tests using ITU-T T.803's implementation statement format.
 It covers Profile-0 and Profile-1 codestreams at Cclass 0 and Cclass 1,
-JP2 conversion to sRGB under Annex G, and HTJ2K's test codestreams and
-JPH reader test. Tests run in lenient and strict
-mode against the ISO/IEC 15444-4 conformance files.
+the 2024 edition's HiFi classes 1HF and 1HFh, JP2 conversion to sRGB
+under Annex G, and HTJ2K's test codestreams and JPH reader test. Tests
+run in lenient and strict mode against the ISO/IEC 15444-4 conformance
+files.
 
 ## Performance
 

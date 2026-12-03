@@ -25,7 +25,8 @@ One of these is not a decode's default. Left to itself, a decode runs the
 9/7 wavelet of components of up to 8 bits in 16-bit fixed point, which is
 faster ([performance.md](performance.md)) and lies within about a code
 value of floating point. The Cclass 1 and Cclass 1h claims hold with it
-too ([below](#the-default-in-fixed-point)). The others were tested in
+too ([below](#the-default-in-fixed-point)), and the Cclass 1HF and
+Cclass 1HFh claims were tested both ways. The others were tested in
 floating point alone: the Cclass 0 test converts floating-point planes,
 which fixed point does not give. An
 image's alpha, the second component of two or the fourth of four, runs in
@@ -48,6 +49,7 @@ Formula G-3 or G-9, B.2.3.1.2), rounds, clips and shifts to at most 8 bits
 |---|---|---|---|---|---|---|
 | Cclass 0 / Cclass 0h | Supported | Supported | Supported | Supported | Supported | Supported |
 | Cclass 1 / Cclass 1h | Supported | Supported | Supported | Supported | Supported | Supported |
+| Cclass 1HF / Cclass 1HFh ([below](#cclass-1hf-and-cclass-1hfh)) | No test suite | Supported | No test suite | No test suite | Supported | No test suite |
 | Cclass 2 / Cclass 2h | No test suite (below) | No test suite (below) | No test suite (below) | No test suite (below) | No test suite (below) | No test suite (below) |
 
 | File format | |
@@ -82,9 +84,8 @@ The tests establish coverage only for combinations present in the suite.
 
 T.803 (02/2024) allows `p0_05` and `p1_03` more mean squared error at
 Cclass 1 than these limits and changes no other of them, so the claims
-hold under it too. It adds Cclass 1HF and 1HFh with two codestreams of
-12 bits (C.2.3), which the set fetched does not hold: no claim is made
-for them.
+hold under it too. It adds Cclass 1HF and 1HFh
+([below](#cclass-1hf-and-cclass-1hfh)).
 
 ### The default, in fixed point
 
@@ -108,6 +109,53 @@ Fixed point's samples lie 0.06 to 0.1 code values RMS from floating
 point's in a component, and up to 0.17 in the red and blue an
 irreversible colour transform makes of three; their mean is floating
 point's ([architecture.md](architecture.md)).
+
+## Cclass 1HF and Cclass 1HFh
+
+T.803 (02/2024) adds two classes (Table A.3): Cclass 1HF, which is
+Cclass 1 with the decoded bit-plane guarantee M raised from 15 to 20, and
+Cclass 1HFh, which is Cclass 1h with M and MMAGB raised to 20. Its test
+suite (C.2.5) is two codestreams of Profile 1, `hifi_p1_02.j2k` of
+Part 1 and `hifi_ht1_02.j2k` of HTJ2K, held to the same three reference
+images. Each is 128 × 128, of three 12-bit components through the 9/7
+and the irreversible colour transform, and quantised so finely that its
+sub-bands reach 20 bit-planes. In a decoder whose inverse transforms run
+in 16-bit fixed point, much of the error would then be those
+transforms' own (A.2).
+
+`crates/pnj2k/tests/conformance.rs` holds both to Table C.8's limits,
+in lenient and in strict mode, decoded by default and in floating point
+(`hifi_streams_decode_within_t803_limits`). Peak error and mean squared
+error, in 12-bit code values:
+
+| Component | `hifi_p1_02` | Limit | `hifi_ht1_02` | Limit |
+|---|---|---|---|---|
+| 0 | 28, 36.9 | 43, 80 | 32, 39.0 | 47, 82 |
+| 1 | 18, 19.1 | 33, 62 | 21, 21.7 | 36, 65 |
+| 2 | 23, 29.3 | 38, 72 | 27, 42.9 | 42, 86 |
+
+The two decodes give the same samples, and the test holds them to that.
+A decode runs the 9/7 in 16-bit fixed point only for components of up
+to 8 bits, so these of 12 take 32-bit floating point whatever the
+request asks. This class therefore does not exercise pnj2k's fixed
+point; the Cclass 1 and 1h claims above do, at 8 bits.
+
+`hifi_streams_reach_past_class_1` holds what the codestreams declare.
+Both quantise sub-bands to 20 bit-planes, past the 15 Cclass 1
+guarantees and within the 62 pnj2k decodes. The Part 1 codestream
+declares nothing of Part 15. The HTJ2K one declares HT code-blocks
+alone, which makes it of DS1-HT, and a magnitude bound B of 14 (T.814
+A.3), within the class's MMAGB of 20. T.803 gives the classes no
+codestream of Profile 0 or of mixed code-blocks, so Table E.1 makes no
+claim for Profile-0, DS0-HT, DS0-HM or DS1-HM.
+
+The codestreams and references are in the JPEG committee's repository,
+at the commit the HTJ2K codestreams are fetched from: `cargo xtask
+testdata` fetches them with those, and `PNJ2K_HTJ2K_CONFORMANCE` names
+them. The `files` directory of T.803's 2024 electronic attachment holds
+the same files, byte for byte, and can be named instead. C.2.5.1 places
+the codestreams in `codestreams_profile1`; both hold them in
+`codestreams_hifi`.
 
 ## Cclass 2
 

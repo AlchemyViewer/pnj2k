@@ -34,8 +34,9 @@ tasks:
                     conformance files and reference images, and its
                     nonregression files and header dumps (default:
                     target/test-data/openjpeg-data); and the JPEG
-                    committee's HTJ2K test codestreams and JPH files
-                    (default: target/test-data/htj2k-codestreams);
+                    committee's HTJ2K test codestreams, HiFi codestreams
+                    and JPH files (default:
+                    target/test-data/htj2k-codestreams);
                     `conformance` is the same task under its older name
   seed [--data <dir>] [--htj2k-data <dir>] [--out <dir>] [--max-bytes <n>]
                     seed every fuzz target's corpus with the JPEG 2000
