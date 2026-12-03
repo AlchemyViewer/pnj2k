@@ -18,6 +18,8 @@ pub(crate) const SIGNATURE: &[u8; 12] = b"\x00\x00\x00\x0cjP  \r\n\x87\n";
 const FTYP: [u8; 4] = *b"ftyp";
 const JP2H: [u8; 4] = *b"jp2h";
 const JP2C: [u8; 4] = *b"jp2c";
+/// The signature box's type.
+const JP: [u8; 4] = *b"jP  ";
 const IHDR: [u8; 4] = *b"ihdr";
 const COLR: [u8; 4] = *b"colr";
 const PCLR: [u8; 4] = *b"pclr";
@@ -583,6 +585,14 @@ pub(crate) fn read(
     let mut pos = SIGNATURE.len();
     let mut whole = false;
     while let Some(b) = read_box(data, pos, data.len(), false)? {
+        // "All files shall contain one and only one JPEG 2000 Signature
+        // box" (I.5.1), the first: another is read past.
+        if b.kind == JP {
+            w.push(Warning::MisplacedBox {
+                kind: JP,
+                offset: pos,
+            })?;
+        }
         if b.kind == FTYP {
             if !file_type {
                 let checked = check_file_type(data, pos, &b)?;
@@ -622,7 +632,7 @@ pub(crate) fn read(
                     offset: pos,
                 })?;
             } else {
-                header = Some(read_header(data, b.contents.clone(), jph, w)?);
+                header = Some(read_header(data, b.contents.clone(), jph, b.to_end, w)?);
             }
         }
         if b.cut {
@@ -653,7 +663,7 @@ fn header_after(
                 kind: JP2H,
                 offset: pos,
             })?;
-            return match read_header(data, b.contents, jph, w) {
+            return match read_header(data, b.contents, jph, b.to_end, w) {
                 // Damaged, it is passed over as though there were none.
                 Err(Error::Invalid { .. } | Error::Truncated) => {
                     w.push(Warning::InvalidBox {
@@ -672,13 +682,15 @@ fn header_after(
     Ok((Jp2Header::default(), Places::default()))
 }
 
-/// Reads a header box, of a JPH file where `jph`, recording in `w` the
-/// boxes it must hold and lacks, and those out of place, and noting where
-/// the boxes [`check_against`] checks start.
+/// Reads a header box, of a JPH file where `jph`, that runs to the end of
+/// the file where `to_end`, recording in `w` the boxes it must hold and
+/// lacks, and those out of place, and noting where the boxes
+/// [`check_against`] checks start.
 fn read_header(
     data: &[u8],
     range: Range<usize>,
     jph: bool,
+    to_end: bool,
     w: &mut Warnings,
 ) -> Result<(Jp2Header, Places), Error> {
     // The boxes a header box holds once at most.
@@ -701,6 +713,15 @@ fn read_header(
             kind: b.kind,
             offset: pos,
         };
+        // "If a box of length 0 is contained within another box (its
+        // superbox), then the length of that superbox shall also be 0"
+        // (I.4). Such a box is read to the end of the header box.
+        if b.to_end && !to_end {
+            w.push(Warning::InvalidBox {
+                kind: b.kind,
+                offset: pos,
+            })?;
+        }
         // "All Colour Specification boxes shall be contiguous within the
         // JP2 Header box" (I.5.3).
         if b.kind == COLR && colours_ended {
@@ -742,7 +763,7 @@ fn read_header(
                 places.bpcc = Some(pos);
                 h.component_bits = r.rest().to_vec();
             }
-            RES => read_resolutions(data, b.contents.clone(), &mut h),
+            RES => read_resolutions(data, pos, &b, &mut h, w)?,
             COLR => {
                 // PREC and APPROX are ignored, as T.800 I.5.3.3 says readers
                 // do, but a box of a method read holds them. A reader uses
@@ -1164,12 +1185,28 @@ fn one_opacity(defs: &[ChannelDefinition]) -> bool {
         })
 }
 
-/// Reads a resolution box's capture and display resolution boxes. They
-/// describe the image without changing what is decoded, so a box that
-/// does not fit, and what follows it, is ignored.
-fn read_resolutions(data: &[u8], range: Range<usize>, h: &mut Jp2Header) {
-    let mut pos = range.start;
-    while let Ok(Some(b)) = read_box(data, pos, range.end, true) {
+/// Reads the capture and display resolution boxes of resolution box `res`,
+/// which starts at `at`. They describe the image without changing what is
+/// decoded, so a box that does not fit, and what follows it, is ignored.
+/// A resolution box "shall contain either a Capture Resolution box, or a
+/// Default Display Resolution box, or both" (I.5.3.7): one that holds
+/// neither whole is warned of, and so is a box of length 0 in one of
+/// another length (I.4).
+fn read_resolutions(
+    data: &[u8],
+    at: usize,
+    res: &JBox,
+    h: &mut Jp2Header,
+    w: &mut Warnings,
+) -> Result<(), Error> {
+    let mut pos = res.contents.start;
+    while let Ok(Some(b)) = read_box(data, pos, res.contents.end, true) {
+        if b.to_end && !res.to_end {
+            w.push(Warning::InvalidBox {
+                kind: b.kind,
+                offset: pos,
+            })?;
+        }
         let mut r = Reader::new(&data[b.contents.clone()]);
         let read = |r: &mut Reader<'_>| {
             let (vn, vd, hn, hd) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
@@ -1190,6 +1227,13 @@ fn read_resolutions(data: &[u8], range: Range<usize>, h: &mut Jp2Header) {
         }
         pos = b.contents.end;
     }
+    if h.capture_resolution.is_none() && h.display_resolution.is_none() {
+        w.push(Warning::InvalidBox {
+            kind: RES,
+            offset: at,
+        })?;
+    }
+    Ok(())
 }
 
 fn read_palette(r: &mut Reader<'_>) -> Option<Palette> {
@@ -2183,6 +2227,82 @@ mod tests {
             let (got, first) = (crate::probe(&f).unwrap(), crate::probe(&plain).unwrap());
             assert_eq!(got, first);
         }
+    }
+
+    /// T.800 I.4: "If a box of length 0 is contained within another box
+    /// (its superbox), then the length of that superbox shall also be 0";
+    /// I.5.1: "all files shall contain one and only one JPEG 2000 Signature
+    /// box"; I.5.3.7: a resolution box "shall contain either a Capture
+    /// Resolution box, or a Default Display Resolution box, or both". A
+    /// file that breaks one is warned of (`InvalidBox` of the box of
+    /// length 0 or of the resolution box, `MisplacedBox` of the second
+    /// signature box), refused in strict mode and decoded as before.
+    #[test]
+    fn boxes_are_held_to_annex_is_structure() {
+        let px = samples(1);
+        let cs = lossless(&px, 8, 1);
+        let to_end = |kind: &[u8; 4], contents: &[u8]| {
+            let mut b = boxed(kind, contents);
+            b[..4].fill(0);
+            b
+        };
+        let at = |f: &[u8], kind: &[u8; 4]| f.windows(4).rposition(|w| w == kind).unwrap() - 4;
+        let resolution = boxed(b"resd", &[0, 1, 0, 1, 0, 1, 0, 1, 0, 0]);
+        let grey = boxed(b"colr", &GREYSCALE);
+        // A box of length 0 last in a header box, and in a resolution box,
+        // of their lengths; a resolution box of neither box, and of one
+        // cut short.
+        for (last, kind) in [
+            (to_end(b"free", &[1, 2]), b"free"),
+            (boxed(b"res ", &to_end(b"resd", &resolution[8..])), b"resd"),
+            (boxed(b"res ", &[]), b"res "),
+            (boxed(b"res ", &boxed(b"resc", &[0, 1, 0, 1])), b"res "),
+        ] {
+            let f = jp2(&[ihdr(1), grey.clone(), last], &cs);
+            let invalid = Warning::InvalidBox {
+                kind: *kind,
+                offset: at(&f, kind),
+            };
+            assert_eq!(warned(&f), (vec![invalid], true), "{kind:?}");
+            assert_eq!(pixels_lenient(&f), px);
+        }
+        strict(&jp2(
+            &[ihdr(1), grey.clone(), boxed(b"res ", &resolution)],
+            &cs,
+        ));
+        // Of length 0 in a header box of length 0, after the codestream
+        // box: the header box is out of place, and nothing more.
+        let f = file_of(&[
+            boxed(b"ftyp", FILE_TYPE),
+            boxed(b"jp2c", &cs),
+            to_end(b"jp2h", &[ihdr(1), to_end(b"colr", &GREYSCALE)].concat()),
+        ]);
+        let late = Warning::MisplacedBox {
+            kind: JP2H,
+            offset: at(&f, b"jp2h"),
+        };
+        assert_eq!(warned(&f), (vec![late], true));
+        // A second signature box.
+        let f = file_of(&[
+            boxed(b"ftyp", FILE_TYPE),
+            SIGNATURE.to_vec(),
+            header_box(&[ihdr(1), grey]),
+            boxed(b"jp2c", &cs),
+        ]);
+        let second = Warning::MisplacedBox {
+            kind: JP,
+            offset: SIGNATURE.len() + 20,
+        };
+        assert_eq!(warned(&f), (vec![second], true));
+        assert_eq!(pixels_lenient(&f), px);
+    }
+
+    /// The pixels of `f`, parsed leniently and decoded as they come.
+    fn pixels_lenient(f: &[u8]) -> Vec<u8> {
+        let cs = crate::Codestream::parse(f, Mode::Lenient).unwrap();
+        let req = crate::DecodeRequest::new();
+        let img = crate::Decoder::new().decode(&cs, f, &req).unwrap();
+        img.as_u8().unwrap().to_vec()
     }
 
     /// T.800 I.5.1: the signature box's contents are 0D 0A 87 0A, which a

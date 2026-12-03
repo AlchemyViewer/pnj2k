@@ -483,6 +483,8 @@ pub enum Warning {
     /// image header box that is not the first in its header box, and a
     /// colour specification box that another box parts from the colour
     /// specification boxes before it (I.5.3 has them contiguous). A second
+    /// signature box, before the codestream box, is passed over (I.5.1
+    /// allows one). A second
     /// header box, or a second image header, bits per component, palette,
     /// component mapping, channel definition or resolution box in one header
     /// box, is ignored.
@@ -543,6 +545,10 @@ pub enum Warning {
     /// - A JPH file's codestream is not an HTJ2K one: its Rsiz lacks bit
     ///   14 (T.814 D.5 and A.2). The codestream box is named, and the
     ///   codestream decoded.
+    /// - A box in the header box, or in its resolution box, gives a length
+    ///   of 0 where the box around it gives another (I.4); it is read to
+    ///   that box's end. A resolution box holds neither a capture nor a
+    ///   display resolution box whole (I.5.3.7).
     ///
     /// Definitions are read as supplied. Definitions for missing channels
     /// are ignored.

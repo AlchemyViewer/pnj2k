@@ -240,7 +240,10 @@ as written.
   to whole entries of PCOL 0 for direct use (I.5.3.5). A file type box
   whose compatibility list lacks its own brand's code, or of JP2's brand
   lists JPH's (I.5.2, T.814 D.3), and a JPH file's codestream whose Rsiz
-  lacks bit 14 (T.814 D.5), are warned of too.
+  lacks bit 14 (T.814 D.5), are warned of too; and a box of length 0 in
+  a header or resolution box of another length (I.4), a second signature
+  box (I.5.1, `Warning::MisplacedBox`) and a resolution box of neither
+  resolution (I.5.3.7).
 - Vector kernels for SSE2 to AVX-512, NEON and WebAssembly simd128 through
   `fearless_simd`, chosen at run time, each giving what its scalar form
   gives bit for bit.

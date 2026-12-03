@@ -551,9 +551,10 @@ In lenient mode:
   before it, an image header box that is not its header box's first, and
   a colour specification box that another box parts from those before it
   (I.5.3 has them contiguous) are read where they lie. A second header
-  box, and a second image header, bits per component, palette, component
-  mapping, channel
-  definition or resolution box in one header box, are ignored. Each is
+  box, a second signature box before the codestream box (I.5.1 allows
+  one), and a second image header, bits per component, palette,
+  component mapping, channel definition or resolution box in one header
+  box, are ignored. Each is
   `Warning::MisplacedBox`, naming the box's type and where it starts.
   Boxes after the codestream box are read only to find a header box the
   file holds nowhere else, and damage there ends the search, not the
@@ -622,6 +623,11 @@ In lenient mode:
   codestream (T.814 D.5 and A.2); it is decoded all the same. A file of
   another brand that lists JP2 or JPH is read without a warning; so is a
   JP2 file around an HTJ2K codestream, which T.800 I.5.4 leaves open.
+- **Box structure.** A box of length 0 in the header box, or in its
+  resolution box, where that box gives a length of its own, which I.4
+  does not allow, is read to the end of the box around it, and a
+  resolution box of neither a capture nor a display resolution box
+  whole (I.5.3.7) is read as one of none; each is `Warning::InvalidBox`.
 
 ## Refused in either mode
 
