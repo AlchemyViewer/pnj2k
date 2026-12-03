@@ -350,9 +350,11 @@ pub(crate) struct Resume {
     /// The first byte of tile-part data the reads so far left behind them
     /// unread ([`Reader::unread`]).
     unread: Option<usize>,
-    /// Where the walk ended, a tile-part and a byte in its data, where the
-    /// reads so far gave every packet with no damage: what a tile-part
-    /// holds past it is no packet's.
+    /// Where the reads so far stopped, a tile-part and a byte in its data,
+    /// where they gave every packet, or every one the data and packed
+    /// headers held, with no damage: once the codestream is whole and
+    /// brings no more of the tile, what its tile-parts hold past it is no
+    /// packet's.
     walked: Option<(usize, usize)>,
 }
 
@@ -723,6 +725,14 @@ pub(crate) fn read(
     if at.part >= s.parts.len() {
         if let Some(r) = resume {
             r.at.part = at.part;
+            // Nothing new of the tile: once the codestream is whole, the
+            // data past where its reading stopped, as for a walk done.
+            if let Some((part, pos)) = r.walked.filter(|_| !cs.truncated)
+                && let Some(offset) = trailing_at(&s.parts, part, pos, r.unread)
+            {
+                w.push(Warning::TrailingPacketData { offset })?;
+                r.warnings = w.len();
+            }
         }
         return Ok(());
     }
@@ -850,7 +860,7 @@ pub(crate) fn read(
             res.contributions = tile.contributions.len();
             res.warnings = r.w.len();
             res.done = walked.is_continue() || r.ended;
-            if walked.is_continue() && !r.ended && !r.lost && !limited {
+            if (walked.is_continue() || r.drained) && !r.ended && !r.lost && !limited {
                 res.walked = Some((r.part, r.pos));
             }
             res.lost = r.lost;
@@ -3002,9 +3012,10 @@ mod tests {
     /// strict. Here four bytes after the tile's last packet, its
     /// tile-part's length counting them; a tile-part after the one whose
     /// PPT segment holds every header, its bodies with none; and a
-    /// tile-part with more data than its PPM headers take. A prefix that
-    /// ends there may yet bring the packets, and is not warned of; reading
-    /// resumed from it once the codestream is whole warns as afresh.
+    /// tile-part with more data than its PPM headers take, in one layer and
+    /// in two, the second's packet dropped. A prefix that ends there may
+    /// yet bring the packets, and is not warned of; reading resumed from
+    /// it once the codestream is whole warns as afresh.
     #[test]
     fn bytes_past_a_tiles_packets_are_warned_of() {
         let junk = [0x12, 0x34, 0x56, 0x78];
@@ -3034,7 +3045,20 @@ mod tests {
         tile_part(&mut ppm, 0, 1, &[], &[[0x11; 4], junk].concat(), 0);
         let third = ppm.len() - 4;
         ppm.extend_from_slice(&[0xFF, 0xD9]);
-        for (data, offset) in [(after, first), (ppt, second), (ppm, third)] {
+        // The same in two layers: the PPM headers run out before the walk
+        // does, and B.11 drops the second layer's packet.
+        let mut dropped = header(1, 0, 2, 0);
+        segment(&mut dropped, 0xFF60, &[0, 0, 0, 0, 1, 0xE4]);
+        tile_part(&mut dropped, 0, 1, &[], &[[0x11; 4], junk].concat(), 0);
+        let fourth = dropped.len() - 4;
+        dropped.extend_from_slice(&[0xFF, 0xD9]);
+        let cases = [
+            (after, first),
+            (ppt, second),
+            (ppm, third),
+            (dropped, fourth),
+        ];
+        for (data, offset) in cases {
             let want = Warning::TrailingPacketData { offset };
             let (tile, warnings) = read_in(&data, Mode::Lenient).unwrap();
             assert_eq!(tile.contributions.len(), 1, "{want}");
