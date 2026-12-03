@@ -1431,7 +1431,10 @@ impl Reader<'_, '_> {
         if precinct.complete == pkt.layer {
             precinct.complete += 1;
             // Where the packet ends: its bodies, after its header where the
-            // header lies with them; or its header where it lies apart.
+            // header lies with them. Where its header lies apart, the later
+            // of its header and its bodies; with no bodies, its header, and
+            // under PPM its tile-part's header too: its headers are that
+            // tile-part's (T.800 A.7.4), and none is read before it.
             if self.s.ends.is_some() {
                 let end = if self.headers == Headers::Inline {
                     self.pos
@@ -1439,6 +1442,8 @@ impl Reader<'_, '_> {
                     let header = packed_end(&self.s.packed_from, self.packed_pos);
                     if self.pos > bodies {
                         header.max(self.pos)
+                    } else if self.headers == Headers::PerPart {
+                        header.max(part.start)
                     } else {
                         header
                     }
@@ -2667,6 +2672,51 @@ mod tests {
             let (resumed, fresh) = resumed_and_fresh(&b, &prefixes);
             assert_eq!(fresh.0.len(), 2, "PPM {ppm}");
             assert_eq!(resumed, fresh, "PPM {ppm}");
+        }
+    }
+
+    /// Each layer's end (`Codestream::layer_ends`) is the shortest prefix
+    /// whose reach holds the layer, where PPM or PPT holds the headers of
+    /// packets of no bodies in tile-parts after a tile's first: under PPM
+    /// such a packet is read only once its tile-part's header is. Two tiles of
+    /// three layers, LRCP over tile-parts by resolution, so that each
+    /// layer's last packets lie in tile-parts of their own.
+    #[test]
+    fn layer_ends_count_the_tile_parts_of_packets_packed_apart() {
+        use crate::encode::{Layer, Markers, TileParts, Tiles};
+        use crate::{EncodeParams, Encoder, ImageRef, Mode};
+        let (w, h) = (64u32, 32u32);
+        let px: Vec<u8> = (0..w * h).map(|i| (i * 37 % 251) as u8).collect();
+        let layers = [Layer::Bytes(160), Layer::Bytes(600), Layer::All];
+        for markers in [Markers::PPM, Markers::PPT, Markers::PPM | Markers::SOP] {
+            let params = EncodeParams::builder()
+                .tiles(Tiles::new(32, 32))
+                .levels(2)
+                .layers(&layers)
+                .tile_parts(TileParts::Resolutions)
+                .markers(markers)
+                .build()
+                .unwrap();
+            let image = ImageRef::new(&px, w, h, w as usize, 1);
+            let bytes = Encoder::new(params).encode(&image).unwrap();
+            let held = |n: usize| {
+                let prefix = &bytes[..n];
+                Codestream::parse(prefix, Mode::Lenient)
+                    .and_then(|cs| cs.reach(prefix))
+                    .ok()
+                    .and_then(|r| r.layers(0))
+                    .unwrap_or(0)
+            };
+            let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+            let ends = cs.layer_ends(&bytes).unwrap();
+            assert_eq!(ends.len(), layers.len(), "{markers:?}");
+            let mut from = 0;
+            for (i, &end) in ends.iter().enumerate() {
+                let layer = i as u16 + 1;
+                let shortest = (from..=bytes.len()).find(|&n| held(n) >= layer).unwrap();
+                assert_eq!(end as usize, shortest, "{markers:?} layer {layer}");
+                from = shortest;
+            }
         }
     }
 

@@ -123,7 +123,9 @@ as written.
   with none, so that reach does not fall as the prefix grows into it.
   A decode that discards levels reads packets only as far as the last it
   needs, and its reach counts for its own number of discards and more.
-  `Codestream::layer_ends` reports each layer's last packet end.
+  `Codestream::layer_ends` reports each layer's last packet end, one
+  whose header PPM holds ending no earlier than its tile-part's header,
+  without which it is not read.
   `Codestream::extend` accepts a longer prefix and resumes packet reading,
   rereading a tile if parameters, tile-parts or packed-header placement
   change. A decode of the packets it read gives the samples, reach and
