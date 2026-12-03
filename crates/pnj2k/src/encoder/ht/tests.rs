@@ -1405,6 +1405,15 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
     assert!(zeros.iter().all(|&(m, _)| m == 0));
 }
 
+/// The MEL coder's exponents are the decoder's, T.814 Table 2's: each
+/// state's run threshold and the bits a one gives its run, which the
+/// decoder reads back by its own table.
+#[test]
+fn the_mel_coders_exponents_are_the_decoders() {
+    assert_eq!(MEL_E, ht::MEL_E);
+    assert_eq!(MEL_E, [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5]);
+}
+
 /// A run of zeros through the MEL coder is the bytes its symbols give one
 /// at a time, whatever was coded before it and however long it is.
 #[test]

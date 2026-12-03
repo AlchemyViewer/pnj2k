@@ -123,7 +123,7 @@ fn first_unstuffed(d: &[u8]) -> Option<usize> {
 const EXPONENT: u32 = 16;
 
 /// The MEL code's exponents (T.814 Table 2).
-const MEL_E: [u32; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
+pub(crate) const MEL_E: [u32; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
 
 /// The HT set of a code-block that a decoder takes (T.814 B.3): the last
 /// whose cleanup segment holds bytes.

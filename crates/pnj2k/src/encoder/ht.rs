@@ -23,7 +23,8 @@ use fearless_simd::Level;
 
 mod fast;
 
-/// The MEL code's exponents (T.814 Table 2).
+/// The MEL code's exponents (T.814 Table 2), as the decoder has them
+/// ([`crate::tier1::ht::MEL_E`]): a test holds the two to each other.
 const MEL_E: [u32; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
 
 /// A sample the cleanup pass found significant.
