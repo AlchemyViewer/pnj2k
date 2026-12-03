@@ -336,6 +336,20 @@ tile in its first tile-part, a tile-part's in the one before, and tiles'
 tile-parts taking turns under PPT and under PPM, each exactly in every
 form.
 
+The transcoder writes its PLT, PLM, PPM and PPT series with code of its
+own beside the encoder's, which writes them from what it allocates.
+`plt_and_ppt_series_agree_with_the_encoders` and
+`plm_and_ppm_series_agree_with_the_encoders` give both the same packet
+lengths and headers, of one segment's worth and of several, read each
+series as T.800 A.7 has it (indices from 0, every segment ending with a
+whole length or header, Nplm and Nppm counting their tile-part's), and
+hold the two to the same values, and to the same bytes where one segment
+holds them. They split long series at different places: the encoder's
+PLT segments hold 65,000 bytes of lengths at most and its PLM never
+splits a tile-part's lengths, while the transcoder's fill each segment
+and may carry a tile-part's lengths on into the next, which A.7.2
+allows.
+
 T.814 8.8 lets a transcoding drop the fewest passes that keep its HT
 cleanup magnitudes within the bound CAP declares, which is how T.803's
 BSETs hold several values of MAGB. Its magnitudes are bounded here as

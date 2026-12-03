@@ -26,7 +26,7 @@ mod samples;
 mod source;
 mod vector;
 mod weights;
-mod write;
+pub(crate) mod write;
 
 pub use jp2::Jp2;
 use params::Layers;

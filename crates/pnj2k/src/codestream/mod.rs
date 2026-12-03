@@ -57,7 +57,7 @@
 //!   that ends inside a packet header is found as the packets are read.
 
 pub(crate) mod jp2;
-mod markers;
+pub(crate) mod markers;
 mod params;
 mod probe;
 mod profile;

@@ -5,27 +5,11 @@
 use std::ops::Range;
 
 use crate::Error;
+use crate::codestream::markers::{
+    CAP, COC, COD, CPF, EOC, PLM, PLT, POC, PPM, PPT, PRF, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
+    is_lengthless,
+};
 use crate::codestream::{block_style, cap_body, cpf_body};
-
-const SOC: u16 = 0xFF4F;
-const SIZ: u16 = 0xFF51;
-const CAP: u16 = 0xFF50;
-const CPF: u16 = 0xFF59;
-const COD: u16 = 0xFF52;
-const COC: u16 = 0xFF53;
-const RGN: u16 = 0xFF5E;
-const QCD: u16 = 0xFF5C;
-const QCC: u16 = 0xFF5D;
-const POC: u16 = 0xFF5F;
-const TLM: u16 = 0xFF55;
-const PLM: u16 = 0xFF57;
-const PLT: u16 = 0xFF58;
-const PPM: u16 = 0xFF60;
-const PPT: u16 = 0xFF61;
-const PRF: u16 = 0xFF56;
-const SOT: u16 = 0xFF90;
-const SOD: u16 = 0xFF93;
-const EOC: u16 = 0xFFD9;
 
 /// A marker segment: its marker and its bytes in the data, the marker's
 /// among them.
@@ -99,7 +83,7 @@ fn segments(
         }
         // SOC and the reserved markers 0xFF30 to 0xFF3F have no length
         // (T.800 A.1.4).
-        let len = if (0xFF30..=0xFF3F).contains(&m) || m == SOC {
+        let len = if is_lengthless(m) || m == SOC {
             0
         } else {
             match u16_at(d, pos + 2) {
@@ -663,6 +647,7 @@ pub(super) fn has_cap(scan: &Scan) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder::write;
 
     #[test]
     fn lengths_are_seven_bits_a_byte() {
@@ -696,5 +681,258 @@ mod tests {
         assert_eq!(u16_at(&out, second), Some(PPT));
         assert_eq!(out[second + 4], 1);
         assert_eq!(out.len(), second + 2 + 2 + 1 + 30_000);
+    }
+
+    /// The segments of `marker` from `at`, read as T.800 A.7 has them: each
+    /// no longer than its length field allows, holding a parameter past
+    /// its index, and indexed one past the last from 0. Their parameters
+    /// one after another, where each segment's end falls among them, and
+    /// where the series ends.
+    fn read_series(bytes: &[u8], mut at: usize, marker: u16) -> (Vec<u8>, Vec<usize>, usize) {
+        let (mut params, mut ends) = (Vec::new(), Vec::new());
+        while u16_at(bytes, at) == Some(marker) {
+            let len = usize::from(u16_at(bytes, at + 2).unwrap());
+            assert!(len >= 4, "{marker:#x}: a segment of {len}");
+            assert_eq!(usize::from(bytes[at + 4]), ends.len(), "{marker:#x}");
+            params.extend_from_slice(&bytes[at + 5..at + 2 + len]);
+            ends.push(params.len());
+            at += 2 + len;
+        }
+        (params, ends, at)
+    }
+
+    /// Packet lengths of seven bits a byte (Table A.36), `count` of them
+    /// from `at`, and where each ends.
+    fn lengths_at(params: &[u8], at: &mut usize, count: usize) -> (Vec<u32>, Vec<usize>) {
+        let (mut lens, mut ends) = (Vec::new(), Vec::new());
+        while lens.len() < count {
+            let mut l = 0u32;
+            loop {
+                let b = params[*at];
+                *at += 1;
+                l = l << 7 | u32::from(b & 0x7F);
+                if b & 0x80 == 0 {
+                    break;
+                }
+            }
+            lens.push(l);
+            ends.push(*at);
+        }
+        (lens, ends)
+    }
+
+    /// Asserts that every segment ends where a whole unit does (A.7.2 to
+    /// A.7.5).
+    fn whole(segment_ends: &[usize], unit_ends: &[usize], what: &str) {
+        for e in segment_ends {
+            assert!(unit_ends.contains(e), "{what}: a segment ends at {e}");
+        }
+    }
+
+    /// Packet lengths of every size Table A.36 gives, a few and many.
+    fn length_cases() -> Vec<Vec<u32>> {
+        let mut s = 7u32;
+        let mut next = move |most: u32| {
+            s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (s >> 8) % most
+        };
+        vec![
+            vec![0, 1, 127, 128, 16_383, 16_384, 2_097_152, u32::MAX],
+            (0..22_000).map(|_| 16_384 + next(1 << 20)).collect(),
+            (0..45_000).map(|_| next(1 << 15)).collect(),
+        ]
+    }
+
+    /// Packet headers of `count` bytes in all, of up to `most` each.
+    fn header_case(count: usize, most: u32, seed: u32) -> (Vec<u8>, Vec<u32>) {
+        let mut s = seed;
+        let mut heads = Vec::new();
+        let mut total = 0usize;
+        while total < count {
+            s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let h = 1 + (s >> 8) % most;
+            heads.push(h);
+            total += h as usize;
+        }
+        let packed = (0..total).map(|i| (i * 7 % 251) as u8).collect();
+        (packed, heads)
+    }
+
+    /// The transcoder's PLT and PPT series and the encoder's
+    /// ([`write::tile_header`]) write the same packet lengths and headers
+    /// for the same packets, every segment ending with a whole one, and the
+    /// same bytes where one segment holds them; where more do, each splits
+    /// them where it may.
+    #[test]
+    fn plt_and_ppt_series_agree_with_the_encoders() {
+        for lens in length_cases() {
+            let mut units = Units::default();
+            for &l in &lens {
+                length_bytes(l, &mut units.bytes);
+                units.end();
+            }
+            let mut ours = Vec::new();
+            put_series(&mut ours, PLT, &units).unwrap();
+            let mut theirs = Vec::new();
+            write::tile_header(&mut theirs, (0, 0, 1), None, Some(&lens), 0).unwrap();
+            let mut got = Vec::new();
+            for (bytes, at) in [(&ours, 0), (&theirs, 12)] {
+                let (params, ends, end) = read_series(bytes, at, PLT);
+                assert_eq!(end, bytes.len() - if at == 0 { 0 } else { 2 });
+                let (decoded, unit_ends) = lengths_at(&params, &mut 0, lens.len());
+                whole(&ends, &unit_ends, "PLT");
+                got.push((decoded, ends.len()));
+            }
+            assert_eq!(got[0].0, lens);
+            assert_eq!(got[1].0, lens);
+            // The long series take two segments and more from each.
+            assert_eq!(got[0].1 > 1, lens.len() > 20_000);
+            assert_eq!(got[1].1 > 1, lens.len() > 20_000);
+            if got[0].1 == 1 && got[1].1 == 1 {
+                assert_eq!(ours, theirs[12..theirs.len() - 2]);
+            }
+        }
+        for (count, most) in [(300, 40), (150_000, 900), (200_000, 30_000)] {
+            let (packed, heads) = header_case(count, most, count as u32);
+            let mut units = Units::default();
+            append_header_units(&packed, &heads, None, &mut units);
+            let mut ours = Vec::new();
+            put_series(&mut ours, PPT, &units).unwrap();
+            let mut theirs = Vec::new();
+            write::tile_header(&mut theirs, (0, 0, 1), Some((&packed, &heads)), None, 0).unwrap();
+            let header_ends: Vec<usize> = heads
+                .iter()
+                .scan(0, |at, &h| {
+                    *at += h as usize;
+                    Some(*at)
+                })
+                .collect();
+            let mut segments = Vec::new();
+            for (bytes, at) in [(&ours, 0), (&theirs, 12)] {
+                let (params, ends, _) = read_series(bytes, at, PPT);
+                assert!(params == packed, "PPT of {count}");
+                whole(&ends, &header_ends, "PPT");
+                segments.push(ends.len());
+            }
+            assert!(count < 65_000 || segments.iter().all(|&n| n > 1));
+            if segments == [1, 1] {
+                assert_eq!(ours, theirs[12..theirs.len() - 2]);
+            }
+        }
+    }
+
+    /// The transcoder's PLM and PPM series and the encoder's
+    /// ([`write::plm`], [`write::ppm`]) list the same tile-parts' packet
+    /// lengths and headers, every segment ending with a whole one, and in
+    /// the same bytes where one segment holds them.
+    #[test]
+    fn plm_and_ppm_series_agree_with_the_encoders() {
+        for (parts, per) in [(3, 5), (40, 60), (700, 70)] {
+            let mut s = parts as u32;
+            let mut outs = Vec::new();
+            let mut lists = Vec::new();
+            let mut packed = Vec::new();
+            let mut heads = Vec::new();
+            let mut counts = Vec::new();
+            for p in 0..parts {
+                // A tile-part of no packets among them.
+                let n = if p == 1 { 0 } else { per };
+                let lens: Vec<u32> = (0..n)
+                    .map(|_| {
+                        s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                        (s >> 8) % 20_000
+                    })
+                    .collect();
+                let (bytes, hs) = if n == 0 {
+                    (Vec::new(), Vec::new())
+                } else {
+                    let (b, mut h) = header_case(n * 30, 60, s);
+                    h.truncate(n);
+                    let total = h.iter().map(|&h| h as usize).sum();
+                    (b[..total].to_vec(), h)
+                };
+                counts.push(hs.len() as u32);
+                heads.extend_from_slice(&hs);
+                outs.push(PartOut {
+                    part: p,
+                    heads: bytes.clone(),
+                    head_lens: hs,
+                    body: Vec::new(),
+                    lens: lens.clone(),
+                });
+                packed.extend_from_slice(&bytes);
+                lists.push(lens);
+            }
+            // PLM.
+            let mut ours = Vec::new();
+            write_plm(&mut ours, &outs, &mut Units::default()).unwrap();
+            let mut theirs = Vec::new();
+            write::plm(&mut theirs, &lists).unwrap();
+            let mut segments = Vec::new();
+            for bytes in [&ours, &theirs] {
+                let (params, ends, end) = read_series(bytes, 0, PLM);
+                assert_eq!(end, bytes.len());
+                let (mut at, mut unit_ends) = (0, Vec::new());
+                for lens in &lists {
+                    let nplm = usize::from(params[at]);
+                    at += 1;
+                    let from = at;
+                    let (got, e) = lengths_at(&params, &mut at, lens.len());
+                    assert_eq!(got, *lens, "PLM of {parts} tile-parts");
+                    assert_eq!(at - from, nplm);
+                    unit_ends.extend(e);
+                    if lens.is_empty() {
+                        unit_ends.push(at);
+                    }
+                }
+                assert_eq!(at, params.len());
+                whole(&ends, &unit_ends, "PLM");
+                segments.push(ends.len());
+            }
+            assert!(parts < 700 || segments.iter().all(|&n| n > 1));
+            if segments == [1, 1] {
+                assert_eq!(ours, theirs);
+            }
+            // PPM.
+            let mut units = Units::default();
+            for p in &outs {
+                append_header_units(&p.heads, &p.head_lens, Some(p.heads.len()), &mut units);
+            }
+            let mut ours = Vec::new();
+            put_series(&mut ours, PPM, &units).unwrap();
+            let mut theirs = Vec::new();
+            write::ppm(&mut theirs, &packed, &heads, &counts).unwrap();
+            let mut segments = Vec::new();
+            for bytes in [&ours, &theirs] {
+                let (params, ends, end) = read_series(bytes, 0, PPM);
+                assert_eq!(end, bytes.len());
+                let (mut at, mut unit_ends) = (0, Vec::new());
+                for p in &outs {
+                    let nppm = u32_at(&params, at).unwrap() as usize;
+                    at += 4;
+                    assert_eq!(nppm, p.heads.len());
+                    assert!(
+                        params[at..at + nppm] == p.heads,
+                        "PPM of {parts} tile-parts"
+                    );
+                    let mut h_at = at;
+                    for &h in &p.head_lens {
+                        h_at += h as usize;
+                        unit_ends.push(h_at);
+                    }
+                    if p.head_lens.is_empty() {
+                        unit_ends.push(at);
+                    }
+                    at += nppm;
+                }
+                assert_eq!(at, params.len());
+                whole(&ends, &unit_ends, "PPM");
+                segments.push(ends.len());
+            }
+            assert!(parts < 700 || segments.iter().all(|&n| n > 1));
+            if segments == [1, 1] {
+                assert_eq!(ours, theirs);
+            }
+        }
     }
 }
