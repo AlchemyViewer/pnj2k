@@ -388,6 +388,79 @@ fn ht_layers_meet_their_psnr() {
     }
 }
 
+/// HT code-blocks written with one HT set each take what the last layer
+/// leaves them, and no layer takes back what one before it took, so the
+/// last layer leaves a block the most any layer's target asks: a layer of
+/// every pass before a lossy one takes every pass, as it would last, and
+/// a slope or a size before one that asks for less has its passes, as it
+/// would alone. Each layer then decodes as that of the targets without
+/// those after it that add nothing, and a size's layer lands on it.
+#[test]
+fn ht_blocks_of_one_set_take_the_most_any_layer_asks() {
+    let (w, h) = (64u32, 64u32);
+    let px = texture(w, h, 3, 1);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let encode = |reversible: bool, layers: &[Layer]| {
+        let params = EncodeParams::builder()
+            .reversible(reversible)
+            .block_style(BlockStyle::HT)
+            .layers(layers)
+            .build()
+            .unwrap();
+        let mut enc = Encoder::new(params);
+        let bytes = enc
+            .encode(&image)
+            .unwrap_or_else(|e| panic!("{layers:?}: {e}"));
+        (bytes, enc.working.report.clone())
+    };
+    // The image a codestream's first `l` layers decode to.
+    let layers_of = |bytes: &[u8], l: u16| {
+        let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
+        let req = request()
+            .layers(l)
+            .components(0..3)
+            .format(PixelFormat::Rgb8);
+        let img = Decoder::new().decode(&cs, bytes, &req).unwrap();
+        img.as_u8().unwrap().to_vec()
+    };
+    for reversible in [false, true] {
+        for (layers, alone) in [
+            (&[Layer::All, Layer::Bytes(3000)][..], &[Layer::All][..]),
+            (&[Layer::All, Layer::Slope(100.0)], &[Layer::All]),
+            (
+                &[Layer::Bytes(1000), Layer::All, Layer::Psnr(30.0)],
+                &[Layer::Bytes(1000), Layer::All],
+            ),
+            (
+                &[Layer::Slope(1.0), Layer::Slope(100.0)],
+                &[Layer::Slope(1.0)],
+            ),
+        ] {
+            let at = format!("reversible {reversible} {layers:?}");
+            let (bytes, _) = encode(reversible, layers);
+            let (fewer, _) = encode(reversible, alone);
+            for l in 1..=layers.len() {
+                let as_alone = l.min(alone.len()) as u16;
+                assert!(
+                    layers_of(&bytes, l as u16) == layers_of(&fewer, as_alone),
+                    "{at}: layer {l} against {as_alone} of {alone:?}"
+                );
+            }
+            if reversible && alone.contains(&Layer::All) {
+                assert_eq!(decode_all(&bytes, 0).0, px, "{at}");
+            }
+        }
+        // A size before a smaller one: its layer takes about its size.
+        let (bytes, report) = encode(reversible, &[Layer::Bytes(6000), Layer::Bytes(3000)]);
+        let first = report.ends[0];
+        assert!(
+            (5400..=6000).contains(&first),
+            "reversible {reversible}: the first layer ends at {first} of 6000, {} in all",
+            bytes.len()
+        );
+    }
+}
+
 /// HT code-blocks under a profile: Rsiz says Part 15 alone, and a CPF
 /// marker segment after CAP names the profile as that of the Part 1
 /// codestream this one corresponds to (T.814 A.6). The profile's

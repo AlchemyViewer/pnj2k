@@ -1184,14 +1184,16 @@ error is a model's, not the block's, and does not see it.
 
 Over several layers (`alloc.rs`, `HtSets`), a block is written with one
 set, whole, in one layer, unless asked otherwise: the last layer is
-allocated first, as though alone, and each layer then takes of a block
-what that leaves it, where it is worth all its bytes, or nothing. Every
-block's zero bit-planes are then known before a packet is written, which
-a precinct's tag tree needs. Asked for several sets, a later layer adds
-the refinement passes a block's set lacks or sends another set whole,
-after passes of no bytes for those between, and a block's first packet
-gives the sets its own skips as placeholder passes, since its tag tree
-cannot wait to learn them.
+allocated first, as though alone, at the lowest threshold any layer's
+target gives, since no layer takes back what one before it took (every
+pass where any layer takes every pass), and each layer then takes of a
+block what that leaves it, where it is worth all its bytes, or nothing.
+Every block's zero bit-planes are then known before a packet is written,
+which a precinct's tag tree needs. Asked for several sets, a later layer
+adds the refinement passes a block's set lacks or sends another set
+whole, after passes of no bytes for those between, and a block's first
+packet gives the sets its own skips as placeholder passes, since its tag
+tree cannot wait to learn them.
 
 `write.rs` declares the codestream: bit 14 of Rsiz, a CAP marker segment
 whose Ccap15 says which of T.814 clause 8's sets it is in and bounds its

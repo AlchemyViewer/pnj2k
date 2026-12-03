@@ -12,10 +12,12 @@
 //!
 //! Written with one set ([`HtSets::Single`]), a block takes what the last
 //! layer leaves it with, whole, in one layer: the last layer is allocated
-//! first, as though it were the only one, and each layer then takes of a
-//! block that point or nothing, the point where the error it removes,
-//! over all its bytes, lies above the layer's threshold. A block is then
-//! in one packet, which is all some decoders read of an HT code-block.
+//! first, as though it were the only one, at the lowest threshold any
+//! layer's target gives (every pass where one layer takes every pass,
+//! whichever it is), and each layer then takes of a block that point or
+//! nothing, the point where the error it removes, over all its bytes,
+//! lies above the layer's threshold. A block is then in one packet, which
+//! is all some decoders read of an HT code-block.
 //!
 //! Written with several ([`HtSets::Multiple`]), a later layer adds the
 //! refinement passes of the set a block has, or writes it another set
@@ -151,7 +153,8 @@ pub(crate) struct Done {
     /// The threshold the last layer came to as its passes were chosen: its
     /// own among `thresholds`, or, where HT blocks are held to the points
     /// it leaves them, the one it came to allocated as though it were the
-    /// only layer, its own being then of whole blocks.
+    /// only layer, at the lowest threshold any layer's target gives, its
+    /// own being then of whole blocks.
     pub(crate) last: u16,
     pub(crate) plt_bytes: u64,
     pub(crate) header_bytes: u64,
@@ -552,29 +555,8 @@ impl Allocator {
         // The search's estimate, made when a layer first has a size to meet.
         self.steps.clear();
         let mut alone = None;
-        if let [before @ .., last] = targets
-            && !before.is_empty()
-            && self.single
-            && self.bands(coded).iter().any(|b| b.style & HT != 0)
-        {
-            // Each layer before the last has its packets, a byte each at
-            // the least, with their markers.
-            let packet =
-                1 + if self.markers.contains(Markers::SOP) {
-                    6
-                } else {
-                    0
-                } + if self.markers.contains(Markers::EPH) {
-                    2
-                } else {
-                    0
-                };
-            let packets: usize = coded.tiles[self.span.clone()]
-                .iter()
-                .map(|t| t.layout.precincts.len())
-                .sum();
-            let headers = before.len() * packets * packet;
-            alone = Some(self.bind(coded, *last, fixed + headers, eoc_bytes)?);
+        if targets.len() > 1 && self.single && self.bands(coded).iter().any(|b| b.style & HT != 0) {
+            alone = Some(self.bind(coded, targets, fixed, eoc_bytes)?);
         }
         self.packets.clear();
         let mut done = Done::default();
@@ -635,32 +617,81 @@ impl Allocator {
         self.bound.then_some((&*self.last, &*self.flips))
     }
 
-    /// Finds the points each block has after the last layer, of target
-    /// `target`, allocated as though it were the only layer after `fixed`
-    /// bytes, and holds the HT blocks to them from here on. Gives the
-    /// threshold it came to.
+    /// Finds the points each block has after the last of the layers of
+    /// `targets`, the first `fixed` bytes into the output and the last
+    /// `eoc_bytes` before its end, and holds the HT blocks to them from
+    /// here on. Gives the threshold the last layer comes to.
+    ///
+    /// No layer takes back what one before it took, each threshold at or
+    /// below the one before, so the last layer comes to the lowest
+    /// threshold any layer's target gives alone: none where a layer takes
+    /// every pass; else the least of the slopes, of the threshold of the
+    /// highest PSNR, and of that of the size with the most room, each size
+    /// allocated as though its layer were the only one, after the empty
+    /// packets of the layers before it.
     fn bind(
         &mut self,
         coded: &Coded,
-        target: Target,
+        targets: &[Target],
         fixed: usize,
         eoc_bytes: usize,
     ) -> Result<u16, Error> {
-        let t = match target {
-            Target::All => 0,
-            Target::Slope(t) => t,
-            Target::Psnr(db) => {
-                let (t, passes) = self.psnr_threshold(coded, db, u16::MAX);
+        let mut t = u16::MAX;
+        if targets.contains(&Target::All) {
+            t = 0;
+        } else {
+            for target in targets {
+                if let Target::Slope(s) = *target {
+                    t = t.min(s);
+                }
+            }
+            let psnr = targets
+                .iter()
+                .filter_map(|target| match *target {
+                    Target::Psnr(db) => Some(db),
+                    _ => None,
+                })
+                .max_by(f64::total_cmp);
+            if let Some(db) = psnr {
+                let (at, passes) = self.psnr_threshold(coded, db, t);
                 self.spend(passes.saturating_mul(self.forced.len() as u64))?;
-                t
+                t = at;
             }
-            Target::Bytes(target) => {
-                let room = target.min(i64::MAX as u64) as i64 - (fixed + eoc_bytes) as i64;
-                let t = self.search(coded, 0, u16::MAX, room)?;
+            // Each layer before a size's has its packets, a byte each at
+            // the least, with their markers; the codestream's end counts
+            // against the last.
+            let packet =
+                1 + if self.markers.contains(Markers::SOP) {
+                    6
+                } else {
+                    0
+                } + if self.markers.contains(Markers::EPH) {
+                    2
+                } else {
+                    0
+                };
+            let packets: usize = coded.tiles[self.span.clone()]
+                .iter()
+                .map(|t| t.layout.precincts.len())
+                .sum();
+            let last = targets.len() - 1;
+            let room = targets
+                .iter()
+                .enumerate()
+                .filter_map(|(l, target)| {
+                    let Target::Bytes(size) = *target else {
+                        return None;
+                    };
+                    let eoc = if l == last { eoc_bytes } else { 0 };
+                    let before = fixed + l * packets * packet + eoc;
+                    Some(size.min(i64::MAX as u64) as i64 - before as i64)
+                })
+                .max();
+            if let Some(room) = room {
+                t = self.search(coded, 0, t, room)?;
                 self.fill(coded, 0, t, room)?;
-                t
             }
-        };
+        }
         let blocks = &coded.blocks[self.block_base..self.block_base + self.forced.len()];
         self.last.clear();
         self.last.try_reserve_exact(blocks.len())?;

@@ -1051,9 +1051,10 @@ impl Working {
         let layers = targets.len() as u16;
         // Every pass is kept where the one layer takes every pass; and an
         // HT block written with one HT set takes the set the last layer
-        // leaves it, the last of them where that layer takes every pass.
+        // leaves it, the last of them where any layer takes every pass,
+        // which leaves every later layer nothing to add.
         self.keeps_all = targets == [Target::All];
-        self.keeps_last = params.ht_sets == HtSets::Single && targets.last() == Some(&Target::All);
+        self.keeps_last = params.ht_sets == HtSets::Single && targets.contains(&Target::All);
         self.roi_shifts(src, params, plan, executor)?;
         // The last layer's budget bounds what any layer can take; a last
         // layer of every pass takes everything. Below 64 KB the budget is

@@ -287,9 +287,11 @@ pub enum HtSets {
     /// block with, sent in the first layer they are worth their bytes to. No
     /// byte is coded twice, and the last layer is as good as one layer of its
     /// size; a layer before it holds the code-blocks most worth their bytes,
-    /// as they will be, and nothing of the rest. Every HTJ2K decoder reads
-    /// it: OpenJPEG and the reference software read an HT code-block from one
-    /// packet.
+    /// as they will be, and nothing of the rest. As with several sets, no
+    /// layer takes back what one before it took, so the last layer leaves a
+    /// block the most any layer's target asks for: every pass where any
+    /// layer is [`Layer::All`]. Every HTJ2K decoder reads it: OpenJPEG and
+    /// the reference software read an HT code-block from one packet.
     #[default]
     Single,
     /// A layer may add refinement passes to a code-block's HT set, or send
