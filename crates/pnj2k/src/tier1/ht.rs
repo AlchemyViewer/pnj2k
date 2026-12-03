@@ -54,6 +54,8 @@
 //! high bits of the samples' flags.
 
 mod fast;
+#[cfg(test)]
+mod reference;
 pub(crate) mod tables;
 
 use std::ops::Range;

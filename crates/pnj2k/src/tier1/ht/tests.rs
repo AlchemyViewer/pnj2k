@@ -1,6 +1,8 @@
 //! Which HT set a decoder takes of a code-block's contributions, and what
-//! its cleanup pass's magnitudes may hold. The passes themselves are
-//! tested with the coder that makes them, in `encoder/ht/tests.rs`.
+//! its cleanup pass's magnitudes may hold; and what the tests of the
+//! passes share. The passes themselves are tested with the coder that
+//! makes them, in `encoder/ht/tests.rs`, and against a decoder written
+//! from T.814 clause 7, in `reference/tests.rs`.
 
 use super::*;
 use crate::encoder::block::Job;

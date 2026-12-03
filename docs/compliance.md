@@ -257,7 +257,13 @@ tile-component, none of the HTDECLARED set alone; none that may hold
 more than one HT set in a code-block (MULTIHT); and a magnitude bound B
 of at most 18 bits. Past that the evidence is this crate's own: what its
 encoder writes with several HT sets to a code-block decodes as it was
-coded (`crates/pnj2k/src/encoder/tests/ht.rs`), and
+coded (`crates/pnj2k/src/encoder/tests/ht.rs`); both HT block decoders
+decode as a decoder written from T.814 clause 7's procedures alone does
+(`crates/pnj2k/src/tier1/ht/reference.rs`) wherever it gives values
+that the 62 bit-planes they hold take, and report damage wherever it
+reaches error() or gives no value, on the encoder's sets of every shape
+a code-block has and on random and changed segments, some ten thousand
+in the ordinary suite and 1.2 million in its ignored sweeps; and
 `crates/pnj2k/tests/mixed_blocks.rs` holds Part 1 code-blocks whose
 lengths read as an HT code-block's, in one layer and in two
 ([behaviour.md](behaviour.md)).

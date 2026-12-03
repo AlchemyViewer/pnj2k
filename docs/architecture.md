@@ -1413,7 +1413,10 @@ many.
 
 - Unit tests sit beside their modules, property tests among them:
   Tier-1's specialised decoder against the generic one and its MQ decoder
-  against the reference; the progression walk against B.12's loops; the
+  against the reference; both HT decoders against a decoder written from
+  T.814 clause 7 alone (`tier1/ht/reference.rs`), on the encoder's sets
+  and on random and changed segments; the progression walk against
+  B.12's loops; the
   line-based transform against the whole-plane one over random
   geometries, and the 16-bit fixed point against images of noise and
   full-contrast patterns; every vector kernel against its scalar form at
