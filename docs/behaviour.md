@@ -675,7 +675,11 @@ In lenient mode:
   pnj2k does not read. A profile whose size, tag table or tags do not fit its
   bytes, or whose tags do not hold what their types need, is
   `Error::Invalid`, as are fewer channels than the colour space has
-  colours. A JPH file's parameterised colour space is luma alone where
+  colours. An sRGB decode not asked to upsample gives I.5.3.1.1's
+  default image size, the reference grid divided by the greatest common
+  divisor of every component's subsampling, which is the grid's own
+  wherever a component is not subsampled. A JPH file's parameterised
+  colour space is luma alone where
   the channel definitions name one colour, or, naming none, where the
   image has one channel, as the codestream and its component mapping
   make the channels: the image header's component count, which may

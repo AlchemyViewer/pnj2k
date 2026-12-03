@@ -304,7 +304,17 @@ impl<'a> DecodeRequest<'a> {
     /// T.800 Annex I has a JP2 reader interpret them and ITU-T T.803 Annex G
     /// tests. It is for [`Decoder::decode`] and [`Decoder::decode_into`]:
     /// [`decode_planes`](Decoder::decode_planes) refuses it, since its planes
-    /// are the components. It upsamples as [`upsample`](Self::upsample) does.
+    /// are the components.
+    ///
+    /// It upsamples, as [`upsample`](Self::upsample) does, to T.800
+    /// I.5.3.1.1's default image size, at which an image is rendered
+    /// "lacking other rendering or expansion directives": the reference
+    /// grid divided by M, the greatest common divisor of every component's
+    /// subsampling either way (Formulas I-1 and I-2). That is the grid
+    /// itself wherever a component is not subsampled, and otherwise the
+    /// size a decode gives of components subsampled alike; a
+    /// [`region`](Self::region) is in its pixels. Asked to upsample too,
+    /// an expansion directive, it upsamples to the grid.
     ///
     /// The colour space is the first colour specification box's (T.800
     /// I.3.3), applied to the channels the palette and the channel
@@ -370,6 +380,10 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// [`region`](Self::region) then uses image-pixel coordinates, and
     /// [`Decoder::decode_planes`] returns every plane at the image's size.
+    /// The image's size is its reference grid's, where an
+    /// [sRGB](Self::srgb) decode not asked to upsample renders at T.800
+    /// I.5.3.1.1's default size, smaller where every component is
+    /// subsampled.
     #[must_use]
     pub fn upsample(mut self, upsample: bool) -> Self {
         self.upsample = upsample;
@@ -1162,6 +1176,32 @@ impl FromCoefficient for f64 {
     }
 }
 
+/// How many reference grid points at full resolution apart the pixels of a
+/// decode that upsamples lie.
+///
+/// A decode that converts to sRGB renders the image, which T.800
+/// I.5.3.1.1 does "lacking other rendering or expansion directives" at
+/// its default size: the grid divided by M, the greatest common divisor of
+/// every component's subsampling either way (Formulas I-1 and I-2), which
+/// is 1 wherever a component is not subsampled. That is the size a decode
+/// that neither converts nor upsamples gives of components subsampled
+/// alike. One also asked to [upsample](DecodeRequest::upsample), an
+/// expansion directive, takes the grid itself, as an upsampling alone
+/// does.
+fn pitch(siz: &Siz, req: &DecodeRequest<'_>) -> u8 {
+    fn gcd(a: u8, b: u8) -> u8 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    if !req.srgb || req.upsample {
+        return 1;
+    }
+    let m = siz
+        .components
+        .iter()
+        .fold(0, |m, c| gcd(gcd(m, c.dx), c.dy));
+    m.max(1)
+}
+
 fn ceil_div(v: u32, d: u64) -> u32 {
     // Most components are not subsampled, so that `d` is 2 to the levels
     // discarded: a shift, where a division takes tens of cycles.
@@ -1201,9 +1241,11 @@ fn decode_area(siz: &Siz, req: &DecodeRequest<'_>, first: usize) -> Result<Rect,
         Some(((first * e) as u32, (last * e).min(u64::from(hi)) as u32))
     };
     let comp = siz.components[first];
-    // Upsampled, the region is in the image's pixels.
+    // Upsampled, the region is in the image's pixels, `pitch` grid points
+    // apart.
     let (dx, dy) = if req.upsamples() {
-        (1, 1)
+        let m = pitch(siz, req);
+        (m, m)
     } else {
         (comp.dx, comp.dy)
     };
@@ -1216,11 +1258,11 @@ fn decode_area(siz: &Siz, req: &DecodeRequest<'_>, first: usize) -> Result<Rect,
     }
 }
 
-/// The pixels a decode upsampled to the image's size gives, on the image's
-/// grid at the resolution decoded: those of `area`, the area of the
-/// image or of its region on the reference grid.
-fn pixel_rect(reduce: u8, area: Rect) -> Rect {
-    let e = 1u64 << reduce;
+/// The pixels a decode upsampled to the image's size gives, `pitch` grid
+/// points apart at full resolution, at the resolution decoded: those of
+/// `area`, the area of the image or of its region on the reference grid.
+fn pixel_rect(reduce: u8, pitch: u8, area: Rect) -> Rect {
+    let e = u64::from(pitch) << reduce;
     Rect {
         x0: ceil_div(area.x0, e),
         y0: ceil_div(area.y0, e),
@@ -1239,7 +1281,9 @@ fn pixel_rect(reduce: u8, area: Rect) -> Rect {
 /// samples by less than its own separation one way, and by less than the
 /// first component's the other. A pixel before a component's first sample
 /// takes that one, which lies less than `d` pixels past the image's first:
-/// the area reaches it. The widened area stops at the image edge.
+/// the area reaches it. The widened area stops at the image edge. Pixels
+/// further apart than the grid's points ([`pitch`]) need samples no
+/// further from them on the grid, which the area so reaches too.
 fn widen_for_upsampling(
     siz: &Siz,
     comps: &Range<u16>,
@@ -1282,7 +1326,8 @@ fn widen_for_upsampling(
 }
 
 /// How component `c`'s samples lie among the pixels an upsampled decode
-/// gives, across and down: as far apart as it is subsampled, and, where
+/// gives, across and down: as far apart as it is subsampled, in pixels of
+/// the decode's [`pitch`], which divides every subsampling, and, where
 /// the decode interpolates, offset as its registration (CRG, T.800 A.9.1)
 /// is against that of `first`, the first component asked for. The pixels
 /// lie where that component's samples do, so its own are never moved.
@@ -1291,8 +1336,10 @@ fn widen_for_upsampling(
 /// full resolution; decoded at a reduction, a sample stands for the same
 /// place and the pixels are 2^`reduce` grid points apart.
 fn lattices(cs: &Codestream, req: &DecodeRequest<'_>, first: u16, c: u16) -> (Lattice, Lattice) {
+    let m = pitch(&cs.siz, req);
     let k = cs.siz.components[usize::from(c)];
-    let (mut x, mut y) = (Lattice::new(k.dx.into()), Lattice::new(k.dy.into()));
+    let (kx, ky) = (k.dx / m, k.dy / m);
+    let (mut x, mut y) = (Lattice::new(kx.into()), Lattice::new(ky.into()));
     let offsets = cs.registration();
     if let (true, Some(&own), Some(&its)) = (
         req.interpolate,
@@ -1305,12 +1352,12 @@ fn lattices(cs: &Codestream, req: &DecodeRequest<'_>, first: u16, c: u16) -> (La
         };
         let scale = 16 + u32::from(req.reduce);
         x = Lattice {
-            offset: against(own.0, k.dx, its.0, f.dx),
+            offset: against(own.0, kx, its.0, f.dx / m),
             scale,
             ..x
         };
         y = Lattice {
-            offset: against(own.1, k.dy, its.1, f.dy),
+            offset: against(own.1, ky, its.1, f.dy / m),
             scale,
             ..y
         };
@@ -4733,7 +4780,8 @@ fn requested(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<(Range<u16>, Re
 /// The pixels a decode that upsamples gives, on the image's grid at the
 /// resolution decoded.
 fn upsampled_rect(cs: &Codestream, req: &DecodeRequest<'_>, first: u16) -> Result<Rect, Error> {
-    decode_area(&cs.siz, req, usize::from(first)).map(|area| pixel_rect(req.reduce, area))
+    let pitch = pitch(&cs.siz, req);
+    decode_area(&cs.siz, req, usize::from(first)).map(|area| pixel_rect(req.reduce, pitch, area))
 }
 
 /// What a decode into pixels gives, worked out from the headers before

@@ -833,7 +833,8 @@ impl Upsampled<i32> for Channel<'_> {
 /// decode gives: sample `i` at pixel `i * d + offset / 2^scale`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Lattice {
-    /// The component's subsampling, 1 to 255: a sample every `d` pixels.
+    /// A sample every `d` pixels, 1 to 255: the component's subsampling
+    /// over the pixels' pitch on the reference grid.
     pub(crate) d: u32,
     /// How far the samples lie past the pixels the reference grid numbers
     /// them for, in pixels over 2^`scale`: what the component's

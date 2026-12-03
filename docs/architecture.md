@@ -769,7 +769,12 @@ each line.
 
 Upsampling brings each subsampled component's plane to the image's
 dimensions a row of pixels at a time (the `Upsampled` rows of
-`output.rs`). Repeated, a row is made once for each line of samples
+`output.rs`). The pixels lie on the reference grid at the resolution
+decoded, or, for an sRGB decode not asked to upsample, M grid points
+apart, M the greatest common divisor of every component's subsampling
+(T.800 I.5.3.1.1's default image size; `pitch` in `decoder.rs`): a
+component's lattice is its subsampling over M, and the area a region
+reaches is worked out on the grid as before. Repeated, a row is made once for each line of samples
 (`Repeated`). Interpolated (`Blended`), a line of samples is first blended
 down the columns of the two lines the row lies between, and the row then
 blended along it: the pixels of a component subsampled by 1 or 2 across in

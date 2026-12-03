@@ -70,8 +70,12 @@ as written.
   is converted and the others are left out.
 - `DecodeRequest::upsample`: subsampled components upsampled to the
   image's size, so that `decode` and `decode_into` take them; implied by
-  `srgb`. Each pixel repeats the sample at or before it, which is what
-  the reference images of ITU-T T.803 Annex G hold.
+  `srgb`, which upsamples to T.800 I.5.3.1.1's default image size, the
+  reference grid divided by the greatest common divisor of every
+  component's subsampling, unless asked to upsample too: smaller than the
+  grid where every component is subsampled. Each pixel repeats the sample
+  at or before it, which is what the reference images of ITU-T T.803
+  Annex G hold.
 - `DecodeRequest::interpolate` (`PNJ2K_INTERPOLATE` in C, `pnj2k decode
   --interpolate`): an upsampled component interpolated linearly between
   its samples rather than repeated, integers exactly and rounded once,

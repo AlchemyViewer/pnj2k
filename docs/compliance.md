@@ -205,9 +205,11 @@ within the peak error of 4 G.4.3 allows, in either mode:
 | `file8.jp2` | 1 |
 | `file9.jp2` | 0 |
 
-The claim requires `srgb`. This option upsamples components to the image
-size, converts sYCC and restricted ICC profiles to sRGB, and converts grey
-to sRGB greyscale. Without it, decoding applies palettes and channel
+The claim requires `srgb`. This option upsamples components to the image's
+default size (T.800 I.5.3.1.1: the reference grid divided by the greatest
+common divisor of every component's subsampling, the grid itself in each
+of the nine files, which hold a component not subsampled), converts sYCC
+and restricted ICC profiles to sRGB, and converts grey to sRGB greyscale. Without it, decoding applies palettes and channel
 definitions but does not upsample or convert colour, which Annex G does
 not test. Each pixel uses its component's sample at or before that pixel
 on the reference grid, whatever registration offsets CRG gives.

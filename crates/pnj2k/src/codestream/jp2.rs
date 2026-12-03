@@ -3291,6 +3291,101 @@ mod tests {
         assert_eq!(decode(&f, true), decode(&alone, true));
     }
 
+    /// T.800 I.5.3.1.1: rendered "lacking other rendering or expansion
+    /// directives", an image takes its default size, its reference grid
+    /// divided by M, the greatest common divisor of every component's
+    /// subsampling (Formulas I-1 and I-2). Where every component is
+    /// subsampled, an sRGB decode gives that size, as a decode of
+    /// components subsampled alike does, at every reduction, for a region
+    /// and for its shape; asked to upsample too, it takes the grid's.
+    #[test]
+    fn an_srgb_decode_renders_at_the_default_image_size() {
+        use crate::decode::PixelFormat;
+        use crate::encode::{ComponentRef, Components};
+        fn half(s: &[u8]) -> ComponentRef<'_> {
+            ComponentRef::new(s, 4, 4, 4).subsampling(2, 2)
+        }
+        let encode = |comps: &[ComponentRef<'_>], x0: u32, y0: u32| {
+            let params = crate::EncodeParams::builder()
+                .reversible(true)
+                .colour_transform(Some(false))
+                .jp2(crate::jp2::Jp2::new().colour(Colour::SRGB))
+                .build()
+                .unwrap();
+            let image = Components::new(8, 8, comps).offset(x0, y0);
+            crate::Encoder::new(params)
+                .encode_components(&image)
+                .unwrap()
+        };
+        let decode = |f: &[u8], req: &crate::DecodeRequest<'_>| {
+            let cs = strict(f);
+            let img = crate::Decoder::new().decode(&cs, f, req).unwrap();
+            let shape = cs.decoded_shape(req).unwrap();
+            assert_eq!((shape.width, shape.height), (img.width(), img.height()));
+            (img.width(), img.height(), img.as_u8().unwrap().to_vec())
+        };
+        let srgb = crate::DecodeRequest::new().srgb(true);
+        // Three components at every other point each way of an 8 by 8 grid
+        // from (3, 1): M is 2, and the default size ceil(11 / 2) - ceil(3
+        // / 2) by ceil(9 / 2) - ceil(1 / 2), 4 by 4.
+        let a: Vec<u8> = (0..16).map(|i| (i * 13 + 7) as u8).collect();
+        let b: Vec<u8> = a.iter().map(|v| 255 - v).collect();
+        let f = encode(&[half(&a), half(&b), half(&a)], 3, 1);
+        let rgb: Vec<u8> = (0..16).flat_map(|i| [a[i], b[i], a[i]]).collect();
+        assert_eq!(decode(&f, &srgb), (4, 4, rgb.clone()));
+        for reduce in [0, 1, 2] {
+            let plain = crate::DecodeRequest::new().reduce(reduce);
+            assert_eq!(decode(&f, &srgb.clone().reduce(reduce)), decode(&f, &plain));
+        }
+        let (w, h, px) = decode(&f, &srgb.clone().region(1, 2, 2, 2));
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(px, [&rgb[27..33], &rgb[39..45]].concat());
+        // Asked to upsample, or to upsample alone, the grid's 8 by 8.
+        for req in [
+            srgb.clone().upsample(true),
+            crate::DecodeRequest::new().upsample(true),
+        ] {
+            let (w, h, _) = decode(&f, &req);
+            assert_eq!((w, h), (8, 8));
+        }
+        // Blue at every fourth point: M is still 2, and each blue sample
+        // stands for two pixels each way, repeated or blended.
+        let c: Vec<u8> = (0..4).map(|i| i * 80).collect();
+        let quarter = ComponentRef::new(&*c, 2, 2, 2).subsampling(4, 4);
+        let f = encode(&[half(&a), half(&b), quarter], 0, 0);
+        let (w, h, px) = decode(&f, &srgb);
+        assert_eq!((w, h), (4, 4));
+        for (i, p) in px.chunks(3).enumerate() {
+            let (x, y) = (i % 4, i / 4);
+            assert_eq!(p, [a[i], b[i], c[y / 2 * 2 + x / 2]], "pixel {i}");
+        }
+        let smooth = srgb.clone().interpolate(true);
+        let (_, _, whole) = decode(&f, &smooth);
+        // Between the first two blue samples, and past the last.
+        assert_eq!([whole[5], whole[8], whole[11]], [40, 80, 80]);
+        for (x, y, rw, rh) in [(1, 1, 2, 2), (0, 3, 4, 1), (3, 0, 1, 4)] {
+            let (pw, _, part) = decode(&f, &smooth.clone().region(x, y, rw, rh));
+            let want: Vec<u8> = (y..y + rh)
+                .flat_map(|row| {
+                    let at = (row * 4 + x) as usize * 3;
+                    whole[at..at + pw as usize * 3].to_vec()
+                })
+                .collect();
+            assert_eq!(part, want, "{x}, {y}");
+            let mut buf = vec![0u8; part.len()];
+            let req = smooth.clone().region(x, y, rw, rh);
+            let cs = strict(&f);
+            let shape = cs.decoded_shape(&req).unwrap();
+            let out =
+                crate::decode::ImageMut::new(&mut buf, shape.width, shape.height, pw as usize * 3);
+            crate::Decoder::new()
+                .decode_into(&cs, &f, &req, out)
+                .unwrap();
+            assert_eq!(buf, part);
+            assert_eq!(shape.format, PixelFormat::Rgb8);
+        }
+    }
+
     /// An HTJ2K codestream is written into a JPH file, whose brand and
     /// compatibility list name JPH alone (T.814 D.3), and a parameterised
     /// colour specification is written as method 5.
