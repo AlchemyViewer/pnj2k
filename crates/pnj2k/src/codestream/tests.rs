@@ -152,6 +152,42 @@ fn ff3x_markers_are_skipped_silently() {
     assert_eq!(probe(&b).unwrap().width, 8);
 }
 
+/// A codestream may hold any number of codes that carry no segment
+/// (0xFF30 to 0xFF3F) between main header segments, and a decoder skips
+/// them (T.800 A.1.3): a long run after a segment whose body holds bytes
+/// that read as a marker, a CRG whose offset reads as SOT here, is no sign
+/// that its length is wrong, before a COM or before the QCD the main
+/// header must hold.
+#[test]
+fn any_number_of_ff3x_codes_may_follow_a_main_header_segment() {
+    let crg: (u16, &[u8]) = (markers::CRG, &[0xFF, 0x90, 0x7F, 0x2E]);
+    let com: (u16, &[u8]) = (COM, &[0, 1, b'h', b'i']);
+    for run in [8, 9, 100, 5000] {
+        let stream = |after: (u16, &[u8]), last: (u16, &[u8])| {
+            let mut b = vec![0xFF, 0x4F];
+            seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+            seg(&mut b, markers::COD, &COD);
+            seg(&mut b, crg.0, crg.1);
+            for _ in 0..run {
+                b.extend_from_slice(&[0xFF, 0x30]);
+            }
+            seg(&mut b, after.0, after.1);
+            seg(&mut b, last.0, last.1);
+            eoc([b, tile_part(0, &[], &[0, 0], None)].concat())
+        };
+        for b in [
+            stream((markers::QCD, &QCD), com),
+            stream(com, (markers::QCD, &QCD)),
+        ] {
+            let cs = strict(&b);
+            assert_eq!(cs.registration(), [(0xFF90, 0x7F2E)], "{run}");
+            assert_eq!(cs.comments()[0].text().as_deref(), Some("hi"), "{run}");
+            assert_eq!(lenient(&b).warnings(), [], "{run}");
+            assert_eq!(probe(&b).unwrap().width, 8, "{run}");
+        }
+    }
+}
+
 #[test]
 fn a_main_header_length_landing_on_an_ff3x_code_in_packet_data_is_bad() {
     // A comment of eight bytes whose length counts 256 more, landing in

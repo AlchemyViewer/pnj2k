@@ -198,6 +198,12 @@ as written.
   has (`Warning::DuplicateSegment`), or of a length (Lplm) under 4, which
   Table A.35 does not allow (`Warning::BadSegmentLength`), is warned of,
   and strict mode fails on it.
+- Any number of codes 0xFF30 to 0xFF3F, which carry no segment (T.800
+  A.1.3), may follow a main header segment. A length that ended on more
+  than eight in a row was taken for a wrong one and searched past, so
+  that a segment whose body held bytes that read as a marker, such as
+  registration offsets of 0xFF90, ended there, losing it and what came
+  after it.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or

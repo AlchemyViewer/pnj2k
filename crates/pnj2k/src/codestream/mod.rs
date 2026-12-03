@@ -10,7 +10,7 @@
 //! [`Warning`]; strict mode fails instead:
 //!
 //! - Codes 0xFF30 to 0xFF3F carry no segment and are skipped, as A.1.3
-//!   requires, with no warning.
+//!   requires, with no warning, however many come in a row.
 //! - Part 2's marker segments (T.801 Table A.19) fail the parse with
 //!   [`Error::Unsupported`] in either mode, all but RLT, which changes
 //!   nothing decoded; so do Part 2 capabilities flagged in SIZ.
@@ -932,7 +932,8 @@ fn met_in_main_header(code: u16) -> bool {
     valid_in_main_header(code) || is_tile_part_segment(code)
 }
 
-/// How many codes that carry no segment `MainHeader::lands` looks past.
+/// How many codes that carry no segment `MainHeader::lands` looks past to
+/// the marker after them; past more, it looks no further.
 const LENGTHLESS_RUN: usize = 8;
 
 /// The first position at or after `from`, before `end`, where a marker
@@ -1238,10 +1239,12 @@ impl<'a> MainHeader<'a> {
     /// length (for a marker segment Part 1 defines) ends on a marker in
     /// turn. Packet data can hold byte pairs that look like main header
     /// markers, but rarely two in a row a segment apart. A code that
-    /// carries no segment, which packet data often holds (0xFF30 to
-    /// 0xFF3F), lands only where the marker after it would; past
-    /// [`LENGTHLESS_RUN`] of them, it does not, so that a long run costs
-    /// each segment that ends in it a bounded look.
+    /// carries no segment (0xFF30 to 0xFF3F), which packet data often
+    /// holds alone, lands only where the marker after it would. A run of
+    /// more than [`LENGTHLESS_RUN`] of them lands: A.1.3 lets any number
+    /// come between segments, and packet data holds none so long. The walk
+    /// looks no further along it, so that a long run costs each place a
+    /// length is tried at a bounded look.
     ///
     /// A marker segment there whose length runs past the data lands where
     /// the data may be a prefix, which a longer one holds the rest of, and
@@ -1267,7 +1270,10 @@ impl<'a> MainHeader<'a> {
             };
             code = next;
         }
-        if code < 0xFF30 || is_lengthless(code) {
+        if is_lengthless(code) {
+            return true;
+        }
+        if code < 0xFF30 {
             return false;
         }
         if code == SOT {

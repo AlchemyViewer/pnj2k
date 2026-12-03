@@ -314,12 +314,15 @@ In lenient mode:
 ### Marker segments
 
 - **Unknown markers.** Codes 0xFF30 to 0xFF3F carry no segment and are
-  skipped, as A.1.3 requires, with no warning. Any other code Part 1 does
-  not assign, met in a main or tile-part header, is skipped by its length
-  where that lands exactly on a marker valid at that point or on the end of
-  the data or its tile-part; otherwise the decoder searches forward from it
-  for the next valid marker (`Warning::UnknownMarker`). The warning names
-  the part of ISO/IEC 15444 that defines the code, where one does.
+  skipped, as A.1.3 requires, with no warning, however many come in a
+  row: a main header segment's length that ends on a run of them is taken
+  to be right, as one that ends on the marker after them is. Any other
+  code Part 1 does not assign, met in a main or tile-part header, is
+  skipped by its length where that lands exactly on a marker valid at
+  that point or on the end of the data or its tile-part; otherwise the
+  decoder searches forward from it for the next valid marker
+  (`Warning::UnknownMarker`). The warning names the part of ISO/IEC 15444
+  that defines the code, where one does.
 - **Misplaced markers.** A marker segment Part 1 assigns, where T.800 does
   not allow it, is skipped (`Warning::MisplacedMarker`): a COD, COC, QCD,
   QCC or RGN in a tile-part other than its tile's first, a main header
