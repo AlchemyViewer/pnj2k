@@ -1324,6 +1324,17 @@ fn comp_area(siz: &Siz, c: usize, reduce: u8, area: Rect) -> Rect {
     }
 }
 
+/// Component `c`'s samples of the tile at `rect` on the reference grid that
+/// a decode discarding `reduce` levels over `area` gives: the
+/// tile-component (T.800 B.2) at the resolution decoded (B.5), within the
+/// component's samples of the area. Of a row of tiles' `rect` too, the
+/// rows that row gives.
+fn tile_window(siz: &Siz, rect: Rect, c: usize, reduce: u8, area: Rect) -> Rect {
+    let comp = siz.components[c];
+    let tc = component_rect(rect, comp.dx.into(), comp.dy.into());
+    rect_at_level(tc, reduce.into()).intersect(comp_area(siz, c, reduce, area))
+}
+
 /// Integer planes hold components up to this many bits as `i32`.
 const I32_PRECISION: u8 = 31;
 
@@ -2100,11 +2111,7 @@ impl Decoder {
         let rect = cs.siz.tile_rect(t);
         let n = p.comps.len();
         // Each component's samples of the tile that the decode gives.
-        let window = |c: usize| {
-            let comp = cs.siz.components[c];
-            let tc = component_rect(rect, comp.dx.into(), comp.dy.into());
-            rect_at_level(tc, req.reduce.into()).intersect(comp_area(&cs.siz, c, req.reduce, area))
-        };
+        let window = |c: usize| tile_window(&cs.siz, rect, c, req.reduce, area);
         if req.region.is_some() && comps.clone().all(|c| window(usize::from(c)).is_empty()) {
             return Ok(());
         }
@@ -2281,6 +2288,7 @@ impl Decoder {
         w: &mut Warnings,
     ) -> Result<(), Error> {
         let n = p.comps.len();
+        let rect = cs.siz.tile_rect(t);
 
         // How each component is synthesised, and its samples the decode
         // gives.
@@ -2288,14 +2296,11 @@ impl Decoder {
         clear_for(&mut self.windows, n)?;
         for c in 0..n {
             let (path, window) = if self.needed[c] {
-                let tc = &tile.comps[c];
-                let top = tile.comp_resolutions(c)[usize::from(tc.levels - req.reduce)].rect;
-                let window = top.intersect(comp_area(&cs.siz, c, req.reduce, area));
                 let precision = cs.siz.components[c].precision;
                 let small = small_image(&cs.siz, req.reduce);
                 (
                     path_of(&p.comps[c], precision, alpha_at(n, c), req, small),
-                    window,
+                    tile_window(&cs.siz, rect, c, req.reduce, area),
                 )
             } else {
                 (Path::Deep, Rect::default())
@@ -2319,6 +2324,19 @@ impl Decoder {
             }
             Transform::Absent => false,
         };
+        // The budget works out the paths from the headers ([`tile_path`]),
+        // and must come to these.
+        debug_assert!(
+            {
+                let wanted = |c: usize| comps.contains(&(c as u16));
+                let mut joined = Joined::default();
+                (0..n).all(|c| {
+                    let path = self.needed[c].then_some(self.paths[c]);
+                    tile_path(cs, t, p, req, &wanted, c, &mut joined) == path
+                })
+            },
+            "the budget resolves another path for a component of tile {t}"
+        );
         let deep = (0..n).any(|c| self.needed[c] && self.paths[c] == Path::Deep);
         if deep {
             // A tile-component decoded whole counts its samples against the
@@ -3386,10 +3404,7 @@ fn band_line(
         if tile_path(cs, t, p, req, &wanted, c, &mut joined)? == Path::Deep {
             return None;
         }
-        let comp = siz.components[c];
-        let tc = component_rect(rect, comp.dx.into(), comp.dy.into());
-        let window =
-            rect_at_level(tc, req.reduce.into()).intersect(comp_area(siz, c, req.reduce, area));
+        let window = tile_window(siz, rect, c, req.reduce, area);
         let style = &p.comps[c].style;
         let top = style.levels.checked_sub(req.reduce)?;
         let high = |r: u8| ahead::edge_rows(style.block_size(r).1) <= ahead::EDGE as u64;

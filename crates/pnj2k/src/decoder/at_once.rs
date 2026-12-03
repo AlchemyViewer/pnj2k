@@ -23,15 +23,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::{
-    DECODED_BYTES, DecodeRequest, Decoder, Exec, ReachAcc, Target, Walked, check_levels, comp_area,
-    grow, has_parts, line_bytes, lock, own, pixel_row,
+    DECODED_BYTES, DecodeRequest, Decoder, Exec, ReachAcc, Target, Walked, check_levels, grow,
+    has_parts, line_bytes, lock, own, pixel_row, tile_window,
 };
 use crate::codestream::{Codestream, Rect};
 use crate::error::Warnings;
 use crate::executor::Executor;
 use crate::limits::{self, grow_exact, held};
 use crate::output::{Plane, Samples};
-use crate::tile::{Tile, component_rect, items, rect_at_level};
+use crate::tile::{Tile, items};
 use crate::{Error, Warning};
 
 /// The samples of the tiles a job is worth starting for: a few times what
@@ -75,9 +75,7 @@ impl Executor for Part<'_> {
 
 /// The samples of tile `t`'s component `c` that the decode gives.
 fn window(cs: &Codestream, req: &DecodeRequest<'_>, area: Rect, t: u32, c: usize) -> Rect {
-    let comp = cs.siz.components[c];
-    let tc = component_rect(cs.siz.tile_rect(t), comp.dx.into(), comp.dy.into());
-    rect_at_level(tc, req.reduce.into()).intersect(comp_area(&cs.siz, c, req.reduce, area))
+    tile_window(&cs.siz, cs.siz.tile_rect(t), c, req.reduce, area)
 }
 
 /// The samples of component `c` that the decode gives in row `q` of the
@@ -91,9 +89,7 @@ fn row_window(cs: &Codestream, req: &DecodeRequest<'_>, area: Rect, q: u32, c: u
         x1: siz.x1,
         ..tile
     };
-    let comp = siz.components[c];
-    let tc = component_rect(across, comp.dx.into(), comp.dy.into());
-    rect_at_level(tc, req.reduce.into()).intersect(comp_area(siz, c, req.reduce, area))
+    tile_window(siz, across, c, req.reduce, area)
 }
 
 /// The `n` elements of `all` after its first `skip`, or as many as it has,
