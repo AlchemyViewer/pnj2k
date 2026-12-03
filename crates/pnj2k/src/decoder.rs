@@ -499,7 +499,11 @@ pub struct Decoder {
     t2: tier2::Scratch,
     keep: Vec<Option<u8>>,
     styles: Vec<u8>,
+    /// Whether the decode needs each component of the tile ([`needs`]).
     needed: Vec<bool>,
+    /// How each component of the tile is synthesised: [`Path::Deep`] for
+    /// one the line-based paths take nothing of, decoded whole or not
+    /// needed at all. Each that goes line by line is needed and of another.
     paths: Vec<Path>,
     /// Each component's samples of the tile that a decode gives.
     windows: Vec<Rect>,
@@ -3204,33 +3208,35 @@ pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
             acc.add(&k.tile, p.layers);
             continue;
         }
-        let rect = cs.siz.tile_rect(t);
-        tile.layout(cs, rect, p)?;
-        // Reach needs only how many layers each precinct has whole, not
-        // the code-blocks' data.
-        let none: Vec<Option<u8>> = vec![None; p.comps.len()];
-        let styles: Vec<u8> = p.comps.iter().map(|c| c.style.block_style).collect();
-        let keep = Keep {
-            resolutions: &none,
-            layers: u16::MAX,
-            stop: None,
-        };
-        tier2::read(
-            cs,
-            data,
-            t,
-            rect,
-            p,
-            &mut tile,
-            &keep,
-            &styles,
-            &mut w,
-            &mut scratch,
-            None,
-        )?;
+        read_headers(cs, data, t, &mut tile, &mut scratch, &mut w)?;
         acc.add(&tile, p.layers);
     }
     Ok(acc.finish())
+}
+
+/// Lays tile `t` out in `tile` and reads its packets' headers from `data`,
+/// and none of its code-blocks' data: all that [`reach`] and [`layer_ends`]
+/// take of a tile, how many layers each precinct has whole and where each
+/// packet ends.
+fn read_headers(
+    cs: &Codestream,
+    data: &[u8],
+    t: u32,
+    tile: &mut Tile,
+    scratch: &mut tier2::Scratch,
+    w: &mut Warnings,
+) -> Result<(), Error> {
+    let p = cs.tile_params(t);
+    let rect = cs.siz.tile_rect(t);
+    tile.layout(cs, rect, p)?;
+    let none: Vec<Option<u8>> = vec![None; p.comps.len()];
+    let styles: Vec<u8> = p.comps.iter().map(|c| c.style.block_style).collect();
+    let keep = Keep {
+        resolutions: &none,
+        layers: u16::MAX,
+        stop: None,
+    };
+    tier2::read(cs, data, t, rect, p, tile, &keep, &styles, w, scratch, None)
 }
 
 /// For each layer `data` holds whole at full size, the length of the
@@ -3247,30 +3253,8 @@ pub(crate) fn layer_ends(cs: &Codestream, data: &[u8]) -> Result<Vec<u64>, Error
         if !has_parts(cs, t) {
             return Ok(Vec::new());
         }
-        let p = cs.tile_params(t);
-        let rect = cs.siz.tile_rect(t);
-        tile.layout(cs, rect, p)?;
-        let none: Vec<Option<u8>> = vec![None; p.comps.len()];
-        let styles: Vec<u8> = p.comps.iter().map(|c| c.style.block_style).collect();
-        let keep = Keep {
-            resolutions: &none,
-            layers: u16::MAX,
-            stop: None,
-        };
-        tier2::read(
-            cs,
-            data,
-            t,
-            rect,
-            p,
-            &mut tile,
-            &keep,
-            &styles,
-            &mut w,
-            &mut scratch,
-            None,
-        )?;
-        acc.add(&tile, p.layers);
+        read_headers(cs, data, t, &mut tile, &mut scratch, &mut w)?;
+        acc.add(&tile, cs.tile_params(t).layers);
     }
     let whole = usize::from(acc.finish().layers(0).unwrap_or(0));
     let ends = scratch.ends.unwrap_or_default();
@@ -3788,6 +3772,8 @@ struct Parts<'d> {
     lines32: &'d mut [Vec<i32>],
     lines_f: &'d mut [Vec<f32>],
     bytes: &'d mut [Vec<u8>],
+    /// Each component's path: [`Path::Deep`] for one whose lines it does
+    /// not pull, decoded whole or not needed ([`Decoder::paths`]).
     paths: &'d [Path],
     /// The samples each component's chain hands out.
     windows: &'d [Rect],

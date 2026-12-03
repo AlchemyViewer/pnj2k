@@ -415,8 +415,15 @@ impl Plane {
         let frame = self.frame();
         // The most parts a blend is the sum of.
         let parts = Phases::new(x).parts * Phases::new(y).parts;
-        let samples = if self.len() == 0 || out.area() == 0 {
-            // No sample to take, or no pixel to make.
+        if self.len() == 0 && out.area() != 0 {
+            // Pixels to make and no sample to make them of, which a decode
+            // refuses before it decodes anything.
+            return Err(Error::InvalidRequest(
+                "a component asked for holds no sample to upsample",
+            ));
+        }
+        let samples = if out.area() == 0 {
+            // No pixel to make.
             match &self.samples {
                 Samples::I32(_) => Samples::I32(Vec::new()),
                 Samples::I64(_) => Samples::I64(Vec::new()),
@@ -1770,6 +1777,41 @@ mod tests {
         };
         assert_eq!(p.index(5, 1 << 16), (1 << 33) + 5);
         assert_eq!(p.len(), 1 << 34);
+    }
+
+    /// A plane with no sample upsamples to no pixel, and is refused pixels
+    /// to make: it once gave a plane of their size with no samples, which
+    /// a read of any of them would index past.
+    #[test]
+    fn a_plane_with_no_sample_upsamples_to_no_pixel() {
+        let empty = Plane {
+            width: 0,
+            height: 2,
+            x0: 3,
+            y0: 1,
+            precision: 8,
+            signed: false,
+            samples: Samples::I32(Vec::new()),
+        };
+        let by = Lattice::new;
+        let none = Rect {
+            x0: 4,
+            y0: 1,
+            x1: 4,
+            y1: 3,
+        };
+        let some = Rect { x1: 6, ..none };
+        for interpolate in [false, true] {
+            let up = empty.clone().upsample(by(2), by(1), none, interpolate);
+            let up = up.unwrap();
+            assert_eq!((up.width, up.height, up.len()), (0, 2, 0));
+            let up = empty.clone().upsample(by(2), by(1), some, interpolate);
+            assert!(
+                matches!(up, Err(Error::InvalidRequest(_))),
+                "{:?}",
+                up.map(|p| (p.width, p.height, p.len()))
+            );
+        }
     }
 
     /// Replicated, a pixel takes the sample at or before it.
