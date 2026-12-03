@@ -1714,6 +1714,97 @@ fn prefixes_decode_alike_in_fixed_and_floating_point() {
     );
 }
 
+/// Where a raw codestream's main header ends, found by its segments'
+/// lengths: where its first SOT or EOC marker starts. And where its COD
+/// marker segment ends.
+fn main_header_ends(data: &[u8]) -> (usize, usize) {
+    let (mut pos, mut cod_end) = (2, 0);
+    while pos + 4 <= data.len() {
+        let code = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        if code == 0xFF90 || code == 0xFFD9 {
+            break;
+        }
+        if (0xFF30..=0xFF3F).contains(&code) {
+            pos += 2;
+            continue;
+        }
+        pos += 2 + usize::from(u16::from_be_bytes([data[pos + 2], data[pos + 3]]));
+        if code == 0xFF52 {
+            cod_end = pos;
+        }
+    }
+    (pos, cod_end)
+}
+
+/// Every prefix of T.803's Part 1 and HTJ2K codestreams that ends inside
+/// their main headers, or between their segments before the SOT marker
+/// that ends them, is truncated in either mode: a longer prefix holds
+/// more of the header. Their segments hold byte pairs a marker begins
+/// with: packed packet headers (`p1_03`, `ds1_ht_03_b12`), registration
+/// offsets and a comment of markers' codes (`p0_03`, `p0_15`), quantisation
+/// steps. A probe of one is truncated before COD ends and reads what the
+/// whole codestream's does after. A prefix that holds the SOT marker
+/// parses, its tile-part cut short.
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE and PNJ2K_HTJ2K_CONFORMANCE"]
+fn main_header_prefixes_are_truncated() {
+    let dir = data_dir().join("input").join("conformance");
+    let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| [".j2k", ".j2c"].iter().any(|ext| n.ends_with(ext)))
+        .map(|n| {
+            let data = fs::read(dir.join(&n)).unwrap();
+            (n, data)
+        })
+        .collect();
+    files.extend(HT_CASES.iter().map(|ht| (ht.name(), ht.read())));
+    files.sort();
+    let (mut tested, mut cuts) = (0, 0);
+    let mut failures = Vec::new();
+    for (name, data) in &files {
+        match Codestream::parse(data, Mode::Lenient) {
+            Ok(cs) if cs.warnings().is_empty() => {}
+            _ => continue,
+        }
+        tested += 1;
+        let (end, cod_end) = main_header_ends(data);
+        let whole = pnj2k::probe(data).unwrap();
+        for cut in 0..end + 2 {
+            cuts += 1;
+            let prefix = &data[..cut];
+            for mode in [Mode::Lenient, Mode::Strict] {
+                match Codestream::parse(prefix, mode) {
+                    Err(pnj2k::Error::Truncated) => {}
+                    Ok(cs) => failures.push(format!(
+                        "{name} cut at {cut} in {mode:?}: Ok, {:?}",
+                        cs.warnings()
+                    )),
+                    Err(e) => failures.push(format!("{name} cut at {cut} in {mode:?}: {e:?}")),
+                }
+            }
+            let probed = pnj2k::probe(prefix);
+            let want = if cut < cod_end {
+                Err(pnj2k::Error::Truncated)
+            } else {
+                Ok(whole)
+            };
+            if probed != want {
+                failures.push(format!("{name} cut at {cut}: probe {probed:?}"));
+            }
+        }
+        match Codestream::parse(&data[..end + 2], Mode::Lenient) {
+            Ok(cs) if cs.warnings() == [pnj2k::Warning::Truncated] => {}
+            Ok(cs) => failures.push(format!("{name} with its SOT marker: {:?}", cs.warnings())),
+            Err(e) => failures.push(format!("{name} with its SOT marker: {e:?}")),
+        }
+        failures.truncate(50);
+    }
+    eprintln!("{cuts} prefixes of {tested} codestreams");
+    assert!(tested >= 60, "{tested} codestreams");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn pgx_headers_take_either_byte_order_and_sign() {
     let dir = std::env::temp_dir().join(format!("pnj2k-pgx-{}", std::process::id()));

@@ -117,8 +117,12 @@ fn not_a_codestream_and_short_data_differ() {
 #[test]
 fn every_prefix_past_the_main_header_parses() {
     let s = tiny_codestream();
-    let header = s.len() - 18;
-    for cut in header..s.len() {
+    // The main header ends where the SOT marker begins.
+    let sot = s.len() - 18;
+    for cut in [sot, sot + 1] {
+        assert_eq!(lenient_err(&s[..cut]), Error::Truncated, "cut at {cut}");
+    }
+    for cut in sot + 2..s.len() {
         let cs = lenient(&s[..cut]);
         let w = cs.warnings();
         assert!(w.contains(&Warning::Truncated), "cut at {cut}: {w:?}");
@@ -1169,37 +1173,21 @@ fn marker_like_main_header() -> (Vec<u8>, usize) {
     (eoc([b, tile_part(0, &[], &[0x55; 6], None)].concat()), sot)
 }
 
-/// Where each marker of the main header `header`, from SIZ, starts; and
-/// where the header ends.
-fn segment_starts(header: &[u8]) -> Vec<usize> {
-    let mut starts = Vec::new();
-    let mut pos = 2;
-    while pos + 4 <= header.len() {
-        starts.push(pos);
-        pos += 2 + usize::from(u16::from_be_bytes([header[pos + 2], header[pos + 3]]));
-    }
-    starts.push(header.len());
-    starts
-}
-
 /// A prefix that ends inside a main header segment is truncated in either
 /// mode, whatever byte pairs a marker begins with the segment holds: a
-/// longer prefix holds the rest of it. So is one that ends inside the
-/// length of the segment after it. A probe of one is truncated before COD
-/// ends and reads what the whole codestream's does after.
+/// longer prefix holds the rest of it. So is one that ends between its
+/// segments, before the SOT marker that ends it: a longer one may hold
+/// more of them. A probe of one is truncated before COD ends and reads
+/// what the whole codestream's does after. A prefix that holds the SOT
+/// marker parses, truncated.
 #[test]
-fn a_prefix_ending_inside_a_main_header_segment_is_truncated() {
+fn a_prefix_ending_in_a_main_header_is_truncated() {
     let (b, sot) = marker_like_main_header();
     let whole = strict(&b);
     assert_eq!(whole.registration(), [(0xFF90, 0x7F2E)]);
     let info = probe(&b).unwrap();
     let cod_end = 2 + 43 + 14;
-    let starts = segment_starts(&b[..sot]);
-    for cut in 0..sot {
-        // Where the data ends between segments, or inside a marker.
-        if starts.iter().any(|&s| cut == s || cut == s + 1) {
-            continue;
-        }
+    for cut in 0..sot + 2 {
         for mode in [Mode::Lenient, Mode::Strict] {
             assert_eq!(
                 Codestream::parse(&b[..cut], mode).map(|cs| cs.warnings().to_vec()),
@@ -1214,6 +1202,7 @@ fn a_prefix_ending_inside_a_main_header_segment_is_truncated() {
         };
         assert_eq!(probe(&b[..cut]), want, "probe cut at {cut}");
     }
+    assert_eq!(lenient(&b[..sot + 2]).warnings(), [Warning::Truncated]);
     // An unknown segment the data cuts short is truncated too.
     let mut b = main_header(1);
     let at = b.len();
@@ -1226,6 +1215,52 @@ fn a_prefix_ending_inside_a_main_header_segment_is_truncated() {
     for cut in at + 2..at + 12 {
         assert_eq!(lenient_err(&b[..cut]), Error::Truncated, "cut at {cut}");
     }
+}
+
+/// A prefix that ends between main header segments, before the SOT marker
+/// that ends the main header, is truncated: a later segment, here a COC
+/// that leaves the component no levels, may change what a parse gives.
+/// The same bytes as a codestream box that is whole hold the main header
+/// whole, and parse without their tile-part.
+#[test]
+fn a_prefix_ending_between_main_header_segments_is_truncated() {
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+    seg(&mut b, markers::COD, &[0, 0, 0, 1, 0, 2, 4, 4, 0, 1]);
+    seg(
+        &mut b,
+        markers::QCD,
+        &[
+            0x20,
+            8 << 3,
+            9 << 3,
+            9 << 3,
+            10 << 3,
+            9 << 3,
+            9 << 3,
+            10 << 3,
+        ],
+    );
+    let cut = b.len();
+    seg(&mut b, COC, &[0, 0, 0, 4, 4, 0, 1]);
+    let b = eoc([b, tile_part(0, &[], &[0], None)].concat());
+    assert_eq!(strict(&b).min_levels(), 0);
+    for mode in [Mode::Lenient, Mode::Strict] {
+        assert_eq!(
+            Codestream::parse(&b[..cut], mode).map(|cs| cs.min_levels()),
+            Err(Error::Truncated)
+        );
+    }
+    let file = jp2_file(&[
+        file_type(),
+        header(&[jp2_box(b"ihdr", &IHDR), jp2_box(b"colr", &GREY)]),
+        jp2_box(b"jp2c", &b[..cut]),
+    ]);
+    let cs = lenient(&file);
+    assert_eq!(
+        (cs.min_levels(), cs.warnings()),
+        (2, &[Warning::Truncated][..])
+    );
 }
 
 #[test]
@@ -1250,17 +1285,28 @@ fn a_main_header_length_landing_on_bytes_that_are_no_marker_is_bad() {
     let com = b.len();
     seg(&mut b, COM, &[0, 1, b'a', b'b', b'c', b'd']);
     b.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
-    let cs = lenient(&b);
-    assert_eq!(
-        cs.warnings(),
-        [
-            Warning::BadSegmentLength {
-                code: COM,
-                offset: com
-            },
-            Warning::Truncated
-        ]
-    );
+    let bad = Warning::BadSegmentLength {
+        code: COM,
+        offset: com,
+    };
+    // The comment runs to the SOT marker after the bytes.
+    let whole = eoc([b.clone(), tile_part(0, &[], &[0, 0], None)].concat());
+    let cs = lenient(&whole);
+    assert_eq!(cs.warnings(), [bad]);
+    assert_eq!(cs.comments()[0].data.len(), 8);
+    // With no marker after the bytes, the main header ends with the data
+    // where the codestream box is whole; other data may be a prefix.
+    let file = jp2_file(&[
+        file_type(),
+        header(&[jp2_box(b"ihdr", &IHDR), jp2_box(b"colr", &GREY)]),
+        jp2_box(b"jp2c", &b),
+    ]);
+    let in_file = Warning::BadSegmentLength {
+        code: COM,
+        offset: file.len() - b.len() + com,
+    };
+    assert_eq!(lenient(&file).warnings(), [in_file, Warning::Truncated]);
+    assert_eq!(lenient_err(&b), Error::Truncated);
 }
 
 #[test]
@@ -1381,8 +1427,12 @@ fn a_codestream_without_tile_parts_is_reported() {
         Codestream::parse(&b, Mode::Strict),
         Err(Error::Strict(Warning::NoTileParts))
     ));
-    // A prefix that ends before its first tile-part is truncation alone.
-    assert_eq!(lenient(&main_header(1)).warnings(), [Warning::Truncated]);
+    // A prefix that ends before its first tile-part's SOT marker may hold
+    // more of the main header in a longer one; one that holds the marker
+    // is truncation alone.
+    assert_eq!(lenient_err(&main_header(1)), Error::Truncated);
+    let sot = [main_header(1), vec![0xFF, 0x90]].concat();
+    assert_eq!(lenient(&sot).warnings(), [Warning::Truncated]);
 }
 
 #[test]

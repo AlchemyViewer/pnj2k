@@ -118,8 +118,12 @@ data that ends inside it is `Error::Truncated`, whatever the segment it
 ends in holds. Packed packet headers, registration offsets, quantisation
 steps and comments hold byte pairs that read as markers, so a segment
 whose length runs past the data is taken for one the data cuts short,
-and its bytes are not searched for the next marker (below). The data may
-end anywhere after the main header, even before the first tile-part,
+and its bytes are not searched for the next marker (below). The main
+header ends at the first SOT marker (A.4.2), or at an EOC marker after
+it: data that ends before one, between the header's segments, is
+`Error::Truncated` too, since a longer prefix may hold more of them, a
+COC, a POC or a CRG that changes what the parse gives. The data may end
+anywhere after that marker, even inside the first tile-part's header,
 which decodes to an image of every component's mid-level (zero
 coefficients). A JP2 file that ends before its
 codestream box, or between boxes with none of them a codestream box, is
@@ -317,7 +321,8 @@ In lenient mode:
 - **Marker segment lengths.** In a main header, a segment whose length ends
   neither on a marker nor at the end of the data is taken to run to the
   next valid marker found by searching forward; where there is none, the
-  main header ends with the data. A length that runs past the end of the
+  main header ends with the data, in a codestream box that is whole, and
+  elsewhere is `Error::Truncated`. A length that runs past the end of the
   data is wrong, and searched past the same way, only where the codestream
   ends with the data: in a codestream box that is whole, or with an EOC
   marker on which the last tile-part's length (Psot) lands, or before

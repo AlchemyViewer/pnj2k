@@ -42,8 +42,10 @@
 //! - A POC progression whose bounds Table A.32 does not allow, in either
 //!   header, gives the packets its bounds cover in the tile
 //!   ([`Warning::InvalidSegment`]).
-//! - The data may end anywhere after the main header; bytes after EOC are
-//!   ignored.
+//! - The main header ends at its first SOT or EOC marker. Data that ends
+//!   before one is truncated ([`Error::Truncated`]): a longer prefix may
+//!   hold more of the main header's segments. It may end anywhere after
+//!   it; bytes after EOC are ignored.
 //! - A codestream that declares Profile 0 or Profile 1 in Rsiz but breaks
 //!   one of the profile's restrictions (Table A.45) is warned of
 //!   ([`Warning::ProfileRestriction`]), once for each it breaks, and
@@ -214,7 +216,7 @@ pub struct Codestream {
     prf: Option<u32>,
     jp2: Option<Jp2Header>,
     /// Where the main header ends: at its first SOT or EOC marker, or at
-    /// the end of the data.
+    /// the end of a codestream box that is whole.
     main_end: usize,
     /// The length of the data parsed, and its [`digest`].
     data_len: usize,
@@ -403,8 +405,8 @@ impl Codestream {
     /// # Errors
     ///
     /// [`Error::NotJpeg2000`]; [`Error::Truncated`] where the data ends
-    /// inside the main header or, in a JP2 file, before the codestream box
-    /// begins; [`Error::Invalid`] and [`Error::Unsupported`] for headers or
+    /// inside the main header or before the SOT or EOC marker that ends it,
+    /// or, in a JP2 file, before the codestream box begins; [`Error::Invalid`] and [`Error::Unsupported`] for headers or
     /// JP2 boxes that cannot be decoded; [`Error::LimitExceeded`]; and in
     /// strict mode [`Error::Strict`].
     pub fn parse(data: &[u8], mode: Mode) -> Result<Self, Error> {
@@ -1078,7 +1080,10 @@ enum Marker<'a> {
     /// An SOT or EOC marker, where the main header ends; the walk stays on
     /// it.
     End,
-    /// The data ends between marker segments.
+    /// The data ends between marker segments, before the SOT or EOC
+    /// marker that ends a main header (T.800 A.4.2, A.4.4). Only a
+    /// codestream box that is whole ends the main header there; other data
+    /// may be a prefix, which a longer one holds more segments of.
     Out,
 }
 
@@ -1151,7 +1156,8 @@ impl<'a> MainHeader<'a> {
     /// is wrong: the segment is taken to run to the next marker valid in a
     /// main header, found by searching forward. Where there is none, the
     /// length is kept; if it ends on bytes that are not a marker, nothing
-    /// after it is read, and the main header ends with the data.
+    /// after it is read, and the main header ends with the data, which only
+    /// a codestream box that is whole allows ([`Marker::Out`]).
     ///
     /// A length that runs past the end of the data is wrong only where the
     /// codestream ends with the data ([`ends_whole`](Self::ends_whole)).
@@ -1338,8 +1344,8 @@ struct Main<'h> {
     params: &'h CodingParams,
     cod: &'h Cod,
     qcd: &'h Arc<Quant>,
-    /// Where it ends: at its first SOT or EOC marker, or at the end of the
-    /// data.
+    /// Where it ends: at its first SOT or EOC marker, or at the end of a
+    /// codestream box that is whole.
     end: usize,
 }
 
@@ -1615,9 +1621,11 @@ impl<'a> Parser<'a> {
                     })?;
                 }
                 Marker::End => break,
-                // The data ends between marker segments: the main header
-                // may be whole, with nothing after it.
-                Marker::Out if main.cod.is_some() && main.qcd.is_some() => break,
+                // The data ends between marker segments, at the end of a
+                // codestream box that is whole: no longer file brings the
+                // main header more. Other data that ends there may be a
+                // prefix, whose longer ones hold more of its segments.
+                Marker::Out if self.whole && main.cod.is_some() && main.qcd.is_some() => break,
                 Marker::Out => return Err(Error::Truncated),
             }
         }

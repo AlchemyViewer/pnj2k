@@ -156,7 +156,10 @@ as written.
   garbled main header or failing with `Error::Invalid`. A length that
   runs past the data is taken for a wrong one only where the codestream
   ends with the data: in a codestream box that is whole, or with an EOC
-  marker on which the last tile-part's length lands.
+  marker on which the last tile-part's length lands. So is a prefix that
+  ends between main header segments, before the SOT marker that ends the
+  main header, which parsed without the segments a longer one holds: a
+  COC there changed `min_levels()` from one prefix to the next.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or

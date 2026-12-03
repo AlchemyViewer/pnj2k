@@ -3738,16 +3738,19 @@ fn header(width: u32, height: u32, components: u16, precision: u8) -> Vec<u8> {
     let e = precision;
     b.extend_from_slice(&[0xFF, 0x5C, 0, 7, 0x20]);
     b.extend_from_slice(&[e << 3, (e + 1) << 3, (e + 1) << 3, (e + 2) << 3]);
+    // The SOT marker that ends the main header.
+    b.extend_from_slice(&[0xFF, 0x90]);
     b
 }
 
-/// A header of 77 bytes claims four 16-bit components 65,535 a side, a
-/// decode's pixels of 34 GB. The decoder refuses them by the limit on
-/// decoded bytes before it asks its allocator for anything.
+/// A main header of 77 bytes, and the SOT marker that ends it, claims four
+/// 16-bit components 65,535 a side, a decode's pixels of 34 GB. The
+/// decoder refuses them by the limit on decoded bytes before it asks its
+/// allocator for anything.
 #[test]
 fn pixels_past_the_limit_are_refused_before_they_are_allocated() {
     let data = header(65_535, 65_535, 4, 16);
-    assert_eq!(data.len(), 77);
+    assert_eq!(data.len(), 79);
     let c = Counting::default();
     let a = allocator(&c);
     // SAFETY: valid allocator, data and image.

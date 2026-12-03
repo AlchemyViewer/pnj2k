@@ -17,8 +17,8 @@ use pnj2k::decode::Samples;
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
 use pnj2k_oracle::Pixels;
 
-/// Prefix lengths a texture is cut at, from the end of its main header to
-/// its whole length.
+/// Prefix lengths a texture is cut at, from the end of its main header,
+/// the SOT marker that ends it included, to its whole length.
 const PREFIXES: usize = 20;
 
 /// Where the first SOT marker starts: the end of the main header.
@@ -39,7 +39,7 @@ fn main_header_end(data: &[u8]) -> usize {
 }
 
 fn prefix_lengths(data: &[u8]) -> Vec<usize> {
-    let start = main_header_end(data);
+    let start = (main_header_end(data) + 2).min(data.len());
     let span = data.len() - start;
     (0..=PREFIXES)
         .map(|k| start + span * k / PREFIXES)
@@ -110,7 +110,7 @@ const STEP: usize = 32;
 /// The lengths of [`prefix_lengths`] and one every [`STEP`] bytes over the
 /// [`FIRST`] after the main header.
 fn first_lengths(data: &[u8]) -> Vec<usize> {
-    let start = main_header_end(data);
+    let start = (main_header_end(data) + 2).min(data.len());
     let mut lengths = prefix_lengths(data);
     lengths.extend((start..data.len().min(start + FIRST)).step_by(STEP));
     lengths.sort_unstable();
