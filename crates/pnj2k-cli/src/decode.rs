@@ -55,7 +55,9 @@ pub(crate) struct DecodeArgs {
     threads: Option<NonZeroUsize>,
     /// Convert a JP2 file's colours to sRGB, and its grey to sRGB's
     /// greyscale, as its colour specification says: sYCC, and restricted
-    /// ICC profiles. Upsamples as --upsample does.
+    /// ICC profiles. Subsampled components are upsampled to the image's
+    /// default size (T.800 I.5.3.1.1), the grid itself unless every
+    /// component is subsampled; with --upsample, to the grid.
     #[arg(long, conflicts_with = "components")]
     srgb: bool,
     /// Upsample subsampled components to the image's size, so that they

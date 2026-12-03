@@ -125,9 +125,13 @@ Options:
 - `--srgb` converts a JP2 file's colours to sRGB, and its grey to sRGB's
   greyscale, as its first colour specification says: from sYCC and from
   restricted ICC profiles (monochrome and three-component matrix-based
-  input and display profiles), with sub-sampled components upsampled
-  first. sRGB and greyscale files, and raw codestreams, are written as
-  they are. It cannot be given with `--components`.
+  input and display profiles without lookup tables for rendering intent
+  0), with sub-sampled components upsampled first to T.800 I.5.3.1.1's
+  default image size: the reference grid, unless every component is
+  sub-sampled, when it is the grid divided by their common sub-sampling
+  (`--upsample` too takes them to the grid). sRGB and greyscale files, and
+  raw codestreams, are written as they are. It cannot be given with
+  `--components`.
 - `--upsample` upsamples sub-sampled components to the image's size, each
   pixel taking the sample at or before it, so that they go to one image.
 - `--interpolate` has `--upsample` and `--srgb` interpolate linearly

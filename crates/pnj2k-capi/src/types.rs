@@ -268,9 +268,14 @@ pub enum pnj2k_warning_kind {
     /// channels (I.5.3.6), or makes a channel of
     /// signed values opacity (T.800 Table I.16); or a colour
     /// specification box of sRGB, greyscale or sYCC over a colour channel of
-    /// signed values, which none of them takes (T.800 Table I.10). The
-    /// codestream's size is used, and a definition of a channel the image
-    /// lacks is ignored.
+    /// signed values, which none of them takes (T.800 Table I.10). Strict
+    /// mode also holds the first colour specification box to a method and
+    /// enumerated space the file's format defines, the file type box to
+    /// its brand, a JPH file's codestream to HTJ2K, channel definitions
+    /// and component mappings to T.800 Tables I.14 to I.19, and boxes to
+    /// Annex I's structure; the message names the rule. The codestream's
+    /// size is used, and a definition of a channel the image lacks is
+    /// ignored.
     PNJ2K_WARNING_INVALID_BOX = 20,
     /// The colour transform joins components of different bit depths in
     /// `tile`.
@@ -328,6 +333,11 @@ pub enum pnj2k_warning_kind {
     ///
     /// They are read in the order B.12's loops give all the same.
     PNJ2K_WARNING_PROGRESSION_SAMPLING = 30,
+    /// A raw segment of selective arithmetic coding bypass in `tile` ends
+    /// with 0xFF, which T.800 D.6 forbids.
+    ///
+    /// Its passes are decoded as they would be without that byte.
+    PNJ2K_WARNING_BAD_TERMINATION = 31,
 }
 
 /// `pnj2k_decode_params.flags`: writes the last row first, as images
@@ -364,9 +374,13 @@ pub const PNJ2K_FLOAT_PLANES: u32 = 4;
 /// `pnj2k_decode_params.flags`: converts a JP2 file's colours to sRGB.
 ///
 /// Colours go to sRGB, and grey to sRGB's greyscale, as the file's first
-/// colour specification says (sYCC, or a restricted ICC profile),
-/// upsampling as `PNJ2K_UPSAMPLE` does; sRGB, greyscale and raw
-/// codestreams are left as they are. `pnj2k_decode` alone takes it: with
+/// colour specification says (sYCC, or a restricted ICC profile without
+/// lookup tables for rendering intent 0); sRGB, greyscale and raw
+/// codestreams are left as they are. Subsampled components are upsampled
+/// to T.800 I.5.3.1.1's default image size: the reference grid divided by
+/// the greatest common divisor of every component's subsampling, which is
+/// the grid itself wherever a component is not subsampled. With
+/// `PNJ2K_UPSAMPLE` too, they are upsampled to the grid. `pnj2k_decode` alone takes it: with
 /// components named, or for `pnj2k_decode_planes`, it is
 /// `PNJ2K_INVALID_REQUEST`.
 pub const PNJ2K_SRGB: u32 = 8;
