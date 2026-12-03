@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use super::reader::Reader;
-use super::segments::Siz;
+use super::segments::{RSIZ_HT, Siz};
 use crate::error::Warnings;
 use crate::{Error, Mode, Warning};
 
@@ -450,11 +450,23 @@ fn no_codestream(whole: bool) -> Error {
     }
 }
 
+/// What a file type box says of its file.
+struct FileType {
+    /// Whether the file is a JPH file.
+    jph: bool,
+    /// Whether the box lists what its brand names: a JP2 file "shall
+    /// contain the value 'jp2\040' in one of the CLi fields" (T.800
+    /// I.5.2), and a JPH file's "One CLi field shall be equal to the value
+    /// 'jph\040'" (T.814 D.3), which a JP2 file, its brand T.800's, does
+    /// not hold. True of a box the data cuts short, whose list may go on,
+    /// and of a file of another brand, which only says what reads it.
+    listed: bool,
+}
+
 /// Checks a file type box: a JP2 reader reads a file that names JP2 as its
 /// brand or among the brands it is compatible with (T.800 I.5.2), and a
-/// JPH file is one that so names JPH (T.814 D.3). Gives whether the file
-/// is a JPH file.
-fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<bool, Error> {
+/// JPH file is one that so names JPH (T.814 D.3).
+fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<FileType, Error> {
     const JP2: &[u8; 4] = b"jp2 ";
     const JPH: &[u8; 4] = b"jph ";
     let contents = &data[b.contents.clone()];
@@ -467,11 +479,17 @@ fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<bool, Error> {
     }
     let brand = contents.first_chunk::<4>();
     let (compatible, _) = contents.get(8..).unwrap_or_default().as_chunks::<4>();
+    let listed = b.cut
+        || match brand {
+            Some(JP2) => compatible.contains(JP2) && !compatible.contains(JPH),
+            Some(JPH) => compatible.contains(JPH),
+            _ => true,
+        };
     if brand == Some(JPH) || compatible.contains(JPH) {
-        return Ok(true);
+        return Ok(FileType { jph: true, listed });
     }
     if brand == Some(JP2) || compatible.contains(JP2) {
-        return Ok(false);
+        return Ok(FileType { jph: false, listed });
     }
     if b.cut {
         return Err(Error::Truncated);
@@ -522,10 +540,10 @@ pub(crate) fn find_codestream(data: &[u8]) -> Result<Range<usize>, Error> {
     find_codestream_box(data).map(|(contents, _)| contents)
 }
 
-/// Where the image header, bits per component, component mapping and
-/// channel definition boxes a header was read from start, for
-/// [`check_against`] once the codestream's SIZ is read; and whether the
-/// codestream box is whole.
+/// Where the image header, bits per component, colour specification,
+/// component mapping, channel definition and codestream boxes a file was
+/// read from start, for [`check_against`] once the codestream's SIZ is
+/// read; and whether the codestream box is whole.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Places {
     ihdr: Option<usize>,
@@ -542,6 +560,8 @@ pub(crate) struct Places {
     /// the data: a longer prefix of the file then brings the codestream
     /// nothing more, and what follows the box is not its data.
     codestream_whole: bool,
+    /// Where the codestream box starts.
+    jp2c: usize,
 }
 
 impl Places {
@@ -565,7 +585,14 @@ pub(crate) fn read(
     while let Some(b) = read_box(data, pos, data.len(), false)? {
         if b.kind == FTYP {
             if !file_type {
-                jph = check_file_type(data, pos, &b)?;
+                let checked = check_file_type(data, pos, &b)?;
+                jph = checked.jph;
+                if !checked.listed {
+                    w.push(Warning::InvalidBox {
+                        kind: FTYP,
+                        offset: pos,
+                    })?;
+                }
             }
             // The file type box must follow the signature box (T.800 I.2.2).
             if pos != SIGNATURE.len() {
@@ -585,6 +612,7 @@ pub(crate) fn read(
                 None => header_after(data, &b, jph, w)?,
             };
             places.codestream_whole = !b.cut && !b.to_end;
+            places.jp2c = pos;
             return Ok((b.contents, header, places));
         }
         if b.kind == JP2H && !b.cut {
@@ -906,6 +934,14 @@ pub(crate) fn check_against(
 ) -> Result<(), Error> {
     let size = (siz.x1.saturating_sub(siz.x0), siz.y1.saturating_sub(siz.y0));
     let components = siz.components.len();
+    // A JPH file's codestream box "shall contains a valid and complete
+    // HTJ2K codestream" (T.814 D.5), whose Rsiz sets bit 14 (A.2).
+    if h.jph && siz.rsiz & RSIZ_HT == 0 {
+        w.push(Warning::InvalidBox {
+            kind: JP2C,
+            offset: places.jp2c,
+        })?;
+    }
     // Each component's bits as BPC and BPCi give them: its precision less
     // 1, and its sign in the high bit. BPC is the components' bits where
     // they are all alike, and 255 where they differ, a bits per component
@@ -2730,14 +2766,66 @@ mod tests {
         let header = header_box(&[ihdr(3), boxed(b"colr", &SRGB)]);
         for (ftyp, jph) in [
             (&b"jph \0\0\0\0jph "[..], true),
+            (b"jph \0\0\0\0jph jp2 ", true),
             (b"abcd\0\0\0\0wxyzjph ", true),
-            (b"jph \0\0\0\0jp2 ", true),
             (b"jp2 \0\0\0\0jp2 ", false),
         ] {
             let f = file_of(&[boxed(b"ftyp", ftyp), header.clone(), boxed(b"jp2c", &cs)]);
             let h = strict(&f).jp2_header().cloned().unwrap();
             assert_eq!((h.jph, &*h.colour), (jph, &[Colour::SRGB][..]), "{ftyp:?}");
             assert_eq!(pixels(&f, crate::decode::PixelFormat::Rgb8), px, "{ftyp:?}");
+        }
+    }
+
+    /// A JP2 file "shall contain the value 'jp2\040' in one of the CLi
+    /// fields" (T.800 I.5.2), and of a JPH file "One CLi field shall be
+    /// equal to the value 'jph\040'" and the brand 'jph\040' (T.814 D.3);
+    /// its codestream box holds an HTJ2K codestream, whose Rsiz sets bit 14
+    /// (D.5, A.2). A file that breaks one is warned of (`InvalidBox`, of
+    /// the file type box or the codestream box) and refused in strict
+    /// mode, and read as its brands say. A file of another brand that
+    /// names JP2 or JPH among those it is compatible with is read without
+    /// a warning.
+    #[test]
+    fn a_file_type_box_lists_its_own_brand() {
+        let px = samples(3);
+        let (part1, ht) = (lossless(&px, 8, 3), lossless_ht(&px, 8, 3));
+        let header = header_box(&[ihdr(3), boxed(b"colr", &SRGB)]);
+        let file = |ftyp: &[u8], cs: &[u8]| {
+            file_of(&[boxed(b"ftyp", ftyp), header.clone(), boxed(b"jp2c", cs)])
+        };
+        let ftyp = Warning::InvalidBox {
+            kind: FTYP,
+            offset: SIGNATURE.len(),
+        };
+        // No list; a list without JP2; JP2 and JPH under JP2's brand; JPH
+        // under its own brand but not in the list.
+        for (types, cs, jph) in [
+            (&b"jp2 \0\0\0\0"[..], &part1, false),
+            (b"jp2 \0\0\0\0jpx ", &part1, false),
+            (b"jp2 \0\0\0\0jp2 jph ", &ht, true),
+            (b"jph \0\0\0\0jp2 ", &ht, true),
+        ] {
+            let f = file(types, cs);
+            assert_eq!(warned(&f), (vec![ftyp.clone()], true), "{types:?}");
+            let parsed = crate::Codestream::parse(&f, Mode::Lenient).unwrap();
+            assert_eq!(parsed.jp2_header().unwrap().jph, jph, "{types:?}");
+        }
+        // A JPH file of a Part 1 codestream.
+        let f = file(b"jph \0\0\0\0jph ", &part1);
+        let codestream = Warning::InvalidBox {
+            kind: JP2C,
+            offset: f.len() - part1.len() - 8,
+        };
+        assert_eq!(warned(&f), (vec![codestream], true));
+        // Files of other brands that JP2 and JPH readers read.
+        for types in [
+            &b"jpx \0\0\0\0jpx jp2 "[..],
+            b"abcd\0\0\0\0wxyzjph ",
+            b"jp2 \0\0\0\x07abcdjp2 ",
+        ] {
+            let jph = types.ends_with(b"jph ");
+            strict(&file(types, if jph { &ht } else { &part1 }));
         }
     }
 

@@ -613,6 +613,15 @@ In lenient mode:
   (T.814 D.2); and a component mapping box that gives direct use a
   palette column other than 0, or ends with part of an entry, which is
   not read (I.5.3.5). The channels are decoded as before.
+- **File type.** A file type box of the JP2 brand whose compatibility
+  list lacks JP2's, or holds JPH's, which goes only with the JPH brand,
+  and one of the JPH brand whose list lacks JPH's (I.5.2, T.814 D.3),
+  are `Warning::InvalidBox`; the file is read as its brands say, a file
+  that names JPH anywhere as a JPH file. So is the codestream box of a
+  JPH file whose codestream's Rsiz lacks bit 14, which makes it no HTJ2K
+  codestream (T.814 D.5 and A.2); it is decoded all the same. A file of
+  another brand that lists JP2 or JPH is read without a warning; so is a
+  JP2 file around an HTJ2K codestream, which T.800 I.5.4 leaves open.
 
 ## Refused in either mode
 

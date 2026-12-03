@@ -536,6 +536,13 @@ pub enum Warning {
     ///   components alone.
     /// - A JP2 header box after the codestream box cannot be read. The
     ///   decoder ignores it.
+    /// - The file type box of a JP2 brand lists no 'jp2\x20' among the
+    ///   brands it is compatible with, or lists 'jph\x20', which goes only
+    ///   with a JPH brand; or of a JPH brand lists no 'jph\x20' (T.800
+    ///   I.5.2, T.814 D.3). The file is read as its brands say.
+    /// - A JPH file's codestream is not an HTJ2K one: its Rsiz lacks bit
+    ///   14 (T.814 D.5 and A.2). The codestream box is named, and the
+    ///   codestream decoded.
     ///
     /// Definitions are read as supplied. Definitions for missing channels
     /// are ignored.

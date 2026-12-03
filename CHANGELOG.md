@@ -237,7 +237,10 @@ as written.
   bytes past its descriptions, a JPH file's colour channel without a
   colour specification (T.814 D.2), and channels past the colours
   without the box (`Warning::MissingBox`); and a component mapping box
-  to whole entries of PCOL 0 for direct use (I.5.3.5).
+  to whole entries of PCOL 0 for direct use (I.5.3.5). A file type box
+  whose compatibility list lacks its own brand's code, or of JP2's brand
+  lists JPH's (I.5.2, T.814 D.3), and a JPH file's codestream whose Rsiz
+  lacks bit 14 (T.814 D.5), are warned of too.
 - Vector kernels for SSE2 to AVX-512, NEON and WebAssembly simd128 through
   `fearless_simd`, chosen at run time, each giving what its scalar form
   gives bit for bit.
