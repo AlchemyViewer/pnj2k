@@ -29,11 +29,21 @@
 //! over, so the decoder holds nothing but the generic decoder's buffers.
 //!
 //! Damage T.814 gives no meaning to (a segment whose lengths are
-//! impossible, a VLC or MagSgn bit-stream that runs out, a magnitude too
-//! wide for the block's bit-planes) leaves the block's coefficients all
-//! zero, where no earlier set decodes. The other bit-streams it gives bits
-//! past their bytes, and those are no damage: the MEL bit-stream ones, and
-//! a refinement segment's two zeros (7.1.3, 7.1.5, 7.1.6).
+//! impossible, a VLC or MagSgn bit-stream that runs out) leaves the
+//! block's coefficients all zero, where no earlier set decodes, and so
+//! does a magnitude that reaches past the [`MAX_PLANES`] bit-planes a
+//! decoder holds, counted from the lowest it keeps. The other bit-streams
+//! it gives bits past their bytes, and those are no damage: the MEL
+//! bit-stream ones, and a refinement segment's two zeros (7.1.3, 7.1.5,
+//! 7.1.6).
+//!
+//! A cleanup pass's magnitudes may reach above the block's bit-planes,
+//! into its zero bit-planes: T.814 counts those among the bit-planes an HT
+//! set skips (S_blk, B.3) and gives them the magnitude's high bits (7.6),
+//! and T.803's HTJ2K codestreams, which count the planes above a block's
+//! first set with its zero bit-planes, have such magnitudes. Only bits
+//! above the sub-band's Mb, which 7.6 gives no place, are wrong, and the
+//! decoder, which is not told Mb, reads them as any.
 //!
 //! A block of more bit-planes than a magnitude holds keeps its
 //! [`MAX_PLANES`] most significant, as the generic decoder does. A cleanup

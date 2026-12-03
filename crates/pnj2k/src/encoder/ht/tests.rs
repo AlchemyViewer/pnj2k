@@ -1398,7 +1398,7 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
         })
         .collect();
     assert_eq!(decode(&segment), (Faults::default(), 18, expected));
-    // A magnitude of more bits than the block has planes is damage.
+    // A magnitude that reaches past the 62 bit-planes kept is damage.
     let over = wide_cleanup(&[(1 << 80, false), (1, false), (1, true), (2, false)]);
     let (faults, _, zeros) = decode(&over);
     assert!(faults.damaged);

@@ -461,13 +461,21 @@ In lenient mode:
   coefficients are all zero (`Warning::BadHtCodeBlock` either way): a
   cleanup segment too short or too long, or whose last two bytes give an
   impossible length for its MEL and VLC byte-streams; a VLC or MagSgn
-  bit-stream that runs out; a magnitude wider than the code-block's
-  bit-planes; or first bytes in passes that do not end with a cleanup
-  pass. T.814 gives such data no meaning, and what part of it decoded is
-  not kept. The MEL bit-stream reads ones past its bytes, and a
-  refinement segment's bit-streams zeros, as 7.1.3, 7.1.5 and 7.1.6 have
-  them, and neither is damage. A set that breaks a rule of T.814 that
-  leaves it decodable is decoded all the same, and warned of
+  bit-stream that runs out; or first bytes in passes that do not end
+  with a cleanup pass. T.814 gives such data no meaning, and what part of
+  it decoded is not kept. A magnitude that reaches past the 62 bit-planes
+  a decoder holds of a code-block, counted from the lowest it keeps, is
+  taken for damage too, though a conforming codestream reaches them where
+  Mb and a region-of-interest shift together pass 62. A cleanup magnitude
+  may reach into the code-block's zero bit-planes: T.814 counts them
+  among the bit-planes an HT set skips (S_blk, B.3) and gives them the
+  magnitude's high bits (7.6), as T.803's HTJ2K codestreams have them.
+  One past the sub-band's Mb, which 7.6 gives no bit, is not told apart
+  from those, and is decoded as its bits read. The MEL bit-stream reads
+  ones past its bytes, and a refinement segment's bit-streams zeros, as
+  7.1.3, 7.1.5 and 7.1.6 have them, and neither is damage. A set that
+  breaks a rule of T.814 that leaves it decodable is decoded all the
+  same, and warned of
   (`Warning::BadHtCodeBlock`): a refinement segment of 2047 bytes or
   more, or that ends with 0xFF, and a cleanup segment with 0xFF at byte
   Pcup-1 (7.1.1); a byte after one of 0xFF, with its stuffed bit set,

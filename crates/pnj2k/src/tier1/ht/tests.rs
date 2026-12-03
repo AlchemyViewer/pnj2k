@@ -1,12 +1,124 @@
-//! Which HT set a decoder takes of a code-block's contributions. The
-//! passes themselves are tested with the coder that makes them, in
-//! `encoder/ht/tests.rs`.
+//! Which HT set a decoder takes of a code-block's contributions, and what
+//! its cleanup pass's magnitudes may hold. The passes themselves are
+//! tested with the coder that makes them, in `encoder/ht/tests.rs`.
 
 use super::*;
-use crate::tile::NONE;
+use crate::encoder::block::Job;
+use crate::encoder::ht::{Coder, SET_VALUES, Sets};
+use crate::tile::{NONE, Orient};
+
+/// A small generator, the same on every run.
+pub(super) struct Rng(pub(super) u64);
+
+impl Rng {
+    pub(super) fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    pub(super) fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// Where a sample's sign lies, as the encoder takes it.
+pub(super) const NEGATIVE: u32 = 1 << 31;
+
+/// A block of `w` by `h` magnitudes of at most `bits` bits, the sign in
+/// bit 31, of which about one in `sparse` is not zero.
+pub(super) fn samples(rng: &mut Rng, w: usize, h: usize, bits: u32, sparse: u64) -> Vec<u32> {
+    (0..w * h)
+        .map(|_| {
+            if rng.below(sparse) != 0 {
+                return 0;
+            }
+            // Magnitudes of every width up to `bits`.
+            let width = 1 + rng.below(u64::from(bits)) as u32;
+            let m = (rng.next() as u32) & ((1 << width) - 1);
+            m | (rng.below(2) as u32) << 31
+        })
+        .collect()
+}
+
+/// The bit-planes the magnitudes of `data` take.
+pub(super) fn planes_of(data: &[u32]) -> u32 {
+    let or = data.iter().fold(0, |a, &m| a | m & !NEGATIVE);
+    32 - or.leading_zeros()
+}
+
+/// Codes `data`, a `w` by `h` block of `planes` bit-planes, as an HT set
+/// for each bit-plane, each with its refinement passes: the bytes, and
+/// [`SET_VALUES`] values for each set, where its segments lie.
+pub(super) fn code(
+    data: &[u32],
+    (w, h): (usize, usize),
+    planes: u32,
+    vcausal: bool,
+) -> (Vec<u8>, Vec<u32>) {
+    let job = Job {
+        data,
+        width: w,
+        height: h,
+        orient: Orient::Hh,
+        planes,
+        passes: 3 * planes - 2,
+        reversible: true,
+        frac: 0,
+        stop: 0.0,
+        weight: 1.0,
+        style: block_style::HT | if vcausal { block_style::VCAUSAL } else { 0 },
+    };
+    let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+    Coder::default().code(
+        &job,
+        false,
+        Sets::EVERY,
+        true,
+        &mut out,
+        &mut passes,
+        &mut sets,
+    );
+    (out, sets)
+}
+
+/// The coefficients `decoder` holds of the last block, `w` by `h`: a
+/// magnitude and whether it is negative for each, row after row.
+pub(super) fn coefficients(decoder: &Decoder, w: usize, h: usize) -> Vec<(u64, bool)> {
+    (0..w * h)
+        .map(|i| decoder.coefficient(i % w, i / w))
+        .collect()
+}
+
+/// Decodes `blk` with `decoder`, which tries the specialised decoder
+/// first, and with the generic decoder alone, holding the two to the same
+/// faults and coefficients: those, and whether the specialised decoder
+/// took it.
+pub(super) fn decode_both(
+    decoder: &mut Decoder,
+    generic: &mut Decoder,
+    data: &[u8],
+    blk: &Block<'_>,
+) -> (Faults, Vec<(u64, bool)>, bool) {
+    let (w, h) = (blk.width as usize, blk.height as usize);
+    let faults = decoder.decode(data, blk);
+    let got = coefficients(decoder, w, h);
+    assert_eq!(
+        generic.decode_ht_generic(data, blk),
+        faults,
+        "the faults of the two decoders"
+    );
+    assert_eq!(
+        coefficients(generic, w, h),
+        got,
+        "the coefficients of the two decoders"
+    );
+    (faults, got, decoder.fast_used())
+}
 
 /// Contributions of `(bytes, passes, begins a segment)` each.
-fn contributions(given: &[(u32, u16, bool)]) -> Vec<Contribution> {
+pub(super) fn contributions(given: &[(u32, u16, bool)]) -> Vec<Contribution> {
     let mut start = 0;
     given
         .iter()
@@ -129,4 +241,56 @@ fn the_set_before_one_is_found() {
     assert_eq!(find_set(&given, 2), Ok(Some(set(1, 1..2, 2..3, 2))));
     assert_eq!(find_set(&given, 1), Ok(None));
     assert_eq!(find_set(&given, 0), Ok(None));
+}
+
+/// A cleanup pass's magnitudes may reach above the code-block's
+/// bit-planes, into its zero bit-planes: T.814 counts those among the
+/// bit-planes an HT set skips (S_blk = P + P0 + S_skip, B.3) and gives
+/// them the magnitude's high bits (7.6), as T.803's HTJ2K codestreams
+/// have them. A block's last cleanup pass, taken as the first set of a
+/// block of fewer bit-planes, decodes to the magnitudes it codes, by both
+/// decoders and with no fault; only one that reaches past the 62
+/// bit-planes a decoder holds is damage.
+#[test]
+fn a_cleanup_magnitude_may_reach_into_the_zero_bit_planes() {
+    let (w, h) = (16, 12);
+    let mut data = samples(&mut Rng(7), w, h, 12, 1);
+    data[0] = 0xFFF;
+    let planes = planes_of(&data);
+    let (out, sets) = code(&data, (w, h), planes, false);
+    let last = &sets[SET_VALUES * (planes as usize - 1)..][..SET_VALUES];
+    let segment = &out[last[0] as usize..][..last[1] as usize];
+    let given = contributions(&[(last[1], 1, true)]);
+    let (mut decoder, mut generic) = (Decoder::default(), Decoder::default());
+    for block in [1, 2, 11, 12, 29, 30, 51, 52] {
+        let blk = Block {
+            width: w as u32,
+            height: h as u32,
+            orient: Orient::Hh,
+            style: block_style::HT,
+            planes: block,
+            contributions: &given,
+        };
+        let (faults, got, fast) = decode_both(&mut decoder, &mut generic, segment, &blk);
+        // The pass codes the block's top bit-plane, the magnitudes' lowest.
+        let plane = block - 1;
+        if plane + 13 > 63 {
+            // Twice the widest magnitude and its half bit take 13 bits.
+            assert!(faults.damaged, "a block of {block} bit-planes");
+            assert!(got.iter().all(|&(m, _)| m == 0));
+            continue;
+        }
+        assert_eq!(faults, Faults::default(), "a block of {block} bit-planes");
+        let expected: Vec<(u64, bool)> = data
+            .iter()
+            .map(|&s| match u64::from(s & !NEGATIVE) {
+                0 => (0, false),
+                m => ((2 * m + 1) << plane, s & NEGATIVE != 0),
+            })
+            .collect();
+        assert_eq!(got, expected, "a block of {block} bit-planes");
+        // The specialised decoder takes those whose magnitudes its rows
+        // hold, of 29 bit-planes.
+        assert_eq!(fast, plane + 13 <= 30, "a block of {block} bit-planes");
+    }
 }

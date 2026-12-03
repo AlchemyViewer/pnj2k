@@ -218,8 +218,10 @@ as written.
   passes and vertically causal contexts, and tile-components that hold
   Part 1's code-blocks among their HT ones; T.803's HTJ2K test
   codestreams decode within its limits. A damaged HT set gives way to
-  the last before it that decodes. JPH files are read, T.803's within
-  its reader test: `Jp2Header::jph`, `Colour::Parameterised`, which
+  the last before it that decodes. A cleanup magnitude may reach into
+  a code-block's zero bit-planes, which T.814 counts among those an HT
+  set skips, as T.803's codestreams have it. JPH files are read, T.803's
+  within its reader test: `Jp2Header::jph`, `Colour::Parameterised`, which
   `DecodeRequest::srgb` converts for H.273's standard dynamic range code
   points, and `ChannelDefinition::APPLICATION`.
   `Info::corresponding_profile` gives a CPF marker segment's profile,

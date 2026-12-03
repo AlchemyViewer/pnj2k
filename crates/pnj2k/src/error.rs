@@ -368,10 +368,12 @@ pub enum Warning {
     ///
     /// Its cleanup segment is too short or too long, or gives an impossible
     /// length for its MEL and VLC byte-streams; its VLC or MagSgn
-    /// bit-stream runs out; a magnitude is wider than the code-block's
-    /// bit-planes; or the passes that hold its first bytes do not end with
-    /// a cleanup pass. T.814 gives such data no meaning, and the
-    /// code-block's coefficients are all zero.
+    /// bit-stream runs out; or the passes that hold its first bytes do not
+    /// end with a cleanup pass. T.814 gives such data no meaning, and the
+    /// code-block's coefficients are all zero. So are they where a
+    /// magnitude reaches past the 62 bit-planes a decoder holds of a
+    /// code-block. One that reaches into its zero bit-planes is no damage:
+    /// T.814 7.6 gives those planes an HT set's magnitude bits.
     ///
     /// Or it breaks a rule of T.814 that leaves it decodable, and is
     /// decoded all the same: a refinement segment of 2047 bytes or more,
