@@ -3226,7 +3226,110 @@ fn rsiz_and_cap_declare_ht_code_blocks() {
     ));
 }
 
-/// A PRF marker segment gives the number of a profile Rsiz has no room
+/// An HTJ2K codestream's CAP marker segment says, in Ccap15, which sets of
+/// T.814 clause 8 it belongs to (T.814 A.3), and the coding styles its
+/// tile-components take, or its RGN marker segments, can show it does
+/// not: one where each code-block is an HT one (HTONLY, bits 14 and 15
+/// clear) has no tile-component whose SPcod or SPcoc has bit 6 clear; one
+/// where each tile-component's are of one kind (HTDECLARED, bit 15 alone)
+/// none of bit 7 set; one free of regions (RGNFREE, bit 12 clear) no RGN;
+/// and one whose HT code-blocks are reversible (HTREV, bit 5 clear) none
+/// of HT code-blocks and the irreversible transform. A COD or COC whose
+/// style no tile-component takes says nothing of them. Each set broken is
+/// warned of once, naming it, and strict mode refuses it.
+#[test]
+fn ccap15_is_held_to_the_tile_components_and_rgn_segments() {
+    fn slices(s: &[(u16, Vec<u8>)]) -> Vec<(u16, &[u8])> {
+        s.iter().map(|(c, b)| (*c, b.as_slice())).collect()
+    }
+    let cod = |style: u8, reversible: bool| {
+        let body = [0, 0, 0, 1, 0, 1, 4, 4, style, u8::from(reversible)];
+        (markers::COD, body.to_vec())
+    };
+    let coc_of = |c: u8, style: u8| (markers::COC, vec![c, 0, 1, 4, 4, style, 1]);
+    let coc = |style: u8| coc_of(1, style);
+    let rgn = (markers::RGN, vec![0, 0, 3]);
+    let expounded = vec![0x22, 0x40, 0, 0x48, 0, 0x48, 0, 0x50, 0];
+    let stream = |ccap15: u16, main: &[(u16, Vec<u8>)], header: &[(u16, Vec<u8>)]| {
+        let mut body = siz(8, 8, 8, 2);
+        body[..2].copy_from_slice(&RSIZ_HT.to_be_bytes());
+        let mut segments = vec![(markers::CAP, segments::cap_body(ccap15).to_vec())];
+        segments.extend_from_slice(main);
+        segments.push((markers::QCD, expounded.clone()));
+        codestream_of(&body, &slices(&segments), &slices(header))
+    };
+    let (ht, mixed, part_1) = (0x40, 0xC0, 0);
+    // What each declares, kept.
+    for (ccap15, main, header) in [
+        (0, vec![cod(ht, true)], vec![]),
+        (0, vec![cod(mixed, true)], vec![]),
+        (0x8000, vec![cod(ht, true), coc(part_1)], vec![]),
+        (0x8000, vec![cod(part_1, false), coc(ht)], vec![]),
+        (0xC000, vec![cod(mixed, true), coc(part_1)], vec![]),
+        (0x1000, vec![cod(ht, true), rgn.clone()], vec![]),
+        (0x0020, vec![cod(ht, false)], vec![]),
+        // Styles no tile-component takes: the main header's COD's, which
+        // a COC overrides for every component, as the transcoder writes
+        // T.803's p0_02, or the one tile's COD.
+        (0, vec![cod(part_1, false), coc_of(0, ht), coc(ht)], vec![]),
+        (
+            0x8000,
+            vec![cod(mixed, true), coc_of(0, ht), coc(part_1)],
+            vec![],
+        ),
+        (0, vec![cod(mixed, false)], vec![cod(ht, true)]),
+    ] {
+        strict(&stream(ccap15, &main, &header));
+    }
+    // And broken.
+    for (ccap15, main, header, broken) in [
+        (
+            0,
+            vec![cod(ht, true), coc(part_1)],
+            vec![],
+            &["HTONLY set"][..],
+        ),
+        (0, vec![cod(part_1, true), coc(ht)], vec![], &["HTONLY set"]),
+        (0, vec![cod(ht, true)], vec![coc(part_1)], &["HTONLY set"]),
+        (0x8000, vec![cod(mixed, true)], vec![], &["HTDECLARED set"]),
+        (
+            0x8000,
+            vec![cod(ht, true), coc(mixed)],
+            vec![],
+            &["HTDECLARED set"],
+        ),
+        (
+            0,
+            vec![cod(ht, true), rgn.clone()],
+            vec![],
+            &["RGNFREE set"],
+        ),
+        (0, vec![cod(ht, true)], vec![rgn.clone()], &["RGNFREE set"]),
+        (0, vec![cod(ht, false)], vec![], &["HTREV set"]),
+        (0, vec![cod(ht, true)], vec![cod(ht, false)], &["HTREV set"]),
+        (
+            0,
+            vec![cod(ht, false), coc(part_1), rgn.clone()],
+            vec![],
+            &["HTONLY set", "RGNFREE set", "HTREV set"],
+        ),
+    ] {
+        let b = stream(ccap15, &main, &header);
+        let cs = lenient(&b);
+        let warned: Vec<Warning> = broken
+            .iter()
+            .map(|&restriction| Warning::HtRestriction { restriction })
+            .collect();
+        assert_eq!(cs.warnings(), warned, "{ccap15:#06X}");
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(warned[0].clone()),
+            "{ccap15:#06X}"
+        );
+    }
+}
+
+// A PRF marker segment gives the number of a profile Rsiz has no room
 /// for, where Rsiz's twelve bits for one are all set, and a parse and a
 /// probe report it. Where Rsiz names a profile itself the segment has no
 /// place; one that holds no number says nothing, and of two the first

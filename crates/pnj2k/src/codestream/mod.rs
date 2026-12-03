@@ -53,8 +53,10 @@
 //!   one of the profile's restrictions (Table A.45) is warned of
 //!   ([`Warning::ProfileRestriction`]), once for each it breaks, and
 //!   decoded all the same. So is an HTJ2K codestream that breaks a
-//!   restriction of T.814 Annex A a parse can see, an RGN shift past 37
-//!   ([`Warning::HtRestriction`]).
+//!   restriction of T.814 Annex A a parse can see: an RGN shift past 37,
+//!   or a set its CAP marker segment says it belongs to and its
+//!   tile-components' coding styles or its RGN marker segments show it
+//!   does not ([`Warning::HtRestriction`]).
 //! - A PPM marker segment that ends inside a tile-part's Nppm, which A.7.4
 //!   does not allow, is read across ([`Warning::PackedHeaderSplit`]); one
 //!   that ends inside a packet header is found as the packets are read.
@@ -1886,7 +1888,8 @@ impl<'a> Parser<'a> {
         };
         profile::check(&parsed, &mut self.w)?;
         if self.ht || siz.rsiz & segments::RSIZ_HT != 0 {
-            profile::check_ht(&parsed, &mut self.w)?;
+            let ccap15 = self.cap.and_then(|cap| cap.ccap15);
+            profile::check_ht(&parsed, ccap15, &mut self.w)?;
         }
         Ok(Rest {
             tiles,

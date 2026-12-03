@@ -229,6 +229,14 @@ as written.
   codestream whose Rsiz sets bit 14, which says it holds a CAP marker
   segment, and holds none (`Warning::InvalidSegment`, naming SIZ); strict
   mode fails on either.
+- An HTJ2K codestream is held to what its CAP marker segment's Ccap15
+  says of it (T.814 A.3.2, A.3.4, A.3.6): a tile-component without HT
+  code-blocks where it declares every code-block an HT one (HTONLY), one
+  of code-blocks of either kind where it declares each tile-component's
+  of one kind (HTDECLARED), an RGN marker segment where it declares none
+  (RGNFREE), or a tile-component of HT code-blocks and the irreversible
+  transform where it declares them reversible alone (HTREV) is warned of
+  (`Warning::HtRestriction`, naming the set), which strict mode fails on.
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or

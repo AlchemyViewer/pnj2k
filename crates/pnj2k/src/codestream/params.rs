@@ -181,6 +181,21 @@ impl CompList {
         self.min_levels
     }
 
+    /// The components the list names, in order, with their parameters.
+    pub(crate) fn named(&self) -> &[(u16, CompParams)] {
+        &self.named
+    }
+
+    /// What the components the list does not name take: parameters of its
+    /// own (`Ok`), or those the main header's list, given (`Err`), has for
+    /// each.
+    pub(crate) fn others(&self) -> Result<&CompParams, &CompList> {
+        match &self.others {
+            Others::Same(p) => Ok(p),
+            Others::Main(main) => Err(main),
+        }
+    }
+
     /// The list of every component's parameters in turn, as an encoder
     /// lays its tiles out: the first component's taken by the rest that
     /// share them.

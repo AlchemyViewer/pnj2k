@@ -483,9 +483,16 @@ pub enum Warning {
     /// It is one: SIZ's Rsiz declares it (bit 14), or a COD or COC marker
     /// segment gives HT code-blocks. It is decoded all the same.
     HtRestriction {
-        /// The restriction broken, named by the marker segment Annex A
-        /// restricts: "RGN marker segment", whose shift (SPrgn) is at most
-        /// 37 (A.5).
+        /// The restriction broken: "RGN marker segment", whose shift
+        /// (SPrgn) is at most 37 (A.5); or the set of T.814 clause 8 its
+        /// CAP marker segment's Ccap15 says the codestream belongs to, and
+        /// the coding style a tile-component takes, or an RGN marker
+        /// segment, shows it does not (A.3): "HTONLY set" (bits 14 and 15
+        /// clear, and a tile-component whose SPcod or SPcoc has bit 6
+        /// clear, of no HT code-block), "HTDECLARED set" (bit 15 alone, and
+        /// one of bit 7 set), "RGNFREE set" (bit 12 clear, and an RGN
+        /// marker segment) or "HTREV set" (bit 5 clear, and one of HT
+        /// code-blocks and the irreversible transform).
         restriction: &'static str,
     },
     /// A box a JP2 file must hold is missing (T.800 I.2.2 and I.5).

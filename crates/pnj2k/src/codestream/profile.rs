@@ -1,6 +1,7 @@
 //! Checks Profile 0 and Profile 1 restrictions after parsing. See SIZ's
 //! Rsiz field in T.800 A.10 and Table A.45. And the restrictions T.814
-//! Annex A places on an HTJ2K codestream that a parse can see.
+//! Annex A places on an HTJ2K codestream that a parse can see, its CAP
+//! marker segment's declarations among them.
 //!
 //! Each broken restriction produces one warning named after its table row.
 //! Checks use the original header segments and, when needed, tile geometry.
@@ -13,11 +14,11 @@
 //! so no tile has more precincts than tile 0. Separate warnings cover any
 //! violation of those assumptions.
 
-use super::params::CodingParams;
+use super::params::{CodingParams, CompList};
 use super::segments::{CodingStyle, block_style};
 use super::{Siz, Tile};
 use crate::error::Warnings;
-use crate::tile::{TileParams, component_rect, precinct_counts, rect_at_level};
+use crate::tile::{CompParams, TileParams, component_rect, precinct_counts, rect_at_level};
 use crate::{Error, Warning};
 
 /// What the checks read of a parse.
@@ -48,6 +49,55 @@ impl Parsed<'_> {
             let cod = h.cod.as_ref().map(|c| &c.style);
             cod.into_iter().chain(h.coc.iter().map(|(_, s)| s))
         })
+    }
+
+    /// Whether `f` takes the coding style of any tile-component, as T.800's
+    /// precedence gives it (A.6.1, A.6.2).
+    ///
+    /// It looks at each set of parameters the parse holds, not at each
+    /// tile-component, of which there may be a billion: those of a tile
+    /// whose headers change them, and the main header's that a tile takes.
+    /// A tile takes the main header's for every component where its
+    /// headers change none, and otherwise for those its own list leaves to
+    /// the main header's.
+    fn any_tile_style(&self, f: impl Fn(&CodingStyle) -> bool) -> bool {
+        let takes = |p: &CompParams| f(&p.style);
+        let lists = || {
+            let own = self.tiles.iter().flatten().filter_map(|t| t.own.as_ref());
+            own.map(|p| &p.comps)
+        };
+        let gives_rest = |l: &CompList| l.named().len() < l.len() && l.others().is_ok_and(takes);
+        if lists().any(|l| l.named().iter().any(|(_, p)| takes(p)) || gives_rest(l)) {
+            return true;
+        }
+        let main = match self.main_params.comps.others() {
+            Err(main) => main,
+            Ok(_) => &self.main_params.comps,
+        };
+        // The components no tile takes from the main header's list: those
+        // every list that leaves some to it names, and none where a tile
+        // has no list of its own.
+        let whole = |t: &Option<Box<Tile>>| t.as_deref().is_none_or(|t| t.own.is_none());
+        let kept: Vec<u16> = if self.tiles.iter().any(whole) {
+            Vec::new()
+        } else {
+            let mut leaving = lists().filter(|l| l.others().is_err());
+            let Some(first) = leaving.next() else {
+                return false;
+            };
+            let mut kept: Vec<u16> = first.named().iter().map(|&(c, _)| c).collect();
+            for l in leaving {
+                kept.retain(|c| l.named().binary_search_by_key(c, |&(n, _)| n).is_ok());
+            }
+            kept
+        };
+        let is_kept = |c: &u16| kept.binary_search(c).is_ok();
+        let named = main.named();
+        let both = named.iter().filter(|(c, _)| is_kept(c)).count();
+        // Whether a component that neither keeps nor names takes the rest.
+        let rest_taken = kept.len() + named.len() - both < main.len();
+        named.iter().any(|(c, p)| !is_kept(c) && takes(p))
+            || rest_taken && main.others().is_ok_and(takes)
     }
 
     /// Tile `t`'s coding parameters.
@@ -84,14 +134,48 @@ pub(super) fn check(p: &Parsed<'_>, w: &mut Warnings) -> Result<(), Error> {
 
 /// Warns of each restriction T.814 Annex A places on an HTJ2K codestream
 /// that `p`, one, breaks, once: an RGN marker segment's shift past 37
-/// (A.5), where Part 1 allows 255.
-pub(super) fn check_ht(p: &Parsed<'_>, w: &mut Warnings) -> Result<(), Error> {
-    if shift_over_37(p) {
-        w.push(Warning::HtRestriction {
-            restriction: "RGN marker segment",
-        })?;
+/// (A.5), where Part 1 allows 255; and, where its CAP marker segment
+/// gives Part 15's capabilities, `ccap15`, each set of T.814 clause 8 they
+/// say the codestream belongs to and its tile-components' coding styles
+/// or its RGN marker segments show it does not (A.3.2, A.3.4, A.3.6).
+pub(super) fn check_ht(p: &Parsed<'_>, ccap15: Option<u16>, w: &mut Warnings) -> Result<(), Error> {
+    let shift = shift_over_37(p).then_some("RGN marker segment");
+    let sets = ccap15.map_or([None; 4], |c| sets_left(p, c));
+    for restriction in std::iter::once(shift).chain(sets).flatten() {
+        w.push(Warning::HtRestriction { restriction })?;
     }
     Ok(())
+}
+
+/// The sets of T.814 clause 8 that Part 15's capabilities `ccap15` say a
+/// codestream belongs to (A.3) and that `p`, one, shows it does not, in
+/// the order of A.3's clauses.
+///
+/// The sets of code-blocks are those of tile-components, so they are
+/// held to the coding style each tile-component takes, not to every COD
+/// or COC marker segment: a main header's COD of the irreversible
+/// transform whose every component a COC gives the reversible one, as
+/// the transcoder writes T.803's p0_02, signals it for no tile-component.
+fn sets_left(p: &Parsed<'_>, ccap15: u16) -> [Option<&'static str>; 4] {
+    let ht = |s: &CodingStyle| s.block_style & block_style::HT != 0;
+    let mixed = |s: &CodingStyle| s.block_style & block_style::MIXED != 0;
+    [
+        // A.3.2: bits 14 and 15 clear, every code-block an HT one (HTONLY),
+        // as none of a tile-component whose SPcod or SPcoc has bit 6 clear
+        // is (A.4). Bits 6 and 7 both set leave the kind to each
+        // code-block, which may make every one an HT one (A.3.2's NOTE).
+        (ccap15 >> 14 == 0 && p.any_tile_style(|s| !ht(s))).then_some("HTONLY set"),
+        // Bit 15 alone: each tile-component's code-blocks of one kind
+        // (HTDECLARED), so that no SPcod or SPcoc sets bit 7.
+        (ccap15 >> 14 == 0b10 && p.any_tile_style(mixed)).then_some("HTDECLARED set"),
+        // A.3.4: bit 12 clear, no RGN marker segment (RGNFREE).
+        (ccap15 & 1 << 12 == 0 && p.headers().any(|h| !h.rgn.is_empty())).then_some("RGNFREE set"),
+        // A.3.6: bit 5 clear, HT code-blocks with reversible transforms
+        // alone (HTREV): a tile-component of the irreversible transform
+        // has bit 6 of its SPcod or SPcoc clear.
+        (ccap15 & 1 << 5 == 0 && p.any_tile_style(|s| ht(s) && !s.reversible))
+            .then_some("HTREV set"),
+    ]
 }
 
 /// Whether the image is one tile.

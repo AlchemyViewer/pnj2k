@@ -523,9 +523,16 @@ In lenient mode:
   (`Warning::HtNotDeclared`), and so is an HTJ2K codestream whose RGN
   marker segment gives a shift past 37, which T.814 A.5 does not allow
   where Part 1 allows 255 (`Warning::HtRestriction`, which names the
-  segment). A CPF marker segment's corresponding
-  profile is reported (`Info::corresponding_profile`) and the codestream
-  not held to it.
+  segment), and one whose CAP marker segment's Ccap15 says it belongs to
+  a set of T.814 clause 8 that it does not (A.3.2, A.3.4, A.3.6; the
+  warning names the set): HTONLY, where a tile-component takes an SPcod
+  or SPcoc of bit 6 clear; HTDECLARED, where one takes one of bit 7 set;
+  RGNFREE, where an RGN marker segment is present; HTREV, where one takes
+  HT code-blocks and the irreversible transform. The coding style a
+  tile-component takes, under A.6's precedence, is what counts: a COD
+  whose every component a COC overrides says nothing of them. A CPF marker segment's
+  corresponding profile is reported (`Info::corresponding_profile`) and
+  the codestream not held to it.
 - **Tile-components of both kinds of code-block** (code-block style bits
   6 and 7, T.814 Table A.4). A code-block's first codeword segment that
   holds bytes tells its kind: an HT code-block's ends with a cleanup pass
