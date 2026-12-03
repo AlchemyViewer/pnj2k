@@ -36,7 +36,7 @@ pub(super) struct Seg {
 }
 
 /// A tile-part as the data holds it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct PartIn {
     pub(super) tile: u16,
     /// Its SOT marker segment.
@@ -79,16 +79,20 @@ fn invalid(what: &'static str, offset: usize) -> Error {
     Error::Invalid { what, offset }
 }
 
-/// The marker segments from `pos` up to a marker of `stop`; `None` where
-/// the data ends first.
-fn segments(d: &[u8], mut pos: usize, stop: &[u16]) -> Result<Option<(Vec<Seg>, usize)>, Error> {
-    let mut segs = Vec::new();
+/// The marker segments from `pos` up to a marker of `stop`, onto `segs`,
+/// and where they end; `None` where the data ends first.
+fn segments(
+    d: &[u8],
+    mut pos: usize,
+    stop: &[u16],
+    segs: &mut Vec<Seg>,
+) -> Result<Option<usize>, Error> {
     loop {
         let Some(m) = u16_at(d, pos) else {
             return Ok(None);
         };
         if stop.contains(&m) {
-            return Ok(Some((segs, pos)));
+            return Ok(Some(pos));
         }
         if m < 0xFF30 {
             return Err(invalid("marker", pos));
@@ -116,36 +120,42 @@ fn segments(d: &[u8], mut pos: usize, stop: &[u16]) -> Result<Option<(Vec<Seg>, 
 }
 
 /// Finds the main header's segments and each tile-part whose header the
-/// data holds whole. A parse has checked the headers: what is found here
-/// is where they lie.
-pub(super) fn scan(d: &[u8]) -> Result<Scan, Error> {
-    let (main, mut pos) = segments(d, 0, &[SOT, EOC])?.ok_or(Error::Truncated)?;
-    let mut parts = Vec::new();
+/// data holds whole, into `scan`, whose lists it takes again. A parse has
+/// checked the headers: what is found here is where they lie.
+pub(super) fn scan(d: &[u8], scan: &mut Scan) -> Result<(), Error> {
+    scan.main.clear();
+    let mut pos = segments(d, 0, &[SOT, EOC], &mut scan.main)?.ok_or(Error::Truncated)?;
+    let mut n = 0;
     while u16_at(d, pos) == Some(SOT) {
         let (Some(tile), Some(psot), Some(&counted)) =
             (u16_at(d, pos + 4), u32_at(d, pos + 6), d.get(pos + 11))
         else {
             break;
         };
-        let Some((header, sod)) = segments(d, pos + 12, &[SOD])? else {
+        if scan.parts.len() == n {
+            scan.parts.push(PartIn::default());
+        }
+        let part = &mut scan.parts[n];
+        part.header.clear();
+        let Some(sod) = segments(d, pos + 12, &[SOD], &mut part.header)? else {
             break;
         };
-        parts.push(PartIn {
-            tile,
-            sot: pos..pos + 12,
-            header,
-            counted: counted != 0,
-        });
+        part.tile = tile;
+        part.sot = pos..pos + 12;
+        part.counted = counted != 0;
+        n += 1;
         if psot == 0 {
             break;
         }
         let end = pos + psot as usize;
         if end < sod + 2 {
+            scan.parts.truncate(n);
             return Err(invalid("Psot", pos));
         }
         pos = end;
     }
-    Ok(Scan { main, parts })
+    scan.parts.truncate(n);
+    Ok(())
 }
 
 /// What a tile-part of the output holds beyond its header: its packets'
@@ -162,6 +172,17 @@ pub(super) struct PartOut {
     pub(super) body: Vec<u8>,
     /// Each packet's length as PLT and PLM give it.
     pub(super) lens: Vec<u32>,
+}
+
+impl PartOut {
+    /// Empties it for the input's tile-part `part`, keeping its buffers.
+    pub(super) fn clear(&mut self, part: usize) {
+        self.part = part;
+        self.heads.clear();
+        self.head_lens.clear();
+        self.body.clear();
+        self.lens.clear();
+    }
 }
 
 /// What the output's headers say that the input's do not.
@@ -190,6 +211,22 @@ fn put_segment(out: &mut Vec<u8>, marker: u16, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
+/// Begins a marker segment of `marker` at the end of `out`, its length to
+/// be given by [`end_segment`]: where it begins.
+fn begin_segment(out: &mut Vec<u8>, marker: u16) -> usize {
+    let at = out.len();
+    out.extend_from_slice(&marker.to_be_bytes());
+    out.extend_from_slice(&[0, 0]);
+    at
+}
+
+/// Ends the marker segment that begins at `at`, the rest of `out`: its
+/// length.
+fn end_segment(out: &mut [u8], at: usize) {
+    let len = (out.len() - at - 2) as u16;
+    out[at + 2..at + 4].copy_from_slice(&len.to_be_bytes());
+}
+
 /// A packet length as PLT and PLM give it (Table A.36): seven bits a byte,
 /// the most significant first, each byte but the last with its top bit set.
 pub(super) fn length_bytes(len: u32, out: &mut Vec<u8>) {
@@ -204,45 +241,79 @@ pub(super) fn length_bytes(len: u32, out: &mut Vec<u8>) {
 /// PPT marker segment holds: Lxxx counts itself and the index.
 const MOST: usize = 65_535 - 3;
 
+/// Units of a series of marker segments ([`put_series`]), one after
+/// another, each a packet's length or header that one segment holds whole.
+#[derive(Debug, Default)]
+struct Units {
+    bytes: Vec<u8>,
+    /// Where each ends in `bytes`.
+    ends: Vec<usize>,
+}
+
+impl Units {
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+
+    /// Ends the unit whose bytes were put since the last ended.
+    fn end(&mut self) {
+        self.ends.push(self.bytes.len());
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let unit = &self.bytes[start..end];
+            start = end;
+            unit
+        })
+    }
+}
+
 /// Writes `units` as a series of marker segments of `marker`, each its
 /// index and then whole units, as many as fit (A.7.2 to A.7.5: each ends
 /// with a whole packet length or header).
-fn put_series(out: &mut Vec<u8>, marker: u16, units: &[Vec<u8>]) -> Result<(), Error> {
+fn put_series(out: &mut Vec<u8>, marker: u16, units: &Units) -> Result<(), Error> {
     // No units, as a tile-part of no packets has, take no segment: one of
     // an index alone is shorter than the least Lplt and Lppt allow.
-    if units.is_empty() {
+    if units.ends.is_empty() {
         return Ok(());
     }
-    let mut body: Vec<u8> = vec![0];
-    let mut index = 0u32;
-    for u in units {
+    let mut index = 0u8;
+    let mut at = begin_segment(out, marker);
+    out.push(index);
+    let mut held = 0;
+    for u in units.iter() {
         if u.len() > MOST {
             return Err(Error::Unsupported(
                 "a packet header longer than a marker segment holds",
             ));
         }
-        if body.len() - 1 + u.len() > MOST {
-            put_segment(out, marker, &body);
-            index += 1;
-            if index > 255 {
-                return Err(Error::Unsupported(
-                    "packet lengths or headers past 256 marker segments",
-                ));
-            }
-            body.clear();
-            body.push(index as u8);
+        if held + u.len() > MOST {
+            end_segment(out, at);
+            index = index.checked_add(1).ok_or(Error::Unsupported(
+                "packet lengths or headers past 256 marker segments",
+            ))?;
+            at = begin_segment(out, marker);
+            out.push(index);
+            held = 0;
         }
-        body.extend_from_slice(u);
+        out.extend_from_slice(u);
+        held += u.len();
     }
-    put_segment(out, marker, &body);
+    end_segment(out, at);
     Ok(())
 }
 
-/// A COD or COC segment for HT code-blocks: its code-block style 0x40 with
-/// the input's vertically causal flag, the others meaningless to HT
-/// code-blocks (T.814 Table A.3); and COD's layer count as `layers` says.
-fn patch_coding_style(seg: &[u8], marker: u16, h: &Header) -> Vec<u8> {
-    let mut s = seg.to_vec();
+/// Puts a COD or COC segment for HT code-blocks: its code-block style
+/// 0x40 with the input's vertically causal flag, the others meaningless
+/// to HT code-blocks (T.814 Table A.3); and COD's layer count as `layers`
+/// says.
+fn put_coding_style(out: &mut Vec<u8>, seg: &[u8], marker: u16, h: &Header) {
+    let s = out.len();
+    out.extend_from_slice(seg);
+    let s = &mut out[s..];
     let at = if marker == COD {
         let layers = u16::from_be_bytes([s[6], s[7]]);
         s[6..8].copy_from_slice(&h.layers(layers).to_be_bytes());
@@ -252,13 +323,14 @@ fn patch_coding_style(seg: &[u8], marker: u16, h: &Header) -> Vec<u8> {
         4 + if h.wide { 2 } else { 1 } + 1 + 3
     };
     s[at] = (s[at] & block_style::VCAUSAL) | block_style::HT;
-    s
 }
 
-/// A POC segment whose progressions end at no more layers than the output
-/// has.
-fn patch_poc(seg: &[u8], h: &Header) -> Vec<u8> {
-    let mut s = seg.to_vec();
+/// Puts a POC segment whose progressions end at no more layers than the
+/// output has.
+fn put_poc(out: &mut Vec<u8>, seg: &[u8], h: &Header) {
+    let s = out.len();
+    out.extend_from_slice(seg);
+    let s = &mut out[s..];
     let c = if h.wide { 2 } else { 1 };
     let entry = 1 + c + 2 + 1 + c + 1;
     let mut at = 4;
@@ -269,7 +341,6 @@ fn patch_poc(seg: &[u8], h: &Header) -> Vec<u8> {
         s[lye..lye + 2].copy_from_slice(&layers.min(most).max(1).to_be_bytes());
         at += entry;
     }
-    s
 }
 
 /// The PRF marker segment's profile number (T.800 A.5.3), where the main
@@ -295,6 +366,23 @@ pub(super) fn corresponding_profile(d: &[u8], scan: &Scan, rsiz: u16) -> u32 {
     }
 }
 
+/// What writing the output's marker segments keeps from transcode to
+/// transcode, so that it takes no allocation where the codestreams are
+/// alike.
+#[derive(Debug, Default)]
+pub(super) struct Scratch {
+    /// Each output tile-part's header, one after another, and where each
+    /// ends.
+    headers: Vec<u8>,
+    header_ends: Vec<usize>,
+    /// Each output tile-part's length and its index in its tile.
+    psots: Vec<u32>,
+    tparts: Vec<u8>,
+    /// Each tile's tile-parts in the output, by tile.
+    counts: Vec<u32>,
+    units: Units,
+}
+
 /// Writes the output: the input's headers with the changes `h` and `parts`
 /// call for, each tile-part's packets, and EOC.
 pub(super) fn write(
@@ -302,103 +390,103 @@ pub(super) fn write(
     scan: &Scan,
     parts: &[PartOut],
     h: &Header,
+    s: &mut Scratch,
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
     // Each output tile-part's header, its index in its tile, and its
     // length.
-    let mut headers: Vec<Vec<u8>> = Vec::with_capacity(parts.len());
-    let mut psots: Vec<u32> = Vec::with_capacity(parts.len());
-    let mut tparts: Vec<u8> = Vec::with_capacity(parts.len());
-    let mut per_tile: std::collections::HashMap<u16, u8> = std::collections::HashMap::new();
+    s.headers.clear();
+    s.header_ends.clear();
+    s.psots.clear();
+    s.tparts.clear();
+    s.counts.clear();
     for p in parts {
         let input = &scan.parts[p.part];
-        let k = per_tile.entry(input.tile).or_insert(0);
-        tparts.push(*k);
-        *k = k.wrapping_add(1);
-        let mut hdr = Vec::new();
+        let tile = usize::from(input.tile);
+        if s.counts.len() <= tile {
+            s.counts.resize(tile + 1, 0);
+        }
+        s.tparts.push(s.counts[tile] as u8);
+        s.counts[tile] += 1;
+        let start = s.headers.len();
         let (mut plt, mut ppt) = (false, false);
-        for s in &input.header {
-            let seg = &d[s.at.clone()];
-            match s.marker {
-                COD | COC => hdr.extend_from_slice(&patch_coding_style(seg, s.marker, h)),
-                POC => hdr.extend_from_slice(&patch_poc(seg, h)),
+        for seg in &input.header {
+            let bytes = &d[seg.at.clone()];
+            match seg.marker {
+                COD | COC => put_coding_style(&mut s.headers, bytes, seg.marker, h),
+                POC => put_poc(&mut s.headers, bytes, h),
                 PLT => plt = true,
                 PPT => ppt = true,
-                _ => hdr.extend_from_slice(seg),
+                _ => s.headers.extend_from_slice(bytes),
             }
         }
         if plt {
-            let units: Vec<Vec<u8>> = p
-                .lens
-                .iter()
-                .map(|&l| {
-                    let mut u = Vec::new();
-                    length_bytes(l, &mut u);
-                    u
-                })
-                .collect();
-            put_series(&mut hdr, PLT, &units)?;
+            s.units.clear();
+            for &l in &p.lens {
+                length_bytes(l, &mut s.units.bytes);
+                s.units.end();
+            }
+            put_series(&mut s.headers, PLT, &s.units)?;
         }
         if ppt {
-            put_series(&mut hdr, PPT, &header_units(&p.heads, &p.head_lens, None))?;
+            header_units(&p.heads, &p.head_lens, None, &mut s.units);
+            put_series(&mut s.headers, PPT, &s.units)?;
         }
-        let psot = 12 + hdr.len() + 2 + p.body.len();
-        psots.push(
+        let psot = 12 + s.headers.len() - start + 2 + p.body.len();
+        s.psots.push(
             u32::try_from(psot)
                 .map_err(|_| Error::Unsupported("a tile-part longer than Psot can say"))?,
         );
-        headers.push(hdr);
+        s.header_ends.push(s.headers.len());
     }
 
     let (mut tlm, mut plm, mut ppm) = (false, false, false);
-    for s in &scan.main {
-        let seg = &d[s.at.clone()];
-        match s.marker {
+    for seg in &scan.main {
+        let bytes = &d[seg.at.clone()];
+        match seg.marker {
             SIZ => {
-                let mut siz = seg.to_vec();
-                let rsiz = u16::from_be_bytes([siz[4], siz[5]]);
+                let at = out.len();
+                out.extend_from_slice(bytes);
+                let rsiz = u16::from_be_bytes([out[at + 4], out[at + 5]]);
                 // Part 15 in Rsiz, a Part 2 flag kept; the Part 1
                 // profile, where one is named, goes to CPF.
-                siz[4..6].copy_from_slice(&((rsiz & 0x8000) | 0x4000).to_be_bytes());
-                out.extend_from_slice(&siz);
+                out[at + 4..at + 6].copy_from_slice(&((rsiz & 0x8000) | 0x4000).to_be_bytes());
                 put_segment(out, CAP, &cap_body(h.ccap15));
                 if let Some(num) = h.cpf {
                     put_segment(out, CPF, &cpf_body(num));
                 }
             }
-            COD | COC => out.extend_from_slice(&patch_coding_style(seg, s.marker, h)),
-            POC => out.extend_from_slice(&patch_poc(seg, h)),
+            COD | COC => put_coding_style(out, bytes, seg.marker, h),
+            POC => put_poc(out, bytes, h),
             TLM if !std::mem::replace(&mut tlm, true) => {
-                write_tlm(out, seg[5] >> 4 & 3, scan, parts, &psots)?;
+                write_tlm(out, bytes[5] >> 4 & 3, scan, parts, &s.psots)?;
             }
-            PLM if !std::mem::replace(&mut plm, true) => write_plm(out, parts)?,
+            PLM if !std::mem::replace(&mut plm, true) => write_plm(out, parts, &mut s.units)?,
             PPM if !std::mem::replace(&mut ppm, true) => {
-                let mut units = Vec::new();
+                s.units.clear();
                 for p in parts {
-                    units.extend(header_units(&p.heads, &p.head_lens, Some(p.heads.len())));
+                    let nppm = p.heads.len();
+                    append_header_units(&p.heads, &p.head_lens, Some(nppm), &mut s.units);
                 }
-                put_series(out, PPM, &units)?;
+                put_series(out, PPM, &s.units)?;
             }
             TLM | PLM | PPM => {}
-            _ => out.extend_from_slice(seg),
+            _ => out.extend_from_slice(bytes),
         }
     }
-    let count = |tile: u16| {
-        parts
-            .iter()
-            .filter(|p| scan.parts[p.part].tile == tile)
-            .count()
-    };
+    let mut start = 0;
     for (i, p) in parts.iter().enumerate() {
         let input = &scan.parts[p.part];
-        let mut sot = d[input.sot.clone()].to_vec();
-        sot[6..10].copy_from_slice(&psots[i].to_be_bytes());
-        sot[10] = tparts[i];
+        let at = out.len();
+        out.extend_from_slice(&d[input.sot.clone()]);
+        out[at + 6..at + 10].copy_from_slice(&s.psots[i].to_be_bytes());
+        out[at + 10] = s.tparts[i];
         if input.counted {
-            sot[11] = u8::try_from(count(input.tile)).unwrap_or(0);
+            out[at + 11] = u8::try_from(s.counts[usize::from(input.tile)]).unwrap_or(0);
         }
-        out.extend_from_slice(&sot);
-        out.extend_from_slice(&headers[i]);
+        let end = s.header_ends[i];
+        out.extend_from_slice(&s.headers[start..end]);
+        start = end;
         out.extend_from_slice(&SOD.to_be_bytes());
         out.extend_from_slice(&p.body);
     }
@@ -406,21 +494,29 @@ pub(super) fn write(
     Ok(())
 }
 
+/// A tile-part's packet headers as the units of a PPT series, each whole,
+/// into `units`.
+fn header_units(heads: &[u8], lens: &[u32], nppm: Option<usize>, units: &mut Units) {
+    units.clear();
+    append_header_units(heads, lens, nppm, units);
+}
+
 /// A tile-part's packet headers as units of a PPM or PPT series, each
-/// whole; for PPM, its Nppm before the first.
-fn header_units(heads: &[u8], lens: &[u32], nppm: Option<usize>) -> Vec<Vec<u8>> {
-    let mut units = Vec::with_capacity(lens.len().max(1));
-    let mut first = nppm.map(|n| (n as u32).to_be_bytes().to_vec());
+/// whole, onto `units`; for PPM, its Nppm before the first.
+fn append_header_units(heads: &[u8], lens: &[u32], nppm: Option<usize>, units: &mut Units) {
+    if let Some(n) = nppm {
+        units.bytes.extend_from_slice(&(n as u32).to_be_bytes());
+    }
     let mut at = 0usize;
     for &l in lens {
-        let mut u = first.take().unwrap_or_default();
-        u.extend_from_slice(&heads[at..at + l as usize]);
+        units.bytes.extend_from_slice(&heads[at..at + l as usize]);
+        units.end();
         at += l as usize;
-        units.push(u);
     }
     // A tile-part of no packets has its Nppm of 0 alone.
-    units.extend(first);
-    units
+    if nppm.is_some() && lens.is_empty() {
+        units.end();
+    }
 }
 
 /// TLM over the output's tile-parts: Ttlm of the input's width where it
@@ -432,27 +528,32 @@ fn write_tlm(
     parts: &[PartOut],
     psots: &[u32],
 ) -> Result<(), Error> {
-    let tiles: Vec<u16> = parts.iter().map(|p| scan.parts[p.part].tile).collect();
-    let in_order = tiles.iter().enumerate().all(|(i, &t)| usize::from(t) == i);
+    let tile = |i: usize| scan.parts[parts[i].part].tile;
+    let in_order = (0..parts.len()).all(|i| usize::from(tile(i)) == i);
     let st = match st {
         0 if in_order => 0,
-        0 | 1 if tiles.iter().all(|&t| t < 255) => 1,
+        0 | 1 if (0..parts.len()).all(|i| tile(i) < 255) => 1,
         _ => 2,
     };
-    let per = (65_535 - 4) / (usize::from(st) + 4);
-    for (z, chunk) in tiles.chunks(per.max(1)).enumerate() {
-        let z = u8::try_from(z)
+    let per = ((65_535 - 4) / (usize::from(st) + 4)).max(1);
+    let mut first = 0;
+    while first < parts.len() {
+        let z = u8::try_from(first / per)
             .map_err(|_| Error::Unsupported("tile-part lengths past 256 TLM segments"))?;
-        let mut body = vec![z, st << 4 | 1 << 6];
-        for (k, &t) in chunk.iter().enumerate() {
+        let at = begin_segment(out, TLM);
+        out.extend_from_slice(&[z, st << 4 | 1 << 6]);
+        let last = (first + per).min(parts.len());
+        for (i, psot) in psots.iter().enumerate().take(last).skip(first) {
+            let t = tile(i);
             match st {
-                1 => body.push(t as u8),
-                2 => body.extend_from_slice(&t.to_be_bytes()),
+                1 => out.push(t as u8),
+                2 => out.extend_from_slice(&t.to_be_bytes()),
                 _ => {}
             }
-            body.extend_from_slice(&psots[z as usize * per + k].to_be_bytes());
+            out.extend_from_slice(&psot.to_be_bytes());
         }
-        put_segment(out, TLM, &body);
+        end_segment(out, at);
+        first = last;
     }
     Ok(())
 }
@@ -460,28 +561,24 @@ fn write_tlm(
 /// PLM over the output's tile-parts: each its Nplm and its packets'
 /// lengths. A tile-part whose lengths take more than Nplm's 255 bytes
 /// cannot be listed, and A.7.2 then forbids PLM.
-fn write_plm(out: &mut Vec<u8>, parts: &[PartOut]) -> Result<(), Error> {
-    let mut units = Vec::new();
+fn write_plm(out: &mut Vec<u8>, parts: &[PartOut], units: &mut Units) -> Result<(), Error> {
+    units.clear();
     for p in parts {
-        let mut lens: Vec<Vec<u8>> = p
-            .lens
-            .iter()
-            .map(|&l| {
-                let mut u = Vec::new();
-                length_bytes(l, &mut u);
-                u
-            })
-            .collect();
-        let n: usize = lens.iter().map(Vec::len).sum();
-        let n = u8::try_from(n)
-            .map_err(|_| Error::Unsupported("a tile-part whose packet lengths PLM cannot list"))?;
-        match lens.first_mut() {
-            Some(first) => first.insert(0, n),
-            None => lens.push(vec![n]),
+        // Each length a unit, the first with Nplm before it, which counts
+        // the bytes of them all; Nplm alone where the part has none.
+        let nplm = units.bytes.len();
+        units.bytes.push(0);
+        for &l in &p.lens {
+            length_bytes(l, &mut units.bytes);
+            units.end();
         }
-        units.extend(lens);
+        if p.lens.is_empty() {
+            units.end();
+        }
+        units.bytes[nplm] = u8::try_from(units.bytes.len() - nplm - 1)
+            .map_err(|_| Error::Unsupported("a tile-part whose packet lengths PLM cannot list"))?;
     }
-    put_series(out, PLM, &units)
+    put_series(out, PLM, units)
 }
 
 /// Whether a functional marker segment, or PPT, lies in a tile-part header
@@ -529,7 +626,11 @@ mod tests {
     /// A series ends each segment with a whole unit and numbers them.
     #[test]
     fn a_series_ends_segments_on_whole_units() {
-        let units: Vec<Vec<u8>> = (0..3).map(|i| vec![i as u8; 30_000]).collect();
+        let mut units = Units::default();
+        for i in 0..3u8 {
+            units.bytes.extend(std::iter::repeat_n(i, 30_000));
+            units.end();
+        }
         let mut out = Vec::new();
         put_series(&mut out, PPT, &units).unwrap();
         // Two units fit the first segment, the third the second.

@@ -144,8 +144,8 @@ pub(super) struct Worker {
     scratch: block::Scratch,
     /// The blocks it transcoded in the last sweep.
     pub(super) lists: Lists,
-    /// Each block it transcoded in the sweep, by its index in the tile,
-    /// and what it became.
+    /// Each block it transcoded in a sweep spread over threads, by its
+    /// index in the tile, and what it became.
     done: Vec<(u32, Out)>,
     tally: Tally,
     /// The crew's [`Crew::fail_at`], for the tests.
@@ -278,40 +278,44 @@ impl Crew {
         }
         if jobs < 2 {
             let w = &mut workers[0];
+            // On the caller's thread each block goes straight to its place.
             for (_, lane, bi) in sweep.places(0, sweep.blocks) {
-                sweep.stage(w, lane, bi)?;
-            }
-        } else {
-            let executor = executor.expect("more jobs than one only on an executor");
-            let shared = Shared {
-                sweep,
-                next: AtomicUsize::new(0),
-                halt: AtomicUsize::new(usize::MAX),
-                failed: Mutex::new(None),
-                at_once: (sweep.blocks / (jobs * TAKES_PER_THREAD)).clamp(1, MOST_AT_ONCE),
-            };
-            let cells: Vec<Mutex<&mut Worker>> = workers.iter_mut().map(Mutex::new).collect();
-            executor.run(jobs, &|i| {
-                // A job the executor runs twice, or one past those asked
-                // for, finds its worker taken or none: the blocks are the
-                // others'.
-                if let Some(Ok(mut w)) = cells.get(i).map(Mutex::try_lock) {
-                    shared.work(&mut w);
+                if let Some(o) = sweep.stage(w, lane, bi)? {
+                    outs[bi] = o;
                 }
-            });
-            drop(cells);
-            let failed = shared
-                .failed
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some((_, e)) = failed {
-                return Err(e);
             }
-            if shared.next.into_inner() < sweep.blocks {
-                return Err(Error::InvalidRequest(
-                    "the executor did not run the transcode's jobs to their end",
-                ));
+            tally.take(&mut w.tally);
+            return Ok(());
+        }
+        let executor = executor.expect("more jobs than one only on an executor");
+        let shared = Shared {
+            sweep,
+            next: AtomicUsize::new(0),
+            halt: AtomicUsize::new(usize::MAX),
+            failed: Mutex::new(None),
+            at_once: (sweep.blocks / (jobs * TAKES_PER_THREAD)).clamp(1, MOST_AT_ONCE),
+        };
+        let cells: Vec<Mutex<&mut Worker>> = workers.iter_mut().map(Mutex::new).collect();
+        executor.run(jobs, &|i| {
+            // A job the executor runs twice, or one past those asked
+            // for, finds its worker taken or none: the blocks are the
+            // others'.
+            if let Some(Ok(mut w)) = cells.get(i).map(Mutex::try_lock) {
+                shared.work(&mut w);
             }
+        });
+        drop(cells);
+        let failed = shared
+            .failed
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, e)) = failed {
+            return Err(e);
+        }
+        if shared.next.into_inner() < sweep.blocks {
+            return Err(Error::InvalidRequest(
+                "the executor did not run the transcode's jobs to their end",
+            ));
         }
         for (k, w) in workers.iter_mut().enumerate() {
             for (bi, o) in &w.done {
@@ -379,8 +383,9 @@ impl Sweep<'_> {
         })
     }
 
-    /// Transcodes block `bi` of `lane` onto `w`'s lists.
-    fn stage(&self, w: &mut Worker, lane: &Lane, bi: usize) -> Result<(), Error> {
+    /// Transcodes block `bi` of `lane` onto `w`'s lists, counting what it
+    /// came to in `w`'s tally: what it became, where it holds a pass.
+    fn stage(&self, w: &mut Worker, lane: &Lane, bi: usize) -> Result<Option<Out>, Error> {
         #[cfg(test)]
         if w.fail_at.contains(&bi) {
             return Err(failure(bi));
@@ -391,7 +396,7 @@ impl Sweep<'_> {
         s.contributions
             .extend(self.tile.block_contributions(&cb).copied());
         if s.contributions.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         s.passes.clear();
         s.passes.resize(usize::from(self.out_layers), 0);
@@ -435,9 +440,8 @@ impl Sweep<'_> {
             s,
             &mut w.lists,
         )?;
-        w.done.push((bi as u32, o));
         w.tally.add(&stats, lane.reversible, lane.level);
-        Ok(())
+        Ok(Some(o))
     }
 }
 
@@ -472,9 +476,13 @@ impl Shared<'_> {
                 if p >= self.halt.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Err(e) = self.sweep.stage(w, lane, bi) {
-                    self.fail(p, e);
-                    return;
+                match self.sweep.stage(w, lane, bi) {
+                    Ok(Some(o)) => w.done.push((bi as u32, o)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.fail(p, e);
+                        return;
+                    }
                 }
             }
         }

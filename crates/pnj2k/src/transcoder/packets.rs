@@ -8,11 +8,68 @@ use crate::encoder::packets::{BitWriter, TagTree, UNKNOWN};
 use crate::tier2::Packet;
 use crate::tile::{Band, Tile};
 
-/// A precinct band's inclusion and zero bit-plane trees, made at its first
-/// packet with every leaf known: the transcode knows each block's first
-/// layer and zero bit-planes before it writes a packet.
+/// What writing a tile's packets keeps, from tile to tile and transcode to
+/// transcode, so that it takes no allocation where the tiles are alike.
 #[derive(Debug, Default)]
-pub(super) struct Trees(Vec<Option<(TagTree, TagTree)>>);
+pub(super) struct Trees {
+    /// Each precinct band's inclusion and zero bit-plane trees, made at
+    /// its first packet with every leaf known: the transcode knows each
+    /// block's first layer and zero bit-planes before it writes a packet.
+    pairs: Vec<(TagTree, TagTree)>,
+    /// Whether each precinct band's trees are made for the tile.
+    made: Vec<bool>,
+    /// A tree of every leaf [`UNKNOWN`] for each size of the last tile's
+    /// precinct bands, up to [`BLANKS`] of them: a band's trees are copied
+    /// from it into what they held before. Each is used in the tile; one
+    /// that is not is let go after it.
+    blanks: Vec<Blank>,
+    /// A packet's header and body as they are written.
+    bits: BitWriter,
+    body: Vec<u8>,
+}
+
+/// A tree of every leaf [`UNKNOWN`], its size, and whether the tile being
+/// written has used it.
+#[derive(Debug)]
+struct Blank {
+    size: (u32, u32),
+    tree: TagTree,
+    used: bool,
+}
+
+/// The most sizes of blank tree kept: a tile of precinct bands of more
+/// sizes makes the trees of the rest each time.
+const BLANKS: usize = 64;
+
+impl Trees {
+    /// Makes `trees[pbi]` trees over `width` by `height` leaves, every
+    /// value [`UNKNOWN`].
+    fn blank(&mut self, pbi: usize, width: u32, height: u32) {
+        let (inclusion, zero_planes) = &mut self.pairs[pbi];
+        let size = (width, height);
+        let found = match self.blanks.iter().position(|b| b.size == size) {
+            Some(i) => Some(i),
+            None if self.blanks.len() < BLANKS => {
+                self.blanks.push(Blank {
+                    size,
+                    tree: TagTree::new(width, height, UNKNOWN),
+                    used: false,
+                });
+                Some(self.blanks.len() - 1)
+            }
+            None => None,
+        };
+        if let Some(i) = found {
+            let b = &mut self.blanks[i];
+            b.used = true;
+            inclusion.clone_from(&b.tree);
+            zero_planes.clone_from(&b.tree);
+        } else {
+            *inclusion = TagTree::new(width, height, UNKNOWN);
+            *zero_planes = TagTree::new(width, height, UNKNOWN);
+        }
+    }
+}
 
 /// The lists that hold block `o`'s contributions.
 fn lists<'w>(workers: &'w [Worker], o: &Out) -> &'w Lists {
@@ -42,22 +99,26 @@ pub(super) fn write(
     trees: &mut Trees,
     packets: &[(Packet, u32)],
     layers: u16,
-    at: &[Option<usize>],
+    at: &[usize],
     parts: &mut [PartOut],
     sop: bool,
     eph: bool,
     packed: bool,
 ) {
-    trees.0.clear();
-    trees.0.resize_with(tile.precinct_bands.len(), || None);
-    let mut bits = BitWriter::default();
-    let mut body: Vec<u8> = Vec::new();
+    let bands = tile.precinct_bands.len();
+    trees.pairs.truncate(bands);
+    trees.pairs.resize_with(bands, Default::default);
+    trees.made.clear();
+    trees.made.resize(bands, false);
+    trees.blanks.iter_mut().for_each(|b| b.used = false);
+    let mut bits = std::mem::take(&mut trees.bits);
+    let mut body = std::mem::take(&mut trees.body);
     let mut seq = 0usize;
     for &(pkt, part) in packets {
         if pkt.layer >= layers {
             continue;
         }
-        let Some(part) = at.get(part as usize).copied().flatten() else {
+        let Some(part) = at.get(part as usize).copied() else {
             continue;
         };
         let tc = tile.comps[usize::from(pkt.comp)];
@@ -77,10 +138,10 @@ pub(super) fn write(
             let pbi = (prec.bands + b) as usize;
             let pb = tile.precinct_bands[pbi];
             let band = tile.bands[(res.bands + b) as usize];
-            if trees.0[pbi].is_none() {
-                let (pw, ph) = (pb.bx1 - pb.bx0, pb.by1 - pb.by0);
-                let mut inclusion = TagTree::new(pw, ph, UNKNOWN);
-                let mut zero_planes = TagTree::new(pw, ph, UNKNOWN);
+            if !trees.made[pbi] {
+                trees.blank(pbi, pb.bx1 - pb.bx0, pb.by1 - pb.by0);
+                trees.made[pbi] = true;
+                let (inclusion, zero_planes) = &mut trees.pairs[pbi];
                 for y in pb.by0..pb.by1 {
                     for x in pb.bx0..pb.bx1 {
                         let o = &outs[block_index(&band, x, y)];
@@ -90,7 +151,6 @@ pub(super) fn write(
                         }
                     }
                 }
-                trees.0[pbi] = Some((inclusion, zero_planes));
             }
             for y in pb.by0..pb.by1 {
                 for x in pb.bx0..pb.bx1 {
@@ -105,7 +165,7 @@ pub(super) fn write(
                 let pbi = (prec.bands + b) as usize;
                 let pb = tile.precinct_bands[pbi];
                 let band = tile.bands[(res.bands + b) as usize];
-                let (inclusion, zero_planes) = trees.0[pbi].as_mut().expect("made above");
+                let (inclusion, zero_planes) = &mut trees.pairs[pbi];
                 for y in pb.by0..pb.by1 {
                     for x in pb.bx0..pb.bx1 {
                         let (lx, ly) = (x - pb.bx0, y - pb.by0);
@@ -181,4 +241,7 @@ pub(super) fn write(
         out.body.extend_from_slice(&body);
         out.lens.push(len as u32);
     }
+    trees.bits = bits;
+    trees.body = body;
+    trees.blanks.retain(|b| b.used);
 }

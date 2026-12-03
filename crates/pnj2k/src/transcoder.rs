@@ -144,7 +144,19 @@ pub struct Transcoder {
     lanes: Vec<blocks::Lane>,
     outs: Vec<block::Out>,
     trees: packets::Trees,
+    /// The input's marker segments and tile-parts, and the output's
+    /// tile-parts, and what writing them keeps.
+    scan: markers::Scan,
     parts: Vec<markers::PartOut>,
+    marks: markers::Scratch,
+    /// What a tile's packet headers are read with, kept from tile to tile:
+    /// each packet read, the input's tile-parts by tile, and those of the
+    /// tile read and its components' resolutions and code-block styles.
+    record: Vec<(tier2::Packet, u32)>,
+    by_tile: Vec<(u16, usize)>,
+    at: Vec<usize>,
+    resolutions: Vec<Option<u8>>,
+    styles: Vec<u8>,
 }
 
 impl Transcoder {
@@ -159,7 +171,14 @@ impl Transcoder {
             lanes: Vec::new(),
             outs: Vec::new(),
             trees: packets::Trees::default(),
+            scan: markers::Scan::default(),
             parts: Vec::new(),
+            marks: markers::Scratch::default(),
+            record: Vec::new(),
+            by_tile: Vec::new(),
+            at: Vec::new(),
+            resolutions: Vec::new(),
+            styles: Vec::new(),
         }
     }
 
@@ -295,8 +314,9 @@ impl Transcoder {
                 )));
             }
         };
-        let scan = markers::scan(data)?;
-        if markers::has_cap(&scan) {
+        markers::scan(data, &mut self.scan)?;
+        let scan = &self.scan;
+        if markers::has_cap(scan) {
             return Err(Error::Unsupported(
                 "a CAP marker segment: capabilities of other parts",
             ));
@@ -310,16 +330,26 @@ impl Transcoder {
             u16::MAX
         };
         let layers = self.params.layers;
-        let packed = markers::packed(&scan);
+        let packed = markers::packed(scan);
 
         // Each tile-part of the output: every one whose header the data
-        // holds, in its order.
-        self.parts.clear();
+        // holds, in its order, each in the buffers of the last
+        // transcode's.
+        let n = scan.parts.len();
+        self.parts.truncate(n);
+        for (part, out) in self.parts.iter_mut().enumerate() {
+            out.clear(part);
+        }
         self.parts
-            .extend((0..scan.parts.len()).map(|part| markers::PartOut {
+            .extend((self.parts.len()..n).map(|part| markers::PartOut {
                 part,
                 ..markers::PartOut::default()
             }));
+        // The tile-parts of each tile, the tiles in order.
+        self.by_tile.clear();
+        self.by_tile
+            .extend(scan.parts.iter().enumerate().map(|(i, p)| (p.tile, i)));
+        self.by_tile.sort_unstable();
         let mut report = TranscodeReport {
             layers_held: if held == u16::MAX {
                 cs.main_params.layers
@@ -338,11 +368,19 @@ impl Transcoder {
         // irreversible.
         let mut tally = blocks::Tally::default();
         let mut irreversible = false;
-        for t in 0..cs.siz.tiles() {
-            let mine: Vec<usize> = (0..scan.parts.len())
-                .filter(|&i| u32::from(scan.parts[i].tile) == t)
-                .collect();
-            if mine.is_empty() {
+        let mut next = 0;
+        while next < self.by_tile.len() {
+            // The tile's tile-parts, in the order the data holds them.
+            let tile = self.by_tile[next].0;
+            let first = next;
+            while next < self.by_tile.len() && self.by_tile[next].0 == tile {
+                next += 1;
+            }
+            self.at.clear();
+            self.at
+                .extend(self.by_tile[first..next].iter().map(|&(_, i)| i));
+            let t = u32::from(tile);
+            if t >= cs.siz.tiles() {
                 continue;
             }
             let p = cs.tile_params(t);
@@ -361,16 +399,20 @@ impl Transcoder {
             let rect = cs.siz.tile_rect(t);
             self.tile.layout(cs, rect, p)?;
             let tile_held = p.layers.min(held);
-            let resolutions: Vec<Option<u8>> =
-                self.tile.comps.iter().map(|tc| Some(tc.levels)).collect();
-            let styles: Vec<u8> = p.comps.iter().map(|c| c.style.block_style).collect();
+            self.resolutions.clear();
+            self.resolutions
+                .extend(self.tile.comps.iter().map(|tc| Some(tc.levels)));
+            self.styles.clear();
+            self.styles
+                .extend(p.comps.iter().map(|c| c.style.block_style));
             let keep = Keep {
-                resolutions: &resolutions,
+                resolutions: &self.resolutions,
                 layers: tile_held,
                 stop: None,
             };
             let mut w = Warnings::new(Mode::Lenient);
-            self.t2.record = Some(Vec::new());
+            self.record.clear();
+            self.t2.record = Some(std::mem::take(&mut self.record));
             let read = tier2::read(
                 cs,
                 data,
@@ -379,12 +421,12 @@ impl Transcoder {
                 p,
                 &mut self.tile,
                 &keep,
-                &styles,
+                &self.styles,
                 &mut w,
                 &mut self.t2,
                 None,
             );
-            let recorded = self.t2.record.take().unwrap_or_default();
+            self.record = self.t2.record.take().unwrap_or_default();
             read?;
             if let Some(w) = w.into_vec().into_iter().next() {
                 return Err(Error::Strict(w));
@@ -443,15 +485,14 @@ impl Transcoder {
             )?;
 
             // The tile's packets, into the tile-parts that held them.
-            let at: Vec<Option<usize>> = mine.iter().map(|&i| Some(i)).collect();
             packets::write(
                 &self.tile,
                 &mut self.outs,
                 self.crew.workers(),
                 &mut self.trees,
-                &recorded,
+                &self.record,
                 out_layers,
-                &at,
+                &self.at,
                 &mut self.parts,
                 p.sop,
                 p.eph,
@@ -480,10 +521,11 @@ impl Transcoder {
         if tally.multi {
             ccap15 |= 1 << 13;
         }
-        if markers::has_rgn(&scan) {
+        let scan = &self.scan;
+        if markers::has_rgn(scan) {
             ccap15 |= 1 << 12;
         }
-        if markers::heterogeneous(&scan) {
+        if markers::heterogeneous(scan) {
             ccap15 |= 1 << 11;
         }
         if irreversible {
@@ -493,7 +535,7 @@ impl Transcoder {
         // transcoding, packet for packet; one layer is not.
         let cpf = match layers {
             Layers::One => None,
-            _ => u16::try_from(markers::corresponding_profile(data, &scan, cs.siz.rsiz))
+            _ => u16::try_from(markers::corresponding_profile(data, scan, cs.siz.rsiz))
                 .ok()
                 .filter(|&n| n < u16::MAX),
         };
@@ -506,7 +548,7 @@ impl Transcoder {
         };
         out.try_reserve(data.len() + data.len() / 4 + 1024)
             .map_err(|_| Error::OutOfMemory)?;
-        markers::write(data, &scan, &self.parts, &header, out)?;
+        markers::write(data, scan, &self.parts, &header, &mut self.marks, out)?;
         Ok(report)
     }
 }
