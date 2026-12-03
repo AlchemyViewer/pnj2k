@@ -157,11 +157,12 @@ A prefix decodes to exactly this:
   needs of the data its bodies alone: where the data ends before its
   SOP marker segment, or inside it, it is read as one with none (A.8.1
   makes the segment optional), so that an empty one is whole there and
-  the reach does not fall as the prefix grows into the segment. A last tile-part of length 0, which runs to
-  EOC (A.4.2), stays open until a longer prefix shows its EOC or the next
-  SOT. A tile's last packet that its last tile-part's length cuts short,
-  as T.800 B.11 allows, is read the same way in a codestream whole, with
-  no warning at all (**A tile cut short (B.11)** under Packets, below).
+  the reach does not fall as the prefix grows into the segment. A last
+  tile-part of length 0, which runs to EOC (A.4.2), stays open until a
+  longer prefix shows its EOC or the next SOT. A tile's last packet that
+  its last tile-part's length cuts short, as T.800 B.11 allows, is read
+  the same way in a codestream whole, with no warning at all (**A tile
+  cut short (B.11)** under Packets, below).
 - **Packet bodies.** Each code-block takes the contributions whose bytes are
   wholly present and decodes the passes their headers counted. A
   contribution cut short is dropped whole, with every later contribution to
@@ -553,9 +554,9 @@ In lenient mode:
   RGNFREE, where an RGN marker segment is present; HTREV, where one takes
   HT code-blocks and the irreversible transform. The coding style a
   tile-component takes, under A.6's precedence, is what counts: a COD
-  whose every component a COC overrides says nothing of them. A CPF marker segment's
-  corresponding profile is reported (`Info::corresponding_profile`) and
-  the codestream not held to it.
+  whose every component a COC overrides says nothing of them. A CPF
+  marker segment's corresponding profile is reported
+  (`Info::corresponding_profile`) and the codestream not held to it.
 - **Tile-components of both kinds of code-block** (code-block style bits
   6 and 7, T.814 Table A.4). A code-block's first codeword segment that
   holds bytes tells its kind: an HT code-block's ends with a cleanup pass
