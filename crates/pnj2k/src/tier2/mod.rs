@@ -279,6 +279,12 @@ impl Scratch {
         self.held_total = self.held.iter().fold(0, |sum, &h| sum.saturating_add(h));
     }
 
+    /// The bytes of the layouts held of the tiles other than `t`, as a read
+    /// begins and as a tile's contributions grow beside them.
+    fn others(&self, t: usize) -> u64 {
+        self.held.get(t).map_or(0, |&h| self.held_total - h)
+    }
+
     /// Counts tile `t`'s layout no longer, as it is given up; gives the
     /// bytes of the other tiles' layouts.
     pub(crate) fn release(&mut self, t: usize) -> u64 {
@@ -656,7 +662,7 @@ pub(crate) fn read(
             // Again from its start, in what the other tiles' layouts leave
             // of the limit.
             let limit = cs.limits.max_layout_bytes;
-            let others = s.held.get(t as usize).map_or(0, |&h| s.held_total - h);
+            let others = s.others(t as usize);
             tile.layout_within(cs, rect, p, limit.saturating_sub(others))
                 .map_err(|e| across_tiles(e, others, limit))?;
             w.truncate(0);
@@ -1480,7 +1486,7 @@ impl Reader<'_, '_> {
                             // other a codestream keeps, which the limit
                             // bounds together as the list grows.
                             let t = self.tile as usize;
-                            let others = self.s.held.get(t).map_or(0, |&h| self.s.held_total - h);
+                            let others = self.s.others(t);
                             if bytes.saturating_add(others).saturating_add(walk) > limit {
                                 tile.shrink_to_fit();
                                 bytes = tile
@@ -2188,6 +2194,39 @@ mod tests {
                 assert_eq!(taken, packets, "{progression:?}, reduce {reduce}");
                 assert_eq!(stopped, whole, "{progression:?}, reduce {reduce}");
             }
+        }
+    }
+
+    /// Reading resumed prefix by prefix gives at every prefix what a fresh
+    /// read of it gives. A longer prefix puts back every tag-tree change a
+    /// cut packet made, as the reader logs them where it decodes inclusion
+    /// in a precinct of one code-block and of several and where it decodes
+    /// zero bit-planes: three logs that this holds to one outcome. Here
+    /// subbands of one code-block and of four, in three layers.
+    #[test]
+    fn reading_resumed_at_every_prefix_reads_as_afresh() {
+        use crate::encode::Layer;
+        let pixels: Vec<u8> = (0..32 * 32).map(|i| ((i * 37) % 251) as u8).collect();
+        let image = crate::ImageRef::new(&pixels, 32, 32, 32, 1);
+        let layers = [Layer::Bytes(120), Layer::Bytes(300), Layer::All];
+        let params = crate::EncodeParams::builder()
+            .levels(2)
+            .code_blocks(8, 8)
+            .layers(&layers)
+            .build()
+            .unwrap();
+        let data = crate::Encoder::new(params).encode(&image).unwrap();
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let first = cs.tile_parts[0].data_start;
+        let mut s = Scratch::default();
+        let mut tile = Tile::default();
+        let mut resume = Resume::default();
+        let mut w = Warnings::new(Mode::Lenient);
+        for len in first..=data.len() {
+            let r = Some(&mut resume);
+            read_tile(&data[..len], &mut tile, &mut w, &mut s, r).unwrap();
+            let resumed = (contributions(&tile), w.since(0).to_vec());
+            assert_eq!(resumed, fresh(&data[..len]), "{len} bytes");
         }
     }
 
