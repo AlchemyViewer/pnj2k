@@ -2238,15 +2238,8 @@ fn level16<S: Simd, const C: usize>(
     // [`pack_fix_alpha`] takes it.
     assert!(!mct || C >= 3, "{C} rows for a colour transform of three");
     let mut last = [0i16; LEVEL_WIDTH];
-    // Line `y` of the level lies at its place among the lines of its
-    // parity, the even lines first.
-    let (even0, odd0) = (y0.div_ceil(2), y0 / 2);
     for i in 0..lines.lines {
-        let y = if i < lines.evens {
-            2 * (even0 + i as u32)
-        } else {
-            2 * (odd0 + (i - lines.evens) as u32) + 1
-        };
+        let y = level_line(i, y0, lines.evens);
         if y < from {
             continue;
         }
@@ -2267,6 +2260,87 @@ fn level16<S: Simd, const C: usize>(
             } else {
                 pack_fix_lanes::<S, i16x16<S>>(simd, mct, out, &rows, x0);
             }
+        }
+    }
+}
+
+/// Line `i` of a level laid out as its lines are held whole, from line
+/// `y0`, of which `evens` are even: its place among the lines of its
+/// parity, the even lines first.
+#[inline(always)]
+fn level_line(i: usize, y0: u32, evens: usize) -> u32 {
+    if i < evens {
+        2 * (y0.div_ceil(2) + i as u32)
+    } else {
+        2 * (y0 / 2 + (i - evens) as u32) + 1
+    }
+}
+
+/// The lines of a level held whole in each channel in floating point, as
+/// [`Level16`] holds those of 16-bit samples: `channels` of `rows`, each
+/// its level's even lines and then its odd lines, `width` samples each.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LevelF32<'r> {
+    pub(crate) rows: [&'r [f32]; 4],
+    pub(crate) channels: usize,
+    pub(crate) width: usize,
+    pub(crate) y0: u32,
+    pub(crate) lines: usize,
+    pub(crate) evens: usize,
+}
+
+/// The lines of a level held whole in floating point packed into pixels
+/// under one dispatch, as [`pack_f32`] packs each line alone, or
+/// [`ict_pack_f32`] where `mct`: as [`pack_level`] packs the lines of
+/// 16-bit samples, from line `from` on, line `y`'s bytes at
+/// `first + (y - from) * step` of `out`.
+pub(crate) fn pack_level_f32(
+    level: Level,
+    mct: bool,
+    out: &mut [u8],
+    (first, step): (usize, isize),
+    lines: &LevelF32<'_>,
+    from: u32,
+) {
+    let place = (first, step);
+    dispatch!(level, simd => match lines.channels {
+        1 => level_f32::<_, 1>(simd, mct, out, place, lines, from),
+        2 => level_f32::<_, 2>(simd, mct, out, place, lines, from),
+        3 => level_f32::<_, 3>(simd, mct, out, place, lines, from),
+        _ => level_f32::<_, 4>(simd, mct, out, place, lines, from),
+    });
+}
+
+#[inline(always)]
+fn level_f32<S: Simd, const C: usize>(
+    simd: S,
+    mct: bool,
+    out: &mut [u8],
+    (first, step): (usize, isize),
+    lines: &LevelF32<'_>,
+    from: u32,
+) {
+    let (width, y0) = (lines.width, lines.y0);
+    let fits = width.is_multiple_of(N) && width <= LEVEL_WIDTH && lines.channels == C;
+    assert!(
+        fits,
+        "lines of {width} pixels packed by whole vectors: {lines:?}"
+    );
+    assert!(!mct || C >= 3, "{C} rows for a colour transform of three");
+    for i in 0..lines.lines {
+        let y = level_line(i, y0, lines.evens);
+        if y < from {
+            continue;
+        }
+        let start = first.wrapping_add_signed(step * (y - from) as isize);
+        let out = &mut out[start..start + width * C];
+        let at = i * width;
+        let mut rows: [&[f32]; C] = [&[]; C];
+        for (r, channel) in rows.iter_mut().zip(&lines.rows[..C]) {
+            *r = &channel[at..at + width];
+        }
+        for x0 in (0..width).step_by(N) {
+            pack_lanes(simd, mct, out, &rows, x0);
         }
     }
 }

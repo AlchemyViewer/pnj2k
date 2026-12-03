@@ -415,9 +415,10 @@ texture's first steps decode in less time.
 
 Such a level of lines of at most 32 samples lays each line's halves in a
 group of 8 or 16 samples, half its row's stride, with no margin
-(`Level::grouped`; of floating-point samples, lines of 16 or 32 alone,
-whose halves fill their groups). A vector then holds whole lines' halves,
-two or four of them, and their horizontal synthesis runs in registers:
+(`Level::grouped`; of floating-point samples, whose lines lie with nothing
+between them, lines of 2, 4, 8, 16 or 32 alone, whose halves fill groups
+of 1 to 16). A vector then holds whole lines' halves, two or more of
+them, and their horizontal synthesis runs in registers:
 each step takes the other half's samples either side of a sample by a
 swizzle within each group, where the one past a line's end is the one at
 that end, as the symmetric extension reflects it; then the odd samples
@@ -730,7 +731,8 @@ copies in place.
 
 Where every channel's chain hands out the lines of a level held whole,
 of whole vectors and up to 128 samples, the first line synthesises them
-and the rest go into the pixels under one call (`vector::pack_level`), in
+and the rest go into the pixels under one call (`vector::pack_level`, or
+`vector::pack_level_f32` where every channel is in floating point), in
 the order the level lays them out, even lines then odd: on such short
 lines the packer's call, its constants and the checks for a line's tail,
 with each chain's check of where it stands, cost more than packing the

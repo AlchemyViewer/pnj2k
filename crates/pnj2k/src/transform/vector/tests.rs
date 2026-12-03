@@ -1071,12 +1071,13 @@ proptest! {
     /// extended at its margins and synthesised alone, to the bit.
     #[test]
     fn floating_point_lines_in_groups_match_lines_extended_at_their_margins(
-        wide in any::<bool>(),
+        log in 1u32..=5,
         x0 in 0u32..4,
         lines in 1usize..12,
         samples in floats(2 * (11 * 16 + 16)),
     ) {
-        let (n, group) = if wide { (32, 16) } else { (16, 8) };
+        // Lines of 2 to 32 samples, a vector holding 8 of the shortest.
+        let (n, group) = (1u32 << log, 1usize << (log - 1));
         // Room for a vector of lines past the last line's group.
         let room = lines * group + 16;
         let (lo, hi) = samples.split_at(room);
@@ -1177,6 +1178,72 @@ proptest! {
         for level in levels() {
             let mut got = vec![0u8; written * row];
             pack_level(level, (packer, mct), &mut got, (first, step), &held, from);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+
+    /// A level's lines in floating point packed under one call give each
+    /// line's bytes as `pack_f32`, or `ict_pack_f32` through the colour
+    /// transform, gives them alone: even lines then odd, from a line on,
+    /// rows written last first, with samples past the clamp's ends and
+    /// halfway between code values.
+    #[test]
+    fn a_level_packed_at_once_in_floating_point_packs_as_each_line(
+        channels in 1usize..=4,
+        mct in any::<bool>(),
+        sixteens in 1usize..=8,
+        (y0, count) in (0u32..4, 1usize..9),
+        skip in 0usize..3,
+        flip in any::<bool>(),
+        samples in proptest::collection::vec(
+            proptest::collection::vec(
+                prop_oneof![-300.0f32..300.0, (-200i32..200).prop_map(|v| v as f32 + 0.5)],
+                8 * 128,
+            ),
+            4,
+        ),
+    ) {
+        let mct = mct && channels >= 3;
+        let width = 16 * sixteens;
+        let lines = y0..y0 + count as u32;
+        let evens = lines.clone().filter(|y| y.is_multiple_of(2)).count();
+        // The slot of line `y`: the even lines first, then the odd.
+        let slot = |y: u32| {
+            if y.is_multiple_of(2) {
+                (y / 2 - y0.div_ceil(2)) as usize
+            } else {
+                evens + (y / 2 - y0 / 2) as usize
+            }
+        };
+        let from = (y0 + skip as u32).min(lines.end - 1);
+        let row = width * channels;
+        let written = (lines.end - from) as usize;
+        let (first, step) = if flip {
+            ((written - 1) * row, -(row as isize))
+        } else {
+            (0, row as isize)
+        };
+        let mut want = vec![0u8; written * row];
+        let best = Level::new();
+        for y in from..lines.end {
+            let at = slot(y) * width;
+            let rows: Vec<&[f32]> = samples[..channels].iter().map(|r| &r[at..at + width]).collect();
+            let start = first.wrapping_add_signed(step * (y - from) as isize);
+            let out = &mut want[start..start + row];
+            if mct {
+                ict_pack_f32(best, out, &rows, width);
+            } else {
+                pack_f32(best, out, &rows, width);
+            }
+        }
+        let mut level_rows: [&[f32]; 4] = [&[]; 4];
+        for (r, s) in level_rows.iter_mut().zip(&samples[..channels]) {
+            *r = &s[..count * width];
+        }
+        let held = LevelF32 { rows: level_rows, channels, width, y0, lines: count, evens };
+        for level in levels() {
+            let mut got = vec![0u8; written * row];
+            pack_level_f32(level, mct, &mut got, (first, step), &held, from);
             prop_assert_eq!(&got, &want, "{:?}", level);
         }
     }

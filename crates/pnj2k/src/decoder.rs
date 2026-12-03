@@ -4290,7 +4290,8 @@ impl<'d> Parts<'d> {
     /// pixels, as [`pixels_straight`](Self::pixels_straight) writes each,
     /// where every channel's chain holds them in a level held whole and
     /// synthesised and no pipe gives them ([`Chain::held_rows`]), of whole
-    /// vectors ([`vector::pack_level`]); gives whether it wrote them. The
+    /// vectors ([`vector::pack_level`], and [`vector::pack_level_f32`] in
+    /// floating point); gives whether it wrote them. The
     /// lines are read where they lie through the locks `held` keeps, which a
     /// line before them took: they need no code-block decoded, and no check
     /// of where a chain stands, which for each line of each channel, with
@@ -4316,8 +4317,11 @@ impl<'d> Parts<'d> {
         let width = rect.width() as usize;
         let packed = width.is_multiple_of(16) && width <= vector::LEVEL_WIDTH;
         let lines = y < end && end == rect.y1 && !pipeline::lines_alone();
-        if path == Path::Irr32 || piped || !packed || !lines {
+        if piped || !packed || !lines {
             return false;
+        }
+        if path == Path::Irr32 {
+            return self.pixels_held_f32(target, channels, mct, (rect, y, end), held);
         }
         let fixed = channels - usize::from(self.float_last(path, last));
         // Each channel's lines as its level lays them out, every channel's
@@ -4355,6 +4359,41 @@ impl<'d> Parts<'d> {
         };
         let place = (at.first, at.step);
         vector::pack_level(self.level, (packer, mct), out, place, &lines, y);
+        true
+    }
+
+    /// [`pixels_held`](Self::pixels_held) for `channels` in floating point:
+    /// lines `y` to `end`, the last, of `rect`, each channel's as its level
+    /// holds them whole, packed as [`vector::pack_f32`] packs each
+    /// ([`vector::pack_level_f32`]); gives whether it wrote them.
+    fn pixels_held_f32(
+        &self,
+        target: &mut Target<'_>,
+        channels: usize,
+        mct: bool,
+        (rect, y, end): (Rect, u32, u32),
+        held: &Held<'d>,
+    ) -> bool {
+        let mut evens = None;
+        let mut rows: [&[f32]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
+        for (r, chain) in rows.iter_mut().zip(&held.f32[..channels]) {
+            match chain.as_ref().and_then(|c| c.held_rows()) {
+                Some(rows) if laid_alike(&rows, rect, &mut evens) => *r = rows.samples,
+                _ => return false,
+            }
+        }
+        let lines = vector::LevelF32 {
+            rows,
+            channels,
+            width: rect.width() as usize,
+            y0: rect.y0,
+            lines: rect.height() as usize,
+            evens: evens.unwrap_or(0),
+        };
+        let Some((out, at)) = pixel_lines(target, channels, rect, y, end - y) else {
+            return false;
+        };
+        vector::pack_level_f32(self.level, mct, out, (at.first, at.step), &lines, y);
         true
     }
 

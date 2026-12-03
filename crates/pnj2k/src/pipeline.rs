@@ -1252,7 +1252,7 @@ struct Level<T> {
     /// half its row's stride, and is synthesised across by
     /// [`Ops::across_groups`]: lines of at most [`GROUPED`] samples of a
     /// sample type with such a kernel, and of samples wider than 16 bits,
-    /// lines of 16 or 32, whose halves fill their groups.
+    /// lines of 2, 4, 8, 16 or 32, whose halves fill their groups.
     grouped: bool,
 }
 
@@ -1283,8 +1283,9 @@ impl<T: Lane> Level<T> {
         self.done = false;
         let size = size_of::<T>();
         // Of wider samples, whose lines lie a line's own apart with nothing
-        // between ([`whole_stride`]), only lines that fill both groups.
-        let fills = size == 2 || self.width.is_multiple_of(16);
+        // between ([`whole_stride`]), only lines that fill both groups:
+        // halves of a power of two, which a kernel's lanes take whole.
+        let fills = size == 2 || self.width.is_power_of_two();
         self.grouped = groups && self.by_lines() && self.width <= GROUPED && fills;
         // Held whole, the lines lie end to end, so that a lifting step runs
         // over all it updates at once.
