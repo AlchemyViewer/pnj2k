@@ -416,8 +416,11 @@ In lenient mode:
 
 - **Packet headers.** Invalid header values include zero bit-planes for
   a code-block past 292, the most any code-block codes (Mb is at most 37
-  and a region-of-interest shift at most 255, Annex H), and a length
-  requiring more than 32 bits.
+  and a region-of-interest shift at most 255, Annex H), and a code-block
+  length of 2^32 bytes or more. B.10.7.1 lets a length be written in any
+  number of bits (its NOTE 2), and one of more than 32 is read whole,
+  those above the last 32 zero; a header that raises Lblock past 65,535,
+  as many bits of it, is damage.
   A header also fails if the byte after 0xFF has its most significant bit
   set, violating B.10.1's bit-stuffing rule. References beyond a complete
   tile-part that a later tile-part of the tile follows, and PPM headers

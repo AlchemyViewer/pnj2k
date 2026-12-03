@@ -141,6 +141,10 @@ as written.
   whole, with the other two where the colour transform joins it to them,
   and the tile's other components line by line: a component decodes to
   the same samples whatever else a decode asks for.
+- A code-block's length written in more than 32 bits, which T.800
+  B.10.7.1 allows (its NOTE 2: any number of bits), is read as high bits
+  that are zero and a 32-bit value, with Lblock held to 16 bits; a set
+  high bit, a length no tile-part holds, is damage.
 - A coefficient of a region of interest is reconstructed at the middle
   of the interval its decoded bits leave once its shift is taken off
   (T.800 H.1, E.1.1.2 with r = 1/2), as every other is, so that a whole

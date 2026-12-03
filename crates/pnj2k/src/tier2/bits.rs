@@ -179,6 +179,32 @@ impl<'a> Bits<'a> {
         Ok(v)
     }
 
+    /// Reads a length field of `n` bits (T.800 B.10.7.1), which may be
+    /// more than the length needs (its NOTE 2: any number is valid). Past
+    /// 32 bits, those above the last 32 must be zero: no tile-part holds a
+    /// longer one, which is [`Bad::Invalid`].
+    #[inline(always)]
+    pub(crate) fn length(&mut self, n: u32) -> Result<u32, Bad> {
+        if n <= 32 {
+            self.bits(n)
+        } else {
+            self.long_length(n)
+        }
+    }
+
+    /// [`length`](Self::length) of more than 32 bits: its high bits one at
+    /// a time, so that the first set one is found as it is read.
+    #[cold]
+    #[inline(never)]
+    fn long_length(&mut self, n: u32) -> Result<u32, Bad> {
+        for _ in 32..n {
+            if self.bit()? != 0 {
+                return Err(Bad::Invalid);
+            }
+        }
+        self.bits(32)
+    }
+
     /// Ends the header on a byte boundary: after a final 0xFF, the stuffed
     /// byte that follows it belongs to the header too.
     pub(crate) fn align(&mut self) -> Result<(), Bad> {
@@ -270,6 +296,20 @@ mod tests {
             let mut v = 0u64;
             for _ in 0..n {
                 v = v << 1 | u64::from(self.bit()?);
+            }
+            Ok(v as u32)
+        }
+
+        /// Reads a length field of `n` bits (T.800 B.10.7.1): a set bit
+        /// above the last 32 is invalid as soon as it is read.
+        fn length(&mut self, n: u32) -> Result<u32, Bad> {
+            let mut v = 0u64;
+            for i in 0..n {
+                let bit = self.bit()?;
+                if bit == 1 && n - i > 32 {
+                    return Err(Bad::Invalid);
+                }
+                v = v << 1 | u64::from(bit);
             }
             Ok(v as u32)
         }
@@ -395,6 +435,7 @@ mod tests {
         Bit,
         Bits(u32),
         Passes,
+        Length(u32),
         Align,
     }
 
@@ -405,6 +446,7 @@ mod tests {
                 4 => Just(Op::Bit),
                 3 => (0u32..=32).prop_map(Op::Bits),
                 2 => Just(Op::Passes),
+                2 => (0u32..=80).prop_map(Op::Length),
                 1 => Just(Op::Align),
             ],
             0..48,
@@ -429,6 +471,15 @@ mod tests {
         )
     }
 
+    /// Bytes mostly zero, with some 0xFF and others among them.
+    fn zero_bytes() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+        use proptest::prelude::*;
+        proptest::collection::vec(
+            prop_oneof![8 => Just(0u8), 1 => Just(0xFF), 2 => any::<u8>()],
+            0..40,
+        )
+    }
+
     /// Reads `ops` from `data` with both readers, as
     /// [`the_reader_reads_as_one_bit_after_another_did`] asks.
     fn same_reads(data: &[u8], ops: &[Op]) -> Result<(), proptest::test_runner::TestCaseError> {
@@ -438,6 +489,7 @@ mod tests {
                 Op::Bit => (got.bit(), want.bit()),
                 Op::Bits(n) => (got.bits(n), want.bits(n)),
                 Op::Passes => (got.passes(), want.passes()),
+                Op::Length(n) => (got.length(n), want.length(n)),
                 Op::Align => (got.align().map(|()| 0), want.align().map(|()| 0)),
             };
             proptest::prop_assert_eq!(g, w, "{:?} of {:02X?}", op, data);
@@ -468,6 +520,13 @@ mod tests {
         /// And so it does where most bytes are taken eight at a time.
         #[test]
         fn bytes_taken_eight_at_a_time_read_as_one_bit_after_another(data in plain_bytes(), ops in ops()) {
+            same_reads(&data, &ops)?;
+        }
+
+        /// And among bytes mostly zero, where a length field of more than
+        /// 32 bits often holds a length.
+        #[test]
+        fn long_lengths_read_as_one_bit_after_another(data in zero_bytes(), ops in ops()) {
             same_reads(&data, &ops)?;
         }
     }

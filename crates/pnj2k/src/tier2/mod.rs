@@ -1583,10 +1583,13 @@ impl Reader<'_, '_> {
             tags.value(at.tree, lx, ly)
         };
         let passes = bits.passes()?;
+        // Lblock rises by every 1 before a 0 (T.800 B.10.7.1), and lengths
+        // may be written in more bits than they need (its NOTE 2): it is
+        // held to 16 bits, as many ones as the header holds before.
         let mut lblock = u32::from(cb.lblock);
         while bits.bit()? == 1 {
             lblock += 1;
-            if lblock > 32 {
+            if lblock > u32::from(u16::MAX) {
                 return Err(Bad::Invalid);
             }
         }
@@ -1611,18 +1614,15 @@ impl Reader<'_, '_> {
                 passes
             };
             let n = lblock + first.ilog2();
-            if n > 32 {
-                return Err(Bad::Invalid);
-            }
-            let len = bits.bits(n)?;
+            let len = bits.length(n)?;
             // Where the tile-component's code-blocks are of either kind, an HT
             // code-block's first segment of bytes holds more than one, in a
             // length of more than three bits that begins with a 0 (T.814 A.4),
             // and what is not one is a segment of T.800's passes: the packet's,
-            // in one length.
+            // in one length. A length of more than 32 bits begins with a 0.
             let ht = len != 0
                 && passes > after
-                && (!mixed || len > 1 && lblock > 3 && len >> (n - 1) == 0);
+                && (!mixed || len > 1 && lblock > 3 && (n > 32 || len >> (n - 1) == 0));
             let (take, len) = if ht {
                 // A.4 asks that much of an HT code-block and nothing of
                 // T.800's, whose length may be written in more bits than it
@@ -1640,12 +1640,11 @@ impl Reader<'_, '_> {
                 };
                 (first, len)
             } else {
+                // The rest of the one length, which must fit 32 bits.
                 let more = passes.ilog2() - first.ilog2();
-                if n + more > 32 {
-                    return Err(Bad::Invalid);
-                }
                 let rest = if more > 0 { bits.bits(more)? } else { 0 };
-                let len = len << more | rest;
+                let len = u64::from(len) << more | u64::from(rest);
+                let len = u32::try_from(len).map_err(|_| Bad::Invalid)?;
                 if len != 0 {
                     // Bytes in passes of which none is a cleanup pass, or none
                     // can be.
@@ -1679,10 +1678,7 @@ impl Reader<'_, '_> {
                 .min(segment_end(segments, done).saturating_sub(done))
                 .max(1);
             let n = lblock + take.ilog2();
-            if n > 32 {
-                return Err(Bad::Invalid);
-            }
-            self.s.lens.push((take, bits.bits(n)?));
+            self.s.lens.push((take, bits.length(n)?));
             done = done.saturating_add(take);
             left -= take;
         }
@@ -1700,7 +1696,7 @@ impl Reader<'_, '_> {
         let either = kind == Kind::Either && cb.kind != Kind::Either;
         let cb = &mut tile.blocks[index as usize];
         cb.included = true;
-        cb.lblock = lblock as u8;
+        cb.lblock = lblock as u16;
         cb.zero_planes = zero as u16;
         cb.kind = kind;
         cb.signalled = done;
@@ -2165,9 +2161,9 @@ mod tests {
     fn a_damaged_header_ends_a_cut_tile_part_for_longer_prefixes() {
         let mut b = main_header(1, 0);
         // The first layer's header: non-empty, the block included with no
-        // zero bit-planes and one pass, then a length-bits increment past
-        // any length.
-        let damaged = [0xEF, 0xFF, 0x7F, 0xFF, 0x7F];
+        // zero bit-planes and one pass, then a length-bits increment cut by
+        // a byte after 0xFF with its most significant bit set (B.10.1).
+        let damaged = DAMAGED;
         // Read as the second layer's: one pass of four bytes.
         let next = [0x90, 0x12, 0x34, 0x56, 0x78];
         let body = [&damaged[..], &next].concat();
@@ -2660,8 +2656,10 @@ mod tests {
         vec![0xFF, 0x91, 0, 4, n[0], n[1]]
     }
 
-    /// A header holding a length-bits increment past any length.
-    const DAMAGED: [u8; 5] = [0xEF, 0xFF, 0x7F, 0xFF, 0x7F];
+    /// A header that breaks B.10.1's bit stuffing: a code-block's entry,
+    /// its length-bits increment running into a byte after 0xFF with its
+    /// most significant bit set.
+    const DAMAGED: [u8; 5] = [0xEF, 0xFF, 0x80, 0xFF, 0x7F];
 
     /// A packet of one pass of four bytes, `fill` each.
     fn packet(fill: u8) -> Vec<u8> {
@@ -3177,6 +3175,126 @@ mod tests {
             [(6, 1, 0), (31, 9, 1), (44, 2, 2), (134, 5, 3)]
         );
         assert_eq!(cb.lblock, 6);
+    }
+
+    /// T.800 B.10.7.1 raises Lblock by every 1 before a 0, and its NOTE 2
+    /// lets a length be written in more bits than it needs, any number:
+    /// past 32, a length's bits are read as high bits that are zero and a
+    /// 32-bit value. Here a 4-byte contribution with Lblock raised to 32,
+    /// 33, 40, 100 and 1000, alone, in a TERMALL code-block beside one of 2
+    /// bytes (two passes, each its own segment), and as an HT code-block's
+    /// cleanup pass; and Part 1's passes in one length read across two
+    /// fields in a tile-component of both kinds.
+    #[test]
+    fn lengths_may_take_more_than_32_bits() {
+        use crate::{Codestream, DecodeRequest, Decoder, Mode};
+        let read = |style: u8, lblock: u32, passes: &[u32]| {
+            let mut b = header(1, 0, 1, style);
+            let mut h = HeaderBits::default();
+            // Non-empty, the block included with no zero bit-planes.
+            h.bits(1, 1).bits(1, 1).bits(1, 1);
+            if passes.len() == 1 {
+                h.bits(0, 1);
+            } else {
+                h.bits(0b10, 2);
+            }
+            for _ in 3..lblock {
+                h.bits(1, 1);
+            }
+            h.bits(0, 1);
+            for &len in passes {
+                for _ in 32..lblock {
+                    h.bits(0, 1);
+                }
+                h.bits(len, lblock.min(32));
+            }
+            let mut body = h.finish();
+            body.extend((1..=passes.iter().sum::<u32>()).map(|v| v as u8));
+            tile_part(&mut b, 0, 1, &[], &body, 0);
+            b.extend_from_slice(&[0xFF, 0xD9]);
+            let (tile, warnings) = fresh_tile(&b);
+            let cb = tile.blocks[0];
+            // Strict mode takes the Part 1 ones whole; HT code-blocks need a
+            // CAP marker segment there, and bytes an HT one decodes.
+            let strict = style & block_style::HT == 0 && {
+                let cs = Codestream::parse(&b, Mode::Strict).unwrap();
+                let req = DecodeRequest::new();
+                Decoder::new().decode_planes(&cs, &b, &req).is_ok()
+            };
+            (given(&tile, &cb), cb.lblock, warnings, strict)
+        };
+        for lblock in [32, 33, 40, 100, 1000] {
+            let l = lblock as u16;
+            assert_eq!(
+                read(0, lblock, &[4]),
+                (vec![(4, 1, 0)], l, vec![], true),
+                "{lblock}"
+            );
+            let termall = read(block_style::TERMALL, lblock, &[4, 2]);
+            assert_eq!(
+                termall,
+                (vec![(4, 1, 0), (2, 1, 0)], l, vec![], true),
+                "{lblock}"
+            );
+            let ht = read(block_style::HT, lblock, &[4]);
+            assert_eq!(ht, (vec![(4, 1, 0)], l, vec![], false), "{lblock}");
+        }
+        // In a tile-component of both kinds of code-block (T.814 A.4), two
+        // passes in one length of Lblock bits and one more: those of the
+        // pass that would be an HT code-block's cleanup pass, a length no
+        // HT code-block's begins with (1, or a first bit of 1), and the
+        // rest. In 41 bits it is Part 1's 3 bytes; in 33 whose first is 1,
+        // 2^32 bytes, which is damage.
+        for (lblock, low, more, want) in [(40, 1, 1, Some(3)), (32, 1 << 31, 0, None)] {
+            let mut b = header(1, 0, 1, block_style::HT | block_style::MIXED);
+            let mut h = HeaderBits::default();
+            h.bits(1, 1).bits(1, 1).bits(1, 1).bits(0b10, 2);
+            for _ in 3..lblock {
+                h.bits(1, 1);
+            }
+            h.bits(0, 1);
+            for _ in 32..lblock {
+                h.bits(0, 1);
+            }
+            h.bits(low, 32).bits(more, 1);
+            let mut body = h.finish();
+            body.extend_from_slice(&[1, 2, 3]);
+            tile_part(&mut b, 0, 1, &[], &body, 0);
+            b.extend_from_slice(&[0xFF, 0xD9]);
+            let (tile, warnings) = fresh_tile(&b);
+            let cb = tile.blocks[0];
+            match want {
+                Some(len) => {
+                    assert_eq!(given(&tile, &cb), [(len, 2, 0)]);
+                    assert_eq!((cb.kind, warnings), (Kind::Part1, vec![]));
+                }
+                None => assert_eq!(warnings, [Warning::BadPacketHeader { tile: 0 }]),
+            }
+        }
+    }
+
+    /// A length of more than 32 bits whose bits above the last 32 are not
+    /// all zero is longer than any tile-part holds, and damage; so is
+    /// Lblock raised past 65,535, the most it is held to.
+    #[test]
+    fn a_length_past_32_bits_must_fit_them() {
+        for (lblock, high) in [(33, 1), (40, 0x80), (u32::from(u16::MAX) + 1, 0)] {
+            let mut b = header(1, 0, 1, 0);
+            let mut h = HeaderBits::default();
+            h.bits(1, 1).bits(1, 1).bits(1, 1).bits(0, 1);
+            for _ in 3..lblock {
+                h.bits(1, 1);
+            }
+            h.bits(0, 1);
+            h.bits(high, lblock.saturating_sub(32).min(32)).bits(4, 32);
+            let mut body = h.finish();
+            body.extend_from_slice(&[1, 2, 3, 4]);
+            tile_part(&mut b, 0, 1, &[], &body, 0);
+            b.extend_from_slice(&[0xFF, 0xD9]);
+            let (tile, warnings) = fresh_tile(&b);
+            assert_eq!(given(&tile, &tile.blocks[0]), [], "{lblock}");
+            assert_eq!(warnings, [Warning::BadPacketHeader { tile: 0 }], "{lblock}");
+        }
     }
 
     /// The packet of the NOTE of T.800 B.10.7.2, under selective bypass:

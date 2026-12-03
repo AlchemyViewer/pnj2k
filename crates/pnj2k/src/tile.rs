@@ -396,8 +396,9 @@ pub(crate) struct CodeBlock {
     pub(crate) rect: Rect,
     /// Whether a packet has included it.
     pub(crate) included: bool,
-    /// Its length bits, Lblock (T.800 B.10.7.1).
-    pub(crate) lblock: u8,
+    /// Its length bits, Lblock (T.800 B.10.7.1), which has no bound there:
+    /// a header that raises it past 65,535 is read as damage.
+    pub(crate) lblock: u16,
     /// Its missing most significant bit-planes (T.800 B.10.5), from the
     /// packet that first included it: up to Mb and a region-of-interest
     /// shift together, 37 and 255 at most (Table A.26, Annex H).
