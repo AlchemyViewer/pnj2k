@@ -239,21 +239,24 @@ from the bits before it: a pair of quads is three looks in tables, made
 so that an entry has its length where a shift takes it as it is, with no
 mask, and its part of the next quad's context where an index does, and a
 pair's first look reads the bits the pair before it left while the word
-is filled. The MEL decoder it calls for a run reads a word filled eight
-bytes at a time where none of them is 0xFF. Its second sweep takes four
-quads to a vector, one to each 128 bits: the sixteen bytes from a quad's
-first bit hold its four samples, a byte shuffle picks each sample's out,
-and the magnitudes, the signs and the exponents the next row of quads
-predicts from are made sixteen samples at once. A strict decode takes a
-copy of the second sweep that also holds each quad with a residual to
-T.814's rule that one of its samples reaches the quad's exponent bound
-(7.3.2, 7.3.7): each value shifted down by one less than the bound, an
-OR of the quad's lanes and a test, sixteen samples at once; a lenient
-decode's copy does not look. The two passes after the cleanup pass
-(`fast/passes.rs`) touch no sample as they read: which samples are
-significant is a word of bits for each row, the passes read their
-bit-streams against those words and leave words of their own, and the
-rows are then changed from the words, sixteen samples at once. The
+is filled. The MEL decoder reads a word filled eight bytes at a time
+where none of them is 0xFF, and its runs are decoded a few at a time
+into a list ahead of the sweep; a row of quads where the row before took
+a run or more for every seven pairs, whose symbols a branch would
+mispredict, is read with no branch on a MEL symbol. Its second sweep
+takes four quads to a vector, one to each 128 bits: the sixteen bytes
+from a quad's first bit hold its four samples, a byte shuffle picks each
+sample's out, and the magnitudes, the signs and the exponents the next
+row of quads predicts from are made sixteen samples at once. A strict
+decode takes a copy of the second sweep that also holds each quad with a
+residual to T.814's rule that one of its samples reaches the quad's
+exponent bound (7.3.2, 7.3.7): each value shifted down by one less than
+the bound, an OR of the quad's lanes and a test, sixteen samples at
+once; a lenient decode's copy does not look. The two passes after the
+cleanup pass (`fast/passes.rs`) touch no sample as they read: which
+samples are significant is a word of bits for each row, the passes read
+their bit-streams against those words and leave words of their own, and
+the rows are then changed from the words, sixteen samples at once. The
 significance propagation pass knows most of the samples it is to visit
 before it reads a stripe, from the words of the stripe's rows and of the
 rows either side, and goes from one column that has any to the next,

@@ -569,8 +569,8 @@ impl<'a> Bits<'a> {
 /// The VLC and MEL bit-streams as the first sweep reads them: what it
 /// reads at every quad, which is all of the VLC bit-stream and, of the
 /// MEL bit-stream, the run it is in. The MEL decoder itself is apart
-/// ([`next_run`]), so that nothing here has an address and all of it
-/// stays in registers.
+/// ([`Runs`]), so that nothing here has an address and all of it stays in
+/// registers.
 struct Codewords<'a> {
     /// The VLC bit-stream.
     bits: Bits<'a>,
@@ -580,15 +580,31 @@ struct Codewords<'a> {
 }
 
 impl Codewords<'_> {
-    /// Whether the next symbol of `mel` is a one.
+    /// Whether the next symbol of the MEL bit-stream is a one, where
+    /// `take` says to take one; and false where not. `FLAT` takes it with
+    /// no branch on the symbol, for rows where runs are short and many.
+    #[expect(
+        clippy::needless_bitwise_bool,
+        reason = "the flat form takes no branch on what it is to take"
+    )]
     #[inline(always)]
-    fn symbol(&mut self, mel: &mut Mel<'_>) -> bool {
-        if self.run == 0 {
-            self.run = next_run(mel);
+    fn symbol<const FLAT: bool>(&mut self, runs: &mut Runs, take: bool) -> bool {
+        if FLAT {
+            self.run = runs.next_if(take & (self.run == 0), self.run);
+            let one = self.run < 2;
+            self.run = self.run.saturating_sub(2 * u32::from(take));
+            take & one
+        } else {
+            if !take {
+                return false;
+            }
+            if self.run == 0 {
+                self.run = runs.next();
+            }
+            let one = self.run < 2;
+            self.run = self.run.saturating_sub(2);
+            one
         }
-        let one = self.run < 2;
-        self.run = self.run.saturating_sub(2);
-        one
     }
 
     /// The codeword of a quad (T.814 7.3.5) whose context is `context`,
@@ -596,24 +612,101 @@ impl Codewords<'_> {
     /// `bits`, which are those of the word; or none for a quad that the
     /// MEL bit-stream says has nothing significant.
     #[inline(always)]
-    fn quad(&mut self, mel: &mut Mel<'_>, table: &[u32; 1024], context: u32, bits: u64) -> u32 {
+    fn quad<const FLAT: bool>(
+        &mut self,
+        runs: &mut Runs,
+        table: &[u32; 1024],
+        context: u32,
+        bits: u64,
+    ) -> u32 {
         // A quad with nothing significant beside it has a MEL symbol: 0
         // where it has nothing significant itself.
-        if context == 0 && !self.symbol(mel) {
-            return 0;
-        }
-        let entry = table[(context as usize | (bits & 127) as usize) & 1023];
+        let take = context == 0;
+        let entry = if FLAT {
+            let one = self.symbol::<true>(runs, take);
+            let keep = 0u32.wrapping_sub(u32::from(!take | one));
+            table[(context as usize | (bits & 127) as usize) & 1023] & keep
+        } else {
+            if take && !self.symbol::<false>(runs, true) {
+                return 0;
+            }
+            table[(context as usize | (bits & 127) as usize) & 1023]
+        };
         self.bits.skip_entry(entry);
         entry
     }
 }
 
-/// The MEL decoder's next run, twice its zeros and one more where a one
-/// ends it.
-#[inline(never)]
-fn next_run(mel: &mut Mel<'_>) -> u32 {
-    let (zeros, one) = mel.next_run();
-    2 * zeros + u32::from(one)
+/// The MEL decoder's runs, decoded a few at a time ahead of the first
+/// sweep, each twice its zeros and one more where a one ends it: so many
+/// are in the list that a pair of quads, which takes three at the most,
+/// never finds it empty.
+struct Runs<'a, 'b> {
+    mel: &'a mut Mel<'b>,
+    list: [u8; RUNS],
+    /// The next run, and the runs in the list.
+    at: usize,
+    len: usize,
+    /// The runs taken from the list before its last refill.
+    taken: usize,
+}
+
+/// The most runs [`Runs`] holds, and how many a refill tops it up to:
+/// few, since past the MEL bit-stream's end runs are read for nothing.
+const RUNS: usize = 16;
+const REFILL: usize = 8;
+
+impl<'a, 'b> Runs<'a, 'b> {
+    fn new(mel: &'a mut Mel<'b>) -> Self {
+        Self {
+            mel,
+            list: [0; RUNS],
+            at: 0,
+            len: 0,
+            taken: 0,
+        }
+    }
+
+    /// Makes sure three runs are in the list.
+    #[inline(always)]
+    fn ensure(&mut self) {
+        if self.len - self.at < 3 {
+            self.refill();
+        }
+    }
+
+    #[inline(never)]
+    fn refill(&mut self) {
+        self.list.copy_within(self.at..self.len, 0);
+        self.taken += self.at;
+        self.len -= self.at;
+        self.at = 0;
+        while self.len < REFILL {
+            let (zeros, one) = self.mel.next_run();
+            self.list[self.len] = (2 * zeros + u32::from(one)) as u8;
+            self.len += 1;
+        }
+    }
+
+    /// The runs taken so far.
+    fn taken(&self) -> usize {
+        self.taken + self.at
+    }
+
+    #[inline(always)]
+    fn next(&mut self) -> u32 {
+        let run = self.list[self.at % RUNS];
+        self.at += 1;
+        u32::from(run)
+    }
+
+    /// The next run where `need`, and `run` where not.
+    #[inline(always)]
+    fn next_if(&mut self, need: bool, run: u32) -> u32 {
+        let next = u32::from(self.list[self.at % RUNS]);
+        self.at += usize::from(need);
+        std::hint::select_unpredictable(need, next, run)
+    }
 }
 
 /// The first sweep (T.814 7.3.5, 7.3.6): each quad's word into `quads`,
@@ -628,7 +721,9 @@ fn next_run(mel: &mut Mel<'_>) -> u32 {
 /// a pair's first look reads the bits the pair before it left, so that
 /// it waits on no fill; what the row above gives a context is made while
 /// that row is read; and the MEL decoder is here a count of the zeros
-/// left of its run.
+/// left of its run. A row of quads where the row before took a MEL run
+/// for every few pairs, whose symbols a branch would mispredict, is read
+/// with no branch on a symbol ([`Codewords::quad`]).
 #[inline(always)]
 fn first_sweep(
     mut codewords: Codewords<'_>,
@@ -643,72 +738,99 @@ fn first_sweep(
     // column or above and after it is. A quad's is one place on from its
     // own, and each row writes the next row's behind where it reads.
     let mut north = [0u16; QUADS + 3];
+    let mut runs = Runs::new(mel);
+    // The first pair's first look reads the bits filled here.
+    codewords.bits.fill_low();
+    let pairs = qw.div_ceil(2);
+    let mut flat = false;
+    for (qy, row) in quads.chunks_mut(qw).enumerate() {
+        let top = qy == 0;
+        let taken = runs.taken();
+        if flat {
+            sweep_row::<true>(&mut codewords, &mut runs, &mut north, row, top)?;
+        } else {
+            sweep_row::<false>(&mut codewords, &mut runs, &mut north, row, top)?;
+        }
+        // A run or more for every seven pairs.
+        flat = 7 * (runs.taken() - taken) >= pairs;
+    }
+    Some(codewords.bits.read())
+}
+
+/// A row of quads of the first sweep ([`first_sweep`]), `FLAT` or not.
+#[inline(always)]
+fn sweep_row<const FLAT: bool>(
+    codewords: &mut Codewords<'_>,
+    runs: &mut Runs<'_, '_>,
+    north: &mut [u16; QUADS + 3],
+    row: &mut [u32],
+    top: bool,
+) -> Option<()> {
+    let table = &CODEWORDS[usize::from(!top)];
     // A codeword's part in the row below's contexts: whether its quad's
     // lower samples are significant, the first column's and the second's.
     let lower = |codeword: u32| (codeword >> (PATTERN + 1) & 1, codeword >> (PATTERN + 3) & 1);
-    // The first pair's first look reads the bits filled here.
-    codewords.bits.fill_low();
-    for (qy, row) in quads.chunks_mut(qw).enumerate() {
-        let top = qy == 0;
-        let table = &CODEWORDS[usize::from(!top)];
-        // The part of the quad to the left in a context.
-        let mut west = 0;
-        // The context below the quad before a pair, but for the pair's
-        // part in it, and whether that quad's last sample is significant.
-        let (mut pending, mut before) = (0, 0);
-        let mut x = 0;
-        for pair in row.chunks_mut(2) {
-            let (above, _) = north[x..].split_first_chunk_mut::<3>()?;
-            // A pair of quads takes 30 bits at most, so that the pair
-            // before left 26 or more, of which the first look reads seven
-            // while the word is filled.
-            let left = codewords.bits.hold;
-            codewords.bits.fill_low();
-            let first = codewords.quad(mel, table, u32::from(above[1]) | west, left);
-            let second = if pair.len() == 2 {
-                let context = u32::from(above[2]) | (first & NEXT);
-                codewords.quad(mel, table, context, codewords.bits.hold)
-            } else {
-                0
-            };
-            west = second & NEXT;
-            // The residuals of the quads whose bound lies above its
-            // predictor (T.814 7.3.6): both quads' prefixes, then their
-            // suffixes, then their extensions. In the first row a MEL
-            // symbol says of two such quads whether both residuals are
-            // above 2.
-            let both = top && first & second & OFF != 0;
-            let base = if both && codewords.symbol(mel) { 2 } else { 0 };
-            let head = (codewords.bits.hold & 63) as usize;
-            let index = if both && base == 0 {
-                256 + head
-            } else {
-                head | (first & OFF) as usize | ((second & OFF) << 1) as usize
-            };
-            let found = RESIDUALS[index];
-            let suffixes = codewords.bits.hold >> (found >> 8 & 7);
-            let one = suffixes & ((1 << (found >> 11 & 7)) - 1);
-            let other = suffixes >> (found >> 11 & 7) & ((1 << (found >> 14 & 7)) - 1);
-            // An extension follows a suffix of 28 or more, and the
-            // residual is then past [`MAX_BOUND`].
-            if one >= 28 || other >= 28 {
-                return None;
-            }
-            codewords.bits.skip_entry(found);
-            pair[0] = first | (base + (found >> 17 & 7) + one as u32) << RESIDUAL;
-            if let Some(quad) = pair.get_mut(1) {
-                *quad = second | (base + (found >> 20 & 7) + other as u32) << RESIDUAL;
-            }
-            let ((left, right), (after, last)) = (lower(first), lower(second));
-            above[0] = ((pending | left << 2) << 7) as u16;
-            above[1] = ((before | left | (right | after) << 2) << 7) as u16;
-            pending = right | after | last << 2;
-            before = last;
-            x += 2;
+    // The part of the quad to the left in a context.
+    let mut west = 0;
+    // The context below the quad before a pair, but for the pair's part
+    // in it, and whether that quad's last sample is significant.
+    let (mut pending, mut before) = (0, 0);
+    let mut x = 0;
+    for pair in row.chunks_mut(2) {
+        let (above, _) = north[x..].split_first_chunk_mut::<3>()?;
+        runs.ensure();
+        // A pair of quads takes 30 bits at most, so that the pair before
+        // left 26 or more, of which the first look reads seven while the
+        // word is filled.
+        let left = codewords.bits.hold;
+        codewords.bits.fill_low();
+        let first = codewords.quad::<FLAT>(runs, table, u32::from(above[1]) | west, left);
+        let second = if pair.len() == 2 {
+            let context = u32::from(above[2]) | (first & NEXT);
+            codewords.quad::<FLAT>(runs, table, context, codewords.bits.hold)
+        } else {
+            0
+        };
+        west = second & NEXT;
+        // The residuals of the quads whose bound lies above its predictor
+        // (T.814 7.3.6): both quads' prefixes, then their suffixes, then
+        // their extensions. In the first row a MEL symbol says of two such
+        // quads whether both residuals are above 2.
+        let both = top && first & second & OFF != 0;
+        let base = if codewords.symbol::<FLAT>(runs, both) {
+            2
+        } else {
+            0
+        };
+        let head = (codewords.bits.hold & 63) as usize;
+        let index = if both && base == 0 {
+            256 + head
+        } else {
+            head | (first & OFF) as usize | ((second & OFF) << 1) as usize
+        };
+        let found = RESIDUALS[index];
+        let suffixes = codewords.bits.hold >> (found >> 8 & 7);
+        let one = suffixes & ((1 << (found >> 11 & 7)) - 1);
+        let other = suffixes >> (found >> 11 & 7) & ((1 << (found >> 14 & 7)) - 1);
+        // An extension follows a suffix of 28 or more, and the residual is
+        // then past [`MAX_BOUND`].
+        if one >= 28 || other >= 28 {
+            return None;
         }
-        north[x] = (pending << 7) as u16;
+        codewords.bits.skip_entry(found);
+        pair[0] = first | (base + (found >> 17 & 7) + one as u32) << RESIDUAL;
+        if let Some(quad) = pair.get_mut(1) {
+            *quad = second | (base + (found >> 20 & 7) + other as u32) << RESIDUAL;
+        }
+        let ((left, right), (after, last)) = (lower(first), lower(second));
+        above[0] = ((pending | left << 2) << 7) as u16;
+        above[1] = ((before | left | (right | after) << 2) << 7) as u16;
+        pending = right | after | last << 2;
+        before = last;
+        x += 2;
     }
-    Some(codewords.bits.read())
+    north[x] = (pending << 7) as u16;
+    Some(())
 }
 
 /// The ones of each lane of `of`, numbers below 16, from `ones`, which
