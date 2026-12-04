@@ -1152,7 +1152,9 @@ impl<T: Lane> Strip<T> {
     /// into `into`, where the strip has not already: each code-block at its
     /// place in the subband, the subband's first sample at `pad` and its
     /// rows `stride` apart, as the halves of a level's lines lie
-    /// ([`Level::direct`]). The strip holds none of its samples.
+    /// ([`Level::direct`]). The strip holds none of its samples. Gives
+    /// whether it decoded a code-block: where it did not, the row's samples
+    /// are all zeros.
     fn fill(
         &mut self,
         v: u32,
@@ -1160,11 +1162,12 @@ impl<T: Lane> Strip<T> {
         (stride, pad): (usize, usize),
         ops: &Ops<T>,
         ctx: &mut Ctx<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let band = self.band;
         let k = (v >> band.ycb)
             .saturating_sub(band.by0)
             .min(band.bh.saturating_sub(1));
+        let mut any = false;
         if (v < self.y0 || v >= self.y1) && self.held != k {
             self.held_row(k);
             self.zero = false;
@@ -1175,6 +1178,7 @@ impl<T: Lane> Strip<T> {
                 let oy = (cb.rect.y0 - band.rect.y0) as usize;
                 let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
                 let decoded = ctx.decode_block(&band, cb, self.roi, self.style)?;
+                any |= decoded;
                 if !decoded && bw == self.width {
                     // Between the rows of a block as wide as the subband lie
                     // only the margins and spare samples of the lines'
@@ -1195,7 +1199,7 @@ impl<T: Lane> Strip<T> {
                 );
             }
         }
-        Ok(())
+        Ok(any)
     }
 
     /// Whether the strip holds subband row `v`.
@@ -1357,6 +1361,13 @@ struct Level<T> {
     evens: usize,
     /// Whether a level held whole has been synthesised.
     done: bool,
+    /// Whether the odd lines of a level held whole and decoded straight
+    /// into ([`fill_direct`]) are all zeros, no code-block of the two
+    /// subbands they come from decoded, as of a short prefix's finer
+    /// levels: synthesised horizontally they are zeros, every step keeping
+    /// zeros as they are, and they are written so, the even lines alone
+    /// synthesised ([`horizontal_lines`](Self::horizontal_lines)).
+    odd_zeros: bool,
     /// Whether the code-blocks of the level's subbands, and of the lowest
     /// resolution's below the first level, are decoded straight into the
     /// halves of its lines, no strip between ([`fill_direct`]): where every
@@ -1681,6 +1692,15 @@ impl<T: Lane> Level<T> {
             across(level, &self.lo_lines, &self.hi_lines, out, &plan);
             return;
         }
+        // Odd lines of zeros are written so, and the even lines, which lie
+        // first, synthesised alone.
+        let lines = if self.odd_zeros && self.evens > 0 {
+            self.ring[self.base + self.evens * self.stride..self.base + lines * self.stride]
+                .fill(T::default());
+            self.evens
+        } else {
+            lines
+        };
         // Each margin sample down every line at once: the lines are alike,
         // and each takes the same moves in the same order as one at a time.
         let halves = [
@@ -2351,6 +2371,7 @@ fn synthesise_whole<T: Lane>(
         for y in rect.y0..rect.y1 {
             gather(levels, strips, j, y, ops, ctx)?;
         }
+        levels[j].odd_zeros = false;
         levels[j].horizontal_lines(j > 0, ops, ctx.level);
     } else {
         for y in rect.y0..rect.y1 {
@@ -2424,6 +2445,7 @@ fn fill_direct<T: Lane>(
     let (hi_even, hi_odd) = lv.hi_lines.split_at_mut(split);
     let (strips_low, own) = strips.split_at_mut(1 + 3 * j);
     let mut below_done = j == 0;
+    let mut odd_data = false;
     let mut y = y0;
     while y < y1 {
         let v = y / 2;
@@ -2443,10 +2465,10 @@ fn fill_direct<T: Lane>(
             }
         } else {
             if !own[1].holds(v) {
-                own[1].fill(v, lo_odd, place, ops, ctx)?;
+                odd_data |= own[1].fill(v, lo_odd, place, ops, ctx)?;
             }
             if !own[2].holds(v) {
-                own[2].fill(v, hi_odd, place, ops, ctx)?;
+                odd_data |= own[2].fill(v, hi_odd, place, ops, ctx)?;
             }
         }
         // The lines up to the next that comes to a row a strip does not
@@ -2463,6 +2485,7 @@ fn fill_direct<T: Lane>(
         let next = (2 * u64::from(next_even)).min(2 * u64::from(next_odd) + 1);
         y = next.min(u64::from(y1)) as u32;
     }
+    lv.odd_zeros = !odd_data;
     if j > 0 {
         let below = &below[j - 1];
         let (lw, _) = lv.halves();
