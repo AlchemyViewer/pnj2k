@@ -101,13 +101,16 @@ impl Prepared {
         self.raw_channels = image.channels;
         self.copied = false;
         self.flip = params.flip_rows;
+        // Whether a JP2 file's palette looks component `c` up: its samples
+        // are then indices, and an average of two looks up a colour of
+        // neither.
+        let looked_up = |c: usize| params.jp2.as_ref().is_some_and(|jp2| jp2.looks_up(c));
         // An alpha a JP2 file's palette looks up holds indices, not
         // opacity: a file without it cannot give the channel they index,
         // and a pixel's index says nothing of whether it is transparent. It
         // is coded as it is, neither dropped nor filled under, each being a
         // saving and no more.
-        let alpha = alpha_channel(n)
-            .filter(|&alpha| !params.jp2.as_ref().is_some_and(|jp2| jp2.looks_up(alpha)));
+        let alpha = alpha_channel(n).filter(|&alpha| !looked_up(alpha));
         if let Some(alpha) = alpha {
             if params.drop_opaque_alpha && rows.rows().all(|row| vector::opaque(level, row, n)) {
                 // The alpha is the last channel: it is left out where the
@@ -117,7 +120,9 @@ impl Prepared {
                 // Smooth where it is coded lossily; flat costs a lossless
                 // encode less.
                 self.copy(&rows)?;
-                fill_transparent(&mut self.samples, w, h, n, alpha, !params.reversible)?;
+                let indices = (0..n).filter(|&c| looked_up(c)).fold(0, |m, c| m | 1 << c);
+                let smooth = !params.reversible;
+                fill_transparent(&mut self.samples, w, h, n, alpha, smooth, indices)?;
             }
         }
         if let Some((tw, th)) = params.size {
@@ -133,10 +138,7 @@ impl Prepared {
                 // colours of none of the pixels they came from: such an
                 // image is resized as editors resize an indexed one, each
                 // pixel made a copy of the image's pixel nearest it.
-                let indexed = params
-                    .jp2
-                    .as_ref()
-                    .is_some_and(|jp2| (0..usize::from(self.channels)).any(|c| jp2.looks_up(c)));
+                let indexed = (0..usize::from(self.channels)).any(looked_up);
                 self.resize(tw, th, params.content, indexed)?;
             }
         }
@@ -509,6 +511,14 @@ impl Srgb {
 /// between the four coarser pixels nearest it where `smooth`, else its
 /// parent's alone. Pixels with any alpha keep their colour, and alpha is
 /// left as it is.
+///
+/// The components of `indices`, bit `c` for component `c`, are a JP2
+/// palette's indices, whose averages look up colours of none of the pixels
+/// averaged: they are copied whole from one pixel with alpha instead. Each
+/// pixel of the pyramid picks the pixel its heaviest quarter picks, and
+/// one without alpha takes the pick of the finest level above it with
+/// weight. Without a pixel with alpha in the image, they are left as they
+/// are.
 fn fill_transparent(
     samples: &mut [u8],
     w: usize,
@@ -516,9 +526,15 @@ fn fill_transparent(
     n: usize,
     alpha: usize,
     smooth: bool,
+    indices: u32,
 ) -> Result<(), Error> {
+    // No pixel picked.
+    const NONE: u32 = u32::MAX;
     // (colour sums times weight, weight), per level.
     let mut levels: Vec<(usize, usize, Vec<f32>, Vec<f32>)> = Vec::new();
+    // Where there are indices, the pixel each level's pixels pick, from
+    // the second level on: a pixel of the image has fewer than 2^30.
+    let mut picks: Vec<Vec<u32>> = Vec::new();
     // Four bytes a sample: more than a 32-bit address space holds for the
     // largest images, which fail here rather than abort.
     let mut colour = filled(w * h * n, 0f32)?;
@@ -545,7 +561,37 @@ fn fill_transparent(
                 }
             }
         }
+        if indices != 0 {
+            // The heaviest quarter's pick, or the pixel itself on the
+            // image's level.
+            let below = picks.last();
+            let mut heaviest = filled(nw * nh, 0f32)?;
+            let mut pick = filled(nw * nh, NONE)?;
+            for y in 0..lh {
+                for x in 0..lw {
+                    let (i, j) = (y * lw + x, (y / 2) * nw + x / 2);
+                    if wgt[i] > heaviest[j] {
+                        heaviest[j] = wgt[i];
+                        pick[j] = below.map_or(i as u32, |b| b[i]);
+                    }
+                }
+            }
+            picks.push(pick);
+        }
         levels.push((nw, nh, c2, w2));
+    }
+    // A pixel of no weight takes its parent's pick, coarsest level first.
+    for k in (0..picks.len().saturating_sub(1)).rev() {
+        let (lw, lh, pw) = (levels[k + 1].0, levels[k + 1].1, levels[k + 2].0);
+        let (finer, coarser) = picks.split_at_mut(k + 1);
+        let (here, parent) = (&mut finer[k], &coarser[0]);
+        for y in 0..lh {
+            for x in 0..lw {
+                if here[y * lw + x] == NONE {
+                    here[y * lw + x] = parent[(y / 2) * pw + x / 2];
+                }
+            }
+        }
     }
     // Push: every level's average where it has weight, else the coarser
     // level's.
@@ -586,10 +632,21 @@ fn fill_transparent(
         coarse = here;
         (coarse_w, coarse_h) = (lw, lh);
     }
-    for (i, px) in samples.chunks_exact_mut(n).enumerate() {
-        if px[alpha] == 0 {
-            for c in (0..n).filter(|&c| c != alpha) {
-                px[c] = coarse[i * n + c].round().clamp(0.0, 255.0) as u8;
+    for i in 0..w * h {
+        if samples[i * n + alpha] != 0 {
+            continue;
+        }
+        // The pixel whose indices this one takes: one with alpha, which no
+        // fill changes.
+        let from = picks.first().map_or(NONE, |p| {
+            let (x, y) = (i % w, i / w);
+            p[(y / 2) * levels[1].0 + x / 2]
+        });
+        for c in (0..n).filter(|&c| c != alpha) {
+            if indices >> c & 1 == 0 {
+                samples[i * n + c] = coarse[i * n + c].round().clamp(0.0, 255.0) as u8;
+            } else if from != NONE {
+                samples[i * n + c] = samples[from as usize * n + c];
             }
         }
     }
@@ -811,7 +868,7 @@ mod tests {
         }
         let red = |smooth| {
             let mut px = px.clone();
-            fill_transparent(&mut px, w, 1, 4, 3, smooth).unwrap();
+            fill_transparent(&mut px, w, 1, 4, 3, smooth, 0).unwrap();
             px.as_chunks::<4>()
                 .0
                 .iter()
@@ -825,6 +882,57 @@ mod tests {
         let step = |v: &[u8]| v.windows(2).map(|p| p[0].abs_diff(p[1])).max().unwrap();
         assert!(step(&smooth[3..w - 3]) <= 15, "{smooth:?}");
         assert!(step(&flat[3..w - 3]) > 50, "{flat:?}");
+    }
+
+    /// A fill copies a palette's indices whole from a pixel with alpha
+    /// near the one filled, smooth or not, where an average of them would
+    /// look up a colour of none of the pixels around, and fills the
+    /// components taken as they are as it did.
+    #[test]
+    fn a_fill_copies_indices_from_a_pixel_with_alpha() {
+        // An index, a component taken as it is and an alpha. Pixels with
+        // alpha have indices 10 and 200 on alternate rows of the left
+        // half, 30 and 60 of the right; the outer three columns of each
+        // side have none, over index 77.
+        let (w, h) = (16usize, 8usize);
+        let clear = |x: usize| !(3..w - 3).contains(&x);
+        let px: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let index = match (clear(x), x < w / 2, y % 2) {
+                    (true, ..) => 77,
+                    (false, true, 0) => 10,
+                    (false, true, _) => 200,
+                    (false, false, 0) => 30,
+                    (false, false, _) => 60,
+                };
+                [index, (x * 16 + y) as u8, if clear(x) { 0 } else { 255 }]
+            })
+            .collect();
+        for smooth in [true, false] {
+            let fill = |indices| {
+                let mut px = px.clone();
+                fill_transparent(&mut px, w, h, 3, 2, smooth, indices).unwrap();
+                px
+            };
+            let (copied, averaged) = (fill(1), fill(0));
+            for (i, (p, a)) in copied.chunks(3).zip(averaged.chunks(3)).enumerate() {
+                let x = i % w;
+                assert_eq!(p[1..], a[1..], "pixel {i}, smooth {smooth}");
+                let sides: [u8; 2] = if x < w / 2 { [10, 200] } else { [30, 60] };
+                if clear(x) {
+                    assert!(sides.contains(&p[0]), "pixel {i}, smooth {smooth}: {p:?}");
+                } else {
+                    assert_eq!(p, &px[i * 3..][..3], "pixel {i}, smooth {smooth}");
+                }
+            }
+            // An average of the indices is none of them.
+            let indices = [10, 200, 30, 60];
+            assert!(
+                averaged.chunks(3).any(|p| !indices.contains(&p[0])),
+                "smooth {smooth}"
+            );
+        }
     }
 
     #[test]

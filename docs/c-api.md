@@ -693,7 +693,7 @@ the preset's:
 | Field | Does |
 |---|---|
 | `comment` | a comment marker segment's text, NUL-terminated UTF-8, written in ISO/IEC 8859-15 (Latin-9) as its registration says; NULL for none |
-| `flags` | `PNJ2K_ENCODE_REVERSIBLE` (lossless: the 5/3 wavelet, the reversible colour transform, every pass), `PNJ2K_ENCODE_FLIP_ROWS`, `PNJ2K_ENCODE_PACKET_LENGTHS` (PLT, added to the codestream's markers), `PNJ2K_ENCODE_FILL_TRANSPARENT` (fill the colour under alpha 0 from its neighbours), `PNJ2K_ENCODE_NO_QUALITY_CAP` (the default; it makes a `quality_cap` that is set ignored) |
+| `flags` | `PNJ2K_ENCODE_REVERSIBLE` (lossless: the 5/3 wavelet, the reversible colour transform, every pass), `PNJ2K_ENCODE_FLIP_ROWS`, `PNJ2K_ENCODE_PACKET_LENGTHS` (PLT, added to the codestream's markers), `PNJ2K_ENCODE_FILL_TRANSPARENT` (fill the colour under alpha 0 from its neighbours, palette indices copied whole from one), `PNJ2K_ENCODE_NO_QUALITY_CAP` (the default; it makes a `quality_cap` that is set ignored) |
 | `content` | `PNJ2K_CONTENT_COLOUR`; `PNJ2K_CONTENT_DATA` for packed maps (no colour transform, equal weights); `PNJ2K_CONTENT_NORMAL` for normal maps (renormalised when resized; lossless with a colour transform selected by estimated encoded size) |
 | `weighting` | `PNJ2K_WEIGHTING_DEFAULT` (the preset's), `_OFF`, `_CHROMA`, or `_DISTANCE` with `pixels_per_degree` above 0 |
 | `resize_width`, `resize_height` | resize first: colour in linear light, normals renormalised; by nearest pixels where a palette looks up a component, its samples being indices |

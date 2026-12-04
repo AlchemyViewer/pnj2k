@@ -999,7 +999,8 @@ packed data without colour conversion. An image a JP2 palette looks up a
 component of holds indices, and is resized by nearest pixels instead, each
 pixel a copy of the image's pixel nearest it. Transparent fill propagates colour
 through a pyramid, interpolating bilinearly for lossy output and using the
-parent colour for lossless output.
+parent colour for lossless output. Components a JP2 palette looks up are
+copied instead, from the pixel with alpha each level of the pyramid picks.
 
 The forward wavelet transforms each component in place, columns then rows
 of the current LL band, with low-pass and high-pass halves as in decoding.

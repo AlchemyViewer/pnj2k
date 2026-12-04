@@ -578,6 +578,63 @@ fn a_resize_copies_the_nearest_pixels_of_an_image_a_palette_looks_up() {
     }
 }
 
+/// Under an alpha taken as it is, a fill gives a pixel of no alpha the
+/// indices of a pixel with alpha near it, where an average of the indices
+/// around would look up a colour of none of them: every pixel decodes to
+/// the colours of a pixel with alpha.
+#[test]
+fn a_fill_under_palette_colours_copies_a_pixel_with_alpha() {
+    let (w, h) = (16u32, 16u32);
+    let clear = |x: u32, y: u32| x < 3 || y >= 13;
+    let px: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            match (clear(x, y), y % 2) {
+                (true, _) => [77, 0],
+                (false, 0) => [10, 255],
+                (false, _) => [200, 255],
+            }
+        })
+        .collect();
+    let image = ImageRef::new(&px, w, h, (w * 2) as usize, 2);
+    let values: Vec<i64> = (0..256).flat_map(|e| [e, 255 - e, e / 2]).collect();
+    let palette = Palette::new(&[(8, false); 3], values);
+    let (pal, direct) = (ComponentMapping::palette, ComponentMapping::direct);
+    let mapping = [pal(0, 0), pal(0, 1), pal(0, 2), direct(1)];
+    let defs = [ChannelDefinition::new(3, ChannelDefinition::OPACITY, 0)];
+    let encode = |fill: bool| {
+        let jp2 = Jp2::new()
+            .palette(palette.clone(), &mapping)
+            .channels(&defs);
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .fill_transparent(fill)
+            .jp2(jp2)
+            .build()
+            .unwrap();
+        Encoder::new(params).encode(&image).unwrap()
+    };
+    let bytes = encode(true);
+    assert!(bytes != encode(false), "nothing filled");
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    assert!(cs.warnings().is_empty(), "{:?}", cs.warnings());
+    let img = Decoder::new().decode(&cs, &bytes, &request()).unwrap();
+    let colour = |e: u8| [e, 255 - e, e / 2];
+    for (i, p) in img.as_u8().unwrap().chunks(4).enumerate() {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        if clear(x, y) {
+            assert_eq!(p[3], 0, "pixel ({x}, {y})");
+            assert!(
+                p[..3] == colour(10) || p[..3] == colour(200),
+                "pixel ({x}, {y}): {p:?}"
+            );
+        } else {
+            let e = if y % 2 == 0 { 10 } else { 200 };
+            assert_eq!(p, [colour(e)[0], colour(e)[1], colour(e)[2], 255]);
+        }
+    }
+}
+
 /// An image of channels past its colours holds a channel definition box
 /// listing every channel (T.800 I.5.3.6), with or without a definition
 /// given: the colours in order, then channels of unspecified type and no

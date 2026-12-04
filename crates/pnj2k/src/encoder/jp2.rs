@@ -102,7 +102,9 @@ impl Jp2 {
     /// cannot give: it is kept, as an alpha that is not opaque is. Its
     /// indices say nothing of opacity, so
     /// [`fill_transparent`](super::EncodeParamsBuilder::fill_transparent)
-    /// fills nothing under it.
+    /// fills nothing under it. Under an alpha taken as it is, a fill copies
+    /// the components the mapping looks up from a pixel with alpha near the
+    /// one filled, rather than averaging indices.
     ///
     /// A resize ([`resize`](super::EncodeParamsBuilder::resize)) of an
     /// image the mapping looks up any component of averages nothing: each

@@ -1189,7 +1189,10 @@ impl EncodeParamsBuilder {
     ///
     /// The alpha is the second of two channels or the fourth of four. One
     /// that a JP2 file's palette looks up ([`Jp2::palette`]) holds indices,
-    /// not opacity, and nothing is filled.
+    /// not opacity, and nothing is filled. Under an alpha taken as it is,
+    /// the components such a palette looks up hold indices too, whose
+    /// averages look up colours of none of the pixels around: a pixel filled
+    /// copies them whole from a pixel with alpha near it.
     #[must_use]
     pub fn fill_transparent(mut self, fill: bool) -> Self {
         self.params.fill_transparent = fill;
