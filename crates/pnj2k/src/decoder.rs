@@ -2539,7 +2539,9 @@ impl Decoder {
     /// count: where [`coded_error`] estimates the quantisation leaves under
     /// [`FINE_ERROR`]. The colour transform's three go together, judged by
     /// the error the transform's red, green and blue take from theirs
-    /// (T.800 G-12 to G-14), each its own share of the mean.
+    /// (T.800 G-12 to G-14), each its own share of the mean. Data that is
+    /// none, no code-block holding any, as a prefix's that ends before them
+    /// is, synthesises to zeros in either arithmetic, and keeps fixed point.
     fn float_where_fine(
         &mut self,
         tile: &Tile,
@@ -2547,12 +2549,8 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         mct: bool,
     ) {
-        // A decode that takes fewer layers than the codestream has leaves
-        // packets to come.
-        let layers = req.layers.is_none_or(|l| l >= p.layers).then_some(p.layers);
-        let error = |c: usize, cap: f64| {
-            coded_error(tile, c, req.reduce, layers, p.comps[c].roi_shift, cap)
-        };
+        let error =
+            |c: usize, cap: f64| coded_error(tile, c, req.reduce, p.comps[c].roi_shift, cap);
         let mut first = 0;
         if mct && self.paths[0] == Path::Irr16 {
             // Over red, green and blue: luma once each, Cb and Cr by the
@@ -2561,21 +2559,26 @@ impl Decoder {
             let cb = (ICT_CB_G * ICT_CB_G + ICT_CB_B * ICT_CB_B) / 3.0;
             let cr = (ICT_CR_R * ICT_CR_R + ICT_CR_G * ICT_CR_G) / 3.0;
             let limit = FINE_ERROR * (1.0 + cb + cr);
-            let mut sum = error(0, limit);
+            let (mut sum, mut held) = error(0, limit);
             if sum < limit {
-                sum += cb * error(1, (limit - sum) / cb);
+                let (e, h) = error(1, (limit - sum) / cb);
+                (sum, held) = (sum + cb * e, held || h);
             }
             if sum < limit {
-                sum += cr * error(2, (limit - sum) / cr);
+                let (e, h) = error(2, (limit - sum) / cr);
+                (sum, held) = (sum + cr * e, held || h);
             }
-            if sum < limit {
+            if held && sum < limit {
                 self.paths[..3].fill(Path::Irr32);
             }
             first = 3;
         }
         for c in first..p.comps.len() {
-            if self.needed[c] && self.paths[c] == Path::Irr16 && error(c, FINE_ERROR) < FINE_ERROR {
-                self.paths[c] = Path::Irr32;
+            if self.needed[c] && self.paths[c] == Path::Irr16 {
+                let (e, held) = error(c, FINE_ERROR);
+                if held && e < FINE_ERROR {
+                    self.paths[c] = Path::Irr32;
+                }
             }
         }
     }
@@ -3898,45 +3901,49 @@ fn synthesis_norm(norms: &[f64; 11], l: usize) -> f64 {
 /// An estimate of the error, in squared code values a sample, that the
 /// quantisation of what component `c`'s code-blocks of `tile` hold leaves
 /// in its samples at the resolution a decode discarding `reduce` levels
-/// gives, the codestream having `layers` quality layers, `None` where the
-/// decode takes fewer of them than it has, and the component the
-/// region-of-interest shift `roi`; or, as soon as it is known to be, some
-/// value at least `cap`.
+/// gives, the component having the region-of-interest shift `roi`; or, as
+/// soon as it is known to be, some value at least `cap`. With it, whether
+/// any code-block holds data.
 ///
 /// A code-block whose passes reach bit-plane `p` from the bottom leaves
 /// each of its significant coefficients within an interval of its
 /// subband's step times `2^p`, and the error of one spread evenly over its
 /// interval is that squared over twelve; the synthesis carries it to the
 /// samples times its subband's norm squared ([`LOW_NORMS`]). A block's
-/// significant coefficients are taken to be all of them; where every
-/// packet of its resolution's precincts has been read, as many as its
-/// bytes can have given signs to ([`SIGNIFICANT_PER_BYTE`]) where that is
-/// fewer: the encoder found the rest under the step it stopped at, and a
+/// significant coefficients are taken to be as many as its bytes can have
+/// given signs to ([`SIGNIFICANT_PER_BYTE`]) where that is fewer than all
+/// of them: the encoder found the rest under the step it stopped at, and a
 /// block of an image's smooth part, which holds little more than the zeros
-/// its bytes describe, takes them to be zero with little error. A block a
-/// later packet may refine has stopped where its bytes ran out, and the
-/// rest may be anything under its step. The blocks' errors are summed and
-/// spread over the samples. A block no packet included holds nothing,
-/// which is exact where every packet of its resolution's precincts has
-/// been read: the coefficients the encoder sent none of are those it took
-/// to be zero. Where some packet is still to come, the data is not fine. With the shift, a block's planes are its
-/// subband's and the shift's, and the background's lowest is the bound.
-fn coded_error(tile: &Tile, c: usize, reduce: u8, layers: Option<u16>, roi: u8, cap: f64) -> f64 {
+/// its bytes describe, takes them to be zero with little error. The
+/// blocks' errors are summed and spread over the samples. A block no
+/// packet included holds nothing and adds none: the coefficients the
+/// encoder sent none of are those it took to be zero.
+///
+/// It is the error of the data a decode holds, so of a prefix too, and of
+/// a decode of fewer layers than the codestream has: what packets are
+/// still to come add only to the error of the decode as an estimate of
+/// the whole file's, and a prefix whose data is fine, as a texture's later
+/// prefixes are, decodes in floating point as the whole file would. Of
+/// the 119 textures coded with the Second Life preset, prefixes kept in
+/// fixed point whatever their data had stayed more than 0.05 dB below
+/// OpenJPEG 2.5.4 against the original in 5 of 116 at 600 bytes (by up to
+/// 1.4 dB), 8 of 100 at 2000, 7 of 81 at 8000 and 20 of 118 at half the
+/// file. With the shift, a block's planes are its subband's and the
+/// shift's, and the background's lowest is the bound.
+fn coded_error(tile: &Tile, c: usize, reduce: u8, roi: u8, cap: f64) -> (f64, bool) {
     let res = tile.comp_resolutions(c);
     let Some(top) = tile.comps[c].levels.checked_sub(reduce) else {
-        return f64::INFINITY;
+        return (f64::INFINITY, false);
     };
     let top = usize::from(top);
     let samples = res[top].rect.area() as f64;
     if samples == 0.0 {
-        return f64::INFINITY;
+        return (f64::INFINITY, false);
     }
     let cap = cap * samples;
     let mut error = 0.0;
-    // From the finest resolution, whose code-blocks a prefix most often
-    // has yet to include, so that a prefix is found coarse at once.
+    let mut held = false;
     for (r, rr) in res[..=top].iter().enumerate().rev() {
-        let read = layers.is_some_and(|l| tile.res_precincts(rr).iter().all(|p| p.complete >= l));
         // The levels a subband of this resolution is synthesised through.
         let levels = if r == 0 { top } else { top + 1 - r };
         for band in tile.res_bands(rr) {
@@ -3952,31 +3959,26 @@ fn coded_error(tile: &Tile, c: usize, reduce: u8, layers: Option<u16>, roi: u8, 
             let planes = band.mb + i32::from(roi);
             for block in tile.band_blocks(band) {
                 if block.passes == 0 {
-                    if read {
-                        continue;
-                    }
-                    return f64::INFINITY;
+                    continue;
                 }
                 // The cleanup pass of the block's top plane, then three
                 // passes a plane.
                 let top = planes - 1 - i32::from(block.zero_planes);
                 let lowest = (top - (block.passes - 1).div_ceil(3) as i32).max(0);
-                let mut significant = block.rect.area();
-                if read {
-                    let bytes: u64 = tile
-                        .block_contributions(block)
-                        .map(|k| u64::from(k.len))
-                        .sum();
-                    significant = significant.min(SIGNIFICANT_PER_BYTE * bytes);
-                }
+                let bytes: u64 = tile
+                    .block_contributions(block)
+                    .map(|k| u64::from(k.len))
+                    .sum();
+                let significant = block.rect.area().min(SIGNIFICANT_PER_BYTE * bytes);
                 error += unit * 4f64.powi(lowest) * significant as f64;
+                held = true;
                 if error >= cap {
-                    return error / samples;
+                    return (error / samples, held);
                 }
             }
         }
     }
-    error / samples
+    (error / samples, held)
 }
 
 /// What the colour transform does in a tile.

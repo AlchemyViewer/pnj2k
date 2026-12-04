@@ -105,10 +105,10 @@ limits of the 40 HTJ2K ones, in lenient and in strict mode
 the 9/7 in 16-bit fixed point but where a decode's data is fine, and
 T.803's codestreams are quantised finely: whole, 22 of the 23 decode in
 floating point by default, `p1_05` in fixed point, and 39 of the 40
-HTJ2K ones, `ds1_ht_05_b11` in fixed point. A prefix of each with packets
-still to come keeps fixed point, and the prefixes are held to floating
-point's decode of them
-(`prefixes_decode_alike_in_fixed_and_floating_point`).
+HTJ2K ones, `ds1_ht_05_b11` in fixed point. A prefix of each takes
+floating point where the data it holds is that fine and keeps fixed point
+where it is coarser, and the prefixes are held to floating point's decode
+of them (`prefixes_decode_alike_in_fixed_and_floating_point`).
 
 `p0_05` and `p1_03` leave the least room: both are quantised finely
 enough that their limits lie near what a decoder's own rounding costs.

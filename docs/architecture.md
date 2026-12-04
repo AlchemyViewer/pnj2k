@@ -709,18 +709,19 @@ whole near-lossless textures came out up to 7.7 dB below `f32` and
 OpenJPEG, a flat colour in six a code value off. The estimate takes each
 code-block's passes to the lowest bit-plane they reach, the error of a
 coefficient spread evenly over its interval there, its subband's step
-and the synthesis's norm for its subband; where every packet of the
-block's resolution has been read, as many coefficients as the block's
-bytes can have given signs to, at eight a byte, where that is fewer than
-the block's, the encoder having found the rest under the step it stopped
-at; and a block no packet included as exact where
-every packet of its resolution's precincts has been read, and the data as
-coarse where one is still to come. The colour transform's three go
+and the synthesis's norm for its subband; as many coefficients as the
+block's bytes can have given signs to, at eight a byte, where that is
+fewer than the block's, the encoder having found the rest under the step
+it stopped at; and a block no packet included as exact. It is the error
+of the data the decode holds, so a prefix, or a decode of fewer layers
+than the codestream has, is judged as the whole file is: what packets
+are still to come add to its error only as an estimate of the whole
+file's, which both arithmetics share. The colour transform's three go
 together, by the error the transform's red, green and blue take from
 theirs. So nearly every whole decode of a texture, and of its reduced
-resolutions, runs in `f32`, and a prefix with packets still to come keeps
-fixed point, as streaming wants, as does a decode of fewer layers than
-the codestream has. The budget counts a component the
+resolutions, runs in `f32`, as do its later prefixes, and its first
+bytes, whose data is coarse, keep fixed point. The budget counts a
+component the
 headers give fixed point at both sample types' sizes (`counted_lanes`),
 for a tile's packets may send it to `f32` and another tile's not, and
 `tile_body` checks the headers' paths against the budget's before it

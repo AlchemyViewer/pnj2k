@@ -47,10 +47,12 @@ as written.
   about two code values RMS. Whole near-lossless textures, which fixed
   point decoded up to 7.7 dB below floating point and OpenJPEG, and flat
   colours, a sixth of which it put a code value off, decode as floating
-  point does; a prefix with packets still to come, or a decode of fewer
-  layers than the codestream has, keeps fixed point. A
-  decode's memory budget counts such a component at floating point's
-  size.
+  point does. So do prefixes, and decodes of fewer layers than the
+  codestream has, whose data is that fine, as a texture's later prefixes
+  are, where in fixed point up to a sixth of them came out more than
+  0.05 dB below OpenJPEG; a texture's first bytes, whose data is coarser,
+  keep fixed point. A decode's memory budget counts such a component at
+  floating point's size.
 - The 5/3 wavelet and reversible colour transform in 16-bit integers,
   which components of up to 8 bits with at most 14 bit-planes take,
   saturate: coefficients a codestream gives that no image does can take a

@@ -182,11 +182,11 @@ A prefix decodes to exactly this:
   in 16-bit fixed point by default, and in floating point where the
   packets a decode reads hold data fine enough for fixed point's own
   rounding to count: where the quantisation error they leave comes to
-  under about two code values RMS. A prefix that leaves some packet of the
-  resolutions decoded still to come, or a decode of fewer layers than the
-  codestream has, counts as coarse and keeps fixed point; a later prefix,
-  or the whole file, may take floating point. The two lie within about a
-  code value of each other.
+  under about two code values RMS. That is judged from the data a decode
+  holds, so a prefix, or a decode of fewer layers than the codestream has,
+  takes floating point where what it holds is that fine, and keeps fixed
+  point where it is coarser, as a texture's first bytes are. The two lie
+  within about a code value of each other.
 - **Samples out of range.** A pass decoded past its codeword's data can
   give a coefficient several times what the whole file gives it, and the
   image an area far outside a component's range, which the output clamps

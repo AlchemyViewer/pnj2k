@@ -1154,6 +1154,63 @@ fn a_flat_colour_coded_finely_decodes_to_the_colour() {
     }
 }
 
+/// A prefix is judged by the data it holds ([`super::coded_error`]), as
+/// the whole file is: a prefix of a texture coded finely in one layer
+/// takes floating point, its code-blocks yet to come adding nothing, and
+/// gives floating point's pixels, where every prefix with packets still to
+/// come once kept fixed point and some came out below floating point's
+/// and OpenJPEG's. The first of two layers, coded coarsely, keeps fixed
+/// point, as does a prefix that ends before any code-block's data, whose
+/// samples are the middle of the range in either arithmetic.
+#[test]
+fn a_prefix_is_judged_by_the_data_it_holds() {
+    use super::Path::{Irr16, Irr32};
+    use crate::encode::Layer;
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let (w, h) = (128u32, 128u32);
+    let px = busy_image(w, h, 3, 9);
+    let image = ImageRef::new(&px, w, h, w as usize * 3, 3);
+    let encode = |layers: &[Layer]| {
+        let params = EncodeParams::builder()
+            .levels(5)
+            .layers(layers)
+            .build()
+            .unwrap();
+        Encoder::new(params).encode(&image).unwrap()
+    };
+    let mut decoder = Decoder::new();
+    // The paths the first three components took in a decode of `len`
+    // bytes of `data`, and whether it gave floating point's pixels.
+    let mut paths = |data: &[u8], len: usize| {
+        let cut = &data[..len];
+        let cs = Codestream::parse(cut, Mode::Lenient).unwrap();
+        let got = decoder.decode(&cs, cut, &DecodeRequest::new()).unwrap();
+        let paths = decoder.paths[..3].to_vec();
+        let float = DecodeRequest::new().fixed_point(false);
+        let want = decoder.decode(&cs, cut, &float).unwrap();
+        (paths, got.as_u8() == want.as_u8())
+    };
+    let fine = encode(&[Layer::All]);
+    for share in [4, 2] {
+        let (got, same) = paths(&fine, fine.len() / share);
+        assert_eq!(got, [Irr32; 3], "a fine prefix, 1/{share}");
+        assert!(same, "a fine prefix, 1/{share}, against floating point");
+    }
+    let sod = fine.windows(2).position(|b| b == [0xFF, 0x93]).unwrap();
+    assert_eq!(paths(&fine, sod + 2).0, [Irr16; 3], "no code-block's data");
+    let layered = encode(&[Layer::Psnr(30.0), Layer::All]);
+    let cs = Codestream::parse(&layered, Mode::Strict).unwrap();
+    let first = super::layer_ends(&cs, &layered).unwrap()[0];
+    let first = usize::try_from(first).unwrap();
+    assert_eq!(paths(&layered, first).0, [Irr16; 3], "a coarse first layer");
+    assert_eq!(
+        paths(&layered, layered.len()).0,
+        [Irr32; 3],
+        "the whole file"
+    );
+}
+
 /// The synthesis norms the estimate of a decode's quantisation error takes
 /// are the transform's own: a coefficient of 1 in one band of a line,
 /// synthesised through the levels above it in `f64`, comes to a line of
