@@ -748,29 +748,36 @@ impl Decoder {
             outside_faults(&mut faults, &mut buf, data, blk.contributions, &taken);
         }
         // Each segment's bytes, with room after them for their bit-streams
-        // unstuffed. The refinement segment's are held to T.814's rules
+        // unstuffed. What the room holds from an earlier block is never
+        // read: each bit-stream is unstuffed into it, with the zeros after
+        // it that a reader takes, before it is read. A marker in the
+        // cleanup segment the specialised decoder finds as it unstuffs
+        // it. The refinement segment's bytes are held to T.814's rules
         // whether or not its passes are decoded.
-        buf.clear();
-        for c in &blk.contributions[set.cleanup] {
-            buf.extend_from_slice(&data[c.range()]);
+        let room = fast::room(cleanup, most);
+        if buf.len() < room {
+            buf.resize(room, 0);
         }
-        let len = buf.len();
-        faults.marker |= holds_marker(&buf);
-        buf.resize(fast::after(len), 0);
-        let start = buf.len();
-        if !refinement.is_empty() {
-            for c in refinement {
-                buf.extend_from_slice(&data[c.range()]);
+        let copy = |buf: &mut [u8], at: usize, range: Range<usize>| {
+            let mut at = at;
+            for c in &blk.contributions[range] {
+                buf[at..at + c.len as usize].copy_from_slice(&data[c.range()]);
+                at += c.len as usize;
             }
-            faults.marker |= holds_marker(&buf[start..]);
-            faults.irregular |= refinement_irregular(&buf[start..]);
+        };
+        copy(&mut buf, 0, set.cleanup);
+        let start = fast::after(cleanup);
+        if !refinement.is_empty() {
+            copy(&mut buf, start, set.refinement.clone());
+            let bytes = &buf[start..start + most];
+            faults.marker |= holds_marker(bytes);
+            faults.irregular |= refinement_irregular(bytes);
         }
         let after = fast::Refinement {
-            len: buf.len() - start,
+            len: most,
             passes: passes - 1,
             vcausal: blk.style & block_style::VCAUSAL != 0,
         };
-        buf.resize(fast::room(len, after.len), 0);
         let (w, h) = (blk.width as usize, blk.height as usize);
         let (rows, quads) = self.fast.lend(w, h);
         let strict = declared(blk, plane);
@@ -780,7 +787,7 @@ impl Decoder {
             rows,
             quads,
             &mut buf,
-            len,
+            cleanup,
             &after,
             w,
             h,
@@ -788,7 +795,9 @@ impl Decoder {
             (most, strict.is_some()),
         );
         self.buf = buf;
-        faults.irregular |= decoded?;
+        let (irregular, marker) = decoded?;
+        faults.irregular |= irregular;
+        faults.marker |= marker;
         Some(faults)
     }
 

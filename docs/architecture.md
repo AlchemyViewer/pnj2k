@@ -228,32 +228,35 @@ waits in the high bits of the sample's flags.
 An HT code-block of up to 64x64 samples and 29 bit-planes goes first to
 `tier1/ht/fast.rs`, which decodes its set into the specialised decoder's
 rows, so that the transform takes them a row at a time as it takes that
-decoder's. It unstuffs each bit-stream before it reads it, eight bytes at
-a time where none of the eight can hold a stuffed bit, so that bits are
-read from the bytes they lie in with no state but a place. Its first sweep goes as fast as each
-codeword's length follows from the bits before it: a pair of quads is
-three looks in tables, made so that an entry has its length where a shift
-takes it and its part of the next quad's context where an index does. Its
-second sweep takes four quads to a vector, one to each 128 bits: the
-sixteen bytes from a quad's first bit hold its four samples, a byte
-shuffle picks each sample's out, and the magnitudes, the signs and the
-exponents the next row of quads predicts from are made sixteen samples
-at once. A strict decode takes a copy of the second sweep that also
-holds each quad with a residual to T.814's rule that one of its samples
-reaches the quad's exponent bound (7.3.2, 7.3.7): each value shifted
-down by one less than the bound, an OR of the quad's lanes and a test,
-sixteen samples at once; a lenient decode's copy does not look. The
-two passes after the cleanup pass (`fast/passes.rs`) touch no sample as
-they read: which samples are significant is a word of bits
-for each row, the passes read their bit-streams against those words and
-leave words of their own, and the rows are then changed from the words,
-sixteen samples at once. The significance propagation pass knows most of
-the samples it is to visit before it reads a stripe, from the words of
-the stripe's rows and of the rows either side, and goes from one column
-that has any to the next. The decoder gives what `ht.rs` gives or
-nothing: damage, a magnitude wider than the rows hold, or a sample of
-more than 25 bits in the MagSgn bit-stream sends the block to `ht.rs`,
-which reads the segments again.
+decoder's. It unstuffs each bit-stream before it reads it, eight bytes
+at a time where none of the eight can hold a stuffed bit, so that bits
+are read from the bytes they lie in with no state but a place. A marker
+in the cleanup segment begins with 0xFF, where the unstuffers look at
+each byte with the one after it, so they find it as they unstuff, and
+only the pairs of bytes between the bit-streams' bytes are looked at
+apart. Its first sweep goes as fast as each codeword's length follows
+from the bits before it: a pair of quads is three looks in tables, made
+so that an entry has its length where a shift takes it and its part of
+the next quad's context where an index does. Its second sweep takes four
+quads to a vector, one to each 128 bits: the sixteen bytes from a quad's
+first bit hold its four samples, a byte shuffle picks each sample's out,
+and the magnitudes, the signs and the exponents the next row of quads
+predicts from are made sixteen samples at once. A strict decode takes a
+copy of the second sweep that also holds each quad with a residual to
+T.814's rule that one of its samples reaches the quad's exponent bound
+(7.3.2, 7.3.7): each value shifted down by one less than the bound, an
+OR of the quad's lanes and a test, sixteen samples at once; a lenient
+decode's copy does not look. The two passes after the cleanup pass
+(`fast/passes.rs`) touch no sample as they read: which samples are
+significant is a word of bits for each row, the passes read their
+bit-streams against those words and leave words of their own, and the
+rows are then changed from the words, sixteen samples at once. The
+significance propagation pass knows most of the samples it is to visit
+before it reads a stripe, from the words of the stripe's rows and of the
+rows either side, and goes from one column that has any to the next. The
+decoder gives what `ht.rs` gives or nothing: damage, a magnitude wider
+than the rows hold, or a sample of more than 25 bits in the MagSgn
+bit-stream sends the block to `ht.rs`, which reads the segments again.
 
 The CxtVLC code's tables (Annex C) are in `tier1/ht/tables.rs`, as Annex C
 lists them, with the decoding and encoding lookups made of them at

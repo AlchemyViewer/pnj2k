@@ -197,8 +197,9 @@ const fn residuals() -> [u32; 320] {
 /// 0xFF whose stuffed bit is set that the MagSgn or SigProp bit-stream
 /// takes bits from (7.1.2, 7.1.5); or in a strict decode, a quad whose
 /// exponent bound passes its predictor and every exponent of its samples
-/// (7.3.2, 7.3.7), which the second sweep looks for. Where it did not, the
-/// rows hold nothing of use.
+/// (7.3.2, 7.3.7), which the second sweep looks for; and whether the
+/// cleanup segment holds a marker, 0xFF and a byte above 0x8F (7.1.1).
+/// Where it did not, the rows hold nothing of use.
 #[expect(
     clippy::too_many_arguments,
     reason = "a block's buffers, its segments and its shape, from one caller"
@@ -214,7 +215,7 @@ pub(super) fn decode(
     h: usize,
     plane: u32,
     most: (u32, bool),
-) -> Option<bool> {
+) -> Option<(bool, bool)> {
     dispatch!(level, simd => decode_at(simd, rows, quads, d, len, passes, w, h, plane, most))
 }
 
@@ -234,13 +235,20 @@ fn decode_at<S: Simd>(
     h: usize,
     plane: u32,
     (widest, strict): (u32, bool),
-) -> Option<bool> {
+) -> Option<(bool, bool)> {
     if w > SIDE || h > SIDE || d.len() < room(len, passes.len) {
         return None;
     }
     let (d, rest) = d.split_at_mut(after(len));
     let (d, unstuffed) = d.split_at_mut(len + PAD);
     let prefix = len - suffix_len(&d[..len])?;
+    // A marker (T.814 7.1.1): the unstuffers look at each byte of 0xFF of
+    // the bytes they unstuff with the byte after it, which leaves the pair
+    // across the MagSgn and VLC bytes and those of the last three bytes,
+    // as they are before the suffix length's bits are set.
+    let marker_at = |at: usize| d[at] == 0xFF && d[at + 1] > 0x8F;
+    let mut marker =
+        prefix > 0 && marker_at(prefix - 1) || len > 2 && marker_at(len - 3) || marker_at(len - 2);
     // The suffix length's bits read as ones (T.814 7.1.1, modDcup).
     d[len - 1] = 0xFF;
     d[len - 2] |= 15;
@@ -251,13 +259,14 @@ fn decode_at<S: Simd>(
     let last = d[len - 2];
     let first = u64::from(last >> 4);
     let held = if first & 7 < 7 { 4 } else { 3 };
-    let (limit, bits) = unstuff_backward(
+    let (limit, bits, vlc_marker) = unstuff_backward(
         &d[prefix..len - 2],
         last,
         first & ((1 << held) - 1),
         held,
         unstuffed,
     );
+    marker |= vlc_marker;
     let codewords = Codewords {
         bits: Bits::new(unstuffed, limit),
         run: 0,
@@ -279,7 +288,8 @@ fn decode_at<S: Simd>(
     // The MagSgn bit-stream (T.814 7.1.2), where the VLC bit-stream was.
     // The quads' bounds, which a strict decode alone looks at, are looked
     // at in a sweep of its own, so that a lenient one pays nothing.
-    let (limit, bits, unstuffed_at) = unstuff_forward(&d[..prefix], true, unstuffed);
+    let (limit, bits, unstuffed_at, magsgn_marker) = unstuff_forward(&d[..prefix], true, unstuffed);
+    marker |= magsgn_marker;
     let (used, reached) = if strict {
         second_sweep::<S, true>(simd, rows, quads, unstuffed, limit, w, h, plane, widest)
     } else {
@@ -293,7 +303,7 @@ fn decode_at<S: Simd>(
     if passes.passes > 0 {
         irregular |= passes::refine(simd, rows, rest, passes, w, h, plane - 1);
     }
-    Some(irregular)
+    Some((irregular, marker))
 }
 
 /// Whether each quad of `quads` whose exponent bound U_q lies above its
@@ -356,18 +366,21 @@ fn bounds_reached(rows: &[u32], quads: &[u32], w: usize, h: usize, plane: u32) -
 /// seven where the byte read before it was above 0x8F. `last` is the byte
 /// read before the first of them, and the `held` low bits of `hold` are
 /// the stream's first. Gives the bytes the bits take, past which [`PAD`]
-/// bytes are zeros, and how many bits there are.
+/// bytes are zeros, how many bits there are, and whether a byte of 0xFF
+/// is followed by one above 0x8F, a marker (T.814 7.1.1), of the bytes
+/// and `last` after them.
 fn unstuff_backward(
     bytes: &[u8],
     mut last: u8,
     mut hold: u64,
     mut held: u32,
     out: &mut [u8],
-) -> (usize, usize) {
+) -> (usize, usize, bool) {
     const ONES: u64 = 0x0101_0101_0101_0101;
     // `hold` is the bits not yet written, fewer than eight, from the
     // lowest.
     let (mut at, mut total) = (0usize, held as usize);
+    let mut marker = false;
     let mut rest = bytes;
     while let Some((&byte, before)) = rest.split_last() {
         if let Some((before, eight)) = rest.split_last_chunk::<8>() {
@@ -387,6 +400,7 @@ fn unstuff_backward(
             }
         }
         let n = if last > 0x8F && byte & 0x7F == 0x7F {
+            marker |= byte == 0xFF;
             7
         } else {
             8
@@ -408,7 +422,7 @@ fn unstuff_backward(
         at += 1;
     }
     out[at..at + PAD].fill(0);
-    (at, total)
+    (at, total, marker)
 }
 
 /// Unstuffs a bit-stream read forwards from the start of `bytes`, the
@@ -417,15 +431,17 @@ fn unstuff_backward(
 /// then, where `ones` says so, the byte of 0xFF that an encoder may have
 /// dropped from the end of the MagSgn bit-stream. Gives the bytes the
 /// bits take, past which [`PAD`] bytes are zeros, how many bits there
-/// are, and the bit the first byte after one of 0xFF whose stuffed bit is
+/// are, the bit the first byte after one of 0xFF whose stuffed bit is
 /// set begins at, or `usize::MAX`: a reader that reads past it reads that
-/// byte, which T.814 takes for an error.
-fn unstuff_forward(bytes: &[u8], ones: bool, out: &mut [u8]) -> (usize, usize, usize) {
+/// byte, which T.814 takes for an error; and whether a byte of 0xFF is
+/// followed by one above 0x8F, a marker (7.1.1).
+fn unstuff_forward(bytes: &[u8], ones: bool, out: &mut [u8]) -> (usize, usize, usize, bool) {
     const ONES: u64 = 0x0101_0101_0101_0101;
     // The bits not yet written, fewer than eight, from the lowest.
     let (mut hold, mut held) = (0u64, 0u32);
     let (mut at, mut total) = (0usize, 0usize);
     let mut unstuffed = usize::MAX;
+    let mut marker = false;
     let mut after_ff = false;
     let mut rest = bytes;
     while let Some((&byte, after)) = rest.split_first() {
@@ -444,6 +460,7 @@ fn unstuff_forward(bytes: &[u8], ones: bool, out: &mut [u8]) -> (usize, usize, u
         let n = if after_ff { 7 } else { 8 };
         if after_ff && byte > 0x7F {
             unstuffed = unstuffed.min(total);
+            marker |= byte > 0x8F;
         }
         hold |= u64::from(byte & (0xFF >> (8 - n))) << held;
         held += n;
@@ -470,7 +487,7 @@ fn unstuff_forward(bytes: &[u8], ones: bool, out: &mut [u8]) -> (usize, usize, u
         held = held.saturating_sub(8);
     }
     out[at..at + PAD].fill(0);
-    (at, total, unstuffed)
+    (at, total, unstuffed, marker)
 }
 
 /// A bit-stream unstuffed ([`unstuff_forward`], [`unstuff_backward`]),

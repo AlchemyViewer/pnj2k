@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::encoder::ht::SET_VALUES;
+use crate::tier1::holds_marker;
 use crate::tier1::ht::tests::{Rng, code, planes_of, samples};
 
 /// Every instruction set level the host can run, best first.
@@ -45,7 +46,7 @@ fn swept(
     let first = u64::from(d[len - 2] >> 4);
     let held = if first & 7 < 7 { 4 } else { 3 };
     let hold = first & ((1 << held) - 1);
-    let (limit, bits) = unstuff_backward(&d[prefix..len - 2], d[len - 2], hold, held, unstuffed);
+    let (limit, bits, _) = unstuff_backward(&d[prefix..len - 2], d[len - 2], hold, held, unstuffed);
     let codewords = Codewords {
         bits: Bits::new(unstuffed, limit),
         run: 0,
@@ -56,7 +57,7 @@ fn swept(
     let used = first_sweep(codewords, &mut mel, &mut quads, qw)?;
     assert!(used <= bits);
     change(&mut quads);
-    let (limit, bits, _) = unstuff_forward(&d[..prefix], true, unstuffed);
+    let (limit, bits, _, _) = unstuff_forward(&d[..prefix], true, unstuffed);
     let mut rows = vec![0; w * h];
     let (used, reached) = fearless_simd::dispatch!(level, simd => second_sweep::<_, true>(
         simd, &mut rows, &quads, unstuffed, limit, w, h, plane, u32::MAX
@@ -153,6 +154,85 @@ fn the_strict_sweep_finds_the_bounds_t814_finds() {
     );
     assert!(
         short > 200 && reached > 20 && first_row > 30 && edge > 30,
+        "{tally}"
+    );
+}
+
+/// The specialised decoder finds a marker in a cleanup segment (T.814
+/// 7.1.1), 0xFF and a byte above 0x8F, as it unstuffs the segment's
+/// bit-streams, where a search of the whole segment finds one: a pair put
+/// at every place of segments the encoder made, the second byte above
+/// 0x8F or 0x8F, which makes no marker. Near the ends of the MagSgn bytes
+/// and of the segment, every second byte. One segment is longer than the
+/// most bytes its last two bytes can give the MEL and VLC bytes, so that
+/// one with a pair there may still decode.
+#[test]
+fn a_marker_anywhere_in_a_cleanup_segment_is_found() {
+    let mut rng = Rng(0x7_1_1);
+    // Pairs the decoder took that are markers, and that are not; and of
+    // the markers, those near the ends, and those across the MagSgn and
+    // VLC bytes, which a sparse block's MEL bits make likely to decode.
+    let (mut found, mut none, mut ends, mut across) = (0, 0, 0, 0);
+    let blocks = [
+        (64, 64, 13, 1),
+        (17, 9, 6, 2),
+        (5, 33, 9, 1),
+        (64, 8, 4, 3),
+        (64, 64, 8, 12),
+        (32, 32, 6, 20),
+        (48, 16, 10, 6),
+    ];
+    for (w, h, bits, sparse) in blocks {
+        let data = samples(&mut rng, w, h, bits, sparse);
+        let planes = planes_of(&data);
+        let (out, values) = code(&data, (w, h), planes, false);
+        // The lowest plane's set, whose cleanup segment is the longest.
+        let index = planes as usize - 1;
+        let v = &values[SET_VALUES * index..][..SET_VALUES];
+        let cup = &out[v[0] as usize..][..v[1] as usize];
+        let len = cup.len();
+        let prefix = len - suffix_len(cup).expect("a suffix");
+        assert!(!holds_marker(cup));
+        let (mut rows, mut quads) = (vec![0; w * h], vec![0; w.div_ceil(2) * h.div_ceil(2)]);
+        let alone = Refinement {
+            len: 0,
+            passes: 0,
+            vcausal: false,
+        };
+        let mut d = vec![0; room(len, 0)];
+        for at in 0..len - 1 {
+            let edge = at + 4 > len || at + 2 > prefix && at < prefix + 2;
+            let seconds: Vec<u8> = if edge {
+                (0x8F..=0xFF).collect()
+            } else {
+                vec![0x8F, 0x90 + rng.below(0x70) as u8]
+            };
+            for second in seconds {
+                d[..len].copy_from_slice(cup);
+                d[at] = 0xFF;
+                d[at + 1] = second;
+                let want = holds_marker(&d[..len]);
+                let plane = 0;
+                let most = (u32::MAX, false);
+                let level = Level::new();
+                let got = decode(
+                    level, &mut rows, &mut quads, &mut d, len, &alone, w, h, plane, most,
+                );
+                let Some((_, marker)) = got else {
+                    continue;
+                };
+                let what = format!("{w}x{h}, 0xFF {second:#04x} at {at} of {len}, Pcup {prefix}");
+                assert_eq!(marker, want, "{what}");
+                found += u32::from(want);
+                none += u32::from(!want);
+                ends += u32::from(want && edge);
+                across += u32::from(want && at + 1 == prefix);
+            }
+        }
+    }
+    let tally = format!("{found} found, {none} none, {ends} near the ends, {across} across");
+    assert!(
+        found > 400 && none > 200 && ends > 100 && across > 0,
         "{tally}"
     );
 }

@@ -72,7 +72,7 @@ pub(super) fn refine<S: Simd>(
     let segment = &segment[..after.len];
     let significant = significant(simd, rows, w);
     let (mut found, mut negative, mut refined) = ([0; SIDE], [0; SIDE], [0; SIDE]);
-    let (limit, _, unstuffed) = unstuff_forward(segment, false, forwards);
+    let (limit, _, unstuffed, _) = unstuff_forward(segment, false, forwards);
     let bits = Bits::new(forwards, limit);
     let used = significance(
         bits,
@@ -87,7 +87,7 @@ pub(super) fn refine<S: Simd>(
     // Without a magnitude refinement pass, no sample is refined.
     let mut refining = [0; SIDE];
     if after.passes > 1 {
-        let (limit, _) = unstuff_backward(segment, 0xFF, 0, 0, backwards);
+        let (limit, _, _) = unstuff_backward(segment, 0xFF, 0, 0, backwards);
         refinement(Bits::new(backwards, limit), &significant, &mut refined, h);
         refining = significant;
     }
