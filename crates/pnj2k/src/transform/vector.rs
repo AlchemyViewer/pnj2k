@@ -31,7 +31,9 @@
 //! elsewhere it is made of the operations there are ([`Lanes::mulhrs`]).
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, dispatch, f32x16, i16x16, i16x32, i32x8, i32x16, u8x16, u8x64, u32x16};
+use fearless_simd::{
+    Level, dispatch, f32x16, i16x16, i16x32, i32x8, i32x16, mask32x16, u8x16, u8x64, u32x16,
+};
 
 use super::kernels::{self, ALPHA, Across, BETA, DELTA, GAMMA, Groups};
 use crate::tier1::fast::NEG;
@@ -270,6 +272,17 @@ fn groups_f32<S: Simd>(simd: S, lo: &[f32], hi: &[f32], out: &mut [f32], plan: &
     let hi_k = (place - off).max(zero).min(end);
     let lo_from = ((start + lo_k) * 0x0404_0404 + 0x0302_0100).to_bytes();
     let hi_from = ((start + hi_k) * 0x0404_0404 + 0x0302_0100).to_bytes();
+    // Where the instruction set swizzles by blocks ([`block_swizzles`]),
+    // those samples are the vector's moved a lane along, each lane at its
+    // group's first or last place keeping its own ([`beside`]): the same
+    // samples in the same lanes, in a fixed move a register and a blend.
+    let slides = block_swizzles(simd);
+    let (first, last) = (place.simd_eq(zero), place.simd_eq(end));
+    let (lo_edge, hi_edge) = if plan.lo_first {
+        (first, last)
+    } else {
+        (last, first)
+    };
     let steps = [
         f32x16::splat(simd, DELTA),
         f32x16::splat(simd, GAMMA),
@@ -291,9 +304,19 @@ fn groups_f32<S: Simd>(simd: S, lo: &[f32], hi: &[f32], out: &mut [f32], plan: &
         for (s, &cv) in steps.iter().enumerate() {
             // The two samples' sum, which takes them in either order.
             if s % 2 == 0 {
-                l -= cv * (h.swizzle_dyn(lo_from) + h);
+                let other = if slides {
+                    beside(h, lo_edge, plan.lo_first)
+                } else {
+                    h.swizzle_dyn(lo_from)
+                };
+                l -= cv * (other + h);
             } else {
-                h -= cv * (l.swizzle_dyn(hi_from) + l);
+                let other = if slides {
+                    beside(l, hi_edge, !plan.lo_first)
+                } else {
+                    l.swizzle_dyn(hi_from)
+                };
+                h -= cv * (other + l);
             }
         }
         let (x, y) = if plan.lo_first {
@@ -312,6 +335,20 @@ fn groups_f32<S: Simd>(simd: S, lo: &[f32], hi: &[f32], out: &mut [f32], plan: &
             rows.copy_from_slice(&whole[..len]);
         }
     }
+}
+
+/// The lanes of `v` each moved one place along, every lane taking the one
+/// before it where `before` and else the one after it, but its own where
+/// `edge`: the lane a group's swizzle in [`groups_f32`] takes, where
+/// `edge` holds the lanes at that end of their group.
+#[inline(always)]
+fn beside<S: Simd>(v: f32x16<S>, edge: mask32x16<S>, before: bool) -> f32x16<S> {
+    let moved = if before {
+        v.slide::<{ N - 1 }>(v)
+    } else {
+        v.slide::<1>(v)
+    };
+    edge.select(v, moved)
 }
 
 /// A level's lines synthesised horizontally at once in floating point, each
@@ -1184,7 +1221,9 @@ pub(crate) fn across_rev_i16_groups(
 }
 
 /// [`across_groups`] in the widest vector the instruction set has: one
-/// AVX-512 register, else 16 lanes.
+/// AVX-512 register, else 16 lanes; its swizzles within each 128-bit block
+/// where a group lies inside one and the instruction set swizzles so
+/// ([`in_blocks`]).
 #[inline(always)]
 fn groups16<S: Simd>(
     simd: S,
@@ -1196,10 +1235,14 @@ fn groups16<S: Simd>(
 ) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if simd.level().as_avx512().is_some() {
-        across_groups::<S, i16x32<S>>(simd, wavelet, lo, hi, out, plan);
+        across_groups::<S, i16x32<S>, false>(simd, wavelet, lo, hi, out, plan);
         return;
     }
-    across_groups::<S, i16x16<S>>(simd, wavelet, lo, hi, out, plan);
+    if in_blocks(simd, 2 * plan.group) {
+        across_groups::<S, i16x16<S>, true>(simd, wavelet, lo, hi, out, plan);
+    } else {
+        across_groups::<S, i16x16<S>, false>(simd, wavelet, lo, hi, out, plan);
+    }
 }
 
 /// A swizzle's bytes that take for each lane, `place` in a group that
@@ -1207,7 +1250,9 @@ fn groups16<S: Simd>(
 /// own, kept within the group's first `len`: a lane's two bytes, `2k` and
 /// `2k + 1`, in each of its own. `None` where each of the group's first
 /// `own` lanes would take itself, which is where the other half has as
-/// many samples as this one and more and `off` is 0.
+/// many samples as this one and more and `off` is 0. Where `in_blocks`
+/// ([`in_blocks`]) the swizzle is taken within each 128-bit block, which
+/// holds the whole group, and `k` counts from the block's first lane.
 #[inline(always)]
 fn neighbours<S: Simd, V: Lanes<S>>(
     simd: S,
@@ -1215,6 +1260,7 @@ fn neighbours<S: Simd, V: Lanes<S>>(
     start: V,
     off: i16,
     (own, len): (usize, usize),
+    in_blocks: bool,
 ) -> Option<<V as Bytes>::Bytes> {
     if off == 0 && own <= len {
         return None;
@@ -1222,16 +1268,53 @@ fn neighbours<S: Simd, V: Lanes<S>>(
     let k = (place + V::splat(simd, off))
         .max(V::splat(simd, 0))
         .min(V::splat(simd, len as i16 - 1));
-    Some(((start + k) * V::splat(simd, 514) + V::splat(simd, 256)).to_bytes())
+    let k = if in_blocks {
+        (start + k) & (BLOCK16 as i16 - 1)
+    } else {
+        start + k
+    };
+    Some((k * V::splat(simd, 514) + V::splat(simd, 256)).to_bytes())
 }
 
 /// The lanes of `v` that `from` swizzles each lane's from
-/// ([`neighbours`]), or `v` itself.
+/// ([`neighbours`]), or `v` itself: within each 128-bit block where
+/// `in_blocks`.
 #[inline(always)]
-fn take<S: Simd, V: Lanes<S>>(v: V, from: Option<<V as Bytes>::Bytes>) -> V {
+fn take<S: Simd, V: Lanes<S>>(v: V, from: Option<<V as Bytes>::Bytes>, in_blocks: bool) -> V {
     match from {
+        Some(from) if in_blocks => v.swizzle_dyn_within_blocks(from),
         Some(from) => v.swizzle_dyn(from),
         None => v,
+    }
+}
+
+/// The 16-bit lanes of a 128-bit block.
+const BLOCK16: usize = 8;
+
+/// Whether a level's groups of `bytes` bytes each take their swizzles
+/// within each 128-bit block of a vector: where a group lies inside one
+/// and the instruction set swizzles by blocks ([`block_swizzles`]).
+#[inline(always)]
+fn in_blocks<S: Simd>(simd: S, bytes: usize) -> bool {
+    bytes <= 16 && block_swizzles(simd)
+}
+
+/// Whether the instruction set swizzles a 128-bit block's bytes in one
+/// instruction and a whole vector's of several blocks only in several:
+/// SSE4.2 (`pshufb`) and AVX2 (`vpshufb`; across a vector of two blocks
+/// four instructions, and of four blocks sixteen, besides loads of their
+/// indices). AVX-512 swizzles a whole vector's bytes in one (`vpermb`).
+#[inline(always)]
+fn block_swizzles<S: Simd>(simd: S) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        let level = simd.level();
+        level.as_sse4_2().is_some() && level.as_avx512().is_none()
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        let _ = simd;
+        false
     }
 }
 
@@ -1283,8 +1366,11 @@ const LANES: [i16; W] = {
 /// over lines extended at their margins spent most of theirs on the
 /// margins, on lanes between the lines' and on interleaving each line
 /// alone.
+///
+/// Where `BLOCKS` a group lies inside a 128-bit block and the swizzles
+/// are taken within each block ([`in_blocks`]).
 #[inline(always)]
-fn across_groups<S: Simd, V: Lanes<S>>(
+fn across_groups<S: Simd, V: Lanes<S>, const BLOCKS: bool>(
     simd: S,
     wavelet: Wavelet,
     lo: &[i16],
@@ -1316,12 +1402,12 @@ fn across_groups<S: Simd, V: Lanes<S>>(
     let (lo_off, hi_off) = if plan.lo_first { (-1, 0) } else { (0, -1) };
     let (lo_len, hi_len) = (plan.lo, plan.hi);
     let lo_from = [
-        neighbours(simd, place, start, lo_off, (lo_len, hi_len)),
-        neighbours(simd, place, start, lo_off + 1, (lo_len, hi_len)),
+        neighbours(simd, place, start, lo_off, (lo_len, hi_len), BLOCKS),
+        neighbours(simd, place, start, lo_off + 1, (lo_len, hi_len), BLOCKS),
     ];
     let hi_from = [
-        neighbours(simd, place, start, hi_off, (hi_len, lo_len)),
-        neighbours(simd, place, start, hi_off + 1, (hi_len, lo_len)),
+        neighbours(simd, place, start, hi_off, (hi_len, lo_len), BLOCKS),
+        neighbours(simd, place, start, hi_off + 1, (hi_len, lo_len), BLOCKS),
     ];
     let steps = match wavelet {
         Wavelet::Fix => 4,
@@ -1344,10 +1430,10 @@ fn across_groups<S: Simd, V: Lanes<S>>(
         for s in 0..steps {
             if s % 2 == 0 {
                 let [a, b] = lo_from;
-                l = group_step(simd, wavelet, s, l, take(h, a), take(h, b));
+                l = group_step(simd, wavelet, s, l, take(h, a, BLOCKS), take(h, b, BLOCKS));
             } else {
                 let [a, b] = hi_from;
-                h = group_step(simd, wavelet, s, h, take(l, a), take(l, b));
+                h = group_step(simd, wavelet, s, h, take(l, a, BLOCKS), take(l, b, BLOCKS));
             }
         }
         if wavelet == Wavelet::Fix {

@@ -450,6 +450,12 @@ them at a time. The extension's margins, which each step keeps at the
 samples they reflect, are not filled, and no lane is spent on them or on
 samples between the lines: on such lines filling margins, stepping over
 them and interleaving each line alone had been most of the work.
+AVX-512 swizzles a whole vector's bytes in one instruction; SSE4.2 and
+AVX2 swizzle a 128-bit block's in one and a whole vector's only in
+several, so there groups of 8 16-bit samples, which lie inside a block,
+are swizzled within each block, and floating-point lines take the
+samples either side by moving the vector a lane along, the lane at each
+group's end keeping its own: the same samples in the same lanes.
 
 For `DecodeRequest::region`, the chain returns only the window's lines.
 Each level synthesises the columns needed by the level above, extending
