@@ -306,6 +306,10 @@ thread_local! {
     /// a row of code-blocks at a time ([`Chain::lines`]), and those of
     /// levels held whole written at once ([`Chain::held_rows`]).
     pub(crate) static LINES_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether chains laid out on this thread bring every ring's lines
+    /// through the lifting steps by [`ensure`], for tests that compare that
+    /// with [`sweep`].
+    pub(crate) static ENSURED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether decodes write each line of pixels alone ([`LINES_ALONE`]): never
@@ -335,6 +339,15 @@ fn strips_only() -> bool {
     false
 }
 
+/// Whether chains bring every ring's lines through [`ensure`]
+/// ([`ENSURED_ONLY`]): never outside tests.
+fn ensured_only() -> bool {
+    #[cfg(test)]
+    return ENSURED_ONLY.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
+}
+
 /// Samples reserved before each half-line: at least [`MARGIN`], and what
 /// a sweep of the line reads before its first pair
 /// ([`Across::sweep`](kernels::Across::sweep)).
@@ -359,6 +372,13 @@ const RING: usize = 8;
 /// whatever order lines are asked for; a line lifted again would take
 /// neighbours already past the step it needs.
 const DEEP_RING: usize = 32;
+/// Where a ring's slots' lines ([`Level::held`]) keep a sweep's state, past
+/// the [`RING`] slots a ring [`sweep`] brings holds
+/// ([`Level::sweep_in_order`]).
+const SWEEP_AT: usize = DEEP_RING - 5;
+/// The mark in the last of a ring's slots' stages ([`Level::stage`]) of a
+/// ring [`sweep`] brings: no stage a line can have.
+const SWEPT: u8 = u8::MAX;
 
 /// The samples from one line of a level held whole to the next, for lines
 /// of `width` samples of `size` bytes, synthesised by lines: of 16-bit
@@ -1725,6 +1745,52 @@ impl<T: Lane> Level<T> {
         self.base + slot * self.stride
     }
 
+    /// Whether the ring's lines are brought through the lifting steps by
+    /// [`sweep`], loaded one at a time in order, rather than by [`ensure`]
+    /// ([`sweep_in_order`](Self::sweep_in_order)).
+    #[inline]
+    fn swept(&self) -> bool {
+        !self.whole && self.stage[DEEP_RING - 1] == SWEPT
+    }
+
+    /// Has [`sweep`] bring the ring's lines through the lifting steps, from
+    /// its first: every ring but one for a window that starts below the
+    /// resolution's first line, whose first line asks for lines from the
+    /// last down, and which holds [`DEEP_RING`] lines. The sweep's state
+    /// lies past the [`RING`] slots such a ring holds, in its slots' line
+    /// and stage arrays, so that a level is no larger: the next line it
+    /// loads, at [`SWEEP_AT`] of `held`, and the next each lifting step
+    /// takes, after it; the mark [`SWEPT`] in the last of `stage`.
+    fn sweep_in_order(&mut self) {
+        debug_assert!(
+            !self.whole && self.slots <= SWEEP_AT,
+            "{} slots swept",
+            self.slots
+        );
+        let y0 = self.rect.y0;
+        let (even, odd) = (y0.next_multiple_of(2), y0 | 1);
+        self.held[SWEEP_AT..SWEEP_AT + 5].copy_from_slice(&[y0, even, odd, even, odd]);
+        self.stage[DEEP_RING - 1] = SWEPT;
+    }
+
+    /// The next line [`sweep`] loads.
+    #[inline]
+    fn loaded(&self) -> u32 {
+        self.held[SWEEP_AT]
+    }
+
+    /// Notes that [`sweep`] has loaded the lines before `y`.
+    #[inline]
+    fn loaded_to(&mut self, y: u32) {
+        self.held[SWEEP_AT] = y;
+    }
+
+    /// The next line lifting step `s` takes, in a ring [`sweep`] brings.
+    #[inline]
+    fn stepped(&mut self, s: usize) -> &mut u32 {
+        &mut self.held[SWEEP_AT + 1 + s]
+    }
+
     /// Whether a level held whole is synthesised horizontally all its lines
     /// at once: those of two samples and more, two lines and more.
     fn by_lines(&self) -> bool {
@@ -2163,6 +2229,11 @@ impl<T: Lane> Chain<T> {
                 && cols[r] == (rect.x0, rect.x1);
             let groups = ops.across_groups.is_some();
             self.levels[r - 1].setup(level.rect, below as f32, cols[r], slots, (whole, groups))?;
+            // Asked for from its first line, a ring's lines are asked for in
+            // order.
+            if !whole && !deep && !ensured_only() {
+                self.levels[r - 1].sweep_in_order();
+            }
         }
         let levels = &mut self.levels[..top];
         let direct = !strips_only() && levels.iter().all(Level::by_lines);
@@ -2320,6 +2391,9 @@ impl<T: Lane> Chain<T> {
             if lv.whole && lv.rect.area() > WHOLE_AHEAD {
                 let slots = ring_slots(lv.rect.height(), false);
                 lv.setup(lv.rect, lv.below_factor, lv.cols, slots, (false, groups))?;
+                if !ensured_only() {
+                    lv.sweep_in_order();
+                }
             }
         }
         // A chain of no level hands its strip's lines out whole, each
@@ -2488,8 +2562,88 @@ fn pull<T: Lane>(
         }
         return Ok(levels[j].slot(y));
     }
+    if levels[j].swept() {
+        return sweep(levels, strips, j, y, ops, ctx);
+    }
     let stage = levels[j].last_stage(y, ops);
     ensure(levels, strips, j, i64::from(y), stage, ops, ctx)
+}
+
+/// Makes line `y` of level `j`, a ring whose lines are asked for in order
+/// ([`Level::swept`]), final, giving its ring slot, as [`ensure`] does: it
+/// loads the lines after those loaded one at a time, each followed by the
+/// lifting steps it lets run ([`advance`]), until line `y` has had its
+/// last. A line's steps wait on lines up to four after it, which [`ensure`]
+/// loads as a step first needs each, in order too: the lines loaded, and
+/// so the code-blocks decoded and the lines asked of the level below, are
+/// the same and come in the same order.
+fn sweep<T: Lane>(
+    levels: &mut [Level<T>],
+    strips: &mut [Strip<T>],
+    j: usize,
+    y: u32,
+    ops: &Ops<T>,
+    ctx: &mut Ctx<'_>,
+) -> Result<usize, Error> {
+    let lv = &levels[j];
+    let stage = lv.last_stage(y, ops);
+    // A level of one line hands it out for every line asked of it.
+    let y = if lv.rect.height() < 2 { lv.rect.y0 } else { y };
+    let slot = lv.slot(y);
+    loop {
+        let lv = &levels[j];
+        if lv.held[slot] == y && lv.stage[slot] == stage {
+            return Ok(slot);
+        }
+        let next = lv.loaded();
+        if next >= lv.rect.y1 {
+            debug_assert!(false, "line {y} of {:?} short of its last step", lv.rect);
+            return ensure(levels, strips, j, i64::from(y), stage, ops, ctx);
+        }
+        load(levels, strips, j, next, ops, ctx)?;
+        let lv = &mut levels[j];
+        lv.loaded_to(next + 1);
+        advance(lv, ops, ctx.level);
+    }
+}
+
+/// Runs every lifting step of ring level `lv` that the lines loaded let
+/// run, a step at a time from the first: a line takes a step once it has
+/// had those before it and its neighbours, reflected into the level, the
+/// one before, as [`ensure`] takes each line through them. Each step reads
+/// only lines that no step between changes, so steps of different lines
+/// taken in another order than [`ensure`]'s give the same samples.
+fn advance<T: Lane>(lv: &mut Level<T>, ops: &Ops<T>, level: Isa) {
+    let (y0, y1) = (i64::from(lv.rect.y0), i64::from(lv.rect.y1));
+    if y1 - y0 < 2 {
+        return;
+    }
+    for (s, step) in ops.steps.iter().enumerate() {
+        // The stage a line has before step `s`, and its neighbours': the
+        // first two steps take lines as they are loaded.
+        let own = if s < 2 { 0 } else { s as u8 - 1 };
+        let near = s as u8;
+        loop {
+            let y = *lv.stepped(s);
+            if i64::from(y) >= y1 {
+                break;
+            }
+            let a = reflect(i64::from(y) - 1, y0, y1) as u32;
+            let b = reflect(i64::from(y) + 1, y0, y1) as u32;
+            let (x, sa, sb) = (lv.slot(y), lv.slot(a), lv.slot(b));
+            let at = |slot: usize, line: u32, stage: u8| {
+                lv.held[slot] == line && lv.stage[slot] == stage
+            };
+            if !(at(x, y, own) && at(sa, a, near) && at(sb, b, near)) {
+                break;
+            }
+            let (stride, span) = (lv.stride, lv.span());
+            let (xs, as_, bs) = three(&mut lv.ring[lv.base..], stride, x, sa, sb);
+            step(level, &mut xs[span.clone()], &as_[span.clone()], &bs[span]);
+            lv.stage[x] = near + 1;
+            *lv.stepped(s) = y + 2;
+        }
+    }
 }
 
 /// Synthesises level `j`, which holds every line, whole: each line loaded
@@ -2729,7 +2883,9 @@ fn lift_whole<T: Lane>(lv: &mut Level<T>, ops: &Ops<T>, level: Isa) {
 }
 
 /// Brings line `y` of level `j`, reflected into the level, to `stage`
-/// lifting steps, giving its ring slot.
+/// lifting steps, giving its ring slot: in a ring whose first line a window
+/// that starts below the resolution's first asks for from the last line
+/// down; [`sweep`] brings the others' lines.
 fn ensure<T: Lane>(
     levels: &mut [Level<T>],
     strips: &mut [Strip<T>],

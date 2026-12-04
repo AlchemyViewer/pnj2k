@@ -356,6 +356,84 @@ proptest! {
     }
 }
 
+/// The lines a chain laid out for `setup` with `ops` gives from `value`'s
+/// subbands with a ring at every level, each ring's lines brought through
+/// the lifting steps by [`ensure`] where `ensured`, else by [`sweep`].
+fn ring_lines<T: Lane>(
+    tile: &Tile,
+    setup: &Setup<'_>,
+    ops: &Ops<T>,
+    fixed: bool,
+    ensured: bool,
+    value: &impl Fn(usize, usize) -> T,
+) -> Vec<Vec<T>> {
+    RING_ONLY.with(|r| r.set(true));
+    ENSURED_ONLY.with(|r| r.set(ensured));
+    let mut c = Chain::default();
+    let laid = c.setup(setup, ops, fixed);
+    RING_ONLY.with(|r| r.set(false));
+    ENSURED_ONLY.with(|r| r.set(false));
+    laid.unwrap();
+    // Each way is the one asked for: a window from the resolution's first
+    // line is swept unless every ring is to be brought by `ensure`.
+    let levels = &c.levels[..c.level_count];
+    let swept = !ensured && c.window.y0 == c.rect.y0;
+    assert!(
+        levels.iter().all(|l| l.whole || l.swept() == swept),
+        "rings swept {swept} asked for"
+    );
+    fill(&mut c, 0.5, |k, i, _| value(k, i));
+    let mut lines = Vec::new();
+    run(tile, &mut c, ops, |_, line| lines.push(line.to_vec()));
+    lines
+}
+
+/// Whether rings swept and rings brought by [`ensure`] give the same
+/// lines from the same subbands.
+fn swept_matches_ensured<T: Lane + PartialEq>(
+    tile: &Tile,
+    setup: &Setup<'_>,
+    ops: &Ops<T>,
+    fixed: bool,
+    value: impl Fn(usize, usize) -> T,
+) -> bool {
+    ring_lines(tile, setup, ops, fixed, true, &value)
+        == ring_lines(tile, setup, ops, fixed, false, &value)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    /// Rings swept ([`sweep`]), a line loaded at a time and then the
+    /// lifting steps it lets run, give the samples of rings whose lines
+    /// [`ensure`] brings through the steps, in every sample type, over the
+    /// whole resolution and over a window that cuts its right and bottom
+    /// off.
+    #[test]
+    fn rings_swept_give_the_lines_of_rings_ensured(case in cases(), cut in 0u32..4) {
+        for reversible in [true, false] {
+            let tile = layout(&case, reversible);
+            let top = case.levels - case.reduce;
+            let full = tile.comp_resolutions(0)[usize::from(top)].rect;
+            let window = Rect {
+                x1: full.x1.saturating_sub(cut).max(full.x0 + 1).min(full.x1),
+                y1: full.y1.saturating_sub(cut / 2).max(full.y0 + 1).min(full.y1),
+                ..full
+            };
+            let setup = Setup { tile: &tile, comp: 0, top, window, precision: 8, roi: 0, style: 0 };
+            let (bands, _) = reference::<i32>(&tile, usize::from(top), case.seed, 300, |v| v);
+            let v = |k: usize, i: usize| bands[k][i];
+            if reversible {
+                prop_assert!(swept_matches_ensured(&tile, &setup, &REV_I16, false, |k, i| v(k, i) as i16), "{case:?}");
+                prop_assert!(swept_matches_ensured(&tile, &setup, &REV_I32, false, v), "{case:?}");
+            } else {
+                prop_assert!(swept_matches_ensured(&tile, &setup, &IRR_I16, true, |k, i| (v(k, i) * 40) as i16), "{case:?}");
+                prop_assert!(swept_matches_ensured(&tile, &setup, &IRR_F32, false, |k, i| v(k, i) as f32), "{case:?}");
+            }
+        }
+    }
+}
+
 /// The largest levels held whole ([`WHOLE`]) give the samples a ring of
 /// lines gives, in every sample type: a level of 256 by 256, and one of
 /// lines longer than that and fewer of them.

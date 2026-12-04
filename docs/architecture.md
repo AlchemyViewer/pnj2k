@@ -448,9 +448,16 @@ across two.
 
 The normal ring has eight lines, or fewer for short levels, with capacity
 rounded up to a power of two. Before a line advances a lifting stage, its
-neighbours advance to the previous stage. A `Chain` owns all strips and
-levels for a tile-component and returns lines in order at the requested
-resolution. Higher resolutions are not decoded or constructed.
+neighbours advance to the previous stage. Lines are asked of a ring in
+order, so a ring loads the line after the last it loaded and then runs
+every lifting step that line lets run, line after line, until the line
+asked for has had its last (`sweep`): the lines it loads, and so the
+code-blocks it decodes and the lines it asks of the level below, are
+those the line's steps need, in the order a line's neighbours asked for
+in turn would load them, without a call for each neighbour at each stage.
+A `Chain` owns all strips and levels for a tile-component and returns
+lines in order at the requested resolution. Higher resolutions are not
+decoded or constructed.
 
 A level of at most 256 by 256 samples, every line and column of which the
 decode needs, holds every line instead of a ring: the even lines and then
@@ -498,8 +505,10 @@ four positions on either side for lifting. Strips decode only the
 code-blocks under those columns. Sample-by-sample kernels make the result
 identical to a crop of the full decode. A window starting below the first
 line can request lower-level rows in reverse order. Its levels start with
-32-line rings instead of eight, reduced for short levels, to avoid lifting
-a line again after its neighbours have advanced too far. Once the window's
+32-line rings instead of eight, reduced for short levels, and bring each
+line through the steps by first bringing its neighbours to the stage
+before (`ensure`), to avoid lifting a line again after its neighbours have
+advanced too far. Once the window's
 first line is handed out, the lines before it are needed no more and those
 after it stand as a sweep from the resolution's first line would have left
 them, so each level moves the lines it still needs into the eight-line
