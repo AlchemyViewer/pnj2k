@@ -541,9 +541,11 @@ In lenient mode:
   magnitude's high bits (7.6), as T.803's HTJ2K codestreams have them.
   One past the sub-band's Mb and region-of-interest shift together, which
   7.6 gives no bit, is decoded as its bits read, and so is one past the
-  bound of the MAGBP set the CAP marker segment declares (A.3.7, 8.7.3):
-  a strict decode alone looks for either, and fails on it
-  (`Warning::BadHtCodeBlock`). The MEL bit-stream reads
+  bound of the MAGBP set the CAP marker segment declares (A.3.7, 8.7.3),
+  and a quad whose exponent bound U_q lies above its predictor and above
+  every exponent of its samples, where 7.3.2 has it the largest of them
+  and 7.3.7 its residual the least that holds them: a strict decode alone
+  looks for these, and fails on one (`Warning::BadHtCodeBlock`). The MEL bit-stream reads
   ones past its bytes, and a refinement segment's bit-streams zeros, as
   7.1.3, 7.1.5 and 7.1.6 have them, and neither is damage. A set that
   breaks a rule of T.814 that leaves it decodable is decoded all the

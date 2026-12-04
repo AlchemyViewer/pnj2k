@@ -432,7 +432,10 @@ pub enum Warning {
     /// further, where a lenient one does not: at a cleanup magnitude with a
     /// bit above its sub-band's Mb and region-of-interest shift, which 7.6
     /// gives no place, or past the bound of the MAGBP set the codestream's
-    /// CAP marker segment declares (A.3.7, 8.7.3).
+    /// CAP marker segment declares (A.3.7, 8.7.3); and at a quad whose
+    /// exponent bound lies above its predictor and above every exponent of
+    /// its samples, where 7.3.2 has it the largest and 7.3.7 its residual
+    /// the least that holds them.
     BadHtCodeBlock {
         /// The tile.
         tile: u32,

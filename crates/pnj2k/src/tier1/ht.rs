@@ -46,7 +46,11 @@
 //! gives no place, are wrong: a lenient decode reads them as any, and a
 //! strict one finds them a fault of the block ([`Strict::top`]), as it
 //! does a magnitude past the bound its codestream's CAP marker segment
-//! declares ([`Strict::magb`]).
+//! declares ([`Strict::magb`]). So too a quad's exponent bound U_q that
+//! lies above its predictor and above every exponent of its samples:
+//! where the bound passes the predictor, T.814 has it the largest of
+//! them (7.3.2), its residual the least that holds them (7.3.7), and no
+//! decoder needs either.
 //!
 //! A block of more bit-planes than a magnitude holds keeps its
 //! [`MAX_PLANES`] most significant, as the generic decoder does. A cleanup
@@ -762,9 +766,9 @@ impl Decoder {
         buf.resize(fast::room(len, after.len), 0);
         let (w, h) = (blk.width as usize, blk.height as usize);
         let (rows, quads) = self.fast.lend(w, h);
-        let widest = widest(blk, plane);
+        let strict = blk.strict.map(|_| widest(blk, plane));
         let decoded = fast::decode(
-            self.level, rows, quads, &mut buf, len, &after, w, h, plane, widest,
+            self.level, rows, quads, &mut buf, len, &after, w, h, plane, strict,
         );
         self.buf = buf;
         faults.irregular |= decoded?;
@@ -840,8 +844,8 @@ impl Decoder {
             let (cup, refinement) = buf.split_at_mut(cleanup);
             faults.marker |= holds_marker(cup) || holds_marker(refinement);
             faults.irregular |= refinement_irregular(refinement);
-            let widest = widest(blk, plane);
-            if let Some(irregular) = self.ht_cleanup(cup, kept, passes > 1, cut, widest) {
+            let strict = blk.strict.map(|_| widest(blk, plane));
+            if let Some(irregular) = self.ht_cleanup(cup, kept, passes > 1, cut, strict) {
                 faults.irregular |= irregular;
                 if passes > 1 {
                     let vcausal = blk.style & block_style::VCAUSAL != 0;
@@ -866,17 +870,19 @@ impl Decoder {
     /// the block keeps, or lies `cut` planes below the lowest of them.
     /// Gives whether the segment decoded, and where it did, whether it
     /// breaks a rule of T.814 that leaves it decodable: 0xFF at byte
-    /// Pcup-1 (7.1.1), a byte whose stuffed bit is set that the MagSgn
-    /// bit-stream takes bits from ([`first_unstuffed`]), or a magnitude of
-    /// more than `widest` bits ([`widest`]). Where it did not, the
-    /// coefficients are left part written.
+    /// Pcup-1 (7.1.1), or a byte whose stuffed bit is set that the MagSgn
+    /// bit-stream takes bits from ([`first_unstuffed`]); and in a strict
+    /// decode, where `strict` gives the most bits a magnitude may have
+    /// ([`widest`]), a magnitude of more, or a quad whose exponent bound
+    /// passes its predictor and every exponent of its samples ([`Strict`]).
+    /// Where it did not, the coefficients are left part written.
     fn ht_cleanup(
         &mut self,
         d: &mut [u8],
         plane: u32,
         neighbours: bool,
         cut: u32,
-        widest: u32,
+        strict: Option<u32>,
     ) -> Option<bool> {
         let len = d.len();
         let suffix = suffix_len(d)?;
@@ -972,12 +978,13 @@ impl Decoder {
             return None;
         }
         if cut > 0 {
-            let over = self.ht_wide_magnitudes(&mut magsgn, cut, widest)?;
+            let over = self.ht_wide_magnitudes(&mut magsgn, cut, strict)?;
             return decoded(&magsgn).map(|irregular| irregular || over);
         }
 
         // The bits of twice a magnitude and one that it may not have: none
         // of a `u64` past its 64.
+        let (widest, exact) = (strict.unwrap_or(u32::MAX), strict.is_some());
         let past = if widest < 63 {
             u64::MAX << (widest + 1)
         } else {
@@ -1017,6 +1024,9 @@ impl Decoder {
                 if bound > 63 {
                     return None;
                 }
+                // Twice the largest magnitude less one: its bits are the
+                // largest exponent.
+                let mut reached = 0;
                 for j in 0..4 {
                     if rho >> j & 1 == 0 {
                         continue;
@@ -1034,6 +1044,7 @@ impl Decoder {
                         return None;
                     }
                     over |= double & past != 0;
+                    reached |= v | 1;
                     self.mags[y * w + x] = double << plane;
                     let negative = v & 1 != 0;
                     if neighbours {
@@ -1043,6 +1054,7 @@ impl Decoder {
                         self.flags[i] |= NEG;
                     }
                 }
+                over |= exact && residual > 0 && reached >> (bound - 1) == 0;
             }
         }
         decoded(&magsgn).map(|irregular| irregular || over)
@@ -1054,15 +1066,16 @@ impl Decoder {
     /// plane kept, or not at all where it has no bit above them. A
     /// sample's exponent, which its stored magnitude no longer tells,
     /// waits in its flags for the row below. Gives whether the magnitudes
-    /// decoded, and where they did, whether one has more than `widest`
-    /// bits.
+    /// decoded, and where they did, whether a strict decode finds what
+    /// [`ht_cleanup`](Self::ht_cleanup) does of them.
     #[cold]
     fn ht_wide_magnitudes(
         &mut self,
         magsgn: &mut Forward<'_>,
         cut: u32,
-        widest: u32,
+        strict: Option<u32>,
     ) -> Option<bool> {
+        let (widest, exact) = (strict.unwrap_or(u32::MAX), strict.is_some());
         let past = if widest < 127 {
             u128::MAX << (widest + 1)
         } else {
@@ -1095,6 +1108,7 @@ impl Decoder {
                 if bound > 126 {
                     return None;
                 }
+                let mut reached = 0;
                 for j in 0..4 {
                     if rho >> j & 1 == 0 {
                         continue;
@@ -1112,6 +1126,7 @@ impl Decoder {
                         return None;
                     }
                     over |= double & past != 0;
+                    reached |= v | 1;
                     let i = self.index(x, y);
                     self.flags[i] |= (128 - (double - 2).leading_zeros()) << EXPONENT;
                     if above != 0 {
@@ -1121,6 +1136,7 @@ impl Decoder {
                         }
                     }
                 }
+                over |= exact && residual > 0 && reached >> (bound - 1) == 0;
             }
         }
         for f in &mut self.flags {

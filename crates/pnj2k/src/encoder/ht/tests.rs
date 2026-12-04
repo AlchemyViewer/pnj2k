@@ -770,6 +770,35 @@ fn specialised_as_generic(level: Level) {
                 coefficients(&generic, w, h),
                 "round {round} of {w}x{h} at {level:?}"
             );
+            // A strict decode of the same, which the two decoders find the
+            // same faults in, among them those the first rounds' sets,
+            // whole, are free of; its coefficients are a lenient one's.
+            let lenient = coefficients(&decoder, w, h);
+            // Mb past any magnitude's bits in the first rounds, and in the
+            // rest at most twelve bit-planes above the block's.
+            let top = if round < 20 {
+                u32::MAX / 2
+            } else {
+                planes + (round % 13) as u32
+            };
+            let strict = Block {
+                strict: Some(Strict {
+                    top,
+                    magb: u32::MAX,
+                }),
+                ..block
+            };
+            let strict_faults = decoder.decode(&bytes, &strict);
+            assert_eq!(
+                generic.decode_ht_generic(&bytes, &strict),
+                strict_faults,
+                "round {round} of {w}x{h} at {level:?}, strict"
+            );
+            if round < 20 {
+                assert_eq!(strict_faults, faults, "round {round} of {w}x{h}");
+            }
+            assert_eq!(coefficients(&decoder, w, h), lenient);
+            assert_eq!(coefficients(&generic, w, h), lenient);
         }
     }
     // Most of them it took.
@@ -1276,6 +1305,33 @@ fn blocks_of_more_than_62_planes_keep_the_top_62() {
 /// of as many as 126 bits, as [`Coder::cleanup`] codes one of magnitudes a
 /// coefficient holds: each `(magnitude, negative)`, row after row.
 fn wide_cleanup(samples: &[(u128, bool)]) -> Vec<u8> {
+    raised_cleanup(samples, &[]).0
+}
+
+/// A codeword of T.814 Annex C for a quad of significance pattern `rho`
+/// in context `context`, of the first row of quads or of a later one,
+/// whose exponent bound lies above its predictor and which says of none
+/// of its samples that its exponent reaches the bound (u_off 1, e_1 0):
+/// as [`ENCODE`] has it, the codeword in the low seven bits, its length
+/// from bit 8 and the samples whose top bit it tells from bit 12.
+fn unreached(later: bool, context: u32, rho: u32) -> Option<u32> {
+    let code: &[u32] = if later {
+        &crate::tier1::ht::tables::CXT_VLC_1
+    } else {
+        &crate::tier1::ht::tables::CXT_VLC_0
+    };
+    code.iter()
+        .find(|&&e| (e >> 28, e >> 24 & 15, e >> 20 & 1, e >> 12 & 15) == (context, rho, 1, 0))
+        .map(|&e| (e >> 4 & 0x7F) | (e & 7) << 8 | (e >> 16 & 15) << 12)
+}
+
+/// [`wide_cleanup`], but that each quad `raise` gives more than 0 for has
+/// an exponent bound that much above the largest exponent of its samples
+/// and its predictor, where a codeword says of no sample that it reaches
+/// the bound ([`unreached`]): what T.814 7.3.2 and 7.3.7 forbid and every
+/// decoder reads. Gives too which quads it raised so.
+fn raised_cleanup(samples: &[(u128, bool)], raise: &[u32]) -> (Vec<u8>, Vec<bool>) {
+    let mut raised = Vec::new();
     let mut coder = Coder::default();
     coder.magsgn.clear();
     coder.mel.clear();
@@ -1304,19 +1360,26 @@ fn wide_cleanup(samples: &[(u128, bool)]) -> Vec<u8> {
         } else {
             1
         };
-        let bound = most.max(predictor);
-        let u = bound - predictor;
-        let emb = if u > 0 {
-            (0..quad.len()).fold(0u32, |e, j| e | u32::from(exps[j] == most) << j)
-        } else {
-            0
-        };
         let context = if qy == 0 {
             0
         } else {
             north >> 1 & 1 | (north >> 3 & 1) << 2
         };
-        let word = u32::from(ENCODE[usize::from(qy > 0)][(context << 8 | rho << 4 | emb) as usize]);
+        let extra = raise.get(qy).copied().unwrap_or(0);
+        let up = (extra > 0 && rho != 0)
+            .then(|| unreached(qy > 0, context, rho))
+            .flatten();
+        raised.push(up.is_some());
+        let bound = most.max(predictor) + if up.is_some() { extra } else { 0 };
+        let u = bound - predictor;
+        let emb = if u > 0 {
+            (0..quad.len()).fold(0u32, |e, j| e | u32::from(exps[j] == bound) << j)
+        } else {
+            0
+        };
+        let word = up.unwrap_or_else(|| {
+            u32::from(ENCODE[usize::from(qy > 0)][(context << 8 | rho << 4 | emb) as usize])
+        });
         assert!(word != 0 || (context == 0 && rho == 0));
         if context == 0 {
             coder.mel.symbol(rho != 0);
@@ -1342,7 +1405,87 @@ fn wide_cleanup(samples: &[(u128, bool)]) -> Vec<u8> {
     }
     let mut out = Vec::new();
     coder.finish_cleanup(&mut out);
-    out
+    (out, raised)
+}
+
+/// Where a quad's exponent bound lies above its predictor, T.814 7.3.2 has
+/// it the largest exponent of the quad's samples, and 7.3.7 has its
+/// residual the least that holds them: a strict decode finds a quad whose
+/// bound passes them all a fault of the block, through both decoders, and
+/// decodes it as a lenient one does, which does not look. Here blocks two
+/// samples wide, of random magnitudes, with some quads' bounds raised.
+#[test]
+fn an_exponent_bound_past_every_exponent_is_a_fault_of_a_strict_decode() {
+    let mut rng = Rng(0x7_3_2_7_3_7);
+    let (mut decoder, mut generic) = (Decoder::default(), Decoder::default());
+    let mut raised_blocks = 0;
+    for round in 0..400 {
+        let h = 2 * (1 + rng.below(16) as usize);
+        let samples: Vec<(u128, bool)> = (0..2 * h)
+            .map(|_| {
+                if rng.below(3) == 0 {
+                    (0, false)
+                } else {
+                    let bits = 1 + rng.below(10) as u32;
+                    let m = u128::from(rng.next()) & ((1 << bits) - 1);
+                    (m, m != 0 && rng.below(2) == 1)
+                }
+            })
+            .collect();
+        let raise: Vec<u32> = (0..h / 2)
+            .map(|_| {
+                if rng.below(4) == 0 {
+                    1 + rng.below(3) as u32
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let (segment, raised) = raised_cleanup(&samples, &raise);
+        let raised = raised.contains(&true);
+        raised_blocks += u32::from(raised);
+        // The pass at the lowest of 10 bit-planes.
+        let planes = 10;
+        let given = [contribution(
+            0,
+            segment.len() as u32,
+            3 * (planes as u16 - 1) + 1,
+        )];
+        let expected: Vec<(u64, bool)> = samples
+            .iter()
+            .map(|&(m, negative)| match m {
+                0 => (0, false),
+                m => (2 * m as u64 + 1, negative),
+            })
+            .collect();
+        for strict in [
+            None,
+            Some(Strict {
+                top: planes,
+                magb: u32::MAX,
+            }),
+        ] {
+            let block = Block {
+                width: 2,
+                height: h as u32,
+                orient: Orient::Ll,
+                style: block_style::HT,
+                planes,
+                contributions: &given,
+                strict,
+            };
+            let wanted = Faults {
+                irregular: raised && strict.is_some(),
+                ..Faults::default()
+            };
+            let at = format!("round {round}, strict {strict:?}, raised {raise:?}");
+            assert_eq!(decoder.decode(&segment, &block), wanted, "{at}");
+            assert_eq!(coefficients(&decoder, 2, h), expected, "{at}");
+            assert_eq!(generic.decode_ht_generic(&segment, &block), wanted, "{at}");
+            assert_eq!(coefficients(&generic, 2, h), expected, "{at}");
+        }
+    }
+    assert!(raised_blocks > 100, "{raised_blocks} blocks raised");
 }
 
 /// A cleanup pass of magnitudes wider than a coefficient holds, in a
@@ -1427,7 +1570,19 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
         decode(&segment, strict(80)),
         (Faults::default(), 18, expected.clone())
     );
-    assert_eq!(decode(&segment, strict(79)), (irregular, 18, expected));
+    assert_eq!(
+        decode(&segment, strict(79)),
+        (irregular, 18, expected.clone())
+    );
+    // And its quads' exponent bounds to the largest of their exponents:
+    // here those that a codeword allows raised one above their own.
+    let (raised, which) = raised_cleanup(&samples, &[1; 4]);
+    assert!(which.contains(&true));
+    assert_eq!(
+        decode(&raised, None),
+        (Faults::default(), 18, expected.clone())
+    );
+    assert_eq!(decode(&raised, strict(80)), (irregular, 18, expected));
     // A magnitude that reaches past the 62 bit-planes kept is damage.
     let over = wide_cleanup(&[(1 << 80, false), (1, false), (1, true), (2, false)]);
     let (faults, _, zeros) = decode(&over, None);

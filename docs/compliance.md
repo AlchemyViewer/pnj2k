@@ -303,8 +303,13 @@ set decoded to the bit-planes 7.6 gives them, none above the sub-band's
 Mb and region-of-interest shift together, and to the MAGBP set the CAP
 marker segment declares (A.3.7), 8.7.3 as printed: below 2^B, and under
 the irreversible wavelet below 2^min(31, B + nb - 1), nb the sub-band's
-decomposition level, where B is 31 or less. Lenient mode, whose decode
-these do not change, does not look for them.
+decomposition level, where B is 31 or less. It holds each quad whose
+exponent bound U_q lies above its predictor to the largest exponent of
+its samples (7.3.2), its residual the least that holds them (7.3.7).
+Lenient mode, whose decode these do not change, does not look for them.
+`an_exponent_bound_past_every_exponent_is_a_fault_of_a_strict_decode`,
+in `crates/pnj2k/src/encoder/ht/tests.rs`, codes quads whose bound
+passes them and holds both block decoders to the fault.
 `an_ht_magnitude_past_mb_fails_strict_mode` and
 `an_ht_magnitude_past_the_magnitude_bound_fails_strict_mode`, in
 `crates/pnj2k/src/decoder/tests.rs`, decode codestreams whose QCD gives

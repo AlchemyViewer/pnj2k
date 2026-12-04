@@ -186,14 +186,16 @@ const fn residuals() -> [u32; 320] {
 /// cleanup segment `d[..len]` and the `passes` after it, whose segment
 /// lies where [`after`] says, in the bytes [`room`] counts. The
 /// samples go to `rows`, the block's `w` by `h` row after row, with
-/// `quads` to hold a word for each quad. A cleanup magnitude of more than
-/// `widest` bits, which a strict decode finds a fault, it leaves to the
-/// generic decoder. Gives whether it did, and where it did, whether the
-/// set breaks a rule of T.814 that leaves it decodable: 0xFF at the
-/// cleanup segment's byte Pcup-1 (7.1.1), or a byte after one of 0xFF
-/// whose stuffed bit is set that the MagSgn or SigProp bit-stream takes
-/// bits from (7.1.2, 7.1.5). Where it did not, the rows hold nothing of
-/// use.
+/// `quads` to hold a word for each quad. In a strict decode, where
+/// `strict` gives the most bits a cleanup magnitude may have, it leaves a
+/// block of a wider one to the generic decoder, which finds it a fault.
+/// Gives whether it did, and where it did, whether the set breaks a rule
+/// of T.814 that leaves it decodable: 0xFF at the cleanup segment's byte
+/// Pcup-1 (7.1.1), or a byte after one of 0xFF whose stuffed bit is set
+/// that the MagSgn or SigProp bit-stream takes bits from (7.1.2, 7.1.5);
+/// or in a strict decode, a quad whose exponent bound passes its
+/// predictor and every exponent of its samples ([`bounds_reached`]).
+/// Where it did not, the rows hold nothing of use.
 #[expect(
     clippy::too_many_arguments,
     reason = "a block's buffers, its segments and its shape, from one caller"
@@ -208,9 +210,9 @@ pub(super) fn decode(
     w: usize,
     h: usize,
     plane: u32,
-    widest: u32,
+    strict: Option<u32>,
 ) -> Option<bool> {
-    dispatch!(level, simd => decode_at(simd, rows, quads, d, len, passes, w, h, plane, widest))
+    dispatch!(level, simd => decode_at(simd, rows, quads, d, len, passes, w, h, plane, strict))
 }
 
 #[expect(
@@ -228,7 +230,7 @@ fn decode_at<S: Simd>(
     w: usize,
     h: usize,
     plane: u32,
-    widest: u32,
+    strict: Option<u32>,
 ) -> Option<bool> {
     if w > SIDE || h > SIDE || d.len() < room(len, passes.len) {
         return None;
@@ -273,15 +275,76 @@ fn decode_at<S: Simd>(
     }
     // The MagSgn bit-stream (T.814 7.1.2), where the VLC bit-stream was.
     let (limit, bits, unstuffed_at) = unstuff_forward(&d[..prefix], true, unstuffed);
+    let widest = strict.unwrap_or(u32::MAX);
     let used = second_sweep(simd, rows, quads, unstuffed, limit, w, h, plane, widest)
         .filter(|&used| used <= bits)?;
     // A byte of 0xFF last before the suffix, which an encoder drops (T.814
     // 7.1.1), or a stuffed bit set in a byte the bit-stream was read from.
     let mut irregular = prefix > 0 && d[prefix - 1] == 0xFF || used > unstuffed_at;
+    // The quads' bounds, which a strict decode alone looks at, before the
+    // refinement passes change the rows.
+    if strict.is_some() {
+        irregular |= !bounds_reached(rows, quads, w, h, plane);
+    }
     if passes.passes > 0 {
         irregular |= passes::refine(simd, rows, rest, passes, w, h, plane - 1);
     }
     Some(irregular)
+}
+
+/// Whether each quad of `quads` whose exponent bound U_q lies above its
+/// predictor has a sample whose exponent reaches the bound, as T.814 7.3.2
+/// has it there, and so a residual the least that holds the quad's
+/// exponents (7.3.7): of a cleanup pass at bit-plane `plane` that the
+/// second sweep decoded into `rows`, `w` by `h`, from the quads' words.
+/// No decoder needs it, and a strict decode alone looks, after the sweep,
+/// so that a lenient one pays nothing for it.
+#[cold]
+#[inline(never)]
+fn bounds_reached(rows: &[u32], quads: &[u32], w: usize, h: usize, plane: u32) -> bool {
+    // A sample's exponent (T.814 7.3.2): the bits of twice its magnitude
+    // less one, where a row holds twice it and one at the pass's plane.
+    let exponent = |row: &[u32], x: usize| {
+        let m = (row[x] & 0x7FFF_FFFF) >> plane;
+        if m == 0 {
+            0
+        } else {
+            32 - (m - 2).leading_zeros()
+        }
+    };
+    let qw = w.div_ceil(2);
+    for (qy, words) in quads.chunks(qw).enumerate() {
+        let y = 2 * qy;
+        let upper = &rows[y * w..][..w];
+        let lower = (y + 1 < h).then(|| &rows[(y + 1) * w..][..w]);
+        let above = qy.checked_sub(1).map(|_| &rows[(y - 1) * w..][..w]);
+        for (qx, &word) in words.iter().enumerate() {
+            let residual = word >> RESIDUAL;
+            if residual == 0 {
+                continue;
+            }
+            let x = 2 * qx;
+            let most = (x..(x + 2).min(w))
+                .map(|x| exponent(upper, x).max(lower.map_or(0, |row| exponent(row, x))))
+                .max()
+                .unwrap_or(0);
+            // The predictor (T.814 Equation 5), as the second sweep has it.
+            let rho = word >> PATTERN & 15;
+            let predictor = match above {
+                Some(row) if rho & (rho - 1) != 0 => (x.saturating_sub(1)..(x + 3).min(w))
+                    .map(|x| exponent(row, x))
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_sub(1)
+                    .max(1),
+                _ => 1,
+            };
+            if most != predictor + residual {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Unstuffs a bit-stream read backwards from the end of `bytes`, the VLC

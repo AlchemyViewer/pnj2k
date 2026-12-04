@@ -358,7 +358,9 @@ as written.
   set decoded or in one it supersedes, which are decoded all the same,
   and, which strict mode alone looks for, cleanup magnitudes with a bit
   above the sub-band's Mb and region-of-interest shift (7.6) or past the
-  bound of the MAGBP set Ccap15 declares (A.3.7, 8.7.3),
+  bound of the MAGBP set Ccap15 declares (A.3.7, 8.7.3), and quads whose
+  exponent bound passes its predictor and every exponent of their
+  samples (7.3.2, 7.3.7),
   and `Warning::HtRestriction` an RGN shift past the 37 T.814 A.5 allows
   an HTJ2K codestream; strict mode fails on each. An
   HT code-block of up to 64x64 samples and 29 bit-planes is decoded with
