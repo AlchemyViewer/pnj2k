@@ -91,3 +91,11 @@ pub mod jp2 {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
+
+/// Half the 1 MB of stack a Windows program's main thread has: what a
+/// decode or an encode called from it may take in the tests, leaving the
+/// rest to the program's own frames. An unoptimised build gives each copy
+/// of a function inlined into a kernel stack of its own, so the tests that
+/// hold to it overflow where such copies grow a kernel's frame too far.
+#[cfg(test)]
+pub(crate) const HALF_MAIN_STACK: usize = 1 << 19;

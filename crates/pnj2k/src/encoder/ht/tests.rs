@@ -2198,3 +2198,45 @@ fn a_low_sets_gain_is_not_lost_against_a_high_one() {
         assert!(got > 0.0, "planes {a} to {b}");
     }
 }
+
+/// HT blocks coded at every instruction set level the host has fit in half
+/// the stack of a Windows program's main thread
+/// ([`crate::HALF_MAIN_STACK`]), measured and not. With the cleanup pass's
+/// helpers inlined in an unoptimised build, its kernel took 0.6 MB at SSE2
+/// and SSE4.2, and the coder more than this allows.
+#[test]
+fn blocks_coded_at_every_level_fit_a_main_threads_stack() {
+    std::thread::Builder::new()
+        .stack_size(crate::HALF_MAIN_STACK)
+        .spawn(|| {
+            let mut rng = Rng(0x57AC);
+            for level in levels() {
+                for mut coder in [Coder::at(Some(level)), Coder::at(Some(level)).unmeasured()] {
+                    for (w, h, bits, sparse) in [(64, 64, 12, 2), (64, 64, 20, 30), (33, 17, 9, 1)]
+                    {
+                        let data = block(&mut rng, w, h, bits, sparse);
+                        let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+                        let planes = 32 - or.leading_zeros();
+                        let job = Job {
+                            data: &data,
+                            width: w,
+                            height: h,
+                            orient: Orient::Hl,
+                            planes,
+                            passes: if planes == 0 { 0 } else { 3 * planes - 2 },
+                            reversible: true,
+                            frac: 0,
+                            stop: 0.0,
+                            weight: 1.0,
+                            style: block_style::HT,
+                        };
+                        let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+                        coder.code(&job, true, EVERY, false, &mut out, &mut passes, &mut sets);
+                    }
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .expect("HT blocks code within the stack at every level");
+}

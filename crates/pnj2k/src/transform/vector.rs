@@ -1884,7 +1884,13 @@ fn fix_step<S: Simd>(simd: S, lift: Lift, x: &mut [i16], a: &[i16], b: &[i16]) {
 /// the compiler leaves out of line has no target features, and each
 /// vector operation in it becomes a call (the third step did this at
 /// AVX2 and SSE4.2).
-#[inline(always)]
+///
+/// Inlined only where debug assertions are off, as in release builds. An
+/// unoptimised build keeps every arm of the match in each copy and gives
+/// each copy stack of its own: inlined at the eight places a level's
+/// steps take it, it made [`lift_fix`]'s frame 1.2 MB at SSE2 and SSE4.2,
+/// past the 1 MB a Windows main thread has.
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn fix_lanes<S: Simd, V: Lanes<S>>(simd: S, lift: Lift, v: V, a: V, b: V) -> V {
     match lift {
         Lift::Delta => v.saturating_sub(fix_sum(a, b).mulhrs(simd, kernels::Q_DELTA)),

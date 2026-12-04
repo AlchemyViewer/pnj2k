@@ -7470,3 +7470,81 @@ mod counted_chains {
         }
     }
 }
+
+/// Every instruction set level this host can run, best first.
+fn host_levels() -> Vec<fearless_simd::Level> {
+    use fearless_simd::Level;
+    let best = Level::new();
+    let mut all = vec![best];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        all.extend(best.as_avx512().map(Level::Avx512));
+        all.extend(best.as_avx2().map(Level::Avx2));
+        all.extend(best.as_sse4_2().map(Level::Sse4_2));
+        all.extend(best.as_sse2().map(Level::Sse2));
+    };
+    all.push(Level::baseline());
+    all
+}
+
+/// Decodes at every instruction set level the host has fit in half the
+/// stack of a Windows program's main thread ([`crate::HALF_MAIN_STACK`]):
+/// Part 1 and HT, the 9/7 in 16-bit fixed point and in floating point and
+/// the 5/3, levels held as rings, whole and in groups, into pixels of 8 and
+/// 16 bits and into planes. With `fix_lanes` inlined in an unoptimised
+/// build, the 16-bit 9/7's lifting took 1.2 MB at SSE2 and SSE4.2, past all
+/// the thread has, and this test overflowed there.
+#[test]
+fn decodes_at_every_level_fit_a_main_threads_stack() {
+    use crate::encode::{BlockStyle, Layer};
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    // Its top level larger than a level held whole, so that it takes a
+    // ring; its lowest of 10 by 10 lines, laid in groups.
+    let (w, h) = (320u32, 320u32);
+    let px = busy_image(w, h, 3, 21);
+    let image = ImageRef::new(&px, w, h, w as usize * 3, 3);
+    let mut files = Vec::new();
+    for style in [BlockStyle::NONE, BlockStyle::HT] {
+        for reversible in [false, true] {
+            let params = EncodeParams::builder()
+                .levels(5)
+                .reversible(reversible)
+                .block_style(style)
+                .layers(&[Layer::Psnr(30.0), Layer::All])
+                .build()
+                .unwrap();
+            files.push(Encoder::new(params).encode(&image).unwrap());
+        }
+    }
+    let requests = [
+        // The whole file: floating point for the 9/7.
+        DecodeRequest::new(),
+        // The first, coarse layer: the 9/7 in 16-bit fixed point.
+        DecodeRequest::new().layers(1),
+        DecodeRequest::new().layers(1).format(PixelFormat::Rgb16),
+        DecodeRequest::new().reduce(3),
+        DecodeRequest::new().fixed_point(false).reduce(1),
+    ];
+    std::thread::Builder::new()
+        .stack_size(crate::HALF_MAIN_STACK)
+        .spawn(move || {
+            for level in host_levels() {
+                let mut decoder = Decoder {
+                    level,
+                    t1: crate::tier1::Decoder::new(level),
+                    ..Decoder::default()
+                };
+                for data in &files {
+                    let cs = Codestream::parse(data, Mode::Lenient).unwrap();
+                    for req in &requests {
+                        decoder.decode(&cs, data, req).unwrap();
+                    }
+                    decoder.decode_planes(&cs, data, &requests[1]).unwrap();
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .expect("decodes fit the stack at every level");
+}

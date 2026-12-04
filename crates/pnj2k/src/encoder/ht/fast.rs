@@ -353,7 +353,7 @@ impl<S: Simd> Squares<S> {
     }
 
     /// Adds the squares of `samples`, as [`square`] gives them.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn add(&mut self, simd: S, samples: u32x16<S>, shift: u32, half: u32, middle: u32) {
         let zero = u32x16::splat(simd, 0);
         let low = u64x8::splat(simd, 0xFFFF_FFFF);
@@ -606,7 +606,7 @@ fn contexts(top: bool, north: u128, row: u128) -> u128 {
 }
 
 /// The sixteen samples a row begins with, or those it has and zeros.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn sixteen<S: Simd>(simd: S, row: &[u32]) -> u32x16<S> {
     if let Some(sixteen) = row.first_chunk::<16>() {
         u32x16::from_slice(simd, sixteen)
@@ -619,7 +619,7 @@ fn sixteen<S: Simd>(simd: S, row: &[u32]) -> u32x16<S> {
 
 /// The four bits of each of the sixteen quads of `word`, the first the
 /// lowest, a lane each.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn nibbles<S: Simd>(simd: S, word: u64) -> u32x16<S> {
     const SHIFTS: [u32; 16] = [0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28];
     let halves = u32x8::splat(simd, word as u32).combine(u32x8::splat(simd, (word >> 32) as u32));
@@ -630,7 +630,7 @@ fn nibbles<S: Simd>(simd: S, word: u64) -> u32x16<S> {
 /// the first of each pair in `first` and the second in `second`, as a
 /// row of quads below the first codes them: both prefixes and then both
 /// suffixes, as bits and how many there are.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn residual_pairs<S: Simd>(simd: S, first: u32x8<S>, second: u32x8<S>) -> (u32x8<S>, u32x8<S>) {
     let (a, b) = (uvlc_parts(simd, first), uvlc_parts(simd, second));
     let prefixes = a[1] + b[1];
@@ -640,7 +640,7 @@ fn residual_pairs<S: Simd>(simd: S, first: u32x8<S>, second: u32x8<S>) -> (u32x8
 
 /// Of residuals below 33, their U-VLC codewords' prefixes, the prefixes'
 /// bits, their suffixes and the suffixes' bits, as [`RESIDUAL`] has them.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn uvlc_parts<S: Simd>(simd: S, u: u32x8<S>) -> [u32x8<S>; 4] {
     let (zero, one) = (u32x8::splat(simd, 0), u32x8::splat(simd, 1));
     let (three, four, five) = (
@@ -660,7 +660,7 @@ fn uvlc_parts<S: Simd>(simd: S, u: u32x8<S>) -> [u32x8<S>; 4] {
 
 /// Of samples whose magnitudes are coded down to bit `shift`: which are
 /// significant, their exponents, and the values they are coded as.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn ready<S: Simd>(simd: S, sample: u32x16<S>, shift: u32) -> (mask32x16<S>, u32x16<S>, u32x16<S>) {
     let zero = u32x16::splat(simd, 0);
     let one = u32x16::splat(simd, 1);
@@ -685,6 +685,13 @@ fn ready<S: Simd>(simd: S, sample: u32x16<S>, shift: u32) -> (mask32x16<S>, u32x
 /// [`square`] of each sample, the error it leaves, which it takes as it
 /// reads them, and where `before` asks for it the same sum with nothing
 /// decoded.
+///
+/// Its vector helpers ([`Squares::add`], [`sixteen`], [`ready`],
+/// [`nibbles`], [`residual_pairs`], [`uvlc_parts`]) are inlined only where
+/// debug assertions are off, as in release builds: an unoptimised build
+/// gives each inlined copy stack of its own, and with them inlined this
+/// kernel's frame was 0.6 MB at SSE2 and SSE4.2, over half the 1 MB a
+/// Windows main thread has.
 #[inline(always)]
 fn cleanup_at<S: Simd, const MEASURED: bool>(
     simd: S,
