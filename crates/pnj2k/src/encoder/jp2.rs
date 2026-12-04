@@ -99,11 +99,22 @@ impl Jp2 {
     /// it, and their definitions ([`Jp2::channels`]), each later channel
     /// taking the number of the one before it. An alpha the mapping looks
     /// up in the palette is a column of indices, which a file without it
-    /// cannot give: the encode is refused.
+    /// cannot give: it is kept, as an alpha that is not opaque is.
     #[must_use]
     pub fn palette(mut self, palette: Palette, mapping: &[ComponentMapping]) -> Self {
         self.palette = Some((palette, mapping.to_vec()));
         self
+    }
+
+    /// Whether the palette's component mapping looks component `component`
+    /// up in the palette: its samples are then indices, which a file
+    /// without it cannot give.
+    pub(super) fn looks_up(&self, component: usize) -> bool {
+        self.palette.as_ref().is_some_and(|(_, mapping)| {
+            mapping
+                .iter()
+                .any(|m| usize::from(m.component) == component && m.palette_column.is_some())
+        })
     }
 
     /// Sets channel definitions.
@@ -326,23 +337,20 @@ impl Jp2 {
         // An opaque alpha is dropped from the end: it was component `n`. The
         // channels it made go with it, itself or each channel the mapping
         // takes from it as it is, and so do their definitions, the later
-        // channels taking their numbers.
+        // channels taking their numbers. An encode keeps an alpha the
+        // mapping looks up in the palette (`Prepared::run`), whose indices
+        // a file without it cannot give: should one come here, it is
+        // refused rather than written without its channel.
         let mut gone = Vec::new();
         let mut mapping = self.palette.as_ref().map(|(_, m)| m.clone());
         if dropped {
             match &mut mapping {
                 Some(m) => {
-                    if let Some(column) = m
-                        .iter()
-                        .filter(|e| usize::from(e.component) == n)
-                        .find_map(|e| e.palette_column)
-                    {
-                        return Err(invalid(format!(
-                            "an opaque alpha dropped (drop_opaque_alpha) that the component \
-                             mapping looks up in palette column {column}: its samples are \
-                             indices of the palette, which a file without it cannot give \
-                             (T.800 I.5.3.5)"
-                        )));
+                    if self.looks_up(n) {
+                        return Err(Error::Unsupported(
+                            "an opaque alpha dropped that the component mapping looks up \
+                             in the palette",
+                        ));
                     }
                     let mut i = 0;
                     m.retain(|e| {

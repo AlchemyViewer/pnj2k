@@ -1162,6 +1162,8 @@ impl EncodeParamsBuilder {
     ///
     /// The Second Life preset leaves it out. The alpha channel is the second
     /// of two channels or the fourth of four. Interleaved 8-bit images only.
+    /// An alpha that a JP2 file's palette looks up ([`Jp2::palette`]) is
+    /// kept: its samples are indices, which the file cannot give without it.
     ///
     /// What the parameters say of the alpha alone then applies to nothing,
     /// and is passed over: its [component parameters](Self::component), its

@@ -366,7 +366,7 @@ fn an_alpha_channel_dropped_takes_its_definition_with_it() {
 /// channel the component mapping makes of it as it is, and their
 /// definitions, later channels taking their numbers: the file is the
 /// palette's colours alone. One the mapping looks up in the palette is
-/// refused, its samples being indices.
+/// kept, its samples being indices, as one that is not opaque is.
 #[test]
 fn an_alpha_dropped_takes_the_channels_a_mapping_makes_of_it() {
     let (w, h) = (16u32, 16u32);
@@ -424,10 +424,37 @@ fn an_alpha_dropped_takes_the_channels_a_mapping_makes_of_it() {
             }
         }
     }
-    // The alpha as indices of the palette's third column.
+    // The alpha as indices of the third column of a palette of 256
+    // entries, opaque at 255: it is kept, and the file is the one an encode
+    // that never drops it writes, which a strict parse reads whole and
+    // which decodes to the palette's colours.
+    let wide: Vec<i64> = (0..256).flat_map(|e| [e, 255 - e, e / 2]).collect();
+    let wide = Palette::new(&[(8, false); 3], wide);
     let mapping = [pal(0, 0), pal(0, 1), pal(1, 2)];
-    refused_by(encode(true, &mapping, &[]), "drop_opaque_alpha");
-    encode(false, &mapping, &[]).unwrap();
+    let encode = |drop: bool| {
+        let jp2 = Jp2::new().palette(wide.clone(), &mapping);
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .drop_opaque_alpha(drop)
+            .jp2(jp2)
+            .build()
+            .unwrap();
+        Encoder::new(params).encode(&image).unwrap()
+    };
+    let bytes = encode(true);
+    assert_eq!(bytes, encode(false));
+    let got = header_of(&bytes);
+    assert_eq!(got.components, 2);
+    assert_eq!(got.palette, Some(wide));
+    assert_eq!(got.mapping, mapping);
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    assert!(cs.warnings().is_empty(), "{:?}", cs.warnings());
+    let img = Decoder::new().decode(&cs, &bytes, &request()).unwrap();
+    assert_eq!(img.format().channels(), 3);
+    for (i, p) in img.as_u8().unwrap().chunks(3).enumerate() {
+        let e = (i % 4) as u8;
+        assert_eq!(p, [e, 255 - e, 127], "pixel {i}");
+    }
 }
 
 /// An image of channels past its colours holds a channel definition box

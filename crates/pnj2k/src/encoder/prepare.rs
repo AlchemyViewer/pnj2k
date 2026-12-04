@@ -1,5 +1,6 @@
 //! An image made ready to code: its rows read top to bottom, an alpha
-//! channel that is opaque everywhere dropped, the colour under fully
+//! channel that is opaque everywhere dropped, but for one a JP2 file's
+//! palette looks up, the colour under fully
 //! transparent pixels filled where asked, and the image resized where asked.
 //! The caller's rows are read as they are unless a fill or a resize
 //! changes them.
@@ -100,7 +101,14 @@ impl Prepared {
         self.copied = false;
         self.flip = params.flip_rows;
         if let Some(alpha) = alpha_channel(n) {
-            if params.drop_opaque_alpha && rows.rows().all(|row| vector::opaque(level, row, n)) {
+            // An alpha a JP2 file's palette looks up holds indices, which
+            // the file cannot give without it: it is kept, as an alpha that
+            // is not opaque is, dropping being a saving and no more.
+            let indices = params.jp2.as_ref().is_some_and(|jp2| jp2.looks_up(alpha));
+            if params.drop_opaque_alpha
+                && !indices
+                && rows.rows().all(|row| vector::opaque(level, row, n))
+            {
                 // The alpha is the last channel: it is left out where the
                 // pixels are read, with no copy made without it.
                 self.channels -= 1;
