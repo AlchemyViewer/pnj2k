@@ -34,7 +34,7 @@ use crate::few::Few;
 use crate::limits::clear_for;
 use crate::output::{
     self, Decoded, DecodedShape, Image, ImageMut, Lattice, PixelFormat, Pixels, Plane, Planes,
-    Reach, Samples, SamplesMut,
+    Reach, Samples, SamplesMut, Scale16,
 };
 use crate::pipeline::ahead::{self, Ahead, Shared};
 use crate::pipeline::relay::{self, Crew, Pipe, Tap};
@@ -1164,6 +1164,51 @@ enum Target<'t> {
         /// but for a band of rows, which has the bytes of its own rows.
         skip: usize,
     },
+    /// Into interleaved 16-bit pixels, one channel per component asked
+    /// for: every one of up to 16 bits and the image's size ([`Wide`]).
+    Wide(Wide<'t>),
+}
+
+/// Interleaved 16-bit pixels that a decode's lines go into, each channel's
+/// samples as its plane would hold them ([`Parts::plane_ints`]) and then
+/// as [`output::interleave`] makes them of the plane ([`Scale16`]).
+struct Wide<'t> {
+    out: &'t mut [u16],
+    stride: usize,
+    height: u32,
+    /// The image's origin at the resolution decoded.
+    x0: u32,
+    y0: u32,
+    flip: bool,
+    /// Each channel's component: its precision and whether it is signed,
+    /// and how its samples become the pixels'.
+    kinds: [(u8, bool, Scale16); MAX_CHANNELS],
+    channels: usize,
+    /// A line of a channel's samples as its plane would hold them, and as
+    /// the pixels' samples.
+    line: Vec<i32>,
+    words: Vec<u16>,
+}
+
+impl Wide<'_> {
+    /// Row `y`'s samples, of `rect` within the image.
+    fn row(&mut self, rect: Rect, y: u32) -> &mut [u16] {
+        let row = output::flip_row((y - self.y0) as usize, self.height as usize, self.flip);
+        let start = row * self.stride + (rect.x0 - self.x0) as usize * self.channels;
+        &mut self.out[start..start + rect.width() as usize * self.channels]
+    }
+
+    /// The DC level shift and the range of channel `k`'s component, as
+    /// [`level`] gives them of its plane.
+    fn level(&self, k: usize) -> (i64, i64, i64) {
+        let (precision, signed, _) = self.kinds[k];
+        let p = u32::from(precision);
+        if signed {
+            (0, -(1i64 << (p - 1)), (1i64 << (p - 1)) - 1)
+        } else {
+            (1i64 << (p - 1), 0, (1i64 << p) - 1)
+        }
+    }
 }
 
 /// A tile-component's samples while it is decoded whole.
@@ -1880,6 +1925,23 @@ impl Decoder {
             });
         }
         let extra = shape.bytes().saturating_add(shape.mapped);
+        if shape.wide {
+            let (w, h) = (shape.width, shape.height);
+            let mut pixels: Vec<u16> = Vec::new();
+            let stride = w as usize * shape.format.channels();
+            let run = self.run_wide(cs, data, req, extra, || {
+                pixels = output::filled(len, 0)?;
+                Ok((&mut *pixels, stride, h))
+            })?;
+            return Ok(Image {
+                width: w,
+                height: h,
+                format: shape.format,
+                pixels: Pixels::U16(pixels),
+                reach: run.reach,
+                warnings: run.warnings.into_vec(),
+            });
+        }
         let mut out = self.run_planes(cs, data, req, extra, shape.rows)?;
         if shape.rows {
             let (w, h, format) = (shape.width, shape.height, shape.format);
@@ -1948,7 +2010,12 @@ impl Decoder {
     /// the same parsed codestream and its parsed data again with the same
     /// request then allocates nothing unless a tile-component is
     /// decoded whole, the decode warns, or it is spread over threads and
-    /// takes the image's tiles at once. Other decodes make planes first,
+    /// takes the image's tiles at once. Where the format is 16-bit and the
+    /// pixels are the components, each of up to 16 bits and not
+    /// subsampled, with no JP2 palette or channel definitions to apply,
+    /// and the decode does not take tiles at once over threads, the lines
+    /// go straight into the buffer too, through two lines of the image's
+    /// width that each decode allocates. Other decodes make planes first,
     /// and allocate them on every decode.
     ///
     /// # Errors
@@ -2009,6 +2076,18 @@ impl Decoder {
             });
         }
         let extra = shape.bytes().saturating_add(shape.mapped);
+        if shape.wide {
+            let SamplesMut::U16(buf) = &mut out.samples else {
+                unreachable!("a 16-bit format's buffer was checked to hold 16-bit samples");
+            };
+            let (stride, height) = (out.stride, shape.height);
+            let run = self.run_wide(cs, data, req, extra, || Ok((&mut **buf, stride, height)))?;
+            return Ok(Decoded {
+                format: shape.format,
+                reach: run.reach,
+                warnings: run.warnings,
+            });
+        }
         let mut run = self.run_planes(cs, data, req, extra, shape.rows)?;
         if shape.rows {
             pack_upsampled(cs, req, run.planes, shape.format, out)?;
@@ -2131,52 +2210,7 @@ impl Decoder {
         extra: u64,
         rows: bool,
     ) -> Result<Planes, Error> {
-        let (comps, area, mut w) = start(cs, data, req)?;
-        let siz = &cs.siz;
-        let mut planes = Vec::with_capacity(comps.len());
-        // The planes, and the list of them.
-        let mut bytes = extra.saturating_add((comps.len() * size_of::<Plane>()) as u64);
-        let pixels = if req.upsamples() {
-            Some(upsampled_rect(cs, req, comps.start)?)
-        } else {
-            None
-        };
-        for c in comps.clone() {
-            let comp = siz.components[usize::from(c)];
-            let rect = comp_area(siz, usize::from(c), req.reduce, area);
-            let narrowest = if req.float_planes {
-                IRR32_PRECISION
-            } else {
-                I32_PRECISION
-            };
-            let wide = comp.precision > narrowest;
-            let size = if wide { 8 } else { 4 };
-            bytes = bytes.saturating_add(rect.area().saturating_mul(size));
-            // An upsampled plane is made beside the component's, unless
-            // the pixels take its rows as they are made.
-            if let (Some(p), false) = (pixels, rows) {
-                bytes = bytes.saturating_add(p.area().saturating_mul(size));
-            }
-            planes.push((rect, comp, wide));
-        }
-        // The row of pixels an upsampling makes at a time, and the line
-        // of samples an interpolation blends it from, each of the widest
-        // samples: of one plane at a time, or, where the pixels take the
-        // rows, of every plane at once, with what each keeps of its place.
-        if let Some(p) = pixels {
-            let each = if req.interpolate { 8 + 16 } else { 8 };
-            let row = (u64::from(p.width()) + 2) * each;
-            let held = if rows {
-                (row + output::ROW_STATE as u64) * comps.len() as u64
-            } else {
-                row
-            };
-            bytes = bytes.saturating_add(held);
-        }
-        let (lines, made) = self.estimated_line_bytes(cs, data, req, false);
-        let bytes = self.budget(cs, data, req, false, bytes.saturating_add(lines))?;
-        self.keep_estimate(data, made.as_ref());
-        self.counted = bytes;
+        let (comps, area, mut w, planes, pixels) = self.planned(cs, data, req, extra, rows)?;
         let mut planes: Vec<Plane> = planes
             .into_iter()
             .map(|(rect, comp, wide)| {
@@ -2227,6 +2261,140 @@ impl Decoder {
             reach: reach.finish(),
             warnings: w.into_vec(),
         })
+    }
+
+    /// Decodes into 16-bit pixels from the lines, where the shape says so
+    /// ([`Shape::wide`]): `out` once the budget allows the decode, `stride`
+    /// samples from one row to the next. What it counts against the limit,
+    /// `extra` bytes beside, is what a decode into planes counts
+    /// ([`run_planes`](Self::run_planes)), and what it writes is what the
+    /// planes would give through [`output::interleave`].
+    fn run_wide<'o>(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        req: &DecodeRequest<'_>,
+        extra: u64,
+        out: impl FnOnce() -> Result<(&'o mut [u16], usize, u32), Error>,
+    ) -> Result<Run, Error> {
+        let (comps, area, mut w, planes, _) = self.planned(cs, data, req, extra, false)?;
+        let (out, stride, height) = out()?;
+        let mut kinds = [(0, false, Scale16::Exact(0)); MAX_CHANNELS];
+        let mut widest = 0;
+        for (kind, &(rect, comp, _)) in kinds.iter_mut().zip(&planes) {
+            let scale = Scale16::of(comp.precision, comp.signed).ok_or(Error::InvalidRequest(
+                "a component past 16 bits in 16-bit pixels from lines",
+            ))?;
+            *kind = (comp.precision, comp.signed, scale);
+            widest = widest.max(rect.width() as usize);
+        }
+        let (mut line, mut words) = (Vec::new(), Vec::new());
+        line.try_reserve_exact(widest)?;
+        words.try_reserve_exact(widest)?;
+        let origin = comp_area(&cs.siz, usize::from(comps.start), req.reduce, area);
+        let mut target = Target::Wide(Wide {
+            out,
+            stride,
+            height,
+            x0: origin.x0,
+            y0: origin.y0,
+            flip: req.flip_rows,
+            kinds,
+            channels: comps.len(),
+            line,
+            words,
+        });
+        let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
+        let mut walked = Walked::new(cs, req, &comps, area, &mut target);
+        self.tiles(
+            cs,
+            data,
+            req,
+            &comps,
+            area,
+            &mut target,
+            &mut reach,
+            &mut w,
+            &mut walked,
+        )?;
+        Ok(Run {
+            reach: reach.finish(),
+            warnings: w.into_few(),
+        })
+    }
+
+    /// What a decode into planes starts from, `extra` bytes counted beside
+    /// the planes and the lines against the limit: the components and the
+    /// area, the warnings so far, each plane's rect, component and whether
+    /// its samples are of 64 bits, and the pixels an upsampling makes.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the parts of a decode's start, each taken apart at once"
+    )]
+    fn planned(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        req: &DecodeRequest<'_>,
+        extra: u64,
+        rows: bool,
+    ) -> Result<
+        (
+            Range<u16>,
+            Rect,
+            Warnings,
+            Vec<(Rect, Component, bool)>,
+            Option<Rect>,
+        ),
+        Error,
+    > {
+        let (comps, area, w) = start(cs, data, req)?;
+        let siz = &cs.siz;
+        let mut planes = Vec::with_capacity(comps.len());
+        // The planes, and the list of them.
+        let mut bytes = extra.saturating_add((comps.len() * size_of::<Plane>()) as u64);
+        let pixels = if req.upsamples() {
+            Some(upsampled_rect(cs, req, comps.start)?)
+        } else {
+            None
+        };
+        for c in comps.clone() {
+            let comp = siz.components[usize::from(c)];
+            let rect = comp_area(siz, usize::from(c), req.reduce, area);
+            let narrowest = if req.float_planes {
+                IRR32_PRECISION
+            } else {
+                I32_PRECISION
+            };
+            let wide = comp.precision > narrowest;
+            let size = if wide { 8 } else { 4 };
+            bytes = bytes.saturating_add(rect.area().saturating_mul(size));
+            // An upsampled plane is made beside the component's, unless
+            // the pixels take its rows as they are made.
+            if let (Some(p), false) = (pixels, rows) {
+                bytes = bytes.saturating_add(p.area().saturating_mul(size));
+            }
+            planes.push((rect, comp, wide));
+        }
+        // The row of pixels an upsampling makes at a time, and the line
+        // of samples an interpolation blends it from, each of the widest
+        // samples: of one plane at a time, or, where the pixels take the
+        // rows, of every plane at once, with what each keeps of its place.
+        if let Some(p) = pixels {
+            let each = if req.interpolate { 8 + 16 } else { 8 };
+            let row = (u64::from(p.width()) + 2) * each;
+            let held = if rows {
+                (row + output::ROW_STATE as u64) * comps.len() as u64
+            } else {
+                row
+            };
+            bytes = bytes.saturating_add(held);
+        }
+        let (lines, made) = self.estimated_line_bytes(cs, data, req, false);
+        let bytes = self.budget(cs, data, req, false, bytes.saturating_add(lines))?;
+        self.keep_estimate(data, made.as_ref());
+        self.counted = bytes;
+        Ok((comps, area, w, planes, pixels))
     }
 
     /// Decodes every tile: at once where the decode spreads over threads
@@ -3107,6 +3275,8 @@ impl Decoder {
         w: &mut Warnings,
     ) -> Result<(), Error> {
         let n = p.comps.len();
+        // Into 16-bit pixels, counted as into planes, which such a decode
+        // counts.
         let pixels = matches!(target, Target::Pixels { .. });
         let bytes = self.deep_bytes(cs, p, tile, req.reduce, mct, pixels);
         // Checked, not added to `self.counted`: what the tile holds is
@@ -3144,11 +3314,11 @@ impl Decoder {
             let index = c - usize::from(comps.start);
             match target {
                 Target::Planes(planes) => store(&mut planes[index], window, decoded, &wk),
-                Target::Pixels { .. } => {
+                Target::Pixels { .. } | Target::Wide(_) => {
                     // A plane of the window, then its samples as pixels.
-                    // Only 8-bit components go straight into pixels, and
-                    // `store` clamps to their range, so `i32` holds any
-                    // work.
+                    // Only components of up to 16 bits go straight into
+                    // pixels, and `store` clamps to their range, so `i32`
+                    // holds any work, as it does in their planes.
                     let comp = cs.siz.components[c];
                     let mut plane = Plane {
                         width: window.width(),
@@ -3685,6 +3855,23 @@ fn copied() -> bool {
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether decodes on this thread into 16-bit pixels make planes first,
+    /// for tests that hold the pixels made from the lines
+    /// ([`Decoder::run_wide`]) to those made of the planes.
+    pub(crate) static PLANES_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether decodes into 16-bit pixels make planes first ([`PLANES_FIRST`]):
+/// never outside tests.
+fn planes_first() -> bool {
+    #[cfg(test)]
+    return PLANES_FIRST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
+}
+
 /// Pulls a tile's lines through the chains of `parts` into `target`.
 fn pull_lines(
     parts: &mut Parts<'_>,
@@ -3739,7 +3926,8 @@ fn pull_lines(
                 parts.pixels(target, comps, rect, y)?;
             }
         }
-        Target::Planes(_) => {
+        // Into 16-bit pixels, a channel's line at a time as into its plane.
+        Target::Planes(_) | Target::Wide(_) => {
             let groups = if mct { 3 } else { 0 };
             if mct {
                 let rect = rect_of(parts, 0);
@@ -5023,8 +5211,13 @@ impl<'d> Parts<'d> {
         Ok(())
     }
 
-    /// Writes line `y` of component `c` into plane `index`.
+    /// Writes line `y` of component `c` into plane `index`, or into
+    /// channel `index` of 16-bit pixels as its plane would hold it.
     fn plane_line(&self, target: &mut Target<'_>, index: usize, c: usize, rect: Rect, y: u32) {
+        if let Target::Wide(wide) = target {
+            self.wide_line(wide, index, c, rect, y);
+            return;
+        }
         let Target::Planes(planes) = target else {
             return;
         };
@@ -5121,52 +5314,101 @@ impl<'d> Parts<'d> {
         at: Range<usize>,
         (dc, lo, hi): (i64, i64, i64),
     ) -> bool {
-        // Up to 24 bits, the shift and the range lie well within an i32,
-        // and within the f32's whole numbers ([`vector::plane_f32`]).
-        if plane.precision > 24 {
-            return false;
-        }
-        let width = at.len();
-        let (dc32, lo32, hi32) = (dc as i32, lo as i32, hi as i32);
         match (self.paths[c], &mut plane.samples) {
-            (Path::Irr32, Samples::I32(s)) => {
-                vector::plane_f32(
-                    self.level,
-                    &mut s[at],
-                    &self.lines_f[c][..width],
-                    dc,
-                    lo,
-                    hi,
-                );
-            }
-            (Path::Irr32, Samples::F32(s)) => {
+            (_, Samples::I32(s)) => self.plane_ints(&mut s[at], c, plane.precision, (dc, lo, hi)),
+            (Path::Irr32, Samples::F32(s)) if plane.precision <= 24 => {
                 let shift = dc as f64;
-                for (o, &v) in s[at].iter_mut().zip(&self.lines_f[c][..width]) {
+                for (o, &v) in s[at.clone()].iter_mut().zip(&self.lines_f[c][..at.len()]) {
                     *o = (f64::from(v) + shift) as f32;
                 }
+                true
             }
-            (Path::Irr16, Samples::I32(s)) => {
+            _ => false,
+        }
+    }
+
+    /// Writes line `y` of component `c` into channel `index` of 16-bit
+    /// pixels, each sample as its plane would hold it
+    /// ([`plane_ints`](Self::plane_ints)) made the pixels' as
+    /// [`output::interleave`] makes it ([`Scale16`]): the 5/3's in 32 bits
+    /// straight from its line, which the clamp and the shift make the
+    /// plane's, and others through the plane's line.
+    fn wide_line(&self, wide: &mut Wide<'_>, index: usize, c: usize, rect: Rect, y: u32) {
+        let width = rect.width() as usize;
+        let (dc, lo, hi) = wide.level(index);
+        let (precision, _, scale) = wide.kinds[index];
+        let (dc32, lo32, hi32) = (dc as i32, lo as i32, hi as i32);
+        let mut line = std::mem::take(&mut wide.line);
+        let (from, clamp) = if self.paths[c] == Path::Rev32 {
+            (&self.lines32[c][..width], (lo32 - dc32, hi32 - dc32, dc32))
+        } else {
+            line.clear();
+            line.resize(width, 0);
+            let made = self.plane_ints(&mut line, c, precision, (dc, lo, hi));
+            debug_assert!(made, "a component of up to 16 bits takes a line at once");
+            (&*line, (lo32, hi32, 0))
+        };
+        let channels = wide.channels;
+        let mut words = std::mem::take(&mut wide.words);
+        let row = wide.row(rect, y);
+        if channels == 1 {
+            vector::rev32::scale16_line(self.level, row, from, clamp, scale);
+        } else {
+            words.clear();
+            words.resize(width, 0);
+            vector::rev32::scale16_line(self.level, &mut words, from, clamp, scale);
+            for (px, &v) in row.chunks_exact_mut(channels).zip(&words) {
+                px[index] = v;
+            }
+        }
+        wide.line = line;
+        wide.words = words;
+    }
+
+    /// Writes component `c`'s line into `out`, the samples of an integer
+    /// plane of `precision` bits and level shift and range `(dc, lo, hi)`,
+    /// as [`plane_line_at_once`](Self::plane_line_at_once) does, where the
+    /// line's samples are of the usual kinds; gives whether it wrote them.
+    fn plane_ints(
+        &self,
+        out: &mut [i32],
+        c: usize,
+        precision: u8,
+        (dc, lo, hi): (i64, i64, i64),
+    ) -> bool {
+        // Up to 24 bits, the shift and the range lie well within an i32,
+        // and within the f32's whole numbers ([`vector::plane_f32`]).
+        if precision > 24 {
+            return false;
+        }
+        let width = out.len();
+        let (dc32, lo32, hi32) = (dc as i32, lo as i32, hi as i32);
+        match self.paths[c] {
+            Path::Irr32 => {
+                vector::plane_f32(self.level, out, &self.lines_f[c][..width], dc, lo, hi);
+            }
+            Path::Irr16 => {
                 // Fixed-point samples carry `FIX - precision` fraction bits.
-                let shift = FIX - u32::from(plane.precision).min(FIX);
-                for (o, &v) in s[at].iter_mut().zip(&self.lines16[c][..width]) {
+                let shift = FIX - u32::from(precision).min(FIX);
+                for (o, &v) in out.iter_mut().zip(&self.lines16[c][..width]) {
                     *o = (round_shift(i32::from(v), shift) + dc32).clamp(lo32, hi32);
                 }
             }
-            (Path::Rev16, Samples::I32(s)) => {
-                for (o, &v) in s[at].iter_mut().zip(&self.lines16[c][..width]) {
+            Path::Rev16 => {
+                for (o, &v) in out.iter_mut().zip(&self.lines16[c][..width]) {
                     *o = (i32::from(v) + dc32).clamp(lo32, hi32);
                 }
             }
-            (Path::Rev32, Samples::I32(s)) => {
+            Path::Rev32 => {
                 // Clamped to the range less the shift and then shifted,
                 // which is the shift added and the sum clamped, in 32
                 // bits for any sample: no sum passes the range's ends.
                 let (least, most) = (lo32 - dc32, hi32 - dc32);
-                for (o, &v) in s[at].iter_mut().zip(&self.lines32[c][..width]) {
+                for (o, &v) in out.iter_mut().zip(&self.lines32[c][..width]) {
                     *o = v.clamp(least, most) + dc32;
                 }
             }
-            _ => return false,
+            Path::Deep => return false,
         }
         true
     }
@@ -5293,6 +5535,11 @@ struct Shape {
     height: u32,
     /// Whether the lines go straight into 8-bit pixels, with no planes.
     fused: bool,
+    /// Whether the lines go straight into 16-bit pixels, with no planes,
+    /// as their planes would give them ([`Decoder::run_wide`]): where every
+    /// channel is a component of up to 16 bits, not subsampled, as it
+    /// stands, and the decode is not of tiles at once over threads.
+    wide: bool,
     /// The bytes of the planes a JP2 palette makes of the components'
     /// planes, held beside them, and of those a colour conversion makes.
     mapped: u64,
@@ -5976,6 +6223,7 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
             width,
             height,
             fused: true,
+            wide: false,
             mapped: 0,
             conversion: None,
             rows: false,
@@ -6051,11 +6299,28 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         && !remade
         && !req.float_planes
         && planes.iter().all(|p| u32::from(p.2) == format.bits());
+    // The channels are the components as they stand, each of up to 16
+    // bits at the image's own samples; tiles decoded at once over threads
+    // ([`Decoder::tiles_at_once`]) take planes.
+    let plain = |c: u16| {
+        let k = siz.components[usize::from(c)];
+        k.precision <= 16 && k.dx == 1 && k.dy == 1
+    };
+    let wide = format.bits() == 16
+        && pixels.is_none()
+        && conversion.is_none()
+        && !remade
+        && mapped == 0
+        && !req.float_planes
+        && !(req.threads() >= 2 && siz.tiles() >= 2)
+        && !planes_first()
+        && requested(cs, req)?.0.all(plain);
     Ok(Shape {
         format,
         width,
         height,
         fused: false,
+        wide,
         mapped,
         conversion,
         rows,
@@ -6167,11 +6432,38 @@ fn fill(target: &mut Target<'_>, index: usize, region: Rect, channels: usize) {
                 }
             }
         }
+        Target::Wide(wide) => {
+            let (dc, _, _) = wide.level(index);
+            let v = wide.kinds[index].2.apply(dc as i32);
+            for y in region.y0..region.y1 {
+                let row = wide.row(region, y);
+                for px in row.chunks_exact_mut(channels) {
+                    px[index] = v;
+                }
+            }
+        }
     }
 }
 
-/// Writes an 8-bit plane's samples into channel `index` of the pixels.
+/// Writes an 8-bit plane's samples into channel `index` of the pixels, or
+/// a plane of up to 16 bits' into 16-bit pixels.
 fn put_plane(target: &mut Target<'_>, index: usize, channels: usize, plane: &Plane) {
+    if let Target::Wide(wide) = target {
+        let scale = wide.kinds[index].2;
+        let rect = Rect {
+            x0: plane.x0,
+            y0: plane.y0,
+            x1: plane.x0 + plane.width,
+            y1: plane.y0 + plane.height,
+        };
+        for y in 0..plane.height {
+            let row = wide.row(rect, plane.y0 + y);
+            for (x, px) in row.chunks_exact_mut(channels).enumerate() {
+                px[index] = scale.apply(plane.get(x as u32, y) as i32);
+            }
+        }
+        return;
+    }
     let Target::Pixels {
         out,
         stride,

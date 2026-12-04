@@ -80,16 +80,16 @@ const SAMPLES: usize = WIDTH as usize * HEIGHT as usize;
 
 fn input(case: &str) -> (Vec<u8>, usize, usize) {
     let pixels: Vec<u8> = (0..SAMPLES).map(|i| (i % 256) as u8).collect();
-    if matches!(case, "plane32" | "line32") {
+    if matches!(case, "plane32" | "line32" | "pixels16") {
         let samples: Vec<u16> = pixels.iter().map(|&v| u16::from(v) * 257).collect();
         let component = ComponentRef::new(&*samples, WIDTH, HEIGHT, WIDTH as usize);
         let bytes = Encoder::new(EncodeParams::builder().reversible(true).build().unwrap())
             .encode_components(&Components::new(WIDTH, HEIGHT, &[component]))
             .unwrap();
-        let size = if case == "plane32" {
-            SAMPLES * size_of::<i32>()
-        } else {
-            WIDTH as usize * size_of::<i32>()
+        let size = match case {
+            "plane32" => SAMPLES * size_of::<i32>(),
+            "pixels16" => SAMPLES * size_of::<u16>(),
+            _ => WIDTH as usize * size_of::<i32>(),
         };
         return (bytes, size, 1);
     }
@@ -199,6 +199,7 @@ fn sample_allocation_failures_are_recoverable() {
         "icc",
         "output8",
         "plane32",
+        "pixels16",
         "line16",
         "line32",
         "line_fixed",
@@ -247,12 +248,32 @@ fn sample_allocation_failure_child() {
     if case == "line_fixed" {
         req = req.layers(1);
     }
-    let expected = Decoder::new().decode(&cs, &data, &req).unwrap();
+    // A 16-bit component's lines go straight into 16-bit pixels: its
+    // plane is made where planes are asked for.
+    if case == "plane32" {
+        fail_once(&case, size, occurrence, |d| {
+            d.decode_planes(&cs, &data, &req)
+        });
+    } else {
+        fail_once(&case, size, occurrence, |d| d.decode(&cs, &data, &req));
+    }
+}
+
+/// Runs `decode` with the `occurrence`th allocation of `size` bytes
+/// failing: it must fail for want of memory, and the decoder decode as one
+/// that never failed then.
+fn fail_once<T: PartialEq + std::fmt::Debug>(
+    case: &str,
+    size: usize,
+    occurrence: usize,
+    decode: impl Fn(&mut Decoder) -> Result<T, Error>,
+) {
+    let expected = decode(&mut Decoder::new()).unwrap();
     let mut decoder = Decoder::new();
     MATCHES_LEFT.store(occurrence, Ordering::Relaxed);
     FAILED.store(false, Ordering::Relaxed);
     FAIL_SIZE.store(size, Ordering::Relaxed);
-    let result = decoder.decode(&cs, &data, &req);
+    let result = decode(&mut decoder);
     FAIL_SIZE.store(0, Ordering::Relaxed);
     assert!(
         FAILED.load(Ordering::Relaxed),
@@ -262,5 +283,5 @@ fn sample_allocation_failure_child() {
         matches!(result, Err(Error::OutOfMemory)),
         "{case}: {result:?}"
     );
-    assert_eq!(decoder.decode(&cs, &data, &req).unwrap(), expected);
+    assert_eq!(decode(&mut decoder).unwrap(), expected);
 }

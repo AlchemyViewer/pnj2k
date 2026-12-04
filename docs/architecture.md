@@ -830,6 +830,17 @@ plane of 32-bit integers whose depth and the output's come to 31 bits or
 fewer, as 9 to 15 bits into 16-bit pixels do, divides by a multiply and
 a shift that give the same quotient for every sample (`Rescale`).
 
+Lines of components of up to 16 bits, none subsampled, go straight into
+16-bit pixels too, where the channels are the components as they stand
+and the decode is not of tiles at once over threads (`Decoder::run_wide`):
+a channel at a time, as each would go into its plane, each line is made
+the samples its plane would hold and those the pixels' samples that
+`output.rs` would make of them (`Scale16`, which `vector::rev32::scale16_line`
+applies sixteen samples at a time, the rescaling's multiply in 64-bit
+lanes). Such a decode makes no plane, and so neither fills one nor reads
+it back; it counts the planes against the limit as before, so that it
+succeeds and fails where it did.
+
 Where one vector packer takes every channel of the pixels, a line goes
 from the wavelet into them in one pass: the packer reads each component's
 line where its chain holds it, runs the colour transform on the pixels
@@ -909,10 +920,11 @@ The decoder's transform and output kernels are in `transform/kernels.rs`
 (scalar, and every kernel's reference) and `transform/vector.rs` (in
 vector form through `fearless_simd`: the floating-point 9/7, the 9/7 in
 16-bit fixed point, the 5/3 in 16-bit integers, the colour transforms, the
-transfers from Tier-1 and the packers into pixels; the 32-bit 5/3 and the
-whole-plane transform stay scalar). The levels are SSE2, SSE4.2, AVX2 and
-AVX-512 on x86-64, NEON on AArch64 and simd128 on WebAssembly, and
-`fearless_simd`'s scalar fallback runs the same functions elsewhere. A
+transfers from Tier-1 and the packers into pixels, the scaling of deep
+lines into 16-bit pixels in `transform/vector/rev32.rs`; the 32-bit 5/3
+and the whole-plane transform stay scalar). The levels are SSE2, SSE4.2,
+AVX2 and AVX-512 on x86-64, NEON on AArch64 and simd128 on WebAssembly,
+and `fearless_simd`'s scalar fallback runs the same functions elsewhere. A
 `Decoder` finds the best level the CPU has when it is made and passes it
 to every kernel; each kernel gives exactly what its scalar form gives, so
 a decode is the same on every machine. The crate forbids `unsafe` code.

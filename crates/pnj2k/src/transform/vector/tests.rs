@@ -25,6 +25,43 @@ fn bits(v: &[f32]) -> Vec<u32> {
 }
 
 proptest! {
+    /// A line of 32-bit samples goes into 16-bit pixels' samples as each
+    /// sample, clamped and shifted into a plane's range, goes through
+    /// [`Scale16::apply`]: components of 1 to 16 bits, signed and not,
+    /// samples within and far past the range, lines of any length.
+    #[test]
+    fn lines_scaled_to_16_bits_match_their_scalar_form(
+        line in (0usize..100).prop_flat_map(|n| proptest::collection::vec(any::<i32>(), n)),
+        precision in 1u8..=16,
+        signed: bool,
+        shifted: bool,
+        narrow in 0u32..31,
+    ) {
+        use crate::output::Scale16;
+        let line: Vec<i32> = line.iter().map(|&v| v >> narrow).collect();
+        let p = u32::from(precision);
+        let (lo, hi) = if signed {
+            (-(1i32 << (p - 1)), (1i32 << (p - 1)) - 1)
+        } else {
+            (0, (1i32 << p) - 1)
+        };
+        // The 5/3's lines, before the level shift; or a plane's.
+        let dc = if signed || !shifted { 0 } else { 1i32 << (p - 1) };
+        let clamp = (lo - dc, hi - dc, dc);
+        let scale = Scale16::of(precision, signed).unwrap();
+        let want: Vec<u16> = line
+            .iter()
+            .map(|&v| scale.apply(v.clamp(clamp.0, clamp.1) + clamp.2))
+            .collect();
+        for level in levels() {
+            let mut got = vec![0u16; line.len()];
+            rev32::scale16_line(level, &mut got, &line, clamp, scale);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+}
+
+proptest! {
     #[test]
     fn steps_match_their_scalar_form(
         (x, a, b) in (0usize..70).prop_flat_map(|n| (floats(n), floats(n + 3), floats(n + 1)))

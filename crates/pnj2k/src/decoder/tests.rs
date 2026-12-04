@@ -1351,6 +1351,122 @@ fn planes_written_a_line_at_a_time_are_those_written_a_sample_at_a_time() {
     );
 }
 
+/// 16-bit pixels made from the lines ([`super::Decoder::run_wide`]) are
+/// those made of the planes ([`super::PLANES_FIRST`]), by `decode` and by
+/// `decode_into`: of components of 8 to 16 bits, signed and not, one, three
+/// and four of them, through the reversible colour transform and not,
+/// lossless and lossy, Part 1 and HT, in one tile and in several, whole and
+/// cut short, at two reductions, of a region, rows flipped, and of the
+/// components asked for alone.
+#[test]
+fn sixteen_bit_pixels_from_lines_are_those_of_planes() {
+    use super::PLANES_FIRST;
+    use crate::encode::{BlockStyle, ComponentRef, Components, Tiles};
+    use crate::{EncodeParams, Encoder};
+
+    let (w, h) = (72u32, 40u32);
+    let mut decoder = Decoder::new();
+    let mut decodes = 0;
+    for (bits, signed, n, mct, lossless, ht, tiled) in [
+        (12u8, false, 3usize, true, true, false, false),
+        (10, false, 1, false, true, true, false),
+        (16, false, 3, true, true, true, true),
+        (16, true, 1, false, true, false, false),
+        (9, true, 4, false, true, false, true),
+        (12, false, 4, true, true, true, false),
+        (15, false, 3, false, false, false, false),
+        (12, true, 3, true, false, true, true),
+        (8, false, 3, true, true, false, false),
+    ] {
+        let busy = busy_image(w, h, n as u8, u32::from(bits) * 7 + n as u32);
+        let offset = if signed { 1 << (bits - 1) } else { 0 };
+        let samples: Vec<Vec<i32>> = (0..n)
+            .map(|c| {
+                let at = busy.iter().skip(c).step_by(n);
+                at.map(|&v| (i32::from(v) << (bits - 8)) - offset).collect()
+            })
+            .collect();
+        let comps: Vec<ComponentRef<'_>> = samples
+            .iter()
+            .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(bits, signed))
+            .collect();
+        let mut params = EncodeParams::builder()
+            .reversible(lossless)
+            .colour_transform(Some(mct))
+            .levels(3);
+        if ht {
+            params = params.block_style(BlockStyle::HT);
+        }
+        if tiled {
+            params = params.tiles(Tiles::new(32, 24));
+        }
+        if !lossless {
+            params = params.rate(2.0);
+        }
+        let bytes = Encoder::new(params.build().unwrap())
+            .encode_components(&Components::new(w, h, &comps))
+            .unwrap();
+        let format = (bits == 8).then(|| crate::decode::PixelFormat::from_channels(n, 16).unwrap());
+        for share in [2, 5, 6] {
+            let cut = &bytes[..bytes.len() * share / 6];
+            let Ok(cs) = Codestream::parse(cut, Mode::Lenient) else {
+                continue;
+            };
+            for reduce in [0, 1] {
+                for (region, flip, first) in [(false, false, 0), (true, true, 0), (false, false, 1)]
+                {
+                    let mut req = DecodeRequest::new().reduce(reduce).flip_rows(flip);
+                    if region {
+                        req = req.region(5, 3, 41, 29);
+                    }
+                    if first > 0 {
+                        req = req.components(1..2);
+                    } else if let Some(f) = format {
+                        req = req.format(f);
+                    }
+                    let case = format!(
+                        "{bits} bits, signed {signed}, {n} components, colour {mct}, lossless \
+                         {lossless}, HT {ht}, tiles {tiled}, {share}/6, reduce {reduce}, \
+                         region {region}, flip {flip}, from {first}"
+                    );
+                    PLANES_FIRST.with(|s| s.set(true));
+                    let planes = decoder.decode(&cs, cut, &req);
+                    let shape = cs.decoded_shape(&req);
+                    let mut into_planes = shape
+                        .as_ref()
+                        .map(|s| vec![0u16; (s.width * s.height) as usize * s.format.channels()]);
+                    let into_planes_run = shape.as_ref().ok().map(|s| {
+                        let stride = s.width as usize * s.format.channels();
+                        let buf = into_planes.as_mut().unwrap();
+                        let out = crate::decode::ImageMut::new_u16(buf, s.width, s.height, stride);
+                        decoder.decode_into(&cs, cut, &req, out)
+                    });
+                    PLANES_FIRST.with(|s| s.set(false));
+                    let lines = decoder.decode(&cs, cut, &req);
+                    assert!(lines == planes, "{case}");
+                    let mut into_lines = shape
+                        .as_ref()
+                        .map(|s| vec![0u16; (s.width * s.height) as usize * s.format.channels()]);
+                    let into_lines_run = shape.as_ref().ok().map(|s| {
+                        let stride = s.width as usize * s.format.channels();
+                        let buf = into_lines.as_mut().unwrap();
+                        let out = crate::decode::ImageMut::new_u16(buf, s.width, s.height, stride);
+                        decoder.decode_into(&cs, cut, &req, out)
+                    });
+                    assert!(into_lines_run == into_planes_run, "{case}: into");
+                    assert!(into_lines == into_planes, "{case}: into, pixels");
+                    if let Ok(image) = &lines
+                        && image.format().bits() == 16
+                    {
+                        decodes += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(decodes > 100, "{decodes} decodes into 16-bit pixels");
+}
+
 /// The synthesis norms the estimate of a decode's quantisation error takes
 /// are the transform's own: a coefficient of 1 in one band of a line,
 /// synthesised through the levels above it in `f64`, comes to a line of

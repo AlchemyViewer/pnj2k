@@ -306,6 +306,10 @@ impl Decoder {
         let (Some(executor), threads) = (req.executor, req.threads()) else {
             return false;
         };
+        // 16-bit pixels from lines are made of tiles in turn (`shape`).
+        if matches!(target, Target::Wide(_)) {
+            return false;
+        }
         let siz = &cs.siz;
         if threads < 2 || siz.tiles() < 2 {
             return false;
@@ -384,13 +388,13 @@ impl Decoder {
         // What each plane holds, and the most bytes a tile's samples take.
         let kinds: Vec<Kind> = match target {
             Target::Planes(planes) => planes.iter().map(Kind::of).collect(),
-            Target::Pixels { .. } => Vec::new(),
+            Target::Pixels { .. } | Target::Wide(_) => Vec::new(),
         };
         let staged = self
             .claims
             .iter()
             .map(|&t| match target {
-                Target::Pixels { .. } => window(cs, req, area, t, first)
+                Target::Pixels { .. } | Target::Wide(_) => window(cs, req, area, t, first)
                     .area()
                     .saturating_mul((last - first) as u64),
                 Target::Planes(_) => kinds
@@ -422,7 +426,7 @@ impl Decoder {
         let rows = siz.tiles_y as usize;
         let strips = match target {
             Target::Planes(planes) => items::<Strip<'_>>(planes.len() as u64),
-            Target::Pixels { .. } => 0,
+            Target::Pixels { .. } | Target::Wide(_) => 0,
         };
         let locked = items::<Mutex<Band<'_>>>(1) + super::ahead::LOCK_BYTES;
         let shared = (rows as u64).saturating_mul(locked.saturating_add(strips));
@@ -545,6 +549,7 @@ impl Decoder {
                 }
                 bands.extend(strips.into_iter().map(|s| Mutex::new(Band::Planes(s))));
             }
+            Target::Wide(_) => return false,
         }
 
         let tiles = Tiles {

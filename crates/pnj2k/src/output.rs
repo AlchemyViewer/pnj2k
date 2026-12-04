@@ -1326,7 +1326,7 @@ pub(crate) fn scale(v: i64, precision: u8, signed: bool, bits: u32) -> u32 {
 /// multiplication", 1994, theorem 4.2). `m` is under `2^32`, as `n` is, so
 /// the product is one of two 32-bit numbers to 64 bits.
 #[derive(Clone, Copy, Debug)]
-struct Rescale {
+pub(crate) struct Rescale {
     /// What makes the samples unsigned, as `scale` has it.
     offset: i32,
     /// The component's most, and the output's.
@@ -1340,16 +1340,25 @@ impl Rescale {
     /// The rescaling of `plane`'s samples to `bits`, where they are 32-bit
     /// integers of another depth and the multiply takes them.
     fn of(plane: &Plane, bits: u32) -> Option<Self> {
-        let p = u32::from(plane.precision);
+        if !matches!(plane.samples, Samples::I32(_)) {
+            return None;
+        }
+        Self::new(plane.precision, plane.signed, bits)
+    }
+
+    /// The rescaling of a component's samples, of `precision` bits and
+    /// signed where `signed`, to `bits`, where the multiply takes them.
+    fn new(precision: u8, signed: bool, bits: u32) -> Option<Self> {
+        let p = u32::from(precision);
         let k = p + bits;
-        if !matches!(plane.samples, Samples::I32(_)) || p == 0 || p == bits || k > 31 {
+        if p == 0 || p == bits || k > 31 {
             return None;
         }
         let d = (1u64 << p) - 1;
         let l = u64::BITS - (d - 1).leading_zeros();
         let m = u32::try_from((1u64 << (k + l)) / d + 1).ok()?;
         Some(Self {
-            offset: if plane.signed { 1 << (p - 1) } else { 0 },
+            offset: if signed { 1 << (p - 1) } else { 0 },
             most: d as i32,
             most_out: (1 << bits) - 1,
             m,
@@ -1364,6 +1373,51 @@ impl Rescale {
         let u = v.saturating_add(self.offset).clamp(0, self.most) as u32;
         let n = u * self.most_out + self.most as u32 / 2;
         ((u64::from(n) * u64::from(self.m)) >> self.shift) as u32
+    }
+}
+
+/// How an integer sample of a component of up to 16 bits becomes a sample
+/// of 16-bit pixels, as [`interleave`] makes it of the component's plane:
+/// offset and clamped where the component is of 16 bits ([`Rows::pack`]),
+/// rescaled where it is of fewer ([`Rescale`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Scale16 {
+    /// What makes the samples unsigned.
+    Exact(i32),
+    Rescale(Rescale),
+}
+
+impl Scale16 {
+    /// The scaling of a component's samples of `precision` bits, signed
+    /// where `signed`, or `None` past 16 bits.
+    pub(crate) fn of(precision: u8, signed: bool) -> Option<Self> {
+        match precision {
+            16 => Some(Self::Exact(if signed { 1 << 15 } else { 0 })),
+            _ => Rescale::new(precision, signed, 16).map(Self::Rescale),
+        }
+    }
+
+    /// Sample `v` as a 16-bit pixel's.
+    #[inline]
+    pub(crate) fn apply(self, v: i32) -> u16 {
+        match self {
+            Self::Exact(offset) => v.saturating_add(offset).clamp(0, 0xFFFF) as u16,
+            Self::Rescale(r) => r.apply(v) as u16,
+        }
+    }
+
+    /// What [`apply`](Self::apply) does to a sample within the
+    /// component's range, as numbers: what makes it unsigned, `u`; and for
+    /// a rescaling `[most_out, half, m, shift]`, the pixel's sample being
+    /// `(u * most_out + half) * m >> shift`, the product in 64 bits.
+    pub(crate) fn terms(self) -> (i32, Option<[u32; 4]>) {
+        match self {
+            Self::Exact(offset) => (offset, None),
+            Self::Rescale(r) => (
+                r.offset,
+                Some([r.most_out, r.most as u32 / 2, r.m, r.shift]),
+            ),
+        }
     }
 }
 
@@ -1733,6 +1787,37 @@ mod tests {
                             "{v} of {precision} bits, signed {signed}, into {bits}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// A component's samples go into 16-bit pixels as `scale` takes them,
+    /// for every sample of every depth up to 16 bits, signed and not, and
+    /// samples past the range; deeper components are not taken.
+    #[test]
+    fn samples_scaled_to_16_bits_scale_as_scale() {
+        for precision in 1u8..=31 {
+            for signed in [false, true] {
+                let Some(s) = Scale16::of(precision, signed) else {
+                    assert!(precision > 16, "{precision} bits not taken");
+                    continue;
+                };
+                let p = i64::from(precision);
+                let (lo, hi) = if signed {
+                    (-(1i64 << (p - 1)), (1i64 << (p - 1)) - 1)
+                } else {
+                    (0, (1i64 << p) - 1)
+                };
+                let past = [lo - 1, lo - 1000, hi + 1, hi + 1000];
+                let ends = [i64::from(i32::MIN), i64::from(i32::MAX)];
+                for v in (lo..=hi).chain(past).chain(ends) {
+                    let v = i32::try_from(v).unwrap();
+                    assert_eq!(
+                        u32::from(s.apply(v)),
+                        scale(i64::from(v), precision, signed, 16),
+                        "{v} of {precision} bits, signed {signed}"
+                    );
                 }
             }
         }

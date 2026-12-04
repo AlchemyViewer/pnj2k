@@ -38,6 +38,8 @@ use fearless_simd::{
 use super::kernels::{self, ALPHA, Across, BETA, DELTA, GAMMA, Groups};
 use crate::tier1::fast::NEG;
 
+pub(crate) mod rev32;
+
 const N: usize = 16;
 
 /// `x -= c * (a + b)`, sample by sample.
