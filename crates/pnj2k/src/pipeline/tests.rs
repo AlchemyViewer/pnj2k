@@ -192,6 +192,8 @@ fn fill<T: Lane>(c: &mut Chain<T>, unit: f64, value: impl Fn(usize, usize, f64) 
         } else {
             f64::from(s.factor) / (s.band.step * unit)
         };
+        // Its samples dequantised already.
+        s.integers = false;
         s.samples.clear();
         let w = s.width;
         for y in 0..s.band.rect.height() as usize {

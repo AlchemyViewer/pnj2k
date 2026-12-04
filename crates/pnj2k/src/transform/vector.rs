@@ -2559,5 +2559,7 @@ fn level_f32<S: Simd, const C: usize>(
     }
 }
 
+pub(crate) mod strips;
+
 #[cfg(test)]
 mod tests;

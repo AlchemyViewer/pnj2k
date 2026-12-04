@@ -408,7 +408,17 @@ Chrysafis and Ortega.
 
 A `Strip` holds one row of code-blocks from a subband. Tier-1 decodes the
 row when synthesis first needs one of its lines, then dequantises the
-coefficients into the strip, a code-block at a time. See E.1.
+coefficients into the strip, a code-block at a time. See E.1. A strip of
+the floating-point 9/7 whose subband's magnitudes fit in 15 bits (Mb at
+most 14, no region-of-interest shift: no coefficient passes the
+bit-planes its subband declares) holds them instead as Tier-1 gives them,
+in 16 bits, the sign in the top bit (`HELD_I16`), and dequantises a line
+as it copies it into a level's halves (`Ops::unhold`): the same
+conversion, the same product by the same factor and the same sign, so the
+same bits, from half the bytes, written once and read once. Rows decoded
+ahead on other threads, a chain of no level's strip, whose rows are handed
+out where they lie, and levels decoded straight into their halves keep
+samples dequantised as Tier-1 gives them.
 
 A `Level` synthesises one resolution from the level below and three
 subbands. Horizontal lifting operates on separate low-pass and high-pass

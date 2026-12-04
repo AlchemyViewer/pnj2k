@@ -130,7 +130,15 @@ pub(crate) struct Ops<T: 'static> {
     pub(crate) odd_half: bool,
     /// Whether this is the reversible wavelet.
     pub(crate) reversible: bool,
+    /// Where strips may hold Tier-1's samples as they come, in 16 bits
+    /// ([`HELD_I16`]), rather than dequantised: what dequantises a line of
+    /// them as it is copied out of the strip, by the strip's factor.
+    pub(crate) unhold: Option<Unhold<T>>,
 }
+
+/// Samples a strip holds as they come from Tier-1 ([`HELD_I16`]),
+/// dequantised by a factor into a line ([`Ops::unhold`]).
+pub(crate) type Unhold<T> = fn(Isa, &[i16], &mut [T], f32);
 
 /// A lifting step: a line updated from the sum of two others.
 pub(crate) type Step<T> = fn(Isa, &mut [T], &[T], &[T]);
@@ -183,6 +191,7 @@ pub(crate) static REV_I16: Ops<i16> = Ops {
     lone: halve_i16,
     odd_half: false,
     reversible: true,
+    unhold: None,
 };
 
 pub(crate) static REV_I32: Ops<i32> = Ops {
@@ -200,6 +209,7 @@ pub(crate) static REV_I32: Ops<i32> = Ops {
     lone: halve_i32,
     odd_half: false,
     reversible: true,
+    unhold: None,
 };
 
 pub(crate) static IRR_I16: Ops<i16> = Ops {
@@ -219,6 +229,7 @@ pub(crate) static IRR_I16: Ops<i16> = Ops {
     lone: same,
     odd_half: true,
     reversible: false,
+    unhold: None,
 };
 
 pub(crate) static IRR_F32: Ops<f32> = Ops {
@@ -238,7 +249,42 @@ pub(crate) static IRR_F32: Ops<f32> = Ops {
     lone: same,
     odd_half: false,
     reversible: false,
+    unhold: Some(vector::strips::unhold_f32),
 };
+
+/// How a strip of the `f32` 9/7 stores Tier-1's samples where it holds
+/// them as they come ([`Strip::integers`]): in 16 bits, the sign in the top bit
+/// and the magnitude at twice its value in the 15 below, dequantised as a
+/// line is copied out ([`Ops::unhold`]). Only [`transfer`](Ops::transfer)
+/// and [`sample`](Ops::sample) are its own; the rest are the 5/3's, which
+/// no strip so held runs.
+pub(crate) static HELD_I16: Ops<i16> = Ops {
+    steps: &[vector::rev_update_i16, vector::rev_predict_i16],
+    lift: vector::lift_rev_i16,
+    scale: |_, _, _| {},
+    transfer: vector::strips::transfer_held,
+    across: vector::across_rev_i16,
+    across_tight: vector::across_rev_i16_tight,
+    across_groups: None,
+    sample: kernels::held_sample,
+    lone: halve_i16,
+    odd_half: false,
+    reversible: true,
+    unhold: None,
+};
+
+/// Whether a strip of `band`, of `ops`, under a region-of-interest shift
+/// of `roi`, holds its rows as Tier-1 gives them ([`Strip::integers`]): where
+/// `ops` dequantises such rows as they are copied out, and every magnitude
+/// a code-block of the band can give fits ([`kernels::HELD_PLANES`]). No
+/// coefficient passes the bit-planes its band declares, Mb with the shift
+/// (each Tier-1 decoder bounds them so), so with no shift every one, at
+/// twice its value with the half bit, has at most 15 bits. A strip whose
+/// rows are handed out where they lie, of a chain of no level, holds them
+/// dequantised: `alone`.
+fn holds_as_they_come<T>(ops: &Ops<T>, band: &Band, roi: u32, alone: bool) -> bool {
+    ops.unhold.is_some() && roi == 0 && band.mb <= kernels::HELD_PLANES && !alone
+}
 
 #[cfg(test)]
 thread_local! {
@@ -850,7 +896,20 @@ fn store_block<T: Lane>(
             ops,
             level,
         );
-    } else if bw == stride {
+    } else {
+        zero_block(samples, stride, (ox, oy, bw, bh));
+    }
+}
+
+/// Zeros the samples of a code-block left undecoded, `bw` by `bh` at column
+/// `ox` and row `oy` of `samples`, rows `stride` apart.
+#[inline]
+fn zero_block<T: Copy + Default>(
+    samples: &mut [T],
+    stride: usize,
+    (ox, oy, bw, bh): (usize, usize, usize, usize),
+) {
+    if bw == stride {
         // The rows lie one after another.
         zero_whole(samples, stride, (ox, oy, bw, bh));
     } else {
@@ -868,7 +927,7 @@ fn store_block<T: Lane>(
 /// texture's code-blocks are left undecoded, and a fill for each of their
 /// rows took as long as the rest of such a block.
 #[inline]
-fn zero_whole<T: Lane>(
+fn zero_whole<T: Copy + Default>(
     samples: &mut [T],
     stride: usize,
     (ox, oy, bw, bh): (usize, usize, usize, usize),
@@ -938,6 +997,13 @@ struct Strip<T> {
     /// The row held, decoded here; decoded ahead, only the line a chain of
     /// no level hands out.
     samples: Vec<T>,
+    /// Whether the row held decoded here lies in `ints` as Tier-1 gave it,
+    /// dequantised as its lines are copied out ([`holds_as_they_come`]):
+    /// half the bytes of `f32` samples, written and read once each.
+    integers: bool,
+    /// The row held, decoded here, where the strip holds it as Tier-1
+    /// gave it ([`HELD_I16`]).
+    ints: Vec<i16>,
     /// The row held, decoded ahead: a cell's samples each, swapped with
     /// those of its feed's rows.
     cells: Vec<Vec<T>>,
@@ -967,11 +1033,18 @@ struct Strip<T> {
 }
 
 impl<T: Lane> Strip<T> {
-    fn setup(&mut self, band: Band, roi: u32, style: u8, factor: f64, span: [(u32, u32); 2]) {
+    fn setup(
+        &mut self,
+        band: Band,
+        (roi, style, integers): (u32, u8, bool),
+        factor: f64,
+        span: [(u32, u32); 2],
+    ) {
         let [cols, rows] = span;
         self.band = band;
         self.roi = roi;
         self.style = style;
+        self.integers = integers;
         self.factor = factor as f32;
         self.width = band.rect.width() as usize;
         self.stride = self.width;
@@ -981,10 +1054,12 @@ impl<T: Lane> Strip<T> {
     }
 
     /// Takes `band`, of the subband [`setup`](Self::setup) took, its
-    /// quantisation alone differing, and the factor its step gives.
-    fn restep(&mut self, band: Band, factor: f64) {
+    /// quantisation alone differing, the factor its step gives, and whether
+    /// its rows are held as Tier-1 gives them, which its bit-planes decide.
+    fn restep(&mut self, band: Band, factor: f64, integers: bool) {
         self.band = band;
         self.factor = factor as f32;
+        self.integers = integers;
     }
 
     /// Holds no row of code-blocks, and has no feed: as a decode starts.
@@ -1084,6 +1159,10 @@ impl<T: Lane> Strip<T> {
 
     /// Row `i` of the row of code-blocks held, whole.
     fn row_at(&mut self, i: usize) -> &[T] {
+        debug_assert!(
+            self.celled || !self.integers,
+            "a row held as Tier-1 gave it read where it lies"
+        );
         if !self.celled {
             self.written();
             return &self.samples[i * self.stride..i * self.stride + self.width];
@@ -1113,6 +1192,13 @@ impl<T: Lane> Strip<T> {
             out.fill(T::default());
         } else if self.celled {
             self.cut.gather(&self.cells, i, cols, out);
+        } else if let (true, Some(unhold)) = (self.integers, ops.unhold) {
+            unhold(
+                ctx.level,
+                &self.ints[i * self.stride..][cols],
+                out,
+                self.factor,
+            );
         } else {
             out.copy_from_slice(&self.samples[i * self.stride..][cols]);
         }
@@ -1224,9 +1310,15 @@ impl<T: Lane> Strip<T> {
         // the strip swaps with its feed's.
         self.celled = ctx.ahead.is_some();
         self.zero = false;
+        // Held as Tier-1 gives them, the samples lie in `ints`.
+        let integers = self.integers && !self.celled;
         if !self.celled {
             let len = (y1 - y0) as usize * self.stride;
-            grow_exact(&mut self.samples, len, T::default())?;
+            if integers {
+                grow_exact(&mut self.ints, len, 0)?;
+            } else {
+                grow_exact(&mut self.samples, len, T::default())?;
+            }
         }
         let (c0, c1) = self.block_cols();
         if c0 >= c1 {
@@ -1266,18 +1358,26 @@ impl<T: Lane> Strip<T> {
                     let ox = (cb.rect.x0 - band.rect.x0) as usize;
                     let oy = (cb.rect.y0 - y0) as usize;
                     let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
-                    store_block(
-                        &mut self.samples,
-                        self.stride,
-                        (ox, oy, bw, bh),
-                        false,
-                        ctx.t1,
-                        self.roi,
-                        self.factor,
-                        ops,
-                        ctx.level,
-                    );
+                    if integers {
+                        zero_block(&mut self.ints, self.stride, (ox, oy, bw, bh));
+                    } else {
+                        zero_block(&mut self.samples, self.stride, (ox, oy, bw, bh));
+                    }
                 }
+            }
+            if integers {
+                store_block(
+                    &mut self.ints,
+                    self.stride,
+                    (ox, oy, bw, bh),
+                    decoded,
+                    ctx.t1,
+                    self.roi,
+                    self.factor,
+                    &HELD_I16,
+                    ctx.level,
+                );
+                continue;
             }
             // Into the row whole, or into the block's cell of it.
             let (samples, stride, ox) = if self.celled {
@@ -1918,7 +2018,12 @@ impl<T: Lane> Chain<T> {
             + self
                 .strips
                 .iter()
-                .map(|s| held(&s.samples) + held(&s.cells) + s.cells.iter().map(held).sum::<u64>())
+                .map(|s| {
+                    held(&s.samples)
+                        + held(&s.ints)
+                        + held(&s.cells)
+                        + s.cells.iter().map(held).sum::<u64>()
+                })
                 .sum::<u64>()
     }
 
@@ -2009,7 +2114,8 @@ impl<T: Lane> Chain<T> {
         let bands = s.tile.res_bands(&res[0]);
         let first = (top >= 1).then(|| &res[1].rect);
         let ll = bands[0].step * unit * lowest_factor(ops, first);
-        self.strips[0].setup(bands[0], roi, s.style, ll, [cols[0], rows[0]]);
+        let integers = holds_as_they_come(ops, &bands[0], roi, top == 0);
+        self.strips[0].setup(bands[0], (roi, s.style, integers), ll, [cols[0], rows[0]]);
         for (r, level) in res.iter().enumerate().take(top + 1).skip(1) {
             let factors = level_factors(ops, &level.rect);
             let (he, _, ve, _) = factors;
@@ -2025,7 +2131,13 @@ impl<T: Lane> Chain<T> {
                     Orient::Ll => [low(n), low(v)],
                 };
                 let factor = band.step * unit * oriented_factor(factors, band.orient);
-                self.strips[1 + 3 * (r - 1) + b].setup(*band, roi, s.style, factor, span);
+                let integers = holds_as_they_come(ops, band, roi, false);
+                self.strips[1 + 3 * (r - 1) + b].setup(
+                    *band,
+                    (roi, s.style, integers),
+                    factor,
+                    span,
+                );
             }
             let below = if r == 1 { 1.0 } else { he * ve };
             let slots = ring_slots(level.rect.height(), deep);
@@ -2060,7 +2172,9 @@ impl<T: Lane> Chain<T> {
         let bands = s.tile.res_bands(&res[0]);
         let first = (top >= 1).then(|| &res[1].rect);
         let ll = bands[0].step * unit * lowest_factor(ops, first);
-        self.strips[0].restep(bands[0], ll);
+        let roi = u32::from(s.roi);
+        let integers = holds_as_they_come(ops, &bands[0], roi, top == 0);
+        self.strips[0].restep(bands[0], ll, integers);
         for (r, level) in res.iter().enumerate().take(top + 1).skip(1) {
             let factors = level_factors(ops, &level.rect);
             let (he, _, ve, _) = factors;
@@ -2071,6 +2185,7 @@ impl<T: Lane> Chain<T> {
                 strip.restep(
                     *band,
                     band.step * unit * oriented_factor(factors, band.orient),
+                    holds_as_they_come(ops, band, roi, false),
                 );
             }
         }

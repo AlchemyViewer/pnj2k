@@ -670,6 +670,54 @@ pub(crate) fn transfer_irr_f32(out: &mut [f32], mags: &[u32], f: f32) {
     }
 }
 
+/// The bit-planes of the most a band's magnitudes may have for a strip of
+/// `f32` samples to hold them in 16 bits as they come ([`held_i16`]): a
+/// magnitude at twice its value, with the half bit, then has 15.
+pub(crate) const HELD_PLANES: i32 = 14;
+
+/// One of Tier-1's magnitudes at twice its value, `m`, the sign in the top
+/// bit, held as it comes in 16 bits, for the `f32` 9/7 to dequantise later
+/// ([`unheld_f32`]): the sign in the top bit and the magnitude in the 15
+/// below, where it has no more ([`HELD_PLANES`]).
+#[inline(always)]
+pub(crate) fn held_i16(m: u32) -> i16 {
+    let m = m.cast_signed();
+    (((m >> 31) & -0x8000) | (m & 0x7FFF)) as i16
+}
+
+/// A sample of the generic decoder, its magnitude at twice its value `m`
+/// and its sign, held as [`held_i16`] holds one of the specialised
+/// decoder's; `m` has at most 15 bits.
+pub(crate) fn held_sample(m: u64, neg: bool, _: f32) -> i16 {
+    held_i16((m as u32 & 0x7FFF) | if neg { NEG } else { 0 })
+}
+
+/// [`held_i16`] of each magnitude.
+pub(crate) fn transfer_held(out: &mut [i16], mags: &[u32]) {
+    for (o, &m) in out.iter_mut().zip(mags) {
+        *o = held_i16(m);
+    }
+}
+
+/// A sample held as [`held_i16`] holds it, dequantised by `f`: the bits
+/// [`dequantise_f32`] gives its magnitude and sign, by the conversion and
+/// product it takes, the sign put on as the vector form of
+/// [`transfer_irr_f32`] puts it on, which for a factor of no sign is the
+/// same, a zero magnitude's sign included.
+#[inline(always)]
+pub(crate) fn unheld_f32(h: i16, f: f32) -> f32 {
+    let w = i32::from(h);
+    let v = (w & 0x7FFF) as f32 * f;
+    f32::from_bits(v.to_bits() | (w.cast_unsigned() & NEG))
+}
+
+/// [`unheld_f32`] of each sample held.
+pub(crate) fn unhold_f32(out: &mut [f32], held: &[i16], f: f32) {
+    for (o, &h) in out.iter_mut().zip(held) {
+        *o = unheld_f32(h, f);
+    }
+}
+
 // The output stage: one row of each component to interleaved 8-bit
 // samples, level shifted, rounded and clamped. `rows` holds one row per
 // channel, in the order they are interleaved.
