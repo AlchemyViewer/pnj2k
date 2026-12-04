@@ -298,3 +298,28 @@ fn the_column_table_finds_what_a_sample_at_a_time_finds() {
         assert_eq!(usize::from(found >> 4), bits.read(), "{at}");
     }
 }
+
+/// The bits of every column of four rows at once, a byte a column, are
+/// those `column` gives a column at a time, at every level: over random
+/// rows, sparse and dense, at either place in the byte.
+#[test]
+fn the_columns_at_once_are_the_columns_one_at_a_time() {
+    let mut rng = Rng(0x0042_0c01);
+    for round in 0..2000 {
+        let rows: [u64; 4] = std::array::from_fn(|_| match round % 3 {
+            0 => rng.next(),
+            1 => rng.next() & rng.next() & rng.next(),
+            _ => 1 << rng.below(64),
+        });
+        let first = [1u8, 16][round % 2];
+        for level in levels() {
+            let mut got = [0u8; 64];
+            fearless_simd::dispatch!(level, simd => passes::by_column(simd, &rows, first)
+                .store_slice(&mut got));
+            for (x, &byte) in got.iter().enumerate() {
+                let want = passes::column(&rows, x as u32) * u32::from(first);
+                assert_eq!(u32::from(byte), want, "{rows:x?}, column {x}, {level:?}");
+            }
+        }
+    }
+}

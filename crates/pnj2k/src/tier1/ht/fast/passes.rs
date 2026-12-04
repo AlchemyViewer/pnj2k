@@ -17,7 +17,7 @@
 //! in the next column, a neighbour.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{mask32x16, u32x16};
+use fearless_simd::{Level, dispatch, mask32x16, u8x64, u32x16, u64x8};
 
 use super::{Bits, PAD, Refinement, SIDE, unstuff_backward, unstuff_forward};
 use crate::tier1::fast::NEG;
@@ -108,6 +108,19 @@ const fn columns() -> [u8; 4096] {
     table
 }
 
+/// [`refine`] at `level`: a kernel of its own.
+pub(super) fn refine_on(
+    level: Level,
+    rows: &mut [u32],
+    d: &mut [u8],
+    after: &Refinement,
+    w: usize,
+    h: usize,
+    plane: u32,
+) -> bool {
+    dispatch!(level, simd => refine(simd, rows, d, after, w, h, plane))
+}
+
 /// Decodes the passes `after` a cleanup pass, which code bit-plane
 /// `plane`, into `rows`, the `w` by `h` samples that pass left. Their
 /// segment begins `d`, and room for its two bit-streams unstuffed follows
@@ -115,7 +128,7 @@ const fn columns() -> [u8; 4096] {
 /// bits from a byte after one of 0xFF whose stuffed bit is set (T.814
 /// 7.1.5).
 #[inline(always)]
-pub(super) fn refine<S: Simd>(
+fn refine<S: Simd>(
     simd: S,
     rows: &mut [u32],
     d: &mut [u8],
@@ -132,6 +145,7 @@ pub(super) fn refine<S: Simd>(
     let (limit, _, unstuffed, _) = unstuff_forward(segment, false, forwards);
     let bits = Bits::new(forwards, limit);
     let used = significance(
+        simd,
         bits,
         &significant,
         &mut found,
@@ -173,7 +187,7 @@ fn significant<S: Simd>(simd: S, rows: &[u32], w: usize) -> Rows {
 /// The bits of column `x` in the four rows of a stripe, the first row's
 /// the lowest.
 #[inline(always)]
-fn column(rows: &[u64; 4], x: u32) -> u32 {
+pub(super) fn column(rows: &[u64; 4], x: u32) -> u32 {
     let bit = |row: u64, at: u32| ((row >> x & 1) as u32) << at;
     bit(rows[0], 0) | bit(rows[1], 1) | bit(rows[2], 2) | bit(rows[3], 3)
 }
@@ -183,8 +197,13 @@ fn column(rows: &[u64; 4], x: u32) -> u32 {
 /// significance bits. Of the `w` by `h` samples, `significant` are so
 /// before the pass; those it finds significant go to `found`, and those
 /// of them that are negative to `negative`. Gives the bits it read.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the words of a pass and its block's shape, from one caller"
+)]
 #[inline(always)]
-fn significance(
+fn significance<S: Simd>(
+    simd: S,
     mut bits: Bits<'_>,
     significant: &Rows,
     found: &mut Rows,
@@ -227,6 +246,15 @@ fn significance(
         let (mut new, mut signed) = ([0; 4], [0; 4]);
         // The columns that have a sample to visit.
         let mut live = visit[0] | visit[1] | visit[2] | visit[3];
+        // Where many have, each column's samples to visit and those not
+        // yet significant, as the table wants them, a byte a column, all
+        // columns at once.
+        let many = live.count_ones() >= MANY;
+        let mut look = [0u8; 64];
+        if many {
+            let both = by_column(simd, &visit, 1) | by_column(simd, &before, 16);
+            (both ^ u8x64::splat(simd, (inside << 4) as u8)).store_slice(&mut look);
+        }
         // The samples of a column that a sample found in the column
         // before it gave a neighbour, and which column that is.
         let (mut given, mut to) = (0, u32::MAX);
@@ -243,11 +271,16 @@ fn significance(
             // The column's samples that are in the block and were not
             // significant, and of those the ones to visit; and what the
             // pass finds there, a bit read for each sample it visits.
-            let open = !column(&before, x) & inside;
-            let visits = column(&visit, x) | if to == x { given } else { 0 };
+            let gave = if to == x { given } else { 0 };
+            let index = if many {
+                u32::from(look[(x & 63) as usize]) | gave
+            } else {
+                let open = !column(&before, x) & inside;
+                column(&visit, x) | gave | open << 4
+            };
             bits.fill();
             let next = (bits.hold & 15) as usize;
-            let found = COLUMN[(visits & 15 | open << 4) as usize | next << 8];
+            let found = COLUMN[(index as usize | next << 8) & 4095];
             bits.skip(u32::from(found >> 4));
             let here = u32::from(found & 15);
             if here != 0 {
@@ -301,6 +334,30 @@ pub(super) fn signs(bits: &mut Bits<'_>, finds: u32, group: u32, negative: &mut 
     for (row, word) in negative.iter_mut().enumerate() {
         *word |= u64::from(rows >> (8 * row) & 15) << (4 * group);
     }
+}
+
+/// The fewest columns of a stripe with a sample to visit for which the
+/// significance propagation pass finds each column's samples to visit
+/// and those not yet significant for all columns at once.
+const MANY: u32 = 8;
+
+/// The bits of column `x` of four rows, for every `x`, in byte `x` of a
+/// vector: the first row's at `first`, the next row's at twice it, and
+/// so on.
+#[inline(always)]
+pub(super) fn by_column<S: Simd>(simd: S, rows: &[u64; 4], first: u8) -> u8x64<S> {
+    // A column's byte of a row word, which each sixteen lanes find in
+    // the eight bytes of the word, and its bit in that byte.
+    let byte = u8x64::from_fn(simd, |x| (x / 16 * 2 + x % 16 / 8) as u8);
+    let bit = u8x64::from_fn(simd, |x| 1 << (x % 8));
+    let zero = u8x64::splat(simd, 0);
+    let mut columns = zero;
+    for (row, &word) in rows.iter().enumerate() {
+        let bytes: u8x64<S> = u64x8::splat(simd, word).bitcast();
+        let set = (bytes.swizzle_dyn_within_blocks(byte) & bit).simd_ne(zero);
+        columns |= set.select(u8x64::splat(simd, first << row), zero);
+    }
+    columns
 }
 
 /// The magnitude refinement pass (T.814 7.5): a bit for each of the

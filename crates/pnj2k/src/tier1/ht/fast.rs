@@ -216,7 +216,14 @@ pub(super) fn decode(
     plane: u32,
     most: (u32, bool),
 ) -> Option<(bool, bool)> {
-    dispatch!(level, simd => decode_at(simd, rows, quads, d, len, passes, w, h, plane, most))
+    let (mut irregular, marker) =
+        dispatch!(level, simd => decode_at(simd, rows, quads, d, len, passes, w, h, plane, most))?;
+    // The passes after the cleanup pass, in a kernel of their own, so that
+    // what they are compiled to leaves the sweeps' code as it is.
+    if passes.passes > 0 {
+        irregular |= passes::refine_on(level, rows, &mut d[after(len)..], passes, w, h, plane - 1);
+    }
+    Some((irregular, marker))
 }
 
 #[expect(
@@ -239,8 +246,7 @@ fn decode_at<S: Simd>(
     if w > SIDE || h > SIDE || d.len() < room(len, passes.len) {
         return None;
     }
-    let (d, rest) = d.split_at_mut(after(len));
-    let (d, unstuffed) = d.split_at_mut(len + PAD);
+    let (d, unstuffed) = d[..after(len)].split_at_mut(len + PAD);
     let prefix = len - suffix_len(&d[..len])?;
     // A marker (T.814 7.1.1): the unstuffers look at each byte of 0xFF of
     // the bytes they unstuff with the byte after it, which leaves the pair
@@ -299,10 +305,7 @@ fn decode_at<S: Simd>(
     // A byte of 0xFF last before the suffix, which an encoder drops (T.814
     // 7.1.1), or a stuffed bit set in a byte the bit-stream was read from;
     // or in a strict decode, a bound not reached.
-    let mut irregular = prefix > 0 && d[prefix - 1] == 0xFF || used > unstuffed_at || !reached;
-    if passes.passes > 0 {
-        irregular |= passes::refine(simd, rows, rest, passes, w, h, plane - 1);
-    }
+    let irregular = prefix > 0 && d[prefix - 1] == 0xFF || used > unstuffed_at || !reached;
     Some((irregular, marker))
 }
 

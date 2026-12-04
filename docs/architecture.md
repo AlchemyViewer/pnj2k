@@ -254,7 +254,8 @@ exponent bound (7.3.2, 7.3.7): the OR of each quad's four values,
 gathered into a lane a quad from the upper and lower samples' lanes,
 shifted down by one less than the bound and tested, four quads at once;
 a lenient decode's copy does not look. The two passes after the
-cleanup pass (`fast/passes.rs`) touch no sample as they read: which
+cleanup pass (`fast/passes.rs`), a kernel of their own so that their
+code leaves the sweeps' as it is, touch no sample as they read: which
 samples are significant is a word of bits for each row, the passes read
 their bit-streams against those words and leave words of their own, and
 the rows are then changed from the words, sixteen samples at once. The
@@ -263,9 +264,11 @@ before it reads a stripe, from the words of the stripe's rows and of the
 rows either side, and goes from one column that has any to the next,
 where a table gives the samples it finds and the bits it reads from the
 column's samples to visit, those not yet significant and the next four
-bits of its bit-stream; the signs of a group of four columns where it
-found more than one sample are read in one take and put in place a
-column at a time from a table. The decoder gives what `ht.rs` gives or
+bits of its bit-stream (in a stripe of eight or more such columns, the
+first two for every column at once, a byte a column, from vectors of
+the rows' bits); the signs of a group of four columns where it found
+more than one sample are read in one take and put in place a column at
+a time from a table. The decoder gives what `ht.rs` gives or
 nothing: damage, a magnitude wider than the rows hold, or a sample of
 more than 25 bits in the MagSgn bit-stream sends the block to `ht.rs`,
 which reads the segments again.
