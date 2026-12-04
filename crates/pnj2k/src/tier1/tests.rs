@@ -1,6 +1,6 @@
 use super::mq::encoder::MqEncoder;
 use super::mq::spec;
-use super::reference::{self, Coefficients, ORIENTS, Rng};
+use super::reference::{Coefficients, ORIENTS, Rng};
 use super::*;
 use std::ops::RangeInclusive;
 
