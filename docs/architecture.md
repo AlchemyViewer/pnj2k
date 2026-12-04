@@ -250,9 +250,10 @@ sample's out, and the magnitudes, the signs and the exponents the next
 row of quads predicts from are made sixteen samples at once. A strict
 decode takes a copy of the second sweep that also holds each quad with a
 residual to T.814's rule that one of its samples reaches the quad's
-exponent bound (7.3.2, 7.3.7): each value shifted down by one less than
-the bound, an OR of the quad's lanes and a test, sixteen samples at
-once; a lenient decode's copy does not look. The two passes after the
+exponent bound (7.3.2, 7.3.7): the OR of each quad's four values,
+gathered into a lane a quad from the upper and lower samples' lanes,
+shifted down by one less than the bound and tested, four quads at once;
+a lenient decode's copy does not look. The two passes after the
 cleanup pass (`fast/passes.rs`) touch no sample as they read: which
 samples are significant is a word of bits for each row, the passes read
 their bit-streams against those words and leave words of their own, and

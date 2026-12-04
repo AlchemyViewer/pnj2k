@@ -909,7 +909,7 @@ fn second_sweep<S: Simd, const STRICT: bool>(
     let mut wide = zero;
     // In a strict decode, the residual of each quad that has one and no
     // sample whose exponent reaches its bound.
-    let mut short = zero;
+    let mut short = none;
     // The exponents of the row of samples above a row of quads and of its
     // own lower samples, a column of none before the first and after the
     // last.
@@ -978,9 +978,8 @@ fn second_sweep<S: Simd, const STRICT: bool>(
                 .combine(bytes[2].combine(bytes[3]));
             // Each quad's codeword, with the bound below it and the bit
             // of a byte it begins at above that, in its four samples'
-            // lanes; in a strict decode, its residual above the codeword.
-            let kept = if STRICT { !0xFFF } else { 0xFFF << PATTERN };
-            let p = (q & kept) | bound | ((from & 7) << 7);
+            // lanes.
+            let p = (q & (0xFFF << PATTERN)) | bound | ((from & 7) << 7);
             let (left, right) = (p.zip_low(p), p.zip_high(p));
             let p = left
                 .zip_low(left)
@@ -988,10 +987,10 @@ fn second_sweep<S: Simd, const STRICT: bool>(
                 .combine(right.zip_low(right).combine(right.zip_high(right)));
             // All ones where the sample is significant.
             let on = zero - ((p >> significant) & one);
-            let bound = p & u32x16::splat(simd, 31);
+            let each = p & u32x16::splat(simd, 31);
             // The bits the sample has in the MagSgn bit-stream, and the
             // bits its quad's samples before it have.
-            let taken = (bound - ((p >> told) & one)) & on;
+            let taken = (each - ((p >> told) & one)) & on;
             let pairs = taken + zero.slide_within_blocks::<3>(taken);
             let before = pairs + zero.slide_within_blocks::<2>(pairs) - taken;
             // The bit of the sixteen bytes it begins at.
@@ -1022,18 +1021,21 @@ fn second_sweep<S: Simd, const STRICT: bool>(
             // as a float, of a number that keeps its top bit and rounds
             // to no power of two above it.
             let values = (v | one) & on;
+            let (left, right) = values.split();
+            let value = left.unzip_high(right);
             if STRICT {
                 // The largest exponent of a quad's samples, the bits of the
                 // OR of their values, is at most its bound, and reaches it
-                // where a value shifted down by one less than the bound is
-                // not zero.
-                let reached = values >> (bound - one);
-                let any = reached | reached.slide_within_blocks::<1>(reached);
-                let any = any | any.slide_within_blocks::<2>(any);
-                short |= (p >> RESIDUAL) & (any - one);
+                // where that OR shifted down by one less than the bound is
+                // not zero: looked at a quad a lane, as the bound is made,
+                // from the OR of the upper samples' values and the lower
+                // ones', then of a quad's two columns.
+                let column = left.unzip_low(right) | value;
+                let (first, second) = column.split();
+                let any = first.unzip_low(second) | first.unzip_high(second);
+                let reached = any >> (bound - 1);
+                short |= (q >> RESIDUAL) & (reached - 1);
             }
-            let (left, right) = values.split();
-            let value = left.unzip_high(right);
             let top: i32x8<S> = (value & !(value >> 1)).bitcast();
             let float: u32x8<S> = f32x8::float_from(top).bitcast();
             let bias = u32x8::splat(simd, 126);
@@ -1056,6 +1058,6 @@ fn second_sweep<S: Simd, const STRICT: bool>(
     }
     let over =
         widest.simd_gt(u32x4::splat(simd, MAX_BOUND)).any_true() || wide.simd_ne(zero).any_true();
-    let reached = !STRICT || !short.simd_ne(zero).any_true();
+    let reached = !STRICT || !short.simd_ne(none).any_true();
     (!over).then_some((pos[0] as usize, reached))
 }
