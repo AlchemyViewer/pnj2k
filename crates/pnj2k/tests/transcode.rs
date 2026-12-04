@@ -13,7 +13,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use pnj2k::decode::{Planes, Samples};
-use pnj2k::transcode::{Layers, ScopedThreads, TranscodeParams, Transcoder};
+use pnj2k::transcode::{Layers, ScopedThreads, TranscodeParams, TranscodeReport, Transcoder};
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
 
 /// The Part 1 streams: every one T.803 has for Profiles 0 and 1.
@@ -111,13 +111,21 @@ fn same(a: &Planes, b: &Planes) -> bool {
 }
 
 fn transcode(data: &[u8], params: TranscodeParams) -> Vec<u8> {
+    transcode_report(data, params).0
+}
+
+fn transcode_report(data: &[u8], params: TranscodeParams) -> (Vec<u8>, TranscodeReport) {
     let cs = Codestream::parse(data, Mode::Strict).unwrap();
-    Transcoder::new(params).transcode(&cs, data).unwrap()
+    let mut out = Vec::new();
+    let report = Transcoder::new(params)
+        .transcode_into(&cs, data, &mut out)
+        .unwrap();
+    (out, report)
 }
 
 /// Every Part 1 stream, in every form, decodes to its input's samples; the
-/// layers of [`Layers::Exact`] each to the input's same layers. Spread over
-/// threads, each transcodes to one thread's bytes.
+/// layers of [`Layers::Exact`] each to the input's same layers, as the
+/// report says. Spread over threads, each transcodes to one thread's bytes.
 #[test]
 #[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE"]
 fn every_part_1_stream_transcodes_exactly() {
@@ -130,7 +138,10 @@ fn every_part_1_stream_transcodes_exactly() {
             .layers;
         let full = planes(&data, layers);
         for form in [Layers::One, Layers::Kept, Layers::Exact] {
-            let ht = transcode(&data, TranscodeParams::new().layers(form));
+            let (ht, report) = transcode_report(&data, TranscodeParams::new().layers(form));
+            if report.code_blocks_inexact != 0 {
+                failures.push(format!("{name}, {form:?}, reported inexact"));
+            }
             let cs = Codestream::parse(&data, Mode::Strict).unwrap();
             let threaded = Transcoder::new(TranscodeParams::new().layers(form))
                 .on(&ScopedThreads::new(4))
@@ -268,7 +279,10 @@ fn the_committees_jph_files_are_made_again() {
 /// OpenJPEG 1.x cut its passes short at the ends of layers, so that a
 /// decoder of the first layer of `Bretagne2.j2k` reads some code-blocks'
 /// last symbols otherwise than a decoder of all three does: `Layers::Exact`
-/// gives the first layer as the first decodes, and the full quality.
+/// gives the first layer as the first decodes, and the full quality. Its
+/// second layer ends within a bit-plane in one code-block whose set the
+/// third refines, cut so that the two read it otherwise: the report counts
+/// that block, and that layer alone differs from the input's.
 #[test]
 #[ignore = "needs OpenJPEG's test data: set PNJ2K_CONFORMANCE"]
 fn layers_cut_short_transcode_as_they_decode() {
@@ -277,7 +291,11 @@ fn layers_cut_short_transcode_as_they_decode() {
         .expect("set PNJ2K_CONFORMANCE to the directory `cargo xtask conformance` fetches into");
     let path = dir.join("input/nonregression/Bretagne2.j2k");
     let data = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let ht = transcode(&data, TranscodeParams::new().layers(Layers::Exact));
+    let (ht, report) = transcode_report(&data, TranscodeParams::new().layers(Layers::Exact));
     assert!(same(&planes(&ht, 1), &planes(&data, 1)), "one layer");
+    assert!(!same(&planes(&ht, 2), &planes(&data, 2)), "two layers");
     assert!(same(&planes(&ht, 3), &planes(&data, 3)), "three layers");
+    assert_eq!(report.code_blocks_inexact, 1);
+    let (_, kept) = transcode_report(&data, TranscodeParams::new().layers(Layers::Kept));
+    assert_eq!(kept.code_blocks_inexact, 0, "Kept");
 }

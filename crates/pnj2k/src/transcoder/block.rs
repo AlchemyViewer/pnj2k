@@ -19,7 +19,11 @@
 //! before them from the 1 bits fed past the segment's end (T.800 D.4.1),
 //! and an encoder that cut the segment short there (D.4.3 leaves the
 //! length to it) has them decode otherwise. So [`Layers::Exact`] codes each
-//! set from a decode of the layers up to the last that takes it.
+//! set from a decode of the layers up to the last that takes it. An earlier
+//! layer that takes the same set, ending within its bit-plane's passes,
+//! reads it as that decode gives it: where its own decode gives the passes
+//! it takes otherwise, the block is counted, as one of which a layer is not
+//! the input's.
 
 use std::ops::Range;
 
@@ -136,6 +140,9 @@ pub(super) struct Scratch {
     targets: Vec<Option<(u32, u32)>>,
     sets: Vec<Set>,
     coded_sets: Vec<(u32, SetBytes)>,
+    checks: Vec<Check>,
+    /// Where a [`Check`] codes the set its earlier layer would have taken.
+    check_arena: Vec<u8>,
     data32: Vec<u32>,
     data64: Vec<u64>,
     passes_out: Vec<PassOut>,
@@ -147,6 +154,9 @@ pub(super) struct Scratch {
 pub(super) struct Stats {
     pub(super) passes_dropped: u32,
     pub(super) sets: u32,
+    /// Whether a layer takes an HT set as a later layer decodes it, and
+    /// decodes otherwise than the input's layer: see [`Check`].
+    pub(super) inexact: bool,
     /// The bit-planes from its subband's Mb, with the region-of-interest
     /// shift, down to its last HT cleanup pass (S_blk + 1, T.814 B.3), or
     /// 0 where it has none.
@@ -174,6 +184,24 @@ struct Set {
     k: u32,
     refined: u32,
     split: bool,
+    upto: usize,
+}
+
+/// A layer of [`Layers::Exact`] that takes set `set` of the block's
+/// [`Set`]s with `refined` of its refinement passes, ending inside a
+/// codeword segment that the layers after it bring more bytes of, where a
+/// later layer takes the same set: the set is coded from a decode of the
+/// later layer's first `Set::upto` contributions, and this layer's own
+/// decode, of the first `upto`, may read the passes it takes otherwise
+/// (T.814 8.8 keeps each pass in its packet, so the two share them). The
+/// set this layer's decode would code is compared with the one coded: the
+/// cleanup segment, and the SigProp pass's where the layer takes it. The HT
+/// coder codes those from the bits of the passes they hold alone, so the
+/// two are alike just where the layer decodes as the input's.
+#[derive(Clone, Copy, Debug)]
+struct Check {
+    set: usize,
+    refined: u32,
     upto: usize,
 }
 
@@ -268,6 +296,7 @@ pub(super) fn transcode(
     // Exact codes each layer's set from what a decode of the layers up to
     // it gives.
     s.sets.clear();
+    s.checks.clear();
     let mut prev: Option<(u32, u32)> = None;
     for (l, &t) in s.targets.iter().enumerate() {
         let Some(t) = t else {
@@ -277,10 +306,20 @@ pub(super) fn transcode(
             Layers::Exact => cut(&s.contributions, l),
             _ => all,
         };
+        let index = s.sets.len().wrapping_sub(1);
         match s.sets.last_mut() {
             Some(set) if set.k == t.0 => {
                 if prev == Some((t.0, 1)) && t.1 == 2 {
                     set.split = true;
+                }
+                // The layers before took the set from a decode of fewer
+                // bytes of a segment they end inside than this one does.
+                if set.upto != upto && set.upto != all {
+                    s.checks.push(Check {
+                        set: index,
+                        refined: set.refined,
+                        upto: set.upto,
+                    });
                 }
                 set.refined = set.refined.max(t.1);
                 set.upto = upto;
@@ -313,6 +352,7 @@ pub(super) fn transcode(
     // rest from a decode of its layers', the fewest contributions first,
     // whose faults are a later layer's to give.
     s.coded_sets.clear();
+    let samples = (blk.width * blk.height) as usize;
     let mut decoded = all;
     for whole in [true, false] {
         for i in 0..s.sets.len() {
@@ -325,10 +365,40 @@ pub(super) fn transcode(
                 decoded = set.upto;
             }
             let refined = set.refined > 0;
-            let samples = (blk.width * blk.height) as usize;
             coded.arena.try_reserve(set_bytes(samples, blk.planes))?;
             let bytes = code_set(blk, coder, s, &mut coded.arena, set.k, refined, set.split)?;
             s.coded_sets.push((set.k, bytes));
+        }
+    }
+    // Whether each layer that takes a set as a later layer decodes it
+    // decodes otherwise than the input's: the first that does is enough.
+    for i in 0..s.checks.len() {
+        let check = s.checks[i];
+        let set = s.sets[check.set];
+        if check.upto != decoded {
+            decode(blk, data, t1, s, check.upto, false)?;
+            decoded = check.upto;
+        }
+        let refined = check.refined > 0;
+        let mut arena = std::mem::take(&mut s.check_arena);
+        arena.clear();
+        arena.try_reserve(set_bytes(samples, blk.planes))?;
+        let own = code_set(blk, coder, s, &mut arena, set.k, refined, set.split);
+        s.check_arena = arena;
+        let own = own?;
+        let taken = s
+            .coded_sets
+            .iter()
+            .find(|c| c.0 == set.k)
+            .map(|c| c.1)
+            .unwrap_or_default();
+        let same = |(at, len): (u32, u32), (taken_at, taken_len): (u32, u32)| {
+            s.check_arena[at as usize..][..len as usize]
+                == coded.arena[taken_at as usize..][..taken_len as usize]
+        };
+        if !same(own.cleanup, taken.cleanup) || refined && !same(own.sigprop, taken.sigprop) {
+            stats.inexact = true;
+            break;
         }
     }
 

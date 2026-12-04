@@ -21,7 +21,9 @@ enum LayersArg {
     /// holds none of it.
     Kept,
     /// The input's layers, each decoding to what the input's does: as
-    /// many HT sets to a code-block as its layers take, in more bytes.
+    /// many HT sets to a code-block as its layers take, in more bytes. A
+    /// layer that ends inside a codeword segment cut short may not, and
+    /// the transcode counts the code-blocks where it does not.
     Exact,
 }
 
@@ -110,6 +112,14 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
         println(format!(
             "{} coding passes dropped from {} code-blocks to keep to the bound",
             report.passes_dropped, report.code_blocks_dropping
+        ))?;
+    }
+    if report.code_blocks_inexact > 0 {
+        println(format!(
+            "{} code-blocks decode otherwise than the input's in a layer before the last, \
+             which ends inside a codeword segment cut short and takes the HT set a later \
+             layer refines; the full quality is the input's",
+            report.code_blocks_inexact
         ))?;
     }
     if args.check {

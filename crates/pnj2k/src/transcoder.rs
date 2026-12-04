@@ -64,7 +64,8 @@ pub enum Layers {
     /// later layer goes on refining, takes that set as the later layer
     /// decodes it: where a short cut makes the two read it otherwise, no
     /// one set decodes as both, and the later one, and the full quality,
-    /// are kept.
+    /// are kept. [`TranscodeReport::code_blocks_inexact`] counts the
+    /// code-blocks where that happens.
     ///
     /// Each set codes the block over again, so a codestream of many layers
     /// takes several times the bytes. Some decoders read one HT set of a
@@ -128,6 +129,20 @@ pub struct TranscodeReport {
     pub code_blocks_dropping: u64,
     /// The HT sets written beyond one a code-block.
     pub extra_ht_sets: u64,
+    /// The code-blocks of which a layer of [`Layers::Exact`] decodes
+    /// otherwise than the input's layer, beyond the passes
+    /// [`passes_dropped`](Self::passes_dropped) counts.
+    ///
+    /// A layer that ends within a bit-plane's passes takes the HT set of
+    /// that plane that a later layer goes on to take: T.814 8.8 keeps each
+    /// pass in its packet, so the two share the set's cleanup pass. The set
+    /// is coded as the later layer decodes it. Where the input's encoder
+    /// cut the codeword segment the earlier layer ends inside short, so
+    /// that a decoder of the layers up to it reads the passes it takes
+    /// otherwise, no one set decodes as both, and the earlier layer
+    /// decodes otherwise than the input's. The full quality is the
+    /// input's; 0 where every layer decodes as the input's does.
+    pub code_blocks_inexact: u64,
     /// The MAGB parameter B that CAP gives (T.814 8.7.3): the least that
     /// holds every HT cleanup pass written.
     pub magnitude_bound: u8,
@@ -645,6 +660,7 @@ impl Transcoder {
         report.passes_dropped = tally.passes_dropped;
         report.code_blocks_dropping = tally.code_blocks_dropping;
         report.extra_ht_sets = tally.extra_ht_sets;
+        report.code_blocks_inexact = tally.code_blocks_inexact;
         let mut ccap15 = p as u16;
         if tally.multi {
             ccap15 |= 1 << 13;

@@ -1409,7 +1409,13 @@ Three forms place a code-block's passes over the layers (`Layers`):
   that ends within a bit-plane's passes, whose set a later layer refines,
   so takes the set as the later decodes it: where a short cut makes the
   two read it otherwise, no one set decodes as both, every pass staying
-  in its packet.
+  in its packet. Where the earlier layer's cut is not the later's, the
+  block is decoded to it as well, and the set coded from that decode
+  compared with the one taken, its cleanup segment and its SigProp
+  segment where the layer takes it: the HT coder codes those from the
+  bits of the passes they hold alone, so the two are alike just where the
+  layer decodes as the input's, and `TranscodeReport` counts the blocks
+  where they are not.
 
 A contribution's codeword segments end where T.814 B.2 ends them: at a
 cleanup pass, which takes the placeholder passes before it into its

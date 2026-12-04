@@ -92,6 +92,7 @@ pub(super) struct Tally {
     pub(super) passes_dropped: u64,
     pub(super) code_blocks_dropping: u64,
     pub(super) extra_ht_sets: u64,
+    pub(super) code_blocks_inexact: u64,
     /// Whether any block takes two HT sets.
     pub(super) multi: bool,
     /// The widest cleanup pass of each kind of subband, by bit-planes
@@ -106,6 +107,7 @@ impl Tally {
         self.passes_dropped += u64::from(stats.passes_dropped);
         self.code_blocks_dropping += u64::from(stats.passes_dropped > 0);
         self.extra_ht_sets += u64::from(stats.sets.saturating_sub(1));
+        self.code_blocks_inexact += u64::from(stats.inexact);
         self.multi |= stats.sets > 1;
         if stats.cleanup_planes > 0 {
             self.widen(stats.cleanup_planes, reversible, level);
@@ -129,6 +131,7 @@ impl Tally {
         self.passes_dropped += other.passes_dropped;
         self.code_blocks_dropping += other.code_blocks_dropping;
         self.extra_ht_sets += other.extra_ht_sets;
+        self.code_blocks_inexact += other.code_blocks_inexact;
         self.multi |= other.multi;
         for &(planes, reversible, level) in &other.widest {
             self.widen(planes, reversible, level);
@@ -141,6 +144,7 @@ impl Tally {
         self.passes_dropped = 0;
         self.code_blocks_dropping = 0;
         self.extra_ht_sets = 0;
+        self.code_blocks_inexact = 0;
         self.multi = false;
         self.widest.clear();
     }

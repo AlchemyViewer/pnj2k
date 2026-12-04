@@ -109,6 +109,7 @@ fn assert_exact(data: &[u8], what: &str) {
                 );
             }
         }
+        assert_eq!(report.code_blocks_inexact, 0, "{what}, {form:?}");
     }
 }
 
@@ -576,14 +577,19 @@ fn exact_layers_decode_as_the_input_where_a_segment_is_cut_short() {
     // A first layer that ends after a cleanup pass, and a second that
     // takes the refinement passes of the plane below and no more: the HT
     // set both take cannot decode as each does, and is coded as the second
-    // decodes it, so that the full quality is the input's.
+    // decodes it, so that the full quality is the input's. The report
+    // counts the block, as Exact's alone; and the same cut with the
+    // segment's every byte in the first layer decodes alike, and is not
+    // counted.
     let (p0, p1) = (7, 9);
     let (_, bytes) = short(p0, p1);
     let full = planes(&bytes, 2);
     for form in FORMS {
-        let (ht, _) = transcode(&bytes, TranscodeParams::new().layers(form)).unwrap();
+        let (ht, report) = transcode(&bytes, TranscodeParams::new().layers(form)).unwrap();
         let written = if form == Layers::One { 1 } else { 2 };
         assert!(planes(&ht, written) == full, "{form:?}");
+        let inexact = u64::from(form == Layers::Exact);
+        assert_eq!(report.code_blocks_inexact, inexact, "{form:?}");
     }
     let (ht, _) = transcode(&bytes, TranscodeParams::new().layers(Layers::Exact)).unwrap();
     let whole = planes(&two_layers(&a, &blk, p0, n, p1), 1);
@@ -591,6 +597,16 @@ fn exact_layers_decode_as_the_input_where_a_segment_is_cut_short() {
         planes(&ht, 1) == whole,
         "the first layer as the second reads it"
     );
+    assert!(planes(&ht, 1) != planes(&bytes, 1), "not the input's");
+    // A cut the segment goes on past, where a decode of the first layer
+    // reads its passes as a decode of both does: the set coded from both
+    // is checked against the first's, which is alike.
+    let alike = (1..n)
+        .rev()
+        .map(|l0| two_layers(&a, &blk, p0, l0, p1))
+        .find(|bytes| planes(bytes, 1) == whole)
+        .expect("a cut short of the segment's end that decodes as the whole");
+    assert_exact(&alike, &format!("{p0} passes cut where they decode alike"));
 }
 
 #[test]

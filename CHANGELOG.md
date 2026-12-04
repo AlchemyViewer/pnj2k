@@ -533,7 +533,9 @@ as written.
   layers up to the last that takes it, as a decoder of those layers reads
   a codeword segment its encoder cut short. A layer that ends within a
   bit-plane whose set a later layer refines takes it as the later layer
-  decodes it, where a segment cut short there makes the two differ.
+  decodes it, where a segment cut short there makes the two differ, and
+  `TranscodeReport::code_blocks_inexact` counts the code-blocks where
+  it does.
 - `TranscodeParams::magnitude_bound` holds the output to a decoder's
   magnitude bound, dropping as few passes as that takes, as T.803's HTJ2K
   codestreams were made; `TranscodeReport` says what was written and
@@ -653,7 +655,9 @@ as written.
   for the other kind refused, with `--layers one|kept|exact`, `--magnitude-bound`,
   `--check`, which decodes both and compares their components and
   samples, and `--threads`, every core by default. It prints the
-  warnings of the input's parse, as `decode` does.
+  warnings of the input's parse, as `decode` does, the passes the bound
+  drops, and the code-blocks of which a layer of `exact` decodes
+  otherwise than the input's.
 
 - `pnj2k encode` codes HT code-blocks with `--block-style ht`, or for an
   output named `.jhc` (an HTJ2K codestream) or `.jph` (a JPH file), over

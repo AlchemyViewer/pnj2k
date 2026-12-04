@@ -340,14 +340,20 @@ refines, cannot have both layers decode as the input's where such a cut
 makes them differ: T.814 8.8 keeps every pass in its packet, and the
 set's cleanup pass is in the first. The later layer is kept, and with it
 the full quality; Bretagne2's second layer differs so in one code-block,
-75, 37 and 37 samples of its three components. Where no layer ends
-inside a segment later layers bring bytes of, as under termination on
-every pass, no block is decoded again. `exact_layers_decode_as_the_input_where_a_segment_is_cut_short`
+75, 37 and 37 samples of its three components.
+`TranscodeReport::code_blocks_inexact` counts such code-blocks, from the
+set each such earlier layer's own decode would code, compared with the
+one it takes: 1 for Bretagne2, and 0 for every stream of T.803 and every
+encoder-made one the tests hold each layer of to the input's. Where no
+layer ends inside a segment later layers bring bytes of, as under
+termination on every pass, no block is decoded again. `exact_layers_decode_as_the_input_where_a_segment_is_cut_short`
 cuts a code-block's segment short at the end of a first layer and holds
 every layer of `Layers::Exact` to the input's; and, the second layer
-refining the first's set, the full quality in every form.
+refining the first's set, the full quality in every form, and the report
+to one such block, Exact's alone.
 `layers_cut_short_transcode_as_they_decode`, in `tests/transcode.rs`,
-holds Bretagne2's first layer and its full quality to the input's.
+holds Bretagne2's first layer and its full quality to the input's, its
+second layer otherwise, and the report to one block.
 
 Packet headers stay where each tile of the input has them: inline, in
 PPM, or in PPT. T.800 A.7.5 lets a tile's PPT segments lie in the header

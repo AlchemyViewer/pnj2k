@@ -31,7 +31,8 @@ input, and decodes HT code-blocks several times as fast.
   that takes it, which reads a codeword segment its encoder cut short at
   a layer's end as a decoder of those layers does; a layer that ends
   within a bit-plane whose set a later layer refines takes the set as the
-  later layer decodes it, where such a cut makes the two differ.
+  later layer decodes it, where such a cut makes the two differ, and the
+  [`TranscodeReport`] counts the code-blocks where it does.
 
 A decoder that claims a magnitude bound (T.814 8.7.3, T.803's MMAGB)
 below what a codestream needs refuses it.
