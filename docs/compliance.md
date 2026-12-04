@@ -298,7 +298,15 @@ codestream that holds several, the most precise. Strict mode holds every
 HT segment of those layers, of the set taken and of those it supersedes,
 to the rules 7.1.1 and B.3 give a segment, and the MagSgn and SigProp
 bytes it reads to the stuffing of 7.1.2 and 7.1.5
-([behaviour.md](behaviour.md)).
+([behaviour.md](behaviour.md)). It holds the cleanup magnitudes of the
+set decoded to the bit-planes 7.6 gives them, none above the sub-band's
+Mb and region-of-interest shift together, which lenient mode, whose
+decode it does not change, does not look for.
+`an_ht_magnitude_past_mb_fails_strict_mode`, in
+`crates/pnj2k/src/decoder/tests.rs`, decodes a codestream whose QCD
+gives a bit-plane too few in both modes, and
+`a_cleanup_magnitude_past_mb_is_a_fault_of_a_strict_decode`, in
+`crates/pnj2k/src/tier1/ht/tests.rs`, holds both block decoders to it.
 
 ### Transcoding from Part 1
 

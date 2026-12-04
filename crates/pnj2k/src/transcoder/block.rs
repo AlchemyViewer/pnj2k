@@ -536,6 +536,7 @@ fn decode(
         style: blk.style,
         planes: blk.planes,
         contributions,
+        strict: None,
     };
     let bytes: usize = contributions.iter().map(|c| c.len as usize).sum();
     let segments = contributions.iter().filter(|c| c.new_segment).count();

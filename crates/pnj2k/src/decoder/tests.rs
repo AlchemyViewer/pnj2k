@@ -6,6 +6,7 @@
 use std::sync::atomic::AtomicBool;
 
 use super::read_packets;
+use crate::codestream::{RSIZ_HT, cap_body};
 use crate::tier1::mq::Context;
 use crate::tier1::mq::encoder::MqEncoder;
 use crate::tier2::Packets;
@@ -4867,18 +4868,25 @@ struct Single<'a> {
     qcd: &'a [u8],
     /// A region-of-interest shift.
     rgn: Option<u8>,
+    /// Part 15's capabilities, Ccap15, of an HTJ2K codestream: Rsiz names
+    /// Part 15, and a CAP marker segment gives them (T.814 A.2, A.3).
+    ht: Option<u16>,
 }
 
 impl Single<'_> {
     /// The codestream whose one tile-part holds `packets`.
     fn codestream(&self, packets: &[u8]) -> Vec<u8> {
         let mut b = vec![0xFF, 0x4F];
-        let mut siz = vec![0, 0];
+        let rsiz = if self.ht.is_some() { RSIZ_HT } else { 0 };
+        let mut siz = rsiz.to_be_bytes().to_vec();
         for v in [self.width, self.height, 0, 0, self.width, self.height, 0, 0] {
             siz.extend_from_slice(&v.to_be_bytes());
         }
         siz.extend_from_slice(&[0, 1, self.ssiz, 1, 1]);
         segment(&mut b, 0xFF51, &siz);
+        if let Some(ccap15) = self.ht {
+            segment(&mut b, 0xFF50, &cap_body(ccap15));
+        }
         let cod = [0, 0, 0, self.layers, 0, self.levels, 4, 4, self.style, 1];
         segment(&mut b, 0xFF52, &cod);
         segment(&mut b, 0xFF5C, self.qcd);
@@ -5028,8 +5036,99 @@ fn lone_styled(style: u8, passes: &[Pass]) -> Vec<u8> {
         style,
         qcd: &[1 << 5, 8 << 3],
         rgn: None,
+        ht: None,
     }
     .codestream(&packet)
+}
+
+/// The cleanup segment of the last HT set the HT coder makes of a `w` by
+/// `h` block of `data`, magnitudes with the sign in bit 31, of `planes`
+/// bit-planes: one that codes every bit-plane, down to the lowest.
+fn ht_cleanup(data: &[u32], (w, h): (usize, usize), planes: u32) -> Vec<u8> {
+    use crate::encoder::block::Job;
+    use crate::encoder::ht::{Coder, SET_VALUES, Sets};
+    let job = Job {
+        data,
+        width: w,
+        height: h,
+        orient: crate::tile::Orient::Ll,
+        planes,
+        passes: 3 * planes - 2,
+        reversible: true,
+        frac: 0,
+        stop: 0.0,
+        weight: 1.0,
+        style: crate::codestream::block_style::HT,
+    };
+    let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+    Coder::default().code(
+        &job,
+        false,
+        Sets::EVERY,
+        true,
+        &mut out,
+        &mut passes,
+        &mut sets,
+    );
+    let last = &sets[SET_VALUES * (planes as usize - 1)..][..SET_VALUES];
+    out[last[0] as usize..][..last[1] as usize].to_vec()
+}
+
+/// A 4x4 image of one unsigned 8-bit component, `px`, reversible with no
+/// decomposition levels, in an HTJ2K codestream of Part 15's capabilities
+/// `ccap15`: its one HT code-block a cleanup pass that codes the
+/// coefficients down to the lowest bit-plane, after a set of placeholder
+/// passes for each plane above it (T.814 B.1), of a sub-band that QCD
+/// gives `mb` bit-planes with a guard bit (T.800 E-2).
+fn ht_lone(px: &[u8; 16], mb: u8, ccap15: u16) -> Vec<u8> {
+    let data: Vec<u32> = px
+        .iter()
+        .map(|&p| {
+            let v = i32::from(p) - 128;
+            v.unsigned_abs() | u32::from(v < 0) << 31
+        })
+        .collect();
+    let passes = 3 * (u32::from(mb) - 1) + 1;
+    let packet = first_packet(0, &[(passes, ht_cleanup(&data, (4, 4), 8))]);
+    Single {
+        width: 4,
+        height: 4,
+        ssiz: 7,
+        layers: 1,
+        levels: 0,
+        style: crate::codestream::block_style::HT,
+        qcd: &[1 << 5, mb << 3],
+        rgn: None,
+        ht: Some(ccap15),
+    }
+    .codestream(&packet)
+}
+
+/// An HT cleanup pass's magnitudes have no bit above their sub-band's Mb
+/// (T.814 7.6), which 7.6 gives no place: a strict decode refuses a
+/// code-block whose magnitudes do, and a lenient one, which does not look,
+/// decodes it as any. Here the magnitude 128 of the sample 0 takes the top
+/// of 8 bit-planes, and one more than 7.
+#[test]
+fn an_ht_magnitude_past_mb_fails_strict_mode() {
+    let px = [
+        0, 255, 128, 3, 77, 200, 1, 128, 64, 191, 128, 9, 250, 5, 140, 99,
+    ];
+    let decode = |bytes: &[u8], mode| {
+        let cs = Codestream::parse(bytes, mode)?;
+        Decoder::new().decode(&cs, bytes, &DecodeRequest::new())
+    };
+    let image = decode(&ht_lone(&px, 8, 0), Mode::Strict).unwrap();
+    assert_eq!(image.as_u8().unwrap(), px);
+    let past = ht_lone(&px, 7, 0);
+    let warning = Warning::BadHtCodeBlock { tile: 0 };
+    assert_eq!(
+        decode(&past, Mode::Strict).err(),
+        Some(Error::Strict(warning))
+    );
+    let image = decode(&past, Mode::Lenient).unwrap();
+    assert_eq!(image.warnings(), []);
+    assert_eq!(image.as_u8().unwrap(), px);
 }
 
 fn decoded_integers(data: &[u8]) -> Vec<i64> {
@@ -5143,6 +5242,7 @@ fn bypassed(style: u8) -> Vec<u8> {
         style,
         qcd: &[1 << 5, 8 << 3],
         rgn: None,
+        ht: None,
     }
     .codestream(&first_packet(2, &segments))
 }
@@ -5201,6 +5301,7 @@ fn a_raw_segment_ending_with_ff_fails_strict_mode() {
             style: 0x01,
             qcd: &[1 << 5, 8 << 3],
             rgn: None,
+            ht: None,
         }
         .codestream(&first_packet(2, &segments));
         let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
@@ -5252,6 +5353,7 @@ fn a_region_of_interest_shift_divides_at_its_power_of_two() {
             style: 0,
             qcd: &[1 << 5, 8 << 3],
             rgn: Some(8),
+            ht: None,
         }
         .codestream(&packet);
         assert_eq!(
@@ -5304,6 +5406,7 @@ fn packets_of_an_empty_precinct_are_in_every_layer() {
             style: 0,
             qcd: &[2 << 5, 8 << 3, 9 << 3, 9 << 3, 10 << 3],
             rgn: None,
+            ht: None,
         }
         .codestream(&packets);
         assert_eq!(decoded_integers(&data), [sample]);

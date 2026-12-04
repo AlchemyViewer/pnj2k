@@ -1,8 +1,8 @@
 use super::*;
+use crate::Codestream;
 use crate::tier1::fast::NEG;
 use crate::transform::tests::analyse_97;
 use crate::transform::{BandBuf, Coef, synthesize_level};
-use crate::{Codestream, Mode};
 use proptest::prelude::*;
 
 /// A main header for one 8-bit component over `x0..x1` by `y0..y1`, one

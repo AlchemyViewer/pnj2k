@@ -84,6 +84,7 @@ fn decode(
         style,
         planes,
         contributions,
+        strict: None,
     };
     let mut dec = Decoder::default();
     dec.decode_generic(bytes, &blk);
@@ -234,6 +235,7 @@ proptest! {
                     style: 0,
                     planes: p,
                     contributions: &contributions,
+                    strict: None,
                 };
                 let want = generic.decode_generic(&out, &blk);
                 let got = fast.decode(&out, &blk);
@@ -484,6 +486,7 @@ fn specialised_round_trip(w: usize, h: usize, data: &[u32]) {
             style: if bypass { block_style::BYPASS } else { 0 },
             planes: p,
             contributions: &contributions,
+            strict: None,
         };
         let mut dec = Decoder::default();
         dec.decode(&out, &blk);

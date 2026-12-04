@@ -386,6 +386,7 @@ fn check_block(
         style: 0,
         planes,
         contributions: &contributions,
+        strict: None,
     };
     let mut generic = Decoder::default();
     let want = generic.decode_generic(bytes, &blk);
@@ -589,6 +590,7 @@ fn a_decoder_reused_on_a_smaller_block_starts_clean() {
         style: 0,
         planes: 14,
         contributions,
+        strict: None,
     };
     fast.decode(&bytes, &blk(64, 64, &big));
     let none: [Contribution; 0] = [];
@@ -766,6 +768,7 @@ fn check_bypass(
         style,
         planes,
         contributions,
+        strict: None,
     };
     let mut generic = Decoder::default();
     let want = generic.decode_generic(data, &blk);
@@ -943,6 +946,7 @@ fn every_way_decodes_what_the_reference_coded() {
                     style,
                     planes,
                     contributions: &contributions,
+                    strict: None,
                 };
                 let want = coded.after(n, planes, w * h);
                 let wanted = Faults {

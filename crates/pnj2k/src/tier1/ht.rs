@@ -42,8 +42,9 @@
 //! set skips (S_blk, B.3) and gives them the magnitude's high bits (7.6),
 //! and T.803's HTJ2K codestreams, which count the planes above a block's
 //! first set with its zero bit-planes, have such magnitudes. Only bits
-//! above the sub-band's Mb, which 7.6 gives no place, are wrong, and the
-//! decoder, which is not told Mb, reads them as any.
+//! above the sub-band's Mb and its region-of-interest shift, which 7.6
+//! gives no place, are wrong: a lenient decode reads them as any, and a
+//! strict one finds them a fault of the block ([`Strict::top`]).
 //!
 //! A block of more bit-planes than a magnitude holds keeps its
 //! [`MAX_PLANES`] most significant, as the generic decoder does. A cleanup
@@ -61,7 +62,7 @@ pub(crate) mod tables;
 use std::ops::Range;
 
 use super::{
-    Block, Decoder, Faults, MAX_PLANES, NEG, NEIGHBOURS, SIG, VISITED, grow, holds_marker,
+    Block, Decoder, Faults, MAX_PLANES, NEG, NEIGHBOURS, SIG, Strict, VISITED, grow, holds_marker,
 };
 use crate::codestream::block_style;
 use crate::tile::Contribution;
@@ -659,6 +660,16 @@ fn exponent(m: u64, plane: u32) -> u32 {
     }
 }
 
+/// The most bits a magnitude of the HT cleanup pass at bit-plane `plane` of
+/// `blk` may have where a strict decode looks ([`Strict`]): up to the
+/// sub-band's Mb and its region-of-interest shift, S_blk + 1 of them
+/// (T.814 7.6). A lenient decode allows any.
+#[inline]
+fn widest(blk: &Block<'_>, plane: u32) -> u32 {
+    blk.strict
+        .map_or(u32::MAX, |s: Strict| s.top.saturating_sub(plane))
+}
+
 /// Whether the specialised decoder takes an HT code-block of this size
 /// and depth, as it takes Part 1's: its rows hold so many bit-planes, and
 /// a decoder has room for a block of such sides.
@@ -747,7 +758,10 @@ impl Decoder {
         buf.resize(fast::room(len, after.len), 0);
         let (w, h) = (blk.width as usize, blk.height as usize);
         let (rows, quads) = self.fast.lend(w, h);
-        let decoded = fast::decode(self.level, rows, quads, &mut buf, len, &after, w, h, plane);
+        let widest = widest(blk, plane);
+        let decoded = fast::decode(
+            self.level, rows, quads, &mut buf, len, &after, w, h, plane, widest,
+        );
         self.buf = buf;
         faults.irregular |= decoded?;
         Some(faults)
@@ -822,7 +836,8 @@ impl Decoder {
             let (cup, refinement) = buf.split_at_mut(cleanup);
             faults.marker |= holds_marker(cup) || holds_marker(refinement);
             faults.irregular |= refinement_irregular(refinement);
-            if let Some(irregular) = self.ht_cleanup(cup, kept, passes > 1, cut) {
+            let widest = widest(blk, plane);
+            if let Some(irregular) = self.ht_cleanup(cup, kept, passes > 1, cut, widest) {
                 faults.irregular |= irregular;
                 if passes > 1 {
                     let vcausal = blk.style & block_style::VCAUSAL != 0;
@@ -847,10 +862,18 @@ impl Decoder {
     /// the block keeps, or lies `cut` planes below the lowest of them.
     /// Gives whether the segment decoded, and where it did, whether it
     /// breaks a rule of T.814 that leaves it decodable: 0xFF at byte
-    /// Pcup-1 (7.1.1), or a byte whose stuffed bit is set that the MagSgn
-    /// bit-stream takes bits from ([`first_unstuffed`]). Where it did not,
-    /// the coefficients are left part written.
-    fn ht_cleanup(&mut self, d: &mut [u8], plane: u32, neighbours: bool, cut: u32) -> Option<bool> {
+    /// Pcup-1 (7.1.1), a byte whose stuffed bit is set that the MagSgn
+    /// bit-stream takes bits from ([`first_unstuffed`]), or a magnitude of
+    /// more than `widest` bits ([`widest`]). Where it did not, the
+    /// coefficients are left part written.
+    fn ht_cleanup(
+        &mut self,
+        d: &mut [u8],
+        plane: u32,
+        neighbours: bool,
+        cut: u32,
+        widest: u32,
+    ) -> Option<bool> {
         let len = d.len();
         let suffix = suffix_len(d)?;
         let prefix = len - suffix;
@@ -945,12 +968,18 @@ impl Decoder {
             return None;
         }
         if cut > 0 {
-            return self
-                .ht_wide_magnitudes(&mut magsgn, cut)
-                .then(|| decoded(&magsgn))
-                .flatten();
+            let over = self.ht_wide_magnitudes(&mut magsgn, cut, widest)?;
+            return decoded(&magsgn).map(|irregular| irregular || over);
         }
 
+        // The bits of twice a magnitude and one that it may not have: none
+        // of a `u64` past its 64.
+        let past = if widest < 63 {
+            u64::MAX << (widest + 1)
+        } else {
+            0
+        };
+        let mut over = false;
         // The second sweep: the samples' magnitudes and signs.
         for qy in 0..qh {
             for qx in 0..qw {
@@ -1000,6 +1029,7 @@ impl Decoder {
                     if x >= w || y >= h || double.leading_zeros() <= plane {
                         return None;
                     }
+                    over |= double & past != 0;
                     self.mags[y * w + x] = double << plane;
                     let negative = v & 1 != 0;
                     if neighbours {
@@ -1011,7 +1041,7 @@ impl Decoder {
                 }
             }
         }
-        decoded(&magsgn)
+        decoded(&magsgn).map(|irregular| irregular || over)
     }
 
     /// The cleanup pass's second sweep where the pass lies `cut` planes
@@ -1019,9 +1049,22 @@ impl Decoder {
     /// stored without its `cut` lowest bits, at the half bit of the lowest
     /// plane kept, or not at all where it has no bit above them. A
     /// sample's exponent, which its stored magnitude no longer tells,
-    /// waits in its flags for the row below.
+    /// waits in its flags for the row below. Gives whether the magnitudes
+    /// decoded, and where they did, whether one has more than `widest`
+    /// bits.
     #[cold]
-    fn ht_wide_magnitudes(&mut self, magsgn: &mut Forward<'_>, cut: u32) -> bool {
+    fn ht_wide_magnitudes(
+        &mut self,
+        magsgn: &mut Forward<'_>,
+        cut: u32,
+        widest: u32,
+    ) -> Option<bool> {
+        let past = if widest < 127 {
+            u128::MAX << (widest + 1)
+        } else {
+            0
+        };
+        let mut over = false;
         let (w, h) = (self.width, self.height);
         let (qw, qh) = (w.div_ceil(2), h.div_ceil(2));
         for qy in 0..qh {
@@ -1046,7 +1089,7 @@ impl Decoder {
                 };
                 let bound = predictor + residual;
                 if bound > 126 {
-                    return false;
+                    return None;
                 }
                 for j in 0..4 {
                     if rho >> j & 1 == 0 {
@@ -1062,8 +1105,9 @@ impl Decoder {
                     let double = (v | 1) + 2;
                     let above = double.checked_shr(cut + 1).unwrap_or(0);
                     if x >= w || y >= h || above >> MAX_PLANES != 0 {
-                        return false;
+                        return None;
                     }
+                    over |= double & past != 0;
                     let i = self.index(x, y);
                     self.flags[i] |= (128 - (double - 2).leading_zeros()) << EXPONENT;
                     if above != 0 {
@@ -1078,7 +1122,7 @@ impl Decoder {
         for f in &mut self.flags {
             *f &= (1 << EXPONENT) - 1;
         }
-        true
+        Some(over)
     }
 
     /// Decodes the HT significance propagation pass (T.814 7.4) at

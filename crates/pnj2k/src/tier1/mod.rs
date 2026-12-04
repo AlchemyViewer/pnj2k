@@ -159,8 +159,8 @@ pub(crate) struct Faults {
     /// coefficients are all zero.
     pub(crate) damaged: bool,
     /// An HT code-block's segments broke a rule of T.814 that leaves them
-    /// decodable (7.1.1, 7.1.2, 7.1.5, B.3), and were decoded all the
-    /// same.
+    /// decodable (7.1.1, 7.1.2, 7.1.5, B.3), or in a strict decode one of
+    /// those [`Strict`] holds them to, and were decoded all the same.
     pub(crate) irregular: bool,
 }
 
@@ -180,6 +180,21 @@ pub(crate) struct Block<'a> {
     /// decoder stops at the first pass of such a segment that its first
     /// pass's coder does not code, which a debug build refuses.
     pub(crate) contributions: &'a [Contribution],
+    /// What a strict decode holds the block to beyond what decoding it
+    /// takes, or `None` in a lenient one, which does not look.
+    pub(crate) strict: Option<Strict>,
+}
+
+/// The rules a strict decode holds a code-block to whose breach changes
+/// nothing a decoder gives it: a lenient decode decodes such a block as
+/// any, and does not look for them. Each found is a fault of the block
+/// ([`Faults::irregular`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Strict {
+    /// The bit-planes of the block's sub-band, Mb, and its
+    /// region-of-interest shift together: an HT cleanup pass's magnitudes
+    /// have no bit above them, which T.814 7.6 gives no place.
+    pub(crate) top: u32,
 }
 
 /// What a debug build says of pass `k`, where a block's segment holds it

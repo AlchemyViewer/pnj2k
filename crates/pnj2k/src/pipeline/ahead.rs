@@ -60,10 +60,10 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 use super::{Ctx, Input, Lane, Needs, Ops, block_planes, decode_block, store_block, taken};
-use crate::Error;
 use crate::limits::{clear_for, grow_exact};
 use crate::tier1::{self, Faults, Room};
 use crate::tile::{Band, Contribution};
+use crate::{Error, Mode};
 use fearless_simd::Level as Isa;
 
 /// The rows of code-blocks a feed holds beside its strip's own.
@@ -1439,6 +1439,7 @@ impl Ahead {
                 data: ctx.data,
                 tile: ctx.tile,
                 layers: ctx.layers,
+                strict: ctx.w.mode() == Mode::Strict,
             },
             cancel: ctx.cancel,
             level: ctx.level,

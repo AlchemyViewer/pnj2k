@@ -43,7 +43,7 @@ use crate::tier1::{self, Block, Faults};
 use crate::tile::{Band, CodeBlock, Contribution, Kind, Orient, Tile, part1_style};
 use crate::transform::kernels::{self, Across, FIX, Groups, K};
 use crate::transform::{reflect, vector};
-use crate::{Error, Warning};
+use crate::{Error, Mode, Warning};
 use ahead::{Ahead, Cells, Feed};
 use fearless_simd::Level as Isa;
 
@@ -511,6 +511,7 @@ impl Ctx<'_> {
             data: self.data,
             tile: self.tile,
             layers: self.layers,
+            strict: self.w.mode() == Mode::Strict,
         };
         // Workers reserve their largest block before starting. This path
         // gathers and reserves each block as it comes, so Tier-1's
@@ -571,6 +572,9 @@ pub(crate) struct Input<'a> {
     pub(crate) tile: &'a Tile,
     /// Layers a decode takes.
     pub(crate) layers: u16,
+    /// Whether the decode is strict, and holds code-blocks to what a
+    /// strict decode alone looks for ([`tier1::Strict`]).
+    pub(crate) strict: bool,
 }
 
 /// Decodes `cb` from `band` with Tier-1 decoder `t1`, ROI shift `roi`
@@ -624,6 +628,7 @@ fn decode_gathered(
         style: cb.style(style),
         planes,
         contributions: gather,
+        strict: strict(input, cb, planes),
     };
     let faults = t1.decode(input.data, &blk);
     #[cfg(test)]
@@ -663,8 +668,19 @@ fn decode_as_part1(
         style: part1_style(style),
         planes,
         contributions: gather,
+        strict: strict(input, cb, planes),
     };
     t1.decode_generic(input.data, &blk)
+}
+
+/// What a decode of `input` holds code-block `cb`, of `planes` bit-planes,
+/// to beyond decoding it, where the decode is strict.
+#[inline]
+fn strict(input: &Input<'_>, cb: &CodeBlock, planes: u32) -> Option<tier1::Strict> {
+    input.strict.then(|| tier1::Strict {
+        // The zero bit-planes and those coded: Mb and the shift.
+        top: planes + u32::from(cb.zero_planes),
+    })
 }
 
 /// The bit-planes code-block `cb` of `band` codes under a region-of-interest

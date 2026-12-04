@@ -2,7 +2,6 @@ use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use super::*;
-use crate::Mode;
 use crate::error::Warnings;
 use crate::tile::Tile;
 
@@ -451,6 +450,7 @@ fn a_waiting_worker_wakes_for_a_slot_the_transform_frees() {
                     data: &[],
                     tile: &tile,
                     layers: u16::MAX,
+                    strict: false,
                 },
                 cancel: None,
                 level: Isa::new(),
@@ -535,6 +535,7 @@ fn a_worker_that_panics_unblocks_the_transform() {
                     data: &[],
                     tile: &tile,
                     layers: u16::MAX,
+                    strict: false,
                 },
                 cancel: None,
                 level: Isa::new(),
@@ -577,6 +578,7 @@ fn a_worker_that_panics_wakes_the_waiting_transform() {
                     data: &[],
                     tile: &tile,
                     layers: u16::MAX,
+                    strict: false,
                 },
                 cancel: None,
                 level: Isa::new(),
@@ -611,6 +613,7 @@ fn a_transform_that_panics_lets_the_workers_return() {
                     data: &[],
                     tile: &tile,
                     layers: u16::MAX,
+                    strict: false,
                 },
                 cancel: None,
                 level: Isa::new(),
@@ -828,6 +831,7 @@ fn a_worker_that_panics_wakes_both_bands_waiting_at_their_edge() {
                     data: &[],
                     tile: &tile,
                     layers: u16::MAX,
+                    strict: false,
                 },
                 cancel: None,
                 level: Isa::new(),

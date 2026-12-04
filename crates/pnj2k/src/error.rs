@@ -428,7 +428,10 @@ pub enum Warning {
     /// that the MagSgn or SigProp bit-stream reads bits from (7.1.2,
     /// 7.1.5); or a refinement segment that holds bytes in an HT set whose
     /// cleanup segment holds none (B.3). An HT set that the one decoded
-    /// supersedes is held to 7.1.1's rules too.
+    /// supersedes is held to 7.1.1's rules too. A strict decode looks
+    /// further, where a lenient one does not: at a cleanup magnitude with a
+    /// bit above its sub-band's Mb and region-of-interest shift, which 7.6
+    /// gives no place.
     BadHtCodeBlock {
         /// The tile.
         tile: u32,

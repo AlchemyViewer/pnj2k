@@ -539,8 +539,9 @@ In lenient mode:
   may reach into the code-block's zero bit-planes: T.814 counts them
   among the bit-planes an HT set skips (S_blk, B.3) and gives them the
   magnitude's high bits (7.6), as T.803's HTJ2K codestreams have them.
-  One past the sub-band's Mb, which 7.6 gives no bit, is not told apart
-  from those, and is decoded as its bits read. The MEL bit-stream reads
+  One past the sub-band's Mb and region-of-interest shift together, which
+  7.6 gives no bit, is decoded as its bits read; a strict decode alone
+  looks for it, and fails on it (`Warning::BadHtCodeBlock`). The MEL bit-stream reads
   ones past its bytes, and a refinement segment's bit-streams zeros, as
   7.1.3, 7.1.5 and 7.1.6 have them, and neither is damage. A set that
   breaks a rule of T.814 that leaves it decodable is decoded all the

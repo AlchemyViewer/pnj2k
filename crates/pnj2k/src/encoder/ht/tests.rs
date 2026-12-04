@@ -3,7 +3,7 @@
 //! says.
 
 use super::*;
-use crate::tier1::{Block, Decoder, Faults, Room, holds_marker, ht};
+use crate::tier1::{Block, Decoder, Faults, Room, Strict, holds_marker, ht};
 use crate::tile::{Contribution, NONE, Orient};
 use fearless_simd::dispatch;
 
@@ -219,6 +219,7 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
                 style,
                 planes,
                 contributions: &contributions,
+                strict: None,
             };
             let fast = ht::goes_fast(block.width, block.height, planes);
             room.add_ht(block.width, block.height, 0, 0, fast);
@@ -390,6 +391,7 @@ fn damaged_segments_decode_to_zeros() {
                 style: block_style::HT,
                 planes,
                 contributions: &contributions,
+                strict: None,
             },
         );
         let zero = (0..h).all(|y| (0..w).all(|x| decoder.coefficient(x, y).0 == 0));
@@ -463,6 +465,7 @@ fn segments_that_break_a_rule_decode_and_are_reported() {
             style: block_style::HT,
             planes,
             contributions,
+            strict: None,
         };
         let faults = decoder.decode(bytes, &block);
         assert_eq!(generic.decode_ht_generic(bytes, &block), faults);
@@ -651,6 +654,7 @@ fn a_stuffed_bit_set_in_the_magsgn_bit_stream_is_reported() {
             style: block_style::HT,
             planes,
             contributions: &contributions,
+            strict: None,
         };
         let faults = decoder.decode(bytes, &block);
         assert_eq!(generic.decode_ht_generic(bytes, &block), faults);
@@ -752,6 +756,7 @@ fn specialised_as_generic(level: Level) {
                 style: block_style::HT,
                 planes,
                 contributions: &contributions,
+                strict: None,
             };
             let faults = decoder.decode(&bytes, &block);
             fast += u32::from(decoder.fast_used());
@@ -842,6 +847,7 @@ fn refined_as_generic(level: Level) {
                 style,
                 planes,
                 contributions: &contributions,
+                strict: None,
             };
             let faults = decoder.decode(&bytes, &block);
             fast += u32::from(decoder.fast_used());
@@ -1155,6 +1161,7 @@ fn a_damaged_set_gives_way_to_the_one_before() {
                 style: block_style::HT,
                 planes,
                 contributions,
+                strict: None,
             },
         );
         (faults, coefficients(&decoder, w, h))
@@ -1233,6 +1240,7 @@ fn blocks_of_more_than_62_planes_keep_the_top_62() {
                 style: block_style::HT,
                 planes,
                 contributions: &given,
+                strict: None,
             },
         );
         assert_eq!(faults, Faults::default(), "{planes} planes, plane {plane}");
@@ -1363,7 +1371,7 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
     let segment = wide_cleanup(&samples);
     let (w, h, planes) = (2, 8, 80);
     let mut decoder = Decoder::default();
-    let mut decode = |bytes: &[u8]| {
+    let mut decode = |bytes: &[u8], strict| {
         let given = [contribution(
             0,
             bytes.len() as u32,
@@ -1378,6 +1386,7 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
                 style: block_style::HT,
                 planes,
                 contributions: &given,
+                strict,
             },
         );
         (
@@ -1397,10 +1406,26 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
             }
         })
         .collect();
-    assert_eq!(decode(&segment), (Faults::default(), 18, expected));
+    assert_eq!(
+        decode(&segment, None),
+        (Faults::default(), 18, expected.clone())
+    );
+    // A strict decode finds a magnitude past the sub-band's Mb and its
+    // region-of-interest shift a fault, the block decoded as any: the
+    // widest has 80 bits.
+    let irregular = Faults {
+        irregular: true,
+        ..Faults::default()
+    };
+    let strict = |top| Some(Strict { top });
+    assert_eq!(
+        decode(&segment, strict(80)),
+        (Faults::default(), 18, expected.clone())
+    );
+    assert_eq!(decode(&segment, strict(79)), (irregular, 18, expected));
     // A magnitude that reaches past the 62 bit-planes kept is damage.
     let over = wide_cleanup(&[(1 << 80, false), (1, false), (1, true), (2, false)]);
-    let (faults, _, zeros) = decode(&over);
+    let (faults, _, zeros) = decode(&over, None);
     assert!(faults.damaged);
     assert!(zeros.iter().all(|&(m, _)| m == 0));
 }

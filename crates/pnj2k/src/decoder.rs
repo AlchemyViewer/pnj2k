@@ -2561,6 +2561,7 @@ impl Decoder {
                 data,
                 tile,
                 layers: req.layers.unwrap_or(u16::MAX),
+                strict: cs.mode == Mode::Strict,
             };
             let (room, contributions) = self.ahead.plan(&input)?;
             self.check_copies(cs, &room, contributions, threads)?;
@@ -2606,7 +2607,12 @@ impl Decoder {
         // cache before any other ([`pipe_of`]), and every job decodes
         // code-blocks when it has nothing else to do.
         let shared = Shared {
-            input: Input { data, tile, layers },
+            input: Input {
+                data,
+                tile,
+                layers,
+                strict: cs.mode == Mode::Strict,
+            },
             cancel: req.cancel,
             level: self.level,
         };
@@ -2789,7 +2795,12 @@ impl Decoder {
             first[l] += 1 + 3 * u32::from(tile.comps[c].levels);
         }
         let layers = req.layers.unwrap_or(u16::MAX);
-        let input = Input { data, tile, layers };
+        let input = Input {
+            data,
+            tile,
+            layers,
+            strict: cs.mode == Mode::Strict,
+        };
         let (room, contributions) = self.ahead.plan(&input)?;
         self.check_copies(cs, &room, contributions, threads)?;
         // Workers for the threads the tile's decode starts: a job for
@@ -2875,7 +2886,12 @@ impl Decoder {
         );
         let (mut target0, mut target1) = if flip { (tail, head) } else { (head, tail) };
         let shared = Shared {
-            input: Input { data, tile, layers },
+            input: Input {
+                data,
+                tile,
+                layers,
+                strict: cs.mode == Mode::Strict,
+            },
             cancel,
             level,
         };

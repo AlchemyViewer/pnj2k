@@ -252,6 +252,7 @@ fn the_worked_example_decodes_to_its_coefficients() {
             style: 0,
             planes: block.planes,
             contributions: &contributions,
+            strict: None,
         };
         let mut d = Decoder::default();
         assert_eq!(d.decode(block.bytes, &blk), Faults::default());
@@ -319,6 +320,7 @@ fn vertically_causal_contexts_leave_out_the_next_stripe() {
         style,
         planes: 3,
         contributions: &contributions,
+        strict: None,
     };
     let mut d = Decoder::default();
     d.decode(&bytes, &block(block_style::VCAUSAL));
@@ -368,6 +370,7 @@ fn refinement_contexts_follow_table_d4() {
         style: 0,
         planes: 5,
         contributions: &contributions,
+        strict: None,
     };
     let mut d = Decoder::default();
     d.decode(&bytes, &blk);
@@ -396,6 +399,7 @@ fn a_block_without_passes_is_zero() {
             style: 0,
             planes: 8,
             contributions: &[],
+            strict: None,
         },
     );
     assert_eq!(faults, Faults::default());
@@ -456,7 +460,7 @@ proptest::proptest! {
         let (data, contributions) = as_tier2_gives(style, &chunks);
         let orient = [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh][orient];
         let mut d = Decoder::default();
-        d.decode(&data, &Block { width, height, orient, style, planes, contributions: &contributions });
+        d.decode(&data, &Block { width, height, orient, style, planes, contributions: &contributions, strict: None });
         let decoded = planes.min(MAX_PLANES);
         proptest::prop_assert_eq!(d.dropped_planes(), planes - decoded);
         for y in 0..height as usize {
@@ -498,6 +502,7 @@ fn a_segment_of_raw_and_arithmetic_passes_fails_a_debug_build() {
                 style: block_style::BYPASS,
                 planes: 8,
                 contributions,
+                strict: None,
             };
             let caught = catch_unwind(AssertUnwindSafe(|| {
                 let mut d = Decoder::default();
@@ -536,6 +541,7 @@ fn buffers_hold_what_the_largest_block_needs() {
                 style,
                 planes: 6,
                 contributions: &contributions,
+                strict: None,
             };
             d.decode(&[0x12, 0x34, 0x56], &block);
         }
@@ -570,6 +576,7 @@ fn buffers_hold_what_blocks_of_every_shape_need() {
             style: 0,
             planes: 6,
             contributions: &contributions,
+            strict: None,
         };
         d.decode(&[0x12, 0x34, 0x56], &block);
         room.add_shape(width, height);
@@ -604,6 +611,7 @@ fn predictable_termination_takes_the_specialised_decoder() {
         style,
         planes: 6,
         contributions: &contributions,
+        strict: None,
     };
     let mut d = Decoder::default();
     for (style, fast) in [
@@ -661,6 +669,7 @@ fn sweep(
                 style,
                 planes,
                 contributions: &contributions,
+                strict: None,
             };
             let want = coded.after(n, planes, w * h);
             let mut fresh = Decoder::default();
@@ -856,6 +865,7 @@ fn a_raw_segment_ending_with_ff_is_a_fault() {
                     style,
                     planes,
                     contributions: &contributions,
+                    strict: None,
                 };
                 let want = coded.after(n, planes, w * h);
                 let wanted = Faults {

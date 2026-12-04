@@ -115,6 +115,7 @@ impl Set<'_> {
             style,
             planes: self.planes,
             contributions: &given,
+            strict: None,
         };
         let (faults, got, _) = decode_both(decoder, generic, &data, &blk);
         (faults, got)

@@ -120,6 +120,7 @@ fn help(pipe: &Pipe<i16>, source: &Mutex<Fake>, ahead: &Ahead, tile: &Tile, mode
             data: &[],
             tile,
             layers: u16::MAX,
+            strict: mode == Mode::Strict,
         },
         cancel: None,
         level: Isa::new(),
