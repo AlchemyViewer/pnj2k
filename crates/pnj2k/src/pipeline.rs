@@ -1168,11 +1168,19 @@ impl<T: Lane> Strip<T> {
     /// ([`Level::direct`]). The strip holds none of its samples. Gives
     /// whether it decoded a code-block: where it did not, the row's samples
     /// are all zeros.
-    fn fill(
+    ///
+    /// Where `DEFER`, the zeros of a code-block left undecoded are not
+    /// written. The halves of a level's odd lines, read only where a
+    /// code-block of LH or HH is decoded ([`Level::odd_zeros`]), are left
+    /// as they are until one is: then `into` and `other`, the halves of the
+    /// other of the two subbands, are filled with zeros whole, and `other`
+    /// is taken; `None`, that was done already.
+    fn fill<const DEFER: bool>(
         &mut self,
         v: u32,
         into: &mut [T],
         (stride, pad): (usize, usize),
+        other: &mut Option<&mut [T]>,
         ops: &Ops<T>,
         ctx: &mut Ctx<'_>,
     ) -> Result<bool, Error> {
@@ -1192,6 +1200,18 @@ impl<T: Lane> Strip<T> {
                 let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
                 let decoded = ctx.decode_block(&band, cb, self.roi, self.style)?;
                 any |= decoded;
+                if DEFER {
+                    if !decoded {
+                        continue;
+                    }
+                    // The first code-block decoded of the two subbands:
+                    // the zeros of every one left undecoded, before it and
+                    // after it, are written at once.
+                    if let Some(other) = other.take() {
+                        into.fill(T::default());
+                        other.fill(T::default());
+                    }
+                }
                 if !decoded && bw == self.width {
                     // Between the rows of a block as wide as the subband lie
                     // only the margins and spare samples of the lines'
@@ -2474,6 +2494,12 @@ fn fill_direct<T: Lane>(
     let (strips_low, own) = strips.split_at_mut(1 + 3 * j);
     let mut below_done = j == 0;
     let mut odd_data = false;
+    // The odd lines' halves are left unwritten until a code-block of LH or
+    // HH is decoded, and where none is never written: synthesised
+    // horizontally such lines are zeros, written so, their halves never
+    // read ([`Level::horizontal_lines`]). Synthesised in groups, every
+    // line's halves are read.
+    let defer = !lv.grouped;
     let mut y = y0;
     while y < y1 {
         let v = y / 2;
@@ -2482,21 +2508,32 @@ fn fill_direct<T: Lane>(
         if y.is_multiple_of(2) {
             if j == 0 {
                 if !strips_low[0].holds(v) {
-                    strips_low[0].fill(v, lo_even, place, ops, ctx)?;
+                    strips_low[0].fill::<false>(v, lo_even, place, &mut None, ops, ctx)?;
                 }
             } else if !below_done {
                 pull(below, strips_low, j - 1, v, ops, ctx)?;
                 below_done = true;
             }
             if !own[0].holds(v) {
-                own[0].fill(v, hi_even, place, ops, ctx)?;
+                own[0].fill::<false>(v, hi_even, place, &mut None, ops, ctx)?;
+            }
+        } else if defer {
+            // Each takes the halves of the other subband, to fill with
+            // zeros with its own at the first code-block decoded of the two.
+            if !own[1].holds(v) {
+                let mut other = (!odd_data).then_some(&mut *hi_odd);
+                odd_data |= own[1].fill::<true>(v, lo_odd, place, &mut other, ops, ctx)?;
+            }
+            if !own[2].holds(v) {
+                let mut other = (!odd_data).then_some(&mut *lo_odd);
+                odd_data |= own[2].fill::<true>(v, hi_odd, place, &mut other, ops, ctx)?;
             }
         } else {
             if !own[1].holds(v) {
-                odd_data |= own[1].fill(v, lo_odd, place, ops, ctx)?;
+                odd_data |= own[1].fill::<false>(v, lo_odd, place, &mut None, ops, ctx)?;
             }
             if !own[2].holds(v) {
-                odd_data |= own[2].fill(v, hi_odd, place, ops, ctx)?;
+                odd_data |= own[2].fill::<false>(v, hi_odd, place, &mut None, ops, ctx)?;
             }
         }
         // The lines up to the next that comes to a row a strip does not
@@ -2557,6 +2594,12 @@ fn copy_short<T: Copy>(dst: &mut [T], src: &[T]) {
     }
 }
 
+/// The fewest samples of the even lines of a level held whole whose odd
+/// lines are zeros for which [`lift_whole`] skips the first lifting step,
+/// which leaves them as they are: the steps after it then take a call
+/// each, and on fewer samples those calls cost more than the step.
+const FIRST_STEP_SKIPPED: usize = 4096;
+
 /// The lifting steps of a level held whole, each over the lines it
 /// updates at once ([`ensure`]'s steps for every line). A line of one
 /// parity is updated from the lines either side of it, of the other
@@ -2571,9 +2614,26 @@ fn lift_whole<T: Lane>(lv: &mut Level<T>, ops: &Ops<T>, level: Isa) {
     // Every sample of the lines' stride: those between the lines' are
     // stepped as theirs are, and never read as theirs.
     let s = lv.stride;
+    let zeros = lv.by_lines() && lv.odd_zeros && evens * s >= FIRST_STEP_SKIPPED;
     let lines = &mut lv.ring[lv.base..lv.base + (evens + odds) * s];
     let (even, odd) = lines.split_at_mut(evens * s);
-    (ops.lift)(level, even, odd, s, y0.is_multiple_of(2));
+    let even_first = y0.is_multiple_of(2);
+    if zeros {
+        // The odd lines are zeros ([`Level::odd_zeros`]), and the first
+        // step leaves every even line as it is: it takes from each sample
+        // a multiple of the sum of two zeros, which in floating point is
+        // `x - DELTA * (0.0 + 0.0)`, `x - 0.0`, the bits of `x` whatever
+        // they are, -0.0 included, for DELTA is positive; in 16 bits a
+        // rounded product of zero, and of the 5/3's `(0 + 0 + 2) >> 2`,
+        // zero. The steps after it go a call each.
+        kernels::lift_lines(even, odd, s, even_first, ops.steps.len(), |k, x, a, b| {
+            if k > 0 {
+                (ops.steps[k])(level, x, a, b);
+            }
+        });
+        return;
+    }
+    (ops.lift)(level, even, odd, s, even_first);
 }
 
 /// Brings line `y` of level `j`, reflected into the level, to `stage`

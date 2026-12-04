@@ -6504,6 +6504,46 @@ mod into_whole_levels {
         }
         STRIPS_ONLY.with(|s| s.set(false));
     }
+
+    /// The halves of a level's odd lines, decoded straight into and left
+    /// unwritten until a code-block of LH or HH is decoded, are zeros
+    /// wherever none of theirs was once one is, where a busy texture of
+    /// the size decoded before left its samples: a texture busy in its last
+    /// quarter alone, whose first rows of code-blocks code nothing, decodes
+    /// as on a decoder of its own, in fixed and floating point.
+    #[test]
+    fn odd_lines_left_unwritten_are_zeros_where_another_textures_samples_were() {
+        let (width, height, channels) = (64usize, 64usize, 3usize);
+        let stride = width * channels;
+        let encode = |px: &[u8]| {
+            let image = ImageRef::new(px, width as u32, height as u32, stride, channels as u8);
+            let params = EncodeParams::second_life()
+                .into_builder()
+                .code_blocks(8, 8)
+                .build()
+                .unwrap();
+            Encoder::new(params).encode(&image).unwrap()
+        };
+        let busy_px = busy_image(width as u32, height as u32, channels as u8, 7);
+        let mut corner_px = vec![128; stride * height];
+        for y in 40..height {
+            let row = y * stride + 40 * channels..(y + 1) * stride;
+            corner_px[row.clone()].copy_from_slice(&busy_px[row]);
+        }
+        let (busy, corner) = (encode(&busy_px), encode(&corner_px));
+        for fixed in [true, false] {
+            let req = DecodeRequest::new().fixed_point(fixed);
+            let decode = |decoder: &mut Decoder, bytes: &[u8]| {
+                let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
+                decoder.decode(&cs, bytes, &req).unwrap()
+            };
+            let want = decode(&mut Decoder::new(), &corner);
+            let mut decoder = Decoder::new();
+            decode(&mut decoder, &busy);
+            let got = decode(&mut decoder, &corner);
+            assert!(got == want, "fixed {fixed}");
+        }
+    }
 }
 
 mod lines_together {
