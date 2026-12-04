@@ -161,6 +161,9 @@ pub(super) struct Stats {
     /// shift, down to its last HT cleanup pass (S_blk + 1, T.814 B.3), or
     /// 0 where it has none.
     pub(super) cleanup_planes: u32,
+    /// Of those, the ones below its zero bit-planes, which its cleanup
+    /// magnitudes lie within: the most bits one has.
+    pub(super) cleanup_bits: u32,
 }
 
 /// The bit-planes from a subband's Mb an HT cleanup pass may reach under
@@ -172,6 +175,21 @@ pub(super) fn bound_planes(b: u32, reversible: bool, level: u32) -> u32 {
         b
     } else {
         (b + level).min(31)
+    }
+}
+
+/// The most bits an HT cleanup magnitude of a subband may have under MAGB
+/// parameter `b` as T.814 8.7.3 prints the bound, one fewer than
+/// [`bound_planes`] for an irreversible subband: `b` for a reversible
+/// subband, and `b` and its decomposition level `level` less one for an
+/// irreversible one, 31 at most below a `b` of 32 (as a decoder reads it:
+/// `tile::magnitude_bits`). The two differ only for a magnitude that
+/// reaches its subband's top bit-plane.
+pub(super) fn bound_bits(b: u32, reversible: bool, level: u32) -> u32 {
+    if b > 31 || reversible {
+        b
+    } else {
+        (b + level).saturating_sub(1).min(31)
     }
 }
 
@@ -278,6 +296,7 @@ pub(super) fn transcode(
     }
     let last_set = (keep - 1) / 3;
     stats.cleanup_planes = blk.zero_planes + last_set + 1;
+    stats.cleanup_bits = last_set + 1;
 
     // What a decode of the layers up to each holds of the block: its HT
     // set and how many of that set's refinement passes, or nothing yet.

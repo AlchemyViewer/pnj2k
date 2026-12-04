@@ -567,7 +567,10 @@ as written.
 - `TranscodeParams::magnitude_bound` holds the output to a decoder's
   magnitude bound, dropping as few passes as that takes, as T.803's HTJ2K
   codestreams were made; `TranscodeReport` says what was written and
-  dropped.
+  dropped. A cleanup pass is held to T.803's count of bit-planes and its
+  magnitudes to T.814 8.7.3 as printed, one bit fewer under the
+  irreversible wavelet, both in the passes a bound drops and in the B
+  that CAP declares, so that a strict decode takes every transcode.
 - A JP2 file transcodes to a JPH file (T.814 Annex D): the JP2 file
   writer's boxes for the header the input's header box gives, under the
   JPH brand, its first colour specification kept, then the codestream.

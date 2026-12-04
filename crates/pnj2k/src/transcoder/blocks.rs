@@ -96,9 +96,9 @@ pub(super) struct Tally {
     /// Whether any block takes two HT sets.
     pub(super) multi: bool,
     /// The widest cleanup pass of each kind of subband, by bit-planes
-    /// below Mb, with the kind: whether it is reversible, and its
-    /// decomposition level.
-    pub(super) widest: Vec<(u32, bool, u32)>,
+    /// below Mb and by bits of a magnitude ([`block::Stats`]), with the
+    /// kind: whether it is reversible, and its decomposition level.
+    pub(super) widest: Vec<(u32, u32, bool, u32)>,
 }
 
 impl Tally {
@@ -110,18 +110,18 @@ impl Tally {
         self.code_blocks_inexact += u64::from(stats.inexact);
         self.multi |= stats.sets > 1;
         if stats.cleanup_planes > 0 {
-            self.widen(stats.cleanup_planes, reversible, level);
+            self.widen(stats.cleanup_planes, stats.cleanup_bits, reversible, level);
         }
     }
 
-    fn widen(&mut self, planes: u32, reversible: bool, level: u32) {
+    fn widen(&mut self, planes: u32, bits: u32, reversible: bool, level: u32) {
         match self
             .widest
             .iter_mut()
-            .find(|e| (e.1, e.2) == (reversible, level))
+            .find(|e| (e.2, e.3) == (reversible, level))
         {
-            Some(e) => e.0 = e.0.max(planes),
-            None => self.widest.push((planes, reversible, level)),
+            Some(e) => (e.0, e.1) = (e.0.max(planes), e.1.max(bits)),
+            None => self.widest.push((planes, bits, reversible, level)),
         }
     }
 
@@ -133,8 +133,8 @@ impl Tally {
         self.extra_ht_sets += other.extra_ht_sets;
         self.code_blocks_inexact += other.code_blocks_inexact;
         self.multi |= other.multi;
-        for &(planes, reversible, level) in &other.widest {
-            self.widen(planes, reversible, level);
+        for &(planes, bits, reversible, level) in &other.widest {
+            self.widen(planes, bits, reversible, level);
         }
         other.clear();
     }
@@ -481,9 +481,14 @@ impl Sweep<'_> {
             reversible: lane.reversible,
             tile: self.t,
         };
-        let bits = self
-            .bound
-            .map(|b| block::bound_planes(u32::from(b), lane.reversible, lane.level));
+        // T.803's count of the bit-planes from Mb, and the bits 8.7.3
+        // allows a magnitude, which lies within the planes below the zero
+        // bit-planes.
+        let bits = self.bound.map(|b| {
+            let (b, rev, level) = (u32::from(b), lane.reversible, lane.level);
+            block::bound_planes(b, rev, level)
+                .min(blk.zero_planes + block::bound_bits(b, rev, level))
+        });
         let (o, stats) = block::transcode(
             &blk,
             self.data,

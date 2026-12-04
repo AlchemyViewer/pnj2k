@@ -7,7 +7,7 @@ use crate::decode::Samples;
 use crate::encode::{
     BlockStyle, Layer, Markers, Profile, ProgressionChange, Roi, TileParts, Tiles,
 };
-use crate::encode::{ComponentRef, Components, ImageRef16};
+use crate::encode::{ComponentRef, Components, ImageRef16, Quantisation};
 use crate::executor::{Executor, ScopedThreads};
 use crate::jp2::Jp2Header;
 use crate::{
@@ -718,6 +718,53 @@ fn a_magnitude_bound_drops_the_fewest_passes() {
         transcode(&bytes, TranscodeParams::new().magnitude_bound(Some(7))),
         Err(Error::InvalidParameter(_))
     ));
+}
+
+/// T.803's count of bit-planes lets an irreversible subband's cleanup
+/// magnitudes have one bit more than 8.7.3 as printed, which a strict
+/// decode holds them to: a fine step with no guard bit to spare puts
+/// magnitudes in their subband's top bit-plane, and the B declared, or
+/// the passes a bound drops, keep them to both.
+#[test]
+fn magnitudes_in_a_subbands_top_bit_plane_keep_to_the_bound_declared() {
+    let (w, h) = (128u32, 96u32);
+    let px: Vec<u16> = (0..w * h)
+        .map(|i| {
+            if (i % w + i / w) % 2 == 0 {
+                u16::MAX
+            } else {
+                0
+            }
+        })
+        .collect();
+    let image = ImageRef16::new(&px, w, h, w as usize, 1).precision(16);
+    let strict = |data: &[u8]| {
+        let cs = Codestream::parse(data, Mode::Strict).unwrap();
+        Decoder::new()
+            .decode_planes(&cs, data, &DecodeRequest::new())
+            .unwrap();
+    };
+    for levels in [0, 1, 3] {
+        let params = EncodeParams::builder()
+            .reversible(false)
+            .levels(levels)
+            .quantisation(Quantisation::new().guard_bits(0).step(2f64.powi(-16)))
+            .build()
+            .unwrap();
+        let bytes = Encoder::new(params).encode16(&image).unwrap();
+        let (free, report) = transcode(&bytes, TranscodeParams::new()).unwrap();
+        assert_eq!(report.passes_dropped, 0, "{levels} levels");
+        assert_eq!(planes(&free, 1), planes(&bytes, 1), "{levels} levels");
+        strict(&free);
+
+        let b = report.magnitude_bound - 1;
+        assert!((8..27).contains(&b), "{levels} levels: B {b}");
+        let (bounded, report) =
+            transcode(&bytes, TranscodeParams::new().magnitude_bound(Some(b))).unwrap();
+        assert!(report.passes_dropped > 0, "{levels} levels");
+        assert_eq!(report.magnitude_bound, b, "{levels} levels");
+        strict(&bounded);
+    }
 }
 
 /// A prefix gives the layers it holds whole, as a decode of it does.

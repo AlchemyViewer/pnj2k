@@ -103,6 +103,10 @@ impl TranscodeParams {
     /// to it, as T.803's HTJ2K codestreams count them: `b` of them in a
     /// subband of the reversible wavelet, and `b` and the subband's
     /// decomposition level of the irreversible, 31 at most where `b` is.
+    /// Its magnitudes, which lie within the bit-planes below its block's
+    /// zero bit-planes, are held to 8.7.3's bound as printed besides,
+    /// which allows the irreversible one bit fewer: the two differ only
+    /// where a magnitude reaches its subband's top bit-plane.
     /// `b` lies from 8 to 74; between the values Ccap15 can say (8 to 27,
     /// then 31 to 71 in fours, and 74), it is taken down to the one below.
     #[must_use]
@@ -144,7 +148,8 @@ pub struct TranscodeReport {
     /// input's; 0 where every layer decodes as the input's does.
     pub code_blocks_inexact: u64,
     /// The MAGB parameter B that CAP gives (T.814 8.7.3): the least that
-    /// holds every HT cleanup pass written.
+    /// holds every HT cleanup pass written, as
+    /// [`TranscodeParams::magnitude_bound`] holds them.
     pub magnitude_bound: u8,
 }
 
@@ -631,12 +636,15 @@ impl Transcoder {
         // CAP's Ccap15 (T.814 Table A.2): every code-block HT (bits 15
         // and 14 clear), more than one set to a block, an RGN marker
         // segment, functional marker segments in tile-part headers, the
-        // irreversible wavelet under HT code-blocks, and B.
+        // irreversible wavelet under HT code-blocks, and B: the least that
+        // holds every cleanup pass to T.803's count of bit-planes and its
+        // magnitudes to 8.7.3's bound.
         let p = MAGNITUDE_BOUNDS
             .iter()
             .position(|&b| {
-                tally.widest.iter().all(|&(planes, rev, level)| {
+                tally.widest.iter().all(|&(planes, bits, rev, level)| {
                     planes <= block::bound_planes(b.into(), rev, level)
+                        && bits <= block::bound_bits(b.into(), rev, level)
                 })
             })
             .unwrap_or(31);

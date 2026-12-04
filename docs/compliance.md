@@ -416,11 +416,19 @@ those codestreams bound them: by the bit-planes from a subband's Mb down
 to a cleanup pass, S_blk + 1, within B for the reversible wavelet and
 within B and the subband's decomposition level, 31 at most, for the
 irreversible. 8.7.3 as printed gives the irreversible one fewer, and
-bounds the magnitudes' values rather than their bit-planes; the encoder
-declares its own codestreams' B by the stricter count, and a strict
-decode holds a codestream's magnitudes to 8.7.3 as printed, which a
-transcode fails only where a magnitude of an irreversible subband
-reaches the subband's top bit-plane, a guard bit's. With that reading
+bounds the magnitudes' values rather than their bit-planes, which a
+strict decode holds a codestream's magnitudes to, as the encoder
+declares its own codestreams' B. A transcode holds its cleanup passes to
+both: the bit-planes from Mb to T.803's count, and the magnitudes, which
+lie within the bit-planes below the block's zero bit-planes, to 8.7.3
+as printed. The two differ only where a magnitude of an irreversible
+subband reaches the subband's top bit-plane, a guard bit's, which no
+T.803 stream's does; there the transcode declares the next B or, held
+to a bound, drops that block's pass.
+`magnitudes_in_a_subbands_top_bit_plane_keep_to_the_bound_declared`
+encodes a 16-bit checkerboard at a step of a code value with no guard
+bit to spare, at 0, 1 and 3 levels, and decodes its transcodes strictly,
+unbounded and held to a B one less. With T.803's count
 `the_committees_transcodings_are_made_again` makes each of the 37
 BSETs of HT code-blocks alone again from its Part 1 stream at its MAGB,
 dropping the passes it dropped, and decodes it to the samples the
