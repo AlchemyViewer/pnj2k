@@ -554,6 +554,7 @@ fn decode(
         orient: blk.orient,
         style: blk.style,
         planes: blk.planes,
+        top: blk.planes + blk.zero_planes,
         contributions,
         strict: None,
     };

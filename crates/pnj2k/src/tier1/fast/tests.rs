@@ -385,6 +385,7 @@ fn check_block(
         orient,
         style: 0,
         planes,
+        top: planes,
         contributions: &contributions,
         strict: None,
     };
@@ -589,6 +590,7 @@ fn a_decoder_reused_on_a_smaller_block_starts_clean() {
         orient: Orient::Hh,
         style: 0,
         planes: 14,
+        top: 14,
         contributions,
         strict: None,
     };
@@ -767,6 +769,7 @@ fn check_bypass(
         orient,
         style,
         planes,
+        top: planes,
         contributions,
         strict: None,
     };
@@ -945,6 +948,7 @@ fn every_way_decodes_what_the_reference_coded() {
                     orient,
                     style,
                     planes,
+                    top: planes,
                     contributions: &contributions,
                     strict: None,
                 };

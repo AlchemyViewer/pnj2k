@@ -114,6 +114,9 @@ impl Set<'_> {
             orient: Orient::Hh,
             style,
             planes: self.planes,
+            // The reference knows no Mb: a sub-band whose bit-planes hold
+            // any magnitude, which leaves damage to what a decoder holds.
+            top: u32::MAX / 2,
             contributions: &given,
             strict: None,
         };

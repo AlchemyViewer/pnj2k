@@ -298,10 +298,12 @@ codestream that holds several, the most precise. Strict mode holds every
 HT segment of those layers, of the set taken and of those it supersedes,
 to the rules 7.1.1 and B.3 give a segment, and the MagSgn and SigProp
 bytes it reads to the stuffing of 7.1.2 and 7.1.5
-([behaviour.md](behaviour.md)). It holds the cleanup magnitudes of the
-set decoded to the bit-planes 7.6 gives them, none above the sub-band's
-Mb and region-of-interest shift together, and to the MAGBP set the CAP
-marker segment declares (A.3.7), 8.7.3 as printed: below 2^B, and under
+([behaviour.md](behaviour.md)). Either mode holds the cleanup
+magnitudes of the set decoded to the bit-planes 7.6 gives them, none
+above the sub-band's Mb and region-of-interest shift together, and takes
+a set whose magnitudes reach above them for damage. Strict mode holds
+them to the MAGBP set the CAP marker segment declares (A.3.7), 8.7.3 as
+printed: below 2^B, and under
 the irreversible wavelet below 2^min(31, B + nb - 1), nb the sub-band's
 decomposition level, where B is 31 or less. It holds each quad whose
 exponent bound U_q lies above its predictor to the largest exponent of
@@ -310,12 +312,15 @@ Lenient mode, whose decode these do not change, does not look for them.
 `an_exponent_bound_past_every_exponent_is_a_fault_of_a_strict_decode`,
 in `crates/pnj2k/src/encoder/ht/tests.rs`, codes quads whose bound
 passes them and holds both block decoders to the fault.
-`an_ht_magnitude_past_mb_fails_strict_mode` and
+`an_ht_magnitude_past_mb_is_damage` and
 `an_ht_magnitude_past_the_magnitude_bound_fails_strict_mode`, in
 `crates/pnj2k/src/decoder/tests.rs`, decode codestreams whose QCD gives
 a bit-plane too few or whose Ccap15 a bound too low, the second under
-both wavelets, in both modes, and
-`a_cleanup_magnitude_past_mb_is_a_fault_of_a_strict_decode` and
+both wavelets, in both modes;
+`ht_magnitudes_past_their_bands_bit_planes_are_damage`, in
+`crates/pnj2k/src/transform/tests.rs`, decodes ones whose magnitudes
+would take the 32-bit 5/3 past 32 bits; and
+`a_cleanup_magnitude_past_mb_is_damage` and
 `a_cleanup_magnitude_past_magb_is_a_fault_of_a_strict_decode`,
 in `crates/pnj2k/src/tier1/ht/tests.rs`, hold both block decoders to
 them. Every T.803 HTJ2K codestream, BSET, HiFi and JPH, keeps its

@@ -250,9 +250,10 @@ fn the_set_before_one_is_found() {
 /// bit-planes an HT set skips (S_blk = P + P0 + S_skip, B.3) and gives
 /// them the magnitude's high bits (7.6), as T.803's HTJ2K codestreams
 /// have them. A block's last cleanup pass, taken as the first set of a
-/// block of fewer bit-planes, decodes to the magnitudes it codes, by both
-/// decoders and with no fault; only one that reaches past the 62
-/// bit-planes a decoder holds is damage.
+/// block of fewer bit-planes, of a sub-band whose bit-planes hold the
+/// magnitudes, decodes to the magnitudes it codes, by both decoders and
+/// with no fault; only one that reaches past the 62 bit-planes a decoder
+/// holds is damage.
 #[test]
 fn a_cleanup_magnitude_may_reach_into_the_zero_bit_planes() {
     let (w, h) = (16, 12);
@@ -271,6 +272,8 @@ fn a_cleanup_magnitude_may_reach_into_the_zero_bit_planes() {
             orient: Orient::Hh,
             style: block_style::HT,
             planes: block,
+            // Twelve bits of magnitude from the block's top bit-plane.
+            top: block + 11,
             contributions: &given,
             strict: None,
         };
@@ -299,13 +302,14 @@ fn a_cleanup_magnitude_may_reach_into_the_zero_bit_planes() {
 }
 
 /// A cleanup pass's magnitudes reach no higher than the sub-band's Mb and
-/// its region-of-interest shift (T.814 7.6): a strict decode finds one
-/// that does a fault of the block, through both decoders, and decodes the
-/// block as a lenient one does, which does not look. The specialised
-/// decoder leaves such a block to the generic one. Here twelve bits of
-/// magnitude reach up from the block's top bit-plane, the pass's.
+/// its region-of-interest shift (T.814 7.6): a set whose magnitudes do is
+/// damaged, through both decoders, in a lenient decode and a strict one,
+/// and with no set before it leaves the block's coefficients all zero.
+/// The specialised decoder leaves such a block to the generic one. Here
+/// twelve bits of magnitude reach up from the block's top bit-plane, the
+/// pass's.
 #[test]
-fn a_cleanup_magnitude_past_mb_is_a_fault_of_a_strict_decode() {
+fn a_cleanup_magnitude_past_mb_is_damage() {
     let (w, h) = (16, 12);
     let mut data = samples(&mut Rng(7), w, h, 12, 1);
     data[0] = 0xFFF;
@@ -316,37 +320,41 @@ fn a_cleanup_magnitude_past_mb_is_a_fault_of_a_strict_decode() {
     let given = contributions(&[(last[1], 1, true)]);
     let (mut decoder, mut generic) = (Decoder::default(), Decoder::default());
     for block in [1, 2, 11, 12, 18, 19, 29, 30, 51] {
-        let blk = |strict| Block {
+        let blk = |top, strict| Block {
             width: w as u32,
             height: h as u32,
             orient: Orient::Hh,
             style: block_style::HT,
             planes: block,
+            top,
             contributions: &given,
             strict,
         };
-        let (faults, lenient, fast) = decode_both(&mut decoder, &mut generic, segment, &blk(None));
+        // Of a sub-band whose bit-planes hold every magnitude.
+        let whole = blk(block + 11, None);
+        let (faults, held, fast) = decode_both(&mut decoder, &mut generic, segment, &whole);
         assert_eq!(faults, Faults::default(), "a block of {block} bit-planes");
+        assert!(held.iter().any(|&(m, _)| m != 0));
         // Mb and the shift together, from the block's own bit-planes up.
         for top in block..block + 14 {
-            let at = format!("a block of {block} bit-planes, of {top} in its sub-band");
-            let (faults, got, strict_fast) = decode_both(
-                &mut decoder,
-                &mut generic,
-                segment,
-                &blk(Some(Strict {
-                    top,
-                    magb: u32::MAX,
-                })),
-            );
-            let past = top < block + 11;
-            let irregular = Faults {
-                irregular: past,
-                ..Faults::default()
-            };
-            assert_eq!(faults, irregular, "{at}");
-            assert_eq!(got, lenient, "{at}");
-            assert_eq!(strict_fast, fast && !past, "{at}");
+            for strict in [None, Some(Strict { magb: u32::MAX })] {
+                let at =
+                    format!("a block of {block} bit-planes, of {top} in its sub-band, {strict:?}");
+                let (faults, got, used) =
+                    decode_both(&mut decoder, &mut generic, segment, &blk(top, strict));
+                let past = top < block + 11;
+                let damaged = Faults {
+                    damaged: past,
+                    ..Faults::default()
+                };
+                assert_eq!(faults, damaged, "{at}");
+                if past {
+                    assert!(got.iter().all(|&(m, _)| m == 0), "{at}");
+                } else {
+                    assert_eq!(got, held, "{at}");
+                }
+                assert_eq!(used, fast && !past, "{at}");
+            }
         }
     }
 }
@@ -373,16 +381,14 @@ fn a_cleanup_magnitude_past_magb_is_a_fault_of_a_strict_decode() {
             orient: Orient::Hh,
             style: block_style::HT,
             planes: block,
+            top: block + 40,
             contributions: &given,
             strict,
         };
         let (_, lenient, _) = decode_both(&mut decoder, &mut generic, segment, &blk(None));
         for magb in 8..16 {
             let at = format!("a block of {block} bit-planes, magnitudes of {magb} bits at most");
-            let strict = Strict {
-                top: block + 40,
-                magb,
-            };
+            let strict = Strict { magb };
             let (faults, got, _) =
                 decode_both(&mut decoder, &mut generic, segment, &blk(Some(strict)));
             let irregular = Faults {

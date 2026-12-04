@@ -684,12 +684,76 @@ fn one_coefficient_packet(value: i32, mb: u32) -> Vec<u8> {
     packet
 }
 
+/// The packet of a precinct holding one HT code-block of one coefficient,
+/// `value`, of a band of `mb` bit-planes: its header, then the block's one
+/// HT cleanup segment, which codes the coefficient at the block's one
+/// bit-plane and the bits of its magnitude above that in the block's zero
+/// bit-planes (T.814 7.6), as many as it has, whether or not `mb` holds
+/// them. An empty packet where `value` is 0.
+fn one_coefficient_ht_packet(value: i32, mb: u32) -> Vec<u8> {
+    use crate::codestream::block_style;
+    use crate::encoder::block::Job;
+    use crate::encoder::ht::{Coder, SET_VALUES, Sets};
+
+    let mut header = Bits::default();
+    let magnitude = value.unsigned_abs();
+    if magnitude == 0 {
+        header.bits(0, 1);
+        return header.finish();
+    }
+    let planes = 32 - magnitude.leading_zeros();
+    let data = [magnitude | u32::from(value < 0) << 31];
+    let job = Job {
+        data: &data,
+        width: 1,
+        height: 1,
+        orient: crate::tile::Orient::Ll,
+        planes,
+        passes: 3 * planes - 2,
+        reversible: true,
+        frac: 0,
+        stop: 0.0,
+        weight: 1.0,
+        style: block_style::HT,
+    };
+    let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+    Coder::default().code(
+        &job,
+        false,
+        Sets::EVERY,
+        true,
+        &mut out,
+        &mut passes,
+        &mut sets,
+    );
+    // The last set's cleanup segment, which codes every bit-plane.
+    let last = &sets[SET_VALUES * (planes as usize - 1)..][..SET_VALUES];
+    let body = &out[last[0] as usize..][..last[1] as usize];
+    // Not empty; included in this layer; mb - 1 zero bit-planes; one pass;
+    // the length, Lblock 3 plus as many bits as it needs.
+    header.bits(0b11, 2);
+    header.bits(1, mb);
+    header.bits(0, 1);
+    let len = body.len() as u32;
+    let extra = (32 - len.leading_zeros()).saturating_sub(3);
+    header.bits((1 << extra) - 1, extra);
+    header.bits(0, 1);
+    header.bits(len, 3 + extra);
+    let mut packet = header.finish();
+    packet.extend_from_slice(body);
+    packet
+}
+
 /// A 2 by 1 image of 8-bit unsigned components, reversible with one
 /// decomposition level, each component's low-pass and high-pass
 /// coefficients those `coefficients` gives it, every band of `planes`
 /// bit-planes (one guard bit, exponent `planes`): 14 is the most the 16-bit
-/// 5/3 takes, and 30 the most the 32-bit one does.
-fn two_samples(coefficients: &[(i32, i32)], planes: u8, mct: bool) -> Vec<u8> {
+/// 5/3 takes, and 27 the most the 32-bit one does at one level. Its
+/// code-blocks are HT ones where `ht` says, in an HTJ2K codestream whose
+/// magnitude bound, B 31 (T.814 A.3.7), holds magnitudes of 30 bits.
+fn two_samples(coefficients: &[(i32, i32)], planes: u8, mct: bool, ht: bool) -> Vec<u8> {
+    use crate::codestream::{RSIZ_HT, block_style, cap_body};
+
     let segment = |out: &mut Vec<u8>, code: u16, body: &[u8]| {
         out.extend_from_slice(&code.to_be_bytes());
         out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
@@ -697,7 +761,8 @@ fn two_samples(coefficients: &[(i32, i32)], planes: u8, mct: bool) -> Vec<u8> {
     };
     let n = coefficients.len() as u16;
     let mut b = vec![0xFF, 0x4F];
-    let mut siz = vec![0, 0];
+    let rsiz = if ht { RSIZ_HT } else { 0 };
+    let mut siz = rsiz.to_be_bytes().to_vec();
     for v in [2u32, 1, 0, 0, 2, 1, 0, 0] {
         siz.extend_from_slice(&v.to_be_bytes());
     }
@@ -706,9 +771,17 @@ fn two_samples(coefficients: &[(i32, i32)], planes: u8, mct: bool) -> Vec<u8> {
         siz.extend_from_slice(&[7, 1, 1]);
     }
     segment(&mut b, 0xFF51, &siz);
+    if ht {
+        segment(&mut b, 0xFF50, &cap_body(20));
+    }
     // LRCP, one layer, the colour transform or none; one level, 64 by 64
-    // code-blocks, no style, the 5/3.
-    segment(&mut b, 0xFF52, &[0, 0, 0, 1, u8::from(mct), 1, 4, 4, 0, 1]);
+    // code-blocks, HT or no style, the 5/3.
+    let style = if ht { block_style::HT } else { 0 };
+    segment(
+        &mut b,
+        0xFF52,
+        &[0, 0, 0, 1, u8::from(mct), 1, 4, 4, style, 1],
+    );
     let eps = planes << 3;
     segment(&mut b, 0xFF5C, &[1 << 5, eps, eps, eps, eps]);
     // The low-pass band's packets, then the first level's, whose HL band
@@ -717,7 +790,11 @@ fn two_samples(coefficients: &[(i32, i32)], planes: u8, mct: bool) -> Vec<u8> {
     for r in 0..2 {
         for &(low, high) in coefficients {
             let value = if r == 0 { low } else { high };
-            data.extend(one_coefficient_packet(value, planes.into()));
+            data.extend(if ht {
+                one_coefficient_ht_packet(value, planes.into())
+            } else {
+                one_coefficient_packet(value, planes.into())
+            });
         }
     }
     b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
@@ -742,6 +819,7 @@ fn two_samples(coefficients: &[(i32, i32)], planes: u8, mct: bool) -> Vec<u8> {
 fn a_16_bit_53_synthesis_past_16_bits_clamps_as_wider_samples_do() {
     two_samples_decode_to(
         14,
+        false,
         &[
             (&[(16383, -16383)], false, &[255, 255]),
             (
@@ -757,14 +835,14 @@ fn a_16_bit_53_synthesis_past_16_bits_clamps_as_wider_samples_do() {
 /// whether the colour transform joins them, and the pixels they decode to.
 type TwoSamples<'a> = (&'a [(i32, i32)], bool, &'a [u8]);
 
-/// Each case's [`two_samples`] of `planes` bit-planes decoded to pixels and
-/// to planes.
-fn two_samples_decode_to(planes: u8, cases: &[TwoSamples<'_>]) {
+/// Each case's [`two_samples`] of `planes` bit-planes, of HT code-blocks
+/// where `ht` says, decoded to pixels and to planes.
+fn two_samples_decode_to(planes: u8, ht: bool, cases: &[TwoSamples<'_>]) {
     use crate::decode::Samples;
     use crate::{Codestream, DecodeRequest, Decoder, Mode};
 
     for &(coefficients, mct, want) in cases {
-        let data = two_samples(coefficients, planes, mct);
+        let data = two_samples(coefficients, planes, mct, ht);
         let cs = Codestream::parse(&data, Mode::Strict).unwrap();
         let mut decoder = Decoder::new();
         let image = decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
@@ -818,6 +896,7 @@ fn coefficients_of_up_to_30_bit_planes_decode_as_the_exact_53_clamps_them() {
         let m = (1 << planes) - 1;
         two_samples_decode_to(
             planes,
+            false,
             &[
                 (&[(m, -m)], false, &[255, 255]),
                 (&[(-m, m)], false, &[0, 0]),
@@ -829,5 +908,57 @@ fn coefficients_of_up_to_30_bit_planes_decode_as_the_exact_53_clamps_them() {
                 (&[(m, -m), (-m, m), (-m, m)], true, &[255; 6]),
             ],
         );
+    }
+}
+
+/// An HT code-block's cleanup pass may code a magnitude of more bits than
+/// its band's Mb, which T.814 7.6 gives no place and Part 1's passes cannot
+/// code. Of an 8-bit component and 27 bit-planes, which the 32-bit 5/3
+/// takes at one level, coefficients of 30 bits take its synthesis past 32
+/// bits, as those of 30 bit-planes do (see
+/// [`coefficients_of_up_to_30_bit_planes_decode_as_the_exact_53_clamps_them`]).
+/// Such a block is damaged: a lenient decode reports it and takes its
+/// coefficients as zeros, and a strict one refuses it. The 32-bit 5/3 took
+/// the 30 bits as they read, and wrapped: the first image came out 255, 0.
+/// Of 27 bits, HT code-blocks decode as Part 1's, to the exact samples
+/// clamped.
+#[test]
+fn ht_magnitudes_past_their_bands_bit_planes_are_damage() {
+    use crate::{Codestream, DecodeRequest, Decoder, Error, Mode, Warning};
+
+    let m = (1 << 27) - 1;
+    two_samples_decode_to(
+        27,
+        true,
+        &[
+            (&[(m, -m)], false, &[255, 255]),
+            (&[(-m, m)], false, &[0, 0]),
+            (
+                &[(0, 0), (m, -m), (m, -m)],
+                true,
+                &[255, 0, 255, 255, 0, 255],
+            ),
+            (&[(m, -m), (-m, m), (-m, m)], true, &[255; 6]),
+        ],
+    );
+    let m = (1 << 30) - 1;
+    let damaged = Warning::BadHtCodeBlock { tile: 0 };
+    for (coefficients, mct) in [
+        (&[(m, -m)][..], false),
+        (&[(-m, m)], false),
+        (&[(m, -m), (-m, m), (-m, m)], true),
+    ] {
+        let data = two_samples(coefficients, 27, mct, true);
+        let case = format!("{coefficients:?}, colour transform {mct}");
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let image = Decoder::new()
+            .decode(&cs, &data, &DecodeRequest::new())
+            .unwrap();
+        let pixels = 2 * coefficients.len();
+        assert_eq!(image.as_u8(), Some(&[128; 6][..pixels]), "{case}");
+        assert_eq!(image.warnings(), std::slice::from_ref(&damaged), "{case}");
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        let strict = Decoder::new().decode(&cs, &data, &DecodeRequest::new());
+        assert_eq!(strict.err(), Some(Error::Strict(damaged.clone())), "{case}");
     }
 }

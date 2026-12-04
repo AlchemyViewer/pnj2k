@@ -211,17 +211,20 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
                 planes - set,
             ));
         }
-        for (contributions, planes) in given {
+        for (contributions, coded) in given {
             let block = Block {
                 width: w as u32,
                 height: h as u32,
                 orient: Orient::Hh,
                 style,
-                planes,
+                planes: coded,
+                // The bit-planes of the whole block: those of the sets
+                // left out are zero bit-planes.
+                top: planes,
                 contributions: &contributions,
                 strict: None,
             };
-            let fast = ht::goes_fast(block.width, block.height, planes);
+            let fast = ht::goes_fast(block.width, block.height, coded);
             room.add_ht(block.width, block.height, 0, 0, fast);
             let faults = decoder.decode(&out, &block);
             assert_eq!(faults, Faults::default(), "cut {cut} of {w}x{h}");
@@ -380,7 +383,7 @@ fn damaged_segments_decode_to_zeros() {
     let len = whole.len();
     let suffix = 16 * usize::from(whole[len - 1]) + usize::from(whole[len - 2] & 15);
     let mut decoder = Decoder::default();
-    let mut decode = |bytes: &[u8], passes: u16, planes: u32| {
+    let mut decode = |bytes: &[u8], passes: u16, coded: u32| {
         let contributions = [contribution(0, bytes.len() as u32, passes)];
         let faults = decoder.decode(
             bytes,
@@ -389,7 +392,8 @@ fn damaged_segments_decode_to_zeros() {
                 height: h as u32,
                 orient: Orient::Ll,
                 style: block_style::HT,
-                planes,
+                planes: coded,
+                top: planes,
                 contributions: &contributions,
                 strict: None,
             },
@@ -464,6 +468,7 @@ fn segments_that_break_a_rule_decode_and_are_reported() {
             orient: Orient::Ll,
             style: block_style::HT,
             planes,
+            top: planes,
             contributions,
             strict: None,
         };
@@ -653,6 +658,7 @@ fn a_stuffed_bit_set_in_the_magsgn_bit_stream_is_reported() {
             orient: Orient::Ll,
             style: block_style::HT,
             planes,
+            top: planes,
             contributions: &contributions,
             strict: None,
         };
@@ -725,6 +731,8 @@ fn specialised_as_generic(level: Level) {
             &mut passes,
             &mut sets,
         );
+        // The bits of the widest magnitude.
+        let widest = planes;
         for round in 0..200 {
             let mut bytes = whole.clone();
             // The first rounds leave the segment whole.
@@ -748,6 +756,14 @@ fn specialised_as_generic(level: Level) {
             // The cleanup pass at the block's lowest bit-plane, or above
             // it, where its magnitudes may be wider than the block's.
             let planes = 1 + rng.below(if round % 3 == 0 { 31 } else { 1 }) as u32;
+            // Mb past any magnitude's bits in the first rounds, and in the
+            // rest from two bits short of the widest magnitude's, above the
+            // block's top bit-plane, to ten past them.
+            let top = if round < 20 {
+                u32::MAX / 2
+            } else {
+                (planes + widest + (round % 13) as u32).saturating_sub(3)
+            };
             let contributions = [contribution(0, bytes.len() as u32, 1)];
             let block = Block {
                 width: w as u32,
@@ -755,6 +771,7 @@ fn specialised_as_generic(level: Level) {
                 orient: Orient::Ll,
                 style: block_style::HT,
                 planes,
+                top,
                 contributions: &contributions,
                 strict: None,
             };
@@ -774,18 +791,8 @@ fn specialised_as_generic(level: Level) {
             // same faults in, among them those the first rounds' sets,
             // whole, are free of; its coefficients are a lenient one's.
             let lenient = coefficients(&decoder, w, h);
-            // Mb past any magnitude's bits in the first rounds, and in the
-            // rest at most twelve bit-planes above the block's.
-            let top = if round < 20 {
-                u32::MAX / 2
-            } else {
-                planes + (round % 13) as u32
-            };
             let strict = Block {
-                strict: Some(Strict {
-                    top,
-                    magb: u32::MAX,
-                }),
+                strict: Some(Strict { magb: u32::MAX }),
                 ..block
             };
             let strict_faults = decoder.decode(&bytes, &strict);
@@ -875,6 +882,7 @@ fn refined_as_generic(level: Level) {
                 orient: Orient::Ll,
                 style,
                 planes,
+                top: planes,
                 contributions: &contributions,
                 strict: None,
             };
@@ -1189,6 +1197,7 @@ fn a_damaged_set_gives_way_to_the_one_before() {
                 orient: Orient::Ll,
                 style: block_style::HT,
                 planes,
+                top: planes,
                 contributions,
                 strict: None,
             },
@@ -1268,6 +1277,7 @@ fn blocks_of_more_than_62_planes_keep_the_top_62() {
                 orient: Orient::Ll,
                 style: block_style::HT,
                 planes,
+                top: planes,
                 contributions: &given,
                 strict: None,
             },
@@ -1458,19 +1468,14 @@ fn an_exponent_bound_past_every_exponent_is_a_fault_of_a_strict_decode() {
                 m => (2 * m as u64 + 1, negative),
             })
             .collect();
-        for strict in [
-            None,
-            Some(Strict {
-                top: planes,
-                magb: u32::MAX,
-            }),
-        ] {
+        for strict in [None, Some(Strict { magb: u32::MAX })] {
             let block = Block {
                 width: 2,
                 height: h as u32,
                 orient: Orient::Ll,
                 style: block_style::HT,
                 planes,
+                top: planes,
                 contributions: &given,
                 strict,
             };
@@ -1514,7 +1519,8 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
     let segment = wide_cleanup(&samples);
     let (w, h, planes) = (2, 8, 80);
     let mut decoder = Decoder::default();
-    let mut decode = |bytes: &[u8], strict| {
+    // Of a block of the sub-band's Mb and shift `top`.
+    let mut decode = |bytes: &[u8], top, strict| {
         let given = [contribution(
             0,
             bytes.len() as u32,
@@ -1528,6 +1534,7 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
                 orient: Orient::Ll,
                 style: block_style::HT,
                 planes,
+                top,
                 contributions: &given,
                 strict,
             },
@@ -1549,43 +1556,42 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
             }
         })
         .collect();
-    assert_eq!(
-        decode(&segment, None),
-        (Faults::default(), 18, expected.clone())
-    );
-    // A strict decode finds a magnitude past the sub-band's Mb and its
-    // region-of-interest shift a fault, the block decoded as any: the
-    // widest has 80 bits.
+    let strict = Some(Strict { magb: u32::MAX });
+    // A magnitude past the sub-band's Mb and its region-of-interest shift
+    // is damage, in a strict decode as in a lenient one: the widest has 80
+    // bits.
+    let damaged = Faults {
+        damaged: true,
+        ..Faults::default()
+    };
+    for mode in [None, strict] {
+        assert_eq!(
+            decode(&segment, 80, mode),
+            (Faults::default(), 18, expected.clone())
+        );
+        assert_eq!(
+            decode(&segment, 79, mode),
+            (damaged, 18, vec![(0, false); w * h])
+        );
+    }
+    // A strict decode holds its quads' exponent bounds to the largest of
+    // their exponents: here those that a codeword allows raised one above
+    // their own.
     let irregular = Faults {
         irregular: true,
         ..Faults::default()
     };
-    let strict = |top| {
-        Some(Strict {
-            top,
-            magb: u32::MAX,
-        })
-    };
-    assert_eq!(
-        decode(&segment, strict(80)),
-        (Faults::default(), 18, expected.clone())
-    );
-    assert_eq!(
-        decode(&segment, strict(79)),
-        (irregular, 18, expected.clone())
-    );
-    // And its quads' exponent bounds to the largest of their exponents:
-    // here those that a codeword allows raised one above their own.
     let (raised, which) = raised_cleanup(&samples, &[1; 4]);
     assert!(which.contains(&true));
     assert_eq!(
-        decode(&raised, None),
+        decode(&raised, 80, None),
         (Faults::default(), 18, expected.clone())
     );
-    assert_eq!(decode(&raised, strict(80)), (irregular, 18, expected));
-    // A magnitude that reaches past the 62 bit-planes kept is damage.
+    assert_eq!(decode(&raised, 80, strict), (irregular, 18, expected));
+    // A magnitude that reaches past the 62 bit-planes kept is damage, in a
+    // sub-band whose bit-planes hold it.
     let over = wide_cleanup(&[(1 << 80, false), (1, false), (1, true), (2, false)]);
-    let (faults, _, zeros) = decode(&over, None);
+    let (faults, _, zeros) = decode(&over, 81, None);
     assert!(faults.damaged);
     assert!(zeros.iter().all(|&(m, _)| m == 0));
 }

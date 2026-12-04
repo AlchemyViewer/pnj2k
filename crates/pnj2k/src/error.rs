@@ -426,8 +426,10 @@ pub enum Warning {
     /// end with a cleanup pass. T.814 gives such data no meaning, and the
     /// code-block's coefficients are all zero. So are they where a
     /// magnitude reaches past the 62 bit-planes a decoder holds of a
-    /// code-block. One that reaches into its zero bit-planes is no damage:
-    /// T.814 7.6 gives those planes an HT set's magnitude bits.
+    /// code-block, or has a bit above its sub-band's Mb and
+    /// region-of-interest shift, which 7.6 gives no place. One that
+    /// reaches into its zero bit-planes is no damage: T.814 7.6 gives
+    /// those planes an HT set's magnitude bits.
     ///
     /// Or it breaks a rule of T.814 that leaves it decodable, and is
     /// decoded all the same: a refinement segment of 2047 bytes or more,
@@ -437,10 +439,9 @@ pub enum Warning {
     /// 7.1.5); or a refinement segment that holds bytes in an HT set whose
     /// cleanup segment holds none (B.3). An HT set that the one decoded
     /// supersedes is held to 7.1.1's rules too. A strict decode looks
-    /// further, where a lenient one does not: at a cleanup magnitude with a
-    /// bit above its sub-band's Mb and region-of-interest shift, which 7.6
-    /// gives no place, or past the bound of the MAGBP set the codestream's
-    /// CAP marker segment declares (A.3.7, 8.7.3); and at a quad whose
+    /// further, where a lenient one does not: at a cleanup magnitude past
+    /// the bound of the MAGBP set the codestream's CAP marker segment
+    /// declares (A.3.7, 8.7.3); and at a quad whose
     /// exponent bound lies above its predictor and above every exponent of
     /// its samples, where 7.3.2 has it the largest and 7.3.7 its residual
     /// the least that holds them.

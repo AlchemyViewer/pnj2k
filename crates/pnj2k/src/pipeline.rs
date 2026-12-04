@@ -627,8 +627,10 @@ fn decode_gathered(
         orient: band.orient,
         style: cb.style(style),
         planes,
+        // The zero bit-planes and those coded: Mb and the shift.
+        top: planes + u32::from(cb.zero_planes),
         contributions: gather,
-        strict: strict(input, band, cb, planes),
+        strict: strict(input, band),
     };
     let mut faults = t1.decode(input.data, &blk);
     #[cfg(test)]
@@ -681,19 +683,19 @@ fn decode_as_part1(
         orient: band.orient,
         style: part1_style(style),
         planes,
+        // The zero bit-planes and those coded: Mb and the shift.
+        top: planes + u32::from(cb.zero_planes),
         contributions: gather,
-        strict: strict(input, band, cb, planes),
+        strict: strict(input, band),
     };
     t1.decode_generic(input.data, &blk)
 }
 
-/// What a decode of `input` holds code-block `cb` of `band`, of `planes`
-/// bit-planes, to beyond decoding it, where the decode is strict.
+/// What a decode of `input` holds a code-block of `band` to beyond
+/// decoding it, where the decode is strict.
 #[inline]
-fn strict(input: &Input<'_>, band: &Band, cb: &CodeBlock, planes: u32) -> Option<tier1::Strict> {
+fn strict(input: &Input<'_>, band: &Band) -> Option<tier1::Strict> {
     input.strict.then(|| tier1::Strict {
-        // The zero bit-planes and those coded: Mb and the shift.
-        top: planes + u32::from(cb.zero_planes),
         magb: input
             .tile
             .magnitude_bound

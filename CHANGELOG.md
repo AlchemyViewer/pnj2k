@@ -170,9 +170,9 @@ as written.
   where it wrapped and sent a sample to the opposite end of the range
   from the exact transform's. A component of up to 16 bits with up to six
   guard bits and no region of interest keeps the path at any number of
-  levels; one of more planes goes to the 64-bit one, which is exact. An HT
-  code-block's cleanup pass can still give magnitudes past its
-  bit-planes, which this does not bound.
+  levels; one of more planes goes to the 64-bit one, which is exact. No
+  code-block's coefficients pass its sub-band's bit-planes: an HT set
+  whose cleanup magnitudes do is damaged (below).
 - A code-block's length written in more than 32 bits, which T.800
   B.10.7.1 allows (its NOTE 2: any number of bits), is read as high bits
   that are zero and a 32-bit value, with Lblock held to 16 bits; a set
@@ -373,11 +373,13 @@ as written.
   data gets wrong, the latter also HT segments that break a rule of
   T.814 7.1.1, 7.1.2, 7.1.5 or B.3 that leaves them decodable, in the HT
   set decoded or in one it supersedes, which are decoded all the same,
-  and, which strict mode alone looks for, cleanup magnitudes with a bit
-  above the sub-band's Mb and region-of-interest shift (7.6) or past the
-  bound of the MAGBP set Ccap15 declares (A.3.7, 8.7.3), and quads whose
-  exponent bound passes its predictor and every exponent of their
-  samples (7.3.2, 7.3.7),
+  cleanup magnitudes with a bit above the sub-band's Mb and
+  region-of-interest shift, which 7.6 gives no place, as damage in
+  either mode, so that no coefficient passes the bit-planes a component's
+  samples are sized by, and, which strict mode alone looks for, cleanup
+  magnitudes past the bound of the MAGBP set Ccap15 declares (A.3.7,
+  8.7.3), and quads whose exponent bound passes its predictor and every
+  exponent of their samples (7.3.2, 7.3.7),
   and `Warning::HtRestriction` an RGN shift past the 37 T.814 A.5 allows
   an HTJ2K codestream; strict mode fails on each. An
   HT code-block of up to 64x64 samples and 29 bit-planes is decoded with

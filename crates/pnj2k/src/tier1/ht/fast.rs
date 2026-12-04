@@ -5,9 +5,9 @@
 //! half bit and its sign in the top bit, which the transform takes a row
 //! at a time. It gives what the generic decoder gives or nothing: whatever
 //! it does not take (damage, a magnitude wider than its rows hold or than
-//! a strict decode allows, a quad whose samples take more than
-//! [`MAX_BOUND`] bits) it leaves to that decoder, which reads the segment
-//! again.
+//! its sub-band or a strict decode allows, a quad whose samples take more
+//! than [`MAX_BOUND`] bits) it leaves to that decoder, which reads the
+//! segment again.
 //!
 //! Two of the pass's three bit-streams have bits stuffed into them, which
 //! a reader must look for at every byte. Both are unstuffed before they
@@ -186,16 +186,16 @@ const fn residuals() -> [u32; 320] {
 /// cleanup segment `d[..len]` and the `passes` after it, whose segment
 /// lies where [`after`] says, in the bytes [`room`] counts. The
 /// samples go to `rows`, the block's `w` by `h` row after row, with
-/// `quads` to hold a word for each quad. In a strict decode, where
-/// `strict` gives the most bits a cleanup magnitude may have, it leaves a
-/// block of a wider one to the generic decoder, which finds it a fault.
-/// Gives whether it did, and where it did, whether the set breaks a rule
-/// of T.814 that leaves it decodable: 0xFF at the cleanup segment's byte
-/// Pcup-1 (7.1.1), or a byte after one of 0xFF whose stuffed bit is set
-/// that the MagSgn or SigProp bit-stream takes bits from (7.1.2, 7.1.5);
-/// or in a strict decode, a quad whose exponent bound passes its
-/// predictor and every exponent of its samples ([`bounds_reached`]).
-/// Where it did not, the rows hold nothing of use.
+/// `quads` to hold a word for each quad. Of `(widest, strict)`, `widest`
+/// gives the most bits a cleanup magnitude may have, and it leaves a block
+/// of a wider one to the generic decoder, which finds it damage, or in a
+/// `strict` decode a fault. Gives whether it did, and where it did,
+/// whether the set breaks a rule of T.814 that leaves it decodable: 0xFF
+/// at the cleanup segment's byte Pcup-1 (7.1.1), or a byte after one of
+/// 0xFF whose stuffed bit is set that the MagSgn or SigProp bit-stream
+/// takes bits from (7.1.2, 7.1.5); or in a strict decode, a quad whose
+/// exponent bound passes its predictor and every exponent of its samples
+/// ([`bounds_reached`]). Where it did not, the rows hold nothing of use.
 #[expect(
     clippy::too_many_arguments,
     reason = "a block's buffers, its segments and its shape, from one caller"
@@ -210,9 +210,9 @@ pub(super) fn decode(
     w: usize,
     h: usize,
     plane: u32,
-    strict: Option<u32>,
+    most: (u32, bool),
 ) -> Option<bool> {
-    dispatch!(level, simd => decode_at(simd, rows, quads, d, len, passes, w, h, plane, strict))
+    dispatch!(level, simd => decode_at(simd, rows, quads, d, len, passes, w, h, plane, most))
 }
 
 #[expect(
@@ -230,7 +230,7 @@ fn decode_at<S: Simd>(
     w: usize,
     h: usize,
     plane: u32,
-    strict: Option<u32>,
+    (widest, strict): (u32, bool),
 ) -> Option<bool> {
     if w > SIDE || h > SIDE || d.len() < room(len, passes.len) {
         return None;
@@ -275,7 +275,6 @@ fn decode_at<S: Simd>(
     }
     // The MagSgn bit-stream (T.814 7.1.2), where the VLC bit-stream was.
     let (limit, bits, unstuffed_at) = unstuff_forward(&d[..prefix], true, unstuffed);
-    let widest = strict.unwrap_or(u32::MAX);
     let used = second_sweep(simd, rows, quads, unstuffed, limit, w, h, plane, widest)
         .filter(|&used| used <= bits)?;
     // A byte of 0xFF last before the suffix, which an encoder drops (T.814
@@ -283,7 +282,7 @@ fn decode_at<S: Simd>(
     let mut irregular = prefix > 0 && d[prefix - 1] == 0xFF || used > unstuffed_at;
     // The quads' bounds, which a strict decode alone looks at, before the
     // refinement passes change the rows.
-    if strict.is_some() {
+    if strict {
         irregular |= !bounds_reached(rows, quads, w, h, plane);
     }
     if passes.passes > 0 {
@@ -710,8 +709,8 @@ fn second_sweep<S: Simd>(
 ) -> Option<usize> {
     let qw = w.div_ceil(2);
     // The bits of twice a magnitude and one, from which none may be set:
-    // past the 29 planes of a row's samples, or the bits a strict decode
-    // allows a magnitude.
+    // past the 29 planes of a row's samples, or the bits the sub-band or
+    // a strict decode allows a magnitude.
     let cap = (30 - plane).min(widest.saturating_add(1));
     let d = &d[..limit + PAD];
     // A vector of quads, a lane each: the ones of a number below 16 in

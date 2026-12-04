@@ -251,6 +251,7 @@ fn the_worked_example_decodes_to_its_coefficients() {
             orient: block.orient,
             style: 0,
             planes: block.planes,
+            top: block.planes,
             contributions: &contributions,
             strict: None,
         };
@@ -266,10 +267,7 @@ fn the_worked_example_decodes_to_its_coefficients() {
         // the generic decoder.
         let strict = Block {
             style: block_style::ERTERM,
-            strict: Some(Strict {
-                top: block.planes,
-                magb: u32::MAX,
-            }),
+            strict: Some(Strict { magb: u32::MAX }),
             ..blk
         };
         assert_eq!(d.decode(block.bytes, &strict), Faults::default());
@@ -333,6 +331,7 @@ fn vertically_causal_contexts_leave_out_the_next_stripe() {
         orient: Orient::Ll,
         style,
         planes: 3,
+        top: 3,
         contributions: &contributions,
         strict: None,
     };
@@ -383,6 +382,7 @@ fn refinement_contexts_follow_table_d4() {
         orient: Orient::Ll,
         style: 0,
         planes: 5,
+        top: 5,
         contributions: &contributions,
         strict: None,
     };
@@ -412,6 +412,7 @@ fn a_block_without_passes_is_zero() {
             orient: Orient::Ll,
             style: 0,
             planes: 8,
+            top: 8,
             contributions: &[],
             strict: None,
         },
@@ -474,7 +475,7 @@ proptest::proptest! {
         let (data, contributions) = as_tier2_gives(style, &chunks);
         let orient = [Orient::Ll, Orient::Hl, Orient::Lh, Orient::Hh][orient];
         let mut d = Decoder::default();
-        d.decode(&data, &Block { width, height, orient, style, planes, contributions: &contributions, strict: None });
+        d.decode(&data, &Block { width, height, orient, style, planes, top: planes, contributions: &contributions, strict: None });
         let decoded = planes.min(MAX_PLANES);
         proptest::prop_assert_eq!(d.dropped_planes(), planes - decoded);
         for y in 0..height as usize {
@@ -515,6 +516,7 @@ fn a_segment_of_raw_and_arithmetic_passes_fails_a_debug_build() {
                 orient: Orient::Ll,
                 style: block_style::BYPASS,
                 planes: 8,
+                top: 8,
                 contributions,
                 strict: None,
             };
@@ -554,6 +556,7 @@ fn buffers_hold_what_the_largest_block_needs() {
                 orient: Orient::Hl,
                 style,
                 planes: 6,
+                top: 6,
                 contributions: &contributions,
                 strict: None,
             };
@@ -589,6 +592,7 @@ fn buffers_hold_what_blocks_of_every_shape_need() {
             orient: Orient::Hl,
             style: 0,
             planes: 6,
+            top: 6,
             contributions: &contributions,
             strict: None,
         };
@@ -624,6 +628,7 @@ fn predictable_termination_takes_the_specialised_decoder() {
         orient: Orient::Hl,
         style,
         planes: 6,
+        top: 6,
         contributions: &contributions,
         strict: None,
     };
@@ -639,10 +644,7 @@ fn predictable_termination_takes_the_specialised_decoder() {
     }
     // But a strict decode, which checks the termination, leaves it to the
     // generic decoder, under bypass too.
-    let strict = Some(Strict {
-        top: 6,
-        magb: u32::MAX,
-    });
+    let strict = Some(Strict { magb: u32::MAX });
     for (style, fast) in [
         (0, true),
         (block_style::BYPASS, true),
@@ -703,6 +705,7 @@ fn sweep(
                 orient,
                 style,
                 planes,
+                top: planes,
                 contributions: &contributions,
                 strict: None,
             };
@@ -734,10 +737,7 @@ fn sweep(
             // A strict decode, which holds a block under predictable
             // termination to its terminations, finds none wrong.
             let strict = Block {
-                strict: Some(Strict {
-                    top: planes,
-                    magb: u32::MAX,
-                }),
+                strict: Some(Strict { magb: u32::MAX }),
                 ..blk
             };
             for generic in [false, true] {
@@ -808,19 +808,14 @@ fn a_segment_ending_otherwise_than_predictable_termination_is_a_fault() {
                 let want = predictable.after(n, planes, w * h);
                 for (coded, termination) in [(&predictable, false), (&flushed, differs)] {
                     let (data, contributions) = reference::contributions(coded, n, Some(&mut rng));
-                    for strict in [
-                        None,
-                        Some(Strict {
-                            top: planes,
-                            magb: u32::MAX,
-                        }),
-                    ] {
+                    for strict in [None, Some(Strict { magb: u32::MAX })] {
                         let blk = Block {
                             width: w as u32,
                             height: h as u32,
                             orient,
                             style,
                             planes,
+                            top: planes,
                             contributions: &contributions,
                             strict,
                         };
@@ -1009,6 +1004,7 @@ fn a_raw_segment_ending_with_ff_is_a_fault() {
                     orient,
                     style,
                     planes,
+                    top: planes,
                     contributions: &contributions,
                     strict: None,
                 };

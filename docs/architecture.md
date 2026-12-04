@@ -751,9 +751,9 @@ lossless decode 1 to 2% slower and a codestream's first bytes up to a
 fifth, the 32-bit 5/3 having no vector form and SSE2 no saturating 32-bit
 sum; a component of up to 16 bits has 18 or 19 bit-planes with one or two
 guard bits and keeps the path, and one past the bound goes to the 64-bit
-path. An HT block's cleanup pass can give magnitudes past the block's
-bit-planes, which T.814 7.6 gives no place and Tier-1 keeps, so the bound
-holds for Part 1 code-blocks alone.
+path. An HT block's cleanup pass can code magnitudes past the sub-band's
+bit-planes, which T.814 7.6 gives no place, and Tier-1 takes such a set
+for damage (`Block::top`), so that the bound holds for every code-block.
 
 A component whose precision or bit-planes exceed these paths, including
 ROI shifts, goes to `transform/mod.rs` for whole-plane synthesis, with

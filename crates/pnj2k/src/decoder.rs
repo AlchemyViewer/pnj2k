@@ -1456,9 +1456,9 @@ const REV32_PRECISION: u8 = 26;
 /// with more planes, of a deeper image or of a codestream made to pass
 /// it, goes to the 64-bit path, which takes it exactly.
 ///
-/// Part 1 code-blocks give no magnitude past their bit-planes. An HT
-/// block's cleanup pass can (T.814 7.6 gives bits above Mb no place, and
-/// [`crate::tier1::ht`] keeps them), which this limit does not bound.
+/// No code-block gives a magnitude past its sub-band's bit-planes: Part
+/// 1's passes code none, and an HT set whose cleanup pass codes one, which
+/// T.814 7.6 gives no place, is damaged ([`crate::tier1::ht`]).
 fn rev32_planes(levels: u8) -> i32 {
     i32::from(REV32_PLANES[usize::from(levels).min(REV32_PLANES.len() - 1)])
 }

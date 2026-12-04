@@ -206,9 +206,9 @@ A prefix decodes to exactly this:
   exact as before. The 5/3 in 32-bit integers takes a component only of
   as many bit-planes as cannot take it past 32 bits, 23 to 29 by its
   levels, and the rest go to 64 bits, so that a codestream's coefficients
-  of more planes decode exactly and clamp; HT code-blocks, whose cleanup
-  pass can give magnitudes past their bit-planes, can still take it past
-  32 bits, where a sample comes back from the other end of the range.
+  of more planes decode exactly and clamp. No code-block's coefficients
+  pass those bit-planes: an HT code-block's cleanup magnitudes past them
+  are damage (see HT code-blocks below).
 - **What the data held.** Every decode's result carries a `Reach`: for each
   number of discarded levels, the quality layers whose packets were all
   wholly present for the resolutions such a decode needs, and whether every
@@ -551,12 +551,15 @@ In lenient mode:
   among the bit-planes an HT set skips (S_blk, B.3) and gives them the
   magnitude's high bits (7.6), as T.803's HTJ2K codestreams have them.
   One past the sub-band's Mb and region-of-interest shift together, which
-  7.6 gives no bit, is decoded as its bits read, and so is one past the
-  bound of the MAGBP set the CAP marker segment declares (A.3.7, 8.7.3),
-  and a quad whose exponent bound U_q lies above its predictor and above
-  every exponent of its samples, where 7.3.2 has it the largest of them
-  and 7.3.7 its residual the least that holds them: a strict decode alone
-  looks for these, and fails on one (`Warning::BadHtCodeBlock`). The MEL bit-stream reads
+  7.6 gives no bit, is damage in either mode, as Part 1's passes can code
+  no such bit, so that no coefficient passes the bit-planes the decoder
+  sizes a component's samples by. One past the bound of the MAGBP set
+  the CAP marker segment declares (A.3.7, 8.7.3) is decoded as its bits
+  read, and so is a quad whose exponent bound U_q lies above its
+  predictor and above every exponent of its samples, where 7.3.2 has it
+  the largest of them and 7.3.7 its residual the least that holds them:
+  a strict decode alone looks for these, and fails on one
+  (`Warning::BadHtCodeBlock`). The MEL bit-stream reads
   ones past its bytes, and a refinement segment's bit-streams zeros, as
   7.1.3, 7.1.5 and 7.1.6 have them, and neither is damage. A set that
   breaks a rule of T.814 that leaves it decodable is decoded all the

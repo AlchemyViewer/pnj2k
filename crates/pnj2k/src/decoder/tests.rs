@@ -5319,12 +5319,13 @@ fn ht_lone(px: &[u8; 16], mb: u8, ccap15: u16, irreversible: bool) -> Vec<u8> {
 }
 
 /// An HT cleanup pass's magnitudes have no bit above their sub-band's Mb
-/// (T.814 7.6), which 7.6 gives no place: a strict decode refuses a
-/// code-block whose magnitudes do, and a lenient one, which does not look,
-/// decodes it as any. Here the magnitude 128 of the sample 0 takes the top
-/// of 8 bit-planes, and one more than 7.
+/// (T.814 7.6), which 7.6 gives no place: a code-block whose magnitudes do
+/// is damaged, which a strict decode refuses, and a lenient one reports
+/// and decodes as it decodes damage, to zeros where no set before decodes.
+/// Here the magnitude 128 of the sample 0 takes the top of 8 bit-planes,
+/// and one more than 7.
 #[test]
-fn an_ht_magnitude_past_mb_fails_strict_mode() {
+fn an_ht_magnitude_past_mb_is_damage() {
     let px = [
         0, 255, 128, 3, 77, 200, 1, 128, 64, 191, 128, 9, 250, 5, 140, 99,
     ];
@@ -5338,11 +5339,11 @@ fn an_ht_magnitude_past_mb_fails_strict_mode() {
     let warning = Warning::BadHtCodeBlock { tile: 0 };
     assert_eq!(
         decode(&past, Mode::Strict).err(),
-        Some(Error::Strict(warning))
+        Some(Error::Strict(warning.clone()))
     );
     let image = decode(&past, Mode::Lenient).unwrap();
-    assert_eq!(image.warnings(), []);
-    assert_eq!(image.as_u8().unwrap(), px);
+    assert_eq!(image.warnings(), [warning]);
+    assert_eq!(image.as_u8().unwrap(), [128; 16]);
 }
 
 /// An HT cleanup pass's magnitudes lie below the bound of the MAGBP set

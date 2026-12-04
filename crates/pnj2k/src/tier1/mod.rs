@@ -163,7 +163,8 @@ pub(crate) struct Faults {
     /// B.10.7 says they must not (the pipeline looks); and was decoded all
     /// the same.
     pub(crate) termination: bool,
-    /// An HT code-block's segments were not as T.814 has them, and its
+    /// An HT code-block's segments were not as T.814 has them, or a
+    /// cleanup pass's magnitudes reached above [`Block::top`], and its
     /// coefficients are all zero.
     pub(crate) damaged: bool,
     /// An HT code-block's segments broke a rule of T.814 that leaves them
@@ -181,6 +182,13 @@ pub(crate) struct Block<'a> {
     /// Coded bit-planes: Mb plus the region-of-interest shift, less the zero
     /// bit-planes the packet header gave.
     pub(crate) planes: u32,
+    /// The bit-planes of the block's sub-band, Mb, and its
+    /// region-of-interest shift together: the coded bit-planes and the zero
+    /// ones. An HT cleanup pass's magnitudes have no bit above them, which
+    /// T.814 7.6 gives no place, and a set whose magnitudes do is damaged,
+    /// so that no coefficient of the block passes them. A Part 1 block's
+    /// passes code no bit above its bit-planes.
+    pub(crate) top: u32,
     /// Its contributions, in order: each that begins a codeword segment
     /// says so. A segment holds no more passes than T.800 Tables D.8 and
     /// D.9 give it ([`segment_end`]), as Tier-2
@@ -199,10 +207,6 @@ pub(crate) struct Block<'a> {
 /// ([`Faults::irregular`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Strict {
-    /// The bit-planes of the block's sub-band, Mb, and its
-    /// region-of-interest shift together: an HT cleanup pass's magnitudes
-    /// have no bit above them, which T.814 7.6 gives no place.
-    pub(crate) top: u32,
     /// The most bits an HT cleanup magnitude has in the MAGBP set the
     /// codestream's CAP marker segment says it belongs to (T.814 A.3.7,
     /// 8.7.3).

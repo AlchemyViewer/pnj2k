@@ -83,6 +83,7 @@ fn decode(
         orient,
         style,
         planes,
+        top: planes,
         contributions,
         strict: None,
     };
@@ -234,6 +235,7 @@ proptest! {
                     orient,
                     style: 0,
                     planes: p,
+                    top: p,
                     contributions: &contributions,
                     strict: None,
                 };
@@ -485,6 +487,7 @@ fn specialised_round_trip(w: usize, h: usize, data: &[u32]) {
             orient: Orient::Hh,
             style: if bypass { block_style::BYPASS } else { 0 },
             planes: p,
+            top: p,
             contributions: &contributions,
             strict: None,
         };
