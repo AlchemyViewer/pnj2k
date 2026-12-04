@@ -36,6 +36,8 @@ use super::tables::DECODE;
 use super::{Mel, suffix_len};
 
 mod passes;
+#[cfg(test)]
+mod tests;
 
 /// The bytes of zeros kept after a bit-stream unstuffed, which a read of
 /// it past its end takes, a quad's sixteen bytes at the most.
@@ -195,7 +197,8 @@ const fn residuals() -> [u32; 320] {
 /// 0xFF whose stuffed bit is set that the MagSgn or SigProp bit-stream
 /// takes bits from (7.1.2, 7.1.5); or in a strict decode, a quad whose
 /// exponent bound passes its predictor and every exponent of its samples
-/// ([`bounds_reached`]). Where it did not, the rows hold nothing of use.
+/// (7.3.2, 7.3.7), which the second sweep looks for. Where it did not, the
+/// rows hold nothing of use.
 #[expect(
     clippy::too_many_arguments,
     reason = "a block's buffers, its segments and its shape, from one caller"
@@ -274,17 +277,19 @@ fn decode_at<S: Simd>(
         return None;
     }
     // The MagSgn bit-stream (T.814 7.1.2), where the VLC bit-stream was.
+    // The quads' bounds, which a strict decode alone looks at, are looked
+    // at in a sweep of its own, so that a lenient one pays nothing.
     let (limit, bits, unstuffed_at) = unstuff_forward(&d[..prefix], true, unstuffed);
-    let used = second_sweep(simd, rows, quads, unstuffed, limit, w, h, plane, widest)
-        .filter(|&used| used <= bits)?;
-    // A byte of 0xFF last before the suffix, which an encoder drops (T.814
-    // 7.1.1), or a stuffed bit set in a byte the bit-stream was read from.
-    let mut irregular = prefix > 0 && d[prefix - 1] == 0xFF || used > unstuffed_at;
-    // The quads' bounds, which a strict decode alone looks at, before the
-    // refinement passes change the rows.
-    if strict {
-        irregular |= !bounds_reached(rows, quads, w, h, plane);
+    let (used, reached) = if strict {
+        second_sweep::<S, true>(simd, rows, quads, unstuffed, limit, w, h, plane, widest)
+    } else {
+        second_sweep::<S, false>(simd, rows, quads, unstuffed, limit, w, h, plane, widest)
     }
+    .filter(|&(used, _)| used <= bits)?;
+    // A byte of 0xFF last before the suffix, which an encoder drops (T.814
+    // 7.1.1), or a stuffed bit set in a byte the bit-stream was read from;
+    // or in a strict decode, a bound not reached.
+    let mut irregular = prefix > 0 && d[prefix - 1] == 0xFF || used > unstuffed_at || !reached;
     if passes.passes > 0 {
         irregular |= passes::refine(simd, rows, rest, passes, w, h, plane - 1);
     }
@@ -296,10 +301,9 @@ fn decode_at<S: Simd>(
 /// has it there, and so a residual the least that holds the quad's
 /// exponents (7.3.7): of a cleanup pass at bit-plane `plane` that the
 /// second sweep decoded into `rows`, `w` by `h`, from the quads' words.
-/// No decoder needs it, and a strict decode alone looks, after the sweep,
-/// so that a lenient one pays nothing for it.
-#[cold]
-#[inline(never)]
+/// The rule as T.814 words it, a quad at a time, which the tests hold the
+/// strict second sweep's to.
+#[cfg(test)]
 fn bounds_reached(rows: &[u32], quads: &[u32], w: usize, h: usize, plane: u32) -> bool {
     // A sample's exponent (T.814 7.3.2): the bits of twice its magnitude
     // less one, where a row holds twice it and one at the pass's plane.
@@ -684,9 +688,12 @@ fn sixteen<S: Simd>(simd: S, d: &[u8], at: u32) -> u8x16<S> {
 /// The second sweep (T.814 7.3.7, 7.3.8): the samples' magnitudes and
 /// signs at bit-plane `plane` into `rows`, from the quads' words and the
 /// MagSgn bit-stream unstuffed in `d`, whose bits take `limit` bytes with
-/// [`PAD`] of zeros after them. Gives the bits it read, or nothing where
-/// a quad's samples take more than [`MAX_BOUND`] or a magnitude is wider
-/// than a row's samples hold or has more than `widest` bits.
+/// [`PAD`] of zeros after them. Gives the bits it read, and whether each
+/// quad whose exponent bound lies above its predictor has a sample whose
+/// exponent reaches it (T.814 7.3.2, 7.3.7), which it looks at only where
+/// `STRICT`; or nothing where a quad's samples take more than
+/// [`MAX_BOUND`] or a magnitude is wider than a row's samples hold or has
+/// more than `widest` bits.
 ///
 /// Nothing a group of quads is made from goes through a scalar but the
 /// four places its bytes are read from: a vector read back from scalars
@@ -696,7 +703,7 @@ fn sixteen<S: Simd>(simd: S, d: &[u8], at: u32) -> u8x16<S> {
     reason = "a block's buffers, its bit-stream and its shape, from one caller"
 )]
 #[inline(always)]
-fn second_sweep<S: Simd>(
+fn second_sweep<S: Simd, const STRICT: bool>(
     simd: S,
     rows: &mut [u32],
     quads: &[u32],
@@ -706,7 +713,7 @@ fn second_sweep<S: Simd>(
     h: usize,
     plane: u32,
     widest: u32,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     let qw = w.div_ceil(2);
     // The bits of twice a magnitude and one, from which none may be set:
     // past the 29 planes of a row's samples, or the bits the sub-band or
@@ -735,6 +742,9 @@ fn second_sweep<S: Simd>(
     // those a row's samples hold.
     let mut widest = none;
     let mut wide = zero;
+    // In a strict decode, the residual of each quad that has one and no
+    // sample whose exponent reaches its bound.
+    let mut short = zero;
     // The exponents of the row of samples above a row of quads and of its
     // own lower samples, a column of none before the first and after the
     // last.
@@ -803,8 +813,9 @@ fn second_sweep<S: Simd>(
                 .combine(bytes[2].combine(bytes[3]));
             // Each quad's codeword, with the bound below it and the bit
             // of a byte it begins at above that, in its four samples'
-            // lanes.
-            let p = (q & (0xFFF << PATTERN)) | bound | ((from & 7) << 7);
+            // lanes; in a strict decode, its residual above the codeword.
+            let kept = if STRICT { !0xFFF } else { 0xFFF << PATTERN };
+            let p = (q & kept) | bound | ((from & 7) << 7);
             let (left, right) = (p.zip_low(p), p.zip_high(p));
             let p = left
                 .zip_low(left)
@@ -845,7 +856,18 @@ fn second_sweep<S: Simd>(
             // of twice the magnitude less one: the exponent of the number
             // as a float, of a number that keeps its top bit and rounds
             // to no power of two above it.
-            let (left, right) = ((v | one) & on).split();
+            let values = (v | one) & on;
+            if STRICT {
+                // The largest exponent of a quad's samples, the bits of the
+                // OR of their values, is at most its bound, and reaches it
+                // where a value shifted down by one less than the bound is
+                // not zero.
+                let reached = values >> (bound - one);
+                let any = reached | reached.slide_within_blocks::<1>(reached);
+                let any = any | any.slide_within_blocks::<2>(any);
+                short |= (p >> RESIDUAL) & (any - one);
+            }
+            let (left, right) = values.split();
             let value = left.unzip_high(right);
             let top: i32x8<S> = (value & !(value >> 1)).bitcast();
             let float: u32x8<S> = f32x8::float_from(top).bitcast();
@@ -869,5 +891,6 @@ fn second_sweep<S: Simd>(
     }
     let over =
         widest.simd_gt(u32x4::splat(simd, MAX_BOUND)).any_true() || wide.simd_ne(zero).any_true();
-    (!over).then(|| pos[0] as usize)
+    let reached = !STRICT || !short.simd_ne(zero).any_true();
+    (!over).then_some((pos[0] as usize, reached))
 }

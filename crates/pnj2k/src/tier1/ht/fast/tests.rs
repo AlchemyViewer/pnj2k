@@ -1,0 +1,158 @@
+//! The specialised HT decoder's parts held to the forms they stand for.
+
+use super::*;
+use crate::encoder::ht::SET_VALUES;
+use crate::tier1::ht::tests::{Rng, code, planes_of, samples};
+
+/// Every instruction set level the host can run, best first.
+fn levels() -> Vec<Level> {
+    let best = Level::new();
+    let mut all = vec![best];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        all.extend(best.as_avx512().map(Level::Avx512));
+        all.extend(best.as_avx2().map(Level::Avx2));
+        all.extend(best.as_sse4_2().map(Level::Sse4_2));
+        all.extend(best.as_sse2().map(Level::Sse2));
+    };
+    all.push(Level::baseline());
+    all
+}
+
+/// Where a quad's word says which of its samples reach its bound, and
+/// the top bit of each that does.
+const TOLD: u32 = 0xFF << (PATTERN + 4);
+
+/// What the two sweeps make of the HT cleanup segment `cup` of a `w` by
+/// `h` block, at bit-plane `plane`, with `change` made to the quads' words
+/// between them: the rows, the words, and whether the strict second sweep
+/// found each quad's bound reached; or nothing where the specialised
+/// decoder does not take the segment so changed.
+fn swept(
+    level: Level,
+    cup: &[u8],
+    (w, h): (usize, usize),
+    plane: u32,
+    change: impl FnOnce(&mut [u32]),
+) -> Option<(Vec<u32>, Vec<u32>, bool)> {
+    let len = cup.len();
+    let mut d = vec![0; room(len, 0)];
+    d[..len].copy_from_slice(cup);
+    let (d, unstuffed) = d.split_at_mut(len + PAD);
+    let prefix = len - suffix_len(&d[..len])?;
+    d[len - 1] = 0xFF;
+    d[len - 2] |= 15;
+    let first = u64::from(d[len - 2] >> 4);
+    let held = if first & 7 < 7 { 4 } else { 3 };
+    let hold = first & ((1 << held) - 1);
+    let (limit, bits) = unstuff_backward(&d[prefix..len - 2], d[len - 2], hold, held, unstuffed);
+    let codewords = Codewords {
+        bits: Bits::new(unstuffed, limit),
+        run: 0,
+    };
+    let mut mel = Mel::new(&d[..len], prefix);
+    let qw = w.div_ceil(2);
+    let mut quads = vec![0; qw * h.div_ceil(2)];
+    let used = first_sweep(codewords, &mut mel, &mut quads, qw)?;
+    assert!(used <= bits);
+    change(&mut quads);
+    let (limit, bits, _) = unstuff_forward(&d[..prefix], true, unstuffed);
+    let mut rows = vec![0; w * h];
+    let (used, reached) = fearless_simd::dispatch!(level, simd => second_sweep::<_, true>(
+        simd, &mut rows, &quads, unstuffed, limit, w, h, plane, u32::MAX
+    ))?;
+    (used <= bits).then_some((rows, quads, reached))
+}
+
+/// A strict second sweep finds a quad whose exponent bound lies above its
+/// predictor and every exponent of its samples where the rule as T.814
+/// words it does ([`bounds_reached`]), at every level: over blocks of
+/// every shape up to 64 by 64, odd widths and heights among them, of one
+/// row of quads and of many, of whole and part groups of four quads, as
+/// the encoder codes them and with one quad's residual raised. The quad
+/// raised is one with a significant sample at or after the last quad
+/// with a residual, so that the quads before it read what they did and
+/// none after it has a residual to look at: the block's verdict is the
+/// raised quad's.
+#[test]
+fn the_strict_sweep_finds_the_bounds_t814_finds() {
+    let mut rng = Rng(0x7327_3207);
+    // Raised quads both found short and both found reached, and of the
+    // short ones those in the first row and at an odd edge.
+    let (mut short, mut reached, mut first_row, mut edge) = (0, 0, 0, 0);
+    for round in 0..1000 {
+        let w = 1 + rng.below(64) as usize;
+        let tallest = if rng.below(4) == 0 { 2 } else { 64 };
+        let h = 1 + rng.below(tallest) as usize;
+        let bits = 1 + rng.below(12) as u32;
+        let sparse = [1, 2, 3, 8][rng.below(4) as usize];
+        let data = samples(&mut rng, w, h, bits, sparse);
+        let planes = planes_of(&data);
+        if planes == 0 {
+            continue;
+        }
+        let (out, values) = code(&data, (w, h), planes, false);
+        let index = rng.below(u64::from(planes)) as usize;
+        let v = &values[SET_VALUES * index..][..SET_VALUES];
+        let cup = &out[v[0] as usize..][..v[1] as usize];
+        let plane = planes - 1 - index as u32;
+        let (qw, qh) = (w.div_ceil(2), h.div_ceil(2));
+        let at = format!("round {round}, {w}x{h}, plane {plane}");
+        let (_, quads, _) = swept(Level::new(), cup, (w, h), plane, |_| {}).expect(&at);
+        let last = quads.iter().rposition(|q| q >> RESIDUAL != 0);
+        // Mostly one of a lone significant sample.
+        let significant = |i: usize| (quads[i] >> PATTERN & 15).count_ones();
+        let lone = rng.below(4) != 0;
+        let raisable: Vec<usize> = (last.unwrap_or(0)..quads.len())
+            .filter(|&i| significant(i) > 0 && (!lone || significant(i) == 1))
+            .collect();
+        // What the codeword says of which samples reach the bound and with
+        // what top bit: as coded; nothing, so that their bits say; or of
+        // each significant sample, a bit at random.
+        let raise = (!raisable.is_empty()).then(|| {
+            let i = raisable[rng.below(raisable.len() as u64) as usize];
+            let rho = quads[i] >> PATTERN & 15;
+            let told = match rng.below(4) {
+                0 => quads[i] & TOLD,
+                1 => 0,
+                _ => (rho | (rng.below(16) as u32 & rho) << 4) << (PATTERN + 4),
+            };
+            (i, 1 + rng.below(3) as u32, told)
+        });
+        for (n, level) in levels().into_iter().enumerate() {
+            let at = format!("{at}, {level:?}");
+            // As coded, every bound is reached.
+            let (rows, quads, ok) = swept(level, cup, (w, h), plane, |_| {}).expect(&at);
+            assert!(ok, "{at}");
+            assert!(bounds_reached(&rows, &quads, w, h, plane), "{at}");
+            let Some((i, by, told)) = raise else {
+                continue;
+            };
+            let raised =
+                |quads: &mut [u32]| quads[i] = (quads[i] & !TOLD | told) + (by << RESIDUAL);
+            let Some((rows, quads, ok)) = swept(level, cup, (w, h), plane, raised) else {
+                continue;
+            };
+            let want = bounds_reached(&rows, &quads, w, h, plane);
+            assert_eq!(ok, want, "{at}, quad {i} raised by {by}");
+            if n > 0 {
+                continue;
+            }
+            if ok {
+                reached += 1;
+            } else {
+                short += 1;
+                first_row += u32::from(i < qw);
+                let odd_edge = w % 2 == 1 && i % qw == qw - 1 || h % 2 == 1 && i / qw == qh - 1;
+                edge += u32::from(odd_edge);
+            }
+        }
+    }
+    let tally = format!(
+        "{short} short, {reached} reached, {first_row} in the first row, {edge} at an odd edge"
+    );
+    assert!(
+        short > 200 && reached > 20 && first_row > 30 && edge > 30,
+        "{tally}"
+    );
+}
