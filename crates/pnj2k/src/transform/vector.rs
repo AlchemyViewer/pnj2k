@@ -506,7 +506,9 @@ pub(crate) fn ict_f32(level: Level, y: &mut [f32], cb: &mut [f32], cr: &mut [f32
 /// Pixels of three and four channels, which most are, go from the register
 /// to `out` where a word's bytes lie low byte first: of four channels as
 /// the words stand, in one store, and of three by a shuffle that closes
-/// each four pixels up to their twelve bytes, in four.
+/// each four pixels up to their twelve bytes, in four. Pixels of one and
+/// two channels are the words narrowed to their low halves, as
+/// [`spread_pairs`] writes them.
 #[inline(always)]
 fn spread<S: Simd>(simd: S, out: &mut [u8], words: i32x16<S>, n: usize) {
     /// Where each byte of four pixels of three channels comes from among
@@ -527,10 +529,37 @@ fn spread<S: Simd>(simd: S, out: &mut [u8], words: i32x16<S>, n: usize) {
         b.store_slice(&mut out[12..28]);
         c.store_slice(&mut out[24..40]);
         out[36..].copy_from_slice(&d.as_slice()[..12]);
+    } else if n <= 2 {
+        let (low, high) = words.split();
+        spread_pairs(out, low.narrow(high), n);
     } else {
         let words: [i32; N] = words.into();
         for (p, w) in out.chunks_exact_mut(n).zip(words) {
             p.copy_from_slice(&w.to_le_bytes()[..n]);
+        }
+    }
+}
+
+/// Writes sixteen pixels of `n` channels, 1 or 2, to `out`: lane `i` of
+/// `pairs` holds pixel `i`'s first channel in its low byte and its second
+/// in its high byte.
+///
+/// One channel is the lanes narrowed to their low bytes, and two are the
+/// lanes as they stand where their bytes lie low byte first: a store each.
+/// Written a pixel at a time, as [`spread`] writes others, the length of
+/// each pixel is not known where it is compiled, and each was a call to
+/// the C runtime's `memcpy`.
+#[inline(always)]
+fn spread_pairs<S: Simd>(out: &mut [u8], pairs: i16x16<S>, n: usize) {
+    if n == 1 {
+        let (low, high) = pairs.split();
+        low.narrow(high).to_bytes().store_slice(&mut out[..N]);
+    } else if cfg!(target_endian = "little") {
+        pairs.to_bytes().store_slice(&mut out[..2 * N]);
+    } else {
+        let pairs: [i16; N] = pairs.into();
+        for (p, w) in out.as_chunks_mut::<2>().0.iter_mut().zip(pairs) {
+            *p = w.to_le_bytes();
         }
     }
 }
@@ -731,7 +760,11 @@ impl<S: Simd> Lanes<S> for i16x16<S> {
 
     #[inline(always)]
     fn spread(self, simd: S, last: Self, out: &mut [u8], n: usize) {
-        spread(simd, out, join(simd, self, last), n);
+        if n > 2 {
+            spread(simd, out, join(simd, self, last), n);
+        } else {
+            spread_pairs(out, self, n);
+        }
     }
 }
 

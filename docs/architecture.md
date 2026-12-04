@@ -801,8 +801,10 @@ Where one vector packer takes every channel of the pixels, a line goes
 from the wavelet into them in one pass: the packer reads each component's
 line where its chain holds it, runs the colour transform on the pixels
 of a register and stores them from it: sixteen pixels of four channels as
-the words they are, a channel in each byte, and of three channels by a
-shuffle that closes each four pixels up to their twelve bytes. Otherwise,
+the words they are, a channel in each byte, of three channels by a
+shuffle that closes each four pixels up to their twelve bytes, and of one
+or two channels as the words narrowed to their low bytes or halves, in
+one store. Otherwise,
 as for channels on different paths, for one channel
 decoded without the others its colour transform joins, and for planes,
 the lines are copied out of the chains and the transform runs on the
