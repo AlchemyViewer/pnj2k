@@ -187,56 +187,14 @@ pub(crate) static REV_I16: Ops<i16> = Ops {
 
 pub(crate) static REV_I32: Ops<i32> = Ops {
     steps: &[
-        |_, x, a, b| kernels::rev_update_i32(x, a, b),
-        |_, x, a, b| kernels::rev_predict_i32(x, a, b),
+        vector::rev32::rev_update_i32,
+        vector::rev32::rev_predict_i32,
     ],
-    lift: |_, even, odd, w, even_first| {
-        kernels::lift_lines(even, odd, w, even_first, 2, |s, x, a, b| match s {
-            0 => kernels::rev_update_i32(x, a, b),
-            _ => kernels::rev_predict_i32(x, a, b),
-        });
-    },
+    lift: vector::rev32::lift_rev_i32,
     scale: |_, _, _| {},
-    transfer: |_, out, stride, mags, width, f| {
-        kernels::block(out, stride, mags, width, |o, m| {
-            kernels::transfer_rev_i32(o, m, f);
-        });
-    },
-    across: |_, lo, hi, out, plan| {
-        kernels::across(
-            lo,
-            hi,
-            out,
-            plan,
-            2,
-            |s, x, a, b| match s {
-                0 => kernels::rev_update_i32(x, a, b),
-                _ => kernels::rev_predict_i32(x, a, b),
-            },
-            |_| {},
-            kernels::interleave,
-        );
-    },
-    across_tight: |_, lo, hi, stride, out, out_stride, plan| {
-        kernels::across_tight(
-            lo,
-            hi,
-            stride,
-            out,
-            out_stride,
-            plan,
-            2,
-            |s, x, a, b| match s {
-                0 => kernels::rev_update_i32(x, a, b),
-                _ => kernels::rev_predict_i32(x, a, b),
-            },
-            |_| {},
-            |out, lo, hi, (l, h), first| {
-                let width = l + h;
-                kernels::interleave(&mut out[..width], &lo[..l], &hi[..h], first);
-            },
-        );
-    },
+    transfer: vector::rev32::transfer_rev_i32,
+    across: vector::rev32::across_rev_i32,
+    across_tight: vector::rev32::across_rev_i32_tight,
     across_groups: None,
     sample: sample_rev_i32,
     lone: halve_i32,

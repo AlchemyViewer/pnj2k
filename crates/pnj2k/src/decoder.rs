@@ -4674,7 +4674,7 @@ impl<'d> Parts<'d> {
             }
             Path::Rev32 => {
                 if let [a, b, c, ..] = &mut *self.lines32 {
-                    kernels::rct_i32(a, b, c);
+                    vector::rev32::rct_i32(self.level, a, b, c);
                 }
             }
             Path::Irr32 => {

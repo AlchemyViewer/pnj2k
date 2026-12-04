@@ -793,8 +793,8 @@ steps wrap, and at the 30 bit-planes it once took a codestream's
 coefficients could take one past 32 bits and send a sample to the other
 end of the range. Saturating the steps, as the 16-bit 5/3 does, made a
 lossless decode 1 to 2% slower and a codestream's first bytes up to a
-fifth, the 32-bit 5/3 having no vector form and SSE2 no saturating 32-bit
-sum; a component of up to 16 bits has 18 or 19 bit-planes with one or two
+fifth, the 32-bit 5/3 then having no vector form and SSE2 no saturating
+32-bit sum; a component of up to 16 bits has 18 or 19 bit-planes with one or two
 guard bits and keeps the path, and one past the bound goes to the 64-bit
 path. An HT block's cleanup pass can code magnitudes past the sub-band's
 bit-planes, which T.814 7.6 gives no place, and Tier-1 takes such a set
@@ -920,11 +920,12 @@ The decoder's transform and output kernels are in `transform/kernels.rs`
 (scalar, and every kernel's reference) and `transform/vector.rs` (in
 vector form through `fearless_simd`: the floating-point 9/7, the 9/7 in
 16-bit fixed point, the 5/3 in 16-bit integers, the colour transforms, the
-transfers from Tier-1 and the packers into pixels, the scaling of deep
-lines into 16-bit pixels in `transform/vector/rev32.rs`; the 32-bit 5/3
-and the whole-plane transform stay scalar). The levels are SSE2, SSE4.2,
-AVX2 and AVX-512 on x86-64, NEON on AArch64 and simd128 on WebAssembly,
-and `fearless_simd`'s scalar fallback runs the same functions elsewhere. A
+transfers from Tier-1 and the packers into pixels; the 5/3 in 32-bit
+integers, its colour transform and transfer, and the scaling of deep
+lines into 16-bit pixels, in `transform/vector/rev32.rs`; the whole-plane
+transform stays scalar). The levels are SSE2, SSE4.2, AVX2 and AVX-512 on
+x86-64, NEON on AArch64 and simd128 on WebAssembly, and `fearless_simd`'s
+scalar fallback runs the same functions elsewhere. A
 `Decoder` finds the best level the CPU has when it is made and passes it
 to every kernel; each kernel gives exactly what its scalar form gives, so
 a decode is the same on every machine. The crate forbids `unsafe` code.

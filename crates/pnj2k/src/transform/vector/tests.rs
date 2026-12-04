@@ -59,6 +59,150 @@ proptest! {
             prop_assert_eq!(&got, &want, "{:?}", level);
         }
     }
+
+    /// The 5/3's steps in 32 bits wrap as the scalar kernels do, on lines
+    /// of any length and samples of any size.
+    #[test]
+    fn steps_in_32_bits_match_their_scalar_form(
+        (x, a, b) in (0usize..70).prop_flat_map(|n| (ints(n), ints(n + 2), ints(n + 1)))
+    ) {
+        type Step = fn(Level, &mut [i32], &[i32], &[i32]);
+        type Scalar = fn(&mut [i32], &[i32], &[i32]);
+        let steps: [(Step, Scalar); 2] = [
+            (rev32::rev_update_i32, kernels::rev_update_i32),
+            (rev32::rev_predict_i32, kernels::rev_predict_i32),
+        ];
+        for (kernel, scalar) in steps {
+            let mut want = x.clone();
+            scalar(&mut want, &a, &b);
+            for level in levels() {
+                let mut got = x.clone();
+                kernel(level, &mut got, &a, &b);
+                prop_assert_eq!(&got, &want, "{:?}", level);
+            }
+        }
+    }
+
+    /// A line of the 5/3 in 32 bits synthesised under one dispatch is the
+    /// steps and the interleaving of the scalar kernels: any steps, either
+    /// half first, reflections at both ends as the plan lays them.
+    #[test]
+    fn lines_in_32_bits_match_their_scalar_form(
+        (plan, n) in plans(),
+        lo in ints(HALF),
+        hi in ints(HALF),
+    ) {
+        let (mut wl, mut wh, mut want) = (lo.clone(), hi.clone(), vec![0i32; n]);
+        kernels::across(
+            &mut wl,
+            &mut wh,
+            &mut want,
+            &plan,
+            2,
+            |s, x, a, b| match s {
+                0 => kernels::rev_update_i32(x, a, b),
+                _ => kernels::rev_predict_i32(x, a, b),
+            },
+            |_| {},
+            kernels::interleave,
+        );
+        for level in levels() {
+            let (mut gl, mut gh, mut got) = (lo.clone(), hi.clone(), vec![0i32; n]);
+            rev32::across_rev_i32(level, &mut gl, &mut gh, &mut got, &plan);
+            prop_assert_eq!((&got, &gl, &gh), (&want, &wl, &wh), "{:?}", level);
+        }
+    }
+
+    /// A level's lines of the 5/3 in 32 bits held whole, synthesised at
+    /// once, are those of the scalar kernels run the same way: across, of
+    /// several lines a stride apart, and down, of the even and odd lines.
+    #[test]
+    fn levels_in_32_bits_match_their_scalar_form(
+        (plan, n) in plans(),
+        lines in 1usize..5,
+        slack in 0usize..20,
+        evens in 1usize..6,
+        odds in 1usize..6,
+        even_first: bool,
+        seed in ints(900),
+    ) {
+        let stride = HALF + slack;
+        let (mut wl, mut wh) = (seed[..lines * stride].to_vec(), seed[400..400 + lines * stride].to_vec());
+        let (gl0, gh0) = (wl.clone(), wh.clone());
+        let mut want = vec![0i32; lines * n.max(1)];
+        kernels::across_tight(
+            &mut wl,
+            &mut wh,
+            stride,
+            &mut want,
+            n.max(1),
+            &plan,
+            2,
+            |s, x, a, b| match s {
+                0 => kernels::rev_update_i32(x, a, b),
+                _ => kernels::rev_predict_i32(x, a, b),
+            },
+            |_| {},
+            |out, lo, hi, (l, h), first| {
+                kernels::interleave(&mut out[..l + h], &lo[..l], &hi[..h], first);
+            },
+        );
+        let w = n.max(1);
+        let (even0, odd0) = (seed[..evens * w].to_vec(), seed[50..50 + odds * w].to_vec());
+        let (mut we, mut wo) = (even0.clone(), odd0.clone());
+        kernels::lift_lines(&mut we, &mut wo, w, even_first, 2, |s, x, a, b| match s {
+            0 => kernels::rev_update_i32(x, a, b),
+            _ => kernels::rev_predict_i32(x, a, b),
+        });
+        for level in levels() {
+            let (mut gl, mut gh) = (gl0.clone(), gh0.clone());
+            let mut got = vec![0i32; lines * w];
+            rev32::across_rev_i32_tight(level, &mut gl, &mut gh, stride, &mut got, w, &plan);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+            let (mut ge, mut go) = (even0.clone(), odd0.clone());
+            rev32::lift_rev_i32(level, &mut ge, &mut go, w, even_first);
+            prop_assert_eq!((&ge, &go), (&we, &wo), "{:?}", level);
+        }
+    }
+
+    /// The 5/3's transfer in 32 bits of a block's rows is the scalar
+    /// transfer of each, and the samples between the rows are left as they
+    /// were; the colour transform on 32-bit rows is the scalar one.
+    #[test]
+    fn transfer_and_colour_in_32_bits_match_their_scalar_form(
+        width in 1usize..70,
+        rows in 1usize..6,
+        gap in 0usize..7,
+        seed in proptest::collection::vec(any::<u32>(), 350),
+        (y, u, v) in (0usize..70).prop_flat_map(|n| (ints(n), ints(n), ints(n))),
+    ) {
+        let stride = width + gap;
+        let mags: Vec<u32> = (0..width * rows).map(|i| seed[i % seed.len()]).collect();
+        let len = (rows - 1) * stride + width;
+        let mut want = vec![7i32; len];
+        for (r, m) in mags.chunks_exact(width).enumerate() {
+            kernels::transfer_rev_i32(&mut want[r * stride..r * stride + width], m, 0.0);
+        }
+        let (mut wy, mut wu, mut wv) = (y.clone(), u.clone(), v.clone());
+        kernels::rct_i32(&mut wy, &mut wu, &mut wv);
+        for level in levels() {
+            let mut got = vec![7i32; len];
+            rev32::transfer_rev_i32(level, &mut got, stride, &mags, width, 0.0);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+            let (mut gy, mut gu, mut gv) = (y.clone(), u.clone(), v.clone());
+            rev32::rct_i32(level, &mut gy, &mut gu, &mut gv);
+            prop_assert_eq!((&gy, &gu, &gv), (&wy, &wu, &wv), "{:?}", level);
+        }
+    }
+}
+
+/// Samples of the 5/3 in 32 bits: mostly of a deep image's size, some of
+/// any, so that sums wrap.
+fn ints(n: usize) -> impl Strategy<Value = Vec<i32>> {
+    proptest::collection::vec(
+        prop_oneof![6 => -70_000i32..70_000, 2 => any::<i32>(), 1 => Just(i32::MIN), 1 => Just(i32::MAX)],
+        n,
+    )
 }
 
 proptest! {
