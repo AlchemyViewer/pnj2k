@@ -2393,8 +2393,9 @@ pub(crate) struct Level16<'r> {
     pub(crate) evens: usize,
 }
 
-/// The widest line [`pack_level`] packs.
-pub(crate) const LEVEL_WIDTH: usize = 128;
+/// The widest line [`pack_level`] packs: that of the widest level held
+/// whole (`pipeline::WHOLE`).
+pub(crate) const LEVEL_WIDTH: usize = 256;
 
 /// The lines of a level held whole packed into pixels under one dispatch,
 /// each as `packer` packs a line alone, through the colour transform where

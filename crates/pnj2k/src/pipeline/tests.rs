@@ -354,6 +354,62 @@ proptest! {
     }
 }
 
+/// The largest levels held whole ([`WHOLE`]) give the samples a ring of
+/// lines gives, in every sample type: a level of 256 by 256, and one of
+/// lines longer than that and fewer of them.
+#[test]
+fn the_largest_levels_held_whole_give_the_rings_lines() {
+    for (w, h) in [(256, 256), (300, 211)] {
+        let case = Case {
+            x0: 3,
+            y0: 6,
+            w,
+            h,
+            levels: 2,
+            reduce: 0,
+            seed: u64::from(w * h),
+        };
+        assert!(
+            u64::from(w * h) <= WHOLE,
+            "{case:?} past the levels held whole"
+        );
+        for reversible in [true, false] {
+            let tile = layout(&case, reversible);
+            let window = tile.comp_resolutions(0)[2].rect;
+            let setup = Setup {
+                tile: &tile,
+                comp: 0,
+                top: 2,
+                window,
+                precision: 8,
+                roi: 0,
+                style: 0,
+            };
+            let (bands, _) = reference::<i32>(&tile, 2, case.seed, 300, |v| v);
+            let v = |k: usize, i: usize| bands[k][i];
+            if reversible {
+                assert!(
+                    whole_matches_ring(&tile, &setup, &REV_I16, false, |k, i| v(k, i) as i16),
+                    "{case:?}"
+                );
+                assert!(
+                    whole_matches_ring(&tile, &setup, &REV_I32, false, v),
+                    "{case:?}"
+                );
+            } else {
+                assert!(
+                    whole_matches_ring(&tile, &setup, &IRR_I16, true, |k, i| (v(k, i) * 40) as i16),
+                    "{case:?}"
+                );
+                assert!(
+                    whole_matches_ring(&tile, &setup, &IRR_F32, false, |k, i| v(k, i) as f32),
+                    "{case:?}"
+                );
+            }
+        }
+    }
+}
+
 /// The lines a chain laid out for `setup` with `ops` gives from `value`'s
 /// subbands, its levels holding a ring each where `ring`, but for the
 /// strips `zeros` names, of zeros: held as zeros ([`Strip::zero`]) where

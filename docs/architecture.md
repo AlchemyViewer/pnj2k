@@ -424,17 +424,24 @@ neighbours advance to the previous stage. A `Chain` owns all strips and
 levels for a tile-component and returns lines in order at the requested
 resolution. Higher resolutions are not decoded or constructed.
 
-A level of at most 128 by 128 samples, every line and column of which the
+A level of at most 256 by 256 samples, every line and column of which the
 decode needs, holds every line instead of a ring: the even lines and then
 the odd, each a line's width after the last. The first line asked of it
 synthesises the level whole. Every line's halves are gathered, then
 synthesised horizontally under one dispatch, then each lifting step runs
 under one dispatch over every line it updates, the first and last lines
 taking their reflected neighbours one at a time. Its samples are the
-ring's: each step reads only lines that no step between changes. On short
-lines the calls and bookkeeping of lifting a line at a time cost more than
-the arithmetic, so small textures and the low resolutions of a streamed
-texture's first steps decode in less time.
+ring's: each step reads only lines that no step between changes. A ring's
+calls and bookkeeping cost several hundred instructions a line whatever
+its width, about what the arithmetic of a line of 256 samples does and
+more than that of a shorter one, so small textures, the low resolutions
+of a streamed texture's first steps and its prefixes up to 256 pixels a
+side decode in less time. Where code-blocks are decoded ahead on other
+threads, only a level of at most 128 by 128 is held whole: synthesised
+whole, a level takes every row of code-blocks of its subbands at once,
+where a ring takes them in about the order the threads decode them, and
+on eight threads levels of 256 by 256 held whole made decodes of 1024 by
+1024 textures 5% slower.
 
 Such a level of lines of at most 32 samples lays each line's halves in a
 group of 8 or 16 samples, half its row's stride, with no margin
@@ -825,7 +832,7 @@ for planes, the lines are copied out of the chains and the transform
 runs on the copies in place.
 
 Where every channel's chain hands out the lines of a level held whole,
-of whole vectors and up to 128 samples, the first line synthesises them
+of whole vectors and up to 256 samples, the first line synthesises them
 and the rest go into the pixels under one call (`vector::pack_level`, or
 `vector::pack_level_f32` where every channel is in floating point), in
 the order the level lays them out, even lines then odd: on such short

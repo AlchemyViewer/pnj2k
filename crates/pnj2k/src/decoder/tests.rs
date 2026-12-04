@@ -6582,13 +6582,13 @@ mod lines_together {
         /// The lines of levels held whole, written into the pixels at once
         /// once the first has synthesised them, give the pixels, reach and
         /// warnings, and the error, of each line pulled and written alone:
-        /// resolutions whose lines are 16 to 128 samples, the widths written
+        /// resolutions whose lines are 16 to 256 samples, the widths written
         /// at once, of one to four components and an alpha in floating
         /// point, both wavelets, rows written last first, whole and cut
         /// short, in fixed and floating point.
         #[test]
         fn lines_of_levels_held_whole_decode_as_each_alone(
-            sixteens in 1u32..=8,
+            sixteens in 1u32..=16,
             reduce in 0u8..=2,
             height in 2u32..120,
             channels in 1u8..=4,

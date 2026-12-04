@@ -373,9 +373,19 @@ fn whole_stride(width: usize, size: usize) -> usize {
 
 /// The most samples of a level synthesised whole: every line held at once,
 /// rather than a ring of [`RING`] lines brought through the lifting steps one
-/// at a time, which on short lines costs more in calls and bookkeeping than
-/// the arithmetic does.
-const WHOLE: u64 = 128 * 128;
+/// at a time, which costs several hundred instructions of calls and
+/// bookkeeping a line whatever its width: on lines of 256 samples about as
+/// many as the arithmetic, and on shorter ones more.
+const WHOLE: u64 = 256 * 256;
+
+/// The most samples of a level held whole where code-blocks are decoded
+/// ahead on other threads ([`Chain::feed`]). Such a level is synthesised
+/// whole at the first line asked of it, which then takes every row of
+/// code-blocks of its subbands and those below at once, where a ring takes
+/// them a few at a time in the order the threads decode them: on eight
+/// threads levels of 256 by 256 held whole made decodes of 1024 by 1024
+/// textures 5% slower than rings.
+const WHOLE_AHEAD: u64 = 128 * 128;
 
 /// Whether a level synthesising `rect` may hold every line ([`WHOLE`]); not
 /// for a window that starts below the resolution's first line, which asks
@@ -2186,16 +2196,23 @@ impl<T: Lane> Chain<T> {
 
     /// Gives each strip in use a feed in `ahead`, strip `k` feed
     /// `first + k`, its code-blocks to be decoded ahead of the transform
-    /// with `ops`, and the cells its rows then lie in.
+    /// with `ops`, and the cells its rows then lie in; a level held whole
+    /// of more than [`WHOLE_AHEAD`] samples it lays out again as a ring.
     pub(crate) fn feed(
         &mut self,
         ahead: &mut Ahead,
         ops: &'static Ops<T>,
         first: u32,
     ) -> Result<(), Error> {
-        // Decoded ahead, a row of code-blocks lies in cells its strip reads.
+        // Decoded ahead, a row of code-blocks lies in cells its strip reads,
+        // and a level larger than [`WHOLE_AHEAD`] keeps a ring.
+        let groups = ops.across_groups.is_some();
         for lv in &mut self.levels[..self.level_count] {
             lv.direct = false;
+            if lv.whole && lv.rect.area() > WHOLE_AHEAD {
+                let slots = ring_slots(lv.rect.height(), false);
+                lv.setup(lv.rect, lv.below_factor, lv.cols, slots, (false, groups))?;
+            }
         }
         // A chain of no level hands its strip's lines out whole, each
         // gathered from the cells into a line of its own.
