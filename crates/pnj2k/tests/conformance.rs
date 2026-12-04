@@ -921,8 +921,13 @@ fn htj2k_class_0_references_match_at_reduced_resolution() {
 
 /// The HT test codestreams whose transcoding dropped no pass, those
 /// Tables C.1bis and C.4bis allow no error beyond the Part 1 stream's,
-/// decode to the very samples the Part 1 stream decodes to: every
-/// component, in fixed and in floating point, the mixed ones among them.
+/// decode to the very samples the Part 1 stream decodes to in floating
+/// point: every component, the mixed ones among them. By default the two
+/// lie within a code value of each other: the decoder judges from each
+/// stream's code-blocks whether its data is fine enough for floating
+/// point, and an HT code-block's bytes are not a Part 1 one's, so that a
+/// tile whose data lies near the line may take floating point in one and
+/// fixed point in the other (`p1_05`'s and `ds1_ht_05_b11`'s do).
 ///
 /// The limits of [`run_ht`] would let such a stream differ from its Part 1
 /// stream by as much as that stream may differ from its reference. The
@@ -951,8 +956,22 @@ fn run_ht_identity(mode: Mode) -> (usize, Vec<String>) {
             };
             match (decode(&part1), decode(&transcoded)) {
                 (Ok(a), Ok(b)) => {
-                    if a.planes() != b.planes() {
-                        failures.push(format!("{name}, fixed point {fixed}: differs"));
+                    let apart = a
+                        .planes()
+                        .iter()
+                        .zip(b.planes())
+                        .filter_map(|(a, b)| Some((a.as_i32()?, b.as_i32()?)))
+                        .flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)))
+                        .max();
+                    let shapes = |p: &pnj2k::decode::Planes| {
+                        p.planes()
+                            .iter()
+                            .map(|p| (p.width(), p.height()))
+                            .collect::<Vec<_>>()
+                    };
+                    let close = fixed && shapes(&a) == shapes(&b) && apart <= Some(1);
+                    if a.planes() != b.planes() && !close {
+                        failures.push(format!("{name}, fixed point {fixed}: {apart:?} apart"));
                     }
                 }
                 (a, b) => failures.push(format!(
@@ -1638,8 +1657,11 @@ fn fixed_from_floating(
 
 /// The prefixes of the conformance files that fixed point decodes are
 /// within 2 code values of what they decode to in floating point, as the
-/// whole files are. A file whose whole decode is the same either way has
-/// no component for fixed point, and is passed over.
+/// whole files are. A file of no 9/7 component of up to 8 bits has no
+/// component for fixed point, and is passed over. The whole files decode
+/// in floating point but `p1_05`, for their data is fine; their prefixes
+/// with packets still to come keep fixed point, and those of at least five
+/// files lie apart from floating point's, which shows they took it.
 ///
 /// A prefix may decode to an area far outside a component's range, which
 /// fixed point holds less of than floating point, and once wrapped on. No
@@ -1665,12 +1687,16 @@ fn prefixes_decode_alike_in_fixed_and_floating_point() {
         let Ok(whole) = Codestream::parse(&data, Mode::Lenient) else {
             continue;
         };
-        match fixed_from_floating(&mut decoder, &whole, &data, 0) {
-            None | Some(0) => continue,
-            Some(most) if most > 2 => failures.push(format!("{name}: {most} apart")),
-            Some(_) => {}
+        let info = whole.info();
+        if info.reversible || info.precision > 8 {
+            continue;
         }
-        files += 1;
+        if let Some(most) = fixed_from_floating(&mut decoder, &whole, &data, 0)
+            && most > 2
+        {
+            failures.push(format!("{name}: {most} apart"));
+        }
+        let mut fixed = false;
         // Every 64 bytes of the first 4096 after the main header, and nine
         // lengths over the rest.
         let start = first_tile_part(&data);
@@ -1694,6 +1720,7 @@ fn prefixes_decode_alike_in_fixed_and_floating_point() {
                     continue;
                 };
                 compared += 1;
+                fixed |= most > 0;
                 if most > 2 {
                     failures.push(format!(
                         "{name} at {len} bytes, discard {reduce}: {most} apart"
@@ -1701,8 +1728,9 @@ fn prefixes_decode_alike_in_fixed_and_floating_point() {
                 }
             }
         }
+        files += usize::from(fixed);
     }
-    eprintln!("{compared} prefixes of {files} files compared");
+    eprintln!("{compared} prefixes compared, of {files} files in fixed point");
     assert!(files >= 5, "{files} files for fixed point");
     assert!(
         failures.is_empty(),

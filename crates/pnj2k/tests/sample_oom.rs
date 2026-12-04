@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode,
-    encode::{ComponentParams, ComponentRef, Components},
+    encode::{ComponentParams, ComponentRef, Components, Layer},
     jp2::{Colour, ComponentMapping, Jp2, Palette},
 };
 
@@ -122,6 +122,12 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
         // asks for one: see `lone_channel`.
         "line16" | "line_fixed" | "line_float" => {
             params = params.colour_transform(Some(true));
+            if case == "line_fixed" {
+                // Two layers, of which the decode takes the first: data
+                // with packets still to come keeps fixed point, where the
+                // whole file's fine data would go to floating point.
+                params = params.layers(&[Layer::Psnr(30.0), Layer::All]);
+            }
             let sample = if case == "line_float" {
                 size_of::<f32>()
             } else {
@@ -237,6 +243,9 @@ fn sample_allocation_failure_child() {
         .fixed_point(case != "line_float");
     if lone_channel(&case) {
         req = req.components(0..1);
+    }
+    if case == "line_fixed" {
+        req = req.layers(1);
     }
     let expected = Decoder::new().decode(&cs, &data, &req).unwrap();
     let mut decoder = Decoder::new();

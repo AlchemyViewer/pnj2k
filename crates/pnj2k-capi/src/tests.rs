@@ -2934,16 +2934,28 @@ fn decoders_on_many_threads_share_a_pool_of_few() {
 /// A decode with no flag runs the 9/7 wavelet in fixed point, as a
 /// `DecodeRequest` does by default, and with `PNJ2K_FLOATING_POINT` in
 /// floating point: each gives the pixels the Rust decoder gives for it, and
-/// the two are not the same.
+/// the two are not the same. The decodes take the first of the Second Life
+/// preset's layers, of an image of noise that it leaves coarse: a decode
+/// whose data is fine takes floating point either way.
 #[test]
 #[cfg_attr(miri, ignore = "minutes under Miri")]
 fn the_wavelet_is_in_fixed_point_unless_the_flag_asks_for_floating_point() {
     let (w, h) = (96u32, 64u32);
-    let px = gradient(w, h, false);
+    let px: Vec<u8> = (0..w * h * 3)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
     let enc = Enc::new();
     let mut buf = buffer();
-    // SAFETY: valid encoder, source and buffer.
-    let s = unsafe { pnj2k_encode(enc.0, &source(&px, w, h, 3), null(), &raw mut buf) };
+    let settings = encode_params();
+    // SAFETY: valid encoder, source, parameters and buffer.
+    let s = unsafe {
+        pnj2k_encode(
+            enc.0,
+            &source(&px, w, h, 3),
+            &raw const settings,
+            &raw mut buf,
+        )
+    };
     assert_eq!(s, PNJ2K_OK, "{}", enc.error());
     let bytes = contents(&buf);
     // SAFETY: the buffer an encode filled.
@@ -2952,6 +2964,7 @@ fn the_wavelet_is_in_fixed_point_unless_the_flag_asks_for_floating_point() {
     let decode = |flags: u32| {
         let mut p = params();
         p.flags = flags;
+        p.layers = 1;
         let mut out = vec![0u8; (w * h * 3) as usize];
         let mut img = image(&mut out);
         // SAFETY: valid decoder, data, params and image.
@@ -2973,10 +2986,10 @@ fn the_wavelet_is_in_fixed_point_unless_the_flag_asks_for_floating_point() {
         image.as_u8().unwrap().to_vec()
     };
     let (fixed, floating) = (decode(0), decode(PNJ2K_FLOATING_POINT));
-    assert_eq!(fixed, rust(&pnj2k::DecodeRequest::new()));
+    assert_eq!(fixed, rust(&pnj2k::DecodeRequest::new().layers(1)));
     assert_eq!(
         floating,
-        rust(&pnj2k::DecodeRequest::new().fixed_point(false))
+        rust(&pnj2k::DecodeRequest::new().layers(1).fixed_point(false))
     );
     assert_ne!(fixed, floating, "the flag changed nothing");
 }

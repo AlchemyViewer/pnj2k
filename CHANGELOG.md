@@ -41,7 +41,16 @@ as written.
   component a decode synthesises no level of, its lowest resolution
   alone, and a decode to an image of 32 by 32 pixels or fewer, which
   floating point decodes no slower: fixed point put up to three of their
-  samples in a hundred a code value from floating point's.
+  samples in a hundred a code value from floating point's. And so does a
+  component whose packets, once read, hold data fine enough for fixed
+  point's own rounding to count: an estimated quantisation error under
+  about two code values RMS. Whole near-lossless textures, which fixed
+  point decoded up to 7.7 dB below floating point and OpenJPEG, and flat
+  colours, a sixth of which it put a code value off, decode as floating
+  point does; a prefix with packets still to come, or a decode of fewer
+  layers than the codestream has, keeps fixed point. A
+  decode's memory budget counts such a component at floating point's
+  size.
 - The 5/3 wavelet and reversible colour transform in 16-bit integers,
   which components of up to 8 bits with at most 14 bit-planes take,
   saturate: coefficients a codestream gives that no image does can take a

@@ -178,6 +178,15 @@ A prefix decodes to exactly this:
   bits leave (E.1, with r = 1/2), a coefficient of a region of interest
   too, once its shift is taken off (H.1). A reversible coefficient whose
   bit-planes are all decoded is exact.
+- **Fixed or floating point.** The 9/7 of a component of up to 8 bits runs
+  in 16-bit fixed point by default, and in floating point where the
+  packets a decode reads hold data fine enough for fixed point's own
+  rounding to count: where the quantisation error they leave comes to
+  under about two code values RMS. A prefix that leaves some packet of the
+  resolutions decoded still to come, or a decode of fewer layers than the
+  codestream has, counts as coarse and keeps fixed point; a later prefix,
+  or the whole file, may take floating point. The two lie within about a
+  code value of each other.
 - **Samples out of range.** A pass decoded past its codeword's data can
   give a coefficient several times what the whole file gives it, and the
   image an area far outside a component's range, which the output clamps

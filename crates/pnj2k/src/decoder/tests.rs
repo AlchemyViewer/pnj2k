@@ -1103,6 +1103,88 @@ fn a_channel_decodes_alike_beside_one_decoded_whole() {
     }
 }
 
+/// A flat colour coded with every pass at the default step decodes to the
+/// colour, as floating point and OpenJPEG decode it. Its data is fine, so
+/// the decode's default takes floating point once the packets are read
+/// ([`super::coded_error`]). In fixed point alone these four came out with
+/// 34 to 249 of their samples a code value off: fixed point's rounding,
+/// alike over a flat area, came to up to 0.4 of a code value in a
+/// component, which the colour transform multiplies by up to 1.772.
+#[test]
+fn a_flat_colour_coded_finely_decodes_to_the_colour() {
+    use crate::encode::Layer;
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let (w, h) = (64u32, 64u32);
+    for colour in [[0u8, 3, 3], [0, 0, 1], [1, 0, 0], [0, 64, 127]] {
+        let px: Vec<u8> = colour.repeat((w * h) as usize);
+        let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+        let params = EncodeParams::builder()
+            .levels(5)
+            .layers(&[Layer::All])
+            .build()
+            .unwrap();
+        let bytes = Encoder::new(params).encode(&image).unwrap();
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let decoded = Decoder::new()
+            .decode(&cs, &bytes, &DecodeRequest::new())
+            .unwrap();
+        let (pixels, _) = decoded.as_u8().unwrap().as_chunks::<3>();
+        let wrong = pixels.iter().filter(|p| **p != colour).count();
+        assert_eq!(wrong, 0, "{colour:?}");
+    }
+}
+
+/// The synthesis norms the estimate of a decode's quantisation error takes
+/// are the transform's own: a coefficient of 1 in one band of a line,
+/// synthesised through the levels above it in `f64`, comes to a line of
+/// that norm, within its table's four or five digits, and past the table
+/// within a hundredth.
+#[test]
+fn the_synthesis_norms_are_the_transforms() {
+    use crate::transform::Coef;
+
+    use super::{HIGH_NORMS, LOW_NORMS, synthesis_norm};
+
+    let norm = |levels: usize, high: bool| {
+        let mut half = vec![0.0f64; (1 << 16) >> levels];
+        let mid = half.len() / 2;
+        let mut line = Vec::new();
+        let mut ext = Vec::new();
+        for level in 0..levels {
+            let (low, other) = if level == 0 && high {
+                (vec![0.0; half.len()], {
+                    let mut h = vec![0.0; half.len()];
+                    h[mid] = 1.0;
+                    h
+                })
+            } else {
+                if level == 0 {
+                    half[mid] = 1.0;
+                }
+                (half.clone(), vec![0.0; half.len()])
+            };
+            line.clear();
+            for (l, h) in low.iter().zip(&other) {
+                line.extend([*l, *h]);
+            }
+            f64::synthesize(&mut line, 0, &mut ext);
+            half.clone_from(&line);
+        }
+        half.iter().map(|v| v * v).sum::<f64>().sqrt()
+    };
+    for levels in 1..=12 {
+        for (high, table) in [(false, &LOW_NORMS), (true, &HIGH_NORMS)] {
+            let (got, want) = (norm(levels, high), synthesis_norm(table, levels));
+            let within = if levels <= 10 { 1e-4 } else { 1e-2 };
+            assert!(
+                (got / want - 1.0).abs() < within,
+                "{levels} levels, high {high}: {got} against {want}"
+            );
+        }
+    }
+}
+
 /// A region of interest's coefficients come back down by its shift (T.800
 /// H.1) and are reconstructed as every other coefficient is, at the middle
 /// of the interval their decoded bits leave (E.1.1.2, r = 1/2). So a whole
@@ -6062,76 +6144,72 @@ mod counted_chains {
                 let two = banded && split(t);
                 let cp = &p.comps[c];
                 let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
-                let lane = match path {
-                    Path::Rev16 | Path::Irr16 => 0,
-                    Path::Rev32 => 1,
-                    Path::Irr32 => 2,
-                    Path::Deep => continue,
-                };
                 let levels = cp.style.levels;
                 let Some(top) = levels.checked_sub(req.reduce) else {
                     continue;
                 };
                 let rows = 1u64 << cp.style.ycb;
-                whole[lane] |= !two;
-                for r in 0..=top {
-                    if r > 0 {
-                        let size = if lane == 0 { 2 } else { 4 };
-                        let rect = rect_at_level(tc, (levels - r).into());
-                        let (ring, half) = pipeline::level_samples(rect, deep, size);
-                        let j = usize::from(r) - 1;
-                        rings[lane][j] = rings[lane][j].max(ring);
-                        halves[lane][j] = halves[lane][j].max(half);
-                        if two {
-                            let (ring, half) = pipeline::level_samples(rect, true, size);
-                            rings2[lane][j] = rings2[lane][j].max(ring);
-                            halves2[lane][j] = halves2[lane][j].max(half);
+                for &lane in path.counted_lanes() {
+                    whole[lane] |= !two;
+                    for r in 0..=top {
+                        if r > 0 {
+                            let size = if lane == 0 { 2 } else { 4 };
+                            let rect = rect_at_level(tc, (levels - r).into());
+                            let (ring, half) = pipeline::level_samples(rect, deep, size);
+                            let j = usize::from(r) - 1;
+                            rings[lane][j] = rings[lane][j].max(ring);
+                            halves[lane][j] = halves[lane][j].max(half);
+                            if two {
+                                let (ring, half) = pipeline::level_samples(rect, true, size);
+                                rings2[lane][j] = rings2[lane][j].max(ring);
+                                halves2[lane][j] = halves2[lane][j].max(half);
+                            }
                         }
-                    }
-                    // One strip a subband, in the order of T.800 F.3.1.
-                    let (xcb, ycb) = cp.style.block_size(r);
-                    for s in subbands(levels, r) {
-                        let band = band_rect(tc, s.level.into(), s.orient);
-                        let high = rows.min(band.height().into());
-                        let samples = high * u64::from(band.width());
-                        strips[lane][s.index] = strips[lane][s.index].max(samples);
-                        let Some(cells) = &mut cells else {
-                            continue;
-                        };
-                        let (across, _) = block_grid(cp, r, band);
-                        let (count, group, wide) =
-                            ahead::cell_grid(across, xcb, band.width().into());
-                        let most = &mut cells[lane][s.index];
-                        *most = (
-                            most.0.max(count),
-                            most.1.max(group),
-                            most.2.max(wide * high),
-                        );
-                        if let (true, Some(cells2)) = (two, &mut cells2) {
-                            let most = &mut cells2[lane][s.index];
+                        // One strip a subband, in the order of T.800 F.3.1.
+                        let (xcb, ycb) = cp.style.block_size(r);
+                        for s in subbands(levels, r) {
+                            let band = band_rect(tc, s.level.into(), s.orient);
+                            let high = rows.min(band.height().into());
+                            let samples = high * u64::from(band.width());
+                            strips[lane][s.index] = strips[lane][s.index].max(samples);
+                            let Some(cells) = &mut cells else {
+                                continue;
+                            };
+                            let (across, _) = block_grid(cp, r, band);
+                            let (count, group, wide) =
+                                ahead::cell_grid(across, xcb, band.width().into());
+                            let most = &mut cells[lane][s.index];
                             *most = (
                                 most.0.max(count),
                                 most.1.max(group),
                                 most.2.max(wide * high),
-                                most.3.max(ahead::edge_rows(ycb)),
                             );
+                            if let (true, Some(cells2)) = (two, &mut cells2) {
+                                let most = &mut cells2[lane][s.index];
+                                *most = (
+                                    most.0.max(count),
+                                    most.1.max(group),
+                                    most.2.max(wide * high),
+                                    most.3.max(ahead::edge_rows(ycb)),
+                                );
+                            }
                         }
                     }
-                }
-                let width = rect_at_level(tc, (levels - top).into()).width();
-                lines[lane] = lines[lane].max(width.into());
-                if top == 0 {
-                    gathered[lane] = gathered[lane].max(width.into());
-                }
-                tops[lane] = tops[lane].max(Some(top));
-                most_levels[lane] = most_levels[lane].max(Some(levels));
-                if two {
-                    lines2[lane] = lines2[lane].max(width.into());
+                    let width = rect_at_level(tc, (levels - top).into()).width();
+                    lines[lane] = lines[lane].max(width.into());
                     if top == 0 {
-                        gathered2[lane] = gathered2[lane].max(width.into());
+                        gathered[lane] = gathered[lane].max(width.into());
                     }
-                    tops2[lane] = tops2[lane].max(Some(top));
-                    most_levels2[lane] = most_levels2[lane].max(Some(levels));
+                    tops[lane] = tops[lane].max(Some(top));
+                    most_levels[lane] = most_levels[lane].max(Some(levels));
+                    if two {
+                        lines2[lane] = lines2[lane].max(width.into());
+                        if top == 0 {
+                            gathered2[lane] = gathered2[lane].max(width.into());
+                        }
+                        tops2[lane] = tops2[lane].max(Some(top));
+                        most_levels2[lane] = most_levels2[lane].max(Some(levels));
+                    }
                 }
             }
             let mut widest = 0;

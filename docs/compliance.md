@@ -24,8 +24,10 @@ with. Every claim below holds with these settings:
 One of these is not a decode's default. Left to itself, a decode runs the
 9/7 wavelet of components of up to 8 bits in 16-bit fixed point, which is
 faster ([performance.md](performance.md)) and lies within about a code
-value of floating point. The Cclass 1 and Cclass 1h claims hold with it
-too ([below](#the-default-in-fixed-point)), and the Cclass 1HF and
+value of floating point, but in floating point where the packets it reads
+hold data fine enough for fixed point's own rounding to count
+([architecture.md](architecture.md)). The Cclass 1 and Cclass 1h claims
+hold with the default too ([below](#the-default-in-fixed-point)), and the Cclass 1HF and
 Cclass 1HFh claims were tested both ways. The others were tested in
 floating point alone: the Cclass 0 test converts floating-point planes,
 which fixed point does not give. An
@@ -96,15 +98,23 @@ hold under it too. It adds Cclass 1HF and 1HFh
 
 ### The default, in fixed point
 
-The settings above ask for floating point. Left at its default of 16-bit
-fixed point, a decode meets the Cclass 1 limits of the 23 codestreams
-too, and the Cclass 1h limits of the 40 HTJ2K ones, in lenient and in
-strict mode (`the_default_fixed_point_decodes_within_t803_limits`).
+The settings above ask for floating point. Left at its default, a decode
+meets the Cclass 1 limits of the 23 codestreams too, and the Cclass 1h
+limits of the 40 HTJ2K ones, in lenient and in strict mode
+(`the_default_fixed_point_decodes_within_t803_limits`). The default runs
+the 9/7 in 16-bit fixed point but where a decode's data is fine, and
+T.803's codestreams are quantised finely: whole, 22 of the 23 decode in
+floating point by default, `p1_05` in fixed point, and 39 of the 40
+HTJ2K ones, `ds1_ht_05_b11` in fixed point. A prefix of each with packets
+still to come keeps fixed point, and the prefixes are held to floating
+point's decode of them
+(`prefixes_decode_alike_in_fixed_and_floating_point`).
 
 `p0_05` and `p1_03` leave the least room: both are quantised finely
 enough that their limits lie near what a decoder's own rounding costs.
-Peak error and mean squared error, where either arithmetic is nearest
-its limit:
+The default decodes both in floating point. Peak error and mean squared
+error, where either arithmetic is nearest its limit, fixed point's as it
+decodes them where nothing sends them to floating point:
 
 | Component | Floating point | Fixed point | Limit, 06/2021 | Limit, 02/2024 |
 |---|---|---|---|---|

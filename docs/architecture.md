@@ -695,8 +695,36 @@ one keeps fixed point): the first goes from dequantisation to the output
 with nothing between and the second has little to synthesise, where
 `f32` measured no slower, and fixed point's rounding of each sample to a
 32nd of a code value put up to three in a hundred a code value from
-floating point's, most of them samples that landed on a half. Pixels of
-fixed-point colour and a
+floating point's, most of them samples that landed on a half.
+
+These are decided from the headers, as the decode's budget decides them.
+Once a tile's packets are read, a component the headers give fixed point
+goes to `f32` too where its data is fine (`float_where_fine`): where the
+quantisation error its code-blocks leave, as `coded_error` estimates it,
+is under 4 squared code values a sample (`FINE_ERROR`). Fixed point
+rounds at every lifting step and leaves about 0.08 code values RMS in a
+component, up to 0.4 over a flat area, alike from sample to sample there;
+under data that fine that is a measurable part of the decode's error, and
+whole near-lossless textures came out up to 7.7 dB below `f32` and
+OpenJPEG, a flat colour in six a code value off. The estimate takes each
+code-block's passes to the lowest bit-plane they reach, the error of a
+coefficient spread evenly over its interval there, its subband's step
+and the synthesis's norm for its subband; where every packet of the
+block's resolution has been read, as many coefficients as the block's
+bytes can have given signs to, at eight a byte, where that is fewer than
+the block's, the encoder having found the rest under the step it stopped
+at; and a block no packet included as exact where
+every packet of its resolution's precincts has been read, and the data as
+coarse where one is still to come. The colour transform's three go
+together, by the error the transform's red, green and blue take from
+theirs. So nearly every whole decode of a texture, and of its reduced
+resolutions, runs in `f32`, and a prefix with packets still to come keeps
+fixed point, as streaming wants, as does a decode of fewer layers than
+the codestream has. The budget counts a component the
+headers give fixed point at both sample types' sizes (`counted_lanes`),
+for a tile's packets may send it to `f32` and another tile's not, and
+`tile_body` checks the headers' paths against the budget's before it
+switches any. Pixels of fixed-point colour and a
 floating-point alpha are still packed straight from the chains, the
 alpha's line first turned into fixed-point samples that pack to the bytes
 it packs to itself. Fixed point maps the component's range to 13 bits and

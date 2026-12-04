@@ -42,11 +42,14 @@ use crate::pipeline::{self, Chain, Ctx, HeldRows, Input, Lane, Lines, Ops, Setup
 use crate::tier1;
 use crate::tier2::{self, Keep, Packets, TilePackets};
 use crate::tile::{
-    CompParams, Contribution, Tile, TileParams, band_rect, component_rect, rect_at_level, subbands,
+    CompParams, Contribution, Orient, Tile, TileParams, band_rect, component_rect, rect_at_level,
+    subbands,
 };
 use crate::transform::kernels::{self, FIX};
 use crate::transform::vector;
-use crate::transform::{BandBuf, Coef, MARGIN, synthesize_level};
+use crate::transform::{
+    BandBuf, Coef, ICT_CB_B, ICT_CB_G, ICT_CR_G, ICT_CR_R, MARGIN, synthesize_level,
+};
 use crate::{Error, Limits, Mode, Warning, limits};
 use fearless_simd::Level;
 
@@ -1123,6 +1126,22 @@ impl Path {
             Path::Rev32 => Some(1),
             Path::Irr32 => Some(2),
             Path::Deep => None,
+        }
+    }
+
+    /// The sample types, as [`lane`](Self::lane) numbers them, that a
+    /// decode's budget counts a tile-component in whose headers give it
+    /// this path: its own, and for 16-bit fixed point floating point's
+    /// too, which its packets may send it to once they are read
+    /// ([`Decoder::float_where_fine`]). None for one decoded whole, which
+    /// counts its samples as they come.
+    fn counted_lanes(self) -> &'static [usize] {
+        match self {
+            Path::Rev16 => &[0],
+            Path::Irr16 => &[0, 2],
+            Path::Rev32 => &[1],
+            Path::Irr32 => &[2],
+            Path::Deep => &[],
         }
     }
 }
@@ -2403,6 +2422,9 @@ impl Decoder {
             },
             "the budget resolves another path for a component of tile {t}"
         );
+        // Only then from the packets: the budget counts a component in
+        // fixed point at its floating point's size too.
+        self.float_where_fine(tile, p, req, mct_ok);
         let deep = (0..n).any(|c| self.needed[c] && self.paths[c] == Path::Deep);
         if deep {
             // A tile-component decoded whole counts its samples against the
@@ -2435,6 +2457,53 @@ impl Decoder {
             return Ok(());
         }
         self.lines_tile(cs, data, t, p, req, comps, mct_ok, tile, target, w)
+    }
+
+    /// Sends to floating point each component of tile `tile`, its packets
+    /// read, that its headers gave 16-bit fixed point ([`Path::Irr16`])
+    /// and whose decoded data is fine enough for fixed point's own error to
+    /// count: where [`coded_error`] estimates the quantisation leaves under
+    /// [`FINE_ERROR`]. The colour transform's three go together, judged by
+    /// the error the transform's red, green and blue take from theirs
+    /// (T.800 G-12 to G-14), each its own share of the mean.
+    fn float_where_fine(
+        &mut self,
+        tile: &Tile,
+        p: &TileParams,
+        req: &DecodeRequest<'_>,
+        mct: bool,
+    ) {
+        // A decode that takes fewer layers than the codestream has leaves
+        // packets to come.
+        let layers = req.layers.is_none_or(|l| l >= p.layers).then_some(p.layers);
+        let error = |c: usize, cap: f64| {
+            coded_error(tile, c, req.reduce, layers, p.comps[c].roi_shift, cap)
+        };
+        let mut first = 0;
+        if mct && self.paths[0] == Path::Irr16 {
+            // Over red, green and blue: luma once each, Cb and Cr by the
+            // squares of their factors, each estimate taken only as far as
+            // it can keep the sum under the limit.
+            let cb = (ICT_CB_G * ICT_CB_G + ICT_CB_B * ICT_CB_B) / 3.0;
+            let cr = (ICT_CR_R * ICT_CR_R + ICT_CR_G * ICT_CR_G) / 3.0;
+            let limit = FINE_ERROR * (1.0 + cb + cr);
+            let mut sum = error(0, limit);
+            if sum < limit {
+                sum += cb * error(1, (limit - sum) / cb);
+            }
+            if sum < limit {
+                sum += cr * error(2, (limit - sum) / cr);
+            }
+            if sum < limit {
+                self.paths[..3].fill(Path::Irr32);
+            }
+            first = 3;
+        }
+        for c in first..p.comps.len() {
+            if self.needed[c] && self.paths[c] == Path::Irr16 && error(c, FINE_ERROR) < FINE_ERROR {
+                self.paths[c] = Path::Irr32;
+            }
+        }
     }
 
     /// Decodes a tile line by line: the components it needs that are not
@@ -3642,6 +3711,12 @@ fn small_image(siz: &Siz, reduce: u8) -> bool {
 /// three samples in a hundred a code value from floating point's, most of
 /// them such halves, and a decode of a texture's first bytes up to 1.8 dB
 /// further than floating point's and OpenJPEG's from the whole file's.
+///
+/// A component this gives fixed point goes to floating point too where its
+/// packets, once read, hold data fine enough for fixed point's own error to
+/// count ([`Decoder::float_where_fine`]). That is decided from the packets,
+/// so a decode's budget counts such a component in both
+/// ([`Path::counted_lanes`]).
 fn path_of(
     cp: &CompParams,
     precision: u8,
@@ -3679,6 +3754,134 @@ fn path_of(
     } else {
         Path::Deep
     }
+}
+
+/// The quantisation error, in squared code values a sample, under which a
+/// component that [`path_of`] gives 16-bit fixed point is synthesised in
+/// floating point once its packets are read ([`Decoder::float_where_fine`]),
+/// as [`coded_error`] estimates the error its decoded data leaves.
+///
+/// Fixed point holds a sample to a 32nd of a code value and rounds at every
+/// lifting step, which leaves about 0.08 code values RMS in each of a
+/// texture's components and up to 0.4 over a flat area. Under data fine
+/// enough, that much is a measurable part of a decode's error: whole files
+/// of near-lossless textures came out up to 7.7 dB below floating point
+/// and OpenJPEG, and a flat colour in six a code value off. Of estimates
+/// of 1 and 4, 4 left fewer such decodes in fixed point (of 119 textures
+/// coded with the Second Life preset, 2 more than 0.05 dB below OpenJPEG
+/// against 8, of 600 hard synthetic images 3 more than 0.1 dB below
+/// against 7, and of 2,197 flat colours none off against one), and sent
+/// only a few more of the cache's whole textures to floating point (335
+/// of 344 against 307).
+const FINE_ERROR: f64 = 4.0;
+
+/// The L2 norms of the 9/7's synthesis in one dimension (T.800 F.3.8.2,
+/// with K): of a low-pass coefficient through `l` levels, and of a
+/// high-pass one of level `l` through it and the `l - 1` levels above, `l`
+/// from 0 and from 1 to 10. Each level past those takes the square root of
+/// two more of either. A subband's in two dimensions is the product of its
+/// two directions'.
+const LOW_NORMS: [f64; 11] = [
+    1.0, 1.4021, 2.0304, 2.9012, 4.1153, 5.8245, 8.2388, 11.652, 16.4786, 23.3043, 32.9573,
+];
+const HIGH_NORMS: [f64; 11] = [
+    0.0, 0.7213, 0.9835, 1.442, 2.0738, 2.9473, 4.1736, 5.9043, 8.3506, 11.8098, 16.7017,
+];
+
+/// The most coefficients a byte of a code-block's data can make
+/// significant: each takes a sign, which the arithmetic coder can hardly
+/// compress, and so about a bit.
+const SIGNIFICANT_PER_BYTE: u64 = 8;
+
+/// The norm in [`LOW_NORMS`] or [`HIGH_NORMS`] of level `l`, past the
+/// table's by the square root of two a level.
+fn synthesis_norm(norms: &[f64; 11], l: usize) -> f64 {
+    let last = norms.len() - 1;
+    norms[l.min(last)] * std::f64::consts::SQRT_2.powi(l.saturating_sub(last) as i32)
+}
+
+/// An estimate of the error, in squared code values a sample, that the
+/// quantisation of what component `c`'s code-blocks of `tile` hold leaves
+/// in its samples at the resolution a decode discarding `reduce` levels
+/// gives, the codestream having `layers` quality layers, `None` where the
+/// decode takes fewer of them than it has, and the component the
+/// region-of-interest shift `roi`; or, as soon as it is known to be, some
+/// value at least `cap`.
+///
+/// A code-block whose passes reach bit-plane `p` from the bottom leaves
+/// each of its significant coefficients within an interval of its
+/// subband's step times `2^p`, and the error of one spread evenly over its
+/// interval is that squared over twelve; the synthesis carries it to the
+/// samples times its subband's norm squared ([`LOW_NORMS`]). A block's
+/// significant coefficients are taken to be all of them; where every
+/// packet of its resolution's precincts has been read, as many as its
+/// bytes can have given signs to ([`SIGNIFICANT_PER_BYTE`]) where that is
+/// fewer: the encoder found the rest under the step it stopped at, and a
+/// block of an image's smooth part, which holds little more than the zeros
+/// its bytes describe, takes them to be zero with little error. A block a
+/// later packet may refine has stopped where its bytes ran out, and the
+/// rest may be anything under its step. The blocks' errors are summed and
+/// spread over the samples. A block no packet included holds nothing,
+/// which is exact where every packet of its resolution's precincts has
+/// been read: the coefficients the encoder sent none of are those it took
+/// to be zero. Where some packet is still to come, the data is not fine. With the shift, a block's planes are its
+/// subband's and the shift's, and the background's lowest is the bound.
+fn coded_error(tile: &Tile, c: usize, reduce: u8, layers: Option<u16>, roi: u8, cap: f64) -> f64 {
+    let res = tile.comp_resolutions(c);
+    let Some(top) = tile.comps[c].levels.checked_sub(reduce) else {
+        return f64::INFINITY;
+    };
+    let top = usize::from(top);
+    let samples = res[top].rect.area() as f64;
+    if samples == 0.0 {
+        return f64::INFINITY;
+    }
+    let cap = cap * samples;
+    let mut error = 0.0;
+    // From the finest resolution, whose code-blocks a prefix most often
+    // has yet to include, so that a prefix is found coarse at once.
+    for (r, rr) in res[..=top].iter().enumerate().rev() {
+        let read = layers.is_some_and(|l| tile.res_precincts(rr).iter().all(|p| p.complete >= l));
+        // The levels a subband of this resolution is synthesised through.
+        let levels = if r == 0 { top } else { top + 1 - r };
+        for band in tile.res_bands(rr) {
+            let norm = match band.orient {
+                Orient::Ll => synthesis_norm(&LOW_NORMS, levels).powi(2),
+                Orient::Hl | Orient::Lh => {
+                    synthesis_norm(&LOW_NORMS, levels) * synthesis_norm(&HIGH_NORMS, levels)
+                }
+                Orient::Hh => synthesis_norm(&HIGH_NORMS, levels).powi(2),
+            };
+            // A coefficient's error, interval by interval, at its step.
+            let unit = (band.step * norm).powi(2) / 12.0;
+            let planes = band.mb + i32::from(roi);
+            for block in tile.band_blocks(band) {
+                if block.passes == 0 {
+                    if read {
+                        continue;
+                    }
+                    return f64::INFINITY;
+                }
+                // The cleanup pass of the block's top plane, then three
+                // passes a plane.
+                let top = planes - 1 - i32::from(block.zero_planes);
+                let lowest = (top - (block.passes - 1).div_ceil(3) as i32).max(0);
+                let mut significant = block.rect.area();
+                if read {
+                    let bytes: u64 = tile
+                        .block_contributions(block)
+                        .map(|k| u64::from(k.len))
+                        .sum();
+                    significant = significant.min(SIGNIFICANT_PER_BYTE * bytes);
+                }
+                error += unit * 4f64.powi(lowest) * significant as f64;
+                if error >= cap {
+                    return error / samples;
+                }
+            }
+        }
+    }
+    error / samples
 }
 
 /// What the colour transform does in a tile.
@@ -5037,75 +5240,72 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
             let two = banded && split(t);
             let cp = &p.comps[c];
             let tc = component_rect(siz.tile_rect(t), comp.dx.into(), comp.dy.into());
-            let lane = match path {
-                Path::Rev16 | Path::Irr16 => 0,
-                Path::Rev32 => 1,
-                Path::Irr32 => 2,
-                Path::Deep => continue,
-            };
             let levels = cp.style.levels;
             let Some(top) = levels.checked_sub(req.reduce) else {
                 continue;
             };
             let rows = 1u64 << cp.style.ycb;
-            whole[lane] |= !two;
-            for r in 0..=top {
-                if r > 0 {
-                    let size = if lane == 0 { 2 } else { 4 };
-                    let rect = rect_at_level(tc, (levels - r).into());
-                    let (ring, half) = pipeline::level_samples(rect, deep, size);
-                    let j = usize::from(r) - 1;
-                    rings[lane][j] = rings[lane][j].max(ring);
-                    halves[lane][j] = halves[lane][j].max(half);
-                    if let (true, Some((_, rings2, halves2))) = (two, &mut band2) {
-                        let (ring, half) = pipeline::level_samples(rect, true, size);
-                        rings2[lane][j] = rings2[lane][j].max(ring);
-                        halves2[lane][j] = halves2[lane][j].max(half);
+            for &lane in path.counted_lanes() {
+                whole[lane] |= !two;
+                for r in 0..=top {
+                    if r > 0 {
+                        let size = if lane == 0 { 2 } else { 4 };
+                        let rect = rect_at_level(tc, (levels - r).into());
+                        let (ring, half) = pipeline::level_samples(rect, deep, size);
+                        let j = usize::from(r) - 1;
+                        rings[lane][j] = rings[lane][j].max(ring);
+                        halves[lane][j] = halves[lane][j].max(half);
+                        if let (true, Some((_, rings2, halves2))) = (two, &mut band2) {
+                            let (ring, half) = pipeline::level_samples(rect, true, size);
+                            rings2[lane][j] = rings2[lane][j].max(ring);
+                            halves2[lane][j] = halves2[lane][j].max(half);
+                        }
                     }
-                }
-                // One strip a subband, in the order of T.800 F.3.1.
-                let (xcb, ycb) = cp.style.block_size(r);
-                for s in subbands(levels, r) {
-                    let band = band_rect(tc, s.level.into(), s.orient);
-                    let high = rows.min(band.height().into());
-                    let samples = high * u64::from(band.width());
-                    strips[lane][s.index] = strips[lane][s.index].max(samples);
-                    let Some(cells) = &mut cells else {
-                        continue;
-                    };
-                    let (across, _) = block_grid(cp, r, band);
-                    let (count, group, wide) = ahead::cell_grid(across, xcb, band.width().into());
-                    let most = &mut cells[lane][s.index];
-                    *most = (
-                        most.0.max(count),
-                        most.1.max(group),
-                        most.2.max(wide * high),
-                    );
-                    if let (true, Some((cells2, _, _))) = (two, &mut band2) {
-                        let most = &mut cells2[lane][s.index];
+                    // One strip a subband, in the order of T.800 F.3.1.
+                    let (xcb, ycb) = cp.style.block_size(r);
+                    for s in subbands(levels, r) {
+                        let band = band_rect(tc, s.level.into(), s.orient);
+                        let high = rows.min(band.height().into());
+                        let samples = high * u64::from(band.width());
+                        strips[lane][s.index] = strips[lane][s.index].max(samples);
+                        let Some(cells) = &mut cells else {
+                            continue;
+                        };
+                        let (across, _) = block_grid(cp, r, band);
+                        let (count, group, wide) =
+                            ahead::cell_grid(across, xcb, band.width().into());
+                        let most = &mut cells[lane][s.index];
                         *most = (
                             most.0.max(count),
                             most.1.max(group),
                             most.2.max(wide * high),
-                            most.3.max(ahead::edge_rows(ycb)),
                         );
+                        if let (true, Some((cells2, _, _))) = (two, &mut band2) {
+                            let most = &mut cells2[lane][s.index];
+                            *most = (
+                                most.0.max(count),
+                                most.1.max(group),
+                                most.2.max(wide * high),
+                                most.3.max(ahead::edge_rows(ycb)),
+                            );
+                        }
                     }
                 }
-            }
-            let width = rect_at_level(tc, (levels - top).into()).width();
-            lines[lane] = lines[lane].max(width.into());
-            if top == 0 {
-                gathered[lane] = gathered[lane].max(width.into());
-            }
-            tops[lane] = tops[lane].max(Some(top));
-            most_levels[lane] = most_levels[lane].max(Some(levels));
-            if two {
-                lines2[lane] = lines2[lane].max(width.into());
+                let width = rect_at_level(tc, (levels - top).into()).width();
+                lines[lane] = lines[lane].max(width.into());
                 if top == 0 {
-                    gathered2[lane] = gathered2[lane].max(width.into());
+                    gathered[lane] = gathered[lane].max(width.into());
                 }
-                tops2[lane] = tops2[lane].max(Some(top));
-                most_levels2[lane] = most_levels2[lane].max(Some(levels));
+                tops[lane] = tops[lane].max(Some(top));
+                most_levels[lane] = most_levels[lane].max(Some(levels));
+                if two {
+                    lines2[lane] = lines2[lane].max(width.into());
+                    if top == 0 {
+                        gathered2[lane] = gathered2[lane].max(width.into());
+                    }
+                    tops2[lane] = tops2[lane].max(Some(top));
+                    most_levels2[lane] = most_levels2[lane].max(Some(levels));
+                }
             }
         }
         let mut widest = 0;

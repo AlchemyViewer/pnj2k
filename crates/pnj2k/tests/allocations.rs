@@ -19,7 +19,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Limits, Mode,
     decode::{ImageMut, PixelFormat},
-    encode::{ComponentRef, Components, Content},
+    encode::{ComponentRef, Components, Content, Layer},
     jp2::{Colour, Jp2},
 };
 
@@ -532,6 +532,53 @@ fn a_reused_decoder_counts_buffers_of_previous_sample_types() {
         (&irreversible, floating),
         (&irreversible, DecodeRequest::new()),
     ]);
+}
+
+/// A component that a decode's headers give 16-bit fixed point goes to
+/// floating point once its packets show its data is fine, and holds
+/// floating point's chains: the limit the decode is checked against
+/// counts them, on one thread and, with the `parallel` feature, on a pool
+/// of several and over the rows of a tile in two bands. Each decode here
+/// takes floating point, as a request for it gives the same pixels.
+#[test]
+fn a_decode_whose_fine_data_takes_floating_point_stays_within_its_limits() {
+    let _turn = turn();
+    // Every pass at the default step, a code value.
+    let encode = |width: u32, height: u32, seed: u64| {
+        let pixels = picture(width, height, 3, seed);
+        let image = ImageRef::new(&pixels, width, height, width as usize * 3, 3);
+        let params = EncodeParams::builder()
+            .layers(&[Layer::All])
+            .build()
+            .unwrap();
+        Encoder::new(params).encode(&image).unwrap()
+    };
+    let fine = encode(2048, 64, 21);
+    let tall = encode(96, 1024, 22);
+    let float = DecodeRequest::new().fixed_point(false);
+    for data in [&fine, &tall] {
+        let cs = Codestream::parse(data, Mode::Strict).unwrap();
+        assert_eq!(
+            Decoder::new()
+                .decode(&cs, data, &DecodeRequest::new())
+                .unwrap(),
+            Decoder::new().decode(&cs, data, &float).unwrap(),
+            "a fine texture's decode keeps fixed point"
+        );
+    }
+    sequence_within_limits(&[(&fine, DecodeRequest::new()), (&tall, DecodeRequest::new())]);
+    #[cfg(feature = "parallel")]
+    {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let groups = TwoGroups(&pool);
+        pool.install(|| {
+            sequence_within_limits(&[(&fine, DecodeRequest::new().executor(&pool))]);
+            sequence_within_limits(&[(&tall, DecodeRequest::new().executor(&groups))]);
+        });
+    }
 }
 
 /// A decode in two bands keeps a second band's chains, pipes and feeds,

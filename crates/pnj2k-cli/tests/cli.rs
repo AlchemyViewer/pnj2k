@@ -362,9 +362,10 @@ fn decode_reduce_halves_each_side() {
     }
 }
 
-/// A decode gives the same image on every core, its default, as on one
-/// thread or three. Asked for floating point, it gives one within two code
-/// values of the fixed point's, and not the same.
+/// A decode of a file's first layer gives the same image on every core,
+/// its default, as on one thread or three. Asked for floating point, it
+/// gives one within two code values of the fixed point's, and not the
+/// same.
 #[test]
 fn decode_takes_threads_and_floating_point() {
     let dir = scratch("threads");
@@ -374,12 +375,27 @@ fn decode_takes_threads_and_floating_point() {
         .collect();
     write_pnm(&input, 256, 256, 3, &pixels);
     assert_exit(
-        &pnj2k(["encode", path_str(&input), "-o", path_str(&j2c)]),
+        &pnj2k([
+            "encode",
+            path_str(&input),
+            "-o",
+            path_str(&j2c),
+            "--second-life",
+        ]),
         0,
     );
+    // The first of the preset's layers: a decode whose data is fine takes
+    // floating point either way.
     let decode = |name: &str, more: &[&str]| {
         let output = dir.join(name);
-        let mut args = vec!["decode", path_str(&j2c), "-o", path_str(&output)];
+        let mut args = vec![
+            "decode",
+            path_str(&j2c),
+            "-o",
+            path_str(&output),
+            "--layers",
+            "1",
+        ];
         args.extend_from_slice(more);
         assert_exit(&pnj2k(args), 0);
         let (w, h, channels, samples) = read_netpbm(&output);
