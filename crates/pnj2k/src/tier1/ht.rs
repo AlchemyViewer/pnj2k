@@ -591,9 +591,16 @@ impl<'a> Backward<'a> {
 /// past the segment's end.
 struct Mel<'a> {
     data: &'a [u8],
+    /// The byte the word's next bits come from.
     pos: usize,
-    byte: u32,
-    bits: u32,
+    /// The bits not yet read, the next the highest, and how many of them
+    /// are counted: below those the word may hold the bits that follow,
+    /// which the next fill gives it again.
+    word: u64,
+    held: u32,
+    /// Whether the last byte counted is 0xFF, so that the next has seven
+    /// bits.
+    after_ff: bool,
     k: usize,
     run: u32,
     one: bool,
@@ -604,37 +611,60 @@ impl<'a> Mel<'a> {
         Self {
             data,
             pos: prefix,
-            byte: 0,
-            bits: 0,
+            word: 0,
+            held: 0,
+            after_ff: false,
             k: 0,
             run: 0,
             one: false,
         }
     }
 
+    /// Fills the word to 57 bits or more: eight bytes at once where none
+    /// of them, nor the byte before them, is 0xFF, and otherwise a byte at
+    /// a time.
     #[inline]
-    fn bit(&mut self) -> u32 {
-        if self.bits == 0 {
-            self.bits = if self.byte == 0xFF { 7 } else { 8 };
-            self.byte = self.data.get(self.pos).map_or(0xFF, |&b| b.into());
-            self.pos += 1;
+    fn fill(&mut self) {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        if !self.after_ff
+            && let Some(eight) = self.data.get(self.pos..).and_then(|d| d.first_chunk::<8>())
+        {
+            let word = u64::from_be_bytes(*eight);
+            // No byte of the eight is 0xFF: they are 64 bits as they are.
+            if (!word).wrapping_sub(ONES) & word & (ONES << 7) == 0 {
+                self.word |= word >> self.held;
+                self.pos += ((63 - self.held) >> 3) as usize;
+                self.held |= 0x38;
+                return;
+            }
         }
-        self.bits -= 1;
-        self.byte >> self.bits & 1
+        while self.held <= 56 {
+            let n = if self.after_ff { 7 } else { 8 };
+            let byte = self.data.get(self.pos).map_or(0xFF, |&b| b);
+            self.pos += 1;
+            self.word |= u64::from(byte & (0xFF >> (8 - n))) << (64 - n - self.held);
+            self.held += n;
+            self.after_ff = byte == 0xFF;
+        }
     }
 
     /// The next run of MEL symbols: the zeros it has, and whether a one
     /// ends it.
     fn next_run(&mut self) -> (u32, bool) {
+        // A run takes six bits at the most.
+        if self.held < 6 {
+            self.fill();
+        }
         let e = MEL_E[self.k];
-        if self.bit() == 1 {
+        if self.word >> 63 == 1 {
             self.k = (self.k + 1).min(12);
+            self.word <<= 1;
+            self.held -= 1;
             (1 << e, false)
         } else {
-            let mut run = 0;
-            for _ in 0..e {
-                run = run << 1 | self.bit();
-            }
+            let run = (self.word << 1 >> 1 >> (63 - e)) as u32;
+            self.word <<= 1 + e;
+            self.held -= 1 + e;
             self.k = self.k.saturating_sub(1);
             (run, true)
         }

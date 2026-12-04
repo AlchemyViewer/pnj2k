@@ -460,3 +460,79 @@ fn suffix_lengths_are_those_t814_allows() {
         );
     }
 }
+
+/// The MEL decoder as it was, a bit at a time (T.814 7.1.3, 7.3.3), which
+/// [`Mel`] is held to.
+struct MelBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    byte: u32,
+    bits: u32,
+    k: usize,
+}
+
+impl MelBits<'_> {
+    fn bit(&mut self) -> u32 {
+        if self.bits == 0 {
+            self.bits = if self.byte == 0xFF { 7 } else { 8 };
+            self.byte = self.data.get(self.pos).map_or(0xFF, |&b| b.into());
+            self.pos += 1;
+        }
+        self.bits -= 1;
+        self.byte >> self.bits & 1
+    }
+
+    fn next_run(&mut self) -> (u32, bool) {
+        let e = MEL_E[self.k];
+        if self.bit() == 1 {
+            self.k = (self.k + 1).min(12);
+            (1 << e, false)
+        } else {
+            let mut run = 0;
+            for _ in 0..e {
+                run = run << 1 | self.bit();
+            }
+            self.k = self.k.saturating_sub(1);
+            (run, true)
+        }
+    }
+}
+
+/// The MEL decoder, which reads a word filled eight bytes at a time, gives
+/// the runs one reading a bit at a time gives: of bytes with and without
+/// bytes of 0xFF, of runs of eight or more bytes without, from any byte,
+/// and far past their end, where both read ones.
+#[test]
+fn the_mel_decoder_reads_the_runs_a_bit_at_a_time_reads() {
+    let mut rng = Rng(0x7_1_3_7_3_3);
+    for round in 0..3000 {
+        let len = 1 + rng.below(48) as usize;
+        // One byte in this many is 0xFF, or none.
+        let ff = [0, 2, 5, 16, 64][rng.below(5) as usize];
+        let data: Vec<u8> = (0..len)
+            .map(|_| {
+                if ff > 0 && rng.below(ff) == 0 {
+                    0xFF
+                } else {
+                    rng.next() as u8
+                }
+            })
+            .collect();
+        let prefix = rng.below(len as u64) as usize;
+        let mut mel = Mel::new(&data, prefix);
+        let mut bits = MelBits {
+            data: &data,
+            pos: prefix,
+            byte: 0,
+            bits: 0,
+            k: 0,
+        };
+        for run in 0..200 {
+            assert_eq!(
+                mel.next_run(),
+                bits.next_run(),
+                "round {round}, run {run}, {data:02x?} from {prefix}"
+            );
+        }
+    }
+}

@@ -236,8 +236,11 @@ each byte with the one after it, so they find it as they unstuff, and
 only the pairs of bytes between the bit-streams' bytes are looked at
 apart. Its first sweep goes as fast as each codeword's length follows
 from the bits before it: a pair of quads is three looks in tables, made
-so that an entry has its length where a shift takes it and its part of
-the next quad's context where an index does. Its second sweep takes four
+so that an entry has its length where a shift takes it as it is, with no
+mask, and its part of the next quad's context where an index does, and a
+pair's first look reads the bits the pair before it left while the word
+is filled. The MEL decoder it calls for a run reads a word filled eight
+bytes at a time where none of them is 0xFF. Its second sweep takes four
 quads to a vector, one to each 128 bits: the sixteen bytes from a quad's
 first bit hold its four samples, a byte shuffle picks each sample's out,
 and the magnitudes, the signs and the exponents the next row of quads

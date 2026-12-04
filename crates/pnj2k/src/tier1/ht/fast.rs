@@ -529,10 +529,27 @@ impl<'a> Bits<'a> {
         self.held |= 0x38;
     }
 
+    /// [`fill`](Self::fill), of a word whose count of bits is the low six
+    /// bits of `held`, as [`skip_entry`](Self::skip_entry) leaves it.
+    #[inline(always)]
+    fn fill_low(&mut self) {
+        self.held &= 63;
+        self.fill();
+    }
+
     #[inline(always)]
     fn skip(&mut self, n: u32) {
         self.hold >>= n;
         self.held -= n;
+    }
+
+    /// Skips the bits that the low six bits of a table's `entry` count,
+    /// which a shift takes from the entry as it is: of `held`, only the
+    /// low six bits then count ([`fill_low`](Self::fill_low)).
+    #[inline(always)]
+    fn skip_entry(&mut self, entry: u32) {
+        self.hold = self.hold.wrapping_shr(entry);
+        self.held = self.held.wrapping_sub(entry);
     }
 
     /// The next `n` bits, of those the last fill left.
@@ -545,7 +562,7 @@ impl<'a> Bits<'a> {
 
     /// The bits read.
     fn read(&self) -> usize {
-        8 * self.at - self.held as usize
+        8 * self.at - (self.held & 63) as usize
     }
 }
 
@@ -575,17 +592,18 @@ impl Codewords<'_> {
     }
 
     /// The codeword of a quad (T.814 7.3.5) whose context is `context`,
-    /// as an index into `table` has it, or none for a quad that the MEL
-    /// bit-stream says has nothing significant.
+    /// as an index into `table` has it, found in the low seven bits of
+    /// `bits`, which are those of the word; or none for a quad that the
+    /// MEL bit-stream says has nothing significant.
     #[inline(always)]
-    fn quad(&mut self, mel: &mut Mel<'_>, table: &[u32; 1024], context: u32) -> u32 {
+    fn quad(&mut self, mel: &mut Mel<'_>, table: &[u32; 1024], context: u32, bits: u64) -> u32 {
         // A quad with nothing significant beside it has a MEL symbol: 0
         // where it has nothing significant itself.
         if context == 0 && !self.symbol(mel) {
             return 0;
         }
-        let entry = table[(context as usize | (self.bits.hold & 127) as usize) & 1023];
-        self.bits.skip(entry & 63);
+        let entry = table[(context as usize | (bits & 127) as usize) & 1023];
+        self.bits.skip_entry(entry);
         entry
     }
 }
@@ -605,10 +623,12 @@ fn next_run(mel: &mut Mel<'_>) -> u32 {
 /// The sweep goes as fast as each codeword's length follows from the
 /// bits before it: a pair of quads is two looks in [`CODEWORDS`] and one
 /// in [`RESIDUALS`], each waiting on the one before. So that nothing else
-/// waits, an entry has its length where a shift takes it and its part of
-/// the next quad's context where an index does; what the row above gives
-/// a context is made while that row is read; and the MEL decoder is here
-/// a count of the zeros left of its run.
+/// waits, an entry has its length where a shift takes it as it is, with
+/// no mask, and its part of the next quad's context where an index does;
+/// a pair's first look reads the bits the pair before it left, so that
+/// it waits on no fill; what the row above gives a context is made while
+/// that row is read; and the MEL decoder is here a count of the zeros
+/// left of its run.
 #[inline(always)]
 fn first_sweep(
     mut codewords: Codewords<'_>,
@@ -626,6 +646,8 @@ fn first_sweep(
     // A codeword's part in the row below's contexts: whether its quad's
     // lower samples are significant, the first column's and the second's.
     let lower = |codeword: u32| (codeword >> (PATTERN + 1) & 1, codeword >> (PATTERN + 3) & 1);
+    // The first pair's first look reads the bits filled here.
+    codewords.bits.fill_low();
     for (qy, row) in quads.chunks_mut(qw).enumerate() {
         let top = qy == 0;
         let table = &CODEWORDS[usize::from(!top)];
@@ -637,11 +659,15 @@ fn first_sweep(
         let mut x = 0;
         for pair in row.chunks_mut(2) {
             let (above, _) = north[x..].split_first_chunk_mut::<3>()?;
-            // A pair of quads takes 30 bits at most.
-            codewords.bits.fill();
-            let first = codewords.quad(mel, table, u32::from(above[1]) | west);
+            // A pair of quads takes 30 bits at most, so that the pair
+            // before left 26 or more, of which the first look reads seven
+            // while the word is filled.
+            let left = codewords.bits.hold;
+            codewords.bits.fill_low();
+            let first = codewords.quad(mel, table, u32::from(above[1]) | west, left);
             let second = if pair.len() == 2 {
-                codewords.quad(mel, table, u32::from(above[2]) | (first & NEXT))
+                let context = u32::from(above[2]) | (first & NEXT);
+                codewords.quad(mel, table, context, codewords.bits.hold)
             } else {
                 0
             };
@@ -668,7 +694,7 @@ fn first_sweep(
             if one >= 28 || other >= 28 {
                 return None;
             }
-            codewords.bits.skip(found & 63);
+            codewords.bits.skip_entry(found);
             pair[0] = first | (base + (found >> 17 & 7) + one as u32) << RESIDUAL;
             if let Some(quad) = pair.get_mut(1) {
                 *quad = second | (base + (found >> 20 & 7) + other as u32) << RESIDUAL;
