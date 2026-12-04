@@ -147,8 +147,11 @@ jobs:
     env:
       # The commit signed tag v2.5.4 points to, not a moving branch.
       OPENJPEG_REV: 6c4a29b00211eb0430fa0e5e890f1ce5c80f409f
-      PNJ2K_OPENJPEG_DIR: ${{ runner.temp }}/openjpeg-2.5.4
     steps:
+      # A job's env cannot read the runner context, and a workflow that
+      # tries is not run at all: the steps after this one take the place
+      # in the runner's temporary directory from it.
+      - run: echo "PNJ2K_OPENJPEG_DIR=$RUNNER_TEMP/openjpeg-2.5.4" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -187,10 +190,13 @@ jobs:
     env:
       # The commit tag 0.33.0 points to, not a moving branch.
       OPENJPH_REV: 345a8bcd1c7a3908e3870797057277660a412073
-      OPENJPH_PREFIX: ${{ runner.temp }}/openjph-0.33.0
-      # Where the install puts ojph_compress and ojph_expand.
-      PNJ2K_OPENJPH_DIR: ${{ runner.temp }}/openjph-0.33.0/bin
     steps:
+      # The install's place, and where it puts ojph_compress and
+      # ojph_expand, in the runner's temporary directory, which a job's env
+      # cannot read.
+      - run: |
+          echo "OPENJPH_PREFIX=$RUNNER_TEMP/openjph-0.33.0" >> "$GITHUB_ENV"
+          echo "PNJ2K_OPENJPH_DIR=$RUNNER_TEMP/openjph-0.33.0/bin" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -234,7 +240,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # The minimal profile it installs has no rustfmt, which the steps
+      # below run.
       - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |

@@ -771,7 +771,7 @@ fn encode_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_encode_par
     e.rate = if p.bool() { p.f64() as f32 } else { 0.0 };
     e.quality_cap = if p.bool() { p.f64() as f32 } else { 0.0 };
     e.preset = p.rarely(1..=2);
-    e.reserved = u32::from(p.int(0u8..=31) == 31);
+    e.threads = p.rarely(1..=3);
     if p.bool() {
         let cs = codestream_params(p, held);
         e.codestream = array_of(held, p, &[cs]);

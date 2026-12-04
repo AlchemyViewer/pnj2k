@@ -319,9 +319,13 @@ pub(crate) fn target_dir(root: &Path) -> PathBuf {
 /// system libraries its static library needs, as rustc lists them for it:
 /// the standard library's, and with the `mimalloc` feature that
 /// allocator's too. Everything else cargo prints is passed on.
+///
+/// The build prints no colour, whatever `CARGO_TERM_COLOR` says, as in CI:
+/// rustc's note would end in a reset sequence that stays on the last
+/// library, `-lc\x1b[0m`, which no linker finds.
 fn build_listing_libs(build: &mut Command) -> Result<Vec<String>, String> {
     let mut child = build
-        .args(["--", "--print=native-static-libs"])
+        .args(["--color=never", "--", "--print=native-static-libs"])
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cargo: {e}"))?;

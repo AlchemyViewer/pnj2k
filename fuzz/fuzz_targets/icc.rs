@@ -16,7 +16,10 @@ mod held;
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Limits, Mode, decode::PixelFormat, encode::Content};
+use pnj2k::{
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Limits, Mode,
+    decode::PixelFormat, encode::Content,
+};
 
 /// The side of the image.
 const SIDE: u32 = 16;
