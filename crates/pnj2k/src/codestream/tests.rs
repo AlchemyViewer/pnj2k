@@ -380,6 +380,83 @@ fn a_length_spanning_a_tiles_own_tile_parts_ends_at_the_first_sot() {
     assert_eq!(strict(&b).tiles[0].as_ref().unwrap().parts, [0, 1]);
 }
 
+/// In an image of several tiles, lenient mode takes a tile-part's length
+/// unsearched where every tile has a tile-part after it in the order of
+/// their indices, or as many as it counts: a tile-part hidden in it would
+/// make one of their indices or counts wrong. Packet data that holds an
+/// SOT marker, which it cannot, shows which tile-parts are searched: that
+/// one ends there. Strict mode searches every tile-part, and a length
+/// that spans another tile's tile-part is still found.
+#[test]
+fn tile_parts_of_several_tiles_that_follow_on_are_taken_unsearched() {
+    let stray = [1, 0xFF, 0x90, 2];
+    let plain = [1, 2, 3, 4];
+    let len = tile_part(0, &[], &plain, None).len();
+    let offset = |i: usize| main_header(3).len() + i * len;
+    // Three tiles of two tile-parts each, the tiles in turn, every one
+    // counting `count`; tile-part `bad` holds `stray`, tile-part `long` a
+    // length that runs on by `over` tile-parts.
+    let image = |count: u8, bad: Option<usize>, long: Option<(usize, usize)>| {
+        let parts: Vec<Vec<u8>> = (0..6)
+            .map(|i| {
+                let payload = if bad == Some(i) { &stray } else { &plain };
+                let psot = long
+                    .filter(|&(at, _)| at == i)
+                    .map(|(_, over)| ((over + 1) * len) as u32);
+                let mut tp =
+                    part_index(tile_part((i % 3) as u16, &[], payload, psot), (i / 3) as u8);
+                tp[11] = count;
+                tp
+            })
+            .collect();
+        eoc([main_header(3), parts.concat()].concat())
+    };
+    let mismatch = |cs: &Codestream, offset: usize| {
+        cs.warnings().first() == Some(&Warning::LengthMismatch { offset })
+    };
+    // Counted, every tile-part is spared the search, but not in strict
+    // mode.
+    for bad in 0..6 {
+        let b = image(2, Some(bad), None);
+        let cs = lenient(&b);
+        assert_eq!(cs.warnings(), [], "{bad}");
+        assert_eq!(cs.tile_parts.len(), 6);
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(Warning::LengthMismatch {
+                offset: offset(bad)
+            })
+        );
+    }
+    // Uncounted, the tile-parts before the last of each tile are spared.
+    for bad in 0..6 {
+        let b = image(0, Some(bad), None);
+        assert_eq!(mismatch(&lenient(&b), offset(bad)), bad >= 3, "{bad}");
+    }
+    // Lengths spanning another tile's tile-part, landing on an SOT or on
+    // EOC, counted and not.
+    for count in [0, 2] {
+        for (long, over) in [(1, 1), (2, 2), (4, 1), (3, 2)] {
+            let b = image(count, None, Some((long, over)));
+            let cs = lenient(&b);
+            assert!(
+                mismatch(&cs, offset(long)),
+                "{count} {long} {over}: {:?}",
+                cs.warnings()
+            );
+            assert_eq!(cs.tile_parts.len(), 6);
+        }
+    }
+    // A prefix that ends inside the last tile-part, whose tile then has
+    // fewer than it counts: the tile-parts before that tile's last whole
+    // one are spared.
+    for bad in 0..5 {
+        let b = image(2, Some(bad), None);
+        let cs = lenient(&b[..b.len() - 4]);
+        assert_eq!(mismatch(&cs, offset(bad)), bad >= 2, "{bad}");
+    }
+}
+
 /// An SOP marker segment's packet number (Nsop, T.800 A.8.1) may hold an
 /// 0xFF before a byte that makes an SOT or EOC code, its own or the packet
 /// body's first: no tile-part ends there, whether its length is searched,

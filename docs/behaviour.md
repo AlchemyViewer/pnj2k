@@ -311,9 +311,13 @@ In lenient mode:
   length that lands where the tile's next tile-part by its index (TPsot)
   begins, or on EOC once the tile has as many tile-parts as it counts
   (TNsot), without searching the bytes it spans: a tile-part hidden in
-  them would make the index or the count wrong as well. Strict mode
-  searches every tile-part. A zero length on the last tile-part runs to
-  EOC, as A.4.2 allows.
+  them would make the index or the count wrong as well. In an image of
+  several tiles it takes so the length of a tile-part where, walking the
+  tile-parts along their lengths, each with the index that follows its
+  tile's last, every tile has a tile-part after it or as many as it
+  counts: one hidden in it would make an index or a count wrong. Strict
+  mode searches every tile-part. A zero length on the last tile-part runs
+  to EOC, as A.4.2 allows.
 - **Tile-parts.** A tile-part naming a tile the image does not have is
   skipped (`Warning::BadTileIndex`). A tile-part whose index (TPsot) is not
   the number of its tile's tile-parts before it, or is 255, past the 254

@@ -742,6 +742,7 @@ impl Codestream {
             qcd,
             end: self.main_end,
         };
+        parser.spare(main.siz, main.end);
         let rest = parser.rest(&main, Some(&self.main_params));
         again.spare = std::mem::take(&mut parser.spare);
         let rest = rest?;
@@ -1554,6 +1555,11 @@ struct Parser<'a, L: MarkerLog = ()> {
     /// the first of its tile to ([`Tile`]'s `count`): the tile, the count,
     /// and where its SOT marker starts.
     counts: Vec<(u32, u8, usize)>,
+    /// Where an image of several tiles has the first tile-part whose
+    /// length a lenient parse does not take unsearched where it lands on
+    /// an SOT or EOC marker: it takes those before it so
+    /// ([`spared_end`](Self::spared_end)).
+    spared: usize,
     /// The main header's CAP marker segment, once read.
     cap: Option<segments::Cap>,
     /// The latest place, in the order T.800 A.5.2, A.5.3 and T.814 A.6 put
@@ -1620,6 +1626,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             later_seen: false,
             parts_in_order: true,
             counts: Vec::new(),
+            spared: 0,
             cap: None,
             placed: 0,
             cpf: None,
@@ -1682,6 +1689,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             qcd: &qcd,
             end: main_end,
         };
+        self.spare(&siz, main_end);
         let rest = self.rest(&main, None)?;
         let Some(main_params) = rest.main_params else {
             unreachable!("a walk that keeps no parameters works the main header's out")
@@ -2476,8 +2484,10 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         // index and count, from this one to where its length lands, no
         // tile-part lies hidden in it but by damage to those as well:
         // another would be the tile's, and come between. Lenient mode
-        // spares that tile-part the search for one; strict mode, which
-        // fails on such damage, searches every tile-part.
+        // spares that tile-part the search for one, as it does those of an
+        // image of several tiles that follow on, tile by tile
+        // (`tile_part_end`); strict mode, which fails on such damage,
+        // searches every tile-part.
         let follows = self.w.mode() == Mode::Lenient
             && known
             && siz.tiles() == 1
@@ -2520,6 +2530,135 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         }
     }
 
+    /// Sets where the tile-parts of an image of `siz`'s tiles, from the SOT
+    /// marker at `from`, that a lenient parse takes the lengths of
+    /// unsearched end, where it has more than one ([`spared_end`]): a parse
+    /// does so before it walks them ([`rest`](Self::rest)).
+    ///
+    /// [`spared_end`]: Self::spared_end
+    fn spare(&mut self, siz: &Siz, from: usize) {
+        if self.w.mode() == Mode::Lenient && siz.tiles() > 1 {
+            self.spared = self.spared_end(from, siz.tiles());
+        }
+    }
+
+    /// Where the first tile-part lies, from the SOT marker at `from`, that a
+    /// lenient parse of an image of `tiles` tiles, more than one, does not
+    /// spare the search for an SOT or EOC marker its length spans
+    /// ([`tile_part_end`](Self::tile_part_end)): it takes the lengths of
+    /// those before it as they are.
+    ///
+    /// The tile-parts are walked along their lengths (Psot) from `from`,
+    /// as far as each names a tile the image has, has the index (TPsot) its
+    /// tile's tile-parts before it on the walk give it, from 0, and has a
+    /// length of at least 14 that lands on an SOT or EOC marker in the
+    /// data, as one the parse takes does ([`walk_link`](Self::walk_link)).
+    /// Their indices hold every tile's tile-parts in the codestream to the
+    /// order of their index (T.800 Table A.5), so a tile-part hidden in the
+    /// bytes one of them spans would have an index past all of those of its
+    /// tile before it on the walk. Where its tile has a tile-part later on
+    /// the walk, that one's index would then be wrong; where its tile has
+    /// as many tile-parts on the walk as every count (TNsot) of them says,
+    /// its own would be past the count. So a tile-part on the walk is
+    /// spared where every tile has a tile-part later on it, or has as many
+    /// as it counts: as in an image of one tile ([`follows_on`]), one
+    /// hidden in it would take damage to others as well.
+    ///
+    /// [`follows_on`]: Self::follows_on
+    // Out of line, so that the parse of an image of one tile, which never
+    // calls it, is laid out as it was without it.
+    #[inline(never)]
+    fn spared_end(&self, from: usize, tiles: u32) -> usize {
+        /// What the walk has met of a tile.
+        #[derive(Clone, Copy, Default)]
+        struct Met {
+            /// Its tile-parts.
+            parts: u8,
+            /// The count (TNsot) they give, 0 where none gives one.
+            count: u8,
+            /// Whether two of them give different counts.
+            mixed: bool,
+            /// The number of its last tile-part on the walk, from 0.
+            last: u32,
+        }
+        // A tile with no tile-part on the walk spares none: so where the
+        // walk has fewer tile-parts than there are tiles, as a prefix that
+        // ends in the first tile-parts has, nothing more is asked of it.
+        let mut links = 0;
+        let mut pos = from;
+        while let Some((.., next)) = self.walk_link(pos, tiles) {
+            links += 1;
+            pos = next;
+            if self.code(next) == Some(EOC) {
+                break;
+            }
+        }
+        if links < tiles {
+            return from;
+        }
+        let mut met = vec![Met::default(); tiles as usize];
+        let mut walked = 0u32;
+        let mut pos = from;
+        while let Some((tile, index, count, next)) = self.walk_link(pos, tiles) {
+            let m = &mut met[tile];
+            if index == 255 || index != m.parts {
+                break;
+            }
+            m.parts += 1;
+            if m.count == 0 {
+                m.count = count;
+            } else if count != 0 && count != m.count {
+                m.mixed = true;
+            }
+            m.last = walked;
+            walked += 1;
+            pos = next;
+            if self.code(next) == Some(EOC) {
+                break;
+            }
+        }
+        // The tile-parts numbered below it are spared: every tile that has
+        // not as many as it counts has one at or after it, and a tile with
+        // none spares none.
+        let spared = met
+            .iter()
+            .filter(|m| m.mixed || m.count == 0 || m.count != m.parts)
+            .map(|m| if m.parts == 0 { 0 } else { m.last })
+            .min()
+            .unwrap_or(u32::MAX);
+        if spared >= walked {
+            return pos;
+        }
+        let mut pos = from;
+        for _ in 0..spared {
+            let Some((.., next)) = self.walk_link(pos, tiles) else {
+                unreachable!("the walk passed this tile-part before")
+            };
+            pos = next;
+        }
+        pos
+    }
+
+    /// The tile-part whose SOT marker is at `pos`, where it names one of
+    /// the image's `tiles` tiles, has a length (Psot) of at least 14 and
+    /// that length lands on an SOT or EOC marker in the data: its tile,
+    /// index (TPsot) and count (TNsot), and where it ends. A tile-part
+    /// header then ends no later than the tile-part, and the parse takes
+    /// the length ([`tile_part`](Self::tile_part)) where it is spared the
+    /// search.
+    fn walk_link(&self, pos: usize, tiles: u32) -> Option<(usize, u8, u8, usize)> {
+        let data = self.data;
+        if self.code(pos) != Some(SOT) || pos + 12 > self.end || u16_at(data, pos + 2) != Some(10) {
+            return None;
+        }
+        let tile = u32::from(u16_at(data, pos + 4)?);
+        let psot = u32_at(data, pos + 6)? as usize;
+        let next = pos.checked_add(psot)?;
+        let lands = matches!(self.code(next), Some(SOT | EOC));
+        (tile < tiles && psot >= 14 && lands)
+            .then(|| (tile as usize, data[pos + 10], data[pos + 11], next))
+    }
+
     /// Records that the data ends before the codestream does, and warns of
     /// it.
     fn cut_short(&mut self) -> Result<(), Error> {
@@ -2529,8 +2668,10 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
 
     /// Where a tile-part's packet data ends within the data, where its
     /// length says it ends, and where the next marker starts. Where it
-    /// `follows` on to the marker its length lands on, its packet data is
-    /// not searched for one.
+    /// `follows` on to the marker its length lands on, or begins before
+    /// where the tile-parts of an image of several tiles are spared
+    /// ([`spared_end`](Self::spared_end)), its packet data is not searched
+    /// for one.
     fn tile_part_end(
         &mut self,
         sot: usize,
@@ -2545,7 +2686,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             // Packet data holds neither marker, so one inside the length
             // ends the tile-part there: the length spans the tile-parts
             // after it.
-            let inside = if follows {
+            let inside = if follows || sot < self.spared {
                 None
             } else {
                 find_sot_or_eoc::<true>(data, from, e)
