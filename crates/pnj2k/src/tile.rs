@@ -134,6 +134,10 @@ pub(crate) fn subbands(levels: u8, r: u8) -> impl ExactSizeIterator<Item = Subba
 /// A tile's geometry and Tier-2 state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Tile {
+    /// The magnitude bound B the codestream laid out last declares of its
+    /// HT cleanup magnitudes ([`Codestream::magnitude_bound`]), which a
+    /// strict decode holds its code-blocks to ([`magnitude_bits`]).
+    pub(crate) magnitude_bound: Option<u8>,
     pub(crate) comps: Vec<TileComp>,
     pub(crate) resolutions: Vec<Res>,
     pub(crate) bands: Vec<Band>,
@@ -269,6 +273,11 @@ pub(crate) struct Band {
     pub(crate) ycb: u8,
     /// Magnitude bit-planes, Mb (T.800 E.1.1.1).
     pub(crate) mb: i32,
+    /// What T.814 8.7.3 adds to an HTJ2K codestream's magnitude bound B for
+    /// the HT cleanup magnitudes of the subband, where B is 31 or less
+    /// ([`magnitude_bits`]): under the irreversible wavelet its
+    /// decomposition level less one, and under the reversible nothing.
+    pub(crate) magb: i8,
     /// The quantisation step, for the irreversible path.
     pub(crate) step: f64,
     /// The code-block grid's first column and row, and its size.
@@ -539,6 +548,31 @@ fn quantised(
     Ok((mb, step))
 }
 
+/// What T.814 8.7.3 adds to the magnitude bound B for a subband at
+/// decomposition level `level` of a tile-component of parameters `cp`
+/// ([`Band::magb`]).
+fn magb(cp: &CompParams, level: u8) -> i8 {
+    if cp.style.reversible {
+        0
+    } else {
+        level as i8 - 1
+    }
+}
+
+/// The most bits an HT cleanup magnitude of a subband may have, in a
+/// codestream that declares the magnitude bound `b` (T.814 A.3.7): it lies
+/// below 2^`b` where `b` passes 31 or the subband is of the reversible
+/// wavelet, and otherwise below 2^min(31, `b` + nb - 1), nb the subband's
+/// decomposition level, of which the subband keeps what it adds
+/// ([`Band::magb`]).
+pub(crate) fn magnitude_bits(b: u8, band: &Band) -> u32 {
+    if b > 31 {
+        u32::from(b)
+    } else {
+        (i32::from(b) + i32::from(band.magb)).clamp(0, 31) as u32
+    }
+}
+
 /// The precincts across and down a resolution of area `rr` whose
 /// precincts are 2^`ppx` by 2^`ppy` (T.800 B.6): none where it is empty.
 pub(crate) fn precinct_counts(rr: Rect, ppx: u8, ppy: u8) -> (u32, u32) {
@@ -744,6 +778,7 @@ impl Tile {
         rect: Rect,
         p: &TileParams,
     ) -> Result<(), Error> {
+        self.magnitude_bound = cs.magnitude_bound;
         self.lay(&cs.siz, &cs.limits, rect, p, true)
     }
 
@@ -760,6 +795,7 @@ impl Tile {
         let limits = cs
             .limits
             .max_layout_bytes(bytes.min(cs.limits.max_layout_bytes));
+        self.magnitude_bound = cs.magnitude_bound;
         self.lay(&cs.siz, &limits, rect, p, true)
     }
 
@@ -1017,6 +1053,7 @@ impl Tile {
                         xcb,
                         ycb,
                         mb,
+                        magb: magb(cp, level),
                         step,
                         bx0,
                         by0,
@@ -1294,10 +1331,12 @@ impl Tile {
                         }
                         None => quantised(cp, precision, s.index, s.level, s.orient)?,
                     };
+                    let magb = magb(cp, s.level);
                     let band = &mut self.bands[at];
                     blocks += u64::from(band.bw) * u64::from(band.bh);
-                    stepped |= band.mb != mb || band.step.to_bits() != step.to_bits();
-                    (band.mb, band.step) = (mb, step);
+                    stepped |=
+                        band.mb != mb || band.step.to_bits() != step.to_bits() || band.magb != magb;
+                    (band.mb, band.step, band.magb) = (mb, step, magb);
                 }
             }
             if from.is_none() {
@@ -2261,6 +2300,51 @@ mod tests {
         assert_eq!(tile.generation(), generation);
         assert_ne!(tile.bands_laid(), bands);
         assert_eq!(steps(&tile, 1), steps(&laid(&stepped, 0), 1));
+    }
+
+    /// What T.814 8.7.3 adds to an HTJ2K codestream's magnitude bound B for
+    /// each subband: under the irreversible wavelet its decomposition level
+    /// less one, under the reversible nothing, as a layout laid again of the
+    /// same geometry under the other wavelet keeps it too; and the bits a
+    /// magnitude may have under each bound.
+    #[test]
+    fn subbands_keep_what_the_magnitude_bound_adds() {
+        let cod = |wavelet: u8| [0, 0, 0, 1, 0, 2, 4, 4, 0, wavelet];
+        let mut irreversible = vec![0x42];
+        for _ in 0..7 {
+            irreversible.extend_from_slice(&[8 << 3, 0]);
+        }
+        let reversible = [0x40, 8 << 3, 8 << 3, 8 << 3, 8 << 3, 8 << 3, 8 << 3, 8 << 3];
+        let sizes = [16, 16, 0, 0, 16, 16, 0, 0];
+        let irr = parsed(sizes, &[(1, 1)], &cod(0), &irreversible);
+        let rev = parsed(sizes, &[(1, 1)], &cod(1), &reversible);
+        let magb = |t: &Tile| t.bands.iter().map(|b| b.magb).collect::<Vec<_>>();
+        // LL and the first resolution's at level 2, the next's at level 1.
+        assert_eq!(magb(&laid(&irr, 0)), [1, 1, 1, 1, 0, 0, 0]);
+        assert_eq!(magb(&laid(&rev, 0)), [0; 7]);
+        let mut tile = Tile::default();
+        for cs in [&rev, &irr, &rev, &irr] {
+            tile.layout(cs, cs.siz.tile_rect(0), cs.tile_params(0))
+                .unwrap();
+            assert_eq!(magb(&tile), magb(&laid(cs, 0)));
+            assert_eq!(tile.magnitude_bound, None);
+        }
+        let band = |magb| Band {
+            magb,
+            ..Band::default()
+        };
+        for (b, magb, bits) in [
+            (8, 0, 8),
+            (31, 0, 31),
+            (11, 1, 12),
+            (11, 3, 14),
+            (30, 4, 31),
+            (8, -1, 7),
+            (35, 3, 35),
+            (74, 5, 74),
+        ] {
+            assert_eq!(magnitude_bits(b, &band(magb)), bits, "B {b}, {magb}");
+        }
     }
 
     /// With no quantisation, Mb is each subband's exponent and the guard

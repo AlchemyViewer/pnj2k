@@ -40,7 +40,7 @@ use crate::codestream::{Rect, block_style};
 use crate::error::Warnings;
 use crate::limits::grow_exact;
 use crate::tier1::{self, Block, Faults};
-use crate::tile::{Band, CodeBlock, Contribution, Kind, Orient, Tile, part1_style};
+use crate::tile::{Band, CodeBlock, Contribution, Kind, Orient, Tile, magnitude_bits, part1_style};
 use crate::transform::kernels::{self, Across, FIX, Groups, K};
 use crate::transform::{reflect, vector};
 use crate::{Error, Mode, Warning};
@@ -628,7 +628,7 @@ fn decode_gathered(
         style: cb.style(style),
         planes,
         contributions: gather,
-        strict: strict(input, cb, planes),
+        strict: strict(input, band, cb, planes),
     };
     let faults = t1.decode(input.data, &blk);
     #[cfg(test)]
@@ -668,18 +668,22 @@ fn decode_as_part1(
         style: part1_style(style),
         planes,
         contributions: gather,
-        strict: strict(input, cb, planes),
+        strict: strict(input, band, cb, planes),
     };
     t1.decode_generic(input.data, &blk)
 }
 
-/// What a decode of `input` holds code-block `cb`, of `planes` bit-planes,
-/// to beyond decoding it, where the decode is strict.
+/// What a decode of `input` holds code-block `cb` of `band`, of `planes`
+/// bit-planes, to beyond decoding it, where the decode is strict.
 #[inline]
-fn strict(input: &Input<'_>, cb: &CodeBlock, planes: u32) -> Option<tier1::Strict> {
+fn strict(input: &Input<'_>, band: &Band, cb: &CodeBlock, planes: u32) -> Option<tier1::Strict> {
     input.strict.then(|| tier1::Strict {
         // The zero bit-planes and those coded: Mb and the shift.
         top: planes + u32::from(cb.zero_planes),
+        magb: input
+            .tile
+            .magnitude_bound
+            .map_or(u32::MAX, |b| magnitude_bits(b, band)),
     })
 }
 

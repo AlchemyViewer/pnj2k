@@ -44,7 +44,9 @@
 //! first set with its zero bit-planes, have such magnitudes. Only bits
 //! above the sub-band's Mb and its region-of-interest shift, which 7.6
 //! gives no place, are wrong: a lenient decode reads them as any, and a
-//! strict one finds them a fault of the block ([`Strict::top`]).
+//! strict one finds them a fault of the block ([`Strict::top`]), as it
+//! does a magnitude past the bound its codestream's CAP marker segment
+//! declares ([`Strict::magb`]).
 //!
 //! A block of more bit-planes than a magnitude holds keeps its
 //! [`MAX_PLANES`] most significant, as the generic decoder does. A cleanup
@@ -663,11 +665,13 @@ fn exponent(m: u64, plane: u32) -> u32 {
 /// The most bits a magnitude of the HT cleanup pass at bit-plane `plane` of
 /// `blk` may have where a strict decode looks ([`Strict`]): up to the
 /// sub-band's Mb and its region-of-interest shift, S_blk + 1 of them
-/// (T.814 7.6). A lenient decode allows any.
+/// (T.814 7.6), and within the magnitude bound the codestream declares
+/// (A.3.7). A lenient decode allows any.
 #[inline]
 fn widest(blk: &Block<'_>, plane: u32) -> u32 {
-    blk.strict
-        .map_or(u32::MAX, |s: Strict| s.top.saturating_sub(plane))
+    blk.strict.map_or(u32::MAX, |s: Strict| {
+        s.top.saturating_sub(plane).min(s.magb)
+    })
 }
 
 /// Whether the specialised decoder takes an HT code-block of this size

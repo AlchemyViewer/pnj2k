@@ -5,7 +5,7 @@ use super::Coded;
 use super::params::QuantisationStyle;
 use super::plan::Plan;
 use crate::Error;
-use crate::codestream::{CodingStyle, RSIZ_HT, block_style, cap_body, cpf_body};
+use crate::codestream::{CodingStyle, MAGNITUDE_BOUNDS, RSIZ_HT, block_style, cap_body, cpf_body};
 
 /// What the main header says beyond the coded blocks.
 #[derive(Clone, Debug)]
@@ -21,22 +21,6 @@ pub(crate) struct Header<'a> {
     /// Whether an HT code-block may hold more than one HT set.
     pub(crate) ht_sets: bool,
 }
-
-/// The exponents B that the low five bits of Ccap15 can give (T.814 A.3.7,
-/// Table 4): every HT cleanup magnitude lies below a bound B sets.
-const MAGNITUDE_BOUNDS: [u8; 32] = {
-    let mut b = [0; 32];
-    let mut p = 0;
-    while p < 32 {
-        b[p] = match p {
-            0..=19 => p as u8 + 8,
-            20..=30 => 4 * (p as u8 - 19) + 27,
-            _ => 74,
-        };
-        p += 1;
-    }
-    b
-};
 
 /// Part 15's capabilities (Ccap15, T.814 Table A.2), as the plan and the
 /// coded blocks have them.

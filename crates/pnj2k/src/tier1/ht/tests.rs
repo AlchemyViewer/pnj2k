@@ -334,7 +334,10 @@ fn a_cleanup_magnitude_past_mb_is_a_fault_of_a_strict_decode() {
                 &mut decoder,
                 &mut generic,
                 segment,
-                &blk(Some(Strict { top })),
+                &blk(Some(Strict {
+                    top,
+                    magb: u32::MAX,
+                })),
             );
             let past = top < block + 11;
             let irregular = Faults {
@@ -344,6 +347,50 @@ fn a_cleanup_magnitude_past_mb_is_a_fault_of_a_strict_decode() {
             assert_eq!(faults, irregular, "{at}");
             assert_eq!(got, lenient, "{at}");
             assert_eq!(strict_fast, fast && !past, "{at}");
+        }
+    }
+}
+
+/// A cleanup pass's magnitudes lie below the bound of the MAGBP set the
+/// codestream declares (T.814 A.3.7, 8.7.3): a strict decode finds one of
+/// more bits a fault of the block, through both decoders, and decodes the
+/// block as a lenient one does. Here magnitudes of twelve bits.
+#[test]
+fn a_cleanup_magnitude_past_magb_is_a_fault_of_a_strict_decode() {
+    let (w, h) = (16, 12);
+    let mut data = samples(&mut Rng(11), w, h, 12, 1);
+    data[0] = 0xFFF;
+    let planes = planes_of(&data);
+    let (out, sets) = code(&data, (w, h), planes, false);
+    let last = &sets[SET_VALUES * (planes as usize - 1)..][..SET_VALUES];
+    let segment = &out[last[0] as usize..][..last[1] as usize];
+    let given = contributions(&[(last[1], 1, true)]);
+    let (mut decoder, mut generic) = (Decoder::default(), Decoder::default());
+    for block in [1, 12, 18] {
+        let blk = |strict| Block {
+            width: w as u32,
+            height: h as u32,
+            orient: Orient::Hh,
+            style: block_style::HT,
+            planes: block,
+            contributions: &given,
+            strict,
+        };
+        let (_, lenient, _) = decode_both(&mut decoder, &mut generic, segment, &blk(None));
+        for magb in 8..16 {
+            let at = format!("a block of {block} bit-planes, magnitudes of {magb} bits at most");
+            let strict = Strict {
+                top: block + 40,
+                magb,
+            };
+            let (faults, got, _) =
+                decode_both(&mut decoder, &mut generic, segment, &blk(Some(strict)));
+            let irregular = Faults {
+                irregular: magb < 12,
+                ..Faults::default()
+            };
+            assert_eq!(faults, irregular, "{at}");
+            assert_eq!(got, lenient, "{at}");
         }
     }
 }

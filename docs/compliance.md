@@ -300,13 +300,21 @@ to the rules 7.1.1 and B.3 give a segment, and the MagSgn and SigProp
 bytes it reads to the stuffing of 7.1.2 and 7.1.5
 ([behaviour.md](behaviour.md)). It holds the cleanup magnitudes of the
 set decoded to the bit-planes 7.6 gives them, none above the sub-band's
-Mb and region-of-interest shift together, which lenient mode, whose
-decode it does not change, does not look for.
-`an_ht_magnitude_past_mb_fails_strict_mode`, in
-`crates/pnj2k/src/decoder/tests.rs`, decodes a codestream whose QCD
-gives a bit-plane too few in both modes, and
-`a_cleanup_magnitude_past_mb_is_a_fault_of_a_strict_decode`, in
-`crates/pnj2k/src/tier1/ht/tests.rs`, holds both block decoders to it.
+Mb and region-of-interest shift together, and to the MAGBP set the CAP
+marker segment declares (A.3.7), 8.7.3 as printed: below 2^B, and under
+the irreversible wavelet below 2^min(31, B + nb - 1), nb the sub-band's
+decomposition level, where B is 31 or less. Lenient mode, whose decode
+these do not change, does not look for them.
+`an_ht_magnitude_past_mb_fails_strict_mode` and
+`an_ht_magnitude_past_the_magnitude_bound_fails_strict_mode`, in
+`crates/pnj2k/src/decoder/tests.rs`, decode codestreams whose QCD gives
+a bit-plane too few or whose Ccap15 a bound too low, the second under
+both wavelets, in both modes, and
+`a_cleanup_magnitude_past_mb_is_a_fault_of_a_strict_decode` and
+`a_cleanup_magnitude_past_magb_is_a_fault_of_a_strict_decode`,
+in `crates/pnj2k/src/tier1/ht/tests.rs`, hold both block decoders to
+them. Every T.803 HTJ2K codestream, BSET, HiFi and JPH, keeps its
+magnitudes at least a bit inside both.
 
 ### Transcoding from Part 1
 
@@ -404,7 +412,10 @@ to a cleanup pass, S_blk + 1, within B for the reversible wavelet and
 within B and the subband's decomposition level, 31 at most, for the
 irreversible. 8.7.3 as printed gives the irreversible one fewer, and
 bounds the magnitudes' values rather than their bit-planes; the encoder
-declares its own codestreams' B by the stricter count. With that reading
+declares its own codestreams' B by the stricter count, and a strict
+decode holds a codestream's magnitudes to 8.7.3 as printed, which a
+transcode fails only where a magnitude of an irreversible subband
+reaches the subband's top bit-plane, a guard bit's. With that reading
 `the_committees_transcodings_are_made_again` makes each of the 37
 BSETs of HT code-blocks alone again from its Part 1 stream at its MAGB,
 dropping the passes it dropped, and decodes it to the samples the

@@ -383,6 +383,29 @@ pub(crate) fn parse_cap(body: &[u8], offset: usize) -> Result<(Cap, bool), Error
     Ok((Cap { ccap15 }, r.remaining() > 0))
 }
 
+/// The magnitude bound B that each value of Ccap15's low five bits gives
+/// (T.814 A.3.7, Table 4): every HT cleanup magnitude lies below a bound
+/// that B sets (8.7.3).
+pub(crate) const MAGNITUDE_BOUNDS: [u8; 32] = {
+    let mut b = [0; 32];
+    let mut p = 0;
+    while p < 32 {
+        b[p] = match p {
+            0..=19 => p as u8 + 8,
+            20..=30 => 4 * (p as u8 - 19) + 27,
+            _ => 74,
+        };
+        p += 1;
+    }
+    b
+};
+
+/// The magnitude bound B that Part 15's capabilities `ccap15` declare
+/// (T.814 A.3.7).
+pub(crate) const fn magnitude_bound(ccap15: u16) -> u8 {
+    MAGNITUDE_BOUNDS[(ccap15 & 31) as usize]
+}
+
 /// Writes a CAP marker segment's body for Part 15's capabilities `ccap15`.
 pub(crate) fn cap_body(ccap15: u16) -> [u8; 6] {
     let mut body = [0; 6];

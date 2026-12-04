@@ -82,7 +82,8 @@ pub(crate) use markers::{PPM, PPT};
 pub(crate) use params::{CodingParams, CompList};
 pub use probe::{Info, probe, probe_with_limits};
 pub(crate) use segments::{
-    Cod, CodingStyle, Poc, Quant, RSIZ_HT, Rect, Siz, block_style, cap_body, cpf_body,
+    Cod, CodingStyle, MAGNITUDE_BOUNDS, Poc, Quant, RSIZ_HT, Rect, Siz, block_style, cap_body,
+    cpf_body,
 };
 pub use segments::{Component, Progression};
 
@@ -289,6 +290,10 @@ pub struct Codestream {
     pub(crate) ppm: Vec<Range<usize>>,
     pub(crate) mode: Mode,
     pub(crate) limits: Limits,
+    /// The magnitude bound B that the main header's CAP marker segment
+    /// declares of an HTJ2K codestream's HT cleanup magnitudes (T.814
+    /// A.3.7), where it gives Part 15's capabilities.
+    pub(crate) magnitude_bound: Option<u8>,
     warnings: Few<Warning>,
     /// Whether the data ends before the codestream does, so that a longer
     /// prefix may hold more of it: what [`Warning::Truncated`] says, kept
@@ -1717,6 +1722,9 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             ppm: self.ppm.into_iter().map(|(_, r)| r).collect(),
             mode: self.w.mode(),
             limits: self.limits,
+            magnitude_bound: cap
+                .and_then(|cap| cap.ccap15)
+                .map(segments::magnitude_bound),
             comments: self.comments,
             registration: self.registration.unwrap_or_default(),
             cpf: self.cpf,

@@ -195,6 +195,10 @@ pub(crate) struct Strict {
     /// region-of-interest shift together: an HT cleanup pass's magnitudes
     /// have no bit above them, which T.814 7.6 gives no place.
     pub(crate) top: u32,
+    /// The most bits an HT cleanup magnitude has in the MAGBP set the
+    /// codestream's CAP marker segment says it belongs to (T.814 A.3.7,
+    /// 8.7.3).
+    pub(crate) magb: u32,
 }
 
 /// What a debug build says of pass `k`, where a block's segment holds it

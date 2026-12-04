@@ -431,7 +431,8 @@ pub enum Warning {
     /// supersedes is held to 7.1.1's rules too. A strict decode looks
     /// further, where a lenient one does not: at a cleanup magnitude with a
     /// bit above its sub-band's Mb and region-of-interest shift, which 7.6
-    /// gives no place.
+    /// gives no place, or past the bound of the MAGBP set the codestream's
+    /// CAP marker segment declares (A.3.7, 8.7.3).
     BadHtCodeBlock {
         /// The tile.
         tile: u32,

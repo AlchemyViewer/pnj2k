@@ -1417,7 +1417,12 @@ fn magnitudes_past_64_bits_are_read_and_cut() {
         irregular: true,
         ..Faults::default()
     };
-    let strict = |top| Some(Strict { top });
+    let strict = |top| {
+        Some(Strict {
+            top,
+            magb: u32::MAX,
+        })
+    };
     assert_eq!(
         decode(&segment, strict(80)),
         (Faults::default(), 18, expected.clone())

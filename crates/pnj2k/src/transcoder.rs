@@ -13,7 +13,7 @@ mod tests;
 
 use std::sync::atomic::AtomicU64;
 
-use crate::codestream::{Codestream, RSIZ_HT, block_style, jp2};
+use crate::codestream::{Codestream, MAGNITUDE_BOUNDS, RSIZ_HT, block_style, jp2};
 use crate::encoder::{self, Jp2};
 use crate::error::Warnings;
 use crate::executor::Executor;
@@ -197,21 +197,6 @@ fn jph_boxes(cs: &Codestream, h: &Jp2Header) -> Result<Vec<u8>, Error> {
 /// Why a codestream with an RGN marker segment of SPrgn past T.814 A.5's 37
 /// is refused.
 const ROI_PAST_37: &str = "a region-of-interest shift past 37, which HTJ2K does not allow";
-
-/// The values of B that Ccap15's low five bits can give (T.814 A.3.7).
-const MAGNITUDE_BOUNDS: [u8; 32] = {
-    let mut b = [0; 32];
-    let mut p = 0;
-    while p < 32 {
-        b[p] = match p {
-            0..=19 => p as u8 + 8,
-            20..=30 => 4 * (p as u8 - 19) + 27,
-            _ => 74,
-        };
-        p += 1;
-    }
-    b
-};
 
 /// A transcoder from Part 1 codestreams to HTJ2K ones, keeping its working
 /// memory from one to the next.

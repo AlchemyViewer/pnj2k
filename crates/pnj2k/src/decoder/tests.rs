@@ -5079,8 +5079,9 @@ fn ht_cleanup(data: &[u32], (w, h): (usize, usize), planes: u32) -> Vec<u8> {
 /// `ccap15`: its one HT code-block a cleanup pass that codes the
 /// coefficients down to the lowest bit-plane, after a set of placeholder
 /// passes for each plane above it (T.814 B.1), of a sub-band that QCD
-/// gives `mb` bit-planes with a guard bit (T.800 E-2).
-fn ht_lone(px: &[u8; 16], mb: u8, ccap15: u16) -> Vec<u8> {
+/// gives `mb` bit-planes with a guard bit (T.800 E-2). Irreversible where
+/// `irreversible` says, the step 1.
+fn ht_lone(px: &[u8; 16], mb: u8, ccap15: u16, irreversible: bool) -> Vec<u8> {
     let data: Vec<u32> = px
         .iter()
         .map(|&p| {
@@ -5090,18 +5091,29 @@ fn ht_lone(px: &[u8; 16], mb: u8, ccap15: u16) -> Vec<u8> {
         .collect();
     let passes = 3 * (u32::from(mb) - 1) + 1;
     let packet = first_packet(0, &[(passes, ht_cleanup(&data, (4, 4), 8))]);
-    Single {
+    let qcd: &[u8] = if irreversible {
+        &[1 << 5 | 2, mb << 3, 0]
+    } else {
+        &[1 << 5, mb << 3]
+    };
+    let mut data = Single {
         width: 4,
         height: 4,
         ssiz: 7,
         layers: 1,
         levels: 0,
         style: crate::codestream::block_style::HT,
-        qcd: &[1 << 5, mb << 3],
+        qcd,
         rgn: None,
         ht: Some(ccap15),
     }
-    .codestream(&packet)
+    .codestream(&packet);
+    if irreversible {
+        // COD's wavelet, its last byte: the 9/7.
+        let cod = data.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+        data[cod + 13] = 0;
+    }
+    data
 }
 
 /// An HT cleanup pass's magnitudes have no bit above their sub-band's Mb
@@ -5118,9 +5130,9 @@ fn an_ht_magnitude_past_mb_fails_strict_mode() {
         let cs = Codestream::parse(bytes, mode)?;
         Decoder::new().decode(&cs, bytes, &DecodeRequest::new())
     };
-    let image = decode(&ht_lone(&px, 8, 0), Mode::Strict).unwrap();
+    let image = decode(&ht_lone(&px, 8, 0, false), Mode::Strict).unwrap();
     assert_eq!(image.as_u8().unwrap(), px);
-    let past = ht_lone(&px, 7, 0);
+    let past = ht_lone(&px, 7, 0, false);
     let warning = Warning::BadHtCodeBlock { tile: 0 };
     assert_eq!(
         decode(&past, Mode::Strict).err(),
@@ -5129,6 +5141,48 @@ fn an_ht_magnitude_past_mb_fails_strict_mode() {
     let image = decode(&past, Mode::Lenient).unwrap();
     assert_eq!(image.warnings(), []);
     assert_eq!(image.as_u8().unwrap(), px);
+}
+
+/// An HT cleanup pass's magnitudes lie below the bound of the MAGBP set
+/// the codestream's CAP marker segment declares (T.814 A.3.7): 2^B under
+/// the reversible wavelet, and under the irreversible 2^(B + nb - 1), nb
+/// the sub-band's decomposition level, 31 bits at most (8.7.3). A strict
+/// decode refuses a code-block whose magnitudes reach past it, and a
+/// lenient one, which does not look, decodes it as any. Here the magnitude
+/// 128 of the sample 0, in a sub-band of no decomposition level, lies
+/// below 2^8 but not 2^7.
+#[test]
+fn an_ht_magnitude_past_the_magnitude_bound_fails_strict_mode() {
+    let px = [
+        0, 255, 128, 3, 77, 200, 1, 128, 64, 191, 128, 9, 250, 5, 140, 99,
+    ];
+    let decode = |bytes: &[u8], mode| {
+        let cs = Codestream::parse(bytes, mode)?;
+        Decoder::new().decode(&cs, bytes, &DecodeRequest::new())
+    };
+    // B of 8, Ccap15's least, and 9; and the irreversible wavelet
+    // declared where it is used (A.3.6).
+    for (irreversible, ccap15) in [(false, 0), (true, 1 << 5 | 1)] {
+        let image = decode(&ht_lone(&px, 8, ccap15, irreversible), Mode::Strict).unwrap();
+        let past = ht_lone(&px, 8, ccap15 & !1, irreversible);
+        if irreversible {
+            let warning = Warning::BadHtCodeBlock { tile: 0 };
+            assert_eq!(
+                decode(&past, Mode::Strict).err(),
+                Some(Error::Strict(warning))
+            );
+        }
+        let lenient = decode(&past, Mode::Lenient).unwrap();
+        assert_eq!(lenient.warnings(), []);
+        assert_eq!(lenient.as_u8(), image.as_u8());
+    }
+    assert_eq!(
+        decode(&ht_lone(&px, 8, 0, false), Mode::Strict)
+            .unwrap()
+            .as_u8()
+            .unwrap(),
+        px
+    );
 }
 
 fn decoded_integers(data: &[u8]) -> Vec<i64> {
